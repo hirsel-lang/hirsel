@@ -17,31 +17,34 @@ a private `endpoint` declared through `expose`, or
 [HTTP publication](http.md). An entry receives the address in the named
 environment variable. A hosted or local service receives an argument in
 declaration order. An address grants no authority and remains available
-even when a peer is down. A created Place cannot receive a connection.
+even when a peer is down. A configuration cannot receive a connection.
 
-A program reference that names a Place created at run time is a
-configuration. It cannot also be an App member.
-`create(holder, configuration, limit)` gives the holder the capability
-to create Places from it. The holder needs a
-`places.Places` parameter named by the configuration's key. `manage` adds the
-named operations on the created Places and `publish` adds a bounded number of
-code versions. None of the three implies another. All holders of a configuration
-share its namespace and must state one limit.
+A configuration describes how to start a Place at run time. Give it a key
+distinct from every App member key. Any program with the right can start a
+Place, including a hosted program, a Place or an App command.
+`create(holder, configuration, limit)` grants that right to the named program.
+Bind its `places.Places` parameter to the configuration key.
+`manage` grants the listed operations and `publish` permits a bounded number of
+code versions. Each right is independent. Holders share the configuration's
+namespace and must agree on each limit.
 
 `configuration(key)` names a configuration that has no package. It needs a publisher, and
 its `grants` declaration is the whole ceiling of the code published into it.
 
-A configuration requires `memory`. `rooms` lists the rooms a birth may select and
-both are allowed without it. `asset_bytes` sets the staged asset ceiling. Publish a
-wildcard [HTTP site](http.md) owned by the configuration to give each birth its own
-browser origin, in either room. `surface` then lets exact HTTPS origins reach one
-Wire surface or one immutable asset directory. An origin is `Fixed("https://studio.example")`,
-or `Slot(origin("web"))` for the host name that the operator binds to `web`. A declaration alone never opens
-an ingress.
+A configuration requires `memory`. For deployment, select one room with
+`rooms`, either `[app.Process]` or `[app.Packed]`. `asset_bytes` sets the
+staged asset ceiling.
+
+Publish a wildcard [HTTP site](http.md) for the configuration to reserve an
+HTTPS origin per Place. The site allows HTTP alone by default. Use
+`http.serving(site, app.WireOnly)` or `http.serving(site, app.HttpAndWire)`
+to allow Wire. A holder with `Control` calls `places.expose` to open a
+publication within those protocols. The publication can wake a sleeping
+Place only if the configuration also declares `wake`.
 
 Without a publisher the code is pinned and a release needs its recipe. With one,
 a manifest with explicit grants is enough, or `grants` on a configuration without
-a package. A grant ceiling alone cannot authorize a created Place. Use
+a package. The host checks the requested grants against that ceiling. Use
 `publication(configuration, source)` to take the first published version from a
 captured Place with an exposed Runner interface. Declare the source with `local`. It cannot be hosted. A publication binds the source tree,
 requested grants, immutable assets and its checked offers. A source with a

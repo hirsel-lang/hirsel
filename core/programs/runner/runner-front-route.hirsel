@@ -12,7 +12,8 @@ pub type PlaceCaller: codec + cross {
     registration: u64,
 }
 
-type PlaceHolder = LocalHolder(u64) | RemoteHolder(u64)
+// A local holder keeps its registration and the activation it serves.
+type PlaceHolder = LocalHolder(u64, u64) | RemoteHolder(u64)
 
 type HolderEntry = LiveHolder(PlaceHolder, u64, Sender[FrontEvent]) | NoHolder
 
@@ -21,20 +22,26 @@ type PlaceEntry {
     holder_busy: bool,
     reader: Option[(u64, Sender[FrontEvent])],
     reader_busy: bool,
+    published: Option[Box[PlacePublication]],
 }
 
 type PlaceAnswer: send =
     PlaceLive(Sender[FrontEvent], Option[PlaceCaller])
+    // Only for a site request. The holder of this answer can still deliver to a client.
+    | PlacePublished(Sender[FrontEvent], PublicationHold)
     | EdgeAdmitted(Result[Option[EdgeGuard], u16])
     | PlaceBusy
     | PlaceStopped
     | PlaceUnknown
 
+// What the caller came for. A site request needs the Place's publication.
+type PlaceDoor: send = AnyDoor | ReaderDoor(u64) | SiteDoor(SiteProtocol, Bytes)
+
 type PlaceLink: send = LinkLocal(u64) | LinkPublic | LinkRefused(u8)
 
 fn holder_link(entry: PlaceEntry) -> Option[PlaceLink] {
     match entry.holder {
-        LiveHolder(LocalHolder(registration), _, _) => Some(LinkLocal(registration)),
+        LiveHolder(LocalHolder(registration, _), _, _) => Some(LinkLocal(registration)),
         LiveHolder(RemoteHolder(_), _, _) => Some(LinkPublic),
         NoHolder => None,
     }
@@ -69,20 +76,30 @@ fn answer_place(reply: PlaceReply, take answer: PlaceAnswer) {
     }
 }
 
-fn request_place(route: FrontRouting, take key: Bytes, take reply: PlaceReply) -> bool {
-    match channel.try_send(route.orders, ResolvePlace(take key, None, take reply)) {
+fn request_place(
+    route: FrontRouting,
+    take key: Bytes,
+    take suffix: Bytes,
+    protocol: SiteProtocol,
+    take reply: PlaceReply,
+) -> bool {
+    let door: PlaceDoor = SiteDoor(protocol, take suffix)
+    match channel.try_send(route.orders, ResolvePlace(take key, take door, take reply)) {
         Ok(()) => true,
         Error(_) => false,
     }
 }
 
 type DirectoryOrder: send =
-    RegisterPlace(Bytes, u64, RouteRole, Sender[FrontEvent])
+    RegisterPlace(Bytes, u64, u64, RouteRole, Sender[FrontEvent])
+    | PublishPlace(Bytes, PlacePublication)
+    // The directory says on the last port when it can deliver nothing more for this one.
+    | UnpublishPlace(Bytes, u64, Sender[IngressEvent])
     | AdmitEdge(EdgeQuotaRequest, PlaceReply)
     | StopPlace(Bytes, u64, RouteRole)
     // Its Front holds as many unsent refusals as it may, or has sent them all again.
     | BusyPlace(Bytes, u64, RouteRole, bool)
-    | ResolvePlace(Bytes, Option[u64], PlaceReply)
+    | ResolvePlace(Bytes, PlaceDoor, PlaceReply)
     | LinkPlace(Bytes, Sender[PlaceLink], Option[(u64, Sender[IngressEvent])])
     | CancelLink(Bytes, u64)
     | ResolveLocalHolder(Bytes, Sender[PlaceAnswer])
@@ -106,6 +123,7 @@ pub opaque type FrontRouting: send {
     origin: u64,
     key: Option[Bytes],
     role: RouteRole,
+    activation: u64,
 }
 
 pub const PLACE_KEY_MAX: u64 = 128u64
@@ -123,6 +141,15 @@ pub fn place_key(key: Bytes) -> bool noalloc {
     true
 }
 
+fn place_empty(entry: PlaceEntry) -> bool noalloc {
+    option.is_none(entry.reader)
+        && option.is_none(entry.published)
+        && match entry.holder {
+            NoHolder => true,
+            LiveHolder(..) => false,
+        }
+}
+
 fn role_reads(role: RouteRole) -> bool noalloc {
     if let ReaderRoute = role {
         true
@@ -131,8 +158,36 @@ fn role_reads(role: RouteRole) -> bool noalloc {
     }
 }
 
-fn live_place(key: Bytes, entry: PlaceEntry, reader: Option[u64]) -> Option[PlaceAnswer] {
-    if let Some(origin) = reader {
+fn published_place(
+    entry: PlaceEntry,
+    protocol: SiteProtocol,
+    suffix: Bytes,
+) -> Option[PlaceAnswer] {
+    let Some(published) = view entry.published else {
+        return None
+    }
+    if published.suffix != suffix || !protocols_serve(published.protocols, protocol) {
+        return Some(PlaceUnknown)
+    }
+    if let LiveHolder(LocalHolder(_, activation), _, port) = entry.holder {
+        if activation == published.activation {
+            return Some(
+                if entry.holder_busy {
+                    PlaceBusy
+                } else {
+                    PlacePublished(channel.sender(port), share_publication(published.hold))
+                },
+            )
+        }
+    }
+    None
+}
+
+fn live_place(key: Bytes, entry: PlaceEntry, door: PlaceDoor) -> Option[PlaceAnswer] {
+    if let SiteDoor(protocol, suffix) = view door && birth_label(key) {
+        return published_place(entry, protocol, suffix)
+    }
+    if let ReaderDoor(origin) = door {
         let Some((registered, _)) = view entry.reader else {
             return Some(PlaceStopped)
         }
@@ -141,7 +196,7 @@ fn live_place(key: Bytes, entry: PlaceEntry, reader: Option[u64]) -> Option[Plac
         }
         return match entry.holder {
             LiveHolder(
-                LocalHolder(_),
+                LocalHolder(..),
                 _,
                 port,
             ) => Some(PlaceLive(
@@ -174,7 +229,7 @@ fn place_registered(entry: PlaceEntry, origin: u64, role: RouteRole) -> bool noa
             Some((registered, _)) => registered == origin,
             None => false,
         },
-        HolderRoute => if let LiveHolder(LocalHolder(_), registered, _) = entry.holder {
+        HolderRoute => if let LiveHolder(LocalHolder(..), registered, _) = entry.holder {
             registered == origin
         } else {
             false
@@ -197,7 +252,7 @@ fn local_certs_port(entry: PlaceEntry, holder_only: bool) -> Option[Sender[Front
             return Some(channel.sender(port))
         }
     }
-    if let LiveHolder(LocalHolder(_), _, port) = entry.holder {
+    if let LiveHolder(LocalHolder(..), _, port) = entry.holder {
         Some(channel.sender(port))
     } else {
         None
@@ -212,7 +267,7 @@ type LinkWaiter {
 
 type PlaceWaiters {
     asked: bool,
-    replies: List[(Option[u64], PlaceReply)],
+    replies: List[(PlaceDoor, PlaceReply)],
     links: List[LinkWaiter],
 }
 
@@ -230,7 +285,11 @@ fn answer_place_waiters(take waiting: PlaceWaiters, stopped: bool, asked: bool) 
             ),
         )
     }
-    for (_, reply) in waiting.replies {
+    answer_waiting_replies(waiting.replies, stopped)
+}
+
+fn answer_waiting_replies(replies: List[(PlaceDoor, PlaceReply)], stopped: bool) {
+    for (_, reply) in replies {
         answer_place(
             reply,
             if stopped {
@@ -240,6 +299,44 @@ fn answer_place_waiters(take waiting: PlaceWaiters, stopped: bool, asked: bool) 
             },
         )
     }
+}
+
+// Every link to a birth has its own ticket, so what the host says about the birth's site
+// settles only the requests that wait for it.
+fn settle_site_replies(
+    mut waiting: Map[Bytes, PlaceWaiters],
+    take key: Bytes,
+    finding: PlaceFinding,
+) {
+    let Some(take held) = map.remove(mut waiting, key) else {
+        return
+    }
+    let mut parked = take held
+    parked.asked = false
+    match finding {
+        FoundUnknown => {
+            answer_waiting_replies(parked.replies, false)
+            parked.replies = list.new()
+        },
+        FoundStopped => {
+            answer_waiting_replies(parked.replies, true)
+            parked.replies = list.new()
+        },
+        FoundWaking => {},
+    }
+    if list.len(parked.links) != 0u64 || list.len(parked.replies) != 0u64 {
+        map.insert(mut waiting, take key, take parked)
+    }
+}
+
+fn no_place_entry() -> PlaceEntry {
+    PlaceEntry(
+        holder: NoHolder,
+        holder_busy: false,
+        reader: None,
+        reader_busy: false,
+        published: None,
+    )
 }
 
 // Cancellation removes even a waking link. A finding consumes only the pending seek.
@@ -283,7 +380,7 @@ fn serve_place_waiters(key: Bytes, entry: PlaceEntry, mut waiting: Map[Bytes, Pl
     let Some(take parked) = map.remove(mut waiting, key) else {
         return
     }
-    let mut kept: List[(Option[u64], PlaceReply)] = list.new()
+    let mut kept: List[(PlaceDoor, PlaceReply)] = list.new()
     let mut links: List[LinkWaiter] = list.new()
     for link in parked.links {
         match holder_link(entry) {
@@ -302,11 +399,11 @@ fn serve_place_waiters(key: Bytes, entry: PlaceEntry, mut waiting: Map[Bytes, Pl
         }
     }
     let PlaceWaiters(asked, replies: take replies, ..) = take parked
-    for take (reader, take reply) in take replies {
-        if let Some(take answer) = live_place(key, entry, reader) {
+    for take (door, take reply) in take replies {
+        if let Some(take answer) = live_place(key, entry, door) {
             answer_place(reply, take answer)
         } else {
-            list.push(mut kept, (reader, take reply))
+            list.push(mut kept, (door, take reply))
         }
     }
     if list.len(kept) != 0u64 || list.len(links) != 0u64 {
@@ -339,6 +436,37 @@ fn ask_place_host(seek: Option[PlaceSeek], key: Bytes) -> bool {
     }
 }
 
+// A release that replaces a site also ends it, and only the host tells that from a
+// withdrawal. An ask already on its way is answered after the end.
+fn seek_ended_site(
+    mut waiting: Map[Bytes, PlaceWaiters],
+    take key: Bytes,
+    seek: Option[PlaceSeek],
+) {
+    let Some(take held) = map.remove(mut waiting, key) else {
+        return
+    }
+    let mut parked = take held
+    if list.is_empty(parked.replies) || parked.asked {
+        map.insert(mut waiting, take key, take parked)
+        return
+    }
+    parked.asked = ask_place_host(seek, key)
+    let refused = !parked.asked
+    map.insert(mut waiting, clone(key), take parked)
+    if refused {
+        settle_site_replies(
+            mut waiting,
+            take key,
+            if option.is_some(seek) {
+                FoundStopped
+            } else {
+                FoundUnknown
+            },
+        )
+    }
+}
+
 fn serve_front_directory(
     take orders: Receiver[DirectoryOrder],
     take seek: Option[PlaceSeek],
@@ -366,19 +494,44 @@ fn serve_front_directory(
                 // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
                 let _ = channel.try_send(reply, take answer)
             },
-            RegisterPlace(take key, origin, role, take port) => {
+            PublishPlace(take key, take published) => {
                 let mut entry = match map.remove(mut places, key) {
                     Some(take held) => take held,
-                    None => PlaceEntry(
-                        holder: NoHolder,
-                        holder_busy: false,
-                        reader: None,
-                        reader_busy: false,
-                    ),
+                    None => no_place_entry(),
+                }
+                entry.published = Some(box.new(take published))
+                serve_place_waiters(key, entry, mut waiting)
+                map.insert(mut places, take key, take entry)
+            },
+            UnpublishPlace(take key, id, take told) => {
+                if let Some(take held) = map.remove(mut places, key) {
+                    let mut entry = take held
+                    let named = match view entry.published {
+                        Some(published) => published.hold.id == id,
+                        None => false,
+                    }
+                    if named {
+                        entry.published = None
+                    }
+                    if !place_empty(entry) {
+                        map.insert(mut places, clone(key), take entry)
+                    }
+                    if named {
+                        seek_ended_site(mut waiting, take key, seek)
+                    }
+                }
+                // wake-only: the supervisor looks at every ending publication on each event
+                let _ = channel.try_send(told, IngressOwnerLeft)
+            },
+            RegisterPlace(take key, origin, activation, role, take port) => {
+                let mut entry = match map.remove(mut places, key) {
+                    Some(take held) => take held,
+                    None => no_place_entry(),
                 }
                 match role {
                     HolderRoute => {
-                        entry.holder = LiveHolder(LocalHolder(origin), origin, take port)
+                        entry
+                            .holder = LiveHolder(LocalHolder(origin, activation), origin, take port)
                     },
                     RemoteRoute(node) => {
                         entry.holder = LiveHolder(RemoteHolder(node), origin, take port)
@@ -422,13 +575,7 @@ fn serve_front_directory(
                     }
                 }
                 serve_place_waiters(key, entry, mut waiting)
-                let empty = option.is_none(entry.reader)
-                    && if let NoHolder = entry.holder {
-                        true
-                    } else {
-                        false
-                    }
-                if !empty {
+                if !place_empty(entry) {
                     map.insert(mut places, take key, take entry)
                 }
             },
@@ -444,7 +591,7 @@ fn serve_front_directory(
                 if let Some(entry) = map.get(places, key) {
                     if let Some(
                         PlaceLive(take port, Some(take caller)),
-                    ) = live_place(key, entry, Some(origin)) {
+                    ) = live_place(key, entry, ReaderDoor(origin)) {
                         // wake-only: reader hold requests are best-effort datagram notices resent on next capture.
                         let _ = channel.try_send(
                             port,
@@ -491,7 +638,7 @@ fn serve_front_directory(
                     continue
                 }
                 let answer = match map.get(places, key) {
-                    Some(entry) => if let LiveHolder(LocalHolder(_), _, port) = entry.holder {
+                    Some(entry) => if let LiveHolder(LocalHolder(..), _, port) = entry.holder {
                         PlaceLive(channel.sender(port), None)
                     } else {
                         PlaceStopped
@@ -515,14 +662,24 @@ fn serve_front_directory(
                 // try_send-drop-ok: requester-owned reply; failure means it gave up
                 let _ = channel.try_send(reply, answer)
             },
-            ResolvePlace(take key, reader, take reply) => {
-                if birth_label(key) {
+            ResolvePlace(take key, take door, take reply) => {
+                let birth = birth_label(key)
+                let (reads, site) = match door {
+                    AnyDoor => (false, false),
+                    ReaderDoor(_) => (true, false),
+                    SiteDoor(..) => (false, true),
+                }
+                if let SiteDoor(_, suffix) = view door && birth && list.is_empty(suffix) {
+                    answer_place(reply, PlaceUnknown)
+                    continue
+                }
+                if birth && !site {
                     answer_place(reply, PlaceStopped)
                     continue
                 }
                 let live = match map.get(places, key) {
-                    Some(entry) => live_place(key, entry, reader),
-                    None if option.is_some(reader) => Some(PlaceStopped),
+                    Some(entry) => live_place(key, entry, door),
+                    None if reads => Some(PlaceStopped),
                     None => None,
                 }
                 if let Some(take answer) = live {
@@ -540,14 +697,19 @@ fn serve_front_directory(
                 if list.len(parked.replies) + list.len(parked.links) >= bound.waiters {
                     answer_place(reply, PlaceStopped)
                 } else {
-                    list.push(mut parked.replies, (reader, take reply))
+                    list.push(mut parked.replies, (door, take reply))
                 }
                 if !parked.asked {
-                    if !ask_place_host(seek, key) {
+                    if ask_place_host(seek, key) {
+                        parked.asked = true
+                    } else if birth {
+                        map.insert(mut waiting, clone(key), take parked)
+                        settle_site_replies(mut waiting, take key, FoundStopped)
+                        continue
+                    } else {
                         answer_place_waiters(take parked, true, false)
                         continue
                     }
-                    parked.asked = true
                 }
                 map.insert(mut waiting, take key, take parked)
             },
@@ -616,7 +778,7 @@ fn serve_front_directory(
                     continue
                 }
                 if birth_label(key) {
-                    // Birth links each have a caller. A group wake is for queued calls.
+                    settle_site_replies(mut waiting, take key, finding)
                     continue
                 }
                 let Some(take parked) = map.remove(mut waiting, key) else {
@@ -642,29 +804,38 @@ fn serve_front_directory(
 // Each keyed attachment has at least the charge of a single-socket group. Map growth
 // doubles its slots, compacting in place when at least half the old slots are dead.
 // The old and replacement maps therefore need at most six slots per funded group.
-fn front_directory_bytes(group_pool: u64) -> u64 {
+// A publication outlives its Place's sleep, so it needs its own entry beside the groups'.
+// On withdrawal the directory can keep its own copy of the key for an attached group.
+fn front_directory_bytes(group_pool: u64, published: u64) -> u64 {
     let one = option.unwrap(ingress_group_charge(routed_front_base(1u64), 1u64))
     let groups = group_pool / one
-    let slots = order.max(4u64, 6u64 * groups)
-    262144u64 + option.unwrap(charge.map(bytes[Bytes], bytes[PlaceEntry], slots))
+    let slots = order.max(4u64, 6u64 * (groups + published))
+    262144u64
+        + option.unwrap(charge.map(bytes[Bytes], bytes[PlaceEntry], slots))
+        + published
+            * (
+                option.unwrap(charge.boxed(bytes[PlacePublication]))
+                    + option.unwrap(charge.seq(bytes[u8], 41u64))
+            )
 }
 
 pub fn front_directory(
     tasks: Tasks,
     take seek: Option[PlaceSeek],
 ) -> Result[(FrontDirectory, Task[()]), StartError] {
-    front_directory_for_pool(tasks, take seek, runtime.root_limit())
+    front_directory_for_pool(tasks, take seek, runtime.root_limit(), 0u64)
 }
 
 fn front_directory_for_pool(
     tasks: Tasks,
     take seek: Option[PlaceSeek],
     group_pool: u64,
+    published: u64,
 ) -> Result[(FrontDirectory, Task[()]), StartError] {
     let (to, orders): (Sender[DirectoryOrder], Receiver[DirectoryOrder]) = channel.new(64u64)
     let serving = task.try_spawn(
         tasks,
-        bytes front_directory_bytes(group_pool),
+        bytes front_directory_bytes(group_pool, published),
         take orders,
         take seek,
         serve_front_directory,
@@ -760,6 +931,7 @@ pub fn front_routing(
         origin,
         key: take key,
         role,
+        activation: 0u64,
     ))
 }
 
@@ -982,6 +1154,7 @@ fn share_front_routing(routing: Option[FrontRouting]) -> Option[FrontRouting] {
             origin: held.origin,
             key: clone(held.key),
             role: held.role,
+            activation: held.activation,
         )),
         None => None,
     }
@@ -992,7 +1165,13 @@ fn register_front_place(routing: Option[FrontRouting], port: Sender[FrontEvent])
         if let Some(key) = held.key {
             let _ = channel.send(
                 held.orders,
-                RegisterPlace(clone(key), held.origin, held.role, channel.sender(port)),
+                RegisterPlace(
+                    clone(key),
+                    held.origin,
+                    held.activation,
+                    held.role,
+                    channel.sender(port),
+                ),
             )
         }
     }
@@ -1034,7 +1213,13 @@ fn stop_front_place(routing: Option[FrontRouting]) waits {
     }
 }
 
-type FrontTarget = OwnTarget | NoPlaceTarget | PlaceTarget(Bytes, u64) | ChallengeTarget(Bytes)
+// A Place's key, the length of the path prefix that named it, and the suffix whose birth
+// origin named it instead. A birth named by a path has no suffix, so no publication serves it.
+type FrontTarget =
+    OwnTarget
+    | NoPlaceTarget
+    | PlaceTarget(Bytes, u64, Bytes)
+    | ChallengeTarget(Bytes)
 
 fn acme_http01_token(target: Bytes) -> Option[Bytes] {
     let well_known = b"/.well-known/acme-challenge/"
@@ -1076,7 +1261,7 @@ fn place_target(uri: Bytes) -> FrontTarget {
     if !place_key(key) {
         return NoPlaceTarget
     }
-    PlaceTarget(take key, end)
+    PlaceTarget(take key, end, list.new())
 }
 
 type PlaceRefusal = RefusedBusy | RefusedOpenings | RefusedStopped | RefusedUnknown
@@ -1146,7 +1331,7 @@ fn track_front_frames(mut seen: FrontSentFrames, data: Bytes, count: u64) noallo
 fn resolve_front_place(
     routing: Option[FrontRouting],
     take key: Bytes,
-    reader: Option[u64],
+    take door: PlaceDoor,
     until: Until,
 ) -> (u64, PlaceAnswer) waits {
     if let Some(held) = routing {
@@ -1155,7 +1340,7 @@ fn resolve_front_place(
             (),
         ) = channel.send(
             held.orders,
-            ResolvePlace(take key, reader, PlaceReplyChannel(take reply)),
+            ResolvePlace(take key, take door, PlaceReplyChannel(take reply)),
         ) {
             return match channel.receive_until(resolving, until) {
                 Ok(take found) => (held.origin, take found),
@@ -1229,6 +1414,7 @@ fn open_front_write_leg(
         FrontConnection(
             session: Some(session),
             outstanding: 0u64,
+            asked: false,
             writer_slot: AtWriterSlot(int.truncate(slot)),
             owed_chunk: None,
             relay: None,
@@ -1268,7 +1454,11 @@ fn begin_front_relay(
         None => {
             client
                 .relay = Some(box
-                .new(EdgeClient(FrontEdgeClient(away: Some((leg, take port)), lease: None))))
+                .new(EdgeClient(FrontEdgeClient(
+                away: Some((leg, take port)),
+                lease: None,
+                publications: list.new(),
+            ))))
             true
         },
     }

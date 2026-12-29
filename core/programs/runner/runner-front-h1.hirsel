@@ -7,10 +7,7 @@ type H1Exchange {
     close_after: bool,
 }
 
-type H1HeadProgress =
-    ReadingHead
-    | AdmittingHead(Box[EdgeRequestPolicy])
-    | ReadingHandoff(Bytes, u64, Option[EdgeGuard])
+type H1HeadProgress = ReadingHead | AdmittingHead(Box[EdgeRequestPolicy])
 
 type H1HeadState {
     progress: H1HeadProgress,
@@ -47,17 +44,9 @@ type H1RelayedState {
     leg_done: bool,
 }
 
-// A protected connection between two reads: before its 101, before the relay answered the
-// first frame, in a session, or with its last frame queued and the code to report.
-type ProtectedStep = Unopened | Opening | Begun | Closing(Option[u16])
-
 type H1Phase =
     H1Head(Box[H1HeadState])
     | H1Resolving(Box[H1ResolvingState])
-    | H1Browser(u64, u64, BrowserAsk, bool)
-    | H1ProtectedHead(u64, u64, ProtectedStep)
-    // Whether the session began, so whether the relay answered the first frame.
-    | H1ProtectedHello(u64, u64, bool, Box[std.websocket.Decoder])
     | H1Direct(Box[H1DirectState])
     | H1Relayed(Box[H1RelayedState])
     | H1Upgraded(u64, Option[Box[(u64, LegId, Sender[FrontEvent])]], u64)
@@ -79,66 +68,11 @@ fn h1_set_credit(mut group: EdgeTransportLoop, id: u64, credit: u64) {
     }
 }
 
-fn tell_launcher(mut group: EdgeTransportLoop, kind: u8, id: u64, serial: u64, take body: Bytes) {
-    deque.push_back(mut group.notices, FrontNotice(kind, id, serial, body: take body))
-}
-
-// A connection that ended after its notice was queued has only its receipt to tell.
-fn front_next_notice(mut group: EdgeTransportLoop) -> Option[FrontNotice] {
-    while let Some(take notice) = deque.pop_front(mut group.notices) {
-        if notice.kind == INGRESS_STOPPED || map.contains(group.clients.connections, notice.id) {
-            return Some(take notice)
-        }
-    }
-    None
-}
-
-// Reads on once the launcher took enough of the notices that stopped the last round.
-fn front_resume_reading(mut group: EdgeTransportLoop) waits {
-    if group.input.held && deque.len(group.notices) < FRONT_NOTICES_MAX {
-        group.input.held = false
-        let mut dest = ThroughLanes
-        let _ = front_shared_ready(mut group, mut dest)
-    }
-}
-
-// The serial of a protected connection. When the ingress itself ended its session, also the
-// Close code, and for a message that is too big the limit it passed.
-fn h1_protected_end(group: EdgeTransportLoop, id: u64) -> Option[(u64, Bytes)] {
-    let Some(conn) = map.get(group.clients.h1_readers, id) else {
-        return None
-    }
-    let mut why: Bytes = list.new()
-    match view conn.phase {
-        H1ProtectedHead(serial, _, Closing(Some(code))) => {
-            std.codec.put_u16(mut why, code)
-            if code == CLOSE_TOO_BIG {
-                std.codec.put_u64(mut why, protected_hello_max(group.limits.frame))
-            }
-            Some((serial, take why))
-        },
-        H1Browser(serial, ..)
-            | H1ProtectedHead(serial, _, Unopened | Opening | Begun | Closing(None))
-            | H1ProtectedHello(serial, ..) => Some((serial, take why)),
-        runner.H1Head(..)
-            | runner.H1Resolving(..)
-            | runner.H1Direct(..)
-            | runner.H1Relayed(..)
-            | runner.H1Upgraded(..)
-            | runner.H1Framed(..)
-            | runner.H1Ending => None,
-    }
-}
-
 fn h1_finish(mut group: EdgeTransportLoop, id: u64, mut dest: FrontDestination) -> bool waits {
     match dest {
         ViaLink(mut site) => finish_front_client(mut group, mut site, id),
         ThroughLanes => {
-            let ended = h1_protected_end(group, id)
             let _ = remove_front_transport(mut group, id, true)
-            if let Some((serial, take why)) = take ended {
-                tell_launcher(mut group, INGRESS_STOPPED, id, serial, take why)
-            }
             true
         },
     }
@@ -173,7 +107,7 @@ fn h1_answer_close(
     h1_set_credit(mut group, id, 0u64)
     conn.phase = H1Ending
     map.insert(mut group.clients.h1_readers, id, take conn)
-    if !front_writer_order(mut group, id, AnswerClose(take reply, None)) {
+    if !front_writer_order(mut group, id, AnswerClose(take reply)) {
         return h1_finish(mut group, id, mut dest)
     }
     true
@@ -400,8 +334,7 @@ fn h1_admitted(
     mut dest: FrontDestination,
 ) -> bool waits {
     let mut conn = take owned
-    let mut head_box = take parsed
-    let deadline = head_box.deadline
+    let head_box = take parsed
     let head = view head_box.head
     let mut source_peer = conn.peer
     // The Place enforces its route and `body_max` limits; only an edge policy caps a body here.
@@ -411,65 +344,6 @@ fn h1_admitted(
         source_peer = accepted_policy.peer
         if let Some(n) = accepted_policy.body_max {
             maximum = n
-        }
-        if let EdgeBirth(key) = view accepted_policy.target {
-            if birth_label(key) {
-                if front_attached(dest)
-                    || id <= INGRESS_H2_ID_BASE
-                    || conn.legs != 0u64
-                    || !front_writer_is_shared_stream(group, id) {
-                    return h1_refuse(mut group, id, take conn, 403u16, true, mut dest)
-                }
-                let proxied = match view conn.edge {
-                    Some(held) => match view held.1 {
-                        Some(b) => match b.security {
-                            HostTls(_) => Some(false),
-                            ProxyTls(_) => Some(true),
-                            NoTls => None,
-                        },
-                        None => None,
-                    },
-                    None => None,
-                }
-                let Some(proxied) = proxied else {
-                    return h1_refuse(mut group, id, take conn, 403u16, true, mut dest)
-                }
-                let (carrier, end) = match protected_opening(conn.buffered, head) {
-                    Ok(parsed) => parsed,
-                    Error(
-                        status,
-                    ) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
-                }
-                if proxied {
-                    let named = match edge_authority(conn.buffered, head) {
-                        Ok(take found) => take found,
-                        Error(
-                            status,
-                        ) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
-                    }
-                    name_proxied_connection(mut group, id, named.name)
-                }
-                let data = clone(key)
-                if list.len(conn.buffered) < end {
-                    let remaining = end - list.len(conn.buffered)
-                    let EdgeRequestPolicy(guard: take guard, ..) = take accepted_policy
-                    head_box.progress = ReadingHandoff(take data, end, take guard)
-                    conn.phase = H1Head(take head_box)
-                    map.insert(mut group.clients.h1_readers, id, take conn)
-                    h1_set_credit(mut group, id, remaining)
-                    return true
-                }
-                return h1_open_protected(
-                    mut group,
-                    id,
-                    take conn,
-                    head,
-                    deadline,
-                    carrier,
-                    take data,
-                    mut dest,
-                )
-            }
         }
         policy = Some(take accepted_policy)
     }
@@ -577,7 +451,7 @@ fn h1_admitted(
                 mut dest,
             ),
         },
-        PlaceTarget(take key, prefix) => {
+        PlaceTarget(take key, prefix, take suffix) => {
             conn.legs += 1u64
             let serial = conn.legs
             h1_strip_place_prefix(mut opening.uri, mut conn.buffered, head.target.start, prefix)
@@ -591,6 +465,8 @@ fn h1_admitted(
                     if request_place(
                         route,
                         take key,
+                        take suffix,
+                        site_protocol(opening.uri),
                         PlaceReplyH1(id, serial, route.origin, channel.sender(group.events)),
                     ) {
                         conn
@@ -644,52 +520,6 @@ fn h1_admitted(
             mut dest,
         ),
     }
-}
-
-fn h1_open_protected(
-    mut group: EdgeTransportLoop,
-    id: u64,
-    take owned: FrontH1Conn,
-    head: std.http1.Head,
-    deadline: u64,
-    carrier: WirePath,
-    take key: Bytes,
-    mut dest: FrontDestination,
-) -> bool waits {
-    let mut conn = take owned
-    let mut data = take key
-    if carrier == Http {
-        let (
-            Some(manifest),
-            Some(origin),
-        ) = (
-            manifest_ask(conn.buffered, head),
-            std.http_origin.canonical_origin(conn.buffered, view head),
-        ) else {
-            return h1_refuse(mut group, id, take conn, 400u16, true, mut dest)
-        }
-        let ask = PageAsk(manifest, clone(origin))
-        list.append(mut data, conn.buffered)
-        conn.phase = H1Browser(1u64, deadline, take ask, false)
-    } else if carrier == DirectWire {
-        list.append(mut data, conn.buffered)
-        conn.phase = H1ProtectedHead(1u64, deadline, Unopened)
-    } else {
-        let request = match browser_parse(conn.buffered, head, carrier) {
-            Ok(take value) => take value,
-            Error(status) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
-        }
-        let Ok(packet) = browser_packet(request) else {
-            return h1_refuse(mut group, id, take conn, 413u16, true, mut dest)
-        }
-        list.append(mut data, packet)
-        conn.phase = H1Browser(1u64, deadline, SiteAsk(request.method), false)
-    }
-    conn.buffered = list.new()
-    conn.legs = 1u64
-    tell_launcher(mut group, INGRESS_OPENING, id, 1u64, take data)
-    map.insert(mut group.clients.h1_readers, id, take conn)
-    true
 }
 
 fn h1_admitting(progress: H1HeadProgress) -> bool noalloc {
@@ -746,9 +576,6 @@ fn h1_on_place_found(
         H1Resolving(r) if r.serial == serial => {},
         runner.H1Head(..)
             | runner.H1Resolving(..)
-            | runner.H1Browser(..)
-            | runner.H1ProtectedHead(..)
-            | runner.H1ProtectedHello(..)
             | runner.H1Direct(..)
             | runner.H1Relayed(..)
             | runner.H1Upgraded(..)
@@ -764,6 +591,11 @@ fn h1_on_place_found(
         return true
     }
     let H1ResolvingState(opening: take opening, ex: take ex, ..) = box.unbox(take res_box)
+    let asked = match view ex.policy {
+        Some(p) => Some(clone(p.asked)),
+        None => None,
+    }
+    let (take answer, take hold) = admit_publication(group.routing, asked, take answer)
     let port = match take answer {
         PlaceLive(take live, _) => take live,
         EdgeAdmitted(_)
@@ -781,7 +613,8 @@ fn h1_on_place_found(
             front_direct_reply_http1(front_place_reply(RefusedStopped)),
             mut dest,
         ),
-        PlaceUnknown => return h1_answer_close(
+        PlacePublished(..)
+            | PlaceUnknown => return h1_answer_close(
             mut group,
             id,
             take conn,
@@ -794,6 +627,7 @@ fn h1_on_place_found(
         map.insert(mut group.clients.h1_readers, id, take conn)
         return h1_finish(mut group, id, mut dest)
     }
+    h1_keep_publication(mut group, id, take hold)
     if !front_writer_start_leg(mut group, id, leg_id, serial, channel.sender(port)) {
         map.insert(mut group.clients.h1_readers, id, take conn)
         return h1_finish(mut group, id, mut dest)
@@ -902,9 +736,6 @@ fn h1_resume_leg(
             H1Upgraded(_, Some(rem), _) => rem.1 == leg,
             runner.H1Head(..)
                 | runner.H1Resolving(..)
-                | runner.H1Browser(..)
-                | runner.H1ProtectedHead(..)
-                | runner.H1ProtectedHello(..)
                 | runner.H1Direct(..)
                 | runner.H1Relayed(..)
                 | runner.H1Upgraded(_, None | Some(..), _)
@@ -1495,21 +1326,6 @@ fn h1_on_order(
             map.insert(mut group.clients.h1_readers, id, take conn)
             true
         },
-        H1Browser(a, b, take c, d) => {
-            conn.phase = H1Browser(a, b, take c, d)
-            map.insert(mut group.clients.h1_readers, id, take conn)
-            true
-        },
-        H1ProtectedHead(a, b, c) => {
-            conn.phase = H1ProtectedHead(a, b, c)
-            map.insert(mut group.clients.h1_readers, id, take conn)
-            true
-        },
-        H1ProtectedHello(a, b, c, take d) => {
-            conn.phase = H1ProtectedHello(a, b, c, take d)
-            map.insert(mut group.clients.h1_readers, id, take conn)
-            true
-        },
         H1Direct(take b) => {
             conn.phase = H1Direct(take b)
             map.insert(mut group.clients.h1_readers, id, take conn)
@@ -1581,80 +1397,6 @@ fn h1_on_shared_piece(
     }
     let mut conn = take held
     match replace(mut conn.phase, H1Ending) {
-        H1ProtectedHello(serial, expiry, begun, take held_decoder) => {
-            let mut decoder = take held_decoder
-            let mut cursor = 0u64
-            let step = if begun {
-                Begun
-            } else {
-                Opening
-            }
-            h1_set_credit(mut group, id, 0u64)
-            if is_eof {
-                conn.phase = H1ProtectedHead(serial, expiry, step)
-                map.insert(mut group.clients.h1_readers, id, take conn)
-                h1_cut_protected(mut group, id, serial)
-                return true
-            }
-            let mut refused = 4401u16
-            while host.mono_ns(group.clock) < expiry {
-                match std.websocket.next(mut decoder, piece, mut cursor) {
-                    Need => {
-                        conn.phase = H1ProtectedHello(serial, expiry, begun, take decoder)
-                        map.insert(mut group.clients.h1_readers, id, take conn)
-                        let maximum = protected_hello_max(group.limits.frame)
-                        h1_set_credit(mut group, id, maximum)
-                        return true
-                    },
-                    Message(take frame) => {
-                        conn.buffered = clone(list.slice(piece, cursor, list.len(piece)))
-                        tell_launcher(mut group, INGRESS_HELLO, id, serial, take frame)
-                        conn.phase = H1ProtectedHead(serial, expiry, step)
-                        map.insert(mut group.clients.h1_readers, id, take conn)
-                        return true
-                    },
-                    std.websocket.Closed(control) => {
-                        // RFC 6455 section 5.5.1: answer with the code the client sent.
-                        let mut reply = b"\x88"
-                        list.push(mut reply, (int.truncate(control.len) : u8))
-                        std.websocket.control(control, mut reply)
-                        conn.phase = H1ProtectedHead(serial, expiry, step)
-                        map.insert(mut group.clients.h1_readers, id, take conn)
-                        if front_writer_order(mut group, id, CloseFrame(take reply, true)) {
-                            h1_protected_closing(mut group, id, None)
-                        } else {
-                            h1_cut_protected(mut group, id, serial)
-                        }
-                        return true
-                    },
-                    std.websocket.Reject(code) => {
-                        refused = code
-                        break
-                    },
-                    std.websocket.Ping(control) => {
-                        if !front_writer_pong(mut group, id, control) {
-                            conn.phase = H1ProtectedHead(serial, expiry, step)
-                            map.insert(mut group.clients.h1_readers, id, take conn)
-                            h1_cut_protected(mut group, id, serial)
-                            return true
-                        }
-                    },
-                    std.websocket.Pong(_) => {},
-                    std.websocket.Text(_) => {
-                        refused = 1003u16
-                        break
-                    },
-                    std.websocket.Ended => {
-                        refused = 1002u16
-                        break
-                    },
-                }
-            }
-            conn.phase = H1ProtectedHead(serial, expiry, step)
-            map.insert(mut group.clients.h1_readers, id, take conn)
-            h1_close_protected(mut group, id, serial, refused, true)
-            true
-        },
         H1Framed(session, None) => {
             conn.phase = H1Framed(session, None)
             map.insert(mut group.clients.h1_readers, id, take conn)
@@ -1695,37 +1437,6 @@ fn h1_on_shared_piece(
                 return h1_refuse(mut group, id, take conn, 400u16, true, mut dest)
             }
             list.append(mut conn.buffered, piece)
-            if let ReadingHandoff(_, end, _) = view head_box.progress {
-                if list.len(conn.buffered) < end {
-                    let remaining = end - list.len(conn.buffered)
-                    conn.phase = H1Head(take head_box)
-                    map.insert(mut group.clients.h1_readers, id, take conn)
-                    h1_set_credit(mut group, id, remaining)
-                    return true
-                }
-                h1_set_credit(mut group, id, 0u64)
-                if list.len(conn.buffered) != end {
-                    return h1_refuse(mut group, id, take conn, 400u16, true, mut dest)
-                }
-                let H1HeadState(
-                    progress: ReadingHandoff(take key, _, _),
-                    head: take head,
-                    deadline,
-                    ..,
-                ) = box.unbox(take head_box) else {
-                    return false
-                }
-                return h1_open_protected(
-                    mut group,
-                    id,
-                    take conn,
-                    head,
-                    deadline,
-                    BrowserHandoff,
-                    take key,
-                    mut dest,
-                )
-            }
             if let AdmittingHead(_) = view head_box.progress {
                 conn.phase = H1Head(take head_box)
                 map.insert(mut group.clients.h1_readers, id, take conn)
@@ -1889,16 +1600,6 @@ fn h1_on_shared_piece(
             map.insert(mut group.clients.h1_readers, id, take conn)
             true
         },
-        H1Browser(a, b, take c, d) => {
-            conn.phase = H1Browser(a, b, take c, d)
-            map.insert(mut group.clients.h1_readers, id, take conn)
-            true
-        },
-        H1ProtectedHead(a, b, c) => {
-            conn.phase = H1ProtectedHead(a, b, c)
-            map.insert(mut group.clients.h1_readers, id, take conn)
-            true
-        },
     }
 }
 
@@ -1913,9 +1614,6 @@ fn h1_deadlines(mut group: EdgeTransportLoop, mut dest: FrontDestination) -> u64
         let deadline = match view conn.phase {
             H1Head(h) => h.deadline,
             H1Resolving(r) => r.deadline,
-            H1Browser(_, expiry, ..)
-                | H1ProtectedHead(_, expiry, _)
-                | H1ProtectedHello(_, expiry, ..) => expiry,
             H1Direct(d) if !d.ex.body_done => d.body_deadline,
             H1Relayed(r) if !r.reuse_asked && !r.ex.body_done => r.body_deadline,
             runner.H1Direct(..)
@@ -1940,18 +1638,6 @@ fn h1_deadlines(mut group: EdgeTransportLoop, mut dest: FrontDestination) -> u64
         }
         let mut conn = take held
         match replace(mut conn.phase, H1Ending) {
-            H1Browser(serial, expiry, ..)
-                | H1ProtectedHead(serial, expiry, Unopened | Opening | Closing(_))
-                | H1ProtectedHello(serial, expiry, false, _) => {
-                conn.phase = H1ProtectedHead(serial, expiry, Unopened)
-                map.insert(mut group.clients.h1_readers, id, take conn)
-                h1_cut_protected(mut group, id, serial)
-            },
-            H1ProtectedHead(serial, expiry, Begun) | H1ProtectedHello(serial, expiry, true, _) => {
-                conn.phase = H1ProtectedHead(serial, expiry, Begun)
-                map.insert(mut group.clients.h1_readers, id, take conn)
-                h1_close_protected(mut group, id, serial, 4401u16, true)
-            },
             H1Resolving(_) => {
                 let _ = h1_answer_close(
                     mut group,
@@ -2005,352 +1691,4 @@ fn h1_remove_reader(mut group: EdgeTransportLoop, id: u64) waits {
         let _ = host.shared_remove(mut shared, front_key(SharedH1(id)))
     }
     drop(take held)
-}
-
-fn h1_cut_protected(mut group: EdgeTransportLoop, id: u64, serial: u64) waits {
-    let Some((held, take why)) = h1_protected_end(group, id) else {
-        return
-    }
-    if held != serial || !front_writer_is_shared_stream(group, id) {
-        return
-    }
-    h1_set_credit(mut group, id, 0u64)
-    let stopped = front_abort_origin(mut group, id)
-    let _ = remove_front_transport(mut group, id, false)
-    if stopped {
-        tell_launcher(mut group, INGRESS_STOPPED, id, serial, take why)
-    }
-}
-
-// The connection only waits for its last frame, which the writer holds under its own deadline.
-fn h1_protected_closing(mut group: EdgeTransportLoop, id: u64, why: Option[u16]) {
-    let Some(take held) = map.remove(mut group.clients.h1_readers, id) else {
-        return
-    }
-    let mut conn = take held
-    let owner = if let H1ProtectedHead(serial, expiry, _)
-        | H1ProtectedHello(serial, expiry, ..) = view conn.phase {
-        Some((serial, expiry))
-    } else {
-        None
-    }
-    if let Some((serial, expiry)) = owner {
-        conn.phase = H1ProtectedHead(serial, expiry, Closing(why))
-    }
-    map.insert(mut group.clients.h1_readers, id, take conn)
-}
-
-/// A message passed the listener's size limit (RFC 6455 section 7.4.1).
-const CLOSE_TOO_BIG: u16 = 1009
-
-/// The host has no room. Before the 101 it becomes the HTTP answer 503.
-const CLOSE_NO_ROOM: u16 = 1013
-
-fn h1_opening_refusal(code: u16) -> Option[PlaceRefusal] noalloc {
-    if code == CLOSE_NO_ROOM {
-        Some(RefusedBusy)
-    } else if code == CLOSE_OPENINGS_FULL {
-        Some(RefusedOpenings)
-    } else {
-        None
-    }
-}
-
-fn h1_protected_unopened(phase: H1Phase, serial: u64) -> bool noalloc {
-    if let H1ProtectedHead(held, _, Unopened) = view phase {
-        held == serial
-    } else {
-        false
-    }
-}
-
-// Ends a session from the host's side. Output not yet on the wire is dropped, because the
-// permission for it may be gone. A connection that cannot take a Close now is cut, and so is
-// one before its 101, unless its opening can still be answered. `own` says that no order from
-// the launcher asked for this.
-fn h1_close_protected(
-    mut group: EdgeTransportLoop,
-    id: u64,
-    serial: u64,
-    code: u16,
-    own: bool,
-) waits {
-    let Some(conn) = map.get(group.clients.h1_readers, id) else {
-        return
-    }
-    if let H1Browser(held, deadline, ask, false) = view conn.phase {
-        if held == serial {
-            if let Some(take reply) = browser_refusal(ask, code) {
-                let expires = int.saturating_add(host.wall_ms(group.clock), 1000u64)
-                h1_browser_send(mut group, id, serial, deadline, expires, take reply)
-                return
-            }
-        }
-    }
-    let step = if let H1ProtectedHead(held, _, step) = view conn.phase {
-        if held == serial {
-            step
-        } else {
-            Unopened
-        }
-    } else if let H1ProtectedHello(held, _, true, _) = view conn.phase {
-        if held == serial {
-            Begun
-        } else {
-            Unopened
-        }
-    } else {
-        Unopened
-    }
-    match step {
-        Closing(_) => return,
-        Begun | Opening => {
-            h1_set_credit(mut group, id, 0u64)
-            let why = if own {
-                Some(code)
-            } else {
-                None
-            }
-            h1_protected_closing(mut group, id, why)
-            if front_writer_last_frame(mut group, id, front_close_frame(code)) {
-                return
-            }
-        },
-        Unopened => if h1_protected_unopened(conn.phase, serial) {
-            if let Some(why) = h1_opening_refusal(code) {
-                h1_set_credit(mut group, id, 0u64)
-                h1_protected_closing(mut group, id, None)
-                let refusal = front_direct_reply_http1(front_place_reply(why))
-                if front_writer_last_frame(mut group, id, take refusal) {
-                    return
-                }
-            }
-        },
-    }
-    h1_cut_protected(mut group, id, serial)
-}
-
-// std.websocket payload caps are powers of two; the group frame is a byte budget.
-// A protected Hello takes the largest power of two inside that budget.
-fn protected_hello_max(frame: u64) -> u64 noalloc {
-    let mut cap = 1u64
-    while cap <= frame / 2u64 {
-        cap = cap * 2u64
-    }
-    cap
-}
-
-fn h1_upgrade_protected(
-    mut group: EdgeTransportLoop,
-    id: u64,
-    serial: u64,
-    take head: Bytes,
-) waits {
-    let expiry = match map.get(group.clients.h1_readers, id) {
-        Some(conn) => match view conn.phase {
-            H1ProtectedHead(s, deadline, Unopened) if s == serial => deadline,
-            runner.H1Head(..)
-                | runner.H1Resolving(..)
-                | runner.H1Browser(..)
-                | runner.H1ProtectedHead(..)
-                | runner.H1ProtectedHello(..)
-                | runner.H1Direct(..)
-                | runner.H1Relayed(..)
-                | runner.H1Upgraded(..)
-                | runner.H1Framed(..)
-                | runner.H1Ending => return,
-        },
-        None => return,
-    }
-    if host.mono_ns(group.clock) >= expiry
-        || !front_writer_order(mut group, id, WriteFrame(id, take head)) {
-        h1_cut_protected(mut group, id, serial)
-        return
-    }
-    let maximum = protected_hello_max(group.limits.frame)
-    if let Some(take held) = map.remove(mut group.clients.h1_readers, id) {
-        let mut conn = take held
-        conn
-            .phase = H1ProtectedHello(
-            serial,
-            expiry,
-            false,
-            box.new(std.websocket.decoder(Server, maximum)),
-        )
-        map.insert(mut group.clients.h1_readers, id, take conn)
-    }
-    h1_set_credit(mut group, id, maximum)
-}
-
-// Only a correlated answer restores one read. Keep bytes after the first
-// complete message here until the relay has consumed that message.
-fn h1_output_protected(
-    mut group: EdgeTransportLoop,
-    id: u64,
-    serial: u64,
-    expires: u64,
-    take data: Bytes,
-) waits {
-    let deadline = match map.get(group.clients.h1_readers, id) {
-        Some(conn) => match view conn.phase {
-            H1ProtectedHead(s, end, Opening | Begun) if s == serial => end,
-            runner.H1Head(..)
-                | runner.H1Resolving(..)
-                | runner.H1Browser(..)
-                | runner.H1ProtectedHead(..)
-                | runner.H1ProtectedHello(..)
-                | runner.H1Direct(..)
-                | runner.H1Relayed(..)
-                | runner.H1Upgraded(..)
-                | runner.H1Framed(..)
-                | runner.H1Ending => return,
-        },
-        None => return,
-    }
-    let clock = group.clock
-    let release = FrontRelease(auth_end: Some(expires), guarded: false, starts_frame: true)
-    if host.mono_ns(clock) >= deadline
-        || host.wall_ms(clock) >= expires
-        || list.len(data) == 0u64
-        || list.len(data) > INGRESS_MAX_FRAME
-        || !front_writer_order(mut group, id, WriteUnit(id, release, take data, 0u64)) {
-        h1_cut_protected(mut group, id, serial)
-        return
-    }
-    let maximum = protected_hello_max(group.limits.frame)
-    let expiry = std.stream.release_deadline(clock, Some(expires), 18446744073709551615u64)
-    let Some(take held) = map.remove(mut group.clients.h1_readers, id) else {
-        return
-    }
-    let mut conn = take held
-    let tail = replace(mut conn.buffered, list.new())
-    conn
-        .phase = H1ProtectedHello(
-        serial,
-        expiry,
-        true,
-        box.new(std.websocket.decoder(Server, maximum)),
-    )
-    map.insert(mut group.clients.h1_readers, id, take conn)
-    if list.len(tail) == 0u64 {
-        h1_set_credit(mut group, id, maximum)
-    } else {
-        let mut dest = ThroughLanes
-        let _ = h1_on_shared_piece(mut group, id, tail, false, mut dest)
-    }
-}
-
-// A change of an open view, or a later end of the permission. It takes no read turn: the client may be silent, or may wait for
-// the answer to a frame it sent. A client that does not read is ended before the changes that
-// wait for it pass one frame's limit, and gets the whole value when it opens again.
-fn h1_push_protected(
-    mut group: EdgeTransportLoop,
-    id: u64,
-    serial: u64,
-    expires: u64,
-    take data: Bytes,
-) waits {
-    let deadline = match map.get(group.clients.h1_readers, id) {
-        Some(conn) => match view conn.phase {
-            H1ProtectedHead(s, end, Begun)
-                | H1ProtectedHello(s, end, true, _) if s == serial => end,
-            runner.H1Head(..)
-                | runner.H1Resolving(..)
-                | runner.H1Browser(..)
-                | runner.H1ProtectedHead(..)
-                | runner.H1ProtectedHello(..)
-                | runner.H1Direct(..)
-                | runner.H1Relayed(..)
-                | runner.H1Upgraded(..)
-                | runner.H1Framed(..)
-                | runner.H1Ending => return,
-        },
-        None => return,
-    }
-    if front_writer_waiting(group, id) + list.len(data) > INGRESS_MAX_FRAME {
-        h1_close_protected(mut group, id, serial, CLOSE_NO_ROOM, true)
-        return
-    }
-    let clock = group.clock
-    let release = FrontRelease(auth_end: Some(expires), guarded: false, starts_frame: true)
-    if host.mono_ns(clock) >= deadline
-        || host.wall_ms(clock) >= expires
-        || list.len(data) == 0u64
-        || !front_writer_order(mut group, id, WriteUnit(id, release, take data, 0u64)) {
-        h1_cut_protected(mut group, id, serial)
-        return
-    }
-    let expiry = std.stream.release_deadline(clock, Some(expires), 18446744073709551615u64)
-    let Some(take held) = map.remove(mut group.clients.h1_readers, id) else {
-        return
-    }
-    let mut conn = take held
-    match conn.phase {
-        H1ProtectedHead(_, mut end, _) | H1ProtectedHello(_, mut end, ..) => {
-            end = expiry
-        },
-        runner.H1Head(..)
-            | runner.H1Resolving(..)
-            | runner.H1Browser(..)
-            | runner.H1Direct(..)
-            | runner.H1Relayed(..)
-            | runner.H1Upgraded(..)
-            | runner.H1Framed(..)
-            | runner.H1Ending => {},
-    }
-    map.insert(mut group.clients.h1_readers, id, take conn)
-}
-
-fn h1_browser_reply(
-    mut group: EdgeTransportLoop,
-    id: u64,
-    serial: u64,
-    expires: u64,
-    take data: Bytes,
-) waits {
-    let (deadline, rendered) = match map.get(group.clients.h1_readers, id) {
-        Some(conn) => match view conn.phase {
-            H1Browser(s, end, ask, false) if s == serial => (end, render_browser_answer(ask, data)),
-            runner.H1Head(..)
-                | runner.H1Resolving(..)
-                | runner.H1Browser(..)
-                | runner.H1ProtectedHead(..)
-                | runner.H1ProtectedHello(..)
-                | runner.H1Direct(..)
-                | runner.H1Relayed(..)
-                | runner.H1Upgraded(..)
-                | runner.H1Framed(..)
-                | runner.H1Ending => return,
-        },
-        None => return,
-    }
-    let Ok(take reply) = take rendered else {
-        h1_cut_protected(mut group, id, serial)
-        return
-    }
-    h1_browser_send(mut group, id, serial, deadline, expires, take reply)
-}
-
-fn h1_browser_send(
-    mut group: EdgeTransportLoop,
-    id: u64,
-    serial: u64,
-    deadline: u64,
-    expires: u64,
-    take reply: Bytes,
-) waits {
-    if host.mono_ns(group.clock) >= deadline
-        || host.wall_ms(group.clock) >= expires
-        || !front_writer_order(mut group, id, AnswerClose(take reply, Some(expires))) {
-        h1_cut_protected(mut group, id, serial)
-        return
-    }
-    if let Some(take held) = map.remove(mut group.clients.h1_readers, id) {
-        let mut conn = take held
-        if let H1Browser(_, mut end, _, mut answered) = conn.phase {
-            end = std.stream.release_deadline(group.clock, Some(expires), deadline)
-            answered = true
-        }
-        map.insert(mut group.clients.h1_readers, id, take conn)
-    }
 }

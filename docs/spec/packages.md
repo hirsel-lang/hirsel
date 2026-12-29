@@ -1623,7 +1623,7 @@ at run time.
 `Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Process`, `Tasks`, `Args`, `RawArgs`, `Secret`,
 `Foreign`, `Exec`, `HostExec`, `ControllingTerminal`, `Cred`, `Compiler`, `Loader`, `Places`, `Ref`, `Seed` and `Telemetry`. `Places` and `Seed`
 are separate kinds: code that reads its own Place's seed reaches `Seed` and not `Places`, which
-creates and reaches class children. Loading an entry or creating a slot
+provides the declared rights over Places in a configuration. Loading an entry or creating a slot
 through a designated pool reaches `Loader` ([PACK-14](packing.md#pack-14-loading-and-calling-an-entry)). Checking through the explicit PACK-3
 capability charges `Compiler`, including through a library. List each kind at most once, in any order; any other
 string is refused (`bad authority`, section 9). A list never narrows a parameter: `Dir` covers

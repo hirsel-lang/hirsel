@@ -11,6 +11,7 @@ pub fn edge_default_policy() -> EdgePolicy {
         body_timeout_ms: None,
         headers: list.new(),
         strip_cookie: false,
+        protocols: Some(HttpAndWire),
     )
 }
 
@@ -32,16 +33,7 @@ pub fn edge_tls(name: String) -> Option[EdgeTls] {
     }
 }
 
-// The name a proxied connection serves is known only from its latest protected opening.
-type EdgeSecurity: send = HostTls(String) | ProxyTls(Option[String]) | NoTls
-
-fn edge_security_name(security: EdgeSecurity) -> Option[String] {
-    match security {
-        HostTls(name) => Some(clone(name)),
-        ProxyTls(name) => clone(name),
-        NoTls => None,
-    }
-}
+type EdgeSecurity: send = HostTls(String) | ProxyTls | NoTls
 
 type EdgeBinding: send {
     routes: Arc[EdgeRoutes],
@@ -80,7 +72,7 @@ fn plain_edge_key(raw: Bytes, head: std.http1.Head, routes: EdgeRoutes) -> Resul
         return Error(400u16)
     }
     let row = match edge_birth_host(routes.items, named, None) {
-        BirthOrigin(row, _) => row,
+        BirthOrigin(row, ..) => row,
         BirthRefused => return Error(404u16),
         NoBirth => {
             let (row, _) = edge_policy_route(routes, named.name, path)?
@@ -114,40 +106,43 @@ fn edge_whole_name(prefix: Option[String]) -> bool {
     }
 }
 
-// The group's own policy for a path that names the group by key, whatever site was dialed.
-// A private fallback closes its hostname and says nothing about the group's paths.
-fn edge_keyed_policy(
-    routes: EdgeRoutes,
-    key: Bytes,
-    path: Bytes,
-) -> Result[Option[(u64, u64)], u16] {
-    let Some(rows) = map.get(routes.groups, key) else {
-        return Ok(None)
+// A prefix that one site of a group keeps private is private for the group, whatever name or
+// key a request uses to reach it.
+fn edge_path_private(routes: EdgeRoutes, group: Bytes, path: Bytes) -> bool {
+    let Some(hidden) = map.get(routes.private, group) else {
+        return false
     }
+    for prefix in hidden {
+        if edge_prefix_matches(string.as_bytes(prefix), path) {
+            return true
+        }
+    }
+    false
+}
+
+// The group's own policy for a path that names the group by key, whatever site was dialed.
+fn edge_keyed_policy(routes: EdgeRoutes, key: Bytes, path: Bytes) -> Option[(u64, u64)] {
+    let rows = map.get(routes.groups, key)?
     let mut width = 0u64
     let mut selected: Option[(u64, u64)] = None
     for i in rows {
         if let EdgeHttp(_, policies) = routes.items[i].forward {
             for j in 0 .. list.len(policies) {
                 let score = edge_prefix_score(policies[j].prefix, path)
-                if policies[j].exposure == Private {
-                    if score != 0u64 && !edge_whole_name(policies[j].prefix) {
-                        return Error(404u16)
-                    }
-                } else if score > width {
+                if policies[j].exposure == Public && score > width {
                     width = score
                     selected = Some((i, j))
                 }
             }
         }
     }
-    Ok(selected)
+    selected
 }
 
 fn edge_route(routes: EdgeRoutes, name: String) -> Option[EdgeForward] {
     let wanted = string.as_bytes(name)
     if let Some(take host) = front_authority(wanted) {
-        if let BirthOrigin(row, _) = edge_birth_host(routes.items, host, None) {
+        if let BirthOrigin(row, ..) = edge_birth_host(routes.items, host, None) {
             return Some(clone(routes.items[row].forward))
         }
         if !string.starts_with(name, "*") {
@@ -255,9 +250,10 @@ type EdgeTarget: send =
     EdgeDirectoryPath(Option[Bytes])
     | EdgeOwn
     | EdgePlace(Bytes)
-    | EdgeBirth(Bytes)
+    | EdgeBirth(Bytes, String)
 
 type EdgeRequestPolicy: send {
+    asked: EdgeSiteAsk,
     peer: Addr,
     target: EdgeTarget,
     body_max: Option[u64],
@@ -283,16 +279,14 @@ fn edge_request_policy(
         Some(take current) => take current,
         None => arc.share(binding.routes),
     }
-    let birth: Option[(u64, Bytes)] = match edge_birth_host(routes.items, named, None) {
-        BirthOrigin(row, take key) => Some((row, take key)),
-        BirthRefused => return Error(404u16),
-        NoBirth => None,
+    let origin = edge_birth_host(routes.items, named, None)
+    if let BirthRefused = origin {
+        return Error(404u16)
     }
-    let FrontAuthority(name: take name, ..) = take named
     if let HostTls(sni) = binding.security {
-        if !std.http1.equal_ascii(string.as_bytes(sni), string.as_bytes(name)) {
+        if !std.http1.equal_ascii(string.as_bytes(sni), string.as_bytes(named.name)) {
             return Error(
-                if option.is_none(birth) && names_birth(sni) {
+                if let NoBirth = origin && names_birth(sni) {
                     404u16
                 } else {
                     421u16
@@ -302,52 +296,116 @@ fn edge_request_policy(
     }
     let uri = list.slice(raw, head.target.start, head.target.end)
     let end = uri_path_end(uri)
-    let path = list.slice(uri, 0u64, end)
-    if !std.edge_claim.canonical_path(path)
+    if !std.edge_claim.canonical_path(list.slice(uri, 0u64, end))
         || option.is_some(list.find_byte(uri, end, list.len(uri), b'#')) {
         return Error(400u16)
     }
-    let (row, policy_index, born) = match take birth {
-        Some((row, take key)) => (row, 0u64, Some(take key)),
-        None => {
-            let (row, policy) = edge_policy_route(routes, name, path)?
-            (row, policy, None)
-        },
+    let method = list.slice(raw, head.method.start, head.method.end)
+    let chosen = edge_select(routes, take origin, named.name, method, uri)?
+    let asked = EdgeSiteAsk(
+        version: routes.version,
+        name: take named,
+        method: clone(method),
+        uri: clone(uri),
+        served: clone(chosen.served),
+    )
+    edge_admit(binding, raw, head, peer, clock, routes, take chosen, take asked)
+}
+
+// Which rules answer a request. `site` is the policy of the name dialed and `limits` the one
+// for the path the destination receives, each a route and a policy of the table. `served` is
+// the destination group, or the birth when the name is a birth origin.
+type EdgeSelection {
+    site: (u64, u64),
+    limits: (u64, u64),
+    served: Bytes,
+    suffix: Option[String],
+}
+
+/// What a request asked for, so that the table current when its Place answers decides again.
+/// The Place may have been asleep.
+type EdgeSiteAsk: send {
+    version: u64,
+    name: FrontAuthority,
+    method: Bytes,
+    uri: Bytes,
+    served: Bytes,
+}
+
+fn edge_select(
+    routes: EdgeRoutes,
+    take origin: BirthHost,
+    name: String,
+    method: Bytes,
+    uri: Bytes,
+) -> Result[EdgeSelection, u16] {
+    let end = uri_path_end(uri)
+    let site = match take origin {
+        BirthOrigin(
+            row,
+            take key,
+            take suffix,
+        ) => return Ok(EdgeSelection(
+            site: (row, 0u64),
+            limits: (row, 0u64),
+            served: take key,
+            suffix: Some(take suffix),
+        )),
+        BirthRefused => return Error(404u16),
+        NoBirth => edge_policy_route(routes, name, list.slice(uri, 0u64, end))?,
     }
-    let EdgeHttp(key, policies) = routes.items[row].forward else {
+    let EdgeHttp(group, policies) = routes.items[site.0].forward else {
         return Error(421u16)
     }
-    let p = policies[policy_index]
-    let mut named_place: Option[(Bytes, u64)] = None
-    if option.is_none(born) && option.is_none(p.prefix) {
-        if let PlaceTarget(take relayed, at) = place_target(uri) {
-            named_place = Some((take relayed, at))
-        }
-    }
-    let headers = match named_place {
-        Some((relayed, _)) => edge_trusted_headers(routes, relayed, p),
-        None => edge_trusted_headers(routes, key, p),
-    }
-    if let Some((relayed, at)) = named_place {
-        if let Some((i, j)) = edge_keyed_policy(routes, relayed, list.slice(uri, at, end))? {
-            if let EdgeHttp(_, rules) = routes.items[i].forward {
-                return edge_admit(
-                    binding,
-                    raw,
-                    head,
-                    peer,
-                    clock,
-                    key,
-                    p,
-                    relayed,
-                    rules[j],
-                    take headers,
-                    None,
-                )
+    let mut limits = site
+    let mut served = clone(group)
+    let mut start = 0u64
+    if option.is_none(policies[site.1].prefix) {
+        if let PlaceTarget(take relayed, at, _) = place_target(uri) {
+            if let Some(keyed) = edge_keyed_policy(routes, relayed, list.slice(uri, at, end)) {
+                limits = keyed
             }
+            served = take relayed
+            start = at
         }
     }
-    edge_admit(binding, raw, head, peer, clock, key, p, key, p, take headers, take born)
+    let EdgeHttp(_, rules) = routes.items[limits.0].forward else {
+        return Error(421u16)
+    }
+    let rule = rules[limits.1]
+    // The ingress answers a certificate challenge itself.
+    if option.is_none(acme_http01_token(uri)) {
+        let path = list.slice(uri, start, list.len(uri))
+        if edge_path_private(routes, served, list.slice(uri, start, end))
+            || !protocols_serve(rule.protocols, site_protocol(path)) {
+            return Error(404u16)
+        }
+    }
+    if !rule.allow_query && end != list.len(uri) {
+        return Error(400u16)
+    }
+    let mut allowed = list.is_empty(rule.methods)
+    for m in rule.methods {
+        allowed = allowed || string.as_bytes(m) == method
+    }
+    if !allowed {
+        return Error(405u16)
+    }
+    Ok(EdgeSelection(site, limits, served: take served, suffix: None))
+}
+
+fn edge_still_serves(routing: Option[FrontRouting], asked: EdgeSiteAsk) -> bool {
+    let Some(take routes) = front_origin_routes(routing) else {
+        return true
+    }
+    if routes.version == asked.version {
+        return true
+    }
+    let origin = edge_birth_host(routes.items, asked.name, None)
+    match edge_select(routes, take origin, asked.name.name, asked.method, asked.uri) {
+        Ok(now) => now.served == asked.served,
+        Error(_) => false,
+    }
 }
 
 fn edge_trusted_headers(
@@ -401,33 +459,29 @@ fn edge_client(
     Ok(source)
 }
 
-// `site` is the policy of the site dialed. `limits` governs the path the Place receives and
-// `counted` is its group: they are another group's when the request names that group by key.
 fn edge_admit(
     binding: EdgeBinding,
     raw: Bytes,
     head: std.http1.Head,
     peer: Addr,
     clock: Clock,
-    key: Bytes,
-    site: CompiledEdgePolicy,
-    counted: Bytes,
-    limits: CompiledEdgePolicy,
-    take peer_headers: List[String],
-    take born: Option[Bytes],
+    routes: EdgeRoutes,
+    take chosen: EdgeSelection,
+    take asked: EdgeSiteAsk,
 ) -> Result[EdgeRequestPolicy, u16] waits {
-    let uri = list.slice(raw, head.target.start, head.target.end)
-    if !limits.allow_query && uri_path_end(uri) != list.len(uri) {
-        return Error(400u16)
+    let EdgeHttp(key, sites) = routes.items[chosen.site.0].forward else {
+        return Error(421u16)
     }
-    let mut allowed = list.len(limits.methods) == 0u64
-    for m in limits.methods {
-        if string.as_bytes(m) == list.slice(raw, head.method.start, head.method.end) {
-            allowed = true
-        }
+    let EdgeHttp(_, rules) = routes.items[chosen.limits.0].forward else {
+        return Error(421u16)
     }
-    if !allowed {
-        return Error(405u16)
+    let site = sites[chosen.site.1]
+    let limits = rules[chosen.limits.1]
+    let EdgeSelection(served: take served, suffix: take suffix, ..) = take chosen
+    let counted: Bytes = if option.is_some(suffix) {
+        clone(key)
+    } else {
+        clone(served)
     }
     let mut authenticated = false
     let maximum = match limits.body_max {
@@ -464,8 +518,8 @@ fn edge_admit(
         None
     }
     let attached = binding.attached && binding.owner == key
-    let target: EdgeTarget = if let Some(take child) = take born {
-        EdgeBirth(take child)
+    let target: EdgeTarget = if let Some(take named) = take suffix {
+        EdgeBirth(take served, take named)
     } else if option.is_none(site.prefix) {
         let destination: Option[Bytes] = if attached {
             None
@@ -483,11 +537,12 @@ fn edge_admit(
         None => Never,
     }
     Ok(EdgeRequestPolicy(
+        asked: take asked,
         peer: source,
         target: take target,
         body_max: limits.body_max,
         body_until: until,
-        peer_headers: take peer_headers,
+        peer_headers: edge_trusted_headers(routes, counted, site),
         response: EdgeResponsePolicy(
             fields: clone(site.headers),
             no_store: authenticated,
@@ -800,24 +855,19 @@ fn front_filter_request_opt(
     edge_rewrite_head(mut raw, head, omit, b"")
 }
 
-// The one birth-label target refusal every protocol (H1, H2, H3) runs before
-// admitting a PlaceTarget: unprotected requests targeting a birth label always get 403.
+// The one target refusal every protocol (H1, H2, H3) runs before it answers: a certificate
+// challenge is served only to the methods of its protocol.
 fn front_target_refused(target: FrontTarget, method: Bytes) -> Option[u16] noalloc {
     if let ChallengeTarget(_) = target {
         if !acme_http_method(method) {
             return Some(405u16)
         }
     }
-    if let PlaceTarget(key, _) = target {
-        if birth_label(key) {
-            return Some(403u16)
-        }
-    }
     None
 }
 
 fn place_relay_inert(target: FrontTarget) -> bool {
-    if let PlaceTarget(_, prefix) = target {
+    if let PlaceTarget(_, prefix, _) = target {
         prefix != 0u64
     } else {
         false
@@ -983,15 +1033,15 @@ fn edge_policy_target(target: EdgeTarget, uri: Bytes) -> FrontTarget {
     match target {
         EdgeDirectoryPath(default) => match place_target(uri) {
             OwnTarget => match default {
-                Some(group) => PlaceTarget(clone(group), 0u64),
+                Some(group) => PlaceTarget(clone(group), 0u64, list.new()),
                 None => OwnTarget,
             },
             NoPlaceTarget => NoPlaceTarget,
-            PlaceTarget(take g, n) => PlaceTarget(take g, n),
+            PlaceTarget(take g, n, take suffix) => PlaceTarget(take g, n, take suffix),
             ChallengeTarget(take c) => ChallengeTarget(take c),
         },
         EdgeOwn => OwnTarget,
-        EdgePlace(group) => PlaceTarget(clone(group), 0u64),
-        EdgeBirth(key) => birth_target(key, uri),
+        EdgePlace(group) => PlaceTarget(clone(group), 0u64, list.new()),
+        EdgeBirth(key, suffix) => birth_target(key, suffix, uri),
     }
 }

@@ -55,7 +55,6 @@ export declare class OrderedDispatch {
     private key;
     private clampDeadline;
     private callStart;
-    private argumentLimit;
     private validIssueRow;
     private validSettleRow;
     private validReceiptRow;

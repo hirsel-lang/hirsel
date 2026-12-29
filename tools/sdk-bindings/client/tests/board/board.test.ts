@@ -12,7 +12,7 @@ import {RECOVERY_VERSION, StorageVersion} from '../../client/live.js';
 import {local, rule, type Answer, type Coverage, type Mode, type Scope} from '../../client/local.js';
 import {boardRules, cardAt, cardIds, commentBodies, commentsIn, countByColumn, idsBetween, search, tallyRules, tallyValue,
   type BoardQuery, type Card, type Move, type Rename, type WindowQuery} from './board.ts';
-import {Hirsel17, served} from './hirsel17.ts';
+import {callerOf, Hirsel17, served} from './hirsel17.ts';
 import {Loopback, artifact, RealInstallation} from './real-client.ts';
 import {BatchTrace, checkDisplay, type Visible} from './trace.ts';
 import {coverWindowLaws} from './cover-window.ts';
@@ -341,6 +341,7 @@ async function revoke(open: Open) {
 test('[hirsel.17] PR03: X revokes Y\'s read through the roster; Y loses the rows and the pin, keeps its work', () => revoke(durable));
 
 test('[hirsel.17] IS06: a read-only member pins the board, and every write it tries is refused Unauthorized', async () => {
+  assert.deepEqual(callerOf('R'), {issuer: 3, subject: Uint8Array.of(82)});
   const net = durable(seed());
   const r = await net.install('R', 'R');
   const view = local(r.api.boardAll({project: P}), boardRules(r.api));

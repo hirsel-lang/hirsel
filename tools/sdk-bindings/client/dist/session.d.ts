@@ -6,7 +6,7 @@ import { Subscriptions } from './subscriptions.js';
 import { Snapshots } from './snapshots.js';
 import type { KeptImages, PinResult } from './kept.js';
 import { PublicationDriver } from './publication-driver.js';
-import { type Admission, type Event, type Phase } from './state.js';
+import { type Event, type Phase } from './state.js';
 import { type KernelEvent, type KernelState, type SessionAction, type Transition } from './kernel.js';
 import type { Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect } from './protocol/step.js';
 import type { Codec } from './protocol/codec.js';
@@ -33,16 +33,6 @@ export declare abstract class Session {
     protected readonly recovery: RecoveryDriver;
     protected readonly httpAuthority: HttpAuthority;
     protected caller: Caller | null;
-    protected readonly managed: boolean;
-    protected authority?: Admission;
-    private managedScope?;
-    get admission(): Admission | undefined;
-    protected canCall(): boolean;
-    protected acceptAdmission(frame: Extract<Frame, {
-        tag: 'Welcome';
-    }>): boolean;
-    private invalidateAdmission;
-    protected leaveAdmission(): Promise<void>;
     protected lanes: Map<number, Lane>;
     protected readonly lanesList: Lane[];
     protected lanesEpoch: number;
@@ -120,12 +110,10 @@ export declare abstract class Session {
     private readonly resumeWork;
     private failTask;
     private readonly drainWork;
-    private openingDemand;
     protected callDemand(): WindowWant;
     protected openSocket(attempt: bigint, epoch: number): void;
     protected restoreImage(sub: Sub, kept?: boolean): void;
     protected setState(state: State): void;
-    /** Managed intents are visible only during their admitted Call session. */
     pending(): Omit<PendingIntent, 'arguments'>[];
     pending(access: 'arguments'): PendingIntent[];
     /** The export key and decoded arguments of an intent whose entry, with its fingerprints and

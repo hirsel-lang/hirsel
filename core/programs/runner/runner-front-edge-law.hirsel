@@ -318,7 +318,7 @@ fn edge_https_relays_turn_beside_http(
     let (take relay, target) = result.unwrap(stream_listener(n, std.net.localhost(0), 4))
     let mut upstream = take relay
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
-    let (take edge, roots) = origin_law_tls_edge(r, clock, ["wire.test", "other.test"])
+    let (take edge, roots, _) = origin_law_tls_edge(r, clock, ["wire.test", "other.test"])
     let rows: List[
         EdgeFeedRow,
     ] = [
@@ -517,7 +517,14 @@ fn edge_law_forward(
         }
         h3_build_http1_request(result.unwrap(h3.message.request(block)), length == 0)?
     }
-    let policy = front_mux_select_request(binding, peer, clock, routing, parsed)?
+    let policy = edge_request_policy(
+        binding,
+        parsed.http1_head,
+        parsed.fields,
+        peer,
+        clock,
+        routing,
+    )?
     edge_law_filtered(routing, take policy, clone(parsed.http1_head), parsed.fields)
 }
 
@@ -592,6 +599,10 @@ fn edge_keyed_path_case(
     // A name kept for a rollback is closed whole. It says nothing about the group's paths.
     let mut closed = edge_default_policy()
     closed.exposure = Private
+    let mut pages = edge_default_policy()
+    pages.protocols = Some(HttpOnly)
+    let mut wired = edge_default_policy()
+    wired.protocols = Some(WireOnly)
     let mut late = edge_default_policy()
     late.prefix = Some("/late")
     late.trusted_peer = Some(EdgePeer(cidrs: ["10.0.0.0/8"], header: "x-late-ip"))
@@ -615,6 +626,8 @@ fn edge_keyed_path_case(
         edge_law_http_row(key, "deep.test", [take deeper]),
         edge_law_http_row(key, "private.test", [take deny, take late]),
         edge_law_http_row(key, "former.test", [take closed]),
+        edge_law_http_row("pages", "pages.test", [take pages]),
+        edge_law_http_row("wired", "wired.test", [take wired]),
     ]
     if site % 3 == 1 {
         list.reverse(mut rows)
@@ -639,12 +652,12 @@ fn edge_keyed_path_case(
     )
     let proxied = EdgeBinding(
         routes: indexed_edge_routes(1, arc.new(option.unwrap(compile_edge_routes(before)))),
-        security: ProxyTls(None),
+        security: ProxyTls,
         owner: clone(string.as_bytes(key)),
         attached: false,
     )
     let (clock, _hand) = provide.clock(1000000, 1700000000000)
-    let (directory, take worker) = result.unwrap(front_directory_for_pool(trial.tasks, None, 0))
+    let (directory, take worker) = result.unwrap(front_directory_for_pool(trial.tasks, None, 0, 0))
     install_front_origins(directory, arc.share(current.routes))
     let routing = front_routing(directory, 1, None, HolderRoute)
     let base = "/place/\(key)"
@@ -687,7 +700,7 @@ fn edge_keyed_path_case(
                 Error(status) => status,
                 Ok(p) => match edge_policy_target(p.target, string.as_bytes(uri)) {
                     NoPlaceTarget => 404u16,
-                    PlaceTarget(k, n) => {
+                    PlaceTarget(k, n, _) => {
                         if k != string.as_bytes(key) || n != string.byte_len(base) {
                             return Error("the selected Place or strip length changed")
                         }
@@ -795,6 +808,54 @@ fn edge_keyed_path_case(
             }
             if policy.peer.ip != V4(203, 0, 113, 9) {
                 return Error("H\(protocol) \(name)\(path) lost the address its Front chose")
+            }
+        }
+        // A private prefix and the protocols a site serves hold by whichever name or path a
+        // request reaches the group.
+        for (
+            name,
+            path,
+            wanted,
+        ) in [
+            (clone(owner), "\(hidden)/more", 404u16),
+            (clone(owner), "\(hidden)/more/\(site)", 404u16),
+            (
+                clone(host_name),
+                clone(hidden),
+                if site % 2 == 0 {
+                    404u16
+                } else {
+                    200u16
+                },
+            ),
+            ("pages.test", "/", 200u16),
+            ("pages.test", "/hirselx", 200u16),
+            ("pages.test", "/hirsel", 404u16),
+            ("pages.test", "/hirsel/manifest.json", 404u16),
+            (clone(host_name), "/place/pages/", 200u16),
+            (clone(host_name), "/place/pages/hirsel/manifest.json", 404u16),
+            ("wired.test", "/", 404u16),
+            ("wired.test", "/hirselx", 404u16),
+            ("wired.test", "/hirsel/manifest.json", 200u16),
+            (clone(host_name), "/place/wired/", 404u16),
+            (clone(host_name), "/place/wired/hirsel", 200u16),
+        ] {
+            let status = match edge_law_admit(
+                current,
+                routing,
+                clock,
+                protocol,
+                name,
+                "GET",
+                path,
+                0,
+                protocol == 1 && list.starts_with(string.as_bytes(path), b"/hirsel"),
+            ) {
+                Ok(_) => 200u16,
+                Error(status) => status,
+            }
+            if status != wanted {
+                return Error("H\(protocol) \(name)\(path) expected \(wanted), got \(status)")
             }
         }
         // A proxy keeps one connection for many hosts, so each request follows the table in force.
@@ -1747,7 +1808,6 @@ fn front_h2_ingress_edge_default_route(c: Clock, n: Net, tasks: Tasks) -> Result
             Ok(
                 runner.IngressOrder(..)
                     | runner.IngressLost
-                    | runner.IngressWritten
                     | runner.IngressEnded(..)
                     | runner.IngressWithdrew(..)
                     | runner.IngressRoom(..)
@@ -1758,7 +1818,8 @@ fn front_h2_ingress_edge_default_route(c: Clock, n: Net, tasks: Tasks) -> Result
                     | runner.IngressCertified(..)
                     | runner.IngressRowsRefused(..)
                     | runner.IngressH3Refused(..)
-                    | runner.IngressLinked(..),
+                    | runner.IngressLinked(..)
+                    | runner.IngressOwnerLeft,
             ) => (),
             Error(Empty) => (),
             Error(Closed) => break,
@@ -2380,6 +2441,7 @@ fn run_supervised_edge_law(take job: SupervisedEdgeLawJob) -> Result[(), StartEr
         take certs,
         true,
         false,
+        0,
         limits,
         planned,
         None,
@@ -3745,193 +3807,6 @@ fn edge_and_front_accept_survive_exhausted_backoff(
         return Error("front_accept did not deliver request Open after Exhausted backoff")
     }
     accept_fault_check_backoff(accept_fault_drain_times(acc_rx3), "front_accept")?
-    Ok(())
-}
-
-type IdleLawClient {
-    id: u64,
-    reader: ReadHalf,
-    writer: WriteHalf,
-}
-
-fn idle_law_order(kind: u8, id: u64, expires: Option[u64], rest: Bytes) -> Bytes {
-    let mut order: Bytes = list.new()
-    std.codec.put_u8(mut order, kind)
-    std.codec.put_u64(mut order, id)
-    std.codec.put_u64(mut order, 1u64)
-    if let Some(at) = expires {
-        std.codec.put_u64(mut order, at)
-    }
-    list.append(mut order, rest)
-    take order
-}
-
-fn idle_law_notice(mut link: ReadHalf) -> Option[(u8, u64, Bytes)] waits {
-    loop {
-        let raw = read_frame(mut link, INGRESS_MAX_FRAME + 58u64, Never)?
-        let mut at = 0u64
-        let kind = result.ok(std.codec.take_u8(raw, mut at))?
-        let id = result.ok(std.codec.take_u64(raw, mut at))?
-        if kind != INGRESS_OPENING && kind != INGRESS_HELLO && kind != INGRESS_STOPPED {
-            continue
-        }
-        let _ = result.ok(std.codec.take_u64(raw, mut at))?
-        return Some((kind, id, clone(list.slice(raw, at, list.len(raw)))))
-    }
-}
-
-// RFC 6455 section 5.2 with a zero mask, so the payload is on the wire as it is.
-fn idle_law_message(turn: u8) -> Bytes {
-    let mut frame: Bytes = b"\x82\xfe\x01\x00\x00\x00\x00\x00"
-    for _ in 0u64 .. 256u64 {
-        list.push(mut frame, turn)
-    }
-    take frame
-}
-
-// Every session sends two messages while the link to the launcher takes nothing.
-@test
-fn a_busy_launcher_costs_no_idle_session(tasks: Tasks, r: Random) -> Result[(), String] waits {
-    let count = 600u64
-    let (clock, take hand) = provide.clock(1000000u64, 1700000000000u64)
-    let mut clock_hand = take hand
-    let (n, take sim_driver) = edge_law_sim_net(tasks, clock, 4096u64, 16777216u64)
-    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
-    let (
-        take ctrl_listener,
-        ctrl_addr,
-    ) = result.unwrap(host.listen(n, std.net.localhost(9003u16), 4u16))
-    let mut ctrl_l = take ctrl_listener
-    let ctrl_client = result.unwrap(host.connect(n, ctrl_addr, Never))
-    let (take ctrl_server, _) = result.unwrap(host.accept(mut ctrl_l, Never))
-    let (take link0, take orders0) = net.split(take ctrl_client)
-    let mut link = take link0
-    let mut orders = take orders0
-    let (take http_l, http_addr) = result.unwrap(host.listen(n, std.net.localhost(80u16), 8u16))
-    let (take e, _roots) = edge_law_setup(r)
-    let certs = edge_certificates(e)
-    let (to, from): (Sender[IngressEvent], Receiver[IngressEvent]) = channel.new(64u64)
-    let supervisor = task.spawn(
-        tasks,
-        bytes 33554432u64,
-        SupervisedEdgeLawJob(
-            session: take ctrl_server,
-            directory: share_directory(directory),
-            to: take to,
-            from: take from,
-            https_listener: None,
-            http_listener: Some(take http_l),
-            quic_socket: None,
-            certs: take certs,
-            limits: EdgeLimits(connections_max: count + 8u64, handshakes_max: 4u64),
-            planned: None,
-            tls: Proxy,
-            tasks,
-            clock,
-            n,
-            r,
-        ),
-        run_supervised_edge_law,
-    )
-    let table = option
-        .unwrap(encode_edge_routes(EdgeRoutesTable(
-        catalog: store.StoreId(hi: 1u64, lo: 1u64),
-        position: 1u64,
-        rows: origin_law_routes("hub.test"),
-    )))
-    let mut routes: Bytes = list.new()
-    std.codec.put_u8(mut routes, INGRESS_ROUTES)
-    std.codec.put_u64(mut routes, 1u64)
-    list.append(mut routes, table)
-    assert(send_frame(mut orders, routes, INGRESS_ORDER_MAX, Never))
-    let mut head = b"GET /hirsel HTTP/1.1\r\nHost: "
-    list.append(mut head, origin_law_key(b'a'))
-    list.append(
-        mut head,
-        b".apps.test\r\nOrigin: https://desk.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: hirsel.18\r\n\r\n",
-    )
-    let expires = host.wall_ms(clock) + 600000u64
-    let answer = b"\x82\x02ok"
-    let mut clients: List[IdleLawClient] = list.new()
-    for _ in 0u64 .. count {
-        let (
-            take reader0,
-            take writer0,
-        ) = net.split(result.unwrap(host.connect(n, http_addr, Never)))
-        let mut reader = take reader0
-        let mut writer = take writer0
-        assert(edge_law_send_all(mut writer, head, Never))
-        let Some((opened, id, _)) = idle_law_notice(mut link) else {
-            return Error("the launcher was not told of an opening")
-        }
-        assert(opened == INGRESS_OPENING)
-        let upgrade = idle_law_order(INGRESS_UPGRADE, id, None, b"HTTP/1.1 101 OK\r\n\r\n")
-        assert(send_frame(mut orders, upgrade, INGRESS_ORDER_MAX, Never))
-        assert(edge_law_send_all(mut writer, idle_law_message(0u8), Never))
-        let Some((first, _, _)) = idle_law_notice(mut link) else {
-            return Error("the launcher was not told of a first message")
-        }
-        assert(first == INGRESS_HELLO)
-        let reply = idle_law_order(INGRESS_OUTPUT, id, Some(expires), answer)
-        assert(send_frame(mut orders, reply, INGRESS_ORDER_MAX, Never))
-        let mut got: Bytes = list.new()
-        assert(read_exact(mut reader, mut got, 23u64, Never))
-        list.push(mut clients, IdleLawClient(id, reader: take reader, writer: take writer))
-    }
-    for i in 0u64 .. count {
-        for turn in [1u8, 2u8] {
-            assert(edge_law_send_all(mut clients[i].writer, idle_law_message(turn), Never))
-        }
-    }
-    let _ = core.clock.idle(mut clock_hand)
-    let mut turns: Map[u64, u8] = map.new()
-    for _ in 0u64 .. 2u64 * count {
-        let Some((kind, id, take body)) = idle_law_notice(mut link) else {
-            return Error("the link to the launcher ended")
-        }
-        if kind != INGRESS_HELLO {
-            let mut at = 0u64
-            let code = option.unwrap_or(result.ok(std.codec.take_u16(body, mut at)), 0u16)
-            return Error("the listener ended session \(id) of \(count) with Close \(code)")
-        }
-        let turn = match map.get(turns, id) {
-            Some(n) => n + 1u8,
-            None => 1u8,
-        }
-        if list.len(body) != 256u64 || body[0] != turn || body[255] != turn {
-            return Error(
-                "session \(id) told message \(body[0]) of \(list.len(body)) bytes in place \(turn)",
-            )
-        }
-        map.insert(mut turns, id, turn)
-        let reply = idle_law_order(INGRESS_OUTPUT, id, Some(expires), answer)
-        assert(send_frame(mut orders, reply, INGRESS_ORDER_MAX, Never))
-    }
-    for i in 0u64 .. count {
-        assert(
-            match map.get(turns, clients[i].id) {
-                Some(n) => n == 2u8,
-                None => false,
-            },
-        )
-        let mut got: Bytes = list.new()
-        assert(read_exact(mut clients[i].reader, mut got, 8u64, Never))
-        assert(got == b"\x82\x02ok\x82\x02ok")
-    }
-    // One byte over the largest message is the client's own fault.
-    let over = b"\x82\xff\x00\x00\x00\x00\x00\x04\x00\x01\x00\x00\x00\x00"
-    assert(edge_law_send_all(mut clients[0].writer, over, Never))
-    let Some((ended, stopped, take why)) = idle_law_notice(mut link) else {
-        return Error("a message over the limit did not end its session")
-    }
-    assert(
-        ended == INGRESS_STOPPED
-            && stopped == clients[0].id
-            && list.slice(why, 0u64, 2u64) == b"\xf1\x03",
-    )
-    let _ = task.cancel_join(take supervisor)
-    let _ = task.cancel_join(take dir_task)
-    let _ = task.cancel_join(take sim_driver)
     Ok(())
 }
 

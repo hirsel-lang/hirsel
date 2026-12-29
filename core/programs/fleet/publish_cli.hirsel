@@ -7,7 +7,7 @@ const RELEASE_BYTES: u64 = 536870912
 
 const PUBLISH_MS: u64 = 600000
 
-/// How long a finished deployment waits for its running created Places to move.
+/// How long a finished deployment waits for the running Places of its App to move.
 const PLACES_MOVE_MS: u64 = 15000
 
 const PLACES_POLL_MS: u64 = 250
@@ -17,7 +17,7 @@ const REMOVALS_MS: u64 = 15000
 
 const SEAT_CHECK_MS: u64 = 15000
 
-/// How many created Places one member's report shows.
+/// How many Places one member's report shows.
 const PLACES_SHOWN: u64 = 8
 
 const HELD: u8 = 75
@@ -244,7 +244,6 @@ fn parse_place_right(name: String) -> Option[platform.operator.PlaceRight] {
         "stage" => Some(Stage),
         "publish" => Some(Publish),
         "upgrade" => Some(Upgrade),
-        "grant" => Some(Grant),
         "end" => Some(End),
         "status" => Some(Status),
         "control" => Some(Control),
@@ -336,8 +335,11 @@ fn parse_fronts(x: std.json.Json) -> Result[List[platform.operator.Front], Strin
                     }
                     let prefix_raw = std.json.text_field(r, "prefix")
                         ?=> |_| "route.prefix must be a string"
-                    let is_private = std.json.bool_field(r, "private")
-                        ?=> |_| "route.private must be a boolean"
+                    let serves = optional_text(r, "serves")?
+                    let protocols: core.places.Protocols = match view serves {
+                        Some(named) => parse_protocols(named)?,
+                        None => HttpOnly,
+                    }
                     let prefix: Option[String] = if prefix_raw == "/" {
                         None
                     } else {
@@ -347,7 +349,7 @@ fn parse_fronts(x: std.json.Json) -> Result[List[platform.operator.Front], Strin
                         mut policies,
                         runner.EdgePolicy(
                             prefix: take prefix,
-                            exposure: if is_private {
+                            exposure: if option.is_none(serves) {
                                 Private
                             } else {
                                 Public
@@ -361,6 +363,7 @@ fn parse_fronts(x: std.json.Json) -> Result[List[platform.operator.Front], Strin
                             body_timeout_ms: None,
                             headers: [],
                             strip_cookie: false,
+                            protocols: Some(protocols),
                         ),
                     )
                 }
@@ -387,47 +390,26 @@ fn parse_fronts(x: std.json.Json) -> Result[List[platform.operator.Front], Strin
     Ok(take out)
 }
 
-fn parse_class_surface(x: std.json.Json) -> Result[Option[platform.operator.ClassFront], String] {
-    let Some(row) = std.json.field(x, "surface") else {
+fn parse_protocols(name: String) -> Result[core.places.Protocols, String] {
+    match name {
+        "http" => Ok(HttpOnly),
+        "wire" => Ok(WireOnly),
+        "http+wire" => Ok(HttpAndWire),
+        _ => Error("unknown protocols \(name)"),
+    }
+}
+
+fn parse_class_service(x: std.json.Json) -> Result[Option[platform.operator.ClassFront], String] {
+    let Some(row) = std.json.field(x, "service") else {
         return Ok(None)
     }
     if json_is_null(row) {
         return Ok(None)
     }
-    let name = std.json.text_field(row, "name") ?=> |_| "class surface name must be a string"
-    let path = std.json.text_field(row, "path") ?=> |_| "class surface path must be a string"
-    let origins = release_words(row, "origins") ?=> |_| "class surface origins must be strings"
-    let Some(field) = std.json.field(row, "wake") else {
-        return Error("class surface wake must be a boolean")
-    }
-    let Some(wake) = std.json.as_bool(field) else {
-        return Error("class surface wake must be a boolean")
-    }
-    let Some(serving) = std.json.field(row, "files") else {
-        return Error("class surface files must be a boolean")
-    }
-    let Some(files) = std.json.as_bool(serving) else {
-        return Error("class surface files must be a boolean")
-    }
-    Ok(Some(
-        if files {
-            BrowserAssets(
-                surface: clone(name),
-                path: clone(path),
-                origins: take origins,
-                wake,
-                admission: BySurface(clone(name)),
-            )
-        } else {
-            WireOnly(
-                surface: clone(name),
-                path: clone(path),
-                origins: take origins,
-                wake,
-                admission: BySurface(clone(name)),
-            )
-        },
-    ))
+    let named = std.json.text_field(row, "protocols")
+        ?=> |_| "class service protocols must be a string"
+    let wake = std.json.bool_field(row, "wake") ?=> |_| "class service wake must be a boolean"
+    Ok(Some(Serves(protocols: parse_protocols(named)?, wake)))
 }
 
 fn parse_endpoint_args(
@@ -536,7 +518,7 @@ fn parse_classes(
             Some(dedicated) => Some(platform.operator.CoreAllowances(dedicated)),
             None => None,
         }
-        let front = parse_class_surface(row)?
+        let front = parse_class_service(row)?
         let children = std.json.u64_field(row, "children") ?=> |_| "class.children must be a u64"
         let memory = optional_u64(row, "memory")?
         let retire: platform.operator.Disposal = match optional_text(row, "retire")? {
@@ -1081,23 +1063,6 @@ fn class_packed_refusal(c: platform.operator.ClassLine) -> Option[String] {
     None
 }
 
-fn origin_covered(name: String, fronts: List[platform.operator.Front]) -> bool {
-    if !string.starts_with(name, "*.") {
-        return false
-    }
-    for front in fronts {
-        let Http(_) = view front.forward else {
-            continue
-        }
-        for named in front.names {
-            if named.name == name && (named.challenge == None || named.challenge == Some(Dns01)) {
-                return true
-            }
-        }
-    }
-    false
-}
-
 /// Rejects unenforceable member, front, listener, class, and dependency declarations before
 /// contacting the host operator socket.
 fn validate_release(release: Release) -> Result[(), String] {
@@ -1203,13 +1168,6 @@ fn validate_release(release: Release) -> Result[(), String] {
                     if let Some(why) = platform.operator.holder_refusal(holders, c.fork) {
                         return Error(take why)
                     }
-                }
-            }
-            if let Some(Suffix(suffix)) = view c.origin {
-                if !origin_covered(suffix, member.fronts) {
-                    return Error(
-                        "\(member.name): Places `\(c.param)` wildcard origin \(suffix) requires a matching DNS-01 HTTP front",
-                    )
                 }
             }
             if let Some(why) = class_packed_refusal(c) {
@@ -1588,15 +1546,12 @@ fn current_revision(
                     | platform.operator.AppGrantAnswer(..)
                     | platform.operator.AppAcceptedAnswer
                     | platform.operator.AppResultAnswer(..)
-                    | platform.operator.AppPairedAnswer(..)
                     | platform.operator.AppRequestAnswer(..)
                     | platform.operator.RouteOrderAnswer
                     | platform.operator.AppConsentAnswer(..)
                     | platform.operator.AppConsentEditedAnswer(..)
                     | platform.operator.AppSchemaAnswer(..)
                     | platform.operator.HubTargetAnswer(..)
-                    | platform.operator.AppHandoffAnswer(..)
-                    | platform.operator.AppSiteAnswer(..)
                     | platform.operator.OriginReceiptAnswer(..)
                     | platform.operator.ReviewPlacementAnswer(..)
                     | platform.operator.DelegateAnswer(..)
@@ -1609,12 +1564,8 @@ fn current_revision(
                     | platform.operator.StreamClearAnswer(..)
                     | platform.operator.PrepareAnswer(..)
                     | platform.operator.HolderNeedAnswer(..)
-                    | platform.operator.UpgradePlaceAnswer(..)
-                    | platform.operator.AppGuestHandoffAnswer(..)
-                    | platform.operator.AppGuestReaderAnswer(..)
                     | platform.operator.PlacesFrameAnswer(..)
-                    | platform.operator.AppGuestFrameAnswer(..)
-                    | platform.operator.AppGuestUnsubscribedAnswer,
+                    | platform.operator.UpgradePlaceAnswer(..),
             ) => Error((75u8, "no operator answers on STATE/operator.sock")),
     }
 }
@@ -1731,15 +1682,12 @@ fn observed_subjects(
                         | platform.operator.AppGrantAnswer(..)
                         | platform.operator.AppAcceptedAnswer
                         | platform.operator.AppResultAnswer(..)
-                        | platform.operator.AppPairedAnswer(..)
                         | platform.operator.AppRequestAnswer(..)
                         | platform.operator.RouteOrderAnswer
                         | platform.operator.AppConsentAnswer(..)
                         | platform.operator.AppConsentEditedAnswer(..)
                         | platform.operator.AppSchemaAnswer(..)
                         | platform.operator.HubTargetAnswer(..)
-                        | platform.operator.AppHandoffAnswer(..)
-                        | platform.operator.AppSiteAnswer(..)
                         | platform.operator.OriginReceiptAnswer(..)
                         | platform.operator.ReviewPlacementAnswer(..)
                         | platform.operator.DelegateAnswer(..)
@@ -1752,12 +1700,8 @@ fn observed_subjects(
                         | platform.operator.StreamClearAnswer(..)
                         | platform.operator.PrepareAnswer(..)
                         | platform.operator.HolderNeedAnswer(..)
-                        | platform.operator.UpgradePlaceAnswer(..)
-                        | platform.operator.AppGuestHandoffAnswer(..)
-                        | platform.operator.AppGuestReaderAnswer(..)
                         | platform.operator.PlacesFrameAnswer(..)
-                        | platform.operator.AppGuestFrameAnswer(..)
-                        | platform.operator.AppGuestUnsubscribedAnswer,
+                        | platform.operator.UpgradePlaceAnswer(..),
                 ) => return Error((75, "no operator answers on STATE/operator.sock")),
         }
     }
@@ -1917,15 +1861,12 @@ fn saved_plan(
                     | platform.operator.AppGrantAnswer(..)
                     | platform.operator.AppAcceptedAnswer
                     | platform.operator.AppResultAnswer(..)
-                    | platform.operator.AppPairedAnswer(..)
                     | platform.operator.AppRequestAnswer(..)
                     | platform.operator.RouteOrderAnswer
                     | platform.operator.AppConsentAnswer(..)
                     | platform.operator.AppConsentEditedAnswer(..)
                     | platform.operator.AppSchemaAnswer(..)
                     | platform.operator.HubTargetAnswer(..)
-                    | platform.operator.AppHandoffAnswer(..)
-                    | platform.operator.AppSiteAnswer(..)
                     | platform.operator.OriginReceiptAnswer(..)
                     | platform.operator.ReviewPlacementAnswer(..)
                     | platform.operator.DelegateAnswer(..)
@@ -1938,12 +1879,8 @@ fn saved_plan(
                     | platform.operator.StreamClearAnswer(..)
                     | platform.operator.PrepareAnswer(..)
                     | platform.operator.HolderNeedAnswer(..)
-                    | platform.operator.UpgradePlaceAnswer(..)
-                    | platform.operator.AppGuestHandoffAnswer(..)
-                    | platform.operator.AppGuestReaderAnswer(..)
                     | platform.operator.PlacesFrameAnswer(..)
-                    | platform.operator.AppGuestFrameAnswer(..)
-                    | platform.operator.AppGuestUnsubscribedAnswer,
+                    | platform.operator.UpgradePlaceAnswer(..),
             ) => return Error((75, "no operator answers on STATE/operator.sock")),
     }
     let mut subjects: List[platform.operator.Precondition] = []
@@ -2038,16 +1975,11 @@ fn saved_plan(
                         | platform.operator.AppDispatchAsk(..)
                         | platform.operator.AppIssueAsk(..)
                         | platform.operator.AppEndAsk(..)
-                        | platform.operator.AppPairAsk(..)
-                        | platform.operator.AppUnpairAsk(..)
-                        | platform.operator.AppPairedSessionAsk(..)
                         | platform.operator.RouteOrderAsk(..)
                         | platform.operator.AppHostedSessionAsk(..)
                         | platform.operator.AppSchemaAsk(..)
                         | platform.operator.HubTargetAsk(..)
                         | platform.operator.HubInstallAsk(..)
-                        | platform.operator.AppHandoffAsk(..)
-                        | platform.operator.AppSiteAsk(..)
                         | platform.operator.OriginBeginAsk(..)
                         | platform.operator.OriginRegisterAsk(..)
                         | platform.operator.OriginReceiptAsk(..)
@@ -2073,15 +2005,7 @@ fn saved_plan(
                         | platform.operator.HeldAppsAsk(..)
                         | platform.operator.PrepareStatusAsk(..)
                         | platform.operator.DropPreparedAsk(..)
-                        | platform.operator.LinkWaitAsk(..)
-                        | platform.operator.AppGuestHandoffAsk(..)
-                        | platform.operator.AppGuestQueryAsk(..)
-                        | platform.operator.AppGuestEndAsk(..)
-                        | platform.operator.AppGuestReaderAsk(..)
-                        | platform.operator.AppGuestIssueAsk(..)
-                        | platform.operator.AppGuestDispatchAsk(..)
-                        | platform.operator.AppGuestSubscribeAsk(..)
-                        | platform.operator.AppGuestUnsubscribeAsk(..),
+                        | platform.operator.LinkWaitAsk(..),
                 ) => return Ok(None),
         }
     }
@@ -2428,15 +2352,12 @@ fn settle_member(
                     | platform.operator.AppGrantAnswer(..)
                     | platform.operator.AppAcceptedAnswer
                     | platform.operator.AppResultAnswer(..)
-                    | platform.operator.AppPairedAnswer(..)
                     | platform.operator.AppRequestAnswer(..)
                     | platform.operator.RouteOrderAnswer
                     | platform.operator.AppConsentAnswer(..)
                     | platform.operator.AppConsentEditedAnswer(..)
                     | platform.operator.AppSchemaAnswer(..)
                     | platform.operator.HubTargetAnswer(..)
-                    | platform.operator.AppHandoffAnswer(..)
-                    | platform.operator.AppSiteAnswer(..)
                     | platform.operator.OriginReceiptAnswer(..)
                     | platform.operator.ReviewPlacementAnswer(..)
                     | platform.operator.DelegateAnswer(..)
@@ -2449,12 +2370,8 @@ fn settle_member(
                     | platform.operator.StreamClearAnswer(..)
                     | platform.operator.PrepareAnswer(..)
                     | platform.operator.HolderNeedAnswer(..)
-                    | platform.operator.UpgradePlaceAnswer(..)
-                    | platform.operator.AppGuestHandoffAnswer(..)
-                    | platform.operator.AppGuestReaderAnswer(..)
                     | platform.operator.PlacesFrameAnswer(..)
-                    | platform.operator.AppGuestFrameAnswer(..)
-                    | platform.operator.AppGuestUnsubscribedAnswer,
+                    | platform.operator.UpgradePlaceAnswer(..),
             ) => Unsettled,
     }
 }
@@ -2483,7 +2400,7 @@ fn operation_label(catalog: platform.operator.CatalogStore, request: Bytes) -> S
     "host/\(catalog.hi:016x)\(catalog.lo:016x)/\(std.hex.encode(request))"
 }
 
-/// Where the created Places of one member are after its deployment. `not_started` counts those
+/// Where the Places of one member are after its deployment. `not_started` counts those
 /// that have the release and are down. `failed`, `moving` and `stopped` count the others, and the rows show the first of each.
 /// `unread` says why the host could not be asked.
 type PlacesSeen {
@@ -2548,7 +2465,7 @@ fn places_json(seen: PlacesSeen) -> String {
     "{\"moved\":\(seen.moved),\"failed\":\(seen.failed),\"not_started\":\(seen.not_started),\"moving\":\(seen.moving),\"stopped\":\(seen.stopped),\"behind\":\(json_list(rows)),\"unread\":\(quoted(seen.unread))}"
 }
 
-/// The exit status that the created Places give a member whose own release is in place. A stopped
+/// The exit status that its Places give a member whose own release is in place. A stopped
 /// Place moves at its next start, so it does not fail the deployment.
 fn places_status(places: Option[PlacesSeen]) -> u8 {
     match places {
@@ -2560,7 +2477,7 @@ fn places_status(places: Option[PlacesSeen]) -> u8 {
     }
 }
 
-/// The created Places of member `name` that do not run the code of `plan`, or `None` when all do.
+/// The Places of member `name` that do not run the code of `plan`, or `None` when all do.
 /// Waits a bounded time for the running ones.
 fn created_places(
     catalog: platform.operator.CatalogStore,
@@ -2598,10 +2515,10 @@ fn read_places(
 ) -> PlacesSeen waits {
     let answer = send(platform.operator.WorkloadAsk(clone(name), None))
     let Some(platform.operator.WorkloadAnswer(row)) = view answer else {
-        return no_places(Some("the host did not report the created Places"))
+        return no_places(Some("the host did not report the Places of the App"))
     }
     if row.group.name != name {
-        return no_places(Some("the host did not report the created Places"))
+        return no_places(Some("the host did not report the Places of the App"))
     }
     let mut seen = no_places(None)
     for class in row.class_rollouts {
@@ -3899,16 +3816,11 @@ fn root_identity(begin: Bytes) -> Option[(String, Bytes)] {
                     | platform.operator.AppDispatchAsk(..)
                     | platform.operator.AppIssueAsk(..)
                     | platform.operator.AppEndAsk(..)
-                    | platform.operator.AppPairAsk(..)
-                    | platform.operator.AppUnpairAsk(..)
-                    | platform.operator.AppPairedSessionAsk(..)
                     | platform.operator.RouteOrderAsk(..)
                     | platform.operator.AppHostedSessionAsk(..)
                     | platform.operator.AppSchemaAsk(..)
                     | platform.operator.HubTargetAsk(..)
                     | platform.operator.HubInstallAsk(..)
-                    | platform.operator.AppHandoffAsk(..)
-                    | platform.operator.AppSiteAsk(..)
                     | platform.operator.OriginBeginAsk(..)
                     | platform.operator.OriginRegisterAsk(..)
                     | platform.operator.OriginReceiptAsk(..)
@@ -3934,15 +3846,7 @@ fn root_identity(begin: Bytes) -> Option[(String, Bytes)] {
                     | platform.operator.HeldAppsAsk(..)
                     | platform.operator.PrepareStatusAsk(..)
                     | platform.operator.DropPreparedAsk(..)
-                    | platform.operator.LinkWaitAsk(..)
-                    | platform.operator.AppGuestHandoffAsk(..)
-                    | platform.operator.AppGuestQueryAsk(..)
-                    | platform.operator.AppGuestEndAsk(..)
-                    | platform.operator.AppGuestReaderAsk(..)
-                    | platform.operator.AppGuestIssueAsk(..)
-                    | platform.operator.AppGuestDispatchAsk(..)
-                    | platform.operator.AppGuestSubscribeAsk(..)
-                    | platform.operator.AppGuestUnsubscribeAsk(..),
+                    | platform.operator.LinkWaitAsk(..),
             ) => None,
     }
 }

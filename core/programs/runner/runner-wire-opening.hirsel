@@ -12,17 +12,27 @@ type VerifiedUpgrade: send {
     watch_key: Option[Bytes],
 }
 
+// `observed` is the Origin the credential's own grant has to name. `page` is the Origin of a
+// page that reads the manifest: it gets the reply once its credential binds, and no session.
 type OpeningUpgrade {
     ip: Ip,
     credential: Option[Bytes],
     observed: Option[Bytes],
+    page: Option[Bytes],
+    current: bool,
+}
+
+type OpeningCheck {
+    observed: Option[Bytes],
+    page: Option[Bytes],
+    reply: Bytes,
     current: bool,
 }
 
 type OpeningState =
     LocalOpening
     | Reading(Box[OpeningRead])
-    | Verifying(Bytes, Bytes, bool)
+    | Verifying(OpeningCheck)
     | Writing(Bytes, u64, bool)
 
 type WireOpening {
@@ -42,6 +52,7 @@ fn opening_routes() -> List[(String, String)] {
     list.push(mut table, ("HEAD", "/hirsel/status"))
     list.push(mut table, ("GET", "/hirsel/manifest.json"))
     list.push(mut table, ("HEAD", "/hirsel/manifest.json"))
+    list.push(mut table, ("OPTIONS", "/hirsel/manifest.json"))
     take table
 }
 
@@ -63,6 +74,73 @@ fn opening_document(
         return Ok(Some((false, string.new())))
     }
     Ok(None)
+}
+
+// What a page of another Origin may learn, under the same Origins as the Wire upgrade.
+fn page_origin(input: Bytes, head: std.http1.Head) -> Result[Option[Bytes], u16] {
+    let mut origin: Option[Bytes] = None
+    let mut fields = std.http1.fields()
+    while let Some(field) = std.http1.next_field(input, head, mut fields) {
+        if std.http1.equal_ascii(list.slice(input, field.name.start, field.name.end), b"origin") {
+            if option.is_some(origin) {
+                return Error(403u16)
+            }
+            origin = Some(clone(list.slice(input, field.value.start, field.value.end)))
+        }
+    }
+    Ok(take origin)
+}
+
+fn page_fields(mut reply: Bytes, page: Bytes) {
+    list.append(mut reply, b"Access-Control-Allow-Origin: ")
+    list.append(mut reply, page)
+    list.append(mut reply, b"\r\nVary: Origin\r\n")
+}
+
+fn manifest_preflight(
+    input: Bytes,
+    head: std.http1.Head,
+    page: Option[Bytes],
+) -> Result[Bytes, u16] {
+    let Some(origin) = view page else {
+        return Error(403u16)
+    }
+    let mut asks = 0u64
+    let mut fields = std.http1.fields()
+    while let Some(field) = std.http1.next_field(input, head, mut fields) {
+        if std.http1.equal_ascii(
+            list.slice(input, field.name.start, field.name.end),
+            b"access-control-request-method",
+        ) {
+            if list.slice(input, field.value.start, field.value.end) != b"GET" {
+                return Error(403u16)
+            }
+            asks += 1u64
+        }
+    }
+    if asks != 1u64 {
+        return Error(403u16)
+    }
+    let mut reply: Bytes = clone(
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nAccess-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Headers: Authorization\r\nAccess-Control-Max-Age: 60\r\n",
+    )
+    page_fields(mut reply, origin)
+    list.append(mut reply, b"\r\n")
+    Ok(take reply)
+}
+
+fn opening_refusal(code: u16, page: Option[Bytes]) -> Bytes {
+    let mut reply: Bytes = if code == 401u16 {
+        b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    } else {
+        clone(string.as_bytes(std.wsock.refusal_head(code)))
+    }
+    if let Some(origin) = view page {
+        list.truncate(mut reply, list.len(reply) - 2u64)
+        page_fields(mut reply, origin)
+        list.append(mut reply, b"\r\n")
+    }
+    take reply
 }
 
 type OpeningProgress = AwaitMore | Opened | OpenFailed
@@ -139,7 +217,13 @@ fn opening_chunk(
         return OpenFailed
     }
     let Some(
-        OpeningUpgrade(ip, credential: take credential, observed: take observed, current),
+        OpeningUpgrade(
+            ip,
+            credential: take credential,
+            observed: take observed,
+            page: take page,
+            current,
+        ),
     ) = take upgrade_peer else {
         return opening_write(mut opening, take response, false, port, maximum)
     }
@@ -149,9 +233,9 @@ fn opening_chunk(
     }
     opening.source = ip
     opening.credential = take credential
-    if let Some(take origin) = take observed {
+    if option.is_some(observed) || option.is_some(page) {
         let Some(outbox) = view cross else {
-            return opening_refuse(mut opening, 403u16, port, maximum)
+            return opening_refuse(mut opening, 403u16, page, port, maximum)
         }
         let ask = CrossBindAsk(
             row,
@@ -162,9 +246,15 @@ fn opening_chunk(
             None,
         )
         if let Error(_) = conn.try_send(outbox.to_head, take ask) {
-            return opening_refuse(mut opening, 503u16, port, maximum)
+            return opening_refuse(mut opening, 503u16, page, port, maximum)
         }
-        opening.state = Verifying(take origin, take reply, current)
+        opening
+            .state = Verifying(OpeningCheck(
+            observed: take observed,
+            page: take page,
+            reply: take reply,
+            current,
+        ))
         return AwaitMore
     }
     opening_write(mut opening, take reply, current, port, maximum)
@@ -187,15 +277,11 @@ fn opening_write(
 fn opening_refuse(
     mut opening: WireOpening,
     code: u16,
+    page: Option[Bytes],
     port: FrontPort,
     maximum: u64,
 ) -> OpeningProgress waits {
-    let reply: Bytes = if code == 401u16 {
-        b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-    } else {
-        clone(string.as_bytes(std.wsock.refusal_head(code)))
-    }
-    opening_write(mut opening, take reply, false, port, maximum)
+    opening_write(mut opening, opening_refusal(code, page), false, port, maximum)
 }
 
 fn opening_verified(
@@ -210,45 +296,46 @@ fn opening_verified(
         return OpenFailed
     }
     let Verifying(
-        take observed,
-        take reply,
-        current,
+        OpeningCheck(observed: take observed, page: take page, reply: take reply, current),
     ) = replace(mut opening.state, LocalOpening) else {
         return OpenFailed
     }
     if serve_closing(lifecycle, clock) {
-        return opening_refuse(mut opening, 503u16, port, maximum)
+        return opening_refuse(mut opening, 503u16, page, port, maximum)
     }
     let codec: std.codec.Codec[CrossBindAnswerPayload] = std.codec.of()
-    let verified = match std.codec.decode(codec, payload) {
-        Ok(CrossBindOk(take caller, end, take details, _)) => {
-            if let Some(
-                CrossBindDetails(origin: Some(take origin), watch_key: take key),
-            ) = take details {
-                if origin == observed {
-                    if std.stream.auth_lapsed(clock, end) {
-                        return opening_refuse(mut opening, 401u16, port, maximum)
-                    }
-                    VerifiedUpgrade(
-                        origin: take origin,
-                        caller: take caller,
-                        expires_at_ms: end,
-                        watch_key: take key,
-                    )
-                } else {
-                    return opening_refuse(mut opening, 403u16, port, maximum)
-                }
-            } else {
-                return opening_refuse(mut opening, 403u16, port, maximum)
-            }
-        },
+    let (take caller, end, take details) = match std.codec.decode(codec, payload) {
+        Ok(CrossBindOk(take caller, end, take details, _)) => (take caller, end, take details),
         Ok(CrossBindErr(Unavailable | Underfunded(_)))
-            | Error(_) => return opening_refuse(mut opening, 503u16, port, maximum),
+            | Error(_) => return opening_refuse(mut opening, 503u16, page, port, maximum),
         Ok(
             CrossBindErr(Rejected | SubjectTooLong(..) | ReservedIssuer),
-        ) => return opening_refuse(mut opening, 401u16, port, maximum),
+        ) => return opening_refuse(mut opening, 401u16, page, port, maximum),
     }
-    opening.verified = Some(box.new(take verified))
+    let (take granted, take key): (Option[Bytes], Option[Bytes]) = match take details {
+        Some(CrossBindDetails(origin: take origin, watch_key: take key)) => (take origin, take key),
+        None => (None, None),
+    }
+    if option.is_some(observed) && granted != observed {
+        return opening_refuse(mut opening, 403u16, page, port, maximum)
+    }
+    if std.stream.auth_lapsed(clock, end) {
+        return opening_refuse(mut opening, 401u16, page, port, maximum)
+    }
+    if option.is_some(page) {
+        return opening_write(mut opening, take reply, false, port, maximum)
+    }
+    let Some(take origin) = take granted else {
+        return opening_refuse(mut opening, 403u16, None, port, maximum)
+    }
+    opening
+        .verified = Some(box
+        .new(VerifiedUpgrade(
+        origin: take origin,
+        caller: take caller,
+        expires_at_ms: end,
+        watch_key: take key,
+    )))
     opening_write(mut opening, take reply, current, port, maximum)
 }
 
@@ -329,6 +416,25 @@ fn opening_reply(
     if let Some(life) = lifecycle {
         let path = list.slice(input, head.target.start, head.target.end)
         let method = list.slice(input, head.method.start, head.method.end)
+        let manifest = list.slice(path, 0u64, uri_path_end(path)) == b"/hirsel/manifest.json"
+        let mut page: Option[Bytes] = None
+        if manifest {
+            page = match page_origin(input, head) {
+                Ok(take origin) => take origin,
+                Error(code) => return (None, opening_refusal(code, None)),
+            }
+            if let Some(origin) = view page {
+                if !std.http_origin.origin_allowed(config.origin, Some(view origin)) {
+                    return (None, opening_refusal(403u16, None))
+                }
+            }
+            if method == b"OPTIONS" {
+                return match manifest_preflight(input, head, page) {
+                    Ok(take reply) => (None, take reply),
+                    Error(code) => (None, opening_refusal(code, None)),
+                }
+            }
+        }
         if method == b"GET" || method == b"HEAD" {
             let Ok(served) = opening_document(path, life.status, deployment) else {
                 return (None, b"")
@@ -350,11 +456,35 @@ fn opening_reply(
                     mut reply,
                     list.len(string.as_bytes(body)),
                 ))
+                if let Some(origin) = view page {
+                    page_fields(mut reply, origin)
+                }
                 list.append(mut reply, b"\r\n")
                 if method == b"GET" {
                     list.append(mut reply, string.as_bytes(body))
                 }
-                return (None, take reply)
+                if option.is_none(page) {
+                    return (None, take reply)
+                }
+                let credential = match std.websocket.upgrade_credential(input, head) {
+                    Ok(take offered) => take offered,
+                    Error(code) => return (None, opening_refusal(code, page)),
+                }
+                let observed = if std.http_origin.is_granted(config.origin) {
+                    clone(page)
+                } else {
+                    None
+                }
+                return (
+                    Some(OpeningUpgrade(
+                        ip: peer,
+                        credential: take credential,
+                        observed: take observed,
+                        page: take page,
+                        current: false,
+                    )),
+                    take reply,
+                )
             }
         }
     }
@@ -389,6 +519,7 @@ fn opening_reply(
                         ip,
                         credential: take offered,
                         observed: take observed,
+                        page: None,
                         current,
                     )),
                     take reply,
@@ -643,53 +774,8 @@ pub type WirePath: codec + key + send =
     | H3
     | ReaderPath
     | Link
-    | BrowserAsset
-    | BrowserHandoff
-
-pub type WirePeer: codec + key + send {
-    birth: String,
-    authority: String,
-    surface: String,
-    path: String,
-    origin: String,
-    carrier: WirePath,
-    connection: u64,
-    release: Bytes,
-}
-
-pub type WireChallenge: codec + key + send {
-    peer: WirePeer,
-    publication: u64,
-    owner: u64,
-    generation: u64,
-    deadline_ms: u64,
-}
-
-pub type FrontOffer: codec + key + send {
-    identity: Bytes,
-    kind: Kind,
-}
-
-pub type FrontGrant: codec + key + send = FrontOwnGrant | FrontNamedGrant(u64)
-
-/// The most bytes a manager's `WireDecision.key` may have.
-pub const FRONT_KEY_MAX: u64 = 128u64
-
-pub type FrontHeld: codec + key + send {
-    caller: Caller,
-    // The key of the latest decision.
-    key: Bytes,
-    rights: places.Permission,
-    grant: FrontGrant,
-    permitted: FrontSelection,
-}
-
-pub type FrontConsult: codec + send {
-    challenge: WireChallenge,
-    credential: Option[Bytes],
-    held: Option[FrontHeld],
-    offers: List[FrontOffer],
-}
+    | removed BrowserAsset
+    | removed BrowserHandoff
 
 pub type FrontExport: codec + key + send {
     identity: Bytes,
@@ -723,286 +809,10 @@ pub fn front_exports(rows: List[Exported]) -> List[FrontExport] {
     take out
 }
 
-pub fn front_offers(rows: List[FrontExport]) -> List[FrontOffer] {
-    let mut out: List[FrontOffer] = list.with_capacity(list.len(rows))
-    for row in rows {
-        list.push(mut out, FrontOffer(identity: clone(row.identity), kind: row.kind))
-    }
-    take out
-}
-
-pub type FrontSelection: codec + key + send = FrontEverything | FrontIdentities(List[Bytes])
-
-pub type WireDecision: codec + key + send {
-    challenge: WireChallenge,
-    caller: Caller,
-    // What the manager wants back in `FrontHeld.key`, such as a credential's id. The host does not
-    // read it, and gives it to nobody else.
-    key: Bytes,
-    rights: places.Permission,
-    grant: FrontGrant,
-    expires_ms: u64,
-    permitted: FrontSelection,
-}
-
-pub type WireProof: key + send {
-    challenge: WireChallenge,
-    instance: u64,
-    caller: Caller,
-    key: Bytes,
-    rights: places.Permission,
-    grant: FrontGrant,
-    expires_ms: u64,
-    permitted: List[FrontExport],
-}
-
-pub fn front_grant_instance(challenge: WireChallenge, grant: FrontGrant) -> u64 {
-    match grant {
-        FrontOwnGrant => challenge.publication,
-        FrontNamedGrant(instance) => instance,
-    }
-}
-
-pub fn wire_proof(decision: WireDecision, take permitted: List[FrontExport]) -> WireProof {
-    WireProof(
-        challenge: clone(decision.challenge),
-        instance: front_grant_instance(decision.challenge, decision.grant),
-        caller: clone(decision.caller),
-        key: clone(decision.key),
-        rights: decision.rights,
-        grant: clone(decision.grant),
-        expires_ms: decision.expires_ms,
-        permitted: take permitted,
-    )
-}
-
-pub fn front_held(proof: WireProof) -> FrontHeld {
-    let mut identities: List[Bytes] = list.with_capacity(list.len(proof.permitted))
-    for row in proof.permitted {
-        list.push(mut identities, clone(row.identity))
-    }
-    FrontHeld(
-        caller: clone(proof.caller),
-        key: clone(proof.key),
-        rights: proof.rights,
-        grant: clone(proof.grant),
-        permitted: FrontIdentities(take identities),
-    )
-}
-
-pub fn wire_audience(peer: WirePeer, route: places.Surface) -> bool {
-    let WireOnly(authority, surface, path, origins) = view route else {
-        return false
-    }
-    peer.carrier == DirectWire
-        && peer.authority == authority
-        && peer.surface == surface
-        && peer.path == path
-        && list.contains(origins, peer.origin)
-        && peer.connection != 0u64
-        && list.len(peer.release) == 32u64
-}
-
-/// Why a Hub's decision does not answer `ask`, or None when it does.
-pub fn wire_decision_refusal(
-    ask: WireChallenge,
-    decision: WireDecision,
-    previous: Option[WireProof],
-    now_ms: u64,
-) -> Option[String] {
-    if ask != decision.challenge {
-        return Some("the Hub's decision carries another challenge than it was asked")
-    }
-    if ask.deadline_ms <= now_ms {
-        return Some("the opening passed its deadline before the Hub decided")
-    }
-    if decision.expires_ms <= now_ms {
-        return Some("the Hub refused: its decision has already expired")
-    }
-    if decision.expires_ms > ask.deadline_ms {
-        return Some("the Hub's decision expires after the challenge's deadline")
-    }
-    if let FrontNamedGrant(0u64) = view decision.grant {
-        return Some("the Hub refused: its decision names instance 0")
-    }
-    if !managed_caller(decision.caller) {
-        return Some("the Hub's decision names issuer 1, or a subject that is empty or too long")
-    }
-    if list.len(decision.key) > FRONT_KEY_MAX {
-        return Some("the Hub's decision has a key longer than \(FRONT_KEY_MAX) bytes")
-    }
-    let Some(old) = view previous else {
-        return None
-    }
-    if old.expires_ms <= now_ms {
-        return Some("the Hub's earlier decision expired")
-    }
-    if old.instance != front_grant_instance(ask, decision.grant)
-        || old.caller != decision.caller
-        || old.rights != decision.rights {
-        return Some("the Hub's later decision changes the instance, caller or rights")
-    }
-    if old.grant != decision.grant {
-        return Some("the Hub's later decision changes its grant")
-    }
-    if old.challenge.peer != ask.peer
-        || old.challenge.owner != ask.owner
-        || old.challenge.publication != ask.publication {
-        return Some("the Hub's earlier decision was for another connection")
-    }
-    None
-}
-
-pub fn wire_hello_allowed(rights: places.Permission, frame: Frame) -> bool {
-    let Hello(_, _, bookmark, _) = view frame else {
-        return false
-    }
-    // A Want describes an entry. It grants no call or queue ownership.
-    rights == Calls(true) || option.is_none(bookmark)
-}
-
-pub fn wire_input_allowed(rights: places.Permission, frame: Frame) -> bool {
-    match view frame {
-        Subscribe(_, _, _, None, _, _) | Unsubscribe(_) | Ping(_) | Pong(_) => true,
-        Window(_, _, _, _, settled) => list.len(settled) == 0u64 || rights == Calls(true),
-        Call(_, settled) => {
-            if rights == Subscribe {
-                return false
-            }
-            rights == Calls(true) || list.len(settled) == 0u64
-        },
-        CallPiece(..) => rights != Subscribe,
-        Latest(_) => rights == Calls(true),
-        QueueResume(
-            claim,
-        ) => rights == Calls(true)
-            || (
-                rights == Calls(false)
-                    && claim.genesis
-                    && option.is_none(claim.settled)
-                    && option.is_none(claim.allocated)
-                    && list.len(claim.pending) == 0u64
-            ),
-        runner.Hello(..)
-            | runner.Call(..)
-            | runner.Subscribe(_, _, _, None | Some(..), _, _)
-            | runner.Unsubscribe(..)
-            | runner.Welcome(..)
-            | runner.Placed(..)
-            | runner.Batch(..)
-            | runner.Ended(..)
-            | runner.Reset(..)
-            | runner.Set(..)
-            | Send(..)
-            | runner.Live(..)
-            | runner.Window(..)
-            | runner.Credit(..)
-            | runner.WindowRefused(..)
-            | runner.SubjectTooLong(..)
-            | runner.SendCredit(..)
-            | runner.Ping(..)
-            | runner.Pong(..)
-            | runner.Latest(..)
-            | runner.LatestPosition(..)
-            | runner.RefusedOpen(..)
-            | runner.QueueResume(..)
-            | runner.QueueReady(..)
-            | runner.CallPiece(..)
-            | runner.Revoked(..)
-            | runner.Piece(..) => false,
-    }
-}
-
 pub fn wire_manifest_target(path: String) -> String {
     if std.string.ends_with(path, "/") {
         "\(path)manifest.json"
     } else {
         "\(path)/manifest.json"
     }
-}
-
-/// The operator's words for a status of a Wire opening.
-pub fn wire_upgrade_text(code: u16) -> String {
-    if code == 403u16 {
-        "the request's Host or Origin is not the published one"
-    } else {
-        "the request is not a hirsel.18 upgrade or manifest read of the published path (\(code))"
-    }
-}
-
-/// What an opening on a Wire surface asks for. The credential goes to the issuer once.
-/// Only the response and connection identity survive the decision, never the incoming head.
-pub type ServiceRequest =
-    OpensSession(Bytes, Option[Bytes])
-    | ReadsManifest(Option[Bytes])
-    | PreflightsManifest
-
-pub fn wire_opening(input: Bytes, peer: WirePeer) -> Result[ServiceRequest, u16] {
-    let mut head = std.http1.head()
-    if peer.carrier != DirectWire
-        || std.http1.request(input, mut head) != Complete
-        || head.end != list.len(input) {
-        return Error(400u16)
-    }
-    let (kind, _) = protected_opening(input, head)?
-    let target = list.slice(input, head.target.start, head.target.end)
-    if !(
-        kind == Http && target == string.as_bytes(wire_manifest_target(peer.path))
-            || kind == DirectWire && target == string.as_bytes(peer.path)
-    ) {
-        return Error(400u16)
-    }
-    let Some(origin) = std.http_origin.canonical_origin(input, view head) else {
-        return Error(403u16)
-    }
-    if origin != string.as_bytes(peer.origin) {
-        return Error(403u16)
-    }
-    let mut authority = false
-    let mut length = false
-    for i in 0u64 .. head.count {
-        let field = head.fields[i]
-        let name = list.slice(input, field.name.start, field.name.end)
-        let value = list.slice(input, field.value.start, field.value.end)
-        if std.http1.equal_ascii(name, b"host") {
-            if authority || value != string.as_bytes(peer.authority) {
-                return Error(403u16)
-            }
-            authority = true
-        } else if std.http1.equal_ascii(name, b"content-length") {
-            if length || value != b"0" {
-                return Error(400u16)
-            }
-            length = true
-        } else if std.http1.equal_ascii(name, b"transfer-encoding") {
-            return Error(400u16)
-        }
-    }
-    if !authority {
-        return Error(400u16)
-    }
-    let ticket = std.websocket.upgrade_credential(input, head)?
-    if kind == Http {
-        return match manifest_ask(input, head) {
-            Some(ReadManifest) => Ok(ReadsManifest(take ticket)),
-            Some(PreflightManifest) => Ok(PreflightsManifest),
-            None => Error(400u16),
-        }
-    }
-    let key = std.websocket.accept_head(input, head, Some("hirsel.18"))?
-    let mut reply: Bytes =
-        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
-    std.websocket.accept(mut reply, list.slice(input, key.start, key.end))
-    list.append(mut reply, b"\r\nSec-WebSocket-Protocol: hirsel.18\r\n\r\n")
-    Ok(OpensSession(take reply, take ticket))
-}
-
-// A managed holder accepts only fully assembled starts here. Standalone continuation frames have
-// no independent dispatch authority.
-pub fn front_call_slot(start: CallStart) -> Option[u32] noalloc {
-    let (declared, length, slot, _) = start_lengths(start)
-    if int.widen(declared) != length {
-        return None
-    }
-    Some(slot)
 }

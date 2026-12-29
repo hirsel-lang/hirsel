@@ -1122,6 +1122,9 @@ and then returns tag 27 unsent, with an empty payload. The launcher returns tag 
 length and a text when it did nothing because an earlier change of the same
 Place had no answer in 10 seconds. Tag 28 has the same payload, for opcodes 16
 and 26 only: the birth has a different exposure, which the text describes.
+Tag 30 has the same payload for the same opcodes: the version the birth runs
+does not serve the protocol that the text names. Tag 26 for these opcodes has
+no payload: the host has no room for another publication.
 Tag 29 carries one length-prefixed UTF-8 diagnostic for opcode 5 when the host
 could not finish the build and the caller can retry the same publication.
 

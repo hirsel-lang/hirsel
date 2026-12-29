@@ -97,7 +97,7 @@ class QueueItem {
  * @typedef {{ readonly ledger: MemoryLedger; readonly epoch: number; readonly caller: Caller | null; readonly history: StoreId; readonly branch: number }} ClaimAuth
  */
 /**
- * @typedef {{ readonly queue: Queue; record: StreamRecord & {ordered: QueueHeader}; phase: ClaimPhase; auth: ClaimAuth | undefined; handle: bigint | undefined; cursor: bigint | undefined; reported: bigint | undefined; unconfirmed: bigint | undefined; issueStamp: number; issueAllocated: bigint | undefined; replyStamp: number; replyThrough: bigint | undefined; dispatched: Item | undefined; onceInFlight: Item | undefined }} Claim
+ * @typedef {{ readonly queue: Queue; record: StreamRecord & {ordered: QueueHeader}; phase: ClaimPhase; auth: ClaimAuth | undefined; handle: bigint | undefined; cursor: bigint | undefined; reported: bigint | undefined; issueStamp: number; issueAllocated: bigint | undefined; replyStamp: number; replyThrough: bigint | undefined; dispatched: Item | undefined; onceInFlight: Item | undefined }} Claim
  */
 /**
  * @typedef {{ id: bigint; claim: Claim; item: Item; position: bigint; bytes: bigint; bytesNum?: number; once: boolean; seenStamp: number }} Issued
@@ -359,11 +359,11 @@ export function idle(claim) {
  * @typedef {{ readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }} Adopted
  */
 /**
- * @typedef {{ readonly queues: Queues; readonly managed: boolean; argumentLimit(slot: number): number; canResume(): boolean; caller(): Caller | null; now(): bigint; clock(): number; deadline(): number; current(): boolean; gone(slot: number): boolean; shareRequest(): boolean; pump(): void; releaseLedger(): void; transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>; rows<T>(fn: (state: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined>; acquireLedger(): MemoryLedger | Promise<undefined> | undefined; save(state: Installation): Promise<void>; patch(records: Record<string, StreamRecord>, intents: Record<string, Stored | null>): true | Promise<boolean>; send(frame: Frame): void; sendOrdered?: (scratch: OrderedFrameScratch, count: number, cursorCount: number) => void; sendOrderedOne?: (handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number,
+ * @typedef {{ readonly queues: Queues; caller(): Caller | null; now(): bigint; clock(): number; deadline(): number; current(): boolean; gone(slot: number): boolean; shareRequest(): boolean; pump(): void; releaseLedger(): void; transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>; rows<T>(fn: (state: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined>; acquireLedger(): MemoryLedger | Promise<undefined> | undefined; save(state: Installation): Promise<void>; patch(records: Record<string, StreamRecord>, intents: Record<string, Stored | null>): true | Promise<boolean>; send(frame: Frame): void; sendOrdered?: (scratch: OrderedFrameScratch, count: number, cursorCount: number) => void; sendOrderedOne?: (handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number,
     deadline: number, arg: Uint8Array, once: boolean, cursors: readonly SettledCursor[], cursorCount: number) => void; retry(ms: number, fn: () => void): void; fail(): Promise<void>; fence(): Promise<void>; capacity(stream: string, p: bigint, request: bigint, reply: bigint): void; recovered(items: readonly Item[]): boolean; resubscribe(): Promise<void>; undecided(queue: bigint): void }} OrderedHost
  */
 /**
- * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; managedScope(): string | undefined; readonly retain: NonNullable<Options['retain']>; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined; admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined; admitMemoryOneLocked(record: Stored): MemorySlot | undefined; noteSent?(intent: bigint, position: bigint, row?: PendingIntent): void; notePreparing?(intent: bigint, row?: PendingIntent): void; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint, position?: bigint): void; withdrawn(): void; enqueue(fn: () => void | Promise<void>): Promise<void>; enqueueVoid(fn: () => void | Promise<void>): void; idle(): boolean; timeout(call: QueuedCall): Promise<void>; pump(): void; issue(): void; leaseLost(): Promise<void> }} Host
+ * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; readonly retain: NonNullable<Options['retain']>; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined; admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined; admitMemoryOneLocked(record: Stored): MemorySlot | undefined; noteSent?(intent: bigint, position: bigint, row?: PendingIntent): void; notePreparing?(intent: bigint, row?: PendingIntent): void; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint, position?: bigint): void; withdrawn(): void; enqueue(fn: () => void | Promise<void>): Promise<void>; enqueueVoid(fn: () => void | Promise<void>): void; idle(): boolean; timeout(call: QueuedCall): Promise<void>; pump(): void; issue(): void; leaseLost(): Promise<void> }} Host
  */
 const silent = () => { };
 const storedNow = Promise.resolve();
@@ -737,9 +737,8 @@ export class Queues {
                     position: undefined, sent: undefined, delivery: undefined }
                 : { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at }
             : { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at, deadlineMs };
-        const managedScope = this.host.managedScope();
         const once = call.binding ? call.binding.once : unrecovered(call.want);
-        const item = new QueueItem(managedScope === undefined ? record : { ...record, managedScope }, queue, call, false, once);
+        const item = new QueueItem(record, queue, call, false, once);
         call.queueItem = item;
         queue.records++;
         queue.items.add(item);
@@ -1037,9 +1036,9 @@ export class Queues {
          * @type {Map<bigint, Stored[]>}
          */
         (new Map()));
-        const scope = this.host.managedScope(), caller = this.host.caller();
+        const caller = this.host.caller();
         for (const record of Object.values(state.queue)) {
-            if (record.managedScope !== scope || (record.caller !== null && !sameCaller(record.caller, caller)))
+            if (record.caller !== null && !sameCaller(record.caller, caller))
                 continue;
             const group = groups.get(record.queue);
             if (group)
@@ -1061,8 +1060,6 @@ export class Queues {
         const fates = [];
         for (const [token, records] of groups) {
             if ([...this.held].some(queue => queue.token === token))
-                continue;
-            if (scope !== undefined && records.some(record => !this.host.bindingFor(record.want)))
                 continue;
             const lease = await this.host.storage.lock(queueLock(state, token), false);
             if (!lease)

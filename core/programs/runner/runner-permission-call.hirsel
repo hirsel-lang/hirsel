@@ -1,0 +1,985 @@
+// The most a whole HostAppDelivery may hold, and the most its encoded answer may.
+const APP_DELIVERY_MAX: u64 = 65536u64
+
+const PERMISSION_CALL_MS: u64 = 10000u64
+
+pub type FrontDelivery: codec + send {
+    generation: u64,
+    release: Bytes,
+    caller: Caller,
+    request: FrontRequest,
+}
+
+pub type FrontRequest: codec + send =
+    removed PlaceSlots
+    | removed InvokeSlot
+    | removed ReadSlot
+    | InvokePermission(PermissionContext, PermissionOffer, Bytes)
+    | removed SubscribePermission
+    | removed DescribeSlots
+
+pub type FrontResult: codec + send =
+    removed Slots
+    | Answer(Frame)
+    | WritePaused
+    | removed SlotManifest
+
+type FrontPreparation: send {
+    delivery: FrontDelivery,
+    end: u64,
+    cancelled: Latest[bool],
+    answer: Sender[Result[FrontPlan, places.CallError]],
+}
+
+fn ticket_cancelled(flag: Latest[bool]) -> bool {
+    let cancelled: bool = latest.read(flag)
+    cancelled
+}
+
+type FrontPlan: send =
+    PausedWrite
+    | InvokeLocal(LocalSend, store.GrantOrigin)
+    | InvokeRecovered(Send, store.GrantOrigin)
+    | InvokeGranted(FrontGrantedLaunch, Caller, Bytes, u64)
+    | InvokeCompute(u64, own[send] fn(Bytes) -> Outcome, Bytes)
+    | ReadView(FrontRead)
+
+type FrontRead: send {
+    publisher: PublisherPost,
+    caller: Caller,
+    key: Bytes,
+    arg: Bytes,
+    budget: u64,
+    origin: store.GrantOrigin,
+    window: Latest[Option[DrainWindow]],
+    check: PermissionCheck,
+}
+
+type FrontGrantedLaunch: send {
+    allowance: u64,
+    reply_max: u64,
+    go: own[send] fn(
+        Tasks,
+        take HttpGrantAuthority,
+        Latest[bool],
+        take Caller,
+        take Bytes,
+        take Sender[HttpGrantNote],
+    ) -> Result[Task[Outcome], Capacity],
+}
+
+type FrontComputeEvent: send = ComputeDone(Outcome) | ComputeCancelled
+
+type FrontComputeWork: send {
+    run: own[send] fn(Bytes) -> Outcome,
+    arg: Bytes,
+    answer: Sender[FrontComputeEvent],
+}
+
+fn run_front_compute(take work: FrontComputeWork) waits {
+    let outcome = (work.run)(work.arg)
+    let _ = channel.send(work.answer, ComputeDone(take outcome))
+}
+
+type FrontComputeWatch: send {
+    clock: Clock,
+    end: u64,
+    cancelled: Latest[bool],
+    answer: Sender[FrontComputeEvent],
+}
+
+fn watch_front_compute(take work: FrontComputeWatch) waits {
+    loop {
+        if ticket_cancelled(work.cancelled) {
+            // try_send-drop-ok: ComputeDone fills the only slot or the receiver is closed.
+            let _ = channel.try_send(work.answer, ComputeCancelled)
+            return
+        }
+        let now = host.mono_ns(work.clock)
+        if now >= work.end {
+            return
+        }
+        host.sleep_until(
+            work.clock,
+            std.order.min(work.end, std.clock.deadline_after_ms(now, 1u64)),
+        )
+    }
+}
+
+fn front_compute[G: send, H: shareable + inert + send](
+    db: store.Db,
+    r: Registry[G, H],
+    take key: Bytes,
+    take arg: Bytes,
+) -> Result[FrontPlan, places.CallError] {
+    let Some(Compute(_)) = registered_adapter(r, key) else {
+        return Error(Denied)
+    }
+    let Some(make) = map.get(r.compute_runs, key) else {
+        return Error(Denied)
+    }
+    let run = make()
+    Ok(InvokeCompute(store.version(store.snapshot(db)), take run, take arg))
+}
+
+fn front_admission[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    caller: Caller,
+    key: Bytes,
+    now: u64,
+) -> Result[Admitted, places.CallError] {
+    let check = argument_check(r, key) ?=> |_| Denied
+    Ok(admitted(clone(caller), None, [clone(key)], now, now, r.front_budget, check.allowance))
+}
+
+fn front_prepare[G: send, H: shareable + inert + send](
+    db: store.Db,
+    r: Registry[G, H],
+    publisher: PublisherPost,
+    drain: Option[HeadDrain],
+    paused: bool,
+    op: FrontPreparation,
+) -> Result[FrontPlan, places.CallError] waits {
+    let Some(ctl) = view drain else {
+        return Error(Unavailable)
+    }
+    let d = view op.delivery
+    let now = host.mono_ns(ctl.clock)
+    if !front_caller_with_limit(d.caller, r.subject_max) {
+        return Error(Denied)
+    }
+    if now >= op.end {
+        return Error(Deadline)
+    }
+    if ticket_cancelled(op.cancelled)
+        || option.is_some(drain_window(latest.read(ctl.window)))
+        || ctl.fields.generation != d.generation
+        || deployment_digest(serving_executable(ctl.fields), serving_assets(ctl.fields))
+            != d.release {
+        return Error(Unavailable)
+    }
+    let InvokePermission(context, offer, arg) = view d.request
+    if paused && offer.kind != Transact {
+        return Error(Unavailable)
+    }
+    let check = r.t.permission ?=> |_| Denied
+    let stream: StreamId = std.codec.decode(std.codec.of(), context.request) ?=> |_| Denied
+    if stream.t > store.keyed_time(db)
+        || list.len(context.operation) != 16
+        || list.len(context.intent) != 32
+        || context.generation != d.generation
+        || d.caller != permission_caller(context)
+        || list.len(arg) > offer.args_max {
+        return Error(Denied)
+    }
+    let checked = view context.checked
+    let (version, installed) = latest_release(db) ?=> |_| Denied
+    if context.activation != version
+        || checked.version != 1
+        // The Store's row keeps the image that activated the release. A host that built the
+        // same release again runs another image.
+        || checked.member.executable != serving_executable(ctl.fields)
+        || checked.member.release != installed.release
+        || checked.member.n_place != installed.n_place
+        || context.offer >= list.len(checked.offers)
+        || checked.offers[context.offer] != offer
+        || (permission_projection(checked.member, checked.offers) ?=> |_| Denied).digest
+            != checked.digest {
+        return Error(Denied)
+    }
+    check_permission_declarations(checked.member.member, checked.offers) ?=> |_| Denied
+    permission_entry(r.t.exported, offer, 0) ?=> |_| Denied
+    let key = entry_key(view offer.identity, offer.args_fp, offer.result_fp, offer.recovery)
+    if !wire_origin_allows(r, key, false)
+        || option.is_none(registered_ordinal(r, key))
+        || !permission_allowed(check, context, offer, arg)
+        || ticket_cancelled(op.cancelled) {
+        return Error(Denied)
+    }
+    let plan: Result[FrontPlan, places.CallError] = match offer.kind {
+        Compute => front_compute(db, r, take key, clone(arg)),
+        Query => Ok(ReadView(FrontRead(
+            publisher: share_post(publisher),
+            caller: clone(d.caller),
+            key: take key,
+            arg: clone(arg),
+            budget: r.front_budget,
+            origin: permission_origin(context, ctl.clock),
+            window: latest.handle(ctl.window),
+            check,
+        ))),
+        Transact if offer.recovery == Some(Recovered) => {
+            let a = front_admission(r, d.caller, key, now)?
+            // The intent names one host's session, so the receipt keeps the entry and arguments.
+            let digest = store.request_digest(key, arg)
+            let mut send = prepare_call(
+                r,
+                a,
+                take key,
+                stream,
+                0,
+                clone(arg),
+                PERMISSION_CALL_MS,
+                digest,
+            )
+                ?=> |_| Denied
+            send.deadline = order.min(send.deadline, op.end)
+            send.activation = r.activation
+            Ok(InvokeRecovered(take send, permission_origin(context, ctl.clock)))
+        },
+        Transact if offer.recovery == Some(Unrecovered) => {
+            front_local(
+                r,
+                d.caller,
+                take key,
+                arg,
+                now,
+                op.end,
+                permission_origin(context, ctl.clock),
+            )
+        },
+        Granted => front_granted(
+            r,
+            clone(d.caller),
+            take key,
+            clone(arg),
+            now,
+            op.end,
+            latest.handle(op.cancelled),
+        ),
+        runner.Transact | runner.Granted | Room | runner.Event => Error(Denied),
+    }
+    if paused {
+        let _ = plan?
+        return Ok(PausedWrite)
+    }
+    take plan
+}
+
+fn current_grant(origin: store.GrantOrigin, clock: Clock) -> store.GrantOrigin {
+    let mut current = clone(origin)
+    current.now_ms = host.wall_ms(clock)
+    take current
+}
+
+fn permission_origin(context: PermissionContext, clock: Clock) -> store.GrantOrigin {
+    store.GrantOrigin(
+        issuer: clone(context.issuer),
+        install_id: clone(context.install_id),
+        caller: clone(context.caller),
+        session: clone(context.session),
+        revision: clone(context.revision),
+        birth: context.birth,
+        activation: context.activation,
+        generation: context.generation,
+        projection: clone(context.checked.digest),
+        offer: context.offer,
+        now_ms: host.wall_ms(clock),
+        operation: clone(context.operation),
+        grant: clone(context.grant),
+        request: clone(context.request),
+        intent: clone(context.intent),
+    )
+}
+
+fn front_local[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    caller: Caller,
+    take key: Bytes,
+    arg: Bytes,
+    now: u64,
+    end: u64,
+    take grant: store.GrantOrigin,
+) -> Result[FrontPlan, places.CallError] {
+    let a = front_admission(r, caller, key, now)?
+    let deadline = validate_call(r, a, key, arg, PERMISSION_CALL_MS) ?=> |_| Denied
+    let maximum = entry_reply_max(r, key)
+    let mut send = prepare_local_send(a, maximum, take key, clone(arg), order.min(deadline, end))
+    send.activation = r.activation
+    Ok(InvokeLocal(take send, take grant))
+}
+
+fn front_granted[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    take caller: Caller,
+    take key: Bytes,
+    take arg: Bytes,
+    now: u64,
+    end: u64,
+    take cancelled_flag: Latest[bool],
+) -> Result[FrontPlan, places.CallError] {
+    let Some(calls) = registry_call_grants(r) else {
+        return Error(Denied)
+    }
+    if !call_grant_allows(calls, r, key) {
+        return Error(Denied)
+    }
+    let Some(Granted(make_launch)) = registered_adapter(r, key) else {
+        return Error(Denied)
+    }
+    let a = front_admission(r, caller, key, now)?
+    let deadline = validate_call(r, a, key, arg, PERMISSION_CALL_MS) ?=> |_| Denied
+    let until = order.min(deadline, end)
+    if ticket_cancelled(cancelled_flag) {
+        return Error(Unavailable)
+    }
+    if now >= until {
+        return Error(Deadline)
+    }
+    let launched = make_launch()
+    let mint = call_mint_of(calls)
+    let prepared = FrontGrantedLaunch(
+        allowance: launched.allowance,
+        reply_max: entry_reply_max(r, key),
+        go: fn(
+            tasks: Tasks,
+            take authority: HttpGrantAuthority,
+            started: Latest[bool],
+            take caller: Caller,
+            take arg: Bytes,
+            take notes: Sender[HttpGrantNote],
+        ) -> Result[Task[Outcome], Capacity] {
+            (launched.go)(
+                tasks,
+                FromHttp(box
+                    .new(HttpMint(
+                    to: channel.sender(mint),
+                    authority: take authority,
+                    started: latest.handle(started),
+                ))),
+                take caller,
+                take arg,
+                Some(HttpGrant(take notes)),
+            )
+        },
+    )
+    Ok(InvokeGranted(take prepared, take caller, take arg, until))
+}
+
+type FrontJob: send {
+    ticket: HubTicket,
+    head: Sender[HeadInput],
+    answer: Sender[HostOut],
+    clock: Clock,
+    tasks: Tasks,
+    cancelled: Latest[bool],
+    replied: Latest[bool],
+    // True once the Head has a request of this delivery. The desk no longer ends it then.
+    submitted: Latest[bool],
+    // True once a Granted body holds its grant, so it can have reached outside.
+    minted: Latest[bool],
+    end: u64,
+    payload: Bytes,
+}
+
+// A Head that has ended is not busy: the caller may take the call to the next run.
+fn offer_head(job: FrontJob, take input: HeadInput) -> Result[(), places.CallError] {
+    match channel.try_send(job.head, take input) {
+        Ok(()) => Ok(()),
+        Error(Full(_)) => Error(Busy),
+        Error(Closed(_)) => Error(Unavailable),
+    }
+}
+
+fn front_submit(
+    job: FrontJob,
+    take req: HeadIn,
+) -> Result[(u64, DeliveryRow), places.CallError] waits {
+    let (port, replies): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1u64)
+    let mut items: List[HeadIn] = list.new()
+    list.push(mut items, take req)
+    latest.publish(job.submitted, arc.new(true))
+    offer_head(job, RunRequests(Requests(to: Some(wire_port(take port)), items: take items)))?
+    let response = channel.receive_until(replies, At(job.clock, job.end)) ?=> |_| InDoubt
+    let WireEvent(
+        e: FromRunner(Notice(e: Updated(Update(version, outcomes: take rows, ..)))),
+    ) = take response else {
+        return Error(InDoubt)
+    }
+    let mut done = take rows
+    let row = list.pop(mut done) ?=> |_| InDoubt
+    if list.len(done) != 0 {
+        return Error(InDoubt)
+    }
+    Ok((version, take_local_row(take row)))
+}
+
+fn prepare_delivery(
+    job: FrontJob,
+    delivery: FrontDelivery,
+) -> Result[FrontPlan, places.CallError] waits {
+    let (
+        to,
+        inbox,
+    ): (
+        Sender[Result[FrontPlan, places.CallError]],
+        Receiver[Result[FrontPlan, places.CallError]],
+    ) = channel.new(1u64)
+    offer_head(
+        job,
+        FrontPrepare(box
+            .new(FrontPreparation(
+            delivery: clone(delivery),
+            end: job.end,
+            cancelled: latest.handle(job.cancelled),
+            answer: take to,
+        ))),
+    )?
+    let made = delivery_receive(job, inbox)?
+    take made
+}
+
+// Waits for what `inbox` brings or for the job's end. The inbox closes when the other side is
+// gone. The desk ends the task when the delivery is withdrawn.
+fn delivery_receive[T: send](
+    job: FrontJob,
+    inbox: Receiver[T],
+) -> Result[T, places.CallError] waits {
+    if ticket_cancelled(job.cancelled) {
+        return Error(Unavailable)
+    }
+    if host.mono_ns(job.clock) >= job.end {
+        return Error(Deadline)
+    }
+    match channel.receive_until(inbox, At(job.clock, job.end)) {
+        Ok(take received) => Ok(take received),
+        Error(_) if host.mono_ns(job.clock) >= job.end => Error(Deadline),
+        Error(..) => Error(Unavailable),
+    }
+}
+
+fn delivery_receive_at[T: send](
+    mut job: FrontJob,
+    inbox: Receiver[T],
+    end: u64,
+) -> Result[T, places.CallError] waits {
+    job.end = end
+    delivery_receive(job, inbox)
+}
+
+// The Head answers NotAllowed for a withdrawn ticket it has not run.
+fn withdrawn_unrun(job: FrontJob, outcome: Outcome) -> bool {
+    if let Refused(NotAllowed) = outcome {
+        ticket_cancelled(job.cancelled)
+    } else {
+        false
+    }
+}
+
+fn front_request(job: FrontJob) -> Result[FrontDelivery, places.CallError] {
+    let delivery: FrontDelivery = std.codec.decode(std.codec.of(), job.payload) ?=> |_| Malformed
+    Ok(take delivery)
+}
+
+// The lane in which a slow delivery waits its turn. The plan of a Granted call says how much room
+// its entry needs, and has started nothing when it is dropped. A call without a plan is not slow:
+// it only answers why.
+fn delivery_lane(
+    job: DeskJob,
+    request: Option[Result[FrontDelivery, places.CallError]],
+) -> Option[DeskLane] waits {
+    let DeliveryJob(front) = view job else {
+        return None
+    }
+    let Some(Ok(delivery)) = view request else {
+        return None
+    }
+    let InvokePermission(_, offer, _) = view delivery.request
+    // The Head refuses an offer whose kind is not the registered one, so its plan has this kind.
+    match offer.kind {
+        Compute => Some(ComputeLane),
+        Granted => match prepare_delivery(front, delivery) {
+            Ok(InvokeGranted(launch, _, arg, _)) => {
+                Some(GrantedLane(granted_delivery_bytes(
+                    launch.allowance,
+                    list.len(arg),
+                    launch.reply_max,
+                )))
+            },
+            Ok(
+                PausedWrite
+                    | InvokeLocal(..)
+                    | InvokeRecovered(..)
+                    | InvokeCompute(..)
+                    | ReadView(..),
+            )
+                | Error(_) => None,
+        },
+        Query | Transact | Room | runner.Event => None,
+    }
+}
+
+fn local_answer(version: u64, take outcome: Outcome) -> FrontResult {
+    Answer(Batch(
+        version,
+        Holder,
+        0,
+        list.new(),
+        list.new(),
+        [LocalDone(id: 1, outcome: take outcome)],
+        list.new(),
+        None,
+        None,
+    ))
+}
+
+fn front_answer(
+    mut job: FrontJob,
+    take request: Result[FrontDelivery, places.CallError],
+) -> Result[FrontResult, places.CallError] waits {
+    let delivery = request?
+    let plan = prepare_delivery(job, delivery)?
+    let now = host.mono_ns(job.clock)
+    if ticket_cancelled(job.cancelled) {
+        return Error(Unavailable)
+    }
+    if now >= job.end {
+        return Error(Deadline)
+    }
+    match take plan {
+        PausedWrite => Ok(WritePaused),
+        InvokeCompute(version, take run, take arg) => {
+            latest.publish(job.submitted, arc.new(true))
+            let (
+                to,
+                inbox,
+            ): (Sender[FrontComputeEvent], Receiver[FrontComputeEvent]) = channel.new(1u64)
+            let ticket = job.ticket
+            let answer = channel.sender(job.answer)
+            let clock = job.clock
+            let end = job.end
+            let cancelled = latest.handle(job.cancelled)
+            let replied = latest.handle(job.replied)
+            let running = match task.try_spawn(
+                job.tasks,
+                bytes FRONT_COMPUTE_BYTES,
+                FrontComputeWork(run: take run, arg: take arg, answer: channel.sender(to)),
+                run_front_compute,
+            ) {
+                Ok(take child) => Some(take child),
+                Error((cap, _)) => {
+                    let result: Outcome = Refused(Budget(capacity_room(cap)))
+                    return Ok(local_answer(version, take result))
+                },
+            }
+            let watching = match task.try_spawn(
+                job.tasks,
+                bytes FRONT_COMPUTE_WATCH_BYTES,
+                FrontComputeWatch(
+                    clock: clock,
+                    end,
+                    cancelled: latest.handle(cancelled),
+                    answer: channel.sender(to),
+                ),
+                watch_front_compute,
+            ) {
+                Ok(take watcher) => Some(take watcher),
+                Error((cap, _)) => {
+                    let Some(take child) = running else {
+                        fail("runner: compute worker disappeared")
+                    }
+                    let _ = task.cancel_join(take child)
+                    let result: Outcome = Refused(Budget(capacity_room(cap)))
+                    return Ok(local_answer(version, take result))
+                },
+            }
+            let outcome = match delivery_receive(job, inbox) {
+                Ok(ComputeDone(take result)) => {
+                    let Some(take child) = running else {
+                        fail("runner: compute worker disappeared")
+                    }
+                    let _ = task.join(take child)
+                    let Some(take watcher) = watching else {
+                        fail("runner: compute cancellation watcher disappeared")
+                    }
+                    let _ = task.cancel_join(take watcher)
+                    take result
+                },
+                Ok(ComputeCancelled) => {
+                    let refusal: places.CallError = if host.mono_ns(clock) >= end {
+                        Deadline
+                    } else {
+                        Denied
+                    }
+                    let reply = place_tag_reply(call_error_byte(refusal))
+                    latest.publish(replied, arc.new(true))
+                    let _ = channel.send(answer, Reply(PlaceCallAnswer(ticket, take reply)))
+                    let Some(take child) = running else {
+                        fail("runner: compute worker disappeared")
+                    }
+                    let _ = task.cancel_join(take child)
+                    let Some(take watcher) = watching else {
+                        fail("runner: compute cancellation watcher disappeared")
+                    }
+                    let _ = task.cancel_join(take watcher)
+                    return Error(Unavailable)
+                },
+                Error(why) => {
+                    let refusal: places.CallError = if host.mono_ns(clock) >= end {
+                        Deadline
+                    } else if ticket_cancelled(cancelled) {
+                        Denied
+                    } else {
+                        Denied
+                    }
+                    let reply = place_tag_reply(call_error_byte(refusal))
+                    latest.publish(replied, arc.new(true))
+                    let _ = channel.send(answer, Reply(PlaceCallAnswer(ticket, take reply)))
+                    let Some(take child) = running else {
+                        fail("runner: compute worker disappeared")
+                    }
+                    let _ = task.cancel_join(take child)
+                    let Some(take watcher) = watching else {
+                        fail("runner: compute cancellation watcher disappeared")
+                    }
+                    let _ = task.cancel_join(take watcher)
+                    return Error(take why)
+                },
+            }
+            Ok(local_answer(version, take outcome))
+        },
+        InvokeLocal(take send, take grant) => {
+            let lease = head_lease(LifecycleHead(channel.sender(job.head))) ?=> |_| Busy
+            let seed = owner_seed(lease) ?=> |_| Busy
+            let req = prepared_local_request(
+                lease,
+                job.clock,
+                1,
+                take seed,
+                take send,
+                FrontTicket(latest.handle(job.cancelled), job.clock, Some(take grant)),
+                now,
+            )
+            let (version, take row) = front_submit(job, take req)?
+            let LocalDelivery(number, take result, _) = take row else {
+                return Error(InDoubt)
+            }
+            if number != 1 {
+                return Error(InDoubt)
+            }
+            let outcome = unpack_outcome(take result)
+            if withdrawn_unrun(job, outcome) {
+                return Error(Unavailable)
+            }
+            Ok(local_answer(version, take outcome))
+        },
+        InvokeRecovered(take send, take grant) => {
+            let lease = head_lease(LifecycleHead(channel.sender(job.head))) ?=> |_| Busy
+            let seed = owner_seed(lease) ?=> |_| Busy
+            let stream = send.stream.id
+            let req = prepared_request(
+                lease,
+                take seed,
+                take send,
+                FrontTicket(latest.handle(job.cancelled), job.clock, Some(take grant)),
+                now,
+            )
+            let (version, take row) = front_submit(job, take req)?
+            let DeliveryRow(p: 0, outcome: take result, ..) = take row else {
+                return Error(InDoubt)
+            }
+            let outcome = unpack_outcome(take result)
+            if withdrawn_unrun(job, outcome) {
+                return Error(Unavailable)
+            }
+            if let Refused(NotAllowed) = view outcome {
+                return Error(Denied)
+            }
+            Ok(Answer(Batch(
+                version,
+                Holder,
+                0,
+                list.new(),
+                [Done(stream, p: 0, outcome: take outcome)],
+                list.new(),
+                list.new(),
+                None,
+                None,
+            )))
+        },
+        InvokeGranted(take prepared, take caller, take arg, until) => {
+            let (to, inbox): (Sender[HttpGrantNote], Receiver[HttpGrantNote]) = channel.new(2u64)
+            let authority = HttpGrantAuthority(
+                clock: job.clock,
+                guard: None,
+                expires: None,
+                deadline: until,
+            )
+            let launch_authority = HttpGrantAuthority(
+                clock: job.clock,
+                guard: None,
+                expires: None,
+                deadline: until,
+            )
+            let started = latest.handle(job.minted)
+            let outcome: Outcome = match (prepared.go)(
+                job.tasks,
+                take launch_authority,
+                latest.handle(started),
+                take caller,
+                take arg,
+                take to,
+            ) {
+                Error(cap) => Refused(Budget(capacity_room(cap))),
+                Ok(take child) => match delivery_receive_at(mut job, inbox, until) {
+                    Ok(GrantFinished(take result)) => {
+                        let _ = task.join(take child)
+                        if let Some(take why) = http_grant_refusal(authority) {
+                            http_grant_unsettled(started, take why)
+                        } else {
+                            take result
+                        }
+                    },
+                    Ok(GrantCut) => {
+                        let _ = task.cancel_join(take child)
+                        http_grant_unsettled(started, Overloaded)
+                    },
+                    Error(take why) => {
+                        let _ = task.cancel_join(take child)
+                        let refusal = match take why {
+                            Deadline => Deadline,
+                            Denied
+                                | Gone
+                                | Busy
+                                | TooLarge
+                                | Malformed
+                                | Unavailable
+                                | Failed
+                                | InDoubt
+                                | DelegationDepth
+                                | HostFull
+                                | TenantFull => Overloaded,
+                        }
+                        http_grant_unsettled(started, refusal)
+                    },
+                },
+            }
+            Ok(local_answer(0, take outcome))
+        },
+        ReadView(take read) => {
+            let mut stream = open_read(job, read)?
+            let (version, take groups) = next_batch(job, mut stream)?
+            if !groups[0].complete || !batch_current(stream, version) {
+                return Error(Denied)
+            }
+            permission_stands(job, delivery, read)?
+            Ok(Answer(read_batch(version, take groups)))
+        },
+    }
+}
+
+type ReadStream: send {
+    owner: HttpOwner,
+    // Keeps the batch credit open while the read waits.
+    _refund: Sender[()],
+}
+
+// Subscribes with its own copies, so what the Head allocated goes with `read`.
+fn open_read(job: FrontJob, read: FrontRead) -> Result[ReadStream, places.CallError] {
+    let input = http_subscription_input(
+        clone(read.caller),
+        clone(read.key),
+        clone(read.arg),
+        read.budget,
+        order.min(read.budget, APP_DELIVERY_MAX),
+        APP_DELIVERY_MAX,
+        false,
+    )
+        ?=> |_| Denied
+    let (take owner, take ports) = http_owner(read.publisher, 3) ?=> |_| Busy
+    let (returning, tokens): (Sender[()], Receiver[()]) = channel.new(2)
+    channel.try_send(returning, ()) ?=> |_| Busy
+    channel.try_send(returning, ()) ?=> |_| Busy
+    let credit = HttpBatchCredit(
+        permission: Some(box.new(QueryPermission(origin: clone(read.origin), clock: job.clock))),
+        take_from: take tokens,
+        refund: channel.sender(returning),
+    )
+    if ticket_cancelled(job.cancelled) {
+        return Error(Unavailable)
+    }
+    http_join(owner, take ports, take input, Some(take credit), None) ?=> |_| Busy
+    Ok(ReadStream(owner: take owner, _refund: take returning))
+}
+
+// The stream's next group and the version it was computed at.
+fn next_batch(
+    job: FrontJob,
+    mut stream: ReadStream,
+) -> Result[(u64, List[OwedGroup]), places.CallError] waits {
+    loop {
+        let WireEvent(e: take notice) = delivery_receive(job, stream.owner.from)?
+        let frame = match take notice {
+            JoinReady => {
+                http_admitted(mut stream.owner) ?=> |_| Busy
+                continue
+            },
+            FromRunner(take message) => match http_frame(take message) {
+                Some(take frame) => take frame,
+                None => continue,
+            },
+            runner.CreditWake
+                | runner.CreditExpired(..)
+                | runner.ArgumentEnded(..)
+                | runner.RegrantRoom
+                | runner.BellRoom(..)
+                | runner.RoomPassDone
+                | runner.Input(..)
+                | runner.HelloBound(..)
+                | runner.ReaderEvent(..)
+                | runner.GrantedDone(..)
+                | runner.LatestRead(..)
+                | runner.QueueClaimed(..)
+                | runner.CrossQueueClaimedEv(..)
+                | runner.CrossQueueRepliesEv(..)
+                | runner.CrossPublication(..)
+                | runner.CrossQueueCheckedEv(..)
+                | runner.CrossQueueFencedEv(..)
+                | runner.CrossCursorRejectedEv
+                | runner.CrossPubAdmittedEv(..)
+                | runner.CrossGrantedDoneEv(..)
+                | runner.HeadRetry
+                | runner.Decided(..)
+                | runner.HelloExpired
+                | runner.AuthExpired
+                | runner.AuthRevoked
+                | runner.Published(..)
+                | runner.Control(..)
+                | runner.Sent
+                | Dropped
+                | runner.ReadClosed(..)
+                | runner.FrontGone(..)
+                | runner.Ended(..)
+                | runner.DrainWake
+                | runner.ServeRouse
+                | runner.RetireWire
+                | runner.RenewWire(..)
+                | runner.HttpStream(..) => return Error(Denied),
+        }
+        let HttpBatch(version, take groups) = take frame else {
+            return Error(Denied)
+        }
+        if list.len(groups) != 1 {
+            return Error(Denied)
+        }
+        return Ok((version, take groups))
+    }
+}
+
+// False once a newer commit has replaced what the batch says.
+fn batch_current(stream: ReadStream, version: u64) -> bool {
+    let Some(round) = view stream.owner.round else {
+        return false
+    }
+    latest.read(round).at >= version && release_load(round, stream.owner.fence, version)
+}
+
+fn read_batch(version: u64, take groups: List[OwedGroup]) -> Frame {
+    let mut rows = take groups
+    rows[0].sub = 1
+    Batch(
+        version,
+        Holder,
+        0,
+        [unpack_group(rows[0])],
+        list.new(),
+        list.new(),
+        list.new(),
+        None,
+        None,
+    )
+}
+
+fn permission_stands(
+    job: FrontJob,
+    delivery: FrontDelivery,
+    read: FrontRead,
+) -> Result[(), places.CallError] {
+    if ticket_cancelled(job.cancelled) || option.is_some(drain_window(latest.read(read.window))) {
+        return Error(Unavailable)
+    }
+    let InvokePermission(context, offer, args) = view delivery.request
+    if !permission_allowed(read.check, context, offer, args) {
+        return Error(Denied)
+    }
+    Ok(())
+}
+
+fn deliver_front_job(take job: FrontJob) waits {
+    let request = front_request(job)
+    answer_front_job(take job, take request)
+}
+
+fn answer_front_job(
+    take job: FrontJob,
+    take request: Result[FrontDelivery, places.CallError],
+) waits {
+    let replied = latest.handle(job.replied)
+    let mut reply: Bytes = b"\x00"
+    match front_answer(mut job, take request) {
+        Ok(result) => {
+            let codec: std.codec.Codec[FrontResult] = std.codec.of()
+            if let Error(_) = std.codec.encode(codec, mut reply, result) {
+                reply = place_tag_reply(call_error_byte(InDoubt))
+            }
+        },
+        Error(why) => {
+            reply = place_tag_reply(call_error_byte(why))
+        },
+    }
+    if list.len(reply) > APP_DELIVERY_MAX + 1u64 {
+        reply = b"\x15"
+    }
+    if !latest.read(replied) {
+        let _ = channel.send(job.answer, Reply(PlaceCallAnswer(job.ticket, take reply)))
+    }
+}
+
+fn start_delivery(
+    mut intake: CallIntake,
+    head: Sender[HeadInput],
+    answer: Sender[HostOut],
+    clock: Clock,
+    tasks: Tasks,
+    ticket: HubTicket,
+    end: u64,
+    take payload: Bytes,
+) -> bool waits {
+    let Some(cutoff) = lifecycle_cutoff(clock, end) else {
+        return refuse_call(answer, Ticketed(ticket), Unavailable)
+    }
+    let size = list.len(payload)
+    if size > APP_DELIVERY_MAX {
+        return refuse_call(answer, Ticketed(ticket), TooLarge)
+    }
+    let cancelled = latest.new(arc.new(false))
+    let replied = latest.new(arc.new(false))
+    let submitted = latest.new(arc.new(false))
+    let minted = latest.new(arc.new(false))
+    let (notice, _): (Sender[CallNote], Receiver[CallNote]) = channel.new(1u64)
+    let job = FrontJob(
+        ticket,
+        head: channel.sender(head),
+        answer: channel.sender(answer),
+        clock,
+        tasks,
+        cancelled: latest.handle(cancelled),
+        replied: take replied,
+        submitted: take submitted,
+        minted: take minted,
+        end: cutoff,
+        payload: take payload,
+    )
+    let entered = enter_desk(
+        mut intake,
+        DeliveryJob(take job),
+        Ticketed(ticket),
+        take cancelled,
+        take notice,
+        size,
+    )
+    match entered {
+        None => true,
+        Some(why) => refuse_call(answer, Ticketed(ticket), why),
+    }
+}

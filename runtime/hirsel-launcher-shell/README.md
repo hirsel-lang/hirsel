@@ -544,7 +544,7 @@ Use the existing pinned mode 3 `run_host_helper` path for
 `libexec/hirsel/host-run`, with the private state directory as cwd. The argv words after the program name are
 
 ```text
-STATE PORTS PLATFORM_MAIN WAITERS TLS SETTINGS
+STATE PORTS PLATFORM_MAIN WAITERS PUBLISHED TLS SETTINGS
 STATE dev-launcher PLATFORM_MAIN SETTINGS PORT
 ```
 

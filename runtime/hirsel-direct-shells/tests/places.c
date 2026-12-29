@@ -749,8 +749,12 @@ static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
     field(why + 1, "why", 3);
     assert(hirsel_core_place_reply(1, why, sizeof why) && hirsel_core_place_reply(16, why, sizeof why));
     assert(!hirsel_core_place_reply(21, why, sizeof why) && !hirsel_core_place_reply(1, why, 11));
+    // So are 30, for a protocol the birth does not serve, and 26, for a host with no room to publish.
     why[0] = 28;
     assert(hirsel_core_place_reply(16, why, sizeof why) && !hirsel_core_place_reply(1, why, sizeof why));
+    why[0] = 30;
+    assert(hirsel_core_place_reply(16, why, sizeof why) && !hirsel_core_place_reply(1, why, sizeof why));
+    assert(hirsel_core_place_reply(16, "\x1a", 1) && !hirsel_core_place_reply(1, "\x1a", 1));
     // resolve_cut (op 7) takes every fork refusal: 13 to 26, but no tag above them.
     assert(hirsel_core_place_reply(7, "\x0d", 1) && hirsel_core_place_reply(7, "\x1a", 1));
     assert(!hirsel_core_place_reply(7, "\x1b", 1));

@@ -2067,3 +2067,182 @@ fn granted_origin_before_switch(
     result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }
+
+fn manifest_exchange(n: Net, c: Clock, addr: Addr, request: Bytes) -> Bytes waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 4000u64))
+    let (take input, take output) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut reader = take input
+    let mut writer = take output
+    result.unwrap(std.net.send_all(mut writer, request, b"", until))
+    let mut received: Bytes = list.with_capacity(8192u64)
+    while list.len(received) < 8192u64
+        && result
+            .unwrap(host.recv_bounded(
+            mut reader,
+            mut received,
+            8192u64 - list.len(received),
+            until,
+        ))
+            != 0u64 {}
+    take received
+}
+
+fn manifest_law_wants(answer: Bytes, status: u16, page: Option[Bytes], catalog: bool) -> bool {
+    let mut line: Bytes = clone(b"access-control-allow-origin: ")
+    let named = if let Some(origin) = page {
+        list.append(mut line, origin)
+        list.append(mut line, b"\r\n")
+        option.is_some(list.find_bytes(lowered_law(answer), 0, line))
+    } else {
+        option.is_none(list.find_bytes(lowered_law(answer), 0, line))
+    }
+    list.starts_with(answer, string.as_bytes("HTTP/1.1 \(status) "))
+        && named
+        && option.is_some(list.find_bytes(answer, 0, b"{\"entries\":[")) == catalog
+        && option.is_none(list.find_bytes(lowered_law(answer), 0, b"allow-credentials"))
+}
+
+fn lowered_law(text: Bytes) -> Bytes {
+    let mut out: Bytes = clone(text)
+    for i in 0 .. list.len(out) {
+        if out[i] >= b'A' && out[i] <= b'Z' {
+            out[i] += 32u8
+        }
+    }
+    take out
+}
+
+@test
+fn a_page_reads_the_manifest_under_the_origins_of_the_upgrade(
+    parent: Dir,
+    c: Clock,
+    r: Random,
+    t: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let one = b"https://one.example"
+    let two = b"https://two.example"
+    let get = "GET /hirsel/manifest.json HTTP/1.1\r\nHost: localhost\r\n"
+    let ask = "OPTIONS /hirsel/manifest.json HTTP/1.1\r\nHost: localhost\r\n"
+    // The rest of the head, then for a listed Origin and for one the credential names: the
+    // status, and the Origin that may read it.
+    let cases: List[
+        (String, String, (u16, Option[Bytes]), (u16, Option[Bytes])),
+    ] = [
+        (clone(get), "", (200u16, None), (200u16, None)),
+        (
+            clone(get),
+            "Origin: https://one.example\r\nAuthorization: Bearer exact\r\n",
+            (200u16, Some(clone(one))),
+            (200u16, Some(clone(one))),
+        ),
+        (
+            clone(get),
+            "Origin: https://two.example\r\nAuthorization: Bearer exact\r\n",
+            (403u16, None),
+            (403u16, Some(clone(two))),
+        ),
+        (
+            clone(get),
+            "Origin: http://one.example\r\nAuthorization: Bearer exact\r\n",
+            (403u16, None),
+            (403u16, None),
+        ),
+        (
+            clone(get),
+            "Origin: https://one.example\r\nOrigin: https://one.example\r\nAuthorization: Bearer exact\r\n",
+            (403u16, None),
+            (403u16, None),
+        ),
+        (
+            clone(get),
+            "Origin: https://one.example\r\nAuthorization: Bearer bad\r\n",
+            (401u16, Some(clone(one))),
+            (401u16, Some(clone(one))),
+        ),
+        (
+            clone(get),
+            "Origin: https://one.example\r\nCookie: session=exact\r\n",
+            (401u16, Some(clone(one))),
+            (401u16, Some(clone(one))),
+        ),
+        (
+            clone(get),
+            "Origin: https://one.example\r\nAuthorization: Bearer busy\r\n",
+            (503u16, Some(clone(one))),
+            (503u16, Some(clone(one))),
+        ),
+        (
+            clone(ask),
+            "Origin: https://one.example\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: authorization\r\n",
+            (204u16, Some(clone(one))),
+            (204u16, Some(clone(one))),
+        ),
+        (
+            clone(ask),
+            "Origin: https://one.example\r\nAccess-Control-Request-Method: DELETE\r\n",
+            (403u16, None),
+            (403u16, None),
+        ),
+        (
+            clone(ask),
+            "Origin: https://two.example\r\nAccess-Control-Request-Method: GET\r\n",
+            (403u16, None),
+            (204u16, Some(clone(two))),
+        ),
+    ]
+    let mut wrong = string.new()
+    for listed in [true, false] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let dir = result.unwrap(host.mkdtemp(parent, mut name))
+        let mut cfg = watch_settings(dir, c, r, t, n, trace_sink, None)
+        cfg.session.socket.origin = if listed {
+            result.unwrap(std.http_origin.origin_policy(["https://one.example"], true))
+        } else {
+            std.http_origin.granted_origin()
+        }
+        cfg
+            .wire = Some(runner.watched_wire(
+            origin_identity,
+            watch_close_live,
+            65536u64,
+            runner.DEFAULT_STEPS,
+        ))
+        let (running, halt, phases, status) = support.calls.start_managed(t, take cfg, false)
+        loop {
+            match channel.receive(phases) {
+                Ok(Ready) => break,
+                Ok(Starting(_)) => (),
+                Ok(runner.Starting(..) | runner.Ready | runner.Draining | runner.Paused)
+                    | Error(..) => return Error("manifest fixture failed to open"),
+            }
+        }
+        let addr = support.calls.managed_address(latest.read(status))
+        for (line, fields, by_list, by_grant) in cases {
+            let (code, page) = if listed {
+                view by_list
+            } else {
+                view by_grant
+            }
+            let mut request = string.from(line)
+            string.push(mut request, fields)
+            string.push(mut request, "Connection: close\r\n\r\n")
+            let answer = manifest_exchange(n, c, addr, string.as_bytes(request))
+            if !manifest_law_wants(answer, code, page, code == 200u16) {
+                let head = result.unwrap_or(string.from_utf8(clone(answer)), "")
+                string.push(mut wrong, " [listed \(listed) \(line)\(fields) got \(head)]")
+            }
+        }
+        result.unwrap(channel.send(halt, ()))
+        if let Ok(Ok(Stopped(None))) = task.join(take running) {} else {
+            return Error("manifest fixture did not settle")
+        }
+        result.unwrap(std.dir.remove_all(parent, name))
+    }
+    if string.byte_len(wrong) == 0u64 {
+        Ok(())
+    } else {
+        Error(take wrong)
+    }
+}

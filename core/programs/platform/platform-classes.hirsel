@@ -6,6 +6,7 @@ pub type ClassImage: codec + send {
     n_place: u64,
     selection: ClassSelection,
     descriptions: Option[ClassDescribeDigests] = None,
+    serves: Option[ServedRelease] = None,
 }
 
 type ClassDescribeDigests: codec + send {
@@ -138,26 +139,6 @@ fn class_origin_suffix(wildcard: View[String]) -> Option[View[String]] in wildca
 
 const CLASS_ORIGIN_INVALID: String = "a Place class origin requires a canonical *. DNS suffix"
 
-fn checked_class_origin(
-    name: View[String],
-    fronts: List[operator.Front],
-) -> Result[String, String] {
-    let Some(suffix) = class_origin_suffix(name) else {
-        return Error(string.from(CLASS_ORIGIN_INVALID))
-    }
-    for front in fronts {
-        let Http(_) = view front.forward else {
-            continue
-        }
-        for named in front.names {
-            if operator.front_challenge(named) == Dns01 && lower_front_name(named.name) == name {
-                return Ok(string.from(suffix))
-            }
-        }
-    }
-    Error("class origin \(name) requires a matching DNS-01 HTTP Front name on its group")
-}
-
 fn class_origin_name(origin: Option[operator.ClassOrigin]) -> Option[String] {
     match view origin {
         Some(Suffix(name)) => match class_origin_suffix(name) {
@@ -213,8 +194,11 @@ fn class_approve_turn(
             },
         )
     }
-    places_changed(mut h, root)
-    decided(mut h, take made)
+    // The transaction returns the identity of the one class it approved.
+    let id = decided_without_sites(mut h, take made)?
+    recheck_class(mut h, id)
+    note_places(mut h, root, true)
+    Ok(take id)
 }
 
 fn class_needs_stream(h: Host) -> Result[(), Refused] {
@@ -227,47 +211,8 @@ fn class_needs_stream(h: Host) -> Result[(), Refused] {
 }
 
 fn check_class_front(ceiling: operator.ClassCeiling, has_origin: bool) -> Result[(), String] {
-    if let Some(front) = view ceiling.front {
-        if let BrowserAssets(surface, path, admission, ..) = view front {
-            if admission == ChildManaged
-                || !string.ends_with(path, "/")
-                || !class_release_roots([clone(surface)], ceiling.other) {
-                return Error(
-                    "browser assets require an admission entry, a site prefix and a read-only root",
-                )
-            }
-        }
-        match view front {
-            WireOnly(surface, path, origins, admission, ..)
-                | BrowserAssets(surface, path, origins, admission, ..) => {
-                if !has_origin
-                    || surface == ""
-                    || path == ""
-                    || !string.starts_with(path, "/")
-                    || !std.edge_claim.canonical_path(string.as_bytes(path))
-                    || string.contains(path, "?")
-                    || string.contains(path, "#")
-                    || list.len(origins) == 0u64 {
-                    return Error("invalid class surface")
-                }
-                let mut seen: Map[String, ()] = map.new()
-                for allowed in origins {
-                    if !std.http_origin.origin_allowed(
-                        std.http_origin.granted_origin(),
-                        Some(string.as_bytes(allowed)),
-                    )
-                        || map.contains(seen, allowed) {
-                        return Error("duplicate or noncanonical class origin")
-                    }
-                    map.insert(mut seen, string.from(allowed), ())
-                }
-                if let ByHub(slot) | BySurface(slot) = view admission {
-                    if !runner.place_entry_name(slot) {
-                        return Error("invalid admission slot")
-                    }
-                }
-            },
-        }
+    if option.is_some(ceiling.front) && !has_origin {
+        return Error("only a Place with its own origin serves requests")
     }
     Ok(())
 }
@@ -345,13 +290,8 @@ fn class_put(
     }
     let origin: Option[operator.ClassOrigin] = match view line.origin {
         Some(Suffix(asked)) => {
-            let suffix = if option.is_some(st(store.fetch(tx, t.dev_members, name))?) {
-                string.from(
-                    class_origin_suffix(asked) ?=> |_| Denied(string.from(CLASS_ORIGIN_INVALID)),
-                )
-            } else {
-                checked_class_origin(asked, root.fronts) ?=> |why| Denied(take why)
-            }
+            let suffix = class_origin_suffix(asked)
+                ?=> |_| Denied(string.from(CLASS_ORIGIN_INVALID))
             Some(Suffix("*.\(suffix)"))
         },
         None => None,
@@ -370,11 +310,7 @@ fn class_put(
         published: list.new(),
         template_clock: 0u64,
         pending: None,
-        hub: if name == class.root && root.generation == class.generation {
-            None
-        } else {
-            Some(group_of(name, root.incarnation))
-        },
+        hub: carried_by(class, name, root),
     )
     if let Some(old) = st(store.fetch(tx, t.place_configs, class))? {
         if let Some(
@@ -551,6 +487,7 @@ fn harness_class_image(assembly: Bytes) -> ClassImage {
             called: None,
         ),
         descriptions: None,
+        serves: None,
     )
 }
 
@@ -619,7 +556,7 @@ fn install_classes(
     fleet: bool,
 ) -> Result[(), Refused] {
     let root = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
-    for (id, c) in carried_places(tx, t, name, root)? {
+    for (id, c) in own_places(tx, t, name, root)? {
         if c.open
             && !list.any(
                 lines,
@@ -738,6 +675,176 @@ fn carried_places(
         }
     }
     Ok(take out)
+}
+
+/// The member that carries a configuration under the App's present revision, and its line.
+type NextCarrier {
+    member: String,
+    line: operator.ClassLine,
+}
+
+/// The other member of the App whose release in the App's present revision declares `param`.
+/// The packer may choose any holder, so the choice can change with every revision.
+fn next_carrier(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+    param: String,
+) -> Result[Option[NextCarrier], Refused] {
+    let Some(app) = st(store.fetch(tx, t.deployment_groups, name))? else {
+        return Ok(None)
+    }
+    let Some(head) = st(store.fetch(tx, t.deployment_heads, app))? else {
+        return Ok(None)
+    }
+    let revision = st(store.fetch(tx, t.deployment_revisions, head))?
+        ?=> |_| Missing("deployment revision")
+    for request in revision.requests {
+        let member = st(store.fetch(tx, t.deployment_members, request))?
+            ?=> |_| Missing("deployment member")
+        if member.name == name {
+            continue
+        }
+        for line in begin_classes(member.begin) {
+            if line.param == param {
+                return Ok(Some(NextCarrier(member: clone(member.name), line: clone(line))))
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn begin_classes(begin: Bytes) -> List[operator.ClassLine] {
+    if let Some(
+        BeginAsk(_, _, _, _, _, spec, _) | RegisterAsk(_, spec, _, _, _, _, _),
+    ) = decode_deploy(begin) {
+        return clone(spec.classes)
+    }
+    []
+}
+
+/// The configurations that `name` carries and answers for. One that the App's present revision
+/// declares on another member is that member's to take over, so this one neither drops nor
+/// closes it.
+fn own_places(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+    g: GroupRow,
+) -> Result[List[(PlacesId, PlacesRow)], Refused] {
+    let mut out: List[(PlacesId, PlacesRow)] = list.new()
+    for (id, row) in carried_places(tx, t, name, g)? {
+        if option.is_none(next_carrier(tx, t, name, id.param)?) {
+            list.push(mut out, (clone(id), clone(row)))
+        }
+    }
+    Ok(take out)
+}
+
+/// Gives the configurations that the App keeps to a member that stays, as `name` goes. The
+/// member that declares the line may not be here yet, so any other holder can carry it until
+/// then.
+fn hand_over_places(mut tx: store.Tx, t: Tables, name: String, g: GroupRow) -> Result[(), Refused] {
+    for (id, row) in carried_places(tx, t, name, g)? {
+        let Some(next) = next_carrier(tx, t, name, id.param)? else {
+            continue
+        }
+        let mut chosen: Option[(String, GroupRow)] = None
+        let members = app_members(tx, t, next.member)?
+        for member in staying_holders(name, next, members) {
+            if let Some(found) = st(store.fetch(tx, t.groups, member))? {
+                if option.is_none(found.retiring) && !group_is_place(found) {
+                    chosen = Some((clone(member), clone(found)))
+                    break
+                }
+            }
+        }
+        let Some((member, root)) = view chosen else {
+            continue
+        }
+        let mut moved = clone(row)
+        moved.hub = carried_by(id, member, root)
+        moved.pending = None
+        if let Some(take policy) = clone(moved.line.delegation) {
+            let mut held = take policy
+            if let Some(holders) = clone(held.holders) {
+                held.holders = Some(holders_from(member, members, holders))
+            }
+            moved.line.delegation = Some(take held)
+        }
+        st(store.put(mut tx, t.place_configs, id, moved))?
+        hand_services(mut tx, t, id, group_of(member, root.incarnation))?
+    }
+    Ok(())
+}
+
+/// The members that can carry the line of `next`, the declaring one first.
+fn staying_holders(
+    name: String,
+    next: NextCarrier,
+    members: List[(String, String)],
+) -> List[String] {
+    let mut out: List[String] = [clone(next.member)]
+    if let Some(Delegation(holders: Some(holders), ..)) = view next.line.delegation {
+        for (key, _) in holders {
+            for (member, group) in members {
+                if key == "@\(member)" && group != name {
+                    list.push(mut out, clone(group))
+                }
+            }
+        }
+    }
+    take out
+}
+
+/// The members of the App's present revision, with the group of each. `name` is one of them.
+fn app_members(tx: store.Tx, t: Tables, name: String) -> Result[List[(String, String)], Refused] {
+    match places_members(tx, t, name) {
+        Ok(take members) => Ok(take members),
+        Error(PlaceStore(take why)) => Error(take why),
+        Error(
+            platform.PlaceFull(..)
+                | platform.PlaceConflict
+                | platform.PlaceGone
+                | platform.PlaceDenied
+                | platform.PlaceUnpublished
+                | platform.PlaceUnassigned
+                | platform.PlaceBusy,
+        ) => Ok([]),
+    }
+}
+
+/// The holder keys as `member` carries the line. The carrier's own key is "", so the key that
+/// named it before becomes "", and the rights of the member that left go with it.
+fn holders_from(
+    member: String,
+    members: List[(String, String)],
+    holders: List[(String, List[operator.PlaceRight])],
+) -> List[(String, List[operator.PlaceRight])] {
+    let mut own = ""
+    for (key, group) in members {
+        if group == member {
+            own = "@\(key)"
+        }
+    }
+    let mut out: List[(String, List[operator.PlaceRight])] = []
+    for (key, rights) in holders {
+        if key == own {
+            list.push(mut out, ("", clone(rights)))
+        } else if key != "" {
+            list.push(mut out, (clone(key), clone(rights)))
+        }
+    }
+    take out
+}
+
+/// What a configuration records about the member that carries its line.
+fn carried_by(id: PlacesId, name: String, g: GroupRow) -> Option[launcher.Group] {
+    if name == id.root && g.generation == id.generation {
+        None
+    } else {
+        Some(group_of(name, g.incarnation))
+    }
 }
 
 /// The registration of the configuration `param` for a member. An App has one for all its
@@ -1043,7 +1150,7 @@ fn row_line(param: String, c: PlacesRow) -> operator.ClassLine {
     operator.class_line(param, c.line)
 }
 
-/// The open configurations whose line a member carries.
+/// The open configurations that a member carries and answers for.
 fn live_classes(h: Host, name: String) -> Result[List[(PlacesId, PlacesRow)], Refused] waits {
     let mut live: List[(PlacesId, PlacesRow)] = list.new()
     let g = match group_row(h, name)? {
@@ -1057,7 +1164,7 @@ fn live_classes(h: Host, name: String) -> Result[List[(PlacesId, PlacesRow)], Re
         store.snapshot(h.db),
         None,
         scoped fn(tx: store.Tx) -> Result[List[(PlacesId, PlacesRow)], Refused] {
-            carried_places(tx, t, name, g)
+            own_places(tx, t, name, g)
         },
     ))?
     let Seen(take seen) = take read else {
@@ -1161,6 +1268,7 @@ fn child_drained(mut tx: store.Tx, t: Tables, id: PlacesId) -> Result[(), Refuse
 /// Withdraws the authority to create through every configuration whose line a member carries, as
 /// the member itself goes. Live Places stay until someone removes them.
 fn close_places(mut tx: store.Tx, t: Tables, name: String, g: GroupRow) -> Result[(), Refused] {
+    hand_over_places(mut tx, t, name, g)?
     for (id, found) in carried_places(tx, t, name, g)? {
         if !found.open && found.held == 0u64 && found.draining == 0u32 {
             end_class(mut tx, t, id, found)?
@@ -1182,18 +1290,7 @@ fn close_place_class(
     if !found.open {
         return Ok(false)
     }
-    {
-        let mut owed = store.lookup(
-            tx,
-            t.unsettled_services,
-            Included(clone(id)),
-            Included(clone(id)),
-        )
-            ?=> |e| Store(take e)
-        if option.is_some(st(store.next_indexed(mut owed))?) {
-            return Error(Busy(0u64))
-        }
-    }
+    withdraw_class(mut tx, t, id)?
     let mut c: PlacesRow = clone(found)
     c.open = false
     c.pending = None
@@ -1222,8 +1319,10 @@ pub fn class_end(mut h: Host, id: PlacesId) -> Result[(), Refused] waits {
             },
         )
     }
-    places_changed(mut h, id.root)
-    let r = decided(mut h, take made)
+    let r = decided_class(mut h, id, take made)
+    if let Ok(()) = r {
+        note_places(mut h, id.root, true)
+    }
     turned_result(mut h, take r)
 }
 
@@ -1499,7 +1598,7 @@ fn narrowed_class(
             }
         }
     }
-    Ok("\n    narrowing refuses \(templates) templates and \(children) children")
+    Ok("\n    narrowing refuses \(templates) templates and \(children) Places")
 }
 
 fn class_hold(
@@ -1520,7 +1619,7 @@ fn class_hold(
         refuse(mut h, conn, StoreClass, "the catalog could not be read")
         return true
     }
-    if let Some(why) = class_refusal(spec.classes, row.fronts) {
+    if let Some(why) = class_refusal(spec.classes) {
         refuse(mut h, conn, InvalidClass, why)
         return true
     }
@@ -1617,7 +1716,7 @@ fn propose_classes_again(
     if list.is_empty(approval.templates) {
         let g = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
         let mut live: List[(PlacesId, PlacesRow)] = list.new()
-        for (id, c) in carried_places(tx, t, name, g)? {
+        for (id, c) in own_places(tx, t, name, g)? {
             if c.open {
                 list.push(mut live, (clone(id), clone(c)))
             }

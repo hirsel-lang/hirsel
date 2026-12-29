@@ -101,7 +101,7 @@ final class ReconnectTracesTests: XCTestCase {
 
     private func makeWelcome(epoch: UInt64) -> Frame {
         .welcome(
-            Caller(issuer: 2, subject: Data([1, 2])),
+            Caller(issuer: 3, subject: Data([1, 2])),
             epoch,
             CallCredit(calls: 64, byte_count: 262_144, share_calls: 64, share_bytes: 262_144),
             262_144,

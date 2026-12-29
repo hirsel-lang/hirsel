@@ -17,7 +17,7 @@ const sequence = (value?: bigint) => (value ?? -1n) + 1n;
 const sameStore = (x: StoreId, y: StoreId) => x.hi === y.hi && x.lo === y.lo;
 const fixedId = (id: bigint) => Array.from(intentBytes(id)) as QueueBinding['token'];
 const makeClaim = (queue: Queue, record: StreamRecord & {ordered: QueueHeader}, phase: ClaimPhase, reported?: bigint): Claim => ({
-  queue, record, phase, auth: undefined, handle: undefined, cursor: undefined, reported, unconfirmed: undefined,
+  queue, record, phase, auth: undefined, handle: undefined, cursor: undefined, reported,
   issueStamp: 0, issueAllocated: undefined, replyStamp: 0, replyThrough: undefined, dispatched: undefined, onceInFlight: undefined,
 });
 
@@ -93,7 +93,7 @@ export class OrderedDispatch {
     const history = this.history, caller = this.host.caller();
     if (!history || !caller) return;
     const prepared = await this.host.transact(async state => {
-      if ((!this.host.managed && !sameCaller(state.caller, caller)) || !queue.lease) return;
+      if (!sameCaller(state.caller, caller) || !queue.lease) return;
       const name = queue.stream; let record: StreamRecord, stream: string;
       if (name) {
         stream = name; record = state.streams[stream];
@@ -104,7 +104,7 @@ export class OrderedDispatch {
         record = {...emptyStream(caller), id, minter: state.installation, ordered: {token: queue.token, epoch: 0n, genesis: true, history, branch: this.branch}};
       }
       const header = record.ordered!;
-      if (header.epoch === maxU64 || (!header.genesis && !this.host.canResume())) return;
+      if (header.epoch === maxU64) return;
       if (!sameStore(header.history, history) || header.branch !== this.branch || record.retired) {
         const claim = makeClaim(queue, {...record, ordered: header}, 'retired');
         this.setOwner(queue, claim); return {claim};
@@ -112,7 +112,7 @@ export class OrderedDispatch {
       let next = sequence(header.settled); const pending = [];
       for (const item of queue.items) {
         const stored = state.queue[item.key];
-        if (!stored || stored.managedScope !== item.record.managedScope || !sameCaller(stored.caller, caller) || stored.queue !== queue.token) return;
+        if (!stored || !sameCaller(stored.caller, caller) || stored.queue !== queue.token) return;
         if (stored.delivery) {
           const owed = stored.delivery;
           if (owed.stream !== stream || owed.epoch > header.epoch || (stored.position !== undefined && (header.settled === undefined || stored.position > header.settled))) return;
@@ -150,17 +150,13 @@ export class OrderedDispatch {
     slot: number, deadline: number, arg: Uint8Array): CallStart {
     return {tag: once ? 'OnceStart' : 'NumberedStart', values: [arg.length, {handle, epoch, key, position, slot, deadline_ms: deadline, arg, trace: {tag: 'None'}}]};
   }
-  private argumentLimit(item: Item, window: SendWindow): number {
-    const slot = item.call.binding?.slot;
-    return this.host.managed && slot !== undefined ? Math.min(window.argumentMax, this.host.argumentLimit(slot)) : window.argumentMax;
+  private validIssueRow(row: Pick<Stored, 'intent' | 'caller'> | undefined, record: Stored, caller: Caller | null): boolean {
+    return row !== undefined && row.intent === record.intent && (row.caller === caller || sameCaller(row.caller, caller));
   }
-  private validIssueRow(row: Pick<Stored, 'intent' | 'managedScope' | 'caller'> | undefined, record: Stored, caller: Caller | null): boolean {
-    return row !== undefined && row.intent === record.intent && row.managedScope === record.managedScope && (row.caller === caller || sameCaller(row.caller, caller));
-  }
-  private validSettleRow(row: Pick<Stored, 'intent' | 'managedScope' | 'caller' | 'delivery'> | undefined, record: Stored, caller: Caller | null): boolean {
+  private validSettleRow(row: Pick<Stored, 'intent' | 'caller' | 'delivery'> | undefined, record: Stored, caller: Caller | null): boolean {
     return row !== undefined && !row.delivery && this.validIssueRow(row, record, caller);
   }
-  private validReceiptRow(claim: Claim, row: Pick<Stored, 'intent' | 'managedScope' | 'caller' | 'delivery'> | undefined, record: Stored, caller: Caller | null): boolean {
+  private validReceiptRow(claim: Claim, row: Pick<Stored, 'intent' | 'caller' | 'delivery'> | undefined, record: Stored, caller: Caller | null): boolean {
     const debt = row?.delivery;
     return debt !== undefined && this.validIssueRow(row, record, caller) &&
       debt.stream === claim.queue.stream && debt.epoch <= claim.record.ordered.epoch && debt.unit === record.delivery?.unit && debt.index === record.delivery.index;
@@ -181,7 +177,6 @@ export class OrderedDispatch {
       }
       if (item.record.delivery || item.record.retained) break;
       if (item.once) { if (item === first && item.inFlight === undefined && !item.record.sent) out.push(item); break; }
-      if (claim.unconfirmed !== undefined && (item.record.position ?? maxU64) >= claim.unconfirmed) break;
       if (item.inFlight !== undefined) continue;
       if (this.unsaved(item)) { if (item === first) out.push(item); break; }
       if (item.record.position === undefined) {
@@ -201,7 +196,7 @@ export class OrderedDispatch {
     this.eligible(claim, candidates, callsMax - want.calls);
     for (let i = 0; i < candidates.length; i++) {
       const item = candidates[i], size = this.cost(item, window);
-      if (item.record.args.length > this.argumentLimit(item, window) || size > window.itemMax) break;
+      if (item.record.args.length > window.argumentMax || size > window.itemMax) break;
       want.calls++; want.byte_count += BigInt(size); want.head_bytes ||= size;
     }
     empty(candidates);
@@ -221,7 +216,7 @@ export class OrderedDispatch {
         const item = queue.items.first;
         if (!item?.durable || item.record.retained || item.record.delivery || want.calls >= callsMax) continue;
         const size = this.cost(item, window);
-        if (item.record.args.length > this.argumentLimit(item, window) || size > window.itemMax) continue;
+        if (item.record.args.length > window.argumentMax || size > window.itemMax) continue;
         want.calls++; want.byte_count += BigInt(size);
         if (window.availableCalls < BigInt(want.calls) || window.availableBytes < want.byte_count) want.head_bytes ||= size;
       }
@@ -261,13 +256,6 @@ export class OrderedDispatch {
   }
   pump(window: SendWindow): void | Promise<void> {
     const owned = this.host.queues.owned();
-    if (this.host.managed) for (const claim of this.claimList) {
-      const first = claim.queue.items.first;
-      if (claim.phase === 'owned' && claim.unconfirmed !== undefined && !first?.record.delivery && first?.record.position === claim.unconfirmed) {
-        claim.phase = 'retired'; claim.auth = undefined; claim.unconfirmed = undefined;
-        return this.retire(claim);
-      }
-    }
     if (owned.length > 1 && !this.opening.size && !this.claiming && this.host.queues.allBusy) return;
     if (owned.length === 1 && this.opening.size === 0 && !this.claiming) {
       const queue = owned[0], first = queue.items.first;
@@ -278,7 +266,7 @@ export class OrderedDispatch {
         if (queue.items.size === 1) {
           if (first.inFlight !== undefined || first.record.retained) return;
           target = first;
-        } else if (claim.dispatched !== undefined && claim.unconfirmed === undefined) {
+        } else if (claim.dispatched !== undefined) {
           const next = queue.items.next(claim.dispatched);
           if (next === undefined) return;
           if (next.durable && !next.record.delivery && !next.record.retained && next.inFlight === undefined && !next.once && queue.items.next(next) === undefined) target = next;
@@ -287,7 +275,7 @@ export class OrderedDispatch {
           const once = target.once, slot = target.call.binding?.slot, price = this.cost(target, window);
           if ((once ? !target.record.sent : claim.dispatched !== target) &&
               !(target.record.position === undefined && slot !== undefined && this.host.gone(slot)) &&
-              !this.unsaved(target) && target.record.args.length <= this.argumentLimit(target, window) && price <= window.itemMax) {
+              !this.unsaved(target) && target.record.args.length <= window.argumentMax && price <= window.itemMax) {
             const h = claim.record.ordered;
             if (!once && target.record.position === undefined && Number((h.allocated ?? -1n) - (h.settled ?? -1n)) >= Math.min(64, this.limits.positions)) return;
             if (window.availableCallsNum < 1 || window.availableBytesNum < price) return;
@@ -379,13 +367,11 @@ export class OrderedDispatch {
               claims.slice(0, count), items.slice(0, count), prices.slice(0, count), size, item, why.code);
           }
           const price = this.cost(item, window), length = item.record.args.length;
-          const maximum = this.argumentLimit(item, window);
+          const maximum = window.argumentMax;
           if (length > maximum || price > window.itemMax) {
             // A smaller grant cannot retire an allocated position. Keep its exact bytes for recovery.
-            if (item.record.position === undefined || this.host.managed) {
-              item.call.reject(length > maximum ? new WindowRefused(length, maximum, 'argument limit') : new WindowRefused(price, window.itemMax));
-            }
             if (item.record.position === undefined) {
+              item.call.reject(length > maximum ? new WindowRefused(length, maximum, 'argument limit') : new WindowRefused(price, window.itemMax));
               return this.pumpRefuse(queues === this.scratchQueues ? queues.slice() : queues, window, qi,
                 claims.slice(0, count), items.slice(0, count), prices.slice(0, count), size, item, 'WindowRefused');
             }
@@ -604,7 +590,7 @@ export class OrderedDispatch {
   }
   private authority(state: Pick<InstallationRows, 'caller' | 'stream'>, claim: Claim, localRetirement = false): boolean {
     const current = state.stream(claim.queue.stream!), caller = this.host.caller();
-    return this.checkAuthority(current, claim, localRetirement, this.host.managed || sameCaller(state.caller, caller),
+    return this.checkAuthority(current, claim, localRetirement, sameCaller(state.caller, caller),
       current !== undefined && sameCaller(current.caller, caller));
   }
   async control(frame: Incoming): Promise<void> {
@@ -641,8 +627,6 @@ export class OrderedDispatch {
         claim.record = record; claim.handle = handle; claim.phase = 'owned'; return true;
       });
       if (!installed) { await this.host.fail(); return; }
-      // Repeating a position past the durable prefix could execute a new operation.
-      if (this.host.managed && numberOf(q) < (h.allocated ?? -1n)) claim.unconfirmed = numberOf(q) + 1n;
       if (q.tag === 'None') this.host.undecided(claim.queue.token);
       const head = claim.queue.items.first;
       if (head?.record.sent && !head.record.delivery && head.inFlight === undefined) {

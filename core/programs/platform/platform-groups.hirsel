@@ -362,6 +362,7 @@ fn removed_requests(
     g: GroupRow,
     gone: bool,
 ) -> List[launcher.Request] waits {
+    recheck_group(mut h, name)
     dequeue(mut h, name)
     let mut out: List[launcher.Request] = list.new()
     let mut v = vol_read(h, name)
@@ -416,6 +417,7 @@ fn prepare_group_rows(
         listen: clone(spec.listen),
         stream_listen: string.from(stream_listen),
         fronts: resolve_fronts(spec.fronts),
+        suffixes: [],
     )
     check_group_sites(tx, t, [take sites])?
     let incarnation = match reserved {
@@ -480,6 +482,7 @@ fn prepare_group_rows(
                 birth_receipt: None,
                 root_limit: 0u64,
                 code: PinnedPlace(binding: list.new(), n: 0u64, has_seed: false, called: None),
+                serves: None,
             )),
             None => None,
         },
@@ -564,7 +567,7 @@ pub fn undeployed_group_bytes(spec: NewGroup) -> Option[u64] {
             host_entries: None,
             called: list.new(),
             schemas: None,
-            front_policy: true,
+            serves: None,
         )),
         desired: list.new(),
         recipe: list.new(),
@@ -607,7 +610,49 @@ fn st[T](take r: Result[T, store.Error]) -> Result[T, Refused] {
     }
 }
 
+/// Assume a Catalog decision can change any publication unless its caller narrows the check.
 fn decided[R](
+    mut h: Host,
+    take attempted: Result[store.Outcome[R, Refused], store.Error],
+) -> Result[R, Refused] {
+    let value = decided_without_sites(mut h, take attempted)?
+    h.sites.all = true
+    Ok(take value)
+}
+
+fn decided_group[R](
+    mut h: Host,
+    name: String,
+    take attempted: Result[store.Outcome[R, Refused], store.Error],
+) -> Result[R, Refused] {
+    let value = decided_without_sites(mut h, take attempted)?
+    recheck_group(mut h, name)
+    Ok(take value)
+}
+
+fn decided_class[R](
+    mut h: Host,
+    id: PlacesId,
+    take attempted: Result[store.Outcome[R, Refused], store.Error],
+) -> Result[R, Refused] {
+    let value = decided_without_sites(mut h, take attempted)?
+    recheck_class(mut h, id)
+    Ok(take value)
+}
+
+/// Activation changes which release a birth serves. Its suffix stays until withdrawal.
+fn decided_activation[R](
+    mut h: Host,
+    name: String,
+    take attempted: Result[store.Outcome[R, Refused], store.Error],
+) -> Result[R, Refused] {
+    let value = decided_route_neutral(mut h, take attempted)?
+    recheck_site(mut h, name)
+    Ok(take value)
+}
+
+/// Keep any checks already queued this turn. The caller accounts for changes to site_standing.
+fn decided_without_sites[R](
     mut h: Host,
     take attempted: Result[store.Outcome[R, Refused], store.Error],
 ) -> Result[R, Refused] {
@@ -616,8 +661,8 @@ fn decided[R](
     Ok(take value)
 }
 
-// Only transactions that leave both routes_at and append_birth_routes unchanged may
-// bypass invalidation. Never clear an earlier decision's invalidation in the same turn.
+// Only skip invalidation when routes_at, append_birth_routes and publication standings
+// stay unchanged. Never clear an earlier decision's invalidation in the same turn.
 fn decided_route_neutral[R](
     mut h: Host,
     take attempted: Result[store.Outcome[R, Refused], store.Error],
@@ -1101,189 +1146,77 @@ fn listener_waits(h: Host, name: String, g: GroupRow) -> bool {
     h.store_retries.binds && !dev_group(h, name) && !listener_asked(h, name, g.incarnation)
 }
 
+/// `Ended` names the operation that asked for it, or nothing when the host withdrew it.
+type ServiceState: codec + key + send = Open | Ended(Option[u64])
+
+/// One publication of a Place. It is served while it is `Open` and the approved class allows it.
 type BirthService: codec + send {
     birth: String,
     activation: u64,
     incarnation: u64,
     issuer: launcher.Group,
     publication: u64,
-    surface: places.Surface,
-    admission: places.Admission,
-    closed: bool,
-    grants: List[(u64, places.Permission)],
-    owners: List[places.Owner],
-    ends: List[ServiceEnd],
+    suffix: String,
+    protocols: places.Protocols,
+    wake: bool,
+    state: ServiceState,
 }
 
-type ServiceEnd: codec + send {
-    operation: u64,
-    instances: List[u64],
-    policy: bool,
-    pending: List[places.Owner],
-}
-
-fn service_settled(service: BirthService) -> bool {
-    if !service.closed || list.len(service.owners) != 0u64 {
-        return false
-    }
-    for stop in service.ends {
-        if !stop.policy || list.len(stop.pending) != 0u64 {
-            return false
-        }
-    }
-    true
-}
-
-fn admission_allowed(approved: operator.ClassAdmission, requested: places.Admission) -> bool {
-    match view approved {
-        ByHub(slot) => requested == ByHub(clone(slot)),
-        ChildManaged => requested == ChildManaged,
-        BySurface(slot) => match view requested {
-            ByHub(name) => name == slot,
-            Declared(_) => true,
-            ChildManaged => false,
-        },
+fn protocols_within(asked: places.Protocols, ceiling: places.Protocols) -> bool {
+    match ceiling {
+        HttpAndWire => true,
+        HttpOnly | WireOnly => asked == ceiling,
     }
 }
 
-fn service_allowed(
+/// Why the approved class refuses a publication under `suffix`, or nothing when it allows it.
+fn publication_refusal(
     row: PlacesRow,
-    birth: String,
-    surface: places.Surface,
-    admission: places.Admission,
-) -> bool {
-    let Some(suffix) = class_origin_name(row.line.origin) else {
-        return false
+    suffix: String,
+    protocols: places.Protocols,
+    wake: bool,
+) -> Option[String] {
+    if !row.open {
+        return Some("the App no longer has this configuration")
     }
-    if let (
-        Some(WireOnly(surface: name, path, origins, admission: approved, ..)),
-        WireOnly(authority, requested, target, allowed),
-    )
-        | (
-            Some(BrowserAssets(surface: name, path, origins, admission: approved, ..)),
-            BrowserAssets(authority, requested, target, allowed),
-        ) = (view row.line.ceiling.front, view surface) {
-        if authority != "\(birth).\(suffix)"
-            || requested != name
-            || target != path
-            || list.len(allowed) == 0u64
-            || !admission_allowed(approved, admission) {
-            return false
-        }
-        let mut seen: Map[String, ()] = map.new()
-        for origin in allowed {
-            if !list.contains(origins, origin) || map.contains(seen, origin) {
-                return false
-            }
-            map.insert(mut seen, string.from(origin), ())
-        }
-        true
-    } else {
-        false
+    let Some(Serves(protocols: ceiling, wake: may_wake)) = view row.line.ceiling.front else {
+        return Some("the App publishes no site for this configuration")
     }
-}
-
-fn effective_surface(row: PlacesRow, service: BirthService) -> Option[places.Surface] {
-    let mut surface = clone(service.surface)
-    let front = view row.line.ceiling.front?
-    let origins = match view front {
-        WireOnly(origins, ..) | BrowserAssets(origins, ..) => clone(origins),
+    let Some(site) = class_origin_name(row.line.origin) else {
+        return Some("the App publishes no site for this configuration")
     }
-    match surface {
-        WireOnly(_, _, _, mut allowed) | BrowserAssets(_, _, _, mut allowed) => {
-            let mut i = list.len(allowed)
-            while i != 0u64 {
-                i -= 1u64
-                if !list.contains(origins, allowed[i]) {
-                    let _ = list.remove(mut allowed, i)
-                }
-            }
-        },
+    if site != suffix {
+        return Some("the App's site for this configuration has another name")
     }
-    if !service_allowed(row, service.birth, surface, service.admission) {
-        return None
+    if !protocols_within(protocols, ceiling) {
+        return Some("the App's site for this configuration does not serve these protocols")
     }
-    Some(take surface)
-}
-
-fn service_status(stop: ServiceEnd) -> places.EndStatus {
-    if stop.policy && list.len(stop.pending) == 0u64 {
-        Confirmed
-    } else {
-        Pending(stop.policy, clone(stop.pending))
-    }
-}
-
-fn service_grant(service: BirthService, instance: u64) -> Option[places.Permission] {
-    if service.closed {
-        return None
-    }
-    for (id, rights) in service.grants {
-        if instance == id {
-            return Some(rights)
-        }
+    if wake && !may_wake {
+        return Some("the App does not let a request wake this configuration")
     }
     None
 }
 
-fn service_end(
-    mut service: BirthService,
-    instances: List[u64],
-    operation: u64,
-    needs_policy: bool,
-) -> Result[places.EndStatus, Refused] {
+fn service_refusal(row: PlacesRow, service: BirthService) -> Option[String] {
+    publication_refusal(row, service.suffix, service.protocols, service.wake)
+}
+
+/// Withdraws the publication. Repeating its operation changes nothing.
+fn service_end(mut service: BirthService, operation: u64) -> Result[(), Refused] {
     if operation == 0u64 {
         return Error(Denied("empty end operation"))
     }
-    for stop in service.ends {
-        if operation == stop.operation {
-            if stop.instances != instances {
-                return Error(Denied("operation already has a different scope"))
+    match service.state {
+        Open | Ended(None) => {
+            service.state = Ended(Some(operation))
+        },
+        Ended(Some(was)) => {
+            if was != operation {
+                return Error(Unknown)
             }
-            return Ok(service_status(stop))
-        }
+        },
     }
-    if service.closed {
-        return Error(Unknown)
-    }
-    for i in 0u64 .. list.len(instances) {
-        if option.is_none(service_grant(service, instances[i]))
-            || (i > 0u64 && instances[i - 1u64] >= instances[i]) {
-            return Error(Denied("expected sorted live grant instances"))
-        }
-    }
-    let all = list.len(instances) == 0u64
-    service.closed = all
-    let mut i = list.len(service.grants)
-    while i != 0u64 {
-        i -= 1u64
-        if all || list.contains(instances, service.grants[i].0) {
-            let _ = list.remove(mut service.grants, i)
-        }
-    }
-    let mut pending: List[places.Owner] = list.new()
-    if all {
-        for prior in service.ends {
-            list.append(mut pending, prior.pending)
-        }
-    }
-    i = list.len(service.owners)
-    while i != 0u64 {
-        i -= 1u64
-        let owner = service.owners[i]
-        if all || owner.instance == 0u64 || list.contains(instances, owner.instance) {
-            list.push(mut pending, list.remove(mut service.owners, i))
-        }
-    }
-    let stop = ServiceEnd(
-        operation,
-        instances: clone(instances),
-        policy: !needs_policy,
-        pending: take pending,
-    )
-    let answer = service_status(stop)
-    list.push(mut service.ends, take stop)
-    Ok(take answer)
+    Ok(())
 }
 
 fn birth_service(
@@ -1343,74 +1276,35 @@ fn drop_services(
     Ok(())
 }
 
-/// Makes way for a new publication of a birth. One opened for an earlier activation admits
-/// nobody, and a manager that restarted since may not know its ID, so asking to expose the
-/// birth again ends it. Each later ask repeats what an end still waits for. `None` when no
-/// earlier publication is left, or when the open one is current and the manager must end it.
-fn end_replaced_service(
-    mut tx: store.Tx,
-    t: Tables,
-    class: PlacesId,
-    group: GroupRow,
-    birth: String,
-    needs_policy: bool,
-) -> Result[Option[(Bytes, launcher.Request)], Refused] {
-    let key = service_key(class, birth)
-    let Some(mut held) = st(store.fetch(tx, t.place_services, key))? else {
-        return Ok(None)
-    }
-    if held.incarnation != group.incarnation {
-        return Ok(None)
-    }
-    if held.closed {
-        for stop in held.ends {
-            if let Some(take order) = front_end_order(held, stop.operation) {
-                return Ok(Some((plan_bytes(service_status(stop)), take order)))
-            }
-        }
-        return Ok(None)
-    }
-    if held.activation == group.activation {
-        return Ok(None)
-    }
-    let mut operation = held.publication
-    while result.is_ok(ended_status(held, operation)) {
-        operation = int.checked_add(operation, 1u64) ?=> |_| Unknown
-    }
-    let status = service_end(mut held, [], operation, needs_policy)?
-    st(store.put(mut tx, t.place_services, key, held))?
-    let order: launcher.Request = EndFront(
-        group_of(birth, held.incarnation),
-        held.publication,
-        operation,
-        [],
-    )
-    Ok(Some((plan_bytes(status), take order)))
-}
-
-/// How the open exposure `held` differs from the one asked for. `None` when it is the same one.
+/// How the open publication `held` differs from the one asked for. `None` when it is the same one.
 fn exposure_difference(
     held: BirthService,
     issuer: launcher.Group,
-    surface: places.Surface,
-    admission: places.Admission,
+    suffix: String,
+    protocols: places.Protocols,
+    wake: bool,
 ) -> Option[String] {
-    let was = exposure_rows(held.surface, held.admission)
-    let asked = exposure_rows(surface, admission)
     let mut found: List[String] = list.new()
     if held.issuer != issuer {
         list.push(mut found, "an earlier installation of this App opened it")
     }
-    for i in 0u64 .. list.len(was) {
-        if was[i].1 != asked[i].1 {
-            list.push(mut found, "its \(was[i].0) is \(was[i].1), not \(asked[i].1)")
-        }
+    if held.suffix != suffix {
+        list.push(mut found, "its site is \(held.suffix), not \(suffix)")
     }
-    if let Declared(rights) = view admission {
-        if held.admission == admission
-            && !list.contains(held.grants, (held.publication, clone(rights))) {
-            list.push(mut found, "the permission it was opened with has ended")
-        }
+    if held.protocols != protocols {
+        list.push(
+            mut found, "it serves \(protocols_text(held.protocols)), not \(protocols_text(protocols))",
+        )
+    }
+    if held.wake != wake {
+        list.push(
+            mut found,
+            if held.wake {
+                "a request may wake it"
+            } else {
+                "a request may not wake it"
+            },
+        )
     }
     if list.is_empty(found) {
         return None
@@ -1420,62 +1314,74 @@ fn exposure_difference(
     Some(take text)
 }
 
-fn exposure_rows(surface: places.Surface, admission: places.Admission) -> List[(String, String)] {
-    let (kind, authority, name, path, origins) = match view surface {
-        WireOnly(a, n, p, o) => ("WireOnly", view a, view n, view p, view o),
-        BrowserAssets(a, n, p, o) => ("BrowserAssets", view a, view n, view p, view o),
-    }
-    let mut sorted = clone(origins)
-    list.sort_ordered(mut sorted)
-    let mut listed = ""
-    std.string.join(mut listed, sorted, " ")
-    [
-        ("kind", string.from(kind)),
-        ("authority", clone(authority)),
-        ("surface", clone(name)),
-        ("path", clone(path)),
-        ("origin list", take listed),
-        ("admission", admission_text(admission)),
-    ]
-}
-
-fn admission_text(admission: places.Admission) -> String {
-    match admission {
-        ByHub(slot) => "ByHub(\(slot))",
-        ChildManaged => "ChildManaged",
-        Declared(Subscribe) => "Declared(Subscribe)",
-        Declared(Calls(writes)) => "Declared(Calls(\(writes)))",
+fn protocols_text(protocols: places.Protocols) -> String {
+    match protocols {
+        HttpOnly => "HTTP",
+        WireOnly => "Wire",
+        HttpAndWire => "HTTP and Wire",
     }
 }
 
-/// Answers an exposure of a birth that is open for its present activation: the same publication
-/// when it asks for the same one, and otherwise how the two differ. `None` when none is open.
-/// The launcher already has it: a new launcher session registers every open one again.
-fn open_exposure(
-    tx: store.Tx,
+fn service_answer(data: Bytes) -> Bytes {
+    let mut answer = place_tag(PLACE_OK)
+    list.append(mut answer, data)
+    take answer
+}
+
+/// Publishes a birth for its present activation. An open publication of that activation answers
+/// for itself, and one of an earlier activation admits nobody, so the new one replaces it.
+fn service_exposed(
+    mut tx: store.Tx,
     t: Tables,
     class: PlacesId,
-    group: GroupRow,
+    row: PlacesRow,
     issuer: launcher.Group,
+    group: GroupRow,
     birth: String,
-    surface: places.Surface,
-    admission: places.Admission,
-) -> Result[Option[Bytes], Refused] {
-    let Some(held) = st(store.fetch(tx, t.place_services, service_key(class, birth)))? else {
-        return Ok(None)
+    protocols: places.Protocols,
+    wake: bool,
+    room: SiteRoom,
+) -> Result[Bytes, Refused] {
+    let Some(suffix) = class_origin_name(row.line.origin) else {
+        return Error(Denied("the App publishes no site for this configuration"))
     }
-    if held.closed || held.incarnation != group.incarnation || held.activation != group.activation {
-        return Ok(None)
+    if let Some(why) = publication_refusal(row, suffix, protocols, wake) {
+        return Error(Denied(take why))
     }
-    if let Some(why) = exposure_difference(held, issuer, surface, admission) {
-        return Ok(Some(place_said(PLACE_EXPOSED, why)))
+    let key = service_key(class, birth)
+    if let Some(held) = st(store.fetch(tx, t.place_services, key))? {
+        if held.state == Open
+            && held.incarnation == group.incarnation
+            && held.activation == group.activation {
+            if let Some(why) = exposure_difference(held, issuer, suffix, protocols, wake) {
+                return Ok(place_said(PLACE_EXPOSED, why))
+            }
+            return Ok(service_answer(plan_bytes(held.publication)))
+        }
     }
-    let mut answer = place_tag(PLACE_OK)
-    list.append(mut answer, plan_bytes(held.publication))
-    Ok(Some(take answer))
+    if let Some(why) = unserved(group, protocols) {
+        return Ok(place_said(PLACE_UNSERVED, why))
+    }
+    if room.full {
+        return Ok(place_tag(PLACE_HOST_FULL))
+    }
+    let publication = issue_service_id(mut tx, t, class)?
+    let made = BirthService(
+        birth: clone(birth),
+        activation: group.activation,
+        incarnation: group.incarnation,
+        issuer: clone(issuer),
+        publication,
+        suffix: take suffix,
+        protocols,
+        wake,
+        state: Open,
+    )
+    st(store.put(mut tx, t.place_services, key, made))?
+    Ok(service_answer(plan_bytes(publication)))
 }
 
-/// The answer, with the service as the change leaves it. The caller saves it.
+/// The whole answer to a change or a question about one publication.
 fn service_change(
     mut tx: store.Tx,
     t: Tables,
@@ -1484,93 +1390,69 @@ fn service_change(
     issuer: launcher.Group,
     group: GroupRow,
     request: places.ServiceRequest,
-    needs_policy: bool,
-) -> Result[(Bytes, BirthService), Refused] {
-    let prior = st(store.fetch(tx, t.place_services, service_key(class, request.birth)))?
-    if let Expose(surface, admission) = view request.change {
-        if request.publication != 0u64 || !service_allowed(row, request.birth, surface, admission) {
-            return Error(Denied("outside the approved surface"))
+    room: SiteRoom,
+) -> Result[Bytes, Refused] {
+    if let Expose(protocols, wake) = request.change {
+        if request.publication != 0u64 {
+            return Error(Denied("a new publication has no number yet"))
         }
-        if let Some(held) = view prior {
-            if !service_settled(held) {
-                return Error(Busy(0u64))
-            }
-        }
-        let publication = issue_service_id(mut tx, t, class)?
-        let mut grants: List[(u64, places.Permission)] = []
-        match view admission {
-            Declared(rights) => list.push(mut grants, (publication, rights)),
-            ByHub(_) | ChildManaged => {},
-        }
-        let service = BirthService(
-            birth: clone(request.birth),
-            activation: group.activation,
-            incarnation: group.incarnation,
-            issuer: clone(issuer),
-            publication,
-            surface: clone(surface),
-            admission: clone(admission),
-            closed: false,
-            grants: take grants,
-            owners: list.new(),
-            ends: list.new(),
+        return service_exposed(
+            mut tx,
+            t,
+            class,
+            row,
+            issuer,
+            group,
+            request.birth,
+            protocols,
+            wake,
+            room,
         )
-        return Ok((plan_bytes(publication), take service))
     }
-    let mut service = prior ?=> |_| Unknown
+    let key = service_key(class, request.birth)
+    let mut service = st(store.fetch(tx, t.place_services, key))? ?=> |_| Unknown
     if service.publication != request.publication
         || service.incarnation != group.incarnation
         || service.issuer != issuer {
         return Error(Unknown)
     }
-    let answer = match view request.change {
-        Control => plan_bytes(request.publication),
-        Grant(rights) => {
-            if service.closed || service.activation != group.activation {
+    match request.change {
+        Control => Ok(service_answer(plan_bytes(request.publication))),
+        End(operation) => {
+            service_end(mut service, operation)?
+            st(store.put(mut tx, t.place_services, key, service))?
+            Ok(service_answer(plan_bytes(end_status(room))))
+        },
+        Status(operation) => {
+            if operation == 0u64 || service.state != Ended(Some(operation)) {
                 return Error(Unknown)
             }
-            let id = issue_service_id(mut tx, t, class)?
-            list.push(mut service.grants, (id, rights))
-            plan_bytes(id)
+            Ok(service_answer(plan_bytes(end_status(room))))
         },
-        End(
-            instances,
-            operation,
-        ) => plan_bytes(service_end(mut service, instances, operation, needs_policy)?),
-        Status(operation) => plan_bytes(ended_status(service, operation)?),
-        Expose(..) | Resolve => return Error(Denied("invalid publication")),
+        Expose(..) | Resolve => Error(Denied("invalid publication")),
     }
-    Ok((take answer, take service))
 }
 
-fn ended_status(service: BirthService, operation: u64) -> Result[places.EndStatus, Refused] {
-    for stop in service.ends {
-        if stop.operation == operation {
-            return Ok(service_status(stop))
-        }
-    }
-    Error(Unknown)
+/// What the ingress holds now, read before the change it bears on.
+type SiteRoom: codec + send {
+    /// The host keeps as many publications as it may.
+    full: bool,
+    /// Something may still be delivered under the publication the request names.
+    held: bool,
 }
 
-fn front_end_order(service: BirthService, operation: u64) -> Option[launcher.Request] {
-    for stop in service.ends {
-        if stop.operation == operation && (!stop.policy || list.len(stop.pending) != 0u64) {
-            return Some(EndFront(
-                group_of(service.birth, service.incarnation),
-                service.publication,
-                operation,
-                clone(stop.instances),
-            ))
-        }
+fn end_status(room: SiteRoom) -> places.EndStatus {
+    if room.held {
+        Pending
+    } else {
+        Confirmed
     }
-    None
 }
 
 fn service_right(change: places.ServiceChange) -> operator.PlaceRight {
     match change {
         Expose(..) | Control => Control,
-        Grant(_) => Grant,
-        End(..) => End,
+        End(_) => End,
         Status(_) | Resolve => Status,
     }
 }
@@ -1588,10 +1470,8 @@ fn service_asked(
     let codec: std.codec.Codec[places.ServiceRequest] = std.codec.of()
     let request = std.codec.decode(codec, body) ?=> |_| PlaceDenied
     let expected: u8 = match request.change {
-        Expose(_, Declared(_)) => 26u8,
-        Expose(_, ByHub(_) | ChildManaged) => 16u8,
-        Grant(_) => 17u8,
-        End(..) => 18u8,
+        Expose(..) => 16u8,
+        End(_) => 18u8,
         Status(_) => 19u8,
         Control | Resolve => 20u8,
     }
@@ -1599,15 +1479,11 @@ fn service_asked(
         return Error(PlaceDenied)
     }
     let right = service_right(request.change)
-    let may_end = place_look(
+    place_look(
         h,
-        scoped fn(tx: store.Tx, t: Tables) -> Result[bool, PlaceStop] {
+        scoped fn(tx: store.Tx, t: Tables) -> Result[(), PlaceStop] {
             let row = place_config(tx, t, id)?
-            if let Expose(_, Declared(_)) = view request.change {
-                place_permitted(tx, t, id, row, caller.holder, Grant)?
-            }
-            place_permitted(tx, t, id, row, caller.holder, right)?
-            Ok(result.is_ok(place_permitted(tx, t, id, row, caller.holder, End)))
+            place_permitted(tx, t, id, row, caller.holder, right)
         },
     )?
     if let Resolve = request.change {
@@ -1616,207 +1492,80 @@ fn service_asked(
         }
         return Ok(endpoint_asked(mut h, c, n, id, request.birth, mut out))
     }
-    Ok(Some(apply_service(mut h, c, id, take request, may_end, mut out)))
+    let source = if caller.attached {
+        None
+    } else {
+        Some(clone(c.group))
+    }
+    Ok(Some(apply_service(mut h, take source, id, take request)))
 }
 
-/// What the turn did: made way by ending an earlier exposure, only composed its whole answer,
-/// or made the change, whose answer follows `PLACE_OK`.
-type ServiceTurn: send = Ending | Said | Changed
-
+/// `source` is the caller's group. A command has none, and its rights were checked just before.
 fn apply_service(
     mut h: Host,
-    source: launcher.Child,
+    take source: Option[launcher.Group],
     id: PlacesId,
     take request: places.ServiceRequest,
-    may_end: bool,
-    mut out: List[launcher.Request],
 ) -> Bytes waits {
+    let used = match request.change {
+        Expose(..) => match sites_used(h) {
+            Ok(used) => used,
+            Error(_) => return place_unavailable(),
+        },
+        End(_) | Status(_) | Control | Resolve => 0u64,
+    }
+    let room = SiteRoom(
+        full: used >= published_limit(h),
+        held: site_held(h, request.birth, id, request.publication),
+    )
+    let changed = match request.change {
+        Expose(..) | End(_) => Some(clone(request.birth)),
+        Status(_) | Control | Resolve => None,
+    }
     let made = store.run(
         mut h.db,
         None,
-        (store.copy_env(h.t), store.copy_env(id), clone(source.group), take request, may_end),
+        (store.copy_env(h.t), store.copy_env(id), take source, take request, room),
         fn(
             mut tx: store.Tx,
-            e: (Tables, PlacesId, launcher.Group, places.ServiceRequest, bool),
-        ) -> Result[(Bytes, Option[launcher.Request], ServiceTurn), Refused] {
+            e: (Tables, PlacesId, Option[launcher.Group], places.ServiceRequest, SiteRoom),
+        ) -> Result[Bytes, Refused] {
             let row = st(store.fetch(tx, e.0.place_configs, e.1))? ?=> |_| Unknown
             let issuer = hub_row(tx, e.0, e.1, row)? ?=> |_| Unknown
             let group = st(store.fetch(tx, e.0.groups, e.3.birth))? ?=> |_| Unknown
             let Some(owner) = group_config(group) else {
                 return Error(Unknown)
             }
-            let manager = st(store.fetch(tx, e.0.groups, e.2.name))? ?=> |_| Unknown
+            if let Some(source) = view e.2 {
+                let manager = st(store.fetch(tx, e.0.groups, source.name))? ?=> |_| Unknown
+                if manager.incarnation != source.incarnation || option.is_some(manager.retiring) {
+                    return Error(Denied("the caller changed"))
+                }
+                if option.is_none(manager.open_binding) {
+                    return Error(Unknown)
+                }
+            }
             if option.is_some(issuer.retiring)
-                || manager.incarnation != e.2.incarnation
-                || option.is_some(manager.retiring)
                 || option.is_some(group.retiring)
                 || !row.open
                 || !same_places(owner, e.1) {
                 return Error(Denied("outside the approved Places configuration"))
             }
-            let needs_policy = match view manager.open_binding {
-                Some(binding) => binding.front_policy,
-                None => return Error(Unknown),
-            }
             let hub = group_of(hub_of(e.1, row), issuer.incarnation)
-            if let Expose(surface, admission) = view e.3.change {
-                let allowed = e.3.publication == 0u64
-                    && service_allowed(row, e.3.birth, surface, admission)
-                if allowed {
-                    if let Some(
-                        take status,
-                    ) = open_exposure(tx, e.0, e.1, group, hub, e.3.birth, surface, admission)? {
-                        return Ok((take status, None, Said))
-                    }
-                }
-                if e.4 && allowed {
-                    let ending = end_replaced_service(
-                        mut tx,
-                        e.0,
-                        e.1,
-                        group,
-                        e.3.birth,
-                        needs_policy,
-                    )?
-                    if let Some((take status, take order)) = take ending {
-                        return Ok((take status, Some(take order), Ending))
-                    }
-                }
-            }
-            let (
-                take result,
-                take service,
-            ) = service_change(mut tx, e.0, e.1, row, hub, group, e.3, needs_policy)?
-            let order: Option[launcher.Request] = match view e.3.change {
-                Expose(
-                    ..,
-                ) => Some(RegisterFront(
-                    group_of(e.3.birth, group.incarnation),
-                    service.publication,
-                    0u64,
-                    service.publication,
-                )),
-                End(
-                    instances,
-                    operation,
-                ) => Some(EndFront(
-                    group_of(e.3.birth, group.incarnation),
-                    e.3.publication,
-                    operation,
-                    clone(instances),
-                )),
-                Status(operation) => front_end_order(service, operation),
-                Grant(..) | Control | Resolve => None,
-            }
-            if let Status(_) | Control | Resolve = e.3.change {} else {
-                st(store.put(mut tx, e.0.place_services, service_key(e.1, e.3.birth), service))?
-            }
-            Ok((take result, take order, Changed))
+            service_change(mut tx, e.0, e.1, row, hub, group, e.3, e.4)
         },
     )
-    match decided(mut h, take made) {
-        Ok((data, take order, turn)) => {
+    let decision = match changed {
+        Some(birth) => decided_group(mut h, birth, take made),
+        // Status, control and resolution only read the publication.
+        None => decided_route_neutral(mut h, take made),
+    }
+    match take decision {
+        Ok(answer) => {
             if let Error(_) = synced(mut h) {
                 return place_unavailable()
             }
-            if let Some(take request) = take order {
-                let refresh = match view request {
-                    RegisterFront(..) => true,
-                    EndFront(_, _, _, instances) => list.len(instances) == 0u64,
-                    launcher.Hello(..)
-                        | launcher.Bind(..)
-                        | launcher.Close(..)
-                        | launcher.Start(..)
-                        | launcher.Stop(..)
-                        | launcher.Kill(..)
-                        | launcher.Acknowledge(..)
-                        | launcher.Command(..)
-                        | launcher.Retire(..)
-                        | launcher.Release(..)
-                        | launcher.CollectBegin
-                        | launcher.Collect(..)
-                        | launcher.Admit(..)
-                        | launcher.AdmitData(..)
-                        | launcher.AdmitEnd(..)
-                        | launcher.Assemble(..)
-                        | launcher.CutoverAck(..)
-                        | launcher.CollectAbort
-                        | launcher.SelectServing(..)
-                        | launcher.DeleteStore(..)
-                        | launcher.PlacesCarry(..)
-                        | launcher.PlacesAnswered(..)
-                        | launcher.PlaceFound(..)
-                        | launcher.StartLink(..)
-                        | launcher.EdgeRoutes(..)
-                        | launcher.StartJournal(..)
-                        | launcher.JournalDecision(..)
-                        | launcher.SuspendServing(..)
-                        | launcher.RestoreOperation(..)
-                        | launcher.EraseSeat(..)
-                        | launcher.StageAssets(..)
-                        | launcher.StageAssetsData(..)
-                        | launcher.StageAssetsEnd(..)
-                        | launcher.StartCapture(..)
-                        | launcher.ReadCapture(..)
-                        | launcher.DropCapture(..)
-                        | launcher.SampleWorkloads(..)
-                        | launcher.DropPlace(..)
-                        | launcher.RunFork(..)
-                        | launcher.DevResult(..)
-                        | launcher.ReapFork(..)
-                        | launcher.ReadForkPoint(..)
-                        | launcher.DrainForkReader(..)
-                        | launcher.FoundBucketFork(..)
-                        | launcher.TailTelemetry(..)
-                        | launcher.ForkLinkDecision(..)
-                        | launcher.FoundCutFork(..)
-                        | launcher.HoldAdmission(..)
-                        | launcher.AssembleDescribe(..)
-                        | launcher.StagePackages(..)
-                        | launcher.StartClaim(..)
-                        | launcher.WarmOverlap(..)
-                        | launcher.ExportToEscrow(..)
-                        | launcher.ClaimEscrow(..)
-                        | launcher.CheckCustody(..)
-                        | launcher.ReserveFront(..)
-                        | launcher.WakeFront(..)
-                        | launcher.ClassifyFront(..)
-                        | launcher.UpgradeFront(..)
-                        | launcher.AdmitFront(..)
-                        | launcher.ReleaseFront(..)
-                        | launcher.OutputFront(..)
-                        | launcher.CheckSite(..)
-                        | launcher.ReadFrontAsset(..)
-                        | launcher.BrowserReply(..)
-                        | launcher.PublishAdmission(..)
-                        | launcher.FetchCode(..)
-                        | launcher.ListCode(..)
-                        | launcher.PlacesWithdrawn(..) => false,
-                }
-                if let Changed = view turn && refresh {
-                    if let EndFront(birth, publication, ..) = view request {
-                        forget_site_logins(mut h, birth, publication)
-                    }
-                }
-                cancel_front_owners(mut h, request, data, mut out)
-                let policy = front_policy_order(mut h, source, request, data)
-                list.push(mut out, take request)
-                if let Some(take commit) = take policy {
-                    list.push(mut out, take commit)
-                }
-                if refresh {
-                    sync_edge_routes(mut h, false, mut out)
-                }
-            }
-            match turn {
-                Ending => place_tag(PLACE_BUSY),
-                Said => clone(data),
-                Changed => {
-                    let mut answer = place_tag(PLACE_OK)
-                    list.append(mut answer, data)
-                    take answer
-                },
-            }
+            clone(answer)
         },
         Error(Unknown) => place_tag(PLACE_GONE),
         Error(Denied(_)) => place_tag(PLACE_DENIED),
@@ -1838,101 +1587,22 @@ fn apply_service(
     }
 }
 
-type BrowserSite: codec + send {
-    class: PlacesId,
-    owner: Bytes,
-    member: String,
-    authority: String,
-    origins: List[String],
-    publication: u64,
-    birth: launcher.Group,
-    activation: u64,
-    assets: Bytes,
-}
-
-// Join the approved installation to the actual publication and its
-// currently selected child. A class suffix by itself never names an audience.
-fn browser_site(
-    h: Host,
-    class: PlacesId,
-    birth: String,
-) -> Result[BrowserSite, DeploymentError] waits {
-    if option.is_some(cut_of(h, birth)) {
-        return Error(app_denied())
-    }
-    browser_site_served(h, class, birth)
-}
-
-/// The site a Place serves, which a cutover that runs has not changed yet.
-fn browser_site_served(
-    h: Host,
-    class: PlacesId,
-    birth: String,
-) -> Result[BrowserSite, DeploymentError] waits {
-    let row = deployment_get(h, h.t.place_configs, class)? ?=> |_| DeploymentUnknown
-    let (revision, _, installation) = declaring_revision(h, hub_of(class, row))?
-    let suffix = class_origin_name(row.line.origin) ?=> |_| DeploymentUnknown
-    let service = deployment_get(h, h.t.place_services, service_key(class, birth))?
-        ?=> |_| DeploymentUnknown
-    let Some(BrowserAssets(authority, _, _, origins)) = effective_surface(row, service) else {
-        return Error(app_denied())
-    }
-    if service.closed || !row.open || authority != "\(birth).\(suffix)" {
-        return Error(app_denied())
-    }
-    let group = deployment_get(h, h.t.groups, birth)? ?=> |_| DeploymentUnknown
-    let Some(PlaceGroup(key: place_key, code: PublishedPlace(_), ..)) = view group.place else {
-        return Error(app_denied())
-    }
-    // The class belongs to the manager. An independently installed child has
-    // its own release and consent revision, selected by its exact key.
-    let key = attachment_key(class, place_key)
-    let child_revision = match deployment_get(h, h.t.attachments, key)? {
-        None => clone(revision),
-        Some(held) => {
-            if held.retired || held.child != Some(group_of(birth, group.incarnation)) {
-                return Error(app_denied())
-            }
-            clone(held.revision)
-        },
-    }
-    let Some(Binding(permissions: Some(bound), ..)) = view group.open_binding else {
-        return Error(app_denied())
-    }
-    let member = view bound.member.member
-    let (child, selected, _) = install_published_child(h, child_revision, member)?
-    let assets = clone(child.assets) ?=> |_| DeploymentUnknown
-    if child.child.name != birth
-        || child.child.incarnation != service.incarnation
-        || child.class_birth != class.generation
-        || child.param != class.param
-        || selected.activation != service.activation
-        || list.len(assets) != 32
-        || option.is_some(group.readers)
-        || list.len(group.moved) != 0 {
-        return Error(app_denied())
-    }
-    Ok(BrowserSite(
-        class: clone(class),
-        owner: clone(installation.owner),
-        member: clone(member),
-        authority: clone(authority),
-        origins: clone(origins),
-        publication: service.publication,
-        birth: clone(child.child),
-        activation: selected.activation,
-        assets: take assets,
-    ))
-}
-
 type EndpointCheck {
     caller: launcher.Child,
     n: u64,
     class: PlacesId,
     birth: String,
     proof: places.Endpoint,
-    site: Option[BrowserSite],
     deadline: u64,
+}
+
+/// Where a client reaches the publication. A development host serves it on a loopback listener.
+fn birth_origin(h: Host, service: BirthService) -> Option[String] {
+    if !h.dev_host && !dev_group(h, service.issuer.name) {
+        return Some("https://\(service.birth).\(service.suffix)")
+    }
+    let at = bound_class_listener(h, service.issuer.name, service.issuer.incarnation)?
+    Some("http://\(service.birth).localhost:\(at.port:d)")
 }
 
 fn endpoint_status(
@@ -1954,7 +1624,7 @@ fn endpoint_status(
     let Some(service) = birth_service(h, class, birth)? else {
         return Ok(Private)
     }
-    if service.closed {
+    if service.state != Open {
         return Ok(Private)
     }
     let group = group_row(h, birth)? ?=> |_| Unknown
@@ -1968,13 +1638,8 @@ fn endpoint_status(
         || service.issuer.incarnation != issuer.incarnation {
         return Error(Denied("outside the approved Places configuration"))
     }
-    let loopback = match view service.surface {
-        WireOnly(..) => h.dev_host,
-        BrowserAssets(..) => false,
-    }
     if h.failed
         || !h.binds_sent
-        || loopback
         || h.routes_dirty
         || option.is_some(h.unsynced)
         || service.activation != group.activation
@@ -2002,8 +1667,7 @@ fn endpoint_status(
             && selected.activation == group.activation
             && selected.generation == launch_generation(group.assets) => {},
         None => {
-            if let Some(WireOnly(wake: true, ..))
-                | Some(BrowserAssets(wake: true, ..)) = view row.line.ceiling.front {} else {
+            if !service.wake {
                 return Ok(Unavailable)
             }
         },
@@ -2018,14 +1682,19 @@ fn endpoint_status(
                 ),
             ) => return Ok(Unavailable),
     }
-    let Some(suffix) = class_origin_name(row.line.origin) else {
+    if option.is_some(service_refusal(row, service)) {
         return Ok(Unavailable)
     }
-    let Some(take surface) = effective_surface(row, service) else {
+    let Some(origin) = birth_origin(h, service) else {
         return Ok(Unavailable)
     }
-    let address = "https://\(birth).\(suffix)"
-    Ok(Bound(take address, service.publication, group.activation, take surface))
+    Ok(Exposed(places.Publication(
+        origin: take origin,
+        id: service.publication,
+        activation: service.activation,
+        protocols: service.protocols,
+        wake: service.wake,
+    )))
 }
 
 fn endpoint_answer(answer: Result[places.Endpoint, Refused]) -> Bytes {
@@ -2059,23 +1728,15 @@ fn endpoint_done(mut h: Host, id: u64, ready: bool, mut out: List[launcher.Reque
     let Some(check) = map.remove(mut h.endpoint_checks, id) else {
         return
     }
-    let live = ready
-        && match view check.site {
-            None => true,
-            Some(site) => match browser_site(h, check.class, check.birth) {
-                Ok(current) => plan_bytes(current) == plan_bytes(site),
-                Error(_) => false,
-            },
-        }
     let current = endpoint_status(h, check.caller, check.class, check.birth)
     let reply = match view current {
         Ok(Private) => endpoint_answer(Ok(Private)),
         Ok(
             ep,
-        ) if !live
+        ) if !ready
             || check.deadline <= h.observed_mono_ns
             || plan_bytes(ep) != plan_bytes(check.proof) => endpoint_answer(Ok(Unavailable)),
-        Ok(Private | Unavailable | UnavailableReason(_) | Bound(..)) => endpoint_answer(current),
+        Ok(Private | Unavailable | Exposed(_)) => endpoint_answer(current),
         Error(..) => endpoint_answer(current),
     }
     list.push(mut out, PlacesAnswered(clone(check.caller), check.n, take reply))
@@ -2090,39 +1751,11 @@ fn endpoint_asked(
     mut out: List[launcher.Request],
 ) -> Option[Bytes] waits {
     let checked = endpoint_status(h, caller, class, birth)
-    let Ok(Bound(_, _, _, surface)) = view checked else {
+    let Ok(Exposed(_)) = view checked else {
         return Some(endpoint_answer(checked))
     }
-    let service_hub = match hub_named(h, class) {
-        Ok(name) => name,
-        Error(take why) => return Some(endpoint_answer(Error(take why))),
-    }
-    let (authority, site): (String, Option[BrowserSite]) = match view surface {
-        WireOnly(host, ..) => (clone(host), None),
-        BrowserAssets(host, ..) => {
-            let site = match browser_site(h, class, birth) {
-                Ok(take site) => take site,
-                Error(platform.DeploymentUnknown) => {
-                    // A standalone Hub can run on an ordinary host. A missing child
-                    // or site also returns DeploymentUnknown, so confirm membership.
-                    if let Ok(None) = deployment_get(h, h.t.install_members, service_hub) {
-                        return Some(endpoint_answer(Ok(places.UnavailableReason(
-                            "no installed release declares Places class \(service_hub)/\(class.param)",
-                        ))))
-                    }
-                    return Some(endpoint_answer(Ok(Unavailable)))
-                },
-                Error(
-                    platform.DeploymentInvalid(..)
-                        | platform.DeploymentConflict(..)
-                        | platform.DeploymentMoved(..)
-                        | platform.DeploymentWait(..)
-                        | platform.DeploymentStore(..)
-                        | platform.DeploymentRegistration(..),
-                ) => return Some(endpoint_answer(Ok(Unavailable))),
-            }
-            (clone(host), Some(take site))
-        },
+    let Ok(Some(service)) = birth_service(h, class, birth) else {
+        return Some(place_unavailable())
     }
     let Some(ticket) = int.checked_add(h.next_site, 1u64) else {
         return Some(place_unavailable())
@@ -2135,7 +1768,7 @@ fn endpoint_asked(
     let Ok(proof) = view checked else {
         return Some(place_unavailable())
     }
-    list.push(mut out, CheckSite(ticket, take authority))
+    list.push(mut out, OrderSite(CheckSite(ticket, "\(birth).\(service.suffix)")))
     map.insert(
         mut h.endpoint_checks,
         ticket,
@@ -2145,7 +1778,6 @@ fn endpoint_asked(
             class: clone(class),
             birth: clone(birth),
             proof: clone(proof),
-            site: take site,
             deadline,
         ),
     )

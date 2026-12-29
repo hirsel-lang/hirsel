@@ -55,7 +55,7 @@ installs and starts the system service. All directory options take absolute path
 Passing a single port
 (for example `--ports 8080`) installs only the HTTP socket unit for deployments
 behind a TLS-terminating load balancer or ingress. That port refuses every
-opening of a created Place by its birth label until the operator sets
+opening of a Place by its birth label until the operator sets
 [`host.edge.tls`](../launch-settings.md#host-edge-tls) to `proxy`. The setting
 states that a TLS proxy ends TLS in front of the port, and lets it take direct Wire
 openings. If the port can be reached without the proxy, credentials cross the
@@ -290,7 +290,7 @@ the launcher can provide the full Describe reported by Runner at the requested
 allowance. The command checks that the Describe names the exact module digest.
 Otherwise it reads the SDK manifest at the Wire URL with `manifest.json`
 appended as a path segment, using HTTPS for `wss://` and HTTP for `ws://`.
-For example, a Wire surface at `/keys` serves `/keys/manifest.json`.
+For example, a Wire endpoint at `/keys` serves `/keys/manifest.json`.
 The command checks the launch identity and entry fingerprints when opening
 the session.
 Use `hirsel call [SERVER] --url URL --list` to list entries without opening a
@@ -318,13 +318,13 @@ a malformed one with `invalid_reply`. An unknown NAME exits 1 with
 `invalid_name`. SERVER may also be a manifest file, or `-` for a manifest on
 standard input, which is described offline without network access.
 
-For a Wire surface that lists allowed origins, pass one of them with
+For a Place that lists allowed Wire origins, pass one of them with
 `--origin ORIGIN`, for example `--origin https://app.example`. Both `call`
 and `mcp` send this canonical HTTPS origin and any supplied Bearer credential
 on the manifest GET and the WebSocket upgrade. Each reconnect sends them
-again. A [created Place](app.md#created-places) admits the manifest read and
-the session separately. The manifest lists only the entries granted for that
-read. For example, to call an entry on a created Place, use
+again. A successful manifest read returns the active release's manifest. The
+Place checks the caller when opening a session and decides which operations
+that caller can use. For example, to call an entry on a published Place, use
 `hirsel call --url wss://BIRTH.example/keys --origin https://app.example --credential-env VAR -- main/read --arg 7`.
 Without `--origin` the client omits Origin and reads the public catalog without
 credentials. The option requires `--url` and is refused with `--instance` or
@@ -783,7 +783,9 @@ in hex. Both survive a host restart. The row names the group and incarnation
 of the original request, including after a name is reused. Its `principal`
 identifies the first submitter as `{"uid":1001}` or `{"key":"<64 hex digits>"}`, or, for a
 release that the Fleet asked for, as `{"release":"<64 hex digits>"}` with the SHA-256 of its
-admission record.
+admission record. A Place upgrade that a program asked for has `{"app":NAME,"program":KEY}`:
+the App whose Places the program may use, and the program's key. Without `program`, the App's
+own group asked.
 An authorized operator reading or replaying the same request on another transport
 sees that same attribution. A held operation also gives its plan and intent digests.
 An ID the host does not know, or one that belongs to another host than the context
@@ -1199,8 +1201,8 @@ for a deployment started this way.
 
 Rollback uses the ordinary deployment plan, review, approval, Prepare and switch for both dedicated and packed Places. The older release must provide any Store row migration required to open the current data. If it does not, the plan is refused before a Place changes.
 
-<a id="created-places-after-a-deploy"></a>
-A deploy, an update and a rollback replace the App's own members. The [Places a member created](launch.md#updating-a-pinned-template) follow in moves of their own. Once a member has its release, the command waits up to 15 seconds for its running created Places. If some do not serve the release, the member's row carries `places`, and the text form prints the same facts below the member. A repeated deploy that changes nothing reports them again.
+<a id="places-after-a-deploy"></a>
+A deploy, update or rollback replaces the App's members. [Places using a pinned template](launch.md#updating-a-pinned-template) move to the new release individually. Once a member has its release, the command waits up to 15 seconds for running Places under the configurations that release carries. If any do not serve the release, the member's row includes `places` and the text output shows the same facts below the member. A repeated deploy that changes nothing reports them again.
 
 Each member row of an installed App carries `member`, the group name the host uses, and `label`, the name you gave it, such as `board/api`. A member that the release drops has a row until the host has removed it. Its state is `retiring` with exit 75 while the host works on it, and `failed` with exit 1 and the host's reason when the host could not remove it.
 
@@ -1208,9 +1210,9 @@ Each member row of an installed App carries `member`, the group name the host us
 
 A deploy then waits until every member serves. If the process of a member ends before that, the command stops waiting: the member's state is `not_started`, its row gives the host's reason, and the exit is 1. The host keeps the release and starts the member again in its own time.
 
-When every member has its release, the created Places decide how the command ends:
+Once every member has its release, the command exits according to the state of the Places.
 
-| Created Places | Exit | `error.code` |
+| State of the Places | Exit | `error.code` |
 |---|---|---|
 | all moved, or some are stopped and move at their next start | 0 | |
 | one could not move, or does not start on the release | 1 | `failed` |
@@ -1241,11 +1243,11 @@ For an attested recipe, `--code-store DIR` selects its local object store. Witho
 The operator admits an attested publisher with `--set deploy.trusted=true` or `--set deploy.trusted.MEMBER=true`; a member setting overrides the global one. An installed App member keeps the value it was installed with: an update has to give the same one, and a plan that differs is refused with the setting to add. It also keeps its listeners and recording. A plan that changes `deploy.listen` is refused with the `--set deploy.listen=ADDRESS` that keeps the installed one, and a plan is refused when it adds the first stream or TURN site of an installed member or removes the last one. Other sites can change: the plan lists each added and removed site with its exposure, name, path and challenge. A plan that moves a site from one member to another is refused and names both. The default author class admits source only.
 A release deploy uses a whole-host context. It saves the complete revision, then submits
 the roots whose dependencies the catalog has satisfied. The reply includes
-each child operation ID and the names of any dependencies still blocking submission.
+each member’s operation ID and the names of any dependencies still blocking submission.
 The client retries while it waits for dependencies to become ready.
 The deployment revision is named by the release key. A replacement follows the revision that the host
 holds. `--set deploy.previous_revision=DIGEST` makes the deploy exit 1 without any change when that is
-another revision. One decision covers all children, and the ID of any of them names it.
+another revision. One decision covers every member operation, and any of their IDs names it.
 The desired catalog digest in `desired_digest` covers the checked rows of the whole declaration.
 The host's `plan_digest` also binds the decision to its catalog, request and observed predecessor.
 
@@ -1296,13 +1298,12 @@ is exactly `{origin}` with `http://` and the address the Place's HTTP listener i
 The host reports either an existing predecessor or an absent group at its last observed incarnation.
 The host checks a proposed group’s name, listener, Store and policy. The first release shows its grants against empty authority. An explicit plan returns 0 with effect `none`.
 
-An App release binds a Place's `Places` parameters to configurations through `app.create`. The configuration's Program supplies the created Place's grants.
-The deploy preview includes these grants, the child bound, memory allowance and removal disposition.
+An App binds a program's `Places` parameters to configurations. `app.create`, `app.manage` and `app.publish` grant separate rights. The deploy preview shows each configuration's grant ceiling, registration limit, memory allowance and removal disposition.
 See [App hosted releases](app.md#app-8-hosted-release-and-durable-identity) and [Place classes](launch.md#place-classes).
 
 A deploy can change a Place's memory and arguments. The plan shows each as `+ memory: N bytes` or `+ args: [...]` with the old value on a `-` line, and [restarts the Place](launch.md#the-launcher) on its existing Store. A changed listener or other fixed setting is refused by name.
 
-The plan of a deploy that adds or changes a class shows its class line, with the child's whole grant set and its executor. The plan's text form prints the grant diff line by line, `+` for a line added and `-` for one dropped, so a class line shows the multi-line preview of [The class line](launch.md#the-class-line). A deploy that drops a class, and a retirement of a group that holds one, report the class and its count of registered children.
+The plan of a deploy that adds or changes a class shows its class line, with the full grant set and executor for each Place. The plan's text form prints the grant diff line by line, `+` for a line added and `-` for one dropped, so a class line shows the multi-line preview of [The class line](launch.md#the-class-line). A deploy that drops a class, and a retirement of a group that holds one, report the class and its count of registered Places.
 
 See [deciding a held retirement](#deciding-a-held-retirement) and [deciding a held deployment](#deciding-a-held-deployment) for the decisions supported here. `--approve` takes a plan digest.
 
@@ -3715,7 +3716,7 @@ or the given App directory. `--state DIR` selects the session started with that
 directory, overriding the directory operand. With one Place the choice is automatic.
 With several, pass `--member KEY`. An omitted or unknown key in a multi-Place
 session lists all available keys. An unknown key also fails in a single-Place session.
-Use the App member key printed by dev or the [key of a created Place](launch.md#the-dev-loop).
+Use the App member key printed by dev or the [key of a Place started at run time](launch.md#the-dev-loop).
 
 Start tracing each Place before making calls. Wire queries and `places.call`
 operations share the selected Place's capture. Sequence numbers and `last` belong

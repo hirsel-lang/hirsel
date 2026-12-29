@@ -72,8 +72,7 @@ const fetchPlace = async (input, init) => {
     request.headers.get('Authorization')]);
   return new Response(null, {status: 204});
 };
-Client.open = async ({url, credential, managed, http: endpoint}) => {
-  assert.equal(managed, true);
+Client.open = async ({url, credential, http: endpoint}) => {
   assert.equal(url, 'wss://place.test/place/selected/hirsel');
   http = endpoint;
   assert.equal(credential, auth);
@@ -82,7 +81,6 @@ Client.open = async ({url, credential, managed, http: endpoint}) => {
 const httpOptions = {url: 'https://place.test/place/selected/hirsel', fetch: fetchPlace};
 const place = await openPlace(placePath, {
   credential: auth,
-  managed: true,
   http: httpOptions,
 });
 await http.fetch(http.url);

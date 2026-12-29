@@ -114,7 +114,7 @@ type ClientWriteOrder: send =
     | RefuseLeg(FrontLegRefusal)
     | CloseFrame(Bytes, bool)
     | WriteUnit(u64, FrontRelease, Bytes, u64)
-    | AnswerClose(Bytes, Option[u64])
+    | AnswerClose(Bytes)
     // The reply's coding facts (None for CONNECT), whether the request is HEAD, the
     // route's response policy, and whether the relay is inert.
     | StartHttp1(Option[FrontCoding], bool, Option[EdgeResponsePolicy], bool)
@@ -435,6 +435,7 @@ type FrontClientRoute = EdgeClient(FrontEdgeClient) | PlaceClient(FrontPlaceClie
 type FrontEdgeClient {
     away: Option[(LegId, Sender[FrontEvent])],
     lease: Option[EdgeLease],
+    publications: List[PublicationHold],
 }
 
 type FrontPlaceClient {
@@ -446,6 +447,8 @@ type FrontPlaceClient {
 type FrontConnection {
     session: Option[u64],
     outstanding: u64,
+    // The Place has asked for bytes of this client's request.
+    asked: bool,
     writer_slot: WriterSlot,
     owed_chunk: Option[u32],
     relay: Option[Box[FrontClientRoute]],
@@ -455,12 +458,18 @@ fn leased_front_connection(take lease: Option[EdgeLease]) -> FrontConnection {
     let relay = match take lease {
         Some(
             take held,
-        ) => Some(box.new(EdgeClient(FrontEdgeClient(away: None, lease: Some(take held))))),
+        ) => Some(box
+            .new(EdgeClient(FrontEdgeClient(
+            away: None,
+            lease: Some(take held),
+            publications: list.new(),
+        )))),
         None => None,
     }
     FrontConnection(
         session: None,
         outstanding: 0u64,
+        asked: false,
         writer_slot: NoWriterSlot,
         owed_chunk: None,
         relay: take relay,
@@ -476,6 +485,7 @@ fn relayed_front_connection(
     FrontConnection(
         session: Some(session),
         outstanding: 0u64,
+        asked: false,
         writer_slot: NoWriterSlot,
         owed_chunk: None,
         relay: Some(box
@@ -511,17 +521,6 @@ type GroupLimits: cross + shareable + send {
 const FRONT_ITEM_BYTES: u64 = 32u64
 
 const FRONT_TAKE_ROUND: u64 = 64u64
-
-/// While this many notices wait for the launcher, the group reads no client.
-const FRONT_NOTICES_MAX: u64 = 64
-
-// What a protected connection tells the launcher: the kind, connection, serial and body.
-type FrontNotice {
-    kind: u8,
-    id: u64,
-    serial: u64,
-    body: Bytes,
-}
 
 type StagedFrontOut: send = StagedUnit(u64, u64, FrontRelease, Bytes) | StagedClose(u64, u16)
 
@@ -563,8 +562,6 @@ type FrontSessionTable {
 type FrontReceive {
     shared: Option[SharedReceive],
     piece: Bytes,
-    // A round stopped at `FRONT_NOTICES_MAX`, and nothing else wakes the group for the rest.
-    held: bool,
 }
 
 type FrontFlow {
@@ -598,7 +595,6 @@ type EdgeTransportLoop {
     clients: FrontClients,
     input: FrontReceive,
     // The host keeps a session's Place awake until it hears of the end, so an end is never dropped.
-    notices: Deque[FrontNotice],
     lanes: FrontLanes,
     busy_told: bool,
     admission: FrontRefusals,
@@ -693,9 +689,7 @@ fn edge_transport_loop(
         input: FrontReceive(
             shared: take shared,
             piece: list.with_capacity(std.wsock.RECEIVE_LOAN_BYTES),
-            held: false,
         ),
-        notices: deque.new(),
         lanes: front_lanes(clock),
         busy_told: false,
         admission: FrontRefusals(refusals: list.new(), refusing: 0u64),
@@ -957,6 +951,7 @@ fn start_front_h2_client(
         stop_phase: NotStopping,
         eof: false,
         active_gzip: 0u32,
+        publications: list.new(),
     )
     h2.engine.start(mut conn.c, mut conn.out)
     h2_claim_tables(mut h2p, mut conn)
@@ -1145,7 +1140,7 @@ fn stop_front_client_keep_staged(
         return None
     }
     front_local_dial_remove(mut group, mut site, id)
-    let FrontConnection(session, relay: take relay, ..) = take held
+    let FrontConnection(session, asked, relay: take relay, ..) = take held
     let (take writes, leg) = match take relay {
         Some(
             take route_box,
@@ -1161,7 +1156,13 @@ fn stop_front_client_keep_staged(
     if let Some(ended) = leg {
         if notify_h2 {
             let last = match take writes {
-                H1Write(conn, serial, take tx) => Some(ToFront(take tx, H1LegClosed(conn, serial))),
+                // An HTTP/1 leg sends no byte before the Place asks for it, so a Place that
+                // never asked has not begun the request. An HTTP/2 or HTTP/3 leg opens with bytes.
+                H1Write(conn, serial, take tx) => if asked {
+                    Some(ToFront(take tx, H1LegClosed(conn, serial)))
+                } else {
+                    Some(ToFront(take tx, H1WriteOrder(conn, serial, LegStopped)))
+                },
                 H2Write(
                     conn,
                     stream,
@@ -1359,6 +1360,7 @@ fn front_grant(
         return FrontContinue(false)
     }
     client.outstanding += grant
+    client.asked = true
     map.insert(mut group.clients.connections, id, take client)
     if map.contains(group.clients.h1_readers, id) {
         return DirectCredit(id, session, grant)

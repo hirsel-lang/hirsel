@@ -19,8 +19,6 @@ interface Delivery {
 }
 interface Session {
     readonly plainReduce: boolean;
-    readonly managed: boolean;
-    admitted(): boolean;
     phase(): Phase;
     state(): KernelState;
     owed(): RecoveryIdentity[];
@@ -69,7 +67,7 @@ export declare class PublicationDriver {
     }>['value']['groups'], owed?: RecoveryIdentity[]): boolean;
     private publishPage;
     end(phase: Phase): void;
-    invalidate(keepKept?: boolean, scopeChanged?: boolean): void;
+    invalidate(keepKept?: boolean): void;
     private capacity;
     rawCapacity(bytes: bigint, epoch: number): Promise<void>;
     private readonly clearScratchDeliveries;

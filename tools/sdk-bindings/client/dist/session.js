@@ -19,9 +19,9 @@ import { Snapshots } from './snapshots.js';
 import { eventCallback } from './event.js';
 import { PublicationDriver } from './publication-driver.js';
 /**
- * @import {Admission, Event, Phase} from './state.js'
+ * @import {Event, Phase} from './state.js'
  */
-import { admission, managedFrames, managedProtocol, current, canReconnect, credential } from './state.js';
+import { current, canReconnect, credential } from './state.js';
 /**
  * @import {KernelEvent, KernelState, SessionAction, Transition} from './kernel.js'
  */
@@ -42,7 +42,7 @@ import { subprotocol, Frame as protocolFrame } from './protocol/frame.js';
 /**
  * @import {OrderedFrameScratch} from './credit.js'
  */
-import { queueHeader, CallWriter } from './credit.js';
+import { CallWriter } from './credit.js';
 /**
  * @import {Binding, Completion, FindBinding, Lane, Leased, QueuedCall} from './lanes.js'
  */
@@ -56,7 +56,6 @@ import { LinkProbe } from './round-trip.js';
 /**
  * @import {Sub} from './image.js'
  */
-import { digestHex } from './kept.js';
 // Offered after `subprotocol`. A Place on another wire revision selects it, then sends Close 4405.
 const neutralSubprotocol = 'hirsel';
 // The fixed prefix of the subprotocol entry that carries a page's credential; the rest of the
@@ -118,71 +117,6 @@ export class Session {
      * @type {Caller | null}
      */
     caller;
-    /**
-     * @type {boolean}
-     */
-    managed;
-    /**
-     * @type {(Admission) | undefined}
-     */
-    authority;
-    /**
-     * @type {(string) | undefined}
-     */
-    managedScope;
-    /**
-     * @returns {Admission | undefined}
-     */
-    get admission() {
-        return this.state === 'Ready' && this.phase.tag === 'Ready' && this.socket ? this.authority : undefined;
-    }
-    /**
-     * @returns {boolean}
-     */
-    canCall() { return !this.managed || this.admission?.mode === 'Call'; }
-    /**
-     * @param {Extract<Frame, {tag: 'Welcome'}>} frame
-     * @returns {boolean}
-     */
-    acceptAdmission(frame) {
-        const [caller, , , , , digest, , , , , history, branch] = frame.values;
-        const grant = admission(frame);
-        if (!grant || caller.issuer === 1 || !caller.subject.length || digest.length !== 32 || !this.socket)
-            return false;
-        this.authority = Object.freeze(grant);
-        this.managedScope = [digestHex(digest), history.hi, history.lo, branch].join(':');
-        this.caller = caller;
-        return true;
-    }
-    /**
-     * @returns {void}
-     */
-    invalidateAdmission() {
-        const changed = this.managed && this.authority !== undefined;
-        this.authority = undefined;
-        this.publications.invalidate(!this.managed, changed);
-    }
-    /**
-     * @returns {Promise<void>}
-     */
-    async leaveAdmission() {
-        this.invalidateAdmission();
-        this.kernel.latest = this.kernel.bookmark = undefined;
-        const error = new ClientError('CallerChanged');
-        for (const call of this.calls)
-            call.reject(error);
-        this.calls.clear();
-        for (const lane of [...this.lanes.values()]) {
-            if (lane.record.pending)
-                lane.call?.resolve({ tag: 'LocallyUnknown' });
-            this.removeLeased(lane);
-            await lane.lease.release();
-        }
-        await this.queues.release(error);
-        this.reduce({ tag: 'Forget' });
-        this.caller = null;
-        this.managedScope = undefined;
-    }
     lanes = (/**
      * @type {Map<number, Lane>}
      */
@@ -383,8 +317,6 @@ export class Session {
      */
     withdraw(handle) {
         const sub = this.subscriptions.held(handle);
-        if (this.managed && sub)
-            this.endInterest(sub, 'Revoked');
         return sub ? this.snapshots.withdraw(sub) : Promise.resolve();
     }
     /** Binds `caller` now, online or offline, without waiting for a Welcome: every subscription ends,
@@ -395,8 +327,6 @@ export class Session {
      * @returns {Promise<void>}
      */
     async switchCaller(caller) {
-        if (this.managed)
-            throw new ClientError('WelcomeRequired');
         if (!validCaller(caller))
             throw new TypeError('InvalidCaller');
         await this.enqueue(async () => {
@@ -428,12 +358,7 @@ export class Session {
     endInterest(sub, reason) {
         const handles = this.subscriptions.ids(sub);
         this.subscriptions.remove(sub);
-        const { effects } = this.reduce({ tag: 'Host', value: { tag: 'Unsubscribe', value: sub.handle } });
-        if (this.managed)
-            for (const { operation, request } of effects) {
-                if (request.tag === 'Send')
-                    this.writeFrame(request.value, this.phase.epoch, operation);
-            }
+        this.reduce({ tag: 'Host', value: { tag: 'Unsubscribe', value: sub.handle } });
         for (const handle of handles)
             this.publications.emit({ tag: 'Ended', handle, reason, fates: [] });
     }
@@ -477,20 +402,19 @@ export class Session {
         this.settings = settings;
         this.generation = state.generation;
         this.installationId = state.installation;
-        this.managed = options.managed === true;
-        this.frameCodec = this.managed ? managedFrames() : options.frame ?? protocolFrame;
+        this.frameCodec = options.frame ?? protocolFrame;
         const nativeCodec = this.frameCodec === protocolFrame;
         this.plainReduce = this.reduce === Session.prototype.reduce;
         // The kernel copies the request at admission. MemoryStorage can preserve
         // that copy while the request bytes and want stay inside the client.
         this.recovery = new RecoveryDriver(options.storage, { installation: state.installation, generation: state.generation }, () => this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' }), nativeCodec && options.returnedError === undefined);
-        this.caller = this.managed ? null : state.caller;
+        this.caller = state.caller;
         for (const [stream, lease, binding] of leased)
             this.addLeased(stream, state.streams[stream], lease, binding);
         this.clock = options.clock ?? defaultClock;
         this.keyed = new KeyedTime(this.clock);
         this.queues = new Queues({ storage: options.storage, scope: { installation: state.installation, generation: state.generation },
-            managedScope: () => this.managedScope, retain: options.retain ?? 'none', clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
+            retain: options.retain ?? 'none', clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
             locked: fn => this.installationLock(fn), patch: (streams, queue) => this.patchStorage(streams, queue),
             admitMemory: (records, slots, count) => this.admitMemory(records, slots, count),
             admitMemoryLocked: (records, slots, count) => this.admitMemoryLocked(records, slots, count),
@@ -507,29 +431,19 @@ export class Session {
             leaseLost: () => this.apply({ tag: 'LeaseLost', value: this.kernel.lease ?? 0n }) });
         this.ordered = new OrderedDispatch({
             fence: async () => {
-                if (!this.managed) {
-                    await this.writeStorage(fresh(this.installationId));
-                    await this.snapshots.clear();
-                }
+                await this.writeStorage(fresh(this.installationId));
+                await this.snapshots.clear();
                 await this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' });
             },
             capacity: (stream, p, request, reply) => eventCallback(() => options.onQueueCapacity?.(stream, p, request, reply)),
             recovered: items => this.publications.recovered(items), resubscribe: () => this.subscribeAll(),
             undecided: queue => this.publications.undecided(queue),
             gone: slot => this.absent.has(slot),
-            argumentLimit: slot => Number((/**
-             * @type {bigint}
-             */
-            ((/**
-             * @type {readonly import("./client-api.js").Stub[]}
-             */
-            (options.stubs))[slot].argsMax))),
-            managed: this.managed, canResume: () => !this.managed || this.admission?.recovery === true,
             queues: this.queues, caller: () => this.caller, now: () => this.keyed.now(),
             clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
             current: () => this.phase.tag === 'Ready' && this.socket !== undefined,
             transact: fn => this.installation(fn), rows: fn => this.installationRows(fn),
-            acquireLedger: () => this.managed ? undefined : this.acquireMemoryLedger(), releaseLedger: () => this.releaseMemoryLedger(),
+            acquireLedger: () => this.acquireMemoryLedger(), releaseLedger: () => this.releaseMemoryLedger(),
             shareRequest: () => this.recovery.shareRequest,
             save: state => this.writeStorage(state),
             patch: (records, intents) => this.patchStorage(records, intents),
@@ -542,13 +456,11 @@ export class Session {
             retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
         }, nativeCodec);
         this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined, (cause, retried) => this.run({ tag: retried ? 'Unbound' : 'CredentialLost', cause }), work => this.enqueue(work));
-        this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => bindingFor(sub.want)?.kind === 'query', () => ({ caller: this.caller, generation: this.generation, admission: this.authority }), { managed: this.managed, release: options.offline?.release ?? [], basis: () => this.basis() });
+        this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => bindingFor(sub.want)?.kind === 'query', () => ({ caller: this.caller, generation: this.generation }), { release: options.offline?.release ?? [], basis: () => this.basis() });
         this.kernel = opened;
         this.subscriptions = this.makeSubscriptions();
         this.publications = new PublicationDriver(this.subscriptions, {
             plainReduce: this.plainReduce,
-            managed: this.managed,
-            admitted: () => !this.managed || this.admission !== undefined,
             phase: () => this.phase, state: () => this.kernel,
             owed: () => owedRecoveries(this.lanes.values(), this.kernel.scope),
             run: event => this.run(event),
@@ -777,25 +689,6 @@ export class Session {
     /**
      * @returns {WindowWant}
      */
-    openingDemand() {
-        if (!this.managed)
-            return this.callDemand();
-        let bytes = 0;
-        for (const [slot, want] of this.wants.entries()) {
-            const limit = (/**
-             * @type {bigint}
-             */
-            ((/**
-             * @type {readonly import("./client-api.js").Stub[]}
-             */
-            (this.options.stubs))[slot].argsMax));
-            bytes = Math.max(bytes, Math.min(0xffffffff, Number(limit) + queueHeader(want)));
-        }
-        return { calls: bytes ? 1 : 0, byte_count: BigInt(bytes), head_bytes: 0 };
-    }
-    /**
-     * @returns {WindowWant}
-     */
     callDemand() {
         return this.ordered.demand(callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.calls), this.window);
     }
@@ -814,8 +707,7 @@ export class Session {
         // offered subprotocol entry (RUNNER-SPEC "Upgrade credential"). The Place selects only
         // the wire revision.
         const token = credential(this.phase);
-        const protocol = this.managed ? managedProtocol : subprotocol;
-        const offered = token ? [protocol, neutralSubprotocol, bearerEntry + base64url(token)] : [protocol, neutralSubprotocol];
+        const offered = token ? [subprotocol, neutralSubprotocol, bearerEntry + base64url(token)] : [subprotocol, neutralSubprotocol];
         try {
             socket = (this.options.socket ?? openBrowserSocket)(this.options.url, offered);
         }
@@ -828,7 +720,7 @@ export class Session {
         socket.onopen = () => {
             this.enqueueVoid(() => {
                 if (current(this.phase, { epoch }))
-                    this.reduce({ tag: 'Demand', value: this.openingDemand() });
+                    this.reduce({ tag: 'Demand', value: this.callDemand() });
                 return this.complete(attempt, { tag: 'Done' });
             });
         };
@@ -836,14 +728,13 @@ export class Session {
          * @type {import("./kernel.js").Open}
          */
         (this.kernel.open));
-        const retired = () => this.managed && this.socket !== socket;
         const receive = this.inbox.receiver(epoch, this.frameCodec, hard.bytes - reserve.bytes, recordOffer((/**
          * @type {import("./kernel.js").Open}
          */
         (this.kernel.open))), {
             schedule: drain => { this.enqueueVoid(drain); },
             capacity: bytes => { this.enqueueVoid(() => this.publications.rawCapacity(bytes, epoch)); },
-            frame: frame => retired() ? undefined : this.advance({ tag: 'Received', values: [attempt, frame] }),
+            frame: frame => this.advance({ tag: 'Received', values: [attempt, frame] }),
             credit: this.plainReduce ? (wireEpoch, calls, byteCount, shareCalls, shareBytes) => {
                 if (this.kernel.attempt !== attempt || (this.phase.tag !== 'Ready' && this.phase.tag !== 'Placing'))
                     return false;
@@ -852,7 +743,7 @@ export class Session {
                 return true;
             } : undefined,
             invalid: () => this.incompatible(1007, epoch),
-            settle: frames => retired() ? undefined : this.publications.receiveAdjacent(frames, epoch, this.local.size > 0),
+            settle: frames => this.publications.receiveAdjacent(frames, epoch, this.local.size > 0),
         });
         const probe = this.probe = new LinkProbe(this.clock, this.frameCodec, bytes => socket.send(bytes));
         let open = true;
@@ -868,7 +759,7 @@ export class Session {
             // after the frames this socket delivered before it.
             if (current(this.phase, { epoch })) {
                 this.reduce({ tag: 'RetireInstances' });
-                this.invalidateAdmission();
+                this.publications.invalidate(true);
                 for (const sub of this.subscriptions.entries)
                     this.restoreImage(sub, true);
             }
@@ -883,8 +774,6 @@ export class Session {
      * @returns {void}
      */
     restoreImage(sub, kept = false) {
-        if (this.managed)
-            return;
         void this.snapshots.read(sub, kept).then(found => found && this.enqueue(async () => {
             if (!found.valid())
                 return;
@@ -909,13 +798,11 @@ export class Session {
         if (state === 'Closed' || state === 'Fenced' || state === 'StorageUnavailable')
             this.queues.detachAll(connectionError(this.phase, state));
         // The snapshots go when the binding ends (CLIENT-SPEC §6 "Image snapshot").
-        if (!this.managed && (state === 'Unbound' || state === 'BindingRevoked')) {
+        if (state === 'Unbound' || state === 'BindingRevoked') {
             // The kept records are revoked now, before any queued work can commit a pin.
             void this.snapshots.kept.revoke().catch(() => { });
             void this.enqueue(() => this.snapshots.clear()).catch(() => { });
         }
-        if (this.managed && state === 'Ready')
-            this.intentsChanged();
         if (this.stateListeners.size !== 0) {
             for (const listen of [...this.stateListeners])
                 eventCallback(() => listen(state, this.closeCode));
@@ -926,8 +813,6 @@ export class Session {
      * @returns {(PendingIntent | Omit<PendingIntent, 'arguments'>)[]}
      */
     pending(access) {
-        if (!this.canCall())
-            return [];
         return pendingIntents(this.kernel, access === 'arguments');
     }
     /** The export key and decoded arguments of an intent whose entry, with its fingerprints and
@@ -1474,7 +1359,7 @@ export class Session {
     }
     runIssue = () => {
         this.issueQueued = false;
-        if (this.phase.tag !== 'Ready' || !this.window || !this.canCall() || this.queues.deadlines.dueClock(this.clock) || !this.mayIssue())
+        if (this.phase.tag !== 'Ready' || !this.window || this.queues.deadlines.dueClock(this.clock) || !this.mayIssue())
             return;
         return this.ordered.pump(this.window);
     };

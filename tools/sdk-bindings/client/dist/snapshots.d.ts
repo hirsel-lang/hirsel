@@ -4,7 +4,6 @@ import type { Cover } from './cover.js';
 import { type Caller, type Snapshot, type Storage } from './persistence.js';
 export interface Offline {
     readonly release: readonly Artifact[];
-    readonly managed: boolean;
     basis(): Basis | undefined;
 }
 export interface Found {

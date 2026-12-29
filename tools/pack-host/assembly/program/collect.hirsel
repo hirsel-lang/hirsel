@@ -70,7 +70,13 @@ fn reclaim_temp(shelf: Shelved, name: String, cutoff: i64) -> Result[u64, String
     Ok(1)
 }
 
-fn shelved(root: Dir, path: String, cutoff: i64) -> Result[Option[Shelved], String] waits {
+/// `prefix` is the part of each hash that the directory names.
+fn shelved(
+    root: Dir,
+    path: String,
+    prefix: String,
+    cutoff: i64,
+) -> Result[Option[Shelved], String] waits {
     let dir = match host.open_dir(root, path) {
         Ok(dir) => dir,
         Error(NotFound) => return Ok(None),
@@ -87,7 +93,7 @@ fn shelved(root: Dir, path: String, cutoff: i64) -> Result[Option[Shelved], Stri
             list.push(mut temporaries, clone(entry.name))
             continue
         }
-        let Some(hash) = stored_name(entry.name) else {
+        let Some(hash) = stored_name("\(prefix)\(entry.name)") else {
             continue
         }
         let info = host.stat(dir, entry.name) ?=> |_| "cannot inspect \(path)/\(entry.name)"
@@ -115,11 +121,35 @@ fn regular(shelf: Shelved, e: Stored) -> Result[(), String] {
     }
 }
 
+/// The directories of the package store, one for each first byte of a package's root.
+fn package_shelves(root: Dir, cutoff: i64) -> Result[List[Shelved], String] waits {
+    let dir = match host.open_dir(root, PACKAGES) {
+        Ok(dir) => dir,
+        Error(NotFound) => return Ok([]),
+        Error(
+            Denied | Exists | Closed | Other(..) | NoSpace,
+        ) => return Error("cannot open \(PACKAGES)"),
+    }
+    let mut names: List[std.dir.Entry] = []
+    std.dir.list(dir, mut names, None) ?=> |_| "cannot list \(PACKAGES)"
+    let mut shelves: List[Shelved] = []
+    for entry in names {
+        if string.byte_len(entry.name) != 2 {
+            continue
+        }
+        if let Some(take shelf) = shelved(root, "\(PACKAGES)/\(entry.name)", entry.name, cutoff)? {
+            list.push(mut shelves, take shelf)
+        }
+    }
+    Ok(take shelves)
+}
+
 // Decides everything before the first unlink. Records go first and what they name goes last, so
 // a sweep that dies part way leaves no record or recipe that names a removed object.
 fn sweep(
     root: Dir,
     roots: List[Bytes],
+    packages: Map[Hash, ()],
     held: Map[Hash, ()],
     idle: bool,
     now_ms: u64,
@@ -143,7 +173,7 @@ fn sweep(
         "archives",
         "values",
     ] {
-        if let Some(take shelf) = shelved(root, path, cutoff)? {
+        if let Some(take shelf) = shelved(root, path, "", cutoff)? {
             list.push(mut shelves, take shelf)
         }
     }
@@ -217,7 +247,17 @@ fn sweep(
             }
         }
     }
+    let libraries = package_shelves(root, cutoff)?
     let mut removed = 0u64
+    for shelf in libraries {
+        for e in shelf.entries {
+            if !e.fresh && !map.contains(packages, e.hash) {
+                host.remove(shelf.dir, e.name) ?=> |_| "cannot remove \(shelf.path)/\(e.name)"
+                removed += 1
+            }
+        }
+        removed += finish_shelf(shelf, idle, cutoff)?
+    }
     for shelf in shelves {
         let holding = if shelf.path == "reuse" {
             view answers
@@ -231,13 +271,19 @@ fn sweep(
             host.remove(shelf.dir, e.name) ?=> |_| "cannot remove \(shelf.path)/\(e.name)"
             removed += 1
         }
-        if idle {
-            for name in shelf.temporaries {
-                removed += reclaim_temp(shelf, name, cutoff)?
-            }
-        }
-        host.sync_dir(shelf.dir) ?=> |_| "cannot sync \(shelf.path)"
+        removed += finish_shelf(shelf, idle, cutoff)?
     }
+    Ok(removed)
+}
+
+fn finish_shelf(shelf: Shelved, idle: bool, cutoff: i64) -> Result[u64, String] waits {
+    let mut removed = 0u64
+    if idle {
+        for name in shelf.temporaries {
+            removed += reclaim_temp(shelf, name, cutoff)?
+        }
+    }
+    host.sync_dir(shelf.dir) ?=> |_| "cannot sync \(shelf.path)"
     Ok(removed)
 }
 
@@ -245,7 +291,9 @@ fn collect_code(
     root: Dir,
     clock: Clock,
     mut s: Session,
+    uploads: Transfers,
     roots: List[Bytes],
+    packages: List[Hash],
     grace_s: u64,
 ) -> Event waits {
     let idle = map.is_empty(s.reservations)
@@ -255,7 +303,18 @@ fn collect_code(
         [],
         [],
         scoped fn(kept: Keep) -> Result[u64, String] waits {
-            sweep(root, roots, kept.objects, idle, host.wall_ms(clock), grace_s)
+            let mut libraries: Map[Hash, ()] = map.new()
+            for digest in packages {
+                map.insert(mut libraries, digest, ())
+            }
+            for (_, t) in uploads.rows {
+                if option.is_some(t.waiting) {
+                    for raw in t.approval.packages {
+                        map.insert(mut libraries, hash_of(raw)?, ())
+                    }
+                }
+            }
+            sweep(root, roots, libraries, kept.objects, idle, host.wall_ms(clock), grace_s)
         },
     )
 }

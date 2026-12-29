@@ -1,17 +1,15 @@
 type IngressRegistration = RegisterHolder(Option[Bytes]) | RegisterReader(Bytes)
 
 type IngressCommand =
-    AttachGroup(u64, u64, IngressRegistration)
+// Generation, sockets, and the activation that a publication must name.
+    AttachGroup(u64, u64, u64, IngressRegistration)
+    // Activation, protocols and birth label, under the publication's number.
+    | PublishSite(u64, places.Protocols, Bytes, Bytes)
+    | EndSite
     | WithdrawGroup
     | ReportFinding(PlaceFinding, Bytes)
     | ReplaceRoutes(Bytes)
     | SeekLink(u64, Bytes)
-    // The Close code for a running session, or None to cut the connection.
-    | AbortProtected(u64, Option[u16])
-    | UpgradeProtected(u64, Bytes)
-    | OutputProtected(u64, u64, Bytes)
-    | PushProtected(u64, u64, Bytes)
-    | ReplyBrowser(u64, u64, Bytes)
     | CheckIngressSite(Bytes)
     | AttachFleet
 
@@ -60,8 +58,27 @@ fn take_ingress_frame(raw: Bytes, mut at: u64) -> Result[IngressFrame, std.codec
         _ if tag == INGRESS_ATTACH => {
             let generation = std.codec.take_u64(raw, mut at)?
             let sockets = std.codec.take_u64(raw, mut at)?
-            AttachGroup(generation, sockets, take_registration(raw, mut at)?)
+            let activation = std.codec.take_u64(raw, mut at)?
+            AttachGroup(generation, sockets, activation, take_registration(raw, mut at)?)
         },
+        _ if tag == INGRESS_PUBLISH => {
+            let activation = std.codec.take_u64(raw, mut at)?
+            let Some(protocols) = protocols_of(std.codec.take_u8(raw, mut at)?) else {
+                return Error(Invalid(at))
+            }
+            let origin = ingress_tail(raw, mut at)
+            let n = list.len(origin)
+            if n < 42u64 || n > 252u64 || !birth_label(list.slice(origin, 0u64, 41u64)) {
+                return Error(Invalid(at))
+            }
+            PublishSite(
+                activation,
+                protocols,
+                clone(list.slice(origin, 0u64, 41u64)),
+                clone(list.slice(origin, 41u64, n)),
+            )
+        },
+        _ if tag == INGRESS_UNPUBLISH => EndSite,
         _ if tag == INGRESS_WITHDRAW => WithdrawGroup,
         _ if tag == INGRESS_FOUND => {
             let finding: PlaceFinding = match std.codec.take_u64(raw, mut at)? {
@@ -86,31 +103,6 @@ fn take_ingress_frame(raw: Bytes, mut at: u64) -> Result[IngressFrame, std.codec
             let host_ns = std.codec.take_u64(raw, mut at)?
             SeekLink(host_ns, ingress_tail(raw, mut at))
         },
-        _ if tag == INGRESS_ABORT => {
-            let serial = std.codec.take_u64(raw, mut at)?
-            let code = if at == list.len(raw) {
-                None
-            } else {
-                Some(std.codec.take_u16(raw, mut at)?)
-            }
-            AbortProtected(serial, code)
-        },
-        _ if tag == INGRESS_UPGRADE => {
-            let serial = std.codec.take_u64(raw, mut at)?
-            UpgradeProtected(serial, ingress_tail(raw, mut at))
-        },
-        _ if tag == INGRESS_OUTPUT || tag == INGRESS_PUSH || tag == INGRESS_BROWSER => {
-            let serial = std.codec.take_u64(raw, mut at)?
-            let expires = std.codec.take_u64(raw, mut at)?
-            let reply = ingress_tail(raw, mut at)
-            if tag == INGRESS_BROWSER {
-                ReplyBrowser(serial, expires, take reply)
-            } else if tag == INGRESS_PUSH {
-                PushProtected(serial, expires, take reply)
-            } else {
-                OutputProtected(serial, expires, take reply)
-            }
-        },
         _ if tag == INGRESS_CHECK_SITE => take_site_check(raw, mut at)?,
         _ if tag == INGRESS_FLEET_STREAM => AttachFleet,
         _ => return Error(Invalid(start)),
@@ -128,10 +120,11 @@ fn emit_ingress_frame(
     out: std.codec.Sink,
 ) -> Result[(), std.codec.EncodeError] {
     match frame.command {
-        AttachGroup(generation, sockets, registration) => {
+        AttachGroup(generation, sockets, activation, registration) => {
             emit_ingress_header(INGRESS_ATTACH, frame.number, out)
             std.codec_sink.write_u64(generation, out)
             std.codec_sink.write_u64(sockets, out)
+            std.codec_sink.write_u64(activation, out)
             match registration {
                 RegisterHolder(key) => {
                     std.codec_sink.write_u64(0u64, out)
@@ -146,6 +139,18 @@ fn emit_ingress_frame(
                 },
             }
         },
+        PublishSite(activation, protocols, key, suffix) => {
+            emit_ingress_header(INGRESS_PUBLISH, frame.number, out)
+            std.codec_sink.write_u64(activation, out)
+            match protocols {
+                HttpOnly => std.codec_sink.write_u8(1u8, out),
+                WireOnly => std.codec_sink.write_u8(2u8, out),
+                HttpAndWire => std.codec_sink.write_u8(3u8, out),
+            }
+            std.codec_sink.write_octets(key, out)
+            std.codec_sink.write_octets(suffix, out)
+        },
+        EndSite => emit_ingress_header(INGRESS_UNPUBLISH, frame.number, out),
         WithdrawGroup => emit_ingress_header(INGRESS_WITHDRAW, frame.number, out),
         AttachFleet => emit_ingress_header(INGRESS_FLEET_STREAM, frame.number, out),
         ReportFinding(finding, key) => {
@@ -165,36 +170,6 @@ fn emit_ingress_frame(
             emit_ingress_header(INGRESS_LINK, frame.number, out)
             std.codec_sink.write_u64(word, out)
             std.codec_sink.write_octets(tail, out)
-        },
-        UpgradeProtected(word, tail) => {
-            emit_ingress_header(INGRESS_UPGRADE, frame.number, out)
-            std.codec_sink.write_u64(word, out)
-            std.codec_sink.write_octets(tail, out)
-        },
-        AbortProtected(serial, code) => {
-            emit_ingress_header(INGRESS_ABORT, frame.number, out)
-            std.codec_sink.write_u64(serial, out)
-            if let Some(close) = code {
-                std.codec_sink.write_u16(close, out)
-            }
-        },
-        OutputProtected(serial, expires, data) => {
-            emit_ingress_header(INGRESS_OUTPUT, frame.number, out)
-            std.codec_sink.write_u64(serial, out)
-            std.codec_sink.write_u64(expires, out)
-            std.codec_sink.write_octets(data, out)
-        },
-        PushProtected(serial, expires, data) => {
-            emit_ingress_header(INGRESS_PUSH, frame.number, out)
-            std.codec_sink.write_u64(serial, out)
-            std.codec_sink.write_u64(expires, out)
-            std.codec_sink.write_octets(data, out)
-        },
-        ReplyBrowser(serial, expires, data) => {
-            emit_ingress_header(INGRESS_BROWSER, frame.number, out)
-            std.codec_sink.write_u64(serial, out)
-            std.codec_sink.write_u64(expires, out)
-            std.codec_sink.write_octets(data, out)
         },
         CheckIngressSite(name) => {
             emit_ingress_header(INGRESS_CHECK_SITE, frame.number, out)

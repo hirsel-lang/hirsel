@@ -34,7 +34,7 @@ const run = promisify(execFile);
 const utf8 = new TextEncoder(), text = new TextDecoder();
 const now = () => Number(process.hrtime.bigint() / 1000n);
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-const ISSUER = 2;
+const ISSUER = 3;
 const QUIET_MS = 150, QUIET_LIMIT_MS = 20000;
 
 /** Where a served run serves the Place: the kit's `hirsel`, the package, its WebSocket and the generated bindings. */
@@ -67,7 +67,7 @@ interface Generated {
 }
 type Codecs = Record<string, Codec>;
 
-const callerOf = (name: string): Caller => ({issuer: ISSUER, subject: utf8.encode(name)});
+export const callerOf = (name: string): Caller => ({issuer: ISSUER, subject: utf8.encode(name)});
 const nameOf = (caller: Caller) => text.decode(caller.subject);
 type Decided = {tag: 'Ok'; value: unknown} | {tag: 'Error'; value: {tag: string}};
 

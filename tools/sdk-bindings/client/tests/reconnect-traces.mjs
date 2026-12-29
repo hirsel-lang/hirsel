@@ -20,7 +20,7 @@ const unrecoveredWant = {identity: bytes(2), args_fp: 1n, result_fp: 2n, recover
 const wants = [recoveredWant, grantedWant, unrecoveredWant];
 const kinds = ['transact', 'granted', 'transact'];
 const identity = {digest: bytes(0x25, 0x63), target: 'trace', n_place: 1048576n};
-const caller = {issuer: 2, subject: bytes(1, 2)};
+const caller = {issuer: 3, subject: bytes(1, 2)};
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function drain() { for (let i = 0; i < 20; ++i) await tick(); }

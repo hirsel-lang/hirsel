@@ -1,0 +1,562 @@
+/// One publication the ingress holds. It keeps an `ending` one until nothing can deliver under it.
+type HeldSite {
+    number: u64,
+    class: PlacesId,
+    publication: u64,
+    ending: bool,
+}
+
+/// Includes publications waiting for activation or adoption, even before the ingress holds them.
+type WatchedClass {
+    issuer: String,
+    births: Map[String, ()],
+}
+
+/// What the ingress of this session was told. A new session starts empty.
+type HostSites {
+    held: Map[String, List[HeldSite]],
+    numbers: Map[u64, String],
+    ending: u64,
+    groups: Map[String, ()],
+    watched: Map[String, PlacesId],
+    classes: Map[(String, u64, String), WatchedClass],
+    /// A new session or an interrupted pass needs every publication.
+    all: bool,
+    /// Births to look at again although no other publication changed.
+    recheck: Map[String, ()],
+    /// Names a request waits for while they start.
+    asked: Map[String, ()],
+}
+
+type SiteStanding: plain = Served | NotYet | Replaced | Withdrawn
+
+fn no_sites() -> HostSites {
+    HostSites(
+        held: map.new(),
+        numbers: map.new(),
+        ending: 0,
+        groups: map.new(),
+        watched: map.new(),
+        classes: map.new(),
+        all: true,
+        recheck: map.new(),
+        asked: map.new(),
+    )
+}
+
+fn site_held(h: Host, birth: String, class: PlacesId, publication: u64) -> bool noalloc {
+    let Some(sites) = map.get(h.sites.held, birth) else {
+        return false
+    }
+    for site in sites {
+        if site.publication == publication && same_places(site.class, class) {
+            return true
+        }
+    }
+    false
+}
+
+fn site_open(h: Host, birth: String) -> bool noalloc {
+    let Some(sites) = map.get(h.sites.held, birth) else {
+        return false
+    }
+    for site in sites {
+        if !site.ending {
+            return true
+        }
+    }
+    false
+}
+
+/// How many publications the ingress has room for. A development ingress has the default size.
+fn published_limit(h: Host) -> u64 noalloc {
+    if h.dev_host {
+        order.min(h.policy.published_places, DEFAULT_PUBLISHED_PLACES)
+    } else {
+        h.policy.published_places
+    }
+}
+
+/// Every publication the ingress has or will get room for: the open ones and those that still end.
+fn sites_used(h: Host) -> Result[u64, Refused] waits {
+    if !sites_pending(h.sites) {
+        return Ok(map.len(h.sites.watched) + h.sites.ending)
+    }
+    let mut used = h.sites.ending
+    let reader = st(store.reader(h.db))?
+    let mut rows = st(store.find(
+        reader,
+        store.snapshot(h.db),
+        h.t.unsettled_services,
+        Unbounded,
+        Unbounded,
+    ))?
+    while let Some(_) = st(store.next(reader, mut rows))? {
+        used += 1u64
+    }
+    Ok(used)
+}
+
+/// Whether an open publication is served now. `NotYet` waits for the first activation or for an
+/// adoption. `Replaced` and `Withdrawn` never serve again, but the holder of a `Replaced` one is
+/// expected to expose the new release of its Place.
+fn site_standing(
+    tx: store.Tx,
+    t: Tables,
+    class: PlacesId,
+    service: BirthService,
+) -> Result[SiteStanding, Refused] {
+    let Some(row) = st(store.fetch(tx, t.place_configs, class))? else {
+        return Ok(Withdrawn)
+    }
+    let Some(hub) = hub_row(tx, t, class, row)? else {
+        return Ok(Withdrawn)
+    }
+    let Some(group) = st(store.fetch(tx, t.groups, service.birth))? else {
+        return Ok(Withdrawn)
+    }
+    for incarnation in [hub.incarnation, group.incarnation] {
+        if let Some(adoption) = st(store.fetch(tx, t.restored_groups, incarnation))? {
+            if !adoption.accepted {
+                return Ok(NotYet)
+            }
+        }
+    }
+    let Some(owner) = group_config(group) else {
+        return Ok(Withdrawn)
+    }
+    if option.is_some(hub.retiring)
+        || option.is_some(group.retiring)
+        || !same_places(owner, class)
+        || service.issuer != group_of(hub_of(class, row), hub.incarnation)
+        || service.incarnation != group.incarnation
+        || option.is_some(service_refusal(row, service)) {
+        return Ok(Withdrawn)
+    }
+    Ok(
+        if service.activation != group.activation {
+            Replaced
+        } else if service.activation == 0u64 {
+            NotYet
+        } else {
+            Served
+        },
+    )
+}
+
+fn open_services(h: Host) -> Result[List[(PlacesId, BirthService)], Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let mut found: List[(PlacesId, BirthService)] = list.new()
+    if h.sites.all {
+        let mut rows = st(store.find(reader, snap, h.t.unsettled_services, Unbounded, Unbounded))?
+        while let Some(((class, _), service)) = st(store.next(reader, mut rows))? {
+            list.push(mut found, (clone(class), clone(service)))
+        }
+        return Ok(take found)
+    }
+    for (birth, _) in h.sites.recheck {
+        let class = if let Some(prior) = map.get(h.sites.watched, birth) {
+            clone(prior)
+        } else {
+            let Some(group) = group_row(h, birth)? else {
+                continue
+            }
+            let Some(id) = group_config(group) else {
+                continue
+            }
+            take id
+        }
+        if let Some(take service) = birth_service(h, class, birth)? {
+            if service.state == Open {
+                list.push(mut found, (take class, take service))
+            }
+        }
+    }
+    Ok(take found)
+}
+
+/// Ends each of these publications in the Catalog, unless something else already ended it.
+fn withdraw_services(
+    mut h: Host,
+    gone: List[(PlacesId, BirthService)],
+) -> Result[(), Refused] waits {
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), store.copy_env(gone)),
+        fn(mut tx: store.Tx, e: (Tables, List[(PlacesId, BirthService)])) -> Result[(), Refused] {
+            for (class, service) in e.1 {
+                withdraw_service(mut tx, e.0, class, service)?
+            }
+            Ok(())
+        },
+    )
+    // The running pass already includes every birth in gone.
+    decided_without_sites(mut h, take made)
+}
+
+fn withdraw_service(
+    mut tx: store.Tx,
+    t: Tables,
+    class: PlacesId,
+    service: BirthService,
+) -> Result[(), Refused] {
+    let key = service_key(class, service.birth)
+    if let Some(mut row) = st(store.fetch(tx, t.place_services, key))? {
+        if row.publication == service.publication && row.state == Open {
+            row.state = Ended(None)
+            st(store.put(mut tx, t.place_services, key, row))?
+        }
+    }
+    Ok(())
+}
+
+/// Ends every open publication of a class that closes.
+fn withdraw_class(mut tx: store.Tx, t: Tables, class: PlacesId) -> Result[(), Refused] {
+    let mut open: List[BirthService] = list.new()
+    {
+        let mut rows = store.range_prefix(tx, t.place_services, class, places_id_key())
+            ?=> |e| Store(take e)
+        while let Some((_, service)) = st(store.next_in(tx, mut rows))? {
+            if service.state == Open {
+                list.push(mut open, clone(service))
+            }
+        }
+    }
+    for service in open {
+        withdraw_service(mut tx, t, class, service)?
+    }
+    Ok(())
+}
+
+fn sites_pending(sites: HostSites) -> bool noalloc {
+    sites.all || !map.is_empty(sites.recheck) || !map.is_empty(sites.groups)
+}
+
+/// Tells the ingress what changed since it was last told. A withdrawal is durable before it.
+fn sync_sites(mut h: Host, mut out: List[launcher.Request]) waits {
+    if is_local(h) || !h.binds_sent || h.failed {
+        return
+    }
+    if !sites_pending(h.sites) {
+        return
+    }
+    if let Error(_) = sites_synced(mut h, mut out) {
+        h.sites.all = true
+    }
+}
+
+fn sites_synced(mut h: Host, mut out: List[launcher.Request]) -> Result[(), Refused] waits {
+    let groups = replace(mut h.sites.groups, map.new())
+    if !h.sites.all && !map.is_empty(groups) {
+        // A handover can change both which member carries the class and what it approves.
+        for (key, group) in h.sites.classes {
+            if map.contains(groups, key.0) || map.contains(groups, group.issuer) {
+                for (birth, _) in group.births {
+                    map.insert(mut h.sites.recheck, clone(birth), ())
+                }
+            }
+        }
+        for (name, _) in groups {
+            for (id, _) in live_classes(h, name)? {
+                recheck_class(mut h, id)
+            }
+        }
+    }
+    let open = open_services(h)?
+    let mut births: Map[String, ()] = replace(mut h.sites.recheck, map.new())
+    if h.sites.all {
+        for (birth, _) in h.sites.held {
+            map.insert(mut births, clone(birth), ())
+        }
+    }
+    let standings = place_look(
+        h,
+        scoped fn(tx: store.Tx, t: Tables) -> Result[List[SiteStanding], PlaceStop] {
+            let mut found: List[SiteStanding] = list.with_capacity(list.len(open))
+            for (class, service) in open {
+                list.push(mut found, rst(site_standing(tx, t, class, service))?)
+            }
+            Ok(take found)
+        },
+    )
+        ?=> |_| Busy(0u64)
+    let mut served: Map[String, u64] = map.new()
+    let mut gone: List[(PlacesId, BirthService)] = list.new()
+    for i in 0 .. list.len(open) {
+        match standings[i] {
+            Served => {
+                map.insert(mut served, clone(open[i].1.birth), i)
+                map.insert(mut births, clone(open[i].1.birth), ())
+            },
+            NotYet => (),
+            Replaced | Withdrawn => list.push(mut gone, clone(open[i])),
+        }
+    }
+    if !list.is_empty(gone) {
+        withdraw_services(mut h, gone)?
+    }
+    synced(mut h)?
+    if h.sites.all {
+        h.sites.watched = map.new()
+        h.sites.classes = map.new()
+    } else {
+        for (birth, _) in births {
+            unwatch_site(mut h.sites, birth)
+        }
+    }
+    for i in 0 .. list.len(open) {
+        match standings[i] {
+            Served | NotYet => watch_site(mut h.sites, open[i].0, open[i].1),
+            Replaced | Withdrawn => (),
+        }
+    }
+    h.sites.all = false
+    for (birth, _) in births {
+        match map.get(served, birth) {
+            Some(i) => settle_sites(mut h, birth, Some(clone(open[i])), mut out),
+            None => settle_sites(mut h, birth, None, mut out),
+        }
+    }
+    Ok(())
+}
+
+/// The end of an old publication goes out before the new one, which takes its place.
+fn settle_sites(
+    mut h: Host,
+    birth: String,
+    wanted: Option[(PlacesId, BirthService)],
+    mut out: List[launcher.Request],
+) {
+    let mut sites = match map.remove(mut h.sites.held, birth) {
+        Some(take held) => take held,
+        None => list.new(),
+    }
+    let mut kept = false
+    for i in 0 .. list.len(sites) {
+        if sites[i].ending {
+            continue
+        }
+        if let Some((class, service)) = view wanted {
+            if sites[i].publication == service.publication && same_places(sites[i].class, class) {
+                kept = true
+                continue
+            }
+        }
+        sites[i].ending = true
+        h.sites.ending += 1
+        list.push(mut out, OrderSite(EndSite(sites[i].number)))
+    }
+    if let Some((class, service)) = view wanted {
+        if !kept && map.len(h.sites.numbers) >= published_limit(h) {
+            // The setting is lower than it was. The next end makes room.
+            recheck_site(mut h, birth)
+        } else if !kept {
+            if let Some(number) = int.checked_add(h.next_site, 1u64) {
+                h.next_site = number
+                map.insert(mut h.sites.numbers, number, clone(birth))
+                list.push(
+                    mut sites,
+                    HeldSite(
+                        number,
+                        class: clone(class),
+                        publication: service.publication,
+                        ending: false,
+                    ),
+                )
+                list.push(
+                    mut out,
+                    OrderSite(PublishSite(
+                        number,
+                        launcher.SitePublication(
+                            activation: service.activation,
+                            protocols: service.protocols,
+                            birth: clone(birth),
+                            suffix: clone(service.suffix),
+                        ),
+                    )),
+                )
+            }
+        }
+    }
+    if !list.is_empty(sites) {
+        map.insert(mut h.sites.held, clone(birth), take sites)
+    }
+}
+
+fn site_ended(mut h: Host, number: u64) {
+    let Some(take birth) = map.remove(mut h.sites.numbers, number) else {
+        return
+    }
+    let Some(take sites) = map.remove(mut h.sites.held, birth) else {
+        return
+    }
+    let mut left: List[HeldSite] = list.new()
+    for site in sites {
+        if site.number != number {
+            list.push(mut left, clone(site))
+        } else if site.ending {
+            h.sites.ending -= 1
+        }
+    }
+    if !list.is_empty(left) {
+        map.insert(mut h.sites.held, take birth, take left)
+    }
+}
+
+/// A new ingress session knows no publication and no waiting request.
+fn forget_sites(mut h: Host) {
+    h.sites = no_sites()
+}
+
+fn watch_site(mut sites: HostSites, class: PlacesId, service: BirthService) {
+    let key = (clone(class.root), class.generation, clone(class.param))
+    let mut group = match map.remove(mut sites.classes, key) {
+        Some(take found) => take found,
+        None => WatchedClass(issuer: clone(service.issuer.name), births: map.new()),
+    }
+    map.insert(mut group.births, clone(service.birth), ())
+    map.insert(mut sites.classes, take key, take group)
+    map.insert(mut sites.watched, clone(service.birth), clone(class))
+}
+
+fn unwatch_site(mut sites: HostSites, birth: String) {
+    let Some(class) = map.remove(mut sites.watched, birth) else {
+        return
+    }
+    let key = (clone(class.root), class.generation, clone(class.param))
+    let mut group = option.unwrap(map.remove(mut sites.classes, key))
+    let _ = map.remove(mut group.births, birth)
+    if !map.is_empty(group.births) {
+        map.insert(mut sites.classes, take key, take group)
+    }
+}
+
+fn recheck_class(mut h: Host, class: PlacesId) {
+    let key = (clone(class.root), class.generation, clone(class.param))
+    if let Some(group) = map.get(h.sites.classes, key) {
+        for (birth, _) in group.births {
+            map.insert(mut h.sites.recheck, clone(birth), ())
+        }
+    }
+}
+
+fn recheck_group(mut h: Host, name: String) {
+    if let Some(_) = named_birth(name) {
+        recheck_site(mut h, name)
+    } else if !map.is_empty(h.sites.classes) {
+        map.insert(mut h.sites.groups, clone(name), ())
+    }
+}
+
+fn recheck_site(mut h: Host, birth: String) {
+    map.insert(mut h.sites.recheck, string.from(birth), ())
+}
+
+/// A request reached the site of a birth that does not serve.
+fn site_sought(
+    mut h: Host,
+    birth: String,
+    g: GroupRow,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> launcher.Finding waits {
+    let Some(class) = group_config(g) else {
+        return Unregistered
+    }
+    recheck_site(mut h, birth)
+    sync_sites(mut h, mut out)
+    if h.sites.all {
+        return Unwakeable
+    }
+    let service = birth_service(h, class, birth)
+    // The ingress learns of a publication with the first activation, which this request may start.
+    let awaits_genesis = match view service {
+        Ok(
+            Some(held),
+        ) => held.state == Open
+            && held.activation == 0u64
+            && held.incarnation == g.incarnation
+            && g.activation == 0u64,
+        Ok(None) | Error(_) => false,
+    }
+    if !awaits_genesis && !site_open(h, birth) {
+        return match site_replaced(h, class, birth) {
+            Ok(false) => Unregistered,
+            Ok(true) if place_coming(h, birth) => Waking,
+            Ok(true) | Error(_) => Unwakeable,
+        }
+    }
+    match service {
+        Ok(Some(service)) if service.wake => wake_for_arrival(mut h, birth, g, now, mut out),
+        Ok(Some(_)) => if place_coming(h, birth) {
+            Waking
+        } else {
+            Unwakeable
+        },
+        Ok(None) => Unregistered,
+        Error(_) => Unwakeable,
+    }
+}
+
+/// Whether only an upgrade of the Place ended its publication. A request then waits for the next one.
+fn site_replaced(h: Host, class: PlacesId, birth: String) -> Result[bool, Refused] waits {
+    let Some(service) = birth_service(h, class, birth)? else {
+        return Ok(false)
+    }
+    if service.state != Ended(None) {
+        return Ok(false)
+    }
+    let standing = place_look(
+        h,
+        scoped fn(tx: store.Tx, t: Tables) -> Result[SiteStanding, PlaceStop] {
+            rst(site_standing(tx, t, class, service))
+        },
+    )
+        ?=> |_| Busy(0u64)
+    Ok(
+        match standing {
+            Replaced => true,
+            Served | NotYet | Withdrawn => false,
+        },
+    )
+}
+
+/// Whether a start of this Place is under way or asked for.
+fn place_coming(h: Host, name: String) -> bool waits {
+    let v = vol_read(h, name)
+    option.is_some(v.run)
+        || option.is_some(v.class_install)
+        || option.is_some(v.control)
+        || option.is_some(queued_at(h, name))
+        || place_asking(h, name)
+}
+
+/// Answers the requests whose Place stopped starting. They get 503 now, not at their timeout.
+fn settle_sought(mut h: Host, mut out: List[launcher.Request]) waits {
+    if map.is_empty(h.sites.asked) {
+        return
+    }
+    let mut settled: List[(String, bool)] = list.new()
+    for (name, _) in h.sites.asked {
+        if let Some(Run(phase: Ready(_), ..)) = vol_read(h, name).run {
+            list.push(mut settled, (clone(name), true))
+        } else if !place_coming(h, name) {
+            list.push(mut settled, (clone(name), false))
+        }
+    }
+    for (name, serves) in settled {
+        let _ = map.remove(mut h.sites.asked, name)
+        if !serves {
+            list.push(mut out, PlaceFound(clone(name), Unwakeable, 0))
+        }
+    }
+}
+
+/// The launcher has no room for the start yet. It keeps its place, but the request does not wait.
+fn start_waits(mut h: Host, name: String, mut out: List[launcher.Request]) {
+    if option.is_some(map.remove(mut h.sites.asked, name)) {
+        list.push(mut out, PlaceFound(string.from(name), Unwakeable, 0))
+    }
+}

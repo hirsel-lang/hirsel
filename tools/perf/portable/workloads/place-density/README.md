@@ -37,7 +37,7 @@ then all keys stop, wake and receive a further write. This makes 6N writes per
 level, 510 or 9,660 total. Up to four clients start together in each closed-loop
 batch. Each connection stays open until the next connection to that key takes
 over or all clients disconnect. The active census therefore includes one open
-managed session per Place. The idle census follows the last disconnect.
+Wire session per Place. The idle census follows the last disconnect.
 The first latency starts at batch dispatch. Send latency starts at the transaction
 send after admission. The deadline is ten seconds. An open failure, missing or
 incorrect answer, incomplete census or more than 1% late disqualifies the row.

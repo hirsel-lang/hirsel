@@ -55,8 +55,6 @@ export interface BoundSettings extends RoomPacing {
 }
 export declare function resolveSettings(settings?: ClientSettings): BoundSettings;
 export interface Options {
-    /** Require managed Wire admission before using private data or submitting calls. */
-    managed?: boolean;
     /** Store transact intents by default. Per-call durable takes precedence. */
     durable?: boolean;
     /** Keep settled failures for acknowledgement. Defaults to none. */

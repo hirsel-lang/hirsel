@@ -126,7 +126,6 @@ export interface PinRequest {
     readonly needs: readonly string[];
 }
 export interface Authority {
-    readonly admission?: import('./state.js').Admission;
     readonly caller: Caller | null;
     readonly generation: bigint;
 }

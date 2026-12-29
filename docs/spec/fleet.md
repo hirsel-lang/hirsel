@@ -533,7 +533,7 @@ move.
 - **The order.** `PrepareOrder` names the Place, the target node and its incarnation, the
   digest of the release's admission record and an attempt. Attempts of a Place only grow.
   The order carries nothing else of the release: the host reads the record from the Fleet
-  bucket and checks it against that digest. For an App that created Places it also names the
+  bucket and checks it against that digest. For an App with a Places record it also names the
   digest of the newest Places record the controller keeps, the births of the App that the
   host holds already or has a Permit for, and whether the host serves another member of the App
   already. The Fleet key signs the order ("The signed order
@@ -636,10 +636,11 @@ move.
   host of another Hirsel version. A template it has built before stays as it is while births
   that remain on the host may run it. It refuses another recipe, and a template that reads
   rights above the ceiling, by the name of the class. A first placement can create a new
-  namespace.
-- **Places that follow later.** The App's created Places may reach its host after an update that
-  drops their class is approved there. The host keeps the dropped class, closed, until it holds
-  no Place of it and the controller lists none, so a late Place is taken in like the others.
+  namespace. The host takes the App's name from the admission record, so it knows the members
+  that the App's policy names.
+- **Places that follow later.** A Place may reach the App's host after the host approves an
+  update that drops its class. The host keeps that class closed until it holds no Place of
+  the class and the controller lists none. This lets the host take in a late arrival.
   A class that the update keeps cannot change its Room or origin in that time either: the
   deploy is refused with that reason until its Places have arrived or the controller lists
   none.
@@ -987,12 +988,12 @@ can request local founder placement, which also verifies its Catalog attestation
   when the process starts and after a gap of more than two seconds in its own work. The
   controller's own host is lost when its Catalog has not answered for that long. The Places of
   a lost host move without an operator, along the path of a drain: the same choice of
-  destination, the same Prepare and the same Permit, each App together with its created Places.
+  destination, the same Prepare and the same Permit, each App together with its Places.
   This is recovery, so the correlated-disruption breaker does not stop it. The host stays
   `Serving` in the roster and is no destination while it is silent. A holder that is heard again
   before a Permit is written keeps its Places, and the Prepare ends. After a Permit the head
   decides: a holder that continued its claim first keeps the Place, and otherwise it is refused
-  as `NotHolder` when it returns. A created Place whose old holder won that race follows its App
+  as `NotHolder` when it returns. A Place whose old holder won that race follows its App
   in another move, unless the App's host refused it.
 - **Destination choice.** Each host's Place worker reports to the controller the place
   slots it offers and a count of its durable commits in this incarnation. The report is
@@ -1080,16 +1081,15 @@ can request local founder placement, which also verifies its Catalog attestation
     its host and the command that moves the whole App. A new member that does not fit on the App's
     host is refused for that reason, and the App does not move by itself. `fleet place` with
     `move_existing: true` moves all members, and a drain keeps them together.
-  - *Created Places.* An App and its live created Places are one hard unit without any declared
-    edge. The controller finds them by the App's Places namespace. `fleet place` with
-    `move_existing: true` moves the App with all its created Places, and a move of only some of
-    them is refused as `AffinitySplit`. A drain shows the App's reason for each of them. A created
-    Place that its host asks for while the App moves gets no number until the App rests on the host
-    that asks; the host repeats the want. A created Place that a move ended early left on another
-    host is brought back to its App by the next drain or `MoveUnit`: only the members that are
-    away move and need slots. A created Place whose start the controller does not hold is refused
-    as `StartMissing(place)`. A created Place still waiting for its fork is never started empty:
-    a repeated ensure stays open until the fork seats it.
+  - *Places registered at run time.* The installation's [namespace](#place-identity-and-the-registry)
+    puts these Places in the same placement unit as the App's members.
+    `fleet place` with `move_existing: true` moves the entire unit. A partial move
+    gives `AffinitySplit`. A drain reports the App's reason for each Place. While
+    the App moves, a host asking for a Place number retries until the App rests
+    there. After an interrupted move, the next drain or `MoveUnit` brings back
+    the Places left on another host. Only those Places need new slots.
+    A missing start record gives `StartMissing(place)`. A pending fork keeps
+    a repeated ensure open until it has a seat and never starts empty.
   - *Soft preference.* `PreferSameHost` prefers the anchor's host while below
     `fleet.place.score_max_ppm` when capacity allows, degrades gracefully to the next best
     eligible host when capacity, health or drain forces separation, and never blocks failover
@@ -1244,7 +1244,7 @@ can request local founder placement, which also verifies its Catalog attestation
   so the controller's next resend asks again. Every other refusal travels back in the
   host's words. The endpoint repeats its last answer to a resent order without asking the
   host. While the host has not answered an order, a repeat of it is dropped, so repeats never
-  delay the host's other questions, such as an App's request for its created Places. It
+  delay the host's other questions, such as a request to the Place registry. It
   passes each move and its signature to the host as `MoveAsk` the same way. It
   answers a move only when the host refuses it for good (FLT-2 "A refused permit"), and
   writes that refusal to the host's log. The controller settles a move from the Place's head.
@@ -1458,7 +1458,7 @@ can request local founder placement, which also verifies its Catalog attestation
     else the alphabetically first name inside `address_zone` that the App declares and no other
     Place has. The controller writes no other name. Any other name of the App, inside the zone or
     outside it, is a CNAME that the operator makes once and that follows the App's own name. A
-    wildcard for created Places (`*.<suffix>`) is such a name.
+    wildcard for a configuration (`*.<suffix>`) is such a name.
   - *When it moves.* The controller publishes the holder's addresses only after the holder
     reports that it serves the name with a usable certificate (`Proxied` or `Installed`) for the
     App's own name and for each wildcard the App declares. Until then the name stays on the old
@@ -1682,7 +1682,7 @@ post-send stall.
   reads each file in 64 KiB pieces, once to check it and once to send it, so a file's size does
   not decide how much memory the helper needs. The Catalog of an enrolled bucket host then signs one
   **admission record** for the release and the launcher writes it to
-  `PREFIX/code/objects/admission/<sha256>`. The record names the App's group, the approved
+  `PREFIX/code/objects/admission/<sha256>`. The record names the App and its group, the approved
   registration (with its asset manifest and grants), the recipe, the assembly and Describe
   digests, the approved Place templates, and the serial number and digest of the installed
   release's record. It is signed with the Catalog's
@@ -1735,14 +1735,14 @@ post-send stall.
 
   | Principal | Link grants (roots computed by the helper) | Never |
   |---|---|---|
-  | Point reader and live-parent founder plan | `place` link, `B place/<Psrc>/`: any key → `Fetch`, `FetchRange`, `FetchChanged`, `Head`. On the custody pool root, any key → the same four. `code` link, `B code/objects/`: the assembly closure's named keys only → the same four | Listing, any write, delete, `EraseVersion`, other Places, the stream root, scratch, `fleet@1`, `certs@1` |
+  | Point reader and live-source founder plan | `place` link, `B place/<Psrc>/`: any key → `Fetch`, `FetchRange`, `FetchChanged`, `Head`. On the custody pool root, any key → the same four. `code` link, `B code/objects/`: the assembly closure's named keys only → the same four | Listing, any write, delete, `EraseVersion`, other Places, the stream root, scratch, `fleet@1`, `certs@1` |
   | Pinned-cut plan (`CutPlan`, `place == 0`) | `place` link, `B cuts/<fleet_tag>/<own tenant_tag>/<cut_key>/<generation>/`: named staged leaves only → `Fetch`, `FetchRange`, `FetchChanged`, `Head`; custody pool root: any key → the same four. `code` link: named assembly closure → the same four | Any write, delete or list, including `S3ListUploads`; parent Place, other cuts, generations or tenants |
   | Founder found (`place == Pchild`) | `B place/<Pchild>/`: any key → `ListObjects`, `ListUploads`; the planned keys → `Fetch`, `FetchRange`, `FetchChanged`, `Head`, `PutConditional`, `PutIf`, `Upload`, `Part`, `CompleteConditional`, `Abort`. On the custody pool root, only the planned pack keys admit reads and create-only writes | Unconditional `Put` or `Complete`, `Erase`, `EraseVersion`, the parent, code, the stream root, any other Place |
 
   A worker launch carries the bucket coordinates and its fork links in set 3 and never
   `SEAT_CRED`, `SEAT_CRED_MATERIAL`, `BUCKET_READER` or `Net`; a launch carrying both a
   credential and a link is refused. A fork link carries no `SlotSign` ask. The founder
-  writes nothing outside its reserved child and deletes nothing anywhere; an orphan is
+  writes nothing outside its reserved destination and deletes nothing anywhere; an orphan is
   reclaimed only by Fleet removal.
 
 ### Unattended releases
@@ -1761,6 +1761,11 @@ supplies it with the same credential if authorized. `--plan` stops before saving
 receipts survive interruption. A retry sends only
 missing objects and follows the original operation through placement and readiness.
 The low-level publication modes below are also used by development tools.
+
+In a Fleet edge document, each route of an HTTP front selects its protocols
+with `serves`. Omitting `serves` keeps the route private and serves HTTP alone.
+An explicit `"http"`, `"wire"` or `"http+wire"` makes the route public and
+selects HTTP, Wire or both, respectively.
 
 `fleet_ask publish DIGEST MODE` deploys a saved release. The mode says which decisions it may
 approve without a person:
@@ -2221,77 +2226,59 @@ and nothing in either names a process, a host or an application.
 
 | Table | Row |
 | --- | --- |
-| `fleet.place_namespaces[generation]` | configuration (the approved deployment revision), tenant, admitted rooms, open, limit, held, operation limit and count, grant count, withdrawal count, revision |
+| `fleet.place_namespaces[generation]` | configuration (the approved deployment revision), tenant, admitted rooms, open, limit, held, operation limit and count, revision |
 | `fleet.place_tenants[tenant]` | limit and held, over every namespace the tenant funds |
-| `fleet.place_grants[(generation, grant)]` | rights, scope, ended, and the holder Place of a delegated grant |
-| `fleet.place_scopes[(generation, scope)]` | used, source scope, `ScopeOpen(limit)` or `ScopeClosed` |
-| `fleet.place_records[(generation, birth)]` | key, seed digest, room, scope, `Live` or `Retired`, last seated Place number |
+| `fleet.place_records[(generation, birth)]` | key, seed digest, room, `Live` or `Retired`, last seated Place number |
 | `fleet.place_keys[(generation, key)]` | the key's live birth |
-| `fleet.place_receipts[(generation, operation)]` | request digest and the birth or grant it assigned |
+| `fleet.place_receipts[(generation, operation)]` | the birth it assigned |
 | `fleet.place_approvals[request]` | the approval, with the App it belongs to and its holders, and the generation it made |
 
 - **Ensure.** `EnsurePlace(key, room, seed_digest)` runs in one transaction: it checks the
-  caller's grant and its scope, the namespace's room and open state, and the key. An absent
-  key gets a fresh birth and charges one Place to the namespace, the tenant and that scope.
+  caller's rights, the namespace's room and open state, and the key. An absent
+  key gets a fresh birth and charges one Place to the namespace and the tenant.
   A live key with the same room and seed digest answers its
   birth and charges nothing. A different room or seed digest is `PlacesConflict` and
-  writes nothing. Creation starts nothing and needs no host. A fork's child is ensured the
+  writes nothing. Creation starts nothing and needs no host. A fork destination is ensured the
   same way first, so unseated Places and pending forks count against every limit.
-- **Operations.** Each ensure or delegation carries a 16-byte operation ID. Its receipt
+- **Operations.** Each ensure carries a 16-byte operation ID. Its receipt
   commits with its effect, so a retry after a lost reply or a restart gets the first
-  answer. A retry of an ensure whose birth has since retired answers `PlaceGone(birth)`. Only a new
-  operation ID makes a new birth, and that birth inherits no grant, route, seat or
-  receipt. The same ID with another request is `PlacesOperationReused`. Receipts last as
-  long as the namespace and are bounded by its operation limit.
-- **Scopes.** A scope is one budget, and each grant and each live Place names one. No limit
-  and no right follows from who made a grant or a Place. An approval opens scope 1 with the
-  namespace's limit. `DelegatePlaces(holder, rights, None)` makes a grant on the caller's
-  scope, so any number of copies share one budget. `DelegatePlaces(holder, rights, Some(n))`
-  opens a scope with limit `n` and adds `n` to what is used of the caller's scope, in the
-  same transaction. Its number is that of the new grant. A scope without that much room
-  answers `PlacesScopeFull(limit)`. The sum of live births and open reservations in a scope
-  is therefore at most its limit, unless an operator lowers the limit of scope 1 below it.
-- **Ending a grant.** `WithdrawPlaces(grant)` removes no Place. Ending the grant that a scope
-  was made for closes the scope: every grant on it stops, and the part of its limit that
-  nothing uses returns to the source scope at once. When a Place that a closed scope pays
-  for retires, its charge returns to the source too. Ending another grant ends only that one.
-  A scope reserved out of a closed one stays open until its own grant ends. A caller may end
-  its own grant, the other grants on its scope except the one the scope was made for, and
-  every grant on a scope reserved from its own, directly or through others. Any other grant
-  answers `PlacesUnknown`, as a missing one does.
-- **Lifetimes.** The charge belongs to the namespace. A Place outlives
-  the Place, process or grant that created it. Closing a namespace refuses new births and
+  answer, also when another member of the App sends it. A retry of an ensure whose birth has
+  since retired answers `PlaceGone(birth)`. Only a new
+  operation ID makes a new birth, and that birth inherits no route, seat or
+  receipt. The same ID with another key, room or seed digest is `PlacesOperationReused`.
+  Receipts last as long as the namespace and are bounded by its operation limit.
+- **Lifetimes.** The charge belongs to the namespace. A Place keeps its charge
+  when a holder stops or loses its right. Closing a namespace refuses new births and
   leaves live ones as they are.
-- **Fence.** A namespace has one fence: the controller incarnation plus the namespace's
-  withdrawal count. Each controller start commits a higher incarnation before it serves,
-  so every new tenure and every withdrawal raises the fence, and it never falls within a
-  generation. A request names the fence its caller last learned. Any other value answers
-  `PlacesStale(fence)` to the holder of a grant that still stands and has the right, who
+- **Fence.** The fence is the controller incarnation. Each controller start commits a higher
+  incarnation before it serves, so every new tenure raises the fence. A request names the
+  fence its caller last learned. Any other value answers
+  `PlacesStale(fence)` to a holder that has the right, who
   retries with that value and the same operation ID. Any other caller gets `PlacesDenied`.
-- **Requests.** A host sends `PlacesAskFrame(PlacesAsk, signature)` with the caller's grant and
-  fence, and who asks: `AskerPlace(number)`, or `AskerCommand(group name)` for a command of an
-  installed App, which has no number. The catalog key signs
+- **Requests.** A host sends `PlacesAskFrame(PlacesAsk, signature)` with the caller's fence, and
+  who asks: `AskerPlace(number)`, or `AskerCommand(group name)` for a command of an installed
+  App, which has no number. The catalog key signs
   `"hirsel fleet Places request v1\0"` and the encoded ask. The controller drops one whose
   node, incarnation, Fleet key or signature does not match the link, and denies one whose
   caller is not seated on that host, at the incarnation that took the seat or a later one.
   The controller believes a command's name only by its own records. The namespace's App has a
   live member seated on that host, at that incarnation or an earlier one. The approval names the
   command, and only that entry gives it rights. No Place, live or removed, was ever delivered
-  under the name. A command may ensure, retire, list and inspect with grant 1. Its name is part
-  of what an operation ID stands for, so another asker cannot repeat its request.
+  under the name. A command may ensure, retire, list and inspect.
   `PlacesAnswerFrame(ask, result, signature)` is signed
-  with the Fleet key over `"hirsel fleet Places answer v1\0"` and the encoded pair.
-- **Whose approval it is.** An approval belongs to the App's installation. It names its
-  **holders**, each with rights: members by group name, and created Places by the
-  configuration that made them. An App has one namespace, whichever member asks, and its
-  members may come and go. An App that is removed and installed again is another App. Grant 1
-  gives a seated Place the rights its App's approval names for it, and nothing to any other.
-  Such a Place gets `PlacesDenied` for every key, live or not.
+  with the Fleet key over `"hirsel fleet Places answer v2\0"` and the encoded pair.
+- **Installation approval.** The App installation owns one namespace and
+  approval. The approval assigns rights to members and commands by group name, and to the Places
+  that run a configuration by the configuration's name. Each request that reaches the controller
+  is checked against the current approval, so a right that a new approval leaves out ends at once
+  for births, lists and retirements. An unlisted holder receives `PlacesDenied` from it for every
+  key, live or absent. Replacing a member leaves the registration intact.
+  A new installation gets a distinct namespace.
 - **How a Catalog asks.** A host's Catalog checks what a program may do and then asks as that
-  program's own Place, with grant 1. A command it asks for by the name `APP-MEMBER`, also when
+  program's own Place. A command it asks for by the name `APP-MEMBER`, also when
   the run that asked has ended. It takes the name from the operator connection that carries the
   command, so no Place can give one. A request that nobody on the host can send is refused at
-  once as unavailable. It learns the generation, grant and fence from
+  once as unavailable. It learns the generation and fence from
   `HeldPlaces`, which any seated Place may send. The answer is the namespace of the Place's App,
   and `PlacesUnknown` when none was approved. A key is
   `u8 parameter length ‖ parameter ‖ application key`, at most 1,280
@@ -2301,8 +2288,7 @@ and nothing in either names a process, a host or an application.
   host are answered there, by the rights the installed release declares. Such an answer makes
   no birth and charges nothing, so it does not wait for the controller. If the host cannot record a birth it was given, a retry with
   the same operation ID gets the same birth.
-- **Rights.** Ensure needs right 1, list and inspect 2, retire 4, delegate 128 and
-  withdraw 256. A delegated grant holds a subset of the rights of the grant that made it.
+- **Rights.** Ensure needs right 1, list and inspect 2, and retire 4.
 - **Retirement.** `RetirePlace(key, birth)` names the birth, so a retry never ends a later
   one. A holder with the right may send it, and so may the host of the Place that ends, also
   after the end:
@@ -2352,7 +2338,7 @@ release creates Places, `fleet place` names `places-approve` as a next step.
 **configuration** is that release's deployment revision, the one the administrator
 reviewed. The namespace keeps it as a record of what was approved, and a later release
 does not change it. The rooms come from the release's Place classes, and the namespace
-limit is the sum of their child limits. A configuration that several members declare counts
+limit is the sum of their registration limits. A configuration that several members declare counts
 once, at the largest limit. The holders are those the release declares for its
 configurations. The tenant is the
 release's, or `default` when it names none, as for an installed App. Members of two tenants
@@ -2365,12 +2351,15 @@ matches. It refuses a group whose latest release is not installed or creates no 
 request ID is the first 16 bytes of the digest, so repeating an approval answers the same
 namespace.
 
-An App update changes no holder and no limit until the administrator approves its terms. That
-approval replaces the holders and limits of the App's namespace and keeps its Places, charges
-and receipts. An approval saved before approvals named an App is refused as
-`PlacesUnregistered` until the host of the Place it was made for registers that Place again.
-Then it belongs to that Place's App, with that member as its one holder. Approve the App's terms
-again to give the other members their rights.
+An App update leaves the approved holders and limits in force until the
+administrator approves the new terms. That decision replaces the holders
+and limits for the installation. It preserves the namespace, Places, charges
+and receipts. The host checks [its own configuration budget](launch.md#place-classes)
+as well as the controller's checks on scope, namespace and tenant.
+
+When a saved approval names only a Place number, requests from that Place
+answer `PlacesUnregistered` until registration binds the approval to the
+installation and names that member as its holder.
 
 ### A Place asks for its number
 
@@ -2383,9 +2372,9 @@ link. The controller's own node hands its wants over the local catalog exchange
 (`PlaceNeedAsk`), as many as `fleet.place.batch` per turn.
 
 For a fork the enrolled Catalog sends `ReserveForkWant` on its authenticated link.
-Its v1 signed body binds the Fleet, node and incarnation, the child's birth and namespace generation,
+Its v1 signed body binds the Fleet, node and incarnation, the destination's birth and namespace generation,
 identity scope, stream, candidate and derived request and Place number, attempt, generation,
-pinned plan digest, expected child StoreId and release binding. Fleet checks the child's
+pinned plan digest, expected destination StoreId and release binding. Fleet checks the destination's
 live registry record, both host caps and the node's placement capacity. Before replying with a signed `Reserved`,
 Fleet persists the exclusive hold and charges one host request and one reserved node slot.
 The hold issues no stream grant or genesis Order. A matching retry can recover it at
@@ -2402,7 +2391,7 @@ removes the slot from node load and transfers the host request charge to retaine
 
 To finish a reservation, the Catalog signs `FinishFork` over the reservation, encoded
 pinned plan, exact predecessor and receipt digest. Fleet checks the plan against the
-reserved digest and verifies the unclaimed child through its own client at the reserved
+reserved digest and verifies the unclaimed destination through its own client at the reserved
 Place number. It compares the verified predecessor before committing the signed
 `RestoredForkOrder` and stream inventory together. Replaying the same finish retrieves
 this private order even after first open has claimed the head. A conflicting finish
@@ -2410,9 +2399,9 @@ cannot replace it. The restored order grants no public route or ordinary genesis
 
 The founder writes only over a `Found` [fork link](#the-seats-journal-slot) at the held
 number, and only the keys the Catalog charged as cleanup debt before the link was
-served. The Catalog serves no link for a child that is not the Fleet-signed `Reserved`
-hold or for a key not charged. An aborted child is reclaimed by the removal below. A
-pending multipart upload under an aborted child is reclaimed only by the bucket's
+served. The Catalog serves no link for a destination that is not the Fleet-signed `Reserved`
+hold or for a key not charged. An aborted destination is reclaimed by the removal below. A
+pending multipart upload under an aborted destination is reclaimed only by the bucket's
 incomplete-upload lifecycle rule, the same residual as STORE-SPEC §12.11.12; a resumed
 founder lists and aborts its own uploads over its link.
 
@@ -2420,9 +2409,9 @@ The Catalog signs `AbortFork` over the original reservation and its current auth
 returns Fleet's reservation signature. Fleet signs
 `Aborted` over the reservation and the durable removal generation. An issued hold
 follows the terminal-head path even when founding never wrote a head. A bound head must
-match the child's StoreId and release binding. A committed restored order pins the child
+match the destination's StoreId and release binding. A committed restored order pins the destination
 StoreId before a public Place row exists. If its head later returns 404, Fleet keeps the
-live charge and waits for that child's head before designating an eraser.
+live charge and waits for that destination's head before designating an eraser.
 The pin transfers the live charge to
 retained and deletes the hold. The reservation signature authenticates a later abort
 retry against the removal record. Even when the retention end equals the
@@ -2991,7 +2980,7 @@ The removal consumes P permanently.
   helper's custody when the Place's tenant is that custody's. The
   first committed grant pins the Place to its offer, on the Place row, once. A later
   request is granted only when the pin is empty or equals its offer, and every grant
-  carries and signs the pin, never the offer. A fork child's pin is its held
+  carries and signs the pin, never the offer. A fork destination's pin is its held
   reservation's pool. A removal row keeps the pin.
 - **The catalog floor.** The owning catalog durably rejects stale assignments
   for P, including on restart or group re-creation. A signed floor update lets
@@ -3341,8 +3330,8 @@ Fleet time is one monotonic clock for the whole Fleet, dating `HORIZON` records 
 Every Fleet Bucket Place has an immutable **scope** fixed on its Place row at Placement and carried unchanged across moves: `Group(group, incarnation)` for a root group's own Place, or the [identity](#place-identity-and-the-registry) `(namespace_generation, birth)` for a registered Place. Each registered Place has its own scope and history, so a restore reads one Place and a retired birth's history cannot be continued by another. A Directory group never has a horizon and refuses `pitr_days`; a standalone Directory Store, opened by an operator or tool outside the Fleet, is likewise outside the horizon protocol.
 
 A fork resolves a live source through its creating Catalog. The Catalog signs the Fleet key, link node and incarnation, source birth and namespace generation, allocation attempt, identity scope, expected StoreId, restore attempt and job generation. The controller derives the Place number from the original allocation and checks its requesting node, live registry record, current registration, removal state, immutable scope and observed StoreId in one snapshot. A matching live source returns the settled holder node, the incarnation that node runs as now and the observed head epoch. An open move, an unsettled holder or a registration that the restarted host has not renewed yet makes the lookup retryable. Every authenticated reply binds the full query in a separate Fleet signing domain. This reply locates the holder for the settle barrier. The worker reads it only over a `Read` fork link (FLT-10 "Fork links"). A fork naming a cut first asks Fleet to open its scoped pin. A live pin supplies the
-staged generation even after the parent retires. If the pin has lapsed or is absent,
-an eligible live parent supplies the ordinary fork point. With no eligible parent,
+staged generation even after the source retires. If the pin has lapsed or is absent,
+an eligible live source supplies the ordinary fork point. With no eligible source,
 a lapsed pin returns `CutExpired` (0x15) and an absent pin returns `SourceMissing`
 (0x0d). A different Room partition or template cannot open the pin.
 
@@ -3353,7 +3342,7 @@ transaction that installs the hold. A lapse at reservation returns `ForkCutLapse
 and withdraws the candidate number. A hold keeps the index through renewal and seating.
 Retained removal releases it. GC collects the index after its last pin or hold.
 
-Once Found publishes and its write link drains, Fleet inspects the child's published
+Once Found publishes and its write link drains, Fleet inspects the destination's published
 head, retained base rows and own objects. It runs the Store graph and Cold-edge checks
 and Runner reads the release and Describe from the same snapshot. Aggregate byte,
 request, work and elapsed-time limits admit this inspection. Fleet persists the result
@@ -3495,12 +3484,12 @@ Three points reach below Fleet, and each slice that depends on one names it.
 7. **Fork links.** The `s3` named grant (laws L1, L2); the Store
    service's `journal_fork_links` with its pool and budget (L3: the fork-role terms equal
    the FLT-6 (6) table; L4: a `Found` link refuses a live slot's prefix, the stream root
-   and the parent); the launcher offer and decision, the Catalog's `ServeFork` and the
+   and the source). The launcher offer and decision, the Catalog's `ServeFork` and the
    helper's `fork_transfer` (L5: a reader off the signed holder or generation is `Denied`;
    L6: a found off the signed hold or with an uncharged key is `Denied`; L7: `Pool` is
    redispatched exactly once and `Overlap` is terminal; L8: a fork worker's set 3 holds
    coordinates and its links only; L9: under tape both dispatches answer the digest with no
-   offer); and the workers on `s3.relayed` (L10: the link server refuses a parent write,
+   offer); and the workers on `s3.relayed` (L10: the link server refuses a write to the source,
    an unplanned key, an unconditional `Put` and a code object outside the closure, and the
    worker ends `Denied` with zero writes). End-to-end: `fleet-bucket-place-fork`,
    `local-bucket-place-fork` and `local-bucket-place-fork-recorded`. Depends on slices 3,
@@ -3510,7 +3499,7 @@ Three points reach below Fleet, and each slice that depends on one names it.
 
 | Law | Schedule | Required observations |
 | --- | --- | --- |
-| `fleet_removes_registered_bucket_place` | On a Serving host, seat two registered Places at P1 and P2. At the object service park a copy of P2's genesis head PUT before it evaluates `If-None-Match: *`. Let another copy found P2. Retire P2's birth through a Places grant and, in a separate run, through `fleet remove --wait --json`. Keep serving P1 and the granting Place during removal. Release the parked request after Finish. | An independent paged LIST of P2 after the sweep contains exactly `head`. GET validates the tombstone for P2's Store and removal claim. The parked PUT gets 412, a serving open returns `PlaceRemoved`, and the head bytes and tag stay identical. Fleet reports `Removed`. P2's Front returns 404, and after a restart the original ensure operation answers `PlaceGone`. The charge is returned once, before the sweep. Successful routed requests to P1 and the granting Place during and after removal establish continued service. P1 retains its objects and acknowledged data across P2's sweep. |
+| `fleet_removes_registered_bucket_place` | On a Serving host, seat two registered Places at P1 and P2. At the object service park a copy of P2's genesis head PUT before it evaluates `If-None-Match: *`. Let another copy found P2. Retire P2's birth through a Places grant and, in a separate run, through `fleet remove --wait --json`. Keep serving P1 and the Place holding the grant during removal. Release the parked request after Finish. | An independent paged LIST of P2 after the sweep contains exactly `head`. GET validates the tombstone for P2's Store and removal claim. The parked PUT gets 412, a serving open returns `PlaceRemoved`, and the head bytes and tag stay identical. Fleet reports `Removed`. P2's Front returns 404, and after a restart the original ensure operation answers `PlaceGone`. The charge is returned once, before the sweep. Successful routed requests to P1 and the Place holding the grant during and after removal establish continued service. P1 retains its objects and acknowledged data across P2's sweep. |
 | `fleet_removal_of_evicted_owner_names_an_eraser` | Seat P2 as above and evict its owner. Give another connected Serving catalog the Bucket enrollment, attestation key and installed eraser, with no local group. Retire P2's birth. Delay the first eraser during Finish and redeliver the job to a new incarnation. In a separate run give the recovery catalog an unrelated same-name group. | The retirement answers `EraseOwed` before any eraser runs. Before any external credential confirmation, the signed order names the eligible eraser, its incarnation, P2 and the exact claim. Both helpers can retry deletes. The provider records one winning tombstone. An earlier incarnation's reply leaves the new job pending. Only the matching launcher completion, verified receipt and independent terminal GET settle it, and `EraseDone` then carries that eraser's receipt. A complete LIST after the sweep names exactly that tombstone. The unrelated group's rows and Store survive. |
 
 For the first law, run it twice: with no policy, and with P2 under a
@@ -3523,4 +3512,4 @@ retained is still readable, and no `FinishErase` is designated; at that time the
 removal finishes as above.
 Compare the sibling's object keys and tags across the sweep before issuing a
 new sibling write. Read back an acknowledged sibling value through its route
-and exercise the granting Place through its serving endpoint.
+and exercise the Place holding the grant through its serving endpoint.

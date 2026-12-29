@@ -38,7 +38,7 @@ export declare class Client extends Session implements EventTransport {
     readonly feeds: LocalFeeds;
     static open(options: Options): Promise<Client>;
     private restore;
-    /** Resolves after storage opens. A managed client waits for admission before adopting queues. */
+    /** Resolves after storage opens. */
     whenOpen(): Promise<void>;
     protected effects(scope: Phase, actions: readonly SessionAction[]): Promise<void>;
     protected incompatible(code: number, epoch?: number): Promise<void>;
@@ -70,7 +70,6 @@ export declare class Client extends Session implements EventTransport {
     callHttp(want: Want, request: HttpRequest): Promise<Outcome<HttpReply>> & {
         readonly intent?: bigint;
     };
-    private managedSize;
     private queueCall;
     private watchCall;
     protected drop(call: Waiter, why: {

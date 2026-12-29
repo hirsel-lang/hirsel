@@ -315,7 +315,7 @@ static void offer_link(int fd) {
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     link_peer = fcntl(pair[1], F_DUPFD, 40);
     assert(link_peer >= 0);
-    unsigned char offer[28] = {20, [8]=129, [9]=1, [18]=2};
+    unsigned char offer[28] = {20, [8]=129, [9]=1, [18]=2, [27]=2};
     offer_rights(fd, offer, sizeof offer, pair, sizeof(int));
     close(pair[0]);
     close(pair[1]);

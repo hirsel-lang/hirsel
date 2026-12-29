@@ -87,22 +87,6 @@ report that cgroup memory and CPU limits are not enforced. Swap limits, packed
 worker memory accounting and OOM reports are unavailable. Shutdown uses
 process groups, so descendants that leave their group can survive.
 
-<a id="host-guest-max-ms"></a>
-
-## `host.guest_max_ms`
-
-Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 300000 milliseconds.
-
-Bounds the lifetime of a new guest grant for a browser or a hosted reader.
-
-<a id="host-browser-handoff-ms"></a>
-
-## `host.browser_handoff_ms`
-
-Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 30000 milliseconds.
-
-A browser sign-in code expires after this interval or when its grant expires, whichever comes first. Redeeming a code consumes it.
-
 <a id="host-operator-rollback-revisions"></a>
 
 ## `host.operator.rollback_revisions`
@@ -112,14 +96,6 @@ A value of 1 keeps the current revision alone for new rollback requests. A pendi
 rollback retains its original window until the head settles, even across a restart.
 Running releases remain collection roots independently of this setting.
 
-
-<a id="host-front-drain-ms"></a>
-
-## `host.front_drain_ms`
-
-Accepts a u64 in milliseconds from 1 through 18446744073709. Defaults to 30000 milliseconds.
-
-A change to a Place class allows an existing Front connection this long to finish if it no longer fits the new ceiling. A grant end or an earlier expiry still closes it first.
 
 <a id="host-operator-require-approval"></a>
 
@@ -247,7 +223,7 @@ Schedules a collection after reconciliation. Roots and live reservations govern 
 
 Accepts a `u64` in seconds from 1 through 18446744073. Defaults to 86400 seconds.
 
-Protects recently published code objects during collection. Reachable or reserved objects remain protected at any age.
+Protects recently published code objects and recently installed library packages during collection. Reachable or reserved objects remain protected at any age.
 
 <a id="host-places-running"></a>
 
@@ -256,6 +232,18 @@ Protects recently published code objects during collection. Reachable or reserve
 Accepts a `u64` from 1 through 10000. Defaults to 64.
 
 Bounds how many Places the host runs at once. A sleeping Place is not counted, so a host can hold more Places than it runs. A room reserved for a Place that moves in is counted. At the bound the host refuses to start another Place with `the host runs at most N Places at once (host.places.running=N)`; the Places that run stay up, and a Place that is due to wake waits until one of them sleeps. Refuses a reopen below the number of Places the Catalog has running.
+
+<a id="host-places-published"></a>
+
+## `host.places.published`
+
+Accepts a `u64` from 1 through 65536. Defaults to 4096.
+
+Bounds [Place publications](spec/launch.md#front-route) across the host.
+An open publication counts even while the Place sleeps. An ending one
+counts until the ingress has released it. At capacity a new `places.expose`
+answers `HostFull`. An identical retry of a live publication still succeeds.
+The dev ingress has room for the default number.
 
 <a id="host-places-delegation-depth"></a>
 
@@ -670,13 +658,18 @@ The UDP address of the local Fleet controller. Defaults to `127.0.0.1:7443`.
 
 ## `host.operator_listen`
 
-Accepts an `IP:PORT` at launcher startup and has no default. With an operator socket, the launcher binds operator and pairing QUIC profiles on UDP at this address.
+Accepts an `IP:PORT` at launcher startup and has no default. With an operator socket, the launcher binds QUIC profiles for operator requests and workstation enrollment on UDP at this address.
 
 <a id="host-edge-tls"></a>
 
 ## `host.edge.tls`
 
-Says who ends TLS for connections to the plain HTTP port. `host`, the default, means this host does, so the plain port never opens a created Place by its birth label and answers an empty `403`. `proxy` is the operator's statement that a TLS proxy stands in front of the port. The port then takes direct Wire openings, browser asset requests and handoffs for `<birth>.<suffix>` as if they had arrived over TLS. The host infers nothing from a request header such as `X-Forwarded-Proto`. `proxy` needs `--ports HTTP` alone and refuses the start with an HTTPS port. In `host_v1.Host` it is `edge: Some(host_v1.EdgeSettings(kek: [], tls: Some(Proxy)))`.
+Selects who terminates TLS. With `host`, the default, the ingress checks
+that a serving certificate covers the requested birth name when confirming
+a [published origin](spec/http.md#public-front-route-policy). With `proxy`,
+a TLS proxy terminates HTTPS before the plain listener. The public origin
+remains `https://<birth>.<suffix>`. Preserve Host and Origin for both HTTP
+and Wire. The host infers nothing from a request header such as `X-Forwarded-Proto`. `proxy` needs `--ports HTTP` alone and refuses the start with an HTTPS port. In `host_v1.Host` it is `edge: Some(host_v1.EdgeSettings(kek: [], tls: Some(Proxy)))`.
 
 With `proxy`, credentials cross the network unencrypted if anything but the proxy can reach the port. Bind or firewall it so that only the proxy can.
 

@@ -750,8 +750,7 @@ export const pendingFor = (/**
  * @param {bigint} installation
  * @returns {Pending}
  */
-(record, call, installation, managed = false) => ({
-    ...(managed && { managed: true }),
+(record, call, installation) => ({
     p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
     untouched: record.minter === installation, remintsLeft: 1, ...(call.http && { http: call.http }),
 }));

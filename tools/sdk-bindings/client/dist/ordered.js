@@ -59,7 +59,7 @@ const makeClaim = (/**
  * @returns {Claim}
  */
 (queue, record, phase, reported) => ({
-    queue, record, phase, auth: undefined, handle: undefined, cursor: undefined, reported, unconfirmed: undefined,
+    queue, record, phase, auth: undefined, handle: undefined, cursor: undefined, reported,
     issueStamp: 0, issueAllocated: undefined, replyStamp: 0, replyThrough: undefined, dispatched: undefined, onceInFlight: undefined,
 }));
 export class OrderedDispatch {
@@ -299,7 +299,7 @@ export class OrderedDispatch {
         if (!history || !caller)
             return;
         const prepared = await this.host.transact(async (state) => {
-            if ((!this.host.managed && !sameCaller(state.caller, caller)) || !queue.lease)
+            if (!sameCaller(state.caller, caller) || !queue.lease)
                 return;
             const name = queue.stream;
             /**
@@ -327,7 +327,7 @@ export class OrderedDispatch {
              * @type {QueueHeader}
              */
             (record.ordered));
-            if (header.epoch === maxU64 || (!header.genesis && !this.host.canResume()))
+            if (header.epoch === maxU64)
                 return;
             if (!sameStore(header.history, history) || header.branch !== this.branch || record.retired) {
                 const claim = makeClaim(queue, { ...record, ordered: header }, 'retired');
@@ -338,7 +338,7 @@ export class OrderedDispatch {
             const pending = [];
             for (const item of queue.items) {
                 const stored = state.queue[item.key];
-                if (!stored || stored.managedScope !== item.record.managedScope || !sameCaller(stored.caller, caller) || stored.queue !== queue.token)
+                if (!stored || !sameCaller(stored.caller, caller) || stored.queue !== queue.token)
                     return;
                 if (stored.delivery) {
                     const owed = stored.delivery;
@@ -430,25 +430,16 @@ export class OrderedDispatch {
         return { tag: once ? 'OnceStart' : 'NumberedStart', values: [arg.length, { handle, epoch, key, position, slot, deadline_ms: deadline, arg, trace: { tag: 'None' } }] };
     }
     /**
-     * @param {Item} item
-     * @param {SendWindow} window
-     * @returns {number}
-     */
-    argumentLimit(item, window) {
-        const slot = item.call.binding?.slot;
-        return this.host.managed && slot !== undefined ? Math.min(window.argumentMax, this.host.argumentLimit(slot)) : window.argumentMax;
-    }
-    /**
-     * @param {Pick<Stored, 'intent' | 'managedScope' | 'caller'> | undefined} row
+     * @param {Pick<Stored, 'intent' | 'caller'> | undefined} row
      * @param {Stored} record
      * @param {Caller | null} caller
      * @returns {boolean}
      */
     validIssueRow(row, record, caller) {
-        return row !== undefined && row.intent === record.intent && row.managedScope === record.managedScope && (row.caller === caller || sameCaller(row.caller, caller));
+        return row !== undefined && row.intent === record.intent && (row.caller === caller || sameCaller(row.caller, caller));
     }
     /**
-     * @param {Pick<Stored, 'intent' | 'managedScope' | 'caller' | 'delivery'> | undefined} row
+     * @param {Pick<Stored, 'intent' | 'caller' | 'delivery'> | undefined} row
      * @param {Stored} record
      * @param {Caller | null} caller
      * @returns {boolean}
@@ -458,7 +449,7 @@ export class OrderedDispatch {
     }
     /**
      * @param {Claim} claim
-     * @param {Pick<Stored, 'intent' | 'managedScope' | 'caller' | 'delivery'> | undefined} row
+     * @param {Pick<Stored, 'intent' | 'caller' | 'delivery'> | undefined} row
      * @param {Stored} record
      * @param {Caller | null} caller
      * @returns {boolean}
@@ -505,8 +496,6 @@ export class OrderedDispatch {
                     out.push(item);
                 break;
             }
-            if (claim.unconfirmed !== undefined && (item.record.position ?? maxU64) >= claim.unconfirmed)
-                break;
             if (item.inFlight !== undefined)
                 continue;
             if (this.unsaved(item)) {
@@ -540,7 +529,7 @@ export class OrderedDispatch {
         this.eligible(claim, candidates, callsMax - want.calls);
         for (let i = 0; i < candidates.length; i++) {
             const item = candidates[i], size = this.cost(item, window);
-            if (item.record.args.length > this.argumentLimit(item, window) || size > window.itemMax)
+            if (item.record.args.length > window.argumentMax || size > window.itemMax)
                 break;
             want.calls++;
             want.byte_count += BigInt(size);
@@ -581,7 +570,7 @@ export class OrderedDispatch {
                 if (!item?.durable || item.record.retained || item.record.delivery || want.calls >= callsMax)
                     continue;
                 const size = this.cost(item, window);
-                if (item.record.args.length > this.argumentLimit(item, window) || size > window.itemMax)
+                if (item.record.args.length > window.argumentMax || size > window.itemMax)
                     continue;
                 want.calls++;
                 want.byte_count += BigInt(size);
@@ -672,16 +661,6 @@ export class OrderedDispatch {
      */
     pump(window) {
         const owned = this.host.queues.owned();
-        if (this.host.managed)
-            for (const claim of this.claimList) {
-                const first = claim.queue.items.first;
-                if (claim.phase === 'owned' && claim.unconfirmed !== undefined && !first?.record.delivery && first?.record.position === claim.unconfirmed) {
-                    claim.phase = 'retired';
-                    claim.auth = undefined;
-                    claim.unconfirmed = undefined;
-                    return this.retire(claim);
-                }
-            }
         if (owned.length > 1 && !this.opening.size && !this.claiming && this.host.queues.allBusy)
             return;
         if (owned.length === 1 && this.opening.size === 0 && !this.claiming) {
@@ -701,7 +680,7 @@ export class OrderedDispatch {
                         return;
                     target = first;
                 }
-                else if (claim.dispatched !== undefined && claim.unconfirmed === undefined) {
+                else if (claim.dispatched !== undefined) {
                     const next = queue.items.next(claim.dispatched);
                     if (next === undefined)
                         return;
@@ -712,7 +691,7 @@ export class OrderedDispatch {
                     const once = target.once, slot = target.call.binding?.slot, price = this.cost(target, window);
                     if ((once ? !target.record.sent : claim.dispatched !== target) &&
                         !(target.record.position === undefined && slot !== undefined && this.host.gone(slot)) &&
-                        !this.unsaved(target) && target.record.args.length <= this.argumentLimit(target, window) && price <= window.itemMax) {
+                        !this.unsaved(target) && target.record.args.length <= window.argumentMax && price <= window.itemMax) {
                         const h = claim.record.ordered;
                         if (!once && target.record.position === undefined && Number((h.allocated ?? -1n) - (h.settled ?? -1n)) >= Math.min(64, this.limits.positions))
                             return;
@@ -886,13 +865,11 @@ export class OrderedDispatch {
                         return this.pumpRefuse(queues === this.scratchQueues ? queues.slice() : queues, window, qi, claims.slice(0, count), items.slice(0, count), prices.slice(0, count), size, item, why.code);
                     }
                     const price = this.cost(item, window), length = item.record.args.length;
-                    const maximum = this.argumentLimit(item, window);
+                    const maximum = window.argumentMax;
                     if (length > maximum || price > window.itemMax) {
                         // A smaller grant cannot retire an allocated position. Keep its exact bytes for recovery.
-                        if (item.record.position === undefined || this.host.managed) {
-                            item.call.reject(length > maximum ? new WindowRefused(length, maximum, 'argument limit') : new WindowRefused(price, window.itemMax));
-                        }
                         if (item.record.position === undefined) {
+                            item.call.reject(length > maximum ? new WindowRefused(length, maximum, 'argument limit') : new WindowRefused(price, window.itemMax));
                             return this.pumpRefuse(queues === this.scratchQueues ? queues.slice() : queues, window, qi, claims.slice(0, count), items.slice(0, count), prices.slice(0, count), size, item, 'WindowRefused');
                         }
                         break;
@@ -1332,7 +1309,7 @@ export class OrderedDispatch {
          * @type {string}
          */
         (claim.queue.stream))), caller = this.host.caller();
-        return this.checkAuthority(current, claim, localRetirement, this.host.managed || sameCaller(state.caller, caller), current !== undefined && sameCaller(current.caller, caller));
+        return this.checkAuthority(current, claim, localRetirement, sameCaller(state.caller, caller), current !== undefined && sameCaller(current.caller, caller));
     }
     /**
      * @param {Incoming} frame
@@ -1409,9 +1386,6 @@ export class OrderedDispatch {
                 await this.host.fail();
                 return;
             }
-            // Repeating a position past the durable prefix could execute a new operation.
-            if (this.host.managed && numberOf(q) < (h.allocated ?? -1n))
-                claim.unconfirmed = numberOf(q) + 1n;
             if (q.tag === 'None')
                 this.host.undecided(claim.queue.token);
             const head = claim.queue.items.first;

@@ -1,0 +1,639 @@
+const PLACE_BYTES: u64 = 1048576u64
+
+const VERSION: String = "v1"
+
+const BIND_BYTES: u64 = 65536u64
+
+const CLAIM_BYTES: u64 = 32768u64
+
+pub type ReadCounter: codec + send {
+    counter: u32,
+}
+
+pub type AddCounter: codec + send {
+    counter: u32,
+    delta: u64,
+    revoke: Option[u64],
+}
+
+pub type AddError: codec + send = InvalidDelta | StoreFailed
+
+pub type Tables: shareable + send {
+    counts: store.Table[u32, u64],
+    revoked: store.Table[u64, u8],
+}
+
+pub type BindGrant: send {
+    tables: Tables,
+    clock: Clock,
+}
+
+/// `page` is the folder of `web` that holds the page.
+pub type ServeInputs: send {
+    web: Dir,
+    page: String,
+    clock: Clock,
+    errors: Stderr,
+}
+
+type ParsedToken: send {
+    issuer: u8,
+    subject: Bytes,
+    expires_at_ms: Option[u64],
+    session_key: u64,
+}
+
+pub fn schema(mut declaration: store.Declare) -> Result[Tables, store.Error] {
+    let counts = store.declare_table_with(
+        mut declaration,
+        "counts",
+        std.codec.key_u32(),
+        std.codec.of_u64(),
+    )?
+    let revoked = store.declare_table_with(
+        mut declaration,
+        "revoked",
+        std.codec.key_u64(),
+        std.codec.of_u8(),
+    )?
+    Ok(Tables(
+        counts: store.finish(mut declaration, take counts)?,
+        revoked: store.finish(mut declaration, take revoked)?,
+    ))
+}
+
+fn counts_table(tables: Tables) -> store.Table[u32, u64] {
+    clone(tables.counts)
+}
+
+fn value(
+    tx: store.Tx,
+    tables: Tables,
+    take input: ReadCounter,
+) -> Result[runner.Answer[u64], Capacity] {
+    let current = match store.fetch(tx, tables.counts, input.counter) {
+        Ok(Some(v)) => v,
+        Ok(None) => 0u64,
+        Error(_) => 0u64,
+    }
+    let runner.Answer(
+        value: _,
+        covers: take selected,
+    ) = runner.table_answer("counts", tables.counts, Unbounded, Unbounded)?
+    Ok(runner.Answer(value: current, covers: take selected))
+}
+
+fn add(
+    mut tx: store.Tx,
+    tables: Tables,
+    _caller: runner.Caller,
+    take input: AddCounter,
+) -> Result[u64, AddError] {
+    let current = match store.fetch(tx, tables.counts, input.counter) {
+        Ok(Some(v)) => v,
+        Ok(None) => 0u64,
+        Error(_) => return Error(StoreFailed),
+    }
+    let next = current + input.delta
+    store.put(mut tx, tables.counts, input.counter, next) ?=> |_| StoreFailed
+    if let Some(key) = input.revoke {
+        store.put(mut tx, tables.revoked, key, 1u8) ?=> |_| StoreFailed
+    }
+    Ok(next)
+}
+
+fn chat_room(
+    _tx: store.Tx,
+    _tables: Tables,
+    _caller: runner.Caller,
+    take _topic: String,
+) -> Result[runner.Answer[runner.Grant], Capacity] {
+    Ok(runner.Answer(value: Join, covers: runner.covers()))
+}
+
+fn maint_def(
+    mut _tx: store.Tx,
+    _tables: Tables,
+    _caller: runner.Caller,
+    take _input: AddCounter,
+) -> Result[u64, AddError] {
+    Ok(0u64)
+}
+
+fn maint_run(
+    mut tx: store.Tx,
+    tables: Tables,
+    _caller: runner.Caller,
+    take input: AddCounter,
+    _env: (),
+) -> Result[u64, AddError] {
+    store.put(mut tx, tables.counts, input.counter, 0u64) ?=> |_| StoreFailed
+    Ok(0u64)
+}
+
+fn parse_u64_ascii(raw: Bytes) -> Option[u64] {
+    if list.len(raw) == 0u64 {
+        return None
+    }
+    let mut acc = 0u64
+    for b in raw {
+        if b < b'0' || b > b'9' {
+            return None
+        }
+        let digit: u64 = int.widen(b - b'0')
+        let shifted = int.checked_mul(acc, 10u64)?
+        acc = int.checked_add(shifted, digit)?
+    }
+    Some(acc)
+}
+
+fn strip_bearer(raw: Bytes) -> Bytes {
+    if list.starts_with(raw, b"Bearer ") {
+        std.http.copy_bytes(list.slice(raw, 7u64, list.len(raw)))
+    } else if list.starts_with(raw, b"bearer ") {
+        std.http.copy_bytes(list.slice(raw, 7u64, list.len(raw)))
+    } else {
+        std.http.copy_bytes(raw)
+    }
+}
+
+fn parse_token(raw: Bytes) -> Option[ParsedToken] {
+    let token = strip_bearer(raw)
+    let text = result.ok(string.from_utf8(take token))?
+    let (prefix, rest1) = string.split_once(text, ":")?
+    if prefix != "tok" {
+        return None
+    }
+    let (issuer_s, rest2) = string.split_once(rest1, ":")?
+    let (subject_s, rest3) = string.split_once(rest2, ":")?
+    let (exp_s, key_s) = string.split_once(rest3, ":")?
+    let issuer_u64 = parse_u64_ascii(string.as_bytes(issuer_s))?
+    if issuer_u64 > 255u64 {
+        return None
+    }
+    let exp_u64 = parse_u64_ascii(string.as_bytes(exp_s))?
+    let key_u64 = parse_u64_ascii(string.as_bytes(key_s))?
+    let expires_at_ms = if exp_u64 == 0u64 {
+        None
+    } else {
+        Some(exp_u64)
+    }
+    Some(ParsedToken(
+        issuer: int.truncate(issuer_u64),
+        subject: std.http.copy_bytes(string.as_bytes(subject_s)),
+        expires_at_ms,
+        session_key: key_u64,
+    ))
+}
+
+fn encode_u64_le(v: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(8u64)
+    std.codec.put_u64(mut out, v)
+    take out
+}
+
+fn decode_u64_le(raw: Bytes) -> Option[u64] {
+    if list.len(raw) != 8u64 {
+        return None
+    }
+    let mut at = 0u64
+    result.ok(std.codec.take_u64(raw, mut at))
+}
+
+fn mint_grant(seed: Clock, tables: Tables, _input: ()) -> Result[BindGrant, Capacity] {
+    Ok(BindGrant(tables: clone(tables), clock: seed))
+}
+
+fn bind_wire(
+    g: BindGrant,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    offered: Bytes,
+) -> Result[runner.BindAnswer[runner.WatchedCaller], runner.BindRefusal] waits {
+    if list.len(offered) == 0u64 {
+        return Ok(Anonymous)
+    }
+    let Some(take parsed) = parse_token(offered) else {
+        return Error(Rejected)
+    }
+    let ParsedToken(issuer, subject: take subject, expires_at_ms, session_key) = take parsed
+    if session_key != 0u64 {
+        match store.get(reader, snap, g.tables.revoked, session_key) {
+            Ok(None) => (),
+            Ok(Some(_)) => return Error(Rejected),
+            Error(_) => return Error(Unavailable),
+        }
+    }
+    Ok(Named(runner.WatchedCaller(
+        binding: runner.BoundCaller(
+            origin: None,
+            caller: store.Caller(issuer, subject: take subject),
+            expires_at_ms,
+        ),
+        key: encode_u64_le(session_key),
+    )))
+}
+
+fn watch_live(
+    g: BindGrant,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    key: Bytes,
+) -> std.stream_watch.Verdict waits {
+    let Some(session_key) = decode_u64_le(key) else {
+        return Revoked
+    }
+    if session_key == 0u64 {
+        return Live
+    }
+    match store.get(reader, snap, g.tables.revoked, session_key) {
+        Ok(None) => Live,
+        Ok(Some(_)) => Revoked,
+        Error(_) => Unanswered,
+    }
+}
+
+fn claim_add(g: BindGrant, req: runner.ClaimRequest) -> Result[runner.Claimed, ()] waits {
+    let mut auth: Option[Bytes] = None
+    let mut idem: Option[Bytes] = None
+    for (name, val) in req.headers {
+        if name == "authorization" {
+            auth = Some(std.http.copy_bytes(val))
+        } else if name == "idempotency-key" {
+            idem = Some(std.http.copy_bytes(val))
+        }
+    }
+    let Some(take raw_auth) = take auth else {
+        return Error(())
+    }
+    let Some(take key) = take idem else {
+        return Error(())
+    }
+    if list.len(key) == 0u64 {
+        return Error(())
+    }
+    let Some(take parsed) = parse_token(raw_auth) else {
+        return Error(())
+    }
+    let ParsedToken(issuer, subject: take subject, expires_at_ms, ..) = take parsed
+    if let Some(end_ms) = expires_at_ms {
+        if host.wall_ms(g.clock) >= end_ms {
+            return Error(())
+        }
+    }
+    Ok(runner.Claimed(caller: store.Caller(issuer, subject: take subject), key: take key))
+}
+
+fn read_asset(dir: Dir, relative: String) -> Option[Bytes] waits {
+    let Ok(take file0) = host.open(dir, relative, Read) else {
+        return None
+    }
+    let mut file = take file0
+    let mut body: Bytes = list.with_capacity(4096u64)
+    let _ = host.read(mut file, mut body)
+    let _ = host.close(take file)
+    Some(take body)
+}
+
+fn respond_site(
+    req: std.http.Request,
+    dir: Dir,
+    path: String,
+    _report: Stderr,
+) -> Result[std.http.Response, std.http.HandlerError] waits {
+    let raw_path = std.http.path(req)
+    if raw_path == b"/version" {
+        let mut reply = std.http.response(
+            200u16,
+            std.http.copy_bytes(string.as_bytes(VERSION)),
+            false,
+        )?
+        std.http.header(mut reply, b"Content-Type", b"text/plain; charset=utf-8")?
+        return Ok(take reply)
+    }
+    if raw_path == b"/private/check" {
+        let mut reply = std.http.response(200u16, std.http.copy_bytes(b"private-ok"), false)?
+        std.http.header(mut reply, b"Content-Type", b"text/plain; charset=utf-8")?
+        return Ok(take reply)
+    }
+    if raw_path != b"/" && raw_path != b"/index.html" {
+        return std.http.response(404u16, b"", false)
+    }
+    let mut full = string.from(path)
+    if let Error(_) = std.path.join(mut full, "index.html") {
+        return std.http.response(404u16, b"", false)
+    }
+    let Some(take body) = read_asset(dir, full) else {
+        return std.http.response(404u16, b"", false)
+    }
+    let mut reply = std.http.response(200u16, take body, false)?
+    std.http.header(mut reply, b"Content-Type", b"text/html; charset=utf-8")?
+    Ok(take reply)
+}
+
+fn entry_key_at(
+    reg: runner.Registry[BindGrant, Tables],
+    index: u64,
+) -> Result[Bytes, runner.RegisterError] {
+    let mut raw: Bytes = list.new()
+    runner.describe(reg, mut raw) ?=> |_| Bounds
+    let codec: std.codec.Codec[List[runner.Described]] = std.codec.of_list()
+    let entries = std.codec.decode(codec, raw) ?=> |_| Bounds
+    let d = view entries[index]
+    Ok(runner.entry_key(
+        view d.identity,
+        std.codec.fingerprint_of(d.args),
+        std.codec.fingerprint_of(d.result),
+        d.recovery,
+    ))
+}
+
+fn value_entry_key() -> Result[Bytes, runner.RegisterError] {
+    let mut tmp: runner.Registry[BindGrant, Tables] = runner.registry()
+    runner.query(
+        mut tmp,
+        code.describe(value),
+        runner.table_slot("counts", code.describe(counts_table))?,
+        65536u64,
+        runner.DEFAULT_STEPS,
+    )?
+    entry_key_at(tmp, 0u64)
+}
+
+fn add_entry_key() -> Result[Bytes, runner.RegisterError] {
+    let mut tmp: runner.Registry[BindGrant, Tables] = runner.registry()
+    runner.transact_recovered(mut tmp, code.describe(add), 65536u64, runner.DEFAULT_STEPS)?
+    entry_key_at(tmp, 0u64)
+}
+
+fn permission_check(
+    context: runner.PermissionContext,
+    offer: runner.PermissionOffer,
+    _args: Bytes,
+) -> bool {
+    let caller = runner.permission_caller(context)
+    caller.issuer == 2u8
+        && offer.member == "counter"
+        && offer.interface == "counter"
+        && offer.key == "read_value"
+}
+
+fn app_permissions() -> List[runner.PermissionOffer] {
+    [
+        runner.permission_offer(
+            "read_value",
+            "counter",
+            "counter",
+            clone(code.identity(code.describe(value))),
+            runner.Query,
+            None,
+            16998183010067566304u64,
+            12415954984853877904u64,
+            1024u64,
+            8192u64,
+        ),
+    ]
+}
+
+pub fn register(
+    mut entries: runner.Registry[BindGrant, Tables],
+) -> Result[(), runner.RegisterError] {
+    runner.on_permission(mut entries, permission_check)?
+    runner.http_fallback(mut entries, respond_site)
+    runner.query(
+        mut entries,
+        code.describe(value),
+        runner.table_slot("counts", code.describe(counts_table))?,
+        65536u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.transact_recovered(mut entries, code.describe(add), 65536u64, runner.DEFAULT_STEPS)?
+    runner.room(
+        mut entries,
+        code.describe(chat_room),
+        runner.slots(),
+        std.codec.of_string(),
+        std.codec.of_string(),
+        runner.RoomBounds(peers: 16u32, spokes: 4u32, state: 256u32, message: 1024u32),
+        65536u64,
+        1024u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.register_trigger_transact(
+        mut entries,
+        code.describe(maint_def),
+        (),
+        maint_run,
+        65536u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.bind(
+        mut entries,
+        runner.HttpBinding(
+            op: "value",
+            method: Get,
+            path: "/api/value",
+            entry: value_entry_key()?,
+            fields: [runner.FieldSource(field: "counter", source: Query)],
+            mode: Read,
+            ok_status: 200u16,
+            error_status: 400u16,
+            body_max: 0u64,
+            arg_max: 1024u64,
+            deadline_ms: 5000u64,
+            steps: runner.DEFAULT_STEPS,
+        ),
+    )?
+    runner.bind_keyed(
+        mut entries,
+        runner.HttpBinding(
+            op: "add",
+            method: Post,
+            path: "/api/add",
+            entry: add_entry_key()?,
+            fields: [
+                runner.FieldSource(field: "counter", source: Body),
+                runner.FieldSource(field: "delta", source: Body),
+                runner.FieldSource(field: "revoke", source: Body),
+            ],
+            mode: Keyed,
+            ok_status: 200u16,
+            error_status: 422u16,
+            body_max: 4096u64,
+            arg_max: 4096u64,
+            deadline_ms: 5000u64,
+            steps: runner.DEFAULT_STEPS,
+        ),
+        runner.KeyedRule(
+            claim: runner.Claim(
+                f: code.describe(claim_add),
+                headers: ["authorization", "idempotency-key"],
+                claim_bytes: CLAIM_BYTES,
+                claim_steps: runner.DEFAULT_STEPS,
+            ),
+            retention_ms: 600000u64,
+            keys_max: 1024u64,
+            principal_keys_max: 256u64,
+        ),
+    )
+}
+
+pub fn startup() -> FrozenBytes {
+    let mut closed = runner.empty_startup(PLACE_BYTES, 16u64, Some(8388608u64))
+    closed
+        .needs = [
+        runner.ProviderNeed(
+            slot: 1u32,
+            kind: "Dir",
+            purpose: "http_fallback",
+            operations: ["read"],
+        ),
+        runner.ProviderNeed(
+            slot: 2u32,
+            kind: "Clock",
+            purpose: "bind_and_claim",
+            operations: ["wall_ms"],
+        ),
+        runner.ProviderNeed(
+            slot: 6u32,
+            kind: "Stderr",
+            purpose: "http_errors",
+            operations: ["write"],
+        ),
+    ]
+    let mint_fact = runner.MintFact(
+        identity: clone(code.identity(code.describe(mint_grant))),
+        mint_bytes: 65536u64,
+        mint_steps: runner.DEFAULT_STEPS,
+        slots: [2u32],
+    )
+    closed
+        .wire = Some(runner.WirePlan(
+        mode: WatchedWire(
+            clone(code.identity(code.describe(bind_wire))),
+            clone(code.identity(code.describe(watch_live))),
+            BIND_BYTES,
+            runner.DEFAULT_STEPS,
+            clone(mint_fact),
+        ),
+        group: runner.GroupFact(entries: list.new(), slots: list.new()),
+    ))
+    closed.claim = Some(take mint_fact)
+    let mut http = runner.fallback_http_fact(list.new(), [1u32, 6u32])
+    http.limits.reads_max = 16u64
+    closed.http = Some(take http)
+    runner.freeze_startup(Fixed(take closed))
+}
+
+pub fn provide(
+    _plan: runner.Closed,
+    take inputs: ServeInputs,
+) -> Result[runner.StartupLive[BindGrant, Tables, Clock, ()], Exit] {
+    let ServeInputs(web: web, page: page, clock: clock, errors: errors) = take inputs
+    let mut http: runner.PlaceHttp[
+        BindGrant,
+        Tables,
+        (),
+    ] = runner.fallback_http(web, page, None, errors)
+    http.settings.http.reads_max = 16u64
+    Ok(runner.StartupLive(
+        wire: Some(LiveBound(
+            runner.watched_wire(
+                code.describe(bind_wire),
+                code.describe(watch_live),
+                BIND_BYTES,
+                runner.DEFAULT_STEPS,
+            ),
+            runner.LiveMint(seed: clock, mint: code.describe(mint_grant)),
+        )),
+        http: Some(take http),
+        triggers: None,
+        members: None,
+        claim: Some(runner.LiveMint(seed: clock, mint: code.describe(mint_grant))),
+        call: None,
+    ))
+}
+
+pub fn setup(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+    errors: Stderr,
+) -> Result[runner.HostedBase[BindGrant, Tables], Exit] {
+    let policy = result
+        .unwrap(std.http_origin.origin_policy(
+        [
+            "https://counter.example",
+            "https://counter2.example",
+            "https://alias.example",
+            "https://http-only.example",
+        ],
+        false,
+    ))
+    let mut session = runner.wire_defaults(65536u64, take policy)
+    session.n_pool = 33554432u64
+    session.n_relay = 1048576u64
+    Ok(runner.HostedBase(
+        directory: dir,
+        sizes: store.default_settings(),
+        selection: runner.launch_selection(args)?,
+        place: code.describe(register),
+        schema: code.describe(schema),
+        session: take session,
+        proxies: list.new(),
+        tasks,
+        clock,
+        random,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 2000u64),
+        idle: None,
+        errors: Some(errors),
+    ))
+}
+
+pub fn main(
+    dir: Dir,
+    web: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+    errors: Stderr,
+    _input: Stdin,
+) -> Result[(), Exit] waits {
+    match runner.launch_factory(
+        clock,
+        code.describe(register),
+        code.describe(schema),
+        code.describe(startup),
+        code.describe(serve),
+    )? {
+        None => Ok(()),
+        Some(_) => {
+            let _ = web
+            runner.store_hosted(setup(dir, clock, random, tasks, args, errors)?, args)
+        },
+    }
+}
+
+fn serve(
+    dir: Dir,
+    web: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+    errors: Stderr,
+    _input: Stdin,
+    entry: places.ServingEntry,
+) -> Result[(), Exit] waits {
+    runner.serve_checked(
+        entry,
+        args,
+        setup(dir, clock, random, tasks, args, errors)?,
+        code.describe(provide),
+        ServeInputs(web: web, page: "dist", clock: clock, errors: errors),
+        None,
+    )
+}

@@ -30,11 +30,13 @@ const client = {
 const sub = bindHttp(client,{url,fetch(...args){attempts++;return denied(...args)}}).watch()
 assert.deepEqual(await sub.done,{tag:'Forbidden'})
 assert.equal(attempts,1)
+const caller = {issuer:3,subject:Uint8Array.of(3)}
 for (const match of [true,false]) {
     const attempt = await sendHttp({url, fetch: async (_url,{headers}) => {
+        assert.equal(headers.get('Hirsel-Expected-Caller'), 'AwED')
         const key = match ? headers.get('Idempotency-Key') : '"other"'
         return new Response('', {status:403,headers:{'Hirsel-Refused':'not_allowed;key='+key}})
-    }}, undefined, request, {t:1n,n:2n}, 3n, {issuer:2,subject:Uint8Array.of(3)}, new AbortController().signal)
+    }}, undefined, request, {t:1n,n:2n}, 3n, caller, new AbortController().signal)
     assert.deepEqual(httpVerdict(attempt,attempt.refusal),match ? {tag:'Refused',refusal:{tag:'NotAllowed'}} : {tag:'Forbidden'})
     assert.deepEqual(httpVerdict({...attempt,committed:true,applicationError:true},attempt.refusal),{tag:'Committed'})
 }
@@ -53,7 +55,7 @@ const bound = (mode, path, more) => makeHttpBinding({op:'op',mode,path,method:'P
     args:[[0],[]],result:[[0],[]],query:false,projections:[],okStatus:200,errorStatus:422,...more})
 const transports = {
     direct: path => bound('read',path).call(undefined,confined,bookmark),
-    durable: path => sendHttp(confined,new TextEncoder().encode(token),{path},{t:1n,n:2n},0n,{issuer:2,subject:Uint8Array.of(3)},signal),
+    durable: path => sendHttp(confined,new TextEncoder().encode(token),{path},{t:1n,n:2n},0n,caller,signal),
     subscription: path => bound('subscribe',path).call(subscriber,confined,bookmark).done
 }
 for (const [name, call] of Object.entries(transports)) {

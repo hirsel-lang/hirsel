@@ -38,6 +38,7 @@ extern void hirsel_core_cancel(Word, Word);
 static int channel[2];
 static unsigned char birth[42] = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 static unsigned char base[] = "ws://127.0.0.1:8000/p";
+static Word base_len = sizeof base - 1;
 static const unsigned char token[16] = {
     '0', '1', '2', '3', '4', '5', '6', '7',
     '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
@@ -103,14 +104,14 @@ static void request(Word id, int policy) {
     unsigned char data[256];
     Word n;
     assert(recv(channel[1], &n, 8, MSG_WAITALL) == 8);
-    assert(n == 63 + sizeof base - 1 + 25 + 11 + 8);
+    assert(n == 63 + base_len + 25 + 11 + 8);
     assert(recv(channel[1], data, n, MSG_WAITALL) == (ssize_t)n);
     assert(data[0] == 12 && word(data + 1) == id);
     uint32_t ms;
     memcpy(&ms, data + 9, 4);
     assert(ms && ms <= 10000 && !memcmp(data + 13, birth, 41));
-    assert(word(data + 54) == sizeof base - 1 && !memcmp(data + 62, base, sizeof base - 1));
-    unsigned char *tail = data + 62 + sizeof base - 1;
+    assert(word(data + 54) == base_len && !memcmp(data + 62, base, base_len));
+    unsigned char *tail = data + 62 + base_len;
     assert(word(tail) == 1 && word(tail + 8) == 2 && word(tail + 16) == 3);
     assert(!memcmp(tail + 24, "a\0b", 3) && !word(tail + 27) && !word(tail + 35));
     assert(tail[43] == 0 && tail[44] == policy);
@@ -355,6 +356,13 @@ static uint8_t exercise(Word ctx, Word cfg, Word ignored) {
         assert(io(ctx, scoped, (Word)open_args, 4) == code && !out.len);
         request(id, 1);
     }
+    open_args[2] = (Word)&(Bytes){0};
+    base_len = 0;
+    reply(++id, 5, 0, -1);
+    assert(io(ctx, scoped, (Word)open_args, 4) == 5 && !out.len);
+    request(id, 1);
+    base_len = sizeof base - 1;
+    open_args[2] = (Word)&url;
     birth[41] = 0;
     reply(++id, 0, 0, -1);
     assert(io(ctx, scoped, (Word)open_args, 4) == 1 && !out.len);

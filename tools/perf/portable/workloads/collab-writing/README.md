@@ -100,13 +100,15 @@ toolchain's published dependencies. The CRDT repository's `oracle/traces.txt`
 pins external files by digest. Their payloads are absent, so these rows
 do not download or replay the external corpus.
 
-A disposable directory Store runs under Runner's lifecycle fixture over
-loopback. Two recovered transactions append the encoded edit batches, one per
-row. The subscriber must see exactly those bytes and the acknowledged Store
-version. The reported lag averages the two observations within each sample.
+Runner serves a disposable directory Store over two loopback Wire sessions.
+A named writer appends the two encoded edit batches with recovered transactions.
+A named reader subscribes to the query and timestamps each incoming update
+independently of the writer. Each edit must arrive with exactly the bytes
+submitted and the Store version acknowledged to the writer. The reported
+lag averages the two observations within each sample.
 An image already visible when its reply arrives has zero remaining lag and
 increments `visible_before_ack`. Sizes are maxima over the two edits. The
-operation bound is 512 bytes, the full framed request bound is 4,096 bytes
+operation bound is 512 bytes, the masked WebSocket call bound is 4,096 bytes
 and the stored row bound is 1,024 bytes (tree key plus the staged value,
 including its schema tag). TCP headers, replies, journal framing, indexes
 and recovery receipts are outside `store_bytes_per_edit`. Actual synced
@@ -115,19 +117,17 @@ wait trace (`store.journal.capture_wait` + `store.open_wait_trace`) and
 reported as `journal_bytes_per_edit`, strictly separate from the stored
 payload size (`store_bytes_per_edit`).
 
-Each edit hits a cover without touching the membership read. The query
-returns its bound grant's check time. A fresh stamp proves a real recheck
-on each delta. A two-millisecond separation before submission isolates the
-millisecond stamps from one another and falls outside all latency windows.
-Switching from direct to team access preserves the prior visible value and
-rows. The subsequent team-only revocation must reach that same subscription
-and retract both rows. This proves the earlier silent read-set change and
-counts one unchanged rerun. A third write must stay hidden through a later
-membership update and clean subscription close. Opt-in bounded Runner dev
-inspection (`HostDesk` `dev trace` / `dev views`, disabled by default and
-turned off after reading) reports the real per-view `permission_recheck`,
-`unchanged_reruns`, and `view_fanout` counters with zero payload or caller
-secret leakage.
+The query reads the reader's membership and covers the edits while access
+is active. Switching from direct to team access must leave the image and
+rows unchanged. Revoking only the team must then retract both rows on the
+same subscription. This proves that the silent update changed the query's
+read set and counts one `unchanged_reruns`. A third write must stay hidden
+through the final membership update and subscription close.
+
+`view_fanout` counts the deltas received by the reader. `view_bytes` sums
+the encoded value, rows, events and covers of those deltas. Ordinary Wire
+subscriptions have no per-edit grant check time, so epoch 5 drops
+`permission_recheck`, which measured the former permission subscription.
 
 ## Shared writer Place
 
@@ -138,7 +138,7 @@ the other's formatted insertion on a live query and publishes its own.
 After a disk reopen, retrying the first request must return the original
 revision. The reader checks both revisions, authors, proofs and edit bytes.
 This check uses the example's own small seed and anonymous session. Its
-snapshot writes stay outside the three timed, permission-bound edit rows.
+snapshot writes stay outside the three timed edit rows.
 
 The [UI example at 6658002](https://github.com/hirsel-lang/ui/tree/66580027ac91c65beac90cf4020b1a3c9fb46c1c/examples)
 uses local packages that Hirsel cannot pack as Git dependencies.

@@ -58,7 +58,6 @@ type HostDelivery = HostFrame(HostCommand) | FrontRight(Socket)
 type HostControlRead = StaticFn[fn(mut ReadHalf, u64, bool, Clock) -> Option[HostDelivery] waits]
 
 // App calls and launcher-numbered calls include up to 1,024 bytes of entry name.
-// HostFrontDelivery instead carries a connection, ticket, deadline and payload.
 const CALL_FRAME_MAX: u64 = APP_DELIVERY_MAX + 2048u64
 
 const HOST_WIRE_TIMEOUT_MS: u64 = 10000u64
@@ -98,14 +97,9 @@ fn read_host_frame_with_timeout(
         return None
     }
     let tag: u32 = list.word_le(body, 0u64)
-    let call = tag >= 24u32 && tag <= 28u32
+    let call = tag == 27u32 || tag == 28u32
     if call || tag == 19u32 || tag == 29u32 {
-        let limit = if tag == 25u32 {
-            FRONT_DELIVERY_MAX + 48u64
-        } else {
-            CALL_FRAME_MAX
-        }
-        if (call && size > limit)
+        if (call && size > CALL_FRAME_MAX)
             || (tag == 19u32 && size != 28u64)
             || (tag == 29u32 && size != 12u64) {
             return None
@@ -371,7 +365,6 @@ fn send_control_until(mut output: WriteHalf, host_result: HostReply, until: Unti
             | runner.PlaceStageDeclined(..)
             | runner.PlaceExecutionAsk(..)
             | runner.PlaceCalled(..)
-            | runner.PlacePermissionFrame(..)
             | runner.PlaceEnded(..) => {
             let mut body: Bytes = list.new()
             if let Error(_) = std.codec.encode(codec, mut body, host_result) {
@@ -538,64 +531,7 @@ pub type KeepImport: send {
 
 // What the host writer takes. `Last` is the control stream's final reply: the writer sends it
 // and ends, so a task that joins the writer knows that reply reached the socket.
-type HostOut: send = Reply(HostReply) | Last(HostReply) | GuardedFrame(Box[PermissionWrite])
-
-type PermissionWrite: send {
-    frame: Bytes,
-    clock: Clock,
-    end: u64,
-    cancelled: Latest[bool],
-    window: Latest[Option[DrainWindow]],
-    round: Latest[RoundAt],
-    fence: Latest[Fence],
-    version: u64,
-    done: Sender[bool],
-}
-
-fn write_permission_frame(mut socket: WriteHalf, frame: PermissionWrite) -> bool waits {
-    let mut at = 0u64
-    while at < list.len(frame.frame) {
-        let now = host.mono_ns(frame.clock)
-        if ticket_cancelled(frame.cancelled)
-            || now >= frame.end
-            || option.is_some(drain_window(latest.read(frame.window)))
-            || latest.read(frame.round).at < frame.version
-            || !release_load(frame.round, frame.fence, frame.version) {
-            let _ = channel.send(frame.done, false)
-            return at == 0
-        }
-        let deadline = order.min(frame.end, std.clock.deadline_after_ms(now, 25))
-        match host.send_pair(
-            mut socket,
-            list.slice(frame.frame, at, list.len(frame.frame)),
-            b"",
-            At(frame.clock, deadline),
-        ) {
-            Ok(n) if n != 0 => {
-                at += n
-            },
-            Error(TimedOut) => continue,
-            Ok(..)
-                | Error(
-                    Denied
-                        | Refused
-                        | Unreachable
-                        | InUse
-                        | Reset
-                        | TimedOut
-                        | Aborted
-                        | Other(..)
-                        | Tls(..)
-                        | BoundNotListening(..)
-                        | Oversize(..)
-                        | Exhausted
-                        | NoSpace,
-                ) => return false,
-        }
-    }
-    let _ = channel.send(frame.done, true)
-    true
-}
+type HostOut: send = Reply(HostReply) | Last(HostReply)
 
 type HostControl {
     answer: Sender[HostOut],
@@ -886,9 +822,6 @@ fn read_lifecycle_commands(take reader: HostReader, mut intake: CallIntake) -> (
                 | runner.HostEventMeta(..)
                 | runner.HostExecutionReceipt(..)
                 | runner.HostExecutionPin(..)
-                | runner.HostFrontCall(..)
-                | runner.HostFrontDelivery(..)
-                | runner.HostFrontPolicy(..)
                 | runner.HostAppDelivery(..)
                 | runner.HostPlaceCall(..)
                 | runner.HostPlaceCancel(..)
@@ -908,17 +841,7 @@ fn read_lifecycle_commands(take reader: HostReader, mut intake: CallIntake) -> (
             }
             continue
         }
-        let flight: Option[
-            HubTicket,
-        ] = if let HostFrontPolicy(ticket, ..)
-            | HostFrontDelivery(_, ticket, ..)
-            | HostAppDelivery(ticket, ..)
-            | HostFrontCall(ticket, ..) = request {
-            Some(ticket)
-        } else {
-            None
-        }
-        if let Some(ticket) = flight {
+        if let HostAppDelivery(ticket, ..) = request {
             if !fresh_ticket(mut intake, ticket) {
                 continue
             }
@@ -969,9 +892,6 @@ fn read_lifecycle_commands(take reader: HostReader, mut intake: CallIntake) -> (
                     | runner.HostEventMeta(..)
                     | runner.HostExecutionReceipt(..)
                     | runner.HostExecutionPin(..)
-                    | runner.HostFrontCall(..)
-                    | runner.HostFrontDelivery(..)
-                    | runner.HostFrontPolicy(..)
                     | runner.HostAppDelivery(..)
                     | runner.HostPlaceCall(..) => PlaceRefused("Store acceptance required"),
             }
@@ -1164,42 +1084,6 @@ fn read_lifecycle_commands(take reader: HostReader, mut intake: CallIntake) -> (
                 }
                 PlaceAborted
             },
-            HostFrontPolicy(ticket, end, take cut) => {
-                let Some(until) = lifecycle_cutoff(clock, end) else {
-                    if !refuse_call(answer, Ticketed(ticket), Unavailable) {
-                        break
-                    }
-                    continue
-                }
-                let op = FrontPolicyWork(
-                    cut: take cut,
-                    end: until,
-                    ticket,
-                    answer: channel.sender(answer),
-                )
-                if let Error(_) = channel.try_send(head, FrontPolicyCommit(box.new(take op))) {
-                    if !refuse_call(answer, Ticketed(ticket), Busy) {
-                        break
-                    }
-                }
-                continue
-            },
-            HostFrontDelivery(id, ticket, end, take payload) => {
-                if !start_delivery(
-                    mut intake,
-                    head,
-                    answer,
-                    clock,
-                    tasks,
-                    IngressDelivery(id),
-                    ticket,
-                    end,
-                    take payload,
-                ) {
-                    break
-                }
-                continue
-            },
             HostAppDelivery(ticket, end, take payload) => {
                 if !start_delivery(
                     mut intake,
@@ -1207,29 +1091,9 @@ fn read_lifecycle_commands(take reader: HostReader, mut intake: CallIntake) -> (
                     answer,
                     clock,
                     tasks,
-                    AppDelivery,
                     ticket,
                     end,
                     take payload,
-                ) {
-                    break
-                }
-                continue
-            },
-            HostFrontCall(ticket, take slot, take birth, limit, end, take arg) => {
-                if !admit_call(
-                    mut intake,
-                    clock,
-                    tasks,
-                    head,
-                    answer,
-                    FromFront(take slot, take birth, limit),
-                    Ticketed(ticket),
-                    lifecycle_cutoff(clock, end),
-                    take arg,
-                    call_writer,
-                    call_relay_allowance(limit),
-                    false,
                 ) {
                     break
                 }
@@ -1362,7 +1226,7 @@ fn start_host_control_with(
     }
     let (take input, take output) = net.split(take control)
     let (answer, responses): (Sender[HostOut], Receiver[HostOut]) = channel.new(2u64)
-    // Every hosted Place can receive Front and Place calls, so its control writer always
+    // Every hosted Place can receive App and Place calls, so its control writer always
     // interleaves their answers with ordinary replies.
     let (call_writer, requests): (Sender[ControlWrite], Receiver[ControlWrite]) = channel.new(33u64)
     let work = ControlWriter(
@@ -1381,7 +1245,7 @@ fn start_host_control_with(
         write_control,
     )
         ?=> |_| Missing("control writer capacity")
-    let (take desk, take waiting) = call_desk(funds.live)
+    let (take desk, take waiting) = call_desk()
     let reader = task.spawn(
         tasks,
         bytes reader_bytes,
@@ -1621,9 +1485,9 @@ pub type HostCommand: codec + send =
     | HostEventMeta(u64, DeskAsker, u64, u64)
     | HostExecutionReceipt(Bytes)
     | HostExecutionPin(Bytes)
-    | HostFrontCall(HubTicket, String, String, u64, u64, Bytes)
-    | HostFrontDelivery(u64, HubTicket, u64, Bytes)
-    | HostFrontPolicy(HubTicket, u64, FrontPolicyCut)
+    | removed HostFrontCall
+    | removed HostFrontDelivery
+    | removed HostFrontPolicy
     | HostAppDelivery(HubTicket, u64, Bytes)
     | HostPlaceCall(u64, u64, Inline[u8, 41], String, u64, Bytes)
     | HostPlaceCancel(u64)
@@ -1801,5 +1665,5 @@ pub type HostReply: codec + send =
     | PlaceStageDeclined(StageDecline)
     | PlaceExecutionAsk(Bytes)
     | PlaceCalled(u64, Bytes)
-    | PlacePermissionFrame(HubTicket, Frame)
+    | removed PlacePermissionFrame
     | PlaceEnded(u8, u8)

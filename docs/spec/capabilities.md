@@ -99,22 +99,22 @@ The recipient must supply its own live `Net` and, for receive timestamps, a live
 process share one claim and one outstanding request. Recording applies to the
 entire process, including calls from an opaque Unit.
 
-A `Places` parameter is granted one **Place class**
-([Place classes](launch.md#place-classes)): the right to register Places up to
-the class's bound. A Pinned class names an attested recipe. A Published class
-lets the holder submit source under approved package roots and select an admitted
-recipe for each child. In both cases the operator approves a default-empty
-valued ceiling. A template's verified grants must fit that ceiling, and a
-child's startup bindings must fit the selected template's grants. The grant
-comes from one entry in the Deploy declaration's `places` list, and the operator approves it in
-the group's deploy decision. A `places.Seed` parameter is granted only to a class child,
-by its host, at every start. It carries the seed bytes of the first `ensure` for the
-child, the child's application key and its `PlaceKey`. No configuration a person writes
-grants a `Seed`, so a program that declares one and is not a class child does not start.
-Under `hirsel test` and `hirsel dev` such a program runs as a class child of the harness
-([the `places` service](launch.md#launcher-services)).
-Both grants need the launcher's `places` service
-([launcher services](launch.md#launcher-services)).
+A `Places` parameter binds a program to one [Place class](launch.md#place-classes).
+The operator approves the class and its grant ceiling in the deploy decision.
+[App declarations](app.md#places-authority-at-run-time) give each holder separate
+rights to register Places, manage them and publish code. All holders share the
+registration limit. A Pinned class names an attested recipe. A Published class
+lets a publisher submit source under approved package roots. A holder with
+creation rights can select an admitted template when starting a Place. Its verified
+grants must fit the ceiling, which defaults to empty. The Place's startup bindings
+must fit the template's grants.
+
+The host supplies `places.Seed` at every start of a Place registered by `ensure`.
+It carries the seed bytes of the first `ensure`, the application key and the
+`PlaceKey`. A manifest cannot grant a seed. A program that requires one cannot
+start without a registration. Under `hirsel test` and `hirsel dev` the harness
+provides the registration. Both `Seed` and `Places` use the launcher's
+[`places` service](launch.md#launcher-services).
 
 A `Telemetry` parameter is granted like a `Clock`: the configuration names it and the host
 gives the run its unit's sink ([CAP-11](#cap-11-the-telemetry-sink)). No configuration
@@ -473,7 +473,7 @@ pub type Child: codec + send { key: Bytes, reach: Reach, template: Option[Templa
 pub type Inspection: codec + send { place: PlaceKey, activation: u64, template: Option[Template] }
 pub type Ensured: codec + send = Created(Reach) | Exists(Reach)
 pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32) | Templates(u32) | SourceBytes(u64) | ImageBytes(u64) | Memory(u64) | BuildMemory(u64) | TenantBytes(u64) | Cpu | Wall | Rate | Pools(u32) | AssetBytes(u64)
-pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished | Busy | InDoubt | RequestTooLarge | Waited(String) | Exposed(String)
+pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished | Busy | InDoubt | RequestTooLarge | Waited(String) | Exposed(String) | Unserved(String) | HostFull
 pub type CutBoundary: codec + key + shareable + send { source_kind: u8, base_ordinal: u64, base_digest: u64, unit: u64, epoch: u64, unit_digest: u64, frame_end: u64 }
 pub type CutId: codec + key + shareable + send { store_hi: u64, store_lo: u64, branch: u32, boundary: CutBoundary, root: Inline[u8, 32] }
 pub type Forked: codec + send { ensured: Ensured, cut: CutId }
@@ -533,7 +533,7 @@ base manifest digest.
 constructor: a program gets one only inside a `Reach` or from its own `Seed`
 ([CAP-2](#cap-2-capabilities-are-opaque)). No operation takes a group name, a recipe, a
 grant, a store path, a listener, a tenant or a memory size, so a `Places` reaches only
-children of its own class. `Ref` is plain and `send`. It has no codec, so a program cannot
+Places registered under its class. `Ref` is plain and `send`. It has no codec, so a program cannot
 store one or send one to another Place: `delegate` is the only way to give another birth a grant. `Denied` means the grant was narrowed past this call
 ([CAP-7](#cap-7-attenuation)). `Unavailable` means the host gave no answer. The call changed
 the catalog or it did not, and calling again with the same arguments is safe. `InDoubt`
@@ -543,6 +543,14 @@ refused the call for now, and `RequestTooLarge` that the request exceeds the fra
 `places` stream carries. `Waited(text)` means that the call waited 10 seconds in vain and did
 nothing, and says for what ([order](launch.md#places-operations)). `Exposed(text)` answers an
 `expose` that differs from the birth's open exposure, and names the difference.
+`Unserved(text)` answers an `expose` for a protocol that the version the Place runs
+[does not serve](launch.md#front-route), and names the protocol.
+`HostFull` answers an `expose` when the host keeps as many open publications as it may.
+
+The `PublicationGuard` of `publish` says what the caller expects of the App's installation.
+`None` expects nothing, whether the App runs from source or from an installed release.
+`Installed(revision)` requires that installation revision, and publishes the member that
+the operator reviewed in it ([launch](launch.md#places-operations)).
 
 For `publish`, `Uncompiled(report)` means the source or its compiled recipe failed a check.
 `BuildUnavailable(report)` means the host could not complete the build. Retry the same
@@ -601,7 +609,7 @@ allows `inspect`.
 `Hosted` allows [hosted App calls](app.md#calls-from-a-serving-place) on the serving Place's own
 channel. Use `places.restrict(p, [places.Hosted])` to pass only that operation. A nonempty
 key prefix or a missing `Hosted` bit returns the denial frame `Some(b"\x04")` locally.
-A serving class child can also use `seed_hosted_exchange` with its own `Seed`.
+A serving Place can also use `seed_hosted_exchange` with its own `Seed`.
 It needs no `Places` operation bit and grants no list, creation or management rights.
 Both exchanges accept only opcode 21 followed by one nonempty field with its exact
 little-endian u64 length. Each returns the status byte followed by the answer body,
@@ -610,7 +618,7 @@ sending birth on every request.
 
 `within` keeps only application keys that start with `prefix`. This applies to both the
 new and parent keys of `ensure_from`; it also applies to `inspect`, `resolve_cut`, `ensure`, `remove`, `upgrade`
-and the children returned by `list`. Narrowing twice keeps both prefixes and never
+and the Places returned by `list`. Narrowing twice keeps both prefixes and never
 restores a dropped operation. Publication, staging and service operations name no key, so
 they answer `Error(Denied)` through a grant narrowed by `within`, even by an empty prefix. A
 grant that only `restrict` narrowed still publishes, stages and controls services with the

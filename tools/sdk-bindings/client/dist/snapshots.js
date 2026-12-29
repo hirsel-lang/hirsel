@@ -13,7 +13,7 @@ import { KeptImages } from './kept.js';
  */
 import { decodeSnapshot, encodeSnapshot, imageKey, sameCaller } from './persistence.js';
 /**
- * @typedef {{ readonly release: readonly Artifact[]; readonly managed: boolean; basis(): Basis | undefined }} Offline
+ * @typedef {{ readonly release: readonly Artifact[]; basis(): Basis | undefined }} Offline
  */
 /**
  * @typedef {{ snapshot: Snapshot; cover?: ReadonlyMap<number, Cover>; valid: () => boolean }} Found
@@ -232,9 +232,7 @@ export class Snapshots {
             if (!caller || !sub.active || !sub.image || sub.restored)
                 continue;
             const pinned = this.pins.get(sub), staged = pinned && this.stage(sub, pinned.maxBytes);
-            if (this.offline.managed && !staged)
-                continue;
-            const snapshot = this.offline.managed ? undefined : take(sub.image);
+            const snapshot = take(sub.image);
             const key = await this.key(sub, caller);
             // A snapshot is not part of any settlement: a failed write leaves the handle unstored.
             if (snapshot)

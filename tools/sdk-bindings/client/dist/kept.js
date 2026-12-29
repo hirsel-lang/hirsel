@@ -60,7 +60,7 @@ import { decodeContent, encodeContent, normalizeContent } from './cover.js';
  * @typedef {{ readonly key: string; readonly caller: Caller; readonly snapshot: Snapshot; readonly cover: readonly SlotCover[]; readonly basis: Basis; readonly progress: readonly Progress[]; readonly release: readonly Artifact[]; readonly maxBytes: number | null; readonly needs: readonly string[] }} PinRequest
  */
 /**
- * @typedef {{ readonly admission?: import('./state.js').Admission; readonly caller: Caller | null; readonly generation: bigint }} Authority
+ * @typedef {{ readonly caller: Caller | null; readonly generation: bigint }} Authority
  */
 const magic = [0x48, 0x53, 0x4b, 0x31]; // HSK1
 const hex = (/**
@@ -284,7 +284,7 @@ export class KeptImages {
         const refused = await this.leased(true, async () => {
             const state = await this.storage.read(), now = this.authority();
             if (revocations !== this.revocations || !state || state.generation !== scope.generation
-                || (scope.admission ? now?.admission !== scope.admission : !sameCaller(state.caller, request.caller))
+                || !sameCaller(state.caller, request.caller)
                 || !now?.caller || !sameCaller(now.caller, request.caller)) {
                 return (/**
                  * @type {const}
@@ -629,7 +629,7 @@ export class KeptImages {
         if (h === 'corrupt')
             return { tag: 'Refused', reason: 'Corrupt' };
         const scope = this.authority();
-        if (!sameCaller(h.caller, caller) || !state || !sameCaller(scope?.admission ? scope.caller : state.caller, caller))
+        if (!sameCaller(h.caller, caller) || !state || !sameCaller(state.caller, caller))
             return { tag: 'Refused', reason: 'Caller' };
         if (h.state !== 'eligible')
             return { tag: 'Refused', reason: h.state === 'revoked' ? 'Revoked' : 'Suspended' };

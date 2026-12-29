@@ -896,7 +896,7 @@ routes.
 | `launch` | `digest`, `target`, `n_place`, and `revision` from Describe. A serving Place whose release ships assets adds the byte array `deployment`. |
 | `tables` | Declared collections in Describe order. Each has `name`, `id`, `owner`, and `kind` (`table`, `index`, `cell`, `log`, `blobs`, or `seqtable`). |
 | `entries` | Exported entries in registration order. |
-| `hooks` (optional) | Registered hooks in role order: connect, disconnect, front policy. Each has `role` (`connect`, `disconnect` or `front_policy`), byte-array `identity` and `revision`, and decimal-string u64 `byte_limit` and `step_limit`. |
+| `hooks` (optional) | Registered hooks in role order: connect, disconnect. Each has `role` (`connect` or `disconnect`), byte-array `identity` and `revision`, and decimal-string u64 `byte_limit` and `step_limit`. |
 | `http` (optional) | [Typed HTTP routes](http.md#b-3-httpbinding-values) in registration order. Each has `op`, `method`, `path`, `mode` (`read`, `subscribe`, `stream` or `keyed`), `ok_status`, `error_status`, and `entry`, the index of its entry in `entries`. `fields` lists each argument field's `name` and `source` (`path`, `query`, `body` or `form`). `defaults` lists the argument fields a request may leave out, each as `definition`, its index in the `definitions` of the entry's `args`, and `field`. |
 
 `http` holds what a client needs to call a typed route. It leaves out default values and the
@@ -990,16 +990,7 @@ bytes for each Hello, including reconnects. The client passes a `CredentialReaso
 `'Initial'` for the first upgrade and every ordinary reconnect, and `'Refused'` for
 the one recovery after the place refused or expired the previous bytes. A durable
 device can return the same bytes each time. A source can renew on every connection
-over its lifetime. A managed open uses the managed wire's own frame codec and
-refuses an explicit `frame` option with `ManagedFrameGiven`. Its `client.admission`
-([CLIENT-SPEC §6.1](CLIENT-SPEC.md#61-managed-wire-admission)) is set
-before `Ready` reaches any `observeState` listener, so a `Ready` listener reads the
-admission of the session that just became ready. In every other state it reads
-`undefined`. A call refused with `ClientError('CallDenied')`, submitted before admission
-or under `Subscribe` mode, was never queued: the client stored, listed and sent nothing
-for it, and no later session submits it, including one admitted with `Call` mode.
-To run the work, submit it again after a `Call` admission. Managed clients
-can use Rooms, event and query subscriptions, HTTP bindings and offline pins.
+over its lifetime.
 The optional `socket` and `clock` override the platform drivers. `onPublication` and `client.observe`
 read the same ordered stream. A recovered call's Fate arrives there like any
 other. `client.observeState` reports each connection state with the latest
@@ -1279,7 +1270,7 @@ section gives its TypeScript surface.
 **Submission.** `api.call.modules.<module>.entries.<name>(args, options?)` of a transact entry
 writes the intent to storage by default. Ordinary clients can submit after
 `whenOpen()` even without a transport. Dispatch waits for a Welcome naming
-the Caller. Managed clients require a live `Call` admission.
+the Caller.
 
 | Option | Meaning |
 | --- | --- |
@@ -1514,10 +1505,9 @@ Front answers `GET` and `HEAD /hirsel/manifest.json` with the manifest of its
 activated release: what `hirsel sdk json` writes for that source, with the
 serving image's `launch` fields. When the release ships assets, `launch.deployment` also
 names the deployment digest that Welcome carries. Before the Store is activated it answers 503. `hirsel dev` serves the same path from
-the active generation's Describe. For a created Place the [Wire surface](app.md)
-admits the GET separately and describes only the selected entries. With
-`--origin` the CLI offers `hirsel.18` and `hirsel.17` in one upgrade and checks
-the Welcome for the selected protocol. The Frame codec
+the active generation's Describe. A successful read returns the same manifest
+for every caller. Session rights govern which operations a caller may invoke. With
+`--origin` the CLI offers `hirsel.17` and checks the Welcome. The Frame codec
 is the same one the SDK uses, from the checked-in Runner frame schema. Before sending a Call, the CLI
 checks two things:
 

@@ -41,7 +41,6 @@ pub opaque type Tables {
     attachments: store.Table[Bytes, HubBinding],
     publications: store.Table[Bytes, PublicationReceipt],
     pending_publications: store.Table[PlacesId, Bytes],
-    app_pairings: store.Table[Bytes, AppPairing],
     app_requests: store.Table[Bytes, AppRequest],
     app_writes: store.Table[Bytes, AppWrite],
     app_operations: store.Table[Bytes, AppOperation],
@@ -89,7 +88,7 @@ pub opaque type Tables {
     /// the controller lists none that is not here.
     followed_classes: store.Table[PlacesId, ()],
     place_services: store.Table[(PlacesId, String), BirthService],
-    /// By class, the services that still serve, hold a connection or owe an end.
+    /// By class, the publications that are open.
     unsettled_services: store.Index[PlacesId, (PlacesId, String), BirthService, ()],
     /// The last number a class gave a publication, a grant or a connection. Absent is zero.
     place_serials: store.Table[PlacesId, u64],
@@ -460,8 +459,8 @@ fn expect_tables(before: store.Snapshot) -> Result[(), store.Error] waits {
     Ok(())
 }
 
-/// Gives each service a row of its own. Earlier releases kept a class's services and its last
-/// number inside the class row, in one of three shapes.
+/// Gives each class's last number a row of its own. Earlier releases kept it inside the class row,
+/// in one of three shapes, beside exposures that this release retires.
 fn split_place_configs(
     mut d: store.Declare,
     db: store.Db,
@@ -474,12 +473,6 @@ fn split_place_configs(
             places_id_key(),
             std.codec.of(),
         )?,
-        services: store.seed_target(
-            mut d,
-            "platform.place_services",
-            service_id_key(),
-            std.codec.of(),
-        )?,
         serials: store.seed_target(
             mut d,
             "platform.place_serials",
@@ -490,30 +483,26 @@ fn split_place_configs(
     let reader = store.reader(db)?
     let serviced: std.codec.Codec[ServicedPlacesRow] = std.codec.of()
     let named: std.codec.Codec[NamedPlacesRow] = std.codec.of()
-    if reads_place_configs(reader, before, serviced)? {
+    if reads_former(reader, before, "platform.place_configs", places_id_key(), serviced)? {
         carry_place_configs(mut d, into, take serviced, split_places_row)
-    } else if reads_place_configs(reader, before, named)? {
+    } else if reads_former(reader, before, "platform.place_configs", places_id_key(), named)? {
         carry_place_configs(mut d, into, take named, split_named_places_row)
     } else {
         carry_place_configs(mut d, into, std.codec.of(), split_former_places_row)
     }
 }
 
-fn reads_place_configs[V](
+fn reads_former[K, V](
     reader: store.Reader,
     before: store.Snapshot,
+    name: String,
+    key: std.codec.Key[K],
     shape: std.codec.Codec[V],
 ) -> Result[bool, store.Error] waits {
-    if !store.has_table(before, "platform.place_configs")? {
+    if !store.has_table(before, name)? {
         return Ok(false)
     }
-    let found = store.snapshot_rows(
-        reader,
-        before,
-        "platform.place_configs",
-        places_id_key(),
-        shape,
-    )
+    let found = store.snapshot_rows(reader, before, name, key, shape)
     if let Error(Schema(_)) = view found {
         return Ok(false)
     }
@@ -540,21 +529,75 @@ fn carry_place_configs[V](
         mut d,
         "platform.place_classes",
         source,
-        [store.owns(into.classes), store.owns(into.services), store.owns(into.serials)],
+        [store.owns(into.classes), store.owns(into.serials)],
         store.read_list(0, []),
         into,
         fold,
     )
 }
 
+fn evolve_origin_receipts(
+    mut d: store.Declare,
+    db: store.Db,
+    before: store.Snapshot,
+) -> Result[(), store.Error] waits {
+    let name = "platform.origin_receipts"
+    let surface: std.codec.Codec[SurfaceOriginReceipt] = std.codec.of()
+    if reads_former(store.reader(db)?, before, name, std.codec.key_bytes(), surface)? {
+        store.evolve(mut d, name, store.read_list(0, []), (), restore_surface_receipt)
+    } else {
+        store.evolve(mut d, name, store.read_list(0, []), (), restore_origin_receipt)
+    }
+}
+
+fn split_app_grants(
+    mut d: store.Declare,
+    db: store.Db,
+    before: store.Snapshot,
+) -> Result[(), store.Error] waits {
+    let into: store.Target[
+        Bytes,
+        SavedAppGrant,
+    ] = store.seed_target(mut d, "platform.app_sessions", std.codec.key_bytes(), std.codec.of())?
+    let filled: List[store.Owned] = [store.owns(into)]
+    let name = "platform.app_grants"
+    let key = std.codec.key_bytes()
+    let paired: std.codec.Codec[PairedAppGrant] = std.codec.of()
+    if reads_former(store.reader(db)?, before, name, key, paired)? {
+        let source = store.former_table(mut d, name, std.codec.key_bytes(), take paired)?
+        store.seed_from_former(
+            mut d,
+            "platform.app_sessions",
+            source,
+            filled,
+            store.read_list(0, []),
+            into,
+            split_paired_app_grant,
+        )
+    } else {
+        let source: store.FormerTable[
+            Bytes,
+            FormerSavedAppGrant,
+        ] = store.former_table(mut d, name, std.codec.key_bytes(), std.codec.of())?
+        store.seed_from_former(
+            mut d,
+            "platform.app_sessions",
+            source,
+            filled,
+            store.read_list(0, []),
+            into,
+            split_former_app_grant,
+        )
+    }
+}
+
 fn unsettled_service(
     key: (PlacesId, String),
     service: BirthService,
 ) -> Result[List[PlacesId], Capacity] {
-    if service_settled(service) {
-        Ok([])
-    } else {
-        Ok([clone(key.0)])
+    match service.state {
+        Open => Ok([clone(key.0)]),
+        Ended(_) => Ok([]),
     }
 }
 
@@ -581,6 +624,8 @@ fn declare_tables(
         restore_release_member,
     )?
     split_place_configs(mut d, db, before)?
+    store.evolve(mut d, "platform.place_classes", store.read_list(0, []), (), restore_places_front)?
+    store.evolve(mut d, "platform.requests", store.read_list(0, []), (), restore_request_row)?
     store.evolve(mut d, "platform.config", store.read_list(0, []), (), restore_live_limits)?
     store.evolve(mut d, "platform.dev_members", store.read_list(0, []), (), restore_dev_member_row)?
     store.evolve(
@@ -604,14 +649,8 @@ fn declare_tables(
         (),
         restore_delegate_grant,
     )?
-    store.evolve(
-        mut d,
-        "platform.origin_receipts",
-        store.read_list(0, []),
-        (),
-        restore_origin_receipt,
-    )?
-    store.evolve(mut d, "platform.app_grants", store.read_list(0, []), (), restore_saved_app_grant)?
+    evolve_origin_receipts(mut d, db, before)?
+    split_app_grants(mut d, db, before)?
     store.evolve(mut d, "platform.app_writes", store.read_list(0, []), (), restore_app_write)?
     store.evolve(mut d, "platform.app_requests", store.read_list(0, []), (), restore_app_request)?
     let former_founders: store.FormerTable[
@@ -674,13 +713,15 @@ fn declare_tables(
         "platform.fleet_due",
         "platform.fleet_due_next",
         "platform.revoked_sites",
+        "platform.app_pairings",
+        "platform.place_services",
     ] {
         store.former(mut d, name)?
     }
     let service_value: std.codec.Codec[BirthService] = std.codec.of()
     let mut service_table = store.declare_table_with(
         mut d,
-        "platform.place_services",
+        "platform.place_exposures",
         service_id_key(),
         service_value,
     )?
@@ -971,7 +1012,12 @@ fn declare_tables(
             std.codec.key_bytes(),
             std.codec.of_bytes(),
         )?,
-        app_grants: declared(mut d, "platform.app_grants", std.codec.key_bytes(), std.codec.of())?,
+        app_grants: declared(
+            mut d,
+            "platform.app_sessions",
+            std.codec.key_bytes(),
+            std.codec.of(),
+        )?,
         app_requests: declared(
             mut d,
             "platform.app_requests",
@@ -982,12 +1028,6 @@ fn declare_tables(
         app_operations: declared(
             mut d,
             "platform.app_operations",
-            std.codec.key_bytes(),
-            std.codec.of(),
-        )?,
-        app_pairings: declared(
-            mut d,
-            "platform.app_pairings",
             std.codec.key_bytes(),
             std.codec.of(),
         )?,
@@ -1363,29 +1403,17 @@ fn open_reserved(
         parked_bytes: map.new(),
         bucket_log: bucket_log("hirsel platform"),
         cut_waits: CutWaits(names: list.new(), all: false, groups: list.new(), lines: list.new()),
-        front_refusals: no_front_refusals(),
+        memory_ends: no_memory_ends(),
         catalog_instance: list.new(),
         withdrawals: map.new(),
         calls: empty_host_calls(),
         fleet_places: no_fleet_places(),
-        front_relays: map.new(),
-        front_changes: map.new(),
-        front_openings: map.new(),
         kept_awake: map.new(),
-        front_due: heap.new(),
-        front_publications: map.new(),
-        front_browsers: map.new(),
-        front_replacement_expired: map.new(),
-        front_consults: map.new(),
-        front_relay_tickets: map.new(),
         next_site: 0u64,
         endpoint_checks: map.new(),
-        browser_checks: map.new(),
-        guests: map.new(),
-        browser_tokens: map.new(),
+        sites: no_sites(),
         sessions: map.new(),
         writers: map.new(),
-        app_wakes: list.new(),
         serving_epoch: 0u64,
         serving_cache: empty_serving_cache(),
         verified_stream_grants: map.new(),

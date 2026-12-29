@@ -1891,10 +1891,10 @@ conditional PREPARED write.
 
 ### Cold class Install
 
-On a host, a cold class child whose approved template changes moves through
+On a host, a cold Place whose approved template changes moves through
 Store control ([launch.md](launch.md), "Child modes"), which prepares and
-previews NEW, carries the child's rows over and cuts over like any deploy.
-`hirsel dev` on a Fleet seat instead installs the class of a stopped child
+previews NEW, carries the Place’s rows over and cuts over like any deploy.
+`hirsel dev` on a Fleet seat instead installs the class of a stopped Place
 directly: the launcher runs a one-shot helper of its own pack-host binary. The helper loads
 the selected assembly's `.hirsel-mod` and enters its private class Install
 root. The next serving wake enters the factory in those same bytes. Genesis

@@ -361,6 +361,7 @@ type H3PlaceRequest {
 type H3PendingPlace {
     target: Option[FrontTarget],
     serial: u64,
+    asked: Option[EdgeSiteAsk],
     opening: FrontHead,
     request: H3PlaceRequest,
     inert: bool,
@@ -404,6 +405,7 @@ type H3Conn {
     // The streams whose leg waits for room at its Place, by leg serial.
     paused: Map[u64, u64],
     read_scratch: Bytes,
+    publications: List[PublicationHold],
 }
 
 const H3_EARLY_TTL_NS: u64 = 10000000000u64
@@ -1100,6 +1102,7 @@ fn h3_start_resolving(
     inert: bool,
 ) waits {
     let EdgeRequestPolicy(
+        asked: take asked,
         peer: _,
         target: _,
         body_max,
@@ -1120,6 +1123,7 @@ fn h3_start_resolving(
     )
     let pending = H3PendingPlace(
         serial,
+        asked: Some(take asked),
         opening: take opening,
         request: take request,
         inert,
@@ -1157,17 +1161,20 @@ fn h3_dispatch(
         return
     }
     let mut s = take held
-    let target = match s.state {
+    let held_request = match s.state {
         H3StreamResolving(
             mut pending,
-        ) if pending.serial == serial => replace(mut pending.target, None),
+        ) if pending.serial == serial => match replace(mut pending.target, None) {
+            Some(take target) => Some((take target, site_protocol(pending.opening.uri))),
+            None => None,
+        },
         runner.H3StreamResolving(..)
             | runner.H3StreamActive(..)
             | runner.H3StreamDraining(..)
             | runner.H3StreamAborted
             | runner.H3StreamDirect => None,
     }
-    let Some(take target) = take target else {
+    let Some((take target, protocol)) = take held_request else {
         map.insert(mut conn.streams, sid, take s)
         return
     }
@@ -1175,7 +1182,7 @@ fn h3_dispatch(
         Error(status) => front_status_reply(status),
         Ok(take guard) => {
             s.guard = take guard
-            let key = match take target {
+            let (take key, take suffix): (Bytes, Bytes) = match take target {
                 ChallengeTarget(take token) => {
                     let reply = front_mux_resolve_challenge(m.routing, take token, m.clock)
                     map.insert(mut conn.streams, sid, take s)
@@ -1187,8 +1194,8 @@ fn h3_dispatch(
                     h3_send_direct_reply(mut conn, mut m.ep, sid, front_place_reply(RefusedUnknown))
                     return
                 },
-                OwnTarget => clone(conn.default_key),
-                PlaceTarget(take key, _) => take key,
+                OwnTarget => (clone(conn.default_key), list.new()),
+                PlaceTarget(take key, _, take suffix) => (take key, take suffix),
             }
             if let Some(route) = view m.routing {
                 let reply = PlaceReplyH3(
@@ -1198,7 +1205,7 @@ fn h3_dispatch(
                     route.origin,
                     channel.sender(m.inbox),
                 )
-                let order = ResolvePlace(take key, None, take reply)
+                let order = ResolvePlace(take key, SiteDoor(protocol, take suffix), take reply)
                 if h3_submit_lookup(mut m, conn.id, sid, serial, take order) {
                     map.insert(mut conn.streams, sid, take s)
                     return
@@ -1255,12 +1262,13 @@ fn h3_open_stream(
             return
         },
     }
-    let accepted_policy = match front_mux_select_request(
+    let accepted_policy = match edge_request_policy(
         conn.binding,
+        parsed.http1_head,
+        parsed.fields,
         conn.peer,
         m.clock,
         m.routing,
-        parsed,
     ) {
         Ok(take p) => take p,
         Error(status) => {
@@ -1313,7 +1321,7 @@ fn h3_open_stream(
     let Some(take accepted_policy) = take policy else {
         return
     }
-    let prefix = if let PlaceTarget(_, n) = target {
+    let prefix = if let PlaceTarget(_, n, _) = target {
         n
     } else {
         0u64
@@ -1700,6 +1708,7 @@ fn h3_handle_quic_events(mut m: H3FrontMachine, take raw: List[quic.Event]) wait
                 stop_phase: NotStopping,
                 paused: map.new(),
                 read_scratch: list.new(),
+                publications: list.new(),
             )
             h3_insert_conn(mut m, take entry)
         }
@@ -1856,6 +1865,21 @@ fn h3_begin_stop(mut m: H3FrontMachine, deadline: u64) {
     }
 }
 
+// This answer may be the last thing that could deliver for a publication that has ended.
+fn h3_current_answer(m: H3FrontMachine, take answer: PlaceAnswer) -> PlaceAnswer {
+    let ended = if let PlacePublished(_, hold) = view answer {
+        !publication_current(hold)
+    } else {
+        false
+    }
+    if !ended {
+        return take answer
+    }
+    drop(take answer)
+    h3_tell_owner_left(m)
+    PlaceUnknown
+}
+
 fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
     let now = host.mono_ns(m.clock)
     if now >= m.next_field_deadline {
@@ -1863,7 +1887,8 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
     }
     match take cmd {
         H3UdpReady => true,
-        H3PlaceFound(serial, cid, sid, origin, take answer) => {
+        H3PlaceFound(serial, cid, sid, origin, take found) => {
+            let answer = h3_current_answer(m, take found)
             let Some(take held) = map.remove(mut m.conns, cid) else {
                 return true
             }
@@ -1886,7 +1911,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
             } else {
                 PlaceBusy
             }
-            h3_finish_lookup(mut conn, mut m.ep, m.inbox, sid, origin, take found)
+            h3_finish_lookup(mut conn, mut m.ep, m.inbox, m.routing, sid, origin, take found)
             h3_keep_conn(mut m, take conn)
             true
         },
@@ -2054,7 +2079,10 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
             true
         },
         // Every turn syncs the Edge before it does anything else.
-        H3EdgeChanged => true,
+        H3EdgeChanged => {
+            h3_cut_ended_publications(mut m)
+            true
+        },
         H3Stop(deadline) => {
             h3_begin_stop(mut m, deadline)
             true

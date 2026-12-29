@@ -1,0 +1,304 @@
+/// Whether a request opens the Place's Wire or its ordinary routes. The Wire and the manifest
+/// that describes it live under one path.
+type SiteProtocol: send = SiteHttp | SiteWire
+
+fn site_protocol(uri: Bytes) -> SiteProtocol {
+    if edge_prefix_matches(b"/hirsel", list.slice(uri, 0u64, uri_path_end(uri))) {
+        SiteWire
+    } else {
+        SiteHttp
+    }
+}
+
+fn protocols_serve(protocols: places.Protocols, asked: SiteProtocol) -> bool noalloc {
+    match (protocols, asked) {
+        (HttpAndWire, SiteHttp | SiteWire) | (HttpOnly, SiteHttp) | (WireOnly, SiteWire) => true,
+        (HttpOnly, SiteWire) | (WireOnly, SiteHttp) => false,
+    }
+}
+
+fn protocols_of(code: u8) -> Option[places.Protocols] noalloc {
+    match code {
+        1u8 => Some(HttpOnly),
+        2u8 => Some(WireOnly),
+        3u8 => Some(HttpAndWire),
+        _ => None,
+    }
+}
+
+// Whoever can still deliver for a publication holds one of these, so the publication has
+// ended for clients once every `owner` is dropped.
+type PublicationHold: send {
+    id: u64,
+    current: Latest[bool],
+    owner: Sender[()],
+}
+
+type PlacePublication: send {
+    activation: u64,
+    protocols: places.Protocols,
+    suffix: Bytes,
+    hold: PublicationHold,
+}
+
+fn share_publication(hold: PublicationHold) -> PublicationHold {
+    PublicationHold(
+        id: hold.id,
+        current: latest.handle(hold.current),
+        owner: channel.sender(hold.owner),
+    )
+}
+
+fn publication_current(hold: PublicationHold) -> bool {
+    let current: bool = latest.read(hold.current)
+    current
+}
+
+// The last check before a Place gets the connection, for every Place alike: its publication and
+// the site it was asked through still hold, however long the wake took. The caller keeps the
+// hold on that connection before it sends anything to the Place.
+fn admit_publication(
+    routing: Option[FrontRouting],
+    asked: Option[EdgeSiteAsk],
+    take answer: PlaceAnswer,
+) -> (PlaceAnswer, Option[PublicationHold]) {
+    if let Some(ask) = asked {
+        if !edge_still_serves(routing, ask) {
+            return (PlaceUnknown, None)
+        }
+    }
+    match take answer {
+        PlacePublished(take port, take hold) => if publication_current(hold) {
+            (PlaceLive(take port, None), Some(take hold))
+        } else {
+            (PlaceUnknown, None)
+        },
+        PlaceLive(take port, take caller) => (PlaceLive(take port, take caller), None),
+        EdgeAdmitted(take result) => (EdgeAdmitted(take result), None),
+        PlaceBusy => (PlaceBusy, None),
+        PlaceStopped => (PlaceStopped, None),
+        PlaceUnknown => (PlaceUnknown, None),
+    }
+}
+
+fn keep_publication(mut held: List[PublicationHold], take hold: Option[PublicationHold]) {
+    let Some(take admitted) = take hold else {
+        return
+    }
+    for kept in held {
+        if kept.id == admitted.id {
+            return
+        }
+    }
+    list.push(mut held, take admitted)
+}
+
+fn publications_ended(held: List[PublicationHold]) -> bool {
+    for hold in held {
+        if !publication_current(hold) {
+            return true
+        }
+    }
+    false
+}
+
+fn h1_keep_publication(mut group: EdgeTransportLoop, id: u64, take hold: Option[PublicationHold]) {
+    if option.is_none(hold) {
+        return
+    }
+    let Some(take held) = map.remove(mut group.clients.connections, id) else {
+        return
+    }
+    let mut client = take held
+    if let Some(mut route) = client.relay {
+        if let EdgeClient(mut relay) = route {
+            keep_publication(mut relay.publications, take hold)
+        }
+    }
+    map.insert(mut group.clients.connections, id, take client)
+}
+
+// Output that still waits for a slow client is dropped with its connection.
+fn cut_ended_publications(mut group: EdgeTransportLoop) waits {
+    let mut stale: List[u64] = list.new()
+    for (id, conn) in group.clients.connections {
+        if let Some(route) = view conn.relay {
+            if let EdgeClient(relay) = view route {
+                if publications_ended(relay.publications) {
+                    list.push(mut stale, id)
+                }
+            }
+        }
+    }
+    for id in stale {
+        let _ = front_abort_origin(mut group, id)
+        let Some(take held) = remove_front_transport(mut group, id, false) else {
+            continue
+        }
+        let FrontConnection(relay: take relay, ..) = take held
+        if let Some(take route) = take relay {
+            if let EdgeClient(FrontEdgeClient(away: take away, ..)) = box.unbox(take route) {
+                if let Some((leg, take port)) = take away {
+                    front_leg_gone(mut group, leg, take port)
+                }
+            }
+        }
+    }
+    let Some(take h2p0) = replace(mut group.h2, None) else {
+        return
+    }
+    let mut h2p = take h2p0
+    let mut ended: List[u64] = list.new()
+    for (id, conn) in h2p.conns {
+        if publications_ended(conn.publications) {
+            list.push(mut ended, id)
+        }
+    }
+    for id in ended {
+        if let Some(mut shared) = group.input.shared {
+            let _ = host.shared_abort_writer(mut shared, front_key(SharedH2(id)))
+        }
+        h2_close_conn_in(mut h2p, mut group, id)
+    }
+    group.h2 = Some(take h2p)
+}
+
+fn h3_tell_owner_left(m: H3FrontMachine) {
+    if let Some(to) = view m.edge.h3_refusals {
+        // wake-only: the supervisor looks at every ending publication on each event
+        let _ = channel.try_send(to, IngressOwnerLeft)
+    }
+}
+
+fn h3_cut_ended_publications(mut m: H3FrontMachine) {
+    for cid in h3_connections(m) {
+        let ended = match map.get(m.conns, cid) {
+            Some(conn) => publications_ended(conn.publications),
+            None => false,
+        }
+        if !ended {
+            continue
+        }
+        if let Some(take conn) = map.remove(mut m.conns, cid) {
+            quic.close(mut m.ep, conn.handle, h3.wire.H3_NO_ERROR, b"")
+            h3_abort_conn_legs(mut m, take conn)
+        }
+    }
+    h3_tell_owner_left(m)
+}
+
+type OpenPublication {
+    key: Bytes,
+    current: Latest[bool],
+    left: Receiver[()],
+}
+
+type IngressPublications {
+    open: Map[u64, OpenPublication],
+    ending: Map[u64, Receiver[()]],
+}
+
+pub const MAX_PUBLISHED_PLACES: u64 = 65536
+
+// Sending the directory its key and suffix keeps their charge here. Publishing the
+// withdrawal can briefly hold both values of the current flag.
+fn publication_hold_bytes() -> u64 {
+    option.unwrap(charge.channel(bytes[()], 1))
+        + option.unwrap(charge.latest())
+        + 2u64 * option.unwrap(charge.counted(bytes[bool]))
+        + 2u64 * option.unwrap(charge.seq(bytes[u8], 41))
+        + option.unwrap(charge.seq(bytes[u8], 211))
+}
+
+// With twice the maximum live count a full map can always compact in place.
+fn publication_slots(published: u64) -> u64 {
+    order.max(4u64, 2u64 * published)
+}
+
+fn publication_bytes(published: u64) -> u64 {
+    if published == 0 {
+        return 0
+    }
+    let slots = publication_slots(published)
+    option.unwrap(charge.map(bytes[u64], bytes[OpenPublication], slots))
+        + option.unwrap(charge.map(bytes[u64], bytes[Receiver[()]], slots))
+        + published * publication_hold_bytes()
+}
+
+fn ingress_publications(published: u64, available: u64) -> Result[IngressPublications, StartError] {
+    let needed = publication_bytes(published)
+    if needed > available {
+        return Error(Exceeds(Bound(
+            name: "ingress for \(published) publications (host.places.published)",
+            value: needed,
+            limit: available,
+        )))
+    }
+    let mut held = IngressPublications(open: map.new(), ending: map.new())
+    if published != 0 {
+        map.reserve(mut held.open, publication_slots(published))
+        map.reserve(mut held.ending, publication_slots(published))
+    }
+    Ok(take held)
+}
+
+// Reusing a number or losing the directory ends the ingress session.
+fn open_publication(
+    mut held: IngressPublications,
+    directory: FrontDirectory,
+    id: u64,
+    activation: u64,
+    protocols: places.Protocols,
+    take key: Bytes,
+    take suffix: Bytes,
+) -> bool waits {
+    if map.contains(held.open, id) || map.contains(held.ending, id) {
+        return false
+    }
+    let current = latest.new(arc.new(true))
+    let (owner, left): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let hold = PublicationHold(id, current: latest.handle(current), owner: take owner)
+    map.insert(
+        mut held.open,
+        id,
+        OpenPublication(key: clone(key), current: take current, left: take left),
+    )
+    result
+        .is_ok(channel.send(
+        directory.orders,
+        PublishPlace(
+            take key,
+            PlacePublication(activation, protocols, suffix: take suffix, hold: take hold),
+        ),
+    ))
+}
+
+// A number this ingress does not hold has no owner here, so its end is confirmed at once.
+fn end_publication(
+    mut held: IngressPublications,
+    directory: FrontDirectory,
+    id: u64,
+    to: Sender[IngressEvent],
+) -> bool waits {
+    let Some(take open) = map.remove(mut held.open, id) else {
+        return map.contains(held.ending, id)
+    }
+    let OpenPublication(key: take key, current: take current, left: take left) = take open
+    latest.publish(current, arc.new(false))
+    let _ = channel.send(directory.orders, UnpublishPlace(take key, id, channel.sender(to)))
+    map.insert(mut held.ending, id, take left)
+    true
+}
+
+fn publications_left(mut held: IngressPublications) -> List[u64] {
+    let mut done: List[u64] = list.new()
+    for (id, left) in held.ending {
+        if let Error(Closed) = channel.try_receive(left) {
+            list.push(mut done, id)
+        }
+    }
+    for id in done {
+        let _ = map.remove(mut held.ending, id)
+    }
+    take done
+}

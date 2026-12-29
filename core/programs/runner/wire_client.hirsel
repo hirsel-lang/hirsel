@@ -849,7 +849,6 @@ fn handshake(
 }
 
 pub type ManifestLaunch {
-    demand: u64,
     digest: Bytes,
     target: String,
     n_place: u64,
@@ -895,7 +894,7 @@ fn upgrade_socket(
     within_ms: u64,
     take token: Option[credential.Token],
     manifest: bool,
-) -> Result[(std.wsock.Connected, bool), std.wsock.Error] waits {
+) -> Result[std.wsock.Connected, std.wsock.Error] waits {
     let mut config: std.wsock.Config = clone(d.socket)
     config.upgrade_ms = order.min(config.upgrade_ms, within_ms)
     if manifest {
@@ -913,12 +912,11 @@ fn upgrade_socket(
                 d.clock,
                 d.random,
                 end,
-                ["hirsel.18", "hirsel.17"],
                 take config,
             )
         }
     }
-    let socket = match take token {
+    match take token {
         Some(
             Sealed(take secret),
         ) => std.wsock.client_sealed(
@@ -954,8 +952,66 @@ fn upgrade_socket(
             d.random,
             None,
         ),
-    }?
-    Ok((take socket, false))
+    }
+}
+
+fn open_wire_surface(
+    take input: ReadHalf,
+    take output: WriteHalf,
+    authority: String,
+    path: String,
+    origin: String,
+    secure: bool,
+    take token: Option[credential.Token],
+    clock: Clock,
+    random: Random,
+    end: u64,
+    take settings: std.wsock.Config,
+) -> Result[std.wsock.Connected, std.wsock.Error] waits {
+    let mut nonce: Bytes = list.with_capacity(16u64)
+    host.random(random, mut nonce)
+    let headers: List[
+        std.websocket.Header,
+    ] = [std.websocket.Header(name: "Origin", value: clone(string.as_bytes(origin)))]
+    let offer = match view token {
+        Some(
+            Sealed(_),
+        ) => std.websocket.offer_sealed(authority, path, ["hirsel.17"], headers, nonce),
+        Some(
+            Clear(b),
+        ) => std.websocket.offer_bearer(authority, path, ["hirsel.17"], headers, nonce, b),
+        None => std.websocket.offer(authority, path, ["hirsel.17"], headers, nonce),
+    }
+        ?=> route_refusal
+    let opened = match take token {
+        Some(
+            Sealed(take secret),
+        ) => std.websocket.open_sealed(
+            take input,
+            take output,
+            take offer,
+            take secret,
+            secure,
+            clock,
+            end,
+        ),
+        None
+            | Some(
+                credential.Sealed(..) | credential.Clear(..),
+            ) => std.websocket.open(take input, take output, take offer, clock, end),
+    }
+        ?=> route_refusal
+    let std.websocket.Opened(
+        input: take reader,
+        output: take writer,
+        read_ahead,
+        cursor,
+        protocol,
+    ) = take opened
+    if option.is_none(protocol) || cursor != list.len(read_ahead) {
+        return Error(Protocol(1008u16))
+    }
+    std.wsock.admitted_client(Stream(take reader), Stream(take writer), settings, clock, random)
 }
 
 fn handshake_bound(
@@ -966,16 +1022,12 @@ fn handshake_bound(
     mut greeting: Greeting,
     expected: Option[ManifestLaunch],
 ) -> Result[Opened, ConnectError] waits {
-    let mut managed = false
     let (take connected, until) = match d.route {
         Tcp(n, address, authority, target) => {
             let until = within(d.clock, within_ms)
             let socket = host.connect(n, address, until) ?=> |e| Transport(Network(e))
             let (take input, take output) = std.net.split(take socket)
-            let (
-                take socket,
-                selected,
-            ) = upgrade_socket(
+            let socket = upgrade_socket(
                 take input,
                 take output,
                 authority,
@@ -987,7 +1039,6 @@ fn handshake_bound(
                 option.is_some(expected),
             )
                 ?=> Transport
-            managed = selected
             (take socket, until)
         },
         Tls(t) => {
@@ -1008,10 +1059,7 @@ fn handshake_bound(
                 until,
             )
                 ?=> |e| Transport(Network(e))
-            let (
-                take connected,
-                selected,
-            ) = upgrade_socket(
+            let connected = upgrade_socket(
                 take input,
                 take output,
                 t.authority,
@@ -1023,7 +1071,6 @@ fn handshake_bound(
                 option.is_some(expected),
             )
                 ?=> Transport
-            managed = selected
             (take connected, until)
         },
         Iroh(
@@ -1045,7 +1092,7 @@ fn handshake_bound(
         },
         Placed(_) => return Error(Transport(Configuration)),
     }
-    greet(take connected, d.clock, d.random, keys, until, mut greeting, expected, managed)
+    greet(take connected, d.clock, d.random, keys, until, mut greeting, expected)
 }
 
 pub fn open(
@@ -1109,7 +1156,7 @@ fn open_socket(
     )
         ?=> Transport
     let mut greeting = Greeting(welcomed: false, close_code: None, bookmark: None)
-    greet(take connected, c, random, keys, until, mut greeting, None, false)
+    greet(take connected, c, random, keys, until, mut greeting, None)
 }
 
 pub fn open_write_leg(
@@ -1127,7 +1174,7 @@ pub fn open_write_leg(
     }
     let connected = write_leg_transport(front, c, random, bearer, config, until)?
     let mut greeting = Greeting(welcomed: false, close_code: None, bookmark: None)
-    Ok(socket_session(greet(take connected, c, random, keys, until, mut greeting, None, false)?))
+    Ok(socket_session(greet(take connected, c, random, keys, until, mut greeting, None)?))
 }
 
 pub fn write_leg_transport(
@@ -1185,7 +1232,6 @@ fn greet(
     until: Until,
     mut greeting: Greeting,
     expected: Option[ManifestLaunch],
-    managed: bool,
 ) -> Result[Opened, ConnectError] waits {
     let std.wsock.Connected(
         reader: take input,
@@ -1196,29 +1242,9 @@ fn greet(
     let mut r = take input
     let mut w = take output
     let mut out = take outgoing
-    let request = if managed {
-        if option.is_some(greeting.bookmark) {
-            return Error(BookmarkReset)
-        }
-        let Some(launch) = view expected else {
-            return Error(Transport(Configuration))
-        }
-        managed_hello(wants(keys), launch.demand) ?=> Transport
-    } else {
-        frame_bytes(hello_frame(keys, greeting.bookmark))
-    }
+    let request = frame_bytes(hello_frame(keys, greeting.bookmark))
     send(mut w, mut out, 2u8, request, c) ?=> Transport
-    let first = if managed {
-        let Some(launch) = view expected else {
-            return Error(Transport(Configuration))
-        }
-        let raw = read_message(mut r, mut w, mut out, c, until, mut greeting.close_code)
-            ?=> Transport
-        let (take welcome, _) = managed_frame(raw, launch.digest) ?=> Transport
-        take welcome
-    } else {
-        read_frame(mut r, mut w, mut out, c, until, mut greeting.close_code) ?=> Transport
-    }
+    let first = read_frame(mut r, mut w, mut out, c, until, mut greeting.close_code) ?=> Transport
     if let Some(launch) = expected {
         if let Welcome(_, _, _, _, _, digest, target, n_place, ..) = view first {
             if digest != launch.digest || target != launch.target || n_place != launch.n_place {

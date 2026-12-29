@@ -41,7 +41,7 @@ export interface ClaimAuth {
 export interface Claim {
   readonly queue: Queue; record: StreamRecord & {ordered: QueueHeader}; phase: ClaimPhase;
   auth: ClaimAuth | undefined; handle: bigint | undefined;
-  cursor: bigint | undefined; reported: bigint | undefined; unconfirmed: bigint | undefined;
+  cursor: bigint | undefined; reported: bigint | undefined;
   issueStamp: number; issueAllocated: bigint | undefined;
   replyStamp: number; replyThrough: bigint | undefined;
   // The last item of the contiguous issued prefix. A retry reopens a hole.
@@ -182,9 +182,6 @@ export interface Adopted { readonly edits: QueueEdits; readonly restore: Pending
 
 export interface OrderedHost {
   readonly queues: Queues;
-  readonly managed: boolean;
-  argumentLimit(slot: number): number;
-  canResume(): boolean;
   caller(): Caller | null; now(): bigint; clock(): number; deadline(): number; current(): boolean;
   gone(slot: number): boolean; shareRequest(): boolean; pump(): void; releaseLedger(): void;
   transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
@@ -205,7 +202,6 @@ export interface OrderedHost {
 interface Host {
   readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number;
   caller(): Caller | null;
-  managedScope(): string | undefined;
   readonly retain: NonNullable<Options['retain']>;
   bindingFor(want: Want): Binding | undefined;
   returnedError?: (want: Want, bytes: Uint8Array) => boolean;
@@ -415,9 +411,8 @@ export class Queues {
           position: undefined, sent: undefined, delivery: undefined}
         : {queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at}
       : {queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at, deadlineMs};
-    const managedScope = this.host.managedScope();
     const once = call.binding ? call.binding.once : unrecovered(call.want);
-    const item = new QueueItem(managedScope === undefined ? record : {...record, managedScope}, queue, call, false, once);
+    const item = new QueueItem(record, queue, call, false, once);
     call.queueItem = item;
     queue.records++;
     queue.items.add(item);
@@ -618,16 +613,15 @@ export class Queues {
   // Takes the lease of every queue of the last bound Caller whose owner holds none.
   async adopt(state: Installation): Promise<Adopted> {
     const groups = new Map<bigint, Stored[]>();
-    const scope = this.host.managedScope(), caller = this.host.caller();
+    const caller = this.host.caller();
     for (const record of Object.values(state.queue)) {
-      if (record.managedScope !== scope || (record.caller !== null && !sameCaller(record.caller, caller))) continue;
+      if (record.caller !== null && !sameCaller(record.caller, caller)) continue;
       const group = groups.get(record.queue);
       if (group) group.push(record); else groups.set(record.queue, [record]);
     }
     const edits: Record<string, Stored | null> = {}, restore: PendingIntent[] = [], fates: Fate[] = [];
     for (const [token, records] of groups) {
       if ([...this.held].some(queue => queue.token === token)) continue;
-      if (scope !== undefined && records.some(record => !this.host.bindingFor(record.want))) continue;
       const lease = await this.host.storage.lock(queueLock(state, token), false);
       if (!lease) continue;
       const owed = records.find(record => record.delivery)?.delivery;

@@ -32,18 +32,6 @@ type AssetOrder: send =
     | SortRoots(List[Bytes], Sender[Result[List[Bytes], String]])
     | SweepFiles(List[Bytes], Sender[Result[u64, String]])
 
-type AssetReadOrder: send = ReadFront(u64, Bytes, String, String) | InvalidateAssets
-
-type AssetReadCache {
-    manifests: Map[Inline[u8, 32], platform.AssetTree],
-    files: Map[(Inline[u8, 32], String), Bytes],
-    file_bytes: u64,
-}
-
-const ASSET_MANIFEST_CACHE_MAX: u64 = 64
-
-const ASSET_FILE_CACHE_BYTES: u64 = 4194304
-
 const BUILD_SYNC_BATCH: u64 = 32
 
 const VERIFIED_BLOB_CACHE_BYTES: u64 = 4194304
@@ -53,8 +41,6 @@ const ASSET_BYTES: u64 = 536870912
 const ASSET_FILES: u64 = 65536
 
 const ASSET_NEED_PART: u64 = 4096
-
-const ASSET_REPLY_BYTES: u64 = 262144
 
 const COPY_BYTES: u64 = 262144
 
@@ -485,38 +471,6 @@ fn end_upload(
     Ok(())
 }
 
-// Only a declared file of the selected generation can answer, and only with
-// the bytes its manifest names. Anything else is an empty body.
-fn front_asset(root: Dir, generation: Bytes, declared: String, path: String) -> Bytes waits {
-    let mut body: Bytes = list.new()
-    if list.len(generation) != 32 {
-        return take body
-    }
-    let mut digest = [0u8; 32]
-    for i in 0 .. 32u64 {
-        digest[i] = generation[i]
-    }
-    let Some(m) = platform.read_asset_tree(root, digest) else {
-        return take body
-    }
-    if !list.contains(m.roots, declared) {
-        return take body
-    }
-    let name = "\(declared)/\(path)"
-    for f in m.files {
-        if f.path == name {
-            let held = "\(platform.asset_tree_path(digest))/tree/\(name)"
-            if f.len > ASSET_REPLY_BYTES
-                || result.is_err(std.file.read_bounded(root, mut body, held, f.len))
-                || !same_digest(sha256.hash(body), f.digest) {
-                list.clear(mut body)
-            }
-            break
-        }
-    }
-    take body
-}
-
 fn sweep_assets(root: Dir, at: String, prefix: String) -> Result[(), String] waits {
     match host.mkdir(root, at) {
         Ok(_) => (),
@@ -575,10 +529,6 @@ fn asset_request(mut s: Assets, take request: launcher.Request) -> List[launcher
             cancel_upload(mut s, a)
             return take out
         },
-        ReadFrontAsset(id, generation, root, path) => {
-            list.push(mut out, Front(FrontAsset(id, front_asset(s.root, generation, root, path))))
-            return take out
-        },
         launcher.Hello(..)
             | launcher.Bind(..)
             | launcher.Close(..)
@@ -630,17 +580,7 @@ fn asset_request(mut s: Assets, take request: launcher.Request) -> List[launcher
             | launcher.ExportToEscrow(..)
             | launcher.ClaimEscrow(..)
             | launcher.CheckCustody(..)
-            | launcher.RegisterFront(..)
-            | launcher.EndFront(..)
-            | launcher.ReserveFront(..)
-            | launcher.WakeFront(..)
-            | launcher.ClassifyFront(..)
-            | launcher.UpgradeFront(..)
-            | launcher.AdmitFront(..)
-            | launcher.ReleaseFront(..)
-            | launcher.OutputFront(..)
-            | launcher.CheckSite(..)
-            | launcher.BrowserReply(..)
+            | launcher.OrderSite(..)
             | launcher.PublishAdmission(..)
             | launcher.FetchCode(..)
             | launcher.ListCode(..)
@@ -654,10 +594,7 @@ fn asset_request(mut s: Assets, take request: launcher.Request) -> List[launcher
 }
 
 fn is_asset_request(request: launcher.Request) -> bool noalloc {
-    if let StageAssets(..)
-        | StageAssetsData(..)
-        | StageAssetsEnd(_)
-        | ReadFrontAsset(..) = request {
+    if let StageAssets(..) | StageAssetsData(..) | StageAssetsEnd(_) = request {
         true
     } else {
         false
@@ -803,86 +740,7 @@ fn remove_entry(dir: Dir, name: String) -> Result[(), String] waits {
     Ok(())
 }
 
-fn front_asset_cached(
-    root: Dir,
-    mut cache: AssetReadCache,
-    generation: Bytes,
-    declared: String,
-    path: String,
-) -> Bytes waits {
-    let mut body: Bytes = list.new()
-    let Some(digest) = digest_of(generation) else {
-        return take body
-    }
-    let name = "\(declared)/\(path)"
-    if let Some(cached) = map.get(cache.files, (digest, clone(name))) {
-        return clone(cached)
-    }
-    let m = match map.get(cache.manifests, digest) {
-        Some(found) => clone(found),
-        None => {
-            let Some(take loaded) = platform.read_asset_tree(root, digest) else {
-                return take body
-            }
-            if map.len(cache.manifests) >= ASSET_MANIFEST_CACHE_MAX {
-                cache.manifests = map.new()
-            }
-            map.insert(mut cache.manifests, digest, clone(loaded))
-            take loaded
-        },
-    }
-    if !list.contains(m.roots, declared) {
-        return take body
-    }
-    for f in m.files {
-        if f.path == name {
-            let held = "\(platform.asset_tree_path(digest))/tree/\(name)"
-            if f.len > ASSET_REPLY_BYTES
-                || result.is_err(std.file.read_bounded(root, mut body, held, f.len))
-                || !same_digest(sha256.hash(body), f.digest) {
-                list.clear(mut body)
-            } else {
-                let len = list.len(body)
-                if len <= ASSET_FILE_CACHE_BYTES {
-                    if cache.file_bytes + len > ASSET_FILE_CACHE_BYTES {
-                        cache.files = map.new()
-                        cache.file_bytes = 0
-                    }
-                    cache.file_bytes += len
-                    map.insert(mut cache.files, (digest, clone(name)), clone(body))
-                }
-            }
-            break
-        }
-    }
-    take body
-}
-
-fn read_assets(root: Dir, take from: Receiver[AssetReadOrder], take to: Sender[Feed]) -> () waits {
-    let mut cache = AssetReadCache(manifests: map.new(), files: map.new(), file_bytes: 0)
-    while let Ok(take order) = channel.receive(from) {
-        match take order {
-            ReadFront(id, take generation, take declared, take path) => {
-                let body = front_asset_cached(root, mut cache, generation, declared, path)
-                if let Error(_) = channel.send(to, Staged(Front(FrontAsset(id, take body)), None)) {
-                    return
-                }
-            },
-            InvalidateAssets => {
-                cache.manifests = map.new()
-                cache.files = map.new()
-                cache.file_bytes = 0
-            },
-        }
-    }
-}
-
-fn keep_assets(
-    root: Dir,
-    take from: Receiver[AssetOrder],
-    take to: Sender[Feed],
-    take reads: Sender[AssetReadOrder],
-) -> () waits {
+fn keep_assets(root: Dir, take from: Receiver[AssetOrder], take to: Sender[Feed]) -> () waits {
     let mut store = match open_assets(root) {
         Ok(take s) => take s,
         Error(take why) => {
@@ -911,13 +769,7 @@ fn keep_assets(
                 let _ = channel.send(reply, sort_roots(root, roots))
             },
             SweepFiles(kept, reply) => {
-                let outcome = sweep_files(store, kept)
-                if let Ok(removed) = outcome {
-                    if removed > 0 {
-                        let _ = channel.send(reads, InvalidateAssets)
-                    }
-                }
-                let _ = channel.send(reply, take outcome)
+                let _ = channel.send(reply, sweep_files(store, kept))
             },
         }
     }

@@ -1,27 +1,26 @@
 # Tenants
 
 [`hirsel.ai/tenants@1`](https://github.com/hirsel-lang/durable/tree/main/tenants)
-keeps track of the children of a Place class ([Launch, "Place classes"](launch.md#place-classes)).
-This page calls the program that uses the package, the holder of the class's `Places`
-grant, the **Hub**. The platform gives that program no other special role. The platform
-owns what must commit together or be approved: a child's identity, store, charge, route
-and removal. The package owns what is policy and lives in the Hub's own Store: which
-children the Hub wants, under which keys and in which state. The platform identifies the
-calling birth on a call through a granted `Ref`.
+tracks the Places registered under a [Place class](launch.md#place-classes).
+This page calls the program using the package the **Hub**. It holds a `Places`
+grant for that class. The platform manages each Place's identity, Store, resource
+charges, routes and removal. The Hub records which Places the application wants,
+their keys and their intended state in its own Store. On a call through a granted
+`Ref`, the platform identifies the calling birth.
 
 | concern | owner |
 |---|---|
-| births, `PlaceKey`, child Store, class bound and withdrawal | the platform |
-| the application key of each child and its epoch | `hirsel.ai/tenants@1` (TEN-1, TEN-2) |
+| births, `PlaceKey`, Place's Store, class bound and withdrawal | the platform |
+| the application key of each Place and its epoch | `hirsel.ai/tenants@1` (TEN-1, TEN-2) |
 | `Creating`, `Active`, `Suspended`, `Removed` | `hirsel.ai/tenants@1` (TEN-3) |
 | calling `places.ensure` and `places.remove` durably | `hirsel.ai/tenants@1` (TEN-4) |
 | drift between the directory and the class | `hirsel.ai/tenants@1` (TEN-5) |
 | the calling `PlaceKey` on a call through a granted `Ref` | the platform |
-| which template each child of a Published class runs, and moving it | `hirsel.ai/tenants@1` (TEN-2, TEN-8) |
+| which template each Place of a Published class runs, and moving it | `hirsel.ai/tenants@1` (TEN-2, TEN-8) |
 
 The package is pure Hirsel. Its modules are `keys`, `lifecycle`, `directory`, `effects`,
 `reconcile` and `rollout`. `keys` and `lifecycle` take no capabilities and use no Store.
-Billing, plans, onboarding flows and the Hub's own credential for calling a child are
+Billing, plans, onboarding flows and the Hub's own credential for calling a Place are
 the application's.
 
 ### TEN-1: Keys
@@ -58,7 +57,7 @@ See the [`directory` module](https://github.com/hirsel-lang/durable/blob/main/te
 - **Name.** A directory name is one to 64 bytes of `a` to `z`, `0` to `9` and `_`.
   `declare` refuses any other with `Error(Name)`. It declares the tables
   `tenants.<name>` and `tenants.<name>.slugs`.
-- **Entry.** An entry is one child the Hub wants or once wanted. Its **id** is
+- **Entry.** An entry is one Place the Hub wants or once wanted. Its **id** is
   `keys.join` of the components the application chose, and it never changes. Its row holds
   the lifecycle entry of TEN-3 and the application's seed bytes.
 - **Class key.** The id is the complete class key, including when a removed entry is
@@ -69,18 +68,18 @@ See the [`directory` module](https://github.com/hirsel-lang/durable/blob/main/te
   passes those bytes unchanged ([Launch, "The seed"](launch.md#what-ensure-supplies)).
 - **Template.** In a directory of a `Code::Published` class
   ([Launch, "Published classes"](launch.md#published-classes)), `add` takes the template
-  its child is ensured on. The row names it until a move to another template answers
+  that `ensure` uses for the Place. The row names it until a move to another template answers
   `Ok` (TEN-8). For `Code::Pinned`, the class line selects the template and every row's
   `template` is `None`.
-- **Room.** `add` takes the [room](launch.md#ensure) its child runs in, and every `ensure` for
+- **Room.** `add` takes the [room](launch.md#ensure) its Place runs in, and every `ensure` for
   that epoch names it. A live key ensured in another room answers `Conflict`.
-  `unmoved` holds the refusal of the last move the child was asked to make, with the
+  `unmoved` holds the refusal of the last move the Place was asked to make, with the
   template it was asked to move to, until a move answers `Ok`. An entry added again
   after its removal takes the template `add` names and no refusal.
 - **Slugs.** A slug is a mutable name for an id. `alias` points a slug at an id and answers
   `Error(SlugTaken)` when the slug names another id. A rename is `alias` of the new slug
   and `unalias` of the old one in one transaction. No class key contains a slug, so a
-  rename moves no child.
+  rename moves no Place.
 - `reach` answers the entry's `Reach` only while the entry is `Active`. `entries` answers
   every row by id, in ascending order of id.
 
@@ -106,17 +105,17 @@ See the [`lifecycle` module](https://github.com/hirsel-lang/durable/blob/main/te
 | `Removed` | `Remove`, `Ensured`, `Refused` | unchanged | `Nothing` |
 
 - **An answer names its epoch.** `Ensured` and `Refused` for an epoch other than the
-  entry's change nothing and have no effect. A late answer about an earlier child never
+  entry's change nothing and have no effect. A late answer about an earlier birth never
   activates a later one.
 - A matching `Gone` refusal closes this membership. The application can add the
   same id again at the next epoch.
 - `Suspend` of an entry that is not `Active` answers `Error(NotActive)`, and `Resume` of
   one that is not `Suspended` answers `Error(NotSuspended)`. `Add` of a `Removed` entry
   at the last epoch answers `Error(Epochs)`.
-- `Suspended` leaves the child registered. The directory withholds its `Reach` (TEN-2).
+- `Suspended` leaves the Place registered. The directory withholds its `Reach` (TEN-2).
   A Hub can require an `Active` membership when it handles a call from that birth (TEN-7).
 - The effect is what the transaction that applied the event must schedule (TEN-4).
-- `wanted` answers whether an entry intends a child: every state but `Removed` (TEN-5).
+- `wanted` answers whether an entry intends a Place: every state but `Removed` (TEN-5).
 
 ### TEN-4: The `ensure` and `remove` steps
 
@@ -173,26 +172,26 @@ class to the directory's intent. It runs only when the application schedules it.
 
 See the [`reconcile` module](https://github.com/hirsel-lang/durable/blob/main/tenants/reconcile.hirsel) for its public declarations.
 
-- A wanted entry intends one child under its id, seeded for its current membership.
+- A wanted entry intends one Place under its id, seeded for its current membership.
   `census` pages through `places.list` and returns all listed keys and Reaches or the
   refusal that stopped it.
 - `plan` reports `Missing(id, epoch, observed)` if the listing and the wanted entry
-  lack a matching Reach. It reports `Unwanted(key, place)` for listed children
+  lack a matching Reach. It reports `Unwanted(key, place)` for listed Places
   without a wanted entry. `repair` stages a job for each result.
-- A missing child is ensured with this membership's seed. When that ensure conflicts,
+- A missing Place is ensured with this membership's seed. When that ensure conflicts,
   a repair job with an observed PlaceKey removes only that birth and repeats the
-  ensure. A stale listing cannot withdraw a later birth. An unwanted child is also
+  ensure. A stale listing cannot withdraw a later birth. An unwanted Place is also
   removed by its observed PlaceKey. With no concurrent change or platform refusal,
-  one round leaves each wanted entry with its child's Reach.
-- **A lost row removes a child.** A Hub whose Store was restored to an earlier state has
-  no row for a child it registered later, and `repair` removes that child for good. Such
+  one round leaves each wanted entry with its Place's Reach.
+- **A lost row removes a Place.** A Hub whose Store was restored to an earlier state has
+  no row for a Place it registered later, and `repair` removes that Place for good. Such
   a Hub calls `census` and `plan`, which change nothing, and decides before it calls
   `repair`.
 
 ### TEN-7: The Hub in the middle
 
 The operator can approve a `Ref(parameter, entry)` grant for a typed entry of the Hub
-([Launch, "Place references"](launch.md#place-references)). The child invokes it with
+([Launch, "Place references"](launch.md#place-references)). The Place invokes it with
 `places.call(r, Wake, take arg, timeout_ms)`. The
 handler receives the platform-stamped birth `PlaceKey` separately from the request data.
 When a call requires an active membership, the Hub checks that its directory row is
@@ -200,19 +199,17 @@ When a call requires an active membership, the Hub checks that its directory row
 can name a later birth, so it cannot substitute for that check. Calls over the Front keep
 the callee's application authentication.
 
-A child can also hold delegated `Places(parameter, class)` in another approved class
-of the same Hub. Its [rights and budgets](app.md) apply along the entire chain. To name a
-session, append `keys.join([session])` to the grant's prefix and pass the complete key to
-`ensure`. The platform checks the prefix and any narrower `within`. Every delegated creation
-counts against the target class's ordinary bound and against each grant above it. The
-delegate's children outlive it, and revoking its grant leaves them and its siblings alone. The Hub can require application policy such as `Active` membership by exposing a
-typed Hub entry that checks the directory before using its own class grant.
+A program with `app.create` can start Places under the named configuration.
+Each registration uses one slot from that configuration's shared limit. Removing
+a holder leaves the Places registered and other holders' rights intact. To require
+`Active` membership before starting a session, keep the creation right with the
+Hub and expose a typed entry that checks the directory before calling `ensure`.
 
 ### TEN-8: Rollout
 
-A Hub moves the children of a `Code::Published` class from template `old` to template
-`new` with a **rollout**. Each step covers one page of children that run `old`. The
-platform's `upgrade` moves one child at a time, so the Hub chooses when each step runs,
+A Hub moves the Places in a `Code::Published` class from template `old` to template
+`new` with a **rollout**. Each step covers one page of Places that run `old`. The
+platform's `upgrade` moves one Place at a time, so the Hub chooses when each step runs,
 the fates of each move and how to handle a refusal.
 ([Launch, "Published classes"](launch.md#published-classes))
 
@@ -220,10 +217,10 @@ See the [`rollout` module](https://github.com/hirsel-lang/durable/blob/main/tena
 
 - **`running`** answers the ids of the entries whose rows name `old`, in a transaction.
 - **`page`** runs in the granted entry (TEN-4) with those ids. It reads one page of
-  `places.list(p, generation, after, n)`, keeps the children the ids name and answers them with
+  `places.list(p, generation, after, n)`, keeps the Places named by those ids and answers them with
   their Reaches and activations, and in `next` the key after which the following page starts, or
-  `None` after the last page. A page can keep no child and still have a next one.
-- **`step`** is one transaction over a page. For each listed child whose birth matches a wanted entry and whose row names a template other than `template`, it stages the job
+  `None` after the last page. A page with no matching Places can still have a next page.
+- **`step`** is one transaction over a page. For each listed Place whose birth matches a wanted entry and whose row names a template other than `template`, it stages the job
   `Upgrade(template, fates)` (TEN-4) and answers the key in `staged`. A key no row
   accounts for is TEN-5's and is skipped.
 - **The answer is settled with the row.** The fold applies the answer to the entry the
@@ -233,18 +230,18 @@ See the [`rollout` module](https://github.com/hirsel-lang/durable/blob/main/tena
   records the refusal with the template in `unmoved`. A move cut between `upgrade` and
   the fold is made again by the step's retry (TEN-4), and the fold records it once.
 - **A refusal is returned, never retried.** A refusal never holds, and the package never
-  asks a child again by itself. `step` does not stage a child whose row records a
+  asks a Place again by itself. `step` does not stage a Place whose row records a
   refusal of a move to `template`: it answers that entry and its refusal in `refused`.
   The Hub settles the cause, for example by naming a fate for an `Unsettled` report, and
   asks again with `upgrade`.
-- **`upgrade`** stages the move of one entry's child to `template`, whatever its row
-  records: a retry after a refusal, or a lazy move of a child the Hub is about to use. It
+- **`upgrade`** stages the move of one entry's Place to `template`, whatever its row
+  records: a retry after a refusal, or a lazy move of a Place the Hub is about to use. It
   answers `Error(Lifecycle(Unknown))` for an id with no row and
   `Error(Lifecycle(NotActive))` for a removed entry or one without a recorded Reach.
 - **Quiescence.** A rollout is done when a pass over every page stages nothing. Then every
-  row of an entry whose child the platform moved names `new`, and
+  row of an entry whose Place the platform moved names `new`, and
   the only rows that name `old` hold a refusal, each of which the last pass
   returned.
-- Steps are bounded by the page, and a rollout resumes from any page: a child moved
-  between two pages is no longer listed on `old`, and a child listed twice is staged
+- Steps are bounded by the page, and a rollout resumes from any page: a Place moved
+  between two pages is no longer listed on `old`, and a Place listed twice is staged
   twice, which answers `Current`.

@@ -89,45 +89,6 @@ fn lower_front_name(name: String) -> String {
     take lower
 }
 
-fn place_front_origin(h: Host, hub: String, group: GroupRow) -> String {
-    for front in group.fronts {
-        if let Http(_) = view front.forward {
-            for named in front.names {
-                if !string.starts_with(named.name, "*.") {
-                    return "https://\(lower_front_name(named.name))"
-                }
-            }
-        }
-    }
-    let listen = match map.get(h.listeners, hub) {
-        Some((inc, address, _)) if inc == group.incarnation => string.from(address),
-        None | Some(..) => string.from(group.listen),
-    }
-    listener_origin(listen)
-}
-
-fn listener_origin(listen: String) -> String {
-    let Ok(addr) = std.net.parse_addr(listen) else {
-        return string.new()
-    }
-    if addr.port == 0u16 {
-        return string.new()
-    }
-    let mut out = string.from("http://")
-    match addr.ip {
-        V4(0, 0, 0, 0) => string.push(mut out, "127.0.0.1"),
-        V4(_, _, _, _) => std.net.push_ip(mut out, addr.ip),
-        V6(0, 0, 0, 0, 0, 0, 0, 0) => string.push(mut out, "[::1]"),
-        V6(_, _, _, _, _, _, _, _) => {
-            string.push(mut out, "[")
-            std.net.push_ip(mut out, addr.ip)
-            string.push(mut out, "]")
-        },
-    }
-    string.push(mut out, ":\(addr.port)")
-    take out
-}
-
 fn resolve_fronts(fronts: List[operator.Front]) -> List[operator.Front] {
     let mut resolved: List[operator.Front] = list.with_capacity(list.len(fronts))
     for front in fronts {
@@ -224,6 +185,20 @@ type GroupSites: codec + send {
     listen: String,
     stream_listen: String,
     fronts: List[operator.Front],
+    /// The wildcards of the Places configurations in its request. They belong to its App.
+    suffixes: List[String],
+}
+
+fn class_suffixes(classes: List[operator.ClassLine]) -> List[String] {
+    let mut out: List[String] = []
+    for line in classes {
+        if let Some(Suffix(name)) = view line.origin {
+            if !list.contains(out, name) {
+                list.push(mut out, clone(name))
+            }
+        }
+    }
+    take out
 }
 
 fn group_sites(spec: operator.Registration) -> GroupSites {
@@ -232,6 +207,7 @@ fn group_sites(spec: operator.Registration) -> GroupSites {
         listen: string.from(spec.listen),
         stream_listen: string.from(spec.stream_listen),
         fronts: resolve_fronts(spec.fronts),
+        suffixes: class_suffixes(spec.classes),
     )
 }
 
@@ -352,7 +328,7 @@ fn check_install_sites(
     for sites in wanted {
         check_front_listeners(sites.listen, sites.stream_listen, sites.fronts)
             ?=> |e| FrontConfig(take e)
-        any = any || !list.is_empty(sites.fronts)
+        any = any || !list.is_empty(sites.fronts) || !list.is_empty(sites.suffixes)
     }
     if !any {
         return Ok(())
@@ -389,6 +365,7 @@ fn check_install_sites(
             listen: clone(g.listen),
             stream_listen: clone(g.stream_listen),
             fronts: clone(g.fronts),
+            suffixes: [],
         )
         let rows = site_rows(installed, idle_ms)
         let sibling = map.contains(ours, other)
@@ -430,6 +407,7 @@ fn check_install_sites(
             }
         }
     }
+    check_class_sites(tx, t, wanted, leaving)?
     let Some(
         _,
     ) = runner
@@ -443,32 +421,133 @@ fn check_install_sites(
     Ok(())
 }
 
-/// Whether a site of the class ended for its Place's upgrade and still waits for the Hub to
-/// expose it again. Its service may have settled, so the unsettled index does not hold it.
-fn replaced_site_waits(
-    h: Host,
-    reader: store.Reader,
-    snap: store.Snapshot,
-    class: PlacesId,
-) -> Result[bool, Refused] waits {
-    let mut rows = st(store.scan(
-        reader,
-        snap,
-        h.t.place_services,
-        Included((clone(class), "")),
-        Unbounded,
-    ))?
-    while let Some((key, service)) = st(store.next(reader, mut rows))? {
-        if !same_places(key.0, class) {
-            break
-        }
-        if browser_replaced_service(h, class, key.1, service)
-            && option.copied(map.get(h.front_replacement_expired, key.1))
-                != Some(service.activation) {
-            return Ok(true)
+/// The App that owns the sites of a group: a group without an App stands for itself.
+fn site_owner(tx: store.Tx, t: Tables, group: String) -> Result[String, Refused] {
+    Ok(
+        match st(store.fetch(tx, t.deployment_groups, group))? {
+            Some(app) => clone(app),
+            None => clone(group),
+        },
+    )
+}
+
+/// Refuses a wildcard of a Places configuration that another App serves or holds. Within one App
+/// the wildcard may move between members and share its name with their HTTP sites.
+fn check_class_sites(
+    tx: store.Tx,
+    t: Tables,
+    wanted: List[GroupSites],
+    leaving: List[String],
+) -> Result[(), Refused] {
+    let mut ours: List[(String, GroupSites)] = []
+    for sites in wanted {
+        list.push(mut ours, (site_owner(tx, t, sites.group)?, clone(sites)))
+    }
+    for (owner, sites) in ours {
+        for (other, against) in ours {
+            if let Some(take name) = suffix_clash(owner, sites, other, against)? {
+                return Error(FrontConfig(NameTaken(take name)))
+            }
         }
     }
-    Ok(false)
+    let mut groups = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((name, g)) = st(store.next_in(tx, mut groups))? {
+        if list.is_empty(g.fronts) || list.contains(leaving, name) {
+            continue
+        }
+        let replaced = list.any(
+            wanted,
+            scoped fn(sites: GroupSites) -> bool {
+                sites.group == name
+            },
+        )
+        if replaced {
+            continue
+        }
+        let held = GroupSites(
+            group: clone(name),
+            listen: clone(g.listen),
+            stream_listen: clone(g.stream_listen),
+            fronts: clone(g.fronts),
+            suffixes: [],
+        )
+        refuse_clash(ours, site_owner(tx, t, name)?, held, false)?
+    }
+    let mut configs = store.range(tx, t.place_configs, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((id, row)) = st(store.next_in(tx, mut configs))? {
+        let Some(Suffix(suffix)) = view row.line.origin else {
+            continue
+        }
+        if !row.open || option.is_some(st(store.fetch(tx, t.dev_members, id.root))?) {
+            continue
+        }
+        let held = GroupSites(
+            group: clone(id.root),
+            listen: "",
+            stream_listen: "",
+            fronts: [],
+            suffixes: [clone(suffix)],
+        )
+        refuse_clash(ours, site_owner(tx, t, id.root)?, held, false)?
+    }
+    for held in held_sites(tx, t)? {
+        refuse_clash(ours, site_owner(tx, t, held.group)?, held, true)?
+    }
+    Ok(())
+}
+
+fn refuse_clash(
+    ours: List[(String, GroupSites)],
+    owner: String,
+    held: GroupSites,
+    waiting: bool,
+) -> Result[(), Refused] {
+    for (other, sites) in ours {
+        let found = match suffix_clash(owner, held, other, sites)? {
+            Some(take name) => Some(take name),
+            None => suffix_clash(other, sites, owner, held)?,
+        }
+        if let Some(take name) = found {
+            return Error(FrontConfig(
+                if waiting {
+                    NameHeld(take name, clone(held.group))
+                } else {
+                    NameTaken(take name)
+                },
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// A wildcard among the configurations of `a` that `b` serves too.
+fn suffix_clash(
+    owner: String,
+    a: GroupSites,
+    other: String,
+    b: GroupSites,
+) -> Result[Option[String], Refused] {
+    for suffix in a.suffixes {
+        if owner != other && list.contains(b.suffixes, suffix) {
+            return Ok(Some(clone(suffix)))
+        }
+        for front in b.fronts {
+            for named in front.names {
+                if lower_front_name(named.name) != suffix {
+                    continue
+                }
+                let shared = if let Http(_) = view front.forward {
+                    owner == other && operator.front_challenge(named) == Dns01
+                } else {
+                    false
+                }
+                if !shared {
+                    return Ok(Some(clone(suffix)))
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn append_birth_routes_in(
@@ -487,42 +566,25 @@ fn append_birth_routes_in(
         if !config.open {
             continue
         }
-        let mut visible = false
-        let mut loopback = h.dev_host
-        let mut services = st(store.find(
-            reader,
-            snap,
-            h.t.unsettled_services,
-            Included(clone(id)),
-            Included(clone(id)),
-        ))?
-        while let Some((_, service)) = st(store.next(reader, mut services))? {
-            if service.closed || option.is_none(effective_surface(config, service)) {
+        let loopback = h.dev_host
+        if loopback {
+            let mut visible = false
+            let mut services = st(store.find(
+                reader,
+                snap,
+                h.t.unsettled_services,
+                Included(clone(id)),
+                Included(clone(id)),
+            ))?
+            while let Some((_, service)) = st(store.next(reader, mut services))? {
+                if option.is_none(service_refusal(config, service)) {
+                    visible = true
+                    break
+                }
+            }
+            if !visible {
                 continue
             }
-            match view service.surface {
-                WireOnly(..) => {
-                    visible = true
-                },
-                BrowserAssets(..) => {
-                    if result.is_ok(browser_site(h, id, service.birth)) {
-                        // A reviewed Dev site also requires the supervised TLS Edge.
-                        // Never route it through the attached plaintext listener.
-                        loopback = false
-                        visible = true
-                    }
-                },
-            }
-            if visible && !loopback {
-                break
-            }
-        }
-        if !visible && replaced_site_waits(h, reader, snap, id)? {
-            loopback = false
-            visible = true
-        }
-        if !visible {
-            continue
         }
         let hub = hub_of(id, config)
         let Some(root) = st(store.get(reader, snap, h.t.groups, hub))? else {
@@ -677,6 +739,7 @@ fn table_with_kept_names(
             body_timeout_ms: None,
             headers: list.new(),
             strip_cookie: false,
+            protocols: Some(HttpAndWire),
         )
         let front = operator.Front(names: take names, forward: Http([take closed]))
         list.push(
@@ -731,7 +794,7 @@ fn edge_table(h: Host) -> Option[runner.EdgeRoutesTable] waits {
     let mut rows: List[runner.EdgeFeedRow] = list.new()
     for route in routes {
         for f in route.fronts {
-            // Only a live, incarnation-matched Bound authorizes a relay target.
+            // Only a live, incarnation-matched Bound authorizes a stream route target.
             if stream_front(f) && route.stream_listen == "" {
                 continue
             }
@@ -764,17 +827,13 @@ fn turned(mut h: Host, take out: List[launcher.Request]) -> List[launcher.Reques
         Ok(()) => {
             // A consent edit can sync its catalog ticket before returning here.
             // Settle all outstanding route changes before rechecking live readers.
+            sync_sites(mut h, mut reqs)
+            settle_sought(mut h, mut reqs)
             if h.routes_dirty {
                 sync_edge_routes(mut h, false, mut reqs)
             }
-            if map.len(h.guests) != 0u64 {
-                retire_guests(mut h)
-            }
             if map.len(h.calls.apps) != 0 {
                 app_cancel(mut h, None, false, mut reqs)
-            }
-            if map.len(h.front_relays) != 0u64 {
-                drive_front_wakes(mut h, mut reqs)
             }
             if map.len(h.reader_runs) != 0 {
                 withdraw_readers(mut h, mut reqs)
@@ -899,18 +958,22 @@ fn sync_edge_routes(mut h: Host, force: bool, mut out: List[launcher.Request]) w
     }
 }
 
-/// A public arrival names a registered group. A birth is reached only through what
-/// its holder published, never by its name.
+/// A public arrival names a registered group, or a birth whose holder published it.
 fn sought(mut h: Host, key: String, now: Now, mut out: List[launcher.Request]) waits {
     let finding: launcher.Finding = match group_row(h, key) {
-        Ok(
-            Some(g),
-        ) if option.is_none(g.retiring) && !group_is_place(g) && !place_key_named(key) => {
-            wake_for_arrival(mut h, key, g, now, mut out)
+        Ok(Some(g)) if option.is_none(g.retiring) => {
+            if group_is_place(g) || place_key_named(key) {
+                site_sought(mut h, key, g, now, mut out)
+            } else {
+                wake_for_arrival(mut h, key, g, now, mut out)
+            }
         },
         Ok(Some(_)) => Unregistered,
         Ok(None) => Unregistered,
         Error(_) => Unwakeable,
+    }
+    if let Waking = finding {
+        map.insert(mut h.sites.asked, string.from(key), ())
     }
     list.push(mut out, PlaceFound(string.from(key), finding, 0))
 }
@@ -939,13 +1002,7 @@ fn wake_for_arrival(
         }
     }
     match wake {
-        Ok(
-            (),
-        ) if option.is_some(run_gen(h, key))
-            || option.is_some(vol_read(h, key).class_install)
-            || option.is_some(vol_read(h, key).control)
-            || option.is_some(queued_at(h, key))
-            || place_asking(h, key) => Waking,
+        Ok(()) if place_coming(h, key) => Waking,
         Ok(()) => Unwakeable,
         Error(Unknown) => Unregistered,
         Error(Retiring) => Unregistered,
@@ -1162,826 +1219,4 @@ fn closed_listener(mut h: Host, g: launcher.Group) {
 
 fn bind_request(name: String, g: GroupRow) -> launcher.Request {
     Bind(group_of(name, g.incarnation), string.from(g.listen), string.from(g.stream_listen))
-}
-
-type SlotPlacement: send = PlacingSlots(List[Option[u64]], u64) | PlacedSlots(List[Option[u64]])
-
-type ManagedSlots: send {
-    opening: List[runner.FrontExport],
-    placement: SlotPlacement,
-}
-
-type FrontPhase: send =
-    FrontReserved(Option[Bytes])
-    | FrontDecided(runner.WireProof, Option[Bytes])
-    | FrontUpgraded(runner.WireProof)
-    | FrontAttached(runner.WireProof, Option[ManagedSlots])
-
-pub opaque type FrontOpen: send {
-    scope: ServiceScope,
-    // The Hub run asked last, and the generation of the run that decided. A new run makes its
-    // own grants, so its decision can name another instance than the owner record.
-    issuer: launcher.Child,
-    decided: u64,
-    admission: places.Admission,
-    owner: places.Owner,
-    challenge: runner.WireChallenge,
-    phase: FrontPhase,
-    drain_until: Option[u64],
-}
-
-fn front_proof(open: FrontOpen) -> Option[runner.WireProof] {
-    match view open.phase {
-        FrontReserved(_) => None,
-        FrontDecided(proof, _) | FrontUpgraded(proof) | FrontAttached(proof, _) => {
-            Some(clone(proof))
-        },
-    }
-}
-
-fn front_release(row: PlacesRow, group: GroupRow) -> Option[Bytes] {
-    match group_template(group) {
-        None => {
-            let image = view row.image?
-            if image.assembly != group.assembly || option.is_some(group.assets) {
-                return None
-            }
-            Some(clone(image.digest))
-        },
-        Some(selector) => {
-            let held = view row.published[held_template(row, selector)?]
-            if held.assembly != group.assembly
-                || launch_generation(group.assets) != held.generation {
-                return None
-            }
-            let Ok(description) = runner.decode_description(held.describe) else {
-                return None
-            }
-            let assets = match group.assets {
-                Some(found) => clone(found),
-                None => list.new(),
-            }
-            Some(runner.deployment_digest(description.digest, assets))
-        },
-    }
-}
-
-fn front_release_matches(row: PlacesRow, group: GroupRow, release: Bytes) -> bool {
-    let Some(launched) = front_release(row, group) else {
-        return false
-    }
-    launched == release
-}
-
-fn audience_refusal(peer: runner.WirePeer, surface: places.Surface) -> String {
-    match view surface {
-        WireOnly(_, _, _, origins) if !list.contains(origins, peer.origin) => {
-            "the surface does not list the request's Origin"
-        },
-        places.WireOnly(
-            ..,
-        ) => "the request is not for the authority, path and release of the surface",
-        BrowserAssets(..) => "the request is not for the published assets",
-    }
-}
-
-fn service_refusal(
-    row: PlacesRow,
-    service: BirthService,
-    group: GroupRow,
-    issuer: GroupRow,
-    class: PlacesId,
-    scope: ServiceScope,
-    peer: runner.WirePeer,
-) -> Option[String] {
-    if !row.open {
-        return Some("the Place's class is not open")
-    }
-    if option.is_some(group.retiring) {
-        return Some("the Place is retiring")
-    }
-    if option.is_some(issuer.retiring) {
-        return Some("the Hub is retiring")
-    }
-    if issuer.incarnation != service.issuer.incarnation
-        || service.issuer.name != hub_of(scope.class, row) {
-        return Some("another Hub published the Place")
-    }
-    if issuer.tenant != group.tenant {
-        return Some("the Hub and the Place belong to different tenants")
-    }
-    if service.activation != group.activation {
-        return Some("the Place was activated again after it was exposed")
-    }
-    if service.closed {
-        return Some("the publication has ended")
-    }
-    if service.publication != scope.publication {
-        return Some("the Place was exposed again after this opening began")
-    }
-    if peer.birth != scope.birth
-        || service.incarnation != scope.incarnation
-        || service.incarnation != group.incarnation
-        || !same_places(scope.class, class) {
-        return Some("the publication belongs to another Place")
-    }
-    if option.is_some(group.readers) {
-        return Some("the Place is a reader")
-    }
-    None
-}
-
-fn front_audience(row: PlacesRow, service: BirthService, peer: runner.WirePeer) -> Option[bool] {
-    let surface = effective_surface(row, service)?
-    match view row.line.ceiling.front {
-        Some(WireOnly(wake, ..)) if runner.wire_audience(peer, surface) => Some(wake),
-        Some(BrowserAssets(wake, ..)) if browser_audience(peer, surface) => Some(wake),
-        None | Some(operator.WireOnly(..) | operator.BrowserAssets(..)) => None,
-    }
-}
-
-const PLACE_CUTS_OVER: String = "a deploy is replacing the Place's release"
-
-fn approved_service(
-    h: Host,
-    scope: ServiceScope,
-    peer: runner.WirePeer,
-    draining: bool,
-) -> Result[(BirthService, GroupRow, bool), Refused] waits {
-    let reader = st(store.reader(h.db))?
-    let snap = store.snapshot(h.db)
-    let row = st(store.get(reader, snap, h.t.place_configs, scope.class))?
-        ?=> |_| Denied("the Place's class is gone")
-    let key = service_key(scope.class, peer.birth)
-    let service = st(store.get(reader, snap, h.t.place_services, key))?
-        ?=> |_| Denied("the Place is not exposed")
-    let group = st(store.get(reader, snap, h.t.groups, peer.birth))?
-        ?=> |_| Denied("no Place has the requested birth")
-    let Some(class) = group_config(group) else {
-        return Error(Denied("the requested birth is not a created Place"))
-    }
-    let wake = if draining {
-        false
-    } else {
-        if !front_release_matches(row, group, peer.release) {
-            return Error(Denied("the Place's release changed"))
-        }
-        front_audience(row, service, peer) ?=> |_| Denied(audience_refusal(peer, service.surface))
-    }
-    let issuer = st(store.get(reader, snap, h.t.groups, hub_of(scope.class, row)))?
-        ?=> |_| Denied("the Hub is gone")
-    if let Some(why) = service_refusal(row, service, group, issuer, class, scope, peer) {
-        return Error(Denied(why))
-    }
-    // A page under way still reads the files of the release it began with.
-    if peer.carrier != BrowserAsset && option.is_some(cut_of(h, peer.birth)) {
-        return Error(Denied(PLACE_CUTS_OVER))
-    }
-    Ok((take service, take group, wake))
-}
-
-pub fn front_open_wire(
-    mut h: Host,
-    peer: runner.WirePeer,
-    head: Bytes,
-    now_ms: u64,
-    deadline_ms: u64,
-) -> Result[(FrontOpen, Option[Bytes]), Refused] waits {
-    let opening = runner.wire_opening(head, peer) ?=> |why| Denied(runner.wire_upgrade_text(why))
-    let (take reply, take credential): (Option[Bytes], Option[Bytes]) = match take opening {
-        OpensSession(take reply, take credential) => (Some(take reply), take credential),
-        ReadsManifest(take credential) => (None, take credential),
-        PreflightsManifest => return Error(Denied("a manifest preflight opens nothing")),
-    }
-    let mut open = front_reserve(mut h, peer, now_ms, deadline_ms)?
-    open.phase = FrontReserved(take reply)
-    Ok((take open, take credential))
-}
-
-fn approved_peer(
-    mut h: Host,
-    peer: runner.WirePeer,
-) -> Result[(ServiceScope, BirthService, bool), Refused] waits {
-    let group = group_row(h, peer.birth)? ?=> |_| Denied("no Place has the requested birth")
-    let Some(class) = group_config(group) else {
-        return Error(Denied("the requested birth is not a created Place"))
-    }
-    let held = birth_service(h, class, peer.birth)? ?=> |_| Denied("the Place is not exposed")
-    let scope = ServiceScope(
-        class: clone(class),
-        birth: clone(peer.birth),
-        incarnation: held.incarnation,
-        publication: held.publication,
-    )
-    if option.is_some(cut_of(h, peer.birth)) {
-        return Error(Denied(PLACE_CUTS_OVER))
-    }
-    let (service, _, wake) = approved_service_cached(mut h, scope, peer)?
-    Ok((take scope, take service, wake))
-}
-
-/// Answers a preflight of a listed Origin for the manifest. It reserves, asks and wakes nothing.
-/// False when the head is not a preflight.
-fn front_preflight(mut h: Host, peer: runner.WirePeer, head: Bytes) -> Result[bool, Refused] waits {
-    let Ok(PreflightsManifest) = runner.wire_opening(head, peer) else {
-        return Ok(false)
-    }
-    let _ = approved_peer(mut h, peer)?
-    Ok(true)
-}
-
-/// Whether the page of a refused manifest read may read the refusal.
-fn front_page_listed(mut h: Host, id: u64, birth: String, head: Bytes) -> bool waits {
-    if !runner.reads_manifest(head) {
-        return false
-    }
-    let Ok((peer, None)) = observed_front(mut h, id, birth, head) else {
-        return false
-    }
-    result.is_ok(runner.wire_opening(head, peer)) && result.is_ok(approved_peer(mut h, peer))
-}
-
-fn front_reserve(
-    mut h: Host,
-    peer: runner.WirePeer,
-    now_ms: u64,
-    deadline_ms: u64,
-) -> Result[FrontOpen, Refused] waits {
-    let (scope, service, wake) = approved_peer(mut h, peer)?
-    let class = view scope.class
-    let generation = match serving_ready(h, peer.birth) {
-        Some(gen) => gen,
-        None if wake => 0u64,
-        None => return Error(Denied("the Place is asleep and its surface does not wake it")),
-    }
-    let hub_gen = match service.admission {
-        ByHub(_) => match hub_answers(h, service.issuer.name) {
-            Some(gen) => gen,
-            None if hub_returns(h, service.issuer.name) => 0u64,
-            None => return Error(Denied("the Hub is not serving")),
-        },
-        ChildManaged | Declared(_) => 0u64,
-    }
-    if deadline_ms <= now_ms || deadline_ms - now_ms > h.policy.admission_ms {
-        return Error(Denied("invalid opening deadline"))
-    }
-    let serial = front_owner_change(mut h, scope, ReserveOwner)?
-    Ok(FrontOpen(
-        scope: clone(scope),
-        issuer: child_of(service.issuer.name, service.issuer.incarnation, hub_gen),
-        decided: 0u64,
-        admission: clone(service.admission),
-        owner: places.Owner(instance: 0u64, generation: 0u64, owner: serial),
-        challenge: runner.WireChallenge(
-            peer: clone(peer),
-            publication: scope.publication,
-            owner: serial,
-            generation,
-            deadline_ms,
-        ),
-        phase: FrontReserved(None),
-        drain_until: None,
-    ))
-}
-
-/// Keeps a browser request in the host while a replaced publication is being exposed again.
-/// No owner is issued and no old publication is reserved until the new service is live.
-fn front_pending_exposure(
-    h: Host,
-    peer: runner.WirePeer,
-    now_ms: u64,
-    deadline_ms: u64,
-) -> Result[FrontOpen, Refused] waits {
-    let group = group_row(h, peer.birth)? ?=> |_| Denied("no Place has the requested birth")
-    let Some(class) = group_config(group) else {
-        return Error(Denied("the requested birth is not a created Place"))
-    }
-    let service = birth_service(h, class, peer.birth)? ?=> |_| Denied("the Place is not exposed")
-    let scope = ServiceScope(
-        class: clone(class),
-        birth: clone(peer.birth),
-        incarnation: service.incarnation,
-        publication: service.publication,
-    )
-    let hub_gen = match service.admission {
-        ByHub(_) => option.unwrap_or(hub_answers(h, service.issuer.name), 0u64),
-        ChildManaged | Declared(_) => 0u64,
-    }
-    if deadline_ms <= now_ms || deadline_ms - now_ms > h.policy.admission_ms {
-        return Error(Denied("invalid opening deadline"))
-    }
-    Ok(FrontOpen(
-        scope: clone(scope),
-        issuer: child_of(service.issuer.name, service.issuer.incarnation, hub_gen),
-        decided: 0u64,
-        admission: clone(service.admission),
-        owner: places.Owner(instance: 0u64, generation: 0u64, owner: 0u64),
-        challenge: runner.WireChallenge(
-            peer: clone(peer),
-            publication: scope.publication,
-            owner: 0u64,
-            generation: 0u64,
-            deadline_ms,
-        ),
-        phase: FrontReserved(None),
-        drain_until: None,
-    ))
-}
-
-pub fn front_owner(open: FrontOpen) -> (ServiceScope, places.Owner) {
-    (clone(open.scope), open.owner)
-}
-
-pub fn wire_challenge(open: FrontOpen) -> (launcher.Child, places.Admission, runner.WireChallenge) {
-    (clone(open.issuer), clone(open.admission), clone(open.challenge))
-}
-
-fn approved_service_key(
-    scope: ServiceScope,
-    peer: runner.WirePeer,
-) -> ((String, u64, String, String, u64, u64), runner.WirePeer) {
-    (
-        (
-            string.from(scope.class.root),
-            scope.class.generation,
-            string.from(scope.class.param),
-            string.from(scope.birth),
-            scope.incarnation,
-            scope.publication,
-        ),
-        clone(peer),
-    )
-}
-
-fn approved_service_cached(
-    mut h: Host,
-    scope: ServiceScope,
-    peer: runner.WirePeer,
-) -> Result[(BirthService, GroupRow, bool), Refused] waits {
-    ensure_serving_cache(mut h)
-    let key = approved_service_key(scope, peer)
-    if let Some(found) = map.get(h.serving_cache.approved, key) {
-        return clone(found)
-    }
-    let result = approved_service(h, scope, peer, false)
-    if map.len(h.serving_cache.approved) >= 256u64 {
-        h.serving_cache.approved = map.new()
-    }
-    map.insert(mut h.serving_cache.approved, take key, clone(result))
-    take result
-}
-
-fn front_current_with(
-    h: Host,
-    open: FrontOpen,
-    now_ms: u64,
-    service: BirthService,
-    take group: GroupRow,
-    wake: bool,
-) -> Result[(GroupRow, bool), Refused] {
-    if let Some(end) = open.drain_until {
-        if now_ms >= end {
-            return Error(Denied("the previous class ceiling has expired"))
-        }
-    }
-    if !list.contains(service.owners, open.owner) {
-        return Error(Denied("the connection's owner record was ended"))
-    }
-    if now_ms >= open.challenge.deadline_ms {
-        return Error(Denied("the opening passed its deadline"))
-    }
-    if let Some(decision) = front_proof(open) {
-        if now_ms >= decision.expires_ms {
-            return Error(Denied("the Hub's decision expired"))
-        }
-        if let Some(why) = front_grant_refusal(service, decision.grant, decision.rights) {
-            return Error(Denied(why))
-        }
-    }
-    if open.challenge.generation != 0u64 {
-        let live = vol_read(h, open.scope.birth)
-        let Some(Run(gen, phase: Ready(_), selected, ..)) = view live.run else {
-            return Error(Denied("the Place is not running"))
-        }
-        if gen != open.challenge.generation {
-            return Error(Denied("the Place was replaced by another run"))
-        }
-        if selected.assembly != group.assembly
-            || selected.activation != group.activation
-            || selected.generation != launch_generation(group.assets) {
-            return Error(Denied("the Place runs another release than the published one"))
-        }
-    }
-    Ok((take group, wake))
-}
-
-/// Why the Hub may not decide with this grant. The Hub's own grant gives what `places.grant`
-/// would give it for the publication now.
-fn decided_grant_refusal(
-    h: Host,
-    open: FrontOpen,
-    decision: runner.WireDecision,
-) -> Result[Option[String], Refused] waits {
-    let service = birth_service(h, open.scope.class, open.scope.birth)? ?=> |_| Unknown
-    if let (runner.FrontOwnGrant, ByHub(_)) = (view decision.grant, view service.admission) {
-        let row = places_config_row(h, open.scope.class)? ?=> |_| Unknown
-        if !root_permitted(row, Grant) {
-            return Ok(Some("the Hub has no right to grant access to this publication"))
-        }
-    }
-    Ok(front_grant_refusal(service, decision.grant, decision.rights))
-}
-
-fn front_current(h: Host, open: FrontOpen, now_ms: u64) -> Result[(GroupRow, bool), Refused] waits {
-    let (
-        service,
-        take group,
-        wake,
-    ) = approved_service(h, open.scope, open.challenge.peer, option.is_some(open.drain_until))?
-    front_current_with(h, open, now_ms, service, take group, wake)
-}
-
-fn front_current_cached(
-    mut h: Host,
-    open: FrontOpen,
-    now_ms: u64,
-) -> Result[(GroupRow, bool), Refused] waits {
-    if option.is_some(open.drain_until) {
-        return front_current(h, open, now_ms)
-    }
-    let (
-        service,
-        take group,
-        wake,
-    ) = approved_service_cached(mut h, open.scope, open.challenge.peer)?
-    front_current_with(h, open, now_ms, service, take group, wake)
-}
-
-fn front_dispatch_cached(
-    mut h: Host,
-    open: FrontOpen,
-    input: Option[runner.Frame],
-    now_ms: u64,
-) -> Result[(), Refused] waits {
-    let _ = front_current_cached(mut h, open, now_ms)?
-    let proof = match view open.phase {
-        FrontReserved(_) => return Error(Unknown),
-        FrontDecided(..) | FrontUpgraded(_) => return Error(Denied("Wire not attached")),
-        FrontAttached(proof, _) => proof,
-    }
-    if let Some(frame) = view input {
-        if !runner.wire_input_allowed(proof.rights, frame)
-            || !front_selected_input(open, proof, frame) {
-            return Error(Denied("operation outside Wire permission"))
-        }
-    }
-    Ok(())
-}
-
-// The trusted relay supplies the stamped responder and slot, never a peer assertion.
-pub fn front_decide(
-    mut h: Host,
-    mut open: FrontOpen,
-    source: launcher.Child,
-    slot: String,
-    decision: runner.WireDecision,
-    now: Now,
-) -> Result[List[launcher.Request], Refused] waits {
-    let ByHub(expected) = view open.admission else {
-        return Error(Denied("the surface has no Hub admission entry"))
-    }
-    let Serving(gen) = source.role else {
-        return Error(Denied("the Hub is not a serving run"))
-    }
-    if !launcher.same_child(source, open.issuer) || expected != slot {
-        return Error(Denied("the decision came from another Hub run or entry"))
-    }
-    if serving_ready(h, source.group.name) != Some(gen) {
-        return Error(Denied("the Hub was replaced by another run"))
-    }
-    accept_front(mut h, mut open, decision, now)
-}
-
-fn serving_run(child: launcher.Child) -> u64 {
-    if let Serving(gen) = child.role {
-        gen
-    } else {
-        0u64
-    }
-}
-
-/// The earlier decision as a later one must repeat it. Another run of the Hub may name its own
-/// instance, but the caller and the rights stay.
-fn comparable_decision(
-    open: FrontOpen,
-    take prior: Option[runner.WireProof],
-    next: runner.WireDecision,
-) -> Option[runner.WireProof] {
-    let Some(take held) = prior else {
-        return None
-    }
-    let mut old = held
-    if open.decided != serving_run(open.issuer) {
-        old.instance = runner.front_grant_instance(next.challenge, next.grant)
-        old.grant = clone(next.grant)
-    }
-    Some(take old)
-}
-
-fn accept_front(
-    mut h: Host,
-    mut open: FrontOpen,
-    decision: runner.WireDecision,
-    now: Now,
-) -> Result[List[launcher.Request], Refused] waits {
-    let (prior, response): (Option[runner.WireProof], Option[Bytes]) = match view open.phase {
-        FrontReserved(response) => (None, clone(response)),
-        FrontDecided(proof, response) => (Some(clone(proof)), clone(response)),
-        FrontUpgraded(_) | FrontAttached(..) => {
-            return Error(Denied("the connection already has its decision"))
-        },
-    }
-    if open.owner.generation != 0u64 {
-        return Error(Denied("the connection already has its decision"))
-    }
-    if let Some(why) = decided_grant_refusal(h, open, decision)? {
-        return Error(Denied(why))
-    }
-    if let ByHub(_) = open.admission {
-        let held = comparable_decision(open, clone(prior), decision)
-        if let Some(
-            why,
-        ) = runner.wire_decision_refusal(open.challenge, decision, held, now.wall_ms) {
-            return Error(Denied(why))
-        }
-    }
-    let (group, wake) = front_current_cached(mut h, open, now.wall_ms)?
-    let selected = front_selection(h, open, decision)?
-    let cold = open.challenge.generation == 0u64
-    if cold && !wake {
-        return Error(Denied("the Place is asleep and its surface does not wake it"))
-    }
-    if cold && option.is_some(prior) {
-        return Error(Denied("the wake decision was already used"))
-    }
-    let first = open.owner.instance == 0u64
-    let next = places.Owner(
-        instance: if first {
-            runner.front_grant_instance(decision.challenge, decision.grant)
-        } else {
-            open.owner.instance
-        },
-        generation: open.challenge.generation,
-        owner: open.owner.owner,
-    )
-    let _ = front_owner_change(
-        mut h,
-        open.scope,
-        ReplaceOwner(open.owner, next, clone(decision.grant), decision.rights),
-    )?
-    open.owner = next
-    open.decided = serving_run(open.issuer)
-    open.phase = FrontDecided(take selected, take response)
-    let mut out: List[launcher.Request] = list.new()
-    if cold {
-        let Waking = wake_for_arrival(mut h, open.scope.birth, group, now, mut out) else {
-            return Error(Denied("the Place could not be started"))
-        }
-    }
-    Ok(take out)
-}
-
-pub fn front_after_wake(h: Host, mut open: FrontOpen, now_ms: u64) -> Result[(), Refused] waits {
-    if open.challenge.generation != 0u64 || open.owner.instance == 0u64 {
-        return Error(Denied("missing wake decision"))
-    }
-    open
-        .challenge
-        .generation = serving_ready(h, open.scope.birth)
-        ?=> |_| Denied("the Place is not serving after its start")
-    let _ = front_current(h, open, now_ms)?
-    Ok(())
-}
-
-fn front_decided_current(
-    h: Host,
-    open: FrontOpen,
-    connection: u64,
-    now_ms: u64,
-) -> Result[(), Refused] waits {
-    let _ = front_current(h, open, now_ms)?
-    if let FrontReserved(..) = view open.phase {
-        return Error(Denied("the Hub has not decided"))
-    }
-    let FrontDecided(proof, _) = view open.phase else {
-        return Error(Denied("the connection was already upgraded"))
-    }
-    if open.owner.generation == 0u64
-        || proof.challenge != open.challenge
-        || connection != open.challenge.peer.connection {
-        return Error(Denied("the decision is for another connection or run"))
-    }
-    Ok(())
-}
-
-pub fn front_upgrade_response(
-    h: Host,
-    mut open: FrontOpen,
-    connection: u64,
-    now_ms: u64,
-) -> Result[Bytes, Refused] waits {
-    front_decided_current(h, open, connection, now_ms)?
-    let FrontDecided(
-        take proof,
-        take response,
-    ) = replace(mut open.phase, FrontReserved(None)) else {
-        return Error(Denied("the connection was already upgraded"))
-    }
-    let Some(take reply) = take response else {
-        open.phase = FrontDecided(take proof, None)
-        return Error(Denied("the opening has no upgrade reply"))
-    }
-    open.phase = FrontUpgraded(take proof)
-    Ok(take reply)
-}
-
-pub fn front_hello(
-    h: Host,
-    mut open: FrontOpen,
-    peer: runner.WirePeer,
-    hello: runner.Frame,
-    now_ms: u64,
-) -> Result[runner.WireProof, Refused] waits {
-    let _ = front_current(h, open, now_ms)?
-    let proof = match view open.phase {
-        FrontReserved(_) => return Error(Denied("no final decision")),
-        FrontUpgraded(proof) => clone(proof),
-        FrontDecided(..) | FrontAttached(..) => {
-            return Error(Denied("the connection does not wait for a Hello"))
-        },
-    }
-    if open.owner.generation == 0u64
-        || proof.challenge != open.challenge
-        || peer != open.challenge.peer {
-        return Error(Denied("the Hello came on another connection than the Hub decided for"))
-    }
-    if !runner.wire_hello_allowed(proof.rights, hello) {
-        return Error(Denied("the Hub's rights do not allow this Hello"))
-    }
-    let managed = match view open.admission {
-        ByHub(_) | Declared(_) => {
-            let Hello(wants, _, None, _) = view hello else {
-                return Error(Denied(
-                    "the Hello resumes from a bookmark, which a managed session does not support",
-                ))
-            }
-            let slots = front_slots(proof, wants)
-            let placement = if list.is_empty(slots) {
-                PlacedSlots(take slots)
-            } else {
-                PlacingSlots(take slots, 0u64)
-            }
-            Some(ManagedSlots(opening: clone(proof.permitted), placement: take placement))
-        },
-        ChildManaged => None,
-    }
-    open.phase = FrontAttached(clone(proof), take managed)
-    Ok(take proof)
-}
-
-pub fn front_dispatch(
-    h: Host,
-    open: FrontOpen,
-    input: Option[runner.Frame],
-    now_ms: u64,
-) -> Result[(), Refused] waits {
-    let _ = front_current(h, open, now_ms)?
-    let proof = match view open.phase {
-        FrontReserved(_) => return Error(Unknown),
-        FrontDecided(..) | FrontUpgraded(_) => return Error(Denied("Wire not attached")),
-        FrontAttached(proof, _) => proof,
-    }
-    if let Some(frame) = view input {
-        if !runner.wire_input_allowed(proof.rights, frame)
-            || !front_selected_input(open, proof, frame) {
-            return Error(Denied("operation outside Wire permission"))
-        }
-    }
-    Ok(())
-}
-
-pub fn front_released(mut h: Host, take open: FrontOpen) -> Result[(), Refused] waits {
-    let _ = front_owner_change(mut h, open.scope, ReleaseOwner(open.owner))?
-    Ok(())
-}
-
-pub fn front_child_wake(
-    mut h: Host,
-    mut open: FrontOpen,
-    instance: u64,
-    now: Now,
-) -> Result[List[launcher.Request], Refused] waits {
-    if open.admission != ChildManaged
-        || open.challenge.generation != 0u64
-        || open.owner.instance != 0u64 {
-        return Error(Denied("not a cold child-managed opening"))
-    }
-    let (group, wake) = front_current_cached(mut h, open, now.wall_ms)?
-    if !wake {
-        return Error(Denied("public wake denied"))
-    }
-    let (service, _, _) = approved_service(h, open.scope, open.challenge.peer, false)?
-    let rights = service_grant(service, instance) ?=> |_| Unknown
-    let next = places.Owner(instance, generation: 0u64, owner: open.owner.owner)
-    let _ = front_owner_change(
-        mut h,
-        open.scope,
-        ReplaceOwner(open.owner, next, runner.FrontNamedGrant(instance), rights),
-    )?
-    open.owner = next
-    let mut out: List[launcher.Request] = list.new()
-    let Waking = wake_for_arrival(mut h, open.scope.birth, group, now, mut out) else {
-        return Error(Busy(0u64))
-    }
-    Ok(take out)
-}
-
-pub fn front_child_decide(
-    mut h: Host,
-    mut open: FrontOpen,
-    source: launcher.Child,
-    decision: runner.WireDecision,
-    now_ms: u64,
-) -> Result[(), Refused] waits {
-    let (group, _) = front_current(h, open, now_ms)?
-    let gen = open.challenge.generation
-    let FrontReserved(response) = view open.phase else {
-        return Error(Denied("unmatched child decision"))
-    }
-    if open.admission != ChildManaged
-        || gen == 0u64
-        || !launcher.same_child(source, child_of(open.scope.birth, group.incarnation, gen)) {
-        return Error(Denied("unmatched child decision"))
-    }
-    if let Some(why) = runner.wire_decision_refusal(open.challenge, decision, None, now_ms) {
-        return Error(Denied(why))
-    }
-    let selected = front_selection(h, open, decision)?
-    let next = places.Owner(
-        instance: runner.front_grant_instance(decision.challenge, decision.grant),
-        generation: gen,
-        owner: open.owner.owner,
-    )
-    let _ = front_owner_change(
-        mut h,
-        open.scope,
-        ReplaceOwner(open.owner, next, clone(decision.grant), decision.rights),
-    )?
-    open.owner = next
-    let saved_response = clone(response)
-    open.phase = FrontDecided(take selected, take saved_response)
-    Ok(())
-}
-
-pub fn front_renew(
-    h: Host,
-    mut open: FrontOpen,
-    source: launcher.Child,
-    slot: String,
-    decision: runner.WireDecision,
-    now_ms: u64,
-) -> Result[(), Refused] waits {
-    let _ = front_current(h, open, now_ms)?
-    let ByHub(expected) = view open.admission else {
-        return Error(Denied("expected Hub renewal"))
-    }
-    let Serving(gen) = source.role else {
-        return Error(Denied("expected serving issuer"))
-    }
-    let FrontAttached(prior, managed) = view open.phase else {
-        return Error(Denied("unmatched renewal"))
-    }
-    let deadline = decision.challenge.deadline_ms
-    let mut challenge = clone(open.challenge)
-    challenge.deadline_ms = deadline
-    if !launcher.same_child(source, open.issuer)
-        || expected != slot
-        || serving_ready(h, source.group.name) != Some(gen)
-        || deadline <= open.challenge.deadline_ms
-        || deadline - now_ms > h.policy.admission_ms {
-        return Error(Denied("unmatched renewal"))
-    }
-    if let Some(why) = decided_grant_refusal(h, open, decision)? {
-        return Error(Denied(why))
-    }
-    let held = comparable_decision(open, Some(clone(prior)), decision)
-    if let Some(why) = runner.wire_decision_refusal(challenge, decision, held, now_ms) {
-        return Error(Denied(why))
-    }
-    let selected = front_selection(h, open, decision)?
-    let kept = clone(managed)
-    open.challenge = take challenge
-    open.decided = gen
-    open.phase = FrontAttached(take selected, take kept)
-    Ok(())
 }

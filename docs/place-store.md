@@ -250,7 +250,7 @@ Step 5 is safe even if the store now holds more than the normal limit. A store a
 ## Backup, restore and operator commands
 
 - **Backup (`hirsel store backup`):** Locks an offline Directory (or routes online through a running host via `--state DIR --group NAME[@INCARNATION]` without stopping the Place), verifies packs, graph and journal, seals the capture under custody, and prints `backup <store id> head <H> pointer <sequence>:<digest>`.
-- **Restore (`hirsel store restore`):** Verifies a sealed backup (matching custody anchor or `--pointer`) or Bucket Place source, resolves `--target` (`latest`, version, or timestamp), and writes a reviewable plan with `--plan`. Approving the plan via `hirsel op decide` **publishes a fresh child Place** with a new random `StoreId` and immutable `RESTORE_ORIGIN` provenance. It never overwrites or rolls back the original Place in place.
+- **Restore (`hirsel store restore`):** Verifies a sealed backup (matching custody anchor or `--pointer`) or Bucket Place source, resolves `--target` (`latest`, version, or timestamp), and writes a reviewable plan with `--plan`. Approving the plan via `hirsel op decide` **publishes a new Place** with a new random `StoreId` and immutable `RESTORE_ORIGIN` provenance. It never overwrites or rolls back the original Place in place.
 
 | Command | Purpose |
 | --- | --- |
@@ -262,7 +262,7 @@ Step 5 is safe even if the store now holds more than the normal limit. A store a
 | `hirsel store verify DIR [--release EXE]` | Verify packs, checkpoint graph and journal on a copy; `--release` also checks every index against its extractors |
 | `hirsel store repair DIR --release EXE` or `hirsel store repair DIR --from SRC --custody C` | Rebuild drifted/unbuilt indexes or repair damaged packs from a verified backup |
 | `hirsel store backup DIR TARGET --custody C` | Capture and seal a verified backup (or `hirsel store backup --state DIR --group NAME[@INCARNATION] TARGET` online) |
-| `hirsel store restore --from SRC --target SEL --to DEST --plan` | Plan a point-in-time restore into a fresh child Place; execute with `hirsel op decide` |
+| `hirsel store restore --from SRC --target SEL --to DEST --plan` | Plan a point-in-time restore into a new Place; execute with `hirsel op decide` |
 | `hirsel store rehearse DIR --release EXE` | Preview schema evolution plan, refusals (`SE101`–`SE304`) and rollback verdict |
 | `hirsel store snapshot DIR --release EXE -o FILE` | Export a row-free `CatalogSnapshot` for offline rehearsal |
 | `hirsel store horizon SOURCE` | Inspect retained history horizons and retention floors |

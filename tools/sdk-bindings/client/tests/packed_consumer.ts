@@ -48,7 +48,7 @@ const payload = produced.subarray(4, replyEnd);
 const recoveredEnd = replyEnd + 4 + produced.readUInt32LE(replyEnd);
 const recoveredPayload = produced.subarray(replyEnd + 4, recoveredEnd);
 const batch = produced.subarray(recoveredEnd);
-const caller = {issuer: 2, subject: new Uint8Array(16).fill(1)};
+const caller = {issuer: 3, subject: new Uint8Array(16).fill(1)};
 let diagnostic: (error: Error) => void = console.error;
 
 // MemoryStorage hands every caller a mutable working shell while keeping the committed shell
@@ -641,7 +641,7 @@ try {
   // carry the 16 incarnation bytes in order.
   const a: [bigint, bigint] = [0x0807060504030201n, 0x100f0e0d0c0b0a09n], aHex = '0102030405060708090a0b0c0d0e0f10';
   const b: [bigint, bigint] = [0xf0n, 0x0fn << 56n], bHex = 'f000000000000000000000000000000f';
-  const other = {issuer: 2, subject: new Uint8Array(16).fill(3)};
+  const other = {issuer: 3, subject: new Uint8Array(16).fill(3)};
   const changes: string[] = [];
   const life = api.room.modules.packed_consumer.entries.packed_room(undefined, {
     onPeers: (peers, c) => changes.push(`${c.incarnation === aHex ? 'A' : c.incarnation === bHex ? 'B' : '?'}@${c.revision ?? '-'}`

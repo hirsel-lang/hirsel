@@ -252,9 +252,79 @@ fn fenced(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
         return
     }
     match catalog_roots(h, now.wall_ms / 1000u64) {
-        Ok(take roots) => list.push(mut out, Collect(take roots, h.policy.publication_grace_s)),
+        Ok(take roots) => match catalog_packages(h) {
+            Ok(
+                take packages,
+            ) => list.push(
+                mut out,
+                Collect(take roots, take packages, h.policy.publication_grace_s),
+            ),
+            Error(_) => list.push(mut out, CollectAbort),
+        },
         Error(_) => list.push(mut out, CollectAbort),
     }
+}
+
+/// The library packages that a sweep keeps: those that an installed or approved Places line lists,
+/// and those that a held template, an open upload or an unfinished publication uses.
+fn catalog_packages(h: Host) -> Result[List[Inline[u8, 32]], String] waits {
+    let reader = result.unwrap(store.reader(h.db))
+    let snap = store.snapshot(h.db)
+    let mut kept: Map[Inline[u8, 32], ()] = map.new()
+    for upload in h.asset_uploads {
+        keep_packages(mut kept, upload.packages)
+    }
+    let mut pending = store.scan(reader, snap, h.t.pending_publications, Unbounded, Unbounded)
+        ?=> |_| "pending publications"
+    while let Some((_, id)) = store.next(reader, mut pending) ?=> |_| "pending publications" {
+        let Ok(Some(publication)) = store.get(reader, snap, h.t.publications, id) else {
+            return Error("publication receipt")
+        }
+        keep_packages(mut kept, publication.packages)
+    }
+    let mut lines = store.scan(reader, snap, h.t.place_configs, Unbounded, Unbounded)
+        ?=> |_| "classes"
+    while let Some((_, c)) = store.next(reader, mut lines) ?=> |_| "classes" {
+        if c.open {
+            keep_approved(mut kept, c.line.code)?
+        }
+        for held in c.published {
+            keep_packages(mut kept, held.package_roots)
+        }
+    }
+    let mut requests = store.scan(reader, snap, h.t.requests, Unbounded, Unbounded)
+        ?=> |_| "requests"
+    while let Some((_, r)) = store.next(reader, mut requests) ?=> |_| "requests" {
+        if let (Done(_), _) | (_, None) = (view r.status, view r.class_approval) {
+            continue
+        }
+        let Some(BeginAsk(_, _, _, _, _, spec, _)) = decode_deploy(r.begin) else {
+            return Error("class proposal")
+        }
+        for line in spec.classes {
+            keep_approved(mut kept, line.code)?
+        }
+    }
+    let mut packages: List[Inline[u8, 32]] = list.with_capacity(map.len(kept))
+    for (root, _) in kept {
+        list.push(mut packages, root)
+    }
+    Ok(take packages)
+}
+
+fn keep_packages(mut kept: Map[Inline[u8, 32], ()], roots: List[Inline[u8, 32]]) {
+    for root in roots {
+        map.insert(mut kept, root, ())
+    }
+}
+
+fn keep_approved(mut kept: Map[Inline[u8, 32], ()], code: operator.Code) -> Result[(), String] {
+    if let Published(roots, _) = code {
+        for root in roots {
+            map.insert(mut kept, inline_hash(root) ?=> "package root", ())
+        }
+    }
+    Ok(())
 }
 
 fn recovery_candidate(recovery: Option[Recovery]) -> Option[Bytes] {
@@ -465,6 +535,7 @@ fn select_release(
                     has_seed: selection.has_seed,
                     called: clone(selection.called),
                 )
+                place.serves = clone(built.serves)
                 g.place = Some(place)
             }
         }
@@ -474,6 +545,11 @@ fn select_release(
     if held_new && !new {
         forget_input(mut g)
         restore_allowances(mut tx, t, mut g, d)?
+        // The Place left the release that its saved code names.
+        if let Some(mut place) = replace(mut g.place, None) {
+            place.serves = None
+            g.place = Some(place)
+        }
         if let Some(prior) = view prior_retained {
             if prior.assets == d.old_assets {
                 g.asset_manifest = clone(prior.asset_manifest)

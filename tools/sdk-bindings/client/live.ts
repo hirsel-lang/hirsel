@@ -52,13 +52,6 @@ export class Client extends Session implements EventTransport {
   static async open(options: Options): Promise<Client> {
     if (options.durable !== undefined && typeof options.durable !== 'boolean') throw new ClientError('InvalidDurability');
     if (options.retain !== undefined && !['none', 'transport-errors', 'all'].includes(options.retain)) throw new ClientError('InvalidRetention');
-    if (options.managed !== undefined && typeof options.managed !== 'boolean') throw new ClientError('InvalidAdmission');
-    if (options.managed && options.wants.some((_, i) => {
-      const limit = options.stubs?.[i]?.argsMax;
-      return typeof limit !== 'bigint' || limit < 0n;
-    })) throw new ClientError('MissingArgumentLimit', 'Managed entries require argsMax from their manifest');
-    if (options.managed && options.frame) throw new ClientError('ManagedFrameGiven',
-      'ManagedFrameGiven: a managed open uses the managed wire frame codec; remove the `frame` option');
     if (options.kinds.length !== options.wants.length || options.wants.some((want, i) =>
       (options.kinds[i] === 'transact') !== (want.recovery?.tag === 'Some')) ||
       (options.stubs !== undefined && options.stubs.length !== options.wants.length))
@@ -77,8 +70,8 @@ export class Client extends Session implements EventTransport {
       // A stored intent whose entry the loaded bindings do not name is sent as stored, so its
       // entry joins the Hello and the Place answers for it (CLIENT-SPEC §6 "Entries").
       const wants = options.wants.map(copyWant), kinds = [...options.kinds];
-      if (!options.managed) for (const {want, managedScope} of Object.values(state.queue)) {
-        if (managedScope === undefined && indexWants(wants)(want) === undefined) {
+      for (const {want} of Object.values(state.queue)) {
+        if (indexWants(wants)(want) === undefined) {
           wants.push(copyWant(want)); kinds.push('transact');
         }
       }
@@ -89,14 +82,13 @@ export class Client extends Session implements EventTransport {
       const bindingFor = indexBindings(aliasWants(options.wants, kernel.findWant), kinds, wants);
       const refusal = openRefusal(kernel.capabilities, config);
       if (refusal) throw new ClientError(refusal.tag);
-      if (options.managed && reset) await options.storage.write(state);
-      const {lanes, lost} = options.managed ? {lanes: [], lost: []} : await loadLanes(options, bindingFor, leased, state, reset);
+      const {lanes, lost} = await loadLanes(options, bindingFor, leased, state, reset);
       const client = new this(options, state, wants, bindingFor, lanes, settings, kernel);
       const opened = client.reduce({tag: 'Host', value: {tag: 'Open', value: config}});
-      const {fates, changed} = options.managed ? {fates: [], changed: false} : await client.restore(state);
+      const {fates, changed} = await client.restore(state);
       if (changed) await options.storage.write(state);
       // A new recovery scope keeps no snapshot of the old one (CLIENT-SPEC §6 "Image snapshot").
-      if (reset && !options.managed) await options.storage.clearImages();
+      if (reset) await options.storage.clearImages();
       await lock.release();
       // Calls a previous session left in flight without a stored key end here, in the session stream.
       // A reset installation lost every stored key, so its unknown work has no intent to name.
@@ -126,7 +118,7 @@ export class Client extends Session implements EventTransport {
     this.intentsChanged();
     return {fates, changed: Object.keys(edits).length > 0};
   }
-  /** Resolves after storage opens. A managed client waits for admission before adopting queues. */
+  /** Resolves after storage opens. */
   whenOpen(): Promise<void> {
     return this.state === 'StorageUnavailable' ? Promise.reject(new ClientError('StorageUnavailable')) : Promise.resolve();
   }
@@ -136,10 +128,6 @@ export class Client extends Session implements EventTransport {
       if (!current(this.phase, scope)) return;
       switch (action.tag) {
         case 'State':
-          if (action.state === 'Ready' && this.authority?.recovery) {
-            await this.installation(async state => { await this.restore(state); });
-            if (!current(this.phase, scope) || !this.socket) return;
-          }
           this.setState(action.state);
           break;
         case 'CancelTimers':
@@ -149,7 +137,7 @@ export class Client extends Session implements EventTransport {
           this.timer = this.stableTimer = undefined;
           for (const lane of this.lanes.values()) lane.retry = undefined;
           break;
-        case 'ClearSubscriptions': this.publications.invalidate(!this.managed && ['Losing', 'Backoff', 'Opening'].includes(scope.tag)); break;
+        case 'ClearSubscriptions': this.publications.invalidate(['Losing', 'Backoff', 'Opening'].includes(scope.tag)); break;
         case 'CloseSocket': {
           this.cancelIdle();
           const socket = this.socket;
@@ -158,7 +146,6 @@ export class Client extends Session implements EventTransport {
           for (const id of this.local.keys()) void this.finishLocal(id, {tag: 'LocallyUnknown'});
           for (const lane of this.lanes.values()) { lane.abort?.abort(); lane.abort = undefined; }
           socket?.close();
-          if (this.managed) await this.leaveAdmission();
           void this.complete(action.effect!.operation, {tag: 'Done'});
           break;
         }
@@ -246,9 +233,7 @@ export class Client extends Session implements EventTransport {
     const [caller, wireEpoch, grant, frameMax, , , , , now, retention] = frame.values;
     if (!validCaller(caller) || !u64(wireEpoch) || !Number.isInteger(frameMax) || frameMax < callHeader ||
         !u64(now) || !u64(retention)) { await this.incompatible(1007, epoch); return; }
-    if (this.managed) {
-      if (!this.acceptAdmission(frame)) { await this.incompatible(1008, epoch); return; }
-    } else if (!sameCaller(this.caller, caller)) {
+    if (!sameCaller(this.caller, caller)) {
       // A kept image held through the reconnect belongs to the last bound Caller.
       this.publications.invalidate();
       await this.installation(async state => {
@@ -326,10 +311,7 @@ export class Client extends Session implements EventTransport {
   }
   /** Deletes a retained intent. Rejects with `ClientError('NotRetained')` for any other. */
   acknowledge(intent: bigint): Promise<void> {
-    return this.enqueue(() => {
-      if (this.managed && !this.canCall()) throw new ClientError('NotRetained');
-      return this.queues.acknowledge(intent);
-    });
+    return this.enqueue(() => this.queues.acknowledge(intent));
   }
   observe(listener: (unit: Publication) => void): () => void {
     return this.publications.observe(listener);
@@ -340,7 +322,6 @@ export class Client extends Session implements EventTransport {
    * `ClientError('LatestOutstanding')`.
    */
   latest(stream: StreamId): void {
-    if (this.managed && (!this.canCall() || !this.authority?.recovery)) throw new ClientError('RecoveryDenied');
     const {refusal, effects} = this.reduce({tag: 'Host', value: {tag: 'Latest', value: stream}});
     if (refusal.tag === 'Some') throw new ClientError('LatestOutstanding');
     for (const {operation, request} of effects) {
@@ -391,21 +372,6 @@ export class Client extends Session implements EventTransport {
     return this.queueCall(want, emptyBytes, readHttp,
       undefined, {...request});
   }
-  private managedSize(slot: number, length: number, header?: number): WindowRefused | undefined {
-    if (!this.managed) return;
-    const max = Number(this.options.stubs![slot].argsMax!);
-    if (length > max) return new WindowRefused(length, max, 'args_max');
-    const window = this.window;
-    if (!window) return;
-    if (length > window.argumentMax) return new WindowRefused(length, window.argumentMax, 'session budget');
-    if (header === undefined) {
-      const available = Math.max(0, window.frameMax - 28);
-      if (length > available) return new WindowRefused(length, available, 'Subscribe argument');
-    } else {
-      const charge = startCost(length, header, window.frameMax);
-      if (charge > window.itemMax) return new WindowRefused(charge, window.itemMax, 'call item');
-    }
-  }
   private queueCall<R>(want: Want, args: Uint8Array, decode: (bytes: Uint8Array) => R, options?: CallOptions,
     http?: HttpRequest): PendingCall<Outcome<R>> {
     const signal = options?.signal, key = options?.queue ?? '';
@@ -415,14 +381,9 @@ export class Client extends Session implements EventTransport {
       intent = this.intentPrefix | BigInt(seq);
       slotHint = seq & 63;
     } else intent = this.mintIntent();
-    if (!this.canCall()) return refused<R>(intent, new ClientError('CallDenied'));
     const binding = http ? undefined : this.bindingFor(want);
     if (options?.durable !== undefined && typeof options.durable !== 'boolean') return refused<R>(intent, new ClientError('InvalidDurability'));
     const stored = binding?.kind === 'transact' && (options?.durable ?? this.options.durable ?? true);
-    if (binding && this.managed) {
-      const problem = this.managedSize(binding.slot, args.byteLength, stored ? queueHeader(want) : binding.once ? 32 : 48);
-      if (problem) return refused<R>(intent, problem);
-    }
     if (stored && options?.queue !== undefined && (typeof key !== 'string' || key === '' || (key.length > 21 && (key.length > 64 || textEncoder.encode(key).length > 64))))
       throw new RangeError('SDK call option queue must be a string of 1 through 64 UTF-8 bytes');
     if (signal?.aborted) return refused<R>(intent, signal.reason);
@@ -512,7 +473,7 @@ export class Client extends Session implements EventTransport {
     this.schedulePump();
   }
   protected pump(): void | Promise<void> {
-    if (this.phase.tag !== 'Ready' || !this.window || !this.canCall()) return;
+    if (this.phase.tag !== 'Ready' || !this.window) return;
     const {epoch} = this.phase, window = this.window;
     if (this.queues.deadlines.dueClock(this.clock)) return this.sweepThenPump(epoch, window);
     return this.pumpAfterSweep(epoch, window);
@@ -609,9 +570,9 @@ export class Client extends Session implements EventTransport {
         if (before.id === undefined) {
           const id = mintStream(this.keyed.now()), stream = streamHex(id);
           const record = {...before, id, minter: this.installationId};
-          record.pending = pendingFor(record, call, this.installationId, this.managed);
+          record.pending = pendingFor(record, call, this.installationId);
           (claimed ??= []).push({lane, stream, lease: await claimStream(this.options.storage, state!, lane.stream, stream, record, false)});
-        } else edits[lane.stream] = {...before, pending: pendingFor(before, call, this.installationId, this.managed)};
+        } else edits[lane.stream] = {...before, pending: pendingFor(before, call, this.installationId)};
         ready.push(lane);
       }
       if (state) {
@@ -897,10 +858,8 @@ export class Client extends Session implements EventTransport {
   private async fence(outcome: 'LocallyUnknown' | 'RequestMismatch', lane?: Lane, epoch = this.phase.epoch): Promise<void> {
     await this.installation(async state => {
       if (!current(this.phase, {epoch})) return;
-      if (!this.managed) {
-        await this.writeStorage(fresh(state.installation));
-        await this.snapshots.clear();
-      }
+      await this.writeStorage(fresh(state.installation));
+      await this.snapshots.clear();
       if (lane?.record.pending && outcome === 'RequestMismatch') {
         this.finish(lane, {tag: 'Refused', value: {tag: 'RequestMismatch'}});
         const {pending, ...record} = lane.record;
@@ -912,11 +871,6 @@ export class Client extends Session implements EventTransport {
   subscribe(want: Want, args: Uint8Array): Subscription;
   subscribe<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, decode: SubscriptionCodec<V, Slots, Keys>, feed?: FeedSpec): Subscription<V, Slots, Keys>;
   subscribe<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, decode?: SubscriptionCodec<V, Slots, Keys>, feed?: FeedSpec): Subscription<V, Slots, Keys> {
-    if (this.managed) {
-      const slot = this.kernel.findWant(want);
-      const problem = slot === undefined ? undefined : this.managedSize(slot, args.byteLength);
-      if (problem) throw problem;
-    }
     const {handle, sub, fresh} = this.subscriptions.open(want, args, decode);
     if (feed) this.feeds.attach(handle, feed);
     if (fresh) this.restoreImage(sub);
@@ -939,11 +893,6 @@ export class Client extends Session implements EventTransport {
     }
   }
   protected subscribeAll(): Promise<void> {
-    if (this.managed) for (const sub of this.subscriptions.entries) {
-      const slot = this.kernel.findWant(sub.want);
-      const problem = slot === undefined ? undefined : this.managedSize(slot, sub.args.byteLength);
-      if (problem) this.endInterest(sub, problem.message);
-    }
     return this.subscriptions.sendPending(() => this.phase.tag === 'Ready',
       sub => this.reduce({tag: 'Host', value: {tag: 'Subscribe', values: [sub.handle, sub.want, sub.args]}}).effects[0],
       (frame, operation) => this.send(frame, this.phase.epoch, operation), () => this.incompatible(1008));

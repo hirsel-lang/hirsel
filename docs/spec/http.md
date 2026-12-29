@@ -679,7 +679,15 @@ case folding and exact port spelling. A malformed entry returns its index.
 `*` matches any supplied value. A host wildcard in `https://*.example:443`
 matches one or more labels below `example`. A missing field passes a list
 only when `require_origin` is false. Repeated fields and denied origins get
-403 before 101. Ordinary HTTP requests follow the route's own rules.
+403 before 101. Absence of Origin establishes no identity. Wire takes an
+explicit upgrade credential, never an ambient cookie or forwarded identity.
+
+Runner checks a supplied Origin on the Wire manifest against the configured
+policy. A permitted page can preflight a GET with `Authorization`. A manifest
+read by that page checks its credential independently of the next upgrade.
+A GET or HEAD without Origin reads the running Place's public description.
+The response carries `Cache-Control: no-store`. Ordinary HTTP handlers own
+their cookie sessions, cross-origin policy and request forgery checks.
 
 ### HTTP-11: Router and raw handlers
 
@@ -1370,6 +1378,33 @@ use publisher credit and have no producer task or producer-owned event.
 
 ## 3. Runner bindings
 
+### Serving a Place
+
+A Place serves the same routes and entries whether it starts with the App or
+from a call to `places.ensure`, in a process or in a pool. The [site](app.md#app-7-interfaces-and-sites)
+selects the Place and protocols. Runner uses the serving generation's
+`PlaceConfig`, registry and bindings to answer the request. A route selects
+a method and path before the application binds the request.
+
+- A direct `HttpBinding` selects one entry under B-3. A managed
+  `HttpHandlerRoute` can combine the operations its context allows under B-1.
+  Each transaction commits separately. Put an atomic change in one transaction.
+- A raw route or asset fallback uses its supplied capabilities. Serving a file
+  needs no Runner session. Only Runner dispatches managed writes.
+- On Wire the client requests entry keys directly. It needs no HTTP binding
+  for those entries. A trigger-only registration stays internal.
+
+For example, the [counter](../../runtime/hirsel-serving-linux/tests/counter/place/main.hirsel)
+serves a file at `/`, reads its query at `GET /api/value` and uses a Keyed
+binding at `POST /api/add`. A Wire client can subscribe to that query,
+call the recovered transaction and join the room. Starting at zero, a
+committed addition of one changes the live value to one. If the reply is
+lost, retrying under the same Caller with the original identity and input
+returns the recorded outcome while retained. Reusing the identity with
+different input cannot add again. Wire and Stream use stream positions
+and digests. Keyed HTTP uses the application claim in K-2. Equal input
+alone establishes no retry identity across these protocols.
+
 The Front reads a single W3C `traceparent` version `00` and forwards its context on
 the logical Open. A duplicate field, malformed value or all-zero trace or span ID
 supplies no context. Outbound `std.http_client` requests carry only the trace
@@ -1464,7 +1499,7 @@ describe (exit 2) and prevents startup.
 2. Query takes Read or Subscribe (GET, SSE for Subscribe). Compute takes Read (GET or POST)
    without retry identity. Only recovered transact entries take Stream or Keyed (POST, PUT,
    PATCH or DELETE). Refuse either mode on an unrecovered entry with a binding error naming
-   its op. Granted entries have no HTTP mode. Use `bind_keyed` for Keyed and `bind_retired`
+   its op. Room and Granted entries have no direct HTTP mode. Use `bind_keyed` for Keyed and `bind_retired`
    for retirement, with K-1's open checks.
 3. A durable endpoint binds one entry. Every op satisfies B-12 and is unique, including
    across active and retired registrations.
@@ -1946,8 +1981,7 @@ cannot wait. Its G is charged to `claim.mint_bytes` and its work to `claim.mint_
 independently of wire and trigger mints. Admitted HTTP requests bound pending mints. Run the
 function under `claim_bytes` and `claim_steps`.
 
-`Ok(Claimed{caller, key})` supplies the Caller (runner issuer and subject rules) and K-3
-key. A rejected claim, fault or exhausted function bound gives 401 without admission. A claim that returns a Caller with an oversized subject gives `SubjectTooLong` and HTTP 400 under B-7. A mint
+`Ok(Claimed{caller, key})` supplies the Caller and K-3 key. The same [issuer and subject rules](../../core/programs/runner/RUNNER-SPEC.md#3-sessions-principals-and-frames) apply to the claim and to a Wire binder. A rejected claim, fault or exhausted function bound gives 401 without admission. A claim that returns a Caller with an oversized subject gives `SubjectTooLong` and HTTP 400 under B-7. A mint
 capacity or byte failure gives 503 with the binding unavailable retry delay. Mint fault or
 step exhaustion gives B-7's 500 fault. Neither runs the function or admits a claim.
 
@@ -2266,6 +2300,22 @@ A prefix ends at a segment boundary. The selected group receives the original
 target. One policy with `prefix: None` can serve the hostname's remaining
 paths. Only the fallback routes the reserved Place and challenge targets.
 Duplicate bindings and mixed stream and HTTP bindings for a name refuse registration.
+
+The Front selects Wire for `/hirsel` and paths below that segment, including
+`/hirsel/manifest.json`. Other paths select HTTP. `HttpOnly`, `WireOnly`
+and `HttpAndWire` admit exactly the named protocols. A disallowed protocol
+gets 404 before dispatch, even with an HTTP catch-all. A failed upgrade or
+a refused request ends at the selected destination. A private prefix
+returns 404 through every alias and ordinary keyed route to that group.
+
+A [published birth](launch.md#front-route) has its own origin,
+`https://<birth>.<suffix>`. Dev uses `http://<birth>.localhost:<port>` on
+the bound listener. Both protocols use that origin. Its hostname selects
+only that birth, and a request there cannot select another Place by key.
+A wrong suffix, foreign port or unpublished birth gives 404. On TLS the
+birth's authority must match the negotiated name. Routing by authority
+applies on HTTP/1.1, HTTP/2 and HTTP/3. A path prefix on a shared host
+gives no origin isolation.
 
 The Front checks the authority on each request, including requests on an
 existing connection. An unknown authority or a TLS authority different from

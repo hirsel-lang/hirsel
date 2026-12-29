@@ -220,27 +220,17 @@ const INGRESS_ROWS_REFUSED: u8 = 7u8
 
 const INGRESS_LINKED: u8 = 8u8
 
-const INGRESS_OPENING: u8 = 9u8
-
-const INGRESS_STOPPED: u8 = 10u8
-
-const INGRESS_HELLO: u8 = 11u8
-
-const INGRESS_ABORT: u8 = 6u8
-
-const INGRESS_UPGRADE: u8 = 7u8
-
-const INGRESS_OUTPUT: u8 = 8u8
-
-const INGRESS_BROWSER: u8 = 9u8
-
-const INGRESS_PUSH: u8 = 13u8
-
 const INGRESS_CHECK_SITE: u8 = 10u8
 
 const INGRESS_SITE: u8 = 12u8
 
 const INGRESS_CERTIFIED: u8 = 14u8
+
+const INGRESS_PUBLISH: u8 = 16u8
+
+const INGRESS_UNPUBLISH: u8 = 17u8
+
+const INGRESS_UNPUBLISHED: u8 = 18u8
 
 pub const EDGE_ROUTES_MAX: u64 = 262144u64
 
@@ -363,77 +353,7 @@ fn accept_edge_candidate(
     Some((take table, take routes))
 }
 
-fn retired_birth(routes: List[EdgeRoute], name: String) -> bool {
-    if !names_birth(name) {
-        return false
-    }
-    let Some(host) = front_authority(string.as_bytes(name)) else {
-        return true
-    }
-    if let BirthOrigin(..) = edge_birth_host(routes, host, None) {
-        false
-    } else {
-        true
-    }
-}
-
-fn edge_arrival_current(e: Edge, lease: EdgeLease) -> bool {
-    // TLS may have finished against the table preceding a withdrawal.
-    if let Some(name) = edge_security_name(lease.binding.security) {
-        if retired_birth(edge_routes_snapshot(e).items, name) {
-            return false
-        }
-    }
-    true
-}
-
-// A proxy may send requests for several hosts over one connection. The one that opens a
-// child decides which withdrawal cuts it.
-fn name_proxied_connection(mut group: EdgeTransportLoop, id: u64, name: String) {
-    let Some(take held) = map.remove(mut group.clients.connections, id) else {
-        return
-    }
-    let mut client = take held
-    if let Some(mut route) = client.relay {
-        if let EdgeClient(mut relay) = route {
-            if let Some(take held) = replace(mut relay.lease, None) {
-                let mut lease = take held
-                lease.binding.security = ProxyTls(Some(clone(name)))
-                relay.lease = Some(take lease)
-            }
-        }
-    }
-    map.insert(mut group.clients.connections, id, take client)
-}
-
 const INGRESS_SITE_MAX: u64 = 10u64
-
-fn ingress_cut_sites(mut group: EdgeTransportLoop, withdrawn: scoped fn(String) -> bool) waits {
-    let mut stale: List[u64] = list.new()
-    for (id, conn) in group.clients.connections {
-        let Some(route) = view conn.relay else {
-            continue
-        }
-        let EdgeClient(relay) = view route else {
-            continue
-        }
-        let Some(lease) = view relay.lease else {
-            continue
-        }
-        if let Some(name) = edge_security_name(lease.binding.security) {
-            if withdrawn(name) {
-                list.push(mut stale, id)
-            }
-        }
-    }
-    for id in stale {
-        h1_cut_protected(mut group, id, 1u64)
-        if map.contains(group.clients.connections, id) {
-            let _ = front_abort_origin(mut group, id)
-            let _ = remove_front_transport(mut group, id, false)
-        }
-    }
-}
 
 // Whether this Front answers for a birth's name: it serves a certificate that covers the
 // name, or the declared proxy ends TLS in front of it.
@@ -448,7 +368,7 @@ fn ingress_site(e: Edge, h2: Option[IngressH2], raw: Bytes) -> bool {
         return false
     }
     let routes = edge_routes_snapshot(e)
-    let BirthOrigin(_, _) = edge_birth_host(routes.items, authority, None) else {
+    let BirthOrigin(..) = edge_birth_host(routes.items, authority, None) else {
         return false
     }
     if e.tls == Proxy {
@@ -466,7 +386,6 @@ fn ingress_site(e: Edge, h2: Option[IngressH2], raw: Bytes) -> bool {
 type IngressEvent: send =
     IngressOrder(Bytes)
     | IngressLost
-    | IngressWritten
     | IngressEnded(u64, bool)
     | IngressWithdrew(u64)
     | IngressRoom(u64, u64)
@@ -479,6 +398,8 @@ type IngressEvent: send =
     | IngressRowsRefused(List[EdgeRowRefused])
     | IngressH3Refused(List[EdgeRowRefused])
     | IngressLinked(u64, Bytes)
+    // One that could deliver for an ending publication let go of it.
+    | IngressOwnerLeft
 
 pub fn edge_refusal_text(reason: std.rotate.Kept) -> String {
     match reason {
@@ -565,47 +486,30 @@ fn ingress_linked(mut output: IngressOutput, ticket: u64, answer: Bytes) -> bool
 }
 
 // The loop never waits on the launcher's socket: the launcher may itself be waiting for the
-// loop to take an order. Half of the frames here are for notices, the rest for answers.
-const INGRESS_FRAMES: u64 = 2 * FRONT_NOTICES_MAX
+// loop to take an order.
+const INGRESS_FRAMES: u64 = 128
 
 type IngressOutput {
     frames: Sender[Bytes],
-    sent: u64,
-    // How many of them the writer put on the socket.
-    written: Latest[u64],
-}
-
-fn ingress_unwritten(output: IngressOutput) -> u64 noalloc {
-    let written: u64 = latest.read(output.written)
-    output.sent - written
 }
 
 fn send_ingress_frame(mut output: IngressOutput, take body: Bytes, maximum: u64) -> bool waits {
     if list.len(body) > maximum {
         return false
     }
-    output.sent += 1u64
     result.is_ok(channel.send(output.frames, take body))
 }
 
 fn write_ingress_frames(
     take sink: WriteHalf,
     take frames: Receiver[Bytes],
-    take told: Latest[u64],
     take events: Sender[IngressEvent],
 ) waits {
     let mut output = take sink
-    let mut written = 0u64
     while let Ok(take frame) = channel.receive(frames) {
         if !send_frame(mut output, frame, list.len(frame), Never) {
             let _ = channel.send(events, IngressLost)
             return
-        }
-        written += 1u64
-        latest.publish(told, arc.new(written))
-        if channel.depth(frames) == 0u64 {
-            // wake-only: a full queue wakes the loop too, and it reads the count on every turn.
-            let _ = channel.try_send(events, IngressWritten)
         }
     }
 }
@@ -690,6 +594,7 @@ type IngressGroups {
     withdrawing: Map[u64, Task[()]],
     running: Map[u64, IngressRunning],
     room: Option[u64],
+    publication_reserve: u64,
     waiting: Deque[(u64, u64)],
 }
 
@@ -736,10 +641,11 @@ fn ingress_group_charge(grant: u64, sockets_max: u64) -> Option[u64] {
 fn ingress_routing(
     directory: FrontDirectory,
     transfer: u64,
+    activation: u64,
     take registration: IngressRegistration,
     listening: bool,
 ) -> Option[FrontRouting] {
-    match take registration {
+    let made = match take registration {
         RegisterHolder(take key) => {
             if !listening && option.is_none(key) {
                 return None
@@ -748,12 +654,16 @@ fn ingress_routing(
         },
         RegisterReader(take key) => front_routing(directory, transfer, Some(take key), ReaderRoute),
     }
+    let mut routing = (take made)?
+    routing.activation = activation
+    Some(take routing)
 }
 
 fn attach_ingress_group(
     mut groups: IngressGroups,
     generation: u64,
     sockets_max: u64,
+    activation: u64,
     take registration: IngressRegistration,
     transfer: u64,
     tasks: Tasks,
@@ -768,6 +678,7 @@ fn attach_ingress_group(
         mut groups,
         generation,
         sockets_max,
+        activation,
         take registration,
         transfer,
         take listener,
@@ -783,6 +694,7 @@ fn start_ingress_group(
     mut groups: IngressGroups,
     generation: u64,
     sockets_max: u64,
+    activation: u64,
     take registration: IngressRegistration,
     transfer: u64,
     take listener: Option[Listener],
@@ -797,7 +709,13 @@ fn start_ingress_group(
     }
     let Some(
         take routing,
-    ) = ingress_routing(directory, transfer, take registration, option.is_some(listener)) else {
+    ) = ingress_routing(
+        directory,
+        transfer,
+        activation,
+        take registration,
+        option.is_some(listener),
+    ) else {
         return Ok(INGRESS_REFUSED)
     }
     let base = routed_front_base(sockets_max)
@@ -971,22 +889,12 @@ fn start_ingress_h2(
     ))
 }
 
-fn send_front_notice(mut output: IngressOutput, notice: FrontNotice) -> bool waits {
-    let mut frame: Bytes = list.with_capacity(17u64 + list.len(notice.body))
-    std.codec.put_u8(mut frame, notice.kind)
-    std.codec.put_u64(mut frame, notice.id)
-    std.codec.put_u64(mut frame, notice.serial)
-    list.append(mut frame, notice.body)
-    send_ingress_frame(mut output, take frame, INGRESS_MAX_FRAME + 58u64)
-}
-
 fn on_ingress_h2(mut edge: IngressH2, take ev: FrontEvent) waits {
     let mut dest = ThroughLanes
     let _ = on_front_transport(mut edge.group, take ev, mut dest)
 }
 
 fn front_transport_deadline(mut group: EdgeTransportLoop) -> u64 waits {
-    front_resume_reading(mut group)
     let mut dest = ThroughLanes
     h2_group_pump(mut group, mut dest)
     let _ = front_writer_pump(mut group, mut dest)
@@ -1004,36 +912,11 @@ fn front_transport_deadline(mut group: EdgeTransportLoop) -> u64 waits {
     )
 }
 
-// One turn of the listener group: hands on what the launcher has room for, and reads clients
-// again as places come free. `None` means the link ended.
-fn front_turn(mut group: EdgeTransportLoop, mut output: IngressOutput) -> Option[u64] waits {
-    loop {
-        let next = front_transport_deadline(mut group)
-        while ingress_unwritten(output) < FRONT_NOTICES_MAX {
-            let Some(take notice) = front_next_notice(mut group) else {
-                break
-            }
-            if !send_front_notice(mut output, notice) {
-                return None
-            }
-        }
-        if !group.input.held || deque.len(group.notices) >= FRONT_NOTICES_MAX {
-            return Some(next)
-        }
-    }
-}
-
 fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline: u64) waits {
     let mut h2 = take edge
     let clock = h2.group.clock
     while (h2_conn_count(h2.group) > 0u64 || map.len(h2.group.clients.connections) > 0u64)
         && host.mono_ns(clock) < deadline {
-        // The launcher is gone, so nobody waits for these notices.
-        h2.group.notices = deque.new()
-        while h2.group.input.held {
-            front_resume_reading(mut h2.group)
-            h2.group.notices = deque.new()
-        }
         let next = order.min(front_transport_deadline(mut h2.group), deadline)
         match channel.receive_until(from, At(clock, next)) {
             Ok(IngressH2Event(take ev)) => on_ingress_h2(mut h2, take ev),
@@ -1044,7 +927,6 @@ fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline
             Ok(
                 runner.IngressOrder(..)
                     | runner.IngressLost
-                    | runner.IngressWritten
                     | runner.IngressEnded(..)
                     | runner.IngressWithdrew(..)
                     | runner.IngressRoom(..)
@@ -1056,7 +938,8 @@ fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline
                     | runner.IngressCertified(..)
                     | runner.IngressRowsRefused(..)
                     | runner.IngressH3Refused(..)
-                    | runner.IngressLinked(..),
+                    | runner.IngressLinked(..)
+                    | runner.IngressOwnerLeft,
             ) => (),
             Error(Empty) => (),
             Error(Closed) => break,
@@ -1089,6 +972,7 @@ pub fn serve_ingress(
     n: Net,
     r: Random,
     waiters: u64,
+    published: u64,
     tls: EdgeTls,
 ) -> Result[(), StartError] waits {
     let rights = secret_rights()
@@ -1107,6 +991,7 @@ pub fn serve_ingress(
         None,
         None,
         waiters,
+        published,
         tls,
     )
 }
@@ -1119,6 +1004,7 @@ pub fn serve_ingress_with(
     take certs: std.https.Server,
     report: Option[Stderr],
     waiters: u64,
+    published: u64,
     tls: EdgeTls,
 ) -> Result[(), StartError] waits {
     let outcome = supervise_ingress(
@@ -1132,6 +1018,7 @@ pub fn serve_ingress_with(
         None,
         report,
         waiters,
+        published,
         tls,
     )
     if let Some(out) = report {
@@ -1177,6 +1064,7 @@ pub fn serve_ingress_sized(
         Some(selected),
         None,
         WAKE_WAITERS,
+        selected.demand.published,
         Host,
     )
 }
@@ -1192,8 +1080,16 @@ fn supervise_ingress(
     planned: Option[EffectiveIngressSizes],
     report: Option[Stderr],
     waiters: u64,
+    published: u64,
     tls: EdgeTls,
 ) -> Result[(), StartError] waits {
+    if published > MAX_PUBLISHED_PLACES {
+        return Error(Exceeds(Bound(
+            name: "host.places.published",
+            value: published,
+            limit: MAX_PUBLISHED_PLACES,
+        )))
+    }
     let Some(take session) = ingress_session() else {
         return Error(Missing("ingress session"))
     }
@@ -1225,7 +1121,12 @@ fn supervise_ingress(
     let (
         take directory,
         _places,
-    ) = front_directory_for_pool(tasks, Some(PlaceSeek(asks: take seek, waiters)), group_pool)?
+    ) = front_directory_for_pool(
+        tasks,
+        Some(PlaceSeek(asks: take seek, waiters)),
+        group_pool,
+        published,
+    )?
     let limits = match planned {
         Some(selected) => selected.limits,
         None => edge_limits(),
@@ -1245,6 +1146,7 @@ fn supervise_ingress(
         take certs,
         enable_feed,
         project_names,
+        published,
         limits,
         planned,
         report,
@@ -1301,6 +1203,7 @@ type IngressSupervisor {
     names_changed: Sender[()],
     rows_refused: List[EdgeRowRefused],
     h3_refused: List[EdgeRowRefused],
+    publications: IngressPublications,
 }
 
 fn publish_ingress_routes(
@@ -1326,14 +1229,6 @@ fn publish_ingress_routes(
     install_front_origins(directory, arc.share(shared))
     if let Some(e) = view state.edge {
         install_shared_edge_routes(e, arc.share(shared))
-        if let Some(mut transport) = state.h2 {
-            ingress_cut_sites(
-                mut transport.group,
-                scoped fn(sni: String) -> bool {
-                    retired_birth(shared.items, sni)
-                },
-            )
-        }
     }
 }
 
@@ -1394,11 +1289,12 @@ fn apply_ingress_command(
             }
             return ingress_notice(mut output, result, named)
         },
-        AttachGroup(generation, sockets, take registration) => {
+        AttachGroup(generation, sockets, activation, take registration) => {
             return match attach_ingress_group(
                 mut state.groups,
                 generation,
                 sockets,
+                activation,
                 take registration,
                 named,
                 tasks,
@@ -1445,6 +1341,29 @@ fn apply_ingress_command(
             }
             return ingress_notice(mut output, kind, named)
         },
+        PublishSite(activation, protocols, take key, take suffix) => {
+            return open_publication(
+                mut state.publications,
+                directory,
+                named,
+                activation,
+                protocols,
+                take key,
+                take suffix,
+            )
+        },
+        EndSite => {
+            if !end_publication(mut state.publications, directory, named, to) {
+                return ingress_notice(mut output, INGRESS_UNPUBLISHED, named)
+            }
+            if let Some(mut h2) = state.h2 {
+                cut_ended_publications(mut h2.group)
+            }
+            if let Some(e) = view state.edge {
+                // wake-only: a pending wake already makes the H3 loop look
+                let _ = channel.try_send(e.h3_changed, ())
+            }
+        },
         CheckIngressSite(take name) => {
             let ready = match view state.edge {
                 Some(
@@ -1453,24 +1372,6 @@ fn apply_ingress_command(
                 None | Some(..) => false,
             }
             return send_site_status(mut output, named, ready)
-        },
-        AbortProtected(serial, close) => if let Some(mut h2) = state.h2 {
-            match close {
-                Some(code) => h1_close_protected(mut h2.group, named, serial, code, false),
-                None => h1_cut_protected(mut h2.group, named, serial),
-            }
-        },
-        UpgradeProtected(serial, take reply) => if let Some(mut h2) = state.h2 {
-            h1_upgrade_protected(mut h2.group, named, serial, take reply)
-        },
-        ReplyBrowser(serial, expires, take reply) => if let Some(mut h2) = state.h2 {
-            h1_browser_reply(mut h2.group, named, serial, expires, take reply)
-        },
-        OutputProtected(serial, expires, take reply) => if let Some(mut h2) = state.h2 {
-            h1_output_protected(mut h2.group, named, serial, expires, take reply)
-        },
-        PushProtected(serial, expires, take reply) => if let Some(mut h2) = state.h2 {
-            h1_push_protected(mut h2.group, named, serial, expires, take reply)
         },
         SeekLink(host_ns, take key) => {
             if named <= state.last_link {
@@ -1644,6 +1545,7 @@ fn supervise_ingress_loop(
     take certs: std.https.Server,
     enable_feed: bool,
     project_names: bool,
+    published: u64,
     limits: EdgeLimits,
     planned: Option[EffectiveIngressSizes],
     report: Option[Stderr],
@@ -1651,15 +1553,12 @@ fn supervise_ingress_loop(
 ) -> Result[(), StartError] waits {
     let (take source, take sink) = net.split(take session)
     let (frames, unsent): (Sender[Bytes], Receiver[Bytes]) = channel.new(INGRESS_FRAMES)
-    let written = latest.new(arc.new(0u64))
-    let writer_written = latest.handle(written)
-    let mut output = IngressOutput(frames: take frames, sent: 0u64, written: take written)
+    let mut output = IngressOutput(frames: take frames)
     let _writing = task.spawn(
         tasks,
         bytes 1048576u64,
         take sink,
         take unsent,
-        take writer_written,
         channel.sender(to),
         write_ingress_frames,
     )
@@ -1679,6 +1578,7 @@ fn supervise_ingress_loop(
         withdrawing: map.new(),
         running: map.new(),
         room: group_room,
+        publication_reserve: 0,
         waiting: deque.new(),
     )
     let mut listeners = IngressListeners(running: list.new(), stops: list.new(), forwarding: None)
@@ -1700,6 +1600,7 @@ fn supervise_ingress_loop(
         names_changed: take names_changed,
         rows_refused: list.new(),
         h3_refused: list.new(),
+        publications: ingress_publications(published, place_charge_free())?,
     )
     let mut rows_ready = true
     let mut feed_tasks: List[Task[()]] = list.new()
@@ -1724,7 +1625,6 @@ fn supervise_ingress_loop(
     }
     if let Some(take http) = take http_listener {
         let mut serving = front_edge(take certs)
-        serving.supervised = true
         let https = take https_listener
         if option.is_none(https) {
             serving.tls = tls
@@ -1810,12 +1710,20 @@ fn supervise_ingress_loop(
             }
         }
         let next = match state.h2 {
-            Some(mut h2) => match front_turn(mut h2.group, mut output) {
-                Some(at) => at,
-                None => break,
-            },
+            Some(mut h2) => front_transport_deadline(mut h2.group),
             None => FRONT_NEVER_NS,
         }
+        let mut told = true
+        for id in publications_left(mut state.publications) {
+            told = told && ingress_notice(mut output, INGRESS_UNPUBLISHED, id)
+        }
+        if !told {
+            break
+        }
+        state
+            .groups
+            .publication_reserve = int.saturating_sub(published, map.len(state.publications.open))
+            * publication_hold_bytes()
         let arrived = if next == FRONT_NEVER_NS {
             match channel.receive(from) {
                 Ok(take ev) => take ev,
@@ -1830,7 +1738,7 @@ fn supervise_ingress_loop(
         }
         let (kind, transfer) = match take arrived {
             IngressLost => break,
-            IngressWritten => continue,
+            IngressOwnerLeft => continue,
             IngressRowsReady => {
                 rows_ready = true
                 continue
@@ -1868,9 +1776,6 @@ fn supervise_ingress_loop(
             },
             IngressEdge(EdgeHanded(take arrival)) => {
                 let Some(e) = view state.edge else {
-                    continue
-                }
-                if !edge_arrival_current(e, arrival.lease) {
                     continue
                 }
                 if let Some(mut h2) = state.h2 {

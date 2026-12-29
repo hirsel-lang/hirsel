@@ -268,7 +268,6 @@ pub opaque type State {
     queued_calls: List[PlacesCall],
     sent_calls: Map[u64, SentCall],
     withdrawals: List[Withdrawal],
-    front: FrontState,
     handover: HandoverState
 }
 
@@ -327,7 +326,6 @@ pub fn initial() -> State {
         queued_calls: list.new(),
         sent_calls: map.new(),
         withdrawals: list.new(),
-        front: front_initial(),
         handover: handover_initial(),
     )
 }
@@ -797,7 +795,6 @@ fn refuse(mut l: State, op: u64, take why: launcher.Refusal, mut out: List[Actio
     if let Some(take run) = take_run(mut l, op) {
         let _ = handover_ended(mut l, op, run.child, mut out)
         let _ = forget(mut l, run.child)
-        front_invalidate_child(mut l, run.child)
         supervision.record(mut l.supervisor, RefusedChild(clone(run.child)))
         tell(mut out, Refused(clone(run.child), take why))
         watch(mut l, run.child.group, mut out)
@@ -817,7 +814,6 @@ fn ended(
 ) {
     let batch = handover_ended(mut l, op, child, mut out)
     let ordered_stop = forget(mut l, child)
-    front_invalidate_child(mut l, child)
     let end = launcher.End(status, report, readable: false, oom_kills, ordered_stop)
     let _ = supervision.suspend_front(mut l.supervisor, child)
     supervision.record(mut l.supervisor, EndedChild(clone(child), end))
@@ -1631,7 +1627,6 @@ fn install_reply(
                 | runner.PlaceStageDeclined(..)
                 | runner.PlaceExecutionAsk(..)
                 | runner.PlaceCalled(..)
-                | runner.PlacePermissionFrame(..)
                 | runner.PlaceEnded(..),
             launcher.Code(..)
                 | launcher.Signal(..)
@@ -1908,9 +1903,6 @@ fn command(
             | runner.HostEventMeta(..)
             | runner.HostExecutionReceipt(..)
             | runner.HostExecutionPin(..)
-            | runner.HostFrontCall(..)
-            | runner.HostFrontDelivery(..)
-            | runner.HostFrontPolicy(..)
             | runner.HostAppDelivery(..)
             | runner.HostPlaceCall(..)
             | runner.HostPlaceCancel(..)
@@ -2771,16 +2763,19 @@ fn drop_listener(mut l: State, g: launcher.Group, mut out: List[Action]) {
 }
 
 // The selected serving child whose accepted Store awaits its Front.
-fn next_front(l: State, g: launcher.Group) -> Option[(u64, u64, u64)] {
+fn next_front(l: State, g: launcher.Group) -> Option[(u64, u64, u64, u64)] {
     let Some(generation) = supervision.selected_front(l.supervisor, g) else {
         return None
     }
-    let Some(op) = endpoint(l, launcher.Child(group: clone(g), role: Serving(generation))) else {
+    let child = launcher.Child(group: clone(g), role: Serving(generation))
+    let Some(op) = endpoint(l, child) else {
         return None
     }
+    // The Store names the activation: the launch of a Place's first run cannot.
+    let activation = supervision.accepted_activation(l.supervisor, child)?
     match map.get(l.runs, op) {
         Some(run) => match run.sockets {
-            Some(sockets) if sockets != 0 => Some((op, generation, sockets)),
+            Some(sockets) if sockets != 0 => Some((op, generation, sockets, activation)),
             None | Some(..) => None,
         },
         None => None,
@@ -2808,7 +2803,7 @@ fn move_front(mut l: State, g: launcher.Group, mut out: List[Action]) {
         }
         return
     }
-    let Some((op, generation, sockets)) = next_front(l, g) else {
+    let Some((op, generation, sockets, activation)) = next_front(l, g) else {
         return
     }
     let listener = match listener_of(l, g) {
@@ -2826,6 +2821,7 @@ fn move_front(mut l: State, g: launcher.Group, mut out: List[Action]) {
     let mut record: Bytes = list.new()
     std.codec.put_u64(mut record, generation)
     std.codec.put_u64(mut record, sockets)
+    std.codec.put_u64(mut record, activation)
     std.codec.put_u64(mut record, 0)
     list.append(mut record, string.as_bytes(key))
     if let Some(take held) = take_run(mut l, op) {
@@ -2853,7 +2849,6 @@ fn front_sent(mut l: State, op: u64, number: u64, mut out: List[Action]) {
         map.insert(mut l.fronts, clone(g), Transfer(op, number: Some(number), withdrawn: false))
     }
     move_front(mut l, clone(g), mut out)
-    resume_openings(mut l, g, mut out)
 }
 
 fn front_gone(
@@ -2873,7 +2868,6 @@ fn front_gone(
         return
     }
     let _ = map.remove(mut l.fronts, g)
-    front_invalidate_transfer(mut l, g, number)
     if !withdrawn && !drained {
         if let Some(take child) = child_of(l, op) {
             if let Some((requested, available)) = capacity {
@@ -2883,7 +2877,6 @@ fn front_gone(
         }
     }
     move_front(mut l, clone(g), mut out)
-    resume_openings(mut l, g, mut out)
 }
 
 fn hello(mut l: State, mut out: List[Action]) {
@@ -3066,7 +3059,13 @@ fn held_launches(l: State) -> (List[Bytes], List[Bytes]) {
     (take assemblies, take generations)
 }
 
-fn sweep_code(mut l: State, take roots: List[Bytes], grace_s: u64, mut out: List[Action]) {
+fn sweep_code(
+    mut l: State,
+    take roots: List[Bytes],
+    take packages: List[Inline[u8, 32]],
+    grace_s: u64,
+    mut out: List[Action],
+) {
     let op = match l.sweep {
         None => {
             tell(mut out, Collected(0))
@@ -3089,7 +3088,7 @@ fn sweep_code(mut l: State, take roots: List[Bytes], grace_s: u64, mut out: List
         }
     }
     l.sweep = Some(SweepingCode(op))
-    list.push(mut out, SendAssembly(op, Collect(take named, grace_s)))
+    list.push(mut out, SendAssembly(op, Collect(take named, take packages, grace_s)))
 }
 
 fn code_swept(mut l: State, op: u64, event: launcher.Event, mut out: List[Action]) {
@@ -3315,7 +3314,6 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         Bind(take g, address, stream) => bind(mut l, take g, address, stream, mut out),
         Close(take g) => {
             close_admissions(mut l, g, mut out)
-            forget_fronts(mut l, g, mut out)
             supervision.clear_front(mut l.supervisor, g)
             move_front(mut l, g, mut out)
             drop_listener(mut l, g, mut out)
@@ -3331,7 +3329,6 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         Retire(take g) => {
             retire_grants(mut l, g, mut out)
             close_admissions(mut l, g, mut out)
-            forget_fronts(mut l, g, mut out)
             let children = group_children(l, g)
             drop_listener(mut l, g, mut out)
             resume_endpoints(mut l, mut out)
@@ -3396,7 +3393,9 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             l.sweep = Some(Fencing(op))
             list.push(mut out, SendAssembly(op, CollectBegin))
         },
-        Collect(take roots, grace_s) => sweep_code(mut l, take roots, grace_s, mut out),
+        Collect(take roots, take packages, grace_s) => {
+            sweep_code(mut l, take roots, take packages, grace_s, mut out)
+        },
         CollectAbort => {
             if let Some(op) = l.assembly {
                 list.push(mut out, SendAssembly(op, CollectAbort))
@@ -3487,41 +3486,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             fence,
             grants,
         ) => places_withdrawn(mut l, sequence, generation, fence, grants, mut out),
-        RegisterFront(
-            take g,
-            publication,
-            capacity,
-            floor,
-        ) => register_front(mut l, take g, publication, capacity, floor, mut out),
-        EndFront(
-            take g,
-            publication,
-            operation,
-            grants,
-        ) => end_front(mut l, take g, publication, operation, grants, mut out),
-        ReserveFront(
-            id,
-            take g,
-            publication,
-            owner,
-            generation,
-        ) => reserve_front(mut l, id, take g, publication, owner, generation, mut out),
-        WakeFront(
-            id,
-            instance,
-            take launch,
-        ) => wake_front(mut l, id, instance, take launch, mut out),
-        ClassifyFront(
-            id,
-            instance,
-            take selected,
-        ) => classify_front(mut l, id, instance, take selected, mut out),
-        UpgradeFront(id, head) => upgrade_front(mut l, id, head, mut out),
-        AdmitFront(id, selected) => admit_front(mut l, id, selected, mut out),
-        ReleaseFront(id, close) => release_front(mut l, id, close, mut out),
-        OutputFront(id, expires, output) => output_front(mut l, id, expires, output, mut out),
-        CheckSite(ticket, authority) => check_site(ticket, authority, mut out),
-        BrowserReply(id, expires, body) => browser_reply(mut l, id, expires, body, mut out),
+        OrderSite(order) => order_site(order, mut out),
         StartJournal(inc, endpoint, aws, bucket, prefix, places) => {
             if let Some((old_op, _)) = l.journal {
                 list.push(mut out, SignalProcess(old_op, true))
@@ -3656,7 +3621,6 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         StageAssets(..) => misrouted("StageAssets", mut out),
         StageAssetsData(..) => misrouted("StageAssetsData", mut out),
         StageAssetsEnd(_) => misrouted("StageAssetsEnd", mut out),
-        ReadFrontAsset(..) => misrouted("ReadFrontAsset", mut out),
     }
     pump(mut l, mut out)
     carried_answers(mut l, take out)
@@ -3784,7 +3748,14 @@ fn ingress_noticed(mut l: State, notice: Bytes, mut out: List[Action]) {
         link_found(mut l, ticket, rest, mut out)
         return
     }
-    if front_noticed(mut l, kind, ticket, clone(rest), mut out) {
+    if kind == INGRESS_SITE {
+        site_noticed(ticket, rest, mut out)
+        return
+    }
+    if kind == INGRESS_UNPUBLISHED {
+        if list.len(rest) == 0 {
+            tell(mut out, Front(SiteEnded(ticket)))
+        }
         return
     }
     if kind != INGRESS_SOUGHT {
@@ -3802,7 +3773,7 @@ fn ingress_noticed(mut l: State, notice: Bytes, mut out: List[Action]) {
 type Feed: send =
     Requested(launcher.Request, Option[Sender[()]])
     // The sender takes the generations children hold once the code store is swept.
-    | Collecting(List[Bytes], u64, Sender[List[Bytes]])
+    | Collecting(List[Bytes], List[Inline[u8, 32]], u64, Sender[List[Bytes]])
     | AssetsSwept(Result[u64, String])
     | Observed(Report)
     // One whole frame from a child, in the room the loop gives back or lent for it.
@@ -3889,18 +3860,7 @@ fn relay_request(
             | launcher.ExportToEscrow(..)
             | launcher.ClaimEscrow(..)
             | launcher.CheckCustody(..)
-            | launcher.RegisterFront(..)
-            | launcher.EndFront(..)
-            | launcher.ReserveFront(..)
-            | launcher.WakeFront(..)
-            | launcher.ClassifyFront(..)
-            | launcher.UpgradeFront(..)
-            | launcher.AdmitFront(..)
-            | launcher.ReleaseFront(..)
-            | launcher.OutputFront(..)
-            | launcher.CheckSite(..)
-            | launcher.ReadFrontAsset(..)
-            | launcher.BrowserReply(..)
+            | launcher.OrderSite(..)
             | launcher.PublishAdmission(..)
             | launcher.FetchCode(..)
             | launcher.ListCode(..)
@@ -4159,6 +4119,7 @@ fn collect_all(
     to: Sender[Feed],
     assets: Sender[AssetOrder],
     roots: List[Bytes],
+    packages: List[Inline[u8, 32]],
     grace_s: u64,
 ) -> bool waits {
     let (
@@ -4172,7 +4133,11 @@ fn collect_all(
         Error(_) => return false,
     }
     let (reply, take held): (Sender[List[Bytes]], Receiver[List[Bytes]]) = channel.new(1)
-    if result.is_err(channel.send(to, Collecting(take assemblies, grace_s, take reply))) {
+    if result
+        .is_err(channel.send(
+        to,
+        Collecting(take assemblies, clone(packages), grace_s, take reply),
+    )) {
         return false
     }
     // Closed when the code store was not swept. The supervisor has answered.
@@ -4200,7 +4165,6 @@ fn read_catalog(
     take input: Stdin,
     take to: Sender[Feed],
     take assets: Sender[AssetOrder],
-    take asset_reads: Sender[AssetReadOrder],
 ) -> () waits {
     let mut raw: Bytes = list.new()
     let mut why = "the Catalog closed its request stream"
@@ -4222,10 +4186,6 @@ fn read_catalog(
         let Ok(take request) = launcher.decode_session(request_codec, raw) else {
             why = "a Catalog request does not decode"
             break
-        }
-        if let ReadFrontAsset(id, take generation, take root, take path) = request {
-            let _ = channel.send(asset_reads, ReadFront(id, take generation, take root, take path))
-            continue
         }
         if let Release(a) = request {
             let _ = channel.send(assets, Ask(Release(a), None))
@@ -4252,8 +4212,8 @@ fn read_catalog(
             let _ = channel.send(assets, FenceAssets(take done))
             let _ = channel.receive(fenced)
         }
-        if let Collect(roots, grace_s) = view request {
-            if !collect_all(to, assets, roots, grace_s) {
+        if let Collect(roots, packages, grace_s) = view request {
+            if !collect_all(to, assets, roots, packages, grace_s) {
                 return
             }
             continue
@@ -4964,25 +4924,12 @@ pub fn serve(
     let mut custody = take custody_half
     let (to, from): (Sender[Feed], Receiver[Feed]) = channel.new(64)
     let (stage, take staged): (Sender[AssetOrder], Receiver[AssetOrder]) = channel.new(4)
-    let (
-        asset_reads,
-        take read_orders,
-    ): (Sender[AssetReadOrder], Receiver[AssetReadOrder]) = channel.new(64)
-    let reading_assets = task.spawn(
-        tasks,
-        bytes 16777216,
-        files,
-        take read_orders,
-        channel.sender(to),
-        read_assets,
-    )
     let keeping = task.spawn(
         tasks,
         bytes 67108864,
         files,
         take staged,
         channel.sender(to),
-        channel.sender(asset_reads),
         keep_assets,
     )
     let catalog = task.spawn(
@@ -4991,7 +4938,6 @@ pub fn serve(
         input,
         channel.sender(to),
         channel.sender(stage),
-        take asset_reads,
         read_catalog,
     )
     let (removals, take owed): (Sender[Removal], Receiver[Removal]) = channel.new(1)
@@ -5126,9 +5072,9 @@ pub fn serve(
                     consumed = take done
                     [Tell(take event)]
                 },
-                Collecting(take roots, grace_s, take reply) => {
+                Collecting(take roots, take packages, grace_s, take reply) => {
                     sweeping = Some(take reply)
-                    asked(mut l, Collect(take roots, grace_s))
+                    asked(mut l, Collect(take roots, take packages, grace_s))
                 },
                 AssetsSwept(take outcome) => assets_swept(mut l, outcome),
                 AssetsLost(why) => {
@@ -5392,9 +5338,6 @@ pub fn serve(
                                 | runner.HostEventMeta(..)
                                 | runner.HostExecutionReceipt(..)
                                 | runner.HostExecutionPin(..)
-                                | runner.HostFrontCall(..)
-                                | runner.HostFrontDelivery(..)
-                                | runner.HostFrontPolicy(..)
                                 | runner.HostFrontOpen(..)
                                 | runner.HostAppDelivery(..) => Some(CommandUnsent(op)),
                         }
@@ -5477,7 +5420,6 @@ pub fn serve(
     let _ = task.cancel_join(take catalog)
     let _ = task.cancel_join(take watching)
     let _ = task.cancel_join(take keeping)
-    let _ = task.cancel_join(take reading_assets)
     let _ = task.cancel_join(take removing)
     let _ = task.cancel_join(take keeping_forks)
     let why = option.unwrap_or(lost, "no reason was kept")

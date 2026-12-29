@@ -69,7 +69,7 @@ function codecFate({ intent, deliveryVersion, outcome, localRefusal }, state) {
  * @typedef {{ readonly fate: Fate; readonly call?: Waiter }} Delivery
  */
 /**
- * @typedef {{ readonly plainReduce: boolean; readonly managed: boolean; admitted(): boolean; phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; publishVersion(epoch: number, version: bigint): void; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>,
+ * @typedef {{ readonly plainReduce: boolean; phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; publishVersion(epoch: number, version: bigint): void; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>,
     directOne?: (frame: BatchFrame, item: Item, outcome: Outcome<Uint8Array>) => void,
     directBatch?: (frames: readonly BatchFrame[], rows: readonly ReplySettlement[], count: number) => void): boolean | undefined | Promise<boolean | undefined>; handoff(publish: () => boolean): boolean | Promise<boolean>; ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; applyCredit(grant: CallCredit): void; pump(): void; queueOf(handle: bigint): bigint | undefined; published(subs: readonly Sub[]): void; suspend(): Promise<void> }} Session
  */
@@ -230,15 +230,15 @@ export class PublicationDriver {
     /**
      * @returns {void}
      */
-    invalidate(keepKept = false, scopeChanged = false) {
+    invalidate(keepKept = false) {
         this.cleared++;
         const after = this.version;
         const { handles, events } = this.subscriptions.clear(keepKept);
         this.subscriptions.credit.reset();
         this.version = undefined;
         this.progress = new Map();
-        if (handles.length || scopeChanged)
-            this.emit({ tag: 'Gap', after, handles, events, fates: [], ...(scopeChanged && { scopeChanged }) });
+        if (handles.length)
+            this.emit({ tag: 'Gap', after, handles, events, fates: [] });
     }
     /**
      * @param {Update} frame
@@ -419,7 +419,7 @@ export class PublicationDriver {
                 return this.finishAdjacent(frames, count, prior, epoch, true);
             this.adjacentEpoch = epoch;
             this.adjacentIndex = -1;
-            const direct = this.session.plainReduce && !this.session.managed && this.observers.size === 0 &&
+            const direct = this.session.plainReduce && this.observers.size === 0 &&
                 state.queue.size === 0 && state.charged.bytes === 0n && state.charged.work === 0n &&
                 state.page <= maxU64 - BigInt(count);
             this.deliveries = this.scratchDeliveries;
@@ -616,8 +616,6 @@ export class PublicationDriver {
             await this.session.run({ tag: 'PublishedVersion', epoch, version });
             this.version = version;
             const publish = () => {
-                if (!this.session.admitted())
-                    return false;
                 const { content, seatLosses, subs } = this.subscriptions.commit(staged);
                 if (round.tag === 'Some')
                     this.advance(round.value);
@@ -666,8 +664,6 @@ export class PublicationDriver {
             // A Reset ends every saved prefix: no kept image may reopen offline before a new Complete.
             await this.session.suspend();
             const publish = () => {
-                if (!this.session.admitted())
-                    return false;
                 const visible = this.emit({ tag: 'Gap', after, handles, events, fates: delivered.map(row => row.fate) }, frame);
                 if (visible)
                     this.deliver(delivered);
@@ -855,11 +851,6 @@ export class PublicationDriver {
      * @returns {boolean}
      */
     publishBatch(version, content, events, deliveries, frame, groups, precomputedBytes) {
-        if (!this.session.admitted()) {
-            for (const { call } of deliveries)
-                call?.resolve({ tag: 'LocallyUnknown' });
-            return false;
-        }
         if (this.session.plainReduce && content.length === 0 && events.length === 0) {
             const hasObservers = this.observers.size > 0;
             const direct = publishBatchDirect(this.session.state(), frame, deliveries, hasObservers, precomputedBytes);

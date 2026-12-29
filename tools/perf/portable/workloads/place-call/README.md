@@ -162,21 +162,8 @@ The figures below are ceilings from the sampled work, in 1→1 and 16→4
 order. None measures a speedup. The first ceiling overlaps the second.
 
 1. **Front policy classification, up to 219k and 196k including its
-   allocations and copies.** [`call_permit`](../../../../../core/programs/runner/runner-place-call.hirsel)
-   prevents an ordinary Place from calling a Catalog-only policy.
-   [`front_consult_entry`](../../../../../core/programs/runner/runner-place-entry.hirsel)
-   constructs the schemas for `FrontConsult` and `WireDecision` and compares
-   both with the registered binding. The success path checks at preparation,
-   before effects after minting, and before returning the
-   [relay result](../../../../../core/programs/runner/runner-place-relay.hirsel).
-   The first check accounted for about 77k and 68k, the next two together
-   for 141k and 128k. Classification depends on the registered schema bytes.
-   That fact could be established once per immutable binding and refreshed
-   on replacement. A failed schema build cannot establish a classification.
-   The security decision is still per call. Check live authority, source,
-   allowed entry, generation, stamped birth, drain, cancellation and deadline
-   at their existing boundaries. A cached positive permit on a Ref would
-   ignore changes to those facts.
+   allocations and copies.** The Runner no longer has Front policy entries,
+   so it does no such check.
 2. **Allocation and ownership, up to 67k and 66k.** The
    [allocator](../../../../../runtime/hirsel-direct-shells/kernel/base/memory.hirsel)
    manages charged blocks, sharing and reclamation. Temporary schemas alone
@@ -240,8 +227,8 @@ limit, so the matrix was not repeated. The original receipt remains pending.
 
 ## Classifying the entry at registration
 
-Runner now stores the result of `front_consult_entry` on the registered
-worker. The Place owns the worker list. Each slot gains one logical byte
+Runner then stored the result of `front_consult_entry` on the registered
+worker, until Front policy entries were removed. The Place owns the worker list. Each slot gains one logical byte
 for a Boolean (48 to 49 bytes). The list charges capacity times slot size,
 rounded up to eight bytes. Entry schema errors still return `Bounds` in
 `host_definition` before classification or any worker slot allocation.

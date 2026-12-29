@@ -1,0 +1,2558 @@
+const EXPECTED_INDEX: String =
+    "<!doctype html>\n<html><head><title>Counter</title></head><body><h1>Counter</h1></body></html>\n"
+
+type ReadCounter: codec + send {
+    counter: u32,
+}
+
+type AddCounter: codec + send {
+    counter: u32,
+    delta: u64,
+    revoke: Option[u64],
+}
+
+type AddError: codec + send = InvalidDelta | StoreFailed
+
+type CounterWants: send {
+    value: runner.Want,
+    add: runner.Want,
+    room: runner.Want,
+    maint: runner.Want,
+}
+
+type Report: send {
+    passed: u64,
+    failed: u64,
+    err: Stderr,
+}
+
+type HostRpc: send {
+    out: Stdout,
+    input: Stdin,
+}
+
+type TrafficJob: send {
+    env: client.Env,
+    host_name: String,
+    started_tx: Sender[()],
+    stop_rx: Receiver[()],
+}
+
+fn log_line(err: Stderr, text: String) waits {
+    let _ = stderr.write(err, "\(text)\n")
+}
+
+fn record(mut rep: Report, name: String, outcome: Result[String, String]) waits {
+    match outcome {
+        Ok(detail) => {
+            rep.passed += 1u64
+            if detail == "" {
+                log_line(rep.err, "PASS \(name)")
+            } else {
+                log_line(rep.err, "PASS \(name): \(detail)")
+            }
+        },
+        Error(cause) => {
+            rep.failed += 1u64
+            log_line(rep.err, "FAIL \(name): \(cause)")
+        },
+    }
+}
+
+fn read_line(input: Stdin) -> Result[String, String] waits {
+    let mut buf: Bytes = list.with_capacity(256u64)
+    let mut chunk: Bytes = list.with_capacity(1u64)
+    loop {
+        list.clear(mut chunk)
+        let n = stdin.read(input, mut chunk, Never) ?=> |_| "stdin read failed"
+        if n == 0u64 {
+            if list.len(buf) == 0u64 {
+                return Error("stdin eof")
+            }
+            break
+        }
+        let b = chunk[0u64]
+        if b == b'\n' {
+            break
+        }
+        if b != b'\r' {
+            list.push(mut buf, b)
+        }
+    }
+    Ok(string.from_utf8(take buf) ?=> |_| "stdin non-utf8")
+}
+
+fn host_cmd(rpc: HostRpc, command: String) -> Result[String, String] waits {
+    stdout.write(rpc.out, "CMD \(command)\n") ?=> |_| "stdout write failed"
+    let line = read_line(rpc.input)?
+    if let Some((tag, rest)) = string.split_once(line, " ") {
+        if tag == "OK" {
+            return Ok(string.from(rest))
+        }
+        return Error(string.from(rest))
+    }
+    if line == "OK" {
+        return Ok(string.new())
+    }
+    Error("unexpected host reply: \(line)")
+}
+
+fn contains_sub(haystack: String, needle: String) -> bool {
+    let h = string.as_bytes(haystack)
+    let n = string.as_bytes(needle)
+    let hn = list.len(h)
+    let nn = list.len(n)
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    for i in 0u64 .. (hn - nn + 1u64) {
+        if list.slice(h, i, i + nn) == n {
+            return true
+        }
+    }
+    false
+}
+
+fn encode_read_arg(counter: u32) -> Bytes {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut raw, ReadCounter(counter)))
+    take raw
+}
+
+fn encode_add_arg(counter: u32, delta: u64, revoke: Option[u64]) -> Bytes {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut raw, AddCounter(counter, delta, revoke)))
+    take raw
+}
+
+fn encode_string_arg(text: String) -> Bytes {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of_string(), mut raw, text))
+    take raw
+}
+
+fn decode_u64_value(raw: Bytes) -> Result[u64, String] {
+    Ok(std.codec.decode(std.codec.of_u64(), raw) ?=> |_| "decode u64 failed")
+}
+
+fn decode_add_outcome(raw: Bytes) -> Result[u64, String] {
+    let res: Result[
+        u64,
+        AddError,
+    ] = std.codec.decode(std.codec.of(), raw) ?=> |_| "decode add result failed"
+    match res {
+        Ok(v) => Ok(v),
+        Error(InvalidDelta) => Error("add returned InvalidDelta"),
+        Error(StoreFailed) => Error("add returned StoreFailed"),
+    }
+}
+
+fn parse_u64_decimal(text: String) -> Result[u64, String] {
+    let raw = string.as_bytes(text)
+    if list.len(raw) == 0u64 {
+        return Error("empty decimal u64")
+    }
+    let mut acc = 0u64
+    for b in raw {
+        if b < b'0' || b > b'9' {
+            return Error("invalid decimal u64: \(text)")
+        }
+        let digit: u64 = int.widen(b - b'0')
+        let Some(shifted) = int.checked_mul(acc, 10u64) else {
+            return Error("decimal u64 overflow: \(text)")
+        }
+        let Some(next) = int.checked_add(shifted, digit) else {
+            return Error("decimal u64 overflow: \(text)")
+        }
+        acc = next
+    }
+    Ok(acc)
+}
+
+fn derive_maint_identity(add_id: Bytes) -> Result[Bytes, String] {
+    let n = list.len(add_id)
+    let mut end = 1u64
+    while end < n && add_id[end] != b'(' && add_id[end] != b'[' {
+        end += 1u64
+    }
+    if end < 5u64 || end == n {
+        return Error("add identity missing signature delimiter")
+    }
+    if list.slice(add_id, end - 4u64, end) != b"/add" {
+        return Error("add identity does not end with /add before delimiter")
+    }
+    let mut out: Bytes = list.with_capacity(n + 6u64)
+    list.append(mut out, list.slice(add_id, 0u64, end - 4u64))
+    list.append(mut out, b"/maint_def")
+    list.append(mut out, list.slice(add_id, end, n))
+    Ok(take out)
+}
+
+fn fetch_wants(env: client.Env, host_name: String) -> Result[CounterWants, String] waits {
+    let manifest = client.http_request(
+        env,
+        host_name,
+        "GET",
+        "/hirsel/manifest.json",
+        list.new(),
+        list.new(),
+        10000u64,
+    )?
+    if manifest.status != 200u16 {
+        return Error("GET /hirsel/manifest.json returned \(manifest.status)")
+    }
+    let text = client.reply_text(manifest)
+    let mut value_want: Option[runner.Want] = None
+    let mut add_want: Option[runner.Want] = None
+    let mut room_want: Option[runner.Want] = None
+    let parsed: Result[(), String] = region r {
+        let Ok(Obj(top)) = std.json.parse(r, text) else {
+            return Error("manifest is not a JSON object")
+        }
+        let Some(Arr(entries)) = std.json.find(top, "entries") else {
+            return Error("manifest missing entries array")
+        }
+        for entry in entries {
+            let Obj(fields) = entry else {
+                return Error("manifest entry is not an object")
+            }
+            let name = std.json.text_field(entry, "name") ?=> |_| "manifest entry missing name"
+            let args_fp_s = std.json.text_field(entry, "args_fp")
+                ?=> |_| "manifest entry \(name) missing args_fp"
+            let result_fp_s = std.json.text_field(entry, "result_fp")
+                ?=> |_| "manifest entry \(name) missing result_fp"
+            let rec_opt = std.json.opt_text_field(entry, "recovery")
+                ?=> |_| "manifest entry \(name) invalid recovery"
+            let args_fp = parse_u64_decimal(args_fp_s)?
+            let result_fp = parse_u64_decimal(result_fp_s)?
+            let recovery: Option[runner.Recovery] = match rec_opt {
+                None => None,
+                Some(s) => {
+                    if s == "recovered" {
+                        Some(Recovered)
+                    } else if s == "unrecovered" {
+                        Some(Unrecovered)
+                    } else if s == "participating" {
+                        Some(Participating)
+                    } else {
+                        return Error("manifest entry \(name) unknown recovery \(s)")
+                    }
+                },
+            }
+            let Some(Arr(id_arr)) = std.json.find(fields, "identity") else {
+                return Error("manifest entry \(name) missing identity array")
+            }
+            let mut identity: Bytes = list.new()
+            for b in id_arr {
+                let Some(v) = std.json.as_u64(b) else {
+                    return Error("manifest entry \(name) non-integer identity byte")
+                }
+                if v > 255u64 {
+                    return Error("manifest entry \(name) identity byte > 255")
+                }
+                list.push(mut identity, int.narrow(v))
+            }
+            let want = runner.Want(identity: take identity, args_fp, result_fp, recovery)
+            if name == "value" {
+                value_want = Some(take want)
+            } else if name == "add" {
+                add_want = Some(take want)
+            } else if name == "chat_room" {
+                room_want = Some(take want)
+            }
+        }
+        Ok(())
+    }
+    parsed?
+    let Some(take vw) = take value_want else {
+        return Error("manifest missing value entry")
+    }
+    let Some(take aw) = take add_want else {
+        return Error("manifest missing add entry")
+    }
+    let Some(take rw) = take room_want else {
+        return Error("manifest missing chat_room entry")
+    }
+    let maint_id = derive_maint_identity(aw.identity)?
+    let mw = runner.Want(
+        identity: take maint_id,
+        args_fp: aw.args_fp,
+        result_fp: aw.result_fp,
+        recovery: None,
+    )
+    Ok(CounterWants(value: take vw, add: take aw, room: take rw, maint: take mw))
+}
+
+fn http_decode_u64_body(text: String) -> Result[String, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            return Error("expected JSON string u64, got \(text)")
+        }
+        let Some(val) = std.json.as_text(doc) else {
+            return Error("expected JSON string u64, got \(text)")
+        }
+        Ok(string.from(val))
+    }
+}
+
+fn http_get_value(
+    env: client.Env,
+    host_name: String,
+    counter: u32,
+) -> Result[String, String] waits {
+    let reply = client.http_request(
+        env,
+        host_name,
+        "GET", "/api/value?counter=\(counter)",
+        list.new(),
+        list.new(),
+        10000u64,
+    )?
+    let text = client.reply_text(reply)
+    if reply.status != 200u16 {
+        return Error("GET /api/value?counter=\(counter) returned \(reply.status): \(text)")
+    }
+    region r {
+        let Ok(Obj(top)) = std.json.parse(r, text) else {
+            return Error("GET /api/value non-object JSON: \(text)")
+        }
+        let Some(Arr(groups)) = std.json.find(top, "groups") else {
+            return Error("GET /api/value missing groups: \(text)")
+        }
+        let mut out: Option[String] = None
+        for g in groups {
+            let kind = std.json.text_field(g, "kind")
+                ?=> |_| "GET /api/value group missing kind: \(text)"
+            if kind == "complete" {
+                let val = std.json.text_field(g, "value")
+                    ?=> |_| "GET /api/value group missing value: \(text)"
+                out = Some(take val)
+                break
+            }
+        }
+        match take out {
+            Some(take v) => Ok(take v),
+            None => Error("GET /api/value missing complete group: \(text)"),
+        }
+    }
+}
+
+fn http_post_add(
+    env: client.Env,
+    host_name: String,
+    token: String,
+    idem_key: String,
+    counter: u32,
+    delta: u64,
+) -> Result[client.HttpReply, String] waits {
+    let body = "{\"counter\":\(counter),\"delta\":\"\(delta)\",\"revoke\":null}"
+    client.http_request(
+        env,
+        host_name,
+        "POST",
+        "/api/add",
+        [
+            ("Authorization", "Bearer \(token)"),
+            ("Idempotency-Key", clone(idem_key)),
+            ("Content-Type", "application/json"),
+        ],
+        string.into_bytes(take body),
+        10000u64,
+    )
+}
+
+fn open_standard_wire(
+    env: client.Env,
+    host_name: String,
+    origin: Option[String],
+    token: Option[String],
+    wants: CounterWants,
+    bookmark: Option[store.Position],
+) -> Result[client.WireSession, String] waits {
+    let list_wants: List[runner.Want] = [clone(wants.value), clone(wants.add), clone(wants.room)]
+    match client.wire_open(
+        env,
+        host_name,
+        "/hirsel",
+        origin,
+        token,
+        take list_wants,
+        bookmark,
+        10000u64,
+    ) {
+        Opened(take sess) => {
+            if list.len(sess.slots) != 3u64 {
+                client.wire_close(take sess, env.c)
+                return Error("expected 3 Placed slots")
+            }
+            for i in 0u64 .. 3u64 {
+                match view sess.slots[i] {
+                    Ready(_) => (),
+                    Resolve(..) => {
+                        client.wire_close(take sess, env.c)
+                        return Error("slot \(i) returned Resolve")
+                    },
+                    Gone => {
+                        client.wire_close(take sess, env.c)
+                        return Error("slot \(i) returned Gone")
+                    },
+                }
+            }
+            Ok(take sess)
+        },
+        UpgradeHttp(status) => Error("wire upgrade HTTP \(status)"),
+        ClosedBeforeWelcome(code) => Error("wire closed before welcome: \(code)"),
+        RefusedFrame(why) => Error("wire RefusedOpen: \(result.unwrap(std.json.text(why)))"),
+        Failed(msg) => Error("wire open failed: \(msg)"),
+    }
+}
+
+fn ready_slot(sess: client.WireSession, idx: u64) -> u32 {
+    match view sess.slots[idx] {
+        Ready(slot) => slot,
+        Resolve(slot, _) => slot,
+        Gone => 0u32,
+    }
+}
+
+fn wait_query_complete(
+    mut sess: client.WireSession,
+    c: Clock,
+    sub_id: u32,
+) -> Result[(u64, u64), String] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 10000u64)
+    loop {
+        let now = host.mono_ns(c)
+        if now >= deadline {
+            return Error("timed out waiting for query Complete")
+        }
+        let frame = match client.wire_recv(mut sess, c, 5000u64) {
+            Ok(take f) => take f,
+            Error(Closed(code)) => return Error("closed \(code) waiting for Complete"),
+            Error(Eof) => return Error("eof waiting for Complete"),
+            Error(Timeout) => return Error("timeout waiting for Complete"),
+            Error(Other(msg)) => return Error(msg),
+        }
+        match take frame {
+            Batch(version, _, _, groups, ..) => {
+                for g in groups {
+                    match g {
+                        Complete(sub, raw, ..) if sub == sub_id => {
+                            let val = decode_u64_value(raw)?
+                            return Ok((val, version))
+                        },
+                        Complete(..) | Delta(..) => (),
+                    }
+                }
+            },
+            Credit(..) | SendCredit(..) | Pong(..) => (),
+            Ended(sub, outcome) if sub == sub_id => {
+                return Error("subscription ended: \(result.unwrap(std.json.text(outcome)))")
+            },
+            Hello(..)
+                | Call(..)
+                | Subscribe(..)
+                | Unsubscribe(..)
+                | Welcome(..)
+                | Placed(..)
+                | Ended(..)
+                | Reset(..)
+                | Set(..)
+                | Send(..)
+                | Live(..)
+                | Window(..)
+                | WindowRefused(..)
+                | SubjectTooLong(..)
+                | Ping(..)
+                | Latest(..)
+                | LatestPosition(..)
+                | RefusedOpen(..)
+                | QueueResume(..)
+                | QueueReady(..)
+                | CallPiece(..)
+                | Revoked(..)
+                | Piece(..) => (),
+        }
+    }
+}
+
+fn wait_query_delta(
+    mut sess: client.WireSession,
+    c: Clock,
+    sub_id: u32,
+    expected: u64,
+) -> Result[u64, String] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 10000u64)
+    loop {
+        if host.mono_ns(c) >= deadline {
+            return Error("timed out waiting for live Delta \(expected)")
+        }
+        let frame = match client.wire_recv(mut sess, c, 5000u64) {
+            Ok(take f) => take f,
+            Error(Closed(code)) => return Error("closed \(code) waiting for Delta"),
+            Error(Eof) => return Error("eof waiting for Delta"),
+            Error(Timeout) => return Error("timeout waiting for Delta"),
+            Error(Other(msg)) => return Error(msg),
+        }
+        match take frame {
+            Batch(version, _, _, groups, ..) => {
+                for g in groups {
+                    match g {
+                        Delta(sub, Some(raw), ..) if sub == sub_id => {
+                            let val = decode_u64_value(raw)?
+                            if val == expected {
+                                return Ok(version)
+                            }
+                            return Error("expected Delta value \(expected), got \(val)")
+                        },
+                        Complete(..) | Delta(..) => (),
+                    }
+                }
+            },
+            Credit(..) | SendCredit(..) | Pong(..) => (),
+            Ended(sub, outcome) if sub == sub_id => {
+                return Error("subscription ended: \(result.unwrap(std.json.text(outcome)))")
+            },
+            Hello(..)
+                | Call(..)
+                | Subscribe(..)
+                | Unsubscribe(..)
+                | Welcome(..)
+                | Placed(..)
+                | Ended(..)
+                | Reset(..)
+                | Set(..)
+                | Send(..)
+                | Live(..)
+                | Window(..)
+                | WindowRefused(..)
+                | SubjectTooLong(..)
+                | Ping(..)
+                | Latest(..)
+                | LatestPosition(..)
+                | RefusedOpen(..)
+                | QueueResume(..)
+                | QueueReady(..)
+                | CallPiece(..)
+                | Revoked(..)
+                | Piece(..) => (),
+        }
+    }
+}
+
+fn wait_done_for(
+    mut sess: client.WireSession,
+    c: Clock,
+    stream: store.StreamId,
+    p: u64,
+) -> Result[runner.Outcome, String] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 10000u64)
+    loop {
+        if host.mono_ns(c) >= deadline {
+            return Error("timed out waiting for Done")
+        }
+        let frame = match client.wire_recv(mut sess, c, 5000u64) {
+            Ok(take f) => take f,
+            Error(Closed(code)) => return Error("closed \(code) waiting for Done"),
+            Error(Eof) => return Error("eof waiting for Done"),
+            Error(Timeout) => return Error("timeout waiting for Done"),
+            Error(Other(msg)) => return Error(msg),
+        }
+        match take frame {
+            Batch(_, _, _, _, dones, ..) => {
+                for d in dones {
+                    if d.stream == stream && d.p == p {
+                        return Ok(clone(d.outcome))
+                    }
+                }
+            },
+            Credit(..) | SendCredit(..) | Pong(..) => (),
+            Hello(..)
+                | Call(..)
+                | Subscribe(..)
+                | Unsubscribe(..)
+                | Welcome(..)
+                | Placed(..)
+                | Ended(..)
+                | Reset(..)
+                | Set(..)
+                | Send(..)
+                | Live(..)
+                | Window(..)
+                | WindowRefused(..)
+                | SubjectTooLong(..)
+                | Ping(..)
+                | Latest(..)
+                | LatestPosition(..)
+                | RefusedOpen(..)
+                | QueueResume(..)
+                | QueueReady(..)
+                | CallPiece(..)
+                | Revoked(..)
+                | Piece(..) => (),
+        }
+    }
+}
+
+fn random_stream_id(c: Clock, random: Random) -> store.StreamId {
+    let mut raw: Bytes = list.with_capacity(8u64)
+    host.random(random, mut raw)
+    let mut at = 0u64
+    let n = result.unwrap(std.codec.take_u64(raw, mut at))
+    store.StreamId(t: host.wall_ms(c), n)
+}
+
+fn check_static_file(env: client.Env, host_name: String) -> Result[String, String] waits {
+    let reply = client.http_request(env, host_name, "GET", "/", list.new(), list.new(), 10000u64)?
+    if reply.status != 200u16 {
+        return Error("GET / returned \(reply.status)")
+    }
+    let body = client.reply_text(reply)
+    if body != EXPECTED_INDEX {
+        return Error("GET / body mismatch: got \(body)")
+    }
+    match client.reply_header(reply, "content-type") {
+        Some(ct) => {
+            if !contains_sub(ct, "text/html") {
+                return Error("GET / Content-Type was \(ct)")
+            }
+        },
+        None => return Error("GET / missing Content-Type"),
+    }
+    Ok("200 text/html matched index.html")
+}
+
+fn check_initial_zero(
+    env: client.Env,
+    host_name: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    let v0 = http_get_value(env, host_name, 0u32)?
+    if v0 != "0" {
+        return Error("HTTP counter 0 expected 0, got \(v0)")
+    }
+    let v1 = http_get_value(env, host_name, 1u32)?
+    if v1 != "0" {
+        return Error("HTTP counter 1 expected 0, got \(v1)")
+    }
+    let mut sess = open_standard_wire(env, host_name, None, None, wants, None)?
+    let val_slot = ready_slot(sess, 0u64)
+    client.wire_send(
+        mut sess,
+        env.c,
+        Subscribe(1u32, val_slot, encode_read_arg(0u32), None, None, None),
+    )?
+    let (w0, _) = wait_query_complete(mut sess, env.c, 1u32)?
+    client.wire_send(
+        mut sess,
+        env.c,
+        Subscribe(2u32, val_slot, encode_read_arg(1u32), None, None, None),
+    )?
+    let (w1, _) = wait_query_complete(mut sess, env.c, 2u32)?
+    client.wire_close(take sess, env.c)
+    if w0 != 0u64 || w1 != 0u64 {
+        return Error("Wire initial values expected (0,0), got (\(w0),\(w1))")
+    }
+    Ok("HTTP and Wire both read 0 for counters 0 and 1")
+}
+
+fn check_http_keyed_retry_and_mismatch(
+    env: client.Env,
+    host_name: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    let mut sub = open_standard_wire(env, host_name, None, Some("tok:3:sub0:0:0"), wants, None)?
+    let val_slot = ready_slot(sub, 0u64)
+    client.wire_send(
+        mut sub,
+        env.c,
+        Subscribe(1u32, val_slot, encode_read_arg(0u32), None, None, None),
+    )?
+    let (init_val, _) = wait_query_complete(mut sub, env.c, 1u32)?
+    if init_val != 0u64 {
+        client.wire_close(take sub, env.c)
+        return Error("expected initial counter 0 == 0, got \(init_val)")
+    }
+    let body = "{\"counter\":0,\"delta\":\"1\",\"revoke\":null}"
+    let sock = client.http_send_raw_no_read(
+        env,
+        host_name,
+        "POST",
+        "/api/add",
+        [
+            ("Authorization", "Bearer tok:3:alice:0:0"),
+            ("Idempotency-Key", "k-add-0"),
+            ("Content-Type", "application/json"),
+        ],
+        string.into_bytes(take body),
+        10000u64,
+    )?
+    // Wait for live Delta proving the write committed before dropping the HTTP reply socket.
+    let _ = wait_query_delta(mut sub, env.c, 1u32, 1u64)?
+    let _ = sock
+    client.wire_close(take sub, env.c)
+    // Retry with identical Caller, Idempotency-Key, and body.
+    let retry = http_post_add(env, host_name, "tok:3:alice:0:0", "k-add-0", 0u32, 1u64)?
+    let retry_text = client.reply_text(retry)
+    if retry.status != 200u16 {
+        return Error("HTTP retry expected 200, got \(retry.status) body=\(retry_text)")
+    }
+    let retry_val = http_decode_u64_body(retry_text)?
+    if retry_val != "1" {
+        return Error("HTTP retry expected body \"1\", got \(retry_val)")
+    }
+    let after_retry = http_get_value(env, host_name, 0u32)?
+    if after_retry != "1" {
+        return Error("counter 0 after HTTP retry expected 1, got \(after_retry)")
+    }
+    // Conflicting digest: same Caller + key, different delta.
+    let mismatch = http_post_add(env, host_name, "tok:3:alice:0:0", "k-add-0", 0u32, 2u64)?
+    let mis_text = client.reply_text(mismatch)
+    if mismatch.status != 422u16 || !contains_sub(mis_text, "request_mismatch") {
+        return Error(
+            "HTTP conflicting digest expected 422 request_mismatch, got \(mismatch.status) body=\(mis_text)",
+        )
+    }
+    let after_mis = http_get_value(env, host_name, 0u32)?
+    if after_mis != "1" {
+        return Error("counter 0 after conflicting digest expected 1, got \(after_mis)")
+    }
+    Ok("dropped reply recovered as 1, live delta delivered, conflict refused 422")
+}
+
+fn check_wire_stream_retry_and_mismatch(
+    env: client.Env,
+    host_name: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    let mut sub = open_standard_wire(
+        env,
+        host_name,
+        None,
+        Some("tok:3:sub1:0:0"),
+        clone(wants),
+        None,
+    )?
+    let val_slot = ready_slot(sub, 0u64)
+    client.wire_send(
+        mut sub,
+        env.c,
+        Subscribe(1u32, val_slot, encode_read_arg(1u32), None, None, None),
+    )?
+    let (init_val, _) = wait_query_complete(mut sub, env.c, 1u32)?
+    if init_val != 0u64 {
+        client.wire_close(take sub, env.c)
+        return Error("expected initial counter 1 == 0, got \(init_val)")
+    }
+    let mut w1 = open_standard_wire(
+        env,
+        host_name,
+        None,
+        Some("tok:3:bob:0:0"),
+        clone(wants),
+        None,
+    )?
+    let add_slot = ready_slot(w1, 1u64)
+    let stream = random_stream_id(env.c, env.random)
+    client.wire_send(
+        mut w1,
+        env.c,
+        runner.single_call(stream, 0u64, add_slot, 5000u32, encode_add_arg(1u32, 1u64, None)),
+    )?
+    // Wait for live Delta proving commit, then drop w1 without reading its reply.
+    let _ = wait_query_delta(mut sub, env.c, 1u32, 1u64)?
+    let _ = take w1
+    client.wire_close(take sub, env.c)
+    // Retry on a fresh Wire session with the same Caller and stream position.
+    let mut w2 = open_standard_wire(env, host_name, None, Some("tok:3:bob:0:0"), wants, None)?
+    let add_slot2 = ready_slot(w2, 1u64)
+    client.wire_send(
+        mut w2,
+        env.c,
+        runner.single_call(stream, 0u64, add_slot2, 5000u32, encode_add_arg(1u32, 1u64, None)),
+    )?
+    let retry_outcome = wait_done_for(mut w2, env.c, stream, 0u64)?
+    let retry_val = match take retry_outcome {
+        Returned(take raw) => decode_add_outcome(raw)?,
+        Failed(f) => {
+            client.wire_close(take w2, env.c)
+            return Error("Wire retry returned Failed(\(result.unwrap(std.json.text(f))))")
+        },
+        Refused(r) => {
+            client.wire_close(take w2, env.c)
+            return Error("Wire retry returned Refused(\(result.unwrap(std.json.text(r))))")
+        },
+        Abandoned => {
+            client.wire_close(take w2, env.c)
+            return Error("Wire retry returned Abandoned")
+        },
+        InDoubt => {
+            client.wire_close(take w2, env.c)
+            return Error("Wire retry returned InDoubt")
+        },
+    }
+    if retry_val != 1u64 {
+        client.wire_close(take w2, env.c)
+        return Error("Wire retry expected result 1, got \(retry_val)")
+    }
+    let after_retry = http_get_value(env, host_name, 1u32)?
+    if after_retry != "1" {
+        client.wire_close(take w2, env.c)
+        return Error("counter 1 after Wire retry expected 1, got \(after_retry)")
+    }
+    // Conflicting digest at the same stream position.
+    client.wire_send(
+        mut w2,
+        env.c,
+        runner.single_call(stream, 0u64, add_slot2, 5000u32, encode_add_arg(1u32, 2u64, None)),
+    )?
+    let mis_outcome = wait_done_for(mut w2, env.c, stream, 0u64)?
+    client.wire_close(take w2, env.c)
+    match mis_outcome {
+        Refused(r) => match r {
+            RequestMismatch => (),
+            NoEntry
+                | Malformed(_)
+                | Overloaded
+                | Deadline
+                | Budget(_)
+                | NotAllowed
+                | HistoryUnavailable
+                | StreamFuture(_)
+                | Behind(_)
+                | RoomMembershipQuota(
+                    limit: _,
+                ) => return Error(
+                "Wire conflict expected RequestMismatch, got \(result.unwrap(std.json.text(r)))",
+            ),
+        },
+        Returned(_) => return Error("Wire conflict unexpectedly Returned"),
+        Failed(
+            f,
+        ) => return Error("Wire conflict returned Failed(\(result.unwrap(std.json.text(f))))"),
+        Abandoned => return Error("Wire conflict returned Abandoned"),
+        InDoubt => return Error("Wire conflict returned InDoubt"),
+    }
+    let after_mis = http_get_value(env, host_name, 1u32)?
+    if after_mis != "1" {
+        return Error("counter 1 after Wire conflict expected 1, got \(after_mis)")
+    }
+    Ok("Wire dropped reply recovered as 1, live delta delivered, conflict refused RequestMismatch")
+}
+
+fn wait_room_complete(
+    mut sess: client.WireSession,
+    c: Clock,
+    sub_id: u32,
+) -> Result[(), String] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 10000u64)
+    loop {
+        if host.mono_ns(c) >= deadline {
+            return Error("timed out waiting for room Complete")
+        }
+        let frame = match client.wire_recv(mut sess, c, 5000u64) {
+            Ok(take f) => take f,
+            Error(Closed(code)) => return Error("room closed \(code)"),
+            Error(Eof) => return Error("room eof"),
+            Error(Timeout) => return Error("room timeout"),
+            Error(Other(msg)) => return Error(msg),
+        }
+        match take frame {
+            Live(parts) => {
+                for p in parts {
+                    match p {
+                        Complete(sub, ..) if sub == sub_id => return Ok(()),
+                        Waiting(..) | Complete(..) | Delta(..) => (),
+                    }
+                }
+            },
+            Ended(sub, outcome) if sub == sub_id => {
+                return Error("room sub ended: \(result.unwrap(std.json.text(outcome)))")
+            },
+            Hello(..)
+                | Call(..)
+                | Subscribe(..)
+                | Unsubscribe(..)
+                | Welcome(..)
+                | Placed(..)
+                | Batch(..)
+                | Ended(..)
+                | Reset(..)
+                | Set(..)
+                | Send(..)
+                | Window(..)
+                | Credit(..)
+                | WindowRefused(..)
+                | SubjectTooLong(..)
+                | SendCredit(..)
+                | Ping(..)
+                | Pong(..)
+                | Latest(..)
+                | LatestPosition(..)
+                | RefusedOpen(..)
+                | QueueResume(..)
+                | QueueReady(..)
+                | CallPiece(..)
+                | Revoked(..)
+                | Piece(..) => (),
+        }
+    }
+}
+
+fn check_room_exchange(
+    env: client.Env,
+    host_name: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    let mut r1 = open_standard_wire(
+        env,
+        host_name,
+        None,
+        Some("tok:3:room1:0:0"),
+        clone(wants),
+        None,
+    )?
+    let mut r2 = open_standard_wire(env, host_name, None, Some("tok:3:room2:0:0"), wants, None)?
+    let room_slot1 = ready_slot(r1, 2u64)
+    let room_slot2 = ready_slot(r2, 2u64)
+    client.wire_send(
+        mut r1,
+        env.c,
+        Subscribe(1u32, room_slot1, encode_string_arg("lobby"), None, None, None),
+    )?
+    client.wire_send(
+        mut r2,
+        env.c,
+        Subscribe(1u32, room_slot2, encode_string_arg("lobby"), None, None, None),
+    )?
+    wait_room_complete(mut r1, env.c, 1u32)?
+    wait_room_complete(mut r2, env.c, 1u32)?
+    let msg_bytes = encode_string_arg("hello-room")
+    client.wire_send(mut r1, env.c, Send(1u32, None, clone(msg_bytes)))?
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(env.c), 10000u64)
+    let mut got_msg = false
+    while !got_msg && host.mono_ns(env.c) < deadline {
+        let frame = match client.wire_recv(mut r2, env.c, 5000u64) {
+            Ok(take f) => take f,
+            Error(Closed(code)) => {
+                client.wire_close(take r1, env.c)
+                client.wire_close(take r2, env.c)
+                return Error("r2 closed \(code) waiting for room message")
+            },
+            Error(Eof) => {
+                client.wire_close(take r1, env.c)
+                client.wire_close(take r2, env.c)
+                return Error("r2 eof waiting for room message")
+            },
+            Error(Timeout) => break,
+            Error(Other(msg)) => {
+                client.wire_close(take r1, env.c)
+                client.wire_close(take r2, env.c)
+                return Error(msg)
+            },
+        }
+        if let Live(parts) = take frame {
+            for p in parts {
+                match p {
+                    Delta(sub, update) if sub == 1u32 => {
+                        for (_, _, payload) in update.msgs {
+                            if payload == msg_bytes {
+                                got_msg = true
+                                break
+                            }
+                        }
+                    },
+                    Waiting(..) | Complete(..) | Delta(..) => (),
+                }
+            }
+        }
+    }
+    client.wire_close(take r1, env.c)
+    client.wire_close(take r2, env.c)
+    if !got_msg {
+        return Error("did not receive room message on peer session")
+    }
+    Ok("room peer received broadcast message")
+}
+
+fn check_resume_after_reconnect(
+    env: client.Env,
+    host_name: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    let mut w1 = open_standard_wire(
+        env,
+        host_name,
+        None,
+        Some("tok:3:res:0:0"),
+        clone(wants),
+        None,
+    )?
+    let val_slot = ready_slot(w1, 0u64)
+    client.wire_send(
+        mut w1,
+        env.c,
+        Subscribe(1u32, val_slot, encode_read_arg(0u32), None, None, None),
+    )?
+    let (v_before, ver) = wait_query_complete(mut w1, env.c, 1u32)?
+    let bookmark = store.Position(store: w1.store_id, branch: w1.branch, version: ver)
+    client.wire_close(take w1, env.c)
+    if v_before != 1u64 {
+        return Error("expected counter 0 == 1 before disconnect, got \(v_before)")
+    }
+    let add_rep = http_post_add(env, host_name, "tok:3:alice:0:0", "k-resume-0", 0u32, 1u64)?
+    let add_text = client.reply_text(add_rep)
+    if add_rep.status != 200u16 {
+        return Error("add while disconnected failed: \(add_rep.status) \(add_text)")
+    }
+    let add_val = http_decode_u64_body(add_text)?
+    if add_val != "2" {
+        return Error("add while disconnected expected \"2\", got \(add_val)")
+    }
+    let mut w2 = open_standard_wire(
+        env,
+        host_name,
+        None,
+        Some("tok:3:res:0:0"),
+        wants,
+        Some(bookmark),
+    )?
+    let val_slot2 = ready_slot(w2, 0u64)
+    client.wire_send(
+        mut w2,
+        env.c,
+        Subscribe(1u32, val_slot2, encode_read_arg(0u32), None, None, None),
+    )?
+    let (v_after, _) = wait_query_complete(mut w2, env.c, 1u32)?
+    client.wire_close(take w2, env.c)
+    if v_after != 2u64 {
+        return Error("expected counter 0 == 2 after resume, got \(v_after)")
+    }
+    Ok("reconnected with bookmark and observed updated value 2")
+}
+
+fn check_origin_policy(
+    env: client.Env,
+    host_name: String,
+    approved: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    // 1. Native credential with NO Origin header succeeds.
+    let w_native = open_standard_wire(
+        env,
+        host_name,
+        None,
+        Some("tok:3:native:0:0"),
+        clone(wants),
+        None,
+    )?
+    client.wire_close(take w_native, env.c)
+    // 2. Approved Origin succeeds.
+    let w_ok = open_standard_wire(
+        env,
+        host_name,
+        Some(clone(approved)),
+        Some("tok:3:browser:0:0"),
+        clone(wants),
+        None,
+    )?
+    client.wire_close(take w_ok, env.c)
+    // 3. Unapproved Origin refused.
+    let list_wants: List[runner.Want] = [clone(wants.value)]
+    match client.wire_open(
+        env,
+        host_name,
+        "/hirsel",
+        Some("https://evil.example"),
+        Some("tok:3:evil:0:0"),
+        take list_wants,
+        None,
+        10000u64,
+    ) {
+        UpgradeHttp(
+            403u16,
+        ) => Ok("no-Origin allowed, approved Origin allowed, evil Origin refused 403"),
+        UpgradeHttp(status) => Error("unapproved Origin expected 403, got HTTP \(status)"),
+        Opened(take sess) => {
+            client.wire_close(take sess, env.c)
+            Error("unapproved Origin https://evil.example was admitted")
+        },
+        ClosedBeforeWelcome(
+            code,
+        ) => Error("unapproved Origin upgraded then closed \(code) instead of 403"),
+        RefusedFrame(
+            why,
+        ) => Error(
+            "unapproved Origin upgraded then RefusedOpen \(result.unwrap(std.json.text(why)))",
+        ),
+        Failed(msg) => Error("unapproved Origin unexpected failure: \(msg)"),
+    }
+}
+
+fn check_unoffered_entry(
+    env: client.Env,
+    host_name: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    let manifest = client.http_request(
+        env,
+        host_name,
+        "GET",
+        "/hirsel/manifest.json",
+        list.new(),
+        list.new(),
+        10000u64,
+    )?
+    if manifest.status != 200u16 {
+        return Error("GET /hirsel/manifest.json returned \(manifest.status)")
+    }
+    let text = client.reply_text(manifest)
+    if contains_sub(text, "maint") {
+        return Error("manifest leaked unoffered maint entry")
+    }
+    if !contains_sub(text, "value")
+        || !contains_sub(text, "add")
+        || !contains_sub(text, "chat_room") {
+        return Error("manifest missing expected exported entries")
+    }
+    match client.wire_open(
+        env,
+        host_name,
+        "/hirsel",
+        None,
+        Some("tok:3:alice:0:0"),
+        [clone(wants.maint)],
+        None,
+        10000u64,
+    ) {
+        Opened(take sess) => {
+            let gone = match view sess.slots[0u64] {
+                Gone => true,
+                Ready(_) | Resolve(..) => false,
+            }
+            client.wire_close(take sess, env.c)
+            if !gone {
+                return Error("unoffered maint entry was placed instead of Gone")
+            }
+            Ok("maint absent from manifest and Placed(Gone) on Wire")
+        },
+        UpgradeHttp(status) => Error("wire open for maint returned HTTP \(status)"),
+        ClosedBeforeWelcome(code) => Error("wire open for maint closed \(code)"),
+        RefusedFrame(
+            why,
+        ) => Error("wire open for maint RefusedOpen \(result.unwrap(std.json.text(why)))"),
+        Failed(msg) => Error("wire open for maint failed: \(msg)"),
+    }
+}
+
+fn check_expired_grant(
+    env: client.Env,
+    host_name: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    // 1. Expired Wire token (expires_at_ms = 1).
+    match client.wire_open(
+        env,
+        host_name,
+        "/hirsel",
+        None,
+        Some("tok:3:expired:1:0"),
+        [clone(wants.value)],
+        None,
+        10000u64,
+    ) {
+        Opened(take sess) => {
+            client.wire_close(take sess, env.c)
+            return Error("expired Wire grant was admitted")
+        },
+        UpgradeHttp(401u16) | ClosedBeforeWelcome(1008u16) | ClosedBeforeWelcome(4401u16) => (),
+        UpgradeHttp(
+            status,
+        ) => return Error("expired Wire grant got HTTP \(status), expected 401/1008"),
+        ClosedBeforeWelcome(
+            code,
+        ) => return Error("expired Wire grant closed \(code), expected 1008/4401"),
+        RefusedFrame(
+            why,
+        ) => return Error("expired Wire grant RefusedOpen \(result.unwrap(std.json.text(why)))"),
+        Failed(msg) => return Error("expired Wire grant unexpected failure: \(msg)"),
+    }
+    // 2. Expired HTTP Read token must return 401 (never fall back to anonymous).
+    let read_rep = client.http_request(
+        env,
+        host_name,
+        "GET",
+        "/api/value?counter=0",
+        [("Authorization", "Bearer tok:3:expired:1:0")],
+        list.new(),
+        10000u64,
+    )?
+    if read_rep.status != 401u16 {
+        return Error("expired HTTP GET /api/value expected 401, got \(read_rep.status)")
+    }
+    // 3. Expired Keyed HTTP token must return 401.
+    let add_rep = http_post_add(env, host_name, "tok:3:expired:1:0", "k-expired", 0u32, 1u64)?
+    if add_rep.status != 401u16 {
+        return Error("expired HTTP POST /api/add expected 401, got \(add_rep.status)")
+    }
+    Ok("expired grant refused on Wire, HTTP Read, and Keyed HTTP")
+}
+
+fn check_private_prefix(
+    env: client.Env,
+    host_name: String,
+    alias_host: String,
+) -> Result[String, String] waits {
+    let direct = client.http_request(
+        env,
+        host_name,
+        "GET",
+        "/private/check",
+        list.new(),
+        list.new(),
+        10000u64,
+    )?
+    if direct.status != 404u16 {
+        return Error(
+            "direct \(host_name)/private/check expected 404, got \(direct.status) body=\(client.reply_text(direct))",
+        )
+    }
+    let via_alias = client.http_request(
+        env,
+        alias_host,
+        "GET",
+        "/private/check",
+        list.new(),
+        list.new(),
+        10000u64,
+    )?
+    if via_alias.status != 404u16 {
+        return Error(
+            "alias \(alias_host)/private/check leaked private path: HTTP \(via_alias.status) body=\(client.reply_text(via_alias))",
+        )
+    }
+    let via_place = client.http_request(
+        env,
+        alias_host,
+        "GET",
+        "/place/counter/private/check",
+        list.new(),
+        list.new(),
+        10000u64,
+    )?
+    if via_place.status != 404u16 {
+        return Error(
+            "alias \(alias_host)/place/counter/private/check expected 404, got \(via_place.status)",
+        )
+    }
+    Ok("private prefix refused directly (404) and through alias (404)")
+}
+
+fn check_issuer_sweep(
+    env: client.Env,
+    host_name: String,
+    wants: CounterWants,
+    rpc: HostRpc,
+) -> Result[String, String] waits {
+    let mut bad_wire_reserved: List[String] = list.new()
+    let mut bad_wire_app: List[String] = list.new()
+    let mut bad_keyed_reserved: List[String] = list.new()
+    let mut bad_keyed_app: List[String] = list.new()
+    for i in 0u64 .. 256u64 {
+        let tok = "tok:\(i):u:0:0"
+        // Wire check
+        let w_out = client.wire_open(
+            env,
+            host_name,
+            "/hirsel",
+            None,
+            Some(clone(tok)),
+            [clone(wants.value)],
+            None,
+            10000u64,
+        )
+        if i <= 2u64 {
+            match take w_out {
+                ClosedBeforeWelcome(4404u16) => (),
+                Opened(take sess) => {
+                    client.wire_close(take sess, env.c)
+                    list.push(mut bad_wire_reserved, "issuer \(i) admitted on Wire (expected 4404)")
+                },
+                ClosedBeforeWelcome(
+                    code,
+                ) => list.push(mut bad_wire_reserved, "issuer \(i) closed \(code) (expected 4404)"),
+                UpgradeHttp(
+                    status,
+                ) => list.push(mut bad_wire_reserved, "issuer \(i) HTTP \(status) (expected 4404)"),
+                RefusedFrame(
+                    why,
+                ) => list.push(
+                    mut bad_wire_reserved, "issuer \(i) RefusedOpen \(result.unwrap(std.json.text(why)))",
+                ),
+                Failed(msg) => list.push(mut bad_wire_reserved, "issuer \(i) failed: \(msg)"),
+            }
+        } else {
+            match take w_out {
+                Opened(take sess) => {
+                    let got: u64 = int.widen(sess.caller.issuer)
+                    client.wire_close(take sess, env.c)
+                    if got != i {
+                        list.push(mut bad_wire_app, "issuer \(i) Welcome had issuer \(got)")
+                    }
+                },
+                ClosedBeforeWelcome(
+                    code,
+                ) => list.push(mut bad_wire_app, "issuer \(i) closed \(code)"),
+                UpgradeHttp(status) => list.push(mut bad_wire_app, "issuer \(i) HTTP \(status)"),
+                RefusedFrame(
+                    why,
+                ) => list.push(
+                    mut bad_wire_app, "issuer \(i) RefusedOpen \(result.unwrap(std.json.text(why)))",
+                ),
+                Failed(msg) => list.push(mut bad_wire_app, "issuer \(i) failed: \(msg)"),
+            }
+        }
+        // Keyed HTTP check on counter 99, delta 0
+        let rep = http_post_add(env, host_name, tok, "iss-\(i)", 99u32, 0u64)?
+        let text = client.reply_text(rep)
+        if i <= 2u64 {
+            if rep.status != 500u16 || !contains_sub(text, "reserved_issuer") {
+                list.push(
+                    mut bad_keyed_reserved, "issuer \(i) Keyed got \(rep.status) body=\(text) (expected 500 reserved_issuer)",
+                )
+            }
+        } else if rep.status != 200u16 {
+            list.push(mut bad_keyed_app, "issuer \(i) Keyed got \(rep.status) body=\(text)")
+        }
+    }
+    // Check genuine host permission via hirsel call --instance (issuer 2 projected by host).
+    let host_call_res = host_cmd(rpc, "HOST_CALL 0")
+    let mut problems: List[String] = list.new()
+    for p in bad_wire_reserved {
+        list.push(mut problems, clone(p))
+    }
+    for p in bad_keyed_reserved {
+        list.push(mut problems, clone(p))
+    }
+    if list.len(bad_wire_app) > 0u64 {
+        list.push(
+            mut problems, "\(list.len(bad_wire_app)) app Wire issuers failed (first: \(bad_wire_app[0u64]))",
+        )
+    }
+    if list.len(bad_keyed_app) > 0u64 {
+        list.push(
+            mut problems, "\(list.len(bad_keyed_app)) app Keyed issuers failed (first: \(bad_keyed_app[0u64]))",
+        )
+    }
+    match host_call_res {
+        Ok(val) => {
+            if !contains_sub(val, "2") {
+                list.push(
+                    mut problems, "genuine host permission call expected value 2, got: \(val)",
+                )
+            }
+        },
+        Error(why) => list.push(mut problems, "genuine host permission call failed: \(why)"),
+    }
+    if list.len(problems) > 0u64 {
+        let mut msg = string.new()
+        for idx in 0u64 .. list.len(problems) {
+            if idx > 0u64 {
+                string.push(mut msg, "; ")
+            }
+            string.push(mut msg, problems[idx])
+        }
+        return Error(take msg)
+    }
+    Ok(
+        "issuers 0/1/2 refused on Wire (4404) & Keyed (500 reserved_issuer), 3..255 accepted, genuine host permission succeeded",
+    )
+}
+
+fn check_withdrawal_pending_reply_and_delta(
+    env: client.Env,
+    host_name: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    let mut sess = open_standard_wire(
+        env,
+        host_name,
+        None,
+        Some("tok:3:revokee:0:42"),
+        wants,
+        None,
+    )?
+    let val_slot = ready_slot(sess, 0u64)
+    let add_slot = ready_slot(sess, 1u64)
+    client.wire_send(
+        mut sess,
+        env.c,
+        Subscribe(1u32, val_slot, encode_read_arg(0u32), None, None, None),
+    )?
+    let (before, _) = wait_query_complete(mut sess, env.c, 1u32)?
+    if before != 2u64 {
+        client.wire_close(take sess, env.c)
+        return Error("expected counter 0 == 2 before withdrawal test, got \(before)")
+    }
+    let stream = random_stream_id(env.c, env.random)
+    // Commit counter 0 += 1 AND revoke session_key 42 in the same transaction.
+    // Both the Batch reply and the subscription Delta are pending; neither may escape.
+    client.wire_send(
+        mut sess,
+        env.c,
+        runner.single_call(
+            stream,
+            0u64,
+            add_slot,
+            5000u32,
+            encode_add_arg(0u32, 1u64, Some(42u64)),
+        ),
+    )?
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(env.c), 10000u64)
+    let mut closed_code: Option[u16] = None
+    while host.mono_ns(env.c) < deadline {
+        match client.wire_recv(mut sess, env.c, 5000u64) {
+            Ok(Batch(_, _, _, groups, dones, ..)) => {
+                if list.len(dones) > 0u64 {
+                    return Error("reply escaped after withdrawal")
+                }
+                for g in groups {
+                    match g {
+                        Delta(
+                            sub,
+                            ..,
+                        ) if sub == 1u32 => return Error("stream update escaped after withdrawal"),
+                        Complete(..) | Delta(..) => (),
+                    }
+                }
+            },
+            Ok(Credit(..) | SendCredit(..) | Pong(..)) => (),
+            Ok(
+                Hello(..)
+                    | Call(..)
+                    | Subscribe(..)
+                    | Unsubscribe(..)
+                    | Welcome(..)
+                    | Placed(..)
+                    | Ended(..)
+                    | Reset(..)
+                    | Set(..)
+                    | Send(..)
+                    | Live(..)
+                    | Window(..)
+                    | WindowRefused(..)
+                    | SubjectTooLong(..)
+                    | Ping(..)
+                    | Latest(..)
+                    | LatestPosition(..)
+                    | RefusedOpen(..)
+                    | QueueResume(..)
+                    | QueueReady(..)
+                    | CallPiece(..)
+                    | Revoked(..)
+                    | Piece(..),
+            ) => (),
+            Error(Closed(code)) => {
+                closed_code = Some(code)
+                break
+            },
+            Error(Eof) => return Error("revoked session hit EOF without 4402 close"),
+            Error(Timeout) => return Error("timed out waiting for 4402 close"),
+            Error(Other(msg)) => return Error("revoked session error: \(msg)"),
+        }
+    }
+    if closed_code != Some(4402u16) {
+        return Error(
+            "expected Close 4402 on withdrawal, got \(result.unwrap(std.json.text(closed_code)))",
+        )
+    }
+    let after = http_get_value(env, host_name, 0u32)?
+    if after != "3" {
+        return Error("committed effect lost after withdrawal: counter 0 is \(after), expected 3")
+    }
+    Ok("Close 4402 without leaking reply or delta, committed effect preserved (3)")
+}
+
+fn check_sleep_and_wake(
+    env: client.Env,
+    host_name: String,
+    rpc: HostRpc,
+) -> Result[String, String] waits {
+    let cold_wait = host_cmd(rpc, "WAIT_COLD")
+    if let Error(why) = cold_wait {
+        return Error("Place did not go Cold while idle: \(why)")
+    }
+    let wake_val = http_get_value(env, host_name, 0u32)?
+    if wake_val != "3" {
+        return Error("wake expected value 3, got \(wake_val)")
+    }
+    Ok("a request woke the asleep Place, which kept value 3")
+}
+
+fn check_http_only_keeps_wire_closed(
+    env: client.Env,
+    http_only_host: String,
+    wants: CounterWants,
+) -> Result[String, String] waits {
+    let val = http_get_value(env, http_only_host, 0u32)?
+    if val != "3" {
+        return Error("HTTP-only site GET /api/value expected 3, got \(val)")
+    }
+    match client.wire_open(
+        env,
+        http_only_host,
+        "/hirsel",
+        None,
+        Some("tok:3:alice:0:0"),
+        [clone(wants.value)],
+        None,
+        10000u64,
+    ) {
+        Opened(take sess) => {
+            client.wire_close(take sess, env.c)
+            Error("HTTP-only site \(http_only_host) admitted Wire upgrade on /hirsel")
+        },
+        UpgradeHttp(
+            status,
+        ) => Ok("HTTP-only served GET /api/value=3 and kept Wire closed (HTTP \(status))"),
+        ClosedBeforeWelcome(code) => Error("HTTP-only upgraded WebSocket before closing \(code)"),
+        RefusedFrame(
+            why,
+        ) => Error(
+            "HTTP-only upgraded WebSocket then RefusedOpen \(result.unwrap(std.json.text(why)))",
+        ),
+        Failed(msg) => Error("HTTP-only Wire probe failed: \(msg)"),
+    }
+}
+
+fn check_alias_change(
+    env: client.Env,
+    old_host: String,
+    new_host: String,
+    wants: CounterWants,
+    rpc: HostRpc,
+) -> Result[String, String] waits {
+    let before_manifest_rep = client.http_request(
+        env,
+        old_host,
+        "GET",
+        "/hirsel/manifest.json",
+        list.new(),
+        list.new(),
+        10000u64,
+    )?
+    if before_manifest_rep.status != 200u16 {
+        return Error("manifest before alias change returned \(before_manifest_rep.status)")
+    }
+    let before_manifest = client.reply_text(before_manifest_rep)
+    let w_before = open_standard_wire(
+        env,
+        old_host,
+        None,
+        Some("tok:3:alice:0:0"),
+        clone(wants),
+        None,
+    )?
+    let before_store = w_before.store_id
+    client.wire_close(take w_before, env.c)
+    let _ = host_cmd(rpc, "ALIAS \(new_host)")?
+    // Verify new alias serves the exact same Store, values, and manifest identities.
+    let v0 = http_get_value(env, new_host, 0u32)?
+    let v1 = http_get_value(env, new_host, 1u32)?
+    if v0 != "3" || v1 != "1" {
+        return Error("values after alias change expected (3,1), got (\(v0),\(v1))")
+    }
+    let w_after = open_standard_wire(env, new_host, None, Some("tok:3:alice:0:0"), wants, None)?
+    let after_store = w_after.store_id
+    client.wire_close(take w_after, env.c)
+    if after_store != before_store {
+        return Error("store_id changed across alias update")
+    }
+    let after_manifest_rep = client.http_request(
+        env,
+        new_host,
+        "GET",
+        "/hirsel/manifest.json",
+        list.new(),
+        list.new(),
+        10000u64,
+    )?
+    if after_manifest_rep.status != 200u16 {
+        return Error("manifest after alias change returned \(after_manifest_rep.status)")
+    }
+    if client.reply_text(after_manifest_rep) != before_manifest {
+        return Error("manifest operation identities changed across alias update")
+    }
+    let old_rep = client.http_request(
+        env,
+        old_host,
+        "GET",
+        "/api/value?counter=0",
+        list.new(),
+        list.new(),
+        5000u64,
+    )
+    if let Ok(r) = take old_rep {
+        if r.status == 200u16 {
+            return Error("old alias \(old_host) still served 200 after move to \(new_host)")
+        }
+    }
+    Ok("moved to \(new_host), preserved store_id, operation identities, and values (3,1)")
+}
+
+fn run_upgrade_traffic(take job: TrafficJob) -> Result[u64, String] waits {
+    let mut done = 0u64
+    let mut stopping = false
+    let mut after_stop = 0u64
+    while done < 400u64 {
+        if !stopping {
+            if let Ok(()) = channel.try_receive(job.stop_rx) {
+                stopping = true
+            }
+        }
+        if stopping && done >= 3u64 && after_stop >= 2u64 {
+            break
+        }
+        let key = "upg-\(done)"
+        let tok = "tok:3:upg-\(done / 64u64):0:0"
+        let mut committed = false
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(job.env.c), 60000u64)
+        while !committed && host.mono_ns(job.env.c) < deadline {
+            match http_post_add(job.env, job.host_name, clone(tok), clone(key), 2u32, 1u64) {
+                Ok(rep) => {
+                    if rep.status == 200u16 {
+                        committed = true
+                    } else if rep.status == 503u16
+                        && option.is_none(client.reply_header(rep, "retry-after")) {
+                        return Error("upgrade write \(done) got 503 without Retry-After")
+                    } else if rep.status == 502u16 || rep.status == 503u16 || rep.status == 504u16 {
+                        let _ = host.wait_until(
+                            job.env.c,
+                            std.clock.deadline_after_ms(host.mono_ns(job.env.c), 50u64),
+                        )
+                    } else {
+                        return Error(
+                            "upgrade write \(done) unexpected HTTP \(rep.status): \(client.reply_text(rep))",
+                        )
+                    }
+                },
+                Error(_) => {
+                    let _ = host.wait_until(
+                        job.env.c,
+                        std.clock.deadline_after_ms(host.mono_ns(job.env.c), 50u64),
+                    )
+                },
+            }
+        }
+        if !committed {
+            return Error("upgrade write \(done) timed out during cutover")
+        }
+        done += 1u64
+        if stopping {
+            after_stop += 1u64
+        }
+        if done == 3u64 {
+            let _ = channel.try_send(job.started_tx, ())
+        }
+        let _ = host.wait_until(
+            job.env.c,
+            std.clock.deadline_after_ms(host.mono_ns(job.env.c), 500u64),
+        )
+    }
+    Ok(done)
+}
+
+type Traffic {
+    host_name: String,
+    stop: Sender[()],
+    worker: Task[Result[u64, String]],
+}
+
+fn version_of(env: client.Env, host_name: String) -> Result[String, String] waits {
+    let reply = client.http_request(
+        env,
+        host_name,
+        "GET",
+        "/version",
+        list.new(),
+        list.new(),
+        15000u64,
+    )?
+    if reply.status != 200u16 {
+        return Error("/version returned \(reply.status)")
+    }
+    Ok(client.reply_text(reply))
+}
+
+/// Starts writes to a Place on v1 and returns after the third.
+fn start_traffic(
+    env: client.Env,
+    host_name: String,
+    tasks: Tasks,
+) -> Result[Traffic, String] waits {
+    let version = version_of(env, host_name)?
+    if version != "v1" {
+        return Error("expected /version == v1 before upgrade, got \(version)")
+    }
+    let (started_tx, started_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (stop, stop_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let job = TrafficJob(
+        env: client.Env(n: env.n, c: env.c, random: env.random, addr: env.addr),
+        host_name: string.from(host_name),
+        started_tx: take started_tx,
+        stop_rx: take stop_rx,
+    )
+    let worker = task.spawn(tasks, bytes 2097152u64, take job, run_upgrade_traffic)
+    let wait_until = At(env.c, std.clock.deadline_after_ms(host.mono_ns(env.c), 15000u64))
+    let _ = channel.receive_until(started_rx, wait_until)
+    Ok(Traffic(host_name: string.from(host_name), stop: take stop, worker: take worker))
+}
+
+/// Ends the writes, each of which has taken effect once, and expects v2.
+fn finish_traffic(
+    env: client.Env,
+    take traffic: Traffic,
+    upgrade: Result[String, String],
+) -> Result[String, String] waits {
+    let Traffic(host_name: take host_name, stop: take stop, worker: take worker) = take traffic
+    let version = version_of(env, host_name)
+    let _ = channel.try_send(stop, ())
+    let joined = match task.join(take worker) {
+        Ok(take res) => take res,
+        Error(_) => Error("traffic worker task failed"),
+    }
+    if let Error(why) = upgrade {
+        return Error("upgrade deploy failed: \(why)")
+    }
+    let total_writes = joined?
+    let after = version?
+    if after != "v2" {
+        return Error("expected /version == v2 after upgrade, got \(after)")
+    }
+    let c2 = http_get_value(env, host_name, 2u32)?
+    if c2 != "\(total_writes)" {
+        return Error("counter 2 expected \(total_writes) after mid-traffic upgrade, got \(c2)")
+    }
+    let c0 = http_get_value(env, host_name, 0u32)?
+    let c1 = http_get_value(env, host_name, 1u32)?
+    if c0 != "3" || c1 != "1" {
+        return Error("prior counters changed across upgrade: expected (3,1), got (\(c0),\(c1))")
+    }
+    Ok(
+        "upgraded v1->v2 mid-traffic, \(total_writes)/\(total_writes) writes preserved, counters=(3,1,\(total_writes))",
+    )
+}
+
+type ExposeJob: send {
+    env: client.Env,
+    stop_rx: Receiver[()],
+}
+
+/// docs/spec/app.md: an update withdraws the publication of a created Place, and a holder exposes
+/// the new activation. Until then its callers wait or get 503, so the holder keeps at it.
+fn keep_exposed(take job: ExposeJob) waits {
+    while true {
+        if let Ok(()) = channel.try_receive(job.stop_rx) {
+            return
+        }
+        let _ = client.http_request(
+            job.env,
+            "keeper.example",
+            "POST",
+            "/order",
+            [("X-Order", "make made 1")],
+            list.new(),
+            10000u64,
+        )
+        std.clock.sleep_ns(job.env.c, 500000000u64)
+    }
+}
+
+/// One update of the installation while writes run against the packaged and the created Place.
+fn check_upgrade_mid_traffic(
+    mut rep: Report,
+    env: client.Env,
+    host_name: String,
+    made: Option[String],
+    tasks: Tasks,
+    rpc: HostRpc,
+) waits {
+    let packaged = start_traffic(env, host_name, tasks)
+    let created = match view made {
+        Some(at) => start_traffic(env, at, tasks),
+        None => Error("there is no created Place"),
+    }
+    let (stop, stop_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let holder = task.spawn(
+        tasks,
+        bytes 2097152u64,
+        ExposeJob(
+            env: client.Env(n: env.n, c: env.c, random: env.random, addr: env.addr),
+            stop_rx: take stop_rx,
+        ),
+        keep_exposed,
+    )
+    let upgrade = host_cmd(rpc, "INSTALL v2")
+    if let Some(at) = view made {
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(env.c), 60000u64)
+        while version_of(env, at) != Ok("v2") && host.mono_ns(env.c) < deadline {
+            std.clock.sleep_ns(env.c, 250000000u64)
+        }
+    }
+    let _ = channel.try_send(stop, ())
+    let _ = task.join(take holder)
+    record(
+        mut rep,
+        "upgrade_mid_traffic",
+        match take packaged {
+            Ok(take traffic) => finish_traffic(env, take traffic, upgrade),
+            Error(take why) => Error(take why),
+        },
+    )
+    record(
+        mut rep,
+        "created_upgrade_mid_traffic",
+        match take created {
+            Ok(take traffic) => finish_traffic(env, take traffic, upgrade),
+            Error(take why) => Error(take why),
+        },
+    )
+}
+
+type MadePlace: send {
+    host_name: String,
+    publication: u64,
+}
+
+/// Gives `order` to a holder of the configuration of created Places: the Places `hub` and `keeper`
+/// over HTTP, the hosted program `desk` on its port, and the command `cli` as a new run.
+fn give(
+    env: client.Env,
+    rpc: HostRpc,
+    holder: String,
+    order: String,
+) -> Result[String, String] waits {
+    if holder == "cli" {
+        return host_cmd(rpc, "CLI \(order)")
+    }
+    if holder == "desk" {
+        // The host stops an idle program, and only a call from its operator starts it again.
+        if let Ok(take said) = client.line(env, 18891u16, order, 1000u64) {
+            return Ok(take said)
+        }
+        let _ = host_cmd(rpc, "WAKE desk")?
+        return client.line(env, 18891u16, order, 40000u64)
+    }
+    let reply = client.http_request(
+        env, "\(holder).example",
+        "POST",
+        "/order",
+        [("X-Order", string.from(order))],
+        list.new(),
+        40000u64,
+    )?
+    let text = client.reply_text(reply)
+    if reply.status != 200u16 {
+        return Error("\(holder) returned \(reply.status) for \(order): \(text)")
+    }
+    Ok(take text)
+}
+
+/// Has `holder` create its Place `key`, exposed over both protocols, or find it again.
+fn make_place(
+    env: client.Env,
+    rpc: HostRpc,
+    holder: String,
+    key: String,
+    wake: bool,
+) -> Result[MadePlace, String] waits {
+    let text = give(
+        env,
+        rpc,
+        holder,
+        if wake {
+            "make \(key) 1"
+        } else {
+            "make \(key) 0"
+        },
+    )?
+    let Some((made, rest)) = string.split_once(text, " ") else {
+        return Error("\(holder) answered \(text)")
+    }
+    let Some((label, tail)) = string.split_once(rest, " ") else {
+        return Error("\(holder) answered \(text)")
+    }
+    let Some((number, origin)) = string.split_once(tail, " ") else {
+        return Error("\(holder) answered \(text)")
+    }
+    let host_name = "\(label).made.example"
+    if made != "made" || origin != "https://\(host_name)" {
+        return Error("\(holder) answered \(text), expected its origin https://\(host_name)")
+    }
+    Ok(MadePlace(host_name: take host_name, publication: parse_u64_decimal(number)?))
+}
+
+fn end_publication(
+    env: client.Env,
+    rpc: HostRpc,
+    holder: String,
+    key: String,
+    publication: u64,
+) -> Result[(), String] waits {
+    let mut said = give(env, rpc, holder, "end \(key) \(publication)")?
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(env.c), 10000u64)
+    while said == "pending" {
+        if host.mono_ns(env.c) >= deadline {
+            return Error("the end was not confirmed within 10 s")
+        }
+        std.clock.sleep_ns(env.c, 50000000u64)
+        said = give(env, rpc, holder, "status \(key) \(publication)")?
+    }
+    if said != "confirmed" {
+        return Error("the end answered \(said)")
+    }
+    Ok(())
+}
+
+fn value_status(env: client.Env, host_name: String) -> Result[client.HttpReply, String] waits {
+    client.http_request(
+        env,
+        host_name,
+        "GET",
+        "/api/value?counter=0",
+        list.new(),
+        list.new(),
+        15000u64,
+    )
+}
+
+fn check_created_sleep_and_wake(
+    env: client.Env,
+    made: MadePlace,
+    rpc: HostRpc,
+) -> Result[String, String] waits {
+    let _ = host_cmd(rpc, "WAIT_COLD \(made.host_name)")?
+    let value = http_get_value(env, made.host_name, 0u32)?
+    if value != "3" {
+        return Error("wake expected value 3, got \(value)")
+    }
+    Ok("a request woke the sleeping Place, which kept value 3")
+}
+
+/// A publication that forbids waking: a request to the sleeping Place gets 503 and starts nothing.
+fn check_created_without_wake(env: client.Env, rpc: HostRpc) -> Result[String, String] waits {
+    let made = make_place(env, rpc, "hub", "still", false)?
+    let _ = host_cmd(rpc, "WAIT_COLD \(made.host_name)")?
+    let reply = value_status(env, made.host_name)?
+    if reply.status != 503u16 {
+        return Error("a request to a sleeping Place expected 503, got \(reply.status)")
+    }
+    if option.is_none(client.reply_header(reply, "retry-after")) {
+        return Error("503 without Retry-After")
+    }
+    let _ = host_cmd(rpc, "IS_COLD \(made.host_name)")?
+    Ok("503 with Retry-After, and the Place still sleeps")
+}
+
+/// A sibling at its own origin shares nothing: no path of it reaches the first Place, and a
+/// session, a revocation and a recovery key of the first mean nothing to it.
+fn check_created_siblings(
+    env: client.Env,
+    made: MadePlace,
+    wants: CounterWants,
+    rpc: HostRpc,
+) -> Result[String, String] waits {
+    let other = make_place(env, rpc, "hub", "other", true)?
+    if other.host_name == made.host_name {
+        return Error("two Places share the origin \(made.host_name)")
+    }
+    let (label, _) = option.unwrap(string.split_once(made.host_name, "."))
+    for path in [
+        "/place/\(label)/api/value?counter=0", "/place/\(label)/private/check",
+        "/place/made/private/check",
+        "/place/hub/order",
+    ] {
+        let reply = client.http_request(
+            env,
+            other.host_name,
+            "GET",
+            path,
+            list.new(),
+            list.new(),
+            15000u64,
+        )?
+        if reply.status != 404u16 {
+            return Error("\(path) at the sibling expected 404, got \(reply.status)")
+        }
+    }
+    let token = "tok:3:carol:0:41"
+    let revoking = "{\"counter\":7,\"delta\":\"5\",\"revoke\":\"41\"}"
+    let headers: List[
+        (String, String),
+    ] = [
+        ("Authorization", "Bearer \(token)"),
+        ("Idempotency-Key", "k-sibling"),
+        ("Content-Type", "application/json"),
+    ]
+    let first = client.http_request(
+        env,
+        made.host_name,
+        "POST",
+        "/api/add",
+        clone(headers),
+        string.into_bytes(take revoking),
+        15000u64,
+    )?
+    if first.status != 200u16 {
+        return Error("the first Place's write returned \(first.status) \(client.reply_text(first))")
+    }
+    if let Ok(
+        take open,
+    ) = open_standard_wire(env, made.host_name, None, Some(clone(token)), clone(wants), None) {
+        client.wire_close(take open, env.c)
+        return Error("the first Place admitted the session it revoked")
+    }
+    let session = open_standard_wire(env, other.host_name, None, Some(clone(token)), wants, None)
+        ?=> |why| "the first Place's revocation reached its sibling: \(why)"
+    client.wire_close(take session, env.c)
+    let second = http_post_add(env, other.host_name, token, "k-sibling", 7u32, 2u64)?
+    let text = client.reply_text(second)
+    if second.status != 200u16 || http_decode_u64_body(text)? != "2" {
+        return Error(
+            "the key used at the first Place expected a new 2, got \(second.status) \(text)",
+        )
+    }
+    let kept = http_get_value(env, made.host_name, 7u32)?
+    if kept != "5" {
+        return Error("the sibling's write changed the first Place's counter 7 to \(kept)")
+    }
+    Ok("no path, session, revocation or recovery key of the first Place reaches its sibling")
+}
+
+/// Ends the publication while a call and an open view wait for their answers. Once the end is
+/// confirmed nothing more may arrive, and the Place takes no further call.
+fn check_created_withdrawal(
+    env: client.Env,
+    made: MadePlace,
+    wants: CounterWants,
+    rpc: HostRpc,
+) -> Result[String, String] waits {
+    let mut sess = open_standard_wire(
+        env,
+        made.host_name,
+        None,
+        Some("tok:3:alice:0:0"),
+        clone(wants),
+        None,
+    )?
+    let val_slot = ready_slot(sess, 0u64)
+    let add_slot = ready_slot(sess, 1u64)
+    client.wire_send(
+        mut sess,
+        env.c,
+        Subscribe(1u32, val_slot, encode_read_arg(5u32), None, None, None),
+    )?
+    let _ = wait_query_complete(mut sess, env.c, 1u32)?
+    let stream = random_stream_id(env.c, env.random)
+    client.wire_send(
+        mut sess,
+        env.c,
+        runner.single_call(stream, 0u64, add_slot, 5000u32, encode_add_arg(5u32, 1u64, None)),
+    )?
+    end_publication(env, rpc, "hub", "made", made.publication)?
+    // The connection may be gone already. If this call still reached the Place, counter 5 shows it.
+    let _ = client.wire_send(
+        mut sess,
+        env.c,
+        runner.single_call(stream, 1u64, add_slot, 5000u32, encode_add_arg(5u32, 10u64, None)),
+    )
+    loop {
+        match client.wire_recv(mut sess, env.c, 5000u64) {
+            Ok(_) => (),
+            Error(Closed(_) | Eof | Other(_)) => break,
+            Error(Timeout) => return Error("the connection stayed open after the confirmed end"),
+        }
+    }
+    let gone = value_status(env, made.host_name)?
+    if gone.status != 404u16 {
+        return Error("a withdrawn site expected 404, got \(gone.status)")
+    }
+    let again = make_place(env, rpc, "hub", "made", true)?
+    if again.host_name != made.host_name || again.publication == made.publication {
+        return Error("a new publication expected the same origin and another number")
+    }
+    let kept = http_get_value(env, again.host_name, 5u32)?
+    if kept != "0" && kept != "1" {
+        return Error("a call after the confirmed end took effect: counter 5 is \(kept)")
+    }
+    Ok("confirmed, closed, 404, and nothing took effect afterwards (counter 5 is \(kept))")
+}
+
+/// What a caller, a holder and the operator see of a Place, without its birth.
+fn seen(
+    env: client.Env,
+    rpc: HostRpc,
+    key: String,
+    made: MadePlace,
+) -> Result[String, String] waits {
+    let (label, _) = option.unwrap(string.split_once(made.host_name, "."))
+    let mut all = string.new()
+    for path in ["/version", "/hirsel/manifest.json", "/api/value?counter=1", "/none"] {
+        let reply = client.http_request(
+            env,
+            made.host_name,
+            "GET",
+            path,
+            list.new(),
+            list.new(),
+            15000u64,
+        )?
+        all = "\(all)\(path) \(reply.status) \(client.reply_text(reply))\n"
+    }
+    let inspected = give(env, rpc, "keeper", "inspect \(key)")?
+    let row = host_cmd(rpc, "ROW \(made.host_name)")?
+    all = "\(all)\(inspected)\n\(row)"
+    let mut out = string.new()
+    string.push_replaced(mut out, all, string.from(label), "BIRTH")
+    Ok(take out)
+}
+
+const CREATORS: Inline[String, 3] = ["hub", "desk", "cli"]
+
+/// A Place, a hosted program and a command each create a Place, and the three are the same Place.
+fn check_equal_creators(env: client.Env, rpc: HostRpc) -> Result[String, String] waits {
+    let mut first: Option[String] = None
+    for creator in CREATORS {
+        let key = "by-\(creator)"
+        let made = make_place(env, rpc, creator, key, true)?
+        let reply = http_post_add(env, made.host_name, "tok:3:dora:0:0", "k-1", 1u32, 1u64)?
+        if reply.status != 200u16 {
+            return Error("the Place of \(creator) answered \(reply.status)")
+        }
+        let now = seen(env, rpc, key, made)?
+        match view first {
+            None => {
+                first = Some(take now)
+            },
+            Some(want) => if want != now {
+                return Error("the Place of \(creator) looks different:\n\(now)\nnot\n\(want)")
+            },
+        }
+    }
+    Ok(
+        "the Places of a Place, a hosted program and a command look the same: \(option.unwrap(take first))",
+    )
+}
+
+type Ensuring: send {
+    env: client.Env,
+    holder: String,
+}
+
+fn ensure_storm(take job: Ensuring) -> Result[List[String], String] waits {
+    let mut said: List[String] = list.new()
+    for _ in 0u64 .. 8u64 {
+        let text = if job.holder == "desk" {
+            client.line(job.env, 18891u16, "ensure storm", 40000u64)?
+        } else {
+            let reply = client.http_request(
+                job.env, "\(job.holder).example",
+                "POST",
+                "/order",
+                [("X-Order", "ensure storm")],
+                list.new(),
+                40000u64,
+            )?
+            client.reply_text(reply)
+        }
+        list.push(mut said, take text)
+    }
+    Ok(take said)
+}
+
+/// Ensures of one key by every holder at once create one Place and take one slot of the
+/// configuration's 12. `held` Places exist besides it. Removing it, twice, gives one slot back.
+fn check_one_charge(
+    env: client.Env,
+    tasks: Tasks,
+    rpc: HostRpc,
+    held: u64,
+) -> Result[String, String] waits {
+    let _ = give(env, rpc, "desk", "inspect storm")?
+    let mut jobs: List[Task[Result[List[String], String]]] = list.new()
+    for holder in ["hub", "desk", "keeper", "hub", "desk", "keeper"] {
+        let own = client.Env(n: env.n, c: env.c, random: env.random, addr: env.addr)
+        list.push(
+            mut jobs,
+            task.spawn(
+                tasks,
+                bytes 2097152u64,
+                Ensuring(env: own, holder: clone(holder)),
+                ensure_storm,
+            ),
+        )
+    }
+    let mut said: List[String] = [host_cmd(rpc, "CLI ensure storm")?]
+    while let Some(take job) = list.pop(mut jobs) {
+        let Ok(take some) = task.join(take job) else {
+            return Error("an ensuring task failed")
+        }
+        for text in some? {
+            list.push(mut said, clone(text))
+        }
+    }
+    let mut created = 0u64
+    let mut birth = string.new()
+    for text in said {
+        let Some((verb, label)) = string.split_once(text, " ") else {
+            return Error("an ensure answered \(text)")
+        }
+        if verb == "created" {
+            created += 1u64
+        } else if verb != "exists" {
+            return Error("an ensure answered \(text)")
+        }
+        if string.is_empty(birth) {
+            birth = string.from(label)
+        }
+        if birth != label {
+            return Error("one key named two Places: \(birth) and \(label)")
+        }
+    }
+    if created != 1u64 {
+        return Error("\(created) of \(list.len(said)) ensures said that they created the Place")
+    }
+    let free = 12u64 - held - 1u64
+    let filled = give(env, rpc, "keeper", "fill f")?
+    if filled != "filled \(free) refused Full" {
+        return Error("expected \(free) free slots beside \(held + 1u64) Places, got: \(filled)")
+    }
+    let removed = give(env, rpc, "keeper", "remove storm")?
+    if removed != "removed" {
+        return Error("the removal answered \(removed)")
+    }
+    let refilled = give(env, rpc, "keeper", "fill g")?
+    if refilled != "filled 1 refused Full" {
+        return Error("one removal expected one free slot, got: \(refilled)")
+    }
+    for i in 0u64 .. free {
+        let _ = give(env, rpc, "keeper", "remove f\(i)")?
+    }
+    let last = give(env, rpc, "keeper", "remove g0")?
+    if last != "removed" {
+        return Error("the last removal answered \(last)")
+    }
+    Ok("\(list.len(said)) ensures made one Place for one slot, and its removal gave one back")
+}
+
+/// `keeper` operates every creator's Place: it ends the publication, which gives 404, and opens
+/// another, at which the Place still has its count.
+fn check_kept_places(env: client.Env, rpc: HostRpc) -> Result[(), String] waits {
+    for creator in CREATORS {
+        let key = "by-\(creator)"
+        let made = make_place(env, rpc, "keeper", key, true)?
+        let before = http_get_value(env, made.host_name, 1u32)?
+        if before != "1" {
+            return Error("the Place of \(creator) expected its count 1, got \(before)")
+        }
+        end_publication(env, rpc, "keeper", key, made.publication)?
+        let gone = value_status(env, made.host_name)?
+        if gone.status != 404u16 {
+            return Error("the ended publication of \(creator) answered \(gone.status)")
+        }
+        let again = make_place(env, rpc, "keeper", key, true)?
+        let after = http_get_value(env, again.host_name, 1u32)?
+        if after != "1" || again.host_name != made.host_name {
+            return Error("the Place of \(creator) expected its count 1 at its origin, got \(after)")
+        }
+    }
+    Ok(())
+}
+
+/// An installation that takes the creators' rights away: their Places serve on, `keeper` operates
+/// them, and every order of a creator is refused in the same words whether the Place exists or not.
+/// The publication handle that a running command took before is refused too.
+fn check_lost_rights(env: client.Env, rpc: HostRpc) -> Result[String, String] waits {
+    let mine = make_place(env, rpc, "cli", "by-cli", true)?
+    let _ = host_cmd(rpc, "HOLD by-cli \(mine.publication)")?
+    let _ = host_cmd(rpc, "INSTALL v3")?
+    let late = host_cmd(rpc, "RELEASE")?
+    if late != "refused Denied" {
+        return Error("the handle taken before the update answered \(late)")
+    }
+    for creator in CREATORS {
+        for verb in ["make", "ensure", "inspect", "remove"] {
+            for key in ["by-\(creator)", "never-\(creator)"] {
+                let said = give(env, rpc, creator, "\(verb) \(key) 1")?
+                if said != "refused Denied" {
+                    return Error("without its right \(creator) got for \(verb) \(key): \(said)")
+                }
+            }
+        }
+    }
+    check_kept_places(env, rpc)?
+    Ok("the creators' orders and a held handle are refused alike, and keeper operates their Places")
+}
+
+/// An installation without the creators: their Places serve on and `keeper` operates them.
+fn check_removed_creators(env: client.Env, rpc: HostRpc) -> Result[String, String] waits {
+    let _ = host_cmd(rpc, "INSTALL v4")?
+    let hub = client.http_request(
+        env,
+        "hub.example",
+        "POST",
+        "/order",
+        [("X-Order", "inspect by-hub")],
+        list.new(),
+        15000u64,
+    )?
+    if hub.status != 421u16 {
+        return Error("the removed hub answered \(hub.status)")
+    }
+    if let Ok(take said) = client.line(env, 18891u16, "inspect by-desk", 3000u64) {
+        return Error("the removed program answered \(said)")
+    }
+    if let Ok(take said) = host_cmd(rpc, "CLI inspect by-cli") {
+        return Error("the removed command answered \(said)")
+    }
+    check_kept_places(env, rpc)?
+    Ok("no creator answers, and keeper operates their Places")
+}
+
+/// After a host restart open publications serve at their origins, also those whose creators are
+/// gone, and one that was withdrawn stays gone. A connection that was open is closed with 1012,
+/// and its client resumes at the same origin.
+fn check_created_host_restart(
+    env: client.Env,
+    wants: CounterWants,
+    rpc: HostRpc,
+) -> Result[String, String] waits {
+    let live = make_place(env, rpc, "keeper", "made", true)?
+    let gone = make_place(env, rpc, "keeper", "gone", true)?
+    let mut said = give(env, rpc, "keeper", "end gone \(gone.publication)")?
+    if said != "pending" && said != "confirmed" {
+        return Error("the end answered \(said)")
+    }
+    let token = Some("tok:3:restart:0:0")
+    let mut open = open_standard_wire(env, live.host_name, None, clone(token), clone(wants), None)?
+    let slot = ready_slot(open, 0u64)
+    client.wire_send(
+        mut open,
+        env.c,
+        Subscribe(1u32, slot, encode_read_arg(0u32), None, None, None),
+    )?
+    let (_, version) = wait_query_complete(mut open, env.c, 1u32)?
+    let bookmark = store.Position(store: open.store_id, branch: open.branch, version)
+    let _ = host_cmd(rpc, "RESTART_HOST")?
+    loop {
+        match client.wire_recv(mut open, env.c, 5000u64) {
+            Ok(_) => (),
+            Error(Closed(1012)) => break,
+            Error(Closed(code)) => return Error("the restart closed the connection with \(code)"),
+            Error(Eof) => return Error("the restart ended the connection without a close frame"),
+            Error(Timeout) => return Error("the connection stayed open across the restart"),
+            Error(Other(why)) => return Error("the restart broke the connection: \(why)"),
+        }
+    }
+    let mut resumed = open_standard_wire(env, live.host_name, None, token, wants, Some(bookmark))?
+    let again = ready_slot(resumed, 0u64)
+    client.wire_send(
+        mut resumed,
+        env.c,
+        Subscribe(1u32, again, encode_read_arg(0u32), None, None, None),
+    )?
+    let (seen, _) = wait_query_complete(mut resumed, env.c, 1u32)?
+    client.wire_close(take resumed, env.c)
+    if seen != 3u64 {
+        return Error("the resumed connection expected 3, got \(seen)")
+    }
+    let value = http_get_value(env, live.host_name, 0u32)?
+    if value != "3" {
+        return Error("after the restart expected value 3, got \(value)")
+    }
+    let reply = value_status(env, gone.host_name)?
+    if reply.status != 404u16 {
+        return Error("a withdrawn site expected 404 after the restart, got \(reply.status)")
+    }
+    said = give(env, rpc, "keeper", "status gone \(gone.publication)")?
+    if said != "confirmed" {
+        return Error("after the restart the end answered \(said)")
+    }
+    let same = make_place(env, rpc, "keeper", "made", true)?
+    if same.publication != live.publication {
+        return Error("the restart changed the publication")
+    }
+    check_kept_places(env, rpc)?
+    let filled = give(env, rpc, "keeper", "fill h")?
+    if filled != "filled 5 refused Full" {
+        return Error("after the restart 5 slots beside 7 Places expected, got: \(filled)")
+    }
+    Ok(
+        "open publications are back with their counts, the withdrawn one stays gone, 7 slots are taken",
+    )
+}
+
+/// The packaged Place's checks at a created Place on v1, and those that only a created one has.
+fn check_created_place(
+    mut rep: Report,
+    env: client.Env,
+    wants: CounterWants,
+    rpc: HostRpc,
+) -> Result[MadePlace, String] waits {
+    let made = match make_place(env, rpc, "hub", "made", true) {
+        Ok(take made) => take made,
+        Error(why) => {
+            record(mut rep, "created_place", Error(clone(why)))
+            return Error(why)
+        },
+    }
+    let at = clone(made.host_name)
+    record(mut rep, "created_initial_zero", check_initial_zero(env, at, clone(wants)))
+    record(
+        mut rep,
+        "created_http_keyed_retry_and_mismatch",
+        check_http_keyed_retry_and_mismatch(env, at, clone(wants)),
+    )
+    record(
+        mut rep,
+        "created_wire_stream_retry_and_mismatch",
+        check_wire_stream_retry_and_mismatch(env, at, clone(wants)),
+    )
+    record(mut rep, "created_room_exchange", check_room_exchange(env, at, clone(wants)))
+    record(
+        mut rep,
+        "created_resume_after_reconnect",
+        check_resume_after_reconnect(env, at, clone(wants)),
+    )
+    record(
+        mut rep,
+        "created_origin_policy",
+        check_origin_policy(env, at, "https://counter.example", clone(wants)),
+    )
+    record(mut rep, "created_expired_grant", check_expired_grant(env, at, clone(wants)))
+    record(
+        mut rep,
+        "created_revoked_pending_reply_and_delta",
+        check_withdrawal_pending_reply_and_delta(env, at, clone(wants)),
+    )
+    record(mut rep, "created_sleep_and_wake", check_created_sleep_and_wake(env, made, rpc))
+    record(mut rep, "created_without_wake", check_created_without_wake(env, rpc))
+    record(mut rep, "created_siblings", check_created_siblings(env, made, wants, rpc))
+    Ok(take made)
+}
+
+pub fn main(
+    a: Args,
+    tasks: Tasks,
+    c: Clock,
+    random: Random,
+    out: Stdout,
+    err: Stderr,
+    input: Stdin,
+    n: Net,
+) -> Result[(), Exit] waits {
+    let Some(addr_s) = args.get(a, 0u64) else {
+        log_line(err, "usage: drive <addr> <main_host> <alias_host> <http_only_host> <moved_host>")
+        return Error(Exit(status: 2u8))
+    }
+    let Some(main_host) = args.get(a, 1u64) else {
+        return Error(Exit(status: 2u8))
+    }
+    let Some(alias_host) = args.get(a, 2u64) else {
+        return Error(Exit(status: 2u8))
+    }
+    let Some(http_only_host) = args.get(a, 3u64) else {
+        return Error(Exit(status: 2u8))
+    }
+    let Some(moved_host) = args.get(a, 4u64) else {
+        return Error(Exit(status: 2u8))
+    }
+    let Ok(addr) = std.net.parse_addr(addr_s) else {
+        log_line(err, "invalid addr: \(addr_s)")
+        return Error(Exit(status: 2u8))
+    }
+    let env = client.Env(n, c, random, addr)
+    let rpc = HostRpc(out, input)
+    let wants = match fetch_wants(env, main_host) {
+        Ok(take w) => take w,
+        Error(cause) => {
+            log_line(err, "FAIL manifest_bootstrap: \(cause)")
+            let _ = stdout.write(out, "DONE\n")
+            return Error(Exit(status: 1u8))
+        },
+    }
+    let mut rep = Report(passed: 0u64, failed: 0u64, err)
+
+    record(mut rep, "static_file", check_static_file(env, main_host))
+    record(mut rep, "initial_zero", check_initial_zero(env, main_host, clone(wants)))
+    record(
+        mut rep,
+        "http_keyed_retry_and_mismatch",
+        check_http_keyed_retry_and_mismatch(env, main_host, clone(wants)),
+    )
+    record(
+        mut rep,
+        "wire_stream_retry_and_mismatch",
+        check_wire_stream_retry_and_mismatch(env, main_host, clone(wants)),
+    )
+    record(mut rep, "room_exchange", check_room_exchange(env, main_host, clone(wants)))
+    record(
+        mut rep,
+        "resume_after_reconnect",
+        check_resume_after_reconnect(env, main_host, clone(wants)),
+    )
+    record(
+        mut rep,
+        "origin_policy",
+        check_origin_policy(env, main_host, "https://\(main_host)", clone(wants)),
+    )
+    record(mut rep, "unoffered_entry", check_unoffered_entry(env, main_host, clone(wants)))
+    record(mut rep, "expired_grant", check_expired_grant(env, main_host, clone(wants)))
+    record(mut rep, "private_prefix", check_private_prefix(env, main_host, alias_host))
+    record(mut rep, "issuer_sweep", check_issuer_sweep(env, main_host, clone(wants), rpc))
+    record(
+        mut rep,
+        "withdrawal_pending_reply_and_delta",
+        check_withdrawal_pending_reply_and_delta(env, main_host, clone(wants)),
+    )
+    record(mut rep, "sleep_and_wake", check_sleep_and_wake(env, main_host, rpc))
+    record(
+        mut rep,
+        "http_only_keeps_wire_closed",
+        check_http_only_keeps_wire_closed(env, http_only_host, clone(wants)),
+    )
+    record(
+        mut rep,
+        "alias_change_preserves_store_and_identities",
+        check_alias_change(env, main_host, moved_host, clone(wants), rpc),
+    )
+
+    // The same program as the packaged Place, created by the hub at run time.
+    let made = check_created_place(mut rep, env, clone(wants), rpc)
+    let at = match view made {
+        Ok(place) => Some(clone(place.host_name)),
+        Error(_) => None,
+    }
+    check_upgrade_mid_traffic(mut rep, env, moved_host, at, tasks, rpc)
+    if let Ok(take place) = take made {
+        // The update gave it another publication.
+        let now = result.unwrap_or(make_place(env, rpc, "hub", "made", true), take place)
+        record(mut rep, "created_withdrawal", check_created_withdrawal(env, now, clone(wants), rpc))
+        record(mut rep, "equal_creators", check_equal_creators(env, rpc))
+        // made, still, other and the three creators' Places.
+        record(mut rep, "one_charge", check_one_charge(env, tasks, rpc, 6u64))
+        record(mut rep, "lost_rights", check_lost_rights(env, rpc))
+        record(mut rep, "removed_creators", check_removed_creators(env, rpc))
+        record(mut rep, "created_host_restart", check_created_host_restart(env, wants, rpc))
+    }
+
+    let _ = stdout.write(out, "DONE\n")
+    log_line(err, "SUMMARY passed=\(rep.passed) failed=\(rep.failed)")
+    if rep.failed != 0u64 {
+        return Error(Exit(status: 1u8))
+    }
+    Ok(())
+}

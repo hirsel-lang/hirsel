@@ -1,0 +1,420 @@
+pub type Env: send {
+    n: Net,
+    c: Clock,
+    random: Random,
+    addr: Addr,
+}
+
+pub type HttpReply: send {
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+}
+
+pub type WireRecvErr: send = Closed(u16) | Eof | Timeout | Other(String)
+
+pub type WireSession: send {
+    socket: std.wsock.Connected,
+    caller: store.Caller,
+    store_id: store.StoreId,
+    branch: u32,
+    slots: List[runner.Entry],
+}
+
+pub type WireOpenOutcome: send =
+    Opened(WireSession)
+    | UpgradeHttp(u16)
+    | ClosedBeforeWelcome(u16)
+    | RefusedFrame(runner.Refusal)
+    | Failed(String)
+
+pub fn reply_header(reply: HttpReply, want_lower: String) -> Option[String] {
+    let want_bytes = string.as_bytes(want_lower)
+    for (name, val) in reply.headers {
+        if std.http1.equal_ascii(string.as_bytes(name), want_bytes) {
+            return Some(string.from(val))
+        }
+    }
+    None
+}
+
+pub fn reply_text(reply: HttpReply) -> String {
+    match string.from_utf8(clone(reply.body)) {
+        Ok(take text) => take text,
+        Error(_) => string.from("<non-utf8>"),
+    }
+}
+
+pub fn http_request(
+    env: Env,
+    host_name: String,
+    method: String,
+    target: String,
+    headers: List[(String, String)],
+    body: Bytes,
+    timeout_ms: u64,
+) -> Result[HttpReply, String] waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(env.c), timeout_ms)
+    let mut conn = std.http_client.open(env.n, env.addr, host_name, env.c, until)
+        ?=> |e| "http connect failed: \(result.unwrap(std.json.text(e)))"
+    let mut req_headers: List[std.http_client.Header] = list.with_capacity(list.len(headers))
+    for (name, val) in headers {
+        list.push(
+            mut req_headers,
+            std.http_client.Header(
+                name: string.from(name),
+                value: Public(string.into_bytes(string.from(val))),
+            ),
+        )
+    }
+    let body_len = list.len(body)
+    let req = std.http_client.Request(
+        method: string.from(method),
+        target: string.from(target),
+        headers: take req_headers,
+        body: Fixed(body_len),
+    )
+    std.http_client.start(mut conn, req, until)
+        ?=> |e| "http start failed: \(result.unwrap(std.json.text(e)))"
+    if body_len > 0u64 {
+        std.http_client.write(mut conn, body)
+            ?=> |e| "http write failed: \(result.unwrap(std.json.text(e)))"
+    }
+    std.http_client.finish_request(mut conn, 262144u64)
+        ?=> |e| "http finish failed: \(result.unwrap(std.json.text(e)))"
+    let head = std.http_client.head(conn)
+    let status = std.http_client.status(head)
+    let count = std.http_client.field_count(head)
+    let mut resp_headers: List[(String, String)] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        if let Some((n_bytes, v_bytes)) = std.http_client.field_at(head, i) {
+            let n_str = match string.from_utf8(std.http.copy_bytes(n_bytes)) {
+                Ok(take s) => take s,
+                Error(_) => string.new(),
+            }
+            let v_str = match string.from_utf8(std.http.copy_bytes(v_bytes)) {
+                Ok(take s) => take s,
+                Error(_) => string.new(),
+            }
+            list.push(mut resp_headers, (take n_str, take v_str))
+        }
+    }
+    let mut resp_body: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(65536u64)
+    loop {
+        list.clear(mut chunk)
+        let read_n = std.http_client.read(mut conn, mut chunk)
+            ?=> |e| "http body read failed: \(result.unwrap(std.json.text(e)))"
+        if read_n == 0u64 {
+            break
+        }
+        list.append(mut resp_body, chunk)
+    }
+    Ok(HttpReply(status, headers: take resp_headers, body: take resp_body))
+}
+
+pub fn http_send_raw_no_read(
+    env: Env,
+    host_name: String,
+    method: String,
+    target: String,
+    headers: List[(String, String)],
+    body: Bytes,
+    timeout_ms: u64,
+) -> Result[(ReadHalf, WriteHalf), String] waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(env.c), timeout_ms)
+    let sock = host.connect(env.n, env.addr, At(env.c, until)) ?=> |_| "raw tcp connect failed"
+    let (take r, mut w) = net.split(take sock)
+    let mut raw = string.from(
+        "\(method) \(target) HTTP/1.1\r\nHost: \(host_name)\r\nConnection: close\r\nContent-Length: \(list.len(body))\r\n",
+    )
+    for (name, val) in headers {
+        string.push(mut raw, "\(name): \(val)\r\n")
+    }
+    string.push(mut raw, "\r\n")
+    let head = string.into_bytes(take raw)
+    std.net.send_all(mut w, head, body, At(env.c, until)) ?=> |_| "raw tcp write failed"
+    Ok((take r, take w))
+}
+
+fn wsock_err_str(why: std.wsock.Error) -> String {
+    match why {
+        Allocation(_) => "allocation",
+        Network(cause) => "network \(result.unwrap(std.json.text(cause)))",
+        Http(status) => "http \(status)",
+        Protocol(code) => "closed \(code)",
+        Eof => "eof",
+        Configuration => "configuration",
+        Busy => "busy",
+    }
+}
+
+fn map_wsock_recv_err(take why: std.wsock.Error) -> WireRecvErr {
+    match why {
+        Protocol(code) => Closed(code),
+        Eof => Eof,
+        Network(cause) => {
+            if let TimedOut = cause {
+                Timeout
+            } else {
+                Other("network \(result.unwrap(std.json.text(cause)))")
+            }
+        },
+        Allocation(_) | Http(_) | Configuration | Busy => Other(wsock_err_str(why)),
+    }
+}
+
+pub fn wire_send(
+    mut s: WireSession,
+    c: Clock,
+    take frame: runner.Frame,
+) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut raw, frame) ?=> |_| "encode frame failed"
+    runner.wire_client.send(mut s.socket.writer, mut s.socket.outgoing, 2u8, raw, c)
+        ?=> |why| "write frame: \(wsock_err_str(why))"
+    Ok(())
+}
+
+pub fn wire_recv(
+    mut s: WireSession,
+    c: Clock,
+    timeout_ms: u64,
+) -> Result[runner.Frame, WireRecvErr] waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), timeout_ms)
+    Ok(
+        runner.wire_client.receive(
+            mut s.socket.reader,
+            mut s.socket.writer,
+            mut s.socket.outgoing,
+            c,
+            At(c, end),
+        )
+            ?=> map_wsock_recv_err,
+    )
+}
+
+fn send_raw_frame(
+    mut s: std.wsock.Connected,
+    c: Clock,
+    take frame: runner.Frame,
+) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut raw, frame) ?=> |_| "encode frame failed"
+    runner.wire_client.send(mut s.writer, mut s.outgoing, 2u8, raw, c)
+        ?=> |why| "write frame: \(wsock_err_str(why))"
+    Ok(())
+}
+
+fn recv_raw_frame(
+    mut s: std.wsock.Connected,
+    c: Clock,
+    end: u64,
+) -> Result[runner.Frame, WireRecvErr] waits {
+    Ok(
+        runner.wire_client.receive(mut s.reader, mut s.writer, mut s.outgoing, c, At(c, end))
+            ?=> map_wsock_recv_err,
+    )
+}
+
+pub fn wire_open(
+    env: Env,
+    host_name: String,
+    target: String,
+    origin: Option[String],
+    token: Option[String],
+    take wants: List[runner.Want],
+    bookmark: Option[store.Position],
+    timeout_ms: u64,
+) -> WireOpenOutcome waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(env.c), timeout_ms)
+    let Ok(take socket) = host.connect(env.n, env.addr, At(env.c, end)) else {
+        return Failed("wire tcp connect failed")
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut nonce: Bytes = list.with_capacity(16u64)
+    host.random(env.random, mut nonce)
+    let mut headers: List[std.websocket.Header] = list.new()
+    if let Some(orig) = origin {
+        list.push(
+            mut headers,
+            std.websocket.Header(name: "Origin", value: string.into_bytes(string.from(orig))),
+        )
+    }
+    let offer_res = match token {
+        Some(
+            tok,
+        ) => std.websocket.offer_bearer(
+            host_name,
+            target,
+            ["hirsel.17"],
+            headers,
+            nonce,
+            string.as_bytes(tok),
+        ),
+        None => std.websocket.offer(host_name, target, ["hirsel.17"], headers, nonce),
+    }
+    let Ok(take offer) = take offer_res else {
+        return Failed("bad ws offer")
+    }
+    let opened = match std.websocket.open(take r, take w, take offer, env.c, end) {
+        Ok(take ok) => take ok,
+        Error(HttpStatus(status)) => return UpgradeHttp(status),
+        Error(
+            InvalidUrl
+                | InvalidRequest
+                | HeadTooLarge
+                | BadResponse
+                | UnexpectedProtocol
+                | UnexpectedExtension(_)
+                | MissingTrust
+                | NoAddress
+                | Network(_)
+                | UnexpectedEof
+                | InvalidFrame(_)
+                | Protocol(_)
+                | Closed,
+        ) => return Failed("ws upgrade failed"),
+    }
+    if opened.protocol != Some("hirsel.17") {
+        return Failed("unexpected ws protocol")
+    }
+    let mut config = std.wsock.defaults(std.http_origin.native_origin())
+    config.max_frame = 65536u64
+    let std.websocket.Opened(input: take input, output: take output, ..) = take opened
+    let Ok(
+        mut s,
+    ) = std.wsock.admitted_client(
+        Stream(take input),
+        Stream(take output),
+        config,
+        env.c,
+        env.random,
+    ) else {
+        return Failed("wsock client setup failed")
+    }
+    let want_count = list.len(wants)
+    if let Error(
+        msg,
+    ) = send_raw_frame(
+        mut s,
+        env.c,
+        Hello(take wants, runner.wire_client.one_call(65536u64), bookmark, 65536u32),
+    ) {
+        return Failed(msg)
+    }
+    let first = match recv_raw_frame(mut s, env.c, end) {
+        Ok(take frame) => take frame,
+        Error(Closed(code)) => return ClosedBeforeWelcome(code),
+        Error(Eof) => return Failed("eof before welcome"),
+        Error(Timeout) => return Failed("timeout before welcome"),
+        Error(Other(msg)) => return Failed(msg),
+    }
+    let (take caller, store_id, branch) = match take first {
+        Welcome(take c_caller, _, _, _, _, _, _, _, _, _, s_id, br, _) => (take c_caller, s_id, br),
+        RefusedOpen(take why) => return RefusedFrame(take why),
+        Reset(..) => return Failed("reset before welcome"),
+        SubjectTooLong(..) => return Failed("subject_too_long before welcome"),
+        Hello(..)
+            | Call(..)
+            | Subscribe(..)
+            | Unsubscribe(..)
+            | Placed(..)
+            | Batch(..)
+            | Ended(..)
+            | Set(..)
+            | Send(..)
+            | Live(..)
+            | Window(..)
+            | Credit(..)
+            | WindowRefused(..)
+            | SendCredit(..)
+            | Ping(..)
+            | Pong(..)
+            | Latest(..)
+            | LatestPosition(..)
+            | QueueResume(..)
+            | QueueReady(..)
+            | CallPiece(..)
+            | Revoked(..)
+            | Piece(..) => return Failed("unexpected frame before welcome"),
+    }
+    let mut slots: List[runner.Entry] = list.with_capacity(want_count)
+    for _ in 0u64 .. want_count {
+        match recv_raw_frame(mut s, env.c, end) {
+            Ok(Placed(take entry)) => list.push(mut slots, take entry),
+            Ok(
+                Hello(..)
+                    | Call(..)
+                    | Subscribe(..)
+                    | Unsubscribe(..)
+                    | Welcome(..)
+                    | Batch(..)
+                    | Ended(..)
+                    | Reset(..)
+                    | Set(..)
+                    | Send(..)
+                    | Live(..)
+                    | Window(..)
+                    | Credit(..)
+                    | WindowRefused(..)
+                    | SubjectTooLong(..)
+                    | SendCredit(..)
+                    | Ping(..)
+                    | Pong(..)
+                    | Latest(..)
+                    | LatestPosition(..)
+                    | RefusedOpen(..)
+                    | QueueResume(..)
+                    | QueueReady(..)
+                    | CallPiece(..)
+                    | Revoked(..)
+                    | Piece(..),
+            ) => return Failed("unexpected frame while reading Placed"),
+            Error(Closed(code)) => return ClosedBeforeWelcome(code),
+            Error(Eof) => return Failed("eof while reading Placed"),
+            Error(Timeout) => return Failed("timeout while reading Placed"),
+            Error(Other(msg)) => return Failed(msg),
+        }
+    }
+    Opened(WireSession(socket: take s, caller: take caller, store_id, branch, slots: take slots))
+}
+
+pub fn wire_close(take s: WireSession, c: Clock) waits {
+    let WireSession(socket: mut sock, ..) = take s
+    let close_payload: Bytes = [3u8, 232u8]
+    let _ = runner.wire_client.send(mut sock.writer, mut sock.outgoing, 8u8, close_payload, c)
+}
+
+/// Sends one line to the program at `port` and answers its one line. A program that is starting
+/// refuses the connection, so this connects again until the time is over.
+pub fn line(env: Env, port: u16, text: String, timeout_ms: u64) -> Result[String, String] waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(env.c), timeout_ms)
+    let at = Addr(ip: env.addr.ip, port)
+    let mut found = host.connect(env.n, at, At(env.c, end))
+    while result.is_err(found) && host.mono_ns(env.c) < end {
+        std.clock.sleep_ns(env.c, 100000000u64)
+        found = host.connect(env.n, at, At(env.c, end))
+    }
+    let Ok(take socket) = take found else {
+        return Error("no program answers on port \(port)")
+    }
+    let (take input, take output) = net.split(take socket)
+    let mut from = take input
+    let mut to = take output
+    std.net.send_all(mut to, string.as_bytes(text), b"\n", At(env.c, end))
+        ?=> |_| "the order was not sent"
+    let mut reply: Bytes = list.with_capacity(256u64)
+    loop {
+        match host.recv_bounded(mut from, mut reply, 256u64, At(env.c, end)) {
+            Ok(0) => break,
+            Ok(_) => (),
+            Error(_) => return Error("the program did not answer \(text)"),
+        }
+    }
+    let said = string.from_utf8(take reply) ?=> |_| "the program's answer is not text"
+    if string.is_empty(said) {
+        return Error("the program closed without an answer to \(text)")
+    }
+    Ok(string.from(string.trim(said)))
+}

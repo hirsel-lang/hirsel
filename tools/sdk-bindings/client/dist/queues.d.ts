@@ -41,7 +41,6 @@ export interface Claim {
     handle: bigint | undefined;
     cursor: bigint | undefined;
     reported: bigint | undefined;
-    unconfirmed: bigint | undefined;
     issueStamp: number;
     issueAllocated: bigint | undefined;
     replyStamp: number;
@@ -113,9 +112,6 @@ export interface Adopted {
 }
 export interface OrderedHost {
     readonly queues: Queues;
-    readonly managed: boolean;
-    argumentLimit(slot: number): number;
-    canResume(): boolean;
     caller(): Caller | null;
     now(): bigint;
     clock(): number;
@@ -147,7 +143,6 @@ interface Host {
     readonly clock: Clock;
     readonly ageMs: number;
     caller(): Caller | null;
-    managedScope(): string | undefined;
     readonly retain: NonNullable<Options['retain']>;
     bindingFor(want: Want): Binding | undefined;
     returnedError?: (want: Want, bytes: Uint8Array) => boolean;

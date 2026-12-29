@@ -132,7 +132,7 @@ function session(caller) {
 }
 
 // Keep a real stored intent in flight under one Caller, then reuse the installation.
-const previous = session({issuer: 2, subject: new Uint8Array(16).fill(1)});
+const previous = session({issuer: 3, subject: new Uint8Array(16).fill(1)});
 const authenticated = await openPlace('/hirsel', {
   credential: async () => bytes, storage, crashDurable: false, socket: previous.socket,
 });

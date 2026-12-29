@@ -30,7 +30,7 @@ const HOST_ACK_BYTES: u64 = 4096
 
 const CALL_WRITE_EXTRA: u64 = 16384u64
 
-// One session or permission delivery, a task of the call desk.
+// One App call, a task of the call desk. An entry's own bound comes out of it.
 const FRONT_DELIVERY_BYTES: u64 = 2097152u64
 
 // A Compute worker is nested under its delivery. Keep room for the delivery's reply and
@@ -43,53 +43,28 @@ const FRONT_COMPUTE_WATCH_BYTES: u64 = 65536u64
 const FRONT_DELIVERIES: u64 = 2u64
 
 // Calls and deliveries that may wait at the desk for room to run, and the payload bytes all
-// unfinished ones may hold. One more is refused with Busy.
+// unfinished ones may hold: four of the largest. One more is refused with Busy.
 const DESK_WAITING: u64 = 32u64
 
-const DESK_PAYLOAD_BYTES: u64 = WIRE_FRAME_MAX
+const DESK_PAYLOAD_BYTES: u64 = 4u64 * APP_DELIVERY_MAX
 
 pub const DESK_RUNNING: u64 = 32u64
 
 // Compute and Granted deliveries that may wait for the ones that run, and the payload bytes that
-// all of them may hold. The desk holds that beside DESK_PAYLOAD_BYTES, so the largest other
-// delivery still enters.
+// all of them may hold: one of the largest waits beside one that runs. The desk holds that beside
+// DESK_PAYLOAD_BYTES, so other calls still enter.
 const DESK_LANE_WAITING: u64 = 16u64
 
-const DESK_LANE_PAYLOAD_BYTES: u64 = DESK_PAYLOAD_BYTES
+const DESK_LANE_PAYLOAD_BYTES: u64 = 2u64 * APP_DELIVERY_MAX
 
 const DESK_FLIGHT_BYTES: u64 = 1024u64
 
-// Every waiting job, a turn for each live permission and one wake.
-fn desk_queue(live: u64) -> u64 {
-    DESK_WAITING + live + 1u64
-}
+// Every waiting job and one wake.
+const DESK_QUEUE: u64 = DESK_WAITING + 1u64
 
-// The most live permissions and views of created Places a Place holds open. `live_room` says how
-// many this one has room for. One more is refused with Busy.
-const LIVE_PERMISSIONS: u64 = 256u64
-
-// The payload bytes a Place may hold for each live permission it has room for, over all of them.
-const LIVE_PAYLOAD_BYTES: u64 = 2048u64
-
-// What a live permission keeps while it waits for a change, beside its caller, key and argument.
-const LIVE_IDLE_BYTES: u64 = 8192u64
-
-// A live permission is a delivery that gives this much back to the desk while it waits.
-fn live_turn_bytes(payload: u64) -> u64 {
-    FRONT_DELIVERY_BYTES - LIVE_IDLE_BYTES - 2u64 * payload
-}
-
-// The desk's own state, and what every live permission keeps while all of them wait.
-fn desk_own_bytes(live: u64) -> u64 {
-    DESK_OWN_BYTES
-        + option.unwrap(charge.channel(bytes[DeskWaiting], DESK_WAITING + DESK_RUNNING))
-        + live * (charged_task(LIVE_IDLE_BYTES) + 2u64 * LIVE_PAYLOAD_BYTES)
-}
-
-// All that room for one live permission adds to `call_funding`: its idle task, its flight, its
-// payload at the reader and twice in its task, and its place in the desk's queue.
-fn live_permission_bytes() -> u64 {
-    charged_task(LIVE_IDLE_BYTES) + DESK_FLIGHT_BYTES + 3u64 * LIVE_PAYLOAD_BYTES + bytes[DeskWork]
+// The desk's own state, and a place for each job that gave its room back to wait its turn.
+fn desk_own_bytes() -> u64 {
+    DESK_OWN_BYTES + option.unwrap(charge.channel(bytes[DeskWaiting], DESK_WAITING + DESK_RUNNING))
 }
 
 const DESK_OWN_BYTES: u64 = 32768u64
@@ -99,12 +74,13 @@ type CallFunding {
     waiting: u64,
     // The control writer's extra room and the desk's queue, which the Place itself holds.
     control: u64,
-    live: u64,
 }
 
-// The desk runs one relay per call, so it has room for the largest entry beside the deliveries.
-// A Place without any entry has room for the deliveries too.
-fn call_funding(calls: List[HostExport], live: u64) -> Result[CallFunding, Capacity] {
+// The desk runs one relay per call, so it has room for the largest entry. Only a Place that
+// registered `on_permission` answers App calls, so only that one also has room for deliveries,
+// which its calls may fill as well. Any other Place has room for a second call of the largest
+// entry, so that one slow call does not hold back every other.
+fn call_funding(calls: List[HostExport], permits: bool) -> Result[CallFunding, Capacity] {
     let writer = add_place_bytes(
         CALL_WRITE_EXTRA,
         option.unwrap(charge.channel(bytes[ControlWrite], 33u64)),
@@ -119,18 +95,26 @@ fn call_funding(calls: List[HostExport], live: u64) -> Result[CallFunding, Capac
         }
         reader = std.order.max(reader, n)
     }
-    let deliveries = multiply_place_bytes(FRONT_DELIVERIES, charged_task(FRONT_DELIVERY_BYTES))?
-    let queue = option.unwrap(charge.channel(bytes[DeskWork], desk_queue(live)))
-    let flights = (DESK_WAITING + DESK_RUNNING + live) * DESK_FLIGHT_BYTES
+    let deliveries = if permits {
+        multiply_place_bytes(FRONT_DELIVERIES, charged_task(FRONT_DELIVERY_BYTES))?
+    } else {
+        reader
+    }
+    let lane = if permits {
+        DESK_LANE_PAYLOAD_BYTES
+    } else {
+        0
+    }
+    let queue = option.unwrap(charge.channel(bytes[DeskWork], DESK_QUEUE))
+    let flights = (DESK_WAITING + DESK_RUNNING) * DESK_FLIGHT_BYTES
     Ok(CallFunding(
         room: add_place_bytes(reader, deliveries)?,
-        waiting: flights + DESK_PAYLOAD_BYTES + DESK_LANE_PAYLOAD_BYTES + live * LIVE_PAYLOAD_BYTES,
+        waiting: flights + DESK_PAYLOAD_BYTES + lane,
         control: add_place_bytes(writer, queue)?,
-        live,
     ))
 }
 
-// A Place that lists Granted entries has one more delivery's room, which they share.
+// A Place that lists Granted entries for App calls has one more delivery's room, which they share.
 fn fund_granted_calls(take funds: CallFunding, listed: bool) -> Result[CallFunding, Capacity] {
     let mut funded = take funds
     if listed {
@@ -152,7 +136,7 @@ fn grants_list_granted[G: send, H: shareable + inert + send, S: send](
 
 // What the control reader holds for calls and deliveries: those waiting, and the desk's task.
 fn desk_bytes(funds: CallFunding) -> Result[u64, Capacity] {
-    let own = add_place_bytes(funds.room, desk_own_bytes(funds.live))?
+    let own = add_place_bytes(funds.room, desk_own_bytes())?
     let Some(serving) = charge.task(bytes[()], own) else {
         return Error(Capacity(requested: own, available: 0u64))
     }
@@ -177,9 +161,13 @@ fn local_funding(hosted: bool) -> StartupFunding {
 fn installed_funding(
     startup: ServingStartup,
     calls: List[HostExport],
+    permits: bool,
     listed: bool,
 ) -> Result[StartupFunding, StartError] {
-    let funds = fund_granted_calls(call_funding(calls, 0u64) ?=> hosting_shortage, listed)
+    let funds = fund_granted_calls(
+        call_funding(calls, permits) ?=> hosting_shortage,
+        permits && listed,
+    )
         ?=> hosting_shortage
     Ok(StartupFunding(
         hosted: true,
@@ -227,7 +215,7 @@ fn granted_delivery_bytes(allowance: u64, argument: u64, reply_max: u64) -> u64 
     let copies = 4u64
         * (
             std.order.max(argument, GRANTED_COPY_BYTES)
-                + std.order.max(std.order.min(reply_max, DESK_PAYLOAD_BYTES), GRANTED_COPY_BYTES)
+                + std.order.max(std.order.min(reply_max, APP_DELIVERY_MAX), GRANTED_COPY_BYTES)
         )
     match granted_watcher_bytes(allowance) {
         Ok(child) => std.order.min(int.saturating_add(child, copies), FRONT_DELIVERY_BYTES),
@@ -1132,7 +1120,7 @@ fn reserve_place_store[G: send, H: shareable + inert + send, S: send, A: send](
         u64,
         u64,
         Option[store.FollowerPlan],
-        (u64, RoomPlan, bool, PlaceAdmission, u64, u64),
+        (u64, RoomPlan, bool, PlaceAdmission, u64),
     ),
     StartError,
 ] waits {
@@ -1141,8 +1129,13 @@ fn reserve_place_store[G: send, H: shareable + inert + send, S: send, A: send](
             Shaped(
                 template,
                 _,
-            ) => installed_funding(s, template.host_entries, grants_list_granted(p.grants))?,
-            Unshaped(_) => installed_funding(s, list.new(), grants_list_granted(p.grants))?,
+            ) => installed_funding(
+                s,
+                template.host_entries,
+                option.is_some(template.permission),
+                grants_list_granted(p.grants),
+            )?,
+            Unshaped(_) => installed_funding(s, list.new(), false, false)?,
         },
         LocalStartup(control) => local_funding(option.is_some(control)),
     }
@@ -1204,7 +1197,7 @@ fn reserve_store_for_place[G: send, H: shareable + inert + send, S: send, A: sen
         u64,
         u64,
         Option[store.FollowerPlan],
-        (u64, RoomPlan, bool, PlaceAdmission, u64, u64),
+        (u64, RoomPlan, bool, PlaceAdmission, u64),
     ),
     StartError,
 ] waits {
@@ -1255,17 +1248,6 @@ fn reserve_store_for_place[G: send, H: shareable + inert + send, S: send, A: sen
             park,
         )
             ?=> hosting_shortage
-        let live = if hosted {
-            live_room(
-                add_place_bytes(operating, front) ?=> hosting_shortage,
-                held,
-                backing,
-                clock,
-                sizes,
-            )
-        } else {
-            0u64
-        }
         let (
             take options,
             share,
@@ -1274,7 +1256,7 @@ fn reserve_store_for_place[G: send, H: shareable + inert + send, S: send, A: sen
             starts,
             head_extra,
         ) = fund_place_store(
-            add_place_bytes(operating, live * live_permission_bytes()) ?=> hosting_shortage,
+            operating,
             front,
             held,
             backing,
@@ -1290,57 +1272,10 @@ fn reserve_store_for_place[G: send, H: shareable + inert + send, S: send, A: sen
                 share,
                 funded_store,
                 take follower,
-                (claims, rooms, park, admission, head_extra, live),
+                (claims, rooms, park, admission, head_extra),
             ))
         }
         park = true
-    }
-}
-
-// How many live permissions this Place has room for. They take at most a quarter of what the
-// Place has above the least Store it starts with, so a Place at its smallest limit starts with
-// room for none. The Store takes every other byte when it opens and cannot give one back, so the
-// number is fixed here and not when a view opens.
-fn live_room(
-    overhead: u64,
-    held: u64,
-    backing: Backing,
-    clock: Clock,
-    sizes: store.Settings,
-) -> u64 waits {
-    let (_, limit) = current_byte_grant()
-    let (kind, weak_room) = backing_reservation(backing)
-    let required = int.saturating_add(overhead, int.saturating_add(PLACE_KEEP + weak_room, held))
-    let floor = match backing.share {
-        Some(share) => share,
-        None => live_store_floor(backing, clock, kind, sizes),
-    }
-    let share = order.min(
-        int.saturating_sub(limit, required),
-        int.saturating_sub(free_bytes(limit), overhead),
-    )
-    order.min(LIVE_PERMISSIONS, int.saturating_sub(share, floor) / 4u64 / live_permission_bytes())
-}
-
-// The run that this one replaces may still hold the Store's lock. The settings alone then price
-// the floor. A Store that has no price is refused by `fund_place_store`.
-fn live_store_floor(
-    backing: Backing,
-    clock: Clock,
-    kind: store.Kind,
-    sizes: store.Settings,
-) -> u64 waits {
-    let mut bound = clone(sizes)
-    bound.lock_wait_ms = Some(0u64)
-    if let SelectedStream(_, prepared, _) = view backing.source {
-        bound.limits = Some(store.selected_stream_limits(prepared.selected))
-    }
-    if let Ok(floor) = minimum_store_share(backing, clock, kind, bound) {
-        return floor
-    }
-    match store.place_need(kind, sizes) {
-        Ok(floor) => floor,
-        Error(_) => int.U64_MAX,
     }
 }
 
@@ -1385,7 +1320,6 @@ fn fund_place_store(
     let budget = StoreReservation(kind, weak_room, limit, required, overhead, free)
     let (take options, share, total, take follower, park) = match backing.source {
         SelectedStream(_, prepared, _) if opening => {
-            // Price the selected limits before considering the live-room clip.
             let mut bound = clone(sizes)
             bound.limits = Some(store.selected_stream_limits(prepared.selected))
             let floor = minimum_store_share(backing, clock, kind, bound)?

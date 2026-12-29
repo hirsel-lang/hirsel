@@ -4,8 +4,10 @@
 
 `app.hirsel` is the single authoring form for multi-program development, packaging, sites, and hosted releases. A simple standalone CLI or Place requires no `app.hirsel`.
 
-The [Place and App design proposal](place-app-boundary.md) describes the intended
-boundary between a Place's request handlers and an App's publication declarations.
+A Place defines its entries, handlers and access checks. An App connects members
+and requests sites. Its declarations run no request code. The host checks names,
+grants and limits and places the App on one host. Product roles and coordination
+across hosts belong in application code.
 
 ## APP-1: One value in ordinary Hirsel
 
@@ -15,39 +17,44 @@ The owning `hirsel.hdata` supplies the App key under the [manifest rules](packag
 
 ### Reference compositions
 
-A mixed application with a desktop editor, a CLI importer, and a hosted sync Place:
+The [counter App](../../runtime/hirsel-serving-linux/tests/counter/app.hirsel)
+publishes the same Place at several names. These declarations select HTTP and
+Wire at the operator's name and an alias, and HTTP alone at a third name.
 
 ```hirsel unbuilt
 pub fn compose() -> List[app.Decl] {
-    let editor = app.program("editor", "desktop")
-    let importer = app.program("import", "tools/importer")
-    let sync = app.program("sync", "services/sync")
-    let api = http.site("sync.example", sync)
-
+    let counter = app.program("counter", "place")
+    let main_origin = app.origin("web")
     [
-        app.entry(editor),
-        app.entry(importer),
-        app.default(editor),
-        app.host(sync),
-        http.publish(api),
-
-        app.assets(editor, "themes", "art/themes"),
-        app.connect(editor, "NOTES_SYNC", app.SiteTarget(api)),
-        app.connect(importer, "NOTES_SYNC", app.SiteTarget(api)),
+        app.host(counter),
+        app.memory(counter, 1073741824u64),
+        app.assets(counter, "web", "place/web"),
+        app.expose(app.endpoint(counter, "counter", app.Runner)),
+        http.publish(http.serving(http.origin_site(main_origin, counter), app.HttpAndWire)),
+        http.publish(http.serving(http.site("alias.example", counter), app.HttpAndWire)),
+        http.origin_private_path(main_origin, "/private", counter),
+        http.publish(http.site("http-only.example", counter)),
     ]
 }
 ```
 
-A local-only executable with packaged read-only assets uses the same model:
+The typed endpoint connects consumers independently of those publications.
+Adding an alias leaves the member key, Store and operation identities intact.
+Changing a [handler or binding](http.md#serving-a-place) changes the Place release.
+`app.entry` selects a runnable program. The selected startup function starts
+that program or Place. Its Runner registry supplies the typed operations.
+
+The [object workload](../../tools/perf/portable/workloads/place-objects/app.hirsel)
+selects `app.Process` for the Places it starts at run time. The
+[density workload](../../tools/perf/portable/workloads/place-density/app.hirsel)
+selects `app.Packed`. Both reserve a wildcard for Wire and allow wake.
+The object workload sets the following limits for `objects`.
 
 ```hirsel unbuilt
-pub fn compose() -> List[app.Decl] {
-    let render = app.program("render", "cli")
-    [
-        app.entry(render),
-        app.assets(render, "fonts", "assets/fonts"),
-    ]
-}
+app.rooms(objects, [app.Process]),
+http.publish(http.serving(http.suffix_site(app.suffix("objects"), objects), app.WireOnly)),
+app.wake(objects),
+app.memory(objects, 536870912),
 ```
 
 ### Pure composition libraries
@@ -67,66 +74,95 @@ All items in the list returned by `compose` share one opaque declaration type `a
 | `std.app` | `app.endpoint(program, name, protocol)`, `app.fixed(endpoint, address)`, `app.expose(endpoint)` | Name, optionally pin a fixed address on, and export a typed service endpoint (`Protocol`: `Http \| Stream \| Datagram \| Runner \| Turn`). Private endpoints require no publication. |
 | `std.app` | `app.sdk(place, language, output)`, `app.workdir(place, directory)` | Declare workspace-relative SDK output directories and an explicit member working directory. Overlapping SDK outputs fail. |
 | `std.app` | `app.create(holder, configuration, limit)`, `app.manage(holder, configuration, rights)`, `app.publish(holder, configuration, limit)`, `app.publication(configuration, source)` | Give a program of the App, named by its `ProgramRef`, the capability to create Places from one configuration, to operate on them and to publish their code. `publication` takes the first published version from a captured Local Place. |
-| `std.app` | `app.rooms(place, allowed)`, `app.surface(place, name, serving, path, origins, wake)`, `app.asset_bytes(place, bytes)` | Configure created Places: the rooms a birth may select, the one surface browsers may reach (`origins`: a list of `SurfaceOrigin`, `Fixed("https://…") \| Slot(app.origin(key))`) and the staged asset ceiling. |
-| `std.app` | `app.memory(place, bytes)`, `app.grants(program, allow)`, `app.root_limit(program, bytes)`, `app.policy(place, name, enabled)` | Declare memory limits, narrowed grant ceilings, per-member root limits, and policy flags. |
+| `std.app` | `app.rooms(place, allowed)`, `app.wake(place)`, `app.asset_bytes(place, bytes)` | Configure Places started at run time: the rooms a birth may select, whether a request to a published birth may wake it, and the staged asset ceiling. |
+| `std.app` | `app.memory(place, bytes)`, `app.grants(program, allow)`, `app.root_limit(program, bytes)` | Declare memory limits, narrowed grant ceilings and per-member root limits. |
 | `std.app` | `app.group(decls)`, `app.located(decl, site)`, `app.project(key, decls, sel)`, `app.project_site(key, decls, sel, values)` | Group nested declarations, attach compiler diagnostic locations, or project checked declarations (with optional bound site slots). Nested groups flatten at construction with no name, scope, order, or identity effect. |
-| `std.http` | `http.site(host, owner)`, `http.origin_site(origin, owner)`, `http.suffix_site(suffix, owner)`, `http.site_path(host, path, owner)`, `http.origin_site_path(origin, path, owner)`, `http.suffix_site_path(suffix, path, owner)`, `http.publish(site)`, `http.private_path(host, path, owner)`, `http.origin_private_path(origin, path, owner)` | Construct a fixed or operator-bound HTTP site reference, publish its route claim, or mark a path prefix private. The Front answers 404 under that prefix on the site, and on `/place/<key>` requests for the owner through any site. |
+| `std.http` | `http.site(host, owner)`, `http.origin_site(origin, owner)`, `http.suffix_site(suffix, owner)`, `http.site_path(host, path, owner)`, `http.origin_site_path(origin, path, owner)`, `http.suffix_site_path(suffix, path, owner)`, `http.publish(site)`, `http.serving(site, protocols)`, `http.private_path(host, path, owner)`, `http.origin_private_path(origin, path, owner)` | Construct a fixed or operator-bound HTTP site reference, publish its route claim, select what the site answers (`app.HttpOnly`, the default, `app.WireOnly` or `app.HttpAndWire`), or mark a path prefix private. See [Front route selection](http.md#public-front-route-policy) for visibility through other addresses. |
 | `std.stream` | `stream.publish(host, owner)` | Reserve the entire normalized SNI hostname for a hosted stream listener. It cannot overlap an HTTP or TURN publication. |
 | `std.turn` | `turn.site(host, owner, ttl)`, `turn.origin_site(origin, owner, ttl)`, `turn.publish(site)` | Construct and publish a fixed or operator-bound TURN SNI site reference with a positive credential TTL in seconds (`1..=4294967295`). |
 
 Names resolve globally across the flattened declaration list before relationships are validated, so declaration order has no scheduling effect. Order is preserved only where it carries meaning, such as argument order. Callers supply durable keys directly; deriving a key from a module path, local variable name, call order, helper nesting, or source span is forbidden. Source locations and helper call sites travel alongside normalized facts for diagnostics only and never enter persistent keys.
 
-### Created Places
+### Places started at run time
 
-Any hosted program of the App, a Place or not, can hold a capability to create Places, and so can [a command](#places-of-a-command). `app.create` names the holder, the configuration and the most Places that can exist from it. The holder is an `app.program` reference. A Place is named by the reference with its own key and package. The configuration is an ordinary `app.program` reference that is not itself an App member. The holder receives the capability through the parameter it declares as `Places(parameter: "kids", class: "site")`, where the class is the configuration's key. A hosted program can also grant a bare `Places`, which binds each parameter to the configuration with its name. A created Place that creates Places of its own must name the class: the host refuses its code while a `Places` parameter is unbound, and names that parameter.
+Any program with the right can start a Place. A hosted program can hold
+`Places` whether or not it runs a Place, and so can [a command](#places-of-a-command).
+`app.create` names the program by its key and package, the configuration and
+the maximum number of live registrations. A configuration can name a package
+with `app.program` or [leave the package open](#configurations-without-a-package).
+It is distinct from a hosted member. A named `Places` grant binds a parameter
+to a configuration key. A bare grant on a hosted program uses the parameter
+name as the key. Code published for a configuration must bind each such
+parameter explicitly.
+
+In the density workload the program named `hub` can ensure and manage Places
+under `actors`. The wildcard bounds what the program may publish at run time.
 
 ```hirsel unbuilt
 pub fn compose() -> List[app.Decl] {
     let hub = app.program("hub", "hub")
-    let site = app.program("site", "site")
+    let actors = app.program("actors", "actor")
     [
         app.host(hub),
-        app.create(hub, site, 8),
-        app.manage(hub, site, [
-            app.List, app.Remove, app.Upgrade, app.Grant, app.End,
-            app.Status, app.Control, app.Link, app.Refer,
-        ]),
-        app.publish(hub, site, 4),
-        app.rooms(site, [app.Process]),
-        app.memory(site, 268435456),
-        app.asset_bytes(site, 1048576),
-        http.publish(http.site("*.apps.example", site)),
+        app.memory(hub, 1073741824),
+        http.publish(http.site("hub.churn.test", hub)),
+        app.create(hub, actors, 1100),
+        app.manage(
+            hub,
+            actors,
+            [
+                app.List,
+                app.Remove,
+                app.Upgrade,
+                app.End,
+                app.Status,
+                app.Control,
+                app.Link,
+                app.Refer,
+            ],
+        ),
+        app.rooms(actors, [app.Packed]),
+        http.publish(http.serving(http.suffix_site(app.suffix("actors"), actors), app.WireOnly)),
+        app.wake(actors),
+        app.memory(actors, 4294967296),
     ]
 }
 ```
 
 Each authority is separate. `app.create` permits ensuring alone, and a repeated ensure returns its own result. Listing, inspecting and every other operation need `app.manage`, which gives only the named rights. They must be nonempty and distinct. `app.publish` permits at most that many published versions. Without a publisher the configuration's code is pinned and a release needs its attested recipe.
 
-A created Place gets its files with its published version. Set the byte limit with `app.asset_bytes` and allow a grant such as `ReadOnlyDir("reference")` for the program's `reference: Dir` parameter. A holder with `app.publish` starts the upload with `places.begin_assets` and puts the result of `places.finish_assets` in `Tree.assets`. For an App archive, declare `app.assets` on the Local source Place and use `app.publication(configuration, source)`. Declaring `app.assets` directly on the configuration is an error.
+Published versions carry their own files. Set the byte limit with `app.asset_bytes` and allow a grant such as `ReadOnlyDir("reference")` for the program's `reference: Dir` parameter. A holder with `app.publish` starts the upload with `places.begin_assets` and puts the result of `places.finish_assets` in `Tree.assets`. For an App archive, declare `app.assets` on the Local source Place and use `app.publication(configuration, source)`. Declaring `app.assets` directly on the configuration is an error.
 
 - Holders of one configuration share one namespace and must state the same limit.
-- A created Place requires a positive `app.memory` ceiling. In a packed class, that is one cgroup ceiling for all of the class's Places on an installed host. In a dedicated class, it is the ceiling of each instance. Its key is a lowercase identifier of at most 64 bytes, starting with a letter.
+- A configuration requires a positive `app.memory` ceiling. In a packed class, one cgroup ceiling covers all the class's Places on an installed host. In a dedicated class, the ceiling applies to each instance. The configuration key is a lowercase identifier of at most 64 bytes, starting with a letter.
 - `app.memory` applies on an installed host, which refuses the workload when it cannot set the applicable limit. `hirsel dev` runs every Place without it and says so at its start.
-- `app.rooms` lists the rooms a birth may select. Without it a birth may select either.
-- A wildcard site gives each birth its own browser origin in either room. The name is canonical lowercase with at least two suffix labels and space for the birth label. A configuration takes one wildcard.
-- `app.surface` lets the listed HTTPS origins reach one surface. It needs the wildcard site. An origin is `app.Fixed("https://studio.example")`, or `app.Slot(app.origin("web"))` for the HTTPS origin of the host name that the operator binds to `web`. A plan that leaves the slot unbound is refused and names it. `app.Assets` serves one immutable directory at a prefix ending in `/`, and `app.Wire` serves direct Wire. The creating Place admits each connection with its Place entry of the same name.
+- `app.rooms` lists the rooms allowed by the configuration. For deployment, select exactly one room.
+- A wildcard reserves a separate origin for each birth in either room. A holder with `Control` opens the [publication](launch.md#front-route). The name is canonical lowercase with at least two suffix labels and space for the birth label. A configuration takes one wildcard, which belongs to the App and to no single holder: an update may remove, add or rename any holder while one stays, and the Places keep their addresses.
+- The wildcard site's protocols are the ceiling for `places.expose`: a publication may select those or fewer, and only what the installed version [serves](launch.md#front-route). `http.publish(site)` answers HTTP alone, and `http.publish(http.serving(site, app.HttpAndWire))` adds Wire, which covers its upgrade and its manifest.
+- `app.wake` lets a publication wake its sleeping birth for a request. It needs the wildcard site. Without it `places.expose` with `wake: true` is refused.
 - `app.asset_bytes` permits staged data files and does not require a site. The release inventory binds each destination to the length and digest of the bytes read during checking.
 
-A configuration can itself hold `app.create` over another configuration. A chain must start at a hosted program.
+An App can grant `app.create` to the program that runs under another configuration. The checker follows creation rights from hosted members to find the configurations a release needs. The host checks the calling program's own rights on every request.
 
 #### Configurations without a package
 
 `app.configuration(key)` names a configuration whose code arrives only through `app.publish`. It has no package and no manifest. Its `app.grants` declaration is the complete ceiling for every published version.
 
 ```hirsel unbuilt
-let site = app.configuration("site")
-[
-    app.host(hub),
-    app.create(hub, site, 8),
-    app.publish(hub, site, 4),
-    app.memory(site, 268435456),
-    app.grants(site, ["Clock", "Random"]),
-]
+pub fn compose() -> List[app.Decl] {
+    let web = app.program_entry("web", "web", "other.serve")
+    let apps = app.configuration("apps")
+    [
+        app.host(web),
+        app.grants(web, ["Clock", "Places(parameter: \"apps\", class: \"apps\")"]),
+        app.create(web, apps, 2u64),
+        app.publish(web, apps, 3u64),
+        app.rooms(apps, [app.Packed]),
+        app.memory(apps, 805306368u64),
+        app.grants(apps, ["Clock"]),
+        http.publish(http.site("*.apps.example.test", apps)),
+    ]
+}
 ```
 
 - A publisher and one `app.grants` declaration are required. An explicit empty list allows nothing.
@@ -139,10 +175,8 @@ let site = app.configuration("site")
 | Declaration | Refusal |
 |---|---|
 | `app.rooms` absent or naming both rooms | `host cannot let a birth select its room` |
-| `app.surface` serving `app.Assets` on a configuration without `app.publish` | `host cannot serve browser assets from a created Place without app.publish` |
-| Two `app.surface` declarations on one configuration | `host serves one surface of a created Place` |
 
-A child class can grant the same authority to bundled code, a member named by `app.publication` or code the hub publishes while running. The package or `app.grants` sets the ceiling. The host checks the built program against the bindings the operator approved, including each `Env` name, each `Exec` profile under its policy and each `Foreign` interface. A publication carries its manifest and pinned foreign files. The publisher can omit rights or ask for fewer names or profiles. A different policy, extra profile or undeclared interface is refused.
+A configuration can grant the same authority to bundled code, a member named by `app.publication` or code a holder publishes while running. The package or `app.grants` sets the ceiling. The host checks the built program against the bindings the operator approved, including each `Env` name, each `Exec` profile under its policy and each `Foreign` interface. A publication carries its manifest and pinned foreign files. The publisher can omit rights or ask for fewer names or profiles. A different policy, extra profile or undeclared interface is refused.
 
 The package manifest and `app.grants` use the same vault grant declarations. For example, a configuration without a package can declare both bindings.
 
@@ -153,7 +187,7 @@ app.grants(site, [
 ])
 ```
 
-The operator approves each parameter, vault name and set of uses with the App. A child can omit a grant or request fewer uses for the same parameter and source. Every child of the class shares the named secret. **Whoever can publish code into the class can run code that reads the secret.** The host resolves the name from its vault at each start and refuses a missing name before starting the child. The App and its publication carry only the binding.
+The operator approves each parameter, vault name and set of uses with the App. A version can omit a grant or request fewer uses for the same parameter and source. Every Place using that binding shares the named secret. **Whoever can publish code into the class can run code that reads the secret.** The host resolves the name from its vault at each start and refuses a missing name before starting the Place. The App and its publication carry only the binding.
 
 #### Places of a command
 
@@ -167,23 +201,25 @@ hirsel run --member cli --instance shop --tenant TENANT [--context NAME]
 - The holder is the member of the installed App, not the person, the machine or the process that runs it. Two runs of one command are one holder. A Place outlives the run that created it, and a run on another machine operates on it with the same rights.
 - The rights are the ones the installed release declares. An update that takes a right away ends it for a running command too. The saved login only opens the connection and adds no right.
 - On a host of a Fleet the controller decides about a new Place, a list and a removal, by the [approved terms](fleet.md#place-identity-and-the-registry), and the command needs the right they name for it. The host itself answers for a Place that is already live there, by the rights the installed release declares: ensuring it again returns `exists`, and calls reach it. Install a release without the right to end that too. A member of the App must be seated on that host. If nobody there can send a request, the call returns `Unavailable` at once.
-- An App that is removed and installed again is a new holder, even under the same name. The Places its commands created before belong to the removed registration.
+- An App that is removed and installed again is a new holder, even under the same name. Places registered under the previous installation keep their original registration.
 - Without `--instance`, outside an App or on macOS, a program that takes `Places` is refused before it starts. So is one that takes a `places.Seed` or a `places.PlaceRef`, which only a program that the host runs receives. For the same reason the host refuses `places.hosted_exchange` from a command.
 
 #### Places authority at run time
 
 Each configuration belongs to the App's installation. The host registers it once, when the App first installs it: the registration names its Places, their keys, the published versions and the budget, and it stays the same whichever members the App has later. Every member with rights to the configuration works on the same Places and the same budget.
 
-One hosted creator's release carries the declaration for a connected set of configurations, where connections include creation, management and publication. The packer picks the smallest member key, so the order of declarations changes nothing, and a later release can name another member without changing the registration. Only the parameters a caller uses need to be bound in its program. Carrying a declaration gives no rights over the other configurations in a chain.
+One hosted member's release carries the declarations for a connected set of configurations. Creation, management and publication rights connect holders to configurations. Among the hosted members with `app.create` in that set, the packer chooses the smallest member key. Declaration order has no effect, and a later release can use another member without changing the registration. Carrying a declaration grants no rights and approves no packages.
+
+The approved package roots of a configuration are the locked packages of its own package, of every program in the release that may publish it with `app.publish`, and of its `app.publication` source. A program that only creates or manages its Places adds none. Every publisher uses the same list, and the operator reviews that list with the declaration.
 
 - A member can start before the one whose release carries the declaration is installed. Until then a request answers `Busy` if the declaration gives the caller that right, and `Denied` if it does not. Repeat a request that answered `Busy`.
-- The host checks the active configuration on every request. It identifies the serving member or live birth and checks its own rights, independently of the rights of its creator. A grant to a configuration applies to every live birth of that configuration.
+- The host checks the active configuration on every request. It identifies the serving member or live birth and checks the rights assigned to that caller. A grant to a configuration applies to every live birth of that configuration.
 - `app.create` permits ensuring. `List` permits listing and inspection. `Link` opens a link and `Refer` confirms a reference.
-- `Control` exposes a service or reopens its route, `Grant` issues an instance, `End` ends it and `Status` reads its status or resolves its endpoint. The member whose release carries the declaration handles admission for a surface that requests it.
+- `Control` publishes a birth or recovers the route handle by publication ID, `End` withdraws the whole publication, and `Status` reads its status or resolves its endpoint.
 - A program's `Places` parameters take effect when its release installs. Until then, and after a refusal, the serving release keeps the ones it was installed with.
-- `Remove` retires a birth, `Upgrade` changes its version, and `Fork` permits cuts and forks. Only a publisher may stage files or publish. Creators and upgraders can select a version that another holder published within this configuration.
-- All holders address the same birth by key. Each live birth occupies one slot in the configuration, including while its creator is absent. Repeating an ensure for the same birth spends no second slot. Retirement returns the slot. The publication limit likewise bounds the retained versions of the whole configuration.
-- An update that drops a holder revokes its operations. Its births survive and remain available to the remaining holders under the same registration. Removing the registration closes its namespace. Existing births continue to run and count there. A replacement registration starts its own namespace and cannot take over the old births.
+- `Remove` retires a birth, `Upgrade` changes its version, and `Fork` permits cuts and forks. Only a publisher may stage files or publish. A holder using `ensure` or `upgrade` can select a version that another holder published within this configuration.
+- All holders address the same birth by key. Each live birth occupies one slot in the configuration, even when the caller that ensured it has stopped. Repeating an ensure for the same birth spends no second slot. Retirement returns the slot. The publication limit likewise bounds the retained versions of the whole configuration.
+- An update that drops a holder revokes its operations. Registered Places survive and remain available to the remaining holders under the same registration. Removing the registration closes its namespace. Existing births continue to run and count there. A replacement registration starts its own namespace and cannot take over the old births.
 
 ## APP-2: Discovery and selection
 
@@ -198,13 +234,13 @@ File selection and member selection are independent.
 |---|---|
 | `hirsel dev` | Select `editor`. Start one local `sync` instance unless attached or disconnected. Launch `editor`. Never run `import`. |
 | `hirsel dev --member sync` | Serve only `sync` and its required local dependencies. |
-| `hirsel run --member editor` | Start `editor` with the bindings that `--attach` supplies; with no `NOTES_SYNC` binding it runs offline. |
+| `hirsel run --member editor` | Start `editor` with the bindings that `--attach` supplies; refuse an absent `NOTES_SYNC` binding before invocation. |
 | `hirsel run --member import -- data.csv` | Refuse an absent `NOTES_SYNC` binding before invocation; otherwise pass `data.csv` as argument zero. |
-| `hirsel build --member editor` | Deliver `editor`, `themes`, `index`, and required client contracts for the selected target; exclude `sync`, its Store, and server credentials. |
+| `hirsel build --member editor` | Deliver `editor`, `themes`, and required client contracts for the selected target; exclude `sync`, its Store, and server credentials. |
 | `hirsel build` | Build all declared entries and hosted artifacts without launching them. |
 | `hirsel inspect app.hirsel --member editor --json` | Explain the selected key, delivered files, inclusion reasons, bindings, effective rights, missing inputs, and owned versus attached processes without launching any program. |
 | `hirsel deploy --plan --offline` | Check the hosted release using locally available evidence and report unresolved inputs explicitly without network access. |
-| `hirsel deploy` | Submit `sync` and its declared release inputs; no local entry, helper, or dev tool runs. |
+| `hirsel deploy` | Submit `sync` and its declared release inputs; no local entry runs. |
 | `hirsel dev examples/demo.hirsel` | Use the explicit app file with the owning workspace resolver. |
 
 **Deterministic selection.**
@@ -228,7 +264,7 @@ The pure checker takes the manifest key, the evaluated `List[app.Decl]` and a `S
 1. **Ship.** Follows package, artifact, and asset dependencies and stops at service interfaces. Shared libraries are included; conflicting destinations, circular executable pins, and unexpected files are refused. The delivered inventory is hashed per owner so editing one owner's files does not alter an unrelated hosted release.
 2. **Connect.** Resolves endpoints against exports and consumer requirements (`External`, `Session`, `Contract`). Enforces unique bindings per destination, permitted rights, and protocol compatibility. Private endpoints stay private; possessing an address grants no network or data authority. Ordinary endpoint cycles are legal.
 3. **Own.** Separates process custody (`Foreground`, `Provider`, `Attached`). A `run` owns its foreground process and spawned tasks or `Proc` children. A `dev` session owns providers it starts. An attached service belongs to its existing operator and is never stopped when a client exits.
-4. **Release.** Selects hosted roots (`Hosted`), created Place configurations (`Recipe` or `OptionalRecipe`), policy (`Configuration`), and route claims (`Route`). Preserves approved ceilings of created Places, immutable recipe pins, operator approvals, and partial recovery.
+4. **Release.** Selects hosted members (`Hosted`), configuration recipes (`Recipe` or `OptionalRecipe`), configuration facts (`Configuration`) and route claims (`Route`). Preserves approved ceilings, immutable recipe pins, operator approvals and partial recovery.
 
 **Invariant.** For identical captured inputs, settings, and `Selection`, `hirsel inspect` and every command executor consume the same `CheckedPlan`. No consumer may reinterpret `app.hirsel` or rediscover members independently.
 
@@ -242,14 +278,14 @@ Within the [v2 CLI envelope](cli.md#machine-output):
 
 Without `--json`, `hirsel inspect` and `hirsel deploy --plan --offline` print the plan as text. Below each member's line stand its package and its declarations, with units on sizes and times. A declaration that another line states in full, such as a bound input, is not repeated. A member outside the selection is marked. Characters that could start a line, move the cursor or hide text are escaped.
 
-Source inspection returns the checked plan in `result`. Local offline deployment planning returns it in `result.app`. An App archive report includes the same projection in `plan` alongside independently checked permission and publication metadata. Archive review evaluates the captured composition for the requested selection. A dev session uses the selected providers, foreground, tools, bindings and exports. The standalone dev command emits a `plan` event before reporting an unavailable live supervisor when the required host services are absent.
+Source inspection returns the checked plan in `result`. Local offline deployment planning returns it in `result.app`. An App archive report includes the same projection in `plan` alongside independently checked permission and publication metadata. Archive review evaluates the captured composition for the requested selection. A dev session uses the selected providers, foreground, bindings and exports. The standalone dev command emits a `plan` event before reporting an unavailable live supervisor when the required host services are absent.
 
 `selection_reasons` records decisions with their originating sites.
 
 Each member has separate grant evidence.
 
 - `requested_grants` comes from the package manifest, or from `app.grants` for a configuration without a package. Each `Net` entry shows its rule with its whole reach, as in `Net(Connect(cidr: "10.0.0.0/8", first_port: 443, last_port: 443))`, and `app.grants` keeps a rule by naming that same text. A recipe may have no rule outside the member's effective grants. An absent key in `app_ceilings` inherits that request. An explicit empty list allows nothing. Widening or conflicting ceilings are errors.
-- `permitted_grants` is the narrowed set. A configuration's ceiling also constrains its created Places. A ceiling by itself grants no authority.
+- `permitted_grants` is the narrowed set. Each Place started under a configuration must fit its ceiling. A ceiling by itself grants no authority.
 - `grant_resolution` records `["Resolved"]` or `["Pending", reason, origin]`. Only resolved members have an `effective_grants` entry. An empty entry positively records zero rights. Missing evidence and required operator approval remain pending. A recipe or final publication requires resolved rights within both applicable ceilings.
 
 Beside the grants, `root_limits` gives the bytes the App sets for a member and `manifest_root_limits` the `build.root_limit` of its package's manifest. A member in neither has the [default](../launch-settings.md#build-root-limit).
@@ -296,9 +332,9 @@ Movable bundles extend [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) wi
 - Resolve each `app.assets` declaration against an existing read-only directory slot; mutable application data stays in granted or scoped directories and is never packaged as an asset.
 - A built program reads asset slot `<s>` at `assets/<s>` beneath its installation root, so a moved bundle started from any working directory reads its assets: the image binds the slot's `Dir` parameter to `InstalledDir("assets/<s>")` in place of the manifest's `ReadOnlyDir`, which names the slot's source beside the package. A slot bound to an `InstalledDir` of another path refuses the build. A hosted member has no installation and keeps its `ReadOnlyDir`.
 
-## APP-6: Local execution and tools
+## APP-6: Local execution
 
-`hirsel dev` generalizes the single-Place local Catalog across selected App members while keeping plain standalone servers supported. Local-only services and background helpers enter explicitly through `app.local`.
+`hirsel dev` generalizes the single-Place local Catalog across selected App members while keeping plain standalone servers supported. Local-only services enter explicitly through `app.local`.
 
 - **Service launch.** For a service without a Place-only declaration, `dev` reuses a saved check of the selected entry or checks it once. It keeps that choice of launcher throughout the session. Restart `hirsel dev` to switch a service between a plain program and a Place.
 - **Session planning and isolation.** The selected set is planned together, validating workdirs, SDK outputs, and conflicts before binding stable loopback listeners. Address cycles are legal. Services with no exported endpoint allocate no synthetic listener. Local discovery and state are scoped by workspace, App key, and member key so concurrent checkouts coexist.
@@ -306,13 +342,19 @@ Movable bundles extend [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) wi
 - **Edits and per-output SDK state.** A failed compile or schema migration leaves the last serving instance, Store, and matching client description active while independent members may advance. Each SDK output derives from the active Describe, publishes atomically, tracks its own successful identity, and surfaces failures until reconciled. If an edit from A to B writes one output and fails another, returning to A restores every output to A.
 - **Programs that read generated SDKs.** A selected foreground or local Program depends on each selected Place SDK whose output directory overlaps a `Dir` or `ReadOnlyDir` in the Program's manifest. Paths match by directory component, including equality and containment in either direction. Resolve Program grants from the invocation working directory and SDK outputs from the App workspace. For example, declare `app.sdk(api, "ts", "public/sdk")` and a Program named `site` that takes `ReadOnlyDir("public")` and indexes filenames with `assets.from_dir`. Run `hirsel dev app.hirsel --member api --member site` from the workspace root. Only a Place’s own browser SDK may be nested inside its asset directory. A directory grant alone does not select a Place. The Program waits for successful publication of its inputs for the active releases. Existing files cannot satisfy the wait. Publication failure refuses dependent startup. A later successful generation reports `restart_needed` for the running consumer without rerunning it.
 - **Sealed bindings.** [Provision the dev Catalog](cli.md#host-sealed-secrets) with `hirsel secret init|set|status|rotate --app PATH` before first boot or while stopped. The canonical workspace and exact App key select one private Catalog independent of member selection. Each holds an exclusive `flock` on the App's private state directory, so provisioning refuses while the App is served. Under that lock, provisioning and boot check its ownership record against that workspace, key and directory identity. A missing or mismatched record on an existing Catalog refuses access. A fresh session discards the seal and values with the Catalog.
-- **Dynamic classes.** A selected member's `app.create` declarations lower to the same class lines a release registers, and the session's Catalog runs their created Places. `hirsel dev` refuses a selected configuration without a publisher: its code is a pinned recipe, which only a release carries (`hirsel deploy --recipe`). It also refuses an App whose created Places serve browser files (`app.surface` with `app.Assets`), because their sign-in needs an installed App. Pack such an App and [install the archive](#installing-an-app-archive) with `hirsel deploy ARCHIVE --as NAME` to open them. `hirsel dev --plan` shows the grant ceiling.
-- **Child addresses.** A fixed nonzero dev port gives a Hub a persistent, separate loopback listener for its class origins. Restarting with the same App state and fixed port rebinds that listener or fails if it is occupied. Follow the complete `Reach.base` the Hub issues. Each birth has its own hostname and retiring a child invalidates that address.
-- **Open classes.** A `Published` sibling keeps its own publication limit and ceiling. The session uses the default [`host.places.image_bytes`](../launch-settings.md#host-places-image-bytes) for the maximum assembled open image and the default [`host.places.publish.memory_bytes`](../launch-settings.md#host-places-publish-memory-bytes) for each publication build and law gate.
-- **Class limits.** The Catalog enforces the selected class lines for publications and child creation. These lines are fixed at session start. Use `hirsel dev --review` to [review the requested lines](cli.md#approving-what-an-app-asks-for) before starting. A wider line needs a new answer in a reviewed session.
+- **Dynamic classes.** A selected member's `app.create` declarations lower to the same class lines a release registers, and the session's Catalog runs the Places started under those configurations. `hirsel dev` refuses a selected configuration without a publisher: its code is a pinned recipe, which only a release carries (`hirsel deploy --recipe`). `hirsel dev --plan` shows the grant ceiling.
+- **Development addresses.** The dev host serves published births at distinct loopback hostnames. Resolve the current origin with [`places.endpoint`](launch.md#front-route).
+- **Open classes.** Each `Published` configuration keeps its own publication limit and ceiling. The session uses the default [`host.places.image_bytes`](../launch-settings.md#host-places-image-bytes) for the maximum assembled open image and the default [`host.places.publish.memory_bytes`](../launch-settings.md#host-places-publish-memory-bytes) for each publication build and law gate.
+- **Class limits.** The Catalog enforces the selected class lines for code publication and Place registration. These lines are fixed at session start. Use `hirsel dev --review` to [review the requested lines](cli.md#approving-what-an-app-asks-for) before starting. A wider line needs a new answer in a reviewed session.
 - **Composition edits.** Edits to `app.hirsel` are rechecked before mutating a live session. Invalid edits keep the last good session, listeners, and Stores intact. When a change requires a foreground restart, `dev` reports that requirement without terminating the foreground process until the user restarts it. Normal foreground exit or session cancellation releases owned resources and preserves guest exit status without stopping attached providers.
 
 ## APP-7: Interfaces and sites
+
+A site requests an address for an existing service. `http.publish` selects
+HTTP by default. `http.serving` selects Wire alone or both protocols explicitly.
+The choice travels in the checked plan. For a configuration it bounds the
+[publication of a birth](launch.md#front-route). `app.publish` instead allows
+a holder to submit **code versions**. It opens no address.
 
 HTTP policy, routes, TURN, and stream rules live in their transport libraries. A site owns one normalized host and its complete route set, validated with Front's matching, precedence, visibility, and reservation rules before emitting per-destination claims:
 
@@ -322,14 +364,14 @@ HTTP policy, routes, TURN, and stream rules live in their transport libraries. A
 
 ## APP-8: Hosted release and durable identity
 
-A hosted release uses the App key as the custom revision name. Every `app.host` key keeps its exact host group name. The plan describes the member as hosted. Its built recipe records whether the entry serves a Place. `hirsel check` checks a Place-only declaration such as `app.memory`, an SDK output or a published site against the selected entry's typed call to `runner.launch_factory`. A refusal points at the declaration in the App. A program that starts its own listener can hold creation capabilities. Deploy requires at least one hosted member. Created Places enter a release only through `app.create`. Each `Places` parameter and `places.Ref` is validated against its declared configuration before launch, including direct package launches.
+A hosted release uses the App key as the custom revision name. Every `app.host` key keeps its exact host group name. The plan describes the member as hosted. Its built recipe records whether the entry serves a Place. `hirsel check` checks a Place-only declaration such as `app.memory`, an SDK output or a published site against the selected entry's typed call to `runner.launch_factory`. A refusal points at the declaration in the App. A program that starts its own listener can hold creation capabilities. Deploy requires at least one hosted member. `app.create` identifies the configurations the release must register. Each `Places` parameter and `places.Ref` is validated against its declared configuration before launch, including direct package launches.
 
 | Selected release input | Required evidence |
 |---|---|
 | Standalone source Place (no `app.hirsel`) | Direct source registration and package-name group identity; no recipe table required. |
 | Multi-member `Host` root | Exact target-specific attested recipe from build output or `--recipe MEMBER=HASH`. |
 | Configuration without a publisher | Attested recipe required. |
-| Configuration with a publisher | Runnable recipe may be omitted. Verified package roots, grant ceilings, publication limits and operator review remain enforced. |
+| Configuration with a publisher | Runnable recipe may be omitted. [Approved package roots](#places-authority-at-run-time), grant ceilings, publication limits and operator review remain enforced. |
 
 **External recipe binding.** `hirsel deploy` accepts repeatable `--recipe MEMBER=HASH` (64 lowercase hexadecimal digits) for App releases while preserving single `--recipe HASH` for an ordinary standalone package. Missing required keys, unknown or duplicate keys, malformed hashes, target or package mismatches, and contradictory source/artifact selections are refused. Recipe identity is checked independently of the captured `app.hirsel` fingerprint; authors never edit source to bind build artifacts. Offline planning (`--plan --offline`) performs no network access and distinguishes an absent required binding from a supplied digest whose object is missing locally, reporting the latter as unresolved.
 
@@ -349,12 +391,12 @@ unless the package's manifest sets the same limit. A Place's root must also fit 
 before compilation. When a new generation replaces a serving one, their combined roots must fit that release allowance. None of these declarations grants compiler or
 publication resources.
 
-**Hosted root limits.** A hosted `Host` or created Place takes its root limit from `build.root_limit` in its own package's `hirsel.hdata`, and the App declares no `app.root_limit` for it. Declaration and deploy differ here:
+**Hosted root limits.** Each hosted program or Place takes its root limit from `build.root_limit` in its own package's `hirsel.hdata`, and the App declares no `app.root_limit` for it. Declaration and deploy differ here:
 
 - Planning accepts both declarations. `hirsel inspect` and `hirsel deploy --plan` check each limit against the [`build.root_limit`](../launch-settings.md#build-root-limit) range and record it in the plan.
 - Hosted deploy lowering reads only the configuration facts keyed to a hosted `Host` and carries no `RootLimit`. A `RootLimit` fact among them refuses the deploy as `<key>: RootLimit is not supported by this host`, so a plan that passes `inspect` can still be refused at deploy.
 
-**Reconciliation and durable records.** Host bounds, role restrictions, parallel limits, route ownership, retention and spread checks remain enforced. The host commits the complete revision and all child identities before admitting any member. The source deploy client submits members in key order and sets the parallel limit to one. Endpoint delivery does not wait for the peer to start. All members of one App are placed and moved together on one host. Stale predecessors or invalid members leave live state untouched. Operator wire records (`DeploymentSave`, `DeploymentStatus`, `DeploymentDecide`) and per-child exchanges remain durable host records. Resume operates against the saved revision and original checked inputs without re-evaluating changed `app.hirsel` code under prior approval.
+**Reconciliation and durable records.** Host bounds, role restrictions, parallel limits, route ownership, retention and spread checks remain enforced. The host commits the complete revision and the operation ID for each member before admitting any member. The source deploy client submits members in key order and sets the parallel limit to one. Endpoint delivery does not wait for the peer to start. All members of one App are placed and moved together on one host. Stale predecessors or invalid members leave live state untouched. Operator wire records (`DeploymentSave`, `DeploymentStatus`, `DeploymentDecide`) and per-member exchanges remain durable host records. Resume operates against the saved revision and original checked inputs without re-evaluating changed `app.hirsel` code under prior approval.
 
 ## APP-9: Single authoring surface
 
@@ -363,8 +405,8 @@ publication resources.
 | Authoring concern | Current surface |
 |---|---|
 | Local multi-member development, sites, working directories, SDK outputs, and typed endpoints | `app.hirsel` member, site, `workdir`, `sdk`, and typed endpoint declarations (`app.endpoint`, `app.expose`, `app.connect`). |
-| Hosted roots and created Places | `app.host`, `app.create`, `app.manage` and `app.publish` declarations in `app.hirsel`. |
-| Hosted memory limits, created Place configuration, staged assets, and public sites | App-owned declarations in `app.hirsel` (with minimal standalone defaults for a single Place). |
+| Hosted members and Places started at run time | `app.host`, `app.create`, `app.manage` and `app.publish` declarations in `app.hirsel`. |
+| Hosted memory limits, Place configurations, staged assets and public sites | App-owned declarations in `app.hirsel` (with minimal standalone defaults for a single Place). |
 | Release artifact binding | Direct build output consumption and repeatable `--recipe MEMBER=HASH` on `hirsel deploy`. |
 | Requested authority and operator settings | `Program.grants` in `hirsel.hdata` for requested authority; operator settings for sealed secret names, tenancy, trusted publisher approval, and target selection. |
 
@@ -376,7 +418,7 @@ publication resources.
 
 An archive opens only with the Hirsel version that packed it. The archive records the digest of its packer's standard library. If that differs, `inspect` and `deploy` say that another Hirsel version packed the archive and give the start of both digests; pack the App again from its source. If it is the same and the content does not match its record, the refusal is `App closure or declaration mismatch`.
 
-Use `http.origin_site(app.origin("web"), owner)` for a named host. A created Place's wildcard uses `http.suffix_site(app.suffix("children"), configuration)`, and a page at a named host opens that Place's surface with `app.Slot(app.origin("web"))`. Bind with `--set deploy.origin.web=one.example` or `--set 'deploy.suffix.children=*.one.example'`. These are operator inputs. Unknown, duplicate and incompatible bindings fail. The checker validates the resulting publications together. Unbound sites remain unresolved.
+Use `http.origin_site(app.origin("web"), owner)` for a named host. The density workload binds `http.suffix_site(app.suffix("actors"), actors)` at deployment. Use `--set deploy.origin.web=one.example` or `--set 'deploy.suffix.actors=*.one.example'`. These are operator inputs. Unknown, duplicate and incompatible bindings fail. The checker validates the resulting publications together. Unbound sites remain unresolved.
 
 For an unsigned file, verify the full portable root independently. A pinned Git source also requires a full lowercase commit ID. Neither source establishes a publisher or an update channel.
 
@@ -508,292 +550,24 @@ The identity expression is `clone(code.identity(code.describe(operation)))`. The
 
 The declaration digest includes the per-member map ordered by encoded member key. Each row contains the member text and a count followed by the offers in strictly increasing encoded `(key, interface, identity)` order. The complete deployment request must fit `operator.MAX_FRAME` and the saved installation revision must fit `store.VALUE_LIMIT`. Each offer carries key, member, interface, identity bytes, kind, optional recovery, argument and result fingerprints, argument and reply bounds, and review text in that order. The App encoding uses unsigned LEB128, byte-counted text and bytes, and the Runner kind and recovery tags. Compare the minimal unsigned LEB128 length prefix and payload of each field bytewise. For the same key and interface, a 256-byte identity sorts before a 255-byte identity. Distinct keys can offer the same operation and a key can cover several operations. Repeating the tuple with different metadata fails. Offers grant no authority or session consent.
 
-### Browser access to created Places
+### Calling a Place
 
-Created Places are private by default. An `app.surface` lists the kind, name,
-path, initiating origins and wake choice that the manager may expose. It
-opens nothing. The manager must explicitly call `places.expose` for the
-birth, exact authority and path and a nonempty subset of those origins.
-The admission argument is required. There is no implicit public admission.
-The defaults are a private surface, no policy handler, and `Subscribe` when a
-declared permission is selected. `ByHub` and `Calls(false)` or `Calls(true)` are
-explicit choices.
-
-* `Declared(Subscribe)` admits the listed origins without a Hub call. It
-  allows queries on the Wire surface. Transactions are off unless the author
-  selects `Declared(Calls(false))` or `Declared(Calls(true))`. The publication
-  itself identifies the grant. This choice requires Control and Grant on
-  the class, and Expose and Grant on the manager's Places handle.
-  A direct Wire connection gets a fresh anonymous Caller. An Authorization
-  header confers no additional rights. Browser assets still require their
-  authenticated handoff and live consent.
-* `ByHub(name)` opts into a decision from the manager's `runner.place_entry`
-  with the surface's name. List the entry in the startup plan's `calls` with
-  `runner.triggers.place_entry` and supply the `call` mint in `StartupLive`.
-  The handler receives `G`, a `store.Reader` and `store.Snapshot` for the
-  manager's Store, the stamped `places.PlaceKey` and
-  `take runner.FrontConsult`. It can read the manager's rows at the post-mint
-  permission check. Return an error if a read fails.
-  Each `runner.FrontConsult` carries the installed child's offered identities
-  and kinds for the challenged release. Its `held` field is empty on the first
-  question and carries the host's earlier caller, rights, grant and chosen
-  identities after wake or on renewal, and the `key` of the latest decision. The
-  handler returns a
-  `runner.WireDecision` with `FrontEverything` or `FrontIdentities` containing
-  identities from that list. A decision may use `FrontOwnGrant` for the
-  publication's own grant or `FrontNamedGrant` for a live grant that
-  `places.grant` returned for this publication. The own grant has no fixed
-  rights. It gives the rights the decision states, and the host checks at each
-  decision that the manager may give them with `places.grant` now, so the
-  manager needs `Grant` on the class. It lasts as long as the publication: end
-  the whole publication to end its connections. A named grant that ended or
-  belongs to another publication refuses the connection. The host resolves the choice against its installed rows and refuses
-  an identity the child did not offer. Its proof keeps those full rows, while
-  `rights` still narrows query and transaction use. On a `ByHub` or
-  `ChildManaged` surface, a decision with `Calls(false)` or `Calls(true)` can
-  also select `granted` and `compute` entries. A `Declared` surface offers
-  queries and transactions only, and no surface offers Room or Event entries
-  to a decision.
-  A decision's `key` is up to 128 bytes that the manager chooses, such as the id
-  of the credential it checked, and may be empty. A longer one refuses the
-  connection. The host does not read it and returns it only in `held.key`. It
-  appears in no log or error and goes to neither the client nor the created Place.
-  With it a manager can tell two credentials of one caller apart on a renewal and
-  refuse the one that was replaced. A renewal may name another key.
-  The host asks again after wake with the same credential, and during use
-  with `credential: None`. A renewal cannot add an entry that its earlier
-  proof did not allow. The host asks for a renewal when half of the decision's
-  time is left, also when the client sends nothing. The connection goes on
-  under the decision it has meanwhile. If the manager is being replaced, the
-  host asks its next run. If the manager has no room for the question or does
-  not answer it in time, the host asks again when half of the time then left has
-  passed. If no new decision comes, the connection closes at
-  the earlier decision's `expires_ms` and gets nothing after it. A missing
-  entry, a refusal, an unknown identity or a
-  stale decision closes the connection. The host never falls back to declared
-  access.
-
-The optional `runner.on_front_policy` handles grant ends. By default an end
-completes when the host has recorded every physical close. With a handler
-it also requires the manager's durable policy commit. Neither choice changes
-the admission argument.
-
-Use `places.endpoint(p,
-generation, birth)` on the owning manager to check the current binding.
-`Private` means there is no open service. `Unavailable` means the binding
-could not be verified. `UnavailableReason(text)` says why: no installed
-release declares the class, as when a Hub runs outside an installed App. Only `Bound(origin, publication, activation,
-surface)` identifies a usable site. Check the activation and surface before
-use and resolve again after a restart or cutover.
-A publication belongs to the activation of the birth it was opened for, and is
-judged under the App revision that admitted the release this activation runs. So an
-update of the App leaves the site of a created Place as it is: the site serves the
-release that runs, with that release's assets, until the Place is upgraded or
-retired or the site is withdrawn. A page that needs the manager's
-decision waits while the manager changes versions, and an open connection goes on under
-its last decision until that one expires. Access ends at once when the
-App's current revision no longer declares the class or publishes the member there,
-when the manager or the operator withdraws the site, and when the person's own
-access is withdrawn.
-
-A login belongs to a person and a site. It lasts through an update of the App and an
-upgrade of the Place as long as the release that runs offers the selected permission
-unchanged in every field, including its review text. If the permission changes, the
-login ends and the person signs in again. An open connection keeps
-its caller and rights. If the manager's next decision names others, the connection
-closes with 4401 and the client opens a new one.
-
-When a Place upgrade has ended the old publication and the Hub is exposing the new
-one, a page already admitted for the created site's origin waits within its request
-deadline and then uses the new publication's assets and permissions. If the Hub does
-not expose it again before that bound, the page receives HTTP 503 with `Retry-After`
-and the old publication is never used. A waiting page whose login has ended, or whose
-permission the new release changed, receives that answer at once, and the other pages
-keep waiting. A Hub withdrawal or a removed Place ends the site immediately.
-
-When an update of the App replaces its Hub, a page that the old Hub had not admitted
-yet waits for the new one, if the Place keeps its run. While the created Place itself
-is upgraded, a new page waits, and a page that was already being served finishes on the
-release it began with. A page that the host gives up while the App or the Place changes
-receives HTTP 503 with `Retry-After`.
-
-After an upgrade of the birth its publication admits nobody and `places.endpoint`
-answers `Unavailable`.
-Call `places.expose` again to reopen the site. If the manager also holds End, this
-ends the old publication, closes its connections and answers `Busy` until that end
-is complete, so repeat the call. Otherwise it answers `Busy` until a holder of End
-has ended the old publication. A publication of the current activation is never
-ended this way.
-A birth has one open exposure. `places.expose` with the same surface, origins (in any
-order) and admission answers the site that is open, also after a restart of the host or the
-manager. An `expose` that differs changes nothing and answers `Exposed(text)`, which names
-each difference. To change a site, expose it the same way to get it, end it with
-`places.end`, then expose it anew. While an earlier exposure is still ending, `expose`
-answers `Busy`.
-For either admission mode the author chooses the Wire permission.
-`Subscribe` grants no calls. `Calls(false)` admits fresh calls and
-`Calls(true)` also permits requests for recovery. Permission alone creates
-no saved positions. The relay executes `runner.transact_unrecovered` entries
-and reports missing history for a queue it cannot resume. An open subscription
-receives the initial view and subsequent changes until the client unsubscribes,
-access ends or the session closes.
-A `granted` entry also needs the created Place's own consent: its startup plan
-lists the entry in `calls`, and an unlisted one answers `NotAllowed`. A
-`granted` or `compute` call runs beside the connection's other calls until its
-own deadline, at most 300 seconds. A connection has at most 32 such calls
-running and gets `Overloaded` for the next. If the decision or the publication
-ends during such a call, the host cancels it and the caller gets no result. A
-`granted` call that a narrower decision ends answers `InDoubt`, because it can
-already have acted outside. A closed connection leaves it in doubt as well.
-
-The managed Wire manifest gives each entry's `args_max` and `reply_max` in bytes.
-Native and page clients ask for the largest argument among the entries they select,
-including space for the call header. The Place grants what fits its session budget
-and the public relay's 256 KiB delivery, including the entry schemas and framing.
-A 4 KiB entry keeps its 4 KiB argument limit even if another entry accepts 1 MiB.
-Before sending a call or query, the client checks the encoded size against both
-the entry and the current grant. A refusal reports the size and the exceeded limit.
-A smaller grant after reconnect cannot turn a pending call into a fresh call.
-
-A WireOnly surface cannot serve browser assets. A bodyless GET of `manifest.json`
-below the Wire path goes through the same admission as a connection to that path. The
-Hub sees the Wire path and the same `DirectWire` audience, Origin and credential. Its
-decision applies only to that read. The running Place describes the entries the decision
-allows. The subsequent upgrade needs its own decision.
-A page on a listed Origin can `fetch` the manifest with an `Authorization` header. It reads
-the catalog, or the status of a refusal: 403 for a credential the Hub refuses, and 503 with
-`Retry-After` while the Hub is away or the Place sleeps and the surface does not wake it.
-A page on another Origin reads nothing. This covers the manifest only: the App's routes and
-assets keep their own rules.
-
-For a bound BrowserAssets surface, the installation owner uses a
-key-authenticated operator connection and a live session with consent
-for the exact child selection. `AppSiteAsk(grant, selection)` answers
-`Private` when the class has no BrowserAssets front, `Unavailable` when
-no site is live, and `Bound(publication, origins)` with the live
-service publication number and the approved initiating Origins, which are the
-ones the App's `app.surface` lists. It asks
-the Front nothing and issues no handoff. `AppHandoffAsk(grant, selection,
-publication, origin)` takes that publication number and one of those
-Origins. Keep the one-use answer in memory for the
-[browser form submission](../../core/programs/runner/RUNNER-SPEC.md).
-The session must remain live while the browser uses the site.
-
-#### Guest handoff
-
-Each issuer approves its own entry in a cross-deployment invitation. After
-authenticating the recipient, the installation owner sends
-`AppGuestHandoffAsk(selection, publication, origin, recipient, until_ms)`
-over its key-authenticated operator connection. Use the complete
-`AppSelection` from the current permission projection, the publication
-from the manager's bound endpoint and one approved initiating HTTPS Origin.
-`AppRecipient(authority, subject)` names the authenticated recipient in
-the issuer's invitation system. Each field takes 1–256 bytes. The issuer
-owns invitation redemption, recovery and delivery to that recipient.
-
-The host checks the owner, installation, revision, member, birth,
-activation, serving generation, projection, offer key, interface and
-callable identity before it returns `AppGuestHandoffAnswer(guest, url, code)`. The requested
-exclusive Unix millisecond expiry must be in the future and at most
-`host.guest_max_ms` milliseconds away.
-`guest.until_ms` is that expiry.
-The host also enforces elapsed time on its monotonic clock.
-
-Use `platform.browser.guest_handoff(selection, publication, origin,
-recipient, until_ms, now_ms, exchange)`. Keep the returned `AppGuest`
-handle with the issuer. Give the recipient only the `Handoff` form, over
-the approved channel. POST `code` from that exact Origin to
-`https://<authority>/hirsel/handoff` before `host.browser_handoff_ms` milliseconds
-elapse and before the grant expires.
-The code is a one-use bearer value. Front commits the usual host-only
-cookie for protected asset GET and HEAD requests. A supplied guest
-Origin must match the initiating Origin. The browser needs no
-operator key or machine enrollment. The in-memory approval survives
-operator disconnect and is independent of every owner App session.
-
-The cookie grants no Wire operations. After redemption the issuer can
-read or subscribe to the approved Query for that recipient.
-For a hosted member without a child site, call
-`browser.guest_reader(selection, recipient, until_ms, now_ms, exchange)`
-after redeeming the invitation. Its `AppGuestReaderAsk(selection, recipient,
-until_ms)` returns `AppGuestReaderAnswer(guest)` only for a checked Query
-on a direct member of the owner's installation. It issues no code or
-cookie and cannot select a published child. The same `host.guest_max_ms` limit applies.
-
-Authenticate the recipient before each read or subscription and look up
-its retained handle.
-`browser.query_guest(guest, args, now_ms, exchange)` sends
-`AppGuestQueryAsk(guest, args)` and decodes the single Runner view in
-`AppResultAnswer`. The host selects the original offer and supplies the
-Runner permission Caller. Its issuer is 2 and its stable subject is
-`browser.guest_subject(guest.issuer, selection.scope.install_id, recipient)`.
-`guest.issuer` names the Fleet, or the host when it is in none.
-The recipient cannot supply a different offer or Caller.
-
-For live delivery dedicate one authenticated operator connection to
-`browser.subscribe_guest(guest, args, now_ms, exchange)`. Keep it open
-after `AppGuestSubscribeAsk(guest, args)`. The first
-`AppGuestFrameAnswer(frame)` supplies a Holder Batch with one
-`Complete` for sub 1. Pass each subsequent answer on that connection to
-`browser.guest_frame(answer)` for a matching `Delta` or replacement
-`Complete` in release order. No further read request is needed.
-With an `OperatorClient`, use `operator.open_guest_stream(client, until)`
-with a deadline covering the stream. Supply
-`operator.guest_exchange(mut stream, take ask)` as both exchange callbacks
-and read updates with `operator.next_guest_answer(mut stream)`. The
-one-shot `operator.exchange` closes after a single reply.
-
-The host sends Runner a Query-only `SubscribePermission` under the same
-guest subject and exact selection. It matches each `PlacePermissionFrame`
-to its child and ticket and rechecks the owner key, approval, installation,
-birth, activation, generation and offer before forwarding.
-The stream ends when the grant expires, bounded by the original monotonic
-deadline. A lost binding or withdrawn grant cancels the
-ticket and discards late frames. Clear the image on terminal `ErrorAnswer`
-or disconnect. A new subscription starts with a fresh image.
-
-To stop one stream, call `browser.unsubscribe_guest(guest, exchange)` on
-that connection. Send `AppGuestUnsubscribeAsk(guest)`, discard any
-intervening frames and return `AppGuestUnsubscribedAnswer` to the helper.
-Finish with `operator.close_guest_stream(take stream)`. Closing without
-unsubscribing also cancels its ticket. Other subscriptions and the guest
-grant remain usable.
-
-For a browser handoff selecting a recovered transaction, the issuer can
-submit a recipient's action after redemption. Verify the recipient before
-each action. Retain the live guest handle, a fresh 16-byte operation ID
-and the exact encoded arguments before calling
-`browser.issue_guest(guest, operation, args, now_ms, exchange)`.
-`AppGuestIssueAsk(guest, operation, args)` returns
-`AppRequestAnswer(request)`. Keep the resulting `GuestRequest` with
-the issuer. `browser.guest_request_id(issued)` reads its 16-byte stream ID.
-
-`browser.dispatch_guest(issued, now_ms, exchange)` sends
-`AppGuestDispatchAsk(guest, request, args)`. It accepts an
-`AppResultAnswer` carrying a single Runner `Done` for that stream at
-position zero. Inspect its outcome before acknowledging the action.
-After a lost issue or dispatch reply, repeat issuance with the same
-guest, operation and arguments, then dispatch the same request to recover
-the retained receipt. For the same guest subject, the host rejects reuse
-of a retained operation with different arguments or a different grant.
-Use a new operation only for a new action.
-The host refuses unrecovered transactions and keeps reader grants and
-query calls read-only.
-
-On withdrawal, call `browser.end_guest(guest, exchange)` on the issuing
-host. `AppGuestEndAsk(guest)` requires the same owner key and returns
-`AppAcceptedAnswer`. Stop forwarding immediately, including when a reply
-is lost. Withdrawal, expiry, owner key or site revocation, replacement of
-the checked binding and host restart invalidate outstanding codes and
-cookies. The host closes in-flight Front exchanges and cancels pending
-queries, subscriptions and transactions. The host refuses further
-issuance, dispatch and receipt recovery under the withdrawn grant. A late reply cannot
-resume delivery. A transaction already committed remains committed.
-Other live approvals remain independent.
+An address conveys no permission. A [published site](launch.md#front-route)
+delivers requests to the Place's [HTTP and Wire handlers](http.md#serving-a-place).
+The [Runner session](../../core/programs/runner/RUNNER-SPEC.md#3-sessions-principals-and-frames)
+binds the Caller. For an access check that must run before the Place wakes,
+keep the Place private and publish a service that checks access and calls it
+through a scoped reference.
 
 For private same-pack calls, `places.wire(p, net, reach, SamePack, 65536u64)`
-requires both the scoped Places grant and a Net grant for the issued base.
+requires a scoped `Places` grant. The caller passes `net` in either case.
+When the configuration has a site, `net` must permit the route in `reach.base`.
+[Without a site](launch.md#front-route), the base is empty and the host
+checks no `Net` route.
 Use only a `Linked` result for this route. Stop on `Public` or refusal.
+
+### Installed permissions
+
 An owner can call an installed member through the operator connection.
 
 ```sh
@@ -809,14 +583,13 @@ grants no additional access.
 
 For a hosted Place, `AppHostedCaller.install_id` names the installation
 that owns the **caller** (A). Supply its physical Place name and current
-birth. The host checks both against A, including the attachment when
-applications share a Hub. Only A's owner can open this session.
+birth. The host checks both against A, including any attachment to a publication. Only A's owner can open this session.
 
 The owner may explicitly approve an exact `AppSelection` on A or on
 another installation B on the same host that the same operator owns.
 `selection.scope.install_id` names the **target**. For example, a Place born
 under A can use one approved entry in B without gaining access to B's other
-offers. A paired caller remains limited to its paired installation.
+offers.
 
 Hosted callers use the operator API. The CLI refuses `--hosted-caller`.
 Only the serving Place can issue and dispatch under its hosted session.
@@ -854,8 +627,6 @@ identity that names no host:
 | operator key | the Fleet and the public key |
 | account on a host's own socket | the Fleet; every host admits one such account, so these are one operator |
 | Place of an App | the Fleet, the App's installation ID and the Place name |
-| guest | the Fleet, the App's installation ID and the recipient |
-| paired caller | the Fleet, the pairing ID, its kind and its subject |
 
 The Fleet is named by its public key. A host outside a Fleet uses its own Catalog
 instance instead, for as long as it stays outside. It can join a Fleet only while it
@@ -869,12 +640,9 @@ A request that the host issued before it used these identities is refused when i
 sent again on that host, because it may have been applied. Read the App's data first.
 
 During an update the serving release answers calls until takeover. At the
-switch, the host holds undispatched calls to installed members and created
-Places when both releases offer the same permission to the same caller.
+switch, the host holds undispatched calls to a Place when both releases
+offer the same permission to the same caller.
 This includes a write whose only dispatch the Runner stopped before submission.
-A signed-in guest can issue a request while the Place switches. Its intent
-stays bound to the original approval. Before delivery the host checks the
-full offer and the site again, including its owner, authority and origins.
 The call keeps its request ID and deadline in the same bounded queue used for
 idle Apps. The host checks consent and the serving offer again before
 delivery. If the switch starts over, the old run can answer. A write that
@@ -904,8 +672,7 @@ An App that goes idle keeps its consent and refuses no call. The host holds a
 call that arrives while the App is Cold or stopping, wakes the App and delivers
 the call to the new run. The call's own limit and the bounded queue of sent calls
 apply while it waits. A Runner that is stopping answers that it did not run a
-call, and the host then holds that call too. A member or Hub that went idle does
-not stop calls to the members that need it either. A call whose permission was
+call, and the host then holds that call too. A call whose permission was
 withdrawn is refused at once and wakes nothing.
 
 If a run ends without answering a call it was sent, or answers that it does not know the outcome:
@@ -928,9 +695,8 @@ selection with a consent edit. The standalone CLI lists an installed member's of
 `call --instance --list`. `call --instance` and `mcp --instance` invoke entries through the
 same operator session, consent and dispatch requests.
 
-A serving class child can use its own `places.Seed` in a Process or Packed
-execution. It needs no `Places` grant or child class of its own. Approve the
-child's Place and birth. The host checks both, the serving generation and the
+A Place started by `ensure` can use its `places.Seed` in a Process or Packed
+execution. It needs no `Places` grant. Approve the caller's Place and birth. The host checks both, the serving generation and the
 live session on every call. No operator credentials enter the Place.
 
 ```hirsel
@@ -960,7 +726,7 @@ again with the same operation ID once the selected offer is available.
 A manager can use its existing `places.Places` parameter instead. Bind
 `let p = places.restrict(repos, [places.Hosted])` and use
 `places.hosted_exchange(p, frame)` inside the closure. This authenticates the
-manager's own serving birth. Consent for a child never extends to its manager.
+manager's own serving birth. Consent applies to the selected caller alone.
 
 ### Publication input
 
@@ -974,7 +740,7 @@ payload separately. `assets` maps each named root to relative file names
 and hex contents, including empty roots. `asset_generation` is the reviewed
 generation in hex or null. Inspection conveys no permission to publish.
 
-### Attach a signed publication to a running Hub
+### Attach a signed publication to a running manager
 
 The installation owner can review a signed release with one published
 member against an existing manager. The release must declare the same
@@ -984,26 +750,26 @@ for accepting work. The CLI has no generic manager RPC.
 
 Use `hirsel call --instance site --tenant test --member hub --list` to
 identify the operation. The operator API binds the manager's exact offer
-to the attachment, together with the manager alias, a fresh nonempty child
+to the attachment, together with the manager alias, a fresh nonempty application
 key and the action. Review the existing manager's revision,
 birth, activation, Store, class policy and ceiling, the selected operation,
-the child release, tree, assets and permissions. This saves no new roots,
-service recipes, sites or manager grants. Each child starts a separate
+the proposed release, tree, assets and permissions. This saves no new roots,
+service recipes, sites or manager grants. Each attachment starts a separate
 installation with its own publisher, version floor and empty consent.
 
 A saved intent awaiting the manager returns `AwaitManager` with exit 75.
 Use the manager's reviewed interface to submit the checked publication
 input, the original 16-byte `result.distribution.operation`, the 32-byte
-`result.revision`, the child key and the installation ID. Only the manager
+`result.revision`, the application key and the installation ID. Only the manager
 stages packages and assets, retains the finished handle and calls
 `places.publish(p, tree, Installed(revision), intent)`. It can recover
 with `places.publication(p, intent)`. On creation it uses the installation
-ID as the seed and wakes the child. If publication remains in doubt,
+ID as the seed and wakes the Place. If publication remains in doubt,
 keep the same operation, revision, tree and finished asset handle.
 Reuse the saved decision to check settlement. The CLI checks the birth
-receipt or committed upgrade against the current child and Store.
+receipt or committed upgrade against the current birth and Store.
 
-An `Installed` result reports the child's identity separately from
+An `Installed` result reports the Place's identity separately from
 `result.endpoint`. A class without an approved front and origin is
 `Private`. With a reviewed front, the endpoint is `Unavailable` to the
 CLI. Check the live binding separately with the manager. The CLI cannot

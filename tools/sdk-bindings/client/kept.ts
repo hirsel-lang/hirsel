@@ -75,7 +75,6 @@ export interface PinRequest {
 }
 // The authority a commit rechecks under the installation lease.
 export interface Authority {
-  readonly admission?: import('./state.js').Admission;
   readonly caller: Caller | null;
   readonly generation: bigint;
 }
@@ -200,7 +199,7 @@ export class KeptImages {
     const refused = await this.leased(true, async () => {
       const state = await this.storage.read(), now = this.authority();
       if (revocations !== this.revocations || !state || state.generation !== scope.generation
-          || (scope.admission ? now?.admission !== scope.admission : !sameCaller(state.caller, request.caller))
+          || !sameCaller(state.caller, request.caller)
           || !now?.caller || !sameCaller(now.caller, request.caller)) {
         return {tag: 'Refused', reason: 'Revoked'} as const;
       }
@@ -395,7 +394,7 @@ export class KeptImages {
     if (!h) return {tag: 'Refused', reason: 'NotKept'};
     if (h === 'corrupt') return {tag: 'Refused', reason: 'Corrupt'};
     const scope = this.authority();
-    if (!sameCaller(h.caller, caller) || !state || !sameCaller(scope?.admission ? scope.caller : state.caller, caller)) return {tag: 'Refused', reason: 'Caller'};
+    if (!sameCaller(h.caller, caller) || !state || !sameCaller(state.caller, caller)) return {tag: 'Refused', reason: 'Caller'};
     if (h.state !== 'eligible') return {tag: 'Refused', reason: h.state === 'revoked' ? 'Revoked' : 'Suspended'};
     if (!sameRelease(h.release, release)) return {tag: 'Refused', reason: 'Release'};
     for (const ref of h.release) {

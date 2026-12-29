@@ -351,9 +351,8 @@ checks reservation and cleanup ordering. The worker tests check byte limits.
 ## Limits
 
 - The model covers root approval rights for valid holder names. Fleet resolves
-  caller identity and validates approvals. Separate explicit grants, reserved
-  scopes and interaction with other namespaces of the tenant are outside this
-  model. The Fleet law checks concrete examples. There is no refinement proof
+  caller identity and validates approvals. Interaction with other namespaces of
+  the tenant is outside this model. The Fleet law checks concrete examples. There is no refinement proof
   from the controller or launchers to these definitions.
 - The registry models a key conflict and exhaustion as recorded outcomes.
   Fleet records successful ensures and can retry a refusal when conditions change.

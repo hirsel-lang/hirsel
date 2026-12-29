@@ -418,7 +418,7 @@ catalog:
 	$(MAKE) -sf $(HERE)/Makefile catalog-observer OUT=$(OUT) HIRSEL=$(HIRSEL)
 	cp -R $(HERE)/catalog $(OUT)/client-src
 	cp -R compiler/hirsel-source $(OUT)/client-src/
-	cp compiler/hirsel-cli-args/release_input.hirsel $(OUT)/client-src/program/
+	cp compiler/hirsel-cli-args/{release_input,app_review_facts}.hirsel $(OUT)/client-src/program/
 	$(HIRSEL) build $(OUT)/client-src/program --frozen --dir source --grant Clock --grant Stdout \
 	    --grant 'Net=UnixRoot test /proc/self/cwd;UnixConnect test operator.sock' -o $(OUT)/client
 	mkdir -m700 $(OUT)/state
@@ -1042,3 +1042,259 @@ owner-pair:
 	"$$cli" host operators revoke "$$second" --context local --json >revoked.json
 	XDG_CONFIG_HOME=$$PWD/config refused "$$cli" host show --json
 	echo "$$address $$key paired, read, replay refused, revoked, access denied"
+
+# Counter observable-behavior check through a real loopback host (docs/spec/launch.md).
+# Runs inside an unprivileged user+net+pid namespace with delegated cgroup v2, using the shared kit.
+.PHONY: counter counter-inside
+counter:
+	@test -n "$(OUT)"
+	umask 077
+	cli=$$(realpath "$(HIRSEL)")
+	kit=$$(dirname "$$cli")
+	mkdir -p "$(OUT)"
+	out=$$(realpath "$(OUT)")
+	cp -R $(HERE)/counter "$$out/src"
+	for v in v2 v3 v4; do
+	    cp -R $(HERE)/counter "$$out/src-$$v"
+	    sed -i 's/const VERSION: String = "v1"/const VERSION: String = "v2"/' "$$out/src-$$v/place/main.hirsel"
+	done
+	sed -i 's/const HOLDERS: u64 = 3/const HOLDERS: u64 = 2/' "$$out/src-v3/app.hirsel"
+	sed -i 's/const HOLDERS: u64 = 3/const HOLDERS: u64 = 1/' "$$out/src-v4/app.hirsel"
+	pack() { (cd "$$out/$$1" && "$$cli" pack app.hirsel --offline -o "$$2.hpkg" >/dev/null && mv "$$2.hpkg" "$$out/$$2.hpkg"); }
+	pack src v1 &
+	p1=$$!
+	pack src-v2 v2 &
+	p2=$$!
+	(cd "$$out/src" && "$$cli" build driver --frozen -o "$$out/drive") &
+	p3=$$!
+	wait "$$p1" && wait "$$p2" && wait "$$p3"
+	pack src-v3 v3 &
+	p1=$$!
+	pack src-v4 v4 &
+	p2=$$!
+	# A release pins the code of created Places by recipe. Only `VERSION` changes that code.
+	recipe() { (cd "$$out" && "$$cli" build "$$1/made" --frozen --emit recipe --code-store code >"$$2.recipe"); }
+	recipe src v1 && recipe src-v2 v2
+	wait "$$p1" && wait "$$p2"
+	cp "$$out/v2.recipe" "$$out/v3.recipe"
+	cp "$$out/v2.recipe" "$$out/v4.recipe"
+	export XDG_RUNTIME_DIR=/run/user/$$(id -u)
+	systemd-run --user --quiet --collect --wait --pipe --same-dir \
+	    -p Delegate=yes -p DelegateSubgroup=hirsel-launcher -p KillMode=mixed \
+	    -p LimitNOFILE=65536 -p RuntimeMaxSec=1500 -p TimeoutStopSec=15 \
+	    --setenv=HOME="$$HOME" --setenv=HIRSEL_CACHE_DIR="$$HOME/.cache/hirsel" \
+	    -- bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+	    --ro-bind /etc /etc --ro-bind "$$kit" /kit --ro-bind "$(abspath $(HERE)/Makefile)" /Makefile \
+	    --bind "$$HOME/.cache/hirsel" "$$HOME/.cache/hirsel" \
+	    --ro-bind /sys /sys --bind /sys/fs/cgroup /sys/fs/cgroup --dev /dev --tmpfs /tmp \
+	    --chdir /job --unshare-user --uid 0 --gid 0 --cap-drop ALL --unshare-net \
+	    --bind "$$out" /job --unshare-pid --proc /proc --die-with-parent -- \
+	    $(MAKE) -sf /Makefile HIRSEL=/kit/hirsel WORK=/job counter-inside
+
+counter-inside:
+	@umask 077
+	export XDG_CONFIG_HOME="$(WORK)/config" XDG_STATE_HOME="$(WORK)/data" TMPDIR="$(WORK)"
+	cd "$(WORK)"
+	mkdir -p state config data run
+	export HOME="$(WORK)" XDG_RUNTIME_DIR="$(WORK)/run" HIRSEL_OFFLINE=1
+	p=/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)
+	p=$${p%/hirsel-launcher}
+	echo +memory +pids >"$$p/cgroup.subtree_control"
+	recipient=$$(head -c 32 /dev/urandom | "$(HIRSEL)" secret recovery-public)
+	"$(HIRSEL)" secret init --state state --recovery-recipient "$$recipient" >/dev/null
+	host_group="$$p/host-1"
+	mkdir -p "$$host_group"
+	python3 -c 'import os,sys; os.setxattr(sys.argv[1],"user.delegate",b"1")' "$$host_group"
+	rm -f state/operator.sock
+	: >host.log
+	# A host that ended leaves its socket behind, so a start waits until the socket is another one.
+	start_counter_host() {
+	    local stale
+	    stale=$$(stat -c '%i %z' state/operator.sock 2>/dev/null || :)
+	    (echo $$BASHPID >"$$host_group/cgroup.procs"
+	     exec "$(HIRSEL)" host run --state "$(WORK)/state" --ports 18880 \
+	         --set host.edge.tls=proxy --set host.idle_ms=3000) >>host.log 2>&1 &
+	    launcher=$$!
+	    timeout 90 python3 -c 'import ctypes,os,subprocess,sys
+	now = lambda: subprocess.run(["stat", "-c", "%i %z", "state/operator.sock"], capture_output=True, text=True).stdout.strip()
+	lib = ctypes.CDLL(None)
+	fd = lib.inotify_init()
+	assert lib.inotify_add_watch(fd, b"state", 0x180) >= 0
+	while now() in ("", sys.argv[1]): os.read(fd,4096)' "$$stale" || { tail -c 1500 host.log >&2; return 1; }
+	}
+	stop_counter_host() {
+	    if kill -0 "$$launcher" 2>/dev/null; then
+	        kill -TERM "$$launcher" 2>/dev/null || :
+	        wait "$$launcher" 2>/dev/null || :
+	    fi
+	}
+	trap stop_counter_host EXIT
+	start_counter_host
+	"$(HIRSEL)" login "$(WORK)/state" --local >/dev/null
+	deploy_hpkg() {
+	    local pkg=$$1 origin=$$2 plan_file=$$3
+	    rm -f "$$plan_file"
+	    local root
+	    root=$$("$(HIRSEL)" inspect "$$pkg" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["root"])')
+	    "$(HIRSEL)" deploy "$$pkg" --as counter --root "$$root" --set "deploy.origin.web=$$origin" \
+	        --code-store "$(WORK)/code" --recipe "made=$$(<"$${pkg%.hpkg}.recipe")" --plan-out "$$plan_file" --json >deploy-plan.json 2>deploy-plan.err || {
+	        cat deploy-plan.err deploy-plan.json >&2
+	        return 1
+	    }
+	    local attempt=0 rc=0
+	    for attempt in 1 2 3 4 5; do
+	        rc=0
+	        if (( attempt == 1 )); then
+	            "$(HIRSEL)" op decide "@$$plan_file" --wait --json >deploy-reply.json 2>deploy-reply.err || rc=$$?
+	        else
+	            local next_argv
+	            next_argv=$$(python3 -c 'import json; r=json.load(open("deploy-reply.json")); a=next((n["argv"] for n in r.get("next",[]) if "--approve" in n.get("argv",[])), None); print("\n".join(a[1:]) if a else "")')
+	            if [[ -n "$$next_argv" ]]; then
+	                mapfile -t args <<<"$$next_argv"
+	                "$(HIRSEL)" "$${args[@]}" --wait --json >deploy-reply.json 2>deploy-reply.err || rc=$$?
+	            else
+	                "$(HIRSEL)" op decide "@$$plan_file" --wait --json >deploy-reply.json 2>deploy-reply.err || rc=$$?
+	            fi
+	        fi
+	        if (( rc == 0 )); then return 0; fi
+	        if (( rc != 75 )); then
+	            cat deploy-reply.err deploy-reply.json >&2
+	            return 1
+	        fi
+	    done
+	    cat deploy-reply.err deploy-reply.json >&2
+	    return 1
+	}
+	check_place_health() {
+	    python3 -c 'import json,subprocess,sys; gs=json.loads(subprocess.check_output([sys.argv[1],"ps","--json"]))["result"]["groups"]; by={g.get("label"):g.get("health","unknown") for g in gs}; hs=[by.get("counter/"+m,"none") for m in sys.argv[2:]]; print(hs[0] if len(set(hs))==1 else ",".join(hs))' "$(HIRSEL)" "$$@"
+	}
+	# health HOST: how the host reports the created Place at HOST. row HOST: that report without what is
+	# its own (birth, Store) or changes from start to start.
+	created_place() {
+	    python3 -c 'import json,subprocess,sys
+	birth=sys.argv[3].split(".")[0]
+	OWN=("incarnation","store_id","activation","generation","health","observed_at","age_ms","rss","mailbox_depth","last_exit","unobserved")
+	gs=json.loads(subprocess.check_output([sys.argv[1],"ps","--json"]))["result"]["groups"]
+	rows=[g for g in gs if g["group"]==birth]
+	assert len(rows)==1, "%d rows of %s among %s" % (len(rows), birth, [g["group"] for g in gs])
+	print(rows[0]["health"] if sys.argv[2]=="health" else json.dumps({k:v for k,v in rows[0].items() if k not in OWN},sort_keys=True).replace(birth,"BIRTH"))' "$(HIRSEL)" "$$@"
+	}
+	as_cli() { (cd src && exec "$(HIRSEL)" run --member cli --instance counter --tenant default -- "$$@"); }
+	current_origin=counter.example
+	deploy_hpkg "$(WORK)/v1.hpkg" "$$current_origin" "$(WORK)/plan-v1.json"
+	coproc DRIVER { exec "$(WORK)/drive" 127.0.0.1:18880 counter.example alias.example http-only.example counter2.example; }
+	driver_pid=$$DRIVER_PID
+	exec {drv_in}<&"$${DRIVER[0]}" {drv_out}>&"$${DRIVER[1]}"
+	while read -r -u "$$drv_in" line; do
+	    if [[ "$$line" == "DONE" ]]; then
+	        break
+	    fi
+	    case "$$line" in
+	    "CMD HOST_CALL "*)
+	        ctr=$${line#CMD HOST_CALL }
+	        if out_val=$$("$(HIRSEL)" call --instance counter --tenant default --member counter -- main/value --counter "$$ctr" 2>call.err); then
+	            out_one=$$(printf '%s' "$$out_val" | tr '\n' ' ')
+	            printf 'OK %s\n' "$$out_one" >&"$$drv_out"
+	        else
+	            err_one=$$(tr '\n' ' ' <call.err)
+	            printf 'ERR %s\n' "$$err_one" >&"$$drv_out"
+	        fi ;;
+	    "CMD WAIT_COLD")
+	        health="unknown"
+	        for _ in $$(seq 1 30); do
+	            health=$$(check_place_health counter)
+	            if [[ "$$health" == "Cold" ]]; then break; fi
+	            sleep 0.5
+	        done
+	        if [[ "$$health" == "Cold" ]]; then
+	            printf 'OK cold\n' >&"$$drv_out"
+	        else
+	            printf 'ERR health=%s after 15s\n' "$$health" >&"$$drv_out"
+	        fi ;;
+	    "CMD WAIT_COLD "*)
+	        health=unknown
+	        for _ in $$(seq 1 60); do
+	            health=$$(created_place health "$${line#CMD WAIT_COLD }" 2>&1 | tail -n 1 || :)
+	            if [[ "$$health" == Cold ]]; then break; fi
+	            sleep 0.5
+	        done
+	        if [[ "$$health" == Cold ]]; then
+	            printf 'OK cold\n' >&"$$drv_out"
+	        else
+	            printf 'ERR health=%s after 30s\n' "$$health" >&"$$drv_out"
+	        fi ;;
+	    "CMD IS_COLD "*)
+	        health=$$(created_place health "$${line#CMD IS_COLD }" 2>&1 | tail -n 1 || :)
+	        if [[ "$$health" == Cold ]]; then
+	            printf 'OK cold\n' >&"$$drv_out"
+	        else
+	            printf 'ERR health=%s\n' "$$health" >&"$$drv_out"
+	        fi ;;
+	    "CMD ROW "*)
+	        if row=$$(created_place row "$${line#CMD ROW }" 2>row.err); then
+	            printf 'OK %s\n' "$$row" >&"$$drv_out"
+	        else
+	            printf 'ERR %s\n' "$$(tail -n 1 row.err)" >&"$$drv_out"
+	        fi ;;
+	    "CMD CLI "*)
+	        read -r -a words <<<"$${line#CMD CLI }"
+	        if said=$$(as_cli "$${words[@]}" 2>cli.err); then
+	            printf 'OK %s\n' "$$said" >&"$$drv_out"
+	        else
+	            printf 'ERR %s\n' "$$(tr '\n' ' ' <cli.err | head -c 400)" >&"$$drv_out"
+	        fi ;;
+	    "CMD WAKE "*)
+	        if "$(HIRSEL)" call --instance counter --tenant default --member "$${line#CMD WAKE }" --list >/dev/null 2>call.err; then
+	            printf 'OK awake\n' >&"$$drv_out"
+	        else
+	            printf 'ERR %s\n' "$$(tr '\n' ' ' <call.err | head -c 400)" >&"$$drv_out"
+	        fi ;;
+	    "CMD HOLD "*)
+	        read -r -a words <<<"$${line#CMD HOLD }"
+	        coproc HELD { as_cli hold "$${words[@]}" 2>held.err; }
+	        exec {held_in}<&"$${HELD[0]}" {held_out}>&"$${HELD[1]}"
+	        said=
+	        read -r -t 60 -u "$$held_in" said || :
+	        if [[ "$$said" == held ]]; then
+	            printf 'OK held\n' >&"$$drv_out"
+	        else
+	            printf 'ERR %s %s\n' "$$said" "$$(tr '\n' ' ' <held.err | head -c 400)" >&"$$drv_out"
+	        fi ;;
+	    "CMD RELEASE")
+	        said=
+	        echo >&"$$held_out"
+	        read -r -t 60 -u "$$held_in" said || said="no answer: $$(tr '\n' ' ' <held.err | head -c 400)"
+	        exec {held_in}<&- {held_out}>&-
+	        printf 'OK %s\n' "$$said" >&"$$drv_out" ;;
+	    "CMD RESTART_HOST")
+	        stop_counter_host
+	        if start_counter_host; then
+	            printf 'OK restarted\n' >&"$$drv_out"
+	        else
+	            printf 'ERR the host did not start again\n' >&"$$drv_out"
+	        fi ;;
+	    "CMD ALIAS "*)
+	        new_origin=$${line#CMD ALIAS }
+	        if deploy_hpkg "$(WORK)/v1.hpkg" "$$new_origin" "$(WORK)/plan-alias.json" 2>alias.err; then
+	            current_origin="$$new_origin"
+	            printf 'OK %s\n' "$$new_origin" >&"$$drv_out"
+	        else
+	            err_one=$$(tr '\n' ' ' <alias.err | head -c 400)
+	            printf 'ERR %s\n' "$$err_one" >&"$$drv_out"
+	        fi ;;
+	    "CMD INSTALL "*)
+	        version=$${line#CMD INSTALL }
+	        if deploy_hpkg "$(WORK)/$$version.hpkg" "$$current_origin" "$(WORK)/plan-$$version.json" 2>upgrade.err; then
+	            printf 'OK %s\n' "$$version" >&"$$drv_out"
+	        else
+	            err_one=$$(tr '\n' ' ' <upgrade.err | head -c 400)
+	            printf 'ERR %s\n' "$$err_one" >&"$$drv_out"
+	        fi ;;
+	    *)
+	        printf 'ERR unknown command: %s\n' "$$line" >&"$$drv_out" ;;
+	    esac
+	done
+	exec {drv_in}<&- {drv_out}>&-
+	driver_rc=0
+	wait "$$driver_pid" || driver_rc=$$?
+	exit "$$driver_rc"

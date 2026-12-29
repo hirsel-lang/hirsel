@@ -18,23 +18,33 @@ When one table outgrows RAM, switch that collection to `Tiered` residency on `Di
 
 ## Multi-tenant partitioning: Place Classes and `tenants@1`
 
-Instead of provisioning databases by hand, a Hub Place creates and manages child Places programmatically through a `Places` capability bound to a **Place Class** ([Launch specification](/docs/spec/launch/), `core/core/places.hirsel`).
+A [Place class](/docs/spec/launch/#place-classes) is a configuration approved for
+an App installation. Its holders share a namespace, a budget and the Places
+registered under it. A hosted program can hold `Places` without running a
+Place itself. The operator approves the code or publication limit, grants,
+room, resources and optional wildcard site.
 
-An operator approves the class once in the Hub's deploy decision: its recipe or publication limit, its child grants, and the limits the App declares for the configuration (`app.create`, `app.manage`, `app.publish`, `app.rooms`, `app.memory`, `app.asset_bytes` and a wildcard site). The Hub then creates or removes children through ordinary calls:
-
-- `places.ensure(p, key, seed, room, template, intent)` registers a child Place in one catalog commit and returns `Created` or `Exists`. The child's identity is an HMAC of `key` under a per-class secret; children open no public socket of their own. They are private: the Front answers an empty `403` to a plain HTTP request that names a child, including one at `/place/<birth>/`. A class with an `origin` is reached over TLS at `https://<birth>.<suffix>/hirsel` once its manager exposes a service. The manager reaches a child of any other class with `places.call` or a private link.
-- `places.ensure_only(p)` attenuates a `Places` capability so a helper can ensure children without removing them.
-- `places.remove(p, key, expected, intent)` retires a child permanently (`Gone` afterwards; on Bucket-seated children with `retire: Delete`, Store installs a permanent `PlaceTombstone` before sweeping objects).
+- `places.ensure(p, key, seed, room, template, intent)` registers a Place and
+  returns `Created` or `Exists`. A new key gets a random birth. Repeating the
+  same request keeps the birth and costs no extra slot.
+- A Place can stay private and receive a scoped call or link. A holder with
+  `Control` can publish the birth with `places.expose`. Use `places.endpoint`
+  to resolve the current origin, `https://<birth>.<suffix>`. The site bounds
+  HTTP, Wire and wake. The Place checks credentials.
+- `places.ensure_only(p)` lets a helper ensure Places without removing them.
+- `places.remove(p, key, expected, intent)` retires that birth permanently.
+  On a Bucket seat with `retire: Delete`, Store installs a permanent
+  `PlaceTombstone` before sweeping objects.
 
 The [`hirsel.ai/tenants@1`](/docs/spec/tenants/) package layers a complete multi-tenant control plane on top of Place Classes:
 
-- `TEN-1` and `TEN-2` map application tenant keys and epochs to `Reach` records in a Hub directory.
+- `TEN-1` and `TEN-2` map application tenant keys and epochs to `Reach` records in an application directory.
 - `TEN-3` tracks lifecycle states (`Creating`, `Active`, `Suspended`, `Removed`). Suspending a tenant withholds its `Reach` while keeping its Store intact.
 - `TEN-4` and `TEN-5` drive `places.ensure` and `places.remove` through durable steps and reconcile drift between the directory table and the live class.
-- `TEN-7` checks `Active` membership in the Hub before routing or handling calls from a child.
+- `TEN-7` checks `Active` membership in that directory before routing or handling calls from a tenant Place.
 - `TEN-8` rolls a new template across tenant Places in bounded pages (`Upgrade(template, fates)`), recording per-tenant refusals without halting the rest of the rollout.
 
-For a bucket-backed Place, use an operator-approved Open Place Class to admit `places.publish` and `places.upgrade` for user-authored code. See the [Fleet specification](/docs/spec/fleet/#flt-10-a-host-runs-a-bucket-backed-place) and [Launch specification](/docs/spec/launch/).
+For a bucket-backed Place, use an operator-approved Published class to admit `places.publish` and `places.upgrade` for user-authored code. See the [Fleet specification](/docs/spec/fleet/#flt-10-a-host-runs-a-bucket-backed-place) and [Launch specification](/docs/spec/launch/).
 
 ## Cross-Place calls, Rooms, pools, and why not 2PC
 
@@ -46,7 +56,7 @@ One Place calls an entry of another through a `places.Ref[A, R]` and `places.cal
 
 Alongside durable Store tables, `runner.room` provides ephemeral pub/sub presence and messaging channels scoped by a `query_as` admission view (`GrantSet`) and funded out of session memory. Rooms carry live presence, cursors, or signaling without writing transient churn to the Store journal.
 
-Same-owner class children can share a pack host process (`ScopedPool` and pooled class partition bounds via `PoolId`), cutting per-Place overhead to ~777 KiB PSS and ~9.4 FDs in the `3f5e5e9c` measurement (see [Benchmarks](/docs/benchmarks/#memory-per-place-and-wake-latency)). Different customers still run in separate OS processes so memory and timing side channels stay isolated.
+Places under the same approved pool policy can share a pack host process (`ScopedPool` and pooled class partition bounds via `PoolId`), cutting per-Place overhead to ~777 KiB PSS and ~9.4 FDs in the `3f5e5e9c` measurement (see [Benchmarks](/docs/benchmarks/#memory-per-place-and-wake-latency)). Different customers still run in separate OS processes so memory and timing side channels stay isolated.
 
 ### Why Hirsel has no cross-Place 2PC
 
@@ -59,12 +69,12 @@ Instead, multi-Place workflows compose atomic single-Place commits with two patt
 
 ## Exact-version forks
 
-Label a parent commit with `store.mark_version(mut tx, labels, key)`. From a read snapshot, call
-`runner.fork_at(p, parent_key, expected_source, request_id, reader, snap, labels, key)` to resolve that label to a `places.CutId`.
-Provision the child with `places.ensure_from(p, child_key, seed, parent_key, expected_source, Cut(cut), intent)`.
+Label a source commit with `store.mark_version(mut tx, labels, key)`. From a read snapshot, call
+`runner.fork_at(p, source_key, expected_source, request_id, reader, snap, labels, key)` to resolve that label to a `places.CutId`.
+Provision the destination with `places.ensure_from(p, destination_key, seed, source_key, expected_source, Cut(cut), intent)`.
 `Cut(cut)` selects `ForkAt::Cut`. See [Place Store](/docs/place-store/#cross-place-exact-version-forks) for the return values and selectors.
 
-The child receives a separately resealed copy of the selected data with its own Store identity and commit history. Inherited intents stay inert, so a fork cannot send on or fence its origin's call streams.
+The destination receives a separately resealed copy of the selected data with its own Store identity and commit history. Inherited intents stay inert, so a fork cannot send on or fence its origin's call streams.
 
 ## Bare-box Fleet: found, enroll, place and drain
 
@@ -97,9 +107,9 @@ A durable commit acknowledgement says a write is durable in the Place's Store. I
 
 `hirsel fleet drain NODE --end --state DIR` ends a drain. NODE takes Apps again. Moves already permitted finish, and Places that have not moved stay. The controller's own host takes part like any other host: Places can move onto it and off it. See [FLT-4](/docs/spec/fleet/#flt-4-scoped-takeover-barrier-membership-routing-and-drain).
 
-An App's address moves with it. With `STATE/identity/dns.hdata` the controller points one name per App at its host, and changes it only when the new host serves the App with a usable certificate for that name. Make every other name of the App, and a wildcard for created Places, a CNAME of that name once. Without the file nothing is published: `hirsel fleet status` lists each web name with the host it must point at and what its certificate waits for. The controller changes only addresses it wrote. If you have a shared record that listed the hosts of the Fleet, it keeps its last addresses, including those of hosts that are gone, until you delete it. Remove the field `record_name` from an older `dns.hdata`. See [App names](/docs/spec/fleet/#flt-4-scoped-takeover-barrier-membership-routing-and-drain).
+An App's address moves with it. With `STATE/identity/dns.hdata` the controller points one name per App at its host, and changes it only when the new host serves the App with a usable certificate for that name. Make every other name of the App, and a wildcard for each published suffix, a CNAME of that name once. Without the file nothing is published: `hirsel fleet status` lists each web name with the host it must point at and what its certificate waits for. The controller changes only addresses it wrote. If you have a shared record that listed the hosts of the Fleet, it keeps its last addresses, including those of hosts that are gone, until you delete it. Remove the field `record_name` from an older `dns.hdata`. See [App names](/docs/spec/fleet/#flt-4-scoped-takeover-barrier-membership-routing-and-drain).
 
-A move resets the Place's `PlaceSessionStream` sessions, so clients reconnect. When a host is silent for [`host.fleet.host_lost_ms`](launch-settings.md#host-fleet-host-lost-ms), 6 seconds by default, the controller moves its Apps and their created Places to other hosts without being asked. A drain needs nothing from the drained node, so draining a dead host gives the same result. A host that comes back later finds its old claims refused. Fleet makes no recovery-time promise. How long a lost host's Places take to serve elsewhere depends on detection windows, destination capacity and the bucket.
+A move resets the Place's `PlaceSessionStream` sessions, so clients reconnect. When a host is silent for [`host.fleet.host_lost_ms`](launch-settings.md#host-fleet-host-lost-ms), 6 seconds by default, the controller moves its Apps and their Places to other hosts without being asked. A drain needs nothing from the drained node, so draining a dead host gives the same result. A host that comes back later finds its old claims refused. Fleet makes no recovery-time promise. How long a lost host's Places take to serve elsewhere depends on detection windows, destination capacity and the bucket.
 
 Moves use no clock leases (`FLT-2`). On an `objects@1` Bucket Store, every writer claim carries a `ClaimAuth` precondition (`expect: (epoch, holder)`, `class: Permit | Continue | Adopt`) and writes a 49-byte `ORIGIN` frame atomically via S3 conditional PUT (`If-Match: <ETag>`). Fleet writes a durable move permit before telling the destination host to claim, and settles uncertain moves with one read-only `head` GET (`store.settle_permit`). Rule F1 admits at most one predecessor per open permit set, and the [Fleet kernel model](../core/programs/fleet_kernel/move_world.hirsel) checks the production reducer against the executable FLT-2 specification on every bounded transition. [`FleetMoveVeil.lean`](../proofs/fleet/FleetMoveVeil.lean) proves the abstract fencing protocol for unbounded nodes and epochs. A stalled writer or clock skew cannot let a former holder claim or advance the head. If the controller is unreachable, placed Places keep their tenure; new placements, moves and drains wait for it.
 
