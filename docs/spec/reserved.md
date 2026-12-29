@@ -47,9 +47,9 @@ reaches native foreign code. Callbacks into Hirsel stay reserved. FAIL-17 makes 
 targets, a module marked `containment = "wasm"` may ship one pinned core WebAssembly
 module. Embedded Wasmtime (48 LTS) runs it with no OS access. The runtime charges linear
 memory to the byte limit and fuel to the step bound, maps traps to failures, and supports
-recording and replay for contained-only reach. The test configuration supplies the
-contained grant without a separate command-line grant. See the
-[contained foreign code status](foreign.md#contained-foreign-code) for remaining W1 work.
+recording and replay for Wasm-only reach. The test configuration supplies the
+Wasm grant without a separate command-line grant. See the
+[Wasm foreign code status](foreign.md#wasm-foreign-code) for remaining W1 work.
 
 **R6.** `String`/`List` and `Text`/`FixedSpan` are distinct types; compact fields declare
 inline or linked storage and links stay in one blob; wire formats are separate;

@@ -721,10 +721,10 @@ current credit and verifies that the slot is still occupied by the same principa
 A handle check or activation also requires authorization for that principal. Stale
 or unauthorized checkouts confer no authority.
 
-## COMP-7: Contained foreign modules
+## COMP-7: Wasm foreign modules
 
-[FFI-10 through FFI-16](foreign.md#ffi-10-contained-modules-and-their-build) define the
-contained foreign module boundary. The worker accounts for a class's declared capacity
+[FFI-10 through FFI-16](foreign.md#ffi-10-wasm-modules-and-their-build) define the
+Wasm foreign module boundary. The worker accounts for a class's declared capacity
 vector under COMP-2.
 
 ## COMP-8: Spill budget

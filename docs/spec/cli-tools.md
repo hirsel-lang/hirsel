@@ -1089,7 +1089,7 @@ and `--grant Foreign=…` options to each selected member. A `Foreign[I]` parame
 needs a test binding for its exact interface. A manifest's `Foreign("DEFINITION")`
 grant supplies that binding. An external native interface also requires explicit host
 approval. Pass `--grant Foreign=DEFINITION` to supply approval and, when needed,
-the test binding. A contained interface can use its manifest binding on its own
+the test binding. A Wasm interface can use its manifest binding on its own
 under [FFI-14](foreign.md#ffi-14-determinism-traps-and-replay).
 
 ### Run-directive suites

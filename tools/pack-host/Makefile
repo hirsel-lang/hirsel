@@ -29,7 +29,7 @@ KIT_HIRSEL ?= $(HIRSEL)
 helpers: assembly
 assembly-sources:
 	mkdir -p $(ASSEMBLY)
-	cp -R $(PACK)/assembly/. compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-packed-place,hirsel-body-edits,hirsel-macho-input,hirsel-contained-code,hirsel-contained-guest,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(ASSEMBLY)/
+	cp -R $(PACK)/assembly/. compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-packed-place,hirsel-body-edits,hirsel-macho-input,hirsel-wasm-code,hirsel-wasm-guest,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(ASSEMBLY)/
 	cp $(PACK)/host/{admission_wire,admission,commands,session,publication,durable}.hirsel $(ASSEMBLY)/program/
 	cp $(PACK)/host/tests/admission.hirsel $(ASSEMBLY)/program/admission_laws.hirsel
 assembly: assembly-sources

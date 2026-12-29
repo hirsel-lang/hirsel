@@ -1,4 +1,4 @@
-// The contained laws' C half (docs/spec/foreign.md, "Contained laws"). The
+// The Wasm laws' C half (docs/spec/foreign.md, "Wasm laws"). The
 // functions whose operators a law counts are in box_traps.s.
 #include "native.h"
 

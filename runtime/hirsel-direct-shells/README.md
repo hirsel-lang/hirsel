@@ -2244,13 +2244,13 @@ The name operand is a file offset. The data operand points to two words, a lengt
 - `rt.guarded_copy` makes the copy. `DirectContext.mapped_read` names the copy that is under way on the thread, with its
   mapping and the address where it continues after a fault. Nothing in the copy can yield.
 - `receive_fault` continues the copy only for a fault that the kernel raised inside that mapping. Every other fault goes
-  to the contained guest or to the handler that was installed before.
+  to the Wasm guest or to the handler that was installed before.
 - A read of a page that is not in memory stops the thread until the disk answers.
 - Bytes past the end of the file in its last page read as zero, as the kernel defines it.
 - Served and simulated files, recorded runs and embedded runtimes answer `Other(0x40000005)`. Their caller reads with
   op 37 instead.
 
-## Contained modules
+## Wasm modules
 
 A WebAssembly module of FFI-12 to FFI-15 is compiled into the image ahead of
 time. The runtime instantiates it, meters it and stops it. The compiler emits
@@ -2346,7 +2346,7 @@ element count. Only the low half of a 32-bit word is significant.
 
 The module descriptor's artifact address points to 17 words. Its length is
 at least 136. Another version or a shorter length fails with
-`Fail("invalid contained descriptor")`.
+`Fail("invalid Wasm descriptor")`.
 
 | Byte | Field |
 | --- | --- |
@@ -2401,7 +2401,7 @@ rows and packed stop word.
 ### Module descriptors
 
 The module descriptor has eighteen words. Every entry refuses one with another
-version, size or convention with `invalid contained descriptor`, before it
+version, size or convention with `invalid Wasm descriptor`, before it
 reads any other field.
 
 | Offset | Field |
@@ -2429,9 +2429,9 @@ An owned call takes its instance key as an argument. Without one it reads the
 key's address from the generated frame, after the arguments, the state word
 and one word for each import.
 
-The archive exports `hirsel_core_contained_call_v4`,
-`hirsel_core_contained_instantiate_v4`, `hirsel_core_contained_own_v4`,
-`hirsel_core_contained_drop_v4` and `hirsel_core_instance_drop`. Import
+The archive exports `hirsel_core_wasm_call_v4`,
+`hirsel_core_wasm_instantiate_v4`, `hirsel_core_wasm_own_v4`,
+`hirsel_core_wasm_drop_v4` and `hirsel_core_instance_drop`. Import
 wrappers reach guest memory through `hirsel_core_guest_size`,
 `hirsel_core_guest_read`, `hirsel_core_guest_read_into`,
 `hirsel_core_guest_write` and the `hirsel_core_load_u32`, `load_u64`,
@@ -2454,5 +2454,5 @@ and refunded when the instance ends. A refused charge makes growth return
 prints `run stop: HostMemory` and exits with status 102 if the host can't supply
 pages that the limit has granted.
 
-The [probe](tests/contained.c) runs hand-written guest functions through this
+The [probe](tests/wasm.c) runs hand-written guest functions through this
 interface on x86-64 and AArch64.

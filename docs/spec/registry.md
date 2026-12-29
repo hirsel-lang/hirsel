@@ -529,7 +529,7 @@ Return bindings in C order. `InterfaceV1` is the unfiltered interface projection
 path, extends_core, a nullable module doc and items with definition, name, kind,
 signature and optional doc).
 `Card` has the same fields and meanings as the §11 audit projection: `carried` maps export
-to `{takes,returns}`, `reached` maps export to `{kinds,operations,provided,contained,unresolved}`, and
+to `{takes,returns}`, `reached` maps export to `{kinds,operations,provided,unresolved,wasm}`, and
 `verdict` is pure, conditional, unknown or the reached-kind list. `operations` is the set of
 every reached authority-carrying operation across all grant kinds, recorded under its public
 name (for example `host.open`, `host.remove_tree`, `host.resolve`, `cred.fetch`) and encoded as

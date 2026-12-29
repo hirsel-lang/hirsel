@@ -43,10 +43,10 @@ extern void hirsel_core_limit_exit(Word);
 extern void hirsel_core_free(Word, Word);
 extern void hirsel_core_resource_free(Word, Word);
 extern void hirsel_core_foreign_cleanup(Word, Word *, Word *, Word);
-extern uint8_t hirsel_core_contained_call_v4(Word, const void *, Word, const Word *, Word *, Word *, Word);
-extern uint8_t hirsel_core_contained_instantiate_v4(Word, const void *, Word *, Word);
-extern uint8_t hirsel_core_contained_drop_v4(Word, const void *, const Word *, Word);
-extern Word hirsel_core_contained_own_v4(Word, const void *, const Word *, Word);
+extern uint8_t hirsel_core_wasm_call_v4(Word, const void *, Word, const Word *, Word *, Word *, Word);
+extern uint8_t hirsel_core_wasm_instantiate_v4(Word, const void *, Word *, Word);
+extern uint8_t hirsel_core_wasm_drop_v4(Word, const void *, const Word *, Word);
+extern Word hirsel_core_wasm_own_v4(Word, const void *, const Word *, Word);
 extern uint8_t hirsel_core_guest_size(Word, Word, Word *, Word);
 extern uint8_t hirsel_core_guest_read(Word, Word, uint32_t, uint32_t, Buffer *, Word);
 extern uint8_t hirsel_core_guest_read_into(Word, Word, uint32_t, Buffer *, Word);
@@ -322,7 +322,7 @@ const Call release_call = CALL(owned, "release", handles, handle_types, 1, 0, 0,
 static uint8_t run(Word ctx, const Call *call, const Word *instance, Word *out, Word op, Word a, Word b) {
     Word args[][2] = {{op, 0}, {a, 0}, {b, 0}};
     *out = 0x5a5a;
-    return hirsel_core_contained_call_v4(ctx, call, context, instance, args[0], out, 9);
+    return hirsel_core_wasm_call_v4(ctx, call, context, instance, args[0], out, 9);
 }
 static uint8_t again(Word ctx, Word state, Word token, Word *words, Word *out, Word site) {
     (void)state, (void)token, (void)words, (void)site;
@@ -378,29 +378,29 @@ static void stop_cases(Word ctx) {
     assert(!run(ctx, &act_once, 0, &out, DESCEND, 255, 0) && out == 256);
     assert(!run(ctx, &act_once, 0, &out, LOAD, 65535, 0) && !out);
     assert(!run(ctx, &act_once, 0, &out, IMPORT, 2, 0) && out == 1);
-    assert(run(ctx, &act_once, 0, &out, IMPORT, 1, 10 | 1UL << 32) == 1 && said(ctx, "invalid contained import request", 9));
-    assert(run(ctx, &act_once, 0, &out, IMPORT, 3, 0) == 1 && said(ctx, "contained trap: reentrant guest call", 9));
-    assert(run(ctx, &act_once, 0, &out, IMPORT, 4, 0) == 1 && said(ctx, "contained trap: host import failed", 9));
-    assert(run(ctx, &act_once, 0, &out, IMPORT, 5, 0) == 1 && said(ctx, "contained trap: host import", 9));
+    assert(run(ctx, &act_once, 0, &out, IMPORT, 1, 10 | 1UL << 32) == 1 && said(ctx, "invalid Wasm import request", 9));
+    assert(run(ctx, &act_once, 0, &out, IMPORT, 3, 0) == 1 && said(ctx, "Wasm trap: reentrant guest call", 9));
+    assert(run(ctx, &act_once, 0, &out, IMPORT, 4, 0) == 1 && said(ctx, "Wasm trap: host import failed", 9));
+    assert(run(ctx, &act_once, 0, &out, IMPORT, 5, 0) == 1 && said(ctx, "Wasm trap: host import", 9));
     uint32_t word;
-    assert(hirsel_core_load_u32(ctx, token_seen, 0, &word, 4) == 1 && said(ctx, "invalid contained guest memory", 4));
+    assert(hirsel_core_load_u32(ctx, token_seen, 0, &word, 4) == 1 && said(ctx, "invalid Wasm guest memory", 4));
     int sig = sigsetjmp(outside, 1);
     if (!sig) *(volatile int *)hole = 1;
     assert(sig == SIGSEGV && faults == 1);
 }
 
 static void refusal_cases(Word ctx) {
-    const char *invalid = "invalid contained descriptor";
+    const char *invalid = "invalid Wasm descriptor";
     Word before = fetch(ctx), key[2] = {23, 42}, out = 0x5a5a;
     Module bad = owned;
     bad.artifact = 0;
-    assert(hirsel_core_contained_instantiate_v4(ctx, &bad, key, 9) == 1 && said(ctx, invalid, 9));
-    assert(hirsel_core_contained_instantiate_v4(ctx, NULL, key, 9) == 1 && said(ctx, invalid, 9));
-    assert(hirsel_core_contained_instantiate_v4(ctx, &owned, NULL, 9) == 1 && said(ctx, invalid, 9));
-    assert(hirsel_core_contained_drop_v4(ctx, &owned, NULL, 9) == 1 && said(ctx, invalid, 9));
-    assert(!hirsel_core_contained_own_v4(ctx, &owned, NULL, 9) && said(ctx, invalid, 9));
+    assert(hirsel_core_wasm_instantiate_v4(ctx, &bad, key, 9) == 1 && said(ctx, invalid, 9));
+    assert(hirsel_core_wasm_instantiate_v4(ctx, NULL, key, 9) == 1 && said(ctx, invalid, 9));
+    assert(hirsel_core_wasm_instantiate_v4(ctx, &owned, NULL, 9) == 1 && said(ctx, invalid, 9));
+    assert(hirsel_core_wasm_drop_v4(ctx, &owned, NULL, 9) == 1 && said(ctx, invalid, 9));
+    assert(!hirsel_core_wasm_own_v4(ctx, &owned, NULL, 9) && said(ctx, invalid, 9));
     assert(run(ctx, NULL, NULL, &out, COUNT, 0, 0) == 1 && said(ctx, invalid, 9));
-    assert(hirsel_core_contained_call_v4(ctx, &act_once, 0, NULL, NULL, &out, 9) == 1 && said(ctx, invalid, 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &act_once, 0, NULL, NULL, &out, 9) == 1 && said(ctx, invalid, 9));
     assert(key[0] == 23 && key[1] == 42 && out == 0x5a5a && fetch(ctx) == before);
 
     Call loans = measure;
@@ -410,24 +410,24 @@ static void refusal_cases(Word ctx) {
         bad = owned;
         bad.allocator_place = 1;
         if (i) bad.allocator_slot = bad.import_count;
-        assert(hirsel_core_contained_instantiate_v4(ctx, &bad, key, 9) == 1 && said(ctx, invalid, 9));
+        assert(hirsel_core_wasm_instantiate_v4(ctx, &bad, key, 9) == 1 && said(ctx, invalid, 9));
         bad.convention = PER_CALL;
-        assert(hirsel_core_contained_call_v4(ctx, &loans, 0, NULL, args, &out, 9) == 1 && said(ctx, invalid, 9));
+        assert(hirsel_core_wasm_call_v4(ctx, &loans, 0, NULL, args, &out, 9) == 1 && said(ctx, invalid, 9));
         assert(key[0] == 23 && key[1] == 42 && out == 0x5a5a && fetch(ctx) == before);
     }
     bad = per_call;
     bad.area = (Word)"gone";
-    assert(hirsel_core_contained_call_v4(ctx, &loans, 0, NULL, args, &out, 9) == 1 && said(ctx, invalid, 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &loans, 0, NULL, args, &out, 9) == 1 && said(ctx, invalid, 9));
     // Nothing ran in the guest, so an owned instance stays usable.
     Word live[2];
     bad = owned;
     bad.area = (Word)"gone";
     Call count = act_owned;
     count.module = (Word)&bad;
-    assert(!hirsel_core_contained_instantiate_v4(ctx, &bad, live, 9));
-    assert(hirsel_core_contained_call_v4(ctx, &loans, 0, live, args, &out, 9) == 1 && said(ctx, invalid, 9) && out == 0x5a5a);
+    assert(!hirsel_core_wasm_instantiate_v4(ctx, &bad, live, 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &loans, 0, live, args, &out, 9) == 1 && said(ctx, invalid, 9) && out == 0x5a5a);
     assert(!run(ctx, &count, live, &out, COUNT, 0, 0));
-    assert(!hirsel_core_contained_drop_v4(ctx, &bad, live, 9) && fetch(ctx) == before);
+    assert(!hirsel_core_wasm_drop_v4(ctx, &bad, live, 9) && fetch(ctx) == before);
     out = 0x5a5a;
     bad = per_call;
     Word row[8] = {0};
@@ -435,9 +435,9 @@ static void refusal_cases(Word ctx) {
     bad.import_count = 1;
     Call callback = act_once;
     callback.module = (Word)&bad;
-    assert(run(ctx, &callback, NULL, &out, IMPORT, 0, 0) == 1 && said(ctx, "invalid contained import row", 9));
+    assert(run(ctx, &callback, NULL, &out, IMPORT, 0, 0) == 1 && said(ctx, "invalid Wasm import row", 9));
     for (Word i = 2; i <= 6; ++i) {
-        assert(run(ctx, &act_once, NULL, &out, IMPORT, 2, i) == 1 && said(ctx, "invalid contained guest memory", 9));
+        assert(run(ctx, &act_once, NULL, &out, IMPORT, 2, i) == 1 && said(ctx, "invalid Wasm guest memory", 9));
         assert(out == 0x5a5a && fetch(ctx) == before);
     }
 }
@@ -445,7 +445,7 @@ static void refusal_cases(Word ctx) {
 // Every entry refuses a descriptor of another layout or convention, and the
 // instance made under the valid one stays usable.
 static void descriptor_cases(Word ctx) {
-    const char *invalid = "invalid contained descriptor";
+    const char *invalid = "invalid Wasm descriptor";
     const struct { Word version, size, convention; } bad[] = {
         {0, 144, OWNED}, {4, 144, OWNED}, {6, 144, OWNED}, {(Word)&image, 144, OWNED}, {5, 0, OWNED}, {5, 136, OWNED},
         {5, 152, OWNED}, {5, 144, 0}, {5, 144, 7}, {5, 144, OWNED | 256}, {5, 144, OWNED | 1UL << 32}, {5, 144, TRAP_WORD}};
@@ -453,17 +453,17 @@ static void descriptor_cases(Word ctx) {
     Module module = owned;
     Call call = act_owned;
     call.module = (Word)&module;
-    assert(!hirsel_core_contained_instantiate_v4(ctx, &module, live, 9));
+    assert(!hirsel_core_wasm_instantiate_v4(ctx, &module, live, 9));
     Word held = fetch(ctx);
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         module.version = bad[i].version;
         module.struct_size = bad[i].size;
         module.convention = bad[i].convention;
-        assert(hirsel_core_contained_instantiate_v4(ctx, &module, key, 9) == 1 && said(ctx, invalid, 9));
+        assert(hirsel_core_wasm_instantiate_v4(ctx, &module, key, 9) == 1 && said(ctx, invalid, 9));
         assert(run(ctx, &call, live, &out, COUNT, 0, 0) == 1 && said(ctx, invalid, 9) && out == 0x5a5a);
         assert(run(ctx, &call, NULL, &out, COUNT, 0, 0) == 1 && said(ctx, invalid, 9) && out == 0x5a5a);
-        assert(!hirsel_core_contained_own_v4(ctx, &module, live, 9) && said(ctx, invalid, 9));
-        assert(hirsel_core_contained_drop_v4(ctx, &module, live, 9) == 1 && said(ctx, invalid, 9));
+        assert(!hirsel_core_wasm_own_v4(ctx, &module, live, 9) && said(ctx, invalid, 9));
+        assert(hirsel_core_wasm_drop_v4(ctx, &module, live, 9) == 1 && said(ctx, invalid, 9));
         assert(key[0] == 23 && key[1] == 42 && fetch(ctx) == held);
     }
     module = owned;
@@ -473,7 +473,7 @@ static void descriptor_cases(Word ctx) {
         call.zero[i] = 0;
     }
     assert(!run(ctx, &call, live, &out, COUNT, 0, 0) && out == 61);
-    assert(!hirsel_core_contained_drop_v4(ctx, &module, live, 9) && fetch(ctx) == before);
+    assert(!hirsel_core_wasm_drop_v4(ctx, &module, live, 9) && fetch(ctx) == before);
 }
 
 static void scalar_cases(Word ctx) {
@@ -486,11 +486,11 @@ static void scalar_cases(Word ctx) {
         for (unsigned n = 0; n <= UINT8_MAX; ++n) {
             *tag = n;
             Word out = 0x5a5a;
-            uint8_t status = hirsel_core_contained_call_v4(ctx, field ? &lengths : &value, 0, NULL, args, &out, 9);
+            uint8_t status = hirsel_core_wasm_call_v4(ctx, field ? &lengths : &value, 0, NULL, args, &out, 9);
             if (n >= 1 && n <= 9) {
                 assert(!status && out == 0);
             } else {
-                assert(status == 1 && said(ctx, "invalid contained descriptor", 9) && out == 0x5a5a);
+                assert(status == 1 && said(ctx, "invalid Wasm descriptor", 9) && out == 0x5a5a);
             }
             assert(fetch(ctx) == before);
         }
@@ -503,10 +503,10 @@ static void fault_cleanup(Word ctx) {
     FILE *empty = tmpfile();
     assert(empty);
     for (unsigned i = 0; i < 2; ++i) {
-        assert(!hirsel_core_contained_instantiate_v4(ctx, &owned, key, 9));
+        assert(!hirsel_core_wasm_instantiate_v4(ctx, &owned, key, 9));
         assert(run(ctx, &act_owned, key, &out, i ? BUS : LOAD, i ? fileno(empty) : 65536, 0) == 2);
         assert(out == 1 && !((Word *)ctx)[25] && fetch(ctx) == before);
-        assert(!hirsel_core_contained_drop_v4(ctx, &owned, key, 9) && fetch(ctx) == before);
+        assert(!hirsel_core_wasm_drop_v4(ctx, &owned, key, 9) && fetch(ctx) == before);
         assert(run(ctx, &act_owned, key, &out, COUNT, 0, 0) == 1 && said(ctx, "foreign instance discarded", 9));
         assert(!run(ctx, &act_once, NULL, &out, COUNT, 0, 0) && out == 61 && fetch(ctx) == before);
     }
@@ -535,7 +535,7 @@ static void fuel_cases(Word ctx) {
 
 static void memory_cases(Word ctx) {
     Word out, key[2], start = fetch(ctx);
-    assert(!hirsel_core_contained_instantiate_v4(ctx, &owned, key, 9) && fetch(ctx) == start - 65536 - 32);
+    assert(!hirsel_core_wasm_instantiate_v4(ctx, &owned, key, 9) && fetch(ctx) == start - 65536 - 32);
     // The start function adds the active segment's byte to the global and
     // `_initialize` multiplies by ten.
     assert(!run(ctx, &act_owned, key, &out, COUNT, 0, 0) && out == 61);
@@ -550,7 +550,7 @@ static void memory_cases(Word ctx) {
     assert(fetch(ctx) == held - 65536);
     assert(!run(ctx, &act_owned, key, &out, BULK, 0, 0) && out == ('y' | 'z' << 8));
     assert(!run(ctx, &act_owned, key, &out, TABLES, 0, 0) && out == 0xffffffff && fetch(ctx) == held - 65536 - 24);
-    assert(!hirsel_core_contained_drop_v4(ctx, &owned, key, 9) && fetch(ctx) == start);
+    assert(!hirsel_core_wasm_drop_v4(ctx, &owned, key, 9) && fetch(ctx) == start);
     assert(run(ctx, &act_owned, key, &out, COUNT, 0, 0) == 1 && said(ctx, "foreign instance discarded", 9));
     // A recycled reservation starts out zero.
     assert(!run(ctx, &act_once, 0, &out, GROW, 1, 1) && out == 1 && fetch(ctx) == start);
@@ -561,8 +561,8 @@ static void memory_cases(Word ctx) {
     assert(cause[0] == 65568 && cause[1] == 1000 && cause[2] == 0x8000000000000006UL && cause[3] == 9);
     hirsel_core_causes_drop((Word)cause);
     hirsel_core_limit_exit(ctx);
-    assert(hirsel_core_contained_instantiate_v4(ctx, &stray, key, 9) == 2 && key[0] == 1 && fetch(ctx) == start);
-    assert(hirsel_core_contained_instantiate_v4(ctx, &task, key, 9) == 1 && said(ctx, "contained instance mode mismatch", 9));
+    assert(hirsel_core_wasm_instantiate_v4(ctx, &stray, key, 9) == 2 && key[0] == 1 && fetch(ctx) == start);
+    assert(hirsel_core_wasm_instantiate_v4(ctx, &task, key, 9) == 1 && said(ctx, "Wasm instance mode mismatch", 9));
 
     fflush(0);
     pid_t child = fork();
@@ -576,7 +576,7 @@ static void memory_cases(Word ctx) {
     }
     int status;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
-    if (WEXITSTATUS(status) == 77) puts("contained: RLIMIT_DATA is not enforced here, HostMemory not run");
+    if (WEXITSTATUS(status) == 77) puts("wasm: RLIMIT_DATA is not enforced here, HostMemory not run");
     else assert(WEXITSTATUS(status) == 102);
 }
 
@@ -586,92 +586,92 @@ static void loan_cases(Word ctx) {
     uint32_t floats[2] = {0x7f800001, 0};
     Word args[][2] = {{0x85, 0}, {0x85, 0}, {0x8001, 0}, {0x8000000000000001UL, 0}, {0xffc00001, 0}, {0xfff0000000000001UL, 0},
         {(Word)"abc", 3}, {(Word)floats, 2}};
-    assert(!hirsel_core_contained_instantiate_v4(ctx, &owned, key, 9));
-    assert(!hirsel_core_contained_call_v4(ctx, &mix, 0, key, args[0], &out, 9) && out == 0x7ff8000000000000UL);
+    assert(!hirsel_core_wasm_instantiate_v4(ctx, &owned, key, 9));
+    assert(!hirsel_core_wasm_call_v4(ctx, &mix, 0, key, args[0], &out, 9) && out == 0x7ff8000000000000UL);
     assert(floats[0] == 0x7fc00000 && floats[1] == 0x3f800000);
     args[6][1] = 70000;
-    assert(hirsel_core_contained_call_v4(ctx, &mix, 0, key, args[0], &out, 9) == 1 && said(ctx, "contained loan area out of bounds", 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &mix, 0, key, args[0], &out, 9) == 1 && said(ctx, "Wasm loan area out of bounds", 9));
     args[6][1] = 0xfffffff8;
-    assert(hirsel_core_contained_call_v4(ctx, &mix, 0, key, args[0], &out, 9) == 1 && said(ctx, "contained loans exceed linear memory", 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &mix, 0, key, args[0], &out, 9) == 1 && said(ctx, "Wasm loans exceed linear memory", 9));
     args[6][1] = 3;
-    assert(!hirsel_core_contained_call_v4(ctx, &mix, 0, key, args[0], &out, 9));
+    assert(!hirsel_core_wasm_call_v4(ctx, &mix, 0, key, args[0], &out, 9));
     // An owned call without a key reads it from the generated frame. The
     // instance stays usable after a loan-area refusal, as args are not state.
     Word framed_args[8 * 2 + 1 + 5 + 1] = {0};
     memcpy(framed_args, args, sizeof(args));
     framed_args[8 * 2 + 1 + 5] = (Word)key;
     framed_args[6 * 2 + 1] = 70000;
-    assert(hirsel_core_contained_call_v4(ctx, &mix, 0, NULL, framed_args, &out, 9) == 1 && said(ctx, "contained loan area out of bounds", 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &mix, 0, NULL, framed_args, &out, 9) == 1 && said(ctx, "Wasm loan area out of bounds", 9));
     assert(!run(ctx, &act_owned, key, &out, COUNT, 0, 0) && out == 61);
     framed_args[6 * 2 + 1] = 3;
     floats[0] = 0x7f800001;
     floats[1] = 0;
-    assert(!hirsel_core_contained_call_v4(ctx, &mix, 0, NULL, framed_args, &out, 9) && out == 0x7ff8000000000000UL);
+    assert(!hirsel_core_wasm_call_v4(ctx, &mix, 0, NULL, framed_args, &out, 9) && out == 0x7ff8000000000000UL);
     assert(floats[0] == 0x7fc00000 && floats[1] == 0x3f800000);
     // With a callback state the same refusal discards the instance.
     args[6][1] = 70000;
-    assert(hirsel_core_contained_call_v4(ctx, &mix, 1, key, args[0], &out, 9) == 1 && said(ctx, "contained loan area out of bounds", 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &mix, 1, key, args[0], &out, 9) == 1 && said(ctx, "Wasm loan area out of bounds", 9));
     assert(run(ctx, &act_owned, key, blocked, COUNT, 0, 0) == 1 && said(ctx, "foreign instance discarded", 9));
     // 20,000 bytes are two granules in, and two more back when exclusive.
     Word sizes[][2] = {{(Word)big, 20000}, {(Word)big, 5000}};
     Word bound2[6];
     assert(hirsel_core_step_enter(ctx, (Word)bound2, 100));
-    assert(!hirsel_core_contained_call_v4(ctx, &measure, 0, 0, sizes[0], &out, 9) && out == 25000 && hirsel_core_step_remaining(ctx) == 94);
+    assert(!hirsel_core_wasm_call_v4(ctx, &measure, 0, 0, sizes[0], &out, 9) && out == 25000 && hirsel_core_step_remaining(ctx) == 94);
     hirsel_core_step_leave(ctx);
 }
 
 static void handle_cases(Word ctx) {
     Word out, key[2], twin[2], first, second, path[] = {0, 0};
     Word args[2][2] = {{100, 0}};
-    assert(!hirsel_core_contained_instantiate_v4(ctx, &owned, key, 9) && !hirsel_core_contained_instantiate_v4(ctx, &owned, twin, 9));
+    assert(!hirsel_core_wasm_instantiate_v4(ctx, &owned, key, 9) && !hirsel_core_wasm_instantiate_v4(ctx, &owned, twin, 9));
     assert(key[0] != twin[0]);
-    assert(!hirsel_core_contained_call_v4(ctx, &make_call, 0, key, args[0], &first, 9) && first);
+    assert(!hirsel_core_wasm_call_v4(ctx, &make_call, 0, key, args[0], &first, 9) && first);
     out = 0x5a5a;
-    assert(hirsel_core_contained_call_v4(ctx, &make_call, 0, key, args[0], &out, 9) == 1 && out == 0x5a5a && said(ctx, "foreign pointer already held", 9));
-    assert(!hirsel_core_contained_call_v4(ctx, &make_call, 0, twin, args[0], &out, 9) && out != first);
+    assert(hirsel_core_wasm_call_v4(ctx, &make_call, 0, key, args[0], &out, 9) == 1 && out == 0x5a5a && said(ctx, "foreign pointer already held", 9));
+    assert(!hirsel_core_wasm_call_v4(ctx, &make_call, 0, twin, args[0], &out, 9) && out != first);
     Word cousin = out;
     args[0][0] = 0;
-    assert(!hirsel_core_contained_call_v4(ctx, &make_call, 0, key, args[0], &out, 9) && !out);
+    assert(!hirsel_core_wasm_call_v4(ctx, &make_call, 0, key, args[0], &out, 9) && !out);
     args[0][0] = 50;
-    assert(!hirsel_core_contained_call_v4(ctx, &make_call, 0, key, args[0], &second, 9) && second != first);
+    assert(!hirsel_core_wasm_call_v4(ctx, &make_call, 0, key, args[0], &second, 9) && second != first);
     struct { const Call *call; Word a, b; const char *text; } refusals[] = {
         {&use_two, first, first, "foreign handle in use"}, {&use_two, first, 999, "foreign handle released"},
         {&use_other, first, second, "foreign handle of another kind"}, {&use_two, first, cousin, "foreign handle of another instance"}};
     for (unsigned i = 0; i < 4; i++) {
         Word pair[][2] = {{refusals[i].a, 0}, {refusals[i].b, 0}};
-        assert(hirsel_core_contained_call_v4(ctx, refusals[i].call, 0, key, pair[0], &out, 9) == 1 && said(ctx, refusals[i].text, 9));
+        assert(hirsel_core_wasm_call_v4(ctx, refusals[i].call, 0, key, pair[0], &out, 9) == 1 && said(ctx, refusals[i].text, 9));
     }
     Word pair[][2] = {{first, 0}, {second, 0}};
-    assert(!hirsel_core_contained_call_v4(ctx, &use_two, 0, key, pair[0], &out, 9) && out == 150);
+    assert(!hirsel_core_wasm_call_v4(ctx, &use_two, 0, key, pair[0], &out, 9) && out == 150);
     Word third;
     args[0][0] = 25;
-    assert(!hirsel_core_contained_call_v4(ctx, &make_call, 0, key, args[0], &third, 9));
+    assert(!hirsel_core_wasm_call_v4(ctx, &make_call, 0, key, args[0], &third, 9));
     const Word params[][2] = {{(Word)kind, 0}, {0, 0}, {(Word)kind, 0}, {(Word)kind, 0}};
     const uint8_t types[] = {12, 0, 3, 0, 12, 0, 12, 0};
     const Call release_many = CALL(owned, "release", params, types, 4, 0, 0, 1);
     Word many[][2] = {{first, 0}, {0, 0}, {second, 0}, {third, 0}};
-    assert(!hirsel_core_contained_call_v4(ctx, &release_many, 0, key, many[0], &out, 9));
-    assert(hirsel_core_contained_call_v4(ctx, &use_two, 0, key, pair[0], &out, 9) == 1 && said(ctx, "foreign handle released", 9));
-    assert(!hirsel_core_contained_call_v4(ctx, &use_two, 0, key, many[2], &out, 9) && out == 75);
-    assert(!hirsel_core_contained_call_v4(ctx, &release_call, 0, key, many[3], &out, 9));
+    assert(!hirsel_core_wasm_call_v4(ctx, &release_many, 0, key, many[0], &out, 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &use_two, 0, key, pair[0], &out, 9) == 1 && said(ctx, "foreign handle released", 9));
+    assert(!hirsel_core_wasm_call_v4(ctx, &use_two, 0, key, many[2], &out, 9) && out == 75);
+    assert(!hirsel_core_wasm_call_v4(ctx, &release_call, 0, key, many[3], &out, 9));
     hirsel_core_foreign_cleanup(ctx, &second, path, 2);
     assert(!run(ctx, &act_owned, key, &out, COUNT, 0, 0) && out == 60 + 100 + 25 + 50 + 1);
     // The released pointer can be held again. A trap then orphans it.
     args[0][0] = 666;
-    assert(!hirsel_core_contained_call_v4(ctx, &make_call, 0, key, args[0], &first, 9));
+    assert(!hirsel_core_wasm_call_v4(ctx, &make_call, 0, key, args[0], &first, 9));
     args[0][0] = 100;
-    assert(!hirsel_core_contained_call_v4(ctx, &make_call, 0, key, args[0], &second, 9));
+    assert(!hirsel_core_wasm_call_v4(ctx, &make_call, 0, key, args[0], &second, 9));
     pair[0][0] = first, pair[1][0] = second;
-    assert(hirsel_core_contained_call_v4(ctx, &use_two, 0, key, pair[0], &out, 9) == 2 && !out);
-    assert(hirsel_core_contained_call_v4(ctx, &use_two, 0, twin, pair[0], &out, 9) == 1 && said(ctx, "foreign instance discarded", 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &use_two, 0, key, pair[0], &out, 9) == 2 && !out);
+    assert(hirsel_core_wasm_call_v4(ctx, &use_two, 0, twin, pair[0], &out, 9) == 1 && said(ctx, "foreign instance discarded", 9));
     hirsel_core_foreign_cleanup(ctx, &first, path, 2);
-    assert(hirsel_core_contained_call_v4(ctx, &use_two, 0, twin, pair[0], &out, 9) == 1 && said(ctx, "foreign handle released", 9));
-    assert(hirsel_core_contained_call_v4(ctx, &make_once, 0, 0, args[0], &out, 9) == 1 && said(ctx, "contained handle requires an owned instance", 9));
-    Word start = fetch(ctx), resource = hirsel_core_contained_own_v4(ctx, &owned, twin, 9);
+    assert(hirsel_core_wasm_call_v4(ctx, &use_two, 0, twin, pair[0], &out, 9) == 1 && said(ctx, "foreign handle released", 9));
+    assert(hirsel_core_wasm_call_v4(ctx, &make_once, 0, 0, args[0], &out, 9) == 1 && said(ctx, "Wasm handle requires an owned instance", 9));
+    Word start = fetch(ctx), resource = hirsel_core_wasm_own_v4(ctx, &owned, twin, 9);
     assert(((Word *)resource)[0] == twin[0] && ((Word *)resource)[1] == twin[1]);
     hirsel_core_resource_free(resource, 16);
     assert(hirsel_core_limit_enter(ctx, 8).ptr);
-    assert(!hirsel_core_contained_own_v4(ctx, &owned, twin, 9) && ((Word *)ctx)[25]);
+    assert(!hirsel_core_wasm_own_v4(ctx, &owned, twin, 9) && ((Word *)ctx)[25]);
     hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
     hirsel_core_limit_exit(ctx);
     assert(fetch(ctx) == start + 65536 + 32);
@@ -740,6 +740,6 @@ int main(void) {
     Word input[40] = {64 << 20};
     assert(!hirsel_core_os_run(input, 0, exercise));
     settings();
-    puts("contained: ok");
+    puts("wasm: ok");
     return 0;
 }

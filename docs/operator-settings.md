@@ -986,7 +986,7 @@ The native host binds this `u64` at startup. Default: 8388608. Bytes per helper 
 
 ## `host.foreign.wasm_stack`
 
-The native host binds this `u64` at startup. Default: 1048576. Positive guest bytes on the two MiB contained fiber. Its native frames keep at least one MiB. Exhaustion traps within the guest.
+The native host binds this `u64` at startup. Default: 1048576. Positive guest bytes on the two MiB Wasm fiber. Its native frames keep at least one MiB. Exhaustion traps within the guest.
 
 <a id="host-prof-cpu-hz"></a>
 

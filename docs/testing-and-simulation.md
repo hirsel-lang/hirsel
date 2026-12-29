@@ -149,7 +149,7 @@ a failure too.
 
 Three fail-closed guards keep `--sim` runs honest and reproducible:
 
-1. **`SimForeign`:** Any `@test` whose checked reach includes native `Foreign` code (`FFI-8`) is refused under `--sim`. Wasmtime-contained `Foreign` modules (`FFI-10` to `FFI-16`) preserve determinism and remain admitted.
+1. **`SimForeign`:** Any `@test` whose checked reach includes native `Foreign` code (`FFI-8`) is refused under `--sim`. Wasm `Foreign` modules (`FFI-10` to `FFI-16`) preserve determinism and remain admitted.
 2. **`SimHostGrant`** refuses real dependencies such as a host Net, Dir, Random or Exec by default. With `--allow-host-grants`, the report names the host parameters in `host_grants` and marks the observed result `host-nondeterministic`. A failed assertion stays a failure. The seed can vary the schedule but cannot reproduce a host response. Mixed runs bypass deterministic pass caching, automatic reduction and token generation. They cannot use `--sim-fail-on-starvation`.
 3. **`SimDeadlock`** requires live parked Units and no simulated events or possible outside wake. A host socket or another outstanding external operation can still wake the run. In that case the runtime returns `SimOutsideWait` (exit 102) and the runner reports `incomplete` with no token.
 

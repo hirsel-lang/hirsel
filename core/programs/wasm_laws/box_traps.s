@@ -1,6 +1,6 @@
-# The contained laws' counted functions, in LLVM's WebAssembly assembly, so
+# The Wasm laws' counted functions, in LLVM's WebAssembly assembly, so
 # no optimizer folds a loop or chooses a trapping operator
-# (docs/spec/foreign.md, "Contained laws").
+# (docs/spec/foreign.md, "Wasm laws").
 	.functype	bump () -> ()
 	.functype	guest_exit (i32) -> ()
 	.functype	recurse (i32) -> (i32)

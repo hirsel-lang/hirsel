@@ -61,7 +61,7 @@ struct Context {
     foreign: Inline[u64, 3],
     unit_root: u64,
     reserved_528: u64,
-    contained_task: u64,
+    wasm_task: u64,
     charge: Inline[u64, 4],
     activity: u64,
     mark_cancel: u64,

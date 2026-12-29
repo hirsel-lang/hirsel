@@ -87,7 +87,7 @@ allowlist, filesystem namespace or protection against hostile native code.
 1. **Compiler and code admission.** The local instruction set has no producer. It
    needs verified bytes, decoded instructions, actual signatures, indirect targets
    and immutable image identities from the compiler. The Hirsel admission package has
-   separate `contained_wasm` and `compute_wasm` entry points in
+   separate `foreign_wasm` and `compute_wasm` entry points in
    [wasm_component.hirsel](../../compiler/hirsel-code-admission/wasm_component.hirsel).
    Neither is called here. Control flow, calls, conversions, the other scalar and
    SIMD operations, table growth and initialization are incomplete. Fuel is not yet

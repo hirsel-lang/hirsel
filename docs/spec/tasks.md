@@ -28,8 +28,8 @@ available parallelism.
 is `send`. An own or resource type is `send` when it declares the bound
 ([OWN-4](ownership.md#own-4-bounds)) and each field type is `send`; a capability type is
 `send` when its declaration says so ([CAP-2](capabilities.md#cap-2-capabilities-are-opaque)).
-A handle of a contained foreign kind is plain but not `send`
-([FFI-12](foreign.md#ffi-12-the-contained-abi)).
+A handle of a Wasm foreign kind is plain but not `send`
+([FFI-12](foreign.md#ffi-12-the-wasm-abi)).
 A plain `fn` is `send`; an owning closure is `own[send] fn` when every capture is `send`
 ([LANG-13](language.md#lang-13-callables)). Never `send`: `Rc`, region values, regions,
 scoped values, builders and task handles. The check reads declarations and capture lists only.
@@ -286,7 +286,7 @@ a pending request only at a **cancellation point**: the entry of every core `wai
 operation (`send`, `receive`, `join` and the waiting provider operations of
 [CAP-5](capabilities.md#cap-5-provider-operations)), the entry of every foreign `waits`
 call ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)), each moment such an operation or call
-would wait before its issue, the contained checkpoints below and `task.check_cancel()`.
+would wait before its issue, the Wasm checkpoints below and `task.check_cancel()`.
 A foreign release
 ([FFI-6](foreign.md#ffi-6-handles)) is the exception: its entry and its waits are not
 cancellation points, so a reached release is always issued. An issued native archive call is beyond
@@ -315,7 +315,7 @@ pending. So do `set`, `len`, `add`, `try_add`, `remove`, `try_next` and `cancel_
 A user function declared `waits` is not itself a cancellation point. A flow operation ends at its closure within the stages' step bounds and observes no cancellation. A task looping over flow operations observes cancellation only where it reaches an explicit cancellation point. Observing a request normally raises the cause `Cancelled`
 ([FAIL-2](failure.md#fail-2-causes)), which runs the task's cleanup. `host.wait_until`,
 `exec.wait` and `exec.signal` observe the request by returning a typed `Aborted` error.
-Pure code outside a contained callback never observes cancellation. A step bound may
+Pure code outside a Wasm callback never observes cancellation. A step bound may
 stop it, and the scheduler may run another task at its turn
 points ([MEM-30](budgets.md#mem-30-step-bounds)); neither is a cancellation point. A **shield**, a finalizer
 ([FAIL-11](failure.md#fail-11-resources)) or the wait of CONC-8, holds a cancellation: inside
@@ -323,7 +323,7 @@ it no cancellation point observes a request and no operation it waits in, issued
 ended by one; a request made before or during it stays pending and takes effect at the
 first cancellation point after it.
 
-**Contained calls.** [FFI-13](foreign.md#ffi-13-instances-bounds-and-steps)
+**Wasm calls.** [FFI-13](foreign.md#ffi-13-instances-bounds-and-steps)
 checks before preflight, after each guest fuel yield, before and after each
 host callback, at most every 1,024 charged host steps within the callback
 and before publishing success. This includes import-free guest loops and
@@ -339,7 +339,7 @@ untouched. After entry abort the continuation, revoke access and discard the
 instance without success or copy-back. Cleanup cannot recursively observe
 another cancellation.
 
-Outside contained execution a loop that should be cancellable calls
+Outside Wasm execution a loop that should be cancellable calls
 `task.check_cancel()`. A task holds itself at a point that is
 not a cancellation point by polling a non-waiting operation such as `try_send`; under the
 fairness of CONC-10 the tasks it polls for still run.

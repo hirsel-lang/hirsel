@@ -34,11 +34,11 @@ packed-tree:
 	mkdir -m700 $(OUT)/state/objects
 	mkdir -p $(OUT)/state/objects/{bodies,annexes,groups,recipes,archives,values,images,assemblies} $(OUT)/project
 	cp -R tools/pack-host/{check/.,mod} $(HERE)/fixture $(HERE)/journal_hold \
-	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-body-edits,hirsel-macho-input,hirsel-code-admission,hirsel-contained-code,hirsel-contained-guest,hirsel-read-source,hirsel-native-archive,hirsel-source,hirsel-packed-place} $(OUT)/project/
+	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-body-edits,hirsel-macho-input,hirsel-code-admission,hirsel-wasm-code,hirsel-wasm-guest,hirsel-read-source,hirsel-native-archive,hirsel-source,hirsel-packed-place} $(OUT)/project/
 	cp tools/pack-host/check/program/pool_rows.hirsel compiler/hirsel-packed-place/tests/provider_programs.hirsel $(OUT)/project/fixture/
 	cp compiler/hirsel-packed-place/admit_serving.hirsel $(OUT)/project/program/
 	cp compiler/hirsel-packed-place/{hirsel_mod,hirsel_mod_binding,rows}.hirsel $(OUT)/project/mod/
-	sed -i 's/"program"/"fixture", "journal_hold", "hirsel-compiler", "hirsel-guest-eval", "hirsel-unicode-text", "hirsel-contained-code", "hirsel-contained-guest", "hirsel-packed-place", "hirsel-macho-input"/' $(OUT)/project/hirsel.hdata
+	sed -i 's/"program"/"fixture", "journal_hold", "hirsel-compiler", "hirsel-guest-eval", "hirsel-unicode-text", "hirsel-wasm-code", "hirsel-wasm-guest", "hirsel-packed-place", "hirsel-macho-input"/' $(OUT)/project/hirsel.hdata
 	$(HIRSEL) lock $(OUT)/project --offline
 	$(HIRSEL) build $(OUT)/project/fixture --frozen --dir . --dir "$(abspath core/std)" --grant Stdout --grant Stderr -o $(OUT)/make-fixture
 	$(HIRSEL) build $(OUT)/project/journal_hold --frozen -o $(OUT)/fleet_janitor

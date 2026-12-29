@@ -16,8 +16,8 @@ run as opaque units outside replay. A test that reaches native code in any unit 
 reused test pass.
 
 FFI-1 to FFI-9 govern both native providers. The [`sqlite` package](https://github.com/hirsel-lang/sqlite/blob/main/SPEC.md) is the
-acceptance consumer. FFI-10 to FFI-16 govern [contained foreign code](#contained-foreign-code).
-The contained module is sandboxed WebAssembly (Wasm): the compiler ahead-of-time compiles it to
+acceptance consumer. FFI-10 to FFI-16 govern [Wasm foreign code](#wasm-foreign-code).
+The Wasm module is sandboxed WebAssembly: the compiler ahead-of-time compiles it to
 native machine code at build and embeds that artifact in the binary (FFI-15), and it stays inside replay.
 The [SQLite examples](https://github.com/hirsel-lang/sqlite/blob/main/VERIFICATION.md#package-context-examples)
 use a package manifest to identify the foreign module. The front fixtures check the
@@ -249,7 +249,7 @@ admission, including reuse of a stored assembly. The package cannot vouch for it
 archive. For each sealed native archive the admission display appends an `FFI-3 ` line
 with the JSON audit record. The review names the target, archive and link closure, with
 arrays for direct loads, transitive loads, indirect loads and executable allocations.
-Contained WebAssembly has no native archive row.
+Wasm has no native archive row.
 
 These checks apply to the package's archive inputs, including when the output is a
 Hirsel [embed archive](embed.md#emb-1-output-kinds) that a host will link.
@@ -532,7 +532,7 @@ symbols that only the linker defines, and the import check refuses it; its recip
 with `-fno-objc-msgsend-selector-stubs`.
 
 **ABI text.** A foreign module's **ABI text** is derived from its headers alone, less a
-contained module's host state, which its import bindings determine (FFI-12): one line per
+Wasm module's host state, which its import bindings determine (FFI-12): one line per
 foreign function, in ascending order of C symbol bytewise, each
 `S MODE (P1, P2, ...) -> RESULT` and a line feed. `MODE` says where the function runs
 (FFI-7): `stack`, `waits`, or for a function of a pinned interface `own` or `initial`, the
@@ -589,7 +589,7 @@ by that SHA-256, and they are transferred, reserved, collected and reassembled a
 recipe's other objects are. [Launch](launch.md#release-recipe-and-host-assembly) defines the
 recipe root. A leaf has no form for a bundle library, because a recipe has no application bundle to ship one
 in: a release recipe refuses a module any of whose rows lists one. It also refuses a reached
-contained module that imports host functions or has `Owned` instances. A recipe with a native foreign leaf has no `Replay` export. A program that reaches
+Wasm module that imports host functions or has `Owned` instances. A recipe with a native foreign leaf has no `Replay` export. A program that reaches
 no foreign function has an empty foreign modules part.
 Its foreign archives part holds the pins its entry grants select, if any. Recipe admission walks the leaves as launch's admission steps 6 and 7 say. So
 `hirsel build --recipe R` links exactly the pinned bytes the addresses select, and two
@@ -757,7 +757,7 @@ module, and named as `foreign.Ptr`'s type argument by exactly one interface's fo
 `foreign.Ptr[T]` with `T` not such a record is refused here, at the type, and so is a kind
 named by the foreign modules of two interfaces, at the second. A database and a statement are
 two kinds, so a wrapper that swaps their fields is refused by the type checker, and the run
-checks the kind again at every call. The type is plain, `send` (except for a contained kind,
+checks the kind again at every call. The type is plain, `send` (except for a Wasm kind,
 FFI-12), and 8 bytes, and it is not `shareable`, `key` or `codec`. Its value is a run-local ordinal, never the C pointer. The run
 keeps a **handle table** that maps each live ordinal to its C pointer, its interface, its kind
 and its state, and a **pointer index** of the C pointers of every live handle and every
@@ -1039,7 +1039,7 @@ local closure follows direct calls, same-unit `task.spawn`, flow stages, and typ
 passed solely as `task.spawn_unit` entries. A fixed point propagates native reach across
 units' escaping callables conservatively by canonical signature: if any escaping function
 value, closure, or retained descriptor reaches a native foreign function, every unit that
-invokes an indirect function or closure of a matching signature is marked opaque. Contained
+invokes an indirect function or closure of a matching signature is marked opaque. Wasm
 WebAssembly modules (FFI-14) are not native and do not mark a unit opaque.
 
 An entry is **root-foreign-reaching** when its root unit's static closure reaches a native
@@ -1062,7 +1062,7 @@ reporting an unqualified `Sealed`.
 These capture and replay outcomes apply on recording-capable runtimes. The
 [standalone recording entry](../recording.md#recording-builds) instead refuses every
 `build` and `run` of a program with foreign code before it runs. It records and replays a test
-that reaches only contained modules ([FFI-14](#ffi-14-determinism-traps-and-replay)),
+that reaches only Wasm modules ([FFI-14](#ffi-14-determinism-traps-and-replay)),
 and refuses one whose root or helper units can reach a native module:
 `recording refuses foreign code: the test reaches PACKAGE@MAJOR/MODULE`.
 
@@ -1116,7 +1116,7 @@ byte 6 each row's bundle libraries stand between the two, encoded as in
 [packages](packages.md#1-canonical-library-content) for tag 4.
 Counts and text lengths use unsigned LEB128 and FFI-2 determines the ordering.
 Changing a binding on any target changes the revision. Reordering rows does not.
-See FFI-16 for contained function addresses.
+See FFI-16 for Wasm function addresses.
 
 ## Laws
 
@@ -1124,27 +1124,27 @@ The [native FFI fixture](../../core/programs/ffi_laws/), [front refusal cases](.
 and [SQLite fixtures](https://github.com/hirsel-lang/sqlite/blob/main/VERIFICATION.md) own the native laws.
 [Native verification](../../core/programs/ffi_laws/VERIFICATION.md) lists the core fixture and refusal oracles.
 
-## Contained foreign code
+## Wasm foreign code
 
-FFI-10 to FFI-16 govern the **contained module**. Its code ships as one pinned,
-sandboxed WebAssembly (Wasm) module. Hirsel's [contained code generator](../../compiler/hirsel-contained-code/module.hirsel)
+FFI-10 to FFI-16 govern the **Wasm module**. Its code ships as one pinned,
+sandboxed WebAssembly (Wasm) module. Hirsel's [Wasm code generator](../../compiler/hirsel-wasm-code/module.hirsel)
 compiles the validated program to native machine code at build time and embeds it in
 the output binary (FFI-15). The runtime loads that code without creating writable
 executable pages. The module has no direct access to the process or the OS. Each
 bodyless export header takes `Foreign[I]` and returns
-`Result[T, foreign.GuestStop]`. Handles use `foreign.Ptr[K]`. FFI-1 trusts an archive with the whole process. A contained module is trusted
+`Result[T, foreign.GuestStop]`. Handles use `foreign.Ptr[K]`. FFI-1 trusts an archive with the whole process. A Wasm module is trusted
 with nothing. Its time is bounded by the program's own `bound steps`, and its linear memory and
 tables are charged to the program's own limits (`bound bytes` or the root limit). Its stack and
 the engine's state for it are host memory outside every limit, as FFI-6's handle table is
 (FFI-13). It cannot touch the process, so it needs no audit and no launch-time trust line. Its
-results are a function of its inputs, so a program that reaches only contained code keeps
-SEM-8, recording and replay. A test that calls contained code takes `Foreign[I]`, so PROG-4
+results are a function of its inputs, so a program that reaches only Wasm code keeps
+SEM-8, recording and replay. A test that calls Wasm code takes `Foreign[I]`, so PROG-4
 never reuses its pass (FFI-14).
 
-The native compiler and runtime support contained modules on x86-64 and AArch64 Linux and
-Apple Silicon macOS. iOS devices and simulators refuse contained modules.
+The native compiler and runtime support Wasm modules on x86-64 and AArch64 Linux and
+Apple Silicon macOS. iOS devices and simulators refuse Wasm modules.
 
-### FFI-10: Contained modules and their build
+### FFI-10: Wasm modules and their build
 
 A `Package.foreign` row selects the `Wasm` variant to bind a Wasm module.
 
@@ -1157,7 +1157,7 @@ foreign: Some([
 - `file` ends in `.wasm` and follows the Packages path and capture rules. `sha256`
   pins the raw bytes. One module row serves every supported target.
 - [Canonical package content](packages.md#1-canonical-library-content) binds the
-  contained module's path, pin and bytes in its foreign-module row.
+  Wasm module's path, pin and bytes in its foreign-module row.
 - `symbols` is a shorthand prefix, which may be empty. An explicit
   `export: Some([("read", "get")])` maps header `read` to guest export `get`.
   Unmapped names use the prefix followed by the header name.
@@ -1201,20 +1201,20 @@ targets all take one `S` it is `S`. When they
 take more than one state, or there is no target, the state rests on which targets the
 module imports, and both commands refuse rather than read `mut s: S` as a loan.
 
-**What containment promises.** A contained module runs in the program's process, beside its
+**What containment promises.** A Wasm module runs in the program's process, beside its
 secrets (`Secret[T]`, TLS keys). Containment promises that the module reads and writes only its
 own linear memory and its loans. Its only host operations are the checked imports of FFI-12.
 The guest has no clock, threads or shared memory, so it has no timer of its own.
 Timing channels are outside the containment guarantee. A module that must not run beside the
 program's secrets is not a case this section serves.
 
-### FFI-11: A contained module is admitted by its pin and its shape
+### FFI-11: A Wasm module is admitted by its pin and its shape
 
 After intentionally replacing a local Wasm file, run
 [`hirsel pkg pin DIR MODULE`](cli.md#updating-foreign-file-pins) to update its
 single pin for all targets.
 
-A build whose checked reach holds a function of contained module `M` checks `M` before it
+A build whose checked reach holds a function of Wasm module `M` checks `M` before it
 compiles or links anything. The checks run in this order, and the first that fails refuses the
 build. Sites and `P`, `F` and `S` are as in FFI-3.
 
@@ -1222,7 +1222,7 @@ build. Sites and `P`, `F` and `S` are as in FFI-3.
 |---|---|
 | its SHA-256 equals the pin (first, before any byte is parsed) | `FFI-11: module F of P does not match its pin: expected sha256 E, found sha256 O` |
 | it starts with `\0asm` and has version 1: a core module, not a component (layer 1) | `FFI-11: module F of P is not a core WebAssembly module` |
-| Hirsel's [contained Wasm validator](../../compiler/hirsel-code-admission/wasm.hirsel) accepts the module and its [function bodies](../../compiler/hirsel-code-admission/wasm_code.hirsel) under the **admitted features** below | `FFI-11: module F of P is not valid with the admitted features: D`, `D` being the validator's first error |
+| Hirsel's [Wasm validator](../../compiler/hirsel-code-admission/wasm.hirsel) accepts the module and its [function bodies](../../compiler/hirsel-code-admission/wasm_code.hirsel) under the **admitted features** below | `FFI-11: module F of P is not valid with the admitted features: D`, `D` being the validator's first error |
 | it defines one memory exported under its declared name `N`, or imports exactly the declared private memory (validation has already refused a second memory, a shared memory and a 64-bit memory) | `FFI-11: module F of P: X`, where `X` is `no memory`, `an imported memory` or `a memory not exported as N`, `missing declared memory import`, `incompatible private memory import` or `memory export name collision` |
 | every remaining import is a distinct function with an exact static binding, signature and checked body (FFI-12) | `FFI-11: module F of P imports (MOD, NAME): D` |
 | every defined function returns at most one result, since native code carries one result lane | `FFI-11: module F of P: function K returns unsupported lanes in T` |
@@ -1258,18 +1258,18 @@ memory, atomics, relaxed SIMD, memory64, multi-memory, exception handling, GC,
 function references, stack switching, wide arithmetic, custom page sizes and
 components are outside the admitted set.
 
-A contained module adds no link input and is never handed to the system linker. The driver
+A Wasm module adds no link input and is never handed to the system linker. The driver
 reads its bytes from the package resolution's capture, checks them in a sealed memory file, as
 FFI-3 says for archives, and passes only the sealed bytes to the compiler (FFI-15).
 
-### FFI-12: The contained ABI
+### FFI-12: The Wasm ABI
 
-**Calls.** Hirsel's contained engine invokes the export with the signature
+**Calls.** Hirsel's Wasm engine invokes the export with the signature
 checked at admission, on the instance selected by FFI-13. The
 [interpreter](../../compiler/hirsel-code-admission/wasm_run.hirsel) and the
 [native compilation path](../../compiler/hirsel-code-admission/wasm_program.hirsel)
 share the same function body decoder.
-Every contained export declares
+Every Wasm export declares
 `Result[T, foreign.GuestStop]`, including explicit releases, unit exports,
 handle makers, stateless calls and import-free modules. Only T enters the
 Wasm signature, C declaration and ABI text. The export parameters
@@ -1290,7 +1290,7 @@ pointer is a 32-bit address in the instance's linear memory.
 | `take p: foreign.Ptr[K]` | `i32` | `void *p` | a release (FFI-6) |
 | result `Option[foreign.Ptr[K]]` | `i32` | `void *` | 0 is `None` |
 
-`Dir` is refused in a contained module, at the parameter: `FFI-12: a contained function takes
+`Dir` is refused in a Wasm module, at the parameter: `FFI-12: a Wasm function takes
 no Dir`. Each header declares its own `waits`. A waiting import requires
 `waits` on each callable that binds it. The static namespace table binds every
 import to every callable, including a non-waiting sibling. A matching declaration
@@ -1362,11 +1362,11 @@ storage. FFI-5's loan rule gives each loan's elements, their representation and 
 in elements, and a loan's **bytes** are its length times its element's size. When a call has
 loan parameters, the run first calls the declared allocator with `n` on the
 instance. `n` is the sum, over the loans, of each loan's bytes rounded up to 8, and it is at most
-`2^32 − 8`. A larger total fails the call before anything runs, with `Fail("contained loans
+`2^32 − 8`. A larger total fails the call before anything runs, with `Fail("Wasm loans
 exceed linear memory")`. The returned address `a` must be nonzero, a multiple of 8, and satisfy
 `a + n` ≤ the memory's current size. Every loan's start address must also fit in 32 bits,
 including an empty loan at the end of the area. Otherwise the call fails with
-`Fail("contained loan area out of bounds")` and the function is never entered. The loans are laid out in parameter order
+`Fail("Wasm loan area out of bounds")` and the function is never entered. The loans are laid out in parameter order
 from `a`, each at an offset that is a multiple of 8. Each loan's bytes are copied in, and the
 function is called with each loan's address and its length in elements. An empty loan gets the address of its
 own place in the layout, which is nonzero, with length 0. After successful settlement and the final cancellation check,
@@ -1375,7 +1375,7 @@ SEM-2's one NaN. The list's length never
 changes. On a guest stop, failure or cancellation, nothing is copied back, so an exclusive loan
 keeps its bytes from before the call. The guest allocator's fuel counts toward the call (FFI-13). With host placement the loan area reservation ends at publication. Because a loan is a copy, a module that keeps a loan's address
 after the call reads only its own memory. The FFI-1 native contract on loans has nothing left
-to protect, and a contained module is not bound by it.
+to protect, and a Wasm module is not bound by it.
 
 **Handles.** The handle table, its states and the call protocol of FFI-6 apply unchanged, with
 two differences. First, the pointer index is per instance. An address names memory in one
@@ -1383,9 +1383,9 @@ instance only, so two instances may each return the address 16 for different obj
 are accepted. Second, each handle records the instance id and image generation (FFI-13).
 Using it with another instance fails before entry with `Fail("foreign handle of another instance")`. A handle of a discarded instance is **orphaned** (FFI-13).
 
-**A contained handle is not `send`.** For a contained kind `K`, `foreign.Ptr[K]` is plain but
+**A Wasm handle is not `send`.** For a Wasm kind `K`, `foreign.Ptr[K]` is plain but
 not `send`, and so is not `cross`. A resource that holds one may not declare `send` (CONC-2,
-OWN-4). A contained `Db` cannot move
+OWN-4). A Wasm `Db` cannot move
 between tasks. Its instance belongs to the task, and a handle is an address in that task's
 memory. `Foreign[I]` itself stays plain, `shareable` and `send`, so every task can call `I`, on
 its own instance.
@@ -1483,24 +1483,24 @@ Refuse that combination before entry.
 **PerCall.** Each call gets a fresh instance and drops it on every exit.
 Headers take no instance and cannot take or make handles.
 
-**Task.** A task's first call of a function of contained
+**Task.** A task's first call of a function of Wasm
 interface `I` creates an instance of `I`'s module for that task.
 Every later call by that task uses this **instance**, and no other task ever reaches it.
 Instantiation runs the selected initializer, if any. Its memory and fuel are charged to
 that first call, under the limit and step bound current at the call. A trap during
 instantiation (an active data or element segment out of range, or a trap in the initializer)
 returns FFI-14's stop to that first call and leaves no instance. The task's next call
-instantiates again. A flow stage (CONC-14) never calls contained code, because a stage body
+instantiates again. A flow stage (CONC-14) never calls Wasm code, because a stage body
 holds no capability and so no `Foreign[I]`. Because the instance is
 task-private and its handles are not `send`, the order of calls into any instance is its task's
 program order. Shared spending and cancellation follow CONC-10. When the task ends,
 after its finalizers have run, the run drops the instance and
 refunds its memory charge. It runs no release for the handles still live: a release can only
 change the instance's own memory, which is dropped with it, so it would observe nothing.
-Those handles become consumed. FFI-6's run-end release therefore does not apply to contained
+Those handles become consumed. FFI-6's run-end release therefore does not apply to Wasm
 kinds. A resource's mechanical release (FFI-6) still runs while the task lives.
 
-**Invocation.** Check cancellation before preflight. Refuse nested contained
+**Invocation.** Check cancellation before preflight. Refuse nested Wasm
 entry on the task before looking up an instance or changing operands. Bind the
 state and table before initialization and keep them through the allocator and the
 export. During an import park the guest with one exclusive borrow of its
@@ -1534,7 +1534,7 @@ one bad input costs that task one instance. It never costs a later caller a wron
 initial memory, in [WebAssembly pages](https://www.w3.org/TR/wasm-core-2/#memory-instances), is admitted against the limit current at the call,
 along with its initial tables at 8 bytes per element. A refusal raises `Capacity(c)` at the
 call (MEM-21). Nothing is instantiated and no module code runs. Each `memory.grow` and
-`table.grow` admits its growth against the limit current at the contained call that executes
+`table.grow` admits its growth against the limit current at the Wasm call that executes
 it. If the limit refuses the growth, WebAssembly receives −1 and the refused
 admission counts as a CONC-10 event. Growth past the declared memory or table
 maximum returns −1 before admission, without a charge or a CONC-10 event. A charge outlives the bound scope that made it, as any surviving charge
@@ -1549,19 +1549,19 @@ Host allocations, including owned reads and input-sized scratch, use the
 calling task's current payer. Refund temporary storage on every exit. Count
 neither borrowed state nor space inside charged guest pages twice. The fiber stack,
 instance context and address reservation are host memory. Each memory32 instance
-reserves its WebAssembly address range plus `contained_memory_guard`. A host
+reserves its WebAssembly address range plus `wasm_memory_guard`. A host
 reservation or growth refusal stops the run with `HostMemory`.
 
 **Slot reuse.** Each new instance sees zeroed linear memory at its initial size.
 Globals, tables and handles are fresh. Growth is charged to the new instance's grant
 even when the host reuses a reservation. The idle stack and memory caches each keep
-at most the smaller of `contained_idle_slot_max` and the root byte limit divided
-by `contained_fiber_stack_bytes`.
+at most the smaller of `wasm_idle_slot_max` and the root byte limit divided
+by `wasm_fiber_stack_bytes`.
 
 **Steps.** The ordinary foreign call charge is FFI-2's. Before copying a loan,
 the call charges for copy-in and for any exclusive copy-back as
 [MEM-30](budgets.md#mem-30-step-bounds) charges byte loans. The call then charges
-the ceiling of each entry's fuel divided by `contained_fuel_per_step`.
+the ceiling of each entry's fuel divided by `wasm_fuel_per_step`.
 Instantiation, the initializer, the allocator and the foreign function are
 separately metered entries. The toolchain selects one operator cost table per build.
 Structural control operators, `nop` and `drop` cost no fuel. Other operators
@@ -1577,7 +1577,7 @@ A checked bulk operation must have its full fuel before it executes. A straight-
 or trap settles the charge under Bounds and FFI-14.
 
 **Granules.** The fuel interval `G` is 16,384 units
-(`contained_granule_steps` times `contained_fuel_per_step`). Reaching it
+(`wasm_granule_steps` times `wasm_fuel_per_step`). Reaching it
 yields a resumable fuel checkpoint even in an import-free loop with no step
 bound. A bulk debit can cross several intervals. The checkpoint reports the
 exact balance after the debit and before continuation. An import reports its
@@ -1596,7 +1596,7 @@ in checked `u128` before applying caps.
   redrawing after any switch, then refuse one step at the outer site. Stop at
   the first refusal. This raises `OutOfTime` in the bound's scope, outside
   `isolate`. Without a bound, `OutOfFuel` or zero at a handoff stops with
-  `Fail("contained trap: out of fuel")`.
+  `Fail("Wasm trap: out of fuel")`.
 - Otherwise add `A − L` to `U` once. For an actual trap use FFI-14. For every
   other boundary debit `⌈U / 16⌉ − D` ordinary steps and set `D = ⌈U / 16⌉`
   on success. Settle the whole bulk cost. Carry the unused paid fuel
@@ -1636,7 +1636,7 @@ A checkpoint due at a turn point runs on resumption. A shield, finalizer or
 release defers observation. Observation aborts the entry without copy-back.
 Cleanup cannot observe another request recursively.
 
-**Stack.** The contained call runs on a fiber of `contained_fiber_stack_bytes`
+**Stack.** The Wasm call runs on a fiber of `wasm_fiber_stack_bytes`
 with the guest allowance [`host.foreign.wasm_stack`](../operator-settings.md#host-foreign-wasm-stack) from this run's launch metadata.
 Pass assignments to a native executable before its program arguments, as in
 `./program --hirsel-set=host.foreign.wasm_stack=65536`.
@@ -1646,7 +1646,7 @@ and its charged steps are deterministic for the same launch inputs within a buil
 
 ### FFI-14: Determinism, traps and replay
 
-**Determinism.** Every contained call is a function of the module's bytes, the
+**Determinism.** Every Wasm call is a function of the module's bytes, the
 [engine and meter configuration](../../compiler/hirsel-code-admission/wasm_identity.hirsel) (FFI-15), the checked import closure,
 the instance's state, the arguments including host state, the Unit's budgets
 and its event order. The following engine rules preserve that property.
@@ -1675,7 +1675,7 @@ Settle fuel and check cancellation before publishing either result. Host and
 cleanup failures retain their cause and site. Cancellation, capacity,
 preflight, invalid protocol, bad loan areas and run stops retain their
 failure rules. `OutOfFuel` gives `OutOfTime` under a bound and
-`Fail("contained trap: out of fuel")` otherwise. Any other engine trap
+`Fail("Wasm trap: out of fuel")` otherwise. Any other engine trap
 requires a refused feature and aborts as a failed runtime invariant.
 
 **Fuel at a trap.** The engine's stored balance can lag a straight-line run.
@@ -1693,32 +1693,32 @@ replay reexecute the guest and its callbacks with the same program inputs,
 state, budgets and Unit event choices. Steps, turn points, charges, refusals,
 cancellation observations and outcomes follow SEM-8. There is no import
 record, provider traffic or event for a successful cancellation probe.
-[PROG-4](programs.md#prog-4-tests) forbids reuse of a contained test pass.
+[PROG-4](programs.md#prog-4-tests) forbids reuse of a Wasm test pass.
 
-**Grants.** A contained interface's `Foreign[I]` gives no process authority. So FFI-1's and
+**Grants.** A Wasm interface's `Foreign[I]` gives no process authority. So FFI-1's and
 FFI-4's launch rules do not apply to it: no `--grant` is needed on the command line, no
 `foreign:` line is written, and no deploy refusal applies. Its grant `Foreign=D` is an ordinary
 entry grant (CAP-4). It is given by the run's configuration, a test configuration's grant
 string, or a recipe binding, like every other grant that is not `Foreign`. The grant is kept
-because one rule for `Foreign[I]` treats like things alike, and an ambient contained call would be
+because one rule for `Foreign[I]` treats like things alike, and an ambient Wasm call would be
 the only call without a capability.
 
-### FFI-15: Contained compilation and caching
+### FFI-15: Wasm compilation and caching
 
-The toolchain compiles contained modules for their selected target. The
+The toolchain compiles Wasm modules for their selected target. The
 artifact carries the target CPU baseline, canonical NaN behavior and the
 admitted features and fuel pricing of FFI-11 and FFI-13. The embedded runtime
 loads the image's own compiled artifact. It refuses an incompatible artifact,
 and creates or writes no executable pages to load it. On macOS the
 artifact resides in the signed Mach-O image's read-execute `__TEXT` segment, and loading it
-requires no JIT entitlement. A contained
+requires no JIT entitlement. A Wasm
 Wasm trap stays within its instance and a fault outside Wasm follows the
 runtime's ordinary action.
 
-**Native execution.** One contained ABI serves x86-64 Linux and AArch64 Linux, and the same
-ABI covers Apple Silicon macOS. iOS and constant evaluation refuse contained calls. The separate compute ABI refuses imports.
+**Native execution.** One Wasm ABI serves x86-64 Linux and AArch64 Linux, and the same
+ABI covers Apple Silicon macOS. iOS and constant evaluation refuse Wasm calls. The separate compute ABI refuses imports.
 
-**Image ABI.** `hirsel_core_contained_call_v4(ctx, call, state, instance, args, out, site)`
+**Image ABI.** `hirsel_core_wasm_call_v4(ctx, call, state, instance, args, out, site)`
 and each reverse wrapper `invoke(ctx, state, memory_token, words, out, site)`
 use the target C ABI, machine pointers and a `u64` site. Unit state is null.
 The wrapper calls its checked specialization directly with one `u64` carrier
@@ -1734,37 +1734,37 @@ encoding. No unwind crosses either boundary.
 The module's convention word selects the instance a call enters. Conventions
 1 and 2 enter the calling task's instance (FFI-13). Conventions 3 and 4 enter
 a fresh instance for that call alone, drop it at return and refuse a handle
-result with `Fail("contained handle requires an owned instance")`. These four
+result with `Fail("Wasm handle requires an owned instance")`. These four
 conventions require a null `instance`. Conventions 5 and 6 enter the owned
 instance named by a 16-byte key, its `u64` id at byte 0 and generation at byte 8.
 Pass the key's address in `instance` or, with null `instance`, in the generated
 frame after the arguments, state word and one word per import. Even conventions
 carry the callback state and wrapper addresses in that frame.
-`hirsel_core_contained_instantiate_v4(ctx, module, out, site)`
+`hirsel_core_wasm_instantiate_v4(ctx, module, out, site)`
 returns 0 and writes both words of the key on success, 1 and leaves
 `out` untouched on failure, or 2 and writes only the packed stop word at
 byte 0 on a guest stop. Only status 0 creates a live instance.
 On success the generated entry moves the key into a resource block with
-`hirsel_core_contained_own_v4`. A null return means the instance was closed
+`hirsel_core_wasm_own_v4`. A null return means the instance was closed
 and a capacity cause recorded. The entry returns status 1 in that case.
-`hirsel_core_contained_drop_v4(ctx, module, instance, site)`
+`hirsel_core_wasm_drop_v4(ctx, module, instance, site)`
 drops it, refunds its memory and consumes its live handles with no release.
 A key of a dropped or discarded instance, of another generation or of another
 module fails with `Fail("foreign instance discarded")`. Any other pairing of
 convention and key and a drop of another module's instance fail
-with `Fail("contained instance mode mismatch")`. These refusals enter nothing.
+with `Fail("Wasm instance mode mismatch")`. These refusals enter nothing.
 
 The 64-byte call descriptor points to a 144-byte module descriptor of
 eighteen `u64` words. Its first three words hold the version (5), size (144)
 and convention (1–6). Reject any other header with
-`Fail("invalid contained descriptor")`. Address-length pairs at bytes 24
+`Fail("invalid Wasm descriptor")`. Address-length pairs at bytes 24
 and 40 name the compiled image and the loan-area export. The immutable
 import table address and row count follow at bytes 56 and 64, then the
 initializer name address and length at 72 and 80. Seven words at byte 88
 carry the allocator slot, resolved heap base, start, exclusive end, alignment,
 input placement and growth flags. An absent allocator uses an all-ones slot and
 six zero words. Input placement requires an allocator slot below the import
-count. Otherwise entry fails with `Fail("invalid contained descriptor")`.
+count. Otherwise entry fails with `Fail("invalid Wasm descriptor")`.
 The allocator import row describes the one-argument guest
 signature. The wrapper receives the six host scalar arguments separately.
 Each 64-byte row aligned to 8 bytes holds namespace address and length, field address
@@ -1782,19 +1782,19 @@ with the `u32` byte limit at offset 60. Value 8 constructs an owned instance
 through the generated frame. Byte 57 is the release flag and bytes 58–59 are zero.
 
 **Caching.** Reuse of compiled code requires the same module pin, target,
-compiler, toolchain image, contained runtime and binding digest (FFI-16).
+compiler, toolchain image, Wasm runtime and binding digest (FFI-16).
 Even a cache hit requires validation of the linked table. Code stores and remote
 execution receive the pinned Wasm module bytes. A recipe build verifies those
 bytes before compiling them. The runtime loads compiled code from its image
 and does not load code bytes supplied directly by a package, store or peer.
 
-### FFI-16: Contained code in addresses and recipes
+### FFI-16: Wasm code in addresses and recipes
 
-A contained foreign function's code address is
-`H("hirsel.code-contained.v2", e ‖ s ‖ x ‖ m ‖ b)`. The inputs `e`, `s` and
+A Wasm foreign function's code address is
+`H("hirsel.code-wasm.v2", e ‖ s ‖ x ‖ m ‖ b)`. The inputs `e`, `s` and
 `x` are as in FFI-9, `m` is the module's 32-byte pin, and `b` is the hash
 of the canonical table followed by the leaf’s length-prefixed symbol prefix
-under `hirsel.contained-imports.v4`. The prefix selects default export and
+under `hirsel.wasm-imports.v4`. The prefix selects default export and
 allocator names. The table binds
 its version (4), ABI (4) and meter (1) revisions, state type identity and row count.
 The authority byte follows each result lane and precedes its target binding.
@@ -1829,7 +1829,7 @@ Refuse missing, extra, reordered or stale objects before loading. The launch
 grant stays bound to the original module object. Host assembly compiles the
 pinned module for its target (FFI-15).
 
-**Contained release-call subset.** Contained release admission (`release_calls`)
+**Wasm release-call subset.** Wasm release admission (`release_calls`)
 admits only a `Wasm` foreign leaf with zero guest imports whose reached foreign
 functions are all stateless, non-instance invocations (`WasmCall` with
 `WasmInvoke(instance: false, state: None, ..)`) taking scalar, loan or handle
@@ -1843,20 +1843,20 @@ FFI-11) and the missing contract:
 
 | unsupported shape | refused with (`Unsupported`) |
 |---|---|
-| `Native` foreign leaf | `contained release refuses SUBJECT: native archive provider lacks the contained WebAssembly module contract` |
-| `System` foreign leaf | `contained release refuses SUBJECT: system provider lacks the contained WebAssembly module contract` |
-| non-empty guest import table (first row `(MOD, NAME)` of module `P`) | `contained release refuses P import (MOD, NAME): host callback binding and metering contract is not implemented` |
-| owned-instance factory (`WasmFactory`, `instantiate`) | `contained release refuses F: owned-instance factory lacks the owned-instance lifetime contract` |
-| owned-instance call without host state (`WasmInvoke(instance: true, state: None)`) | `contained release refuses F: owned-instance call lacks the owned-instance lifetime contract` |
-| non-instance call with borrowed host state `S` (`WasmInvoke(instance: false, state: Some(S))`) | `contained release refuses F: stateful call with host state S lacks the borrowed host-state contract` |
-| owned-instance call with borrowed host state `S` (`WasmInvoke(instance: true, state: Some(S))`) | `contained release refuses F: owned-instance call with host state S lacks the owned-instance lifetime and borrowed host-state contracts` |
-| non-contained native call header (`NativeCall`) | `contained release refuses F: native call header lacks the contained WebAssembly call contract` |
-| non-contained system call header (`SystemCall`) | `contained release refuses F: system call header lacks the contained WebAssembly call contract` |
-| `Bytes` result without a `byte_results` entry | `contained release refuses F: byte result lacks a byte_results layout and size-cap contract` |
+| `Native` foreign leaf | `Wasm release refuses SUBJECT: native archive provider lacks the Wasm module contract` |
+| `System` foreign leaf | `Wasm release refuses SUBJECT: system provider lacks the Wasm module contract` |
+| non-empty guest import table (first row `(MOD, NAME)` of module `P`) | `Wasm release refuses P import (MOD, NAME): host callback binding and metering contract is not implemented` |
+| owned-instance factory (`WasmFactory`, `instantiate`) | `Wasm release refuses F: owned-instance factory lacks the owned-instance lifetime contract` |
+| owned-instance call without host state (`WasmInvoke(instance: true, state: None)`) | `Wasm release refuses F: owned-instance call lacks the owned-instance lifetime contract` |
+| non-instance call with borrowed host state `S` (`WasmInvoke(instance: false, state: Some(S))`) | `Wasm release refuses F: stateful call with host state S lacks the borrowed host-state contract` |
+| owned-instance call with borrowed host state `S` (`WasmInvoke(instance: true, state: Some(S))`) | `Wasm release refuses F: owned-instance call with host state S lacks the owned-instance lifetime and borrowed host-state contracts` |
+| non-Wasm native call header (`NativeCall`) | `Wasm release refuses F: native call header lacks the Wasm call contract` |
+| non-Wasm system call header (`SystemCall`) | `Wasm release refuses F: system call header lacks the Wasm call contract` |
+| `Bytes` result without a `byte_results` entry | `Wasm release refuses F: byte result lacks a byte_results layout and size-cap contract` |
 
-### Contained laws
+### Wasm laws
 
-[Contained verification](../../core/programs/wasm_laws/VERIFICATION.md) lists these cases, their expected values
+[Wasm verification](../../core/programs/wasm_laws/VERIFICATION.md) lists these cases, their expected values
 and where each one runs. The [native laws](../../core/programs/ffi_laws/VERIFICATION.md) run the calls against a
 module without imports. The [Wasm fixture](../../core/programs/wasm_laws/) binds two WASI names to local
 Hirsel functions. The bindings provide no system clock or process authority.
@@ -1868,11 +1868,11 @@ Hirsel functions. The bindings provide no system clock or process authority.
 | `foreign_symbol_prefix_max_bytes` | 32 bytes | FFI-2 |
 | `foreign_target_max_bytes` | 64 bytes | FFI-2 |
 | `native_call_stack_min` | 1 MiB | FFI-7 |
-| `contained_memory_guard` | 32 MiB of virtual address space beyond the 4 GiB WebAssembly reservation | FFI-13 |
-| `contained_idle_slot_max` | At most 1024 idle slots per cache, further bounded by the root byte limit divided by the fiber size | FFI-13 |
-| `contained_fiber_stack_bytes` | 2 MiB per fiber, with at least 1 MiB reserved for native frames | FFI-13 |
-| `contained_fuel_per_step` | 16 fuel units per step | FFI-13 |
-| `contained_granule_steps` | 1024 steps (16,384 fuel units) per charging and yield granule | FFI-13 |
+| `wasm_memory_guard` | 32 MiB of virtual address space beyond the 4 GiB WebAssembly reservation | FFI-13 |
+| `wasm_idle_slot_max` | At most 1024 idle slots per cache, further bounded by the root byte limit divided by the fiber size | FFI-13 |
+| `wasm_fiber_stack_bytes` | 2 MiB per fiber, with at least 1 MiB reserved for native frames | FFI-13 |
+| `wasm_fuel_per_step` | 16 fuel units per step | FFI-13 |
+| `wasm_granule_steps` | 1024 steps (16,384 fuel units) per charging and yield granule | FFI-13 |
 
 ## Operator settings
 

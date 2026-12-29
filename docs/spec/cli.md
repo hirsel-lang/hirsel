@@ -1927,12 +1927,12 @@ A recipe is built with one of two plans, which the draft and the selection name:
 | Plan | Used for |
 | --- | --- |
 | `standalone` | A program that is linked alone. Its code never checks the stack, so it calls nothing recursively and its deepest chain of calls takes at most 1 MiB. |
-| `contained` | A program that runs in the runtime's shell, as one with grants does. |
+| `runtime` | A program that runs in the runtime's shell, as one with grants does. |
 
 Code for one plan is refused with the other, and so is code from a source build. The message names
 both plans. These are refused too:
 
-- a function whose code refers to the runtime or to data. With the `contained` plan that is every
+- a function whose code refers to the runtime or to data. With the `runtime` plan that is every
   function outside `core` that checks the stack
   ([FAIL-17](failure.md#fail-17-stack-exhaustion)), because the check refers to the runtime
 - other code for a function of `core` or `std`, which may have to run in constant time. It takes

@@ -461,7 +461,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   `inline.prefetch` takes none either, since a hint must not fail
   ([core](core.md#contracts-the-signatures-do-not-state)). Any other core function's call, and a
   foreign function's ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)), is one
-  step plus any steps taken by the user code it enters. A contained foreign call also takes
+  step plus any steps taken by the user code it enters. A Wasm foreign call also takes
   one step for each 16 KiB, or part, of each byte loan it copies in and again of each it copies
   back, at the call and before any copy. Round cumulative Wasm fuel up once
   per entry at 16 units per step. Debit only the increase at each settlement.
@@ -655,7 +655,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   entry when fewer than `k` remain. The stage state is an input value of this bound.
 - **Turns.** Each task starts with a countdown of 65,536 steps. Every step counts,
   including work steps and extra steps, whether or not a bound is current. Entering
-  or leaving a bound, catching `OutOfTime` and crossing a contained call or callback
+  or leaving a bound, catching `OutOfTime` and crossing a Wasm call or callback
   boundary do not reset the countdown. At zero the task reaches a **turn point**
   ([CONC-10](tasks.md#conc-10-event-order)) and the countdown restarts. The task
   returns unused shared step credit, the scheduler takes queued wakes and the task
@@ -697,7 +697,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   `validation_steps` and lies beyond it, so the decode reports `Limit(validation_steps)` and
   never `OutOfTime`. This gives a recipe written by hand no more than source code has: any
   caller may choose a large `validation_steps` and have a hook loop until it runs out.
-- **Contained checkpoints.** For [CONC-7](tasks.md#conc-7-cancellation-points),
+- **Wasm checkpoints.** For [CONC-7](tasks.md#conc-7-cancellation-points),
   retain guest fuel yields even in import-free loops and without a step bound.
   During a callback keep a task-local countdown of at most 1,024 charged host
   steps, including dispatch. Advance it at ordinary step and backedge sites

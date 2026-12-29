@@ -980,8 +980,8 @@ The law catches a `pack` that publishes a package the toolchain would refuse.
    `Clock`; with `["Clock"]` it passes and its card lists `Clock` as provided.
 6. `fixture.test/spawn` spawns a child process: refused naming `Exec`.
 7. A package binding `fixture.test/demo` at D and calling `aa.ping`: refused naming `Foreign`.
-   The same package over a contained module of FFI-10 passes with no list, and its card notes
-   the contained module.
+   The same package over a Wasm module of FFI-10 passes with no list, and its card notes
+   the Wasm module.
 8. Every case's refusal also holds on a warm build from an image and on `hirsel check` and
    `hirsel pack`.
 9. After case 1 passes with `["Net"]`, rebinding `netpkg` to a version whose `ping` also reads

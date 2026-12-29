@@ -74,10 +74,10 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
    and its archive rows: their count, then each
    row, as the target (a text), the file's path (a text), the 32-byte pin, its system
    libraries (their count, then each name as a text, in strictly ascending order), and the
-   archive's bytes (their length as a number, then the raw bytes). Tag `1` (contained) is followed by its
+   archive's bytes (their length as a number, then the raw bytes). Tag `1` (Wasm) is followed by its
    module row: the file's path (a text), the 32-byte pin, the module's bytes (their length
    as a number, then the raw bytes), and its import bindings
-   ([FFI-11](foreign.md#ffi-11-a-contained-module-is-admitted-by-its-pin-and-its-shape)):
+   ([FFI-11](foreign.md#ffi-11-a-wasm-module-is-admitted-by-its-pin-and-its-shape)):
    their count, then each as the namespace (a text) and the bound module path, encoded as in
    item 6, in strictly ascending bytewise order of namespace. Tag `3` carries the
    same row followed by the non-default host declaration in FFI-16 order,
@@ -90,7 +90,7 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
    (`System` with bundle libraries) is tag `5` with each row's system libraries followed by its
    bundle libraries, as in tag `4`. A module uses it exactly when one of its rows lists one.
    This provider contributes no file path, pin or archive bytes.
-   Only contained modules may use an empty prefix, which need not be unique.
+   Only Wasm modules may use an empty prefix, which need not be unique.
 8. its **assets**, encoded as a count followed by rows in strictly increasing bytewise
    path order. Each row holds the path as text and the byte length as a number followed
    by the raw bytes. The count is mandatory, including zero. In encoding 7, EOF follows
@@ -234,7 +234,7 @@ store. It refuses, and its first failure is reported in these words:
 | a bundle library, or one of its symbols, repeated | `<m>: bundle library <path> is listed twice` or `<m>: symbol <symbol> of bundle library <path> is listed twice` |
 | tag `4` or `6` with no bundle library in any row | `<m>: redundant bundle library rows` |
 | tag `4` or `6` in a package whose minimum is below `0.6.0` | `min_hirsel: bundle libraries require Hirsel 0.6.0 or later` |
-| a contained module whose bytes do not hash to its pin | `module "<path>" of <m> does not match its pin` |
+| a Wasm module whose bytes do not hash to its pin | `module "<path>" of <m> does not match its pin` |
 | bytes that end inside an item | `truncated at <offset>` |
 | bytes left over at the end | `trailing bytes at <offset>` |
 | an encoding over the limits | `over the limit of <limit>` |
@@ -622,7 +622,7 @@ On a check error, report its diagnostics before encoding, writing output or admi
 any package.
 Admit each of the member's own foreign files as a build that reaches every function of its
 module would: each archive for its row's target, up to its ABI text (FFI-3), and each
-contained module (FFI-11). Skip an archive for a target no native program can be built for.
+Wasm module (FFI-11). Skip an archive for a target no native program can be built for.
 Nothing is linked, so the target's tools and the archives' dependencies aren't needed. The
 refusal starts with the file's path.
 Compute the member's root as follows.
@@ -1653,7 +1653,7 @@ for one, so a provider package is listed as reaching what it can impersonate; th
 which of its kinds are provided (below). An operation on a cell, port or call that the program
 made itself with such a constructor has no kind, nor has an operation that takes no
 capability, such as sealing a packet with a key the program holds. Reaching a native foreign
-function, one with no body in its package (FFI-2), is `Foreign`. A contained module's function
+function, one with no body in its package (FFI-2), is `Foreign`. A Wasm module's function
 (FFI-10) reaches no kind; it stays in the card as a note.
 A function that makes a resource, or takes ownership of a value holding one, reaches the
 operations of the resource's `drop` body.
@@ -1709,7 +1709,7 @@ A card holds three facts:
 1. **Carried authority**: each export of B whose parameters or results hold a capability, a
    handle or a function value, with the kinds of the capabilities it takes. This is authority
    a caller hands B on purpose.
-2. **Reached kinds**: `reached(B)` per export, with the provided kinds marked, and the contained
+2. **Reached kinds**: `reached(B)` per export, with the provided kinds marked, and the Wasm
    modules B reaches. Every reached kind has one **witness path**, for the package and for each
    export: the least path in definition order from an export to an operation of that kind.
    One function builds every witness path, so the package's paths are the ones
@@ -2240,9 +2240,9 @@ dependencies, so a dependency that changed between the two revisions shows in th
 diff. A member absent on one side counts as a package with no exports there. With `--json` the
 output is `{"since": REV, "packages": [{"id", "diff"}]}`, where `diff` has `before`, `after`
 and `exports`, and each export has `change`, `reached`, `witness`, `takes`, `returns`,
-`provided`, `contained` and `unresolved`. A changed public function promise adds
+`provided`, `wasm` and `unresolved`. A changed public function promise adds
 `noalloc` with `before`, `after` and `breaking` Boolean fields.
-The `reached`, `takes`, `returns`, `provided` and `contained` fields are
+The `reached`, `takes`, `returns`, `provided` and `wasm` fields are
 `{"added", "removed"}` lists and `witness` maps each added reached kind to its path. This
 mode reads no registry status and writes no manifest. The exit status is 2 when some export
 reaches a kind it did not reach at REV, loses a public `noalloc` promise, when a member's reach is unresolved, or when a row's

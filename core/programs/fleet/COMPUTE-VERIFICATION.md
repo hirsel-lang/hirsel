@@ -35,7 +35,7 @@ Each invariant names the rule it follows from:
 | Federation and escrow | `AllocationConservation` | `sum_c` effective `allocation[p][c]` `<= limit[p]` | COMP-8 decrease before increase |
 | Federation and escrow | `SpillDepth <= 1` | no create is placed by more than two placement tiers | COMP-8 one-hop spill |
 | Non-interference | boundary check | compute modules import neither `OutboxCmd` nor `Key` from `types.hirsel` (build-time) | COMP-1 |
-| Contained Wasm | reference-entry equivalence | results, step counts, failure order, and replay tapes equal the pinned reference entry with CoW off | COMP-7 |
+| Wasm | reference-entry equivalence | results, step counts, failure order, and replay tapes equal the pinned reference entry with CoW off | COMP-7 |
 
 Timed assume/guarantee liveness obligations are separate from clock-free safety kernels
 ([FLT-7 K7](../../../docs/spec/fleet.md#flt-7-proof-ready-protocol-kernel-contract-k1k13)), under the COMP-3

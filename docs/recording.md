@@ -129,7 +129,7 @@ on local source builds and runs. A manifest cannot select a recording build:
 | `--set build.recording=yes` | 2 | `build.recording requires true or false` |
 | `run --record PATH` with an unsupported explicit grant | 75 | `recording refuses an unsupported grant` |
 | `run --record PATH` when the program links an operation this entry cannot record, such as any use of a `Secret` | 70 | `unqualified recording operation: NAME` |
-| `run --record PATH` when the program has a foreign module, contained or native | 1 | `recording refuses foreign code: the program has PACKAGE@MAJOR/MODULE`, with every such module |
+| `run --record PATH` when the program has a foreign module, Wasm or native | 1 | `recording refuses foreign code: the program has PACKAGE@MAJOR/MODULE`, with every such module |
 | `dev --record` | 1 (2 with `--json`) | `hirsel dev does not support --record` |
 | `test --record PATH` with more than one selected test | 2 | `--record requires one selected test` |
 | `test --record PATH` with an unsupported explicit grant | 2 | `recording refuses an unsupported grant` |
@@ -151,7 +151,7 @@ It retains the test's image as `hirsel run --record` does, so `hirsel tape repla
 replays it.
 
 Both commands check the grants that the selected test takes, including any its fixture
-adds. A test that takes `Clock`, `Tasks`, `Stdout` or the `Foreign` grant of a contained
+adds. A test that takes `Clock`, `Tasks`, `Stdout` or the `Foreign` grant of a Wasm
 module can be recorded in a package whose other tests take a `Dir` or a `Secret`. A selected test with any other grant is refused
 before its sources open, the test starts or a tape is created.
 
@@ -203,12 +203,12 @@ foreign code, the recording build succeeds, marks those helper spawn entries opa
 one `OPAQUE` tombstone block per opaque helper stream, and replays all non-opaque units with
 an explicit partial verdict (`replay: sealed: n of m units; opaque: k`) without executing any
 native code on replay. A test that reaches native code in any unit still gets no reused pass.
-A program whose only foreign calls are to contained WebAssembly modules has a recording build
+A program whose only foreign calls are to Wasm modules has a recording build
 and re-executes those modules during replay
-([FFI-14](spec/foreign.md#ffi-14-determinism-traps-and-replay)), though a contained `@test`
+([FFI-14](spec/foreign.md#ffi-14-determinism-traps-and-replay)), though a Wasm `@test`
 taking a `Foreign` grant still cannot reuse a passing verdict across runs.
 The standalone recording entry supports less. It refuses a test whose helper units can reach
-native code, so it writes no `OPAQUE` block, and it records contained calls only in a test:
+native code, so it writes no `OPAQUE` block, and it records Wasm calls only in a test:
 `build` and `run` refuse every program with foreign code.
 
 A recording executable started with the environment variable `HIRSEL_RECORD=PATH` records
@@ -1017,7 +1017,7 @@ loads one and continues.
   grid that is a function of the tape alone: one per `debug.anchor_frames` frames of the
   unit's stream, at the first eligible `TURN` at or after each grid point. Anchor 0 is the
   unit's entry.
-- A `TURN` is eligible unless a task of the unit is inside a contained foreign call at it.
+- A `TURN` is eligible unless a task of the unit is inside a Wasm foreign call at it.
 - A unit image is the evaluator's own checkpoint form. It holds the unit's tasks, memory and
   the tape host's state, which is a function of the frames consumed. It holds no native
   address and no step count.
@@ -1899,7 +1899,7 @@ only place its digest, target, `n_place`, idle time and witness appear; replay d
 them with `Metadata::from_serving_fields` and requires the wake, explicit and witness bits
 to match them. An unmanaged launch holds the digest, target, `n_place` and, when flagged,
 the idle time and witness version. Bit 32 adds the 41-byte calling PlaceKey, checked with
-`exchange::valid_birth`. A little-endian `u64` records the effective contained Wasm
+`exchange::valid_birth`. A little-endian `u64` records the effective Wasm
 stack allowance in bytes. Root and helper replays use it when they create their engine.
 When bit 6 is set, a varint between that allowance and the digest records the core
 count. The standalone reader rejects zero and counts above `u32.MAX` in this field.
@@ -1945,7 +1945,7 @@ prefix through the launch arguments to find and verify the pin.
 - The `GRANT` frame of an `Args` grant holds the argument vector as `bytes`. Every other
   kind's frame holds nothing after its kind, and a kind no tape grants (`Foreign`,
   `Compiler`, `Loader`, `Telemetry`, `TelemetrySource`) is `Corrupt`. A test that takes
-  `Foreign` for a contained module records no frame for it: replay runs the guest again, and
+  `Foreign` for a Wasm module records no frame for it: replay runs the guest again, and
   the module's pin is part of the build that the tape names.
 - No tape grants `Places` or `places.Ref`. An execution that holds either is refused at
   startup when it asks to record, and a tape that names one is `Corrupt`. A `Seed` never

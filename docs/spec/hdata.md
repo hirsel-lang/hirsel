@@ -633,15 +633,15 @@ The [package schema][pkg-schema] defines three `ForeignModule` providers,
 `Native(symbols: String, thread: Option[Thread], archives: List[ArchiveFile])`,
 `System(symbols: String, thread: Option[Thread], targets: List[SystemTarget])` and
 `Wasm(symbols: String, file: String, sha256: String, imports: Option[Map[String, String]], export: Option[Map[String, String]], byte_results: Option[Map[String, ByteResult]], imported_memory: Option[PrivateMemory], allocator: Option[Allocator], loans: Option[String], memory: Option[String], initialize: Option[String], instances: Option[Instances])`.
-A contained row's `imports` maps each Wasm import namespace to an ordinary source module
+A Wasm row's `imports` maps each Wasm import namespace to an ordinary source module
 of the same package, empty when omitted, and the optional `export`, `byte_results`,
 `imported_memory`, `allocator`, `loans`, `memory`, `initialize`, and `instances` fields
 configure exported names, byte-returning buffers, private imported memory, linear-memory
 allocation, loan policies, initialization, and instance pooling
-([FFI-11](foreign.md#ffi-11-a-contained-module-is-admitted-by-its-pin-and-its-shape)).
+([FFI-11](foreign.md#ffi-11-a-wasm-module-is-admitted-by-its-pin-and-its-shape)).
 The compiler builds rows with `symbols`, `file`, `sha256` and `instances: Some(Task)`. It
 refuses every other field and instance mode at the row
-([FFI-10](foreign.md#ffi-10-contained-modules-and-their-build)).
+([FFI-10](foreign.md#ffi-10-wasm-modules-and-their-build)).
 
 For both native providers, `Thread` is `Any`, `Own` or `Initial`, and an omitted `thread` is `Any`.
 Each `SystemTarget` requires `target: String`, `system: List[String]` and
@@ -658,7 +658,7 @@ and takes `system: Option[List[String]]`, the row's system libraries, and
 `bundle: Option[List[BundleLibrary]]`, its bundle libraries, each empty when omitted.
 `BundleLibrary` requires `path: String` and `symbols: List[String]`.
 See [FFI-2](foreign.md#ffi-2-foreign-modules) and
-[FFI-10](foreign.md#ffi-10-contained-modules-and-their-build) for module,
+[FFI-10](foreign.md#ffi-10-wasm-modules-and-their-build) for module,
 file, symbol and pin checks.
 
 ### Manifest refusals

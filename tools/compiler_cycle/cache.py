@@ -822,9 +822,10 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             if not any(why in str(exc) for why in ("invalid --tasks-shell: standalone.read_shell refused",
                                                    "invalid Tasks shell")):
                 raise
-            # These shells have another ABI. A CLI staged without shells cannot build the linker's driver, which
-            # needs a Tasks shell; the seed has its own.
-            shutil.rmtree(dest, ignore_errors=True)
+            # These shells have another ABI. Link this checkout's shells with `seed` (which has its own working
+            # Tasks shell for the linker's driver), then stage them with this checkout's CLI (which accepts the
+            # new shell ABI even when `seed` does not).
+            have_cli = cli.is_file()
             t_phase = time.monotonic()
             _log_phase("shells_seed", "start")
             try:
@@ -836,8 +837,10 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             t_phase = time.monotonic()
             _log_phase("seed_stage", "start", detail="mode=seed_shells")
             try:
-                seed_receipt = _stage_from_seed(dest, root=root, seed=seed, **mode_kw,
-                                                **stage_pins(seed, guess), **remote)
+                if not have_cli:
+                    shutil.rmtree(dest, ignore_errors=True)
+                    _stage_from_seed(dest, root=root, seed=seed, **mode_kw)
+                seed_receipt = stage_hirsel(dest, root=root, seed=cli, **mode_kw, **guess, **remote)
             except BaseException:
                 _log_phase("seed_stage", "failed", wall_s=time.monotonic() - t_phase, detail="mode=seed_shells")
                 raise
@@ -911,6 +914,18 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             _log_phase("rebind_stage", "start")
             try:
                 rebind_receipt = stage_hirsel(dest, root=root, seed=rebind_seed, compiler_kit=True, **shells)
+            except Refused as exc:
+                if rebind_seed == cli or not any(
+                    why in str(exc) for why in ("invalid --tasks-shell: standalone.read_shell refused",
+                                                "invalid Tasks shell")
+                ):
+                    _log_phase("rebind_stage", "failed", wall_s=time.monotonic() - t_phase)
+                    raise
+                try:
+                    rebind_receipt = stage_hirsel(dest, root=root, seed=cli, compiler_kit=True, **shells)
+                except BaseException:
+                    _log_phase("rebind_stage", "failed", wall_s=time.monotonic() - t_phase)
+                    raise
             except BaseException:
                 _log_phase("rebind_stage", "failed", wall_s=time.monotonic() - t_phase)
                 raise
