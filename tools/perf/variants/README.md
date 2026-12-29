@@ -120,3 +120,103 @@ ties, vector tails, unaligned reads, trailing bytes and truncation.
 ```bash
 "$HIRSEL" test tools/perf/variants --release --locked --test-timeout 300
 ```
+
+## Continuous representation mining
+
+From the repository root on Linux x86-64, choose an idle CPU and a new
+absolute output directory under the shared scratch directory. The [Makefile](Makefile)
+uses the newer shared compiler, the normal shared cache and the existing
+[Place call transport](../portable/workloads/place-call/). It runs the
+same variants executable with `--mine`. This mode needs GCC, binutils and
+the shared pack tools. It has no Clang dependency.
+
+```bash
+export RUN="$HOME/.cache/hirsel-scratch/representation-$(date +%s)"
+make -f tools/perf/variants/Makefile mine RUN="$RUN" CPU="${CPU:?select an idle core}"
+git rev-parse HEAD > "$RUN/revision"
+```
+
+Archive `mining.json`, `variants.jsonl`, the revision files and the image
+directories named by the receipt. Each contains the generated sources,
+build report, executable and disassembly. Publish leads through the same
+`discovery-inputs` producer as the source-form measurements, using a distinct
+file such as `representation.jsonl` so both sets remain available. Join on
+`variants.<family>.<consumer>.<stream>.<form>`. These are owner leads.
+Only a real consumer replay can establish an application benefit.
+
+### Receipt version 1
+
+[Mining, Measurement, Image and Sample](mining.hirsel) define the typed
+JSON output. [Controls](controls.hirsel) defines the SQLite and admission
+records. One run keeps its kit revision fixed. Each form has one release
+build. `image.build_ns` is elapsed compiler invocation time including
+linking. Read `artifact_hit` alongside it. A hit measures cached delivery.
+Code and static sizes are the actual `.text.hirsel` and `.hirsel_atom_data`
+section sizes. `extra_static_bytes` subtracts the first form of the same
+series and includes object headers and alignment. `hot` counts instructions
+attributed to kernel.hirsel within DWARF function extents, excluding literal
+data. It records an excerpt, digest, calls and byte-vector compares.
+The full disassembly includes helpers attributed to other source files.
+
+Each form runs in a fresh process for each of nine small and nine large
+samples. Arm order alternates. The timed interval covers only the kernel,
+with input construction and Linux smaps_rollup reads outside it. Each
+successful sample checks exit, digest and work against the [scalar oracle](oracle.hirsel).
+`operations` counts visits, including 16 passes for tag scans.
+`ns_per_op` is the large median divided by operations. The two
+[paired deltas](../model/ablation.hirsel) compare with the first form
+at the large and small sizes. Owner dispatch requires a changed hot
+body and a resolved improvement of at least 15% at both sizes. The
+vector and return comparisons also require the expected instructions.
+Unstable timings remain Unknown. Alias, unwind and inline table controls
+never generate speed leads against unlike work.
+
+`rss_delta` and `pss_delta` are signed differences of separate process
+medians in bytes. Divide by `large_rows - small_rows` to estimate marginal
+bytes per input. Page rounding and process noise can yield a small negative
+difference for constant space. `reservation_bytes` counts only the modeled
+containers' logical ChargeV1 data reservations. Static tables and scalar
+returns have zero such reservation. AWK reserves 16 slots regardless of
+iteration count. No memory counter is used to calculate a logical budget.
+
+### Inputs and controls
+
+The [series](matrix.hirsel) use deterministic models of the compiler
+consumers. The rates are controlled inputs for comparing forms.
+
+* The same 256-row cycle drives each scan and static table. AddressPart
+  marks every eighth value as having a base and varies its cost modulo
+  seven. BindingKind includes mutable and deferred locals. ReadState
+  includes open and changed reads. ItemKind visits every protocol code.
+  Optional tag scans hold Some throughout. Niche scans exercise both
+  absent states independently.
+* Inverse stream 0 selects only known codes. Stream 1 keeps the full
+  mixed byte including holes. The full-domain control uses tag 255 as
+  data. The sparse u32 control has three cases and allocates no inverse
+  table. The SQLite control replays the original three input sizes and
+  GCC twin and retains the actual 8-byte stride and 0/2/4 load evidence.
+* ReadState returns compare a direct helper with one kept out of line by
+  a cold recursive edge. Markdown follows call-result-copied-into-enum.
+  Stream 0 never constructs Code, 1024 constructs one per 1024 events,
+  2 alternates and 1 always constructs it. The alias retains the original
+  value, the unwind control forces a logged destruction every 1024 rows.
+  The split form stores a tag and common payload for every row, with the
+  remaining three words in a side table. AWK compares Count and set_number
+  with numeric slots alone or a fresh owning overwrite every 31 steps.
+  The drop witness reports the exact overwritten index in order.
+* Physics varies a cold field from one to eight words. Stream 0 reads
+  just the hot field. Stream 1 reads it and one cold word. Compare
+  Columns, List and separate lists within the same stream and width.
+  Native column_row uses row stride. Compare streams separately to see
+  the cost of projecting one additional field.
+* The bounded Place sends typed lists and four byte lanes between a caller
+  and a target in the same pack. Each Place has a 1 MiB cap. The target
+  measures a nested 8192-byte budget inside the 65536-byte entry. It checks
+  exact and one-byte-short admission, maximum rows, growth from 128 to
+  256, the refund on drop and an oversized reserve with unchanged contents.
+  The caller checks every mutated value and the ordered effect digest.
+  `admission` records LogicalOnly when capacity falls while both marginal
+  RSS and PSS for both arms are within 5% of one byte per row. PhysicalAlso
+  requires more than two bytes per row on both counters. Inconclusive
+  measurements remain Unknown. These are bounded model results, without
+  any change to charging or transport.

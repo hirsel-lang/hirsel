@@ -1,0 +1,431 @@
+const SMALL: u64 = 131072
+
+const LARGE: u64 = 1048576
+
+type Assembly: codec {
+    instructions: u64,
+    calls: u64,
+    vector_compare: bool,
+    excerpt: List[String],
+    sha256: String,
+}
+
+type Image: codec {
+    form: String,
+    artifacts: String,
+    build_ns: u64,
+    artifact_hit: Option[bool],
+    code_bytes: u64,
+    static_bytes: u64,
+    extra_static_bytes: i64,
+    hot: Assembly,
+}
+
+type Sample: codec {
+    ns: u64,
+    rss_bytes: u64,
+    pss_bytes: u64,
+    reservation_bytes: u64,
+    digest: u64,
+}
+
+type Measurement: codec {
+    family: String,
+    consumer: String,
+    stream: u64,
+    image: Image,
+    small: List[Sample],
+    large: List[Sample],
+    rss_delta: i64,
+    pss_delta: i64,
+    operations: u64,
+    ns_per_op: f64,
+    baseline: String,
+    holdout: model.ablation.Delta,
+    lead: bool,
+    versus_first: model.ablation.Delta,
+}
+
+type Mining: codec {
+    schema_version: u32,
+    revision: String,
+    small_rows: u64,
+    large_rows: u64,
+    place: PlaceReport,
+    admission: List[Admission],
+    sqlite: Regression,
+    measurements: List[Measurement],
+}
+
+fn replace_text(body: String, from: String, to: String) -> String {
+    let mut out = string.new()
+    std.string.push_replaced(mut out, body, from, to)
+    take out
+}
+
+fn specialize(d: Dir, g: Series, form: String) -> Result[Probe, String] waits {
+    let mut p = match g.family {
+        "scan" => scan(g.consumer, form),
+        "domain" | "inverse" => inverse_probe(form),
+        "niche" => niche_probe(form),
+        "return" => return_probe(g.consumer, form),
+        "layout" => layout_probe(form),
+        "physics" => physics(g.consumer, form),
+        "drop" => {
+            let code = read_text(d, "probes/overwrite.hirsel")?
+            let changed = replace_text(
+                code,
+                "if update {",
+                if form == "Count" {
+                    "if false {"
+                } else {
+                    "if true {"
+                },
+            )
+            if code == changed {
+                return Error("missing overwrite site")
+            }
+            experiment(
+                "",
+                "let mut slots: List[Value] = list.with_capacity(16)\n for i in 0u64 .. 16 { list.push(mut slots, Numeric(0.0)) }",
+                "assignments(mut slots, n, stream != 0, false)",
+                "16 * bytes[Value]",
+                1,
+                changed,
+            )
+        },
+        _ => return Error("unsupported family"),
+    }
+    let helpers: List[String] = match g.family {
+        "domain" => ["consumers", "inverse", "boundary"],
+        "inverse" => ["consumers", "inverse"],
+        "scan" => ["consumers"],
+        "layout" => ["events"],
+        "drop" => ["events", "unwind"],
+        "return" | "niche" => if form == "unwind" {
+            ["events", "unwind"]
+        } else if g.consumer == "Markdown" {
+            ["events"]
+        } else {
+            ["consumers", "niches"]
+        },
+        _ => [],
+    }
+    for name in helpers {
+        let body = read_text(d, "probes/\(name).hirsel")?
+        string.push(mut p.setup, "\n\(body)\n")
+    }
+    Ok(take p)
+}
+
+fn section(text: String, name: String) -> Result[u64, String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if let Some(rest) = string.strip_prefix(line, "\(name) ") {
+            let Some((size, _)) = string.split_once(string.trim(rest), " ") else {
+                break
+            }
+            let n: u64 = int.parse(size) ?=> |_| "bad section size"
+            return Ok(n)
+        }
+    }
+    Error("missing section \(name)")
+}
+
+// Hirsel stores inline source strings after the last instruction. Objdump
+// continues decoding them under the previous line number. Intersect source
+// attribution with the DWARF subprogram extents before counting instructions.
+fn extents(debug: String) -> Result[List[(u64, u64)], String] {
+    let mut out: List[(u64, u64)] = []
+    let mut at = 0u64
+    let mut low = 0u64
+    while let Some((line, next)) = string.next_line(debug, at) {
+        at = next
+        if let Some(
+            (_, pc),
+        ) = string.split_once(line, ": (addr) 0x") && string.contains(line, "DW_AT_low_pc") {
+            low = int.parse_uint(pc, 16) ?=> |_| "invalid low pc"
+        }
+        if let Some(
+            (_, len),
+        ) = string.split_once(
+            line,
+            ": (udata) ",
+        ) && string.contains(line, "DW_AT_high_pc") && low > 0 {
+            let n: u64 = int.parse(len) ?=> |_| "invalid extent"
+            list.push(mut out, (low, low + n))
+            low = 0
+        }
+    }
+    Ok(take out)
+}
+
+fn executable(ranges: List[(u64, u64)], pc: u64) -> bool {
+    for (lo, hi) in ranges {
+        if lo <= pc && pc < hi {
+            return true
+        }
+    }
+    false
+}
+
+fn assembly(text: String, ranges: List[(u64, u64)]) -> Result[Assembly, String] {
+    let mut excerpt: List[String] = []
+    let mut active = false
+    let mut at = 0u64
+    let mut count = 0u64
+    let mut calls = 0u64
+    let mut vector = false
+    let mut body = string.new()
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if !string.starts_with(line, " ") {
+            active = string.contains(line, "/kernel.hirsel:")
+            continue
+        }
+        if let Some((addr, rhs)) = string.split_once(line, ":\t") && active {
+            let pc: u64 = int.parse_uint(string.trim(addr), 16) ?=> |_| "bad address"
+            if !executable(ranges, pc) {
+                continue
+            }
+            let op = string.trim(rhs)
+            if op == "" || string.contains(op, "(bad)") {
+                return Error("invalid instruction")
+            }
+            count += 1
+            if string.starts_with(op, "call") {
+                calls += 1
+            }
+            if string.contains(op, "pcmpeqb") {
+                vector = true
+            }
+            if list.len(excerpt) < 16 {
+                list.push(mut excerpt, string.from(op))
+            }
+            string.push(mut body, "\(op)\n")
+        }
+    }
+    if count == 0 {
+        return Error("missing hot source instructions")
+    }
+    Ok(Assembly(
+        instructions: count,
+        calls: calls,
+        vector_compare: vector,
+        excerpt: take excerpt,
+        sha256: std.sha256.hex(string.as_bytes(body)),
+    ))
+}
+
+fn build_probe(h: PeerHost, g: Series, form: String) -> Result[Image, String] waits {
+    let p = specialize(h.root, g, form)?
+    let name = "\(g.family)-\(g.consumer)-\(form)"
+    let mut dir = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + string.byte_len(name) + 1)
+    string.push(mut dir, "\(name)-")
+    let d = std.dir.create_temp(h.root, mut dir) ?=> |_| "cannot create \(name)"
+    for (
+        file,
+        src,
+    ) in [
+        ("hirsel.hdata", read_text(h.root, "probes/package.hdata")?),
+        ("main.hirsel", read_text(h.root, "probes/main.hirsel")?),
+        ("setup.hirsel", clone(p.setup)),
+        ("kernel.hirsel", clone(p.kernel)),
+    ] {
+        std.file.write(d, file, string.as_bytes(src)) ?=> |_| "cannot write \(file)"
+    }
+    let build = launch_peer(h, dir, h.hirsel, ["build", ".", "--release", "--json", "-o", "probe"])?
+    std.file.write(d, "build.json", string.as_bytes(build.text)) ?=> |_| "build log"
+    let Exited(0) = build.status else {
+        return Error("failed to build \(dir), see build.json")
+    }
+    let mut hit: Option[bool] = None
+    region r {
+        let report = std.json.parse(r, build.text) ?=> |_| "invalid build report"
+        let Some(native) = std.json.pointer(report, "/result/native") else {
+            return Error("missing image")
+        }
+        hit = std.json.opt_bool_field(native, "artifact_hit") ?=> |_| "invalid cache status"
+    }
+    let asm = command(
+        h,
+        dir,
+        "/usr/bin/objdump",
+        ["-d", "-j", ".text.hirsel", "-l", "--no-show-raw-insn", "-Mintel", "probe"],
+    )?
+    std.file.write(d, "probe.asm", string.as_bytes(asm.text)) ?=> |_| "assembly log"
+    let sizes = command(h, dir, "/usr/bin/size", ["-A", "probe"])?
+    let debug = command(h, dir, "/usr/bin/readelf", ["--debug-dump=info", "--wide", "probe"])?
+    let hot = assembly(asm.text, extents(debug.text)?) ?=> |why| "\(dir) \(why)"
+    Ok(Image(
+        form: clone(form),
+        artifacts: take dir,
+        build_ns: build.ns,
+        artifact_hit: hit,
+        code_bytes: section(sizes.text, ".text.hirsel")?,
+        static_bytes: section(sizes.text, ".hirsel_atom_data")?,
+        extra_static_bytes: 0,
+        hot: take hot,
+    ))
+}
+
+fn observe(
+    h: PeerHost,
+    img: Image,
+    n: u64,
+    stream: u64,
+    want: u64,
+    passes: u64,
+) -> Result[Sample, String] waits {
+    let run = command(h, img.artifacts, "./probe", ["\(n)", "\(stream)"])
+        ?=> |why| "\(img.artifacts) \(why)"
+    let mut words: List[u64] = []
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(string.trim(run.text), at, " ") {
+        at = next
+        list.push(mut words, int.parse(word) ?=> |_| "invalid observation")
+    }
+    if list.len(words) != 6
+        || words[0] != want
+        || words[1] == 0
+        || words[2] == 0
+        || words[3] == 0
+        || words[5] != n * passes {
+        return Error("\(img.artifacts) stream \(stream) expected \(want) for \(n), got \(run.text)")
+    }
+    Ok(Sample(
+        ns: words[1],
+        rss_bytes: words[2],
+        pss_bytes: words[3],
+        reservation_bytes: words[4],
+        digest: words[0],
+    ))
+}
+
+fn times(samples: List[Sample]) -> List[u64] {
+    let mut ns: List[u64] = []
+    for s in samples {
+        list.push(mut ns, s.ns)
+    }
+    ns
+}
+
+fn footprint(samples: List[Sample], rss: bool) -> i64 {
+    let mut sizes: List[u64] = []
+    for s in samples {
+        list.push(
+            mut sizes,
+            if rss {
+                s.rss_bytes
+            } else {
+                s.pss_bytes
+            },
+        )
+    }
+    int.narrow(result.unwrap(model.baseline.spread(sizes)).median)
+}
+
+fn measure_stream(
+    h: PeerHost,
+    g: Series,
+    stream: u64,
+    images: List[Image],
+    mut rows: List[Measurement],
+) -> Result[(), String] waits {
+    let passes = if g.family == "scan" {
+        16u64
+    } else {
+        1u64
+    }
+    let small = expected_digest(g, stream, SMALL)
+    let large = expected_digest(g, stream, LARGE)
+    let mut lo: List[List[Sample]] = []
+    let mut hi: List[List[Sample]] = []
+    for img in images {
+        list.push(mut lo, [])
+        list.push(mut hi, [])
+    }
+    for pair in 0u64 .. model.ablation.PAIRS {
+        for j in 0u64 .. list.len(images) {
+            let k = if pair % 2 == 0 {
+                j
+            } else {
+                list.len(images) - 1 - j
+            }
+            list.push(mut lo[k], observe(h, images[k], SMALL, stream, small, passes)?)
+            list.push(mut hi[k], observe(h, images[k], LARGE, stream, large, passes)?)
+        }
+    }
+    let base = times(hi[0])
+    for i in 0u64 .. list.len(images) {
+        let pair = model.ablation.paired_delta(base, times(hi[i]))
+        let holdout = model.ablation.paired_delta(times(lo[0]), times(lo[i]))
+        let ns: f64 = float.from_int(pair.variant_ns)
+        list.push(
+            mut rows,
+            Measurement(
+                family: clone(g.family),
+                consumer: clone(g.consumer),
+                stream: stream,
+                image: clone(images[i]),
+                baseline: clone(images[0].form),
+                lead: dispatchable(g, images[0], images[i], pair, holdout),
+                holdout: holdout,
+                small: clone(lo[i]),
+                large: clone(hi[i]),
+                rss_delta: footprint(hi[i], true) - footprint(lo[i], true),
+                pss_delta: footprint(hi[i], false) - footprint(lo[i], false),
+                operations: LARGE * passes,
+                ns_per_op: ns / float.from_int(LARGE * passes),
+                versus_first: pair,
+            ),
+        )
+    }
+    Ok(())
+}
+
+fn mine_variants(h: PeerHost) -> Result[(), String] waits {
+    let revision = kit_revision(h)?
+    let format: std.json.Format[PlaceReport] = result.unwrap(std.json.interop(RejectUnknown))
+    let kit = option.unwrap(string.strip_suffix(h.hirsel, "/hirsel"))
+    let live = command(
+        h,
+        "limits",
+        "./load",
+        ["\(kit)/toolchain/libexec/hirsel/pack-worker", "probe", "1", "1", "."],
+    )?
+    let place = std.json.from_string(format, live.text, 1048576) ?=> |_| "invalid Place report"
+    if !valid_place(place) {
+        return Error("Place parity or budget mismatch")
+    }
+    let sqlite = sqlite_control(h)?
+    let mut rows: List[Measurement] = []
+    for g in series() {
+        let mut images: List[Image] = []
+        for form in g.forms {
+            list.push(mut images, build_probe(h, g, form)?)
+        }
+        let base: i64 = int.narrow(images[0].static_bytes)
+        for i in 0u64 .. list.len(images) {
+            images[i].extra_static_bytes = int.narrow::[u64, i64](images[i].static_bytes) - base
+        }
+        for stream in g.streams {
+            measure_stream(h, g, stream, images, mut rows)?
+        }
+    }
+    if kit_revision(h)? != revision {
+        return Error("shared kit changed")
+    }
+    let report = Mining(
+        schema_version: 1,
+        revision: revision,
+        small_rows: SMALL,
+        large_rows: LARGE,
+        sqlite: take sqlite,
+        admission: admission(place, rows)?,
+        place: take place,
+        measurements: take rows,
+    )
+    publish(h, report)
+}

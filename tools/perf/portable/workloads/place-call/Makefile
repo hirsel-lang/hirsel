@@ -4,9 +4,12 @@ all: load plan
 load: $(WORKLOAD)/load.c $(WORKLOAD)/../../netload/net.h
 	gcc -std=gnu11 -O3 -Wall -Wextra -Werror -I$(WORKLOAD)/../../netload $< -o $@
 
-plan: $(WORKLOAD)/guest/* $(WORKLOAD)/prepare/*
+plan: $(WORKLOAD)/guest/* $(WORKLOAD)/prepare/* $(PROBE)
 	mkdir -p objects/images
 	cp -R $(WORKLOAD)/guest $(WORKLOAD)/prepare .
+ifneq ($(strip $(PROBE)),)
+	cat $(PROBE) > guest/call.hirsel
+endif
 	$(HIRSEL) lock prepare --offline
 	$(HIRSEL) build prepare --release --frozen -o encoder
 	$(HIRSEL) lock guest --offline

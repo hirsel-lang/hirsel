@@ -1,0 +1,242 @@
+type Regression: codec {
+    artifacts: String,
+    inputs: List[u64],
+    checksums: List[u64],
+    arms: List[model.ablation.Arm],
+    loads: String,
+    packed_8_at_0_2_4: bool,
+}
+
+// Pin the original geometry, line, input sizes and answers. Run both arms
+// through the same external-build path as the original GCC twin comparisons.
+fn sqlite_control(h: PeerHost) -> Result[Regression, String] waits {
+    let p = model.ablation.PeerCase(
+        case_id: "enum-field-widens-record",
+        mechanism: "row stride",
+        role: "control",
+        vein: "enum-field-widens-record",
+        geometry_sha256: "e749aa7c05b83c5f38fd67c012f1a3b16a390692b71d00a0a61eeb3b9e810434",
+        symbol: "main",
+        line: 20,
+        iterations: 1010003,
+        expected: "Ok(1632695672)",
+    )
+    let mut dir = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 7)
+    string.push(mut dir, "sqlite-")
+    let d = std.dir.create_temp(h.root, mut dir) ?=> |_| "cannot stage sqlite"
+    stage(h, p, d)?
+    let plan = model.ablation.peer_plan()
+    let mut twins: List[model.ablation.Arm] = [clone(plan[0]), clone(plan[1])]
+    let inputs: List[u64] = [10003, 1010003, 2010003]
+    let checksums: List[u64] = [762314567, 1632695672, 2254895748]
+    for i in 0u64 .. 2 {
+        build_peer(h, dir, d, mut twins[i])?
+        for j in 0u64 .. 3 {
+            let run = launch_peer(h, dir, "./\(twins[i].name)", ["\(inputs[j])"])?
+            if observed(run.status, run.text)? != ("Ok(\(checksums[j]))", 0u8) {
+                return Error("SQLite parity mismatch")
+            }
+            list.push(mut twins[i].runtime_ns, run.ns)
+        }
+    }
+    let asm = command(
+        h,
+        dir,
+        "/usr/bin/objdump",
+        ["-d", "-j", ".text.hirsel", "-l", "--no-show-raw-insn", "-Mintel", "hirsel"],
+    )?
+    std.file.write(d, "hirsel.asm", string.as_bytes(asm.text)) ?=> |_| "cannot save SQLite asm"
+    let loads = sqlite_loads(asm.text)
+    Ok(Regression(
+        artifacts: take dir,
+        inputs: take inputs,
+        checksums: take checksums,
+        arms: take twins,
+        packed_8_at_0_2_4: packed_sqlite(loads),
+        loads: take loads,
+    ))
+}
+
+fn sqlite_loads(asm: String) -> String {
+    let mut at = 0u64
+    let mut active = false
+    let mut out = string.new()
+    while let Some((line, next)) = string.next_line(asm, at) {
+        at = next
+        if active {
+            if !string.starts_with(line, " ") {
+                break
+            }
+            string.push(mut out, "\(line)\n")
+        }
+        active = active || line == "/hirsel-source/main.hirsel:20"
+    }
+    take out
+}
+
+fn packed_sqlite(loads: String) -> bool {
+    // Match the exact scaled base in both LEA and the first load, and the
+    // destination register in the two field loads. Unknown on a new spelling.
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(loads, at) {
+        at = next
+        if let Some((_, rhs)) = string.split_once(line, "\tlea ") {
+            if let Some(
+                (reg, src),
+            ) = string.split_once(string.trim(rhs), ",") && string.ends_with(src, "*8]") {
+                return string.contains(loads, ",WORD PTR \(src)")
+                    && string.contains(loads, ",WORD PTR [\(reg)+0x2]")
+                    && string.contains(loads, ",DWORD PTR [\(reg)+0x4]")
+            }
+        }
+    }
+    false
+}
+
+type Admission: codec {
+    consumer: String,
+    form: String,
+    rows_at_cap: u64,
+    byte_rows_at_cap: u64,
+    rss_delta: i64,
+    byte_rss_delta: i64,
+    pss_delta: i64,
+    byte_pss_delta: i64,
+    verdict: String,
+}
+
+fn near_byte(delta: i64, n: u64) -> bool {
+    let size: i64 = int.narrow(n)
+    delta >= size - size / 20 && delta <= size + size / 20
+}
+
+fn loss_verdict(
+    limit: u64,
+    byte_limit: u64,
+    rss: i64,
+    pss: i64,
+    byte_rss: i64,
+    byte_pss: i64,
+) -> String {
+    let span = LARGE - SMALL
+    let twice: i64 = int.narrow(2 * span)
+    if limit >= byte_limit {
+        "NoLoss"
+    } else if !near_byte(byte_rss, span) || !near_byte(byte_pss, span) {
+        "Unknown"
+    } else if near_byte(rss, span) && near_byte(pss, span) {
+        "LogicalOnly"
+    } else if rss > twice && pss > twice {
+        "PhysicalAlso"
+    } else {
+        "Unknown"
+    }
+}
+
+fn admission(place: PlaceReport, rows: List[Measurement]) -> Result[List[Admission], String] {
+    let mut joined: List[Admission] = []
+    for i in 0u64 .. list.len(place.rows) {
+        let b = view place.rows[i]
+        if b.storage == "u8" {
+            continue
+        }
+        let ctrl = view place.rows[i / 4 * 4 + 3]
+        let mut count = 0u64
+        for r in rows {
+            if r.family != "scan" || r.consumer != b.consumer || r.image.form != b.storage {
+                continue
+            }
+            for byte in rows {
+                if byte.family != "scan" || byte.consumer != b.consumer || byte.image.form != "u8" {
+                    continue
+                }
+                if r.large[0].reservation_bytes != b.charge * LARGE
+                    || byte.large[0].reservation_bytes != LARGE {
+                    return Error("reservation mismatch")
+                }
+                let verdict = loss_verdict(
+                    b.rows_at_cap,
+                    ctrl.rows_at_cap,
+                    r.rss_delta,
+                    r.pss_delta,
+                    byte.rss_delta,
+                    byte.pss_delta,
+                )
+                list.push(
+                    mut joined,
+                    Admission(
+                        consumer: clone(b.consumer),
+                        form: clone(b.storage),
+                        rows_at_cap: b.rows_at_cap,
+                        byte_rows_at_cap: ctrl.rows_at_cap,
+                        rss_delta: r.rss_delta,
+                        byte_rss_delta: byte.rss_delta,
+                        pss_delta: r.pss_delta,
+                        byte_pss_delta: byte.pss_delta,
+                        verdict: take verdict,
+                    ),
+                )
+                count += 1
+            }
+        }
+        if count != 1 {
+            return Error("missing or duplicate comparison")
+        }
+    }
+    Ok(take joined)
+}
+
+fn dispatchable(
+    g: Series,
+    baseline: Image,
+    img: Image,
+    trial: model.ablation.Delta,
+    holdout: model.ablation.Delta,
+) -> bool {
+    if img.hot.sha256 == baseline.hot.sha256
+        || trial.status != "Resolved"
+        || holdout.status != "Resolved"
+        || trial.paired_ratio_ppm > 850000
+        || holdout.paired_ratio_ppm > 850000 {
+        return false
+    }
+    if g.family == "return" {
+        return g.consumer != "Markdown" && baseline.hot.calls > 0 && img.hot.calls == 0
+    }
+    if img.form == "vector" {
+        return img.hot.vector_compare
+    }
+    !string.starts_with(img.form, "inline")
+}
+
+fn publish(h: PeerHost, report: Mining) -> Result[(), String] waits {
+    let mut raw = string.new()
+    std.json.push_typed(mut raw, result.unwrap(std.json.interop(RejectUnknown)), report)
+        ?=> |_| "cannot encode mining receipts"
+    let mut leads = string.new()
+    for r in report.measurements {
+        if !r.lead {
+            continue
+        }
+        let pair = view r.versus_first
+        let id = "variants.\(r.family).\(r.consumer).\(r.stream).\(r.image.form)"
+        let finding = Lead(
+            id: take id,
+            kind: "variant",
+            family: "tag representations / \(r.family)",
+            consumer: clone(r.consumer),
+            owner: "Compiler codegen",
+            source: "mining.json",
+            revision: clone(report.revision),
+            status: "lead",
+            evidence: "\(r.baseline) vs \(r.image.form), stream \(r.stream), \(r.operations) operations. Medians \(pair.baseline_ns) vs \(pair.variant_ns) ns. Holdout ratio \(r.holdout.paired_ratio_ppm) ppm.",
+            next: "Inspect \(r.image.artifacts)/probe.asm and replay the consumer with its distribution and the same ownership effects.",
+        )
+        string.push(mut leads, result.unwrap(std.json.text(finding)))
+        string.push(mut leads, "\n")
+    }
+    std.file.replace(h.root, "mining.json", string.as_bytes(raw)) ?=> |_| "cannot write mining.json"
+    std.file.replace(h.root, "variants.jsonl", string.as_bytes(leads))
+        ?=> |_| "cannot write variants.jsonl"
+    Ok(())
+}

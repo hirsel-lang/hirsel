@@ -144,6 +144,25 @@ static void command(int fd, uint32_t tag) {
     send_bytes(fd, frame, sizeof frame);
 }
 
+static void forward_call(Slot *s, int i, int j, const unsigned char *arg, uint32_t len) {
+    CHECK(len <= 65536 - 87);
+    unsigned char b[87 + len];
+    put32(b, 83 + len);
+    put32(b + 4, 28);
+    s->serial = ++serial;
+    put(b + 8, serial);
+    put(b + 16, 1);
+    memset(b + 24, 'a', 41);
+    b[24] = 'c';
+    b[64] = 'f' + i;
+    put32(b + 65, 6);
+    memcpy(b + 69, "answer", 6);
+    put(b + 75, clock_ns(CLOCK_MONOTONIC) + 10000000000ull);
+    put32(b + 83, len);
+    memcpy(b + 87, arg, len);
+    send_bytes(target[j].life, b, 87 + len);
+}
+
 static void dispatch(int j) {
     Window *w = &window[j];
     if (!w->size || w->active == 2) return;
@@ -155,21 +174,28 @@ static void dispatch(int j) {
     CHECK(!s->serial && s->count < WARM + CALLS);
     u64 x = ((i + 1) * 100 + j + 1) * 10000 + s->count++;
     CHECK(word(arg + 4) == x);
-    unsigned char b[99] = {0};
-    put32(b, sizeof b - 4);
-    put32(b + 4, 28);
-    s->serial = ++serial;
-    put(b + 8, serial);
-    put(b + 16, 1);
-    memset(b + 24, 'a', 41);
-    b[24] = 'c';
-    b[64] = 'f' + i;
-    put32(b + 65, 6);
-    memcpy(b + 69, "answer", 6);
-    put(b + 75, clock_ns(CLOCK_MONOTONIC) + 10000000000ull);
-    put32(b + 83, 12);
-    memcpy(b + 87, arg, 12);
-    send_bytes(target[j].life, b, sizeof b);
+    forward_call(s, i, j, arg, 12);
+}
+
+static void relay_probe(void) {
+    unsigned char b[65536], reply[65536] = {0};
+    Slot *s = &caller[0];
+    u64 n = request(s, b);
+    CHECK(b[0] == 23 && n >= 95 && !b[86] && word(b + 70) == 2 && word(b + 87) == n - 95);
+    forward_call(s, 0, 0, b + 95, n - 95);
+    do { n = lifecycle(target[0].life, b); } while (n == 20 && size32(b) == 29);
+    CHECK(size32(b) == 37 && n >= 17 && word(b + 4) == s->serial && size32(b + 12) == n - 16);
+    CHECK(!b[16] && n < sizeof reply);
+    put(reply, n - 7);
+    reply[8] = 128;
+    put(reply + 9, s->id);
+    memcpy(reply + 18, b + 17, n - 17);
+    send_bytes(s->places, reply, n + 1);
+    confirm(s, "report", 0);
+    n = request(s, b);
+    CHECK(b[0] == 23 && n > 99 && word(b + 70) == 1 && word(b + 87) == n - 95 && size32(b + 95) == n - 99);
+    CHECK(fwrite(b + 99, 1, n - 99, stdout) == n - 99);
+    answer(s, 1);
 }
 
 static void deliver(int j) {
@@ -218,7 +244,9 @@ static int cmp(const void *a, const void *b) {
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc == 6 && !chdir(argv[5]) && (!strcmp(argv[2], "pack") || !strcmp(argv[2], "wire")));
+    CHECK(argc == 6 && !chdir(argv[5]));
+    int probe = !strcmp(argv[2], "probe");
+    CHECK(probe || !strcmp(argv[2], "pack") || !strcmp(argv[2], "wire"));
     int split = !strcmp(argv[2], "wire");
     callers = atoi(argv[3]);
     targets = atoi(argv[4]);
@@ -240,8 +268,12 @@ int main(int argc, char **argv) {
     CHECK(image_fd >= 0);
     struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE, .size = sizeof a,
         .config = PERF_COUNT_HW_INSTRUCTIONS, .exclude_kernel = 1, .exclude_hv = 1, .inherit = 1};
-    counter = syscall(SYS_perf_event_open, &a, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
-    CHECK(counter >= 0);
+    if (probe) {
+        CHECK(callers == 1 && targets == 1);
+    } else {
+        counter = syscall(SYS_perf_event_open, &a, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+        CHECK(counter >= 0);
+    }
     Pool pool = start(argv[1]), second;
     if (split) second = start(argv[1]);
     struct pollfd fds[MAX_TARGETS + MAX_CALLERS];
@@ -263,6 +295,12 @@ int main(int argc, char **argv) {
         fds[i] = (struct pollfd){s->places, POLLIN, 0};
     }
     CHECK(!munmap(plan, size));
+    if (probe) {
+        relay_probe();
+        command(target[0].life, 12);
+        finish(pool);
+        return 0;
+    }
     u64 ins = 0, wall = 0, memory = 0;
     for (int phase = 1; phase <= 3; phase++) {
         int arrived = 0;
