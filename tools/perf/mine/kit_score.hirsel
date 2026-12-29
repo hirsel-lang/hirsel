@@ -10,21 +10,16 @@ pub const OUTLIER_RATIO_HIGH: f64 = 10.0
 
 pub const OUTLIER_RATIO_LOW: f64 = 0.1
 
-pub const CANONICAL_SUITES: Inline[String, 6] = [
-    "awfy",
-    "langarena",
-    "json",
-    "http",
-    "store",
-    "lang-bench",
-]
+pub const CANONICAL_SUITES: Inline[
+    String,
+    6,
+] = ["awfy", "langarena", "json", "http", "store", "lang-bench"]
 
 /// Tasks explicitly listed in `hirsel-public-benchmarks/langarena/laws.hirsel` `moved()` as unported.
-pub const LANGARENA_MOVED_UNPORTED: Inline[String, 3] = [
-    "CSV::Parse",
-    "Etc::LogParser",
-    "Template::Regex",
-]
+pub const LANGARENA_MOVED_UNPORTED: Inline[
+    String,
+    3,
+] = ["CSV::Parse", "Etc::LogParser", "Template::Regex"]
 
 pub const HISTORY_TSV_HEADER: String =
     "measured_at_utc\tmeasured_epoch\ttier\tsuite\thost\thirsel_sha\tdriver_digest\tworkload\tmetric\thirsel_num\thirsel_display\tpeer_name\tpeer_num\tpeer_display\tratio_display"
@@ -130,6 +125,25 @@ pub type SuiteSummary: codec + send {
     rows: List[RowScore],
 }
 
+pub type HistoryAlert: codec + send {
+    kind: String,
+    suite: String,
+    host: String,
+    workload: String,
+    metric: String,
+    runs: u64,
+    slow_runs: u64,
+    window_size: u64,
+    baseline_num: u64,
+    latest_num: u64,
+    onset_sha: String,
+    alarm_sha: String,
+    ratio_vs_baseline: f64,
+    higher_is_better: bool,
+    owner: String,
+    detail: String,
+}
+
 pub type KitScoreBoard: codec + send {
     schema: String,
     measured_at_utc: String,
@@ -145,6 +159,7 @@ pub type KitScoreBoard: codec + send {
     driver_digest: String,
     reps: u64,
     suites: List[SuiteSummary],
+    history_alerts: List[HistoryAlert],
 }
 
 // ---------------------------------------------------------------------------
@@ -807,7 +822,405 @@ pub fn build_board(
         driver_digest: clone(driver_digest),
         reps: reps,
         suites: suites,
+        history_alerts: list.new(),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Multi-run history trend detection (4-of-5 nightly slowdown + CUSUM slow drift)
+// ---------------------------------------------------------------------------
+
+type HistoryPoint {
+    epoch_ms: u64,
+    seq: u64,
+    sha: String,
+    raw_num: String,
+    has_dot: bool,
+}
+
+fn split_tabs(line: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(line, at, "\t") {
+        at = next
+        list.push(mut out, string.from(part))
+    }
+    out
+}
+
+fn parse_scaled_decimal(raw: String, frac_digits: u64) -> Option[u64] {
+    let s = string.from(string.trim(raw))
+    if string.byte_len(s) == 0u64 || string.starts_with(s, "-") {
+        return None
+    }
+    let (whole_s, frac_s) = match string.split_once(s, ".") {
+        Some((w, f)) => (string.from(w), string.from(f)),
+        None => (s, string.new()),
+    }
+    let whole = if string.byte_len(whole_s) == 0u64 {
+        0u64
+    } else {
+        result.ok(int.parse_uint(whole_s, 10u32))?
+    }
+    let scale = pow10(frac_digits)
+    if frac_digits == 0u64 {
+        return Some(whole)
+    }
+    let mut padded = string.new()
+    let mut taken = 0u64
+    for b in string.as_bytes(frac_s) {
+        if b < b'0' || b > b'9' {
+            return None
+        }
+        if taken < frac_digits {
+            let mut one: Bytes = list.new()
+            list.push(mut one, b)
+            let Ok(ch) = string.from_utf8(take one) else {
+                return None
+            }
+            string.push(mut padded, ch)
+            taken += 1u64
+        }
+    }
+    while taken < frac_digits {
+        string.push(mut padded, "0")
+        taken += 1u64
+    }
+    let frac_val = result.ok(int.parse_uint(padded, 10u32))?
+    let max_whole = 18446744073709551615u64 / scale
+    if whole > max_whole {
+        return Some(18446744073709551615u64)
+    }
+    Some(int.saturating_add(whole * scale, frac_val))
+}
+
+fn metric_higher_is_better(metric: String) -> bool {
+    let mut lower = clone(metric)
+    string.make_ascii_lower(mut lower)
+    string.contains(lower, "req_s")
+        || string.contains(lower, "ops_s")
+        || string.contains(lower, "rps")
+        || string.contains(lower, "qps")
+        || string.contains(lower, "throughput")
+        || string.contains(lower, "mb_s")
+        || string.contains(lower, "gb_s")
+        || string.contains(lower, "items_s")
+        || string.contains(lower, "msg_s")
+        || string.contains(lower, "rows_s")
+        || string.contains(lower, "lines_s")
+        || string.contains(lower, "per_sec")
+}
+
+fn median_u64(xs: List[u64]) -> u64 {
+    let n = list.len(xs)
+    if n == 0u64 {
+        return 0u64
+    }
+    let mut sorted = clone(xs)
+    list.sort(
+        mut sorted,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mid = n / 2u64
+    if n % 2u64 == 1u64 {
+        sorted[mid]
+    } else {
+        let lo = sorted[mid - 1u64]
+        let hi = sorted[mid]
+        lo + (hi - lo) / 2u64
+    }
+}
+
+fn half_spread_u64(xs: List[u64]) -> u64 {
+    if list.len(xs) < 2u64 {
+        return 0u64
+    }
+    let mut lo = xs[0]
+    let mut hi = xs[0]
+    for v in xs {
+        if v < lo {
+            lo = v
+        }
+        if v > hi {
+            hi = v
+        }
+    }
+    (hi - lo) / 2u64
+}
+
+fn slowdown_ratio(baseline: u64, observed: u64, higher_is_better: bool) -> f64 {
+    if baseline == 0u64 || observed == 0u64 {
+        return 1.0
+    }
+    let bf: f64 = float.from_int(baseline)
+    let of: f64 = float.from_int(observed)
+    if higher_is_better {
+        bf / of
+    } else {
+        of / bf
+    }
+}
+
+fn is_slower_beyond(value: u64, reference: u64, margin: u64, higher_is_better: bool) -> bool {
+    if higher_is_better {
+        int.saturating_add(value, margin) < reference
+    } else {
+        value > int.saturating_add(reference, margin)
+    }
+}
+
+/// Scans a 15-column `history.tsv` log and returns multi-run slowdown alerts:
+/// - `4_of_5_slowdown`: at least 4 of the latest 5 runs are slower than the preceding
+///   baseline by more than max(2%, baseline half-spread).
+/// - `slow_drift`: cumulative slow drift across runs detected by
+///   `bench_stats.changepoint.detect` whose slowdown persists into the latest runs.
+pub fn detect_history_alerts(history_tsv: String) -> List[HistoryAlert] {
+    let mut series: Map[(String, String, String, String), List[HistoryPoint]] = map.new()
+    let mut at = 0u64
+    let mut seq = 0u64
+    while let Some((raw, next)) = string.next_line(history_tsv, at) {
+        at = next
+        seq += 1u64
+        let line = string.from(string.trim(raw))
+        if string.byte_len(line) == 0u64
+            || string.starts_with(line, "measured_at_utc\t")
+            || string.starts_with(line, "#") {
+            continue
+        }
+        let cols = split_tabs(line)
+        if list.len(cols) < 10u64 {
+            continue
+        }
+        let Some(epoch_ms) = parse_scaled_decimal(cols[1], 3u64) else {
+            continue
+        }
+        let suite = string.from(string.trim(cols[3]))
+        let host = string.from(string.trim(cols[4]))
+        let sha = string.from(string.trim(cols[5]))
+        let workload = string.from(string.trim(cols[7]))
+        let metric = string.from(string.trim(cols[8]))
+        let raw_num = string.from(string.trim(cols[9]))
+        if string.byte_len(suite) == 0u64
+            || string.byte_len(workload) == 0u64
+            || string.byte_len(metric) == 0u64
+            || string.byte_len(raw_num) == 0u64 {
+            continue
+        }
+        let has_dot = string.contains(raw_num, ".")
+        if option.is_none(parse_scaled_decimal(
+            clone(raw_num),
+            if has_dot {
+                3u64
+            } else {
+                0u64
+            },
+        )) {
+            continue
+        }
+        let key = (suite, host, workload, metric)
+        let mut pts = match map.get(series, key) {
+            Some(existing) => clone(existing),
+            None => list.new(),
+        }
+        list.push(mut pts, HistoryPoint(epoch_ms, seq, sha, raw_num, has_dot))
+        map.insert(mut series, take key, take pts)
+    }
+
+    let mut alerts: List[HistoryAlert] = list.new()
+    for ((suite, host, workload, metric), raw_pts) in series {
+        let mut sorted = clone(raw_pts)
+        list.sort(
+            mut sorted,
+            fn(a: HistoryPoint, b: HistoryPoint) -> Order {
+                if a.epoch_ms != b.epoch_ms {
+                    return order.compare(a.epoch_ms, b.epoch_ms)
+                }
+                order.compare(a.seq, b.seq)
+            },
+        )
+        // Deduplicate consecutive identical (epoch_ms, sha) entries so re-runs do not double count.
+        let mut pts: List[HistoryPoint] = list.new()
+        for p in sorted {
+            let n = list.len(pts)
+            if n > 0u64 && pts[n - 1u64].epoch_ms == p.epoch_ms && pts[n - 1u64].sha == p.sha {
+                continue
+            }
+            list.push(mut pts, clone(p))
+        }
+        let n = list.len(pts)
+        if n < 5u64 {
+            continue
+        }
+        let mut any_dot = false
+        for p in pts {
+            if p.has_dot {
+                any_dot = true
+                break
+            }
+        }
+        let frac_digits = if any_dot {
+            3u64
+        } else {
+            0u64
+        }
+        let mut vals: List[u64] = list.new()
+        for p in pts {
+            let Some(v) = parse_scaled_decimal(p.raw_num, frac_digits) else {
+                continue
+            }
+            list.push(mut vals, v)
+        }
+        if list.len(vals) != n {
+            continue
+        }
+
+        let higher = metric_higher_is_better(metric)
+        let owner = owner_for(suite, workload)
+
+        // Detector 1: Slowdown present in >= 4 of the latest 5 runs vs prior baseline window.
+        if n >= 6u64 {
+            let win_start = n - 5u64
+            let prefix_start = if n > 10u64 {
+                n - 10u64
+            } else {
+                0u64
+            }
+            let mut base_slice: List[u64] = list.new()
+            for i in prefix_start .. win_start {
+                list.push(mut base_slice, vals[i])
+            }
+            let base_med = median_u64(base_slice)
+            if base_med > 0u64 {
+                let base_spread = half_spread_u64(base_slice)
+                let margin = order.max(order.max(base_med * 2u64 / 100u64, base_spread), 1u64)
+                let mut slow_count = 0u64
+                let mut first_slow = win_start
+                let mut last_slow = win_start
+                let mut slow_vals: List[u64] = list.new()
+                for i in win_start .. n {
+                    if is_slower_beyond(vals[i], base_med, margin, higher) {
+                        if slow_count == 0u64 {
+                            first_slow = i
+                        }
+                        last_slow = i
+                        slow_count += 1u64
+                        list.push(mut slow_vals, vals[i])
+                    }
+                }
+                if slow_count >= 4u64 {
+                    let slow_med = median_u64(slow_vals)
+                    let ratio = slowdown_ratio(base_med, slow_med, higher)
+                    let mult_label = fmt_multiplier_vs(Some(ratio), "baseline", false)
+                    list.push(
+                        mut alerts,
+                        HistoryAlert(
+                            kind: string.from("4_of_5_slowdown"),
+                            suite: clone(suite),
+                            host: clone(host),
+                            workload: clone(workload),
+                            metric: clone(metric),
+                            runs: n,
+                            slow_runs: slow_count,
+                            window_size: 5u64,
+                            baseline_num: base_med,
+                            latest_num: vals[n - 1u64],
+                            onset_sha: clone(pts[first_slow].sha),
+                            alarm_sha: clone(pts[last_slow].sha),
+                            ratio_vs_baseline: ratio,
+                            higher_is_better: higher,
+                            owner: clone(owner),
+                            detail: "\(slow_count) of last 5 runs slower than prior baseline (\(mult_label))",
+                        ),
+                    )
+                }
+            }
+        }
+
+        // Detector 2: Cumulative slow drift across runs via bench_stats.changepoint.detect.
+        let prefix_len = if n >= 6u64 {
+            3u64
+        } else {
+            2u64
+        }
+        let mut init_slice: List[u64] = list.new()
+        for i in 0u64 .. prefix_len {
+            list.push(mut init_slice, vals[i])
+        }
+        let reference = median_u64(init_slice)
+        if reference > 0u64 {
+            let init_spread = half_spread_u64(init_slice)
+            let allowance = order.max(order.max(reference / 200u64, 1u64), init_spread)
+            let threshold = order.max(reference * 4u64 / 100u64, allowance * 4u64)
+            if let Some(
+                ch,
+            ) = bench_stats.changepoint.detect(vals, reference, allowance, threshold) {
+                let is_slowdown = if higher {
+                    !ch.increase
+                } else {
+                    ch.increase
+                }
+                let tail_med = median_u64([vals[n - 2u64], vals[n - 1u64]])
+                let persisted = is_slower_beyond(tail_med, reference, allowance, higher)
+                if is_slowdown && persisted {
+                    let ratio = slowdown_ratio(reference, vals[n - 1u64], higher)
+                    let mult_label = fmt_multiplier_vs(Some(ratio), "baseline", false)
+                    let span_runs = if ch.alarm >= ch.onset {
+                        ch.alarm - ch.onset + 1u64
+                    } else {
+                        1u64
+                    }
+                    list.push(
+                        mut alerts,
+                        HistoryAlert(
+                            kind: string.from("slow_drift"),
+                            suite: clone(suite),
+                            host: clone(host),
+                            workload: clone(workload),
+                            metric: clone(metric),
+                            runs: n,
+                            slow_runs: span_runs,
+                            window_size: n,
+                            baseline_num: reference,
+                            latest_num: vals[n - 1u64],
+                            onset_sha: clone(pts[ch.onset].sha),
+                            alarm_sha: clone(pts[ch.alarm].sha),
+                            ratio_vs_baseline: ratio,
+                            higher_is_better: higher,
+                            owner: clone(owner),
+                            detail: "CUSUM slow drift via bench_stats.changepoint.detect (onset #\(ch.onset) -> alarm #\(ch.alarm), \(mult_label))",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    list.sort(
+        mut alerts,
+        fn(a: HistoryAlert, b: HistoryAlert) -> Order {
+            let by_suite = order.compare(a.suite, b.suite)
+            if by_suite != Equal {
+                return by_suite
+            }
+            let by_wl = order.compare(a.workload, b.workload)
+            if by_wl != Equal {
+                return by_wl
+            }
+            let by_metric = order.compare(a.metric, b.metric)
+            if by_metric != Equal {
+                return by_metric
+            }
+            order.compare(a.kind, b.kind)
+        },
+    )
+    alerts
+}
+
+/// Evaluates `history_tsv` and attaches all 4-of-5 and slow-drift alerts to `board`.
+pub fn attach_history_alerts(mut board: KitScoreBoard, history_tsv: String) {
+    board.history_alerts = detect_history_alerts(history_tsv)
 }
 
 // ---------------------------------------------------------------------------
@@ -908,6 +1321,57 @@ fn fmt_ratio(v: Option[f64]) -> String {
     }
 }
 
+fn clean_peer_label(peer_name: String) -> String {
+    let trimmed = string.from(string.trim(peer_name))
+    let mut lower = clone(trimmed)
+    string.make_ascii_lower(mut lower)
+    if lower == "" {
+        string.from("peer")
+    } else if lower == "rust" {
+        string.from("Rust")
+    } else if lower == "c" {
+        string.from("C")
+    } else if lower == "go" {
+        string.from("Go")
+    } else if lower == "gcc" {
+        string.from("GCC")
+    } else if lower == "clang" {
+        string.from("Clang")
+    } else {
+        trimmed
+    }
+}
+
+/// Formats a lower-is-better ratio (`hirsel / peer`) as a human multiplier with
+/// explicit `(better)` / `(worse)` verdict against the named peer.
+pub fn fmt_multiplier_vs(v: Option[f64], peer_name: String, is_size: bool) -> String {
+    let Some(r) = v else {
+        return string.from("—")
+    }
+    if !std.float.is_finite(r) || r <= 0.0 {
+        return string.from("—")
+    }
+    let peer = clean_peer_label(peer_name)
+    if r >= 0.995 && r <= 1.005 {
+        return "1.00x parity vs \(peer)"
+    }
+    if r < 1.0 {
+        let word = if is_size {
+            "smaller"
+        } else {
+            "faster"
+        }
+        "\(format_fixed(1.0 / r, 2u64))x \(word) (better) vs \(peer)"
+    } else {
+        let word = if is_size {
+            "larger"
+        } else {
+            "slower"
+        }
+        "\(format_fixed(r, 2u64))x \(word) (worse) vs \(peer)"
+    }
+}
+
 fn fmt_pct(v: f64) -> String {
     "\(format_fixed(v * 100.0, 2u64))%"
 }
@@ -927,11 +1391,13 @@ fn fmt_count_compact(v: u64) -> String {
 
 fn fmt_opt_count(arm: Option[ArmStats], is_cycles: bool) -> String {
     match arm {
-        Some(a) => fmt_count_compact(if is_cycles {
-            a.min_cycles
-        } else {
-            a.min_instructions
-        }),
+        Some(a) => fmt_count_compact(
+            if is_cycles {
+                a.min_cycles
+            } else {
+                a.min_instructions
+            },
+        ),
         None => string.from("—"),
     }
 }
@@ -996,7 +1462,9 @@ fn json_opt_i64(v: Option[i64]) -> String {
 fn json_arm_stats(a: Option[ArmStats]) -> String {
     match a {
         None => string.from("null"),
-        Some(s) => "{\"reps\":\(s.reps),\"min_cycles\":\(s.min_cycles),\"max_cycles\":\(s.max_cycles),\"min_instructions\":\(s.min_instructions),\"max_instructions\":\(s.max_instructions),\"spread_cycles\":\(format_fixed(s.spread_cycles, 6u64)),\"spread_instructions\":\(format_fixed(s.spread_instructions, 6u64))}",
+        Some(
+            s,
+        ) => "{\"reps\":\(s.reps),\"min_cycles\":\(s.min_cycles),\"max_cycles\":\(s.max_cycles),\"min_instructions\":\(s.min_instructions),\"max_instructions\":\(s.max_instructions),\"spread_cycles\":\(format_fixed(s.spread_cycles, 6u64)),\"spread_instructions\":\(format_fixed(s.spread_instructions, 6u64))}",
     }
 }
 
@@ -1054,8 +1522,7 @@ pub fn render_json(board: KitScoreBoard) -> String {
                 }
                 first_reg = false
                 string.push(
-                    mut out,
-                    "\n    {\"suite\":\(json_escape(r.suite)),\"workload\":\(json_escape(r.workload)),\"curr_vs_prev_cycles\":\(json_opt_f64(r.curr_vs_prev_cycles)),\"curr_vs_prev_instructions\":\(json_opt_f64(r.curr_vs_prev_instructions)),\"run_spread_cycles\":\(format_fixed(r.run_spread_cycles, 6u64)),\"run_spread_instructions\":\(format_fixed(r.run_spread_instructions, 6u64)),\"owner\":\(json_opt_str(r.owner))}",
+                    mut out, "\n    {\"suite\":\(json_escape(r.suite)),\"workload\":\(json_escape(r.workload)),\"curr_vs_prev_cycles\":\(json_opt_f64(r.curr_vs_prev_cycles)),\"curr_vs_prev_instructions\":\(json_opt_f64(r.curr_vs_prev_instructions)),\"run_spread_cycles\":\(format_fixed(r.run_spread_cycles, 6u64)),\"run_spread_instructions\":\(format_fixed(r.run_spread_instructions, 6u64)),\"owner\":\(json_opt_str(r.owner))}",
                 )
             }
         }
@@ -1075,13 +1542,27 @@ pub fn render_json(board: KitScoreBoard) -> String {
                 }
                 first_fail = false
                 string.push(
-                    mut out,
-                    "\n    {\"suite\":\(json_escape(r.suite)),\"workload\":\(json_escape(r.workload)),\"arm\":\(json_opt_str(r.failure_arm)),\"exit_code\":\(json_opt_i64(r.failure_exit_code)),\"stderr\":\(json_escape(r.failure_stderr)),\"owner\":\(json_opt_str(r.owner))}",
+                    mut out, "\n    {\"suite\":\(json_escape(r.suite)),\"workload\":\(json_escape(r.workload)),\"arm\":\(json_opt_str(r.failure_arm)),\"exit_code\":\(json_opt_i64(r.failure_exit_code)),\"stderr\":\(json_escape(r.failure_stderr)),\"owner\":\(json_opt_str(r.owner))}",
                 )
             }
         }
     }
     if !first_fail {
+        string.push(mut out, "\n  ")
+    }
+    string.push(mut out, "],\n")
+
+    string.push(mut out, "  \"history_alerts\": [")
+    for ai in 0u64 .. list.len(board.history_alerts) {
+        let a = board.history_alerts[ai]
+        if ai > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(
+            mut out, "\n    {\"kind\":\(json_escape(a.kind)),\"suite\":\(json_escape(a.suite)),\"host\":\(json_escape(a.host)),\"workload\":\(json_escape(a.workload)),\"metric\":\(json_escape(a.metric)),\"runs\":\(a.runs),\"slow_runs\":\(a.slow_runs),\"window_size\":\(a.window_size),\"baseline_num\":\(a.baseline_num),\"latest_num\":\(a.latest_num),\"onset_sha\":\(json_escape(a.onset_sha)),\"alarm_sha\":\(json_escape(a.alarm_sha)),\"ratio_vs_baseline\":\(format_fixed(a.ratio_vs_baseline, 6u64)),\"higher_is_better\":\(a.higher_is_better),\"owner\":\(json_escape(a.owner)),\"detail\":\(json_escape(a.detail))}",
+        )
+    }
+    if !list.is_empty(board.history_alerts) {
         string.push(mut out, "\n  ")
     }
     string.push(mut out, "],\n")
@@ -1109,52 +1590,40 @@ pub fn render_json(board: KitScoreBoard) -> String {
         string.push(mut out, "      \"kit_outlier_rows\": \(s.kit_outlier_rows),\n")
         string.push(mut out, "      \"regressed_rows\": \(s.regressed_rows),\n")
         string.push(
-            mut out,
-            "      \"geomean_curr_vs_prev_cycles\": \(json_opt_f64(s.geomean_curr_vs_prev_cycles)),\n",
+            mut out, "      \"geomean_curr_vs_prev_cycles\": \(json_opt_f64(s.geomean_curr_vs_prev_cycles)),\n",
         )
         string.push(
-            mut out,
-            "      \"geomean_curr_vs_prev_instructions\": \(json_opt_f64(s.geomean_curr_vs_prev_instructions)),\n",
+            mut out, "      \"geomean_curr_vs_prev_instructions\": \(json_opt_f64(s.geomean_curr_vs_prev_instructions)),\n",
         )
         string.push(
-            mut out,
-            "      \"geomean_curr_vs_peer_cycles\": \(json_opt_f64(s.geomean_curr_vs_peer_cycles)),\n",
+            mut out, "      \"geomean_curr_vs_peer_cycles\": \(json_opt_f64(s.geomean_curr_vs_peer_cycles)),\n",
         )
         string.push(
-            mut out,
-            "      \"geomean_curr_vs_peer_instructions\": \(json_opt_f64(s.geomean_curr_vs_peer_instructions)),\n",
+            mut out, "      \"geomean_curr_vs_peer_instructions\": \(json_opt_f64(s.geomean_curr_vs_peer_instructions)),\n",
         )
         string.push(
-            mut out,
-            "      \"geomean_curr_vs_prev_cycles_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_prev_cycles_no_outliers)),\n",
+            mut out, "      \"geomean_curr_vs_prev_cycles_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_prev_cycles_no_outliers)),\n",
         )
         string.push(
-            mut out,
-            "      \"geomean_curr_vs_prev_instructions_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_prev_instructions_no_outliers)),\n",
+            mut out, "      \"geomean_curr_vs_prev_instructions_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_prev_instructions_no_outliers)),\n",
         )
         string.push(
-            mut out,
-            "      \"geomean_curr_vs_peer_cycles_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_peer_cycles_no_outliers)),\n",
+            mut out, "      \"geomean_curr_vs_peer_cycles_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_peer_cycles_no_outliers)),\n",
         )
         string.push(
-            mut out,
-            "      \"geomean_curr_vs_peer_instructions_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_peer_instructions_no_outliers)),\n",
+            mut out, "      \"geomean_curr_vs_peer_instructions_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_peer_instructions_no_outliers)),\n",
         )
         string.push(
-            mut out,
-            "      \"median_spread_cycles\": \(format_fixed(s.median_spread_cycles, 6u64)),\n",
+            mut out, "      \"median_spread_cycles\": \(format_fixed(s.median_spread_cycles, 6u64)),\n",
         )
         string.push(
-            mut out,
-            "      \"median_spread_instructions\": \(format_fixed(s.median_spread_instructions, 6u64)),\n",
+            mut out, "      \"median_spread_instructions\": \(format_fixed(s.median_spread_instructions, 6u64)),\n",
         )
         string.push(
-            mut out,
-            "      \"max_spread_cycles\": \(format_fixed(s.max_spread_cycles, 6u64)),\n",
+            mut out, "      \"max_spread_cycles\": \(format_fixed(s.max_spread_cycles, 6u64)),\n",
         )
         string.push(
-            mut out,
-            "      \"max_spread_instructions\": \(format_fixed(s.max_spread_instructions, 6u64)),\n",
+            mut out, "      \"max_spread_instructions\": \(format_fixed(s.max_spread_instructions, 6u64)),\n",
         )
         string.push(mut out, "      \"rows\": [")
         for ri in 0u64 .. list.len(s.rows) {
@@ -1163,8 +1632,7 @@ pub fn render_json(board: KitScoreBoard) -> String {
                 string.push(mut out, ",")
             }
             string.push(
-                mut out,
-                "\n        {\"workload\":\(json_escape(r.workload)),\"status\":\(json_escape(r.status)),\"prev\":\(json_arm_stats(r.prev)),\"curr\":\(json_arm_stats(r.curr)),\"peer\":\(json_arm_stats(r.peer)),\"curr_vs_prev_cycles\":\(json_opt_f64(r.curr_vs_prev_cycles)),\"curr_vs_prev_instructions\":\(json_opt_f64(r.curr_vs_prev_instructions)),\"curr_vs_peer_cycles\":\(json_opt_f64(r.curr_vs_peer_cycles)),\"curr_vs_peer_instructions\":\(json_opt_f64(r.curr_vs_peer_instructions)),\"run_spread_cycles\":\(format_fixed(r.run_spread_cycles, 6u64)),\"run_spread_instructions\":\(format_fixed(r.run_spread_instructions, 6u64)),\"peer_outlier_10x\":\(r.peer_outlier_10x),\"kit_outlier_10x\":\(r.kit_outlier_10x),\"regressed_cycles\":\(r.regressed_cycles),\"regressed_instructions\":\(r.regressed_instructions),\"owner\":\(json_opt_str(r.owner)),\"failure_arm\":\(json_opt_str(r.failure_arm)),\"failure_exit_code\":\(json_opt_i64(r.failure_exit_code)),\"failure_stderr\":\(json_escape(r.failure_stderr)),\"note\":\(json_escape(r.note))}",
+                mut out, "\n        {\"workload\":\(json_escape(r.workload)),\"status\":\(json_escape(r.status)),\"prev\":\(json_arm_stats(r.prev)),\"curr\":\(json_arm_stats(r.curr)),\"peer\":\(json_arm_stats(r.peer)),\"curr_vs_prev_cycles\":\(json_opt_f64(r.curr_vs_prev_cycles)),\"curr_vs_prev_instructions\":\(json_opt_f64(r.curr_vs_prev_instructions)),\"curr_vs_peer_cycles\":\(json_opt_f64(r.curr_vs_peer_cycles)),\"curr_vs_peer_instructions\":\(json_opt_f64(r.curr_vs_peer_instructions)),\"run_spread_cycles\":\(format_fixed(r.run_spread_cycles, 6u64)),\"run_spread_instructions\":\(format_fixed(r.run_spread_instructions, 6u64)),\"peer_outlier_10x\":\(r.peer_outlier_10x),\"kit_outlier_10x\":\(r.kit_outlier_10x),\"regressed_cycles\":\(r.regressed_cycles),\"regressed_instructions\":\(r.regressed_instructions),\"owner\":\(json_opt_str(r.owner)),\"failure_arm\":\(json_opt_str(r.failure_arm)),\"failure_exit_code\":\(json_opt_i64(r.failure_exit_code)),\"failure_stderr\":\(json_escape(r.failure_stderr)),\"note\":\(json_escape(r.note))}",
             )
         }
         if !list.is_empty(s.rows) {
@@ -1183,21 +1651,28 @@ pub fn render_json(board: KitScoreBoard) -> String {
 pub fn render_markdown(board: KitScoreBoard) -> String {
     let mut out = string.new()
     string.push(mut out, "# Hirsel Compiler-Kit 6-Suite Scoreboard\n\n")
-    string.push(mut out, "- **Measured (UTC):** `\(board.measured_at_utc)` (`\(board.measured_epoch)`)\n")
-    string.push(mut out, "- **Host:** `\(board.host)` | **Allowed CPUs:** `\(board.allowed_cpus)` | **Pinned P-cores:** `\(csv_u64(board.pinned_cpus))`\n")
-    string.push(mut out, "- **PMU Events:** `\(board.pmu_events)` | **Interleaved Reps:** `\(board.reps)`\n")
-    string.push(mut out, "- **Prev Kit:** `\(short_sha(board.prev_kit_sha))` (`\(board.prev_kit_label)`)\n")
-    string.push(mut out, "- **Curr Kit:** `\(short_sha(board.curr_kit_sha))` (`\(board.curr_kit_label)`)\n\n")
+    string.push(
+        mut out, "- **Measured (UTC):** `\(board.measured_at_utc)` (`\(board.measured_epoch)`)\n",
+    )
+    string.push(
+        mut out, "- **Host:** `\(board.host)` | **Allowed CPUs:** `\(board.allowed_cpus)` | **Pinned P-cores:** `\(csv_u64(board.pinned_cpus))`\n",
+    )
+    string.push(
+        mut out, "- **PMU Events:** `\(board.pmu_events)` | **Interleaved Reps:** `\(board.reps)`\n",
+    )
+    string.push(
+        mut out, "- **Prev Kit:** `\(short_sha(board.prev_kit_sha))` (`\(board.prev_kit_label)`)\n",
+    )
+    string.push(
+        mut out, "- **Curr Kit:** `\(short_sha(board.curr_kit_sha))` (`\(board.curr_kit_label)`)\n\n",
+    )
 
-    string.push(mut out, "## 6-Suite Summary (Lower Ratio = Better)\n\n")
+    string.push(mut out, "## 6-Suite Summary (Multiplier + Better/Worse vs Peer & Prev Kit)\n\n")
     string.push(
         mut out,
         "| Suite | Peer | Status | Rows (OK/Fail) | Curr/Prev Cyc (All / No >10x) | Curr/Prev Insn (All / No >10x) | Curr/Peer Cyc (All / No >10x) | Curr/Peer Insn (All / No >10x) | Med Spread (Cyc/Insn) | >10x Outliers | Regressions |\n",
     )
-    string.push(
-        mut out,
-        "|---|---|---|---|---|---|---|---|---|---|---|\n",
-    )
+    string.push(mut out, "|---|---|---|---|---|---|---|---|---|---|---|\n")
     for s in board.suites {
         let status_cell = if s.status == "measured" {
             string.from("measured")
@@ -1205,8 +1680,41 @@ pub fn render_markdown(board: KitScoreBoard) -> String {
             "not measured (\(s.reason))"
         }
         string.push(
+            mut out, "| \(s.suite) | \(s.peer_name) | \(status_cell) | \(s.measured_rows)/\(s.failed_rows) | \(fmt_multiplier_vs(s.geomean_curr_vs_prev_cycles, "prev kit", false)) / \(fmt_multiplier_vs(s.geomean_curr_vs_prev_cycles_no_outliers, "prev kit", false)) | \(fmt_multiplier_vs(s.geomean_curr_vs_prev_instructions, "prev kit", false)) / \(fmt_multiplier_vs(s.geomean_curr_vs_prev_instructions_no_outliers, "prev kit", false)) | \(fmt_multiplier_vs(s.geomean_curr_vs_peer_cycles, s.peer_name, false)) / \(fmt_multiplier_vs(s.geomean_curr_vs_peer_cycles_no_outliers, s.peer_name, false)) | \(fmt_multiplier_vs(s.geomean_curr_vs_peer_instructions, s.peer_name, false)) / \(fmt_multiplier_vs(s.geomean_curr_vs_peer_instructions_no_outliers, s.peer_name, false)) | \(fmt_pct(s.median_spread_cycles)) / \(fmt_pct(s.median_spread_instructions)) | \(s.peer_outlier_rows) | \(s.regressed_rows) |\n",
+        )
+    }
+    string.push(
+        mut out,
+        "\n**Column guide ($bro):** **Suite** = benchmark family. **Peer** = outside implementation we race against. **Status** = did it actually run or get skipped. **Rows (OK/Fail)** = how many tests ran clean vs broke. **Curr/Prev Cyc** = new compiler vs last compiler on CPU ticks (`better` = faster, `worse` = slower; second number drops >10x freaks). **Curr/Prev Insn** = same idea for instructions executed. **Curr/Peer Cyc** = new compiler vs the peer on CPU ticks (`better` beats peer, `worse` trails peer). **Curr/Peer Insn** = same vs peer on instructions. **Med Spread** = normal run-to-run wobble; smaller is cleaner. **>10x Outliers** = rows more than 10x off from peer. **Regressions** = rows that slowed down past their own wobble.\n",
+    )
+
+    string.push(
+        mut out,
+        "\n## Multi-Run & Nightly History Alerts (4-of-5 Slowdown & Slow Drift)\n\n",
+    )
+    if list.is_empty(board.history_alerts) {
+        string.push(
             mut out,
-            "| \(s.suite) | \(s.peer_name) | \(status_cell) | \(s.measured_rows)/\(s.failed_rows) | \(fmt_ratio(s.geomean_curr_vs_prev_cycles)) / \(fmt_ratio(s.geomean_curr_vs_prev_cycles_no_outliers)) | \(fmt_ratio(s.geomean_curr_vs_prev_instructions)) / \(fmt_ratio(s.geomean_curr_vs_prev_instructions_no_outliers)) | \(fmt_ratio(s.geomean_curr_vs_peer_cycles)) / \(fmt_ratio(s.geomean_curr_vs_peer_cycles_no_outliers)) | \(fmt_ratio(s.geomean_curr_vs_peer_instructions)) / \(fmt_ratio(s.geomean_curr_vs_peer_instructions_no_outliers)) | \(fmt_pct(s.median_spread_cycles)) / \(fmt_pct(s.median_spread_instructions)) | \(s.peer_outlier_rows) | \(s.regressed_rows) |\n",
+            "None — no series slowed down in 4 of the last 5 runs and no cumulative slow drift tripped `bench_stats.changepoint.detect`.\n",
+        )
+    } else {
+        string.push(
+            mut out,
+            "| Kind | Suite | Host | Workload | Metric | Window | vs Baseline | Onset -> Alarm SHA | Owner | Detail |\n|---|---|---|---|---|---|---|---|---|---|\n",
+        )
+        for a in board.history_alerts {
+            let win_cell = if a.kind == "4_of_5_slowdown" {
+                "\(a.slow_runs)/\(a.window_size) slow (\(a.runs) total)"
+            } else {
+                "\(a.slow_runs) runs drift (\(a.runs) total)"
+            }
+            string.push(
+                mut out, "| `\(a.kind)` | \(a.suite) | `\(a.host)` | `\(a.workload)` | `\(a.metric)` | \(win_cell) | \(fmt_multiplier_vs(Some(a.ratio_vs_baseline), "baseline", false)) | `\(short_sha(a.onset_sha))` -> `\(short_sha(a.alarm_sha))` | **\(a.owner)** | \(a.detail) |\n",
+            )
+        }
+        string.push(
+            mut out,
+            "\n**Column guide ($bro):** **Kind** = `4_of_5_slowdown` (slow in 4+ of the last 5 nights) or `slow_drift` (gradual creep caught by `bench_stats.changepoint.detect`). **Suite/Host/Workload/Metric** = exact bench, box, and counter that drifted. **Window** = how many nights were slow out of the window. **vs Baseline** = multiplier vs the clean starting runs (`worse` = slower). **Onset -> Alarm SHA** = commit where drift started -> commit where the alarm tripped. **Owner** = team on the hook. **Detail** = exact trigger summary.\n",
         )
     }
 
@@ -1224,13 +1732,17 @@ pub fn render_markdown(board: KitScoreBoard) -> String {
                 }
                 let owner = option.unwrap_or(clone(r.owner), string.from("Compiler Core"))
                 string.push(
-                    mut out,
-                    "| \(r.suite) | `\(r.workload)` | \(fmt_ratio(r.curr_vs_prev_cycles)) | \(fmt_pct(r.run_spread_cycles)) | \(fmt_ratio(r.curr_vs_prev_instructions)) | \(fmt_pct(r.run_spread_instructions)) | **\(owner)** |\n",
+                    mut out, "| \(r.suite) | `\(r.workload)` | \(fmt_multiplier_vs(r.curr_vs_prev_cycles, "prev kit", false)) | \(fmt_pct(r.run_spread_cycles)) | \(fmt_multiplier_vs(r.curr_vs_prev_instructions, "prev kit", false)) | \(fmt_pct(r.run_spread_instructions)) | **\(owner)** |\n",
                 )
             }
         }
     }
-    if !any_reg {
+    if any_reg {
+        string.push(
+            mut out,
+            "\n**Column guide ($bro):** **Suite/Workload** = which test regressed. **Curr/Prev Cyc & Insn** = slowdown vs the previous kit (`worse` = regressed). **Spread Cyc & Insn** = noise band the slowdown had to beat to fire. **Owner** = team responsible for fixing it.\n",
+        )
+    } else {
         string.push(mut out, "None — no row regressed beyond its own interleaved run spread.\n")
     }
 
@@ -1257,8 +1769,7 @@ pub fn render_markdown(board: KitScoreBoard) -> String {
                 let mut clean_detail = string.new()
                 string.push_replaced(mut clean_detail, detail, "|", "/")
                 string.push(
-                    mut out,
-                    "| \(r.suite) | `\(r.workload)` | `\(arm)` | \(code) | **\(owner)** | `\(clean_detail)` |\n",
+                    mut out, "| \(r.suite) | `\(r.workload)` | `\(arm)` | \(code) | **\(owner)** | `\(clean_detail)` |\n",
                 )
             }
         }
@@ -1329,6 +1840,12 @@ pub fn render_markdown(board: KitScoreBoard) -> String {
                 flags = string.from("—")
             }
             let owner = option.unwrap_or(clone(r.owner), string.from("—"))
+            let peer_label = history_peer_name(s.suite, r.workload, clone(s.peer_name))
+            let size_row = is_idle_mem_row(r.workload)
+            let prev_cyc_s = fmt_multiplier_vs(r.curr_vs_prev_cycles, "prev kit", size_row)
+            let peer_cyc_s = fmt_multiplier_vs(r.curr_vs_peer_cycles, clone(peer_label), size_row)
+            let prev_insn_s = fmt_multiplier_vs(r.curr_vs_prev_instructions, "prev kit", size_row)
+            let peer_insn_s = fmt_multiplier_vs(r.curr_vs_peer_instructions, peer_label, size_row)
             if any_row_note {
                 let mut clean_note = string.new()
                 string.push_replaced(mut clean_note, r.note, "|", "/")
@@ -1338,16 +1855,17 @@ pub fn render_markdown(board: KitScoreBoard) -> String {
                     string.from("—")
                 }
                 string.push(
-                    mut out,
-                    "| `\(r.workload)` | \(fmt_opt_count(r.prev, true)) | \(fmt_opt_count(r.curr, true)) | \(fmt_opt_count(r.peer, true)) | \(fmt_ratio(r.curr_vs_prev_cycles)) | \(fmt_ratio(r.curr_vs_peer_cycles)) | \(fmt_ratio(r.curr_vs_prev_instructions)) | \(fmt_ratio(r.curr_vs_peer_instructions)) | \(fmt_pct(r.run_spread_cycles)) | \(flags) | \(owner) | \(detail_cell) |\n",
+                    mut out, "| `\(r.workload)` | \(fmt_opt_count(r.prev, true)) | \(fmt_opt_count(r.curr, true)) | \(fmt_opt_count(r.peer, true)) | \(prev_cyc_s) | \(peer_cyc_s) | \(prev_insn_s) | \(peer_insn_s) | \(fmt_pct(r.run_spread_cycles)) | \(flags) | \(owner) | \(detail_cell) |\n",
                 )
             } else {
                 string.push(
-                    mut out,
-                    "| `\(r.workload)` | \(fmt_opt_count(r.prev, true)) | \(fmt_opt_count(r.curr, true)) | \(fmt_opt_count(r.peer, true)) | \(fmt_ratio(r.curr_vs_prev_cycles)) | \(fmt_ratio(r.curr_vs_peer_cycles)) | \(fmt_ratio(r.curr_vs_prev_instructions)) | \(fmt_ratio(r.curr_vs_peer_instructions)) | \(fmt_pct(r.run_spread_cycles)) | \(flags) | \(owner) |\n",
+                    mut out, "| `\(r.workload)` | \(fmt_opt_count(r.prev, true)) | \(fmt_opt_count(r.curr, true)) | \(fmt_opt_count(r.peer, true)) | \(prev_cyc_s) | \(peer_cyc_s) | \(prev_insn_s) | \(peer_insn_s) | \(fmt_pct(r.run_spread_cycles)) | \(flags) | \(owner) |\n",
                 )
             }
         }
+        string.push(
+            mut out, "\n**Column guide ($bro):** **Workload** = specific test inside `\(s.suite)`. **Prev/Curr/Peer Cyc** = raw best CPU cycles (or bytes/ns) for old kit, new kit, and \(s.peer_name). **Curr/Prev** = how much faster (`better`) or slower (`worse`) the new kit is vs the old kit. **Curr/Peer** = how much faster (`better`) or slower (`worse`) Hirsel is vs \(s.peer_name). **Spread Cyc** = run-to-run jitter across repeats. **Flags** = `REGR` slowed down, `>10x-peer` huge gap, `FAIL` crashed. **Owner** = team that owns fixes.\n",
+        )
     }
     out
 }
@@ -1355,34 +1873,79 @@ pub fn render_markdown(board: KitScoreBoard) -> String {
 pub fn render_html(board: KitScoreBoard) -> String {
     let mut out = string.new()
     string.push(mut out, "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
-    string.push(mut out, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    string.push(
+        mut out,
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n",
+    )
     string.push(mut out, "<title>Hirsel Compiler-Kit 6-Suite Scoreboard</title>\n")
     string.push(mut out, "<style>\n")
-    string.push(mut out, ":root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--good:#3fb950;--warn:#d29922;--bad:#f85149;--accent:#58a6ff;}\n")
-    string.push(mut out, "body{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--bg);color:var(--fg);margin:0;padding:24px;line-height:1.45;}\n")
+    string.push(
+        mut out,
+        ":root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--good:#3fb950;--warn:#d29922;--bad:#f85149;--accent:#58a6ff;}\n",
+    )
+    string.push(
+        mut out,
+        "body{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--bg);color:var(--fg);margin:0;padding:24px;line-height:1.45;}\n",
+    )
     string.push(mut out, "h1,h2,h3{margin:0 0 12px 0;font-weight:600;}\n")
-    string.push(mut out, "a{color:var(--accent);text-decoration:none;} a:hover{text-decoration:underline;}\n")
-    string.push(mut out, ".meta{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px 16px;margin-bottom:20px;font-size:13px;}\n")
-    string.push(mut out, ".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:24px;}\n")
-    string.push(mut out, ".card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px;}\n")
-    string.push(mut out, ".badge{display:inline-block;padding:2px 7px;border-radius:12px;font-size:11px;font-weight:600;}\n")
-    string.push(mut out, ".ok{background:#122d1b;color:var(--good);} .warn{background:#2e240d;color:var(--warn);} .bad{background:#341315;color:var(--bad);}\n")
-    string.push(mut out, "table{width:100%;border-collapse:collapse;margin-bottom:24px;font-size:12px;background:var(--panel);border:1px solid var(--border);}\n")
-    string.push(mut out, "th,td{padding:7px 9px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap;}\n")
+    string.push(
+        mut out,
+        "a{color:var(--accent);text-decoration:none;} a:hover{text-decoration:underline;}\n",
+    )
+    string.push(
+        mut out,
+        ".meta{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px 16px;margin-bottom:20px;font-size:13px;}\n",
+    )
+    string.push(
+        mut out,
+        ".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:24px;}\n",
+    )
+    string.push(
+        mut out,
+        ".card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px;}\n",
+    )
+    string.push(
+        mut out,
+        ".badge{display:inline-block;padding:2px 7px;border-radius:12px;font-size:11px;font-weight:600;}\n",
+    )
+    string.push(
+        mut out,
+        ".ok{background:#122d1b;color:var(--good);} .warn{background:#2e240d;color:var(--warn);} .bad{background:#341315;color:var(--bad);}\n",
+    )
+    string.push(
+        mut out,
+        "table{width:100%;border-collapse:collapse;margin-bottom:24px;font-size:12px;background:var(--panel);border:1px solid var(--border);}\n",
+    )
+    string.push(
+        mut out,
+        "th,td{padding:7px 9px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap;}\n",
+    )
     string.push(mut out, "th{color:var(--muted);background:#12171e;}\n")
-    string.push(mut out, "td.num{text-align:right;} .muted{color:var(--muted);} .regr{color:var(--bad);font-weight:600;} .win{color:var(--good);}\n")
+    string.push(
+        mut out,
+        "td.num{text-align:right;} .muted{color:var(--muted);} .regr{color:var(--bad);font-weight:600;} .win{color:var(--good);}\n",
+    )
     string.push(mut out, "</style>\n</head>\n<body>\n")
     string.push(mut out, "<h1>Hirsel Compiler-Kit 6-Suite Scoreboard</h1>\n")
     string.push(mut out, "<div class=\"meta\">\n")
     string.push(mut out, "<strong>UTC:</strong> \(html_escape(board.measured_at_utc)) &middot; ")
     string.push(mut out, "<strong>Host:</strong> \(html_escape(board.host)) &middot; ")
-    string.push(mut out, "<strong>Allowed CPUs:</strong> \(html_escape(board.allowed_cpus)) &middot; ")
+    string.push(
+        mut out, "<strong>Allowed CPUs:</strong> \(html_escape(board.allowed_cpus)) &middot; ",
+    )
     string.push(mut out, "<strong>Pinned P-cores:</strong> \(csv_u64(board.pinned_cpus)) &middot; ")
     string.push(mut out, "<strong>PMU:</strong> \(html_escape(board.pmu_events)) &middot; ")
     string.push(mut out, "<strong>Reps:</strong> \(board.reps)<br>\n")
-    string.push(mut out, "<strong>Prev Kit:</strong> <code>\(html_escape(short_sha(board.prev_kit_sha)))</code> (\(html_escape(board.prev_kit_label))) &rarr; ")
-    string.push(mut out, "<strong>Curr Kit:</strong> <code>\(html_escape(short_sha(board.curr_kit_sha)))</code> (\(html_escape(board.curr_kit_label))) &middot; ")
-    string.push(mut out, "<a href=\"latest.json\">latest.json</a> &middot; <a href=\"latest.md\">latest.md</a> &middot; <a href=\"../\">Site Root</a>\n")
+    string.push(
+        mut out, "<strong>Prev Kit:</strong> <code>\(html_escape(short_sha(board.prev_kit_sha)))</code> (\(html_escape(board.prev_kit_label))) &rarr; ",
+    )
+    string.push(
+        mut out, "<strong>Curr Kit:</strong> <code>\(html_escape(short_sha(board.curr_kit_sha)))</code> (\(html_escape(board.curr_kit_label))) &middot; ",
+    )
+    string.push(
+        mut out,
+        "<a href=\"latest.json\">latest.json</a> &middot; <a href=\"latest.md\">latest.md</a> &middot; <a href=\"../\">Site Root</a>\n",
+    )
     string.push(mut out, "</div>\n")
 
     // Summary cards for all 6 suites
@@ -1396,24 +1959,73 @@ pub fn render_html(board: KitScoreBoard) -> String {
             "ok"
         }
         string.push(mut out, "<div class=\"card\">\n")
-        string.push(mut out, "<h3>\(html_escape(s.suite)) <span class=\"badge \(badge_cls)\">\(html_escape(s.status))</span></h3>\n")
-        string.push(mut out, "<div class=\"muted\">Peer: \(html_escape(s.peer_name)) &middot; OK \(s.measured_rows) / Fail \(s.failed_rows)</div>\n")
+        string.push(
+            mut out, "<h3>\(html_escape(s.suite)) <span class=\"badge \(badge_cls)\">\(html_escape(s.status))</span></h3>\n",
+        )
+        string.push(
+            mut out, "<div class=\"muted\">Peer: \(html_escape(s.peer_name)) &middot; OK \(s.measured_rows) / Fail \(s.failed_rows)</div>\n",
+        )
         if s.status != "measured" {
             string.push(mut out, "<p class=\"muted\">\(html_escape(s.reason))</p>\n")
         } else {
-            string.push(mut out, "<div>Curr/Prev Cyc: <strong>\(fmt_ratio(s.geomean_curr_vs_prev_cycles))</strong> (no &gt;10x: \(fmt_ratio(s.geomean_curr_vs_prev_cycles_no_outliers)))</div>\n")
-            string.push(mut out, "<div>Curr/Prev Insn: <strong>\(fmt_ratio(s.geomean_curr_vs_prev_instructions))</strong> (no &gt;10x: \(fmt_ratio(s.geomean_curr_vs_prev_instructions_no_outliers)))</div>\n")
-            string.push(mut out, "<div>Curr/Peer Cyc: <strong>\(fmt_ratio(s.geomean_curr_vs_peer_cycles))</strong> (no &gt;10x: \(fmt_ratio(s.geomean_curr_vs_peer_cycles_no_outliers)))</div>\n")
-            string.push(mut out, "<div>Curr/Peer Insn: <strong>\(fmt_ratio(s.geomean_curr_vs_peer_instructions))</strong> (no &gt;10x: \(fmt_ratio(s.geomean_curr_vs_peer_instructions_no_outliers)))</div>\n")
-            string.push(mut out, "<div class=\"muted\">Med spread: \(fmt_pct(s.median_spread_cycles)) cyc / \(fmt_pct(s.median_spread_instructions)) insn &middot; Outliers: \(s.peer_outlier_rows) &middot; Regressions: \(s.regressed_rows)</div>\n")
+            string.push(
+                mut out, "<div>Curr/Prev Cyc: <strong>\(html_escape(fmt_multiplier_vs(s.geomean_curr_vs_prev_cycles, "prev kit", false)))</strong> (no &gt;10x: \(html_escape(fmt_multiplier_vs(s.geomean_curr_vs_prev_cycles_no_outliers, "prev kit", false))))</div>\n",
+            )
+            string.push(
+                mut out, "<div>Curr/Prev Insn: <strong>\(html_escape(fmt_multiplier_vs(s.geomean_curr_vs_prev_instructions, "prev kit", false)))</strong> (no &gt;10x: \(html_escape(fmt_multiplier_vs(s.geomean_curr_vs_prev_instructions_no_outliers, "prev kit", false))))</div>\n",
+            )
+            string.push(
+                mut out, "<div>Curr/Peer Cyc: <strong>\(html_escape(fmt_multiplier_vs(s.geomean_curr_vs_peer_cycles, s.peer_name, false)))</strong> (no &gt;10x: \(html_escape(fmt_multiplier_vs(s.geomean_curr_vs_peer_cycles_no_outliers, s.peer_name, false))))</div>\n",
+            )
+            string.push(
+                mut out, "<div>Curr/Peer Insn: <strong>\(html_escape(fmt_multiplier_vs(s.geomean_curr_vs_peer_instructions, s.peer_name, false)))</strong> (no &gt;10x: \(html_escape(fmt_multiplier_vs(s.geomean_curr_vs_peer_instructions_no_outliers, s.peer_name, false))))</div>\n",
+            )
+            string.push(
+                mut out, "<div class=\"muted\">Med spread: \(fmt_pct(s.median_spread_cycles)) cyc / \(fmt_pct(s.median_spread_instructions)) insn &middot; Outliers: \(s.peer_outlier_rows) &middot; Regressions: \(s.regressed_rows)</div>\n",
+            )
         }
         string.push(mut out, "</div>\n")
     }
     string.push(mut out, "</div>\n")
 
+    // Multi-Run & Nightly History Alerts section
+    string.push(
+        mut out,
+        "<h2>Multi-Run &amp; Nightly History Alerts (4-of-5 Slowdown &amp; Slow Drift)</h2>\n",
+    )
+    string.push(
+        mut out,
+        "<table><thead><tr><th>Kind</th><th>Suite</th><th>Host</th><th>Workload</th><th>Metric</th><th>Window</th><th>vs Baseline</th><th>Onset &rarr; Alarm SHA</th><th>Owner</th><th>Detail</th></tr></thead><tbody>\n",
+    )
+    if list.is_empty(board.history_alerts) {
+        string.push(
+            mut out,
+            "<tr><td colspan=\"10\" class=\"muted\">No 4-of-5 nightly slowdowns and no cumulative slow drift detected by bench_stats.changepoint.detect.</td></tr>\n",
+        )
+    } else {
+        for a in board.history_alerts {
+            let win_cell = if a.kind == "4_of_5_slowdown" {
+                "\(a.slow_runs)/\(a.window_size) slow (\(a.runs) total)"
+            } else {
+                "\(a.slow_runs) runs drift (\(a.runs) total)"
+            }
+            string.push(
+                mut out, "<tr><td class=\"regr\"><code>\(html_escape(a.kind))</code></td><td>\(html_escape(a.suite))</td><td><code>\(html_escape(a.host))</code></td><td><code>\(html_escape(a.workload))</code></td><td><code>\(html_escape(a.metric))</code></td><td>\(html_escape(win_cell))</td><td class=\"regr\">\(html_escape(fmt_multiplier_vs(Some(a.ratio_vs_baseline), "baseline", false)))</td><td><code>\(html_escape(short_sha(a.onset_sha)))</code> &rarr; <code>\(html_escape(short_sha(a.alarm_sha)))</code></td><td><strong>\(html_escape(a.owner))</strong></td><td>\(html_escape(a.detail))</td></tr>\n",
+            )
+        }
+    }
+    string.push(mut out, "</tbody></table>\n")
+    string.push(
+        mut out,
+        "<p class=\"muted\"><strong>Column guide ($bro):</strong> Kind = 4-of-5 nightly slowdown or CUSUM slow drift (bench_stats.changepoint.detect); Window = slow runs out of recent window; vs Baseline = multiplier vs clean starting runs (worse = slower); Onset &rarr; Alarm SHA = commit where drift started &rarr; where the alarm tripped.</p>\n",
+    )
+
     // Regressions & Failures section
     string.push(mut out, "<h2>Regressions Above Spread &amp; Captured Failures</h2>\n")
-    string.push(mut out, "<table><thead><tr><th>Suite</th><th>Workload</th><th>Kind</th><th>Curr/Prev Cyc</th><th>Spread</th><th>Detail</th><th>Owner</th></tr></thead><tbody>\n")
+    string.push(
+        mut out,
+        "<table><thead><tr><th>Suite</th><th>Workload</th><th>Kind</th><th>Curr/Prev Cyc</th><th>Spread</th><th>Detail</th><th>Owner</th></tr></thead><tbody>\n",
+    )
     let mut alert_count = 0u64
     for s in board.suites {
         for r in s.rows {
@@ -1425,27 +2037,30 @@ pub fn render_html(board: KitScoreBoard) -> String {
                     None => string.from("failed"),
                 }
                 string.push(
-                    mut out,
-                    "<tr><td>\(html_escape(r.suite))</td><td><code>\(html_escape(r.workload))</code></td><td class=\"regr\">FAIL (\(code))</td><td class=\"num\">—</td><td class=\"num\">—</td><td>\(html_escape(r.failure_stderr))</td><td><strong>\(html_escape(owner))</strong></td></tr>\n",
+                    mut out, "<tr><td>\(html_escape(r.suite))</td><td><code>\(html_escape(r.workload))</code></td><td class=\"regr\">FAIL (\(code))</td><td class=\"num\">—</td><td class=\"num\">—</td><td>\(html_escape(r.failure_stderr))</td><td><strong>\(html_escape(owner))</strong></td></tr>\n",
                 )
             } else if r.regressed_cycles || r.regressed_instructions {
                 alert_count += 1u64
                 let owner = option.unwrap_or(clone(r.owner), string.from("Compiler Core"))
                 string.push(
-                    mut out,
-                    "<tr><td>\(html_escape(r.suite))</td><td><code>\(html_escape(r.workload))</code></td><td class=\"regr\">REGRESSION</td><td class=\"num regr\">\(fmt_ratio(r.curr_vs_prev_cycles))</td><td class=\"num\">\(fmt_pct(r.run_spread_cycles))</td><td>insn \(fmt_ratio(r.curr_vs_prev_instructions)) (spread \(fmt_pct(r.run_spread_instructions)))</td><td><strong>\(html_escape(owner))</strong></td></tr>\n",
+                    mut out, "<tr><td>\(html_escape(r.suite))</td><td><code>\(html_escape(r.workload))</code></td><td class=\"regr\">REGRESSION</td><td class=\"num regr\">\(html_escape(fmt_multiplier_vs(r.curr_vs_prev_cycles, "prev kit", false)))</td><td class=\"num\">\(fmt_pct(r.run_spread_cycles))</td><td>insn \(html_escape(fmt_multiplier_vs(r.curr_vs_prev_instructions, "prev kit", false))) (spread \(fmt_pct(r.run_spread_instructions)))</td><td><strong>\(html_escape(owner))</strong></td></tr>\n",
                 )
             }
         }
     }
     if alert_count == 0u64 {
-        string.push(mut out, "<tr><td colspan=\"7\" class=\"muted\">No regressions beyond spread and no failures.</td></tr>\n")
+        string.push(
+            mut out,
+            "<tr><td colspan=\"7\" class=\"muted\">No regressions beyond spread and no failures.</td></tr>\n",
+        )
     }
     string.push(mut out, "</tbody></table>\n")
 
     // Per-suite detail tables
     for s in board.suites {
-        string.push(mut out, "<h2>\(html_escape(s.suite)) (Peer: \(html_escape(s.peer_name)))</h2>\n")
+        string.push(
+            mut out, "<h2>\(html_escape(s.suite)) (Peer: \(html_escape(s.peer_name)))</h2>\n",
+        )
         if s.status != "measured" {
             string.push(mut out, "<p class=\"muted\">Not measured: \(html_escape(s.reason))</p>\n")
             continue
@@ -1453,7 +2068,9 @@ pub fn render_html(board: KitScoreBoard) -> String {
         if !list.is_empty(s.unported) {
             let mut ulist = string.new()
             string.join(mut ulist, s.unported, ", ")
-            string.push(mut out, "<p class=\"muted\">Unported (moved, skipped explicitly): <code>\(html_escape(ulist))</code></p>\n")
+            string.push(
+                mut out, "<p class=\"muted\">Unported (moved, skipped explicitly): <code>\(html_escape(ulist))</code></p>\n",
+            )
         }
         if string.byte_len(s.suite_note) > 0u64 {
             string.push(mut out, "<p class=\"muted\">\(html_escape(s.suite_note))</p>\n")
@@ -1466,9 +2083,15 @@ pub fn render_html(board: KitScoreBoard) -> String {
             }
         }
         if any_row_note {
-            string.push(mut out, "<table><thead><tr><th>Workload</th><th class=\"num\">Prev Cyc</th><th class=\"num\">Curr Cyc</th><th class=\"num\">Peer Cyc</th><th class=\"num\">Curr/Prev Cyc</th><th class=\"num\">Curr/Peer Cyc</th><th class=\"num\">Curr/Prev Insn</th><th class=\"num\">Curr/Peer Insn</th><th class=\"num\">Spread Cyc</th><th>Flags</th><th>Owner</th><th>Detail</th></tr></thead><tbody>\n")
+            string.push(
+                mut out,
+                "<table><thead><tr><th>Workload</th><th class=\"num\">Prev Cyc</th><th class=\"num\">Curr Cyc</th><th class=\"num\">Peer Cyc</th><th class=\"num\">Curr/Prev Cyc</th><th class=\"num\">Curr/Peer Cyc</th><th class=\"num\">Curr/Prev Insn</th><th class=\"num\">Curr/Peer Insn</th><th class=\"num\">Spread Cyc</th><th>Flags</th><th>Owner</th><th>Detail</th></tr></thead><tbody>\n",
+            )
         } else {
-            string.push(mut out, "<table><thead><tr><th>Workload</th><th class=\"num\">Prev Cyc</th><th class=\"num\">Curr Cyc</th><th class=\"num\">Peer Cyc</th><th class=\"num\">Curr/Prev Cyc</th><th class=\"num\">Curr/Peer Cyc</th><th class=\"num\">Curr/Prev Insn</th><th class=\"num\">Curr/Peer Insn</th><th class=\"num\">Spread Cyc</th><th>Flags</th><th>Owner</th></tr></thead><tbody>\n")
+            string.push(
+                mut out,
+                "<table><thead><tr><th>Workload</th><th class=\"num\">Prev Cyc</th><th class=\"num\">Curr Cyc</th><th class=\"num\">Peer Cyc</th><th class=\"num\">Curr/Prev Cyc</th><th class=\"num\">Curr/Peer Cyc</th><th class=\"num\">Curr/Prev Insn</th><th class=\"num\">Curr/Peer Insn</th><th class=\"num\">Spread Cyc</th><th>Flags</th><th>Owner</th></tr></thead><tbody>\n",
+            )
         }
         for r in s.rows {
             let mut flags = string.new()
@@ -1505,12 +2128,16 @@ pub fn render_html(board: KitScoreBoard) -> String {
             } else {
                 string.new()
             }
+            let peer_label = history_peer_name(s.suite, r.workload, clone(s.peer_name))
+            let size_row = is_idle_mem_row(r.workload)
             string.push(
-                mut out,
-                "<tr><td><code>\(html_escape(r.workload))</code></td><td class=\"num\">\(fmt_opt_count(r.prev, true))</td><td class=\"num\">\(fmt_opt_count(r.curr, true))</td><td class=\"num\">\(fmt_opt_count(r.peer, true))</td><td class=\"\(cp_cls)\">\(fmt_ratio(r.curr_vs_prev_cycles))</td><td class=\"num\">\(fmt_ratio(r.curr_vs_peer_cycles))</td><td class=\"num\">\(fmt_ratio(r.curr_vs_prev_instructions))</td><td class=\"num\">\(fmt_ratio(r.curr_vs_peer_instructions))</td><td class=\"num\">\(fmt_pct(r.run_spread_cycles))</td><td>\(html_escape(flags))</td><td>\(html_escape(owner))</td>\(extra_td)</tr>\n",
+                mut out, "<tr><td><code>\(html_escape(r.workload))</code></td><td class=\"num\">\(fmt_opt_count(r.prev, true))</td><td class=\"num\">\(fmt_opt_count(r.curr, true))</td><td class=\"num\">\(fmt_opt_count(r.peer, true))</td><td class=\"\(cp_cls)\">\(html_escape(fmt_multiplier_vs(r.curr_vs_prev_cycles, "prev kit", size_row)))</td><td class=\"num\">\(html_escape(fmt_multiplier_vs(r.curr_vs_peer_cycles, clone(peer_label), size_row)))</td><td class=\"num\">\(html_escape(fmt_multiplier_vs(r.curr_vs_prev_instructions, "prev kit", size_row)))</td><td class=\"num\">\(html_escape(fmt_multiplier_vs(r.curr_vs_peer_instructions, peer_label, size_row)))</td><td class=\"num\">\(fmt_pct(r.run_spread_cycles))</td><td>\(html_escape(flags))</td><td>\(html_escape(owner))</td>\(extra_td)</tr>\n",
             )
         }
         string.push(mut out, "</tbody></table>\n")
+        string.push(
+            mut out, "<p class=\"muted\"><strong>Column guide ($bro):</strong> Workload = test name; Prev/Curr/Peer Cyc = best raw count; Curr/Prev = multiplier vs last compiler (better = faster, worse = slower); Curr/Peer = multiplier vs \(html_escape(s.peer_name)); Spread Cyc = run-to-run jitter; Flags = REGR / &gt;10x-peer / FAIL; Owner = team responsible.</p>\n",
+        )
     }
     string.push(mut out, "</body>\n</html>\n")
     out
@@ -1520,11 +2147,7 @@ fn ratio_prose(ratio: f64, peer_name: String) -> String {
     if !std.float.is_finite(ratio) || ratio <= 0.0 {
         return string.from("N/A")
     }
-    if ratio >= 1.0 {
-        "\(format_fixed(ratio, 2u64))× slower than \(peer_name)"
-    } else {
-        "\(format_fixed(1.0 / ratio, 2u64))× faster than \(peer_name)"
-    }
+    fmt_multiplier_vs(Some(ratio), peer_name, false)
 }
 
 fn is_wall_ns_row(suite: String, workload: String) -> bool {
@@ -1562,8 +2185,7 @@ pub fn render_history_tsv_rows(board: KitScoreBoard) -> String {
                     let curr_kib = format_fixed(float.from_int(curr.min_cycles) / 1024.0, 2u64)
                     let peer_kib = format_fixed(float.from_int(peer.min_cycles) / 1024.0, 2u64)
                     string.push(
-                        mut out,
-                        "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\tidle_bytes_per_conn\t\(curr.min_cycles)\t\(curr_kib) KiB/conn (spread \(fmt_pct(r.run_spread_cycles)))\t\(peer_label)\t\(peer.min_cycles)\t\(peer_kib) KiB/conn\t\(ratio_prose(rc, peer_label))\n",
+                        mut out, "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\tidle_bytes_per_conn\t\(curr.min_cycles)\t\(curr_kib) KiB/conn (spread \(fmt_pct(r.run_spread_cycles)))\t\(peer_label)\t\(peer.min_cycles)\t\(peer_kib) KiB/conn\t\(ratio_prose(rc, peer_label))\n",
                     )
                 }
                 continue
@@ -1573,22 +2195,19 @@ pub fn render_history_tsv_rows(board: KitScoreBoard) -> String {
                     let curr_ms = format_fixed(float.from_int(curr.min_cycles) / 1000000.0, 3u64)
                     let peer_ms = format_fixed(float.from_int(peer.min_cycles) / 1000000.0, 3u64)
                     string.push(
-                        mut out,
-                        "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\twall_ns\t\(curr.min_cycles)\t\(curr_ms) ms (spread \(fmt_pct(r.run_spread_cycles)))\t\(peer_label)\t\(peer.min_cycles)\t\(peer_ms) ms\t\(ratio_prose(rc, peer_label))\n",
+                        mut out, "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\twall_ns\t\(curr.min_cycles)\t\(curr_ms) ms (spread \(fmt_pct(r.run_spread_cycles)))\t\(peer_label)\t\(peer.min_cycles)\t\(peer_ms) ms\t\(ratio_prose(rc, peer_label))\n",
                     )
                 }
                 continue
             }
             if let Some(rc) = r.curr_vs_peer_cycles {
                 string.push(
-                    mut out,
-                    "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\tcycles\t\(curr.min_cycles)\t\(fmt_count_compact(curr.min_cycles)) cyc (spread \(fmt_pct(r.run_spread_cycles)))\t\(peer_label)\t\(peer.min_cycles)\t\(fmt_count_compact(peer.min_cycles)) cyc\t\(ratio_prose(rc, peer_label))\n",
+                    mut out, "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\tcycles\t\(curr.min_cycles)\t\(fmt_count_compact(curr.min_cycles)) cyc (spread \(fmt_pct(r.run_spread_cycles)))\t\(peer_label)\t\(peer.min_cycles)\t\(fmt_count_compact(peer.min_cycles)) cyc\t\(ratio_prose(rc, peer_label))\n",
                 )
             }
             if let Some(ri) = r.curr_vs_peer_instructions {
                 string.push(
-                    mut out,
-                    "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\tinstructions\t\(curr.min_instructions)\t\(fmt_count_compact(curr.min_instructions)) insn (spread \(fmt_pct(r.run_spread_instructions)))\t\(peer_label)\t\(peer.min_instructions)\t\(fmt_count_compact(peer.min_instructions)) insn\t\(ratio_prose(ri, peer_label))\n",
+                    mut out, "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\tinstructions\t\(curr.min_instructions)\t\(fmt_count_compact(curr.min_instructions)) insn (spread \(fmt_pct(r.run_spread_instructions)))\t\(peer_label)\t\(peer.min_instructions)\t\(fmt_count_compact(peer.min_instructions)) insn\t\(ratio_prose(ri, peer_label))\n",
                 )
             }
         }
