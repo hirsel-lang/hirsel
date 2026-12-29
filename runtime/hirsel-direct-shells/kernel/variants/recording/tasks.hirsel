@@ -314,12 +314,65 @@ fn indexed_queue(ctx: u64) -> bool noalloc {
 
 @private_kernel
 fn enqueue(q: u64, t: u64) noalloc {
+    let ctx = rt.borrow(DirectTask, t).child
+    if test_sim(ctx) == 0 {
+        let state = rt.borrow_mut(IdleTask, idle_task(rt.borrow(DirectContext, ctx).unit_root))
+        if state.compute_head != 0 {
+            if rt.borrow(DirectTask, t).wait_deadline == 0 {
+                state.spent = state.spent + 32
+            }
+            insert_before(q, t, state.compute_head)
+        } else {
+            append_child(q, t)
+        }
+    } else {
+        append_child(q, t)
+    }
+}
+
+@private_kernel
+fn enqueue_spawn(q: u64, t: u64) noalloc {
     append_child(q, t)
 }
 
-// Run woken fibers before their siblings, in the order they woke. `front` is
-// the last woken fiber at the head of the unit's queue and `spent` the steps
-// since another sibling's turn, plus 32 for each wake.
+@private_kernel
+fn enqueue_compute(q: u64, t: u64) noalloc {
+    let ctx = rt.borrow(DirectTask, t).child
+    append_child(q, t)
+    if test_sim(ctx) == 0 {
+        let state = rt.borrow_mut(IdleTask, idle_task(rt.borrow(DirectContext, ctx).unit_root))
+        if state.compute_head == 0 {
+            state.compute_head = t
+        }
+    }
+}
+
+@private_kernel
+fn insert_before(q: u64, t: u64, next: u64) noalloc {
+    if next == 0 {
+        append_child(q, t)
+    } else {
+        let nv = rt.borrow_mut(DirectTask, next)
+        let tv = rt.borrow_mut(DirectTask, t)
+        let prev = nv.prev
+        tv.prev = prev
+        tv.next = next
+        nv.prev = t
+        if prev == q {
+            let qv = rt.borrow_mut(TaskQueue, q)
+            qv.head = t
+        } else {
+            let prevv = rt.borrow_mut(DirectTask, prev)
+            prevv.next = t
+        }
+    }
+}
+
+// Run woken fibers in three runnable FIFO tiers:
+// Tier 1 (`front`): channel, cell, cancel, and foreign-wait wakes.
+// Tier 2 (before `compute_head`): ready sockets, yields, and waiting tasks.
+// Tier 3 (`compute_head` .. tail): preempted full-window tasks and spawns
+//   created while a compute backlog exists.
 @private_kernel
 fn promote_task(ctx: u64) noalloc {
     let current = rt.tls_get()
@@ -333,11 +386,12 @@ fn promote_task(ctx: u64) noalloc {
             let q = queue(ctx)
             let tv = rt.borrow_mut(DirectTask, t)
             let prev = tv.prev
-            let unit = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
+            let unit_ptr = idle_task(cx.unit_root)
+            let unit = rt.borrow_mut(IdleTask, unit_ptr)
             let last = unit.front
             if prev != 0 && t != last {
+                detach_tier(unit_ptr, q, t, cx.unit_root)
                 unit.spent = unit.spent + 32
-                unit.front = t
                 let slot = if last == 0 {
                     q + rt.offset_of(TaskQueue, head)
                 } else {
@@ -345,45 +399,103 @@ fn promote_task(ctx: u64) noalloc {
                 }
                 if rt.load64(slot) != t {
                     unlink_child(q, t)
-                    let after = rt.load64(slot)
-                    tv.next = after
-                    tv.prev = if last == 0 {
-                        q
-                    } else {
-                        last
+                    splice_after(q, last, t)
+                }
+                unit.front = t
+            }
+        }
+    }
+}
+
+@private_kernel
+fn promote_io(ctx: u64) noalloc {
+    let current = rt.tls_get()
+    if current != 0
+        && (current & 1) == 0
+        && rt.borrow(DirectContext, current).unit_root == rt.borrow(DirectContext, ctx).unit_root
+        && test_sim(ctx) == 0 {
+        let cx = rt.borrow(DirectContext, ctx)
+        let t = cx.task
+        if t != 0 {
+            let tv = rt.borrow_mut(DirectTask, t)
+            if tv.prev != 0 {
+                let q = queue(ctx)
+                let unit_ptr = idle_task(cx.unit_root)
+                let unit = rt.borrow_mut(IdleTask, unit_ptr)
+                if unit.compute_head != 0 {
+                    detach_tier(unit_ptr, q, t, cx.unit_root)
+                    if unit.compute_head != 0 {
+                        unlink_child(q, t)
+                        insert_before(q, t, unit.compute_head)
+                        unit.spent = unit.spent + 32
                     }
-                    if after != 0 {
-                        let av = rt.borrow_mut(DirectTask, after)
-                        av.prev = t
-                    } else {
-                        let qv = rt.borrow_mut(TaskQueue, q)
-                        qv.tail = t
-                    }
-                    rt.store64(slot, t)
                 }
             }
         }
     }
 }
 
-// Once the woken fibers have spent a quarter of a step window, the oldest other
-// ready sibling gets a turn.
+@private_kernel
+fn next_ready_from(start: u64, clock: u64) -> u64 noalloc {
+    let mut t = start
+    while t != 0 && sleeping(t, clock) {
+        t = rt.borrow(DirectTask, t).next
+    }
+    t
+}
+
+// Once higher-tier fibers have spent a quarter of a step window, the oldest
+// lower-tier ready sibling gets a turn.
 @private_kernel
 fn take_turn(q: u64, head: u64, clock: u64) -> u64 noalloc {
     let ctx = rt.borrow(DirectTask, head).child
     let unit_root = rt.borrow(DirectContext, ctx).unit_root
     let unit = rt.borrow_mut(IdleTask, idle_task(unit_root))
     let mut t = head
-    if unit.front == 0 {
+    if unit.front == 0 && (unit.compute_head == 0 || head == unit.compute_head) {
         unit.spent = 0
-    } else if unit.spent >= 16384 {
-        unit.spent = 0
-        t = rt.borrow(DirectTask, unit.front).next
-        while t != 0 && sleeping(t, clock) {
-            t = rt.borrow(DirectTask, t).next
-        }
-        if t == 0 {
-            t = head
+    } else {
+        let raw = unit.spent
+        let steps = raw & 0x7fffffffffffffff
+        if steps >= 16384 {
+            if unit.front != 0 {
+                let after_front = rt.borrow(DirectTask, unit.front).next
+                if unit.compute_head != 0 && after_front != unit.compute_head {
+                    let alt = raw >> 63
+                    unit.spent = if alt == 0 {
+                        1 << 63
+                    } else {
+                        0
+                    }
+                    let first = if alt == 0 {
+                        after_front
+                    } else {
+                        unit.compute_head
+                    }
+                    t = next_ready_from(first, clock)
+                    if t == 0 {
+                        let second = if alt == 0 {
+                            unit.compute_head
+                        } else if unit.front != 0 {
+                            rt.borrow(DirectTask, unit.front).next
+                        } else {
+                            0
+                        }
+                        if second != 0 {
+                            t = next_ready_from(second, clock)
+                        }
+                    }
+                } else {
+                    unit.spent = 0
+                    t = next_ready_from(after_front, clock)
+                }
+            } else {
+                unit.spent = 0
+                t = next_ready_from(unit.compute_head, clock)
+            }
+            if t == 0 {
+                t = head
+            }
         }
     }
     t
@@ -397,12 +509,12 @@ fn run_task(q: u64, t: u64, sim: u64) noalloc {
     let root = cx.root
     // Units share one queue in a test run, so this can be another unit's
     // last woken fiber.
-    let unit = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
-    let promoted = unit.front != 0 && t == rt.borrow(TaskQueue, q).head
+    let unit_ptr = idle_task(cx.unit_root)
+    let unit = rt.borrow_mut(IdleTask, unit_ptr)
+    let promoted = t == rt.borrow(TaskQueue, q).head
+        && (unit.front != 0 || (unit.compute_head != 0 && t != unit.compute_head))
+    detach_tier(unit_ptr, q, t, cx.unit_root)
     unlink_child(q, t)
-    if unit.front == t {
-        unit.front = 0
-    }
     tape_turn(ctx)
     let current = rt.tls_get()
     rt.tls_set(ctx)
@@ -425,7 +537,8 @@ fn run_task(q: u64, t: u64, sim: u64) noalloc {
     }
     rt.tls_set(current)
     let raw = cx.step_tail
-    let left = if (raw & (1 << 63)) != 0 {
+    let full_window = (raw & (1 << 63)) != 0
+    let left = if full_window {
         rt.store64(ctx + rt.offset_of(DirectContext, step_tail), raw ^ (1 << 63))
         0
     } else {
@@ -448,7 +561,11 @@ fn run_task(q: u64, t: u64, sim: u64) noalloc {
             observe_lifecycle(obs, rt.offset_of(LifecycleCounters, task_suspends), 1)
         }
         note_depth(t)
-        enqueue(q, t)
+        if full_window {
+            enqueue_compute(q, t)
+        } else {
+            enqueue(q, t)
+        }
     } else {
         // The entry thread retains the root stack through reporting.
         if tv.stack != 0 {
@@ -698,7 +815,11 @@ fn spawn(
             observe_lifecycle(obs, rt.offset_of(LifecycleCounters, task_spawns), 1)
         }
         progress(ctx)
-        enqueue(q, t)
+        if !unit {
+            enqueue_spawn(q, t)
+        } else {
+            enqueue(q, t)
+        }
         Spawn(task: t, available: 0, status: 0u8)
     }
 }
