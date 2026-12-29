@@ -25,9 +25,16 @@ type FoldInput: plain =
     | FoldOffset(u64)
     | FoldSelected(test: ir.CompareOp, signed: bool, limit: u64)
 
+type LaneSearch: plain {
+    needles: Inline[u64, 3],
+    mismatch: Option[LaneStream],
+    stop: u64,
+    first_or: u64
+}
+
 type LaneCount: plain =
     CountWhere(test: ir.CompareOp, signed: bool, limit: u64)
-    | CountUntil(needles: Inline[u64, 3], mismatch: Option[LaneStream])
+    | CountUntil(LaneSearch)
 
 type LaneWork: plain =
     FoldLanes(op: ir.BinaryOp, ty: ir.Int, input: FoldInput)
@@ -246,11 +253,24 @@ fn lane_source(
     let Some(at) = held_at(b, s, a) else {
         return Error(MissAddress)
     }
+    if at.signed && at.width != 2 && at.width != 4 {
+        return Error(MissElement)
+    }
+    lane_stream_at(b, s, u, c, g, at)
+}
+
+fn lane_stream_at(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    at: HeldWord,
+) -> Result[LaneStream, LaneMiss] {
     if at.offset != 0 || at.root >= SLOT_ROOTS {
         return Error(MissAddress)
     }
-    if at.signed && at.width != 2 && at.width != 4
-        || at.width != 1 && at.width != 2 && at.width != 4 && at.width != 8 {
+    if at.width != 1 && at.width != 2 && at.width != 4 && at.width != 8 {
         return Error(MissElement)
     }
     if at.index != PR_NONE {
@@ -1043,6 +1063,10 @@ fn prefix_exit(b: ir.Body, s: Sums, q: Turning, c: Counted, e: ir.EdgeId) -> boo
     if t == lane_target(b, yes) || t == lane_target(b, no) {
         return true
     }
+    if let ir.Jump(next) = b.blocks[t].term && b.blocks[t].insts.len == 0 {
+        let join = lane_target(b, next)
+        return join == lane_target(b, yes) || join == lane_target(b, no)
+    }
     let ir.Return(out) = b.blocks[t].term else {
         return false
     }
@@ -1067,6 +1091,7 @@ fn prefix_count(
     stopped: u64,
 ) -> Option[(LaneStream, LaneWork)] {
     let mut reads: List[(LaneStream, u64)] = []
+    let mut signed = false
     for t in q.blocks {
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let inst = b.insts[k]
@@ -1082,10 +1107,12 @@ fn prefix_count(
                     if !walked[t] || t == q.head || list.len(reads) == 2 {
                         return None
                     }
-                    let Ok(stream) = lane_source(b, s, u, c, g, a) else {
+                    let at = held_at(b, s, a)?
+                    signed = signed || at.signed
+                    let Ok(stream) = lane_stream_at(b, s, u, c, g, at) else {
                         return None
                     }
-                    if stream.width != 1 {
+                    if !list.is_empty(reads) && reads[0].0.width != stream.width {
                         return None
                     }
                     ir.push(mut reads, (stream, name))
@@ -1105,16 +1132,15 @@ fn prefix_count(
         return None
     }
     let (stream, read) = reads[0]
-    let mut needles: Inline[u64, 3] = [PR_NONE; 3]
+    let mut scan = LaneSearch(needles: [PR_NONE; 3], mismatch: None, stop: PR_NONE, first_or: 0)
     let mut count = 0u64
-    let mut mismatch: Option[LaneStream] = None
     let mut t = stopped
     for _ in 0u64 .. list.len(q.blocks) {
         if t == q.head {
             if count == 0 {
                 return None
             }
-            return Some((stream, CountLanes(CountUntil(needles: needles, mismatch: mismatch))))
+            return Some((stream, CountLanes(CountUntil(scan))))
         }
         if !q.inside[t] {
             return None
@@ -1123,7 +1149,7 @@ fn prefix_count(
             t = int.widen(b.edges[e].target.id)
             continue
         }
-        if count == 3 || mismatch != None {
+        if count == 3 || scan.mismatch != None {
             return None
         }
         let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[t].term else {
@@ -1131,7 +1157,7 @@ fn prefix_count(
         }
         let ir.Compare(
             op: op,
-            ty: ir.U8,
+            ty: ty,
             left: l,
             right: r,
             ..,
@@ -1143,35 +1169,164 @@ fn prefix_count(
         }
         let a = ir.value_name(l)
         let d = ir.value_name(r)
-        if a != read && d != read {
-            return None
-        }
-        let rhs = if a == read {
-            d
-        } else {
-            a
-        }
         let (equal, different) = if op == ir.Eq {
             (yes, no)
         } else {
             (no, yes)
         }
+        if count == 0 && ty == ir.U64 && (a == c.count || d == c.count) {
+            let stop = if a == c.count {
+                d
+            } else {
+                a
+            }
+            if scan.stop != PR_NONE
+                || !prefix_exit(b, s, q, c, equal)
+                || !steady(b, s, u, g, stop, LOOP_DEPTH) {
+                return None
+            }
+            scan.stop = stop
+            t = lane_target(b, different)
+            continue
+        }
+        let rhs = if a == read || d == read {
+            if rw_width(ty) != stream.width * 8 {
+                return None
+            }
+            if a == read {
+                d
+            } else {
+                a
+            }
+        } else {
+            // Two byte constants one bit apart can arrive as (byte | bit) == larger.
+            if count != 0 || list.len(reads) != 1 || signed || stream.width != 1 || ty != ir.U64 {
+                return None
+            }
+            let (expr, value) = if s.root[d] == PR_NONE {
+                (a, d)
+            } else {
+                (d, a)
+            }
+            let ir.Binary(
+                op: ir.BitOr,
+                left: x,
+                right: y,
+                fail: None,
+                ..,
+            ) = lane_def(b, u, expr)? else {
+                return None
+            }
+            let mask = ir.value_name(y)
+            if ir.value_name(x) != read
+                || s.root[mask] != PR_NONE
+                || s.offset[mask] > 255
+                || s.root[value] != PR_NONE
+                || s.offset[value] > 255 {
+                return None
+            }
+            scan.first_or = s.offset[mask]
+            value
+        }
         if list.len(reads) == 2 {
             if rhs != reads[1].1 || !prefix_exit(b, s, q, c, different) {
                 return None
             }
-            mismatch = Some(reads[1].0)
+            scan.mismatch = Some(reads[1].0)
             t = lane_target(b, equal)
         } else {
             if !prefix_exit(b, s, q, c, equal) || !steady(b, s, u, g, rhs, LOOP_DEPTH) {
                 return None
             }
-            needles[count] = rhs
+            scan.needles[count] = rhs
             t = lane_target(b, different)
         }
         count += 1
     }
     None
+}
+
+// A break sharing the head's exit can leave the cursor live there. The ordinary
+// loop copier cannot rename that use. After checks have been split, prepend only
+// the read-only prefix and resume at the original head on every path.
+fn stopped_prefixes(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.task_base != 0 || list.len(b.blocks) < 4 || list.is_empty(b.addresses) {
+        return None
+    }
+    let mut stop = false
+    let mut byte = false
+    for inst in view b.insts {
+        if let ir.Compare(op: ir.Eq | ir.Ne, ty: ty, ..) = inst {
+            stop = stop || ty == ir.U64
+            byte = byte || ty == ir.U8
+        } else if let ir.Binary(op: ir.BitOr, ..) = inst {
+            byte = true
+        }
+    }
+    if !stop || !byte || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let s = body_sums(follow_word_sums(b, f), call_memory(b))
+    let mut out: Option[ir.Body] = None
+    let mut settled: List[Option[bool]] = []
+    ir.fill(mut settled, list.len(b.insts), None)
+    for q in turning_loops(b, f, s, true, true) {
+        if b.blocks[q.head].params.len != 1
+            || loop_size(b, q) > SPLIT_INSTS
+            || !natural_loop(f, q) {
+            continue
+        }
+        let u = turned(b, s, q)
+        let Some(c) = counted(b, s, q, u) else {
+            continue
+        }
+        let mut t: u64 = int.widen(b.edges[c.stay].target.id)
+        if let Some(_) = turns_miss(b, q, u, c, t) {
+            continue
+        }
+        let mut walked: List[bool] = []
+        ir.fill(mut walked, list.len(b.blocks), false)
+        walked[q.head] = true
+        while q.inside[t] && !walked[t] {
+            walked[t] = true
+            let ir.Jump(e) = b.blocks[t].term else {
+                break
+            }
+            t = lane_target(b, e)
+        }
+        let mut g = fresh_front(b, q)
+        let Some(
+            (stream, CountLanes(CountUntil(scan))),
+        ) = prefix_count(b, s, q, u, c, g, walked, settled, t) else {
+            continue
+        }
+        if scan.stop == PR_NONE
+            || stream.width != 1
+            || s.root[c.limit] == PR_NONE && s.offset[c.limit] < 16
+            || !steady(b, s, u, g, c.limit, LOOP_DEPTH) {
+            continue
+        }
+        if option.is_none(view out) {
+            out = Some(ir.dup(b))
+        }
+        if let Some(mut w) = out {
+            let entry = list.len(w.blocks)
+            let start = fresh_value(mut w)
+            g.params = [start]
+            g.opening = pk_pool(mut w, g.params)
+            if !start_count(b, s, q, u, c, mut g, mut w) {
+                continue
+            }
+            search_prefix(b, s, u, stream, scan, mut g, mut w)
+            for e in q.into {
+                w.edges[e].target = ir.BlockId(id: ir.narrow(entry))
+            }
+        }
+    }
+    take out
 }
 
 fn branch_plan(
@@ -2055,38 +2210,75 @@ fn lane_base(
     front_word(mut w, mut g, ir.Add, base, scaled)
 }
 
-fn byte_prefix(
+fn search_prefix(
     b: ir.Body,
     s: Sums,
     u: Turned,
     stream: LaneStream,
-    needles: Inline[u64, 3],
-    mismatch: Option[LaneStream],
+    scan: LaneSearch,
     mut g: Front,
     mut w: ir.Body,
 ) {
     let start = ir.value_name(g.params[0])
+    let lanes = 16 / stream.width
     let last = g.last
-    let short = front_constant(mut w, mut g, 15)
-    let room = front_word(mut w, mut g, ir.Sub, last, start)
-    front_require(mut w, mut g, short, room)
-    let stop = front_word(mut w, mut g, ir.Sub, last, short)
-    let stride = front_constant(mut w, mut g, 1)
-    let size = front_constant(mut w, mut g, 16)
+    let short = front_constant(mut w, mut g, lanes - 1)
+    if lanes > LOOP_TURNS {
+        let room = front_word(mut w, mut g, ir.Sub, last, start)
+        front_require(mut w, mut g, short, room)
+    }
+    if stream.width > 1 {
+        let largest = front_constant(mut w, mut g, PK_ONES / stream.width - 1)
+        front_require(mut w, mut g, last, largest)
+    }
+    let mut stop = front_word(mut w, mut g, ir.Sub, last, short)
+    let stride = front_constant(mut w, mut g, stream.width)
+    let size = front_constant(mut w, mut g, lanes)
+    if scan.stop != PR_NONE {
+        // The scalar loop owns the stop turn, including any check before its equality.
+        let bound = carry(b, s, u, mut g, mut w, scan.stop)
+        front_require(mut w, mut g, size, bound)
+        let before = front_word(mut w, mut g, ir.Sub, bound, size)
+        front_require(mut w, mut g, start, before)
+        let mut earlier = PR_NONE
+        front_less(mut w, mut g, before, stop, mut earlier)
+        let end = fresh_value(mut w)
+        let select = intrinsic_name(mut w, machine.SELECT_WORD)
+        let pick = pk_call(
+            mut w,
+            select,
+            [value_of(earlier), value_of(before), value_of(stop)],
+            end,
+        )
+        ir.push(mut g.insts, pick)
+        stop = ir.value_name(end)
+    }
     let base = lane_base(b, s, u, stream, stride, mut g, mut w)
     let mut other = PR_NONE
     let mut targets: List[LanePair] = []
-    if let Some(source) = mismatch {
+    if let Some(source) = scan.mismatch {
         other = lane_base(b, s, u, source, stride, mut g, mut w)
     } else {
         for i in 0u64 .. 3 {
-            if needles[i] == PR_NONE {
+            if scan.needles[i] == PR_NONE {
                 break
             }
-            let v = carry(b, s, u, mut g, mut w, needles[i])
-            let target = lane_broadcast(mut w, mut g, v, 1)
+            let v = carry(b, s, u, mut g, mut w, scan.needles[i])
+            let target = lane_broadcast(mut w, mut g, v, stream.width)
             ir.push(mut targets, target)
         }
+    }
+    let fold = if scan.first_or != 0 {
+        let bits = front_constant(mut w, mut g, scan.first_or)
+        Some(lane_broadcast(mut w, mut g, bits, 1))
+    } else {
+        None
+    }
+    let (eq, signs) = match stream.width {
+        1 => ("eq_i8", "mask_i8"),
+        2 => ("eq_i16", "mask_i16"),
+        4 => ("eq_i32", "mask_i32"),
+        _ => ("eq_i64", "mask_i64"),
     }
     let turn = list.len(w.blocks) + 1
     let begin = fresh_edge(mut w, turn, [value_of(start)])
@@ -2094,28 +2286,38 @@ fn byte_prefix(
     let i = fresh_value(mut w)
     g.opening = pk_pool(mut w, [i])
     let cursor = ir.value_name(i)
-    let address = front_word(mut w, mut g, ir.Add, base, cursor)
+    let byte_index = if stream.width == 1 {
+        cursor
+    } else {
+        front_word(mut w, mut g, ir.Mul, cursor, stride)
+    }
+    let address = front_word(mut w, mut g, ir.Add, base, byte_index)
     let x = lane_pair(mut w)
     lane_memory(mut w, mut g, address, 0, x, false)
     let mut hit = if other != PR_NONE {
-        let right = front_word(mut w, mut g, ir.Add, other, cursor)
+        let right = front_word(mut w, mut g, ir.Add, other, byte_index)
         let y = lane_pair(mut w)
         lane_memory(mut w, mut g, right, 0, y, false)
-        lane_binary(mut w, mut g, "eq_i8", x, y)
+        lane_binary(mut w, mut g, eq, x, y)
     } else {
-        lane_binary(mut w, mut g, "eq_i8", x, targets[0])
+        let first = if let Some(bits) = fold {
+            lane_binary(mut w, mut g, "or", x, bits)
+        } else {
+            x
+        }
+        lane_binary(mut w, mut g, eq, first, targets[0])
     }
     for j in 1u64 .. list.len(targets) {
-        let test = lane_binary(mut w, mut g, "eq_i8", x, targets[j])
+        let test = lane_binary(mut w, mut g, eq, x, targets[j])
         hit = lane_binary(mut w, mut g, "or", hit, test)
     }
-    let mask_op = intrinsic_name(mut w, ir.cat2(machine.PACK_PREFIX, "mask_i8"))
+    let mask_op = intrinsic_name(mut w, ir.cat2(machine.PACK_PREFIX, signs))
     let bits = fresh_value(mut w)
     let mask_call = pk_call(mut w, mask_op, [hit.lo, hit.hi], bits)
     ir.push(mut g.insts, mask_call)
     let mut mask = ir.value_name(bits)
     if other != PR_NONE {
-        let full = front_constant(mut w, mut g, 65535)
+        let full = front_constant(mut w, mut g, (1u64 << lanes) - 1)
         mask = front_word(mut w, mut g, ir.BitXor, mask, full)
     }
     let found = fresh_edge(mut w, turn + 1, [])
@@ -2146,8 +2348,8 @@ fn vector_prefix(
     mut g: Front,
     mut w: ir.Body,
 ) {
-    if let CountLanes(CountUntil(needles: needles, mismatch: mismatch)) = work {
-        byte_prefix(b, s, u, stream, needles, mismatch, mut g, mut w)
+    if let CountLanes(CountUntil(scan)) = work {
+        search_prefix(b, s, u, stream, scan, mut g, mut w)
         return
     }
     let count = ir.value_name(g.params[c.at])

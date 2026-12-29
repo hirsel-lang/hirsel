@@ -108,6 +108,12 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
     }
+    if !any {
+        if let Some(take lanes) = stopped_prefixes(b, mut known) {
+            let mut fresh = nothing_known()
+            return pk_whole(lanes, mut fresh, true, any_canon, mut known.notes)
+        }
+    }
     if !any && list.len(b.calls) >= 4 && list.len(b.addresses) >= 12 {
         if let Some(take lanes) = pk_adjacent_stores(b) {
             let mut fresh = nothing_known()
@@ -188,8 +194,156 @@ fn pk_whole(
     if pk_unread_homes(mut w) {
         pk_unused(mut w)
     }
+    pk_fold_fields(mut w, p)
     pk_early(mut w)
     Some(w)
+}
+
+type PkFold: plain {
+    at: u64,
+    factor: u64,
+    scale: ir.ValueId,
+    product: ir.ValueId,
+    seed: ir.ValueId,
+    lane: ir.ValueId,
+    sum: ir.ValueId
+}
+
+fn pk_fold_step(w: ir.Body, t: u64) -> Option[PkFold] {
+    let r = w.blocks[t].insts
+    if r.len < 3 {
+        return None
+    }
+    // A lane extraction can precede the multiply. Match the suffix so
+    // every definition and check that produced the field stays in place.
+    let i = ir.end(r) - 3
+    let ir.Const(result: k, bits: bits) = w.insts[i] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Mul,
+        ty: ir.I64,
+        result: p,
+        left: a,
+        right: scale,
+        fail: None,
+    ) = w.insts[i + 1] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64,
+        result: sum,
+        left: product,
+        right: x,
+        fail: None,
+    ) = w.insts[i + 2] else {
+        return None
+    }
+    // Keep every coefficient in a signed 32-bit immediate. Shifts are cheap as they stand.
+    if scale != k || product != p || bits < 3 || bits > 215 || bits & (bits - 1) == 0 {
+        return None
+    }
+    Some(PkFold(at: i, factor: bits, scale: k, product: p, seed: a, lane: x, sum: sum))
+}
+
+// The unroller passes the accumulator through single-entry blocks. Its only
+// use on the way to the next field must be the one we are replacing.
+fn pk_follow_fold(
+    w: ir.Body,
+    flow: PrFlow,
+    uses: List[u64],
+    t: u64,
+    sum: ir.ValueId,
+) -> Option[u64] {
+    let mut block = t
+    let mut value = sum
+    for _ in 0u64 .. 8 {
+        if uses[ir.value_name(value)] != 1 {
+            return None
+        }
+        let ir.Jump(e) = w.blocks[block].term else {
+            return None
+        }
+        let edge = w.edges[int.widen(e.id)]
+        block = int.widen(edge.target.id)
+        if block == t || block == 0 || flow.exc[block] || list.len(flow.preds[block]) != 1 {
+            return None
+        }
+        if edge.args.len == 1 && w.pool[int.widen(edge.args.start)] == value {
+            value = ir.param(w, block, 0)
+        } else if edge.args.len != 0 {
+            return None
+        }
+        if w.blocks[block].insts.len != 0 {
+            let next = pk_fold_step(w, block)?
+            if next.seed == value && uses[ir.value_name(value)] == 1 {
+                return Some(block)
+            }
+            return None
+        }
+    }
+    None
+}
+
+fn pk_wrapping(op: ir.BinaryOp, dst: ir.ValueId, l: ir.ValueId, r: ir.ValueId) -> ir.Inst {
+    ir.Binary(op: op, ty: ir.I64, result: dst, left: l, right: r, fail: None)
+}
+
+// A four-field fold modulo 2^64 is a dot product with powers of k. Form
+// the four products independently and sum them in pairs. Leave the loads,
+// the conversions to bits and the last addition in their original places.
+fn pk_fold_fields(mut w: ir.Body, p: Pk) {
+    let mut uses: List[u64] = []
+    for t in p.flow.order {
+        if p.depth[t] == 0 {
+            continue
+        }
+        let Some(a) = pk_fold_step(w, t) else {
+            continue
+        }
+        if list.is_empty(uses) {
+            uses = pr_uses(w)
+        }
+        let mut block = t
+        let mut steps: Inline[PkFold, 4] = [a; 4]
+        let mut count = 0u64
+        for i in 0u64 .. 4 {
+            let Some(step) = pk_fold_step(w, block) else {
+                break
+            }
+            if step.factor != a.factor
+                || uses[ir.value_name(step.scale)] != 1
+                || uses[ir.value_name(step.product)] != 1 {
+                break
+            }
+            steps[i] = step
+            count += 1
+            if count == 4 {
+                break
+            }
+            let Some(next) = pk_follow_fold(w, p.flow, uses, block, step.sum) else {
+                break
+            }
+            block = next
+        }
+        if count != 4 {
+            continue
+        }
+        let (b, c, d) = (steps[1], steps[2], steps[3])
+        let square = a.factor * a.factor
+        w.insts[a.at] = ir.Const(result: a.scale, bits: square * square)
+        w.insts[a.at + 1] = ir.Const(result: a.product, bits: square * a.factor)
+        w.insts[a.at + 2] = pk_wrapping(ir.Mul, a.sum, a.seed, a.scale)
+        w.insts[b.at] = pk_wrapping(ir.Mul, b.scale, a.lane, a.product)
+        w.insts[b.at + 1] = ir.Const(result: b.product, bits: square)
+        w.insts[b.at + 2] = pk_wrapping(ir.Add, b.sum, b.seed, b.scale)
+        w.insts[c.at] = pk_wrapping(ir.Mul, c.scale, b.lane, b.product)
+        w.insts[c.at + 1] = ir.Const(result: c.product, bits: a.factor)
+        w.insts[c.at + 2] = pk_wrapping(ir.Mul, c.sum, c.lane, c.product)
+        w.insts[d.at] = pk_wrapping(ir.Add, d.scale, c.scale, d.seed)
+        w.insts[d.at + 1] = pk_wrapping(ir.Add, d.product, c.seed, d.scale)
+    }
 }
 
 // A straight run of independent scalar stores can share the loop vectorizer's
@@ -842,6 +996,8 @@ fn pk_name(mut w: ir.Body, op: machine.PackOp) -> ir.Callee {
         machine.PackOr => "or",
         machine.PackAndNot => "andnot",
         machine.PackEqI64 => "eq_i64",
+        machine.PackEqF64 => "eq_f64",
+        machine.PackLtF64 => "lt_f64",
         machine.PackXor
             | machine.PackAddI8
             | machine.PackAddI16
@@ -922,9 +1078,7 @@ fn pk_name(mut w: ir.Body, op: machine.PackOp) -> ir.Callee {
             | machine.PackToI32F32
             | machine.PackFromI32F64
             | machine.PackEqF32
-            | machine.PackEqF64
             | machine.PackLtF32
-            | machine.PackLtF64
             | machine.PackLeF32
             | machine.PackLeF64
             | machine.PackSplatI8
@@ -2730,8 +2884,15 @@ fn pk_mag_pack(w: ir.Body, f: PkMags, op: machine.PackOp, row: ir.CallRow) -> Pk
             pk_mag_lane(a, false),
             pk_mag_lane(c, false),
         )),
-        machine.PackMinF64
-            | machine.PackMaxF64 => pk_mag_result64(pk_mag_larger(true, a.wide, c.wide)),
+        machine.PackMinF64 | machine.PackMaxF64 => {
+            // A numeric lane wins against a NaN. This bound survives a reduction
+            // seeded with a number even when the incoming lanes are unrestricted.
+            if a.wide <= PK_INF64 || c.wide <= PK_INF64 {
+                pk_mag_lanes64(order.min(PK_INF64, order.max(a.wide, c.wide)))
+            } else {
+                top
+            }
+        }
         machine.PackWidenLowF32
             | machine.PackWidenHighF32 => pk_mag_result64(pk_mag_widen(pk_mag_lane(a, false))),
         machine.PackNarrowF64 => pk_mag_result32(pk_mag_narrow(order.max(a.wide, c.wide))),
@@ -3234,6 +3395,70 @@ fn pk_exact(w: ir.Body, show: List[u8], f: PkMags) -> PkExact {
     e
 }
 
+// A numeric accumulator is the fallback on unordered comparisons. The
+// compare/select matches the native min/max idiom. A tie still needs the two
+// sign bits: OR for a minimum, AND for a maximum. Equal nonzero numbers
+// already have identical bits.
+fn pk_numeric_extreme(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    mags: List[PkMag],
+    row: ir.CallRow,
+    result: ir.ValueId,
+    maximum: bool,
+) -> bool {
+    let a = pk_arg(w, row, 0)
+    let b = pk_arg(w, row, 1)
+    let (acc, x) = if a < list.len(mags) && mags[a].wide <= PK_INF64 {
+        (value_of(a), value_of(b))
+    } else if b < list.len(mags) && mags[b].wide <= PK_INF64 {
+        (value_of(b), value_of(a))
+    } else {
+        return false
+    }
+    let origin = origins[list.len(origins) - 1]
+    let _ = ir.pop(mut insts)
+    let _ = ir.pop(mut origins)
+    let choose = fresh_value(mut w)
+    let yes = fresh_value(mut w)
+    let no = fresh_value(mut w)
+    let picked = fresh_value(mut w)
+    let equal = fresh_value(mut w)
+    let adjust = fresh_value(mut w)
+    w.packed.len += 6
+    let (l, r) = if maximum {
+        (acc, x)
+    } else {
+        (x, acc)
+    }
+    let (mask, merge) = if maximum {
+        (machine.PackAndNot, machine.PackAndNot)
+    } else {
+        (machine.PackAnd, machine.PackOr)
+    }
+    for (
+        op,
+        left,
+        right,
+        dst,
+    ) in [
+        (machine.PackLtF64, l, r, choose),
+        (machine.PackAnd, choose, x, yes),
+        (machine.PackAndNot, choose, acc, no),
+        (machine.PackOr, yes, no, picked),
+        (machine.PackEqF64, x, acc, equal),
+        (mask, x, equal, adjust),
+        (merge, adjust, picked, result),
+    ] {
+        let callee = pk_name(mut w, op)
+        let call = pk_call(mut w, callee, [left, right], dst)
+        ir.push(mut insts, call)
+        ir.push(mut origins, origin)
+    }
+    true
+}
+
 fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64], mut notes: Option[Asker]) -> bool {
     let mut math = false
     let mut sites: List[(u64, bool)] = []
@@ -3335,6 +3560,22 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64], mut notes: Optio
             let at: u64 = int.widen(w.calls[int.widen(c.id)].results.start)
             let result = w.pool[at]
             let name = ir.value_name(result)
+            if (op == machine.PackMinF64 || op == machine.PackMaxF64)
+                && t < list.len(depth)
+                && depth[t] > 0 {
+                let row = w.calls[int.widen(c.id)]
+                if pk_numeric_extreme(
+                    mut w,
+                    mut insts,
+                    mut origins,
+                    mags,
+                    row,
+                    result,
+                    op == machine.PackMaxF64,
+                ) {
+                    continue
+                }
+            }
             if show[name] & pk_nan_width(wide) == 0
                 || pk_finite(mags, name, wide)
                 || exact.raw[name] {
