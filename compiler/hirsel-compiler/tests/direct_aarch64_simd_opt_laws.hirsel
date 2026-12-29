@@ -1,0 +1,289 @@
+// ARM64 NEON SIMD encoding, direct-check, execution, and instruction-count laws
+// for `aarch64_simd.hirsel`.
+
+fn simd_opt_over(base: u32, d: u32, l: u32, r: u32) -> u32 {
+    base | (r << 16) | (l << 5) | d
+}
+
+fn simd_opt_vreg(v: u8) -> u8 {
+    16 + v
+}
+
+@test
+fn a64_simd_to_i32_f32_uses_five_word_bif_encoding_and_matches_all_edge_cases() {
+    for (dst_enc, src_enc) in [(17u32, 16u32), (16u32, 16u32), (0u32, 16u32), (0u32, 0u32)] {
+        let dst: u8 = simd_opt_vreg(ir.narrow(dst_enc))
+        let src: u8 = simd_opt_vreg(ir.narrow(src_enc))
+        let words = option
+            .unwrap(direct_aarch64.pack_words(machine.PackToI32F32, None, dst, src, src))
+        assert(list.len(words) == 5)
+        assert(words[0] == 0x4F0265E3)
+        assert(words[1] == simd_opt_over(0x6EA0E400, 3, 3, src_enc))
+        assert(words[2] == simd_opt_over(0x4EA1B800, dst_enc, src_enc, 0))
+        assert(words[3] == 0x4F046402)
+        assert(words[4] == simd_opt_over(0x6EE01C00, dst_enc, 2, 3))
+    }
+
+    let p = Packed(name: "to_i32_f32", bits: 32, vectors: 1, words: 0, vector: true)
+    for around in [Held, Framed, Same, Swapped, SwappedFramed] {
+        let text = packed_text(p, around, None)
+        let b = with_whole_vectors(load(text))
+        assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+        packed_holds(p, around, None, 0)
+    }
+}
+
+@test
+fn a64_simd_mask_i16_uses_parallel_nibble_extract_and_matches_all_256_masks() {
+    for (dst_gpr, src_enc) in [(0u32, 16u32), (1u32, 0u32), (19u32, 31u32)] {
+        let dst: u8 = ir.narrow(dst_gpr)
+        let src: u8 = simd_opt_vreg(ir.narrow(src_enc))
+        let words = option
+            .unwrap(direct_aarch64.pack_words(machine.PackMaskI16, None, dst, src, src))
+        assert(list.len(words) == 6)
+        assert(words[0] == simd_opt_over(0x6F110400, 2, src_enc, 0))
+        assert(words[1] == simd_opt_over(0x6F311400, 2, 2, 0))
+        assert(words[2] == simd_opt_over(0x6F621400, 2, 2, 0))
+        assert(words[3] == simd_opt_over(0x0E013C00, 16, 2, 0))
+        assert(words[4] == simd_opt_over(0x0E113C00, 17, 2, 0))
+        assert(words[5] == (simd_opt_over(0xAA000000, dst_gpr, 16, 17) | (4u32 << 10)))
+    }
+
+    let p = Packed(name: "mask_i16", bits: 16, vectors: 1, words: 0, vector: false)
+    let text = packed_text(p, Held, None)
+    let b = with_whole_vectors(load(text))
+    assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+    let l = packed_link(text)
+    for mask in 0u64 .. 256 {
+        let mut lanes: List[u64] = list.new()
+        for i in 0u64 .. 8 {
+            let sign = ((mask >> i) & 1) << 15
+            let payload = ((i * 0x1357 + mask * 0x2B + 0x55) & 0x7FFF)
+            list.push(mut lanes, sign | payload)
+        }
+        let q = quad_of(16, lanes)
+        let (got, _) = fp_run(l, [q.lo, q.hi, 0, 0, 0])
+        assert(got == mask)
+    }
+}
+
+@test
+fn a64_simd_float_minmax_elides_same_operand_and_parallelizes_nan_guards() {
+    let cases: List[
+        (machine.PackOp, u32, u32, String, u64),
+    ] = [
+        (machine.PackMinF32, 0x4EA0F400, 0x4E20E400, "min_f32", 32),
+        (machine.PackMinF64, 0x4EE0F400, 0x4E60E400, "min_f64", 64),
+        (machine.PackMaxF32, 0x4E20F400, 0x4E20E400, "max_f32", 32),
+        (machine.PackMaxF64, 0x4E60F400, 0x4E60E400, "max_f64", 64),
+    ]
+    for (op, op_word, eq_word, name, bits) in cases {
+        let v16 = simd_opt_vreg(16)
+        let v17 = simd_opt_vreg(17)
+        let v18 = simd_opt_vreg(18)
+
+        let same_in_place = option.unwrap(direct_aarch64.pack_words(op, None, v16, v16, v16))
+        assert(list.is_empty(same_in_place))
+
+        let same_move = option.unwrap(direct_aarch64.pack_words(op, None, v18, v16, v16))
+        assert(list.len(same_move) == 1)
+        assert(same_move[0] == simd_opt_over(0x4EA01C00, 18, 16, 16))
+
+        let disjoint = option.unwrap(direct_aarch64.pack_words(op, None, v18, v16, v17))
+        assert(list.len(disjoint) == 5)
+        assert(disjoint[0] == simd_opt_over(op_word, 18, 16, 17))
+        assert(disjoint[1] == simd_opt_over(eq_word, 3, 16, 16))
+        assert(disjoint[2] == simd_opt_over(eq_word, 2, 17, 17))
+        assert(disjoint[3] == simd_opt_over(0x6EE01C00, 18, 17, 3))
+        assert(disjoint[4] == simd_opt_over(0x6EE01C00, 18, 16, 2))
+
+        for (d_enc, l_enc, r_enc) in [(16u32, 16u32, 17u32), (17u32, 16u32, 17u32)] {
+            let aliased = option
+                .unwrap(direct_aarch64.pack_words(
+                op,
+                None,
+                simd_opt_vreg(ir.narrow(d_enc)),
+                simd_opt_vreg(ir.narrow(l_enc)),
+                simd_opt_vreg(ir.narrow(r_enc)),
+            ))
+            assert(list.len(aliased) == 6)
+            assert(aliased[0] == simd_opt_over(op_word, 2, l_enc, r_enc))
+            assert(aliased[1] == simd_opt_over(eq_word, 3, l_enc, l_enc))
+            assert(aliased[2] == simd_opt_over(0x6EE01C00, 2, r_enc, 3))
+            assert(aliased[3] == simd_opt_over(eq_word, 3, r_enc, r_enc))
+            assert(aliased[4] == simd_opt_over(0x6EE01C00, 2, l_enc, 3))
+            assert(aliased[5] == simd_opt_over(0x4EA01C00, d_enc, 2, 2))
+        }
+
+        let p = Packed(name: clone(name), bits: bits, vectors: 2, words: 0, vector: true)
+        for around in [Held, Framed, Same, Swapped] {
+            let text = packed_text(p, around, None)
+            let b = with_whole_vectors(load(text))
+            assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+            packed_holds(p, around, None, 0)
+        }
+    }
+}
+
+@test
+fn a64_simd_narrow_pair_uses_dup_for_same_operand_and_avoids_scratch_copy() {
+    let cases: List[
+        (machine.PackOp, u32, u32, String, u64),
+    ] = [
+        (machine.PackPackssI16, 0x0E214800, 0x4E214800, "packss_i16", 16),
+        (machine.PackPackusI16, 0x2E212800, 0x6E212800, "packus_i16", 16),
+        (machine.PackPackssI32, 0x0E614800, 0x4E614800, "packss_i32", 32),
+        (machine.PackPackusI32, 0x2E612800, 0x6E612800, "packus_i32", 32),
+        (machine.PackNarrowF64, 0x0E616800, 0x4E616800, "narrow_f64", 64),
+    ]
+    let v16 = simd_opt_vreg(16)
+    let v17 = simd_opt_vreg(17)
+    let v18 = simd_opt_vreg(18)
+
+    for (op, lo, hi, name, bits) in cases {
+        let same_in_place = option.unwrap(direct_aarch64.pack_words(op, None, v16, v16, v16))
+        assert(list.len(same_in_place) == 2)
+        assert(same_in_place[0] == simd_opt_over(lo, 16, 16, 0))
+        assert(same_in_place[1] == simd_opt_over(0x4E080400, 16, 16, 0))
+
+        let same_dst = option.unwrap(direct_aarch64.pack_words(op, None, v18, v16, v16))
+        assert(list.len(same_dst) == 2)
+        assert(same_dst[0] == simd_opt_over(lo, 18, 16, 0))
+        assert(same_dst[1] == simd_opt_over(0x4E080400, 18, 18, 0))
+
+        let disjoint = option.unwrap(direct_aarch64.pack_words(op, None, v18, v16, v17))
+        assert(list.len(disjoint) == 2)
+        assert(disjoint[0] == simd_opt_over(lo, 18, 16, 0))
+        assert(disjoint[1] == simd_opt_over(hi, 18, 17, 0))
+
+        let right_aliased = option.unwrap(direct_aarch64.pack_words(op, None, v17, v16, v17))
+        assert(list.len(right_aliased) == 3)
+        assert(right_aliased[0] == simd_opt_over(lo, 2, 16, 0))
+        assert(right_aliased[1] == simd_opt_over(hi, 2, 17, 0))
+        assert(right_aliased[2] == simd_opt_over(0x4EA01C00, 17, 2, 2))
+
+        let p = Packed(name: clone(name), bits: bits, vectors: 2, words: 0, vector: true)
+        for around in [Held, Same, Swapped] {
+            let text = packed_text(p, around, None)
+            let b = with_whole_vectors(load(text))
+            assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+            packed_holds(p, around, None, 0)
+        }
+    }
+}
+
+@test
+fn a64_simd_integer_idempotent_and_self_zero_identities_encode_and_run_cleanly() {
+    let v16 = simd_opt_vreg(16)
+    let v17 = simd_opt_vreg(17)
+    let v18 = simd_opt_vreg(18)
+
+    let idempotent: List[
+        (machine.PackOp, u32, String, u64),
+    ] = [
+        (machine.PackMinI8, 0x4E206C00, "min_i8", 8),
+        (machine.PackMinI16, 0x4E606C00, "min_i16", 16),
+        (machine.PackMinI32, 0x4EA06C00, "min_i32", 32),
+        (machine.PackMinU8, 0x6E206C00, "min_u8", 8),
+        (machine.PackMinU16, 0x6E606C00, "min_u16", 16),
+        (machine.PackMinU32, 0x6EA06C00, "min_u32", 32),
+        (machine.PackMaxI8, 0x4E206400, "max_i8", 8),
+        (machine.PackMaxI16, 0x4E606400, "max_i16", 16),
+        (machine.PackMaxI32, 0x4EA06400, "max_i32", 32),
+        (machine.PackMaxU8, 0x6E206400, "max_u8", 8),
+        (machine.PackMaxU16, 0x6E606400, "max_u16", 16),
+        (machine.PackMaxU32, 0x6EA06400, "max_u32", 32),
+    ]
+    for (op, word, name, bits) in idempotent {
+        let same_in_place = option.unwrap(direct_aarch64.pack_words(op, None, v16, v16, v16))
+        assert(list.is_empty(same_in_place))
+
+        let same_move = option.unwrap(direct_aarch64.pack_words(op, None, v18, v16, v16))
+        assert(list.len(same_move) == 1)
+        assert(same_move[0] == simd_opt_over(0x4EA01C00, 18, 16, 16))
+
+        let distinct = option.unwrap(direct_aarch64.pack_words(op, None, v18, v16, v17))
+        assert(list.len(distinct) == 1)
+        assert(distinct[0] == simd_opt_over(word, 18, 16, 17))
+
+        let p = Packed(name: clone(name), bits: bits, vectors: 2, words: 0, vector: true)
+        for around in [Held, Same] {
+            let text = packed_text(p, around, None)
+            let b = with_whole_vectors(load(text))
+            assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+            packed_holds(p, around, None, 0)
+        }
+    }
+
+    let self_zero: List[
+        (machine.PackOp, u32, String, u64),
+    ] = [
+        (machine.PackSsubsI8, 0x4E202C00, "ssubs_i8", 8),
+        (machine.PackSsubsI16, 0x4E602C00, "ssubs_i16", 16),
+        (machine.PackGtI64, 0x4EE03400, "gt_i64", 64),
+    ]
+    for (op, word, name, bits) in self_zero {
+        let zero_in_place = option.unwrap(direct_aarch64.pack_words(op, None, v16, v16, v16))
+        assert(list.len(zero_in_place) == 1)
+        assert(zero_in_place[0] == (0x6F00E400 | 16))
+
+        let zero_dst = option.unwrap(direct_aarch64.pack_words(op, None, v18, v16, v16))
+        assert(list.len(zero_dst) == 1)
+        assert(zero_dst[0] == (0x6F00E400 | 18))
+
+        let distinct = option.unwrap(direct_aarch64.pack_words(op, None, v18, v16, v17))
+        assert(list.len(distinct) == 1)
+        assert(distinct[0] == simd_opt_over(word, 18, 16, 17))
+
+        let p = Packed(name: clone(name), bits: bits, vectors: 2, words: 0, vector: true)
+        for around in [Held, Same] {
+            let text = packed_text(p, around, None)
+            let b = with_whole_vectors(load(text))
+            assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+            packed_holds(p, around, None, 0)
+        }
+    }
+
+    let single_binary: List[
+        (machine.PackOp, u32),
+    ] = [
+        (machine.PackUaddsI8, 0x6E200C00),
+        (machine.PackUaddsI16, 0x6E600C00),
+        (machine.PackSaddsI8, 0x4E200C00),
+        (machine.PackSaddsI16, 0x4E600C00),
+        (machine.PackMulI8, 0x4E209C00),
+    ]
+    for (op, word) in single_binary {
+        let got = option.unwrap(direct_aarch64.pack_words(op, None, v18, v16, v17))
+        assert(list.len(got) == 1)
+        assert(got[0] == simd_opt_over(word, 18, 16, 17))
+    }
+
+    let splat_b_gpr = option.unwrap(direct_aarch64.pack_words(machine.PackSplatI8, None, v18, 3, 3))
+    assert(list.len(splat_b_gpr) == 1 && splat_b_gpr[0] == simd_opt_over(0x4E010C00, 18, 3, 0))
+    let splat_b_vec = option
+        .unwrap(direct_aarch64.pack_words(machine.PackSplatI8, None, v18, v16, v16))
+    assert(list.len(splat_b_vec) == 1 && splat_b_vec[0] == simd_opt_over(0x4E010400, 18, 16, 0))
+    let splat_h_gpr = option
+        .unwrap(direct_aarch64.pack_words(machine.PackSplatI16, None, v18, 3, 3))
+    assert(list.len(splat_h_gpr) == 1 && splat_h_gpr[0] == simd_opt_over(0x4E020C00, 18, 3, 0))
+    let splat_h_vec = option
+        .unwrap(direct_aarch64.pack_words(machine.PackSplatI16, None, v18, v16, v16))
+    assert(list.len(splat_h_vec) == 1 && splat_h_vec[0] == simd_opt_over(0x4E020400, 18, 16, 0))
+
+    let widen_lo = option
+        .unwrap(direct_aarch64.pack_words(machine.PackWidenLowF32, None, v18, v16, v16))
+    assert(list.len(widen_lo) == 1 && widen_lo[0] == simd_opt_over(0x0E617800, 18, 16, 0))
+    let widen_hi = option
+        .unwrap(direct_aarch64.pack_words(machine.PackWidenHighF32, None, v18, v16, v16))
+    assert(list.len(widen_hi) == 1 && widen_hi[0] == simd_opt_over(0x4E617800, 18, 16, 0))
+    let from_i32_f32 = option
+        .unwrap(direct_aarch64.pack_words(machine.PackFromI32F32, None, v18, v16, v16))
+    assert(list.len(from_i32_f32) == 1 && from_i32_f32[0] == simd_opt_over(0x4E21D800, 18, 16, 0))
+
+    let from_i32_f64 = option
+        .unwrap(direct_aarch64.pack_words(machine.PackFromI32F64, None, v18, v16, v16))
+    assert(list.len(from_i32_f64) == 2)
+    assert(from_i32_f64[0] == simd_opt_over(0x0F20A400, 18, 16, 0))
+    assert(from_i32_f64[1] == simd_opt_over(0x4E61D800, 18, 18, 0))
+}
