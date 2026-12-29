@@ -79,7 +79,7 @@ the prefix. The transport limit is four. Each operation has a stricter count.
 
 | Tag | Body after tag | Rights |
 | --- | --- | --- |
-| 01 | u64 id, u8 mode, two u64 I/O words, 32-byte image SHA-256, 20 zero bytes, image string, argv and envp string vectors | one cwd |
+| 01 | u64 id, u8 mode, two u64 I/O words, 32-byte image SHA-256, image string, argv and envp string vectors | one cwd |
 | 02 | u64 id, u8 signal (0 INT, 1 TERM, 2 KILL) | none |
 | 03 | u64 id to release | none |
 | 04 | u64 id to join after an exit or wait failure | none |
@@ -92,7 +92,7 @@ the prefix. The transport limit is four. Each operation has a stricter count.
 Stream words are three booleans. Terminal mode 2 uses u16 columns and
 rows and returns one master in bit zero.
 
-The READY identity is `0.2.0-cd8ff04e955a6929`. The [Exec test](../hirsel-native-tests/exec.hirsel)
+The READY identity is `0.3.0-c9b0d28ddbe27fe4`. The [Exec test](../hirsel-native-tests/exec.hirsel)
 passes these 22 bytes to the [client](tests/client.hirsel) for comparison
 with the helper's first frame. Change the protocol identity, helper and
 [supervisor](../tests/fullstack/supervise.hirsel) together, with the
