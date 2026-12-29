@@ -1,0 +1,676 @@
+const N: u64 = 262144
+
+const Q: u64 = 131072
+
+const SKEW_BATCH_LEN: u64 = 524288
+
+const SKEW_BATCHES: u64 = 4
+
+const BOUNDARY_COUNT: u64 = 256
+
+const DEFAULT_THRESHOLD: i32 = -25000
+
+const DEFAULT_MASK: u32 = 3
+
+const DEFAULT_DELTA: u64 = 17
+
+const WEIGHT_STEP: i32 = 1
+
+const FLAG_TOGGLE: u32 = 0x40000000
+
+const BUCKET_MASK: u32 = 0xffffffff
+
+const U64_MAX: u64 = 0xffffffffffffffff
+
+type Rec {
+    key: u64,
+    bucket: u32,
+    weight: i32,
+    flags: u32,
+}
+
+type Query {
+    key: u64,
+    bucket: u32,
+    weight: i32,
+}
+
+type BoundaryCase {
+    threshold: i32,
+    mask: u32,
+    delta: u64,
+    target: Query,
+    recs: List[Rec],
+}
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn read_file(d: Dir, name: String, max: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, clone(name), max) ?=> |_| "cannot read \(name)"
+    Ok(take raw)
+}
+
+fn put_rec(mut out: Bytes, r: Rec) {
+    list.put_word_le(mut out, r.key)
+    list.put_word_le(mut out, r.bucket)
+    list.put_word_le(mut out, r.weight)
+    list.put_word_le(mut out, r.flags)
+}
+
+fn decode_records(raw: Bytes) -> List[Rec] {
+    let mut out: List[Rec] = list.with_capacity(list.len(raw) / 20)
+    let mut at: u64 = 0
+    while at < list.len(raw) {
+        list.push(
+            mut out,
+            Rec(
+                key: list.word_le::[u64](raw, at),
+                bucket: list.word_le::[u32](raw, at + 8),
+                weight: list.word_le::[i32](raw, at + 12),
+                flags: list.word_le::[u32](raw, at + 16),
+            ),
+        )
+        at += 20
+    }
+    take out
+}
+
+fn decode_queries(raw: Bytes) -> List[Query] {
+    let mut out: List[Query] = list.with_capacity(list.len(raw) / 16)
+    let mut at: u64 = 0
+    while at < list.len(raw) {
+        list.push(
+            mut out,
+            Query(
+                key: list.word_le::[u64](raw, at),
+                bucket: list.word_le::[u32](raw, at + 8),
+                weight: list.word_le::[i32](raw, at + 12),
+            ),
+        )
+        at += 16
+    }
+    take out
+}
+
+fn decode_skew(raw: Bytes) -> List[List[Rec]] {
+    let batch_bytes = SKEW_BATCH_LEN * 20
+    let mut batches: List[List[Rec]] = list.with_capacity(SKEW_BATCHES)
+    for b in 0 .. SKEW_BATCHES {
+        let start = b * batch_bytes
+        list.push(mut batches, decode_records(list.slice(raw, start, start + batch_bytes)))
+    }
+    take batches
+}
+
+fn decode_boundary(raw: Bytes) -> List[BoundaryCase] {
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let mut at: u64 = 4
+    let mut out: List[BoundaryCase] = list.with_capacity(count)
+    for _ in 0 .. count {
+        let rec_count: u64 = int.widen(list.word_le::[u32](raw, at))
+        let threshold = list.word_le::[i32](raw, at + 4)
+        let mask = list.word_le::[u32](raw, at + 8)
+        let delta = list.word_le::[u64](raw, at + 12)
+        let target = Query(
+            key: list.word_le::[u64](raw, at + 20),
+            bucket: list.word_le::[u32](raw, at + 28),
+            weight: list.word_le::[i32](raw, at + 32),
+        )
+        at += 36
+        let mut recs: List[Rec] = list.with_capacity(rec_count)
+        for _ in 0 .. rec_count {
+            list.push(
+                mut recs,
+                Rec(
+                    key: list.word_le::[u64](raw, at),
+                    bucket: list.word_le::[u32](raw, at + 8),
+                    weight: list.word_le::[i32](raw, at + 12),
+                    flags: list.word_le::[u32](raw, at + 16),
+                ),
+            )
+            at += 20
+        }
+        list.push(
+            mut out,
+            BoundaryCase(
+                threshold: threshold,
+                mask: mask,
+                delta: delta,
+                target: target,
+                recs: take recs,
+            ),
+        )
+    }
+    take out
+}
+
+fn compare_rec(a: Rec, b: Rec, weight_shift: i32) -> Order noalloc {
+    let aw = int.wrapping_sub(a.weight, weight_shift)
+    let bw = int.wrapping_sub(b.weight, weight_shift)
+    if aw > bw {
+        Less
+    } else if aw < bw {
+        Greater
+    } else if a.key < b.key {
+        Less
+    } else if a.key > b.key {
+        Greater
+    } else if a.bucket < b.bucket {
+        Less
+    } else if a.bucket > b.bucket {
+        Greater
+    } else {
+        order.compare(a.flags, b.flags)
+    }
+}
+
+fn same_rec(a: Rec, b: Rec, bucket_mask: u32) -> bool noalloc {
+    (a.bucket & bucket_mask) == (b.bucket & bucket_mask) && a.key == b.key
+}
+
+fn compare_rec_query(r: Rec, q: Query) -> Order noalloc {
+    if r.weight > q.weight {
+        Less
+    } else if r.weight < q.weight {
+        Greater
+    } else if r.key < q.key {
+        Less
+    } else if r.key > q.key {
+        Greater
+    } else {
+        order.compare(r.bucket, q.bucket)
+    }
+}
+
+fn rec_before_query(r: Rec, q: Query) -> bool noalloc {
+    compare_rec_query(r, q) == Less
+}
+
+fn rec_mix(r: Rec) -> u64 noalloc {
+    let sign = if r.weight < 0 {
+        1u64 << 63
+    } else {
+        0u64
+    }
+    int.wrapping_add(r.key, int.widen(r.bucket) << 17)
+        ^ int.widen(r.flags)
+        ^ (int.unsigned_abs(r.weight) << 33)
+        ^ sign
+}
+
+fn table_mix(xs: List[Rec]) -> u64 noalloc {
+    let n = list.len(xs)
+    if n == 0 {
+        return 0
+    }
+    int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_add(n, rec_mix(xs[0])),
+            int.rotate_left(rec_mix(xs[n / 2]), 7),
+        ),
+        int.rotate_left(rec_mix(xs[n - 1]), 13),
+    )
+}
+
+// Mirrors core/std/list.hirsel::filter_map (landed in 2309d08e93c, after compiler-kit 243a7f4e4a).
+fn filter_map[T, U](mut out: List[U], xs: List[T], f: scoped fn(T) -> Option[U]) {
+    list.reserve(mut out, list.len(xs))
+    for x in xs {
+        if let Some(take value) = f(x) {
+            list.push(mut out, take value)
+        }
+    }
+}
+
+fn project_into(
+    mut filtered: List[Rec],
+    mut mapped: List[Rec],
+    xs: List[Rec],
+    threshold: i32,
+    mask: u32,
+    delta: u64,
+    weight_step: i32,
+    flag_toggle: u32,
+) {
+    list.clear(mut filtered)
+    list.clear(mut mapped)
+    filter_map(
+        mut filtered,
+        xs,
+        scoped fn(r: Rec) -> Option[Rec] {
+            if r.weight > threshold && (r.flags & mask) != 0 {
+                Some(Rec(
+                    key: int.wrapping_add(r.key, delta),
+                    bucket: r.bucket,
+                    weight: r.weight,
+                    flags: r.flags,
+                ))
+            } else {
+                None
+            }
+        },
+    )
+    list.map(
+        mut mapped,
+        filtered,
+        scoped fn(r: Rec) -> Rec {
+            Rec(
+                key: r.key,
+                bucket: r.bucket,
+                weight: int.wrapping_add(r.weight, weight_step),
+                flags: r.flags ^ flag_toggle,
+            )
+        },
+    )
+}
+
+fn compact_into(mut work: List[Rec], projected: List[Rec], weight_shift: i32, bucket_mask: u32) {
+    list.clear(mut work)
+    list.append(mut work, projected)
+    list.sort(
+        mut work,
+        scoped fn(a: Rec, b: Rec) -> Order {
+            compare_rec(a, b, weight_shift)
+        },
+    )
+    list.dedup_by(
+        mut work,
+        scoped fn(a: Rec, b: Rec) -> bool {
+            same_rec(a, b, bucket_mask)
+        },
+    )
+}
+
+fn query_one(table: List[Rec], q: Query) -> (u64, u64, u64, u64, u64) {
+    let bs_word = match list.binary_search_by(
+        table,
+        scoped fn(item: Rec) -> Order {
+            compare_rec_query(item, q)
+        },
+    ) {
+        Ok(i) => i,
+        Error(i) => ~i,
+    }
+    let pp = list.partition_point(table, q, rec_before_query)
+    let lo = if pp > 16 {
+        pp - 16
+    } else {
+        0
+    }
+    let hi_cand = lo + 32
+    let hi = if hi_cand < list.len(table) {
+        hi_cand
+    } else {
+        list.len(table)
+    }
+    let win = list.slice(table, lo, hi)
+    let pos_word = match list.position(
+        win,
+        scoped fn(r: Rec) -> bool {
+            r.key == q.key && r.bucket == q.bucket
+        },
+    ) {
+        Some(i) => i,
+        None => U64_MAX,
+    }
+    let found_word = match list.find(
+        win,
+        scoped fn(r: Rec) -> bool {
+            r.weight == q.weight && r.bucket == q.bucket
+        },
+    ) {
+        Some(r) => r.key,
+        None => U64_MAX,
+    }
+    let alt_bucket: u32 = (q.bucket + 1) & 0x3ff
+    let has_alt = list.any(
+        win,
+        scoped fn(r: Rec) -> bool {
+            r.bucket == alt_bucket
+        },
+    )
+    let floor_weight = int.wrapping_sub(q.weight, 5000)
+    let all_above = list.all(
+        win,
+        scoped fn(r: Rec) -> bool {
+            r.weight >= floor_weight
+        },
+    )
+    let flags_word = (
+        if has_alt {
+            1u64
+        } else {
+            0u64
+        }
+    )
+        | (
+            if all_above {
+                2u64
+            } else {
+                0u64
+            }
+        )
+    (bs_word, pp, pos_word, found_word, flags_word)
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let rs = decode_records(read_file(d, "records.bin", 16 * 1024 * 1024)?)
+    let qs = decode_queries(read_file(d, "queries.bin", 8 * 1024 * 1024)?)
+    let skew = decode_skew(read_file(d, "skew.bin", 64 * 1024 * 1024)?)
+    let cases = decode_boundary(read_file(d, "boundary.bin", 1024 * 1024)?)
+    if list.len(rs) != N
+        || list.len(qs) != Q
+        || list.len(skew) != SKEW_BATCHES
+        || list.len(cases) != BOUNDARY_COUNT {
+        return Error("corpus count mismatch")
+    }
+
+    let mut filtered: List[Rec] = list.with_capacity(N)
+    let mut projected: List[Rec] = list.with_capacity(N)
+    project_into(
+        mut filtered,
+        mut projected,
+        rs,
+        DEFAULT_THRESHOLD,
+        DEFAULT_MASK,
+        DEFAULT_DELTA,
+        WEIGHT_STEP,
+        FLAG_TOGGLE,
+    )
+    let mut table: List[Rec] = list.with_capacity(list.len(projected))
+    compact_into(mut table, projected, 0, BUCKET_MASK)
+    if !list.is_sorted_by(
+        table,
+        scoped fn(a: Rec, b: Rec) -> Order {
+            compare_rec(a, b, 0)
+        },
+    ) {
+        return Error("table not sorted")
+    }
+
+    let mut pipeline_out: Bytes = list.with_capacity(list.len(table) * 20)
+    for r in table {
+        put_rec(mut pipeline_out, r)
+    }
+
+    let mut query_out: Bytes = list.with_capacity(Q * 40)
+    for q in qs {
+        let res = query_one(table, q)
+        list.put_word_le(mut query_out, res.0)
+        list.put_word_le(mut query_out, res.1)
+        list.put_word_le(mut query_out, res.2)
+        list.put_word_le(mut query_out, res.3)
+        list.put_word_le(mut query_out, res.4)
+    }
+
+    let mut skew_out: Bytes = list.with_capacity(16 * 1024 * 1024)
+    let mut s_filt: List[Rec] = list.with_capacity(SKEW_BATCH_LEN)
+    let mut s_proj: List[Rec] = list.with_capacity(SKEW_BATCH_LEN)
+    let mut s_comp: List[Rec] = list.with_capacity(SKEW_BATCH_LEN)
+    for batch in skew {
+        project_into(
+            mut s_filt,
+            mut s_proj,
+            batch,
+            DEFAULT_THRESHOLD,
+            DEFAULT_MASK,
+            DEFAULT_DELTA,
+            WEIGHT_STEP,
+            FLAG_TOGGLE,
+        )
+        compact_into(mut s_comp, s_proj, 0, BUCKET_MASK)
+        let sorted = list.is_sorted_by(
+            s_comp,
+            scoped fn(a: Rec, b: Rec) -> Order {
+                compare_rec(a, b, 0)
+            },
+        )
+        list.push(
+            mut skew_out,
+            if sorted {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        list.put_word_le(mut skew_out, int.narrow::[u64, u32](list.len(s_comp)))
+        for r in s_comp {
+            put_rec(mut skew_out, r)
+        }
+    }
+
+    let mut boundary_out: Bytes = list.with_capacity(128 * 1024)
+    let mut b_filt: List[Rec] = list.with_capacity(32)
+    let mut b_proj: List[Rec] = list.with_capacity(32)
+    let mut b_comp: List[Rec] = list.with_capacity(32)
+    for c in cases {
+        let before_sorted = list.is_sorted_by(
+            c.recs,
+            scoped fn(a: Rec, b: Rec) -> Order {
+                compare_rec(a, b, 0)
+            },
+        )
+        project_into(
+            mut b_filt,
+            mut b_proj,
+            c.recs,
+            c.threshold,
+            c.mask,
+            c.delta,
+            WEIGHT_STEP,
+            FLAG_TOGGLE,
+        )
+        compact_into(mut b_comp, b_proj, 0, BUCKET_MASK)
+        let after_sorted = list.is_sorted_by(
+            b_comp,
+            scoped fn(a: Rec, b: Rec) -> Order {
+                compare_rec(a, b, 0)
+            },
+        )
+        let res = query_one(b_comp, c.target)
+        list.push(
+            mut boundary_out,
+            if before_sorted {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        list.push(
+            mut boundary_out,
+            if after_sorted {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        list.put_word_le(mut boundary_out, int.narrow::[u64, u32](list.len(b_comp)))
+        for r in b_comp {
+            put_rec(mut boundary_out, r)
+        }
+        list.put_word_le(mut boundary_out, res.0)
+        list.put_word_le(mut boundary_out, res.1)
+        list.put_word_le(mut boundary_out, res.2)
+        list.put_word_le(mut boundary_out, res.3)
+        list.put_word_le(mut boundary_out, res.4)
+    }
+
+    std.file.write(d, "hirsel.pipeline", pipeline_out) ?=> |_| "cannot write pipeline"
+    std.file.write(d, "hirsel.queries", query_out) ?=> |_| "cannot write queries"
+    std.file.write(d, "hirsel.skew", skew_out) ?=> |_| "cannot write skew"
+    std.file.write(d, "hirsel.boundary", boundary_out) ?=> |_| "cannot write boundary"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if row == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let (units, checksum, ns) = if row == "projection" {
+        let rs = decode_records(read_file(d, "records.bin", 16 * 1024 * 1024)?)
+        let mut filtered: List[Rec] = list.with_capacity(list.len(rs))
+        let mut mapped: List[Rec] = list.with_capacity(list.len(rs))
+        let rounds = 16u64
+        let mut checksum = 0u64
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for r in 0 .. rounds {
+            project_into(
+                mut filtered,
+                mut mapped,
+                rs,
+                DEFAULT_THRESHOLD,
+                DEFAULT_MASK,
+                int.wrapping_add(DEFAULT_DELTA, r),
+                WEIGHT_STEP,
+                FLAG_TOGGLE,
+            )
+            checksum = int.wrapping_add(checksum, table_mix(mapped))
+        }
+        let ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        (list.len(rs) * rounds, checksum, ns)
+    } else if row == "compact" {
+        let rs = decode_records(read_file(d, "records.bin", 16 * 1024 * 1024)?)
+        let mut filtered: List[Rec] = list.with_capacity(list.len(rs))
+        let mut projected: List[Rec] = list.with_capacity(list.len(rs))
+        project_into(
+            mut filtered,
+            mut projected,
+            rs,
+            DEFAULT_THRESHOLD,
+            DEFAULT_MASK,
+            DEFAULT_DELTA,
+            WEIGHT_STEP,
+            FLAG_TOGGLE,
+        )
+        let mut work: List[Rec] = list.with_capacity(list.len(projected))
+        let rounds = 4u64
+        let mut checksum = 0u64
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for r in 0 .. rounds {
+            compact_into(mut work, projected, int.narrow::[u64, i32](r), BUCKET_MASK)
+            checksum = int.wrapping_add(checksum, table_mix(work))
+        }
+        let ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        (list.len(projected) * rounds, checksum, ns)
+    } else if row == "skew" {
+        let batches = decode_skew(read_file(d, "skew.bin", 64 * 1024 * 1024)?)
+        let mut filt: List[Rec] = list.with_capacity(SKEW_BATCH_LEN)
+        let mut proj: List[Rec] = list.with_capacity(SKEW_BATCH_LEN)
+        let mut comp: List[Rec] = list.with_capacity(SKEW_BATCH_LEN)
+        let mut checksum = 0u64
+        let mut units = 0u64
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for idx in 0 .. list.len(batches) {
+            let batch = batches[idx]
+            let shift = int.narrow::[u64, i32](idx)
+            project_into(
+                mut filt,
+                mut proj,
+                batch,
+                DEFAULT_THRESHOLD,
+                DEFAULT_MASK,
+                int.wrapping_add(DEFAULT_DELTA, idx),
+                WEIGHT_STEP,
+                FLAG_TOGGLE,
+            )
+            compact_into(mut comp, proj, shift, BUCKET_MASK)
+            let sorted = list.is_sorted_by(
+                comp,
+                scoped fn(a: Rec, b: Rec) -> Order {
+                    compare_rec(a, b, shift)
+                },
+            )
+            units += list.len(batch)
+            checksum = int.wrapping_add(
+                int.wrapping_add(checksum, table_mix(comp)),
+                if sorted {
+                    1u64
+                } else {
+                    0u64
+                },
+            )
+        }
+        let ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        (units, checksum, ns)
+    } else if row == "queries" {
+        let rs = decode_records(read_file(d, "records.bin", 16 * 1024 * 1024)?)
+        let qs = decode_queries(read_file(d, "queries.bin", 8 * 1024 * 1024)?)
+        let mut filtered: List[Rec] = list.with_capacity(list.len(rs))
+        let mut projected: List[Rec] = list.with_capacity(list.len(rs))
+        project_into(
+            mut filtered,
+            mut projected,
+            rs,
+            DEFAULT_THRESHOLD,
+            DEFAULT_MASK,
+            DEFAULT_DELTA,
+            WEIGHT_STEP,
+            FLAG_TOGGLE,
+        )
+        let mut table: List[Rec] = list.with_capacity(list.len(projected))
+        compact_into(mut table, projected, 0, BUCKET_MASK)
+        let rounds = 2u64
+        let mut checksum = 0u64
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0 .. rounds {
+            for q in qs {
+                let res = query_one(table, q)
+                let mix = res.0 ^ (res.1 << 3) ^ (res.2 << 7) ^ res.3 ^ (res.4 << 11)
+                checksum = int.wrapping_add(checksum, mix)
+            }
+        }
+        let ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        (list.len(qs) * rounds, checksum, ns)
+    } else {
+        return Error("unknown operation")
+    }
+    stdout.write(
+        out, "{\"op\":\"\(row)\",\"units\":\(units),\"checksum\":\(checksum),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "write output"
+    Ok(())
+}
