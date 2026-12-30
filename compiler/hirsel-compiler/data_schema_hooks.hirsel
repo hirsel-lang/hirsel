@@ -503,40 +503,72 @@ fn row_parts(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[List[u
     }
 }
 
-fn push_lane(mut lanes: List[ListLane], ty: u32, w: u64) {
-    let n = list.len(lanes)
-    let end = if n == 0 {
-        0u64
-    } else {
-        lanes[n - 1].offset + lanes[n - 1].width
-    }
-    list.push(mut lanes, ListLane(ty: ty, offset: (end + w - 1) / w * w, width: w))
+type PackUnit: plain {
+    first: u64,
+    count: u64,
+    align: u64,
+    size: u64,
 }
 
-// Adds a lane at the first aligned offset for each scalar, case number, and inline word in `t`.
-fn add_lanes(m: source.syntax.Module, c: check.Checked, t: u32, mut lanes: List[ListLane]) -> bool {
+// Collects atomic lanes and contiguous inline blocks of `t` into `lanes` (in logical word
+// order) and `units` (each unit holding its internal lane offsets, alignment and byte size).
+fn collect_units(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    mut lanes: List[ListLane],
+    mut units: List[PackUnit],
+) -> bool {
     if let Some(parts) = row_parts(m, c, t) {
         for ty in parts {
-            if !add_lanes(m, c, ty, mut lanes) {
+            if !collect_units(m, c, ty, mut lanes, mut units) {
                 return false
             }
         }
         return true
     }
+    if int.widen(t) >= types.FIRST_COMPOSITE {
+        if let OptionOf(inner) = c.tys[int.widen(t)] {
+            // The case number stands right before its payload, so a payload of whole words lies as
+            // it does unpacked and is read in place. `None` zeroes a payload under 32 words
+            // (`leaves_unused`), so equal rows hold equal bytes.
+            let first = list.len(lanes)
+            list.push(mut lanes, ListLane(ty: types.U8, offset: 0, width: 1))
+            let mut held: List[PackUnit] = list.new()
+            if !collect_units(m, c, inner, mut lanes, mut held) {
+                return false
+            }
+            let (align, end) = place_units(mut lanes, held)
+            let count = list.len(lanes) - first
+            for k in first + 1 .. first + count {
+                let lane = copy lanes[k]
+                lanes[k] = ListLane(ty: lane.ty, offset: lane.offset + align, width: lane.width)
+            }
+            list.push(
+                mut units,
+                PackUnit(first: first, count: count, align: align, size: align + end),
+            )
+            return count > 1 && count <= 32
+        }
+    }
     if let Some((el, count)) = types.inline_parts(c.tys, t) {
         if count == 0 {
             return false
         }
+        let first = list.len(lanes)
         let pw = types.inline_packed_width(el)
         if pw != 0 {
             let total = count * pw
             let full = total / 8
             let rem = total % 8
+            let mut off = 0u64
             for _ in 0u64 .. full {
-                push_lane(mut lanes, types.U64, 8)
+                list.push(mut lanes, ListLane(ty: types.U64, offset: off, width: 8))
+                off += 8
             }
+            let mut tail_w = 0u64
             if rem != 0 {
-                let (tail_ty, tail_w) = if rem == 1 {
+                let (tail_ty, w) = if rem == 1 {
                     (types.U8, 1u64)
                 } else if rem == 2 {
                     (types.U16, 2u64)
@@ -545,15 +577,46 @@ fn add_lanes(m: source.syntax.Module, c: check.Checked, t: u32, mut lanes: List[
                 } else {
                     (types.U64, 8u64)
                 }
-                push_lane(mut lanes, tail_ty, tail_w)
+                list.push(mut lanes, ListLane(ty: tail_ty, offset: off, width: w))
+                off += w
+                tail_w = w
             }
+            let align = if full > 0 {
+                8u64
+            } else {
+                tail_w
+            }
+            list.push(
+                mut units,
+                PackUnit(first: first, count: list.len(lanes) - first, align: align, size: off),
+            )
             return true
         }
-        for _ in 0u64 .. count {
-            if !add_lanes(m, c, el, mut lanes) {
-                return false
+        let mut elem_lanes: List[ListLane] = list.new()
+        let mut elem_units: List[PackUnit] = list.new()
+        if !collect_units(m, c, el, mut elem_lanes, mut elem_units) {
+            return false
+        }
+        let (el_align, el_end) = place_units(mut elem_lanes, elem_units)
+        let el_stride = (el_end + el_align - 1) / el_align * el_align
+        for k in 0u64 .. count {
+            let shift = k * el_stride
+            for lane in elem_lanes {
+                list.push(
+                    mut lanes,
+                    ListLane(ty: lane.ty, offset: lane.offset + shift, width: lane.width),
+                )
             }
         }
+        list.push(
+            mut units,
+            PackUnit(
+                first: first,
+                count: list.len(lanes) - first,
+                align: el_align,
+                size: count * el_stride,
+            ),
+        )
         return true
     }
     let ty = match case_scalar(m, c, t) {
@@ -564,16 +627,63 @@ fn add_lanes(m: source.syntax.Module, c: check.Checked, t: u32, mut lanes: List[
     if w == 0 {
         return false
     }
-    push_lane(mut lanes, ty, w)
+    let first = list.len(lanes)
+    list.push(mut lanes, ListLane(ty: ty, offset: 0, width: w))
+    list.push(mut units, PackUnit(first: first, count: 1, align: w, size: w))
     true
 }
 
-// Widens and moves lanes until they cover all `stride` bytes. Lists of plain rows compare as
-// bytes, so a row may not hold a byte that no store writes.
+// Places units in descending (align, size) order with ties in declaration order, matching
+// `closed_layout.field_order`. Returns `(max_align, end_offset)`.
+fn place_units(mut lanes: List[ListLane], units: List[PackUnit]) -> (u64, u64) {
+    let mut order: List[u64] = list.new()
+    for i in 0u64 .. list.len(units) {
+        let u = units[i]
+        list.push(mut order, i)
+        let mut j = i
+        while j > 0 {
+            let other = units[order[j - 1]]
+            if u.align < other.align || u.align == other.align && u.size <= other.size {
+                break
+            }
+            list.swap(mut order, j - 1, j)
+            j -= 1
+        }
+    }
+    let mut align = 1u64
+    let mut cursor = 0u64
+    for idx in order {
+        let u = units[idx]
+        if u.align > align {
+            align = u.align
+        }
+        let at = (cursor + u.align - 1) / u.align * u.align
+        for k in u.first .. u.first + u.count {
+            let lane = copy lanes[k]
+            lanes[k] = ListLane(ty: lane.ty, offset: lane.offset + at, width: lane.width)
+        }
+        cursor = at + u.size
+    }
+    (align, cursor)
+}
+
+// Widens and moves lanes in reverse physical offset order until they cover all `stride` bytes.
+// Lists of plain rows compare as bytes, so a row may not hold a byte that no store writes.
 fn cover_padding(mut lanes: List[ListLane], stride: u64) -> bool {
+    let n = list.len(lanes)
+    let mut phys: List[u64] = list.new()
+    for i in 0u64 .. n {
+        let off = lanes[i].offset
+        list.push(mut phys, i)
+        let mut j = i
+        while j > 0 && off < lanes[phys[j - 1]].offset {
+            list.swap(mut phys, j - 1, j)
+            j -= 1
+        }
+    }
     let mut end = stride
-    for back in 0u64 .. list.len(lanes) {
-        let i = list.len(lanes) - 1 - back
+    for back in 0u64 .. n {
+        let i = phys[n - 1 - back]
         let lane = copy lanes[i]
         let mut width = 0u64
         let mut w = lane.width
@@ -599,8 +709,8 @@ fn cover_padding(mut lanes: List[ListLane], stride: u64) -> bool {
 // packs only where that saves an eighth of its storage.
 const WIDE_ROW: u64 = 64
 
-// List storage only. A row keeps its fields in order, nested ones included, each at its own
-// width or a wider one that takes the padding next to it.
+// List storage only. Opaque record and tuple fields reorder by descending (align, size) to
+// minimize padding, while `lanes` keeps logical word order and `cover_padding` leaves no hole.
 pkg fn list_packing(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[ListPacking] {
     let ty = option.unwrap_or(case_scalar(m, c, t), t)
     if int.widen(ty) < types.FIRST_COMPOSITE {
@@ -617,21 +727,15 @@ pkg fn list_packing(m: source.syntax.Module, c: check.Checked, t: u32) -> Option
     }
     let parts = row_parts(m, c, t)?
     let mut lanes: List[ListLane] = list.new()
+    let mut units: List[PackUnit] = list.new()
     let mut fields: List[u64] = list.new()
     for ty in parts {
         list.push(mut fields, list.len(lanes))
-        if !add_lanes(m, c, ty, mut lanes) {
+        if !collect_units(m, c, ty, mut lanes, mut units) {
             return None
         }
     }
-    let mut align = 1u64
-    let mut end = 0u64
-    for lane in lanes {
-        if lane.width > align {
-            align = lane.width
-        }
-        end = lane.offset + lane.width
-    }
+    let (align, end) = place_units(mut lanes, units)
     let stride = (end + align - 1) / align * align
     let count = list.len(lanes)
     if stride >= 8 * count || count >= WIDE_ROW && stride > 7 * count {
@@ -641,6 +745,23 @@ pkg fn list_packing(m: source.syntax.Module, c: check.Checked, t: u32) -> Option
         return None
     }
     Some(ListPacking(stride: stride, align: align, lanes: take lanes, fields: take fields))
+}
+
+// The physical byte range `[min_offset, max_end)` covered by `lanes[start .. end]`.
+fn lanes_span(lanes: List[ListLane], start: u64, end: u64) -> (u64, u64) {
+    let first = copy lanes[start]
+    let mut min_off = first.offset
+    let mut max_end = first.offset + first.width
+    for i in start + 1 .. end {
+        let lane = copy lanes[i]
+        if lane.offset < min_off {
+            min_off = lane.offset
+        }
+        if lane.offset + lane.width > max_end {
+            max_end = lane.offset + lane.width
+        }
+    }
+    (min_off, max_end)
 }
 
 // The part of a packed row that starts at lane `next`, which moves past it.
@@ -685,21 +806,67 @@ fn packed_node(
             ),
         ))
     }
-    let mut fields: List[source.plan.Field] = ir.empty_list()
+    if int.widen(t) >= types.FIRST_COMPOSITE {
+        if let OptionOf(inner) = c.tys[int.widen(t)] {
+            let start = next
+            next += 1
+            let child_start = next
+            let child = packed_node(m, c, mut b, inner, lanes, mut next)?
+            let (min_off, max_end) = lanes_span(lanes, start, next)
+            let (child_min, _) = lanes_span(lanes, child_start, next)
+            let child_align = b.nodes[int.widen(child)].align
+            let align = if first.width > child_align {
+                first.width
+            } else {
+                child_align
+            }
+            let tag = source.plan.Tag(
+                offset: first.offset - min_off,
+                width: first.width,
+                niche: None,
+            )
+            let mut some_fields: List[source.plan.Field] = ir.empty_list()
+            ir.push(
+                mut some_fields,
+                source.plan.Field(name: "0", node: child, offset: child_min - min_off),
+            )
+            let mut cases: List[source.plan.Case] = ir.empty_list()
+            ir.push(mut cases, source.plan.Case(name: "None", fields: ir.empty_list()))
+            ir.push(mut cases, source.plan.Case(name: "Some", fields: take some_fields))
+            return Ok(push_node(
+                mut b,
+                source.plan.Node(
+                    size: max_end - min_off,
+                    logical: logical,
+                    align: align,
+                    body: Sum(tag: Some(tag), cases: take cases),
+                ),
+            ))
+        }
+    }
+    let start = next
+    let mut staged: List[(String, u32, u64)] = ir.empty_list()
     let mut align = 1u64
     for (_, parts) in arms(m, c, t)? {
         for (label, ty) in parts {
-            let lane = copy lanes[next]
+            let child_start = next
             let child = packed_node(m, c, mut b, ty, lanes, mut next)?
             if b.nodes[int.widen(child)].align > align {
                 align = b.nodes[int.widen(child)].align
             }
-            let offset = lane.offset - first.offset
-            ir.push(mut fields, source.plan.Field(name: ir.dup(label), node: child, offset))
+            let (child_min, _) = lanes_span(lanes, child_start, next)
+            ir.push(mut staged, (ir.dup(label), child, child_min))
         }
     }
-    let last = copy lanes[next - 1]
-    let size = last.offset + last.width - first.offset
+    let (parent_min, parent_end) = lanes_span(lanes, start, next)
+    let mut fields: List[source.plan.Field] = ir.empty_list()
+    for (label, child, child_min) in staged {
+        ir.push(
+            mut fields,
+            source.plan.Field(name: ir.dup(label), node: child, offset: child_min - parent_min),
+        )
+    }
+    let size = parent_end - parent_min
     Ok(push_node(mut b, source.plan.Node(size, logical, align, body: Record(take fields))))
 }
 

@@ -81,10 +81,27 @@ fn show_part(mut out: Bytes, label: String, at: u64, node: u64) {
     ir.put_word_le(mut out, node)
 }
 
-// Where a packed row or a part of one keeps its words: from lane `first` on.
+// Where a packed row or a part of one keeps its words: from lane `first` on, relative to `base`.
 type ShownLanes {
     row: data_schema.ListPacking,
     first: u64,
+    base: u64,
+}
+
+fn shown_span(lanes: List[data_schema.ListLane], first: u64, count: u64) -> (u64, u64) {
+    let head = lanes[first]
+    let mut min_off = head.offset
+    let mut max_end = head.offset + head.width
+    for i in 1u64 .. count {
+        let lane = lanes[first + i]
+        if lane.offset < min_off {
+            min_off = lane.offset
+        }
+        if lane.offset + lane.width > max_end {
+            max_end = lane.offset + lane.width
+        }
+    }
+    (min_off, max_end)
 }
 
 // The byte offset and the node of part `t`, at word `at` of its parent.
@@ -100,13 +117,14 @@ fn show_held(
     let Some(p) = packing else {
         return (8 * at, show_type(m, c, mut s, t, level))
     }
-    let lane = p.row.lanes[p.first + at]
-    let offset = lane.offset - p.row.lanes[p.first].offset
+    let w = words(m, c, t)
+    let (child_base, _) = shown_span(p.row.lanes, p.first + at, w)
+    let offset = child_base - p.base
     let whole = scalar_kind(t) != None || level > DETAIL_LEVELS
     let node = if whole {
         show_type(m, c, mut s, t, level)
     } else {
-        let part = ShownLanes(row: clone(p.row), first: p.first + at)
+        let part = ShownLanes(row: clone(p.row), first: p.first + at, base: child_base)
         let row = show_row(m, c, mut s, t, level, Some(take part))
         show_node(mut s, take row)
     }
@@ -141,8 +159,11 @@ fn show_fields(
 
 // A tagged native value keeps its case number first, in a word unless a packed row holds it.
 fn show_cases(count: u64, width: u64) -> Bytes {
+    show_cases_at(count, 0, width)
+}
+
+fn show_cases_at(count: u64, offset: u64, width: u64) -> Bytes {
     let mut out: Bytes = ir.copy_bytes(b"\x07\x01")
-    let offset: u64 = 0
     ir.put_word_le(mut out, offset)
     ir.put_word_le(mut out, width)
     ir.put_byte(mut out, 1)
@@ -151,6 +172,14 @@ fn show_cases(count: u64, width: u64) -> Bytes {
 }
 
 fn show_case(mut out: Bytes, name: String, payload: Option[u64]) {
+    let at = match payload {
+        Some(node) => Some((8u64, node)),
+        None => None,
+    }
+    show_case_at(mut out, name, at)
+}
+
+fn show_case_at(mut out: Bytes, name: String, payload: Option[(u64, u64)]) {
     let count: u64 = if payload == None {
         0
     } else {
@@ -159,8 +188,8 @@ fn show_case(mut out: Bytes, name: String, payload: Option[u64]) {
     show_text(mut out, name)
     ir.put_byte(mut out, 0)
     ir.put_word_le(mut out, count)
-    if let Some(node) = payload {
-        show_part(mut out, "", 8, node)
+    if let Some((at, node)) = payload {
+        show_part(mut out, "", at, node)
     }
 }
 
@@ -245,6 +274,14 @@ fn show_row(
         types.SecretOf(_) => text_node("[secret]"),
         types.CallableOf(..) | types.StaticFnOf(_) => text_node("<fn>"),
         types.OptionOf(inner) => {
+            if let Some(p) = packing {
+                let tag_lane = p.row.lanes[p.first]
+                let mut out = show_cases_at(2, tag_lane.offset - p.base, tag_lane.width)
+                show_case_at(mut out, "None", None)
+                let (offset, node) = show_held(m, c, mut s, inner, 1, level + 1, packing)
+                show_case_at(mut out, "Some", Some((offset, node)))
+                return out
+            }
             let mut out = show_cases(2, 8)
             show_case(mut out, "None", None)
             show_case(mut out, "Some", Some(show_type(m, c, mut s, inner, level + 1)))
@@ -272,12 +309,11 @@ fn show_row(
         types.InlineOf(element: el, count: count) => {
             if let Some(p) = packing && types.inline_packed_width(el) == 0 && count > 0 {
                 let w = words(m, c, el)
-                let base_off = p.row.lanes[p.first].offset
+                let (elem0_min, elem0_end) = shown_span(p.row.lanes, p.first, w)
                 let step = if count == 1 {
-                    let last = p.row.lanes[p.first + w - 1]
-                    last.offset + last.width - base_off
+                    elem0_end - elem0_min
                 } else {
-                    p.row.lanes[p.first + w].offset - base_off
+                    p.row.lanes[p.first + w].offset - p.row.lanes[p.first].offset
                 }
                 let mut uniform = true
                 for i in 0u64 .. count {
@@ -294,7 +330,7 @@ fn show_row(
                     let item = if scalar_kind(el) != None || level > DETAIL_LEVELS {
                         show_type(m, c, mut s, el, level + 1)
                     } else {
-                        let part = ShownLanes(row: clone(p.row), first: p.first)
+                        let part = ShownLanes(row: clone(p.row), first: p.first, base: elem0_min)
                         let row = show_row(m, c, mut s, el, level + 1, Some(take part))
                         show_node(mut s, take row)
                     }
@@ -327,7 +363,7 @@ fn show_row(
                 c,
                 el,
             ) && int.widen(el) >= types.FIRST_COMPOSITE && level < DETAIL_LEVELS {
-                let lanes = ShownLanes(row: take layout, first: 0)
+                let lanes = ShownLanes(row: take layout, first: 0, base: 0)
                 let row = show_row(m, c, mut s, el, level + 1, Some(take lanes))
                 show_node(mut s, take row)
             } else {
