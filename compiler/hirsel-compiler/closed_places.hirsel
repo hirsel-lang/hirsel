@@ -1431,16 +1431,25 @@ fn split_return(
 }
 
 fn returned(ids: Indices, mut w: Writer, value: u32, row: Option[u32]) -> Result[(), Issue] {
-    let pending = if row != None && releases_fallible(w, 0) {
-        let output = w.output
-        let result = address_of(mut w, output, option.unwrap_or(row, 0))
-        staged(mut w, result, row)
+    let left = if releases_fallible(w, 0) {
+        row
     } else {
         None
     }
     // An early return exits every enclosing borrow and resource scope. Keep the
     // writer's stacks intact for any sibling branch that continues after this edge.
-    exit_scopes(mut w, 0, 0, pending)
+    if shares_releases(w, 0) {
+        record_exit(mut w, 0, 0, left)
+    } else {
+        let pending = if let Some(owned) = left {
+            let output = w.output
+            let result = address_of(mut w, output, owned)
+            staged(mut w, result, left)
+        } else {
+            None
+        }
+        exit_scopes(mut w, 0, 0, pending)
+    }
     let v = if let Some(word) = row_for(ids.tag_words, w.result) {
         let at = w.result_slot
         let addr = place(mut w, 2, at, None, word)?
@@ -1521,6 +1530,358 @@ fn exit_scopes(mut w: Writer, owned_mark: u64, scope_mark: u64, pending: Option[
     }
     w.owned_text = take saved_owned
     w.scopes = take saved_scopes
+}
+
+// Fewer releases than this stay at each exit, where they cost no more than a way to shared ones.
+const SHARED_RELEASES: u64 = 4
+
+// An exit that leaves `values` and `scopes` above its marks. What it releases is written before
+// the terminator of `block` once the body is.
+type Exit {
+    block: u64,
+    values: List[u32],
+    scopes: List[ActiveScope],
+    owned_mark: u64,
+    scope_mark: u64,
+    // The row of a result in the output, which a failed release drops first.
+    pending: Option[u32],
+    output: u32,
+    output_live: bool,
+    erased_drops: u32,
+    // A guard made after this exit says nothing about its values.
+    paths: u32,
+    site: u32,
+}
+
+// The output, an owner and whether its move guard already existed, a scope, or where the exit
+// goes: a block, or NONE for a return.
+type ExitItem: plain = ExitOutput | ExitOwner(u32, bool) | ExitScope(ActiveScope) | ExitEnd(u32)
+
+// What is left to do on the way out: the top item over the state below it. Exits that leave the
+// same owners for the same place share the state, so the exits of a body grow with its owners.
+type ExitState: plain {
+    below: u32,
+    item: ExitItem,
+    uses: u32,
+    target: u32,
+    // The first exit that reached it, and how much of what that exit leaves is still there.
+    exit: u64,
+    values: u64,
+    scopes: u64,
+}
+
+type ExitStates {
+    rows: List[ExitState],
+    index: Map[(u32, u32, u32, u32), u32],
+    todo: List[(u32, List[u32])],
+}
+
+fn shares_releases(w: Writer, owned_mark: u64) -> bool {
+    w.shares_exits
+        && w.call_cleanup == check.NONE
+        && list.is_empty(w.absent)
+        && list.len(w.owned_text) >= owned_mark + SHARED_RELEASES
+}
+
+fn record_exit(mut w: Writer, owned_mark: u64, scope_mark: u64, pending: Option[u32]) {
+    cancel_leaving(mut w, owned_mark)
+    let exit = Exit(
+        block: w.here,
+        values: ir.dup(w.owned_text),
+        scopes: ir.dup(w.scopes),
+        owned_mark: owned_mark,
+        scope_mark: scope_mark,
+        pending: pending,
+        output: w.output,
+        output_live: w.output_live,
+        erased_drops: w.erased_drops,
+        paths: w.paths,
+        site: w.site,
+    )
+    ir.push(mut w.exits, take exit)
+}
+
+// Leave the scopes above the marks. The caller ends this block with a jump or a return, and
+// writes nothing before it that the releases could change.
+fn exit_block(mut w: Writer, owned_mark: u64, scope_mark: u64) {
+    if shares_releases(w, owned_mark) {
+        record_exit(mut w, owned_mark, scope_mark, None)
+    } else {
+        exit_scopes(mut w, owned_mark, scope_mark, None)
+    }
+}
+
+fn exit_state(
+    mut states: ExitStates,
+    below: u32,
+    key: (u32, u32, u32),
+    item: ExitItem,
+    exit: u64,
+    left: (u64, u64),
+) -> u32 {
+    let whole = (below, key.0, key.1, key.2)
+    if let Some(known) = ir.map_get(states.index, whole) {
+        return known
+    }
+    let id: u32 = ir.narrow(list.len(states.rows))
+    ir.push(
+        mut states.rows,
+        ExitState(
+            below: below,
+            item: item,
+            uses: 0,
+            target: check.NONE,
+            exit: exit,
+            values: left.0,
+            scopes: left.1,
+        ),
+    )
+    ir.map_insert(mut states.index, whole, id)
+    if below != check.NONE {
+        states.rows[int.widen(below)].uses += 1
+    }
+    id
+}
+
+// The state of exit `k` with its owners and scopes from `low` up to `high` over `first`.
+fn exit_items(
+    w: Writer,
+    mut states: ExitStates,
+    e: Exit,
+    k: u64,
+    first: u32,
+    low: (u64, u64),
+    high: (u64, u64),
+) -> u32 {
+    let mut state = first
+    let mut scope = low.1
+    for i in low.0 ..= high.0 {
+        while scope < high.1 && (e.scopes[scope].owned_mark <= i || i == high.0) {
+            let s = e.scopes[scope]
+            let kind: u32 = if s.apart {
+                6
+            } else if s.is_step {
+                5
+            } else {
+                4
+            }
+            scope += 1
+            state = exit_state(
+                mut states,
+                state,
+                (kind, s.catch_block, s.region),
+                ExitScope(s),
+                k,
+                (i, scope),
+            )
+        }
+        if i == high.0 {
+            break
+        }
+        let value = e.values[i]
+        let guarded = match row_for(w.move_guards, value) {
+            Some(flag) => flag < e.paths,
+            None => false,
+        }
+        let kind: u32 = if guarded {
+            3
+        } else {
+            2
+        }
+        state = exit_state(
+            mut states,
+            state,
+            (kind, value, 0u32),
+            ExitOwner(value, guarded),
+            k,
+            (i + 1, scope),
+        )
+    }
+    state
+}
+
+// Write the releases of the exits whose blocks have ended without them.
+fn finish_exits(mut w: Writer) {
+    let exits = replace(mut w.exits, ir.empty_list())
+    if list.is_empty(exits) {
+        return
+    }
+    let mut states = ExitStates(rows: ir.empty_list(), index: map.new(), todo: ir.empty_list())
+    let mut entries: List[u32] = ir.empty_list()
+    for k in 0u64 .. list.len(exits) {
+        let e = view exits[k]
+        let live: u32 = if e.output_live {
+            1
+        } else {
+            0
+        }
+        let output = exit_state(
+            mut states,
+            check.NONE,
+            (live, e.output, e.erased_drops),
+            ExitOutput,
+            k,
+            (0, 0),
+        )
+        let marks = (e.owned_mark, e.scope_mark)
+        let around = exit_items(w, mut states, e, k, output, (0, 0), marks)
+        let (target, args) = exit_way(w, e.block)
+        let end = exit_state(
+            mut states,
+            around,
+            (7 + ir.narrow(list.len(args)), target, option.unwrap_or(e.pending, check.NONE)),
+            ExitEnd(target),
+            k,
+            marks,
+        )
+        let all = (list.len(e.values), list.len(e.scopes))
+        let state = exit_items(w, mut states, e, k, end, marks, all)
+        states.rows[int.widen(state)].uses += 1
+        ir.push(mut entries, state)
+    }
+    let owned = replace(mut w.owned_text, ir.empty_list())
+    let scopes = replace(mut w.scopes, ir.empty_list())
+    let output = w.output
+    let output_live = w.output_live
+    let erased_drops = w.erased_drops
+    let site = w.site
+    for k in 0u64 .. list.len(exits) {
+        let e = view exits[k]
+        let (_, take args) = exit_way(w, e.block)
+        w.sealed[e.block] = false
+        w.sealed_count -= 1
+        w.here = e.block
+        w.terminated = false
+        w.site = e.site
+        let state = entries[k]
+        if exit_shared(states, state) {
+            exit_jump(mut w, mut states, state, take args)
+        } else {
+            write_exit(mut w, mut states, e, state, take args)
+        }
+    }
+    while let Some((state, take args)) = ir.pop(mut states.todo) {
+        let row = states.rows[int.widen(state)]
+        start_with(mut w, row.target, ir.dup(args))
+        write_exit(mut w, mut states, exits[row.exit], state, take args)
+    }
+    w.owned_text = take owned
+    w.scopes = take scopes
+    w.output = output
+    w.output_live = output_live
+    w.erased_drops = erased_drops
+    w.site = site
+}
+
+// Where the block of an exit goes, NONE for a return, and with which values.
+fn exit_way(w: Writer, block: u64) -> (u32, List[u32]) {
+    if let source.closed_ops.Jump(edge) = w.blocks[block].term {
+        return (edge.target, ir.dup(edge.args))
+    }
+    if let source.closed_ops.Return(values) = w.blocks[block].term {
+        return (check.NONE, ir.dup(values))
+    }
+    core.fail("an exit ends in neither a jump nor a return")
+}
+
+// Where an exit goes is one instruction, so only releases are shared.
+fn exit_shared(states: ExitStates, state: u32) -> bool {
+    let row = states.rows[int.widen(state)]
+    if let ExitEnd(_) = row.item {
+        return false
+    }
+    row.uses > 1
+}
+
+fn exit_jump(mut w: Writer, mut states: ExitStates, state: u32, take args: List[u32]) {
+    let at: u64 = int.widen(state)
+    let mut target = states.rows[at].target
+    if target == check.NONE {
+        target = block(mut w)
+        states.rows[at].target = target
+        let mut params: List[u32] = ir.empty_list()
+        for v in args {
+            let held = ir.dup(w.values[int.widen(v)])
+            ir.push(mut params, add_value(mut w, held))
+        }
+        ir.push(mut states.todo, (state, take params))
+    }
+    jump_with(mut w, target, take args)
+}
+
+// Write `first`, which `e` reaches, and what lies below it, up to a state that another exit also
+// reaches.
+fn write_exit(mut w: Writer, mut states: ExitStates, e: Exit, first: u32, take args: List[u32]) {
+    let top = states.rows[int.widen(first)]
+    w.owned_text = ir.dup(e.values)
+    ir.truncate(mut w.owned_text, top.values)
+    w.scopes = ir.dup(e.scopes)
+    ir.truncate(mut w.scopes, top.scopes)
+    w.output = e.output
+    w.output_live = e.output_live
+    w.erased_drops = e.erased_drops
+    w.site = e.site
+    let mut pending: Option[u32] = None
+    let mut state = first
+    loop {
+        let row = states.rows[int.widen(state)]
+        match row.item {
+            ExitOutput => return,
+            ExitEnd(target) => {
+                if target == check.NONE {
+                    emit_term(mut w, source.closed_ops.Return(take args))
+                } else {
+                    jump_with(mut w, target, take args)
+                }
+                return
+            },
+            ExitOwner(value, _) => {
+                let _ = ir.pop(mut w.owned_text)
+                pending = release_leaving_owner(mut w, e, value, pending)
+            },
+            ExitScope(scope) => {
+                let _ = ir.pop(mut w.scopes)
+                if scope.is_step {
+                    emit_step_leave(mut w)
+                } else {
+                    leave_scope(mut w, scope)
+                }
+            },
+        }
+        state = row.below
+        if exit_shared(states, state) {
+            exit_jump(mut w, mut states, state, take args)
+            return
+        }
+    }
+}
+
+// Release `value`, and give the owner of the pending result once a release that can fail needs it.
+fn release_leaving_owner(mut w: Writer, e: Exit, value: u32, pending: Option[u32]) -> Option[u32] {
+    let row = owned_row(w, value)
+    if !drop_unwinds(w, row) {
+        drop_to(mut w, value, check.NONE, e.paths, false)
+        return pending
+    }
+    let held = if let Some(result) = e.pending && pending == None {
+        let output = address_of(mut w, e.output, result)
+        staged(mut w, output, Some(result))
+    } else {
+        pending
+    }
+    if let Some(result) = held {
+        ir.push(mut w.owned_text, result)
+    }
+    let before = list.len(w.unwinds)
+    let target = cleanup_target(mut w)
+    if list.len(w.unwinds) != before {
+        w.unwinds[before].paths = e.paths
+    }
+    if held != None {
+        let _ = ir.pop(mut w.owned_text)
+    }
+    drop_to(mut w, value, target, e.paths, false)
+    held
 }
 
 // A literal or interpolation lent to a call owns its string until the

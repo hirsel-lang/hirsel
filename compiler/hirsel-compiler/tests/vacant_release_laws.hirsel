@@ -1463,3 +1463,282 @@ fn dead_source_clone_audit_regressions() {
         graph.print(w_lr1),
     )
 }
+
+// A step of a generated body. A number names a step, the local it binds and the value it makes.
+type ErStep: plain =
+    ErTry(u64)
+    | ErGone(u64)
+    | ErSome(u64)
+    | ErName(u64, u64)
+    | ErReturn(u64)
+    | ErGive(u64, u64)
+    | ErLoop(u64)
+
+const ER_DECLS: String =
+    #|resource type Own { out: Stdout, tag: String, id: u64, bad: u64 } drop(n) { let _ = stdout.write(n.out, n.tag)
+    #|    let _ = 1u64 / (n.id ^ n.bad) }
+    #|fn own(out: Stdout, id: u64, bad: u64) -> Own {
+    #|    match Own(out: out, tag: "-\(id);", id: id, bad: bad) { Ok(n) => n, Error(_) => core.fail("own") }
+    #|}
+    #|fn may(out: Stdout, id: u64, at: u64, bad: u64) -> Result[Own, String] {
+    #|    if at == id { Error("\(id)") } else { Ok(own(out, id, bad)) }
+    #|}
+    #|fn gone(take _x: Own) {}
+    #|resource type Said { out: Stdout, text: String } drop(s) { let _ = stdout.write(s.out, s.text) }
+    #|fn say(out: Stdout, text: String) { match Said(out: out, text: clone(text)) { Ok(_s) => {}, Error(_) => core.fail("say") } }
+    #|
+
+// `owners` fallible calls that each give an owner, among steps that move, return or loop.
+fn er_steps(mut d: VlDraw, owners: u64) -> List[ErStep] {
+    let mut steps: List[ErStep] = []
+    let mut whole: List[u64] = []
+    let mut id = 1u64
+    let mut made = 0u64
+    while made < owners {
+        let kind = vl_draw(mut d, 12)
+        if kind > 5 || list.len(whole) < 3 {
+            list.push(mut steps, ErTry(id))
+            list.push(mut whole, id)
+            made += 1
+            id += 1
+            continue
+        }
+        let j = vl_draw(mut d, list.len(whole))
+        let v = whole[j]
+        if kind < 3 {
+            let _ = list.remove(mut whole, j)
+        }
+        match kind {
+            0 => list.push(mut steps, ErGone(v)),
+            1 => list.push(mut steps, ErSome(v)),
+            2 => {
+                list.push(mut steps, ErName(v, id))
+                list.push(mut whole, id)
+            },
+            3 => list.push(mut steps, ErReturn(id)),
+            4 => list.push(mut steps, ErGive(v, id)),
+            _ => {
+                list.push(mut steps, ErLoop(id))
+                id += 7
+            },
+        }
+        id += 1
+    }
+    steps
+}
+
+fn er_source(steps: List[ErStep]) -> String {
+    let mut out = "fn f(out: Stdout, at: u64, bad: u64) -> Result[Own, String] {\n"
+    for step in steps {
+        let line = match step {
+            ErTry(i) => "let v\(i) = may(out, \(i), at, bad)?",
+            ErGone(v) => "gone(take v\(v))",
+            ErSome(v) => "if at % 2 == 0 { gone(take v\(v)) }",
+            ErName(v, i) => "let v\(i) = take v\(v)",
+            ErReturn(i) => "if at == \(i) { return Ok(own(out, \(i), bad)) }",
+            ErGive(v, i) => "if at == \(i) { return Ok(take v\(v)) }",
+            ErLoop(i) => {
+                let mut held = ""
+                for k in i .. i + 5 {
+                    string.push(mut held, "let v\(k) = own(out, \(k), bad)\n")
+                }
+                "for r in 0u64 .. 3 {\n\(held)if at == \(i) && r == 0 { continue }\nlet v\(i + 5) = own(out, \(i + 5), bad)\nif at == \(i + 1) && r == 1 { break }\nlet v\(i + 6) = may(out, \(i + 6), at, bad)?\n}"
+            },
+        }
+        string.push(mut out, "\(line)\n")
+    }
+    string.push(mut out, "Ok(own(out, 9999, bad))\n}\n")
+    out
+}
+
+// What the body has done: the owners it holds, in declaration order, by local and value.
+type ErRun {
+    out: String,
+    held: List[(u64, u64)],
+    bad: u64,
+    failed: bool,
+}
+
+fn er_drop(mut r: ErRun, id: u64) {
+    string.push(mut r.out, "-\(id);")
+    r.failed = r.failed || id == r.bad
+}
+
+// Leave with the owners above `mark`: last declared first (FAIL-8). The first to fail is followed
+// by the pending result, then by what is left of every scope (FAIL-9).
+fn er_leave(mut r: ErRun, mark: u64, pending: Option[u64]) {
+    while list.len(r.held) > mark || r.failed && !list.is_empty(r.held) {
+        let failed = r.failed
+        let Some((_, id)) = list.pop(mut r.held) else {
+            return
+        }
+        er_drop(mut r, id)
+        if let Some(result) = pending && r.failed && !failed {
+            er_drop(mut r, result)
+        }
+    }
+}
+
+fn er_take(mut r: ErRun, v: u64) -> Option[u64] {
+    for k in 0u64 .. list.len(r.held) {
+        if r.held[k].0 == v {
+            return Some(list.remove(mut r.held, k).1)
+        }
+    }
+    None
+}
+
+// The value the body returns, or None for an error or a failure.
+fn er_body(mut r: ErRun, steps: List[ErStep], at: u64) -> Option[u64] {
+    for step in steps {
+        match step {
+            ErTry(i) => {
+                if at == i {
+                    er_leave(mut r, 0, None)
+                    return None
+                }
+                list.push(mut r.held, (i, i))
+            },
+            ErGone(v) | ErSome(v) => {
+                if let ErSome(_) = step && at % 2 != 0 {
+                    continue
+                }
+                if let Some(id) = er_take(mut r, v) {
+                    er_drop(mut r, id)
+                }
+            },
+            ErName(v, i) => {
+                if let Some(id) = er_take(mut r, v) {
+                    list.push(mut r.held, (i, id))
+                }
+            },
+            ErReturn(i) => {
+                if at == i {
+                    er_leave(mut r, 0, Some(i))
+                    return Some(i)
+                }
+            },
+            ErGive(v, i) => {
+                if at == i {
+                    let given = er_take(mut r, v)
+                    er_leave(mut r, 0, given)
+                    return given
+                }
+            },
+            ErLoop(i) => {
+                let mark = list.len(r.held)
+                for round in 0u64 .. 3 {
+                    for k in i .. i + 5 {
+                        list.push(mut r.held, (k, k))
+                    }
+                    let again = at == i && round == 0
+                    if !again {
+                        list.push(mut r.held, (i + 5, i + 5))
+                    }
+                    let ends = at == i + 1 && round == 1
+                    if at == i + 6 {
+                        er_leave(mut r, 0, None)
+                        return None
+                    }
+                    if !again && !ends {
+                        list.push(mut r.held, (i + 6, i + 6))
+                    }
+                    er_leave(mut r, mark, None)
+                    if r.failed || ends {
+                        break
+                    }
+                }
+            },
+        }
+        if r.failed {
+            er_leave(mut r, 0, None)
+            return None
+        }
+    }
+    er_leave(mut r, 0, Some(9999))
+    Some(9999)
+}
+
+fn er_expected(steps: List[ErStep], at: u64, bad: u64) -> String {
+    let mut r = ErRun(out: "", held: [], bad: bad, failed: false)
+    let given = er_body(mut r, steps, at)
+    if !r.failed {
+        if let Some(id) = given {
+            string.push(mut r.out, ":\(id);")
+            er_drop(mut r, id)
+        } else {
+            string.push(mut r.out, "!\(at);")
+        }
+    }
+    if r.failed {
+        string.push(mut r.out, "x")
+    }
+    clone(r.out)
+}
+
+// Every way out of a body releases what the body still holds there, once and in the order of the
+// spec, whether a call, a return, a loop or a finalizer ends it. The ways out have those releases
+// in common, so twice the body is about twice the code.
+@test
+fn every_way_out_releases_what_is_held_in_order_and_shares_it_with_the_others() {
+    for seed in 1u64 .. 13 {
+        let mut d = VlDraw(state: seed, steps: 0, names: 0)
+        let steps = er_steps(mut d, 4 + seed * 2)
+        let mut last = 0u64
+        for step in steps {
+            last = match step {
+                ErTry(i) | ErName(_, i) | ErReturn(i) | ErGive(_, i) => i,
+                ErLoop(i) => i + 7,
+                ErGone(_) | ErSome(_) => last,
+            }
+        }
+        let run =
+            #|fn run(out: Stdout, at: u64, bad: u64) -> u64 {
+            #|    match f(out, at, bad) {
+            #|        Ok(x) => say(out, ":\(x.id);"),
+            #|        Error(e) => say(out, "!\(e);"),
+            #|    }
+            #|    1
+            #|}
+            #|fn main(out: Stdout) -> u64 waits {
+            #|    for at in 0u64 .. LAST { for bad in [0u64, 1 + at * 5 % LAST, 1 + at * 11 % LAST] {
+            #|        match isolate(fn() -> u64 { run(out, at, bad) }) {
+            #|            Ok(Ok(_)) => {},
+            #|            Ok(Error(_)) | Error(_) => { let _ = stdout.write(out, "x") },
+            #|        }
+            #|        let _ = stdout.write(out, "\n")
+            #|    } }
+            #|    7
+            #|}
+            #|
+        let text = "\(er_source(steps))\(ER_DECLS)\(vl_put(run, "LAST", "\(last + 2)"))"
+        let mut vm = rn_vm()
+        vm.fuel = 100 * RN_FUEL
+        let ran = rn_run_in(text, take vm)
+        if ran.result != Some([7u64]) || ran.leaked != 0 {
+            fail("left \(ran.leaked) blocks: \(ran.label)\n\(text)")
+        }
+        let mut from = 0u64
+        for at in 0u64 .. last + 2 {
+            for bad in [0u64, 1 + at * 5 % (last + 2), 1 + at * 11 % (last + 2)] {
+                let Some((line, next)) = string.next_split(ran.out, from, "\n") else {
+                    fail("no run of \(at)")
+                }
+                from = next
+                let want = er_expected(steps, at, bad)
+                if line != want {
+                    fail("at \(at), bad \(bad): \(line), not \(want)\n\(text)")
+                }
+            }
+        }
+    }
+    let mut sizes: List[u64] = []
+    for owners in [100u64, 200u64] {
+        let mut d = VlDraw(state: 1, steps: 0, names: 0)
+        let steps = er_steps(mut d, owners)
+        let main =
+            "fn main(out: Stdout) -> u64 { match f(out, 0, 0) { Ok(_) => 1, Error(_) => 2 } }\n"
+        list.push(mut sizes, list.len(compiled_code("\(er_source(steps))\(ER_DECLS)\(main)")))
+    }
+    assert(sizes[1] * 2 < sizes[0] * 5, "\(sizes[0]) and \(sizes[1]) bytes")
+}
