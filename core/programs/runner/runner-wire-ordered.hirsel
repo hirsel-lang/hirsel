@@ -212,9 +212,9 @@ fn wire_end_argument_core(
             if let Some(mut wire) = work.state.retained.ordered {
                 queue_port_register_unverified(mut wire.port, handle, credit.epoch, id, identity)?
                 let position = if identity.local {
-                    Unnumbered(clone(identity.owner), identity.position)
+                    StagedUnnumbered(box.new((clone(identity.owner), identity.position)))
                 } else {
-                    QueueStatus(clone(identity.owner), identity.position)
+                    StagedQueueStatus(box.new((clone(identity.owner), identity.position)))
                 }
                 deque.push_back(
                     mut wire.staged,
@@ -975,21 +975,21 @@ fn ordered_wire_reply(wire: WireOrdered, row: QueueStaged) -> Result[QueueReply,
         },
     }
     let result: QueueResult = match view row.position {
-        AlreadySettled(_, _, c) => Settled(c),
-        InvalidQueueSend => return Error(1011u16),
-        runner.Numbered(..)
-            | runner.CrossNumbered(..)
-            | runner.Unnumbered(..)
-            | runner.CrossUnnumbered(..)
-            | runner.QueueStatus(..) => {
+        StagedAlreadySettled(entry) => Settled(entry.2),
+        StagedInvalidQueueSend => return Error(1011u16),
+        runner.StagedNumbered(..)
+            | runner.StagedCrossNumbered(..)
+            | runner.StagedUnnumbered(..)
+            | runner.StagedCrossUnnumbered(..)
+            | runner.StagedQueueStatus(..) => {
             let codec: std.codec.Codec[Outcome] = std.codec.of()
             let answer = std.codec.decode(codec, queue_payload_slice(row.payload)) ?=> |_| 1011u16
-            match row.position {
-                Numbered(_) | CrossNumbered(..) => Decided(take answer),
-                Unnumbered(_, _) | CrossUnnumbered(_) => OnceDecided(take answer),
-                runner.QueueStatus(..)
-                    | runner.AlreadySettled(..)
-                    | runner.InvalidQueueSend => RetryNumbered(take answer),
+            match view row.position {
+                StagedNumbered(_) | StagedCrossNumbered(..) => Decided(take answer),
+                StagedUnnumbered(_) | StagedCrossUnnumbered(_) => OnceDecided(take answer),
+                runner.StagedQueueStatus(..)
+                    | runner.StagedAlreadySettled(..)
+                    | runner.StagedInvalidQueueSend => RetryNumbered(take answer),
             }
         },
     }
@@ -998,7 +998,7 @@ fn ordered_wire_reply(wire: WireOrdered, row: QueueStaged) -> Result[QueueReply,
 
 fn ordered_value_bytes(row: QueueStaged) -> u64 noalloc {
     QUEUE_REPLY_HEADER_BYTES
-        + if let AlreadySettled(..) = row.position {
+        + if let StagedAlreadySettled(..) = view row.position {
             bytes[u64]
         } else {
             queue_payload_len(row.payload)
@@ -1009,14 +1009,14 @@ fn check_ordered_value(port: QueueSendPort, row: QueueStaged) -> Result[(), u16]
     if option.is_none(row.cross) && !queue_port_contains(port, row.credit.sequence) {
         return Error(1011u16)
     }
-    match row.position {
-        AlreadySettled(..) => return Ok(()),
-        InvalidQueueSend => return Error(1011u16),
-        runner.Numbered(..)
-            | runner.CrossNumbered(..)
-            | runner.Unnumbered(..)
-            | runner.CrossUnnumbered(..)
-            | runner.QueueStatus(..) => (),
+    match view row.position {
+        StagedAlreadySettled(..) => return Ok(()),
+        StagedInvalidQueueSend => return Error(1011u16),
+        runner.StagedNumbered(..)
+            | runner.StagedCrossNumbered(..)
+            | runner.StagedUnnumbered(..)
+            | runner.StagedCrossUnnumbered(..)
+            | runner.StagedQueueStatus(..) => (),
     }
     // Returned is tag zero followed by one byte string. Check its exact
     // boundary without allocating a second copy of the stored result.
@@ -1229,17 +1229,32 @@ fn wire_ready_batch(
     maximum: u64,
     one_version: bool,
 ) -> Result[Option[Frame], u16] {
-    let count = ordered_row_count(wire.staged, maximum, one_version)
-    let mut positions: Inline[u64, CREDIT_RETURN_BATCH] = [0u64; 64]
+    let limit = order.min(deque.len(wire.staged), CREDIT_RETURN_BATCH)
+    // Reserve CALL_CREDIT_BYTES so multi-reply Batches keep room to piggyback pending Credit.
+    let mut room = int.saturating_sub(maximum, BATCH_HEADER_BYTES + CALL_CREDIT_BYTES)
+    let mut first_version = 0u64
+    let mut count = 0u64
     let mut version = last
     let mut size = 0u64
+    let mut ascending = true
+    let mut prev_pos = 0u64
     {
         let CrossOrdered(_) = view wire.transport else {
             return Error(1011u16)
         }
         let mut live: Option[(u64, u64)] = None
-        for i in 0u64 .. count {
+        for i in 0u64 .. limit {
             let row = option.unwrap(deque.get(wire.staged, i))
+            if i == 0u64 {
+                first_version = row.version
+            } else if one_version && first_version != row.version {
+                break
+            }
+            let row_size = ordered_value_bytes(row)
+            if row_size > room && i != 0u64 {
+                break
+            }
+            room = int.saturating_sub(room, row_size)
             let Some(meta) = row.cross else {
                 return Ok(None)
             }
@@ -1247,24 +1262,37 @@ fn wire_ready_batch(
                 return Ok(None)
             }
             check_ordered_value(wire.port, row)?
-            positions[i] = meta.position
+            if i != 0u64 && meta.position < prev_pos {
+                ascending = false
+            }
+            prev_pos = meta.position
             version = order.max(version, row.version)
-            size += ordered_value_bytes(row)
+            size += row_size
+            count = i + 1u64
         }
     }
-    let frame = ordered_batch(version, list.new())
-    if wire_output_size(frame) + size > maximum {
+    if BATCH_HEADER_BYTES + size > maximum {
         return Error(1009u16)
     }
-    list.reserve(mut wire.writing, count)
+    if count > list.capacity(wire.writing) {
+        list.reserve(mut wire.writing, count)
+    }
     for _ in 0u64 .. count {
         list.push(mut wire.writing, QueueValue(option.unwrap(deque.pop_front(mut wire.staged))))
     }
-    if count > 1u64 {
+    if !ascending && count > 1u64 {
+        let mut positions: Inline[u64, CREDIT_RETURN_BATCH] = [0u64; 64]
+        for i in 0u64 .. count {
+            if let QueueValue(row) = view wire.writing[i] {
+                if let Some(meta) = row.cross {
+                    positions[i] = meta.position
+                }
+            }
+        }
         order_rows(mut wire.writing, positions)
     }
     wire.splice_bytes = size
-    Ok(Some(take frame))
+    Ok(Some(ordered_batch(version, list.new())))
 }
 
 // Runs on every poll, ahead of the write gates, so a head part frees as soon as its answer arrives.
@@ -1315,7 +1343,7 @@ fn take_queue_answer(take answer: QueueAnswer) -> (QueueStaged, Option[CreditPar
     let payload = result.unwrap(channel.try_receive(body))
     (
         QueueStaged(
-            position: take position,
+            position: staged_position(take position),
             version,
             payload: OwnedPayload(take payload),
             credit: take credit,
@@ -1537,23 +1565,23 @@ fn wire_cross_queue_reply_into(
                 returned.request = prof.word(arrival_id)
             }
         }
-        let qpos: QueueOutputPosition = match pos {
-            CrossPosNumbered => CrossNumbered(queue_id, position),
-            CrossPosUnnumbered(_) => CrossUnnumbered(position),
-            CrossPosInvalid => InvalidQueueSend,
+        let qpos: StagedPosition = match pos {
+            CrossPosNumbered => StagedCrossNumbered(queue_id, position),
+            CrossPosUnnumbered(_) => StagedCrossUnnumbered(position),
+            CrossPosInvalid => StagedInvalidQueueSend,
             runner.CrossPosStatus | runner.CrossPosSettled(..) => {
                 let other = pos;
                 match map.get(queue_handles, handle) {
                     Some(qh) => match other {
-                        CrossPosStatus => QueueStatus(clone(qh.owner), position),
+                        CrossPosStatus => StagedQueueStatus(box.new((clone(qh.owner), position))),
                         CrossPosSettled(
                             cursor,
-                        ) => AlreadySettled(clone(qh.owner), position, cursor),
+                        ) => StagedAlreadySettled(box.new((clone(qh.owner), position, cursor))),
                         runner.CrossPosNumbered
                             | runner.CrossPosUnnumbered(..)
-                            | runner.CrossPosInvalid => InvalidQueueSend,
+                            | runner.CrossPosInvalid => StagedInvalidQueueSend,
                     },
-                    None => InvalidQueueSend,
+                    None => StagedInvalidQueueSend,
                 }
             },
         }
@@ -1737,7 +1765,7 @@ fn ordered_write_valid(retained: WireRetainedProgress, wm: ReleaseWatermark) -> 
                 || !cached_cross_live {
                 return false
             }
-            if let CrossNumbered(q, p) = view row.position {
+            if let StagedCrossNumbered(q, p) = view row.position {
                 if q != meta.queue_id || meta.position != p {
                     return false
                 }
@@ -1892,12 +1920,13 @@ fn wire_ordered_handoff_core(
                     return Error(1013u16)
                 }
                 let (kind, pos) = match view row.position {
-                    CrossNumbered(_, p) => (CROSS_QPOS_NUMBERED, p),
-                    Numbered(_) => (CROSS_QPOS_NUMBERED, 0u64),
-                    Unnumbered(_, p) | CrossUnnumbered(p) => (CROSS_QPOS_UNNUMBERED, p),
-                    QueueStatus(_, p) => (CROSS_QPOS_STATUS, p),
-                    AlreadySettled(_, p, _) => (CROSS_QPOS_SETTLED, p),
-                    InvalidQueueSend => (CROSS_QPOS_INVALID, 0u64),
+                    StagedCrossNumbered(_, p) => (CROSS_QPOS_NUMBERED, p),
+                    StagedNumbered(_) => (CROSS_QPOS_NUMBERED, 0u64),
+                    StagedUnnumbered(entry) => (CROSS_QPOS_UNNUMBERED, entry.1),
+                    StagedCrossUnnumbered(p) => (CROSS_QPOS_UNNUMBERED, p),
+                    StagedQueueStatus(entry) => (CROSS_QPOS_STATUS, entry.1),
+                    StagedAlreadySettled(entry) => (CROSS_QPOS_SETTLED, entry.1),
+                    StagedInvalidQueueSend => (CROSS_QPOS_INVALID, 0u64),
                 }
                 list.push(
                     mut items,
