@@ -666,6 +666,7 @@
 
 # rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
+# zero=2 clears it if bits 32 and up of the caller's alignment at [rsp + 16] ask for that.
 .macro allocate charge, denied, caller=0, zero=1, grow=0, resolved=0
     .if !\resolved
     load_state rdi, rax
@@ -705,7 +706,28 @@
     debug_take r9
 .endif
 .Lreused\@:
-    .if \zero
+    .if \zero == 2
+    cmp qword ptr [rsp + 16], 0x7fffffff
+    jbe .Lcommit\@
+    # Such a block is large, where clearing upwards is faster. The first 64 bytes may overlap
+    # the whole steps of 64 that end with the payload.
+    pxor xmm0, xmm0
+    movups [rax + 16], xmm0
+    movups [rax + 32], xmm0
+    movups [rax + 48], xmm0
+    movups [rax + 64], xmm0
+    lea rdx, [rax + rsi + 16]
+    mov rcx, rsi
+    and rcx, -64
+    neg rcx
+.Lclear_up\@:
+    movups [rdx + rcx], xmm0
+    movups [rdx + rcx + 16], xmm0
+    movups [rdx + rcx + 32], xmm0
+    movups [rdx + rcx + 48], xmm0
+    add rcx, 64
+    jne .Lclear_up\@
+    .elseif \zero
     # Payloads are whole multiples of 16 bytes. Clear from the end down.
     mov rcx, rsi
     pxor xmm0, xmm0
@@ -2056,15 +2078,23 @@
     mov [rsp + 8], rsi
     mov [rsp + 16], rcx
     mov rsi, r9
+    cmp qword ptr [rsp + 16], 0x7fffffff
+    ja .Lsized
     add rsi, rcx
     jc .Laligned_ovf
     add rsi, 16
     jc .Laligned_ovf
+.Lsized:
     storage_site r10, 40
     mov [rsp], r10
     load_state rdi, rax
-    allocate r15, .Lone_denied, 0, zero=0, resolved=1
-    # The items follow a header of their own, which leads a release to the block.
+    allocate r15, .Lone_denied, 0, zero=2, resolved=1
+    xor r15d, r15d
+    # Cleared items fill a block of their own, as list_reserve leaves them.
+    mov r13, rax
+    cmp qword ptr [rsp + 16], 0x7fffffff
+    ja .Lplaced
+    # Aligned items follow a header of their own, which leads a release to the block.
     mov rcx, [rsp + 16]
     lea r13, [rax + rcx + 31]
     neg rcx
@@ -2074,8 +2104,8 @@
     mov r9d, ALIGNED_CLASS
     or r9, [rdi + EPOCH - STATE]
     mov [r13 - 16], r9
-    xor r15d, r15d
     mov [r13 - 8], r15
+.Lplaced:
     mov esi, LIST_STORAGE
     allocate r15, .Lone_denied, 40, zero=0, resolved=1
     mov rsi, [rsp + 8]

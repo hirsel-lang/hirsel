@@ -1050,7 +1050,11 @@
     mov rcx, r10
     mov r8, [rsp+80]
     mov r9, rax
+    # Bits 32 and up of the alignment ask for storage that reads as zero.
+    cmp QWORD PTR [rsp+80], 0x7fffffff
+    ja .Ltlr_cleared
     IMPORT
+.Ltlr_made:
     mov rdi, [rsp+16]
     test rdi, rdi
     je .Ltlr_oom
@@ -1120,6 +1124,10 @@
     add rsp, 120
     mov edx, 255
     ret
+.Ltlr_cleared:
+    mov r8d, r8d
+    IMPORT
+    jmp .Ltlr_made
 
 .section .text.task_list_one_block
     # Native (stride=rdi, count=rsi, logical=rdx, alignment=rcx) -> a list of count items as

@@ -1890,12 +1890,12 @@ static void link_list_routines(void) {
         (void *)list_alloc_small, (void *)hirsel_core_alloc, (void *)list_alloc_dirty,
         (void *)hirsel_core_free_small, (void *)hirsel_core_free_miss,
         (void *)hirsel_core_free_value, (void *)hirsel_core_refund, (void *)list_raise};
-    const struct { unsigned char *at, *end; int count, rows[6]; } routines[] = {
+    const struct { unsigned char *at, *end; int count, rows[7]; } routines[] = {
         {task_list_new, task_list_new_end, 3, {SMALL, ALLOC, RAISE}},
         {task_list_one_block, task_list_one_block_end, 4, {SMALL, DIRTY, FREE_VALUE, RAISE}},
         {task_list_detach, task_list_detach_end, 3, {SMALL, DIRTY, RAISE}},
-        {task_list_reserve, task_list_reserve_end, 6,
-         {SMALL, DIRTY, FREE_SMALL, FREE_MISS, REFUND, RAISE}},
+        {task_list_reserve, task_list_reserve_end, 7,
+         {SMALL, DIRTY, FREE_SMALL, FREE_MISS, REFUND, RAISE, ALLOC}},
         {task_list_try_reserve, task_list_try_reserve_end, 3, {DIRTY, FREE_VALUE, REFUND}},
         {task_free_list, task_free_list_end, 6,
          {FREE_SMALL, FREE_SMALL, FREE_MISS, FREE_MISS, FREE_SMALL, FREE_MISS}}};
@@ -2137,6 +2137,23 @@ static void verify_one_block_lists(void) {
     assert(got[-3] == want[-3] && got[-2] == want[-2] && got[-1] == want[-1] && got[-1]);
     free_list(ctx, plain);
     free_list(ctx, moved);
+
+    // Bit 32 beside the alignment asks for items that read as zero, whatever the block held before.
+    for (uint64_t size = 262144; size <= 786432; size += 262144) {
+        uint64_t *old = full_list(ctx, 1, size, 1);
+        free_list(ctx, old);
+        Answer made = CALL(ctx, task_list_one_block, 1, size, 1, (1UL << 32) + 8);
+        uint64_t *clear = (uint64_t *)made.value;
+        assert(!made.status && !one_block(clear));
+        assert(clear[1] == size && clear[2] == size && clear[3] == size);
+        for (uint64_t i = 0; i < size; ++i) assert(!((unsigned char *)clear[0])[i]);
+        assert_room(ctx, ROOT - size);
+        free_list(ctx, clear);
+        assert_room(ctx, ROOT);
+    }
+    raised.count = 0;
+    assert(CALL(ctx, task_list_one_block, 1, ROOT + 8, 1, (1UL << 32) + 8).status == 255);
+    assert(raised.count == 1 && raised.requested == ROOT + 8 && raised.available == ROOT);
 
     uint64_t *empty = full_list(ctx, 8, 4, 8);
     empty[1] = 0;

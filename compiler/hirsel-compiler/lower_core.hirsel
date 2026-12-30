@@ -977,6 +977,9 @@ fn reserve_fill(
     ptr: ir.ValueId,
     layout: ListLayout,
     count: ir.ValueId,
+    x: List[ir.ValueId],
+    work: Option[FillWork],
+    exit: u32,
 ) -> (ir.ValueId, ir.ValueId) {
     let slow = block(mut l, 0)
     // The x86 heap validates the header's owner during parallel dispatch, even with room.
@@ -1003,11 +1006,76 @@ fn reserve_fill(
     let first = element_address(mut l, ptr, len, layout.stride)
     jump2(mut l, ready, ptr, first)
     l.cur = Some(slow)
+    fill_cleared(mut l, home, ptr, layout, count, x, work, exit)
     let (own, moved) = grow_list(mut l, home, ptr, layout, count)
     jump2(mut l, ready, own, moved)
     l.cur = Some(ready)
     let out = params_of(l, ready)
     (out[0], out[1])
+}
+
+// A large fill of a list that has never grown with an element of zero bytes: take storage that
+// reads as zero, write none of it and go to `exit`. Every other fill goes on in the current block.
+// An element that repeats the seed `x` is zero bytes when the seed is.
+fn fill_cleared(
+    mut l: Lower,
+    home: Option[TypedPlace],
+    ptr: ir.ValueId,
+    layout: ListLayout,
+    count: ir.ValueId,
+    x: List[ir.ValueId],
+    work: Option[FillWork],
+    exit: u32,
+) {
+    let Some(p) = home else {
+        return
+    }
+    if !one_block_lists(l) || layout.stride == 0 || list.is_empty(x) {
+        return
+    }
+    let least = order.max(LIST_MIN, native.CLEARED_ABOVE / layout.stride + 1)
+    // Sizes no machine has are left to the refusal of the ordinary growth.
+    let most = (1 << 40) / layout.stride
+    if most <= least {
+        return
+    }
+    let known = const_value(l, count)
+    if let Some(n) = known && (n < least || n >= most) {
+        return
+    }
+    let Some(bits) = set_bits(mut l, x) else {
+        return
+    }
+    let other = block(mut l, 0)
+    if known == None {
+        let low = constant(mut l, least)
+        let over = wrap(mut l, ir.Sub, count, low)
+        let span = constant(mut l, most - least)
+        let large = compare(mut l, ir.Lt, types.U64, over, span)
+        let next = block(mut l, 0)
+        branch(mut l, large, next, other)
+        l.cur = Some(next)
+    }
+    if const_value(l, bits) != Some(0) {
+        let next = block(mut l, 0)
+        branch(mut l, bits, other, next)
+        l.cur = Some(next)
+    }
+    let shared = has_empty_header(mut l, ptr)
+    let first = block(mut l, 0)
+    branch(mut l, shared, first, other)
+    l.cur = Some(first)
+    let stride = constant(mut l, layout.stride)
+    let logical = constant(mut l, layout.logical)
+    let align = constant(mut l, native.CLEARED + 8)
+    let own = one(runtime(mut l, "list_one_block", [stride, count, logical, align], 1, true))
+    store_word(mut l, own, 1, count)
+    rehome(mut l, p, own)
+    if let Some(w) = work {
+        charge_fill(mut l, own, count, w)
+    }
+    jump0(mut l, exit)
+    l.cur = Some(other)
 }
 
 // Append `count` copies of the element `x` to the list at `ptr`. `x` is the seed of `repeat`
@@ -1045,7 +1113,7 @@ fn fill(
     }
     l.cur = Some(nonempty)
     // Admit the whole append once. The reserved range fits and plain stores cannot fail.
-    let (own, first) = reserve_fill(mut l, home, ptr, layout, count)
+    let (own, first) = reserve_fill(mut l, home, ptr, layout, count, x, work, exit)
     if let Some(w) = work {
         charge_fill(mut l, own, count, w)
     }
