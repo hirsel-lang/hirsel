@@ -269,7 +269,7 @@ fn front_row_emit(
     mut row: Box[FrontRow],
     kind: u8,
     take payload: Bytes,
-    scanned: Option[StartSpan],
+    fused_credit: Option[CreditAmount],
 ) -> Option[bool] {
     row.credit -= 1u64
     if kind > 2u8 {
@@ -282,9 +282,7 @@ fn front_row_emit(
     if tag == 12u32 {
         row.hashes.next_send = list.word_le(payload, 28u64)
     }
-    if prof.enabled() && kind == 1u8 {
-        front_admit_calls(row.profile_queues, session, row.hashes.next_send, payload)
-    }
+    let first_seq = row.hashes.next_send
     let mut stamp: Option[store.RequestDigest] = None
     let mut extra = 0u64
     if kind == 1u8 || tag == 24u32 {
@@ -292,12 +290,23 @@ fn front_row_emit(
             AwaitSlots => Error(1008u16),
             ForwardOnly => Ok(None),
             BoundSlots(_) => if kind == 1u8 {
-                let count: u32 = list.word_le(payload, 4u64)
-                if count > row.calls_max || int.widen(count) > int.U64_MAX - row.hashes.next_send {
-                    Error(1008u16)
+                if list.len(payload) < CALL_FRAME_HEADER_BYTES {
+                    Error(1007u16)
                 } else {
-                    extra = digest_trailer_bytes(int.widen(count))
-                    Ok(None)
+                    let count: u32 = list.word_le(payload, 4u64)
+                    let calls: u64 = int.widen(count)
+                    let credit_bad = match fused_credit {
+                        Some(rem) => count == 0u32 || calls > rem.calls,
+                        None => false,
+                    }
+                    if credit_bad
+                        || count > row.calls_max
+                        || calls > int.U64_MAX - row.hashes.next_send {
+                        Error(1008u16)
+                    } else {
+                        extra = digest_trailer_bytes(calls)
+                        Ok(None)
+                    }
                 }
             } else {
                 piece_digest(payload, row.maximum, mut row.hashes)
@@ -352,14 +361,38 @@ fn front_row_emit(
         if let Some(digest) = stamp {
             store.append_request_digest(mut site.batch, digest)
         } else if kind == 1u8 {
-            let hashed = append_call_digests_with_limits(
-                mut site.batch,
-                payload,
-                row.digest,
-                mut row.hashes,
-                scanned,
-                row.calls_max,
-            )
+            let hashed: Result[(), u16] = match fused_credit {
+                Some(
+                    rem,
+                ) => match append_call_scan_and_digests(
+                    mut site.batch,
+                    payload,
+                    row.digest,
+                    mut row.hashes,
+                    rem,
+                    row.maximum,
+                    row.calls_max,
+                    row.wire_wants_max,
+                ) {
+                    Ok(cost) => {
+                        row
+                            .spent = CreditAmount(
+                            calls: row.spent.calls + cost.calls,
+                            byte_count: row.spent.byte_count + cost.byte_count,
+                        )
+                        Ok(())
+                    },
+                    Error(why) => Error(why),
+                },
+                None => append_call_digests_with_limits(
+                    mut site.batch,
+                    payload,
+                    row.digest,
+                    mut row.hashes,
+                    None,
+                    row.calls_max,
+                ),
+            }
             if let Error(why) = hashed {
                 list.truncate(mut site.batch, entry)
                 return front_dismiss(
@@ -373,6 +406,14 @@ fn front_row_emit(
                 )
             }
         }
+    }
+    if prof.enabled() && kind == 1u8 {
+        front_admit_calls(
+            row.profile_queues,
+            session,
+            first_seq,
+            list.slice(site.batch, entry, entry + size - extra),
+        )
     }
     list.push(mut site.spans, (session, size))
     Some(true)
@@ -617,7 +658,7 @@ fn front_row_decode(
             front_set_deadline(mut site, session, mut row, None)
         }
         let mut direct_item: Option[(u8, Bytes)] = None
-        let mut scanned: Option[StartSpan] = None
+        let mut fused_credit: Option[CreditAmount] = None
         let can_direct = deque.len(row.backlog) == 0u64 && row.credit > 0u64
         let refusal: u16 = match take decoded {
             Need => break,
@@ -691,28 +732,42 @@ fn front_row_decode(
                         deque.push_back(mut row.backlog, (0u8, take payload))
                         0u16
                     } else if tag == 1u32 {
-                        match wire_scan_call_with_limits(
-                            payload,
-                            remaining,
-                            row.maximum,
-                            row.calls_max,
-                            row.wire_wants_max,
-                        ) {
-                            Ok((cost, span)) => {
-                                row
-                                    .spent = CreditAmount(
-                                    calls: row.spent.calls + cost.calls,
-                                    byte_count: row.spent.byte_count + cost.byte_count,
-                                )
-                                if can_direct {
-                                    scanned = Some(span)
-                                    direct_item = Some((1u8, take payload))
-                                } else {
-                                    deque.push_back(mut row.backlog, (1u8, take payload))
-                                }
-                                0u16
-                            },
-                            Error(code) => code,
+                        let can_fuse = if can_direct && row.uncovered == 0u64 {
+                            if let BoundSlots(_) = view row.digest {
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                        if can_fuse {
+                            fused_credit = Some(remaining)
+                            direct_item = Some((1u8, take payload))
+                            0u16
+                        } else {
+                            match wire_scan_call_with_limits(
+                                payload,
+                                remaining,
+                                row.maximum,
+                                row.calls_max,
+                                row.wire_wants_max,
+                            ) {
+                                Ok((cost, _)) => {
+                                    row
+                                        .spent = CreditAmount(
+                                        calls: row.spent.calls + cost.calls,
+                                        byte_count: row.spent.byte_count + cost.byte_count,
+                                    )
+                                    if can_direct {
+                                        direct_item = Some((1u8, take payload))
+                                    } else {
+                                        deque.push_back(mut row.backlog, (1u8, take payload))
+                                    }
+                                    0u16
+                                },
+                                Error(code) => code,
+                            }
                         }
                     } else if tag == 12u32 && !front_forfeit(mut row, payload) {
                         1008u16
@@ -760,7 +815,7 @@ fn front_row_decode(
                     mut row,
                     kind,
                     take payload,
-                    scanned,
+                    fused_credit,
                 )
                 if emitted == Some(true) {
                     front_row_release_scratch(mut site, mut row)

@@ -1504,16 +1504,16 @@ fn wire_message_core(
     if list.len(payload) >= 4u64 && list.word_le(payload, 0u64) == 1u32 {
         let (
             cost,
-            first,
-        ) = wire_scan_call_with_limits(payload, remaining, frame_max, calls_max, wants_max)
-            ?=> |code| Protocol(code)
-        let (raw_buf, raw_base) = match view source {
-            Some(
-                buf,
-            ) if base + list.len(payload) <= int.widen(int.U32_MAX) => (arc.share(buf), base),
-            None | Some(..) => (arc.new(clone(payload)), 0u64),
-        }
-        let raw = wire_read_call_raw(raw_buf, raw_base, payload, cost.calls, first)
+            take raw,
+        ) = wire_scan_and_read_call_raw(
+            source,
+            base,
+            payload,
+            remaining,
+            frame_max,
+            calls_max,
+            wants_max,
+        )
             ?=> |code| Protocol(code)
         let Some(idx) = peer_i else {
             return Error(Protocol(1008u16))
@@ -1528,20 +1528,36 @@ fn wire_message_core(
         }
         credit_floor_arrived_at(mut ledger, idx, epoch, at)
         let mut funded: Deque[CreditParts] = deque.with_capacity(n)
+        let peer_max = ledger.peers.rows[idx].1.maximum
+        let mut has_cached_slot = false
+        let mut cached_slot = 0u32
+        let mut cached_slot_max = 0u64
+        let mut total_refund = 0u64
+        let bitmap_base = n * 32u64
         for i in 0 .. n {
-            let digest = if trailer[n * 32u64 + i / 8u64] & (1u8 << (int.truncate(i % 8u64) : u8))
+            let digest = if trailer[bitmap_base + i / 8u64] & (1u8 << (int.truncate(i % 8u64) : u8))
                 != 0u8 {
                 store.read_request_digest(trailer, i * 32u64)
             } else {
                 None
             }
-            let (declared, initial, slot, metadata) = raw_start_lengths(raw.items[i])
-            let item_cost = if n == 1u64 {
-                cost.byte_count
+            let slot = raw.items[i].slot
+            let item_cost: u64 = int.widen(raw.items[i].cost)
+            let slot_max = if has_cached_slot && slot == cached_slot {
+                cached_slot_max
             } else {
-                start_charge(declared, initial, metadata, frame_max) ?=> |code| Protocol(code)
+                let slot_i: u64 = int.widen(slot)
+                let found = if slot_i < list.len(ledger.peers.rows[idx].1.reply_bounds) {
+                    ledger.peers.rows[idx].1.reply_bounds[slot_i]
+                } else {
+                    REFUSAL_ROW_BYTES
+                }
+                has_cached_slot = true
+                cached_slot = slot
+                cached_slot_max = found
+                found
             }
-            let slot_max = credit_price_slot_at(mut ledger, idx, slot)
+            total_refund += peer_max - slot_max
             let parts = if serve_cross {
                 credit_parts_serve(epoch, sequence, item_cost, slot_max, digest)
             } else {
@@ -1549,6 +1565,10 @@ fn wire_message_core(
             }
             deque.push_back(mut funded, take parts)
             sequence = next_call_seq(sequence)
+        }
+        if total_refund != 0u64 {
+            ledger.peers.rows[idx].1.backing -= total_refund
+            ledger.backing -= total_refund
         }
         return Ok(Some(DecodedRaw(take raw, at, take funded, take scratch)))
     }
@@ -1718,7 +1738,8 @@ fn assemble_starts_raw(
         let Some(part) = deque.get(parts, index) else {
             return Error(1007u16)
         }
-        let (length, initial, _, _) = raw_start_lengths(raw.items[index])
+        let length = raw.items[index].declared
+        let initial: u64 = int.widen(raw.items[index].arg.hi - raw.items[index].arg.lo)
         if int.widen(part.owner.byte_count) > maximum || int.widen(length) > argument_max {
             return Error(1008u16)
         }
@@ -1736,7 +1757,8 @@ fn assemble_starts_raw(
     let mut funded: Deque[CreditParts] = deque.with_capacity(inline_count)
     let mut has_stream = false
     for take item in items {
-        let (length, initial, _, _) = raw_start_lengths(item)
+        let length = item.declared
+        let initial: u64 = int.widen(item.arg.hi - item.arg.lo)
         let part = option.unwrap(deque.pop_front(mut credits))
         if initial == int.widen(length) {
             if let RawStream(..) = item.kind {
