@@ -341,8 +341,11 @@ fn match_results(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     Some(keep_reached(w, reached_blocks(w)))
 }
 
-// The fewest tests that become a switch. Fewer are made in turn as fast.
+// The fewest tests that become a switch where they choose between several ways, and where all
+// that hold go one way. Fewer are made in turn as fast.
 const SWITCHED: u64 = 5
+
+const SWITCHED_SET: u64 = 3
 
 // The keys a test holds on: `low + i * step` for each bit `i` of `mask`, or every other word when
 // `holds` is false.
@@ -356,8 +359,57 @@ type TestedKeys: plain {
 
 type KeyTested: plain {
     keys: TestedKeys,
+    // The block that looks a word up in a mask once this one found it in range, or `PR_NONE`.
+    then: u64,
     hit: ir.EdgeId,
     miss: ir.EdgeId
+}
+
+// The words up to `hi` from `lo` that an order test holds on, or fails on.
+fn tested_range(op: ir.CompareOp, ty: ir.Int, k: u64) -> Option[(u64, u64, bool)] {
+    let (least, most) = (fuse_min(ty), fuse_max(ty))
+    let (end, holds) = match op {
+        ir.Lt | ir.Ge => {
+            if k == least {
+                return None
+            }
+            (int.wrapping_sub(k, 1), op == ir.Lt)
+        }
+        ir.Le | ir.Gt => (k, op == ir.Le),
+        ir.Eq | ir.Ne => return None,
+    }
+    if int.wrapping_sub(end, least) < 64 {
+        Some((least, end, holds))
+    } else if end != most && int.wrapping_sub(most, end) <= 64 {
+        Some((int.wrapping_add(end, 1), most, !holds))
+    } else {
+        None
+    }
+}
+
+fn low_bits(count: u64) -> u64 {
+    if count >= 64 {
+        int.U64_MAX
+    } else {
+        (1u64 << count) - 1
+    }
+}
+
+// `keys` of a word that is another less a constant, as keys of that other.
+fn unshifted_keys(b: ir.Body, defs: List[u64], keys: TestedKeys) -> TestedKeys {
+    let Some(x) = word_binary(b, defs, keys.subject, ir.Sub) else {
+        return keys
+    }
+    let Some(by) = word_const(b, defs, x.right) else {
+        return keys
+    }
+    TestedKeys(
+        subject: x.left,
+        low: int.wrapping_add(keys.low, by),
+        step: keys.step,
+        mask: keys.mask,
+        holds: keys.holds,
+    )
 }
 
 fn constant_side(b: ir.Body, defs: List[u64], x: Operands) -> Option[(ir.ValueId, u64)] {
@@ -368,8 +420,12 @@ fn constant_side(b: ir.Body, defs: List[u64], x: Operands) -> Option[(ir.ValueId
     }
 }
 
-// The keys that make condition `v` hold, where it compares one word with constants.
+// The keys that make condition `v` hold, where it compares one word with constants or looks it
+// up in a mask of them.
 fn tested_keys(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[TestedKeys] {
+    if let Some(x) = word_binary(b, defs, v, ir.BitAnd) {
+        return masked_keys(b, defs, x)
+    }
     let at = defs[ir.value_name(v)]
     if at == PR_NONE {
         return None
@@ -383,7 +439,20 @@ fn tested_keys(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[TestedKeys]
         return None
     }
     if op != ir.Eq && op != ir.Ne {
-        return None
+        if x != l {
+            return None
+        }
+        let (lo, hi, holds) = tested_range(op, ty, k)?
+        let mask = low_bits(int.wrapping_sub(hi, lo) + 1)
+        let keys = TestedKeys(subject: x, low: lo, step: 1, mask: mask, holds: holds)
+        return Some(unshifted_keys(b, defs, keys))
+    }
+    if let Some(set) = word_binary(b, defs, x, ir.BitAnd) && k == 1 {
+        if let Some(keys) = masked_keys(b, defs, set) {
+            let mut out = keys
+            out.holds = op == ir.Eq
+            return Some(out)
+        }
     }
     // Two keys one bit apart are one once that bit is set.
     if let Some(pair) = word_binary(b, defs, x, ir.BitOr) {
@@ -399,18 +468,110 @@ fn tested_keys(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[TestedKeys]
             ))
         }
     }
-    Some(TestedKeys(subject: x, low: k, step: 1, mask: 1, holds: op == ir.Eq))
+    let keys = TestedKeys(subject: x, low: k, step: 1, mask: 1, holds: op == ir.Eq)
+    Some(unshifted_keys(b, defs, keys))
+}
+
+// The keys that `inside & (mask >> word)` holds on, where `inside` is `word <= most`.
+fn masked_keys(b: ir.Body, defs: List[u64], x: Operands) -> Option[TestedKeys] {
+    if let Some(keys) = keys_inside(b, defs, x.left, x.right) {
+        return Some(keys)
+    }
+    keys_inside(b, defs, x.right, x.left)
+}
+
+fn keys_inside(
+    b: ir.Body,
+    defs: List[u64],
+    inside: ir.ValueId,
+    bit: ir.ValueId,
+) -> Option[TestedKeys] {
+    let (x, most) = up_to(b, defs, inside)?
+    Some(places_of(b, defs, x, most, mask_at(b, defs, bit, x)?))
+}
+
+// The word and the most it is where `v` holds, if a mask has a place for each.
+fn up_to(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[(ir.ValueId, u64)] {
+    let at = defs[ir.value_name(v)]
+    if at == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: ir.Le, ty: ir.U64, left: x, right: r, ..) = b.insts[at] else {
+        return None
+    }
+    let most = word_const(b, defs, r)?
+    if most < 64 {
+        Some((x, most))
+    } else {
+        None
+    }
+}
+
+// The mask that `bit` is, shifted down by `x`.
+fn mask_at(b: ir.Body, defs: List[u64], bit: ir.ValueId, x: ir.ValueId) -> Option[u64] {
+    let shift = word_binary(b, defs, bit, ir.Shr)?
+    let mut place = shift.right
+    if let Some(low) = word_binary(b, defs, place, ir.BitAnd) {
+        if let Some((v, 63)) = constant_side(b, defs, low) {
+            place = v
+        }
+    }
+    if place != x {
+        return None
+    }
+    word_const(b, defs, shift.left)
+}
+
+fn places_of(b: ir.Body, defs: List[u64], x: ir.ValueId, most: u64, mask: u64) -> TestedKeys {
+    unshifted_keys(
+        b,
+        defs,
+        TestedKeys(subject: x, low: 0, step: 1, mask: mask & low_bits(most + 1), holds: true),
+    )
 }
 
 fn turned_keys(keys: TestedKeys, hit: ir.EdgeId, miss: ir.EdgeId) -> KeyTested {
     if keys.holds {
-        KeyTested(keys: keys, hit: hit, miss: miss)
+        KeyTested(keys: keys, then: PR_NONE, hit: hit, miss: miss)
     } else {
-        KeyTested(keys: keys, hit: miss, miss: hit)
+        KeyTested(keys: keys, then: PR_NONE, hit: miss, miss: hit)
     }
 }
 
-fn key_tested(b: ir.Body, defs: List[u64], t: u64) -> Option[KeyTested] {
+// The test of a mask that block `t` makes when a word is in range, and leaves the same way when it
+// is not.
+fn mask_tested(b: ir.Body, f: PrFlow, defs: List[u64], t: u64) -> Option[KeyTested] {
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    let (x, most) = up_to(b, defs, v)?
+    let within = b.edges[int.widen(y.id)]
+    let then: u64 = int.widen(within.target.id)
+    if within.args.len != 0
+        || then == 0
+        || then == t
+        || f.exc[then]
+        || list.len(f.preds[then]) != 1 {
+        return None
+    }
+    let ir.Branch(condition: bit, yes: hit, no: miss) = b.blocks[then].term else {
+        return None
+    }
+    let (place, 1) = constant_side(b, defs, word_binary(b, defs, bit, ir.BitAnd)?)? else {
+        return None
+    }
+    let mask = mask_at(b, defs, place, x)?
+    if !alike_ways(b, miss, n) || !only_tests(b, then) {
+        return None
+    }
+    let keys = places_of(b, defs, x, most, mask)
+    Some(KeyTested(keys: keys, then: then, hit: hit, miss: n))
+}
+
+fn key_tested(b: ir.Body, f: PrFlow, defs: List[u64], t: u64) -> Option[KeyTested] {
+    if let Some(test) = mask_tested(b, f, defs, t) {
+        return Some(test)
+    }
     let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
         return None
     }
@@ -428,7 +589,7 @@ fn only_tests(b: ir.Body, t: u64) -> bool {
     for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
         if let ir.Const(..)
             | ir.Compare(..)
-            | ir.Binary(op: ir.BitOr, fail: None, ..) = b.insts[k] {
+            | ir.Binary(op: ir.Sub | ir.BitAnd | ir.BitOr | ir.Shr, fail: None, ..) = b.insts[k] {
             continue
         }
         return false
@@ -453,6 +614,18 @@ fn equal_ways(b: ir.Body, defs: List[u64], x: ir.EdgeId, y: ir.EdgeId) -> bool {
         }
     }
     true
+}
+
+fn tests_made(tests: List[KeyTested]) -> u64 {
+    let mut made = 0u64
+    for test in tests {
+        made += if test.then == PR_NONE {
+            1
+        } else {
+            2
+        }
+    }
+    made
 }
 
 // Whether a switch finds the way of one of `keys`, in rising order, faster than tests in turn do.
@@ -493,11 +666,14 @@ fn switch_pays(
         least = order.min(least, key ^ sign)
         most = order.max(most, key ^ sign)
     }
-    if !several || count < SWITCHED {
+    if count < SWITCHED {
         return false
     }
-    let made = list.len(tests)
+    let made = tests_made(tests)
     let span = order.min(hi - lo, most - least)
+    if !several {
+        return span < 64
+    }
     made >= SWITCHED
         && (
             direct.jump_density(count, span)
@@ -518,6 +694,11 @@ fn tests_in_turn(
     let mut tests: List[KeyTested] = [first]
     let mut blocks: List[u64] = [t]
     let mut other = first.miss
+    let mut ways_on = 1u64
+    if first.then != PR_NONE {
+        within[first.then] = true
+        ways_on = 2
+    }
     loop {
         let row = b.edges[int.widen(other.id)]
         let next: u64 = int.widen(row.target.id)
@@ -526,10 +707,10 @@ fn tests_in_turn(
             || next == t
             || within[next]
             || f.exc[next]
-            || list.len(f.preds[next]) != 1 {
+            || list.len(f.preds[next]) != ways_on {
             break
         }
-        let Some(test) = key_tested(b, defs, next) else {
+        let Some(test) = key_tested(b, f, defs, next) else {
             break
         }
         if test.keys.subject != first.keys.subject || !only_tests(b, next) {
@@ -539,6 +720,11 @@ fn tests_in_turn(
         ir.push(mut tests, test)
         ir.push(mut blocks, next)
         other = test.miss
+        ways_on = 1
+        if test.then != PR_NONE {
+            within[test.then] = true
+            ways_on = 2
+        }
     }
     (take tests, take blocks)
 }
@@ -610,7 +796,7 @@ fn switched_way(
 // Tests of one word against constants, each made where the one before it failed, as the switch
 // they spell out. The first test that holds decides.
 fn switched_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
-    if list.len(b.blocks) <= SWITCHED {
+    if list.len(b.blocks) <= SWITCHED_SET {
         return None
     }
     let mut defs: List[u64] = []
@@ -627,11 +813,11 @@ fn switched_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         if within[t] {
             continue
         }
-        let Some(first) = key_tested(b, defs, t) else {
+        let Some(first) = key_tested(b, f, defs, t) else {
             continue
         }
         let (take tests, take blocks) = tests_in_turn(b, f, defs, mut within, t, first)
-        if list.len(tests) < SWITCHED {
+        if tests_made(tests) < SWITCHED_SET {
             continue
         }
         let keys = first_holds(tests)
@@ -647,11 +833,16 @@ fn switched_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         }
         if let Some(mut w) = changed {
             let start = list.len(w.insts)
-            for from in blocks {
-                let r = b.blocks[from].insts
-                for k in int.widen(r.start) .. ir.end(r) {
-                    ir.push(mut w.insts, b.insts[k])
-                    ir.push(mut w.origins, b.origins[k])
+            for i in 0u64 .. list.len(blocks) {
+                for from in [blocks[i], tests[i].then] {
+                    if from == PR_NONE {
+                        continue
+                    }
+                    let r = b.blocks[from].insts
+                    for k in int.widen(r.start) .. ir.end(r) {
+                        ir.push(mut w.insts, b.insts[k])
+                        ir.push(mut w.origins, b.origins[k])
+                    }
                 }
             }
             w.blocks[t].insts = pk_range(start, list.len(w.insts))
