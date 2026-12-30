@@ -1,0 +1,415 @@
+// QF_BV search over the same validated, acyclic bodies as replay. Only a
+// concrete execution of the reported input can establish a counterexample.
+const SMT_LIMIT: u64 = 2097152
+
+const SMT_WORD: String = "(_ BitVec 64)"
+
+type Smt {
+    source: String,
+    serial: u64,
+    reach: List[u64],
+    env: List[u64],
+}
+
+fn smt_line(mut s: Smt, line: String) -> Result[(), String] {
+    if string.byte_len(s.source) + string.byte_len(line) + 1 > SMT_LIMIT {
+        return Error("unsupported SMT query over 2 MiB")
+    }
+    string.push(mut s.source, line)
+    string.push(mut s.source, "\n")
+    Ok(())
+}
+
+fn smt_guard(mut s: Smt, expr: String) -> Result[u64, String] {
+    s.serial += 1
+    let id = s.serial
+    smt_line(mut s, "(define-fun g\(id) () Bool \(expr))")?
+    Ok(id)
+}
+
+fn smt_read(mut s: Smt, live: u64, slot: u64) -> Result[String, String] {
+    let v = s.env[slot]
+    smt_line(mut s, "(assert (=> g\(live) d\(v)))")?
+    Ok("v\(v)")
+}
+
+fn smt_write(mut s: Smt, live: u64, slot: u64, expr: String) -> Result[(), String] {
+    let prev = s.env[slot]
+    s.serial += 1
+    let id = s.serial
+    s.env[slot] = id
+    smt_line(mut s, "(define-fun d\(id) () Bool (or g\(live) d\(prev)))")?
+    smt_line(mut s, "(define-fun v\(id) () \(SMT_WORD) (ite g\(live) \(expr) v\(prev)))")
+}
+
+fn smt_enter(mut s: Smt, target: u64, live: u64) -> Result[(), String] {
+    let prev = s.reach[target]
+    let gate = smt_guard(mut s, "(or g\(prev) g\(live))")?
+    s.reach[target] = gate
+    Ok(())
+}
+
+fn smt_edge(mut s: Smt, body: PropBody, live: u64, idx: u64) -> Result[(), String] {
+    let edge = body.edges[idx]
+    let start = body.blocks[edge.target].params_start
+    let mut args: List[String] = []
+    for i in edge.args_start .. edge.args_end {
+        list.push(mut args, smt_read(mut s, live, body.pool[i])?)
+    }
+    for i in 0u64 .. list.len(args) {
+        smt_write(mut s, live, body.pool[start + i], args[i])?
+    }
+    smt_enter(mut s, edge.target, live)
+}
+
+fn smt_checked(
+    mut s: Smt,
+    body: PropBody,
+    live: u64,
+    valid: String,
+    fail: Option[u64],
+) -> Result[u64, String] {
+    let good = smt_guard(mut s, "(and g\(live) \(valid))")?
+    if let Some(target) = fail {
+        if body.blocks[target].params_start != body.blocks[target].params_end {
+            return Error("unsupported arguments on arithmetic failure")
+        }
+        let bad = smt_guard(mut s, "(and g\(live) (not g\(good)))")?
+        smt_enter(mut s, target, bad)?
+    } else {
+        smt_line(mut s, "(assert (=> g\(live) g\(good)))")?
+    }
+    Ok(good)
+}
+
+fn smt_binary(op: PBinOp, ty: PIntTy, a: String, b: String) -> (String, String) {
+    let max = int_ty_max(ty)
+    let width = int_ty_width(ty)
+    match op {
+        PBitAnd => ("(bvand \(a) \(b))", "true"),
+        PBitOr => ("(bvor \(a) \(b))", "true"),
+        PBitXor => ("(bvxor \(a) \(b))", "true"),
+        PAdd => (
+            "(bvadd \(a) \(b))", "(bvule (bvadd ((_ zero_extend 1) \(a)) ((_ zero_extend 1) \(b))) (_ bv\(max) 65))",
+        ),
+        PSub => ("(bvsub \(a) \(b))", "(bvuge \(a) \(b))"),
+        PMul => (
+            "(bvmul \(a) \(b))", "(bvule (bvmul ((_ zero_extend 64) \(a)) ((_ zero_extend 64) \(b))) (_ bv\(max) 128))",
+        ),
+        PDiv => ("(bvudiv \(a) \(b))", "(distinct \(b) (_ bv0 64))"),
+        PRem => ("(bvurem \(a) \(b))", "(distinct \(b) (_ bv0 64))"),
+        PShl => ("(bvand (bvshl \(a) \(b)) (_ bv\(max) 64))", "(bvult \(b) (_ bv\(width) 64))"),
+        PShr => ("(bvlshr \(a) \(b))", "(bvult \(b) (_ bv\(width) 64))"),
+    }
+}
+
+fn smt_inst(
+    mut s: Smt,
+    body: PropBody,
+    args: List[String],
+    live: u64,
+    inst: PInst,
+) -> Result[u64, String] {
+    match inst {
+        PConst(result: r, bits: bits) => smt_write(mut s, live, r, "(_ bv\(bits) 64)")?,
+        PPlace => {},
+        PRead(result: r, field: field) => smt_write(mut s, live, r, args[5 + field])?,
+        PNarrow(value: v, bound: b, result: r, fail: fb) => {
+            let a = smt_read(mut s, live, v)?
+            let bound = smt_read(mut s, live, b)?
+            let ok = smt_checked(mut s, body, live, "(bvule \(a) \(bound))", Some(fb))?
+            smt_write(mut s, ok, r, a)?
+            return Ok(ok)
+        },
+        PCompare(op: op, result: r, left: x, right: y) => {
+            let a = smt_read(mut s, live, x)?
+            let b = smt_read(mut s, live, y)?
+            let cmp = match op {
+                PEq => "=",
+                PNe => "distinct",
+                PLt => "bvult",
+                PLe => "bvule",
+                PGt => "bvugt",
+                PGe => "bvuge",
+            }
+            smt_write(mut s, live, r, "(ite (\(cmp) \(a) \(b)) (_ bv1 64) (_ bv0 64))")?
+        },
+        PBinary(op: op, ty: ty, result: r, left: x, right: y, fail: fail) => {
+            let a = smt_read(mut s, live, x)?
+            let b = smt_read(mut s, live, y)?
+            let (expr, valid) = smt_binary(op, ty, a, b)
+            let ok = smt_checked(mut s, body, live, valid, fail)?
+            smt_write(mut s, ok, r, expr)?
+            return Ok(ok)
+        },
+    }
+    Ok(live)
+}
+
+fn smt_term(
+    mut s: Smt,
+    body: PropBody,
+    name: String,
+    live: u64,
+    term: PTerm,
+) -> Result[(), String] {
+    match term {
+        PReturn(value: v) => {
+            let x = smt_read(mut s, live, v)?
+            smt_line(mut s, "(assert (=> g\(live) (and \(name)_ok (= \(name) \(x)))))")
+        },
+        PRaise(..)
+            | PPropagate
+            | PUnreachable => smt_line(mut s, "(assert (=> g\(live) (not \(name)_ok)))"),
+        PJump(edge: e) => smt_edge(mut s, body, live, e),
+        PBranch(condition: c, yes: yes, no: no) => {
+            let x = smt_read(mut s, live, c)?
+            let y = smt_guard(mut s, "(and g\(live) (distinct \(x) (_ bv0 64)))")?
+            let n = smt_guard(mut s, "(and g\(live) (not g\(y)))")?
+            smt_edge(mut s, body, y, yes)?
+            smt_edge(mut s, body, n, no)
+        },
+        PSwitch(value: v, arms_start: lo, arms_end: hi, otherwise: e) => {
+            let x = smt_read(mut s, live, v)?
+            let mut rest = live
+            for i in lo .. hi {
+                let arm = body.arms[i]
+                let hit = smt_guard(mut s, "(and g\(rest) (= \(x) (_ bv\(arm.key) 64)))")?
+                smt_edge(mut s, body, hit, arm.edge)?
+                rest = smt_guard(mut s, "(and g\(rest) (not g\(hit)))")?
+            }
+            smt_edge(mut s, body, rest, e)
+        },
+    }
+}
+
+fn smt_body(
+    mut s: Smt,
+    body: PropBody,
+    args: List[String],
+    name: String,
+    entry: u64,
+) -> Result[(), String] {
+    let arity = list.len(args)
+    if list.len(body.param_names) != arity
+        || list.is_empty(body.blocks)
+        || list.len(body.blocks) != list.len(body.postorder) {
+        return Error("SMT property and validated body arities differ")
+    }
+    smt_line(mut s, "(declare-const \(name) \(SMT_WORD))")?
+    smt_line(mut s, "(declare-const \(name)_ok Bool)")?
+    s.reach = list.filled(list.len(body.blocks), 0u64)
+    s.env = list.filled(body.values, 0u64)
+    s.reach[0] = entry
+    let direct = if body.extra > 0 {
+        5u64
+    } else {
+        arity
+    }
+    for i in 0u64 .. direct {
+        smt_write(mut s, entry, body.pool[body.blocks[0].params_start + i], args[i])?
+    }
+    let n = list.len(body.postorder)
+    for i in 0u64 .. n {
+        let pc = body.postorder[n - 1 - i]
+        let mut live = s.reach[pc]
+        if live == 0 {
+            continue
+        }
+        let blk = view body.blocks[pc]
+        for j in blk.insts_start .. blk.insts_end {
+            live = smt_inst(mut s, body, args, live, body.insts[j])?
+        }
+        smt_term(mut s, body, name, live, blk.term)?
+    }
+    Ok(())
+}
+
+fn smt_max(t: String) -> u64 {
+    if t == "bool" {
+        1
+    } else {
+        unsigned_max(t)
+    }
+}
+
+fn smt_params(p: PropertySpec, obligation: String) -> Result[List[String], String] {
+    if !list.contains(proof_obligations(p), obligation) {
+        return Error("unknown SMT property obligation")
+    }
+    let mut params = clone(p.subject_params)
+    if !is_equivalence(p) {
+        list.push(mut params, clone(p.subject_result))
+    }
+    if list.is_empty(p.subject_params) || list.len(params) > 16 || params != p.rule_params {
+        return Error("SMT property and rule signatures disagree")
+    }
+    let types = if obligation == "predicate_total" {
+        clone(p.rule_params)
+    } else {
+        clone(p.subject_params)
+    }
+    if !is_scalar_type(p.subject_result) {
+        return Error("unsupported SMT signature")
+    }
+    for t in types {
+        if !is_scalar_type(t) {
+            return Error("unsupported SMT parameter type")
+        }
+    }
+    Ok(take types)
+}
+
+/// Search for violations of one obligation. Identifiers depend only on IR
+/// positions. No authored names or proof text enter the solver program.
+pub fn property_smt(
+    p: PropertySpec,
+    sub_body: PropBody,
+    rule_body: PropBody,
+    obligation: String,
+) -> Result[String, String] {
+    let types = smt_params(p, obligation)?
+    let mut s = Smt(
+        source: "(set-logic QF_BV)\n(define-fun g0 () Bool false)\n(define-fun g1 () Bool true)\n(define-fun d0 () Bool false)\n(define-fun v0 () (_ BitVec 64) (_ bv0 64))\n",
+        serial: 1,
+        reach: [],
+        env: [],
+    )
+    let mut args: List[String] = []
+    for i in 0u64 .. list.len(types) {
+        list.push(mut args, "x\(i)")
+        smt_line(mut s, "(declare-const x\(i) \(SMT_WORD))")?
+        if types[i] != "u64" {
+            smt_line(mut s, "(assert (bvule x\(i) (_ bv\(smt_max(types[i])) 64)))")?
+        }
+    }
+    if obligation == "predicate_total" {
+        smt_body(mut s, rule_body, args, "rule", 1)?
+        smt_line(mut s, "(assert (not (and rule_ok (bvule rule (_ bv1 64)))))")?
+    } else {
+        smt_body(mut s, sub_body, args, "subject", 1)?
+        let returned = smt_guard(
+            mut s, "(and subject_ok (bvule subject (_ bv\(smt_max(p.subject_result)) 64)))",
+        )?
+        let expected = if is_equivalence(p) {
+            "subject"
+        } else {
+            list.push(mut args, "subject")
+            "(_ bv1 64)"
+        }
+        smt_body(mut s, rule_body, args, "rule", returned)?
+        smt_line(mut s, "(assert (not (and g\(returned) rule_ok (= rule \(expected)))))")?
+    }
+    smt_line(mut s, "(check-sat)")?
+    let Smt(source: take source, ..) = take s
+    Ok(take source)
+}
+
+pub fn smt_get_values(p: PropertySpec, obligation: String) -> Result[String, String] {
+    let types = smt_params(p, obligation)?
+    let mut line = "(get-value ("
+    for i in 0u64 .. list.len(types) {
+        string.push(mut line, " x\(i)")
+    }
+    string.push(mut line, "))\n")
+    Ok(take line)
+}
+
+fn smt_expect(raw: String, mut at: u64, token: String) -> Result[(), String] {
+    let bs = string.as_bytes(raw)
+    while at < list.len(bs) && int.is_ascii_whitespace(bs[at]) {
+        at += 1
+    }
+    for c in string.as_bytes(token) {
+        if at >= list.len(bs) || bs[at] != c {
+            return Error("unexpected SMT response at byte \(at)")
+        }
+        at += 1
+    }
+    Ok(())
+}
+
+fn smt_model(raw: String, arity: u64) -> Result[List[u64], String] {
+    if string.byte_len(raw) > 4096 {
+        return Error("oversized SMT response")
+    }
+    let mut at = 0u64
+    smt_expect(raw, mut at, "sat")?
+    smt_expect(raw, mut at, "(")?
+    let mut values: List[u64] = []
+    for i in 0u64 .. arity {
+        smt_expect(raw, mut at, "(")?
+        smt_expect(raw, mut at, "x\(i)")?
+        if at == string.byte_len(raw) || !int.is_ascii_whitespace(string.as_bytes(raw)[at]) {
+            return Error("invalid SMT binding")
+        }
+        smt_expect(raw, mut at, "#x")?
+        let start = at
+        while at < string.byte_len(raw) {
+            let b = string.as_bytes(raw)[at]
+            if !(int.is_ascii_digit(b) || (b >= b'a' && b <= b'f')) {
+                break
+            }
+            at += 1
+        }
+        if at - start != 16 {
+            return Error("expected a 64-bit SMT value")
+        }
+        let v = int.parse_uint(string.slice(raw, start, at), 16) ?=> |_| "invalid SMT value"
+        list.push(mut values, v)
+        smt_expect(raw, mut at, ")")?
+    }
+    smt_expect(raw, mut at, ")")?
+    smt_expect(raw, mut at, "")?
+    if at != string.byte_len(raw) {
+        return Error("trailing SMT output")
+    }
+    Ok(take values)
+}
+
+pub fn replay_smt_model(
+    p: PropertySpec,
+    sub_body: PropBody,
+    rule_body: PropBody,
+    obligation: String,
+    values: List[u64],
+) -> Result[PropReplayOutcome, String] {
+    let types = smt_params(p, obligation)?
+    if list.len(values) != list.len(types)
+        || list.len(p.subject_params) != list.len(sub_body.param_names)
+        || list.len(p.rule_params) != list.len(rule_body.param_names) {
+        return Error("SMT model arity mismatch")
+    }
+    for i in 0u64 .. list.len(types) {
+        if values[i] > smt_max(types[i]) {
+            return Error("out-of-domain SMT input x\(i)")
+        }
+    }
+    let rep = if is_equivalence(p) {
+        replay_equivalence_bodies(p, sub_body, rule_body, [clone(values)])
+    } else if obligation == "predicate_total" {
+        let n = list.len(values) - 1
+        let args = clone(list.slice(values, 0, n))
+        replay_predicate_bodies(p, sub_body, rule_body, [take args], [values[n]], false)
+    } else {
+        replay_predicate_bodies(p, sub_body, rule_body, [clone(values)], [], true)
+    }
+    if rep.verdict != "replayed_counterexample" || rep.status != 1 {
+        return Error("SMT candidate did not replay: \(rep.reason)")
+    }
+    Ok(take rep)
+}
+
+/// Only a satisfiable model that replay independently confirms can yield
+/// status 1. Unsatisfiable, unknown and malformed replies cannot prove a goal.
+pub fn replay_smt_answer(
+    p: PropertySpec,
+    sub_body: PropBody,
+    rule_body: PropBody,
+    obligation: String,
+    raw: String,
+) -> Result[PropReplayOutcome, String] {
+    let types = smt_params(p, obligation)?
+    let values = smt_model(raw, list.len(types))?
+    replay_smt_model(p, sub_body, rule_body, obligation, values)
+}
