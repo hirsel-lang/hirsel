@@ -1,0 +1,776 @@
+// Sums and differences of several words, whose carry stays in the processor's flag from one word
+// to the next. Each word arrives as two sums and two compares: `p = x + y`, `w = p + bit`, and
+// the carry `(p < x) | (w < p)`; a difference has `x - y`, `p - bit` and `(p > x) | (w > p)`.
+// At most one of the two sums wraps, so the flag of one add with carry is that same answer.
+
+// `x + y + bit`, or `x - y - bit`. A missing `y` or `bit` is zero. `carry` names the bool that
+// takes the carry or borrow out, if anything does.
+type CarryWord: key {
+    sub: bool,
+    x: u64,
+    y: Option[u64],
+    bit: Option[u64],
+    result: u64,
+    carry: Option[u64]
+}
+
+type CarryStep: key =
+    Apart
+    // Another plan holds it.
+    | Elsewhere
+    // The word it belongs to computes it.
+    | Within
+    | Summed(CarryWord)
+    // The carry out of a word, or the borrow.
+    | CarryOut(sub: bool)
+
+// The carry the flag holds, or its opposite after a difference, since op `from`.
+type CarryFlag {
+    name: u64,
+    sub: bool,
+    from: u64,
+    spans: List[(u64, u64)],
+    taken: List[u64]
+}
+
+const NO_INST: u64 = int.U64_MAX
+
+// A word is planned only this close to the first sum it replaces.
+const CARRY_REACH: u64 = 32
+
+// The sum or compare that sets each name, or nothing when no compare could be a carry.
+fn carry_defs(b: ir.Body, names: u64) -> List[u64] {
+    let mut defs: List[u64] = ir.empty_list()
+    let mut any = false
+    for inst in view b.insts {
+        if below(inst) != None {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return take defs
+    }
+    ir.fill(mut defs, names, NO_INST)
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Binary(result: v, ..) | ir.Compare(result: v, ..) = b.insts[k] {
+            defs[ir.value_name(v)] = k
+        }
+    }
+    take defs
+}
+
+fn wrapping_sum(inst: ir.Inst) -> Option[(bool, u64, u64, u64)] {
+    let ir.Binary(op: op, ty: ty, left: l, right: r, result: v, fail: None) = inst else {
+        return None
+    }
+    if (op != ir.Add && op != ir.Sub) || direct.width_of(ty) != 64 {
+        return None
+    }
+    Some((op == ir.Sub, ir.value_name(l), ir.value_name(r), ir.value_name(v)))
+}
+
+// The lesser word, the greater and the answer of an unsigned compare.
+fn below(inst: ir.Inst) -> Option[(u64, u64, u64)] {
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, result: v) = inst else {
+        return None
+    }
+    if op == ir.Lt {
+        Some((ir.value_name(l), ir.value_name(r), ir.value_name(v)))
+    } else if op == ir.Gt {
+        Some((ir.value_name(r), ir.value_name(l), ir.value_name(v)))
+    } else {
+        None
+    }
+}
+
+// Whether `lo < hi` says that `sum`, which is `x + y` or `x - y`, wrapped.
+fn says_wrapped(sub: bool, lo: u64, hi: u64, sum: u64, x: u64, y: u64) -> bool {
+    if sub {
+        lo == x && (hi == sum || hi == y)
+    } else {
+        lo == sum && (hi == x || hi == y)
+    }
+}
+
+fn carry_taken(steps: List[CarryStep], i: u64) -> bool {
+    !list.is_empty(steps) && steps[i] != Apart && steps[i] != Elsewhere
+}
+
+// Where `name` stays, unless it is a constant made again wherever it is read.
+fn lasting_home(s: Sel, name: u64) -> Option[machine.Loc] {
+    if remade(s, name) == None {
+        Some(home(s, name))
+    } else {
+        None
+    }
+}
+
+// Whether the registers of `x` and `y` still hold them at `to`, though nothing after `from` may
+// have needed them. Skipped instructions and constants every use of which is folded write
+// nothing.
+fn words_kept(
+    b: ir.Body,
+    s: Sel,
+    uses: List[u64],
+    folded: List[u64],
+    steps: List[CarryStep],
+    start: u64,
+    from: u64,
+    to: u64,
+    x: u64,
+    y: u64,
+    f: u64,
+    g: u64,
+) -> bool {
+    if to - from > CARRY_REACH {
+        return false
+    }
+    let at_x = lasting_home(s, x)
+    let at_y = lasting_home(s, y)
+    let mut reads: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for m in from + 1 .. to + 1 {
+        let loads = view s.homes.loads.insts
+        let mut i = direct.first_load(loads, m)
+        while i < list.len(loads) && loads[i].at == m {
+            let at = Some(home(s, loads[i].name))
+            if at == at_x || at == at_y {
+                return false
+            }
+            i += 1
+        }
+        if m == to {
+            break
+        }
+        if m == f || m == g || steps[m - start] == Within {
+            continue
+        }
+        if let ir.Const(
+            result: c,
+            ..,
+        ) = b.insts[m] && folded[ir.value_name(c)] == uses[ir.value_name(c)] {
+            continue
+        }
+        match b.insts[m] {
+            ir.Drop(..) | ir.Tick(..) => return false,
+            ir.Call(..) if !machine.inline_mul_wide(b, m) => return false,
+            ir.Call(..)
+                | ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..) => {}
+        }
+        ir.clear(mut reads)
+        ir.clear(mut defs)
+        ir.operands(b, b.insts[m], mut reads, mut defs)
+        for d in view defs {
+            let at = Some(home(s, d))
+            if at == at_x || at == at_y {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Whether nothing but constants and skipped instructions runs between `from` and `to`, so the
+// flags set at the first are there at the second.
+fn adjoins(
+    b: ir.Body,
+    steps: List[CarryStep],
+    start: u64,
+    from: u64,
+    to: u64,
+    f: u64,
+    g: u64,
+) -> bool {
+    if from >= to || to - from > CARRY_REACH {
+        return false
+    }
+    for m in from + 1 .. to {
+        if m == f || m == g || steps[m - start] == Within {
+            continue
+        }
+        if let ir.Const(..) = b.insts[m] {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+// Whether a word can read `name` where it is: a constant every use of which is folded has no
+// register, and is made again.
+fn word_reads(s: Sel, uses: List[u64], folded: List[u64], name: u64) -> bool {
+    match constant_of(s, name) {
+        None | Some(0) => true,
+        Some(_) => remade(s, name) != None || folded[name] < uses[name],
+    }
+}
+
+// The first instruction of block `t` in which `name` is set, if a sum or compare sets it there.
+fn set_in(defs: List[u64], name: u64, start: u64, before: u64) -> Option[u64] {
+    let d = defs[name]
+    if d != NO_INST && d >= start && d < before {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+fn plan_carry(
+    mut steps: List[CarryStep],
+    b: ir.Body,
+    s: Sel,
+    uses: List[u64],
+    folded: List[u64],
+    defs: List[u64],
+    start: u64,
+    d: u64,
+) -> bool {
+    if let CarryOut(..) = steps[d - start] {
+        return true
+    }
+    if steps[d - start] != Apart {
+        return false
+    }
+    let Some((lo, hi, c)) = below(b.insts[d]) else {
+        return false
+    }
+    for sum in [lo, hi] {
+        let Some(at) = set_in(defs, sum, start, d) else {
+            continue
+        }
+        let Some((sub, l, r, v)) = wrapping_sum(b.insts[at]) else {
+            continue
+        }
+        if !says_wrapped(sub, lo, hi, v, l, r)
+            || steps[at - start] != Apart
+            || !word_reads(s, uses, folded, l)
+            || !word_reads(s, uses, folded, r)
+            || !adjoins(b, steps, start, at, d, d, d) {
+            continue
+        }
+        let (x, y) = if !sub && constant_of(s, l) != None {
+            (r, l)
+        } else {
+            (l, r)
+        }
+        steps[
+            at - start
+        ] = Summed(CarryWord(sub: sub, x: x, y: Some(y), bit: None, result: v, carry: Some(c)))
+        steps[d - start] = CarryOut(sub: sub)
+        return true
+    }
+    false
+}
+
+// Whether `u` is the carry or borrow, as `sub` asks, of a word before it in this block.
+fn from_carry(
+    mut steps: List[CarryStep],
+    b: ir.Body,
+    s: Sel,
+    uses: List[u64],
+    folded: List[u64],
+    defs: List[u64],
+    start: u64,
+    before: u64,
+    u: u64,
+    sub: bool,
+) -> bool {
+    let Some(d) = set_in(defs, u, start, before) else {
+        return false
+    }
+    plan_carry(mut steps, b, s, uses, folded, defs, start, d)
+        && steps[d - start] == CarryOut(sub: sub)
+}
+
+// The word at `k` that takes a carry in. Whether it also gives one out is not known yet.
+fn plan_last(
+    mut steps: List[CarryStep],
+    b: ir.Body,
+    s: Sel,
+    uses: List[u64],
+    folded: List[u64],
+    defs: List[u64],
+    start: u64,
+    k: u64,
+) {
+    let Some((sub, l, r, v)) = wrapping_sum(b.insts[k]) else {
+        return
+    }
+    if steps[k - start] != Apart || l == r {
+        return
+    }
+    let (rest, bit) = if from_carry(mut steps, b, s, uses, folded, defs, start, k, r, sub) {
+        (l, r)
+    } else if !sub && from_carry(mut steps, b, s, uses, folded, defs, start, k, l, sub) {
+        (r, l)
+    } else {
+        return
+    }
+    if !word_reads(s, uses, folded, rest) {
+        return
+    }
+    if uses[rest] == 1 {
+        if let Some(at) = set_in(defs, rest, start, k) && steps[at - start] == Apart {
+            if let Some(
+                (same, x, y, _),
+            ) = wrapping_sum(
+                b.insts[at],
+            ) && same == sub
+                && word_reads(s, uses, folded, x)
+                && word_reads(s, uses, folded, y)
+                && words_kept(b, s, uses, folded, steps, start, at, k, x, y, k, k) {
+                steps[at - start] = Within
+                steps[
+                    k - start
+                ] = Summed(CarryWord(
+                    sub: sub,
+                    x: x,
+                    y: Some(y),
+                    bit: Some(bit),
+                    result: v,
+                    carry: None,
+                ))
+                return
+            }
+        }
+    }
+    steps[
+        k - start
+    ] = Summed(CarryWord(sub: sub, x: rest, y: None, bit: Some(bit), result: v, carry: None))
+}
+
+// The compare at `k` that asks whether a planned word `x + bit` wrapped.
+fn plan_plain_out(
+    mut steps: List[CarryStep],
+    b: ir.Body,
+    s: Sel,
+    uses: List[u64],
+    defs: List[u64],
+    start: u64,
+    k: u64,
+    end: u64,
+) {
+    let Some((lo, hi, c)) = below(b.insts[k]) else {
+        return
+    }
+    for sum in [lo, hi] {
+        let Some(at) = set_in(defs, sum, start, k) else {
+            continue
+        }
+        let Summed(w) = steps[at - start] else {
+            continue
+        }
+        let Some(bit) = w.bit else {
+            continue
+        }
+        if w.y != None
+            || w.carry != None
+            || !says_wrapped(w.sub, lo, hi, w.result, w.x, bit)
+            || !adjoins(b, steps, start, at, k, k, k)
+            || select_inline_target(b, s, uses, k, end, ir.ValueId(id: int.narrow(c))) != None {
+            continue
+        }
+        steps[
+            at - start
+        ] = Summed(CarryWord(
+            sub: w.sub,
+            x: w.x,
+            y: None,
+            bit: w.bit,
+            result: w.result,
+            carry: Some(c),
+        ))
+        steps[k - start] = CarryOut(sub: w.sub)
+        return
+    }
+}
+
+// The whole word whose carry out the `or` at `k` is.
+fn plan_whole(
+    mut steps: List[CarryStep],
+    b: ir.Body,
+    s: Sel,
+    uses: List[u64],
+    folded: List[u64],
+    defs: List[u64],
+    start: u64,
+    k: u64,
+) {
+    let ir.Binary(op: ir.BitOr, left: left, right: right, result: carry, ..) = b.insts[k] else {
+        return
+    }
+    let l = ir.value_name(left)
+    let r = ir.value_name(right)
+    if l == r || uses[l] != 1 || uses[r] != 1 {
+        return
+    }
+    let Some(dl) = set_in(defs, l, start, k) else {
+        return
+    }
+    let Some(dr) = set_in(defs, r, start, k) else {
+        return
+    }
+    for (f, g) in [(dl, dr), (dr, dl)] {
+        let Some((flo, fhi, _)) = below(b.insts[f]) else {
+            return
+        }
+        let Some((glo, ghi, _)) = below(b.insts[g]) else {
+            return
+        }
+        for sum in [glo, ghi] {
+            let Some(at) = set_in(defs, sum, start, k) else {
+                continue
+            }
+            let Some((sub, wl, wr, w)) = wrapping_sum(b.insts[at]) else {
+                continue
+            }
+            for (p, u) in [(wl, wr), (wr, wl)] {
+                if sub && p != wl || p == u || !says_wrapped(sub, glo, ghi, w, p, u) {
+                    continue
+                }
+                let Some(first) = set_in(defs, p, start, at) else {
+                    continue
+                }
+                let Some((same, x, y, _)) = wrapping_sum(b.insts[first]) else {
+                    continue
+                }
+                let mut seen = 1u64
+                for name in [flo, fhi, glo, ghi] {
+                    if name == p {
+                        seen += 1
+                    }
+                }
+                let free = match steps[at - start] {
+                    Apart => true,
+                    Summed(have) => have.x == p && have.y == None,
+                    Elsewhere | Within | CarryOut(..) => false,
+                }
+                let bit = match constant_of(s, u) {
+                    Some(0) => None,
+                    Some(_) => continue,
+                    None => Some(u),
+                }
+                if same != sub
+                    || !free
+                    || uses[p] != seen
+                    || steps[first - start] != Apart
+                    || steps[f - start] != Apart
+                    || !says_wrapped(sub, flo, fhi, p, x, y)
+                    || !zero_or_one(b, defs, u, bit)
+                    || !word_reads(s, uses, folded, x)
+                    || !word_reads(s, uses, folded, y)
+                    || !words_kept(b, s, uses, folded, steps, start, first, at, x, y, f, g)
+                    || !adjoins(b, steps, start, at, k, f, g) {
+                    continue
+                }
+                steps[first - start] = Within
+                steps[f - start] = Within
+                steps[g - start] = Within
+                steps[
+                    at - start
+                ] = Summed(CarryWord(
+                    sub: sub,
+                    x: x,
+                    y: Some(y),
+                    bit: bit,
+                    result: w,
+                    carry: Some(ir.value_name(carry)),
+                ))
+                steps[k - start] = CarryOut(sub: sub)
+                return
+            }
+        }
+    }
+}
+
+fn zero_or_one(b: ir.Body, defs: List[u64], u: u64, bit: Option[u64]) -> bool {
+    if bit == None {
+        return true
+    }
+    if defs[u] == NO_INST {
+        return false
+    }
+    if let ir.Compare(..) = b.insts[defs[u]] {
+        return true
+    }
+    let ir.Binary(op: ir.BitOr, left: l, right: r, ..) = b.insts[defs[u]] else {
+        return false
+    }
+    for name in [ir.value_name(l), ir.value_name(r)] {
+        if defs[name] == NO_INST {
+            return false
+        }
+        let ir.Compare(..) = b.insts[defs[name]] else {
+            return false
+        }
+    }
+    true
+}
+
+// What each instruction of a block does for the words summed there, or nothing when it sums
+// none. The block's branch reads the compare `flags`.
+fn carry_plan(
+    b: ir.Body,
+    s: Sel,
+    uses: List[u64],
+    folded: List[u64],
+    defs: List[u64],
+    skip_scale: List[bool],
+    fused_scale: List[Option[ScaledAccess]],
+    skip_mask: List[Option[u64]],
+    flags: Option[(u64, aarch64.Cond)],
+    start: u64,
+    end: u64,
+) -> List[CarryStep] {
+    let mut steps: List[CarryStep] = ir.empty_list()
+    if list.is_empty(defs) {
+        return take steps
+    }
+    let mut any = false
+    for k in start .. end {
+        if below(b.insts[k]) != None {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return take steps
+    }
+    ir.fill(mut steps, end - start, Apart)
+    for k in start .. end {
+        if skip_scale[k - start]
+            || option.is_some(fused_scale[k - start])
+            || skip_mask[k - start] != None {
+            steps[k - start] = Elsewhere
+        }
+    }
+    if let Some((k, _)) = flags {
+        steps[k - start] = Elsewhere
+    }
+    for k in start .. end {
+        if steps[k - start] == Elsewhere {
+            continue
+        }
+        plan_last(mut steps, b, s, uses, folded, defs, start, k)
+        plan_plain_out(mut steps, b, s, uses, defs, start, k, end)
+        plan_whole(mut steps, b, s, uses, folded, defs, start, k)
+    }
+    take steps
+}
+
+fn carry_flag(steps: List[CarryStep]) -> CarryFlag {
+    let mut spans: List[(u64, u64)] = ir.empty_list()
+    let mut taken: List[u64] = ir.empty_list()
+    ir.fill(mut spans, list.len(steps), (0, 0))
+    ir.fill(mut taken, list.len(steps), 0)
+    CarryFlag(name: NO_INST, sub: false, from: 0, spans: take spans, taken: take taken)
+}
+
+// Whether `op` leaves the flags as they are.
+fn keeps_flags(op: Op) -> bool {
+    if let Do(aarch64.ArithImm(op: o, ..))
+        | Do(aarch64.ArithReg(op: o, ..))
+        | Do(aarch64.ArithCarry(op: o, ..)) = op {
+        return o == aarch64.Add || o == aarch64.Sub
+    }
+    if let Do(aarch64.LogicImm(op: o, ..)) | Do(aarch64.LogicReg(op: o, ..)) = op {
+        return o != aarch64.Ands
+    }
+    if let Do(aarch64.Bitfield(..))
+        | Do(aarch64.BitUnary(..))
+        | Do(aarch64.RotateRight(..))
+        | Do(aarch64.ShiftReg(..))
+        | Do(aarch64.MulAdd(..))
+        | Do(aarch64.MulHigh(..))
+        | Do(aarch64.MoveWide(..))
+        | Do(aarch64.Select(..))
+        | Do(aarch64.Scaled(..))
+        | Do(aarch64.Unscaled(..))
+        | Do(aarch64.Indexed(..))
+        | Do(aarch64.Pair(..))
+        | Do(aarch64.FScaled(..))
+        | Do(aarch64.FInt(..))
+        | WordAddress(..)
+        | Quad(..)
+        | CopyQuad(..)
+        | Pool(..)
+        | Literal(..)
+        | PoolFloat(..)
+        | Origin(..)
+        | Word(..)
+        | Expect(..)
+        | Define(..)
+        | ExpectFloat(..) = op {
+        true
+    } else {
+        false
+    }
+}
+
+// Whether the flag still holds the carry `name`.
+fn flag_holds(ops: List[Op], mut now: CarryFlag, name: u64, sub: bool) -> bool {
+    if now.name != name || now.sub != sub {
+        return false
+    }
+    while now.from < list.len(ops) {
+        if !keeps_flags(ops[now.from]) {
+            now.name = NO_INST
+            return false
+        }
+        now.from += 1
+    }
+    true
+}
+
+// Drop the register form of the carry instruction `k` sets, which nothing reads.
+fn unset_carry(mut ops: List[Op], now: CarryFlag, start: u64, k: u64) {
+    let (from, to) = now.spans[k - start]
+    for i in from .. to {
+        ops[i] = Origin(inst: k)
+    }
+}
+
+// One use of the carry set at `k` now reads the flag.
+fn take_carry(mut ops: List[Op], mut now: CarryFlag, uses: List[u64], start: u64, k: u64, c: u64) {
+    now.taken[k - start] += 1
+    if now.taken[k - start] == uses[c] {
+        unset_carry(mut ops, now, start, k)
+    }
+}
+
+fn carry_bit(mut ops: List[Op], s: Sel, mut now: CarryFlag, start: u64, k: u64, name: u64) {
+    let from = list.len(ops)
+    let dst = destination(s, name)
+    emit(
+        mut ops,
+        cset(
+            dst,
+            if now.sub {
+                aarch64.Lo
+            } else {
+                aarch64.Hs
+            },
+        ),
+    )
+    result_to(mut ops, s, name, dst)
+    now.spans[k - start] = (from, list.len(ops))
+}
+
+fn word_operand(mut ops: List[Op], s: Sel, scratch: u8, name: u64) -> u8 {
+    if constant_of(s, name) == Some(0) {
+        aarch64.ZR
+    } else {
+        operand(mut ops, s, scratch, name)
+    }
+}
+
+fn carry_word(
+    mut ops: List[Op],
+    s: Sel,
+    mut now: CarryFlag,
+    uses: List[u64],
+    defs: List[u64],
+    steps: List[CarryStep],
+    start: u64,
+    w: CarryWord,
+) {
+    let plain = if w.sub {
+        aarch64.Sub
+    } else {
+        aarch64.Add
+    }
+    let setting = if w.sub {
+        aarch64.Subs
+    } else {
+        aarch64.Adds
+    }
+    let op = if w.carry == None {
+        plain
+    } else {
+        setting
+    }
+    let mut linked = false
+    if let Some(u) = w.bit && defs[u] >= start && defs[u] - start < list.len(steps) {
+        linked = flag_holds(ops, mut now, u, w.sub)
+        if linked {
+            take_carry(mut ops, mut now, uses, start, defs[u], u)
+        }
+    }
+    let x = word_operand(mut ops, s, T0, w.x)
+    let dst = destination(s, w.result)
+    if w.bit == None {
+        let y = option.unwrap_or(w.y, w.x)
+        if let Some(n) = constant_of(s, y) && n != 0 && valid_add_imm(n) && x != aarch64.ZR {
+            emit(mut ops, aarch64.ArithImm(op: op, width: aarch64.X64, rd: dst, rn: x, imm: n))
+        } else {
+            let rhs = word_operand(mut ops, s, T1, y)
+            emit(mut ops, reg3(op, dst, x, rhs))
+        }
+    } else {
+        let y = match w.y {
+            Some(name) => word_operand(mut ops, s, T1, name),
+            None => aarch64.ZR,
+        }
+        let mut whole = true
+        if let Some(u) = w.bit && !linked {
+            let bit = operand(mut ops, s, T2, u)
+            if w.carry == None {
+                let sum = if w.y == None {
+                    x
+                } else {
+                    emit(mut ops, reg3(op, T0, x, y))
+                    T0
+                }
+                emit(mut ops, reg3(op, dst, sum, bit))
+                whole = false
+            } else if w.sub {
+                emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, aarch64.ZR, bit))
+            } else {
+                emit(mut ops, cmp_imm(bit, 1))
+            }
+        }
+        if whole {
+            emit(mut ops, aarch64.ArithCarry(op: op, width: aarch64.X64, rd: dst, rn: x, rm: y))
+        }
+    }
+    if let Some(c) = w.carry {
+        now.name = c
+        now.sub = w.sub
+        now.from = list.len(ops)
+    }
+    result_to(mut ops, s, w.result, dst)
+}
+
+// Emit what instruction `k` does for its word. False when the flag it needs is gone.
+fn carry_ops(
+    mut ops: List[Op],
+    b: ir.Body,
+    s: Sel,
+    mut now: CarryFlag,
+    uses: List[u64],
+    defs: List[u64],
+    steps: List[CarryStep],
+    start: u64,
+    k: u64,
+) -> bool {
+    match steps[k - start] {
+        Apart | Elsewhere | Within => {}
+        Summed(w) => carry_word(mut ops, s, mut now, uses, defs, steps, start, w),
+        CarryOut(sub: sub) => {
+            let c = now.name
+            if c == NO_INST || defs[c] != k || !flag_holds(ops, mut now, c, sub) {
+                return false
+            }
+            carry_bit(mut ops, s, mut now, start, k, c)
+        }
+    }
+    true
+}

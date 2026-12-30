@@ -269,3 +269,245 @@ fn keep_reached(b: ir.Body, reached: List[bool]) -> ir.Body {
     drop_last_slots(mut w)
     take w
 }
+
+// The block each block's jump goes on into, where nothing else enters that one.
+fn sole_ways(b: ir.Body) -> Option[List[u64]] {
+    let n = list.len(b.blocks)
+    let mut ways: List[u64] = ir.empty_list()
+    ir.fill(mut ways, n, 0u64)
+    ways[0] = 2
+    let mut edges: List[u64] = ir.empty_list()
+    for t in 0u64 .. n {
+        ir.clear(mut edges)
+        rw_term_edges(b, t, mut edges)
+        for e in edges {
+            ways[int.widen(b.edges[e].target.id)] += 1
+        }
+        if let ir.Raise(cleanup: Some(c), ..) = b.blocks[t].term {
+            ways[int.widen(c.id)] += 2
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                ways[int.widen(f.id)] += 2
+            }
+        }
+    }
+    let mut next: List[u64] = ir.empty_list()
+    for t in 0u64 .. n {
+        let ir.Jump(e) = b.blocks[t].term else {
+            continue
+        }
+        let edge = b.edges[int.widen(e.id)]
+        let u: u64 = int.widen(edge.target.id)
+        if u != t && ways[u] == 1 && edge.args.len == b.blocks[u].params.len {
+            if list.is_empty(next) {
+                ir.fill(mut next, n, PR_NONE)
+            }
+            next[t] = u
+        }
+    }
+    if list.is_empty(next) {
+        None
+    } else {
+        Some(take next)
+    }
+}
+
+// Whether the compare at `k` asks if a sum of two words, or a difference, wrapped.
+fn asks_if_wrapped(b: ir.Body, def: List[u64], k: u64) -> bool {
+    let ir.Compare(op: ir.Lt | ir.Gt, ty: ir.U64, left: l, right: r, ..) = b.insts[k] else {
+        return false
+    }
+    for (sum, part) in [(l, r), (r, l)] {
+        let d = def[ir.value_name(sum)]
+        if d == PR_NONE {
+            continue
+        }
+        if let ir.Binary(
+            op: ir.Add | ir.Sub,
+            left: x,
+            right: y,
+            fail: None,
+            ..,
+        ) = b.insts[d] && (x == part || y == part) {
+            return true
+        }
+    }
+    false
+}
+
+// Leaves in `next` only the runs of blocks that find a carry or a borrow. False when none do.
+fn keep_carry_runs(b: ir.Body, mut next: List[u64]) -> bool {
+    let def = made_at(b)
+    let mut inner: List[bool] = ir.empty_list()
+    ir.fill(mut inner, list.len(b.blocks), false)
+    for u in view next {
+        if u != PR_NONE {
+            inner[u] = true
+        }
+    }
+    let mut any = false
+    for t in 0u64 .. list.len(b.blocks) {
+        if inner[t] || next[t] == PR_NONE {
+            continue
+        }
+        let mut carries = false
+        let mut at = t
+        while at != PR_NONE && !carries {
+            for k in int.widen(b.blocks[at].insts.start) .. ir.end(b.blocks[at].insts) {
+                if asks_if_wrapped(b, def, k) {
+                    carries = true
+                    break
+                }
+            }
+            at = next[at]
+        }
+        if carries {
+            any = true
+            continue
+        }
+        at = t
+        while at != PR_NONE {
+            at = replace(mut next[at], PR_NONE)
+        }
+    }
+    any
+}
+
+/// `b`, whose blocks are all reached, with each run of blocks that finds a carry made one: a
+/// block that only one jump enters is the rest of the block that jumps there. Its parameters
+/// are then the words handed over, and what they settle is settled. None when `b` has no such
+/// run.
+fn joined_blocks(b: ir.Body, mut _known: Known) -> Option[ir.Body] {
+    let mut next = sole_ways(b)?
+    if !single_words(b) || !keep_carry_runs(b, mut next) {
+        return None
+    }
+    let mut heads: List[bool] = ir.empty_list()
+    ir.fill(mut heads, list.len(b.blocks), true)
+    for u in next {
+        if u != PR_NONE {
+            heads[u] = false
+        }
+    }
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, ir.names(b))
+    let mut w = ir.dup(b)
+    ir.clear(mut w.insts)
+    ir.clear(mut w.origins)
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(w.insts)
+        if heads[t] {
+            let mut at = t
+            loop {
+                for k in int.widen(b.blocks[at].insts.start) .. ir.end(b.blocks[at].insts) {
+                    ir.push(mut w.insts, b.insts[k])
+                    ir.push(mut w.origins, b.origins[k])
+                }
+                let ir.Jump(e) = b.blocks[at].term else {
+                    break
+                }
+                let u = next[at]
+                if u == PR_NONE {
+                    break
+                }
+                let given: u64 = int.widen(b.edges[int.widen(e.id)].args.start)
+                let params = b.blocks[u].params
+                for j in 0u64 .. int.widen(params.len) {
+                    let p = b.pool[int.widen(params.start) + j]
+                    to[ir.value_name(p)] = ir.value_name(b.pool[given + j])
+                }
+                at = u
+            }
+            w.blocks[t].term = b.blocks[at].term
+            w.raises[t] = b.raises[at]
+        }
+        w.blocks[t]
+            .insts = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.insts) - start))
+    }
+    let gone = settled_words(mut w, mut to)
+    pr_remove(mut w, to, gone)
+    Some(keep_reached(w, heads))
+}
+
+// Marks each word that is only another one by a new name, now that `to` says what the
+// parameters are, and names it so: a sum with zero, a word with no bits joined to it, and the
+// number a truth is. A word compared with itself has its answer.
+fn settled_words(mut w: ir.Body, mut to: List[u64]) -> List[bool] {
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    if w.packed.len != 0 {
+        return gone
+    }
+    let def = made_at(w)
+    for k in 0u64 .. list.len(w.insts) {
+        let (r, same) = match w.insts[k] {
+            ir.Binary(op: op, ty: ir.U64 | ir.I64, result: r, left: l, right: x, fail: None) => {
+                let a = pr_resolve(to, ir.value_name(l))
+                let c = pr_resolve(to, ir.value_name(x))
+                let same = match op {
+                    ir.Add | ir.BitOr | ir.BitXor => if bits_made(w, def, c) == Some(0) {
+                        Some(a)
+                    } else if bits_made(w, def, a) == Some(0) {
+                        Some(c)
+                    } else {
+                        None
+                    },
+                    ir.Sub => if bits_made(w, def, c) == Some(0) {
+                        Some(a)
+                    } else {
+                        None
+                    },
+                    ir.Mul
+                        | ir.Div
+                        | ir.Rem
+                        | ir.Shl
+                        | ir.Shr
+                        | ir.BitAnd
+                        | ir.Min
+                        | ir.Max => None,
+                }
+                (r, same)
+            }
+            ir.Compare(op: op, result: r, left: l, right: x, ..) => {
+                if pr_resolve(to, ir.value_name(l)) == pr_resolve(to, ir.value_name(x)) {
+                    let holds = op == ir.Eq || op == ir.Le || op == ir.Ge
+                    let bits = if holds {
+                        1u64
+                    } else {
+                        0
+                    }
+                    w.insts[k] = ir.Const(result: r, bits: bits)
+                }
+                continue
+            }
+            ir.Call(call: c) => {
+                let Some((truth, one, zero)) = rw_select(w, k) else {
+                    continue
+                }
+                let v = pr_resolve(to, ir.value_name(truth))
+                if bits_made(w, def, pr_resolve(to, ir.value_name(one))) != Some(1)
+                    || bits_made(w, def, pr_resolve(to, ir.value_name(zero))) != Some(0)
+                    || !bool_word(w, def, ir.ValueId(id: ir.narrow(v)), 8) {
+                    continue
+                }
+                let row = w.calls[int.widen(c.id)]
+                (w.pool[int.widen(row.results.start)], Some(v))
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..) => continue,
+        }
+        if let Some(v) = same {
+            to[ir.value_name(r)] = v
+            gone[k] = true
+        }
+    }
+    gone
+}
