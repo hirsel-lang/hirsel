@@ -223,7 +223,11 @@ static void compact(Word ctx) {
     Channel fit = hirsel_core_conn_new(ctx, 1, 16, seq, 24, 0);
     Word original = allocate(ctx, N, N), buf[] = {original, 9, N};
     memcpy((void *)original, "abcdefghi", 9);
+    // An item over the whole room comes back from a try and fails a send.
     Transfer t = hirsel_core_conn_send(ctx, narrow.sender, buf, 42, false);
+    assert(!t.status && t.kind == 3 && buf[0] == original && !hirsel_core_channel_depth(narrow.receiver));
+    assert(!hirsel_core_causes_take(ctx));
+    t = hirsel_core_conn_send(ctx, narrow.sender, buf, 42, true);
     assert(t.status == 1 && !hirsel_core_channel_depth(narrow.receiver));
     Word cause = hirsel_core_causes_take(ctx);
     assert(cause && ((Word *)cause)[2] == (1UL << 63) + 1 && ((Word *)cause)[3] == 42);
