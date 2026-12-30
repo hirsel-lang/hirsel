@@ -18,13 +18,16 @@ type Alias {
     rebuild: String
 }
 
-type ScopedParam: key {
+// A callable parameter of a stateful closure may call that closure again, so every call of the
+// parameter hands over the closure's own state in `shares` and takes it back.
+type ScopedParam {
     local: u32,
     ty_var: String,
-    st_var: String
+    st_var: String,
+    shares: Option[List[StateSlot]]
 }
 
-type StateSlot: key = LocalSlot(u32) | ScopedParamSlot(u32)
+type StateSlot: key = LocalSlot(u32) | ScopedParamSlot(u32) | StateGroup(List[StateSlot])
 
 type Emit {
     out: String,
@@ -104,24 +107,67 @@ fn find_scoped_param(em: Emit, lid: u32) -> Option[ScopedParam] {
     None
 }
 
-fn push_unique_slot(mut xs: List[StateSlot], s: StateSlot) {
-    if !list.contains(xs, s) {
-        list.push(mut xs, s)
+fn push_unique_slots(mut xs: List[StateSlot], slots: List[StateSlot]) {
+    for s in slots {
+        if let StateGroup(sub) = s {
+            push_unique_slots(mut xs, sub)
+        } else if !list.contains(xs, s) {
+            list.push(mut xs, clone(s))
+        }
     }
+}
+
+fn scoped_param_slots(sp: ScopedParam) -> List[StateSlot] {
+    let mut out: List[StateSlot] = [ScopedParamSlot(sp.local)]
+    if let Some(shares) = view sp.shares {
+        list.push(mut out, StateGroup(clone(shares)))
+    }
+    take out
+}
+
+// The state a call of the local callable `lid` threads.
+fn callable_slots(em: Emit, lid: u32) -> Option[List[StateSlot]] {
+    if let Some(sp) = find_scoped_param(em, lid) {
+        return Some(scoped_param_slots(sp))
+    }
+    if let Some(slots) = map.get(em.local_closures, lid) {
+        return Some(clone(slots))
+    }
+    None
+}
+
+// What an argument with the state `own` threads when `callee` calls it.
+fn with_callee_slots(own: List[StateSlot], callee: Option[List[StateSlot]]) -> List[StateSlot] {
+    match callee {
+        Some(slots) => [StateGroup(clone(own)), StateGroup(clone(slots))],
+        None => clone(own),
+    }
+}
+
+fn slots_outside(slots: List[StateSlot], callee: Option[List[StateSlot]]) -> List[StateSlot] {
+    let mut held: List[StateSlot] = []
+    if let Some(xs) = view callee {
+        push_unique_slots(mut held, xs)
+    }
+    let mut all: List[StateSlot] = []
+    push_unique_slots(mut all, slots)
+    let mut out: List[StateSlot] = []
+    for s in all {
+        if !list.contains(held, s) {
+            list.push(mut out, clone(s))
+        }
+    }
+    take out
 }
 
 fn closure_effective_writes(em: Emit, lifted: check.Lifted) -> List[StateSlot] {
     let mut out: List[StateSlot] = []
     for lid in lifted.writes {
-        push_unique_slot(mut out, LocalSlot(lid))
+        push_unique_slots(mut out, [LocalSlot(lid)])
     }
     for cap in lifted.captures {
-        if find_scoped_param(em, cap) != None {
-            push_unique_slot(mut out, ScopedParamSlot(cap))
-        } else if let Some(sub) = map.get(em.local_closures, cap) {
-            for s in sub {
-                push_unique_slot(mut out, s)
-            }
+        if let Some(sub) = callable_slots(em, cap) {
+            push_unique_slots(mut out, sub)
         }
     }
     take out
@@ -134,6 +180,7 @@ fn state_slot_value(em: Emit, slot: StateSlot) -> String {
             Some(sp) => clone(sp.st_var),
             None => "()",
         },
+        StateGroup(slots) => state_tuple_value(em, slots),
     }
 }
 
@@ -152,6 +199,7 @@ fn state_slot_type(
             Some(sp) => Ok(clone(sp.ty_var)),
             None => Ok("Unit"),
         },
+        StateGroup(slots) => state_tuple_type(m, c, plan, em, slots, tok, mut lines),
     }
 }
 
@@ -221,21 +269,19 @@ fn write_state_slots(
                     emit_line(mut em, "\(sp.st_var) := \(vals[i])")
                 }
             },
+            StateGroup(sub) => write_state_slots(m, c, plan, mut em, sub, vals[i]),
         }
     }
 }
 
 fn slots_overlap(a: List[StateSlot], b: List[StateSlot]) -> bool {
-    for x in a {
-        if list.contains(b, x) {
-            return true
-        }
-    }
-    false
+    let mut all: List[StateSlot] = []
+    push_unique_slots(mut all, a)
+    list.len(slots_outside(a, Some(clone(b)))) < list.len(all)
 }
 
 fn slots_overlap_place(slots: List[StateSlot], p: Place) -> bool {
-    list.contains(slots, LocalSlot(p.root))
+    slots_overlap(slots, [LocalSlot(p.root)])
 }
 
 fn emit_line(mut em: Emit, text: String) {
@@ -606,7 +652,7 @@ fn emit_function(
                 mut lines,
             )?
             string.push(mut out, " (\(vname) : \(pty)) (\(st_var) : \(sty))")
-            let sp = ScopedParam(local: lid, ty_var: sty, st_var: clone(st_var))
+            let sp = ScopedParam(local: lid, ty_var: sty, st_var: clone(st_var), shares: None)
             list.push(mut em.scoped_params, clone(sp))
             list.push(mut em.own_scoped_params, take sp)
             list.push(mut rebound, take st_var)
@@ -1174,8 +1220,10 @@ fn collect_local_closure_writes(
     let at: u64 = int.widen(e.index)
     if let Name(..) = source.syntax.expr(m, e) {
         if c.kind[at] == check.LOCAL {
-            if let Some(slots) = map.get(em.local_closures, c.target[at]) {
-                for s in slots {
+            if let Some(slots) = callable_slots(em, c.target[at]) {
+                let mut leaves: List[StateSlot] = []
+                push_unique_slots(mut leaves, slots)
+                for s in leaves {
                     if let LocalSlot(w) = s {
                         push_local(mut out, Some(w))
                     }
@@ -1481,7 +1529,7 @@ fn mutated_by(
     let mut out: List[u32] = []
     for e in es {
         collect_mutated(m, c, e, mut out)
-        if !map.is_empty(em.local_closures) {
+        if !map.is_empty(em.local_closures) || !list.is_empty(em.scoped_params) {
             collect_local_closure_writes(m, c, em, e, mut out)
         }
     }
@@ -2705,6 +2753,35 @@ fn emit_function_value(
     }
 }
 
+fn unpack_state_slots(outer: Emit, mut inner: Emit, slots: List[StateSlot], val: String) {
+    let mut vals: List[String] = []
+    if list.len(slots) == 1 {
+        list.push(mut vals, clone(val))
+    } else if !list.is_empty(slots) {
+        for _ in slots {
+            list.push(mut vals, fresh_tmp(mut inner))
+        }
+        emit_line(mut inner, "let \(tuple_text(vals)) := \(val)")
+    }
+    for k in 0u64 .. list.len(slots) {
+        match slots[k] {
+            LocalSlot(lid) => {
+                let vname = lookup_local(inner, lid)
+                map.insert(mut inner.mutable, clone(vname), lid)
+                list.push(mut inner.declared, lid)
+                emit_line(mut inner, "let mut \(vname) := \(vals[k])")
+            },
+            ScopedParamSlot(lid) => {
+                if let Some(sp) = find_scoped_param(outer, lid) {
+                    emit_line(mut inner, "let mut \(sp.st_var) := \(vals[k])")
+                    list.push(mut inner.scoped_params, take sp)
+                }
+            },
+            StateGroup(sub) => unpack_state_slots(outer, mut inner, sub, vals[k]),
+        }
+    }
+}
+
 fn emit_closure_lambda(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2752,6 +2829,11 @@ fn emit_closure_lambda(
     } else {
         "(\(joined(ret_parts, " × ")))"
     }
+    let shares = if stateful {
+        Some(clone(eff_writes))
+    } else {
+        None
+    }
     let st_ty = if stateful {
         state_tuple_type(m, c, plan, outer, eff_writes, lifted.token, mut outer.lines)?
     } else {
@@ -2769,11 +2851,7 @@ fn emit_closure_lambda(
         mut_params: take mut_params,
         scoped_params: [],
         own_scoped_params: [],
-        closure_state: if stateful {
-            Some(clone(eff_writes))
-        } else {
-            None
-        },
+        closure_state: clone(shares),
         local_closures: map.new(),
         scoped_depth: d + 1,
         uses_refusals: plan.has_refusals,
@@ -2817,13 +2895,24 @@ fn emit_closure_lambda(
                     c,
                     plan,
                     param_tys[i],
-                    Some(clone(sty)),
+                    Some(
+                        if stateful {
+                            "(\(sty) × \(st_ty))"
+                        } else {
+                            clone(sty)
+                        },
+                    ),
                     d + 1,
                     p.name,
                     mut inner.lines,
                 )?
                 list.push(mut header_params, "(\(vname) : \(pty)) (\(st_var) : \(sty))")
-                let sp = ScopedParam(local: lid, ty_var: sty, st_var: clone(st_var))
+                let sp = ScopedParam(
+                    local: lid,
+                    ty_var: sty,
+                    st_var: clone(st_var),
+                    shares: clone(shares),
+                )
                 list.push(mut inner.scoped_params, clone(sp))
                 list.push(mut inner.own_scoped_params, take sp)
                 list.push(mut rebound, take st_var)
@@ -2844,32 +2933,8 @@ fn emit_closure_lambda(
         list.push(mut rebound, "h_refusals")
     }
     // Unpack outer captured mutable locals and captured stateful scoped params.
-    if stateful && !list.is_empty(eff_writes) {
-        let mut unpacked: List[String] = []
-        if list.len(eff_writes) == 1 {
-            list.push(mut unpacked, clone(st_param))
-        } else {
-            for _ in eff_writes {
-                list.push(mut unpacked, fresh_tmp(mut inner))
-            }
-            emit_line(mut inner, "let \(tuple_text(unpacked)) := \(st_param)")
-        }
-        for k in 0u64 .. list.len(eff_writes) {
-            match eff_writes[k] {
-                LocalSlot(lid) => {
-                    let vname = lookup_local(inner, lid)
-                    map.insert(mut inner.mutable, clone(vname), lid)
-                    list.push(mut inner.declared, lid)
-                    emit_line(mut inner, "let mut \(vname) := \(unpacked[k])")
-                },
-                ScopedParamSlot(p_lid) => {
-                    if let Some(sp) = find_scoped_param(outer, p_lid) {
-                        emit_line(mut inner, "let mut \(sp.st_var) := \(unpacked[k])")
-                        list.push(mut inner.scoped_params, take sp)
-                    }
-                },
-            }
-        }
+    if stateful {
+        unpack_state_slots(outer, mut inner, eff_writes, st_param)
     }
     // Pass through any captured local mutating closures so inner calls know their slots.
     for cap in lifted.captures {
@@ -2915,66 +2980,144 @@ fn emit_closure_lambda(
     Ok(take tmp)
 }
 
-fn adapt_stateless_to_stateful(
+// `raw_fn` as a callable that threads `with_callee_slots(own, callee)`. `raw` is the state it
+// threads itself, if it has one.
+fn adapt_callable(
     m: source.syntax.Module,
     c: check.Checked,
     plan: Plan,
     mut em: Emit,
     raw_fn: String,
+    raw: Option[List[StateSlot]],
+    own: List[StateSlot],
+    callee: Option[List[StateSlot]],
     expected_ty: u32,
     tok: u32,
 ) -> Result[String, Refusal] {
     let Some((param_tys, _)) = types.callable_parts(c.tys, expected_ty) else {
         return Error(refuse_token(m, mut em.lines, tok, "closure", "expected callable type"))
     }
+    let modes = types.callable_modes(c.tys, expected_ty)
     let d = em.scoped_depth
+    let slots = with_callee_slots(own, callee)
+    let st_ty = state_tuple_type(m, c, plan, em, slots, tok, mut em.lines)?
+    let threads = callee != None
+    let held = if threads {
+        "_st"
+    } else {
+        "()"
+    }
     let mut binders: List[String] = []
-    let mut params: List[String] = ["(_st : Unit)"]
+    let mut params: List[String] = ["(_st : \(st_ty))"]
     let mut call_args: List[String] = []
+    let mut lent: List[String] = []
+    let mut raw_states: List[String] = []
+    let mut states: List[String] = []
     if list.is_empty(param_tys) {
         list.push(mut params, "(_u : Unit)")
         list.push(mut call_args, "_u")
-    } else {
-        for j in 0u64 .. list.len(param_tys) {
-            if types.callable_scope(c.tys, param_tys[j]) == Some(source.syntax.SCOPED) {
-                let sty = "σ_\(d)_\(j)"
-                list.push(mut binders, "{\(sty) : Type}")
-                let pty = lean_callable_type(
+    }
+    for j in 0u64 .. list.len(param_tys) {
+        list.push(mut call_args, "_a\(j)")
+        if types.callable_scope(c.tys, param_tys[j]) == Some(source.syntax.SCOPED) {
+            if raw != None || threads && !list.is_empty(states) {
+                return Error(refuse_token(
                     m,
-                    c,
-                    plan,
-                    param_tys[j],
-                    Some(clone(sty)),
-                    d + 1,
-                    tok,
                     mut em.lines,
-                )?
-                list.push(mut params, "(_a\(j) : \(pty)) (_st\(j) : \(sty))")
-                list.push(mut call_args, "_a\(j)")
-                list.push(mut call_args, "_st\(j)")
-            } else {
-                let pty = lean_type(m, c, plan, param_tys[j], tok, mut em.lines)?
-                list.push(mut params, "(_a\(j) : \(pty))")
-                list.push(mut call_args, "_a\(j)")
+                    tok,
+                    "closure",
+                    "handing a callable that takes callables to one it shares state with isn't supported yet",
+                ))
+            }
+            let sty = "σ_\(d)_\(j)"
+            let pty = lean_callable_type(
+                m,
+                c,
+                plan,
+                param_tys[j],
+                Some("(\(sty) × \(st_ty))"),
+                d + 1,
+                tok,
+                mut em.lines,
+            )?
+            list.push(mut binders, "{\(sty) : Type}")
+            list.push(mut params, "(_a\(j) : \(pty)) (_st\(j) : \(sty))")
+            list.push(mut call_args, "(_st\(j), \(held))")
+            list.push(mut states, "_st\(j)")
+            list.push(
+                mut raw_states,
+                if threads {
+                    "(_st\(j), _st)"
+                } else {
+                    "(_st\(j), _)"
+                },
+            )
+        } else {
+            let pty = lean_type(m, c, plan, param_tys[j], tok, mut em.lines)?
+            list.push(mut params, "(_a\(j) : \(pty))")
+            if modes[j] == source.syntax.MUT {
+                list.push(mut lent, "_m\(j)")
             }
         }
+    }
+    let mut raw_outs: List[String] = ["_r"]
+    let mut outs: List[String] = ["_r"]
+    for x in lent {
+        list.push(mut raw_outs, clone(x))
+        list.push(mut outs, clone(x))
+    }
+    for x in raw_states {
+        list.push(mut raw_outs, clone(x))
+    }
+    for x in states {
+        list.push(mut outs, clone(x))
     }
     if plan.has_refusals {
         list.push(mut params, "(_hr : Hirsel.Model.Refusals)")
         list.push(mut call_args, "_hr")
+        list.push(mut raw_outs, "_hr")
+        list.push(mut outs, "_hr")
+    }
+    let raw_out = tuple_text(raw_outs)
+    let out = tuple_text(outs)
+    let args = joined(call_args, " ")
+    let body = if let Some(raw_slots) = view raw {
+        let whole = slots_pattern(slots)
+        let part = slots_pattern(raw_slots)
+        "do let \(whole) := _st; let (\(raw_out), \(part)) ← \(raw_fn) \(part) \(args); pure (\(out), \(whole))"
+    } else {
+        "do let \(raw_out) ← \(raw_fn) \(args); pure (\(out), \(held))"
     }
     let head = if list.is_empty(binders) {
         joined(params, " ")
     } else {
         "\(joined(binders, " ")) \(joined(params, " "))"
     }
-    let val_expr = "(fun \(head) => do let _r ← \(raw_fn) \(joined(call_args, " ")); pure (_r, ()))"
+    let val_expr = "(fun \(head) => \(body))"
     if list.is_empty(binders) {
         Ok(emit_let(mut em, val_expr))
     } else {
-        let fn_ty = lean_callable_type(m, c, plan, expected_ty, Some("Unit"), d, tok, mut em.lines)?
+        let fn_ty = lean_callable_type(m, c, plan, expected_ty, Some(st_ty), d, tok, mut em.lines)?
         Ok(emit_typed(mut em, fn_ty, val_expr))
     }
+}
+
+fn slots_pattern(slots: List[StateSlot]) -> String {
+    if list.is_empty(slots) {
+        return "()"
+    }
+    let mut parts: List[String] = []
+    for s in slots {
+        list.push(
+            mut parts,
+            match s {
+                LocalSlot(lid) => "_l\(lid)",
+                ScopedParamSlot(lid) => "_s\(lid)",
+                StateGroup(sub) => slots_pattern(sub),
+            },
+        )
+    }
+    tuple_text(parts)
 }
 
 fn unwrap_trivial_expr(m: source.syntax.Module, e: source.syntax.ExprId) -> source.syntax.ExprId {
@@ -2991,35 +3134,52 @@ fn emit_stateful_scoped_arg(
     mut em: Emit,
     e: source.syntax.ExprId,
     expected_ty: u32,
+    callee: Option[List[StateSlot]],
 ) -> Result[(String, String, List[StateSlot]), Refusal] {
     let inner = unwrap_trivial_expr(m, e)
     let at: u64 = int.widen(inner.index)
     if c.kind[at] == check.CLOSURE {
         let lifted = view c.lifted[int.widen(c.target[at])]
-        let eff = closure_effective_writes(em, lifted)
-        let fn_val = emit_closure_lambda(m, c, plan, mut em, inner, true, eff)?
-        let st_init = state_tuple_value(em, eff)
-        return Ok((fn_val, st_init, take eff))
+        let own = slots_outside(closure_effective_writes(em, lifted), callee)
+        let slots = with_callee_slots(own, callee)
+        let fn_val = emit_closure_lambda(m, c, plan, mut em, inner, true, slots)?
+        return Ok((fn_val, state_tuple_value(em, own), take own))
     }
     if let Name(..) = source.syntax.expr(m, inner) {
         if c.kind[at] == check.LOCAL {
             let lid = c.target[at]
-            if let Some(sp) = find_scoped_param(em, lid) {
-                return Ok((lookup_local(em, lid), clone(sp.st_var), [ScopedParamSlot(lid)]))
-            }
-            if let Some(slots) = map.get(em.local_closures, lid) {
-                let st_init = state_tuple_value(em, slots)
-                return Ok((lookup_local(em, lid), st_init, clone(slots)))
+            if let Some(slots) = callable_slots(em, lid) {
+                let name = lookup_local(em, lid)
+                if callee == None {
+                    return Ok((take name, state_tuple_value(em, slots), take slots))
+                }
+                let own = slots_outside(slots, callee)
+                let adapted = adapt_callable(
+                    m,
+                    c,
+                    plan,
+                    mut em,
+                    name,
+                    Some(take slots),
+                    own,
+                    callee,
+                    expected_ty,
+                    expr_token(m, e),
+                )?
+                return Ok((adapted, state_tuple_value(em, own), take own))
             }
         }
     }
     let raw = emit_expr(m, c, plan, mut em, e)?
-    let adapted = adapt_stateless_to_stateful(
+    let adapted = adapt_callable(
         m,
         c,
         plan,
         mut em,
         raw,
+        None,
+        [],
+        callee,
         expected_ty,
         expr_token(m, e),
     )?
@@ -3051,12 +3211,9 @@ fn emit_call_value(
     if let Name(..) = source.syntax.expr(m, inner_callee) {
         if c.kind[c_at] == check.LOCAL {
             let lid = c.target[c_at]
-            if find_scoped_param(em, lid) != None {
+            callee_slots = callable_slots(em, lid)
+            if callee_slots != None {
                 callee_val = lookup_local(em, lid)
-                callee_slots = Some([ScopedParamSlot(lid)])
-            } else if let Some(slots) = map.get(em.local_closures, lid) {
-                callee_val = lookup_local(em, lid)
-                callee_slots = Some(clone(slots))
             }
         }
     }
@@ -3110,18 +3267,7 @@ fn emit_call_value(
                 fn_val,
                 st_init,
                 wb,
-            ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[i], param_tys[i])?
-            if let Some(c_slots) = view callee_slots {
-                if slots_overlap(c_slots, wb) {
-                    return Error(refuse_expr(
-                        m,
-                        mut em.lines,
-                        exprs[i],
-                        "closure",
-                        "re-entrant call to a mutating scoped callable is not supported",
-                    ))
-                }
-            }
+            ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[i], param_tys[i], callee_slots)?
             for p in lent {
                 if slots_overlap_place(wb, p) {
                     return Error(refuse_expr(
@@ -3227,7 +3373,7 @@ fn emit_arc_update(
         fn_val,
         st_init,
         wb,
-    ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[1], sig.params[1])?
+    ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[1], sig.params[1], None)?
     if slots_overlap_place(wb, p_h) {
         return Error(refuse_expr(
             m,
@@ -3762,7 +3908,7 @@ fn emit_map_op(
             fn_val,
             st_init,
             wb,
-        ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[2], expr_ty(c, exprs[2]))?
+        ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[2], expr_ty(c, exprs[2]), None)?
         if slots_overlap_place(wb, p_m) {
             return Error(refuse_expr(
                 m,
@@ -3801,7 +3947,7 @@ fn emit_map_op(
             fn_val,
             st_init,
             wb,
-        ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[3], expr_ty(c, exprs[3]))?
+        ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[3], expr_ty(c, exprs[3]), None)?
         if slots_overlap_place(wb, p_m) {
             return Error(refuse_expr(
                 m,
@@ -3900,7 +4046,7 @@ fn emit_call(
                 fn_val,
                 st_init,
                 wb,
-            ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[i], sig.params[i])?
+            ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[i], sig.params[i], None)?
             for p in lent {
                 if slots_overlap_place(wb, p) {
                     return Error(refuse_expr(
@@ -4707,12 +4853,9 @@ fn emit_try(
             if let Name(..) = source.syntax.expr(m, inner_callee) {
                 if c.kind[c_at] == check.LOCAL {
                     let lid = c.target[c_at]
-                    if find_scoped_param(em, lid) != None {
+                    callee_slots = callable_slots(em, lid)
+                    if callee_slots != None {
                         callee_val = lookup_local(em, lid)
-                        callee_slots = Some([ScopedParamSlot(lid)])
-                    } else if let Some(slots) = map.get(em.local_closures, lid) {
-                        callee_val = lookup_local(em, lid)
-                        callee_slots = Some(clone(slots))
                     }
                 }
             }

@@ -27,8 +27,8 @@ module `prove_translate`, `wire.hirsel` as `wire` and `runner.hirsel` as `main`,
   Hirsel programs `real/` and `tight/`, which differ only in their memory limit, and one Lean file
   for each module in `lean/`. It translates each function twice and fails if the two texts differ.
 - `runner compare REAL LEAN…` compares what the two sides printed and lists every difference.
-- `runner probe MEMBER [N]` reads every function of a workspace member and prints what is refused,
-  by construct. With `N` it also writes the Lean it could produce, `N` functions to a file.
+- `runner probe MEMBER [N [FILE…]]` reads every function of a workspace member and prints what is refused,
+  by construct. File names restrict the probe to those sources and print each refusal with its location. With `N` it also writes the Lean it could produce, `N` functions to a file.
 
 ## A run
 
