@@ -317,6 +317,7 @@ fn stage_resident[R, A](
                     pins,
                     true,
                     true,
+                    None,
                     body,
                 )
                 if let CheckedDraft(Prepared(_, _)) = view result {
@@ -1191,20 +1192,41 @@ fn finish_general_ordered_turn(
     } else {
         take outcome
     }
+    let keep: Option[fn(ServeReply) -> bool] = Some(keep_terminal_reply)
     txn.expand_window(mut state)
-    checked_draft(seal_general_draft(
-        take state,
-        tiered_bytes,
-        base,
-        resident,
-        Some(keep_terminal_reply),
-        track,
-        Some(view scratch),
-        false,
-        false,
-        reuse,
-        take final_outcome,
-    ))
+    let decision = txn.check_body_outcome(mut state, take final_outcome, keep, base, resident)
+    match take decision {
+        BodyReady(
+            take value,
+            returned_ok,
+        ) => match txn.seal_prepared(
+            mut state,
+            base,
+            tiered_bytes,
+            false,
+            track,
+            returned_ok,
+            Some(view scratch.prepared),
+        ) {
+            Ok(take prepared) => {
+                if reuse && returned_ok {
+                    txn.release_empty_tx(take state)
+                }
+                Prepared(take value, take prepared)
+            },
+            Error(take problem) => {
+                if let Full(problem) = view problem {
+                    RolledBack(Refused(problem))
+                } else {
+                    DraftFault(take problem)
+                }
+            },
+        },
+        OutOfRoom(problem) => RolledBack(Refused(problem)),
+        BodyAborted(take value) => RolledBack(Aborted(Undone(value: take value, ticket: None))),
+        DuplicateIndex(take name) => RolledBack(Failed(Conflict(take name))),
+        BodyDrifted(take name, take evidence) => Drifted(take name, take evidence),
+    }
 }
 
 fn execute_ordered_turn(
@@ -1275,10 +1297,10 @@ fn execute_ordered_turn(
             fail("unreachable")
         }
         if list.len(output) <= reply_max {
-            match txn.stage_window_row(
+            match txn.stage_ordered_window_owned(
                 mut held,
                 base.streams,
-                Some(view scratch.warm),
+                scratch.warm,
                 track,
                 stream,
                 window,
@@ -1289,7 +1311,7 @@ fn execute_ordered_turn(
                 0u8,
                 output,
             ) {
-                Ok(WindowReady) => {
+                Ok(true) => {
                     if let Some(
                         take prepared,
                     ) = txn.seal_placed(mut held, base, track, scratch.prepared, false, deferral) {
@@ -1301,10 +1323,7 @@ fn execute_ordered_turn(
                     }
                     staged = true
                 },
-                Ok(WindowUnspared) => {
-                    staged = true
-                },
-                Ok(WindowGeneral) => (),
+                Ok(false) => (),
                 Error(take problem) => {
                     stage_err = Some(take problem)
                 },
@@ -1629,6 +1648,7 @@ pub fn replay_draft_at[R, A](
             pins,
             false,
             false,
+            None,
             body,
         ))
     }
@@ -2294,6 +2314,7 @@ fn draft_with[R, A](
         pins,
         false,
         false,
+        None,
         body,
     ))
 }
@@ -2334,35 +2355,6 @@ fn finish_general_draft[R, A](
         txn.release_empty_tx(take state)
         return Untouched(take value)
     }
-    seal_general_draft(
-        take state,
-        tiered_bytes,
-        base,
-        resident,
-        keep_reply,
-        track,
-        scratch,
-        has_attempt,
-        skip_untouched,
-        reuse,
-        take outcome,
-    )
-}
-
-fn seal_general_draft[R, A](
-    take body: txn.TxState[Read],
-    tiered_bytes: u64,
-    base: pages.Roots,
-    resident: u64,
-    keep_reply: Option[fn(A) -> bool],
-    track: core.Cell[txn.TxTrack],
-    scratch: Option[View[OrderedScratch]],
-    has_attempt: bool,
-    skip_untouched: bool,
-    reuse: bool,
-    take outcome: Result[R, A],
-) -> DraftResult[R, A] {
-    let mut state = take body
     let decision = txn.check_body_outcome(mut state, take outcome, keep_reply, base, resident)
     let finished: Finished[R, A] = match take decision {
         BodyReady(take value, returned_ok) => {
@@ -2494,6 +2486,7 @@ fn execute_draft[R, A](
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     skip_untouched: bool,
     reuse: bool,
+    deferral: Option[u64],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> DraftResult[R, A] {
     let checkpoint = match view attempt {
@@ -2544,22 +2537,56 @@ fn execute_draft[R, A](
         let outcome = body(mut draft, writes)
         if let Some(take ended) = replace(mut draft.owned, None) {
             let mut held = take ended
-            let mut sealed: Option[Box[txn.Prepared]] = None
             if reuse && result.is_ok(outcome) {
                 if let Some(lent) = scratch {
-                    sealed = txn.seal_placed(
+                    if let Some(
+                        take prepared,
+                    ) = txn.seal_placed(
                         mut held,
                         base,
                         track,
                         lent.prepared,
                         skip_untouched,
-                        None,
+                        deferral,
+                    ) {
+                        txn.release_empty_owned(lent.cache, take held)
+                        CheckedDraft(Prepared(take outcome, take prepared))
+                    } else {
+                        finish_general_draft(
+                            scope,
+                            draft.store_id,
+                            draft.has_bank,
+                            tiered_bytes,
+                            base,
+                            start.resident,
+                            keep_reply,
+                            track,
+                            scratch,
+                            option.is_some(attempt),
+                            skip_untouched,
+                            reuse,
+                            take held,
+                            take outcome,
+                        )
+                    }
+                } else {
+                    finish_general_draft(
+                        scope,
+                        draft.store_id,
+                        draft.has_bank,
+                        tiered_bytes,
+                        base,
+                        start.resident,
+                        keep_reply,
+                        track,
+                        scratch,
+                        option.is_some(attempt),
+                        skip_untouched,
+                        reuse,
+                        take held,
+                        take outcome,
                     )
                 }
-            }
-            if let (Some(take prepared), Some(lent)) = (take sealed, scratch) {
-                txn.release_empty_owned(lent.cache, take held)
-                CheckedDraft(Prepared(take outcome, take prepared))
             } else {
                 finish_general_draft(
                     scope,
