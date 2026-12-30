@@ -49,9 +49,12 @@ digits, least significant first.
 Linux uses clone with CLONE_PIDFD and SIGCHLD, which container filters
 that refuse clone3 still allow. The helper probes confined opens,
 credentials, close_range, no-new-privileges and pidfd waits before READY.
-It blocks signals and resets their dispositions before READY. It runs as a
-subreaper, checks procfs for adopted children on SIGCHLD and release, and sets
-PDEATHSIG on the direct child before checking its parent again. For a launch,
+It blocks signals, resets their dispositions and sets no-new-privileges on
+itself before READY, and its children inherit all three. It runs as a
+subreaper and reads the list of adopted children from one open procfs file
+on SIGCHLD and release. A child calls setsid, discards the terminal signals
+that reached it before that, sets PDEATHSIG, checks its parent again and
+unblocks signals just before exec. For a launch,
 CLONE_VM and CLONE_VFORK suspend the single supervisor thread until exec or
 exit. The child has a private descriptor table and writes setup failures
 into shared scratch. The supervisor reaps a failed launch before replying.
@@ -74,8 +77,9 @@ starts any image.
 
 Frames use a little-endian u32 body size followed by a byte tag and fields.
 Integers below are little-endian. A string has a u32 byte count. Each vector
-has a u64 element count. A received descriptor batch belongs to byte zero of
-the prefix. The transport limit is four. Each operation has a stricter count.
+has a u64 element count. A received descriptor batch belongs to the first
+13 bytes of a frame, which is the length of the shortest one. The transport
+limit is four. Each operation has a stricter count.
 
 | Tag | Body after tag | Rights |
 | --- | --- | --- |
