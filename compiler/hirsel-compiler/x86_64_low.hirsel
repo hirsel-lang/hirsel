@@ -439,6 +439,333 @@ fn turn_op(mut a: Asm, dst: u8, src: u8, count: u8, wide: bool) -> Result[(), En
     byte(mut a, count)
 }
 
+// What a register holds of a byte or a half word that is being turned, `n` below its width.
+type TurnPart: plain + key =
+    WholeWord
+    | WordUp(u64)
+    // `n` up, with nothing left above the width.
+    | HighPart(u64)
+    // `n` down.
+    | LowPart(u64)
+    // Turned left by `n`, with bits left above the width.
+    | TurnedPart(u64)
+
+// A byte or a half word turned left. It stands for the ops before `end` and leaves other words
+// in the registers `dead`. `src` must be clear above `width` bytes. `stored` is past the store
+// that is the one reader of what is above the width.
+type SmallTurn {
+    end: u64,
+    dst: u8,
+    src: u8,
+    left: u8,
+    width: u8,
+    dead: u64,
+    stored: Option[u64],
+}
+
+fn turn_part(
+    src: u8,
+    first: Option[(u8, TurnPart)],
+    second: Option[(u8, TurnPart)],
+    r: u8,
+) -> Option[TurnPart] {
+    if let Some((x, part)) = first && x == r {
+        return Some(part)
+    }
+    if let Some((x, part)) = second && x == r {
+        return Some(part)
+    }
+    if r == src {
+        Some(WholeWord)
+    } else {
+        None
+    }
+}
+
+// Two shifts of one short word that are joined, as `width` bytes turned.
+fn small_turn(ops: List[machine.Op], j: u64, width: u8) -> Option[SmallTurn] {
+    let bits: u64 = int.widen(width) * 8
+    let src = if let Some((d, s)) = word_move(ops, j) && d != s {
+        s
+    } else if let machine.ShiftImm(
+        op: machine.ShiftLeft | machine.ShiftRight,
+        dst: d,
+        ..,
+    ) = ops[j] {
+        d
+    } else {
+        return None
+    }
+    let mut first: Option[(u8, TurnPart)] = None
+    let mut second: Option[(u8, TurnPart)] = None
+    let mut last = j
+    let mut at = j
+    for _ in 0u64 .. 8 {
+        if at >= list.len(ops) {
+            return None
+        }
+        let (d, part) = if let Some((d, s)) = word_move(ops, at) {
+            (d, turn_part(src, first, second, s)?)
+        } else if let machine.ShiftImm(op: op, dst: d, count: c) = ops[at] {
+            let n: u64 = int.widen(c)
+            let was = turn_part(src, first, second, d)?
+            let part = if op == machine.ShiftLeft && was == WholeWord && n > 0 && n < 64 {
+                WordUp(n)
+            } else if op == machine.ShiftRight && was == WholeWord && n > 0 && n < bits {
+                LowPart(n)
+            } else if let WordUp(m) = was && op == machine.ShiftRight && n == 64 - bits && m > n {
+                HighPart(m - n)
+            } else {
+                return None
+            }
+            (d, part)
+        } else if let machine.Extend(
+            dst: d,
+            src: s,
+            width: w,
+            signed: false,
+        ) = ops[at] && w == width {
+            let was = turn_part(src, first, second, s)?
+            if let TurnedPart(n) = was {
+                return small_turned(
+                    ops,
+                    at,
+                    SmallTurn(
+                        end: at + 1,
+                        dst: d,
+                        src: src,
+                        left: ir.narrow(n),
+                        width: width,
+                        dead: turn_words(first, second) & ~reg_bit(d),
+                        stored: None,
+                    ),
+                )
+            }
+            if let WordUp(n) = was && n < bits {
+                (d, HighPart(n))
+            } else {
+                return None
+            }
+        } else if let machine.Arith(op: machine.Or, dst: d, src: s) = ops[at] {
+            let (x, y) = (turn_part(src, first, second, d)?, turn_part(src, first, second, s)?)
+            let (up, m) = if let LowPart(m) = y {
+                (x, m)
+            } else if let LowPart(m) = x {
+                (y, m)
+            } else {
+                return None
+            }
+            let part = if up == HighPart(bits - m) {
+                HighPart(bits - m)
+            } else if up == WordUp(bits - m) {
+                TurnedPart(bits - m)
+            } else {
+                return None
+            }
+            if let HighPart(n) = part {
+                return small_turned(
+                    ops,
+                    at,
+                    SmallTurn(
+                        end: at + 1,
+                        dst: d,
+                        src: src,
+                        left: ir.narrow(n),
+                        width: width,
+                        dead: turn_words(first, second) & ~reg_bit(d),
+                        stored: None,
+                    ),
+                )
+            }
+            (d, part)
+        } else if let machine.StoreAt(src: s, at: x, width: w) = ops[at] && w <= width {
+            let TurnedPart(n) = turn_part(src, first, second, s)? else {
+                return None
+            }
+            let words = turn_words(first, second)
+            if x.base != machine.NO_REG && x.base < 16 && words & reg_bit(x.base) != 0
+                || x.index != machine.NO_REG && x.index < 16 && words & reg_bit(x.index) != 0 {
+                return None
+            }
+            return small_turned(
+                ops,
+                last,
+                SmallTurn(
+                    end: last + 1,
+                    dst: s,
+                    src: src,
+                    left: ir.narrow(n),
+                    width: width,
+                    dead: words & ~reg_bit(s),
+                    stored: Some(at + 1),
+                ),
+            )
+        } else {
+            return None
+        }
+        if d >= 16 {
+            return None
+        }
+        if let Some((x, _)) = first && x != d {
+            if let Some((y, _)) = second && y != d {
+                return None
+            }
+            second = Some((d, part))
+        } else {
+            first = Some((d, part))
+        }
+        last = at
+        at = past(ops, at + 1)
+    }
+    None
+}
+
+fn small_turned(ops: List[machine.Op], last: u64, t: SmallTurn) -> Option[SmallTurn] {
+    if t.dst >= 16 || t.src >= 16 || !flags_dead(ops, last) {
+        return None
+    }
+    Some(t)
+}
+
+fn turn_words(first: Option[(u8, TurnPart)], second: Option[(u8, TurnPart)]) -> u64 {
+    let mut words = 0u64
+    if let Some((r, _)) = first {
+        words = words | reg_bit(r)
+    }
+    if let Some((r, _)) = second {
+        words = words | reg_bit(r)
+    }
+    words
+}
+
+// Turn the low `width` bytes of `dst` left, leaving those above.
+fn small_turn_op(mut a: Asm, dst: u8, left: u8, width: u8) -> Result[(), EncodeFault] {
+    if width == 1 {
+        low_op(mut a, [0xC0], 0, dst, false, true)?
+    } else {
+        start(mut a)
+        byte(mut a, 0x66)?
+        if dst >= 8 {
+            byte(mut a, 0x41)?
+        }
+        byte(mut a, 0xC1)?
+        byte(mut a, modrm(3, 0, dst))?
+    }
+    byte(mut a, left)
+}
+
+fn emit_small_turn(mut a: Asm, t: SmallTurn) -> Result[(), EncodeFault] {
+    if t.dst != t.src {
+        low_op(mut a, [0x89], t.src, t.dst, false, false)?
+    }
+    small_turn_op(mut a, t.dst, t.left, t.width)
+}
+
+// The registers clear in `high` after op `k`, of those clear before it.
+fn clear_after(p: machine.Plan, ops: List[machine.Op], k: u64, high: u64, clear: u64) -> u64 {
+    let o = ops[k]
+    if silent(o) {
+        return clear
+    }
+    let kept = clear & ~reg_effect(p, ops, k).1
+    let (d, holds) = if let Some((d, s)) = word_move(ops, k) {
+        (d, clear & reg_bit(s) != 0)
+    } else if let machine.Arith(op: op, dst: d, src: s) = o && d < 16 && s < 16 {
+        let (x, y) = (clear & reg_bit(d) != 0, clear & reg_bit(s) != 0)
+        (
+            d,
+            op == machine.And && (x || y)
+                || (op == machine.Or || op == machine.Xor) && x && y
+                || op == machine.Xor && d == s,
+        )
+    } else if let machine.Select(dst: d, src: s, ..) = o && d < 16 && s < 16 {
+        (d, clear & reg_bit(d) != 0 && clear & reg_bit(s) != 0)
+    } else if let machine.ArithImm(op: op, dst: d, imm: n) = o && d < 16 {
+        let word: u64 = int.truncate(int.widen::[i32, i64](n))
+        (
+            d,
+            clear_source(o, d, high)
+                || clear & reg_bit(d) != 0
+                    && (
+                        op == machine.And
+                            || (op == machine.Or || op == machine.Xor) && word & high == 0
+                    ),
+        )
+    } else if let machine.ShiftImm(op: machine.ShiftRight, dst: d, ..) = o && d < 16 {
+        (d, clear_source(o, d, high) || clear & reg_bit(d) != 0)
+    } else if let machine.Imm(dst: d, ..)
+        | machine.LoadNarrow(dst: d, ..)
+        | machine.LoadAt(dst: d, ..)
+        | machine.Extend(dst: d, ..) = o && d < 16 {
+        (d, clear_source(o, d, high))
+    } else {
+        return kept
+    }
+    if holds {
+        kept | reg_bit(d)
+    } else {
+        kept
+    }
+}
+
+const CLEAR_ROUNDS: u64 = 8
+
+// The registers clear in `high` where each block starts, whichever way it is reached.
+fn clear_entries(p: machine.Plan, high: u64) -> List[u64] {
+    let n = list.len(p.blocks)
+    let mut ins: List[u64] = ir.empty_list()
+    ir.fill(mut ins, n, 0xFFFF)
+    let named = arrivals(p)
+    for i in 0u64 .. n {
+        if i == 0 || named[i] == 0 && departs(p.blocks[i - 1].ops) {
+            ins[i] = 0
+        }
+    }
+    for _ in 0u64 .. CLEAR_ROUNDS {
+        let mut changed = false
+        for i in 0u64 .. n {
+            let ops = view p.blocks[i].ops
+            let mut clear = ins[i]
+            for k in 0u64 .. list.len(ops) {
+                if let machine.Branch(to: t, ..)
+                    | machine.Jump(to: t)
+                    | machine.TaskGuard(to: t, ..) = ops[k] && t < n && ins[t] & ~clear != 0 {
+                    ins[t] = ins[t] & clear
+                    changed = true
+                }
+                clear = clear_after(p, ops, k, high, clear)
+            }
+            if i + 1 < n && !departs(ops) && ins[i + 1] & ~clear != 0 {
+                ins[i + 1] = ins[i + 1] & clear
+                changed = true
+            }
+        }
+        if !changed {
+            return ins
+        }
+    }
+    ir.clear(mut ins)
+    ir.fill(mut ins, n, 0)
+    ins
+}
+
+// Whether register `r` is clear in `high` before op `j` of block `i`. `entries` keeps what
+// `clear_entries` found.
+fn clear_before(p: machine.Plan, mut entries: List[u64], i: u64, j: u64, r: u8, high: u64) -> bool {
+    let ops = view p.blocks[i].ops
+    if bits_clear(p, ops, j, r, high) {
+        return true
+    }
+    if list.is_empty(entries) {
+        entries = clear_entries(p, high)
+    }
+    let mut clear = entries[i]
+    for k in 0u64 .. j {
+        clear = clear_after(p, ops, k, high, clear)
+    }
+    clear & reg_bit(r) != 0
+}
+
 // A shift whose count is masked to its own width, which the instruction does already. It
 // stands for the ops before `end` and leaves other words in the registers `dead`.
 type MaskedShift {

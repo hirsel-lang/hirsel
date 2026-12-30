@@ -4381,11 +4381,12 @@ fn valid_movbe_sum(x: machine.Sum) -> bool {
     true
 }
 
-// Load `reg` from `x` with its bytes swapped, or store it there so.
+// Load the low `width` bytes of `reg` from `x` with them swapped, or store them there so. Two
+// bytes loaded leave those above.
 fn movbe_op(
     mut a: Asm,
     store: bool,
-    wide: bool,
+    width: u8,
     reg: u8,
     x: machine.Sum,
 ) -> Result[(), EncodeFault] {
@@ -4406,13 +4407,16 @@ fn movbe_op(
         2
     }
     start(mut a)
+    if width == 2 {
+        byte(mut a, 0x66)?
+    }
     let scaled = x.index != machine.NO_REG
     let high: u8 = if scaled && x.index >= 8 {
         2
     } else {
         0
     }
-    let prefix = rex(wide, reg, base) | high
+    let prefix = rex(width == 8, reg, base) | high
     if prefix != 0x40 {
         byte(mut a, prefix)?
     }
@@ -4516,8 +4520,8 @@ fn swapped_store(ops: List[machine.Op], j: u64, limit: u64, input_at: u64) -> Op
 // swapped in its own register.
 fn swapped_store_op(mut a: Asm, t: SwappedStore, v3: bool, spent: bool) -> Result[(), EncodeFault] {
     let wide = t.width == 8
-    if v3 && t.width >= 4 && valid_movbe_sum(t.x) {
-        return movbe_op(mut a, true, wide, t.src, t.x)
+    if v3 && valid_movbe_sum(t.x) {
+        return movbe_op(mut a, true, t.width, t.src, t.x)
     }
     let r = if spent && t.x.base != t.src && t.x.index != t.src {
         t.src
@@ -4527,9 +4531,10 @@ fn swapped_store_op(mut a: Asm, t: SwappedStore, v3: bool, spent: bool) -> Resul
     if r != t.src {
         low_op(mut a, [0x89], t.src, r, wide, false)?
     }
-    low_op(mut a, [0x0F], 1, r, wide, false)?
     if t.width == 2 {
-        shift_low(mut a, r, 16)?
+        small_turn_op(mut a, r, 8, 2)?
+    } else {
+        low_op(mut a, [0x0F], 1, r, wide, false)?
     }
     store_at_op(mut a, r, t.x, t.width)
 }
@@ -6778,6 +6783,8 @@ fn encode_entry_with(
     clean_index = 0
     let mut op_base = 0u64
     let mut incoming: List[u64] = []
+    let mut clear_halves: List[u64] = []
+    let mut clear_bytes: List[u64] = []
     let mut follows: List[bool] = []
     let mut carry: Option[u64] = None
     // The last comparison made and where the jumps after it end, while the flags are still its.
@@ -7181,6 +7188,43 @@ fn encode_entry_with(
                     }
                     if live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0 {
                         emit_put_bit(mut a, t)?
+                        held = None
+                        copied = None
+                        stored = None
+                        resume = t.end
+                        zero = None
+                        zero_regs = 0
+                        continue
+                    }
+                }
+                let small = match small_turn(blk.ops, j, 2) {
+                    Some(t) => Some(t),
+                    None => small_turn(blk.ops, j, 1),
+                }
+                if let Some(
+                    t,
+                ) = small && t.end <= table_at
+                    && (input_at < j || input_at >= t.end)
+                    && (run_index >= list.len(runs) || runs[run_index].first >= first + t.end) {
+                    if list.is_empty(ins) {
+                        find_live_ins(p, mut ins, mut scratch)
+                    }
+                    let spent = match t.stored {
+                        Some(end) => {
+                            live_at(p, ins, mut scratch.tail, i, end) & reg_bit(t.dst) == 0
+                        }
+                        None => true,
+                    }
+                    if spent
+                        && live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0
+                        && (
+                            if t.width == 2 {
+                                clear_before(p, mut clear_halves, i, j, t.src, ~0xFFFFu64)
+                            } else {
+                                clear_before(p, mut clear_bytes, i, j, t.src, ~0xFFu64)
+                            }
+                        ) {
+                        emit_small_turn(mut a, t)?
                         held = None
                         copied = None
                         stored = None
@@ -7877,8 +7921,13 @@ fn encode_entry_with(
                             if dst != s1 {
                                 low_op(mut a, [0x89], s1, dst, false, false)?
                             }
-                            bswap32(mut a, dst)?
-                            shift_low(mut a, dst, rest)?
+                            if rest == 16
+                                && clear_before(p, mut clear_halves, i, j, s1, ~0xFFFFu64) {
+                                small_turn_op(mut a, dst, 8, 2)?
+                            } else {
+                                bswap32(mut a, dst)?
+                                shift_low(mut a, dst, rest)?
+                            }
                             held = None
                             copied = None
                             stored = None
@@ -8063,7 +8112,17 @@ fn encode_entry_with(
                             if mb.dead_mask == 0
                                 || live_at(p, ins, mut scratch.tail, i, mb.end) & mb.dead_mask
                                     == 0 {
-                                movbe_op(mut a, false, mb.wide, mb.dst, mb.x)?
+                                movbe_op(
+                                    mut a,
+                                    false,
+                                    if mb.wide {
+                                        8
+                                    } else {
+                                        4
+                                    },
+                                    mb.dst,
+                                    mb.x,
+                                )?
                                 if mb.uses_field {
                                     field = None
                                 }
