@@ -2081,6 +2081,7 @@ type NanKind =
     | NanPair(dst: u8)
     | NanXmmStore(dst: u8, xmm: u8)
     | NanMemStore(dst: u8, at: machine.Sum)
+    | NanStores(first: u8, at: machine.Sum, second: u8, then: machine.Sum)
 
 type NanStub {
     at: At,
@@ -2222,6 +2223,14 @@ fn close_nan_stub(mut a: Asm, s: NanStub) -> Result[(), EncodeFault] {
         NanMemStore(dst: d, at: x) => {
             mov_imm(mut a, true, d, 0x7ff8000000000000)?
             store_at_op(mut a, d, x, 8)?
+        }
+        // In the order the program stores them, for the two places may be one. The second
+        // value is never in the scratch register the first is made canonical in.
+        NanStores(first: y, at: x, second: z, then: t) => {
+            canon_insns(mut a, true, machine.XMM0, y + 16)?
+            xmm_store_q(mut a, 0, x)?
+            canon_insns(mut a, true, machine.XMM0, z + 16)?
+            xmm_store_q(mut a, 0, t)?
         }
     }
     jump_back(mut a, s.back)
@@ -2639,6 +2648,222 @@ fn float_store(ops: List[machine.Op], j: u64) -> Option[FloatStore] {
     }
 }
 
+// The register a stored result is computed in, one of its operands' where that dies or `spare`,
+// and the operands in the order that suits it.
+fn store_operands(f: FloatStore, live: u64, spare: u8) -> (u8, u8, u8) {
+    if live & reg_bit(f.left) == 0 {
+        (f.left - 16, f.left, f.right)
+    } else if f.at_src == None
+        && (f.op == machine.FAdd || f.op == machine.FMul)
+        && live & reg_bit(f.right) == 0 {
+        (f.right - 16, f.right, f.left)
+    } else {
+        (spare, f.left, f.right)
+    }
+}
+
+fn stored_math(mut a: Asm, f: FloatStore, z: u8, left: u8, right: u8) -> Result[(), EncodeFault] {
+    match f.at_src {
+        Some(src_sum) => memory_float(mut a, f.op, true, z, left, src_sum)?,
+        None => {
+            let _ = float_result(mut a, f.op, true, z, left - 16, right - 16)?
+        }
+    }
+    Ok(())
+}
+
+// A double tested for NaN and stored: the result of `math`, or what register `value` holds.
+// `dst` is the general register the plan carries it in, dead after the store.
+type TestedStore {
+    math: Option[FloatStore],
+    dst: u8,
+    value: u8,
+    at: machine.Sum,
+    store: u64,
+}
+
+fn tested_store(ops: List[machine.Op], j: u64) -> Option[TestedStore] {
+    if let machine.CanonFloat(wide: wide, dst: d, src: s) = ops[j] {
+        if !wide || d >= 16 || s <= machine.XMM1 || s > machine.XMM15 {
+            return None
+        }
+        let (x, store, _) = xmm_store_address(ops, j, d, None, None)?
+        return Some(TestedStore(math: None, dst: d, value: s, at: x, store: store))
+    }
+    let f = float_store(ops, j)?
+    Some(TestedStore(math: Some(f), dst: f.dst, value: machine.XMM0, at: f.at, store: f.store))
+}
+
+// Arithmetic on doubles or singles that one SSE2 instruction does.
+fn plain_math(op: machine.FloatOp) -> bool {
+    if let machine.FAdd | machine.FSub | machine.FMul | machine.FDiv | machine.FSqrt = op {
+        true
+    } else {
+        false
+    }
+}
+
+// Whether two doubles reached from the same registers cannot share a byte.
+fn doubles_apart(x: machine.Sum, y: machine.Sum) -> bool {
+    let from: i64 = int.widen(x.offset)
+    let to: i64 = int.widen(y.offset)
+    x.base == y.base
+        && x.index == y.index
+        && x.shift == y.shift
+        && (from - to >= 8 || to - from >= 8)
+}
+
+fn bank_value(r: u8) -> bool {
+    r > machine.XMM1 && r <= machine.XMM15
+}
+
+// Whether `o` can run before a store at `at` that the plan puts first, leaving register `kept`
+// alone: it computes in the bank, cannot fail, and reads no byte the store writes.
+fn before_store(o: machine.Op, at: machine.Sum, kept: u8) -> bool {
+    if let machine.Float(op: op, dst: d, left: l, right: r, ..) = o {
+        return plain_math(op) && bank_value(d) && d != kept && bank_value(l) && bank_value(r)
+    }
+    if let machine.FloatAt(op: op, wide: wide, dst: d, left: l, at: x) = o {
+        return plain_math(op)
+            && wide
+            && bank_value(d)
+            && d != kept
+            && bank_value(l)
+            && doubles_apart(x, at)
+    }
+    if let machine.LoadAt(dst: d, at: x, width: 8, ..) = o {
+        return bank_value(d) && d != kept && doubles_apart(x, at)
+    }
+    if let machine.Imm(dst: d, ..) = o {
+        return bank_value(d) && d != kept
+    }
+    false
+}
+
+// How far past a tested store another may lie and share its test.
+const STORE_PAIR_REACH: u64 = 24
+
+// The tested store after `t`, and where it starts, when all between the two can run before `t`
+// is stored. `kept` holds the value `t` stores.
+fn next_store(
+    ops: List[machine.Op],
+    t: TestedStore,
+    kept: u8,
+    last: u64,
+) -> Option[(u64, TestedStore)] {
+    for k in t.store + 1 .. order.min(last, t.store + 1 + STORE_PAIR_REACH) {
+        if let Some(next) = tested_store(ops, k) {
+            if next.store >= last {
+                return None
+            }
+            if let Some(f) = next.math {
+                if let Some(x) = f.at_src && !doubles_apart(x, t.at) {
+                    return None
+                }
+            }
+            return Some((k, next))
+        }
+        if let machine.Origin(..) | machine.Define(..) = ops[k] {
+            continue
+        }
+        if !before_store(ops[k], t.at, kept) {
+            return None
+        }
+    }
+    None
+}
+
+// Two tested stores under one comparison, which is unordered when either value is a NaN. Both
+// values are computed first, then both stored. Returns the index past the second store.
+fn emit_store_pair(
+    mut a: Asm,
+    p: machine.Plan,
+    at: At,
+    t: TestedStore,
+    last: u64,
+    origins: List[ir.Origin],
+    ins: List[u64],
+    mut scratch: BackendScratch,
+    mut nans: List[NanStub],
+) -> Result[Option[u64], EncodeFault] {
+    let ops = view p.blocks[at.block].ops
+    if t.store >= last {
+        return Ok(None)
+    }
+    let live = live_at(p, ins, mut scratch.tail, at.block, t.store + 1)
+    let (y, left, right) = match t.math {
+        Some(f) => store_operands(f, live, 0),
+        None => (t.value - 16, t.value, t.value),
+    }
+    // Without three-operand forms the math between the stores borrows the scratch registers.
+    if live & reg_bit(t.dst) != 0 || y == 0 && !a.v3 {
+        return Ok(None)
+    }
+    let Some((k, next)) = next_store(ops, t, y + 16, last) else {
+        return Ok(None)
+    }
+    let after = live_at(p, ins, mut scratch.tail, at.block, next.store + 1)
+    if after & (reg_bit(next.dst) | reg_bit(machine.XMM0) | reg_bit(machine.XMM1)) != 0 {
+        return Ok(None)
+    }
+    if let Some(f) = t.math {
+        stored_math(mut a, f, y, left, right)?
+    }
+    for m in at.op + 1 .. k {
+        if let machine.Origin(inst: oi) = ops[m] {
+            member.mark_row(mut a.rows, list.len(a.bytes), member.inst_place(origins, oi))
+        } else if m > t.store {
+            emit_before_store(mut a, p, At(block: at.block, op: m), ops[m])?
+        }
+    }
+    let z = match next.math {
+        Some(f) => {
+            let (z, left, right) = store_operands(f, after | reg_bit(y + 16), 1)
+            stored_math(mut a, f, z, left, right)?
+            z
+        }
+        None => next.value - 16,
+    }
+    let row = a.rows[list.len(a.rows) - 1].at
+    ucomis(mut a, true, y, z)?
+    start(mut a)
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x8A)?
+    let field = list.len(a.bytes)
+    le32(mut a, 0)?
+    xmm_store_q(mut a, y, t.at)?
+    xmm_store_q(mut a, z, next.at)?
+    ir.push(
+        mut nans,
+        NanStub(
+            at: at,
+            kind: NanStores(first: y, at: t.at, second: z, then: next.at),
+            row: row,
+            field: field,
+            back: list.len(a.bytes),
+        ),
+    )
+    Ok(Some(next.store + 1))
+}
+
+fn emit_before_store(
+    mut a: Asm,
+    p: machine.Plan,
+    at: At,
+    o: machine.Op,
+) -> Result[(), EncodeFault] {
+    if let machine.Float(op: fo, wide: w, dst: d, left: l, right: r) = o {
+        return float_insns(mut a, fo, w, d, l, r)
+    }
+    if let machine.FloatAt(op: fo, wide: w, dst: d, left: l, at: x) = o {
+        return memory_float(mut a, fo, w, d - 16, l, x)
+    }
+    if let machine.Define(..) = o {
+        return Ok(())
+    }
+    op(mut a, p, at, o)
+}
+
 fn emit_float_store(
     mut a: Asm,
     ops: List[machine.Op],
@@ -2650,21 +2875,8 @@ fn emit_float_store(
     mut nans: List[NanStub],
 ) -> Result[(), EncodeFault] {
     let row = a.rows[list.len(a.rows) - 1].at
-    let (z, left, right) = if live & reg_bit(f.left) == 0 {
-        (f.left - 16, f.left, f.right)
-    } else if f.at_src == None
-        && (f.op == machine.FAdd || f.op == machine.FMul)
-        && live & reg_bit(f.right) == 0 {
-        (f.right - 16, f.right, f.left)
-    } else {
-        (0u8, f.left, f.right)
-    }
-    match f.at_src {
-        Some(src_sum) => memory_float(mut a, f.op, true, z, left, src_sum)?,
-        None => {
-            let _ = float_result(mut a, f.op, true, z, left - 16, right - 16)?
-        }
-    }
+    let (z, left, right) = store_operands(f, live, 0)
+    stored_math(mut a, f, z, left, right)?
     ucomis(mut a, true, z, z)?
     start(mut a)
     byte(mut a, 0x0F)?
@@ -6999,7 +7211,39 @@ fn encode_entry_with(
                             continue
                         }
                     }
-                    machine.Float(..) | machine.FloatAt(..) => {
+                    machine.Float(..) | machine.FloatAt(..) | machine.CanonFloat(..) => {
+                        if let Some(
+                            t,
+                        ) = tested_store(blk.ops, j) && frame == None && field == None {
+                            if list.is_empty(ins) {
+                                find_live_ins(p, mut ins, mut scratch)
+                            }
+                            let mut last = order.min(pops, order.min(table_at, input_at))
+                            if run_index < list.len(runs) {
+                                last = order.min(last, runs[run_index].first - first)
+                            }
+                            if let Some(
+                                end,
+                            ) = emit_store_pair(
+                                mut a,
+                                p,
+                                At(block: i, op: j),
+                                t,
+                                last,
+                                origins,
+                                ins,
+                                mut scratch,
+                                mut nans,
+                            )? {
+                                held = None
+                                copied = None
+                                stored = None
+                                resume = end
+                                zero = None
+                                zero_regs = 0
+                                continue
+                            }
+                        }
                         if let Some(f) = float_store(blk.ops, j) {
                             if list.is_empty(ins) {
                                 find_live_ins(p, mut ins, mut scratch)
@@ -7056,7 +7300,6 @@ fn encode_entry_with(
                         | machine.Shift(..)
                         | machine.ShiftImm(..)
                         | machine.Float(..)
-                        | machine.CanonFloat(..)
                         | machine.FloatAt(..)
                         | machine.FloatFlags(..)
                         | machine.Pack(..)
