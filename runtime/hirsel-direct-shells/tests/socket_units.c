@@ -1172,6 +1172,82 @@ static uint8_t socket_ahead_of_compute(Word ctx, Word cfg, Word out) {
 
 // Full step windows must count their 65,536 steps in poll_turn (both child and root,
 // via step_out and work_steps) and in IdleTask.spent (take_turn's 16,384-step bound).
+// A computing sibling still gets its turn beside sockets that never run dry. Each
+// service answers the one before it, so all but one of the connections stay ready.
+// A lower tier waits at most 16,384 steps, and each wake counts as 32.
+enum { BUSY_CONNS = 32, BUSY_TOTAL = 4096, BUSY_GAP = 2 * 16384 / 32 };
+static int busy_peers[BUSY_CONNS];
+static Word busy_keys[BUSY_CONNS];
+static unsigned busy_served, busy_previous, busy_turn, busy_gap;
+
+static uint8_t busy_socket(Word ctx, Word *result, Word *input) {
+    unsigned idx = (unsigned)*input;
+    Word key = busy_keys[idx];
+    ok(hirsel_core_net_split(ctx, key, 0));
+    for (;;) {
+        char byte = 0;
+        Buffer buf = {&byte, 0, 1}, data = {"a", 1, 1}, none = {"", 0, 0};
+        if (!ok(hirsel_core_host_recv_bounded(ctx, key | 1, &buf, 1, 1, 3, nanos() + 10000000000, 0))) break;
+        if (++busy_served < BUSY_TOTAL) {
+            assert(ok(hirsel_core_host_send_pair(ctx, key | 2, &data, &none, 0, 0, 0, 0)) == 1);
+            if (busy_previous < BUSY_CONNS) {
+                assert(recv(busy_peers[busy_previous], &byte, 1, 0) == 1);
+                assert(send(busy_peers[busy_previous], "a", 1, MSG_NOSIGNAL) == 1);
+            }
+            busy_previous = idx;
+        } else if (busy_served == BUSY_TOTAL) {
+            for (unsigned i = 0; i < BUSY_CONNS; ++i) assert(!shutdown(busy_peers[i], SHUT_RDWR));
+        }
+    }
+    leave(ctx, key);
+    *result = 0;
+    return 0;
+}
+
+static uint8_t busy_compute(Word ctx, Word *result, Word *input) {
+    (void)input;
+    while (busy_served < BUSY_TOTAL) {
+        ((Word *)ctx)[2] = (Word)-1;
+        assert(!hirsel_core_step_out(ctx, 0));
+        if (busy_served - busy_turn > busy_gap) busy_gap = busy_served - busy_turn;
+        busy_turn = busy_served;
+    }
+    *result = 0;
+    return 0;
+}
+
+static uint8_t compute_beside_sockets(Word ctx, Word cfg, Word out) {
+    (void)out;
+    uint16_t port;
+    int accepting = listener(&port), on = 1;
+    busy_served = busy_turn = busy_gap = 0;
+    busy_previous = BUSY_CONNS;
+    Word tasks[BUSY_CONNS + 1], res = 0;
+    for (unsigned i = 0; i < BUSY_CONNS; ++i) {
+        busy_keys[i] = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+        busy_peers[i] = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+        assert(busy_peers[i] >= 0 && !setsockopt(busy_peers[i], IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
+        assert(send(busy_peers[i], "a", 1, MSG_NOSIGNAL) == 1);
+    }
+    close(accepting);
+    for (Word i = 0; i <= BUSY_CONNS; ++i) {
+        Spawn s = hirsel_core_spawn(ctx, 10, 65536, &i, i < BUSY_CONNS ? busy_socket : busy_compute, words, 0);
+        assert(s.task && !s.status);
+        tasks[i] = s.task;
+    }
+    for (unsigned i = 0; i <= BUSY_CONNS; ++i) {
+        Join j = hirsel_core_join(ctx, tasks[i], &res, 0);
+        assert(!j.kind && !j.status && !j.causes);
+    }
+    for (unsigned i = 0; i < BUSY_CONNS; ++i) close(busy_peers[i]);
+    if (busy_gap > BUSY_GAP) {
+        fprintf(stderr, "compute_beside_sockets: %u services without a computing turn (want <= %u)\n", busy_gap, BUSY_GAP);
+        abort();
+    }
+    assert(!hirsel_core_live_sockets(cfg));
+    return 0;
+}
+
 static Word fw_sock_key;
 static int fw_peer_fd;
 static atomic_uint fw_parked, fw_woke;
@@ -1375,6 +1451,7 @@ int main(void) {
     assert(!hirsel_core_os_run(input, 0, burst_cohort_fairness));
     assert(!hirsel_core_os_run(single, 0, even_socket_service));
     assert(!hirsel_core_os_run(single, 0, socket_ahead_of_compute));
+    assert(!hirsel_core_os_run(single, 0, compute_beside_sockets));
     assert(!hirsel_core_os_run(single, 0, full_window_poll_count));
     assert(!hirsel_core_os_run(input, 0, exercise));
     ended(left_open);
