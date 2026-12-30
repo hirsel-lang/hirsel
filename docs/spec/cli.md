@@ -3490,7 +3490,12 @@ so it reuses whatever an earlier attempt published.
 Local `check`, `test`, and compatible `build` requests may reuse a
 resident workspace checker. Hirsel keeps a per-user registry below the cache
 directory and evicts the longest-idle workspace checker before exceeding the
-default cap of four. Publisher daemons use a separate key and are never evicted.
+default cap of four. Evicting an entry whose checker is already gone starts no
+process. Publisher daemons use a separate key and are never evicted.
+
+A request that no checker answers is compiled by the command itself, with the
+same result. `HIRSEL_RESIDENT_TRACE=1` says on standard error which happened:
+`hirsel: resident pid N`, or `hirsel: no resident answered: ` and the reason.
 
 With or without resident workspace checkers, a build hands what it saves to a
 publisher daemon, and saves it before it ends if no publisher takes it.

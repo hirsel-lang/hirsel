@@ -748,6 +748,7 @@ fn compile_local(
     mut cycle: Cycle,
     refreshed: bool,
     acquired_ns: u64,
+    mut why: String,
 ) -> Option[driver.Served] waits {
     if cycle.replan || !simple(commands, request) {
         return None
@@ -765,6 +766,7 @@ fn compile_local(
             mut item,
             refreshed,
             acquired_ns,
+            mut why,
         )
     }
     None
@@ -781,7 +783,9 @@ fn compile_item(
     mut item: Selection,
     refreshed: bool,
     acquired_ns: u64,
+    mut why: String,
 ) -> Option[driver.Served] waits {
+    why = "the request needs a separate compile"
     let path = driver.member(request)?
     let name = view item.member
     let named = named_launcher(d, launcher, root, path, name)?
@@ -844,6 +848,7 @@ fn compile_item(
     } else {
         prepared_run.SaveResults
     }
+    why = "the user cache cannot be opened"
     let db = prepared_run.opened(prepared_run.user_store(named, wanted))?
     let mut store = driver_call.DefaultStore(
         take db,
@@ -872,15 +877,13 @@ fn compile_item(
             return Some(driver.Shown(render.Output(status, out: take out, err: take err)))
         }
     }
-    if result
-        .is_err(prepared_run.start_recorded(
-        named,
-        name,
-        item.planned.capture,
-        driver.recorded(goal),
-    )) {
+    if let Error(
+        take refused,
+    ) = prepared_run.start_recorded(named, name, item.planned.capture, driver.recorded(goal)) {
+        why = take refused
         return None
     }
+    why = "the compile did not finish"
     let answer = driver_call.resident_request(
         mut state,
         t,
@@ -1072,6 +1075,7 @@ fn cycle_request(
     ) -> Result[List[compiler_flags_core.AppProgram], render.Output] waits,
 ) -> driver.Served waits {
     let mut named = clone(inner)
+    let mut why = ""
     if commands[inner.command].name == "check" {
         match programs(inner) {
             Ok(take made) => {
@@ -1092,6 +1096,7 @@ fn cycle_request(
         mut cycle,
         !string.is_empty(locked.note),
         locked.acquired_ns,
+        mut why,
     ) {
         return take served
     }
@@ -1497,6 +1502,9 @@ fn service(path: String) -> Service waits {
     )
 }
 
+// The status of a reply that leaves the request to the caller. Its notes say why.
+const DECLINED: u8 = 255
+
 fn peer_answer(
     d: Dir,
     t: Dir,
@@ -1507,6 +1515,7 @@ fn peer_answer(
     input: Stdin,
     err: Stderr,
     mut peer: Service,
+    mut why: String,
 ) -> Option[PeerAnswer] waits {
     let path = view ask.path
     let kind = ask.kind
@@ -1516,6 +1525,7 @@ fn peer_answer(
         3 | 4 => 2,
         _ => return None,
     }
+    why = "it cannot serve this request"
     let request = peer_plan(d, t, launcher, commands, ask, input, err)?
     let now = host.wall_ms(clock)
     if peer.operand != path || moved_workspace(mut peer.parents, now) {
@@ -1541,6 +1551,7 @@ fn peer_answer(
     )
     // The calling launcher owns the compile timer. A resident has no request deadline.
     if cycle.replan || cycle.inputs.compile_budget {
+        why = "it cannot keep this package's plan"
         return None
     }
     let served = if kind == 2 {
@@ -1556,6 +1567,7 @@ fn peer_answer(
             mut cycle,
             ask.refreshed,
             ask.acquired_ns,
+            mut why,
         )
         if option.is_some(view local) {
             take local
@@ -1578,6 +1590,7 @@ fn peer_answer(
         }
     }
     if changed(d, mut cycle, host.wall_ms(clock)) || !store_matches(cycle) {
+        why = "the sources changed while it compiled"
         return None
     }
     let answer = match take served {
@@ -1720,16 +1733,20 @@ fn respond(
     if ask.key != key || workspace_key(d, launcher, ask.path) != Some(clone(key)) {
         return Some(false)
     }
+    let mut why = ""
     let answered = if ask.kind == SETTLED {
         Some(Display(0, "", "", []))
     } else {
-        peer_answer(d, t, clock, launcher, commands, ask, input, err, mut peer)
-    }
-    let Some(take answer) = take answered else {
-        return Some(false)
+        peer_answer(d, t, clock, launcher, commands, ask, input, err, mut peer, mut why)
     }
     let reply: std.codec.Codec[(u64, u8, String, String, Bytes)] = std.codec.of()
     let mut raw: Bytes = []
+    let Some(take answer) = take answered else {
+        if result.is_ok(std.codec.encode(reply, mut raw, (pid, DECLINED, "", take why, []))) {
+            let _ = generation_platform.resident_send(raw)
+        }
+        return Some(false)
+    }
     let fields: (u64, u8, String, String, Bytes) = match take answer {
         Tests(take capture) => (pid, 0, "", "", take capture),
         Display(status, take out, take err, take debug) => {
@@ -1854,18 +1871,29 @@ fn send_request(ask: PeerRequest) -> bool waits {
     result.is_ok(encoded) && generation_platform.resident_send(raw)
 }
 
+fn traced(launcher: prepared_run.Launcher) -> bool waits {
+    prepared_run.environment(launcher, "HIRSEL_RESIDENT_TRACE") == Some("1")
+}
+
 fn query_peer(
     d: Dir,
     launcher: prepared_run.Launcher,
     goal: driver.Goal,
     ask: PeerRequest,
+    mut why: String,
 ) -> Option[driver.Served] waits {
+    why = "it did not reply"
     if !send_request(ask) {
         return None
     }
     let reply: std.codec.Codec[(u64, u8, String, String, Bytes)] = std.codec.of()
     let data = generation_platform.resident_receive(134217728, 30000)?
     let (pid, status, take out, take err, take capture) = result.ok(std.codec.decode(reply, data))?
+    if status == DECLINED {
+        why = take err
+        return None
+    }
+    why = "its answer could not be used"
     let answer = if ask.kind == 2 {
         let Tested(asked) = view goal else {
             return None
@@ -1892,7 +1920,7 @@ fn query_peer(
         }
         driver.Shown(render.Output(status, out: take out, err: take err))
     }
-    if prepared_run.environment(launcher, "HIRSEL_RESIDENT_TRACE") == Some("1") {
+    if traced(launcher) {
         return Some(with_note(take answer, "hirsel: resident pid \(pid)\n"))
     }
     Some(take answer)
@@ -1993,12 +2021,14 @@ pub fn connected(
         Error(take refusal) => return Some(driver.Shown(take refusal)),
     }
     let mut reserved = false
+    let mut why = "it could not start"
     let connected = if generation_platform.resident_registered(clone(key)) {
         generation_platform.resident_endpoint(clone(key), 1)
     } else if admit_resident(launcher, clone(key)) {
         reserved = true
         generation_platform.resident_endpoint(clone(key), 1)
     } else {
+        why = "too little memory is free"
         false
     }
     if !connected && reserved {
@@ -2015,7 +2045,7 @@ pub fn connected(
             acquired_ns: locked.acquired_ns,
             stage: take stage,
         )
-        let answer = query_peer(d, launcher, goal, ask)
+        let answer = query_peer(d, launcher, goal, ask, mut why)
         generation_platform.resident_disconnect()
         if let Some(take served) = take answer {
             let mut notes = clone(locked.note)
@@ -2030,7 +2060,11 @@ pub fn connected(
             return Some(with_note(take served, notes))
         }
     }
-    if string.is_empty(locked.note) && locked.acquired_ns == 0 {
+    let mut notes = clone(locked.note)
+    if traced(launcher) {
+        string.push(mut notes, "hirsel: no resident answered: \(why)\n")
+    }
+    if string.is_empty(notes) && locked.acquired_ns == 0 {
         return None
     }
     let fallback = driver.serve_after(
@@ -2042,5 +2076,5 @@ pub fn connected(
         locked.acquired_ns,
         mut fixtures,
     )
-    Some(with_note(take fallback, locked.note))
+    Some(with_note(take fallback, notes))
 }
