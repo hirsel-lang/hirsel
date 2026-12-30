@@ -1,0 +1,177 @@
+// A packed row of a list stays there while code only reads it one part at a time: each part is
+// loaded where the program names it, from the address the subscript checked. The body already
+// copies a value that something may change before its last use, so what still names the row in
+// its list reads what lies there, as it does for a row that is not packed.
+
+// The uses of each address and of each value that holds one. An address counts its uses that only
+// read, those that name one part of it, and those that only load a word.
+type RowUses {
+    reads: List[u32],
+    parts: List[u32],
+    words: List[u32],
+    held_reads: List[u32],
+    held_parts: List[u32],
+    held_words: List[u32],
+    // The last value that holds each address, and the one before it that holds the same address.
+    holder: List[u32],
+    holder_next: List[u32]
+}
+
+fn row_uses(f: source.closed_ops.TypedBody) -> RowUses {
+    let mut u = RowUses(
+        reads: ir.empty_list(),
+        parts: ir.empty_list(),
+        words: ir.empty_list(),
+        held_reads: ir.empty_list(),
+        held_parts: ir.empty_list(),
+        held_words: ir.empty_list(),
+        holder: ir.empty_list(),
+        holder_next: ir.empty_list(),
+    )
+    ir.fill(mut u.reads, list.len(f.addresses), 0)
+    ir.fill(mut u.parts, list.len(f.addresses), 0)
+    ir.fill(mut u.words, list.len(f.addresses), 0)
+    ir.fill(mut u.holder, list.len(f.addresses), check.NONE)
+    ir.fill(mut u.held_reads, list.len(f.values), 0)
+    ir.fill(mut u.held_parts, list.len(f.values), 0)
+    ir.fill(mut u.held_words, list.len(f.values), 0)
+    ir.fill(mut u.holder_next, list.len(f.values), check.NONE)
+    u
+}
+
+// Counts the uses of addresses that `inst` makes and that write nothing through them. A plain
+// argument of a direct call is such a use, as the callee can neither write through it nor keep it.
+fn row_reads(
+    mut u: RowUses,
+    inst: source.closed_ops.Inst,
+    functions: List[u32],
+    c: Option[View[check.Checked]],
+) {
+    if let Load(_, at, _) | TagRead(_, at) | Copy(_, at, CopyWhole, _, _) = inst {
+        u.reads[int.widen(at)] += 1
+        return
+    }
+    if let Address(v, at) = inst {
+        u.holder_next[int.widen(v)] = u.holder[int.widen(at)]
+        u.holder[int.widen(at)] = v
+        return
+    }
+    let Some(checked) = c else {
+        return
+    }
+    let Call(callee, site, args, _, _) = inst else {
+        return
+    }
+    if let PrimitiveCall(code, _) = callee {
+        let word = code == closed.NATIVE_MEMBER
+            && site != check.NONE
+            && (
+                checked.kind[int.widen(site)] == check.INLINE_WORD
+                    || checked.kind[int.widen(site)] == check.LANES_CALL
+            )
+        if word || code == closed.NATIVE_COMPARE {
+            for a in args {
+                if a.is_place {
+                    u.reads[int.widen(a.id)] += 1
+                }
+            }
+        }
+        return
+    }
+    let DirectCall(row) = callee else {
+        return
+    }
+    let target: u64 = int.widen(functions[int.widen(row)])
+    if target >= list.len(checked.signatures) {
+        return
+    }
+    // The place a result goes to comes before the arguments.
+    let sig = view checked.signatures[target]
+    let mut j = list.len(args)
+    let mut k = list.len(sig.params)
+    while j > 0 && k > 0 {
+        k -= 1
+        if sig.params[k] == types.UNIT || sig.params[k] == types.NEVER {
+            continue
+        }
+        j -= 1
+        if args[j].is_place && sig.modes[k] == source.syntax.PLAIN {
+            u.reads[int.widen(args[j].id)] += 1
+        }
+    }
+}
+
+// Adds the values that hold address `k` to its uses. One read as a word may be written through.
+fn row_holders(mut u: RowUses, k: u64, held_uses: List[u32], read: Option[List[bool]]) {
+    let Some(some) = view read else {
+        return
+    }
+    let mut v = u.holder[k]
+    while v != check.NONE {
+        let i: u64 = int.widen(v)
+        if !some[i] {
+            if u.held_reads[i] == held_uses[i] {
+                u.reads[k] += 1
+            }
+            if u.held_parts[i] == held_uses[i] {
+                u.parts[k] += 1
+            }
+            if u.held_words[i] == held_uses[i] {
+                u.words[k] += 1
+            }
+        }
+        v = u.holder_next[i]
+    }
+}
+
+// Tells what address `k` was taken from how `k` itself is used. An address that starts with a
+// field names a part, and so does the whole place again where only its parts are read. Taken
+// whole by a call, it does not, as each such call may copy it.
+fn row_part(
+    mut u: RowUses,
+    addr: source.closed_ops.AddrSpec,
+    k: u64,
+    uses: u32,
+    projected: bool,
+    word: bool,
+) {
+    let base: u64 = int.widen(addr.base_id)
+    let quiet = u.reads[k] == uses
+    let part = if list.is_empty(addr.steps) {
+        projected
+    } else {
+        names_field(addr)
+    }
+    if addr.base_kind == 1 {
+        if quiet {
+            u.held_reads[base] += 1
+        }
+        if part {
+            u.held_parts[base] += 1
+        }
+        if word {
+            u.held_words[base] += 1
+        }
+    } else if addr.base_kind == 2 && base < k {
+        if quiet {
+            u.reads[base] += 1
+        }
+        if part {
+            u.parts[base] += 1
+        }
+        if word {
+            u.words[base] += 1
+        }
+    }
+}
+
+fn names_field(addr: source.closed_ops.AddrSpec) -> bool {
+    if list.is_empty(addr.steps) {
+        return false
+    }
+    if let FieldStep(_) | VariantFieldStep(..) = addr.steps[0] {
+        true
+    } else {
+        false
+    }
+}

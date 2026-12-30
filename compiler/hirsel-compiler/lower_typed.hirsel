@@ -3342,12 +3342,14 @@ fn typed_narrow_edge(
     Some((yes.target, fail_to))
 }
 
-// Whether each address is used once, to name a field within it. The use may pass through a value
-// that holds the address and nothing reads. Such a place needs no copy of its own: a packed
-// row loads the field alone. Any other row has one copy all its parts share. A place used by one
-// call alone needs none either: the call copies the row if its callee cannot use it packed.
+// Whether each address is used once, to name a field within it, or only to read such fields. A use
+// may pass through a value that holds the address and nothing reads. Such a place needs no copy of
+// its own: a packed row loads the field alone. Any other row has one copy all its parts share. A
+// place used by one call alone needs none either: the call copies the row if its callee cannot use
+// it packed.
 fn typed_projected(
     f: source.closed_ops.TypedBody,
+    functions: List[u32],
     c: Option[View[check.Checked]],
 ) -> (List[bool], List[bool]) {
     let mut projected: List[bool] = ir.empty_list()
@@ -3392,8 +3394,10 @@ fn typed_projected(
         }
     }
     let mut lent = false
+    let mut parts = row_uses(f)
     for b in f.blocks {
         for inst in b.insts {
+            row_reads(mut parts, inst, functions, c)
             match inst {
                 Load(_, at, _) => {
                     uses[int.widen(at)] += 1
@@ -3422,7 +3426,7 @@ fn typed_projected(
                 Address(v, at) => {
                     uses[int.widen(at)] += 1
                     held[int.widen(at)] = v
-                    lent = lent || held_uses[int.widen(v)] == 1
+                    lent = lent || held_uses[int.widen(v)] != 0
                 },
                 Copy(to, from, _, _, _) | SeqItem(to, from, _) | Exchange(to, from) => {
                     uses[int.widen(to)] += 1
@@ -3552,49 +3556,52 @@ fn typed_projected(
     let mut k = list.len(uses)
     while k > 0 {
         k -= 1
+        row_holders(mut parts, k, held_uses, read)
         if calls[k] == 1 && uses[k] == 1 + repacks[k] {
             projected[k] = true
+            row_part(mut parts, f.addresses[k], k, uses[k], false, false)
             continue
         }
-        if uses[k] != 1 {
-            // A member can take the original place back from an Address. Its unused
-            // pointer is not a second reader, but a pointer used as a word is.
-            if reading[k] && uses[k] == 2 && held[k] != check.NONE {
-                if let Some(some) = view read {
-                    let v: u64 = int.widen(held[k])
-                    if held_uses[v] == 0 && !some[v] {
-                        continue
-                    }
+        if uses[k] == 1 {
+            let to = if held[k] == check.NONE {
+                next[k]
+            } else if let Some(some) = view read {
+                let v: u64 = int.widen(held[k])
+                if held_uses[v] == 1 && !some[v] {
+                    held_next[v]
+                } else {
+                    check.NONE
                 }
-            }
-            reading[k] = false
-            continue
-        }
-        let to = if held[k] == check.NONE {
-            next[k]
-        } else if let Some(some) = view read {
-            let v: u64 = int.widen(held[k])
-            if held_uses[v] == 1 && !some[v] {
-                held_next[v]
             } else {
                 check.NONE
             }
+            // A snapshot, write, escaping address or second use ends the chain.
+            if to != check.NONE && int.widen(to) > k {
+                let to: u64 = int.widen(to)
+                reading[k] = reading[to]
+                projected[k] = if list.is_empty(f.addresses[to].steps) {
+                    projected[to]
+                } else {
+                    names_field(f.addresses[to])
+                }
+            }
         } else {
-            check.NONE
+            // A member can take the original place back from an Address. Its unused
+            // pointer is not a second reader, but a pointer used as a word is.
+            let mut alone = false
+            if reading[k] && uses[k] == 2 && held[k] != check.NONE {
+                if let Some(some) = view read {
+                    let v: u64 = int.widen(held[k])
+                    alone = held_uses[v] == 0 && !some[v]
+                }
+            }
+            if !alone {
+                let quiet = uses[k] != 0 && parts.reads[k] == uses[k]
+                projected[k] = quiet && parts.parts[k] == uses[k]
+                reading[k] = quiet && parts.words[k] == uses[k]
+            }
         }
-        if to == check.NONE || int.widen(to) <= k {
-            continue
-        }
-        let to: u64 = int.widen(to)
-        // A snapshot, write, escaping address or second use ends the chain.
-        reading[k] = reading[to]
-        projected[k] = if list.is_empty(f.addresses[to].steps) {
-            projected[to]
-        } else if let FieldStep(_) | VariantFieldStep(..) = f.addresses[to].steps[0] {
-            true
-        } else {
-            false
-        }
+        row_part(mut parts, f.addresses[k], k, uses[k], projected[k], reading[k])
     }
     (take projected, take reading)
 }
@@ -3920,7 +3927,7 @@ fn project_typed(
     }
     let mut places: List[TypedPlace] = ir.empty_list()
     let mut origins: Map[u32, u32] = map.new()
-    let (take mut projected, take reading) = typed_projected(f, c)
+    let (take mut projected, take reading) = typed_projected(f, native.functions, c)
     let mut refund_frames: Map[u32, (bool, Option[ir.ValueId])] = map.new()
     let mut unwraps: Map[u32, u32] = map.new()
     let mut read: Option[List[bool]] = None
@@ -4869,7 +4876,7 @@ fn typed_lends_frame(
             return true
         }
     }
-    let (projected, _) = typed_projected(native.body, None)
+    let (projected, _) = typed_projected(native.body, native.functions, Some(view c))
     for b in native.body.blocks {
         for inst in b.insts {
             let Call(callee, site, args, _, _) = inst else {
