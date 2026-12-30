@@ -1107,3 +1107,170 @@ fn loop_hoist_disjoint_promotion_rejects_overlapping_indices() {
         assert(rs == 0 && os == 0 && rv == ov, "\(name) x86 mismatch: raw=\(rv) opt=\(ov)")
     }
 }
+
+// The reads of a word eight bytes into something, a list's length among them, a loop makes.
+fn loop_length_reads(b: ir.Body) -> u64 {
+    let turns = loop_blocks(b)
+    let mut n = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        if !turns[t] {
+            continue
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(address: a, ..) = b.insts[i] {
+                let steps = b.addresses[int.widen(a.id)].steps
+                if steps.len == 1 && b.steps[int.widen(steps.start)] == ir.Field(1) {
+                    n += 1
+                }
+            }
+        }
+    }
+    n
+}
+
+@test
+fn loop_hoist_reads_what_another_argument_leads_to_once() {
+    let src =
+        #|type Rule {
+        #|    name: u64,
+        #|    step: List[u64]
+        #|}
+        #|type Count {
+        #|    n: List[u64]
+        #|}
+        #|fn kept(mut o: List[u64], xs: List[u64], r: Rule) {
+        #|    for x in xs {
+        #|        list.push(mut o, x + r.step[0])
+        #|    }
+        #|}
+        #|fn counted(mut o: List[u64], xs: List[u64], mut c: Count) {
+        #|    for x in xs {
+        #|        c.n[0] += x
+        #|        list.push(mut o, c.n[0])
+        #|    }
+        #|}
+        #|type Cells {
+        #|    v: Inline[u64, 4]
+        #|}
+        #|fn stirred(mut c: Cells, xs: List[u64]) -> u64 {
+        #|    let mut seen = 0u64
+        #|    for x in xs {
+        #|        seen = seen * 10 + c.v[1]
+        #|        c.v[x & 3] = x
+        #|    }
+        #|    seen
+        #|}
+        #|fn traded(mut a: Count, mut b: Count, xs: List[u64]) -> u64 {
+        #|    let mut seen = 0u64
+        #|    let from = replace(mut a.n, [40, 0])
+        #|    let to = replace(mut b.n, take from)
+        #|    a.n = take to
+        #|    for x in xs {
+        #|        b.n[0] += x
+        #|        list.push(mut a.n, b.n[0])
+        #|        seen = seen * 100 + b.n[0] + a.n[0]
+        #|    }
+        #|    seen
+        #|}
+        #|fn main() -> u64 {
+        #|    let r = Rule(name: 1, step: [10])
+        #|    let mut o: List[u64] = []
+        #|    kept(mut o, [], r)
+        #|    kept(mut o, [5, 3], r)
+        #|    let mut c = Count(n: [1])
+        #|    counted(mut o, [2, 3], mut c)
+        #|    let mut d = Count(n: [7])
+        #|    let seen = traded(mut c, mut d, [1, 2])
+        #|    let mut cells = Cells(v: [0, 4, 0, 0])
+        #|    let mut all = seen * 1000 + stirred(mut cells, [5, 9, 2])
+        #|    for x in o {
+        #|        all = all * 100 + x
+        #|    }
+        #|    all
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(src)
+    let idx = wf_fn_index(m, "kept")
+    assert(loop_length_reads(raw[idx]) > 0, graph.print(raw[idx]))
+    assert(loop_length_reads(compiled[idx]) == 0, graph.print(compiled[idx]))
+    // `kept` pushes 15 and 13, `counted` 3 and 6; `traded` sees 7 + 7 and then 9 + 7,
+    // `stirred` 4, 5 and 9.
+    let want = rn_start(c, raw)
+    let got = rn_start(c, compiled)
+    assert(want.leaked == 0 && got.leaked == 0)
+    assert(want.result == Some([141645915130306]) && got.result == want.result)
+}
+
+// The reads of a local's memory in the blocks of a loop that call nothing.
+fn uncalled_local_reads(b: ir.Body) -> u64 {
+    let turns = loop_blocks(b)
+    let mut n = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        if !turns[t] {
+            continue
+        }
+        let mut reads = 0u64
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(address: a, ..) = b.insts[i] {
+                if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
+                    reads += 1
+                }
+            }
+            if let ir.Call(..) = b.insts[i] {
+                reads = 0
+                break
+            }
+        }
+        n += reads
+    }
+    n
+}
+
+@test
+fn loop_hoist_holds_a_lent_count_beside_the_array_it_indexes() {
+    let src =
+        #|fn emptied(mut used: u64, stage: Inline[u64, 4], mut sum: u64, upto: u64) {
+        #|    if upto == 0 {
+        #|        used = 0
+        #|        return
+        #|    }
+        #|    emptied(mut used, stage, mut sum, upto - 1)
+        #|    sum = sum * 10 + stage[upto - 1]
+        #|}
+        #|fn staged(xs: List[u64]) -> u64 {
+        #|    let mut stage: Inline[u64, 4] = [0; 4]
+        #|    let mut used = 0u64
+        #|    let mut sum = 0u64
+        #|    for x in xs {
+        #|        if used >= 4 {
+        #|            emptied(mut used, stage, mut sum, 4)
+        #|        }
+        #|        stage[used] = x
+        #|        used += 1
+        #|    }
+        #|    emptied(mut used, stage, mut sum, clone(used))
+        #|    sum
+        #|}
+        #|fn stirred(xs: List[u64]) -> u64 {
+        #|    let mut cells: Inline[u64, 4] = [0, 4, 0, 0]
+        #|    let mut seen = 0u64
+        #|    for x in xs {
+        #|        seen = seen * 10 + cells[1]
+        #|        cells[x & 3] = x
+        #|    }
+        #|    seen
+        #|}
+        #|fn main() -> u64 {
+        #|    staged([1, 2, 3, 4, 5, 6]) * 1000 + stirred([5, 9, 2])
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(src)
+    let idx = wf_fn_index(m, "staged")
+    assert(uncalled_local_reads(raw[idx]) > 0, graph.print(raw[idx]))
+    assert(uncalled_local_reads(compiled[idx]) == 0, graph.print(compiled[idx]))
+    // The six digits in order, and then the second cell before each write: 4, 5 and 9.
+    let want = rn_start(c, raw)
+    let got = rn_start(c, compiled)
+    assert(want.leaked == 0 && got.leaked == 0)
+    assert(want.result == Some([123456459]) && got.result == want.result)
+}

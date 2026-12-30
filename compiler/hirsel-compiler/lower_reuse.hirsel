@@ -82,7 +82,17 @@ type AliasInfo {
     given_ptr: List[bool],
     param_base: List[u64],
     slot_escaped: List[bool],
-    lists: Option[ListAlias]
+    // No address of a local is counted down from, so one leads to that slot and those before it.
+    climbs: bool,
+    lists: Option[ListAlias],
+    led_from: Option[LedFrom]
+}
+
+// The parameters each value may have been read out of the memory of, one bit each, and those
+// whose memory this body may have moved a word out of.
+type LedFrom {
+    from: List[u64],
+    moved: u64
 }
 
 // The loop, retention and bounds passes own these tables together. Arithmetic
@@ -658,7 +668,9 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) -> AliasInfo {
         given_ptr: [],
         param_base: [],
         slot_escaped: [],
+        climbs: false,
         lists: None,
+        led_from: None,
     )
     pr_grow(mut info.base, n)
     ir.fill(mut info.given_ptr, n, false)
@@ -867,6 +879,12 @@ fn lists_led_to(b: ir.Body, s: Sums) -> List[bool] {
     take led
 }
 
+// A rewrite that gives a block more parameters passes them on the edges control can take, and
+// leaves the edges of blocks nothing reaches as they were.
+fn left_behind(b: ir.Body, e: ir.Edge) -> bool {
+    e.args.len < b.blocks[int.widen(e.target.id)].params.len
+}
+
 // Marks the block parameters every edge gives an address inside the elements of a list, a
 // loop's own among them, and what moves on from one.
 fn element_params(b: ir.Body, mut s: Sums, mut info: AliasInfo, mut notes: Option[Asker]) {
@@ -877,6 +895,9 @@ fn element_params(b: ir.Body, mut s: Sums, mut info: AliasInfo, mut notes: Optio
     // Retain edge order: a rejected argument can invalidate later joins in the same round.
     let mut incoming: List[(u64, u64)] = []
     for e in b.edges {
+        if left_behind(b, e) {
+            continue
+        }
         let block_params = b.blocks[int.widen(e.target.id)].params
         for k in int.widen(block_params.start) .. ir.end(block_params) {
             let p = ir.value_name(b.pool[k])
@@ -939,49 +960,47 @@ fn element_params(b: ir.Body, mut s: Sums, mut info: AliasInfo, mut notes: Optio
             list.push(mut derived, v)
         }
     }
-    // Compute the meet from the previous round before writing any owners.
-    // Unknown or conflicting ownership is absorbing for this round.
+    // Each starts out not met yet, which every owner replaces, so that a pointer carried round
+    // a loop keeps the list it came in with. Two owners leave it none for good.
     let unseen = PR_NONE - 1
-    let mut candidate: List[u64] = []
-    ir.fill(mut candidate, n, unseen)
-    let mut prior: List[u64] = list.with_capacity(list.len(derived))
+    for p in param_values {
+        if met[p] {
+            info.elem_owner[p] = unseen
+        }
+    }
+    let mut stable = false
     for _ in 0u64 .. ELEMENT_ROUNDS {
+        stable = true
         for (p, arg) in incoming {
-            if !met[p] || candidate[p] == PR_NONE {
+            if !met[p] || info.elem_owner[p] == PR_NONE {
                 continue
             }
-            // Every surviving parameter has an element argument on every edge.
             let owner = element_owner_of(info, arg)
-            if candidate[p] == unseen {
-                candidate[p] = owner
-            } else if candidate[p] != owner {
-                candidate[p] = PR_NONE
+            if owner == unseen || owner == info.elem_owner[p] {
+                continue
             }
-        }
-        ir.clear(mut prior)
-        for v in derived {
-            list.push(mut prior, info.elem_owner[info.base[v]])
-        }
-        let mut stable = true
-        for v in param_values {
-            if met[v] {
-                if info.elem_owner[v] != candidate[v] {
-                    info.elem_owner[v] = candidate[v]
-                    stable = false
-                }
-                candidate[v] = unseen
+            info.elem_owner[p] = if info.elem_owner[p] == unseen {
+                owner
+            } else {
+                PR_NONE
             }
-        }
-        for i in 0u64 .. list.len(derived) {
-            let v = derived[i]
-            if info.elem_owner[v] == PR_NONE {
-                info.elem_owner[v] = prior[i]
-            } else if prior[i] != PR_NONE && info.elem_owner[v] != prior[i] {
-                info.elem_owner[v] = PR_NONE
-            }
+            stable = false
         }
         if stable {
             break
+        }
+    }
+    for p in param_values {
+        if met[p] && (!stable || info.elem_owner[p] == unseen) {
+            info.elem_owner[p] = PR_NONE
+        }
+    }
+    for v in derived {
+        let owner = info.elem_owner[info.base[v]]
+        if info.elem_owner[v] == PR_NONE {
+            info.elem_owner[v] = owner
+        } else if owner != PR_NONE && info.elem_owner[v] != owner {
+            info.elem_owner[v] = PR_NONE
         }
     }
 }
@@ -1251,7 +1270,7 @@ fn compute_non_ptr(b: ir.Body, s: Sums, mut joins: List[(u64, u64)]) -> List[boo
     let mut arithmetic: List[(u64, u64, u64)] = []
     for e in b.edges {
         let dst: u64 = int.widen(e.target.id)
-        if dst == 0 {
+        if dst == 0 || left_behind(b, e) {
             continue
         }
         let params = b.blocks[dst].params
@@ -1421,18 +1440,8 @@ fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums, mut in
             ) if ty == ir.I64 || ty == ir.U64 => {
                 let lv = ir.value_name(l)
                 let xv = ir.value_name(x)
-                if nslots != 0 && op == ir.Add && (non_ptr[xv] || non_ptr[lv]) {
-                    let left = if non_ptr[xv] {
-                        lv
-                    } else {
-                        PR_NONE
-                    }
-                    let right = if non_ptr[lv] {
-                        xv
-                    } else {
-                        PR_NONE
-                    }
-                    list.push(mut local_moves, (ir.value_name(r), PR_NONE, left, right))
+                if nslots != 0 && op == ir.Add {
+                    list.push(mut local_moves, (ir.value_name(r), PR_NONE, lv, xv))
                 }
                 if (op == ir.Add || op == ir.Sub) && non_ptr[xv] {
                     list.push(mut moves, (ir.value_name(r), lv))
@@ -1555,19 +1564,15 @@ fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums, mut in
                 ir.Binary(op: op, ty: ty, left: l, right: x, fail: fail, ..) => {
                     let lv = ir.value_name(l)
                     let xv = ir.value_name(x)
-                    let ok_l = op == ir.Add
-                        && (ty == ir.I64 || ty == ir.U64)
-                        && fail == None
-                        && non_ptr[xv]
-                    let ok_x = op == ir.Add
-                        && (ty == ir.I64 || ty == ir.U64)
-                        && fail == None
-                        && non_ptr[lv]
+                    // What is added to a local's address is an index, wherever it was read from.
+                    let sum = op == ir.Add && (ty == ir.I64 || ty == ir.U64) && fail == None
+                    let ok_l = sum && s.local_base[xv] == PR_NONE
+                    let ok_x = sum && s.local_base[lv] == PR_NONE
                     if s.local_base[lv] != PR_NONE && !ok_l {
                         if s.local_base[lv] < nslots {
                             raw_escaped[s.local_base[lv]] = true
                         }
-                        if op == ir.Sub {
+                        if op == ir.Sub && !back_in_reach(b, def, lv, xv) {
                             any_local_sub = true
                         }
                     }
@@ -1654,6 +1659,7 @@ fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums, mut in
                 ir.Jump(..) | ir.Branch(..) | ir.Switch(..) | ir.Propagate | ir.Unreachable => {}
             }
         }
+        info.climbs = !any_local_sub
         let mut above = any_local_sub
         let mut sl = nslots
         while sl > 0 {
@@ -2081,6 +2087,26 @@ fn is_constant(b: ir.Body, def: List[u64], v: u64) -> bool {
     }
 }
 
+// `p + c - k` with `k` no more than `c`, as the end of a fill writes its last word.
+fn back_in_reach(b: ir.Body, def: List[u64], from: u64, by: u64) -> bool {
+    if let Some((_, right)) = moved_from(b, def, from) {
+        if let (Some(back), Some(ahead)) = (constant_at(b, def, by), constant_at(b, def, right)) {
+            return back <= ahead && ahead >> 63u64 == 0
+        }
+    }
+    false
+}
+
+fn constant_at(b: ir.Body, def: List[u64], v: u64) -> Option[u64] {
+    if def[v] == PR_NONE {
+        return None
+    }
+    if let ir.Const(bits: bits, ..) = view b.insts[def[v]] {
+        return Some(bits)
+    }
+    None
+}
+
 fn first_word_of(b: ir.Body, a: ir.AddressId) -> Option[u64] {
     let row = b.addresses[int.widen(a.id)]
     let ir.ValueBase(v) = row.base else {
@@ -2376,6 +2402,20 @@ fn root_apart(
             return true
         }
         if !info.slot_escaped[sx] && ly == None {
+            return true
+        }
+        // The elements of a list the caller lent lie in the caller's memory.
+        let owner = element_owner(s, y)
+        if let Some(lists) = list_alias(s) && owner != PR_NONE && lists.fixed_list[owner] {
+            return true
+        }
+        if let Some(
+            sy,
+        ) = ly && info.climbs
+            && x.root >= SLOT_ROOTS
+            && within_slot(x)
+            && y.root < SLOT_ROOTS
+            && sx > sy {
             return true
         }
     }

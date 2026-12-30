@@ -98,7 +98,7 @@ fn retain_round(
     let Some(f) = view known.flow else {
         return NoRetention
     }
-    let (take s, take loops) = match take plan {
+    let (take mut s, take loops) = match take plan {
         NoReads => return NoRetention,
         AnalyzedLoops(take sums, take loops) => {
             if body_has_direct_effects(b, known.effects) && list.is_empty(sums.direct_readonly) {
@@ -118,6 +118,9 @@ fn retain_round(
             let loops = turning_loops(b, f, s, false, false)
             (take s, take loops)
         }
+    }
+    if !list.is_empty(loops) {
+        follow_params(b, mut s)
     }
     if lists && b.packed.len == 0 && list.contains(s.list, true) {
         if let Some(take w) = retain_one_each(b, f, s, loops, mut done) {
@@ -386,21 +389,25 @@ fn meets_header(b: ir.Body, s: Sums, ptr: u64, a: ir.AddressId, value: u64) -> b
         return true
     }
     at.value = value
-    overlaps_header(s, ptr, at)
+    overlaps_header(b, s, ptr, at)
 }
 
-fn overlaps_header(s: Sums, ptr: u64, at: HeldWord) -> bool {
+fn list_header_at(ptr: u64, offset: u64) -> HeldWord {
+    HeldWord(
+        root: ptr,
+        index: PR_NONE,
+        offset: offset,
+        width: 8,
+        signed: false,
+        packed: false,
+        value: PR_NONE,
+    )
+}
+
+fn overlaps_header(b: ir.Body, s: Sums, ptr: u64, at: HeldWord) -> bool {
     for k in 0u64 .. LIST_BYTES / 8 {
-        let word = HeldWord(
-            root: ptr,
-            index: PR_NONE,
-            offset: k * 8,
-            width: 8,
-            signed: false,
-            packed: false,
-            value: PR_NONE,
-        )
-        if may_overlap(s, word, at) {
+        let word = list_header_at(ptr, k * 8)
+        if may_overlap(s, word, at) && !led_apart(b, s, word, at) {
             return true
         }
     }
@@ -559,7 +566,7 @@ fn stable_joined_header(
     mut incoming: List[List[u64]],
 ) -> bool {
     for store in u.stores {
-        if overlaps_header(s, root, store) {
+        if overlaps_header(b, s, root, store) {
             return false
         }
     }
@@ -1897,6 +1904,23 @@ fn index_guard_uses(b: ir.Body, f: PrFlow, mut index: GuardUses) {
     }
 }
 
+// The blocks the ones in `from` reach without going back into the loop.
+fn left_by(f: PrFlow, q: Turning, from: List[u64]) -> List[bool] {
+    let mut left: List[bool] = ir.empty_list()
+    ir.fill(mut left, list.len(q.inside), false)
+    let mut work = clone(from)
+    while let Some(t) = ir.pop(mut work) {
+        if q.inside[t] || left[t] {
+            continue
+        }
+        left[t] = true
+        for x in f.succs[t] {
+            ir.push(mut work, x)
+        }
+    }
+    take left
+}
+
 fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning, mut index: GuardUses) -> LoopGuard {
     let none = LoopGuard(
         can_guard: false,
@@ -1977,6 +2001,10 @@ fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning, mut index: GuardUses) -> 
     if list.is_empty(index.last) && !list.is_empty(guard_def) {
         index_guard_uses(b, f, mut index)
     }
+    // The guard is copied before the loop, and its first block stays in it. A way out of the
+    // loop's body still passes that block, so only what the guard's own ways out reach can come
+    // to a use without it.
+    let mut left: List[bool] = []
     let mut first: List[(u64, u64)] = []
     for v in guard_def {
         let mut site = index.last[v]
@@ -1984,7 +2012,12 @@ fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning, mut index: GuardUses) -> 
         while site != PR_NONE {
             let (block, prev) = index.sites[site]
             if !q.inside[block] {
-                outside = site
+                if list.is_empty(left) {
+                    left = left_by(f, q, exit_blks)
+                }
+                if left[block] {
+                    outside = site
+                }
             }
             site = prev
         }
@@ -2489,6 +2522,221 @@ fn is_barrier_read_at(b: ir.Body, s: Sums, t: u64, idx: u64) -> bool {
     false
 }
 
+// The bit of a value that may come from anywhere.
+const LED_ELSEWHERE: u64 = 1 << 63
+
+fn param_bit(b: ir.Body, p: u64) -> u64 {
+    let params = b.blocks[0].params
+    for i in int.widen(params.start) .. ir.end(params) {
+        let k: u64 = i - int.widen(params.start)
+        if ir.value_name(b.pool[i]) == p && k < 62 {
+            return 1u64 << k
+        }
+    }
+    0
+}
+
+// Whether a call can neither keep nor hand back what it is lent.
+fn lends_only(b: ir.Body, s: Sums, cid: u64) -> bool {
+    let row = view b.calls[cid]
+    row.results.len == 0 && (s.quiet[cid] || s.readonly[cid] || is_direct_readonly(s, cid))
+        || non_ptr_call(b, row)
+        || list_reserve_target(b, s, row) != PR_NONE
+}
+
+// Whether an address is that of a list's length or its room, which lead nowhere.
+fn list_count(b: ir.Body, s: Sums, a: ir.AddressId) -> bool {
+    match held_at(b, s, a) {
+        Some(at) => own_word(s, at) && at.offset >= 8,
+        None => false,
+    }
+}
+
+// Follows each value back to the parameters whose memory it was read out of.
+fn follow_params(b: ir.Body, mut s: Sums) {
+    let mut roots = 0u64
+    let params = b.blocks[0].params
+    for i in int.widen(params.start) .. ir.end(params) {
+        if s.param_root[ir.value_name(b.pool[i])] {
+            roots += 1
+        }
+    }
+    if roots < 2 {
+        return
+    }
+    let mut joins: List[(u64, u64)] = ir.empty_list()
+    let plain = compute_non_ptr(b, s, mut joins)
+    let mut from: List[u64] = ir.empty_list()
+    ir.fill(mut from, int.widen(b.values), 0)
+    for i in int.widen(params.start) .. ir.end(params) {
+        let v = ir.value_name(b.pool[i])
+        let bit = param_bit(b, v)
+        from[v] = if bit == 0 {
+            LED_ELSEWHERE
+        } else {
+            bit
+        }
+    }
+    let mut moves: List[(u64, u64)] = ir.empty_list()
+    let mut moved = 0u64
+    for inst in view b.insts {
+        match inst {
+            ir.Read(result: r, address: a) | ir.Locate(result: r, address: a) => {
+                let start = address_value(b, a)
+                if start == PR_NONE {
+                    from[ir.value_name(r)] = LED_ELSEWHERE
+                } else if !list_count(b, s, a) {
+                    ir.push(mut moves, (ir.value_name(r), start))
+                }
+            }
+            ir.Binary(result: r, left: l, right: x, ..) => {
+                // What a list or a box is held by is moved whole, never as a sum of two words.
+                if plain[ir.value_name(l)] || plain[ir.value_name(x)] {
+                    ir.push(mut moves, (ir.value_name(r), ir.value_name(l)))
+                    ir.push(mut moves, (ir.value_name(r), ir.value_name(x)))
+                } else {
+                    from[ir.value_name(r)] = LED_ELSEWHERE
+                }
+            }
+            ir.Call(call: c) => {
+                let row = view b.calls[int.widen(c.id)]
+                let grown = reserve_argument(b, row)
+                for k in int.widen(row.results.start) .. ir.end(row.results) {
+                    let r = ir.value_name(b.pool[k])
+                    if grown != PR_NONE {
+                        ir.push(mut moves, (r, grown))
+                    } else if !plain[r] {
+                        from[r] = LED_ELSEWHERE
+                    }
+                }
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..) => {}
+        }
+    }
+    for (p, arg) in joins {
+        if arg == PR_NONE {
+            from[p] = LED_ELSEWHERE
+        } else {
+            ir.push(mut moves, (p, arg))
+        }
+    }
+    let mut stable = false
+    for _ in 0u64 .. ELEMENT_ROUNDS {
+        stable = true
+        for (r, x) in moves {
+            let next = if plain[r] {
+                from[r]
+            } else {
+                from[r] | from[x]
+            }
+            if next != from[r] {
+                from[r] = next
+                stable = false
+            }
+        }
+        if stable {
+            break
+        }
+    }
+    if !stable {
+        return
+    }
+    for inst in view b.insts {
+        match inst {
+            ir.Store(value: v, ..) => {
+                moved = moved | from[ir.value_name(v)]
+            }
+            ir.Drop(address: a, ..) => {
+                let start = address_value(b, a)
+                if start != PR_NONE {
+                    moved = moved | from[start]
+                }
+            }
+            ir.Call(call: c) if !lends_only(b, s, int.widen(c.id)) => {
+                let row = view b.calls[int.widen(c.id)]
+                for k in int.widen(row.args.start) .. ir.end(row.args) {
+                    let x = match b.args[k] {
+                        ir.ByValue(v) => ir.value_name(v),
+                        ir.ByAddress(a) => address_value(b, a),
+                    }
+                    if x != PR_NONE {
+                        moved = moved | from[x]
+                    }
+                }
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Tick(..)
+                | ir.Call(..) => {}
+        }
+    }
+    if let Some(mut info) = s.aliases {
+        info.led_from = Some(LedFrom(from: take from, moved: moved))
+    }
+}
+
+// The parameter whose own words, or a list held in one of them, a word belongs to.
+fn owning_param(s: Sums, x: HeldWord) -> Option[u64] {
+    if let Some(p) = param_of(s, x) {
+        return Some(p)
+    }
+    let owner = if own_word(s, x) {
+        x.root
+    } else {
+        element_owner(s, x)
+    }
+    if owner == PR_NONE {
+        return None
+    }
+    if owner < list.len(s.param_root) && s.param_root[owner] {
+        return Some(owner)
+    }
+    let Some(lists) = list_alias(s) else {
+        return None
+    }
+    let (home, _) = lists.home[owner]
+    if home < list.len(s.param_root) && s.param_root[home] {
+        return Some(home)
+    }
+    None
+}
+
+// Whether a word this body writes is one no other parameter leads to, and `x` was reached from
+// another parameter. A write has its place and the lists in it to itself (OWN-9); what a value
+// only refers to may be shared, so nothing is known of a write that goes further.
+fn led_apart(b: ir.Body, s: Sums, written: HeldWord, x: HeldWord) -> bool {
+    let Some(info) = view s.aliases else {
+        return false
+    }
+    let Some(led) = view info.led_from else {
+        return false
+    }
+    if x.root >= list.len(led.from) {
+        return false
+    }
+    let Some(p) = owning_param(s, written) else {
+        return false
+    }
+    let mine = param_bit(b, p)
+    let other = led.from[x.root]
+    mine != 0
+        && other != 0
+        && other & (other - 1) == 0
+        && other & (LED_ELSEWHERE | mine) == 0
+        && (mine | other) & led.moved == 0
+}
+
 fn call_modifies_field(b: ir.Body, s: Sums, c_id: u64, word: HeldWord) -> bool {
     if s.quiet[c_id] || s.readonly[c_id] || is_direct_readonly(s, c_id) {
         return false
@@ -2511,7 +2759,9 @@ fn call_modifies_field(b: ir.Body, s: Sums, c_id: u64, word: HeldWord) -> bool {
         if let ir.Runtime(r) = row.callee && makes_list(b, r) && word.root != reserve {
             return false
         }
-        if outgrown(s, word, reserve) || outgrown_param(s, word, reserve) {
+        if outgrown(s, word, reserve)
+            || outgrown_param(s, word, reserve)
+            || led_apart(b, s, list_header_at(reserve, 0), word) {
             return false
         }
     }
@@ -2843,6 +3093,9 @@ fn collect_retain_fields(
                             continue
                         }
                         at.value = ir.value_name(v)
+                        if led_apart(b, s, at, word) || cand.mutable && led_apart(b, s, word, at) {
+                            continue
+                        }
                         if field_may_overlap(
                             b,
                             f,
@@ -2876,6 +3129,9 @@ fn collect_retain_fields(
                             continue
                         }
                         at.value = ir.value_name(r)
+                        if led_apart(b, s, word, at) {
+                            continue
+                        }
                         if field_may_overlap(
                             b,
                             f,
@@ -3553,7 +3809,9 @@ fn retain_fields_apply(
                     }
                     ir.Switch(arms: arms, otherwise: other, ..) => {
                         for ai in int.widen(arms.start) .. ir.end(arms) {
-                            let da: u64 = int.widen(b.edges[int.widen(b.arms[ai].edge.id)].target.id)
+                            let da: u64 = int.widen(
+                                b.edges[int.widen(b.arms[ai].edge.id)].target.id,
+                            )
                             if q.inside[da] {
                                 m_next = m_next | blk_read_mask[da] | succ_read_mask[da]
                             }
@@ -3725,8 +3983,14 @@ fn retain_fields_apply(
                                 if !need_reload {
                                     for j in (i + 1) .. end {
                                         if let ir.Read(result: rr, address: ra) = b.insts[j] {
-                                            if let Some(at) = touched(b, s, ra, rr)
-                                                && find_field_idx(mut_fields, at) == k {
+                                            if let Some(
+                                                at,
+                                            ) = touched(
+                                                b,
+                                                s,
+                                                ra,
+                                                rr,
+                                            ) && find_field_idx(mut_fields, at) == k {
                                                 need_reload = true
                                                 break
                                             }
@@ -3934,15 +4198,33 @@ fn hash_sums_val(
                 PR_NONE
             },
         )
+        if let Some(led) = view info.led_from {
+            lf_put_u64(
+                mut buf,
+                if v < list.len(led.from) {
+                    led.from[v]
+                } else {
+                    LED_ELSEWHERE
+                },
+            )
+            lf_put_u64(mut buf, led.moved)
+        }
         if v < list.len(s.local_base)
             && s.local_base[v] != PR_NONE
             && s.local_base[v] < list.len(info.slot_escaped) {
             lf_put_bool(mut buf, info.slot_escaped[s.local_base[v]])
+            lf_put_bool(mut buf, info.climbs)
         }
         if let Some(lists) = view info.lists {
             lf_put_u8(mut buf, 1)
             lf_put_bool(mut buf, v < list.len(lists.bare_handle) && lists.bare_handle[v])
             lf_put_bool(mut buf, v < list.len(lists.fixed_list) && lists.fixed_list[v])
+            let owner = if v < list.len(info.elem_owner) {
+                info.elem_owner[v]
+            } else {
+                PR_NONE
+            }
+            lf_put_bool(mut buf, owner < list.len(lists.fixed_list) && lists.fixed_list[owner])
             if v < list.len(lists.home) {
                 lf_put_u64(mut buf, lists.home[v].0)
                 lf_put_u64(mut buf, lists.home[v].1)
