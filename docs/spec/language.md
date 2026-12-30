@@ -1271,7 +1271,8 @@ fn f(n: u64) -> Option[u64] { Some(half(n) ?=> |_| 0) }   // refused: LANG-18, t
 Functions may call each other and themselves freely; each call's signature is all the
 caller needs. An activation past the task's stack allowance fails with the cause `Stack`
 ([FAIL-17](failure.md#fail-17-stack-exhaustion)). Mechanical release ([FAIL-13](failure.md#fail-13-mechanical-release)) uses
-constant stack whatever the depth of the value; a finalizer is an ordinary call.
+constant stack whatever the depth of the value. A finalizer never fails with `Stack`: a native
+build refuses one that can recurse.
 
 ### LANG-20: Constants
 
