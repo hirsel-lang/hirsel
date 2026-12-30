@@ -230,6 +230,44 @@ def release_product():
     return data | config
 
 
+def stage_verify_solver(toolchain, target, archive):
+    """Install the optional Verify profile, never a PATH executable or an unchecked zip tree."""
+    import zipfile
+    profile = DIST / 'verify-solver/profile.hdata'
+    asset = json.loads(subprocess.check_output(
+        [compiler(), 'run', '.', '--frozen', '--grant', 'ReadOnlyDir=.', '--grant', 'Stdout',
+         '--grant', 'Stderr', '--', target], cwd=profile.parent))
+    directory = toolchain.resolve(strict=True) / 'verify'
+    directory.mkdir(mode=0o755, exist_ok=True)
+    root = Path(asset['archive']).stem
+    with archive.open('rb') as source:
+        digest = hashlib.sha256()
+        for part in iter(lambda: source.read(1 << 20), b''):
+            digest.update(part)
+        if digest.hexdigest() != asset['archive_sha256']:
+            raise ValueError(f'{target}: expected {asset["archive"]} sha256 {asset["archive_sha256"]}')
+        source.seek(0)
+        with tempfile.TemporaryDirectory(dir=directory) as scratch, zipfile.ZipFile(source) as z:
+            staged = Path(scratch) / 'z3'
+            staged.mkdir(mode=0o755)
+            for member, name, expected, mode, limit in (
+                    ('bin/z3', 'z3', asset['executable_sha256'], 0o500, 64 << 20),
+                    ('LICENSE.txt', 'LICENSE.txt', asset['license_sha256'], 0o400, 64 << 10)):
+                item = z.getinfo(f'{root}/{member}')
+                if item.file_size > limit:
+                    raise ValueError(f'{item.filename}: exceeds profile size bound')
+                data = z.read(item)
+                if hashlib.sha256(data).hexdigest() != expected:
+                    raise ValueError(f'{item.filename}: digest mismatch')
+                path = staged / name
+                path.write_bytes(data)
+                path.chmod(mode)
+            shutil.copyfile(profile, staged / 'profile.hdata')
+            (staged / 'profile.hdata').chmod(0o400)
+            staged.rename(directory / 'z3')
+    return directory / 'z3/z3'
+
+
 def user_emulator(machine):
     for name in (f'qemu-{machine}', f'qemu-{machine}-static'):
         if qemu := shutil.which(name):
@@ -436,6 +474,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('test')
+    solver = sub.add_parser('stage-verify-solver', help='stage a pinned upstream Z3 zip in a toolchain')
+    solver.add_argument('toolchain', type=Path)
+    solver.add_argument('target')
+    solver.add_argument('archive', type=Path)
     compute = sub.add_parser('compute')
     compute.add_argument('compiler', type=Path)
     compute.add_argument('case', choices=['witness', 'sizes', 'parity', 'packet_sdk', 'admission', 'lean', 'residue', 'bundle', 'exports', 'all'])
@@ -467,6 +509,9 @@ def main():
         cmd.add_argument('archives', type=Path)
     args = parser.parse_args()
     op = args.command
+    if op == 'stage-verify-solver':
+        print(stage_verify_solver(args.toolchain, args.target, args.archive))
+        return
     if op == 'compute':
         try:
             return programs(args.compiler, None, args.case, node=args.node, tsc=args.tsc)

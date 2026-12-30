@@ -30,6 +30,23 @@ Use the previous release's assets for the initial install and the candidate's
 assets for the upgrade. Keep those directories separate because both releases
 use the same launcher filename. The public installer cannot consume this mirror.
 
+### Optional Verify solver
+
+`verify --maintain` can search for scalar counterexamples with Z3 5.4.1. Download the host zip
+named in [the solver profile](verify-solver/profile.hdata) from its release URL, then stage it
+into a writable kit with a matching launcher:
+
+```sh
+python3 tools/toolchain-dist/hdata.py stage-verify-solver "$kit/toolchain" "$target" "$zip"
+```
+
+Staging authenticates the archive, executable and upstream MIT license before publishing the
+`verify/z3` directory. The launcher pins the profile itself and starts only the matching executable
+image. No host `z3` or network access is used by Verify. These upstream Linux executables need
+glibc 2.38 and a compatible libstdc++; this profile is separate from the glibc 2.28 base release.
+A missing solver or an `unsat` reply cannot discharge an obligation. Only a `sat` model that
+replays against the bound property bodies can produce a counterexample.
+
 ### Compute kit checks
 
 The Hirsel package in [programs](programs) checks an installation with the separate
