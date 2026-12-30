@@ -14,6 +14,23 @@
 // More new ways out than this cost more code than the loop saves.
 const STEP_EXITS: u64 = 16
 
+// A stride that is no power of two is multiplied by the steps a chunk may take. The product can't
+// wrap while counts stay below the first of these and a chunk takes no more steps than the second,
+// the scheduler's window.
+const STRIDE_COUNTS: u64 = 1 << 47
+
+const STRIDE_STEPS: u64 = 65536
+
+// A stride known only as the loop runs is divided by on the way out, which `1 << STRIDE_TURNS`
+// turns repay.
+const STRIDE_TURNS: u64 = 5
+
+// The instructions of a loop's first tests worth writing again at the end of a turn, and the
+// most ends of a turn to write them at.
+const HEAD_INSTS: u64 = 12
+
+const HEAD_BACKS: u64 = 2
+
 // A body being written, a list of instructions for each block.
 type Ticking {
     insts: List[List[ir.Inst]],
@@ -33,13 +50,320 @@ fn paid_ticks(b: ir.Body, starts: List[(u64, u64)], mut known: Known) -> Option[
     if b.packed.len != 0 {
         return None
     }
-    let Some(take held) = held_counter(b, starts, mut known) else {
-        return joined_ticks(b)
+    let mut tested: List[u64] = ir.empty_list()
+    if let Some(take turned) = tests_again(b, starts, mut known, mut tested) {
+        if let Some(take paid) = paid_turns(turned, starts, tested, mut known) {
+            return Some(take paid)
+        }
+        return Some(take turned)
     }
-    if let Some(take joined) = joined_ticks(held) {
+    paid_turns(b, starts, tested, mut known)
+}
+
+fn paid_turns(
+    b: ir.Body,
+    starts: List[(u64, u64)],
+    tested: List[u64],
+    mut known: Known,
+) -> Option[ir.Body] {
+    let Some(take held) = held_counter(b, starts, mut known) else {
+        return joined_ticks(b, tested)
+    }
+    if let Some(take joined) = joined_ticks(held, tested) {
         return Some(take joined)
     }
     Some(take held)
+}
+
+// A loop that ticks at the end of a turn and again after its first tests, some of which leave.
+type TestedHead {
+    // The blocks from the head to that second tick.
+    chain: List[u64],
+    back: List[u64]
+}
+
+// Writes the first tests of such a loop again at the end of each turn, up to the second tick.
+// One way then leads from the first tick to the second, and one charge can pay for both. The way
+// into the loop keeps its tests, so a loop that turns once or never takes the code it had.
+// `tested` gets the blocks whose tests may leave between the two.
+fn tests_again(
+    b: ir.Body,
+    starts: List[(u64, u64)],
+    mut known: Known,
+    mut tested: List[u64],
+) -> Option[ir.Body] {
+    if b.task_base == 0
+        || !ticks(b, 0, list.len(b.insts))
+        || !know_flow(b, mut known)
+        || !looping(known) {
+        return None
+    }
+    let mut heads: List[TestedHead] = ir.empty_list()
+    let mut w: Option[ir.Body] = None
+    if let Some(f) = view known.flow {
+        for q in loop_groups(b, f, false, None) {
+            let Some((take chain, tick)) = second_tick(b, f, q, starts) else {
+                continue
+            }
+            if option.is_none(view w) {
+                w = Some(ir.dup(b))
+            }
+            if let Some(mut next) = w {
+                split_after(mut next, chain[list.len(chain) - 1], tick)
+                ir.push(mut heads, TestedHead(chain: take chain, back: clone(q.back)))
+            }
+        }
+    }
+    let mut split = w?
+    if !know_flow(split, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let idom = pr_idoms(f, list.len(split.blocks))
+    let mut ready: List[bool] = ir.empty_list()
+    for h in view heads {
+        ir.push(mut ready, close_head(f, idom, h, mut split))
+    }
+    if !list.contains(ready, true) {
+        return None
+    }
+    let mut out = ir.dup(split)
+    for i in 0u64 .. list.len(heads) {
+        if ready[i] {
+            for e in heads[i].back {
+                test_again(split, heads[i], e, mut out, mut tested)
+            }
+        }
+    }
+    Some(take out)
+}
+
+// The blocks from the head of `q` to its second tick, and that tick, when only tests that leave
+// the loop and what they read lie between it and the tick that ends every turn.
+fn second_tick(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    starts: List[(u64, u64)],
+) -> Option[(List[u64], u64)] {
+    if list.len(q.back) > HEAD_BACKS || !natural_loop(f, q) {
+        return None
+    }
+    for (head, entry) in starts {
+        if head == q.head || entry == q.head {
+            return None
+        }
+    }
+    let mut closing: List[u64] = ir.empty_list()
+    for e in q.back {
+        let (tick, on) = closing_tick(b, f.src[e])?
+        if on != e {
+            return None
+        }
+        ir.push(mut closing, tick)
+    }
+    let mut chain: List[u64] = ir.empty_list()
+    let mut size = 0u64
+    let mut t = q.head
+    while true {
+        ir.push(mut chain, t)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if step_tick(b, i) {
+                if list.contains(closing, i) {
+                    return None
+                }
+                return Some((take chain, i))
+            }
+            size += 1
+            if size > HEAD_INSTS
+                || !waits_past(b, b.insts[i])
+                || ir.fail_of(b, b.insts[i]) != None {
+                return None
+            }
+        }
+        let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
+            return None
+        }
+        let yes: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+        let no: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+        if q.inside[yes] == q.inside[no] {
+            return None
+        }
+        t = if q.inside[yes] {
+            yes
+        } else {
+            no
+        }
+        if t == q.head || list.len(f.preds[t]) != 1 {
+            return None
+        }
+    }
+    None
+}
+
+// Ends block `t` after instruction `i`. A new block goes on from there.
+fn split_after(mut w: ir.Body, t: u64, i: u64) {
+    let rest = list.len(w.blocks)
+    let insts = w.blocks[t].insts
+    let on = fresh_edge(mut w, rest, ir.empty_list())
+    let term = w.blocks[t].term
+    let raises = w.raises[t]
+    let none = ir.Range(start: 0, len: 0)
+    ir.push(mut w.blocks, ir.Block(params: none, insts: pk_range(i + 1, ir.end(insts)), term: term))
+    ir.push(mut w.raises, raises)
+    w.raises[t] = 0
+    w.blocks[t].insts = pk_range(int.widen(insts.start), i + 1)
+    w.blocks[t].term = ir.Jump(on)
+}
+
+// Hands what the first tests of `h` work out to the blocks they lead to, as parameters, so that
+// a second writing of them can lead there too. False when something past them still reads a name
+// of theirs.
+fn close_head(f: PrFlow, idom: List[u64], h: TestedHead, mut w: ir.Body) -> bool {
+    let head = h.chain[0]
+    let mut to: List[u64] = ir.empty_list()
+    for at in 0u64 .. list.len(h.chain) {
+        for x in f.succs[h.chain[at]] {
+            if !list.contains(h.chain, x) && !list.contains(to, x) && pr_dominates(idom, head, x) {
+                ir.push(mut to, x)
+            }
+        }
+    }
+    // A block hands on only what it is handed, so the last that control reaches come first.
+    let mut left = list.len(f.order)
+    while left != 0 {
+        left -= 1
+        let x = f.order[left]
+        if !list.contains(to, x) || f.exc[x] {
+            continue
+        }
+        let u = chain_names(w, h.chain)
+        if !names_read(f, idom, u, x, h.chain, w) {
+            continue
+        }
+        let mut next = ir.dup(w)
+        let mut places = ExitPlaces(pointers: map.new(), bindings: map.new())
+        close_exit(w, f, idom, u, x, mut places, mut next)
+        if !map.is_empty(places.pointers) {
+            return false
+        }
+        w = take next
+    }
+    let u = chain_names(w, h.chain)
+    !names_read(f, idom, u, head, h.chain, w)
+}
+
+fn chain_names(b: ir.Body, chain: List[u64]) -> Turned {
+    let q = Turning(
+        head: chain[0],
+        blocks: clone(chain),
+        inside: ir.empty_list(),
+        into: ir.empty_list(),
+        back: ir.empty_list(),
+    )
+    turn_defs(b, q, None)
+}
+
+// Whether `x` or a block only it leads to, other than those of `chain`, reads a name of `u`.
+fn names_read(f: PrFlow, idom: List[u64], u: Turned, x: u64, chain: List[u64], b: ir.Body) -> bool {
+    let mut uses: List[u64] = ir.empty_list()
+    for t in f.order {
+        if !pr_dominates(idom, x, t) || list.contains(chain, t) {
+            continue
+        }
+        block_uses(b, t, mut uses)
+        for v in uses {
+            if u.within[v] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Writes the first tests of `h` again on its back edge `e`.
+fn test_again(b: ir.Body, h: TestedHead, e: u64, mut w: ir.Body, mut tested: List[u64]) {
+    let mut k = Copied(
+        value: ir.empty_list(),
+        address: ir.empty_list(),
+        block: ir.empty_list(),
+        out: ir.empty_list(),
+        flushes: PR_NONE,
+    )
+    pr_grow(mut k.value, int.widen(b.values))
+    pr_grow(mut k.address, list.len(b.addresses))
+    let u = chain_names(b, h.chain)
+    for v in 0u64 .. list.len(k.value) {
+        if u.within[v] {
+            k.value[v] = ir.value_name(fresh_value(mut w))
+        }
+    }
+    let first = list.len(w.blocks)
+    w.edges[e].target = ir.BlockId(id: ir.narrow(first))
+    w.edges[e].args = ir.Range(start: 0, len: 0)
+    // Only one way leads to each block, so what it is handed keeps its name.
+    name_params(b, h.chain[0], b.edges[e].args, mut k)
+    for at in 0u64 .. list.len(h.chain) {
+        let t = h.chain[at]
+        let start = list.len(w.insts)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = copied_inst(b, mut k, b.insts[i], None, mut w)
+            ir.push(mut w.insts, inst)
+            ir.push(mut w.origins, b.origins[i])
+        }
+        let end = list.len(w.insts)
+        let term = match b.blocks[t].term {
+            ir.Branch(condition: c, yes: y, no: n) => {
+                ir.push(mut tested, first + at)
+                let on = h.chain[at + 1]
+                let yes = tested_edge(b, y, on, first + at + 1, mut k, mut w)
+                let no = tested_edge(b, n, on, first + at + 1, mut k, mut w)
+                ir.Branch(condition: copied(k, c), yes: yes, no: no)
+            }
+            ir.Jump(on) => ir.Jump(tested_edge(b, on, PR_NONE, PR_NONE, mut k, mut w)),
+            ir.Switch(..) | ir.Return(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {
+                fail("a loop's first tests branch")
+            }
+        }
+        let none = ir.Range(start: 0, len: 0)
+        ir.push(mut w.blocks, ir.Block(params: none, insts: pk_range(start, end), term: term))
+        ir.push(mut w.raises, 0)
+    }
+}
+
+fn name_params(b: ir.Body, t: u64, args: ir.Range, mut k: Copied) {
+    let params = b.blocks[t].params
+    let mut names: List[u64] = ir.empty_list()
+    for i in int.widen(args.start) .. ir.end(args) {
+        ir.push(mut names, k.value[ir.value_name(b.pool[i])])
+    }
+    for i in 0u64 .. list.len(names) {
+        k.value[ir.value_name(b.pool[int.widen(params.start) + i])] = names[i]
+    }
+}
+
+// Edge `e` of a test written again: to `next` where it led to `on`, or else where it led.
+fn tested_edge(
+    b: ir.Body,
+    e: ir.EdgeId,
+    on: u64,
+    next: u64,
+    mut k: Copied,
+    mut w: ir.Body,
+) -> ir.EdgeId {
+    let edge = b.edges[int.widen(e.id)]
+    let to: u64 = int.widen(edge.target.id)
+    if to == on {
+        name_params(b, on, edge.args, mut k)
+        return fresh_edge(mut w, next, ir.empty_list())
+    }
+    let mut args: List[ir.ValueId] = ir.empty_list()
+    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+        ir.push(mut args, copied(k, b.pool[i]))
+    }
+    fresh_edge(mut w, to, args)
 }
 
 // The ticks of a task's body without loops.
@@ -47,7 +371,7 @@ fn straight_ticks(b: ir.Body, mut _known: Known) -> Option[ir.Body] {
     if b.task_base == 0 || b.packed.len != 0 {
         return None
     }
-    joined_ticks(b)
+    joined_ticks(b, [])
 }
 
 fn held_counter(b: ir.Body, starts: List[(u64, u64)], mut known: Known) -> Option[ir.Body] {
@@ -92,6 +416,7 @@ fn held_counter(b: ir.Body, starts: List[(u64, u64)], mut known: Known) -> Optio
     }
     let mut w = ir.dup(b)
     let mut k = ticking(b, starts)
+    ir.fill(mut k.written, list.len(b.insts), false)
     for q in loops {
         if owner[q.head] != q.head {
             continue
@@ -146,6 +471,9 @@ type Waiting {
     ways: List[u64],
     meets: List[Option[bool]],
     diamond_join: List[bool],
+    // The blocks whose tests may leave a loop before the tick that the others meet.
+    tested: List[bool],
+    dead_slot: List[bool],
     uses: List[u64],
     // The blocks that take the ticks a way out left waiting: the ticks, where it goes, the block.
     left: List[(List[u64], u64, ir.BlockId)]
@@ -164,7 +492,7 @@ type WorkCharge {
     origin: ir.Origin,
 }
 
-fn waiting_ticks(b: ir.Body) -> Option[ir.Body] {
+fn waiting_ticks(b: ir.Body, tested: List[u64]) -> Option[ir.Body] {
     if !ticks(b, 0, list.len(b.insts)) {
         return None
     }
@@ -174,12 +502,18 @@ fn waiting_ticks(b: ir.Body) -> Option[ir.Body] {
         ways: ir.empty_list(),
         meets: ir.empty_list(),
         diamond_join: ir.empty_list(),
+        tested: ir.empty_list(),
+        dead_slot: dead_fail_slots(b),
         uses: clone(uses),
         left: ir.empty_list(),
     )
     ir.fill(mut q.ways, n, 0)
     ir.fill(mut q.meets, n, None)
     ir.fill(mut q.diamond_join, n, false)
+    ir.fill(mut q.tested, n, false)
+    for t in tested {
+        q.tested[t] = true
+    }
     count_ways(b, mut q.ways)
     for t in 0u64 .. n {
         if let Some((_, _, join)) = pure_diamond_join(b, q, t) {
@@ -248,7 +582,7 @@ fn pure_diamond_arm(b: ir.Body, q: Waiting, t: u64) -> Option[u64] {
     }
     for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
         let inst = b.insts[i]
-        if step_tick(b, i) || ir.fail_of(b, inst) != None || !waits_past(b, inst) {
+        if step_tick(b, i) || ir.fail_of(b, inst) != None || !waits_past_in(b, q, i) {
             return None
         }
     }
@@ -478,7 +812,7 @@ fn inst_reads_name(inst: ir.Inst, name: u64) -> bool {
 
 // Whether a tick that waits from instruction `from` of block `t` meets another tick or an inline
 // `task_work` debit. At a fork, all outgoing ways must meet one so waiting ticks are not copied
-// across non-meeting branch arms.
+// across non-meeting branch arms, but for ways that leave a loop or trap.
 fn meets_tick(b: ir.Body, mut q: Waiting, t: u64, from: u64) -> bool {
     for i in from .. ir.end(b.blocks[t].insts) {
         if step_tick(b, i) {
@@ -487,7 +821,7 @@ fn meets_tick(b: ir.Body, mut q: Waiting, t: u64, from: u64) -> bool {
         if step_access(b, b.insts[i]) {
             return option.is_some(match_work_charge(b, q, t, i))
         }
-        if !waits_past(b, b.insts[i]) {
+        if !waits_past_in(b, q, i) {
             return false
         }
     }
@@ -499,12 +833,25 @@ fn meets_tick(b: ir.Body, mut q: Waiting, t: u64, from: u64) -> bool {
     if list.is_empty(edges) {
         return false
     }
+    let mut met = false
     for e in edges {
-        if !block_meets(b, mut q, int.widen(b.edges[e].target.id)) {
+        let to: u64 = int.widen(b.edges[e].target.id)
+        if block_meets(b, mut q, to) {
+            met = true
+        } else if !q.tested[t] && !raises_only(b, to) {
             return false
         }
     }
-    true
+    met
+}
+
+// Whether block `t` only raises.
+fn raises_only(b: ir.Body, t: u64) -> bool {
+    if let ir.Raise(..) | ir.Unreachable = b.blocks[t].term {
+        !ticks(b, int.widen(b.blocks[t].insts.start), ir.end(b.blocks[t].insts))
+    } else {
+        false
+    }
 }
 
 fn join_meets(b: ir.Body, mut q: Waiting, t: u64) -> bool {
@@ -538,6 +885,166 @@ fn waits_past(b: ir.Body, inst: ir.Inst) -> bool {
             | ir.Drop(..)
             | ir.Tick(..)
             | ir.Call(..) => only_words(inst),
+    }
+}
+
+// The local slot an address roots in. When `allow_deref` is false, any `Deref` step returns
+// `None` because the access lands outside the slot's own frame storage.
+fn tick_address_slot(b: ir.Body, a: ir.AddressId, allow_deref: bool) -> Option[u64] {
+    let mut cur = a
+    let mut hops = 0u64
+    let limit = list.len(b.addresses)
+    while hops <= limit {
+        let row = b.addresses[int.widen(cur.id)]
+        if !allow_deref {
+            for s in int.widen(row.steps.start) .. ir.end(row.steps) {
+                if let ir.Deref = b.steps[s] {
+                    return None
+                }
+            }
+        }
+        match row.base {
+            ir.SlotBase(slot) => return Some(int.widen(slot.id)),
+            ir.BaseAddress(base) => {
+                cur = base
+                hops += 1
+            }
+            ir.ValueBase(..)
+                | ir.FunctionBase(..)
+                | ir.DataBase(..)
+                | ir.StackBase
+                | ir.ContextBase => return None,
+        }
+    }
+    None
+}
+
+// Pure register-only inline calls that write no memory and never reach the runtime.
+fn pure_inline_call(b: ir.Body, i: u64) -> bool {
+    machine.inline_float(b, i) != None
+        || machine.inline_mul_wide(b, i)
+        || machine.inline_bit_count(b, i) != None
+        || machine.inline_select(b, i)
+        || machine.inline_prefetch(b, i)
+}
+
+fn keep_slot(b: ir.Body, a: ir.AddressId, mut dead: List[bool]) {
+    if let Some(s) = tick_address_slot(b, a, true) && s < list.len(dead) {
+        dead[s] = false
+    }
+}
+
+fn reach(to: ir.BlockId, mut seen: List[bool], mut pending: List[u64]) {
+    let id: u64 = int.widen(to.id)
+    if !seen[id] {
+        seen[id] = true
+        ir.push(mut pending, id)
+    }
+}
+
+// Local slots nothing can see once a tick fails: no block after a failed tick names them, and
+// their address is never taken. The runtime and callers may keep a taken address, so such a slot
+// can be read inside a slow tick.
+fn dead_fail_slots(b: ir.Body) -> List[bool] {
+    let mut dead: List[bool] = ir.empty_list()
+    ir.fill(mut dead, list.len(b.slot_words), true)
+    if list.is_empty(dead) {
+        return dead
+    }
+    let blocks = list.len(b.blocks)
+    let mut failed: List[bool] = ir.empty_list()
+    ir.fill(mut failed, blocks, false)
+    let mut pending: List[u64] = ir.empty_list()
+    for t in 0u64 .. blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let Some(to) = ir.fail_of(b, b.insts[i]) && step_tick(b, i) {
+                reach(to, mut failed, mut pending)
+            }
+        }
+    }
+    let mut edges: List[u64] = ir.empty_list()
+    while let Some(t) = ir.pop(mut pending) {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let Some(to) = ir.fail_of(b, b.insts[i]) {
+                reach(to, mut failed, mut pending)
+            }
+        }
+        if let ir.Raise(cleanup: Some(to), ..) = b.blocks[t].term {
+            reach(to, mut failed, mut pending)
+        }
+        ir.clear(mut edges)
+        rw_term_edges(b, t, mut edges)
+        for e in edges {
+            reach(b.edges[e].target, mut failed, mut pending)
+        }
+    }
+    for t in 0u64 .. blocks {
+        if let ir.Raise(cause: cause, ..) = b.blocks[t].term && failed[t] {
+            match cause {
+                ir.Fail(a) | ir.Unwrap(Some(a)) => keep_slot(b, a, mut dead),
+                ir.Assert(text: tx, left: lf, right: rt, ..) => {
+                    for a in [tx, lf, rt] {
+                        keep_slot(b, a, mut dead)
+                    }
+                }
+                ir.Bounds | ir.Unwrap(None) | ir.Capacity(..) | ir.Recorded | ir.Stack => {}
+            }
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[i] {
+                ir.Locate(address: a, ..) => keep_slot(b, a, mut dead),
+                ir.Place(address: a, ..)
+                    | ir.Read(address: a, ..)
+                    | ir.Store(address: a, ..)
+                    | ir.Drop(address: a, ..) => {
+                    if failed[t] {
+                        keep_slot(b, a, mut dead)
+                    }
+                }
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    if let ir.Closure(a) = row.callee {
+                        keep_slot(b, a, mut dead)
+                    }
+                    for ai in int.widen(row.args.start) .. ir.end(row.args) {
+                        if let ir.ByAddress(a) = b.args[ai] {
+                            keep_slot(b, a, mut dead)
+                        }
+                    }
+                }
+                ir.Const(..) | ir.Literal(..) | ir.Binary(..) | ir.Compare(..) | ir.Tick(..) => {}
+            }
+        }
+    }
+    take dead
+}
+
+// Like `waits_past`, and also crosses stores into local slots that are dead on every tick's
+// failure path plus pure register-only inline calls.
+fn waits_past_in(b: ir.Body, q: Waiting, i: u64) -> bool {
+    let inst = b.insts[i]
+    if waits_past(b, inst) {
+        return true
+    }
+    match inst {
+        ir.Store(address: a, ..) if !step_access(b, inst) => {
+            if let Some(s) = tick_address_slot(b, a, false) {
+                s < list.len(q.dead_slot) && q.dead_slot[s]
+            } else {
+                false
+            }
+        }
+        ir.Call(..) => ir.fail_of(b, inst) == None && pure_inline_call(b, i),
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => false,
     }
 }
 
@@ -632,7 +1139,8 @@ fn wait_ticks(
             ir.push(mut todo, (to, ir.empty_list()))
         }
         if !list.is_empty(waits) {
-            let out = leave_waits(b, waits, row.target, row.args, true, mut w, mut k, mut q)
+            let often = !raises_only(b, to)
+            let out = leave_waits(b, waits, row.target, row.args, often, mut w, mut k, mut q)
             w.edges[e].target = out
             w.edges[e].args = ir.Range(start: 0, len: 0)
         }
@@ -760,9 +1268,11 @@ fn same_callee(b: ir.Body, a: ir.Callee, c: ir.Callee) -> bool {
 }
 
 // Whether all waiting native task ticks share one call shape (callee, fail target, effects),
-// so a single slow-path loop can run them in order with one TaskGuard instead of `N`.
+// so a single slow-path loop can run them in order with one TaskGuard instead of `N`. Small
+// batches (2 or 3 ticks) stay straight-line so the cold slow path has no back edge that pulls
+// it inline ahead of the fast path.
 fn same_tick_shape(b: ir.Body, waits: List[u64]) -> bool {
-    if b.task_base == 0 || list.len(waits) < 2 {
+    if b.task_base == 0 || list.len(waits) < 4 {
         return false
     }
     let ir.Call(call: c0) = b.insts[waits[0]] else {
@@ -847,45 +1357,22 @@ fn emit_tick_loop(
         let sp = fresh_value(mut w)
         let tick_params = pk_pool(mut w, [sp])
         w.blocks[tick_blk].params = tick_params
-        if count == 2 {
-            let zero = fresh_value(mut w)
-            let is0 = fresh_value(mut w)
-            ir.push(mut k.insts[loop_head], ir.Const(result: zero, bits: 0))
-            ir.push(
-                mut k.insts[loop_head],
-                ir.Compare(op: ir.Eq, ty: ir.I64, result: is0, left: idx, right: zero),
-            )
-            ir.push(mut k.origins[loop_head], origin)
-            ir.push(mut k.origins[loop_head], origin)
-            let arm0 = step_block(mut w, mut k)
-            let s0 = tick_site_value(b, waits[0], mut w, mut k, arm0)
-            let to0 = fresh_edge(mut w, tick_blk, [s0])
-            w.blocks[arm0].term = ir.Jump(to0)
-            let arm1 = step_block(mut w, mut k)
-            let s1 = tick_site_value(b, waits[1], mut w, mut k, arm1)
-            let to1 = fresh_edge(mut w, tick_blk, [s1])
-            w.blocks[arm1].term = ir.Jump(to1)
-            let yes0 = fresh_edge(mut w, arm0, [])
-            let no1 = fresh_edge(mut w, arm1, [])
-            w.blocks[loop_head].term = ir.Branch(condition: is0, yes: yes0, no: no1)
-        } else {
-            let start = list.len(w.arms)
-            for j in 0u64 .. count {
-                let arm = step_block(mut w, mut k)
-                let sj = tick_site_value(b, waits[j], mut w, mut k, arm)
-                let to_tick = fresh_edge(mut w, tick_blk, [sj])
-                w.blocks[arm].term = ir.Jump(to_tick)
-                let e = fresh_edge(mut w, arm, [])
-                if j + 1 == count {
-                    w.blocks[loop_head]
-                        .term = ir.Switch(
-                        value: idx,
-                        arms: pk_range(start, list.len(w.arms)),
-                        otherwise: e,
-                    )
-                } else {
-                    ir.push(mut w.arms, ir.Arm(key: j, edge: e))
-                }
+        let start = list.len(w.arms)
+        for j in 0u64 .. count {
+            let arm = step_block(mut w, mut k)
+            let sj = tick_site_value(b, waits[j], mut w, mut k, arm)
+            let to_tick = fresh_edge(mut w, tick_blk, [sj])
+            w.blocks[arm].term = ir.Jump(to_tick)
+            let e = fresh_edge(mut w, arm, [])
+            if j + 1 == count {
+                w.blocks[loop_head]
+                    .term = ir.Switch(
+                    value: idx,
+                    arms: pk_range(start, list.len(w.arms)),
+                    otherwise: e,
+                )
+            } else {
+                ir.push(mut w.arms, ir.Arm(key: j, edge: e))
             }
         }
         sp
@@ -1077,9 +1564,9 @@ fn write_tick(b: ir.Body, i: u64, mut w: ir.Body, mut k: Ticking, at: u64) {
     ir.push(mut k.origins[at], b.origins[i])
 }
 
-fn joined_ticks(b: ir.Body) -> Option[ir.Body] {
+fn joined_ticks(b: ir.Body, tested: List[u64]) -> Option[ir.Body] {
     if b.task_base != 0 {
-        return waiting_ticks(b)
+        return waiting_ticks(b, tested)
     }
     let mut found: List[u64] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
@@ -1308,7 +1795,15 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
         w.edges[e].args = ir.Range(start: 0, len: 0)
     }
     let mut edges: List[u64] = ir.empty_list()
+    // The ticks that wait where each block starts. A copy takes over after a slow tick of the
+    // turn it is in, so there each tick is paid where it stands.
+    let mut waiting: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. n {
+        ir.push(mut waiting, ir.empty_list())
+    }
+    let wait = copy_start(k, q.head) == q.head
     for t in q.blocks {
+        let mut waits = replace(mut waiting[t], ir.empty_list())
         let mut steps = first[t]
         if steps == PR_NONE {
             steps = last[f.preds[t][0]]
@@ -1353,9 +1848,14 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
                         continue
                     }
                 }
-                let (on, left) = pay_step(mut w, mut k, at, steps, b.insts[i], origin)
+                ir.push(mut waits, i)
+                if wait && held_meets(b, f, q, first, t, i + 1) {
+                    continue
+                }
+                let (on, left) = pay_steps(b, waits, mut w, mut k, at, steps)
                 at = on
                 steps = left
+                ir.clear(mut waits)
                 continue
             }
             let mut inst = b.insts[i]
@@ -1378,11 +1878,13 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
                     began = first[to]
                 }
                 turn_back(
+                    b,
+                    waits,
                     mut w,
                     mut k,
                     at,
                     steps,
-                    b.insts[tick],
+                    tick,
                     ir.EdgeId(id: ir.narrow(e)),
                     row,
                     ir.BlockId(id: ir.narrow(again)),
@@ -1400,15 +1902,70 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
             if !q.inside[to] {
                 let row = w.edges[e]
                 let origin = ir.origin(0, false, 0)
-                let flush = flush_steps(mut w, mut k, steps, row.target, row.args, origin)
-                w.edges[e].target = flush
+                let on = if list.is_empty(waits) {
+                    flush_steps(mut w, mut k, steps, row.target, row.args, origin)
+                } else {
+                    let out = step_block(mut w, mut k)
+                    let (paid, left) = pay_steps(b, waits, mut w, mut k, out, steps)
+                    let flush = flush_steps(mut w, mut k, left, row.target, row.args, origin)
+                    let leave = step_edge(mut w, flush, ir.Range(start: 0, len: 0))
+                    w.blocks[paid].term = ir.Jump(leave)
+                    ir.BlockId(id: ir.narrow(out))
+                }
+                w.edges[e].target = on
                 w.edges[e].args = ir.Range(start: 0, len: 0)
+            } else if !list.is_empty(waits) {
+                waiting[to] = clone(waits)
             } else if first[to] != PR_NONE {
                 let args = with_steps(mut w, b.edges[e].args, steps)
                 w.edges[e].args = args
             }
         }
     }
+}
+
+// Whether a tick that waits from instruction `from` of block `t` meets another of loop `q`, with
+// only tests that leave the loop between them.
+fn held_meets(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    first: List[u64],
+    from_block: u64,
+    from: u64,
+) -> bool {
+    let mut t = from_block
+    let mut i = from
+    let mut edges: List[u64] = ir.empty_list()
+    while true {
+        while i < ir.end(b.blocks[t].insts) {
+            if step_tick(b, i) {
+                return true
+            }
+            if !waits_past(b, b.insts[i]) || ir.fail_of(b, b.insts[i]) != None {
+                return false
+            }
+            i += 1
+        }
+        ir.clear(mut edges)
+        rw_term_edges(b, t, mut edges)
+        let mut on = PR_NONE
+        for e in edges {
+            let to: u64 = int.widen(b.edges[e].target.id)
+            if q.inside[to] {
+                if on != PR_NONE {
+                    return false
+                }
+                on = to
+            }
+        }
+        if on == PR_NONE || first[on] != PR_NONE || list.len(f.preds[on]) != 1 {
+            return false
+        }
+        t = on
+        i = int.widen(b.blocks[t].insts.start)
+    }
+    false
 }
 
 // The block a loop starts again in after a slow tick: its copy's tests, or its head.
@@ -1447,13 +2004,7 @@ type TurnSteps {
 
 // The steps of a loop that takes as many whichever way a turn goes, the last at its end, and
 // reaches the runtime nowhere else, so that its count alone says how many steps it took.
-fn turn_steps(b: ir.Body, f: PrFlow, q: Turning, c: Counted) -> Option[TurnSteps] {
-    let FixedStep(step) = c.step else {
-        return None
-    }
-    if step & (step - 1) != 0 {
-        return None
-    }
+fn turn_steps(b: ir.Body, f: PrFlow, q: Turning) -> Option[TurnSteps] {
     let mut before: List[u64] = ir.empty_list()
     ir.fill(mut before, list.len(b.blocks), PR_NONE)
     let mut after = clone(before)
@@ -1627,9 +2178,93 @@ fn home_block(b: ir.Body, q: Turning, mut w: ir.Body) -> u64 {
     list.len(w.blocks) - 1
 }
 
+// Whether the range is known to end before the count has gone up by `least`.
+fn short_range(b: ir.Body, s: Sums, q: Turning, c: Counted, least: u64) -> bool {
+    if s.root[c.limit] != PR_NONE {
+        return false
+    }
+    let from = match entry_word(b, s, q, value_of(c.count)) {
+        Some(v) => v,
+        None => 0,
+    }
+    s.offset[c.limit] < from || s.offset[c.limit] - from < least
+}
+
+// The tests before a task's copy of a loop that goes up by `step`, a value from before the loop.
+fn start_stride(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    step: u64,
+    mut g: Front,
+    mut w: ir.Body,
+) -> bool {
+    if short_range(b, s, q, c, 1 << STRIDE_TURNS) {
+        return false
+    }
+    let count = ir.value_name(g.params[c.at])
+    let limit = carry(b, s, u, mut g, mut w, c.limit)
+    // A short loop goes no further than the first test, nor does one that goes up by 0. The
+    // second refuses a length that wrapped.
+    let length = front_word(mut w, mut g, ir.Sub, limit, count)
+    let shift = front_constant(mut w, mut g, STRIDE_TURNS)
+    let most = front_word(mut w, mut g, ir.Shr, length, shift)
+    let one = front_constant(mut w, mut g, 1)
+    let below = front_word(mut w, mut g, ir.Sub, step, one)
+    let long = fresh_value(mut w)
+    ir.push(
+        mut g.insts,
+        ir.Compare(
+            op: ir.Lt,
+            ty: ir.U64,
+            result: long,
+            left: value_of(below),
+            right: value_of(most),
+        ),
+    )
+    front_test(mut w, mut g, ir.value_name(long))
+    front_require(mut w, mut g, count, limit)
+    let top = front_constant(mut w, mut g, STRIDE_COUNTS)
+    front_require(mut w, mut g, limit, top)
+    // So the count goes past its limit without wrapping.
+    ir.push(
+        mut g.tested,
+        Bound(
+            line: Line(
+                from: step,
+                cursor: PR_NONE,
+                scale: 1,
+                offset: c.lead,
+                right: 0,
+                loose: false,
+            ),
+            limit: PR_NONE,
+        ),
+    )
+    let lead = front_constant(mut w, mut g, c.lead)
+    let last = front_word(mut w, mut g, ir.Sub, limit, lead)
+    stop_at_tick(c, last, lead, mut g, mut w)
+    true
+}
+
+// The lesser of two words, where a new block of the tests starts.
+fn front_least(mut w: ir.Body, mut g: Front, l: u64, x: u64) -> u64 {
+    let mut fits = PR_NONE
+    front_less(mut w, mut g, l, x, mut fits)
+    let next = list.len(w.blocks) + 1
+    let yes = fresh_edge(mut w, next, [value_of(l)])
+    let no = fresh_edge(mut w, next, [value_of(x)])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(fits), yes: yes, no: no))
+    let least = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [least])
+    ir.value_name(least)
+}
+
 // Ends a copy that would run to the count `last` before the tick that may call the runtime. The
 // counter is one more than the steps that don't.
-fn stop_at_tick(c: Counted, step: u64, last: u64, lead: u64, mut g: Front, mut w: ir.Body) {
+fn stop_at_tick(c: Counted, last: u64, lead: u64, mut g: Front, mut w: ir.Body) {
     let at = step_word(mut w)
     let mut counter = g.counter
     if counter == PR_NONE {
@@ -1638,23 +2273,33 @@ fn stop_at_tick(c: Counted, step: u64, last: u64, lead: u64, mut g: Front, mut w
     ir.push(mut g.insts, ir.Place(address: at, fail: None))
     ir.push(mut g.insts, ir.Read(result: value_of(counter), address: at))
     let least = front_constant(mut w, mut g, TASK_TURNS * g.each + 1)
-    let enough = fresh_value(mut w)
-    ir.push(
-        mut g.insts,
-        ir.Compare(
-            op: ir.Le,
-            ty: ir.I64,
-            result: enough,
-            left: value_of(least),
-            right: value_of(counter),
-        ),
-    )
-    front_test(mut w, mut g, ir.value_name(enough))
+    let shift = stride_shift(c.step)
+    if shift == None {
+        let spare = front_word(mut w, mut g, ir.Sub, counter, least)
+        let most = front_constant(mut w, mut g, STRIDE_STEPS)
+        front_require(mut w, mut g, spare, most)
+    } else {
+        let enough = fresh_value(mut w)
+        ir.push(
+            mut g.insts,
+            ir.Compare(
+                op: ir.Le,
+                ty: ir.I64,
+                result: enough,
+                left: value_of(least),
+                right: value_of(counter),
+            ),
+        )
+        front_test(mut w, mut g, ir.value_name(enough))
+    }
     // The turns after the first: those the range has, or those the counter allows.
     let count = ir.value_name(g.params[c.at])
-    let shift = front_constant(mut w, mut g, int.widen(int.trailing_zeros(step)))
     let span = front_word(mut w, mut g, ir.Sub, last, count)
-    let turns = front_word(mut w, mut g, ir.Shr, span, shift)
+    let mut turns = PR_NONE
+    if let Some(bits) = shift {
+        let by = front_constant(mut w, mut g, bits)
+        turns = front_word(mut w, mut g, ir.Shr, span, by)
+    }
     let quiet = if g.each == 1 {
         let two = front_constant(mut w, mut g, 2)
         front_word(mut w, mut g, ir.Sub, counter, two)
@@ -1665,16 +2310,19 @@ fn stop_at_tick(c: Counted, step: u64, last: u64, lead: u64, mut g: Front, mut w
         let whole = front_word(mut w, mut g, ir.Div, steps, each)
         front_word(mut w, mut g, ir.Sub, whole, one)
     }
-    let mut fits = PR_NONE
-    front_less(mut w, mut g, turns, quiet, mut fits)
-    let next = list.len(w.blocks) + 1
-    let yes = fresh_edge(mut w, next, [value_of(turns)])
-    let no = fresh_edge(mut w, next, [value_of(quiet)])
-    close_block(mut w, mut g, ir.Branch(condition: value_of(fits), yes: yes, no: no))
-    let more = fresh_value(mut w)
-    g.opening = pk_pool(mut w, [more])
-    let shift = front_constant(mut w, mut g, int.widen(int.trailing_zeros(step)))
-    let way = front_word(mut w, mut g, ir.Shl, ir.value_name(more), shift)
+    let way = if let Some(bits) = shift {
+        let more = front_least(mut w, mut g, turns, quiet)
+        let by = front_constant(mut w, mut g, bits)
+        front_word(mut w, mut g, ir.Shl, more, by)
+    } else {
+        // The range is not divided into turns: the copy also ends at a count past its last turn.
+        let by = match c.step {
+            FixedStep(step) => front_constant(mut w, mut g, step),
+            InvariantStep(step) => step,
+        }
+        let ahead = front_word(mut w, mut g, ir.Mul, quiet, by)
+        front_least(mut w, mut g, ahead, span)
+    }
     let last = front_word(mut w, mut g, ir.Add, count, way)
     g.last = last
     let bound = front_word(mut w, mut g, ir.Add, last, lead)
@@ -1684,13 +2332,21 @@ fn stop_at_tick(c: Counted, step: u64, last: u64, lead: u64, mut g: Front, mut w
     }
 }
 
+// The bits a stride shifts by, where it is a known power of two.
+fn stride_shift(step: LoopStep) -> Option[u64] {
+    if let FixedStep(by) = step && by & (by - 1) == 0 {
+        return Some(int.widen(int.trailing_zeros(by)))
+    }
+    None
+}
+
 // The block of a way out of a copy, on its way by `next`: takes from the counter one step for
-// each turn that went back from the count `from` to `count`.
-fn flush_turns(
+// each turn that went back from the count `from` to `count`, a whole number of strides.
+fn settle_turns(
     mut w: ir.Body,
     count: u64,
     from: u64,
-    step: u64,
+    step: LoopStep,
     origin: ir.Origin,
     next: ir.EdgeId,
 ) {
@@ -1699,14 +2355,19 @@ fn flush_turns(
     let at = step_word(mut w)
     let into = step_word(mut w)
     let counter = fresh_value(mut w)
-    let shift = fresh_value(mut w)
+    let known = fresh_value(mut w)
     let gone = fresh_value(mut w)
     let turns = fresh_value(mut w)
     let left = fresh_value(mut w)
+    let (op, bits, by) = match (stride_shift(step), step) {
+        (Some(bits), _) => (ir.Shr, bits, known),
+        (None, FixedStep(by)) => (ir.Div, by, known),
+        (None, InvariantStep(by)) => (ir.Div, 0, value_of(by)),
+    }
     for inst in [
         ir.Place(address: at, fail: None),
         ir.Read(result: counter, address: at),
-        ir.Const(result: shift, bits: int.widen(int.trailing_zeros(step))),
+        ir.Const(result: known, bits: bits),
         ir.Binary(
             op: ir.Sub,
             ty: ir.I64,
@@ -1715,7 +2376,7 @@ fn flush_turns(
             right: value_of(from),
             fail: None,
         ),
-        ir.Binary(op: ir.Shr, ty: ir.U64, result: turns, left: gone, right: shift, fail: None),
+        ir.Binary(op: op, ty: ir.U64, result: turns, left: gone, right: by, fail: None),
         ir.Binary(op: ir.Sub, ty: ir.I64, result: left, left: counter, right: turns, fail: None),
         ir.Place(address: into, fail: None),
         ir.Store(address: into, value: left),
@@ -1809,19 +2470,20 @@ fn only_words(inst: ir.Inst) -> bool {
     }
 }
 
-// Takes one step from `steps` at the end of block `at`. Gives what is left, and whether that
+// Takes `count` steps from `steps` at the end of block `at`. Gives what is left, and whether that
 // needs no slow tick.
-fn take_step(
+fn take_steps(
     mut w: ir.Body,
     mut k: Ticking,
     at: u64,
     steps: u64,
+    count: u64,
     origin: ir.Origin,
 ) -> (u64, ir.ValueId) {
     let zero = fresh_value(mut w)
     ir.push(mut k.insts[at], ir.Const(result: zero, bits: 0))
     ir.push(mut k.origins[at], origin)
-    let paid = add_steps(mut w, mut k, at, ir.Sub, steps, 1, origin)
+    let paid = add_steps(mut w, mut k, at, ir.Sub, steps, count, origin)
     let more = fresh_value(mut w)
     ir.push(
         mut k.insts[at],
@@ -1831,18 +2493,13 @@ fn take_step(
     (paid, more)
 }
 
-// The block where `tick` runs on the counter as it stood before `paid`, as it always has,
+// The block where tick `i` runs on the counter as it stood before `paid`, as it always has,
 // and the counter after it.
-fn slow_tick(
-    mut w: ir.Body,
-    mut k: Ticking,
-    paid: u64,
-    tick: ir.Inst,
-    origin: ir.Origin,
-) -> (u64, u64) {
+fn slow_tick(b: ir.Body, i: u64, mut w: ir.Body, mut k: Ticking, paid: u64) -> (u64, u64) {
+    let origin = b.origins[i]
     let slow = step_block(mut w, mut k)
     write_steps(mut w, mut k, slow, paid, 2, origin)
-    push_tick(w, mut k, slow, tick, origin)
+    write_tick(b, i, mut w, mut k, slow)
     let drawn = read_steps(mut w, mut k, slow, origin)
     (slow, drawn)
 }
@@ -1860,17 +2517,35 @@ fn push_tick(b: ir.Body, mut k: Ticking, at: u64, tick: ir.Inst, origin: ir.Orig
     ir.push(mut k.origins[at], origin)
 }
 
-// Ticks at the end of block `at`. Gives the block that goes on, and the counter there.
-fn pay_step(
+// Runs the ticks `waits` at the end of block `at`, with one test for them all where none is slow.
+// Gives the block that goes on, and the counter there.
+fn pay_steps(
+    b: ir.Body,
+    waits: List[u64],
     mut w: ir.Body,
     mut k: Ticking,
     at: u64,
     steps: u64,
-    tick: ir.Inst,
-    origin: ir.Origin,
 ) -> (u64, u64) {
-    let (paid, more) = take_step(mut w, mut k, at, steps, origin)
-    let (slow, drawn) = slow_tick(mut w, mut k, paid, tick, origin)
+    let origin = b.origins[waits[0]]
+    let (paid, more) = take_steps(mut w, mut k, at, steps, list.len(waits), origin)
+    let mut slow = PR_NONE
+    let mut last = PR_NONE
+    let mut drawn = steps
+    if list.len(waits) == 1 {
+        let (at_slow, after) = slow_tick(b, waits[0], mut w, mut k, paid)
+        slow = at_slow
+        last = at_slow
+        drawn = after
+    } else {
+        slow = step_block(mut w, mut k)
+        last = slow
+        for i in waits {
+            let (on, after) = pay_steps(b, [i], mut w, mut k, last, drawn)
+            last = on
+            drawn = after
+        }
+    }
     let on = step_block(mut w, mut k)
     let left = ir.value_name(fresh_value(mut w))
     let none = ir.Range(start: 0, len: 0)
@@ -1882,21 +2557,24 @@ fn pay_step(
     let slow_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(slow)), none)
     let back_args = with_steps(mut w, none, drawn)
     let back = step_edge(mut w, to, back_args)
-    w.blocks[slow].term = ir.Jump(back)
+    w.blocks[last].term = ir.Jump(back)
     w.blocks[at].term = ir.Branch(condition: more, yes: fast, no: slow_edge)
     (on, left)
 }
 
-// Ticks at the end of block `at`, which leaves by `e`, whose row was `row`. Both ways go
+// Runs `waits` and then `tick` at the end of block `at`, which leaves by `e`, whose row was `row`,
+// with one test for them all where none is slow. Both ways go
 // straight there, so no value has to be in the same place after them. A slow tick goes to
 // `again`, where the counter is a parameter when `held`. So does a turn that ends with no fewer
 // steps than the `began` it started with, where that is a value: a tick inside it was slow.
 fn turn_back(
+    b: ir.Body,
+    waits: List[u64],
     mut w: ir.Body,
     mut k: Ticking,
     at: u64,
     steps: u64,
-    tick: ir.Inst,
+    tick: u64,
     e: ir.EdgeId,
     row: ir.Edge,
     again: ir.BlockId,
@@ -1904,22 +2582,37 @@ fn turn_back(
     began: u64,
     origin: ir.Origin,
 ) {
-    let (paid, more) = take_step(mut w, mut k, at, steps, origin)
-    let (slow, drawn) = slow_tick(mut w, mut k, paid, tick, origin)
+    let none = ir.Range(start: 0, len: 0)
+    let (paid, more) = take_steps(mut w, mut k, at, steps, list.len(waits) + 1, origin)
     let args = with_steps(mut w, row.args, paid)
     w.edges[int.widen(e.id)].args = args
+    if !list.is_empty(waits) {
+        let first = step_block(mut w, mut k)
+        let mut last = first
+        let mut left = steps
+        for i in waits {
+            let (on, after) = pay_steps(b, [i], mut w, mut k, last, left)
+            last = on
+            left = after
+        }
+        let on = step_edge(mut w, row.target, none)
+        turn_back(b, [], mut w, mut k, last, left, tick, on, row, again, held, began, origin)
+        let slow_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(first)), none)
+        w.blocks[at].term = ir.Branch(condition: more, yes: e, no: slow_edge)
+        return
+    }
+    let (slow, drawn) = slow_tick(b, tick, mut w, mut k, paid)
     let mut back_args = row.args
     if held {
         back_args = with_steps(mut w, row.args, drawn)
     }
     let back = step_edge(mut w, again, back_args)
     w.blocks[slow].term = ir.Jump(back)
-    let slow_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(slow)), ir.Range(start: 0, len: 0))
+    let slow_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(slow)), none)
     if began == PR_NONE {
         w.blocks[at].term = ir.Branch(condition: more, yes: e, no: slow_edge)
         return
     }
-    let none = ir.Range(start: 0, len: 0)
     let test = step_block(mut w, mut k)
     let quiet = step_edge(mut w, ir.BlockId(id: ir.narrow(test)), none)
     w.blocks[at].term = ir.Branch(condition: more, yes: quiet, no: slow_edge)
