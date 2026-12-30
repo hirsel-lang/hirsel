@@ -65,6 +65,10 @@ def listFillSlice (dst : List α) (atIdx count : UInt64) (v : α) : Prog (List �
     pure (dst.take atIdx.toNat ++ List.replicate count.toNat v ++ dst.drop (atIdx.toNat + count.toNat))
   else throw .bounds
 
+structure Inline (α : Type) (n : Nat) where
+  data : List α
+  deriving DecidableEq, Repr
+
 def listCopyFromSlice (dst : List α) (atIdx : UInt64) (src : List α) : Prog (List α) :=
   if atIdx.toNat + src.length ≤ dst.length then
     pure (dst.take atIdx.toNat ++ src ++ dst.drop (atIdx.toNat + src.length))
@@ -74,6 +78,12 @@ def listCopyWithin (xs : List α) (src dst count : UInt64) : Prog (List α) :=
   if src.toNat + count.toNat ≤ xs.length ∧ dst.toNat + count.toNat ≤ xs.length then
     let chunk := (xs.drop src.toNat).take count.toNat
     pure (xs.take dst.toNat ++ chunk ++ xs.drop (dst.toNat + count.toNat))
+  else throw .bounds
+
+/-- The first `count` elements of `src`, written over `dst` from `atIdx`. -/
+def listCopyFirst (dst : List α) (atIdx : UInt64) (src : Inline α n) (count : UInt64) :
+    Prog (List α) :=
+  if count.toNat ≤ src.data.length then listCopyFromSlice dst atIdx (src.data.take count.toNat)
   else throw .bounds
 
 def listInsert (size : Nat) (xs : List α) (i : UInt64) (v : α) : Prog (List α) :=
@@ -214,10 +224,6 @@ def stringTruncate (s : String) (n : UInt64) : Prog String :=
     match String.fromUTF8? (ByteArray.mk (bs.take n.toNat).toArray) with
     | some out => pure out
     | none => throw .bounds
-
-structure Inline (α : Type) (n : Nat) where
-  data : List α
-  deriving DecidableEq, Repr
 
 instance [HOrd α] : HOrd (Inline α n) where
   cmp a b := lexList a.data b.data
