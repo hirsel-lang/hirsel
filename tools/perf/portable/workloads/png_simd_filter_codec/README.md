@@ -16,21 +16,21 @@ make -C "$out" -f "$w/Makefile" check
 
 ## Source pins
 
-[image_core 2.0.0](https://github.com/hirsel-lang/codecs/tree/a52c7d227152529f6d2617bf583dc38a1a60006c/image_core)
+[image_core 2.0.0](https://github.com/hirsel-lang/codecs/tree/f3adeb926c26971ba6e715e1cd649b4f74569c76/image_core)
 provides the PNG parser, reconstruction, adaptive scoring and encoder.
 The nested [workspace](hirsel.hdata) pins a different image_core root from
 the JPEG workload. The unmodified package root at this revision is
-`d4f09d9d62554a32f604bc9621f23f2a2933559c1c1bdf245acd7a87cc9e8069`.
+`87c48dcbb8dbe50cf49e583df48a86cfe6d7c213d6162ddfbf9e386c421b8f60`.
 To reproduce the [archive](package/image_core.hpkg), start with that full
 codecs tree and its lock. Copy [rows.hirsel](package/rows.hirsel) to
 `image_core/` and insert `("rows.hirsel", "image"),` immediately after
 the png_simd source in `image_core/hirsel.hdata`. Run
 `hirsel pack image_core --frozen -o image_core.hpkg` from the codecs root.
 The resulting root is
-`5fe698a52c6a892a16f6b2d8090e8fc5ec2c933e88a10f75585b51fc8108363e`.
+`f111d9a6b4ab6ac70a4a645c23cd8deb82521e68d5a86dcdab2b741534a8a9c0`.
 Those two public wrappers call the private production row routines directly.
 The codec files are unchanged. See the [license](package/LICENSE) and
-[upstream notices](https://github.com/hirsel-lang/codecs/blob/a52c7d227152529f6d2617bf583dc38a1a60006c/NOTICES.md).
+[upstream notices](https://github.com/hirsel-lang/codecs/blob/f3adeb926c26971ba6e715e1cd649b4f74569c76/NOTICES.md).
 
 The [peer](peer.c) builds offline from source subsets of
 [libpng 1.6.59](https://github.com/pnggroup/libpng/tree/cd952f49f95bb27154ae77dbb103032d95f6e580)
@@ -81,13 +81,13 @@ errors, and fixed predictor answers around vector boundaries.
 
 ## First use
 
-On 2026-12-29 this package and its predecessor at codecs `50375108` were
-built with shared kit `243a7f4e4a1d802670a5996f8b933bb875595ead` and timed
-against the GCC 15.2.0 peer. All used x86-64-v3 on a P-core of a physical
-Core i9-13900 whose sibling was idle, turbo on. The order alternated over
-five pairs per row filter and three per decode and encode, after one
-warmup. perf stat counted user events through the FIFOs. Every sample had
-full core counter coverage, uncounted cpu_atom events and the same digest.
+On 2026-12-30 this package (`f3adeb92`) and its predecessor at codecs
+`a52c7d22` were built with kit `98a2966133` (compiler `0f24aaf242ca`) and
+timed against the GCC 15.2.0 peer. All used x86-64-v3 on a P-core of a
+physical Core i9-13900, alternating in three-way order over nine samples
+per row filter and decode and five per encode, after one warmup. perf stat
+counted user events through the FIFOs. Every sample matched the exact
+output digest.
 
 Each timed interval covers one pass in fixture order. Inputs and row
 destinations are ready in memory before the counters start. Decode includes
@@ -98,21 +98,21 @@ predecessor at the top. Startup, file I/O, fixture creation, hashing and
 full result checks fall outside the interval. Each sample checks exact
 output and emits a CRC-32 of the raster or tagged rows for the runner.
 
-Medians per pixel, earlier Hirsel / this package / libpng, on this shared host.
+Medians per pixel, earlier Hirsel (`a52c7d22`) / this package (`f3adeb92`) / libpng 1.6.59, on this shared host.
 
 | Operation | Instructions | Cycles | ns |
 | --- | ---: | ---: | ---: |
-| decode | 77.524 / 70.247 / 120.666 | 28.418 / 26.671 / 56.888 | 10.020 / 9.380 / 19.132 |
-| filter-sub | 8.256 / 1.360 / 0.903 | 2.507 / 1.795 / 1.651 | 0.811 / 0.569 / 0.519 |
-| filter-up | 8.635 / 1.764 / 0.826 | 2.385 / 1.813 / 1.672 | 0.773 / 0.589 / 0.543 |
-| filter-average | 10.307 / 2.319 / 2.348 | 2.419 / 1.858 / 1.870 | 0.770 / 0.605 / 0.588 |
-| filter-paeth | 16.621 / 4.387 / 13.317 | 7.416 / 2.091 / 5.312 | 2.407 / 0.688 / 1.685 |
-| unfilter-sub | 13.435 / 8.726 / 7.048 | 2.392 / 1.704 / 1.708 | 0.770 / 0.546 / 0.564 |
-| unfilter-up | 3.578 / 1.837 / 0.820 | 1.315 / 1.255 / 1.193 | 0.425 / 0.395 / 0.388 |
-| unfilter-average | 48.200 / 22.457 / 13.051 | 7.905 / 3.961 / 3.576 | 2.481 / 1.237 / 1.116 |
-| unfilter-paeth | 63.933 / 34.983 / 26.049 | 14.354 / 9.795 / 12.174 | 4.645 / 3.078 / 3.822 |
-| encode-paeth | 546.783 / 534.549 / 787.493 | 216.479 / 207.698 / 554.678 | 63.822 / 59.636 / 156.207 |
-| encode-adaptive | 563.834 / 556.149 / 1151.748 | 221.765 / 214.523 / 673.906 | 61.092 / 60.867 / 186.912 |
+| decode | 70.594 / 67.964 / 113.808 | 31.579 / 31.286 / 66.477 | 37.759 / 42.043 / 95.102 |
+| filter-sub | 1.088 / 1.088 / 0.866 | 2.327 / 2.314 / 2.250 | 1.312 / 1.343 / 1.968 |
+| filter-up | 1.623 / 1.623 / 0.819 | 2.579 / 2.600 / 2.185 | 1.888 / 1.434 / 0.716 |
+| filter-average | 2.171 / 2.171 / 2.168 | 2.444 / 2.545 / 2.393 | 3.375 / 1.804 / 1.924 |
+| filter-paeth | 3.845 / 3.845 / 12.573 | 2.832 / 2.678 / 6.258 | 2.077 / 1.527 / 4.826 |
+| unfilter-sub | 8.479 / 3.290 / 7.045 | 2.708 / 1.761 / 2.179 | 1.404 / 0.538 / 0.651 |
+| unfilter-up | 1.730 / 1.730 / 0.811 | 1.527 / 1.578 / 1.409 | 0.927 / 0.856 / 0.728 |
+| unfilter-average | 17.953 / 8.836 / 13.048 | 5.073 / 3.830 / 4.153 | 2.803 / 2.292 / 3.158 |
+| unfilter-paeth | 35.961 / 24.246 / 26.044 | 11.550 / 9.887 / 13.366 | 6.657 / 4.154 / 6.081 |
+| encode-paeth | 530.847 / 530.847 / 786.938 | 297.929 / 298.065 / 702.031 | 148.576 / 171.843 / 436.138 |
+| encode-adaptive | 553.272 / 553.272 / 1143.841 | 305.174 / 306.322 / 899.595 | 174.108 / 210.031 / 715.319 |
 
 Cycles are the steadier measure, since the clock varies between samples.
 Compression choices also differ. Hirsel / libpng produced
@@ -145,3 +145,17 @@ The Paeth predictors select with exclusive ors instead. The earlier filter
 loops clamped each position to the row's last vector. With that clamp the
 compiler keeps the Sub loop in 16-byte halves, so the last vector is now
 taken after the loop.
+
+At codecs `f3adeb92`, pixel-stride (`bpp`) dispatch was hoisted out of the
+Sub, Average and Paeth unfilter loops via `scoped fn` specialization and
+dedicated 4-byte-pixel loops (`png_sub_loop`, `png_average_4`, `png_paeth_4`)
+with monotonic `pos < end` / `offset < limit` bounds. That lets the compiler
+hoist fuel checks and bounds checks out of the inner loops, cutting
+`unfilter-sub` to 12 instructions per 16 bytes (0.81x libpng cycles) and
+bringing `unfilter-average` (0.92x) and `unfilter-paeth` (0.74x) ahead of
+libpng. The remaining cycle gaps in `unfilter-up`, `filter-sub` and
+`filter-up` are compiler-owned: the backend lowers 32-byte `Simd[u8, 32]`
+loads and arithmetic to pairs of 128-bit `xmm` instructions rather than
+256-bit `ymm`, leaves per-iteration overflow and bounds checks on `above +
+offset` in `png_up_prefix`, and reloads hoisted base pointers from stack
+slots inside the inner loops.
