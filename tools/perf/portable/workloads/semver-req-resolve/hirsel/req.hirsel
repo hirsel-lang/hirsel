@@ -199,16 +199,17 @@ fn parse_comparator_at(input: String, start: u64, end: u64) -> Result[(Comparato
         }
     }
 
-    let mut pre: List[PreId] = list.new()
+    let mut pre = empty_prerelease()
     if patch != None && at < end && b[at] == b'-' {
-        let (parsed_pre, after_pre) = parse_pre_list(input, at + 1, end, true)?
+        let sub = string.slice(input, 0, end)
+        let (parsed_pre, after_pre) = parse_pre_span(sub, at + 1, true)?
         pre = parsed_pre
         at = after_pre
     }
 
     if patch != None && at < end && b[at] == b'+' {
-        let (_, after_build) = parse_build_list(input, at + 1, end, true)?
-        at = after_build
+        let sub = list.slice(b, 0, end)
+        at = scan_build_end(sub, at + 1, true)?
     }
 
     at = skip_hspace(b, at, end)
@@ -243,9 +244,9 @@ fn push_comparator(mut out: String, c: Comparator) {
                 Some(p) => {
                     string.push_char(mut out, '.')
                     string.push_uint(mut out, p, 10, 1, '0')
-                    if list.len(c.pre) > 0 {
+                    if !prerelease_is_empty(c.pre) {
                         string.push_char(mut out, '-')
-                        push_pre_ids(mut out, c.pre)
+                        push_text(mut out, c.pre.text)
                     }
                 },
                 None => {
@@ -291,7 +292,7 @@ fn pre_is_compatible(c: Comparator, v: Version) -> bool noalloc {
     c.major == v.major
         && c.minor == Some(v.minor)
         && c.patch == Some(v.patch)
-        && list.len(c.pre) > 0
+        && !prerelease_is_empty(c.pre)
 }
 
 fn matches_exact(c: Comparator, v: Version) -> bool noalloc {
@@ -464,14 +465,124 @@ pub fn matches(req: VersionReq, v: Version) -> bool noalloc {
     false
 }
 
-// The least and greatest core_key of the versions a comparator can match.
+// Power-of-two cap so `(m | mi | p) < CORE_CAP` is exact (`m < CORE_CAP && mi < CORE_CAP && p < CORE_CAP`).
+const CORE_CAP: u64 = 0x100000
+
+fn pack_core(major: u64, minor: u64, patch: u64) -> u64 noalloc {
+    (major << 42) | (minor << 21) | patch
+}
+
+fn req_core_key(major: u64, minor: u64, patch: u64) -> u64 noalloc {
+    if (major | minor | patch) < CORE_CAP {
+        return pack_core(major, minor, patch)
+    }
+    if major >= CORE_CAP {
+        return U64_MAX
+    }
+    pack_core(major, order.min(minor, CORE_CAP), order.min(patch, CORE_CAP))
+}
+
+// Exact closed core_key interval for a no-prerelease comparator when every
+// component is < CORE_CAP. Returns None when exact fast-path matching cannot
+// be used; returns Some((1, 0)) when no version can match.
+fn exact_comp_range(c: Comparator) -> Option[(u64, u64)] noalloc {
+    if !prerelease_is_empty(c.pre) || c.major >= CORE_CAP {
+        return None
+    }
+    let major = c.major
+    if let Some(m) = c.minor {
+        if m >= CORE_CAP {
+            return None
+        }
+        if let Some(p) = c.patch {
+            if p >= CORE_CAP {
+                return None
+            }
+            return Some(
+                match c.op {
+                    Exact | Wildcard => (pack_core(major, m, p), pack_core(major, m, p)),
+                    Tilde => (pack_core(major, m, p), pack_core(major, m, CORE_CAP)),
+                    Caret => (
+                        pack_core(major, m, p),
+                        if major > 0 {
+                            pack_core(major, CORE_CAP, CORE_CAP)
+                        } else if m > 0 {
+                            pack_core(0, m, CORE_CAP)
+                        } else {
+                            pack_core(0, 0, p)
+                        },
+                    ),
+                    GreaterEq => (pack_core(major, m, p), U64_MAX),
+                    Greater => (pack_core(major, m, p + 1), U64_MAX),
+                    LessEq => (0, pack_core(major, m, p)),
+                    Less => {
+                        if p > 0 {
+                            (0, pack_core(major, m, p - 1))
+                        } else if m > 0 {
+                            (0, pack_core(major, m - 1, CORE_CAP))
+                        } else if major > 0 {
+                            (0, pack_core(major - 1, CORE_CAP, CORE_CAP))
+                        } else {
+                            (1, 0)
+                        }
+                    },
+                },
+            )
+        }
+        return Some(
+            match c.op {
+                Exact | Wildcard | Tilde => (pack_core(major, m, 0), pack_core(major, m, CORE_CAP)),
+                Caret => (
+                    pack_core(major, m, 0),
+                    if major > 0 {
+                        pack_core(major, CORE_CAP, CORE_CAP)
+                    } else {
+                        pack_core(0, m, CORE_CAP)
+                    },
+                ),
+                GreaterEq => (pack_core(major, m, 0), U64_MAX),
+                Greater => (pack_core(major, m + 1, 0), U64_MAX),
+                LessEq => (0, pack_core(major, m, CORE_CAP)),
+                Less => {
+                    if m > 0 {
+                        (0, pack_core(major, m - 1, CORE_CAP))
+                    } else if major > 0 {
+                        (0, pack_core(major - 1, CORE_CAP, CORE_CAP))
+                    } else {
+                        (1, 0)
+                    }
+                },
+            },
+        )
+    }
+    Some(
+        match c.op {
+            Exact
+                | Wildcard
+                | Tilde
+                | Caret => (pack_core(major, 0, 0), pack_core(major, CORE_CAP, CORE_CAP)),
+            GreaterEq => (pack_core(major, 0, 0), U64_MAX),
+            Greater => (pack_core(major + 1, 0, 0), U64_MAX),
+            LessEq => (0, pack_core(major, CORE_CAP, CORE_CAP)),
+            Less => {
+                if major > 0 {
+                    (0, pack_core(major - 1, CORE_CAP, CORE_CAP))
+                } else {
+                    (1, 0)
+                }
+            },
+        },
+    )
+}
+
+// The least and greatest req_core_key of the versions a comparator can match.
 fn key_range(c: Comparator) -> (u64, u64) noalloc {
-    let in_major = core_key(c.major, U64_MAX, U64_MAX)
-    let mut least = core_key(c.major, 0, 0)
+    let in_major = req_core_key(c.major, U64_MAX, U64_MAX)
+    let mut least = req_core_key(c.major, 0, 0)
     let mut most = in_major
     if let Some(minor) = c.minor {
-        least = core_key(c.major, minor, option.unwrap_or(c.patch, 0))
-        most = core_key(c.major, minor, U64_MAX)
+        least = req_core_key(c.major, minor, option.unwrap_or(c.patch, 0))
+        most = req_core_key(c.major, minor, U64_MAX)
     }
     match c.op {
         Exact | Wildcard | Tilde => (least, most),
@@ -488,7 +599,93 @@ fn key_range(c: Comparator) -> (u64, u64) noalloc {
     }
 }
 
+fn best_satisfying_exact(
+    req: VersionReq,
+    versions: List[Version],
+    better: Order,
+    least_in: u64,
+    most_in: u64,
+) -> Option[Version] {
+    let mut least = least_in
+    let mut most = most_in
+    let mut width = most - least
+    let n = list.len(versions)
+    let mut best = n
+    for i in 0u64 .. n {
+        let v = view versions[i]
+        let m = v.major
+        let mi = v.minor
+        let p = v.patch
+        if (m | mi | p) < CORE_CAP {
+            let key = pack_core(m, mi, p)
+            if int.wrapping_sub(key, least) <= width && prerelease_is_empty(v.pre) {
+                best = i
+                if better == Greater {
+                    if key >= most {
+                        least = U64_MAX
+                        width = 0
+                    } else {
+                        least = key + 1
+                        width = most - least
+                    }
+                } else if key <= least {
+                    least = U64_MAX
+                    width = 0
+                } else {
+                    most = key - 1
+                    width = most - least
+                }
+            }
+        } else if (best == n || compare(v, versions[best]) == better) && matches(req, v) {
+            best = i
+            let key = req_core_key(m, mi, p)
+            if better == Greater {
+                if key > most {
+                    least = U64_MAX
+                    width = 0
+                } else if key >= least {
+                    least = key
+                    width = most - least
+                }
+            } else if key < least {
+                least = U64_MAX
+                width = 0
+            } else if key <= most {
+                most = key
+                width = most - least
+            }
+        }
+    }
+    if best == n {
+        return None
+    }
+    Some(clone(versions[best]))
+}
+
 fn best_satisfying(req: VersionReq, versions: List[Version], better: Order) -> Option[Version] {
+    if list.len(req.sets) == 1 {
+        let mut low: u64 = 0
+        let mut high = U64_MAX
+        let mut exact = true
+        for c in req.sets[0] {
+            match exact_comp_range(c) {
+                Some((from, to)) => {
+                    low = order.max(low, from)
+                    high = order.min(high, to)
+                },
+                None => {
+                    exact = false
+                    break
+                },
+            }
+        }
+        if exact {
+            if low > high {
+                return None
+            }
+            return best_satisfying_exact(req, versions, better, low, high)
+        }
+    }
     let mut least = U64_MAX
     let mut most: u64 = 0
     for comps in req.sets {
@@ -510,7 +707,7 @@ fn best_satisfying(req: VersionReq, versions: List[Version], better: Order) -> O
     let mut best = n
     for i in 0u64 .. n {
         let v = view versions[i]
-        let key = core_key(v.major, v.minor, v.patch)
+        let key = req_core_key(v.major, v.minor, v.patch)
         if int.wrapping_sub(key, least) <= width
             && (best == n || compare(v, versions[best]) == better)
             && matches(req, v) {

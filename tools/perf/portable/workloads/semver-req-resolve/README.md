@@ -1,6 +1,6 @@
 # SemVer parsing, sorting and package resolution
 
-This workload compares [hirsel-lang/semver](https://github.com/hirsel-lang/semver/tree/3cda8bb05aab86e353b669b0edcee0d9e1bbdf23)
+This workload compares [hirsel-lang/semver](https://github.com/hirsel-lang/semver/tree/a95de5ce31a88e52c50d6c6b68f28696f5ec0c68)
 with [dtolnay/semver 1.0.28](https://github.com/dtolnay/semver/tree/7625c7aa3f0e8ba21e099d1765bcebcb72aa8816).
 The three library sources in `hirsel/` are verbatim copies of `semver.hirsel`,
 `version.hirsel` and `req.hirsel` at the pinned revision. The Makefile checks the
@@ -99,6 +99,48 @@ user-mode events had 100% `cpu_core` coverage and `cpu_atom` reported
 
 Hirsel took 1.82× the peer's wall time for parsing, 0.95× for sorting and
 1.37× for resolution. The sort incurred fewer than half as many branch misses.
+
+## Measurement on 30 December 2026 (`a95de5ce31a8`)
+
+Same-run 3-way comparison of `hirsel-lang/semver` before (`3cda8bb05aab`) and
+after (`a95de5ce31a8`) against `dtolnay/semver 1.0.28` (`rustc 1.99.0`,
+`b940084d7`), using Hirsel kit `98a296613334` (`0f24aaf242ca`), both targeting
+`x86-64-v3`, `taskset -c 2`, `setarch x86_64 -R`. Each value is the median over
+nine rotating 3-way samples after one warm-up round, with 100% user-mode counter
+coverage (`cpu_atom` `<not counted>` on Intel).
+
+Intel Core i9-13900 (P-core 2, A/A parse cycles `1.0068×`):
+
+| Row | Engine | Instructions | Cycles | Branches | Branch misses | L1d misses |
+|---|---|---:|---:|---:|---:|---:|
+| parse | Hirsel (`3cda8bb`) | 392,531,101 | 171,507,753 | 101,977,379 | 973,596 | 46,158 |
+| parse | Hirsel (`a95de5c`) | 164,021,730 | 95,557,125 | 38,088,750 | 941,115 | 29,667 |
+| parse | Rust (`1.0.28`) | 199,030,769 | 90,515,030 | 47,798,313 | 931,237 | 200,232 |
+| sort | Hirsel (`3cda8bb`) | 336,107,110 | 323,280,492 | 46,815,090 | 1,588,319 | 2,553,624 |
+| sort | Hirsel (`a95de5c`) | 291,468,279 | 213,991,622 | 40,898,444 | 1,081,647 | 1,580,219 |
+| sort | Rust (`1.0.28`) | 351,623,903 | 250,079,202 | 63,356,469 | 3,154,500 | 918,532 |
+| resolve | Hirsel (`3cda8bb`) | 287,527,791 | 140,803,587 | 66,219,297 | 463,672 | 337,812 |
+| resolve | Hirsel (`a95de5c`) | 234,016,910 | 122,276,648 | 36,631,315 | 298,745 | 1,100,446 |
+| resolve | Rust (`1.0.28`) | 388,340,787 | 283,040,723 | 88,534,760 | 3,969,362 | 1,457,377 |
+
+AMD EPYC 7401P (core 2, A/A parse cycles `1.0070×`):
+
+| Row | Engine | Instructions | Cycles | Branches | Branch misses | L1d misses |
+|---|---|---:|---:|---:|---:|---:|
+| parse | Hirsel (`3cda8bb`) | 392,530,758 | 256,097,438 | 101,977,539 | 1,214,329 | 678,601 |
+| parse | Hirsel (`a95de5c`) | 164,021,815 | 125,631,581 | 38,088,835 | 1,000,218 | 638,265 |
+| parse | Rust (`1.0.28`) | 199,030,595 | 126,862,113 | 47,798,391 | 990,842 | 474,187 |
+| sort | Hirsel (`3cda8bb`) | 336,107,396 | 392,661,104 | 46,815,486 | 1,736,514 | 6,500,598 |
+| sort | Hirsel (`a95de5c`) | 291,468,414 | 246,743,090 | 40,898,582 | 1,213,498 | 4,997,978 |
+| sort | Rust (`1.0.28`) | 356,192,184 | 318,043,203 | 63,724,214 | 3,848,897 | 6,062,362 |
+| resolve | Hirsel (`3cda8bb`) | 287,528,067 | 201,088,104 | 66,219,573 | 663,353 | 5,978,689 |
+| resolve | Hirsel (`a95de5c`) | 234,017,030 | 168,102,405 | 36,631,435 | 466,252 | 11,105,358 |
+| resolve | Rust (`1.0.28`) | 388,340,967 | 311,172,804 | 88,534,892 | 3,867,799 | 5,674,986 |
+
+On Intel, `a95de5c` cuts `parse` cycles by 44.3% (1.056× peer cycles at 0.824×
+peer instructions), `sort` by 33.8% (0.856× peer), and `resolve` by 13.2%
+(0.432× peer). On AMD, all three rows beat the peer in cycles (`parse` 0.990×,
+`sort` 0.776×, `resolve` 0.540×).
 
 ## Optional comparator fields
 
