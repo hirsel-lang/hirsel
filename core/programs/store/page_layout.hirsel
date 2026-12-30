@@ -62,8 +62,9 @@ pkg opaque type Page: shareable + send {
     blobs: List[BlobSlot],
     rows: u64,
     charge: u64,
-    // Own image may be out of canonical form.
-    loose: bool,
+    // What copying this page alone charges, in eight-byte words. Zero while its image may be
+    // out of canonical form.
+    copy: u64,
     // A descendant may be loose; when clear, none is.
     loose_below: bool
 }
@@ -199,7 +200,7 @@ fn hot_bytes(slot: BlobSlot) -> View[Bytes] in slot noalloc {
 
 fn child_loose(slot: Slot) -> bool noalloc {
     match slot {
-        HotPage(kid) => kid.loose || kid.loose_below,
+        HotPage(kid) => kid.copy == 0 || kid.loose_below,
         ColdPage(_) => false,
     }
 }
@@ -242,7 +243,7 @@ fn copy_with_room(page: Arc[Page], id: u64, room: u64) -> Arc[Page] {
         },
         rows: page.rows,
         charge: page.charge,
-        loose: page.loose,
+        copy: page.copy,
         loose_below: page.loose_below,
     ))
 }
@@ -360,16 +361,53 @@ fn new_page(
     loose_below: bool,
 ) -> Page {
     let (rows, charge) = image_totals(image)
-    Page(
+    counted_page(take image, take kids, take blobs, rows, charge, loose_below)
+}
+
+// A page of canonical form whose totals the caller already has.
+fn counted_page(
+    take image: Image,
+    take kids: List[Slot],
+    take blobs: List[BlobSlot],
+    rows: u64,
+    charge: u64,
+    loose_below: bool,
+) -> Page {
+    let mut page = Page(
         heads: raw_heads(image.raw),
         image: take image,
         kids: take kids,
         blobs: take blobs,
         rows: rows,
         charge: charge,
-        loose: false,
+        copy: 0,
         loose_below: loose_below,
     )
+    page.copy = copy_words(page)
+    take page
+}
+
+fn vacant_page() -> Page {
+    Page(
+        heads: list.new(),
+        image: Image(raw: list.new(), domain: Unprefixed),
+        kids: list.new(),
+        blobs: list.new(),
+        rows: 0,
+        charge: 0,
+        copy: 0,
+        loose_below: false,
+    )
+}
+
+// Every part of a page's charge-v1 copy charge fills whole words, so each backing list is
+// charged apart without the general overflow checks.
+fn copy_words(page: Page) -> u64 noalloc {
+    (bytes[Page] + 8 + 7) / 8
+        + ((list.len(page.image.raw) + 7) >> 3)
+        + list.len(page.heads)
+        + (bytes[Slot] + 7) / 8 * list.len(page.kids)
+        + (bytes[BlobSlot] + 7) / 8 * list.len(page.blobs)
 }
 
 fn slots(image: Image) -> u64 noalloc {
@@ -793,17 +831,7 @@ pkg fn attach_fallible(
     // move the validated owners into it while it is still unique.
     let reserved = isolate(
         fn() -> Arc[Page] {
-            arc
-                .new(Page(
-                heads: list.new(),
-                image: Image(raw: list.new(), domain: Unprefixed),
-                kids: list.new(),
-                blobs: list.new(),
-                rows: 0,
-                charge: 0,
-                loose: false,
-                loose_below: false,
-            ))
+            arc.new(vacant_page())
         },
     )
     let mut resident = match take reserved {
@@ -849,17 +877,7 @@ pkg fn with_slots(
     }
     let reserved = isolate(
         fn() -> Arc[Page] {
-            arc
-                .new(Page(
-                heads: list.new(),
-                image: Image(raw: list.new(), domain: Unprefixed),
-                kids: list.new(),
-                blobs: list.new(),
-                rows: 0,
-                charge: 0,
-                loose: false,
-                loose_below: false,
-            ))
+            arc.new(vacant_page())
         },
     )
     let mut resident = match take reserved {
@@ -874,18 +892,18 @@ pkg fn with_slots(
             fail("page: counted allocation failed")
         },
     }
-    let mut ready: Option[
-        Page,
-    ] = Some(Page(
-        heads: raw_heads(raw),
-        image: Image(raw: take raw, domain: page.image.domain),
-        kids: take kids,
-        blobs: take blobs,
-        rows: page.rows,
-        charge: page.charge,
-        loose: page.loose,
-        loose_below: loose_below,
-    ))
+    let mut attached = counted_page(
+        Image(raw: take raw, domain: page.image.domain),
+        take kids,
+        take blobs,
+        page.rows,
+        page.charge,
+        loose_below,
+    )
+    if page.copy == 0 {
+        attached.copy = 0
+    }
+    let mut ready: Option[Page] = Some(take attached)
     let moved = arc.with_unique(
         mut resident,
         scoped fn(mut destination: Page) {
@@ -902,16 +920,7 @@ fn attached_page(
     take blobs: List[BlobSlot],
 ) -> Result[Page, Error] {
     let (rows, charge) = check_attachment(image, kids, blobs)?
-    Ok(Page(
-        heads: raw_heads(image.raw),
-        image: take image,
-        kids: take kids,
-        blobs: take blobs,
-        rows,
-        charge,
-        loose: false,
-        loose_below: false,
-    ))
+    Ok(counted_page(take image, take kids, take blobs, rows, charge, false))
 }
 
 fn check_attachment(
@@ -1014,17 +1023,7 @@ pkg fn empty(lvl: u8, id: u64, domain: Domain) -> Arc[Page] {
     let mut raw: Bytes = list.with_capacity(HEADER)
     list.fill(mut raw, HEADER, 0)
     header(mut raw, 0, lvl, id, 0, 0, HEADER)
-    arc
-        .new(Page(
-        heads: raw_heads(raw),
-        image: Image(raw: take raw, domain: domain),
-        kids: list.new(),
-        blobs: list.new(),
-        rows: 0,
-        charge: 0,
-        loose: false,
-        loose_below: false,
-    ))
+    arc.new(counted_page(Image(raw: take raw, domain: domain), list.new(), list.new(), 0, 0, false))
 }
 
 fn rows_of_with_extra(image: Image, extra: u64) -> List[Entry] {
@@ -1134,7 +1133,7 @@ fn sealed_image(image: Image, bodies_held: u64) -> Result[(Image, List[u16]), Er
 /// Rewrite loose pages into canonical form (no dead space, longest common prefix,
 /// slot-ordered blob bodies).
 pkg fn canonicalize(mut root: Arc[Page]) -> Result[(), Error] {
-    if !root.loose && !root.loose_below {
+    if root.copy != 0 && !root.loose_below {
         return Ok(())
     }
     arc.update(
@@ -1148,9 +1147,9 @@ pkg fn canonicalize(mut root: Arc[Page]) -> Result[(), Error] {
                 }
                 page.loose_below = false
             }
-            if page.loose {
+            if page.copy == 0 {
                 canonical_page(mut page)?
-                page.loose = false
+                page.copy = copy_words(page)
             }
             Ok(())
         },
@@ -1158,7 +1157,7 @@ pkg fn canonicalize(mut root: Arc[Page]) -> Result[(), Error] {
 }
 
 pkg fn canonical(root: Arc[Page]) -> Result[bool, Error] {
-    if root.loose || root.loose_below {
+    if root.copy == 0 || root.loose_below {
         return Ok(false)
     }
     for slot in root.kids {
@@ -1220,7 +1219,7 @@ pkg fn seal_located(
     let collection_map = image.domain == CollectionMap
     if !branch
         && !collection_map
-        && !page.loose
+        && page.copy != 0
         && list.len(page.blobs) == 0
         && extension == 0
         && list.len(image.raw) == size {
@@ -1589,13 +1588,14 @@ fn private_put(
         BlobValue(_) => false,
         Child(_) => true,
     }
-    let canonical_write = !page.loose && in_place && option.is_none(old_body) && (hit || keyed != 0)
+    let mut loose = page.copy == 0
+    let canonical_write = !loose && in_place && option.is_none(old_body) && (hit || keyed != 0)
     let rebuilt_keys = option.is_some(view replacement)
     match take replacement {
         Some(take rebuilt) => {
             page.image = take rebuilt
             // A rebuild keeps the body numbering, which need not follow slot order.
-            page.loose = page.loose || option.is_some(blob) || list.len(page.blobs) != 0
+            loose = loose || option.is_some(blob) || list.len(page.blobs) != 0
         },
         None => if canonical_write {
             let old_len = list.len(page.image.raw)
@@ -1616,7 +1616,7 @@ fn private_put(
             let _ = write_entry(mut page.image.raw, at, p, incoming, body_index)
         } else {
             write_slot(mut page.image, incoming, slot, hit, p, old_size, needed, body_index)
-            page.loose = true
+            loose = true
         },
     }
     if rebuilt_keys || !hit {
@@ -1639,6 +1639,11 @@ fn private_put(
         None => if let Some(i) = old_body {
             move_last_body(mut page, i, slot)
         },
+    }
+    page.copy = if loose {
+        0
+    } else {
+        copy_words(page)
     }
     changed_totals(mut page, old_rows, old_charge, rows, charge)
     Ok(
@@ -1667,7 +1672,7 @@ fn private_delete(mut page: Page, key: Bytes) {
 fn delete_slot(mut page: Page, slot: u64) {
     let lvl = level(page.image)
     let n = count(page.image)
-    page.loose = true
+    page.copy = 0
     let (old_rows, old_charge) = stored_totals(page.image, slot)
     let mut dead = u16_at(page.image.raw, 6) + entry_size(page.image, slot)
     if let Some(at) = blob_field(page.image, slot) {
@@ -1935,17 +1940,7 @@ fn bulk_branch(
     }
     let id = draw(mut next)
     let image = pack_entries(entries, lvl, id, domain)?
-    let root = arc
-        .new(Page(
-        heads: raw_heads(image.raw),
-        image: take image,
-        kids: take kids,
-        blobs: list.new(),
-        rows: rows,
-        charge: charge,
-        loose: false,
-        loose_below: false,
-    ))
+    let root = arc.new(counted_page(take image, take kids, list.new(), rows, charge, false))
     Ok(Built(root: take root, separator: clone(nodes[lo].separator), rows: rows, charge: charge))
 }
 

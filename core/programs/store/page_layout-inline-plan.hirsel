@@ -224,21 +224,6 @@ fn direct_kids_branch(page: Page) -> bool noalloc {
     true
 }
 
-// Direct paths visit only bounded pages. Charge each backing list separately
-// with charge-v1 rounding, without general overflow checks for each block.
-fn direct_copy_charge(page: Page) -> u64 noalloc {
-    8 * direct_copy_units(page)
-}
-
-// The same charge in eight-byte words, which every part of it fills.
-fn direct_copy_units(page: Page) -> u64 noalloc {
-    (bytes[Page] + 8 + 7) / 8
-        + ((list.len(page.image.raw) + 7) >> 3)
-        + list.len(page.heads)
-        + (bytes[Slot] + 7) / 8 * list.len(page.kids)
-        + (bytes[BlobSlot] + 7) / 8 * list.len(page.blobs)
-}
-
 /// Hint-only fast path for `resident_point`: follows `hint` without inlining `walk_cell`.
 /// Returns `Ok(Some((value, place)))` on a verified inline hit, `Ok(None)` when `hint` misses
 /// (caller falls back to `resident_point`), or `Error(())` on an external value.
@@ -251,10 +236,7 @@ pkg fn resident_point_hint(
 ) -> Result[Option[(View[Bytes], PointPlace)], ()] in top noalloc {
     let mut page = view top
     let mut rem = hint
-    let mut place = searched_place(hint, top.image.raw[0])
-    place.map_slot = int.truncate(slot)
-    place.charges[0u64] = shared.units
-    place.pairs = shared.pairs
+    let mut place = seated(top, slot, shared, hint)
     let mut depth = 0u64
     let mut sibling = false
     let mut placed = shared.units != 0
@@ -262,21 +244,7 @@ pkg fn resident_point_hint(
     while !page_inline.row_path_empty(rem) limit 4 {
         let (at, next) = page_inline.row_path_step(rem)
         rem = next
-        if depth != 0 && placed {
-            let units = (bytes[Page] + 8 + 7) / 8
-                + ((list.len(page.image.raw) + 7) >> 3)
-                + list.len(page.heads)
-                + (bytes[Slot] + 7) / 8 * list.len(page.kids)
-                + (bytes[BlobSlot] + 7) / 8 * list.len(page.blobs)
-            if page.loose || depth >= 4 || units > 65535 {
-                placed = false
-            } else {
-                place.charges[depth] = int.truncate(units)
-                if sibling && (list.len(page.image.raw) < TARGET / 4 || list.len(page.kids) == 1) {
-                    place.pairs = false
-                }
-            }
-        }
+        placed = (depth == 0 || place_page(mut place, page, depth, sibling)) && placed
         if page_inline.row_path_empty(next) {
             found = page_inline.matched_cell(page.image.raw, at, inner)
             break
@@ -298,7 +266,7 @@ pkg fn resident_point_hint(
     let width: u16 = list.word_le(leaf, found + 1)
     let start = found + 3
     if placed {
-        place.value = int.truncate(start)
+        place.seat |= start
     }
     Ok(Some((list.slice(leaf, start, start + int.widen(width)), place)))
 }
@@ -326,19 +294,21 @@ fn direct_leaf_offset(raw: Bytes, slot: u64, row: DirectRow) -> u16 noalloc {
     int.truncate(cell + 3)
 }
 
+fn place_pairs(left: PointPlace, right: PointPlace) -> bool noalloc {
+    left.seat & right.seat & SEAT_PAIRS != 0 && place_level(left) <= 2
+}
+
 fn placed_path(place: PointPlace, row: u8, from: u64, mut units: u64) -> DirectPath noalloc {
     let mut out = EMPTY_DIRECT_PATH
-    out.map_slot = place.map_slot
-    out.leaf_offset = place.value
+    out.map_slot = int.truncate(place_map_slot(place))
+    out.leaf_offset = int.truncate(place_value(place))
     out.row = row
+    units += placed_units(place, from)
     let mut rem = place.path
     let mut depth = 0u64
     while !page_inline.row_path_empty(rem) limit 4 {
         let (slot, next) = page_inline.row_path_step(rem)
         out.slots[depth] = int.truncate(slot)
-        if depth >= from {
-            units += int.widen(place.charges[depth])
-        }
         rem = next
         depth += 1
     }
@@ -355,21 +325,21 @@ pkg fn plan_placed_overwrite(
     right: Option[PointPlace],
     mut charge_bytes: u64,
 ) -> bool {
-    if root.loose || left.value == 0 {
+    if root.copy == 0 || place_value(left) == 0 {
         return false
     }
-    let mut units = direct_copy_units(root)
+    let mut units = root.copy
     let first = placed_path(left, 0u8, 0, mut units)
     let mut second = EMPTY_DIRECT_PATH
     let mut fork = 0u64
     let mut same = false
     if let Some(other) = right {
-        same = left.map_slot == other.map_slot
-        if other.value == 0 || left.map_slot > other.map_slot {
+        same = place_map_slot(left) == place_map_slot(other)
+        if place_value(other) == 0 || place_map_slot(left) > place_map_slot(other) {
             return false
         }
         if same {
-            if left.path == other.path || !left.pairs || !other.pairs || left.level > 2 {
+            if left.path == other.path || !place_pairs(left, other) {
                 return false
             }
             fork = page_inline.path_fork(left.path, other.path)
@@ -404,19 +374,14 @@ pkg fn plan_placed_overwrite(
     true
 }
 
+// The copy charge of a place's pages from one depth down.
 fn placed_units(place: PointPlace, from: u64) -> u64 noalloc {
-    let c = place.charges
-    if from == 0 {
-        int.widen(c[0u64]) + int.widen(c[1u64]) + int.widen(c[2u64]) + int.widen(c[3u64])
-    } else if from == 1 {
-        int.widen(c[1u64]) + int.widen(c[2u64]) + int.widen(c[3u64])
-    } else if from == 2 {
-        int.widen(c[2u64]) + int.widen(c[3u64])
-    } else if from == 3 {
-        int.widen(c[3u64])
-    } else {
-        0u64
+    if from >= 4 {
+        return 0
     }
+    let held = place.charges >> (16 * from)
+    let sums = (held & 0xffff0000ffffu64) + ((held >> 16) & 0xffff0000ffffu64)
+    (sums & 0xffffffffu64) + (sums >> 32)
 }
 
 /// What `plan_placed_overwrite` would charge for these key-ordered overwrites and how many
@@ -427,27 +392,22 @@ pkg fn placed_cost(
     right: PointPlace,
     pair: bool,
 ) -> Option[(u64, u64)] noalloc {
-    if root.loose || left.value == 0 {
+    if root.copy == 0 || place_value(left) == 0 {
         return None
     }
-    let lc = left.charges
-    let units = direct_copy_units(root)
-        + int.widen(lc[0u64])
-        + int.widen(lc[1u64])
-        + int.widen(lc[2u64])
-        + int.widen(lc[3u64])
+    let units = root.copy + placed_units(left, 0)
     let depth = page_inline.path_depth(left.path)
     if !pair {
         return Some((8 * units, 2 + depth))
     }
-    if right.value == 0 || left.map_slot > right.map_slot {
+    if place_value(right) == 0 || place_map_slot(left) > place_map_slot(right) {
         return None
     }
     let other = page_inline.path_depth(right.path)
-    if left.map_slot != right.map_slot {
+    if place_map_slot(left) != place_map_slot(right) {
         return Some((8 * (units + placed_units(right, 0)), 3 + depth + other))
     }
-    if left.path == right.path || !left.pairs || !right.pairs || left.level > 2 || depth != other {
+    if left.path == right.path || !place_pairs(left, right) || depth != other {
         return None
     }
     let fork = page_inline.path_fork(left.path, right.path)
@@ -473,12 +433,12 @@ fn resolve_direct_chain(
         let lvl = fields & 255
         let orig_n = (fields >> 16) & 65535
         let (slot, next_rem) = page_inline.row_path_step(rem)
-        if cur.loose
+        if cur.copy == 0
             || slot >= orig_n
             || (batch && !direct_batch_interior_ok(cur, lvl, orig_n, sibling)) {
             return false
         }
-        charge_bytes += direct_copy_charge(cur)
+        charge_bytes += 8 * cur.copy
         out.slots[depth] = int.truncate(slot)
         if lvl == 0 {
             if !page_inline.row_path_empty(next_rem) {
@@ -512,10 +472,10 @@ pkg fn plan_direct_overwrite_one(
     inline: u64,
     mut charge_bytes: u64,
 ) -> bool {
-    if row.width > inline || page_inline.row_path_empty(row.place.path) || root.loose {
+    if row.width > inline || page_inline.row_path_empty(row.place.path) || root.copy == 0 {
         return false
     }
-    if placed && row.place.value != 0 {
+    if placed && place_value(row.place) != 0 {
         return plan_placed_overwrite(mut plan, root, row.place, None, mut charge_bytes)
     }
     let img = view root.image
@@ -528,7 +488,7 @@ pkg fn plan_direct_overwrite_one(
     let Some(HotPage(coll_root)) = list.get(root.kids, map_slot) else {
         return false
     }
-    let mut charge = direct_copy_charge(root)
+    let mut charge = 8 * root.copy
     let mut first = EMPTY_DIRECT_PATH
     first.map_slot = int.truncate(map_slot)
     if !resolve_direct_chain(
@@ -572,10 +532,13 @@ pkg fn plan_direct_overwrite_two(
         || row1.width > inline
         || page_inline.row_path_empty(row0.place.path)
         || page_inline.row_path_empty(row1.place.path)
-        || root.loose {
+        || root.copy == 0 {
         return false
     }
-    if placed && row0.place.value != 0 && row1.place.value != 0 && row0.place.level <= 2 {
+    if placed
+        && place_value(row0.place) != 0
+        && place_value(row1.place) != 0
+        && place_level(row0.place) <= 2 {
         return plan_placed_overwrite(mut plan, root, row0.place, Some(row1.place), mut charge_bytes)
     }
     let img = view root.image
@@ -591,7 +554,7 @@ pkg fn plan_direct_overwrite_two(
     let Some(HotPage(coll_root0)) = list.get(root.kids, map_slot0) else {
         return false
     }
-    let mut charge = direct_copy_charge(root)
+    let mut charge = 8 * root.copy
     let mut first = EMPTY_DIRECT_PATH
     let mut second = EMPTY_DIRECT_PATH
     first.map_slot = int.truncate(map_slot0)
@@ -665,13 +628,13 @@ fn resolve_direct_pair(
         let orig_n = (fields >> 16) & 65535
         let (slot0, next_rem0) = page_inline.row_path_step(rem0)
         let (slot1, next_rem1) = page_inline.row_path_step(rem1)
-        if cur.loose
+        if cur.copy == 0
             || slot0 > slot1
             || slot1 >= orig_n
             || !direct_batch_interior_ok(cur, lvl, orig_n, sibling) {
             return None
         }
-        charge += direct_copy_charge(cur)
+        charge += 8 * cur.copy
         first.slots[depth] = int.truncate(slot0)
         second.slots[depth] = int.truncate(slot1)
         if lvl == 0 {
@@ -766,7 +729,7 @@ fn plan_patch(
     row: u64,
     mut charge_bytes: u64,
 ) -> bool {
-    if leaf.loose {
+    if leaf.copy == 0 {
         return false
     }
     let Some(
@@ -1089,7 +1052,7 @@ fn plan_at(
         },
         AtRow(slot, hit) => (slot, hit),
     }
-    if root.loose || orig_n == 0 {
+    if root.copy == 0 || orig_n == 0 {
         return false
     }
     if batch || (fresh && hit && image.domain == Collection) {
@@ -2579,18 +2542,26 @@ fn write_pair_below(
     true
 }
 
+/// `overwrite_unshared` straight from a place `placed_cost` accepted, with the stamps
+/// `stamp_direct` would give its plan.
 pkg fn overwrite_placed_one(
     mut root: Arc[Page],
-    map_slot: u64,
-    path: page_inline.RowPath,
-    offset: u64,
+    place: PointPlace,
     stamp: u64,
     value: Bytes,
 ) -> bool {
     arc.with_unique(
         mut root,
         scoped fn(mut map_page: Page) -> bool {
-            let done = write_below(mut map_page, map_slot, path, stamp + 1, 1, offset, value)
+            let done = write_below(
+                mut map_page,
+                place_map_slot(place),
+                place.path,
+                stamp + 1,
+                1,
+                place_value(place),
+                value,
+            )
             if done {
                 list.set_word_le(mut map_page.image.raw, 8, stamp)
             }
@@ -2600,14 +2571,11 @@ pkg fn overwrite_placed_one(
         == Some(true)
 }
 
+/// The same for two key-ordered places.
 pkg fn overwrite_placed_pair(
     mut root: Arc[Page],
-    left_map_slot: u64,
-    left_path: page_inline.RowPath,
-    left_value: u64,
-    right_map_slot: u64,
-    right_path: page_inline.RowPath,
-    right_value: u64,
+    left: PointPlace,
+    right: PointPlace,
     stamp: u64,
     first: Bytes,
     second: Bytes,
@@ -2615,40 +2583,42 @@ pkg fn overwrite_placed_pair(
     arc.with_unique(
         mut root,
         scoped fn(mut map_page: Page) -> bool {
-            let depth = page_inline.path_depth(left_path)
+            let left_map_slot = place_map_slot(left)
+            let right_map_slot = place_map_slot(right)
+            let depth = page_inline.path_depth(left.path)
             let done = if left_map_slot != right_map_slot {
-                below_unshared(mut map_page, right_map_slot, right_path)
+                below_unshared(mut map_page, right_map_slot, right.path)
                     && write_below(
                         mut map_page,
                         left_map_slot,
-                        left_path,
+                        left.path,
                         stamp + 1,
                         1,
-                        left_value,
+                        place_value(left),
                         first,
                     )
                     && write_below(
                         mut map_page,
                         right_map_slot,
-                        right_path,
+                        right.path,
                         stamp + 2 + depth,
                         1,
-                        right_value,
+                        place_value(right),
                         second,
                     )
             } else {
                 // Each branch below the fork is stamped leaf first, then the pages they share.
-                let split = depth - page_inline.path_fork(left_path, right_path)
+                let split = depth - page_inline.path_fork(left.path, right.path)
                 write_pair_below(
                     mut map_page,
                     left_map_slot,
-                    left_path,
-                    right_path,
+                    left.path,
+                    right.path,
                     stamp + 1 + split + depth,
                     stamp + split,
                     stamp + 2 * split,
-                    left_value,
-                    right_value,
+                    place_value(left),
+                    place_value(right),
                     first,
                     second,
                 )
@@ -2660,41 +2630,6 @@ pkg fn overwrite_placed_pair(
         },
     )
         == Some(true)
-}
-
-/// `overwrite_unshared` straight from the places `placed_cost` accepted, with the stamps
-/// `stamp_direct` would give their plan. `right` and `second` count only for a `pair`.
-pkg fn overwrite_placed(
-    mut root: Arc[Page],
-    left: PointPlace,
-    right: PointPlace,
-    pair: bool,
-    stamp: u64,
-    first: Bytes,
-    second: Bytes,
-) -> bool {
-    if !pair {
-        return overwrite_placed_one(
-            mut root,
-            int.widen(left.map_slot),
-            left.path,
-            int.widen(left.value),
-            stamp,
-            first,
-        )
-    }
-    overwrite_placed_pair(
-        mut root,
-        int.widen(left.map_slot),
-        left.path,
-        int.widen(left.value),
-        int.widen(right.map_slot),
-        right.path,
-        int.widen(right.value),
-        stamp,
-        first,
-        second,
-    )
 }
 
 /// Pages a direct plan edits, counting shared ancestors once.
@@ -2923,6 +2858,9 @@ fn apply_at(
                         apply_leaf_writes(mut page, first, rest, source)
                         if !inline_preserves_slots(plan) {
                             fill_heads(page.image.raw, mut page.heads)
+                        }
+                        if page.copy != 0 {
+                            page.copy = copy_words(page)
                         }
                     },
                     Patches(

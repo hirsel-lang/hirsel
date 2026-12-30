@@ -209,51 +209,60 @@ pkg fn collection_slot(
 
 /// Where a row of a Memory Table or Index sits: its collection-map slot, the level of that
 /// collection's root, the path below it, and the offset of its inline value in the leaf.
-/// A zero offset leaves the row to an ordinary search from the path. `known` is false for a
-/// row no read placed. A placed value also has what planning an overwrite asks of its pages:
-/// each one's copy charge in eight-byte units, root first, and whether two overwrites below
-/// that root may share one plan.
-pkg type PointPlace: plain {
+/// A zero offset leaves the row to an ordinary search from the path. A row no read placed is
+/// not `known`. A placed value also has what planning an overwrite asks of its pages: each
+/// one's copy charge in eight-byte words, root first, sixteen bits each, and whether two
+/// overwrites below that root may share one plan. `seat` holds, from its low end, the value's
+/// offset, the map slot, the level, and the last two as flags.
+pkg opaque type PointPlace: plain {
     path: page_inline.RowPath,
-    charges: Inline[u16, 4],
-    map_slot: u16,
-    value: u16,
-    level: u8,
-    known: bool,
-    pairs: bool
+    charges: u64,
+    seat: u64
 }
+
+const SEAT_KNOWN: u64 = 1u64 << 40
+
+const SEAT_PAIRS: u64 = 1u64 << 41
 
 pkg const EMPTY_POINT_PLACE: PointPlace = PointPlace(
     path: page_inline.EMPTY_ROW_PATH,
-    charges: [0u16; 4],
-    map_slot: 0u16,
-    value: 0u16,
-    level: 0u8,
-    known: false,
-    pairs: false,
+    charges: 0u64,
+    seat: 0u64,
 )
 
 pkg fn searched_place(path: page_inline.RowPath, level: u8) -> PointPlace noalloc {
-    PointPlace(
-        path: path,
-        charges: [0u16; 4],
-        map_slot: 0u16,
-        value: 0u16,
-        level: level,
-        known: true,
-        pairs: false,
-    )
+    PointPlace(path: path, charges: 0u64, seat: SEAT_KNOWN | (int.widen(level) << 32))
+}
+
+pkg fn place_path(place: PointPlace) -> page_inline.RowPath noalloc {
+    place.path
+}
+
+pkg fn place_value(place: PointPlace) -> u64 noalloc {
+    place.seat & 65535
+}
+
+pkg fn place_map_slot(place: PointPlace) -> u64 noalloc {
+    (place.seat >> 16) & 65535
+}
+
+pkg fn place_level(place: PointPlace) -> u64 noalloc {
+    (place.seat >> 32) & 255
+}
+
+pkg fn place_known(place: PointPlace) -> bool noalloc {
+    place.seat & SEAT_KNOWN != 0
 }
 
 // Add one page of a descent to its place. False leaves the row unplaced.
 fn place_page(mut place: PointPlace, page: Page, depth: u64, sibling: bool) -> bool noalloc {
-    let units = direct_copy_units(page)
-    if page.loose || depth >= 4 || units > 65535 {
+    let words = page.copy
+    if words == 0 || depth >= 4 || words > 65535 {
         return false
     }
-    place.charges[depth] = int.truncate(units)
+    place.charges |= words << (16 * depth)
     if sibling && !direct_sibling_ok(page) {
-        place.pairs = false
+        place.seat = place.seat & (SEAT_PAIRS - 1)
     }
     true
 }
@@ -371,20 +380,19 @@ pkg fn resident_rows(
 }
 
 /// What every row placed below one collection root shares: the root's copy charge in
-/// eight-byte units, zero if none can be placed there, and whether its pages let two
+/// eight-byte words, zero if none can be placed there, and whether its pages let two
 /// overwrites share a plan. An overwrite in place changes neither.
 pkg type PlacedTop: plain {
-    units: u16,
+    units: u64,
     pairs: bool
 }
 
 pkg fn placed_top(top: Page) -> PlacedTop noalloc {
-    let units = direct_copy_units(top)
     PlacedTop(
-        units: if top.loose || units > 65535 {
+        units: if top.copy > 65535 {
             0
         } else {
-            int.truncate(units)
+            top.copy
         },
         pairs: level(top.image) != 2 || list.len(top.kids) <= 1 || direct_kids_branch(top),
     )
@@ -411,10 +419,7 @@ pkg fn resident_point(
     let mut page = view top
     let mut rem = hint
     let mut found = 0u64
-    let mut place = searched_place(hint, top.image.raw[0])
-    place.map_slot = int.truncate(slot)
-    place.charges[0u64] = shared.units
-    place.pairs = shared.pairs
+    let mut place = seated(top, slot, shared, hint)
     let mut depth = 0u64
     let mut sibling = false
     let mut placed = shared.units != 0
@@ -434,7 +439,7 @@ pkg fn resident_point(
         depth += 1
     }
     if found == 0 {
-        place.pairs = shared.pairs
+        place = seated(top, slot, shared, hint)
         placed = shared.units != 0
         let Some((leaf, at)) = walk_cell(top, inner, mut place, mut placed) else {
             return Ok(None)
@@ -449,9 +454,29 @@ pkg fn resident_point(
     let width: u16 = list.word_le(leaf, found + 1)
     let start = found + 3
     if placed {
-        place.value = int.truncate(start)
+        place.seat |= start
     }
     Ok(Some((list.slice(leaf, start, start + int.widen(width)), place)))
+}
+
+// The place of a row below `top` before any lower page or the value is added.
+fn seated(
+    top: Page,
+    slot: u64,
+    shared: PlacedTop,
+    path: page_inline.RowPath,
+) -> PointPlace noalloc {
+    let level: u64 = int.widen(top.image.raw[0])
+    let pairs = if shared.pairs {
+        SEAT_PAIRS
+    } else {
+        0
+    }
+    PointPlace(
+        path: path,
+        charges: shared.units,
+        seat: SEAT_KNOWN | pairs | (level << 32) | (slot << 16),
+    )
 }
 
 fn walk_cell(
@@ -1284,7 +1309,7 @@ pkg fn diff_leaves(
     let same_prefix = list.compare_bytes(pa, pb) == Equal
     let mut i = a
     let mut j = b
-    if same_prefix && !left.loose && !right.loose && i < na && j < nb {
+    if same_prefix && left.copy != 0 && right.copy != 0 && i < na && j < nb {
         let rem = order.min(na - i, nb - j)
         if rem > 1 {
             let a0 = leaf_slot_offset(raw_a, slots_a, na, i)
