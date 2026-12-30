@@ -824,3 +824,145 @@ fn trailer_watch_closes_on_first_decode() {
         assert(out == b"x")
     }
 }
+
+fn check_plan_result(name: Bytes) -> u8 {
+    let mut wanted: List[Bytes] = list.with_capacity(1)
+    list.push(mut wanted, clone(name))
+    let limits = std.http.TrailerLimits(bytes: 256, fields: 2)
+    match std.http.trailer_plan(wanted, limits) {
+        Ok(_) => 0,
+        Error(InvalidName) => 1,
+        Error(Forbidden) => 2,
+        Error(
+            std.http.Limits
+                | std.http.TooLate
+                | std.http.NotChunked
+                | std.http.NotFinished
+                | std.http.AlreadyTaken
+                | std.http.Failed(..)
+                | std.http.Allocation(..),
+        ) => 3,
+    }
+}
+
+@test
+fn trailer_name_token_and_swar_boundaries() {
+    // Empty name is InvalidName.
+    assert(check_plan_result(b"") == 1)
+
+    // Invalid token byte at every position across scalar, SWAR-4, SWAR-8, SIMD-16, and SIMD-32 boundaries.
+    let lengths: List[u64] = [1, 2, 3, 4, 5, 7, 8, 12, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65]
+    let bad_bytes: List[u8] = [b' ', b'/', b':', 127, 128, 0xe1]
+    for n in lengths {
+        let mut base: Bytes = list.with_capacity(n)
+        for i in 0u64 .. n {
+            list.push(mut base, b'X')
+        }
+        assert(check_plan_result(base) == 0)
+
+        // Punctuation tokens at start, middle, and end must be accepted.
+        let mut punct = clone(base)
+        punct[0] = b'!'
+        punct[n / 2] = b'_'
+        punct[n - 1] = b'~'
+        assert(check_plan_result(punct) == 0)
+
+        // Every bad byte at first, middle, and last lane must be rejected as InvalidName.
+        for bad in bad_bytes {
+            let mut b0 = clone(base)
+            b0[0] = bad
+            assert(check_plan_result(b0) == 1)
+            let mut bm = clone(base)
+            bm[n / 2] = bad
+            assert(check_plan_result(bm) == 1)
+            let mut bl = clone(base)
+            bl[n - 1] = bad
+            assert(check_plan_result(bl) == 1)
+        }
+    }
+
+    // Invalid token bytes take precedence over forbidden prefix/exact matches.
+    for invalid_forbidden in [
+        b"if-bad name",
+        b"hirsel-a/b",
+        b"idempotent-x\x7fy",
+        b"host ",
+        b"content-type:",
+        b"transfer-encoding\x80",
+    ] {
+        assert(check_plan_result(invalid_forbidden) == 1)
+    }
+
+    // Tail-byte boundaries of long SWAR forbidden names and prefixes.
+    for forbidden in [
+        b"RaNgE",
+        b"TrAnSfEr-EnCoDiNg",
+        b"PrOxY-AuThEnTiCaTe",
+        b"PrOxY-AuThOrIzAtIoN",
+        b"If-",
+        b"IF-Match",
+        b"HiRsEl-X",
+        b"IdEmPoTeNt-Key",
+    ] {
+        assert(check_plan_result(forbidden) == 2)
+    }
+    for allowed_near_miss in [
+        b"Rangf",
+        b"Transfer-Encodinh",
+        b"Proxy-Authenticatf",
+        b"Proxy-Authorizatioo",
+        b"If_",
+        b"Hirsel_",
+        b"Idempotent_",
+    ] {
+        assert(check_plan_result(allowed_near_miss) == 0)
+    }
+}
+
+@test
+fn trailer_slab_bulk_lowercase_boundaries() {
+    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let lengths: List[
+        u64,
+    ] = [1, 2, 3, 4, 5, 7, 8, 11, 15, 16, 17, 25, 31, 32, 33, 47, 63, 64, 65, 97]
+    let alphabet = b"AZaz09-_!~`^|X"
+    let alen = list.len(alphabet)
+    for n in lengths {
+        let mut raw: Bytes = list.with_capacity(n)
+        let mut expected: Bytes = list.with_capacity(n)
+        for i in 0u64 .. n {
+            let c = alphabet[i % alen]
+            list.push(mut raw, c)
+            list.push(mut expected, int.to_ascii_lower(c))
+        }
+        // Prefix with 'X' so none of the generated names accidentally matches a forbidden prefix.
+        raw[0] = b'X'
+        expected[0] = b'x'
+
+        let mut wanted: List[Bytes] = list.with_capacity(1)
+        list.push(mut wanted, clone(raw))
+        let cap = result
+            .unwrap(std.http.capture_trailers(
+            wanted,
+            std.http.TrailerLimits(bytes: n + 32, fields: 2),
+        ))
+        let mut reader = result.unwrap(std.http_client.reader())
+        let _ = std.http_client.feed(mut reader, head)
+        assert(result.unwrap(std.http_client.parse_head(mut reader, false, 1)))
+        result.unwrap(std.http_client.reader_watch_trailers(mut reader, take cap))
+        let mut wire: Bytes = list.with_capacity(n + 16)
+        list.append(mut wire, b"0\r\n")
+        list.append(mut wire, raw)
+        list.append(mut wire, b": ok\r\n\r\n")
+        let _ = std.http_client.feed(mut reader, wire)
+        let mut out: Bytes = list.with_capacity(4)
+        let Ok(End) = std.http_client.read_buffered(mut reader, mut out) else {
+            fail("expected end")
+        }
+        let trailers = result.unwrap(std.http_client.reader_take_trailers(mut reader))
+        let Some((got_name, got_val)) = std.http.trailer_at(trailers, 0) else {
+            fail("missing captured trailer")
+        }
+        assert(got_name == expected && got_val == b"ok")
+    }
+}
