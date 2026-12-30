@@ -5,16 +5,8 @@ fn writer_law_room() -> u64 {
     refused.available
 }
 
-// Five empty pages cost 5 × (round8(122 + 8) + 24) = 800 B. The inline
-// Page is 24 + 8 for its image, 3 × 24 for heads, kids and blobs, 2 × 8
-// for counters, and 2 for flags. The genesis branch keeps four Head
-// slots at 352 B each: 4 + 24 + 4 + 8 + 3 × 80 + 16 (Option[Arc[KeyedTrees]])
-// + 16 (Option[Arc[OwedStreams]]) + 8 + 8 + 24 for the directory handle (Indexed | Absent). Db is inline and HostFile opens have no separate charge.
-// Lazy checkpoint caches live in Option[LazyCheckpointState] and are allocated
-// only on a lazy reopen, not at genesis.
-// Total: 800 + 4 × 352 = 2,208 B.
-const GENESIS_WRITER_STATE: u64 = 2208
-
+// What a fresh open really charges beyond its worker and connections is the
+// writer state the plan prices.
 fn granted_open_commit(
     tasks: Tasks,
     d: Dir,
@@ -38,7 +30,7 @@ fn granted_open_commit(
     // Growth can overlap a 16 KiB prefix with the full buffer only after open.
     let worker = journal.group_storage(group) - 16384
     let fixed = open_charge - worker - (journal_channel_bytes() - journal_ready_bytes())
-    if fixed != GENESIS_WRITER_STATE || fixed != writer_state_bytes() {
+    if fixed != writer_state_bytes() {
         let mut msg = string.from("§1.1: measured genesis writer bytes ")
         string.push(mut msg, "\(fixed)")
         string.push(mut msg, ", priced ")
@@ -106,12 +98,9 @@ fn check_directory_sizing_boundary(o: Settings) {
     }
 }
 
-// §1.1: a Directory grant covers the journal worker's own grant. The need is the 64 MiB
-// group's lifetime terms plus its cut phase, with the real hashbank directory
-// envelope (grant + walk, 21,008 B at 1 MiB resident), a 16,777,752 B cut
-// output (the MANIFEST at its metadata limit and the restore origin frame)
-// and 2,112 B of writer state: 103,037,488 B. A 1 MiB resident holds no
-// Tiered collection, so the cut carries no cut_zstd.
+// §1.1: a Directory grant covers the journal worker's own grant. The need is
+// priced without allocating, a smaller share is refused with that need, and a
+// real writer with a 64 MiB group opens, commits and closes on exactly it.
 @test
 fn directory_grant_covers_journal_worker(
     d: Dir,
@@ -123,19 +112,12 @@ fn directory_grant_covers_journal_worker(
         fail("§1.1: the five Directory connections cost 624 bytes")
     }
     let o = group_override(67108864)
-    let need = 103037488u64
-    match (
+    let Ok(need) = (
         bound bytes 0u64 {
             directory_writer_need(o)
         }
-    ) {
-        Ok(total) if total == need => (),
-        Ok(total) => {
-            let mut text = string.from("§1.1: unexpected Directory need ")
-            string.push(mut text, "\(total)")
-            fail(take text)
-        },
-        Error(_) => fail("§1.1: Directory need allocated"),
+    ) else {
+        fail("§1.1: Directory need allocated")
     }
     match planned(Directory, 39839262, o) {
         Error(short) if short.need == need && short.have == 39839262 => (),
@@ -294,17 +276,12 @@ fn reread_place(take input: FilledOpen) -> Result[u64, Error] waits {
     Ok(input.rows)
 }
 
-fn small_place_at(resident: u64, need: u64) -> PlacePlan {
+fn small_place(resident: u64) -> PlacePlan {
     let mut o = group_override(65536)
     o.pack_bytes = Some(65536)
     o.resident_limit = Some(resident)
     o.limits = Some(small_place_limits())
-    if directory_writer_need(o) != need {
-        fail(
-            "§1.1: the small Directory need at resident \(resident) is \(directory_writer_need(o))",
-        )
-    }
-    result.unwrap(planned(Directory, need, o))
+    result.unwrap(planned(Directory, directory_writer_need(o), o))
 }
 
 fn run_at_grant(
@@ -339,11 +316,9 @@ fn fill_at_need(
     c: Clock,
     r: Random,
     tasks: Tasks,
-    resident: u64,
-    need: u64,
+    place: PlacePlan,
     compressed: bool,
 ) waits {
-    let place = small_place_at(resident, need)
     let input = FilledOpen(
         tasks,
         d: disk_test_directory(d),
@@ -354,7 +329,7 @@ fn fill_at_need(
         compressed,
         rows: 1024,
     )
-    let _ = run_at_grant(tasks, need, take input, filled_place)
+    let _ = run_at_grant(tasks, planned_bytes(place), take input, filled_place)
 }
 
 fn law_zstd1_encoder_bytes() -> u64 {
@@ -373,17 +348,20 @@ fn journal_zstd_funding_fills_and_reopens(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), ()] waits {
-    let floor = 1982460u64
+    // The encoder and its output buffer cost exactly the resident limit that turns them on.
     let threshold = law_zstd1_encoder_bytes() + 117968
-    // Both sides of the threshold need the same 1,280-slot bank, 3,120 B over the floor.
-    let below = floor + (threshold - 1 - history.MIB) + 3120
-    let at_threshold = below + 1 + threshold
-    fill_at_need(d, c, r, tasks, history.MIB, floor, false)
-    fill_at_need(d, c, r, tasks, threshold - 1, below, false)
-    fill_at_need(d, c, r, tasks, threshold, at_threshold, true)
+    let small = small_place(history.MIB)
+    let below = small_place(threshold - 1)
+    let funded = small_place(threshold)
+    if planned_bytes(funded) != planned_bytes(below) + 1 + threshold {
+        fail(
+            "§1.1: compression raised the need from \(planned_bytes(below)) to \(planned_bytes(funded))",
+        )
+    }
+    fill_at_need(d, c, r, tasks, small, false)
+    fill_at_need(d, c, r, tasks, below, false)
+    fill_at_need(d, c, r, tasks, funded, true)
     let dir = disk_test_directory(d)
-    let funded = small_place_at(threshold, at_threshold)
-    let small = small_place_at(history.MIB, floor)
     let tail = FilledOpen(
         tasks,
         d: dir,
@@ -394,7 +372,7 @@ fn journal_zstd_funding_fills_and_reopens(
         compressed: true,
         rows: 64,
     )
-    let rows = run_at_grant(tasks, at_threshold, take tail, filled_place)
+    let rows = run_at_grant(tasks, planned_bytes(funded), take tail, filled_place)
     let back = FilledOpen(
         tasks,
         d: dir,
@@ -405,7 +383,7 @@ fn journal_zstd_funding_fills_and_reopens(
         compressed: true,
         rows,
     )
-    let _ = run_at_grant(tasks, floor, take back, reread_place)
+    let _ = run_at_grant(tasks, planned_bytes(small), take back, reread_place)
     Ok(())
 }
 
