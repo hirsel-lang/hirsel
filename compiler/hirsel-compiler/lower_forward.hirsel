@@ -1167,18 +1167,11 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
     if !single_words(b) {
         return false
     }
-    let Some(f) = pr_flow(pr_exits(b)) else {
-        return false
-    }
     let nb = list.len(b.blocks)
     if nb == 0 {
         return false
     }
-    let split_idom = split_idoms(f, nb)
-    let info = analyze(b, check.NONE, groups)
-    let vdef = hdr_value_defs(b)
-    let exposed = exposed_slots(b)
-    let ns = list.len(exposed)
+    let ns = pr_slots(b)
     if ns == 0 {
         return false
     }
@@ -1196,16 +1189,22 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
     }
     let mut hdr_top: List[bool] = ir.empty_list()
     ir.fill(mut hdr_top, ns, false)
+    let mut single_slot: List[bool] = ir.empty_list()
+    ir.fill(mut single_slot, ns, false)
+    let mut any_hdr_group = false
+    let mut any_single = false
     for (start, width) in groups {
         let lo: u64 = int.widen(start)
         let w: u64 = int.widen(width)
+        if w == 1 && lo < ns && group_hits[lo] == 1 {
+            single_slot[lo] = true
+            any_single = true
+            continue
+        }
         if w < 2 || w > 4 || lo + w > ns {
             continue
         }
         let hi = lo + w - 1
-        if !forward_plain(info.blocked, hi, w) {
-            continue
-        }
         let mut disjoint = true
         for i in lo .. hi + 1 {
             if group_hits[i] != 1 {
@@ -1215,9 +1214,63 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
         }
         if disjoint {
             hdr_top[hi] = true
+            any_hdr_group = true
         }
     }
+    if !any_hdr_group || !any_single {
+        return false
+    }
     let nv: u64 = int.widen(b.values)
+    let mut cand_hdr_ptr: List[bool] = ir.empty_list()
+    ir.fill(mut cand_hdr_ptr, nv, false)
+    let mut any_cand_ptr = false
+    for inst in view b.insts {
+        if let ir.Locate(result: v, address: a) = inst && !machine.is_wide(b, v) {
+            let vi = ir.value_name(v)
+            if vi < nv {
+                let row = b.addresses[int.widen(a.id)]
+                if row.steps.len == 0 {
+                    if let ir.SlotBase(slot) = row.base {
+                        let sid: u64 = int.widen(slot.id)
+                        if sid < ns && hdr_top[sid] {
+                            cand_hdr_ptr[vi] = true
+                            any_cand_ptr = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !any_cand_ptr {
+        return false
+    }
+    let mut cand_slot: List[bool] = ir.empty_list()
+    ir.fill(mut cand_slot, ns, false)
+    let mut any_cand_slot = false
+    for inst in view b.insts {
+        if let ir.Store(address: a, value: v) = inst {
+            let vi = ir.value_name(v)
+            if vi < nv && cand_hdr_ptr[vi] {
+                if let Some(s) = addr_slot(b, a) {
+                    let su: u64 = int.widen(s)
+                    if su < ns && single_slot[su] {
+                        cand_slot[su] = true
+                        any_cand_slot = true
+                    }
+                }
+            }
+        }
+    }
+    if !any_cand_slot {
+        return false
+    }
+    let Some(f) = pr_flow(pr_exits(b)) else {
+        return false
+    }
+    let split_idom = split_idoms(f, nb)
+    let info = analyze(b, check.NONE, groups)
+    let vdef = hdr_value_defs(b)
+    let exposed = exposed_slots(b)
     let mut is_hdr_ptr: List[bool] = ir.empty_list()
     ir.fill(mut is_hdr_ptr, nv, false)
     let mut any_hdr_ptr = false
@@ -1229,14 +1282,16 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
         for k in int.widen(r.start) .. ir.end(r) {
             if let ir.Locate(result: v, address: a) = b.insts[k] && !machine.is_wide(b, v) {
                 let vi = ir.value_name(v)
-                if vi >= nv || vdef.count[vi] != 1 || vdef.inst[vi] != k {
+                if vi >= nv || !cand_hdr_ptr[vi] || vdef.count[vi] != 1 || vdef.inst[vi] != k {
                     continue
                 }
                 let row = b.addresses[int.widen(a.id)]
                 if row.steps.len == 0 {
                     if let ir.SlotBase(slot) = row.base {
                         let sid: u64 = int.widen(slot.id)
-                        if sid < ns && hdr_top[sid] {
+                        if sid < ns
+                            && hdr_top[sid]
+                            && forward_plain(info.blocked, sid, sid + 1 - low[sid]) {
                             is_hdr_ptr[vi] = true
                             any_hdr_ptr = true
                         }
@@ -1247,6 +1302,17 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
     }
     if !any_hdr_ptr {
         return false
+    }
+    let mut slot_aliased: List[bool] = ir.empty_list()
+    ir.fill(mut slot_aliased, ns, false)
+    let mut alias_floor = ns
+    let mut at = ns
+    while at != 0 {
+        at -= 1
+        if exposed[at] {
+            alias_floor = least(alias_floor, low[at])
+        }
+        slot_aliased[at] = at >= alias_floor
     }
     let ni = list.len(b.insts)
     let na = list.len(b.addresses)
@@ -1269,17 +1335,12 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
             continue
         }
         let s: u64 = int.widen(start_u32)
-        if s >= ns || group_hits[s] != 1 || exposed[s] || !forward_plain(info.blocked, s, 1) {
-            continue
-        }
-        let mut aliased = false
-        for other in 0u64 .. ns {
-            if exposed[other] && other >= s && low[other] <= s {
-                aliased = true
-                break
-            }
-        }
-        if aliased {
+        if s >= ns
+            || !cand_slot[s]
+            || group_hits[s] != 1
+            || exposed[s]
+            || slot_aliased[s]
+            || !forward_plain(info.blocked, s, 1) {
             continue
         }
         let kind = hdr_slot_addr_kind(b, low, s)
@@ -1582,19 +1643,11 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
     if !single_words(b) {
         return false
     }
-    let Some(f) = pr_flow(pr_exits(b)) else {
-        return false
-    }
     let nb = list.len(b.blocks)
     if nb == 0 {
         return false
     }
-    let split_idom = split_idoms(f, nb)
-    let idom = pr_idoms(f, nb)
-    let info = analyze(b, check.NONE, groups)
-    let vdef = hdr_value_defs(b)
-    let exposed = exposed_slots(b)
-    let ns = list.len(exposed)
+    let ns = pr_slots(b)
     if ns == 0 {
         return false
     }
@@ -1602,12 +1655,89 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
     ir.fill(mut low, ns, 0)
     let mut group_hits: List[u64] = ir.empty_list()
     ir.fill(mut group_hits, ns, 0)
-    for (start, width) in groups {
+    let mut slot_grp: List[u64] = ir.empty_list()
+    ir.fill(mut slot_grp, ns, NO_INDEX)
+    for gi in 0u64 .. list.len(groups) {
+        let (start, width) = groups[gi]
         let lo: u64 = int.widen(start)
         let end = least(ns, lo + int.widen(width))
         for i in lo .. end {
             low[i] = lo
             group_hits[i] += 1
+            slot_grp[i] = gi
+        }
+    }
+    let ng = list.len(groups)
+    let mut grp_loc_k: List[u64] = ir.empty_list()
+    ir.fill(mut grp_loc_k, ng, NO_INDEX)
+    let mut grp_loc_blk: List[u64] = ir.empty_list()
+    ir.fill(mut grp_loc_blk, ng, PR_NONE)
+    let mut grp_loc_addr: List[ir.AddressId] = ir.empty_list()
+    ir.fill(mut grp_loc_addr, ng, ir.AddressId(id: 0))
+    let mut grp_loc_val: List[ir.ValueId] = ir.empty_list()
+    ir.fill(mut grp_loc_val, ng, ir.ValueId(id: 0))
+    let mut grp_loc_bad: List[bool] = ir.empty_list()
+    ir.fill(mut grp_loc_bad, ng, false)
+    let mut any_cand_grp = false
+    for t in 0u64 .. nb {
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            let ir.Locate(result: v, address: a) = b.insts[k] else {
+                continue
+            }
+            let row = b.addresses[int.widen(a.id)]
+            let ir.SlotBase(s) = row.base else {
+                continue
+            }
+            let sid: u64 = int.widen(s.id)
+            if sid >= ns {
+                continue
+            }
+            let gi = slot_grp[sid]
+            if gi == NO_INDEX || grp_loc_bad[gi] {
+                continue
+            }
+            let (start_u32, width_u32) = groups[gi]
+            let lo: u64 = int.widen(start_u32)
+            let w: u64 = int.widen(width_u32)
+            if w < 2 || w > 4 || lo + w > ns {
+                continue
+            }
+            let hi = lo + w - 1
+            if grp_loc_k[gi] != NO_INDEX
+                || sid != hi
+                || row.steps.len != 0
+                || machine.is_wide(b, v) {
+                grp_loc_bad[gi] = true
+                continue
+            }
+            grp_loc_k[gi] = k
+            grp_loc_blk[gi] = t
+            grp_loc_addr[gi] = a
+            grp_loc_val[gi] = v
+            any_cand_grp = true
+        }
+    }
+    if !any_cand_grp {
+        return false
+    }
+    let Some(f) = pr_flow(pr_exits(b)) else {
+        return false
+    }
+    let split_idom = split_idoms(f, nb)
+    let idom = pr_idoms(f, nb)
+    let info = analyze(b, check.NONE, groups)
+    let vdef = hdr_value_defs(b)
+    let exposed = exposed_slots(b)
+    let mut floor_above: List[u64] = ir.empty_list()
+    ir.fill(mut floor_above, ns, ns)
+    let mut alias_floor = ns
+    let mut at = ns
+    while at != 0 {
+        at -= 1
+        floor_above[at] = alias_floor
+        if exposed[at] {
+            alias_floor = least(alias_floor, low[at])
         }
     }
     let nv: u64 = int.widen(b.values)
@@ -1628,10 +1758,14 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
     let mut sink_plans: List[LocalHeaderPlan] = ir.empty_list()
     let can_compact = out == check.NONE || out == 0
 
-    for (start_u32, width_u32) in groups {
+    for gi in 0u64 .. ng {
+        let (start_u32, width_u32) = groups[gi]
         let lo: u64 = int.widen(start_u32)
         let width: u64 = int.widen(width_u32)
         if width < 2 || width > 4 || lo + width > ns {
+            continue
+        }
+        if grp_loc_bad[gi] || grp_loc_k[gi] == NO_INDEX {
             continue
         }
         let hi = lo + width - 1
@@ -1649,59 +1783,28 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
             continue
         }
         // Reject if any other exposed slot can alias `[lo .. hi]`.
-        let mut aliased = false
-        for other in 0u64 .. ns {
-            if other != hi && exposed[other] && other >= lo && low[other] <= hi {
-                aliased = true
-                break
+        let mut aliased = floor_above[hi] <= hi
+        if !aliased {
+            for i in lo .. hi {
+                if exposed[i] {
+                    aliased = true
+                    break
+                }
             }
         }
         if aliased {
             continue
         }
-        // Find the unique `v_hdr = Locate(SlotBase(hi))` in a reachable non-exception block.
-        let mut loc_k = NO_INDEX
-        let mut loc_blk = PR_NONE
-        let mut loc_addr = ir.AddressId(id: 0)
-        let mut loc_val = ir.ValueId(id: 0)
-        let mut loc_ok = true
-        for t in 0u64 .. nb {
-            let r = b.blocks[t].insts
-            for k in int.widen(r.start) .. ir.end(r) {
-                let ir.Locate(result: v, address: a) = b.insts[k] else {
-                    continue
-                }
-                let row = b.addresses[int.widen(a.id)]
-                let ir.SlotBase(s) = row.base else {
-                    continue
-                }
-                let sid: u64 = int.widen(s.id)
-                if sid < lo || sid > hi {
-                    continue
-                }
-                let vi = ir.value_name(v)
-                if loc_k != NO_INDEX
-                    || sid != hi
-                    || row.steps.len != 0
-                    || !f.reach[t]
-                    || f.exc[t]
-                    || machine.is_wide(b, v)
-                    || vi >= nv
-                    || vdef.count[vi] != 1
-                    || vdef.inst[vi] != k {
-                    loc_ok = false
-                    break
-                }
-                loc_k = k
-                loc_blk = t
-                loc_addr = a
-                loc_val = v
-            }
-            if !loc_ok {
-                break
-            }
-        }
-        if !loc_ok || loc_k == NO_INDEX {
+        let loc_k = grp_loc_k[gi]
+        let loc_blk = grp_loc_blk[gi]
+        let loc_addr = grp_loc_addr[gi]
+        let loc_val = grp_loc_val[gi]
+        let loc_vi0 = ir.value_name(loc_val)
+        if !f.reach[loc_blk]
+            || f.exc[loc_blk]
+            || loc_vi0 >= nv
+            || vdef.count[loc_vi0] != 1
+            || vdef.inst[loc_vi0] != loc_k {
             continue
         }
         let loc_aid: u64 = int.widen(loc_addr.id)
