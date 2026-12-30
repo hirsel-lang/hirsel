@@ -4,8 +4,7 @@
 //
 // Names live across a capture site keep a stable frame word. Unused names reserve
 // no frame space. Eligible temporaries take registers before spill placement, and
-// nonoverlapping spills reuse aligned 8-byte homes via exact coloring up to `COLOR_LIMIT`.
-// Above it registers go by exact live segments and frame words by whole live intervals.
+// nonoverlapping spills reuse aligned 8-byte homes via exact coloring.
 
 pkg const F32_MUL_ADD: u32 = FIRST_RUNTIME + 55
 
@@ -238,8 +237,6 @@ pkg fn header_uses(b: ir.Body) -> List[HeaderUse] {
 }
 
 pub const MAX_NAMES: u64 = 1048576
-
-pkg const COLOR_LIMIT: u64 = 2048
 
 pub type SelectError: key =
     TooManyNames
@@ -493,20 +490,6 @@ fn pack_spans(items: List[u64], lo: List[u64], hi: List[u64]) -> (List[u64], u64
     (take taken, count)
 }
 
-fn crosses(clobbers: List[u64], start: u64, stop: u64) -> bool {
-    let mut lo = 0u64
-    let mut hi = list.len(clobbers)
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if clobbers[mid] < start {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
-    }
-    lo < list.len(clobbers) && clobbers[lo] < stop
-}
-
 fn adjacent_access(next: ir.Inst, address: ir.AddressId) -> bool {
     match next {
         ir.Read(address: a, ..) => a == address,
@@ -523,24 +506,154 @@ fn adjacent_access(next: ir.Inst, address: ir.AddressId) -> bool {
     }
 }
 
-// Interference as a bit matrix: row `x` is `words` words from `x * words`, bit `y` set
-// when `x` and `y` exist at once.
+const NO_LINK: u32 = 4294967295
+
+// Where a name lives before any is given a register or a word: the frame word at an offset, a
+// register, or `OPEN` for one still to choose.
+const OPEN: u32 = 4294967295
+
+const HELD: u32 = 2147483648
+
+fn settled_in(at: u32) -> machine.Loc {
+    if at == OPEN {
+        machine.Slot(NO_SPILL)
+    } else if at & HELD != 0 {
+        machine.Reg(ir.narrow(at & 255))
+    } else {
+        machine.Slot(int.widen(at))
+    }
+}
+
+// Interference, the names that exist at once with each name `x`: those of word `word[i]` in
+// `bits[i]`, for `i` from `start[x]` to `start[x + 1]`, in ascending order. Only the words that
+// hold a neighbour are kept, so the graph grows with the names live at once and not with the
+// square of the body.
 type Clash {
+    // The words of a set of all names.
     words: u64,
-    // At most 32 words per dense row. Keep the columns that can contain
-    // neighbours across both colorings and the intervening degree updates.
-    columns: List[u64],
-    rows: List[u64],
+    start: List[u32],
+    word: List[u64],
+    bits: List[u64],
     count: List[u64],
     adjacent: List[bool],
     spill: List[bool],
-    depth: List[u64]
+    depth: List[u32],
+}
+
+// Two names exist at once when one of them does where the other is defined. The names there are
+// `half` of a row, its words in `word` and `bits`. The other half, the names defined where this
+// one exists, is a list of `links` from `head` to `tail`. A value is defined once, but an
+// address each time it is taken: `more` has a name and its words for each definition besides
+// the one in `half`.
+type Build {
+    half: List[(u32, u32)],
+    more: List[(u64, u64, u64)],
+    word: List[u64],
+    bits: List[u64],
+    head: List[u32],
+    tail: List[u32],
+    links: List[Link],
+}
+
+type Link: plain {
+    bits: u64,
+    word: u32,
+    next: u32,
+}
+
+// A set of names, with a bit in `filled` for each word that may hold one.
+type NameSet {
+    words: List[u64],
+    filled: List[u64],
+}
+
+fn empty_clash() -> Clash {
+    Clash(words: 0, start: [], word: [], bits: [], count: [], adjacent: [], spill: [], depth: [])
+}
+
+fn name_set(words: u64) -> NameSet {
+    let mut out = NameSet(words: [], filled: [])
+    list.fill(mut out.words, words, 0)
+    list.fill(mut out.filled, words / 64 + 1, 0)
+    out
+}
+
+fn hold_word(mut s: NameSet, w: u64, bits: u64) {
+    if bits != 0 {
+        s.words[w] = s.words[w] | bits
+        s.filled[w / 64] = s.filled[w / 64] | (1u64 << ir.narrow(w % 64))
+    }
+}
+
+fn hold(mut s: NameSet, x: u64) {
+    hold_word(mut s, x / 64, 1u64 << ir.narrow(x % 64))
+}
+
+fn release(mut s: NameSet, x: u64) {
+    let w = x / 64
+    let left = s.words[w] & ~(1u64 << ir.narrow(x % 64))
+    s.words[w] = left
+    if left == 0 {
+        s.filled[w / 64] = s.filled[w / 64] & ~(1u64 << ir.narrow(w % 64))
+    }
+}
+
+// Hold the names live on entry to block `t`.
+fn hold_entry(mut s: NameSet, live: liveness.Live, t: u64) {
+    let base = t * live.words
+    let mut w = liveness.next_word(live, live.entered, t, 0)
+    while w < live.words {
+        hold_word(mut s, w, live.entry[base + w])
+        w = liveness.next_word(live, live.entered, t, w + 1)
+    }
+}
+
+fn hold_all(mut s: NameSet, from: NameSet) {
+    for i in 0u64 .. list.len(from.filled) {
+        let mut filled = from.filled[i]
+        while filled != 0 {
+            let w = (i << 6) | int.widen::[u32, u64](int.trailing_zeros(filled))
+            filled = filled & (filled - 1)
+            hold_word(mut s, w, from.words[w])
+        }
+    }
+}
+
+fn release_all(mut s: NameSet) {
+    for i in 0u64 .. list.len(s.filled) {
+        let mut filled = s.filled[i]
+        s.filled[i] = 0
+        while filled != 0 {
+            s.words[(i << 6) | int.widen::[u32, u64](int.trailing_zeros(filled))] = 0
+            filled = filled & (filled - 1)
+        }
+    }
+}
+
+// Mark each name of `s`.
+fn mark_names(s: NameSet, mut flag: List[bool]) {
+    for i in 0u64 .. list.len(s.filled) {
+        let mut filled = s.filled[i]
+        while filled != 0 {
+            let w = (i << 6) | int.widen::[u32, u64](int.trailing_zeros(filled))
+            filled = filled & (filled - 1)
+            let mut bits = s.words[w]
+            while bits != 0 {
+                let x = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
+                bits = bits & (bits - 1)
+                if x < list.len(flag) {
+                    flag[x] = true
+                }
+            }
+        }
+    }
 }
 
 fn note(mut m: Clash, x: u64, depth: u64) {
     m.count[x] += 1
-    if m.depth[x] < depth {
-        m.depth[x] = depth
+    let d: u32 = ir.narrow(depth)
+    if m.depth[x] < d {
+        m.depth[x] = d
     }
 }
 
@@ -548,91 +661,160 @@ fn add_name(mut set: List[u64], x: u64) {
     set[x / 64] = set[x / 64] | (1u64 << ir.narrow(x % 64))
 }
 
-fn connect(mut m: Clash, set: List[u64]) {
-    if m.words == 1 {
-        let row = set[0]
-        let mut bits = row
-        while bits != 0 {
-            let x: u64 = int.widen(int.trailing_zeros(bits))
-            m.rows[x] = m.rows[x] | row
-            bits = bits & (bits - 1)
-        }
-        return
-    }
-    // Up to COLOR_LIMIT names fit in 32 words. Record the nonempty
-    // columns once per clique rather than scanning a full row per name.
-    let mut columns = 0u64
-    for w in 0u64 .. m.words {
-        if set[w] != 0 {
-            columns = columns | (1u64 << w)
-        }
-    }
-    let mut rows = columns
-    while rows != 0 {
-        let w: u64 = int.widen(int.trailing_zeros(rows))
-        rows = rows & (rows - 1)
-        let mut bits = set[w]
-        while bits != 0 {
-            let bit: u64 = int.widen(int.trailing_zeros(bits))
-            let x = (w << 6) | bit
-            let base = x * m.words
-            m.columns[x] = m.columns[x] | columns
-            let mut pending = columns
-            while pending != 0 {
-                let j: u64 = int.widen(int.trailing_zeros(pending))
-                m.rows[base + j] = m.rows[base + j] | set[j]
-                pending = pending & (pending - 1)
+// Name `x` is defined where the names of `set` exist.
+fn meet(mut g: Build, x: u64, set: NameSet) {
+    let from = list.len(g.word)
+    let own = x / 64
+    for i in 0u64 .. list.len(set.filled) {
+        let mut filled = set.filled[i]
+        while filled != 0 {
+            let w = (i << 6) | int.widen::[u32, u64](int.trailing_zeros(filled))
+            filled = filled & (filled - 1)
+            let mut bits = set.words[w]
+            if w == own {
+                bits = bits & ~(1u64 << ir.narrow(x % 64))
             }
-            bits = bits & (bits - 1)
+            if bits != 0 {
+                list.push(mut g.word, w)
+                list.push(mut g.bits, bits)
+            }
         }
+    }
+    let (was, end) = g.half[x]
+    if was != end {
+        list.push(mut g.more, (x, int.widen(was), int.widen(end)))
+    }
+    g.half[x] = (ir.narrow(from), ir.narrow(list.len(g.word)))
+}
+
+// Make one row of the definitions of each name that has several.
+fn join_definitions(mut g: Build, mut scratch: NameSet) {
+    list.sort_ordered(mut g.more)
+    let mut at = 0u64
+    while at < list.len(g.more) {
+        let (x, _, _) = g.more[at]
+        let (last, end) = g.half[x]
+        let mut from: u64 = int.widen(last)
+        let mut to: u64 = int.widen(end)
+        release_all(mut scratch)
+        loop {
+            for i in from .. to {
+                hold_word(mut scratch, g.word[i], g.bits[i])
+            }
+            if at == list.len(g.more) || g.more[at].0 != x {
+                break
+            }
+            from = g.more[at].1
+            to = g.more[at].2
+            at += 1
+        }
+        g.half[x] = (0, 0)
+        meet(mut g, x, scratch)
     }
 }
 
-fn connect_result(mut m: Clash, x: u64, set: List[u64], start: u64) {
-    // Every row of a single-word clash already has column zero.
-    // Only the newly added neighbours need a symmetric update.
-    if m.words == 1 {
-        let bits = set[start]
-        let mut added = bits & ~m.rows[x]
-        m.rows[x] = m.rows[x] | bits
-        let mask = 1u64 << x
-        while added != 0 {
-            let y: u64 = int.widen(int.trailing_zeros(added))
-            m.rows[y] = m.rows[y] | mask
-            added = added & (added - 1)
+// Join the two halves of each row.
+fn join_halves(
+    mut g: Build,
+    names: u64,
+    mut start: List[u32],
+    mut word: List[u64],
+    mut held: List[u64],
+) {
+    list.fill(mut g.head, names, NO_LINK)
+    list.fill(mut g.tail, names, NO_LINK)
+    // Names in ascending order leave the links of each in ascending order too.
+    for y in 0u64 .. names {
+        let own: u32 = ir.narrow(y / 64)
+        let mask = 1u64 << ir.narrow(y % 64)
+        let (from, to) = g.half[y]
+        for i in int.widen::[u32, u64](from) .. int.widen(to) {
+            let base = g.word[i] << 6
+            let mut bits = g.bits[i]
+            while bits != 0 {
+                let x = base | int.widen::[u32, u64](int.trailing_zeros(bits))
+                bits = bits & (bits - 1)
+                let last = g.tail[x]
+                if last != NO_LINK {
+                    let link = g.links[int.widen(last)]
+                    if link.word == own {
+                        g.links[int.widen(last)].bits = link.bits | mask
+                        continue
+                    }
+                }
+                let at: u32 = ir.narrow(list.len(g.links))
+                list.push(mut g.links, Link(bits: mask, word: own, next: NO_LINK))
+                if last == NO_LINK {
+                    g.head[x] = at
+                } else {
+                    g.links[int.widen(last)].next = at
+                }
+                g.tail[x] = at
+            }
         }
-        return
     }
-    let base = x * m.words
-    let word = x / 64
-    let mask = 1u64 << ir.narrow(x % 64)
-    let column = 1u64 << word
-    let mut columns = m.columns[x]
-    for w in 0u64 .. m.words {
-        let bits = set[start + w]
-        if bits == 0 {
-            continue
-        }
-        columns = columns | (1u64 << w)
-        let old = m.rows[base + w]
-        let mut added = bits & ~old
-        m.rows[base + w] = old | added
-        while added != 0 {
-            let y = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(added))
-            let at = y * m.words + word
-            m.rows[at] = m.rows[at] | mask
-            m.columns[y] = m.columns[y] | column
-            added = added & (added - 1)
+    let room = list.len(g.word) + list.len(g.links)
+    list.reserve(mut word, room)
+    list.reserve(mut held, room)
+    list.reserve(mut start, names + 1)
+    for x in 0u64 .. names {
+        list.push(mut start, ir.narrow(list.len(word)))
+        let (from, end) = g.half[x]
+        let to: u64 = int.widen(end)
+        let mut i: u64 = int.widen(from)
+        let mut at = g.head[x]
+        while i < to || at != NO_LINK {
+            let mine = if i < to {
+                g.word[i]
+            } else {
+                NEVER
+            }
+            let theirs = if at != NO_LINK {
+                int.widen(g.links[int.widen(at)].word)
+            } else {
+                NEVER
+            }
+            let mut bits = 0u64
+            let mut w = mine
+            if mine <= theirs {
+                bits = g.bits[i]
+                i += 1
+            }
+            if theirs <= mine {
+                w = theirs
+                bits = bits | g.links[int.widen(at)].bits
+                at = g.links[int.widen(at)].next
+            }
+            list.push(mut word, w)
+            list.push(mut held, bits)
         }
     }
-    m.columns[x] = columns
+    list.push(mut start, ir.narrow(list.len(word)))
 }
 
-fn empty_clash() -> Clash {
-    Clash(words: 0, columns: [], rows: [], count: [], adjacent: [], spill: [], depth: [])
+// Where the words of `x` begin, and those of the name before it end.
+fn first_word(m: Clash, x: u64) -> u64 {
+    int.widen(m.start[x])
 }
 
-// `drops` says whether a drop destroys every register.
+// Whether names `x` and `y` exist at once.
+fn meets(m: Clash, x: u64, y: u64) -> bool {
+    let w = y / 64
+    let end = first_word(m, x + 1)
+    let mut lo = first_word(m, x)
+    let mut hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.word[mid] < w {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < end && m.word[lo] == w && (m.bits[lo] >> ir.narrow(y % 64)) & 1 == 1
+}
+
+// `drops` says whether a drop destroys every register, and `gone` marks names that take none.
 fn live_clashes(
     b: ir.Body,
     live: liveness.Live,
@@ -643,7 +825,7 @@ fn live_clashes(
 ) {
     let mut operands = liveness.no_operands()
     decode_operands(b, mut operands)
-    clashes_with_operands(b, live, coalesce, drops, by_depth, operands, mut m)
+    clashes_with_operands(b, live, coalesce, drops, by_depth, operands, [], mut m)
 }
 
 fn clashes_with_operands(
@@ -653,27 +835,19 @@ fn clashes_with_operands(
     drops: bool,
     by_depth: bool,
     operands: Operands,
+    gone: List[bool],
     mut m: Clash,
 ) {
     let n = live.names
     let words = (n + 63) / 64
     m.words = words
-    list.clear(mut m.rows)
-    list.clear(mut m.columns)
+    list.clear(mut m.start)
+    list.clear(mut m.word)
+    list.clear(mut m.bits)
     list.clear(mut m.count)
     list.clear(mut m.depth)
     list.clear(mut m.adjacent)
     list.clear(mut m.spill)
-    list.fill(mut m.rows, n * words, 0)
-    list.fill(
-        mut m.columns,
-        n,
-        if words == 1 {
-            1u64
-        } else {
-            0u64
-        },
-    )
     if by_depth {
         list.fill(mut m.count, n, 0)
     }
@@ -681,14 +855,14 @@ fn clashes_with_operands(
     list.fill(mut m.adjacent, n, false)
     list.fill(mut m.spill, n, false)
     if n == 0 {
+        list.push(mut m.start, 0)
         return
     }
-    let mut set: List[u64] = ir.empty_list()
-    let mut union: List[u64] = ir.empty_list()
-    ir.fill(mut set, words, 0)
-    if !coalesce {
-        ir.fill(mut union, words, 0)
-    }
+    let mut build = Build(half: [], more: [], word: [], bits: [], head: [], tail: [], links: [])
+    list.fill(mut build.half, n, (0, 0))
+    let mut now = name_set(live.words)
+    // Every name that exists somewhere in a block whose parameters take no other's home.
+    let mut all = name_set(live.words)
     let mut uses: List[u64] = ir.empty_list()
     let deep = if by_depth {
         loop_depths(b)
@@ -703,37 +877,35 @@ fn clashes_with_operands(
         }
         let blk = view b.blocks[t]
         let extend = !coalesce && blk.params.len != 0
-        for w in 0u64 .. words {
-            set[w] = live.entry[t * words + w]
-            if extend {
-                union[w] = set[w]
-            }
-        }
-        // When coalescing, parameters conflict at entry and at each
-        // live definition. A dead parameter may take its next value's home.
-        for p in 0u64 .. int.widen(blk.params.len) {
-            let name = ir.value_name(ir.param(b, t, p))
+        live_out(b, live, t, mut uses, mut now)
+        for x in uses {
             if by_depth {
-                note(mut m, name, depth)
+                note(mut m, x, depth)
             }
-            if coalesce {
-                add_name(mut set, name)
-            } else {
-                add_name(mut union, name)
+            if is_gone(gone, x) {
+                release(mut now, x)
             }
         }
-        connect(mut m, set)
+        if extend {
+            release_all(mut all)
+            hold_entry(mut all, live, t)
+            hold_all(mut all, now)
+        }
+        let first: u64 = int.widen(blk.insts.start)
         let stop = ir.end(blk.insts)
-        for k in int.widen(blk.insts.start) .. stop {
-            let first = operands.start[k].1
-            let last = operands.start[k + 1].1
-            if by_depth {
-                for x in uses_of(operands, k) {
-                    note(mut m, x, depth)
+        let mut k = stop
+        while k > first {
+            k -= 1
+            let defs = defs_of(operands, k)
+            let from = match operands.failures[k] {
+                Some(f) => {
+                    hold_entry(mut now, live, int.widen(f.id))
+                    if extend {
+                        hold_entry(mut all, live, int.widen(f.id))
+                    }
+                    int.widen(f.id) * live.words
                 }
-                for at in first .. last {
-                    note(mut m, operands.defs[at], depth)
-                }
+                None => NEVER,
             }
             let clobber = match view b.insts[k] {
                 ir.Place(address: a, ..) => {
@@ -753,64 +925,65 @@ fn clashes_with_operands(
                     | ir.Store(..)
                     | ir.Tick(..) => false,
             }
-            if !extend && !clobber {
-                if first == last {
-                    continue
+            if clobber {
+                for x in defs {
+                    release(mut now, x)
                 }
-                // A single result has no sibling results to add to the live row.
-                if last == first + 1 {
-                    connect_result(mut m, operands.defs[first], live.rows, k * words)
-                    continue
+                mark_names(now, mut m.spill)
+            }
+            for x in defs {
+                if by_depth {
+                    note(mut m, x, depth)
+                }
+                hold(mut now, x)
+            }
+            for x in defs {
+                meet(mut build, x, now)
+            }
+            // A failure can still need what a result replaces.
+            for x in defs {
+                if from == NEVER || !liveness.has(live.entry, from, x) {
+                    release(mut now, x)
                 }
             }
-            let defs = defs_of(operands, k)
-            for w in 0u64 .. words {
-                let mut bits = live.rows[k * words + w]
-                set[w] = bits
-                if extend {
-                    union[w] = union[w] | bits
+            for x in uses_of(operands, k) {
+                if by_depth {
+                    note(mut m, x, depth)
                 }
-                if clobber {
-                    while bits != 0 {
-                        let x = w * 64 + int.widen(int.trailing_zeros(bits))
-                        if x < n && !has_u64(defs, x) {
-                            m.spill[x] = true
-                        }
-                        bits = bits & (bits - 1)
+                if !is_gone(gone, x) {
+                    hold(mut now, x)
+                    if extend {
+                        hold(mut all, x)
                     }
                 }
             }
-            for x in defs {
-                add_name(mut set, x)
-            }
-            // Any two non-results live here were already live together before
-            // this instruction, including names used only on its failure edge.
-            for x in defs {
-                connect_result(mut m, x, set, 0)
-            }
         }
-        if by_depth || extend {
-            list.clear(mut uses)
-            ir.terminator_uses(b, t, mut uses)
+        if blk.params.len == 0 {
+            continue
         }
-        if by_depth {
-            for x in uses {
+        // When coalescing, parameters conflict at entry and at each
+        // live definition. A dead parameter may take its next value's home.
+        if !extend {
+            release_all(mut all)
+            hold_entry(mut all, live, t)
+        }
+        for p in 0u64 .. int.widen(blk.params.len) {
+            let x = ir.value_name(ir.param(b, t, p))
+            if by_depth {
                 note(mut m, x, depth)
             }
+            hold(mut all, x)
         }
-        if extend {
-            for x in uses {
-                add_name(mut union, x)
-            }
-            for p in 0u64 .. int.widen(blk.params.len) {
-                connect_result(mut m, ir.value_name(ir.param(b, t, p)), union, 0)
-            }
+        for p in 0u64 .. int.widen(blk.params.len) {
+            meet(mut build, ir.value_name(ir.param(b, t, p)), all)
         }
     }
-    for x in 0u64 .. n {
-        let at = x * words + x / 64
-        m.rows[at] = m.rows[at] & ~(1u64 << ir.narrow(x % 64))
-    }
+    join_definitions(mut build, mut now)
+    join_halves(mut build, n, mut m.start, mut m.word, mut m.bits)
+}
+
+fn is_gone(gone: List[bool], x: u64) -> bool {
+    x < list.len(gone) && gone[x]
 }
 
 // How often a register edge between `x` and a name in the word at `slot` runs, when no name
@@ -822,12 +995,9 @@ fn passes_in_place(
     x: u64,
     slot: u64,
 ) -> u64 {
-    let row = x * clash.words
-    let mut columns = clash.columns[x]
-    while columns != 0 {
-        let w: u64 = int.widen(int.trailing_zeros(columns))
-        columns = columns & (columns - 1)
-        let mut bits = clash.rows[row + w]
+    for i in first_word(clash, x) .. first_word(clash, x + 1) {
+        let w = clash.word[i]
+        let mut bits = clash.bits[i]
         while bits != 0 {
             let y = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
             bits = bits & (bits - 1)
@@ -856,7 +1026,7 @@ fn leave_in_place(
     limits: Limits,
     spill_base: u64,
     order: List[u64],
-    fixed: List[machine.Loc],
+    fixed: List[u32],
     mut colors: Colors,
     mut settled: List[bool],
 ) -> bool {
@@ -867,7 +1037,7 @@ fn leave_in_place(
     }
     while let Some(x) = list.pop(mut pending) {
         if hints.first[x] == hints.first[x + 1]
-            || fixed[x] != machine.Slot(NO_SPILL)
+            || fixed[x] != OPEN
             || f.homes[x] != frame.NO_HOME
             || clash.spill[x]
             || can_rebuild(limits, x)
@@ -938,7 +1108,7 @@ fn color_the_rest(
     limits: Limits,
     spill_base: u64,
     order: List[u64],
-    fixed: List[machine.Loc],
+    fixed: List[u32],
     settled: List[bool],
     mut colors: Colors,
 ) -> bool {
@@ -961,7 +1131,7 @@ fn color_the_rest(
                 place[i] = spill_base + 8 * kept
                 kept += 1
             }
-            held[x] = machine.Slot(place[i])
+            held[x] = ir.narrow(place[i])
             stay += worth_of(limits, x)
             continue
         }
@@ -988,7 +1158,35 @@ fn color_the_rest(
     true
 }
 
-fn allocate_dense(
+// The first frame word of each slot, counted from the first slot, then the words of
+// all of them. A frame word's address falls as its offset rises, so a slot's home is
+// the offset of its last word, its lowest address. A slot keeps its words to itself
+// for the whole call, past its end too, and recipe admission relies on that.
+pkg fn slot_starts(b: ir.Body) -> List[u64] {
+    let mut n = list.len(b.slot_words)
+    for i in 0u64 .. list.len(b.addresses) {
+        if let ir.SlotBase(s) = b.addresses[i].base {
+            let need: u64 = int.widen(s.id) + 1
+            if need > n {
+                n = need
+            }
+        }
+    }
+    let mut starts: List[u64] = list.with_capacity(n + 1)
+    let mut words = 0u64
+    for s in 0u64 .. n {
+        ir.push(mut starts, words)
+        words += if s < list.len(b.slot_words) && b.slot_words[s] > 1 {
+            int.widen(b.slot_words[s])
+        } else {
+            1
+        }
+    }
+    ir.push(mut starts, words)
+    starts
+}
+
+fn color_homes(
     b: ir.Body,
     live: liveness.Live,
     f: frame.Frame,
@@ -1010,16 +1208,17 @@ fn allocate_dense(
         !coalesce || limits.convention != ArmNative,
         list.is_empty(limits.value),
         limits.operands,
+        limits.remade,
         mut clash,
     )
-    let dummy = if list.len(regs) > 0 {
-        machine.Reg(regs[0])
+    let dummy: u32 = if list.len(regs) > 0 {
+        HELD | int.widen::[u8, u32](regs[0])
     } else {
-        machine.Reg(0)
+        HELD
     }
-    let mut locs: List[machine.Loc] = ir.empty_list()
-    ir.fill(mut locs, names, machine.Slot(NO_SPILL))
-    let mut order: List[u64] = list.with_capacity(names)
+    let mut locs: List[u32] = ir.empty_list()
+    ir.fill(mut locs, names, OPEN)
+    let mut order: List[u64] = ir.empty_list()
     for x in 0u64 .. names {
         let count = if list.is_empty(limits.value) {
             clash.count[x]
@@ -1027,14 +1226,14 @@ fn allocate_dense(
             limits.cost[x]
         }
         if stays_home(f, limits, x) {
-            locs[x] = machine.Slot(f.homes[x])
+            locs[x] = ir.narrow(f.homes[x])
         } else if count == 0 {
             locs[x] = dummy
         } else if is_remade(limits, x) || count == 2 && clash.adjacent[x] {
             // Exactly the adjacent place and access use this scratch address.
-            locs[x] = machine.Reg(machine.R10)
+            locs[x] = HELD | int.widen::[u8, u32](machine.R10)
         } else {
-            list.push(mut order, rank(limits, clash.depth[x], x))
+            list.push(mut order, rank(limits, int.widen(clash.depth[x]), x))
         }
     }
     list.sort_ordered(mut order)

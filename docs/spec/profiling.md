@@ -1754,7 +1754,6 @@ number of instructions in the code, not how often they ran, and `emitted` covers
 |---|---|---|
 | `missed` | `registers_full` | Every register it could have holds another value needed at the same time. |
 | `missed` | `registers_full_across_call` | The same, among the few registers that keep their value across the call at `known_until`. |
-| `missed` | `too_many_values` | The function has more values than the full search looks at. |
 | `required` | `call_takes_register` | It has a register, which the call at `known_until` may change. |
 | `required` | `release_or_handler_takes_registers` | A release, or a call that opens a handler, keeps no register. |
 | `required` | `growth_takes_vector_registers` | A list may grow at `known_until`, which changes the vector registers. |

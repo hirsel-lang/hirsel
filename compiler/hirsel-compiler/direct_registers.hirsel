@@ -151,9 +151,8 @@ fn overwritten(
 ) -> Option[(u64, u64)] {
     if machine.inline_turn(b, k) != None {
         let (x, _, r) = machine.turn_names(b, k)?
-        let after = liveness.row_of(live, k)?
         let (from, to) = (ir.value_name(x), ir.value_name(r))
-        if liveness.has(live.rows, after, from) || remade[from] {
+        if liveness.outlives(live, k, from) || remade[from] {
             return None
         }
         c.heir[to] = true
@@ -176,9 +175,8 @@ fn overwritten(
         ir.Sub | ir.Shl | ir.Shr => false,
         ir.Div | ir.Rem | ir.Min | ir.Max => return None,
     }
-    let after = liveness.row_of(live, k)?
-    let first = !liveness.has(live.rows, after, left) && !remade[left]
-    let second = swaps && !liveness.has(live.rows, after, right) && !remade[right]
+    let first = !liveness.outlives(live, k, left) && !remade[left]
+    let second = swaps && !liveness.outlives(live, k, right) && !remade[right]
     if !first && !second {
         return None
     }
@@ -269,8 +267,7 @@ fn displacing(
         (l, x, r, true)
     }
     let right = ir.value_name(x)
-    let after = liveness.row_of(live, k)?
-    if splits && l != x && !remade[right] && !liveness.has(live.rows, after, right) {
+    if splits && l != x && !remade[right] && !liveness.outlives(live, k, right) {
         Some((right, ir.value_name(r)))
     } else {
         None
@@ -278,13 +275,30 @@ fn displacing(
 }
 
 // Whether more words live after a block's first instruction than native registers hold.
-fn crowded(b: ir.Body, live: liveness.Live, t: u64) -> bool {
-    let Some(row) = liveness.row_of(live, int.widen(b.blocks[t].insts.start)) else {
-        return false
-    }
+fn crowded(b: ir.Body, live: liveness.Live, o: Operands, t: u64) -> bool {
+    let row = t * live.words
     let mut held = 0u64
-    for w in row .. row + live.words {
-        held += int.widen(int.count_ones(live.rows[w]))
+    let mut w = liveness.next_word(live, live.entered, t, 0)
+    while w < live.words {
+        held += int.widen(int.count_ones(live.entry[row + w]))
+        w = liveness.next_word(live, live.entered, t, w + 1)
+    }
+    if b.blocks[t].insts.len != 0 {
+        let k: u64 = int.widen(b.blocks[t].insts.start)
+        let uses = uses_of(o, k)
+        for i in 0u64 .. list.len(uses) {
+            let x = uses[i]
+            if liveness.has(live.entry, row, x)
+                && !liveness.outlives(live, k, x)
+                && !list.contains(list.slice(uses, 0, i), x) {
+                held -= 1
+            }
+        }
+        for x in defs_of(o, k) {
+            if liveness.outlives(live, k, x) {
+                held += 1
+            }
+        }
     }
     held > LOCAL_SPAN / 2
 }
@@ -392,7 +406,7 @@ fn move_preferences(
         for e in edges {
             yielding = yielding || weight[int.widen(b.edges[e].target.id)] > 2 * weight[t]
         }
-        let short = overwrites && crowded(b, live, t)
+        let short = overwrites && crowded(b, live, limits.operands, t)
         if overwrites && weight[t] > 1 && !(yielding && short) {
             let range = b.blocks[t].insts
             for k in int.widen(range.start) .. ir.end(range) {
@@ -776,7 +790,7 @@ fn register_limits(
         }
         return (take m, ir.empty_list())
     }
-    let words = b.task_base == 0 && list.len(f.homes) <= COLOR_LIMIT
+    let words = b.task_base == 0
     m.across = if saves && b.task_base != 0 {
         frame.task_homes(b, mut f)
     } else {
@@ -834,7 +848,6 @@ fn scratch_limits(
 ) {
     let names = live.names
     let native = m.convention == X86Native
-    let dense = names <= COLOR_LIMIT
     ir.fill(mut m.no_r11, names, false)
     if native {
         ir.fill(mut m.no_rdx, names, false)
@@ -851,7 +864,7 @@ fn scratch_limits(
         // Entry parallel moves and entry float-constant setup can use r11.
         m.no_r11[x] = true
     }
-    let mut set: List[u64] = ir.empty_list()
+    let mut set = name_set(0)
     let mut uses: List[u64] = ir.empty_list()
     let mut span: List[u64] = ir.empty_list()
     let mut hot: List[bool] = ir.empty_list()
@@ -965,37 +978,28 @@ fn scratch_limits(
         if !needs_scan {
             continue
         }
-        if list.is_empty(set) {
-            ir.fill(mut set, live.words, 0)
+        if list.is_empty(set.words) {
+            set = name_set(live.words)
         }
-        if !dense {
-            live_out(b, live, t, mut uses, mut set)
-        }
+        live_out(b, live, t, mut uses, mut set)
         let mut k = ir.end(blk.insts)
         while k > int.widen(blk.insts.start) {
             k -= 1
             // The same call decides both fixed-register restrictions and
             // whether its arguments and results need the ABI temporaries.
             let (dx, r11, shift, call) = scratch_uses(b, consts, k, m.convention)
-            if dense {
-                if !dx && !r11 && !shift {
-                    continue
-                }
-                let base = k * live.words
-                list.copy_from_slice(mut set, 0, list.slice(live.rows, base, base + live.words))
-            }
             let (use_start, def_start) = m.operands.start[k]
             let (use_end, def_end) = m.operands.start[k + 1]
             let uses = list.slice(m.operands.uses, use_start, use_end)
             for i in def_start .. def_end {
-                drop_name(mut set, m.operands.defs[i])
+                release(mut set, m.operands.defs[i])
             }
             // The failure path can still need a result's previous value.
             if let Some(fail_blk) = m.operands.failures[k] {
                 add_entry(b, live, int.widen(fail_blk.id), mut set)
             }
             if dx {
-                mark_live_flag(set, names, mut m.no_rdx)
+                mark_names(set, mut m.no_rdx)
                 if let ir.Call(call: c) = b.insts[k] && machine.inline_div_wide(b, k) {
                     // The high word is the first input, already in place if its last use
                     // is here. Loading it must not overwrite the low word or divisor.
@@ -1019,7 +1023,7 @@ fn scratch_limits(
                 }
             }
             if r11 {
-                mark_live_flag(set, names, mut m.no_r11)
+                mark_names(set, mut m.no_r11)
                 if shift {
                     for x in uses {
                         m.no_r11[x] = true
@@ -1038,15 +1042,13 @@ fn scratch_limits(
                 if list.is_empty(m.shift_r11) {
                     ir.fill(mut m.shift_r11, names, false)
                 }
-                mark_live_flag(set, names, mut m.shift_r11)
+                mark_names(set, mut m.shift_r11)
                 for x in uses {
                     m.shift_r11[x] = true
                 }
             }
-            if !dense {
-                for x in uses {
-                    add_name(mut set, x)
-                }
+            for x in uses {
+                hold(mut set, x)
             }
         }
     }
@@ -1093,9 +1095,6 @@ fn owed_across(b: ir.Body, live: liveness.Live, mut across: List[bool]) {
 // A drop is not a place a frame is captured at, so a name that lives across one has no word
 // to wait in and keeps a register only where the call preserves it.
 fn across_drops(b: ir.Body, live: liveness.Live, mut m: Limits) {
-    if live.names > COLOR_LIMIT {
-        return
-    }
     for i in 0u64 .. list.len(live.sites) {
         let ir.Drop(..) = b.insts[live.sites[i]] else {
             continue
@@ -1110,19 +1109,6 @@ fn across_drops(b: ir.Body, live: liveness.Live, mut m: Limits) {
                 }
                 bits = bits & (bits - 1)
             }
-        }
-    }
-}
-
-fn mark_live_flag(set: List[u64], names: u64, mut flag: List[bool]) {
-    for w in 0u64 .. list.len(set) {
-        let mut bits = set[w]
-        while bits != 0 {
-            let x = w * 64 + int.widen(int.trailing_zeros(bits))
-            if x < names {
-                flag[x] = true
-            }
-            bits = bits & (bits - 1)
         }
     }
 }
@@ -1673,6 +1659,12 @@ fn forget_names(mut live: liveness.Live, gone: List[bool]) {
             kept[x / 64] = kept[x / 64] & ~(1u64 << ir.narrow(x % 64))
         }
     }
+    for i in 0u64 .. list.len(live.lasting) {
+        let x = live.lasting[i]
+        if x < live.names && gone[x] {
+            live.lasting[i] = live.names
+        }
+    }
     liveness.keep_only(mut live, kept)
 }
 
@@ -2094,8 +2086,9 @@ fn price_saves(m: Limits, mut h: Homes) {
 }
 
 // Take the frame words no name uses out of the captured part of the frame: a name in a
-// register that calls preserve never needs its word.
-fn drop_homes(m: Limits, mut f: frame.Frame, mut h: Homes) {
+// register that calls preserve never needs its word. Names that never live together share one
+// where they need more than a short offset reaches.
+fn drop_homes(b: ir.Body, live: liveness.Live, m: Limits, mut f: frame.Frame, mut h: Homes) {
     let mut to: List[u64] = ir.empty_list()
     ir.fill(mut to, list.len(f.homes), frame.NO_HOME)
     let mut size = frame.HOMES
@@ -2112,6 +2105,7 @@ fn drop_homes(m: Limits, mut f: frame.Frame, mut h: Homes) {
             size += 8
         }
     }
+    size = share_homes(b, live, mut to, size)
     let less = h.status - size
     for x in 0u64 .. list.len(h.locs) {
         if let machine.Slot(off) = h.locs[x] && off != NO_SPILL {
@@ -2239,7 +2233,7 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
             w = liveness.next_word(live, live.filled, row, w + 1)
         }
     }
-    // A captured name's word is no other captured name's, no spill and not the status word.
+    // A captured name's word is no spill and not the status word.
     if h.status < frame.HOMES || h.status % 8 != 0 || h.status >= h.frame {
         return false
     }
@@ -2258,6 +2252,7 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
             if home < frame.HOMES || home >= h.frame || home % 8 != 0 || home == h.status {
                 return false
             }
+            words[x] = home
             shared = shared || taken[home / 8]
             taken[home / 8] = true
             ir.push(mut captured, x)
@@ -2268,13 +2263,18 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
             continue
         }
         if let machine.Slot(off) = h.locs[x] {
-            if off < frame.HOMES || off >= h.frame || off % 8 != 0 || taken[off / 8] {
+            if off < frame.HOMES || off >= h.frame || off % 8 != 0 || off == h.status {
                 return false
+            }
+            if taken[off / 8] {
+                words[x] = off
+                shared = true
+                ir.push(mut captured, x)
             }
         }
     }
-    // A task body with many captured names lets those never live together share a word.
-    !shared || b.task_base != 0 && separate_captures(b, live, h, take captured)
+    // A body with many captured names lets those never live together share a word.
+    !shared || separate_captures(b, live, h.frame, words, take captured)
 }
 
 fn saved_moves(mut ops: List[machine.Op], saved: List[u8], size: u64, enter: bool) {
@@ -2838,13 +2838,10 @@ fn parallel_transfer(
 
 type Spans {
     lo: List[u64],
-    hi: List[u64],
-    adjacent: List[u64],
-    clobbers: List[u64]
+    hi: List[u64]
 }
 
-// `direct` says whether calls preserve some registers.
-fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
+fn live_spans(b: ir.Body, live: liveness.Live) -> Spans {
     let names = live.names
     let nb = list.len(b.blocks)
     let mut blk_start: List[u64] = ir.empty_list()
@@ -2855,9 +2852,6 @@ fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
     ir.fill(mut term_pos, nb, 0)
     let mut inst_use: List[u64] = ir.empty_list()
     ir.fill(mut inst_use, list.len(b.insts), 0)
-    let mut adjacent: List[u64] = ir.empty_list()
-    ir.fill(mut adjacent, names, NO_SPILL)
-    let mut clobbers: List[u64] = ir.empty_list()
     let mut pos = 1u64
     for t in 0u64 .. nb {
         blk_start[t] = pos
@@ -2865,28 +2859,6 @@ fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
         let range = b.blocks[t].insts
         for k in int.widen(range.start) .. ir.end(range) {
             inst_use[k] = pos
-            match view b.insts[k] {
-                ir.Call(..) if frame.inline_call(b, k) => {}
-                ir.Call(..) => {
-                    if !direct || ir.opens_handler(b, k) {
-                        ir.push(mut clobbers, pos)
-                    }
-                }
-                ir.Drop(..) => ir.push(mut clobbers, pos),
-                ir.Place(address: a, ..) => {
-                    if k + 1 < ir.end(range) && adjacent_access(b.insts[k + 1], a) {
-                        adjacent[ir.address_name(b, a)] = pos + 1
-                    }
-                }
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Binary(..)
-                    | ir.Compare(..)
-                    | ir.Read(..)
-                    | ir.Locate(..)
-                    | ir.Store(..)
-                    | ir.Tick(..) => {}
-            }
             pos += 2
         }
         term_pos[t] = pos
@@ -2981,7 +2953,7 @@ fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
             extend_span(mut lo, mut hi, x, tp)
         }
     }
-    Spans(lo: take lo, hi: take hi, adjacent: take adjacent, clobbers: take clobbers)
+    Spans(lo: take lo, hi: take hi)
 }
 
 // A frame word for every name of a body that keeps all of them in the frame, and how many words
@@ -2989,7 +2961,7 @@ fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
 // operands included, so its code reads every operand before it stores a result.
 pkg fn word_homes(b: ir.Body) -> Result[(List[u64], u64), liveness.LiveError] {
     let live = liveness.live_after(b, [])?
-    let spans = live_spans(b, live, true)
+    let spans = live_spans(b, live)
     let mut items: List[u64] = ir.empty_list()
     for x in 0u64 .. live.names {
         if spans.lo[x] != NO_SPILL {
@@ -3009,54 +2981,51 @@ pkg fn word_homes(b: ir.Body) -> Result[(List[u64], u64), liveness.LiveError] {
 // Keep the logical capture frame intact for inspection. In a closed native
 // task image, a physical word can serve disjoint intervals. Count definitions
 // and edge transfers too: absence from the same suspension alone is insufficient.
-fn allocation_spans(
-    b: ir.Body,
-    live: liveness.Live,
-    limits: Limits,
-    convention: Convention,
-    mut f: frame.Frame,
-) -> Spans {
-    let compact = saves_homes(convention) && b.task_base != 0 && f.size > 120
-    if live.names <= COLOR_LIMIT && !compact {
-        return Spans(
-            lo: ir.empty_list(),
-            hi: ir.empty_list(),
-            adjacent: ir.empty_list(),
-            clobbers: ir.empty_list(),
-        )
+fn compact_captures(b: ir.Body, live: liveness.Live, convention: Convention, mut f: frame.Frame) {
+    if !saves_homes(convention) || b.task_base == 0 {
+        return
     }
-    let spans = live_spans(b, live, !list.is_empty(limits.across))
-    if !compact {
-        return take spans
+    f.size = share_homes(b, live, mut f.homes, f.size)
+}
+
+// Give names that never live together one word of `homes`, which end at `size`, where that takes
+// fewer words, and return where they end then.
+fn share_homes(b: ir.Body, live: liveness.Live, mut homes: List[u64], size: u64) -> u64 {
+    if size <= 120 {
+        return size
     }
+    let spans = live_spans(b, live)
     let mut items: List[u64] = ir.empty_list()
     for x in 0u64 .. live.names {
-        if f.homes[x] != frame.NO_HOME {
+        if homes[x] != frame.NO_HOME {
             ir.push(mut items, x)
         }
     }
     sort_intervals(mut items, spans.lo, spans.hi)
     let (packed, count) = pack_spans(items, spans.lo, spans.hi)
     let next = frame.HOMES + count * 8
-    if next < f.size {
-        for i in 0u64 .. list.len(items) {
-            f.homes[items[i]] = frame.HOMES + packed[i] * 8
-        }
-        f.size = next
+    if next >= size {
+        return size
     }
-    take spans
+    for i in 0u64 .. list.len(items) {
+        homes[items[i]] = frame.HOMES + packed[i] * 8
+    }
+    next
 }
 
-fn separate_captures(b: ir.Body, live: liveness.Live, h: Homes, take items: List[u64]) -> bool {
-    let spans = live_spans(b, live, false)
+fn separate_captures(
+    b: ir.Body,
+    live: liveness.Live,
+    size: u64,
+    words: List[u64],
+    take items: List[u64],
+) -> bool {
+    let spans = live_spans(b, live)
     sort_intervals(mut items, spans.lo, spans.hi)
     let mut until: List[u64] = ir.empty_list()
-    ir.fill(mut until, h.frame / 8, 0)
+    ir.fill(mut until, size / 8, 0)
     for x in items {
-        let machine.Slot(off) = h.locs[x] else {
-            return false
-        }
-        let i = off / 8
+        let i = words[x] / 8
         if until[i] >= spans.lo[x] || spans.lo[x] > spans.hi[x] {
             return false
         }
@@ -3146,12 +3115,7 @@ fn allocate_with_scratch(
     let prepared = prepare_limits(b, convention, mut scratch)
     let Ok(
         (take exact, take captured),
-    ) = frame.select_with_workspace(
-        b,
-        names <= COLOR_LIMIT,
-        prepared.operands,
-        mut scratch.live,
-    ) else {
+    ) = frame.select_with_workspace(b, prepared.operands, mut scratch.live) else {
         return Error(Liveness)
     }
     let mut live = take exact
@@ -3199,43 +3163,21 @@ fn allocate_with_scratch(
     }
     let pool = bank_registers(regs, limits.bank)
     let starts = slot_starts(b)
-    let spans = allocation_spans(b, live, limits, convention, mut f)
+    compact_captures(b, live, convention, mut f)
     let status = f.size
     let hints = move_preferences(b, live, coalesce, limits, consts, take weight)
-    let mut homes = if names > COLOR_LIMIT {
-        if option.is_some(view notes) {
-            lower.note_decision_list(
-                mut notes,
-                0,
-                "direct_spill",
-                "missed",
-                "select",
-                "reg_color_limit_fallback",
-                lower.Profitability,
-                lower.evidence_cap("names", names, COLOR_LIMIT),
-                4,
-                2,
-                0,
-                "split large function or raise COLOR_LIMIT for graph coloring",
-                "reg.color_limit",
-                "register_allocation",
-            )
-        }
-        allocate_sparse(b, take spans, live, f, pool, starts, status, hints, limits)
-    } else {
-        allocate_dense(
-            b,
-            live,
-            f,
-            pool,
-            starts,
-            status,
-            hints,
-            limits,
-            mut notes,
-            mut scratch.clash,
-        )
-    }
+    let mut homes = color_homes(
+        b,
+        live,
+        f,
+        pool,
+        starts,
+        status,
+        hints,
+        limits,
+        mut notes,
+        mut scratch.clash,
+    )
     for x in view branch_conds {
         limits.remade[x] = false
         homes.locs[x] = machine.Reg(machine.RAX)
@@ -3266,7 +3208,7 @@ fn allocate_with_scratch(
         }
     }
     if (saves || convention == ArmNative) && (b.task_base == 0 || arm) {
-        drop_homes(limits, mut f, mut homes)
+        drop_homes(b, live, limits, mut f, mut homes)
     }
     if !arm {
         let end = if list.is_empty(homes.slots) {
@@ -3279,7 +3221,7 @@ fn allocate_with_scratch(
     if !list.is_empty(limits.spills.saves) {
         placed_spills(replace(mut limits.spills, no_spills()), f, convention, mut homes)
     }
-    if convention == X86Native && names <= COLOR_LIMIT && !list.is_empty(regs) {
+    if convention == X86Native && !list.is_empty(regs) {
         split_cold_word(b, live, limits, scratch.clash, regs, mut homes)
     }
     place_wides(b, live, mut homes)
