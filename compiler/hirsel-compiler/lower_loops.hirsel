@@ -4123,6 +4123,98 @@ const SHORT_INSTS: u64 = 96
 
 const SHORT_PACKS: u64 = 32
 
+// The same before any copy knows its count.
+const SHORT_WRITTEN: u64 = 384
+
+// The values each copy of a turn knows once its count does, and addresses in the frame that far.
+// A table that only constants went into, before the loop, gives constants.
+fn unrolled_words(b: ir.Body, q: Turning, count: u64) -> List[bool] {
+    let mut settled: List[bool] = []
+    ir.fill(mut settled, int.widen(b.values), false)
+    let mut slot: List[u64] = []
+    ir.fill(mut slot, int.widen(b.values), PR_NONE)
+    settled[count] = true
+    for inst in b.insts {
+        match inst {
+            ir.Const(result: r, ..) => {
+                settled[ir.value_name(r)] = true
+            }
+            ir.Locate(result: r, address: a) => {
+                let at = address_slot(b, a)
+                if at != PR_NONE {
+                    settled[ir.value_name(r)] = true
+                    slot[ir.value_name(r)] = at
+                }
+            }
+            ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Store(..)
+                | ir.Call(..)
+                | ir.Drop(..)
+                | ir.Tick(..) => {}
+        }
+    }
+    let mut table: List[bool] = []
+    ir.fill(mut table, pr_slots(b), false)
+    for i in 0u64 .. list.len(b.insts) {
+        if let ir.Store(address: a, value: v) = b.insts[i] {
+            let at = settled_slot(b, slot, a)
+            if at != PR_NONE && settled[ir.value_name(v)] && slot[ir.value_name(v)] == PR_NONE {
+                table[at] = true
+            }
+        }
+    }
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Binary(result: r, left: l, right: x, ..) = b.insts[i] {
+                let from = slot[ir.value_name(l)]
+                slot[ir.value_name(r)] = if from == PR_NONE {
+                    slot[ir.value_name(x)]
+                } else {
+                    from
+                }
+            } else if let ir.Store(address: a, ..) = b.insts[i] {
+                let to = settled_slot(b, slot, a)
+                if to != PR_NONE {
+                    table[to] = false
+                }
+            }
+        }
+    }
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Binary(result: r, left: l, right: x, ..)
+                | ir.Compare(result: r, left: l, right: x, ..) = b.insts[i] {
+                settled[ir.value_name(r)] = settled[ir.value_name(l)] && settled[ir.value_name(x)]
+            } else if let ir.Read(result: r, address: a) = b.insts[i] {
+                let v = address_value(b, a)
+                let from = settled_slot(b, slot, a)
+                settled[
+                    ir.value_name(r)
+                ] = from != PR_NONE && table[from] && (v == PR_NONE || settled[v])
+            }
+        }
+    }
+    settled
+}
+
+// The first slot of the frame array an address lies in.
+fn settled_slot(b: ir.Body, slot: List[u64], a: ir.AddressId) -> u64 {
+    let at = address_slot(b, a)
+    if at != PR_NONE {
+        return at
+    }
+    let v = address_value(b, a)
+    if v == PR_NONE {
+        PR_NONE
+    } else {
+        slot[v]
+    }
+}
+
 // The instructions of a turn of a short loop with nothing in it that calls out, and how many of
 // them work on half a vector.
 fn short_turn(b: ir.Body, q: Turning, leaf_exits: List[u64]) -> Option[(u64, u64)] {
@@ -4168,6 +4260,7 @@ fn short_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut s = bare_sums(b)
     follow_sums(b, f, mut s)
     let mut owned: Option[ir.Body] = None
+    let mut rounds = 1u64
     for q in turning_loops(b, f, s, true, false) {
         let u = turned(b, s, q)
         let mut none: Option[Asker] = None
@@ -4181,8 +4274,16 @@ fn short_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let Some((size, packs)) = short_turn(b, q, leaf_exits) else {
             continue
         }
-        if size * plan.trip > SHORT_INSTS || packs * plan.trip > SHORT_PACKS {
+        if packs * plan.trip > SHORT_PACKS || size * plan.trip > SHORT_WRITTEN {
             continue
+        }
+        if size * plan.trip > SHORT_INSTS {
+            let left = size - loop_size(b, q) + turn_size(b, q, unrolled_words(b, q, plan.count))
+            if left * plan.trip > SHORT_INSTS {
+                continue
+            }
+            // What a table holds is only known once the first round read it.
+            rounds = 2
         }
         if option.is_none(view owned) {
             owned = Some(ir.dup(b))
@@ -4195,16 +4296,21 @@ fn short_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if let Some(take kept) = without_unreached(w, mut known) {
         w = take kept
     }
-    let Ok(Simplified(body: take simple, ..)) = rw_simplify(w) else {
-        return Some(take w)
+    for _ in 0u64 .. rounds {
+        let Ok(Simplified(body: take simple, ..)) = rw_simplify(w) else {
+            break
+        }
+        if let Some(take next) = simple {
+            w = take next
+        }
+        if let Some(take kept) = promote(w, mut known) {
+            w = take kept
+        }
+        if let Some(take next) = reuse_led(w, mut known) {
+            w = take next
+        }
     }
-    if let Some(take next) = simple {
-        w = take next
-    }
-    if let Some(take kept) = promote(w, mut known) {
-        w = take kept
-    }
-    Some(option.unwrap_or(reuse_led(w, mut known), w))
+    Some(take w)
 }
 
 const ENTRY_ROUNDS: u64 = 4
@@ -9776,12 +9882,24 @@ fn names_tick(b: ir.Body, i: u64, r: ir.ValueId) -> bool {
 // loop. A vector is up to two halves of two words each until `whole_vectors` joins them, so its
 // words and halves count as parts of one instruction.
 fn loop_size(b: ir.Body, q: Turning) -> u64 {
+    turn_size(b, q, [])
+}
+
+// `loop_size` without what computes a value `settled` marks.
+fn turn_size(b: ir.Body, q: Turning, settled: List[bool]) -> u64 {
     let mut others = 0u64
     let mut words = 0u64
     let mut halves = 0u64
     for t in q.blocks {
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             match b.insts[i] {
+                ir.Binary(result: r, ..)
+                    | ir.Compare(result: r, ..)
+                    | ir.Locate(result: r, ..)
+                    | ir.Read(
+                        result: r,
+                        ..,
+                    ) if !list.is_empty(settled) && settled[ir.value_name(r)] => {}
                 ir.Place(..) => {}
                 ir.Const(result: r, bits: n) => if n >= 4096 && !names_tick(b, i, r) {
                     others += 1
