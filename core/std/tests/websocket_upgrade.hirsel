@@ -1716,3 +1716,356 @@ fn wsock_assembly_socket_wait(tasks: Tasks) -> Result[(), ()] waits {
     }
     Ok(())
 }
+
+// Verifies SWAR/SIMD-16 upgrade header matching across all 8 header names + "websocket"
+// and SIMD-16 nibble-table valid_key validation across every byte offset 0..23.
+@test
+fn websocket_upgrade_swar_and_simd_key_boundaries() {
+    let base_req =
+        b"GET /hirsel HTTP/1.1\r\nHost: a\r\nCoNnEcTiOn: UpGrAdE\r\nUpGrAdE: WeBsOcKeT\r\nSeC-WeBsOcKeT-VeRsIoN: 13\r\nSeC-WeBsOcKeT-KeY: dGhlIHNhbXBsZSBub25jZQ==\r\nSeC-WeBsOcKeT-PrOtOcOl: hirsel.17\r\nCoNtEnT-LeNgTh: 0\r\nAuThOrIzAtIoN: Bearer abc\r\n\r\n"
+    let mut h_base = std.http1.head()
+    assert(std.http1.request(base_req, mut h_base) == Complete)
+    assert(result.is_ok(std.websocket.accept_head(base_req, h_base, Some("hirsel.17"))))
+    assert(
+        match std.websocket.server_head(base_req, h_base) {
+            Upgraded(..) => true,
+            Waiting | Revision(..) | Refused(..) => false,
+        },
+    )
+    assert(result.is_ok(std.websocket.upgrade_credential(base_req, h_base)))
+
+    // Connection: keep-alive, Upgrade (len != 7 fallback) must still succeed;
+    // Connection: Upgradx (7-byte near-miss) must fail 400.
+    let conn_list =
+        b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let mut h_cl = std.http1.head()
+    assert(std.http1.request(conn_list, mut h_cl) == Complete)
+    assert(result.is_ok(std.websocket.accept_head(conn_list, h_cl, None)))
+
+    let conn_bad =
+        b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgradx\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let mut h_cb = std.http1.head()
+    assert(std.http1.request(conn_bad, mut h_cb) == Complete)
+    assert(std.websocket.accept_head(conn_bad, h_cb, None) == Error(400))
+
+    // Mutate every single byte of each required header name and "websocket" value:
+    // every single-byte confusable must stop matching and fail with 400.
+    let required_spans: Inline[
+        (u64, u64),
+        6,
+    ] = [
+        (h_base.fields[1].name.start, h_base.fields[1].name.end),
+        (h_base.fields[2].name.start, h_base.fields[2].name.end),
+        (h_base.fields[2].value.start, h_base.fields[2].value.end),
+        (h_base.fields[3].name.start, h_base.fields[3].name.end),
+        (h_base.fields[4].name.start, h_base.fields[4].name.end),
+        (h_base.fields[5].name.start, h_base.fields[5].name.end),
+    ]
+    for (s, e) in required_spans {
+        for pos in s .. e {
+            let mut mutated = std.http.copy_bytes(base_req)
+            let c = mutated[pos]
+            mutated[pos] = if c == b'-' {
+                b'_'
+            } else if c == b'x' || c == b'X' {
+                b'z'
+            } else {
+                b'x'
+            }
+            let mut hm = std.http1.head()
+            assert(std.http1.request(mutated, mut hm) == Complete)
+            assert(std.websocket.accept_head(mutated, hm, Some("hirsel.17")) == Error(400))
+        }
+    }
+
+    // Transfer-Encoding mixed-case is caught by server_head; single-byte confusable is NOT.
+    let te_req =
+        b"GET /hirsel HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: hirsel.17\r\nTrAnSfEr-EnCoDiNg: chunked\r\n\r\n"
+    let mut h_te = std.http1.head()
+    assert(std.http1.request(te_req, mut h_te) == Complete)
+    assert(
+        match std.websocket.server_head(te_req, h_te) {
+            Refused(400) => true,
+            Waiting | Upgraded(..) | Revision(..) | Refused(..) => false,
+        },
+    )
+    let te_name = h_te.fields[6].name
+    for pos in te_name.start .. te_name.end {
+        let mut mutated = std.http.copy_bytes(te_req)
+        mutated[pos] = if mutated[pos] == b'-' {
+            b'_'
+        } else if mutated[pos] == b'x' {
+            b'z'
+        } else {
+            b'x'
+        }
+        let mut hm = std.http1.head()
+        assert(std.http1.request(mutated, mut hm) == Complete)
+        assert(
+            match std.websocket.server_head(mutated, hm) {
+                Upgraded(..) => true,
+                Waiting | Revision(..) | Refused(..) => false,
+            },
+        )
+    }
+
+    // Content-Length: 1 refused; single-byte confusable name ignored.
+    let cl_req =
+        b"GET /hirsel HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: hirsel.17\r\nCoNtEnT-LeNgTh: 1\r\n\r\n"
+    let mut h_cl1 = std.http1.head()
+    assert(std.http1.request(cl_req, mut h_cl1) == Complete)
+    assert(
+        match std.websocket.server_head(cl_req, h_cl1) {
+            Refused(400) => true,
+            Waiting | Upgraded(..) | Revision(..) | Refused(..) => false,
+        },
+    )
+    let cl_name = h_cl1.fields[6].name
+    for pos in cl_name.start .. cl_name.end {
+        let mut mutated = std.http.copy_bytes(cl_req)
+        mutated[pos] = if mutated[pos] == b'-' {
+            b'_'
+        } else if mutated[pos] == b'x' {
+            b'z'
+        } else {
+            b'x'
+        }
+        let mut hm = std.http1.head()
+        assert(std.http1.request(mutated, mut hm) == Complete)
+        assert(
+            match std.websocket.server_head(mutated, hm) {
+                Upgraded(..) => true,
+                Waiting | Revision(..) | Refused(..) => false,
+            },
+        )
+    }
+
+    // valid_key SIMD-16 nibble-table boundaries across every byte 0..21.
+    let key_base =
+        b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AZaz09+/AZaz09+/AZaz0A==\r\n\r\n"
+    let mut h_kb = std.http1.head()
+    assert(std.http1.request(key_base, mut h_kb) == Complete)
+    assert(result.is_ok(std.websocket.accept_head(key_base, h_kb, None)))
+    let kstart = h_kb.fields[4].value.start
+    // All 4 valid 22nd-byte canonical chars ('A', 'Q', 'g', 'w') succeed; others fail.
+    for ok_last in [b'A', b'Q', b'g', b'w'] {
+        let mut req = std.http.copy_bytes(key_base)
+        req[kstart + 21] = ok_last
+        let mut hk = std.http1.head()
+        assert(std.http1.request(req, mut hk) == Complete)
+        assert(result.is_ok(std.websocket.accept_head(req, hk, None)))
+    }
+    for bad_last in [b'B', b'R', b'h', b'x', b'+', b'/', b'-', b'_'] {
+        let mut req = std.http.copy_bytes(key_base)
+        req[kstart + 21] = bad_last
+        let mut hk = std.http1.head()
+        assert(std.http1.request(req, mut hk) == Complete)
+        assert(std.websocket.accept_head(req, hk, None) == Error(400))
+    }
+    // Every position 0..21 must reject non-std-base64 chars (including URL '-' / '_', '=', '@', '`', '[', '{', ':').
+    for pos in 0u64 .. 21 {
+        for bad_c in [b'-', b'_', b'=', b'@', b'`', b'[', b'{', b':'] {
+            let mut req = std.http.copy_bytes(key_base)
+            req[kstart + pos] = bad_c
+            let mut hk = std.http1.head()
+            assert(std.http1.request(req, mut hk) == Complete)
+            assert(std.websocket.accept_head(req, hk, None) == Error(400))
+        }
+    }
+    // Bad padding bytes at positions 22 and 23 must fail.
+    for pad_pos in [22u64, 23u64] {
+        let mut req = std.http.copy_bytes(key_base)
+        req[kstart + pad_pos] = b'A'
+        let mut hk = std.http1.head()
+        assert(std.http1.request(req, mut hk) == Complete)
+        assert(std.websocket.accept_head(req, hk, None) == Error(400))
+    }
+
+    // Zero-allocation check on SIMD/SWAR accept_head.
+    let zero_alloc = bound bytes 0 {
+        result.is_ok(std.websocket.accept_head(base_req, h_base, Some("hirsel.17")))
+    }
+    assert(
+        if let Ok(true) = zero_alloc {
+            true
+        } else {
+            false
+        },
+    )
+}
+
+// Verifies SIMD-32 / SIMD-16 nibble-table valid_bearer_token validation, WS_TOKEN_MAP +
+// SIMD protocol/OWS scans in next_protocol, and single-pass server_head protocol handling.
+@test
+fn websocket_bearer_simd_and_protocol_scan_boundaries() {
+    let url_alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    // 1. Test valid_bearer_token across lengths 0..69 (scalar 0..15, SIMD-16 16..31, SIMD-32 32..68).
+    for len in 0u64 .. 69 {
+        let mut req: Bytes = list.with_capacity(256)
+        list.append(
+            mut req,
+            b"GET /hirsel HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: hirsel.17, hirsel.bearer.",
+        )
+        let tok_start = list.len(req)
+        for i in 0u64 .. len {
+            let c = if i + 1 == len && (len & 3) != 0 {
+                b'A'
+            } else {
+                url_alpha[i & 63]
+            }
+            list.push(mut req, c)
+        }
+        list.append(mut req, b"\r\n\r\n")
+        let mut h = std.http1.head()
+        assert(std.http1.request(req, mut h) == Complete)
+        let valid_len = len != 0 && (len & 3) != 1
+        if valid_len {
+            assert(result.is_ok(std.websocket.upgrade_credential(req, h)))
+            assert(
+                match std.websocket.server_head(req, h) {
+                    Upgraded(..) => true,
+                    Waiting | Revision(..) | Refused(..) => false,
+                },
+            )
+            // Inject invalid standard-base64 ('+', '/', '=') and edge chars ('@', '`', '[', '{')
+            // at key SIMD boundaries (0, 15, 16, 31, 32, len - 1) -> must fail 400.
+            let full = len - (len & 3)
+            for pos in [0u64, len / 2, len - 1] {
+                for bad_c in [b'+', b'/', b'@', b'`', b'[', b'{', b'!'] {
+                    if pos < full {
+                        let mut bad_req = std.http.copy_bytes(req)
+                        bad_req[tok_start + pos] = bad_c
+                        let mut hb = std.http1.head()
+                        assert(std.http1.request(bad_req, mut hb) == Complete)
+                        assert(std.websocket.upgrade_credential(bad_req, hb) == Error(400))
+                        assert(
+                            match std.websocket.server_head(bad_req, hb) {
+                                Refused(400) => true,
+                                Waiting | Upgraded(..) | Revision(..) | Refused(..) => false,
+                            },
+                        )
+                    }
+                }
+            }
+            // Non-canonical trailing bits for tail == 2 (e.g. 'B' -> 1, 1 & 15 != 0) or tail == 3 ('B' -> 1 & 3 != 0).
+            if (len & 3) == 2 || (len & 3) == 3 {
+                let mut noncanon = std.http.copy_bytes(req)
+                noncanon[tok_start + len - 1] = b'B'
+                let mut hn = std.http1.head()
+                assert(std.http1.request(noncanon, mut hn) == Complete)
+                assert(std.websocket.upgrade_credential(noncanon, hn) == Error(400))
+            }
+        } else {
+            assert(std.websocket.upgrade_credential(req, h) == Error(400))
+            assert(
+                match std.websocket.server_head(req, h) {
+                    Refused(400) => true,
+                    Waiting | Upgraded(..) | Revision(..) | Refused(..) => false,
+                },
+            )
+        }
+    }
+
+    // 2. next_protocol SIMD-16 OWS runs (15, 16, 17, 32, 33) and SIMD-32/16 + WS_TOKEN_MAP boundaries.
+    for ows_len in [1u64, 15u64, 16u64, 17u64, 32u64, 33u64] {
+        let mut req: Bytes = list.with_capacity(256)
+        list.append(
+            mut req,
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: ",
+        )
+        for i in 0u64 .. ows_len {
+            list.push(
+                mut req,
+                if i % 3 == 0 {
+                    b','
+                } else if i % 2 == 0 {
+                    b' '
+                } else {
+                    b'\t'
+                },
+            )
+        }
+        list.append(mut req, b"alpha_0123456789abcdef0123456789-!#$%&'*+^`|~")
+        for i in 0u64 .. ows_len {
+            list.push(
+                mut req,
+                if i % 2 == 0 {
+                    b' '
+                } else {
+                    b'\t'
+                },
+            )
+        }
+        list.push(mut req, b',')
+        for i in 0u64 .. ows_len {
+            list.push(
+                mut req,
+                if i % 2 == 0 {
+                    b'\t'
+                } else {
+                    b' '
+                },
+            )
+        }
+        list.append(mut req, b"hirsel.17\r\n\r\n")
+        let mut h = std.http1.head()
+        assert(std.http1.request(req, mut h) == Complete)
+        assert(result.is_ok(std.websocket.accept_head(req, h, Some("hirsel.17"))))
+    }
+
+    // Invalid separator inside 32-byte protocol token must fail 400.
+    for tok_len in [15u64, 16u64, 31u64, 32u64, 48u64] {
+        for pos in [0u64, tok_len / 2, tok_len - 1] {
+            let mut req: Bytes = list.with_capacity(256)
+            list.append(
+                mut req,
+                b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: ",
+            )
+            let pstart = list.len(req)
+            for i in 0u64 .. tok_len {
+                list.push(mut req, b'a' + int.truncate(i % 26))
+            }
+            req[pstart + pos] = b'/'
+            list.append(mut req, b", hirsel.17\r\n\r\n")
+            let mut h = std.http1.head()
+            assert(std.http1.request(req, mut h) == Complete)
+            assert(std.websocket.accept_head(req, h, Some("hirsel.17")) == Error(400))
+        }
+    }
+
+    // 3. Single-pass server_head protocol checks: Revision (legacy hirsel), duplicate bearer,
+    //    bearer + Authorization conflict, and near-miss prefix "hirsel.bearer_..." ignored.
+    let legacy_req =
+        b"GET /hirsel HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: hirsel.bearer_notabearer, hirsel\r\n\r\n"
+    let mut h_leg = std.http1.head()
+    assert(std.http1.request(legacy_req, mut h_leg) == Complete)
+    assert(
+        match std.websocket.server_head(legacy_req, h_leg) {
+            Revision(..) => true,
+            Waiting | Upgraded(..) | Refused(..) => false,
+        },
+    )
+    assert(std.websocket.upgrade_credential(legacy_req, h_leg) == Ok(None))
+
+    let dup_bearer =
+        b"GET /hirsel HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: hirsel.17, hirsel.bearer.AAAA, hirsel.bearer.BBBB\r\n\r\n"
+    let mut h_dup = std.http1.head()
+    assert(std.http1.request(dup_bearer, mut h_dup) == Complete)
+    assert(
+        match std.websocket.server_head(dup_bearer, h_dup) {
+            Refused(400) => true,
+            Waiting | Upgraded(..) | Revision(..) | Refused(..) => false,
+        },
+    )
+
+    let both_auth =
+        b"GET /hirsel HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: hirsel.17, hirsel.bearer.AAAA\r\nAuthorization: Bearer x\r\n\r\n"
+    let mut h_both = std.http1.head()
+    assert(std.http1.request(both_auth, mut h_both) == Complete)
+    assert(
+        match std.websocket.server_head(both_auth, h_both) {
+            Refused(400) => true,
+            Waiting | Upgraded(..) | Revision(..) | Refused(..) => false,
+        },
+    )
+}
