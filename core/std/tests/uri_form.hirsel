@@ -346,3 +346,221 @@ fn uri_builder_and_form_fuzz_law() {
         assert(result.unwrap(std.uri.read_form_pair(wire, at, mut kbuf, mut vbuf)) == None)
     }
 }
+
+// One byte of the span at `at`: the byte and the offset after it, or None at a malformed escape.
+fn naive_unit(wire: Bytes, at: u64, end: u64, plus: bool) -> Option[(u8, u64)] {
+    if wire[at] == b'+' && plus {
+        return Some((b' ', at + 1))
+    }
+    if wire[at] != b'%' {
+        return Some((wire[at], at + 1))
+    }
+    if end - at < 3 {
+        return None
+    }
+    let mut byte = 0u8
+    for digit in [wire[at + 1], wire[at + 2]] {
+        let value = if digit >= b'0' && digit <= b'9' {
+            digit - b'0'
+        } else if digit >= b'A' && digit <= b'F' {
+            digit - b'A' + 10
+        } else if digit >= b'a' && digit <= b'f' {
+            digit - b'a' + 10
+        } else {
+            return None
+        }
+        byte = byte * 16 + value
+    }
+    Some((byte, at + 3))
+}
+
+fn naive_bytes(wire: Bytes, s: std.http1.Span, plus: bool) -> Result[Bytes, std.uri.Error] {
+    let mut out: Bytes = list.new()
+    let mut at = s.start
+    while at < s.end {
+        let Some((byte, next)) = naive_unit(wire, at, s.end, plus) else {
+            return Error(Invalid(at))
+        }
+        list.push(mut out, byte)
+        at = next
+    }
+    Ok(out)
+}
+
+// RFC 3629 section 4: the length a first byte announces and the range of the second byte.
+fn naive_text(wire: Bytes, s: std.http1.Span, plus: bool) -> Result[Bytes, std.uri.Error] {
+    let mut out: Bytes = list.new()
+    let mut at = s.start
+    while at < s.end {
+        let start = at
+        let Some((first, after)) = naive_unit(wire, at, s.end, plus) else {
+            return Error(Invalid(at))
+        }
+        at = after
+        let (more, low, high): (u64, u8, u8) = if first < 0x80 {
+            (0, 0, 0)
+        } else if first >= 0xc2 && first <= 0xdf {
+            (1, 0x80, 0xbf)
+        } else if first == 0xe0 {
+            (2, 0xa0, 0xbf)
+        } else if first == 0xed {
+            (2, 0x80, 0x9f)
+        } else if first >= 0xe1 && first <= 0xef {
+            (2, 0x80, 0xbf)
+        } else if first == 0xf0 {
+            (3, 0x90, 0xbf)
+        } else if first >= 0xf1 && first <= 0xf3 {
+            (3, 0x80, 0xbf)
+        } else if first == 0xf4 {
+            (3, 0x80, 0x8f)
+        } else {
+            return Error(NotUtf8(start))
+        }
+        list.push(mut out, first)
+        let mut second_fits = true
+        for k in 0 .. more {
+            if at == s.end {
+                return Error(NotUtf8(start))
+            }
+            let Some((byte, next)) = naive_unit(wire, at, s.end, plus) else {
+                return Error(Invalid(at))
+            }
+            if byte < 0x80 || byte > 0xbf {
+                return Error(NotUtf8(start))
+            }
+            if k == 0 {
+                second_fits = byte >= low && byte <= high
+            }
+            list.push(mut out, byte)
+            at = next
+        }
+        if !second_fits {
+            return Error(NotUtf8(start))
+        }
+    }
+    Ok(out)
+}
+
+// Mostly well-formed text, so that a span often decodes past the decoder's 256-byte buffer.
+fn wire_of(pieces: List[(u64, u64)]) -> Bytes {
+    let digits = b"0123456789ABCDEFabcdef"
+    let scalars: List[String] = ["é", "€", "🚀", "\u{800}", "\u{d7ff}", "\u{10ffff}"]
+    let mut wire: Bytes = list.new()
+    for (kind, value) in pieces {
+        if kind < 30 {
+            for k in 0 .. value % 40 {
+                list.push(mut wire, b'a' + int.narrow(k % 26))
+            }
+        } else if kind < 45 {
+            list.push(mut wire, b'+')
+        } else if kind < 90 {
+            // One scalar, each of its bytes raw or escaped.
+            let scalar = string.as_bytes(scalars[value % 6])
+            for k in 0 .. list.len(scalar) {
+                if (value >> (8 + k)) & 1 == 0 {
+                    list.push(mut wire, scalar[k])
+                } else {
+                    let low: u64 = int.widen(scalar[k] & 15)
+                    let lower = value >> 16 & 1 == 1 && low > 9
+                    list.push(mut wire, b'%')
+                    list.push(mut wire, digits[scalar[k] >> 4])
+                    list.push(
+                        mut wire,
+                        digits[
+                            if lower {
+                                low + 6
+                            } else {
+                                low
+                            }
+                        ],
+                    )
+                }
+            }
+        } else if kind < 98 {
+            list.push(mut wire, b'%')
+            list.push(mut wire, digits[value % 8])
+            list.push(mut wire, digits[(value >> 8) % 22])
+        } else if kind == 98 {
+            list.push(mut wire, b'%')
+            list.push(mut wire, int.truncate(value))
+            list.push(mut wire, int.truncate(value >> 8))
+        } else {
+            list.push(mut wire, int.truncate(value))
+        }
+    }
+    wire
+}
+
+fn same_bytes(
+    what: String,
+    got: Result[(), std.uri.Error],
+    out: Bytes,
+    want: Result[Bytes, std.uri.Error],
+) -> Result[(), String] {
+    let mut expected: Bytes = clone(b"old")
+    let same = match (got, want) {
+        (Ok(_), Ok(plain)) => {
+            list.append(mut expected, plain)
+            true
+        },
+        (Error(Invalid(a)), Error(Invalid(b))) => a == b,
+        (Error(NotUtf8(a)), Error(NotUtf8(b))) => a == b,
+        (
+            Ok(_) | Error(Invalid(_) | NotUtf8(_) | Relative),
+            Ok(_) | Error(Invalid(_) | NotUtf8(_) | Relative)
+        ) => false,
+    }
+    if same && out == expected {
+        Ok(())
+    } else {
+        Error("\(what) differs from the byte walk")
+    }
+}
+
+fn decodes_as_the_walk(sample: (List[(u64, u64)], (u64, u64))) -> Result[(), String] {
+    let (pieces, (lead, cut)) = sample
+    let wire = wire_of(pieces)
+    let n = list.len(wire)
+    let start = if lead < 8 {
+        order.min(lead, n)
+    } else {
+        0
+    }
+    let end = if cut < 24 {
+        order.max(start, n - order.min(cut, n))
+    } else {
+        n
+    }
+    let s = std.http1.Span(start, end)
+    for plus in [false, true] {
+        let mut text = string.from("old")
+        let got = if plus {
+            std.uri.form_decode_text(wire, s, mut text)
+        } else {
+            std.uri.decode_text(wire, s, mut text)
+        }
+        same_bytes("text", got, string.as_bytes(text), naive_text(wire, s, plus))?
+    }
+    let mut form: Bytes = clone(b"old")
+    let form_got = std.uri.form_decode(wire, s, mut form)
+    same_bytes("form_decode", form_got, form, naive_bytes(wire, s, true))?
+    if let Some(text) = string.view_utf8(wire) {
+        let mut raw: Bytes = clone(b"old")
+        let raw_got = std.uri.decode(text, s, mut raw)
+        same_bytes("decode", raw_got, raw, naive_bytes(wire, s, false))?
+    }
+    Ok(())
+}
+
+// Spans up to several decode buffers long, starting and ending anywhere in the data.
+// Mutant: a scalar split between two buffers is dropped or refused, a block reads escapes past
+// the span, or an error leaves decoded text behind.
+@test
+fn decoders_match_a_byte_walk() {
+    let mut cfg = std.prop.config()
+    cfg.cases = 600
+    let piece = std.prop.pair(std.prop.u64_in(0, 99), std.prop.u64_in(0, 0x1ffff))
+    let cuts = std.prop.pair(std.prop.u64_in(0, 31), std.prop.u64_in(0, 47))
+    let samples = std.prop.pair(std.prop.list_of(take piece, 0, 90), take cuts)
+    result.unwrap(std.prop.check(cfg, samples, decodes_as_the_walk))
+}
