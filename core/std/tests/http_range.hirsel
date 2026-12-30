@@ -1570,3 +1570,143 @@ fn if_range_validators(n: Net, c: Clock, tasks: Tasks) waits {
     result.unwrap(task.join(take server))
     assert(result.unwrap(channel.receive(metrics)).octets == 5 * SIZE + 12)
 }
+
+fn ref_attachment(filename: Option[Bytes]) -> Bytes {
+    let Some(name) = view filename else {
+        return b"attachment"
+    }
+    let mut first = 0u64
+    let end = list.len(name)
+    while first < end && (name[first] == b'.' || name[first] == b' ') {
+        first += 1
+    }
+    if first == end {
+        return b"attachment"
+    }
+    let mut out = std.http.copy_bytes(b"attachment; filename=\"")
+    for i in first .. first + order.min(128u64, end - first) {
+        let b = name[i]
+        let safe = b >= b'a' && b <= b'z'
+            || b >= b'A' && b <= b'Z'
+            || int.is_ascii_digit(b)
+            || b == b'.'
+            || b == b'-'
+            || b == b'_'
+            || b == b' '
+        list.push(
+            mut out,
+            if safe {
+                b
+            } else {
+                b'_'
+            },
+        )
+    }
+    list.push(mut out, b'"')
+    take out
+}
+
+@test
+fn http_range_fast_path_boundaries() {
+    let max_u64 = 18446744073709551615u64
+
+    // Exact 8-digit SWAR, 16-digit, 19-digit, 20-digit, >20-digit, and leading-zero boundaries.
+    assert(std.http_range.parse_range(b"bytes=12345678-87654321") == Some(Span(12345678, 87654321)))
+    assert(
+        std.http_range.parse_range(b"bytes=1234567890123456-9876543210987654")
+            == Some(Span(1234567890123456, 9876543210987654)),
+    )
+    assert(
+        std.http_range.parse_range(b"bytes=9999999999999999999-18446744073709551615")
+            == Some(Span(9999999999999999999, max_u64)),
+    )
+    assert(std.http_range.parse_range(b"bytes=18446744073709551616-") == Some(From(max_u64)))
+    assert(std.http_range.parse_range(b"bytes=-18446744073709551616") == Some(Last(max_u64)))
+    assert(
+        std.http_range.parse_range(b"bytes=000000000000000000000000-0000000000000000000012345678")
+            == Some(Span(0, 12345678)),
+    )
+    assert(std.http_range.parse_range(b"bytes=00000000000000000000000000000-") == Some(From(0)))
+    assert(
+        std.http_range.parse_range(b"bytes=100000000000000000000000000000-") == Some(From(max_u64)),
+    )
+    // Non-digit past 20 digits must still be rejected (not saturated).
+    assert(std.http_range.parse_range(b"bytes=10000000000000000000000000000x-") == None)
+    assert(std.http_range.parse_range(b"bytes=1844674407370955161x-") == None)
+    assert(std.http_range.parse_range(b"bytes=18446744073709551615-1844674407370955161:") == None)
+
+    // Non-digit bytes (including SWAR tricky bytes 0x2f, 0x3a, 0x3f, 0x70, 0x7a, 0xba, 0xfa, 0xff)
+    // at every offset inside an 8-digit chunk.
+    for bad in [0x00u8, 0x2fu8, 0x3au8, 0x3fu8, 0x70u8, 0x7au8, 0xbau8, 0xfau8, 0xffu8] {
+        for pos in 0u64 .. 8 {
+            let mut r = std.http.copy_bytes(b"bytes=12345678-")
+            r[6 + pos] = bad
+            assert(std.http_range.parse_range(r) == None)
+
+            let mut cr = std.http.copy_bytes(b"bytes */12345678")
+            cr[8 + pos] = bad
+            assert(std.http_range.parse_content_range(cr) == None)
+        }
+    }
+
+    // Content-Range exact_decimal boundaries around MAX_U64 and leading zeros.
+    assert(
+        std.http_range.parse_content_range(b"bytes */18446744073709551615")
+            == Some(Unsatisfied(max_u64)),
+    )
+    assert(std.http_range.parse_content_range(b"bytes */18446744073709551616") == None)
+    assert(std.http_range.parse_content_range(b"bytes */18446744073709551620") == None)
+    assert(std.http_range.parse_content_range(b"bytes */100000000000000000000") == None)
+    assert(
+        std.http_range.parse_content_range(
+            b"bytes 0000000000000000000000-0000000000000000000012345678/0000000000000000000018446744073709551615",
+        )
+            == Some(BytesRange(0, 12345679, Some(max_u64))),
+    )
+    assert(
+        std.http_range.parse_content_range(b"bytes */00000000000000000000000")
+            == Some(Unsatisfied(0)),
+    )
+    assert(std.http_range.parse_content_range(b"ByTeS 0-9/10") == Some(BytesRange(0, 10, Some(10))))
+    assert(std.http_range.parse_content_range(b"bytes\x000-9/10") == None)
+    assert(std.http_range.parse_range(b"ByTeS=0-9") == Some(Span(0, 9)))
+    assert(std.http_range.parse_range(b"bytes\x1d0-9") == None)
+    assert(std.http_range.parse_range(b"bytes\x5d0-9") == None)
+
+    // Attachment SIMD & tail sanitization exactness across all 256 byte values and length boundaries.
+    let mut all_bytes: Bytes = list.with_capacity(256)
+    for b in 0u64 .. 256 {
+        list.push(mut all_bytes, int.truncate(b))
+    }
+    assert(
+        std.http_range.attachment(Some(clone(list.slice(all_bytes, 0, 128))))
+            == ref_attachment(Some(clone(list.slice(all_bytes, 0, 128)))),
+    )
+    assert(
+        std.http_range.attachment(Some(clone(list.slice(all_bytes, 128, 256))))
+            == ref_attachment(Some(clone(list.slice(all_bytes, 128, 256)))),
+    )
+    for len in [
+        1u64,
+        15u64,
+        16u64,
+        17u64,
+        31u64,
+        32u64,
+        33u64,
+        64u64,
+        127u64,
+        128u64,
+        129u64,
+        140u64,
+    ] {
+        let mut fname: Bytes = list.with_capacity(len + 4)
+        list.append(mut fname, b" . .")
+        for i in 0u64 .. len {
+            list.push(mut fname, int.truncate((i * 37 + 13) % 256))
+        }
+        assert(std.http_range.attachment(Some(clone(fname))) == ref_attachment(Some(take fname)))
+    }
+    assert(std.http_range.attachment(None) == b"attachment")
+    assert(std.http_range.attachment(Some(b"...   ...")) == b"attachment")
+}

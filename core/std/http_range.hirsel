@@ -27,20 +27,126 @@ fn blank(b: u8) -> bool noalloc {
     b == b' ' || b == b'\t'
 }
 
+const HIGH_NIBBLES: Inline[u8, 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+const ATTACHMENT_MAP: Inline[u8, 256] = attachment_map_table()
+
+const ATTACHMENT_SAFE_NIBBLES: Inline[u8, 16] = attachment_safe_nibbles()
+
+fn attachment_safe_byte(b: u8) -> bool noalloc {
+    (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'.'
+        || b == b'-'
+        || b == b'_'
+        || b == b' '
+}
+
+fn attachment_map_table() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [b'_'; 256]
+    for i in 0u64 .. 128 {
+        let b: u8 = int.truncate(i)
+        if attachment_safe_byte(b) {
+            map[i] = b
+        }
+    }
+    map
+}
+
+fn attachment_safe_nibbles() -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    for b in 0u8 .. 128 {
+        if attachment_safe_byte(b) {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn has_bytes_prefix(value: Bytes, sep: u8) -> bool noalloc {
+    let w: u32 = list.word_le(value, 0)
+    (w | 0x20202020u32) == 0x65747962u32 && (value[4] | 0x20) == b's' && value[5] == sep
+}
+
+fn parse_8_digits(w: u64) -> Option[u64] noalloc {
+    let hi_err = (w & 0xf0f0f0f0f0f0f0f0u64) ^ 0x3030303030303030u64
+    let lo_err = (int.wrapping_add(w, 0x0606060606060606u64) & 0xf0f0f0f0f0f0f0f0u64)
+        ^ 0x3030303030303030u64
+    if (hi_err | lo_err) != 0 {
+        return None
+    }
+    let mut x = w & 0x0f0f0f0f0f0f0f0fu64
+    x = ((x & 0x00ff00ff00ff00ffu64) * 10) + ((x >> 8) & 0x00ff00ff00ff00ffu64)
+    x = ((x & 0x0000ffff0000ffffu64) * 100) + ((x >> 16) & 0x0000ffff0000ffffu64)
+    Some(((x & 0x00000000ffffffffu64) * 10000) + (x >> 32))
+}
+
+fn parse_decimal_short(b: Bytes, start: u64, end: u64) -> Option[u64] noalloc {
+    let mut i = start
+    let mut v = 0u64
+    while end - i >= 8 {
+        let chunk = parse_8_digits(list.word_le(b, i))?
+        v = v * 100000000 + chunk
+        i += 8
+    }
+    while i < end {
+        let d = int.wrapping_sub(b[i], b'0')
+        if d > 9 {
+            return None
+        }
+        v = v * 10 + int.widen(d)
+        i += 1
+    }
+    Some(v)
+}
+
 // Decimal digits in b[start .. end], at least one, saturating at MAX_U64: a
 // position past any object is still a position (RFC 9110 §14.1.1).
 fn position(b: Bytes, start: u64, end: u64) -> Option[u64] noalloc {
-    if start == end {
+    if start >= end {
         return None
     }
-    let mut v = 0u64
-    for i in start .. end {
-        let Some(d) = int.ascii_digit(b[i], 10) else {
+    if end - start <= 19 {
+        return parse_decimal_short(b, start, end)
+    }
+    let mut p = start
+    while p < end && b[p] == b'0' {
+        p += 1
+    }
+    if p == end {
+        return Some(0)
+    }
+    let sig = end - p
+    if sig <= 19 {
+        return parse_decimal_short(b, p, end)
+    }
+    if sig == 20 {
+        let head = parse_decimal_short(b, p, end - 1)?
+        let last_d = int.wrapping_sub(b[end - 1], b'0')
+        if last_d > 9 {
             return None
         }
-        v = int.saturating_add(int.saturating_mul(v, 10), int.widen(d))
+        return Some(int.saturating_add(int.saturating_mul(head, 10), int.widen(last_d)))
     }
-    Some(v)
+    let mut i = p
+    while end - i >= 8 {
+        let w: u64 = list.word_le(b, i)
+        let hi_err = (w & 0xf0f0f0f0f0f0f0f0u64) ^ 0x3030303030303030u64
+        let lo_err = (int.wrapping_add(w, 0x0606060606060606u64) & 0xf0f0f0f0f0f0f0f0u64)
+            ^ 0x3030303030303030u64
+        if (hi_err | lo_err) != 0 {
+            return None
+        }
+        i += 8
+    }
+    while i < end {
+        if int.wrapping_sub(b[i], b'0') > 9 {
+            return None
+        }
+        i += 1
+    }
+    Some(0xffffffffffffffffu64)
 }
 
 /// Reads a Range field value holding one byte range (RFC 9110 §14.1.2):
@@ -50,7 +156,7 @@ fn position(b: Bytes, start: u64, end: u64) -> Option[u64] noalloc {
 /// malformed spec.
 pub fn parse_range(value: Bytes) -> Option[Want] noalloc {
     let n = list.len(value)
-    if n < 6 || !http1.equal_ascii(list.slice(value, 0, 6), string.as_bytes("bytes=")) {
+    if n < 6 || !has_bytes_prefix(value, b'=') {
         return None
     }
     range_member(value, 6, n)
@@ -65,22 +171,14 @@ fn range_member(value: Bytes, begin: u64, limit: u64) -> Option[Want] noalloc {
     while end > start && blank(value[end - 1]) {
         end -= 1
     }
-    let mut dash = start
-    while dash < end && value[dash] != b'-' {
-        dash += 1
-    }
-    if dash == end {
-        return None
-    }
+    let dash = list.find_byte(value, start, end, b'-')?
     if dash == start {
         return match position(value, dash + 1, end) {
             Some(suffix) => Some(Last(suffix)),
             None => None,
         }
     }
-    let Some(first) = position(value, start, dash) else {
-        return None
-    }
+    let first = position(value, start, dash)?
     if dash + 1 == end {
         return Some(From(first))
     }
@@ -139,26 +237,32 @@ pub fn attachment(filename: Option[Bytes]) -> Bytes {
     if first == end {
         return b"attachment"
     }
-    let mut value = http.copy_bytes(b"attachment; filename=\"")
-    for i in first .. first + order.min(128u64, end - first) {
-        let b = name[i]
-        let safe = b >= b'a' && b <= b'z'
-            || b >= b'A' && b <= b'Z'
-            || int.is_ascii_digit(b)
-            || b == b'.'
-            || b == b'-'
-            || b == b'_'
-            || b == b' '
-        list.push(
-            mut value,
-            if safe {
-                b
-            } else {
-                b'_'
-            },
-        )
+    let take_len = order.min(128u64, end - first)
+    let stop = first + take_len
+    let mut value: Bytes = list.with_capacity(23 + take_len)
+    let _ = list.append_within(mut value, b"attachment; filename=\"")
+    let mut i = first
+    if take_len >= 16 {
+        let low: Simd[u8, 16] = simd.from(ATTACHMENT_SAFE_NIBBLES)
+        let high: Simd[u8, 16] = simd.from(HIGH_NIBBLES)
+        let mask15: Simd[u8, 16] = simd.splat(15)
+        let zero: Simd[u8, 16] = simd.splat(0)
+        let underscore: Simd[u8, 16] = simd.splat(b'_')
+        while stop - i >= 16 {
+            let v: Simd[u8, 16] = list.lanes(name, i)
+            let held = simd.swizzle(low, v & mask15) & simd.swizzle(high, v >> 4)
+            let bad = simd.eq(held, zero)
+            let cleaned = (v & ~bad) | (underscore & bad)
+            list.put_lanes(mut value, cleaned, 16)
+            i += 16
+        }
     }
-    list.push(mut value, b'"')
+    let map = view ATTACHMENT_MAP
+    while i < stop {
+        let _ = list.push_within(mut value, map[name[i]])
+        i += 1
+    }
+    let _ = list.push_within(mut value, b'"')
     take value
 }
 
@@ -345,7 +449,7 @@ fn source_ranges(
     }
     let value = http.field(req, b"range")?
     let n = list.len(value)
-    if n <= 6 || !http1.equal_ascii(list.slice(value, 0, 6), string.as_bytes("bytes=")) {
+    if n <= 6 || !has_bytes_prefix(value, b'=') {
         return None
     }
     let mut spans: List[(u64, u64)] = list.new()
@@ -398,15 +502,32 @@ fn exact_decimal(b: Bytes, start: u64, end: u64) -> Option[u64] noalloc {
     if start >= end {
         return None
     }
-    let mut v = 0u64
-    for i in start .. end {
-        let Some(d) = int.ascii_digit(b[i], 10) else {
-            return None
-        }
-        let mul = int.checked_mul(v, 10)?
-        v = int.checked_add(mul, int.widen(d))?
+    if end - start <= 19 {
+        return parse_decimal_short(b, start, end)
     }
-    Some(v)
+    let mut p = start
+    while p < end && b[p] == b'0' {
+        p += 1
+    }
+    if p == end {
+        return Some(0)
+    }
+    let sig = end - p
+    if sig <= 19 {
+        return parse_decimal_short(b, p, end)
+    }
+    if sig > 20 {
+        return None
+    }
+    let head = parse_decimal_short(b, p, end - 1)?
+    let last_d = int.wrapping_sub(b[end - 1], b'0')
+    if last_d > 9 {
+        return None
+    }
+    if head > 1844674407370955161u64 || (head == 1844674407370955161u64 && last_d > 5) {
+        return None
+    }
+    Some(head * 10 + int.widen(last_d))
 }
 
 /// A parsed RFC 9110 §14.4 `Content-Range` header value.
@@ -418,7 +539,7 @@ pub type ContentRange: key + send = BytesRange(u64, u64, Option[u64]) | Unsatisf
 /// out-of-range ends, extra spaces, and non-`bytes` units.
 pub fn parse_content_range(value: Bytes) -> Option[ContentRange] noalloc {
     let n = list.len(value)
-    if n < 9 || !http1.equal_ascii(list.slice(value, 0, 6), string.as_bytes("bytes ")) {
+    if n < 9 || !has_bytes_prefix(value, b' ') {
         return None
     }
     let slash = list.find_byte(value, 6, n, b'/')?
