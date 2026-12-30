@@ -6,6 +6,7 @@ type WireQueueHandle: send {
     cross_queue: Option[u64],
     cross_live: bool,
     cross_emitted: Option[u64],
+    owner_tag: u64,
 }
 
 type LocalOrderedState: send {
@@ -13,16 +14,8 @@ type LocalOrderedState: send {
     checking: Option[Receiver[List[QueueHandoff]]],
 }
 
-// The call's whole credit stays in this session: here until the Head answers, then in the reply's
-// row until `Sent`.
-type CrossSend: send {
-    queue: u64,
-    generation: ServingGeneration,
-    credit: CreditPart,
-}
-
 type CrossOrderedState: send {
-    sends: Map[CallSeq, CrossSend],
+    unanswered: u64,
     pending_check: Option[(u64, List[QueueStaged])],
     queued_check: Option[(u64, List[CrossQueueCheckItem])],
     next_check_id: u64,
@@ -47,7 +40,7 @@ fn local_ordered() -> OrderedTransport {
 
 fn cross_ordered() -> OrderedTransport {
     CrossOrdered(CrossOrderedState(
-        sends: map.new(),
+        unanswered: 0u64,
         pending_check: None,
         queued_check: None,
         next_check_id: 1,
@@ -67,14 +60,23 @@ fn wire_ordered(epoch: ConnectionEpoch, take transport: OrderedTransport) -> Wir
 }
 
 fn cross_send_posted(
-    mut cross: CrossOrderedState,
+    mut wire: WireOrdered,
     id: CallSeq,
     queue: u64,
     generation: ServingGeneration,
     take parts: CreditParts,
 ) {
     let CreditParts(owner: take credit, ..) = take parts
-    map.insert(mut cross.sends, id, CrossSend(queue, generation, credit: take credit))
+    if let CrossOrdered(mut cross) = wire.transport {
+        queue_port_attach_cross(
+            mut wire.port,
+            id,
+            CrossSend(queue, generation, credit: take credit),
+        )
+        cross.unanswered += 1u64
+    } else {
+        fail("runner: cross_send_posted on local ordered transport")
+    }
 }
 
 fn ordered_check_pending(wire: WireOrdered) -> bool noalloc {
@@ -108,7 +110,7 @@ fn ordered_transport_busy(transport: OrderedTransport) -> bool noalloc {
             cross,
         ) => option.is_some(cross.pending_check)
             || option.is_some(cross.queued_check)
-            || map.len(cross.sends) != 0,
+            || cross.unanswered != 0u64,
     }
 }
 
@@ -632,95 +634,118 @@ fn wire_post_ordered_batch[G: send](
                 let PostBatch(now: at, generation) = batch
                 let retry_deadline = std.clock.deadline_after_ms(at, 10u64)
                 list.reserve(mut state.requests.cross_posts, list.len(raw_plans))
-                let mut cached_handle = 0u64
-                let mut cached_queue: Option[
-                    View[WireQueueHandle],
-                ] in state.retained.queue_handles = None
-                let mut cached_queue_id = 0u64
-                for raw in raw_plans {
-                    let Some(take funded) = deque.pop_front(mut state.requests.call_credits) else {
-                        return Error(1008u16)
-                    }
-                    let mut parts = take funded
-                    let id = parts.owner.sequence
-                    let number = raw.handle
-                    let mut has_cached = false
-                    if cached_handle == number {
-                        if let Some(_) = cached_queue {
-                            has_cached = true
-                        }
-                    }
-                    if !has_cached {
-                        let Some(found) = map.get(state.retained.queue_handles, number) else {
+                let mut updated_tags: List[(u64, u64)] = list.new()
+                {
+                    let mut cached_handle = 0u64
+                    let mut cached_queue: Option[
+                        View[WireQueueHandle],
+                    ] in state.retained.queue_handles = None
+                    let mut cached_queue_id = 0u64
+                    let mut cached_owner_tag = 0u64
+                    for raw in raw_plans {
+                        let Some(
+                            take funded,
+                        ) = deque.pop_front(mut state.requests.call_credits) else {
                             return Error(1008u16)
                         }
-                        let Some(qid) = found.cross_queue else {
+                        let mut parts = take funded
+                        let id = parts.owner.sequence
+                        let number = raw.handle
+                        let mut has_cached = false
+                        if cached_handle == number {
+                            if let Some(_) = cached_queue {
+                                has_cached = true
+                            }
+                        }
+                        if !has_cached {
+                            let Some(found) = map.get(state.retained.queue_handles, number) else {
+                                return Error(1008u16)
+                            }
+                            let Some(qid) = found.cross_queue else {
+                                return Error(1008u16)
+                            }
+                            cached_handle = number
+                            cached_queue_id = qid
+                            cached_owner_tag = found.owner_tag
+                            cached_queue = Some(found)
+                        }
+                        let (local, digest) = match raw.recovered {
+                            Some((_, verified)) => (false, Some(verified)),
+                            None => (true, None),
+                        }
+                        if parts.digest != digest {
                             return Error(1008u16)
                         }
-                        cached_handle = number
-                        cached_queue_id = qid
-                        cached_queue = Some(found)
-                    }
-                    let (local, digest) = match raw.recovered {
-                        Some((_, verified)) => (false, Some(verified)),
-                        None => (true, None),
-                    }
-                    if parts.digest != digest {
-                        return Error(1008u16)
-                    }
-                    if int.widen(parts.owner.reply_max) < raw.maximum {
-                        return Error(1013u16)
-                    }
-                    if parts.owner.epoch != wire.port.epoch {
-                        return Error(1008u16)
-                    }
-                    let Some(queue) = cached_queue else {
-                        return Error(1008u16)
-                    }
-                    queue_port_register_verified(
-                        mut wire.port,
-                        number,
-                        id,
-                        queue.owner,
-                        local,
-                        raw.position,
-                        digest,
-                    )?
-                    let reply_max = parts.owner.reply_max
-                    if prof.enabled() {
-                        if let Some((stream, _)) = raw.recovered {
-                            parts
-                                .owner
-                                .request = prof.word(stream_request_id(stream.n, raw.position))
+                        if int.widen(parts.owner.reply_max) < raw.maximum {
+                            return Error(1013u16)
                         }
+                        if parts.owner.epoch != wire.port.epoch {
+                            return Error(1008u16)
+                        }
+                        let Some(queue) = cached_queue else {
+                            return Error(1008u16)
+                        }
+                        let reply_max = parts.owner.reply_max
+                        if prof.enabled() {
+                            if let Some((stream, _)) = raw.recovered {
+                                parts
+                                    .owner
+                                    .request = prof.word(stream_request_id(stream.n, raw.position))
+                            }
+                        }
+                        let CreditParts(owner: take credit, ..) = take parts
+                        let owner_tag = queue_port_register_cross(
+                            mut wire.port,
+                            number,
+                            id,
+                            queue.owner,
+                            cached_owner_tag,
+                            local,
+                            raw.position,
+                            digest,
+                            CrossSend(queue: cached_queue_id, generation, credit: take credit),
+                        )?
+                        cross.unanswered += 1u64
+                        if owner_tag != cached_owner_tag {
+                            cached_owner_tag = owner_tag
+                            list.push(mut updated_tags, (number, owner_tag))
+                        }
+                        let refusal = match view raw.refusal {
+                            Some(why) => Some(clone(why)),
+                            None => None,
+                        }
+                        let meta = CrossOrderedMeta(
+                            queue_id: cached_queue_id,
+                            send_id: id,
+                            reply_max,
+                            refusal: take refusal,
+                        )
+                        let cross_item = CrossHeadItem(
+                            call: CrossCall(
+                                send_id: id.n,
+                                dispatch_ns: at,
+                                position: raw.position,
+                                recovered: raw.recovered,
+                                deadline: raw.deadline,
+                                ordinal: raw.ordinal,
+                                ordered: Some(take meta),
+                                activation: None,
+                            ),
+                            caller: None,
+                            key: WireRef(buf_base + raw.buf, raw.key),
+                            arg: WireRef(buf_base + raw.buf, raw.arg),
+                        )
+                        list.push(mut state.requests.cross_posts, take cross_item)
                     }
-                    cross_send_posted(mut cross, id, cached_queue_id, generation, take parts)
-                    let refusal = match view raw.refusal {
-                        Some(why) => Some(clone(why)),
-                        None => None,
-                    }
-                    let meta = CrossOrderedMeta(
-                        queue_id: cached_queue_id,
-                        send_id: id,
-                        reply_max,
-                        refusal: take refusal,
+                }
+                for (handle_id, new_tag) in updated_tags {
+                    let _ = map.update(
+                        mut state.retained.queue_handles,
+                        handle_id,
+                        scoped fn(mut qh: WireQueueHandle) {
+                            qh.owner_tag = new_tag
+                        },
                     )
-                    let cross_item = CrossHeadItem(
-                        call: CrossCall(
-                            send_id: id.n,
-                            dispatch_ns: at,
-                            position: raw.position,
-                            recovered: raw.recovered,
-                            deadline: raw.deadline,
-                            ordinal: raw.ordinal,
-                            ordered: Some(take meta),
-                            activation: None,
-                        ),
-                        caller: None,
-                        key: WireRef(buf_base + raw.buf, raw.key),
-                        arg: WireRef(buf_base + raw.buf, raw.arg),
-                    )
-                    list.push(mut state.requests.cross_posts, take cross_item)
                 }
                 wire.retry_at = Some(retry_deadline)
                 return Ok(())
@@ -805,20 +830,13 @@ fn wire_post_ordered_raw[G: send](
         if option.is_none(state.retained.ordered) {
             state.retained.ordered = Some(box.new(wire_ordered(parts.owner.epoch, cross_ordered())))
         }
+        let mut new_owner_tag = 0u64
+        let mut tag_changed = false
         if let Some(mut wire) = state.retained.ordered {
             if let CrossOrdered(mut cross) = wire.transport {
                 if parts.owner.epoch != wire.port.epoch {
                     return Error(1008u16)
                 }
-                queue_port_register_verified(
-                    mut wire.port,
-                    number,
-                    id,
-                    queue.owner,
-                    local,
-                    position,
-                    digest,
-                )?
                 let reply_max = parts.owner.reply_max
                 if prof.enabled() {
                     if let Some((stream, _)) = recovered {
@@ -832,7 +850,23 @@ fn wire_post_ordered_raw[G: send](
                         generation: wire_cross_watermark(state.retained.cross_watermark).generation,
                     ),
                 }
-                cross_send_posted(mut cross, id, queue_id, generation, take parts)
+                let CreditParts(owner: take credit, ..) = take parts
+                let owner_tag = queue_port_register_cross(
+                    mut wire.port,
+                    number,
+                    id,
+                    queue.owner,
+                    queue.owner_tag,
+                    local,
+                    position,
+                    digest,
+                    CrossSend(queue: queue_id, generation, credit: take credit),
+                )?
+                cross.unanswered += 1u64
+                if owner_tag != queue.owner_tag {
+                    new_owner_tag = owner_tag
+                    tag_changed = true
+                }
                 wire.retry_at = Some(std.clock.deadline_after_ms(at, 10u64))
                 if option.is_none(state.requests.cross_caller) {
                     state.requests.cross_caller = Some(arc.share(caller))
@@ -854,6 +888,15 @@ fn wire_post_ordered_raw[G: send](
                     arg: WireRef(buf_base + buf, arg_span),
                 )
                 list.push(mut state.requests.cross_posts, take cross_item)
+                if tag_changed {
+                    let _ = map.update(
+                        mut state.retained.queue_handles,
+                        number,
+                        scoped fn(mut qh: WireQueueHandle) {
+                            qh.owner_tag = new_owner_tag
+                        },
+                    )
+                }
                 return Ok(())
             }
         }
@@ -1544,19 +1587,12 @@ fn wire_cross_queue_reply_into(
         ..,
     ) = take reply
     if let CrossOrdered(mut cross) = wire.transport {
-        let Some((handle, owner_epoch, expected)) = queue_port_get(wire.port, send_id) else {
+        let Some(
+            (handle, owner_epoch, take sent),
+        ) = queue_port_take_cross(mut wire.port, send_id, queue_id, position) else {
             return
         }
-        if expected != position {
-            return
-        }
-        let Some(take sent) = map.remove(mut cross.sends, send_id) else {
-            return
-        }
-        if sent.queue != queue_id {
-            map.insert(mut cross.sends, send_id, take sent)
-            return
-        }
+        cross.unanswered -= 1u64
         let CrossSend(queue, generation, credit: take credit) = take sent
         let status = option.unwrap_or(pre_status, CrossPreAwaitPrefix)
         let mut returned = take credit
@@ -2314,6 +2350,7 @@ fn wire_place_queue(
             let mut cross_queue: Option[u64] = None
             let mut cross_live = true
             let mut cross_emitted: Option[u64] = None
+            let mut owner_tag = 0u64
             if let Some(old) = placed_queue(work.state.retained, stream) {
                 let prior = option.unwrap(map.remove(mut work.state.retained.queue_handles, old))
                 if prior.owner == owner {
@@ -2322,6 +2359,7 @@ fn wire_place_queue(
                     cross_queue = prior.cross_queue
                     cross_live = prior.cross_live
                     cross_emitted = prior.cross_emitted
+                    owner_tag = prior.owner_tag
                 } else {
                     wire_forget_queue(mut work.state.retained.claims, prior.cross_queue, old)
                     if let Some(i) = wire_pending_cursor(work, prior.owner) {
@@ -2344,6 +2382,7 @@ fn wire_place_queue(
                     cross_queue,
                     cross_live,
                     cross_emitted,
+                    owner_tag,
                 ),
             )
             (Owned(handle, c, q), Some(handle))
