@@ -25,6 +25,8 @@ type Facts {
     at: List[u64],
     // Back edges can use instructions the forward walk has not visited yet.
     cursor_at: List[u64],
+    // The block each of those instructions is in.
+    made_in: List[u64],
     // The block each parameter enters, and which of its parameters it is.
     enters: List[(u64, u64)],
     // A block with a unique predecessor inherits its final comparison.
@@ -35,7 +37,11 @@ type Facts {
     // hold for the word being learned.
     tests: List[SignedTest],
     tests_at: List[u64],
-    tests_here: u64
+    // The same once all of the block has run, which its checked steps add to.
+    tests_past: List[u64],
+    tests_here: u64,
+    // What loops that ran to their end have tested.
+    finished: List[Finished]
 }
 
 // A test keeps `word` within `lo ..= hi`, and those of `before` hold with it.
@@ -151,6 +157,8 @@ fn no_facts(b: ir.Body) -> Facts {
     ir.fill(mut enters, n, (PR_NONE, 0))
     let mut tests_at: List[u64] = ir.empty_list()
     ir.fill(mut tests_at, list.len(b.blocks), PR_NONE)
+    let mut tests_past: List[u64] = ir.empty_list()
+    ir.fill(mut tests_past, list.len(b.blocks), PR_NONE)
     let mut length_caps: Map[u64, u64] = map.new()
     for t in 0u64 .. list.len(b.blocks) {
         if !list.is_empty(b.addresses) {
@@ -175,12 +183,15 @@ fn no_facts(b: ir.Body) -> Facts {
         signed: take signed,
         at: take at,
         cursor_at: [],
+        made_in: [],
         enters: take enters,
         path: [],
         cyclic_pair: [],
         tests: [],
         tests_at: take tests_at,
+        tests_past: take tests_past,
         tests_here: PR_NONE,
+        finished: [],
     )
 }
 
@@ -977,7 +988,13 @@ fn learn_call(
         let limit = call_word(b, to, row, 1)
         let name = ir.value_name(b.pool[int.widen(row.results.start)])
         k.at[name] = i
-        refine(mut k, name, k.lo[x], fewer(k.top[x], k.top[limit]), k.zeros[x], k.ones[x])
+        let (start, end) = held_span(k, x)
+        let (lo, hi) = if start >= 0 {
+            (more(k.lo[x], int.truncate(start)), fewer(k.top[x], int.truncate(end)))
+        } else {
+            (k.lo[x], k.top[x])
+        }
+        refine(mut k, name, lo, fewer(hi, k.top[limit]), k.zeros[x], k.ones[x])
     } else if row.results.len == 2 && row.args.len == 2 && ir.spelled(b, r, "u64_mul_wide") {
         let x = call_word(b, to, row, 0)
         let y = call_word(b, to, row, 1)
@@ -1059,16 +1076,14 @@ fn narrower(a: (i64, i64), c: (i64, i64)) -> (i64, i64) {
     }
 }
 
-// Add what the signed comparison `cond` says of both its words when it `holds` or fails.
+// Add what the comparison `cond` says of both its words when it `holds` or fails. An unsigned one
+// counts where it leaves one value, as the test that ends a counted loop does.
 fn hold_test(b: ir.Body, to: List[u64], mut k: Facts, cond: u64, holds: bool) {
     let i = k.at[cond]
     if i == PR_NONE {
         return
     }
     let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = b.insts[i] else {
-        return
-    }
-    if !rw_signed(ty) {
         return
     }
     let relation = if holds {
@@ -1078,13 +1093,45 @@ fn hold_test(b: ir.Body, to: List[u64], mut k: Facts, cond: u64, holds: bool) {
     }
     let a = pr_resolve(to, ir.value_name(l))
     let c = pr_resolve(to, ir.value_name(r))
-    hold_side(mut k, a, relation, c)
-    hold_side(mut k, c, mirrored(relation), a)
+    hold_side(mut k, a, relation, c, rw_signed(ty))
+    hold_side(mut k, c, mirrored(relation), a, rw_signed(ty))
 }
 
-fn hold_side(mut k: Facts, x: u64, relation: ir.CompareOp, other: u64) {
+// What a product that didn't fail says of the word it scales, wherever it has run.
+fn hold_scaled(b: ir.Body, s: WordView, to: List[u64], mut k: Facts, i: u64) {
+    let ir.Binary(op: ir.Mul, ty: ty, left: l, right: r, fail: Some(_), ..) = b.insts[i] else {
+        return
+    }
+    if rw_signed(ty) {
+        return
+    }
+    let a = pr_resolve(to, ir.value_name(l))
+    let c = pr_resolve(to, ir.value_name(r))
+    let (x, by) = if s.root[c] == PR_NONE {
+        (a, s.offset[c])
+    } else if s.root[a] == PR_NONE {
+        (c, s.offset[a])
+    } else {
+        return
+    }
+    if by < 2 {
+        return
+    }
+    let was = held_span(k, x)
+    let now = narrower(was, (0, int.truncate(greatest(ty) / by)))
+    if now != was {
+        let before = k.tests_here
+        k.tests_here = list.len(k.tests)
+        ir.push(mut k.tests, SignedTest(word: x, lo: now.0, hi: now.1, before: before))
+    }
+}
+
+fn hold_side(mut k: Facts, x: u64, relation: ir.CompareOp, other: u64, signed: bool) {
     let was = held_span(k, x)
     let (lo, hi) = held_span(k, other)
+    if !signed && (was.0 < 0 || lo < 0) {
+        return
+    }
     let (least, most) = match relation {
         ir.Lt if hi != int.I64_MIN => (int.I64_MIN, hi - 1),
         ir.Le => (int.I64_MIN, hi),
@@ -1094,7 +1141,7 @@ fn hold_side(mut k: Facts, x: u64, relation: ir.CompareOp, other: u64) {
         ir.Ne | ir.Lt | ir.Gt => return,
     }
     let now = narrower(was, (least, most))
-    if now != was {
+    if now != was && (signed || now.0 == now.1) {
         let before = k.tests_here
         k.tests_here = list.len(k.tests)
         ir.push(mut k.tests, SignedTest(word: x, lo: now.0, hi: now.1, before: before))
@@ -1788,18 +1835,21 @@ fn enter_facts(
     mut k: Facts,
     t: u64,
 ) {
+    k.tests_past[k.block] = k.tests_here
     k.block = t
     if list.is_empty(k.cursor_at)
         && !list.is_empty(f.headers)
         && f.headers[t]
         && b.blocks[t].params.len != 0 {
         ir.fill(mut k.cursor_at, int.widen(b.values), PR_NONE)
+        ir.fill(mut k.made_in, int.widen(b.values), PR_NONE)
         for block in f.order {
             let r = b.blocks[block].insts
             for i in int.widen(r.start) .. ir.end(r) {
                 let v = word_result(b, b.insts[i])
                 if v < list.len(k.cursor_at) {
                     k.cursor_at[v] = i
+                    k.made_in[v] = block
                 }
             }
         }
@@ -1810,7 +1860,7 @@ fn enter_facts(
         let mut lo = int.I64_MAX
         let mut hi = int.I64_MIN
         for (p, arg) in ways {
-            let from = k.tests_at[p]
+            let from = k.tests_past[p]
             let way = way_taken(b, to, p, t)
             let held = arm_span(b, to, mut k, from, way, arg, CHOICE_DEPTH)
             let mut whole = narrower(incoming_span(b, k, arg), held)
@@ -1828,7 +1878,12 @@ fn enter_facts(
             record_span(mut k, x, lo, hi)
         }
     }
-    k.tests_here = k.tests_at[idom[t * 2] / 2]
+    let above = idom[t * 2]
+    k.tests_here = if above % 2 == 1 {
+        k.tests_past[above / 2]
+    } else {
+        k.tests_at[above / 2]
+    }
     if !f.exc[t] && list.len(f.preds[t]) == 1 {
         let p = f.preds[t][0]
         if let ir.Switch(..) = b.blocks[p].term {
@@ -1862,6 +1917,7 @@ fn enter_facts(
             ] = ProofLink(distance: next.distance + 1 + parent % 2, via: next.via, order: None)
         }
     }
+    learn_finished(b, f, idom, s, to, mut k, t)
     if !list.is_empty(k.cursor_at) && !list.is_empty(f.headers) && f.headers[t] {
         for i in 0u64 .. int.widen(b.blocks[t].params.len) {
             let x = ir.value_name(ir.param(b, t, i))
@@ -1869,6 +1925,7 @@ fn enter_facts(
                 refine(mut k, x, k.lo[x], fewer(k.top[x], hi), k.zeros[x] | zeros, k.ones[x])
             }
         }
+        learn_turns(b, f, idom, s, to, mut k, t)
     }
 }
 
@@ -3262,6 +3319,95 @@ fn scaled_offset_fits(
     false
 }
 
+// Where `by * n` is at most `high` and `a` is below `n`, a part of up to `by` bytes at `a * by`
+// ends by `high`. The product doesn't wrap, so nothing below it does.
+fn counted_parts_fit(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    all: List[Order],
+    q: Order,
+    t: u64,
+) -> bool {
+    let mut high = q.high
+    let mut part = step_over(q.strict)
+    if let Some(
+        ir.Binary(op: ir.Sub, ty: ir.U64 | ir.I64, left: l, right: r, ..),
+    ) = mask_inst(b, k.at, value_of(high)) {
+        let less = pr_resolve(to, ir.value_name(r))
+        if s.root[less] == PR_NONE {
+            part = added(part, s.offset[less])
+            high = pr_resolve(to, ir.value_name(l))
+        }
+    }
+    for o in all {
+        if !equal_words(s, o.high, high) {
+            continue
+        }
+        let Some((ir.Mul, x, y)) = exact_parts(b, to, k, o.low) else {
+            continue
+        }
+        let (n, by) = if s.root[y] == PR_NONE {
+            (x, s.offset[y])
+        } else if s.root[x] == PR_NONE {
+            (y, s.offset[x])
+        } else {
+            continue
+        }
+        if part_fits(b, f, idom, s, to, k, q.low, part, n, by, t) {
+            return true
+        }
+    }
+    false
+}
+
+fn part_fits(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    low: u64,
+    part: u64,
+    n: u64,
+    by: u64,
+    t: u64,
+) -> bool {
+    if s.root[low] == PR_NONE {
+        return added(part, s.offset[low]) <= by && lowest(b, f, idom, s, to, k, n, t) > 0
+    }
+    let mut index = low
+    let mut room = part
+    if let Some(
+        ir.Binary(op: ir.Add, ty: ir.U64 | ir.I64, left: l, right: r, ..),
+    ) = mask_inst(b, k.at, value_of(index)) {
+        let step = pr_resolve(to, ir.value_name(r))
+        if s.root[step] == PR_NONE {
+            room = added(room, s.offset[step])
+            index = pr_resolve(to, ir.value_name(l))
+        }
+    }
+    let Some((word, scale)) = index_product(b, k.at, index) else {
+        return false
+    }
+    room <= by
+        && scale <= by
+        && words_below(
+            b,
+            f,
+            idom,
+            s,
+            to,
+            k,
+            Order(low: pr_resolve(to, word), high: n, strict: true),
+            t,
+        )
+}
+
 fn edge_proves_sub_safe(
     b: ir.Body,
     s: WordView,
@@ -3734,6 +3880,9 @@ fn below_with_bounds(
             }
         }
     }
+    if finished_below(b, f, idom, s, to, k, q, t) {
+        return true
+    }
     let sum = exact_parts(b, to, k, q.low)
     if option.is_none(view orders) {
         orders = Some(comparison_orders(b, f, idom, s, to, k, t))
@@ -3752,7 +3901,8 @@ fn below_with_bounds(
     let edges = ir.slice_list(all, 0, fewer(list.len(all), FACT_EDGES))
     if !list.is_empty(edges) {
         if last_byte_fits(b, s, to, k, edges, q, bounds.cap)
-            || scaled_offset_fits(b, s, to, k, edges, q) {
+            || scaled_offset_fits(b, s, to, k, edges, q)
+            || counted_parts_fit(b, f, idom, s, to, k, all, q, t) {
             return true
         }
         let high_sub = edge_proves_sub_safe(b, s, to, k, edges, q.high)
@@ -4448,6 +4598,13 @@ fn most_at(
         return s.offset[x]
     }
     let mut top = k.top[x]
+    // The held tests are those of the block the walk is in.
+    if t == k.block {
+        let (start, end) = held_span(k, x)
+        if start >= 0 {
+            top = fewer(top, int.truncate(end))
+        }
+    }
     if let Some(
         counted,
     ) = counted_integer(
@@ -5367,6 +5524,9 @@ fn never_fails(
                 && backed_step(b, f, idom, s, to, k, t, a, ir.value_name(r)) {
                 return true
             }
+            if ty == ir.U64 && finished_sum(b, f, idom, s, to, k, a, c, t) {
+                return true
+            }
             if ty == ir.U64 && halfway_fits(b, f, idom, s, to, k, a, c, t) {
                 return true
             }
@@ -5543,24 +5703,15 @@ fn decided(
             return Some((k.lo[a] == k.lo[c]) == (op == ir.Eq))
         }
     }
-    if rw_signed(ty) && more(k.top[a], k.top[c]) > 9223372036854775807 {
-        let (lo, hi) = held_span(k, a)
-        let (other_lo, other_hi) = held_span(k, c)
-        if lo == hi && other_lo == other_hi && lo == other_lo {
-            return Some(op == ir.Eq || op == ir.Le || op == ir.Ge)
+    let (first, second) = (held_span(k, a), held_span(k, c))
+    let signed = rw_signed(ty) && more(k.top[a], k.top[c]) > 9223372036854775807
+    if signed || first.0 >= 0 && second.0 >= 0 {
+        let answer = spans_decide(op, first, second)
+        if answer != None {
+            return answer
         }
-        if hi < other_lo {
-            return Some(op == ir.Lt || op == ir.Le || op == ir.Ne)
-        }
-        if lo > other_hi {
-            return Some(op == ir.Gt || op == ir.Ge || op == ir.Ne)
-        }
-        if hi == other_lo && (op == ir.Le || op == ir.Gt) {
-            return Some(op == ir.Le)
-        }
-        if lo == other_hi && (op == ir.Ge || op == ir.Lt) {
-            return Some(op == ir.Ge)
-        }
+    }
+    if signed {
         return signed_decision(b, f, idom, s, to, k, ty, op, a, c, t)
     }
     let mut orders: Option[List[Order]] = None
@@ -5641,6 +5792,28 @@ fn decided(
     } else {
         None
     }
+}
+
+// What `op` gives of any two numbers in the two ranges, where that is one answer.
+fn spans_decide(op: ir.CompareOp, a: (i64, i64), c: (i64, i64)) -> Option[bool] {
+    let (lo, hi) = a
+    let (other_lo, other_hi) = c
+    if lo == hi && other_lo == other_hi && lo == other_lo {
+        return Some(op == ir.Eq || op == ir.Le || op == ir.Ge)
+    }
+    if hi < other_lo {
+        return Some(op == ir.Lt || op == ir.Le || op == ir.Ne)
+    }
+    if lo > other_hi {
+        return Some(op == ir.Gt || op == ir.Ge || op == ir.Ne)
+    }
+    if hi == other_lo && (op == ir.Le || op == ir.Gt) {
+        return Some(op == ir.Le)
+    }
+    if lo == other_hi && (op == ir.Ge || op == ir.Lt) {
+        return Some(op == ir.Ge)
+    }
+    None
 }
 
 // How far apart a quotient and its remainder may lie.

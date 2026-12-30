@@ -2620,6 +2620,9 @@ fn settled_lengths(mut b: ir.Body, f: PrFlow, mut notes: Option[Asker]) -> bool 
     changed
 }
 
+// Loops one after another, or one in another, whose appends a length adds up.
+const FILL_LOOPS: u64 = 2
+
 // Every path to the read, including the next turn of its own block, must
 // establish the same length. The slow reserve path appends to the old length.
 fn filled_length(
@@ -2631,6 +2634,7 @@ fn filled_length(
     read: u64,
     length: HeldWord,
     reserve: bool,
+    loops: u64,
 ) -> Option[u64] {
     let mut held: List[HeldWord] = [length]
     let mut pending: List[(u64, u64)] = [(t, read)]
@@ -2675,7 +2679,7 @@ fn filled_length(
                             return None
                         }
                         let n = bits_made(b, defs, ir.value_name(count))?
-                        let old = filled_length(b, f, s, defs, block, i, length, false)?
+                        let old = filled_length(b, f, s, defs, block, i, length, false, loops)?
                         found = Some(int.checked_add(old, n)?)
                         break
                     }
@@ -2704,12 +2708,253 @@ fn filled_length(
             return None
         }
         for p in f.preds[block] {
-            if !list.contains(seen, p) {
+            if list.contains(seen, p) {
+                continue
+            }
+            if list.len(seen) == FACT_CLIMB {
+                return None
+            }
+            if loops > 0 {
+                if let Some(added) = counted_gain(b, f, s, defs, p, block, length) {
+                    for q in f.preds[p] {
+                        if f.rank[q] < f.rank[p] {
+                            let end = ir.end(b.blocks[q].insts)
+                            let old = filled_length(b, f, s, defs, q, end, length, true, loops - 1)?
+                            let n = int.checked_add(old, added)?
+                            if answer != None && answer != Some(n) {
+                                return None
+                            }
+                            answer = Some(n)
+                        }
+                    }
+                    continue
+                }
+            }
+            ir.push(mut seen, p)
+            ir.push(mut pending, (p, ir.end(b.blocks[p].insts)))
+        }
+    }
+    answer
+}
+
+// How much longer the list is once the loop at `head` leaves for `next`, where its test ends it
+// after a known number of turns and each turn adds as many elements on every path.
+fn counted_gain(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    defs: List[u64],
+    head: u64,
+    next: u64,
+    length: HeldWord,
+) -> Option[u64] {
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[head].term else {
+        return None
+    }
+    let out: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+    let on: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+    if out != next || on == next || f.exc[head] {
+        return None
+    }
+    let ir.Compare(op: ir.Lt, ty: ty, left: l, right: r, ..) = mask_inst(b, defs, c)? else {
+        return None
+    }
+    let stop = bits_made(b, defs, ir.value_name(r))?
+    let x = ir.value_name(l)
+    let params = b.blocks[head].params
+    let mut at = 0u64
+    while at < int.widen(params.len) && ir.value_name(ir.param(b, head, at)) != x {
+        at += 1
+    }
+    if at == int.widen(params.len) {
+        return None
+    }
+    // Each turn starts by the test alone, so the one that ends the loop adds nothing.
+    let range = b.blocks[head].insts
+    for i in int.widen(range.start) .. ir.end(range) {
+        match b.insts[i] {
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Compare(..)
+                | ir.Read(..)
+                | ir.Place(..)
+                | ir.Binary(fail: None, ..) => {}
+            ir.Binary(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => return None,
+        }
+    }
+    let mut start: Option[u64] = None
+    let mut step: Option[(u64, u64)] = None
+    for p in f.preds[head] {
+        let ir.Jump(e) = b.blocks[p].term else {
+            return None
+        }
+        let args = b.edges[int.widen(e.id)].args
+        let v = b.pool[int.widen(args.start) + at]
+        if f.rank[p] < f.rank[head] {
+            let now = Some(bits_made(b, defs, ir.value_name(v))?)
+            if start != None && start != now {
+                return None
+            }
+            start = now
+        } else {
+            let ir.Binary(op: ir.Add, ty: of, left: a, right: z, ..) = mask_inst(b, defs, v)? else {
+                return None
+            }
+            let now = Some((bits_made(b, defs, ir.value_name(z))?, greatest(of)))
+            if ir.value_name(a) != x || step != None && step != now {
+                return None
+            }
+            step = now
+        }
+    }
+    let first = start?
+    let (by, most) = step?
+    // The count passes no end of its type, so the test sees every turn in order.
+    if by == 0 || first > stop || int.checked_add(stop, by)? > order.min(most, greatest(ty)) {
+        return None
+    }
+    let turns = (stop - first + by - 1) / by
+    let mut inside: List[u64] = []
+    let mut gain: Option[u64] = None
+    for p in f.preds[head] {
+        if f.rank[p] >= f.rank[head] {
+            let one = Some(turn_gain(b, f, s, defs, head, p, length, mut inside)?)
+            if gain != None && gain != one {
+                return None
+            }
+            gain = one
+        }
+    }
+    if list.contains(inside, next) {
+        return None
+    }
+    int.checked_mul(turns, gain?)
+}
+
+type GainAt: plain {
+    block: u64,
+    gained: u64,
+    // The read of the old length that an append seen further on added to.
+    old: u64
+}
+
+// How many elements the list gains between the start of `head` and the end of `latch`. Every
+// path must add as many, each time to the length the list has there.
+fn turn_gain(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    defs: List[u64],
+    head: u64,
+    latch: u64,
+    length: HeldWord,
+    mut inside: List[u64],
+) -> Option[u64] {
+    let mut held: List[HeldWord] = [length]
+    let mut seen: List[GainAt] = [GainAt(block: latch, gained: 0, old: PR_NONE)]
+    let mut answer: Option[u64] = None
+    let mut next = 0u64
+    while next < list.len(seen) {
+        let block = seen[next].block
+        let mut gained = seen[next].gained
+        let mut old = seen[next].old
+        next += 1
+        if f.exc[block] || block == 0 {
+            return None
+        }
+        ir.push(mut inside, block)
+        let range = b.blocks[block].insts
+        let mut i = ir.end(range)
+        while i > int.widen(range.start) {
+            i -= 1
+            if i == old {
+                old = PR_NONE
+                continue
+            }
+            let mut count: Option[ir.ValueId] = None
+            match b.insts[i] {
+                ir.Store(address: a, value: v) if mask_field(b, a, 1) == Some(length.root) => {
+                    let ir.Binary(
+                        op: ir.Add,
+                        ty: ir.I64 | ir.U64,
+                        left: l,
+                        right: r,
+                        ..,
+                    ) = mask_inst(b, defs, v)? else {
+                        return None
+                    }
+                    let ir.Read(address: from, ..) = mask_inst(b, defs, l)? else {
+                        return None
+                    }
+                    if old != PR_NONE || mask_field(b, from, 1) != Some(length.root) {
+                        return None
+                    }
+                    old = defs[ir.value_name(l)]
+                    count = Some(r)
+                }
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    if let ir.Runtime(name) = row.callee {
+                        if ir.spelled(b, name, "list_reserve")
+                            && row.args.len == 6
+                            && pk_arg(b, row, 0) == length.root {
+                            let ir.ByValue(more) = b.args[int.widen(row.args.start) + 2] else {
+                                return None
+                            }
+                            if old != PR_NONE {
+                                return None
+                            }
+                            count = Some(more)
+                        }
+                    }
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => {}
+            }
+            if let Some(n) = count {
+                gained = int.checked_add(gained, bits_made(b, defs, ir.value_name(n))?)?
+                continue
+            }
+            disturb_forward(b, s, b.insts[i], mut held)
+            if list.is_empty(held) {
+                return None
+            }
+        }
+        if block == head {
+            if old != PR_NONE || answer != None && answer != Some(gained) {
+                return None
+            }
+            answer = Some(gained)
+            continue
+        }
+        for p in f.preds[block] {
+            let mut new = true
+            for was in view seen {
+                if was.block == p && was.old == old {
+                    if was.gained != gained {
+                        return None
+                    }
+                    new = false
+                }
+            }
+            if new {
                 if list.len(seen) == FACT_CLIMB {
                     return None
                 }
-                ir.push(mut seen, p)
-                ir.push(mut pending, (p, ir.end(b.blocks[p].insts)))
+                ir.push(mut seen, GainAt(block: p, gained: gained, old: old))
             }
         }
     }
@@ -2750,7 +2995,7 @@ fn filled_lengths(mut b: ir.Body, f: PrFlow) -> bool {
                 continue
             }
             if at.root == h && whole_word(at) {
-                if let Some(n) = filled_length(b, f, s, defs, t, i, at, true) {
+                if let Some(n) = filled_length(b, f, s, defs, t, i, at, true, FILL_LOOPS) {
                     b.insts[i] = ir.Const(result: v, bits: n)
                     changed = true
                 }
@@ -3501,8 +3746,10 @@ fn total_less(whole: Total, x: Total) -> Option[Total] {
     }
 }
 
-// Each sum and product on the way fails where it would wrap, so a word that is there is exact.
-fn total_of(b: ir.Body, defs: List[u64], v: u64, depth: u64) -> Total {
+// Each sum and product on the way fails where it would wrap, or is a multiple a larger checked one
+// answers for at the end of `t`, so a word that is there is exact.
+fn total_of(b: ir.Body, q: RoomFacts, v: u64, t: u64, depth: u64) -> Total {
+    let defs = view q.defs
     if let Some(bits) = bits_made(b, defs, v) {
         return Total(parts: [], plus: bits)
     }
@@ -3514,33 +3761,38 @@ fn total_of(b: ir.Body, defs: List[u64], v: u64, depth: u64) -> Total {
     }
     let (x, y) = (ir.value_name(l), ir.value_name(r))
     if op == ir.Sub && (ty == ir.U64 || ty == ir.I64) {
-        let from = total_of(b, defs, x, depth - 1)
-        let by = total_of(b, defs, y, depth - 1)
+        let from = total_of(b, q, x, t, depth - 1)
+        let by = total_of(b, q, y, t, depth - 1)
         return match total_less(from, by) {
             Some(take rest) => rest,
             None => whole_total(v),
         }
     }
-    if ty != ir.U64 || lost == None {
+    if ty != ir.U64 && (ty != ir.I64 || lost != None) {
         return whole_total(v)
     }
     let mut sum = Total(parts: [], plus: 0)
     if op == ir.Add {
         for part in [x, y] {
-            if add_parts(mut sum, total_of(b, defs, part, depth - 1), 1) == None {
+            if add_parts(mut sum, total_of(b, q, part, t, depth - 1), 1) == None {
                 return whole_total(v)
             }
         }
+    } else if let Some((word, by)) = index_product(b, defs, v) {
+        if add_parts(mut sum, total_of(b, q, word, t, depth - 1), by) == None {
+            return whole_total(v)
+        }
+    } else {
+        return whole_total(v)
+    }
+    // A shift only fails for its count.
+    if lost != None && op != ir.Shl {
         return sum
     }
-    if op == ir.Mul {
-        for (word, by) in [(x, y), (y, x)] {
-            if let Some(times) = bits_made(b, defs, by) {
-                if add_parts(mut sum, total_of(b, defs, word, depth - 1), times) == None {
-                    return whole_total(v)
-                }
-                return sum
-            }
+    if sum.plus == 0 && list.len(sum.parts) == 1 {
+        let (word, times) = sum.parts[0]
+        if multiple_fits(q, word, times, ir.end(b.blocks[t].insts), t) {
+            return sum
         }
     }
     whole_total(v)
@@ -4352,11 +4604,15 @@ fn before_end(b: ir.Body, f: PrFlow, q: RoomFacts, probe: u64, end: u64, t: u64)
     None
 }
 
-// A smaller multiple of a word fits where a larger one did.
 fn earlier_multiple(b: ir.Body, q: RoomFacts, i: u64, t: u64) -> bool {
     let Some((word, times)) = checked_multiple(b, q.defs, i) else {
         return false
     }
+    multiple_fits(q, word, times, i, t)
+}
+
+// A smaller multiple of a word fits where a larger one did.
+fn multiple_fits(q: RoomFacts, word: u64, times: u64, i: u64, t: u64) -> bool {
     for row in q.scaled {
         if row.word == word
             && row.times >= times
@@ -4480,8 +4736,8 @@ fn order_kept(b: ir.Body, f: PrFlow, q: RoomFacts, o: Order, t: u64) -> bool {
     let mut claims: List[RoomClaim] = []
     let mut left = ROOM_STEPS
     if q.defs[o.high] != PR_NONE {
-        let whole = total_of(b, q.defs, o.high, TOTAL_DEPTH)
-        if let Some(rest) = total_less(whole, total_of(b, q.defs, o.low, TOTAL_DEPTH)) {
+        let whole = total_of(b, q, o.high, t, TOTAL_DEPTH)
+        if let Some(rest) = total_less(whole, total_of(b, q, o.low, t, TOTAL_DEPTH)) {
             if rest.plus >= over {
                 return true
             }
