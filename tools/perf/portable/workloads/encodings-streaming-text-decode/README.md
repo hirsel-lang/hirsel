@@ -1,9 +1,9 @@
 # Streaming text decoding
 
-The driver calls the unmodified [Hirsel decoder](hirsel/text.hirsel) from
+The driver calls a [Hirsel decoder](hirsel/text.hirsel) taken from
 [hirsel-lang/encodings at 2ebe4b6d](https://github.com/hirsel-lang/encodings/blob/2ebe4b6dd783e4b5de270d8eafe5f74c5796c2b8/text.hirsel)
-under its [MIT license](LICENSE). Its SHA-256 is
-`b52145df53b345638bafb08e40a33659adc38ba6ac2d4113c1f15ea50f79b5fb`.
+under its [MIT license](LICENSE). Unlike that file, it decodes runs of UTF-16 with
+`string.push_utf16_le` and `string.push_utf16_be`.
 The [peer](peer.rs) uses [encoding_rs 0.8.44](https://github.com/hsivonen/encoding_rs/tree/8e8556af3cf976392b993a9dbe07456a5ef58469).
 The [Makefile](Makefile) fetches that commit and checks the five dependency archives
 against [crates.sha256](crates.sha256). It compiles the library with its default
@@ -71,7 +71,8 @@ logical CPU 0, with Hirsel `09747eb3e8541ac82fa712d206ce55bc4f12d935`
 and rustc 1.99.1. After warming each executable once per row, six pairs
 alternated which engine ran first. Each cell gives the six-run mean
 per raw byte, Hirsel first and encoding_rs second. These are short paired
-measurements on a shared host, load 17 to 22.
+measurements on a shared host, load 17 to 22. The UTF-16 rows predate the
+decoder's use of `string.push_utf16_le` and `string.push_utf16_be`.
 
 The decoder has not changed since the previous run on Hirsel `243a7f4e`, when
 `utf8-once` took 18.95 times the peer's cycles. About nine tenths of that row was
