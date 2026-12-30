@@ -128,7 +128,7 @@ on local source builds and runs. A manifest cannot select a recording build:
 |---|---|---|
 | `--set build.recording=yes` | 2 | `build.recording requires true or false` |
 | `run --record PATH` with an unsupported explicit grant | 75 | `recording refuses an unsupported grant` |
-| `run --record PATH` when the program links an operation this entry cannot record, such as any use of a `Secret` | 70 | `unqualified recording operation: NAME` |
+| `run --record PATH` when the program links an operation this entry cannot record | 70 | `unqualified recording operation: NAME` |
 | `run --record PATH` when the program has a foreign module, Wasm or native | 1 | `recording refuses foreign code: the program has PACKAGE@MAJOR/MODULE`, with every such module |
 | `dev --record` | 1 (2 with `--json`) | `hirsel dev does not support --record` |
 | `test --record PATH` with more than one selected test | 2 | `--record requires one selected test` |

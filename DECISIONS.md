@@ -1,5 +1,13 @@
 # Hirsel decisions
 
+## Review backlog
+
+- **Opaque Secret replay.** Development recording now admits live `Secret` grants and stores only
+  designations, policies and source labels. Replay still needs a local opaque-binding scheme that
+  reconstructs the same designations without reading the original source or placing secret bytes,
+  hashes or lengths in the tape. The implementation must cover direct grants, derived values,
+  TLS ticket PSKs and changed-program comparison before this item leaves the icebox.
+
 - **2026-12-11 · G-140 Wave 2 M1.** Allow the core hooks `bytebuf.hex_chunk` and
   `string.append_decimal` reached by the migrated Store interpolations. The
   compiler emits these calls for byte-hex fields and single unsigned decimal

@@ -22,8 +22,8 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
   --grant "Exec=$work/exec.hdata hirsel,bash" --dir . --dir "$work/files" -- "$PWD/$work/files" \
   mac_sha1 mac_sha256 mac_sha384 mac_sha512 digest base64 argon2id agreement protocols library \
   render streams delivery grant grant_run grant_empty grant_verify grant_file_uses \
-  record_refused manifest_unbound runner_rights runner_edge runner_checkpoint runner_journal \
-  runner_fork runner_workspace wrap_only sign_only ticket_only rules failure_detail terminal \
+  record_secret manifest_unbound runner_rights runner_edge runner_checkpoint runner_journal \
+  runner_fork runner_workspace wrap_only sign_only ticket_only ticket_seal rules failure_detail terminal \
   control_dns certs_host
 ```
 
@@ -59,7 +59,7 @@ Nightly runs these:
 | `terminal_encrypt` | `hirsel secret encrypt` reads a hidden line, as `set` does. |
 | `terminal_binary` | `recovery-public`, `recover` and `set --encrypted` refuse a terminal instead of reading raw bytes from it. |
 | `app_state` | `hirsel secret --app` seals, lists and rotates a stopped App's value, also through a symlink, and matches it to the App's manifest. Every command refuses while another process holds the App's state directory. Another App, a copied workspace, a changed App directory and a Catalog moved from another App are refused and change nothing. |
-| `app_lifecycle` | After `app_state`, `hirsel dev` serves that App with the rotated value and stops cleanly. While it serves, every secret command on the App refuses. |
+| `app_lifecycle` | After `app_state`, `hirsel dev` serves that App with the rotated value, `hirsel login --local` selects its live Catalog, and a context-bound manifest status sees the binding. It stops cleanly, and while it serves every direct secret mutation is refused. |
 | `app_manifest` | `hirsel secret status --manifest` with `--state` reports an App's bound secret as missing until the state holds it. |
 | `mac_sha1`, `mac_sha256`, `mac_sha384`, `mac_sha512` | Each HMAC gives the published RFC 2202 or RFC 4231 tag, verification refuses a changed message, and a key for another use is refused. |
 | `digest`, `base64`, `argon2id` | A digest, Base64 text or stretched key derived from a secret stays sealed. The digest and the stretched key have the known value; `delivery` shows the Base64 text. A secret for another use, or a use the derivation cannot give, is refused. |
@@ -74,7 +74,7 @@ Nightly runs these:
 | `grant_empty` | An empty secret file refuses the start with exit 103 before `main` runs. The same program runs when the file has a value. |
 | `grant_verify` | A secret granted for `verify` checks a tag and cannot make one. |
 | `grant_file_uses` | P-256, RSA and ML-DSA-65 keys granted from files sign, each under its own `sign(...)` use. OpenSSL makes the first two keys and checks the RSA signature. |
-| `record_refused` | `hirsel run --record` with a `Secret` grant exits 75 before it reads the secret, enters `main` or touches the tape: a missing secret file gives the same refusal, and an existing tape keeps its bytes. `--set build.recording=true` exits 2 and builds nothing. A program built without recording makes no tape when `HIRSEL_RECORD` is set. |
+| `record_secret` | Development `hirsel run --record` may hold a `Secret`, enters `main`, and writes a tape whose bytes contain neither the supplied secret nor its text encodings. `--set build.recording=true` remains an invalid build setting, and a program built without recording makes no tape when `HIRSEL_RECORD` is set. |
 | `runner_rights` | `runner.secret_rights()`, `dns_right`, `dns_cred` and `bucket_cred` give a program exactly the keys and Creds its launcher passed, each for its own use. A repeated label, another policy, a wrong set or number, a short or truncated descriptor and one meant for another process refuse the start. |
 | `runner_edge` | A supervised TLS front serves a certificate whose key was wrapped under the launcher's KEK. Without the KEK, or with other bytes or another generation, it serves no certificate. |
 | `runner_checkpoint` | A Fleet bucket holder signs a cut with the launcher's checkpoint key for its own tenant only, and gets separate writer and reader Creds. Another public key, a missing tenant and one Cred used twice refuse the start. |
@@ -93,6 +93,6 @@ These have no positive check, because the installed command cannot do them at al
 
 | held | reason |
 |---|---|
-| recording and replaying a run that holds secrets | No recording admits a `Secret` grant or a key the program seals, so this stays held until one does and passes its full synthetic record and replay checks. `record_refused` proves only the refusal of a grant, and the [tape laws](../installed-cli/tape-laws.hirsel) that of a sealed key. A tape would leave out the bytes a `Secret` grant supplies, but it keeps received plaintext and is always [credential-bearing](../../../docs/recording.md#credentials). |
-| sealing a TLS ticket | It needs a PSK made by a TLS handshake. `protocols` and `ticket_only` check only that other keys are refused. |
-| reading an App's bindings through a login context | `hirsel login --local` is not served, so `app_manifest` names the state itself. |
+| replaying a run that holds secrets | Capture now admits a `Secret` grant and keeps its bytes out of the tape. Replay still lacks opaque Secret reconstruction and the changed-program comparator rejects Secret grant frames, so it remains an icebox item. |
+| sealing a TLS ticket | Covered by the positive `ticket_seal` check, which performs a host-derived PSK handshake, seals and opens the ticket, and checks scope and opacity. |
+| reading an App's bindings through a login context | Covered by `app_lifecycle`, which logs into the live dev Catalog and reads the binding through `--context local`. |
