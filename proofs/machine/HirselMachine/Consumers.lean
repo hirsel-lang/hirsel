@@ -1,5 +1,4 @@
 import CheckedIR.AxiomAudit
-import CheckedIR.PowerOfTwoReference
 import HirselMachine.Implements
 import HirselMachine.PowerOfTwo
 import HirselMachine.Projection
@@ -9,9 +8,7 @@ import HirselMachine.Subject
 import HirselMachine.Total
 
 namespace HirselMachine
-open CheckedIR CheckedIR.PowerOfTwo CheckedIR.Borrow X86
-
-open CheckedIR CheckedIR.PowerOfTwo
+open CheckedIR HirselMachine.PowerOfTwo CheckedIR.Borrow X86
 
 load_subject powerSubject "is_power_of_two.json" "member.is_power_of_two"
 

@@ -1,4 +1,5 @@
 import HirselMachine.MachineCode
+import HirselMachine.PowerOfTwoSpec
 import HirselMachine.Sha256
 import HirselMachine.Shared
 

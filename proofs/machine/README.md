@@ -18,7 +18,7 @@ constant test for zero. With `p = x - 1`, it returns whether `p < (x xor p)`, un
 
 ## What is proved
 
-`isPowerOfTwoContract` holds for any evidence that satisfies `CheckedIR.PowerOfTwoTyped`:
+`isPowerOfTwoContract` holds for any evidence that satisfies `HirselMachine.PowerOfTwoTyped`:
 
 - **Refinement.** For every `u64`, the checked IR validates and returns a value `v`. From every
   `Entry`, the code runs exactly 7 instructions and reaches the return address with `v` in RAX and
@@ -288,7 +288,7 @@ end CheckedIR.EvidenceData
 ```
 
 Then, here, build and recheck without Lean's elaborator. Use the Doppio binary that
-`../checked-ir/contracts.json` pins:
+`../../tools/lean/pins.json` pins:
 
 ```bash
 lake build HirselMachine.Build

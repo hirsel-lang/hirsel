@@ -1,4 +1,4 @@
-import CheckedIR.TypedClaim
+import CheckedIR.Spec
 import HirselMachine.Run
 
 /-! What it means for machine code to replace a checked scalar definition, under Hirsel's internal
