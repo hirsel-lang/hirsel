@@ -149,7 +149,7 @@ fn float_input(b: ir.Body, k: u64) -> Option[bool] {
 }
 
 // Whether instruction `k` makes an `f64`, when it makes a float.
-fn float_output(b: ir.Body, k: u64) -> Option[bool] {
+pkg fn float_output(b: ir.Body, k: u64) -> Option[bool] {
     if let Some((op, wide)) = machine.inline_float(b, k) {
         if bank_compare(op) {
             return None
@@ -200,12 +200,15 @@ fn bank_copies(b: ir.Body, reverse: bool) -> BankCopies {
     BankCopies(heads: take heads, links: take links)
 }
 
-// Facts that make a scalar float operation unable to create a NaN. These are
-// deliberately stronger than non-NaN alone where an operation can turn an
-// infinity into a NaN, so a fact is only used when every operand shape needed
-// by the operation is known.
+// What is known of a float. Only an invalid operation makes a NaN out of numbers: opposite
+// infinities added, zero times infinity, 0/0, inf/inf or the root of a negative number. Any other
+// NaN result is an operand's, bit for bit, when that one is quiet. So a result shows only the
+// canonical NaN when its operands do and no operands of these classes make the operation
+// invalid, or the target's own NaN is the canonical one, as AArch64's is.
 type FloatClass: plain {
-    non_nan: bool,
+    // It is a number or the canonical NaN.
+    canonical: bool,
+    // The rest hold of a number and say nothing of a NaN.
     finite: bool,
     nonnegative: bool,
     nonpositive: bool,
@@ -214,7 +217,7 @@ type FloatClass: plain {
 
 fn unknown_float_class() -> FloatClass {
     FloatClass(
-        non_nan: false,
+        canonical: false,
         finite: false,
         nonnegative: false,
         nonpositive: false,
@@ -223,49 +226,22 @@ fn unknown_float_class() -> FloatClass {
 }
 
 fn top_float_class() -> FloatClass {
-    FloatClass(non_nan: true, finite: true, nonnegative: true, nonpositive: true, nonzero: true)
+    FloatClass(canonical: true, finite: true, nonnegative: true, nonpositive: true, nonzero: true)
 }
 
-fn f64_finite_bits(bits: u64) -> bool {
-    bits & 0x7FF0000000000000u64 != 0x7FF0000000000000u64
-}
-
-fn f32_finite_bits(bits: u64) -> bool {
-    bits >> 32 == 0 && bits & 0x7F800000u64 != 0x7F800000u64
-}
-
-fn f64_non_nan_bits(bits: u64) -> bool {
-    bits & 0x000FFFFFFFFFFFFFu64 == 0 || bits & 0x7FF0000000000000u64 != 0x7FF0000000000000u64
-}
-
-fn f32_non_nan_bits(bits: u64) -> bool {
-    bits >> 32 == 0 && (bits & 0x007FFFFFu64 == 0 || bits & 0x7F800000u64 != 0x7F800000u64)
-}
-
-fn f64_class(bits: u64) -> FloatClass {
-    let finite = f64_finite_bits(bits)
-    let non_nan = f64_non_nan_bits(bits)
-    let zero = bits & 0x7FFFFFFFFFFFFFFFu64 == 0
+fn bits_class(bits: u64, wide: bool) -> FloatClass {
+    let (infinity, sign, whole) = if wide {
+        (0x7FF0000000000000u64, 63u64, is_canon_f64(bits))
+    } else {
+        (0x7F800000u64, 31u64, is_canon_f32(bits))
+    }
+    let zero = bits & ((1u64 << sign) - 1) == 0
     FloatClass(
-        non_nan: non_nan,
-        finite: finite,
-        nonnegative: non_nan && (bits >> 63 == 0 || zero),
-        nonpositive: non_nan && (bits >> 63 != 0 || zero),
-        nonzero: non_nan && !zero,
-    )
-}
-
-fn f32_class(bits: u64) -> FloatClass {
-    let word = bits & 0xFFFFFFFFu64
-    let finite = f32_finite_bits(bits)
-    let non_nan = f32_non_nan_bits(bits)
-    let zero = word & 0x7FFFFFFFu64 == 0
-    FloatClass(
-        non_nan: non_nan,
-        finite: finite,
-        nonnegative: non_nan && (word >> 31 == 0 || zero),
-        nonpositive: non_nan && (word >> 31 != 0 || zero),
-        nonzero: non_nan && !zero,
+        canonical: whole,
+        finite: bits & infinity != infinity,
+        nonnegative: bits >> sign & 1 == 0 || zero,
+        nonpositive: bits >> sign & 1 != 0 || zero,
+        nonzero: !zero,
     )
 }
 
@@ -291,7 +267,7 @@ fn class_of(facts: FloatFacts, x: u64, wide: bool) -> FloatClass {
 }
 
 fn same_class(a: FloatClass, b: FloatClass) -> bool {
-    a.non_nan == b.non_nan
+    a.canonical == b.canonical
         && a.finite == b.finite
         && a.nonnegative == b.nonnegative
         && a.nonpositive == b.nonpositive
@@ -300,7 +276,7 @@ fn same_class(a: FloatClass, b: FloatClass) -> bool {
 
 fn meet_class(a: FloatClass, b: FloatClass) -> FloatClass {
     FloatClass(
-        non_nan: a.non_nan && b.non_nan,
+        canonical: a.canonical && b.canonical,
         finite: a.finite && b.finite,
         nonnegative: a.nonnegative && b.nonnegative,
         nonpositive: a.nonpositive && b.nonpositive,
@@ -308,71 +284,70 @@ fn meet_class(a: FloatClass, b: FloatClass) -> FloatClass {
     )
 }
 
-fn add_class(a: FloatClass, b: FloatClass) -> FloatClass {
-    let non_nan = a.finite && b.finite
-        || a.nonnegative && b.nonnegative
-        || a.nonpositive && b.nonpositive
+fn negated_class(a: FloatClass) -> FloatClass {
     FloatClass(
-        non_nan: non_nan,
-        finite: false,
-        nonnegative: non_nan && a.nonnegative && b.nonnegative,
-        nonpositive: non_nan && a.nonpositive && b.nonpositive,
-        nonzero: false,
+        canonical: a.canonical,
+        finite: a.finite,
+        nonnegative: a.nonpositive,
+        nonpositive: a.nonnegative,
+        nonzero: a.nonzero,
     )
 }
 
-fn sub_class(a: FloatClass, b: FloatClass) -> FloatClass {
-    let non_nan = a.finite && b.non_nan
-        || b.finite && a.non_nan
-        || a.nonnegative && b.nonpositive
-        || a.nonpositive && b.nonnegative
-    FloatClass(
-        non_nan: non_nan,
-        finite: false,
-        nonnegative: non_nan && a.nonnegative && b.nonpositive,
-        nonpositive: non_nan && a.nonpositive && b.nonnegative,
-        nonzero: false,
-    )
+// Whether adding numbers of these classes cannot meet two opposite infinities.
+fn sum_valid(a: FloatClass, b: FloatClass) -> bool {
+    a.finite || b.finite || a.nonnegative && b.nonnegative || a.nonpositive && b.nonpositive
 }
 
-fn mul_class(a: FloatClass, b: FloatClass, same: bool) -> FloatClass {
-    let non_nan = a.finite && b.finite
-        || a.finite && a.nonzero && b.non_nan
-        || b.finite && b.nonzero && a.non_nan
-        || same && a.non_nan
+fn product_valid(a: FloatClass, b: FloatClass) -> bool {
+    a.finite && b.finite || a.finite && a.nonzero || b.finite && b.nonzero || a.nonzero && b.nonzero
+}
+
+fn add_class(a: FloatClass, b: FloatClass, same: bool, own: bool) -> FloatClass {
     let nonnegative = a.nonnegative && b.nonnegative
-        || a.nonpositive && b.nonpositive
-        || same && a.non_nan
-    let nonpositive = a.nonnegative && b.nonpositive || a.nonpositive && b.nonnegative
+    let nonpositive = a.nonpositive && b.nonpositive
     FloatClass(
-        non_nan: non_nan,
+        canonical: a.canonical && b.canonical && (own || same || sum_valid(a, b)),
         finite: false,
-        nonnegative: non_nan && nonnegative,
-        nonpositive: non_nan && nonpositive,
+        nonnegative: nonnegative,
+        nonpositive: nonpositive,
+        nonzero: (nonnegative || nonpositive) && (a.nonzero || b.nonzero),
+    )
+}
+
+fn mul_class(a: FloatClass, b: FloatClass, same: bool, own: bool) -> FloatClass {
+    FloatClass(
+        canonical: a.canonical && b.canonical && (own || same || product_valid(a, b)),
+        finite: false,
+        nonnegative: same || a.nonnegative && b.nonnegative || a.nonpositive && b.nonpositive,
+        nonpositive: a.nonnegative && b.nonpositive || a.nonpositive && b.nonnegative,
         nonzero: false,
     )
 }
 
-fn div_class(a: FloatClass, b: FloatClass) -> FloatClass {
-    let non_nan = a.non_nan && b.finite && b.nonzero
-    let nonnegative = a.nonnegative && b.nonnegative || a.nonpositive && b.nonpositive
-    let nonpositive = a.nonnegative && b.nonpositive || a.nonpositive && b.nonnegative
+fn div_class(a: FloatClass, b: FloatClass, own: bool) -> FloatClass {
     FloatClass(
-        non_nan: non_nan,
+        canonical: a.canonical
+            && b.canonical
+            && (own || (a.nonzero || b.nonzero) && (a.finite || b.finite)),
         finite: false,
-        nonnegative: non_nan && nonnegative,
-        nonpositive: non_nan && nonpositive,
+        // One over negative zero is negative infinity.
+        nonnegative: b.nonzero
+            && (a.nonnegative && b.nonnegative || a.nonpositive && b.nonpositive),
+        nonpositive: b.nonzero
+            && (a.nonnegative && b.nonpositive || a.nonpositive && b.nonnegative),
         nonzero: false,
     )
 }
 
-fn float_class(
-    b: ir.Body,
-    k: u64,
-    op: machine.FloatOp,
-    wide: bool,
-    facts: FloatFacts,
-) -> FloatClass {
+// The product is not rounded, so one of finite factors is finite.
+fn fused_class(a: FloatClass, b: FloatClass, c: FloatClass, same: bool, own: bool) -> FloatClass {
+    let mut p = mul_class(a, b, same, own)
+    p.finite = a.finite && b.finite
+    add_class(p, c, false, own)
+}
+
+fn float_class(b: ir.Body, k: u64, facts: FloatFacts, own: bool) -> FloatClass {
     let ir.Call(call: c) = b.insts[k] else {
         return unknown_float_class()
     }
@@ -381,70 +356,80 @@ fn float_class(
     let ir.ByValue(left) = b.args[at] else {
         return unknown_float_class()
     }
-    let left_name = ir.value_name(left)
-    let left_class = class_of(facts, left_name, float_input_wide(op, wide))
-    let right_name: Option[u64] = if machine.float_operands(op) == 2 {
+    let x = ir.value_name(left)
+    let Some((op, wide)) = machine.inline_float(b, k) else {
+        let Some(fused) = machine.lone_pack(b, k) else {
+            return unknown_float_class()
+        }
+        let (ir.ByValue(y), ir.ByValue(z)) = (b.args[at + 1], b.args[at + 2]) else {
+            return unknown_float_class()
+        }
+        let from = machine.fma_wide(fused)
+        return fused_class(
+            class_of(facts, x, from),
+            class_of(facts, ir.value_name(y), from),
+            class_of(facts, ir.value_name(z), from),
+            ir.value_name(y) == x,
+            own,
+        )
+    }
+    let from = float_input_wide(op, wide)
+    let l = class_of(facts, x, from)
+    let mut same = false
+    let r = if machine.float_operands(op) == 2 {
         let ir.ByValue(right) = b.args[at + 1] else {
             return unknown_float_class()
         }
-        Some(ir.value_name(right))
+        same = ir.value_name(right) == x
+        class_of(facts, ir.value_name(right), from)
     } else {
-        None
-    }
-    let right_class = match right_name {
-        Some(x) => class_of(facts, x, float_input_wide(op, wide)),
-        None => unknown_float_class(),
+        l
     }
     match op {
-        machine.FAdd => add_class(left_class, right_class),
-        machine.FSub => sub_class(left_class, right_class),
-        machine.FMul => mul_class(
-            left_class,
-            right_class,
-            match right_name {
-                Some(x) => left_name == x,
-                None => false,
-            },
-        ),
-        machine.FDiv => div_class(left_class, right_class),
+        machine.FAdd => add_class(l, r, same, own),
+        // A number less itself can be one infinity less the same.
+        machine.FSub => add_class(l, negated_class(r), false, own),
+        machine.FMul => mul_class(l, r, same, own),
+        machine.FDiv => div_class(l, r, own),
         machine.FSqrt => FloatClass(
-            non_nan: left_class.non_nan && left_class.nonnegative,
-            finite: left_class.finite && left_class.nonnegative,
-            nonnegative: left_class.non_nan && left_class.nonnegative,
+            canonical: l.canonical && (own || l.nonnegative),
+            finite: l.finite,
+            nonnegative: true,
             nonpositive: false,
-            nonzero: false,
+            nonzero: l.nonzero,
         ),
-        machine.FCanonical
-            | machine.FFloor
+        // The bank holds the operand as it is, and the test comes where the word leaves it.
+        machine.FCanonical => FloatClass(
+            canonical: false,
+            finite: l.finite,
+            nonnegative: l.nonnegative,
+            nonpositive: l.nonpositive,
+            nonzero: l.nonzero,
+        ),
+        machine.FFloor
             | machine.FCeil
             | machine.FTrunc
             | machine.FRound
             | machine.FRoundEven => FloatClass(
-            non_nan: left_class.non_nan,
-            finite: left_class.finite,
-            nonnegative: left_class.nonnegative,
-            nonpositive: left_class.nonpositive,
+            canonical: l.canonical,
+            finite: l.finite,
+            nonnegative: l.nonnegative,
+            nonpositive: l.nonpositive,
             nonzero: false,
         ),
-        machine.FWiden => left_class,
+        machine.FWiden => l,
         machine.FNarrow => FloatClass(
-            non_nan: left_class.non_nan,
+            canonical: l.canonical,
             finite: false,
-            nonnegative: left_class.nonnegative,
-            nonpositive: left_class.nonpositive,
+            nonnegative: l.nonnegative,
+            nonpositive: l.nonpositive,
             nonzero: false,
         ),
-        machine.FFromI64 => FloatClass(
-            non_nan: true,
+        machine.FFromI64
+            | machine.FFromU64 => FloatClass(
+            canonical: true,
             finite: true,
-            nonnegative: false,
-            nonpositive: false,
-            nonzero: false,
-        ),
-        machine.FFromU64 => FloatClass(
-            non_nan: true,
-            finite: true,
-            nonnegative: true,
+            nonnegative: op == machine.FFromU64,
             nonpositive: false,
             nonzero: false,
         ),
@@ -452,40 +437,98 @@ fn float_class(
     }
 }
 
+// Whether the target's own NaN is the canonical one.
+fn own_nan(c: Convention) -> bool {
+    is_arm(c) || c == RuntimeArm
+}
+
+// The float a sign mask clears the sign of, and its width.
+fn magnitude(b: ir.Body, k: u64, masks: List[u8]) -> Option[(u64, u64, bool)] {
+    let ir.Binary(result: r, op: ir.BitAnd, left: x, right: y, ..) = b.insts[k] else {
+        return None
+    }
+    let (l, m) = (ir.value_name(x), ir.value_name(y))
+    let (of, mask) = if masks[m] != 0 {
+        (l, masks[m])
+    } else if masks[l] != 0 {
+        (m, masks[l])
+    } else {
+        return None
+    }
+    Some((ir.value_name(r), of, mask == OBS_F64))
+}
+
+fn set_class(mut facts: FloatFacts, x: u64, wide: bool, c: FloatClass) -> bool {
+    if same_class(class_of(facts, x, wide), c) {
+        return false
+    }
+    if wide {
+        facts.f64[x] = c
+    } else {
+        facts.f32[x] = c
+    }
+    true
+}
+
+fn call_result(b: ir.Body, k: u64) -> Option[u64] {
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let results = b.calls[int.widen(c.id)].results
+    if results.len == 0 {
+        return None
+    }
+    Some(ir.value_name(b.pool[int.widen(results.start)]))
+}
+
 // Monotone greatest-fixed-point propagation of scalar float facts. Constants are
 // seeded to their exact classes before the loop; t >= 1 block parameters and
-// inline float outputs start at top while entry parameters and unknown defs stay
-// at bottom. Because every transfer function and meet is monotone, each update
-// can only move downward in the finite boolean lattice, guaranteeing termination.
-fn float_facts(b: ir.Body) -> FloatFacts {
+// float outputs start at top. A word memory, a caller or a callee gives is a value the
+// program may ask the bits of with no test, so its NaN is canonical already; only the `loose`
+// words read from a slot whose stores wait, a vector's lanes and integer words may hold
+// another. Because every transfer function and meet is monotone, each update can only move
+// downward in the finite boolean lattice, guaranteeing termination.
+fn float_facts(b: ir.Body, loose: List[u64], own: bool) -> FloatFacts {
     let n = ir.names(b)
     let mut facts = unknown_float_facts(n)
     let top = top_float_class()
+    let mut value = unknown_float_class()
+    value.canonical = true
+    let mut masks: List[u8] = ir.empty_list()
+    ir.fill(mut masks, n, 0)
     let mut float_ops: List[u64] = ir.empty_list()
+    let mut magnitudes: List[(u64, u64, bool)] = ir.empty_list()
     for k in 0u64 .. list.len(b.insts) {
         match view b.insts[k] {
             ir.Const(result: r, bits: bits) => {
                 let x = ir.value_name(r)
-                facts.f64[x] = f64_class(bits)
-                facts.f32[x] = f32_class(bits)
-            }
-            ir.Call(
-                call: c,
-            ) => if let Some((op, wide)) = machine.inline_float(b, k) && !bank_compare(op) {
-                let row = view b.calls[int.widen(c.id)]
-                let x = ir.value_name(b.pool[int.widen(row.results.start)])
-                if float_output_wide(op, wide) {
-                    facts.f64[x] = top
-                } else {
-                    facts.f32[x] = top
+                facts.f64[x] = bits_class(bits, true)
+                facts.f32[x] = bits_class(bits, false)
+                if bits == 0x7FFFFFFFFFFFFFFFu64 {
+                    masks[x] = OBS_F64
+                } else if bits == 0x7FFFFFFFu64 {
+                    masks[x] = OBS_F32
                 }
-                ir.push(mut float_ops, k)
+            }
+            ir.Read(result: r, ..) => {
+                facts.f64[ir.value_name(r)] = value
+                facts.f32[ir.value_name(r)] = value
+            }
+            ir.Call(..) => if let Some(wide) = float_output(b, k) {
+                if let Some(x) = call_result(b, k) {
+                    let _ = set_class(mut facts, x, wide, top)
+                    ir.push(mut float_ops, k)
+                }
+            } else if machine.inline_pack(b, k) == None {
+                if let Some(x) = call_result(b, k) {
+                    facts.f64[x] = value
+                    facts.f32[x] = value
+                }
             },
             ir.Literal(..)
                 | ir.Binary(..)
                 | ir.Compare(..)
                 | ir.Place(..)
-                | ir.Read(..)
                 | ir.Locate(..)
                 | ir.Store(..)
                 | ir.Drop(..)
@@ -495,14 +538,29 @@ fn float_facts(b: ir.Body) -> FloatFacts {
     if list.is_empty(float_ops) {
         return take facts
     }
-    for t in 1u64 .. list.len(b.blocks) {
-        for p in 0u64 .. int.widen(b.blocks[t].params.len) {
-            let x = ir.value_name(ir.param(b, t, p))
-            facts.f64[x] = top
-            facts.f32[x] = top
+    for x in loose {
+        facts.f64[x] = unknown_float_class()
+        facts.f32[x] = unknown_float_class()
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        if let Some((x, of, wide)) = magnitude(b, k, masks) {
+            let _ = set_class(mut facts, x, wide, top)
+            ir.push(mut magnitudes, (x, of, wide))
         }
     }
     let rev_copies = bank_copies(b, true)
+    for t in 0u64 .. list.len(b.blocks) {
+        for p in 0u64 .. int.widen(b.blocks[t].params.len) {
+            let x = ir.value_name(ir.param(b, t, p))
+            if t != 0 {
+                facts.f64[x] = top
+                facts.f32[x] = top
+            } else if rev_copies.heads[x] == 0 {
+                facts.f64[x] = value
+                facts.f32[x] = value
+            }
+        }
+    }
     let mut changed = true
     while changed {
         changed = false
@@ -523,35 +581,29 @@ fn float_facts(b: ir.Body) -> FloatFacts {
                     }
                     (v64, v32)
                 }
-                if !same_class(value64, facts.f64[x]) {
-                    facts.f64[x] = value64
-                    changed = true
-                }
-                if !same_class(value32, facts.f32[x]) {
-                    facts.f32[x] = value32
-                    changed = true
-                }
+                let wide = set_class(mut facts, x, true, value64)
+                let single = set_class(mut facts, x, false, value32)
+                changed = changed || wide || single
             }
         }
+        for (x, of, wide) in magnitudes {
+            let from = class_of(facts, of, wide)
+            // The word an integer operation reads has left the bank canonical.
+            let result = FloatClass(
+                canonical: true,
+                finite: from.finite,
+                nonnegative: true,
+                nonpositive: false,
+                nonzero: from.nonzero,
+            )
+            changed = set_class(mut facts, x, wide, result) || changed
+        }
         for k in float_ops {
-            let ir.Call(call: c) = b.insts[k] else {
+            let (Some(x), Some(wide)) = (call_result(b, k), float_output(b, k)) else {
                 continue
             }
-            let Some((op, wide)) = machine.inline_float(b, k) else {
-                continue
-            }
-            let row = view b.calls[int.widen(c.id)]
-            let x = ir.value_name(b.pool[int.widen(row.results.start)])
-            let result = float_class(b, k, op, wide, facts)
-            if float_output_wide(op, wide) {
-                if !same_class(result, facts.f64[x]) {
-                    facts.f64[x] = result
-                    changed = true
-                }
-            } else if !same_class(result, facts.f32[x]) {
-                facts.f32[x] = result
-                changed = true
-            }
+            let result = float_class(b, k, facts, own)
+            changed = set_class(mut facts, x, wide, result) || changed
         }
     }
     take facts
@@ -580,6 +632,8 @@ type DeferredFloatInfo {
     val_obs: List[u8],
     val_deferred_f32: List[bool],
     val_deferred_f64: List[bool],
+    // What is read back from a slot whose stores wait.
+    loose_reads: List[u64],
     has_any: bool
 }
 
@@ -637,6 +691,7 @@ fn deferred_float_stores(b: ir.Body) -> DeferredFloatInfo {
             val_obs: ir.empty_list(),
             val_deferred_f32: ir.empty_list(),
             val_deferred_f64: ir.empty_list(),
+            loose_reads: ir.empty_list(),
             has_any: false,
         )
     }
@@ -1142,11 +1197,18 @@ fn deferred_float_stores(b: ir.Body) -> DeferredFloatInfo {
             }
         }
     }
+    let mut loose_reads: List[u64] = ir.empty_list()
+    for (r, s) in slot_reads {
+        if !escaped[s] {
+            ir.push(mut loose_reads, r)
+        }
+    }
     DeferredFloatInfo(
         store_kind: take store_kind,
         val_obs: take val_obs,
         val_deferred_f32: take val_deferred_f32,
         val_deferred_f64: take val_deferred_f64,
+        loose_reads: take loose_reads,
         has_any: has_any,
     )
 }
@@ -1156,14 +1218,25 @@ fn deferred_float_stores(b: ir.Body) -> DeferredFloatInfo {
 // matching-precision float math or a store to a local non-escaping float-only slot),
 // CANON_F32/CANON_F64 if every reaching definition is either a single-precision-safe
 // constant/from-int or float math of that exact precision, else CANON_UNSAFE (must stay in GPR).
-pkg fn bank_canon(b: ir.Body) -> List[u8] {
-    let (canon, _, _) = bank_canon_with_deferred(b)
-    canon
+pkg fn bank_canon(b: ir.Body, c: Convention) -> List[u8] {
+    let BankNans(tags: take tags, ..) = bank_nans(b, own_nan(c))
+    tags
 }
 
-fn bank_canon_with_deferred(b: ir.Body) -> (List[u8], List[u8], List[bool]) {
+type BankNans {
+    tags: List[u8],
+    deferred_stores: List[u8],
+    deferred_float: List[bool],
+    // What float math may reach, whether or not it can leave another NaN there.
+    math: List[bool],
+}
+
+fn bank_nans(b: ir.Body, own: bool) -> BankNans {
     let n = ir.names(b)
-    let facts = float_facts(b)
+    let deferred = deferred_float_stores(b)
+    let facts = float_facts(b, deferred.loose_reads, own)
+    let mut math: List[bool] = ir.empty_list()
+    ir.fill(mut math, n, false)
     let mut dirty64: List[bool] = ir.empty_list()
     let mut dirty32: List[bool] = ir.empty_list()
     let mut safe64: List[bool] = ir.empty_list()
@@ -1195,8 +1268,8 @@ fn bank_canon_with_deferred(b: ir.Body) -> (List[u8], List[u8], List[bool]) {
                 let x = defs[0]
                 safe64[x] = out_f64
                 safe32[x] = !out_f64
-                let result = class_of(facts, x, out_f64)
-                if !result.non_nan {
+                math[x] = true
+                if !class_of(facts, x, out_f64).canonical {
                     if out_f64 {
                         dirty64[x] = true
                     } else {
@@ -1215,12 +1288,12 @@ fn bank_canon_with_deferred(b: ir.Body) -> (List[u8], List[u8], List[bool]) {
                 | ir.Tick(..) => {}
         }
     }
-    // Each of the four facts can change only once per value. In particular
+    // Each of the five facts can change only once per value. In particular
     // an unsafe, clean input still has to reach every join with dirty math.
     let copies = bank_copies(b, false)
     let mut work: List[u64] = []
     for x in 0u64 .. n {
-        if copies.heads[x] != 0 && (!safe64[x] || !safe32[x] || dirty64[x] || dirty32[x]) {
+        if copies.heads[x] != 0 && (!safe64[x] || !safe32[x] || math[x]) {
             ir.push(mut work, x)
         }
     }
@@ -1232,7 +1305,9 @@ fn bank_canon_with_deferred(b: ir.Body) -> (List[u8], List[u8], List[bool]) {
             if !safe64[from] && safe64[to]
                 || !safe32[from] && safe32[to]
                 || dirty64[from] && !dirty64[to]
-                || dirty32[from] && !dirty32[to] {
+                || dirty32[from] && !dirty32[to]
+                || math[from] && !math[to] {
+                math[to] = math[to] || math[from]
                 safe64[to] = safe64[to] && safe64[from]
                 safe32[to] = safe32[to] && safe32[from]
                 dirty64[to] = dirty64[to] || dirty64[from]
@@ -1243,7 +1318,6 @@ fn bank_canon_with_deferred(b: ir.Body) -> (List[u8], List[u8], List[bool]) {
             }
         }
     }
-    let deferred = deferred_float_stores(b)
     let mut deferred_float: List[bool] = ir.empty_list()
     if deferred.has_any {
         ir.fill(mut deferred_float, n, false)
@@ -1287,7 +1361,12 @@ fn bank_canon_with_deferred(b: ir.Body) -> (List[u8], List[u8], List[bool]) {
         ir.push(mut out, tag)
     }
     let DeferredFloatInfo(store_kind: take store_kind, ..) = take deferred
-    (take out, take store_kind, take deferred_float)
+    BankNans(
+        tags: take out,
+        deferred_stores: take store_kind,
+        deferred_float: take deferred_float,
+        math: take math,
+    )
 }
 
 fn depth_weight(d: u64) -> u64 {
@@ -1446,7 +1525,12 @@ fn float_bank(
         return no_bank()
     }
     let n = live.names
-    let (canon, deferred_stores, deferred_float) = bank_canon_with_deferred(b)
+    let BankNans(
+        tags: take canon,
+        deferred_stores: take deferred_stores,
+        deferred_float: take deferred_float,
+        math: take math,
+    ) = bank_nans(b, own_nan(convention))
     let depths = loop_depths(b)
     let mut must_word: List[bool] = ir.empty_list()
     let mut direct_read: List[bool] = ir.empty_list()
@@ -1455,12 +1539,15 @@ fn float_bank(
     let mut joined: List[bool] = []
     let mut exact: List[bool] = ir.empty_list()
     ir.fill(mut exact, n, false)
+    // How often each float operation runs.
+    let mut made_w: List[u64] = ir.empty_list()
     let mut constant: List[bool] = ir.empty_list()
     let mut edge_w: List[u64] = ir.empty_list()
     ir.fill(mut must_word, n, false)
     ir.fill(mut direct_read, n, false)
     ir.fill(mut direct_float_w, n, 0)
     ir.fill(mut direct_word_w, n, 0)
+    ir.fill(mut made_w, n, 0)
     ir.fill(mut constant, n, false)
     ir.fill(mut edge_w, list.len(b.edges), 1)
     let mut term_uses: List[u64] = []
@@ -1506,8 +1593,11 @@ fn float_bank(
                         }
                     }
                 }
-                if reload && bank_makes(b, k) {
-                    levels[defs[0]].definition = depths[t]
+                if bank_makes(b, k) {
+                    made_w[defs[0]] = w
+                    if reload {
+                        levels[defs[0]].definition = depths[t]
+                    }
                 }
                 if let Some((op, _)) = float && bank_compare(op) {
                     for x in defs {
@@ -1526,7 +1616,10 @@ fn float_bank(
                 for x in uses {
                     if !wide_name(b, x) {
                         let made = !arm && canon[x] != CANON_NONE && canon[x] != CANON_UNSAFE
-                        if machine.pack_shift(op) == None && (whole[x] || made) {
+                        let clean = math[x]
+                            && canon[x] == CANON_NONE
+                            && (list.is_empty(deferred_float) || !deferred_float[x])
+                        if machine.pack_shift(op) == None && (whole[x] || made || clean) {
                             direct_read[x] = true
                             direct_float_w[x] += w
                             if together {
@@ -1783,7 +1876,17 @@ fn float_bank(
     // weights are known, stopping at a source with a safe representation.
     for x in 0u64 .. n {
         let observed = bank_only(canon[x]) || !list.is_empty(joined) && joined[x]
-        if !arm && observed && direct_word_w[x] > 0 {
+        // One test where it is made is cheaper than one at each of several places it leaves from.
+        // A single's also takes two shifts there.
+        let turns = if canon[x] == CANON_F64 {
+            1u64
+        } else {
+            2u64
+        }
+        let often = (canon[x] == CANON_F64 || canon[x] == CANON_F32)
+            && made_w[x] != 0
+            && direct_word_w[x] > made_w[x] * turns
+        if !arm && (often || observed && direct_word_w[x] > 0) {
             exact[x] = true
         }
         if exact[x] && copies.heads[x] != 0 {
