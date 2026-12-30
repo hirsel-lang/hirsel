@@ -813,3 +813,153 @@ fn reader_sync_keeps_every_waiter_until_delivery() {
     assert(map.is_empty(waiters) && channel.depth(b.from) == 0u64)
     round_disarm(take rounds)
 }
+
+// The law is the head: it commits, answers the publisher's asks for rows `late` commits after
+// they were made, and lets a subscriber in `joins` commits after rows were asked away. Every
+// commit changes the one value watched, so from its first image on the subscriber is owed
+// every version, each with the value committed at it.
+@test
+fn rows_that_leave_and_return_lose_no_commit(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    let tables = result.unwrap(install_subs_data(mut db))
+    let reg = result.unwrap(placed(direct_views, 1048576u64))
+    let key = view_key(reg, 0u64)
+    let mut mail = result.unwrap(mailbox(8u64, RowsOnly))
+    let (head, _woken): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let ask = rows_ask()
+    let wanted = latest.handle(ask.cell)
+    mail.rounds.head = Some(take head)
+    mail.rounds.rows = Some(take ask)
+    let (
+        take to,
+        take running,
+    ) = result
+        .unwrap(start_publisher_with_staging(
+        db,
+        false,
+        take reg,
+        arc.new(clone(tables)),
+        take mail,
+        tasks,
+        4194304u64,
+        None,
+        None,
+        None,
+    ))
+    let owner = fixture_owner(to, law_caller(1u64))
+    let mut committed: Map[u64, u64] = map.new()
+    let mut value = 0u64
+    let mut sub = 0u32
+    for late in 0u64 .. 4u64 {
+        let mut asks: List[bool] = list.new()
+        for _ in 0u64 .. late {
+            list.push(mut asks, wants_rows(wanted))
+        }
+        for joins in 0u64 .. 7u64 {
+            // The first subscriber finds no rows, and each later one finds them leaving.
+            let mut unwatched = 0u64
+            while wants_rows(wanted) {
+                unwatched += 1u64
+                assert(unwatched <= 2u64 * UNWATCHED_ROUNDS)
+                let _ = commit_as_head(
+                    mut db,
+                    tables,
+                    to,
+                    wanted,
+                    mut asks,
+                    mut committed,
+                    mut value,
+                )
+            }
+            sub += 1u32
+            let mut seen: Option[u64] = None
+            for step in 0u64 .. joins + 12u64 {
+                if step == joins {
+                    fixture_subscribe(owner, sub, clone(key), no_arg())
+                }
+                let version = commit_as_head(
+                    mut db,
+                    tables,
+                    to,
+                    wanted,
+                    mut asks,
+                    mut committed,
+                    mut value,
+                )
+                while let Ok(take message) = channel.try_receive(owner.inbox) {
+                    let Notice(
+                        e: Updated(Update(version: at, content: Some(take owing), ..)),
+                    ) = publisher_notice(take message) else {
+                        return Error("the publisher sent something other than an image")
+                    }
+                    let Content(content) = view owing.body else {
+                        return Error("the publisher reset the subscriber")
+                    }
+                    for group in content.groups {
+                        assert(group.sub == sub && group.complete == option.is_none(seen))
+                        assert(group_number(
+                            law_group_payload(group).value,
+                            option.unwrap(option.copied(map.get(committed, at))),
+                        ))
+                        seen = Some(at)
+                    }
+                    let _ = channel.try_send(owner.progress, ())
+                    let _ = try_input(owner.post, Drained)
+                }
+                if option.is_some(seen) && seen != Some(version) {
+                    return Error(
+                        "asks \(late) late, join \(joins): commit \(version) never arrived",
+                    )
+                }
+            }
+            if option.is_none(seen) {
+                return Error("asks \(late) late, join \(joins): the subscriber got no image")
+            }
+            fixture_unsubscribe(owner, sub)
+        }
+    }
+    fixture_close(take owner)
+    result.unwrap(send_input(to, Halt))
+    result.unwrap(task.join(take running))
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
+fn wants_rows(wanted: Latest[bool]) -> bool {
+    let rows: bool = latest.read(wanted)
+    rows
+}
+
+fn commit_as_head(
+    mut db: store.Db,
+    tables: Qh,
+    to: PublisherPost,
+    wanted: Latest[bool],
+    mut asks: List[bool],
+    mut committed: Map[u64, u64],
+    mut value: u64,
+) -> u64 waits {
+    value += 1u64
+    set(mut db, tables.t, 0u64, value)
+    let image = store.snapshot(db)
+    let version = store.version(image)
+    map.insert(mut committed, version, value)
+    list.push(mut asks, wants_rows(wanted))
+    let base = if list.remove(mut asks, 0u64) {
+        RowsAt(take image)
+    } else {
+        VersionAt(version)
+    }
+    result.unwrap(send_input(to, Released(durable_release(take base, no_owed()))))
+    publisher_idle(to)
+    version
+}

@@ -174,7 +174,11 @@ fn publisher_of[G: send, H: shareable + inert + send](
                 },
                 StageSnapshot(take newest) => {
                     sweep_publication(mut b.subs, mut state.joined, mut topics)
-                    state.staged = stage_round(b, newest, staging)
+                    state.staged = if list.is_empty(b.subs.by_session.rows) {
+                        None
+                    } else {
+                        stage_round(b, newest, staging)
+                    }
                 },
                 CollectRelease(take answers) => {
                     collect_queue_answers(
@@ -204,6 +208,9 @@ fn publisher_of[G: send, H: shareable + inert + send](
                         }
                     } else {
                         b.base = VersionAt(state.at)
+                        if state.asked == Some(false) {
+                            state.asked = None
+                        }
                     }
                     publish_fences(
                         b.subs,
@@ -213,6 +220,19 @@ fn publisher_of[G: send, H: shareable + inert + send](
                         mut rounds,
                         mut state.cross,
                     )
+                    if let RowsAt(_) = view b.base {
+                        if state.asked == Some(true) {
+                            state.asked = None
+                        } else if option.is_none(state.asked)
+                            && list.is_empty(b.subs.by_session.rows)
+                            && option.is_none(capture) {
+                            state.unwatched += 1u64
+                            if state.unwatched >= UNWATCHED_ROUNDS {
+                                state.unwatched = 0u64
+                                ask_rows(rounds, mut state, false)
+                            }
+                        }
+                    }
                 },
                 ApplyReader(take ready) => {
                     let ReaderRelease(
@@ -324,6 +344,28 @@ fn publisher_of[G: send, H: shareable + inert + send](
                     }
                 },
                 AddBoardSubscription(who, sub, generation, take input, plan) => {
+                    state.unwatched = 0u64
+                    if rows_absent(rounds, state, b.base) {
+                        unpark(mut state.parked, who, Some(sub))
+                        if place_charge_free() < publisher_outcome_reserve() {
+                            let k = owe(mut state.owes, who, state.at)
+                            append_terminal(
+                                mut state.owes.rows[k],
+                                sub,
+                                generation,
+                                Refused(Overloaded),
+                            )
+                            return
+                        }
+                        list.push(
+                            mut state.parked,
+                            ParkedSubscription(who, sub, generation, input: take input, plan),
+                        )
+                        if option.is_none(state.asked) {
+                            ask_rows(rounds, mut state, true)
+                        }
+                        return
+                    }
                     if !reset_replaced_plan(
                         mut topics,
                         mut b.subs,
@@ -389,12 +431,16 @@ fn publisher_of[G: send, H: shareable + inert + send](
                 DropBoardSubscription(who, sub) => match topics {
                     Some(mut active) => event_unsubscribe(mut active, mut b.subs, who, sub),
                     None => {
+                        unpark(mut state.parked, who, Some(sub))
                         let _ = remove_sub(mut b.subs, who, sub)
                     },
                 },
                 LeaveBoard(who) => match topics {
                     Some(mut active) => event_left(mut active, mut b.subs, mut state.joined, who),
-                    None => forget(mut b.subs, mut state.joined, who),
+                    None => {
+                        unpark(mut state.parked, who, None)
+                        forget(mut b.subs, mut state.joined, who)
+                    },
                 },
                 LeaveCrossRow(row_id) => {
                     let mut i = 0u64
@@ -405,7 +451,10 @@ fn publisher_of[G: send, H: shareable + inert + send](
                                 Some(
                                     mut active,
                                 ) => event_left(mut active, mut b.subs, mut state.joined, who),
-                                None => forget(mut b.subs, mut state.joined, who),
+                                None => {
+                                    unpark(mut state.parked, who, None)
+                                    forget(mut b.subs, mut state.joined, who)
+                                },
                             }
                         } else {
                             i += 1u64
@@ -543,6 +592,59 @@ type PublicationState {
     owes: Owes,
     queued: List[QueueDelivery],
     cross: CrossPubBatch,
+    parked: List[ParkedSubscription],
+    asked: Option[bool],
+    unwatched: u64,
+}
+
+type ParkedSubscription: send {
+    who: u64,
+    sub: u32,
+    generation: SubGeneration,
+    input: SubscriptionInput,
+    plan: Option[u64],
+}
+
+// One-shot reads arrive in runs. Rows leave after this many rounds that nobody watched.
+const UNWATCHED_ROUNDS: u64 = 64u64
+
+fn ask_rows(rounds: RoundRegister, mut state: PublicationState, wanted: bool) {
+    if let (Some(rows), Some(to)) = (view rounds.rows, view rounds.head) {
+        state.asked = Some(wanted)
+        latest.publish(
+            rows.cell,
+            if wanted {
+                arc.share(rows.yes)
+            } else {
+                arc.share(rows.no)
+            },
+        )
+        wake_head(to)
+    }
+}
+
+// The head answers each ask with one change of base, so a subscription that comes while
+// rows are leaving waits for the versions that follow and then for the next image.
+fn rows_absent(rounds: RoundRegister, state: PublicationState, base: PublisherBase) -> bool {
+    if option.is_none(rounds.rows) {
+        return false
+    }
+    if let VersionAt(_) = base {
+        true
+    } else {
+        state.asked == Some(false)
+    }
+}
+
+fn unpark(mut parked: List[ParkedSubscription], who: u64, sub: Option[u32]) {
+    let mut i = 0u64
+    while i < list.len(parked) {
+        if parked[i].who == who && (option.is_none(sub) || sub == Some(parked[i].sub)) {
+            let _ = list.remove(mut parked, i)
+        } else {
+            i += 1u64
+        }
+    }
 }
 
 fn next_publication(
@@ -759,6 +861,9 @@ fn run_publisher(
         owes: owes_new(),
         queued: list.new(),
         cross: new_cross_pub_batch(None),
+        parked: list.new(),
+        asked: None,
+        unwatched: 0u64,
     )
     let mut minted = 0u64
     // On a trap, halt the round before dropping the owners or closing the inbox.
@@ -962,6 +1067,22 @@ fn run_publisher(
                     state.at = version
                     state.clock_dirty = true
                     update_board(ApplySnapshot(take newest), mut state, mut rounds)
+                    if option.is_none(state.asked) {
+                        for take ready in replace(mut state.parked, list.new()) {
+                            let ParkedSubscription(
+                                who,
+                                sub,
+                                generation,
+                                input: take input,
+                                plan,
+                            ) = take ready
+                            update_board(
+                                AddBoardSubscription(who, sub, generation, take input, plan),
+                                mut state,
+                                mut rounds,
+                            )
+                        }
+                    }
                 }
             },
             RelayJoined(take pending) => {
