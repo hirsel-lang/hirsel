@@ -301,6 +301,8 @@ class WrappingHInt (α : Type) [HInt α] : Prop extends LawfulHInt α where
   toInt_ofInt_mod : ∀ n : Int, HInt.toInt (HInt.ofInt n : α) % 2 ^ HInt.bits α = n % 2 ^ HInt.bits α
   bits_ofBits : ∀ u : UInt64,
     HInt.toU64Bits (HInt.ofU64Bits (u &&& HInt.mask64 α) : α) = u &&& HInt.mask64 α
+  bits_le : HInt.bits α ≤ 64
+  bits_lt : ∀ a : α, (HInt.toU64Bits a).toNat < 2 ^ HInt.bits α
 
 theorem and_mask (u : UInt64) (k : Nat) (m : UInt64) (h : m.toNat = 2 ^ k - 1) :
     (u &&& m).toNat < 2 ^ k := by
@@ -308,45 +310,61 @@ theorem and_mask (u : UInt64) (k : Nat) (m : UInt64) (h : m.toNat = 2 ^ k - 1) :
   exact Nat.mod_lt _ (Nat.two_pow_pos k)
 
 instance : WrappingHInt UInt8 where
+  bits_le := by decide
+  bits_lt a := by have := a.toNat_lt; simpa [HInt.toU64Bits, HInt.bits] using this
   toInt_ofInt_mod n := by simp [HInt.ofInt, HInt.bits]; omega
   bits_ofBits u := by
     have := and_mask u 8 (HInt.mask64 UInt8) rfl
     generalize u &&& HInt.mask64 UInt8 = v at *
     apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
 instance : WrappingHInt UInt16 where
+  bits_le := by decide
+  bits_lt a := by have := a.toNat_lt; simpa [HInt.toU64Bits, HInt.bits] using this
   toInt_ofInt_mod n := by simp [HInt.ofInt, HInt.bits]; omega
   bits_ofBits u := by
     have := and_mask u 16 (HInt.mask64 UInt16) rfl
     generalize u &&& HInt.mask64 UInt16 = v at *
     apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
 instance : WrappingHInt UInt32 where
+  bits_le := by decide
+  bits_lt a := by have := a.toNat_lt; simpa [HInt.toU64Bits, HInt.bits] using this
   toInt_ofInt_mod n := by simp [HInt.ofInt, HInt.bits]; omega
   bits_ofBits u := by
     have := and_mask u 32 (HInt.mask64 UInt32) rfl
     generalize u &&& HInt.mask64 UInt32 = v at *
     apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
 instance : WrappingHInt UInt64 where
+  bits_le := by decide
+  bits_lt a := a.toNat_lt
   toInt_ofInt_mod n := by simp [HInt.ofInt, HInt.bits]; omega
   bits_ofBits _ := rfl
 instance : WrappingHInt Int8 where
+  bits_le := by decide
+  bits_lt a := Nat.lt_of_le_of_lt (Nat.mod_le _ _) a.toBitVec.isLt
   toInt_ofInt_mod n := by
     simp only [HInt.ofInt, HInt.bits, toInt_i8, Int8.toInt_ofInt]; exact Int.bmod_emod
   bits_ofBits u := by
     have := and_mask u 8 (HInt.mask64 Int8) rfl
     apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
 instance : WrappingHInt Int16 where
+  bits_le := by decide
+  bits_lt a := Nat.lt_of_le_of_lt (Nat.mod_le _ _) a.toBitVec.isLt
   toInt_ofInt_mod n := by
     simp only [HInt.ofInt, HInt.bits, toInt_i16, Int16.toInt_ofInt]; exact Int.bmod_emod
   bits_ofBits u := by
     have := and_mask u 16 (HInt.mask64 Int16) rfl
     apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
 instance : WrappingHInt Int32 where
+  bits_le := by decide
+  bits_lt a := Nat.lt_of_le_of_lt (Nat.mod_le _ _) a.toBitVec.isLt
   toInt_ofInt_mod n := by
     simp only [HInt.ofInt, HInt.bits, toInt_i32, Int32.toInt_ofInt]; exact Int.bmod_emod
   bits_ofBits u := by
     have := and_mask u 32 (HInt.mask64 Int32) rfl
     apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
 instance : WrappingHInt Int64 where
+  bits_le := by decide
+  bits_lt a := Nat.lt_of_le_of_lt (Nat.mod_le _ _) a.toBitVec.isLt
   toInt_ofInt_mod n := by
     simp only [HInt.ofInt, HInt.bits, toInt_i64, Int64.toInt_ofInt]; exact Int.bmod_emod
   bits_ofBits u := by
@@ -377,6 +395,167 @@ theorem bitXor_bits : HInt.toU64Bits (bitXor a b) =
 theorem bitNot_bits : HInt.toU64Bits (bitNot a) =
     ~~~HInt.toU64Bits a &&& HInt.mask64 α := WrappingHInt.bits_ofBits _
 end Wrap
+
+section Turn
+set_option linter.unusedSectionVars false
+variable {α : Type} [HInt α] [WrappingHInt α] {a : α} {n : UInt32}
+
+theorem mask64_toNat : (HInt.mask64 α).toNat = 2 ^ HInt.bits α - 1 := by
+  have le := WrappingHInt.bits_le (α := α)
+  by_cases w : HInt.bits α ≥ 64
+  · have : HInt.bits α = 64 := by omega
+    simp [HInt.mask64, this]
+  · have l : 2 ^ HInt.bits α < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+    have p := Nat.two_pow_pos (HInt.bits α)
+    have b : (HInt.bits α).toUInt64.toNat % 64 = HInt.bits α := by simp; omega
+    have s : ((1 : UInt64) <<< (HInt.bits α).toUInt64).toNat = 2 ^ HInt.bits α := by
+      rw [UInt64.toNat_shiftLeft, b, Nat.shiftLeft_eq]
+      simpa using Nat.mod_eq_of_lt l
+    rw [HInt.mask64, ite_eq_right w,
+      UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, s]; exact p), s]
+    rfl
+theorem and_mask64 {u : UInt64} (h : u.toNat < 2 ^ HInt.bits α) : u &&& HInt.mask64 α = u := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_and, mask64_toNat, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt h]
+
+theorem bits_ofNat {r : Nat} (h : r < 2 ^ HInt.bits α) :
+    (HInt.toU64Bits (HInt.ofU64Bits r.toUInt64 : α)).toNat = r := by
+  have l : r < 2 ^ 64 := Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) (WrappingHInt.bits_le (α := α)))
+  have e : r.toUInt64.toNat = r := by simpa using Nat.mod_eq_of_lt l
+  have k := WrappingHInt.bits_ofBits (α := α) r.toUInt64
+  rw [and_mask64 (by rw [e]; exact h)] at k
+  rw [k, e]
+
+theorem swapBytesAux_acc (x n : Nat) : ∀ k acc,
+    swapBytesAux x n k acc = acc + swapBytesAux x n k 0
+  | 0, acc => by simp [swapBytesAux]
+  | k + 1, acc => by
+    rw [swapBytesAux, swapBytesAux_acc x n k, swapBytesAux, swapBytesAux_acc x n k (0 + _)]; omega
+
+theorem swapBytesAux_lt (x n : Nat) : ∀ k, swapBytesAux x n k 0 < 2 ^ (k * 8)
+  | 0 => by simp [swapBytesAux]
+  | k + 1 => by
+    have h := swapBytesAux_lt x n k
+    rw [swapBytesAux, swapBytesAux_acc, Nat.succ_mul, Nat.pow_add]
+    have b : x / 2 ^ ((n - 1 - k) * 8) % 256 ≤ 255 := Nat.le_of_lt_succ (Nat.mod_lt _ (by decide))
+    have := Nat.mul_le_mul_right (2 ^ (k * 8)) b
+    omega
+
+theorem swapBytesAux_byte (x n : Nat) : ∀ {k j}, j < k →
+    swapBytesAux x n k 0 / 2 ^ (j * 8) % 256 = x / 2 ^ ((n - 1 - j) * 8) % 256
+  | k + 1, j, h => by
+    have l := swapBytesAux_lt x n k
+    rw [swapBytesAux, swapBytesAux_acc, Nat.zero_add]
+    by_cases e : j = k
+    · subst e
+      rw [Nat.mul_comm, Nat.mul_add_div (Nat.two_pow_pos _), Nat.div_eq_of_lt l]
+      simp
+    · have p : 2 ^ (k * 8) = 2 ^ (j * 8) * (256 * 2 ^ ((k - j - 1) * 8)) := by
+        rw [show (256 : Nat) = 2 ^ 8 by rfl, ← Nat.pow_add, ← Nat.pow_add]; congr 1; omega
+      rw [p, Nat.mul_left_comm, Nat.mul_add_div (Nat.two_pow_pos _), Nat.mul_left_comm,
+        Nat.mul_add_mod]
+      exact swapBytesAux_byte x n (by omega)
+
+theorem swapBytes_byte {j : Nat} (h : j < HInt.bits α / 8) :
+    (HInt.toU64Bits (swapBytes a)).toNat / 2 ^ (j * 8) % 256 =
+      (HInt.toU64Bits a).toNat / 2 ^ ((HInt.bits α / 8 - 1 - j) * 8) % 256 := by
+  have l := swapBytesAux_lt (HInt.toU64Bits a).toNat (HInt.bits α / 8) (HInt.bits α / 8)
+  rw [swapBytes, bits_ofNat (Nat.lt_of_lt_of_le l (Nat.pow_le_pow_right (by decide) (by omega)))]
+  exact swapBytesAux_byte _ _ h
+
+theorem reverseBitsAux_acc : ∀ k x acc,
+    reverseBitsAux x k acc = acc * 2 ^ k + reverseBitsAux x k 0
+  | 0, x, acc => by simp [reverseBitsAux]
+  | k + 1, x, acc => by
+    rw [reverseBitsAux, reverseBitsAux_acc k, reverseBitsAux, reverseBitsAux_acc k _ (0 * 2 + _),
+      Nat.pow_succ, Nat.add_mul, Nat.add_mul, Nat.mul_assoc, Nat.mul_comm 2]
+    omega
+
+theorem reverseBitsAux_lt : ∀ k x, reverseBitsAux x k 0 < 2 ^ k
+  | 0, x => by simp [reverseBitsAux]
+  | k + 1, x => by
+    have h := reverseBitsAux_lt k (x / 2)
+    rw [reverseBitsAux, reverseBitsAux_acc, Nat.pow_succ]
+    rcases Nat.mod_two_eq_zero_or_one x with e | e <;> rw [e] <;> omega
+
+theorem reverseBitsAux_bit : ∀ {k j} (x : Nat), j < k →
+    (reverseBitsAux x k 0).testBit j = x.testBit (k - 1 - j)
+  | k + 1, j, x, h => by
+    have l := reverseBitsAux_lt k (x / 2)
+    rw [reverseBitsAux, reverseBitsAux_acc, Nat.zero_mul, Nat.zero_add, Nat.mul_comm]
+    by_cases e : j = k
+    · subst e
+      rw [Nat.testBit_two_pow_mul_add _ l]
+      simp [Nat.testBit_zero]
+    · rw [Nat.testBit_two_pow_mul_add _ l, ite_eq_left (by omega), reverseBitsAux_bit _ (by omega),
+        Nat.testBit_div_two]
+      congr 1; omega
+
+theorem reverseBits_bit {j : Nat} (h : j < HInt.bits α) :
+    (HInt.toU64Bits (reverseBits a)).toNat.testBit j =
+      (HInt.toU64Bits a).toNat.testBit (HInt.bits α - 1 - j) := by
+  rw [reverseBits, bits_ofNat (reverseBitsAux_lt _ _)]
+  exact reverseBitsAux_bit _ h
+
+theorem rotateLeft_zero (z : n.toNat % HInt.bits α = 0) : rotateLeft a n = a := by
+  simp [rotateLeft, z]
+theorem or_shift_lt {s t : UInt64} : (((HInt.toU64Bits a <<< s) &&& HInt.mask64 α) |||
+    HInt.toU64Bits a >>> t).toNat < 2 ^ HInt.bits α := by
+  rw [UInt64.toNat_or, UInt64.toNat_shiftRight]
+  exact Nat.or_lt_two_pow (and_mask _ _ _ mask64_toNat)
+    (Nat.lt_of_le_of_lt (Nat.shiftRight_le _ _) (WrappingHInt.bits_lt a))
+theorem rotateLeft_bits (z : n.toNat % HInt.bits α ≠ 0) : HInt.toU64Bits (rotateLeft a n) =
+    ((HInt.toU64Bits a <<< (n.toNat % HInt.bits α).toUInt64) &&& HInt.mask64 α) |||
+      HInt.toU64Bits a >>> (HInt.bits α - n.toNat % HInt.bits α).toUInt64 := by
+  have k := WrappingHInt.bits_ofBits (α := α)
+    (((HInt.toU64Bits a <<< (n.toNat % HInt.bits α).toUInt64) &&& HInt.mask64 α) |||
+      HInt.toU64Bits a >>> (HInt.bits α - n.toNat % HInt.bits α).toUInt64)
+  rw [and_mask64 or_shift_lt] at k
+  simpa [rotateLeft, z] using k
+theorem rotateRight_zero (z : n.toNat % HInt.bits α = 0) : rotateRight a n = a := by
+  simp [rotateRight, z]
+theorem rotateRight_bits (z : n.toNat % HInt.bits α ≠ 0) : HInt.toU64Bits (rotateRight a n) =
+    ((HInt.toU64Bits a <<< (HInt.bits α - n.toNat % HInt.bits α).toUInt64) &&& HInt.mask64 α) |||
+      HInt.toU64Bits a >>> (n.toNat % HInt.bits α).toUInt64 := by
+  have k := WrappingHInt.bits_ofBits (α := α)
+    (((HInt.toU64Bits a <<< (HInt.bits α - n.toNat % HInt.bits α).toUInt64) &&& HInt.mask64 α) |||
+      HInt.toU64Bits a >>> (n.toNat % HInt.bits α).toUInt64)
+  rw [and_mask64 or_shift_lt] at k
+  simpa [rotateRight, z] using k
+
+theorem toInt_wrappingShr : HInt.toInt (wrappingShr a n) =
+    Int.fdiv (HInt.toInt a) (2 ^ (n.toNat % HInt.bits α)) := by
+  have r := LawfulHInt.inRange_toInt a
+  have e : (Int.ofNat (2 ^ (n.toNat % HInt.bits α))) = 2 ^ (n.toNat % HInt.bits α) := by simp
+  rw [wrappingShr, e]
+  refine LawfulHInt.toInt_ofInt _ ?_
+  have p : (1 : Int) ≤ 2 ^ (n.toNat % HInt.bits α) := Int.pow_pos (by decide)
+  generalize (2 : Int) ^ (n.toNat % HInt.bits α) = q at *
+  simp only [HInt.inRange, decide_eq_true_eq] at *
+  have z : HInt.minVal α ≤ 0 := by
+    unfold HInt.minVal; split
+    · have : (0 : Int) < 2 ^ (HInt.bits α - 1) := Int.pow_pos (by decide)
+      omega
+    · exact Int.le_refl _
+  have m : 0 ≤ HInt.maxVal α := by
+    unfold HInt.maxVal; split
+    · have : (0 : Int) < 2 ^ (HInt.bits α - 1) := Int.pow_pos (by decide)
+      omega
+    · have : (0 : Int) < 2 ^ HInt.bits α := Int.pow_pos (by decide)
+      omega
+  rw [Int.fdiv_eq_ediv_of_nonneg _ (by omega)]
+  by_cases s : 0 ≤ HInt.toInt a
+  · have := Int.ediv_nonneg s (b := q) (by omega)
+    have := Int.ediv_le_self q s
+    omega
+  · have := Int.ediv_neg_of_neg_of_pos (a := HInt.toInt a) (b := q) (by omega) (by omega)
+    have : HInt.toInt a ≤ HInt.toInt a / q := by
+      rw [Int.le_ediv_iff_mul_le (by omega)]
+      have := Int.mul_le_mul_of_nonneg_left p (show 0 ≤ -HInt.toInt a by omega)
+      simp only [Int.neg_mul, Int.mul_one] at this
+      omega
+    omega
+end Turn
 
 section Total
 variable {α : Type} [HInt α] [LawfulHInt α] {a b : α}
