@@ -1242,67 +1242,6 @@
     finish
     host_memory
 
-.section .text.sha256,"ax"
-    keep 21
-    sub sp, sp, #80
-    str x30, [sp, #72]
-    ldp x19, x20, [x0]
-    adds x21, x20, #72
-    b.cs 9f
-    and x21, x21, #-64
-    adds x0, x21, #32
-    b.cs 9f
-    allocate 9f, kept=1
-    str x0, [sp, #64]
-    mov x1, #0
-    cbz x20, 2f
-1:  ldrb w2, [x19, x1]
-    strb w2, [x0, x1]
-    add x1, x1, #1
-    cmp x1, x20
-    b.lo 1b
-2:  mov w3, #128
-    strb w3, [x0, x20]
-    lsl x3, x20, #3
-    rev x3, x3
-    add x4, x0, x21
-    str x3, [x4, #-8]
-    adr x3, .Linitial
-    mov x4, #0
-3:  ldr w5, [x3, x4, lsl #2]
-    str x5, [sp, x4, lsl #3]
-    add x4, x4, #1
-    cmp x4, #8
-    b.lo 3b
-    mov x1, x0
-    mov x0, sp
-    lsr x2, x21, #6
-    bl __hirsel_sha256_blocks
-    ldr x30, [sp, #72]
-    mov x0, #32
-    allocate 8f, zero=0, kept=1
-    mov x19, x0
-    mov x4, #0
-4:  ldr x5, [sp, x4, lsl #3]
-    rev w5, w5
-    str w5, [x19, x4, lsl #2]
-    add x4, x4, #1
-    cmp x4, #8
-    b.lo 4b
-    ldr x0, [sp, #64]
-    release
-    mov x0, x19
-    ldr x30, [sp, #72]
-    add sp, sp, #80
-    finish
-8:  ldr x0, [sp, #64]
-    release
-9:  ldr x30, [sp, #72]
-    add sp, sp, #80
-    allocation_failure
-.Linitial:
-    .word 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
-
 // x19 carries the tagged descriptor, x22 the accepted prefix. Preserve
 // a write error across F_FULLFSYNC, but count no bytes if the flush fails.
 .macro durable_sync

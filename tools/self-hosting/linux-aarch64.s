@@ -2149,7 +2149,7 @@
     mov x0, #0
     finish
 
-// A state word occupies eight bytes in the native inline ABI.
+// The state is eight adjacent u32 words.
 .section .text.sha256_blocks,"ax"
     sub sp, sp, #256
 .Lblock:
@@ -2178,10 +2178,10 @@
     str w5, [x3], #4
     subs w4, w4, #1
     b.ne 2b
-    ldp x9, x10, [x0]
-    ldp x11, x12, [x0, #16]
-    ldp x13, x14, [x0, #32]
-    ldp x15, x16, [x0, #48]
+    ldp w9, w10, [x0]
+    ldp w11, w12, [x0, #8]
+    ldp w13, w14, [x0, #16]
+    ldp w15, w16, [x0, #24]
     mov x3, sp
     adr x4, .Lrounds
     mov w17, #64
@@ -2216,9 +2216,9 @@
     subs w17, w17, #1
     b.ne 3b
     .irp r,9,10,11,12,13,14,15,16
-        ldr w5, [x0, #8*(\r-9)]
+        ldr w5, [x0, #4*(\r-9)]
         add w5, w5, w\r
-        str x5, [x0, #8*(\r-9)]
+        str w5, [x0, #4*(\r-9)]
     .endr
     sub x2, x2, #1
     b .Lblock
@@ -2350,67 +2350,6 @@
     .quad 0x06f067aa72176fba,0x0a637dc5a2c898a6,0x113f9804bef90dae,0x1b710b35131c471b
     .quad 0x28db77f523047d84,0x32caab7b40c72493,0x3c9ebe0a15c9bebc,0x431d67c49c100d4c
     .quad 0x4cc5d4becb3e42b6,0x597f299cfc657e2a,0x5fcb6fab3ad6faec,0x6c44198c4a475817
-
-.section .text.sha256,"ax"
-    keep 21
-    sub sp, sp, #80
-    str x30, [sp, #72]
-    ldp x19, x20, [x0]
-    adds x21, x20, #72
-    b.cs 9f
-    and x21, x21, #-64
-    adds x0, x21, #32
-    b.cs 9f
-    allocate 9f, kept=1
-    str x0, [sp, #64]
-    mov x1, #0
-    cbz x20, 2f
-1:  ldrb w2, [x19, x1]
-    strb w2, [x0, x1]
-    add x1, x1, #1
-    cmp x1, x20
-    b.lo 1b
-2:  mov w3, #128
-    strb w3, [x0, x20]
-    lsl x3, x20, #3
-    rev x3, x3
-    add x4, x0, x21
-    str x3, [x4, #-8]
-    adr x3, .Linitial
-    mov x4, #0
-3:  ldr w5, [x3, x4, lsl #2]
-    str x5, [sp, x4, lsl #3]
-    add x4, x4, #1
-    cmp x4, #8
-    b.lo 3b
-    mov x1, x0
-    mov x0, sp
-    lsr x2, x21, #6
-    .inst 0x94000000
-    ldr x30, [sp, #72]
-    mov x0, #32
-    allocate 8f, zero=0, kept=1
-    mov x19, x0
-    mov x4, #0
-4:  ldr x5, [sp, x4, lsl #3]
-    rev w5, w5
-    str w5, [x19, x4, lsl #2]
-    add x4, x4, #1
-    cmp x4, #8
-    b.lo 4b
-    ldr x0, [sp, #64]
-    release
-    mov x0, x19
-    ldr x30, [sp, #72]
-    add sp, sp, #80
-    finish
-8:  ldr x0, [sp, #64]
-    release
-9:  ldr x30, [sp, #72]
-    add sp, sp, #80
-    allocation_failure
-.Linitial:
-    .word 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
 
 .section .text.ct_barrier,"ax"
     finish
