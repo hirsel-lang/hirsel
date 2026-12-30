@@ -73,6 +73,9 @@ pub type PackOp: plain + key =
     | PackMulF32
     | PackMulAddF32
     | PackMulAddF64
+    // One number in the low lane of each register, a multiply-add of words.
+    | PackFusedF32
+    | PackFusedF64
     | PackMulF64
     | PackDivF32
     | PackDivF64
@@ -262,6 +265,9 @@ fn pack_named(name: String) -> Option[PackOp] {
 
 // How many vectors the operation takes, then how many words.
 pub fn pack_arguments(op: PackOp) -> (u64, u64) {
+    if pack_lone(op) {
+        return (0, 3)
+    }
     if pack_fma(op) {
         return (3, 0)
     }
@@ -269,7 +275,16 @@ pub fn pack_arguments(op: PackOp) -> (u64, u64) {
 }
 
 pub fn pack_fma(op: PackOp) -> bool {
-    op == PackMulAddF32 || op == PackMulAddF64
+    op == PackMulAddF32 || op == PackMulAddF64 || pack_lone(op)
+}
+
+// Whether the operation is on one number in each register, not on lanes.
+pub fn pack_lone(op: PackOp) -> bool {
+    op == PackFusedF32 || op == PackFusedF64
+}
+
+pub fn fma_wide(op: PackOp) -> bool {
+    op == PackMulAddF64 || op == PackFusedF64
 }
 
 // Explicit machine operands. FMA also reads the addend staged in xmm15 or v2.
@@ -349,6 +364,8 @@ pub fn pack_inputs(op: PackOp) -> (u64, u64) {
             | machine.PackMulF32
             | machine.PackMulAddF32
             | machine.PackMulAddF64
+            | machine.PackFusedF32
+            | machine.PackFusedF64
             | machine.PackMulF64
             | machine.PackDivF32
             | machine.PackDivF64
@@ -390,7 +407,7 @@ pub fn pack_inputs(op: PackOp) -> (u64, u64) {
 
 // Whether the result is a vector, not a word.
 pub fn pack_wide(op: PackOp) -> bool {
-    if let PackLow | PackHigh = op {
+    if let PackLow | PackHigh | PackFusedF32 | PackFusedF64 = op {
         false
     } else {
         !pack_masks(op)
@@ -410,6 +427,8 @@ pub fn pack_masks(op: PackOp) -> bool {
 pub fn pack_third(op: PackOp) -> bool {
     if let PackMulAddF32
         | PackMulAddF64
+        | PackFusedF32
+        | PackFusedF64
         | PackMulI32
         | PackLookI8
         | PackMulI8
@@ -455,6 +474,7 @@ pub fn pack_math(op: PackOp) -> Option[bool] {
             | PackMaxF64
             | PackWidenLowF32
             | PackWidenHighF32 => Some(true),
+        PackFusedF32 | PackFusedF64 => None,
         machine.PackZero
             | machine.PackOnes
             | machine.PackAnd
@@ -622,6 +642,8 @@ pub fn pack_reads(op: PackOp) -> Option[bool] {
             | machine.PackMulF32
             | machine.PackMulAddF32
             | machine.PackMulAddF64
+            | machine.PackFusedF32
+            | machine.PackFusedF64
             | machine.PackMulF64
             | machine.PackDivF32
             | machine.PackDivF64
@@ -775,6 +797,8 @@ pub fn pack_shift(op: PackOp) -> Option[u64] {
             | machine.PackMulF32
             | machine.PackMulAddF32
             | machine.PackMulAddF64
+            | machine.PackFusedF32
+            | machine.PackFusedF64
             | machine.PackMulF64
             | machine.PackDivF32
             | machine.PackDivF64
@@ -859,8 +883,61 @@ pub fn pack_call(b: ir.Body, k: u64) -> Option[PackOp] {
     pack_spelled(b, r)
 }
 
-// The operation native code performs on whole vectors in place of instruction `k`.
+// The operation native code performs in vector registers in place of instruction `k`.
 pub fn inline_pack(b: ir.Body, k: u64) -> Option[PackOp] {
+    if let Some(op) = lone_pack(b, k) {
+        return Some(op)
+    }
+    vector_pack(b, k)
+}
+
+// The multiply-add of three words that instruction `k` calls the runtime for.
+pub fn lone_pack(b: ir.Body, k: u64) -> Option[PackOp] {
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let row = view b.calls[int.widen(c.id)]
+    let ir.Runtime(r) = row.callee else {
+        return None
+    }
+    let op = if ir.spelled(b, r, "f64_mul_add") {
+        PackFusedF64
+    } else if ir.spelled(b, r, "f32_mul_add") {
+        PackFusedF32
+    } else {
+        return None
+    }
+    if row.fail != None || row.results.len != 1 || row.args.len != 3 {
+        return None
+    }
+    for i in int.widen(row.args.start) .. ir.end(row.args) {
+        let ir.ByValue(v) = b.args[i] else {
+            return None
+        }
+        if is_wide(b, v) {
+            return None
+        }
+    }
+    Some(op)
+}
+
+// Whether a fused multiply-add may be among the operations of `b`.
+pub fn fuses(b: ir.Body) -> bool {
+    if b.packed.len != 0 {
+        return true
+    }
+    for row in b.calls {
+        if let ir.Runtime(
+            r,
+        ) = row.callee && (ir.spelled(b, r, "f64_mul_add") || ir.spelled(b, r, "f32_mul_add")) {
+            return true
+        }
+    }
+    false
+}
+
+// The operation native code performs on whole vectors in place of instruction `k`.
+pub fn vector_pack(b: ir.Body, k: u64) -> Option[PackOp] {
     if b.packed.len == 0 {
         return None
     }

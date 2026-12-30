@@ -69,6 +69,21 @@ type FusedShape: plain {
     signs: u64,
 }
 
+fn fused_shape(op: machine.PackOp, signs: u64) -> FusedShape {
+    FusedShape(size: 0, scalar: machine.pack_lone(op), wide: machine.fma_wide(op), signs: signs)
+}
+
+// How many bytes of an operand in memory the operation reads.
+fn fused_reads(op: machine.PackOp) -> u64 {
+    if !machine.pack_lone(op) {
+        16
+    } else if machine.fma_wide(op) {
+        8
+    } else {
+        4
+    }
+}
+
 // d = x * y + z with the signs of `shape`. No other register changes.
 fn fused(
     mut a: Asm,
@@ -195,7 +210,7 @@ type FusedRun {
 // The moves and loads from op `j` that only bring operands to a fused operation, and that
 // operation. The run reads every operand from where it was before the first of them.
 fn fused_run(ops: List[machine.Op], j: u64, to: u64) -> Option[FusedRun] {
-    let mut held: Inline[Option[FusedFrom], 16] = [None; 16]
+    let mut held: Inline[Option[(FusedFrom, u64)], 16] = [None; 16]
     let mut dead = 0u64
     let mut k = j
     for _ in 0u64 .. 4 {
@@ -210,7 +225,10 @@ fn fused_run(ops: List[machine.Op], j: u64, to: u64) -> Option[FusedRun] {
             let mut from = [FusedReg(l - 16), FusedReg(r - 16), FusedReg(15)]
             for i in 0u64 .. 3 {
                 if let FusedReg(x) = from[i] {
-                    if let Some(source) = held[int.widen(x)] {
+                    if let Some((source, held_size)) = held[int.widen(x)] {
+                        if held_size < fused_reads(op) {
+                            return None
+                        }
                         from[i] = source
                     }
                 }
@@ -220,25 +238,27 @@ fn fused_run(ops: List[machine.Op], j: u64, to: u64) -> Option[FusedRun] {
             }
             return Some(FusedRun(
                 end: k + 1,
-                shape: FusedShape(
-                    size: 0,
-                    scalar: false,
-                    wide: op == machine.PackMulAddF64,
-                    signs: fused_signs(n),
-                ),
+                shape: fused_shape(op, fused_signs(n)),
                 dst: d - 16,
                 from: from,
                 dead: dead & ~reg_bit(d),
             ))
         }
-        if let machine.MovePack(dst: machine.Reg(t), src: s) = ops[k] {
+        if let Some((t, s, size)) = bank_copy(ops[k]) {
             let source = match s {
-                machine.Reg(r) => if let Some(before) = held[int.widen(r - 16)] {
-                    before
+                machine.Reg(r) => if let Some((before, whole)) = held[int.widen(r - 16)] {
+                    (
+                        before,
+                        if whole < size {
+                            whole
+                        } else {
+                            size
+                        },
+                    )
                 } else {
-                    FusedReg(r - 16)
+                    (FusedReg(r - 16), size)
                 },
-                machine.Slot(slot) => FusedAt(pack_slot(slot)?),
+                machine.Slot(slot) => (FusedAt(pack_slot(slot)?), size),
             }
             held[int.widen(t - 16)] = Some(source)
             dead |= reg_bit(t)
@@ -257,11 +277,29 @@ fn fused_run(ops: List[machine.Op], j: u64, to: u64) -> Option[FusedRun] {
             }
             dead |= reg_bit(machine.R10)
         }
-        held[int.widen(t - 16)] = Some(FusedAt(x))
+        held[int.widen(t - 16)] = Some((FusedAt(x), 16))
         dead |= reg_bit(t)
         k = after
     }
     None
+}
+
+// The vector register `o` fills from another or from the frame, and with how many bytes.
+fn bank_copy(o: machine.Op) -> Option[(u8, machine.Loc, u64)] {
+    let (t, s, size) = if let machine.MovePack(dst: machine.Reg(d), src: s) = o {
+        (d, s, 16u64)
+    } else if let machine.Move(dst: machine.Reg(d), src: s) = o {
+        (d, s, 8u64)
+    } else {
+        return None
+    }
+    if t < 16 {
+        return None
+    }
+    if let machine.Reg(r) = s && r < 16 {
+        return None
+    }
+    Some((t, s, size))
 }
 
 type SignUse: plain {
@@ -272,7 +310,8 @@ type SignUse: plain {
 }
 
 // Every reader of the negation op `j` leaves in `x`, when all are fused operations of that lane
-// type or copies on the way to one, and whether `v` holds the value itself up to the last.
+// type or copies on the way to one, and whether `v` holds the value itself up to the last. A
+// `lone` negation is of the low lane alone, which only a scalar operation reads.
 fn sign_uses(
     p: machine.Plan,
     ins: List[u64],
@@ -282,11 +321,13 @@ fn sign_uses(
     x: u8,
     v: u8,
     wide: bool,
+    lone: bool,
 ) -> Option[(List[SignUse], bool)] {
     let ops = view p.blocks[i].ops
     let mut uses: List[SignUse] = []
     let mut held = reg_bit(x)
-    let mut whole = true
+    // A fused operation reads its addend from XMM15 alone, so `v` cannot stand in for that one.
+    let mut whole = v >= 16 && x != machine.XMM15
     let mut fold = false
     for k in j + 1 .. list.len(ops) {
         let o = ops[k]
@@ -297,10 +338,7 @@ fn sign_uses(
             return None
         }
         let mut writes = scratched(p, ops, k)
-        if let machine.MovePack(
-            dst: machine.Reg(t),
-            src: machine.Reg(s),
-        ) = o && held & reg_bit(s) != 0 {
+        if let Some((t, machine.Reg(s), _)) = bank_copy(o) && held & reg_bit(s) != 0 {
             if t == x && s != x {
                 return None
             }
@@ -320,7 +358,7 @@ fn sign_uses(
                 signs = signs ^ ADDEND_SIGN
             }
             if held & (reg_bit(l) | reg_bit(r) | reg_bit(machine.XMM15)) != 0 {
-                if (op == machine.PackMulAddF64) != wide {
+                if machine.fma_wide(op) != wide || lone && !machine.pack_lone(op) {
                     return None
                 }
                 list.push(mut uses, SignUse(op: k, held: held, signs: signs))
@@ -374,6 +412,8 @@ fn absorb_signs(mut p: machine.Plan, mut scratch: BackendScratch) {
             if let machine.Pack(op: op, ..) = o {
                 negates = negates || op == machine.PackXor
                 fuses = fuses || machine.pack_fma(op)
+            } else if let machine.Float(op: machine.FSub, ..) = o {
+                negates = true
             }
         }
         if !fuses {
@@ -403,12 +443,52 @@ fn absorb_signs(mut p: machine.Plan, mut scratch: BackendScratch) {
     scratch.tail.block = int.U64_MAX
 }
 
-// `p` with its signs folded, for the laws that run plans.
+// `p` with its moves tightened and then its signs folded, for the laws that run plans.
 pkg fn signed_plan(take p: machine.Plan) -> machine.Plan {
     let mut out = take p
+    tighten(mut out)
     let mut scratch = backend_scratch()
     absorb_signs(mut out, mut scratch)
     out
+}
+
+type Negation: plain {
+    dst: u8,
+    of: u8,
+    wide: bool,
+    // Of the low lane alone.
+    lone: bool,
+}
+
+// What `o` negates, by flipping the signs in `f` or by taking the value from a negative zero.
+fn negation(f: HalfFacts, o: machine.Op) -> Option[Negation] {
+    if let machine.Float(op: machine.FSub, wide: w, dst: x, left: l, right: r) = o && x >= 16 {
+        let zero = if w {
+            f.low64
+        } else {
+            f.low32
+        }
+        if zero & reg_bit(l) == 0 {
+            return None
+        }
+        return Some(Negation(dst: x, of: r, wide: w, lone: true))
+    }
+    let machine.Pack(op: machine.PackXor, count: None, dst: x, left: l, right: r) = o else {
+        return None
+    }
+    if x < 16 || l < 16 || r < 16 {
+        return None
+    }
+    let signs = f.sign64 | f.sign32
+    let (v, mask) = if signs & reg_bit(r) != 0 {
+        (l, reg_bit(r))
+    } else {
+        (r, reg_bit(l))
+    }
+    if signs & mask == 0 {
+        return None
+    }
+    Some(Negation(dst: x, of: v, wide: f.sign64 & mask != 0, lone: false))
 }
 
 // A fold shortens the life of the registers it stops reading and lengthens that of `v` only over
@@ -425,34 +505,17 @@ fn absorb_block(
     for j in 0u64 .. list.len(p.blocks[i].ops) {
         let before = f
         f = half_facts_after(p, f, p.blocks[i].ops, j)
-        let machine.Pack(
-            op: machine.PackXor,
-            count: None,
-            dst: x,
-            left: l,
-            right: r,
-        ) = p.blocks[i].ops[j] else {
+        let Some(n) = negation(before, p.blocks[i].ops[j]) else {
             continue
         }
-        if x < 16 || l < 16 || r < 16 {
-            continue
-        }
-        let signs = before.sign64 | before.sign32
-        let (v, mask) = if signs & reg_bit(r) != 0 {
-            (l, reg_bit(r))
-        } else {
-            (r, reg_bit(l))
-        }
-        if signs & mask == 0 {
-            continue
-        }
-        let Some(
-            (uses, whole),
-        ) = sign_uses(p, ins, mut scratch, i, j, x, v, before.sign64 & mask != 0) else {
+        let (x, v) = (n.dst, n.of)
+        let Some((uses, whole)) = sign_uses(p, ins, mut scratch, i, j, x, v, n.wide, n.lone) else {
             continue
         }
         p.blocks[i].ops[j] = if x == v || whole {
             machine.Term
+        } else if n.lone {
+            machine.Move(dst: machine.Reg(x), src: machine.Reg(v))
         } else {
             machine.MovePack(dst: machine.Reg(x), src: machine.Reg(v))
         }
@@ -466,6 +529,10 @@ fn absorb_block(
                 p.blocks[i].ops[
                     use.op
                 ] = machine.MovePack(dst: t, src: machine.Reg(whole_factor(s, from, v)))
+            } else if let machine.Move(dst: t, src: machine.Reg(s)) = p.blocks[i].ops[use.op] {
+                p.blocks[i].ops[
+                    use.op
+                ] = machine.Move(dst: t, src: machine.Reg(whole_factor(s, from, v)))
             } else if let machine.Pack(
                 op: op,
                 count: n,
@@ -520,7 +587,7 @@ fn aim_fused(mut p: machine.Plan, ins: List[u64], mut scratch: BackendScratch, i
             if k - j > FUSED_REACH || leaves_registers(o) || control(o) {
                 break
             }
-            if let machine.MovePack(dst: machine.Reg(e), src: machine.Reg(s)) = o && s == d {
+            if let Some((e, machine.Reg(s), _)) = bank_copy(o) && s == d {
                 found = Some((k, e, machine.Term))
                 break
             }

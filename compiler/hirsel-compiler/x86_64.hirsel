@@ -1070,6 +1070,8 @@ fn target_max(o: machine.Op, v3: bool) -> u64 {
                         | machine.PackMulF32
                         | machine.PackMulAddF32
                         | machine.PackMulAddF64
+                        | machine.PackFusedF32
+                        | machine.PackFusedF64
                         | machine.PackMulF64
                         | machine.PackDivF32
                         | machine.PackDivF64
@@ -1271,7 +1273,6 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.Count(..) => 23,
         machine.Call(sym, _) => match sym {
             member.Slot(_) => 6,
-            member.Runtime(id) if id == direct.F32_MUL_ADD || id == direct.F64_MUL_ADD => 56,
             member.Function(..)
                 | member.Pool(..)
                 | member.Runtime(..) => if save_directory_context(sym) {
@@ -2232,250 +2233,6 @@ fn emit_canon_float(
 ) -> Result[(), EncodeFault] {
     canon_move(mut a, wide, dst, src)?
     open_nan_reg(mut a, at, wide, dst, src - 16, mut nans)
-}
-
-// A scalar fused operation on a v3 target has no call boundary. Follow just
-// the register copies into its three arguments. The bank may still contain
-// noncanonical NaNs: any such argument makes the fused result a NaN, and only
-// the result escapes. The checked call already kills the entire float bank.
-type ScalarFma {
-    call: u64,
-    wide: bool,
-    args: Inline[machine.Loc, 3],
-    signs: u64,
-}
-
-fn fma_temporary(r: u8) -> bool {
-    r < 16 && machine.clobbered(r) && !machine.preserved(r)
-}
-
-fn fma_start(o: machine.Op) -> bool {
-    if let machine.Float(op: machine.FMul, dst: d, ..) | machine.CanonFloat(dst: d, ..) = o {
-        return d < 16
-    }
-    if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = o {
-        return d < 16 && (s >= 18 || d == machine.RDI || d == machine.RSI || d == machine.RDX)
-    }
-    if let machine.Move(dst: machine.Reg(d), src: machine.Slot(_)) = o {
-        return d == machine.RDI || d == machine.RSI || d == machine.RDX
-    }
-    if let machine.Imm(bits: 0x8000000000000000 | 0x80000000, ..) = o {
-        return true
-    }
-    false
-}
-
-// A canonical copy and a plain copy are interchangeable only up to the
-// fused operation, and only at the precision where the copy was made.
-fn fma_copy(o: machine.Op) -> Option[(u8, u8, Option[bool])] {
-    if let machine.CanonFloat(wide: w, dst: d, src: s)
-        | machine.Float(op: machine.FCanonical, wide: w, dst: d, left: s, ..) = o {
-        return Some((d, s, Some(w)))
-    }
-    if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = o {
-        return Some((d, s, None))
-    }
-    None
-}
-
-fn scalar_fma(ops: List[machine.Op], start: u64, end: u64) -> Option[ScalarFma] {
-    let mut source: Inline[Option[machine.Loc], 16] = [None; 16]
-    for r in 0u8 .. 16 {
-        source[int.widen(r)] = Some(machine.Reg(r))
-    }
-    let mut width: Option[bool] = None
-    let mut negated = 0u64
-    // Registers that hold a sign alone.
-    let mut masks = 0u64
-    let mut i = start
-    while i < end {
-        let o = view ops[i]
-        if let machine.Call(member.Runtime(id), _) = o {
-            if id != direct.F32_MUL_ADD && id != direct.F64_MUL_ADD {
-                return None
-            }
-            let wide = id == direct.F64_MUL_ADD
-            let used = reg_bit(machine.RDI) | reg_bit(machine.RSI) | reg_bit(machine.RDX)
-            if width == Some(!wide) || masks & used != 0 {
-                return None
-            }
-            let mut signs = 0u64
-            if (negated & reg_bit(machine.RDI) != 0) != (negated & reg_bit(machine.RSI) != 0) {
-                signs = PRODUCT_SIGN
-            }
-            if negated & reg_bit(machine.RDX) != 0 {
-                signs = signs | ADDEND_SIGN
-            }
-            return Some(ScalarFma(
-                call: i,
-                wide: wide,
-                args: [
-                    source[int.widen(machine.RDI)]?,
-                    source[int.widen(machine.RSI)]?,
-                    source[int.widen(machine.RDX)]?,
-                ],
-                signs: signs,
-            ))
-        }
-        if let machine.Float(op: machine.FMul, wide: w, dst: d, left: l, right: r) = o {
-            if i != start || !fma_temporary(d) || l < 18 || r < 18 {
-                return None
-            }
-            width = Some(w)
-            source[int.widen(d)] = Some(machine.Reg(machine.XMM0))
-        } else if let machine.Move(dst: machine.Reg(d), src: machine.Slot(s)) = o {
-            if !fma_temporary(d) {
-                return None
-            }
-            source[int.widen(d)] = Some(machine.Slot(s))
-            negated = negated & ~reg_bit(d)
-            masks = masks & ~reg_bit(d)
-        } else if let Some((d, s, precision)) = fma_copy(o) {
-            if !fma_temporary(d)
-                || s == machine.XMM0
-                || s == machine.XMM1
-                || masks & reg_bit(s) != 0 {
-                return None
-            }
-            if let Some(w) = precision {
-                if width == Some(!w) {
-                    return None
-                }
-                width = Some(w)
-            }
-            source[int.widen(d)] = if s >= 16 {
-                Some(machine.Reg(s))
-            } else {
-                source[int.widen(s)]
-            }
-            let negative = negated & reg_bit(s) != 0
-            negated = negated & ~reg_bit(d)
-            masks = masks & ~reg_bit(d)
-            if negative {
-                negated = negated | reg_bit(d)
-            }
-        } else if let machine.Imm(dst: d, bits: bits) = o {
-            // Remember a sign flip until we know which argument takes it.
-            if !fma_temporary(d) || bits != SIGN_F64 && bits != SIGN_F32 {
-                return None
-            }
-            let w = bits == SIGN_F64
-            if width == Some(!w) {
-                return None
-            }
-            width = Some(w)
-            masks = masks | reg_bit(d)
-        } else if let machine.Arith(op: machine.Xor, dst: d, src: s) = o {
-            if !fma_temporary(d)
-                || s >= 16
-                || (masks & reg_bit(d) != 0) == (masks & reg_bit(s) != 0) {
-                return None
-            }
-            if masks & reg_bit(d) != 0 {
-                source[int.widen(d)] = source[int.widen(s)]
-                masks = masks & ~reg_bit(d)
-                negated = negated & ~reg_bit(d)
-                if negated & reg_bit(s) != 0 {
-                    negated = negated | reg_bit(d)
-                }
-            }
-            negated = negated ^ reg_bit(d)
-        } else if let machine.ArithImm(op: machine.Xor, dst: d, imm: n) = o {
-            if !fma_temporary(d)
-                || n != int.I32_MIN
-                || width == Some(true)
-                || masks & reg_bit(d) != 0 {
-                return None
-            }
-            width = Some(false)
-            negated = negated ^ reg_bit(d)
-        } else {
-            return None
-        }
-        i = past(ops, i + 1)
-    }
-    None
-}
-
-fn emit_scalar_fma(
-    mut a: Asm,
-    ops: List[machine.Op],
-    at: At,
-    f: ScalarFma,
-    dst: u8,
-    status: bool,
-    mut nans: List[NanStub],
-) -> Result[(), EncodeFault] {
-    let shape = FusedShape(size: 0, scalar: true, wide: f.wide, signs: f.signs)
-    let mut temp = 0u8
-    if let machine.Float(left: l, right: r, ..) = ops[at.op] {
-        let _ = float_result(mut a, machine.FMul, f.wide, 0, l - 16, r - 16)?
-        for i in 0u64 .. 3 {
-            if f.args[i] == machine.Reg(machine.XMM0) {
-                temp = 1
-            }
-        }
-    }
-    // At most three operands come from outside the bank, so the first registers hold them all.
-    let mut from = [FusedReg(0), FusedReg(0), FusedReg(0)]
-    let mut loads = 0u64
-    let mut banked: Option[u8] = None
-    for i in 0u64 .. 3 {
-        match f.args[i] {
-            machine.Reg(r) => {
-                let x = xmm_input(mut a, f.wide, r, temp)?
-                if r < 16 {
-                    temp += 1
-                }
-                from[i] = FusedReg(x)
-                if banked == None {
-                    banked = Some(x)
-                }
-            }
-            machine.Slot(s) => {
-                let Some(x) = pack_slot(s) else {
-                    return Error(Shape(block: at.block, op: at.op))
-                }
-                from[i] = FusedAt(x)
-                loads += 1
-            }
-        }
-    }
-    let d = if dst >= 18 {
-        dst - 16
-    } else if let Some(x) = banked && loads < 2 {
-        x
-    } else {
-        temp
-    }
-    for i in 0u64 .. 3 {
-        if let FusedAt(x) = from[i] && !fused_fits(d, from[0], from[1], from[2]) {
-            fused_load(mut a, shape, temp, x)?
-            from[i] = FusedReg(temp)
-            temp += 1
-        }
-    }
-    fused(mut a, shape, d, from[0], from[1], from[2])?
-    if status {
-        insn(mut a, b"\x31\xd2")?
-    }
-    emit_canon_float(mut a, at, f.wide, dst, d + 16, mut nans)
-}
-
-// Neither the instruction nor the helper it stands for can fail.
-fn past_fma(ops: List[machine.Op], call: u64) -> u64 {
-    let tested = past(ops, call + 1)
-    if tested < list.len(ops) {
-        if let machine.Test(r) = ops[tested] && r == machine.RDX {
-            let left = past(ops, tested + 1)
-            if left < list.len(ops) && flags_dead(ops, left) {
-                if let machine.Branch(cond: machine.NonZero, ..) = ops[left] {
-                    return left + 1
-                }
-            }
-        }
-    }
-    call + 1
 }
 
 fn mov_low32(mut a: Asm, src: u8, dst: u8) -> Result[(), EncodeFault] {
@@ -6318,7 +6075,6 @@ fn encode_entry_with(
     let mut filled: List[u64] = list.with_capacity(n + 1)
     let heads = tight_loops(p)
     let mut need_zeros = false
-    let mut has_scalar_fma = false
     let mut counted = false
     let mut overflow: List[bool] = [false, false]
     let mut wides = if native && lookup != Looped {
@@ -6347,12 +6103,6 @@ fn encode_entry_with(
                 next_run += 1
             }
             running_max += target_max(o, v3)
-            if let machine.Call(
-                member.Runtime(id),
-                _,
-            ) = o && v3 && (id == direct.F32_MUL_ADD || id == direct.F64_MUL_ADD) {
-                has_scalar_fma = true
-            }
             if let machine.Imm(dst: r, ..) = o && r == machine.R10 {
                 divisor = true
             } else if !silent(o) {
@@ -6901,40 +6651,6 @@ fn encode_entry_with(
                         zero = None
                         zero_regs = 0
                         resume = j + 2
-                        continue
-                    }
-                }
-                if has_scalar_fma && j < last && fma_start(o) {
-                    if let Some(f) = scalar_fma(blk.ops, j, last) {
-                        resume = past_fma(blk.ops, f.call)
-                        let mut dst = machine.RAX
-                        let next = past(blk.ops, resume)
-                        if next < last {
-                            if let machine.Move(
-                                dst: machine.Reg(d),
-                                src: machine.Reg(s),
-                            ) = blk.ops[next] && d >= 18 && s == machine.RAX {
-                                if dead_word(p, mut ins, mut scratch, i, next + 1, machine.RAX) {
-                                    dst = d
-                                    resume = next + 1
-                                }
-                            }
-                        }
-                        let status = !dead_word(p, mut ins, mut scratch, i, resume, machine.RDX)
-                        emit_scalar_fma(
-                            mut a,
-                            blk.ops,
-                            At(block: i, op: j),
-                            f,
-                            dst,
-                            status,
-                            mut nans,
-                        )?
-                        held = None
-                        copied = None
-                        stored = None
-                        zero = None
-                        zero_regs = 0
                         continue
                     }
                 }
@@ -8316,24 +8032,6 @@ fn encode_entry_with(
                 continue
             }
             match o {
-                machine.Call(
-                    member.Runtime(id),
-                    _,
-                ) if (a.v3 || a.lookup == Cached)
-                    && (id == direct.F32_MUL_ADD || id == direct.F64_MUL_ADD) => {
-                    open_fma(
-                        mut a,
-                        At(block: i, op: j),
-                        id == direct.F64_MUL_ADD,
-                        None,
-                        0,
-                        0,
-                        mut fmas,
-                        mut nans,
-                    )?
-                    resume = past_fma(blk.ops, j)
-                    continue
-                }
                 machine.Pack(op: fo, dst: d, left: l, right: r, ..) if machine.pack_fma(fo) => {
                     let mut signs = 0u64
                     if let machine.Pack(count: Some(n), ..) = o {
@@ -8346,16 +8044,7 @@ fn encode_entry_with(
                         }
                         keep = live_at(p, ins, mut scratch.tail, i, j + 1)
                     }
-                    open_fma(
-                        mut a,
-                        At(block: i, op: j),
-                        fo == machine.PackMulAddF64,
-                        Some((d, l, r)),
-                        signs,
-                        keep,
-                        mut fmas,
-                        mut nans,
-                    )?
+                    open_fma(mut a, At(block: i, op: j), fo, d, l, r, signs, keep, mut fmas)?
                     continue
                 }
                 machine.Pack(

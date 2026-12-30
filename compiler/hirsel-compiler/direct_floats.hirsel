@@ -66,18 +66,25 @@ fn xmm_partner(b: ir.Body, live: liveness.Live, bank: Bank, k: u64) -> Option[(u
     if !bank.held[dst] {
         return None
     }
-    let (op, _) = machine.inline_float(b, k)?
-    if !bank_math(op) {
-        return None
+    let factors: u64 = if machine.lone_pack(b, k) != None {
+        2
+    } else {
+        let (op, _) = machine.inline_float(b, k)?
+        if !bank_math(op) {
+            return None
+        }
+        if op == machine.FAdd || op == machine.FMul {
+            2
+        } else {
+            1
+        }
     }
     let after = liveness.row_of(live, k)?
     for i in int.widen(row.args.start) .. ir.end(row.args) {
         if let ir.ByValue(v) = b.args[i] {
             let src = ir.value_name(v)
             if bank.held[src] && !liveness.has(live.rows, after, src) {
-                let reuse = i == int.widen(row.args.start)
-                    || op == machine.FAdd
-                    || op == machine.FMul
+                let reuse = i - int.widen(row.args.start) < factors
                 return Some((src, dst, reuse))
             }
         }
@@ -128,6 +135,36 @@ fn float_output_wide(op: machine.FloatOp, wide: bool) -> bool {
 
 fn float_input_wide(op: machine.FloatOp, wide: bool) -> bool {
     op == machine.FNarrow || wide && op != machine.FWiden
+}
+
+// Whether instruction `k` reads its operands as `f64`, when it reads them only as floats.
+fn float_input(b: ir.Body, k: u64) -> Option[bool] {
+    if let Some((op, wide)) = machine.inline_float(b, k) {
+        if from_integer(op) {
+            return None
+        }
+        return Some(float_input_wide(op, wide))
+    }
+    Some(machine.fma_wide(machine.lone_pack(b, k)?))
+}
+
+// Whether instruction `k` makes an `f64`, when it makes a float.
+fn float_output(b: ir.Body, k: u64) -> Option[bool] {
+    if let Some((op, wide)) = machine.inline_float(b, k) {
+        if bank_compare(op) {
+            return None
+        }
+        return Some(float_output_wide(op, wide))
+    }
+    Some(machine.fma_wide(machine.lone_pack(b, k)?))
+}
+
+// Whether instruction `k` makes its result in the bank.
+fn bank_makes(b: ir.Body, k: u64) -> bool {
+    match machine.inline_float(b, k) {
+        Some((op, _)) => bank_math(op),
+        None => machine.lone_pack(b, k) != None,
+    }
 }
 
 // Index the copies made on a control-flow edge by either source (NaN
@@ -884,8 +921,8 @@ fn deferred_float_stores(b: ir.Body) -> DeferredFloatInfo {
                 ir.clear(mut uses)
                 ir.clear(mut defs)
                 ir.operands(b, b.insts[k], mut uses, mut defs)
-                if let Some((op, wide)) = machine.inline_float(b, k) && !from_integer(op) {
-                    let bit = if float_input_wide(op, wide) {
+                if let Some(wide) = float_input(b, k) {
+                    let bit = if wide {
                         OBS_F64
                     } else {
                         OBS_F32
@@ -1150,18 +1187,15 @@ fn bank_canon_with_deferred(b: ir.Body) -> (List[u8], List[u8], List[bool]) {
                 safe64[x] = is_canon_f64(bits)
                 safe32[x] = is_canon_f32(bits)
             }
-            ir.Call(
-                ..,
-            ) => if let Some((op, wide)) = machine.inline_float(b, k) && !bank_compare(op) {
+            ir.Call(..) => if let Some(out_f64) = float_output(b, k) {
                 ir.clear(mut uses)
                 ir.clear(mut defs)
                 ir.operands(b, b.insts[k], mut uses, mut defs)
                 let x = defs[0]
-                let out_f64 = float_output_wide(op, wide)
                 safe64[x] = out_f64
                 safe32[x] = !out_f64
                 let result = class_of(facts, x, out_f64)
-                if !from_integer(op) && !result.non_nan {
+                if !result.non_nan {
                     if out_f64 {
                         dirty64[x] = true
                     } else {
@@ -1402,6 +1436,7 @@ fn float_bank(
                 || (compared || convention == RuntimeArm) && bank_compare(op)
             compared = compared || bank_compare(op)
         }
+        needs_bank = needs_bank || machine.lone_pack(b, k) != None
         if let Some(op) = machine.inline_pack(b, k) && machine.pack_third(op) {
             last = machine.XMM15
         }
@@ -1452,10 +1487,12 @@ fn float_bank(
         for k in int.widen(range.start) .. ir.end(range) {
             let uses = uses_of(operands, k)
             let defs = defs_of(operands, k)
-            if let Some((op, wide)) = machine.inline_float(b, k) {
-                let in_f64 = float_input_wide(op, wide)
+            let float = machine.inline_float(b, k)
+            if float != None || machine.lone_pack(b, k) != None {
+                let input = float_input(b, k)
+                let in_f64 = input == Some(true)
                 for x in uses {
-                    if from_integer(op) {
+                    if input == None {
                         must_word[x] = true
                     } else if ((canon[x] == CANON_F64 || canon[x] == CANON_ONLY_F64) && !in_f64)
                         || ((canon[x] == CANON_F32 || canon[x] == CANON_ONLY_F32) && in_f64) {
@@ -1468,10 +1505,10 @@ fn float_bank(
                         }
                     }
                 }
-                if reload && bank_math(op) {
+                if reload && bank_makes(b, k) {
                     levels[defs[0]].definition = depths[t]
                 }
-                if bank_compare(op) {
+                if let Some((op, _)) = float && bank_compare(op) {
                     for x in defs {
                         must_word[x] = true
                     }

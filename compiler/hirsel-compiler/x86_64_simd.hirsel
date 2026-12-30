@@ -5,8 +5,10 @@ type FmaStub {
     field: u64,
     back: u64,
     row: u32,
-    wide: bool,
-    packed: Option[(u8, u8, u8)],
+    op: machine.PackOp,
+    dst: u8,
+    left: u8,
+    right: u8,
     keep: u64,
 }
 
@@ -72,34 +74,32 @@ pkg fn ask_fma_code() -> Option[List[u8]] {
     Some(replace(mut a.bytes, []))
 }
 
-// d = x * y + xmm15 in every lane with these signs, for vector registers 0 to 15.
-fn fused_lanes(mut a: Asm, wide: bool, signs: u64, d: u8, x: u8, y: u8) -> Result[(), EncodeFault] {
-    let shape = FusedShape(size: 0, scalar: false, wide: wide, signs: signs)
-    fused(mut a, shape, d, FusedReg(x), FusedReg(y), FusedReg(15))
+// d = x * y + xmm15 in every lane of `op` with these signs, for vector registers 0 to 15.
+fn fused_lanes(
+    mut a: Asm,
+    op: machine.PackOp,
+    signs: u64,
+    d: u8,
+    x: u8,
+    y: u8,
+) -> Result[(), EncodeFault] {
+    fused(mut a, fused_shape(op, signs), d, FusedReg(x), FusedReg(y), FusedReg(15))
 }
 
 fn open_fma(
     mut a: Asm,
     at: At,
-    wide: bool,
-    packed: Option[(u8, u8, u8)],
+    op: machine.PackOp,
+    d: u8,
+    x: u8,
+    y: u8,
     signs: u64,
     keep: u64,
     mut stubs: List[FmaStub],
-    mut nans: List[NanStub],
 ) -> Result[(), EncodeFault] {
     let field = fma_guard(mut a)?
     if a.v3 || a.lookup == Cached {
-        if let Some((d, x, y)) = packed {
-            fused_lanes(mut a, wide, signs, d - 16, x - 16, y - 16)?
-        } else {
-            for i in 0u64 .. 3 {
-                xmm_move(mut a, 0x6E, wide, ir.narrow(i), machine.arg_reg(i))?
-            }
-            vex_rr(mut a, 1, 2, wide, 0xA9, 0, 1, 2, None)?
-            insn(mut a, b"\x31\xd2")?
-            emit_canon_float(mut a, at, wide, machine.RAX, machine.XMM0, mut nans)?
-        }
+        fused_lanes(mut a, op, signs, d - 16, x - 16, y - 16)?
     }
     if !a.v3 {
         let row = a.rows[list.len(a.rows) - 1].at
@@ -111,8 +111,10 @@ fn open_fma(
                 field: field,
                 back: back,
                 row: row,
-                wide: wide,
-                packed: packed,
+                op: op,
+                dst: d,
+                left: x,
+                right: y,
                 keep: keep,
             ),
         )
@@ -125,61 +127,61 @@ fn close_fma(mut a: Asm, p: machine.Plan, s: FmaStub) -> Result[(), EncodeFault]
     if a.lookup == Cached {
         probe_fma(mut a, s.field + 4)?
     }
-    let id = if s.wide {
+    let wide = machine.fma_wide(s.op)
+    let id = if wide {
         direct.F64_MUL_ADD
     } else {
         direct.F32_MUL_ADD
     }
     let call = machine.Call(member.Runtime(id), machine.passes(3))
-    if let Some((d, x, y)) = s.packed {
-        let words = s.keep & ALL_REGS & ~HELD_REGS
-        let vectors = s.keep & 0xFFFC0000 & ~reg_bit(d)
-        stack_words(mut a, words, true)?
-        stack_vectors(mut a, vectors, 0x11)?
-        let room = if p.frame == 0 {
-            72u8
-        } else {
-            64u8
-        }
-        sub_rsp(mut a, int.widen(room))?
-        xmm_field_op(mut a, 0x11, x - 16, machine.RSP, 0)?
-        xmm_field_op(mut a, 0x11, y - 16, machine.RSP, 16)?
-        xmm_field_op(mut a, 0x11, 15, machine.RSP, 32)?
-        insn(mut a, b"\x4c\x8d\x54\x24\x10")?
-        let top = list.len(a.bytes)
-        insn(
-            mut a,
-            if s.wide {
-                b"\x49\x83\xea\x08"
-            } else {
-                b"\x49\x83\xea\x04"
-            },
-        )?
-        field_op(mut a, 0x89, machine.R10, machine.RSP, 48)?
-        for i in 0u64 .. 3 {
-            mem_op(
-                mut a,
-                (false, s.wide, [0x8B]),
-                machine.arg_reg(i),
-                machine.R10,
-                ir.narrow(i * 16),
-            )?
-        }
-        op(mut a, p, s.at, call)?
-        field_op(mut a, 0x8B, machine.R10, machine.RSP, 48)?
-        mem_op(mut a, (false, s.wide, [0x89]), machine.RAX, machine.R10, 0)?
-        insn(mut a, b"\x49\x39\xe2")?
-        let done = skip(mut a, 0x74)?
-        jump_back(mut a, top)?
-        land(mut a, done)
-        xmm_field_op(mut a, 0x10, d - 16, machine.RSP, 0)?
-        insn(mut a, b"\x48\x83\xc4")?
-        byte(mut a, room)?
-        stack_vectors(mut a, vectors, 0x10)?
-        stack_words(mut a, words, false)?
+    let words = s.keep & ALL_REGS & ~HELD_REGS
+    let vectors = s.keep & 0xFFFC0000 & ~reg_bit(s.dst)
+    stack_words(mut a, words, true)?
+    stack_vectors(mut a, vectors, 0x11)?
+    let room = if p.frame == 0 {
+        72u8
     } else {
-        op(mut a, p, s.at, call)?
+        64u8
     }
+    sub_rsp(mut a, int.widen(room))?
+    xmm_field_op(mut a, 0x11, s.left - 16, machine.RSP, 0)?
+    xmm_field_op(mut a, 0x11, s.right - 16, machine.RSP, 16)?
+    xmm_field_op(mut a, 0x11, 15, machine.RSP, 32)?
+    // The end of the lanes, which the loop below takes from the last to the first.
+    let end: u8 = if !machine.pack_lone(s.op) {
+        16
+    } else if wide {
+        8
+    } else {
+        4
+    }
+    insn(mut a, b"\x4c\x8d\x54\x24")?
+    byte(mut a, end)?
+    let top = list.len(a.bytes)
+    insn(
+        mut a,
+        if wide {
+            b"\x49\x83\xea\x08"
+        } else {
+            b"\x49\x83\xea\x04"
+        },
+    )?
+    field_op(mut a, 0x89, machine.R10, machine.RSP, 48)?
+    for i in 0u64 .. 3 {
+        mem_op(mut a, (false, wide, [0x8B]), machine.arg_reg(i), machine.R10, ir.narrow(i * 16))?
+    }
+    op(mut a, p, s.at, call)?
+    field_op(mut a, 0x8B, machine.R10, machine.RSP, 48)?
+    mem_op(mut a, (false, wide, [0x89]), machine.RAX, machine.R10, 0)?
+    insn(mut a, b"\x49\x39\xe2")?
+    let done = skip(mut a, 0x74)?
+    jump_back(mut a, top)?
+    land(mut a, done)
+    xmm_field_op(mut a, 0x10, s.dst - 16, machine.RSP, 0)?
+    insn(mut a, b"\x48\x83\xc4")?
+    byte(mut a, room)?
+    stack_vectors(mut a, vectors, 0x10)?
+    stack_words(mut a, words, false)?
     jump_back(mut a, s.back)
 }
 
@@ -635,6 +637,8 @@ fn pack_insns_sse2_ext(
             | machine.PackMulF32
             | machine.PackMulAddF32
             | machine.PackMulAddF64
+            | machine.PackFusedF32
+            | machine.PackFusedF64
             | machine.PackMulF64
             | machine.PackDivF32
             | machine.PackDivF64
@@ -877,6 +881,8 @@ fn pack_insns_v3(
                     | machine.PackMulF32
                     | machine.PackMulAddF32
                     | machine.PackMulAddF64
+                    | machine.PackFusedF32
+                    | machine.PackFusedF64
                     | machine.PackMulF64
                     | machine.PackDivF32
                     | machine.PackDivF64
@@ -1003,6 +1009,8 @@ fn pack_insns_v3(
             | machine.PackMulF32
             | machine.PackMulAddF32
             | machine.PackMulAddF64
+            | machine.PackFusedF32
+            | machine.PackFusedF64
             | machine.PackMulF64
             | machine.PackDivF32
             | machine.PackDivF64
@@ -1197,6 +1205,8 @@ fn pack_insns_v3(
             | machine.PackMulF32
             | machine.PackMulAddF32
             | machine.PackMulAddF64
+            | machine.PackFusedF32
+            | machine.PackFusedF64
             | machine.PackMulF64
             | machine.PackDivF32
             | machine.PackDivF64
@@ -1285,6 +1295,8 @@ fn pack_insns_v3(
                 | machine.PackMulF32
                 | machine.PackMulAddF32
                 | machine.PackMulAddF64
+                | machine.PackFusedF32
+                | machine.PackFusedF64
                 | machine.PackMulF64
                 | machine.PackDivF32
                 | machine.PackDivF64
@@ -2617,6 +2629,12 @@ fn scratched(p: machine.Plan, ops: List[machine.Op], j: u64) -> u64 {
         }
         return writes | reg_bit(machine.XMM0) | reg_bit(machine.XMM1) | third
     }
+    if let machine.Float(..)
+        | machine.FloatAt(..)
+        | machine.CanonFloat(..)
+        | machine.FloatFlags(..) = ops[j] {
+        return writes | reg_bit(machine.XMM0) | reg_bit(machine.XMM1)
+    }
     writes
 }
 
@@ -3791,6 +3809,8 @@ fn ymm_scratch(steps: List[YmmStep]) -> u64 {
                         | machine.PackMulF32
                         | machine.PackMulAddF32
                         | machine.PackMulAddF64
+                        | machine.PackFusedF32
+                        | machine.PackFusedF64
                         | machine.PackMulF64
                         | machine.PackDivF32
                         | machine.PackDivF64
@@ -5287,6 +5307,8 @@ fn ymm_schedule(
                             | machine.PackMulF32
                             | machine.PackMulAddF32
                             | machine.PackMulAddF64
+                            | machine.PackFusedF32
+                            | machine.PackFusedF64
                             | machine.PackMulF64
                             | machine.PackDivF32
                             | machine.PackDivF64
@@ -7419,6 +7441,8 @@ fn scan_ymm(
                             | machine.PackMulF32
                             | machine.PackMulAddF32
                             | machine.PackMulAddF64
+                            | machine.PackFusedF32
+                            | machine.PackFusedF64
                             | machine.PackMulF64
                             | machine.PackDivF32
                             | machine.PackDivF64
