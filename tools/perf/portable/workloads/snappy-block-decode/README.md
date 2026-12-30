@@ -19,24 +19,16 @@ The four rows time declared length, reused-buffer `decode_into`, fresh `decode`,
 and malformed rejection independently. Input loading, hashing, and startup are
 outside each timed window.
 
-## P-core results
+## Decode results
 
-On 2026-12-29, test host 5 core 0 ran five interleaved pairs per row with
-`taskset -c 0`, `performance` during timing and an exit trap restoring
-`powersave`. The kit was the shared compiler kit with
-SHA-256 `4f5223fe7624b2cebce566fb1b318c3f50caed55d088afd38cf041e00a04ae28`.
-Every sample reported 100% `cpu_core` event coverage and `<not counted>` for
-both `cpu_atom` events.
+On 2026-12-30, nine alternating pairs per row were pinned to core 2 on one AMD
+box and one Intel box. These are median `kernel_ns` timings. The `check` pass
+compares exact bytes, declared lengths, all fault classes and destination
+rollback outside the timed loops.
 
-Median Hirsel/`google/snappy` ratios were as follows. The instruction and wall
-ratios are above one when Hirsel used more work or time.
-
-| Row | Instructions | Cycles | Wall time |
-| --- | ---: | ---: | ---: |
-| declared-length | 3.066x | 0.968x | 0.241x |
-| decode-into | 3.109x | 1.121x | 1.226x |
-| decode | 3.332x | 1.285x | 1.440x |
-| malformed-reject | 1.450x | 0.928x | 0.504x |
-
-The complete raw counter and JSON receipt is kept at
-`target/snappy-block-decode-pcore.tsv` in the checkout used for this run.
+| CPU | Row | Hirsel | `google/snappy` | Hirsel / peer |
+| --- | --- | ---: | ---: | ---: |
+| AMD | decode-into | 107.852 ms | 96.614 ms | 1.116x |
+| AMD | decode | 121.737 ms | 109.880 ms | 1.108x |
+| Intel | decode-into | 117.194 ms | 107.506 ms | 1.090x |
+| Intel | decode | 124.813 ms | 104.525 ms | 1.194x |
