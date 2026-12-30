@@ -77,13 +77,15 @@ fn takers(b: ir.Body, names: u64, saves: List[Save], operands: Operands) -> Take
     out
 }
 
-// The names out of their registers, a bit each: `ins` on entry to each block, where every
-// way in has them out and the block needs them, and `now` at the point being followed.
+// Block `t` needs the names of `needs[row[t]..row[t + 1]]`, no more than registers hold.
+// `ins` says of each whether every way into the block has it out of its register, and `now`
+// which names are out at the point being followed, `out` all that were since it entered a block.
 type Stale {
-    words: u64,
+    row: List[u64],
     needs: List[u64],
-    ins: List[u64],
-    now: List[u64],
+    ins: List[bool],
+    now: List[bool],
+    out: List[u64],
     dirty: List[bool],
     changed: bool,
     uses: List[u64],
@@ -96,11 +98,9 @@ fn bit(x: u64) -> u64 {
 
 // Control goes to block `s` with the names of `st.now` out of their registers.
 fn arrive(mut st: Stale, s: u64) {
-    for w in 0u64 .. st.words {
-        let at = s * st.words + w
-        let left = st.ins[at] & st.now[w]
-        if left != st.ins[at] {
-            st.ins[at] = left
+    for i in st.row[s] .. st.row[s + 1] {
+        if st.ins[i] && !st.now[st.needs[i]] {
+            st.ins[i] = false
             if !st.dirty[s] {
                 st.dirty[s] = true
                 st.changed = true
@@ -111,11 +111,9 @@ fn arrive(mut st: Stale, s: u64) {
 
 // The reads on the way to block `s` of each name it expects in a register that has lost it.
 fn read_on_the_way(k: Takers, st: Stale, s: u64, at: u64, mut out: List[Load]) {
-    for w in 0u64 .. st.words {
-        let mut bits = st.now[w] & st.needs[s * st.words + w] & ~st.ins[s * st.words + w]
-        while bits != 0 {
-            read_back(k, w * 64 + int.widen(int.trailing_zeros(bits)), at, mut out)
-            bits = bits & (bits - 1)
+    for i in st.row[s] .. st.row[s + 1] {
+        if st.now[st.needs[i]] && !st.ins[i] {
+            read_back(k, st.needs[i], at, mut out)
         }
     }
 }
@@ -124,12 +122,11 @@ fn read_back(k: Takers, i: u64, at: u64, mut out: List[Load]) {
     ir.push(mut out, Load(at: at, name: k.names[i], slot: k.slots[i]))
 }
 
-fn is_out(st: Stale, i: u64) -> bool {
-    st.now[i / 64] & bit(i) != 0
-}
-
-fn put_back(mut st: Stale, i: u64) {
-    st.now[i / 64] = st.now[i / 64] & ~bit(i)
+fn take_out(mut st: Stale, i: u64) {
+    if !st.now[i] {
+        st.now[i] = true
+        ir.push(mut st.out, i)
+    }
 }
 
 // The names block `t`'s terminator reads itself, rather than passing on an edge.
@@ -179,22 +176,27 @@ fn pass_on(b: ir.Body, k: Takers, failures: List[Option[ir.BlockId]], mut st: St
 }
 
 fn enter_block(mut st: Stale, t: u64) {
-    for w in 0u64 .. st.words {
-        st.now[w] = st.ins[t * st.words + w]
+    for x in st.out {
+        st.now[x] = false
+    }
+    ir.clear(mut st.out)
+    for i in st.row[t] .. st.row[t + 1] {
+        if st.ins[i] {
+            take_out(mut st, st.needs[i])
+        }
     }
 }
 
 fn run(k: Takers, mut st: Stale, j: u64) {
     for i in k.read[j] .. k.read[j + 1] {
-        put_back(mut st, k.reads[i])
+        st.now[k.reads[i]] = false
     }
     lose_registers(k, mut st, j)
 }
 
 fn lose_registers(k: Takers, mut st: Stale, j: u64) {
     for i in k.lose[j] .. k.lose[j + 1] {
-        let x = k.lost[i]
-        st.now[x / 64] = st.now[x / 64] | bit(x)
+        take_out(mut st, k.lost[i])
     }
 }
 
@@ -207,8 +209,8 @@ fn leave_block(b: ir.Body, k: Takers, mut st: Stale, t: u64) {
     let mut kept = 0u64
     for j in 0u64 .. list.len(st.uses) {
         let i = k.ids[st.uses[j]]
-        if i != UNSEEN && is_out(st, i) {
-            put_back(mut st, i)
+        if i != UNSEEN && st.now[i] {
+            st.now[i] = false
             st.uses[kept] = i
             kept += 1
         }
@@ -235,15 +237,15 @@ fn read_block(
     let start: u64 = int.widen(blk.insts.start)
     for j in start .. ir.end(blk.insts) + 1 {
         while put < list.len(puts) && puts[put].block == t && puts[put].at == j - start {
-            idle[put] = is_out(st, k.ids[puts[put].name])
+            idle[put] = st.now[k.ids[puts[put].name]]
             put += 1
         }
         if j == ir.end(blk.insts) {
             break
         }
         for i in k.read[j] .. k.read[j + 1] {
-            if is_out(st, k.reads[i]) {
-                put_back(mut st, k.reads[i])
+            if st.now[k.reads[i]] {
+                st.now[k.reads[i]] = false
                 read_back(k, k.reads[i], j, mut out.insts)
             }
         }
@@ -269,7 +271,7 @@ fn read_block(
         read_on_the_way(k, st, int.widen(edge.target.id), e, mut out.edges)
         for i in int.widen(edge.args.start) .. ir.end(edge.args) {
             let x = k.ids[ir.value_name(b.pool[i])]
-            if x != UNSEEN && is_out(st, x) {
+            if x != UNSEEN && st.now[x] {
                 read_back(k, x, e, mut out.edges)
             }
         }
@@ -323,41 +325,40 @@ fn register_loads(
     }
     let k = takers(b, live.names, saves, operands)
     let n = list.len(b.blocks)
-    let words = (list.len(k.names) + 63) / 64
     let mut st = Stale(
-        words: words,
+        row: list.with_capacity(n + 1),
         needs: ir.empty_list(),
         ins: ir.empty_list(),
         now: ir.empty_list(),
+        out: ir.empty_list(),
         dirty: [],
         changed: true,
         uses: ir.empty_list(),
         edges: ir.empty_list(),
     )
-    ir.fill(mut st.needs, n * words, 0)
-    ir.fill(mut st.now, words, 0)
+    ir.fill(mut st.now, list.len(k.names), false)
     let mut saved: List[u64] = []
     list.fill(mut saved, live.words, 0)
     for x in k.names {
         add_name(mut saved, x)
     }
     for t in 0u64 .. n {
+        ir.push(mut st.row, list.len(st.needs))
         let mut w = liveness.next_word(live, live.entered, t, 0)
         while w < live.words {
             let mut bits = live.entry[t * live.words + w] & saved[w]
             while bits != 0 {
                 let x = w * 64 + int.widen::[u32, u64](int.trailing_zeros(bits))
-                let i = k.ids[x]
-                let at = t * words + i / 64
-                st.needs[at] = st.needs[at] | bit(i)
+                ir.push(mut st.needs, k.ids[x])
                 bits = bits & (bits - 1)
             }
             w = liveness.next_word(live, live.entered, t, w + 1)
         }
     }
-    st.ins = ir.dup(st.needs)
-    for w in 0u64 .. words {
-        st.ins[w] = 0
+    ir.push(mut st.row, list.len(st.needs))
+    ir.fill(mut st.ins, list.len(st.needs), true)
+    for i in 0u64 .. st.row[1] {
+        st.ins[i] = false
     }
     list.fill(mut st.dirty, n, true)
     while st.changed {
