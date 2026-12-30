@@ -1,4 +1,5 @@
 import Hirsel.Model.Seq
+import Hirsel.Model.Map
 
 /-! When each modelled operation succeeds, and what it returns. -/
 
@@ -623,4 +624,41 @@ theorem stringTruncate_ok {s out : String} {n : UInt64}
     stringTruncate s n = pure out := by
   simp only [stringViewUtf8, stringAsBytes] at h o
   simp only [stringTruncate, gt_iff_lt, Nat.not_lt.mpr h, o, ite_false]
+
+section Map
+variable {K V : Type} [BEq K] {m : HMap K V} {k : K} {v : V} {entrySize : Nat} {n : UInt64}
+
+omit [BEq K] in
+theorem mapLen_toNat (h : m.entries.length < 2 ^ 64) : (mapLen m).toNat = m.entries.length := by
+  simp [mapLen]; omega
+omit [BEq K] in
+theorem mapReserve_ok (h : fits entrySize (m.entries.length + n.toNat) = true) :
+    mapReserve entrySize m n = pure m := by
+  simp [mapReserve, h]
+theorem mapInsert_replace {old : V} {es : List (K × V)}
+    (h : replaceEntry m.entries k v = some (old, es)) :
+    mapInsert entrySize m k v = pure ⟨es⟩ := by
+  simp [mapInsert, h]
+theorem mapInsert_new (h : replaceEntry m.entries k v = none)
+    (f : fits entrySize (m.entries.length + 1) = true) :
+    mapInsert entrySize m k v = pure ⟨m.entries ++ [(k, v)]⟩ := by
+  simp [mapInsert, h, f]
+theorem mapInsertPrev_replace {old : V} {es : List (K × V)}
+    (h : replaceEntry m.entries k v = some (old, es)) :
+    mapInsertPrev entrySize m k v = pure (some old, ⟨es⟩) := by
+  simp [mapInsertPrev, h]
+theorem mapInsertPrev_new (h : replaceEntry m.entries k v = none)
+    (f : fits entrySize (m.entries.length + 1) = true) :
+    mapInsertPrev entrySize m k v = pure (none, ⟨m.entries ++ [(k, v)]⟩) := by
+  simp [mapInsertPrev, h, f]
+theorem mapContains_eq_isSome : mapContains m k = (mapGet m k).isSome := by
+  simp only [mapContains, mapGet]
+  induction m.entries with
+  | nil => rfl
+  | cons hd tl ih =>
+    cases hd with | mk k' v' =>
+    simp only [List.any_cons, List.find?_cons]
+    cases (k' == k) <;> simp [ih]
+theorem mapRemove_eq : mapRemove m k = ((removeEntry m.entries k).1, ⟨(removeEntry m.entries k).2⟩) := rfl
+end Map
 end Hirsel.Model

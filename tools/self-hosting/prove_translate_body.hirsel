@@ -1698,7 +1698,7 @@ fn emit_arms(
         if !covered && (i < n || partial) {
             emit_line(mut em, "| _ => do")
             em.indent += 1
-            emit_arms(m, c, plan, mut em, subj, place, rows, i, None, partial)?;
+            emit_arms(m, c, plan, mut em, subj, place, rows, i, None, true)?;
             em.indent -= 1
             all_dead = all_dead && em.dead
         }
@@ -1936,6 +1936,7 @@ fn min_bytes(m: source.syntax.Module, c: check.Checked, ty: u32) -> u64 {
         return 8
     }
     if let types.ListOf(..)
+        | types.MapOf(..)
         | types.BoxOf(..)
         | types.ArcOf(..)
         | types.CallableOf(..) = c.tys[int.widen(ty)] {
@@ -1963,6 +1964,13 @@ fn elem_bytes(m: source.syntax.Module, c: check.Checked, ty: u32) -> u64 {
     match list_elem_ty(c, unwrap_view_box(c, ty)) {
         Some(el) => min_bytes(m, c, el),
         None => 1,
+    }
+}
+
+fn map_entry_bytes(m: source.syntax.Module, c: check.Checked, ty: u32) -> u64 {
+    match types.map_parts(c.tys, unwrap_view_box(c, ty)) {
+        Some((k, v)) => min_bytes(m, c, k) + min_bytes(m, c, v) + 16,
+        None => 16,
     }
 }
 
@@ -3091,6 +3099,167 @@ fn emit_same_words(
     ))
 }
 
+fn emit_map_op(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[String, Refusal] {
+    let at: u64 = int.widen(e.index)
+    let target = c.target[at]
+    let ty = c.types[at]
+    let tok = expr_token(m, e)
+    let exprs = arg_values(m, args)
+    if target == check.MAP_OP_STRONG {
+        return Error(refuse_expr(
+            m,
+            mut em.lines,
+            e,
+            "map",
+            "map.strong depends on a per-run hash seed and is not modelled",
+        ))
+    }
+    if target == check.MAP_OP_GET || target == check.MAP_OP_CONTAINS {
+        let vs = operands(m, c, plan, mut em, exprs)?
+        let lty = lean_type(m, c, plan, ty, tok, mut em.lines)?
+        let op_name = if target == check.MAP_OP_GET {
+            "Hirsel.Model.mapGet"
+        } else {
+            "Hirsel.Model.mapContains"
+        }
+        return Ok(emit_typed(mut em, lty, "\(op_name) \(vs[0]) \(vs[1])"))
+    }
+    let p_m = resolve_place(m, c, plan, mut em, exprs[0])?
+    let map_ty = expr_ty(c, exprs[0])
+    let entry_size = map_entry_bytes(m, c, map_ty)
+    let again = list.contains(mutated_by(m, c, em, exprs), p_m.root)
+    if target == check.MAP_OP_REMOVE {
+        let kv = emit_expr(m, c, plan, mut em, exprs[1])?
+        let old = fresh_tmp(mut em)
+        let next = fresh_tmp(mut em)
+        emit_line(mut em, "let (\(old), \(next)) := Hirsel.Model.mapRemove \(p_m.value) \(kv)")
+        write_place(m, c, plan, mut em, p_m, next, again)
+        return Ok(take old)
+    }
+    if target == check.MAP_OP_RESERVE {
+        let nv = emit_expr(m, c, plan, mut em, exprs[1])?
+        let next = emit_run(mut em, "Hirsel.Model.mapReserve \(entry_size) \(p_m.value) \(nv)")
+        write_place(m, c, plan, mut em, p_m, next, again)
+        return Ok("()")
+    }
+    if target == check.MAP_OP_TRY_RESERVE {
+        let nv = emit_expr(m, c, plan, mut em, exprs[1])?
+        let res = fresh_tmp(mut em)
+        let next = fresh_tmp(mut em)
+        emit_line(
+            mut em, "let (\(res), \(next)) := Hirsel.Model.tryReserve \(entry_size) (\(p_m.value)).entries.length \(nv) h_refusals",
+        )
+        emit_line(mut em, "h_refusals := \(next)")
+        return Ok(take res)
+    }
+    if target == check.MAP_OP_INSERT {
+        let k_raw = emit_expr(m, c, plan, mut em, exprs[1])?
+        let kv = settled(m, c, mut em, k_raw, [exprs[2]])
+        let vv = emit_expr(m, c, plan, mut em, exprs[2])?
+        if ty == types.UNIT {
+            let next = emit_run(
+                mut em, "Hirsel.Model.mapInsert \(entry_size) \(p_m.value) \(kv) \(vv)",
+            )
+            write_place(m, c, plan, mut em, p_m, next, again)
+            return Ok("()")
+        }
+        let old = fresh_tmp(mut em)
+        let next = fresh_tmp(mut em)
+        emit_line(
+            mut em, "let (\(old), \(next)) ← Hirsel.Model.mapInsertPrev \(entry_size) \(p_m.value) \(kv) \(vv)",
+        )
+        write_place(m, c, plan, mut em, p_m, next, again)
+        return Ok(take old)
+    }
+    if target == check.MAP_OP_UPDATE {
+        let k_raw = emit_expr(m, c, plan, mut em, exprs[1])?
+        let kv = settled(m, c, mut em, k_raw, [exprs[2]])
+        let (
+            fn_val,
+            st_init,
+            wb,
+        ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[2], expr_ty(c, exprs[2]))?
+        if slots_overlap_place(wb, p_m) {
+            return Error(refuse_expr(
+                m,
+                mut em.lines,
+                exprs[2],
+                "closure",
+                "map.update closure capture overlaps target map",
+            ))
+        }
+        let res = fresh_tmp(mut em)
+        let next_m = fresh_tmp(mut em)
+        let st_out = fresh_tmp(mut em)
+        if plan.has_refusals {
+            let next_hr = fresh_tmp(mut em)
+            emit_line(
+                mut em, "let (\(res), \(next_m), \(st_out), \(next_hr)) ← Hirsel.Model.mapUpdateRef \(p_m.value) \(kv) \(fn_val) \(st_init) h_refusals",
+            )
+            write_place(m, c, plan, mut em, p_m, next_m, again)
+            write_state_slots(m, c, plan, mut em, wb, st_out)
+            emit_line(mut em, "h_refusals := \(next_hr)")
+        } else {
+            emit_line(
+                mut em, "let (\(res), \(next_m), \(st_out)) ← Hirsel.Model.mapUpdate \(p_m.value) \(kv) \(fn_val) \(st_init)",
+            )
+            write_place(m, c, plan, mut em, p_m, next_m, again)
+            write_state_slots(m, c, plan, mut em, wb, st_out)
+        }
+        return Ok(take res)
+    }
+    if target == check.MAP_OP_UPDATE_OR_INSERT {
+        let k_raw = emit_expr(m, c, plan, mut em, exprs[1])?
+        let kv = settled(m, c, mut em, k_raw, [exprs[2], exprs[3]])
+        let i_raw = emit_expr(m, c, plan, mut em, exprs[2])?
+        let iv = settled(m, c, mut em, i_raw, [exprs[3]])
+        let (
+            fn_val,
+            st_init,
+            wb,
+        ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[3], expr_ty(c, exprs[3]))?
+        if slots_overlap_place(wb, p_m) {
+            return Error(refuse_expr(
+                m,
+                mut em.lines,
+                exprs[3],
+                "closure",
+                "map.update_or_insert closure capture overlaps target map",
+            ))
+        }
+        let res = fresh_tmp(mut em)
+        let next_m = fresh_tmp(mut em)
+        let st_out = fresh_tmp(mut em)
+        if plan.has_refusals {
+            let next_hr = fresh_tmp(mut em)
+            emit_line(
+                mut em, "let (\(res), \(next_m), \(st_out), \(next_hr)) ← Hirsel.Model.mapUpdateOrInsertRef \(entry_size) \(p_m.value) \(kv) \(iv) \(fn_val) \(st_init) h_refusals",
+            )
+            write_place(m, c, plan, mut em, p_m, next_m, again)
+            write_state_slots(m, c, plan, mut em, wb, st_out)
+            emit_line(mut em, "h_refusals := \(next_hr)")
+        } else {
+            emit_line(
+                mut em, "let (\(res), \(next_m), \(st_out)) ← Hirsel.Model.mapUpdateOrInsert \(entry_size) \(p_m.value) \(kv) \(iv) \(fn_val) \(st_init)",
+            )
+            write_place(m, c, plan, mut em, p_m, next_m, again)
+            write_state_slots(m, c, plan, mut em, wb, st_out)
+        }
+        if ty == types.NEVER {
+            em.dead = true
+        }
+        return Ok(take res)
+    }
+    Error(refuse_expr(m, mut em.lines, e, "map", "unsupported Map operation"))
+}
+
 fn emit_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -3111,6 +3280,9 @@ fn emit_call(
     }
     if k == check.FUNCTION && map_bool_get(plan.arc_update_fns, int.widen(target), false) {
         return emit_arc_update(m, c, plan, mut em, int.widen(target), args)
+    }
+    if k == check.MAP_GET || k == check.MAP_INSERT || k == check.MAP_CALL {
+        return emit_map_op(m, c, plan, mut em, e, args)
     }
     let exprs = arg_values(m, args)
     let n = list.len(exprs)
@@ -3266,6 +3438,9 @@ fn emit_call(
     }
     if k == check.LIST_NEW {
         let lty = lean_type(m, c, plan, ty, tok, mut em.lines)?
+        if types.map_parts(c.tys, ty) != None {
+            return Ok(emit_typed(mut em, lty, "Hirsel.Model.HMap.empty"))
+        }
         if n == 0 {
             return Ok(emit_typed(mut em, lty, "[]"))
         }
@@ -3273,6 +3448,16 @@ fn emit_call(
         let tmp = fresh_tmp(mut em)
         emit_line(mut em, "let \(tmp) : \(lty) ← Hirsel.Model.listWithCapacity \(size) \(vals[0])")
         return Ok(take tmp)
+    }
+    if (k == check.LIST_LEN || k == check.LIST_IS_EMPTY)
+        && types.map_parts(c.tys, first_ty) != None {
+        let lty = lean_type(m, c, plan, ty, tok, mut em.lines)?
+        let op_name = if k == check.LIST_LEN {
+            "Hirsel.Model.mapLen"
+        } else {
+            "Hirsel.Model.mapIsEmpty"
+        }
+        return Ok(emit_typed(mut em, lty, "\(op_name) \(vals[0])"))
     }
     if k == check.INLINE_FROM_BYTES {
         let lty = lean_type(m, c, plan, ty, tok, mut em.lines)?
@@ -3931,6 +4116,8 @@ fn emit_expr(
             let v = emit_expr(m, c, plan, mut em, iter)?
             let items = if is_inline_ty(c, expr_ty(c, iter)) {
                 emit_let(mut em, "Hirsel.Model.inlineAsList \(v)")
+            } else if types.map_parts(c.tys, expr_ty(c, iter)) != None {
+                emit_let(mut em, "(\(v)).entries")
             } else {
                 take v
             }
