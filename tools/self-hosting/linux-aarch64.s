@@ -2047,7 +2047,6 @@
     mov x0, #-95
     finish
 
-// A SHA-1 state word occupies eight bytes in the native inline ABI.
 .section .text.sha1_compress,"ax"
     cbz x2, .Lsha1_done
     sub sp, sp, #320
@@ -2074,10 +2073,10 @@
     subs w4, w4, #1
     b.ne .Lsha1_expand
     ldr w5, [x0]
-    ldr w6, [x0, #8]
-    ldr w7, [x0, #16]
-    ldr w8, [x0, #24]
-    ldr w9, [x0, #32]
+    ldr w6, [x0, #4]
+    ldr w7, [x0, #8]
+    ldr w8, [x0, #12]
+    ldr w9, [x0, #16]
     mov x3, sp
     mov w4, #0
 .Lsha1_round:
@@ -2129,19 +2128,19 @@
     b.cc .Lsha1_round
     ldr w10, [x0]
     add w10, w10, w5
-    str x10, [x0]
-    ldr w10, [x0, #8]
+    str w10, [x0]
+    ldr w10, [x0, #4]
     add w10, w10, w6
-    str x10, [x0, #8]
-    ldr w10, [x0, #16]
+    str w10, [x0, #4]
+    ldr w10, [x0, #8]
     add w10, w10, w7
-    str x10, [x0, #16]
-    ldr w10, [x0, #24]
+    str w10, [x0, #8]
+    ldr w10, [x0, #12]
     add w10, w10, w8
-    str x10, [x0, #24]
-    ldr w10, [x0, #32]
+    str w10, [x0, #12]
+    ldr w10, [x0, #16]
     add w10, w10, w9
-    str x10, [x0, #32]
+    str w10, [x0, #16]
     subs x2, x2, #1
     b.ne .Lsha1_block
     add sp, sp, #320
