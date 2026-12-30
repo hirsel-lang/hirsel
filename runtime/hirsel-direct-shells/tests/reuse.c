@@ -885,6 +885,70 @@ static uint8_t concurrent_worker(Context *ctx, void *result, void *input) {
     return 0;
 }
 
+enum { MostWords = 8 };
+static Word argument_words, result_words, results_dropped;
+
+static void fill_words(Word *p, Word n, Word seed) {
+    for (Word i = 0; i < n; ++i) p[i] = seed * 1000 + i + 1;
+}
+
+static void check_words(const Word *p, Word n, Word seed) {
+    for (Word i = 0; i < n; ++i) assert(p[i] == seed * 1000 + i + 1);
+}
+
+static bool drop_argument(Context *ctx, void *value, uint64_t *cursor, HirselCoreWorklist *work) {
+    (void)ctx; (void)value; (void)cursor; (void)work;
+    return true;
+}
+
+static bool drop_words(Context *ctx, void *value, uint64_t *cursor, HirselCoreWorklist *work) {
+    (void)ctx; (void)cursor; (void)work;
+    check_words(value, result_words, *(Word *)value / 1000);
+    ++results_dropped;
+    return true;
+}
+
+static uint8_t answer_words(Context *ctx, void *result, void *input) {
+    Word seed = *(Word *)input / 1000;
+    fill_words(result, result_words, seed + 1);
+    assert(hirsel_core_direct_yield(ctx));
+    check_words(input, argument_words, seed);
+    check_words(result, result_words, seed + 1);
+    return 0;
+}
+
+// Arguments and results of every size on both sides of a task slot's spare room, with
+// neighbours live and slots reused, taken by a join or by a drop.
+static void value_sizes(Context *ctx) {
+    for (argument_words = 1; argument_words <= MostWords; ++argument_words) {
+        for (result_words = 1; result_words <= MostWords; ++result_words) {
+            HirselCoreTaskLayout layout = {{argument_words * 8, 8, argument_words * 8, drop_argument},
+                                           {result_words * 8, 8, result_words * 8, drop_words}};
+            HirselCoreTask *tasks[4];
+            results_dropped = 0;
+            for (Word i = 0; i < 4; ++i) {
+                Word argument[MostWords];
+                fill_words(argument, argument_words, i + 1);
+                HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 65536, argument, answer_words, layout, 0);
+                assert(s.task && !s.status);
+                tasks[i] = s.task;
+            }
+            for (unsigned i = 0; i < 3; ++i) assert(hirsel_core_direct_yield(ctx));
+            for (Word i = 0; i < 4; ++i) {
+                Word answer[MostWords + 1] = {[MostWords] = 7};
+                if (i % 2) {
+                    assert(!hirsel_core_task_drop(ctx, tasks[i]));
+                } else {
+                    HirselCoreJoin j = hirsel_core_join(ctx, tasks[i], answer, 0);
+                    assert(!j.kind && !j.status && !j.causes && answer[MostWords] == 7);
+                    check_words(answer, result_words, i + 2);
+                }
+            }
+            assert(results_dropped == 2);
+        }
+    }
+}
+
 static uint8_t leak_to_parent(Context *ctx, void *result, void *input) {
     Word n = *(Word *)input;
     HirselCoreAllocation a = hirsel_core_alloc(ctx, NULL, n, 16, n, false, 0);
@@ -1279,6 +1343,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     stack_isolation(ctx);
     batch_stack_isolation(ctx);
     concurrent_spawn_reuse(ctx);
+    value_sizes(ctx);
     assert(join(ctx, spawn(ctx, tiny_slab_payers, 0)) == 1);
     freed_by_another_task(ctx);
     live_stacks(ctx);
