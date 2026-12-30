@@ -16,14 +16,175 @@ pub fn text(mut out: Bytes, data: String) -> Result[(), http_client.Error] noall
     append(mut out, string.as_bytes(data))
 }
 
+type ReqSwar {
+    word: u64,
+    mask: u64
+}
+
+type ReqSwar2 {
+    a: ReqSwar,
+    b: ReqSwar
+}
+
+fn req_swar(s: Bytes, at: u64, n: u64) -> ReqSwar noalloc {
+    let mut word = 0u64
+    let mut mask = 0u64
+    for i in 0u64 .. n {
+        let c = int.to_ascii_lower(s[at + i])
+        let m: u64 = if c >= b'a' && c <= b'z' {
+            0xdfu64
+        } else {
+            0xffu64
+        }
+        let shift = i * 8
+        let w: u64 = int.widen(c)
+        word |= w << shift
+        mask |= m << shift
+    }
+    ReqSwar(word, mask)
+}
+
+fn req_swar2(s: Bytes, n1: u64, at2: u64, n2: u64) -> ReqSwar2 noalloc {
+    ReqSwar2(a: req_swar(s, 0, n1), b: req_swar(s, at2, n2))
+}
+
+fn req_word32(s: Bytes, at: u64) -> u32 noalloc {
+    let mut word = 0u32
+    for i in 0u64 .. 4 {
+        let b: u32 = int.widen(s[at + i])
+        let shift: u32 = int.narrow(i * 8)
+        word |= b << shift
+    }
+    word
+}
+
+fn req_word64(s: Bytes, at: u64) -> u64 noalloc {
+    let mut word = 0u64
+    for i in 0u64 .. 8 {
+        let b: u64 = int.widen(s[at + i])
+        word |= b << (i * 8)
+    }
+    word
+}
+
+fn make_digit_pairs() -> Inline[u16, 100] noalloc {
+    let mut pairs: Inline[u16, 100] = [0; 100]
+    for i in 0u64 .. 100 {
+        let hi: u16 = int.widen(b'0' + int.truncate(i / 10))
+        let lo: u16 = int.widen(b'0' + int.truncate(i % 10))
+        pairs[i] = hi | (lo << 8u16)
+    }
+    pairs
+}
+
+const DIGIT_PAIRS: Inline[u16, 100] = make_digit_pairs()
+
+const PAT_REQ_TE: ReqSwar = req_swar(b"te", 0, 2)
+
+const PAT_REQ_HOST: ReqSwar = req_swar(b"host", 0, 4)
+
+const PAT_REQ_EXPECT: ReqSwar2 = req_swar2(b"expect", 4, 2, 4)
+
+const PAT_REQ_TRAILER: ReqSwar2 = req_swar2(b"trailer", 4, 3, 4)
+
+const PAT_REQ_UPGRADE: ReqSwar2 = req_swar2(b"upgrade", 4, 3, 4)
+
+const PAT_REQ_CONNECTION: ReqSwar2 = req_swar2(b"connection", 8, 6, 4)
+
+const PAT_REQ_CONTENT_LENGTH: ReqSwar2 = req_swar2(b"content-length", 8, 6, 8)
+
+const PAT_REQ_TRANSFER_ENCODING: ReqSwar2 = req_swar2(b"transfer-encoding", 8, 8, 8)
+
+const WORD_CONNECT_0: u32 = req_word32(b"CONNECT", 0)
+
+const WORD_CONNECT_3: u32 = req_word32(b"CONNECT", 3)
+
+const WORD_OPTIONS_0: u32 = req_word32(b"OPTIONS", 0)
+
+const WORD_OPTIONS_3: u32 = req_word32(b"OPTIONS", 3)
+
+const WORD_CL_0: u64 = req_word64(b"Content-Length: ", 0)
+
+const WORD_CL_8: u64 = req_word64(b"Content-Length: ", 8)
+
+const REQ_HIGH_BITS: u64 = 0x8080808080808080
+
+fn swar_eq(w: u64, pat: ReqSwar) -> bool noalloc {
+    ((w ^ pat.word) & pat.mask) == 0
+}
+
+fn swar2_eq(w0: u64, w1: u64, pat: ReqSwar2) -> bool noalloc {
+    (((w0 ^ pat.a.word) & pat.a.mask) | ((w1 ^ pat.b.word) & pat.b.mask)) == 0
+}
+
+// True iff every byte is ASCII A-Z, a-z, 0-9, '-', or '.'.
+fn plain_token_word(word: u64) -> bool noalloc {
+    let ascii = word & ~REQ_HIGH_BITS
+    let folded = ascii | 0x2020202020202020
+    let letter = int.wrapping_add(folded, 0x1f1f1f1f1f1f1f1f)
+        & ~int.wrapping_add(folded, 0x0505050505050505)
+    let plain = int.wrapping_add(ascii, 0x5353535353535353)
+        & ~int.wrapping_add(ascii, 0x4646464646464646)
+        & ~int.wrapping_sub(REQ_HIGH_BITS, ascii ^ 0x2f2f2f2f2f2f2f2f)
+    ((letter | plain) & ~word & REQ_HIGH_BITS) == REQ_HIGH_BITS
+}
+
+fn valid_method(mb: Bytes) -> bool noalloc {
+    let n = list.len(mb)
+    if n == 0 {
+        return false
+    }
+    if n == 3 {
+        if int.wrapping_sub(mb[0], b'A') < 26
+            && int.wrapping_sub(mb[1], b'A') < 26
+            && int.wrapping_sub(mb[2], b'A') < 26 {
+            return true
+        }
+    } else if n >= 4 && n <= 8 {
+        let lo: u64 = int.widen(list.word_le::[u32](mb, 0))
+        let hi: u64 = int.widen(list.word_le::[u32](mb, n - 4))
+        if plain_token_word(lo | (hi << 32)) {
+            return true
+        }
+    } else if n > 8 {
+        let last = n - 8
+        let mut i = 0u64
+        let mut all_plain = true
+        while i < last {
+            if !plain_token_word(list.word_le(mb, i)) {
+                all_plain = false
+                break
+            }
+            i += 8
+        }
+        if all_plain && plain_token_word(list.word_le(mb, last)) {
+            return true
+        }
+    }
+    for c in mb {
+        if !http1.token(c) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn reserved(name: Bytes) -> bool noalloc {
     match list.len(name) {
-        4 => http1.equal_ascii_lower(name, string.as_bytes("host")),
-        6 => http1.equal_ascii_lower(name, string.as_bytes("expect")),
-        7 => http1.equal_ascii_lower(name, string.as_bytes("trailer"))
-            || http1.equal_ascii_lower(name, string.as_bytes("upgrade")),
-        14 => http1.equal_ascii_lower(name, string.as_bytes("content-length")),
-        17 => http1.equal_ascii_lower(name, string.as_bytes("transfer-encoding")),
+        4 => swar_eq(int.widen(list.word_le::[u32](name, 0)), PAT_REQ_HOST),
+        6 => swar2_eq(
+            int.widen(list.word_le::[u32](name, 0)),
+            int.widen(list.word_le::[u32](name, 2)),
+            PAT_REQ_EXPECT,
+        ),
+        7 => {
+            let w0: u64 = int.widen(list.word_le::[u32](name, 0))
+            let w1: u64 = int.widen(list.word_le::[u32](name, 3))
+            swar2_eq(w0, w1, PAT_REQ_TRAILER) || swar2_eq(w0, w1, PAT_REQ_UPGRADE)
+        },
+        14 => swar2_eq(list.word_le(name, 0), list.word_le(name, 6), PAT_REQ_CONTENT_LENGTH),
+        17 => swar2_eq(list.word_le(name, 0), list.word_le(name, 8), PAT_REQ_TRANSFER_ENCODING)
+            && ((name[16] ^ b'g') & 0xdfu8) == 0,
         _ => false,
     }
 }
@@ -32,83 +193,222 @@ fn head_room(out: Bytes) -> u64 noalloc {
     list.capacity(out) - list.len(out)
 }
 
+// True iff every byte is printable ASCII (0x20..=0x7e).
+fn plain_value_word(word: u64) -> bool noalloc {
+    let low = word & ~REQ_HIGH_BITS
+    (
+        int.wrapping_add(low, 0x6060606060606060)
+            & ~int.wrapping_add(low, 0x0101010101010101)
+            & ~word
+            & REQ_HIGH_BITS
+    )
+        == REQ_HIGH_BITS
+}
+
+fn valid_field_fast(name: Bytes, value: Bytes) -> bool noalloc {
+    let nn = list.len(name)
+    if nn == 0 {
+        return false
+    }
+    let name_ok = if nn >= 16 {
+        let a16: Simd[u8, 16] = simd.splat(b'a')
+        let alpha_span16: Simd[u8, 16] = simd.splat(26)
+        let zero16: Simd[u8, 16] = simd.splat(b'0')
+        let digit_span16: Simd[u8, 16] = simd.splat(10)
+        let lower16: Simd[u8, 16] = simd.splat(0x20)
+        let hyphen16: Simd[u8, 16] = simd.splat(b'-')
+        let last = nn - 16
+        let mut i = 0u64
+        let mut ok = true
+        while i < last {
+            let chunk: Simd[u8, 16] = list.lanes(name, i)
+            let alpha = simd.lt(simd.wrapping_sub(chunk | lower16, a16), alpha_span16)
+            let digit = simd.lt(simd.wrapping_sub(chunk, zero16), digit_span16)
+            let fast = alpha | digit | simd.eq(chunk, hyphen16)
+            if (simd.bitmask(fast) ^ 0xffffu64) != 0 {
+                ok = false
+                break
+            }
+            i += 16
+        }
+        if ok {
+            let tail: Simd[u8, 16] = list.lanes(name, last)
+            let alpha = simd.lt(simd.wrapping_sub(tail | lower16, a16), alpha_span16)
+            let digit = simd.lt(simd.wrapping_sub(tail, zero16), digit_span16)
+            let fast = alpha | digit | simd.eq(tail, hyphen16)
+            (simd.bitmask(fast) ^ 0xffffu64) == 0
+        } else {
+            false
+        }
+    } else if nn >= 8 {
+        plain_token_word(list.word_le(name, 0)) && plain_token_word(list.word_le(name, nn - 8))
+    } else if nn >= 4 {
+        let lo: u64 = int.widen(list.word_le::[u32](name, 0))
+        let hi: u64 = int.widen(list.word_le::[u32](name, nn - 4))
+        plain_token_word(lo | (hi << 32))
+    } else {
+        false
+    }
+    if !name_ok {
+        return http1.valid_field(name, value)
+    }
+    let vn = list.len(value)
+    if vn >= 32 {
+        let v_sp32: Simd[u8, 32] = simd.splat(32)
+        let v_del32: Simd[u8, 32] = simd.splat(127)
+        let last = vn - 32
+        let mut j = 0u64
+        while j < last {
+            let chunk: Simd[u8, 32] = list.lanes(value, j)
+            if simd.bitmask(simd.lt(chunk, v_sp32) | simd.eq(chunk, v_del32)) != 0 {
+                return http1.valid_field(name, value)
+            }
+            j += 32
+        }
+        let tail: Simd[u8, 32] = list.lanes(value, last)
+        if simd.bitmask(simd.lt(tail, v_sp32) | simd.eq(tail, v_del32)) != 0 {
+            return http1.valid_field(name, value)
+        }
+        return true
+    }
+    if vn >= 16 {
+        let v_sp16: Simd[u8, 16] = simd.splat(32)
+        let v_del16: Simd[u8, 16] = simd.splat(127)
+        let head: Simd[u8, 16] = list.lanes(value, 0)
+        let tail: Simd[u8, 16] = list.lanes(value, vn - 16)
+        let bad = simd.lt(head, v_sp16)
+            | simd.eq(head, v_del16)
+            | simd.lt(tail, v_sp16)
+            | simd.eq(tail, v_del16)
+        if simd.bitmask(bad) == 0 {
+            return true
+        }
+        return http1.valid_field(name, value)
+    }
+    if vn >= 8 {
+        if plain_value_word(list.word_le(value, 0))
+            && plain_value_word(list.word_le(value, vn - 8)) {
+            return true
+        }
+        return http1.valid_field(name, value)
+    }
+    if vn >= 4 {
+        let lo: u64 = int.widen(list.word_le::[u32](value, 0))
+        let hi: u64 = int.widen(list.word_le::[u32](value, vn - 4))
+        if plain_value_word(lo | (hi << 32)) {
+            return true
+        }
+        return http1.valid_field(name, value)
+    }
+    for i in 0u64 .. vn {
+        let c = value[i]
+        if (c < 32 && c != 9) || c == 127 {
+            return false
+        }
+    }
+    true
+}
+
 pub fn field_prefix(mut out: Bytes, name: Bytes, value: Bytes) -> Result[(), http_client.Error] {
-    if !http1.valid_field(name, value) {
+    if !valid_field_fast(name, value) {
         return Error(InvalidRequest)
     }
     let need = list.len(name) + 2 + list.len(value)
     if need > head_room(out) {
         return Error(FieldsTooLarge)
     }
-    list.append(mut out, name)
-    list.push(mut out, b':')
-    list.push(mut out, b' ')
-    list.append(mut out, value)
+    let _ = list.append_within(mut out, name)
+    let _ = list.put_word_le_within(mut out, 0x203au16)
+    let _ = list.append_within(mut out, value)
     Ok(())
 }
 
-fn field_line(mut out: Bytes, name: Bytes, value: Bytes) -> Result[(), http_client.Error] {
-    if !http1.valid_field(name, value) {
+fn field_line(mut out: Bytes, name: Bytes, value: Bytes) -> Result[(), http_client.Error] noalloc {
+    if !valid_field_fast(name, value) {
         return Error(InvalidRequest)
     }
     let need = list.len(name) + 4 + list.len(value)
     if need > head_room(out) {
         return Error(FieldsTooLarge)
     }
-    list.append(mut out, name)
-    list.push(mut out, b':')
-    list.push(mut out, b' ')
-    list.append(mut out, value)
-    list.push(mut out, 13)
-    list.push(mut out, 10)
+    let _ = list.append_within(mut out, name)
+    let _ = list.put_word_le_within(mut out, 0x203au16)
+    let _ = list.append_within(mut out, value)
+    let _ = list.put_word_le_within(mut out, 0x0a0du16)
     Ok(())
 }
 
-// A head that outgrows its storage in its field section, generated fields included.
-fn fields_fit(written: Result[(), http_client.Error]) -> Result[(), http_client.Error] noalloc {
-    if let Error(TooLarge) = written {
+fn field_bytes(mut out: Bytes, data: Bytes) -> Result[(), http_client.Error] noalloc {
+    if !bytebuf.append_within(mut out, data) {
         return Error(FieldsTooLarge)
     }
-    written
-}
-
-fn field_text(mut out: Bytes, data: String) -> Result[(), http_client.Error] noalloc {
-    fields_fit(text(mut out, data))
-}
-
-fn request_line(mut out: Bytes, method: String, target: String) -> Result[(), http_client.Error] {
-    let mb = string.as_bytes(method)
-    let tb = string.as_bytes(target)
-    if list.len(mb) + list.len(tb) + 12 > head_room(out) {
-        return Error(TooLarge)
-    }
-    list.append(mut out, mb)
-    list.push(mut out, b' ')
-    list.append(mut out, tb)
-    list.append(mut out, string.as_bytes(" HTTP/1.1\r\n"))
     Ok(())
 }
 
-fn content_length(mut out: Bytes, n: u64) -> Result[(), http_client.Error] {
-    let mut buf: Inline[u8, 24] = [0; 24]
-    buf[22] = 13
-    buf[23] = 10
-    let mut start = 22u64
-    let mut v = n
-    loop {
-        start -= 1
-        buf[start] = b'0' + int.truncate(v % 10)
-        v /= 10
-        if v == 0 {
-            break
+fn request_and_host(
+    mut out: Bytes,
+    mb: Bytes,
+    tb: Bytes,
+    auth: Bytes,
+) -> Result[(), http_client.Error] noalloc {
+    let mlen = list.len(mb)
+    let req_need = mlen + list.len(tb) + 12
+    let room = head_room(out)
+    if req_need > room {
+        list.clear(mut out)
+        return Error(TargetTooLarge)
+    }
+    let host_need = 8 + list.len(auth)
+    if host_need > room - req_need {
+        return Error(FieldsTooLarge)
+    }
+    if mlen == 3 {
+        let w0: u32 = int.widen(list.word_le::[u16](mb, 0))
+        let b2: u32 = int.widen(mb[2])
+        let _ = list.put_word_le_within(mut out, w0 | (b2 << 16) | 0x20000000u32)
+    } else {
+        let _ = list.append_within(mut out, mb)
+        let _ = list.push_within(mut out, b' ')
+    }
+    let _ = list.append_within(mut out, tb)
+    let _ = list.append_within(mut out, b" HTTP/1.1\r\nHost: ")
+    let _ = list.append_within(mut out, auth)
+    let _ = list.put_word_le_within(mut out, 0x0a0du16)
+    Ok(())
+}
+
+fn content_length_end(mut out: Bytes, n: u64) -> Result[(), http_client.Error] noalloc {
+    if n == 0 {
+        if 21 > head_room(out) {
+            return Error(FieldsTooLarge)
         }
+        let _ = list.append_within(mut out, b"Content-Length: 0\r\n\r\n")
+        return Ok(())
     }
-    let digit_len = 24 - start
-    if 16 + digit_len > head_room(out) {
+    let mut buf: Inline[u8, 40] = [0; 40]
+    inline.set_word_le(mut buf, 36, 0x0a0d0a0du32)
+    let mut start = 36u64
+    let mut v = n
+    while v >= 100 {
+        let rem = v % 100
+        v /= 100
+        start -= 2
+        inline.set_word_le(mut buf, start, DIGIT_PAIRS[rem])
+    }
+    if v >= 10 {
+        start -= 2
+        inline.set_word_le(mut buf, start, DIGIT_PAIRS[v])
+    } else {
+        start -= 1
+        buf[start] = b'0' + int.truncate(v)
+    }
+    let head = start - 16
+    inline.set_word_le(mut buf, head, WORD_CL_0)
+    inline.set_word_le(mut buf, head + 8, WORD_CL_8)
+    if 40 - head > head_room(out) {
         return Error(FieldsTooLarge)
     }
-    list.append(mut out, string.as_bytes("Content-Length: "))
-    let _ = bytebuf.append_inline(mut out, buf, start, 24)
+    let _ = bytebuf.append_inline(mut out, buf, head, 40)
     Ok(())
 }
 
@@ -210,47 +510,44 @@ pub fn encode_head(
     fields_max: u64,
 ) -> Result[EncodedHead, http_client.Error] {
     list.clear(mut out)
-    if method == "" {
+    let mb = string.as_bytes(method)
+    if !valid_method(mb) {
         return Error(InvalidRequest)
     }
-    for c in string.as_bytes(method) {
-        if !http1.token(c) {
-            return Error(InvalidRequest)
-        }
-    }
-    let tunnel = method == "CONNECT"
+    let mlen = list.len(mb)
+    let tb = string.as_bytes(target)
+    let tunnel = mlen == 7
+        && list.word_le::[u32](mb, 0) == WORD_CONNECT_0
+        && list.word_le::[u32](mb, 3) == WORD_CONNECT_3
     if tunnel {
         if upload != Remaining(0)
             || expect
             || accepts_trailers
             || option.is_some(trailers)
-            || option.is_none(http_connection_fields.authority_port(string.as_bytes(target))) {
+            || option.is_none(http_connection_fields.authority_port(tb)) {
             return Error(InvalidRequest)
         }
-    } else if method != "OPTIONS" || target != "*" {
-        if let Error(_) = uri.http_origin_form(target) {
-            return Error(InvalidRequest)
+    } else {
+        let is_options_star = mlen == 7
+            && list.len(tb) == 1
+            && tb[0] == b'*'
+            && list.word_le::[u32](mb, 0) == WORD_OPTIONS_0
+            && list.word_le::[u32](mb, 3) == WORD_OPTIONS_3
+        if !is_options_star {
+            if let Error(_) = uri.http_origin_form(target) {
+                return Error(InvalidRequest)
+            }
         }
     }
     let auth = if tunnel {
-        string.as_bytes(target)
+        tb
     } else {
         string.as_bytes(authority)
     }
     if !http.valid_authority(auth) {
         return Error(InvalidRequest)
     }
-    if let Error(_) = request_line(mut out, method, target) {
-        list.clear(mut out)
-        return Error(TargetTooLarge)
-    }
-    if 8 + list.len(auth) > head_room(out) {
-        return Error(FieldsTooLarge)
-    }
-    list.append(mut out, string.as_bytes("Host: "))
-    list.append(mut out, auth)
-    list.push(mut out, 13)
-    list.push(mut out, 10)
+    request_and_host(mut out, mb, tb, auth)?
     let mut fields = if tunnel || unframed {
         1u64
     } else {
@@ -272,14 +569,56 @@ pub fn encode_head(
     let mut encoded = EncodedHead(close: false, secrets: 0, plain_body: false)
     for f in headers {
         let name = string.as_bytes(f.name)
-        if reserved(name) {
-            return Error(InvalidRequest)
-        }
         let nlen = list.len(name)
-        let connection = nlen == 10 && http1.equal_ascii_lower(name, string.as_bytes("connection"))
-        if accepts_trailers
-            && (connection || (nlen == 2 && http1.equal_ascii_lower(name, string.as_bytes("te")))) {
-            return Error(InvalidRequest)
+        let mut connection = false
+        match nlen {
+            2 => if accepts_trailers
+                && swar_eq(int.widen(list.word_le::[u16](name, 0)), PAT_REQ_TE) {
+                return Error(InvalidRequest)
+            },
+            4 => if swar_eq(int.widen(list.word_le::[u32](name, 0)), PAT_REQ_HOST) {
+                return Error(InvalidRequest)
+            },
+            6 => if swar2_eq(
+                int.widen(list.word_le::[u32](name, 0)),
+                int.widen(list.word_le::[u32](name, 2)),
+                PAT_REQ_EXPECT,
+            ) {
+                return Error(InvalidRequest)
+            },
+            7 => {
+                let w0: u64 = int.widen(list.word_le::[u32](name, 0))
+                let w1: u64 = int.widen(list.word_le::[u32](name, 3))
+                if swar2_eq(w0, w1, PAT_REQ_TRAILER) || swar2_eq(w0, w1, PAT_REQ_UPGRADE) {
+                    return Error(InvalidRequest)
+                }
+            },
+            10 => if swar2_eq(
+                list.word_le(name, 0),
+                int.widen(list.word_le::[u32](name, 6)),
+                PAT_REQ_CONNECTION,
+            ) {
+                if accepts_trailers {
+                    return Error(InvalidRequest)
+                }
+                connection = true
+            },
+            14 => if swar2_eq(
+                list.word_le(name, 0),
+                list.word_le(name, 6),
+                PAT_REQ_CONTENT_LENGTH,
+            ) {
+                return Error(InvalidRequest)
+            },
+            17 => if swar2_eq(
+                list.word_le(name, 0),
+                list.word_le(name, 8),
+                PAT_REQ_TRANSFER_ENCODING,
+            )
+                && ((name[16] ^ b'g') & 0xdfu8) == 0 {
+                return Error(InvalidRequest)
+            },
+            _ => {},
         }
         if let Some(plan) = trailers {
             match f.value {
@@ -311,7 +650,7 @@ pub fn encode_head(
                 field_prefix(mut out, name, prefix)?
                 mark(mut marks, list.len(out), 0, encoded.secrets, 0)
                 encoded.secrets += 1
-                field_text(mut out, "\r\n")?
+                field_bytes(mut out, b"\r\n")?
             },
         }
     }
@@ -320,34 +659,36 @@ pub fn encode_head(
         if upload == Whole || upload == Remaining(0) {
             return Error(InvalidRequest)
         }
-        field_text(mut out, "Expect: 100-continue\r\n")?
+        field_bytes(mut out, b"Expect: 100-continue\r\n")?
     }
     if accepts_trailers {
-        field_text(mut out, "TE: trailers\r\nConnection: TE\r\n")?
+        field_bytes(mut out, b"TE: trailers\r\nConnection: TE\r\n")?
     }
     if let Some(plan) = trailers {
         if upload != Chunks {
             return Error(InvalidRequest)
         }
-        field_text(mut out, "Trailer: ")?
+        field_bytes(mut out, b"Trailer: ")?
         let mut i = 0u64
         while let Some(name) = http.trailer_plan_name(plan, i) {
             if i > 0 {
-                field_text(mut out, ", ")?
+                field_bytes(mut out, b", ")?
             }
-            fields_fit(append(mut out, name))?
+            field_bytes(mut out, name)?
             i += 1
         }
-        field_text(mut out, "\r\n")?
+        field_bytes(mut out, b"\r\n")?
     }
     match upload {
         Remaining(n) => if !tunnel {
-            content_length(mut out, n)?
+            content_length_end(mut out, n)?
+        } else if !list.put_word_le_within(mut out, 0x0a0du16) {
+            return Error(FieldsTooLarge)
         },
-        Chunks => field_text(mut out, "Transfer-Encoding: chunked\r\n")?,
+        Chunks => field_bytes(mut out, b"Transfer-Encoding: chunked\r\n\r\n")?,
         Whole => {
             if unframed {
-                field_text(mut out, "\r\n")?
+                field_bytes(mut out, b"\r\n")?
                 return Ok(encoded)
             }
             let Some(segments) = body else {
@@ -355,10 +696,10 @@ pub fn encode_head(
             }
             if sealed(segments) {
                 // The runtime writes the length of the whole body (TLS-5 kind 2).
-                field_text(mut out, "Content-Length: ")?
+                field_bytes(mut out, b"Content-Length: ")?
                 let group = list.len(marks)
                 mark(mut marks, list.len(out), 2, 0, 0)
-                field_text(mut out, "\r\n\r\n")?
+                field_bytes(mut out, b"\r\n\r\n")?
                 let body_at = list.len(out)
                 encoded.secrets = body_segments(mut out, mut marks, segments, encoded.secrets)?
                 let _ = list.set(mut marks, group + 2, body_at)
@@ -371,15 +712,10 @@ pub fn encode_head(
                     n += list.len(data)
                 }
             }
-            content_length(mut out, n)?
+            content_length_end(mut out, n)?
             encoded.plain_body = true
         },
     }
-    if 2 > head_room(out) {
-        return Error(FieldsTooLarge)
-    }
-    list.push(mut out, 13)
-    list.push(mut out, 10)
     if let Some(plan) = trailers {
         if !http.terminal_fits(plan, list.len(out), fields) {
             return Error(FieldsTooLarge)
