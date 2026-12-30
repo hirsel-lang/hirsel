@@ -15,6 +15,11 @@ pub type Live {
     sites: List[u64],
     rows: List[u64],
     entry: List[u64],
+    // Which words of a wide row may hold names, a bit for each: row `i` of `rows` at
+    // `i * stride` of `filled`, and that of `entry` in `entered`. No `stride` for narrow rows.
+    stride: u64,
+    filled: List[u64],
+    entered: List[u64],
     // Native selection also supplies the unbalanced block weights for layout.
     layout: List[u64]
 }
@@ -91,6 +96,78 @@ fn clear_row(mut dst: List[u64], words: u64) {
     }
 }
 
+// The first word of row `row` from `from` on that may hold names, or `words`.
+pkg fn next_word(live: Live, index: List[u64], row: u64, from: u64) -> u64 {
+    if live.stride == 0 || from >= live.words {
+        return from
+    }
+    let base = row * live.stride
+    let mut i = from / 64
+    let mut bits = index[base + i] & (18446744073709551615u64 << ir.narrow(from % 64))
+    while bits == 0 {
+        i += 1
+        if i == live.stride {
+            return live.words
+        }
+        bits = index[base + i]
+    }
+    i * 64 + int.widen(int.trailing_zeros(bits))
+}
+
+// Clear the bits `kept` lacks from every row.
+pkg fn keep_only(mut live: Live, kept: List[u64]) {
+    let mut changed: List[u64] = ir.empty_list()
+    for w in 0u64 .. live.words {
+        if kept[w] != 18446744073709551615 {
+            ir.push(mut changed, w)
+        }
+    }
+    if list.is_empty(changed) {
+        return
+    }
+    let mut marks: List[u64] = ir.empty_list()
+    ir.fill(mut marks, live.stride, 0)
+    if live.stride != 0 {
+        for w in changed {
+            put(mut marks, 0, w)
+        }
+    }
+    keep_rows(mut live.rows, live.filled, live.stride, live.words, kept, changed, marks)
+    keep_rows(mut live.entry, live.entered, live.stride, live.words, kept, changed, marks)
+}
+
+// A row at a time, as the rows of a large body are far larger than the cache.
+fn keep_rows(
+    mut rows: List[u64],
+    index: List[u64],
+    stride: u64,
+    words: u64,
+    kept: List[u64],
+    changed: List[u64],
+    marks: List[u64],
+) {
+    let mut row = 0u64
+    let mut at = 0u64
+    while row < list.len(rows) {
+        if stride == 0 {
+            for w in changed {
+                rows[row + w] = rows[row + w] & kept[w]
+            }
+        } else {
+            for i in 0u64 .. stride {
+                let mut bits = index[at + i] & marks[i]
+                while bits != 0 {
+                    let w = i * 64 + int.widen(int.trailing_zeros(bits))
+                    bits = bits & (bits - 1)
+                    rows[row + w] = rows[row + w] & kept[w]
+                }
+            }
+            at += stride
+        }
+        row += words
+    }
+}
+
 // The row of live names after instruction `k`, if it was wanted.
 pub fn row_of(live: Live, k: u64) -> Option[u64] {
     let n = list.len(live.sites)
@@ -137,7 +214,17 @@ pkg opaque type Workspace {
 }
 
 fn empty_live() -> Live {
-    Live(names: 0, words: 0, sites: [], rows: [], entry: [], layout: [])
+    Live(
+        names: 0,
+        words: 0,
+        sites: [],
+        rows: [],
+        entry: [],
+        stride: 0,
+        filled: [],
+        entered: [],
+        layout: [],
+    )
 }
 
 pkg fn workspace() -> Workspace {
@@ -147,7 +234,15 @@ pkg fn workspace() -> Workspace {
         dirty: [],
         pending: [],
         changes: 0,
-        scratch: Scratch(now: [], uses: [], defs: [], stride: 0, occupied: [], touched: []),
+        scratch: Scratch(
+            now: [],
+            uses: [],
+            defs: [],
+            stride: 0,
+            occupied: [],
+            touched: [],
+            marks: [],
+        ),
         plan: Plan(
             blocks: [],
             def_pool: [],
@@ -215,12 +310,15 @@ pkg fn solve_decoded(
         sites: take mut sites,
         rows: take mut rows,
         entry: take mut live_in,
+        filled: take mut filled,
+        entered: take entered,
         layout: take mut layout,
         ..,
     ) = replace(mut ws.live, empty_live())
     ir.clear(mut sites)
     ir.clear(mut rows)
     ir.clear(mut live_in)
+    ir.clear(mut filled)
     ir.clear(mut layout)
     ir.clear(mut ws.slot)
     if all {
@@ -246,11 +344,15 @@ pkg fn solve_decoded(
     ir.fill(mut rows, out_cells, 0)
     ir.clear(mut ws.scratch.now)
     ir.fill(mut ws.scratch.now, words, 0)
+    ws.scratch.occupied = take entered
     ir.clear(mut ws.scratch.occupied)
+    ir.clear(mut ws.scratch.marks)
     ws.scratch.stride = 0
-    if words > 32 && n > 1 {
+    if words > 32 {
         ws.scratch.stride = words_for(words)
         ir.fill(mut ws.scratch.occupied, n * ws.scratch.stride, 0)
+        ir.fill(mut ws.scratch.marks, ws.scratch.stride, 0)
+        ir.fill(mut filled, list.len(sites) * ws.scratch.stride, 0)
     }
     ir.clear(mut ws.dirty)
     ir.fill(mut ws.dirty, n, 0)
@@ -301,8 +403,17 @@ pkg fn solve_decoded(
     }
 
     if list.len(sites) > 0 {
-        ws.scratch.stride = 0
-        record_sites(b, decoded, words, ws.plan, live_in, ws.slot, mut rows, mut ws.scratch)
+        record_sites(
+            b,
+            decoded,
+            words,
+            ws.plan,
+            live_in,
+            ws.slot,
+            mut rows,
+            mut filled,
+            mut ws.scratch,
+        )
         let mask = tail_mask(names, words)
         for i in 0u64 .. list.len(sites) {
             let at = i * words + words - 1
@@ -316,6 +427,9 @@ pkg fn solve_decoded(
         sites: take sites,
         rows: take rows,
         entry: take live_in,
+        stride: ws.scratch.stride,
+        filled: take filled,
+        entered: replace(mut ws.scratch.occupied, []),
         layout: take layout,
     ))
 }
@@ -329,6 +443,8 @@ type Scratch {
     stride: u64,
     occupied: List[u64],
     touched: List[u64],
+    // The words of `now` that may hold names while the sites of a block are recorded.
+    marks: List[u64],
 }
 
 type FailEdge {
@@ -736,6 +852,7 @@ fn record_sites(
     live_in: List[u64],
     slot: List[u64],
     mut rows: List[u64],
+    mut filled: List[u64],
     mut s: Scratch,
 ) {
     let n = list.len(b.blocks)
@@ -745,15 +862,25 @@ fn record_sites(
         if stop_k == NO_ROW {
             continue
         }
-        if bp.succ_start < bp.succ_end {
-            seed_succs(b, words, plan, bp.succ_start, bp.succ_end, live_in, mut s)
-        } else {
+        if s.stride != 0 {
+            clear_marked(mut s)
+        } else if bp.succ_start >= bp.succ_end {
             clear_row(mut s.now, words)
         }
+        if bp.succ_start < bp.succ_end {
+            seed_succs(b, words, plan, bp.succ_start, bp.succ_end, live_in, mut s)
+        }
+        for w in s.touched {
+            put(mut s.marks, 0, w)
+        }
+        ir.clear(mut s.touched)
         ir.clear(mut s.uses)
         ir.terminator_uses(b, block, mut s.uses)
         for j in 0u64 .. list.len(s.uses) {
             put(mut s.now, 0, s.uses[j])
+            if s.stride != 0 {
+                put(mut s.marks, 0, s.uses[j] / 64)
+            }
         }
         let range = b.blocks[block].insts
         let first: u64 = int.widen(range.start)
@@ -771,7 +898,9 @@ fn record_sites(
             } else {
                 slot[k]
             }
-            if row != NO_ROW {
+            if row != NO_ROW && s.stride != 0 {
+                record_marked(mut rows, mut filled, live_in, s, row, words, fail)
+            } else if row != NO_ROW {
                 let base = row * words
                 match fail {
                     Some(f) => {
@@ -810,11 +939,69 @@ fn record_sites(
             }
             for u in 0u64 .. list.len(uses) {
                 put(mut s.now, 0, uses[u])
+                if s.stride != 0 {
+                    put(mut s.marks, 0, uses[u] / 64)
+                }
             }
             match fail {
-                Some(f) => join(mut s.now, live_in, int.widen(f.id) * words, words),
+                Some(f) => {
+                    merge_entry(mut s, live_in, int.widen(f.id), words, false)
+                    for w in s.touched {
+                        put(mut s.marks, 0, w)
+                    }
+                    ir.clear(mut s.touched)
+                }
                 None => {}
             }
+        }
+    }
+    clear_marked(mut s)
+}
+
+fn clear_marked(mut s: Scratch) {
+    for i in 0u64 .. s.stride {
+        let mut bits = s.marks[i]
+        s.marks[i] = 0
+        while bits != 0 {
+            s.now[i * 64 + int.widen(int.trailing_zeros(bits))] = 0
+            bits = bits & (bits - 1)
+        }
+    }
+}
+
+// Row `row` takes the names in `now` and those the cleanup `fail` reads.
+fn record_marked(
+    mut rows: List[u64],
+    mut filled: List[u64],
+    live_in: List[u64],
+    s: Scratch,
+    row: u64,
+    words: u64,
+    fail: Option[ir.BlockId],
+) {
+    let base = row * words
+    let at = row * s.stride
+    for i in 0u64 .. s.stride {
+        let mut bits = s.marks[i]
+        filled[at + i] = bits
+        while bits != 0 {
+            let w = i * 64 + int.widen(int.trailing_zeros(bits))
+            bits = bits & (bits - 1)
+            rows[base + w] = s.now[w]
+        }
+    }
+    let Some(f) = fail else {
+        return
+    }
+    let from = int.widen(f.id) * words
+    let start = int.widen(f.id) * s.stride
+    for i in 0u64 .. s.stride {
+        let mut bits = s.occupied[start + i]
+        filled[at + i] = filled[at + i] | bits
+        while bits != 0 {
+            let w = i * 64 + int.widen(int.trailing_zeros(bits))
+            bits = bits & (bits - 1)
+            rows[base + w] = rows[base + w] | live_in[from + w]
         }
     }
 }
