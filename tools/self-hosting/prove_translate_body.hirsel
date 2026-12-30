@@ -1,4 +1,4 @@
-type LoopCtx = ForLoop | RunLoop(List[u32])
+type LoopCtx = ForLoop | RunLoop(String)
 
 type PlaceStep = Part(ty: u32, idx: u64) | At(ty: u32, idx: String)
 
@@ -803,8 +803,13 @@ fn collect_mutated(
             | Explicit(callee: x, ..)
             | Closure(body: x, ..)
             | RegionBlock(body: x, ..)
-            | Entered(body: x, ..)
-            | Loop(body: x, ..) => collect_mutated(m, c, x, mut out),
+            | Entered(body: x, ..) => collect_mutated(m, c, x, mut out),
+        Loop(body: x, limit: limit, ..) => {
+            if let Some(l) = limit {
+                collect_mutated(m, c, l, mut out)
+            }
+            collect_mutated(m, c, x, mut out)
+        },
         Moved(mode: md, operand: x, ..) => {
             if md == source.syntax.MUT {
                 push_local(mut out, place_root_local(m, c, x))
@@ -817,8 +822,14 @@ fn collect_mutated(
             | For(iter: a, body: b, ..)
             | TryMap(value: a, mapper: b, ..)
             | Bound(size: a, body: b, ..)
-            | StepBound(size: a, body: b, ..)
-            | While(condition: a, body: b, ..) => {
+            | StepBound(size: a, body: b, ..) => {
+            collect_mutated(m, c, a, mut out)
+            collect_mutated(m, c, b, mut out)
+        },
+        While(condition: a, limit: limit, body: b, ..) => {
+            if let Some(l) = limit {
+                collect_mutated(m, c, l, mut out)
+            }
             collect_mutated(m, c, a, mut out)
             collect_mutated(m, c, b, mut out)
         },
@@ -2291,17 +2302,6 @@ fn emit_and_or(
     Ok(take tmp)
 }
 
-fn state_text(em: Emit, locals: List[u32]) -> String {
-    let mut parts: List[String] = []
-    for lid in locals {
-        list.push(mut parts, lookup_local(em, lid))
-    }
-    if em.uses_refusals {
-        list.push(mut parts, "h_refusals")
-    }
-    tuple_text(parts)
-}
-
 fn emit_loop(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2309,6 +2309,7 @@ fn emit_loop(
     mut em: Emit,
     e: source.syntax.ExprId,
     cond: Option[source.syntax.ExprId],
+    limit: Option[source.syntax.ExprId],
     body: source.syntax.ExprId,
 ) -> Result[String, Refusal] {
     let ty = c.types[int.widen(e.index)]
@@ -2330,7 +2331,6 @@ fn emit_loop(
         lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
     }
     let outer = em.dead
-    let st = state_text(em, state)
     let mut names: List[String] = []
     for lid in state {
         list.push(mut names, lookup_local(em, lid))
@@ -2338,6 +2338,20 @@ fn emit_loop(
     if em.uses_refusals {
         list.push(mut names, "h_refusals")
     }
+    let kept = list.len(names)
+    let mut starts = clone(names)
+    // The limit is read once, before the first test.
+    let laps = if let Some(x) = limit {
+        let n = emit_expr(m, c, plan, mut em, x)?
+        let left = fresh_tmp(mut em)
+        list.push(mut names, clone(left))
+        list.push(mut starts, "\(n).toNat")
+        Some(left)
+    } else {
+        None
+    }
+    let st = tuple_text(names)
+    let start = tuple_text(starts)
     let pat = if list.is_empty(names) {
         "_"
     } else {
@@ -2352,7 +2366,7 @@ fn emit_loop(
     for v in names {
         emit_line(mut em, "let mut \(v) := \(v)")
     }
-    list.push(mut em.loops, RunLoop(clone(state)))
+    list.push(mut em.loops, RunLoop(clone(st)))
     if let Some(x) = cond {
         let cv = emit_expr(m, c, plan, mut em, x)?
         emit_line(mut em, "if !\(cv) then")
@@ -2360,12 +2374,16 @@ fn emit_loop(
         emit_line(mut em, "return .brk () \(st)")
         em.indent -= 1
     }
+    if let Some(left) = laps {
+        emit_line(mut em, "if \(left) == 0 then throw Hirsel.Model.Cause.fail")
+        emit_line(mut em, "\(left) := \(left) - 1")
+    }
     let _ = emit_expr(m, c, plan, mut em, body)?
     emit_line(mut em, "pure (.cont \(st))")
     let _ = list.pop(mut em.loops)
     em.indent -= 1
     em.dead = outer
-    emit_line(mut em, ") \(st)")
+    emit_line(mut em, ") \(start)")
     em.indent -= 1
     let out = fresh_tmp(mut em)
     emit_line(mut em, "let \(out) : \(lty) ← match \(end) with")
@@ -2382,7 +2400,7 @@ fn emit_loop(
     }
     emit_line(mut em, "| .inl (\(val), \(news_pat)) => do")
     em.indent += 1
-    for i in 0u64 .. list.len(names) {
+    for i in 0u64 .. kept {
         emit_line(mut em, "\(names[i]) := \(news[i])")
     }
     emit_line(mut em, "pure \(val)")
@@ -2672,7 +2690,7 @@ fn emit_expr(
                 None => "()",
             }
             let line = match list.last(em.loops) {
-                Some(RunLoop(state)) => "return .brk \(v) \(state_text(em, state))",
+                Some(RunLoop(st)) => "return .brk \(v) \(st)",
                 Some(ForLoop) | None => "break",
             }
             emit_line(mut em, line)
@@ -2681,7 +2699,7 @@ fn emit_expr(
         },
         Continue(..) => {
             let line = match list.last(em.loops) {
-                Some(RunLoop(state)) => "return .cont \(state_text(em, state))",
+                Some(RunLoop(st)) => "return .cont \(st)",
                 Some(ForLoop) | None => "continue",
             }
             emit_line(mut em, line)
@@ -2708,10 +2726,13 @@ fn emit_expr(
             em.dead = outer
             Ok("()")
         },
-        While(condition: cond, body: body, ..) => {
-            emit_loop(m, c, plan, mut em, e, Some(cond), body)
+        While(condition: cond, body: body, limit: limit, ..) => {
+            emit_loop(m, c, plan, mut em, e, Some(cond), limit, body)
         },
-        Loop(body: body, ..) => emit_loop(m, c, plan, mut em, e, None, body),
+        Entered(body: x, ..) => emit_expr(m, c, plan, mut em, x),
+        Loop(body: body, limit: limit, ..) => {
+            emit_loop(m, c, plan, mut em, e, None, limit, body)
+        },
         Try(value: x, ..) => emit_try(m, c, plan, mut em, e, x, None),
         TryMap(value: x, param: p, mapper: f, ..) => {
             emit_try(m, c, plan, mut em, e, x, Some((p, f)))
@@ -2725,9 +2746,6 @@ fn emit_expr(
             | StepBound(..)
             | RegionBlock(..)
             | SizeOf(..)
-            | Unset(..)
-            | Entered(
-                ..,
-            ) => Error(refuse_expr(m, mut em.lines, e, "expr", "unsupported expression")),
+            | Unset(..) => Error(refuse_expr(m, mut em.lines, e, "expr", "unsupported expression")),
     }
 }
