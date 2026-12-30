@@ -82,6 +82,8 @@ type AliasInfo {
     given_ptr: List[bool],
     param_base: List[u64],
     slot_escaped: List[bool],
+    // The slots below this one may have their address known elsewhere after a call returned.
+    kept_slots: u64,
     // No address of a local is counted down from, so one leads to that slot and those before it.
     climbs: bool,
     lists: Option[ListAlias],
@@ -669,6 +671,7 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) -> AliasInfo {
         param_base: [],
         slot_escaped: [],
         climbs: false,
+        kept_slots: PR_NONE,
         lists: None,
         led_from: None,
     )
@@ -1397,6 +1400,15 @@ fn taint_local_addr(
     }
 }
 
+// Whether the runtime writes bytes and returns, keeping neither address.
+fn moves_bytes(b: ir.Body, row: ir.CallRow) -> bool {
+    if let ir.Runtime(r) = row.callee {
+        row.results.len == 0 && (ir.spelled(b, r, "fill_bytes") || ir.spelled(b, r, "move_bytes"))
+    } else {
+        false
+    }
+}
+
 fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums, mut info: AliasInfo) {
     let n: u64 = int.widen(b.values)
     let unset = PR_NONE - 1
@@ -1520,6 +1532,7 @@ fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums, mut in
         }
     }
     ir.fill(mut info.slot_escaped, nslots, true)
+    info.kept_slots = nslots
     let mut has_stack_base = false
     for row in b.addresses {
         if let ir.StackBase = row.base {
@@ -1549,6 +1562,7 @@ fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums, mut in
         }
         let mut raw_escaped: List[bool] = ir.empty_list()
         ir.fill(mut raw_escaped, nslots, false)
+        let mut lent_slots = 0u64
         let mut any_local_sub = false
         for inst in view b.insts {
             match inst {
@@ -1602,7 +1616,11 @@ fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums, mut in
                             ir.ByValue(v) => {
                                 let sl = s.local_base[ir.value_name(v)]
                                 if sl != PR_NONE && sl < nslots {
-                                    raw_escaped[sl] = true
+                                    if !moves_bytes(b, row) {
+                                        raw_escaped[sl] = true
+                                    } else if sl >= lent_slots {
+                                        lent_slots = sl + 1
+                                    }
                                 }
                             }
                             ir.ByAddress(a) => {
@@ -1660,11 +1678,19 @@ fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums, mut in
             }
         }
         info.climbs = !any_local_sub
+        info.kept_slots = if any_local_sub {
+            nslots
+        } else {
+            0
+        }
         let mut above = any_local_sub
         let mut sl = nslots
         while sl > 0 {
             sl -= 1
-            above = above || raw_escaped[sl]
+            if raw_escaped[sl] && sl >= info.kept_slots {
+                info.kept_slots = sl + 1
+            }
+            above = above || raw_escaped[sl] || sl < lent_slots
             info.slot_escaped[sl] = above
         }
     }
@@ -2121,12 +2147,35 @@ fn first_word_of(b: ir.Body, a: ir.AddressId) -> Option[u64] {
     Some(ir.value_name(v))
 }
 
+// `r` has at least four letters.
+fn rounds_float(b: ir.Body, r: ir.Range) -> bool {
+    let have = string.as_bytes(b.spelling)
+    let at: u64 = int.widen(r.start)
+    if have[at] != b'f' || have[at + 3] != b'_' {
+        return false
+    }
+    match r.len {
+        8 => ir.spelled(b, r, "f32_ceil") || ir.spelled(b, r, "f64_ceil"),
+        9 => ir.spelled(b, r, "f32_floor")
+            || ir.spelled(b, r, "f64_floor")
+            || ir.spelled(b, r, "f32_trunc")
+            || ir.spelled(b, r, "f64_trunc")
+            || ir.spelled(b, r, "f32_round")
+            || ir.spelled(b, r, "f64_round"),
+        11 => ir.spelled(b, r, "f32_mul_add") || ir.spelled(b, r, "f64_mul_add"),
+        14 => ir.spelled(b, r, "f32_round_even") || ir.spelled(b, r, "f64_round_even"),
+        _ => false,
+    }
+}
+
 fn quiet_extra(b: ir.Body, r: ir.Range) -> bool {
     match r.len {
         5 => ir.spelled(b, r, "clmul"),
         6 => ir.spelled(b, r, "narrow"),
+        8 | 9 | 14 => rounds_float(b, r),
         10 => ir.spelled(b, r, "f32_to_int") || ir.spelled(b, r, "f64_to_int"),
-        11 => ir.spelled(b, r, "prefetch_t0")
+        11 => rounds_float(b, r)
+            || ir.spelled(b, r, "prefetch_t0")
             || ir.spelled(b, r, machine.SELECT_WORD)
             || ir.spelled(b, r, "static_base"),
         12 => ir.spelled(b, r, "u64_mul_wide") || ir.spelled(b, r, "u64_div_wide"),
@@ -2401,7 +2450,7 @@ fn root_apart(
         if py != None {
             return true
         }
-        if !info.slot_escaped[sx] && ly == None {
+        if sx >= info.kept_slots && ly == None {
             return true
         }
         // The elements of a list the caller lent lie in the caller's memory.
