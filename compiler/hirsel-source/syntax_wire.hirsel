@@ -480,7 +480,14 @@ fn local_expr(buf: Bytes, mut pos: u64) -> Expr {
         }
     }
     let mut ok = true
-    let base = ExprBases(
+    let base = absolute_words()
+    let e = decode_expr(buf, mut pos, base, mut ok)
+    assert(ok)
+    e
+}
+
+fn absolute_words() -> ExprBases {
+    ExprBases(
         tokens: 0,
         exprs: 0,
         args: 0,
@@ -491,9 +498,6 @@ fn local_expr(buf: Bytes, mut pos: u64) -> Expr {
         types: 0,
         type_args: None,
     )
-    let e = decode_expr(buf, mut pos, base, mut ok)
-    assert(ok)
-    e
 }
 
 fn decode_expr(buf: Bytes, mut pos: u64, now: ExprBases, mut ok: bool) -> Expr {
@@ -1832,10 +1836,15 @@ pub fn source_buffer(r: Reads, text: Bytes) -> Bytes {
     take out
 }
 
-// `exprs` holds the rows `append_expr_rows` writes.
+type PackedExprs: key {
+    count: u64,
+    words: u64,
+    data: Bytes,
+}
+
 type WireRows {
     unit: u32,
-    exprs: Bytes,
+    exprs: PackedExprs,
     facts: UnitFacts,
 }
 
@@ -1929,14 +1938,29 @@ fn worker_rows(r: Reads, u: u64, dirty: List[bool]) -> Option[(Held, View[WireRo
     Some((unit_held(row), view w))
 }
 
-fn save_wire(t: ExprTable, from: u64) -> Bytes {
-    let mut out: Bytes = list.with_capacity(20 * (t.len - from))
+fn save_wire(t: ExprTable, from: u64) -> PackedExprs {
+    let count = t.len - from
+    let mut out: Bytes = list.with_capacity(20 * count)
     append_expr_rows(mut out, t, from)
-    take out
+    PackedExprs(count: count, words: list.len(t.side) - side_start(t, from), data: take out)
 }
 
-fn replay_wire(mut t: ExprTable, exprs: Bytes, d: Shift, old: u32, start: u32) {
+fn replay_wire(mut t: ExprTable, saved: PackedExprs, d: Shift, old: u32, start: u32) {
+    let exprs = view saved.data
     let mut pos = 0u64
+    if d.old == d.now && start >= old {
+        let saved_rows = decode_expr_rows(
+            exprs,
+            mut pos,
+            saved.count,
+            absolute_words(),
+            start - old,
+            mut t,
+        )
+        assert(option.is_some(saved_rows))
+        assert(pos == list.len(exprs))
+        return
+    }
     while pos < list.len(exprs) {
         let at = local_word(exprs, mut pos)
         let len = local_word(exprs, mut pos)
@@ -2032,6 +2056,8 @@ pub fn assemble_prefix(
     }
     let mut n_tok = 0u64;
     let mut n_ex = 0u64;
+    let mut saved_ex = 0u64
+    let mut saved_words = 0u64
     let mut n_st = 0u64;
     let mut n_ar = 0u64;
     let mut n_ge = 0u64
@@ -2054,7 +2080,8 @@ pub fn assemble_prefix(
     for u in 0u64 .. order.max(pre_count, saved_count(next)) {
         if let Some((row, w)) = worker_rows(next, u, dirty) {
             n_tok += list.len(row.tokens)
-            n_ex += list.len(w.exprs) / EXPR_WIRE_MIN
+            saved_ex += w.exprs.count
+            saved_words += w.exprs.words
             n_st += list.len(row.stmts)
             n_ar += list.len(row.args)
             n_ge += list.len(row.generics)
@@ -2129,7 +2156,10 @@ pub fn assemble_prefix(
         wide: 0,
         around: NO_LOOP,
         plain_local: false,
-        exprs: sized_exprs(n_ex + tail_toks / 2, n_ex * 3 / 4 + tail_toks / 4),
+        exprs: sized_exprs(
+            saved_ex + n_ex + tail_toks / 2,
+            saved_words + n_ex * 3 / 4 + tail_toks / 4,
+        ),
         stmts: list.with_capacity(n_st + extra / 12 + 256),
         args: list.with_capacity(n_ar + extra / 8 + 256),
         generics: list.with_capacity(n_ge + 64),
@@ -2664,85 +2694,96 @@ fn kept(flags: u16, index: u32) -> Option[ExprId] {
 
 fn expr_row(t: ExprTable, i: u64) -> Expr {
     let r = t.rows[i]
-    if spills(r.tag) {
-        return side_expr(t.side, r)
-    }
     let id = ExprId(index: r.a)
     let second = ExprId(index: r.b)
     let range = Range(start: r.a, len: r.b)
+    let first = ExprId(index: r.c)
+    let at: u64 = int.widen(r.a)
+    let side = view t.side
     match r.tag {
         0 => Literal(token: r.a),
         1 => Name(token: r.a),
         2 => Unit(token: r.a),
         3 => Unary(op: int.narrow(r.flags), operand: id, token: r.b),
         4 => Binary(op: int.narrow(r.flags), left: id, right: second, token: r.c),
+        5 => Call(callee: first, args: side_range(side, at), token: side[at + 2]),
         6 => Field(base: id, name: r.b),
         7 => Index(base: id, index: second, token: r.c),
-        10 => Return(value: kept(r.flags, r.a), token: r.b),
-        14 => Interval(low: id, high: second, inclusive: r.flags & HOLDS != 0, token: r.c),
-        15 => Break(label: r.a, value: kept(r.flags, r.b), token: r.c),
-        16 => Continue(label: r.a, token: r.b),
-        17 => Try(value: id, token: r.b),
-        20 => Elements(items: range, token: r.c),
-        21 => Repeat(value: id, count: r.b, token: r.c),
-        22 => Format(fields: range, token: r.c),
-        23 => Tuple(items: range, token: r.c),
-        25 => Moved(mode: int.narrow(r.flags), operand: id, token: r.b),
-        28 => Bound(size: id, body: second, token: r.c),
-        29 => StepBound(size: id, body: second, at_most: r.flags & HOLDS != 0, token: r.c),
-        30 => RegionBlock(name: r.a, body: second, token: r.c),
-        31 => SizeOf(ty: TypeId(index: r.a, anchor: r.b), plain: false, token: r.c),
-        36 => SizeOf(ty: TypeId(index: r.a, anchor: r.b), plain: true, token: r.c),
-        32 => Entered(body: id, token: r.b),
-        35 => Unset(token: r.a),
-        _ => fail("expression tag"),
-    }
-}
-
-fn side_expr(side: List[u32], r: ExprRow) -> Expr {
-    let at: u64 = int.widen(r.a)
-    let id = ExprId(index: r.c)
-    let x = side[at]
-    let y = side[at + 1]
-    let z = side[at + 2]
-    let range = Range(start: x, len: y)
-    match r.tag {
-        5 => Call(callee: id, args: range, token: z),
-        8 => If(condition: id, yes: ExprId(index: x), no: kept(r.flags, y), token: z),
+        8 => If(
+            condition: first,
+            yes: ExprId(index: side[at]),
+            no: kept(r.flags, side[at + 1]),
+            token: side[at + 2],
+        ),
         9 | 34 => {
             let label = if r.tag == 34 {
                 side[at + 3]
             } else {
                 NO_TOKEN
             }
-            let stmts = Range(start: r.c, len: x)
-            Block(stmts: stmts, tail: kept(r.flags, y), label: label, token: z)
+            let stmts = Range(start: r.c, len: side[at])
+            Block(
+                stmts: stmts,
+                tail: kept(r.flags, side[at + 1]),
+                label: label,
+                token: side[at + 2],
+            )
         }
-        11 => Loop(body: id, limit: kept(r.flags, x), label: y, token: z),
+        10 => Return(value: kept(r.flags, r.a), token: r.b),
+        11 => Loop(
+            body: first,
+            limit: kept(r.flags, side[at]),
+            label: side[at + 1],
+            token: side[at + 2],
+        ),
         12 => {
-            let body = ExprId(index: x)
-            let limit = kept(r.flags, y)
-            While(condition: id, body: body, limit: limit, label: z, token: side[at + 3])
+            let body = ExprId(index: side[at])
+            let limit = kept(r.flags, side[at + 1])
+            While(
+                condition: first,
+                body: body,
+                limit: limit,
+                label: side[at + 2],
+                token: side[at + 3],
+            )
         }
         13 => {
             let pattern = PatId(index: r.c)
-            let iter = ExprId(index: x)
-            let body = ExprId(index: y)
-            For(pattern: pattern, iter: iter, body: body, label: z, token: side[at + 3])
+            let iter = ExprId(index: side[at])
+            let body = ExprId(index: side[at + 1])
+            For(pattern: pattern, iter: iter, body: body, label: side[at + 2], token: side[at + 3])
         }
-        18 => TryMap(value: id, param: x, mapper: ExprId(index: y), token: z),
-        19 => Match(subject: id, arms: range, token: z),
-        24 => Ascribe(value: id, ty: TypeId(index: x, anchor: y), token: z),
-        26 => Explicit(callee: id, types: range, token: z),
+        14 => Interval(low: id, high: second, inclusive: r.flags & HOLDS != 0, token: r.c),
+        15 => Break(label: r.a, value: kept(r.flags, r.b), token: r.c),
+        16 => Continue(label: r.a, token: r.b),
+        17 => Try(value: id, token: r.b),
+        18 => TryMap(
+            value: first,
+            param: side[at],
+            mapper: ExprId(index: side[at + 1]),
+            token: side[at + 2],
+        ),
+        19 => Match(subject: first, arms: side_range(side, at), token: side[at + 2]),
+        20 => Elements(items: range, token: r.c),
+        21 => Repeat(value: id, count: r.b, token: r.c),
+        22 => Format(fields: range, token: r.c),
+        23 => Tuple(items: range, token: r.c),
+        24 => Ascribe(
+            value: first,
+            ty: TypeId(index: side[at], anchor: side[at + 1]),
+            token: side[at + 2],
+        ),
+        25 => Moved(mode: int.narrow(r.flags), operand: id, token: r.b),
+        26 => Explicit(callee: first, types: side_range(side, at), token: side[at + 2]),
         27 => {
             let result = if r.flags & PRESENT == 0 {
                 None
             } else {
-                Some(TypeId(index: y, anchor: z))
+                Some(TypeId(index: side[at + 1], anchor: side[at + 2]))
             }
             Closure(
                 scope: int.narrow(r.flags & 255),
-                params: Range(start: r.c, len: x),
+                params: Range(start: r.c, len: side[at]),
                 result: result,
                 waits: r.flags & HOLDS != 0,
                 noalloc: r.flags & (NOALLOC | NOFAIL) != 0,
@@ -2751,9 +2792,20 @@ fn side_expr(side: List[u32], r: ExprRow) -> Expr {
                 token: side[at + 4],
             )
         }
-        33 => Update(source: id, fields: range, token: z),
-        _ => fail("long expression tag"),
+        28 => Bound(size: id, body: second, token: r.c),
+        29 => StepBound(size: id, body: second, at_most: r.flags & HOLDS != 0, token: r.c),
+        30 => RegionBlock(name: r.a, body: second, token: r.c),
+        31 => SizeOf(ty: TypeId(index: r.a, anchor: r.b), plain: false, token: r.c),
+        32 => Entered(body: id, token: r.b),
+        33 => Update(source: first, fields: side_range(side, at), token: side[at + 2]),
+        35 => Unset(token: r.a),
+        36 => SizeOf(ty: TypeId(index: r.a, anchor: r.b), plain: true, token: r.c),
+        _ => fail("expression tag"),
     }
+}
+
+fn side_range(side: List[u32], at: u64) -> Range {
+    Range(start: side[at], len: side[at + 1])
 }
 
 // The scalar specializer changes If with an else arm to Block with a tail.
@@ -2930,9 +2982,6 @@ pub fn place_unit_ascriptions(mut m: Module, u: u64) {
 
 // Each row is its span and then its payload. The commonest are written word by word, in
 // `encode_expr`'s order.
-// The bytes of the shortest wire row: a span, a tag and one word.
-const EXPR_WIRE_MIN: u64 = 13
-
 fn append_expr_rows(mut out: Bytes, t: ExprTable, first: u64) {
     for i in first .. t.len {
         let r = t.rows[i]
@@ -2982,10 +3031,24 @@ fn read_expr_rows(
     mut t: ExprTable,
 ) -> bool {
     let first = t.len
+    let Some(unset) = decode_expr_rows(buf, mut pos, count, now, base_byte, mut t) else {
+        return false
+    }
+    !unset || unset_apart(t, first)
+}
+
+fn decode_expr_rows(
+    buf: Bytes,
+    mut pos: u64,
+    count: u64,
+    now: ExprBases,
+    base_byte: u32,
+    mut t: ExprTable,
+) -> Option[bool] {
     let mut unset = false
     for _ in 0u64 .. count {
         if pos + 9 > list.len(buf) {
-            return false
+            return None
         }
         let start: u32 = list.word_le(buf, pos)
         let span = lex.Span(start: start + base_byte, len: list.word_le(buf, pos + 4))
@@ -3045,7 +3108,7 @@ fn read_expr_rows(
             let mut ok = true
             let e = decode_expr(buf, mut pos, now, mut ok)
             if !ok {
-                return false
+                return None
             }
             if let Unset(..) = e {
                 unset = true
@@ -3053,5 +3116,5 @@ fn read_expr_rows(
             let _ = add_expr(mut t, e, span)
         }
     }
-    !unset || unset_apart(t, first)
+    Some(unset)
 }
