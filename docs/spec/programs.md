@@ -268,6 +268,9 @@ Live or unsupported launches execute. Where every parameter of the selected test
 is determined, whatever the tests beside it do. `conn.new`, `conn.try_send` and
 `conn.try_receive` count as computing there: such a test starts no task and is given no
 connection, so it alone holds both ends of one that it makes.
+An isolated call and a step bound count as computing too. They catch only the test's own
+failures ([FAIL-16](failure.md#fail-16-isolation)) and stop at the same step each time
+([MEM-30](budgets.md#mem-30-step-bounds)), so the pass of a property test can be reused.
 
 A test whose reach holds a function of a foreign module that declares `thread: Initial`
 executes in a process of its own, and that process's initial thread is the module's lane
