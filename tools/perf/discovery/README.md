@@ -37,10 +37,16 @@ flags. A control never contributes a positive verdict.
 
 ## Mining and replaying cases
 
-The [differential driver](differential/main.hirsel) builds each program with
-Hirsel, Clang, GCC and Rust, and compares their answers and effects with the
-[reference meaning](../programs/meaning.hirsel). Run it from a scratch directory. It reads
-and writes `cases/` there, so copy accepted files here yourself.
+The [differential driver](differential/main.hirsel) compares builds with the
+[reference meaning](../programs/meaning.hirsel). Six seeds in each eight compare
+Hirsel, Clang, GCC and Rust. The other two compare equivalent Hirsel trees. One
+reuses a map lookup and the other moves a list at its last use. The driver
+checks both release builds against the same answer and effects, then counts
+user instructions twice each in alternating order with Linux `perf stat`.
+A finding requires the lower count of the slower build to exceed the higher
+count of the faster build by more than 10%. The shrinker rebuilds the rewrite
+and checks its meaning after every edit. Both sources are saved as `mine_v1`
+cases. Run the driver from a scratch directory holding `cases/`.
 
 ```sh
 "$HIRSEL" build tools/perf/discovery/differential --release --grant Exec=host -o DIR/differential
@@ -55,10 +61,10 @@ the shrunk program when it finds something. `recheck PROGRAM.json` compares a
 saved program again. [`mine programs`](../README.md#generated-programs) runs both
 and writes speed shapes to `discovery-inputs/programs.jsonl`.
 
-`mine` reports a disagreement between engines, or a trapping guard that Clang
+`mine` reports disagreements, instruction gaps and trapping guards that Clang
 removes and Hirsel still branches on. It then [reduces](../programs/shrink.hirsel) the program
-while its answer, effects and finding hold, and pairs it with a control whose guard
-must stay. A kept guard is a lead, not a measured gain, so its status is Unknown.
+while its answer, effects and finding hold. For a guard it also emits a control
+whose guard must stay. A kept guard is a lead, not a measured gain, so its status is Unknown.
 
 `ingest` accepts a scout's `cases.jsonl`. A row holds a fragment and a prose control,
 so [swarm.hirsel](swarm.hirsel) supplies the rest of both programs and their answers.

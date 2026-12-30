@@ -181,9 +181,19 @@ fn hirsel(
     source: String,
     seed: u64,
 ) -> Result[Result[discovery.oracle.Reading, discovery.oracle.Fault], String] waits {
+    run_hirsel(h, source, seed, "hirsel-image", Hirsel)
+}
+
+fn run_hirsel(
+    h: Machine,
+    source: String,
+    seed: u64,
+    image: String,
+    engine: discovery.oracle.Engine,
+) -> Result[Result[discovery.oracle.Reading, discovery.oracle.Fault], String] waits {
     save(h, "\(WORK)/hirsel.hdata", PACKAGE)?
     save(h, "\(WORK)/main.hirsel", source)?
-    let built = run(h, h.hirsel, ["build", ".", "--release", "--json", "-o", "hirsel-image"])?
+    let built = run(h, h.hirsel, ["build", ".", "--release", "--json", "-o", clone(image)])?
     match built.ended {
         Exit(0) => {},
         Exit(101) => return Ok(Error(Crashed("compiler trap \(trap(built.err))"))),
@@ -194,18 +204,18 @@ fn hirsel(
         Signal(n) if n != 9 => return Ok(Error(Crashed("compiler signal \(n)"))),
         Signal(_) | Late => return Error(died("hirsel build", built)),
     }
-    let done = run(h, "./hirsel-image", ["\(seed)"])?
+    let done = run(h, "./\(image)", ["\(seed)"])?
     match done.ended {
         Exit(code) => Ok(
             match discovery.oracle.observe(code, done.out, done.err) {
                 Ok(
                     take answer,
-                ) => Ok(discovery.oracle.Reading(engine: Hirsel, answer: take answer)),
+                ) => Ok(discovery.oracle.Reading(engine: engine, answer: take answer)),
                 Error(why) => Error(Garbled(why)),
             },
         ),
         Signal(n) if n != 9 => Ok(Error(Crashed("program signal \(n)"))),
-        Signal(_) => Error(died("hirsel-image", done)),
+        Signal(_) => Error(died(image, done)),
         Late => Ok(Error(Hung)),
     }
 }
@@ -234,8 +244,86 @@ fn c(
     Ok(take out)
 }
 
+fn instructions(
+    h: Machine,
+    image: String,
+    seed: u64,
+    cpus: String,
+    want: discovery.oracle.Answer,
+) -> Result[u64, String] waits {
+    let mut args: List[
+        String,
+    ] = ["stat", "-x", ";", "-e", "instructions:u", "--", "./\(image)", "\(seed)"]
+    let tool = if string.is_empty(cpus) {
+        "/usr/bin/perf"
+    } else {
+        list.insert(mut args, 0, "/usr/bin/perf")
+        list.insert(mut args, 0, clone(cpus))
+        list.insert(mut args, 0, "-c")
+        "/usr/bin/taskset"
+    }
+    let result = run(h, tool, args)?
+    if result.ended != Exit(0) {
+        return Error(died(tool, result))
+    }
+    if discovery.oracle.observe(0, result.out, "")? != want {
+        return Error("the counted run changed its answer")
+    }
+    let counts = perf_host.counters.parse_either(result.err, ["instructions:u"])
+        ?=> |e| perf_host.counters.count_error_text(e)
+    if counts[0].value == 0 {
+        return Error("zero instructions")
+    }
+    Ok(counts[0].value)
+}
+
+fn pair(h: Machine, p: drawn.tree.Program) -> Result[discovery.oracle.Finding, String] waits {
+    let Some(q) = drawn.mechanism.rewrite(p) else {
+        return Error("the rewrite no longer preserves the program")
+    }
+    let want = discovery.cases.answer(p)
+    let mut readings: List[discovery.oracle.Reading] = []
+    for (
+        engine,
+        image,
+        source,
+    ) in [
+        (discovery.oracle.Hirsel, "original", drawn.print.alone(p)),
+        (discovery.oracle.Rewrite, "rewrite", drawn.print.alone(q)),
+    ] {
+        match run_hirsel(h, source, p.seed, image, engine)? {
+            Ok(take r) => list.push(mut readings, take r),
+            Error(fault) => return Ok(Disagreement([(engine, fault)])),
+        }
+    }
+    let verdict = discovery.oracle.compare(want, readings)
+    if verdict != discovery.oracle.Agreement {
+        return Ok(take verdict)
+    }
+    let cores = run(h, "/usr/bin/head", ["-1", "/sys/devices/cpu_core/cpus"])?
+    let cpus = if cores.ended == Exit(0) {
+        string.trim(cores.out)
+    } else {
+        ""
+    }
+    let a = instructions(h, "original", p.seed, cpus, want)?
+    let b = instructions(h, "rewrite", p.seed, cpus, want)?
+    let c = instructions(h, "original", p.seed, cpus, want)?
+    let d = instructions(h, "rewrite", p.seed, cpus, want)?
+    if a > b && c > d {
+        return Ok(discovery.oracle.gap(std.order.min(a, c), std.order.max(b, d)))
+    }
+    if a < b && c < d {
+        return Ok(discovery.oracle.gap(std.order.max(a, c), std.order.min(b, d)))
+    }
+    Ok(Agreement)
+}
+
 /// Four engines on one program, then the guard where Clang proved it away.
 fn measure(h: Machine, p: drawn.tree.Program) -> Result[discovery.oracle.Finding, String] waits {
+    if drawn.mechanism.paired(p) {
+        return pair(h, p)
+    }
     let source = drawn.print.alone(p)
     let mut readings: List[discovery.oracle.Reading] = [
         match hirsel(h, source, p.seed)? {
@@ -291,7 +379,7 @@ fn say(out: Stdout, text: String) -> Result[(), String] waits {
 
 fn mine(h: Machine, out: Stdout, from: u64, to: u64) -> Result[(), String] waits {
     for seed in from .. to {
-        let p = drawn.mechanism.generate(seed)
+        let p = drawn.mechanism.probe(seed)
         let name = discovery.cases.name(p)
         let finding = match measure(h, p) {
             Ok(take f) => take f,
@@ -316,6 +404,12 @@ fn mine(h: Machine, out: Stdout, from: u64, to: u64) -> Result[(), String] waits
         say(
             out, "\t\(drawn.tree.weigh(least.program)) nodes after \(least.probes) probes\t\(discovery.oracle.shown(least.finding))\t\(path)",
         )?
+        if let Some(peer) = discovery.cases.peer(least.program) {
+            let other = "cases/\(peer.family)/\(discovery.cases.slug(least.program))-rewrite.hdata"
+            save(h, other, discovery.oracle.hdata(peer))?
+            say(out, "\trewrite\t\(other)")?
+            continue
+        }
         let Some(q) = drawn.mechanism.control(least.program) else {
             say(out, "\tno control")?
             continue
@@ -368,7 +462,7 @@ fn found(
 ) -> discovery.programs.Verdict waits {
     let mut why: List[String] = []
     let mut unexplained: Option[String] = None
-    if !discovery.programs.wrong(finding) {
+    if !discovery.programs.wrong(finding) && !drawn.mechanism.paired(p) {
         match reasons(h, p) {
             Ok(take r) => {
                 why = take r
@@ -407,7 +501,11 @@ fn judge(h: Machine, p: drawn.tree.Program, shrink: bool) -> discovery.programs.
         } else {
             found(h, least.program, least.finding)
         },
-        Error(_) => found(h, p, finding),
+        Error(why) => if drawn.mechanism.paired(p) {
+            Failed(clone(why))
+        } else {
+            found(h, p, finding)
+        },
     }
 }
 
@@ -506,7 +604,7 @@ pub fn main(argv: Args, c: Clock, root: Dir, x: HostExec, out: Stdout) -> Result
     }
     if words[2] == "probe" {
         let seed: u64 = int.parse(words[3]) ?=> |_| USAGE
-        let verdict = judge(h, drawn.mechanism.generate(seed), true)
+        let verdict = judge(h, drawn.mechanism.probe(seed), true)
         return say(
             out,
             discovery.programs.encode(discovery.programs.Probe(seed: seed, verdict: take verdict))?,

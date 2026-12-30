@@ -74,8 +74,9 @@ have separate columns.
 ### Generated programs
 
 `mine programs` compares random programs built by Hirsel, Clang, GCC and Rust on
-the local machine. It takes no box and no reservation, and needs no profile beyond
-those of the miner. Install the driver beside `hirsel-perf`:
+the local machine. It also compares equivalent Hirsel programs using Linux
+`perf stat` with access to user instruction counts. It takes no reservation.
+Install the driver beside `hirsel-perf` with this command.
 
 ```sh
 $HIRSEL build tools/perf/discovery/differential --frozen --package-store core/vendor \
@@ -95,7 +96,7 @@ minutes. `--seed-start N` starts elsewhere and never moves the cursor back.
 | `programs-wrong-answers.json` | Open wrong answers, crashes and refusals, each with an owner and a repro. They never enter the ranking. |
 | `opportunities.json` | The sweep's ranking with one group for each shrunk speed shape. |
 | `programs/state.json` | Seed cursor and open shapes. |
-| `programs/cases/<id>.hdata` | The shrunk program of each open shape. |
+| `programs/cases/<id>.hdata` | The shrunk program of each open shape. Hirsel pairs also have an `<id>-rewrite.hdata` sibling. |
 
 A kit change replays every open shape first and closes those that now agree.
 A shape is `seen_in_real_code` when a profiled line of the last sweep kept a check
