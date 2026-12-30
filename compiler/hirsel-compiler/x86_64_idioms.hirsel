@@ -1,0 +1,326 @@
+// Scalar sequences whose carries, borrows and tests one flag can hold.
+
+// What a register holds of the comparison of two words: `less` when the first is below the
+// second, `more` when it is above, and `plus` whatever they are. `low` when only the low byte
+// holds it.
+type Ordered: plain + key {
+    less: i64,
+    more: i64,
+    plus: i64,
+    low: bool
+}
+
+// Two words compared, `dst` = whether the first is above the second, less whether it is below,
+// plus `plus`.
+type ThreeWay: plain {
+    end: u64,
+    // The comparison, when the flags do not hold it yet.
+    asks: Option[(Operand, Operand)],
+    dst: u8,
+    plus: i32,
+    // Whether the upper bytes of `dst` are zero already.
+    clear: bool,
+    dead: u64
+}
+
+fn plain_word(n: i64) -> Ordered {
+    Ordered(less: 0, more: 0, plus: n, low: false)
+}
+
+// `x` plus `y`, or less it when `sub`. The counts stay far from the ends of their range.
+fn ordered_sum(x: Ordered, y: Ordered, sub: bool) -> Option[Ordered] {
+    let sign = if sub {
+        -1i64
+    } else {
+        1i64
+    }
+    let less = x.less + y.less * sign
+    let more = x.more + y.more * sign
+    if x.low || y.low || less < -2 || less > 2 || more < -2 || more > 2 {
+        return None
+    }
+    let plus = x.plus + y.plus * sign
+    if plus < -1000000 || plus > 1000000 {
+        return None
+    }
+    Some(Ordered(less: less, more: more, plus: plus, low: false))
+}
+
+// The answer `c` gives about the compared words.
+fn ordered_answer_of(c: machine.Cond, swapped: bool) -> Option[Ordered] {
+    let (less, more, plus): (i64, i64, i64) = if c == machine.Below {
+        (1, 0, 0)
+    } else if c == machine.Above {
+        (0, 1, 0)
+    } else if c == machine.AboveEq {
+        (-1, 0, 1)
+    } else if c == machine.BelowEq {
+        (0, -1, 1)
+    } else {
+        return None
+    }
+    Some(
+        if swapped {
+            Ordered(less: more, more: less, plus: plus, low: false)
+        } else {
+            Ordered(less: less, more: more, plus: plus, low: false)
+        },
+    )
+}
+
+// Whether `x` and `y` are one word before op `j`, which a load a little before it may show.
+fn same_place(p: machine.Plan, ops: List[machine.Op], j: u64, x: Operand, y: Operand) -> bool {
+    if x == y {
+        return true
+    }
+    let (r, slot) = match (x, y) {
+        (InRegister(r), InFrame(slot)) | (InFrame(slot), InRegister(r)) => (r, slot),
+        (InRegister(_), InRegister(_) | AsNumber(_))
+            | (InFrame(_), InFrame(_) | AsNumber(_))
+            | (AsNumber(_), _) => return false,
+    }
+    let mut k = j
+    for _ in 0u64 .. 6 {
+        let Some(before) = preceding_op(ops, k) else {
+            return false
+        }
+        k = before
+        if let machine.Move(dst: machine.Reg(d), src: machine.Slot(from)) = ops[k] {
+            if d == r {
+                return from == slot
+            }
+            continue
+        }
+        if let machine.Move(dst: machine.Reg(d), src: machine.Reg(_))
+            | machine.Imm(dst: d, ..) = ops[k] && d != r {
+            continue
+        }
+        return false
+    }
+    false
+}
+
+// The comparison that leaves in the carry what is taken away, if it has a form.
+fn three_way_question(
+    asks: Option[(Operand, Operand)],
+    exchanged: bool,
+) -> Option[Option[(Operand, Operand)]] {
+    if !exchanged {
+        return Some(asks)
+    }
+    let (x, y) = asks?
+    if let AsNumber(_) = y {
+        return None
+    }
+    Some(Some((y, x)))
+}
+
+// The three-way comparison that begins at op `j`. It relies on both answers coming from one
+// comparison, whose words nothing changes before the last question, and on nothing reading the
+// parts or the flags afterwards: a borrow is then still in the carry when `seta` has answered.
+fn three_way(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    at: At,
+    limit: u64,
+) -> Option[ThreeWay] {
+    let ops = view p.blocks[at.block].ops
+    if let machine.Imm(bits: 0, ..)
+        | machine.Cmp(..)
+        | machine.CmpImm(..)
+        | machine.CmpSlot(..)
+        | machine.SetBit(cond: machine.Below | machine.Above, ..) = ops[at.op] {} else {
+        return None
+    }
+    let next = past(ops, at.op + 1)
+    if next >= limit {
+        return None
+    }
+    if let machine.Branch(..) | machine.Select(..) = ops[next] {
+        return None
+    }
+    let mut held: Inline[Option[Ordered], 16] = [None; 16]
+    let mut asks: Option[(Operand, Operand)] = None
+    // Whether the flags hold the comparison, and with its words exchanged.
+    let mut flags: Option[bool] = Some(false)
+    let mut answered = false
+    let mut written = 0u64
+    let mut best: Option[ThreeWay] = None
+    let mut j = at.op
+    for n in 0u64 .. 16 {
+        if n != 0 {
+            j = past(ops, j + 1)
+        }
+        if j >= limit {
+            break
+        }
+        let mut to: Option[u8] = None
+        if let machine.Imm(dst: d, bits: bits) = ops[j] && d < 16 && bits < 256 {
+            held[int.widen(d)] = Some(plain_word(int.truncate(bits)))
+            to = Some(d)
+        } else if let Some((x, y)) = compared_places(ops[j]) {
+            if (operand_bit(x) | operand_bit(y)) & written != 0 {
+                break
+            }
+            if let Some((l, r)) = asks {
+                if same_place(p, ops, at.op, l, x) && same_place(p, ops, at.op, r, y) {
+                    flags = Some(false)
+                } else if same_place(p, ops, at.op, l, y) && same_place(p, ops, at.op, r, x) {
+                    flags = Some(true)
+                } else {
+                    break
+                }
+            } else if answered {
+                break
+            } else {
+                asks = Some((x, y))
+                flags = Some(false)
+            }
+        } else if let machine.SetBit(cond: c, dst: d) = ops[j] && d < 16 {
+            let Some(swapped) = flags else {
+                break
+            }
+            let Some(answer) = ordered_answer_of(c, swapped) else {
+                break
+            }
+            let mut answer = answer
+            let whole = if let Some(was) = held[int.widen(d)] {
+                !was.low && was == plain_word(0)
+            } else {
+                bits_clear(p, ops, j, d, ~255u64)
+            }
+            answer.low = !whole
+            held[int.widen(d)] = Some(answer)
+            answered = true
+            to = Some(d)
+        } else if let machine.Extend(
+            dst: d,
+            src: s,
+            width: 1,
+            signed: false,
+        ) = ops[j] && d < 16 && s < 16 {
+            let Some(was) = held[int.widen(s)] else {
+                break
+            }
+            // The answer itself fits in a byte. A sum of answers may not.
+            if !was.low {
+                break
+            }
+            let mut whole = was
+            whole.low = false
+            held[int.widen(d)] = Some(whole)
+            to = Some(d)
+        } else if let Some((d, s)) = word_move(ops, j) {
+            if held[int.widen(s)] == None {
+                break
+            }
+            held[int.widen(d)] = held[int.widen(s)]
+            to = Some(d)
+        } else if let machine.ArithImm(
+            op: op,
+            dst: d,
+            imm: imm,
+        ) = ops[j] && d < 16 && (op == machine.Add || op == machine.Sub) {
+            let Some(was) = held[int.widen(d)] else {
+                break
+            }
+            let Some(sum) = ordered_sum(was, plain_word(int.widen(imm)), op == machine.Sub) else {
+                break
+            }
+            held[int.widen(d)] = Some(sum)
+            flags = None
+            to = Some(d)
+        } else if let machine.Arith(
+            op: op,
+            dst: d,
+            src: s,
+        ) = ops[j] && d < 16 && s < 16 && (op == machine.Add || op == machine.Sub) {
+            let (Some(x), Some(y)) = (held[int.widen(d)], held[int.widen(s)]) else {
+                break
+            }
+            let Some(sum) = ordered_sum(x, y, op == machine.Sub) else {
+                break
+            }
+            held[int.widen(d)] = Some(sum)
+            flags = None
+            to = Some(d)
+        } else if let machine.Address(dst: d, at: sum) = ops[j] && d < 16 && sum.base < 16 {
+            let Some(x) = held[int.widen(sum.base)] else {
+                break
+            }
+            let mut total = ordered_sum(x, plain_word(int.widen(sum.offset)), false)
+            if sum.index != machine.NO_REG {
+                if sum.index >= 16 || sum.shift != 0 {
+                    break
+                }
+                let (Some(part), Some(y)) = (total, held[int.widen(sum.index)]) else {
+                    break
+                }
+                total = ordered_sum(part, y, false)
+            }
+            let Some(whole) = total else {
+                break
+            }
+            held[int.widen(d)] = Some(whole)
+            to = Some(d)
+        } else {
+            break
+        }
+        let Some(d) = to else {
+            continue
+        }
+        written = written | reg_bit(d)
+        let Some(now) = held[int.widen(d)] else {
+            continue
+        }
+        if now.low || now.less == 0 || now.less != -now.more || now.less * now.more != -1 {
+            continue
+        }
+        if !flags_dead(ops, j) {
+            continue
+        }
+        let Some(question) = three_way_question(asks, now.less > 0) else {
+            continue
+        }
+        if list.is_empty(ins) {
+            find_live_ins(p, mut ins, mut scratch)
+        }
+        let dead = written & ~reg_bit(d)
+        if live_at(p, ins, mut scratch.tail, at.block, j + 1) & dead != 0 {
+            continue
+        }
+        best = Some(ThreeWay(
+            end: j + 1,
+            asks: question,
+            dst: d,
+            plus: int.truncate(now.plus),
+            clear: false,
+            dead: dead,
+        ))
+    }
+    let mut found = best?
+    let used = if let Some((x, y)) = found.asks {
+        operand_bit(x) | operand_bit(y)
+    } else {
+        0
+    }
+    found.clear = used & reg_bit(found.dst) == 0 && bits_clear(p, ops, at.op, found.dst, ~255u64)
+    Some(found)
+}
+
+fn emit_three_way(mut a: Asm, at: At, t: ThreeWay) -> Result[(), EncodeFault] {
+    let mut clear = t.clear
+    if let Some((x, y)) = t.asks {
+        if !clear && (operand_bit(x) | operand_bit(y)) & reg_bit(t.dst) == 0 {
+            low_op(mut a, [0x31], t.dst, t.dst, false, false)?
+            clear = true
+        }
+        emit_chain(mut a, at, [Ask(x: x, y: y)])?
+    }
+    set_bit(mut a, machine.Above, t.dst)?
+    if !clear {
+        low_op(mut a, [0x0F, 0xB6], t.dst, t.dst, false, true)?
+    }
+    adjust(mut a, t.dst, 3, -t.plus)
+}
