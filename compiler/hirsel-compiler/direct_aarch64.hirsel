@@ -766,8 +766,15 @@ fn parts_for(
                 continue
             }
             if address == None {
-                if let Some((ty, end)) = arm_narrow_to_int(blk.ops, j, p.pool) {
-                    for insn in narrow_to_int(ty) {
+                if let Some((ty, prec, end)) = arm_narrow_to_int(blk.ops, j, p.pool) {
+                    for insn in narrow_to_int(ty, prec) {
+                        placed(aarch64.emit(mut a, insn), i, j)?
+                    }
+                    resume = end
+                    continue
+                }
+                if let Some(end) = arm_i64_to_int(blk.ops, j, p.pool) {
+                    for insn in i64_to_int() {
                         placed(aarch64.emit(mut a, insn), i, j)?
                     }
                     resume = end
@@ -2292,7 +2299,11 @@ type ArmNanStub {
 }
 
 // Match the selector's entire conversion, with or without the check-only annotations.
-fn arm_narrow_to_int(ops: List[Op], j: u64, pool: List[u64]) -> Option[(ir.Int, u64)] {
+fn arm_narrow_to_int(
+    ops: List[Op],
+    j: u64,
+    pool: List[u64],
+) -> Option[(ir.Int, aarch64.Prec, u64)] {
     let lo = if let PoolFloat(ft: 1, prec: aarch64.F64, index: i, ..) = ops[j] {
         if i >= list.len(pool) {
             return None
@@ -2323,45 +2334,90 @@ fn arm_narrow_to_int(ops: List[Op], j: u64, pool: List[u64]) -> Option[(ir.Int, 
     if let ExpectFloat(ft: 2, ..) = ops[at] {
         at += 1
     }
-    let mut expected: List[Op] = [Do(aarch64.FConvert(to: aarch64.F64, rd: 0, rn: 0))]
-    to_int(mut expected)
-    if list.len(ops) - at < list.len(expected) {
-        return None
-    }
-    for op in expected {
-        if ops[at] != op {
-            return None
-        }
+    let mut prec = aarch64.F64
+    if at < list.len(ops) && ops[at] == Do(aarch64.FConvert(to: aarch64.F64, rd: 0, rn: 0)) {
+        prec = aarch64.F32
         at += 1
     }
-    Some((ty, at))
+    Some((ty, prec, after_to_int(ops, at)?))
+}
+
+// The operation after the whole conversion that starts at `at`.
+fn after_to_int(ops: List[Op], at: u64) -> Option[u64] {
+    let mut expected: List[Op] = []
+    to_int(mut expected)
+    let count = list.len(expected)
+    if at > list.len(ops) || list.len(ops) - at < count {
+        return None
+    }
+    for k in 0u64 .. count {
+        if ops[at + k] != expected[k] {
+            return None
+        }
+    }
+    Some(at + count)
+}
+
+// A conversion at `j` between the bounds of i64, which v1 and v2 already hold.
+fn arm_i64_to_int(ops: List[Op], j: u64, pool: List[u64]) -> Option[u64] {
+    let Do(aarch64.FUnary(op: aarch64.Frintz, prec: aarch64.F64, rd: 0, rn: 0)) = ops[j] else {
+        return None
+    }
+    let mut k = j
+    for (ft, bound) in [(2u8, 0x43E0000000000000u64), (1u8, 0xC3E0000000000000u64)] {
+        let mut held = false
+        while !held {
+            if k == 0 {
+                return None
+            }
+            k -= 1
+            if let ExpectFloat(..) | Do(aarch64.FConvert(to: aarch64.F64, rd: 0, rn: 0)) = ops[k] {
+                continue
+            }
+            let PoolFloat(ft: t, prec: aarch64.F64, index: i, ..) = ops[k] else {
+                return None
+            }
+            if t != ft || i >= list.len(pool) || pool[i] != bound {
+                return None
+            }
+            held = true
+        }
+    }
+    after_to_int(ops, j)
+}
+
+fn or_one(r: u8, cond: aarch64.Cond) -> aarch64.Insn {
+    aarch64.Select(op: aarch64.Csinc, width: aarch64.X64, cond: cond, rd: r, rn: r, rm: aarch64.ZR)
+}
+
+// FCVTZS already gives the integer in range and zero, the NaN tag, for a NaN. Lt also holds
+// for a NaN, which keeps it out of the range failures until the last comparison.
+fn i64_to_int() -> List[aarch64.Insn] {
+    let p = aarch64.F64
+    [
+        aarch64.FInt(op: aarch64.Fcvtzs, width: aarch64.X64, prec: p, rd: T0, rn: 0),
+        aarch64.FCompare(prec: p, rn: 0, rm: 1),
+        cset(T1, aarch64.Mi),
+        aarch64.FCompare(prec: p, rn: 0, rm: 2),
+        or_one(T1, aarch64.Lt),
+        cmp_imm(T1, 0),
+        or_one(T0, aarch64.Eq),
+        aarch64.FCompare(prec: p, rn: 0, rm: 0),
+        or_one(T1, aarch64.Vc),
+    ]
 }
 
 // FCVTZS saturates outside i64, so either extreme fails the extension test.
 // For NaN it gives the error tag zero. FCMP sets V to mark that zero as a failure.
-fn narrow_to_int(ty: ir.Int) -> List[aarch64.Insn] {
+fn narrow_to_int(ty: ir.Int, prec: aarch64.Prec) -> List[aarch64.Insn] {
     [
-        aarch64.FInt(op: aarch64.Fcvtzs, width: aarch64.X64, prec: aarch64.F32, rd: T0, rn: 0),
+        aarch64.FInt(op: aarch64.Fcvtzs, width: aarch64.X64, prec: prec, rd: T0, rn: 0),
         extend(T1, T0, ty),
         reg3(aarch64.Subs, aarch64.ZR, T0, T1),
-        aarch64.Select(
-            op: aarch64.Csinc,
-            width: aarch64.X64,
-            cond: aarch64.Eq,
-            rd: T0,
-            rn: T0,
-            rm: aarch64.ZR,
-        ),
+        or_one(T0, aarch64.Eq),
         cset(T1, aarch64.Ne),
-        aarch64.FCompare(prec: aarch64.F32, rn: 0, rm: 0),
-        aarch64.Select(
-            op: aarch64.Csinc,
-            width: aarch64.X64,
-            cond: aarch64.Vc,
-            rd: T1,
-            rn: T1,
-            rm: aarch64.ZR,
-        ),
+        aarch64.FCompare(prec: prec, rn: 0, rm: 0),
+        or_one(T1, aarch64.Vc),
     ]
 }
 
