@@ -724,7 +724,11 @@ uninit. Any other assignment is refused here, at `q`.
 one, by rows T3.1 to T3.4 of the [transition table](#own-26-the-transition-table). From the
 resolution of `q` until the install, `q` is reserved: `e` may read and view places
 overlapping `q`, but may not move, assign, replace, destructure, lend `mut` or drop any of
-them, so a failure in `e` leaves `q` unchanged. The new value is installed before the old one
+them, so a failure in `e` leaves `q` unchanged. The exception is a whole variable assigned
+with `=`: its slot stays where it is, so it is not reserved, and `e` may move it where any
+expression could, as in `x = f(take x)`, assign it or lend it `mut`. The new value is
+installed in the slot as `e` left it, by T3.4 if it was moved, and if `e` fails, what `e` did
+to the variable stands. The new value is installed before the old one
 is dropped and belongs to `q` from then on: if the old value's finalizer fails, `q` holds the
 new value and its owner cleans it up as usual. An index inside `q`, or inside any place
 read, holds the element, `Box` or counted payload it indexes in the same way until the index
@@ -734,6 +738,11 @@ evaluates the right side, computes, and installs.
 
 ```hirsel
 fn f(mut s: String) { s = string.from("new") }  // old s dropped at install
+fn dashed(take s: String) -> String { string.push(mut s, "-"); s }
+fn g(take s: String) -> String {
+  s = dashed(take s)                            // s is moved, then set again
+  s
+}
 ```
 ```hirsel run
 resource type Job { a: i64, b: i64 }
