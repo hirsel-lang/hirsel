@@ -483,6 +483,10 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   still take a `u64`. An element is mutated in place through
   its index place (`xs[i] = x`, or `mut xs[i]` as an argument), including nested places
   such as `rows[i][j] = x` and `list.push(mut rows[i], x)`; `list.get` gives a view.
+  `list.get_mut(mut xs, i, f)` lends element `i` to `f` and returns `Some` of its result, or
+  `None` without calling `f` when `i` is out of range. It and `f` are `nofail`
+  ([LANG-8](language.md#lang-8-signatures)), so cleanup can change an element with it. `xs`
+  stays lent while `f` runs, so `f` cannot reach, resize or drop the list.
   Maps have no index place; use `map.update(mut m, k, f)` to mutate a value in place.
   `list.fill(mut xs, n, x)` appends `n`
   copies of the plain `x`, growing once to at least `len + n`.

@@ -286,6 +286,34 @@ the operation. A finalizer writes the word after its parameter, `drop(r) noalloc
 same package, the report also names the chain of calls from it to an operation that may
 allocate; the chain is diagnostic only and never changes what is accepted.
 
+`nofail` stands in the place of `noalloc` and implies it. It promises that a call cannot fail
+on any path, and it is part of the callable type (LANG-13). The promise is checked like
+`noalloc`, from signatures and the body's own text: no value, range or proof makes an operation
+acceptable, so `xs[0]` and `1 + 2` are refused too. In a `nofail` body each of these is refused
+here, at the operation, besides everything a `noalloc` body refuses:
+
+- `+`, `-`, `*`, `/`, `%`, `<<` and `>>` on integers, integer negation, indexing, slicing, and
+  every core operation that can fail with `Overflow`, `Division` or `Bounds`, such as
+  `int.narrow` and `list.set`. The wrapping, saturating, checked and `Option`-returning forms
+  are allowed;
+- `fail`, `assert`, `option.unwrap`, `result.unwrap`, re-raising a cause, and `isolate`;
+- `while` and `loop`. `for` is allowed;
+- a call of a function, or an invocation of a callable, whose type is not `nofail`. The direct
+  calls of `list.clear` and `list.truncate` that `noalloc` allows are allowed here too;
+- recursion, directly or through other functions, whether the body calls or only names them.
+
+`list.get_mut` changes a list element in such a body
+([core library](core.md#contracts-the-signatures-do-not-state)). A `nofail waits` function may
+still end early when a wait observes cancellation. A closure takes the mark as it takes
+`noalloc`: written after its header, or because a `nofail` callable type is expected of it. One
+written `noalloc` is not `nofail`.
+
+```hirsel
+fn release(mut held: List[u64], i: u64) nofail {
+    let _ = list.get_mut(mut held, i, scoped fn(mut n) { n = int.saturating_sub(n, 1) })
+}
+```
+
 A body that does not have its declared result type is refused by LANG-11, at the
 expression that has the wrong type.
 
@@ -773,7 +801,8 @@ where the closure is defined, and a closure that does not fit is refused here; t
 diagnostic points at the first `mut` entry. A `scoped[view] fn` fits a `scoped fn` of the
 same parameters and result, losing its promise; a `scoped fn` never fits a `scoped[view]
 fn`. Its result names no anchor but a region (OWN-20). An owning closure is never `shareable`
-([OWN-4](ownership.md#own-4-bounds)). A callable type also says whether it is `waits` and whether it is `noalloc` (LANG-8). A callable fits a callable type
+([OWN-4](ownership.md#own-4-bounds)). A callable type also says whether it is `waits` and whether it is `noalloc` or `nofail` (LANG-8). A `nofail` callable
+fits a `noalloc` type, and either fits a type with neither word. A callable fits a callable type
 when its parameter modes and types and its result are identical, its kind is admitted, and
 the expected type admits its declared `waits` mark. A callable that does not fit is
 refused here, at the callable.

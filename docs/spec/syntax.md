@@ -42,7 +42,7 @@ may also use a keyword as its former name after `was` or as a member of a part p
 It remains an ordinary name elsewhere. In other positions a keyword cannot
 be used as a name. These words are contextual and ordinary elsewhere: `drop` after a resource declaration; `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `integer`, `float`, `byte_array`, `packed`,
 `streamable`, `codec` and `inert` in a bound list; `via` after a bound list, and `to` and `from` in
-its parentheses; `removed` before a field or variant name; `was` after a type's bounds, or after its name and type parameters when it has none, after its `via` and `grant bytes` when no `was` stands earlier, and after a field's type or a variant on the same line; `own` before `fn` in a type; `waits` after a function or callable header; `noalloc` after a function, callable or closure header, after `waits`, and after a finalizer's parameter; `bound` before `bytes` or `steps` at the start of a primary expression or before a bound alias name at item scope; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `plain` before `[` at the start of a primary expression, unless a parameter, `let`, mapper or pattern earlier in the same item names a local `plain`, which `plain[i]` then indexes; `pkg` in the visibility position of a named declaration; `cold` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
+its parentheses; `removed` before a field or variant name; `was` after a type's bounds, or after its name and type parameters when it has none, after its `via` and `grant bytes` when no `was` stands earlier, and after a field's type or a variant on the same line; `own` before `fn` in a type; `waits` after a function or callable header; `noalloc` after a function, callable or closure header, after `waits`, and after a finalizer's parameter; `nofail` after a function, callable or closure header, in the place of `noalloc`; `bound` before `bytes` or `steps` at the start of a primary expression or before a bound alias name at item scope; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `plain` before `[` at the start of a primary expression, unless a parameter, `let`, mapper or pattern earlier in the same item names a local `plain`, which `plain[i]` then indexes; `pkg` in the visibility position of a named declaration; `cold` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
 `View`, `Rc`, `Arc` and `Capacity`, are ordinary names. `_` is the discard pattern, and after `const` it names an assertion
 ([LANG-20](language.md#lang-20-constants)). In a function or closure parameter list,
 it discards the parameter without introducing a name. Each discarded parameter keeps its
@@ -278,7 +278,7 @@ visibility  = "pub" | "pkg" ;
 const-def   = "const", name, [ generics ], ":", type, "=", expression ;
 function    = "fn", name, fn-header, block ;
 fn-header   = [ generics ], "(", list(parameter), ")", [ "->", type ],
-              [ "waits" ], [ "noalloc" ], [ outlives ] ;
+              [ "waits" ], [ "noalloc" | "nofail" ], [ outlives ] ;
 parameter   = [ "take" | "mut" | "bytes" | "steps" ], parameter-name, ":", type, [ param-parts ] ;
 param-parts = "{", nonempty(part-access), "}" ;
 part-access = [ "mut" ], part-path ;
@@ -323,7 +323,7 @@ type-atom   = type-path, [ "[", nonempty(type-arg), "]" ]
             | "(", ")" | "(", type, ")" | "(", type, ",", list(type), ")"
             | [ ( "scoped" | "own" ), [ "[", callable-bound, { "+", callable-bound }, "]" ] ],
               "fn", "(", list(fn-param), ")",
-              [ "->", type ], [ "waits" ], [ "noalloc" ] ;
+              [ "->", type ], [ "waits" ], [ "noalloc" | "nofail" ] ;
 type-arg    = type | "in", place | integer | "_" ;  (* _ only for the length in Inline[T, _], SEM-9 *)
 callable-bound = "view" | bound-name ;
 fn-param    = [ "take" | "mut" | "bytes" | "steps" ], [ name, ":" ], type ;
@@ -374,7 +374,7 @@ if-expr     = "if", if-cond, block, [ "else", ( block | if-expr ) ] ;
 match-expr  = "match", expression, "{", [ arm, { entry-sep, arm }, [ entry-sep ] ], "}" ;
 arm         = pattern, [ "if", expression ], "=>", expression ;
 closure     = [ "scoped" ], "fn", "(", list(closure-param), ")", [ "->", type ], [ "waits" ],
-              [ "noalloc" ], block ;
+              [ "noalloc" | "nofail" ], block ;
 closure-param = [ "take" | "mut" | "bytes" ], parameter-name, [ ":", type ] ;
 
 (* patterns *)
