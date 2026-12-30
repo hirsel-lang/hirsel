@@ -37,6 +37,134 @@ fn a_finalizer_under_any_owner_reaches_the_caller() -> Result[(), ()] {
     Ok(())
 }
 
+// Shortening or dropping a list, and dropping a map, releases each element once and in order,
+// whichever of them fail (FAIL-10, FAIL-12). A digit of `fails` says how the finalizer of the
+// element in that place fails: 0 not at all, or with a cause of kind 1, 2 or 3. `|` marks where
+// the statement after the release runs, which a failure skips.
+@test
+fn a_failing_element_leaves_the_rest_to_be_released_once_in_order() {
+    let types =
+        #|resource type Part { out: Stdout, tag: String, k: u64 } drop(p) {
+        #|    let _ = stdout.write(p.out, p.tag)
+        #|    if p.k == 1 { let xs = [7u64]; sink(xs[p.k]) }
+        #|    if p.k == 2 { sink(5u64 / (p.k - 2)) }
+        #|    if p.k == 3 { sink(option.unwrap(if p.k == 3 { None } else { Some(p.k) })) }
+        #|}
+        #|type Two { p: Part, n: u64 }
+        #|type Three { s: String, p: Part, n: u64 }
+        #|type Some3 = Off | Full(Part, String) | Count(u64)
+        #|fn sink(x: u64) { assert(x != 987654321) }
+        #|fn mark(out: Stdout, tag: String) waits { let _ = stdout.write(out, tag) }
+        #|fn part(out: Stdout, tag: String, k: u64) -> Part { match Part(out: out, tag: clone(tag), k: k) { Ok(p) => p, Error(_) => core.fail("part") } }
+        #|
+    let elements = [
+        ("Part", "PART", ""),
+        ("Two", "Two(p: PART, n: 5)", ""),
+        ("Three", "Three(s: \"\\(n)s\", p: PART, n: 5)", ""),
+        (
+            "Some3",
+            "Full(PART, \"\\(n)s\")",
+            "list.push(mut xs, Off)\n    list.push(mut xs, Count(n))",
+        ),
+    ]
+    let lists: List[
+        (String, String, String, List[u64]),
+    ] = [
+        ("0000", "drop(take xs)", "abcd|", []),
+        ("2000", "drop(take xs)", "abcd", [2]),
+        ("0201", "drop(take xs)", "abcd", [2, 1]),
+        ("0003", "drop(take xs)", "abcd", [3]),
+        ("2131", "drop(take xs)", "abcd", [2, 1, 3, 1]),
+        ("0000", "list.truncate(mut xs, keep)", "cd|ab", []),
+        ("0021", "list.truncate(mut xs, keep)", "cdab", [2, 1]),
+        ("0002", "list.truncate(mut xs, keep)", "cdab", [2]),
+        ("1020", "list.truncate(mut xs, keep)", "cdab", [2, 1]),
+        ("0000", "list.truncate(mut xs, 100)", "|abcd", []),
+        ("0100", "list.clear(mut xs)", "abcd", [1]),
+        ("0000", "list.clear(mut xs)", "abcd|", []),
+        ("", "drop(take xs)", "|", []),
+        ("", "list.truncate(mut xs, 0)", "|", []),
+        ("", "list.clear(mut xs)", "|", []),
+    ]
+    // The place named second is removed first, and released there.
+    let maps: List[
+        (String, String, String, List[u64]),
+    ] = [
+        ("0000", "", "abcd|", []),
+        ("2000", "", "abcd", [2]),
+        ("0130", "", "abcd", [1, 3]),
+        ("0001", "", "abcd", [1]),
+        ("2131", "", "abcd", [2, 1, 3, 1]),
+        ("2010", "b", "bacd", [2, 1]),
+        ("0002", "d", "dabc", [2]),
+        ("", "", "|", []),
+    ]
+    let tags = ["a", "b", "c", "d"]
+    let mut programs: List[(String, String, List[u64])] = []
+    for (ty, made, between) in view elements {
+        for (fails, released, out, kinds) in view lists {
+            let mut body = "let mut xs: List[\(ty)] = list.new()\n"
+            for i in 0u64 .. string.byte_len(fails) {
+                let k = string.as_bytes(fails)[i] - 48
+                let one = swap(made, "PART", "part(out, \"\(tags[i])\", \(k))")
+                string.push(mut body, "    \(between)\n    list.push(mut xs, \(one))\n")
+            }
+            // Two elements that own nothing stand before each one of `Some3`.
+            let keep = if between == "" {
+                "2"
+            } else {
+                "6"
+            }
+            string.push(mut body, "    let keep: u64 = \(keep)\n    \(released)")
+            list.push(mut programs, (take body, clone(out), clone(kinds)))
+        }
+    }
+    for (ty, made, between) in view elements {
+        if between != "" {
+            continue
+        }
+        for (fails, removed, out, kinds) in view maps {
+            let mut body = "let mut xs: Map[String, \(ty)] = map.new()\n"
+            for i in 0u64 .. string.byte_len(fails) {
+                let k = string.as_bytes(fails)[i] - 48
+                let one = swap(made, "PART", "part(out, \"\(tags[i])\", \(k))")
+                string.push(
+                    mut body, "    let _ = map.insert(mut xs, \"\\(n)\(tags[i])\", \(one))\n",
+                )
+            }
+            if removed != "" {
+                string.push(mut body, "    drop(map.remove(mut xs, \"\\(n)\(removed)\"))\n")
+            }
+            string.push(mut body, "    drop(take xs)")
+            list.push(mut programs, (take body, clone(out), clone(kinds)))
+        }
+    }
+    for (body, out, kinds) in view programs {
+        let (
+            c,
+            lowered,
+        ) = rn_lowered(
+            "\(types)fn run(out: Stdout, n: u64) waits {\n    \(body)\n    mark(out, \"|\")\n}\nfn main(out: Stdout) -> u64 waits { run(out, 17); 9 }\n",
+        )
+        let optimised = do_rewrite_bodies("release", lowered)
+        let forms = [take lowered, take optimised]
+        for bodies in view forms {
+            let ran = rn_start(c, bodies)
+            let want: Option[List[u64]] = if list.is_empty(kinds) {
+                Some([9u64])
+            } else {
+                None
+            }
+            if ran.result != want || ran.out != out || ran.leaked != 0 {
+                fail("\(body): \(ran.out), \(ran.leaked) left")
+            }
+            if !list.is_empty(kinds) && rn_uncaught_of(c, bodies) != kinds {
+                fail("\(body): other causes")
+            }
+        }
+    }
+}
+
 // Only the declarations change, so every body that releases one of these types keeps its text.
 // `module_revision` compares each build with one that starts from nothing.
 @test
