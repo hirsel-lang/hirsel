@@ -40,6 +40,25 @@ const COOKIE_OCTET_LO: u64 = 0xf7ffeffa00000000
 
 const COOKIE_OCTET_HI: u64 = 0x7fffffffefffffff
 
+const HIGH_NIBBLES: Inline[u8, 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+const CHAR_TOKEN: u8 = 1
+
+const CHAR_VALUE: u8 = 2
+
+const CHAR_DATE_DELIM: u8 = 4
+
+// 0 = invalid, 1 = alnum, 2 = '-', 3 = '.'.
+const DOMAIN_CLASS: Inline[u8, 256] = domain_class_table()
+
+const CHAR_CLASS: Inline[u8, 256] = char_class_table()
+
+const TOKEN_NIBBLES: Inline[u8, 16] = token_nibbles()
+
+const VALUE_NIBBLES: Inline[u8, 16] = value_nibbles()
+
+const DOMAIN_NIBBLES: Inline[u8, 16] = domain_nibbles()
+
 fn cookie_octet(b: u8) -> bool noalloc {
     if b < 64 {
         ((COOKIE_OCTET_LO >> int.widen(b)) & 1) != 0
@@ -50,12 +69,105 @@ fn cookie_octet(b: u8) -> bool noalloc {
     }
 }
 
+fn char_class_table() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 128 {
+        let b: u8 = int.truncate(i)
+        let mut bits: u8 = 0
+        if http1.token(b) {
+            bits |= CHAR_TOKEN
+        }
+        if cookie_octet(b) {
+            bits |= CHAR_VALUE
+        }
+        if b == 9
+            || (b >= 32 && b <= 47)
+            || (b >= 59 && b <= 64)
+            || (b >= 91 && b <= 96)
+            || (b >= 123 && b <= 126) {
+            bits |= CHAR_DATE_DELIM
+        }
+        map[i] = bits
+    }
+    map
+}
+
+fn domain_class_table() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 128 {
+        let b: u8 = int.truncate(i)
+        if int.is_ascii_alpha(b) || int.is_ascii_digit(b) {
+            map[i] = 1
+        } else if b == b'-' {
+            map[i] = 2
+        } else if b == b'.' {
+            map[i] = 3
+        }
+    }
+    map
+}
+
+fn token_nibbles() -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    for b in 0u8 .. 128 {
+        if http1.token(b) {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn value_nibbles() -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    for b in 0u8 .. 128 {
+        if cookie_octet(b) {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn domain_nibbles() -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    let classes = domain_class_table()
+    for b in 0u8 .. 128 {
+        if classes[b] != 0 {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn outside(v: Simd[u8, 16], low: Simd[u8, 16]) -> u64 noalloc {
+    let high: Simd[u8, 16] = simd.from(HIGH_NIBBLES)
+    let held = simd.swizzle(low, v & simd.splat(15)) & simd.swizzle(high, v >> 4)
+    simd.bitmask(simd.eq(held, simd.splat(0)))
+}
+
+fn all_in_simd(data: Bytes, start: u64, end: u64, low: Simd[u8, 16]) -> bool noalloc {
+    let mut i = start
+    while i + 16 <= end {
+        if outside(list.lanes(data, i), low) != 0 {
+            return false
+        }
+        i += 16
+    }
+    if i < end && outside(list.lanes(data, end - 16), low) != 0 {
+        return false
+    }
+    true
+}
+
 fn valid_name(data: Bytes, s: http1.Span) -> bool noalloc {
     if s.end <= s.start {
         return false
     }
+    if s.end - s.start >= 16 {
+        return all_in_simd(data, s.start, s.end, simd.from(TOKEN_NIBBLES))
+    }
+    let classes = view CHAR_CLASS
     for i in s.start .. s.end {
-        if !http1.token(data[i]) {
+        if (classes[data[i]] & CHAR_TOKEN) == 0 {
             return false
         }
     }
@@ -72,8 +184,12 @@ fn valid_value(data: Bytes, s: http1.Span) -> bool noalloc {
         start += 1
         end -= 1
     }
+    if end - start >= 16 {
+        return all_in_simd(data, start, end, simd.from(VALUE_NIBBLES))
+    }
+    let classes = view CHAR_CLASS
     for i in start .. end {
-        if !cookie_octet(data[i]) {
+        if (classes[data[i]] & CHAR_VALUE) == 0 {
             return false
         }
     }
@@ -202,15 +318,54 @@ fn parse_tail(
 }
 
 fn text_at(data: Bytes, s: http1.Span, text: Bytes) -> bool noalloc {
-    if width(s) != list.len(text) {
-        return false
+    http1.equal_ascii_lower(list.slice(data, s.start, s.end), text)
+}
+
+fn parse_8_digits(w: u64) -> Option[u64] noalloc {
+    let hi_err = (w & 0xf0f0f0f0f0f0f0f0u64) ^ 0x3030303030303030u64
+    let lo_err = (int.wrapping_add(w, 0x0606060606060606u64) & 0xf0f0f0f0f0f0f0f0u64)
+        ^ 0x3030303030303030u64
+    if (hi_err | lo_err) != 0 {
+        return None
     }
-    for i in 0 .. width(s) {
-        if int.to_ascii_lower(data[s.start + i]) != text[i] {
-            return false
+    let mut x = w & 0x0f0f0f0f0f0f0f0fu64
+    x = ((x & 0x00ff00ff00ff00ffu64) * 10) + ((x >> 8) & 0x00ff00ff00ff00ffu64)
+    x = ((x & 0x0000ffff0000ffffu64) * 100) + ((x >> 16) & 0x0000ffff0000ffffu64)
+    Some(((x & 0x00000000ffffffffu64) * 10000) + (x >> 32))
+}
+
+fn parse_decimal_short(data: Bytes, start: u64, end: u64) -> Option[u64] noalloc {
+    let mut i = start
+    let mut v = 0u64
+    while end - i >= 8 {
+        let chunk = parse_8_digits(list.word_le(data, i))?
+        v = v * 100000000 + chunk
+        i += 8
+    }
+    while i < end {
+        let d = int.wrapping_sub(data[i], b'0')
+        if d > 9 {
+            return None
         }
+        v = v * 10 + int.widen(d)
+        i += 1
     }
-    true
+    Some(v)
+}
+
+fn clamp_max_age(value: u64, negative: bool) -> i64 noalloc {
+    if negative {
+        if value >= 9223372036854775808u64 {
+            -9223372036854775808
+        } else {
+            let signed: i64 = int.narrow(value)
+            -signed
+        }
+    } else if value >= 9223372036854775807u64 {
+        9223372036854775807
+    } else {
+        int.narrow(value)
+    }
 }
 
 fn parse_max_age(data: Bytes, s: http1.Span) -> Option[i64] noalloc {
@@ -222,71 +377,125 @@ fn parse_max_age(data: Bytes, s: http1.Span) -> Option[i64] noalloc {
     if at >= s.end {
         return None
     }
-    for i in at .. s.end {
-        if !int.is_ascii_digit(data[i]) {
+    if s.end - at <= 19 {
+        let value = parse_decimal_short(data, at, s.end)?
+        return Some(clamp_max_age(value, negative))
+    }
+    let mut p = at
+    while p < s.end && data[p] == b'0' {
+        p += 1
+    }
+    if p == s.end {
+        return Some(0)
+    }
+    if s.end - p <= 19 {
+        let value = parse_decimal_short(data, p, s.end)?
+        return Some(clamp_max_age(value, negative))
+    }
+    let mut i = p
+    while s.end - i >= 8 {
+        let w: u64 = list.word_le(data, i)
+        let hi_err = (w & 0xf0f0f0f0f0f0f0f0u64) ^ 0x3030303030303030u64
+        let lo_err = (int.wrapping_add(w, 0x0606060606060606u64) & 0xf0f0f0f0f0f0f0f0u64)
+            ^ 0x3030303030303030u64
+        if (hi_err | lo_err) != 0 {
             return None
         }
+        i += 8
     }
-    let limit: u64 = if negative {
-        9223372036854775808
-    } else {
-        9223372036854775807
+    while i < s.end {
+        if int.wrapping_sub(data[i], b'0') > 9 {
+            return None
+        }
+        i += 1
     }
-    match int.parse_decimal_span(data, at, s.end, limit) {
-        Ok(value) => {
-            if value == 9223372036854775808 {
-                Some(-9223372036854775808)
-            } else {
-                let signed: i64 = int.narrow(value)
-                Some(
-                    if negative {
-                        -signed
-                    } else {
-                        signed
-                    },
-                )
-            }
+    Some(
+        if negative {
+            -9223372036854775808
+        } else {
+            9223372036854775807
         },
-        Error(_) => {
-            if negative {
-                Some(-9223372036854775808)
-            } else {
-                Some(9223372036854775807)
-            }
-        },
+    )
+}
+
+fn check_domain_dots(data: Bytes, base: u64, dots: u64, mut label_start: u64) -> bool noalloc {
+    let mut m = dots
+    while m != 0 {
+        let at = base + int.widen(int.trailing_zeros(m))
+        let run = at - label_start
+        if run == 0 || run > 63 || data[at - 1] == b'-' || data[at + 1] == b'-' {
+            return false
+        }
+        label_start = at + 1
+        m &= m - 1
     }
+    true
 }
 
 fn valid_domain(data: Bytes, s: http1.Span) -> bool noalloc {
-    if width(s) == 0 || width(s) > 253 {
+    let lo = s.start
+    let hi = s.end
+    let n = hi - lo
+    if n == 0
+        || n > 253
+        || data[lo] == b'.'
+        || data[lo] == b'-'
+        || data[hi - 1] == b'.'
+        || data[hi - 1] == b'-' {
         return false
     }
-    let mut label_len: u64 = 0
-    let mut ends_in_hyphen = false
-    let mut numeric = true
-    for i in s.start .. s.end {
-        let b = data[i]
-        if b == b'.' {
-            if label_len == 0 || ends_in_hyphen {
+    let mut label_start = lo
+    if n >= 16 {
+        let low_dom: Simd[u8, 16] = simd.from(DOMAIN_NIBBLES)
+        let dot_vec: Simd[u8, 16] = simd.splat(b'.')
+        let mut i = lo
+        while i + 16 <= hi {
+            let v: Simd[u8, 16] = list.lanes(data, i)
+            if outside(v, low_dom) != 0 {
                 return false
             }
-            label_len = 0
-            numeric = true
-        } else {
-            if label_len == 63
-                || !(
-                    int.is_ascii_alpha(b) || int.is_ascii_digit(b) || (b == b'-' && label_len != 0)
-                ) {
+            let dots = simd.bitmask(simd.eq(v, dot_vec))
+            if dots != 0 && !check_domain_dots(data, i, dots, mut label_start) {
                 return false
             }
-            if !int.is_ascii_digit(b) {
-                numeric = false
-            }
-            label_len += 1
+            i += 16
         }
-        ends_in_hyphen = b == b'-'
+        if i < hi {
+            let last = hi - 16
+            let shift = i - last
+            let v: Simd[u8, 16] = list.lanes(data, last)
+            if outside(v, low_dom) != 0 {
+                return false
+            }
+            let dots = simd.bitmask(simd.eq(v, dot_vec)) >> shift
+            if dots != 0 && !check_domain_dots(data, i, dots, mut label_start) {
+                return false
+            }
+        }
+        if hi - label_start > 63 {
+            return false
+        }
+    } else {
+        let classes = view DOMAIN_CLASS
+        for i in lo .. hi {
+            let c = classes[data[i]]
+            if c == 0 {
+                return false
+            }
+            if c == 3 {
+                if i == label_start || data[i - 1] == b'-' || data[i + 1] == b'-' {
+                    return false
+                }
+                label_start = i + 1
+            }
+        }
     }
-    label_len != 0 && !ends_in_hyphen && !numeric
+    for i in label_start .. hi {
+        if int.wrapping_sub(data[i], b'0') > 9 {
+            return true
+        }
+    }
+    false
 }
 
 fn starts_with_ascii(data: Bytes, s: http1.Span, prefix: Bytes) -> bool noalloc {
@@ -294,12 +503,7 @@ fn starts_with_ascii(data: Bytes, s: http1.Span, prefix: Bytes) -> bool noalloc 
     if width(s) < p {
         return false
     }
-    for i in 0 .. p {
-        if int.to_ascii_lower(data[s.start + i]) != int.to_ascii_lower(prefix[i]) {
-            return false
-        }
-    }
-    true
+    http1.equal_ascii_lower(list.slice(data, s.start, s.start + p), prefix)
 }
 
 fn valid_cookie_prefix(
@@ -309,22 +513,49 @@ fn valid_cookie_prefix(
     has_domain: bool,
     has_root_path: bool,
 ) -> bool noalloc {
-    if starts_with_ascii(data, name, b"__secure-") {
-        return secure
-    }
-    if starts_with_ascii(data, name, b"__host-") {
-        return secure && !has_domain && has_root_path
+    if width(name) >= 7 && data[name.start] == b'_' && data[name.start + 1] == b'_' {
+        if starts_with_ascii(data, name, b"__secure-") {
+            return secure
+        }
+        if starts_with_ascii(data, name, b"__host-") {
+            return secure && !has_domain && has_root_path
+        }
     }
     true
 }
 
 fn valid_path(data: Bytes, s: http1.Span) -> bool noalloc {
-    if width(s) == 0 || data[s.start] != b'/' {
+    let lo = s.start
+    let hi = s.end
+    let n = hi - lo
+    if n == 0 || data[lo] != b'/' {
         return false
     }
-    for i in s.start .. s.end {
+    if n >= 16 {
+        let sp: Simd[u8, 16] = simd.splat(32)
+        let span95: Simd[u8, 16] = simd.splat(95)
+        let semi: Simd[u8, 16] = simd.splat(b';')
+        let mut i = lo
+        while i + 16 <= hi {
+            let v: Simd[u8, 16] = list.lanes(data, i)
+            let bad = ~simd.lt(simd.wrapping_sub(v, sp), span95) | simd.eq(v, semi)
+            if simd.bitmask(bad) != 0 {
+                return false
+            }
+            i += 16
+        }
+        if i < hi {
+            let v: Simd[u8, 16] = list.lanes(data, hi - 16)
+            let bad = ~simd.lt(simd.wrapping_sub(v, sp), span95) | simd.eq(v, semi)
+            if simd.bitmask(bad) != 0 {
+                return false
+            }
+        }
+        return true
+    }
+    for i in lo .. hi {
         let b = data[i]
-        if b < 32 || b > 126 || b == b';' {
+        if int.wrapping_sub(b, 32) >= 95 || b == b';' {
             return false
         }
     }
@@ -332,26 +563,27 @@ fn valid_path(data: Bytes, s: http1.Span) -> bool noalloc {
 }
 
 fn date_delimiter(b: u8) -> bool noalloc {
-    b == 9
-        || (b >= 32 && b <= 47)
-        || (b >= 59 && b <= 64)
-        || (b >= 91 && b <= 96)
-        || (b >= 123 && b <= 126)
+    (CHAR_CLASS[b] & CHAR_DATE_DELIM) != 0
 }
 
 fn date_number(data: Bytes, token: http1.Span, min: u64, max: u64) -> Option[u16] noalloc {
     let mut end = token.start
-    while end < token.end && int.is_ascii_digit(data[end]) {
+    let mut value: u64 = 0
+    while end < token.end {
+        let d = int.wrapping_sub(data[end], b'0')
+        if d > 9 {
+            break
+        }
+        if end - token.start < max {
+            value = value * 10 + int.widen(d)
+        }
         end += 1
     }
     let digits = end - token.start
     if digits < min || digits > max {
         return None
     }
-    match int.parse_decimal_span(data, token.start, end, 9999) {
-        Ok(n) => Some(int.narrow(n)),
-        Error(_) => None,
-    }
+    Some(int.narrow(value))
 }
 
 fn date_clock(data: Bytes, token: http1.Span) -> Option[(u8, u8, u8)] noalloc {
@@ -518,11 +750,27 @@ pub fn parse_set_cookie(data: Bytes) -> Result[SetCookie, Error] noalloc {
     let n = list.len(data)
     let (first, first_next) = next_piece(data, 0)
     let pair = pair_at(data, first, true)?
-    for i in first_next .. n {
-        let b = data[i]
-        if (b < 32 && b != 9) || b == 127 {
-            return Error(Invalid(i))
+    let mut ctrl_i = first_next
+    if n - ctrl_i >= 16 {
+        let sp: Simd[u8, 16] = simd.splat(32)
+        let tab: Simd[u8, 16] = simd.splat(9)
+        let del: Simd[u8, 16] = simd.splat(127)
+        while n - ctrl_i >= 16 {
+            let v: Simd[u8, 16] = list.lanes(data, ctrl_i)
+            let bad = (simd.lt(v, sp) & ~simd.eq(v, tab)) | simd.eq(v, del)
+            let mask = simd.bitmask(bad)
+            if mask != 0 {
+                return Error(Invalid(ctrl_i + int.widen(int.trailing_zeros(mask))))
+            }
+            ctrl_i += 16
         }
+    }
+    while ctrl_i < n {
+        let b = data[ctrl_i]
+        if (b < 32 && b != 9) || b == 127 {
+            return Error(Invalid(ctrl_i))
+        }
+        ctrl_i += 1
     }
     let mut result = SetCookie(
         name: pair.name,
