@@ -3405,23 +3405,41 @@ fn http_refusal_burst_and_recovery_class(tasks: Tasks) waits {
     network.simulated_whole(tasks, refusal_burst_and_recovery)
 }
 
-fn spin_handler(
-    _req: std.http.Request,
-    _scratch: Region,
-    mut _out: std.http.Responder,
-    state: EchoState,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let end = host.mono_ns(state.clock) + 2000000
-    while host.mono_ns(state.clock) < end {}
-    Ok(Reply(std.http.response(200, b"ok", false)?))
-}
-
 fn fast_direct_handler(
     _req: std.http.Request,
     _scratch: Region,
     _state: EchoState,
 ) -> Result[std.http.Response, std.http.HandlerError] {
     std.http.response(200, b"fast", false)
+}
+
+fn work_handler(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: EchoState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    Ok(Reply(std.http.response(200, b"ok", false)?))
+}
+
+fn hold_handler(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    state: EchoState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    host.sleep_until(state.clock, after_ms(host.mono_ns(state.clock), 640))
+    Ok(Reply(std.http.response(200, b"ok", false)?))
+}
+
+fn slow_handler(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    state: EchoState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    host.sleep_until(state.clock, after_ms(host.mono_ns(state.clock), 20))
+    Ok(Reply(std.http.response(200, b"ok", false)?))
 }
 
 fn serve_shedding_matrix(
@@ -3432,8 +3450,10 @@ fn serve_shedding_matrix(
     take stop: Receiver[u64],
 ) -> Result[(), std.http.ServeError] waits {
     let mut routes: std.router.Builder[EchoState] = std.router.builder()
-    result.unwrap(std.router.add(mut routes, "GET", "/spin", std.router.raw(spin_handler)))
-    result.unwrap(std.router.add(mut routes, "POST", "/spin", std.router.raw(spin_handler)))
+    result.unwrap(std.router.add(mut routes, "GET", "/work", std.router.raw(work_handler)))
+    result.unwrap(std.router.add(mut routes, "POST", "/work", std.router.raw(work_handler)))
+    result.unwrap(std.router.add(mut routes, "GET", "/hold", std.router.raw(hold_handler)))
+    result.unwrap(std.router.add(mut routes, "GET", "/slow", std.router.raw(slow_handler)))
     result
         .unwrap(std.router.add(
         mut routes,
@@ -3460,105 +3480,117 @@ type StopFlag: shareable + send {
     stopped: bool
 }
 
-fn drive_spin_client(n: Net, addr: Addr, c: Clock, take done: Latest[StopFlag]) waits {
-    let mut buf: Bytes = list.with_capacity(512)
-    while !latest.read(done).stopped {
-        let conn = host.connect(n, addr, At(c, after_ms(host.mono_ns(c), 200)))
-        let Ok(take sock) = take conn else {
-            continue
-        }
-        let (r, w) = net.split(take sock)
-        let mut rd = take r
-        let mut wr = take w
-        list.clear(mut buf)
-        while !latest.read(done).stopped {
-            let t = host.mono_ns(c)
-            if !client_send(
-                mut wr,
-                b"GET /spin HTTP/1.1\r\nHost: a\r\n\r\n",
-                At(c, after_ms(t, 200)),
-            ) {
-                break
-            }
-            let (
-                st,
-                _,
-                _,
-            ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(t, 1000), false)
-            if st != 200 && st != 503 {
-                break
-            }
-        }
+/// Asks for the direct route. Returns 0 when the connection has ended.
+fn ask_fast(mut r: ReadHalf, mut w: WriteHalf, mut buf: Bytes, c: Clock) -> u16 waits {
+    let until = after_ms(host.mono_ns(c), 100)
+    if !client_send(mut w, b"GET /fast HTTP/1.1\r\nHost: a\r\n\r\n", At(c, until)) {
+        return 0
     }
+    let (st, _, body) = read_response_head_and_body(mut r, mut buf, c, until, false)
+    if st == 200 {
+        assert(body == b"fast")
+    }
+    st
 }
 
-fn drive_abandon_client(n: Net, addr: Addr, c: Clock, take done: Latest[StopFlag]) waits {
-    while !latest.read(done).stopped {
-        let t = host.mono_ns(c)
-        if let Ok(take sock) = host.connect(n, addr, At(c, after_ms(t, 200))) {
-            let (_r, w) = net.split(take sock)
-            let mut wr = take w
-            let _ = client_send(
-                mut wr,
-                b"GET /spin HTTP/1.1\r\nHost: a\r\n\r\n",
-                At(c, after_ms(t, 100)),
-            )
-        }
-        host.sleep_until(c, after_ms(host.mono_ns(c), 10))
-    }
-}
+fn nothing() {}
 
-fn open_primed_for_refusal(
+// One client of the crowd: it asks every millisecond, however often it is refused.
+// The server looks at its queue once per millisecond, at whole ones here. It has to find requests
+// there, so every client asks at those instants, and once more when every ready task has run.
+fn drive_crowd_client(
+    tasks: Tasks,
     n: Net,
     addr: Addr,
     c: Clock,
-) -> Option[(ReadHalf, WriteHalf, Bytes)] waits {
-    for _ in 0u64 .. 8 {
-        let t0 = host.mono_ns(c)
-        let Ok(take sock) = host.connect(n, addr, At(c, after_ms(t0, 200))) else {
+    take done: Latest[StopFlag],
+) waits {
+    while !latest.read(done).stopped {
+        if let Ok(take sock) = host.connect(n, addr, At(c, after_ms(host.mono_ns(c), 100))) {
+            let (take r, take w) = net.split(take sock)
+            let mut rd = take r
+            let mut wr = take w
+            let mut buf: Bytes = list.with_capacity(512)
+            while !latest.read(done).stopped {
+                if ask_fast(mut rd, mut wr, mut buf, c) == 0 {
+                    break
+                }
+                assert(result.is_ok(task.join(task.spawn(tasks, bytes 0, nothing))))
+                if ask_fast(mut rd, mut wr, mut buf, c) == 0 {
+                    break
+                }
+                host.sleep_until(c, (host.mono_ns(c) / 1000000 + 1) * 1000000)
+            }
+        }
+        host.sleep_until(c, after_ms(host.mono_ns(c), 1))
+    }
+}
+
+/// Holds a connection for longer than the server takes to notice that it has no room, and then
+/// leaves while the server works on its second request.
+fn hold_and_leave(n: Net, addr: Addr, c: Clock) waits {
+    let from = host.mono_ns(c)
+    let (_r, take w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut wr = take w
+    let _ = client_send(mut wr, b"GET /hold HTTP/1.1\r\nHost: a\r\n\r\n", At(c, after_ms(from, 10)))
+    host.sleep_until(c, after_ms(from, 620))
+    let _ = client_send(
+        mut wr,
+        b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n",
+        At(c, after_ms(from, 630)),
+    )
+    // The end of this side: the server sees it with the request.
+    drop(take wr)
+    host.sleep_until(c, after_ms(from, 650))
+}
+
+/// Sends one batch, each time on a new connection that has already been served, until the server
+/// refuses it, and checks the first reply.
+fn refused_batch(
+    n: Net,
+    addr: Addr,
+    c: Clock,
+    batch: Bytes,
+    first: String,
+) -> (ReadHalf, WriteHalf, Bytes) waits {
+    for _ in 0u64 .. 200 {
+        host.sleep_until(c, after_ms(host.mono_ns(c), 1))
+        let until = after_ms(host.mono_ns(c), 100)
+        let Ok(take sock) = host.connect(n, addr, At(c, until)) else {
             continue
         }
-        let (r, w) = net.split(take sock)
+        let (take r, take w) = net.split(take sock)
         let mut rd = take r
         let mut wr = take w
         let mut buf: Bytes = list.with_capacity(1024)
-        let mut primed = false
+        let mut st = 503u16
         for _ in 0u64 .. 32 {
-            let t = host.mono_ns(c)
-            if !client_send(
-                mut wr,
-                b"GET /fast HTTP/1.1\r\nHost: a\r\n\r\n",
-                At(c, after_ms(t, 200)),
-            ) {
-                break
-            }
-            let (
-                st,
-                _,
-                _,
-            ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(t, 1000), false)
-            if st == 200 {
-                primed = true
-                break
-            }
-            if st != 503 {
-                break
+            if st == 503 {
+                st = ask_fast(mut rd, mut wr, mut buf, c)
             }
         }
-        if primed {
-            return Some((take rd, take wr, take buf))
+        if st != 200 || !client_send(mut wr, batch, At(c, until)) {
+            continue
+        }
+        let (
+            got,
+            take head,
+            take body,
+        ) = read_response_head_and_body(mut rd, mut buf, c, until, false)
+        if got == 503 {
+            assert(head == string.as_bytes(first) && list.len(body) == 0)
+            return (take rd, take wr, take buf)
         }
     }
-    None
+    fail("the server refused none of 200 batches")
 }
 
-@test
-fn http_shedding_refuse_batch_matrix_class(n: Net, c: Clock, tasks: Tasks) waits {
+fn shedding_matrix(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let mut cfg = test_config()
-    cfg.http_max = 160
-    cfg.sockets_max = 160
-    cfg.conns_max = 160
-    cfg.ip_sockets_max = 160
+    cfg.http_max = 63
+    cfg.sockets_max = 64
+    cfg.conns_max = 64
+    cfg.ip_sockets_max = 64
     cfg.refuse_max = 8
     cfg.refuse_ms = 500
     cfg.first_head_ms = 10000
@@ -3566,7 +3598,11 @@ fn http_shedding_refuse_batch_matrix_class(n: Net, c: Clock, tasks: Tasks) waits
     cfg.handler_ms = 10000
     cfg.write_ms = 10000
     cfg.idle_ms = 20000
-    let budget = echo_supervisor_bytes(cfg) + 4194304
+    let fewer = echo_supervisor_bytes(cfg)
+    cfg.http_max = 64
+    let all = echo_supervisor_bytes(cfg)
+    // Room for about 40 connections.
+    let budget = all - 24 * (all - fewer) + 20000
     let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 256))
     let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(
@@ -3580,300 +3616,154 @@ fn http_shedding_refuse_batch_matrix_class(n: Net, c: Clock, tasks: Tasks) waits
         serve_shedding_matrix,
     )
 
+    // The server looks at its queue only when a batch arrives, and with its room full only a
+    // connection that it already serves can bring one.
+    let (take pulse_r, take pulse_w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut pulse_in = take pulse_r
+    let mut pulse_out = take pulse_w
+    let mut pulse_got: Bytes = list.with_capacity(512)
+    assert(ask_fast(mut pulse_in, mut pulse_out, mut pulse_got, c) == 200)
+    let mut holders: List[Task[()]] = list.with_capacity(48)
+    for _ in 0u64 .. 48 {
+        list.push(mut holders, task.spawn(tasks, bytes 65536, n, addr, c, hold_and_leave))
+    }
+    host.sleep_until(c, after_ms(host.mono_ns(c), 2))
+    assert(ask_fast(mut pulse_in, mut pulse_out, mut pulse_got, c) == 200)
+
     let stop_load = latest.new(arc.new(StopFlag(stopped: false)))
-    let stop_abandon = latest.new(arc.new(StopFlag(stopped: false)))
-    let mut drivers: List[Task[()]] = list.with_capacity(24)
-    for _ in 0u64 .. 12 {
+    let mut drivers: List[Task[()]] = list.with_capacity(20)
+    for _ in 0u64 .. 20 {
         list.push(
             mut drivers,
-            task.spawn(tasks, bytes 65536, n, addr, c, latest.handle(stop_load), drive_spin_client),
-        )
-    }
-    let mut abandoners: List[Task[()]] = list.with_capacity(24)
-    for _ in 0u64 .. 24 {
-        list.push(
-            mut abandoners,
             task.spawn(
                 tasks,
                 bytes 65536,
+                tasks,
                 n,
                 addr,
                 c,
-                latest.handle(stop_abandon),
-                drive_abandon_client,
+                latest.handle(stop_load),
+                drive_crowd_client,
             ),
         )
+        host.sleep_until(c, after_ms(host.mono_ns(c), 1))
     }
-
-    host.sleep_until(c, after_ms(host.mono_ns(c), 650))
-    let mut shedding_seen = false
-    let wait_until = after_ms(host.mono_ns(c), 4000)
-    while !shedding_seen && host.mono_ns(c) < wait_until {
-        host.sleep_until(c, after_ms(host.mono_ns(c), 80))
-        let t = host.mono_ns(c)
-        if let Ok(take sock) = host.connect(n, addr, At(c, after_ms(t, 200))) {
-            let (r, w) = net.split(take sock)
-            let mut rd = take r
-            let mut wr = take w
-            let mut buf: Bytes = list.with_capacity(1024)
-            for _ in 0u64 .. 24 {
-                let tp = host.mono_ns(c)
-                if !client_send(
-                    mut wr,
-                    b"GET /fast HTTP/1.1\r\nHost: a\r\n\r\n",
-                    At(c, after_ms(tp, 200)),
-                ) {
-                    break
-                }
-                let (
-                    st,
-                    take head,
-                    _,
-                ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(tp, 1000), false)
-                if st == 503 && head == string.as_bytes(TEST_KEPT_503) {
-                    shedding_seen = true
-                    break
-                }
-                if st != 200 {
-                    break
-                }
-            }
-        }
+    while let Some(take holder) = list.pop(mut holders) {
+        assert(result.is_ok(task.join(take holder)))
     }
-    for _ in 0u64 .. 12 {
-        list.push(
-            mut drivers,
-            task.spawn(tasks, bytes 65536, n, addr, c, latest.handle(stop_load), drive_spin_client),
-        )
-    }
-    latest.publish(stop_abandon, arc.new(StopFlag(stopped: true)))
-    for take a in take abandoners {
-        let _ = task.join(take a)
-    }
-    assert(shedding_seen)
-    host.sleep_until(c, after_ms(host.mono_ns(c), 60))
+    // The crowd's connections wake hundreds of times before the next new client comes.
+    host.sleep_until(c, after_ms(host.mono_ns(c), 100))
 
     let kept_cases: List[
         Bytes,
     ] = [
-        b"GET /spin HTTP/1.1\r\nHost: a\r\n\r\n",
-        b"GET /spin?k=v#frag HTTP/1.1\r\nHost: a\r\n\r\n",
-        b"POST /spin HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
-        b"GET /spin HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+        b"GET /work HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /work?k=v#frag HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"POST /work HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
+        b"GET /work HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
         b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",
-        b"GET http://a/spin HTTP/1.1\r\nHost: a\r\n\r\n",
-        b"GET /spin HTTP/1.1\r\nHost: a\r\nUpgrade: h2c\r\n\r\n",
+        b"GET http://a/work HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /work HTTP/1.1\r\nHost: a\r\nUpgrade: h2c\r\n\r\n",
+        b"GET /work HTTP/1.1\r\nHost: a\r\n\r\nPOST /work HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\nGET /work?q=1#f HTTP/1.1\r\nHost: a\r\n\r\n",
     ]
     for idx in 0u64 .. list.len(kept_cases) {
-        let req = view kept_cases[idx]
-        let mut verified = false
-        for _ in 0u64 .. 6 {
-            let Some((take r, take w, take b)) = open_primed_for_refusal(n, addr, c) else {
-                continue
-            }
-            let mut rd = take r
-            let mut wr = take w
-            let mut buf = take b
-            let t = host.mono_ns(c)
-            if !client_send(mut wr, req, At(c, after_ms(t, 200))) {
-                continue
-            }
+        let replies = if idx == list.len(kept_cases) - 1 {
+            3u64
+        } else {
+            1
+        }
+        let (take r, take w, take b) = refused_batch(n, addr, c, kept_cases[idx], TEST_KEPT_503)
+        let mut rd = take r
+        let mut wr = take w
+        let mut buf = take b
+        for _ in 1u64 .. replies {
             let (
                 st,
                 take head,
                 take body,
-            ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(t, 500), false)
-            if st == 503 {
-                assert(head == string.as_bytes(TEST_KEPT_503) && list.len(body) == 0)
-                let tf = host.mono_ns(c)
-                assert(client_send(
-                    mut wr,
-                    b"GET /fast HTTP/1.1\r\nHost: a\r\n\r\n",
-                    At(c, after_ms(tf, 200)),
-                ))
-                let (
-                    sf,
-                    _,
-                    _,
-                ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(tf, 500), false)
-                assert(sf == 200 || sf == 503)
-                verified = true
-                break
-            }
+            ) = read_response_head_and_body(
+                mut rd,
+                mut buf,
+                c,
+                after_ms(host.mono_ns(c), 100),
+                false,
+            )
+            assert(st == 503 && head == string.as_bytes(TEST_KEPT_503) && list.len(body) == 0)
         }
-        assert(verified)
+        // The connection stays open for the next batch.
+        assert(ask_fast(mut rd, mut wr, mut buf, c) != 0)
+        assert(list.len(buf) == 0)
     }
-
-    let mut pipe_kept_verified = false
-    for _ in 0u64 .. 6 {
-        let Some((take r, take w, take b)) = open_primed_for_refusal(n, addr, c) else {
-            continue
-        }
-        let mut rd = take r
-        let mut wr = take w
-        let mut buf = take b
-        let t = host.mono_ns(c)
-        let pipe =
-            b"GET /spin HTTP/1.1\r\nHost: a\r\n\r\nPOST /spin HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\nGET /spin?q=1#f HTTP/1.1\r\nHost: a\r\n\r\n"
-        if !client_send(mut wr, pipe, At(c, after_ms(t, 200))) {
-            continue
-        }
-        let (
-            s1,
-            take h1,
-            take b1,
-        ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(t, 600), false)
-        let (
-            s2,
-            take h2,
-            take b2,
-        ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(t, 600), false)
-        let (
-            s3,
-            take h3,
-            take b3,
-        ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(t, 600), false)
-        if s1 == 503 {
-            assert(h1 == string.as_bytes(TEST_KEPT_503) && list.len(b1) == 0)
-            assert(s2 == 503 && h2 == string.as_bytes(TEST_KEPT_503) && list.len(b2) == 0)
-            assert(s3 == 503 && h3 == string.as_bytes(TEST_KEPT_503) && list.len(b3) == 0)
-            let tf = host.mono_ns(c)
-            assert(client_send(
-                mut wr,
-                b"GET /fast HTTP/1.1\r\nHost: a\r\n\r\n",
-                At(c, after_ms(tf, 200)),
-            ))
-            let (
-                sf,
-                _,
-                _,
-            ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(tf, 500), false)
-            assert(sf == 200 || sf == 503)
-            pipe_kept_verified = true
-            break
-        }
-    }
-    assert(pipe_kept_verified)
 
     let closing_cases: List[
         Bytes,
     ] = [
-        b"GET /spin HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
-        b"GET /spin HTTP/1.0\r\n\r\n",
-        b"GET /spin HTTP/1.1\r\n\r\n",
-        b"POST /spin HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello",
-        b"POST /spin HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-        b"POST /spin HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n",
-        b"GET /spin HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
+        b"GET /work HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        b"GET /work HTTP/1.0\r\n\r\n",
+        b"GET /work HTTP/1.1\r\n\r\n",
+        b"POST /work HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello",
+        b"POST /work HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"POST /work HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n",
+        b"GET /work HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
         b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n",
         b"GET /bad#frag HTTP/1.1\r\nHost: a\r\n\r\n",
         b"GET * HTTP/1.1\r\nHost: a\r\n\r\n",
-        b"POST /spin HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        b"POST /work HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        b"GET /work HTTP/1.1\r\nHost: a\r\n\r\nGET /work HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
     ]
     for idx in 0u64 .. list.len(closing_cases) {
-        let req = view closing_cases[idx]
-        let mut verified = false
-        for _ in 0u64 .. 6 {
-            let Some((take r, take w, take b)) = open_primed_for_refusal(n, addr, c) else {
-                continue
-            }
-            let mut rd = take r
-            let mut wr = take w
-            let mut buf = take b
-            let t = host.mono_ns(c)
-            if !client_send(mut wr, req, At(c, after_ms(t, 200))) {
-                continue
-            }
+        let pipelined = idx == list.len(closing_cases) - 1
+        let first = if pipelined {
+            TEST_KEPT_503
+        } else {
+            TEST_CLOSING_503
+        }
+        let (take r, _w, take b) = refused_batch(n, addr, c, closing_cases[idx], first)
+        let mut rd = take r
+        let mut buf = take b
+        let until = after_ms(host.mono_ns(c), 100)
+        if pipelined {
             let (
                 st,
                 take head,
                 take body,
-            ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(t, 500), false)
-            if st == 503 {
-                assert(head == string.as_bytes(TEST_CLOSING_503) && list.len(body) == 0)
-                assert(list.len(buf) == 0)
-                let mut tail: Bytes = list.with_capacity(16)
-                assert(client_end(mut rd, mut tail, At(c, after_ms(t, 500))))
-                assert(list.len(tail) == 0)
-                verified = true
-                break
-            }
+            ) = read_response_head_and_body(mut rd, mut buf, c, until, false)
+            assert(st == 503 && head == string.as_bytes(TEST_CLOSING_503) && list.len(body) == 0)
         }
-        assert(verified)
+        assert(list.len(buf) == 0)
+        let mut tail: Bytes = list.with_capacity(16)
+        assert(client_end(mut rd, mut tail, At(c, until)))
+        assert(list.len(tail) == 0)
     }
-
-    let mut pipe_mixed_verified = false
-    for _ in 0u64 .. 6 {
-        let Some((take r, take w, take b)) = open_primed_for_refusal(n, addr, c) else {
-            continue
-        }
-        let mut rd = take r
-        let mut wr = take w
-        let mut buf = take b
-        let t = host.mono_ns(c)
-        let mixed =
-            b"GET /spin HTTP/1.1\r\nHost: a\r\n\r\nGET /spin HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
-        if !client_send(mut wr, mixed, At(c, after_ms(t, 200))) {
-            continue
-        }
-        let (
-            s1,
-            take h1,
-            take b1,
-        ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(t, 600), false)
-        let (
-            s2,
-            take h2,
-            take b2,
-        ) = read_response_head_and_body(mut rd, mut buf, c, after_ms(t, 600), false)
-        if s1 == 503 {
-            assert(h1 == string.as_bytes(TEST_KEPT_503) && list.len(b1) == 0)
-            assert(s2 == 503 && h2 == string.as_bytes(TEST_CLOSING_503) && list.len(b2) == 0)
-            assert(list.len(buf) == 0)
-            let mut tail: Bytes = list.with_capacity(16)
-            assert(client_end(mut rd, mut tail, At(c, after_ms(t, 600))))
-            assert(list.len(tail) == 0)
-            pipe_mixed_verified = true
-            break
-        }
-    }
-    assert(pipe_mixed_verified)
 
     latest.publish(stop_load, arc.new(StopFlag(stopped: true)))
     for take d in take drivers {
         let _ = task.join(take d)
     }
-    host.sleep_until(c, after_ms(host.mono_ns(c), 750))
 
-    let t_calm = host.mono_ns(c)
-    let (cr, cw) = net.split(result.unwrap(host.connect(n, addr, At(c, after_ms(t_calm, 200)))))
-    let mut c_in = take cr
-    let mut c_out = take cw
-    let mut c_buf: Bytes = list.with_capacity(1024)
+    // The refused share falls to nothing within 160 ms. The server may still work for up to 660 ms
+    // on requests of holders that have left, and counts each as lost 20 ms after it ends. The
+    // server is calm 500 ms after the last of those.
+    host.sleep_until(c, after_ms(host.mono_ns(c), 1250))
+    let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut calm_in = take r
+    let mut calm_out = take w
+    let mut calm_got: Bytes = list.with_capacity(1024)
     for _ in 0u64 .. 32 {
-        let t = host.mono_ns(c)
-        assert(client_send(
-            mut c_out,
-            b"GET /fast HTTP/1.1\r\nHost: a\r\n\r\n",
-            At(c, after_ms(t, 200)),
-        ))
-        let (
-            st,
-            _,
-            take body,
-        ) = read_response_head_and_body(mut c_in, mut c_buf, c, after_ms(t, 500), false)
-        assert(st == 200 && body == b"fast")
+        assert(ask_fast(mut calm_in, mut calm_out, mut calm_got, c) == 200)
     }
-    drop(take c_in)
-    drop(take c_out)
+    drop(take calm_in)
+    drop(take calm_out)
 
-    let stop_at = host.mono_ns(c)
-    assert(result.is_ok(channel.send(halt, after_ms(stop_at, 100))))
-    assert(
-        if let Ok(Ok(())) = task.join(take server) {
-            true
-        } else {
-            false
-        },
-    )
+    assert(result.is_ok(channel.send(halt, after_ms(host.mono_ns(c), 100))))
+    if let Ok(Ok(())) = task.join(take server) {
+        true
+    } else {
+        false
+    }
+}
+
+@test
+fn http_shedding_refuse_batch_matrix_class(tasks: Tasks) waits {
+    network.simulated_uncut(tasks, shedding_matrix)
 }
