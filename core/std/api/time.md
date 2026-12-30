@@ -84,9 +84,10 @@ This is tokio's `Interval` with `MissedTickBehavior::Burst` bounded by `catch_up
   clamps 60 to 59. That is ADAPTED; jiff also accepts many Temporal forms (expanded years,
   basic format, annotations) that are NOT TAKEN. Go's truncation of fraction digits past 9
   is ADOPTED. jiff refuses them, which fails input from systems that write picoseconds.
-- **Day arithmetic: Hinnant's algorithms ADOPTED** (H. Hinnant, "chrono-Compatible
-  Low-Level Date Algorithms", `days_from_civil` and `civil_from_days`). These are what jiff
-  and libc++ use: O(1), and branch-free over 400-year eras.
+- **Day arithmetic: published algorithms ADOPTED.** `days` is Hinnant's `days_from_civil`
+  ("chrono-Compatible Low-Level Date Algorithms"). `from_days` is Neri and Schneider's
+  method ("Euclidean Affine Functions and Applications to Calendar Algorithms"), which takes
+  less than half the instructions of Hinnant's `civil_from_days`. Both are O(1).
 - **The range is the RFC 3339 range.** Go's `Time` spans ±292 billion years. jiff spans years
   -9999 to 9999. Here every `Timestamp` has a text form and every text form has a
   `Timestamp`. `push_rfc3339` returns `Range` when the offset is invalid or moves the
