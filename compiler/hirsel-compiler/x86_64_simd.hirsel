@@ -4266,7 +4266,13 @@ fn ymm_later(y: YmmPlan, op: machine.PackOp, i: u64) -> bool {
 
 // `test` says that nothing reads the flags here, so a branch may look for NaN lanes. Clearing
 // them in line would delay every value that depends on the result.
-fn ymm_body(mut a: Asm, at: At, y: YmmPlan, test: bool) -> Result[List[YmmMend], EncodeFault] {
+fn ymm_body(
+    mut a: Asm,
+    at: At,
+    y: YmmPlan,
+    test: bool,
+    clears: bool,
+) -> Result[List[YmmMend], EncodeFault] {
     let mut mends: List[YmmMend] = []
     let mut waits: Option[u8] = None
     let mut masks: Inline[u64, 4] = [NO_YMM; 4]
@@ -4389,7 +4395,9 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan, test: bool) -> Result[List[YmmMend],
             vex_rr(mut a, 5, 3, false, 0x39, y.steps[value].reg, 0, r - 16, Some(half))?
         }
     }
-    insn(mut a, b"\xc5\xf8\x77")?
+    if clears {
+        insn(mut a, b"\xc5\xf8\x77")?
+    }
     Ok(take mends)
 }
 
@@ -4578,6 +4586,58 @@ fn avx2_probe(mut a: Asm) -> Result[(), EncodeFault] {
 // about five cycles on AMD's Zen 1.
 const YMM_CLEAR: u64 = 3
 
+// The loops of `p` that call nothing, each from its first block to its last, with no loop inside
+// another. All their code is VEX, so they can leave the upper halves of registers as they are.
+fn quiet_loops(p: machine.Plan) -> List[(u64, u64)] {
+    let mut loops: List[(u64, u64)] = []
+    let mut vectors = false
+    for b in view p.blocks {
+        vectors = vectors || holds_vectors(b.ops)
+    }
+    if !vectors {
+        return loops
+    }
+    let mut from = 0u64
+    for i in 0u64 .. list.len(p.blocks) {
+        for o in view p.blocks[i].ops {
+            if let machine.Call(..)
+                | machine.Invoke
+                | machine.TaskGuard(..)
+                | machine.StepOut(..)
+                | machine.Ret = o {
+                from = i + 1
+            } else if let machine.Jump(to: to)
+                | machine.Branch(to: to, ..) = o && to <= i && to >= from {
+                let mut top = to
+                while !list.is_empty(loops) && loops[list.len(loops) - 1].1 >= top {
+                    let (before, _) = loops[list.len(loops) - 1]
+                    if before < top {
+                        top = before
+                    }
+                    list.truncate(mut loops, list.len(loops) - 1)
+                }
+                ir.push(mut loops, (top, i))
+            }
+        }
+    }
+    loops
+}
+
+// Mark every block that loop `top` to `last` goes on to.
+fn mark_exits(p: machine.Plan, top: u64, last: u64, mut out: List[bool]) {
+    for i in top .. last + 1 {
+        for o in view p.blocks[i].ops {
+            if let machine.Jump(to: to)
+                | machine.Branch(to: to, ..) = o && (to < top || to > last) {
+                out[to] = true
+            }
+        }
+    }
+    if last + 1 < list.len(out) && !departs(p.blocks[last].ops) {
+        out[last + 1] = true
+    }
+}
+
 // What a region must save when it is entered each turn. Zen 1 splits every wide instruction in two,
 // so it gains only the moves saved and pays the entry again: a region 8 shorter costs it 7 cycles.
 const YMM_TURN: u64 = 12
@@ -4622,6 +4682,17 @@ fn ymm_fallback(
     Ok(())
 }
 
+// The moves between the halves of registers, each of which holds its result back three cycles.
+fn ymm_crossings(y: YmmPlan) -> u64 {
+    let mut n = list.len(y.exits)
+    for s in view y.steps {
+        if let JoinHalves(..) = s.op && s.emit {
+            n += 1
+        }
+    }
+    n
+}
+
 fn ymm_code(
     p: machine.Plan,
     at: At,
@@ -4643,8 +4714,13 @@ fn ymm_code(
     }
     let mut a = assembler(p.frame, Cached, v3)
     if v3 {
-        let mends = ymm_body(mut a, at, y, test)?
-        if list.len(a.insns) + clear >= list.len(halves.insns) {
+        let mends = ymm_body(mut a, at, y, test, clear != 0)?
+        let entry = if clear == 0 {
+            2 * ymm_crossings(y)
+        } else {
+            clear
+        }
+        if list.len(a.insns) + entry >= list.len(halves.insns) {
             return Ok(None)
         }
         if !list.is_empty(mends) {
@@ -4666,7 +4742,7 @@ fn ymm_code(
         le32(mut a, 0)?
         patch_stub(mut a, at, fast, 0)?
         let start = list.len(a.insns)
-        let _ = ymm_body(mut a, at, y, false)?
+        let _ = ymm_body(mut a, at, y, false, true)?
         if list.len(a.insns) - start + 2 + clear >= list.len(halves.insns) {
             return Ok(None)
         }
@@ -4676,7 +4752,7 @@ fn ymm_code(
         insn(mut a, b"\x0f\x85")?
         let slow = list.len(a.bytes)
         le32(mut a, 0)?
-        let mends = ymm_body(mut a, at, y, test)?
+        let mends = ymm_body(mut a, at, y, test, true)?
         insn(mut a, b"\xe9")?
         // The probe test, its branch and this jump run every time the region does.
         if list.len(a.insns) + clear >= list.len(halves.insns) {
@@ -5933,6 +6009,8 @@ fn ymm_runs(
     p: machine.Plan,
     i: u64,
     v3: bool,
+    // Whether a loop around the block clears the upper halves on its way out.
+    looped: bool,
     mut ins: List[u64],
     mut scratch: BackendScratch,
     mut runs: List[YmmRun],
@@ -5940,12 +6018,12 @@ fn ymm_runs(
     let before = list.len(runs)
     for o in view p.blocks[i].ops {
         if let machine.Pack(op: machine.PackLow, dst: d, ..) = o && d < 16 {
-            scan_ymm(p, i, v3, true, mut ins, mut scratch, mut runs)?
+            scan_ymm(p, i, v3, looped, true, mut ins, mut scratch, mut runs)?
             break
         }
     }
     if before == list.len(runs) {
-        scan_ymm(p, i, v3, false, mut ins, mut scratch, mut runs)?
+        scan_ymm(p, i, v3, looped, false, mut ins, mut scratch, mut runs)?
     }
     let mut rev: List[YmmRun] = []
     while list.len(runs) > before {
@@ -7164,6 +7242,7 @@ fn scan_ymm(
     p: machine.Plan,
     i: u64,
     v3: bool,
+    looped: bool,
     words: bool,
     mut ins: List[u64],
     mut scratch: BackendScratch,
@@ -7171,7 +7250,9 @@ fn scan_ymm(
 ) -> Result[(), EncodeFault] {
     let ops = view p.blocks[i].ops
     let loops = turns(p, i)
-    let clear = if loops {
+    let clear = if looped {
+        0
+    } else if loops {
         YMM_TURN
     } else {
         YMM_CLEAR
