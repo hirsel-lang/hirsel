@@ -154,18 +154,18 @@ const RECYCLED_CALL_BYTES: u64 = 2 * RECYCLED_KEY_CAP
     + pages.SPARE_TRIMS * bytes[format.DataOp]
 
 // Sixteen adjacent integer keys often share one route and consecutive leaf
-// slots. Only learned keys set a bit. A gap or leaf boundary starts another run.
+// slots. Learned and guessed keys set a bit. A gap or leaf boundary starts another run.
+// A commit that moves rows leaves their entries stale: the page refutes one on its next read.
+// An entry is 16 bytes: four of them fill a cache line.
 type PointIndexEntry: plain {
     group: u32,
-    epoch: u16,
-    members: u16,
+    members: u32,
     end: page_inline.RowPath
 }
 
 const EMPTY_POINT_ENTRY: PointIndexEntry = PointIndexEntry(
     group: 0u32,
-    epoch: 0u16,
-    members: 0u16,
+    members: 0u32,
     end: page_inline.EMPTY_ROW_PATH,
 )
 
@@ -174,34 +174,19 @@ pkg type PointIndexStats: plain {
     allocated_bytes: u64,
     hits: u64,
     misses: u64,
-    evictions: u64,
-    invalidations: u64
+    evictions: u64
 }
 
 type PointIndex {
-    branch_id: u32,
-    epoch: u16,
-    gen: pages.PointIndexGeneration,
     mask: u64,
     slots: List[PointIndexEntry],
     hits: u64,
     misses: u64,
-    evictions: u64,
-    invalidations: u64
+    evictions: u64
 }
 
 fn empty_point_index() -> PointIndex {
-    PointIndex(
-        branch_id: 0u32,
-        epoch: 1u16,
-        gen: pages.PointIndexGeneration(n: 0),
-        mask: 0u64,
-        slots: list.new(),
-        hits: 0u64,
-        misses: 0u64,
-        evictions: 0u64,
-        invalidations: 0u64,
-    )
+    PointIndex(mask: 0u64, slots: list.new(), hits: 0u64, misses: 0u64, evictions: 0u64)
 }
 
 pkg fn point_index_budget_slots(resident_limit: u64) -> u64 noalloc {
@@ -236,15 +221,11 @@ fn allocate_point_index(resident_limit: u64) -> PointIndex {
         }
         if let Ok(Some(take slots)) = take built {
             return PointIndex(
-                branch_id: 0u32,
-                epoch: 1u16,
-                gen: pages.PointIndexGeneration(n: 0),
                 mask: cap - 1u64,
                 slots: take slots,
                 hits: 0u64,
                 misses: 0u64,
                 evictions: 0u64,
-                invalidations: 0u64,
             )
         }
         cap = cap >> 1
@@ -413,12 +394,7 @@ fn ready_keys(mut keys: WarmKeys, take _unit: ()) {
     }
 }
 
-pkg fn begin_warm_call(
-    warm: WriterWarm,
-    branch_id: u32,
-    gen: pages.PointIndexGeneration,
-    windowed: bool,
-) {
+pkg fn begin_warm_call(warm: WriterWarm, windowed: bool) {
     cell.with(warm.keys, (), ready_keys)
     if windowed {
         cell.with(
@@ -428,37 +404,6 @@ pkg fn begin_warm_call(
                 pages.ready_spare_rows(mut spare)
             },
         )
-    }
-    cell.with(
-        warm.reads,
-        (branch_id, gen),
-        fn(mut reads: WarmReads, take state: (u32, pages.PointIndexGeneration)) {
-            enter_point_index(mut reads.point, state.0, state.1)
-        },
-    )
-}
-
-fn enter_point_index(mut local: PointIndex, branch_id: u32, gen: pages.PointIndexGeneration) {
-    if list.is_empty(local.slots) {
-        return ()
-    }
-    if local.branch_id == branch_id && local.gen == gen {
-        return ()
-    }
-    let was_init = local.gen.n != 0u64
-    local.branch_id = branch_id
-    local.gen = gen
-    if was_init {
-        local.invalidations += 1u64
-        if local.epoch == 65535u16 {
-            let n = list.len(local.slots)
-            for i in 0u64 .. n {
-                local.slots[i] = EMPTY_POINT_ENTRY
-            }
-            local.epoch = 1u16
-        } else {
-            local.epoch += 1u16
-        }
     }
 }
 
@@ -475,7 +420,6 @@ pkg fn point_index_stats(warm: WriterWarm) -> PointIndexStats {
                 hits: local.hits,
                 misses: local.misses,
                 evictions: local.evictions,
-                invalidations: local.invalidations,
             )
         },
     )
@@ -539,14 +483,13 @@ fn begin_writer_row(warm: WriterWarm, hash: u64) -> (HotRows, Option[page_inline
             if mask == 0 {
                 return (held, None)
             }
-            let epoch = reads.point.epoch
             let group: u32 = int.truncate(hash >> 4)
-            let bit: u16 = 1u16 << int.truncate(hash & 15)
+            let bit: u32 = 1u32 << int.truncate(hash & 15)
             let mut at = (hash >> 4) & mask
             let mut near: Option[u64] = None
             for _ in 0u64 .. POINT_INDEX_PROBE_LIMIT {
                 let entry = reads.point.slots[at]
-                if entry.epoch != epoch {
+                if page_inline.row_path_empty(entry.end) {
                     break
                 }
                 if entry.group == group && entry.members != 0 {
@@ -825,9 +768,8 @@ fn learn_point(mut local: PointIndex, hash: u64, path: page_inline.RowPath) {
     if mask == 0 {
         return ()
     }
-    let epoch = local.epoch
     let group: u32 = int.truncate(hash >> 4)
-    let bit: u16 = 1u16 << int.truncate(hash & 15)
+    let bit: u32 = 1u32 << int.truncate(hash & 15)
     let end = page_inline.run_end(path, hash & 15)
     let home = (hash >> 4) & mask
     let mut at = home
@@ -835,7 +777,7 @@ fn learn_point(mut local: PointIndex, hash: u64, path: page_inline.RowPath) {
     let mut merge: Option[u64] = None
     for _ in 0u64 .. POINT_INDEX_PROBE_LIMIT {
         let held = local.slots[at]
-        if held.epoch != epoch {
+        if page_inline.row_path_empty(held.end) {
             free = Some(option.unwrap_or(free, at))
             break
         }
@@ -869,7 +811,7 @@ fn learn_point(mut local: PointIndex, hash: u64, path: page_inline.RowPath) {
                 home
             },
         }
-        local.slots[slot] = PointIndexEntry(group: group, epoch: epoch, members: bit, end: end)
+        local.slots[slot] = PointIndexEntry(group: group, members: bit, end: end)
     }
 }
 
