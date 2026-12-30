@@ -4288,7 +4288,14 @@ fn valid_movbe_sum(x: machine.Sum) -> bool {
     true
 }
 
-fn movbe_load(mut a: Asm, wide: bool, reg: u8, x: machine.Sum) -> Result[(), EncodeFault] {
+// Load `reg` from `x` with its bytes swapped, or store it there so.
+fn movbe_op(
+    mut a: Asm,
+    store: bool,
+    wide: bool,
+    reg: u8,
+    x: machine.Sum,
+) -> Result[(), EncodeFault] {
     if reg >= 16 || !valid_movbe_sum(x) {
         return Error(Shape(block: 0, op: 0))
     }
@@ -4318,24 +4325,36 @@ fn movbe_load(mut a: Asm, wide: bool, reg: u8, x: machine.Sum) -> Result[(), Enc
     }
     byte(mut a, 0x0F)?
     byte(mut a, 0x38)?
-    byte(mut a, 0xF0)?
+    byte(
+        mut a,
+        if store {
+            0xF1
+        } else {
+            0xF0
+        },
+    )?
     sum_tail(mut a, reg, x, base, mode)
 }
 
-// `bswap64(x) >> 32` is identical to zero-extending 32-bit `bswap32(x)` for all 64-bit `x`.
+// `bswap64(x) >> n` is `bswap32(x) >> n - 32` for all 64-bit `x` once `n` is at least 32. The
+// answer ends with what is left of `n`.
 fn narrow_bswap_tail(
     ops: List[machine.Op],
     swap_idx: u64,
     d1: u8,
     limit: u64,
     input_at: u64,
-) -> Option[(u8, u64, u64)] {
+) -> Option[(u8, u64, u64, u8)] {
     let k1 = past(ops, swap_idx + 1)
     if k1 >= limit || k1 == input_at {
         return None
     }
-    if let machine.ShiftImm(op: machine.ShiftRight, dst: dst, count: 32) = ops[k1] && dst == d1 {
-        return Some((dst, k1 + 1, k1))
+    if let machine.ShiftImm(
+        op: machine.ShiftRight,
+        dst: dst,
+        count: n,
+    ) = ops[k1] && dst == d1 && n >= 32 {
+        return Some((dst, k1 + 1, k1, n - 32))
     }
     if let machine.Move(
         dst: machine.Reg(d2),
@@ -4348,12 +4367,78 @@ fn narrow_bswap_tail(
         if let machine.ShiftImm(
             op: machine.ShiftRight,
             dst: dst,
-            count: 32,
-        ) = ops[k2] && dst == d2 {
-            return Some((dst, k2 + 1, k2))
+            count: n,
+        ) = ops[k2] && dst == d2 && n >= 32 {
+            return Some((dst, k2 + 1, k2, n - 32))
         }
     }
     None
+}
+
+fn shift_low(mut a: Asm, dst: u8, n: u8) -> Result[(), EncodeFault] {
+    if n == 0 {
+        return Ok(())
+    }
+    low_op(mut a, [0xC1], 5, dst, false, false)?
+    byte(mut a, n)
+}
+
+// A word whose bytes are swapped only to be stored.
+type SwappedStore {
+    src: u8,
+    swapped: u8,
+    x: machine.Sum,
+    width: u8,
+    end: u64,
+}
+
+fn swapped_store(ops: List[machine.Op], j: u64, limit: u64, input_at: u64) -> Option[SwappedStore] {
+    let machine.BitCount(op: machine.SwapBytes, dst: d, src: s) = ops[j] else {
+        return None
+    }
+    let mut k = past(ops, j + 1)
+    let mut width: u8 = 8
+    if k < limit && k != input_at {
+        if let machine.ShiftImm(op: machine.ShiftRight, dst: r, count: n) = ops[k] && r == d {
+            if n != 32 && n != 48 || !flags_dead(ops, k) {
+                return None
+            }
+            width = 8 - n / 8
+            k = past(ops, k + 1)
+        }
+    }
+    if k >= limit || k == input_at {
+        return None
+    }
+    let machine.StoreAt(src: r, at: x, width: w) = ops[k] else {
+        return None
+    }
+    if r != d || w != width || x.base == d || x.index == d {
+        return None
+    }
+    Some(SwappedStore(src: s, swapped: d, x: x, width: w, end: k + 1))
+}
+
+// Store the word of `t` swapped. `spent` says that nothing reads it after, so that it may be
+// swapped in its own register.
+fn swapped_store_op(mut a: Asm, t: SwappedStore, v3: bool, spent: bool) -> Result[(), EncodeFault] {
+    let wide = t.width == 8
+    if v3 && t.width >= 4 && valid_movbe_sum(t.x) {
+        return movbe_op(mut a, true, wide, t.src, t.x)
+    }
+    let r = if spent && t.x.base != t.src && t.x.index != t.src {
+        t.src
+    } else {
+        t.swapped
+    }
+    if r != t.src {
+        low_op(mut a, [0x89], t.src, r, wide, false)?
+    }
+    low_op(mut a, [0x0F], 1, r, wide, false)?
+    if t.width == 2 {
+        shift_low(mut a, r, 16)?
+    }
+    store_at_op(mut a, r, t.x, t.width)
 }
 
 type MovbeLoad {
@@ -4475,7 +4560,10 @@ fn movbe_match(
             end: k + 1,
         ))
     }
-    let (dst, end, shift_idx) = narrow_bswap_tail(ops, k, d1, limit, input_at)?
+    let (dst, end, shift_idx, rest) = narrow_bswap_tail(ops, k, d1, limit, input_at)?
+    if rest != 0 {
+        return None
+    }
     let mut dead_mask = 0u64
     if r != dst {
         dead_mask = dead_mask | reg_bit(r)
@@ -7584,8 +7672,22 @@ fn encode_entry_with(
                     dst: d1,
                     src: s1,
                 ) = o && j != input_at && d1 < 16 && s1 < 16 {
+                    if let Some(t) = swapped_store(blk.ops, j, table_at, input_at) {
+                        if (run_index >= list.len(runs) || runs[run_index].first >= first + t.end)
+                            && dead_word(p, mut ins, mut scratch, i, t.end, d1) {
+                            let spent = dead_word(p, mut ins, mut scratch, i, t.end, s1)
+                            swapped_store_op(mut a, t, v3, spent)?
+                            held = None
+                            copied = None
+                            stored = None
+                            resume = t.end
+                            zero = None
+                            zero_regs = 0
+                            continue
+                        }
+                    }
                     if let Some(
-                        (dst, end, shift_idx),
+                        (dst, end, shift_idx, rest),
                     ) = narrow_bswap_tail(blk.ops, j, d1, table_at, input_at) {
                         if (run_index >= list.len(runs) || runs[run_index].first >= first + end)
                             && flags_dead(blk.ops, shift_idx)
@@ -7594,6 +7696,7 @@ fn encode_entry_with(
                                 low_op(mut a, [0x89], s1, dst, false, false)?
                             }
                             bswap32(mut a, dst)?
+                            shift_low(mut a, dst, rest)?
                             held = None
                             copied = None
                             stored = None
@@ -7771,7 +7874,7 @@ fn encode_entry_with(
                             if mb.dead_mask == 0
                                 || live_at(p, ins, mut scratch.tail, i, mb.end) & mb.dead_mask
                                     == 0 {
-                                movbe_load(mut a, mb.wide, mb.dst, mb.x)?
+                                movbe_op(mut a, false, mb.wide, mb.dst, mb.x)?
                                 if mb.uses_field {
                                     field = None
                                 }
