@@ -1,5 +1,7 @@
 const EVENTS: u64 = 2000000
 
+const SCRAPES: u64 = 100
+
 type Batch: shareable + cross {
     events: Bytes,
 }
@@ -22,46 +24,104 @@ fn input(take batch: Shared[Batch]) -> Input {
     Input(batch: take batch, names: take names, labels: take labels)
 }
 
-fn register(data: Input) -> metrics.registry.Registry {
+type Metric =
+    Count(metrics.registry.Family[metrics.registry.Counter])
+    | Level(metrics.registry.Family[metrics.registry.Gauge])
+    | Latency(metrics.registry.Family[metrics.registry.Histogram])
+
+type Held =
+    HeldCount(metrics.registry.Series[metrics.registry.Counter])
+    | HeldLevel(metrics.registry.Series[metrics.registry.Gauge])
+    | HeldLatency(metrics.registry.Series[metrics.registry.Histogram])
+
+type Service {
+    registry: metrics.registry.Registry,
+    families: List[Metric],
+}
+
+fn register(data: Input) -> Service {
     let mut r = metrics.registry.new()
+    let mut families: List[Metric] = []
     let help = "HTTP telemetry."
     for i in 0u64 .. 64 {
         let name = data.names[i]
-        if i % 3 == 0 {
-            result.unwrap(metrics.registry.register_counter(mut r, name, help, None))
-        } else if i % 3 == 1 {
-            result.unwrap(metrics.registry.register_gauge(mut r, name, help, None))
-        } else {
-            result
-                .unwrap(metrics.registry.register_histogram(
-                mut r,
-                name,
-                help,
-                None,
-                metrics.registry.http_buckets(),
-            ))
-        }
+        list.push(
+            mut families,
+            if i % 3 == 0 {
+                Count(result.unwrap(metrics.registry.register_counter(mut r, name, help, None)))
+            } else if i % 3 == 1 {
+                Level(result.unwrap(metrics.registry.register_gauge(mut r, name, help, None)))
+            } else {
+                let bounds = metrics.registry.http_buckets()
+                Latency(result
+                    .unwrap(metrics.registry.register_histogram(mut r, name, help, None, bounds)))
+            },
+        )
     }
-    take r
+    Service(registry: take r, families: take families)
 }
 
-fn replay(mut r: metrics.registry.Registry, data: Input, lo: u64, hi: u64) {
+fn event(events: Bytes, i: u64) -> (u64, f64) noalloc {
+    (
+        int.widen(list.word_le::[u16](events, i * 4)),
+        float.from_int(list.word_le::[u16](events, i * 4 + 2)),
+    )
+}
+
+fn replay(mut s: Service, data: Input, lo: u64, hi: u64) {
     for i in lo .. hi {
-        let id: u64 = int.widen(list.word_le::[u16](data.batch.events, i * 4))
-        let x: f64 = float.from_int(list.word_le::[u16](data.batch.events, i * 4 + 2))
-        let family = id / 32
-        let name = data.names[family]
+        let (id, x) = event(data.batch.events, i)
         let labels = data.labels[id]
-        if family % 3 == 2 {
-            result.unwrap(metrics.registry.observe(mut r, name, labels, x / 1024.0))
-        } else {
-            let delta = if family % 3 == 0 {
-                x
-            } else {
-                x - 8.0
-            }
-            result.unwrap(metrics.registry.inc(mut r, name, labels, delta))
-        }
+        result.unwrap(
+            match s.families[id / 32] {
+                Count(f) => metrics.registry.inc(mut s.registry, f, labels, x),
+                Level(f) => metrics.registry.add(mut s.registry, f, labels, x - 8.0),
+                Latency(f) => metrics.registry.observe(mut s.registry, f, labels, x / 1024.0),
+            },
+        )
+    }
+}
+
+fn hold(mut s: Service, data: Input) -> List[Held] {
+    let mut held: List[Held] = []
+    for id in 0u64 .. 2048 {
+        let labels = data.labels[id]
+        list.push(
+            mut held,
+            match s.families[id / 32] {
+                Count(
+                    f,
+                ) => HeldCount(result.unwrap(metrics.registry.series(mut s.registry, f, labels))),
+                Level(
+                    f,
+                ) => HeldLevel(result.unwrap(metrics.registry.series(mut s.registry, f, labels))),
+                Latency(
+                    f,
+                ) => HeldLatency(result.unwrap(metrics.registry.series(mut s.registry, f, labels))),
+            },
+        )
+    }
+    take held
+}
+
+fn replay_held(mut r: metrics.registry.Registry, held: List[Held], data: Input) {
+    for i in 0u64 .. EVENTS {
+        let (id, x) = event(data.batch.events, i)
+        result.unwrap(
+            match held[id] {
+                HeldCount(s) => metrics.registry.inc_at(mut r, s, x),
+                HeldLevel(s) => metrics.registry.add_at(mut r, s, x - 8.0),
+                HeldLatency(s) => metrics.registry.observe_at(mut r, s, x / 1024.0),
+            },
+        )
+    }
+}
+
+fn scrape(mut r: metrics.registry.Registry, open: bool) -> String {
+    if open {
+        metrics.expfmt.scrape_openmetrics(mut r)
+    } else {
+        metrics.expfmt.scrape_prometheus(mut r)
     }
 }
 
@@ -127,12 +187,12 @@ fn worker(
     take ready: Client[Client[u64]],
 ) -> List[f64] waits {
     let data = input(take batch)
-    let mut r = register(data)
+    let mut service = register(data)
     let (release, start) = result.unwrap(conn.new::[u64](1, bytes 0))
     result.unwrap(conn.send(ready, take release))
     let _ = result.unwrap(conn.receive(start))
-    replay(mut r, data, lo, hi)
-    totals(mut r, data)
+    replay(mut service, data, lo, hi)
+    totals(mut service.registry, data)
 }
 
 fn updates(
@@ -166,7 +226,7 @@ fn updates(
     }
     drop(take ready)
     let data = input(shared.share(batch))
-    let mut r = register(data)
+    let mut service = register(data)
     for i in 1u64 .. n {
         list.push(mut go, result.unwrap(conn.receive(inbox)))
     }
@@ -179,8 +239,8 @@ fn updates(
     for release in go {
         result.unwrap(conn.send(release, 1))
     }
-    replay(mut r, data, 0, width)
-    let mut sum = totals(mut r, data)
+    replay(mut service, data, 0, width)
+    let mut sum = totals(mut service.registry, data)
     while let Some(take job) = list.pop(mut jobs) {
         let part = result.unwrap(task.join(take job))
         if list.len(sum) != list.len(part) {

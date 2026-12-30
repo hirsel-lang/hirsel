@@ -159,7 +159,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`allocator-churn`](workloads/allocator-churn/README.md) | Allocating, growing and freeing owned buffers with up to 256, 4,096 and 65,536 of them alive, against mimalloc |
 | [`range-alloc`](workloads/range-alloc/README.md) | Aligned buffer, staging and texture ranges retired after three frames, against Rust BTreeMap |
 | [`alloc-stress`](workloads/alloc-stress/README.md) | Allocating, handing over and freeing small blocks on one and four cores, against C and Rust with glibc's allocator |
-| [`openmetrics_registry_scrape`](workloads/openmetrics_registry_scrape/README.md) | Two million observations on 1, 4 and 8 workers plus OpenMetrics and Prometheus encoding against client_rust and parsing against client_python |
+| [`openmetrics_registry_scrape`](workloads/openmetrics_registry_scrape/README.md) | Two million observations on 1, 4 and 8 workers, through held series and between scrapes, plus OpenMetrics and Prometheus scrapes against client_rust and parsing against client_python |
 | [`trace_span_queue_ingest`](workloads/trace_span_queue_ingest/README.md) | W3C context parsing and formatting, span and log JSONL, and bounded export with 1, 4 and 8 producers against OpenTelemetry Rust SDK 0.33.1 |
 | [`xz_lzma2_decode`](workloads/xz_lzma2_decode/README.md) | XZ decoding with LZMA2 and CRC64 on 32 MiB of generated source, metadata, binary and mixed data against liblzma 5.8.5 |
 | [`macho_archive_object_parse`](workloads/macho_archive_object_parse/README.md) | ARM64 Mach-O objects, BSD ranlib indexes and malformed inputs against Goblin 0.10.6 |

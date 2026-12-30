@@ -7,11 +7,19 @@ use std::io::{Read, Write};
 use std::sync::atomic::AtomicU64;
 use std::{env, fs, thread, time::Instant};
 
+const SCRAPES: usize = 100;
+
 type Labels = Vec<(String, String)>;
 enum Metric {
     Count(Family<Labels, Counter<f64, AtomicU64>>),
     Level(Family<Labels, Gauge<f64, AtomicU64>>),
     Latency(Family<Labels, Histogram>),
+}
+
+enum Held {
+    Count(Counter<f64, AtomicU64>),
+    Level(Gauge<f64, AtomicU64>),
+    Latency(Histogram),
 }
 
 fn register(registry: &mut Registry, i: usize) -> Metric {
@@ -50,6 +58,34 @@ fn update(batch: &[u8], metrics: &[Metric], labels: &[Labels]) {
                 f.get_or_create(&labels[id]).inc_by(x - 8.);
             }
             Metric::Latency(f) => f.get_or_create(&labels[id]).observe(x / 1024.),
+        }
+    }
+}
+
+fn hold(metrics: &[Metric], labels: &[Labels]) -> Vec<Held> {
+    labels
+        .iter()
+        .enumerate()
+        .map(|(id, set)| match &metrics[id / 32] {
+            Metric::Count(f) => Held::Count(f.get_or_create_owned(set)),
+            Metric::Level(f) => Held::Level(f.get_or_create_owned(set)),
+            Metric::Latency(f) => Held::Latency(f.get_or_create_owned(set)),
+        })
+        .collect()
+}
+
+fn update_held(batch: &[u8], series: &[Held]) {
+    for chunk in batch.chunks_exact(4) {
+        let id = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
+        let x = u16::from_le_bytes([chunk[2], chunk[3]]) as f64;
+        match &series[id] {
+            Held::Count(c) => {
+                c.inc_by(x);
+            }
+            Held::Level(g) => {
+                g.inc_by(x - 8.);
+            }
+            Held::Latency(h) => h.observe(x / 1024.),
         }
     }
 }
@@ -145,23 +181,30 @@ fn main() {
         })
         .collect();
     let workers = match row {
-        "update-1" => 1,
-        "update-4" => 4,
-        "update-8" => 8,
-        "encode-open" | "encode-prom" => 0,
+        "record-1" => 1,
+        "record-4" => 4,
+        "record-8" => 8,
+        "record-held" | "record-scrape" | "scrape-open" | "scrape-prom" => 0,
         _ => panic!("unknown row"),
     };
     let mut wire = String::new();
-    if workers == 0 {
+    let series = if row == "record-held" {
+        hold(&metrics, &labels)
+    } else {
+        Vec::new()
+    };
+    if row.starts_with("scrape-") {
         update(&events, &metrics, &labels);
     }
-    let encode = |out: &mut String| {
-        if row == "encode-prom" {
-            prometheus_text::encode(out, &registry)
+    let encode = || {
+        let mut out = String::new();
+        if row == "scrape-prom" {
+            prometheus_text::encode(&mut out, &registry)
         } else {
-            text::encode(out, &registry)
+            text::encode(&mut out, &registry)
         }
         .unwrap();
+        out
     };
     let measure = args[1] == "time";
     let paths = &args[2..];
@@ -173,7 +216,20 @@ fn main() {
     };
     let start = if workers == 0 {
         let start = begin();
-        encode(&mut wire);
+        match row {
+            "record-held" => update_held(&events, &series),
+            "record-scrape" => {
+                for batch in events.chunks_exact(events.len() / SCRAPES) {
+                    update(batch, &metrics, &labels);
+                    wire = encode();
+                }
+            }
+            _ => {
+                for _ in 0..SCRAPES {
+                    wire = encode();
+                }
+            }
+        }
         start
     } else {
         let ready = std::sync::Barrier::new(workers);
@@ -200,8 +256,8 @@ fn main() {
     if measure {
         toggle(paths, b"disable\n");
     }
-    if workers != 0 {
-        encode(&mut wire);
+    if workers != 0 || row == "record-held" {
+        wire = encode();
     }
     print!("{ns}\n{wire}");
 }
