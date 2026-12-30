@@ -772,7 +772,9 @@ fn v3_scalar_fma_keeps_products_in_xmm_until_the_bit_result() {
                 if pc + 4 >= list.len(m.bytes) {
                     continue
                 }
-                if m.bytes[pc] == 0xc4 && m.bytes[pc + 1] & 31 == 2 && m.bytes[pc + 3] == 0xa9 {
+                if m.bytes[pc] == 0xc4
+                    && m.bytes[pc + 1] & 31 == 2
+                    && m.bytes[pc + 3] & 0x89 == 0x89 {
                     assert((m.bytes[pc + 2] & 128 != 0) == wide)
                     assert(m.bytes[pc + 4] & 0xc0 == 0xc0)
                     fused += 1
@@ -807,6 +809,288 @@ fn scalar_fused_subtraction_keeps_signed_zeros_nan_and_rounding() {
     for (a, b, c) in fma_triples(true) {
         let got = float.mul_add(float.from_bits64(a), float.from_bits64(b), -float.from_bits64(c))
         assert(float.to_bits64(got) == source.closed_vm.fused(11, a, b, c ^ 0x8000000000000000))
+    }
+}
+
+// The registers and memory a fused run may use, as four words each. Memory follows the registers.
+fn fused_words(wide: bool) -> List[u64] {
+    let mut words: List[u64] = []
+    for i in 0u64 .. 72 {
+        let h = int.wrapping_mul(i + 1, 0x9E3779B97F4A7C15)
+        list.push(
+            mut words,
+            if wide {
+                0x3FF0000000000000 | (h >> 12)
+            } else {
+                0x3F8000003F800000 | (h & 0x007FFFFF007FFFFF)
+            },
+        )
+    }
+    take words
+}
+
+// Runs moves and fused instructions. A memory operand is [rbx + 32] or [rbx + 320].
+fn fused_words_after(code: List[u8], wide: bool, scalar: bool) -> List[u64] {
+    let mut words = fused_words(wide)
+    let mut pc = 0u64
+    while pc < list.len(code) {
+        let first: u64 = int.widen(code[pc + 1])
+        let mut fields = first
+        let mut map = 1u64
+        let mut b = 0u64
+        if code[pc] == 0xC4 {
+            map = first & 31
+            b = (~first >> 5) & 1
+            assert(first & 64 == 64)
+            pc += 1
+            fields = int.widen(code[pc + 1])
+        } else {
+            assert(code[pc] == 0xC5)
+        }
+        let w = map != 1 && fields & 128 != 0
+        let v = (~fields >> 3) & 15
+        let lanes = if fields & 4 == 4 {
+            4u64
+        } else {
+            2
+        }
+        let op: u64 = int.widen(code[pc + 2])
+        let modrm: u64 = int.widen(code[pc + 3])
+        let d = ((~first >> 7) & 1) * 8 + ((modrm >> 3) & 7)
+        pc += 4
+        let m = if modrm >> 6 == 3 {
+            b * 8 + (modrm & 7)
+        } else {
+            assert(modrm & 7 == 3 && b == 0)
+            let near = modrm >> 6 == 1
+            assert(near || modrm >> 6 == 2)
+            let mut at: u64 = int.widen(code[pc])
+            if !near {
+                at |= int.widen(code[pc + 1]) << 8
+                assert(code[pc + 2] == 0 && code[pc + 3] == 0)
+            }
+            pc += if near {
+                1u64
+            } else {
+                4
+            }
+            if at == 32 {
+                16u64
+            } else {
+                assert(at == 320)
+                17
+            }
+        }
+        let from = [words[m * 4], words[m * 4 + 1], words[m * 4 + 2], words[m * 4 + 3]]
+        let pp = fields & 3
+        if map == 2 {
+            assert(pp == 1 && w == wide && (op & 1 == 1) == scalar && !(scalar && lanes == 4))
+            for i in 0u64
+                .. if scalar {
+                    1u64
+                } else {
+                    lanes
+                } {
+                let x = words[d * 4 + i]
+                let y = words[v * 4 + i]
+                let z = from[i]
+                words[d * 4 + i] = if wide {
+                    xf_fused(true, op, x, y, z)
+                } else if scalar {
+                    (x & ~LOW32) | xf_fused(false, op, x & LOW32, y & LOW32, z & LOW32)
+                } else {
+                    (xf_fused(false, op, x >> 32, y >> 32, z >> 32) << 32)
+                        | xf_fused(false, op, x & LOW32, y & LOW32, z & LOW32)
+                }
+            }
+        } else if (op == 0x28 && pp == 1) || (op == 0x6F && pp == 2) {
+            for i in 0u64 .. lanes {
+                words[d * 4 + i] = from[i]
+            }
+        } else if op == 0x7E && pp == 2 {
+            words[d * 4] = from[0]
+            words[d * 4 + 1] = 0
+        } else if op == 0x6E && pp == 1 {
+            words[d * 4] = from[0] & LOW32
+            words[d * 4 + 1] = 0
+        } else {
+            fail("unmodelled move \(op)")
+        }
+        for i in lanes .. 4 {
+            words[d * 4 + i] = 0
+        }
+    }
+    take words
+}
+
+// Every order of operands, whichever of them the result replaces and whichever is in memory.
+// The opcodes are decoded by the instruction set's tables and the lanes computed in integers.
+@test
+fn x86_v3_fused_forms_keep_each_operand_in_its_place() {
+    let slots: List[u8] = [1, 2, 9, 15, 16, 17]
+    let shapes: List[(u8, bool)] = [(0, true), (0, false), (4, false)]
+    for (size, scalar) in shapes {
+        for wide in [false, true] {
+            let before = fused_words(wide)
+            for signs in 0u64 .. 4 {
+                for i in 0u64 .. 216 {
+                    let from = [slots[i % 6], slots[(i / 6) % 6], slots[i / 36]]
+                    let (
+                        x,
+                        y,
+                        z,
+                    ): (
+                        u64,
+                        u64,
+                        u64,
+                    ) = (int.widen(from[0]), int.widen(from[1]), int.widen(from[2]))
+                    for d in [1u8, 9u8, 15u8] {
+                        let Some(
+                            take code,
+                        ) = x86_64.fused_code(size, scalar, wide, signs, d, from) else {
+                            // Two operands in memory, and the third where the result goes.
+                            assert(list.contains([x, y, z], 16) && list.contains([x, y, z], 17))
+                            continue
+                        }
+                        let after = fused_words_after(code, wide, scalar)
+                        let out: u64 = int.widen(d)
+                        for lane in 0u64
+                            .. if scalar {
+                                1u64
+                            } else if size == 4 {
+                                4
+                            } else {
+                                2
+                            } {
+                            let p = before[x * 4 + lane]
+                            let q = before[y * 4 + lane]
+                            let r = before[z * 4 + lane]
+                            let got = after[out * 4 + lane]
+                            for half in 0u64
+                                .. if wide || scalar {
+                                    1u64
+                                } else {
+                                    2
+                                } {
+                                let sign = xf_sign(wide)
+                                let want = xf_exact(
+                                    wide,
+                                    xf_low(wide, p >> (half * 32)) ^ ((signs & 1) * sign),
+                                    xf_low(wide, q >> (half * 32)),
+                                    xf_low(wide, r >> (half * 32)) ^ ((signs >> 1) * sign),
+                                )
+                                assert(
+                                    xf_low(wide, got >> (half * 32)) == want, "\(size) \(i) \(d)",
+                                )
+                            }
+                        }
+                        for k in 0u64 .. 72 {
+                            assert(k / 4 == out || after[k] == before[k], "\(size) \(i) \(d)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+type SignedFma: plain = Fma | ProductBy | Apart
+
+// A negated operand of a fused operation, with `n` for the ones that something else reads too.
+@test
+fn x86_v3_scalar_fused_signs_match_exact_integer_products() {
+    // The body, which of a, b and c are negated, and what becomes of the fused result.
+    let forms: List[
+        (String, bool, bool, bool, SignedFma),
+    ] = [
+        ("float.mul_add(a, b, c)", false, false, false, Fma),
+        ("float.mul_add(a, b, -c)", false, false, true, Fma),
+        ("float.mul_add(-a, b, c)", true, false, false, Fma),
+        ("float.mul_add(a, -b, c)", false, true, false, Fma),
+        ("float.mul_add(-a, b, -c)", true, false, true, Fma),
+        ("float.mul_add(-a, -b, c)", true, true, false, Fma),
+        ("float.mul_add(-a, -b, -c)", true, true, true, Fma),
+        ("float.mul_add(a, b, -(-c))", false, false, false, Fma),
+        ("{ let n = -c; float.mul_add(a, b, n) * n }", false, false, true, ProductBy),
+        ("{ let n = -c; n * float.mul_add(a, b, n) }", false, false, true, ProductBy),
+        ("a * b - c", false, false, true, Apart),
+        ("c - a * b", true, false, false, Apart),
+    ]
+    for wide in [false, true] {
+        let ty = if wide {
+            "f64"
+        } else {
+            "f32"
+        }
+        let sign = xf_sign(wide)
+        let one = if wide {
+            0x3FF0000000000000u64
+        } else {
+            0x3F800000
+        }
+        for (body, na, nb, nc, after) in view forms {
+            let b = compiled_packed_body(
+                "fn f(a: \(ty), b: \(ty), c: \(ty)) -> \(ty) noalloc { \(body) }\n",
+            )
+            let Ok((take p, _, take live)) = direct.native_selection(b) else {
+                fail("no selection")
+            }
+            let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, true))
+            let _ = result.unwrap(direct_check.decode(code_of(m)))
+            for (x, y, z) in fma_triples(wide) {
+                let p = if na {
+                    x ^ sign
+                } else {
+                    x
+                }
+                let q = if nb {
+                    y ^ sign
+                } else {
+                    y
+                }
+                let r = if nc {
+                    z ^ sign
+                } else {
+                    z
+                }
+                let want = match after {
+                    Fma => xf_exact(wide, p, q, r),
+                    ProductBy => xf_exact(wide, xf_exact(wide, p, q, r), r, sign),
+                    // A product and a sum the program keeps apart round twice.
+                    Apart => xf_exact(wide, xf_exact(wide, p, q, sign), one, r),
+                }
+                let mut regs: List[u64] = list.filled(16, 0u64)
+                regs[int.widen(machine.arg_reg(0))] = x
+                regs[int.widen(machine.arg_reg(1))] = y
+                regs[int.widen(machine.arg_reg(2))] = z
+                let got = xf_run(m.bytes, regs).regs[int.widen(machine.RAX)]
+                assert(got == want, "\(ty) \(body) of \(x) \(y) \(z): \(got)")
+            }
+            // By hand, for b = 1: a sum of two zeros is negative only when both are.
+            for (
+                text,
+                x,
+                z,
+                zero,
+            ) in [
+                ("float.mul_add(a, b, -c)", 0u64, 0u64, 0u64),
+                ("float.mul_add(a, b, -c)", sign, 0u64, sign),
+                ("float.mul_add(a, b, -c)", sign, sign, 0u64),
+                ("float.mul_add(-a, b, c)", 0u64, 0u64, 0u64),
+                ("float.mul_add(-a, b, c)", 0u64, sign, sign),
+                ("float.mul_add(-a, b, c)", sign, sign, 0u64),
+                ("float.mul_add(-a, b, -c)", 0u64, 0u64, sign),
+                ("float.mul_add(-a, b, -c)", sign, sign, 0u64),
+            ] {
+                if text == body {
+                    let mut regs: List[u64] = list.filled(16, 0u64)
+                    regs[int.widen(machine.arg_reg(0))] = x
+                    regs[int.widen(machine.arg_reg(1))] = one
+                    regs[int.widen(machine.arg_reg(2))] = z
+                    assert(xf_run(m.bytes, regs).regs[int.widen(machine.RAX)] == zero)
+                }
+            }
+        }
     }
 }
 
