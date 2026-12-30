@@ -2,8 +2,19 @@
 // removed. A scan's own span only widens, so a failure keeps every gap observed before it.
 const NO_ACTIVE_SLOT: u64 = 18446744073709551615u64
 
+type ActiveLeaf {
+    at: u64,
+    page: Arc[page_layout.Page],
+    id: u32,
+    reverse: bool,
+    offsets: u64,
+    prefix_len: u64
+}
+
 pkg opaque type ReadLog[Event: inert + shareable + send] {
-    entries: core.Cell[List[Event]]
+    entries: core.Cell[List[Event]],
+    active_slot: core.Cell[u64],
+    active_leaf: core.Cell[Option[ActiveLeaf]]
 }
 
 /// How a span of the log is made. `widen` replaces its start (`true`) or end (`false`) and
@@ -20,8 +31,7 @@ pkg type SpanOps[Event] {
 pkg opaque type ScanSpan: send {
     at: Option[u64],
     bound_cap: u64,
-    spare: Option[Bytes],
-    active_slot: u64
+    spare: Option[Bytes]
 }
 
 pkg opaque type LeafWitness {
@@ -32,7 +42,11 @@ pkg opaque type LeafWitness {
 }
 
 pkg fn new_read_log[Event: inert + shareable + send]() -> ReadLog[Event] {
-    ReadLog(entries: cell.new(list.new()))
+    ReadLog(
+        entries: cell.new(list.new()),
+        active_slot: cell.new(NO_ACTIVE_SLOT),
+        active_leaf: cell.new(None),
+    )
 }
 
 pkg fn note[Event: inert + shareable + send](reads: ReadLog[Event], take seen: Event) {
@@ -50,16 +64,41 @@ fn note_event[Event: inert + shareable + send](mut events: List[Event], take see
 }
 
 pkg fn finish_reads(take reads: ReadLog[store.Read]) -> List[store.Read] {
-    let ReadLog(entries: take entries) = take reads
-    cell.into_inner(take entries)
+    let ReadLog(
+        entries: take entries,
+        active_slot: take active_slot,
+        active_leaf: take active_leaf,
+    ) = take reads
+    let slot = cell.into_inner(take active_slot)
+    let mut out = cell.into_inner(take entries)
+    if slot != NO_ACTIVE_SLOT {
+        if let Some(take leaf) = cell.into_inner(take active_leaf) {
+            let raw = page_layout.leaf_raw(leaf.page)
+            let prefix = list.slice(raw, page_layout.HEADER, page_layout.HEADER + leaf.prefix_len)
+            let row_at: u64 = int.widen((list.word_le(raw, leaf.offsets + 2 * slot) : u16))
+            let suffix_len: u64 = int.widen((list.word_le(raw, row_at) : u16))
+            let suffix = list.slice(raw, row_at + 2, row_at + 2 + suffix_len)
+            match out[leaf.at] {
+                Span(mut low, mut high) => if leaf.reverse {
+                    write_row_bound_in_place(mut low, true, leaf.id, prefix, suffix)
+                } else {
+                    write_row_bound_in_place(mut high, false, leaf.id, prefix, suffix)
+                },
+                Point(_) => fail("store: a scan widened a point read"),
+            }
+        }
+    }
+    take out
 }
 
 pkg fn scan_span() -> ScanSpan {
-    ScanSpan(at: None, bound_cap: 0, spare: None, active_slot: NO_ACTIVE_SLOT)
+    ScanSpan(at: None, bound_cap: 0, spare: None)
 }
 
-pkg fn set_scan_slot(mut scan: ScanSpan, slot: u64) {
-    scan.active_slot = slot
+pkg fn active_slot_cell[Event: inert + shareable + send](
+    logged: ReadLog[Event],
+) -> View[core.Cell[u64]] in logged noalloc {
+    view logged.active_slot
 }
 
 pkg fn leaf_witness_is_active(witness: LeafWitness) -> bool noalloc {
@@ -91,38 +130,47 @@ pkg fn begin_leaf[Event: inert + shareable + send](
     first: u64,
     remaining: u64,
 ) -> LeafWitness {
-    if let Some(logged) = reads {
-        let mut opened_first = false
-        let at = match scan.at {
-            Some(existing) => existing,
-            None => {
-                let raw = page_layout.leaf_raw(page)
-                let prefix = list.slice(raw, page_layout.HEADER, page_layout.HEADER + prefix_len)
-                let row_at: u64 = int.widen((list.word_le(raw, offsets + 2 * first) : u16))
-                let suffix_len: u64 = int.widen((list.word_le(raw, row_at) : u16))
-                let suffix = list.slice(raw, row_at + 2, row_at + 2 + suffix_len)
-                let mut bound: Bytes = list.with_capacity(prefix_len + suffix_len + 5)
-                set_row_bound(mut bound, reverse, id, prefix, suffix)
-                let cap = list.capacity(bound)
-                let from = clone(edge)
-                open_span(logged, ops, mut scan, reverse, take from, take bound)
-                scan.bound_cap = cap
-                opened_first = true
-                option.unwrap(scan.at)
-            },
-        }
-        if remaining <= 1 && opened_first {
-            return LeafWitness(active: false, opened_first: true, at: at, bound_cap: scan.bound_cap)
-        }
-        scan.active_slot = NO_ACTIVE_SLOT
-        return LeafWitness(
-            active: true,
-            opened_first: opened_first,
-            at: at,
-            bound_cap: scan.bound_cap,
-        )
+    let Some(logged) = reads else {
+        return LeafWitness(active: false, opened_first: false, at: 0, bound_cap: 0)
     }
-    LeafWitness(active: false, opened_first: false, at: 0, bound_cap: 0)
+    if cell.with(logged.active_leaf, (), has_active_leaf) {
+        return LeafWitness(active: false, opened_first: false, at: 0, bound_cap: 0)
+    }
+    let mut opened_first = false
+    let at = match scan.at {
+        Some(existing) => existing,
+        None => {
+            let raw = page_layout.leaf_raw(page)
+            let prefix = list.slice(raw, page_layout.HEADER, page_layout.HEADER + prefix_len)
+            let row_at: u64 = int.widen((list.word_le(raw, offsets + 2 * first) : u16))
+            let suffix_len: u64 = int.widen((list.word_le(raw, row_at) : u16))
+            let suffix = list.slice(raw, row_at + 2, row_at + 2 + suffix_len)
+            let mut bound: Bytes = list.with_capacity(prefix_len + suffix_len + 5)
+            set_row_bound(mut bound, reverse, id, prefix, suffix)
+            let cap = list.capacity(bound)
+            let from = clone(edge)
+            open_span(logged, ops, mut scan, reverse, take from, take bound)
+            scan.bound_cap = cap
+            opened_first = true
+            option.unwrap(scan.at)
+        },
+    }
+    if remaining <= 1 && opened_first {
+        return LeafWitness(active: false, opened_first: true, at: at, bound_cap: scan.bound_cap)
+    }
+    cell.set(logged.active_slot, NO_ACTIVE_SLOT)
+    cell.set(
+        logged.active_leaf,
+        Some(ActiveLeaf(
+            at: at,
+            page: arc.share(page),
+            id: id,
+            reverse: reverse,
+            offsets: offsets,
+            prefix_len: prefix_len,
+        )),
+    )
+    LeafWitness(active: true, opened_first: opened_first, at: at, bound_cap: scan.bound_cap)
 }
 
 pkg fn grow_leaf_witness[Event: inert + shareable + send](
@@ -149,35 +197,26 @@ pkg fn end_leaf[Event: inert + shareable + send](
     ops: SpanOps[Event],
     mut scan: ScanSpan,
     witness: LeafWitness,
-    page: Arc[page_layout.Page],
-    id: u32,
-    reverse: bool,
-    offsets: u64,
-    prefix_len: u64,
 ) {
     if !witness.active {
         return
     }
-    if let Some(logged) = reads {
-        scan.bound_cap = witness.bound_cap
-        let slot = scan.active_slot
-        if slot != NO_ACTIVE_SLOT {
-            cell.with(
-                logged.entries,
-                (
-                    witness.at,
-                    arc.share(page),
-                    slot,
-                    id,
-                    reverse,
-                    offsets,
-                    prefix_len,
-                    ops.write_bound,
-                ),
-                write_active_leaf_entry,
-            )
+    let Some(logged) = reads else {
+        return
+    }
+    scan.bound_cap = witness.bound_cap
+    let slot = cell.get(logged.active_slot)
+    if slot != NO_ACTIVE_SLOT {
+        if let Some(take leaf) = cell.with(logged.active_leaf, (), copy_active_leaf) {
+            cell.with(logged.entries, (take leaf, slot, ops.write_bound), write_active_leaf_entry)
         }
     }
+    cell.set(logged.active_slot, NO_ACTIVE_SLOT)
+    cell.set(logged.active_leaf, None)
+}
+
+fn has_active_leaf(mut active: Option[ActiveLeaf], take _unit: ()) -> bool {
+    option.is_some(active)
 }
 
 fn reserve_event_bound[Event: inert + shareable + send](
@@ -188,26 +227,31 @@ fn reserve_event_bound[Event: inert + shareable + send](
     reserve(mut entries[at], reverse, needed)
 }
 
+fn copy_active_leaf(mut active: Option[ActiveLeaf], take _unit: ()) -> Option[ActiveLeaf] {
+    let Some(leaf) = view active else {
+        return None
+    }
+    Some(ActiveLeaf(
+        at: leaf.at,
+        page: arc.share(leaf.page),
+        id: leaf.id,
+        reverse: leaf.reverse,
+        offsets: leaf.offsets,
+        prefix_len: leaf.prefix_len,
+    ))
+}
+
 fn write_active_leaf_entry[Event: inert + shareable + send](
     mut entries: List[Event],
-    take step: (
-        u64,
-        Arc[page_layout.Page],
-        u64,
-        u32,
-        bool,
-        u64,
-        u64,
-        fn(mut Event, bool, u32, Bytes, Bytes),
-    ),
+    take step: (ActiveLeaf, u64, fn(mut Event, bool, u32, Bytes, Bytes)),
 ) {
-    let (at, page, slot, id, reverse, offsets, prefix_len, write_bound) = take step
-    let raw = page_layout.leaf_raw(page)
-    let prefix = list.slice(raw, page_layout.HEADER, page_layout.HEADER + prefix_len)
-    let row_at: u64 = int.widen((list.word_le(raw, offsets + 2 * slot) : u16))
+    let (leaf, slot, write_bound) = take step
+    let raw = page_layout.leaf_raw(leaf.page)
+    let prefix = list.slice(raw, page_layout.HEADER, page_layout.HEADER + leaf.prefix_len)
+    let row_at: u64 = int.widen((list.word_le(raw, leaf.offsets + 2 * slot) : u16))
     let suffix_len: u64 = int.widen((list.word_le(raw, row_at) : u16))
     let suffix = list.slice(raw, row_at + 2, row_at + 2 + suffix_len)
-    write_bound(mut entries[at], reverse, id, prefix, suffix)
+    write_bound(mut entries[leaf.at], leaf.reverse, leaf.id, prefix, suffix)
 }
 
 pkg fn write_row_bound_in_place(
