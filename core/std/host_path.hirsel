@@ -6,10 +6,6 @@
 /// EscapesRoot when a path leaves the root it must stay under.
 pub type Error: key = MixedRoots | AboveBase | EscapesRoot
 
-fn is_dot(b: Bytes, lo: u64, hi: u64) -> bool noalloc {
-    hi == lo + 1 && b[lo] == b'.'
-}
-
 /// The next component of p at or after at, and the offset where the search continues.
 /// Components are the text between slashes; empty and `.` components are skipped, and `..` is
 /// returned as is. The root of an absolute path is no component; is_absolute reports it.
@@ -26,14 +22,27 @@ pub fn next_component(p: String, at: u64) -> Option[(View[String], u64)] in p no
             lo += 1
             continue
         }
-        let mut hi = lo
+        if b[lo] == b'.' && (lo + 1 == n || b[lo + 1] == b'/') {
+            lo += 1
+            continue
+        }
+        let mut hi = lo + 1
+        if n - hi >= 16 {
+            let slash16: Simd[u8, 16] = simd.splat(b'/')
+            while n - hi >= 16 {
+                let v: Simd[u8, 16] = list.lanes(b, hi)
+                let mask = simd.bitmask(simd.eq(v, slash16))
+                if mask != 0 {
+                    hi += int.widen(int.trailing_zeros(mask))
+                    return Some((string.slice(p, lo, hi), hi))
+                }
+                hi += 16
+            }
+        }
         while hi < n && b[hi] != b'/' {
             hi += 1
         }
-        if !is_dot(b, lo, hi) {
-            return Some((string.slice(p, lo, hi), hi))
-        }
-        lo = hi
+        return Some((string.slice(p, lo, hi), hi))
     }
     None
 }
@@ -42,6 +51,139 @@ pub fn next_component(p: String, at: u64) -> Option[(View[String], u64)] in p no
 /// Ex: `std.host_path.is_absolute("/etc")` is true and `is_absolute("etc")` is false.
 pub fn is_absolute(p: String) -> bool noalloc {
     string.starts_with(p, "/")
+}
+
+fn slash_dot_ok(b: Bytes, n: u64, base: u64, bad_mask: u64) -> bool noalloc {
+    let mut m = bad_mask
+    while m != 0 {
+        let at = base + int.widen(int.trailing_zeros(m))
+        if b[at] == b'/' {
+            return false
+        }
+        if at + 1 == n || b[at + 1] == b'/' {
+            return false
+        }
+        if b[at + 1] == b'.' && (at + 2 == n || b[at + 2] == b'/') {
+            return false
+        }
+        m &= m - 1
+    }
+    true
+}
+
+// Returns Some(floor_rel) when b is already normalized and not "" or ".".
+// floor_rel is 1 for rooted paths, or the byte length of leading `..` components.
+fn clean_floor_offset(b: Bytes) -> Option[u64] noalloc {
+    let n = list.len(b)
+    if n == 0 {
+        return None
+    }
+    if n == 1 {
+        if b[0] == b'.' {
+            return None
+        }
+        return Some(
+            if b[0] == b'/' {
+                1
+            } else {
+                0
+            },
+        )
+    }
+    if b[n - 1] == b'/' {
+        return None
+    }
+    let mut pos = 0u64
+    let mut floor_rel = 0u64
+    if b[0] == b'/' {
+        floor_rel = 1
+    } else {
+        while pos + 2 < n && b[pos] == b'.' && b[pos + 1] == b'.' && b[pos + 2] == b'/' {
+            pos += 3
+        }
+        if pos + 2 == n && b[pos] == b'.' && b[pos + 1] == b'.' {
+            return Some(n)
+        }
+        if b[pos] == b'/' {
+            return None
+        }
+        if b[pos] == b'.' && (pos + 1 == n || b[pos + 1] == b'/') {
+            return None
+        }
+        if pos > 0 {
+            floor_rel = pos - 1
+        }
+    }
+    let rem = n - pos
+    if rem >= 32 {
+        let slash32: Simd[u8, 32] = simd.splat(b'/')
+        let dot32: Simd[u8, 32] = simd.splat(b'.')
+        let mut i = pos
+        let mut prev_slash: u64 = 0
+        while i + 32 <= n {
+            let v: Simd[u8, 32] = list.lanes(b, i)
+            let s = simd.bitmask(simd.eq(v, slash32))
+            let d = simd.bitmask(simd.eq(v, dot32))
+            let bad = ((s << 1) | prev_slash) & (s | d)
+            if bad != 0 && !slash_dot_ok(b, n, i, bad) {
+                return None
+            }
+            prev_slash = s >> 31
+            i += 32
+        }
+        if i < n {
+            let last = n - 32
+            let shift = i - last
+            let v: Simd[u8, 32] = list.lanes(b, last)
+            let s = simd.bitmask(simd.eq(v, slash32))
+            let d = simd.bitmask(simd.eq(v, dot32))
+            let bad = ((s << 1) & (s | d)) >> shift
+            if bad != 0 && !slash_dot_ok(b, n, i, bad) {
+                return None
+            }
+        }
+    } else if rem >= 16 {
+        let slash16: Simd[u8, 16] = simd.splat(b'/')
+        let dot16: Simd[u8, 16] = simd.splat(b'.')
+        let head: Simd[u8, 16] = list.lanes(b, pos)
+        let sh = simd.bitmask(simd.eq(head, slash16))
+        let dh = simd.bitmask(simd.eq(head, dot16))
+        let bad_h = (sh << 1) & (sh | dh)
+        if bad_h != 0 && !slash_dot_ok(b, n, pos, bad_h) {
+            return None
+        }
+        if rem > 16 {
+            let last = n - 16
+            let shift = (pos + 16) - last
+            let tail: Simd[u8, 16] = list.lanes(b, last)
+            let st = simd.bitmask(simd.eq(tail, slash16))
+            let dt = simd.bitmask(simd.eq(tail, dot16))
+            let bad_t = ((st << 1) & (st | dt)) >> shift
+            if bad_t != 0 && !slash_dot_ok(b, n, pos + 16, bad_t) {
+                return None
+            }
+        }
+    } else {
+        let mut i = pos
+        while i + 1 < n {
+            if b[i] == b'/' {
+                let c = b[i + 1]
+                if c == b'/' {
+                    return None
+                }
+                if c == b'.' {
+                    if i + 2 == n || b[i + 2] == b'/' {
+                        return None
+                    }
+                    if b[i + 2] == b'.' && (i + 3 == n || b[i + 3] == b'/') {
+                        return None
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    Some(floor_rel)
 }
 
 /// Appends the shortest path lexically equal to p, by Go filepath.Clean's rules: repeated
@@ -70,6 +212,40 @@ pub fn join(mut out: String, base: String, rel: String) {
 fn push_clean(mut out: String, first: String, second: String) {
     string.reserve(mut out, string.byte_len(first) + string.byte_len(second) + 1)
     let start = string.byte_len(out)
+    let second_empty = string.byte_len(second) == 0
+    let fb = string.as_bytes(first)
+    if let Some(floor_rel) = clean_floor_offset(fb) {
+        string.push(mut out, first)
+        if second_empty {
+            return
+        }
+        let rooted = fb[0] == b'/'
+        let root = if rooted {
+            start + 1
+        } else {
+            start
+        }
+        let mut floor = start + floor_rel
+        let sb = string.as_bytes(second)
+        if let Some(sec_floor) = clean_floor_offset(sb) {
+            if sec_floor == 0 && sb[0] != b'/' {
+                if string.byte_len(out) > root {
+                    string.push_char(mut out, '/')
+                }
+                string.push(mut out, second)
+                return
+            }
+        }
+        clean_steps(mut out, second, root, rooted, mut floor)
+        if string.byte_len(out) == start {
+            string.push_char(mut out, '.')
+        }
+        return
+    }
+    if second_empty && list.len(fb) == 1 && fb[0] == b'.' {
+        string.push_char(mut out, '.')
+        return
+    }
     let rooted = is_absolute(first)
     if rooted {
         string.push_char(mut out, '/')
@@ -78,7 +254,18 @@ fn push_clean(mut out: String, first: String, second: String) {
     // Bytes below floor are the root and the leading `..` components no later `..` removes.
     let mut floor = root
     clean_steps(mut out, first, root, rooted, mut floor)
-    clean_steps(mut out, second, root, rooted, mut floor)
+    if !second_empty {
+        if string.byte_len(out) == root {
+            let sb = string.as_bytes(second)
+            if let Some(sec_floor) = clean_floor_offset(sb) {
+                if (sec_floor == 0 || !rooted) && sb[0] != b'/' {
+                    string.push(mut out, second)
+                    return
+                }
+            }
+        }
+        clean_steps(mut out, second, root, rooted, mut floor)
+    }
     if string.byte_len(out) == start {
         string.push_char(mut out, '.')
     }
@@ -94,12 +281,14 @@ fn clean_steps(mut out: String, p: String, root: u64, rooted: bool, mut floor: u
             }
             string.push(mut out, c)
         } else if string.byte_len(out) > floor {
-            let mut end = string.byte_len(out)
-            while end > floor && string.as_bytes(out)[end - 1] != b'/' {
-                end -= 1
-            }
-            if end > root {
-                end -= 1
+            let end = match list.rfind_byte(
+                string.as_bytes(out),
+                floor,
+                string.byte_len(out),
+                b'/',
+            ) {
+                Some(slash) => slash,
+                None => floor,
             }
             string.truncate(mut out, end)
         } else if !rooted {
@@ -123,14 +312,28 @@ fn last_component(p: String) -> Option[(u64, u64)] noalloc {
         if end == 0 {
             return None
         }
-        let mut lo = end
-        while lo > 0 && b[lo - 1] != b'/' {
-            lo -= 1
+        if b[end - 1] == b'.' && (end == 1 || b[end - 2] == b'/') {
+            end -= 1
+            continue
         }
-        if !is_dot(b, lo, end) {
-            return Some((lo, end))
+        let mut hi = end - 1
+        if hi >= 16 {
+            let slash16: Simd[u8, 16] = simd.splat(b'/')
+            while hi >= 16 {
+                let base = hi - 16
+                let v: Simd[u8, 16] = list.lanes(b, base)
+                let mask = simd.bitmask(simd.eq(v, slash16))
+                if mask != 0 {
+                    let lo = base + (63u64 ^ int.widen(int.leading_zeros(mask))) + 1
+                    return Some((lo, end))
+                }
+                hi = base
+            }
         }
-        end = lo
+        while hi > 0 && b[hi - 1] != b'/' {
+            hi -= 1
+        }
+        return Some((hi, end))
     }
 }
 
