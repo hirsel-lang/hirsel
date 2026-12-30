@@ -266,6 +266,9 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
             const void *pid = (const void *)(uintptr_t)getpid();
             HirselCoreHostOutcome runs = hirsel_core_host_dir_entry(ctx,op,rw,pid,NULL,0);
             assert(io_err(runs.error, 2, 0) && !runs.status && !runs.value);
+        } else if (!second && op >= 102 && op <= 104) {
+            // Mappings are served by the Direct shells; the embedding archive has no fault handler.
+            assert(io_err(hirsel_core_host_dir_entry(ctx,op,rw,&from,&into,0).error, 5, 0x40000005));
         } else if (!second && op == 246) {
             // exchanges() below checks this one.
             r.status = 0;
