@@ -1,0 +1,792 @@
+// Draws programs, runs them on every engine asked for, and compares each run
+// with what the program means. A disagreement is shrunk and saved.
+
+type Host {
+    root: Dir,
+    clock: Clock,
+    exec: HostExec,
+    out: Stdout,
+    compiler: String,
+    work: String,
+    /// Commands in flight at once.
+    width: u64,
+}
+
+type Ran {
+    code: u8,
+    out: String,
+    err: String,
+}
+
+type Command {
+    cwd: String,
+    program: String,
+    args: List[String],
+}
+
+type Arm: plain + key = Dev | Release | Sim | Wasm32 | Clang | Gcc | Rustc
+
+/// A program to compare: its module, what each run must print, and its tree,
+/// which a saved program no longer has.
+type Case {
+    name: String,
+    module: String,
+    wants: List[String],
+    program: Option[programs.tree.Program],
+}
+
+type Verdict: key = Agrees(u64) | Skipped | Refused(String) | Wrong(String)
+
+type Judged {
+    batch: u64,
+    arm: Arm,
+    verdict: Verdict,
+}
+
+type Finding {
+    case: Case,
+    arms: List[Arm],
+    verdict: Verdict,
+}
+
+type Tally {
+    arm: Arm,
+    given: u64,
+    programs: u64,
+    runs: u64,
+}
+
+const BATCH: u64 = 8
+
+const NODE: String =
+    #|import fs from "fs";
+    #|const { instance } = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});
+    #|const e = instance.exports;
+    #|const at = e.hc_control();
+    #|const control = new DataView(e.memory.buffer);
+    #|if (e.hc_begin(0, 0, 33554432n, 20000000n, 0n, 0n) !== 0) throw new Error("begin failed");
+    #|if (e.hc_run() !== 0) throw new Error("run failed");
+    #|const from = control.getUint32(at + 16, true);
+    #|const size = new DataView(e.memory.buffer, from, 4).getUint32(0, true);
+    #|if (size > control.getUint32(at + 20, true) - 4) throw new Error("bad transcript length");
+    #|process.stdout.write(new TextDecoder().decode(new Uint8Array(e.memory.buffer, from + 4, size)));
+    #|if (e.hc_release() !== 0) throw new Error("release failed");
+    #|
+
+// ---- processes ----
+
+fn drain(mut stream: ReadHalf, until: Until) -> Result[String, String] waits {
+    let mut buf: Bytes = []
+    loop {
+        list.reserve(mut buf, 65536)
+        let n = host.recv_bounded(mut stream, mut buf, 65536, until)
+            ?=> |_| "read failed or timed out"
+        if n == 0 {
+            break
+        }
+        if list.len(buf) > 67108864 {
+            return Error("oversized output")
+        }
+    }
+    let text = string.from_utf8(take buf) ?=> |_| "output is not UTF-8"
+    Ok(take text)
+}
+
+type Flying {
+    child: Proc,
+    out: ReadHalf,
+    err: ReadHalf,
+    until: Until,
+}
+
+fn start(h: Host, c: Command) -> Result[Flying, String] waits {
+    let mut args: List[Bytes] = []
+    for arg in c.args {
+        list.push(mut args, string.into_bytes(clone(arg)))
+    }
+    let spec = HostCommand(
+        args: take args,
+        inherit_env: true,
+        set: [("LC_ALL", b"C")],
+        remove: [],
+        cwd: clone(c.cwd),
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+    let until: Until = At(h.clock, host.mono_ns(h.clock) + 300000000000)
+    let Spawned(
+        take child,
+        _,
+        Some(take out),
+        Some(take err),
+    ) = exec.host_path(h.exec, c.program, spec) ?=> |_| "cannot spawn \(c.program)" else {
+        return Error("missing output pipe")
+    }
+    Ok(Flying(child: take child, out: take out, err: take err, until: until))
+}
+
+fn land(take f: Flying) -> Result[Ran, String] waits {
+    let Flying(child: take child, out: take out, err: take err, until: until) = take f
+    let mut child = take child
+    let mut out = take out
+    let mut err = take err
+    let text = drain(mut out, until)?
+    let errors = drain(mut err, until)?
+    let Exited(code) = exec.wait(mut child, until) ?=> |_| "wait failed or timed out" else {
+        return Error("killed by a signal")
+    }
+    Ok(Ran(code: code, out: take text, err: take errors))
+}
+
+/// Runs every command, at most `width` at a time, and gives the results in order.
+fn all(h: Host, commands: List[Command]) -> List[Result[Ran, String]] waits {
+    let mut flying: Deque[Result[Flying, String]] = deque.new()
+    let mut out: List[Result[Ran, String]] = []
+    let mut next = 0u64
+    while list.len(out) < list.len(commands) {
+        while next < list.len(commands) && deque.len(flying) < h.width {
+            deque.push_back(mut flying, start(h, commands[next]))
+            next += 1
+        }
+        let Some(take first) = deque.pop_front(mut flying) else {
+            break
+        }
+        list.push(
+            mut out,
+            match first {
+                Ok(take f) => land(take f),
+                Error(take why) => Error(take why),
+            },
+        )
+    }
+    out
+}
+
+fn save(h: Host, path: String, text: String) -> Result[(), String] waits {
+    std.file.write(h.root, path, string.as_bytes(text)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn folder(h: Host, path: String) -> Result[(), String] waits {
+    let _ = std.dir.create_dir_all(h.root, path) ?=> |_| "cannot create \(path)"
+    Ok(())
+}
+
+fn say(h: Host, text: String) -> Result[(), String] waits {
+    stdout.write(h.out, "\(text)\n") ?=> |_| "cannot write output"
+    Ok(())
+}
+
+// ---- engines ----
+
+fn label(a: Arm) -> String {
+    match a {
+        Dev => "dev",
+        Release => "release",
+        Sim => "sim",
+        Wasm32 => "wasm32",
+        Clang => "clang",
+        Gcc => "gcc",
+        Rustc => "rustc",
+    }
+}
+
+fn some_arms(text: String) -> Option[List[Arm]] {
+    let mut out: List[Arm] = []
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(text, at, ",") {
+        let mut found = false
+        for a in [Dev, Release, Sim, Wasm32, Clang, Gcc, Rustc] {
+            if label(a) == word {
+                list.push(mut out, a)
+                found = true
+            }
+        }
+        if !found {
+            return None
+        }
+        at = next
+    }
+    Some(out)
+}
+
+/// The runs an engine can say. A compute export ends at its first failure, and
+/// neither C nor Rust reports an exhausted stack.
+fn modules(cases: List[Case]) -> List[String] {
+    let mut out: List[String] = []
+    for c in cases {
+        list.push(mut out, clone(c.module))
+    }
+    out
+}
+
+fn rows(cases: List[Case], a: Arm) -> List[programs.print.Row] {
+    let mut out: List[programs.print.Row] = []
+    for i in 0u64 .. list.len(cases) {
+        let c = view cases[i]
+        let twin = a == Clang || a == Gcc || a == Rustc
+        if twin {
+            let Some(p) = c.program else {
+                continue
+            }
+            if !programs.twin.speaks(p) {
+                continue
+            }
+        }
+        for k in 0u64 .. list.len(c.wants) {
+            let want = view c.wants[k]
+            if twin && string.starts_with(want, "fails Stack") {
+                continue
+            }
+            list.push(mut out, programs.print.Row(module: i, run: k, want: clone(want)))
+        }
+    }
+    out
+}
+
+fn build(
+    h: Host,
+    at: String,
+    cases: List[Case],
+    rows: List[programs.print.Row],
+    a: Arm,
+) -> Result[Command, String] waits {
+    folder(h, at)?
+    if a == Clang || a == Gcc || a == Rustc {
+        let mut ps: List[programs.tree.Program] = []
+        for c in cases {
+            if let Some(p) = c.program {
+                list.push(mut ps, clone(p))
+            }
+        }
+        if a == Rustc {
+            save(h, "\(at)/twin.rs", programs.twin.batch(programs.twin.Rust, ps, rows))?
+            let args: List[
+                String,
+            ] = ["rustc", "--edition=2021", "-Copt-level=2", "twin.rs", "-o", "image"]
+            return Ok(Command(cwd: clone(at), program: "/usr/bin/env", args: take args))
+        }
+        save(h, "\(at)/twin.c", programs.twin.batch(programs.twin.C, ps, rows))?
+        let args: List[
+            String,
+        ] = ["-std=gnu11", "-w", "-O2", "-ffp-contract=off", "twin.c", "-o", "image", "-lm"]
+        return Ok(Command(cwd: clone(at), program: "/usr/bin/\(label(a))", args: take args))
+    }
+    let product = match a {
+        Wasm32 => programs.print.Wasm,
+        Sim => programs.print.Scheduled,
+        Dev | Release | Clang | Gcc | Rustc => programs.print.Native,
+    }
+    for f in programs.print.package(modules(cases), rows, product) {
+        save(h, "\(at)/\(f.path)", f.text)?
+    }
+    let args: List[String] = match a {
+        Release => ["build", ".", "--release", "-o", "image"],
+        Wasm32 => [
+            "build",
+            ".",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--product",
+            "compute",
+            "--emit",
+            "wasm",
+            "-o",
+            "image",
+        ],
+        Sim => [
+            "test",
+            ".",
+            "--all",
+            "--grant",
+            "Tasks",
+            "--sim",
+            "--seeds",
+            "4",
+            "--test-timeout",
+            "120",
+            "-j",
+            "1",
+        ],
+        Dev | Clang | Gcc | Rustc => ["build", ".", "-o", "image"],
+    }
+    Ok(Command(cwd: clone(at), program: clone(h.compiler), args: take args))
+}
+
+/// What a failed command said first.
+fn why(r: Ran) -> String {
+    let mut at = 0u64
+    let text = "\(r.err)\n\(r.out)"
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if !string.is_empty(line)
+            && !string.contains(line, "hirsel.lock")
+            && !string.contains(line, "policy local") {
+            return clone(line)
+        }
+    }
+    "exit \(r.code) and no message"
+}
+
+/// A message without the names and numbers that differ from one program to the next.
+fn gist(line: String) -> String {
+    let mut said = string.new()
+    for i in 0u64 .. string.byte_len(line) {
+        let c = string.slice(line, i, i + 1)
+        if c < "0" || c > "9" {
+            string.push(mut said, c)
+        }
+    }
+    said
+}
+
+fn told(want: programs.print.Row, got: String) -> String {
+    "run \(want.run)\n    want \(want.want)\n    got  \(got)"
+}
+
+/// Every row against the line that answers it, which holds no trace when `silent`.
+fn compared(rows: List[programs.print.Row], text: String, silent: bool) -> Verdict {
+    let mut at = 0u64
+    for r in rows {
+        let Some((line, next)) = string.next_line(text, at) else {
+            return Wrong(told(r, "nothing"))
+        }
+        at = next
+        let want = "\(r.module) \(r.run) \(r.want)"
+        if line != want && !(silent && string.starts_with(want, "\(line) ")) {
+            return Wrong(told(r, line))
+        }
+    }
+    if at < string.byte_len(text) {
+        return Wrong("more output than runs")
+    }
+    Agrees(list.len(rows))
+}
+
+/// Builds and runs every batch on every engine.
+fn measure(
+    h: Host,
+    batches: List[List[Case]],
+    arms: List[Arm],
+) -> Result[List[Judged], String] waits {
+    let mut out: List[Judged] = []
+    let mut all_rows: List[List[programs.print.Row]] = []
+    let mut builds: List[Command] = []
+    let mut slots: List[u64] = []
+    for b in 0u64 .. list.len(batches) {
+        for a in arms {
+            let mine = rows(batches[b], a)
+            let mut j = Judged(batch: b, arm: a, verdict: Skipped)
+            if !list.is_empty(mine) {
+                list.push(mut slots, list.len(out))
+                let at = "\(h.work)/\(b)-\(label(a))"
+                list.push(mut builds, build(h, at, batches[b], mine, a)?)
+            }
+            list.push(mut out, take j)
+            list.push(mut all_rows, take mine)
+        }
+    }
+    let built = all(h, builds)
+    let mut runs: List[Command] = []
+    let mut ready: List[u64] = []
+    for i in 0u64 .. list.len(slots) {
+        let slot = slots[i]
+        match built[i] {
+            Error(e) => {
+                out[slot].verdict = Refused(clone(e))
+            },
+            Ok(r) => {
+                if out[slot].arm == Sim {
+                    out[slot].verdict = if r.code == 0 {
+                        Agrees(list.len(all_rows[slot]))
+                    } else if string.contains(r.out, "Fail: ") || string.contains(r.err, "Fail: ") {
+                        Wrong("under a schedule\n\(r.out)\(r.err)")
+                    } else {
+                        Refused(why(r))
+                    }
+                } else if r.code != 0 {
+                    out[slot].verdict = Refused(why(r))
+                } else {
+                    list.push(mut ready, slot)
+                    let at = clone(builds[i].cwd)
+                    if out[slot].arm == Wasm32 {
+                        save(h, "\(at)/run.mjs", NODE)?
+                        let args: List[String] = ["node", "run.mjs", "image"]
+                        list.push(
+                            mut runs,
+                            Command(cwd: take at, program: "/usr/bin/env", args: take args),
+                        )
+                    } else {
+                        list.push(mut runs, Command(cwd: take at, program: "./image", args: []))
+                    }
+                }
+            },
+        }
+    }
+    let ran = all(h, runs)
+    for i in 0u64 .. list.len(ready) {
+        let slot = ready[i]
+        out[slot].verdict = match ran[i] {
+            Error(e) => Refused(clone(e)),
+            Ok(r) => if r.code == 0 {
+                let silent = out[slot].arm == Wasm32
+                    && programs.print.cleans(modules(batches[out[slot].batch]), all_rows[slot])
+                compared(all_rows[slot], r.out, silent)
+            } else {
+                Refused(why(r))
+            },
+        }
+    }
+    Ok(take out)
+}
+
+// ---- cases ----
+
+fn case(p: programs.tree.Program) -> Case {
+    let mut wants: List[String] = []
+    for r in p.runs {
+        list.push(mut wants, programs.print.answer(p, programs.meaning.run(p, r, false)))
+    }
+    Case(
+        name: "seed-\(p.seed)",
+        module: programs.print.module(p),
+        wants: take wants,
+        program: Some(clone(p)),
+    )
+}
+
+fn copied(c: Case) -> Case {
+    Case(
+        name: clone(c.name),
+        module: clone(c.module),
+        wants: clone(c.wants),
+        program: clone(c.program),
+    )
+}
+
+const WANT: String = "// want "
+
+/// A saved program is its module after a comment for each run's line.
+fn saved(c: Case) -> String {
+    let mut out = string.new()
+    for w in c.wants {
+        string.push(mut out, "\(WANT)\(w)\n")
+    }
+    "\(out)\n\(c.module)"
+}
+
+fn loaded(name: String, text: String) -> Case {
+    let mut wants: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if let Some(w) = string.strip_prefix(line, WANT) {
+            list.push(mut wants, clone(w))
+        }
+    }
+    Case(name: clone(name), module: clone(text), wants: take wants, program: None)
+}
+
+// ---- findings ----
+
+fn count(mut tallies: List[Tally], a: Arm, cases: List[Case], good: bool) {
+    let mut programs = 0u64
+    let mine = rows(cases, a)
+    let mut last: Option[u64] = None
+    for r in mine {
+        if last != Some(r.module) {
+            programs += 1
+            last = Some(r.module)
+        }
+    }
+    for i in 0u64 .. list.len(tallies) {
+        if tallies[i].arm == a {
+            tallies[i].given += programs
+            if good {
+                tallies[i].programs += programs
+                tallies[i].runs += list.len(mine)
+            }
+        }
+    }
+}
+
+/// Compares the batches, and any batch that fails one program at a time.
+fn sweep(
+    h: Host,
+    batches: List[List[Case]],
+    arms: List[Arm],
+    mut tallies: List[Tally],
+    mut findings: List[Finding],
+) -> Result[(), String] waits {
+    for j in measure(h, batches, arms)? {
+        let cases = view batches[j.batch]
+        if let Agrees(_) = j.verdict {
+            count(mut tallies, j.arm, cases, true)
+            continue
+        }
+        if j.verdict == Skipped {
+            continue
+        }
+        let mut alone: List[List[Case]] = []
+        for c in cases {
+            list.push(mut alone, [copied(c)])
+        }
+        let mut blamed = false
+        for k in measure(h, alone, [j.arm])? {
+            let good = if let Agrees(_) = k.verdict {
+                true
+            } else {
+                false
+            }
+            count(mut tallies, k.arm, alone[k.batch], good)
+            if good || k.verdict == Skipped {
+                continue
+            }
+            blamed = true
+            found(mut findings, alone[k.batch][0], k.arm, k.verdict)
+        }
+        if !blamed {
+            // Only these programs together fail.
+            let mut whole = copied(cases[0])
+            for c in list.slice(cases, 1, list.len(cases)) {
+                whole.name = "\(whole.name)-with-\(c.name)"
+            }
+            whole.program = None
+            found(mut findings, whole, j.arm, j.verdict)
+        }
+    }
+    Ok(())
+}
+
+fn found(mut findings: List[Finding], c: Case, a: Arm, v: Verdict) {
+    for i in 0u64 .. list.len(findings) {
+        if findings[i].case.name == c.name {
+            list.push(mut findings[i].arms, a)
+            return
+        }
+    }
+    list.push(mut findings, Finding(case: copied(c), arms: [a], verdict: clone(v)))
+}
+
+fn alike(a: Verdict, b: Verdict) -> bool {
+    match (a, b) {
+        (Refused(x), Refused(y)) => gist(x) == gist(y),
+        (Wrong(_), Wrong(_)) => true,
+        (Refused(_), Wrong(_) | Agrees(_) | Skipped)
+            | (Wrong(_), Refused(_) | Agrees(_) | Skipped)
+            | (Agrees(_) | Skipped, _) => false,
+    }
+}
+
+/// Shrinks each different finding, saves it and says what it is.
+fn report(h: Host, findings: List[Finding], budget: u64) -> Result[(), String] waits {
+    let mut seen: List[Verdict] = []
+    folder(h, "\(h.work)/found")?
+    for f in findings {
+        let mut arms = string.new()
+        for a in f.arms {
+            string.push(mut arms, " \(label(a))")
+        }
+        let mut known = false
+        for v in seen {
+            if let Refused(_) = v {
+                known = known || alike(v, f.verdict)
+            }
+        }
+        list.push(mut seen, clone(f.verdict))
+        let mut least = copied(f.case)
+        let mut verdict = clone(f.verdict)
+        let mut note = "not shrunk"
+        if !known && list.len(seen) <= 6 {
+            if let Some(p) = f.case.program {
+                let arm = f.arms[0]
+                let keep = scoped fn(
+                    qs: List[programs.tree.Program],
+                ) -> Result[Option[u64], String] waits {
+                    let mut batches: List[List[Case]] = []
+                    for q in qs {
+                        list.push(mut batches, [case(q)])
+                    }
+                    let got = measure(h, batches, [arm])?
+                    for i in 0u64 .. list.len(got) {
+                        if alike(f.verdict, got[i].verdict) {
+                            return Ok(Some(i))
+                        }
+                    }
+                    Ok(None)
+                }
+                let done = programs.shrink.shrink(
+                    p,
+                    budget,
+                    h.width,
+                    fn(_: programs.tree.Program) -> bool {
+                        true
+                    },
+                    keep,
+                )?
+                note = "\(programs.tree.weigh(done.program)) of \(programs.tree.weigh(p)) nodes after \(done.probes) probes"
+                least = case(done.program)
+                verdict = clone(measure(h, [[copied(least)]], [arm])?[0].verdict)
+            }
+        }
+        let path = "\(h.work)/found/\(f.case.name).hirsel"
+        save(h, path, saved(least))?
+        let what = match verdict {
+            Refused(e) => "refused: \(e)",
+            Wrong(e) => "wrong: \(e)",
+            Agrees(_) | Skipped => "did not repeat",
+        }
+        say(h, "\(f.case.name) on\(arms): \(what)\n    \(note), \(path)")?
+    }
+    Ok(())
+}
+
+fn close(
+    h: Host,
+    tallies: List[Tally],
+    findings: List[Finding],
+    drawn: u64,
+    least: u64,
+    began: u64,
+) -> Result[(), String] waits {
+    report(h, findings, 400)?
+    let mut missed = 0u64
+    let seconds = (host.mono_ns(h.clock) - began) / 1000000000
+    say(h, "\(drawn) programs in \(seconds) s")?
+    for t in tallies {
+        say(h, "  \(label(t.arm)): compared \(t.programs) of \(t.given) programs, \(t.runs) runs")?
+        missed += t.given - t.programs
+        if t.given == 0 {
+            return Error("\(label(t.arm)) compared nothing")
+        }
+    }
+    if missed > 0 || !list.is_empty(findings) {
+        return Error("\(list.len(findings)) programs disagree, \(missed) comparisons missing")
+    }
+    if drawn < least {
+        return Error("compared \(drawn) programs, needed \(least)")
+    }
+    Ok(())
+}
+
+fn tallied(arms: List[Arm]) -> List[Tally] {
+    let mut out: List[Tally] = []
+    for a in arms {
+        list.push(mut out, Tally(arm: a, given: 0, programs: 0, runs: 0))
+    }
+    out
+}
+
+/// Fresh programs until `count` are drawn or the minutes are over.
+fn fresh(
+    h: Host,
+    arms: List[Arm],
+    from: u64,
+    count: u64,
+    minutes: Option[u64],
+    least: u64,
+) -> Result[(), String] waits {
+    let began = host.mono_ns(h.clock)
+    let mut tallies = tallied(arms)
+    let mut findings: List[Finding] = []
+    let mut drawn = 0u64
+    while drawn < count {
+        if let Some(m) = minutes {
+            if host.mono_ns(h.clock) - began > m * 60000000000 {
+                break
+            }
+        }
+        let mut round: List[programs.tree.Program] = []
+        while list.len(round) < BATCH * h.width && drawn < count {
+            list.push(mut round, programs.draw.program(from + drawn))
+            drawn += 1
+        }
+        // A cleanup anywhere changes how a whole program is compiled, so
+        // programs without one share a batch.
+        let mut batches: List[List[Case]] = []
+        for cleaned in [false, true] {
+            let mut cases: List[Case] = []
+            for p in round {
+                if list.is_empty(p.owns) == cleaned {
+                    continue
+                }
+                list.push(mut cases, case(p))
+                if list.len(cases) == BATCH {
+                    list.push(mut batches, replace(mut cases, []))
+                }
+            }
+            if !list.is_empty(cases) {
+                list.push(mut batches, take cases)
+            }
+        }
+        sweep(h, batches, arms, mut tallies, mut findings)?
+    }
+    close(h, tallies, findings, drawn, least, began)
+}
+
+fn replay(h: Host, arms: List[Arm], from: String) -> Result[(), String] waits {
+    let began = host.mono_ns(h.clock)
+    let d = std.dir.narrow(h.root, from) ?=> |_| "no directory \(from)"
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot list \(from)"
+    let mut batches: List[List[Case]] = []
+    for e in entries {
+        let Some(name) = string.strip_suffix(e.name, ".hirsel") else {
+            continue
+        }
+        let mut raw = string.new()
+        std.file.read_string_bounded(d, mut raw, e.name, 1048576) ?=> |_| "cannot read \(name)"
+        list.push(mut batches, [loaded(name, raw)])
+    }
+    let mut tallies = tallied(arms)
+    let mut findings: List[Finding] = []
+    sweep(h, batches, arms, mut tallies, mut findings)?
+    close(h, tallies, findings, list.len(batches), 1, began)
+}
+
+const USAGE: String =
+    #|usage: programs COMPILER WORK ENGINES COMMAND, in the directory that holds WORK
+    #|  draw FROM COUNT [MINUTES LEAST]   compare COUNT programs, or as many as MINUTES allow
+    #|  replay DIR                        compare the saved programs in DIR
+    #|  show SEED                         print one program and its runs
+    #|COMPILER is an absolute path. ENGINES are some of dev,release,sim,wasm32,clang,gcc,rustc
+
+pub fn main(argv: Args, c: Clock, root: Dir, x: HostExec, out: Stdout) -> Result[(), String] waits {
+    let mut words: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut words, string.from(option.unwrap(args.get(argv, i))))
+    }
+    if list.len(words) < 5 {
+        return Error(USAGE)
+    }
+    let h = Host(
+        root: root,
+        clock: c,
+        exec: x,
+        out: out,
+        compiler: clone(words[0]),
+        work: clone(words[1]),
+        width: 4,
+    )
+    let arms = some_arms(words[2]) ?=> |_| USAGE
+    folder(h, h.work)?
+    if words[3] == "replay" {
+        return replay(h, arms, words[4])
+    }
+    let from: u64 = int.parse(words[4]) ?=> |_| USAGE
+    if words[3] == "show" {
+        return say(h, saved(case(programs.draw.program(from))))
+    }
+    if words[3] != "draw" || list.len(words) != 6 && list.len(words) != 8 {
+        return Error(USAGE)
+    }
+    let count: u64 = int.parse(words[5]) ?=> |_| USAGE
+    if list.len(words) == 6 {
+        return fresh(h, arms, from, count, None, count)
+    }
+    let minutes: u64 = int.parse(words[6]) ?=> |_| USAGE
+    let least: u64 = int.parse(words[7]) ?=> |_| USAGE
+    fresh(h, arms, from, count, Some(minutes), least)
+}

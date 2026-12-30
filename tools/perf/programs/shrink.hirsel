@@ -1,0 +1,674 @@
+// Cuts a program while something about it stays true. Every edit is made on the
+// tree, and only programs `scope` accepts are ever tried.
+
+pub type Shrunk {
+    program: tree.Program,
+    probes: u64,
+}
+
+/// Where a node sits: a function's body, or past those a finalizer's.
+type Site: plain {
+    body: u64,
+    id: u64,
+}
+
+pub fn at(n: tree.Node, id: u64) -> tree.Node {
+    if id == 0 {
+        return clone(n)
+    }
+    let mut left = id - 1
+    for k in n.kids {
+        let size = tree.size(k)
+        if left < size {
+            return at(k, left)
+        }
+        left -= size
+    }
+    fail("node outside the program")
+}
+
+pub fn with(n: tree.Node, id: u64, new: tree.Node) -> tree.Node {
+    if id == 0 {
+        if n.op == tree.Block && new.op != tree.Block {
+            return tree.node(tree.Block, clone(new.ty), [clone(new)])
+        }
+        return clone(new)
+    }
+    let mut left = id - 1
+    let mut found = false
+    let mut kids: List[tree.Node] = []
+    for k in n.kids {
+        let size = tree.size(k)
+        if !found && left < size {
+            list.push(mut kids, with(k, left, new))
+            found = true
+        } else {
+            list.push(mut kids, clone(k))
+            if !found {
+                left -= size
+            }
+        }
+    }
+    tree.Node(op: clone(n.op), ty: clone(n.ty), guard: n.guard, kids: take kids)
+}
+
+fn body(p: tree.Program, i: u64) -> tree.Node {
+    let funs = list.len(p.funs)
+    if i < funs {
+        clone(p.funs[i].body)
+    } else {
+        clone(p.owns[i - funs].body)
+    }
+}
+
+fn edited(p: tree.Program, s: Site, new: tree.Node) -> tree.Program {
+    let mut q = clone(p)
+    let funs = list.len(p.funs)
+    if s.body < funs {
+        q.funs[s.body].body = with(p.funs[s.body].body, s.id, new)
+    } else {
+        q.owns[s.body - funs].body = with(p.owns[s.body - funs].body, s.id, new)
+    }
+    q
+}
+
+/// Nodes first, then a weight that puts a literal below any variable.
+fn weight(n: tree.Node) -> u64 {
+    let own: u64 = match n.op {
+        tree.Word(x) => int.widen(int.count_ones(x) + 64 - int.leading_zeros(x)),
+        tree.Chars(s) => 1 + string.byte_len(s),
+        tree.Local(_) | tree.Take(_) => 200,
+        tree.While(Some(k)) => 1 + std.order.min(k, 1000),
+        tree.Bound(k) => std.order.min(k, 1000),
+        tree.Nothing
+            | tree.Field(_)
+            | tree.At
+            | tree.Window(..)
+            | tree.Clone
+            | tree.Calc(_)
+            | tree.Wrap(_)
+            | tree.Maybe(_)
+            | tree.Bit(_)
+            | tree.ShiftLeft
+            | tree.ShiftRight
+            | tree.Least
+            | tree.Negate
+            | tree.Flip
+            | tree.Order(_)
+            | tree.Both
+            | tree.Either
+            | tree.Convert(_)
+            | tree.TryNarrow
+            | tree.Root
+            | tree.Fused
+            | tree.FromBits
+            | tree.ToBits
+            | tree.Whole
+            | tree.Make
+            | tree.Variant(_)
+            | tree.Items
+            | tree.Open(_)
+            | tree.Block
+            | tree.Let(..)
+            | tree.Split(_)
+            | tree.Set
+            | tree.Swap
+            | tree.If
+            | tree.Match(..)
+            | tree.For(_)
+            | tree.Each(..)
+            | tree.While(None)
+            | tree.Loop
+            | tree.Break
+            | tree.Continue
+            | tree.Return
+            | tree.Fail(_)
+            | tree.Assert
+            | tree.Mark
+            | tree.Call(_)
+            | tree.Unwrap
+            | tree.Try
+            | tree.Len
+            | tree.Push
+            | tree.Pop
+            | tree.Append
+            | tree.Show
+            | tree.Isolate(tree.Here) => 0,
+        tree.Isolate(tree.Named | tree.Passed) => 1,
+    }
+    let mut total = own + 1000000
+    for k in n.kids {
+        total += weight(k)
+    }
+    total
+}
+
+fn heavy(p: tree.Program) -> u64 {
+    let mut total = 0u64
+    for f in p.funs {
+        total += 1000000 * (1 + list.len(f.params)) + weight(f.body)
+    }
+    for o in p.owns {
+        total += 1000000 * (1 + list.len(o.fields)) + weight(o.body)
+    }
+    total + 1000000 * (list.len(p.runs) + list.len(p.records) + list.len(p.sums))
+}
+
+fn cut[T](take xs: List[T], from: u64, to: u64) -> List[T] {
+    let mut out: List[T] = []
+    let mut i = 0u64
+    for take x in xs {
+        if i < from || i >= to {
+            list.push(mut out, take x)
+        }
+        i += 1
+    }
+    out
+}
+
+/// The plainest value of `t`.
+fn least(p: tree.Program, t: tree.Ty) -> tree.Node {
+    let op = match t.head {
+        tree.Int(_) | tree.Real(_) | tree.Bool => tree.Word(0),
+        tree.Text => tree.Chars(""),
+        tree.Unit => tree.Nothing,
+        tree.Seq => tree.Items,
+        tree.Opt | tree.Res | tree.Sum(_) => tree.Variant(0),
+        tree.Tup | tree.Rec(_) => tree.Make,
+        tree.Own(_) => tree.Open(99),
+    }
+    let mut kids: List[tree.Node] = []
+    if t.head != tree.Seq {
+        for q in tree.parts(p, t, 0) {
+            list.push(mut kids, least(p, q))
+        }
+    }
+    tree.node(take op, clone(t), take kids)
+}
+
+/// The largest nodes inside `n` that have its type.
+fn hoisted(n: tree.Node, t: tree.Ty, mut out: List[tree.Node]) {
+    for k in n.kids {
+        if k.ty == t && !(k.op == tree.Block && list.is_empty(k.kids)) {
+            list.push(mut out, clone(k))
+        } else {
+            hoisted(k, t, mut out)
+        }
+    }
+}
+
+/// Smaller replacements for one node, largest cut first.
+fn smaller(p: tree.Program, n: tree.Node) -> List[tree.Node] {
+    let mut out: List[tree.Node] = []
+    if n.op != tree.Block || n.ty.head != tree.Unit {
+        list.push(mut out, least(p, n.ty))
+    }
+    if n.op == tree.Block {
+        let end = list.len(n.kids)
+        let last = if n.ty.head == tree.Unit {
+            end
+        } else {
+            int.saturating_sub(end, 1)
+        }
+        let mut chunk = last
+        while chunk > 0 {
+            let mut from = 0u64
+            while from < last {
+                let mut m = clone(n)
+                m.kids = cut(clone(n.kids), from, std.order.min(from + chunk, last))
+                list.push(mut out, take m)
+                from += chunk
+            }
+            chunk /= 2
+        }
+        for i in 0u64 .. end {
+            if n.kids[i].op == tree.Block {
+                let mut m = clone(n)
+                m.kids = []
+                for j in 0u64 .. end {
+                    if i != j {
+                        list.push(mut m.kids, clone(n.kids[j]))
+                        continue
+                    }
+                    for k in n.kids[i].kids {
+                        list.push(mut m.kids, clone(k))
+                    }
+                }
+                list.push(mut out, take m)
+            }
+        }
+    }
+    hoisted(n, n.ty, mut out)
+    if let tree.For(id) = n.op {
+        let first = tree.node(tree.Let(id, false), tree.ty(tree.Unit), [clone(n.kids[0])])
+        let mut m = clone(n.kids[2])
+        list.insert(mut m.kids, 0, take first)
+        list.push(mut out, take m)
+    }
+    if n.op == tree.Items {
+        for i in 0u64 .. list.len(n.kids) {
+            let mut m = clone(n)
+            m.kids = cut(clone(n.kids), i, i + 1)
+            list.push(mut out, take m)
+        }
+    }
+    if let tree.Isolate(hold) = n.op && hold != tree.Here {
+        let mut m = clone(n)
+        m.op = tree.Isolate(tree.Here)
+        list.push(mut out, take m)
+    }
+    if n.op == tree.If && n.ty.head == tree.Unit && !list.is_empty(n.kids[2].kids) {
+        let mut m = clone(n)
+        m.kids[2].kids = []
+        list.push(mut out, take m)
+    }
+    if let tree.Word(x) = n.op {
+        let mut tried: List[u64] = [1, 2, 1000]
+        if n.ty.head == tree.Real(true) {
+            tried = [0x3ff0000000000000, 0x7ff8000000000000, 0x7ff0000000000000]
+        } else if n.ty.head == tree.Real(false) {
+            tried = [0x3f800000, 0x7fc00000, 0x7f800000]
+        }
+        for y in tried {
+            literal(mut out, n, x, y)
+        }
+        for bit in 0u64 .. 64 {
+            if x >> bit == 0 {
+                break
+            }
+            literal(mut out, n, x, x >> bit >> 1)
+            literal(mut out, n, x, x & ~(1u64 << bit))
+        }
+    }
+    if let tree.While(Some(k)) = n.op {
+        for j in [0u64, 1u64, k / 2, int.saturating_sub(k, 1)] {
+            let mut m = clone(n)
+            m.op = tree.While(Some(j))
+            list.push(mut out, take m)
+        }
+    }
+    if let tree.Bound(k) = n.op {
+        for j in [0u64, 1u64, k / 2, int.saturating_sub(k, 1)] {
+            let mut m = clone(n)
+            m.op = tree.Bound(j)
+            list.push(mut out, take m)
+        }
+    }
+    out
+}
+
+fn literal(mut out: List[tree.Node], n: tree.Node, x: u64, y: u64) {
+    if y < x || scope.is_real(n.ty) && y != x {
+        list.push(mut out, tree.node(tree.Word(y), clone(n.ty), []))
+    }
+}
+
+fn rewritten(n: tree.Node, change: scoped fn(tree.Node) -> tree.Node) -> tree.Node {
+    let mut m = change(n)
+    for i in 0u64 .. list.len(m.kids) {
+        m.kids[i] = rewritten(m.kids[i], change)
+    }
+    m
+}
+
+fn everywhere(p: tree.Program, change: scoped fn(tree.Node) -> tree.Node) -> tree.Program {
+    let mut q = clone(p)
+    for i in 0u64 .. list.len(q.funs) {
+        q.funs[i].body = rewritten(p.funs[i].body, change)
+    }
+    for i in 0u64 .. list.len(q.owns) {
+        q.owns[i].body = rewritten(p.owns[i].body, change)
+    }
+    q
+}
+
+fn calls(p: tree.Program, i: u64) -> bool {
+    tree.anywhere(
+        p,
+        fn(op: tree.Op) -> bool {
+            op == tree.Call(i)
+        },
+    )
+}
+
+/// Edits of the declarations: fewer runs, functions, parameters and types.
+fn outlines(p: tree.Program) -> List[tree.Program] {
+    let mut out: List[tree.Program] = []
+    if p.mechanism != None {
+        return out
+    }
+    if list.len(p.runs) > 1 {
+        for k in 0u64 .. list.len(p.runs) {
+            let mut q = clone(p)
+            q.runs = [clone(p.runs[k])]
+            list.push(mut out, take q)
+        }
+    }
+    let mut i = list.len(p.funs)
+    while i > 1 {
+        i -= 1
+        if !calls(p, i) {
+            let mut q = clone(p)
+            q.funs = cut(clone(p.funs), i, i + 1)
+            list.push(
+                mut out,
+                everywhere(
+                    q,
+                    fn(n: tree.Node) -> tree.Node {
+                        let mut m = clone(n)
+                        if let tree.Call(j) = n.op && j > i {
+                            m.op = tree.Call(j - 1)
+                        }
+                        m
+                    },
+                ),
+            )
+        }
+    }
+    for f in 0u64 .. list.len(p.funs) {
+        for k in 0u64 .. list.len(p.funs[f].params) {
+            let mut q = everywhere(
+                p,
+                fn(n: tree.Node) -> tree.Node {
+                    let mut m = clone(n)
+                    if n.op == tree.Call(f) {
+                        m.kids = cut(clone(n.kids), k, k + 1)
+                    }
+                    m
+                },
+            )
+            q.funs[f].params = cut(clone(p.funs[f].params), k, k + 1)
+            if f == 0 {
+                for r in 0u64 .. list.len(q.runs) {
+                    q.runs[r] = cut(clone(p.runs[r]), k, k + 1)
+                }
+            }
+            list.push(mut out, take q)
+        }
+    }
+    for f in 0u64 .. list.len(p.funs) {
+        if p.funs[f].generic {
+            let mut q = clone(p)
+            q.funs[f].generic = false
+            list.push(mut out, take q)
+        }
+    }
+    for kind in 0u64 .. 3 {
+        let mut i = declared(p, kind)
+        while i > 0 {
+            i -= 1
+            if let Some(take q) = undeclared(p, kind, i) {
+                list.push(mut out, take q)
+            }
+        }
+    }
+    for r in 0u64 .. list.len(p.runs) {
+        for k in 0u64 .. list.len(p.runs[r]) {
+            let x = p.runs[r][k]
+            for y in [0u64, 1u64, x / 2, int.saturating_sub(x, 1)] {
+                if y < x {
+                    let mut q = clone(p)
+                    q.runs[r][k] = y
+                    list.push(mut out, take q)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn declared(p: tree.Program, kind: u64) -> u64 {
+    match kind {
+        0 => list.len(p.records),
+        1 => list.len(p.sums),
+        _ => list.len(p.owns),
+    }
+}
+
+/// The program without the record, choice or resource type `i`, unless it is used.
+fn undeclared(p: tree.Program, kind: u64, i: u64) -> Option[tree.Program] {
+    let mut q = clone(p)
+    match kind {
+        0 => {
+            q.records = cut(clone(p.records), i, i + 1)
+        },
+        1 => {
+            q.sums = cut(clone(p.sums), i, i + 1)
+        },
+        _ => {
+            q.owns = cut(clone(p.owns), i, i + 1)
+        },
+    }
+    let mut free = true
+    for f in 0u64 .. list.len(q.funs) {
+        free = renamed(mut q.funs[f].result, kind, i) && moved(mut q.funs[f].body, kind, i) && free
+        for k in 0u64 .. list.len(q.funs[f].params) {
+            free = renamed(mut q.funs[f].params[k].ty, kind, i) && free
+        }
+    }
+    for o in 0u64 .. list.len(q.owns) {
+        free = moved(mut q.owns[o].body, kind, i) && free
+        for k in 0u64 .. list.len(q.owns[o].fields) {
+            free = renamed(mut q.owns[o].fields[k], kind, i) && free
+        }
+    }
+    for r in 0u64 .. list.len(q.records) {
+        for k in 0u64 .. list.len(q.records[r]) {
+            free = renamed(mut q.records[r][k], kind, i) && free
+        }
+    }
+    for s in 0u64 .. list.len(q.sums) {
+        for v in 0u64 .. list.len(q.sums[s]) {
+            for k in 0u64 .. list.len(q.sums[s][v]) {
+                free = renamed(mut q.sums[s][v][k], kind, i) && free
+            }
+        }
+    }
+    if free {
+        Some(take q)
+    } else {
+        None
+    }
+}
+
+/// Closes the gap that type `i` leaves. False if `t` names it.
+fn renamed(mut t: tree.Ty, kind: u64, i: u64) -> bool {
+    let mut free = true
+    if let tree.Rec(j) = t.head && kind == 0 {
+        free = j != i
+        if j > i {
+            t.head = tree.Rec(j - 1)
+        }
+    } else if let tree.Sum(j) = t.head && kind == 1 {
+        free = j != i
+        if j > i {
+            t.head = tree.Sum(j - 1)
+        }
+    } else if let tree.Own(j) = t.head && kind == 2 {
+        free = j != i
+        if j > i {
+            t.head = tree.Own(j - 1)
+        }
+    }
+    for k in 0u64 .. list.len(t.of) {
+        free = renamed(mut t.of[k], kind, i) && free
+    }
+    free
+}
+
+fn moved(mut n: tree.Node, kind: u64, i: u64) -> bool {
+    let mut free = renamed(mut n.ty, kind, i)
+    for k in 0u64 .. list.len(n.kids) {
+        free = moved(mut n.kids[k], kind, i) && free
+    }
+    free
+}
+
+fn total(p: tree.Program) -> u64 {
+    let mut out = 0u64
+    for r in p.runs {
+        for x in r {
+            out += int.widen(64 - int.leading_zeros(x))
+        }
+    }
+    out
+}
+
+fn closed(p: tree.Program) -> bool {
+    for r in p.runs {
+        if meaning.run(p, r, false).open != None {
+            return false
+        }
+    }
+    true
+}
+
+const SEEN: u64 = 0xd6e8feb86659fd93
+
+/// What a word came to when it was last evaluated. A guarded one gets operands
+/// that come to the same.
+fn known(p: tree.Program, s: Site, n: tree.Node) -> List[tree.Node] {
+    let plain = scope.is_int(n.ty) || scope.is_real(n.ty) || n.ty.head == tree.Bool
+    if !plain || n.guard && scope.is_real(n.ty) || list.is_empty(p.runs) {
+        return []
+    }
+    if let tree.Word(_) = n.op {
+        return []
+    }
+    if !scope.program(edited(p, s, tree.node(tree.Word(0), clone(n.ty), []))) {
+        return []
+    }
+    let id = tree.OMITTED - 1
+    let unit = tree.ty(tree.Unit)
+    let watched = tree.node(
+        tree.Block,
+        clone(n.ty),
+        [
+            tree.node(tree.Let(id, false), clone(unit), [clone(n)]),
+            tree.node(tree.Mark, clone(unit), [tree.word(SEEN)]),
+            tree.node(tree.Mark, clone(unit), [tree.local(id, n.ty)]),
+            tree.local(id, n.ty),
+        ],
+    )
+    let trace = meaning.run(edited(p, s, watched), p.runs[0], false).trace
+    let mut i = list.len(trace)
+    while i > 1 && trace[i - 2] != SEEN {
+        i -= 1
+    }
+    if i < 2 {
+        return []
+    }
+    let v = tree.node(tree.Word(trace[i - 1]), clone(n.ty), [])
+    if !n.guard {
+        return [take v]
+    }
+    let tree.Calc(c) = n.op else {
+        return [take v]
+    }
+    let (
+        zero,
+        one,
+    ) = (tree.node(tree.Word(0), clone(n.ty), []), tree.node(tree.Word(1), clone(n.ty), []))
+    let mut m = clone(n)
+    m.kids = match c {
+        tree.Add => [take zero, take v],
+        tree.Sub => [take v, take zero],
+        tree.Mul => [take one, take v],
+        tree.Div => [take v, take one],
+        tree.Rem => return [],
+    }
+    [take m]
+}
+
+/// Tries smaller programs for as long as one is kept. `fits` is asked first and
+/// costs nothing. `keep` gets up to `together` programs at once, says which is the
+/// first to keep, and sees at most `budget` in all.
+pub fn shrink(
+    p: tree.Program,
+    budget: u64,
+    together: u64,
+    fits: scoped fn(tree.Program) -> bool,
+    keep: scoped fn(List[tree.Program]) -> Result[Option[u64], String] waits,
+) -> Result[Shrunk, String] waits {
+    let mut best = clone(p)
+    let mut probes = 0u64
+    loop {
+        let before = (heavy(best), total(best))
+        let mut moved = true
+        while moved {
+            moved = false
+            let mut tries: List[tree.Program] = []
+            for q in outlines(best) {
+                let lighter = heavy(q) < heavy(best)
+                    || heavy(q) == heavy(best) && total(q) < total(best)
+                if lighter && scope.program(q) && closed(q) && fits(q) {
+                    list.push(mut tries, clone(q))
+                }
+            }
+            while !moved && !list.is_empty(tries) {
+                let mut some: List[tree.Program] = []
+                let mut rest: List[tree.Program] = []
+                for take q in tries {
+                    if list.len(some) < together {
+                        list.push(mut some, take q)
+                    } else {
+                        list.push(mut rest, take q)
+                    }
+                }
+                tries = take rest
+                if probes + list.len(some) > budget {
+                    return Ok(Shrunk(program: take best, probes: probes))
+                }
+                probes += list.len(some)
+                if let Some(i) = keep(some)? {
+                    best = clone(some[i])
+                    moved = true
+                }
+            }
+        }
+        let mut s = Site(body: 0, id: 0)
+        let mut tries: List[tree.Program] = []
+        let mut sites: List[Site] = []
+        loop {
+            let over = s.body >= list.len(best.funs) + list.len(best.owns)
+            if list.len(tries) >= together || over && !list.is_empty(tries) {
+                if probes + list.len(tries) > budget {
+                    return Ok(Shrunk(program: take best, probes: probes))
+                }
+                probes += list.len(tries)
+                if let Some(i) = keep(tries)? {
+                    best = clone(tries[i])
+                    s = clone(sites[i])
+                }
+                tries = []
+                sites = []
+                continue
+            }
+            if over {
+                break
+            }
+            let whole = body(best, s.body)
+            if s.id >= tree.size(whole) {
+                s = Site(body: s.body + 1, id: 0)
+                continue
+            }
+            let here = at(whole, s.id)
+            let mut news = known(best, s, here)
+            for take new in smaller(best, here) {
+                list.push(mut news, take new)
+            }
+            for new in news {
+                let q = edited(best, s, new)
+                if heavy(q) < heavy(best) && scope.program(q) && closed(q) && fits(q) {
+                    list.push(mut tries, take q)
+                    list.push(mut sites, clone(s))
+                }
+            }
+            s.id += 1
+        }
+        if (heavy(best), total(best)) == before {
+            break
+        }
+    }
+    Ok(Shrunk(program: take best, probes: probes))
+}

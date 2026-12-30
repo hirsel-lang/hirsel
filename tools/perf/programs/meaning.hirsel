@@ -1,0 +1,1510 @@
+// What a drawn program means, from docs/spec: the answer, what it marks and
+// cleans up, and every cause in order. Nothing here asks the compiler.
+//
+// A bound on steps is the one place builds may differ, because the spec leaves
+// how many steps a construct costs to the build. The evaluator keeps the fewest
+// and the most steps a build may have taken, and a run whose outcome depends on
+// a count in between is `open`: it claims nothing.
+
+pub type Cause: key =
+    Overflow
+    | Bounds
+    | Division
+    | Unwrap
+    | Failed(String)
+    | OutOfTime(u64)
+    | Stack
+
+/// An integer is its low bits, a float its IEEE word, a bool 0 or 1. `Kept` is
+/// a resource: the number it reports when cleaned, its kind and its fields.
+pub type Value: key =
+    Bits(u64)
+    | Chars(String)
+    | Many(List[Value])
+    | Data(u64, List[Value])
+    | Kept(u64, u64, List[Value])
+    | Gone
+
+pub type Outcome: key = Returns(Value) | Fails(List[Cause])
+
+/// Cleaning resource `id` leaves `CLEANED + id` in the trace.
+pub const CLEANED: u64 = 1_000_000
+
+pub type Run: key {
+    outcome: Outcome,
+    trace: List[u64],
+    /// Why the spec leaves this run's outcome to the build, if it does.
+    open: Option[String],
+    guards: u64,
+}
+
+const NODES: u64 = 20000
+
+/// Past this many calls inside each other a recursion this deep has exhausted
+/// every build's stack.
+pub const DEEP: u64 = 1_000_000
+
+const NEST: u64 = 200
+
+type Slot {
+    id: u64,
+    value: Value,
+    owned: bool,
+}
+
+type Limit {
+    k: u64,
+    few: u64,
+    many: u64,
+    serial: u64,
+    cleaning: u64,
+    clear: bool,
+    expired: bool,
+}
+
+type Machine {
+    slots: List[Slot],
+    base: u64,
+    temps: List[Value],
+    chain: List[Cause],
+    trace: List[u64],
+    nodes: u64,
+    few: u64,
+    many: u64,
+    limits: List[Limit],
+    serial: u64,
+    cleaning: u64,
+    nested: u64,
+    seen: u64,
+    open: Option[String],
+    relaxed: Option[tree.Mechanism],
+    guards: u64,
+}
+
+type Flow = Go(Value) | Raise | Out(Value) | Next | Back(Value)
+
+/// What an operand is read as: a value of its own, or someone else's storage.
+type Spot {
+    slot: u64,
+    steps: List[u64],
+}
+
+pub fn run(p: tree.Program, args: List[u64], relaxed: bool) -> Run {
+    let mut m = Machine(
+        slots: [],
+        base: 0,
+        temps: [],
+        chain: [],
+        trace: [],
+        nodes: 0,
+        few: 0,
+        many: 0,
+        limits: [],
+        serial: 0,
+        cleaning: 0,
+        nested: 0,
+        seen: 0,
+        open: None,
+        relaxed: if relaxed {
+            p.mechanism
+        } else {
+            None
+        },
+        guards: 0,
+    )
+    let mut values: List[Value] = []
+    for i in 0u64 .. list.len(args) {
+        list.push(mut values, Bits(args[i]))
+    }
+    let flow = enter(p, mut m, 0, take values)
+    let outcome = match flow {
+        Go(take v) => Returns(take v),
+        Raise | Out(_) | Next | Back(_) => Fails(clone(m.chain)),
+    }
+    Run(outcome: take outcome, trace: clone(m.trace), open: clone(m.open), guards: m.guards)
+}
+
+// ---- steps ----
+
+fn doubt(mut m: Machine, why: String) {
+    if m.open == None {
+        m.open = Some(clone(why))
+    }
+}
+
+/// Something a build may not reorder with running out of steps.
+fn event(mut m: Machine) {
+    for i in 0u64 .. list.len(m.limits) {
+        let b = m.limits[i]
+        if !b.expired && m.many - b.many > b.k {
+            doubt(mut m, "a step count the build chooses")
+        }
+    }
+}
+
+fn note(mut m: Machine, n: u64) {
+    event(mut m)
+    list.push(mut m.trace, n)
+}
+
+fn raise(mut m: Machine, take c: Cause) -> Flow {
+    event(mut m)
+    list.push(mut m.chain, take c)
+    Raise
+}
+
+fn broken(mut m: Machine, b: words.Broken) -> Flow {
+    raise(
+        mut m,
+        match b {
+            words.Overflow => Overflow,
+            words.Division => Division,
+        },
+    )
+}
+
+/// One step every build takes.
+fn tick(mut m: Machine) -> bool {
+    m.few += 1
+    m.many += 1
+    let mut i = list.len(m.limits)
+    while i > 0 {
+        i -= 1
+        let b = m.limits[i]
+        if !b.expired && b.cleaning == m.cleaning && m.few - b.few > b.k {
+            m.limits[i].expired = true
+            if !b.clear {
+                doubt(mut m, "a bound that ends while another failure is under way")
+            }
+            list.push(mut m.chain, OutOfTime(b.serial))
+            return true
+        }
+    }
+    false
+}
+
+// ---- values ----
+
+fn item(items: List[Value], i: u64) -> Value {
+    clone(items[i])
+}
+
+pub fn bits(v: Value) -> u64 {
+    if let Bits(n) = v {
+        n
+    } else {
+        0
+    }
+}
+
+fn text(v: Value) -> String {
+    if let Chars(s) = v {
+        clone(s)
+    } else {
+        ""
+    }
+}
+
+fn items(take v: Value) -> List[Value] {
+    match v {
+        Many(take xs) => xs,
+        Data(_, take xs) => xs,
+        Kept(_, _, take xs) => xs,
+        Bits(_) | Chars(_) | Gone => [],
+    }
+}
+
+fn part(v: Value, i: u64) -> Value {
+    match v {
+        Many(xs) => clone(xs[i]),
+        Data(_, xs) => clone(xs[i]),
+        Kept(_, _, xs) => clone(xs[i]),
+        Bits(_) | Chars(_) | Gone => Gone,
+    }
+}
+
+fn count(v: Value) -> u64 {
+    match v {
+        Many(xs) => list.len(xs),
+        Chars(s) => string.byte_len(s),
+        Data(..) | Kept(..) | Bits(_) | Gone => 0,
+    }
+}
+
+fn holds(v: Value) -> bool {
+    match v {
+        Kept(..) => true,
+        Many(xs) | Data(_, xs) => {
+            for x in xs {
+                if holds(x) {
+                    return true
+                }
+            }
+            false
+        },
+        Bits(_) | Chars(_) | Gone => false,
+    }
+}
+
+// ---- cleanup ----
+
+/// Cleans one value whole, whatever fails on the way. False if anything did.
+fn drop(p: tree.Program, mut m: Machine, take v: Value) -> bool {
+    match v {
+        Kept(id, kind, take fields) => {
+            m.few += 1
+            m.many += 16
+            let c = view p.owns[kind]
+            let mut ok = true
+            if !c.quiet {
+                note(mut m, CLEANED + id)
+                let around = m.base
+                let temps = list.len(m.temps)
+                m.base = list.len(m.slots)
+                m.cleaning += 1
+                list.push(
+                    mut m.slots,
+                    Slot(id: c.self, value: Kept(id, kind, clone(fields)), owned: false),
+                )
+                let flow = eval(p, mut m, c.body)
+                let base = m.base
+                match finish(p, mut m, take flow, temps, base) {
+                    Go(_) | Back(_) => {},
+                    Raise | Out(_) | Next => {
+                        ok = false
+                    },
+                }
+                m.cleaning -= 1
+                m.base = around
+            }
+            drop_back(p, mut m, take fields) && ok
+        },
+        Data(_, take fields) => drop_back(p, mut m, take fields),
+        Many(take xs) => {
+            let mut ok = true
+            for take x in xs {
+                ok = drop(p, mut m, take x) && ok
+            }
+            ok
+        },
+        Bits(_) | Chars(_) | Gone => true,
+    }
+}
+
+fn drop_back(p: tree.Program, mut m: Machine, take fields: List[Value]) -> bool {
+    let mut ok = true
+    let mut left = take fields
+    while let Some(take x) = list.pop(mut left) {
+        ok = drop(p, mut m, take x) && ok
+    }
+    ok
+}
+
+/// Leaves a scope: its temporaries, then its variables, newest first. The value
+/// on its way out is staged, and is cleaned if anything fails before it lands.
+fn finish(p: tree.Program, mut m: Machine, take flow: Flow, temps: u64, slots: u64) -> Flow {
+    let mut out = take flow
+    loop {
+        let v = if list.len(m.temps) > temps {
+            list.pop(mut m.temps)
+        } else if list.len(m.slots) > slots {
+            match list.pop(mut m.slots) {
+                Some(take s) => {
+                    let Slot(id: _, value: v, owned: owned) = take s
+                    if owned {
+                        Some(take v)
+                    } else {
+                        Some(Gone)
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        }
+        let Some(take x) = v else {
+            break
+        }
+        if !drop(p, mut m, take x) {
+            match replace(mut out, Raise) {
+                Go(take staged) | Out(take staged) | Back(take staged) => {
+                    let _ = drop(p, mut m, take staged)
+                },
+                Raise | Next => {},
+            }
+        }
+    }
+    out
+}
+
+fn alone(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
+    let (temps, slots) = (list.len(m.temps), list.len(m.slots))
+    let flow = eval(p, mut m, n)
+    finish(p, mut m, take flow, temps, slots)
+}
+
+// ---- places ----
+
+fn slot(m: Machine, id: u64) -> u64 {
+    let mut i = list.len(m.slots)
+    while i > m.base {
+        i -= 1
+        if m.slots[i].id == id {
+            return i
+        }
+    }
+    fail("a variable the checker let through")
+}
+
+fn read(v: Value, steps: List[u64], from: u64) -> Value {
+    if from == list.len(steps) {
+        return clone(v)
+    }
+    match v {
+        Many(xs) | Data(_, xs) | Kept(_, _, xs) => read(xs[steps[from]], steps, from + 1),
+        Bits(_) | Chars(_) | Gone => Gone,
+    }
+}
+
+fn write(mut v: Value, steps: List[u64], from: u64, take x: Value) -> Value {
+    if from == list.len(steps) {
+        return replace(mut v, take x)
+    }
+    match v {
+        Many(mut xs) => write(mut xs[steps[from]], steps, from + 1, take x),
+        Data(_, mut xs) => write(mut xs[steps[from]], steps, from + 1, take x),
+        Kept(_, _, mut xs) => write(mut xs[steps[from]], steps, from + 1, take x),
+        Bits(_) | Chars(_) | Gone => Gone,
+    }
+}
+
+fn load(m: Machine, s: Spot) -> Value {
+    read(m.slots[s.slot].value, s.steps, 0)
+}
+
+fn store(mut m: Machine, s: Spot, take x: Value) -> Value {
+    write(mut m.slots[s.slot].value, s.steps, 0, take x)
+}
+
+/// Resolves a place, its indexes checked, before anything is written.
+fn resolve(p: tree.Program, mut m: Machine, n: tree.Node) -> Result[Spot, Flow] {
+    if let tree.Local(id) = n.op {
+        return Ok(Spot(slot: slot(m, id), steps: []))
+    }
+    let mut spot = resolve(p, mut m, n.kids[0])?
+    if let tree.Field(k) = n.op {
+        list.push(mut spot.steps, k)
+        return Ok(spot)
+    }
+    let at = match eval(p, mut m, n.kids[1]) {
+        Go(take v) => bits(v),
+        Raise => return Error(Raise),
+        Out(take v) => return Error(Out(take v)),
+        Next => return Error(Next),
+        Back(take v) => return Error(Back(take v)),
+    }
+    if at >= count(load(m, spot)) {
+        return Error(raise(mut m, Bounds))
+    }
+    list.push(mut spot.steps, at)
+    Ok(spot)
+}
+
+// ---- comparison ----
+
+fn real(t: tree.Ty, v: Value) -> floats.F {
+    floats.decode(floats.fmt(t.head == tree.Real(true)), bits(v))
+}
+
+fn decided(c: tree.Cmp, o: i8) -> bool {
+    match c {
+        tree.Eq => o == 0,
+        tree.Ne => o != 0,
+        tree.Lt => o < 0,
+        tree.Le => o <= 0,
+        tree.Gt => o > 0,
+        tree.Ge => o >= 0,
+    }
+}
+
+fn compared(t: tree.Ty, c: tree.Cmp, a: Value, b: Value) -> bool {
+    if let tree.Int(w) = t.head {
+        return decided(c, words.compare(w, bits(a), bits(b)))
+    }
+    if scope.is_real(t) {
+        let (x, y) = (real(t, a), real(t, b))
+        if x == floats.Nan || y == floats.Nan {
+            return c == tree.Ne
+        }
+        let o = if floats.less(x, y) {
+            -1i8
+        } else if floats.less(y, x) {
+            1i8
+        } else {
+            0i8
+        }
+        return decided(c, o)
+    }
+    if t.head == tree.Text {
+        let (x, y) = (text(a), text(b))
+        let o = if x == y {
+            0i8
+        } else if x < y {
+            -1i8
+        } else {
+            1i8
+        }
+        return decided(c, o)
+    }
+    if c == tree.Ne {
+        a != b
+    } else {
+        a == b
+    }
+}
+
+// ---- evaluation ----
+
+/// An operand read in place. A value made here stays a temporary of its statement.
+fn looked(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
+    match eval(p, mut m, n) {
+        Go(take v) => {
+            if !tree.path(n) && holds(v) {
+                list.push(mut m.temps, clone(v))
+            }
+            Go(take v)
+        },
+        Raise => Raise,
+        Out(take v) => Out(take v),
+        Next => Next,
+        Back(take v) => Back(take v),
+    }
+}
+
+/// Every operand in order. A finished one waits as a temporary for the rest.
+fn operands(
+    p: tree.Program,
+    mut m: Machine,
+    n: tree.Node,
+    looks: u64,
+) -> Result[List[Value], Flow] {
+    let mut out: List[Value] = []
+    let mut at: List[u64] = []
+    for i in 0u64 .. list.len(n.kids) {
+        let flow = if i < looks {
+            looked(p, mut m, n.kids[i])
+        } else {
+            eval(p, mut m, n.kids[i])
+        }
+        match flow {
+            Go(take v) => {
+                if i >= looks && holds(v) {
+                    list.push(mut at, list.len(m.temps))
+                    list.push(mut m.temps, clone(v))
+                }
+                list.push(mut out, take v)
+            },
+            Raise => return Error(Raise),
+            Out(take v) => return Error(Out(take v)),
+            Next => return Error(Next),
+            Back(take v) => return Error(Back(take v)),
+        }
+    }
+    for i in at {
+        m.temps[i] = Gone
+    }
+    Ok(out)
+}
+
+fn go(n: u64) -> Flow {
+    Go(Bits(n))
+}
+
+fn flag(b: bool) -> Flow {
+    Go(Bits(
+        if b {
+            1
+        } else {
+            0
+        },
+    ))
+}
+
+fn some(take v: Value) -> Value {
+    Data(1, [take v])
+}
+
+fn maybe(v: Option[u64]) -> Flow {
+    match v {
+        Some(n) => Go(some(Bits(n))),
+        None => Go(Data(0, [])),
+    }
+}
+
+fn relaxed(m: Machine, n: tree.Node, mechanism: tree.Mechanism) -> bool {
+    n.guard && m.relaxed == Some(mechanism)
+}
+
+fn eval(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
+    m.nodes += 1
+    m.many += 32
+    if n.guard {
+        m.guards += 1
+    }
+    if m.nodes > NODES {
+        doubt(mut m, "too long")
+    }
+    if m.open != None {
+        return Raise
+    }
+    match n.op {
+        tree.Word(w) => go(w),
+        tree.Chars(s) => Go(Chars(clone(s))),
+        tree.Nothing => go(0),
+        tree.Local(id) => Go(clone(m.slots[slot(m, id)].value)),
+        tree.Take(id) => {
+            let i = slot(m, id)
+            let v = replace(mut m.slots[i].value, Gone)
+            if holds(v) {
+                event(mut m)
+            }
+            Go(take v)
+        },
+        tree.Block => {
+            let slots = list.len(m.slots)
+            let outer = list.len(m.temps)
+            let mut flow = go(0)
+            for i in 0u64 .. list.len(n.kids) {
+                let last = i + 1 == list.len(n.kids)
+                let temps = list.len(m.temps)
+                flow = eval(p, mut m, n.kids[i])
+                if !last {
+                    let now = list.len(m.slots)
+                    flow = finish(p, mut m, take flow, temps, now)
+                }
+                if let Go(_) = flow {
+                    continue
+                }
+                break
+            }
+            finish(p, mut m, take flow, outer, slots)
+        },
+        tree.Let(id, _) => match eval(p, mut m, n.kids[0]) {
+            Go(take v) => {
+                list.push(mut m.slots, Slot(id: id, value: take v, owned: true))
+                go(0)
+            },
+            Raise => Raise,
+            Out(take v) => Out(take v),
+            Next => Next,
+            Back(take v) => Back(take v),
+        },
+        tree.Split(ids) => match eval(p, mut m, n.kids[0]) {
+            Go(take v) => {
+                let mut left: List[Value] = []
+                let mut i = 0u64
+                for take x in items(take v) {
+                    if ids[i] == tree.OMITTED {
+                        list.push(mut left, take x)
+                    } else {
+                        list.push(mut m.slots, Slot(id: ids[i], value: take x, owned: true))
+                    }
+                    i += 1
+                }
+                let mut ok = true
+                for take x in left {
+                    ok = drop(p, mut m, take x) && ok
+                }
+                if ok {
+                    go(0)
+                } else {
+                    Raise
+                }
+            },
+            Raise => Raise,
+            Out(take v) => Out(take v),
+            Next => Next,
+            Back(take v) => Back(take v),
+        },
+        tree.Set => match resolve(p, mut m, n.kids[0]) {
+            Ok(take spot) => match eval(p, mut m, n.kids[1]) {
+                Go(take v) => {
+                    if holds(v) {
+                        event(mut m)
+                    }
+                    let old = store(mut m, spot, take v)
+                    if drop(p, mut m, take old) {
+                        go(0)
+                    } else {
+                        Raise
+                    }
+                },
+                Raise => Raise,
+                Out(take v) => Out(take v),
+                Next => Next,
+                Back(take v) => Back(take v),
+            },
+            Error(take f) => f,
+        },
+        tree.Swap | tree.Push | tree.Append | tree.Pop => match resolve(p, mut m, n.kids[0]) {
+            Ok(take spot) => {
+                let mut x: Value = Gone
+                if n.op != tree.Pop {
+                    match eval(p, mut m, n.kids[1]) {
+                        Go(take v) => {
+                            x = v
+                        },
+                        Raise => return Raise,
+                        Out(take v) => return Out(take v),
+                        Next => return Next,
+                        Back(take v) => return Back(take v),
+                    }
+                }
+                changed(mut m, n.op, spot, take x)
+            },
+            Error(take f) => f,
+        },
+        tree.If => if relaxed(m, n, tree.EarlyExit) {
+            go(0)
+        } else {
+            match alone(p, mut m, n.kids[0]) {
+                Go(take v) => eval(
+                    p,
+                    mut m,
+                    n.kids[
+                        if bits(v) == 1 {
+                            1u64
+                        } else {
+                            2u64
+                        }
+                    ],
+                ),
+                Raise => Raise,
+                Out(take v) => Out(take v),
+                Next => Next,
+                Back(take v) => Back(take v),
+            }
+        },
+        tree.Both | tree.Either => match alone(p, mut m, n.kids[0]) {
+            Go(take v) => {
+                if (bits(v) == 1) == (n.op == tree.Both) {
+                    alone(p, mut m, n.kids[1])
+                } else {
+                    Go(take v)
+                }
+            },
+            Raise => Raise,
+            Out(take v) => Out(take v),
+            Next => Next,
+            Back(take v) => Back(take v),
+        },
+        tree.Match(binds, takes) => matched(p, mut m, n, binds, takes),
+        tree.For(id) => {
+            let ends = match operands_of(p, mut m, n, 2) {
+                Ok(take v) => v,
+                Error(take f) => return f,
+            }
+            let w = scope.width(n.kids[0].ty)
+            let mut i = bits(ends[0])
+            while words.compare(w, i, bits(ends[1])) < 0 {
+                if tick(mut m) {
+                    return Raise
+                }
+                match pass(p, mut m, n.kids[2], id, Bits(i), true) {
+                    Go(_) | Next => {},
+                    Raise => return Raise,
+                    Out(_) => return go(0),
+                    Back(take v) => return Back(take v),
+                }
+                i = words.low(w, int.wrapping_add(i, 1u64))
+            }
+            go(0)
+        },
+        tree.Each(id, takes) => each(p, mut m, n, id, takes),
+        tree.While(most) => {
+            let mut turns = 0u64
+            loop {
+                match alone(p, mut m, n.kids[0]) {
+                    Go(take v) => if bits(v) == 0 {
+                        return go(0)
+                    },
+                    Raise => return Raise,
+                    Out(take v) => return Out(take v),
+                    Next => return Next,
+                    Back(take v) => return Back(take v),
+                }
+                if most == Some(turns) {
+                    return raise(mut m, Failed("loop limit"))
+                }
+                turns += 1
+                if tick(mut m) {
+                    return Raise
+                }
+                match eval(p, mut m, n.kids[1]) {
+                    Go(_) | Next => {},
+                    Raise => return Raise,
+                    Out(_) => return go(0),
+                    Back(take v) => return Back(take v),
+                }
+            }
+        },
+        tree.Loop => loop {
+            if tick(mut m) {
+                return Raise
+            }
+            match eval(p, mut m, n.kids[0]) {
+                Go(_) | Next => {},
+                Raise => return Raise,
+                Out(take v) => return Go(take v),
+                Back(take v) => return Back(take v),
+            }
+        },
+        tree.Break => match eval(p, mut m, n.kids[0]) {
+            Go(take v) => Out(take v),
+            Raise => Raise,
+            Out(take v) => Out(take v),
+            Next => Next,
+            Back(take v) => Back(take v),
+        },
+        tree.Continue => Next,
+        tree.Return => match eval(p, mut m, n.kids[0]) {
+            Go(take v) => Back(take v),
+            Raise => Raise,
+            Out(take v) => Out(take v),
+            Next => Next,
+            Back(take v) => Back(take v),
+        },
+        tree.Fail(why) => raise(mut m, Failed(clone(why))),
+        tree.Isolate(_) => {
+            let around = replace(mut m.chain, [])
+            let flow = alone(p, mut m, n.kids[0])
+            let caught = replace(mut m.chain, take around)
+            match flow {
+                Go(take v) | Back(take v) => {
+                    event(mut m)
+                    Go(take v)
+                },
+                Raise | Out(_) | Next => {
+                    let through = current(m, caught)
+                    for c in caught {
+                        if through {
+                            list.push(mut m.chain, clone(c))
+                        } else {
+                            note(mut m, code(c))
+                        }
+                    }
+                    if through {
+                        Raise
+                    } else {
+                        alone(p, mut m, n.kids[1])
+                    }
+                },
+            }
+        },
+        tree.Bound(k) => bounded(p, mut m, n, k),
+        tree.Call(i) => {
+            let f = view p.funs[i]
+            let mut spots: List[Option[Spot]] = []
+            let mut args: List[Value] = []
+            let mut at: List[u64] = []
+            for j in 0u64 .. list.len(n.kids) {
+                let flow = match f.params[j].mode {
+                    tree.Give => eval(p, mut m, n.kids[j]),
+                    tree.Look => looked(p, mut m, n.kids[j]),
+                    tree.Lend => match resolve(p, mut m, n.kids[j]) {
+                        Ok(take s) => {
+                            list.push(mut spots, Some(take s))
+                            list.push(mut args, Gone)
+                            continue
+                        },
+                        Error(take f2) => f2,
+                    },
+                }
+                match flow {
+                    Go(take v) => {
+                        if f.params[j].mode == tree.Give && holds(v) {
+                            list.push(mut at, list.len(m.temps))
+                            list.push(mut m.temps, clone(v))
+                        }
+                        list.push(mut args, take v)
+                        list.push(mut spots, None)
+                    },
+                    Raise => return Raise,
+                    Out(take v) => return Out(take v),
+                    Next => return Next,
+                    Back(take v) => return Back(take v),
+                }
+            }
+            for j in at {
+                m.temps[j] = Gone
+                event(mut m)
+            }
+            for j in 0u64 .. list.len(spots) {
+                if let Some(s) = spots[j] {
+                    args[j] = store(mut m, s, Gone)
+                }
+            }
+            let slots = list.len(m.slots)
+            let flow = enter(p, mut m, i, take args)
+            // A lent place holds what the callee left in it, however it left.
+            for j in 0u64 .. list.len(spots) {
+                if let Some(s) = spots[j] {
+                    let back = replace(mut m.temps[list.len(m.temps) - 1], Gone)
+                    let _ = list.pop(mut m.temps)
+                    let _ = store(mut m, s, take back)
+                }
+            }
+            list.truncate(mut m.slots, slots)
+            flow
+        },
+        tree.At if relaxed(m, n, tree.StorageIdentity) => {
+            let mut other = clone(n)
+            other.guard = false
+            other.kids[0].op = tree.Local(4)
+            eval(p, mut m, other)
+        },
+        tree.At => match operands(p, mut m, n, 1) {
+            Ok(take v) => {
+                let i = bits(v[1])
+                if i >= count(v[0]) {
+                    if relaxed(m, n, tree.BoundsGuard) {
+                        return go(0)
+                    }
+                    return raise(mut m, Bounds)
+                }
+                Go(part(v[0], i))
+            },
+            Error(take f) => f,
+        },
+        tree.Field(k) => match operands(p, mut m, n, 1) {
+            Ok(take v) => Go(part(v[0], k)),
+            Error(take f) => f,
+        },
+        tree.Window(lo, hi) => match operands(p, mut m, n, 1) {
+            Ok(take v) => {
+                if lo > hi || hi > count(v[0]) {
+                    return raise(mut m, Bounds)
+                }
+                let mut out: List[Value] = []
+                for i in lo .. hi {
+                    list.push(mut out, part(v[0], i))
+                }
+                Go(Many(take out))
+            },
+            Error(take f) => f,
+        },
+        tree.Clone | tree.Len | tree.Show | tree.Order(_) => match operands(p, mut m, n, 2) {
+            Ok(take v) => {
+                m.many += 64 * (1 + count(v[0]))
+                let t = view n.kids[0].ty
+                if let tree.Order(c) = n.op {
+                    return flag(compared(t, c, v[0], v[1]))
+                }
+                if n.op == tree.Clone {
+                    Go(item(v, 0))
+                } else if n.op == tree.Len {
+                    go(count(v[0]))
+                } else {
+                    Go(Chars(shown(t, v[0])))
+                }
+            },
+            Error(take f) => f,
+        },
+        tree.Items => match operands(p, mut m, n, 0) {
+            Ok(take v) => Go(Many(take v)),
+            Error(take f) => f,
+        },
+        tree.Make => match operands(p, mut m, n, 0) {
+            Ok(take v) => Go(Data(0, take v)),
+            Error(take f) => f,
+        },
+        tree.Variant(k) => match operands(p, mut m, n, 0) {
+            Ok(take v) => Go(Data(k, take v)),
+            Error(take f) => f,
+        },
+        tree.Open(id) => match operands(p, mut m, n, 0) {
+            Ok(take v) => {
+                m.many += 64
+                event(mut m)
+                if let tree.Own(kind) = n.ty.head {
+                    if !p.owns[kind].quiet {
+                        m.seen += 1
+                    }
+                    return Go(Kept(id, kind, take v))
+                }
+                Raise
+            },
+            Error(take f) => f,
+        },
+        tree.Unwrap => match operands(p, mut m, n, 0) {
+            Ok(take v) => if let Data(1, _) = v[0] {
+                Go(part(v[0], 0))
+            } else {
+                raise(mut m, Unwrap)
+            },
+            Error(take f) => f,
+        },
+        tree.Try => match operands(p, mut m, n, 0) {
+            Ok(take v) => if let Data(0, _) = v[0] {
+                Go(part(v[0], 0))
+            } else {
+                Back(item(v, 0))
+            },
+            Error(take f) => f,
+        },
+        tree.Assert => match operands(p, mut m, n, 0) {
+            Ok(take v) => if bits(v[0]) == 1 {
+                go(0)
+            } else {
+                raise(mut m, Failed("assert"))
+            },
+            Error(take f) => f,
+        },
+        tree.Mark => match operands(p, mut m, n, 0) {
+            Ok(take v) => {
+                m.seen += 1
+                note(mut m, bits(v[0]))
+                go(0)
+            },
+            Error(take f) => f,
+        },
+        tree.Calc(_)
+            | tree.Wrap(_)
+            | tree.Maybe(_)
+            | tree.Bit(_)
+            | tree.ShiftLeft
+            | tree.ShiftRight
+            | tree.Least
+            | tree.Negate
+            | tree.Flip
+            | tree.Convert(_)
+            | tree.TryNarrow
+            | tree.Root
+            | tree.Fused
+            | tree.FromBits
+            | tree.ToBits
+            | tree.Whole => match operands(p, mut m, n, 0) {
+            Ok(take v) => scalar(mut m, n, v),
+            Error(take f) => f,
+        },
+    }
+}
+
+fn operands_of(p: tree.Program, mut m: Machine, n: tree.Node, k: u64) -> Result[List[Value], Flow] {
+    let mut out: List[Value] = []
+    for i in 0u64 .. k {
+        match eval(p, mut m, n.kids[i]) {
+            Go(take v) => list.push(mut out, take v),
+            Raise => return Error(Raise),
+            Out(take v) => return Error(Out(take v)),
+            Next => return Error(Next),
+            Back(take v) => return Error(Back(take v)),
+        }
+    }
+    Ok(out)
+}
+
+pub fn shown(t: tree.Ty, v: Value) -> String {
+    if let tree.Int(w) = t.head {
+        return words.decimal(w, bits(v))
+    }
+    if t.head != tree.Bool {
+        return text(v)
+    }
+    if bits(v) == 1 {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+fn changed(mut m: Machine, op: tree.Op, spot: Spot, take x: Value) -> Flow {
+    m.many += 256
+    if holds(x) {
+        event(mut m)
+    }
+    if op == tree.Swap {
+        return Go(store(mut m, spot, take x))
+    }
+    let was = store(mut m, spot, Gone)
+    if op == tree.Append {
+        let mut s = text(was)
+        m.many += 8 * (string.byte_len(s) + count(x))
+        string.push(mut s, text(x))
+        let _ = store(mut m, spot, Chars(take s))
+        return go(0)
+    }
+    let mut xs = items(take was)
+    let out = if op == tree.Push {
+        list.push(mut xs, take x)
+        go(0)
+    } else {
+        match list.pop(mut xs) {
+            Some(take v) => Go(some(take v)),
+            None => Go(Data(0, [])),
+        }
+    }
+    let _ = store(mut m, spot, Many(take xs))
+    out
+}
+
+fn scalar(mut m: Machine, n: tree.Node, v: List[Value]) -> Flow {
+    let t = view n.ty
+    let x = bits(v[0])
+    let y = if list.len(v) > 1 {
+        bits(v[1])
+    } else {
+        0
+    }
+    if scope.is_real(t) && n.op != tree.FromBits {
+        return Go(Bits(floated(m, n, v)))
+    }
+    let w = scope.width(t)
+    match n.op {
+        tree.Calc(c) => match words.exact(w, c, x, y) {
+            Ok(r) => go(r),
+            Error(b) => if relaxed(m, n, tree.CheckedArithmetic) {
+                go(words.wrapped(w, c, x, y))
+            } else if relaxed(m, n, tree.EffectOrder) {
+                m.trace = []
+                broken(mut m, b)
+            } else {
+                broken(mut m, b)
+            },
+        },
+        tree.Wrap(c) => go(words.wrapped(w, c, x, y)),
+        tree.Maybe(c) => match words.exact(scope.width(t.of[0]), c, x, y) {
+            Ok(r) => maybe(Some(r)),
+            Error(_) => maybe(None),
+        },
+        tree.Bit(b) => go(words.combined(b, x, y)),
+        tree.ShiftLeft | tree.ShiftRight => match words.shifted(w, n.op == tree.ShiftLeft, x, y) {
+            Ok(r) => go(r),
+            Error(b) => broken(mut m, b),
+        },
+        tree.Least => go(
+            if words.compare(w, x, y) < 0 {
+                x
+            } else {
+                y
+            },
+        ),
+        tree.Negate => match words.exact(w, tree.Sub, 0, x) {
+            Ok(r) => go(r),
+            Error(b) => broken(mut m, b),
+        },
+        tree.Flip => if t.head == tree.Bool {
+            go(1 - x)
+        } else {
+            go(words.low(w, x ^ 18446744073709551615u64))
+        },
+        tree.Convert(c) => {
+            let from = scope.width(n.kids[0].ty)
+            if c == tree.Truncate {
+                return go(words.spread(from, w, x))
+            }
+            match words.converted(from, w, x) {
+                Some(r) => go(r),
+                None => raise(mut m, Overflow),
+            }
+        },
+        tree.TryNarrow => maybe(words.converted(
+            scope.width(n.kids[0].ty),
+            scope.width(t.of[0]),
+            x,
+        )),
+        tree.FromBits => {
+            go(floats.canonical(floats.fmt(t.head == tree.Real(true)), x))
+        },
+        tree.ToBits => go(x),
+        // The two errors answer 3 and 5, as the printed helper does.
+        tree.Whole => {
+            let r = real(n.kids[0].ty, v[0])
+            if r == floats.Nan {
+                return go(3)
+            }
+            match floats.truncated(r) {
+                Some((minus, size)) => match words.fit(w, minus, floats.big(size)) {
+                    Some(k) => go(k),
+                    None => go(5),
+                },
+                None => go(5),
+            }
+        },
+        tree.Word(_)
+            | tree.Chars(_)
+            | tree.Nothing
+            | tree.Local(_)
+            | tree.Field(_)
+            | tree.At
+            | tree.Window(..)
+            | tree.Take(_)
+            | tree.Clone
+            | tree.Order(_)
+            | tree.Both
+            | tree.Either
+            | tree.Root
+            | tree.Fused
+            | tree.Make
+            | tree.Variant(_)
+            | tree.Items
+            | tree.Open(_)
+            | tree.Block
+            | tree.Let(..)
+            | tree.Split(_)
+            | tree.Set
+            | tree.Swap
+            | tree.If
+            | tree.Match(..)
+            | tree.For(_)
+            | tree.Each(..)
+            | tree.While(_)
+            | tree.Loop
+            | tree.Break
+            | tree.Continue
+            | tree.Return
+            | tree.Fail(_)
+            | tree.Assert
+            | tree.Mark
+            | tree.Call(_)
+            | tree.Unwrap
+            | tree.Try
+            | tree.Len
+            | tree.Push
+            | tree.Pop
+            | tree.Append
+            | tree.Show
+            | tree.Isolate(_)
+            | tree.Bound(_) => fail("an operation without a meaning"),
+    }
+}
+
+fn floated(m: Machine, n: tree.Node, v: List[Value]) -> u64 {
+    let f = floats.fmt(n.ty.head == tree.Real(true))
+    let x = real(n.ty, v[0])
+    if n.op == tree.Negate {
+        return floats.encode(
+            f,
+            match x {
+                floats.Nan => floats.Nan,
+                floats.Inf(s) => floats.Inf(!s),
+                floats.Zero(s) => floats.Zero(!s),
+                floats.Fin(neg: s, m: take k, e: e) => floats.Fin(neg: !s, m: take k, e: e),
+            },
+        )
+    }
+    if n.op == tree.Root {
+        return floats.encode(f, floats.root(f, x))
+    }
+    let y = real(n.ty, v[1])
+    if n.op == tree.Least {
+        return if floats.less(x, y) {
+            bits(v[0])
+        } else {
+            bits(v[1])
+        }
+    }
+    if n.op == tree.Fused {
+        return floats.encode(f, floats.fused(f, x, y, real(n.ty, v[2])))
+    }
+    let tree.Calc(c) = n.op else {
+        fail("a float operation without a meaning")
+    }
+    if relaxed(m, n, tree.IeeeIdentity) {
+        if let Some(r) = identity(c, x, y, bits(v[0]), bits(v[1])) {
+            return r
+        }
+    }
+    floats.encode(
+        f,
+        match c {
+            tree.Add => floats.plus(f, x, y),
+            tree.Sub => floats.minus(f, x, y),
+            tree.Mul => floats.times(f, x, y),
+            tree.Div | tree.Rem => floats.divided(f, x, y),
+        },
+    )
+}
+
+/// The unsound shortcuts: `x + 0`, `x * 0`, `x - x` and `x / x` without IEEE.
+fn identity(c: tree.Calc, x: floats.F, y: floats.F, a: u64, b: u64) -> Option[u64] {
+    let zero = if let floats.Zero(_) = y {
+        true
+    } else {
+        false
+    }
+    match c {
+        tree.Add => if zero {
+            Some(a)
+        } else {
+            None
+        },
+        tree.Sub => if a == b {
+            Some(0)
+        } else {
+            None
+        },
+        tree.Mul => if zero {
+            Some(0)
+        } else {
+            None
+        },
+        tree.Div => if a == b {
+            Some(0x3ff0000000000000)
+        } else {
+            None
+        },
+        tree.Rem => None,
+    }
+}
+
+/// One turn of a loop over `x`: its variable, the body, then its cleanup.
+fn pass(
+    p: tree.Program,
+    mut m: Machine,
+    inside: tree.Node,
+    id: u64,
+    take x: Value,
+    owned: bool,
+) -> Flow {
+    let (temps, slots) = (list.len(m.temps), list.len(m.slots))
+    list.push(mut m.slots, Slot(id: id, value: take x, owned: owned))
+    let flow = eval(p, mut m, inside)
+    finish(p, mut m, take flow, temps, slots)
+}
+
+fn each(p: tree.Program, mut m: Machine, n: tree.Node, id: u64, takes: bool) -> Flow {
+    let first = if takes {
+        eval(p, mut m, n.kids[0])
+    } else {
+        looked(p, mut m, n.kids[0])
+    }
+    let mut left: List[Value] = match first {
+        Go(take v) => items(take v),
+        Raise => return Raise,
+        Out(take v) => return Out(take v),
+        Next => return Next,
+        Back(take v) => return Back(take v),
+    }
+    list.reverse(mut left)
+    let mut out = go(0)
+    while let Some(take x) = list.pop(mut left) {
+        // The rest waits where a failing turn will find it.
+        let kept = list.len(m.temps)
+        if takes {
+            let mut rest = clone(left)
+            list.reverse(mut rest)
+            list.push(mut m.temps, Many(take rest))
+        }
+        let flow = if tick(mut m) {
+            if takes {
+                let ok = drop(p, mut m, take x)
+                assert(ok || m.chain != [])
+            }
+            Raise
+        } else {
+            pass(p, mut m, n.kids[1], id, take x, takes)
+        }
+        match flow {
+            Go(_) | Next => {
+                list.truncate(mut m.temps, kept)
+            },
+            Out(_) => {
+                let now = list.len(m.slots)
+                return finish(p, mut m, go(0), kept, now)
+            },
+            Raise => {
+                let now = list.len(m.slots)
+                return finish(p, mut m, Raise, kept, now)
+            },
+            Back(take v) => {
+                let now = list.len(m.slots)
+                return finish(p, mut m, Back(take v), kept, now)
+            },
+        }
+    }
+    out
+}
+
+fn matched(
+    p: tree.Program,
+    mut m: Machine,
+    n: tree.Node,
+    binds: List[List[u64]],
+    takes: bool,
+) -> Flow {
+    let first = if takes {
+        eval(p, mut m, n.kids[0])
+    } else {
+        looked(p, mut m, n.kids[0])
+    }
+    let v = match first {
+        Go(take v) => v,
+        Raise => return Raise,
+        Out(take v) => return Out(take v),
+        Next => return Next,
+        Back(take v) => return Back(take v),
+    }
+    let Data(which, fields) = view v else {
+        return Raise
+    }
+    let (temps, slots) = (list.len(m.temps), list.len(m.slots))
+    let moves = takes && moving(p, n.kids[0].ty, which)
+    if moves {
+        if holds(v) {
+            event(mut m)
+        }
+        if let tree.Local(id) = n.kids[0].op {
+            let i = slot(m, id)
+            m.slots[i].value = Gone
+        }
+    }
+    for k in 0u64 .. list.len(fields) {
+        list.push(mut m.slots, Slot(id: binds[which][k], value: clone(fields[k]), owned: moves))
+    }
+    let flow = eval(p, mut m, n.kids[which + 1])
+    finish(p, mut m, take flow, temps, slots)
+}
+
+/// Whether taking this variant's parts moves the value they came from.
+fn moving(p: tree.Program, t: tree.Ty, v: u64) -> bool {
+    for q in tree.parts(p, t, v) {
+        if !tree.traits(p, q).copies {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a chain holds the end of a bound that is still running.
+fn current(m: Machine, causes: List[Cause]) -> bool {
+    for c in causes {
+        if let OutOfTime(serial) = c {
+            for b in m.limits {
+                if b.serial == serial {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The number the printed program marks for a caught cause.
+pub fn code(c: Cause) -> u64 {
+    match c {
+        Failed(s) => 1000 + string.byte_len(s),
+        Overflow => 2,
+        Bounds => 3,
+        Division => 4,
+        Unwrap => 5,
+        OutOfTime(_) => 7,
+        Stack => 8,
+    }
+}
+
+fn bounded(p: tree.Program, mut m: Machine, n: tree.Node, k: u64) -> Flow {
+    // A bound larger than what is left of the one around it is refused.
+    let mut refused = false
+    if !list.is_empty(m.limits) {
+        let b = m.limits[list.len(m.limits) - 1]
+        if b.cleaning == m.cleaning {
+            let (few, many) = (m.few - b.few, m.many - b.many)
+            if few > b.k || k > b.k - few {
+                refused = true
+            } else if many > b.k || k > b.k - many {
+                doubt(mut m, "a step count the build chooses")
+            }
+        }
+    }
+    event(mut m)
+    if refused {
+        return alone(p, mut m, n.kids[1])
+    }
+    m.serial += 1
+    let serial = m.serial
+    list.push(
+        mut m.limits,
+        Limit(
+            k: k,
+            few: m.few,
+            many: m.many,
+            serial: serial,
+            cleaning: m.cleaning,
+            clear: list.is_empty(m.chain),
+            expired: false,
+        ),
+    )
+    let flow = alone(p, mut m, n.kids[0])
+    event(mut m)
+    let _ = list.pop(mut m.limits)
+    match flow {
+        Raise => if m.chain == [OutOfTime(serial)] {
+            m.chain = []
+            alone(p, mut m, n.kids[1])
+        } else {
+            Raise
+        },
+        Go(take v) => Go(take v),
+        Out(take v) => Out(take v),
+        Next => Next,
+        Back(take v) => Back(take v),
+    }
+}
+
+/// Runs a function's body. The final values of lent parameters are left on the
+/// temporaries, last parameter first, for the caller to put back.
+fn enter(p: tree.Program, mut m: Machine, i: u64, take args: List[Value]) -> Flow {
+    let f = view p.funs[i]
+    let slots = list.len(m.slots)
+    let temps = list.len(m.temps)
+    let around = m.base
+    let nested = m.nested
+    if let Some(d) = f.depth {
+        if nested == 0 {
+            m.seen = 0
+        }
+        m.nested += 1
+        m.few += 1
+        if m.nested > NEST && bits(args[d]) > DEEP / 2 {
+            if m.seen != 0 || !list.is_empty(m.limits) {
+                doubt(mut m, "a deep recursion that leaves a trace")
+            }
+            m.nested = nested
+            let mut j = list.len(args)
+            let mut left = take args
+            while let Some(take a) = list.pop(mut left) {
+                j -= 1
+                if f.params[j].mode == tree.Lend {
+                    list.push(mut m.temps, take a)
+                }
+            }
+            return raise(mut m, Stack)
+        }
+    }
+    m.many += 64
+    m.base = slots
+    let mut j = 0u64
+    for take a in args {
+        let q = view f.params[j]
+        list.push(mut m.slots, Slot(id: q.id, value: take a, owned: q.mode == tree.Give))
+        j += 1
+    }
+    let flow = eval(p, mut m, f.body)
+    let mut lent: List[Value] = []
+    for k in 0u64 .. list.len(f.params) {
+        if f.params[k].mode == tree.Lend {
+            list.push(mut lent, replace(mut m.slots[slots + k].value, Gone))
+        }
+    }
+    let out = finish(p, mut m, take flow, temps, slots)
+    m.base = around
+    m.nested = nested
+    while let Some(take v) = list.pop(mut lent) {
+        list.push(mut m.temps, take v)
+    }
+    match out {
+        Go(take v) | Back(take v) => Go(take v),
+        Raise | Out(_) | Next => Raise,
+    }
+}

@@ -1,0 +1,1006 @@
+// Which trees are programs. The drawer keeps only what this accepts and the
+// shrinker filters its edits through it, so validity is decided once: types,
+// moves, joins, loans, and what a loop, an isolated body or a bound may touch.
+
+pub type State: plain + key = Live | Moved | Maybe
+
+pub type Var: key {
+    id: u64,
+    ty: tree.Ty,
+    /// A view or a loan names storage that something else cleans.
+    owned: bool,
+    mutable: bool,
+}
+
+pub type Env: key {
+    vars: List[Var],
+    states: List[State],
+    dead: bool,
+    /// Variables below this belong to the code around an isolated or bounded body.
+    floor: u64,
+    /// Variables a view, a loan or an iteration holds.
+    frozen: List[u64],
+    result: tree.Ty,
+    in_loop: bool,
+    /// What a `break` out of the innermost loop carries, if it is a `loop`, and the
+    /// states the loop began with.
+    carried: Option[tree.Ty],
+    entry: List[State],
+    exits: List[List[State]],
+}
+
+pub type Refused = Refused(String)
+
+type Checked = Result[(), Refused]
+
+type Item {
+    id: u64,
+    ty: tree.Ty,
+    owned: bool,
+}
+
+pub fn root_env(params: List[tree.Param], result: tree.Ty) -> Env {
+    let mut env = Env(
+        vars: [],
+        states: [],
+        dead: false,
+        floor: 0,
+        frozen: [],
+        result: clone(result),
+        in_loop: false,
+        carried: None,
+        entry: [],
+        exits: [],
+    )
+    for p in params {
+        declare(mut env, p.id, p.ty, p.mode == tree.Give, p.mode == tree.Lend)
+    }
+    env
+}
+
+pub fn declare(mut env: Env, id: u64, t: tree.Ty, owned: bool, mutable: bool) {
+    list.push(mut env.vars, Var(id: id, ty: clone(t), owned: owned, mutable: mutable))
+    list.push(mut env.states, Live)
+}
+
+pub fn find(env: Env, id: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(env.vars) {
+        if env.vars[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// Whether the code at this point may move, assign or lend the variable at `i`.
+pub fn free(env: Env, i: u64) -> bool {
+    i >= env.floor && !list.contains(env.frozen, env.vars[i].id)
+}
+
+pub fn leave(mut env: Env, base: u64) {
+    list.truncate(mut env.vars, base)
+    list.truncate(mut env.states, base)
+}
+
+/// The environment an isolated or bounded body starts in.
+pub fn apart(env: Env, isolated: bool, t: tree.Ty) -> Env {
+    let mut inner = clone(env)
+    inner.floor = list.len(env.vars)
+    inner.in_loop = false
+    if isolated {
+        inner.result = clone(t)
+    }
+    inner
+}
+
+fn joined(a: List[State], b: List[State]) -> List[State] {
+    let mut out: List[State] = []
+    for i in 0u64 .. list.len(a) {
+        list.push(
+            mut out,
+            if a[i] == b[i] {
+                a[i]
+            } else {
+                Maybe
+            },
+        )
+    }
+    out
+}
+
+fn refuse(why: String) -> Checked {
+    Error(Refused(clone(why)))
+}
+
+fn need(ok: bool, why: String) -> Checked {
+    if ok {
+        Ok(())
+    } else {
+        refuse(why)
+    }
+}
+
+pub fn function(p: tree.Program, f: tree.Fun) -> bool {
+    let mut env = root_env(f.params, f.result)
+    f.body.op == tree.Block && f.body.ty == f.result && accepts(p, mut env, f.body)
+}
+
+/// A finalizer sees its resource as a view.
+pub fn cleaner_env(c: tree.Cleaner, kind: u64) -> Env {
+    root_env(
+        [tree.Param(id: c.self, ty: tree.ty(tree.Own(kind)), mode: tree.Look)],
+        tree.ty(tree.Unit),
+    )
+}
+
+pub fn cleaner(p: tree.Program, c: tree.Cleaner, kind: u64) -> bool {
+    let mut env = cleaner_env(c, kind)
+    c.body.op == tree.Block && c.body.ty.head == tree.Unit && accepts(p, mut env, c.body)
+}
+
+pub fn program(p: tree.Program) -> bool {
+    for f in p.funs {
+        if !function(p, f) {
+            return false
+        }
+    }
+    for i in 0u64 .. list.len(p.owns) {
+        if !cleaner(p, p.owns[i], i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn accepts(p: tree.Program, mut env: Env, n: tree.Node) -> bool {
+    match check(p, mut env, n) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+/// An operand that is consumed: a value made here, a moved variable, or a copy.
+fn give(p: tree.Program, mut env: Env, n: tree.Node) -> Checked {
+    check(p, mut env, n)?
+    need(!tree.path(n) || tree.traits(p, n.ty).copies, "a bare path would move")
+}
+
+/// An operand read in place, which holds its variable while its siblings run.
+fn look(p: tree.Program, mut env: Env, n: tree.Node) -> Checked {
+    check(p, mut env, n)?
+    if let tree.Take(_) = n.op {
+        return refuse("a read does not take")
+    }
+    if tree.path(n) && !tree.traits(p, n.ty).copies {
+        if let Some(id) = tree.root(n) {
+            list.push(mut env.frozen, id)
+        }
+    }
+    Ok(())
+}
+
+/// A place that is written: a live variable of ours that nothing holds.
+fn lend(p: tree.Program, mut env: Env, n: tree.Node) -> Result[u64, Refused] {
+    check(p, mut env, n)?
+    let Some(id) = tree.root(n) else {
+        return Error(Refused("not a place"))
+    }
+    let Some(i) = find(env, id) else {
+        return Error(Refused("unknown variable"))
+    }
+    need(env.vars[i].mutable && free(env, i) && writable(n), "not writable")?
+    Ok(id)
+}
+
+fn writable(n: tree.Node) -> bool {
+    if let tree.Window(..) = n.op {
+        return false
+    }
+    if tree.projects(n) {
+        if let tree.Own(_) = n.kids[0].ty.head {
+            return false
+        }
+        return writable(n.kids[0])
+    }
+    true
+}
+
+/// Every child in order; the first `looks` of them are read in place.
+fn operands(p: tree.Program, mut env: Env, n: tree.Node, looks: u64) -> Checked {
+    let base = list.len(env.frozen)
+    for i in 0u64 .. list.len(n.kids) {
+        need(!env.dead, "after an exit")?
+        if i < looks {
+            look(p, mut env, n.kids[i])?
+        } else {
+            give(p, mut env, n.kids[i])?
+        }
+    }
+    list.truncate(mut env.frozen, base)
+    Ok(())
+}
+
+pub fn is_int(t: tree.Ty) -> bool {
+    if let tree.Int(_) = t.head {
+        true
+    } else {
+        false
+    }
+}
+
+pub fn is_real(t: tree.Ty) -> bool {
+    if let tree.Real(_) = t.head {
+        true
+    } else {
+        false
+    }
+}
+
+pub fn is_own(t: tree.Ty) -> bool {
+    if let tree.Own(_) = t.head {
+        true
+    } else {
+        false
+    }
+}
+
+/// The types `match` takes apart.
+pub fn is_choice(t: tree.Ty) -> bool {
+    if let tree.Sum(_) = t.head {
+        return true
+    }
+    t.head == tree.Opt || t.head == tree.Res
+}
+
+pub fn is_record(t: tree.Ty) -> bool {
+    if let tree.Rec(_) = t.head {
+        return true
+    }
+    t.head == tree.Tup
+}
+
+pub fn width(t: tree.Ty) -> tree.Width {
+    if let tree.Int(w) = t.head {
+        w
+    } else {
+        tree.U64
+    }
+}
+
+fn wide(t: tree.Ty) -> bool {
+    t.head == tree.Int(tree.U64)
+}
+
+/// Whether every value of `from` is a value of `to`.
+pub fn contains(from: tree.Width, to: tree.Width) -> bool {
+    let (a, b) = (tree.bits(from), tree.bits(to))
+    if tree.signed(from) == tree.signed(to) {
+        a <= b
+    } else {
+        tree.signed(to) && a < b
+    }
+}
+
+/// Types with an order the drawn programs use.
+pub fn ordered(t: tree.Ty) -> bool {
+    is_int(t) || is_real(t) || t.head == tree.Text
+}
+
+fn arity(n: tree.Node, k: u64) -> Checked {
+    need(list.len(n.kids) == k, "wrong number of children")
+}
+
+fn alike(n: tree.Node, k: u64, t: tree.Ty) -> Checked {
+    arity(n, k)?
+    for kid in n.kids {
+        need(kid.ty == t, "an operand has another type")?
+    }
+    Ok(())
+}
+
+fn fields(n: tree.Node, want: List[tree.Ty]) -> Checked {
+    arity(n, list.len(want))?
+    for i in 0u64 .. list.len(want) {
+        need(n.kids[i].ty == want[i], "a part has another type")?
+    }
+    Ok(())
+}
+
+fn as_unit(n: tree.Node) -> bool {
+    n.ty.head == tree.Unit
+}
+
+fn block(n: tree.Node, t: tree.Ty) -> Checked {
+    need(n.op == tree.Block && n.ty == t, "a body")
+}
+
+/// Forms the language writes as a statement, never as an operand.
+pub fn statement(op: tree.Op) -> bool {
+    match op {
+        tree.Let(..)
+            | tree.Split(_)
+            | tree.Set
+            | tree.For(_)
+            | tree.Each(..)
+            | tree.While(_)
+            | tree.Assert
+            | tree.Mark
+            | tree.Push
+            | tree.Append => true,
+        tree.Word(_)
+            | tree.Chars(_)
+            | tree.Nothing
+            | tree.Local(_)
+            | tree.Field(_)
+            | tree.At
+            | tree.Window(..)
+            | tree.Take(_)
+            | tree.Clone
+            | tree.Calc(_)
+            | tree.Wrap(_)
+            | tree.Maybe(_)
+            | tree.Bit(_)
+            | tree.ShiftLeft
+            | tree.ShiftRight
+            | tree.Least
+            | tree.Negate
+            | tree.Flip
+            | tree.Order(_)
+            | tree.Both
+            | tree.Either
+            | tree.Convert(_)
+            | tree.TryNarrow
+            | tree.Root
+            | tree.Fused
+            | tree.FromBits
+            | tree.ToBits
+            | tree.Whole
+            | tree.Make
+            | tree.Variant(_)
+            | tree.Items
+            | tree.Open(_)
+            | tree.Block
+            | tree.Swap
+            | tree.If
+            | tree.Match(..)
+            | tree.Loop
+            | tree.Break
+            | tree.Continue
+            | tree.Return
+            | tree.Fail(_)
+            | tree.Call(_)
+            | tree.Unwrap
+            | tree.Try
+            | tree.Len
+            | tree.Pop
+            | tree.Show
+            | tree.Isolate(_)
+            | tree.Bound(_) => false,
+    }
+}
+
+pub fn check(p: tree.Program, mut env: Env, n: tree.Node) -> Checked {
+    let t = view n.ty
+    match n.op {
+        tree.Word(_) => need(is_int(t) || is_real(t) || t.head == tree.Bool, "a word"),
+        tree.Chars(_) => need(t.head == tree.Text, "chars"),
+        tree.Nothing => need(as_unit(n), "nothing"),
+        tree.Local(id) => {
+            let Some(i) = find(env, id) else {
+                return refuse("unknown variable")
+            }
+            need(env.vars[i].ty == t && env.states[i] == Live, "not live")
+        },
+        tree.Take(id) => {
+            let Some(i) = find(env, id) else {
+                return refuse("unknown variable")
+            }
+            need(env.vars[i].ty == t && env.states[i] == Live, "not live")?
+            need(env.vars[i].owned && free(env, i), "not ours to move")?
+            need(!tree.traits(p, t).copies, "a copy is written bare")?
+            env.states[i] = Moved
+            Ok(())
+        },
+        tree.Field(k) => {
+            arity(n, 1)?
+            let from = view n.kids[0].ty
+            need(is_record(from) || is_own(from), "fields")?
+            let of = tree.parts(p, from, 0)
+            need(k < list.len(of) && of[k] == t, "a field")?
+            operands(p, mut env, n, 1)
+        },
+        tree.At => {
+            arity(n, 2)?
+            need(n.kids[0].ty == tree.of(tree.Seq, clone(t)) && wide(n.kids[1].ty), "an element")?
+            operands(p, mut env, n, 1)
+        },
+        tree.Window(..) => {
+            alike(n, 1, t)?
+            need(t.head == tree.Seq, "a window")?
+            operands(p, mut env, n, 1)
+        },
+        tree.Clone => {
+            alike(n, 1, t)?
+            need(tree.traits(p, t).clones, "a clone")?
+            operands(p, mut env, n, 1)
+        },
+        tree.Calc(c) => {
+            alike(n, 2, t)?
+            need(is_int(t) || is_real(t) && c != tree.Rem, "arithmetic")?
+            need(!fails(n), "a constant that fails")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Wrap(c) => {
+            alike(n, 2, t)?
+            need(is_int(t) && c != tree.Div && c != tree.Rem, "wrapping")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Maybe(_) => {
+            need(t.head == tree.Opt && is_int(t.of[0]), "checked")?
+            alike(n, 2, t.of[0])?
+            operands(p, mut env, n, 0)
+        },
+        tree.Bit(_) | tree.ShiftLeft | tree.ShiftRight => {
+            alike(n, 2, t)?
+            need(is_int(t), "bits")?
+            need(!fails(n), "a constant that fails")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Least => {
+            alike(n, 2, t)?
+            need(is_int(t) || is_real(t), "least")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Negate => {
+            alike(n, 1, t)?
+            need(is_int(t) && tree.signed(width(t)) || is_real(t), "negate")?
+            need(!fails(n), "a constant that fails")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Flip => {
+            alike(n, 1, t)?
+            need(is_int(t) || t.head == tree.Bool, "flip")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Order(c) => {
+            arity(n, 2)?
+            let of = view n.kids[0].ty
+            need(t.head == tree.Bool && of == n.kids[1].ty, "order")?
+            let same = c == tree.Eq || c == tree.Ne
+            need(ordered(of) || same && tree.traits(p, of).compares, "order")?
+            operands(p, mut env, n, 2)
+        },
+        tree.Both | tree.Either => {
+            alike(n, 2, t)?
+            need(t.head == tree.Bool, "logic")?
+            give(p, mut env, n.kids[0])?
+            need(!env.dead, "after an exit")?
+            let skipped = clone(env.states)
+            give(p, mut env, n.kids[1])?
+            env.states = if env.dead {
+                skipped
+            } else {
+                joined(skipped, env.states)
+            }
+            env.dead = false
+            Ok(())
+        },
+        tree.Convert(c) => {
+            arity(n, 1)?
+            need(is_int(t) && is_int(n.kids[0].ty) && t != n.kids[0].ty, "convert")?
+            let (from, to) = (width(n.kids[0].ty), width(t))
+            let fits = match c {
+                tree.Widen => contains(from, to),
+                tree.Truncate => tree.bits(to) <= tree.bits(from),
+                tree.Narrow => !contains(from, to),
+            }
+            need(fits, "convert widths")?
+            need(!fails(n), "a constant that fails")?
+            operands(p, mut env, n, 0)
+        },
+        tree.TryNarrow => {
+            arity(n, 1)?
+            need(t.head == tree.Opt && is_int(t.of[0]) && is_int(n.kids[0].ty), "try narrow")?
+            need(!contains(width(n.kids[0].ty), width(t.of[0])), "try narrow widths")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Root => {
+            alike(n, 1, t)?
+            need(is_real(t), "root")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Fused => {
+            alike(n, 3, t)?
+            need(is_real(t), "fused")?
+            operands(p, mut env, n, 0)
+        },
+        tree.FromBits => {
+            arity(n, 1)?
+            need(is_real(t) && n.kids[0].ty == raw(t), "from bits")?
+            operands(p, mut env, n, 0)
+        },
+        tree.ToBits => {
+            arity(n, 1)?
+            need(is_real(n.kids[0].ty) && t == raw(n.kids[0].ty), "to bits")?
+            need(!settled(n.kids[0]), "the bits of a constant")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Whole => {
+            arity(n, 1)?
+            need(is_int(t) && is_real(n.kids[0].ty), "to int")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Make => {
+            need(is_record(t), "make")?
+            fields(n, tree.parts(p, t, 0))?
+            operands(p, mut env, n, 0)
+        },
+        tree.Variant(v) => {
+            need(is_choice(t) && v < tree.variants(p, t), "variant")?
+            fields(n, tree.parts(p, t, v))?
+            operands(p, mut env, n, 0)
+        },
+        tree.Items => {
+            need(t.head == tree.Seq, "items")?
+            alike(n, list.len(n.kids), t.of[0])?
+            operands(p, mut env, n, 0)
+        },
+        tree.Open(_) => {
+            need(is_own(t), "open")?
+            fields(n, tree.parts(p, t, 0))?
+            operands(p, mut env, n, 0)
+        },
+        tree.Block => {
+            let base = list.len(env.vars)
+            let count = list.len(n.kids)
+            need(count > 0 || as_unit(n), "an empty block")?
+            for i in 0u64 .. count {
+                need(!env.dead, "after an exit")?
+                let k = view n.kids[i]
+                if i + 1 == count {
+                    need(
+                        if statement(k.op) {
+                            as_unit(n)
+                        } else {
+                            k.ty == t
+                        },
+                        "a block's value",
+                    )?
+                    give(p, mut env, k)?
+                } else {
+                    need(as_unit(k) || tree.traits(p, k.ty).copies && !tree.path(k), "a statement")?
+                    check(p, mut env, k)?
+                }
+            }
+            leave(mut env, base)
+            Ok(())
+        },
+        tree.Let(id, mutable) => {
+            arity(n, 1)?
+            need(as_unit(n) && find(env, id) == None, "let")?
+            give(p, mut env, n.kids[0])?
+            need(!env.dead, "let of an exit")?
+            declare(mut env, id, n.kids[0].ty, true, mutable)
+            Ok(())
+        },
+        tree.Split(ids) => {
+            arity(n, 1)?
+            let from = view n.kids[0].ty
+            need(as_unit(n) && (is_record(from) || is_own(from)), "split")?
+            need(!tree.path(n.kids[0]), "split of a path")?
+            let of = tree.parts(p, from, 0)
+            need(list.len(of) == list.len(ids) && list.len(of) > 0, "split parts")?
+            give(p, mut env, n.kids[0])?
+            need(!env.dead, "split of an exit")?
+            for i in 0u64 .. list.len(ids) {
+                if ids[i] != tree.OMITTED {
+                    need(find(env, ids[i]) == None, "split name")?
+                    declare(mut env, ids[i], of[i], true, false)
+                }
+            }
+            Ok(())
+        },
+        tree.Set => {
+            arity(n, 2)?
+            need(as_unit(n) && n.kids[0].ty == n.kids[1].ty, "set")?
+            if let tree.Local(id) = n.kids[0].op {
+                give(p, mut env, n.kids[1])?
+                need(!env.dead, "set to an exit")?
+                let Some(i) = find(env, id) else {
+                    return refuse("unknown variable")
+                }
+                need(env.vars[i].ty == n.kids[0].ty, "set")?
+                need(env.vars[i].mutable && free(env, i), "not writable")?
+                env.states[i] = Live
+                return Ok(())
+            }
+            let id = lend(p, mut env, n.kids[0])?
+            let base = list.len(env.frozen)
+            list.push(mut env.frozen, id)
+            give(p, mut env, n.kids[1])?
+            list.truncate(mut env.frozen, base)
+            need(!env.dead, "set to an exit")
+        },
+        tree.Swap => {
+            alike(n, 2, t)?
+            exclusive(p, mut env, n)
+        },
+        tree.Push => {
+            arity(n, 2)?
+            need(as_unit(n) && n.kids[0].ty == tree.of(tree.Seq, clone(n.kids[1].ty)), "push")?
+            exclusive(p, mut env, n)
+        },
+        tree.Pop => {
+            arity(n, 1)?
+            need(t.head == tree.Opt && n.kids[0].ty == tree.of(tree.Seq, clone(t.of[0])), "pop")?
+            exclusive(p, mut env, n)
+        },
+        tree.Append => {
+            alike(n, 2, tree.ty(tree.Text))?
+            need(as_unit(n), "append")?
+            exclusive(p, mut env, n)
+        },
+        tree.If => {
+            arity(n, 3)?
+            need(n.kids[0].ty.head == tree.Bool, "if")?
+            block(n.kids[1], t)?
+            block(n.kids[2], t)?
+            give(p, mut env, n.kids[0])?
+            need(!env.dead, "a condition that exits")?
+            let before = clone(env.states)
+            let mut after: Option[List[State]] = None
+            for i in 1u64 .. 3 {
+                start(mut env, before)
+                check(p, mut env, n.kids[i])?
+                after = merged(take after, env)
+            }
+            settle(mut env, take after, before)
+            Ok(())
+        },
+        tree.Match(binds, takes) => matched(p, mut env, n, binds, takes),
+        tree.For(id) => {
+            arity(n, 3)?
+            let of = view n.kids[0].ty
+            need(as_unit(n) && is_int(of) && n.kids[1].ty == of, "for")?
+            for i in 0u64 .. 2 {
+                give(p, mut env, n.kids[i])?
+                need(!env.dead, "after an exit")?
+            }
+            let item = Item(id: id, ty: clone(of), owned: true)
+            looped(p, mut env, None, n.kids[2], Some(take item), None, true)
+        },
+        tree.Each(id, takes) => {
+            arity(n, 2)?
+            need(as_unit(n) && n.kids[0].ty.head == tree.Seq, "each")?
+            let of = view n.kids[0].ty.of[0]
+            let base = list.len(env.frozen)
+            if takes {
+                need(!tree.path(n.kids[0]), "each takes a value")?
+                give(p, mut env, n.kids[0])?
+            } else {
+                look(p, mut env, n.kids[0])?
+            }
+            need(!env.dead, "after an exit")?
+            let owned = takes || tree.traits(p, of).copies
+            let item = Item(id: id, ty: clone(of), owned: owned)
+            looped(p, mut env, None, n.kids[1], Some(take item), None, true)?
+            list.truncate(mut env.frozen, base)
+            Ok(())
+        },
+        tree.While(_) => {
+            arity(n, 2)?
+            need(as_unit(n) && n.kids[0].ty.head == tree.Bool, "while")?
+            looped(p, mut env, Some(clone(n.kids[0])), n.kids[1], None, None, true)
+        },
+        tree.Loop => {
+            arity(n, 1)?
+            looped(p, mut env, None, n.kids[0], None, Some(clone(t)), false)
+        },
+        tree.Break => {
+            arity(n, 1)?
+            need(env.in_loop && carries(env, n.kids[0]), "break")?
+            give(p, mut env, n.kids[0])?
+            need(!env.dead, "after an exit")?
+            let mut out = clone(env.states)
+            list.truncate(mut out, list.len(env.entry))
+            list.push(mut env.exits, take out)
+            env.dead = true
+            Ok(())
+        },
+        tree.Continue => {
+            arity(n, 0)?
+            need(env.in_loop && restored(env), "continue")?
+            env.dead = true
+            Ok(())
+        },
+        tree.Return => {
+            alike(n, 1, env.result)?
+            give(p, mut env, n.kids[0])?
+            env.dead = true
+            Ok(())
+        },
+        tree.Fail(_) => {
+            arity(n, 0)?
+            env.dead = true
+            Ok(())
+        },
+        tree.Assert => {
+            alike(n, 1, tree.ty(tree.Bool))?
+            need(as_unit(n), "assert")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Mark => {
+            alike(n, 1, tree.int(tree.U64))?
+            need(as_unit(n), "mark")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Call(i) => called(p, mut env, n, i),
+        tree.Unwrap => {
+            alike(n, 1, tree.of(tree.Opt, clone(t)))?
+            operands(p, mut env, n, 0)
+        },
+        tree.Try => {
+            alike(n, 1, tree.of(tree.Res, clone(t)))?
+            need(env.result.head == tree.Res, "try")?
+            operands(p, mut env, n, 0)
+        },
+        tree.Len => {
+            arity(n, 1)?
+            let from = n.kids[0].ty.head
+            need(wide(t) && (from == tree.Seq || from == tree.Text), "len")?
+            operands(p, mut env, n, 1)
+        },
+        tree.Show => {
+            arity(n, 1)?
+            let from = view n.kids[0].ty
+            need(t.head == tree.Text, "show")?
+            need(is_int(from) || from.head == tree.Bool || from.head == tree.Text, "show")?
+            operands(p, mut env, n, 1)
+        },
+        tree.Isolate(_) => {
+            alike(n, 2, t)?
+            block(n.kids[0], t)?
+            let mut inner = apart(env, true, t)
+            check(p, mut inner, n.kids[0])?
+            give(p, mut env, n.kids[1])
+        },
+        tree.Bound(_) => {
+            alike(n, 2, t)?
+            block(n.kids[0], t)?
+            let mut inner = apart(env, false, t)
+            check(p, mut inner, n.kids[0])?
+            give(p, mut env, n.kids[1])
+        },
+    }
+}
+
+/// The first child is written, so nothing after it may touch its variable.
+fn exclusive(p: tree.Program, mut env: Env, n: tree.Node) -> Checked {
+    let id = lend(p, mut env, n.kids[0])?
+    for i in 1u64 .. list.len(n.kids) {
+        need(!mentions(n.kids[i], id), "a lent variable")?
+        give(p, mut env, n.kids[i])?
+    }
+    need(!env.dead, "after an exit")
+}
+
+pub fn mentions(n: tree.Node, id: u64) -> bool {
+    tree.uses(
+        n,
+        fn(op: tree.Op) -> bool {
+            op == tree.Local(id) || op == tree.Take(id)
+        },
+    )
+}
+
+fn called(p: tree.Program, mut env: Env, n: tree.Node, i: u64) -> Checked {
+    need(i < list.len(p.funs), "call")?
+    let f = view p.funs[i]
+    need(f.result == n.ty, "call result")?
+    arity(n, list.len(f.params))?
+    let base = list.len(env.frozen)
+    for k in 0u64 .. list.len(f.params) {
+        need(!env.dead, "after an exit")?
+        need(f.params[k].ty == n.kids[k].ty, "an argument")?
+        match f.params[k].mode {
+            tree.Give => give(p, mut env, n.kids[k])?,
+            tree.Look => look(p, mut env, n.kids[k])?,
+            tree.Lend => {
+                let id = lend(p, mut env, n.kids[k])?
+                for j in 0u64 .. list.len(n.kids) {
+                    need(j == k || !mentions(n.kids[j], id), "a lent variable")?
+                }
+                list.push(mut env.frozen, id)
+            },
+        }
+    }
+    list.truncate(mut env.frozen, base)
+    Ok(())
+}
+
+fn raw(t: tree.Ty) -> tree.Ty {
+    tree.int(
+        if t.head == tree.Real(true) {
+            tree.U64
+        } else {
+            tree.U32
+        },
+    )
+}
+
+fn start(mut env: Env, before: List[State]) {
+    env.states = clone(before)
+    env.dead = false
+}
+
+fn merged(take after: Option[List[State]], env: Env) -> Option[List[State]] {
+    if env.dead {
+        return after
+    }
+    match after {
+        Some(s) => Some(joined(s, env.states)),
+        None => Some(clone(env.states)),
+    }
+}
+
+fn settle(mut env: Env, take after: Option[List[State]], before: List[State]) {
+    match after {
+        Some(take s) => {
+            env.states = s
+            env.dead = false
+        },
+        None => {
+            env.states = clone(before)
+            env.dead = true
+        },
+    }
+}
+
+fn matched(
+    p: tree.Program,
+    mut env: Env,
+    n: tree.Node,
+    binds: List[List[u64]],
+    takes: bool,
+) -> Checked {
+    need(list.len(n.kids) > 0 && is_choice(n.kids[0].ty), "match")?
+    let of = view n.kids[0].ty
+    let count = tree.variants(p, of)
+    arity(n, count + 1)?
+    need(list.len(binds) == count, "match arms")?
+    let base = list.len(env.frozen)
+    let mut whole: Option[u64] = None
+    if takes && tree.path(n.kids[0]) {
+        check(p, mut env, n.kids[0])?
+        let tree.Local(id) = n.kids[0].op else {
+            return refuse("only a whole variable is taken apart")
+        }
+        let Some(i) = find(env, id) else {
+            return refuse("unknown variable")
+        }
+        need(env.vars[i].owned && free(env, i), "not ours to take apart")?
+        whole = Some(i)
+        list.push(mut env.frozen, id)
+    } else {
+        look(p, mut env, n.kids[0])?
+    }
+    need(!env.dead, "after an exit")?
+    let before = clone(env.states)
+    let mut after: Option[List[State]] = None
+    for v in 0u64 .. count {
+        start(mut env, before)
+        let parts = tree.parts(p, of, v)
+        need(list.len(binds[v]) == list.len(parts) && n.kids[v + 1].ty == n.ty, "an arm")?
+        let scope = list.len(env.vars)
+        for k in 0u64 .. list.len(parts) {
+            let copies = tree.traits(p, parts[k]).copies
+            need(find(env, binds[v][k]) == None, "an arm's name")?
+            declare(mut env, binds[v][k], parts[k], takes || copies, false)
+            if takes && !copies {
+                if let Some(i) = whole {
+                    env.states[i] = Moved
+                }
+            }
+        }
+        give(p, mut env, n.kids[v + 1])?
+        leave(mut env, scope)
+        after = merged(take after, env)
+    }
+    settle(mut env, take after, before)
+    list.truncate(mut env.frozen, base)
+    Ok(())
+}
+
+fn restored(env: Env) -> bool {
+    for i in 0u64 .. list.len(env.entry) {
+        if env.states[i] != env.entry[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Enters a loop's body, and gives back what the loop around it had.
+pub fn enter(mut env: Env, take carried: Option[tree.Ty]) {
+    env.entry = clone(env.states)
+    env.carried = carried
+    env.exits = []
+    env.in_loop = true
+}
+
+fn looped(
+    p: tree.Program,
+    mut env: Env,
+    take cond: Option[tree.Node],
+    inside: tree.Node,
+    take item: Option[Item],
+    take carried: Option[tree.Ty],
+    ends: bool,
+) -> Checked {
+    block(inside, tree.ty(tree.Unit))?
+    let outer = clone(env)
+    enter(mut env, take carried)
+    if let Some(c) = cond {
+        // A condition is not inside its loop, so no exit there may leave it.
+        env.in_loop = false
+        give(p, mut env, c)?
+        env.in_loop = true
+        need(!env.dead && restored(env), "a loop's condition")?
+    }
+    let base = list.len(env.vars)
+    if let Some(i) = item {
+        need(find(env, i.id) == None, "a loop's name")?
+        declare(mut env, i.id, i.ty, i.owned, false)
+    }
+    check(p, mut env, inside)?
+    leave(mut env, base)
+    need(env.dead || restored(env), "a loop must restore what it moves")?
+    let mut after: Option[List[State]] = if ends {
+        Some(clone(outer.states))
+    } else {
+        None
+    }
+    for e in env.exits {
+        after = match after {
+            Some(s) => Some(joined(s, e)),
+            None => Some(clone(e)),
+        }
+    }
+    env = outer
+    let before = clone(env.states)
+    settle(mut env, take after, before)
+    Ok(())
+}
+
+/// Whether a float is made of literals alone, which the compiler folds. A guarded
+/// operation has its operands in variables.
+fn settled(n: tree.Node) -> bool {
+    if let tree.Word(_) = n.op {
+        return true
+    }
+    if n.guard || list.is_empty(n.kids) || !is_real(n.ty) && words.constant(n) == None {
+        return false
+    }
+    for k in n.kids {
+        if !settled(k) {
+            return false
+        }
+    }
+    true
+}
+
+fn fails(n: tree.Node) -> bool {
+    if let Some(Error(_)) = words.constant(n) {
+        true
+    } else {
+        false
+    }
+}
+
+fn carries(env: Env, n: tree.Node) -> bool {
+    if let Some(t) = env.carried {
+        n.ty == t
+    } else {
+        n.op == tree.Nothing
+    }
+}

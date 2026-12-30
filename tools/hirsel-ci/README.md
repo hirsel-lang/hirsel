@@ -133,7 +133,7 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
   passes, incomplete runs and truncated reports fail. Checked refusals
   alone cannot pass. Git and gate output limits are 16 MiB stdout and
   4 MiB stderr per process. Overflow fails explicitly.
-  The compiler source, source-laws, read-source, check-library, format, core-diag, registry-check
+  The compiler source, read-source, check-library, format, core-diag, registry-check
   and cli-args suites also require one executed result for every declared
   test. The runner reads the staged manifests and lexes their test sources.
 * `dev plan BASE` and `dev run BASE` serve development before landing. See

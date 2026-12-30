@@ -39,7 +39,7 @@ flags. A control never contributes a positive verdict.
 
 The [differential driver](differential/main.hirsel) builds each program with
 Hirsel, Clang, GCC and Rust, and compares their answers and effects with the
-[reference meaning](gen_core.hirsel). Run it from a scratch directory. It reads
+[reference meaning](../programs/meaning.hirsel). Run it from a scratch directory. It reads
 and writes `cases/` there, so copy accepted files here yourself.
 
 ```sh
@@ -56,7 +56,7 @@ saved program again. [`mine programs`](../README.md#generated-programs) runs bot
 and writes speed shapes to `discovery-inputs/programs.jsonl`.
 
 `mine` reports a disagreement between engines, or a trapping guard that Clang
-removes and Hirsel still branches on. It then [reduces](reduce.hirsel) the program
+removes and Hirsel still branches on. It then [reduces](../programs/shrink.hirsel) the program
 while its answer, effects and finding hold, and pairs it with a control whose guard
 must stay. A kept guard is a lead, not a measured gain, so its status is Unknown.
 

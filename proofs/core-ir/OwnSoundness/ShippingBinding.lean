@@ -376,7 +376,7 @@ theorem anchor_refused_faults {c : AnchorCase} {k : Fault} (h : anchorVerdict c 
   rw [h] at haux
   exact ⟨reachable_of_faults haux, rejected_of_faults haux⟩
 
-/-! ## 2b. Field anchors for the source laws. -/
+/-! ## 2b. Field anchors for the field laws. -/
 
 open FieldBorrow
 
@@ -589,12 +589,12 @@ private def fieldLine (c : FieldCase) : String :=
   name ++ " " ++ result
 
 #eval show IO Unit from do
-  let law ← IO.FS.readFile "../../compiler/hirsel-source-laws/field_laws.hirsel"
+  let law ← IO.FS.readFile "../../compiler/hirsel-compiler/tests/field_laws.hirsel"
   let lines := (law.splitOn "\n").dropWhile fun l => !l.startsWith "fn field_cases()"
   let rows := ((lines.drop 1).takeWhile fun l => l.trimAscii.startsWith "#|").map fun l =>
     l.trimAscii.toString.drop 2 |>.toString
   unless rows == fieldCases.map fieldLine do
-    throw <| IO.userError "the source-laws field cases differ from ShippingBinding"
+    throw <| IO.userError "the field cases in the compiler tests differ from ShippingBinding"
 
 theorem field_rules (c : FieldCase) :
     (fieldAnchor c).check = (fieldVerdict c).1 := by

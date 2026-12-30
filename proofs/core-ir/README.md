@@ -83,7 +83,7 @@ from the entry of the body to the configuration `c`.
 | `FieldBorrow.partial_not_whole` | A valid direct partial signature in this fragment has mode 1, loan 3 and source 0. No write permission covers the root. |
 | `FieldBorrow.binding_valid_iff`, `binding_sound` | The boundary check succeeds exactly for valid bindings. Every valid binding gives an `Accepted` body with no reachable fault. |
 | `FieldBorrow.freeze_change`, `private_regroup` | A change in the freeze decision implies a different concrete contract in either direction. A local field borrow can become unsafe despite unchanged public part names. |
-| `ShippingBinding.field_cases_complete` | Every field case occurs in the list shared with the source laws. The kernel also checks that the list has no duplicates. |
+| `ShippingBinding.field_cases_complete` | Every field case occurs in the list shared with the compiler's field laws. The kernel also checks that the list has no duplicates. |
 | `ShippingBinding.field_rules`, `field_valid_iff` | The static rule for each field case agrees with the table. Absence of a static refusal is equivalent to validity of the supplied permissions. |
 | `ShippingBinding.field_accepted_sound`, `field_refused_faults` | Each field program with no expected fault is `Accepted` and fault-free. Each expected fault is reachable and implies `¬ Accepted`. |
 | `ShippingBinding.fail_path_accepted_sound`, `fail_path_refused_faults` | Failing-path cleanup CFG cases: accepted cases are `Accepted` and finalize exact-once on both normal and error paths; refused cases reach `.doubleDrop`/`.useAfterDrop` and are `¬ Accepted`. |
@@ -150,7 +150,7 @@ uses equality of labels and paths and makes no claim about cache implementation.
 ### Tested
 
 `shipping_field_cases` in
-[`field_laws.hirsel`](../../compiler/hirsel-source-laws/field_laws.hirsel)
+[`field_laws.hirsel`](../../compiler/hirsel-compiler/tests/field_laws.hirsel)
 exercises 35 source programs and one wire case. The Lean build compares the
 ordered case names and outcomes against `fieldVerdict`. A static refusal takes
 precedence over a fault in the unchecked program. With no static refusal,
