@@ -1355,3 +1355,196 @@ fn mark_refused_rejects_empty_kind(tasks: Tasks) waits {
     )
     assert(ok)
 }
+
+@test
+fn writer_content_length_chunk_prefix_status_and_field_boundaries() {
+    // content_length: 0 fast path, 1/2/3/4/18/19/20-digit DIGIT_PAIRS boundaries, and HeadTooLarge.
+    let cl_cases: Inline[
+        (u64, Bytes),
+        12,
+    ] = [
+        (0, b"Content-Length: 0\r\n"),
+        (1, b"Content-Length: 1\r\n"),
+        (9, b"Content-Length: 9\r\n"),
+        (10, b"Content-Length: 10\r\n"),
+        (42, b"Content-Length: 42\r\n"),
+        (99, b"Content-Length: 99\r\n"),
+        (100, b"Content-Length: 100\r\n"),
+        (999, b"Content-Length: 999\r\n"),
+        (1000, b"Content-Length: 1000\r\n"),
+        (999999999999999999, b"Content-Length: 999999999999999999\r\n"),
+        (1000000000000000000, b"Content-Length: 1000000000000000000\r\n"),
+        (18446744073709551615, b"Content-Length: 18446744073709551615\r\n"),
+    ]
+    for (n, want) in cl_cases {
+        let need = list.len(want)
+        let mut exact: Bytes = list.with_capacity(64)
+        let cap = list.capacity(exact)
+        let prefix = cap - need
+        list.fill(mut exact, prefix, b'p')
+        result.unwrap(std.http_writer.content_length(mut exact, n))
+        assert(list.slice(exact, prefix, list.len(exact)) == want)
+
+        let mut short: Bytes = list.with_capacity(64)
+        let short_prefix = list.capacity(short) - (need - 1)
+        list.fill(mut short, short_prefix, b'q')
+        let Error(HeadTooLarge(got_need)) = std.http_writer.content_length(mut short, n) else {
+            fail("content_length did not refuse tight buffer")
+        }
+        assert(got_need == short_prefix + need && list.len(short) == short_prefix)
+    }
+
+    // chunk_prefix: <16, <256, 3..16 hex digits, and capacity-growth fallback from cap 0.
+    let hex_cases: Inline[
+        (u64, Bytes),
+        14,
+    ] = [
+        (0, b"0\r\n"),
+        (1, b"1\r\n"),
+        (9, b"9\r\n"),
+        (10, b"a\r\n"),
+        (15, b"f\r\n"),
+        (16, b"10\r\n"),
+        (160, b"a0\r\n"),
+        (255, b"ff\r\n"),
+        (256, b"100\r\n"),
+        (4095, b"fff\r\n"),
+        (4096, b"1000\r\n"),
+        (65536, b"10000\r\n"),
+        (0x0123456789abcdef, b"123456789abcdef\r\n"),
+        (0xffffffffffffffff, b"ffffffffffffffff\r\n"),
+    ]
+    let mut reusable: Bytes = list.with_capacity(32)
+    for (n, want) in hex_cases {
+        std.http_writer.chunk_prefix(mut reusable, n)
+        assert(reusable == want)
+        let mut fresh: Bytes = list.new()
+        std.http_writer.chunk_prefix(mut fresh, n)
+        assert(fresh == want)
+    }
+
+    // status_line: custom 3-digit (HTTP/1.0 & HTTP/1.1), 4/5-digit fallback, and HeadTooLarge.
+    let status_cases: Inline[
+        (u8, u16, Bytes),
+        7,
+    ] = [
+        (0, 200, b"HTTP/1.0 200 OK\r\n"),
+        (1, 201, b"HTTP/1.1 201 \r\n"),
+        (0, 418, b"HTTP/1.0 418 \r\n"),
+        (1, 502, b"HTTP/1.1 502 \r\n"),
+        (1, 999, b"HTTP/1.1 999 \r\n"),
+        (1, 1000, b"HTTP/1.1 1000 \r\n"),
+        (0, 65535, b"HTTP/1.0 65535 \r\n"),
+    ]
+    for (ver, code, want) in status_cases {
+        let mut buf: Bytes = list.with_capacity(32)
+        result.unwrap(std.http_writer.status_line(mut buf, ver, code))
+        assert(buf == want)
+    }
+    let mut tight_status: Bytes = list.with_capacity(32)
+    let st_prefix = list.capacity(tight_status) - 14
+    list.fill(mut tight_status, st_prefix, b's')
+    let Error(HeadTooLarge(st_need)) = std.http_writer.status_line(mut tight_status, 1, 418) else {
+        fail("status_line did not refuse tight buffer")
+    }
+    assert(st_need == st_prefix + 15 && list.len(tight_status) == st_prefix)
+
+    // append_field: empty and non-empty values, exact fit and tight HeadTooLarge refusal.
+    let mut fld: Bytes = list.with_capacity(64)
+    let fcap = list.capacity(fld)
+    let fprefix = fcap - 13
+    list.fill(mut fld, fprefix, b'f')
+    let Error(
+        HeadTooLarge(fneed),
+    ) = std.http_writer.append_field(mut fld, b"X-Key", b"value") else {
+        fail("append_field did not refuse 1 byte short")
+    }
+    assert(fneed == fprefix + 14 && list.len(fld) == fprefix)
+    list.truncate(mut fld, fcap - 14)
+    result.unwrap(std.http_writer.append_field(mut fld, b"X-Key", b"value"))
+    assert(list.slice(fld, fcap - 14, list.len(fld)) == b"X-Key: value\r\n")
+    list.clear(mut fld)
+    result.unwrap(std.http_writer.append_field(mut fld, b"X-Empty", b""))
+    assert(fld == b"X-Empty: \r\n")
+}
+
+@test
+fn reply_error_until_refusal_wire_variants(n: Net, c: Clock) waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let until = At(c, deadline)
+    let cases: Inline[
+        (u16, Option[u64], Bytes),
+        9,
+    ] = [
+        (400, None, b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),
+        (
+            426,
+            Some(5),
+            b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            429,
+            None,
+            b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            429,
+            Some(0),
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            429,
+            Some(7),
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            429,
+            Some(42),
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            503,
+            Some(100),
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 100\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            503,
+            Some(9999),
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 9999\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            503,
+            Some(18446744073709551615),
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 18446744073709551615\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+    ]
+    for (status, retry_after, expected) in cases {
+        let (listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+        let mut l = take listener
+        let client = result.unwrap(host.connect(n, addr, until))
+        let server = result
+            .unwrap(std.net.accept_from(mut l, result.unwrap(net.local_addr(client)), until))
+        let (_sr, sw) = net.split(take server)
+        let mut w = take sw
+        result
+            .unwrap(std.http_writer.reply_error_until(
+            mut w,
+            status,
+            retry_after,
+            c,
+            deadline,
+            None,
+        ))
+        let _ = take w
+        let (cr, _cw) = net.split(take client)
+        let mut r = take cr
+        let mut got: Bytes = list.with_capacity(256)
+        loop {
+            let k = result.unwrap(host.recv_bounded(mut r, mut got, 256, until))
+            if k == 0 {
+                break
+            }
+        }
+        assert(got == expected)
+    }
+}

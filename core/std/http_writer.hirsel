@@ -11,34 +11,94 @@ pkg fn shared_bytes(body: SharedPayload) -> View[Bytes] in body noalloc {
     }
 }
 
+const HEX_DIGITS: Inline[
+    u8,
+    16,
+] = [b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f']
+
+fn make_hex_pairs() -> Inline[u16, 256] noalloc {
+    let mut pairs: Inline[u16, 256] = [0; 256]
+    for i in 0u64 .. 256 {
+        let hi: u16 = int.widen(HEX_DIGITS[i >> 4])
+        let lo: u16 = int.widen(HEX_DIGITS[i & 15])
+        pairs[i] = hi | (lo << 8u16)
+    }
+    pairs
+}
+
+const HEX_PAIRS: Inline[u16, 256] = make_hex_pairs()
+
+fn make_digit_pairs() -> Inline[u16, 100] noalloc {
+    let mut pairs: Inline[u16, 100] = [0; 100]
+    for i in 0u64 .. 100 {
+        let hi: u16 = int.widen(b'0' + int.truncate(i / 10))
+        let lo: u16 = int.widen(b'0' + int.truncate(i % 10))
+        pairs[i] = hi | (lo << 8u16)
+    }
+    pairs
+}
+
+const DIGIT_PAIRS: Inline[u16, 100] = make_digit_pairs()
+
+fn writer_word64(s: Bytes, at: u64) -> u64 noalloc {
+    let mut word = 0u64
+    for i in 0u64 .. 8 {
+        let b: u64 = int.widen(s[at + i])
+        word |= b << (i * 8)
+    }
+    word
+}
+
+const WORD_CL_0: u64 = writer_word64(b"Content-Length: ", 0)
+
+const WORD_CL_8: u64 = writer_word64(b"Content-Length: ", 8)
+
+const WORD_HTTP1_0: u64 = writer_word64(b"HTTP/1.0", 0)
+
+const WORD_HTTP1_1: u64 = writer_word64(b"HTTP/1.1", 0)
+
 pub fn chunk_prefix(mut out: Bytes, length: u64) {
     list.clear(mut out)
     append_chunk_prefix(mut out, length)
 }
 
 pkg fn append_chunk_prefix(mut out: Bytes, length: u64) {
+    if length < 16 {
+        if list.capacity(out) - list.len(out) < 3 {
+            list.reserve(mut out, 3)
+        }
+        let _ = list.push_within(mut out, HEX_DIGITS[length])
+        let _ = list.put_word_le_within(mut out, 0x0a0du16)
+        return
+    }
+    if length < 256 {
+        let pair: u32 = int.widen(HEX_PAIRS[length])
+        let word = pair | 0x0a0d0000u32
+        if !list.put_word_le_within(mut out, word) {
+            list.reserve(mut out, 4)
+            let _ = list.put_word_le_within(mut out, word)
+        }
+        return
+    }
     let mut buf: Inline[u8, 20] = [0; 20]
-    buf[18] = 13
-    buf[19] = 10
+    inline.set_word_le(mut buf, 18, 0x0a0du16)
     let mut start = 18u64
     let mut v = length
-    loop {
+    while v >= 256 {
+        start -= 2
+        inline.set_word_le(mut buf, start, HEX_PAIRS[v & 255])
+        v >>= 8
+    }
+    if v >= 16 {
+        start -= 2
+        inline.set_word_le(mut buf, start, HEX_PAIRS[v])
+    } else {
         start -= 1
-        let nib: u8 = int.truncate(v & 15)
-        buf[start] = if nib < 10 {
-            b'0' + nib
-        } else {
-            b'a' + (nib - 10)
-        }
-        v >>= 4
-        if v == 0 {
-            break
-        }
+        buf[start] = HEX_DIGITS[v]
     }
     if !bytebuf.append_inline(mut out, buf, start, 20) {
-        for i in start .. 20 {
-            list.push(mut out, buf[i])
-        }
+        list.reserve(mut out, 20 - start)
+        let _ = bytebuf.append_inline(mut out, buf, start, 20)
     }
 }
 
@@ -57,7 +117,7 @@ pub fn stream_data(
 
 /// Ends a chunk's data with its CRLF where the buffer has room for it. Returns the bytes added.
 pkg fn close_chunk(mut data: Bytes) -> u64 noalloc {
-    if bytebuf.append_within(mut data, string.as_bytes("\r\n")) {
+    if list.put_word_le_within(mut data, 0x0a0du16) {
         2
     } else {
         0
@@ -918,10 +978,29 @@ pub fn refusal_head(status: u16) -> String noalloc {
 }
 
 fn put(mut out: Inline[u8, 128], mut at: u64, text: Bytes) noalloc {
-    for b in text {
-        out[at] = b
-        at += 1
+    let n = list.len(text)
+    if n >= 16 {
+        let mut i = 0u64
+        while i + 16 < n {
+            let v: Simd[u8, 16] = list.lanes(text, i)
+            inline.set_lanes(mut out, at + i, v)
+            i += 16
+        }
+        let tail: Simd[u8, 16] = list.lanes(text, n - 16)
+        inline.set_lanes(mut out, at + n - 16, tail)
+    } else if n >= 8 {
+        inline.set_word_le(mut out, at, list.word_le::[u64](text, 0))
+        inline.set_word_le(mut out, at + n - 8, list.word_le::[u64](text, n - 8))
+    } else if n >= 4 {
+        inline.set_word_le(mut out, at, list.word_le::[u32](text, 0))
+        inline.set_word_le(mut out, at + n - 4, list.word_le::[u32](text, n - 4))
+    } else if n >= 2 {
+        inline.set_word_le(mut out, at, list.word_le::[u16](text, 0))
+        inline.set_word_le(mut out, at + n - 2, list.word_le::[u16](text, n - 2))
+    } else if n == 1 {
+        out[at] = text[0]
     }
+    at += n
 }
 
 pkg fn refusal_wire(
@@ -934,17 +1013,34 @@ pkg fn refusal_wire(
     put(mut out, mut at, string.as_bytes(refusal_head(status)))
     if status == 429 || status == 503 {
         if let Some(seconds) = retry_after_s {
-            let mut digits: Inline[u8, 64] = [0; 64]
-            let start = int.radix_digits(seconds, 10, mut digits)
-            put(mut out, mut at, b"Retry-After: ")
-            put(mut out, mut at, bytebuf.view_inline(digits, start, 64))
-            put(mut out, mut at, b"\r\n")
+            if seconds == 0 {
+                put(mut out, mut at, b"Retry-After: 0\r\n")
+            } else {
+                put(mut out, mut at, b"Retry-After: ")
+                let mut buf: Inline[u8, 24] = [0; 24]
+                inline.set_word_le(mut buf, 22, 0x0a0du16)
+                let mut start = 22u64
+                let mut v = seconds
+                while v >= 100 {
+                    let rem = v % 100
+                    v /= 100
+                    start -= 2
+                    inline.set_word_le(mut buf, start, DIGIT_PAIRS[rem])
+                }
+                start -= 2
+                inline.set_word_le(mut buf, start, DIGIT_PAIRS[v])
+                if v < 10 {
+                    start += 1
+                }
+                put(mut out, mut at, bytebuf.view_inline(buf, start, 24))
+            }
         }
     }
     if close {
-        put(mut out, mut at, b"Connection: close\r\n")
+        put(mut out, mut at, b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+    } else {
+        put(mut out, mut at, b"Content-Length: 0\r\n\r\n")
     }
-    put(mut out, mut at, b"Content-Length: 0\r\n\r\n")
     at
 }
 
@@ -1015,7 +1111,10 @@ pub fn append_field(mut out: Bytes, name: Bytes, value: Bytes) -> Result[(), htt
         return Error(HeaderInvalid)
     }
     head_room(out, int.saturating_add(int.saturating_add(list.len(name), list.len(value)), 4))?
-    bytebuf.write(mut out, "\(name): \(value)\r\n")
+    let _ = list.append_within(mut out, name)
+    let _ = list.put_word_le_within(mut out, 0x203au16)
+    let _ = list.append_within(mut out, value)
+    let _ = list.put_word_le_within(mut out, 0x0a0du16)
     Ok(())
 }
 
@@ -1024,16 +1123,28 @@ pub fn head_text(mut out: Bytes, s: String) -> Result[(), http.ResponseError] {
 }
 
 fn decimal(mut out: Bytes, n: u64, width: u64) -> Result[(), http.ResponseError] noalloc {
-    let mut digits: Inline[u8, 64] = [0; 64]
-    let mut start = int.radix_digits(n, 10, mut digits)
-    while 64 - start < width {
+    let mut digits: Inline[u8, 24] = [0; 24]
+    let mut start = 24u64
+    let mut v = n
+    while v >= 100 {
+        let rem = v % 100
+        v /= 100
+        start -= 2
+        inline.set_word_le(mut digits, start, DIGIT_PAIRS[rem])
+    }
+    start -= 2
+    inline.set_word_le(mut digits, start, DIGIT_PAIRS[v])
+    if v < 10 {
+        start += 1
+    }
+    while 24 - start < width && start > 0 {
         start -= 1
         digits[start] = b'0'
     }
-    if bytebuf.append_inline(mut out, digits, start, 64) {
+    if bytebuf.append_inline(mut out, digits, start, 24) {
         Ok(())
     } else {
-        Error(HeadTooLarge(int.saturating_add(list.len(out), 64 - start)))
+        Error(HeadTooLarge(int.saturating_add(list.len(out), 24 - start)))
     }
 }
 
@@ -1080,6 +1191,28 @@ pub fn status_line(mut out: Bytes, version: u8, status: u16) -> Result[(), http.
             "HTTP/1.1 416 Range Not Satisfiable\r\n"
         },
         _ => {
+            if status < 1000 {
+                let mut buf: Inline[u8, 16] = [0; 16]
+                inline.set_word_le(
+                    mut buf,
+                    0,
+                    if version == 0 {
+                        WORD_HTTP1_0
+                    } else {
+                        WORD_HTTP1_1
+                    },
+                )
+                buf[8] = b' '
+                let s: u64 = int.widen(status)
+                buf[9] = b'0' + int.truncate(s / 100)
+                inline.set_word_le(mut buf, 10, DIGIT_PAIRS[s % 100])
+                inline.set_word_le(mut buf, 12, 0x0d20u16)
+                buf[14] = 10
+                if bytebuf.append_inline(mut out, buf, 0, 15) {
+                    return Ok(())
+                }
+                return Error(HeadTooLarge(int.saturating_add(list.len(out), 15)))
+            }
             head_text(
                 mut out,
                 if version == 0 {
@@ -1096,22 +1229,34 @@ pub fn status_line(mut out: Bytes, version: u8, status: u16) -> Result[(), http.
 }
 
 pub fn content_length(mut out: Bytes, n: u64) -> Result[(), http.ResponseError] {
-    let mut buf: Inline[u8, 24] = [0; 24]
-    buf[22] = 13
-    buf[23] = 10
-    let mut start = 22u64
-    let mut v = n
-    loop {
-        start -= 1
-        buf[start] = b'0' + int.truncate(v % 10)
-        v /= 10
-        if v == 0 {
-            break
+    if n == 0 {
+        if !list.append_within(mut out, b"Content-Length: 0\r\n") {
+            return Error(HeadTooLarge(int.saturating_add(list.len(out), 19)))
         }
+        return Ok(())
     }
-    head_room(out, 16 + (24 - start))?
-    list.append(mut out, string.as_bytes("Content-Length: "))
-    let _ = bytebuf.append_inline(mut out, buf, start, 24)
+    let mut buf: Inline[u8, 40] = [0; 40]
+    inline.set_word_le(mut buf, 38, 0x0a0du16)
+    let mut start = 38u64
+    let mut v = n
+    while v >= 100 {
+        let rem = v % 100
+        v /= 100
+        start -= 2
+        inline.set_word_le(mut buf, start, DIGIT_PAIRS[rem])
+    }
+    start -= 2
+    inline.set_word_le(mut buf, start, DIGIT_PAIRS[v])
+    if v < 10 {
+        start += 1
+    }
+    let head = start - 16
+    inline.set_word_le(mut buf, head, WORD_CL_0)
+    inline.set_word_le(mut buf, head + 8, WORD_CL_8)
+    let need = 40 - head
+    if !bytebuf.append_inline(mut out, buf, head, 40) {
+        return Error(HeadTooLarge(int.saturating_add(list.len(out), need)))
+    }
     Ok(())
 }
 
