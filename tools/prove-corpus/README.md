@@ -6,6 +6,11 @@
 Hirsel, and as the Lean the translator wrote for it. The two must return the same value or fail
 for the same reason. The compiled program is the reference.
 
+The functions of `corpus/memory.hirsel` run in a second program, whose memory is so small that many
+of their requests are refused. Each returns what memory answered, in order, in front of its result.
+Lean is given those answers and must then return the same result, so the comparison covers what the
+program does after a refusal, and which requests it makes.
+
 Functions in `corpus/refused.hirsel` must be refused. A new construct needs a function here; the
 runner finds the functions and their input types itself.
 
@@ -18,7 +23,8 @@ module `prove_translate`, `wire.hirsel` as `wire` and `runner.hirsel` as `main`,
 `Dir("out")`. When building, bind `root` to the workspace to read, `store` to the package store,
 `checkout` to this repository and `out_dir` to an empty directory, called OUT below.
 
-- `runner corpus` writes to OUT: the inputs in `data/cases.txt`, a Hirsel program in `real/` and
+- `runner corpus` writes to OUT: the inputs in `data/cases.txt` and `tight_data/cases.txt`, the Hirsel
+  programs `real/` and `tight/`, which differ only in their memory limit, and
   one Lean file for each module in `lean/`. It translates each function twice and fails if the two
   texts differ.
 - `runner compare REAL LEAN…` compares what the two sides printed and lists every difference.
@@ -33,3 +39,8 @@ module `prove_translate`, `wire.hirsel` as `wire` and `runner.hirsel` as `main`,
 4. For each file, in `tools/lean`:
    `lake env lean --run OUT/lean/Corpus_seq.lean OUT/data/cases.txt > OUT/data/lean_seq.txt`
 5. `runner compare data/real.txt data/lean_seq.txt …`, with every Lean result listed.
+6. The same for the program with little memory, in `OUT/tight` with `root=OUT/tight_data`. Lean also
+   reads the real results here:
+   `lake env lean --run OUT/lean/Corpus_memory.lean OUT/tight_data/cases.txt OUT/tight_data/real.txt > OUT/tight_data/lean.txt`,
+   then `runner compare tight_data/real.txt tight_data/lean.txt`. This fails if memory was never
+   refused.
