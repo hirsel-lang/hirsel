@@ -891,8 +891,12 @@ large waiting send therefore holds back every smaller one behind it; a program t
 small items to pass a large one sends them on another connection. Room a shared receive
 reserved ([NET-20](net.md#net-20-shared-receives)) has a place in this order as a waiting
 send has, and only a send of the unit that reserved it takes that place.
-`conn.try_send(c, take x) -> Result[(), SendError[T]]` decides as `send` does, but never
-waits and is not a cancellation point: it returns `Full(x)` where `send` would wait.
+`conn.try_send(c, take x) -> Result[(), ConnSendError[T]] nofail`, where `ConnSendError[T] =
+Full(T) | Closed(T) | TooLarge(T)`, decides as `send` does, but never waits, never fails and
+is not a cancellation point: it returns `Full(x)` where `send` would wait and `TooLarge(x)`
+where `send` would fail with `Bounds`. An item returned as `TooLarge` fits no later room of
+that connection, so sending it again cannot succeed. A refused item keeps its charge where
+it was charged and leaves nothing charged to the connection.
 
 `conn.receive(i) -> Result[T, InboxError] waits`, where `InboxError = Closed |
 Capacity(Capacity)`, takes the item at the front of the queue. It admits the item's content
