@@ -6,7 +6,7 @@
 // Malformed input, or an application that changes anything no proved
 // rewrite claims, fails.
 
-// `Fold` replaces a binary, comparison or pure bit-count call with the constant it computes,
+// `Fold` replaces a binary, comparison, bit count or float operation with the constant it computes,
 // `Unchecked` drops the overflow continuation of a word `+ - *`, `Decide`
 // turns a branch on a constant into a jump, and `Exchange` swaps
 // instruction `inst` with the next one in its block.
@@ -776,48 +776,32 @@ pkg fn rw_simplify(base: ir.Body) -> Result[Simplified, ir.Invalid] {
                 }
                 ir.Call(call: call) => {
                     let row = base.calls[int.widen(call.id)]
-                    let p = if block_has_info && has_bits {
-                        if let Some(op) = machine.inline_bit_count(base, k) {
-                            if op == machine.SwapBytes {
-                                None
-                            } else if let ir.ByValue(arg) = base.args[int.widen(row.args.start)] {
-                                let idx = ir.value_name(arg)
-                                if set[idx] == known_tag {
-                                    Some(Fold(inst: k, bits: rw_bit_count(op, bits[idx])))
-                                } else {
-                                    None
-                                }
+                    let mut known = block_has_info
+                        && has_bits
+                        && row.args.len != 0
+                        && row.args.len <= 2
+                    let mut words: (u64, u64) = (0, 0)
+                    if known {
+                        for i in int.widen(row.args.start) .. ir.end(row.args) {
+                            if let ir.ByValue(
+                                arg,
+                            ) = base.args[i] && set[ir.value_name(arg)] == known_tag {
+                                words = (words.1, bits[ir.value_name(arg)])
                             } else {
-                                None
+                                known = false
                             }
-                        } else {
-                            None
                         }
+                    }
+                    let pure = if known {
+                        rw_pure_call(base, k)
                     } else {
                         None
                     }
-                    if let Some(Fold(..)) = p {
-                        if !has_set {
-                            ir.fill(mut set, values, 0)
-                            has_set = true
-                        }
-                        let result = if row.results.len == 1 {
-                            Some(base.pool[int.widen(row.results.start)])
-                        } else {
-                            None
-                        }
-                        if let Some(r) = result {
-                            let idx = ir.value_name(r)
-                            let op = option.unwrap(machine.inline_bit_count(base, k))
-                            let ir.ByValue(arg) = base.args[int.widen(row.args.start)] else {
-                                fail("bit-count call lost its value argument")
-                            }
-                            set[idx] = known_tag
-                            bits[idx] = rw_bit_count(op, bits[ir.value_name(arg)])
-                            block_has_info = true
-                        }
+                    if let Some(op) = pure {
+                        Some(Fold(inst: k, bits: rw_pure_result(op, words.0, words.1)))
+                    } else {
+                        None
                     }
-                    p
                 }
                 ir.Literal(..)
                     | ir.Place(..)
@@ -1649,6 +1633,50 @@ fn rw_bit_count(op: machine.BitOp, bits: u64) -> u64 {
     }
 }
 
+// `Arithmetic` names its operation by the source operator.
+type PureCall: key = Counts(machine.BitOp) | Root(width: u64) | Arithmetic(op: u8, width: u64)
+
+// The call at `k` when its result is a function of its operands' words that this file computes.
+fn rw_pure_call(b: ir.Body, k: u64) -> Option[PureCall] {
+    if let Some(op) = machine.inline_bit_count(b, k) {
+        return if op == machine.SwapBytes {
+            None
+        } else {
+            Some(Counts(op))
+        }
+    }
+    let (op, wide) = machine.inline_float(b, k)?
+    let width: u64 = if wide {
+        64
+    } else {
+        32
+    }
+    if op == machine.FSqrt {
+        Some(Root(width: width))
+    } else if op == machine.FAdd {
+        Some(Arithmetic(op: source.syntax.ADD, width: width))
+    } else if op == machine.FSub {
+        Some(Arithmetic(op: source.syntax.SUB, width: width))
+    } else if op == machine.FMul {
+        Some(Arithmetic(op: source.syntax.MUL, width: width))
+    } else if op == machine.FDiv {
+        Some(Arithmetic(op: source.syntax.DIV, width: width))
+    } else {
+        None
+    }
+}
+
+// These float operations round exactly as the instructions do, and a NaN they make is the
+// canonical one, so the result does not depend on where it is computed. An operation on one
+// word takes it as `y`.
+fn rw_pure_result(call: PureCall, x: u64, y: u64) -> u64 {
+    match call {
+        Counts(op) => rw_bit_count(op, y),
+        Root(width: w) => option.unwrap(check.float_called(0, w, [y])),
+        Arithmetic(op: op, width: w) => check.float_operation(op, w, x, y),
+    }
+}
+
 fn rw_compare(op: ir.CompareOp, ty: ir.Int, l: u64, r: u64) -> Result[bool, Unknown] {
     let x = rw_word(l, ty)?
     let y = rw_word(r, ty)?
@@ -1752,29 +1780,27 @@ fn rw_judge_fold_at(b: ir.Body, t: u64, k: u64, claimed: u64) -> Verdict {
         }
         ir.Call(call: call) => {
             let row = b.calls[int.widen(call.id)]
-            let Some(op) = machine.inline_bit_count(b, k) else {
-                return Unproved(NotSupported)
-            }
-            if op == machine.SwapBytes {
-                return Unproved(NotSupported)
-            }
-            let ir.ByValue(arg) = b.args[int.widen(row.args.start)] else {
-                return Unproved(NotSupported)
-            }
-            let Some(t) = rw_block_of(b, k) else {
+            let Some(op) = rw_pure_call(b, k) else {
                 return Unproved(NotSupported)
             }
             let mut steps = RW_RESOLVE_STEPS
-            let value = match rw_resolve(b, t, k, arg, mut steps) {
-                Known(bits) => bits,
-                Cut => return Unproved(ExplorationCut),
-                Varies => return Unproved(NotConstant),
+            let mut inputs: List[u64] = []
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                let ir.ByValue(arg) = b.args[i] else {
+                    return Unproved(NotSupported)
+                }
+                match rw_resolve(b, t, k, arg, mut steps) {
+                    Known(word) => list.push(mut inputs, word),
+                    Cut => return Unproved(ExplorationCut),
+                    Varies => return Unproved(NotConstant),
+                }
             }
-            let bits = rw_bit_count(op, value)
+            let last = inputs[list.len(inputs) - 1]
+            let bits = rw_pure_result(op, inputs[0], last)
             if bits == claimed {
                 Proved(ExactConstants)
             } else {
-                rw_divergence(ValueDiverges, k, [value], Produces(bits), Produces(claimed))
+                rw_divergence(ValueDiverges, k, take inputs, Produces(bits), Produces(claimed))
             }
         }
         ir.Const(..)
