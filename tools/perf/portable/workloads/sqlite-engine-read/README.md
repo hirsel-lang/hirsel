@@ -1,6 +1,6 @@
 # Read-only SQLite queries
 
-This workload runs [the pure Hirsel engine](https://github.com/hirsel-lang/sqlite/tree/348b910f056a6fb1c72d826609da8740886bfeee/engine)
+This workload runs [the pure Hirsel engine](https://github.com/hirsel-lang/sqlite/tree/fb37297d97e4cbcbdbc307fc92f1cf90edd4f51b/engine)
 against [SQLite 3.54.1](https://github.com/sqlite/sqlite/tree/57520227c95396ce39ba6ecaac8d475b78dd3964).
 The driver imports only `hirsel.ai/sqlite_engine@0` and `std@1`. The Makefile checks the
 release amalgamation by SHA-256. Its source ID matches the Git revision's
@@ -76,31 +76,50 @@ count, total rows and digest against the frozen values.
 
 ## P-core measurements
 
-Measured on 29 December 2026 on CPU 0 of an Intel Core i9-13900
-(`cpu_core` 0–15), Linux `performance` governor. Shared kit
-`6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`, driver `0d77e47d70e2`,
-GCC 15.2.0. H is Hirsel and C is SQLite 3.54.1. Each value is the median
-of five interleaved pairs for the stated number of calls. Instructions
-and cycles are user-mode totals. The ratio divides H cycles by C cycles.
-All 120 samples matched the oracle and reported `<not counted>` on
-`cpu_atom`. The P-core was pinned on a shared host. Scheduling affected
-elapsed times, especially around the group rows, so compare paired
-counters first.
+Measured on 30 December 2026 on CPU 10 of an Intel Core i9-13900
+(`cpu_core` 0–15), engine revision `fb37297d97e4`, shared kit
+`3d4cddd588dd`, x86-64-v3 release build. H is Hirsel and C is SQLite 3.54.1.
+Each value is the median of nine interleaved pairs for the stated number of
+calls (zero dropped samples; A/A noise on `prepare-point`: 1.008×). Instructions
+and cycles are user-mode totals (`cpu_atom` reported `<not counted>`). The ratio
+divides H cycles by C cycles. All 216 samples matched the oracle.
 
 | Row | Calls | H insns | H cycles | H ms | C insns | C cycles | C ms | H/C |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| prepare-point | 16384 | 1035876716 | 291124408 | 109.150 | 379522366 | 119447573 | 43.686 | 2.44× |
-| reuse-point | 262144 | 859654391 | 180871704 | 67.679 | 777932082 | 217337839 | 80.338 | 0.83× |
-| prepare-range | 2048 | 778697843 | 194284674 | 72.923 | 468422779 | 168535916 | 62.271 | 1.15× |
-| reuse-range | 2048 | 476135235 | 108206788 | 38.539 | 307684106 | 114388197 | 42.752 | 0.95× |
-| prepare-join | 1024 | 600174653 | 169652611 | 62.329 | 327950864 | 129558692 | 48.210 | 1.31× |
-| reuse-join | 1024 | 378781159 | 94125684 | 33.040 | 204825333 | 82598090 | 30.658 | 1.14× |
-| prepare-group | 512 | 703699288 | 168417059 | 31.913 | 668904165 | 199592309 | 38.035 | 0.84× |
-| reuse-group | 512 | 631454082 | 145927689 | 27.699 | 640624064 | 190683470 | 37.050 | 0.77× |
-| prepare-sort | 1024 | 584883352 | 141450862 | 27.247 | 338047566 | 96697082 | 18.457 | 1.46× |
-| reuse-sort | 1024 | 472878602 | 105689498 | 20.350 | 295600163 | 82454434 | 15.845 | 1.28× |
-| prepare-view | 2048 | 1410262305 | 343152311 | 67.400 | 547618742 | 164365706 | 31.979 | 2.09× |
-| reuse-view | 2048 | 859653148 | 184119368 | 36.131 | 309749250 | 93837136 | 18.112 | 1.96× |
+| prepare-point | 16384 | 382008368 | 203529923 | 127.251 | 379522417 | 210837916 | 132.161 | 0.97× |
+| reuse-point | 262144 | 617220825 | 262275588 | 112.231 | 777930886 | 398439812 | 188.368 | 0.66× |
+| prepare-range | 2048 | 555684602 | 275763461 | 148.451 | 468259581 | 302090728 | 130.195 | 0.91× |
+| reuse-range | 2048 | 384907020 | 164714558 | 63.499 | 307022906 | 204749131 | 75.323 | 0.80× |
+| prepare-join | 1024 | 415389708 | 181443526 | 69.993 | 327947429 | 207134258 | 72.573 | 0.88× |
+| reuse-join | 1024 | 274483792 | 111494470 | 43.366 | 204825373 | 127672179 | 60.965 | 0.87× |
+| prepare-group | 512 | 522979227 | 194755866 | 63.503 | 668903080 | 290193328 | 87.565 | 0.67× |
+| reuse-group | 512 | 478570226 | 152665584 | 90.928 | 640625480 | 247881270 | 148.248 | 0.62× |
+| prepare-sort | 1024 | 300112836 | 123134041 | 63.931 | 338046631 | 150929626 | 89.036 | 0.82× |
+| reuse-sort | 1024 | 239504723 | 90278265 | 53.145 | 295601786 | 140295287 | 67.931 | 0.64× |
+| prepare-view | 2048 | 575828010 | 233135432 | 93.796 | 547614094 | 254631155 | 96.452 | 0.92× |
+| reuse-view | 2048 | 297879116 | 98061196 | 36.263 | 309750584 | 134008893 | 53.521 | 0.73× |
+
+### AMD measurements
+
+Measured on 30 December 2026 on CPU 2 of an AMD EPYC 7401P 24-Core Processor,
+same engine revision `fb37297d97e4` and shared kit `3d4cddd588dd`, median of
+nine interleaved pairs (zero dropped samples; A/A noise on `prepare-point`:
+0.940× on a shared host). All 216 samples matched the oracle.
+
+| Row | Calls | H insns | H cycles | H ms | C insns | C cycles | C ms | H/C |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| prepare-point | 16384 | 382166205 | 274958434 | 234.277 | 378742054 | 306946662 | 261.481 | 0.90× |
+| reuse-point | 262144 | 615679841 | 248372306 | 210.961 | 777439556 | 400661959 | 339.462 | 0.62× |
+| prepare-range | 2048 | 555573513 | 330771583 | 330.403 | 465168619 | 400615644 | 392.335 | 0.83× |
+| reuse-range | 2048 | 383987584 | 249810195 | 241.767 | 307022939 | 290868261 | 289.574 | 0.86× |
+| prepare-join | 1024 | 415682786 | 214890176 | 182.172 | 325828745 | 230541025 | 195.247 | 0.93× |
+| reuse-join | 1024 | 274091915 | 124532843 | 105.433 | 204825438 | 138932334 | 117.453 | 0.90× |
+| prepare-group | 512 | 523298726 | 364466157 | 351.791 | 668988997 | 533787015 | 495.738 | 0.68× |
+| reuse-group | 512 | 478810938 | 298128701 | 258.679 | 640818450 | 388202048 | 349.025 | 0.77× |
+| prepare-sort | 1024 | 300110893 | 136133790 | 118.702 | 338245393 | 227538365 | 193.366 | 0.60× |
+| reuse-sort | 1024 | 239525334 | 97125370 | 82.285 | 296065173 | 149312265 | 126.822 | 0.65× |
+| prepare-view | 2048 | 575786888 | 456522733 | 388.640 | 544053612 | 482224221 | 413.689 | 0.95× |
+| reuse-view | 2048 | 297239681 | 157677978 | 152.599 | 309749438 | 231387050 | 227.539 | 0.68× |
 
 ### Branches and data loads
 
