@@ -15,8 +15,8 @@ make -C "$out" -f "$PWD/Makefile" check
 
 ## Implementations
 
-The published package [hirsel-lang/rate](https://github.com/hirsel-lang/rate/tree/b6d2ada2b3a89e3b8faf146aa1825990322d49b8)
-is frozen at root `sha256:ede04c1a03dfe65ad199729dce0727f38117b3207e0bc6f8a7651967c9d25c99`.
+The published package [hirsel-lang/rate](https://github.com/hirsel-lang/rate/tree/01842ebf0a794393a385306d3d7b99e1c821f664)
+is frozen at root `sha256:f97601dc2ca57f5ddd95aa7fe8f46fc68b0410e66d59f87180cd2ebf7f2047a5`.
 The [driver](hirsel/main.hirsel) calls public `gcra.check`, `gcra.check_n`,
 `bucket.try_take` and `bucket.reserve`. The library provides mutable single-key
 values. The driver owns the keyed maps and delivers requests to their owners.
@@ -112,6 +112,7 @@ verification, hashing and process startup are outside the timed interval.
 
 ## First run on 29 December 2026
 
+This run used the package revision `b6d2ada2b3a89e3b8faf146aa1825990322d49b8`.
 The portable runner passed all 36 engine rows on an idle i9-13900 with
 rustc 1.99.0 and shared kit `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`.
 The portable workload digest was
@@ -161,6 +162,30 @@ isolates the per-item cost. Both binaries printed identical ordered outputs
 at 1,003, 501,003 and 1,001,003 iterations. On CPU 0, successive differences
 gave 461.02 and 461.02 instructions per transfer in Hirsel against 41.00 and
 41.00 in the GCC 15.2 twin. Both used x86-64-v3. This reproduces a runtime
-cost independently of maps, rate arithmetic and contention. The reservation
-row also warrants attention, but its peer uses an adapter and the channel
-profile does not explain that gap.
+cost independently of maps, rate arithmetic and contention. 
+
+## Single-worker rows on 30 December 2026
+
+The pinned package was built with shared kit
+`5e502e33816f24c34bfbee00dbdebd36de3d139f`. Instructions are exact. Both
+machines were busy, and a run costs up to 1.6 times the cycles while the
+sibling thread works. The cycle columns are therefore ratios, Hirsel over
+governor, of the fifth-lowest run out of 45 interleaved rounds on the
+i9-13900 and 24 on the EPYC 7401P. The contended rows were not repeated.
+All runs gave the same digest per row.
+
+| Row | Hirsel instructions | Governor instructions | i9-13900 cycles | EPYC 7401P cycles |
+|---|---:|---:|---:|---:|
+| direct-1 | 151.3 | 95.5 | 1.54 | 1.71 |
+| keyed-1-uniform-1 | 202.3 | 122.3 | 1.15 | 1.25 |
+| keyed-1000-uniform-1 | 202.3 | 115.8 | 1.64 | 1.59 |
+| keyed-1000-zipf-1 | 201.0 | 118.3 | 1.32 | 1.36 |
+| keyed-100000-uniform-1 | 196.4 | 116.2 | 2.39 | 1.93 |
+| keyed-100000-zipf-1 | 197.8 | 117.1 | 1.78 | 1.49 |
+| take-1 | 34.3 | 65.5 | 0.60 | 0.76 |
+| reserve-1 | 107.9 | 147.6 | 0.54 | 0.61 |
+
+The reservation row fell from 1,092.6 to 107.9 instructions because the
+compiler now divides a 128-bit value by a 64-bit one in hardware when the
+quotient fits. A Hirsel limiter stores its interval and burst with each key,
+40 bytes against 8 in governor, which costs most with 100,000 keys.
