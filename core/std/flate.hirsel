@@ -1885,47 +1885,50 @@ fn slide(mut e: Encoder) -> bool noalloc {
     true
 }
 
-// Turns the first n weights, ascending and two or more, into the leaves of their Huffman
-// tree at each depth. Leaves deeper than limit are counted at limit, and shorter codes make
-// room.
-fn leaves_by_depth(mut a: Inline[u8, 1160], n: u64, limit: u64) -> Inline[u64, 16] noalloc {
+// Counts the leaves at each depth of the Huffman tree of n symbols, two or more. An entry of
+// sorted holds a count above nine bits of symbol, by ascending count. Leaves deeper than
+// limit are counted at limit, and shorter codes make room.
+fn leaves_by_depth(
+    mut sorted: Inline[u8, 1160],
+    mut inner: Inline[u8, 1160],
+    n: u64,
+    limit: u64,
+) -> Inline[u64, 16] noalloc {
     // Where the leaves or the inner nodes run out, the other side is lighter.
     let none: u32 = 0xffffffff
-    inline.set_word_le(mut a, n << 2, none)
-    let first: u32 = inline.word_le(a, 0)
-    let second: u32 = inline.word_le(a, 4)
-    inline.set_word_le(mut a, 0, first + second)
+    inline.set_word_le(mut sorted, n << 2, none)
+    // An inner node holds its weight above nine bits of how many inner nodes are below the
+    // nodes made before it.
     let mut root: u64 = 0
-    let mut leaf: u64 = 2
-    for next in 1 .. n - 1 {
-        inline.set_word_le(mut a, next << 2, none)
-        let parent: u32 = int.truncate(next)
+    let mut leaf: u64 = 0
+    for next in 0 .. n - 1 {
+        inline.set_word_le(mut inner, next << 2, none)
+        let below: u32 = int.truncate(root)
         let mut sum: u32 = 0
         for _ in 0u64 .. 2 {
-            let inner: u32 = inline.word_le(a, root << 2)
-            let outer: u32 = inline.word_le(a, leaf << 2)
-            if inner < outer {
-                inline.set_word_le(mut a, root << 2, parent)
+            let node: u32 = inline.word_le(inner, root << 2)
+            let symbol: u32 = inline.word_le(sorted, leaf << 2)
+            if node >> 9 < symbol >> 9 {
                 root = int.wrapping_add(root, 1)
-                sum = int.wrapping_add(sum, inner)
+                sum = int.wrapping_add(sum, node >> 9)
             } else {
                 leaf = int.wrapping_add(leaf, 1)
-                sum = int.wrapping_add(sum, outer)
+                sum = int.wrapping_add(sum, symbol >> 9)
             }
         }
-        inline.set_word_le(mut a, next << 2, sum)
+        inline.set_word_le(mut inner, next << 2, (sum << 9) | below)
     }
+    // The inner nodes of one depth are neighbours, and so are those right below them.
     let mut nodes: Inline[u64, 16] = [0; 16]
-    nodes[0] = 1
-    inline.set_word_le(mut a, (n - 2) << 2, 0u32)
-    let mut at = n - 2
-    while at > 0 {
-        at -= 1
-        let parent: u32 = inline.word_le(a, at << 2)
-        let above: u32 = inline.word_le(a, int.widen(parent) << 2)
-        let depth = int.wrapping_add(above, 1)
-        inline.set_word_le(mut a, at << 2, depth)
-        nodes[smaller(int.widen(depth), limit)] += 1
+    let mut depth: u64 = 0
+    let mut hi = n - 1
+    let mut lo = n - 2
+    while lo < hi {
+        nodes[smaller(depth, limit)] += hi - lo
+        let first: u32 = inline.word_le(inner, lo << 2)
+        hi = lo
+        lo = int.widen(first & 511)
+        depth += 1
     }
     let mut leaves: Inline[u64, 16] = [0; 16]
     let mut rest = n
@@ -1953,10 +1956,32 @@ fn leaves_by_depth(mut a: Inline[u8, 1160], n: u64, limit: u64) -> Inline[u64, 1
     leaves
 }
 
+// The bits all literals, lengths and distances take with the fixed codes, which have one
+// length for each eight symbols.
+fn fixed_code_bits(counts: Inline[u8, 704]) -> u64 noalloc {
+    let codes = bytebuf.as_bytes(FIXED_CODE_BYTES)
+    let low: Simd[u32, 4] = simd.splat(0xffff)
+    let mut sums: Simd[u32, 4] = simd.splat(0)
+    for w in 0 .. HEADER_CODES >> 3 {
+        let some: Simd[u8, 16] = inline.lanes(counts, w << 4)
+        let pairs: Simd[u32, 4] = simd.cast(some)
+        let code: u32 = list.word_le(codes, w << 5)
+        let used = simd.wrapping_add(pairs & low, pairs >> 16)
+        sums = simd.wrapping_add(sums, simd.wrapping_mul(used, simd.splat(code >> 16)))
+    }
+    let mut words: Inline[u32, 4] = [0; 4]
+    inline.set_lanes(mut words, 0, sums)
+    let mut bits: u64 = 0
+    for i in 0u64 .. 4 {
+        bits += int.widen(words[i])
+    }
+    bits
+}
+
 // Sets the code lengths of the n symbols from lo from their counts, none above limit bits.
-// Returns the place after the last symbol with a code, and the bits all of them take with
-// these lengths and with the fixed ones. Fewer than two used symbols get two one-bit codes,
-// as zlib writes, so every reader accepts the table.
+// Returns the place after the last symbol with a code, and the bits all of them take.
+// Fewer than two used symbols get two one-bit codes, as zlib writes, so every reader
+// accepts the table.
 fn build_lengths(
     mut e: Encoder,
     counts: Inline[u8, 704],
@@ -1965,15 +1990,13 @@ fn build_lengths(
     lo: u64,
     n: u64,
     limit: u64,
-) -> (u64, u64, u64) noalloc {
+) -> (u64, u64) noalloc {
     let none: Simd[u8, 32] = simd.splat(0)
     let words = n >> 5
     let mut used: u64 = 0
     let mut end: u64 = 0
     let mut heaviest: u64 = 0
-    let mut fixed: u64 = 0
     let mut buckets: Inline[u8, 512] = [0; 512]
-    let raw_fixed_bytes = bytebuf.as_bytes(FIXED_CODE_BYTES)
     for w in 0 .. words {
         let at = int.wrapping_add(lo, w << 5)
         list.set_lanes(mut e.lengths, at, none)
@@ -1988,11 +2011,6 @@ fn build_lengths(
             active &= int.wrapping_sub(active, 1)
             let uses: u16 = inline.word_le(counts, symbol << 1)
             let count: u64 = int.widen(uses)
-            if symbol < 320 {
-                let raw_fixed: u32 = list.word_le(raw_fixed_bytes, symbol << 2)
-                let code: u64 = int.widen(raw_fixed)
-                fixed = int.wrapping_add(fixed, int.wrapping_mul(count, code >> 16))
-            }
             heaviest = larger(heaviest, count)
             let entry: u32 = int.truncate((count << 9) | sym)
             inline.set_word_le(mut weights, used << 2, entry)
@@ -2016,7 +2034,7 @@ fn build_lengths(
         }
         e.lengths[lo + only] = 1
         e.lengths[lo + other] = 1
-        return (larger(only, other) + 1, heaviest, fixed)
+        return (larger(only, other) + 1, heaviest)
     }
     let mut before: u16 = 0
     for b in 1 .. smaller(heaviest, 255) + 1 {
@@ -2048,11 +2066,7 @@ fn build_lengths(
             inline.set_word_le(mut sorted, slot << 2, entry)
         }
     }
-    for i in 0 .. used {
-        let entry: u32 = inline.word_le(sorted, i << 2)
-        inline.set_word_le(mut weights, i << 2, entry >> 9)
-    }
-    let leaves = leaves_by_depth(mut weights, used, limit)
+    let leaves = leaves_by_depth(mut sorted, mut weights, used, limit)
     let mut dynamic: u64 = 0
     let mut rank = used
     for width in 1 .. limit + 1 {
@@ -2065,7 +2079,7 @@ fn build_lengths(
             dynamic = int.wrapping_add(dynamic, int.wrapping_mul(entry >> 9, width))
         }
     }
-    (int.wrapping_add(end, 1), dynamic, fixed)
+    (int.wrapping_add(end, 1), dynamic)
 }
 
 // Sets the canonical codes of the n symbols from lo that have a length.
@@ -2100,6 +2114,20 @@ fn copy_fixed_codes(mut codes: Inline[u8, 1408]) noalloc {
     }
 }
 
+fn push_run(
+    mut runs: Inline[u8, 640],
+    mut counts: Inline[u8, 704],
+    at: u64,
+    symbol: u64,
+    extra: u64,
+) noalloc {
+    let place = int.wrapping_add(HEADER_CODES, symbol & 31) << 1
+    let uses: u16 = inline.word_le(counts, place)
+    inline.set_word_le(mut counts, place, int.wrapping_add(uses, 1))
+    let packed: u16 = int.truncate((extra << 8) | symbol)
+    inline.set_word_le(mut runs, at << 1, packed)
+}
+
 fn header_runs_into(
     src_lengths: Bytes,
     mut runs: Inline[u8, 640],
@@ -2118,66 +2146,50 @@ fn header_runs_into(
     lengths[total & 511] = 255
     let mut rlen: u64 = 0
     let mut at: u64 = 0
+    let mut row: u64 = 0
     while at < total {
-        let width: u64 = int.widen(lengths[at & 511])
-        let run = int.wrapping_mul(width, 0x0101010101010101)
-        let mut stop = int.wrapping_add(at, 1)
-        let mut next: u64 = inline.word_le(lengths, stop & 511)
-        while next == run {
-            stop = int.wrapping_add(stop, 8)
-            next = inline.word_le(lengths, stop & 511)
-        }
-        stop = int.wrapping_add(stop, int.widen(int.trailing_zeros(next ^ run) >> 3))
-        let mut same = int.wrapping_sub(stop, at)
-        at = stop
-        if width == 0 {
-            while same >= 11 {
-                let n = smaller(same, 138)
-                let sym_off = (HEADER_CODES + 18) << 1
-                let c: u16 = inline.word_le(counts, sym_off)
-                inline.set_word_le(mut counts, sym_off, int.wrapping_add(c, 1))
-                let packed: u16 = int.truncate((int.wrapping_sub(n, 11) << 8) | 18)
-                inline.set_word_le(mut runs, (rlen & 511) << 1, packed)
-                rlen = int.wrapping_add(rlen, 1)
-                same = int.wrapping_sub(same, n)
+        let here: Simd[u8, 32] = inline.lanes(lengths, row)
+        let after: Simd[u8, 32] = inline.lanes(lengths, int.wrapping_add(row, 1))
+        let mut ends = simd.bitmask(simd.eq(here, after)) ^ 0xffffffff
+        while ends != 0 && at < total {
+            let stop = int.wrapping_add(row, int.widen(int.trailing_zeros(ends)) + 1)
+            ends &= int.wrapping_sub(ends, 1)
+            let width: u64 = int.widen(lengths[at & 511])
+            let mut same = int.wrapping_sub(stop, at)
+            at = stop
+            if same > 2 {
+                if width == 0 {
+                    while same >= 11 {
+                        let n = smaller(same, 138)
+                        push_run(mut runs, mut counts, rlen, 18, int.wrapping_sub(n, 11))
+                        rlen = int.wrapping_add(rlen, 1)
+                        same = int.wrapping_sub(same, n)
+                    }
+                    if same >= 3 {
+                        push_run(mut runs, mut counts, rlen, 17, int.wrapping_sub(same, 3))
+                        rlen = int.wrapping_add(rlen, 1)
+                        same = 0
+                    }
+                } else {
+                    push_run(mut runs, mut counts, rlen, width, 0)
+                    rlen = int.wrapping_add(rlen, 1)
+                    same = int.wrapping_sub(same, 1)
+                    while same >= 3 {
+                        let n = smaller(same, 6)
+                        push_run(mut runs, mut counts, rlen, 16, int.wrapping_sub(n, 3))
+                        rlen = int.wrapping_add(rlen, 1)
+                        same = int.wrapping_sub(same, n)
+                    }
+                }
             }
-            if same >= 3 {
-                let sym_off = (HEADER_CODES + 17) << 1
-                let c: u16 = inline.word_le(counts, sym_off)
-                inline.set_word_le(mut counts, sym_off, int.wrapping_add(c, 1))
-                let packed: u16 = int.truncate((int.wrapping_sub(same, 3) << 8) | 17)
-                inline.set_word_le(mut runs, (rlen & 511) << 1, packed)
-                rlen = int.wrapping_add(rlen, 1)
-                same = 0
-            }
-        } else {
-            let sym_off = int.wrapping_add(HEADER_CODES, width & 31) << 1
-            let c: u16 = inline.word_le(counts, sym_off)
-            inline.set_word_le(mut counts, sym_off, int.wrapping_add(c, 1))
-            let packed: u16 = int.truncate(width)
-            inline.set_word_le(mut runs, (rlen & 511) << 1, packed)
-            rlen = int.wrapping_add(rlen, 1)
-            same = int.wrapping_sub(same, 1)
-            while same >= 3 {
-                let n = smaller(same, 6)
-                let rep_off = (HEADER_CODES + 16) << 1
-                let cr: u16 = inline.word_le(counts, rep_off)
-                inline.set_word_le(mut counts, rep_off, int.wrapping_add(cr, 1))
-                let rp: u16 = int.truncate((int.wrapping_sub(n, 3) << 8) | 16)
-                inline.set_word_le(mut runs, (rlen & 511) << 1, rp)
-                rlen = int.wrapping_add(rlen, 1)
-                same = int.wrapping_sub(same, n)
-            }
+            // Up to two more lengths, and room for four.
+            inline.set_word_le(mut runs, rlen << 1, int.wrapping_mul(width, 0x0001000100010001))
+            rlen = int.wrapping_add(rlen, same)
+            let place = int.wrapping_add(HEADER_CODES, width & 31) << 1
+            let uses: u16 = inline.word_le(counts, place)
+            inline.set_word_le(mut counts, place, int.wrapping_add(uses, int.truncate(same)))
         }
-        while same > 0 {
-            let sym_off = int.wrapping_add(HEADER_CODES, width & 31) << 1
-            let c: u16 = inline.word_le(counts, sym_off)
-            inline.set_word_le(mut counts, sym_off, int.wrapping_add(c, 1))
-            let packed: u16 = int.truncate(width)
-            inline.set_word_le(mut runs, (rlen & 511) << 1, packed)
-            rlen = int.wrapping_add(rlen, 1)
-            same = int.wrapping_sub(same, 1)
-        }
+        row = int.wrapping_add(row, 32)
     }
     rlen
 }
@@ -2275,17 +2287,13 @@ fn end_block(mut e: Encoder, last: bool) {
     count(mut counts, 256)
     let mut sorted: Inline[u8, 1160] = [0; 1160]
     let mut weights: Inline[u8, 1160] = [0; 1160]
-    let (
-        literals,
-        literal_bits,
-        literal_fixed,
-    ) = build_lengths(mut e, counts, mut sorted, mut weights, 0, 288, 14)
-    let (distances, distance_bits, distance_fixed) = if record_len == 0 {
+    let (literals, literal_bits) = build_lengths(mut e, counts, mut sorted, mut weights, 0, 288, 14)
+    let (distances, distance_bits) = if record_len == 0 {
         let none: Simd[u8, 32] = simd.splat(0)
         list.set_lanes(mut e.lengths, DISTANCES, none)
         e.lengths[DISTANCES] = 1
         e.lengths[DISTANCES + 1] = 1
-        (2u64, 0u64, 0u64)
+        (2u64, 0u64)
     } else {
         build_lengths(mut e, counts, mut sorted, mut weights, DISTANCES, 32, 15)
     }
@@ -2304,7 +2312,6 @@ fn end_block(mut e: Encoder, last: bool) {
     let (
         _,
         header_bits,
-        _,
     ) = build_lengths(mut e, counts, mut sorted, mut weights, HEADER_CODES, 32, 7)
     let mut header_codes: u64 = 19
     while header_codes > 4 && e.lengths[HEADER_CODES + ORDER[header_codes - 1]] == 0 {
@@ -2316,7 +2323,7 @@ fn end_block(mut e: Encoder, last: bool) {
         dynamic += count * run_extra(symbol)
     }
     dynamic += literal_bits + distance_bits + e.extra_bits
-    let fixed = 3 + literal_fixed + distance_fixed + e.extra_bits
+    let fixed = 3 + fixed_code_bits(counts) + e.extra_bits
     let stored = 3 + (13 - (e.bits & 7)) % 8 + 32 + span * 8
     if span <= e.span_end && stored <= fixed && stored <= dynamic {
         write_stored_head(mut e, last_bit, span)
