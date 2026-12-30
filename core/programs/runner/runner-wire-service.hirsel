@@ -599,6 +599,7 @@ type WireServiceSeat: send {
 type WireCallState[G: send]: send {
     launches: Deque[GrantedLaunch[G]],
     pending: List[BatchCall],
+    plan_spare: List[ServicePlan],
     bufs: List[Arc[Bytes]],
     held: Map[Bytes, WireHeld],
     local_inflight: Map[u64, Option[CreditPart]],
@@ -616,6 +617,7 @@ fn wire_call_state[G: send]() -> WireCallState[G] {
     WireCallState(
         launches: deque.new(),
         pending: list.new(),
+        plan_spare: list.new(),
         bufs: list.new(),
         held: map.new(),
         local_inflight: map.new(),
@@ -1142,7 +1144,7 @@ fn wire_apply_plan_at[G: send](
         Rebound(_) => return Ok(()),
         PlanRefusal(stream, p, take why) => {
             if !list.is_empty(s.calls.bufs) {
-                s.calls.bufs = list.new()
+                list.clear(mut s.calls.bufs)
             }
             return wire_refused(mut s, mut work, stream, p, take why)
         },
@@ -1150,16 +1152,22 @@ fn wire_apply_plan_at[G: send](
             take raw,
         ) => return wire_post_ordered_raw(s, mut work.state, take raw, buf_base, batch),
         PlannedCallRaw(take raw) => return wire_apply_call_raw(mut s, mut work, take raw, buf_base),
-        PlannedCalls(take plans, more) => {
+        PlannedCalls(take plans0, more) => {
             let previously_batching = work.state.retained.batching
             work.state.retained.batching = true
             let next_base: u32 = if !list.is_empty(s.calls.bufs) {
                 let base: u32 = int.narrow(list.len(work.state.requests.cross_bufs))
                 if list.is_empty(work.state.requests.cross_bufs) {
-                    work.state.requests.cross_bufs = replace(mut s.calls.bufs, list.new())
+                    let spare = replace(mut work.state.requests.cross_bufs, list.new())
+                    work.state.requests.cross_bufs = replace(mut s.calls.bufs, take spare)
                 } else {
-                    for take b in replace(mut s.calls.bufs, list.new()) {
+                    let mut incoming = replace(mut s.calls.bufs, list.new())
+                    list.reverse(mut incoming)
+                    while let Some(take b) = list.pop(mut incoming) {
                         list.push(mut work.state.requests.cross_bufs, take b)
+                    }
+                    if list.capacity(incoming) <= 64u64 {
+                        s.calls.bufs = take incoming
                     }
                 }
                 work.state.requests.raw_buf_base = base
@@ -1169,7 +1177,9 @@ fn wire_apply_plan_at[G: send](
             } else {
                 work.state.requests.raw_buf_base
             }
-            let batch = if list.is_empty(plans) {
+            let mut plans = take plans0
+            let plan_count = list.len(plans)
+            let batch = if plan_count == 0u64 {
                 None
             } else {
                 Some(PostBatch(
@@ -1178,10 +1188,17 @@ fn wire_apply_plan_at[G: send](
                         .generation,
                 ))
             }
-            for take planned in plans {
+            let mut i = 0u64
+            while i < plan_count {
+                let planned = list.set(mut plans, i, Rebound(None))
                 let popped = deque.pop_front(mut work.state.requests.call_credits)
                 work.state.requests.active_credit = popped
                 wire_apply_plan_at(mut s, mut work, take planned, batch, next_base)?
+                i += 1u64
+            }
+            list.clear(mut plans)
+            if list.capacity(plans) <= 64u64 {
+                s.calls.plan_spare = take plans
             }
             work.state.retained.batching = previously_batching
             if !more
@@ -1624,13 +1641,16 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
         },
         RebindSession(_) => Ok(Rebound(wire_digest_slots(s, keys))),
         PlanCall => {
-            let queued = replace(mut s.calls.pending, list.new())
+            let mut queued = replace(mut s.calls.pending, list.new())
             let count = list.len(queued)
             // A batch produces one plan per call. A lone refusal needs no queue.
-            let mut plans: List[ServicePlan] = if count > 1u64 {
-                list.with_capacity(count)
+            let mut plans = if list.capacity(s.calls.plan_spare) >= count {
+                let mut reused = replace(mut s.calls.plan_spare, list.new())
+                list.clear(mut reused)
+                take reused
             } else {
-                list.new()
+                let _ = replace(mut s.calls.plan_spare, list.new())
+                list.with_capacity(count)
             }
             let mut needs_owner = false
             let checked = count > 1u64 && wire_arguments_checked(s, r, queued, s.calls.bufs)
@@ -1639,7 +1659,8 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
             } else {
                 0u64
             }
-            for take call_item in queued {
+            list.reverse(mut queued)
+            while let Some(take call_item) = list.pop(mut queued) {
                 let planned_res = match take call_item {
                     StreamRawCall(take pending) => {
                         let bufs = replace(mut s.calls.bufs, list.new())
@@ -1658,7 +1679,15 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                     Ok(take ok) => take ok,
                     Error(code) => {
                         if !list.is_empty(s.calls.bufs) {
-                            s.calls.bufs = list.new()
+                            list.clear(mut s.calls.bufs)
+                        }
+                        list.clear(mut queued)
+                        if list.capacity(queued) <= 64u64 {
+                            s.calls.pending = take queued
+                        }
+                        list.clear(mut plans)
+                        if list.capacity(plans) <= 64u64 {
+                            s.calls.plan_spare = take plans
                         }
                         return Error(code)
                     },
@@ -1666,7 +1695,13 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                 if count == 1u64 {
                     if let PlanRefusal(..) = planned {
                         if !list.is_empty(s.calls.bufs) {
-                            s.calls.bufs = list.new()
+                            list.clear(mut s.calls.bufs)
+                        }
+                        if list.capacity(queued) <= 64u64 {
+                            s.calls.pending = take queued
+                        }
+                        if list.capacity(plans) <= 64u64 {
+                            s.calls.plan_spare = take plans
                         }
                         return Ok(take planned)
                     }
@@ -1675,6 +1710,9 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                     needs_owner = true
                 }
                 list.push(mut plans, take planned)
+            }
+            if list.capacity(queued) <= 64u64 {
+                s.calls.pending = take queued
             }
             Ok(PlannedCalls(take plans, needs_owner))
         },
@@ -2006,16 +2044,17 @@ fn wire_accept_raw_call[G: send](
         return Ok(())
     }
     let buf_idx: u32 = int.narrow(list.len(s.calls.bufs))
+    list.reserve(mut s.calls.pending, list.len(items))
     let mut index = 0u64
     for take item in items {
         let Some(parts) = deque.get(work.state.requests.call_credits, index) else {
-            s.calls.pending = list.new()
+            list.clear(mut s.calls.pending)
             return Error(1007u16)
         }
         index += 1u64
         let arg_len: u64 = int.widen(item.arg.hi - item.arg.lo)
         if int.widen(item.declared) != arg_len {
-            s.calls.pending = list.new()
+            list.clear(mut s.calls.pending)
             return Error(1007u16)
         }
         match item.kind {
@@ -2049,15 +2088,15 @@ fn wire_accept_raw_call[G: send](
             },
             RawNumbered(handle, epoch, key, position) => {
                 let Some(queue) = map.get(work.state.retained.queue_handles, handle) else {
-                    s.calls.pending = list.new()
+                    list.clear(mut s.calls.pending)
                     return Error(1008u16)
                 }
                 if store.queue_owner_epoch(queue.owner) != store.QueueEpoch(n: epoch) {
-                    s.calls.pending = list.new()
+                    list.clear(mut s.calls.pending)
                     return Error(1008u16)
                 }
                 let Some(verified) = parts.digest else {
-                    s.calls.pending = list.new()
+                    list.clear(mut s.calls.pending)
                     return Error(1008u16)
                 }
                 list.push(
@@ -2080,15 +2119,15 @@ fn wire_accept_raw_call[G: send](
             },
             RawOnce(handle, epoch, key, position) => {
                 let Some(queue) = map.get(work.state.retained.queue_handles, handle) else {
-                    s.calls.pending = list.new()
+                    list.clear(mut s.calls.pending)
                     return Error(1008u16)
                 }
                 if store.queue_owner_epoch(queue.owner) != store.QueueEpoch(n: epoch) {
-                    s.calls.pending = list.new()
+                    list.clear(mut s.calls.pending)
                     return Error(1008u16)
                 }
                 if option.is_some(parts.digest) {
-                    s.calls.pending = list.new()
+                    list.clear(mut s.calls.pending)
                     return Error(1008u16)
                 }
                 list.push(
