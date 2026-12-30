@@ -69,6 +69,9 @@ structure Inline (α : Type) (n : Nat) where
   data : List α
   deriving DecidableEq, Repr
 
+instance [BEq α] : BEq (Inline α n) where
+  beq a b := a.data == b.data
+
 def listCopyFromSlice (dst : List α) (atIdx : UInt64) (src : List α) : Prog (List α) :=
   if atIdx.toNat + src.length ≤ dst.length then
     pure (dst.take atIdx.toNat ++ src ++ dst.drop (atIdx.toNat + src.length))

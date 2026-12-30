@@ -186,6 +186,15 @@ def le [HOrd α] (a b : α) : Bool := HOrd.cmp a b != .greater
 def gt [HOrd α] (a b : α) : Bool := HOrd.cmp a b == .greater
 def ge [HOrd α] (a b : α) : Bool := HOrd.cmp a b != .less
 
+/-- `a`, or `b` where `a` finds no difference. -/
+@[macro_inline] def orderThen (a b : Order) : Order :=
+  match a with
+  | .equal => b
+  | other => other
+
+def natOrder (a b : Nat) : Order :=
+  if a < b then .less else if b < a then .greater else .equal
+
 instance : HOrd Bool where
   cmp a b :=
     match a, b with

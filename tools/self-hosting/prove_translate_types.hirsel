@@ -54,15 +54,6 @@ fn lean_type(
             Ok("(List \(inner))")
         },
         types.MapOf(k: k, v: v) => {
-            if !type_compares(m, c, plan, k) {
-                return Error(refuse_token(
-                    m,
-                    mut lines,
-                    tok,
-                    "recursive_eq",
-                    "Map with a recursive key type isn't supported yet",
-                ))
-            }
             let kt = lean_type(m, c, plan, k, tok, mut lines)?
             let vt = lean_type(m, c, plan, v, tok, mut lines)?
             Ok("(Hirsel.Model.HMap \(kt) \(vt))")
@@ -534,17 +525,6 @@ fn held_types(m: source.syntax.Module, c: check.Checked, ty: u32) -> List[TypeNo
     take out
 }
 
-// Lean derives no usable equality for a type that holds itself through a list, an option or
-// another type.
-fn node_compares(plan: Plan, node: TypeNode) -> bool {
-    for scc in plan.type_sccs {
-        if list.len(scc) > 1 && list.contains(scc, node) {
-            return false
-        }
-    }
-    !map.contains(plan.nested_rec, node)
-}
-
 fn type_has_callable(
     m: source.syntax.Module,
     c: check.Checked,
@@ -622,14 +602,33 @@ fn type_has_callable(
     }
 }
 
-fn type_compares(m: source.syntax.Module, c: check.Checked, plan: Plan, ty: u32) -> bool {
+fn node_has_callable(m: source.syntax.Module, c: check.Checked, node: TypeNode) -> bool {
     let mut seen: List[u32] = []
-    if type_has_callable(m, c, ty, mut seen) {
-        return false
+    for i in node_fields(m, node) {
+        if type_has_callable(m, c, c.field_ty[i], mut seen) {
+            return true
+        }
     }
-    for node in held_types(m, c, ty) {
-        if !node_compares(plan, node) {
+    false
+}
+
+// Whether Lean derives an equality that proofs can look into. It derives none for a type that
+// holds itself through a list, an option or another type.
+fn derives_equality(m: source.syntax.Module, c: check.Checked, plan: Plan, node: TypeNode) -> bool {
+    let mut held: List[TypeNode] = [node]
+    for i in node_fields(m, node) {
+        for h in held_types(m, c, c.field_ty[i]) {
+            push_unique_type_node(mut held, h)
+        }
+    }
+    for h in held {
+        if map.contains(plan.nested_rec, h) {
             return false
+        }
+        for scc in plan.type_sccs {
+            if list.len(scc) > 1 && list.contains(scc, h) {
+                return false
+            }
         }
     }
     true
@@ -879,11 +878,7 @@ fn emit_type_decl(
             }
         },
     }
-    let mut compares = node_compares(plan, node)
-    for i in node_fields(m, node) {
-        compares = compares && type_compares(m, c, plan, c.field_ty[i])
-    }
-    if compares {
+    if !node_has_callable(m, c, node) && derives_equality(m, c, plan, node) {
         string.push(mut out, "  deriving DecidableEq\n")
     }
     Ok(take out)
@@ -919,6 +914,326 @@ fn emit_projections(
     Ok(take out)
 }
 
+fn through_index(mut through: List[(u32, bool)], entry: (u32, bool)) -> u64 {
+    for i in 0u64 .. list.len(through) {
+        if through[i] == entry {
+            return i
+        }
+    }
+    list.push(mut through, entry)
+    list.len(through) - 1
+}
+
+// How two values of `ty` compare. A type that holds one of `scc` through a list, an option or a
+// tuple gets a function of its own, listed in `through`. The entry with `true` compares the list
+// inside an `Inline`.
+fn comparison_of(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    scc: List[TypeNode],
+    ordering: bool,
+    ty: u32,
+    a: String,
+    b: String,
+    mut through: List[(u32, bool)],
+) -> String {
+    let mut inner = ty
+    while let types.BoxOf(el) | types.ViewParamOf(el) | types.ArcOf(el) = c.tys[int.widen(inner)] {
+        inner = el
+    }
+    let mut deps: List[(TypeNode, bool)] = []
+    let mut visited: Map[(u32, bool), bool] = map.new()
+    collect_type_deps(m, c, inner, false, mut deps, mut visited)
+    let suffix = if ordering {
+        "cmp'"
+    } else {
+        "beq'"
+    }
+    for d in deps {
+        if list.contains(scc, d.0) {
+            if !d.1 {
+                return "(\(node_name(plan, d.0)).\(suffix) \(a) \(b))"
+            }
+            let at = through_index(mut through, (inner, false))
+            return "(\(node_name(plan, scc[0])).\(suffix)\(at) \(a) \(b))"
+        }
+    }
+    if ordering {
+        "(Hirsel.Model.HOrd.cmp \(a) \(b))"
+    } else {
+        "(\(a) == \(b))"
+    }
+}
+
+// One case that compares `tys` one after the other, taken apart by `open` and `close`.
+fn comparison_case(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    scc: List[TypeNode],
+    ordering: bool,
+    open: String,
+    tys: List[u32],
+    between: String,
+    close: String,
+    mut through: List[(u32, bool)],
+) -> String {
+    let mut left: List[String] = []
+    let mut right: List[String] = []
+    let mut steps: List[String] = []
+    for i in 0u64 .. list.len(tys) {
+        list.push(mut left, "a\(i)")
+        list.push(mut right, "b\(i)")
+        list.push(
+            mut steps,
+            comparison_of(m, c, plan, scc, ordering, tys[i], left[i], right[i], mut through),
+        )
+    }
+    let mut out = "  | \(open)\(joined(left, between))\(close), \(open)\(joined(right, between))\(close) => "
+    if list.is_empty(steps) {
+        string.push(
+            mut out,
+            if ordering {
+                ".equal"
+            } else {
+                "true"
+            },
+        )
+    }
+    for i in 0u64 .. list.len(steps) {
+        let last = i + 1 == list.len(steps)
+        string.push(
+            mut out,
+            if last {
+                clone(steps[i])
+            } else if ordering {
+                "Hirsel.Model.orderThen \(steps[i]) ("
+            } else {
+                "\(steps[i]) && "
+            },
+        )
+    }
+    if ordering && list.len(steps) > 1 {
+        for _ in 1u64 .. list.len(steps) {
+            string.push(mut out, ")")
+        }
+    }
+    string.push(mut out, "\n")
+    take out
+}
+
+fn field_types(c: check.Checked, fields: source.syntax.Range) -> List[u32] {
+    let mut out: List[u32] = []
+    for i in check.low(fields) .. check.high(fields) {
+        list.push(mut out, c.field_ty[i])
+    }
+    take out
+}
+
+fn constructor_comparison(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    scc: List[TypeNode],
+    ordering: bool,
+    ctor: String,
+    fields: source.syntax.Range,
+    mut through: List[(u32, bool)],
+) -> String {
+    let gap = if fields.len == 0 {
+        ""
+    } else {
+        " "
+    }
+    comparison_case(
+        m,
+        c,
+        plan,
+        scc,
+        ordering, ".\(ctor)\(gap)",
+        field_types(c, fields),
+        " ",
+        "",
+        mut through,
+    )
+}
+
+// Records compare field by field, and variants by their place in the declaration and then by what
+// they hold (SEM-7).
+fn emit_comparison(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    scc: List[TypeNode],
+    ordering: bool,
+    mut lines: List[check.FileLines],
+) -> Result[String, Refusal] {
+    let (suffix, answer, instance) = if ordering {
+        ("cmp'", "Hirsel.Model.Order", "Hirsel.Model.HOrd")
+    } else {
+        ("beq'", "Bool", "BEq")
+    }
+    let mut recursive = false
+    for d in node_deps(m, c, scc[0]) {
+        recursive = recursive || list.contains(scc, d.0)
+    }
+    let ends = if recursive {
+        "termination_by structural x => x\n"
+    } else {
+        ""
+    }
+    let mut out = ""
+    let mut defs = ""
+    let mut through: List[(u32, bool)] = []
+    for node in scc {
+        let name = node_name(plan, node)
+        string.push(mut defs, "def \(name).\(suffix) : \(name) → \(name) → \(answer)\n")
+        match node {
+            RecordNode(r) => {
+                string.push(
+                    mut defs,
+                    constructor_comparison(
+                        m,
+                        c,
+                        plan,
+                        scc,
+                        ordering,
+                        "mk",
+                        m.records[int.widen(r)].fields,
+                        mut through,
+                    ),
+                )
+            },
+            SumNode(s) => {
+                let variants = m.sums[int.widen(s)].variants
+                if ordering {
+                    string.push(mut out, "def \(name).rank' : \(name) → Nat\n")
+                }
+                for v in check.low(variants) .. check.high(variants) {
+                    let ctor = variant_lean_name(m, v)
+                    if ordering {
+                        string.push(mut out, "  | .\(ctor) .. => \(v - check.low(variants))\n")
+                    }
+                    string.push(
+                        mut defs,
+                        constructor_comparison(
+                            m,
+                            c,
+                            plan,
+                            scc,
+                            ordering,
+                            ctor,
+                            m.variants[v].fields,
+                            mut through,
+                        ),
+                    )
+                }
+                if variants.len > 1 {
+                    string.push(
+                        mut defs,
+                        if ordering {
+                            "  | a, b => Hirsel.Model.natOrder (\(name).rank' a) (\(name).rank' b)\n"
+                        } else {
+                            "  | _, _ => false\n"
+                        },
+                    )
+                }
+            },
+        }
+        string.push(mut defs, ends)
+    }
+    let mut at = 0u64
+    while at < list.len(through) {
+        let (ty, inside) = through[at]
+        let mut elements: Option[u32] = None
+        if let types.ListOf(el) = c.tys[int.widen(ty)] {
+            elements = Some(el)
+        } else if let types.InlineOf(element: el, ..) = c.tys[int.widen(ty)] && inside {
+            elements = Some(el)
+        }
+        let lty = match elements {
+            Some(el) => "(List \(lean_type(m, c, plan, el, source.syntax.NO_TOKEN, mut lines)?))",
+            None => lean_type(m, c, plan, ty, source.syntax.NO_TOKEN, mut lines)?,
+        }
+        let own = "\(node_name(plan, scc[0])).\(suffix)\(at)"
+        string.push(mut defs, "def \(own) : \(lty) → \(lty) → \(answer)\n")
+        let (less, greater, equal) = if ordering {
+            (".less", ".greater", ".equal")
+        } else {
+            ("false", "false", "true")
+        }
+        if let Some(el) = elements {
+            let head = comparison_of(m, c, plan, scc, ordering, el, "a", "b", mut through)
+            string.push(mut defs, "  | [], [] => \(equal)\n")
+            string.push(mut defs, "  | [], _ :: _ => \(less)\n")
+            string.push(mut defs, "  | _ :: _, [] => \(greater)\n")
+            string.push(
+                mut defs,
+                if ordering {
+                    "  | a :: as, b :: bs => Hirsel.Model.orderThen \(head) (\(own) as bs)\n"
+                } else {
+                    "  | a :: as, b :: bs => \(head) && \(own) as bs\n"
+                },
+            )
+        } else if let types.InlineOf(..) = c.tys[int.widen(ty)] {
+            let walk = through_index(mut through, (ty, true))
+            let name = "\(node_name(plan, scc[0])).\(suffix)\(walk)"
+            string.push(mut defs, "  | ⟨as⟩, ⟨bs⟩ => \(name) as bs\n")
+        } else if let types.OptionOf(el)
+            | types.OptionViewOf(payload: el, ..) = c.tys[int.widen(ty)] {
+            string.push(mut defs, "  | none, none => \(equal)\n")
+            string.push(mut defs, "  | none, some _ => \(less)\n")
+            string.push(mut defs, "  | some _, none => \(greater)\n")
+            string.push(
+                mut defs,
+                comparison_case(m, c, plan, scc, ordering, "some ", [el], "", "", mut through),
+            )
+        } else if let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] {
+            for side in [(".ok ", ok), (".error ", err)] {
+                string.push(
+                    mut defs,
+                    comparison_case(
+                        m,
+                        c,
+                        plan,
+                        scc,
+                        ordering,
+                        side.0,
+                        [side.1],
+                        "",
+                        "",
+                        mut through,
+                    ),
+                )
+            }
+            string.push(mut defs, "  | .ok _, .error _ => \(less)\n")
+            string.push(mut defs, "  | .error _, .ok _ => \(greater)\n")
+        } else {
+            let items = types.items(c.tys, ty)
+            string.push(
+                mut defs,
+                comparison_case(m, c, plan, scc, ordering, "(", items, ", ", ")", mut through),
+            )
+        }
+        string.push(mut defs, ends)
+        at += 1
+    }
+    let is_mutual = list.len(scc) + list.len(through) > 1
+    if is_mutual {
+        string.push(mut out, "mutual\n")
+    }
+    string.push(mut out, defs)
+    if is_mutual {
+        string.push(mut out, "end\n")
+    }
+    for node in scc {
+        let name = node_name(plan, node)
+        string.push(mut out, "instance : \(instance) \(name) := ⟨\(name).\(suffix)⟩\n")
+    }
+    Ok(take out)
+}
+
 fn emit_type_scc(
     m: source.syntax.Module,
     c: check.Checked,
@@ -950,6 +1265,12 @@ fn emit_type_scc(
         string.push(mut out, open)
         string.push(mut out, wfs)
         string.push(mut out, close)
+    }
+    if !node_has_callable(m, c, scc[0]) && !derives_equality(m, c, plan, scc[0]) {
+        string.push(mut out, emit_comparison(m, c, plan, scc, false, mut lines)?)
+    }
+    if map.contains(plan.ordered, scc[0]) {
+        string.push(mut out, emit_comparison(m, c, plan, scc, true, mut lines)?)
     }
     Ok(take out)
 }
