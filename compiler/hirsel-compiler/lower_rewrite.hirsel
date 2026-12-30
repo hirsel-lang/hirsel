@@ -6,7 +6,7 @@
 // Malformed input, or an application that changes anything no proved
 // rewrite claims, fails.
 
-// `Fold` replaces a binary or comparison with the constant it computes,
+// `Fold` replaces a binary, comparison or pure bit-count call with the constant it computes,
 // `Unchecked` drops the overflow continuation of a word `+ - *`, `Decide`
 // turns a branch on a constant into a jump, and `Exchange` swaps
 // instruction `inst` with the next one in its block.
@@ -717,14 +717,36 @@ pkg fn rw_simplify(base: ir.Body) -> Result[Simplified, ir.Invalid] {
                     block_has_info = true
                     p
                 }
+                ir.Call(call: call) => {
+                    let row = base.calls[int.widen(call.id)]
+                    if block_has_info && has_bits {
+                        if let Some(op) = machine.inline_bit_count(base, k) {
+                            if op == machine.SwapBytes {
+                                None
+                            } else if let ir.ByValue(arg) = base.args[int.widen(row.args.start)] {
+                                let idx = ir.value_name(arg)
+                                if set[idx] == known_tag {
+                                    Some(Fold(inst: k, bits: rw_bit_count(op, bits[idx])))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
                 ir.Literal(..)
                     | ir.Place(..)
                     | ir.Read(..)
                     | ir.Locate(..)
                     | ir.Store(..)
                     | ir.Drop(..)
-                    | ir.Tick(..)
-                    | ir.Call(..) => continue,
+                    | ir.Tick(..) => continue,
             }
             let Some(rewrite) = proposal else {
                 continue
@@ -1537,6 +1559,15 @@ fn rw_binary(
     Ok(out)
 }
 
+fn rw_bit_count(op: machine.BitOp, bits: u64) -> u64 {
+    match op {
+        machine.Clz | machine.ClzNonZero => int.widen(int.leading_zeros(bits)),
+        machine.Ctz | machine.CtzNonZero => int.widen(int.trailing_zeros(bits)),
+        machine.Popcnt => int.widen(int.count_ones(bits)),
+        machine.SwapBytes => fail("swap-bytes is not a bit count"),
+    }
+}
+
 fn rw_compare(op: ir.CompareOp, ty: ir.Int, l: u64, r: u64) -> Result[bool, Unknown] {
     let x = rw_word(l, ty)?
     let y = rw_word(r, ty)?
@@ -1638,6 +1669,33 @@ fn rw_judge_fold_at(b: ir.Body, t: u64, k: u64, claimed: u64) -> Verdict {
                 }
             }
         }
+        ir.Call(call: call) => {
+            let row = b.calls[int.widen(call.id)]
+            let Some(op) = machine.inline_bit_count(b, k) else {
+                return Unproved(NotSupported)
+            }
+            if op == machine.SwapBytes {
+                return Unproved(NotSupported)
+            }
+            let ir.ByValue(arg) = b.args[int.widen(row.args.start)] else {
+                return Unproved(NotSupported)
+            }
+            let Some(t) = rw_block_of(b, k) else {
+                return Unproved(NotSupported)
+            }
+            let mut steps = RW_RESOLVE_STEPS
+            let value = match rw_resolve(b, t, k, arg, mut steps) {
+                Known(bits) => bits,
+                Cut => return Unproved(ExplorationCut),
+                Varies => return Unproved(NotConstant),
+            }
+            let bits = rw_bit_count(op, value)
+            if bits == claimed {
+                Proved(ExactConstants)
+            } else {
+                rw_divergence(ValueDiverges, k, [value], Produces(bits), Produces(claimed))
+            }
+        }
         ir.Const(..)
             | ir.Literal(..)
             | ir.Place(..)
@@ -1645,8 +1703,7 @@ fn rw_judge_fold_at(b: ir.Body, t: u64, k: u64, claimed: u64) -> Verdict {
             | ir.Locate(..)
             | ir.Store(..)
             | ir.Drop(..)
-            | ir.Tick(..)
-            | ir.Call(..) => Unproved(NotSupported),
+            | ir.Tick(..) => Unproved(NotSupported),
     }
 }
 
@@ -2017,10 +2074,23 @@ fn rw_judge_exchange(b: ir.Body, k: u64) -> Verdict {
 fn rw_apply(mut b: ir.Body, rewrite: Rewrite) {
     match rewrite {
         Fold(inst: k, bits: bits) => {
-            let r = if let ir.Binary(result: r, ..) | ir.Compare(result: r, ..) = b.insts[k] {
-                r
-            } else {
-                return
+            let r = match b.insts[k] {
+                ir.Binary(result: r, ..) | ir.Compare(result: r, ..) => r,
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    if row.results.len != 1 {
+                        return
+                    }
+                    b.pool[int.widen(row.results.start)]
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => return,
             }
             b.insts[k] = ir.Const(result: r, bits: bits)
         }
@@ -2124,6 +2194,15 @@ pkg fn check_rewrites(a: ir.Body, b: ir.Body, applied: List[Rewrite]) -> Result[
                 let fold_ok = if let ir.Binary(result: r, ..)
                     | ir.Compare(result: r, ..) = a.insts[k] {
                     b.insts[k] == ir.Const(result: r, bits: bits) && a.origins[k] == b.origins[k]
+                } else if let ir.Call(call: c) = a.insts[k] {
+                    let row = a.calls[int.widen(c.id)]
+                    if row.results.len != 1 {
+                        false
+                    } else {
+                        let r = a.pool[int.widen(row.results.start)]
+                        b.insts[k] == ir.Const(result: r, bits: bits)
+                            && a.origins[k] == b.origins[k]
+                    }
                 } else {
                     false
                 }
