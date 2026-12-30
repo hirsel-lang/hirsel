@@ -1,0 +1,299 @@
+// A choice between two floats by their order is one operation. `lesser(a, b)` is `a` when a < b and
+// `greater(a, b)` is `a` when a > b, and both are `b` otherwise: for a NaN, and for two zeros.
+//
+// A choice becomes one only where it takes the same operand in those cases too. An operation
+// gives a NaN its one meaning, so this runs while each operand of a comparison still has it,
+// before `whole_vectors` leaves out the normalizations nothing reads.
+
+const EXTREME_WORDS: u64 = 3
+
+type Extreme: plain {
+    greater: bool,
+    wide: bool,
+    first: ir.ValueId,
+    second: ir.ValueId,
+}
+
+// The operation and operands when `v` is what a scalar float operation of two operands made.
+fn extreme_made(
+    b: ir.Body,
+    at: List[u64],
+    v: ir.ValueId,
+) -> Option[(machine.FloatOp, bool, u64, u64)] {
+    let k = at[ir.value_name(v)]
+    if k == PR_NONE {
+        return None
+    }
+    let (op, wide) = machine.inline_float(b, k)?
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    if machine.float_operands(op) != 2 {
+        return None
+    }
+    Some((op, wide, pk_arg(b, row, 0), pk_arg(b, row, 1)))
+}
+
+fn extreme_same(b: ir.Body, at: List[u64], x: u64, y: u64) -> bool {
+    if x == y {
+        return true
+    }
+    match word_const(b, at, value_of(x)) {
+        Some(bits) => word_const(b, at, value_of(y)) == Some(bits),
+        None => false,
+    }
+}
+
+fn extreme_sign(wide: bool) -> u64 {
+    if wide {
+        1 << 63
+    } else {
+        1 << 31
+    }
+}
+
+// Whether `x` is a constant that only a float of the same bits equals.
+fn extreme_pinned(b: ir.Body, at: List[u64], x: u64, wide: bool) -> bool {
+    let Some(bits) = word_const(b, at, value_of(x)) else {
+        return false
+    }
+    let size = bits & ~extreme_sign(wide)
+    size != 0
+        && size
+            <= if wide {
+                0x7FF0000000000000
+            } else {
+                0x7F800000
+            }
+}
+
+// What picks the same float as `yes` when `test` holds and `no` when it does not.
+fn extreme_of(
+    b: ir.Body,
+    at: List[u64],
+    test: ir.ValueId,
+    yes: ir.ValueId,
+    no: ir.ValueId,
+) -> Option[Extreme] {
+    let (op, wide, l, r) = extreme_made(b, at, test)?
+    if op != machine.FLt && op != machine.FLe {
+        return None
+    }
+    let strict = op == machine.FLt
+    let (p, q) = (ir.value_name(yes), ir.value_name(no))
+    // Equal floats have to have equal bits where the test takes the first of two equal ones.
+    if strict || extreme_pinned(b, at, l, wide) || extreme_pinned(b, at, r, wide) {
+        if extreme_same(b, at, p, l) && extreme_same(b, at, q, r) {
+            return Some(Extreme(greater: false, wide: wide, first: yes, second: no))
+        }
+        if extreme_same(b, at, p, r) && extreme_same(b, at, q, l) {
+            return Some(Extreme(greater: true, wide: wide, first: yes, second: no))
+        }
+    }
+    None
+}
+
+// One way of a branch: the block it works its words out in, if any, and the edge it leaves by.
+fn extreme_way(b: ir.Body, f: PrFlow, e: ir.EdgeId) -> (u64, u64) {
+    let out: u64 = int.widen(e.id)
+    let row = b.edges[out]
+    let t: u64 = int.widen(row.target.id)
+    if row.args.len != 0 || t == 0 || f.exc[t] || list.len(f.preds[t]) != 1 {
+        return (PR_NONE, out)
+    }
+    let ir.Jump(next) = b.blocks[t].term else {
+        return (PR_NONE, out)
+    }
+    let r = b.blocks[t].insts
+    if r.len > 4 {
+        return (PR_NONE, out)
+    }
+    for k in int.widen(r.start) .. ir.end(r) {
+        let ir.Const(..) = b.insts[k] else {
+            return (PR_NONE, out)
+        }
+    }
+    (t, int.widen(next.id))
+}
+
+type ExtremeBranch {
+    block: u64,
+    ways: (u64, u64),
+    edge: u64,
+    // The words both ways hand on, or the operation that picks between theirs.
+    out: List[(ir.ValueId, Option[Extreme])],
+}
+
+fn extreme_branch(b: ir.Body, f: PrFlow, at: List[u64], t: u64) -> Option[ExtremeBranch] {
+    let ir.Branch(condition: test, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    if y == n || f.exc[t] {
+        return None
+    }
+    let (over, left) = extreme_way(b, f, y)
+    let (under, right) = extreme_way(b, f, n)
+    let (p, q) = (b.edges[left], b.edges[right])
+    let join: u64 = int.widen(p.target.id)
+    if p.target != q.target
+        || p.args.len != q.args.len
+        || join == 0
+        || f.exc[join]
+        || over != PR_NONE && over == under {
+        return None
+    }
+    let mut out: List[(ir.ValueId, Option[Extreme])] = []
+    let mut picks = 0u64
+    for i in 0u64 .. int.widen(p.args.len) {
+        let yes = b.pool[int.widen(p.args.start) + i]
+        let no = b.pool[int.widen(q.args.start) + i]
+        if yes == no {
+            ir.push(mut out, (yes, None))
+            continue
+        }
+        picks += 1
+        if picks > EXTREME_WORDS {
+            return None
+        }
+        ir.push(mut out, (yes, Some(extreme_of(b, at, test, yes, no)?)))
+    }
+    if picks == 0 {
+        return None
+    }
+    Some(ExtremeBranch(block: t, ways: (over, under), edge: left, out: take out))
+}
+
+type ExtremeNames: plain {
+    lesser32: Option[ir.Callee],
+    greater32: Option[ir.Callee],
+    lesser64: Option[ir.Callee],
+    greater64: Option[ir.Callee],
+}
+
+fn extreme_call(
+    mut w: ir.Body,
+    mut names: ExtremeNames,
+    x: Extreme,
+    result: ir.ValueId,
+) -> ir.Inst {
+    let known = match (x.wide, x.greater) {
+        (false, false) => names.lesser32,
+        (false, true) => names.greater32,
+        (true, false) => names.lesser64,
+        (true, true) => names.greater64,
+    }
+    let callee = match known {
+        Some(c) => c,
+        None => match (x.wide, x.greater) {
+            (false, false) => {
+                let c = intrinsic_name(mut w, "f32_lesser")
+                names.lesser32 = Some(c)
+                c
+            }
+            (false, true) => {
+                let c = intrinsic_name(mut w, "f32_greater")
+                names.greater32 = Some(c)
+                c
+            }
+            (true, false) => {
+                let c = intrinsic_name(mut w, "f64_lesser")
+                names.lesser64 = Some(c)
+                c
+            }
+            (true, true) => {
+                let c = intrinsic_name(mut w, "f64_greater")
+                names.greater64 = Some(c)
+                c
+            }
+        },
+    }
+    pk_call(mut w, callee, [x.first, x.second], result)
+}
+
+fn orders_floats(b: ir.Body) -> bool {
+    for row in view b.calls {
+        if let ir.Runtime(r) = row.callee && r.len == 6 {
+            if let Some((machine.FLt | machine.FLe, _)) = machine.float_spelled(b, r) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn float_extremes(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || !orders_floats(b) || !single_words(b) || !know_flow(b, mut known) {
+        return None
+    }
+    let at = made_at(b)
+    let mut picks: List[(u64, Extreme)] = []
+    for k in 0u64 .. list.len(b.insts) {
+        if let Some((test, yes, no)) = rw_select(b, k) {
+            if let Some(x) = extreme_of(b, at, test, yes, no) {
+                ir.push(mut picks, (k, x))
+            }
+        }
+    }
+    let mut branches: List[ExtremeBranch] = []
+    if let Some(f) = view known.flow {
+        for t in f.order {
+            if let Some(take x) = extreme_branch(b, f, at, t) {
+                ir.push(mut branches, take x)
+            }
+        }
+    }
+    if list.is_empty(picks) && list.is_empty(branches) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut names = ExtremeNames(lesser32: None, greater32: None, lesser64: None, greater64: None)
+    for (k, x) in picks {
+        let ir.Call(call: c) = b.insts[k] else {
+            continue
+        }
+        let result = b.pool[int.widen(b.calls[int.widen(c.id)].results.start)]
+        let made = extreme_call(mut w, mut names, x, result)
+        w.insts[k] = made
+    }
+    let origin = ir.origin(0, false, 0)
+    for x in view branches {
+        let start = list.len(w.insts)
+        for t in [x.block, x.ways.0, x.ways.1] {
+            if t == PR_NONE {
+                continue
+            }
+            let r = b.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                let inst = w.insts[k]
+                ir.push(mut w.insts, inst)
+                ir.push(mut w.origins, b.origins[k])
+            }
+        }
+        let mut out: List[ir.ValueId] = []
+        for (v, pick) in x.out {
+            let Some(e) = pick else {
+                ir.push(mut out, v)
+                continue
+            }
+            let made = fresh_value(mut w)
+            let call = extreme_call(mut w, mut names, e, made)
+            ir.push(mut w.insts, call)
+            ir.push(mut w.origins, origin)
+            ir.push(mut out, made)
+        }
+        w.blocks[x.block].insts = pk_range(start, list.len(w.insts))
+        let to: u64 = int.widen(b.edges[x.edge].target.id)
+        let exit = fresh_edge(mut w, to, out)
+        w.blocks[x.block].term = ir.Jump(exit)
+    }
+    if !list.is_empty(branches) {
+        w = keep_reached(w, reached_blocks(w))
+    }
+    if know_flow(w, mut known) {
+        if let Some(f) = view known.flow {
+            let _ = drop_unused(mut w, f)
+        }
+    }
+    Some(take w)
+}

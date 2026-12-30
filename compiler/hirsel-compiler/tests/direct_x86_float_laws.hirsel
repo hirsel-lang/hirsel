@@ -53,8 +53,21 @@ fn xf_lane(d: bool, old: u64, v: u64) -> u64 {
     }
 }
 
-// addsd/ss, subsd/ss, mulsd/ss, divsd/ss and sqrtsd/ss on lanes `a` and `b`.
+// addsd/ss, subsd/ss, mulsd/ss, divsd/ss, sqrtsd/ss, minsd/ss and maxsd/ss on lanes `a` and `b`.
 fn xf_arith(d: bool, opcode: u64, a: u64, b: u64) -> u64 {
+    if opcode == 0x5D || opcode == 0x5F {
+        let (x, y) = if opcode == 0x5D {
+            (a, b)
+        } else {
+            (b, a)
+        }
+        // The first source only when the order holds, and either one unchanged.
+        return if float.lt(fp_wide(d, x), fp_wide(d, y)) {
+            a
+        } else {
+            b
+        }
+    }
     if opcode != 0x51 && fp_nan(d, a) {
         return a | fp_quiet_bit(d)
     }
@@ -292,6 +305,19 @@ fn xf_whole(d: bool, mode: u64, v: u64) -> u64 {
         }
 }
 
+// The flags of ucomisd or ucomiss: an unordered pair sets all three.
+fn xf_order(mut c: XfCpu, d: bool, left: u64, right: u64) {
+    let x = xf_low(d, left)
+    let y = xf_low(d, right)
+    let unordered = fp_nan(d, x) || fp_nan(d, y)
+    let less = !unordered && float.lt(fp_wide(d, x), fp_wide(d, y))
+    let equal = !unordered && float.eq(fp_wide(d, x), fp_wide(d, y))
+    c.zf = unordered || equal
+    c.pf = unordered
+    c.cf = unordered || less
+    c.sf = false
+}
+
 // The float an instruction reads through a memory operand, and where its encoding ends. Such a
 // run gives the one word of memory and its address after the thirty-two registers.
 fn xf_mem_read(code: Bytes, pc: u64, xx: u64, bx: u64, regs: List[u64]) -> (u64, u64) {
@@ -473,7 +499,7 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 continue
             }
             pc = end
-            if (op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E)
+            if (op == 0x51 || op == 0x58 || op == 0x59 || op >= 0x5C && op <= 0x5F)
                 && (pp == 2 || pp == 3) {
                 c.xmm[
                     z
@@ -495,16 +521,8 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 c.xmm[z] = xf_low(vw, c.regs[r])
             } else if modrm >= 0xC0 && op == 0x7E && pp == 1 {
                 c.regs[r] = xf_low(vw, c.xmm[z])
-            } else if modrm >= 0xC0 && op == 0x2E && (pp == 0 || pp == 1) {
-                let x = xf_low(d, c.xmm[z])
-                let y = xf_low(d, c.xmm[r])
-                let unordered = fp_nan(d, x) || fp_nan(d, y)
-                let less = !unordered && float.lt(fp_wide(d, x), fp_wide(d, y))
-                let equal = !unordered && float.eq(fp_wide(d, x), fp_wide(d, y))
-                c.zf = unordered || equal
-                c.pf = unordered
-                c.cf = unordered || less
-                c.sf = false
+            } else if op == 0x2E && (pp == 0 || pp == 1) {
+                xf_order(mut c, d, c.xmm[z], from)
             } else if modrm >= 0xC0 && op == 0x2A && (pp == 2 || pp == 3) && vw {
                 let s = signed_of(c.regs[r])
                 let v = if d {
@@ -596,19 +614,25 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                     pc = end
                     continue
                 }
-                let (slot, end) = xf_slot(code, pc + 2)
                 assert(bx == 0)
+                if legacy == 0xF2 && op == 0x11 || legacy == 0x66 && op == 0xD6 {
+                    let (slot, end) = xf_slot(code, pc + 2)
+                    ir.map_insert(mut slots, slot, c.xmm[reg])
+                    pc = end
+                    continue
+                }
+                let (from, end) = xf_mem_word(code, pc + 2, xx, bx, regs, slots)
                 // A move that starts an XMM register clears the rest of it.
                 if legacy == 0xF2 && op == 0x10 || legacy == 0xF3 && op == 0x7E {
-                    c.xmm[reg] = slot_word(slots, slot)
+                    c.xmm[reg] = from
                 } else if legacy == 0xF3 && op == 0x10 || legacy == 0x66 && op == 0x6E {
-                    c.xmm[reg] = xf_low(w, slot_word(slots, slot))
-                } else if legacy == 0xF2 && op == 0x11 || legacy == 0x66 && op == 0xD6 {
-                    ir.map_insert(mut slots, slot, c.xmm[reg])
+                    c.xmm[reg] = xf_low(w, from)
+                } else if op == 0x2E && (legacy == 0x66 || legacy == 0) {
+                    xf_order(mut c, legacy == 0x66, c.xmm[reg], from)
                 } else if (legacy == 0xF2 || legacy == 0xF3) && op != 0x10 && op != 0x11 {
                     let d = legacy == 0xF2
                     let old = c.xmm[reg]
-                    let v = xf_arith(d, op, xf_low(d, old), xf_low(d, slot_word(slots, slot)))
+                    let v = xf_arith(d, op, xf_low(d, old), xf_low(d, from))
                     c.xmm[reg] = xf_lane(d, old, v)
                 } else {
                     fail("unmodelled memory 0F \(op)")
@@ -622,6 +646,13 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 c.xmm[reg] = c.xmm[rm]
             } else if op == 0x57 && legacy == 0 {
                 c.xmm[reg] = c.xmm[reg] ^ c.xmm[rm]
+            } else if op >= 0x40 && op <= 0x4F && legacy == 0 {
+                let from = if xf_cond(c, overflow, op & 0xF) {
+                    c.regs[rm]
+                } else {
+                    c.regs[reg]
+                }
+                c.regs[reg] = xf_low(w, from)
             } else if op == 0xDB && legacy == 0x66 {
                 c.xmm[reg] = c.xmm[reg] & c.xmm[rm]
             } else if op == 0xEB && legacy == 0x66 {
@@ -668,16 +699,7 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 pc += 1
                 c.xmm[rm] = (c.xmm[rm] & LOW32) >> count
             } else if op == 0x2E && (legacy == 0x66 || legacy == 0) {
-                let d = legacy == 0x66
-                let x = xf_low(d, c.xmm[reg])
-                let y = xf_low(d, c.xmm[rm])
-                let unordered = fp_nan(d, x) || fp_nan(d, y)
-                let less = !unordered && float.lt(fp_wide(d, x), fp_wide(d, y))
-                let equal = !unordered && float.eq(fp_wide(d, x), fp_wide(d, y))
-                c.zf = unordered || equal
-                c.pf = unordered
-                c.cf = unordered || less
-                c.sf = false
+                xf_order(mut c, legacy == 0x66, c.xmm[reg], c.xmm[rm])
             } else if legacy == 0xF2 || legacy == 0xF3 {
                 let d = legacy == 0xF2
                 let old = c.xmm[reg]
@@ -702,7 +724,7 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                     }
                 } else if op == 0x5A {
                     c.xmm[reg] = xf_lane(!d, old, fp_convert(!d, xf_low(d, c.xmm[rm])))
-                } else if op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E {
+                } else if op == 0x51 || op == 0x58 || op == 0x59 || op >= 0x5C && op <= 0x5F {
                     let v = xf_arith(d, op, xf_low(d, old), xf_low(d, c.xmm[rm]))
                     c.xmm[reg] = xf_lane(d, old, v)
                 } else {
@@ -908,6 +930,28 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
 
 // What the runtime helper of each operation returns.
 fn xf_want(op: machine.FloatOp, wide: bool, a: u64, b: u64) -> u64 {
+    if op == machine.FLesser || op == machine.FGreater {
+        let (x, y) = if op == machine.FLesser {
+            (a, b)
+        } else {
+            (b, a)
+        }
+        let (below, one) = if wide {
+            (host_binary64(5, x, y), 0x3FF0000000000000u64)
+        } else {
+            (host_binary32(5, x & LOW32, y & LOW32), 0x3F800000u64)
+        }
+        let taken = if below == 1 {
+            a
+        } else {
+            b
+        }
+        return if wide {
+            host_binary64(2, taken, one)
+        } else {
+            host_binary32(2, taken & LOW32, one)
+        }
+    }
     let k = match op {
         machine.FAdd => 0u64,
         machine.FSub => 1,
@@ -917,6 +961,8 @@ fn xf_want(op: machine.FloatOp, wide: bool, a: u64, b: u64) -> u64 {
         machine.FLt => 5,
         machine.FLe => 6,
         machine.FSqrt
+            | machine.FLesser
+            | machine.FGreater
             | machine.FFloor
             | machine.FCeil
             | machine.FTrunc
@@ -990,6 +1036,8 @@ fn xf_want(op: machine.FloatOp, wide: bool, a: u64, b: u64) -> u64 {
             | machine.FSub
             | machine.FMul
             | machine.FDiv
+            | machine.FLesser
+            | machine.FGreater
             | machine.FEq
             | machine.FLt
             | machine.FLe
@@ -1116,6 +1164,8 @@ fn direct_x86_inline_float_operations_match_the_runtime_helpers_in_every_registe
         (machine.FMul, "mul"),
         (machine.FDiv, "div"),
         (machine.FSqrt, "sqrt"),
+        (machine.FLesser, "lesser"),
+        (machine.FGreater, "greater"),
         (machine.FEq, "eq"),
         (machine.FLt, "lt"),
         (machine.FLe, "le"),
@@ -1305,7 +1355,15 @@ fn x86_v3_scalar_values_cover_aliases_memory_conversions_nan_and_stores() {
             let d: u8 = int.truncate(16 + i)
             let l: u8 = int.truncate(16 + ((i + 5) % 16))
             let r: u8 = int.truncate(16 + ((i + 11) % 16))
-            for op in [machine.FAdd, machine.FSub, machine.FMul, machine.FDiv, machine.FSqrt] {
+            for op in [
+                machine.FAdd,
+                machine.FSub,
+                machine.FMul,
+                machine.FDiv,
+                machine.FSqrt,
+                machine.FLesser,
+                machine.FGreater,
+            ] {
                 let (code, _) = x86_64.float_target_code(op, wide, d, l, r, true)
                 list.fill(mut regs, 32, 0x5151000000000000u64)
                 regs[int.widen(l)] = a
@@ -1527,6 +1585,8 @@ fn x86_float_homes_keep_aliases_and_canonicalize_word_results() {
             machine.FMul,
             machine.FDiv,
             machine.FSqrt,
+            machine.FLesser,
+            machine.FGreater,
             machine.FWiden,
             machine.FNarrow,
             machine.FEq,
@@ -3983,6 +4043,8 @@ fn scalar_float_doubling_by_two_uses_add_and_preserves_ieee_bits() {
                                 | machine.FMul
                                 | machine.FDiv
                                 | machine.FSqrt
+                                | machine.FLesser
+                                | machine.FGreater
                                 | machine.FFloor
                                 | machine.FCeil
                                 | machine.FTrunc
@@ -4386,6 +4448,8 @@ fn float_bank_boundary_keeps_loop_accumulators_in_bank_and_canonicalizes_at_exit
                                 | machine.FMul
                                 | machine.FDiv
                                 | machine.FSqrt
+                                | machine.FLesser
+                                | machine.FGreater
                                 | machine.FFloor
                                 | machine.FCeil
                                 | machine.FTrunc
