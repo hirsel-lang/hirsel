@@ -7,7 +7,8 @@
 // the lists it indexes, and then runs a copy without those tests. The loop itself stays: it
 // runs when a test refuses the range, and it takes over where the copy's count ends, so
 // every failure and every result still comes from the loop as written. A copy that only moves
-// one byte a turn moves sixteen at a time first.
+// words takes sixteen or thirty-two bytes at a time first, where no turn of such a group takes
+// or stores a word that a later part of an earlier one does.
 //
 // In a task the copy leaves the ticks out too. It takes only the turns before the tick that may
 // call the runtime, and every way out of it writes back the steps its turns took.
@@ -1149,7 +1150,10 @@ fn empty_header_value(b: ir.Body, def: List[u64], v: ir.ValueId) -> bool {
         return false
     }
     let row = b.calls[int.widen(cid.id)]
-    if row.fail != None || row.results.len != 1 || row.args.len != 1 || !runtime_named(b, k, STATIC_AT) {
+    if row.fail != None
+        || row.results.len != 1
+        || row.args.len != 1
+        || !runtime_named(b, k, STATIC_AT) {
         return false
     }
     let ir.ByValue(av) = b.args[int.widen(row.args.start)] else {
@@ -11371,8 +11375,8 @@ fn try_split(
     entry
 }
 
-// A forward copy may read a group before storing it if the destination begins before the
-// source or at least one group past it. Counts stay in elements, distances in bytes.
+// Moves whole groups of turns before the copy of a loop that does nothing else. Every test of
+// the loop is settled by now.
 fn wide_moves(
     b: ir.Body,
     s: Sums,
@@ -11384,80 +11388,31 @@ fn wide_moves(
     mut w: ir.Body,
     mut notes: Option[Asker],
 ) -> bool {
-    if let FixedStep(step) = c.step && step != 1 {
-        return false
+    let by = match c.step {
+        FixedStep(step) => step,
+        InvariantStep(_) => 1,
     }
-    let first: u64 = int.widen(b.blocks[q.head].params.start)
-    for e in q.back {
-        let args: u64 = int.widen(b.edges[e].args.start)
-        for i in 0u64 .. list.len(g.params) {
-            if i != c.at && b.pool[args + i] != b.pool[first + i] {
-                return false
-            }
+    let mut r = travels(b, s, q, c.at, by)
+    if let InvariantStep(_) = c.step {
+        r.slopes[c.at] = Some(1)
+    }
+    for slope in r.slopes {
+        if slope == None {
+            return false
         }
     }
-    let mut read = PR_NONE
-    let mut stored: Option[(ir.AddressId, ir.ValueId, u64)] = None
+    let mut path: List[u64] = ir.empty_list()
     for t in q.blocks {
-        if !walked[t] {
-            continue
-        }
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            match b.insts[i] {
-                ir.Read(result: r, ..) if g.moved[ir.value_name(r)] == PR_NONE => {
-                    if read != PR_NONE || t == q.head {
-                        return false
-                    }
-                    read = i
-                }
-                ir.Store(address: a, value: v) => {
-                    if stored != None {
-                        return false
-                    }
-                    stored = Some((a, v, i))
-                }
-                ir.Call(..) if !is_tick(b, i) => return false,
-                ir.Binary(op: ir.Div | ir.Rem, ..) => return false,
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Binary(
-                        op: ir.Add
-                            | ir.Sub
-                            | ir.Mul
-                            | ir.Div
-                            | ir.Rem
-                            | ir.Shl
-                            | ir.Shr
-                            | ir.BitAnd
-                            | ir.BitOr
-                            | ir.BitXor
-                            | ir.Min
-                            | ir.Max,
-                        ty: _,
-                        result: _,
-                        left: _,
-                        right: _,
-                        fail: _,
-                    )
-                    | ir.Compare(..)
-                    | ir.Place(..)
-                    | ir.Read(..)
-                    | ir.Locate(..)
-                    | ir.Store(..)
-                    | ir.Drop(..)
-                    | ir.Tick(..)
-                    | ir.Call(..) => {}
-            }
+        if walked[t] {
+            ir.push(mut path, t)
         }
     }
-    let Some((target, v, store_i)) = stored else {
-        return false
-    }
-    if read == PR_NONE || def_in(u, ir.value_name(v)) != read {
-        if option.is_some(view notes) {
+    let mut odd = PR_NONE
+    let Some((moves, width)) = turn_moves(b, s, q, u, path, mut odd, mut r, mut g, mut w) else {
+        if odd != PR_NONE && option.is_some(view notes) {
             note_decision(
                 mut notes,
-                place_of(b, store_i),
+                place_of(b, odd),
                 "direct_vectorize",
                 "missed",
                 "loops",
@@ -11474,129 +11429,620 @@ fn wide_moves(
         }
         return false
     }
-    let ir.Read(address: source, ..) = b.insts[read] else {
-        return false
-    }
-    let Some((from, into, width)) = move_bases(b, s, u, c, source, target, mut g, mut w) else {
-        return false
-    }
-    let count = ir.value_name(g.params[c.at])
-    let last = g.last
-    let batch = if width == 1 {
-        LOOP_WIDE
-    } else {
-        2 * LOOP_WIDE
-    }
-    let group = batch / width
-    let wide = front_constant(mut w, mut g, batch)
-    let short = front_constant(mut w, mut g, group - 1)
-    let apart = front_word(mut w, mut g, ir.Sub, into, from)
+    let down = int.wrapping_mul(moves[0].at.slope, by) != width
+    let batch = moved_batch(width)
+    let written = list.len(g.insts)
     let mut all = PR_NONE
-    front_less(mut w, mut g, wide, apart, mut all)
+    if !moves_apart(moves, down, batch, mut r, mut g, mut w, mut all) {
+        return false
+    }
     if let InvariantStep(step) = c.step {
         let one = front_constant(mut w, mut g, 1)
         front_less(mut w, mut g, step, one, mut all)
     }
-    if width > 1 {
-        let largest = front_constant(mut w, mut g, PK_ONES / width)
-        front_less(mut w, mut g, last, largest, mut all)
+    let last = g.last
+    let mut later: List[ir.Inst] = ir.empty_list()
+    for i in written .. list.len(g.insts) {
+        ir.push(mut later, g.insts[i])
     }
-    if group > LOOP_TURNS || c.wraps {
+    ir.truncate(mut g.insts, written)
+    let short = front_constant(mut w, mut g, (batch / width - 1) * by)
+    // A run too short for one group goes on before it pays for the other tests.
+    if batch / width > LOOP_TURNS || c.wraps {
+        let count = ir.value_name(g.params[c.at])
         let room = front_word(mut w, mut g, ir.Sub, last, count)
-        front_less(mut w, mut g, short, room, mut all)
+        let mut enough = PR_NONE
+        front_less(mut w, mut g, short, room, mut enough)
+        let next = list.len(w.blocks) + 1
+        let no = fresh_edge(mut w, next + 2, clone(g.params))
+        let yes = fresh_edge(mut w, next, ir.empty_list())
+        close_block(mut w, mut g, ir.Branch(condition: value_of(enough), yes: yes, no: no))
+    }
+    for inst in later {
+        ir.push(mut g.insts, inst)
     }
     let stop = front_word(mut w, mut g, ir.Sub, last, short)
-    let turn = list.len(w.blocks) + 1
-    let yes = fresh_edge(mut w, turn, [value_of(count)])
-    let params = clone(g.params)
-    let no = fresh_edge(mut w, turn + 1, params)
-    close_block(mut w, mut g, ir.Branch(condition: value_of(all), yes: yes, no: no))
-    let k = fresh_value(mut w)
-    g.opening = pk_pool(mut w, [k])
-    let offset = if width == 1 {
-        ir.value_name(k)
-    } else {
-        let stride = front_constant(mut w, mut g, width)
-        front_word(mut w, mut g, ir.Mul, ir.value_name(k), stride)
-    }
-    let src = front_word(mut w, mut g, ir.Add, from, offset)
-    let dst = front_word(mut w, mut g, ir.Add, into, offset)
-    for i in 0u64 .. batch / LOOP_WIDE {
-        let pair = lane_pair(mut w)
-        let off: u32 = ir.narrow(i * LOOP_WIDE)
-        lane_memory(mut w, mut g, src, off, pair, false)
-        lane_memory(mut w, mut g, dst, off, pair, true)
-    }
-    let size = front_constant(mut w, mut g, group)
-    let next = front_word(mut w, mut g, ir.Add, ir.value_name(k), size)
-    let mut more = PR_NONE
-    front_less(mut w, mut g, next, stop, mut more)
-    let mut left = clone(g.params)
-    left[c.at] = value_of(next)
-    let again = fresh_edge(mut w, turn, [value_of(next)])
-    let done = fresh_edge(mut w, turn + 1, left)
-    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: done))
+    move_groups(moves, width, stop, PR_NONE, all, mut r, mut g, mut w)
     true
 }
 
-fn move_bases(
-    b: ir.Body,
-    s: Sums,
-    u: Turned,
-    c: Counted,
-    source: ir.AddressId,
-    target: ir.AddressId,
-    mut g: Front,
-    mut w: ir.Body,
-) -> Option[(u64, u64, u64)] {
-    let Some((base, at)) = byte_place(b, source) else {
-        let src = lane_stream(b, s, u, c, g, source)?
-        let dst = lane_stream(b, s, u, c, g, target)?
-        if src.width != dst.width || src.width == 1 || src.base == dst.base {
-            return None
-        }
-        let from = carry(b, s, u, mut g, mut w, src.base)
-        let into = carry(b, s, u, mut g, mut w, dst.base)
-        return Some((from, into, src.width))
-    }
-    let (into_base, into_at) = byte_place(b, target)?
-    let slopes = [
-        slope(b, s, u, c, g, base, LOOP_DEPTH),
-        slope(b, s, u, c, g, at, LOOP_DEPTH),
-        slope(b, s, u, c, g, into_base, LOOP_DEPTH),
-        slope(b, s, u, c, g, into_at, LOOP_DEPTH),
-    ]
-    for pair in [0u64, 2u64] {
-        let (Some(x), Some(y)) = (slopes[pair], slopes[pair + 1]) else {
-            return None
-        }
-        if x + y != 1 {
-            return None
-        }
-    }
-    let zero = front_constant(mut w, mut g, 0)
-    let base = at_count(b, s, u, c, mut g, mut w, base, zero)
-    let at = at_count(b, s, u, c, mut g, mut w, at, zero)
-    let from = front_word(mut w, mut g, ir.Add, base, at)
-    let into_base = at_count(b, s, u, c, mut g, mut w, into_base, zero)
-    let into_at = at_count(b, s, u, c, mut g, mut w, into_at, zero)
-    let into = front_word(mut w, mut g, ir.Add, into_base, into_at)
-    Some((from, into, 1))
+// `name + offset + slope * count`, in words that wrap, `name` being PR_NONE for none.
+type CountLine: plain + key {
+    name: u64,
+    offset: u64,
+    slope: u64
 }
 
-// The base and the index of an address of one byte.
-fn byte_place(b: ir.Body, a: ir.AddressId) -> Option[(u64, u64)] {
-    let row = b.addresses[int.widen(a.id)]
-    let ir.ValueBase(v) = row.base else {
+// How the words a loop starts with follow its count, which is parameter `at` of the head and
+// moves by `by` a turn. `slopes` holds how far each parameter moves when the count does by one.
+type Travel {
+    at: u64,
+    count: u64,
+    by: u64,
+    slopes: List[Option[u64]],
+    made: List[Made]
+}
+
+// A word the tests before the loop already compute. The right side of a product is a number.
+type Made: plain {
+    op: ir.BinaryOp,
+    left: u64,
+    right: u64,
+    result: u64
+}
+
+// A read or a store of a turn. `pair` is the read whose word a store puts down.
+type Moved: plain {
+    at: CountLine,
+    pair: u64,
+    store: bool
+}
+
+// Two lists whose words a turn takes `lo` to `hi` bytes apart, on top of `left - right`.
+type Apart: plain {
+    left: u64,
+    right: u64,
+    lo: u64,
+    hi: u64
+}
+
+// The reads and stores of the turns a group takes at once.
+const MOVED_WORDS: u64 = 8
+
+fn travels(b: ir.Body, s: Sums, q: Turning, at: u64, by: u64) -> Travel {
+    let params = b.blocks[q.head].params
+    let falls = by >> 63 == 1
+    let mut slopes: List[Option[u64]] = ir.empty_list()
+    for i in 0u64 .. int.widen(params.len) {
+        let word = ir.value_name(b.pool[int.widen(params.start) + i])
+        let mut slope: Option[u64] = None
+        let mut first = true
+        for e in q.back {
+            let next = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + i])
+            let found = if s.root[next] != word {
+                None
+            } else if falls {
+                whole_slope(int.wrapping_sub(0, s.offset[next]), int.wrapping_sub(0, by))
+            } else {
+                whole_slope(s.offset[next], by)
+            }
+            slope = if first || found == slope {
+                found
+            } else {
+                None
+            }
+            first = false
+        }
+        ir.push(mut slopes, slope)
+    }
+    Travel(
+        at: at,
+        count: ir.value_name(b.pool[int.widen(params.start) + at]),
+        by: by,
+        slopes: take slopes,
+        made: ir.empty_list(),
+    )
+}
+
+fn whole_slope(moved: u64, by: u64) -> Option[u64] {
+    if moved % by == 0 {
+        return Some(moved / by)
+    }
+    let back = int.wrapping_sub(0, moved)
+    if back % by == 0 {
+        return Some(int.wrapping_sub(0, back / by))
+    }
+    None
+}
+
+fn reach_word(mut r: Travel, mut g: Front, mut w: ir.Body, op: ir.BinaryOp, l: u64, x: u64) -> u64 {
+    for m in r.made {
+        if m.op == op && m.left == l && m.right == x {
+            return m.result
+        }
+    }
+    let right = if op == ir.Mul {
+        front_constant(mut w, mut g, x)
+    } else {
+        x
+    }
+    let result = front_word(mut w, mut g, op, l, right)
+    ir.push(mut r.made, Made(op: op, left: l, right: x, result: result))
+    result
+}
+
+fn reach_sum(mut r: Travel, mut g: Front, mut w: ir.Body, x: CountLine, y: CountLine) -> CountLine {
+    let name = if x.name == PR_NONE {
+        y.name
+    } else if y.name == PR_NONE {
+        x.name
+    } else {
+        reach_word(
+            mut r,
+            mut g,
+            mut w,
+            ir.Add,
+            order.min(x.name, y.name),
+            order.max(x.name, y.name),
+        )
+    }
+    CountLine(
+        name: name,
+        offset: int.wrapping_add(x.offset, y.offset),
+        slope: int.wrapping_add(x.slope, y.slope),
+    )
+}
+
+fn reach_less(
+    mut r: Travel,
+    mut g: Front,
+    mut w: ir.Body,
+    x: CountLine,
+    y: CountLine,
+) -> CountLine {
+    let name = if y.name == PR_NONE {
+        x.name
+    } else if x.name == y.name {
+        PR_NONE
+    } else {
+        let from = if x.name == PR_NONE {
+            front_constant(mut w, mut g, 0)
+        } else {
+            x.name
+        }
+        reach_word(mut r, mut g, mut w, ir.Sub, from, y.name)
+    }
+    CountLine(
+        name: name,
+        offset: int.wrapping_sub(x.offset, y.offset),
+        slope: int.wrapping_sub(x.slope, y.slope),
+    )
+}
+
+fn reach_times(mut r: Travel, mut g: Front, mut w: ir.Body, x: CountLine, by: u64) -> CountLine {
+    let name = if x.name == PR_NONE || by == 1 {
+        x.name
+    } else {
+        reach_word(mut r, mut g, mut w, ir.Mul, x.name, by)
+    }
+    CountLine(
+        name: name,
+        offset: int.wrapping_mul(x.offset, by),
+        slope: int.wrapping_mul(x.slope, by),
+    )
+}
+
+// The word `x` is where the count is `count`.
+fn reach_at(mut r: Travel, mut g: Front, mut w: ir.Body, x: CountLine, count: u64) -> u64 {
+    let mut out = x.name
+    if x.slope != 0 {
+        let moved = if x.slope == 1 {
+            count
+        } else {
+            reach_word(mut r, mut g, mut w, ir.Mul, count, x.slope)
+        }
+        out = if out == PR_NONE {
+            moved
+        } else {
+            reach_word(mut r, mut g, mut w, ir.Add, out, moved)
+        }
+    }
+    let offset = front_constant(mut w, mut g, x.offset)
+    if out == PR_NONE {
+        offset
+    } else if x.offset == 0 {
+        out
+    } else {
+        front_word(mut w, mut g, ir.Add, out, offset)
+    }
+}
+
+// `v` as a line over the count, when the loop makes it from its count and steady words.
+fn reach_of(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    v: u64,
+    depth: u64,
+    mut r: Travel,
+    mut g: Front,
+    mut w: ir.Body,
+) -> Option[CountLine] {
+    let offset = s.offset[v]
+    let root = s.root[v]
+    if root == PR_NONE {
+        return Some(CountLine(name: PR_NONE, offset: offset, slope: 0))
+    }
+    let mut out = root_reach(b, s, q, u, root, depth, mut r, mut g, mut w)?
+    out.offset = int.wrapping_add(out.offset, offset)
+    Some(out)
+}
+
+fn root_reach(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    v: u64,
+    depth: u64,
+    mut r: Travel,
+    mut g: Front,
+    mut w: ir.Body,
+) -> Option[CountLine] {
+    if v == r.count {
+        return Some(CountLine(name: PR_NONE, offset: 0, slope: 1))
+    }
+    let head: u64 = int.widen(b.blocks[q.head].params.start)
+    for i in 0u64 .. list.len(r.slopes) {
+        if ir.value_name(b.pool[head + i]) != v {
+            continue
+        }
+        let slope = r.slopes[i]?
+        let start = CountLine(name: ir.value_name(g.params[i]), offset: 0, slope: slope)
+        if slope == 0 {
+            return Some(start)
+        }
+        let count = CountLine(name: ir.value_name(g.params[r.at]), offset: 0, slope: 0)
+        let moved = reach_times(mut r, mut g, mut w, count, slope)
+        return Some(reach_less(mut r, mut g, mut w, start, moved))
+    }
+    if steady(b, s, u, g, v, LOOP_DEPTH) {
+        return Some(CountLine(name: carry(b, s, u, mut g, mut w, v), offset: 0, slope: 0))
+    }
+    if depth == 0 || def_in(u, v) == PR_NONE {
         return None
     }
-    if row.steps.len != 1 {
+    let ir.Binary(op: op, ty: ir.I64 | ir.U64, left: l, right: y, ..) = b.insts[def_in(u, v)] else {
         return None
     }
-    let ir.Byte(x) = b.steps[int.widen(row.steps.start)] else {
+    if op != ir.Add && op != ir.Sub && op != ir.Mul {
         return None
     }
-    Some((ir.value_name(v), ir.value_name(x)))
+    let left = reach_of(b, s, q, u, ir.value_name(l), depth - 1, mut r, mut g, mut w)?
+    let right = reach_of(b, s, q, u, ir.value_name(y), depth - 1, mut r, mut g, mut w)?
+    if op == ir.Add {
+        return Some(reach_sum(mut r, mut g, mut w, left, right))
+    }
+    if op == ir.Sub {
+        return Some(reach_less(mut r, mut g, mut w, left, right))
+    }
+    if right.name == PR_NONE && right.slope == 0 {
+        return Some(reach_times(mut r, mut g, mut w, left, right.offset))
+    }
+    if left.name == PR_NONE && left.slope == 0 {
+        return Some(reach_times(mut r, mut g, mut w, right, left.offset))
+    }
+    None
+}
+
+// The reads and stores of a turn that does nothing but move words of one width between places
+// that go up or down by as much a turn, and that width. A lone store of anything else goes
+// to `odd`.
+fn turn_moves(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    path: List[u64],
+    mut odd: u64,
+    mut r: Travel,
+    mut g: Front,
+    mut w: ir.Body,
+) -> Option[(List[Moved], u64)] {
+    let mut places: List[(ir.AddressId, u64, bool)] = ir.empty_list()
+    let mut reads: List[(ir.ValueId, u64)] = ir.empty_list()
+    let mut stores = false
+    let mut lone = PR_NONE
+    for t in path {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[i] {
+                ir.Read(result: v, address: a) => if g.moved[ir.value_name(v)] == PR_NONE {
+                    if t == q.head {
+                        return None
+                    }
+                    ir.push(mut reads, (v, list.len(places)))
+                    ir.push(mut places, (a, PR_NONE, false))
+                }
+                ir.Store(address: a, value: v) => {
+                    let mut pair = PR_NONE
+                    for (x, k) in reads {
+                        if x == v {
+                            pair = k
+                        }
+                    }
+                    if lone != PR_NONE || pair == PR_NONE && stores {
+                        return None
+                    }
+                    if pair == PR_NONE {
+                        lone = i
+                    }
+                    stores = true
+                    ir.push(mut places, (a, pair, true))
+                }
+                ir.Call(..) => if !is_tick(b, i) {
+                    return None
+                }
+                ir.Binary(op: op, ..) => if op == ir.Div || op == ir.Rem {
+                    return None
+                }
+                ir.Drop(..) => return None,
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Locate(..)
+                    | ir.Tick(..) => {}
+            }
+        }
+    }
+    if lone != PR_NONE {
+        if list.len(reads) <= 1 {
+            odd = lone
+        }
+        return None
+    }
+    if !stores || list.len(places) > MOVED_WORDS {
+        return None
+    }
+    let mut out: List[Moved] = ir.empty_list()
+    let mut width = 0u64
+    let mut slope = 0u64
+    for (a, pair, store) in places {
+        let at = held_at(b, s, a)?
+        if at.root >= SLOT_ROOTS || width != 0 && at.width != width {
+            return None
+        }
+        let mut place = reach_of(b, s, q, u, at.root, LOOP_DEPTH, mut r, mut g, mut w)?
+        if at.index != PR_NONE {
+            let index = reach_of(b, s, q, u, at.index, LOOP_DEPTH, mut r, mut g, mut w)?
+            place = reach_sum(mut r, mut g, mut w, place, index)
+        }
+        place.offset = int.wrapping_add(place.offset, at.offset)
+        if place.name == PR_NONE || width != 0 && place.slope != slope {
+            return None
+        }
+        width = at.width
+        slope = place.slope
+        ir.push(mut out, Moved(at: place, pair: pair, store: store))
+    }
+    let step = int.wrapping_mul(slope, r.by)
+    if step != width && step != int.wrapping_sub(0, width) {
+        return None
+    }
+    Some((take out, width))
+}
+
+// Adds to `all` that a group may take each read and store of its turns at once, in the order of
+// one turn. That holds unless a turn reaches the word a later part of an earlier turn of its
+// group did, one of them storing it. Returns false where a group never may.
+fn moves_apart(
+    moves: List[Moved],
+    down: bool,
+    batch: u64,
+    mut r: Travel,
+    mut g: Front,
+    mut w: ir.Body,
+    mut all: u64,
+) -> bool {
+    let mut owed: List[Apart] = ir.empty_list()
+    for i in 0u64 .. list.len(moves) {
+        for k in i + 1 .. list.len(moves) {
+            let (left, right) = if down {
+                (moves[i].at, moves[k].at)
+            } else {
+                (moves[k].at, moves[i].at)
+            }
+            let by = int.wrapping_sub(left.offset, right.offset)
+            if left.name == right.name && int.wrapping_add(by, LOOP_REACH) > 2 * LOOP_REACH {
+                return false
+            }
+            if !moves[i].store && !moves[k].store {
+                continue
+            }
+            if left.name == right.name {
+                if by != 0 && by < batch {
+                    return false
+                }
+                continue
+            }
+            let mut found = false
+            for n in 0u64 .. list.len(owed) {
+                let mut x = owed[n]
+                if x.left == left.name && x.right == right.name {
+                    found = true
+                    if int.wrapping_sub(x.lo, by) >> 63 == 0 {
+                        x.lo = by
+                    } else if int.wrapping_sub(by, x.hi) >> 63 == 0 {
+                        x.hi = by
+                    }
+                    owed[n] = x
+                }
+            }
+            if !found {
+                ir.push(mut owed, Apart(left: left.name, right: right.name, lo: by, hi: by))
+            }
+        }
+    }
+    for x in owed {
+        let span = int.wrapping_sub(x.hi, x.lo)
+        if span > LOOP_REACH {
+            return false
+        }
+        let apart = reach_word(mut r, mut g, mut w, ir.Sub, x.left, x.right)
+        if span == 0 && x.lo == 0 {
+            let least = front_constant(mut w, mut g, batch)
+            front_less(mut w, mut g, least, apart, mut all)
+        } else {
+            let past = front_constant(mut w, mut g, int.wrapping_sub(x.lo, batch))
+            let over = front_word(mut w, mut g, ir.Add, apart, past)
+            let most = front_constant(mut w, mut g, PK_ONES - batch - span)
+            front_less(mut w, mut g, over, most, mut all)
+        }
+    }
+    true
+}
+
+fn moved_batch(width: u64) -> u64 {
+    if width == 1 {
+        LOOP_WIDE
+    } else {
+        2 * LOOP_WIDE
+    }
+}
+
+// Goes round whole groups of turns where `all` holds, as long as the count has not passed
+// `stop`, and on to block `rest` with what is left. A `rest` of PR_NONE is the block after.
+fn move_groups(
+    moves: List[Moved],
+    width: u64,
+    stop: u64,
+    rest: u64,
+    all: u64,
+    mut r: Travel,
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    let batch = moved_batch(width)
+    let turns = batch / width
+    let falls = r.by >> 63 == 1
+    let down = int.wrapping_mul(moves[0].at.slope, r.by) != width
+    let mut bases: List[CountLine] = ir.empty_list()
+    for m in moves {
+        let mut low = m.at
+        for x in moves {
+            if word_apart(x.at, low) && int.wrapping_sub(low.offset, x.at.offset) >> 63 == 0 {
+                low = x.at
+            }
+        }
+        let mut found = false
+        for base in bases {
+            found = found || word_apart(m.at, base)
+        }
+        if !found {
+            ir.push(mut bases, low)
+        }
+    }
+    let mut froms: List[u64] = ir.empty_list()
+    for base in bases {
+        let start = if down {
+            int.wrapping_sub(base.offset, batch - width)
+        } else {
+            base.offset
+        }
+        ir.push(
+            mut froms,
+            reach_at(
+                mut r,
+                mut g,
+                mut w,
+                CountLine(name: base.name, offset: start, slope: 0),
+                PR_NONE,
+            ),
+        )
+    }
+    let count = ir.value_name(g.params[r.at])
+    // What the other words that move start from.
+    let mut others: List[(u64, u64)] = ir.empty_list()
+    for i in 0u64 .. list.len(g.params) {
+        let slope = option.unwrap_or(r.slopes[i], 0)
+        if i != r.at && slope != 0 {
+            let start = CountLine(name: ir.value_name(g.params[i]), offset: 0, slope: 0)
+            let moved = CountLine(name: PR_NONE, offset: 0, slope: slope)
+            let gone = reach_at(mut r, mut g, mut w, moved, count)
+            let from = reach_less(
+                mut r,
+                mut g,
+                mut w,
+                start,
+                CountLine(name: gone, offset: 0, slope: 0),
+            )
+            ir.push(mut others, (i, from.name))
+        }
+    }
+    let turn = list.len(w.blocks) + 1
+    let after = if rest == PR_NONE {
+        turn + 1
+    } else {
+        rest
+    }
+    let yes = fresh_edge(mut w, turn, [value_of(count)])
+    let params = clone(g.params)
+    let no = fresh_edge(mut w, after, params)
+    let term = if all == PR_NONE {
+        ir.Jump(yes)
+    } else {
+        ir.Branch(condition: value_of(all), yes: yes, no: no)
+    }
+    close_block(mut w, mut g, term)
+    let k = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [k])
+    ir.clear(mut r.made)
+    let mut places: List[u64] = ir.empty_list()
+    for from in froms {
+        let line = CountLine(name: from, offset: 0, slope: moves[0].at.slope)
+        ir.push(mut places, reach_at(mut r, mut g, mut w, line, ir.value_name(k)))
+    }
+    let mut pairs: List[LanePair] = ir.empty_list()
+    for i in 0u64 .. list.len(moves) {
+        let m = moves[i]
+        for n in 0u64 .. batch / LOOP_WIDE {
+            let pair = if m.store {
+                pairs[m.pair * (batch / LOOP_WIDE) + n]
+            } else {
+                lane_pair(mut w)
+            }
+            ir.push(mut pairs, pair)
+            for j in 0u64 .. list.len(bases) {
+                if word_apart(m.at, bases[j]) {
+                    let past = int.wrapping_sub(m.at.offset, bases[j].offset) + n * LOOP_WIDE
+                    lane_memory(mut w, mut g, places[j], ir.narrow(past), pair, m.store)
+                }
+            }
+        }
+    }
+    let size = front_constant(mut w, mut g, int.wrapping_mul(turns, r.by))
+    let next = front_word(mut w, mut g, ir.Add, ir.value_name(k), size)
+    let mut more = PR_NONE
+    if falls {
+        front_less(mut w, mut g, stop, next, mut more)
+    } else {
+        front_less(mut w, mut g, next, stop, mut more)
+    }
+    let mut left = clone(g.params)
+    left[r.at] = value_of(next)
+    for (i, from) in others {
+        let line = CountLine(name: from, offset: 0, slope: option.unwrap_or(r.slopes[i], 0))
+        left[i] = value_of(reach_at(mut r, mut g, mut w, line, next))
+    }
+    let again = fresh_edge(mut w, turn, [value_of(next)])
+    let done = fresh_edge(mut w, after, left)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: done))
+}
+
+// Whether one address can reach both: a field lies a multiple of eight bytes from its base.
+fn word_apart(a: CountLine, b: CountLine) -> bool {
+    a.name == b.name && int.wrapping_sub(a.offset, b.offset) % 8 == 0
 }
 
 fn word_place(mut w: ir.Body, base: u64, offset: u32) -> ir.AddressId {
@@ -11607,54 +12053,6 @@ fn word_place(mut w: ir.Body, base: u64, offset: u32) -> ir.AddressId {
         ir.AddressRow(base: ir.ValueBase(value_of(base)), steps: pk_range(start, start + 1)),
     )
     ir.AddressId(id: ir.narrow(list.len(w.addresses) - 1))
-}
-
-// How much `v` grows by when the count does by one, for a sum of the count and steady words.
-fn slope(b: ir.Body, s: Sums, u: Turned, c: Counted, g: Front, v: u64, depth: u64) -> Option[u64] {
-    if s.root[v] == c.count {
-        return Some(1)
-    }
-    if steady(b, s, u, g, v, LOOP_DEPTH) {
-        return Some(0)
-    }
-    if depth == 0 || def_in(u, v) == PR_NONE {
-        return None
-    }
-    let ir.Binary(op: ir.Add, ty: ty, left: l, right: x, ..) = b.insts[def_in(u, v)] else {
-        return None
-    }
-    if ty != ir.U64 && ty != ir.I64 {
-        return None
-    }
-    let left = slope(b, s, u, c, g, ir.value_name(l), depth - 1)?
-    let right = slope(b, s, u, c, g, ir.value_name(x), depth - 1)?
-    Some(left + right)
-}
-
-// `v` before the loop, where the count is `count`. `slope` holds for `v`.
-fn at_count(
-    b: ir.Body,
-    s: Sums,
-    u: Turned,
-    c: Counted,
-    mut g: Front,
-    mut w: ir.Body,
-    v: u64,
-    count: u64,
-) -> u64 {
-    if s.root[v] == c.count {
-        let offset = front_constant(mut w, mut g, s.offset[v])
-        return front_word(mut w, mut g, ir.Add, count, offset)
-    }
-    if steady(b, s, u, g, v, LOOP_DEPTH) {
-        return carry(b, s, u, mut g, mut w, v)
-    }
-    let ir.Binary(left: l, right: x, ..) = b.insts[def_in(u, v)] else {
-        return v
-    }
-    let left = at_count(b, s, u, c, mut g, mut w, ir.value_name(l), count)
-    let right = at_count(b, s, u, c, mut g, mut w, ir.value_name(x), count)
-    front_word(mut w, mut g, ir.Add, left, right)
 }
 
 // The one edge the first turn leaves block `t` by.
