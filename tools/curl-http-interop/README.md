@@ -7,12 +7,13 @@ keywords include `HTTP`, and each ID gets exactly one status:
 | Status | Meaning |
 |---|---|
 | passed | the case ran and every comparison matched |
-| failed | the case ran and at least one comparison differed |
+| failed | the case ran and at least one comparison differed, or a recorded difference changed |
+| differs | the case ran and differed from curl exactly as its row records, on purpose |
 | inapplicable | the case tests curl itself rather than an HTTP exchange: CLI presentation, curl's tool input or libcurl's C API |
 | unsupported | the case needs a client feature `std.http_client` lacks, which the reason names |
 | blocked | the case needs infrastructure the harness lacks, which the reason names |
 
-Passed plus failed are the supported cases. The summary reports `passed/supported` as the
+Passed, failed and differs are the supported cases. The summary reports `passed/supported` as the
 supported coverage, and the status counts, which add up to the total inventory.
 
 Nightly runs the full snapshot on Linux x86-64. The driver requires 1,074 cases,
@@ -37,8 +38,11 @@ Append one or more numeric test IDs for a focused run. The output directory rece
 `cases.json` with per-case results and `summary.json` with counts, reason totals and
 negative controls. Each failed comparison saves the fixture's received bytes in
 `work/<id>/server.input`. Unknown IDs, malformed fixtures, a peer that fails to run,
-incomplete accounting and missed controls fail the command. Differences from curl
-are conformance results and appear as failed cases in the report.
+incomplete accounting, missed controls and failed cases fail the command.
+
+`std.http_client` is stricter than curl in places. For such a case, the row's `differs`
+holds the exact comparison result and `reason` says what the client does instead. If the
+result changes, or starts to match curl, the case fails until the row is updated.
 
 ## How a case runs
 
