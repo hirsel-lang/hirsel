@@ -1576,3 +1576,264 @@ fn differential_wasm32_eligibility_requires_fixed_returning_runs() -> Result[(),
     }
     Ok(())
 }
+
+fn synthetic_transcript(p: program.Program, keep: List[u64], wasm_only: bool) -> String {
+    let mut out = string.new()
+    for k in keep {
+        if wasm_only && !differential.wasm32_eligible(p.runs[k]) {
+            continue
+        }
+        let line = match differential.want(p.runs[k]) {
+            Some(w) => clone(w),
+            None => "returns 0",
+        }
+        string.push(mut out, "\(k) \(line)\n")
+    }
+    out
+}
+
+/// bug: Comparing zero runs, zero engine arms, or only an engine that skips
+/// every run silently succeeds as `Agrees`.
+/// oracle: Empty event lists, empty run lists, and empty arm lists return
+/// `Empty`; an arm list that skips every run reports a `Missing` finding.
+@test
+fn differential_judge_refuses_empty_runs_or_empty_arms() -> Result[(), String] {
+    let (
+        _,
+        empty_cmp,
+    ) = differential.compare(
+        [],
+        scoped fn() -> () {},
+        scoped fn(mut _s: (), _id: u64) -> differential.Observation {
+            pair("ok", "ok")
+        },
+    )
+    if empty_cmp != Empty {
+        return Error("compare([]) must return Empty")
+    }
+    let p = program.program(0)
+    let (_, empty_runs) = differential.judge(p, [], [("dev", "0 returns 0\n")])
+    if empty_runs != Empty {
+        return Error("judge with empty runs must return Empty")
+    }
+    let (_, empty_arms) = differential.judge(p, [0], [])
+    if empty_arms != Empty {
+        return Error("judge with empty arms must return Empty")
+    }
+    // Seed 7 run 0 fails with Overflow + Division, so it is not wasm32-eligible.
+    let p7 = program.program(7)
+    let (only_wasm, only_wasm_status) = differential.judge(p7, [0], [("wasm32", "")])
+    if only_wasm_status == Agrees || view only_wasm.findings != [Missing(arm: "none", run: 0)] {
+        return Error("judge where no engine covers a run must fail with Missing")
+    }
+    Ok(())
+}
+
+/// bug: A differential batch silently passes when given zero programs, when
+/// fewer programs were compared than expected or required, or when a required
+/// engine is missing; or it fails to report exact compared counts and engines.
+/// oracle: `judge_batch` fails on 0 given programs, missing programs, missing
+/// required engines, or counts below `minimum`; when complete, it reports
+/// `compared N programs across <engines>` and exact per-engine counts.
+@test
+fn differential_batch_judge_fails_on_incomplete_programs_and_reports_counts() -> Result[
+    (),
+    String,
+] {
+    let engines: List[String] = ["dev", "release", "wasm32"]
+
+    // 0 programs given must always fail, even with minimum 0.
+    let zero = differential.judge_batch([], 0, engines, [])
+    if differential.batch_ok(zero)
+        || zero.compared != 0
+        || !list.contains(zero.issues, NoProgramsGiven)
+        || !list.contains(zero.issues, FewerCompared(compared: 0, expected: 0, minimum: 1)) {
+        return Error("zero-program batch must fail with NoProgramsGiven and FewerCompared")
+    }
+    if !string.starts_with(differential.batch_summary(zero), "failed: compared 0 of 0 programs") {
+        return Error("unexpected zero-program summary: \(differential.batch_summary(zero))")
+    }
+
+    let Some(spec7) = differential.parse_member("seed7_runs_0") else {
+        return Error("parse_member failed on seed7_runs_0")
+    }
+    let Some(spec0) = differential.parse_member("seed0") else {
+        return Error("parse_member failed on seed0")
+    }
+    if differential.parse_member("not_a_seed") != None
+        || differential.parse_member("seed7_runs_") != None
+        || differential.parse_member("seed7_runs_999999") != None {
+        return Error("parse_member accepted invalid member name")
+    }
+    let p7 = program.program(spec7.seed)
+    let p0 = program.program(spec0.seed)
+    let t7 = synthetic_transcript(p7, spec7.runs, false)
+    let t0 = synthetic_transcript(p0, spec0.runs, false)
+    let t0_wasm = synthetic_transcript(p0, spec0.runs, true)
+
+    let rec7 = differential.ProgramTranscripts(
+        name: "seed7_runs_0",
+        arms: [("dev", clone(t7)), ("release", clone(t7))],
+    )
+    let rec0 = differential.ProgramTranscripts(
+        name: "seed0",
+        arms: [("dev", clone(t0)), ("release", clone(t0)), ("wasm32", clone(t0_wasm))],
+    )
+
+    // 2 given, 0 compared -> fails.
+    let none_done = differential.judge_batch([clone(spec7), clone(spec0)], 2, engines, [])
+    if differential.batch_ok(none_done)
+        || none_done.compared != 0
+        || !list.contains(none_done.issues, MissingProgram(name: "seed7_runs_0"))
+        || !list.contains(none_done.issues, MissingProgram(name: "seed0"))
+        || !list.contains(none_done.issues, FewerCompared(compared: 0, expected: 2, minimum: 2)) {
+        return Error("0 of 2 compared must fail")
+    }
+
+    // 2 given, only 1 compared -> fails.
+    let partial = differential.judge_batch([clone(spec7), clone(spec0)], 2, engines, [clone(rec7)])
+    if differential.batch_ok(partial)
+        || partial.compared != 1
+        || !list.contains(partial.issues, MissingProgram(name: "seed0"))
+        || !list.contains(partial.issues, FewerCompared(compared: 1, expected: 2, minimum: 2)) {
+        return Error("1 of 2 compared must fail")
+    }
+
+    // Missing required wasm32 arm on eligible seed0 -> fails.
+    let no_wasm = differential.judge_batch(
+        [clone(spec0)],
+        1,
+        engines,
+        [
+            differential.ProgramTranscripts(
+                name: "seed0",
+                arms: [("dev", clone(t0)), ("release", clone(t0))],
+            ),
+        ],
+    )
+    if differential.batch_ok(no_wasm)
+        || no_wasm.compared != 0
+        || !list.contains(no_wasm.issues, MissingEngine(name: "seed0", engine: "wasm32")) {
+        return Error("missing required wasm32 arm on eligible seed0 must fail")
+    }
+
+    // Complete 2-program batch (seed7_runs_0 has no wasm32-eligible runs, seed0 has wasm32) -> passes.
+    let full = differential.judge_batch(
+        [clone(spec7), clone(spec0)],
+        2,
+        engines,
+        [clone(rec7), clone(rec0)],
+    )
+    if !differential.batch_ok(full) || full.compared != 2 {
+        return Error("complete batch failed: \(differential.batch_summary(full))")
+    }
+    if differential.batch_summary(full) != "compared 2 programs across dev, release, wasm32" {
+        return Error("wrong summary: \(differential.batch_summary(full))")
+    }
+    if differential.batch_engine_counts_text(full) != "engine counts: dev=2, release=2, wasm32=1" {
+        return Error("wrong engine counts: \(differential.batch_engine_counts_text(full))")
+    }
+
+    // Complete 2-program batch forced below minimum=250 -> fails.
+    let below_min = differential.judge_batch(
+        [clone(spec7), clone(spec0)],
+        250,
+        engines,
+        [take rec7, take rec0],
+    )
+    if differential.batch_ok(below_min)
+        || below_min.compared != 2
+        || !list.contains(below_min.issues, FewerCompared(compared: 2, expected: 2, minimum: 250)) {
+        return Error("batch below minimum floor must fail")
+    }
+    Ok(())
+}
+
+/// bug: Streaming nightly summary accepts missing outcomes, failed outcomes,
+/// missing required engines, or fewer compared programs than the shard floor.
+/// oracle: `summarize_batch` passes only when every attempted program succeeds
+/// on every required engine and meets the minimum floor.
+@test
+fn differential_summarize_batch_enforces_completeness_and_floor() -> Result[(), String] {
+    let engines: List[String] = ["dev", "release", "wasm32"]
+    let Some(spec7) = differential.parse_member("seed7_runs_0") else {
+        return Error("parse_member failed on seed7_runs_0")
+    }
+    let Some(spec0) = differential.parse_member("seed0") else {
+        return Error("parse_member failed on seed0")
+    }
+    let ok7 = differential.ProgramOutcome(
+        name: "seed7_runs_0",
+        ok: true,
+        engines: ["dev", "release"],
+        detail: "",
+    )
+    let ok0 = differential.ProgramOutcome(
+        name: "seed0",
+        ok: true,
+        engines: ["dev", "release", "wasm32"],
+        detail: "",
+    )
+    let full = differential.summarize_batch(
+        [clone(spec7), clone(spec0)],
+        2,
+        engines,
+        [clone(ok7), clone(ok0)],
+    )
+    if !differential.batch_ok(full)
+        || differential.batch_summary(full) != "compared 2 programs across dev, release, wasm32"
+        || differential.batch_engine_counts_text(full)
+            != "engine counts: dev=2, release=2, wasm32=1" {
+        return Error("valid streaming summary failed: \(differential.batch_summary(full))")
+    }
+
+    // Missing outcome for seed0 -> fails.
+    let dropped = differential.summarize_batch(
+        [clone(spec7), clone(spec0)],
+        2,
+        engines,
+        [clone(ok7)],
+    )
+    if differential.batch_ok(dropped)
+        || !list.contains(dropped.issues, MissingProgram(name: "seed0"))
+        || !list.contains(dropped.issues, FewerCompared(compared: 1, expected: 2, minimum: 2)) {
+        return Error("dropped streaming outcome must fail")
+    }
+
+    // Failed outcome -> fails and does not count as compared.
+    let failed_one = differential.summarize_batch(
+        [clone(spec7), clone(spec0)],
+        2,
+        engines,
+        [
+            clone(ok7),
+            differential.ProgramOutcome(
+                name: "seed0",
+                ok: false,
+                engines: ["dev", "release"],
+                detail: "sim-failed",
+            ),
+        ],
+    )
+    if differential.batch_ok(failed_one)
+        || failed_one.compared != 1
+        || !list.contains(failed_one.issues, ProgramFailed(name: "seed0", detail: "sim-failed")) {
+        return Error("failed streaming outcome must fail and not count as compared")
+    }
+
+    // Below shard minimum floor -> fails.
+    let below_floor = differential.summarize_batch(
+        [take spec7, take spec0],
+        250,
+        engines,
+        [take ok7, take ok0],
+    )
+    if differential.batch_ok(below_floor)
+        || !list.contains(
+            below_floor.issues,
+            FewerCompared(compared: 2, expected: 2, minimum: 250),
+        ) {
+        return Error("streaming batch below minimum floor must fail")
+    }
+    Ok(())
+}

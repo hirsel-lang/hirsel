@@ -375,7 +375,7 @@ pub type History: key {
     first_index: Option[u64],
 }
 
-pub type Reduction: key = Agrees | Inconclusive | Reduced(runs: List[u64], first: Finding)
+pub type Reduction: key = Agrees | Empty | Inconclusive | Reduced(runs: List[u64], first: Finding)
 
 fn inspect(mut findings: List[Finding], id: u64, row: Observation) {
     for i in 0u64 .. list.len(row.arms) {
@@ -492,12 +492,16 @@ fn shrink(ids: List[u64], original: History, run: scoped fn(List[u64]) -> Histor
 
 /// Return the full original trace and a stable, single-deletion minimal
 /// witness for its first disagreement. Reset allocates fresh executor state
-/// for every attempt. IDs name events in the original history.
+/// for every attempt. IDs name events in the original history. An empty
+/// event list never agrees.
 pub fn compare[S](
     ids: List[u64],
     reset: scoped fn() -> S,
     step: scoped fn(mut S, u64) -> Observation,
 ) -> (History, Reduction) {
+    if list.is_empty(ids) {
+        return (History(observations: [], findings: [], first_index: None), Empty)
+    }
     let original = replay(ids, reset, step)
     let result = shrink(
         ids,
@@ -509,13 +513,27 @@ pub fn compare[S](
     (take original, take result)
 }
 
+/// Whether any run in `keep` is eligible for the freestanding Wasm32 arm.
+pub fn has_wasm32_eligible(p: program.Program, keep: List[u64]) -> bool {
+    for k in keep {
+        if wasm32_eligible(p.runs[k]) {
+            return true
+        }
+    }
+    false
+}
+
 /// Replay the supplied arm transcripts. This selects a reproducer for
 /// these records. Only a live executor can establish engine repeatability.
+/// Refuses empty runs or empty engine arms.
 pub fn judge(
     p: program.Program,
     keep: List[u64],
     arms: List[(String, String)],
 ) -> (History, Reduction) {
+    if list.is_empty(keep) || list.is_empty(arms) {
+        return (History(observations: [], findings: [], first_index: None), Empty)
+    }
     compare(
         keep,
         scoped fn() -> () {},
@@ -526,6 +544,9 @@ pub fn judge(
                     continue
                 }
                 list.push(mut observed, (clone(arm), outcome(transcript, k)))
+            }
+            if list.is_empty(observed) {
+                list.push(mut observed, ("none", None))
             }
             Observation(model: want(p.runs[k]), arms: take observed)
         },
@@ -575,4 +596,428 @@ pub fn regressions() -> List[Replay] {
 /// (empty for an unscheduled failure).
 pub fn promotion(seed: u64, runs: List[u64], schedule: String) -> String {
     "Replay(seed: \(seed), runs: \(list_text(runs)), schedule: \(quoted(schedule))),"
+}
+
+/// One program expected to be compared by a differential batch.
+pub type ProgramSpec: key {
+    name: String,
+    seed: u64,
+    runs: List[u64],
+}
+
+/// One program's arm transcripts submitted to `judge_batch`.
+pub type ProgramTranscripts: key {
+    name: String,
+    arms: List[(String, String)],
+}
+
+/// One program's recorded outcome submitted to `summarize_batch`.
+pub type ProgramOutcome: key {
+    name: String,
+    ok: bool,
+    engines: List[String],
+    detail: String,
+}
+
+/// Why a differential batch comparison failed.
+pub type BatchIssue: key =
+    NoProgramsGiven
+    | NoEnginesGiven
+    | FewerCompared(compared: u64, expected: u64, minimum: u64)
+    | MissingProgram(name: String)
+    | DuplicateProgram(name: String)
+    | UnexpectedProgram(name: String)
+    | MissingEngine(name: String, engine: String)
+    | UnexpectedEngine(name: String, engine: String)
+    | ProgramEmpty(name: String)
+    | ProgramInconclusive(name: String, seed: u64)
+    | ProgramDiverged(name: String, seed: u64, runs: List[u64], first: Finding)
+    | ProgramFailed(name: String, detail: String)
+
+/// Full verdict for a batch of differential program comparisons.
+pub type BatchVerdict: key {
+    expected: u64,
+    compared: u64,
+    minimum: u64,
+    engines: List[String],
+    engine_counts: List[(String, u64)],
+    issues: List[BatchIssue],
+}
+
+fn parse_u64(s: String) -> Option[u64] {
+    match int.parse_uint(s, 10) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+/// Parse a member name (`seed42` or `seed7_runs_0_2`) into its ProgramSpec.
+pub fn parse_member(member: String) -> Option[ProgramSpec] {
+    let rest = string.strip_prefix(member, "seed")?
+    match string.split_once(rest, "_runs_") {
+        None => {
+            let seed = parse_u64(clone(rest))?
+            let p = program.program(seed)
+            let ks = every(p)
+            Some(ProgramSpec(name: clone(member), seed: seed, runs: take ks))
+        },
+        Some((seed_text, runs_text)) => {
+            let seed = parse_u64(clone(seed_text))?
+            let p = program.program(seed)
+            let mut ks: List[u64] = list.new()
+            let mut at: u64 = 0
+            while let Some((word, next)) = string.next_split(runs_text, at, "_") {
+                let k = parse_u64(clone(word))?
+                if k >= list.len(p.runs) {
+                    return None
+                }
+                list.push(mut ks, k)
+                at = next
+            }
+            if list.is_empty(ks) {
+                return None
+            }
+            Some(ProgramSpec(name: clone(member), seed: seed, runs: take ks))
+        },
+    }
+}
+
+fn bump_engine(mut counts: List[(String, u64)], engine: String) {
+    for i in 0u64 .. list.len(counts) {
+        let (name, n) = counts[i]
+        if name == engine {
+            counts[i] = (clone(name), n + 1)
+            return
+        }
+    }
+}
+
+fn has_missing_finding(fs: List[Finding]) -> bool {
+    for f in fs {
+        if let Missing(..) = f {
+            return true
+        }
+    }
+    false
+}
+
+fn engine_required(engine: String, p: program.Program, runs: List[u64]) -> bool {
+    if engine == "wasm32" {
+        has_wasm32_eligible(p, runs)
+    } else {
+        true
+    }
+}
+
+fn effective_minimum(expected_count: u64, minimum: u64) -> u64 {
+    let mut need = if minimum > expected_count {
+        minimum
+    } else {
+        expected_count
+    }
+    if need == 0 {
+        need = 1
+    }
+    need
+}
+
+fn join_words(words: List[String], sep: String) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(words) {
+        if i > 0 {
+            string.push(mut out, sep)
+        }
+        string.push(mut out, words[i])
+    }
+    out
+}
+
+/// Judge a full batch of programs against the model and across `engines`.
+/// Fails whenever 0 programs are given, any expected program is missing or
+/// incomplete, any required engine is missing, any program diverges, or fewer
+/// than `max(len(expected), minimum, 1)` programs were compared.
+pub fn judge_batch(
+    expected: List[ProgramSpec],
+    minimum: u64,
+    engines: List[String],
+    records: List[ProgramTranscripts],
+) -> BatchVerdict {
+    let mut issues: List[BatchIssue] = list.new()
+    let expected_count = list.len(expected)
+    if expected_count == 0 {
+        list.push(mut issues, NoProgramsGiven)
+    }
+    if list.is_empty(engines) {
+        list.push(mut issues, NoEnginesGiven)
+    }
+    let mut engine_counts: List[(String, u64)] = list.new()
+    for e in engines {
+        list.push(mut engine_counts, (clone(e), 0u64))
+    }
+    let mut expected_names: Map[String, bool] = map.new()
+    for spec in expected {
+        if map.contains(expected_names, spec.name) {
+            list.push(mut issues, DuplicateProgram(name: clone(spec.name)))
+        } else {
+            map.insert(mut expected_names, clone(spec.name), true)
+        }
+    }
+    let mut by_name: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(records) {
+        let name = records[i].name
+        if map.contains(by_name, name) {
+            list.push(mut issues, DuplicateProgram(name: clone(name)))
+        } else {
+            map.insert(mut by_name, clone(name), i)
+        }
+        if !map.contains(expected_names, name) {
+            list.push(mut issues, UnexpectedProgram(name: clone(name)))
+        }
+    }
+    let mut compared: u64 = 0
+    for spec in expected {
+        let Some(idx) = option.copied(map.get(by_name, spec.name)) else {
+            list.push(mut issues, MissingProgram(name: clone(spec.name)))
+            continue
+        }
+        let rec = records[idx]
+        if list.is_empty(spec.runs) {
+            list.push(mut issues, ProgramEmpty(name: clone(spec.name)))
+            continue
+        }
+        let p = program.program(spec.seed)
+        let mut seen_arms: Map[String, bool] = map.new()
+        let mut engine_error = false
+        for (arm, _) in rec.arms {
+            if !list.contains(engines, arm) || map.contains(seen_arms, arm) {
+                list.push(mut issues, UnexpectedEngine(name: clone(spec.name), engine: clone(arm)))
+                engine_error = true
+            } else {
+                map.insert(mut seen_arms, clone(arm), true)
+            }
+        }
+        for eng in engines {
+            if engine_required(eng, p, spec.runs) && !map.contains(seen_arms, eng) {
+                list.push(mut issues, MissingEngine(name: clone(spec.name), engine: clone(eng)))
+                engine_error = true
+            }
+        }
+        if engine_error || list.is_empty(rec.arms) {
+            if list.is_empty(rec.arms) && !engine_error {
+                list.push(mut issues, ProgramEmpty(name: clone(spec.name)))
+            }
+            continue
+        }
+        let (history, reduction) = judge(p, spec.runs, rec.arms)
+        match reduction {
+            Agrees => {
+                compared += 1
+                for (arm, _) in rec.arms {
+                    bump_engine(mut engine_counts, arm)
+                }
+            },
+            Empty => list.push(mut issues, ProgramEmpty(name: clone(spec.name))),
+            Inconclusive => list.push(
+                mut issues,
+                ProgramInconclusive(name: clone(spec.name), seed: spec.seed),
+            ),
+            Reduced(runs: failing, first: first) => {
+                if !has_missing_finding(history.findings) {
+                    compared += 1
+                    for (arm, _) in rec.arms {
+                        bump_engine(mut engine_counts, arm)
+                    }
+                }
+                list.push(
+                    mut issues,
+                    ProgramDiverged(
+                        name: clone(spec.name),
+                        seed: spec.seed,
+                        runs: clone(failing),
+                        first: clone(first),
+                    ),
+                )
+            },
+        }
+    }
+    let need = effective_minimum(expected_count, minimum)
+    if compared < expected_count || compared < need || compared == 0 {
+        list.push(
+            mut issues,
+            FewerCompared(compared: compared, expected: expected_count, minimum: need),
+        )
+    }
+    BatchVerdict(
+        expected: expected_count,
+        compared: compared,
+        minimum: need,
+        engines: clone(engines),
+        engine_counts: take engine_counts,
+        issues: take issues,
+    )
+}
+
+/// Summarize a streaming differential run where each program was judged one at
+/// a time and recorded as a `ProgramOutcome`. Enforces the exact same
+/// completeness and minimum-count invariants as `judge_batch`.
+pub fn summarize_batch(
+    expected: List[ProgramSpec],
+    minimum: u64,
+    engines: List[String],
+    outcomes: List[ProgramOutcome],
+) -> BatchVerdict {
+    let mut issues: List[BatchIssue] = list.new()
+    let expected_count = list.len(expected)
+    if expected_count == 0 {
+        list.push(mut issues, NoProgramsGiven)
+    }
+    if list.is_empty(engines) {
+        list.push(mut issues, NoEnginesGiven)
+    }
+    let mut engine_counts: List[(String, u64)] = list.new()
+    for e in engines {
+        list.push(mut engine_counts, (clone(e), 0u64))
+    }
+    let mut expected_names: Map[String, bool] = map.new()
+    for spec in expected {
+        if map.contains(expected_names, spec.name) {
+            list.push(mut issues, DuplicateProgram(name: clone(spec.name)))
+        } else {
+            map.insert(mut expected_names, clone(spec.name), true)
+        }
+    }
+    let mut by_name: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(outcomes) {
+        let name = outcomes[i].name
+        if map.contains(by_name, name) {
+            list.push(mut issues, DuplicateProgram(name: clone(name)))
+        } else {
+            map.insert(mut by_name, clone(name), i)
+        }
+        if !map.contains(expected_names, name) {
+            list.push(mut issues, UnexpectedProgram(name: clone(name)))
+        }
+    }
+    let mut compared: u64 = 0
+    for spec in expected {
+        let Some(idx) = option.copied(map.get(by_name, spec.name)) else {
+            list.push(mut issues, MissingProgram(name: clone(spec.name)))
+            continue
+        }
+        let out = outcomes[idx]
+        if !out.ok {
+            list.push(mut issues, ProgramFailed(name: clone(spec.name), detail: clone(out.detail)))
+            continue
+        }
+        if list.is_empty(spec.runs) {
+            list.push(mut issues, ProgramEmpty(name: clone(spec.name)))
+            continue
+        }
+        let p = program.program(spec.seed)
+        let mut seen_arms: Map[String, bool] = map.new()
+        let mut engine_error = false
+        for arm in out.engines {
+            if !list.contains(engines, arm) || map.contains(seen_arms, arm) {
+                list.push(mut issues, UnexpectedEngine(name: clone(spec.name), engine: clone(arm)))
+                engine_error = true
+            } else {
+                map.insert(mut seen_arms, clone(arm), true)
+            }
+        }
+        for eng in engines {
+            if engine_required(eng, p, spec.runs) && !map.contains(seen_arms, eng) {
+                list.push(mut issues, MissingEngine(name: clone(spec.name), engine: clone(eng)))
+                engine_error = true
+            }
+        }
+        if engine_error || list.is_empty(out.engines) {
+            if list.is_empty(out.engines) && !engine_error {
+                list.push(mut issues, ProgramEmpty(name: clone(spec.name)))
+            }
+            continue
+        }
+        compared += 1
+        for arm in out.engines {
+            bump_engine(mut engine_counts, arm)
+        }
+    }
+    let need = effective_minimum(expected_count, minimum)
+    if compared < expected_count || compared < need || compared == 0 {
+        list.push(
+            mut issues,
+            FewerCompared(compared: compared, expected: expected_count, minimum: need),
+        )
+    }
+    BatchVerdict(
+        expected: expected_count,
+        compared: compared,
+        minimum: need,
+        engines: clone(engines),
+        engine_counts: take engine_counts,
+        issues: take issues,
+    )
+}
+
+/// Whether a batch verdict passed every completeness and agreement check.
+pub fn batch_ok(v: BatchVerdict) -> bool {
+    list.is_empty(v.issues)
+        && !list.is_empty(v.engines)
+        && v.expected > 0
+        && v.compared > 0
+        && v.compared >= v.expected
+        && v.compared >= v.minimum
+}
+
+/// The single-line summary reporting how many programs were compared and on
+/// which engines.
+pub fn batch_summary(v: BatchVerdict) -> String {
+    let engs = if list.is_empty(v.engines) {
+        "(none)"
+    } else {
+        join_words(v.engines, ", ")
+    }
+    if batch_ok(v) {
+        "compared \(v.compared) programs across \(engs)"
+    } else {
+        "failed: compared \(v.compared) of \(v.expected) programs (minimum \(v.minimum)) across \(engs)"
+    }
+}
+
+/// Per-engine program comparison counts for diagnostic logging.
+pub fn batch_engine_counts_text(v: BatchVerdict) -> String {
+    let mut parts: List[String] = list.new()
+    for (eng, n) in v.engine_counts {
+        list.push(mut parts, "\(eng)=\(n)")
+    }
+    "engine counts: \(join_words(parts, ", "))"
+}
+
+/// Human-readable description of a batch issue.
+pub fn batch_issue_text(issue: BatchIssue) -> String {
+    match issue {
+        NoProgramsGiven => "no programs were given to compare",
+        NoEnginesGiven => "no engines were given to compare",
+        FewerCompared(
+            compared: c,
+            expected: e,
+            minimum: m,
+        ) => "compared \(c) programs, fewer than required (expected \(e), minimum \(m))",
+        MissingProgram(name: name) => "\(name): program was not compared",
+        DuplicateProgram(name: name) => "\(name): duplicate program entry",
+        UnexpectedProgram(name: name) => "\(name): unexpected program not in expected list",
+        MissingEngine(name: name, engine: eng) => "\(name): missing required engine \(eng)",
+        UnexpectedEngine(name: name, engine: eng) => "\(name): unexpected engine \(eng)",
+        ProgramEmpty(name: name) => "\(name): compared 0 runs or 0 engines",
+        ProgramInconclusive(
+            name: name,
+            seed: seed,
+        ) => "\(name) (seed \(seed)): inconclusive replay",
+        ProgramDiverged(
+            name: name,
+            seed: seed,
+            runs: _,
+            first: first,
+        ) => "\(name): \(finding_text(program.program(seed), first))",
+        ProgramFailed(name: name, detail: detail) => "\(name): failed (\(detail))",
+    }
 }
