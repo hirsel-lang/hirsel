@@ -2,6 +2,46 @@
 /// A fault at a byte offset in the input.
 pub type Error = Invalid(u64)
 
+fn bad_component(raw: Bytes, start: u64, end: u64) -> bool noalloc {
+    let length = end - start
+    if length > 2 {
+        return false
+    }
+    length == 0 || (raw[start] == b'.' && (length == 1 || raw[start + 1] == b'.'))
+}
+
+fn scan_mask(
+    raw: Bytes,
+    base: u64,
+    slashes: u64,
+    nuls: u64,
+    mut start: u64,
+) -> Option[u64] noalloc {
+    if nuls != 0 {
+        let nul_off: u64 = int.widen(int.trailing_zeros(nuls))
+        let mut m = slashes & ((1u64 << nul_off) - 1)
+        while m != 0 {
+            let at = base + int.widen(int.trailing_zeros(m))
+            if bad_component(raw, start, at) {
+                return Some(start)
+            }
+            start = at + 1
+            m &= m - 1
+        }
+        return Some(base + nul_off)
+    }
+    let mut m = slashes
+    while m != 0 {
+        let at = base + int.widen(int.trailing_zeros(m))
+        if bad_component(raw, start, at) {
+            return Some(start)
+        }
+        start = at + 1
+        m &= m - 1
+    }
+    None
+}
+
 fn first_fault(p: String) -> Option[u64] noalloc {
     let raw = string.as_bytes(p)
     let end = list.len(raw)
@@ -9,26 +49,73 @@ fn first_fault(p: String) -> Option[u64] noalloc {
         return Some(0)
     }
     let mut start: u64 = 0
-    let mut at: u64 = 0
-    while at < end {
-        if raw[at] == 0 {
-            return Some(at)
-        }
-        if raw[at] == b'/' {
-            let length = at - start
-            if length == 0
-                || length == 1 && raw[start] == b'.'
-                || length == 2 && raw[start] == b'.' && raw[start + 1] == b'.' {
-                return Some(start)
+    if end >= 32 {
+        let s32: Simd[u8, 32] = simd.splat(b'/')
+        let z32: Simd[u8, 32] = simd.splat(0u8)
+        let mut i: u64 = 0
+        while i + 32 <= end {
+            let v: Simd[u8, 32] = list.lanes(raw, i)
+            let slashes = simd.bitmask(simd.eq(v, s32))
+            let nuls = simd.bitmask(simd.eq(v, z32))
+            if (slashes | nuls) != 0 {
+                if let Some(fault) = scan_mask(raw, i, slashes, nuls, mut start) {
+                    return Some(fault)
+                }
             }
-            start = at + 1
+            i += 32
         }
-        at += 1
+        if i < end {
+            let last = end - 32
+            let shift = i - last
+            let v: Simd[u8, 32] = list.lanes(raw, last)
+            let slashes = simd.bitmask(simd.eq(v, s32)) >> shift
+            let nuls = simd.bitmask(simd.eq(v, z32)) >> shift
+            if (slashes | nuls) != 0 {
+                if let Some(fault) = scan_mask(raw, i, slashes, nuls, mut start) {
+                    return Some(fault)
+                }
+            }
+        }
+    } else if end >= 16 {
+        let s16: Simd[u8, 16] = simd.splat(b'/')
+        let z16: Simd[u8, 16] = simd.splat(0u8)
+        let v0: Simd[u8, 16] = list.lanes(raw, 0)
+        let slashes0 = simd.bitmask(simd.eq(v0, s16))
+        let nuls0 = simd.bitmask(simd.eq(v0, z16))
+        if (slashes0 | nuls0) != 0 {
+            if let Some(fault) = scan_mask(raw, 0, slashes0, nuls0, mut start) {
+                return Some(fault)
+            }
+        }
+        if end > 16 {
+            let last = end - 16
+            let shift = 16 - last
+            let v1: Simd[u8, 16] = list.lanes(raw, last)
+            let slashes1 = simd.bitmask(simd.eq(v1, s16)) >> shift
+            let nuls1 = simd.bitmask(simd.eq(v1, z16)) >> shift
+            if (slashes1 | nuls1) != 0 {
+                if let Some(fault) = scan_mask(raw, 16, slashes1, nuls1, mut start) {
+                    return Some(fault)
+                }
+            }
+        }
+    } else {
+        let mut at: u64 = 0
+        while at < end {
+            let b = raw[at]
+            if b == 0 {
+                return Some(at)
+            }
+            if b == b'/' {
+                if bad_component(raw, start, at) {
+                    return Some(start)
+                }
+                start = at + 1
+            }
+            at += 1
+        }
     }
-    let length = end - start
-    if length == 0
-        || length == 1 && raw[start] == b'.'
-        || length == 2 && raw[start] == b'.' && raw[start + 1] == b'.' {
+    if bad_component(raw, start, end) {
         Some(start)
     } else {
         None
@@ -55,7 +142,9 @@ pub fn check(p: String) -> Result[(), Error] noalloc {
 /// differ from `.` and `..`, and be free of slash and NUL.
 /// Fails: never. Alloc: nothing. Cost: O(len). Ex: `std.path.is_name(upload)`
 pub fn is_name(c: String) -> bool noalloc {
-    string.find(c, 0, "/") == None && first_fault(c) == None
+    let raw = string.as_bytes(c)
+    let end = list.len(raw)
+    !bad_component(raw, 0, end) && list.find_byte2(raw, 0, end, b'/', 0) == None
 }
 
 /// Appends p, inserting a slash when out is nonempty. Checks p only.
@@ -78,22 +167,13 @@ pub fn join(mut out: String, p: String) -> Result[(), Error] {
     Ok(())
 }
 
-fn name_parts(base: String) -> Option[(View[String], View[String])] in base noalloc {
-    let Some((head, ext)) = string.rsplit_once(base, ".") else {
-        return None
-    }
-    if head == "" {
-        return None
-    }
-    Some((head, ext))
-}
-
 /// The bytes before the last slash, or None if p has no slash.
 /// Fails: never. View: anchored to p. Alloc: nothing. Cost: O(len) worst case.
 /// Ex: `std.path.parent("a/b/c")` gives `a/b`. `c` has no parent.
 pub fn parent(p: String) -> Option[View[String]] in p noalloc {
-    match string.rsplit_once(p, "/") {
-        Some((head, _)) => Some(head),
+    let raw = string.as_bytes(p)
+    match list.rfind_byte(raw, 0, list.len(raw), b'/') {
+        Some(at) => Some(string.slice(p, 0, at)),
         None => None,
     }
 }
@@ -102,9 +182,11 @@ pub fn parent(p: String) -> Option[View[String]] in p noalloc {
 /// Fails: never. View: anchored to p. Alloc: nothing. Cost: O(len) worst case.
 /// Ex: `std.path.name("a/b.txt")` gives `b.txt`.
 pub fn name(p: String) -> View[String] in p noalloc {
-    match string.rsplit_once(p, "/") {
-        Some((_, base)) => base,
-        None => string.slice(p, 0, string.byte_len(p)),
+    let raw = string.as_bytes(p)
+    let end = list.len(raw)
+    match list.rfind_byte(raw, 0, end, b'/') {
+        Some(at) => string.slice(p, at + 1, end),
+        None => string.slice(p, 0, end),
     }
 }
 
@@ -113,9 +195,15 @@ pub fn name(p: String) -> View[String] in p noalloc {
 /// Ex: `a.tar.gz` gives `gz`, `.bashrc` gives None, `a.` gives an empty view, and
 /// `.config.toml` gives `toml`.
 pub fn extension(p: String) -> Option[View[String]] in p noalloc {
-    match name_parts(name(p)) {
-        Some((_, ext)) => Some(ext),
-        None => None,
+    let raw = string.as_bytes(p)
+    let end = list.len(raw)
+    let base_start = match list.rfind_byte(raw, 0, end, b'/') {
+        Some(at) => at + 1,
+        None => 0,
+    }
+    match list.rfind_byte(raw, base_start, end, b'.') {
+        Some(dot) if dot > base_start => Some(string.slice(p, dot + 1, end)),
+        None | Some(..) => None,
     }
 }
 
@@ -123,11 +211,17 @@ pub fn extension(p: String) -> Option[View[String]] in p noalloc {
 /// Fails: never. View: anchored to p. Alloc: nothing. Cost: O(len) worst case.
 /// Ex: `a.tar.gz` gives `a.tar`, `.bashrc` gives `.bashrc`, and `a.` gives `a`.
 pub fn stem(p: String) -> View[String] in p noalloc {
-    let base = name(p)
-    match name_parts(base) {
-        Some((head, _)) => head,
-        None => base,
+    let raw = string.as_bytes(p)
+    let end = list.len(raw)
+    let base_start = match list.rfind_byte(raw, 0, end, b'/') {
+        Some(at) => at + 1,
+        None => 0,
     }
+    let stop = match list.rfind_byte(raw, base_start, end, b'.') {
+        Some(dot) if dot > base_start => dot,
+        None | Some(..) => end,
+    }
+    string.slice(p, base_start, stop)
 }
 
 /// The suffix after base and one slash, compared by whole components. Gives None if the
