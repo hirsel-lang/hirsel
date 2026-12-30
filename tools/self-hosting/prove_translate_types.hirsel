@@ -634,7 +634,13 @@ fn derives_equality(m: source.syntax.Module, c: check.Checked, plan: Plan, node:
     true
 }
 
-fn needs_wf(m: source.syntax.Module, c: check.Checked, ty: u32, mut seen: List[u32]) -> bool {
+fn needs_wf(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    ty: u32,
+    mut seen: List[u32],
+) -> bool {
     if ty == types.STRING {
         return true
     }
@@ -650,20 +656,20 @@ fn needs_wf(m: source.syntax.Module, c: check.Checked, ty: u32, mut seen: List[u
         | types.BoxOf(el)
         | types.ViewParamOf(el)
         | types.ArcOf(el) = c.tys[int.widen(ty)] {
-        return needs_wf(m, c, el, mut seen)
+        return needs_wf(m, c, plan, el, mut seen)
     }
     if let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] {
-        return needs_wf(m, c, ok, mut seen) || needs_wf(m, c, err, mut seen)
+        return needs_wf(m, c, plan, ok, mut seen) || needs_wf(m, c, plan, err, mut seen)
     }
     if let types.RecordOf(r) = c.tys[int.widen(ty)] {
-        return node_needs_wf(m, c, RecordNode(r), mut seen)
+        return node_needs_wf(m, c, plan, RecordNode(r), mut seen)
     }
     if let types.SumOf(s) = c.tys[int.widen(ty)] {
-        return node_needs_wf(m, c, SumNode(s), mut seen)
+        return node_needs_wf(m, c, plan, SumNode(s), mut seen)
     }
     if let types.TupleOf(..) = c.tys[int.widen(ty)] {
         for it in types.items(c.tys, ty) {
-            if needs_wf(m, c, it, mut seen) {
+            if needs_wf(m, c, plan, it, mut seen) {
                 return true
             }
         }
@@ -674,18 +680,85 @@ fn needs_wf(m: source.syntax.Module, c: check.Checked, ty: u32, mut seen: List[u
 fn node_needs_wf(
     m: source.syntax.Module,
     c: check.Checked,
+    plan: Plan,
     node: TypeNode,
     mut seen: List[u32],
 ) -> bool {
+    if map.contains(plan.validators, node) {
+        return true
+    }
     for i in node_fields(m, node) {
-        if needs_wf(m, c, c.field_ty[i], mut seen) {
+        if needs_wf(m, c, plan, c.field_ty[i], mut seen) {
             return true
         }
     }
     false
 }
 
-// The fact that `val` fits in memory, or `None` when every value of `ty` does.
+// The type `R` of a type declared `buildable via R(to: .., from: ..)`, with its unit. Such a
+// type's values are only built by `from`, which may refuse.
+fn validating_via(
+    m: source.syntax.Module,
+    node: TypeNode,
+) -> Option[(u32, source.syntax.CodecVia)] {
+    let (unit, bounds, declared) = match node {
+        RecordNode(r) => {
+            let rec = view m.records[int.widen(r)]
+            (rec.unit, rec.bounds, rec.via)
+        },
+        SumNode(s) => {
+            let sm = view m.sums[int.widen(s)]
+            (sm.unit, sm.bounds, sm.via)
+        },
+    }
+    let hooks = declared?
+    for k in check.low(bounds) .. check.high(bounds) {
+        if let Named(
+            name: t,
+            ..,
+        ) = source.syntax.type_expr_of(m, m.type_args[k]) && check.token_text(m, t) == "buildable" {
+            return Some((unit, hooks))
+        }
+    }
+    None
+}
+
+fn validator_function(m: source.syntax.Module, unit: u32, name: u32) -> Option[u64] {
+    let text = check.token_text(m, name)
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if f.unit == unit
+            && f.generics.len == 0
+            && f.params.len == 1
+            && check.token_text(m, f.name) == text {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// The records and sums that the facts about `node` mention: what it holds, and what the
+// representation holds that its validator reads.
+fn fact_deps(
+    m: source.syntax.Module,
+    c: check.Checked,
+    node: TypeNode,
+    validators: Map[TypeNode, u64],
+) -> List[TypeNode] {
+    let mut out: List[TypeNode] = []
+    for d in node_deps(m, c, node) {
+        push_unique_type_node(mut out, d.0)
+    }
+    if let Some(f) = map.get(validators, node) {
+        for h in held_types(m, c, c.signatures[f].params[0]) {
+            push_unique_type_node(mut out, h)
+        }
+    }
+    take out
+}
+
+// The fact that `val` could be an input: it fits in memory, and the validator of each type in
+// it accepted the value. `None` when that holds of every value of `ty`.
 fn wf_text(
     m: source.syntax.Module,
     c: check.Checked,
@@ -695,7 +768,7 @@ fn wf_text(
     depth: u64,
 ) -> Option[String] {
     let mut seen: List[u32] = []
-    if !needs_wf(m, c, ty, mut seen) {
+    if !needs_wf(m, c, plan, ty, mut seen) {
         return None
     }
     if ty == types.STRING {
@@ -785,9 +858,11 @@ fn wf_case(
     m: source.syntax.Module,
     c: check.Checked,
     plan: Plan,
+    node: TypeNode,
     ctor: String,
     fields: source.syntax.Range,
 ) -> String {
+    let mut value = "\(node_name(plan, node)).\(ctor)"
     let mut words: List[String] = ["  | .\(ctor)"]
     let mut facts: List[String] = []
     for i in check.low(fields) .. check.high(fields) {
@@ -795,7 +870,27 @@ fn wf_case(
         if let Some(fact) = wf_text(m, c, plan, c.field_ty[i], name, 0) {
             list.push(mut facts, clone(fact))
         }
+        string.push(mut value, " \(name)")
         list.push(mut words, take name)
+    }
+    if let Some(f) = map.get(plan.validators, node) {
+        let raw_ty = c.signatures[f].params[0]
+        let refuses = map_bool_get(plan.fn_refusals, f, false)
+        let mut fits = ""
+        if let Some(
+            fact,
+        ) = wf_text(m, c, plan, raw_ty, "raw", 0) && !map.contains(plan.circular, node) {
+            fits = "\(fact) ∧ "
+        }
+        let call = "\(map_str_req(plan.names, f)) raw"
+        list.push(
+            mut facts,
+            if refuses {
+                "(∃ raw before after, \(fits)\(call) before = pure (.ok (\(value)), after))"
+            } else {
+                "(∃ raw, \(fits)\(call) = pure (.ok (\(value))))"
+            },
+        )
     }
     let body = if list.is_empty(facts) {
         "True"
@@ -807,20 +902,20 @@ fn wf_case(
 
 fn emit_wf(m: source.syntax.Module, c: check.Checked, plan: Plan, node: TypeNode) -> String {
     let mut seen: List[u32] = []
-    if !node_needs_wf(m, c, node, mut seen) {
+    if !node_needs_wf(m, c, plan, node, mut seen) {
         return ""
     }
     let name = node_name(plan, node)
     let mut out = "def \(name).wf : \(name) → Prop\n"
     match node {
         RecordNode(r) => {
-            string.push(mut out, wf_case(m, c, plan, "mk", m.records[int.widen(r)].fields))
+            string.push(mut out, wf_case(m, c, plan, node, "mk", m.records[int.widen(r)].fields))
         },
         SumNode(s) => {
             let variants = m.sums[int.widen(s)].variants
             for i in check.low(variants) .. check.high(variants) {
                 let ctor = variant_lean_name(m, i)
-                string.push(mut out, wf_case(m, c, plan, ctor, m.variants[i].fields))
+                string.push(mut out, wf_case(m, c, plan, node, ctor, m.variants[i].fields))
             }
         },
     }
@@ -1234,6 +1329,27 @@ fn emit_comparison(
     Ok(take out)
 }
 
+// What the statement assumes about its inputs. These come after the functions, because they
+// name the validators.
+fn emit_facts(m: source.syntax.Module, c: check.Checked, plan: Plan) -> String {
+    let mut out = ""
+    for scc in plan.fact_sccs {
+        let mut facts = ""
+        for node in scc {
+            string.push(mut facts, emit_wf(m, c, plan, node))
+        }
+        if string.is_empty(facts) {
+            continue
+        }
+        if list.len(scc) > 1 {
+            string.push(mut out, "mutual\n\(facts)end\n\n")
+        } else {
+            string.push(mut out, "\(facts)\n")
+        }
+    }
+    take out
+}
+
 fn emit_type_scc(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1248,10 +1364,8 @@ fn emit_type_scc(
         ("", "")
     }
     let mut out = clone(open)
-    let mut wfs = ""
     for node in scc {
         string.push(mut out, emit_type_decl(m, c, plan, node, is_mutual, mut lines)?)
-        string.push(mut wfs, emit_wf(m, c, plan, node))
     }
     string.push(mut out, close)
     if is_mutual {
@@ -1260,11 +1374,6 @@ fn emit_type_scc(
                 string.push(mut out, emit_projections(m, c, plan, r, mut lines)?)
             }
         }
-    }
-    if !string.is_empty(wfs) {
-        string.push(mut out, open)
-        string.push(mut out, wfs)
-        string.push(mut out, close)
     }
     if !node_has_callable(m, c, scc[0]) && !derives_equality(m, c, plan, scc[0]) {
         string.push(mut out, emit_comparison(m, c, plan, scc, false, mut lines)?)
