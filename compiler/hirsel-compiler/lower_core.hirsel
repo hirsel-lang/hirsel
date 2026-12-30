@@ -1010,7 +1010,8 @@ fn reserve_fill(
     (out[0], out[1])
 }
 
-// Append `count` copies of the element `x` to the list at `ptr`.
+// Append `count` copies of the element `x` to the list at `ptr`. `x` is the seed of `repeat`
+// when there is one.
 fn fill(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1021,6 +1022,7 @@ fn fill(
     el: u32,
     layout: ListLayout,
     x: List[ir.ValueId],
+    repeat: Option[Repeated],
     work: Option[FillWork],
 ) {
     let zero = constant(mut l, 0)
@@ -1047,7 +1049,11 @@ fn fill(
     if let Some(w) = work {
         charge_fill(mut l, own, count, w)
     }
-    write_copies(m, c, mut l, first, count, el, layout, x)
+    if let Some(r) = repeat {
+        write_repeats(mut l, first, count, r, x)
+    } else {
+        write_copies(m, c, mut l, first, count, el, layout, x)
+    }
     jump0(mut l, exit)
     l.cur = Some(exit)
 }
@@ -1096,14 +1102,27 @@ fn write_copies(
     layout: ListLayout,
     x: List[ir.ValueId],
 ) {
+    write_items(mut l, first, count, layout.stride, data_schema.list_packing(m, c, el), x)
+}
+
+// The words of `x`, laid out as `packed` says, every `size` bytes from `first`, `count` times.
+// `count` is not 0.
+fn write_items(
+    mut l: Lower,
+    first: ir.ValueId,
+    count: ir.ValueId,
+    size: u64,
+    packed: Option[data_schema.ListPacking],
+    x: List[ir.ValueId],
+) {
     if list.is_empty(x) {
         return
     }
-    if layout.stride == 1 {
+    if size == 1 {
         fill_bytes_at(mut l, first, count, x[0])
         return
     }
-    if layout.stride == 2 && list.len(x) == 1 {
+    if size == 2 && list.len(x) == 1 {
         let mask = constant(mut l, 65535)
         let low = wrap(mut l, ir.BitAnd, x[0], mask)
         let repeat = constant(mut l, 0x0001000100010001)
@@ -1113,32 +1132,33 @@ fn write_copies(
         fill_tail(mut l, end, left, splat)
         return
     }
-    if layout.stride == 4 && list.len(x) == 1 {
+    if size == 4 && list.len(x) == 1 {
         let mask = constant(mut l, 4294967295)
         let low = wrap(mut l, ir.BitAnd, x[0], mask)
         let repeat = constant(mut l, 4294967297)
         let pair = wrap(mut l, ir.Mul, low, repeat)
-        let size = constant(mut l, 4)
-        let length = wrap(mut l, ir.Mul, count, size)
+        let width = constant(mut l, 4)
+        let length = wrap(mut l, ir.Mul, count, width)
         let (end, left) = fill_words_at(mut l, first, length, pair)
         let tail = block(mut l, 0)
         let done = block(mut l, 0)
         branch(mut l, left, tail, done)
         l.cur = Some(tail)
-        store_element(m, c, mut l, end, el, x, 0)
+        store_item(mut l, end, packed, 0, x, 0)
         jump0(mut l, done)
         l.cur = Some(done)
         return
     }
-    if layout.stride == 8 && list.len(x) == 1 {
-        let size = constant(mut l, 8)
-        let length = wrap(mut l, ir.Mul, count, size)
+    if size == 8 && list.len(x) == 1 {
+        let width = constant(mut l, 8)
+        let length = wrap(mut l, ir.Mul, count, width)
         let _ = fill_words_at(mut l, first, length, x[0])
         return
     }
-    let stride = constant(mut l, layout.stride)
+    let stride = constant(mut l, size)
     let zero = constant(mut l, 0)
     let exit = block(mut l, 0)
+    let length = wrap(mut l, ir.Mul, count, stride)
     // A shared body sees its element only at run time, so test it once before the loop.
     if let Some(bits) = set_bits(mut l, x) {
         let each = if const_value(l, bits) == Some(0) {
@@ -1150,8 +1170,7 @@ fn write_copies(
             l.cur = Some(clear)
             Some(each)
         }
-        let length = wrap(mut l, ir.Mul, count, stride)
-        fill_splat_at(mut l, first, length, zero, layout.stride % 8 == 0)
+        fill_splat_at(mut l, first, length, zero, size % 8 == 0)
         jump0(mut l, exit)
         if each == None {
             l.cur = Some(exit)
@@ -1159,21 +1178,186 @@ fn write_copies(
         }
         l.cur = each
     }
-    let body = block(mut l, 2)
-    let advance = block(mut l, 0)
-    let step = constant(mut l, 1)
-    jump2(mut l, body, first, count)
-    l.cur = Some(body)
-    let current = params_of(l, body)
-    let addr = current[0]
-    store_element(m, c, mut l, addr, el, x, 0)
-    let left = wrap(mut l, ir.Sub, current[1], step)
-    let more = compare(mut l, ir.Ne, types.U64, left, zero)
-    branch(mut l, more, advance, exit)
-    l.cur = Some(advance)
-    let next = wrap(mut l, ir.Add, addr, stride)
-    jump2(mut l, body, next, left)
+    let (row, rows) = each_row(mut l, first, length, stride)
+    store_item(mut l, row, packed, 0, x, 0)
+    next_row(mut l, rows)
+    jump0(mut l, exit)
     l.cur = Some(exit)
+}
+
+// A loop over the rows of `stride` bytes in the `length` bytes from `first`. `length` is a
+// multiple of `stride` other than 0.
+type RowLoop {
+    body: u32,
+    next: ir.ValueId,
+    stop: ir.ValueId
+}
+
+// Enters the body of the loop. The result is the address of its row.
+fn each_row(
+    mut l: Lower,
+    first: ir.ValueId,
+    length: ir.ValueId,
+    stride: ir.ValueId,
+) -> (ir.ValueId, RowLoop) {
+    let stop = wrap(mut l, ir.Add, first, length)
+    let body = block(mut l, 1)
+    jump1(mut l, body, first)
+    l.cur = Some(body)
+    let row = one(params_of(l, body))
+    let next = wrap(mut l, ir.Add, row, stride)
+    (row, RowLoop(body: body, next: next, stop: stop))
+}
+
+// Ends the body, and goes on after the last row.
+fn next_row(mut l: Lower, rows: RowLoop) {
+    let more = compare(mut l, ir.Ne, types.U64, rows.next, rows.stop)
+    let again = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, more, again, done)
+    l.cur = Some(again)
+    jump1(mut l, rows.body, rows.next)
+    l.cur = Some(done)
+}
+
+// An array repeat, and those directly inside it: `rows` arrays of `n` copies of `seed`, a value
+// of type `item`, one after another. `rows` can wrap only when the item takes no space.
+pkg type Repeated {
+    seed: source.syntax.ExprId,
+    item: u32,
+    rows: u64,
+    n: u64
+}
+
+pkg fn repeated(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+) -> Option[Repeated] {
+    let mut at = x
+    let mut rows = 1u64
+    let mut found: Option[Repeated] = None
+    while let Repeat(value: seed, ..) = source.syntax.expr(m, at) {
+        let Some((item, n)) = types.inline_parts(c.tys, type_at(c, at)) else {
+            break
+        }
+        found = Some(Repeated(seed: seed, item: item, rows: rows, n: n))
+        rows = int.wrapping_mul(rows, n)
+        at = seed
+    }
+    found
+}
+
+// The array repeat `x` when a list writes it into its storage from the seed alone. A short one
+// is a value like any other.
+pkg fn stored_repeat(
+    m: source.syntax.Module,
+    c: check.Checked,
+    kind: u8,
+    k: u64,
+    x: source.syntax.ExprId,
+) -> Option[Repeated] {
+    if !(kind == check.LIST_FILL && k == 2 || kind == check.LIST_PUSH && k == 1)
+        || words(m, c, type_at(c, x)) < LARGE_ARGUMENT {
+        return None
+    }
+    repeated(m, c, x)
+}
+
+// The step that each repeat of `x` takes, the innermost first.
+fn repeat_steps(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+) -> Result[(), String] {
+    if !metered(l) {
+        return Ok(())
+    }
+    let Repeat(value: seed, ..) = source.syntax.expr(m, x) else {
+        return Ok(())
+    }
+    if types.inline_parts(c.tys, type_at(c, x)) == None {
+        return Ok(())
+    }
+    repeat_steps(m, c, mut l, seed)?
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, type_at(c, x)) else {
+        return Error("a repeat larger than the address space")
+    }
+    if size > 0 && size <= 4096 {
+        task_tick(mut l)
+    } else if size > 4096 {
+        let units = constant(mut l, size)
+        task_work(mut l, units, 12, 0)
+    }
+    Ok(())
+}
+
+// The word that all of `r` holds over and over, when there is one. `x` is its seed.
+fn repeated_word(mut l: Lower, r: Repeated, x: List[ir.ValueId]) -> Option[ir.ValueId] {
+    let width = types.inline_packed_width(r.item)
+    if list.len(x) != 1 || width != 0 && r.n % (8 / width) != 0 {
+        None
+    } else if width != 0 {
+        Some(packed_splat(mut l, r.item, x[0]))
+    } else {
+        Some(x[0])
+    }
+}
+
+// `count` values of the repeat `r`, whose seed is `x`, one after another from `first`. `count`
+// is not 0, and the storage holds them, so no size here wraps.
+fn write_repeats(
+    mut l: Lower,
+    first: ir.ValueId,
+    count: ir.ValueId,
+    r: Repeated,
+    x: List[ir.ValueId],
+) {
+    if list.is_empty(x) || r.rows == 0 || r.n == 0 {
+        return
+    }
+    let width = types.inline_packed_width(r.item)
+    if let Some(word) = repeated_word(mut l, r, x) {
+        let words = if width == 0 {
+            r.n
+        } else {
+            r.n / (8 / width)
+        }
+        let each = constant(mut l, 8 * r.rows * words)
+        let length = wrap(mut l, ir.Mul, count, each)
+        fill_word_copies(mut l, first, length, word)
+        return
+    }
+    if width == 0 {
+        let each = constant(mut l, r.rows * r.n)
+        let all = wrap(mut l, ir.Mul, count, each)
+        write_items(mut l, first, all, 8 * list.len(x), None, x)
+        return
+    }
+    let per = 8 / width
+    let word = packed_splat(mut l, r.item, x[0])
+    let last = packed_tail(mut l, r.item, word, r.n)
+    let size = 8 * (r.n / per + 1)
+    let stride = constant(mut l, size)
+    let each = constant(mut l, size * r.rows)
+    let length = wrap(mut l, ir.Mul, count, each)
+    let (row, rows) = each_row(mut l, first, length, stride)
+    if r.n / per != 0 {
+        let whole = constant(mut l, size - 8)
+        fill_word_copies(mut l, row, whole, word)
+    }
+    store_word(mut l, row, ir.narrow(r.n / per), last)
+    next_row(mut l, rows)
+}
+
+// Store `word` over the `length` bytes from `first`, a multiple of 8 other than 0.
+fn fill_word_copies(mut l: Lower, first: ir.ValueId, length: ir.ValueId, word: ir.ValueId) {
+    if byte_splat_word(l, word) {
+        fill_splat_at(mut l, first, length, word, true)
+    } else {
+        let _ = fill_words_at(mut l, first, length, word)
+    }
 }
 
 // A static list can have a capacity below its length.
@@ -1823,9 +2007,8 @@ fn store_item(
             emit(mut l, ir.Store(address: a, value: v))
         }
     } else {
-        for k in first .. list.len(xs) {
-            store_word(mut l, ptr, ir.narrow(offset / 8 + (k - first)), xs[k])
-        }
+        let rest = slice(xs, first, list.len(xs) - first)
+        store_aggregate(mut l, ir.ValueBase(ptr), offset / 8, rest)
     }
 }
 
