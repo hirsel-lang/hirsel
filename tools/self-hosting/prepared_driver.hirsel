@@ -831,6 +831,7 @@ pub type PlanOptions: key {
     workspace: bool,
     run_refusals: bool,
     run_coverage: bool,
+    sim_command: bool,
 }
 
 fn plan_options(opts: driver.TestOptions) -> PlanOptions {
@@ -843,6 +844,7 @@ fn plan_options(opts: driver.TestOptions) -> PlanOptions {
         workspace: opts.workspace,
         run_refusals: opts.run_refusals,
         run_coverage: opts.run_coverage,
+        sim_command: opts.sim_command,
     )
 }
 
@@ -856,7 +858,7 @@ pub type Parsed {
 }
 
 // A member's row, whether it has cases to run, its groups, the tests that cover its runs, the
-// grants its tests lack, those only this machine can give them, its grouped tests, and (why this system cannot link them, fixtures declared by its tests).
+// grants its tests lack, those only this machine can give them, its grouped tests, and (why this system cannot link them, fixtures declared by its tests, count of @sim-only tests skipped by `hirsel test`).
 type MemberPlan = (
     evaluator.remote_test_client_plan.Member,
     bool,
@@ -865,7 +867,7 @@ type MemberPlan = (
     List[(String, List[String])],
     List[(String, List[String])],
     List[(String, String)],
-    (Option[String], List[String]),
+    (Option[String], List[String], u64),
 )
 
 /// Plans a member's tests, or answers the plan recorded for exactly these inputs without
@@ -898,12 +900,12 @@ pub fn discover_tests(
         }
     }
     let options = plan_options(opts)
-    let scope = standalone.sha256_bytes(b"hirsel.test.discovery.v8")
+    let scope = standalone.sha256_bytes(b"hirsel.test.discovery.v9")
     let inputs: std.codec.Codec[
         (
             (Bytes, Bytes, Bytes, String, String, List[String]),
             (Option[u64], bool, List[String], List[String]),
-            (bool, bool, bool, bool),
+            (bool, bool, bool, bool, bool),
         ),
     ] = std.codec.of()
     // Naming every field makes an option missing from the key a compile error.
@@ -916,6 +918,7 @@ pub fn discover_tests(
         workspace: workspace,
         run_refusals: run_refusals,
         run_coverage: run_coverage,
+        sim_command: sim_command,
     ) = view options
     let mut identity: Bytes = []
     std.codec.encode(
@@ -931,7 +934,7 @@ pub fn discover_tests(
                 clone(fixtures),
             ),
             (root_limit, tape, clone(dirs), clone(grants)),
-            (doc, workspace, run_refusals, run_coverage),
+            (doc, workspace, run_refusals, run_coverage, sim_command),
         ),
     )
         ?=> |_| driver.TestProblem(1u8, "cannot encode test discovery")
@@ -1007,10 +1010,16 @@ fn plan_member(
     observe_sections(mut observed, timed)
     observe_plan(mut observed, "parse")
     let m = (take parsed) ?=> problem
-    let (
-        take names,
-        take groups,
-    ) = check.discover_tests(input, m, fixtures) ?=> |why| driver.TestProblem(1, clone(why))
+    let (take names, take groups) = if opts.sim_command {
+        check.discover_sim_tests(input, m, fixtures) ?=> |why| driver.TestProblem(1, clone(why))
+    } else {
+        check.discover_tests(input, m, fixtures) ?=> |why| driver.TestProblem(1, clone(why))
+    }
+    let skipped_sim = if opts.sim_command {
+        0u64
+    } else {
+        check.skipped_sim_count(input, m)
+    }
     let member_fixtures = if opts.workspace {
         check.declared_test_fixtures(input, m, fixtures)
     } else {
@@ -1098,14 +1107,21 @@ fn plan_member(
             take edges,
             take names,
         ),
-        opts.run_refusals && !list.is_empty(input.cases.refusals)
-            || opts.run_coverage && !list.is_empty(input.cases.runs),
+        !opts.sim_command
+            && (
+                opts.run_refusals && !list.is_empty(input.cases.refusals)
+                    || opts.run_coverage && !list.is_empty(input.cases.runs)
+            ),
         take groups,
         take covering,
         take ungranted,
         take host,
         take grouped,
-        (missing_archive(m, input, standalone.shell_triple(shell)), take member_fixtures),
+        (
+            missing_archive(m, input, standalone.shell_triple(shell)),
+            take member_fixtures,
+            skipped_sim,
+        ),
     )
     let parsed = Parsed(
         options: clone(opts),
@@ -1335,7 +1351,14 @@ fn test_grants(
     name: String,
     opts: driver.TestOptions,
 ) -> Result[List[native.Grant], PrepareError] waits {
-    let allowed = check.test_approvals(input, name, opts.grants)
+    let mut allowed = check.test_approvals(input, name, opts.grants)
+    if opts.sim_command {
+        for kind in ["Tasks", "Clock", "Telemetry", "Stdout", "Stderr"] {
+            if !list.contains(allowed, kind) {
+                list.push(mut allowed, clone(kind))
+            }
+        }
+    }
     let rules = check.test_network(input, name)
     let mut grants: List[native.Grant] = []
     // Use selected signatures, since a sibling may declare a directory
@@ -1674,7 +1697,11 @@ fn emit_image(
     let mut entry = match view request.invocation {
         Member(..) => check.member_entry(input, m, false) ?=> |why| CheckFailed(clone(why)),
         Tests(names, fx_names, opts) => {
-            let e = check.member_test_suite_with_fixtures(input, m, names, fx_names)
+            let e = if opts.sim_command {
+                check.member_sim_suite_with_fixtures(input, m, names, fx_names)
+            } else {
+                check.member_test_suite_with_fixtures(input, m, names, fx_names)
+            }
                 ?=> |why| test_failure(request, CheckFailed(clone(why.1)))
             probed = option.is_some(opts.controls.sweep) || option.is_some(opts.controls.reactor)
             if compiler_flags_core.native_runtime(request.native) == "recording" {
@@ -1850,10 +1877,14 @@ fn emit_image(
         m = read_target(launcher, input, shell)?
         let saved_streams = entry.streams
         let saved_dirs = entry.dir_count
-        let Tests(names, fx_names, _) = view request.invocation else {
+        let Tests(names, fx_names, opts) = view request.invocation else {
             fail("shared module belongs to a test launch")
         }
-        entry = check.member_test_suite_with_fixtures(input, m, names, fx_names)
+        entry = if opts.sim_command {
+            check.member_sim_suite_with_fixtures(input, m, names, fx_names)
+        } else {
+            check.member_test_suite_with_fixtures(input, m, names, fx_names)
+        }
             ?=> |why| test_failure(request, CheckFailed(clone(why.1)))
         entry.streams = saved_streams
         entry.dir_count = saved_dirs
@@ -1911,6 +1942,7 @@ fn emit_image(
             refuse_live_grants(m, checked, unsimulated)?
         }
         checked.seeded_test = seeded
+        checked.sim_command = opts.sim_command
         checked.probed_test = probed
         if probed
             && check.entry_takes(checked, types.DIR)

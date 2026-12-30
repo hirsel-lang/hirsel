@@ -157,6 +157,7 @@ pub fn check[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> R
 pub fn check_coverage[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String], label: String) -> Result[(), ()]
 pub fn given(cond: bool) noalloc
 pub fn check_rule[T: readable, R: readable](prove: bool, c: Config, take g: Gen[T], take names: List[String], take rule: own fn(T) -> R)
+pub fn check_rule_tasks[T: readable + send, C: send + plain, R: readable](tasks: Tasks, context: C, c: Config, take g: Gen[T], take names: List[String], law: fn(take Case[T, C]) -> R waits) waits
 pub fn report(f: Found, mut out: String)
 pub fn token(f: Found, mut out: String)
 ```
@@ -482,7 +483,7 @@ and a baseline comparison is red when a label's count falls to 0 or the label di
 `no reach declared`. No program can read a count.
 
 The runner observes the returns of `search`, `check`, `all`, `check_tasks`, `check_corpus`,
-`check_tasks_corpus` and `check_rule`, and reports a strength row (`held`, `truncated`, `vacuous`,
+`check_tasks_corpus`, `check_rule` and `check_rule_tasks`, and reports a strength row (`held`, `truncated`, `vacuous`,
 `sampled`, `gave up`, `falsified`) beside pass and fail. A law that swallows `Truncated` or
 `Held(0, d)` with a catch-all arm still passes, but its row says so. Nothing here changes
 `AllOutcome`, `Outcome` or any report line.

@@ -1196,7 +1196,7 @@ fn sealed_helper(m: source.syntax.Module, c: Ctx, f: CodeBody, target: u32, dept
 
 // Tests and the entry hold their Secret parameters as grants, so they cannot defer them.
 fn forwards_secret(f: source.syntax.Function, fi: u64, row: u32) -> bool {
-    !f.test && (row == NONE || fi != int.widen(row))
+    !f.test && !f.sim && (row == NONE || fi != int.widen(row))
 }
 
 fn reached_authority(t: u32) -> AuthorityUse {
@@ -1372,6 +1372,7 @@ fn check_test_signature(
     }
     let mut loader_count = list.len(bindings.pools)
     let mut used = no_grants()
+    let mut used_sim_seed = false
     let mut dir_params = 0u32
     for j in 0u64 .. list.len(sig.params) {
         let pt = sig.params[j]
@@ -1381,6 +1382,17 @@ fn check_test_signature(
         }
         if pt == types.ARGS {
             return Error(refuse(m, pname, "PROG-4", "a test cannot take `Args`"))
+        }
+        if f.sim && is_sim_seed_ctx(m, c, pt) {
+            if sig.modes[j] != source.syntax.PLAIN || used_sim_seed {
+                return Error(refuse(m, pname, "CAP-4", "unsupported or repeated entry capability"))
+            }
+            used_sim_seed = true
+            continue
+        }
+        if pt == types.TASKS && rule_wrapper_fn(m, i) && sig.modes[j] == source.syntax.PLAIN {
+            used = grants_with(used, GrantTasks)
+            continue
         }
         if pt == types.DIR {
             if sig.modes[j] != source.syntax.PLAIN {
@@ -1988,8 +2000,8 @@ fn begin_authority(
     saves: bool,
 ) -> Result[(AuthorityScope, FactsWalk), Refusal] {
     let scope = authority_scope(m, c, entry, recipe)?
-    // Nothing in a library answers for a kind. A later check still asks what each body calls.
-    let w = if saves || !entry.library {
+    // Nothing in a library answers for a kind, except `@sim` native-foreign reach. A later check still asks what each body calls.
+    let w = if saves || !entry.library || has_sim_functions(m, scope.owner) {
         begin_facts(m, c, entry, local_base, scope)?
     } else {
         no_walk()
@@ -2038,6 +2050,9 @@ fn judge_walked(
     }
     let facts = end_facts(m, take w)
     if entry.library {
+        if has_sim_functions(m, scope.owner) {
+            check_sim_native_foreign_reach(m, entry, facts, list.len(m.functions), scope.owner)?
+        }
         if !list.is_empty(names) {
             saved = saved_facts(m, c, entry, scope, facts, names, no_fact_rows(), [])
         }
@@ -2130,7 +2145,10 @@ fn authority_scope(
             entry.row == NONE
                 || (
                     int.widen(entry.row) < list.len(m.functions)
-                        && m.functions[int.widen(entry.row)].test
+                        && (
+                            m.functions[int.widen(entry.row)].test
+                                || m.functions[int.widen(entry.row)].sim
+                        )
                 )
         )
     if entry.row == NONE && entry.package <= STD_PACKAGE {
@@ -2153,7 +2171,7 @@ fn authority_scope(
         for row in entry.suite {
             let i: u64 = int.widen(row)
             if i >= list.len(m.functions)
-                || !m.functions[i].test
+                || !(m.functions[i].test || m.functions[i].sim)
                 || m.units[int.widen(m.functions[i].unit)].package != owner {
                 return Error(refuse(m, 0, "PROG-4", "invalid test suite member"))
             }
@@ -2183,7 +2201,8 @@ fn authority_scope(
             return Error(refuse(m, 0, "PROG-3", "unexpected library entry"))
         }
         for i in 0u64 .. n_fn {
-            if m.functions[i].test && m.units[int.widen(m.functions[i].unit)].package == owner {
+            if (m.functions[i].test || (m.functions[i].sim && !sim_uses_prop(m, c, i)))
+                && m.units[int.widen(m.functions[i].unit)].package == owner {
                 check_test_signature(m, c, i, entry, false)?
             }
         }
@@ -2192,7 +2211,7 @@ fn authority_scope(
         let mut matched: Map[String, bool] = map.new()
         for i in 0u64 .. n_fn {
             let f = view m.functions[i]
-            if f.test && m.units[int.widen(f.unit)].package == owner {
+            if (f.test || f.sim) && m.units[int.widen(f.unit)].package == owner {
                 let sig = view c.signatures[i]
                 for j in 0u64 .. list.len(sig.params) {
                     if sig.params[j] == types.DIR && sig.modes[j] == source.syntax.PLAIN {
@@ -2212,7 +2231,8 @@ fn authority_scope(
         }
         if entry.row == NONE {
             for i in 0u64 .. n_fn {
-                if m.functions[i].test && m.units[int.widen(m.functions[i].unit)].package == owner {
+                if (m.functions[i].test || (m.functions[i].sim && !sim_uses_prop(m, c, i)))
+                    && m.units[int.widen(m.functions[i].unit)].package == owner {
                     check_test_signature(m, c, i, entry, true)?
                 }
             }
@@ -2225,7 +2245,8 @@ fn authority_scope(
             return Error(refuse(m, 0, "PROG-4", "unexpected test fixtures"))
         }
         for i in 0u64 .. n_fn {
-            if m.functions[i].test && m.units[int.widen(m.functions[i].unit)].package == owner {
+            if (m.functions[i].test || (m.functions[i].sim && !sim_uses_prop(m, c, i)))
+                && m.units[int.widen(m.functions[i].unit)].package == owner {
                 check_test_signature(m, c, i, entry, false)?
             }
         }
@@ -2756,6 +2777,120 @@ fn end_facts(m: source.syntax.Module, take w: FactsWalk) -> AuthorityFacts {
     take facts
 }
 
+fn is_wasm_foreign_unit(units: List[ForeignUnit], unit: u32) -> bool {
+    for row in units {
+        if row.unit == unit {
+            return row.wasm
+        }
+    }
+    false
+}
+
+fn has_sim_functions(m: source.syntax.Module, owner: u32) -> bool {
+    for f in m.functions {
+        if f.sim && m.units[int.widen(f.unit)].package == owner {
+            return true
+        }
+    }
+    false
+}
+
+fn check_sim_native_foreign_reach(
+    m: source.syntax.Module,
+    entry: MemberEntry,
+    facts: AuthorityFacts,
+    known: u64,
+    owner: u32,
+) -> Result[(), Refusal] {
+    let n_fn = list.len(facts.bits)
+    let mut native_foreign: List[bool] = list.new()
+    list.fill(mut native_foreign, n_fn, false)
+    let mut nf_work: List[u64] = list.new()
+    for i in 0u64 .. known {
+        if foreign_code(m, ir.narrow(i))
+            && !is_wasm_foreign_unit(entry.foreign, m.functions[i].unit) {
+            native_foreign[i] = true
+            ir.push(mut nf_work, i)
+        }
+    }
+    if list.is_empty(nf_work) {
+        return Ok(())
+    }
+    let mut e_start: List[u64] = list.new()
+    list.fill(mut e_start, n_fn + 1, 0u64)
+    for e in facts.edges {
+        let b: u64 = int.widen(e.1)
+        if b < n_fn {
+            e_start[b + 1] = e_start[b + 1] + 1
+        }
+    }
+    for i in 0u64 .. n_fn {
+        e_start[i + 1] = e_start[i + 1] + e_start[i]
+    }
+    let mut e_at = ir.dup(e_start)
+    let mut e_into: List[u64] = list.new()
+    list.fill(mut e_into, list.len(facts.edges), 0u64)
+    for ei in 0u64 .. list.len(facts.edges) {
+        let b: u64 = int.widen(facts.edges[ei].1)
+        if b < n_fn {
+            e_into[e_at[b]] = ei
+            e_at[b] = e_at[b] + 1
+        }
+    }
+    let mut r_start: List[u64] = list.new()
+    list.fill(mut r_start, n_fn + 1, 0u64)
+    for r in facts.reach {
+        let b: u64 = int.widen(r.1)
+        if b < n_fn {
+            r_start[b + 1] = r_start[b + 1] + 1
+        }
+    }
+    for i in 0u64 .. n_fn {
+        r_start[i + 1] = r_start[i + 1] + r_start[i]
+    }
+    let mut r_at = ir.dup(r_start)
+    let mut r_into: List[u64] = list.new()
+    list.fill(mut r_into, list.len(facts.reach), 0u64)
+    for ri in 0u64 .. list.len(facts.reach) {
+        let b: u64 = int.widen(facts.reach[ri].1)
+        if b < n_fn {
+            r_into[r_at[b]] = ri
+            r_at[b] = r_at[b] + 1
+        }
+    }
+    while let Some(b) = list.pop(mut nf_work) {
+        for k in e_start[b] .. e_start[b + 1] {
+            let a: u64 = int.widen(facts.edges[e_into[k]].0)
+            if a < n_fn && !native_foreign[a] {
+                native_foreign[a] = true
+                ir.push(mut nf_work, a)
+            }
+        }
+        for k in r_start[b] .. r_start[b + 1] {
+            let a: u64 = int.widen(facts.reach[r_into[k]].0)
+            if a < n_fn && !native_foreign[a] {
+                native_foreign[a] = true
+                ir.push(mut nf_work, a)
+            }
+        }
+    }
+    for fi in 0u64 .. known {
+        let f = view m.functions[fi]
+        if f.sim
+            && !rule_wrapper_fn(m, fi)
+            && m.units[int.widen(f.unit)].package == owner
+            && native_foreign[fi] {
+            return Error(refuse(
+                m,
+                f.name,
+                "PROG-4",
+                "a `@sim` function cannot reach native foreign code",
+            ))
+        }
+    }
+    Ok(())
+}
+
 // Refuses an entry or test that reaches more than `mask`, its declared grants, allows. `facts` may
 // be of more functions than the first `known`, which alone are those of `m`. The rest are copies,
 // and no copy is an entry or a test.
@@ -2769,6 +2904,7 @@ fn judge_authority(
     take serving: ServedSet,
 ) -> Result[ServedSet, Refusal] {
     let (is_test, owner, mask) = (scope.is_test, scope.owner, scope.mask)
+    check_sim_native_foreign_reach(m, entry, facts, known, owner)?
     let AuthorityFacts(
         bits: take own_bits,
         provenance: take own_prov,
@@ -2859,7 +2995,7 @@ fn judge_authority(
         if m.units[int.widen(f.unit)].package != owner {
             continue
         }
-        if (is_test && !f.test) || (!is_test && fi != int.widen(entry.row)) {
+        if (is_test && !(f.test || f.sim)) || (!is_test && fi != int.widen(entry.row)) {
             continue
         }
         let mut allowed = mask
@@ -2876,6 +3012,9 @@ fn judge_authority(
                 if !selected {
                     continue
                 }
+            }
+            if rule_wrapper_fn(m, fi) {
+                allowed = grants_with(allowed, GrantTasks)
             }
         }
         // The owner's own code can construct a virtual capability, in a program as in a
