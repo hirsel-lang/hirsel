@@ -3427,6 +3427,128 @@ fn x86_wide_float_loops_reading_memory_match_scalar_lanes() {
     }
 }
 
+fn table_search(
+    xs: Bytes,
+    low: Simd[u8, 16],
+    high: Simd[u8, 16],
+    mut seen: Inline[u8, 32],
+) -> u64 noalloc {
+    let mask: Simd[u8, 32] = simd.splat(15)
+    let mut tally: Simd[u8, 32] = simd.splat(7)
+    let mut at = 0u64
+    while at + 33 <= list.len(xs) {
+        let a: Simd[u8, 32] = list.lanes(xs, at)
+        let first = simd.swizzle(low, a & mask) & simd.swizzle(high, a >> 4)
+        if simd.any(first) {
+            let b: Simd[u8, 32] = list.lanes(xs, at + 1)
+            tally = simd.wrapping_add(tally << 1, first ^ b)
+            let both = first & simd.swizzle(high, b & mask) & simd.swizzle(low, b >> 4)
+            let found = ~simd.bitmask(simd.eq(both, simd.splat(0))) & 0xffff_ffff
+            if found != 0 {
+                inline.set_lanes(mut seen, 0, tally)
+                return at + int.widen(int.trailing_zeros(found))
+            }
+        }
+        at += 32
+    }
+    inline.set_lanes(mut seen, 0, tally)
+    list.len(xs)
+}
+
+fn table_search_kernel() -> String {
+    #|fn f(xs: Bytes, low: Simd[u8, 16], high: Simd[u8, 16], mut seen: Inline[u8, 32]) -> u64 noalloc {
+    #|    let mask: Simd[u8, 32] = simd.splat(15)
+    #|    let mut tally: Simd[u8, 32] = simd.splat(7)
+    #|    let mut at = 0u64
+    #|    while at + 33 <= list.len(xs) {
+    #|        let a: Simd[u8, 32] = list.lanes(xs, at)
+    #|        let first = simd.swizzle(low, a & mask) & simd.swizzle(high, a >> 4)
+    #|        if simd.any(first) {
+    #|            let b: Simd[u8, 32] = list.lanes(xs, at + 1)
+    #|            tally = simd.wrapping_add(tally << 1, first ^ b)
+    #|            let both = first & simd.swizzle(high, b & mask) & simd.swizzle(low, b >> 4)
+    #|            let found = ~simd.bitmask(simd.eq(both, simd.splat(0))) & 0xffff_ffff
+    #|            if found != 0 {
+    #|                inline.set_lanes(mut seen, 0, tally)
+    #|                return at + int.widen(int.trailing_zeros(found))
+    #|            }
+    #|        }
+    #|        at += 32
+    #|    }
+    #|    inline.set_lanes(mut seen, 0, tally)
+    #|    list.len(xs)
+    #|}
+    #|
+}
+
+// A search does its work on halves where the first test finds a lane, and then goes on in whole
+// registers with what that work changed.
+@test
+fn x86_wide_searches_go_on_after_a_lane_that_is_not_the_one_sought() {
+    let b = compiled_packed_body(table_search_kernel())
+    let (m, closed) = encoded_body(b)
+    for code in [m, encoded_v3(b)] {
+        let rounds = wide_rounds(code)
+        assert(rounds == 1, "\(rounds)")
+    }
+    assert(list.is_empty(ymm_opcodes(closed)))
+    let (mut low, mut high): (Inline[u8, 16], Inline[u8, 16]) = ([0; 16], [0; 16])
+    low[10] = 1
+    low[3] = 6
+    high[7] = 1
+    high[5] = 4
+    // Each byte of `near` passes the first test. 0x7A before 0xA7 passes both.
+    let near: Inline[u8, 2] = [0x7A, 0x53]
+    for n in [0u64, 32u64, 33u64, 64u64, 97u64, 200u64, 321u64] {
+        for every in [1u64, 5u64, 37u64, 1000u64] {
+            for sought in [0u64, 15u64, 16u64, 31u64, 32u64, 95u64, 170u64, 400u64] {
+                let mut xs: List[u8] = []
+                for i in 0u64 .. n {
+                    list.push(
+                        mut xs,
+                        if i % every == every - 1 {
+                            near[i / every & 1]
+                        } else {
+                            int.truncate(i * 29 & 0x2F)
+                        },
+                    )
+                }
+                if sought + 1 < n {
+                    xs[sought] = 0x7A
+                    xs[sought + 1] = 0xA7
+                }
+                let mut tally: Inline[u8, 32] = [7; 32]
+                let mut want = n
+                let mut at = 0u64
+                while at + 33 <= n && want == n {
+                    let mut firsts: Inline[u8, 32] = [0; 32]
+                    let mut any = false
+                    for l in 0u64 .. 32 {
+                        let x = xs[at + l]
+                        firsts[l] = low[int.widen(x & 15)] & high[int.widen(x >> 4)]
+                        any = any || firsts[l] != 0
+                    }
+                    if any {
+                        for l in 0u64 .. 32 {
+                            let y = xs[at + l + 1]
+                            tally[l] = int.wrapping_add(tally[l] << 1, firsts[l] ^ y)
+                            let both = firsts[l] & high[int.widen(y & 15)] & low[int.widen(y >> 4)]
+                            if both != 0 && want == n {
+                                want = at + l
+                            }
+                        }
+                    }
+                    at += 32
+                }
+                let mut seen: Inline[u8, 32] = [0; 32]
+                let got = table_search(xs, simd.from(low), simd.from(high), mut seen)
+                assert(got == want, "\(n) \(every) \(sought): \(got), not \(want)")
+                assert(seen == tally, "\(n) \(every) \(sought): tally")
+            }
+        }
+    }
+}
+
 // Eight events a turn of the rounds, one a line of scalar work and four for the loop itself.
 fn long_kernel(rounds: u64, lines: u64) -> String {
     let mut s =
