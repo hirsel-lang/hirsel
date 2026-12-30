@@ -110,7 +110,9 @@ module.exports = (name, entry, data = false) => grammar({
     bound_alias: $ => seq(optional($.visibility), 'bound', field('name', $.identifier), '=',
       choice(...bounds), repeat(seq('+', choice(...bounds)))),
     visibility: _ => choice('pub', 'pkg'),
-    attribute: $ => seq('@', choice('test', 'codec_value', ...(data ? [] : ['private_kernel']), seq('compact', '(', choice('u16', 'u32', 'u64'), ')'),
+    attribute: $ => seq('@', choice('test', 'codec_value', ...(data ? [] : ['private_kernel',
+      seq(choice('sim', 'rule', 'prove'), optional(seq('(', field('generator', $.type_path), optional(seq(',', field('config', $.type_path))), ')')))]),
+      seq('compact', '(', choice('u16', 'u32', 'u64'), ')'),
       seq('validate', '(', field('hook', $.identifier), ')'))),
     function_definition: $ => seq(
       repeat($.attribute), optional($.visibility), optional(choice('cold', ...(data ? [] : ['secret']))), 'fn', field('name', $.identifier),
