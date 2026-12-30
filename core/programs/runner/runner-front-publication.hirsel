@@ -26,11 +26,15 @@ fn protocols_of(code: u8) -> Option[places.Protocols] noalloc {
     }
 }
 
+/// A replaced publication takes no new request, and every request it already took still gets its
+/// whole reply. A withdrawn one delivers nothing more.
+type PublicationEnd: plain = SiteReplaced | SiteWithdrawn
+
 // Whoever can still deliver for a publication holds one of these, so the publication has
 // ended for clients once every `owner` is dropped.
 type PublicationHold: send {
     id: u64,
-    current: Latest[bool],
+    end: Latest[Option[PublicationEnd]],
     owner: Sender[()],
 }
 
@@ -42,21 +46,32 @@ type PlacePublication: send {
 }
 
 fn share_publication(hold: PublicationHold) -> PublicationHold {
-    PublicationHold(
-        id: hold.id,
-        current: latest.handle(hold.current),
-        owner: channel.sender(hold.owner),
-    )
+    PublicationHold(id: hold.id, end: latest.handle(hold.end), owner: channel.sender(hold.owner))
 }
 
-fn publication_current(hold: PublicationHold) -> bool {
-    let current: bool = latest.read(hold.current)
-    current
+fn publication_withdrawn(hold: PublicationHold) -> bool {
+    let end: Option[PublicationEnd] = latest.read(hold.end)
+    match end {
+        Some(SiteWithdrawn) => true,
+        Some(SiteReplaced) | None => false,
+    }
+}
+
+fn publication_over(end: Latest[Option[PublicationEnd]]) -> bool {
+    let now: Option[PublicationEnd] = latest.read(end)
+    option.is_some(now)
+}
+
+// Whether the supervisor waits for this owner. An end after the drop finds the owner gone.
+fn let_go_publication(take hold: PublicationHold) -> bool {
+    let end = latest.handle(hold.end)
+    drop(take hold)
+    publication_over(end)
 }
 
 // The last check before a Place gets the connection, for every Place alike: its publication and
 // the site it was asked through still hold, however long the wake took. The caller keeps the
-// hold on that connection before it sends anything to the Place.
+// hold with that request before it sends anything to the Place.
 fn admit_publication(
     routing: Option[FrontRouting],
     asked: Option[EdgeSiteAsk],
@@ -68,10 +83,10 @@ fn admit_publication(
         }
     }
     match take answer {
-        PlacePublished(take port, take hold) => if publication_current(hold) {
-            (PlaceLive(take port, None), Some(take hold))
-        } else {
+        PlacePublished(take port, take hold) => if publication_withdrawn(hold) {
             (PlaceUnknown, None)
+        } else {
+            (PlaceLive(take port, None), Some(take hold))
         },
         PlaceLive(take port, take caller) => (PlaceLive(take port, take caller), None),
         EdgeAdmitted(take result) => (EdgeAdmitted(take result), None),
@@ -81,25 +96,11 @@ fn admit_publication(
     }
 }
 
-fn keep_publication(mut held: List[PublicationHold], take hold: Option[PublicationHold]) {
-    let Some(take admitted) = take hold else {
-        return
+fn hold_withdrawn(held: Option[PublicationHold]) -> bool {
+    match held {
+        Some(hold) => publication_withdrawn(hold),
+        None => false,
     }
-    for kept in held {
-        if kept.id == admitted.id {
-            return
-        }
-    }
-    list.push(mut held, take admitted)
-}
-
-fn publications_ended(held: List[PublicationHold]) -> bool {
-    for hold in held {
-        if !publication_current(hold) {
-            return true
-        }
-    }
-    false
 }
 
 fn h1_keep_publication(mut group: EdgeTransportLoop, id: u64, take hold: Option[PublicationHold]) {
@@ -112,19 +113,62 @@ fn h1_keep_publication(mut group: EdgeTransportLoop, id: u64, take hold: Option[
     let mut client = take held
     if let Some(mut route) = client.relay {
         if let EdgeClient(mut relay) = route {
-            keep_publication(mut relay.publications, take hold)
+            relay.publication = take hold
         }
     }
     map.insert(mut group.clients.connections, id, take client)
 }
 
+// The connection's output buffer still holds what the stream sent last.
+fn h2_leave_publication(mut conn: H2FrontConn, take hold: PublicationHold) {
+    let unsent = list.len(conn.out) - conn.out_pos
+    if unsent == 0u64 {
+        return
+    }
+    let boundary = int.saturating_add(conn.out_written, unsent)
+    for i in 0 .. list.len(conn.leaving) {
+        if conn.leaving[i].1.id == hold.id {
+            conn.leaving[i].0 = boundary
+            return
+        }
+    }
+    list.push(mut conn.leaving, (boundary, take hold))
+}
+
+fn h2_publications_sent(mut conn: H2FrontConn) {
+    if list.is_empty(conn.leaving) {
+        return
+    }
+    let written = conn.out_written
+    std.list.retain(
+        mut conn.leaving,
+        scoped fn(entry: (u64, PublicationHold)) -> bool {
+            entry.0 > written
+        },
+    )
+}
+
+fn h2_publication_withdrawn(conn: H2FrontConn) -> bool {
+    for (_, hold) in conn.leaving {
+        if publication_withdrawn(hold) {
+            return true
+        }
+    }
+    for (_, stream) in conn.streams {
+        if hold_withdrawn(stream.publication) {
+            return true
+        }
+    }
+    false
+}
+
 // Output that still waits for a slow client is dropped with its connection.
-fn cut_ended_publications(mut group: EdgeTransportLoop) waits {
+fn cut_withdrawn_publications(mut group: EdgeTransportLoop) waits {
     let mut stale: List[u64] = list.new()
     for (id, conn) in group.clients.connections {
         if let Some(route) = view conn.relay {
             if let EdgeClient(relay) = view route {
-                if publications_ended(relay.publications) {
+                if hold_withdrawn(relay.publication) {
                     list.push(mut stale, id)
                 }
             }
@@ -150,7 +194,7 @@ fn cut_ended_publications(mut group: EdgeTransportLoop) waits {
     let mut h2p = take h2p0
     let mut ended: List[u64] = list.new()
     for (id, conn) in h2p.conns {
-        if publications_ended(conn.publications) {
+        if h2_publication_withdrawn(conn) {
             list.push(mut ended, id)
         }
     }
@@ -170,13 +214,47 @@ fn h3_tell_owner_left(m: H3FrontMachine) {
     }
 }
 
-fn h3_cut_ended_publications(mut m: H3FrontMachine) {
+// QUIC may still have to send what the stream wrote, or to send it again.
+fn h3_leave_publication(
+    mut conn: H3Conn,
+    ep: quic.Endpoint,
+    id: quic.StreamId,
+    take hold: PublicationHold,
+) {
+    if quic.stream_held(ep, conn.handle, id) == 0u64 {
+        conn.owner_left = let_go_publication(take hold) || conn.owner_left
+    } else {
+        map.insert(mut conn.leaving, h3_stream_key(id), take hold)
+    }
+}
+
+fn h3_publication_sent(mut conn: H3Conn, id: quic.StreamId) {
+    if let Some(take hold) = map.remove(mut conn.leaving, h3_stream_key(id)) {
+        conn.owner_left = let_go_publication(take hold) || conn.owner_left
+    }
+}
+
+fn h3_publication_withdrawn(conn: H3Conn) -> bool {
+    for (_, hold) in conn.leaving {
+        if publication_withdrawn(hold) {
+            return true
+        }
+    }
+    for (_, stream) in conn.streams {
+        if hold_withdrawn(stream.publication) {
+            return true
+        }
+    }
+    false
+}
+
+fn h3_cut_withdrawn_publications(mut m: H3FrontMachine) {
     for cid in h3_connections(m) {
-        let ended = match map.get(m.conns, cid) {
-            Some(conn) => publications_ended(conn.publications),
+        let withdrawn = match map.get(m.conns, cid) {
+            Some(conn) => h3_publication_withdrawn(conn),
             None => false,
         }
-        if !ended {
+        if !withdrawn {
             continue
         }
         if let Some(take conn) = map.remove(mut m.conns, cid) {
@@ -184,12 +262,11 @@ fn h3_cut_ended_publications(mut m: H3FrontMachine) {
             h3_abort_conn_legs(mut m, take conn)
         }
     }
-    h3_tell_owner_left(m)
 }
 
 type OpenPublication {
     key: Bytes,
-    current: Latest[bool],
+    end: Latest[Option[PublicationEnd]],
     left: Receiver[()],
 }
 
@@ -201,11 +278,11 @@ type IngressPublications {
 pub const MAX_PUBLISHED_PLACES: u64 = 65536
 
 // Sending the directory its key and suffix keeps their charge here. Publishing the
-// withdrawal can briefly hold both values of the current flag.
+// end can briefly hold both values of it.
 fn publication_hold_bytes() -> u64 {
     option.unwrap(charge.channel(bytes[()], 1))
         + option.unwrap(charge.latest())
-        + 2u64 * option.unwrap(charge.counted(bytes[bool]))
+        + 2u64 * option.unwrap(charge.counted(bytes[Option[PublicationEnd]]))
         + 2u64 * option.unwrap(charge.seq(bytes[u8], 41))
         + option.unwrap(charge.seq(bytes[u8], 211))
 }
@@ -255,14 +332,11 @@ fn open_publication(
     if map.contains(held.open, id) || map.contains(held.ending, id) {
         return false
     }
-    let current = latest.new(arc.new(true))
+    let served: Option[PublicationEnd] = None
+    let end = latest.new(arc.new(served))
     let (owner, left): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let hold = PublicationHold(id, current: latest.handle(current), owner: take owner)
-    map.insert(
-        mut held.open,
-        id,
-        OpenPublication(key: clone(key), current: take current, left: take left),
-    )
+    let hold = PublicationHold(id, end: latest.handle(end), owner: take owner)
+    map.insert(mut held.open, id, OpenPublication(key: clone(key), end: take end, left: take left))
     result
         .is_ok(channel.send(
         directory.orders,
@@ -278,13 +352,14 @@ fn end_publication(
     mut held: IngressPublications,
     directory: FrontDirectory,
     id: u64,
+    how: PublicationEnd,
     to: Sender[IngressEvent],
 ) -> bool waits {
     let Some(take open) = map.remove(mut held.open, id) else {
         return map.contains(held.ending, id)
     }
-    let OpenPublication(key: take key, current: take current, left: take left) = take open
-    latest.publish(current, arc.new(false))
+    let OpenPublication(key: take key, end: take end, left: take left) = take open
+    latest.publish(end, arc.new(Some(how)))
     let _ = channel.send(directory.orders, UnpublishPlace(take key, id, channel.sender(to)))
     map.insert(mut held.ending, id, take left)
     true

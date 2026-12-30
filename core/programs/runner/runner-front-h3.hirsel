@@ -386,6 +386,7 @@ type H3Stream {
     send_buf: Bytes,
     pending_chunk: Option[(quic.PayloadSlice, bool)],
     pending_written: Deque[(u64, u64)],
+    publication: Option[PublicationHold],
 }
 
 type H3Conn {
@@ -405,7 +406,10 @@ type H3Conn {
     // The streams whose leg waits for room at its Place, by leg serial.
     paused: Map[u64, u64],
     read_scratch: Bytes,
-    publications: List[PublicationHold],
+    // Publications of finished streams whose bytes the client has not all acknowledged.
+    leaving: Map[u64, PublicationHold],
+    // The supervisor waits for an owner that this connection let go.
+    owner_left: bool,
 }
 
 const H3_EARLY_TTL_NS: u64 = 10000000000u64
@@ -488,7 +492,11 @@ fn h3_connections(m: H3FrontMachine) -> List[u32] {
 
 // The HTTP/3 library can close the connection during any call, and QUIC reports no event for a
 // close from this side. Every other leg of the connection must end with it.
-fn h3_keep_conn(mut m: H3FrontMachine, take conn: Box[H3Conn]) {
+fn h3_keep_conn(mut m: H3FrontMachine, take held: Box[H3Conn]) {
+    let mut conn = take held
+    if replace(mut conn.owner_left, false) {
+        h3_tell_owner_left(m)
+    }
     if option.is_none(quic.peer_addr(m.ep, conn.handle)) {
         h3_abort_conn_legs(mut m, take conn)
     } else {
@@ -796,6 +804,9 @@ fn h3_drop_stream(mut conn: H3Conn, mut ep: quic.Endpoint, take s: Box[H3Stream]
     let _ = map.remove(mut conn.body_deadlines, h3_stream_key(held.id))
     front_mux_drop_gzip(mut held.gzip, mut conn.active_gzip)
     h3_release_stream_credit(mut conn, mut ep, mut held)
+    if let Some(take hold) = replace(mut held.publication, None) {
+        h3_leave_publication(mut conn, ep, held.id, take hold)
+    }
 }
 
 fn h3_retire_stream(mut conn: H3Conn, mut ep: quic.Endpoint, sid: u64) {
@@ -1017,6 +1028,7 @@ fn h3_new_stream(
         send_buf: list.new(),
         pending_chunk: None,
         pending_written: deque.new(),
+        publication: None,
     )
 }
 
@@ -1562,9 +1574,16 @@ fn h3_finish_place_stream(
 }
 
 fn h3_abort_conn_legs(mut m: H3FrontMachine, take conn: Box[H3Conn]) {
-    let H3Conn(streams: take streams, ..) = box.unbox(take conn)
+    let H3Conn(streams: take streams, leaving: take leaving, owner_left, ..) = box.unbox(take conn)
+    let mut left = owner_left
+    for take (_, take hold) in take leaving {
+        left = let_go_publication(take hold) || left
+    }
     for take (_, take s) in take streams {
-        let H3Stream(state: take state, ..) = box.unbox(take s)
+        let H3Stream(state: take state, publication: take publication, ..) = box.unbox(take s)
+        if let Some(take hold) = take publication {
+            left = let_go_publication(take hold) || left
+        }
         match take state {
             H3StreamActive(
                 MuxStreamLeg(id, port: take port, ..),
@@ -1573,6 +1592,9 @@ fn h3_abort_conn_legs(mut m: H3FrontMachine, take conn: Box[H3Conn]) {
             H3StreamDraining(id, take port) => mux_leg_gone(mut m.lanes, take port, id),
             runner.H3StreamResolving(..) | runner.H3StreamAborted | runner.H3StreamDirect => {},
         }
+    }
+    if left {
+        h3_tell_owner_left(m)
     }
 }
 
@@ -1708,7 +1730,8 @@ fn h3_handle_quic_events(mut m: H3FrontMachine, take raw: List[quic.Event]) wait
                 stop_phase: NotStopping,
                 paused: map.new(),
                 read_scratch: list.new(),
-                publications: list.new(),
+                leaving: map.new(),
+                owner_left: false,
             )
             h3_insert_conn(mut m, take entry)
         }
@@ -1805,12 +1828,14 @@ fn h3_handle_quic_events(mut m: H3FrontMachine, take raw: List[quic.Event]) wait
                         h3_process_events(mut m, mut conn, take more)
                     }
                 },
+                Acked(_, id) => h3_publication_sent(mut conn, id),
+                Stopped(s: id, ..) => if quic.stream_held(m.ep, conn.handle, id) == 0u64 {
+                    h3_publication_sent(mut conn, id)
+                },
                 quic.Connected(..)
                     | quic.Opened(..)
                     | quic.EarlyDataRejected(..)
-                    | quic.Acked(..)
                     | quic.Reset(..)
-                    | quic.Stopped(..)
                     | quic.Datagram(..)
                     | quic.DatagramRoomChanged(..)
                     | quic.Closed(..) => {},
@@ -1865,19 +1890,38 @@ fn h3_begin_stop(mut m: H3FrontMachine, deadline: u64) {
     }
 }
 
-// This answer may be the last thing that could deliver for a publication that has ended.
-fn h3_current_answer(m: H3FrontMachine, take answer: PlaceAnswer) -> PlaceAnswer {
-    let ended = if let PlacePublished(_, hold) = view answer {
-        !publication_current(hold)
+fn h3_on_place_found(
+    mut m: H3FrontMachine,
+    serial: u64,
+    cid: u32,
+    sid: u64,
+    origin: u64,
+    take answer: PlaceAnswer,
+) waits {
+    let Some(take held) = map.remove(mut m.conns, cid) else {
+        return
+    }
+    let mut conn = take held
+    if let EdgeAdmitted(_) = view answer {
+        let EdgeAdmitted(take result) = take answer else {
+            fail("missing admission")
+        }
+        h3_dispatch(mut m, mut conn, sid, serial, take result)
+        h3_keep_conn(mut m, take conn)
+        return
+    }
+    if !h3_resolving(conn, sid, serial) {
+        h3_keep_conn(mut m, take conn)
+        return
+    }
+    let _ = map.remove(mut conn.head_deadlines, sid)
+    let found = if m.lanes.ends < h3_stream_slots(m.limits) {
+        take answer
     } else {
-        false
+        PlaceBusy
     }
-    if !ended {
-        return take answer
-    }
-    drop(take answer)
-    h3_tell_owner_left(m)
-    PlaceUnknown
+    h3_finish_lookup(mut conn, mut m.ep, m.inbox, m.routing, sid, origin, take found)
+    h3_keep_conn(mut m, take conn)
 }
 
 fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
@@ -1888,31 +1932,17 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
     match take cmd {
         H3UdpReady => true,
         H3PlaceFound(serial, cid, sid, origin, take found) => {
-            let answer = h3_current_answer(m, take found)
-            let Some(take held) = map.remove(mut m.conns, cid) else {
-                return true
+            // This answer may be the last thing that could deliver for its publication.
+            let end = match view found {
+                PlacePublished(_, hold) => Some(latest.handle(hold.end)),
+                EdgeAdmitted(_) | PlaceLive(..) | PlaceBusy | PlaceStopped | PlaceUnknown => None,
             }
-            let mut conn = take held
-            if let EdgeAdmitted(_) = view answer {
-                let EdgeAdmitted(take result) = take answer else {
-                    fail("missing admission")
+            h3_on_place_found(mut m, serial, cid, sid, origin, take found)
+            if let Some(asked) = end {
+                if publication_over(asked) {
+                    h3_tell_owner_left(m)
                 }
-                h3_dispatch(mut m, mut conn, sid, serial, take result)
-                h3_keep_conn(mut m, take conn)
-                return true
             }
-            if !h3_resolving(conn, sid, serial) {
-                h3_keep_conn(mut m, take conn)
-                return true
-            }
-            let _ = map.remove(mut conn.head_deadlines, sid)
-            let found = if m.lanes.ends < h3_stream_slots(m.limits) {
-                take answer
-            } else {
-                PlaceBusy
-            }
-            h3_finish_lookup(mut conn, mut m.ep, m.inbox, m.routing, sid, origin, take found)
-            h3_keep_conn(mut m, take conn)
             true
         },
         H3ReadOrder(cid, sid, take ord) => {
@@ -2080,7 +2110,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
         },
         // Every turn syncs the Edge before it does anything else.
         H3EdgeChanged => {
-            h3_cut_ended_publications(mut m)
+            h3_cut_withdrawn_publications(mut m)
             true
         },
         H3Stop(deadline) => {

@@ -3981,6 +3981,8 @@ and withdraws it otherwise. A later activation, whether an upgrade or a return
 to an older version, does the same in the transaction that commits it. The
 publication keeps its ID, address and wake choice. A version that lacks a
 selected protocol ends it. So does an `End` recorded before that commit.
+Every request that the replaced activation already took keeps its whole reply,
+while that activation finishes its open exchanges.
 A change of incarnation, retirement or loss of the approved ceiling withdraws
 it too. Changing which member carries the same registration updates the issuer
 without changing the Place's activation.
@@ -5304,7 +5306,10 @@ wake choice](#front-route). A link has its own authorization.
 The launcher sends three `OrderSite` commands to the ingress. `PublishSite`
 (tag 16) carries a session number, activation, protocol byte (1 HTTP, 2 Wire,
 3 both), 41-byte birth and suffix without the leading dot. `EndSite` (17)
-names that number. `SiteEnded` (18) returns the number.
+carries that number and one byte: 1 when an upgrade replaced the publication, 2
+when it is withdrawn. A replaced one takes no new request and ends once each request it took
+has its last output sent. A withdrawn one closes its deliveries at once. `SiteEnded` (18)
+returns the number.
 `CheckSite` (10) carries a ticket and authority. The ingress returns the
 ticket and site status (12). Numbers,
 activations and tickets are little-endian u64. Reusing an open or ending
