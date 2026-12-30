@@ -771,17 +771,6 @@ fn stage_turn_frame(mut db: Db, frame: Option[format.DraftFrame]) -> Result[(), 
 }
 
 fn stage_turn_bytes(mut db: Db, size: u64) -> Result[(), Error] waits {
-    {
-        let DiskDb(state) = view db.mode else {
-            fail("store: a disk store is required")
-        }
-        let DirJournal(directory) = view state.backend else {
-            fail("store: a Directory journal is required")
-        }
-        if journal.trace_active(directory) {
-            journal.trace_event(directory, Enqueued(db.frame_seq, host.mono_ns(db.clock)))
-        }
-    }
     let (full, staged_bytes) = match db.turn_batch {
         BatchActive(mut active) => match active.journal {
             DirStaging(mut staging) => {
@@ -798,7 +787,19 @@ fn stage_turn_bytes(mut db: Db, size: u64) -> Result[(), Error] waits {
             },
             NoDirStaging => fail("store: frame outside directory staging"),
         },
-        BatchIdle(_) => fail("store: frame outside turn batch"),
+        // A lone commit's frame is already in the open group.
+        BatchIdle(_) => return handoff_relieved(mut db, Some(InGroup(size)), None),
+    }
+    {
+        let DiskDb(state) = view db.mode else {
+            fail("store: a disk store is required")
+        }
+        let DirJournal(directory) = view state.backend else {
+            fail("store: a Directory journal is required")
+        }
+        if journal.trace_active(directory) {
+            journal.trace_event(directory, Enqueued(db.frame_seq, host.mono_ns(db.clock)))
+        }
     }
     if full {
         end_turn_batch_inner(mut db, false)?
@@ -854,7 +855,7 @@ fn turn_streams_admitted(mut db: Db, mut draft: txn.Prepared, rows: u64) -> bool
     false
 }
 
-// The frame bytes this draft adds to the staged group. None sends the draft to
+// The frame bytes this draft adds to the open group. None sends the draft to
 // `admit_draft_for_commit`, which alone refuses or settles a commit.
 fn turn_frame_admitted(db: Db, frame: Option[format.DraftFrame]) -> Option[u64] {
     let DiskDb(state) = view db.mode else {
@@ -867,10 +868,13 @@ fn turn_frame_admitted(db: Db, frame: Option[format.DraftFrame]) -> Option[u64] 
     let Some(InGroup(size)) = view frame else {
         return None
     }
-    if !dir_batch_staging_active(db) {
-        return None
+    let staged: u64 = match view db.turn_batch {
+        BatchActive(active) => match view active.journal {
+            DirStaging(staging) => int.widen(staging.staged_bytes),
+            NoDirStaging => return None,
+        },
+        BatchIdle(_) => 0,
     }
-    let staged = dir_batch_staged_bytes(db)
     let queue = queue_accounting(state)
     let limit = txn.available_journal(state.options.journal_limit, db.call_streams.keyed_credit)
     if queue.inflight + staged > db.limits.frame - size
@@ -1035,10 +1039,13 @@ fn commit_placed_in_turn(
             ) {
         return None
     }
-    let BatchActive(_) = view db.turn_batch else {
-        return None
-    }
     let size = turn_frame_admitted(db, draft.frame)?
+    // Outside a batch nothing would publish the new head to a follower.
+    if let BatchIdle(_) = view db.turn_batch {
+        if option.is_some(branch_follower_slot(db.followers, 0u32)) {
+            return None
+        }
+    }
     let stream_rows = match view draft.window_commit {
         Some(wc) => 2 + wc.self_trimmed_count,
         None => 0u64,
