@@ -52,6 +52,14 @@ target/release-prof/hirsel test target/prof-laws --all --grant Tasks --rerun -j 
 Use `target/release-prof/hirsel prof run . --out run.hprof` for packages or
 `target/release-prof/hirsel prof exec ./app --out run.hprof -- arg`
 for a native executable.
+On Linux, `prof run` resolves source files relative to the closest enclosing
+directory with a regular `hirsel.lock` after the build. With no lock it uses
+the package directory. An explicit `--source-root DIR` selects that directory
+for every cut. Files relocated under a shorter path require the build's
+SHA-256. A changed file at the full path is stale. An unrelated file at a
+shorter path leaves the site missing. Packed dependencies need an extracted
+source tree for the reader to include their lines.
+
 Choose a new destination. Linux publication writes an anonymous temporary file,
 syncs it, links it under a random temporary name, renames it with
 `RENAME_NOREPLACE` and syncs the directory. Reading and capture need a writable current directory
