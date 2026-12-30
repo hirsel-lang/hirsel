@@ -669,16 +669,51 @@ type HomeFacts {
     data: List[bool],
     // The blocks reached without a failure.
     normal: List[bool],
-    // The instructions that may change or read a home, by block.
+    // The instructions that may change or read a home, the block of each, and the one before it
+    // that names the same home.
     acts: List[u64],
-    first: List[u64]
+    within: List[u64],
+    earlier: List[u64],
+    latest: Map[ListHome, u64],
+    // The home of the only store of each value.
+    kept: List[ListHome]
 }
 
-// What touches one home, by block.
+// What touches one home, and the block each is in.
 type HomeUses {
     insts: List[u64],
     lost: List[bool],
-    first: List[u64]
+    blocks: List[u64]
+}
+
+// The blocks in an order that puts what each dominates right after it.
+type HomePaths {
+    // The blocks that lead to one reached without a failure. No test elsewhere is settled.
+    used: List[bool],
+    // The place of each block in that order, and of the nearest block above it that starts the
+    // body or that every path reaches from a failure.
+    at: List[u64],
+    blank: List[u64],
+    // The block at each place, and the last place it dominates.
+    order: List[u64],
+    last: List[u64],
+    // Where paths through each block meet others, and where paths from a failure meet others.
+    meets: List[List[u64]],
+    open: List[u64],
+    // The step of the flow that reaches each block, and what its branch asks.
+    step: List[u64],
+    tests: List[Option[HomeTest]],
+    // The last block to ask about each value, and the one before each block that asks the same.
+    asked: List[u64],
+    before: List[u64]
+}
+
+// What a home holds at the end of the blocks where that may change, in the order of their places,
+// with the nearest of them above each.
+type HomeEnds {
+    at: List[u64],
+    up: List[u64],
+    ends: List[HomeState]
 }
 
 type HeaderHoist {
@@ -693,6 +728,10 @@ type HeaderHoist {
 const HOMING_ROUNDS: u64 = 4
 
 const NO_HOME: ListHome = ListHome(root: PR_NONE, offset: 0)
+
+const NEVER_REACHED: HomeState = HomeState(holds: Unreached, value: PR_NONE)
+
+const NOTHING_KNOWN: HomeState = HomeState(holds: Unsure, value: PR_NONE)
 
 fn runtime_named(b: ir.Body, k: u64, name: String) -> bool {
     if k == PR_NONE {
@@ -896,9 +935,10 @@ fn home_facts(b: ir.Body, f: PrFlow) -> Option[HomeFacts] {
         ir.successors(b, t, mut pending)
     }
     let mut acts: List[u64] = []
-    let mut first: List[u64] = []
+    let mut within: List[u64] = []
+    let mut earlier: List[u64] = []
+    let mut latest: Map[ListHome, u64] = map.new()
     for t in 0u64 .. n {
-        ir.push(mut first, list.len(acts))
         if !f.reach[t] {
             continue
         }
@@ -915,12 +955,37 @@ fn home_facts(b: ir.Body, f: PrFlow) -> Option[HomeFacts] {
                     | ir.Locate(..)
                     | ir.Tick(..) => false,
             }
-            if acting {
-                ir.push(mut acts, k)
+            if !acting {
+                continue
+            }
+            let mut before = PR_NONE
+            if let ir.Read(address: a, ..) | ir.Store(address: a, ..) = b.insts[k] {
+                let home = names[int.widen(a.id)]
+                if home != NO_HOME {
+                    before = option.unwrap_or(ir.map_get(latest, home), PR_NONE)
+                    ir.map_insert(mut latest, home, list.len(acts))
+                }
+            }
+            ir.push(mut acts, k)
+            ir.push(mut within, t)
+            ir.push(mut earlier, before)
+        }
+    }
+    let mut stores: List[u64] = []
+    let mut kept: List[ListHome] = []
+    ir.fill(mut stores, ir.names(b), 0)
+    ir.fill(mut kept, ir.names(b), NO_HOME)
+    for inst in b.insts {
+        if let ir.Store(address: a, value: x) = inst {
+            let v = ir.value_name(x)
+            stores[v] += 1
+            kept[v] = if stores[v] == 1 {
+                names[int.widen(a.id)]
+            } else {
+                NO_HOME
             }
         }
     }
-    ir.push(mut first, list.len(acts))
     let data = list_data(b, f, s, def)
     Some(HomeFacts(
         s: take s,
@@ -931,7 +996,10 @@ fn home_facts(b: ir.Body, f: PrFlow) -> Option[HomeFacts] {
         data: take data,
         normal: take normal,
         acts: take acts,
-        first: take first,
+        within: take within,
+        earlier: take earlier,
+        latest: take latest,
+        kept: take kept,
     ))
 }
 
@@ -1031,19 +1099,31 @@ fn home_effect(b: ir.Body, h: HomeFacts, home: ListHome, k: u64) -> HomeEffect {
 }
 
 fn home_uses(b: ir.Body, h: HomeFacts, home: ListHome) -> HomeUses {
-    let mut u = HomeUses(insts: [], lost: [], first: [])
-    for t in 0u64 .. list.len(b.blocks) {
-        ir.push(mut u.first, list.len(u.insts))
-        for i in h.first[t] .. h.first[t + 1] {
-            let effect = home_effect(b, h, home, h.acts[i])
-            if effect != Misses {
-                ir.push(mut u.insts, h.acts[i])
-                ir.push(mut u.lost, effect == Loses)
-            }
+    let mut u = HomeUses(insts: [], lost: [], blocks: [])
+    if private_home(h, home) {
+        // Nothing reaches it but what names it.
+        let mut found: List[u64] = []
+        let mut last = option.unwrap_or(ir.map_get(h.latest, home), PR_NONE)
+        while last != PR_NONE {
+            ir.push(mut found, last)
+            last = h.earlier[last]
+        }
+        while let Some(i) = ir.pop(mut found) {
+            ir.push(mut u.insts, h.acts[i])
+            ir.push(mut u.lost, false)
+            ir.push(mut u.blocks, h.within[i])
+        }
+        return u
+    }
+    for i in 0u64 .. list.len(h.acts) {
+        let effect = home_effect(b, h, home, h.acts[i])
+        if effect != Misses {
+            ir.push(mut u.insts, h.acts[i])
+            ir.push(mut u.lost, effect == Loses)
+            ir.push(mut u.blocks, h.within[i])
         }
     }
-    ir.push(mut u.first, list.len(u.insts))
-    take u
+    u
 }
 
 fn either_holds(x: Holds, y: Holds) -> Holds {
@@ -1088,9 +1168,13 @@ fn header_kind(b: ir.Body, f: PrFlow, h: HomeFacts, v: ir.ValueId, depth: u64) -
         return Unsure
     }
     let mut out = Unreached
-    for e in 0u64 .. list.len(b.edges) {
+    let mut edges: List[u64] = []
+    for p in f.preds[t] {
+        rw_term_edges(b, p, mut edges)
+    }
+    for e in edges {
         let edge = b.edges[e]
-        if f.src[e] != PR_NONE && int.widen::[u32, u64](edge.target.id) == t {
+        if int.widen::[u32, u64](edge.target.id) == t {
             for i in 0u64 .. int.widen(edge.args.len) {
                 if ir.param(b, t, i) == v {
                     let arg = b.pool[int.widen(edge.args.start) + i]
@@ -1296,6 +1380,21 @@ fn home_past(test: Option[HomeTest], st: HomeState, yes: bool) -> HomeState {
     }
 }
 
+// The first of `xs`, which only grow, that is `x` or more.
+fn first_from(xs: List[u64], x: u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(xs)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < x {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
 fn home_end(
     b: ir.Body,
     f: PrFlow,
@@ -1305,9 +1404,12 @@ fn home_end(
     start: HomeState,
 ) -> HomeState {
     let mut st = start
-    for i in u.first[t] .. u.first[t + 1] {
+    for i in first_from(u.blocks, t) .. list.len(u.blocks) {
+        if u.blocks[i] != t {
+            break
+        }
         if u.lost[i] {
-            st = HomeState(holds: Unsure, value: PR_NONE)
+            st = NOTHING_KNOWN
         } else if let ir.Read(result: r, ..) = b.insts[u.insts[i]] {
             st.value = ir.value_name(r)
         } else if let ir.Store(value: v, ..) = b.insts[u.insts[i]] {
@@ -1319,56 +1421,251 @@ fn home_end(
     st
 }
 
-// What a home holds at the end of each block.
-fn home_ends(b: ir.Body, f: PrFlow, h: HomeFacts, u: HomeUses) -> List[HomeState] {
+fn home_paths(b: ir.Body, f: PrFlow, h: HomeFacts) -> HomePaths {
     let n = list.len(b.blocks)
-    let nothing = HomeState(holds: Unreached, value: PR_NONE)
-    let unsure = HomeState(holds: Unsure, value: PR_NONE)
-    let mut starts: List[HomeState] = []
-    let mut ends: List[HomeState] = []
-    ir.fill(mut starts, n, nothing)
-    ir.fill(mut ends, n, nothing)
+    let mut w = HomePaths(
+        used: clone(h.normal),
+        at: [],
+        blank: [],
+        order: [],
+        last: [],
+        meets: list.with_capacity(n),
+        open: [],
+        step: [],
+        tests: [],
+        asked: [],
+        before: [],
+    )
+    let mut from: List[u64] = []
     for t in f.order {
-        if t == 0 || f.exc[t] {
-            starts[t] = unsure
+        if h.normal[t] {
+            ir.extend(mut from, f.preds[t])
         }
+    }
+    while let Some(t) = ir.pop(mut from) {
+        if !w.used[t] {
+            w.used[t] = true
+            ir.extend(mut from, f.preds[t])
+        }
+    }
+    let mut size: List[u64] = []
+    let mut next: List[u64] = []
+    ir.fill(mut size, n, 1)
+    ir.fill(mut next, n, 0)
+    ir.fill(mut w.at, n, 0)
+    ir.fill(mut w.blank, n, 0)
+    ir.fill(mut w.order, n, 0)
+    ir.fill(mut w.last, n, 0)
+    ir.fill(mut w.step, n, 0)
+    ir.fill(mut w.tests, n, None)
+    ir.fill(mut w.before, n, PR_NONE)
+    ir.fill(mut w.asked, ir.names(b), PR_NONE)
+    for _ in 0u64 .. n {
+        ir.push(mut w.meets, [])
+    }
+    let reached = list.len(f.order)
+    for i in 1u64 .. reached {
+        let t = f.order[reached - i]
+        size[f.idom[t]] += size[t]
+    }
+    for i in 0u64 .. reached {
+        let t = f.order[i]
+        let place = if t == 0 {
+            0
+        } else {
+            next[f.idom[t]]
+        }
+        if t != 0 {
+            next[f.idom[t]] += size[t]
+        }
+        next[t] = place + 1
+        w.at[t] = place
+        w.order[place] = t
+        w.last[place] = place + size[t] - 1
+        w.step[t] = i
+        let mut blank = t == 0 || f.exc[t]
+        if !blank {
+            // A path that isn't followed yet has a blank of 0, which no block above is before.
+            blank = true
+            for p in f.preds[t] {
+                blank = blank && w.blank[p] > w.at[f.idom[t]]
+            }
+        }
+        w.blank[t] = if blank {
+            place
+        } else {
+            w.blank[f.idom[t]]
+        }
+        if let ir.Branch(condition: c, ..) = b.blocks[t].term {
+            w.tests[t] = home_test(b, h.def, c)
+            if let Some(IsShared(v) | NotOwned(v) | HasRoom(v)) = w.tests[t] {
+                w.before[t] = w.asked[v]
+                w.asked[v] = t
+            }
+        }
+        if t == 0 || f.exc[t] || !w.used[t] || list.len(f.preds[t]) < 2 {
+            continue
+        }
+        for p in f.preds[t] {
+            let mut x = p
+            // A block that has `t` got it from a walk that went on up.
+            while x != f.idom[t] && !ends_with(w.meets[x], t) {
+                ir.push(mut w.meets[x], t)
+                x = f.idom[x]
+            }
+        }
+    }
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, n, false)
+    for t in f.order {
+        if w.used[t] && t != 0 && w.blank[t] != w.at[t] {
+            for p in f.preds[t] {
+                if w.blank[p] > w.at[f.idom[t]] {
+                    ir.push(mut from, t)
+                }
+            }
+        }
+    }
+    while let Some(t) = ir.pop(mut from) {
+        if !seen[t] {
+            seen[t] = true
+            ir.push(mut w.open, t)
+            ir.extend(mut from, w.meets[t])
+        }
+    }
+    w
+}
+
+fn ends_with(xs: List[u64], x: u64) -> bool {
+    !list.is_empty(xs) && xs[list.len(xs) - 1] == x
+}
+
+// The blocks that ask about what a home holds, in the order the flow reaches them.
+fn home_tests(b: ir.Body, f: PrFlow, w: HomePaths, u: HomeUses) -> List[u64] {
+    let mut steps: List[u64] = []
+    for i in 0u64 .. list.len(u.insts) {
+        if u.lost[i] {
+            continue
+        }
+        if let ir.Read(result: v, ..) | ir.Store(value: v, ..) = b.insts[u.insts[i]] {
+            let mut t = w.asked[ir.value_name(v)]
+            while t != PR_NONE {
+                ir.push(mut steps, w.step[t])
+                t = w.before[t]
+            }
+        }
+    }
+    list.sort_ordered(mut steps)
+    let mut out: List[u64] = []
+    for i in steps {
+        if !ends_with(out, f.order[i]) {
+            ir.push(mut out, f.order[i])
+        }
+    }
+    out
+}
+
+// What a home holds at the end of block `t`: as at the nearest block above it that may change
+// that, or anything where a failure came later.
+fn home_at(w: HomePaths, x: HomeEnds, t: u64) -> HomeState {
+    let place = w.at[t]
+    let past = first_from(x.at, place + 1)
+    let mut i = if past == 0 {
+        PR_NONE
+    } else {
+        past - 1
+    }
+    while i != PR_NONE && w.last[x.at[i]] < place {
+        i = x.up[i]
+    }
+    if i == PR_NONE || x.at[i] < w.blank[t] {
+        NOTHING_KNOWN
+    } else {
+        x.ends[i]
+    }
+}
+
+fn home_past_edge(b: ir.Body, w: HomePaths, x: HomeEnds, p: u64, t: u64) -> HomeState {
+    let end = home_at(w, x, p)
+    let ir.Branch(yes: y, no: n, ..) = b.blocks[p].term else {
+        return end
+    }
+    let mut st = NEVER_REACHED
+    for (e, yes) in [(y, true), (n, false)] {
+        if int.widen::[u32, u64](b.edges[int.widen(e.id)].target.id) == t {
+            st = either_state(st, home_past(w.tests[p], end, yes))
+        }
+    }
+    st
+}
+
+// What a home holds at the end of each block. That changes only where something touches the
+// home, past a branch that asks about it, and where paths from those meet others.
+fn home_ends(
+    b: ir.Body,
+    f: PrFlow,
+    h: HomeFacts,
+    w: HomePaths,
+    u: HomeUses,
+    tests: List[u64],
+    mut seen: List[bool],
+) -> HomeEnds {
+    let mut from = clone(w.open)
+    ir.extend(mut from, u.blocks)
+    for t in tests {
+        ir.successors(b, t, mut from)
+    }
+    let mut x = HomeEnds(at: [], up: [], ends: [])
+    while let Some(t) = ir.pop(mut from) {
+        if w.used[t] && !seen[t] {
+            seen[t] = true
+            ir.push(mut x.at, w.at[t])
+            ir.extend(mut from, w.meets[t])
+        }
+    }
+    list.sort_ordered(mut x.at)
+    for i in 0u64 .. list.len(x.at) {
+        seen[w.order[x.at[i]]] = false
+        let mut up = if i == 0 {
+            PR_NONE
+        } else {
+            i - 1
+        }
+        while up != PR_NONE && w.last[x.at[up]] < x.at[i] {
+            up = x.up[up]
+        }
+        ir.push(mut x.up, up)
+        ir.push(mut x.ends, NEVER_REACHED)
     }
     let mut again = true
     while again {
         again = false
-        for t in f.order {
-            if starts[t].holds == Unreached {
-                continue
-            }
-            let st = home_end(b, f, h, u, t, starts[t])
-            if ends[t] == st {
-                continue
-            }
-            ends[t] = st
-            again = true
-            if let ir.Branch(condition: c, yes: y, no: x) = b.blocks[t].term {
-                let test = home_test(b, h.def, c)
-                for (e, yes) in [(y, true), (x, false)] {
-                    let to: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
-                    if !f.exc[to] {
-                        starts[to] = either_state(starts[to], home_past(test, st, yes))
-                    }
-                }
+        for i in 0u64 .. list.len(x.at) {
+            let t = w.order[x.at[i]]
+            let mut st = NEVER_REACHED
+            if t == 0 || f.exc[t] {
+                st = NOTHING_KNOWN
             } else {
-                for to in f.succs[t] {
-                    if !f.exc[to] {
-                        starts[to] = either_state(starts[to], st)
-                    }
+                for p in f.preds[t] {
+                    st = either_state(st, home_past_edge(b, w, x, p, t))
                 }
+            }
+            if st.holds != Unreached {
+                st = home_end(b, f, h, u, t, st)
+            }
+            if x.ends[i] != st {
+                x.ends[i] = st
+                again = true
             }
         }
     }
-    ends
+    x
 }
 
 // The homes a branch asks about, and whether some branch asks which header each holds.
 fn tested_homes(b: ir.Body, f: PrFlow, h: HomeFacts) -> List[(ListHome, bool)] {
     let mut out: List[(ListHome, bool)] = []
+    let mut found: Map[ListHome, u64] = map.new()
     for t in f.order {
         let ir.Branch(condition: c, ..) = b.blocks[t].term else {
             continue
@@ -1394,32 +1691,14 @@ fn tested_homes(b: ir.Body, f: PrFlow, h: HomeFacts) -> List[(ListHome, bool)] {
         if home == NO_HOME {
             continue
         }
-        let mut seen = false
-        for i in 0u64 .. list.len(out) {
-            if out[i].0 == home {
-                seen = true
-                out[i] = (home, out[i].1 || shared)
-            }
-        }
-        if !seen {
+        if let Some(i) = ir.map_get(found, home) {
+            out[i] = (home, out[i].1 || shared)
+        } else {
+            ir.map_insert(mut found, home, list.len(out))
             ir.push(mut out, (home, shared))
         }
     }
     out
-}
-
-// Whether `v` is stored once, into `home`.
-fn begins_only(b: ir.Body, h: HomeFacts, home: ListHome, v: u64) -> bool {
-    let mut stores = 0u64
-    for inst in b.insts {
-        if let ir.Store(address: a, value: x) = inst && ir.value_name(x) == v {
-            if h.names[int.widen(a.id)] != home {
-                return false
-            }
-            stores += 1
-        }
-    }
-    stores == 1
 }
 
 // Whether the store at `k` gives the home it names the header of a first growth.
@@ -1442,7 +1721,7 @@ fn first_header(b: ir.Body, f: PrFlow, h: HomeFacts, k: u64, t: u64) -> bool {
                         if let ir.Read(address: from, ..) = b.insts[h.def[x]] {
                             return h.names[int.widen(from.id)] == home
                         }
-                        return begins_only(b, h, home, x)
+                        return h.kept[x] == home
                     }
                 }
             }
@@ -1760,15 +2039,16 @@ fn first_failure(b: ir.Body, t: u64) -> Option[(u64, ir.Origin)] {
 
 // Whether no turn of the loop changes the home but to grow the list the first time.
 fn steady_home(b: ir.Body, f: PrFlow, h: HomeFacts, u: HomeUses, q: Turning) -> bool {
-    for t in q.blocks {
-        for i in u.first[t] .. u.first[t + 1] {
-            if u.lost[i] {
+    for i in 0u64 .. list.len(u.insts) {
+        if !q.inside[u.blocks[i]] {
+            continue
+        }
+        if u.lost[i] {
+            return false
+        }
+        if let ir.Store(..) = b.insts[u.insts[i]] {
+            if !first_header(b, f, h, u.insts[i], u.blocks[i]) {
                 return false
-            }
-            if let ir.Store(..) = b.insts[u.insts[i]] {
-                if !first_header(b, f, h, u.insts[i], t) {
-                    return false
-                }
             }
         }
     }
@@ -1776,15 +2056,10 @@ fn steady_home(b: ir.Body, f: PrFlow, h: HomeFacts, u: HomeUses, q: Turning) -> 
 }
 
 // What a home holds where the loop is entered.
-fn entry_holds(b: ir.Body, f: PrFlow, h: HomeFacts, ends: List[HomeState], q: Turning) -> Holds {
+fn entry_holds(b: ir.Body, f: PrFlow, w: HomePaths, ends: HomeEnds, q: Turning) -> Holds {
     let mut entry = Unreached
     for e in q.into {
-        let p = f.src[e]
-        let mut st = ends[p]
-        if let ir.Branch(condition: on, yes: y, ..) = b.blocks[p].term {
-            st = home_past(home_test(b, h.def, on), st, int.widen::[u32, u64](y.id) == e)
-        }
-        entry = either_holds(entry, st.holds)
+        entry = either_holds(entry, home_past_edge(b, w, ends, f.src[e], q.head).holds)
     }
     entry
 }
@@ -1793,8 +2068,9 @@ fn header_hoist(
     b: ir.Body,
     f: PrFlow,
     h: HomeFacts,
+    w: HomePaths,
     u: HomeUses,
-    ends: List[HomeState],
+    ends: HomeEnds,
     loops: List[Turning],
     home: ListHome,
     t: u64,
@@ -1814,7 +2090,7 @@ fn header_hoist(
             || !steady_home(b, f, h, u, q) {
             continue
         }
-        let entry = entry_holds(b, f, h, ends, q)
+        let entry = entry_holds(b, f, w, ends, q)
         if entry == Unreached || entry == OwnHeader {
             continue
         }
@@ -2060,35 +2336,33 @@ fn header_round(b: ir.Body, mut known: Known, moving: bool) -> Option[ir.Body] {
         return None
     }
     let loops = turning_loops(b, f, h.s, false, false)
+    let paths = home_paths(b, f, h)
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, list.len(b.blocks), false)
     let mut done: List[(u64, bool)] = []
     let mut hoists: List[HeaderHoist] = []
     for (home, shared) in homes {
         let u = home_uses(b, h, home)
-        let ends = home_ends(b, f, h, u)
-        // A loop entered without knowing keeps its tests, or what it settles could be read as
-        // known where it starts.
-        let mut unsettled: List[u64] = []
-        for i in 0u64 .. list.len(loops) {
-            if entry_holds(b, f, h, ends, loops[i]) != OwnHeader
-                && steady_home(b, f, h, u, loops[i]) {
-                ir.push(mut unsettled, i)
-            }
-        }
-        for t in f.order {
-            let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+        let tests = home_tests(b, f, paths, u)
+        let ends = home_ends(b, f, h, paths, u, tests, mut seen)
+        for t in tests {
+            let Some(test) = paths.tests[t] else {
                 continue
             }
-            if !h.normal[t] || ends[t].value == PR_NONE {
+            let held = home_at(paths, ends, t)
+            if !h.normal[t] || held.value == PR_NONE {
                 continue
             }
-            let Some(test) = home_test(b, h.def, c) else {
-                continue
-            }
-            if let Some(yes) = home_verdict(test, ends[t]) {
+            if let Some(yes) = home_verdict(test, held) {
                 let mut settled = true
-                if ends[t].holds == OwnHeader {
-                    for i in unsettled {
-                        settled = settled && !loops[i].inside[t]
+                if held.holds == OwnHeader {
+                    // A loop entered without knowing keeps its tests, or what it settles could
+                    // be read as known where it starts.
+                    for q in view loops {
+                        settled = settled
+                            && !(q.inside[t]
+                                && entry_holds(b, f, paths, ends, q) != OwnHeader
+                                && steady_home(b, f, h, u, q))
                     }
                 }
                 if settled {
@@ -2099,8 +2373,8 @@ fn header_round(b: ir.Body, mut known: Known, moving: bool) -> Option[ir.Body] {
             if !shared || !moving {
                 continue
             }
-            if let IsShared(v) = test && v == ends[t].value {
-                if let Some(take x) = header_hoist(b, f, h, u, ends, loops, home, t) {
+            if let IsShared(v) = test && v == held.value {
+                if let Some(take x) = header_hoist(b, f, h, paths, u, ends, loops, home, t) {
                     let mut again = false
                     for y in view hoists {
                         again = again || y.turn == x.turn && y.home == home
@@ -2140,21 +2414,19 @@ fn slot_lists(b: ir.Body, f: PrFlow, h: HomeFacts) -> List[(ListHome, u64)] {
         let mut init = PR_NONE
         let mut fits = true
         let mut freed = false
-        for t in f.order {
-            for i in u.first[t] .. u.first[t + 1] {
-                let k = u.insts[i]
-                if let ir.Store(value: v, ..) = b.insts[k] {
-                    if first_header(b, f, h, k, t) {
-                        continue
-                    }
-                    fits = fits
-                        && init == PR_NONE
-                        && shared_header(b, h.def, v)
-                        && begins_only(b, h, home, ir.value_name(v))
-                    init = h.def[ir.value_name(v)]
-                } else if let ir.Read(result: r, ..) = b.insts[k] {
-                    freed = freed || only_freed(b, f, h, t, r)
+        for i in 0u64 .. list.len(u.insts) {
+            let (k, t) = (u.insts[i], u.blocks[i])
+            if let ir.Store(value: v, ..) = b.insts[k] {
+                if first_header(b, f, h, k, t) {
+                    continue
                 }
+                fits = fits
+                    && init == PR_NONE
+                    && shared_header(b, h.def, v)
+                    && h.kept[ir.value_name(v)] == home
+                init = h.def[ir.value_name(v)]
+            } else if let ir.Read(result: r, ..) = b.insts[k] {
+                freed = freed || only_freed(b, f, h, t, r)
             }
         }
         if fits && freed && init != PR_NONE {
@@ -2186,6 +2458,7 @@ fn only_freed(b: ir.Body, f: PrFlow, h: HomeFacts, t: u64, v: ir.ValueId) -> boo
 // The body as if each list of `lists` had a header of its own from the start.
 fn with_headers(b: ir.Body, h: HomeFacts, lists: List[(ListHome, u64)]) -> ir.Body {
     let mut w = ir.dup(b)
+    let mut owned: Map[ListHome, u64] = map.new()
     for (home, init) in lists {
         let ir.Const(result: r, ..) | ir.Binary(result: r, ..) = b.insts[init] else {
             continue
@@ -2193,19 +2466,20 @@ fn with_headers(b: ir.Body, h: HomeFacts, lists: List[(ListHome, u64)]) -> ir.Bo
         let callee = intrinsic_name(mut w, "list_new")
         let made = intrinsic_call(mut w, callee, [], [r])
         w.insts[init] = made
-        for t in 0u64 .. list.len(b.blocks) {
-            let ir.Branch(condition: c, no: n, ..) = b.blocks[t].term else {
-                continue
-            }
-            if h.normal[t] {
-                continue
-            }
-            if let Some(NotOwned(x)) = home_test(b, h.def, c) && h.def[x] != PR_NONE {
-                if let ir.Read(address: a, ..) = b.insts[h.def[x]] {
-                    if h.names[int.widen(a.id)] == home {
-                        // `free_list` also takes the null of a list a failure came before.
-                        w.blocks[t].term = ir.Jump(n)
-                    }
+        ir.map_insert(mut owned, home, init)
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Branch(condition: c, no: n, ..) = b.blocks[t].term else {
+            continue
+        }
+        if h.normal[t] {
+            continue
+        }
+        if let Some(NotOwned(x)) = home_test(b, h.def, c) && h.def[x] != PR_NONE {
+            if let ir.Read(address: a, ..) = b.insts[h.def[x]] {
+                if ir.map_get(owned, h.names[int.widen(a.id)]) != None {
+                    // `free_list` also takes the null of a list a failure came before.
+                    w.blocks[t].term = ir.Jump(n)
                 }
             }
         }
