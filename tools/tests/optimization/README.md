@@ -12,10 +12,11 @@ h=$(realpath "$HIRSEL_BIN")
 mkdir -p target
 work=$(mktemp -d target/optimization.XXXXXXXX)
 mkdir "$work/files"
-printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_CACHE_DIR", Fixed("%s"))], dirs: [("work", "%s")]))])\n' \
-  "$h" "$HOME" "${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}" "$PWD/$work/files" > "$work/exec.hdata"
+"$h" run tools/ci/exec_policy --offline --grant Stdout --grant Stderr -- optimization \
+  "image=$h" "sh=$(realpath /bin/sh)" "home=$HOME" "cache=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}" \
+  "work=$PWD/$work/files" > "$work/exec.hdata"
 "$h" run tools/tests/optimization --frozen --grant Tasks --grant Stderr \
-  --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- hotspot costs shared code residue unmatched rewrite release
+  --grant "Exec=$work/exec.hdata hirsel,shell" --dir . --dir "$work/files" -- hotspot costs shared code residue unmatched rewrite release
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice.
@@ -29,7 +30,7 @@ Name one or more checks. Each needs a fresh work directory if it is run twice.
 | `residue` | `prof residue` reports the open nonzero-divisor fact of the kernel's division and refuses a malformed module path. |
 | `unmatched` | `prof annotate` refuses a selector that matches nothing. |
 | `rewrite` | Replay alone never proves an equivalent rewrite. A wrong one gets an input that separates the two bodies. A loop stays unproved. Evidence from before a dependency changed, or with another rule, is refused. Gathering evidence leaves the ordinary image unchanged. |
-| `release` | A candidate with the same answers and more divisions shows a loss in samples and static cost, on the tuning input and on a held-out one. A later ordinary build reuses its artifact and is byte-identical. |
+| `release` | A candidate with the same answers and more divisions shows a loss in samples and static cost, on the tuning input and on a held-out one. Once a build's save is done, a later ordinary build reuses its executable, byte for byte. |
 | `proof` | A planned contract stays open until Lean elaborates it. The pinned checker then proves the rewrite, in `verify --maintain` and `verify --recheck`, and refuses the proof for an image built after a dependency changed. |
 
 To rank what the two programs of `shared` could avoid, with each program weighed the same and
