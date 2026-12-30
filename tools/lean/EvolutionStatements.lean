@@ -2,10 +2,9 @@ import Lean.Elab.Command
 import EvolutionProofs
 
 /-!
-The same-key evolution statements and the axioms they rest on. They need no extracted
+The same-key evolution statements and the axioms they rest on. They need no translated
 definitions, so the `lean` job of `formal-proofs.yml` builds this module.
 -/
-open Hirsel
 open EvolutionProofs
 variable {P K V W : Type} [DecidableEq K]
 

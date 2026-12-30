@@ -1,22 +1,9 @@
 # Lean proofs
 
-`hirsel lean extract MODULE --inputs MANIFEST -o FILE -- FUNCTION...`
-checks a CorpusManifest and emits Lean for the listed functions and their explicitly
-listed, same-file dependencies, with the types they name from any file of the module. A type of
-another module of the package is written with its qualified name when its fields are all
-fixed-width integers and bools; others are refused.
-Constructors resolve only to the extracted file's types. `noalloc` is accepted and
-ignored: it is an allocation property, and the model does not track allocation.
-The extractor reads the bodies and types the checker produced for that module.
-Unsupported expressions, finalizers, indirect calls and unmodelled host operations
-refuse extraction before it replaces the output.
-
-Use the same arguments with `hirsel lean status` to compare the current extraction with
-a saved file. Different bytes or a missing file report `stale` with exit status 0.
-`hirsel lean probe` takes one or more full definition paths after `--` and runs the same extraction over each
-function and the functions of its file it calls, up to the prelude bindings. It lists every refusal, not just the first:
-excluded operations, types with no Lean type, and calls with no Lean binding. Extraction's
-report lists them the same way. A probe with no refusals extracts.
+The proofs here cover rules and functions of the production code. `hirsel prove --write` translates
+a package's `@prove` rules, and the functions they call, to Lean
+([`hirsel prove`](../../docs/spec/cli-tools.md)). A hand-written proof of a rule is in the
+`.proofs.lean` file beside its source file.
 
 Run the Lean proof suites through `proofs/gate/check` (see `proofs/gate/check/README.md`):
 
@@ -30,10 +17,10 @@ The suites use the Lean and Lake version in `lean-toolchain`, the same as `proof
 `FleetStatements.lean` restate the headline theorems and list the axioms they may use, so a
 weakened or removed theorem fails the build.
 
-The `lean-Evolution` cell of `formal-proofs.yml` builds the modules that need no extraction,
-`Hirsel.lean`, `Store.lean`, `EvolutionProofs.lean` and `EvolutionStatements.lean`. A bare
-`lake build` here builds the same four. The Fleet register and the Store live head are the proofs
-over extracted definitions.
+The `lean-Evolution` cell of `formal-proofs.yml` builds `EvolutionProofs.lean` and
+`EvolutionStatements.lean`, which need no translated code. The Fleet register and the Store live
+head are the proofs over translated code. Their cells copy `lakefile.toml` and `lean-toolchain`
+beside the output of `hirsel prove --write`, whose files are the `Hirsel` library.
 
 ## Fleet register
 
@@ -46,14 +33,21 @@ or `.formal/veil`. No runtime archive is needed.
 VEIL_DIR=/tmp/ref-veil proofs_check fleet --module FleetRefinement
 ```
 
-`proofs/gate/check fleet --module FleetRefinement` checks the `REGISTER_ACTIONS_SHA256` guard pin,
-probes `reg_step` for zero refusals, extracts `initial_state`, `cas_matches`, `settle_winner`,
-`writer_node` and `reg_step`, compiles the reducer, rebuilds the Veil model, checks
-[the refinement](../../proofs/fleet/FleetRefinement.lean) and the theorem types and transitive axiom
-allowlist in `FleetStatements.lean`, and verifies that a broken stale-CAS reducer is rejected.
+The cell first checks the `REGISTER_ACTIONS_SHA256` guard pin. It then translates the two `@prove`
+rules of [register_model.hirsel](../../core/programs/fleet_kernel/register_model.hirsel), which
+bring in `initial_state`, `reg_step` and the functions `reg_step` calls. It checks the rules' own
+[proofs](../../core/programs/fleet_kernel/register_model.proofs.lean), rebuilds the Veil model and
+checks [the refinement](../../proofs/fleet/FleetRefinement.lean). `FleetStatements.lean` checks the
+theorem types and the axioms they may use. Last, the cell checks that the proofs fail for a reducer
+whose CAS ignores the epoch.
 
-`reg_actions` mutates its output list without returning `Result`, which the
-extractor refuses. `Enabled` in `FleetRegisterProofs.lean` describes the actions
+`hirsel prove` in `core/programs/fleet_kernel` checks only the two rules. The refinement needs Veil,
+so only this cell checks it.
+
+`FleetRegisterProofs.lean` states each function again as a total Lean function and proves that the
+translated function returns its value.
+
+No rule reaches `reg_actions`, so it is not translated. `Enabled` in `FleetRegisterProofs.lean` describes the actions
 appended to an empty list. `REGISTER_ACTIONS` pins the source constants,
 `has_current_continue`, `reg_actions` and the Lean guards and reachability
 definition together. Review this correspondence before updating the digest.
@@ -67,30 +61,31 @@ definition together. Review this correspondence before updating the digest.
   Settlement requires a nonempty open list and a head past the first
   expectation. Its bit records whether `settle_winner` found a target.
 - `Init` is never emitted. `Reach` starts at `initial_state` and closes only
-  over enabled steps returning `.ok`. The [production graph checks](../../proofs/fleet/README.md#artifacts)
+  over enabled steps that return a state. The [production graph checks](../../proofs/fleet/README.md#artifacts)
   still have their stated bounds.
 
 ## Store live head
 
-`LiveHeadProofs.live_head_selected_iff` proves that `live_head_selected`, the test in
-[maintenance-live-head.hirsel](../../core/programs/store/maintenance-live-head.hirsel) that lets a
-capture use the live head, accepts exactly when the two scopes are equal, the two sets of root
-stamps are equal and the head has at most 7 keyed slots. Record equality covers each field, so a
-field added to either record and not compared fails the proof.
+The rule `live_head_is_an_exact_match` in
+[maintenance-live-head.hirsel](../../core/programs/store/maintenance-live-head.hirsel) says that
+`live_head_selected`, the test that lets a capture use the live head, accepts exactly when the two
+scopes are equal, the two sets of root stamps are equal and the head has at most 7 keyed slots.
+Record equality covers each field, so a field added to either record and not compared makes the rule
+false. Its [proof](../../core/programs/store/maintenance-live-head.proofs.lean) is written by hand.
 
 ```sh
 proofs_check lean --module LiveHead
 ```
 
-The cell extracts the function from the production source, builds the proof over it, and checks
-that the proof fails without one keyed slot comparison and without the `open` comparison. The
-theorem says nothing about how `store-projector.hirsel` and `root_stamps` fill the records.
+The cell translates the rule from the production source, checks the proof, and checks that the proof
+fails without one keyed slot comparison and without the `open` comparison. The rule says nothing
+about how `store-projector.hirsel` and `root_stamps` fill the records.
 
 ## Same-key evolution
 
 `EvolutionProofs.recheck_iff` proves when checking only replayed keys gives the
 same verdict as comparing every key of the final table to a fixed logical view.
-It uses the finite map in `Hirsel.lean`. A changed source invalidates its own
+It uses the finite map defined in the same file. A changed source invalidates its own
 key and every point read invalidates its recorded readers, including readers of
 absent values. Replay may reorder, deduplicate or include extra keys. Deletion
 means absence. A conversion error must abort the round.

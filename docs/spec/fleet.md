@@ -2054,10 +2054,10 @@ commits.
   arbitrary node counts and epochs in Veil (Lean 4). The executable FLT-2 specification
   checks the six fencing invariants separately by exhaustively exploring three nodes, four
   epochs and up to three in-flight claims.
-- **T3 (Code extraction gate).** `hirsel lean probe` runs directly on the production kernel
-  reducer (`step` and `keys`). Only a clean probe opens forward-simulation extraction to
-  Lean; anything the model has no meaning for (such as a runtime operation, a finalizer or an
-  indirect call) is recorded as an explicit T3 gap without blocking T0–T2.
+- **T3 (Translated code).** `hirsel prove` translates the register model's `reg_step` and
+  `initial_state` to Lean from the production source. The `fleet-FleetRefinement` cell proves by
+  forward simulation that each enabled step is a step of the T2 protocol. The kernel reducer
+  (`step` and `keys`) has no translated proof: T1 and the bounded graph checks cover it.
 
 ## FLT-9: The edge Place (`certs@1`) and the edge KEK
 

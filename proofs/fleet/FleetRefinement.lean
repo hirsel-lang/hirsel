@@ -272,7 +272,7 @@ theorem settle (p : Project s v) (b : Bounds s) (i : inv th v) (x : OpenPermit)
       p.permits, p.continues, p.winners, p.consumed, p.authorized, by simp, p.pending⟩
 
 theorem simulate (r : Reach s) (p : Project s v) (i : inv th v) {a t}
-    (enabled : Enabled s a) (ok : reg_step s a = .ok t) : Sim v t := by
+    (enabled : Enabled s a) (ok : reg_step s a = pure t) : Sim v t := by
   have b := bounds r
   cases effect enabled ok with
   | auth n e j _ other source fresh att => exact auth p b n e j other source fresh att
@@ -282,7 +282,7 @@ theorem simulate (r : Reach s) (p : Project s v) (i : inv th v) {a t}
   | settle x xs hp later => exact settle p b i x xs hp later
 
 theorem reg_step_refines {s a t} (r : Reach s) (enabled : Enabled s a)
-    (ok : reg_step s a = .ok t) {v : V} (rv : sys.reachable th v) (p : Project s v) :
+    (ok : reg_step s a = pure t) {v : V} (rv : sys.reachable th v) (p : Project s v) :
     v.writer = writer_node s ∧ ∃ w, sys.next th v w ∧ Project t w ∧ w.writer = writer_node t := by
   have i := veil_inv rv
   obtain ⟨w, step, q⟩ := simulate r p i enabled ok

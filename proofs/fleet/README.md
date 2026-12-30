@@ -67,8 +67,8 @@ The Hirsel move models cap the open permit set at two. Veil checks fencing
 with an unbounded open permit set.
 
 [`FleetRefinement.lean`](FleetRefinement.lean) proves `reg_step_refines` for the
-extracted register. From the extracted initial state at any pair of UInt64
-bounds, each enabled step returning `.ok` maps to one `next` transition of
+translated register. From the translated initial state at any pair of UInt64
+bounds, each enabled step that returns a state maps to one `next` transition of
 `FleetMoveVeil.relationalTransitionSystem`. There are no stutters. A refused
 CAS removes an in-flight claim even though the head stays put. An operation
 at the epoch cap cannot still expect the current head, since every pending
@@ -79,13 +79,13 @@ start at zero in Veil, so the register's epoch one and its unset permit epoch
 both map to zero. Attempts carry a Permit or Continue tag because the two
 numeric counters can overlap. Veil retains authorized targets after the
 register forgets them. The proof relates the remaining authorization triples
-by hiding the target, and derives the writer from the extracted `writer_node`.
+by hiding the target, and derives the writer from the translated `writer_node`.
 [`FleetFencing.lean`](FleetFencing.lean) combines Veil's generated action proofs.
 `register_fenced` gives every reachable register state a reachable projection
 satisfying all ten Veil safety clauses and proves holder uniqueness directly
 over the register's winner list.
 
-Run [the extraction check](../../tools/lean/README.md#fleet-register) separately.
+Run [the register check](../../tools/lean/README.md#fleet-register) separately.
 The correspondence of the explicit action guards to `reg_actions` is reviewed
 and pinned against source changes. The production `step_with` link remains
 the bounded graph check above. There is no unbounded proof of the production

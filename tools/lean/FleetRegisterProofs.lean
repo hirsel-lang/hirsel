@@ -1,7 +1,100 @@
-import Generated.FleetRegister
+import Hirsel.Program
+
+/-! The pure form of each function `hirsel prove --write` translates, proved equal to it. -/
+namespace fleet_kernel.register_model
+open Hirsel.Model Hirsel.Program
+
+abbrev RegState := Rec_fleet_kernel_1_register_model_RegState
+abbrev RegHead := Rec_fleet_kernel_1_register_model_RegHead
+abbrev OpenPermit := Rec_fleet_kernel_1_register_model_OpenPermit
+abbrev InFlight := Rec_fleet_kernel_1_register_model_InFlight
+abbrev InFlight.holder : InFlight → UInt64 := Rec_fleet_kernel_1_register_model_InFlight.«holder»
+abbrev RegAction := Sum_fleet_kernel_1_register_model_RegAction
+abbrev reg_step := fn_fleet_kernel_1_register_model_reg_step
+
+def initial_state (e n : UInt64) : RegState :=
+  ⟨⟨1, 1, 1, 0, 2, 0, 0⟩, 1, 2, 1, 1001, [], [], [⟨0, 1, 1⟩], [], e, n⟩
+
+def cas_matches (s : RegState) (op : InFlight) : Bool :=
+  op.expect_epoch = s.head.epoch ∧ op.expect_holder = s.head.holder ∧ s.head.epoch < s.max_epoch
+
+def settle_winner (s : RegState) : Option UInt64 :=
+  (s.open_permits.find? fun p => p.expect_epoch < s.head.epoch ∧
+    s.head.permit_attempt = p.attempt ∧ p.expect_epoch < s.head.permit_epoch).map (·.target_node)
+
+def writer_node (s : RegState) : UInt64 := (settle_winner s).getD s.incumbent_node
+
+theorem lt_u64 (a b : UInt64) : lt a b = decide (a < b) := by
+  rw [Bool.eq_iff_iff, lt_iff]; simp [UInt64.lt_iff_toNat_lt]
+
+theorem gt_u64 (a b : UInt64) : gt a b = decide (b < a) := by
+  rw [Bool.eq_iff_iff, gt_iff]; simp [UInt64.lt_iff_toNat_lt]
+
+theorem initial_state_eq (e n) :
+    fn_fleet_kernel_1_register_model_initial_state e n = pure (initial_state e n) := rfl
+
+theorem cas_matches_eq (s op) :
+    fn_fleet_kernel_1_register_model_cas_matches s op = pure (cas_matches s op) := by
+  unfold fn_fleet_kernel_1_register_model_cas_matches cas_matches
+  by_cases a : op.expect_epoch = s.head.epoch <;> by_cases b : op.expect_holder = s.head.holder <;>
+    by_cases c : s.head.epoch < s.max_epoch <;> simp [a, b, c, lt_u64]
+
+theorem settle_winner_eq (s) :
+    fn_fleet_kernel_1_register_model_settle_winner s = pure (settle_winner s) := by
+  unfold fn_fleet_kernel_1_register_model_settle_winner settle_winner
+  generalize s.open_permits = ps
+  induction ps with
+  | nil => simp
+  | cons p ps ih =>
+    by_cases a : p.expect_epoch < s.head.epoch <;> by_cases b : s.head.permit_attempt = p.attempt <;>
+      by_cases c : p.expect_epoch < s.head.permit_epoch <;>
+      first | (simp [a, b, c, gt_u64]; done) | simpa [a, b, c, gt_u64] using ih
+
+theorem writer_node_eq (s) :
+    fn_fleet_kernel_1_register_model_writer_node s = pure (writer_node s) := by
+  unfold fn_fleet_kernel_1_register_model_writer_node writer_node
+  cases h : settle_winner s <;> simp [settle_winner_eq, h]
+
+theorem bind_ok {m : Prog α} {f : α → Prog β} {b} :
+    m >>= f = pure b ↔ ∃ a, m = pure a ∧ f a = pure b := by
+  rcases m with _ | _ | a
+  · exact ⟨nofun, nofun⟩
+  · exact ⟨nofun, nofun⟩
+  · exact ⟨fun h => ⟨a, rfl, h⟩, fun ⟨_, h, k⟩ => by cases h; exact k⟩
+
+theorem pure_ok {a b : α} : (pure a : Prog α) = pure b ↔ a = b :=
+  ⟨fun h => by cases h; rfl, fun h => by rw [h]⟩
+
+theorem map_ok {m : Prog α} {f : α → β} {b} : f <$> m = pure b ↔ ∃ a, m = pure a ∧ f a = b := by
+  simp only [← bind_pure_comp, bind_ok, pure_ok]
+
+theorem add_one {x y : UInt64} :
+    add x 1 = pure y ↔ (x + 1).toNat = x.toNat + 1 ∧ y = x + 1 := by
+  by_cases h : x.toNat + 1 < 2 ^ 64
+  · obtain ⟨c, e, v⟩ := add_ok (a := x) (b := 1) ((inRange_u64 _).mpr (by simp; omega))
+    have : c = x + 1 := UInt64.toNat_inj.mp (by simp at v ⊢; omega)
+    have n : (x + 1).toNat = x.toNat + 1 := by simp; omega
+    rw [e, pure_ok, this]
+    exact ⟨fun k => ⟨n, k.symm⟩, fun k => k.2.symm⟩
+  · constructor
+    · intro e
+      have r : ¬ HInt.inRange UInt64 (HInt.toInt x + HInt.toInt (1 : UInt64)) = true := by
+        rw [inRange_u64]; simp; omega
+      simp only [add, r] at e
+      cases e
+    · intro ⟨k, _⟩; exact absurd (k ▸ (x + 1).toNat_lt) h
+
+theorem push_ok {size} {xs ys : List α} {v} :
+    listPush size xs v = pure ys ↔ fits size (xs.length + 1) = true ∧ xs ++ [v] = ys := by
+  unfold listPush
+  split
+  · simp_all [pure_ok]
+  · exact ⟨nofun, fun h => absurd h.1 ‹_›⟩
+
+end fleet_kernel.register_model
 
 namespace FleetRegister
-open fleet_kernel.register_model
+open fleet_kernel.register_model Hirsel.Model Hirsel.Program
 
 inductive Enabled (s : RegState) : RegAction → Prop where
   | permit (n : UInt64) (room : s.head.epoch < s.max_epoch ∧ s.inflight.length < 3)
@@ -18,7 +111,7 @@ inductive Enabled (s : RegState) : RegAction → Prop where
 
 inductive Reach : RegState → Prop where
   | init (e n) : Reach (initial_state e n)
-  | step {s a t} : Reach s → Enabled s a → reg_step s a = .ok t → Reach t
+  | step {s a t} : Reach s → Enabled s a → reg_step s a = pure t → Reach t
 
 def Won (h : RegHead) (p : OpenPermit) : Prop :=
   p.expect_epoch < h.epoch ∧ h.permit_attempt = p.attempt ∧ p.expect_epoch < h.permit_epoch
@@ -28,18 +121,10 @@ theorem winner_spec (s : RegState) :
     | some n => ∃ p ∈ s.open_permits, Won s.head p ∧ p.target_node = n
     | none => ∀ p ∈ s.open_permits, ¬ Won s.head p := by
   unfold settle_winner
-  generalize s.open_permits = ps
-  induction ps with
-  | nil => simp
-  | cons p ps ih =>
-    rw [List.forIn_cons]
-    by_cases h : Won s.head p
-    · simp [Won, h.1, h.2.1, h.2.2]
-    · simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, gt_iff_lt, and_assoc,
-        show ¬ (p.expect_epoch < s.head.epoch ∧ s.head.permit_attempt = p.attempt ∧
-          p.expect_epoch < s.head.permit_epoch) from h, ite_false] at ih ⊢
-      simp only [List.mem_cons]
-      split at ih <;> simp_all
+  cases h : s.open_permits.find? _ with
+  | none => simpa [Won] using h
+  | some p =>
+    exact ⟨p, List.mem_of_find?_eq_some h, by simpa [Won] using List.find?_some h, rfl⟩
 
 theorem took {α : Type} (xs : List α) (i : Nat) (hi : i < xs.length) :
     xs.Perm (xs[i] :: xs.eraseIdx i) := by
@@ -51,13 +136,6 @@ theorem took {α : Type} (xs : List α) (i : Nat) (hi : i < xs.length) :
     | succ i =>
       simp only [List.length_cons, Nat.succ_lt_succ_iff] at hi
       exact ((ih i hi).cons x).trans (.swap _ _ _)
-
-theorem increment (x : UInt64) :
-    Hirsel.checkedAdd x 1 = .error .overflow ∨
-    (Hirsel.checkedAdd x 1 = .ok (x + 1) ∧ (x + 1).toNat = x.toNat + 1) := by
-  simp [Hirsel.checkedAdd, Hirsel.int.checked_add, Hirsel.Width.toNat, Hirsel.Width.ofNat,
-    Hirsel.Width.size]
-  by_cases h : x.toNat + 1 < UInt64.size <;> simp [h]
 
 def grant (s : RegState) (n e h : UInt64) : RegState :=
   { s with
@@ -100,56 +178,44 @@ inductive Change (s : RegState) : RegState → Prop where
   | settle (p ps) (hp : s.open_permits = p :: ps) (later : p.expect_epoch < s.head.epoch) :
       Change s { s with incumbent_node := writer_node s, open_permits := [] }
 
-theorem effect {s a t} (enabled : Enabled s a) (ok : reg_step s a = .ok t) : Change s t := by
+theorem effect {s a t} (enabled : Enabled s a) (ok : reg_step s a = pure t) : Change s t := by
+  unfold reg_step fn_fleet_kernel_1_register_model_reg_step at ok
   cases enabled with
   | permit n room node permits =>
-    rcases increment s.next_permit_attempt with bad | ⟨add, att⟩
-    · simp [reg_step, bad, bind, Except.bind] at ok
-    rcases increment s.next_holder with bad | ⟨inc, fresh⟩
-    · simp [reg_step, add, bad, bind, Except.bind] at ok
     rcases permits with empty | ⟨p, one, diff⟩
-    · have eq : reg_step s (.AuthPermit n) = .ok (grant s n s.head.epoch s.head.holder) := by
-        simp [reg_step, add, inc, empty, Hirsel.list.len, grant, Hirsel.list.push,
-          bind, Except.bind, pure, Except.pure]
-      rw [← Except.ok.inj (eq.symm.trans ok)]
-      exact .auth _ _ _ room.1 node.2.2.2 (.inl ⟨empty, rfl, rfl⟩) fresh att
-    · have eq : reg_step s (.AuthPermit n) = .ok (grant s n p.expect_epoch p.expect_holder) := by
-        simp [reg_step, add, inc, one, Hirsel.list.len, Hirsel.getIndex, grant, Hirsel.list.push,
-          bind, Except.bind, pure, Except.pure]
-      rw [← Except.ok.inj (eq.symm.trans ok)]
-      exact .auth _ _ _ room.1 node.2.2.2 (.inr ⟨p, one, diff, rfl, rfl⟩) fresh att
+    · simp [bind_ok, map_ok, add_one, push_ok, empty, listLen, -UInt64.toNat_add] at ok
+      obtain ⟨_, ⟨att, rfl⟩, _, ⟨fresh, rfl⟩, _, ⟨_, rfl⟩, _, ⟨_, rfl⟩, _, ⟨_, rfl⟩, rfl⟩ := ok
+      have := Change.auth n _ _ room.1 node.2.2.2 (.inl ⟨empty, rfl, rfl⟩) fresh att
+      simpa [grant, empty] using this
+    · simp [bind_ok, map_ok, add_one, push_ok, one, listLen, listIdx, -UInt64.toNat_add] at ok
+      obtain ⟨_, ⟨att, rfl⟩, _, ⟨fresh, rfl⟩, _, ⟨_, rfl⟩, _, ⟨_, rfl⟩, _, ⟨_, rfl⟩, rfl⟩ := ok
+      have := Change.auth n _ _ room.1 node.2.2.2 (.inr ⟨p, one, diff, rfl, rfl⟩) fresh att
+      simpa [grant, one] using this
   | restart room _ =>
-    rcases increment s.next_continue_attempt with bad | ⟨add, att⟩
-    · simp [reg_step, bad, bind, Except.bind] at ok
-    rcases increment s.next_holder with bad | ⟨inc, fresh⟩
-    · simp [reg_step, add, bad, bind, Except.bind] at ok
-    simp [reg_step, add, inc, bind, Except.bind, pure, Except.pure] at ok
-    subst t
+    simp [bind_ok, map_ok, add_one, push_ok, -UInt64.toNat_add] at ok
+    obtain ⟨_, ⟨att, rfl⟩, _, ⟨fresh, rfl⟩, _, ⟨_, rfl⟩, rfl⟩ := ok
     exact .spawn room.1 fresh att
   | cas i hi =>
     have perm := took s.inflight i.toNat hi
-    have rm : Hirsel.list.remove s.inflight i = .ok (s.inflight[i.toNat], s.inflight.eraseIdx i.toNat) := by
-      simp [Hirsel.list.remove, Hirsel.getIndex, hi, bind, Except.bind, pure, Except.pure]
+    rw [List.eraseIdx_eq_take_drop_succ] at perm
     cases win : cas_matches s s.inflight[i.toNat] with
     | false =>
-      simp [reg_step, rm, win, bind, Except.bind, pure, Except.pure] at ok
+      simp [listRemove_ok hi, cas_matches_eq, win, pure_ok] at ok
       subst t
       exact .lose _ _ perm win
     | true =>
-      rcases increment s.head.epoch with bad | ⟨add, fresh⟩
-      · simp [reg_step, rm, win, bad, bind, Except.bind] at ok
-      simp [reg_step, rm, win, add, bind, Except.bind, pure, Except.pure] at ok
-      simp [cas_matches] at win
-      subst t
-      exact .win _ _ perm win.1 fresh
+      have same := win
+      simp [cas_matches] at same
+      by_cases c : s.inflight[i.toNat].class = 0 <;>
+        simp [listRemove_ok hi, cas_matches_eq, win, c, bind_ok, map_ok, add_one, push_ok,
+          -UInt64.toNat_add] at ok <;>
+        obtain ⟨_, ⟨fresh, rfl⟩, _, ⟨_, rfl⟩, rfl⟩ := ok <;>
+        simpa [install, c] using Change.win _ _ perm ⟨same.1, same.2.1⟩ fresh
   | settle p ps hp later =>
-    have eq : ∀ b, reg_step s (.ReadSettle b) =
-        .ok { s with incumbent_node := writer_node s, open_permits := [] } := by
-      intro b
+    have eq : t = { s with incumbent_node := writer_node s, open_permits := [] } := by
       cases w : settle_winner s <;>
-        simp [reg_step, writer_node, w, Hirsel.list.clear, pure, Except.pure]
-    rw [eq] at ok
-    rw [← Except.ok.inj ok]
+        simp [settle_winner_eq, w, pure_ok, listClear] at ok <;> simp [writer_node, w, ← ok]
+    rw [eq]
     exact .settle _ _ hp later
 
 structure Bounds (s : RegState) : Prop where

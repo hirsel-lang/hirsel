@@ -48,8 +48,7 @@ python3 tools/toolchain-dist/hdata.py compute "$prefix/hirsel" all \
 four module ceilings and the scalar SDK loader budget. `all` runs the SDK and
 parity cases. Select `packet_sdk`, `exports` or `parity` to run a subset.
 `admission` checks that `hirsel check` and a compute build give the same refusals.
-`lean`, `residue` and `bundle` check extraction freshness and refusals, the
-residue table and an exported debug bundle.
+`residue` and `bundle` check the residue table and an exported debug bundle.
 The export cases require the reservation toolchain package and TypeScript.
 
 ### Verified kits for Figments

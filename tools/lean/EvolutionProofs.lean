@@ -1,12 +1,76 @@
-import Hirsel
-
 /-!
 A successful same-key catch-up round. A point identifies a table and key.
 The independently specified view includes absence. A conversion failure aborts
 the round and must never be represented by an absent row.
 -/
 namespace EvolutionProofs
-open Hirsel
+
+/-! ## An insertion-ordered map: a store table's contents -/
+
+structure Map (K V : Type) where
+  entries : List (K × V)
+  deriving Repr
+
+namespace Map
+
+variable {K V : Type} [DecidableEq K]
+
+def getL (k : K) : List (K × V) → Option V
+  | [] => none
+  | (j, v) :: r => if j = k then some v else getL k r
+
+def insertL (k : K) (v : V) : List (K × V) → List (K × V)
+  | [] => [(k, v)]
+  | (j, w) :: r => if j = k then (k, v) :: r else (j, w) :: insertL k v r
+
+def eraseL (k : K) : List (K × V) → List (K × V)
+  | [] => []
+  | (j, w) :: r => if j = k then eraseL k r else (j, w) :: eraseL k r
+
+def empty : Map K V := ⟨[]⟩
+def get (m : Map K V) (k : K) : Option V := getL k m.entries
+/-- Replace the value of a present key in place; append a new key. -/
+def insert (m : Map K V) (k : K) (v : V) : Map K V := ⟨insertL k v m.entries⟩
+def erase (m : Map K V) (k : K) : Map K V := ⟨eraseL k m.entries⟩
+
+theorem getL_insertL (j k : K) (v : V) (l : List (K × V)) :
+    getL j (insertL k v l) = if j = k then some v else getL j l := by
+  induction l with
+  | nil => simp [insertL, getL, eq_comm]
+  | cons p r ih =>
+    obtain ⟨i, w⟩ := p
+    by_cases hik : i = k
+    · subst hik; by_cases hj : j = i <;> simp [insertL, getL, hj, eq_comm]
+    · simp only [insertL, getL, hik, ite_false, ih]
+      by_cases hj : j = k
+      · subst hj; simp [hik]
+      · simp [hj]
+
+theorem getL_eraseL (j k : K) (l : List (K × V)) :
+    getL j (eraseL k l) = if j = k then none else getL j l := by
+  induction l with
+  | nil => simp [eraseL, getL]
+  | cons p r ih =>
+    obtain ⟨i, w⟩ := p
+    by_cases hik : i = k
+    · subst hik
+      by_cases hj : j = i
+      · subst hj; simp [eraseL, ih]
+      · simp [eraseL, getL, ih, hj, Ne.symm hj]
+    · simp only [eraseL, getL, hik, ite_false, ih]
+      by_cases hj : j = k
+      · subst hj; simp [hik]
+      · simp [hj]
+
+@[simp] theorem get_empty (j : K) : (empty : Map K V).get j = none := rfl
+
+@[simp] theorem get_insert (m : Map K V) (j k : K) (v : V) :
+    (m.insert k v).get j = if j = k then some v else m.get j := getL_insertL j k v m.entries
+
+@[simp] theorem get_erase (m : Map K V) (j k : K) :
+    (m.erase k).get j = if j = k then none else m.get j := getL_eraseL j k m.entries
+
+end Map
 
 variable {P K V W : Type}
 
