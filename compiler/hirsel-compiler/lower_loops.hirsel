@@ -1103,12 +1103,113 @@ fn carry_tail_word(mut b: ir.Body, head: u64, into: ir.EdgeId, ptr: ir.ValueId) 
     }
 }
 
+fn empty_header_value(b: ir.Body, def: List[u64], v: ir.ValueId) -> bool {
+    if shared_header(b, def, v) {
+        return true
+    }
+    let k = def[ir.value_name(v)]
+    if k == PR_NONE {
+        return false
+    }
+    let ir.Call(call: cid) = b.insts[k] else {
+        return false
+    }
+    let row = b.calls[int.widen(cid.id)]
+    if row.fail != None || row.results.len != 1 || row.args.len != 1 || !runtime_named(b, k, STATIC_AT) {
+        return false
+    }
+    let ir.ByValue(av) = b.args[int.widen(row.args.start)] else {
+        return false
+    }
+    bits_made(b, def, ir.value_name(av)) == Some(native.EMPTY_LIST - check.STATIC)
+}
+
+fn empty_header_defs(b: ir.Body) -> List[u64] {
+    let mut defs: List[u64] = ir.empty_list()
+    ir.fill(mut defs, ir.names(b), PR_NONE)
+    for i in 0u64 .. list.len(b.insts) {
+        match view b.insts[i] {
+            ir.Const(result: r, ..) | ir.Binary(result: r, ..) => {
+                defs[ir.value_name(r)] = i
+            }
+            ir.Call(call: cid) => {
+                let row = b.calls[int.widen(cid.id)]
+                if row.results.len == 1 {
+                    defs[ir.value_name(b.pool[int.widen(row.results.start)])] = i
+                }
+            }
+            ir.Literal(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..) => {}
+        }
+    }
+    take defs
+}
+
+// The shared empty list header is never written and its three words (data, len, cap) are
+// always zero. Fold any surviving reads of those header words after `small_lists` has run.
+fn fold_empty_header_reads(b: ir.Body) -> Option[ir.Body] {
+    if !mentions_shared(b) {
+        return None
+    }
+    let mut def: List[u64] = ir.empty_list()
+    let mut hits: List[(u64, ir.ValueId)] = ir.empty_list()
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Read(result: res, address: a) = b.insts[k] else {
+            continue
+        }
+        let ar = b.addresses[int.widen(a.id)]
+        let ir.ValueBase(base_v) = ar.base else {
+            continue
+        }
+        if ar.steps.len != 1 {
+            continue
+        }
+        let ir.Field(f) = b.steps[int.widen(ar.steps.start)] else {
+            continue
+        }
+        if f >= 3 {
+            continue
+        }
+        if list.is_empty(def) {
+            def = empty_header_defs(b)
+        }
+        if !empty_header_value(b, def, base_v) {
+            continue
+        }
+        ir.push(mut hits, (k, res))
+    }
+    if list.is_empty(hits) {
+        return None
+    }
+    let mut w = clone(b)
+    for (k, res) in hits {
+        w.insts[k] = ir.Const(result: res, bits: 0)
+    }
+    Some(take w)
+}
+
 // `reuse_words` with list header reads led before loops, invariant trap guards hoisted,
 // and growing list headers retained across loop iterations.
 pkg fn reuse_led(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !know_flow(b, mut known) {
         return None
     }
+    if let Some(take folded) = fold_empty_header_reads(b) {
+        return match reuse_led_core(folded, mut known) {
+            Some(take w) => Some(take w),
+            None => Some(take folded),
+        }
+    }
+    reuse_led_core(b, mut known)
+}
+
+fn reuse_led_core(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut plan = NoReads
     if !looping(known) {
         return reuse_prepared(b, mut known, mut plan, true)
