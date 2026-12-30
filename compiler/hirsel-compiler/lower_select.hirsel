@@ -11,18 +11,37 @@ const SELECT_TEST: u64 = 4
 // The most places the two words of a test may come from.
 const SELECT_PLACES: u64 = 8
 
-// One way of a branch: the words it works out, the checked steps it takes and the edge it leaves by.
+// One way of a branch: what it works out, in its own order, the checked steps among that and the
+// edge it leaves by.
 type SelectArm {
     first: u64,
-    words: List[u64],
+    work: List[u64],
     steps: List[u64],
     out: u64
 }
 
+// A checked step as both ways run it: `by` counts only on the step's own way and is zero on the
+// other, where the step then hands on `held`. A `safe` one cannot fail on the other way and runs as
+// it is.
 type SelectStep: plain {
     inst: u64,
-    slot: u64,
-    on_yes: bool
+    held: ir.ValueId,
+    by: ir.ValueId,
+    safe: bool
+}
+
+// The last instruction of both ways of a slot, run once after the choice of the operand in which
+// they differ.
+type SelectTail: plain {
+    inst: u64,
+    on_left: bool
+}
+
+// The words two ways hand on in one place, and what both do to the chosen one, last first.
+type SelectSlot {
+    yes: ir.ValueId,
+    no: ir.ValueId,
+    tail: List[SelectTail]
 }
 
 type SelectPlan {
@@ -31,7 +50,8 @@ type SelectPlan {
     yes: SelectArm,
     no: SelectArm,
     join: u64,
-    steps: List[SelectStep]
+    steps: List[SelectStep],
+    slots: List[SelectSlot]
 }
 
 // Where every parameter lives, the edges into every block, and the words that take part in an address.
@@ -51,9 +71,30 @@ fn select_defs(b: ir.Body, mut def: List[u64]) {
                 | ir.Read(result: v, ..)
                 | ir.Locate(result: v, ..) = b.insts[i] {
                 def[ir.value_name(v)] = i
+            } else if let ir.Call(call: c) = b.insts[i] {
+                if machine.inline_select(b, i) {
+                    let row = b.calls[int.widen(c.id)]
+                    def[ir.value_name(b.pool[int.widen(row.results.start)])] = i
+                }
             }
         }
     }
+}
+
+// The condition, both words and the result of the choice at `k`.
+fn select_picked(b: ir.Body, k: u64) -> (ir.ValueId, ir.ValueId, ir.ValueId, ir.ValueId) {
+    if let ir.Call(call: c) = b.insts[k] {
+        let row = b.calls[int.widen(c.id)]
+        let at: u64 = int.widen(row.args.start)
+        if let (
+            ir.ByValue(v),
+            ir.ByValue(p),
+            ir.ByValue(q),
+        ) = (b.args[at], b.args[at + 1], b.args[at + 2]) {
+            return (v, p, q, b.pool[int.widen(row.results.start)])
+        }
+    }
+    fail("a choice has three words")
 }
 
 // Whether instruction `k` only works out a word, cheaply, whatever its inputs are.
@@ -73,7 +114,7 @@ fn select_word_work(b: ir.Body, k: u64, mut def: List[u64]) -> bool {
 }
 
 fn select_arm(b: ir.Body, f: PrFlow, first: ir.EdgeId, mut def: List[u64]) -> Option[SelectArm] {
-    let mut arm = SelectArm(first: PR_NONE, words: [], steps: [], out: int.widen(first.id))
+    let mut arm = SelectArm(first: PR_NONE, work: [], steps: [], out: int.widen(first.id))
     let mut work = 0u64
     for _ in 0u64 .. SELECT_BLOCKS {
         let row = b.edges[arm.out]
@@ -92,11 +133,10 @@ fn select_arm(b: ir.Body, f: PrFlow, first: ir.EdgeId, mut def: List[u64]) -> Op
             }
             if let ir.Binary(op: ir.Add | ir.Sub, fail: Some(_), ..) = b.insts[k] {
                 ir.push(mut arm.steps, k)
-            } else if select_word_work(b, k, mut def) {
-                ir.push(mut arm.words, k)
-            } else {
+            } else if !select_word_work(b, k, mut def) {
                 return None
             }
+            ir.push(mut arm.work, k)
         }
         let ir.Jump(out) = b.blocks[s].term else {
             return None
@@ -342,37 +382,260 @@ fn select_out(b: ir.Body, arm: SelectArm, slot: u64) -> ir.ValueId {
     b.pool[int.widen(b.edges[arm.out].args.start) + slot]
 }
 
-// `x + n` on one way and `x` on the other is `x + (n or 0)`. Adding or taking zero never fails, so
-// the checked step may run on both ways.
-fn select_steps(
+fn select_signed(ty: ir.Int) -> bool {
+    ty == ir.I8 || ty == ir.I16 || ty == ir.I32 || ty == ir.I64
+}
+
+// The word a test finds below zero on the way `on_yes`, or no more than one step from it.
+fn select_below(b: ir.Body, def: List[u64], v: ir.ValueId, on_yes: bool) -> Option[ir.ValueId] {
+    let at = def[ir.value_name(v)]
+    if at == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: test, ty: ty, left: l, right: r, ..) = b.insts[at] else {
+        return None
+    }
+    if !select_signed(ty) {
+        return None
+    }
+    let holds = if on_yes {
+        test
+    } else {
+        ir.opposite(test)
+    }
+    if holds == ir.Lt || holds == ir.Le {
+        return match word_const(b, def, r) {
+            Some(0 | 1 | 0xffffffffffffffff) => Some(l),
+            None | Some(..) => None,
+        }
+    }
+    if holds == ir.Gt || holds == ir.Ge {
+        return match word_const(b, def, l) {
+            Some(0 | 1 | 0xffffffffffffffff) => Some(r),
+            None | Some(..) => None,
+        }
+    }
+    None
+}
+
+// Whether step `k` takes a word from zero on the way where that word is negative. Only the least
+// word of a type has no negative there, and it never goes the other way.
+fn select_negates(b: ir.Body, def: List[u64], v: ir.ValueId, on_yes: bool, k: u64) -> bool {
+    if let ir.Binary(op: ir.Sub, ty: ty, left: l, right: r, ..) = b.insts[k] {
+        return select_signed(ty)
+            && word_const(b, def, l) == Some(0)
+            && select_below(b, def, v, on_yes) == Some(r)
+    }
+    false
+}
+
+// Adding or taking zero never fails, so a checked step may run on both ways when what it adds is
+// zero on the way that did not ask for it. `x + n` on one way and `x` on the other is then
+// `x + (n or 0)`, with nothing left to choose.
+fn select_step(
     b: ir.Body,
-    uses: List[u64],
-    arm: SelectArm,
-    other: SelectArm,
+    def: List[u64],
+    slots: List[SelectSlot],
+    v: ir.ValueId,
     on_yes: bool,
-    mut steps: List[SelectStep],
+    k: u64,
+) -> Option[SelectStep] {
+    let ir.Binary(op: op, result: out, left: l, right: r, ..) = b.insts[k] else {
+        return None
+    }
+    for slot in view slots {
+        if slot.yes == out || slot.no == out {
+            let kept = if slot.yes == out {
+                slot.no
+            } else {
+                slot.yes
+            }
+            if kept == l {
+                return Some(SelectStep(inst: k, held: l, by: r, safe: false))
+            }
+            if op == ir.Add && kept == r {
+                return Some(SelectStep(inst: k, held: r, by: l, safe: false))
+            }
+        }
+    }
+    if select_negates(b, def, v, on_yes, k) {
+        return Some(SelectStep(inst: k, held: l, by: r, safe: true))
+    }
+    None
+}
+
+// Whether word `p` of one way is already `q` where the other way is taken.
+fn select_carries(b: ir.Body, steps: List[SelectStep], p: ir.ValueId, q: ir.ValueId) -> bool {
+    for step in steps {
+        if let ir.Binary(result: out, ..) = b.insts[step.inst] {
+            if out == p && !step.safe {
+                return step.held == q
+            }
+        }
+    }
+    false
+}
+
+fn select_same(b: ir.Body, def: List[u64], x: ir.ValueId, y: ir.ValueId) -> bool {
+    if x == y {
+        return true
+    }
+    let bits = word_const(b, def, x)
+    option.is_some(bits) && bits == word_const(b, def, y)
+}
+
+// Whether the test already says that `l - r` cannot fail for `ty` on one of its ways.
+fn select_proven(
+    b: ir.Body,
+    def: List[u64],
+    v: ir.ValueId,
+    on_yes: bool,
+    k: u64,
+    ty: ir.Int,
 ) -> bool {
-    for k in arm.steps {
-        let ir.Binary(op: op, result: out, left: l, right: r, ..) = b.insts[k] else {
+    let at = def[ir.value_name(v)]
+    if at == PR_NONE {
+        return false
+    }
+    if let (
+        ir.Compare(op: test, ty: asked, left: x, right: y, ..),
+        ir.Binary(op: ir.Sub, left: l, right: r, ..),
+    ) = (b.insts[at], b.insts[k]) {
+        if asked != ty || ty != ir.U64 && ty != ir.U32 && ty != ir.U16 && ty != ir.U8 {
             return false
         }
-        let mut found = false
-        for slot in 0u64 .. int.widen(b.edges[arm.out].args.len) {
-            if select_out(b, arm, slot) != out {
-                continue
+        let holds = if on_yes {
+            test
+        } else {
+            ir.opposite(test)
+        }
+        return l == x && r == y && (holds == ir.Ge || holds == ir.Gt || holds == ir.Eq)
+            || l == y && r == x && (holds == ir.Le || holds == ir.Lt || holds == ir.Eq)
+    }
+    false
+}
+
+// The instruction that does the last work of both ways, which are the same but for one operand.
+// Where one of them may fail the other must be known not to, so that the failure is the one's.
+fn select_shared(
+    b: ir.Body,
+    def: List[u64],
+    v: ir.ValueId,
+    i: u64,
+    j: u64,
+) -> Option[(SelectTail, ir.ValueId, ir.ValueId)] {
+    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: yes, ..) = b.insts[i] else {
+        return None
+    }
+    let ir.Binary(op: with, ty: like, left: m, right: n, fail: no, ..) = b.insts[j] else {
+        return None
+    }
+    if op != with {
+        return None
+    }
+    // A step that lost its check may have lost its type with it.
+    let from = if yes == None && no == None {
+        if ty != like {
+            return None
+        }
+        i
+    } else if no != None && select_proven(b, def, v, true, i, like) {
+        j
+    } else if yes != None && select_proven(b, def, v, false, j, ty) {
+        i
+    } else {
+        return None
+    }
+    if select_same(b, def, r, n) {
+        return Some((SelectTail(inst: from, on_left: true), l, m))
+    }
+    if select_same(b, def, l, m) {
+        return Some((SelectTail(inst: from, on_left: false), r, n))
+    }
+    None
+}
+
+// Leaves the work both ways end with out of each, when a checked step is part of it and no other
+// step of either way comes after it.
+fn select_sink(
+    b: ir.Body,
+    def: List[u64],
+    uses: List[u64],
+    v: ir.ValueId,
+    mut yes: SelectArm,
+    mut no: SelectArm,
+    mut slots: List[SelectSlot],
+) {
+    for at in 0u64 .. list.len(slots) {
+        let mut p = slots[at].yes
+        let mut q = slots[at].no
+        let mut tail: List[SelectTail] = []
+        let mut left: List[u64] = []
+        let mut right: List[u64] = []
+        let mut checked = false
+        while p != q {
+            let i = def[ir.value_name(p)]
+            let j = def[ir.value_name(q)]
+            if i == PR_NONE
+                || j == PR_NONE
+                || !list.contains(yes.work, i)
+                || !list.contains(no.work, j)
+                || uses[ir.value_name(p)] != 1
+                || uses[ir.value_name(q)] != 1 {
+                break
             }
-            let kept = select_out(b, other, slot)
-            if kept != l && (op != ir.Add || kept != r) || uses[ir.value_name(out)] != 1 {
+            let Some((step, l, r)) = select_shared(b, def, v, i, j) else {
+                break
+            }
+            if ir.fail_of(b, b.insts[step.inst]) != None {
+                checked = true
+            }
+            ir.push(mut tail, step)
+            ir.push(mut left, i)
+            ir.push(mut right, j)
+            p = l
+            q = r
+        }
+        if !checked || !select_last(yes, left) || !select_last(no, right) {
+            continue
+        }
+        select_drop(mut yes, left)
+        select_drop(mut no, right)
+        slots[at] = SelectSlot(yes: p, no: q, tail: take tail)
+        return
+    }
+}
+
+// Whether every checked step of a way but those `gone` comes before all of them.
+fn select_last(arm: SelectArm, gone: List[u64]) -> bool {
+    let mut seen = false
+    for k in arm.work {
+        if list.contains(arm.steps, k) {
+            if list.contains(gone, k) {
+                seen = true
+            } else if seen {
                 return false
             }
-            ir.push(mut steps, SelectStep(inst: k, slot: slot, on_yes: on_yes))
-            found = true
-        }
-        if !found {
-            return false
         }
     }
     true
+}
+
+fn select_drop(mut arm: SelectArm, gone: List[u64]) {
+    let mut work: List[u64] = []
+    for k in arm.work {
+        if !list.contains(gone, k) {
+            ir.push(mut work, k)
+        }
+    }
+    let mut steps: List[u64] = []
+    for k in arm.steps {
+        if !list.contains(gone, k) {
+            ir.push(mut steps, k)
+        }
+    }
+    arm.work = take work
+    arm.steps = take steps
 }
 
 fn select_plan(
@@ -389,8 +652,8 @@ fn select_plan(
     if y == n || f.exc[t] {
         return None
     }
-    let take yes = select_arm(b, f, y, mut def)?
-    let take no = select_arm(b, f, n, mut def)?
+    let mut yes = select_arm(b, f, y, mut def)?
+    let mut no = select_arm(b, f, n, mut def)?
     let left = b.edges[yes.out]
     let right = b.edges[no.out]
     let join: u64 = int.widen(left.target.id)
@@ -413,18 +676,38 @@ fn select_plan(
         && !select_neighbours(b, def, ways, v) {
         return None
     }
-    if list.is_empty(uses) {
-        uses = pr_uses(b)
+    let mut slots: List[SelectSlot] = []
+    for slot in 0u64 .. int.widen(left.args.len) {
+        ir.push(
+            mut slots,
+            SelectSlot(yes: select_out(b, yes, slot), no: select_out(b, no, slot), tail: []),
+        )
+    }
+    if !list.is_empty(yes.steps) || !list.is_empty(no.steps) {
+        if list.is_empty(uses) {
+            uses = pr_uses(b)
+        }
+        select_sink(b, def, uses, v, mut yes, mut no, mut slots)
     }
     let mut steps: List[SelectStep] = []
-    if !select_steps(b, uses, yes, no, true, mut steps)
-        || !select_steps(b, uses, no, yes, false, mut steps) {
-        return None
+    for k in yes.steps {
+        ir.push(mut steps, select_step(b, def, slots, v, true, k)?)
+    }
+    for k in no.steps {
+        ir.push(mut steps, select_step(b, def, slots, v, false, k)?)
     }
     let mut words = 0u64
-    for slot in 0u64 .. int.widen(left.args.len) {
-        if select_out(b, yes, slot) != select_out(b, no, slot) {
+    let mut shared = false
+    for slot in view slots {
+        shared = shared || !list.is_empty(slot.tail)
+        if slot.yes != slot.no {
             words += 1
+        }
+    }
+    // Two checked steps that wait for the test cost more than a branch that is predicted.
+    for step in steps {
+        if shared && !step.safe {
+            return None
         }
     }
     if words > SELECT_WORDS {
@@ -437,6 +720,7 @@ fn select_plan(
         no: take no,
         join: join,
         steps: take steps,
+        slots: take slots,
     ))
 }
 
@@ -448,11 +732,11 @@ fn select_amount(
     callee: ir.Callee,
     x: SelectPlan,
     step: SelectStep,
-    amount: ir.ValueId,
+    on_yes: bool,
 ) -> ir.ValueId {
     let origin = b.origins[step.inst]
-    if word_const(b, def, amount) == Some(1) && is_compare_word(b, def, x.condition) {
-        return if step.on_yes {
+    if word_const(b, def, step.by) == Some(1) && is_compare_word(b, def, x.condition) {
+        return if on_yes {
             x.condition
         } else {
             select_turned(b, mut w, def, x.condition)
@@ -462,10 +746,10 @@ fn select_amount(
     let zero = fresh_value(mut w)
     ir.push(mut w.insts, ir.Const(result: zero, bits: 0))
     ir.push(mut w.origins, origin)
-    let (p, q) = if step.on_yes {
-        (amount, zero)
+    let (p, q) = if on_yes {
+        (step.by, zero)
     } else {
-        (zero, amount)
+        (zero, step.by)
     }
     let pick = pk_call(mut w, callee, [x.condition, p, q], made)
     ir.push(mut w.insts, pick)
@@ -473,64 +757,117 @@ fn select_amount(
     made
 }
 
-// The checked steps, once for both ways, and the words each way handed on.
+// What one way works out, as both run it.
+fn select_run(
+    b: ir.Body,
+    mut w: ir.Body,
+    def: List[u64],
+    callee: ir.Callee,
+    x: SelectPlan,
+    on_yes: bool,
+) {
+    let arm = if on_yes {
+        view x.yes
+    } else {
+        view x.no
+    }
+    for k in arm.work {
+        let mut inst = b.insts[k]
+        for step in x.steps {
+            if step.inst == k && !step.safe {
+                if let ir.Binary(op: op, ty: ty, result: out, fail: fault, ..) = inst {
+                    let by = select_amount(b, mut w, def, callee, x, step, on_yes)
+                    inst = ir.Binary(
+                        op: op,
+                        ty: ty,
+                        result: out,
+                        left: step.held,
+                        right: by,
+                        fail: fault,
+                    )
+                }
+                break
+            }
+        }
+        ir.push(mut w.insts, inst)
+        ir.push(mut w.origins, b.origins[k])
+    }
+}
+
+// The comparison only this branch reads, which goes after what the ways work out: a checked step
+// between a comparison and a choice would have the answer kept in a register and tested again.
+fn select_late(b: ir.Body, def: List[u64], uses: List[u64], x: SelectPlan) -> u64 {
+    let k = def[ir.value_name(x.condition)]
+    if list.is_empty(x.yes.work) && list.is_empty(x.no.work)
+        || uses[ir.value_name(x.condition)] != 1
+        || k < int.widen(b.blocks[x.block].insts.start)
+        || k >= ir.end(b.blocks[x.block].insts) {
+        return PR_NONE
+    }
+    for step in x.steps {
+        if !step.safe {
+            return PR_NONE
+        }
+    }
+    if let ir.Compare(..) = b.insts[k] {
+        k
+    } else {
+        PR_NONE
+    }
+}
+
+// The words both ways hand on: the one word where they agree, and a choice elsewhere.
 fn select_emit(
     b: ir.Body,
     mut w: ir.Body,
     def: List[u64],
     callee: ir.Callee,
     x: SelectPlan,
+    late: u64,
 ) -> List[ir.ValueId] {
-    let origin = ir.origin(0, false, 0)
+    select_run(b, mut w, def, callee, x, true)
+    select_run(b, mut w, def, callee, x, false)
+    if late != PR_NONE {
+        ir.push(mut w.insts, b.insts[late])
+        ir.push(mut w.origins, b.origins[late])
+    }
     let mut out: List[ir.ValueId] = []
-    for slot in 0u64 .. int.widen(b.edges[x.yes.out].args.len) {
-        ir.push(mut out, select_out(b, x.yes, slot))
-    }
-    for step in x.steps {
-        let ir.Binary(
-            op: op,
-            ty: ty,
-            left: l,
-            right: r,
-            fail: fault,
-            ..,
-        ) = b.insts[step.inst] else {
-            continue
+    for slot in view x.slots {
+        let mut word = slot.yes
+        if select_carries(b, x.steps, slot.no, slot.yes) {
+            word = slot.no
+        } else if slot.yes != slot.no && !select_carries(b, x.steps, slot.yes, slot.no) {
+            word = fresh_value(mut w)
+            let pick = pk_call(mut w, callee, [x.condition, slot.yes, slot.no], word)
+            ir.push(mut w.insts, pick)
+            ir.push(mut w.origins, ir.origin(0, false, 0))
         }
-        let kept = select_out(
-            b,
-            if step.on_yes {
-                x.no
-            } else {
-                x.yes
-            },
-            step.slot,
-        )
-        let amount = if kept == l {
-            r
-        } else {
-            l
+        let mut left = list.len(slot.tail)
+        while left > 0 {
+            left -= 1
+            let last = slot.tail[left]
+            if let ir.Binary(
+                op: op,
+                ty: ty,
+                result: made,
+                left: l,
+                right: r,
+                fail: fault,
+            ) = b.insts[last.inst] {
+                let (p, q) = if last.on_left {
+                    (word, r)
+                } else {
+                    (l, word)
+                }
+                ir.push(
+                    mut w.insts,
+                    ir.Binary(op: op, ty: ty, result: made, left: p, right: q, fail: fault),
+                )
+                ir.push(mut w.origins, b.origins[last.inst])
+                word = made
+            }
         }
-        let by = select_amount(b, mut w, def, callee, x, step, amount)
-        let next = fresh_value(mut w)
-        ir.push(
-            mut w.insts,
-            ir.Binary(op: op, ty: ty, result: next, left: kept, right: by, fail: fault),
-        )
-        ir.push(mut w.origins, b.origins[step.inst])
-        out[step.slot] = next
-    }
-    for slot in 0u64 .. list.len(out) {
-        let p = select_out(b, x.yes, slot)
-        let q = select_out(b, x.no, slot)
-        if p == q || out[slot] != p {
-            continue
-        }
-        let word = fresh_value(mut w)
-        let pick = pk_call(mut w, callee, [x.condition, p, q], word)
-        ir.push(mut w.insts, pick)
-        ir.push(mut w.origins, origin)
-        out[slot] = word
+        ir.push(mut out, word)
     }
     out
 }
@@ -553,26 +890,24 @@ fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if list.is_empty(plans) || !pr_single(b, word_defs(b)) {
         return None
     }
+    if list.is_empty(uses) {
+        uses = pr_uses(b)
+    }
     let mut w = ir.dup(b)
     let callee = intrinsic_name(mut w, machine.SELECT_WORD)
     let mut repeats = false
     for x in view plans {
         let start = list.len(w.insts)
         let own = b.blocks[x.block].insts
+        let late = select_late(b, def, uses, x)
         for k in int.widen(own.start) .. ir.end(own) {
-            ir.push(mut w.insts, b.insts[k])
-            ir.push(mut w.origins, b.origins[k])
+            if k != late {
+                ir.push(mut w.insts, b.insts[k])
+                ir.push(mut w.origins, b.origins[k])
+            }
         }
-        for k in x.yes.words {
-            ir.push(mut w.insts, b.insts[k])
-            ir.push(mut w.origins, b.origins[k])
-        }
-        for k in x.no.words {
-            ir.push(mut w.insts, b.insts[k])
-            ir.push(mut w.origins, b.origins[k])
-        }
-        repeats = repeats || !list.is_empty(x.yes.words) && !list.is_empty(x.no.words)
-        let out = select_emit(b, mut w, def, callee, x)
+        repeats = repeats || !list.is_empty(x.yes.work) && !list.is_empty(x.no.work)
+        let out = select_emit(b, mut w, def, callee, x, late)
         w.blocks[x.block].insts = pk_range(start, list.len(w.insts))
         let exit = fresh_edge(mut w, x.join, out)
         w.blocks[x.block].term = ir.Jump(exit)
@@ -809,9 +1144,9 @@ fn select_turned(b: ir.Body, mut w: ir.Body, def: List[u64], v: ir.ValueId) -> i
     made
 }
 
-// `b` with tests that share a way joined and ways that only choose merged. The vectorizer comes
-// first: it counts by the branches of a loop, and names the one that stopped it. Two byte ranges
-// that one test answers come before the join, which would ask both.
+// `b` with tests that share a way joined and ways that only choose merged. The vectorizer
+// comes first: it counts by the branches of a loop, and names the one that stopped it. Two byte
+// ranges that one test answers come before the join, which would ask both.
 pkg fn selected_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.packed.len != 0 {
         return None
