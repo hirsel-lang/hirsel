@@ -1,0 +1,1314 @@
+const NIGHTLY_REPO: String = "hirsel-lang/hirsel"
+
+const NIGHTLY_STATE_FILE: String = "nightly-state.json"
+
+const NIGHTLY_AUDIT_FILE: String = "nightly-audit.json"
+
+const NIGHTLY_LOCK_FILE: String = "nightly.lock"
+
+const NIGHTLY_RUN_LIMIT: String = "20"
+
+const NIGHTLY_JOB_HISTORY_LOOKBACK: u64 = 6
+
+const MAX_TESTS_PER_JOB: u64 = 12
+
+fn nightly_workflows() -> List[String] {
+    ["Nightly", "Simulation nightly"]
+}
+
+type NightlyRun {
+    database_id: u64,
+    conclusion: String,
+    head_sha: String,
+}
+
+type NightlyJob {
+    database_id: u64,
+    name: String,
+    conclusion: String,
+    failed_steps: List[String],
+}
+
+type NightlyFailure {
+    workflow: String,
+    job: String,
+    test: String,
+    first_failing_line: String,
+    log_link: String,
+    commits_since_pass: Option[u64],
+    run_id: u64,
+    job_id: u64,
+}
+
+type WorkflowObservation {
+    workflow: String,
+    run_id: u64,
+    head_sha: String,
+    passed_jobs: List[String],
+    failures: List[NightlyFailure],
+}
+
+type OpenNightlyFailure {
+    key: String,
+    workflow: String,
+    job: String,
+    test: String,
+    owner_area: String,
+    owner_thread: String,
+    first_failing_line: String,
+    log_link: String,
+    commits_since_pass: Option[u64],
+    first_seen_at: i64,
+    last_seen_at: i64,
+    nights_open: u64,
+    last_run_id: u64,
+    last_job_id: u64,
+}
+
+type NightlyState {
+    updated_at: i64,
+    last_runs: List[(String, u64)],
+    job_last_pass: List[(String, String)],
+    open_failures: List[OpenNightlyFailure],
+}
+
+type OwnerMessage {
+    owner_area: String,
+    owner_thread: String,
+    message: String,
+    count: u64,
+}
+
+type NightlyPlan {
+    next: NightlyState,
+    messages: List[OwnerMessage],
+    new_count: u64,
+    cleared_count: u64,
+}
+
+fn empty_nightly_state() -> NightlyState {
+    NightlyState(updated_at: 0, last_runs: [], job_last_pass: [], open_failures: [])
+}
+
+fn nightly_log_link(run_id: u64, job_id: u64) -> String {
+    "https://github.com/\(NIGHTLY_REPO)/actions/runs/\(run_id)/job/\(job_id)"
+}
+
+fn nightly_failure_key(workflow: String, job: String, test: String) -> String {
+    "\(workflow)::\(job)::\(test)"
+}
+
+fn nightly_job_key(workflow: String, job: String) -> String {
+    "\(workflow)::\(job)"
+}
+
+fn is_job_failure_conclusion(conclusion: String) -> bool {
+    conclusion == "failure" || conclusion == "timed_out"
+}
+
+fn days_open(first_seen_at: i64, now: i64) -> u64 {
+    if now <= first_seen_at {
+        return 0u64
+    }
+    let delta: i64 = (now - first_seen_at) / 86400i64
+    int.truncate(delta)
+}
+
+fn parse_run_list(raw: String) -> Result[List[NightlyRun], String] {
+    let mut out: List[NightlyRun] = []
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid gh run list JSON"
+        let Arr(items) = doc else {
+            return Error("gh run list response is not an array")
+        }
+        for item in items {
+            let id = std.json.u64_field(item, "databaseId") ?=> |_| "missing run databaseId"
+            let conclusion = result.unwrap_or(std.json.text_field(item, "conclusion"), "")
+            let sha = std.json.text_field(item, "headSha") ?=> |_| "missing run headSha"
+            list.push(mut out, NightlyRun(database_id: id, conclusion: conclusion, head_sha: sha))
+        }
+    }
+    Ok(take out)
+}
+
+fn parse_run_jobs(raw: String) -> Result[List[NightlyJob], String] {
+    let mut out: List[NightlyJob] = []
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid gh run view jobs JSON"
+        let Ok(Arr(jobs)) = std.json.array_field(doc, "jobs") else {
+            return Error("gh run view missing jobs array")
+        }
+        for job in jobs {
+            let id = std.json.u64_field(job, "databaseId") ?=> |_| "missing job databaseId"
+            let name = std.json.text_field(job, "name") ?=> |_| "missing job name"
+            let conclusion = result.unwrap_or(std.json.text_field(job, "conclusion"), "")
+            let mut failed_steps: List[String] = []
+            if let Ok(Arr(steps)) = std.json.array_field(job, "steps") {
+                for step in steps {
+                    let sc = result.unwrap_or(std.json.text_field(step, "conclusion"), "")
+                    if is_job_failure_conclusion(sc) {
+                        if let Ok(sname) = std.json.text_field(step, "name") {
+                            list.push(mut failed_steps, take sname)
+                        }
+                    }
+                }
+            }
+            list.push(
+                mut out,
+                NightlyJob(
+                    database_id: id,
+                    name: name,
+                    conclusion: conclusion,
+                    failed_steps: take failed_steps,
+                ),
+            )
+        }
+    }
+    Ok(take out)
+}
+
+fn strip_gh_log_prefix(line: String) -> String {
+    // `gh run view --log-failed` emits `<job>\t<step>\t<ISO8601Z> <message>`.
+    let content = match string.split_once(line, "\t") {
+        Some((_, after_job)) => match string.split_once(after_job, "\t") {
+            Some((_, after_step)) => string.from(after_step),
+            None => string.from(after_job),
+        },
+        None => clone(line),
+    }
+    let trimmed = string.trim(content)
+    // Strip leading UTC timestamp `YYYY-MM-DDTHH:MM:SS...Z ` when present.
+    if let Some((head, tail)) = string.split_once(trimmed, " ") {
+        if string.byte_len(head) >= 20
+            && string.contains(head, "T")
+            && string.ends_with(head, "Z") {
+            return string.from(string.trim(tail))
+        }
+    }
+    string.from(trimmed)
+}
+
+fn is_log_boilerplate(line: String) -> bool {
+    let t = string.trim(line)
+    if t == "" {
+        return true
+    }
+    for prefix in [
+        "shell:",
+        "env:",
+        "Post job cleanup.",
+        "[command]",
+        "##[group]",
+        "##[endgroup]",
+        "##[warning]",
+        "Cleaning up orphan processes",
+        "Terminate orphan process:",
+        "Temporarily overriding HOME=",
+        "Adding repository directory",
+        "git version ",
+        "policy ",
+        "child processes:",
+        "files: ",
+        "Args (build)",
+        "Clock (build)",
+        "Dir=",
+        "ReadOnlyDir=",
+        "Stderr (build)",
+        "Stdin (build)",
+        "Stdout (build)",
+        "+ chown ",
+    ] {
+        if string.starts_with(t, prefix) {
+            return true
+        }
+    }
+    false
+}
+
+fn clean_fail_detail(detail: String) -> String {
+    // Collapse verbose `exec: ... | exec: ... | Fail("...")` prefixes to the real failure reason.
+    if let Some((_, tail)) = string.split_once(detail, " | Fail(") {
+        return excerpt("Fail(\(tail)")
+    }
+    if let Some((_, tail)) = string.split_once(detail, " | ") {
+        if string.starts_with(detail, "exec:") {
+            return excerpt(tail)
+        }
+    }
+    excerpt(detail)
+}
+
+fn is_error_signal_line(line: String) -> bool {
+    if is_log_boilerplate(line) {
+        return false
+    }
+    let mut lower = string.new()
+    string.push_lower(mut lower, line)
+    if string.contains(lower, "pipefail") || string.contains(lower, "fail_fast") {
+        return false
+    }
+    for needle in [
+        "error:",
+        "fail(",
+        "failed:",
+        "red native modes:",
+        "red package laws:",
+        "cannot stat",
+        "no such file",
+        "timed out",
+        "traceback",
+        "exception",
+        "assertion",
+        "panicked",
+        "refused",
+        "missing required field",
+        "linked a different executable",
+        "exited 1",
+        "exited 2",
+        "returned an error",
+        "subprocess.calledprocesserror",
+    ] {
+        if string.contains(lower, needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_job_log(
+    job_name: String,
+    failed_steps: List[String],
+    raw: String,
+) -> List[(String, String)] {
+    let mut found_tests: List[(String, String)] = []
+    let mut seen_tests: List[String] = []
+    let mut gh_specific_error = string.new()
+    let mut gh_exit_error = string.new()
+    let mut first_signal = string.new()
+    let mut last_meaningful = string.new()
+    let mut before_exit_error = string.new()
+    let mut in_run_group = false
+    let mut at = 0u64
+    while let Some((raw_line, next)) = string.next_line(raw, at) {
+        at = next
+        let line = strip_gh_log_prefix(string.from(raw_line))
+        if line == "" {
+            continue
+        }
+        if string.starts_with(line, "##[group]Run ") {
+            in_run_group = true
+            continue
+        }
+        if string.starts_with(line, "##[endgroup]") {
+            in_run_group = false
+            continue
+        }
+        if in_run_group {
+            continue
+        }
+        if let Some(rest) = string.strip_prefix(line, "fail executed ") {
+            if let Some((test_id, detail)) = string.split_once(rest, ":") {
+                let tid = string.from(string.trim(test_id))
+                if tid != "" && !list.contains(seen_tests, tid) {
+                    list.push(mut seen_tests, clone(tid))
+                    if list.len(found_tests) < MAX_TESTS_PER_JOB {
+                        list.push(
+                            mut found_tests,
+                            (take tid, clean_fail_detail(string.from(string.trim(detail)))),
+                        )
+                    }
+                }
+            }
+            continue
+        }
+        if let Some(rest) = string.strip_prefix(line, "failure group ") {
+            if let Some((test_id, detail)) = string.split_once(rest, ":") {
+                let tid = string.from(string.trim(test_id))
+                if tid != "" && !list.contains(seen_tests, tid) {
+                    list.push(mut seen_tests, clone(tid))
+                    if list.len(found_tests) < MAX_TESTS_PER_JOB {
+                        list.push(
+                            mut found_tests,
+                            (take tid, clean_fail_detail(string.from(string.trim(detail)))),
+                        )
+                    }
+                }
+            }
+            continue
+        }
+        if let Some(rest) = string.strip_prefix(line, "##[error]") {
+            let trimmed = string.from(string.trim(rest))
+            if string.starts_with(trimmed, "Process completed with exit code") {
+                if gh_exit_error == "" {
+                    gh_exit_error = excerpt(trimmed)
+                }
+                if before_exit_error == "" && last_meaningful != "" {
+                    before_exit_error = clone(last_meaningful)
+                }
+            } else if gh_specific_error == "" && trimmed != "" {
+                gh_specific_error = excerpt(trimmed)
+            }
+            continue
+        }
+        if !is_log_boilerplate(line) {
+            if first_signal == "" && is_error_signal_line(line) {
+                first_signal = excerpt(line)
+            }
+            last_meaningful = excerpt(line)
+        }
+    }
+    if !list.is_empty(found_tests) {
+        return take found_tests
+    }
+    let step_label = if list.is_empty(failed_steps) {
+        clone(job_name)
+    } else {
+        clone(failed_steps[0])
+    }
+    let first_line = if gh_specific_error != "" {
+        take gh_specific_error
+    } else if first_signal != "" {
+        take first_signal
+    } else if before_exit_error != "" {
+        take before_exit_error
+    } else if gh_exit_error != "" {
+        take gh_exit_error
+    } else if last_meaningful != "" {
+        take last_meaningful
+    } else {
+        "job failed (no error line in log)"
+    }
+    [(step_label, first_line)]
+}
+
+fn contains_any(haystack: String, needles: List[String]) -> bool {
+    for needle in needles {
+        if string.contains(haystack, needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn nightly_owner(workflow: String, job: String, test: String, first_line: String) -> String {
+    let mut test_l = string.new()
+    string.push_lower(mut test_l, test)
+    let mut job_l = string.new()
+    string.push_lower(mut job_l, job)
+    let mut line_l = string.new()
+    string.push_lower(mut line_l, first_line)
+    let mut combined = string.new()
+    string.push(mut combined, workflow)
+    string.push(mut combined, " ")
+    string.push(mut combined, job)
+    string.push(mut combined, " ")
+    string.push(mut combined, test)
+    string.push(mut combined, " ")
+    string.push(mut combined, first_line)
+    let mut all_l = string.new()
+    string.push_lower(mut all_l, combined)
+
+    // 1. Explicit test-ID / package-prefix routing (most specific).
+    if contains_any(test_l, ["local/prof_image@", "prof-gate", "prof_image", "/profile/"]) {
+        return PROFILE
+    }
+    if contains_any(
+        test_l,
+        ["store@1/", "runner@1/", "local/store_", "local/retrospective_", "/store/", "/runner/"],
+    ) {
+        return STORE_RUNNER
+    }
+    if contains_any(
+        test_l,
+        ["local/hirsel_packed_place@", "local/fleet", "fleet@1/", "platform@1/", "places_harness"],
+    ) {
+        return RUNTIME
+    }
+    if contains_any(test_l, ["local/hirsel_compiler@", "compiler-direct-"]) {
+        return CORE
+    }
+    if contains_any(
+        test_l,
+        [
+            "local/hirsel_source@",
+            "local/hirsel_pkg",
+            "local/hirsel_check_library@",
+            "local/hirsel_read_source@",
+        ],
+    ) {
+        return PACKAGING
+    }
+    if contains_any(test_l, ["local/hirsel_guest_eval@", "local/hirsel_evaluate_guest@"]) {
+        return GUEST
+    }
+    if contains_any(test_l, ["local/hirsel_git", "source_tree"]) {
+        return NETWORK
+    }
+    if contains_any(
+        test_l,
+        [
+            "http_parked",
+            "http_desk",
+            "http_seats",
+            "http_client",
+            "websocket",
+            "hirsel_rt_tls",
+            "qns",
+            "wire_autobahn",
+            "wire-finish",
+        ],
+    ) {
+        return QUIC
+    }
+    if string.starts_with(test_l, "local/installed_cli_laws@") {
+        // Staged compiler docs sidecar missing is a host/CI staging issue.
+        if string.contains(line_l, "share/hirsel/docs") {
+            return VERIFY
+        }
+        return NON_CUTOVER
+    }
+    if contains_any(
+        test_l,
+        ["local/stdtests@", "local/hirsel_lsp@", "local/hirsel_cli_args@", "sdk-bindings"],
+    ) {
+        return NON_CUTOVER
+    }
+
+    // 2. Job / step / error-line routing for well-known nightly lanes.
+    if contains_any(job_l, ["fresh-traces", "proofs-tla"])
+        || contains_any(test_l, ["prove a rewrite", "lean checker", "proofs"]) {
+        return PROOFS
+    }
+    if contains_any(test_l, ["live profiles", "profile timeline", "prof-gate"]) {
+        return PROFILE
+    }
+    if contains_any(job_l, ["store crash"])
+        || contains_any(
+            test_l,
+            [
+                "publish to a store",
+                "metadata and store evaluation",
+                "scheduled store laws",
+                "store-chaos",
+                "store_host",
+            ],
+        ) {
+        return STORE_RUNNER
+    }
+    if contains_any(job_l, ["source-differential"]) {
+        return CORE
+    }
+    if contains_any(job_l, ["frontend recovery fuzzing"])
+        || contains_any(test_l, ["full law suites", "diagnostic recovery"]) {
+        return CORE
+    }
+    if contains_any(
+        test_l,
+        [
+            "curl http",
+            "rsa signer",
+            "cryptographic kernels",
+            "edge_latency",
+            "wire_autobahn",
+            "wire-finish",
+        ],
+    ) {
+        return QUIC
+    }
+    if contains_any(
+        test_l,
+        [
+            "fleet holder",
+            "native runtime harness",
+            "native preemption",
+            "packed-place",
+            "packed-programs",
+        ],
+    ) {
+        return RUNTIME
+    }
+    if contains_any(test_l, ["sdk client laws", "installed command laws"]) {
+        if string.contains(line_l, "share/hirsel/docs") {
+            return VERIFY
+        }
+        return NON_CUTOVER
+    }
+    if contains_any(
+        job_l,
+        [
+            "dist /",
+            "seed-build",
+            "compiler /",
+            "plan",
+            "qualified",
+            "join the shards",
+            "name the night",
+        ],
+    ) {
+        return VERIFY
+    }
+    if string.contains(all_l, "hirsel-guest-eval") || string.contains(all_l, "evaluate-guest") {
+        return GUEST
+    }
+    if contains_any(line_l, ["std/", "core/std/"]) {
+        return NON_CUTOVER
+    }
+    // Any unmapped failure goes to Verification and host.
+    VERIFY
+}
+
+fn resolve_nightly_owner(
+    workflow: String,
+    job: String,
+    test: String,
+    first_line: String,
+    roster: String,
+) -> Result[(String, String), String] {
+    let candidate = nightly_owner(workflow, job, test, first_line)
+    if candidate != VERIFY {
+        if let Some(thread) = active_thread(roster, candidate) {
+            return Ok((candidate, thread))
+        }
+    }
+    let Some(verify_thread) = active_thread(roster, VERIFY) else {
+        return Error("no active \(VERIFY) in \(ROSTER_FILE)")
+    }
+    Ok((VERIFY, verify_thread))
+}
+
+fn format_commits_since_pass(commits: Option[u64]) -> String {
+    match commits {
+        Some(n) => "\(n)",
+        None => "unknown (no prior passing run in recent history)",
+    }
+}
+
+fn format_owner_nightly_message(owner_area: String, items: List[OpenNightlyFailure]) -> String {
+    let count = list.len(items)
+    let plural = if count == 1 {
+        "failure"
+    } else {
+        "failures"
+    }
+    let mut out = "Morning nightly \(plural) for \(owner_area) (\(count) new)\n"
+    for item in items {
+        string.push(mut out, "\n- [\(item.workflow)] \(item.job) :: \(item.test)\n")
+        string.push(mut out, "  first failing line: \(item.first_failing_line)\n")
+        string.push(mut out, "  log: \(item.log_link)\n")
+        string.push(
+            mut out, "  commits since last pass: \(format_commits_since_pass(item.commits_since_pass))\n",
+        )
+    }
+    take out
+}
+
+fn lookup_last_run(runs: List[(String, u64)], workflow: String) -> Option[u64] {
+    for (wf, id) in runs {
+        if wf == workflow {
+            return Some(id)
+        }
+    }
+    None
+}
+
+fn upsert_last_run(mut runs: List[(String, u64)], workflow: String, run_id: u64) {
+    for i in 0u64 .. list.len(runs) {
+        if runs[i].0 == workflow {
+            runs[i] = (clone(workflow), run_id)
+            return
+        }
+    }
+    list.push(mut runs, (clone(workflow), run_id))
+}
+
+fn lookup_job_pass(passes: List[(String, String)], key: String) -> Option[String] {
+    for (k, sha) in passes {
+        if k == key {
+            return Some(clone(sha))
+        }
+    }
+    None
+}
+
+fn upsert_job_pass(mut passes: List[(String, String)], key: String, sha: String) {
+    for i in 0u64 .. list.len(passes) {
+        if passes[i].0 == key {
+            passes[i] = (clone(key), clone(sha))
+            return
+        }
+    }
+    list.push(mut passes, (clone(key), clone(sha)))
+}
+
+fn find_open_failure(open: List[OpenNightlyFailure], key: String) -> Option[OpenNightlyFailure] {
+    for item in open {
+        if item.key == key {
+            return Some(clone(item))
+        }
+    }
+    None
+}
+
+fn open_failure_less(a: OpenNightlyFailure, b: OpenNightlyFailure) -> bool {
+    if a.first_seen_at != b.first_seen_at {
+        return a.first_seen_at < b.first_seen_at
+    }
+    a.key < b.key
+}
+
+fn sort_open_failures(mut items: List[OpenNightlyFailure]) {
+    let n = list.len(items)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && open_failure_less(items[j], items[j - 1]) {
+            let tmp = clone(items[j - 1])
+            items[j - 1] = clone(items[j])
+            items[j] = tmp
+            j -= 1
+        }
+    }
+}
+
+fn reconcile_nightly(
+    old: NightlyState,
+    observations: List[WorkflowObservation],
+    roster: String,
+    now: i64,
+) -> Result[NightlyPlan, String] {
+    let mut last_runs = clone(old.last_runs)
+    let mut job_last_pass = clone(old.job_last_pass)
+    let mut observed_workflows: List[String] = []
+    let mut next_open: List[OpenNightlyFailure] = []
+    let mut seen_keys: List[String] = []
+    let mut newly_opened: List[OpenNightlyFailure] = []
+
+    for obs in observations {
+        list.push(mut observed_workflows, clone(obs.workflow))
+        let is_new_run = match lookup_last_run(old.last_runs, obs.workflow) {
+            Some(prev_id) => prev_id != obs.run_id,
+            None => true,
+        }
+        upsert_last_run(mut last_runs, obs.workflow, obs.run_id)
+        for job in obs.passed_jobs {
+            upsert_job_pass(mut job_last_pass, nightly_job_key(obs.workflow, job), obs.head_sha)
+        }
+        for f in obs.failures {
+            let key = nightly_failure_key(f.workflow, f.job, f.test)
+            if list.contains(seen_keys, key) {
+                continue
+            }
+            list.push(mut seen_keys, clone(key))
+            let (
+                owner_area,
+                owner_thread,
+            ) = resolve_nightly_owner(f.workflow, f.job, f.test, f.first_failing_line, roster)?
+            match find_open_failure(old.open_failures, key) {
+                Some(prev) => {
+                    let nights = if is_new_run {
+                        prev.nights_open + 1
+                    } else {
+                        prev.nights_open
+                    }
+                    let updated = OpenNightlyFailure(
+                        key: take key,
+                        workflow: clone(f.workflow),
+                        job: clone(f.job),
+                        test: clone(f.test),
+                        owner_area: take owner_area,
+                        owner_thread: take owner_thread,
+                        first_failing_line: clone(f.first_failing_line),
+                        log_link: clone(f.log_link),
+                        commits_since_pass: f.commits_since_pass,
+                        first_seen_at: prev.first_seen_at,
+                        last_seen_at: now,
+                        nights_open: nights,
+                        last_run_id: f.run_id,
+                        last_job_id: f.job_id,
+                    )
+                    list.push(mut next_open, take updated)
+                },
+                None => {
+                    let created = OpenNightlyFailure(
+                        key: take key,
+                        workflow: clone(f.workflow),
+                        job: clone(f.job),
+                        test: clone(f.test),
+                        owner_area: take owner_area,
+                        owner_thread: take owner_thread,
+                        first_failing_line: clone(f.first_failing_line),
+                        log_link: clone(f.log_link),
+                        commits_since_pass: f.commits_since_pass,
+                        first_seen_at: now,
+                        last_seen_at: now,
+                        nights_open: 1,
+                        last_run_id: f.run_id,
+                        last_job_id: f.job_id,
+                    )
+                    list.push(mut newly_opened, clone(created))
+                    list.push(mut next_open, take created)
+                },
+            }
+        }
+    }
+
+    // Preserve open failures for any workflow that was not observed in this pass,
+    // and count cleared failures for workflows that were observed.
+    let mut cleared_count = 0u64
+    for prev in old.open_failures {
+        if !list.contains(observed_workflows, prev.workflow) {
+            list.push(mut next_open, clone(prev))
+        } else if !list.contains(seen_keys, prev.key) {
+            cleared_count += 1
+        }
+    }
+
+    sort_open_failures(mut next_open)
+    sort_open_failures(mut newly_opened)
+
+    // Group new failures into at most one message per owner thread.
+    let mut owner_groups: List[(String, String, List[OpenNightlyFailure])] = []
+    for item in newly_opened {
+        let mut matched = false
+        for i in 0u64 .. list.len(owner_groups) {
+            if owner_groups[i].1 == item.owner_thread {
+                list.push(mut owner_groups[i].2, clone(item))
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            list.push(
+                mut owner_groups,
+                (clone(item.owner_area), clone(item.owner_thread), [clone(item)]),
+            )
+        }
+    }
+
+    let mut messages: List[OwnerMessage] = []
+    for (area, thread, group) in owner_groups {
+        let count = list.len(group)
+        let text = format_owner_nightly_message(area, group)
+        list.push(
+            mut messages,
+            OwnerMessage(
+                owner_area: clone(area),
+                owner_thread: clone(thread),
+                message: text,
+                count: count,
+            ),
+        )
+    }
+
+    let next_state = NightlyState(
+        updated_at: now,
+        last_runs: take last_runs,
+        job_last_pass: take job_last_pass,
+        open_failures: take next_open,
+    )
+    Ok(NightlyPlan(
+        next: take next_state,
+        messages: take messages,
+        new_count: list.len(newly_opened),
+        cleared_count: cleared_count,
+    ))
+}
+
+fn write_open_failure_json(
+    mut b: std.json.Builder,
+    item: OpenNightlyFailure,
+    include_days: bool,
+    now: i64,
+) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "key", item.key)
+    std.json.builder_field_str(mut b, "workflow", item.workflow)
+    std.json.builder_field_str(mut b, "job", item.job)
+    std.json.builder_field_str(mut b, "test", item.test)
+    std.json.builder_field_str(mut b, "owner_area", item.owner_area)
+    std.json.builder_field_str(mut b, "owner_thread", item.owner_thread)
+    std.json.builder_field_str(mut b, "first_failing_line", item.first_failing_line)
+    std.json.builder_field_str(mut b, "log_link", item.log_link)
+    std.json.builder_field_opt_u64(mut b, "commits_since_pass", item.commits_since_pass)
+    std.json.builder_field_i64(mut b, "first_seen_at", item.first_seen_at)
+    std.json.builder_field_i64(mut b, "last_seen_at", item.last_seen_at)
+    std.json.builder_field_u64(mut b, "nights_open", item.nights_open)
+    if include_days {
+        std.json.builder_field_u64(mut b, "days_open", days_open(item.first_seen_at, now))
+    }
+    std.json.builder_field_u64(mut b, "last_run_id", item.last_run_id)
+    std.json.builder_field_u64(mut b, "last_job_id", item.last_job_id)
+    std.json.end_object(mut b)
+}
+
+fn encode_nightly_state(state: NightlyState) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "schema", 1)
+    std.json.builder_field_i64(mut b, "updated_at", state.updated_at)
+    std.json.builder_field_array(mut b, "last_runs")
+    for (wf, run_id) in state.last_runs {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "workflow", wf)
+        std.json.builder_field_u64(mut b, "run_id", run_id)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_array(mut b, "job_last_pass")
+    for (job_key, sha) in state.job_last_pass {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "job_key", job_key)
+        std.json.builder_field_str(mut b, "sha", sha)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_array(mut b, "open_failures")
+    for item in state.open_failures {
+        write_open_failure_json(mut b, item, false, 0)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn decode_nightly_state(raw: String) -> Result[NightlyState, String] {
+    let mut last_runs: List[(String, u64)] = []
+    let mut job_last_pass: List[(String, String)] = []
+    let mut open_failures: List[OpenNightlyFailure] = []
+    let mut updated_at = 0i64
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid nightly-state.json"
+        updated_at = std.json.i64_field(doc, "updated_at") ?=> |_| "invalid nightly updated_at"
+        let Ok(Arr(runs)) = std.json.array_field(doc, "last_runs") else {
+            return Error("missing nightly last_runs")
+        }
+        for row in runs {
+            let wf = std.json.text_field(row, "workflow") ?=> |_| "invalid last_runs workflow"
+            let run_id = std.json.u64_field(row, "run_id") ?=> |_| "invalid last_runs run_id"
+            list.push(mut last_runs, (wf, run_id))
+        }
+        if let Ok(Arr(passes)) = std.json.array_field(doc, "job_last_pass") {
+            for row in passes {
+                let key = std.json.text_field(row, "job_key") ?=> |_| "invalid job_last_pass key"
+                let sha = std.json.text_field(row, "sha") ?=> |_| "invalid job_last_pass sha"
+                list.push(mut job_last_pass, (key, sha))
+            }
+        }
+        let Ok(Arr(open)) = std.json.array_field(doc, "open_failures") else {
+            return Error("missing nightly open_failures")
+        }
+        for row in open {
+            let key = std.json.text_field(row, "key") ?=> |_| "invalid open failure key"
+            let workflow = std.json.text_field(row, "workflow")
+                ?=> |_| "invalid open failure workflow"
+            let job = std.json.text_field(row, "job") ?=> |_| "invalid open failure job"
+            let test = std.json.text_field(row, "test") ?=> |_| "invalid open failure test"
+            let owner_area = std.json.text_field(row, "owner_area")
+                ?=> |_| "invalid open failure owner_area"
+            let owner_thread = std.json.text_field(row, "owner_thread")
+                ?=> |_| "invalid open failure owner_thread"
+            let first_failing_line = std.json.text_field(row, "first_failing_line")
+                ?=> |_| "invalid open failure first_failing_line"
+            let log_link = std.json.text_field(row, "log_link")
+                ?=> |_| "invalid open failure log_link"
+            let commits_since_pass = std.json.opt_u64_field(row, "commits_since_pass")
+                ?=> |_| "invalid open failure commits_since_pass"
+            let first_seen_at = std.json.i64_field(row, "first_seen_at")
+                ?=> |_| "invalid open failure first_seen_at"
+            let last_seen_at = std.json.i64_field(row, "last_seen_at")
+                ?=> |_| "invalid open failure last_seen_at"
+            let nights_open = std.json.u64_field(row, "nights_open")
+                ?=> |_| "invalid open failure nights_open"
+            let last_run_id = std.json.u64_field(row, "last_run_id")
+                ?=> |_| "invalid open failure last_run_id"
+            let last_job_id = std.json.u64_field(row, "last_job_id")
+                ?=> |_| "invalid open failure last_job_id"
+            list.push(
+                mut open_failures,
+                OpenNightlyFailure(
+                    key: key,
+                    workflow: workflow,
+                    job: job,
+                    test: test,
+                    owner_area: owner_area,
+                    owner_thread: owner_thread,
+                    first_failing_line: first_failing_line,
+                    log_link: log_link,
+                    commits_since_pass: commits_since_pass,
+                    first_seen_at: first_seen_at,
+                    last_seen_at: last_seen_at,
+                    nights_open: nights_open,
+                    last_run_id: last_run_id,
+                    last_job_id: last_job_id,
+                ),
+            )
+        }
+    }
+    Ok(NightlyState(
+        updated_at: updated_at,
+        last_runs: take last_runs,
+        job_last_pass: take job_last_pass,
+        open_failures: take open_failures,
+    ))
+}
+
+fn encode_nightly_audit(state: NightlyState, now: i64) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "schema", 1)
+    std.json.builder_field_i64(mut b, "updated_at", state.updated_at)
+    std.json.builder_field_i64(mut b, "evaluated_at", now)
+    std.json.builder_field_u64(mut b, "open_count", list.len(state.open_failures))
+    std.json.builder_field_array(mut b, "open_failures")
+    for item in state.open_failures {
+        write_open_failure_json(mut b, item, true, now)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn format_nightly_audit_text(state: NightlyState, now: i64) -> String {
+    let count = list.len(state.open_failures)
+    let mut out = "Open nightly failures: \(count)\n"
+    for item in state.open_failures {
+        let d = days_open(item.first_seen_at, now)
+        let n_label = if item.nights_open == 1 {
+            "1 night"
+        } else {
+            "\(item.nights_open) nights"
+        }
+        string.push(
+            mut out, "- [\(n_label), \(d)d] \(item.owner_area) | \(item.workflow) | \(item.job) :: \(item.test) | commits since pass: \(format_commits_since_pass(item.commits_since_pass)) | \(item.log_link)\n",
+        )
+    }
+    take out
+}
+
+fn load_nightly_state(root: Dir) -> Result[NightlyState, String] waits {
+    let mut raw = string.new()
+    match std.file.read_string(root, mut raw, NIGHTLY_STATE_FILE) {
+        Ok(()) => decode_nightly_state(raw),
+        Error(Io(NotFound)) => Ok(empty_nightly_state()),
+        Error(
+            std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
+                | std.file.NotUtf8
+                | std.file.WrongKind(..),
+        ) => Error("cannot read \(NIGHTLY_STATE_FILE)"),
+    }
+}
+
+fn run_gh_log(h: Host, args: List[String]) -> Result[String, String] waits {
+    let mut argv: List[Bytes] = [b"gh"]
+    for arg in args {
+        list.push(mut argv, clone(string.as_bytes(arg)))
+    }
+    let launch = Launch(
+        program: "gh",
+        args: take argv,
+        env: [],
+        dir: "checkout",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let until = At(h.clock, std.clock.deadline_after_ms(host.mono_ns(h.clock), 60000))
+    let reply = std.exec.output(h.tasks, h.x, launch, bytes 16777216, bytes 4194304, until)
+        ?=> |_| "gh log launch or timeout failure"
+    let Exited(status) = reply.termination else {
+        return Error("gh terminated by signal")
+    }
+    if status != 0 {
+        return Error("gh run view --log-failed exited \(status)")
+    }
+    Ok(string.lossy_utf8(reply.stdout.data))
+}
+
+fn commits_between(h: Host, base_sha: String, head_sha: String) -> Option[u64] waits {
+    if base_sha == "" || head_sha == "" {
+        return None
+    }
+    if base_sha == head_sha {
+        return Some(0u64)
+    }
+    let Ok(reply) = run(h, "git", ["rev-list", "--count", "\(base_sha)..\(head_sha)"]) else {
+        return None
+    }
+    if reply.code != 0 {
+        return None
+    }
+    match int.parse_uint(string.trim(reply.out), 10) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn find_job_last_pass_sha(
+    h: Host,
+    workflow: String,
+    job_name: String,
+    runs: List[NightlyRun],
+    mut history_cache: List[(u64, List[NightlyJob])],
+    old_passes: List[(String, String)],
+) -> Option[String] waits {
+    let n = list.len(runs)
+    let mut inspected = 0u64
+    for i in 1u64 .. n {
+        let r = view runs[i]
+        if r.conclusion == "success" {
+            return Some(clone(r.head_sha))
+        }
+        if inspected < NIGHTLY_JOB_HISTORY_LOOKBACK {
+            inspected += 1
+            let mut cached: Option[List[NightlyJob]] = None
+            for (rid, jobs) in history_cache {
+                if rid == r.database_id {
+                    cached = Some(clone(jobs))
+                    break
+                }
+            }
+            let jobs = match take cached {
+                Some(list_jobs) => list_jobs,
+                None => {
+                    match checked(
+                        h,
+                        "gh",
+                        ["run", "view", "\(r.database_id)", "-R", NIGHTLY_REPO, "--json", "jobs"],
+                    ) {
+                        Ok(raw) => match parse_run_jobs(raw) {
+                            Ok(parsed) => {
+                                list.push(mut history_cache, (r.database_id, clone(parsed)))
+                                parsed
+                            },
+                            Error(_) => [],
+                        },
+                        Error(_) => [],
+                    }
+                },
+            }
+            for j in jobs {
+                if j.name == job_name && j.conclusion == "success" {
+                    return Some(clone(r.head_sha))
+                }
+            }
+        }
+    }
+    lookup_job_pass(old_passes, nightly_job_key(workflow, job_name))
+}
+
+fn observe_workflow(
+    h: Host,
+    workflow: String,
+    old_passes: List[(String, String)],
+) -> Result[Option[WorkflowObservation], String] waits {
+    let raw_runs = checked(
+        h,
+        "gh",
+        [
+            "run",
+            "list",
+            "-R",
+            NIGHTLY_REPO,
+            "--workflow",
+            clone(workflow),
+            "--branch",
+            "main",
+            "--status",
+            "completed",
+            "--limit",
+            NIGHTLY_RUN_LIMIT,
+            "--json",
+            "databaseId,conclusion,headSha",
+        ],
+    )?
+    let parsed_runs = parse_run_list(raw_runs)?
+    let mut runs: List[NightlyRun] = []
+    for r in parsed_runs {
+        if r.conclusion != "cancelled" && r.conclusion != "skipped" {
+            list.push(mut runs, clone(r))
+        }
+    }
+    if list.is_empty(runs) {
+        log(h, "nightly \(workflow): no completed runs on main")
+        return Ok(None)
+    }
+    let latest = view runs[0]
+    let raw_jobs = checked(
+        h,
+        "gh",
+        ["run", "view", "\(latest.database_id)", "-R", NIGHTLY_REPO, "--json", "jobs"],
+    )?
+    let jobs = parse_run_jobs(raw_jobs)?
+    let mut passed_jobs: List[String] = []
+    let mut failures: List[NightlyFailure] = []
+    let mut history_cache: List[(u64, List[NightlyJob])] = []
+
+    for job in jobs {
+        if job.conclusion == "success" {
+            list.push(mut passed_jobs, clone(job.name))
+            continue
+        }
+        if !is_job_failure_conclusion(job.conclusion) {
+            continue
+        }
+        let pass_sha = find_job_last_pass_sha(
+            h,
+            workflow,
+            job.name,
+            runs,
+            mut history_cache,
+            old_passes,
+        )
+        let commits = match pass_sha {
+            Some(sha) => commits_between(h, sha, latest.head_sha),
+            None => None,
+        }
+        let log_link = nightly_log_link(latest.database_id, job.database_id)
+        let extracted = match run_gh_log(
+            h,
+            [
+                "run",
+                "view", "\(latest.database_id)",
+                "-R",
+                NIGHTLY_REPO,
+                "--job", "\(job.database_id)",
+                "--log-failed",
+            ],
+        ) {
+            Ok(raw_log) => parse_job_log(job.name, job.failed_steps, raw_log),
+            Error(why) => {
+                let step = if list.is_empty(job.failed_steps) {
+                    clone(job.name)
+                } else {
+                    clone(job.failed_steps[0])
+                }
+                [(step, why)]
+            },
+        }
+        for (test_name, first_line) in extracted {
+            list.push(
+                mut failures,
+                NightlyFailure(
+                    workflow: clone(workflow),
+                    job: clone(job.name),
+                    test: clone(test_name),
+                    first_failing_line: clone(first_line),
+                    log_link: clone(log_link),
+                    commits_since_pass: commits,
+                    run_id: latest.database_id,
+                    job_id: job.database_id,
+                ),
+            )
+        }
+    }
+
+    log(
+        h, "nightly \(workflow) run \(latest.database_id) (\(latest.conclusion)): passed \(list.len(passed_jobs)), failure items \(list.len(failures))",
+    )
+    Ok(Some(WorkflowObservation(
+        workflow: clone(workflow),
+        run_id: latest.database_id,
+        head_sha: clone(latest.head_sha),
+        passed_jobs: take passed_jobs,
+        failures: take failures,
+    )))
+}
+
+fn nightly_locked(h: Host, now: i64) -> Result[(), String] waits {
+    git(h, ["fetch", "--quiet", "origin", "main"])?
+    let old = load_nightly_state(h.root)?
+    let roster = read_roster(h)?
+    let mut observations: List[WorkflowObservation] = []
+    for wf in nightly_workflows() {
+        match observe_workflow(h, wf, old.job_last_pass) {
+            Ok(Some(obs)) => list.push(mut observations, take obs),
+            Ok(None) => (),
+            Error(why) => log(h, "nightly \(wf) skipped due to query error: \(why)"),
+        }
+    }
+    if list.is_empty(observations) {
+        return Error("nightly: could not observe any completed workflow run")
+    }
+    let plan = reconcile_nightly(old, observations, roster, now)?
+    log(
+        h, "nightly open \(list.len(plan.next.open_failures)), new \(plan.new_count), cleared \(plan.cleared_count), owner messages \(list.len(plan.messages))",
+    )
+    for msg in plan.messages {
+        notify(h, [clone(msg.owner_thread)], msg.message)?
+    }
+    let audit_json = encode_nightly_audit(plan.next, now)
+    if h.dry {
+        log(h, "dry-run nightly audit\n\(format_nightly_audit_text(plan.next, now))")
+    } else {
+        std.file.replace(
+            h.root,
+            NIGHTLY_STATE_FILE,
+            string.as_bytes(encode_nightly_state(plan.next)),
+        )
+            ?=> |_| "cannot replace \(NIGHTLY_STATE_FILE)"
+        std.file.replace(h.root, NIGHTLY_AUDIT_FILE, string.as_bytes("\(audit_json)\n"))
+            ?=> |_| "cannot replace \(NIGHTLY_AUDIT_FILE)"
+    }
+    Ok(())
+}
+
+pub fn nightly(
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+    clock: Clock,
+    now: i64,
+    dry: bool,
+) -> Result[(), Exit] waits {
+    let h = Host(
+        tasks: tasks,
+        x: x,
+        clock: clock,
+        out: out,
+        root: root,
+        dry: dry,
+        probe_until: std.clock.deadline_after_ms(host.mono_ns(clock), 300000),
+    )
+    let Ok(take f) = std.file.open(root, NIGHTLY_LOCK_FILE, ReadWrite) else {
+        log(h, "cannot open \(NIGHTLY_LOCK_FILE)");
+        return Error(Exit(status: 1))
+    }
+    let lock = match std.file.try_lock(take f) {
+        Ok(take l) => take l,
+        Error(Held(_)) => return Ok(()),
+        Error(std.file.Io(..) | std.file.Capacity(..)) => {
+            log(h, "cannot lock \(NIGHTLY_LOCK_FILE)");
+            return Error(Exit(status: 1))
+        },
+    }
+    let result = nightly_locked(h, now)
+    let _ = std.file.unlock(take lock)
+    if let Error(e) = result {
+        let _ = stderr.write(err, "soundness \(e)\n");
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
+
+pub fn audit(
+    out: Stdout,
+    err: Stderr,
+    root: Dir,
+    now: i64,
+    as_json: bool,
+) -> Result[(), Exit] waits {
+    let state = match load_nightly_state(root) {
+        Ok(s) => s,
+        Error(e) => {
+            let _ = stderr.write(err, "soundness \(e)\n")
+            return Error(Exit(status: 1))
+        },
+    }
+    let body = if as_json {
+        "\(encode_nightly_audit(state, now))\n"
+    } else {
+        format_nightly_audit_text(state, now)
+    }
+    stdout.write(out, body) ?=> |_| Exit(status: 74)
+    Ok(())
+}
