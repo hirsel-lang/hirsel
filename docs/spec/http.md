@@ -484,10 +484,12 @@ supervisor holds the first socket that has bytes and no room, and takes no other
 until it has started that one's task. It tries when a task ends and every 50 ms. A socket whose
 bytes arrived before the supervisor looked at its deadline is served however long it then
 waits, and `first_head_ms` or `head_ms` starts anew with its task. While a socket is held, a
-connection gives up its task as soon as it is idle. While three quarters of the tasks the budget has room for run, it
-does so after 100 ms. To the overload limit of HTTP-1 a held socket is a standing queue. When
-the server sheds load, or when no other task runs, a connection without room gets the 503 of
-HTTP-12 and closes.
+connection gives up its task as soon as it is idle. It does so too while more sockets are open than
+the budget has room for tasks, and while a crowd of new sockets still waits for first answers.
+Connections that have been answered and wake together are no such crowd. While three quarters of the
+tasks the budget has room for run, it does so after 100 ms. To the overload limit of HTTP-1 a held
+socket is a standing queue. When the server sheds load, or when no other task runs, a connection
+without room gets the 503 of HTTP-12 and closes.
 
 ### HTTP-8: One handler at a time, and the pipelining allowance
 
