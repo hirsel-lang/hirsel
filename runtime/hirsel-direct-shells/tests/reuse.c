@@ -814,6 +814,53 @@ static void wake_order(Context *ctx) {
     for (unsigned i = 0; i <= Bells; ++i) assert(order[i] == i);
 }
 
+enum { ChainTurns = 4096, ChainBound = 1024 };
+static HirselCoreChannelNew chain[2];
+static unsigned chain_turns, chain_heard;
+
+static uint8_t hear_beside(Context *ctx, void *result, void *input) {
+    (void)input;
+    assert(hirsel_core_receive(ctx, bell[0].receiver, result, 0).transferred);
+    chain_heard = chain_turns;
+    return 0;
+}
+
+static uint8_t chain_end(Context *ctx, void *result, void *input) {
+    Word end = *(Word *)input, value = 0;
+    for (Word i = 0; i < ChainTurns; ++i) {
+        if (end) assert(hirsel_core_receive(ctx, chain[1].receiver, &value, 0).transferred);
+        ++chain_turns;
+        assert(!hirsel_core_send(ctx, chain[!end].sender, &i, 0).status);
+        if (!end && i == 8) {
+            chain_turns = 0;
+            assert(!hirsel_core_send(ctx, bell[0].sender, &i, 0).status);
+        }
+        if (!end) assert(hirsel_core_receive(ctx, chain[0].receiver, &value, 0).transferred);
+    }
+    *(Word *)result = value;
+    return 0;
+}
+
+// Two fibers that always wake each other cannot keep a third, also woken, waiting.
+static void chain_gives_way(Context *ctx) {
+    HirselCoreValueLayout word = {8, 8, 8, NULL};
+    HirselCoreChannelNew *all[] = {&chain[0], &chain[1], &bell[0]};
+    for (unsigned i = 0; i < 3; ++i) *all[i] = hirsel_core_channel_new(ctx, 1, word, 0);
+    chain_heard = ChainTurns * 2;
+    HirselCoreTask *third = spawn_limited(ctx, hear_beside, 0, 4096);
+    HirselCoreTask *ends[] = {spawn_limited(ctx, chain_end, 0, 4096), spawn_limited(ctx, chain_end, 1, 4096)};
+    assert(join(ctx, third) == 8);
+    for (unsigned i = 0; i < 2; ++i) assert(join(ctx, ends[i]) == ChainTurns - 1);
+    if (chain_heard > ChainBound) {
+        fprintf(stderr, "chain_gives_way: heard after %u turns (want <= %u)\n", chain_heard, ChainBound);
+        abort();
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        hirsel_core_sender_drop(all[i]->sender);
+        assert(!hirsel_core_receiver_drop(ctx, all[i]->receiver));
+    }
+}
+
 static uint8_t send_buffer(Context *ctx, void *result, void *input) {
     Word buffer[] = {(Word)"data", 4, 0};
     HirselCoreConnSend r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, buffer, 0, true);
@@ -1333,6 +1380,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     waiter_sweep(ctx);
     busy_siblings(ctx);
     wake_order(ctx);
+    chain_gives_way(ctx);
     staggered_timers(ctx);
     busy_descriptors(ctx);
     budget_wait(ctx);
