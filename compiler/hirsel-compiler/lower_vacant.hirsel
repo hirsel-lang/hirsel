@@ -177,6 +177,16 @@ fn vc_any(bits: List[u64], from: u64, count: u64) -> bool {
     false
 }
 
+// `vc_any` for those of the bits that lie in `low .. high`.
+fn vc_any_within(bits: List[u64], from: u64, count: u64, low: u64, high: u64) -> bool {
+    for i in order.max(from, low) .. order.min(from + count, high) {
+        if rs_has_bit(bits, 0, i) {
+            return true
+        }
+    }
+    false
+}
+
 // The bits of the `n` slots from `slot` down: the first, how many, and whether they take in
 // every word that shares the last bit of the group.
 fn vc_span(v: VacantBits, slot: u64, n: u64) -> (u64, u64, bool) {
@@ -2572,15 +2582,16 @@ fn vc_meet(
     mut visited: List[bool],
     t: u64,
     cur: List[u64],
-    nw: u64,
+    words: List[u64],
     mut changed: bool,
 ) {
     let mut hit = !visited[t]
     visited[t] = true
-    for w in 0u64 .. nw {
-        let next = into[t * nw + w] & cur[w]
-        if next != into[t * nw + w] {
-            into[t * nw + w] = next
+    let row = t * list.len(words)
+    for w in 0u64 .. list.len(words) {
+        let next = into[row + w] & cur[words[w]]
+        if next != into[row + w] {
+            into[row + w] = next
             hit = true
         }
     }
@@ -2644,6 +2655,66 @@ fn vc_sum_word_is_req(v: VacantBits, g: u64, word: u64, inline_opt: bool, req: L
     true
 }
 
+// How many bits `vc_emptied` and `vc_unread` follow at a time, so that their rows grow with the
+// blocks alone.
+const VC_BATCH_BITS: u64 = 2048
+
+// The groups that copies link, as the lowest group of each set.
+fn vc_linked(ng: u64, effects: List[VacantEffect], bit_group: List[u64]) -> List[u64] {
+    let mut root: List[u64] = ir.empty_list()
+    for g in 0u64 .. ng {
+        ir.push(mut root, g)
+    }
+    for e in effects {
+        if e.kind != VC_COPY || bit_group[e.from] == VC_NONE || bit_group[e.count] == VC_NONE {
+            continue
+        }
+        let mut x = bit_group[e.from]
+        let mut y = bit_group[e.count]
+        while root[x] != x {
+            root[x] = root[root[x]]
+            x = root[x]
+        }
+        while root[y] != y {
+            root[y] = root[root[y]]
+            y = root[y]
+        }
+        if x < y {
+            root[y] = x
+        } else {
+            root[x] = y
+        }
+    }
+    // A root is never above its members, so the one before is settled.
+    for g in 0u64 .. ng {
+        root[g] = root[root[g]]
+    }
+    root
+}
+
+// The group `e` acts on, for the effects `vc_emptied` follows in one group.
+fn vc_effect_group(
+    v: VacantBits,
+    u: SlotUse,
+    rels: List[SlotRelease],
+    bit_group: List[u64],
+    e: VacantEffect,
+) -> u64 {
+    if e.kind == VC_ZERO
+        || e.kind == VC_CLEAR
+        || e.kind == VC_WRITE
+        || e.kind == VC_COPY
+        || e.kind == VC_SPOIL {
+        bit_group[e.from]
+    } else if e.kind == VC_FILL {
+        v.group[int.widen(u.fills[e.from].slot)]
+    } else if e.kind == VC_RELEASE {
+        v.group[int.widen(rels[e.from].slot)]
+    } else {
+        VC_NONE
+    }
+}
+
 // For each row of `rels`, whether every path to it leaves nothing for it to free.
 fn vc_emptied(
     b: ir.Body,
@@ -2663,21 +2734,167 @@ fn vc_emptied(
 ) -> List[bool] {
     let mut out: List[bool] = ir.empty_list()
     ir.fill(mut out, list.len(rels), false)
+    let ng = list.len(v.first)
+    let mut freed: List[bool] = ir.empty_list()
+    ir.fill(mut freed, ng, false)
     let mut any = false
     for i in 0u64 .. list.len(kind) {
-        if kind[i] != VC_NONE && !v.escaped[v.group[int.widen(rels[i].slot)]] {
-            any = true
+        if kind[i] != VC_NONE {
+            let g = v.group[int.widen(rels[i].slot)]
+            if !v.escaped[g] {
+                freed[g] = true
+                any = true
+            }
         }
     }
     if !any {
         return out
     }
-    let nb = list.len(b.blocks)
+    let order = vc_rpo(b, effects, starts)
     let nw = (total_bits + 63) / 64
-    if nb == 0 || nw > 1048576 / nb {
+    let mut words: List[u64] = ir.empty_list()
+    if total_bits <= VC_BATCH_BITS {
+        for w in 0u64 .. nw {
+            ir.push(mut words, w)
+        }
+        vc_emptied_batch(
+            b,
+            v,
+            u,
+            rels,
+            known,
+            kind,
+            bit_group,
+            sum_base,
+            sum_kind,
+            sum_inline_opt,
+            sum_zero_plain,
+            nw,
+            order,
+            words,
+            effects,
+            starts,
+            mut out,
+        )
         return out
     }
-    let order = vc_rpo(b, effects, starts)
+    // Only a copy takes the state of one group to another, so each linked set has its own answer.
+    let root = vc_linked(ng, effects, bit_group)
+    let mut size: List[u64] = ir.empty_list()
+    let mut wanted: List[bool] = ir.empty_list()
+    let mut batch: List[u64] = ir.empty_list()
+    ir.fill(mut size, ng, 0)
+    ir.fill(mut wanted, ng, false)
+    ir.fill(mut batch, ng, VC_NONE)
+    let mut members: List[u64] = ir.empty_list()
+    for x in 0u64 .. v.count {
+        let g = bit_group[x]
+        if g == VC_NONE || v.first[g] != x {
+            continue
+        }
+        ir.push(mut members, g)
+        size[root[g]] += 4 * (v.rest[g] + 1 - x) + 2
+        wanted[root[g]] = wanted[root[g]] || freed[g]
+    }
+    let mut batches = 0u64
+    let mut used = 0u64
+    for g in members {
+        let r = root[g]
+        if !wanted[r] || batch[r] != VC_NONE {
+            continue
+        }
+        if batches == 0 || used + size[r] > VC_BATCH_BITS {
+            batches += 1
+            used = 0
+        }
+        batch[r] = batches - 1
+        used += size[r]
+    }
+    let mut spans: List[(u64, u64)] = ir.empty_list()
+    for g in members {
+        let n = batch[root[g]]
+        if n == VC_NONE {
+            continue
+        }
+        for w in v.first[g] / 16 .. v.rest[g] / 16 + 1 {
+            ir.push(mut spans, (n, w))
+        }
+        if sum_base[g] != VC_NONE {
+            ir.push(mut spans, (n, sum_base[g] / 64))
+            ir.push(mut spans, (n, (sum_base[g] + 1) / 64))
+        }
+    }
+    list.sort_ordered(mut spans)
+    let mut at = 0u64
+    let mut own: List[VacantEffect] = ir.empty_list()
+    let mut own_starts: List[u64] = ir.empty_list()
+    for n in 0u64 .. batches {
+        ir.clear(mut words)
+        while at < list.len(spans) && spans[at].0 == n {
+            if at == 0 || spans[at - 1] != spans[at] {
+                ir.push(mut words, spans[at].1)
+            }
+            at += 1
+        }
+        ir.clear(mut own)
+        ir.clear(mut own_starts)
+        for t in 0u64 .. list.len(b.blocks) {
+            ir.push(mut own_starts, list.len(own))
+            for i in starts[t] .. starts[t + 1] {
+                let e = effects[i]
+                let g = vc_effect_group(v, u, rels, bit_group, e)
+                if e.kind == VC_FAIL || g != VC_NONE && batch[root[g]] == n {
+                    ir.push(mut own, e)
+                }
+            }
+        }
+        ir.push(mut own_starts, list.len(own))
+        vc_emptied_batch(
+            b,
+            v,
+            u,
+            rels,
+            known,
+            kind,
+            bit_group,
+            sum_base,
+            sum_kind,
+            sum_inline_opt,
+            sum_zero_plain,
+            nw,
+            order,
+            words,
+            own,
+            own_starts,
+            mut out,
+        )
+    }
+    out
+}
+
+// `vc_emptied` for the groups that `effects` act on, whose bits lie in `words` of the `nw`.
+// Other groups may share those words, but nothing here reads their bits.
+fn vc_emptied_batch(
+    b: ir.Body,
+    v: VacantBits,
+    u: SlotUse,
+    rels: List[SlotRelease],
+    known: VacantTypes,
+    kind: List[u64],
+    bit_group: List[u64],
+    sum_base: List[u64],
+    sum_kind: List[u64],
+    sum_inline_opt: List[bool],
+    sum_zero_plain: List[bool],
+    nw: u64,
+    order: List[u64],
+    words: List[u64],
+    effects: List[VacantEffect],
+    starts: List[u64],
+    mut out: List[bool],
+) {
+    let nb = list.len(b.blocks)
+    let row = list.len(words)
     let mut has_rel: List[bool] = ir.empty_list()
     ir.fill(mut has_rel, nb, false)
     for t in order {
@@ -2689,8 +2906,8 @@ fn vc_emptied(
         }
     }
     let mut into: List[u64] = ir.empty_list()
-    ir.fill(mut into, nb * nw, 18446744073709551615)
-    for w in 0u64 .. nw {
+    ir.fill(mut into, nb * row, 18446744073709551615)
+    for w in 0u64 .. row {
         into[w] = 0
     }
     let mut dirty: List[bool] = ir.empty_list()
@@ -2718,8 +2935,8 @@ fn vc_emptied(
                 }
                 dirty[t] = false
             }
-            for w in 0u64 .. nw {
-                cur[w] = into[t * nw + w]
+            for w in 0u64 .. row {
+                cur[words[w]] = into[t * row + w]
             }
             for i in starts[t] .. starts[t + 1] {
                 let e = effects[i]
@@ -2811,7 +3028,7 @@ fn vc_emptied(
                     }
                 } else if e.kind == VC_FAIL {
                     if !last {
-                        vc_meet(mut into, mut dirty, mut visited, e.from, cur, nw, mut changed)
+                        vc_meet(mut into, mut dirty, mut visited, e.from, cur, words, mut changed)
                     }
                 } else if e.kind == VC_FILL {
                     let f = u.fills[e.from]
@@ -2877,12 +3094,11 @@ fn vc_emptied(
                 ir.clear(mut next)
                 ir.successors(b, t, mut next)
                 for s in next {
-                    vc_meet(mut into, mut dirty, mut visited, s, cur, nw, mut changed)
+                    vc_meet(mut into, mut dirty, mut visited, s, cur, words, mut changed)
                 }
             }
         }
     }
-    out
 }
 
 // For each effect, whether it clears words that no path reads before it writes them again.
@@ -2900,10 +3116,10 @@ fn vc_unread(
     let nw = (v.count + 63) / 64
     let mut out: List[bool] = ir.empty_list()
     ir.fill(mut out, list.len(effects), false)
-    if list.is_empty(u.clears) && list.is_empty(u.fills) || nb == 0 || nw > 1048576 / nb {
+    if list.is_empty(u.clears) && list.is_empty(u.fills) || nb == 0 {
         return out
     }
-    let order = vc_rpo(b, effects, starts)
+    let rpo = vc_rpo(b, effects, starts)
     let mut exposed: List[bool] = ir.empty_list()
     ir.fill(mut exposed, v.count, false)
     for g in 0u64 .. list.len(v.escaped) {
@@ -2913,8 +3129,47 @@ fn vc_unread(
             }
         }
     }
+    for t in rpo {
+        for i in starts[t] .. starts[t + 1] {
+            let e = effects[i]
+            if e.kind == VC_CLEAR {
+                out[i] = !exposed[e.from]
+            } else if e.kind == VC_FILL {
+                out[i] = !exposed[v.rest[v.group[int.widen(u.fills[e.from].slot)]]]
+            }
+        }
+    }
+    // The bits have nothing to do with each other, so a batch of words has its own answer.
+    let mut from = 0u64
+    while from < nw {
+        let n = order.min(nw - from, VC_BATCH_BITS / 64)
+        vc_unread_batch(b, v, u, rels, known, kind, effects, starts, rpo, nw, from, n, mut out)
+        from += n
+    }
+    out
+}
+
+// `vc_unread` for the bits in the `row` words from `low`: clears `out` where a path reads one.
+fn vc_unread_batch(
+    b: ir.Body,
+    v: VacantBits,
+    u: SlotUse,
+    rels: List[SlotRelease],
+    known: VacantTypes,
+    kind: List[u64],
+    effects: List[VacantEffect],
+    starts: List[u64],
+    rpo: List[u64],
+    nw: u64,
+    low: u64,
+    row: u64,
+    mut out: List[bool],
+) {
+    let first = 64 * low
+    let end = first + 64 * row
     let mut live: List[u64] = ir.empty_list()
-    ir.fill(mut live, nb * nw, 0)
+    ir.fill(mut live, list.len(b.blocks) * row, 0)
+    // Bits outside the batch are set here too, but nothing reads them.
     let mut cur: List[u64] = ir.empty_list()
     ir.fill(mut cur, nw, 0)
     let mut next: List[u64] = ir.empty_list()
@@ -2923,17 +3178,17 @@ fn vc_unread(
     while changed || !last {
         last = !changed
         changed = false
-        let mut back = list.len(order)
+        let mut back = list.len(rpo)
         while back > 0 {
             back -= 1
-            let t = order[back]
-            for w in 0u64 .. nw {
-                cur[w] = 0
+            let t = rpo[back]
+            for w in 0u64 .. row {
+                cur[low + w] = 0
             }
             ir.clear(mut next)
             ir.successors(b, t, mut next)
             for s in next {
-                rs_or_slice(mut cur, 0, live, s * nw, nw)
+                rs_or_slice(mut cur, low, live, s * row, row)
             }
             let mut i = starts[t + 1]
             while i > starts[t] {
@@ -2946,20 +3201,22 @@ fn vc_unread(
                 } else if e.kind == VC_COPY {
                     vc_set(mut cur, e.from, 1, false)
                 } else if e.kind == VC_CLEAR {
-                    if last {
-                        out[i] = !rs_has_bit(cur, 0, e.from) && !exposed[e.from]
+                    if last && vc_any_within(cur, e.from, 1, first, end) {
+                        out[i] = false
                     }
                     vc_set(mut cur, e.from, 1, false)
                 } else if e.kind == VC_FAIL {
-                    rs_or_slice(mut cur, 0, live, e.from * nw, nw)
+                    rs_or_slice(mut cur, low, live, e.from * row, row)
                 } else if e.kind == VC_FILL {
                     let f = u.fills[e.from]
                     let (from, count, all) = vc_span(v, int.widen(f.slot), f.words)
                     let rest = v.rest[v.group[int.widen(f.slot)]]
-                    if last {
-                        out[
-                            i
-                        ] = !vc_any(cur, from, count) && !rs_has_bit(cur, 0, rest) && !exposed[rest]
+                    if last
+                        && (
+                            vc_any_within(cur, from, count, first, end)
+                                || vc_any_within(cur, rest, 1, first, end)
+                        ) {
+                        out[i] = false
                     }
                     vc_set(mut cur, from, count, false)
                     if all {
@@ -2983,15 +3240,14 @@ fn vc_unread(
                     }
                 }
             }
-            for w in 0u64 .. nw {
-                if live[t * nw + w] != cur[w] {
-                    live[t * nw + w] = cur[w]
+            for w in 0u64 .. row {
+                if live[t * row + w] != cur[low + w] {
+                    live[t * row + w] = cur[low + w]
                     changed = true
                 }
             }
         }
     }
-    out
 }
 
 fn forwarded(
