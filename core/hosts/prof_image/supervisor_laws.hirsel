@@ -1237,6 +1237,7 @@ fn encode_source_request(
     file: String,
     digest: Option[String],
     lines: List[u32],
+    stale: bool,
 ) -> Bytes {
     let hprof = hprof_format.encode(p)
     let mut out = std.wire.new(int.U64_MAX)
@@ -1251,7 +1252,7 @@ fn encode_source_request(
         },
         None => result.unwrap(std.wire.put_bool(mut out, false)),
     }
-    result.unwrap(std.wire.put_bool(mut out, false))
+    result.unwrap(std.wire.put_bool(mut out, stale))
     result.unwrap(std.wire.put_le::[u32](mut out, int.truncate(list.len(lines))))
     for line in lines {
         result.unwrap(std.wire.put_le::[u32](mut out, line))
@@ -1848,9 +1849,17 @@ fn source_candidates_require_identity_and_keep_logical_paths(tasks: Tasks) waits
         ("../join.hirsel", clone(workspace), None, "0"),
     ]
     for (name, digest, snippet, stale) in cases {
-        let asked = encode_source_request(hprof_format.empty_hprof(), name, clone(digest), [1u32])
+        let asked = encode_source_request(
+            hprof_format.empty_hprof(),
+            name,
+            clone(digest),
+            [1u32],
+            false,
+        )
         let p = result
-            .unwrap(hprof_format.decode(result.unwrap(prof_rolling.discover_sources(d, asked))))
+            .unwrap(hprof_format
+            .decode(result
+            .unwrap(prof_rolling.discover_sources(d, prof_rolling.SourceTree, asked))))
         assert(hprof_format.meta_get(p, "source_stale") == Some(clone(stale)), name)
         if let Some(text) = snippet {
             assert(list.len(p.source_snippets) == 1, name)
@@ -1862,6 +1871,111 @@ fn source_candidates_require_identity_and_keep_logical_paths(tasks: Tasks) waits
             assert(hprof_format.meta_get(p, "source_verified_lines") == Some("0"), name)
             assert(hprof_format.meta_get(p, "source_sites_missing") == Some("1"), name)
         }
+    }
+    let _ = take d
+    result.unwrap(task.join(take server))
+}
+
+fn bundle_fixture(pin: Bytes, source: Bytes) -> Bytes {
+    let mut raw = b"HIRSELDB"
+    list.put_word_le(mut raw, 1u32)
+    list.put_word_le(mut raw, 3u32)
+    list.append(mut raw, b"\x06source")
+    list.put_word_le(mut raw, list.len(source))
+    list.append(mut raw, b"\x04more")
+    list.put_word_le(mut raw, 1u64)
+    list.append(mut raw, b"\x08compiler")
+    list.put_word_le(mut raw, list.len(pin))
+    list.append(mut raw, source)
+    list.push(mut raw, 7u8)
+    list.append(mut raw, pin)
+    take raw
+}
+
+fn bundle_rows(rows: List[(String, Bytes, Bytes)]) -> Bytes {
+    let codec: std.codec.Codec[List[(String, Bytes, Bytes)]] = std.codec.of()
+    let mut raw: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut raw, rows))
+    take raw
+}
+
+@test
+fn source_bundles_require_both_identities_and_the_exact_file(tasks: Tasks) waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 262144)
+    let server = task.spawn(tasks, bytes 262144, Disk(port: take port, clock: c), serve_disk)
+    let pin = std.digest.sha256_hex(b"compiler")
+    let compiler = result.unwrap(std.hex.decode_string(pin))
+    result
+        .unwrap(std.file.write(
+        d,
+        "version",
+        string.as_bytes("{\"result\":{\"compiler\":\"\(pin)\"}}"),
+    ))
+    let path = "org.example/lib@2/join.hirsel"
+    let digest = std.digest.sha256_hex(b"one\ntwo")
+    let sha = result.unwrap(std.hex.decode_string(digest))
+    let row = (clone(path), clone(sha), b"one\ntwo")
+    let encoded = bundle_rows([clone(row)])
+    let valid = bundle_fixture(compiler, encoded)
+    result.unwrap(std.file.write(d, "bundle", valid))
+    result.unwrap(std.file.write(d, "join.hirsel", b"one\ntwo"))
+    let cases: List[
+        (String, Option[String], bool, String, String),
+    ] = [
+        (clone(path), Some(clone(digest)), false, "2", "0"),
+        (clone(path), Some(clone(digest)), true, "0", "1"),
+        (clone(path), Some(clone(pin)), false, "0", "1"),
+        (clone(path), None, false, "0", "0"),
+        ("join.hirsel", Some(clone(digest)), false, "0", "0"),
+        ("org.example/lib@3/join.hirsel", Some(clone(digest)), false, "0", "0"),
+    ]
+    for (name, expected, conflict, attached, stale) in cases {
+        let asked = encode_source_request(
+            hprof_format.empty_hprof(),
+            name,
+            clone(expected),
+            [1u32, 2u32, 3u32],
+            conflict,
+        )
+        let raw = result.unwrap(prof_rolling.discover_sources(d, prof_rolling.SourceBundle, asked))
+        let p = result.unwrap(hprof_format.decode(raw))
+        assert(hprof_format.meta_get(p, "source_stale") == Some(clone(stale)), name)
+        assert(hprof_format.meta_get(p, "source_verified_lines") == Some(clone(attached)), name)
+        if attached == "2" {
+            assert(hprof_format.meta_get(p, "source_sites_missing") == Some("1"))
+            assert(list.len(p.source_snippets) == 2)
+            assert(p.source_snippets[0].file == path && p.source_snippets[0].text == "one\n")
+            assert(p.source_snippets[1].file == path && p.source_snippets[1].text == "two")
+        } else {
+            assert(hprof_format.meta_get(p, "source_sites_missing") == Some("3"))
+            assert(list.is_empty(p.source_snippets))
+        }
+    }
+    let asked = encode_source_request(
+        hprof_format.empty_hprof(),
+        path,
+        Some(clone(digest)),
+        [1u32],
+        false,
+    )
+    let mut trailing = clone(encoded)
+    list.push(mut trailing, 0u8)
+    let invalid = [
+        bundle_fixture(sha, encoded),
+        bundle_fixture(b"unknown", encoded),
+        bundle_fixture(compiler, trailing),
+        bundle_fixture(compiler, bundle_rows([clone(row), clone(row)])),
+        bundle_fixture(compiler, bundle_rows([clone(row), ("bad.hirsel", clone(sha), b"edited")])),
+        bundle_fixture(compiler, bundle_rows([("../bad.hirsel", clone(sha), b"one\ntwo")])),
+        bundle_fixture(compiler, b"\xff\xff\xff\xff"),
+    ]
+    for raw in invalid {
+        result.unwrap(std.file.write(d, "bundle", raw))
+        assert(result.is_err(prof_rolling.discover_sources(d, prof_rolling.SourceBundle, asked)))
+    }
+    for at in 0u64 .. list.len(valid) {
+        assert(result.is_err(image.bundle_sources(list.slice(valid, 0, at), pin)))
     }
     let _ = take d
     result.unwrap(task.join(take server))
@@ -1884,9 +1998,17 @@ fn sites_without_source_text_are_counted_once_each(tasks: Tasks) waits {
         ("@toolchain/std/list.hirsel", None, [7u32], "1"),
     ]
     for (file, digest, lines, missing) in cases {
-        let asked = encode_source_request(hprof_format.empty_hprof(), file, clone(digest), lines)
+        let asked = encode_source_request(
+            hprof_format.empty_hprof(),
+            file,
+            clone(digest),
+            lines,
+            false,
+        )
         let p = result
-            .unwrap(hprof_format.decode(result.unwrap(prof_rolling.discover_sources(d, asked))))
+            .unwrap(hprof_format
+            .decode(result
+            .unwrap(prof_rolling.discover_sources(d, prof_rolling.SourceTree, asked))))
         assert(hprof_format.meta_get(p, "source_sites_missing") == Some(clone(missing)))
     }
     let _ = take d

@@ -88,14 +88,18 @@ call-site lines take precedence. A DWARF row with line zero gives no source
 location, even when it names a file. Without a statement line the profiler
 uses the frame's own DWARF declaration or leaves the location unknown.
 
-`prof attach` looks for
-the file under `--source-root DIR` first, then in the workspace containing the
-invocation's working directory, then in the toolchain's bundled std sources.
-An explicit directory can hold the package tree named by the site or be a
-package root. The profiler includes a snippet only when the file's content
-digest matches the build. Unavailable or stale sources leave the logical
-site in the profile. Attach prints a single count of those sites, and the profile
-keeps it as `source_sites_missing`.
+On Linux, `prof run` looks under the nearest enclosing directory with a regular
+`hirsel.lock`, using the package directory if it finds none. For `run`, `exec` and
+`attach`, an explicit `--source-root DIR` selects that directory alone. A file at
+the exact path may supply an unverified line if the build has no digest. A shorter
+path requires a matching digest. A changed file at the exact path is stale.
+
+`--source-root FILE` selects a [debug bundle](../debug-bundle.md) from the same
+compiler. Each snapshot and the final capture use the same copy. Only a source row
+whose full path and SHA-256 match the image can supply a snippet, including for
+packed dependencies and std. Conflicting build digests always leave the file stale.
+Unavailable or stale sources leave the logical site in the profile. The profile
+counts distinct missing lines as `source_sites_missing`.
 
 `core/hosts/prof_image/hprof_format.hirsel` defines the 14 typed sections and their
 record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),

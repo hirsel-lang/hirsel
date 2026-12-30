@@ -57,6 +57,17 @@ The profiler's `--debug` also accepts a bundle that has a `native-dwarf` section
 holds an image's detached debug file. `hirsel debug bundle` does not link, so it writes no
 such section.
 
+On Linux, [the profiler](../tools/prof/README.md) accepts the file from
+`hirsel debug bundle` as `--source-root FILE`. It matches `compiler` to the CLI's
+identity before reading `source`. It skips CoreIR and the debug map. A row must have
+the exact logical path and SHA-256 recorded by the profiled image. That check applies
+to workspace files, packed libraries and std alike.
+
+The profiler accepts at most 4,096 sections. For source lookup it limits the file to
+512 MiB and the source section to 64 MiB with at most 65,536 files. Each path is
+relative, unique and at most 4,096 bytes. Each file holds at most 16 MiB of UTF-8.
+Malformed rows and incorrect content digests fail the capture.
+
 ## The CoreIR
 
 A `coreir` row is a function's number, its name and its body. Calls in a body name the

@@ -580,7 +580,9 @@ pub fn native_capture(
         add_execution_counts(mut p, raw, end)?
     }
     if let Some(root) = sources {
-        attach_sources(root, mut p, notes)?
+        attach_sources(root, SourceTree, mut p, notes)?
+    } else if !list.is_empty(r.source_root) {
+        attach_sources(d, SourceBundle, mut p, notes)?
     }
     Ok(take p)
 }
@@ -2522,7 +2524,71 @@ fn source_text(d: Dir, path: String, expected: Option[String]) -> Result[Option[
     }
 }
 
-pub fn discover_sources(d: Dir, raw: Bytes) -> Result[Bytes, String] waits {
+pub type SourceInput = SourceTree | SourceBundle
+
+fn source_compiler(d: Dir) -> Result[String, String] waits {
+    let mut raw: Bytes = []
+    let invalid = "cannot read the compiler identity from hirsel version --json"
+    std.file.read_bounded(d, mut raw, "version", 65536) ?=> |_| clone(invalid)
+    let Some(text) = string.view_utf8(raw) else {
+        return Error(invalid)
+    }
+    region heap {
+        let doc = std.json.parse(heap, text) ?=> |_| clone(invalid)
+        let Some(value) = std.json.pointer(doc, "/result/compiler") else {
+            return Error(invalid)
+        }
+        let Some(id) = std.json.as_text(value) else {
+            return Error(invalid)
+        }
+        Ok(clone(id))
+    }
+}
+
+fn source_bundle(d: Dir) -> Result[Map[String, (String, String)], String] waits {
+    let compiler = source_compiler(d)?
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, "bundle", 536870912)
+        ?=> |_| "cannot read the debug bundle (limit 512 MiB)"
+    let data = image.bundle_sources(raw, compiler)?
+    let mut files: Map[String, (String, String)] = map.new()
+    let mut at = 0u64
+    let count = std.codec.take_count(data, mut at, 12) ?=> |_| "invalid debug bundle source count"
+    if count > 65536 {
+        return Error("debug bundle has too many source files")
+    }
+    for _ in 0u64 .. count {
+        let path = std.codec.take_string_view(data, mut at)
+            ?=> |_| "invalid debug bundle source path"
+        let digest = std.codec.take_bytes_view(data, mut at)
+            ?=> |_| "invalid debug bundle source digest"
+        let content = std.codec.take_bytes_view(data, mut at)
+            ?=> |_| "invalid debug bundle source text"
+        if string.byte_len(path) > 4096 || option.is_none(workspace_path(path)) {
+            return Error("invalid debug bundle source path")
+        }
+        if map.contains(files, path) {
+            return Error("debug bundle repeats source path \(path)")
+        }
+        if list.len(content) > 16777216 {
+            return Error("debug bundle source file exceeds 16 MiB")
+        }
+        let Some(text) = string.view_utf8(content) else {
+            return Error("debug bundle source text is not UTF-8")
+        }
+        let actual = std.digest.sha256_hex(content)
+        if list.len(digest) != 32 || std.hex.encode(digest) != actual {
+            return Error("debug bundle source digest mismatch for \(path)")
+        }
+        map.insert(mut files, clone(path), (take actual, clone(text)))
+    }
+    if at != list.len(data) {
+        return Error("trailing debug bundle source data")
+    }
+    Ok(take files)
+}
+
+pub fn discover_sources(d: Dir, input: SourceInput, raw: Bytes) -> Result[Bytes, String] waits {
     let mut c = std.cursor.new(raw)
     std.cursor.expect_magic(mut c, b"HCAPOUT1") ?=> |_| "invalid source request"
     let len = cap_u64(mut c)?
@@ -2548,15 +2614,20 @@ pub fn discover_sources(d: Dir, raw: Bytes) -> Result[Bytes, String] waits {
     if std.cursor.remaining(c) != 0 {
         return Error("trailing source request data")
     }
-    attach_sources(d, mut p, notes)?
+    attach_sources(d, input, mut p, notes)?
     Ok(hprof_format.encode(p))
 }
 
 fn attach_sources(
     d: Dir,
+    input: SourceInput,
     mut p: hprof_format.Hprof,
     notes: SourceNotes,
 ) -> Result[(), String] waits {
+    let mut files = match input {
+        SourceTree => map.new(),
+        SourceBundle => source_bundle(d)?,
+    }
     let before = list.len(p.source_snippets)
     let mut asked = 0u64
     let mut verified = 0u64
@@ -2581,7 +2652,23 @@ fn attach_sources(
             stale += 1
             continue
         }
-        let src = match source_text(d, path, expected) {
+        let candidate = match input {
+            SourceTree => source_text(d, path, expected),
+            SourceBundle => {
+                let Some(wanted) = expected else {
+                    continue
+                }
+                let Some((digest, take text)) = map.remove(mut files, path) else {
+                    continue
+                }
+                if digest == wanted {
+                    Ok(Some(take text))
+                } else {
+                    Error(())
+                }
+            },
+        }
+        let src = match take candidate {
             Ok(Some(text)) => take text,
             Ok(None) => continue,
             Error(()) => {

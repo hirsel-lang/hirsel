@@ -57,8 +57,25 @@ directory with a regular `hirsel.lock` after the build. With no lock it uses
 the package directory. An explicit `--source-root DIR` selects that directory
 for every cut. Files relocated under a shorter path require the build's
 SHA-256. A changed file at the full path is stale. An unrelated file at a
-shorter path leaves the site missing. Packed dependencies need an extracted
-source tree for the reader to include their lines.
+shorter path leaves the site missing.
+
+To include packed dependencies and std on Linux, supply a [debug
+bundle](../../docs/debug-bundle.md) as the source root. Use the same compiler,
+package, entry and target for both commands.
+
+```sh
+hirsel debug bundle bench --frozen --package-store vendor --out bench.hdb
+hirsel prof run bench --frozen --release --package-store vendor --source-root bench.hdb --out run.hprof
+```
+
+`run`, `exec` and `attach` take a single copy of the file for all snapshots
+and the final capture. The launcher asks its CLI for `hirsel version --json`.
+When invoking the launcher directly, pass `--cli /absolute/path/to/hirsel`
+before the command. The reader checks the compiler identity before decoding
+the source section, then verifies each row's SHA-256. It includes a line only
+when the image names the same full path and digest. A missing digest or row
+leaves the site missing. A conflicting digest leaves it stale. No directory
+is searched in bundle mode. The bundle supplies no native symbols.
 
 Choose a new destination. Linux publication writes an anonymous temporary file,
 syncs it, links it under a random temporary name, renames it with
@@ -117,10 +134,9 @@ a package build. The staged x86 CLI above also supports `hirsel prof run`.
 
 ## Capture and reporting
 
-On Linux, `run` uses the package directory for source snippets. Pass
-`--source-root DIR` to select the workspace for `exec`. The reader uses
-relative Hirsel paths from debug information and checks available digests.
-It only embeds lines referenced by captured frames.
+On Linux, pass `--source-root DIR` or `--source-root FILE` to select source
+text for `exec` or `attach`. The profile embeds only the referenced lines from
+captured frames and compiler remarks.
 
 Use `--mem --set host.prof.mem_rate=1` for every allocation. On Linux x86-64,
 `prof run --mem` selects the kit's pinned memory shell. It adds [root charges,
@@ -213,7 +229,7 @@ timed runs. Unsampled launches have no perf buffers.
 Linux `prof run` requests `--prof-markers` on its private package build, which also writes the debug file.
 The reader looks beside that image for `.build-id/xx/yyyy.debug`.
 An explicit `--debug PATH` takes precedence and is independent of
-`--source-root DIR`. Only verified DWARF supplies a sidecar digest and
+`--source-root`. Only verified DWARF supplies a sidecar digest and
 source remarks in HPROF section 10. A missing automatic candidate leaves
 the image's own symbols available. A mismatched candidate fails capture.
 
