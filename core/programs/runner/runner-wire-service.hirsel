@@ -118,7 +118,6 @@ type WireRetainedProgress: send {
     window: Option[Latest[CreditUpdate]],
     announced: Option[Arc[CreditUpdate]],
     head: WireHeadUse,
-    cross_unit: bool,
     cross_watermark: Option[Latest[ReleaseWatermark]],
     cross_next_request: u64,
     claims: Option[Box[WireClaims]],
@@ -127,8 +126,9 @@ type WireRetainedProgress: send {
     abandoned: u64,
     fence: Option[Latest[Fence]],
     round: Option[Latest[RoundAt]],
-    batching: bool,
     rooms: Option[Box[RoomOwner]],
+    cross_unit: bool,
+    batching: bool,
     splice: bool
 }
 
@@ -561,7 +561,6 @@ fn seat_take_share_wait(mut seat: WireServiceSeat) -> Option[Box[WireSubscribeWa
 }
 
 type WireServiceSeat: send {
-    ingress: bool,
     anonymous: Arc[Caller],
     n_place: u64,
     // The generation of the Registry that accepted this session's Hello.
@@ -582,6 +581,7 @@ type WireServiceSeat: send {
     sub_generation: SubGeneration,
     subs: List[(u32, SubGeneration)],
     pub_subs: List[u32],
+    ingress: bool,
     reset_seen: bool,
     holding: bool,
     next_sub: u64,
@@ -785,20 +785,29 @@ pub type ServicePlan: send =
     ReplySlots(List[u64], DigestSlots)
     | Rebound(Option[DigestSlots])
     | PlanRefusal(StreamId, u64, Refusal)
-    | PlannedCall(Send, StreamId, Bytes, CallRun, u64)
+    | PlannedCall(Box[(Send, StreamId, Bytes, CallRun, u64)])
     | PlannedCallRaw(RawPlannedCall)
     | PlannedOrderedRaw(RawPlannedOrdered)
     | PlannedCalls(List[ServicePlan], bool)
     | PlannedLocalRaw(RawPlannedLocal)
     | LocalRefusal(u64, Outcome)
-    | PlannedUpdate(WireOutputQueue, List[CallGeneration], List[CreditPart])
-    | PlannedSubscribe(u32, SubscriptionInput)
-    | PlannedReaderSubscribe(u32, u32, Reads, Option[Freshness], Bytes, SubscriptionInput)
+    | PlannedUpdate(Box[(WireOutputQueue, List[CallGeneration], List[CreditPart])])
+    | PlannedSubscribe(Box[(u32, SubscriptionInput)])
+    | PlannedReaderSubscribe(Box[(u32, u32, Reads, Option[Freshness], Bytes, SubscriptionInput)])
     | PlannedLegSubscribe(u32, u32, Bytes, Option[Freshness])
-    | PlannedRoomSubscribe(u32, RoomRequest, SubscriptionInput)
+    | PlannedRoomSubscribe(Box[(u32, RoomRequest, SubscriptionInput)])
     | HeldSubscribe(Box[WireSubscribeWait])
     | SubscriptionRefusal(u32, Outcome)
     | ResumeReset
+
+fn plan_is_launched(plan: ServicePlan) -> bool noalloc {
+    if let PlannedCall(boxed) = view plan {
+        if let Launched = view boxed.3 {
+            return true
+        }
+    }
+    false
+}
 
 fn wire_call_context[G: send](
     s: WireSession[G],
@@ -930,7 +939,7 @@ fn wire_plan_call_raw[G: send, H: shareable + inert + send](
                 runner.Transact(..) | runner.Query(..) | Fenced(..) | runner.SessionQuery(..),
             ) => return Ok(PlanRefusal(stream, p, NotAllowed)),
     }
-    Ok(PlannedCall(take sent, stream, take backing, take run, at))
+    Ok(PlannedCall(box.new((take sent, stream, take backing, take run, at))))
 }
 
 fn wire_apply_call_raw[G: send](
@@ -1220,7 +1229,8 @@ fn wire_apply_plan_at[G: send](
         PlannedLocalRaw(
             take raw,
         ) => return wire_post_local_raw(mut s, mut work, take raw, buf_base),
-        PlannedUpdate(take output, take completed, take freed) => {
+        PlannedUpdate(take boxed) => {
+            let (take output, take completed, take freed) = box.unbox(take boxed)
             work.state.writes.output = take output
             for take part in freed {
                 credit_free(mut work.state.writes.freed, take part)
@@ -1230,38 +1240,33 @@ fn wire_apply_plan_at[G: send](
             }
             return Ok(())
         },
-        PlannedSubscribe(
-            sub,
-            take input,
-        ) => return wire_apply_subscribe(mut s, mut work, sub, take input),
-        PlannedReaderSubscribe(
-            sub,
-            wire_slot,
-            reads,
-            freshness,
-            take arg,
-            take input,
-        ) => return reader_plan_subscribe(
-            mut s,
-            mut work,
-            sub,
-            wire_slot,
-            reads,
-            freshness,
-            take arg,
-            take input,
-        ),
+        PlannedSubscribe(take boxed) => {
+            let (sub, take input) = box.unbox(take boxed)
+            return wire_apply_subscribe(mut s, mut work, sub, take input)
+        },
+        PlannedReaderSubscribe(take boxed) => {
+            let (sub, wire_slot, reads, freshness, take arg, take input) = box.unbox(take boxed)
+            return reader_plan_subscribe(
+                mut s,
+                mut work,
+                sub,
+                wire_slot,
+                reads,
+                freshness,
+                take arg,
+                take input,
+            )
+        },
         PlannedLegSubscribe(
             sub,
             wire_slot,
             take arg,
             freshness,
         ) => return reader_plan_leg_subscribe(mut work, sub, wire_slot, take arg, freshness),
-        PlannedRoomSubscribe(
-            sub,
-            take entry,
-            take input,
-        ) => return wire_room_subscribe(mut s, mut work, sub, take entry, take input),
+        PlannedRoomSubscribe(take boxed) => {
+            let (sub, take entry, take input) = box.unbox(take boxed)
+            return wire_room_subscribe(mut s, mut work, sub, take entry, take input)
+        },
         HeldSubscribe(take waiting) => {
             s.seat.waiting = AwaitingShare(take waiting)
             work.state.requests.quota_wait = true
@@ -1282,13 +1287,7 @@ fn wire_apply_plan_at[G: send](
                 list.new(),
             )
         },
-        PlannedCall(
-            take prepared,
-            stream,
-            take reply,
-            take planned,
-            at,
-        ) => (take prepared, stream, take reply, take planned, at),
+        PlannedCall(take boxed) => box.unbox(take boxed),
     }
     let p = sent.p
     let stream_bytes = result.unwrap(store.stream_key_bytes(sent.stream))
@@ -1709,7 +1708,7 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                         return Ok(take planned)
                     }
                 }
-                if let PlannedCall(_, _, _, Launched, _) = planned {
+                if plan_is_launched(planned) {
                     needs_owner = true
                 }
                 list.push(mut plans, take planned)
@@ -1739,7 +1738,7 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
             for take upd in published {
                 wire_stage_update(mut s, mut output, mut completed, mut freed, drain, take upd)?
             }
-            Ok(PlannedUpdate(take output, take completed, take freed))
+            Ok(PlannedUpdate(box.new((take output, take completed, take freed))))
         },
     }
 }
