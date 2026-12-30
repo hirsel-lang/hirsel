@@ -199,9 +199,11 @@ static void verify_grant_refunds(void) {
     hirsel_core_context_free(source);
 }
 
-static void release(Context *ctx, void *p) {
-    if (!hirsel_core_free_small(ctx, p, SIZE)) hirsel_core_free_miss(ctx, p, SIZE);
+static void release_charge(Context *ctx, void *p, uint64_t charge) {
+    if (!hirsel_core_free_small(ctx, p, charge)) hirsel_core_free_miss(ctx, p, charge);
 }
+
+static void release(Context *ctx, void *p) { release_charge(ctx, p, SIZE); }
 
 // Credit leaving a closed limit reaches the nearest open payer exactly once, whether
 // that payer is the owner's own open limit, a closed limit further up or a foreign task.
@@ -273,6 +275,27 @@ static void verify_nested_returns(Context *ctx, uint64_t room) {
     assert_room(ctx, room);
 }
 
+// Blocks of two ended limits come back by turns to a limit that then ends itself. Before that,
+// an allocation gets every byte that is back and not one more.
+static void verify_room_after_limits(Context *ctx) {
+    enum { LIMITS = 2, EACH = 4, BACK = LIMITS * EACH * SIZE };
+    void *held[LIMITS][EACH];
+    assert(hirsel_core_limit_enter(ctx, BACK).pointer);
+    for (int k = 0; k < LIMITS; ++k) {
+        assert(hirsel_core_limit_enter(ctx, EACH * SIZE).pointer);
+        for (int i = 0; i < EACH; ++i) held[k][i] = allocate(ctx);
+        hirsel_core_limit_exit(ctx);
+    }
+    for (int i = 0; i < EACH; ++i)
+        for (int k = 0; k < LIMITS; ++k) release(ctx, held[k][i]);
+    Allocation a = hirsel_core_alloc(ctx, NULL, SIZE, 8, BACK + 1, false, 0);
+    assert(!a.pointer && a.capacity.requested == BACK + 1 && a.capacity.available == BACK);
+    a = hirsel_core_alloc(ctx, NULL, SIZE, 8, BACK, false, 0);
+    assert(a.pointer);
+    release_charge(ctx, a.pointer, BACK);
+    hirsel_core_limit_exit(ctx);
+}
+
 static void verify_free_small_miss(Context *ctx, uint64_t room, bool expect_fast_hit) {
     // Null handling: no-op, budget unchanged.
     hirsel_core_free_miss(ctx, NULL, SIZE);
@@ -313,6 +336,7 @@ static void verify_free_small_miss(Context *ctx, uint64_t room, bool expect_fast
     assert(!check.pointer && check.capacity.available == room);
 
     verify_nested_returns(ctx, room);
+    verify_room_after_limits(ctx);
 
     // 4. Lent-frame unlinking + non-lent free while lent_frames != 0.
     uint8_t frame_buf[SIZE];
@@ -2254,6 +2278,50 @@ static void verify_first_slab_reuse(void) {
 }
 #endif
 
+#ifdef __x86_64__
+enum { HALF = 40 };
+static void *halves[2][HALF];
+static atomic_int arrived;
+
+static void release_when_both(Context *ctx, void **half) {
+    atomic_fetch_add(&arrived, 1);
+    while (atomic_load(&arrived) < 2) {}
+    for (int i = 0; i < HALF; ++i)
+        if (ctx) release(ctx, half[i]);
+        else hirsel_core_free(half[i], SIZE);
+}
+
+static void *release_other_half(void *arg) {
+    release_when_both(NULL, arg);
+    return NULL;
+}
+
+// The task and a thread without one return the blocks of two ended limits at once. Whoever
+// brings the last bytes ends the limit. One that never ended would keep its slab.
+static void verify_limits_end_once(void) {
+    for (int round = 0; round < 300; ++round) {
+        Context *ctx = block_context(1UL << 16);
+        hirsel_core_task_bind(ctx);
+        for (int k = 0; k < 2; ++k) {
+            assert(hirsel_core_limit_enter(ctx, HALF * SIZE).pointer);
+            for (int i = k; i < 2 * HALF; i += 2) halves[i / HALF][i % HALF] = allocate(ctx);
+            hirsel_core_limit_exit(ctx);
+        }
+        void *low = halves[0][0];
+        mark_block(low);
+        pthread_t t;
+        atomic_store(&arrived, 0);
+        assert(!pthread_create(&t, NULL, release_other_half, halves[1]));
+        release_when_both(ctx, halves[0]);
+        assert(!pthread_join(t, NULL));
+        hirsel_core_refunds_drain(ctx);
+        assert_room(ctx, 1UL << 16);
+        hirsel_core_context_free(ctx);
+        assert(!block_held(low));
+    }
+}
+#endif
+
 static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
     assert(config && out);
     observed = false;
@@ -2261,6 +2329,9 @@ static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *conf
     verify_first_slab_reuse();
 #endif
     verify_blocks();
+#ifdef __x86_64__
+    verify_limits_end_once();
+#endif
     hirsel_core_task_bind(ctx);
     Allocation probe = hirsel_core_frame_admit(ctx, (1UL << 20) + 1, false);
     assert(!probe.pointer);
