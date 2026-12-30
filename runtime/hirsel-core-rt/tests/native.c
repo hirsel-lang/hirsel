@@ -541,42 +541,157 @@ static void tape_checksum_boundaries(const char *path) {
     }
 }
 
-static int secret_runs;
+static int secret_runs, secret_denials;
+static bool expect_absent;
 static byte holds_secret(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     static const byte expected[32] = {
         0x5b,0xdc,0xc1,0x46,0xbf,0x60,0x75,0x4e,0x6a,0x04,0x24,0x26,0x08,0x95,0x75,0xc7,
         0x5a,0x00,0x3f,0x08,0x9d,0x27,0x39,0x83,0x9d,0xec,0x58,0xb9,0x64,0xec,0x38,0x43
     };
     Buffer message = {(byte *)"what do ya want for nothing?",28,0};
-    byte tag[32];
+    byte tag[32] = {0}, untouched[32] = {0};
+    assert(!getenv("HIRSEL_RECORD_MODE") && !getenv("HIRSEL_RECORD_KEY"));
     const word *grants = cfg->grants;
-    assert(!hirsel_core_secret_hmac_sha256(ctx,grants[0],&message,tag,0).error.tag && !memcmp(tag,expected,32));
-    secret_runs++;
+    Outcome r = hirsel_core_secret_hmac_sha256(ctx,grants[0],&message,tag,0);
+    assert(!r.status);
+    if (expect_absent) {
+        assert(r.error.tag == 2 && !r.written && !memcmp(tag,untouched,sizeof tag));
+        secret_denials++;
+    } else {
+        assert(!r.error.tag && !memcmp(tag,expected,sizeof tag));
+        secret_runs++;
+    }
     out->kind = 2;
     out->exit = 8;
     return 0;
 }
 
-// The same launch runs without a tape, so only the Secret can cause the refusal.
+/* A source-free replay may still enter recorded code that never reads the Secret. This
+ * keeps the default recording contract test separate from the sealed round trip
+ * below, which exercises the actual secret bytes. */
+static byte holds_secret_unused(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg,
+                                HirselCoreMainResult *out) {
+    (void)ctx;
+    assert(cfg->grants_len == 1);
+    out->kind = 2;
+    out->exit = 8;
+    return 0;
+}
+
+// The same launch runs without a tape and confirms the live Secret source remains usable.
 static void secret_tape(const char *path) {
     HirselCoreEntryRequirement grant = {11,0};
     View secret[1][3] = {{{(const byte *)"proof",5},{(const byte *)"file:proof.key",14},{(const byte *)"mac",3}}};
     HirselCoreOsConfig config = {.root_limit=65536, .parameters=&grant, .parameters_len=1,
         .secret_grants=secret, .secret_grants_len=1};
-    byte revision[32] = {7}, build[32] = {42}, kept[8] = {0};
+    byte revision[32] = {7}, build[32] = {42}, kept[24] = {0};
     int fd = open("proof.key",O_CREAT|O_EXCL|O_WRONLY,0600);
     assert(fd >= 0 && write(fd,"Jefe",4) == 4 && !close(fd));
+#define CLEAR_SECRET_CONTROLS() \
+    (unsetenv("HIRSEL_RECORD_MODE"), unsetenv("HIRSEL_RECORD_KEY"))
+#undef REPLAY
+#define REPLAY() hirsel_core_os_replay(&config,NULL,NULL,holds_secret,path,1,"secret",revision,build,NULL,NULL)
 #define RECORD() hirsel_core_os_run_recording(&config,NULL,NULL,holds_secret,"secret",revision,build)
+
+    /* The default remains source-free. It may capture a Secret-bearing program,
+     * but a replayed Secret operation refuses when the source is absent. */
+    CLEAR_SECRET_CONTROLS();
     assert(!unsetenv("HIRSEL_RECORD") && RECORD() == 8 && secret_runs == 1);
-    assert(!setenv("HIRSEL_RECORD",path,1));
-    assert(RECORD() == 103 && secret_runs == 1 && access(path,F_OK));
-    fd = open(path,O_CREAT|O_EXCL|O_RDWR,0600);
-    assert(fd >= 0 && write(fd,"earlier",7) == 7);
-    assert(!setenv("HIRSEL_RECORD",path,1));
-    assert(RECORD() == 103 && secret_runs == 1);
-    assert(pread(fd,kept,8,0) == 7 && !memcmp(kept,"earlier",7) && !close(fd));
+    assert(!setenv("HIRSEL_RECORD",path,1) && RECORD() == 8 && secret_runs == 2);
+    assert(!unlink(path));
+    assert(!setenv("HIRSEL_RECORD_MODE","none",1) && !setenv("HIRSEL_RECORD",path,1)
+        && RECORD() == 8 && secret_runs == 3);
+    assert(!rename("proof.key","original.key"));
+    fd = open(path,O_RDONLY);
+    assert(fd >= 0 && pread(fd,kept,24,0) == 24 && kept[20] == 36 && !close(fd));
+    assert(!unsetenv("HIRSEL_RECORD"));
+    assert(hirsel_core_os_replay(&config,NULL,NULL,holds_secret_unused,path,1,"secret",revision,build,NULL,NULL) == 0
+        && secret_runs == 3);
+    /* The same source-free tape must refuse the Secret operation when the
+     * recorded program consumes the absent Secret. */
+    word calls = hirsel_core_test_replay_provider_calls();
+    expect_absent = true;
+    assert(REPLAY() == 0 && secret_denials == 1 && secret_runs == 3);
+    assert(hirsel_core_test_replay_provider_calls() == calls);
+    expect_absent = false;
+    assert(!unlink(path) && !rename("original.key","proof.key"));
+
+    /* Explicit modes fail closed when their key contract is not met. The
+     * recorded program must not run and a failed capture must not leave a tape behind. */
+    assert(!setenv("HIRSEL_RECORD_MODE","sealed",1) && !unsetenv("HIRSEL_RECORD_KEY")
+        && !setenv("HIRSEL_RECORD",path,1));
+    assert(RECORD() != 8 && secret_runs == 3 && access(path,F_OK) != 0);
+    assert(!setenv("HIRSEL_RECORD_MODE","unknown",1) && !setenv("HIRSEL_RECORD",path,1));
+    assert(RECORD() != 8 && secret_runs == 3 && access(path,F_OK) != 0);
+
+    /* Sealed capture requires a separate 32-byte key and round-trips the live
+     * Secret. Neither the source bytes nor the key are present in the tape. */
+    byte key[32];
+    for (size_t i = 0; i < sizeof key; ++i) key[i] = (byte)(i + 1);
+    fd = open("secret.key",O_CREAT|O_TRUNC|O_WRONLY,0600);
+    assert(fd >= 0 && write(fd,key,sizeof key) == (ssize_t)sizeof key && !close(fd));
+    assert(!setenv("HIRSEL_RECORD_MODE","sealed",1) && !setenv("HIRSEL_RECORD_KEY","secret.key",1)
+        && !setenv("HIRSEL_RECORD",path,1));
+    assert(RECORD() == 8 && secret_runs == 4 && !rename("proof.key","original.key"));
+    fd = open(path,O_RDONLY);
+    assert(fd >= 0 && pread(fd,kept,24,0) == 24 && kept[20] == 37 && !close(fd));
+    size_t size = 0;
+    fd = open(path,O_RDONLY);
+    assert(fd >= 0 && (size = (size_t)lseek(fd,0,SEEK_END)) > 0);
+    byte *bytes = malloc(size);
+    assert(bytes && pread(fd,bytes,size,0) == (ssize_t)size && !close(fd));
+    assert(!memmem(bytes,size,"Jefe",4) && !memmem(bytes,size,key,sizeof key));
+    free(bytes);
+    assert(!setenv("HIRSEL_RECORD_MODE","sealed",1) && !setenv("HIRSEL_RECORD_KEY","secret.key",1));
+    assert(REPLAY() == 0 && secret_runs == 5);
+    assert(!unsetenv("HIRSEL_RECORD_KEY"));
+    assert(REPLAY() != 0 && secret_runs == 5);
+    assert(!setenv("HIRSEL_RECORD_MODE","plaintext",1));
+    assert(REPLAY() != 0 && secret_runs == 5);
+
+    /* A wrong key or a damaged tape must not start the recorded program. */
+    byte wrong[32];
+    memset(wrong,0xa5,sizeof wrong);
+    fd = open("wrong.key",O_CREAT|O_TRUNC|O_WRONLY,0600);
+    assert(fd >= 0 && write(fd,wrong,sizeof wrong) == (ssize_t)sizeof wrong && !close(fd));
+    assert(!setenv("HIRSEL_RECORD_KEY","wrong.key",1));
+    assert(REPLAY() != 0 && secret_runs == 5);
+    fd = open(path,O_RDWR);
+    assert(fd >= 0 && (size = (size_t)lseek(fd,0,SEEK_END)) > 64);
+    bytes = malloc(size);
+    assert(bytes && pread(fd,bytes,size,0) == (ssize_t)size);
+    // The last byte is covered by the final block checksum.
+    byte saved = bytes[size - 1];
+    bytes[size - 1] ^= 1;
+    assert(pwrite(fd,bytes,size,0) == (ssize_t)size && !close(fd));
+    assert(!setenv("HIRSEL_RECORD_KEY","secret.key",1));
+    assert(REPLAY() != 0 && secret_runs == 5);
+    bytes[size - 1] = saved;
+    fd = open(path,O_WRONLY|O_TRUNC);
+    assert(fd >= 0 && write(fd,bytes,size) == (ssize_t)size && !close(fd));
+    free(bytes);
+    assert(!setenv("HIRSEL_RECORD_KEY","secret.key",1));
+    assert(REPLAY() == 0 && secret_runs == 6);
+    assert(!unlink(path) && !rename("original.key","proof.key"));
+
+    /* Plaintext is deliberately explicit for local development. */
+    assert(!setenv("HIRSEL_RECORD_MODE","plaintext",1) && !unsetenv("HIRSEL_RECORD_KEY")
+        && !setenv("HIRSEL_RECORD",path,1));
+    assert(RECORD() == 8 && secret_runs == 7 && !unlink("proof.key"));
+    fd = open(path,O_RDONLY);
+    assert(fd >= 0 && (size = (size_t)lseek(fd,0,SEEK_END)) > 0);
+    bytes = malloc(size);
+    assert(bytes && pread(fd,bytes,size,0) == (ssize_t)size && !close(fd));
+    assert(memmem(bytes,size,"Jefe",4));
+    free(bytes);
+    assert(!setenv("HIRSEL_RECORD_MODE","plaintext",1));
+    assert(REPLAY() == 0 && secret_runs == 8);
+
+    CLEAR_SECRET_CONTROLS();
+    assert(!unlink(path) && !unlink("secret.key") && !unlink("wrong.key"));
 #undef RECORD
-    assert(!unlink(path) && !unlink("proof.key"));
+#undef REPLAY
+#undef CLEAR_SECRET_CONTROLS
 }
 
 typedef struct { word code, length, revision; byte id[4]; } Descriptor;
@@ -707,7 +822,7 @@ void core_checks(void) {
     tape_checksum_boundaries("args.htb");
     puts("record and replay passed");
     secret_tape("secret.htb");
-    puts("Secret recording refusal passed");
+    puts("Secret recording modes passed");
     cause_tape("causes.htb");
     puts("Cause recording bound passed");
     byte *flags = mmap(NULL,4096,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);

@@ -277,7 +277,7 @@ static uint8_t entry(Word ctx, Word config, uint8_t *out) {
 }
 
 #ifdef __x86_64__
-extern uint8_t hirsel_core_tape_run(Word *, Entry) __attribute__((weak));
+extern uint8_t hirsel_core_tape_run(Word *, Word, Entry) __attribute__((weak));
 
 // A recording shell starts only a program that brings a recording descriptor
 // and a grant. It refuses a launch that asks for a report, so an unmarked case

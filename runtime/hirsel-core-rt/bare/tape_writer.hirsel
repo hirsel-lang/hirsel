@@ -25,10 +25,15 @@ type TapeRun {
     helpers: TapeHelpers,
     resources: TapeResources,
     sync_pool: ForeignHelperPool,
+    // Secret recording policy. 0 is source-free, 1 is sealed, 2 is explicit plaintext.
+    secret_mode: u64,
+    secret_key: u64,
+    format_version: u64,
+    explicit_mode: bool,
 }
 
 @private_kernel
-fn encode_grant(state: u64, kind: u64) noalloc {
+fn encode_grant(state: u64, index: u64, kind: u64) noalloc {
     let t = rt.borrow_mut(TapeRun, state)
     let os = rt.borrow(OsConfig, t.input)
     let p = t.block + 36
@@ -67,6 +72,49 @@ fn encode_grant(state: u64, kind: u64) noalloc {
             j = j + 1
         }
         next = next + j
+    }
+    if kind == 11 && t.format_version == 37 {
+        let row = t.resources.bindings + index * bytes[Binding]
+        if t.mode == 2 {
+            if restore_secret(state, index, row) {
+                let extra = rt.load32(t.next + 16) - 3
+                rt.copy(next, t.next + 23, extra)
+                next = next + extra
+            } else {
+                t.fault = 2
+            }
+        } else if t.secret_mode == 2 {
+            let b = rt.borrow(Binding, row)
+            let n = b.secret.length
+            if n == 0 || n > 1048000 {
+                t.fault = 2
+            } else {
+                rt.store8(next, 2)
+                rt.store16(next + 1, index)
+                rt.store32(next + 3, n)
+                rt.copy(next + 7, b.secret.data, n)
+                next = next + 7 + n
+            }
+        } else if t.secret_mode == 1 {
+            let b = rt.borrow(Binding, row)
+            let n = b.secret.length
+            if t.secret_key == 0 || n == 0 || n > 1048000 {
+                t.fault = 2
+            } else {
+                rt.store8(next, 1)
+                rt.store16(next + 1, index)
+                rt.store32(next + 3, n)
+                let header = next
+                let salt = header + 7
+                let random = hirsel_core_host_getrandom(salt, 32, 0)
+                if random != 32 {
+                    t.fault = 2
+                } else {
+                    wrap_payload(t.secret_key, 32, b.secret.data, n, header, 39, header)
+                    next = next + 39 + n + 16
+                }
+            }
+        }
     }
     if kind == 0 {
         let dir = os.directories
@@ -137,6 +185,66 @@ type TapeWriter {
     position: u64,
     overflow: u64,
     written: u64,
+}
+
+@private_kernel
+fn restore_secret(state: u64, index: u64, row: u64) -> bool noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let mut ok = t.next <= t.end && t.end - t.next >= 38
+    if ok {
+        let frame = t.next + 20
+        let payload = rt.load32(t.next + 16)
+        let mode = rt.load8(frame + 3)
+        let n = rt.load32(frame + 6)
+        let overhead = if mode == 1 {
+            58
+        } else {
+            10
+        }
+        if t.secret_mode == 0 {
+            t.secret_mode = mode
+        }
+        let charge = (n + 39) & (0 - 8)
+        let os = rt.borrow(OsConfig, t.input)
+        ok = rt.load16(frame) == 7
+            && rt.load8(frame + 2) == 11
+            && rt.load16(frame + 4) == index
+            && mode == t.secret_mode
+            && ((mode == 1 && t.secret_key != 0) || (mode == 2 && t.secret_key == 0))
+            && n != 0
+            && n <= 1048000
+            && payload <= t.end - t.next - 28
+            && payload == n + overhead
+            && t.charge <= os.root_limit
+            && charge <= os.root_limit - t.charge
+        if ok {
+            let b = rt.borrow_mut(Binding, row)
+            b.secret.data = core_pages(n + 1)
+            ok = b.secret.data != 0
+            if ok {
+                b.secret.length = n
+                if mode == 1 {
+                    ok = tape_unwrap_payload(
+                        t.secret_key,
+                        frame + 3,
+                        39,
+                        frame + 3,
+                        n,
+                        b.secret.data,
+                    )
+                } else {
+                    rt.copy(b.secret.data, frame + 10, n)
+                }
+                if ok {
+                    let slot = os.secret_grants + 48 * rt.load64(os.parameters + 16 * index + 8)
+                    b.secret.policy = secret_policy(rt.load64(slot + 32), rt.load64(slot + 40))
+                    b.holders = 1
+                    t.charge = t.charge + charge
+                }
+            }
+        }
+    }
+    ok
 }
 
 @private_kernel

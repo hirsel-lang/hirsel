@@ -23,9 +23,16 @@ or a byte string with bytes left after its last field is `Corrupt`.
 The head is 20 bytes. The check covers the stream number, so a
 block moved between streams fails its check. Each stream's block 0 is its **header block**,
 with flags 0 (or `OPAQUE`/`PRUNED` for a tombstone stream); its later blocks hold frames. The
-root's header block payload starts with the format word 36 (`u16`, `0x0024`) and holds the
-tape id every check uses. Replay checks the word at open and refuses any other value with
-`UnsupportedFormat`.
+root's header block payload starts with a `u16` format word and holds the tape id every
+check uses. Replay accepts 36 (`0x0024`) and 37 (`0x0025`), the Secret-envelope extension.
+Other values are `UnsupportedFormat`.
+
+A `GRANT` of kind 11 ends at the kind byte in Format 36. In Format 37 the kind is followed
+by a mode (`u8`), entry parameter index (`u16`) and source length `N` (`u32`, 1–1,048,000).
+Mode 1 carries a 32-byte salt, `N` encrypted bytes and a 16-byte authentication tag.
+Mode 2 carries `N` plaintext bytes. Other modes are invalid. Replay validates the lengths,
+index and mode, and authenticates a sealed envelope with the external key before entry.
+See [Secret recording policy](../recording.md#secret-recording-policy).
 
 **Offline verification (`hirsel tape verify`, C1–C7).** See [Offline verification](../recording.md#offline-verification) for the CLI contract, peer semantics, and redacted violation witnesses.
 

@@ -180,6 +180,7 @@ fn record_clock(h: Host, work: String, tool: String) -> Result[(), String] waits
             && list.starts_with_at(raw, 98, launch),
         "wrong clock tape header",
     )?
+    record_secrets(h, dir)?
     record_unit(h, dir)
 }
 
@@ -281,4 +282,188 @@ fn record_unit(h: Host, dir: String) -> Result[(), String] waits {
         replay.code == 0 && list.is_empty(replay.data) && list.is_empty(replay.diagnostics),
         "recording runtime failed replaying units",
     )
+}
+
+fn secret_probe(
+    h: Host,
+    dir: String,
+    envs: List[String],
+    action: String,
+    unused: bool,
+    code: u64,
+    output: Bytes,
+) -> Result[(), String] waits {
+    let mut cmd: List[
+        String,
+    ] = [
+        "env",
+        "-u",
+        "HIRSEL_RECORD",
+        "-u",
+        "HIRSEL_RECORD_MODE",
+        "-u",
+        "HIRSEL_RECORD_KEY",
+        "-u",
+        "TAPE_FIXTURE",
+    ]
+    extend(mut cmd, envs)
+    extend(mut cmd, ["./probe", clone(action)])
+    if unused {
+        list.push(mut cmd, "unused")
+    }
+    let reply = invoke(h, dir, cmd, b"")?
+    verify(
+        reply.code == code
+            && reply.data == output
+            && list.is_empty(
+                reply.diagnostics,
+            ), "direct Secret probe \(action) ended \(reply.code), expected \(code) and '\(string.lossy_utf8(output))'",
+    )
+}
+
+// Keep both public checksums valid so failure has to come from grant admission.
+fn malformed_secret_grants(h: Host, dir: String) -> Result[(), String] waits {
+    let tape = get(h, "\(dir)/sealed.tape")?
+    let block = 28 + int.widen::[u32, u64](list.word_le(tape, 16))
+    let header = block + 23
+    let end = block + 20 + int.widen::[u32, u64](list.word_le(tape, block + 16))
+    verify(
+        end + 8 < list.len(tape)
+            && end > header + 55
+            && list.starts_with_at(tape, block + 20, b"\x07\x00\x0b\x01"),
+        "expected the first grant to carry a sealed Secret",
+    )?
+    for pos in [header, header + 1, header + 3, header + 7, header + 39, end - 1] {
+        let mut bad = clone(list.slice(tape, 0, end))
+        bad[pos] = bad[pos] ^ 1
+        let mut hash = std.check.start()
+        std.check.add(mut hash, bad, 23, 39)
+        std.check.add(mut hash, bad, block, end)
+        list.put_word_le(mut bad, std.check.finish(hash))
+        list.append(mut bad, list.slice(tape, end + 8, list.len(tape)))
+        put(h, "\(dir)/changed.tape", bad)?
+        let pin = checksum(h, "\(dir)/changed.tape")?
+        secret_probe(
+            h,
+            dir,
+            ["HIRSEL_RECORD_KEY=key"], "hirsel+replay:\(pin):changed.tape",
+            false,
+            2,
+            b"",
+        )?
+    }
+    Ok(())
+}
+
+fn record_secrets(h: Host, dir: String) -> Result[(), String] waits {
+    let src = absolute(h, "runtime/hirsel-direct-shells/tests/tape_secret.c")?
+    run(
+        h,
+        dir,
+        [
+            "cc",
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            src,
+            "runtime.a",
+            "-pthread",
+            "-Wl,-z,noexecstack",
+            "-o",
+            "probe",
+        ],
+    )?
+    let file = b"direct-synthetic-file-key"
+    let environment = b"direct-synthetic-env-key"
+    let key = b"0123456789abcdef0123456789abcdef"
+    put(h, "\(dir)/fixture.secret", file)?
+    put(h, "\(dir)/key", key)?
+    put(h, "\(dir)/wrong", b"0123456789abcdef1123456789abcdef")?
+    put(h, "\(dir)/short", list.slice(key, 0, 31))?
+    put(h, "\(dir)/long", b"0123456789abcdef0123456789abcdefx")?
+    let live = "TAPE_FIXTURE=direct-synthetic-env-key"
+    let sealed = "HIRSEL_RECORD_MODE=sealed"
+    let correct = "HIRSEL_RECORD_KEY=key"
+    let plain = "HIRSEL_RECORD_MODE=plaintext"
+    let none = "HIRSEL_RECORD_MODE=none"
+    secret_probe(h, dir, [clone(live)], "", false, 8, b"entered")?
+    let invalid: List[
+        List[String],
+    ] = [
+        [clone(sealed)],
+        [clone(sealed), "HIRSEL_RECORD_KEY=short"],
+        [clone(sealed), "HIRSEL_RECORD_KEY=long"],
+        ["HIRSEL_RECORD_MODE=other"],
+        [clone(plain), clone(correct)],
+    ]
+    for controls in invalid {
+        let mut envs = clone(controls)
+        list.push(mut envs, clone(live))
+        secret_probe(h, dir, envs, "hirsel+record:refused.tape", false, 103, b"")?
+        run(h, dir, ["test", "!", "-e", "refused.tape"])?
+    }
+    let captures: List[
+        (String, List[String]),
+    ] = [
+        ("default", [clone(live)]),
+        ("none", [clone(live), clone(none)]),
+        ("sealed", [clone(live), clone(sealed), clone(correct)]),
+        ("plaintext", [clone(live), clone(plain)]),
+    ]
+    for (name, envs) in captures {
+        secret_probe(h, dir, envs, "hirsel+record:\(name).tape", false, 8, b"entered")?
+        let raw = get(h, "\(dir)/\(name).tape")?
+        let version = if name == "default" || name == "none" {
+            36u16
+        } else {
+            37u16
+        }
+        verify(
+            list.len(raw) > 39
+                && list.word_le::[u16](raw, 20) == version
+                && option.is_none(list.find_slice(raw, key))
+                && option.is_some(list.find_slice(raw, file)) == (name == "plaintext")
+                && option.is_some(list.find_slice(raw, environment))
+                    == (
+                        name == "plaintext"
+                    ), "wrong direct Secret tape version or disclosure in \(name)",
+        )?
+    }
+    secret_probe(h, dir, [clone(live)], "hirsel+record:unused.tape", true, 8, b"entered")?
+    run(h, dir, ["rm", "fixture.secret"])?
+    let unused = checksum(h, "\(dir)/unused.tape")?
+    secret_probe(h, dir, [], "hirsel+replay:\(unused):unused.tape", true, 0, b"entered")?
+    malformed_secret_grants(h, dir)?
+    for name in ["default", "none", "sealed", "plaintext"] {
+        let digest = checksum(h, "\(dir)/\(name).tape")?
+        let replay = "hirsel+replay:\(digest):\(name).tape"
+        if name == "sealed" {
+            let missing: List[
+                List[String],
+            ] = [[], [clone(sealed)], ["HIRSEL_RECORD_KEY=wrong"], [clone(plain)], [clone(none)]]
+            for envs in missing {
+                secret_probe(h, dir, envs, replay, false, 2, b"")?
+            }
+            secret_probe(h, dir, [clone(sealed), clone(correct)], replay, false, 0, b"entered")?
+            secret_probe(h, dir, [clone(correct)], replay, false, 0, b"entered")?
+            secret_probe(
+                h,
+                dir,
+                [clone(correct)], "hirsel+change:\(digest):sealed.tape",
+                false,
+                0,
+                b"entered",
+            )?
+        } else if name == "plaintext" {
+            secret_probe(h, dir, [clone(none)], replay, false, 2, b"")?
+            secret_probe(h, dir, [clone(correct)], replay, false, 2, b"")?
+            secret_probe(h, dir, [clone(plain)], replay, false, 0, b"entered")?
+            secret_probe(h, dir, [], replay, false, 0, b"entered")?
+        } else {
+            secret_probe(h, dir, [], replay, false, 0, b"entered:denied:denied")?
+        }
+    }
+    Ok(())
 }

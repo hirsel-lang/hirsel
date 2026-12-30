@@ -1,3 +1,5 @@
+extern fn hirsel_core_tape_bind(cfg: u64, names: u64, entry: u64, replay: bool) -> bool noalloc
+extern fn hirsel_core_tape_clear(cfg: u64) noalloc
 extern fn hirsel_core_no_resolver() -> bool noalloc
 
 // "not started: recording admission failed\n"
@@ -22,7 +24,7 @@ fn admitted_recording(os: u64) -> bool noalloc {
         && rt.load64(os + 16) == 0
         && rt.load64(os + 32) <= 1
         && rt.load64(os + 80) == 0
-        && rt.load64(os + 136) == 0
+        && rt.load64(os + 136) <= count
         && rt.load64(os + 160) == 0
         && rt.load64(os + 184) == 0
         && rt.load64(os + 208) == 0
@@ -36,14 +38,20 @@ fn admitted_recording(os: u64) -> bool noalloc {
         && rt.load64(descriptor) == 0x3633303043455248
     let mut mask = (1 << 58) | (rt.load64(os + 40) & ((1 << 59) | (1 << 60) | (1 << 61)))
     let mut i = 0
+    let mut secrets = 0
     while valid && i < count {
         let kind = rt.load8(rows + i * 16)
-        valid = (kind == 0 || kind == 8 || kind == 2 || kind == 4 || kind == 9 || kind == 12 || kind == 23)
-            && (mask & (1 << kind)) == 0
-        mask = mask | (1 << kind)
+        if kind == 11 {
+            secrets = secrets + 1
+        } else {
+            valid = (kind == 0 || kind == 8 || kind == 2 || kind == 4 || kind == 9
+                || kind == 12 || kind == 23) && (mask & (1 << kind)) == 0
+            mask = mask | (1 << kind)
+        }
         i = i + 1
     }
     valid
+        && secrets == rt.load64(os + 136)
         && (mask & ~1) == rt.load64(os + 40)
         && (mask & 1) == rt.load64(os + 32)
         && ((mask & (1 << 23)) != 0) == (rt.load64(os + 304) != 0)
@@ -180,22 +188,30 @@ fn enter_recording(state: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
     let os = t.input
     let cfg = rt.stack_alloc(bytes[LiveConfig], 8)
     let grants = rt.stack_alloc(48, 8)
+    rt.zero(grants, 48)
     let settings = rt.stack_alloc(bytes[LaunchSettings], 8)
     rt.zero(cfg, bytes[LiveConfig])
     rt.zero(settings, bytes[LaunchSettings])
     let live = rt.borrow_mut(LiveConfig, cfg)
     live.base.root_limit = rt.load64(os)
     live.base.grants = grants
+    live.next_handle = 28
+    live.base.provider = cfg + rt.offset_of(LiveConfig, handles)
     live.base.grants_len = rt.load64(os + 64)
     live.base.input = os
     live.base.settings = settings
     if t.mode != 0 {
         live.tape_run = state
     }
+    let secrets = rt.load64(os + 136)
+    let mut ok = secrets == 0 || c.hirsel_core_tape_bind(cfg, t.names, rt.ptr(entry), t.mode == 2)
     let mut i = 0
-    while i < rt.load64(os + 64) {
+    let mut ordinal = 0
+    while ok && i < rt.load64(os + 64) {
         let kind = rt.load8(rt.load64(os + 56) + i * 16)
-        rt.store64(grants + 8 * i, kind + 1)
+        if kind != 11 {
+            rt.store64(grants + 8 * i, kind + 1)
+        }
         if kind == 0 {
             t.process_view = t.count + 1
         } else if kind == 8 {
@@ -208,8 +224,10 @@ fn enter_recording(state: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
             t.tasks = t.count + 1
         }
         if t.mode != 0 && kind != 12 && kind != 23 {
-            encode_grant(state, kind)
-            if t.fault != 0 && t.mode == 2 {
+            encode_grant(state, cfg, i, ordinal, kind)
+            if t.fault != 0 && kind == 11 {
+                ok = false
+            } else if t.fault != 0 && t.mode == 2 {
                 if t.change != 0 {
                     stop(2)
                 }
@@ -217,8 +235,31 @@ fn enter_recording(state: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
             }
             t.count = t.count + 1
         }
+        if kind == 11 {
+            ordinal = ordinal + 1
+        }
         i = i + 1
     }
+    wipe_tape_secret_key(state)
+    let status = if ok {
+        run_recording_guest(state, cfg, entry)
+    } else if t.mode == 2 {
+        2u8
+    } else {
+        103u8
+    }
+    if secrets != 0 {
+        c_void.hirsel_core_tape_clear(cfg)
+    } else {
+        hirsel_core_index_clear(cfg + rt.offset_of(LiveConfig, handle_index))
+    }
+    status
+}
+
+@private_kernel
+fn run_recording_guest(state: u64, cfg: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let os = t.input
     if t.change != 0 && t.end - t.next > 20 && rt.load8(t.next + 20) == 7 {
         stop(2)
     }
@@ -240,7 +281,6 @@ fn enter_recording(state: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
     } else {
         run_program(cfg, entry, 0, 0)
     }
-    hirsel_core_index_clear(cfg + rt.offset_of(LiveConfig, handle_index))
     if t.mode != 0 {
         let p = t.block
         rt.store32(p + 36, 10)
@@ -282,12 +322,18 @@ fn execute_recording(state: u64, path: u64, entry: fn(u64, u64, u64) -> u8) -> u
         ready = raw != 0 && same_recording(path, raw, rt.load64(size))
         if ready {
             rt.copy(p, raw + 23, 16)
+            if !t.explicit_mode && t.secret_mode == 0 && rt.load16(raw + 20) == 37 {
+                t.format_version = 37
+            }
+            ready = rt.load16(raw + 20) == t.format_version
         }
     } else if ready {
         ready = rt.syscall(318, p, 16, 1) == 16
     }
     if ready {
-        let n = tape_header(p, t.input, descriptor + 80, descriptor + 16, descriptor + 48, image)
+        let n = tape_header_version(
+            p, t.input, descriptor + 80, descriptor + 16, descriptor + 48, image, t.format_version,
+        )
         ready = n != 0
         if t.mode == 2 {
             ready = ready && n <= rt.load64(size)
@@ -311,7 +357,7 @@ fn execute_recording(state: u64, path: u64, entry: fn(u64, u64, u64) -> u8) -> u
         if t.mode == 1 {
             finish_tape_writer(t.writer)
         }
-    } else if t.mode == 1 {
+    } else if t.mode == 1 && t.secret_mode == 0 {
         t.mode = 0
         status = enter_recording(state, entry)
         tape_loss(0, false)
@@ -371,7 +417,7 @@ fn memory_report_refused() -> bool noalloc {
 }
 
 @private_kernel
-pub fn hirsel_core_tape_run(input: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
+pub fn hirsel_core_tape_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
     let mut status = 103u8
     if input == 0 || !admitted_recording(input) {
         diagnostic(0, rt.global(check_record_input), 40)
@@ -383,14 +429,20 @@ pub fn hirsel_core_tape_run(input: u64, entry: fn(u64, u64, u64) -> u8) -> u8 no
         rt.zero(state, bytes[TapeRun])
         let t = rt.borrow_mut(TapeRun, state)
         t.input = input
+        t.names = names
         t.mode = recording_path(rt.load64(input + 312), path, state)
-        if t.mode == 0 {
+        let configured = configure_tape_secret(state, t.mode == 2)
+        t.format_version = if t.secret_mode == 0 { 36 } else { 37 }
+        if !configured {
+            status = if t.mode == 2 { 2u8 } else { 103u8 }
+        } else if t.mode == 0 {
             status = enter_recording(state, entry)
         } else if t.mode == 1 || t.mode == 2 {
             status = execute_recording(state, path, entry)
         } else {
             diagnostic(0, rt.global(check_record_path), 35)
         }
+        wipe_tape_secret_key(state)
     }
     status
 }

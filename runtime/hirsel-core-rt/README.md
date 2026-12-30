@@ -16,7 +16,7 @@ x86-64 and arm64 binaries and a checked reader.
 
 ## Recording and replay
 
-[Blocks](format.hirsel) encode the Format 36 little-endian HTB header,
+[Blocks](format.hirsel) encode the Format 36 little-endian HTB header and the Format 37 Secret-envelope extension,
 canonical varints, sequence numbers and XXH3 checksums over tape ID plus
 block bytes. The index tracks parent and spawn identities, terminal states,
 opaque and pruned streams, and SHA-256 verified raw and shared blobs.
@@ -66,7 +66,9 @@ against the same runtime archive as the provider tests. To run just the
 They check output and exit with capture off and on, private tape permissions,
 no live writes during replay, and loss diagnostics for a missing directory
 or a collision with an existing tape. The last check records and replays a program
-with tasks, using the recording shell in the kit of `HIRSEL`.
+with tasks, using the recording shell in the kit of `HIRSEL`. For the Secret-only matrix,
+run `"$runner/host" "$runner/driver" record-secrets PATH/TO/recording/runtime.a` from
+the repository root. It captures two synthetic sources and removes them before replay.
 
 [Grants](bare/grants.hirsel) checks the ordered requirement rows, indices,
 duplicate kinds, directory count, network rule and grant mask. [Operations](bare/operations.hirsel)
@@ -74,8 +76,14 @@ records choice, issue and completion for synchronous requests with up to
 64 KiB of answer bytes. Replay uses recorded answers without calling live
 providers. The recorded launch grants are Args, stdout, stderr, Clock,
 Random, a read-only directory, Net listens, connects and UDP binds under a
-multi-rule policy and Tasks. The recorder
-refuses live-only Env, Secret and Compiler bindings before opening the tape.
+multi-rule policy and Tasks. Env and Compiler remain live-only. Secret grants use
+source-free Format 36 by default. An explicit `HIRSEL_RECORD_MODE=sealed` with a
+`HIRSEL_RECORD_KEY` path to a separate 32-byte key file writes authenticated
+encrypted Secret envelopes in Format 37. `HIRSEL_RECORD_MODE=plaintext` writes
+the source bytes for development. Replay never opens the original Secret source.
+On a source-free tape the recorded program can start, but its first operation
+using the absent Secret returns a refusal. Sealed replay requires the correct key
+before the recorded program starts.
 Default `listen_with` and `connect_with` calls record and replay as `listen` and
 `connect`. UDP opens and binds record too, with any buffer sizes. Tuned listens or
 connects, UDP busy polling or timestamps, TCP option changes, statistics and stamped receives return

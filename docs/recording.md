@@ -25,9 +25,10 @@ to select the recording shell with capture initially off.
 
 The Linux x86-64 standalone entry accepts raw tapes from the same recording
 build. The program must use the scoped runtime. The launcher accepts
-`Clock`, `Tasks`, `Stdout` and `Cores=N` (an unsigned 32-bit count). The compiler checks
-the linked operations before starting the program. Secret bindings and other
-grants are refused before opening their sources or touching a recording.
+`Clock`, `Tasks`, `Stdout`, `Secret` and `Cores=N` (an unsigned 32-bit count).
+The compiler checks the linked operations before starting the program. Unsupported
+grants are refused before opening their sources or touching a recording. Secret
+bindings follow the explicit source-free, sealed or plaintext policy described below.
 
 - Local tasks support clock reads, virtual clock creation, `host.sleep_until`,
   `host.wait_until`, `host.sleep_until_wall`, spawn, cancellation, join and try-join, channels,
@@ -64,7 +65,9 @@ grants are refused before opening their sources or touching a recording.
 - Only code that the program links is judged. Its package may hold functions that use a
   sealed key or an unsupported helper, as long as the recorded entry never reaches them.
 - A program may link code for a handle that it has no way to get. An externally supplied
-  `Client`, `Socket` or `Secret[Bytes]` has no maker in the recorded entry. Native file,
+  `Client` or `Socket` has no maker in the recorded entry. A `Secret[Bytes]` can instead
+  be supplied by a grant. HMAC signing, verification and SHA-256 key derivation on that
+  grant run locally; replay follows the tape's Secret policy. Native file,
   directory and directory-listing operations, publishing to a posted value and writing
   telemetry remain unsupported. Connections made by deterministic `conn.new`
   are rebuilt in the same order, so
@@ -151,9 +154,10 @@ It retains the test's image as `hirsel run --record` does, so `hirsel tape repla
 replays it.
 
 Both commands check the grants that the selected test takes, including any its fixture
-adds. A test that takes `Clock`, `Tasks`, `Stdout` or the `Foreign` grant of a Wasm
-module can be recorded in a package whose other tests take a `Dir` or a `Secret`. A selected test with any other grant is refused
-before its sources open, the test starts or a tape is created.
+adds. A test that takes `Clock`, `Tasks`, `Stdout`, `Secret` or the `Foreign` grant of a Wasm
+module can be recorded in a package whose other tests take a `Dir`. A selected test with any other grant is refused
+before its sources open, the test starts or a tape is created. Secret capture follows the
+[Secret recording policy](#secret-recording-policy).
 
 Use `--replay --tape FILE` with one selected test and no grants to check
 an existing raw test tape. A different image is refused before entry with
@@ -215,6 +219,27 @@ A recording executable started with the environment variable `HIRSEL_RECORD=PATH
 into PATH. The runtime reads the variable and removes it from the environment before the run
 starts, so no grant observes it. Started without it, the executable runs with recording off.
 An executable built without recording never reads it.
+
+<a id="secret-recording-policy"></a>
+Secret grants have an explicit recording policy. The default is source-free and is also
+selectable with `HIRSEL_RECORD_MODE=none`. A source-free tape keeps only the Secret
+designation, not the bytes. During capture the program can use the live Secret. During
+replay the recorded program can start without the source. Its first operation using the
+absent Secret returns a refusal without contacting a source or provider. A program that
+handles the refusal may still finish; one that takes a different path can diverge.
+
+For a trusted development capture that must replay Secret-consuming code, set
+`HIRSEL_RECORD_MODE=sealed` and `HIRSEL_RECORD_KEY=PATH`, where PATH names a separate
+32-byte key file. The runtime writes an authenticated encrypted envelope for each Secret
+source and wipes the key after capture or replay. The key is never copied into the tape.
+The same key is required for replay. A missing or incorrect key stops replay before
+the recorded program starts. The runtime removes the mode and key-path variables before
+entry, so they are not visible to the program or inherited by a child process.
+
+`HIRSEL_RECORD_MODE=plaintext` is an explicit development escape hatch. It stores Secret
+bytes in the tape and permits replay without a key. Use it only when credential-bearing
+tapes are acceptable. The mode is never inferred for capture, and an unknown mode refuses
+before the recorded program starts.
 
 **Same observations.** Given the same values at the
 [replay point](spec/capabilities.md#cap-8-the-replay-point) in the same order, a build without
@@ -824,24 +849,22 @@ Where cleartext can be in a recording:
 
 | bytes | in the recording? | why |
 |---|---|---|
-| bytes supplied by a `Secret` grant | never via the grant, send or `TLS_ACCEPT` record | Replay uses the designation. |
+| bytes supplied by a `Secret` grant | not in a source-free grant; encrypted in a sealed grant; cleartext only in an explicitly plaintext grant | The standalone runtime restores material only from a Format 37 envelope, never from the original source. |
 | a sealed secret | only where the bytes were already there, as the received plaintext they were computed from | Replay recomputes the same bytes from those deliveries, so the seal adds nothing. |
 | received plaintext (response bodies, cookies, minted tokens; a child's stdout and stderr; received datagrams) | always, exactly as received | Replay delivers these bytes to the program, so it needs them exactly. |
 | a credential fetch ([credential grants](spec/tls.md#tls-7-credential-grants)) | the access key id and session token, as received plaintext; never the secret key | The key is sealed by the provider. Replay makes a designation with no bytes, as for a grant. |
 | a line read by `stdin.read_secret` ([stdin](../core/std/api/stdin.md#secret-input)) | never, nor its length | The line goes from the terminal into run-owned storage. The `STDIN_SECRET` issue holds `until` and the policy text, and its delivery holds the outcome and, on success, the designation's delivery position. The charge is fixed, so nothing recorded depends on the line. Replay touches no terminal and makes a designation with no bytes, as for a grant. |
-| a wrapped secret | only as `wrap`'s blob, sealed under the KEK | Replay delivers the blob, and opening it needs the KEK's bytes, which a recording never holds. |
+| a wrapped secret | only as `wrap`'s blob, sealed under the KEK | Replay delivers the blob, and opening it needs the KEK's bytes, which a source-free grant does not hold. |
 | a SCRAM exchange | the salt, iteration count, nonces and the server's `v=`, as received plaintext; never the proof | The server's messages are deliveries. With the client's first message they let a holder of the tape test password guesses offline, which is one reason every tape is credential-bearing. The proof would give the same, so it is not stored. |
 | an opaque key schedule's secrets, or a sealer's, opener's, header mask's or key share's key ([packet ciphers and key agreement](spec/tls.md#tls-8-packet-ciphers-and-key-agreement)) | never; the issue holds the origins it was made from | Replay delivers each seal, open, mask and Finished value from the recording. Replay recomputes a virtual schedule in the unit that made it from the seed and the recorded peer messages. An arriving schedule takes its operations through the receiving unit's replay point. |
 | a key drawn from a host `Random` (a key share, a signing key, an ECDSA nonce) | never; the delivery holds the public key | The draw happens inside the provider and does not pass the replay point. |
 | a packet's plaintext on an opaque path | sealed plaintext as the canonical-arguments rule stores it; every successfully opened plaintext in full, including through `open_into` | Replay checks seals and delivers opens. Opened plaintext is whatever the peer sent (media, or credentials sent inside it), which is one more reason every tape is credential-bearing. |
 | sent plaintext | as the canonical-arguments rule stores it: 16 bytes or fewer literally, otherwise a digest | Replay only checks sends. |
 
-A replay gets the same results without a secret's bytes. The launcher does not read the
-secret's source; the replaying run gets a designation with no bytes behind it. No operation
-reads a secret's bytes, so the program computes the same values, and the deliveries that
-depend on the secret, the server's replies, come from the recording. `SEND_SECRET` on
-replay checks each designation and the digests of `wire` and `marks`, and delivers the
-recorded outcome.
+Recorded provider deliveries do not need the Secret source. For example, `SEND_SECRET`
+checks each designation and the digests of `wire` and `marks`, then delivers the recorded
+outcome. That is different from a local Secret operation such as HMAC: it needs the
+bytes, so source-free replay returns a refusal at that operation.
 
 ## Debugging a tape
 
@@ -1037,7 +1060,7 @@ and `--anchors DIR`<!-- doc-ref: planned --> reads them.
 ### Values and expressions
 
 - Locals, arguments and captured values are read from the unit's state through the debug
-  map. A `Secret[Bytes]` shows its designation; it has no bytes in a replay.
+  map. A `Secret[Bytes]` shows its designation, not its bytes.
 - A watch, hover or breakpoint condition is compiled against the stopped frame's scope and
   run on a clone of the unit under a host with no provider and a step bound. A session's
   state and position are the same before and after any evaluation.
@@ -2014,5 +2037,5 @@ recording. It runs against a controlled provider that the run's configuration ch
 | **Head boot stamp** (PLANNED) | a Store retry resamples time or replay uses the caller's clock | In the participating Runner entry harness force a Store retry. Check one head read and one stamp frame for the call, identical values in both executions of the body, and a fresh stamp for the next call. Replay with no host clock. |
 | **Complete Place transfer replay** | a later schedule divergence escapes a prefix replay | In the tape replay harness, freshly record a Place transfer workload through account setup, concurrent transfers, balance verification and shutdown. Replay the whole recording and require `Sealed` at its natural end. |
 | **Replay is offline** | replay reaching the host or needing keys | Record an HTTPS GET against a loopback server. Replay it with a refuse-all inner provider, the server stopped, and the roots file removed. The response bytes, the protocol and the peer digest equal the recorded run's, and the inner provider records zero calls. |
-| **Replay without the secret** | replay reading the secret's source | Replay a recorded run that sent a `Secret[Bytes]` ([TLS verification](spec/tls.md#laws)) with the environment variable unset. The run starts, its outputs match byte for byte, and the inner provider records zero calls. |
-| **Secrets never reach a recording** | a secret's bytes appearing in a frame or digest | Search a recording of a `Secret[Bytes]`-sending run for the secret value, its base64 encoding, and its raw bytes: there are no hits. |
+| **Replay without the secret** | replay reading the secret's source | For a source-free Format 36 tape, replay a run that does not consume its `Secret[Bytes]` ([TLS verification](spec/tls.md#laws)) with the source environment variable unset. It starts and the inner provider records zero calls. A Secret-consuming run returns refusal at its first Secret operation. For a Format 37 sealed tape, provide only the external 32-byte key and require the same result without the source. |
+| **Secrets never reach a recording** | a secret's bytes appearing in a frame or digest | Search a default source-free or sealed recording of a `Secret[Bytes]`-sending run for the secret value, its base64 encoding, and its raw bytes: there are no hits. The explicit plaintext mode is the documented exception. |
