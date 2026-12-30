@@ -110,7 +110,9 @@ literal: `300` as a `u8`, `300u8`, and a magnitude above `MAX` that is not the o
 negation giving `MIN`. A literal operand ([LANG-21](language.md#lang-21-operators)) is
 evaluated when checked; one whose evaluation fails in the type it takes (a value that does
 not fit, a division by zero, a shift count out of range) is refused here, at the
-literal operand, and never fails at run time. With an expected numeric parameter the
+literal operand, and never fails at run time. An operation on constant operands (LANG-21)
+that is certain to fail, such as `100i8 + 100i8` or `1i8 / 0i8`, is refused here too, at the
+operation. With an expected numeric parameter the
 checker evaluates a literal operand once at each admitted width and signedness. A failure
 at any width refuses the definition. Specialization selects the checked word for its type.
 For `I: integer`, `let n: I = 127` succeeds and `let n: I = 100 + 100` overflows
@@ -128,6 +130,10 @@ fn f() -> u8 { 300 }                                      // refused: LANG-3, 30
 ```
 ```hirsel
 fn f(x: u8) -> bool { (255 + 1) < x }                     // refused: LANG-3, at 255 + 1: 256 is not a u8
+```
+```hirsel
+fn sum() -> i8 { 100i8 + 100i8 }                          // refused: LANG-3, 200 does not fit i8
+fn quotient() -> i8 { 1i8 / 0i8 }                         // refused: LANG-3, division by zero
 ```
 ```hirsel
 fn f() -> f64 { 1 }                                       // refused: LANG-3, 1 is an integer

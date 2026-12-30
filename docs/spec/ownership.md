@@ -724,7 +724,9 @@ uninit. Any other assignment is refused here, at `q`.
 one, by rows T3.1 to T3.4 of the [transition table](#own-26-the-transition-table). From the
 resolution of `q` until the install, `q` is reserved: `e` may read and view places
 overlapping `q`, but may not move, assign, replace, destructure, lend `mut` or drop any of
-them, so a failure in `e` leaves `q` unchanged. An index inside `q`, or inside any place
+them, so a failure in `e` leaves `q` unchanged. The new value is installed before the old one
+is dropped and belongs to `q` from then on: if the old value's finalizer fails, `q` holds the
+new value and its owner cleans it up as usual. An index inside `q`, or inside any place
 read, holds the element, `Box` or counted payload it indexes in the same way until the index
 is evaluated ([OWN-9](#own-9-overlap)). `q` must not overlap a frozen place.
 Compound assignment (`+=`) is plain-only: it resolves `q` once, reads its old value,
@@ -733,6 +735,36 @@ evaluates the right side, computes, and installs.
 ```hirsel
 fn f(mut s: String) { s = string.from("new") }  // old s dropped at install
 ```
+```hirsel run
+resource type Job { a: i64, b: i64 }
+  drop(j) { let _ = j.a / j.b }
+fn job(a: i64, b: i64) -> Job {
+  match Job(a: a, b: b) { Ok(take j) => j, Error(_) => fail("capacity") }
+}
+fn swap() {
+  let mut q = job(1, 0)
+  q = job(-9223372036854775808, -1)       // the old job fails with Division
+  fail("never runs")
+}                                         // then q's new one fails with Overflow
+pub fn main() -> Result[(), Exit] {
+  let Ok(Error(causes)) = isolate(swap) else { return Error(Exit(status: 1)) }
+  let mut seen = ""
+  for c in causes {
+    let name = if let Division = c.kind { "Division " } else if let Overflow = c.kind { "Overflow " } else { "?" }
+    string.push(mut seen, name)
+  }
+  assert(seen == "Division Overflow ")
+  Ok(())
+}
+```
+
+Output:
+
+```text
+```
+
+Outcome: success.
+
 ```hirsel
 fn f(mut xs: List[u64]) { xs[0] = { xs = list.new(); 7 } }  // refused: OWN-12, xs is reserved
 ```

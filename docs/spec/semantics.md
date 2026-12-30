@@ -15,7 +15,8 @@ takes is [LANG-21](language.md#lang-21-operators). Conversions are named and tak
 target from the expected type. `int.widen` is accepted only where every value of `T` fits
 in `U`, and `int.truncate` only where `U` is no wider than `T`; any other instantiation is
 refused at the call. `int.narrow` fails with `Overflow`, `int.try_narrow` returns
-`Option[U]`, and `int.truncate` keeps the low bits. `int.mul_wide` gives the full 128-bit product of two `u64`
+`Option[U]`, and `int.truncate` keeps the low bits. An operator or `int.narrow` that is
+certain to fail on constant operands (LANG-21) is refused when it is checked instead. `int.mul_wide` gives the full 128-bit product of two `u64`
 as its high and low halves. The bit counts are `int.leading_zeros`, the zero bits above the
 highest one bit, `int.trailing_zeros`, the zero bits below the lowest one bit, and
 `int.count_ones`, the one bits; each returns a `u32`, the first two the width for 0, and
@@ -32,6 +33,9 @@ fn same_width[I: integer](x: I) -> I { int.widen(x) }
 ```
 ```hirsel
 fn grow(x: u8) -> u32 { int.truncate(x) }                // refused: SEM-1, u32 is wider than u8
+```
+```hirsel
+fn byte() -> u8 { int.narrow(300u64) }                   // refused: LANG-13, 300 does not fit u8
 ```
 
 ### SEM-2: Floats

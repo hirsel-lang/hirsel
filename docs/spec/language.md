@@ -905,7 +905,9 @@ expression. A `loop` evaluates to the value of the `break` that leaves it; `whil
 evaluate to unit. The body of a `loop`, `while` or `for` is checked against unit
 (LANG-11), so a value it should keep is bound or discarded with `;`. Any of them may carry
 a label, `'l:`. `break v` leaves the innermost loop with `v`, `break 'l v` the labelled
-block or loop; `continue` selects the innermost loop or the labelled one. A label cannot
+block or loop; `continue` selects the innermost loop or the labelled one. The condition and
+the `limit` of a `while c` are outside that `while`: a `break` or `continue` in one acts on
+the loop around the `while`, and cannot name the `while`'s own label. A label cannot
 shadow an active label, and no exit crosses a closure. These are refused at the exit: a
 `break` or `continue` with no loop to leave, a `continue` whose label names a block, and a
 `break` with a value out of `while` or `for`, which have no value to give.
@@ -924,6 +926,28 @@ fn find(xs: List[u64], k: u64) -> Option[u64] {
   let mut i: u64 = 0
   loop { if i == list.len(xs) { break None }; if xs[i] == k { break Some(i) }; i += 1 }
 }
+```
+```hirsel run
+pub fn main() -> Result[(), Exit] {
+  let mut n: u64 = 0
+  loop {
+    while ({ if n == 3 { break }; true }) { n += 1 }
+    n += 100                              // never runs: the `break` leaves the `loop`
+  }
+  assert(n == 3)
+  Ok(())
+}
+```
+
+Output:
+
+```text
+```
+
+Outcome: success.
+
+```hirsel
+fn f(c: bool) { while ({ if c { break }; true }) {} }     // refused: LANG-15, no loop around the while
 ```
 ```hirsel
 fn f(c: bool) -> u64 { 'b: { if c { continue 'b }; 1 } }  // refused: LANG-15, 'b labels a block
@@ -1660,9 +1684,27 @@ expected type for an operator whose result is its operand type, and LANG-11 refu
 them otherwise. So `1 + x`
 and `(1 + 2) < x` type their literals from `x`, and `1 < 2` has no type.
 
+A **constant operand** is a number, character or byte literal, with or without a suffix; a
+constant, core's included, whose initialiser is a constant operand; `bytes[T]` of a type with
+no parameter; or parentheses, an operator, `int.widen`, `int.narrow`, `char.to_u32` or a
+`float` bit conversion applied only to constant operands. Nothing else is one: not a local, a
+field or item, a block or branch, an ascription or any other call. An integer operation whose
+operands are all constant operands and which is certain to fail is refused when the
+definition is checked, even where no run reaches it (LANG-3, SEM-1). With any other
+operand, as in `x / 0`, it is accepted and fails when it runs.
+
 ```hirsel
 fn f(x: u8) -> bool { (1 + 2) < x && !(x == 7) }
 fn bits(x: u8) -> u8 { x & ~8 }
+```
+```hirsel
+const STEP: i8 = 100
+fn local() -> i8 { let step = STEP; step + 100i8 }        // fails with Overflow when it runs
+```
+```hirsel
+const STEP: i8 = 100
+fn named() -> i8 { STEP + 100i8 }                         // refused: LANG-3, 200 does not fit i8
+fn unreached(c: bool) -> i8 { if c && false { 1i8 / (STEP - STEP) } else { 0 } }   // refused: LANG-3, division by zero
 ```
 ```hirsel
 fn f(a: bool, b: bool) -> bool { a + b }                  // refused: LANG-21, + on bool
