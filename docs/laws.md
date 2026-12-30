@@ -93,7 +93,8 @@ its row.
 ([PROG-5](spec/programs.md#prog-5-code-identity)):
 
 - `std.prop.search`, `check`, `all`, `check_tasks`, `check_corpus`,
-  `check_tasks_corpus`, and `check_coverage`;
+  `check_tasks_corpus`, `check_coverage`, and `check_rule`, which runs each `@rule` and
+  `@prove` function;
 - `std.prop.sometimes`;
 - `std.model.explore`, `check`, `conforms` and `conforms_check`
   ([model](../core/std/api/model.md)).

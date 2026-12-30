@@ -481,8 +481,8 @@ and a baseline comparison is red when a label's count falls to 0 or the label di
 ([law table](../../../docs/laws.md#rows)). Calling it is optional; a law without it reports
 `no reach declared`. No program can read a count.
 
-The runner observes the returns of `search`, `check`, `all`, `check_tasks`, `check_corpus`
-and `check_tasks_corpus`, and reports a strength row (`held`, `truncated`, `vacuous`,
+The runner observes the returns of `search`, `check`, `all`, `check_tasks`, `check_corpus`,
+`check_tasks_corpus` and `check_rule`, and reports a strength row (`held`, `truncated`, `vacuous`,
 `sampled`, `gave up`, `falsified`) beside pass and fail. A law that swallows `Truncated` or
 `Held(0, d)` with a catch-all arm still passes, but its row says so. Nothing here changes
 `AllOutcome`, `Outcome` or any report line.
