@@ -27,7 +27,7 @@ instance : HInt UInt8 where
   bits := 8
   signed := false
   toInt x := Int.ofNat x.toNat
-  ofInt n := UInt8.ofNat (Int.emod n (2 ^ 8)).toNat
+  ofInt n := UInt8.ofNat (n % 2 ^ 8).toNat
   toU64Bits x := x.toUInt64
   ofU64Bits u := u.toUInt8
 
@@ -35,7 +35,7 @@ instance : HInt UInt16 where
   bits := 16
   signed := false
   toInt x := Int.ofNat x.toNat
-  ofInt n := UInt16.ofNat (Int.emod n (2 ^ 16)).toNat
+  ofInt n := UInt16.ofNat (n % 2 ^ 16).toNat
   toU64Bits x := x.toUInt64
   ofU64Bits u := u.toUInt16
 
@@ -43,7 +43,7 @@ instance : HInt UInt32 where
   bits := 32
   signed := false
   toInt x := Int.ofNat x.toNat
-  ofInt n := UInt32.ofNat (Int.emod n (2 ^ 32)).toNat
+  ofInt n := UInt32.ofNat (n % 2 ^ 32).toNat
   toU64Bits x := x.toUInt64
   ofU64Bits u := u.toUInt32
 
@@ -51,7 +51,7 @@ instance : HInt UInt64 where
   bits := 64
   signed := false
   toInt x := Int.ofNat x.toNat
-  ofInt n := UInt64.ofNat (Int.emod n (2 ^ 64)).toNat
+  ofInt n := UInt64.ofNat (n % 2 ^ 64).toNat
   toU64Bits x := x
   ofU64Bits u := u
 
@@ -86,6 +86,12 @@ instance : HInt Int64 where
   ofInt n := Int64.ofInt n
   toU64Bits x := x.toBitVec.toNat.toUInt64
   ofU64Bits u := Int64.ofInt (Int.ofNat u.toNat)
+
+instance [HInt α] : HOrd α where
+  cmp a b :=
+    if HInt.toInt a < HInt.toInt b then .less
+    else if HInt.toInt b < HInt.toInt a then .greater
+    else .equal
 
 def add [HInt α] (a b : α) : Prog α :=
   let r := HInt.toInt a + HInt.toInt b
@@ -209,8 +215,8 @@ def intAbs [HInt α] (a : α) : Prog α :=
   let r := Int.ofNat (HInt.toInt a).natAbs
   if HInt.inRange α r then pure (HInt.ofInt r) else throw .overflow
 
-def unsignedAbs [HInt α] (a : α) : UInt64 :=
-  (HInt.toInt a).natAbs.toUInt64
+def unsignedAbs [HInt α] [HInt β] (a : α) : β :=
+  HInt.ofInt (HInt.toInt a).natAbs
 
 def divFloor [HInt α] (a b : α) : Prog α :=
   if HInt.toInt b == 0 then throw .division
@@ -224,7 +230,7 @@ def divCeil [HInt α] (a b : α) : Prog α :=
     let q := -(Int.fdiv (-(HInt.toInt a)) (HInt.toInt b))
     if HInt.inRange α q then pure (HInt.ofInt q) else throw .overflow
 
-private def countLeadingAux (bits : Nat) (x : Nat) : Nat → Nat
+def countLeadingAux (bits : Nat) (x : Nat) : Nat → Nat
   | 0 => 0
   | k + 1 =>
     if (x / (2 ^ k)) % 2 == 1 then bits - (k + 1)
@@ -236,7 +242,7 @@ def leadingZeros [HInt α] (a : α) : UInt32 :=
   if x == 0 then w.toUInt32
   else (countLeadingAux w x w).toUInt32
 
-private def countTrailingAux (x : Nat) : Nat → Nat
+def countTrailingAux (x : Nat) : Nat → Nat
   | 0 => 0
   | k + 1 =>
     if x % 2 == 1 then 0
@@ -248,7 +254,7 @@ def trailingZeros [HInt α] (a : α) : UInt32 :=
   if x == 0 then w.toUInt32
   else (countTrailingAux x w).toUInt32
 
-private def countOnesAux (x : Nat) : Nat → Nat
+def countOnesAux (x : Nat) : Nat → Nat
   | 0 => 0
   | k + 1 => (x % 2) + countOnesAux (x / 2) k
 
@@ -259,7 +265,7 @@ def ilog2 [HInt α] (a : α) : Option UInt32 :=
   if HInt.toInt a == 0 then none
   else some ((HInt.bits α - 1).toUInt32 - leadingZeros a)
 
-private def swapBytesAux (x : Nat) (n : Nat) : Nat → Nat → Nat
+def swapBytesAux (x : Nat) (n : Nat) : Nat → Nat → Nat
   | 0, acc => acc
   | k + 1, acc =>
     let b := (x / (2 ^ ((n - 1 - k) * 8))) % 256
@@ -270,7 +276,7 @@ def swapBytes [HInt α] (a : α) : α :=
   let res := swapBytesAux (HInt.toU64Bits a).toNat nBytes nBytes 0
   HInt.ofU64Bits res.toUInt64
 
-private def reverseBitsAux (x : Nat) : Nat → Nat → Nat
+def reverseBitsAux (x : Nat) : Nat → Nat → Nat
   | 0, acc => acc
   | k + 1, acc => reverseBitsAux (x / 2) k (acc * 2 + (x % 2))
 
@@ -324,8 +330,6 @@ def subBorrow (a b : UInt64) (borrow : Bool) : UInt64 × Bool :=
 
 def charFrom (n : UInt32) : Option Char :=
   if h : n.isValidChar then some ⟨n, h⟩ else none
-
-def charToU32 (c : Char) : UInt32 := c.val
 
 def utf8Len (c : Char) : UInt64 :=
   let n := c.val.toNat

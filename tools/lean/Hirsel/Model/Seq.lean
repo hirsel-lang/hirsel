@@ -3,14 +3,11 @@ import Hirsel.Model.Int
 
 namespace Hirsel.Model
 
-def fitsBytes (len : Nat) (elemSize : Nat) : Bool :=
-  elemSize == 0 || len * elemSize < MAX_BYTES
+instance : HOrd String where
+  cmp a b := lexList a.toUTF8.toList b.toUTF8.toList
 
-def listNew : List α := []
-
-def listWithCapacity (α : Type) [ByteSize α] (cap : UInt64) : Prog (List α) :=
-  if fitsBytes cap.toNat (ByteSize.size α) then pure []
-  else throw .capacity
+def listWithCapacity (size : Nat) (cap : UInt64) : Prog (List α) :=
+  if fits size cap.toNat then pure [] else throw .capacity
 
 def listLen (xs : List α) : UInt64 :=
   xs.length.toUInt64
@@ -26,17 +23,17 @@ def listIdx (xs : List α) (i : UInt64) : Prog α :=
   | some v => pure v
   | none => throw .bounds
 
-def listAssignIdx (xs : List α) (i : UInt64) (v : α) : Prog (List α) :=
-  if i.toNat < xs.length then pure (xs.set i.toNat v)
-  else throw .bounds
+/-- `xs` with `v` at an index already checked. -/
+def listPut (xs : List α) (i : UInt64) (v : α) : List α :=
+  xs.set i.toNat v
 
 def listSet (xs : List α) (i : UInt64) (v : α) : Prog (α × List α) :=
   match xs[i.toNat]? with
   | some old => pure (old, xs.set i.toNat v)
   | none => throw .bounds
 
-def listPush [ByteSize α] (xs : List α) (v : α) : Prog (List α) :=
-  if fitsBytes (xs.length + 1) (ByteSize.size α) then pure (xs ++ [v])
+def listPush (size : Nat) (xs : List α) (v : α) : Prog (List α) :=
+  if fits size (xs.length + 1) then pure (xs ++ [v])
   else throw .capacity
 
 def listPop (xs : List α) : Option α × List α :=
@@ -54,12 +51,12 @@ def listSlice (xs : List α) (lo hi : UInt64) : Prog (List α) :=
     pure ((xs.drop lo.toNat).take (hi.toNat - lo.toNat))
   else throw .bounds
 
-def listAppend [ByteSize α] (xs ys : List α) : Prog (List α) :=
-  if fitsBytes (xs.length + ys.length) (ByteSize.size α) then pure (xs ++ ys)
+def listAppend (size : Nat) (xs ys : List α) : Prog (List α) :=
+  if fits size (xs.length + ys.length) then pure (xs ++ ys)
   else throw .capacity
 
-def listFill [ByteSize α] (xs : List α) (count : UInt64) (v : α) : Prog (List α) :=
-  if fitsBytes (xs.length + count.toNat) (ByteSize.size α) then
+def listFill (size : Nat) (xs : List α) (count : UInt64) (v : α) : Prog (List α) :=
+  if fits size (xs.length + count.toNat) then
     pure (xs ++ List.replicate count.toNat v)
   else throw .capacity
 
@@ -79,9 +76,9 @@ def listCopyWithin (xs : List α) (src dst count : UInt64) : Prog (List α) :=
     pure (xs.take dst.toNat ++ chunk ++ xs.drop (dst.toNat + count.toNat))
   else throw .bounds
 
-def listInsert [ByteSize α] (xs : List α) (i : UInt64) (v : α) : Prog (List α) :=
+def listInsert (size : Nat) (xs : List α) (i : UInt64) (v : α) : Prog (List α) :=
   if i.toNat > xs.length then throw .bounds
-  else if !fitsBytes (xs.length + 1) (ByteSize.size α) then throw .capacity
+  else if !fits size (xs.length + 1) then throw .capacity
   else pure (xs.take i.toNat ++ [v] ++ xs.drop i.toNat)
 
 def listRemove (xs : List α) (i : UInt64) : Prog (α × List α) :=
@@ -106,25 +103,23 @@ def listSwap (xs : List α) (i j : UInt64) : Prog (List α) :=
   | some vi, some vj => pure ((xs.set i.toNat vj).set j.toNat vi)
   | _, _ => throw .bounds
 
-def listReserve [ByteSize α] (xs : List α) (additional : UInt64) : Prog (List α) :=
-  if fitsBytes (xs.length + additional.toNat) (ByteSize.size α) then pure xs
+def listReserve (size : Nat) (xs : List α) (additional : UInt64) : Prog (List α) :=
+  if fits size (xs.length + additional.toNat) then pure xs
   else throw .capacity
 
-def listTryReserve [ByteSize α] (xs : List α) (additional : UInt64) (r : Refusals) :
-    Prog (Except Capacity Unit × List α × Refusals) :=
-  if additional == 0 then
-    pure (.ok (), xs, r)
+/-- Reserving `more` places after `used`: `r` says which requests memory refuses. -/
+def tryReserve (size used : Nat) (more : UInt64) (r : Refusals) : Except Capacity Unit × Refusals :=
+  if more == 0 then (.ok (), r)
   else
     let next := { r with step := r.step + 1 }
-    if !fitsBytes (xs.length + additional.toNat) (ByteSize.size α) || r.refuse r.step then
-      pure (.error (Capacity.mk (r.req r.step) (r.avail r.step)), xs, next)
-    else
-      pure (.ok (), xs, next)
+    if !fits size (used + more.toNat) || r.refuse r.step then
+      (.error ⟨r.req r.step, r.avail r.step⟩, next)
+    else (.ok (), next)
 
 def listStartsWithAt [BEq α] (xs : List α) (atIdx : UInt64) (pref : List α) : Bool :=
   atIdx.toNat + pref.length ≤ xs.length && (xs.drop atIdx.toNat).take pref.length == pref
 
-private def findByteAux (needle : UInt8) (idx : Nat) : List UInt8 → Option UInt64
+def findByteAux (needle : UInt8) (idx : Nat) : List UInt8 → Option UInt64
   | [] => none
   | b :: bs => if b == needle then some idx.toUInt64 else findByteAux needle (idx + 1) bs
 
@@ -136,29 +131,29 @@ def listFindByte (xs : List UInt8) (lo hi : UInt64) (needle : UInt8) : Prog (Opt
 def compareBytes (a b : List UInt8) : Order :=
   lexList a b
 
-private def readLeAux : List UInt8 → Nat → UInt64
+def readLeAux : List UInt8 → Nat → UInt64
   | [], _ => 0
   | b :: bs, shift => (b.toUInt64 <<< shift.toUInt64) ||| readLeAux bs (shift + 8)
 
-private def readBeAux : List UInt8 → UInt64 → UInt64
+def readBeAux : List UInt8 → UInt64 → UInt64
   | [], acc => acc
   | b :: bs, acc => readBeAux bs ((acc <<< 8) ||| b.toUInt64)
 
-private def encodeLeAux (u : UInt64) : Nat → List UInt8
+def encodeLeAux (u : UInt64) : Nat → List UInt8
   | 0 => []
   | k + 1 => u.toUInt8 :: encodeLeAux (u >>> 8) k
 
-private def encodeBeAux (u : UInt64) (n : Nat) : List UInt8 :=
+def encodeBeAux (u : UInt64) (n : Nat) : List UInt8 :=
   (encodeLeAux u n).reverse
 
-def wordLe (α : Type) [HInt α] (bs : List UInt8) (atIdx : UInt64) : Prog α :=
+def wordLe [HInt α] (bs : List UInt8) (atIdx : UInt64) : Prog α :=
   let w := HInt.bits α / 8
   if atIdx.toNat + w ≤ bs.length then
     let chunk := (bs.drop atIdx.toNat).take w
     pure (HInt.ofU64Bits (readLeAux chunk 0))
   else throw .bounds
 
-def wordBe (α : Type) [HInt α] (bs : List UInt8) (atIdx : UInt64) : Prog α :=
+def wordBe [HInt α] (bs : List UInt8) (atIdx : UInt64) : Prog α :=
   let w := HInt.bits α / 8
   if atIdx.toNat + w ≤ bs.length then
     let chunk := (bs.drop atIdx.toNat).take w
@@ -167,13 +162,13 @@ def wordBe (α : Type) [HInt α] (bs : List UInt8) (atIdx : UInt64) : Prog α :=
 
 def putWordLe [HInt α] (bs : List UInt8) (x : α) : Prog (List UInt8) :=
   let w := HInt.bits α / 8
-  if fitsBytes (bs.length + w) 1 then
+  if fits 1 (bs.length + w) then
     pure (bs ++ encodeLeAux (HInt.toU64Bits x) w)
   else throw .capacity
 
 def putWordBe [HInt α] (bs : List UInt8) (x : α) : Prog (List UInt8) :=
   let w := HInt.bits α / 8
-  if fitsBytes (bs.length + w) 1 then
+  if fits 1 (bs.length + w) then
     pure (bs ++ encodeBeAux (HInt.toU64Bits x) w)
   else throw .capacity
 
@@ -194,9 +189,6 @@ def setWordBe [HInt α] (bs : List UInt8) (atIdx : UInt64) (x : α) : Prog (List
 def stringAsBytes (s : String) : List UInt8 :=
   s.toUTF8.toList
 
-def stringIntoBytes (s : String) : List UInt8 :=
-  s.toUTF8.toList
-
 def stringByteLen (s : String) : UInt64 :=
   s.utf8ByteSize.toUInt64
 
@@ -211,22 +203,28 @@ def stringFromUtf8 (bs : List UInt8) : Except (List UInt8) String :=
 def stringViewUtf8 (bs : List UInt8) : Option String :=
   String.fromUTF8? (ByteArray.mk bs.toArray)
 
+/-- Core only makes text from bytes it has checked; anything else is a failure here. -/
+def stringOfBytes (bs : List UInt8) : Prog String :=
+  match String.fromUTF8? (ByteArray.mk bs.toArray) with
+  | some s => pure s
+  | none => throw .fail
+
 def stringWithCapacity (cap : UInt64) : Prog String :=
-  if fitsBytes cap.toNat 1 then pure ""
+  if fits 1 cap.toNat then pure ""
   else throw .capacity
 
 def stringReserve (s : String) (additional : UInt64) : Prog String :=
-  if fitsBytes (s.utf8ByteSize + additional.toNat) 1 then pure s
+  if fits 1 (s.utf8ByteSize + additional.toNat) then pure s
   else throw .capacity
 
 def stringClear (_s : String) : String := ""
 
 def stringPush (s t : String) : Prog String :=
-  if fitsBytes (s.utf8ByteSize + t.utf8ByteSize) 1 then pure (s ++ t)
+  if fits 1 (s.utf8ByteSize + t.utf8ByteSize) then pure (s ++ t)
   else throw .capacity
 
 def stringPushChar (s : String) (c : Char) : Prog String :=
-  if fitsBytes (s.utf8ByteSize + c.utf8Size) 1 then pure (s.push c)
+  if fits 1 (s.utf8ByteSize + c.utf8Size) then pure (s.push c)
   else throw .capacity
 
 def stringSlice (s : String) (lo hi : UInt64) : Prog String :=
@@ -251,12 +249,6 @@ structure Inline (α : Type) (n : Nat) where
   data : List α
   deriving DecidableEq, Repr
 
-instance [ByteSize α] : ByteSize (Inline α n) where
-  size := n * ByteSize.size α
-
-instance [WellFormed α] : WellFormed (Inline α n) where
-  wf xs := xs.data.length = n ∧ ∀ x ∈ xs.data, WellFormed.wf x
-
 instance [HOrd α] : HOrd (Inline α n) where
   cmp a b := lexList a.data b.data
 
@@ -266,9 +258,8 @@ def inlineRepeat (n : Nat) (x : α) : Inline α n :=
 def inlineIdx (xs : Inline α n) (i : UInt64) : Prog α :=
   listIdx xs.data i
 
-def inlineAssignIdx (xs : Inline α n) (i : UInt64) (v : α) : Prog (Inline α n) := do
-  let next ← listAssignIdx xs.data i v
-  pure ⟨next⟩
+def inlinePut (xs : Inline α n) (i : UInt64) (v : α) : Inline α n :=
+  ⟨listPut xs.data i v⟩
 
 def inlineAsList (xs : Inline α n) : List α :=
   xs.data

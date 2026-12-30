@@ -1,15 +1,12 @@
 type ReachState {
-    fn_seen: Map[u64, bool],
-    fn_queue: List[u64],
-    const_seen: Map[u64, bool],
-    const_queue: List[u64],
+    node_seen: Map[u64, bool],
+    nodes: List[u64],
     rec_seen: Map[u32, bool],
     rec_list: List[u32],
     sum_seen: Map[u32, bool],
     sum_list: List[u32],
     type_seen: Map[u32, bool],
-    fn_edges: Map[u64, List[u64]],
-    const_edges: Map[u64, List[u64]],
+    edges: Map[u64, List[u64]],
     fn_direct_refusal: Map[u64, bool],
     given_fns: Map[u64, bool]
 }
@@ -26,21 +23,29 @@ fn push_unique_type_node(mut xs: List[TypeNode], v: TypeNode) {
     }
 }
 
-fn enqueue_fn(m: source.syntax.Module, c: check.Checked, mut st: ReachState, f_idx: u64) {
-    if is_given_fn(m, c, f_idx) {
-        map.insert(mut st.given_fns, f_idx, true)
-        return
-    }
-    if !map.contains(st.fn_seen, f_idx) {
-        map.insert(mut st.fn_seen, f_idx, true)
-        list.push(mut st.fn_queue, f_idx)
+fn const_node(m: source.syntax.Module, k_idx: u64) -> u64 {
+    list.len(m.functions) + k_idx
+}
+
+fn enqueue(mut st: ReachState, node: u64) {
+    if !map.contains(st.node_seen, node) {
+        map.insert(mut st.node_seen, node, true)
+        list.push(mut st.nodes, node)
     }
 }
 
-fn enqueue_const(mut st: ReachState, k_idx: u64) {
-    if !map.contains(st.const_seen, k_idx) {
-        map.insert(mut st.const_seen, k_idx, true)
-        list.push(mut st.const_queue, k_idx)
+fn reach_node(mut st: ReachState, owner: u64, node: u64) {
+    let mut next = map_u64s_get(st.edges, owner)
+    push_unique_u64(mut next, node)
+    map.insert(mut st.edges, owner, take next)
+    enqueue(mut st, node)
+}
+
+fn reach_fn(m: source.syntax.Module, c: check.Checked, mut st: ReachState, owner: u64, f_idx: u64) {
+    if is_given_fn(m, c, f_idx) {
+        map.insert(mut st.given_fns, f_idx, true)
+    } else {
+        reach_node(mut st, owner, f_idx)
     }
 }
 
@@ -202,7 +207,6 @@ fn check_call_kind_supported(
     m: source.syntax.Module,
     c: check.Checked,
     e: source.syntax.ExprId,
-    args: source.syntax.Range,
     mut lines: List[check.FileLines],
 ) -> Result[(), Refusal] {
     let at: u64 = int.widen(e.index)
@@ -273,6 +277,7 @@ fn check_call_kind_supported(
         || k == check.SWAP_REMOVE
         || k == check.LIST_SWAP
         || k == check.LIST_RESERVE
+        || k == check.STRING_RESERVE
         || k == check.LIST_FIND_BYTE
         || k == check.LIST_STARTS_WITH_AT
         || k == check.COMPARE_BYTES
@@ -290,9 +295,6 @@ fn check_call_kind_supported(
         || k == check.PREFETCH {
         if k == check.LIST_NEW && types.map_parts(c.tys, c.types[at]) != None {
             return Error(refuse_expr(m, mut lines, e, "map", "map.new not yet supported"))
-        }
-        if k == check.LIST_NEW && c.bits[at] != 1 && args.len == 2 {
-            return Ok(())
         }
         return Ok(())
     }
@@ -432,8 +434,7 @@ fn scan_expr(
     m: source.syntax.Module,
     c: check.Checked,
     mut st: ReachState,
-    owner: Option[u64],
-    const_owner: Option[u64],
+    owner: u64,
     e: source.syntax.ExprId,
     mut lines: List[check.FileLines],
 ) -> Result[(), Refusal] {
@@ -441,15 +442,12 @@ fn scan_expr(
     let ty = c.types[at]
     let tok = expr_token(m, e)
     visit_type(m, c, mut st, ty, tok, mut lines)?;
+    if is_folded_scalar(c, e) {
+        return Ok(())
+    }
     let kind = c.kind[at]
     if kind == check.CONSTANT {
-        let target: u64 = int.widen(c.target[at])
-        if let Some(ck) = const_owner {
-            let mut edges = map_u64s_get(st.const_edges, ck)
-            push_unique_u64(mut edges, target)
-            map.insert(mut st.const_edges, ck, take edges)
-        }
-        enqueue_const(mut st, target)
+        reach_node(mut st, owner, const_node(m, int.widen(c.target[at])))
     }
     match source.syntax.expr(m, e) {
         Literal(..) | Unit(..) => Ok(()),
@@ -478,13 +476,13 @@ fn scan_expr(
             | Ascribe(value: x, ..)
             | Moved(operand: x, ..)
             | Explicit(callee: x, ..) => {
-            scan_expr(m, c, mut st, owner, const_owner, x, mut lines)
+            scan_expr(m, c, mut st, owner, x, mut lines)
         },
         Binary(left: a, right: b, ..)
             | Index(base: a, index: b, ..)
             | Interval(low: a, high: b, ..) => {
-            scan_expr(m, c, mut st, owner, const_owner, a, mut lines)?;
-            scan_expr(m, c, mut st, owner, const_owner, b, mut lines)
+            scan_expr(m, c, mut st, owner, a, mut lines)?;
+            scan_expr(m, c, mut st, owner, b, mut lines)
         },
         Field(base: b, ..) => {
             if kind == check.COLUMN {
@@ -496,55 +494,43 @@ fn scan_expr(
                     "column field access not supported",
                 ))
             }
-            scan_expr(m, c, mut st, owner, const_owner, b, mut lines)
+            scan_expr(m, c, mut st, owner, b, mut lines)
         },
         Call(callee: f, args: a, ..) => {
-            check_call_kind_supported(m, c, e, a, mut lines)?;
+            check_call_kind_supported(m, c, e, mut lines)?;
             if kind == check.FUNCTION {
-                let target: u64 = int.widen(c.target[at])
-                if !is_given_fn(m, c, target) {
-                    if let Some(caller) = owner {
-                        let mut edges = map_u64s_get(st.fn_edges, caller)
-                        push_unique_u64(mut edges, target)
-                        map.insert(mut st.fn_edges, caller, take edges)
-                    }
-                    enqueue_fn(m, c, mut st, target)
-                } else {
-                    map.insert(mut st.given_fns, target, true)
-                }
+                reach_fn(m, c, mut st, owner, int.widen(c.target[at]))
             }
-            if kind == check.LIST_RESERVE && ty != types.UNIT {
-                if let Some(caller) = owner {
-                    map.insert(mut st.fn_direct_refusal, caller, true)
-                }
+            if kind == check.LIST_RESERVE && ty != types.UNIT && owner < list.len(m.functions) {
+                map.insert(mut st.fn_direct_refusal, owner, true)
             }
             if kind == check.CALL_VALUE {
-                scan_expr(m, c, mut st, owner, const_owner, f, mut lines)?
+                scan_expr(m, c, mut st, owner, f, mut lines)?
             }
             for i in check.low(a) .. check.high(a) {
-                scan_expr(m, c, mut st, owner, const_owner, m.args[i].value, mut lines)?
+                scan_expr(m, c, mut st, owner, m.args[i].value, mut lines)?
             }
             Ok(())
         },
         Update(source: s, fields: a, ..) => {
-            scan_expr(m, c, mut st, owner, const_owner, s, mut lines)?;
+            scan_expr(m, c, mut st, owner, s, mut lines)?;
             for i in check.low(a) .. check.high(a) {
-                scan_expr(m, c, mut st, owner, const_owner, m.args[i].value, mut lines)?
+                scan_expr(m, c, mut st, owner, m.args[i].value, mut lines)?
             }
             Ok(())
         },
         Elements(items: a, ..) | Tuple(items: a, ..) => {
             for i in check.low(a) .. check.high(a) {
-                scan_expr(m, c, mut st, owner, const_owner, m.args[i].value, mut lines)?
+                scan_expr(m, c, mut st, owner, m.args[i].value, mut lines)?
             }
             Ok(())
         },
-        Repeat(value: v, ..) => scan_expr(m, c, mut st, owner, const_owner, v, mut lines),
+        Repeat(value: v, ..) => scan_expr(m, c, mut st, owner, v, mut lines),
         If(condition: cond, yes: y, no: n, ..) => {
-            scan_expr(m, c, mut st, owner, const_owner, cond, mut lines)?;
-            scan_expr(m, c, mut st, owner, const_owner, y, mut lines)?;
+            scan_expr(m, c, mut st, owner, cond, mut lines)?;
+            scan_expr(m, c, mut st, owner, y, mut lines)?;
             if let Some(x) = n {
-                scan_expr(m, c, mut st, owner, const_owner, x, mut lines)?;
+                scan_expr(m, c, mut st, owner, x, mut lines)?;
             }
             Ok(())
         },
@@ -572,23 +558,23 @@ fn scan_expr(
                                 mut lines,
                             )?
                         }
-                        scan_expr(m, c, mut st, owner, const_owner, v, mut lines)?
+                        scan_expr(m, c, mut st, owner, v, mut lines)?
                     },
-                    Eval(v) => scan_expr(m, c, mut st, owner, const_owner, v, mut lines)?,
+                    Eval(v) => scan_expr(m, c, mut st, owner, v, mut lines)?,
                     Assign(target: tgt, value: v, ..) => {
-                        scan_expr(m, c, mut st, owner, const_owner, tgt, mut lines)?;
-                        scan_expr(m, c, mut st, owner, const_owner, v, mut lines)?
+                        scan_expr(m, c, mut st, owner, tgt, mut lines)?;
+                        scan_expr(m, c, mut st, owner, v, mut lines)?
                     },
                 }
             }
             if let Some(x) = t {
-                scan_expr(m, c, mut st, owner, const_owner, x, mut lines)?;
+                scan_expr(m, c, mut st, owner, x, mut lines)?;
             }
             Ok(())
         },
         Return(value: ov, ..) => {
             if let Some(v) = ov {
-                scan_expr(m, c, mut st, owner, const_owner, v, mut lines)
+                scan_expr(m, c, mut st, owner, v, mut lines)
             } else {
                 Ok(())
             }
@@ -604,7 +590,7 @@ fn scan_expr(
                 ))
             }
             if let Some(v) = ov {
-                scan_expr(m, c, mut st, owner, const_owner, v, mut lines)
+                scan_expr(m, c, mut st, owner, v, mut lines)
             } else {
                 Ok(())
             }
@@ -631,7 +617,7 @@ fn scan_expr(
                     "loop limit not yet supported",
                 ))
             }
-            scan_expr(m, c, mut st, owner, const_owner, b, mut lines)
+            scan_expr(m, c, mut st, owner, b, mut lines)
         },
         While(condition: cond, body: b, limit: lim, ..) => {
             if let Some(l) = lim {
@@ -643,17 +629,17 @@ fn scan_expr(
                     "while limit not yet supported",
                 ))
             }
-            scan_expr(m, c, mut st, owner, const_owner, cond, mut lines)?;
-            scan_expr(m, c, mut st, owner, const_owner, b, mut lines)
+            scan_expr(m, c, mut st, owner, cond, mut lines)?;
+            scan_expr(m, c, mut st, owner, b, mut lines)
         },
         For(pattern: pat, iter: it, body: b, ..) => {
             scan_pat(m, c, mut st, pat, mut lines)?;
-            scan_expr(m, c, mut st, owner, const_owner, it, mut lines)?;
-            scan_expr(m, c, mut st, owner, const_owner, b, mut lines)
+            scan_expr(m, c, mut st, owner, it, mut lines)?;
+            scan_expr(m, c, mut st, owner, b, mut lines)
         },
-        Try(value: v, ..) => scan_expr(m, c, mut st, owner, const_owner, v, mut lines),
+        Try(value: v, ..) => scan_expr(m, c, mut st, owner, v, mut lines),
         TryMap(value: v, mapper: mp, ..) => {
-            scan_expr(m, c, mut st, owner, const_owner, v, mut lines)?;
+            scan_expr(m, c, mut st, owner, v, mut lines)?;
             if kind == check.CALL_VALUE {
                 return Error(refuse_expr(
                     m,
@@ -667,13 +653,7 @@ fn scan_expr(
             if c.kind[mp_at] == check.MAPPED_VARIANT {
                 visit_type(m, c, mut st, c.types[mp_at], expr_token(m, mp), mut lines)
             } else if check.mapper_path(m, mp, c.kind[mp_at]) {
-                let target: u64 = int.widen(c.target[mp_at])
-                if let Some(caller) = owner {
-                    let mut edges = map_u64s_get(st.fn_edges, caller)
-                    push_unique_u64(mut edges, target)
-                    map.insert(mut st.fn_edges, caller, take edges)
-                }
-                enqueue_fn(m, c, mut st, target)
+                reach_fn(m, c, mut st, owner, int.widen(c.target[mp_at]))
                 Ok(())
             } else {
                 let lid = c.target[at]
@@ -687,18 +667,18 @@ fn scan_expr(
                         mut lines,
                     )?
                 }
-                scan_expr(m, c, mut st, owner, const_owner, mp, mut lines)
+                scan_expr(m, c, mut st, owner, mp, mut lines)
             }
         },
         Match(subject: subj, arms: a, ..) => {
-            scan_expr(m, c, mut st, owner, const_owner, subj, mut lines)?;
+            scan_expr(m, c, mut st, owner, subj, mut lines)?;
             for i in check.low(a) .. check.high(a) {
                 let arm = view m.arms[i]
                 scan_pat(m, c, mut st, arm.pattern, mut lines)?;
                 if let Some(g) = arm.guard {
-                    scan_expr(m, c, mut st, owner, const_owner, g, mut lines)?
+                    scan_expr(m, c, mut st, owner, g, mut lines)?
                 }
-                scan_expr(m, c, mut st, owner, const_owner, arm.body, mut lines)?
+                scan_expr(m, c, mut st, owner, arm.body, mut lines)?
             }
             Ok(())
         },
@@ -1034,78 +1014,63 @@ fn build_plan(
     mut lines: List[check.FileLines],
 ) -> Result[Plan, Refusal] {
     let mut st = ReachState(
-        fn_seen: map.new(),
-        fn_queue: [],
-        const_seen: map.new(),
-        const_queue: [],
+        node_seen: map.new(),
+        nodes: [],
         rec_seen: map.new(),
         rec_list: [],
         sum_seen: map.new(),
         sum_list: [],
         type_seen: map.new(),
-        fn_edges: map.new(),
-        const_edges: map.new(),
+        edges: map.new(),
         fn_direct_refusal: map.new(),
         given_fns: map.new(),
     )
-    enqueue_fn(m, c, mut st, rule)
-    let mut fn_cursor = 0u64
-    let mut const_cursor = 0u64
-    while fn_cursor < list.len(st.fn_queue) || const_cursor < list.len(st.const_queue) {
-        while fn_cursor < list.len(st.fn_queue) {
-            let f_idx = st.fn_queue[fn_cursor]
-            fn_cursor += 1
-            let f = view m.functions[f_idx]
-            if f.waits {
-                return Error(refuse_token(
-                    m,
-                    mut lines,
-                    f.name,
-                    "waits",
-                    "waits/async function not supported",
-                ))
-            }
-            if f.secret_fn {
-                return Error(refuse_token(
-                    m,
-                    mut lines,
-                    f.name,
-                    "secret",
-                    "secret function not supported",
-                ))
-            }
-            let sig = view c.signatures[f_idx]
-            for pi in 0u64 .. list.len(sig.params) {
-                let p = m.params[check.low(f.params) + pi]
-                visit_type(m, c, mut st, sig.params[pi], p.name, mut lines)?
-            }
-            visit_type(m, c, mut st, sig.result, f.name, mut lines)?;
-            scan_expr(m, c, mut st, Some(f_idx), None, f.body, mut lines)?
-        }
-        while const_cursor < list.len(st.const_queue) {
-            let k_idx = st.const_queue[const_cursor]
-            const_cursor += 1
-            let con = view m.constants[k_idx]
+    enqueue(mut st, rule)
+    let mut cursor = 0u64
+    while cursor < list.len(st.nodes) {
+        let node = st.nodes[cursor]
+        cursor += 1
+        if node >= list.len(m.functions) {
+            let con = view m.constants[node - list.len(m.functions)]
             let cty = c.types[int.widen(con.value.index)]
             visit_type(m, c, mut st, cty, con.name, mut lines)?;
-            scan_expr(m, c, mut st, None, Some(k_idx), con.value, mut lines)?
+            scan_expr(m, c, mut st, node, con.value, mut lines)?;
+            continue
         }
-    }
-    let const_sccs = tarjan_u64(st.const_queue, st.const_edges)
-    let mut ordered_consts: List[u64] = []
-    for comp in const_sccs {
-        for k_idx in comp {
-            list.push(mut ordered_consts, k_idx)
+        let f = view m.functions[node]
+        if f.waits {
+            return Error(refuse_token(
+                m,
+                mut lines,
+                f.name,
+                "waits",
+                "waits/async function not supported",
+            ))
         }
+        if f.secret_fn {
+            return Error(refuse_token(
+                m,
+                mut lines,
+                f.name,
+                "secret",
+                "secret function not supported",
+            ))
+        }
+        let sig = view c.signatures[node]
+        for pi in 0u64 .. list.len(sig.params) {
+            let p = m.params[check.low(f.params) + pi]
+            visit_type(m, c, mut st, sig.params[pi], p.name, mut lines)?
+        }
+        visit_type(m, c, mut st, sig.result, f.name, mut lines)?;
+        scan_expr(m, c, mut st, node, f.body, mut lines)?
     }
-    st.const_queue = take ordered_consts
     let mut fn_refusals = clone(st.fn_direct_refusal)
     let mut changed = true
     while changed {
         changed = false
-        for f_idx in st.fn_queue {
-            if !map_bool_get(fn_refusals, f_idx, false) {
-                let callees = map_u64s_get(st.fn_edges, f_idx)
+        for f_idx in st.nodes {
+            if f_idx < list.len(m.functions) && !map_bool_get(fn_refusals, f_idx, false) {
+                let callees = map_u64s_get(st.edges, f_idx)
                 for g_idx in callees {
                     if map_bool_get(fn_refusals, g_idx, false) {
                         map.insert(mut fn_refusals, f_idx, true)
@@ -1116,7 +1081,7 @@ fn build_plan(
             }
         }
     }
-    let fn_sccs = tarjan_u64(st.fn_queue, st.fn_edges)
+    let fn_sccs = tarjan_u64(st.nodes, st.edges)
     let mut fn_recursive: Map[u64, bool] = map.new()
     for comp in fn_sccs {
         if list.len(comp) > 1 {
@@ -1125,7 +1090,7 @@ fn build_plan(
             }
         } else if list.len(comp) == 1 {
             let f_idx = comp[0]
-            let callees = map_u64s_get(st.fn_edges, f_idx)
+            let callees = map_u64s_get(st.edges, f_idx)
             if list.contains(callees, f_idx) {
                 map.insert(mut fn_recursive, f_idx, true)
             }
@@ -1135,33 +1100,13 @@ fn build_plan(
     let mut type_edges: Map[TypeNode, List[TypeNode]] = map.new()
     let mut type_nested_edges: Map[TypeNode, List[(TypeNode, bool)]] = map.new()
     for r in st.rec_list {
-        let node = RecordNode(r)
-        list.push(mut type_nodes, node)
-        let rec = view m.records[int.widen(r)]
-        let mut deps: List[(TypeNode, bool)] = []
-        let mut visited: Map[(u32, bool), bool] = map.new()
-        for fi in check.low(rec.fields) .. check.high(rec.fields) {
-            collect_type_deps(m, c, c.field_ty[fi], false, mut deps, mut visited)
-        }
-        let mut plain_deps: List[TypeNode] = []
-        for d in deps {
-            push_unique_type_node(mut plain_deps, d.0)
-        }
-        map.insert(mut type_edges, node, take plain_deps)
-        map.insert(mut type_nested_edges, node, take deps)
+        list.push(mut type_nodes, RecordNode(r))
     }
     for s in st.sum_list {
-        let node = SumNode(s)
-        list.push(mut type_nodes, node)
-        let sm = view m.sums[int.widen(s)]
-        let mut deps: List[(TypeNode, bool)] = []
-        let mut visited: Map[(u32, bool), bool] = map.new()
-        for vi in check.low(sm.variants) .. check.high(sm.variants) {
-            let v = view m.variants[vi]
-            for fi in check.low(v.fields) .. check.high(v.fields) {
-                collect_type_deps(m, c, c.field_ty[fi], false, mut deps, mut visited)
-            }
-        }
+        list.push(mut type_nodes, SumNode(s))
+    }
+    for node in type_nodes {
+        let mut deps = node_deps(m, c, node)
         let mut plain_deps: List[TypeNode] = []
         for d in deps {
             push_unique_type_node(mut plain_deps, d.0)
@@ -1190,19 +1135,19 @@ fn build_plan(
             }
         }
     }
-    let mut fn_bases: List[String] = []
-    for f_idx in st.fn_queue {
-        let f = view m.functions[f_idx]
-        list.push(
-            mut fn_bases, "fn_\(unit_prefix(m, f.unit))_\(sanitize_ident(check.token_text(m, f.name)))",
-        )
-    }
-    let mut const_bases: List[String] = []
-    for k_idx in st.const_queue {
-        let con = view m.constants[k_idx]
-        list.push(
-            mut const_bases, "const_\(unit_prefix(m, con.unit))_\(sanitize_ident(check.token_text(m, con.name)))",
-        )
+    let mut bases: List[String] = []
+    for node in st.nodes {
+        if node < list.len(m.functions) {
+            let f = view m.functions[node]
+            list.push(
+                mut bases, "fn_\(unit_prefix(m, f.unit))_\(sanitize_ident(check.token_text(m, f.name)))",
+            )
+        } else {
+            let con = view m.constants[node - list.len(m.functions)]
+            list.push(
+                mut bases, "const_\(unit_prefix(m, con.unit))_\(sanitize_ident(check.token_text(m, con.name)))",
+            )
+        }
     }
     let mut rec_bases: List[String] = []
     for r in st.rec_list {
@@ -1218,13 +1163,10 @@ fn build_plan(
             mut sum_bases, "Sum_\(unit_prefix(m, sm.unit))_\(sanitize_ident(check.token_text(m, sm.name)))",
         )
     }
-    let fn_names = assign_unique_names_u64(st.fn_queue, fn_bases)
-    let const_names = assign_unique_names_u64(st.const_queue, const_bases)
+    let names = assign_unique_names_u64(st.nodes, bases)
     let rec_names = assign_unique_names_u32(st.rec_list, rec_bases)
     let sum_names = assign_unique_names_u32(st.sum_list, sum_bases)
     let ReachState(
-        fn_queue: take fn_queue,
-        const_queue: take const_queue,
         rec_list: take rec_list,
         sum_list: take sum_list,
         given_fns: take given_fns,
@@ -1232,12 +1174,9 @@ fn build_plan(
     ) = take st
     Ok(Plan(
         rule,
-        functions: take fn_queue,
-        constants: take const_queue,
         records: take rec_list,
         sums: take sum_list,
-        fn_names: take fn_names,
-        const_names: take const_names,
+        names: take names,
         rec_names: take rec_names,
         sum_names: take sum_names,
         fn_recursive: take fn_recursive,

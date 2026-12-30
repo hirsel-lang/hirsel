@@ -37,66 +37,12 @@ def Refusals.always : Refusals :=
 
 def MAX_BYTES : Nat := 2 ^ 57
 
-class ByteSize (α : Type) where
-  size : Nat
+/-- Whether `len` elements of at least `size` bytes each stay under the size limit. -/
+def fits (size len : Nat) : Bool :=
+  if size == 0 then len < 2 ^ 64 else len * size < MAX_BYTES
 
-class WellFormed (α : Type) where
-  wf : α → Prop
-
-def wf [WellFormed α] (x : α) : Prop := WellFormed.wf x
-
-instance : ByteSize Unit where size := 0
-instance : ByteSize Bool where size := 1
-instance : ByteSize UInt8 where size := 1
-instance : ByteSize UInt16 where size := 2
-instance : ByteSize UInt32 where size := 4
-instance : ByteSize UInt64 where size := 8
-instance : ByteSize Int8 where size := 1
-instance : ByteSize Int16 where size := 2
-instance : ByteSize Int32 where size := 4
-instance : ByteSize Int64 where size := 8
-instance : ByteSize Char where size := 4
-instance : ByteSize Order where size := 1
-instance : ByteSize Capacity where size := 16
-instance : ByteSize String where size := 8
-instance : ByteSize (List α) where size := 8
-instance [ByteSize α] : ByteSize (Option α) where size := ByteSize.size α + 8
-instance [ByteSize ε] [ByteSize α] : ByteSize (Except ε α) where
-  size := max (ByteSize.size ε) (ByteSize.size α) + 8
-instance [ByteSize α] [ByteSize β] : ByteSize (α × β) where
-  size := ByteSize.size α + ByteSize.size β
-
-instance : WellFormed Unit where wf _ := True
-instance : WellFormed Bool where wf _ := True
-instance : WellFormed UInt8 where wf _ := True
-instance : WellFormed UInt16 where wf _ := True
-instance : WellFormed UInt32 where wf _ := True
-instance : WellFormed UInt64 where wf _ := True
-instance : WellFormed Int8 where wf _ := True
-instance : WellFormed Int16 where wf _ := True
-instance : WellFormed Int32 where wf _ := True
-instance : WellFormed Int64 where wf _ := True
-instance : WellFormed Char where wf _ := True
-instance : WellFormed Order where wf _ := True
-instance : WellFormed Capacity where wf _ := True
-instance : WellFormed String where wf s := s.utf8ByteSize < MAX_BYTES
-
-instance [ByteSize α] [WellFormed α] : WellFormed (List α) where
-  wf xs := (ByteSize.size α = 0 ∨ xs.length * ByteSize.size α < MAX_BYTES) ∧
-    ∀ x ∈ xs, WellFormed.wf x
-
-instance [WellFormed α] : WellFormed (Option α) where
-  wf
-    | none => True
-    | some x => WellFormed.wf x
-
-instance [WellFormed ε] [WellFormed α] : WellFormed (Except ε α) where
-  wf
-    | .ok x => WellFormed.wf x
-    | .error e => WellFormed.wf e
-
-instance [WellFormed α] [WellFormed β] : WellFormed (α × β) where
-  wf p := WellFormed.wf p.1 ∧ WellFormed.wf p.2
+/-- The size fact for a list, `Bytes` (`size` 1) or `String` (its bytes, `size` 1). -/
+def wfLen (size len : Nat) : Prop := fits size len = true
 
 class RuleResult (α : Type) where
   okResult : α → Prop
@@ -210,14 +156,6 @@ def isErr : Except ε α → Bool
   | .ok _ => false
   | .error _ => true
 
-def clone (x : α) : α := x
-
-def drop (_x : α) : Unit := ()
-
-def boxNew (x : α) : α := x
-
-def boxUnbox (x : α) : α := x
-
 class HOrd (α : Type) where
   cmp : α → α → Order
 
@@ -264,30 +202,6 @@ instance : HOrd Order where
 instance : HOrd Unit where
   cmp _ _ := .equal
 
-instance : HOrd UInt8 where
-  cmp a b := if a < b then .less else if a > b then .greater else .equal
-
-instance : HOrd UInt16 where
-  cmp a b := if a < b then .less else if a > b then .greater else .equal
-
-instance : HOrd UInt32 where
-  cmp a b := if a < b then .less else if a > b then .greater else .equal
-
-instance : HOrd UInt64 where
-  cmp a b := if a < b then .less else if a > b then .greater else .equal
-
-instance : HOrd Int8 where
-  cmp a b := if a < b then .less else if a > b then .greater else .equal
-
-instance : HOrd Int16 where
-  cmp a b := if a < b then .less else if a > b then .greater else .equal
-
-instance : HOrd Int32 where
-  cmp a b := if a < b then .less else if a > b then .greater else .equal
-
-instance : HOrd Int64 where
-  cmp a b := if a < b then .less else if a > b then .greater else .equal
-
 def lexList [HOrd α] : List α → List α → Order
   | [], [] => .equal
   | [], _ :: _ => .less
@@ -299,9 +213,6 @@ def lexList [HOrd α] : List α → List α → Order
 
 instance [HOrd α] : HOrd (List α) where
   cmp := lexList
-
-instance : HOrd String where
-  cmp a b := lexList a.toUTF8.toList b.toUTF8.toList
 
 instance [HOrd α] : HOrd (Option α) where
   cmp a b :=
@@ -324,6 +235,61 @@ instance [HOrd ε] [HOrd α] : HOrd (Except ε α) where
     | .ok _, .error _ => .less
     | .error _, .ok _ => .greater
     | .error x, .error y => HOrd.cmp x y
+
+instance : HOrd Capacity where
+  cmp a b :=
+    let one (x y : UInt64) : Order := if x < y then .less else if y < x then .greater else .equal
+    match one a.requested b.requested with
+    | .equal => one a.available b.available
+    | other => other
+
+theorem runLoop_unfold (step : σ → Prog (LoopAction σ β ρ)) (s : σ) :
+    runLoop step s = (do
+      match ← step s with
+      | .cont next => runLoop step next
+      | .brk v final => pure (.inl (v, final))
+      | .ret r => pure (.inr r)) := by
+  rw [runLoop]
+
+/-- A loop ends when every step that goes on lowers `measure` and keeps `Inv`. -/
+theorem runLoop_ends {step : σ → Prog (LoopAction σ β ρ)} (Inv : σ → Prop) (measure : σ → Nat)
+    (Post : Sum (β × σ) ρ → Prop)
+    (h : ∀ s, Inv s →
+      (∃ t, step s = pure (.cont t) ∧ Inv t ∧ measure t < measure s) ∨
+      (∃ v t, step s = pure (.brk v t) ∧ Post (.inl (v, t))) ∨
+      (∃ r, step s = pure (.ret r) ∧ Post (.inr r)))
+    (s : σ) (hs : Inv s) : ∃ r, runLoop step s = pure r ∧ Post r := by
+  induction hn : measure s using Nat.strongRecOn generalizing s with
+  | ind n ih =>
+    subst hn
+    rcases h s hs with ⟨t, e, hi, hm⟩ | ⟨v, t, e, hp⟩ | ⟨r, e, hp⟩
+    · obtain ⟨r, er, pr⟩ := ih _ hm t hi rfl
+      exact ⟨r, by rw [runLoop_unfold, e]; simpa using er, pr⟩
+    · exact ⟨_, by rw [runLoop_unfold, e]; simp, hp⟩
+    · exact ⟨_, by rw [runLoop_unfold, e]; simp, hp⟩
+
+open Lean.Order in
+/-- Lets a function call itself inside a loop. -/
+@[partial_fixpoint_monotone]
+theorem runLoop_mono {γ : Sort u} [PartialOrder γ] {σ β ρ : Type}
+    (step : γ → σ → Prog (LoopAction σ β ρ)) (init : σ) (h : monotone step) :
+    monotone fun x => runLoop (step x) init := by
+  intro x y hxy
+  have key : ∀ s, runLoop (step x) s ⊑ runLoop (step y) s := by
+    apply runLoop.fixpoint_induct (step x) (fun f => ∀ s, f s ⊑ runLoop (step y) s)
+    · exact admissible_pi_apply (fun s z => z ⊑ runLoop (step y) s) fun s => by
+        intro c hc hall
+        exact csup_le hc hall
+    · intro f ih s
+      rw [runLoop]
+      refine PartialOrder.rel_trans (MonoBind.bind_mono_left (h x y hxy s)) ?_
+      apply MonoBind.bind_mono_right
+      intro a
+      cases a with
+      | cont n => exact ih n
+      | brk v e => exact PartialOrder.rel_refl
+      | ret r => exact PartialOrder.rel_refl
+  exact key init
 
 @[simp] theorem assert_true : assert true = pure () := rfl
 @[simp] theorem assert_false : assert false = throw .fail := rfl

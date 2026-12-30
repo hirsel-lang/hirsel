@@ -1,39 +1,87 @@
-type LoopCtx = ForLoop | RunLoop(state_locals: List[u32], has_refusals: bool)
+type LoopCtx = ForLoop | RunLoop(List[u32])
 
-type PlaceStep =
-    FieldStep(rec_ty: u32, field_idx: u32)
-    | TupleStep(tuple_ty: u32, elem_idx: u32)
-    | IndexStep(container_ty: u32, idx_var: String)
+type PlaceStep = Part(ty: u32, idx: u64) | At(ty: u32, idx: String)
 
-type PlacePath {
-    root_local: u32,
-    steps: List[PlaceStep]
+type Place {
+    root: u32,
+    steps: List[PlaceStep],
+    bases: List[String],
+    value: String
+}
+
+// A `mut` name inside a pattern is a part of the matched place: a write to it is a write
+// of `rebuild` to `parent`.
+type Alias {
+    parent: Place,
+    rebuild: String
 }
 
 type Emit {
     out: String,
     indent: u64,
     next_tmp: u64,
-    fn_idx: u64,
     mut_params: List[u32],
     uses_refusals: bool,
-    fn_result_ty: u32,
-    loop_stack: List[LoopCtx],
-    local_names: Map[u32, String],
-    local_mut: Map[u32, bool],
-    declared_locals: List[u32]
+    ret_type: String,
+    loops: List[LoopCtx],
+    names: Map[u32, String],
+    declared: List[u32],
+    mutable: Map[String, u32],
+    aliases: Map[u32, Alias],
+    // Control has left this point, so no more lines are written until the branch ends.
+    dead: bool,
+    recursive: bool,
+    lines: List[check.FileLines]
 }
 
-fn indent_str(n: u64) -> String {
-    let mut s = ""
-    for _ in 0u64 .. n {
-        string.push(mut s, "  ")
-    }
-    take s
+type PatBind {
+    name: String,
+    local: u32,
+    mutable: bool,
+    lent: bool
+}
+
+// One way a pattern matches: a Lean pattern whose names are also a term that rebuilds the
+// value, tests on those names, and the names it binds. `total` patterns match every value.
+type Shape {
+    parts: List[String],
+    total: bool,
+    tests: List[String],
+    binds: List[PatBind]
+}
+
+type ArmRow {
+    shapes: List[Shape],
+    guard: Option[source.syntax.ExprId],
+    body: source.syntax.ExprId
+}
+
+fn new_emit(mut_params: List[u32], uses_refusals: bool, take ret_type: String) -> Emit {
+    Emit(
+        out: "",
+        indent: 1,
+        next_tmp: 0,
+        mut_params: clone(mut_params),
+        uses_refusals,
+        ret_type: take ret_type,
+        loops: [],
+        names: map.new(),
+        declared: [],
+        mutable: map.new(),
+        aliases: map.new(),
+        dead: false,
+        recursive: false,
+        lines: [],
+    )
 }
 
 fn emit_line(mut em: Emit, text: String) {
-    string.push(mut em.out, indent_str(em.indent))
+    if em.dead {
+        return
+    }
+    for _ in 0u64 .. em.indent {
+        string.push(mut em.out, "  ")
+    }
     string.push(mut em.out, text)
     string.push(mut em.out, "\n")
 }
@@ -44,6 +92,53 @@ fn fresh_tmp(mut em: Emit) -> String {
     "_t\(id)"
 }
 
+fn emit_let(mut em: Emit, value: String) -> String {
+    let tmp = fresh_tmp(mut em)
+    emit_line(mut em, "let \(tmp) := \(value)")
+    take tmp
+}
+
+fn emit_typed(mut em: Emit, ty: String, value: String) -> String {
+    let tmp = fresh_tmp(mut em)
+    emit_line(mut em, "let \(tmp) : \(ty) := \(value)")
+    take tmp
+}
+
+fn emit_run(mut em: Emit, value: String) -> String {
+    let tmp = fresh_tmp(mut em)
+    emit_line(mut em, "let \(tmp) ← \(value)")
+    take tmp
+}
+
+fn joined(parts: List[String], sep: String) -> String {
+    let mut out = ""
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push(mut out, sep)
+        }
+        string.push(mut out, parts[i])
+    }
+    take out
+}
+
+fn tuple_text(parts: List[String]) -> String {
+    if list.is_empty(parts) {
+        "()"
+    } else if list.len(parts) == 1 {
+        clone(parts[0])
+    } else {
+        "(\(joined(parts, ", ")))"
+    }
+}
+
+fn applied(head: String, args: List[String]) -> String {
+    if list.is_empty(args) {
+        clone(head)
+    } else {
+        "(\(head) \(joined(args, " ")))"
+    }
+}
+
 fn local_var_name(
     m: source.syntax.Module,
     mut em: Emit,
@@ -51,7 +146,7 @@ fn local_var_name(
     tok: u32,
     is_mut: bool,
 ) -> String {
-    if let Some(existing) = map_u32_str_opt(em.local_names, lid) {
+    if let Some(existing) = map_u32_str_opt(em.names, lid) {
         return take existing
     }
     let raw = if tok == source.syntax.NO_TOKEN {
@@ -60,18 +155,25 @@ fn local_var_name(
         sanitize_ident(check.token_text(m, tok))
     }
     let name = "v_\(raw)_\(lid)"
-    map.insert(mut em.local_names, lid, clone(name))
-    map.insert(mut em.local_mut, lid, is_mut)
-    if !list.contains(em.declared_locals, lid) {
-        list.push(mut em.declared_locals, lid)
+    map.insert(mut em.names, lid, clone(name))
+    list.push(mut em.declared, lid)
+    if is_mut {
+        map.insert(mut em.mutable, clone(name), lid)
     }
     take name
 }
 
 fn lookup_local(em: Emit, lid: u32) -> String {
-    match map.get(em.local_names, lid) {
+    match map.get(em.names, lid) {
         Some(v) => clone(v),
         None => "v_\(lid)",
+    }
+}
+
+fn local_is_mutable(em: Emit, lid: u32) -> bool {
+    match map.get(em.names, lid) {
+        Some(v) => map.contains(em.mutable, v),
+        None => false,
     }
 }
 
@@ -80,8 +182,7 @@ fn fn_mut_params(m: source.syntax.Module, c: check.Checked, f_idx: u64) -> List[
     let base = c.local_base[f_idx]
     let mut out: List[u32] = []
     for i in 0u64 .. int.widen(f.params.len) {
-        let p = m.params[check.low(f.params) + i]
-        if p.mode == source.syntax.MUT {
+        if m.params[check.low(f.params) + i].mode == source.syntax.MUT {
             list.push(mut out, base + int.narrow(i))
         }
     }
@@ -97,13 +198,11 @@ fn fn_return_lean_type(
 ) -> Result[String, Refusal] {
     let f = view m.functions[f_idx]
     let sig = view c.signatures[f_idx]
-    let base_ret = lean_type(m, c, plan, sig.result, f.name, mut lines)?
-    let mut parts: List[String] = [take base_ret]
+    let mut parts: List[String] = [lean_type(m, c, plan, sig.result, f.name, mut lines)?]
     for i in 0u64 .. int.widen(f.params.len) {
         let p = m.params[check.low(f.params) + i]
         if p.mode == source.syntax.MUT {
-            let pty = lean_type(m, c, plan, sig.params[i], p.name, mut lines)?
-            list.push(mut parts, take pty)
+            list.push(mut parts, lean_type(m, c, plan, sig.params[i], p.name, mut lines)?)
         }
     }
     if map_bool_get(plan.fn_refusals, f_idx, false) {
@@ -112,15 +211,7 @@ fn fn_return_lean_type(
     if list.len(parts) == 1 {
         return Ok(clone(parts[0]))
     }
-    let mut out = "("
-    for i in 0u64 .. list.len(parts) {
-        if i > 0 {
-            string.push(mut out, " × ")
-        }
-        string.push(mut out, parts[i])
-    }
-    string.push(mut out, ")")
-    Ok(take out)
+    Ok("(\(joined(parts, " × ")))")
 }
 
 fn list_elem_ty(c: check.Checked, ty: u32) -> Option[u32] {
@@ -128,6 +219,33 @@ fn list_elem_ty(c: check.Checked, ty: u32) -> Option[u32] {
         return Some(el)
     }
     None
+}
+
+fn is_option_ty(c: check.Checked, ty: u32) -> bool {
+    if let types.OptionOf(..) | types.OptionViewOf(..) = c.tys[int.widen(ty)] {
+        true
+    } else {
+        false
+    }
+}
+
+fn is_inline_ty(c: check.Checked, ty: u32) -> bool {
+    if let types.InlineOf(..) = c.tys[int.widen(ty)] {
+        true
+    } else {
+        false
+    }
+}
+
+fn unwrap_view_box(c: check.Checked, ty: u32) -> u32 {
+    if let types.BoxOf(el) | types.ViewParamOf(el) = c.tys[int.widen(ty)] {
+        return unwrap_view_box(c, el)
+    }
+    ty
+}
+
+fn expr_ty(c: check.Checked, e: source.syntax.ExprId) -> u32 {
+    unwrap_view_box(c, c.types[int.widen(e.index)])
 }
 
 fn pack_return_expr(em: Emit, val: String) -> String {
@@ -138,38 +256,27 @@ fn pack_return_expr(em: Emit, val: String) -> String {
     if em.uses_refusals {
         list.push(mut parts, "h_refusals")
     }
-    if list.len(parts) == 1 {
-        return clone(parts[0])
-    }
-    let mut out = "("
-    for i in 0u64 .. list.len(parts) {
-        if i > 0 {
-            string.push(mut out, ", ")
+    tuple_text(parts)
+}
+
+fn emit_packed_return(mut em: Emit, packed: String) {
+    let mut in_run = false
+    for ctx in em.loops {
+        if let RunLoop(..) = ctx {
+            in_run = true
         }
-        string.push(mut out, parts[i])
     }
-    string.push(mut out, ")")
-    take out
+    if in_run {
+        emit_line(mut em, "return .ret \(packed)")
+    } else {
+        emit_line(mut em, "return \(packed)")
+    }
+    em.dead = true
 }
 
 fn emit_return_val(mut em: Emit, val: String) {
     let packed = pack_return_expr(em, val)
     emit_packed_return(mut em, packed)
-}
-
-fn emit_packed_return(mut em: Emit, packed: String) {
-    let n = list.len(em.loop_stack)
-    if n > 0 {
-        let mut i = n
-        while i > 0 {
-            i -= 1
-            if let RunLoop(..) = em.loop_stack[i] {
-                emit_line(mut em, "return .ret (\(packed))")
-                return
-            }
-        }
-    }
-    emit_line(mut em, "return (\(packed))")
 }
 
 fn emit_constant(
@@ -180,24 +287,12 @@ fn emit_constant(
     mut lines: List[check.FileLines],
 ) -> Result[String, Refusal] {
     let con = view m.constants[k_idx]
-    let cname = map_str_req(plan.const_names, k_idx)
-    let cty_id = c.types[int.widen(con.value.index)]
-    let cty = lean_type(m, c, plan, cty_id, con.name, mut lines)?
-    let mut em = Emit(
-        out: "",
-        indent: 1,
-        next_tmp: 0,
-        fn_idx: int.widen(check.NONE),
-        mut_params: [],
-        uses_refusals: false,
-        fn_result_ty: cty_id,
-        loop_stack: [],
-        local_names: map.new(),
-        local_mut: map.new(),
-        declared_locals: [],
-    )
-    let val = emit_expr(m, c, plan, mut em, con.value, mut lines)?
-    emit_line(mut em, "pure (\(val))")
+    let cname = map_str_req(plan.names, const_node(m, k_idx))
+    let cty = lean_type(m, c, plan, c.types[int.widen(con.value.index)], con.name, mut lines)?
+    let mut em = new_emit([], false, clone(cty))
+    emit_line(mut em, "let mut h_refusals := Hirsel.Model.Refusals.never")
+    let val = emit_expr(m, c, plan, mut em, con.value)?
+    emit_line(mut em, "pure \(val)")
     Ok("def \(cname) : Hirsel.Model.Prog \(cty) := do\n\(em.out)")
 }
 
@@ -213,9 +308,15 @@ fn emit_fn_scc(
     if is_mutual {
         string.push(mut out, "mutual\n")
     }
-    for f_idx in scc {
-        let def_str = emit_function(m, c, plan, f_idx, mut lines)?
-        string.push(mut out, def_str)
+    for node in scc {
+        if node < list.len(m.functions) {
+            string.push(mut out, emit_function(m, c, plan, node, mut lines)?)
+        } else {
+            string.push(
+                mut out,
+                emit_constant(m, c, plan, node - list.len(m.functions), mut lines)?,
+            )
+        }
     }
     if is_mutual {
         string.push(mut out, "end\n")
@@ -232,27 +333,13 @@ fn emit_function(
 ) -> Result[String, Refusal] {
     let f = view m.functions[f_idx]
     let sig = view c.signatures[f_idx]
-    let fname = map_str_req(plan.fn_names, f_idx)
     let ret_ty = fn_return_lean_type(m, c, plan, f_idx, mut lines)?
-    let mut_params = fn_mut_params(m, c, f_idx)
     let uses_refusals = map_bool_get(plan.fn_refusals, f_idx, false)
-    let is_rec = map_bool_get(plan.fn_recursive, f_idx, false)
-    let mut em = Emit(
-        out: "",
-        indent: 1,
-        next_tmp: 0,
-        fn_idx: f_idx,
-        mut_params: clone(mut_params),
-        uses_refusals,
-        fn_result_ty: sig.result,
-        loop_stack: [],
-        local_names: map.new(),
-        local_mut: map.new(),
-        declared_locals: [],
-    )
+    let mut em = new_emit(fn_mut_params(m, c, f_idx), uses_refusals, clone(ret_ty))
+    em.recursive = map_bool_get(plan.fn_recursive, f_idx, false)
     let base = c.local_base[f_idx]
-    let mut header = "def \(fname)"
-    let mut rebind_muts: List[String] = []
+    let mut out = "def \(map_str_req(plan.names, f_idx))"
+    let mut rebound: List[String] = []
     for i in 0u64 .. int.widen(f.params.len) {
         let p = m.params[check.low(f.params) + i]
         let lid: u32 = base + int.narrow(i)
@@ -260,98 +347,91 @@ fn emit_function(
             || c.local_binding[int.widen(lid)] != check.Immutable
         let vname = local_var_name(m, mut em, lid, p.name, is_mut)
         let pty = lean_type(m, c, plan, sig.params[i], p.name, mut lines)?
-        string.push(mut header, " (\(vname) : \(pty))")
+        string.push(mut out, " (\(vname) : \(pty))")
         if is_mut {
-            list.push(mut rebind_muts, clone(vname))
+            list.push(mut rebound, take vname)
         }
     }
     if uses_refusals {
-        string.push(mut header, " (h_refusals : Hirsel.Model.Refusals)")
+        string.push(mut out, " (h_refusals : Hirsel.Model.Refusals)")
+        list.push(mut rebound, "h_refusals")
     }
-    string.push(mut header, " : Hirsel.Model.Prog \(ret_ty) := do\n")
-    for vname in rebind_muts {
+    string.push(mut out, " : Hirsel.Model.Prog \(ret_ty) := do\n")
+    for vname in rebound {
         emit_line(mut em, "let mut \(vname) := \(vname)")
     }
-    if uses_refusals {
-        emit_line(mut em, "let mut h_refusals := h_refusals")
-    }
-    let body_ty = c.types[int.widen(f.body.index)]
-    let val = emit_expr(m, c, plan, mut em, f.body, mut lines)?
-    if body_ty != types.NEVER {
-        let packed = pack_return_expr(em, val)
-        emit_line(mut em, "pure (\(packed))")
-    }
-    let mut out = "\(header)\(em.out)"
-    if is_rec {
+    let val = emit_expr(m, c, plan, mut em, f.body)?
+    emit_line(mut em, "pure \(pack_return_expr(em, val))")
+    string.push(mut out, em.out)
+    if em.recursive {
         string.push(mut out, "partial_fixpoint\n")
     }
     Ok(take out)
 }
 
-fn escape_lean_string(bs: Bytes) -> String {
-    let mut out = "\""
-    for b in bs {
-        if b == 92 {
-            string.push(mut out, "\\\\")
-        } else if b == 34 {
-            string.push(mut out, "\\\"")
-        } else if b == 10 {
-            string.push(mut out, "\\n")
-        } else if b == 13 {
-            string.push(mut out, "\\r")
-        } else if b == 9 {
-            string.push(mut out, "\\t")
-        } else if b >= 32 && b <= 126 {
-            let s = result.unwrap(string.from_utf8([b]))
-            string.push(mut out, s)
-        } else {
-            let hi = hex_digit(b >> 4)
-            let lo = hex_digit(b & 15)
-            string.push(mut out, "\\x\(hi)\(lo)")
-        }
-    }
-    string.push(mut out, "\"")
-    take out
+fn push_escape(mut out: Bytes, tail: String) {
+    list.push(mut out, 92)
+    list.append(mut out, string.as_bytes(tail))
 }
 
-fn hex_digit(n: u8) -> String {
-    let b: u8 = if n < 10 {
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 {
         48 + n
     } else {
         87 + n
     }
-    result.unwrap(string.from_utf8([b]))
 }
 
-fn lean_bytes_literal(bs: Bytes) -> String {
-    let mut out = "(["
-    for i in 0u64 .. list.len(bs) {
-        if i > 0 {
-            string.push(mut out, ", ")
+fn escape_lean_string(bs: Bytes) -> String {
+    let mut out: Bytes = [34]
+    for b in bs {
+        if b == 92 {
+            push_escape(mut out, "\\")
+        } else if b == 34 {
+            push_escape(mut out, "\"")
+        } else if b == 10 {
+            push_escape(mut out, "n")
+        } else if b < 32 || b == 127 {
+            push_escape(mut out, "x")
+            list.push(mut out, hex_digit(b >> 4))
+            list.push(mut out, hex_digit(b & 15))
+        } else {
+            list.push(mut out, b)
         }
-        string.push(mut out, "\(bs[i])")
     }
-    string.push(mut out, "] : List UInt8)")
-    take out
+    list.push(mut out, 34)
+    result.unwrap(string.from_utf8(take out))
 }
 
 fn lean_int_literal(ty: u32, bits: u64) -> String {
-    if ty == types.U8 {
-        "(\(bits & 255) : UInt8)"
-    } else if ty == types.U16 {
-        "(\(bits & 65535) : UInt16)"
-    } else if ty == types.U32 {
-        "(\(bits & 4294967295) : UInt32)"
-    } else if ty == types.U64 {
-        "(\(bits) : UInt64)"
-    } else if ty == types.I8 {
-        "(Hirsel.Model.HInt.ofU64Bits \(bits & 255) : Int8)"
-    } else if ty == types.I16 {
-        "(Hirsel.Model.HInt.ofU64Bits \(bits & 65535) : Int16)"
-    } else if ty == types.I32 {
-        "(Hirsel.Model.HInt.ofU64Bits \(bits & 4294967295) : Int32)"
+    let w = types.width(ty)
+    let mask = if w == 64 {
+        18446744073709551615u64
     } else {
-        "(Hirsel.Model.HInt.ofU64Bits \(bits) : Int64)"
+        (1u64 << w) - 1
+    }
+    let low = bits & mask
+    let (name, signed) = if ty == types.I8 {
+        ("Int8", true)
+    } else if ty == types.I16 {
+        ("Int16", true)
+    } else if ty == types.I32 {
+        ("Int32", true)
+    } else if ty == types.I64 {
+        ("Int64", true)
+    } else if ty == types.U8 {
+        ("UInt8", false)
+    } else if ty == types.U16 {
+        ("UInt16", false)
+    } else if ty == types.U32 {
+        ("UInt32", false)
+    } else {
+        ("UInt64", false)
+    }
+    if signed && low >> w - 1 == 1 {
+        "(-\((mask - low) + 1) : \(name))"
+    } else {
+        "(\(low) : \(name))"
     }
 }
 
@@ -365,46 +445,30 @@ fn lean_scalar_value(c: check.Checked, ty: u32, bits: u64) -> String {
     } else if ty == types.CHAR {
         "(Char.ofNat \(bits))"
     } else if ty == types.STRING {
-        escape_lean_string(clone(check.pooled(c, bits)))
+        escape_lean_string(check.pooled(c, bits))
     } else if list_elem_ty(c, ty) == Some(types.U8) {
-        lean_bytes_literal(clone(check.pooled(c, bits)))
+        let mut items: List[String] = []
+        for b in check.pooled(c, bits) {
+            list.push(mut items, "\(b)")
+        }
+        "([\(joined(items, ", "))] : List UInt8)"
     } else {
         lean_int_literal(ty, bits)
     }
 }
 
-fn emit_tuple_proj(base: String, tuple_len: u64, idx: u64) -> String {
-    let mut expr = clone(base)
-    for _ in 0u64 .. idx {
-        expr = "(\(expr)).2"
-    }
-    if idx + 1 < tuple_len {
-        expr = "(\(expr)).1"
-    }
-    take expr
+fn is_folded_scalar(c: check.Checked, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    let ty = c.types[at]
+    c.constant[at] && (types.is_integer(ty) || ty == types.BOOL || ty == types.CHAR)
 }
 
-fn emit_tuple_update(base: String, tuple_len: u64, idx: u64, new_val: String) -> String {
-    if tuple_len <= 1 {
-        return clone(new_val)
+fn capacity_field(idx: u64) -> String {
+    if idx == 0 {
+        "requested"
+    } else {
+        "available"
     }
-    let mut parts: List[String] = []
-    for k in 0u64 .. tuple_len {
-        if k == idx {
-            list.push(mut parts, clone(new_val))
-        } else {
-            list.push(mut parts, emit_tuple_proj(clone(base), tuple_len, k))
-        }
-    }
-    let mut out = "("
-    for k in 0u64 .. tuple_len {
-        if k > 0 {
-            string.push(mut out, ", ")
-        }
-        string.push(mut out, parts[k])
-    }
-    string.push(mut out, ")")
-    take out
 }
 
 fn record_is_mutual(plan: Plan, r: u32) -> bool {
@@ -416,267 +480,229 @@ fn record_is_mutual(plan: Plan, r: u32) -> bool {
     false
 }
 
-fn emit_record_update(
+// Part `idx` of a record or tuple `base` of type `ty`.
+fn project(
     m: source.syntax.Module,
-    plan: Plan,
-    rec_ty: u32,
     c: check.Checked,
+    plan: Plan,
+    ty: u32,
     base: String,
-    field_idx: u32,
-    new_val: String,
+    idx: u64,
 ) -> String {
-    if rec_ty == types.CAPACITY {
-        let fname = if field_idx == 0 {
-            "requested"
+    if ty == types.CAPACITY {
+        return "\(base).\(capacity_field(idx))"
+    }
+    if let types.RecordOf(r) = c.tys[int.widen(ty)] {
+        let fname = record_field_lean_name(m, check.low(m.records[int.widen(r)].fields) + idx)
+        return if record_is_mutual(plan, r) {
+            "(\(map_u32_str_req(plan.rec_names, r)).\(fname) \(base))"
         } else {
-            "available"
-        }
-        return "{ \(base) with \(fname) := \(new_val) }"
-    }
-    let types.RecordOf(r) = c.tys[int.widen(rec_ty)] else {
-        return clone(new_val)
-    }
-    let rec = view m.records[int.widen(r)]
-    let fi = check.low(rec.fields) + int.widen(field_idx)
-    let fname = record_field_lean_name(m, fi)
-    if !record_is_mutual(plan, r) {
-        return "{ \(base) with \(fname) := \(new_val) }"
-    }
-    let rname = map_u32_str_req(plan.rec_names, r)
-    let mut out = "(\(rname).mk"
-    for k in 0u64 .. int.widen(rec.fields.len) {
-        let kf = check.low(rec.fields) + k
-        let kname = record_field_lean_name(m, kf)
-        if k == int.widen(field_idx) {
-            string.push(mut out, " (\(new_val))")
-        } else {
-            string.push(mut out, " (\(rname).\(kname) \(base))")
+            "\(base).\(fname)"
         }
     }
-    string.push(mut out, ")")
+    let n = list.len(types.items(c.tys, ty))
+    let mut out = clone(base)
+    for _ in 0u64 .. idx {
+        string.push(mut out, ".2")
+    }
+    if idx + 1 < n {
+        string.push(mut out, ".1")
+    }
     take out
 }
 
-fn eval_place_path(
+// `base` with part `idx` set to `value`.
+fn with_part(
     m: source.syntax.Module,
     c: check.Checked,
     plan: Plan,
-    mut em: Emit,
-    place: source.syntax.ExprId,
-    mut lines: List[check.FileLines],
-) -> Result[PlacePath, Refusal] {
-    let at: u64 = int.widen(place.index)
-    match source.syntax.expr(m, place) {
-        Name(..) if c.kind[at] == check.LOCAL => {
-            Ok(PlacePath(root_local: c.target[at], steps: []))
-        },
-        Moved(operand: inner, ..) | Ascribe(value: inner, ..) => {
-            eval_place_path(m, c, plan, mut em, inner, mut lines)
-        },
-        Field(base: b, ..) if c.kind[at] == check.FIELD => {
-            let mut path = eval_place_path(m, c, plan, mut em, b, mut lines)?
-            let bty = unwrap_view_box(c, c.types[int.widen(b.index)])
-            if let types.TupleOf(..) = c.tys[int.widen(bty)] {
-                list.push(mut path.steps, TupleStep(tuple_ty: bty, elem_idx: c.target[at]))
-            } else {
-                list.push(mut path.steps, FieldStep(rec_ty: bty, field_idx: c.target[at]))
-            }
-            Ok(take path)
-        },
-        Index(base: b, index: idx_e, ..) => {
-            let mut path = eval_place_path(m, c, plan, mut em, b, mut lines)?
-            let iv = emit_expr(m, c, plan, mut em, idx_e, mut lines)?
-            let bty = unwrap_view_box(c, c.types[int.widen(b.index)])
-            list.push(mut path.steps, IndexStep(container_ty: bty, idx_var: take iv))
-            Ok(take path)
-        },
-        Literal(..)
-            | Name(..)
-            | Unit(..)
-            | Unary(..)
-            | Binary(..)
-            | Field(..)
-            | Call(..)
-            | Update(..)
-            | Elements(..)
-            | Repeat(..)
-            | Format(..)
-            | Tuple(..)
-            | Block(..)
-            | If(..)
-            | Match(..)
-            | For(..)
-            | While(..)
-            | Loop(..)
-            | Interval(..)
-            | Return(..)
-            | Break(..)
-            | Continue(..)
-            | Try(..)
-            | TryMap(..)
-            | Closure(..)
-            | Explicit(..)
-            | Bound(..)
-            | StepBound(..)
-            | RegionBlock(..)
-            | SizeOf(..)
-            | Unset(..)
-            | Entered(
-                ..,
-            ) => Error(refuse_expr(
-            m,
-            mut lines,
-            place,
-            "place",
-            "unsupported mutable place expression",
-        )),
-    }
-}
-
-fn unwrap_view_box(c: check.Checked, ty: u32) -> u32 {
-    if let types.BoxOf(el) | types.ViewParamOf(el) = c.tys[int.widen(ty)] {
-        return unwrap_view_box(c, el)
-    }
-    ty
-}
-
-fn read_place_path(
-    m: source.syntax.Module,
-    c: check.Checked,
-    plan: Plan,
-    mut em: Emit,
-    path: PlacePath,
+    ty: u32,
+    base: String,
+    idx: u64,
+    value: String,
 ) -> String {
-    let mut cur = lookup_local(em, path.root_local)
-    for step in path.steps {
-        match step {
-            FieldStep(rec_ty: rty, field_idx: fidx) => {
-                if rty == types.CAPACITY {
-                    let fname = if fidx == 0 {
-                        "requested"
-                    } else {
-                        "available"
-                    }
-                    cur = "(\(cur)).\(fname)"
-                } else if let types.RecordOf(r) = c.tys[int.widen(rty)] {
-                    let rec = view m.records[int.widen(r)]
-                    let fname = record_field_lean_name(m, check.low(rec.fields) + int.widen(fidx))
-                    if record_is_mutual(plan, r) {
-                        let rname = map_u32_str_req(plan.rec_names, r)
-                        cur = "(\(rname).\(fname) \(cur))"
-                    } else {
-                        cur = "(\(cur)).\(fname)"
-                    }
-                }
-            },
-            TupleStep(tuple_ty: tty, elem_idx: eidx) => {
-                if let types.TupleOf(..) = c.tys[int.widen(tty)] {
-                    let elems = types.items(c.tys, tty)
-                    cur = emit_tuple_proj(cur, list.len(elems), int.widen(eidx))
-                }
-            },
-            IndexStep(container_ty: cty, idx_var: iv) => {
-                let tmp = fresh_tmp(mut em)
-                if let types.InlineOf(..) = c.tys[int.widen(cty)] {
-                    emit_line(mut em, "let \(tmp) ← Hirsel.Model.inlineIdx \(cur) \(iv)")
-                } else {
-                    emit_line(mut em, "let \(tmp) ← Hirsel.Model.listIdx \(cur) \(iv)")
-                }
-                cur = tmp
-            },
-        }
+    if ty == types.CAPACITY {
+        return "{ \(base) with \(capacity_field(idx)) := \(value) }"
     }
-    take cur
+    if let types.RecordOf(r) = c.tys[int.widen(ty)] {
+        let fields = m.records[int.widen(r)].fields
+        if !record_is_mutual(plan, r) {
+            let fname = record_field_lean_name(m, check.low(fields) + idx)
+            return "{ \(base) with \(fname) := \(value) }"
+        }
+        let mut parts: List[String] = []
+        for k in 0u64 .. int.widen(fields.len) {
+            list.push(
+                mut parts,
+                if k == idx {
+                    clone(value)
+                } else {
+                    project(m, c, plan, ty, base, k)
+                },
+            )
+        }
+        return applied("\(map_u32_str_req(plan.rec_names, r)).mk", parts)
+    }
+    let mut parts: List[String] = []
+    for k in 0u64 .. list.len(types.items(c.tys, ty)) {
+        list.push(
+            mut parts,
+            if k == idx {
+                clone(value)
+            } else {
+                project(m, c, plan, ty, base, k)
+            },
+        )
+    }
+    tuple_text(parts)
 }
 
-fn write_place_path(
+fn index_fn(c: check.Checked, ty: u32) -> String {
+    if is_inline_ty(c, ty) {
+        "Hirsel.Model.inlineIdx"
+    } else {
+        "Hirsel.Model.listIdx"
+    }
+}
+
+// An index may be a narrower unsigned integer.
+fn as_index(c: check.Checked, mut em: Emit, e: source.syntax.ExprId, val: String) -> String {
+    if expr_ty(c, e) == types.U64 {
+        clone(val)
+    } else {
+        emit_typed(mut em, "UInt64", "Hirsel.Model.widen \(val)")
+    }
+}
+
+fn place_step(
     m: source.syntax.Module,
     c: check.Checked,
     plan: Plan,
     mut em: Emit,
-    path: PlacePath,
-    new_val: String,
-) {
-    let root_name = lookup_local(em, path.root_local)
-    let n = list.len(path.steps)
-    if n == 0 {
-        emit_line(mut em, "\(root_name) := \(new_val)")
-        return
+    base: String,
+    step: PlaceStep,
+) -> String {
+    match step {
+        Part(ty: ty, idx: idx) => project(m, c, plan, ty, base, idx),
+        At(ty: ty, idx: iv) => emit_run(mut em, "\(index_fn(c, ty)) \(base) \(iv)"),
     }
-    let mut containers: List[String] = [clone(root_name)]
-    for i in 0u64 .. n - 1 {
-        let cur = clone(containers[i])
-        match path.steps[i] {
-            FieldStep(rec_ty: rty, field_idx: fidx) => {
-                if rty == types.CAPACITY {
-                    let fname = if fidx == 0 {
-                        "requested"
-                    } else {
-                        "available"
-                    }
-                    list.push(mut containers, "(\(cur)).\(fname)")
-                } else if let types.RecordOf(r) = c.tys[int.widen(rty)] {
-                    let rec = view m.records[int.widen(r)]
-                    let fname = record_field_lean_name(m, check.low(rec.fields) + int.widen(fidx))
-                    if record_is_mutual(plan, r) {
-                        let rname = map_u32_str_req(plan.rec_names, r)
-                        list.push(mut containers, "(\(rname).\(fname) \(cur))")
-                    } else {
-                        list.push(mut containers, "(\(cur)).\(fname)")
-                    }
-                }
-            },
-            TupleStep(tuple_ty: tty, elem_idx: eidx) => {
-                if let types.TupleOf(..) = c.tys[int.widen(tty)] {
-                    let elems = types.items(c.tys, tty)
-                    list.push(
-                        mut containers,
-                        emit_tuple_proj(cur, list.len(elems), int.widen(eidx)),
-                    )
-                }
-            },
-            IndexStep(container_ty: cty, idx_var: iv) => {
-                let tmp = fresh_tmp(mut em)
-                if let types.InlineOf(..) = c.tys[int.widen(cty)] {
-                    emit_line(mut em, "let \(tmp) ← Hirsel.Model.inlineIdx \(cur) \(iv)")
-                } else {
-                    emit_line(mut em, "let \(tmp) ← Hirsel.Model.listIdx \(cur) \(iv)")
-                }
-                list.push(mut containers, take tmp)
-            },
+}
+
+// The place `e` names, its indexes evaluated and checked.
+fn resolve_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+) -> Result[Place, Refusal] {
+    let at: u64 = int.widen(e.index)
+    if let Name(..) = source.syntax.expr(m, e) {
+        if c.kind[at] == check.LOCAL {
+            let root = c.target[at]
+            return Ok(Place(root, steps: [], bases: [], value: lookup_local(em, root)))
         }
     }
-    let mut updated = clone(new_val)
+    if let Moved(operand: inner, ..) | Ascribe(value: inner, ..) = source.syntax.expr(m, e) {
+        return resolve_place(m, c, plan, mut em, inner)
+    }
+    let mut found: Option[(Place, PlaceStep)] = None
+    if let Field(base: b, ..) = source.syntax.expr(m, e) {
+        if c.kind[at] == check.FIELD || c.kind[at] == check.VIEW_FIELD {
+            let base = resolve_place(m, c, plan, mut em, b)?
+            found = Some((base, Part(ty: expr_ty(c, b), idx: int.widen(c.target[at]))))
+        }
+    }
+    if let Index(base: b, index: idx_e, ..) = source.syntax.expr(m, e) {
+        let base = resolve_place(m, c, plan, mut em, b)?
+        let at = emit_expr(m, c, plan, mut em, idx_e)?
+        let raw = as_index(c, mut em, idx_e, at)
+        let idx = if map.contains(em.mutable, raw) {
+            emit_let(mut em, raw)
+        } else {
+            raw
+        }
+        found = Some((base, At(ty: expr_ty(c, b), idx)))
+    }
+    let Some((take mut place, take step)) = take found else {
+        return Error(refuse_expr(
+            m,
+            mut em.lines,
+            e,
+            "place",
+            "a `mut` place that isn't a name, field or element isn't supported yet",
+        ))
+    }
+    let value = place_step(m, c, plan, mut em, place.value, step)
+    list.push(mut place.bases, clone(place.value))
+    list.push(mut place.steps, take step)
+    place.value = take value
+    Ok(take place)
+}
+
+// Installs `value` in `place`. `reread` walks the place again, for when another part of its
+// root may have changed since it was resolved.
+fn write_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    place: Place,
+    value: String,
+    reread: bool,
+) {
+    let root = lookup_local(em, place.root)
+    let n = list.len(place.steps)
+    let mut bases: List[String] = []
+    if reread {
+        let mut cur = clone(root)
+        for i in 0u64 .. n {
+            list.push(mut bases, clone(cur))
+            if i + 1 < n {
+                cur = place_step(m, c, plan, mut em, cur, place.steps[i])
+            }
+        }
+    } else {
+        bases = clone(place.bases)
+    }
+    let mut updated = clone(value)
     let mut i = n
     while i > 0 {
         i -= 1
-        let base = clone(containers[i])
-        match path.steps[i] {
-            FieldStep(rec_ty: rty, field_idx: fidx) => {
-                updated = emit_record_update(m, plan, rty, c, base, fidx, updated)
-            },
-            TupleStep(tuple_ty: tty, elem_idx: eidx) => {
-                if let types.TupleOf(..) = c.tys[int.widen(tty)] {
-                    let elems = types.items(c.tys, tty)
-                    updated = emit_tuple_update(base, list.len(elems), int.widen(eidx), updated)
-                }
-            },
-            IndexStep(container_ty: cty, idx_var: iv) => {
-                let tmp = fresh_tmp(mut em)
-                if let types.InlineOf(..) = c.tys[int.widen(cty)] {
-                    emit_line(
-                        mut em, "let \(tmp) ← Hirsel.Model.inlineAssignIdx \(base) \(iv) (\(updated))",
-                    )
-                } else {
-                    emit_line(
-                        mut em, "let \(tmp) ← Hirsel.Model.listAssignIdx \(base) \(iv) (\(updated))",
-                    )
-                }
-                updated = tmp
+        updated = match place.steps[i] {
+            Part(ty: ty, idx: idx) => with_part(m, c, plan, ty, bases[i], idx, updated),
+            At(ty: ty, idx: iv) => if is_inline_ty(c, ty) {
+                emit_let(mut em, "Hirsel.Model.inlinePut \(bases[i]) \(iv) \(updated)")
+            } else {
+                emit_let(mut em, "Hirsel.Model.listPut \(bases[i]) \(iv) \(updated)")
             },
         }
     }
-    emit_line(mut em, "\(root_name) := \(updated)")
+    emit_line(mut em, "\(root) := \(updated)")
+    let alias = match map.get(em.aliases, place.root) {
+        Some(a) => Some(clone(a)),
+        None => None,
+    }
+    if let Some(a) = alias {
+        write_place(m, c, plan, mut em, a.parent, a.rebuild, true)
+    }
+}
+
+fn places_overlap(a: Place, b: Place) -> bool {
+    if a.root != b.root {
+        return false
+    }
+    for i in 0u64 .. list.len(a.steps) {
+        if i >= list.len(b.steps) {
+            return true
+        }
+        if let (Part(idx: x, ..), Part(idx: y, ..)) = (a.steps[i], b.steps[i]) {
+            if x != y {
+                return false
+            }
+        }
+    }
+    true
 }
 
 fn place_root_local(
@@ -686,21 +712,76 @@ fn place_root_local(
 ) -> Option[u32] {
     let at: u64 = int.widen(place.index)
     if let Name(..) = source.syntax.expr(m, place) {
-        if c.kind[at] == check.LOCAL {
-            return Some(c.target[at])
+        return if c.kind[at] == check.LOCAL {
+            Some(c.target[at])
+        } else {
+            None
         }
-        return None
     }
     if let Field(base: b, ..)
         | Index(base: b, ..)
-        | Moved(operand: b, ..)
         | Ascribe(value: b, ..) = source.syntax.expr(m, place) {
         return place_root_local(m, c, b)
+    }
+    if let Moved(mode: mode, operand: b, ..) = source.syntax.expr(m, place) {
+        if mode == source.syntax.MUT {
+            return place_root_local(m, c, b)
+        }
     }
     None
 }
 
-fn collect_mutated_locals(
+fn is_taken_bind(m: source.syntax.Module, name: u32, mutable: bool) -> bool {
+    mutable && name >= 2 && check.spelled(m, name - 2, "take")
+}
+
+fn pattern_lends(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    match m.patterns[int.widen(p.index)] {
+        Bind(
+            name: name,
+            mutable: mutable,
+        ) => mutable
+            && c.pat_kind[int.widen(p.index)] == patterns.P_BIND
+            && !is_taken_bind(m, name, mutable),
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) | Alt(items: r) => {
+            for i in check.low(r) .. check.high(r) {
+                if pattern_lends(m, c, m.pat_fields[i].pattern) {
+                    return true
+                }
+            }
+            false
+        },
+        Wild(..) | Scalar(..) | ScalarRange(..) => false,
+    }
+}
+
+// Whether a `mut` name in these arms is a part of the subject; in a `let` it is a new local.
+fn match_lends(
+    m: source.syntax.Module,
+    c: check.Checked,
+    arms: source.syntax.Range,
+    token: u32,
+) -> bool {
+    if check.spelled(m, token, "let") {
+        return false
+    }
+    for i in check.low(arms) .. check.high(arms) {
+        if pattern_lends(m, c, m.arms[i].pattern) {
+            return true
+        }
+    }
+    false
+}
+
+fn push_local(mut out: List[u32], lid: Option[u32]) {
+    if let Some(x) = lid {
+        if !list.contains(out, x) {
+            list.push(mut out, x)
+        }
+    }
+}
+
+fn collect_mutated(
     m: source.syntax.Module,
     c: check.Checked,
     e: source.syntax.ExprId,
@@ -722,14 +803,13 @@ fn collect_mutated_locals(
             | Explicit(callee: x, ..)
             | Closure(body: x, ..)
             | RegionBlock(body: x, ..)
-            | Entered(body: x, ..) => collect_mutated_locals(m, c, x, mut out),
+            | Entered(body: x, ..)
+            | Loop(body: x, ..) => collect_mutated(m, c, x, mut out),
         Moved(mode: md, operand: x, ..) => {
             if md == source.syntax.MUT {
-                if let Some(lid) = place_root_local(m, c, x) && !list.contains(out, lid) {
-                    list.push(mut out, lid)
-                }
+                push_local(mut out, place_root_local(m, c, x))
             }
-            collect_mutated_locals(m, c, x, mut out)
+            collect_mutated(m, c, x, mut out)
         },
         Binary(left: a, right: b, ..)
             | Index(base: a, index: b, ..)
@@ -737,172 +817,135 @@ fn collect_mutated_locals(
             | For(iter: a, body: b, ..)
             | TryMap(value: a, mapper: b, ..)
             | Bound(size: a, body: b, ..)
-            | StepBound(size: a, body: b, ..) => {
-            collect_mutated_locals(m, c, a, mut out)
-            collect_mutated_locals(m, c, b, mut out)
+            | StepBound(size: a, body: b, ..)
+            | While(condition: a, body: b, ..) => {
+            collect_mutated(m, c, a, mut out)
+            collect_mutated(m, c, b, mut out)
         },
         Call(callee: f, args: a, ..) => {
-            collect_mutated_locals(m, c, f, mut out)
+            collect_mutated(m, c, f, mut out)
             for i in check.low(a) .. check.high(a) {
                 let arg = m.args[i]
                 if arg.mode == source.syntax.MUT {
-                    if let Some(
-                        lid,
-                    ) = place_root_local(m, c, arg.value) && !list.contains(out, lid) {
-                        list.push(mut out, lid)
-                    }
+                    push_local(mut out, place_root_local(m, c, arg.value))
                 }
-                collect_mutated_locals(m, c, arg.value, mut out)
+                collect_mutated(m, c, arg.value, mut out)
             }
         },
         Update(source: s, fields: a, ..) => {
-            collect_mutated_locals(m, c, s, mut out)
+            collect_mutated(m, c, s, mut out)
             for i in check.low(a) .. check.high(a) {
-                collect_mutated_locals(m, c, m.args[i].value, mut out)
+                collect_mutated(m, c, m.args[i].value, mut out)
             }
         },
         Elements(items: a, ..) | Tuple(items: a, ..) => {
             for i in check.low(a) .. check.high(a) {
-                collect_mutated_locals(m, c, m.args[i].value, mut out)
+                collect_mutated(m, c, m.args[i].value, mut out)
             }
         },
         If(condition: cond, yes: y, no: n, ..) => {
-            collect_mutated_locals(m, c, cond, mut out)
-            collect_mutated_locals(m, c, y, mut out)
+            collect_mutated(m, c, cond, mut out)
+            collect_mutated(m, c, y, mut out)
             if let Some(x) = n {
-                collect_mutated_locals(m, c, x, mut out)
+                collect_mutated(m, c, x, mut out)
             }
         },
         Return(value: ov, ..) | Break(value: ov, ..) => {
             if let Some(v) = ov {
-                collect_mutated_locals(m, c, v, mut out)
+                collect_mutated(m, c, v, mut out)
             }
         },
-        Loop(body: b, ..) => collect_mutated_locals(m, c, b, mut out),
-        While(condition: cond, body: b, ..) => {
-            collect_mutated_locals(m, c, cond, mut out)
-            collect_mutated_locals(m, c, b, mut out)
-        },
-        Match(subject: s, arms: a, ..) => {
-            collect_mutated_locals(m, c, s, mut out)
+        Match(subject: s, arms: a, token: t) => {
+            collect_mutated(m, c, s, mut out)
+            if match_lends(m, c, a, t) {
+                push_local(mut out, place_root_local(m, c, s))
+            }
             for i in check.low(a) .. check.high(a) {
                 let arm = view m.arms[i]
                 if let Some(g) = arm.guard {
-                    collect_mutated_locals(m, c, g, mut out)
+                    collect_mutated(m, c, g, mut out)
                 }
-                collect_mutated_locals(m, c, arm.body, mut out)
+                collect_mutated(m, c, arm.body, mut out)
             }
         },
         Block(stmts: ss, tail: t, ..) => {
             for i in check.low(ss) .. check.high(ss) {
                 match m.stmts[i] {
-                    Let(value: v, ..) | Eval(v) => collect_mutated_locals(m, c, v, mut out),
+                    Let(value: v, ..) | Eval(v) => collect_mutated(m, c, v, mut out),
                     Assign(target: tgt, value: v, ..) => {
-                        if let Some(lid) = place_root_local(m, c, tgt) && !list.contains(out, lid) {
-                            list.push(mut out, lid)
-                        }
-                        collect_mutated_locals(m, c, tgt, mut out)
-                        collect_mutated_locals(m, c, v, mut out)
+                        push_local(mut out, place_root_local(m, c, tgt))
+                        collect_mutated(m, c, tgt, mut out)
+                        collect_mutated(m, c, v, mut out)
                     },
                 }
             }
             if let Some(x) = t {
-                collect_mutated_locals(m, c, x, mut out)
+                collect_mutated(m, c, x, mut out)
             }
         },
     }
 }
 
-fn state_tuple_expr(em: Emit, locals: List[u32], has_refusals: bool) -> String {
-    let mut parts: List[String] = []
-    for lid in locals {
-        list.push(mut parts, lookup_local(em, lid))
+// The locals `es` may write, with the places that writes to pattern names reach.
+fn mutated_by(
+    m: source.syntax.Module,
+    c: check.Checked,
+    em: Emit,
+    es: List[source.syntax.ExprId],
+) -> List[u32] {
+    let mut out: List[u32] = []
+    for e in es {
+        collect_mutated(m, c, e, mut out)
     }
-    if has_refusals {
-        list.push(mut parts, "h_refusals")
-    }
-    if list.is_empty(parts) {
-        return "()"
-    }
-    if list.len(parts) == 1 {
-        return clone(parts[0])
-    }
-    let mut out = "("
-    for i in 0u64 .. list.len(parts) {
-        if i > 0 {
-            string.push(mut out, ", ")
+    let mut i = 0u64
+    while i < list.len(out) {
+        if let Some(a) = map.get(em.aliases, out[i]) {
+            push_local(mut out, Some(a.parent.root))
         }
-        string.push(mut out, parts[i])
+        i += 1
     }
-    string.push(mut out, ")")
     take out
 }
 
-fn state_tuple_pat(em: Emit, locals: List[u32], has_refusals: bool, suffix: String) -> String {
-    let mut parts: List[String] = []
-    for lid in locals {
-        list.push(mut parts, "\(lookup_local(em, lid))\(suffix)")
+// The values of `es`, left to right. A bare mutable name that a later one may write is
+// copied first.
+fn operands(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    es: List[source.syntax.ExprId],
+) -> Result[List[String], Refusal] {
+    let mut out: List[String] = []
+    let n = list.len(es)
+    for i in 0u64 .. n {
+        let v = emit_expr(m, c, plan, mut em, es[i])?
+        list.push(mut out, settled(m, c, mut em, v, list.slice(es, i + 1, n)))
     }
-    if has_refusals {
-        list.push(mut parts, "h_refusals\(suffix)")
-    }
-    if list.is_empty(parts) {
-        return "()"
-    }
-    if list.len(parts) == 1 {
-        return clone(parts[0])
-    }
-    let mut out = "("
-    for i in 0u64 .. list.len(parts) {
-        if i > 0 {
-            string.push(mut out, ", ")
+    Ok(take out)
+}
+
+fn settled(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut em: Emit,
+    v: String,
+    later: List[source.syntax.ExprId],
+) -> String {
+    if let Some(lid) = map.get(em.mutable, v) {
+        if list.contains(mutated_by(m, c, em, later), lid) {
+            return emit_let(mut em, v)
         }
-        string.push(mut out, parts[i])
     }
-    string.push(mut out, ")")
+    clone(v)
+}
+
+fn arg_values(m: source.syntax.Module, args: source.syntax.Range) -> List[source.syntax.ExprId] {
+    let mut out: List[source.syntax.ExprId] = []
+    for i in check.low(args) .. check.high(args) {
+        list.push(mut out, m.args[i].value)
+    }
     take out
-}
-
-fn emit_binary_op(mut em: Emit, op: u8, lhs: String, rhs: String) -> String {
-    let tmp = fresh_tmp(mut em)
-    if op == source.syntax.ADD {
-        emit_line(mut em, "let \(tmp) ← Hirsel.Model.add \(lhs) \(rhs)")
-    } else if op == source.syntax.SUB {
-        emit_line(mut em, "let \(tmp) ← Hirsel.Model.sub \(lhs) \(rhs)")
-    } else if op == source.syntax.MUL {
-        emit_line(mut em, "let \(tmp) ← Hirsel.Model.mul \(lhs) \(rhs)")
-    } else if op == source.syntax.DIV {
-        emit_line(mut em, "let \(tmp) ← Hirsel.Model.div \(lhs) \(rhs)")
-    } else if op == source.syntax.REM {
-        emit_line(mut em, "let \(tmp) ← Hirsel.Model.rem \(lhs) \(rhs)")
-    } else if op == source.syntax.SHL {
-        emit_line(mut em, "let \(tmp) ← Hirsel.Model.shl \(lhs) \(rhs)")
-    } else if op == source.syntax.SHR {
-        emit_line(mut em, "let \(tmp) ← Hirsel.Model.shr \(lhs) \(rhs)")
-    } else if op == source.syntax.BIT_AND {
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.bitAnd \(lhs) \(rhs)")
-    } else if op == source.syntax.BIT_OR {
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.bitOr \(lhs) \(rhs)")
-    } else if op == source.syntax.BIT_XOR {
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.bitXor \(lhs) \(rhs)")
-    } else if op == source.syntax.EQ {
-        emit_line(mut em, "let \(tmp) := (\(lhs) == \(rhs))")
-    } else if op == source.syntax.NE {
-        emit_line(mut em, "let \(tmp) := (\(lhs) != \(rhs))")
-    } else if op == source.syntax.LT {
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.lt \(lhs) \(rhs)")
-    } else if op == source.syntax.LE {
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.le \(lhs) \(rhs)")
-    } else if op == source.syntax.GT {
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.gt \(lhs) \(rhs)")
-    } else {
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.ge \(lhs) \(rhs)")
-    }
-    take tmp
-}
-
-fn compound_to_binary_op(op: u8) -> u8 {
-    op
 }
 
 fn variant_ctor_name(
@@ -913,465 +956,1119 @@ fn variant_ctor_name(
     tag: u32,
 ) -> String {
     let base_ty = unwrap_view_box(c, ty)
-    if let types.OptionOf(..) | types.OptionViewOf(..) = c.tys[int.widen(base_ty)] {
+    if is_option_ty(c, base_ty) {
         return if tag == 0 {
             "Option.none"
         } else {
             "Option.some"
         }
     }
-    if let types.ResultOf(..) = c.tys[int.widen(base_ty)] {
-        return if tag == 0 {
-            "Except.ok"
-        } else {
-            "Except.error"
-        }
-    }
     if let types.SumOf(s) = c.tys[int.widen(base_ty)] {
         if is_core_order_sum(m, s) {
-            if tag == 0 {
-                return "Hirsel.Model.Order.less"
+            return if tag == 0 {
+                "Hirsel.Model.Order.less"
             } else if tag == 1 {
-                return "Hirsel.Model.Order.equal"
+                "Hirsel.Model.Order.equal"
+            } else {
+                "Hirsel.Model.Order.greater"
             }
-            return "Hirsel.Model.Order.greater"
         }
-        let sname = map_u32_str_req(plan.sum_names, s)
-        let sm = view m.sums[int.widen(s)]
-        let vname = variant_lean_name(m, check.low(sm.variants) + int.widen(tag))
-        return "\(sname).\(vname)"
+        let vname = variant_lean_name(m, check.low(m.sums[int.widen(s)].variants) + int.widen(tag))
+        return "\(map_u32_str_req(plan.sum_names, s)).\(vname)"
     }
-    "Unit.unit"
+    if tag == 0 {
+        "Except.ok"
+    } else {
+        "Except.error"
+    }
 }
 
 fn variant_arity(m: source.syntax.Module, c: check.Checked, ty: u32, tag: u32) -> u64 {
     let base_ty = unwrap_view_box(c, ty)
-    if let types.OptionOf(..) | types.OptionViewOf(..) = c.tys[int.widen(base_ty)] {
-        return if tag == 0 {
-            0
-        } else {
-            1
-        }
-    }
-    if let types.ResultOf(..) = c.tys[int.widen(base_ty)] {
-        return 1
+    if is_option_ty(c, base_ty) {
+        return int.widen(tag)
     }
     if let types.SumOf(s) = c.tys[int.widen(base_ty)] {
-        if is_core_order_sum(m, s) {
-            return 0
-        }
         let sm = view m.sums[int.widen(s)]
         return int.widen(m.variants[check.low(sm.variants) + int.widen(tag)].fields.len)
     }
-    0
+    1
 }
 
-fn emit_pat_match_and_run(
-    m: source.syntax.Module,
-    c: check.Checked,
-    plan: Plan,
-    mut em: Emit,
-    subj: String,
-    pat: source.syntax.PatId,
-    guard: Option[source.syntax.ExprId],
-    body: source.syntax.ExprId,
-    result_slot: String,
-    mut lines: List[check.FileLines],
-) -> Result[(), Refusal] {
-    let at: u64 = int.widen(pat.index)
-    let k = c.pat_kind[at]
-    let ty = unwrap_view_box(c, c.pat_ty[at])
-    if k == patterns.P_WILD {
-        emit_guard_and_body(m, c, plan, mut em, guard, body, result_slot, mut lines)
-    } else if k == patterns.P_BIND {
-        let lid = c.pat_target[at]
-        let (tok, is_mut) = if let Bind(name: t, mutable: mb) = m.patterns[at] {
-            (t, mb || c.local_binding[int.widen(lid)] != check.Immutable)
-        } else {
-            (source.syntax.NO_TOKEN, false)
-        }
-        let vname = local_var_name(m, mut em, lid, tok, is_mut)
-        if is_mut {
-            emit_line(mut em, "let mut \(vname) := \(subj)")
-        } else {
-            emit_line(mut em, "let \(vname) := \(subj)")
-        }
-        emit_guard_and_body(m, c, plan, mut em, guard, body, result_slot, mut lines)
-    } else if k == patterns.P_VALUE {
-        let lit = lean_scalar_value(c, ty, c.pat_bits[at])
-        emit_line(mut em, "if \(subj) == \(lit) then")
-        em.indent += 1
-        emit_guard_and_body(m, c, plan, mut em, guard, body, result_slot, mut lines)?;
-        em.indent -= 1
-        Ok(())
-    } else if k == patterns.P_RANGE {
-        let lo = lean_scalar_value(c, ty, c.pat_bits[at])
-        let hi = lean_scalar_value(c, ty, c.pat_high[at])
-        emit_line(mut em, "if Hirsel.Model.le \(lo) \(subj) && Hirsel.Model.le \(subj) \(hi) then")
-        em.indent += 1
-        emit_guard_and_body(m, c, plan, mut em, guard, body, result_slot, mut lines)?;
-        em.indent -= 1
-        Ok(())
-    } else if k == patterns.P_ALT {
-        let Alt(items: r) = m.patterns[at] else {
-            return Ok(())
-        }
-        for i in check.low(r) .. check.high(r) {
-            emit_line(mut em, "if \(result_slot).isNone then")
-            em.indent += 1
-            emit_pat_match_and_run(
-                m,
-                c,
-                plan,
-                mut em,
-                clone(subj),
-                m.pat_fields[i].pattern,
-                guard,
-                body,
-                clone(result_slot),
-                mut lines,
-            )?;
-            em.indent -= 1
-        }
-        Ok(())
-    } else if k == patterns.P_TAG {
-        let tag = c.pat_target[at]
-        let ctor = variant_ctor_name(m, c, plan, ty, tag)
-        let arity = variant_arity(m, c, ty, tag)
-        let mut binders: List[String] = []
-        let mut pat_str = ctor
-        for idx in 0u64 .. arity {
-            let b = fresh_tmp(mut em)
-            string.push(mut pat_str, " \(b)")
-            list.push(mut binders, take b)
-        }
-        emit_line(mut em, "match \(subj) with")
-        emit_line(mut em, "| \(pat_str) =>")
-        em.indent += 1
-        let mut sub_pairs: List[(String, source.syntax.PatId)] = []
-        if let Ctor(fields: f, ..) = m.patterns[at] {
-            for fi in check.low(f) .. check.high(f) {
-                let target_idx: u64 = if c.pat_field[fi] != check.NONE {
-                    int.widen(c.pat_field[fi])
-                } else {
-                    fi - check.low(f)
+fn variant_count(m: source.syntax.Module, c: check.Checked, ty: u32) -> u64 {
+    if let types.SumOf(s) = c.tys[int.widen(unwrap_view_box(c, ty))] {
+        return int.widen(m.sums[int.widen(s)].variants.len)
+    }
+    2
+}
+
+fn leaf(take text: String, take tests: List[String]) -> Shape {
+    Shape(parts: [take text], total: true, tests: take tests, binds: [])
+}
+
+// Every way to match one shape from each of `cols` at once.
+fn product(cols: List[List[Shape]]) -> List[Shape] {
+    let mut acc: List[Shape] = [Shape(parts: [], total: true, tests: [], binds: [])]
+    for col in cols {
+        let mut next: List[Shape] = []
+        for a in acc {
+            for s in col {
+                let mut row = clone(a)
+                for x in s.parts {
+                    list.push(mut row.parts, clone(x))
                 }
-                if target_idx < list.len(binders) {
-                    list.push(mut sub_pairs, (clone(binders[target_idx]), m.pat_fields[fi].pattern))
+                row.total = row.total && s.total
+                for x in s.tests {
+                    list.push(mut row.tests, clone(x))
                 }
+                for x in s.binds {
+                    list.push(mut row.binds, clone(x))
+                }
+                list.push(mut next, take row)
             }
         }
-        emit_pat_sequence(m, c, plan, mut em, sub_pairs, 0, guard, body, result_slot, mut lines)?;
-        em.indent -= 1
-        emit_line(mut em, "| _ => pure ()")
-        Ok(())
-    } else if k == patterns.P_RECORD {
-        let mut sub_pairs: List[(String, source.syntax.PatId)] = []
-        match m.patterns[at] {
-            TuplePattern(items: r, ..) => {
-                let tlen: u64 = int.widen(r.len)
-                for fi in check.low(r) .. check.high(r) {
-                    let idx = fi - check.low(r)
-                    let proj = emit_tuple_proj(clone(subj), tlen, idx)
-                    list.push(mut sub_pairs, (take proj, m.pat_fields[fi].pattern))
-                }
-            },
-            Ctor(fields: f, ..) => {
-                for fi in check.low(f) .. check.high(f) {
-                    let target_idx: u64 = if c.pat_field[fi] != check.NONE {
-                        int.widen(c.pat_field[fi])
-                    } else {
-                        fi - check.low(f)
-                    }
-                    let fexpr = if ty == types.CAPACITY {
-                        let fname = if target_idx == 0 {
-                            "requested"
-                        } else {
-                            "available"
-                        }
-                        "(\(subj)).\(fname)"
-                    } else if let types.RecordOf(r) = c.tys[int.widen(ty)] {
-                        let rec = view m.records[int.widen(r)]
-                        let fname = record_field_lean_name(m, check.low(rec.fields) + target_idx)
-                        if record_is_mutual(plan, r) {
-                            let rname = map_u32_str_req(plan.rec_names, r)
-                            "(\(rname).\(fname) \(subj))"
-                        } else {
-                            "(\(subj)).\(fname)"
-                        }
-                    } else {
-                        clone(subj)
-                    }
-                    list.push(mut sub_pairs, (take fexpr, m.pat_fields[fi].pattern))
-                }
-            },
-            Wild(..) | Bind(..) | Scalar(..) | ScalarRange(..) | Alt(..) => (),
-        }
-        emit_pat_sequence(m, c, plan, mut em, sub_pairs, 0, guard, body, result_slot, mut lines)
+        acc = take next
+    }
+    take acc
+}
+
+fn scalar_test(c: check.Checked, p: source.syntax.PatId, name: String) -> String {
+    let at: u64 = int.widen(p.index)
+    let ty = unwrap_view_box(c, c.pat_ty[at])
+    let low = lean_scalar_value(c, ty, c.pat_bits[at])
+    if c.pat_kind[at] == patterns.P_VALUE {
+        "\(name) == \(low)"
     } else {
-        Ok(())
+        let high = lean_scalar_value(c, ty, c.pat_high[at])
+        "Hirsel.Model.le \(low) \(name) && Hirsel.Model.le \(name) \(high)"
     }
 }
 
-fn emit_pat_sequence(
+fn is_tested_scalar(c: check.Checked, p: source.syntax.PatId) -> bool {
+    let at: u64 = int.widen(p.index)
+    let k = c.pat_kind[at]
+    k == patterns.P_RANGE || k == patterns.P_VALUE && unwrap_view_box(c, c.pat_ty[at]) != types.BOOL
+}
+
+// The ways `p` matches. `subject` is the matched value when `p` is a whole arm; `named`
+// gives every part a name, so that a shape can rebuild the value.
+fn lower_pat(
     m: source.syntax.Module,
     c: check.Checked,
     plan: Plan,
     mut em: Emit,
-    pairs: List[(String, source.syntax.PatId)],
-    idx: u64,
-    guard: Option[source.syntax.ExprId],
-    body: source.syntax.ExprId,
-    result_slot: String,
-    mut lines: List[check.FileLines],
-) -> Result[(), Refusal] {
-    if idx >= list.len(pairs) {
-        return emit_guard_and_body(m, c, plan, mut em, guard, body, result_slot, mut lines)
-    }
-    let (subj, pat) = pairs[idx]
-    let at: u64 = int.widen(pat.index)
+    p: source.syntax.PatId,
+    subject: Option[String],
+    named: bool,
+    lent: bool,
+) -> List[Shape] {
+    let at: u64 = int.widen(p.index)
     let k = c.pat_kind[at]
     let ty = unwrap_view_box(c, c.pat_ty[at])
     if k == patterns.P_WILD {
-        emit_pat_sequence(m, c, plan, mut em, pairs, idx + 1, guard, body, result_slot, mut lines)
-    } else if k == patterns.P_BIND {
-        let lid = c.pat_target[at]
-        let (tok, is_mut) = if let Bind(name: t, mutable: mb) = m.patterns[at] {
-            (t, mb || c.local_binding[int.widen(lid)] != check.Immutable)
-        } else {
-            (source.syntax.NO_TOKEN, false)
-        }
-        let vname = local_var_name(m, mut em, lid, tok, is_mut)
-        if is_mut {
-            emit_line(mut em, "let mut \(vname) := \(subj)")
-        } else {
-            emit_line(mut em, "let \(vname) := \(subj)")
-        }
-        emit_pat_sequence(m, c, plan, mut em, pairs, idx + 1, guard, body, result_slot, mut lines)
-    } else if k == patterns.P_VALUE {
-        let lit = lean_scalar_value(c, ty, c.pat_bits[at])
-        emit_line(mut em, "if \(subj) == \(lit) then")
-        em.indent += 1
-        emit_pat_sequence(m, c, plan, mut em, pairs, idx + 1, guard, body, result_slot, mut lines)?;
-        em.indent -= 1
-        Ok(())
-    } else if k == patterns.P_RANGE {
-        let lo = lean_scalar_value(c, ty, c.pat_bits[at])
-        let hi = lean_scalar_value(c, ty, c.pat_high[at])
-        emit_line(mut em, "if Hirsel.Model.le \(lo) \(subj) && Hirsel.Model.le \(subj) \(hi) then")
-        em.indent += 1
-        emit_pat_sequence(m, c, plan, mut em, pairs, idx + 1, guard, body, result_slot, mut lines)?;
-        em.indent -= 1
-        Ok(())
-    } else if k == patterns.P_ALT {
-        let Alt(items: r) = m.patterns[at] else {
-            return Ok(())
-        }
-        for i in check.low(r) .. check.high(r) {
-            emit_line(mut em, "if \(result_slot).isNone then")
-            em.indent += 1
-            let mut next_pairs = clone(pairs)
-            next_pairs[idx] = (clone(subj), m.pat_fields[i].pattern)
-            emit_pat_sequence(
-                m,
-                c,
-                plan,
-                mut em,
-                next_pairs,
-                idx,
-                guard,
-                body,
-                clone(result_slot),
-                mut lines,
-            )?;
-            em.indent -= 1
-        }
-        Ok(())
-    } else if k == patterns.P_TAG {
-        let tag = c.pat_target[at]
-        let ctor = variant_ctor_name(m, c, plan, ty, tag)
-        let arity = variant_arity(m, c, ty, tag)
-        let mut binders: List[String] = []
-        let mut pat_str = ctor
-        for bi in 0u64 .. arity {
-            let b = fresh_tmp(mut em)
-            string.push(mut pat_str, " \(b)")
-            list.push(mut binders, take b)
-        }
-        emit_line(mut em, "match \(subj) with")
-        emit_line(mut em, "| \(pat_str) =>")
-        em.indent += 1
-        let mut expanded: List[(String, source.syntax.PatId)] = []
-        if let Ctor(fields: f, ..) = m.patterns[at] {
-            for fi in check.low(f) .. check.high(f) {
-                let target_idx: u64 = if c.pat_field[fi] != check.NONE {
-                    int.widen(c.pat_field[fi])
+        return [
+            leaf(
+                if named {
+                    fresh_tmp(mut em)
                 } else {
-                    fi - check.low(f)
-                }
-                if target_idx < list.len(binders) {
-                    list.push(mut expanded, (clone(binders[target_idx]), m.pat_fields[fi].pattern))
-                }
-            }
-        }
-        for j in idx + 1 .. list.len(pairs) {
-            list.push(mut expanded, clone(pairs[j]))
-        }
-        emit_pat_sequence(m, c, plan, mut em, expanded, 0, guard, body, result_slot, mut lines)?;
-        em.indent -= 1
-        emit_line(mut em, "| _ => pure ()")
-        Ok(())
-    } else if k == patterns.P_RECORD {
-        let mut expanded: List[(String, source.syntax.PatId)] = []
-        match m.patterns[at] {
-            TuplePattern(items: r, ..) => {
-                let tlen: u64 = int.widen(r.len)
-                for fi in check.low(r) .. check.high(r) {
-                    let pidx = fi - check.low(r)
-                    let proj = emit_tuple_proj(clone(subj), tlen, pidx)
-                    list.push(mut expanded, (take proj, m.pat_fields[fi].pattern))
-                }
-            },
-            Ctor(fields: f, ..) => {
-                for fi in check.low(f) .. check.high(f) {
-                    let target_idx: u64 = if c.pat_field[fi] != check.NONE {
-                        int.widen(c.pat_field[fi])
-                    } else {
-                        fi - check.low(f)
-                    }
-                    let fexpr = if ty == types.CAPACITY {
-                        let fname = if target_idx == 0 {
-                            "requested"
-                        } else {
-                            "available"
-                        }
-                        "(\(subj)).\(fname)"
-                    } else if let types.RecordOf(r) = c.tys[int.widen(ty)] {
-                        let rec = view m.records[int.widen(r)]
-                        let fname = record_field_lean_name(m, check.low(rec.fields) + target_idx)
-                        if record_is_mutual(plan, r) {
-                            let rname = map_u32_str_req(plan.rec_names, r)
-                            "(\(rname).\(fname) \(subj))"
-                        } else {
-                            "(\(subj)).\(fname)"
-                        }
-                    } else {
-                        clone(subj)
-                    }
-                    list.push(mut expanded, (take fexpr, m.pat_fields[fi].pattern))
-                }
-            },
-            Wild(..) | Bind(..) | Scalar(..) | ScalarRange(..) | Alt(..) => (),
-        }
-        for j in idx + 1 .. list.len(pairs) {
-            list.push(mut expanded, clone(pairs[j]))
-        }
-        emit_pat_sequence(m, c, plan, mut em, expanded, 0, guard, body, result_slot, mut lines)
-    } else {
-        emit_pat_sequence(m, c, plan, mut em, pairs, idx + 1, guard, body, result_slot, mut lines)
-    }
-}
-
-fn emit_guard_and_body(
-    m: source.syntax.Module,
-    c: check.Checked,
-    plan: Plan,
-    mut em: Emit,
-    guard: Option[source.syntax.ExprId],
-    body: source.syntax.ExprId,
-    result_slot: String,
-    mut lines: List[check.FileLines],
-) -> Result[(), Refusal] {
-    if let Some(g) = guard {
-        let gv = emit_expr(m, c, plan, mut em, g, mut lines)?
-        emit_line(mut em, "if \(gv) then")
-        em.indent += 1
-        let bv = emit_expr(m, c, plan, mut em, body, mut lines)?
-        if c.types[int.widen(body.index)] != types.NEVER {
-            emit_line(mut em, "\(result_slot) := some (\(bv))")
-        }
-        em.indent -= 1
-        Ok(())
-    } else {
-        let bv = emit_expr(m, c, plan, mut em, body, mut lines)?
-        if c.types[int.widen(body.index)] != types.NEVER {
-            emit_line(mut em, "\(result_slot) := some (\(bv))")
-        }
-        Ok(())
-    }
-}
-
-fn emit_irrefutable_pat_bind(
-    m: source.syntax.Module,
-    c: check.Checked,
-    plan: Plan,
-    mut em: Emit,
-    subj: String,
-    pat: source.syntax.PatId,
-) {
-    let at: u64 = int.widen(pat.index)
-    let k = c.pat_kind[at]
-    let ty = unwrap_view_box(c, c.pat_ty[at])
-    if k == patterns.P_WILD {
-        return
+                    "_"
+                },
+                [],
+            ),
+        ]
     }
     if k == patterns.P_BIND {
         let lid = c.pat_target[at]
-        let (tok, is_mut) = if let Bind(name: t, mutable: mb) = m.patterns[at] {
-            (t, mb || c.local_binding[int.widen(lid)] != check.Immutable)
+        let (tok, written) = if let Bind(name: t, mutable: mb) = m.patterns[at] {
+            (t, mb)
         } else {
             (source.syntax.NO_TOKEN, false)
         }
-        let vname = local_var_name(m, mut em, lid, tok, is_mut)
-        if is_mut {
-            emit_line(mut em, "let mut \(vname) := \(subj)")
+        let mutable = written || c.local_binding[int.widen(lid)] != check.Immutable
+        let name = local_var_name(m, mut em, lid, tok, mutable)
+        let bind = PatBind(
+            name: clone(name),
+            local: lid,
+            mutable,
+            lent: lent && written && !is_taken_bind(m, tok, written),
+        )
+        return [Shape(parts: [take name], total: true, tests: [], binds: [take bind])]
+    }
+    if is_tested_scalar(c, p) {
+        let (text, name) = match subject {
+            Some(s) => ("_", clone(s)),
+            None => {
+                let t = fresh_tmp(mut em)
+                (clone(t), t)
+            },
+        }
+        return [leaf(take text, [scalar_test(c, p, name)])]
+    }
+    if k == patterns.P_VALUE {
+        let mut s = leaf(lean_scalar_value(c, ty, c.pat_bits[at]), [])
+        s.total = false
+        return [take s]
+    }
+    match m.patterns[at] {
+        Alt(items: r) => {
+            let mut all_scalar = true
+            for i in check.low(r) .. check.high(r) {
+                all_scalar = all_scalar && is_tested_scalar(c, m.pat_fields[i].pattern)
+            }
+            if all_scalar {
+                let (text, name) = match subject {
+                    Some(s) => ("_", clone(s)),
+                    None => {
+                        let t = fresh_tmp(mut em)
+                        (clone(t), t)
+                    },
+                }
+                let mut tests: List[String] = []
+                for i in check.low(r) .. check.high(r) {
+                    list.push(mut tests, "(\(scalar_test(c, m.pat_fields[i].pattern, name)))")
+                }
+                return [leaf(take text, ["(\(joined(tests, " || ")))"])]
+            }
+            let mut out: List[Shape] = []
+            for i in check.low(r) .. check.high(r) {
+                let more = lower_pat(
+                    m,
+                    c,
+                    plan,
+                    mut em,
+                    m.pat_fields[i].pattern,
+                    subject,
+                    named,
+                    lent,
+                )
+                for s in more {
+                    list.push(mut out, clone(s))
+                }
+            }
+            take out
+        },
+        TuplePattern(items: r, ..) => {
+            let mut cols: List[List[Shape]] = []
+            for i in check.low(r) .. check.high(r) {
+                list.push(
+                    mut cols,
+                    lower_pat(m, c, plan, mut em, m.pat_fields[i].pattern, None, named, lent),
+                )
+            }
+            let mut rows = product(cols)
+            for i in 0u64 .. list.len(rows) {
+                rows[i].parts = [tuple_text(rows[i].parts)]
+            }
+            take rows
+        },
+        Ctor(fields: r, ..) => lower_ctor(m, c, plan, mut em, p, r, named, lent),
+        // A variant with no fields is written as a plain name.
+        Wild(..)
+            | Bind(..)
+            | Scalar(..)
+            | ScalarRange(
+                ..,
+            ) => lower_ctor(
+            m,
+            c,
+            plan,
+            mut em,
+            p,
+            source.syntax.Range(start: 0, len: 0),
+            named,
+            lent,
+        ),
+    }
+}
+
+fn lower_ctor(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    p: source.syntax.PatId,
+    r: source.syntax.Range,
+    named: bool,
+    lent: bool,
+) -> List[Shape] {
+    let at: u64 = int.widen(p.index)
+    let ty = unwrap_view_box(c, c.pat_ty[at])
+    let tagged = c.pat_kind[at] == patterns.P_TAG
+    let (head, arity) = if tagged {
+        (
+            variant_ctor_name(m, c, plan, ty, c.pat_target[at]),
+            variant_arity(m, c, ty, c.pat_target[at]),
+        )
+    } else if let types.RecordOf(rec) = c.tys[int.widen(ty)] {
+        (
+            "\(map_u32_str_req(plan.rec_names, rec)).mk",
+            int.widen(m.records[int.widen(rec)].fields.len),
+        )
+    } else {
+        ("Hirsel.Model.Capacity.mk", 2u64)
+    }
+    let mut slots: List[Option[source.syntax.PatId]] = []
+    for _ in 0u64 .. arity {
+        list.push(mut slots, None)
+    }
+    for i in check.low(r) .. check.high(r) {
+        let slot = if c.pat_field[i] != check.NONE {
+            int.widen(c.pat_field[i])
         } else {
-            emit_line(mut em, "let \(vname) := \(subj)")
+            i - check.low(r)
         }
-        return
+        slots[slot] = Some(m.pat_fields[i].pattern)
     }
-    if k == patterns.P_RECORD {
-        match m.patterns[at] {
-            TuplePattern(items: r, ..) => {
-                let tlen: u64 = int.widen(r.len)
-                for fi in check.low(r) .. check.high(r) {
-                    let pidx = fi - check.low(r)
-                    let proj = emit_tuple_proj(clone(subj), tlen, pidx)
-                    emit_irrefutable_pat_bind(m, c, plan, mut em, proj, m.pat_fields[fi].pattern)
-                }
-            },
-            Ctor(fields: f, ..) => {
-                for fi in check.low(f) .. check.high(f) {
-                    let target_idx: u64 = if c.pat_field[fi] != check.NONE {
-                        int.widen(c.pat_field[fi])
-                    } else {
-                        fi - check.low(f)
-                    }
-                    let fexpr = if ty == types.CAPACITY {
-                        let fname = if target_idx == 0 {
-                            "requested"
+    let mut cols: List[List[Shape]] = []
+    for slot in slots {
+        list.push(
+            mut cols,
+            match slot {
+                Some(sub) => lower_pat(m, c, plan, mut em, sub, None, named, lent),
+                None => [
+                    leaf(
+                        if named {
+                            fresh_tmp(mut em)
                         } else {
-                            "available"
-                        }
-                        "(\(subj)).\(fname)"
-                    } else if let types.RecordOf(r) = c.tys[int.widen(ty)] {
-                        let rec = view m.records[int.widen(r)]
-                        let fname = record_field_lean_name(m, check.low(rec.fields) + target_idx)
-                        if record_is_mutual(plan, r) {
-                            let rname = map_u32_str_req(plan.rec_names, r)
-                            "(\(rname).\(fname) \(subj))"
-                        } else {
-                            "(\(subj)).\(fname)"
-                        }
-                    } else {
-                        clone(subj)
-                    }
-                    emit_irrefutable_pat_bind(m, c, plan, mut em, fexpr, m.pat_fields[fi].pattern)
-                }
+                            "_"
+                        },
+                        [],
+                    ),
+                ],
             },
-            Wild(..) | Bind(..) | Scalar(..) | ScalarRange(..) | Alt(..) => (),
+        )
+    }
+    let mut rows = product(cols)
+    for i in 0u64 .. list.len(rows) {
+        rows[i].parts = [applied(head, rows[i].parts)]
+        rows[i].total = rows[i].total && (!tagged || variant_count(m, c, ty) == 1)
+    }
+    take rows
+}
+
+fn row_is_pure(row: ArmRow) -> bool {
+    if row.guard != None {
+        return false
+    }
+    for s in row.shapes {
+        if !list.is_empty(s.tests) {
+            return false
         }
     }
+    true
+}
+
+fn row_is_total(row: ArmRow) -> bool {
+    for s in row.shapes {
+        if s.total && list.is_empty(s.tests) {
+            return row.guard == None
+        }
+    }
+    false
+}
+
+// The mutable names of an arm become variables; lent ones also stand for part of `place`.
+fn open_binds(mut em: Emit, s: Shape, place: Option[Place]) {
+    for b in s.binds {
+        if b.mutable {
+            emit_line(mut em, "let mut \(b.name) := \(b.name)")
+        }
+        if b.lent {
+            if let Some(p) = place {
+                map.insert(
+                    mut em.aliases,
+                    b.local,
+                    Alias(parent: clone(p), rebuild: clone(s.parts[0])),
+                )
+            }
+        }
+    }
+}
+
+fn emit_arm_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    s: Shape,
+    place: Option[Place],
+    body: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    open_binds(mut em, s, place)
+    let v = emit_expr(m, c, plan, mut em, body)?
+    emit_line(mut em, "pure \(v)")
+    Ok(())
+}
+
+fn emit_unreachable(mut em: Emit) {
+    emit_line(mut em, "throw Hirsel.Model.Cause.fail")
+    em.dead = true
+}
+
+// Lines that end the current branch with the value of the first arm from `idx` on that
+// matches `subj`. `head` starts the line that yields the value; without one these lines
+// are the rest of a branch. `partial` holds when an earlier arm with tests took values that
+// the remaining ones needn't cover.
+fn emit_arms(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    subj: String,
+    place: Option[Place],
+    rows: List[ArmRow],
+    start: u64,
+    head: Option[String],
+    partial: bool,
+) -> Result[(), Refusal] {
+    let n = list.len(rows)
+    let outer = em.dead
+    if start >= n {
+        emit_unreachable(mut em)
+        return Ok(())
+    }
+    let row = view rows[start]
+    let lead = match head {
+        Some(x) => clone(x),
+        None => "",
+    }
+    if row_is_pure(row) {
+        if list.len(row.shapes) == 1 && row_is_total(row) && head == None {
+            if row.shapes[0].parts[0] != "_" {
+                emit_line(mut em, "let \(row.shapes[0].parts[0]) := \(subj)")
+            }
+            return emit_arm_body(m, c, plan, mut em, row.shapes[0], place, row.body)
+        }
+        emit_line(mut em, "\(lead)match \(subj) with")
+        em.indent += 1
+        let mut i = start
+        let mut covered = false
+        let mut all_dead = true
+        while i < n && !covered && row_is_pure(rows[i]) {
+            let r = view rows[i]
+            let mut pats: List[String] = []
+            for s in r.shapes {
+                list.push(mut pats, clone(s.parts[0]))
+            }
+            emit_line(mut em, "| \(joined(pats, " | ")) => do")
+            em.indent += 1
+            emit_arm_body(m, c, plan, mut em, r.shapes[0], place, r.body)?;
+            em.indent -= 1
+            all_dead = all_dead && em.dead
+            em.dead = outer
+            covered = row_is_total(r)
+            i += 1
+        }
+        if !covered && (i < n || partial) {
+            emit_line(mut em, "| _ => do")
+            em.indent += 1
+            emit_arms(m, c, plan, mut em, subj, place, rows, i, None, partial)?;
+            em.indent -= 1
+            all_dead = all_dead && em.dead
+        }
+        em.indent -= 1
+        em.dead = outer || all_dead
+        return Ok(())
+    }
+    if list.len(row.shapes) == 1 && row.shapes[0].total {
+        let s = view row.shapes[0]
+        if s.parts[0] != "_" {
+            emit_line(mut em, "let \(s.parts[0]) := \(subj)")
+        }
+        let last = start + 1 == n
+        let test = if let Some(g) = row.guard {
+            if list.is_empty(s.tests) {
+                emit_expr(m, c, plan, mut em, g)?
+            } else {
+                let t = fresh_tmp(mut em)
+                emit_line(mut em, "let \(t) : Bool ← if \(joined(s.tests, " && ")) then do")
+                em.indent += 2
+                let gv = emit_expr(m, c, plan, mut em, g)?
+                emit_line(mut em, "pure \(gv)")
+                em.indent -= 1
+                em.dead = outer
+                emit_line(mut em, "else pure false")
+                em.indent -= 1
+                t
+            }
+        } else if last {
+            "true"
+        } else {
+            joined(s.tests, " && ")
+        }
+        if row.guard == None && last && head == None {
+            return emit_arm_body(m, c, plan, mut em, s, place, row.body)
+        }
+        emit_line(mut em, "\(lead)if \(test) then do")
+        em.indent += 2
+        emit_arm_body(m, c, plan, mut em, s, place, row.body)?;
+        em.indent -= 1
+        let mut all_dead = em.dead
+        em.dead = outer
+        let mut next = start + 1
+        while next + 1 < n
+            && rows[next].guard == None
+            && list.len(rows[next].shapes) == 1
+            && !list.is_empty(rows[next].shapes[0].tests)
+            && rows[next].shapes[0].parts[0] == "_" {
+            emit_line(mut em, "else if \(joined(rows[next].shapes[0].tests, " && ")) then do")
+            em.indent += 1
+            emit_arm_body(m, c, plan, mut em, rows[next].shapes[0], place, rows[next].body)?;
+            em.indent -= 1
+            all_dead = all_dead && em.dead
+            em.dead = outer
+            next += 1
+        }
+        emit_line(mut em, "else do")
+        em.indent += 1
+        emit_arms(
+            m,
+            c,
+            plan,
+            mut em,
+            subj,
+            place,
+            rows,
+            next,
+            None,
+            partial || row.guard == None || next > start + 1,
+        )?;
+        em.indent -= 2
+        em.dead = outer || all_dead && em.dead
+        return Ok(())
+    }
+    let mut lends = false
+    let mut names: List[String] = []
+    for b in row.shapes[0].binds {
+        list.push(mut names, clone(b.name))
+        lends = lends || b.lent
+    }
+    if lends && list.len(row.shapes) > 1 {
+        return Error(refuse_expr(
+            m,
+            mut em.lines,
+            row.body,
+            "pattern",
+            "a `mut` name under `|` alternatives with tests isn't supported yet",
+        ))
+    }
+    // A lent name's write rebuilds the whole value, so every part of it is kept.
+    let kept = if lends {
+        clone(row.shapes[0].parts[0])
+    } else {
+        tuple_text(names)
+    }
+    let mut tries: List[String] = []
+    for s in row.shapes {
+        let hit = if list.is_empty(s.tests) {
+            "some \(kept)"
+        } else {
+            "if \(joined(s.tests, " && ")) then some \(kept) else none"
+        }
+        let miss = if s.total {
+            ""
+        } else {
+            " | _ => none"
+        }
+        list.push(mut tries, "(match \(subj) with | \(s.parts[0]) => \(hit)\(miss))")
+    }
+    let mut sel = emit_let(mut em, joined(tries, " <|> "))
+    let some_pat = "| some \(kept) => do"
+    if let Some(g) = row.guard {
+        let t = fresh_tmp(mut em)
+        emit_line(mut em, "let \(t) ← match \(sel) with")
+        em.indent += 1
+        emit_line(mut em, some_pat)
+        em.indent += 1
+        let gv = emit_expr(m, c, plan, mut em, g)?
+        emit_line(mut em, "pure (if \(gv) then \(sel) else none)")
+        em.indent -= 1
+        em.dead = outer
+        emit_line(mut em, "| _ => pure none")
+        em.indent -= 1
+        sel = take t
+    }
+    emit_line(mut em, "\(lead)match \(sel) with")
+    em.indent += 1
+    emit_line(mut em, some_pat)
+    em.indent += 1
+    emit_arm_body(m, c, plan, mut em, row.shapes[0], place, row.body)?;
+    em.indent -= 1
+    let first_dead = em.dead
+    em.dead = outer
+    emit_line(mut em, "| _ => do")
+    em.indent += 1
+    emit_arms(
+        m,
+        c,
+        plan,
+        mut em,
+        subj,
+        place,
+        rows,
+        start + 1,
+        None,
+        partial || row.guard == None,
+    )?;
+    em.indent -= 2
+    em.dead = outer || first_dead && em.dead
+    Ok(())
+}
+
+fn emit_match(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    subj_e: source.syntax.ExprId,
+    arms: source.syntax.Range,
+    token: u32,
+) -> Result[String, Refusal] {
+    let lends = match_lends(m, c, arms, token)
+        && match place_root_local(m, c, subj_e) {
+            Some(root) => local_is_mutable(em, root),
+            None => false,
+        }
+    let mut place: Option[Place] = None
+    let mut subj = if lends {
+        let p = resolve_place(m, c, plan, mut em, subj_e)?
+        let v = clone(p.value)
+        place = Some(take p)
+        v
+    } else {
+        emit_expr(m, c, plan, mut em, subj_e)?
+    }
+    if lends && !map.contains(em.mutable, subj) {
+        subj = emit_let(mut em, subj)
+    }
+    let mut rows: List[ArmRow] = []
+    for i in check.low(arms) .. check.high(arms) {
+        let arm = view m.arms[i]
+        let named = lends && pattern_lends(m, c, arm.pattern)
+        let shapes = lower_pat(m, c, plan, mut em, arm.pattern, Some(clone(subj)), named, named)
+        if named && list.len(shapes) > 1 {
+            return Error(refuse_expr(
+                m,
+                mut em.lines,
+                arm.body,
+                "pattern",
+                "a `mut` name under `|` alternatives isn't supported yet",
+            ))
+        }
+        list.push(mut rows, ArmRow(shapes: take shapes, guard: arm.guard, body: arm.body))
+    }
+    if list.len(rows[0].shapes) == 1 && row_is_total(rows[0]) {
+        let s = view rows[0].shapes[0]
+        if s.parts[0] != "_" {
+            emit_line(mut em, "let \(s.parts[0]) := \(subj)")
+        }
+        open_binds(mut em, s, place)
+        return emit_expr(m, c, plan, mut em, rows[0].body)
+    }
+    if em.recursive {
+        // Lean's rule for recursive functions splits on a bound name, not on a `let`.
+        subj = emit_run(mut em, "pure \(subj)")
+    }
+    let ty = c.types[int.widen(e.index)]
+    if ty == types.UNIT || ty == types.NEVER {
+        emit_arms(m, c, plan, mut em, subj, place, rows, 0, Some(""), false)?;
+        return Ok("()")
+    }
+    let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+    let out = fresh_tmp(mut em)
+    emit_arms(m, c, plan, mut em, subj, place, rows, 0, Some("let \(out) : \(lty) ← "), false)?;
+    Ok(take out)
+}
+
+// A lower bound, at most 8, on the bytes one `ty` takes in a list; zero exactly when it
+// takes none.
+fn min_bytes(m: source.syntax.Module, c: check.Checked, ty: u32) -> u64 {
+    if types.words(m, c.tys, c.field_ty, ty) == 0 {
+        return 0
+    }
+    if types.is_integer(ty) {
+        return types.width(ty) / 8
+    }
+    if ty == types.BOOL {
+        return 1
+    }
+    if ty == types.CHAR {
+        return 4
+    }
+    if ty == types.STRING || ty == types.CAPACITY {
+        return 8
+    }
+    if let types.ListOf(..) | types.BoxOf(..) = c.tys[int.widen(ty)] {
+        return 8
+    }
+    let mut sum = 0u64
+    if let types.InlineOf(element: el, count: n) = c.tys[int.widen(ty)] {
+        sum = int.saturating_mul(min_bytes(m, c, el), n)
+    }
+    if let types.TupleOf(..) = c.tys[int.widen(ty)] {
+        for t in types.items(c.tys, ty) {
+            sum += min_bytes(m, c, t)
+        }
+    }
+    if let types.RecordOf(r) = c.tys[int.widen(ty)] {
+        let fields = m.records[int.widen(r)].fields
+        for i in check.low(fields) .. check.high(fields) {
+            sum += min_bytes(m, c, c.field_ty[i])
+        }
+    }
+    order.clamp(sum, 1, 8)
+}
+
+fn elem_bytes(m: source.syntax.Module, c: check.Checked, ty: u32) -> u64 {
+    match list_elem_ty(c, unwrap_view_box(c, ty)) {
+        Some(el) => min_bytes(m, c, el),
+        None => 1,
+    }
+}
+
+fn binary_text(op: u8, lhs: String, rhs: String) -> (String, bool) {
+    let (name, runs) = if op == source.syntax.ADD {
+        ("add", true)
+    } else if op == source.syntax.SUB {
+        ("sub", true)
+    } else if op == source.syntax.MUL {
+        ("mul", true)
+    } else if op == source.syntax.DIV {
+        ("div", true)
+    } else if op == source.syntax.REM {
+        ("rem", true)
+    } else if op == source.syntax.SHL {
+        ("shl", true)
+    } else if op == source.syntax.SHR {
+        ("shr", true)
+    } else if op == source.syntax.BIT_AND {
+        ("bitAnd", false)
+    } else if op == source.syntax.BIT_OR {
+        ("bitOr", false)
+    } else if op == source.syntax.BIT_XOR {
+        ("bitXor", false)
+    } else if op == source.syntax.LT {
+        ("lt", false)
+    } else if op == source.syntax.LE {
+        ("le", false)
+    } else if op == source.syntax.GT {
+        ("gt", false)
+    } else if op == source.syntax.GE {
+        ("ge", false)
+    } else if op == source.syntax.EQ {
+        return ("(\(lhs) == \(rhs))", false)
+    } else {
+        return ("(\(lhs) != \(rhs))", false)
+    }
+    ("Hirsel.Model.\(name) \(lhs) \(rhs)", runs)
+}
+
+fn need_equality(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    ty: u32,
+) -> Result[(), Refusal] {
+    if type_compares(m, c, plan, ty) {
+        return Ok(())
+    }
+    Error(refuse_expr(
+        m,
+        mut em.lines,
+        e,
+        "recursive_eq",
+        "comparing values of a recursive type isn't supported yet",
+    ))
+}
+
+fn need_order(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    ty: u32,
+) -> Result[(), Refusal] {
+    if list.is_empty(held_types(m, c, ty)) {
+        return Ok(())
+    }
+    Error(refuse_expr(
+        m,
+        mut em.lines,
+        e,
+        "record_order",
+        "ordering values that hold a record or variant isn't supported yet",
+    ))
+}
+
+fn emit_binary_op(mut em: Emit, op: u8, lhs: String, rhs: String) -> String {
+    let (text, runs) = binary_text(op, lhs, rhs)
+    if runs {
+        emit_run(mut em, text)
+    } else {
+        emit_let(mut em, text)
+    }
+}
+
+// The call of `f_idx` on `args`, with its `mut` results installed in `lent`.
+fn emit_function_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    f_idx: u64,
+    args: List[String],
+    lent: List[Place],
+    again: bool,
+) -> String {
+    let mut all = clone(args)
+    let refuses = map_bool_get(plan.fn_refusals, f_idx, false)
+    if refuses {
+        list.push(mut all, "h_refusals")
+    }
+    let call = joined([map_str_req(plan.names, f_idx), joined(all, " ")], " ")
+    let ret = fresh_tmp(mut em)
+    let mut outs: List[String] = [clone(ret)]
+    for _ in lent {
+        list.push(mut outs, fresh_tmp(mut em))
+    }
+    let next = fresh_tmp(mut em)
+    if refuses {
+        list.push(mut outs, clone(next))
+    }
+    emit_line(mut em, "let \(tuple_text(outs)) ← \(call)")
+    for i in 0u64 .. list.len(lent) {
+        write_place(m, c, plan, mut em, lent[i], outs[i + 1], again)
+    }
+    if refuses {
+        emit_line(mut em, "h_refusals := \(next)")
+    }
+    if m.functions[f_idx].result == None && c.signatures[f_idx].result == types.NEVER {
+        em.dead = true
+    }
+    take ret
+}
+
+fn in_field_order(c: check.Checked, args: source.syntax.Range, vals: List[String]) -> List[String] {
+    let mut out = clone(vals)
+    for i in 0u64 .. list.len(vals) {
+        let field = c.arg_field[check.low(args) + i]
+        if field != check.NONE {
+            out[int.widen(field)] = clone(vals[i])
+        }
+    }
+    take out
+}
+
+fn record_ctor(m: source.syntax.Module, c: check.Checked, plan: Plan, ty: u32) -> String {
+    if let types.RecordOf(r) = c.tys[int.widen(unwrap_view_box(c, ty))] {
+        "\(map_u32_str_req(plan.rec_names, r)).mk"
+    } else {
+        "Hirsel.Model.Capacity.mk"
+    }
+}
+
+fn arithmetic_name(op: u8) -> String {
+    if op == source.syntax.ADD {
+        "Add"
+    } else if op == source.syntax.SUB {
+        "Sub"
+    } else if op == source.syntax.MUL {
+        "Mul"
+    } else if op == source.syntax.DIV {
+        "Div"
+    } else if op == source.syntax.REM {
+        "Rem"
+    } else if op == source.syntax.SHL {
+        "Shl"
+    } else {
+        "Shr"
+    }
+}
+
+// The model function for a core call that only computes a value, and whether it can fail.
+fn value_op(k: u8, target: u32, on_option: bool, on_string: bool) -> Option[(String, bool)] {
+    let op: u8 = int.truncate(target)
+    let (name, runs) = if k == check.CHECKED {
+        ("checked\(arithmetic_name(op))", false)
+    } else if k == check.WRAPPING {
+        ("wrapping\(arithmetic_name(op))", false)
+    } else if k == check.SATURATING {
+        ("saturating\(arithmetic_name(op))", false)
+    } else if k == check.WRAPPING_NEG {
+        ("wrappingNeg", false)
+    } else if k == check.NARROW {
+        ("narrow", true)
+    } else if k == check.TRY_NARROW {
+        ("tryNarrow", false)
+    } else if k == check.TRUNCATE {
+        ("truncate", false)
+    } else if k == check.LEADING_ZEROS {
+        ("leadingZeros", false)
+    } else if k == check.TRAILING_ZEROS {
+        ("trailingZeros", false)
+    } else if k == check.COUNT_ONES {
+        ("countOnes", false)
+    } else if k == check.REVERSE {
+        (
+            if target == 8 {
+                "swapBytes"
+            } else {
+                "reverseBits"
+            },
+            false,
+        )
+    } else if k == check.ROTATE {
+        (
+            if target == 0 {
+                "rotateLeft"
+            } else {
+                "rotateRight"
+            },
+            false,
+        )
+    } else if k == check.ILOG2 {
+        ("ilog2", false)
+    } else if k == check.INT_ABS {
+        ("intAbs", true)
+    } else if k == check.UNSIGNED_ABS {
+        ("unsignedAbs", false)
+    } else if k == check.DIV_FLOOR {
+        (
+            if target == 1 {
+                "divCeil"
+            } else {
+                "divFloor"
+            },
+            true,
+        )
+    } else if k == check.MUL_WIDE {
+        ("mulWide", false)
+    } else if k == check.DIV_WIDE {
+        ("divWide", false)
+    } else if k == check.ADD_CARRY {
+        ("addCarry", false)
+    } else if k == check.SUB_BORROW {
+        ("subBorrow", false)
+    } else if k == check.CHAR_FROM {
+        ("charFrom", false)
+    } else if k == check.UTF8_LEN {
+        ("utf8Len", false)
+    } else if k == check.UTF8_BYTE {
+        ("utf8Byte", false)
+    } else if k == check.IS_ASCII_DIGIT {
+        ("isAsciiDigit", false)
+    } else if k == check.ASCII_DIGIT {
+        ("asciiDigit", false)
+    } else if k == check.ACCUMULATE_DIGIT {
+        ("accumulateDigit", false)
+    } else if k == check.ORDER {
+        if target == 0 {
+            ("orderMin", false)
+        } else if target == 1 {
+            ("orderMax", false)
+        } else {
+            ("orderClamp", true)
+        }
+    } else if k == check.COMPARE_ORDER {
+        ("orderCompare", false)
+    } else if k == check.UNWRAP || k == check.UNWRAP_VIEW {
+        (
+            if on_option {
+                "unwrapOption"
+            } else {
+                "unwrapResult"
+            },
+            true,
+        )
+    } else if k == check.UNWRAP_OR {
+        (
+            if on_option {
+                "unwrapOrOption"
+            } else {
+                "unwrapOrResult"
+            },
+            false,
+        )
+    } else if k == check.TAG_IS {
+        (
+            if on_option {
+                if target == 1 {
+                    "isSome"
+                } else {
+                    "isNone"
+                }
+            } else if target == 0 {
+                "isOk"
+            } else {
+                "isErr"
+            },
+            false,
+        )
+    } else if k == check.INTO_BYTES {
+        ("stringAsBytes", false)
+    } else if k == check.FROM_UTF8 {
+        ("stringFromUtf8", false)
+    } else if k == check.VIEW_UTF8 {
+        ("stringViewUtf8", false)
+    } else if k == check.STRING_SLICE {
+        ("stringSlice", true)
+    } else if k == check.LIST_LEN {
+        (
+            if on_string {
+                "stringByteLen"
+            } else {
+                "listLen"
+            },
+            false,
+        )
+    } else if k == check.LIST_IS_EMPTY {
+        (
+            if on_string {
+                "stringIsEmpty"
+            } else {
+                "listIsEmpty"
+            },
+            false,
+        )
+    } else if k == check.LIST_GET {
+        ("listGet", false)
+    } else if k == check.LIST_SLICE {
+        ("listSlice", true)
+    } else if k == check.LIST_FIND_BYTE {
+        ("listFindByte", true)
+    } else if k == check.LIST_STARTS_WITH_AT {
+        ("listStartsWithAt", false)
+    } else if k == check.COMPARE_BYTES {
+        ("compareBytes", false)
+    } else if k == check.WORD_LE {
+        ("wordLe", true)
+    } else if k == check.WORD_BE {
+        ("wordBe", true)
+    } else if k == check.INLINE_AS_LIST || k == check.INLINE_VIEW {
+        ("inlineAsList", false)
+    } else {
+        return None
+    }
+    Some(("Hirsel.Model.\(name)", runs))
+}
+
+type WriteOp {
+    name: String,
+    // The bytes of one element come first, for the size limit.
+    sized: bool,
+    runs: bool,
+    // It returns a value with the new container.
+    gives: bool
+}
+
+// The model function for a core call that writes its first argument.
+fn write_op(k: u8, target: u32, on_string: bool, pushes_char: bool) -> Option[WriteOp] {
+    let (name, sized, runs, gives) = if k == check.LIST_SET {
+        ("listSet", false, true, true)
+    } else if k == check.LIST_PUSH {
+        ("listPush", true, true, false)
+    } else if k == check.LIST_POP {
+        ("listPop", false, false, true)
+    } else if k == check.LIST_CLEAR {
+        if on_string {
+            ("stringClear", false, false, false)
+        } else {
+            ("listClear", false, false, false)
+        }
+    } else if k == check.LIST_TRUNCATE {
+        if on_string {
+            ("stringTruncate", false, true, false)
+        } else {
+            ("listTruncate", false, false, false)
+        }
+    } else if k == check.LIST_APPEND {
+        if !on_string {
+            ("listAppend", true, true, false)
+        } else if pushes_char {
+            ("stringPushChar", false, true, false)
+        } else {
+            ("stringPush", false, true, false)
+        }
+    } else if k == check.LIST_FILL {
+        ("listFill", true, true, false)
+    } else if k == check.FILL_SLICE {
+        ("listFillSlice", false, true, false)
+    } else if k == check.COPY_FROM_SLICE {
+        ("listCopyFromSlice", false, true, false)
+    } else if k == check.COPY_WITHIN {
+        ("listCopyWithin", false, true, false)
+    } else if k == check.LIST_INSERT {
+        ("listInsert", true, true, false)
+    } else if k == check.LIST_REMOVE {
+        ("listRemove", false, true, true)
+    } else if k == check.SWAP_REMOVE {
+        ("listSwapRemove", false, true, true)
+    } else if k == check.LIST_SWAP {
+        ("listSwap", false, true, false)
+    } else if k == check.LIST_RESERVE || k == check.STRING_RESERVE {
+        if on_string {
+            ("stringReserve", false, true, false)
+        } else {
+            ("listReserve", true, true, false)
+        }
+    } else if k == check.PUT_WORD_LE {
+        if target == 1 {
+            ("putWordBe", false, true, false)
+        } else {
+            ("putWordLe", false, true, false)
+        }
+    } else if k == check.SET_WORD_LE {
+        if target == 1 {
+            ("setWordBe", false, true, false)
+        } else {
+            ("setWordLe", false, true, false)
+        }
+    } else {
+        return None
+    }
+    Some(WriteOp(name: "Hirsel.Model.\(name)", sized, runs, gives))
+}
+
+fn emit_same_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    from: u32,
+    val: String,
+) -> Result[String, Refusal] {
+    let to = expr_ty(c, e)
+    if from == to {
+        return Ok(clone(val))
+    }
+    // A box or a view of a value is the value.
+    let tok = expr_token(m, e)
+    if lean_type(m, c, plan, from, tok, mut em.lines)?
+        == lean_type(m, c, plan, to, tok, mut em.lines)? {
+        return Ok(clone(val))
+    }
+    if from == types.STRING && list_elem_ty(c, to) == Some(types.U8) {
+        return Ok(emit_let(mut em, "Hirsel.Model.stringAsBytes \(val)"))
+    }
+    if (types.is_integer(from) || from == types.CHAR) && types.is_integer(to) {
+        let lty = lean_type(m, c, plan, to, expr_token(m, e), mut em.lines)?
+        let raw = if from == types.CHAR {
+            "\(val).val"
+        } else {
+            clone(val)
+        }
+        return Ok(emit_typed(mut em, lty, "Hirsel.Model.widen \(raw)"))
+    }
+    Error(refuse_expr(
+        m,
+        mut em.lines,
+        e,
+        "core_op", "conversion from \(check.checked_text(m, c, from)) to \(check.checked_text(m, c, to)) not yet supported",
+    ))
 }
 
 fn emit_call(
@@ -1381,1391 +2078,688 @@ fn emit_call(
     mut em: Emit,
     e: source.syntax.ExprId,
     args: source.syntax.Range,
-    mut lines: List[check.FileLines],
 ) -> Result[String, Refusal] {
     let at: u64 = int.widen(e.index)
     let k = c.kind[at]
     let ty = c.types[at]
     let target = c.target[at]
-    if k == check.WORK_STEPS || k == check.PREFETCH {
-        for i in check.low(args) .. check.high(args) {
-            let _ = emit_expr(m, c, plan, mut em, m.args[i].value, mut lines)?
-        }
-        return Ok("()")
-    }
-    let mut arg_vals: List[String] = []
-    let mut mut_places: List[Option[PlacePath]] = []
-    for i in check.low(args) .. check.high(args) {
-        let arg = m.args[i]
-        if arg.mode == source.syntax.MUT {
-            let path = eval_place_path(m, c, plan, mut em, arg.value, mut lines)?
-            let cur = read_place_path(m, c, plan, mut em, clone(path))
-            list.push(mut arg_vals, take cur)
-            list.push(mut mut_places, Some(take path))
+    let exprs = arg_values(m, args)
+    let n = list.len(exprs)
+    let mut vals: List[String] = []
+    let mut lent: List[Place] = []
+    for i in 0u64 .. n {
+        if m.args[check.low(args) + i].mode == source.syntax.MUT {
+            let p = resolve_place(m, c, plan, mut em, exprs[i])?
+            for q in lent {
+                if places_overlap(p, q) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "partial_borrow",
+                        "two `mut` arguments that lend parts of one place aren't supported yet",
+                    ))
+                }
+            }
+            list.push(mut vals, clone(p.value))
+            list.push(mut lent, take p)
         } else {
-            let v = emit_expr(m, c, plan, mut em, arg.value, mut lines)?
-            list.push(mut arg_vals, take v)
-            list.push(mut mut_places, None)
+            let v = emit_expr(m, c, plan, mut em, exprs[i])?
+            list.push(mut vals, settled(m, c, mut em, v, list.slice(exprs, i + 1, n)))
         }
+    }
+    // Another argument may write the place that the first one lends.
+    let again = list.len(lent) > 1
+        || !list.is_empty(lent) && list.contains(mutated_by(m, c, em, exprs), lent[0].root)
+    if k == check.WORK_STEPS || k == check.PREFETCH || k == check.DROP {
+        return Ok("()")
     }
     if k == check.FUNCTION {
         let f_idx: u64 = int.widen(target)
         if map_bool_get(plan.given_fns, f_idx, false) {
-            emit_line(mut em, "Hirsel.Model.given \(arg_vals[0])")
+            emit_line(mut em, "Hirsel.Model.given \(vals[0])")
             return Ok("()")
         }
-        let fname = map_str_req(plan.fn_names, f_idx)
-        let callee_refusals = map_bool_get(plan.fn_refusals, f_idx, false)
-        let mut call_str = fname
-        for av in arg_vals {
-            string.push(mut call_str, " (\(av))")
-        }
-        if callee_refusals {
-            string.push(mut call_str, " h_refusals")
-        }
-        let mut out_muts: List[PlacePath] = []
-        for mp in mut_places {
-            if let Some(p) = mp {
-                list.push(mut out_muts, clone(p))
-            }
-        }
-        let ret_tmp = fresh_tmp(mut em)
-        if list.is_empty(out_muts) && !callee_refusals {
-            emit_line(mut em, "let \(ret_tmp) ← \(call_str)")
-            return Ok(take ret_tmp)
-        }
-        let mut mut_tmps: List[String] = []
-        for _ in 0u64 .. list.len(out_muts) {
-            list.push(mut mut_tmps, fresh_tmp(mut em))
-        }
-        let mut pat = "(\(ret_tmp)"
-        for mt in mut_tmps {
-            string.push(mut pat, ", \(mt)")
-        }
-        let next_r = if callee_refusals {
-            let r_tmp = fresh_tmp(mut em)
-            string.push(mut pat, ", \(r_tmp)")
-            r_tmp
+        return Ok(emit_function_call(m, c, plan, mut em, f_idx, vals, lent, again))
+    }
+    if k == check.RECORD || k == check.CORE_RECORD || k == check.VARIANT {
+        let head = if k == check.VARIANT {
+            variant_ctor_name(m, c, plan, ty, target)
         } else {
-            ""
+            record_ctor(m, c, plan, ty)
         }
-        string.push(mut pat, ")")
-        emit_line(mut em, "let \(pat) ← \(call_str)")
-        for idx in 0u64 .. list.len(out_muts) {
-            write_place_path(m, c, plan, mut em, clone(out_muts[idx]), clone(mut_tmps[idx]))
-        }
-        if callee_refusals {
-            emit_line(mut em, "h_refusals := \(next_r)")
-        }
-        return Ok(take ret_tmp)
-    }
-    if k == check.RECORD || k == check.CORE_RECORD {
-        let base_ty = unwrap_view_box(c, ty)
-        if base_ty == types.CAPACITY {
-            let mut ordered: List[String] = ["0", "0"]
-            for i in 0u64 .. list.len(arg_vals) {
-                let fi: u64 = if c.arg_field[check.low(args) + i] != check.NONE {
-                    int.widen(c.arg_field[check.low(args) + i])
-                } else {
-                    i
-                }
-                ordered[fi] = clone(arg_vals[i])
-            }
-            let tmp = fresh_tmp(mut em)
-            emit_line(
-                mut em, "let \(tmp) : Hirsel.Model.Capacity := { requested := \(ordered[0]), available := \(ordered[1]) }",
-            )
-            return Ok(take tmp)
-        }
-        let types.RecordOf(r) = c.tys[int.widen(base_ty)] else {
-            return Error(refuse_expr(m, mut lines, e, "record", "unexpected record constructor"))
-        }
-        let rec = view m.records[int.widen(r)]
-        let rname = map_u32_str_req(plan.rec_names, r)
-        let nfields: u64 = int.widen(rec.fields.len)
-        let mut ordered: List[String] = []
-        for _ in 0u64 .. nfields {
-            list.push(mut ordered, "()")
-        }
-        for i in 0u64 .. list.len(arg_vals) {
-            let fi: u64 = if c.arg_field[check.low(args) + i] != check.NONE {
-                int.widen(c.arg_field[check.low(args) + i])
-            } else {
-                i
-            }
-            ordered[fi] = clone(arg_vals[i])
-        }
-        let tmp = fresh_tmp(mut em)
-        let mut ctor_expr = "\(rname).mk"
-        for ov in ordered {
-            string.push(mut ctor_expr, " (\(ov))")
-        }
-        emit_line(mut em, "let \(tmp) := \(ctor_expr)")
-        return Ok(take tmp)
-    }
-    if k == check.VARIANT {
-        let ctor = variant_ctor_name(m, c, plan, ty, target)
-        let arity = variant_arity(m, c, ty, target)
-        let mut ordered: List[String] = []
-        for _ in 0u64 .. arity {
-            list.push(mut ordered, "()")
-        }
-        for i in 0u64 .. list.len(arg_vals) {
-            let fi: u64 = if c.arg_field[check.low(args) + i] != check.NONE {
-                int.widen(c.arg_field[check.low(args) + i])
-            } else {
-                i
-            }
-            ordered[fi] = clone(arg_vals[i])
-        }
-        let tmp = fresh_tmp(mut em)
-        let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-        let mut ctor_expr = ctor
-        for ov in ordered {
-            string.push(mut ctor_expr, " (\(ov))")
-        }
-        emit_line(mut em, "let \(tmp) : \(lty) := \(ctor_expr)")
-        return Ok(take tmp)
+        let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+        let text = applied(head, in_field_order(c, args, vals))
+        return Ok(emit_typed(mut em, lty, text))
     }
     if k == check.ASSERT {
-        emit_line(mut em, "Hirsel.Model.assert \(arg_vals[0])")
+        emit_line(mut em, "Hirsel.Model.assert \(vals[0])")
         return Ok("()")
     }
     if k == check.FAIL {
-        emit_line(mut em, "Hirsel.Model.fail (\(arg_vals[0]))")
+        emit_line(mut em, "Hirsel.Model.fail \(vals[0])")
+        em.dead = true
         return Ok("()")
     }
-    if k == check.CLONE || k == check.BOX_NEW || k == check.BOX_UNBOX || k == check.OF_BYTES {
-        return Ok(clone(arg_vals[0]))
+    if k == check.CLONE || k == check.BOX_NEW || k == check.BOX_UNBOX {
+        return Ok(clone(vals[0]))
     }
-    if k == check.DROP {
-        return Ok("()")
+    if k == check.OF_BYTES {
+        return Ok(emit_run(mut em, "Hirsel.Model.stringOfBytes \(vals[0])"))
     }
     if k == check.REPLACE {
-        let old = arg_vals[0]
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, clone(arg_vals[1]))
-        }
-        return Ok(clone(old))
+        let old = emit_let(mut em, vals[0])
+        write_place(m, c, plan, mut em, lent[0], vals[1], again)
+        return Ok(take old)
     }
+    let first_ty = if n > 0 {
+        expr_ty(c, exprs[0])
+    } else {
+        types.NO_TYPE
+    }
+    let tok = expr_token(m, e)
     if k == check.SAME_WORDS {
-        let src_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        let dst_ty = unwrap_view_box(c, ty)
-        if src_ty == types.STRING && list_elem_ty(c, dst_ty) == Some(types.U8) {
-            let tmp = fresh_tmp(mut em)
-            emit_line(mut em, "let \(tmp) := Hirsel.Model.stringAsBytes \(arg_vals[0])")
-            return Ok(take tmp)
-        }
-        if src_ty == types.CHAR && types.is_integer(dst_ty) {
-            let tmp = fresh_tmp(mut em)
-            let lty = lean_type(m, c, plan, dst_ty, expr_token(m, e), mut lines)?
-            emit_line(
-                mut em, "let \(tmp) : \(lty) := Hirsel.Model.widen (Hirsel.Model.charToU32 \(arg_vals[0]))",
-            )
-            return Ok(take tmp)
-        }
-        if types.is_integer(src_ty) && types.is_integer(dst_ty) {
-            let tmp = fresh_tmp(mut em)
-            let lty = lean_type(m, c, plan, dst_ty, expr_token(m, e), mut lines)?
-            emit_line(mut em, "let \(tmp) : \(lty) := Hirsel.Model.widen \(arg_vals[0])")
-            return Ok(take tmp)
-        }
-        return Ok(clone(arg_vals[0]))
-    }
-    if k == check.INTO_BYTES {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.stringIntoBytes \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.FROM_UTF8 {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.stringFromUtf8 \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.VIEW_UTF8 {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.stringViewUtf8 \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.STRING_SLICE {
-        let tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(tmp) ← Hirsel.Model.stringSlice \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-        )
-        return Ok(take tmp)
-    }
-    if k == check.NARROW {
-        let tmp = fresh_tmp(mut em)
-        let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-        emit_line(mut em, "let \(tmp) : \(lty) ← Hirsel.Model.narrow \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.TRY_NARROW {
-        let tmp = fresh_tmp(mut em)
-        let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-        emit_line(mut em, "let \(tmp) : \(lty) := Hirsel.Model.tryNarrow \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.TRUNCATE {
-        let tmp = fresh_tmp(mut em)
-        let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-        emit_line(mut em, "let \(tmp) : \(lty) := Hirsel.Model.truncate \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.CHECKED {
-        let op: u8 = int.narrow(target)
-        let fn_name = if op == source.syntax.ADD {
-            "Hirsel.Model.checkedAdd"
-        } else if op == source.syntax.SUB {
-            "Hirsel.Model.checkedSub"
-        } else if op == source.syntax.MUL {
-            "Hirsel.Model.checkedMul"
-        } else if op == source.syntax.DIV {
-            "Hirsel.Model.checkedDiv"
-        } else {
-            "Hirsel.Model.checkedRem"
-        }
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := \(fn_name) \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.WRAPPING {
-        let op: u8 = int.narrow(target)
-        let fn_name = if op == source.syntax.ADD {
-            "Hirsel.Model.wrappingAdd"
-        } else if op == source.syntax.SUB {
-            "Hirsel.Model.wrappingSub"
-        } else if op == source.syntax.MUL {
-            "Hirsel.Model.wrappingMul"
-        } else if op == source.syntax.SHL {
-            "Hirsel.Model.wrappingShl"
-        } else {
-            "Hirsel.Model.wrappingShr"
-        }
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := \(fn_name) \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.WRAPPING_NEG {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.wrappingNeg \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.SATURATING {
-        let op: u8 = int.narrow(target)
-        let fn_name = if op == source.syntax.ADD {
-            "Hirsel.Model.saturatingAdd"
-        } else if op == source.syntax.SUB {
-            "Hirsel.Model.saturatingSub"
-        } else {
-            "Hirsel.Model.saturatingMul"
-        }
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := \(fn_name) \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.LEADING_ZEROS {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.leadingZeros \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.TRAILING_ZEROS {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.trailingZeros \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.COUNT_ONES {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.countOnes \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.REVERSE {
-        let tmp = fresh_tmp(mut em)
-        let fn_name = if target == 8 {
-            "Hirsel.Model.swapBytes"
-        } else {
-            "Hirsel.Model.reverseBits"
-        }
-        emit_line(mut em, "let \(tmp) := \(fn_name) \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.ROTATE {
-        let tmp = fresh_tmp(mut em)
-        let fn_name = if target == 0 {
-            "Hirsel.Model.rotateLeft"
-        } else {
-            "Hirsel.Model.rotateRight"
-        }
-        emit_line(mut em, "let \(tmp) := \(fn_name) \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.ILOG2 {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.ilog2 \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.INT_ABS {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) ← Hirsel.Model.intAbs \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.UNSIGNED_ABS {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.unsignedAbs \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.DIV_FLOOR {
-        let tmp = fresh_tmp(mut em)
-        let fn_name = if target == 1 {
-            "Hirsel.Model.divCeil"
-        } else {
-            "Hirsel.Model.divFloor"
-        }
-        emit_line(mut em, "let \(tmp) ← \(fn_name) \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.MUL_WIDE {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.mulWide \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.DIV_WIDE {
-        let tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(tmp) := Hirsel.Model.divWide \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-        )
-        return Ok(take tmp)
-    }
-    if k == check.ADD_CARRY {
-        let tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(tmp) := Hirsel.Model.addCarry \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-        )
-        return Ok(take tmp)
-    }
-    if k == check.SUB_BORROW {
-        let tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(tmp) := Hirsel.Model.subBorrow \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-        )
-        return Ok(take tmp)
-    }
-    if k == check.CHAR_FROM {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.charFrom \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.UTF8_LEN {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.utf8Len \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.UTF8_BYTE {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.utf8Byte \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.IS_ASCII_DIGIT {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.isAsciiDigit \(arg_vals[0])")
-        return Ok(take tmp)
-    }
-    if k == check.ASCII_DIGIT {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.asciiDigit \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.ACCUMULATE_DIGIT {
-        let tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(tmp) := Hirsel.Model.accumulateDigit \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2]) \(arg_vals[3])",
-        )
-        return Ok(take tmp)
-    }
-    if k == check.ORDER {
-        let tmp = fresh_tmp(mut em)
-        if target == 0 {
-            emit_line(mut em, "let \(tmp) := Hirsel.Model.orderMin \(arg_vals[0]) \(arg_vals[1])")
-        } else if target == 1 {
-            emit_line(mut em, "let \(tmp) := Hirsel.Model.orderMax \(arg_vals[0]) \(arg_vals[1])")
-        } else {
-            emit_line(
-                mut em, "let \(tmp) ← Hirsel.Model.orderClamp \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-            )
-        }
-        return Ok(take tmp)
-    }
-    if k == check.COMPARE_ORDER {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.orderCompare \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.UNWRAP || k == check.UNWRAP_VIEW {
-        let first_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        let tmp = fresh_tmp(mut em)
-        if let types.OptionOf(..) | types.OptionViewOf(..) = c.tys[int.widen(first_ty)] {
-            emit_line(mut em, "let \(tmp) ← Hirsel.Model.unwrapOption \(arg_vals[0])")
-        } else {
-            emit_line(mut em, "let \(tmp) ← Hirsel.Model.unwrapResult \(arg_vals[0])")
-        }
-        return Ok(take tmp)
-    }
-    if k == check.UNWRAP_OR {
-        let first_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        let tmp = fresh_tmp(mut em)
-        if let types.OptionOf(..) | types.OptionViewOf(..) = c.tys[int.widen(first_ty)] {
-            emit_line(
-                mut em, "let \(tmp) := Hirsel.Model.unwrapOrOption \(arg_vals[0]) \(arg_vals[1])",
-            )
-        } else {
-            emit_line(
-                mut em, "let \(tmp) := Hirsel.Model.unwrapOrResult \(arg_vals[0]) \(arg_vals[1])",
-            )
-        }
-        return Ok(take tmp)
-    }
-    if k == check.TAG_IS {
-        let first_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        let tmp = fresh_tmp(mut em)
-        if let types.OptionOf(..) | types.OptionViewOf(..) = c.tys[int.widen(first_ty)] {
-            let fn_name = if target == 1 {
-                "Hirsel.Model.isSome"
-            } else {
-                "Hirsel.Model.isNone"
-            }
-            emit_line(mut em, "let \(tmp) := \(fn_name) \(arg_vals[0])")
-        } else {
-            let fn_name = if target == 0 {
-                "Hirsel.Model.isOk"
-            } else {
-                "Hirsel.Model.isErr"
-            }
-            emit_line(mut em, "let \(tmp) := \(fn_name) \(arg_vals[0])")
-        }
-        return Ok(take tmp)
+        return emit_same_words(m, c, plan, mut em, e, first_ty, vals[0])
     }
     if k == check.LIST_NEW {
-        let tmp = fresh_tmp(mut em)
-        let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
         if ty == types.STRING {
-            if list.is_empty(arg_vals) {
-                emit_line(mut em, "let \(tmp) : String := \"\"")
-            } else {
-                emit_line(mut em, "let \(tmp) ← Hirsel.Model.stringWithCapacity \(arg_vals[0])")
-            }
-        } else if list.is_empty(arg_vals) {
-            emit_line(mut em, "let \(tmp) : \(lty) := []")
-        } else {
-            let Some(el) = list_elem_ty(c, ty) else {
-                return Error(refuse_expr(m, mut lines, e, "list_new", "expected List"))
-            }
-            let el_ty = lean_type(m, c, plan, el, expr_token(m, e), mut lines)?
-            emit_line(mut em, "let \(tmp) ← Hirsel.Model.listWithCapacity \(el_ty) \(arg_vals[0])")
-        }
-        return Ok(take tmp)
-    }
-    if k == check.LIST_LEN {
-        let first_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        let tmp = fresh_tmp(mut em)
-        if first_ty == types.STRING {
-            emit_line(mut em, "let \(tmp) := Hirsel.Model.stringByteLen \(arg_vals[0])")
-        } else {
-            emit_line(mut em, "let \(tmp) := Hirsel.Model.listLen \(arg_vals[0])")
-        }
-        return Ok(take tmp)
-    }
-    if k == check.LIST_IS_EMPTY {
-        let first_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        let tmp = fresh_tmp(mut em)
-        if first_ty == types.STRING {
-            emit_line(mut em, "let \(tmp) := Hirsel.Model.stringIsEmpty \(arg_vals[0])")
-        } else {
-            emit_line(mut em, "let \(tmp) := Hirsel.Model.listIsEmpty \(arg_vals[0])")
-        }
-        return Ok(take tmp)
-    }
-    if k == check.LIST_GET {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.listGet \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.LIST_SET {
-        let old_tmp = fresh_tmp(mut em)
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let (\(old_tmp), \(next_tmp)) ← Hirsel.Model.listSet \(arg_vals[0]) \(arg_vals[1]) (\(arg_vals[2]))",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok(take old_tmp)
-    }
-    if k == check.LIST_PUSH {
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(next_tmp) ← Hirsel.Model.listPush \(arg_vals[0]) (\(arg_vals[1]))")
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.LIST_POP {
-        let res_tmp = fresh_tmp(mut em)
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let (\(res_tmp), \(next_tmp)) := Hirsel.Model.listPop \(arg_vals[0])")
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok(take res_tmp)
-    }
-    if k == check.LIST_CLEAR {
-        let first_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        let next_tmp = fresh_tmp(mut em)
-        if first_ty == types.STRING {
-            emit_line(mut em, "let \(next_tmp) := Hirsel.Model.stringClear \(arg_vals[0])")
-        } else {
-            emit_line(mut em, "let \(next_tmp) := Hirsel.Model.listClear \(arg_vals[0])")
-        }
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.LIST_TRUNCATE {
-        let first_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        let next_tmp = fresh_tmp(mut em)
-        if first_ty == types.STRING {
-            emit_line(
-                mut em, "let \(next_tmp) ← Hirsel.Model.stringTruncate \(arg_vals[0]) \(arg_vals[1])",
-            )
-        } else {
-            emit_line(
-                mut em, "let \(next_tmp) := Hirsel.Model.listTruncate \(arg_vals[0]) \(arg_vals[1])",
+            return Ok(
+                if n == 0 {
+                    emit_let(mut em, "\"\"")
+                } else {
+                    emit_run(mut em, "Hirsel.Model.stringWithCapacity \(vals[0])")
+                },
             )
         }
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
+        let lty = lean_type(m, c, plan, ty, tok, mut em.lines)?
+        if n == 0 {
+            return Ok(emit_typed(mut em, lty, "[]"))
         }
-        return Ok("()")
-    }
-    if k == check.LIST_SLICE {
+        let size = elem_bytes(m, c, ty)
         let tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(tmp) ← Hirsel.Model.listSlice \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-        )
-        return Ok(take tmp)
-    }
-    if k == check.LIST_APPEND {
-        let first_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        let second_ty = unwrap_view_box(
-            c,
-            c.types[int.widen(m.args[check.low(args) + 1].value.index)],
-        )
-        let next_tmp = fresh_tmp(mut em)
-        if first_ty == types.STRING {
-            if second_ty == types.CHAR {
-                emit_line(
-                    mut em, "let \(next_tmp) ← Hirsel.Model.stringPushChar \(arg_vals[0]) \(arg_vals[1])",
-                )
-            } else {
-                emit_line(
-                    mut em, "let \(next_tmp) ← Hirsel.Model.stringPush \(arg_vals[0]) \(arg_vals[1])",
-                )
-            }
-        } else {
-            emit_line(
-                mut em, "let \(next_tmp) ← Hirsel.Model.listAppend \(arg_vals[0]) \(arg_vals[1])",
-            )
-        }
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.LIST_FILL {
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(next_tmp) ← Hirsel.Model.listFill \(arg_vals[0]) \(arg_vals[1]) (\(arg_vals[2]))",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.FILL_SLICE {
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(next_tmp) ← Hirsel.Model.listFillSlice \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2]) (\(arg_vals[3]))",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.COPY_FROM_SLICE {
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(next_tmp) ← Hirsel.Model.listCopyFromSlice \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.COPY_WITHIN {
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(next_tmp) ← Hirsel.Model.listCopyWithin \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2]) \(arg_vals[3])",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.LIST_INSERT {
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(next_tmp) ← Hirsel.Model.listInsert \(arg_vals[0]) \(arg_vals[1]) (\(arg_vals[2]))",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.LIST_REMOVE {
-        let res_tmp = fresh_tmp(mut em)
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let (\(res_tmp), \(next_tmp)) ← Hirsel.Model.listRemove \(arg_vals[0]) \(arg_vals[1])",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok(take res_tmp)
-    }
-    if k == check.SWAP_REMOVE {
-        let res_tmp = fresh_tmp(mut em)
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let (\(res_tmp), \(next_tmp)) ← Hirsel.Model.listSwapRemove \(arg_vals[0]) \(arg_vals[1])",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok(take res_tmp)
-    }
-    if k == check.LIST_SWAP {
-        let next_tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(next_tmp) ← Hirsel.Model.listSwap \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.LIST_RESERVE {
-        let first_ty = unwrap_view_box(c, c.types[int.widen(m.args[check.low(args)].value.index)])
-        if ty == types.UNIT {
-            let next_tmp = fresh_tmp(mut em)
-            if first_ty == types.STRING {
-                emit_line(
-                    mut em, "let \(next_tmp) ← Hirsel.Model.stringReserve \(arg_vals[0]) \(arg_vals[1])",
-                )
-            } else {
-                emit_line(
-                    mut em, "let \(next_tmp) ← Hirsel.Model.listReserve \(arg_vals[0]) \(arg_vals[1])",
-                )
-            }
-            if let Some(p) = mut_places[0] {
-                write_place_path(m, c, plan, mut em, p, next_tmp)
-            }
-            return Ok("()")
-        } else {
-            let res_tmp = fresh_tmp(mut em)
-            let next_tmp = fresh_tmp(mut em)
-            let ref_tmp = fresh_tmp(mut em)
-            emit_line(
-                mut em, "let (\(res_tmp), \(next_tmp), \(ref_tmp)) ← Hirsel.Model.listTryReserve \(arg_vals[0]) \(arg_vals[1]) h_refusals",
-            )
-            if let Some(p) = mut_places[0] {
-                write_place_path(m, c, plan, mut em, p, next_tmp)
-            }
-            emit_line(mut em, "h_refusals := \(ref_tmp)")
-            return Ok(take res_tmp)
-        }
-    }
-    if k == check.LIST_FIND_BYTE {
-        let tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(tmp) ← Hirsel.Model.listFindByte \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2]) \(arg_vals[3])",
-        )
-        return Ok(take tmp)
-    }
-    if k == check.LIST_STARTS_WITH_AT {
-        let tmp = fresh_tmp(mut em)
-        emit_line(
-            mut em, "let \(tmp) := Hirsel.Model.listStartsWithAt \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-        )
-        return Ok(take tmp)
-    }
-    if k == check.COMPARE_BYTES {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.compareBytes \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.WORD_LE || k == check.WORD_BE {
-        let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-        let tmp = fresh_tmp(mut em)
-        let fn_name = if k == check.WORD_LE {
-            "Hirsel.Model.wordLe"
-        } else {
-            "Hirsel.Model.wordBe"
-        }
-        emit_line(mut em, "let \(tmp) ← \(fn_name) \(lty) \(arg_vals[0]) \(arg_vals[1])")
-        return Ok(take tmp)
-    }
-    if k == check.PUT_WORD_LE {
-        let next_tmp = fresh_tmp(mut em)
-        let fn_name = if target == 1 {
-            "Hirsel.Model.putWordBe"
-        } else {
-            "Hirsel.Model.putWordLe"
-        }
-        emit_line(mut em, "let \(next_tmp) ← \(fn_name) \(arg_vals[0]) \(arg_vals[1])")
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.SET_WORD_LE {
-        let next_tmp = fresh_tmp(mut em)
-        let fn_name = if target == 1 {
-            "Hirsel.Model.setWordBe"
-        } else {
-            "Hirsel.Model.setWordLe"
-        }
-        emit_line(
-            mut em, "let \(next_tmp) ← \(fn_name) \(arg_vals[0]) \(arg_vals[1]) \(arg_vals[2])",
-        )
-        if let Some(p) = mut_places[0] {
-            write_place_path(m, c, plan, mut em, p, next_tmp)
-        }
-        return Ok("()")
-    }
-    if k == check.INLINE_AS_LIST || k == check.INLINE_VIEW {
-        let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.inlineAsList \(arg_vals[0])")
+        emit_line(mut em, "let \(tmp) : \(lty) ← Hirsel.Model.listWithCapacity \(size) \(vals[0])")
         return Ok(take tmp)
     }
     if k == check.INLINE_FROM_BYTES {
-        let inner = option.unwrap_or(types.option_of(c.tys, ty), ty)
-        let Some(n) = types.octets(c.tys, inner) else {
-            return Error(refuse_expr(m, mut lines, e, "inline", "expected Inline bytes"))
+        let lty = lean_type(m, c, plan, ty, tok, mut em.lines)?
+        return Ok(emit_typed(mut em, lty, "Hirsel.Model.inlineFromBytes _ \(vals[0])"))
+    }
+    if k == check.LIST_RESERVE && ty != types.UNIT {
+        let res = fresh_tmp(mut em)
+        let next = fresh_tmp(mut em)
+        let used = if first_ty == types.STRING {
+            "\(vals[0]).utf8ByteSize"
+        } else {
+            "\(vals[0]).length"
         }
+        let size = elem_bytes(m, c, first_ty)
+        emit_line(
+            mut em, "let (\(res), \(next)) := Hirsel.Model.tryReserve \(size) \(used) \(vals[1]) h_refusals",
+        )
+        emit_line(mut em, "h_refusals := \(next)")
+        return Ok(take res)
+    }
+    if k == check.ORDER || k == check.COMPARE_ORDER {
+        need_order(m, c, mut em, e, first_ty)?
+    }
+    if let Some(
+        (name, runs),
+    ) = value_op(k, target, is_option_ty(c, first_ty), first_ty == types.STRING) {
+        let lty = lean_type(m, c, plan, ty, tok, mut em.lines)?
         let tmp = fresh_tmp(mut em)
-        emit_line(mut em, "let \(tmp) := Hirsel.Model.inlineFromBytes \(n) \(arg_vals[0])")
+        let arrow = if runs {
+            "←"
+        } else {
+            ":="
+        }
+        emit_line(mut em, "let \(tmp) : \(lty) \(arrow) \(name) \(joined(vals, " "))")
         return Ok(take tmp)
     }
-    Error(refuse_expr(m, mut lines, e, "core_op", "unsupported call kind \(k)"))
+    let pushes_char = n > 1 && expr_ty(c, exprs[1]) == types.CHAR
+    let Some(op) = write_op(k, target, first_ty == types.STRING, pushes_char) else {
+        return Error(refuse_expr(
+            m,
+            mut em.lines,
+            e,
+            "core_op", "unsupported core operation kind \(k)",
+        ))
+    }
+    if op.sized {
+        list.insert(mut vals, 0, "\(elem_bytes(m, c, first_ty))")
+    }
+    let text = applied(op.name, vals)
+    let arrow = if op.runs {
+        "←"
+    } else {
+        ":="
+    }
+    let next = fresh_tmp(mut em)
+    let old = if op.gives {
+        fresh_tmp(mut em)
+    } else {
+        "()"
+    }
+    if op.gives {
+        emit_line(mut em, "let (\(old), \(next)) \(arrow) \(text)")
+    } else {
+        emit_line(mut em, "let \(next) \(arrow) \(text)")
+    }
+    write_place(m, c, plan, mut em, lent[0], next, again)
+    Ok(take old)
 }
 
+// One arm of a branch: its lines, then its value.
+fn emit_branch(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    let v = emit_expr(m, c, plan, mut em, e)?
+    emit_line(mut em, "pure \(v)")
+    Ok(())
+}
+
+fn emit_if(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    cond: source.syntax.ExprId,
+    yes: source.syntax.ExprId,
+    no: Option[source.syntax.ExprId],
+) -> Result[String, Refusal] {
+    let cv = emit_expr(m, c, plan, mut em, cond)?
+    let ty = c.types[int.widen(e.index)]
+    let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+    let outer = em.dead
+    let out = if ty == types.UNIT || ty == types.NEVER {
+        "()"
+    } else {
+        fresh_tmp(mut em)
+    }
+    let head = if out == "()" {
+        ""
+    } else {
+        "let \(out) : \(lty) ← "
+    }
+    emit_line(mut em, "\(head)if \(cv) then do")
+    em.indent += 2
+    emit_branch(m, c, plan, mut em, yes)?;
+    let yes_dead = em.dead
+    em.dead = outer
+    if let Some(x) = no {
+        em.indent -= 1
+        emit_line(mut em, "else do")
+        em.indent += 1
+        emit_branch(m, c, plan, mut em, x)?
+    }
+    em.indent -= 2
+    em.dead = outer || yes_dead && em.dead
+    Ok(take out)
+}
+
+fn emit_and_or(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    is_and: bool,
+    left: source.syntax.ExprId,
+    right: source.syntax.ExprId,
+) -> Result[String, Refusal] {
+    let lv = emit_expr(m, c, plan, mut em, left)?
+    let outer = em.dead
+    let tmp = fresh_tmp(mut em)
+    let test = if is_and {
+        clone(lv)
+    } else {
+        "!\(lv)"
+    }
+    emit_line(mut em, "let \(tmp) : Bool ← if \(test) then do")
+    em.indent += 2
+    emit_branch(m, c, plan, mut em, right)?;
+    em.indent -= 1
+    em.dead = outer
+    let short = if is_and {
+        "false"
+    } else {
+        "true"
+    }
+    emit_line(mut em, "else pure \(short)")
+    em.indent -= 1
+    Ok(take tmp)
+}
+
+fn state_text(em: Emit, locals: List[u32]) -> String {
+    let mut parts: List[String] = []
+    for lid in locals {
+        list.push(mut parts, lookup_local(em, lid))
+    }
+    if em.uses_refusals {
+        list.push(mut parts, "h_refusals")
+    }
+    tuple_text(parts)
+}
+
+fn emit_loop(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    cond: Option[source.syntax.ExprId],
+    body: source.syntax.ExprId,
+) -> Result[String, Refusal] {
+    let ty = c.types[int.widen(e.index)]
+    let mut parts: List[source.syntax.ExprId] = [body]
+    if let Some(x) = cond {
+        list.push(mut parts, x)
+    }
+    let mutated = mutated_by(m, c, em, parts)
+    let mut state: List[u32] = []
+    for lid in em.declared {
+        if list.contains(mutated, lid) && local_is_mutable(em, lid) {
+            list.push(mut state, lid)
+        }
+    }
+    let endless = ty == types.NEVER
+    let lty = if endless {
+        "Empty"
+    } else {
+        lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+    }
+    let outer = em.dead
+    let st = state_text(em, state)
+    let mut names: List[String] = []
+    for lid in state {
+        list.push(mut names, lookup_local(em, lid))
+    }
+    if em.uses_refusals {
+        list.push(mut names, "h_refusals")
+    }
+    let pat = if list.is_empty(names) {
+        "_"
+    } else {
+        clone(st)
+    }
+    let end = fresh_tmp(mut em)
+    let ret_type = clone(em.ret_type)
+    emit_line(
+        mut em, "let \(end) ← Hirsel.Model.runLoop (β := \(lty)) (ρ := \(ret_type)) (fun \(pat) => do",
+    )
+    em.indent += 2
+    for v in names {
+        emit_line(mut em, "let mut \(v) := \(v)")
+    }
+    list.push(mut em.loops, RunLoop(clone(state)))
+    if let Some(x) = cond {
+        let cv = emit_expr(m, c, plan, mut em, x)?
+        emit_line(mut em, "if !\(cv) then")
+        em.indent += 1
+        emit_line(mut em, "return .brk () \(st)")
+        em.indent -= 1
+    }
+    let _ = emit_expr(m, c, plan, mut em, body)?
+    emit_line(mut em, "pure (.cont \(st))")
+    let _ = list.pop(mut em.loops)
+    em.indent -= 1
+    em.dead = outer
+    emit_line(mut em, ") \(st)")
+    em.indent -= 1
+    let out = fresh_tmp(mut em)
+    emit_line(mut em, "let \(out) : \(lty) ← match \(end) with")
+    em.indent += 1
+    let mut news: List[String] = []
+    for _ in names {
+        list.push(mut news, fresh_tmp(mut em))
+    }
+    let val = fresh_tmp(mut em)
+    let news_pat = if list.is_empty(news) {
+        "_"
+    } else {
+        tuple_text(news)
+    }
+    emit_line(mut em, "| .inl (\(val), \(news_pat)) => do")
+    em.indent += 1
+    for i in 0u64 .. list.len(names) {
+        emit_line(mut em, "\(names[i]) := \(news[i])")
+    }
+    emit_line(mut em, "pure \(val)")
+    em.indent -= 1
+    let ret = fresh_tmp(mut em)
+    emit_line(mut em, "| .inr \(ret) => do")
+    em.indent += 1
+    emit_packed_return(mut em, ret)
+    em.indent -= 2
+    em.dead = outer
+    if endless {
+        emit_line(mut em, "nomatch \(out)")
+        em.dead = true
+        return Ok("()")
+    }
+    Ok(take out)
+}
+
+fn emit_try(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    value: source.syntax.ExprId,
+    mapper: Option[(u32, source.syntax.ExprId)],
+) -> Result[String, Refusal] {
+    let v = emit_expr(m, c, plan, mut em, value)?
+    let on_option = is_option_ty(c, expr_ty(c, value))
+    let ty = c.types[int.widen(e.index)]
+    let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+    let outer = em.dead
+    let out = fresh_tmp(mut em)
+    let good = fresh_tmp(mut em)
+    let err = fresh_tmp(mut em)
+    emit_line(mut em, "let \(out) : \(lty) ← match \(v) with")
+    em.indent += 1
+    if on_option {
+        emit_line(mut em, "| .some \(good) => pure \(good)")
+        emit_line(mut em, "| .none => do")
+    } else {
+        emit_line(mut em, "| .ok \(good) => pure \(good)")
+        emit_line(mut em, "| .error \(err) => do")
+    }
+    em.indent += 1
+    let given = if on_option {
+        "()"
+    } else {
+        clone(err)
+    }
+    if let Some((param, f)) = mapper {
+        let at: u64 = int.widen(f.index)
+        let mapped = if c.kind[at] == check.MAPPED_VARIANT {
+            let ctor = variant_ctor_name(m, c, plan, c.types[at], c.target[at])
+            applied(
+                ctor,
+                if variant_arity(m, c, c.types[at], c.target[at]) == 0 {
+                    []
+                } else {
+                    [clone(given)]
+                },
+            )
+        } else if check.mapper_path(m, f, c.kind[at]) {
+            emit_function_call(
+                m,
+                c,
+                plan,
+                mut em,
+                int.widen(c.target[at]),
+                [clone(given)],
+                [],
+                false,
+            )
+        } else {
+            let lid = c.target[int.widen(e.index)]
+            if lid != check.NONE {
+                let name = local_var_name(m, mut em, lid, param, false)
+                emit_line(mut em, "let \(name) := \(given)")
+            }
+            emit_expr(m, c, plan, mut em, f)?
+        }
+        emit_return_val(mut em, "(Except.error \(mapped))")
+    } else if on_option {
+        emit_return_val(mut em, "Option.none")
+    } else {
+        emit_return_val(mut em, "(Except.error \(err))")
+    }
+    em.indent -= 2
+    em.dead = outer
+    Ok(take out)
+}
+
+fn emit_block(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    stmts: source.syntax.Range,
+    tail: Option[source.syntax.ExprId],
+) -> Result[String, Refusal] {
+    for i in check.low(stmts) .. check.high(stmts) {
+        match m.stmts[i] {
+            Let(name: tok, mutable: is_mut, value: x, ..) => {
+                let v = emit_expr(m, c, plan, mut em, x)?
+                let lid = c.binds[i]
+                if lid != check.NONE {
+                    let mutable = is_mut || c.local_binding[int.widen(lid)] != check.Immutable
+                    let name = local_var_name(m, mut em, lid, tok, mutable)
+                    let word = if mutable {
+                        "let mut"
+                    } else {
+                        "let"
+                    }
+                    emit_line(mut em, "\(word) \(name) := \(v)")
+                }
+            },
+            Eval(x) => {
+                let _ = emit_expr(m, c, plan, mut em, x)?
+            },
+            Assign(op: op, target: tgt, value: x, ..) => {
+                let place = resolve_place(m, c, plan, mut em, tgt)?
+                let again = list.contains(mutated_by(m, c, em, [x]), place.root)
+                let v = emit_expr(m, c, plan, mut em, x)?
+                let next = if op == source.syntax.SET {
+                    v
+                } else {
+                    emit_binary_op(mut em, op, place.value, v)
+                }
+                write_place(m, c, plan, mut em, place, next, again)
+            },
+        }
+    }
+    if let Some(x) = tail {
+        emit_expr(m, c, plan, mut em, x)
+    } else {
+        Ok("()")
+    }
+}
+
+// Writes the lines that evaluate `e` and returns its value: a name, a literal or `()`.
 fn emit_expr(
     m: source.syntax.Module,
     c: check.Checked,
     plan: Plan,
     mut em: Emit,
     e: source.syntax.ExprId,
-    mut lines: List[check.FileLines],
 ) -> Result[String, Refusal] {
     let at: u64 = int.widen(e.index)
     let ty = c.types[at]
     let k = c.kind[at]
     let target = c.target[at]
+    if is_folded_scalar(c, e) {
+        return Ok(lean_scalar_value(c, ty, c.bits[at]))
+    }
     match source.syntax.expr(m, e) {
         Unit(..) => Ok("()"),
-        Literal(..) => {
-            let tmp = fresh_tmp(mut em)
-            let lit = lean_scalar_value(c, unwrap_view_box(c, ty), c.bits[at])
-            emit_line(mut em, "let \(tmp) := \(lit)")
-            Ok(take tmp)
-        },
+        Literal(..) => Ok(lean_scalar_value(c, unwrap_view_box(c, ty), c.bits[at])),
         Name(..) => {
             if k == check.LOCAL {
                 return Ok(lookup_local(em, target))
             }
             if k == check.CONSTANT {
-                let cname = map_str_req(plan.const_names, int.widen(target))
-                let tmp = fresh_tmp(mut em)
-                emit_line(mut em, "let \(tmp) ← \(cname)")
-                return Ok(take tmp)
+                return Ok(emit_run(
+                    mut em,
+                    map_str_req(plan.names, const_node(m, int.widen(target))),
+                ))
             }
-            if k == check.VARIANT {
-                let ctor = variant_ctor_name(m, c, plan, ty, target)
-                let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-                let tmp = fresh_tmp(mut em)
-                emit_line(mut em, "let \(tmp) : \(lty) := \(ctor)")
-                return Ok(take tmp)
+            let head = if k == check.VARIANT {
+                variant_ctor_name(m, c, plan, ty, target)
+            } else {
+                record_ctor(m, c, plan, ty)
             }
-            if k == check.RECORD || k == check.CORE_RECORD {
-                let base_ty = unwrap_view_box(c, ty)
-                let types.RecordOf(r) = c.tys[int.widen(base_ty)] else {
-                    return Error(refuse_expr(m, mut lines, e, "record", "unexpected unit record"))
-                }
-                let rname = map_u32_str_req(plan.rec_names, r)
-                let tmp = fresh_tmp(mut em)
-                emit_line(mut em, "let \(tmp) := \(rname).mk")
-                return Ok(take tmp)
-            }
-            Error(refuse_expr(m, mut lines, e, "name_kind", "unsupported name kind \(k)"))
+            let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+            Ok(emit_typed(mut em, lty, head))
         },
         Ascribe(value: x, ..) | Moved(operand: x, ..) | Explicit(callee: x, ..) => {
-            emit_expr(m, c, plan, mut em, x, mut lines)
+            emit_expr(m, c, plan, mut em, x)
         },
         Unary(op: op, operand: x, ..) => {
-            let v = emit_expr(m, c, plan, mut em, x, mut lines)?
-            let tmp = fresh_tmp(mut em)
-            if op == source.syntax.NEG {
-                emit_line(mut em, "let \(tmp) ← Hirsel.Model.neg \(v)")
-            } else if op == source.syntax.NOT {
-                emit_line(mut em, "let \(tmp) := !(\(v))")
-            } else {
-                emit_line(mut em, "let \(tmp) := Hirsel.Model.bitNot \(v)")
-            }
-            Ok(take tmp)
+            let v = emit_expr(m, c, plan, mut em, x)?
+            Ok(
+                if op == source.syntax.NEG {
+                    emit_run(mut em, "Hirsel.Model.neg \(v)")
+                } else if op == source.syntax.NOT {
+                    emit_let(mut em, "!\(v)")
+                } else {
+                    emit_let(mut em, "Hirsel.Model.bitNot \(v)")
+                },
+            )
         },
-        Binary(op: op, left: lhs_e, right: rhs_e, ..) => {
-            if op == source.syntax.AND {
-                let lv = emit_expr(m, c, plan, mut em, lhs_e, mut lines)?
-                let tmp = fresh_tmp(mut em)
-                emit_line(mut em, "let \(tmp) ← if \(lv) then do")
-                em.indent += 1
-                let rv = emit_expr(m, c, plan, mut em, rhs_e, mut lines)?
-                if c.types[int.widen(rhs_e.index)] != types.NEVER {
-                    emit_line(mut em, "pure (\(rv))")
-                }
-                em.indent -= 1
-                emit_line(mut em, "else pure false")
-                return Ok(take tmp)
+        Binary(op: op, left: l, right: r, ..) => {
+            if op == source.syntax.AND || op == source.syntax.OR {
+                return emit_and_or(m, c, plan, mut em, op == source.syntax.AND, l, r)
             }
-            if op == source.syntax.OR {
-                let lv = emit_expr(m, c, plan, mut em, lhs_e, mut lines)?
-                let tmp = fresh_tmp(mut em)
-                emit_line(mut em, "let \(tmp) ← if \(lv) then pure true else do")
-                em.indent += 1
-                let rv = emit_expr(m, c, plan, mut em, rhs_e, mut lines)?
-                if c.types[int.widen(rhs_e.index)] != types.NEVER {
-                    emit_line(mut em, "pure (\(rv))")
-                }
-                em.indent -= 1
-                return Ok(take tmp)
+            if op == source.syntax.EQ || op == source.syntax.NE {
+                need_equality(m, c, plan, mut em, e, expr_ty(c, l))?
+            } else {
+                need_order(m, c, mut em, e, expr_ty(c, l))?
             }
-            let lv = emit_expr(m, c, plan, mut em, lhs_e, mut lines)?
-            let rv = emit_expr(m, c, plan, mut em, rhs_e, mut lines)?
-            Ok(emit_binary_op(mut em, op, lv, rv))
+            let vs = operands(m, c, plan, mut em, [l, r])?
+            Ok(emit_binary_op(mut em, op, vs[0], vs[1]))
         },
         Field(base: b, ..) => {
-            let bv = emit_expr(m, c, plan, mut em, b, mut lines)?
-            let bty = unwrap_view_box(c, c.types[int.widen(b.index)])
-            let tmp = fresh_tmp(mut em)
-            if bty == types.CAPACITY {
-                let fname = if target == 0 {
-                    "requested"
-                } else {
-                    "available"
-                }
-                emit_line(mut em, "let \(tmp) := (\(bv)).\(fname)")
-                return Ok(take tmp)
+            if k == check.VARIANT {
+                let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+                let head = variant_ctor_name(m, c, plan, ty, target)
+                return Ok(emit_typed(mut em, lty, head))
             }
-            if let types.TupleOf(..) = c.tys[int.widen(bty)] {
-                let elems = types.items(c.tys, bty)
-                let proj = emit_tuple_proj(bv, list.len(elems), int.widen(target))
-                emit_line(mut em, "let \(tmp) := \(proj)")
-            } else if let types.RecordOf(r) = c.tys[int.widen(bty)] {
-                let rec = view m.records[int.widen(r)]
-                let fname = record_field_lean_name(m, check.low(rec.fields) + int.widen(target))
-                if record_is_mutual(plan, r) {
-                    let rname = map_u32_str_req(plan.rec_names, r)
-                    emit_line(mut em, "let \(tmp) := \(rname).\(fname) \(bv)")
-                } else {
-                    emit_line(mut em, "let \(tmp) := (\(bv)).\(fname)")
-                }
-            } else {
-                return Error(refuse_expr(m, mut lines, e, "field", "unsupported field access"))
+            if k == check.CONSTANT {
+                return Ok(emit_run(
+                    mut em,
+                    map_str_req(plan.names, const_node(m, int.widen(target))),
+                ))
             }
-            Ok(take tmp)
+            let v = emit_expr(m, c, plan, mut em, b)?
+            Ok(emit_let(mut em, project(m, c, plan, expr_ty(c, b), v, int.widen(target))))
         },
-        Index(base: b, index: idx_e, ..) => {
-            let bv = emit_expr(m, c, plan, mut em, b, mut lines)?
-            let iv = emit_expr(m, c, plan, mut em, idx_e, mut lines)?
-            let bty = unwrap_view_box(c, c.types[int.widen(b.index)])
-            let tmp = fresh_tmp(mut em)
-            if let types.InlineOf(..) = c.tys[int.widen(bty)] {
-                emit_line(mut em, "let \(tmp) ← Hirsel.Model.inlineIdx \(bv) \(iv)")
-            } else {
-                emit_line(mut em, "let \(tmp) ← Hirsel.Model.listIdx \(bv) \(iv)")
-            }
-            Ok(take tmp)
+        Index(base: b, index: i, ..) => {
+            let vs = operands(m, c, plan, mut em, [b, i])?
+            let idx = as_index(c, mut em, i, vs[1])
+            Ok(emit_run(mut em, "\(index_fn(c, expr_ty(c, b))) \(vs[0]) \(idx)"))
         },
-        Call(args: a, ..) => emit_call(m, c, plan, mut em, e, a, mut lines),
-        Update(source: src_e, fields: a, ..) => {
-            let mut cur = emit_expr(m, c, plan, mut em, src_e, mut lines)?
-            let bty = unwrap_view_box(c, ty)
-            for i in check.low(a) .. check.high(a) {
-                let fv = emit_expr(m, c, plan, mut em, m.args[i].value, mut lines)?
-                let fidx = c.arg_field[i]
-                let next = fresh_tmp(mut em)
-                let upd = emit_record_update(m, plan, bty, c, cur, fidx, fv)
-                emit_line(mut em, "let \(next) := \(upd)")
-                cur = next
+        Call(args: a, ..) => emit_call(m, c, plan, mut em, e, a),
+        Update(source: src, fields: a, ..) => {
+            let mut all: List[source.syntax.ExprId] = [src]
+            list.append(mut all, arg_values(m, a))
+            let vs = operands(m, c, plan, mut em, all)?
+            let mut cur = clone(vs[0])
+            for i in 1u64 .. list.len(vs) {
+                let field: u64 = int.widen(c.arg_field[check.low(a) + i - 1])
+                cur = emit_let(
+                    mut em,
+                    with_part(m, c, plan, unwrap_view_box(c, ty), cur, field, vs[i]),
+                )
             }
             Ok(take cur)
         },
         Elements(items: a, ..) => {
-            let mut vals: List[String] = []
-            for i in check.low(a) .. check.high(a) {
-                let v = emit_expr(m, c, plan, mut em, m.args[i].value, mut lines)?
-                list.push(mut vals, take v)
-            }
-            let tmp = fresh_tmp(mut em)
-            let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-            let mut lit = "["
-            for i in 0u64 .. list.len(vals) {
-                if i > 0 {
-                    string.push(mut lit, ", ")
-                }
-                string.push(mut lit, vals[i])
-            }
-            string.push(mut lit, "]")
-            if let types.InlineOf(..) = c.tys[int.widen(unwrap_view_box(c, ty))] {
-                emit_line(mut em, "let \(tmp) : \(lty) := ⟨\(lit)⟩")
-            } else {
-                emit_line(mut em, "let \(tmp) : \(lty) := \(lit)")
-            }
-            Ok(take tmp)
+            let vs = operands(m, c, plan, mut em, arg_values(m, a))?
+            let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+            let text = "[\(joined(vs, ", "))]"
+            Ok(
+                if is_inline_ty(c, unwrap_view_box(c, ty)) {
+                    emit_typed(mut em, lty, "⟨\(text)⟩")
+                } else {
+                    emit_typed(mut em, lty, text)
+                },
+            )
         },
-        Repeat(value: v_e, ..) => {
-            let v = emit_expr(m, c, plan, mut em, v_e, mut lines)?
-            let tmp = fresh_tmp(mut em)
-            let bty = unwrap_view_box(c, ty)
-            if let types.InlineOf(count: n, ..) = c.tys[int.widen(bty)] {
-                emit_line(mut em, "let \(tmp) := Hirsel.Model.inlineRepeat \(n) (\(v))")
-            } else {
-                return Error(refuse_expr(m, mut lines, e, "repeat", "unsupported repeat type"))
-            }
-            Ok(take tmp)
+        Repeat(value: x, ..) => {
+            let v = emit_expr(m, c, plan, mut em, x)?
+            let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+            Ok(emit_typed(mut em, lty, "Hirsel.Model.inlineRepeat _ \(v)"))
         },
         Tuple(items: a, ..) => {
-            let mut vals: List[String] = []
-            for i in check.low(a) .. check.high(a) {
-                let v = emit_expr(m, c, plan, mut em, m.args[i].value, mut lines)?
-                list.push(mut vals, take v)
-            }
-            if list.is_empty(vals) {
+            let vs = operands(m, c, plan, mut em, arg_values(m, a))?
+            if list.is_empty(vs) {
                 return Ok("()")
             }
-            let tmp = fresh_tmp(mut em)
-            let mut tup = "("
-            for i in 0u64 .. list.len(vals) {
-                if i > 0 {
-                    string.push(mut tup, ", ")
-                }
-                string.push(mut tup, vals[i])
-            }
-            string.push(mut tup, ")")
-            emit_line(mut em, "let \(tmp) := \(tup)")
-            Ok(take tmp)
+            let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+            Ok(emit_typed(mut em, lty, tuple_text(vs)))
         },
-        Interval(low: lo_e, high: hi_e, inclusive: inc, ..) => {
-            let lo = emit_expr(m, c, plan, mut em, lo_e, mut lines)?
-            let hi = emit_expr(m, c, plan, mut em, hi_e, mut lines)?
-            let tmp = fresh_tmp(mut em)
-            if inc {
-                emit_line(mut em, "let \(tmp) := Hirsel.Model.rangeInclusive \(lo) \(hi)")
+        Interval(low: lo, high: hi, inclusive: inc, ..) => {
+            let vs = operands(m, c, plan, mut em, [lo, hi])?
+            let name = if inc {
+                "rangeInclusive"
             } else {
-                emit_line(mut em, "let \(tmp) := Hirsel.Model.range \(lo) \(hi)")
+                "range"
             }
-            Ok(take tmp)
+            Ok(emit_let(mut em, "Hirsel.Model.\(name) \(vs[0]) \(vs[1])"))
         },
-        If(condition: cond_e, yes: yes_e, no: opt_no, ..) => {
-            let cv = emit_expr(m, c, plan, mut em, cond_e, mut lines)?
-            let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-            let tmp = fresh_tmp(mut em)
-            if ty == types.UNIT || ty == types.NEVER {
-                emit_line(mut em, "if \(cv) then")
-                em.indent += 1
-                let _ = emit_expr(m, c, plan, mut em, yes_e, mut lines)?
-                if c.types[int.widen(yes_e.index)] != types.NEVER {
-                    emit_line(mut em, "pure ()")
-                }
-                em.indent -= 1
-                if let Some(no_e) = opt_no {
-                    emit_line(mut em, "else")
-                    em.indent += 1
-                    let _ = emit_expr(m, c, plan, mut em, no_e, mut lines)?
-                    if c.types[int.widen(no_e.index)] != types.NEVER {
-                        emit_line(mut em, "pure ()")
-                    }
-                    em.indent -= 1
-                }
-                return Ok("()")
-            }
-            emit_line(mut em, "let \(tmp) : \(lty) ← if \(cv) then do")
-            em.indent += 1
-            let yv = emit_expr(m, c, plan, mut em, yes_e, mut lines)?
-            if c.types[int.widen(yes_e.index)] != types.NEVER {
-                emit_line(mut em, "pure (\(yv))")
-            }
-            em.indent -= 1
-            emit_line(mut em, "else do")
-            em.indent += 1
-            if let Some(no_e) = opt_no {
-                let nv = emit_expr(m, c, plan, mut em, no_e, mut lines)?
-                if c.types[int.widen(no_e.index)] != types.NEVER {
-                    emit_line(mut em, "pure (\(nv))")
-                }
-            } else {
-                emit_line(mut em, "pure ()")
-            }
-            em.indent -= 1
-            Ok(take tmp)
+        If(condition: cond, yes: yes, no: no, ..) => {
+            emit_if(m, c, plan, mut em, e, cond, yes, no)
         },
-        Block(stmts: ss, tail: opt_tail, ..) => {
-            for i in check.low(ss) .. check.high(ss) {
-                match m.stmts[i] {
-                    Let(name: tok, mutable: is_mut, value: v_e, ..) => {
-                        let vv = emit_expr(m, c, plan, mut em, v_e, mut lines)?
-                        let lid = c.binds[i]
-                        if lid != check.NONE {
-                            let mut_flag = is_mut
-                                || c.local_binding[int.widen(lid)] != check.Immutable
-                            let vname = local_var_name(m, mut em, lid, tok, mut_flag)
-                            if mut_flag {
-                                emit_line(mut em, "let mut \(vname) := \(vv)")
-                            } else {
-                                emit_line(mut em, "let \(vname) := \(vv)")
-                            }
-                        }
-                    },
-                    Eval(v_e) => {
-                        let _ = emit_expr(m, c, plan, mut em, v_e, mut lines)?
-                    },
-                    Assign(op: op, target: tgt_e, value: val_e, ..) => {
-                        let path = eval_place_path(m, c, plan, mut em, tgt_e, mut lines)?
-                        let rv = emit_expr(m, c, plan, mut em, val_e, mut lines)?
-                        if op == source.syntax.SET {
-                            write_place_path(m, c, plan, mut em, path, rv)
-                        } else {
-                            let old = read_place_path(m, c, plan, mut em, clone(path))
-                            let next = emit_binary_op(mut em, compound_to_binary_op(op), old, rv)
-                            write_place_path(m, c, plan, mut em, path, next)
-                        }
-                    },
-                }
-            }
-            if let Some(tail_e) = opt_tail {
-                emit_expr(m, c, plan, mut em, tail_e, mut lines)
-            } else {
-                Ok("()")
-            }
-        },
-        Return(value: opt_v, ..) => {
-            let v = if let Some(ve) = opt_v {
-                emit_expr(m, c, plan, mut em, ve, mut lines)?
-            } else {
-                "()"
+        Block(stmts: ss, tail: t, ..) => emit_block(m, c, plan, mut em, ss, t),
+        Return(value: ov, ..) => {
+            let v = match ov {
+                Some(x) => emit_expr(m, c, plan, mut em, x)?,
+                None => "()",
             }
             emit_return_val(mut em, v)
             Ok("()")
         },
-        Break(value: opt_v, ..) => {
-            let v = if let Some(ve) = opt_v {
-                emit_expr(m, c, plan, mut em, ve, mut lines)?
-            } else {
-                "()"
+        Break(value: ov, ..) => {
+            let v = match ov {
+                Some(x) => emit_expr(m, c, plan, mut em, x)?,
+                None => "()",
             }
-            let n = list.len(em.loop_stack)
-            if n == 0 {
-                return Error(refuse_expr(m, mut lines, e, "break", "break outside loop"))
+            let line = match list.last(em.loops) {
+                Some(RunLoop(state)) => "return .brk \(v) \(state_text(em, state))",
+                Some(ForLoop) | None => "break",
             }
-            match em.loop_stack[n - 1] {
-                ForLoop => emit_line(mut em, "break"),
-                RunLoop(state_locals: sl, has_refusals: hr) => {
-                    let st_expr = state_tuple_expr(em, sl, hr)
-                    emit_line(mut em, "return .brk (\(v)) (\(st_expr))")
-                },
-            }
+            emit_line(mut em, line)
+            em.dead = true
             Ok("()")
         },
         Continue(..) => {
-            let n = list.len(em.loop_stack)
-            if n == 0 {
-                return Error(refuse_expr(m, mut lines, e, "continue", "continue outside loop"))
+            let line = match list.last(em.loops) {
+                Some(RunLoop(state)) => "return .cont \(state_text(em, state))",
+                Some(ForLoop) | None => "continue",
             }
-            match em.loop_stack[n - 1] {
-                ForLoop => emit_line(mut em, "continue"),
-                RunLoop(state_locals: sl, has_refusals: hr) => {
-                    let st_expr = state_tuple_expr(em, sl, hr)
-                    emit_line(mut em, "return .cont (\(st_expr))")
-                },
-            }
+            emit_line(mut em, line)
+            em.dead = true
             Ok("()")
         },
-        For(pattern: pat, iter: iter_e, body: body_e, ..) => {
-            let itv = emit_expr(m, c, plan, mut em, iter_e, mut lines)?
-            let it_ty = unwrap_view_box(c, c.types[int.widen(iter_e.index)])
-            let list_expr = if let types.InlineOf(..) = c.tys[int.widen(it_ty)] {
-                "(Hirsel.Model.inlineAsList \(itv))"
+        For(pattern: pat, iter: iter, body: body, ..) => {
+            let v = emit_expr(m, c, plan, mut em, iter)?
+            let items = if is_inline_ty(c, expr_ty(c, iter)) {
+                emit_let(mut em, "Hirsel.Model.inlineAsList \(v)")
             } else {
-                clone(itv)
+                take v
             }
-            let el_var = fresh_tmp(mut em)
-            emit_line(mut em, "for \(el_var) in \(list_expr) do")
+            let outer = em.dead
+            let shapes = lower_pat(m, c, plan, mut em, pat, None, false, false)
+            emit_line(mut em, "for \(shapes[0].parts[0]) in \(items) do")
             em.indent += 1
-            list.push(mut em.loop_stack, ForLoop)
-            emit_irrefutable_pat_bind(m, c, plan, mut em, el_var, pat)
-            let _ = emit_expr(m, c, plan, mut em, body_e, mut lines)?
-            let _ = list.pop(mut em.loop_stack)
+            list.push(mut em.loops, ForLoop)
+            open_binds(mut em, shapes[0], None)
+            let _ = emit_expr(m, c, plan, mut em, body)?
+            emit_line(mut em, "pure ()")
+            let _ = list.pop(mut em.loops)
             em.indent -= 1
+            em.dead = outer
             Ok("()")
         },
-        While(condition: cond_e, body: body_e, ..) => {
-            let mut mutated: List[u32] = []
-            collect_mutated_locals(m, c, cond_e, mut mutated)
-            collect_mutated_locals(m, c, body_e, mut mutated)
-            let mut state_locals: List[u32] = []
-            for lid in em.declared_locals {
-                if list.contains(mutated, lid) {
-                    list.push(mut state_locals, lid)
-                }
-            }
-            let hr = em.uses_refusals
-            let init_expr = state_tuple_expr(em, clone(state_locals), hr)
-            let param_pat = state_tuple_pat(em, clone(state_locals), hr, "")
-            let out_pat = state_tuple_pat(em, clone(state_locals), hr, "_next")
-            let ret_var = fresh_tmp(mut em)
-            emit_line(mut em, "match ← Hirsel.Model.runLoop (fun \(param_pat) => do")
-            em.indent += 1
-            for lid in state_locals {
-                let vn = lookup_local(em, lid)
-                emit_line(mut em, "let mut \(vn) := \(vn)")
-            }
-            if hr {
-                emit_line(mut em, "let mut h_refusals := h_refusals")
-            }
-            list.push(
-                mut em.loop_stack,
-                RunLoop(state_locals: clone(state_locals), has_refusals: hr),
-            )
-            let cv = emit_expr(m, c, plan, mut em, cond_e, mut lines)?
-            emit_line(mut em, "if !(\(cv)) then")
-            em.indent += 1
-            let brk_st = state_tuple_expr(em, clone(state_locals), hr)
-            emit_line(mut em, "return .brk () (\(brk_st))")
-            em.indent -= 1
-            let _ = emit_expr(m, c, plan, mut em, body_e, mut lines)?
-            let cont_st = state_tuple_expr(em, clone(state_locals), hr)
-            if c.types[int.widen(body_e.index)] != types.NEVER {
-                emit_line(mut em, "pure (.cont (\(cont_st)))")
-            }
-            let _ = list.pop(mut em.loop_stack)
-            em.indent -= 1
-            emit_line(mut em, ") (\(init_expr)) with")
-            emit_line(mut em, "| .inl ((), \(out_pat)) =>")
-            em.indent += 1
-            for lid in state_locals {
-                let vn = lookup_local(em, lid)
-                emit_line(mut em, "\(vn) := \(vn)_next")
-            }
-            if hr {
-                emit_line(mut em, "h_refusals := h_refusals_next")
-            }
-            if list.is_empty(state_locals) && !hr {
-                emit_line(mut em, "pure ()")
-            }
-            em.indent -= 1
-            emit_line(mut em, "| .inr \(ret_var) =>")
-            em.indent += 1
-            emit_packed_return(mut em, ret_var)
-            em.indent -= 1
-            Ok("()")
+        While(condition: cond, body: body, ..) => {
+            emit_loop(m, c, plan, mut em, e, Some(cond), body)
         },
-        Loop(body: body_e, ..) => {
-            let mut mutated: List[u32] = []
-            collect_mutated_locals(m, c, body_e, mut mutated)
-            let mut state_locals: List[u32] = []
-            for lid in em.declared_locals {
-                if list.contains(mutated, lid) {
-                    list.push(mut state_locals, lid)
-                }
-            }
-            let hr = em.uses_refusals
-            let init_expr = state_tuple_expr(em, clone(state_locals), hr)
-            let param_pat = state_tuple_pat(em, clone(state_locals), hr, "")
-            let out_pat = state_tuple_pat(em, clone(state_locals), hr, "_next")
-            let brk_var = fresh_tmp(mut em)
-            let ret_var = fresh_tmp(mut em)
-            let res_tmp = fresh_tmp(mut em)
-            let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-            emit_line(
-                mut em, "let \(res_tmp) : \(lty) ← match ← Hirsel.Model.runLoop (fun \(param_pat) => do",
-            )
-            em.indent += 1
-            for lid in state_locals {
-                let vn = lookup_local(em, lid)
-                emit_line(mut em, "let mut \(vn) := \(vn)")
-            }
-            if hr {
-                emit_line(mut em, "let mut h_refusals := h_refusals")
-            }
-            list.push(
-                mut em.loop_stack,
-                RunLoop(state_locals: clone(state_locals), has_refusals: hr),
-            )
-            let _ = emit_expr(m, c, plan, mut em, body_e, mut lines)?
-            let cont_st = state_tuple_expr(em, clone(state_locals), hr)
-            if c.types[int.widen(body_e.index)] != types.NEVER {
-                emit_line(mut em, "pure (.cont (\(cont_st)))")
-            }
-            let _ = list.pop(mut em.loop_stack)
-            em.indent -= 1
-            emit_line(mut em, ") (\(init_expr)) with")
-            emit_line(mut em, "| .inl (\(brk_var), \(out_pat)) =>")
-            em.indent += 1
-            for lid in state_locals {
-                let vn = lookup_local(em, lid)
-                emit_line(mut em, "\(vn) := \(vn)_next")
-            }
-            if hr {
-                emit_line(mut em, "h_refusals := h_refusals_next")
-            }
-            emit_line(mut em, "pure (\(brk_var))")
-            em.indent -= 1
-            emit_line(mut em, "| .inr \(ret_var) =>")
-            em.indent += 1
-            emit_packed_return(mut em, ret_var)
-            em.indent -= 1
-            Ok(take res_tmp)
+        Loop(body: body, ..) => emit_loop(m, c, plan, mut em, e, None, body),
+        Try(value: x, ..) => emit_try(m, c, plan, mut em, e, x, None),
+        TryMap(value: x, param: p, mapper: f, ..) => {
+            emit_try(m, c, plan, mut em, e, x, Some((p, f)))
         },
-        Try(value: v_e, ..) => {
-            let vv = emit_expr(m, c, plan, mut em, v_e, mut lines)?
-            let vty = unwrap_view_box(c, c.types[int.widen(v_e.index)])
-            let ok_tmp = fresh_tmp(mut em)
-            let err_tmp = fresh_tmp(mut em)
-            let out_tmp = fresh_tmp(mut em)
-            if let types.OptionOf(..) | types.OptionViewOf(..) = c.tys[int.widen(vty)] {
-                emit_line(mut em, "let \(out_tmp) ← match \(vv) with")
-                emit_line(mut em, "| some \(ok_tmp) => pure \(ok_tmp)")
-                emit_line(mut em, "| none => do")
-                em.indent += 1
-                emit_return_val(mut em, "Option.none")
-                em.indent -= 1
-            } else if let types.ResultOf(..) = c.tys[int.widen(vty)] {
-                emit_line(mut em, "let \(out_tmp) ← match \(vv) with")
-                emit_line(mut em, "| .ok \(ok_tmp) => pure \(ok_tmp)")
-                emit_line(mut em, "| .error \(err_tmp) => do")
-                em.indent += 1
-                emit_return_val(mut em, "Except.error \(err_tmp)")
-                em.indent -= 1
-            } else {
-                return Error(refuse_expr(m, mut lines, e, "try", "unexpected ? operand type"))
-            }
-            Ok(take out_tmp)
-        },
-        TryMap(value: v_e, param: ptok, mapper: mp_e, ..) => {
-            let vv = emit_expr(m, c, plan, mut em, v_e, mut lines)?
-            let vty = unwrap_view_box(c, c.types[int.widen(v_e.index)])
-            let ok_tmp = fresh_tmp(mut em)
-            let err_tmp = fresh_tmp(mut em)
-            let out_tmp = fresh_tmp(mut em)
-            let is_opt = if let types.OptionOf(..)
-                | types.OptionViewOf(..) = c.tys[int.widen(vty)] {
-                true
-            } else {
-                false
-            }
-            emit_line(mut em, "let \(out_tmp) ← match \(vv) with")
-            if is_opt {
-                emit_line(mut em, "| some \(ok_tmp) => pure \(ok_tmp)")
-                emit_line(mut em, "| none => do")
-            } else {
-                emit_line(mut em, "| .ok \(ok_tmp) => pure \(ok_tmp)")
-                emit_line(mut em, "| .error \(err_tmp) => do")
-            }
-            em.indent += 1
-            let mp_at: u64 = int.widen(mp_e.index)
-            let mapped = if c.kind[mp_at] == check.MAPPED_VARIANT {
-                let ctor = variant_ctor_name(m, c, plan, c.types[mp_at], c.target[mp_at])
-                if is_opt {
-                    ctor
-                } else {
-                    "(\(ctor) \(err_tmp))"
-                }
-            } else if check.mapper_path(m, mp_e, c.kind[mp_at]) {
-                let f_idx: u64 = int.widen(c.target[mp_at])
-                let fname = map_str_req(plan.fn_names, f_idx)
-                let callee_refusals = map_bool_get(plan.fn_refusals, f_idx, false)
-                let mt = fresh_tmp(mut em)
-                let arg_s = if is_opt {
-                    "()"
-                } else {
-                    clone(err_tmp)
-                }
-                if callee_refusals {
-                    let rt = fresh_tmp(mut em)
-                    emit_line(mut em, "let (\(mt), \(rt)) ← \(fname) \(arg_s) h_refusals")
-                    emit_line(mut em, "h_refusals := \(rt)")
-                } else {
-                    emit_line(mut em, "let \(mt) ← \(fname) \(arg_s)")
-                }
-                mt
-            } else {
-                let lid = target
-                if lid != check.NONE {
-                    let vn = local_var_name(m, mut em, lid, ptok, false)
-                    if is_opt {
-                        emit_line(mut em, "let \(vn) := ()")
-                    } else {
-                        emit_line(mut em, "let \(vn) := \(err_tmp)")
-                    }
-                }
-                emit_expr(m, c, plan, mut em, mp_e, mut lines)?
-            }
-            emit_return_val(mut em, "Except.error (\(mapped))")
-            em.indent -= 1
-            Ok(take out_tmp)
-        },
-        Match(subject: subj_e, arms: arms_r, ..) => {
-            let sv = emit_expr(m, c, plan, mut em, subj_e, mut lines)?
-            let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut lines)?
-            let slot = fresh_tmp(mut em)
-            emit_line(mut em, "let mut \(slot) : Option (\(lty)) := none")
-            for i in check.low(arms_r) .. check.high(arms_r) {
-                let arm = view m.arms[i]
-                emit_line(mut em, "if \(slot).isNone then")
-                em.indent += 1
-                emit_pat_match_and_run(
-                    m,
-                    c,
-                    plan,
-                    mut em,
-                    clone(sv),
-                    arm.pattern,
-                    arm.guard,
-                    arm.body,
-                    clone(slot),
-                    mut lines,
-                )?;
-                em.indent -= 1
-            }
-            if ty == types.NEVER {
-                emit_line(mut em, "throw Hirsel.Model.Cause.fail")
-                return Ok("()")
-            }
-            let out_tmp = fresh_tmp(mut em)
-            emit_line(
-                mut em, "let \(out_tmp) ← match \(slot) with | some _v => pure _v | none => throw Hirsel.Model.Cause.fail",
-            )
-            Ok(take out_tmp)
+        Match(subject: subj, arms: arms, token: t) => {
+            emit_match(m, c, plan, mut em, e, subj, arms, t)
         },
         Closure(..)
             | Format(..)
@@ -2774,6 +2768,8 @@ fn emit_expr(
             | RegionBlock(..)
             | SizeOf(..)
             | Unset(..)
-            | Entered(..) => Error(refuse_expr(m, mut lines, e, "expr", "unsupported expression")),
+            | Entered(
+                ..,
+            ) => Error(refuse_expr(m, mut em.lines, e, "expr", "unsupported expression")),
     }
 }
