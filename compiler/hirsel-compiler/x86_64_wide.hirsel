@@ -442,15 +442,40 @@ fn wide_tail(p: machine.Plan, b: u64, k: u64) -> Option[(List[machine.Op], u64)]
     Some((take out, b + 1))
 }
 
-// The words a path has put in registers, and the two it last compared.
+// The words a path has put in registers, and the two it last compared. A word is a number, or a
+// number past what the register beside it holds.
 type WideKnown {
-    regs: Inline[Option[u64], 16],
+    regs: Inline[Option[(u8, u64)], 16],
     flags: Option[(u64, u64)],
 }
 
 fn wide_word(k: WideKnown, r: u8) -> Option[u64] {
+    let (b, n) = if r < 16 {
+        k.regs[int.widen(r)]?
+    } else {
+        return None
+    }
+    if b == machine.NO_REG {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn wide_past(k: WideKnown, r: u8) -> Option[(u8, u64)] {
     if r < 16 {
-        k.regs[int.widen(r)]
+        Some(option.unwrap_or(k.regs[int.widen(r)], (r, 0)))
+    } else {
+        None
+    }
+}
+
+fn wide_add(a: (u8, u64), b: (u8, u64)) -> Option[(u8, u64)] {
+    let sum = int.wrapping_add(a.1, b.1)
+    if b.0 == machine.NO_REG {
+        Some((a.0, sum))
+    } else if a.0 == machine.NO_REG {
+        Some((b.0, sum))
     } else {
         None
     }
@@ -460,32 +485,41 @@ fn wide_signed(n: i32) -> u64 {
     int.truncate(int.widen::[i32, i64](n))
 }
 
-fn wide_sum(k: WideKnown, x: machine.Sum) -> Option[u64] {
-    let mut sum = wide_signed(x.offset)
+fn wide_sum(k: WideKnown, x: machine.Sum) -> Option[(u8, u64)] {
+    let mut sum = (machine.NO_REG, wide_signed(x.offset))
     if x.base != machine.NO_REG {
-        sum = int.wrapping_add(sum, wide_word(k, x.base)?)
+        sum = wide_add(sum, wide_past(k, x.base)?)?
     }
     if x.index != machine.NO_REG {
-        sum = int.wrapping_add(sum, wide_word(k, x.index)? << int.widen(x.shift))
+        let index = if x.shift == 0 {
+            wide_past(k, x.index)?
+        } else {
+            (machine.NO_REG, wide_word(k, x.index)? << int.widen(x.shift))
+        }
+        sum = wide_add(sum, index)?
     }
     Some(sum)
 }
 
 fn wide_learn(mut k: WideKnown, status: u64, o: machine.Op) {
-    let mut v: Option[u64] = None
+    let mut v: Option[(u8, u64)] = None
     if let machine.Imm(bits: n, ..) = o {
-        v = Some(n)
+        v = Some((machine.NO_REG, n))
     } else if let machine.Move(src: machine.Reg(s), ..) = o {
-        v = wide_word(k, s)
+        v = wide_past(k, s)
     } else if let machine.Address(at: x, ..) = o {
         v = wide_sum(k, x)
     } else if let machine.ArithImm(op: machine.Add, dst: d, imm: n) = o {
-        if let Some(x) = wide_word(k, d) {
-            v = Some(int.wrapping_add(x, wide_signed(n)))
+        if let Some(x) = wide_past(k, d) {
+            v = wide_add(x, (machine.NO_REG, wide_signed(n)))
+        }
+    } else if let machine.Arith(op: machine.Add, dst: d, src: s) = o {
+        if let (Some(x), Some(y)) = (wide_past(k, d), wide_past(k, s)) {
+            v = wide_add(x, y)
         }
     } else if let machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) = o && n < 64 {
         if let Some(x) = wide_word(k, d) {
-            v = Some(x << int.widen(n))
+            v = Some((machine.NO_REG, x << int.widen(n)))
         }
     }
     if let machine.CmpImm(left: l, imm: n) = o {
@@ -504,9 +538,20 @@ fn wide_learn(mut k: WideKnown, status: u64, o: machine.Op) {
         k.flags = None
     }
     let (_, defs) = op_effect(status, [o], 0)
+    let mut wrote = defs
     for r in 0u8 .. 16 {
-        if wide_writes(o, r) || defs >> int.widen(r) & 1 != 0 {
-            k.regs[int.widen(r)] = v
+        if wide_writes(o, r) {
+            wrote = wrote | 1 << int.widen(r)
+        }
+    }
+    if let Some((b, _)) = v && b < 16 && wrote >> int.widen(b) & 1 != 0 {
+        v = None
+    }
+    for r in 0u64 .. 16 {
+        if wrote >> r & 1 != 0 {
+            k.regs[r] = v
+        } else if let Some((b, _)) = k.regs[r] && b < 16 && wrote >> int.widen(b) & 1 != 0 {
+            k.regs[r] = None
         }
     }
 }
@@ -534,11 +579,17 @@ fn wide_decides(k: WideKnown, c: machine.Cond) -> Option[bool] {
 fn wide_near(k: WideKnown, x: machine.Sum) -> machine.Sum {
     let mut y = machine.Sum(base: x.base, index: machine.NO_REG, shift: 0, offset: 0)
     let mut sum = wide_signed(x.offset)
-    if let Some(n) = wide_word(k, x.index) && x.base < 16 {
+    if let Some((b, n)) = wide_sum(k, x) && b < 16 {
+        y.base = b
+        sum = n
+    } else if let Some(n) = wide_word(k, x.index) && x.base < 16 {
         sum = int.wrapping_add(sum, n << int.widen(x.shift))
     } else if let Some(n) = wide_word(k, x.base) && x.index < 16 && x.shift == 0 {
         sum = int.wrapping_add(sum, n)
         y.base = x.index
+    } else if let Some((b, n)) = wide_past(k, x.base) && b < 16 {
+        y = machine.Sum(base: b, index: x.index, shift: x.shift, offset: 0)
+        sum = int.wrapping_add(sum, n)
     } else {
         return x
     }
@@ -588,6 +639,7 @@ fn wide_prune(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                 let changes = sets_flags(o)
                 let pure = if let machine.Imm(..)
                     | machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
+                    | machine.Arith(..)
                     | machine.ArithImm(..)
                     | machine.ShiftImm(..)
                     | machine.Address(..)
@@ -1511,8 +1563,12 @@ fn wide_float_half(h: WideHalf, wide: bool) -> bool {
 
 fn wide_parts(w: WideLoop, lo: u64, hi: u64) -> Option[(WideOp, Inline[(u64, u64), 3])] {
     let none = (NO_YMM, NO_YMM)
-    if let OpHalf(op, None, a, _) = w.halves[lo]
-        && (op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64) {
+    if let OpHalf(
+        op,
+        None,
+        a,
+        _,
+    ) = w.halves[lo] && (op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64) {
         if let OpHalf(other, None, c, _) = w.halves[hi] && other == op {
             return Some((WidePack(op, None), [(a, c), (a, c), none]))
         }
@@ -1520,8 +1576,14 @@ fn wide_parts(w: WideLoop, lo: u64, hi: u64) -> Option[(WideOp, Inline[(u64, u64
             return Some((WidePack(op, None), [(a, hi), (a, hi), none]))
         }
     }
-    if let OpHalf(op, None, c, _) = w.halves[hi]
-        && (op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64)
+    if let OpHalf(
+        op,
+        None,
+        c,
+        _,
+    ) = w.halves[
+        hi
+    ] && (op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64)
         && wide_float_half(w.halves[lo], op == machine.PackCanonicalF64) {
         return Some((WidePack(op, None), [(lo, c), (lo, c), none]))
     }
@@ -1723,12 +1785,13 @@ fn wide_frame(ops: List[machine.Op], slots: List[u64]) -> bool {
             }
         }
         for o in view ops {
-            if let machine.LoadAt(at: x, ..)
+            if let machine.LoadAt(at: x, width: n, ..)
                 | machine.StoreAt(
                     at: x,
+                    width: n,
                     ..,
                 ) = o && (x.base == machine.RBP || x.index == machine.RBP) {
-                if x.index != machine.NO_REG || meets_slot(int.widen(x.offset), 16, s) {
+                if x.index != machine.NO_REG || meets_slot(int.widen(x.offset), int.widen(n), s) {
                     return false
                 }
             }
@@ -2197,7 +2260,7 @@ fn wide_rows(
             | machine.LoadPack(..)
             | machine.FloatAt(..) = o {
             read = true
-        } else if let machine.StoreAt(at: x, width: width, ..) = o && wide_place(x) == None {
+        } else if let machine.StoreAt(at: x, width: width, ..) = o && wide_row(o) == None {
             if !wide_local_store(w.events, e, x, width, rows, slots) {
                 return ([], false)
             }
@@ -3558,11 +3621,10 @@ fn wide_pairs(mut w: WideLoop, lives: List[u64], restore: bool) -> Option[()] {
             WideStore(_, l, h)
                 | WideMask(_, _, l, h)
                 | WideAny(l, h) => (ir.map_get(w.pairs, (l, h))?, 0u8),
-            WideKeep(_, h) | WideSave(_, h) | WideWord(_, _, h) | WidePart(_, _, h) => wide_find(
-                w,
-                h,
-                e,
-            )?,
+            WideKeep(_, h)
+                | WideSave(_, h)
+                | WideWord(_, _, h)
+                | WidePart(_, _, h) => wide_find(w, h, e)?,
         }
         list.push(mut w.drains, found)
     }
