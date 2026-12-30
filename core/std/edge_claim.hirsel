@@ -9,6 +9,193 @@
 // public prefix may not sit at or beneath a private one, which would deny the
 // paths it claims. A private prefix beneath a public one denies only its subtree.
 
+const HIGH_NIBBLES: Inline[u8, 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+// 0 = invalid, 1 = digit, 2 = lower alpha, 3 = upper alpha, 4 = '-', 5 = '.'.
+const NAME_CLASS: Inline[u8, 256] = name_class_table()
+
+const NAME_NIBBLES: Inline[u8, 16] = name_nibbles()
+
+// 0 = forbidden, 1 = plain, 2 = '/', 3 = '%'.
+const PATH_CLASS: Inline[u8, 256] = path_class_table()
+
+const PATH_PLAIN_NIBBLES: Inline[u8, 16] = path_plain_nibbles()
+
+fn name_class_table() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 128 {
+        let b: u8 = int.truncate(i)
+        if b >= b'0' && b <= b'9' {
+            map[i] = 1
+        } else if b >= b'a' && b <= b'z' {
+            map[i] = 2
+        } else if b >= b'A' && b <= b'Z' {
+            map[i] = 3
+        } else if b == b'-' {
+            map[i] = 4
+        } else if b == b'.' {
+            map[i] = 5
+        }
+    }
+    map
+}
+
+fn name_nibbles() -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    let classes = name_class_table()
+    for b in 0u8 .. 128 {
+        if classes[b] != 0 {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn path_class_table() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [0; 256]
+    for i in 33u64 .. 127 {
+        let b: u8 = int.truncate(i)
+        if b == b'#' || b == b'?' || b == b'\\' {
+            map[i] = 0
+        } else if b == b'/' {
+            map[i] = 2
+        } else if b == b'%' {
+            map[i] = 3
+        } else {
+            map[i] = 1
+        }
+    }
+    map
+}
+
+fn path_plain_nibbles() -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    let classes = path_class_table()
+    for b in 0u8 .. 128 {
+        if classes[b] == 1 || classes[b] == 2 {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn outside(v: Simd[u8, 16], low: Simd[u8, 16]) -> u64 noalloc {
+    let high: Simd[u8, 16] = simd.from(HIGH_NIBBLES)
+    let held = simd.swizzle(low, v & simd.splat(15)) & simd.swizzle(high, v >> 4)
+    simd.bitmask(simd.eq(held, simd.splat(0)))
+}
+
+// 0 = invalid, 1 = valid lowercase DNS, 2 = valid DNS with uppercase, 3 = IPv4 literal.
+fn check_dns_suffix(name: String, raw: Bytes, lo: u64, n: u64) -> u8 noalloc {
+    if lo >= n {
+        return 0
+    }
+    if raw[lo] == b'.' || raw[lo] == b'-' || raw[n - 1] == b'.' || raw[n - 1] == b'-' {
+        return 0
+    }
+    if n - lo >= 16 {
+        let low: Simd[u8, 16] = simd.from(NAME_NIBBLES)
+        let dot_vec: Simd[u8, 16] = simd.splat(b'.')
+        let hyp_vec: Simd[u8, 16] = simd.splat(b'-')
+        let mask60: Simd[u8, 16] = simd.splat(0x60)
+        let eq40: Simd[u8, 16] = simd.splat(0x40)
+        let mut i = lo
+        let mut label_start = lo
+        let mut prev_dot = 0u64
+        let mut prev_hyp = 0u64
+        let mut upper = 0u64
+        while i + 16 <= n {
+            let v: Simd[u8, 16] = list.lanes(raw, i)
+            if outside(v, low) != 0 {
+                return 0
+            }
+            let d = simd.bitmask(simd.eq(v, dot_vec))
+            let h = simd.bitmask(simd.eq(v, hyp_vec))
+            let d_shift = (d << 1) | prev_dot
+            let h_shift = (h << 1) | prev_hyp
+            if ((d_shift & (d | h)) | (h_shift & d)) != 0 {
+                return 0
+            }
+            upper |= simd.bitmask(simd.eq(v & mask60, eq40))
+            if d != 0 {
+                let first_dot = i + int.widen(int.trailing_zeros(d))
+                if first_dot - label_start > 63 {
+                    return 0
+                }
+                label_start = i + 64 - int.widen(int.leading_zeros(d))
+            } else if i + 16 - label_start > 63 {
+                return 0
+            }
+            prev_dot = d >> 15
+            prev_hyp = h >> 15
+            i += 16
+        }
+        if i < n {
+            let tail = n - 16
+            let v: Simd[u8, 16] = list.lanes(raw, tail)
+            if outside(v, low) != 0 {
+                return 0
+            }
+            let d = simd.bitmask(simd.eq(v, dot_vec))
+            let h = simd.bitmask(simd.eq(v, hyp_vec))
+            if (((d << 1) & (d | h)) | ((h << 1) & d)) != 0 {
+                return 0
+            }
+            upper |= simd.bitmask(simd.eq(v & mask60, eq40))
+            let d_new = d >> (i - tail)
+            if d_new != 0 {
+                let first_dot = i + int.widen(int.trailing_zeros(d_new))
+                if first_dot - label_start > 63 {
+                    return 0
+                }
+                label_start = i + 64 - int.widen(int.leading_zeros(d_new))
+            }
+        }
+        if n - label_start > 63 {
+            return 0
+        }
+        return if upper != 0 {
+            2
+        } else {
+            1
+        }
+    }
+    let classes = view NAME_CLASS
+    let mut prev: u8 = 0
+    let mut has_upper = false
+    let mut only_digit_dot = true
+    for i in lo .. n {
+        let cls = classes[raw[i]]
+        if cls == 0 {
+            return 0
+        }
+        if cls == 5 {
+            if prev >= 4 {
+                return 0
+            }
+        } else {
+            if cls == 4 && prev == 5 {
+                return 0
+            }
+            if cls == 3 {
+                has_upper = true
+            }
+            if cls != 1 {
+                only_digit_dot = false
+            }
+        }
+        prev = cls
+    }
+    if only_digit_dot && n - lo >= 7 && result.is_ok(net.parse_ip(string.slice(name, lo, n))) {
+        return 3
+    }
+    if has_upper {
+        2
+    } else {
+        1
+    }
+}
+
 /// How a certificate authority proves control of a name.
 pub type EdgeChallenge: key + send = Http01 | TlsAlpn01 | Dns01
 
@@ -100,12 +287,13 @@ fn path_set_conflicts(set: HttpPathSet, path: String, private: bool) -> bool {
         let n = list.len(raw)
         let mut k = 1u64
         while k < n {
-            if raw[k] == b'/' {
-                if let Some(true) = map.get(set.paths, string.slice(path, 0, k)) {
-                    return true
-                }
+            let Some(slash) = list.find_byte(raw, k, n, b'/') else {
+                break
             }
-            k += 1
+            if let Some(true) = map.get(set.paths, string.slice(path, 0, slash)) {
+                return true
+            }
+            k = slash + 1
         }
         return false
     }
@@ -148,16 +336,45 @@ fn route_score(prefix: Option[String]) -> u64 noalloc {
 
 fn validate_name(named: EdgeClaimName) -> Result[String, EdgeRouteError] {
     let name = view named.name
-    if let Ok(_) = net.parse_ip(name) {
-        if named.challenge == Dns01 {
-            return Error(EdgeChallengeForIp(string.from(name)))
-        }
-    } else if !name_valid(name) {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n == 0 || n > 253 {
         return Error(EdgeInvalidName(string.from(name)))
     }
-    let mut lower = string.from(name)
-    string.make_ascii_lower(mut lower)
-    Ok(take lower)
+    let lo: u64 = if n >= 2 && raw[0] == b'*' && raw[1] == b'.' {
+        2
+    } else {
+        0
+    }
+    let status = check_dns_suffix(name, raw, lo, n)
+    if status == 1 {
+        return Ok(string.from(name))
+    }
+    if status == 2 {
+        let mut lower = string.from(name)
+        string.make_ascii_lower(mut lower)
+        return Ok(take lower)
+    }
+    if status == 3 {
+        if lo == 0 {
+            if named.challenge == Dns01 {
+                return Error(EdgeChallengeForIp(string.from(name)))
+            }
+            return Ok(string.from(name))
+        }
+        return Error(EdgeInvalidName(string.from(name)))
+    }
+    if lo == 0 && n >= 2 && n <= 45 {
+        if let Ok(_) = net.parse_ip(name) {
+            if named.challenge == Dns01 {
+                return Error(EdgeChallengeForIp(string.from(name)))
+            }
+            let mut lower = string.from(name)
+            string.make_ascii_lower(mut lower)
+            return Ok(take lower)
+        }
+    }
+    Error(EdgeInvalidName(string.from(name)))
 }
 
 fn insert_or_merge_single(
@@ -461,25 +678,38 @@ pub fn claim_path(prefix: Option[String]) -> String {
 pub fn prefix_valid(prefix: Option[String]) -> bool {
     if let Some(path) = prefix {
         let raw = string.as_bytes(path)
-        return canonical_path(raw) && (list.len(raw) == 1 || raw[list.len(raw) - 1] != b'/')
+        let n = list.len(raw)
+        return (n == 1 || (n > 1 && raw[n - 1] != b'/')) && canonical_path(raw)
     }
     true
 }
 
-/// A canonical path starts with `/`, holds no fragment, query, backslash, control,
-/// space or non-ASCII byte, percent-encodes only bytes that need it, with uppercase
-/// hex digits, and has no empty, `.` or `..` segment.
-pub fn canonical_path(path: Bytes) -> bool {
-    let n = list.len(path)
-    if n == 0 || path[0] != b'/' {
-        return false
+fn dot_segments_ok(path: Bytes, n: u64, base: u64, slash_dot: u64) -> bool noalloc {
+    let mut mask = slash_dot
+    while mask != 0 {
+        let dot = base + int.widen(int.trailing_zeros(mask))
+        if dot + 1 == n || path[dot + 1] == b'/' {
+            return false
+        }
+        if path[dot + 1] == b'.' && (dot + 2 == n || path[dot + 2] == b'/') {
+            return false
+        }
+        mask = mask & (mask - 1)
     }
+    true
+}
+
+fn canonical_path_scalar(path: Bytes) -> bool {
+    let n = list.len(path)
+    let classes = view PATH_CLASS
     let mut at = 1u64
     let mut seg_start = 1u64
     let mut has_percent = false
     while at < n {
-        let c = path[at]
-        if c == b'/' {
+        let cls = classes[path[at]]
+        if cls == 1 {
+            at += 1
+        } else if cls == 2 {
             let seg_len = at - seg_start
             if seg_len == 0
                 || (seg_len == 1 && path[seg_start] == b'.')
@@ -488,12 +718,7 @@ pub fn canonical_path(path: Bytes) -> bool {
             }
             at += 1
             seg_start = at
-            continue
-        }
-        if c == b'#' || c == b'?' || c == b'\\' || c <= 32u8 || c >= 127u8 {
-            return false
-        }
-        if c == b'%' {
+        } else if cls == 3 {
             let Ok((byte, end)) = uri.decode_next(path, at, n) else {
                 return false
             }
@@ -510,7 +735,7 @@ pub fn canonical_path(path: Bytes) -> bool {
             has_percent = true
             at = end
         } else {
-            at += 1
+            return false
         }
     }
     let tail_len = n - seg_start
@@ -528,42 +753,85 @@ pub fn canonical_path(path: Bytes) -> bool {
     }
 }
 
-fn name_label_valid(label: String) -> bool {
-    if let Ok(_) = net.parse_ip(label) {
+/// A canonical path starts with `/`, holds no fragment, query, backslash, control,
+/// space or non-ASCII byte, percent-encodes only bytes that need it, with uppercase
+/// hex digits, and has no empty, `.` or `..` segment.
+pub fn canonical_path(path: Bytes) -> bool {
+    let n = list.len(path)
+    if n == 0 || path[0] != b'/' {
         return false
     }
-    let raw = string.as_bytes(label)
-    let mut width = 0u64
-    let mut last_hyphen = false
-    for b in raw {
-        if b == b'.' {
-            if width == 0 || last_hyphen {
+    if n >= 17 {
+        let low: Simd[u8, 16] = simd.from(PATH_PLAIN_NIBBLES)
+        let slash_vec: Simd[u8, 16] = simd.splat(b'/')
+        let dot_vec: Simd[u8, 16] = simd.splat(b'.')
+        let mut i = 1u64
+        let mut prev_slash = 1u64
+        while i + 16 <= n {
+            let v: Simd[u8, 16] = list.lanes(path, i)
+            let bad = outside(v, low)
+            if bad != 0 {
+                let pos = i + int.widen(int.trailing_zeros(bad))
+                if path[pos] != b'%' {
+                    return false
+                }
+                return canonical_path_scalar(path)
+            }
+            let s = simd.bitmask(simd.eq(v, slash_vec))
+            let d = simd.bitmask(simd.eq(v, dot_vec))
+            let s_shift = (s << 1) | prev_slash
+            if (s_shift & s) != 0 {
                 return false
             }
-            width = 0
-        } else {
-            let hyphen = b == b'-'
-            if width == 63
-                || (!(int.is_ascii_alpha(b) || int.is_ascii_digit(b)) && !(hyphen && width > 0)) {
+            let sd = s_shift & d
+            if sd != 0 && !dot_segments_ok(path, n, i, sd) {
                 return false
             }
-            width += 1
-            last_hyphen = hyphen
+            prev_slash = s >> 15
+            i += 16
         }
+        if i < n {
+            let tail = n - 16
+            let v: Simd[u8, 16] = list.lanes(path, tail)
+            let bad = outside(v, low)
+            if bad != 0 {
+                let pos = tail + int.widen(int.trailing_zeros(bad))
+                if path[pos] != b'%' {
+                    return false
+                }
+                return canonical_path_scalar(path)
+            }
+            let s = simd.bitmask(simd.eq(v, slash_vec))
+            let d = simd.bitmask(simd.eq(v, dot_vec))
+            let s_shift = s << 1
+            if (s_shift & s) != 0 {
+                return false
+            }
+            let sd = s_shift & d
+            if sd != 0 && !dot_segments_ok(path, n, tail, sd) {
+                return false
+            }
+        }
+        return true
     }
-    width > 0 && !last_hyphen
+    canonical_path_scalar(path)
 }
 
 /// A DNS name of at most 253 bytes, optionally `*.` and then letters, digits and
 /// inner hyphens in labels of 1 to 63 bytes. An IP literal is not a DNS name.
 pub fn name_valid(name: String) -> bool {
-    if list.len(string.as_bytes(name)) > 253 {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n == 0 || n > 253 {
         return false
     }
-    match string.strip_prefix(name, "*.") {
-        Some(suffix) => name_label_valid(suffix),
-        None => name_label_valid(name),
+    let lo: u64 = if n >= 2 && raw[0] == b'*' && raw[1] == b'.' {
+        2
+    } else {
+        0
     }
+    let status = check_dns_suffix(name, raw, lo, n)
+    status == 1 || status == 2
 }
 
 /// An address a relay may be reached on: any but the unspecified one.
@@ -1331,17 +1599,18 @@ pub fn select_site(site: EdgeSite, selected: List[String]) -> Result[List[String
             }
             let mut k = 1u64
             while k < plen {
-                if raw[k] == b'/' {
-                    let prefix = string.slice(path, 0, k)
-                    if let Some((sc, ri, pub_flag)) = map.get(chosen_by_path, prefix) {
-                        if better_match(sc, ri, best_score, best_route) {
-                            best_score = sc
-                            best_route = ri
-                            best_public = pub_flag
-                        }
+                let Some(slash) = list.find_byte(raw, k, plen, b'/') else {
+                    break
+                }
+                let prefix = string.slice(path, 0, slash)
+                if let Some((sc, ri, pub_flag)) = map.get(chosen_by_path, prefix) {
+                    if better_match(sc, ri, best_score, best_route) {
+                        best_score = sc
+                        best_route = ri
+                        best_public = pub_flag
                     }
                 }
-                k += 1
+                k = slash + 1
             }
             if best_score > 0 && best_public {
                 return Error(EdgeSiteWidens(
