@@ -6,6 +6,49 @@ fn kept_toolchain(plan: compiler_flags_core.NativePlan) -> Inline[u8, 32] {
     std.digest.domain_hash(b"hirsel.dedicated-functions.v1", raw)
 }
 
+type RecipeFunctions {
+    cache: Option[self_host.BuildCache],
+    scope: Bytes,
+    key: Bytes,
+}
+
+fn recipe_functions_scope() -> Bytes {
+    cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.recipe-functions.v1"))
+}
+
+fn recipe_functions_key(plan: compiler_flags_core.NativePlan) -> Bytes {
+    cache_auth.inline32_to_bytes(std.sha256.hash(cache_auth.inline32_to_bytes(kept_toolchain(plan))))
+}
+
+fn recipe_functions(d: Dir, t: Dir, plan: compiler_flags_core.NativePlan) -> RecipeFunctions waits {
+    let cache = if option.is_some(view plan.assembly) {
+        None
+    } else {
+        result.ok(self_host.cache_open_default(
+            d,
+            prepared_run.launcher(d, t),
+            None,
+            None,
+            true,
+        ))
+    }
+    RecipeFunctions(
+        cache: take cache,
+        scope: recipe_functions_scope(),
+        key: recipe_functions_key(plan),
+    )
+}
+
+fn read_recipe_functions(store: RecipeFunctions) -> Bytes waits {
+    let Some(cache) = view store.cache else {
+        return []
+    }
+    match self_host.cache_lookup_quiet(cache, clone(store.scope), clone(store.key)) {
+        Ok(Some((body, _))) => body,
+        Ok(None) | Error(_) => [],
+    }
+}
+
 fn assemble_stored(
     d: Dir,
     t: Dir,
@@ -16,6 +59,7 @@ fn assemble_stored(
     mut plan: compiler_flags_core.NativePlan,
     runtime: Option[String],
     mut picks: Option[native.RecipeCode],
+    functions: RecipeFunctions,
     save: scoped fn(u64, Bytes) waits,
 ) -> Result[packed.assemble_dedicated.RecipeImage, String] waits {
     if list.len(raw) < 8 || list.slice(raw, 0, 8) != b"HIRRECIP" {
@@ -79,15 +123,12 @@ fn assemble_stored(
         }
         Ok(Some(packed.assemble_dedicated.RecipeShell(image: take live, helper: None)))
     }
-    let identity = kept_toolchain(plan)
-    let path = sdk_web.plain_path(
-        "\(store)/reuse/\(std.digest.to_hex(packed.place_project.kept_storage_key()))",
-    )
     let old_kept = if option.is_none(picks) {
-        result.unwrap_or(read_any_file(d, path, packed.place_project.KEPT_LIMIT), [])
+        read_recipe_functions(functions)
     } else {
         []
     }
+    let identity = kept_toolchain(plan)
     let admitted = if plan.write_cache {
         admitted_recipes(d, prepared_run.launcher(d, t))
     } else {
@@ -103,7 +144,7 @@ fn assemble_stored(
                 ?=> |e| packed.assemble_dedicated.stored_refusal(e)
             return Ok(())
         }
-        let build = "assembly \(path)"
+        let build = "assembly \(root)"
         let mut seen = recall_bodies(admitted, build)
         let _ = packed.assemble_dedicated.admit_bodies(
             candidate,
@@ -140,13 +181,14 @@ fn assemble_stored(
 
 /// Builds the recipe `root` in `store`. Serves the assembly request of `plan`, and gives what
 /// came of it.
-pub fn built_recipe(
+fn built_recipe_with_functions(
     d: Dir,
     t: Dir,
     host_target: String,
     mut plan: compiler_flags_core.NativePlan,
     root: String,
     store: String,
+    functions: RecipeFunctions,
     save: scoped fn(u64, Bytes) waits,
 ) -> Result[(packed.assemble_dedicated.RecipeImage, Option[native.AssemblyOutcome]), String] waits {
     let runtime = match view plan.runtime {
@@ -184,26 +226,39 @@ pub fn built_recipe(
         mut plan,
         runtime,
         mut picks,
+        functions,
         save,
     )?
     Ok((take image, native.recipe_outcome(picks)?))
 }
 
-fn function_dir(d: Dir, store: String) -> Option[Dir] waits {
-    let path = sdk_web.plain_path("\(store)/reuse")
-    if let Some(rel) = sdk_web.beneath(d, path) {
-        let Ok(dir) = self_host.ensure_dir_all(d, rel) else {
-            return None
-        }
-        return Some(dir)
-    }
-    let Ok(parent) = prepared_run.writable_dir(store) else {
+pub fn built_recipe(
+    d: Dir,
+    t: Dir,
+    host_target: String,
+    mut plan: compiler_flags_core.NativePlan,
+    root: String,
+    store: String,
+    save: scoped fn(u64, Bytes) waits,
+) -> Result[(packed.assemble_dedicated.RecipeImage, Option[native.AssemblyOutcome]), String] waits {
+    let functions = recipe_functions(d, t, plan)
+    built_recipe_with_functions(
+        d,
+        t,
+        host_target,
+        mut plan,
+        root,
+        store,
+        functions,
+        save,
+    )
+}
+
+fn function_dir(functions: RecipeFunctions) -> Option[Dir] waits {
+    let Some(cache) = view functions.cache else {
         return None
     }
-    let Ok(dir) = self_host.ensure_dir_all(parent, "reuse") else {
-        return None
-    }
-    Some(dir)
+    result.ok(self_host.ensure_dir_all(cache.workspace, "\(cache.cache_rel)/tmp"))
 }
 
 fn serve_assemble_recipe(
@@ -218,10 +273,12 @@ fn serve_assemble_recipe(
     save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
 ) -> render.Output waits {
     let mut plan = take native
+    let functions = recipe_functions(d, t, plan)
+    let temp = function_dir(functions)
     let writing = plan.write_cache && option.is_none(plan.assembly)
     let mut store = function_file(
         if writing {
-            function_dir(d, store_dir)
+            temp
         } else {
             None
         },
@@ -231,7 +288,16 @@ fn serve_assemble_recipe(
             stage_functions(mut store, at, piece)
         }
     }
-    let mut output = match built_recipe(d, t, host_target, mut plan, recipe_root, store_dir, save) {
+    let mut output = match built_recipe_with_functions(
+        d,
+        t,
+        host_target,
+        mut plan,
+        recipe_root,
+        store_dir,
+        functions,
+        save,
+    ) {
         Ok(
             (built, assembly),
         ) => save_native(output_path, built.image, built.linked, plan, assembly, json, save_exe),
@@ -239,12 +305,35 @@ fn serve_assemble_recipe(
             msg,
         ) => compiler_flags_core.invalid_output("build", "execute", json, Some("request"), msg),
     }
-    let key = std.digest.to_hex(packed.place_project.kept_storage_key())
-    if !finish_functions(take store, key, output.status == 0) {
+    let key = std.hex.encode(functions.key)
+    let had_functions = option.is_some(view store.file)
+    let finished = finish_functions(take store, key, output.status == 0)
+    if !finished {
         string.push(
             mut output.err,
             "hirsel: could not save compiled functions for the next recipe build\n",
         )
+    }
+    if finished && had_functions && output.status == 0 {
+        if let (Some(cache), Some(dir)) = (view functions.cache, temp) {
+            let path = "\(cache.cache_rel)/tmp/\(key)"
+            let saved = match read_any_file(cache.workspace, path, packed.place_project.KEPT_LIMIT) {
+                Ok(body) => result.is_ok(self_host.cache_store(
+                    cache,
+                    clone(functions.scope),
+                    clone(functions.key),
+                    body,
+                )),
+                Error(_) => false,
+            }
+            let _ = std.file.remove(dir, key)
+            if !saved {
+                string.push(
+                    mut output.err,
+                    "hirsel: could not save compiled functions for the next recipe build\n",
+                )
+            }
+        }
     }
     take output
 }
