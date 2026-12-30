@@ -1148,7 +1148,7 @@ fn tx_delete_prefix_rollback(c: Clock) -> Result[(), Error] waits {
     close(take db)
 }
 
-type ReadSetScan = Visit | Each | Range | Entries | Lookup
+type ReadSetScan = Visit | Alone | Each | Range | Entries | Lookup
 
 type ReadSetEnd = Halt | Refuse | Raise | OverBudget
 
@@ -1156,6 +1156,14 @@ fn read_set_own_key(k: u64, _v: u64) -> Result[List[u64], Capacity] {
     let mut keys: List[u64] = list.new()
     list.push(mut keys, k)
     Ok(take keys)
+}
+
+fn scans_alone(kind: ReadSetScan) -> bool {
+    if let Alone = kind {
+        true
+    } else {
+        false
+    }
 }
 
 fn any_read_covers(reads: List[Read], key: Bytes) -> bool {
@@ -1168,16 +1176,21 @@ fn any_read_covers(reads: List[Read], key: Bytes) -> bool {
 }
 
 // Whether the scan goes on after its `seen`th row. Its first row also scans the empty
-// [5000, 5010) while the outer scan is open.
+// [5000, 5010) and the four rows of [1001, 1009) while the outer scan is open, unless `Alone`.
 fn read_set_row(
     tx: Tx,
     t: Table[u64, u64],
+    kind: ReadSetScan,
     seen: u64,
     limit: u64,
     end: ReadSetEnd,
 ) -> Result[bool, Error] {
-    if seen == 1 {
+    if seen == 1 && !scans_alone(kind) {
         visit_range(tx, t, Included(5000), Excluded(5010), visitor_must_refuse)??
+        let nested = scoped fn(_row: RowView[u64, u64]) -> Result[Visit, Error] {
+            Ok(Continue)
+        }
+        visit_range(tx, t, Included(1001), Excluded(1009), nested)??
     }
     if seen != limit {
         return Ok(true)
@@ -1220,17 +1233,17 @@ fn read_set_body(
                         fail("range visitor changed order or decoded the wrong row")
                     }
                     seen += 1
-                    read_set_row(tx, t, seen, limit, end)
+                    read_set_row(tx, t, kind, seen, limit, end)
                 },
             )??
             if exhausted != (seen < limit) {
                 fail("range visitor confused Stop with exhaustion")
             }
         },
-        Visit => {
+        Visit | Alone => {
             let visit = scoped fn(_row: RowView[u64, u64]) -> Result[Visit, Error] {
                 seen += 1
-                if read_set_row(tx, t, seen, limit, end)? {
+                if read_set_row(tx, t, kind, seen, limit, end)? {
                     Ok(Continue)
                 } else {
                     Ok(Stop)
@@ -1250,7 +1263,7 @@ fn read_set_body(
             }
             while let Some(_) = next_in(tx, mut rows)? forever {
                 seen += 1
-                if !read_set_row(tx, t, seen, limit, end)? {
+                if !read_set_row(tx, t, kind, seen, limit, end)? {
                     break
                 }
             }
@@ -1259,7 +1272,7 @@ fn read_set_body(
             let mut rows = entries(tx, ix, Included(lo), Excluded(hi))?
             while let Some(_) = next_entry(mut rows)? forever {
                 seen += 1
-                if !read_set_row(tx, t, seen, limit, end)? {
+                if !read_set_row(tx, t, kind, seen, limit, end)? {
                     break
                 }
             }
@@ -1268,7 +1281,7 @@ fn read_set_body(
             let mut rows = lookup(tx, ix, Included(lo), Excluded(hi))?
             while let Some(_) = next_indexed(mut rows)? forever {
                 seen += 1
-                if !read_set_row(tx, t, seen, limit, end)? {
+                if !read_set_row(tx, t, kind, seen, limit, end)? {
                     break
                 }
             }
@@ -1379,6 +1392,33 @@ fn scan_read_set_exact(c: Clock) -> Result[(), Error] waits {
             }
         }
     }
+    // The least memory a visitor gets through on leaves no room for scan state.
+    for (reverse, end) in [(false, Halt), (false, Raise), (true, Halt), (true, Raise)] {
+        let bounds = (99u64, 701u64, 237u64)
+        let mut finished = false
+        for step in 8u64 .. 1024 {
+            let env = (copy_env(t), copy_env(ix), Alone, reverse, bounds, end)
+            let Ok(take outcome) = (
+                bound bytes (8 * step) {
+                    look(r, s, None, env, read_set_body)
+                }
+            ) else {
+                fail("the visitor's budget was refused")
+            }
+            let reads = match (take outcome)? {
+                Seen(Seen(reads: take reads, ..)) => take reads,
+                Failed(_, take reads) => take reads,
+                store.Refused(..) => continue,
+                store.Stopped(..) => fail("the visitor has no step bound"),
+            }
+            check_read_set(reads, t.id, ix.id, Alone, reverse, bounds)
+            finished = true
+            break
+        }
+        if !finished {
+            fail("the visitor never got through")
+        }
+    }
     close(take db)
 }
 
@@ -1413,7 +1453,7 @@ fn check_read_set(
             passed += 1
         }
         let (table_seen, index_seen) = match kind {
-            Visit | Each | Range => (reached, false),
+            Visit | Alone | Each | Range => (reached, false),
             Entries => (false, reached),
             Lookup => (reached && row, reached),
         }
@@ -1422,8 +1462,21 @@ fn check_read_set(
             fail("a scan of [\(lo), \(hi)) stopping at row \(limit) recorded key \(k) wrongly")
         }
     }
-    for (k, inside) in [(4999u64, false), (5000u64, true), (5009u64, true), (5010u64, false)] {
-        if any_read_covers(reads, law_read_key(table_id, k, None)) != (inside && rows != 0) {
+    let nested = rows != 0 && !scans_alone(kind)
+    for (
+        k,
+        inside,
+    ) in [
+        (1000u64, false),
+        (1001u64, true),
+        (1008u64, true),
+        (1009u64, false),
+        (4999u64, false),
+        (5000u64, true),
+        (5009u64, true),
+        (5010u64, false),
+    ] {
+        if any_read_covers(reads, law_read_key(table_id, k, None)) != (inside && nested) {
             fail("a nested scan must record its own interval")
         }
     }

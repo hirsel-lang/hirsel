@@ -1,8 +1,10 @@
 // The read set of one attempt (STORE-SPEC §1.3 "Read spans and key order"). Entries are never
 // removed. A scan's own span only widens, so a failure keeps every gap observed before it.
-const NO_ACTIVE_SLOT: u64 = 18446744073709551615u64
+const NO_ROW: u64 = 18446744073709551615u64
 
-type ActiveLeaf {
+// The leaf a scan is lending rows from. The span at `at` is brought up to the last row lent
+// when the leaf ends, or by `finish_reads` when the visitor never returned.
+type OpenLeaf {
     at: u64,
     page: Arc[page_layout.Page],
     id: u32,
@@ -11,10 +13,22 @@ type ActiveLeaf {
     prefix_len: u64
 }
 
+// The room one scan takes for its leaves, from its first until it ends.
+type ScanRoom[Event: inert + shareable + send] {
+    events: Option[Box[List[Event]]],
+    leaf: Option[OpenLeaf]
+}
+
+type Held[
+    Event: inert + shareable + send,
+] = Empty | Reads(Box[List[Event]]) | Scanning(Box[ScanRoom[Event]])
+
+type LeafRoom = NoRoom | Free | Taken
+
+// `slot` is the row the open leaf lent last, set once a row. An empty log is these two cells.
 pkg opaque type ReadLog[Event: inert + shareable + send] {
-    entries: core.Cell[List[Event]],
-    active_slot: core.Cell[u64],
-    active_leaf: core.Cell[Option[ActiveLeaf]]
+    slot: core.Cell[u64],
+    held: core.Cell[Held[Event]]
 }
 
 /// How a span of the log is made. `widen` replaces its start (`true`) or end (`false`) and
@@ -42,15 +56,11 @@ pkg opaque type LeafWitness {
 }
 
 pkg fn new_read_log[Event: inert + shareable + send]() -> ReadLog[Event] {
-    ReadLog(
-        entries: cell.new(list.new()),
-        active_slot: cell.new(NO_ACTIVE_SLOT),
-        active_leaf: cell.new(None),
-    )
+    ReadLog(slot: cell.new(NO_ROW), held: cell.new(Empty))
 }
 
 pkg fn note[Event: inert + shareable + send](reads: ReadLog[Event], take seen: Event) {
-    cell.with(reads.entries, take seen, note_event)
+    with_events(reads, take seen, note_event)
 }
 
 fn note_event[Event: inert + shareable + send](mut events: List[Event], take seen: Event) {
@@ -64,41 +74,47 @@ fn note_event[Event: inert + shareable + send](mut events: List[Event], take see
 }
 
 pkg fn finish_reads(take reads: ReadLog[store.Read]) -> List[store.Read] {
-    let ReadLog(
-        entries: take entries,
-        active_slot: take active_slot,
-        active_leaf: take active_leaf,
-    ) = take reads
-    let slot = cell.into_inner(take active_slot)
-    let mut out = cell.into_inner(take entries)
-    if slot != NO_ACTIVE_SLOT {
-        if let Some(take leaf) = cell.into_inner(take active_leaf) {
-            let raw = page_layout.leaf_raw(leaf.page)
-            let prefix = list.slice(raw, page_layout.HEADER, page_layout.HEADER + leaf.prefix_len)
-            let row_at: u64 = int.widen((list.word_le(raw, leaf.offsets + 2 * slot) : u16))
-            let suffix_len: u64 = int.widen((list.word_le(raw, row_at) : u16))
-            let suffix = list.slice(raw, row_at + 2, row_at + 2 + suffix_len)
-            match out[leaf.at] {
-                Span(mut low, mut high) => if leaf.reverse {
-                    write_row_bound_in_place(mut low, true, leaf.id, prefix, suffix)
-                } else {
-                    write_row_bound_in_place(mut high, false, leaf.id, prefix, suffix)
-                },
-                Point(_) => fail("store: a scan widened a point read"),
+    let ReadLog(slot: take slot, held: take held) = take reads
+    match cell.into_inner(take held) {
+        Empty => list.new(),
+        Reads(take events) => box.unbox(take events),
+        Scanning(take room) => {
+            let ScanRoom(events: take kept, leaf: take leaf) = box.unbox(take room)
+            let mut events = box.unbox(option.unwrap(take kept))
+            if let Some(take open) = take leaf {
+                write_leaf_bound(mut events, open, cell.into_inner(take slot), write_read_bound)
             }
-        }
+            take events
+        },
     }
-    take out
+}
+
+pkg fn write_read_bound(
+    mut seen: store.Read,
+    reverse: bool,
+    id: u32,
+    prefix: Bytes,
+    suffix: Bytes,
+) {
+    match seen {
+        Span(mut low, mut high) => if reverse {
+            write_row_bound_in_place(mut low, true, id, prefix, suffix)
+        } else {
+            write_row_bound_in_place(mut high, false, id, prefix, suffix)
+        },
+        Point(_) => fail("store: a scan widened a point read"),
+    }
 }
 
 pkg fn scan_span() -> ScanSpan {
     ScanSpan(at: None, bound_cap: 0, spare: None)
 }
 
+/// Where an open leaf's scan puts each row's slot before it lends the row.
 pkg fn active_slot_cell[Event: inert + shareable + send](
     logged: ReadLog[Event],
 ) -> View[core.Cell[u64]] in logged noalloc {
-    view logged.active_slot
+    view logged.slot
 }
 
 pkg fn leaf_witness_is_active(witness: LeafWitness) -> bool noalloc {
@@ -133,7 +149,8 @@ pkg fn begin_leaf[Event: inert + shareable + send](
     let Some(logged) = reads else {
         return LeafWitness(active: false, opened_first: false, at: 0, bound_cap: 0)
     }
-    if cell.with(logged.active_leaf, (), has_active_leaf) {
+    let room = cell.with(logged.held, (), leaf_room)
+    if let Taken = room {
         return LeafWitness(active: false, opened_first: false, at: 0, bound_cap: 0)
     }
     let mut opened_first = false
@@ -158,17 +175,40 @@ pkg fn begin_leaf[Event: inert + shareable + send](
     if remaining <= 1 && opened_first {
         return LeafWitness(active: false, opened_first: true, at: at, bound_cap: scan.bound_cap)
     }
-    cell.set(logged.active_slot, NO_ACTIVE_SLOT)
-    cell.set(
-        logged.active_leaf,
-        Some(ActiveLeaf(
+    if let NoRoom = room {
+        // Without the bytes for it, each row is written to the span as it is lent.
+        let mut probe: Bytes = list.new()
+        if let Error(_) = list.try_reserve(mut probe, bytes[ScanRoom[Event]]) {
+            scan.bound_cap = 0
+            return LeafWitness(active: false, opened_first: opened_first, at: at, bound_cap: 0)
+        }
+        drop(take probe)
+        let no_events: Option[Box[List[Event]]] = None
+        let made = box.new(ScanRoom(events: take no_events, leaf: None))
+        cell.with(logged.held, take made, make_room)
+    }
+    // Writing the bound must allocate nothing, even for a row that is all prefix.
+    let least = prefix_len + 5
+    if scan.bound_cap < least {
+        scan
+            .bound_cap = with_events(
+            logged,
+            (at, reverse, least, ops.reserve_bound),
+            reserve_event_bound,
+        )
+    }
+    cell.set(logged.slot, NO_ROW)
+    cell.with(
+        logged.held,
+        OpenLeaf(
             at: at,
             page: arc.share(page),
             id: id,
             reverse: reverse,
             offsets: offsets,
             prefix_len: prefix_len,
-        )),
+        ),
+        open_leaf,
     )
     LeafWitness(active: true, opened_first: opened_first, at: at, bound_cap: scan.bound_cap)
 }
@@ -183,8 +223,8 @@ pkg fn grow_leaf_witness[Event: inert + shareable + send](
     if !witness.active {
         return 0u64
     }
-    let next_cap = cell.with(
-        logged.entries,
+    let next_cap = with_events(
+        logged,
         (witness.at, reverse, needed, ops.reserve_bound),
         reserve_event_bound,
     )
@@ -197,6 +237,7 @@ pkg fn end_leaf[Event: inert + shareable + send](
     ops: SpanOps[Event],
     mut scan: ScanSpan,
     witness: LeafWitness,
+    stopped: bool,
 ) {
     if !witness.active {
         return
@@ -205,18 +246,113 @@ pkg fn end_leaf[Event: inert + shareable + send](
         return
     }
     scan.bound_cap = witness.bound_cap
-    let slot = cell.get(logged.active_slot)
-    if slot != NO_ACTIVE_SLOT {
-        if let Some(take leaf) = cell.with(logged.active_leaf, (), copy_active_leaf) {
-            cell.with(logged.entries, (take leaf, slot, ops.write_bound), write_active_leaf_entry)
-        }
+    cell.with(logged.held, (cell.get(logged.slot), ops.write_bound), close_leaf)
+    if stopped {
+        cell.with(logged.held, (), free_room)
     }
-    cell.set(logged.active_slot, NO_ACTIVE_SLOT)
-    cell.set(logged.active_leaf, None)
 }
 
-fn has_active_leaf(mut active: Option[ActiveLeaf], take _unit: ()) -> bool {
-    option.is_some(active)
+fn leaf_room[Event: inert + shareable + send](mut held: Held[Event], take _unit: ()) -> LeafRoom {
+    match view held {
+        Scanning(room) => if option.is_some(room.leaf) {
+            Taken
+        } else {
+            Free
+        },
+        Empty | Reads(_) => NoRoom,
+    }
+}
+
+fn make_room[Event: inert + shareable + send](
+    mut held: Held[Event],
+    take made: Box[ScanRoom[Event]],
+) {
+    let mut room = take made
+    if let Reads(take events) = replace(mut held, Empty) {
+        room.events = Some(take events)
+    }
+    held = Scanning(take room)
+}
+
+// Not while an outer scan lends rows from the room.
+fn free_room[Event: inert + shareable + send](mut held: Held[Event], take _unit: ()) {
+    let mut events: Option[Box[List[Event]]] = None
+    if let Scanning(mut room) = held {
+        if option.is_none(room.leaf) {
+            events = replace(mut room.events, None)
+        }
+    }
+    if let Some(take kept) = take events {
+        held = Reads(take kept)
+    }
+}
+
+fn open_leaf[Event: inert + shareable + send](mut held: Held[Event], take leaf: OpenLeaf) {
+    if let Scanning(mut room) = held {
+        room.leaf = Some(take leaf)
+    }
+}
+
+fn close_leaf[Event: inert + shareable + send](
+    mut held: Held[Event],
+    take step: (u64, fn(mut Event, bool, u32, Bytes, Bytes)),
+) {
+    let (slot, write_bound) = take step
+    // The leaf stays until its bound is whole: a step bound can stop the write part way, and
+    // `finish_reads` then writes it again.
+    if let Scanning(mut room) = held {
+        if let Some(mut events) = room.events {
+            if let Some(leaf) = view room.leaf {
+                write_leaf_bound(mut events, leaf, slot, write_bound)
+            }
+        }
+        room.leaf = None
+    }
+}
+
+fn write_leaf_bound[Event: inert + shareable + send](
+    mut events: List[Event],
+    leaf: OpenLeaf,
+    slot: u64,
+    write_bound: fn(mut Event, bool, u32, Bytes, Bytes),
+) {
+    if slot == NO_ROW {
+        return
+    }
+    let raw = page_layout.leaf_raw(leaf.page)
+    let prefix = list.slice(raw, page_layout.HEADER, page_layout.HEADER + leaf.prefix_len)
+    let row_at: u64 = int.widen((list.word_le(raw, leaf.offsets + 2 * slot) : u16))
+    let suffix_len: u64 = int.widen((list.word_le(raw, row_at) : u16))
+    let suffix = list.slice(raw, row_at + 2, row_at + 2 + suffix_len)
+    write_bound(mut events[leaf.at], leaf.reverse, leaf.id, prefix, suffix)
+}
+
+// Runs `f` on the events, which a scan's room holds while it lasts.
+fn with_events[Event: inert + shareable + send, A: inert, R](
+    logged: ReadLog[Event],
+    take a: A,
+    f: fn(mut List[Event], take A) -> R,
+) -> R {
+    cell.with(logged.held, (take a, f), step_events)
+}
+
+fn step_events[Event: inert + shareable + send, A: inert, R](
+    mut held: Held[Event],
+    take step: (A, fn(mut List[Event], take A) -> R),
+) -> R {
+    let (take a, f) = take step
+    if let Empty = view held {
+        held = Reads(box.new(list.new()))
+    }
+    match held {
+        Reads(mut events) => f(mut events, take a),
+        Scanning(mut room) => if let Some(mut events) = room.events {
+            f(mut events, take a)
+        } else {
+            fail("store: a scan's room holds the events")
+        },
+        Empty => fail("store: the events were just made"),
+    }
 }
 
 fn reserve_event_bound[Event: inert + shareable + send](
@@ -225,33 +361,6 @@ fn reserve_event_bound[Event: inert + shareable + send](
 ) -> u64 {
     let (at, reverse, needed, reserve) = take step
     reserve(mut entries[at], reverse, needed)
-}
-
-fn copy_active_leaf(mut active: Option[ActiveLeaf], take _unit: ()) -> Option[ActiveLeaf] {
-    let Some(leaf) = view active else {
-        return None
-    }
-    Some(ActiveLeaf(
-        at: leaf.at,
-        page: arc.share(leaf.page),
-        id: leaf.id,
-        reverse: leaf.reverse,
-        offsets: leaf.offsets,
-        prefix_len: leaf.prefix_len,
-    ))
-}
-
-fn write_active_leaf_entry[Event: inert + shareable + send](
-    mut entries: List[Event],
-    take step: (ActiveLeaf, u64, fn(mut Event, bool, u32, Bytes, Bytes)),
-) {
-    let (leaf, slot, write_bound) = take step
-    let raw = page_layout.leaf_raw(leaf.page)
-    let prefix = list.slice(raw, page_layout.HEADER, page_layout.HEADER + leaf.prefix_len)
-    let row_at: u64 = int.widen((list.word_le(raw, leaf.offsets + 2 * slot) : u16))
-    let suffix_len: u64 = int.widen((list.word_le(raw, row_at) : u16))
-    let suffix = list.slice(raw, row_at + 2, row_at + 2 + suffix_len)
-    write_bound(mut entries[leaf.at], leaf.reverse, leaf.id, prefix, suffix)
 }
 
 pkg fn write_row_bound_in_place(
@@ -321,8 +430,8 @@ pkg fn note_leaf_row[Event: inert + shareable + send](
             } else {
                 format.read_le(suffix, n - tail_len, tail_len)
             }
-            if cell.with(
-                logged.entries,
+            if with_events(
+                logged,
                 (at, reverse, width, tail_len, first, last, ops.patch),
                 patch_leaf_end,
             ) {
@@ -356,7 +465,7 @@ pkg fn step_row[Event: inert + shareable + send](
             let mut bound: Bytes = list.with_capacity(list.len(suffix) + 5)
             set_row_bound(mut bound, reverse, id, b"", suffix)
             let next = clone(bound)
-            cell.with(logged.entries, 1u64, reserve_events)
+            with_events(logged, 1u64, reserve_events)
             let from = replace(mut edge, take next)
             open_span(logged, ops, mut scan, reverse, take from, take bound)
             return
@@ -381,6 +490,7 @@ pkg fn note_rest[Event: inert + shareable + send](
     if option.is_none(scan.at) && low >= high {
         return
     }
+    cell.with(logged.held, (), free_room)
     if reverse {
         note_end(logged, ops, mut scan, reverse, high, low)
     } else {
@@ -418,12 +528,7 @@ fn reach[Event: inert + shareable + send](
     take bound: Bytes,
 ) {
     if let Some(at) = scan.at {
-        scan
-            .spare = Some(cell.with(
-            logged.entries,
-            (at, reverse, take bound, ops.widen),
-            widen_event,
-        ))
+        scan.spare = Some(with_events(logged, (at, reverse, take bound, ops.widen), widen_event))
         return
     }
     let from = clone(edge)
@@ -443,7 +548,7 @@ fn open_span[Event: inert + shareable + send](
     } else {
         (ops.span)(take from, take bound)
     }
-    scan.at = Some(cell.with(logged.entries, take seen, push_event))
+    scan.at = Some(with_events(logged, take seen, push_event))
 }
 
 // A forward scan's bound is just past the row, a reverse one's is the row itself.
