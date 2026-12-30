@@ -607,9 +607,15 @@ fn append_private_outcome(mut data: Bytes, body: CrossReplyBody) -> u64 {
             0u64
         },
         ShortReturn(word, count) => {
-            let end = list.len(data) + count
-            list.put_word_le(mut data, word)
-            list.truncate(mut data, end)
+            if count == 4u64 {
+                std.codec.put_u32(mut data, int.truncate(word))
+            } else if count == 8u64 {
+                list.put_word_le(mut data, word)
+            } else if count != 0u64 {
+                let end = list.len(data) + count
+                list.put_word_le(mut data, word)
+                list.truncate(mut data, end)
+            }
             1u64
         },
         FreshReply(Returned(payload)) => {
@@ -637,6 +643,7 @@ fn prepare_queue_chunk(
 ) -> Result[PrivateQueueChunk, u16] {
     let mut spans = take rows
     let mut prefix_bytes = 0u64
+    let mut needs_expand = false
     let mut start = 0u64
     for span in spans {
         let end = span.end & (PRIVATE_RETURN - 1u64)
@@ -649,15 +656,19 @@ fn prepare_queue_chunk(
         }
         if kind == 1u64 {
             prefix_bytes += RETURNED_OUTCOME_PREFIX_BYTES
+            if end - start > bytes[u64] {
+                needs_expand = true
+            }
         } else if kind != 0u64 {
             prefix_bytes += bytes[u32]
+            needs_expand = true
         }
         start = end
     }
     if start != list.len(data) {
         return Error(1011u16)
     }
-    if prefix_bytes == 0u64 {
+    if !needs_expand {
         return Ok(PrivateQueueChunk(spans: take spans, data: take data, offset))
     }
     let mut wire: Bytes = list.with_capacity(list.len(data) + prefix_bytes)
@@ -1062,11 +1073,19 @@ fn expand_completed_queue(mut into: List[CrossQueueReplyPayload], take queue: Co
     let mut first = 0u64
     let mut index = offset
     for span in spans {
+        let end = span.end & (PRIVATE_RETURN - 1u64)
+        let kind = span.end >> 61u64
         let status = cross_span_status(exceptions, index)
         let payload = if status == CrossPreRevoked {
             list.new()
+        } else if kind == 1u64 {
+            let slice = list.slice(data, first, end)
+            let mut raw: Bytes = list.with_capacity(RETURNED_OUTCOME_PREFIX_BYTES + list.len(slice))
+            std.codec.put_tag(mut raw, 0u32)
+            result.unwrap(std.codec.put_bytes(mut raw, slice))
+            take raw
         } else {
-            clone(list.slice(data, first, span.end))
+            clone(list.slice(data, first, end))
         }
         list.push(
             mut into,
@@ -1082,7 +1101,7 @@ fn expand_completed_queue(mut into: List[CrossQueueReplyPayload], take queue: Co
                 pre_fence_epoch: epoch,
             ),
         )
-        first = span.end
+        first = end
         index += 1u64
     }
 }
@@ -1140,18 +1159,79 @@ fn cross_span_status(
 fn cross_spans_end(spans: List[CrossReplySpan], start: u64, size: u64) -> Option[u64] noalloc {
     let mut end = start
     for span in spans {
-        if span.end < end || span.end > size {
+        let at = span.end & (PRIVATE_RETURN - 1u64)
+        let kind = span.end >> 61u64
+        if kind > 1u64 || at < end || at > size {
             return None
         }
-        end = span.end
+        end = at
     }
     Some(end)
+}
+
+fn short_returned_payload(
+    data: Bytes,
+    first: u64,
+    end: u64,
+    kind: u64,
+) -> Option[QueuePayload] noalloc {
+    if kind == 1u64 {
+        let len = end - first
+        if len > bytes[u64] {
+            return None
+        }
+        let word = if len == 4u64 {
+            let w: u32 = list.word_le(data, first)
+            int.widen(w)
+        } else if len == bytes[u64] {
+            list.word_le(data, first)
+        } else {
+            let mut w = 0u64
+            for i in 0u64 .. len {
+                w |= int.widen(data[first + i]) << (i * 8u64)
+            }
+            w
+        }
+        return Some(ShortReturnedPayload(word, int.narrow(len)))
+    }
+    let len = end - first
+    if len < RETURNED_OUTCOME_PREFIX_BYTES || len > RETURNED_OUTCOME_PREFIX_BYTES + bytes[u64] {
+        return None
+    }
+    let n = len - RETURNED_OUTCOME_PREFIX_BYTES
+    let hdr: u64 = list.word_le(data, first)
+    if hdr != (n << 32u64) {
+        return None
+    }
+    let body = first + RETURNED_OUTCOME_PREFIX_BYTES
+    let word = if n == 4u64 {
+        let w: u32 = list.word_le(data, body)
+        int.widen(w)
+    } else if n == bytes[u64] {
+        list.word_le(data, body)
+    } else {
+        let mut w = 0u64
+        for i in 0u64 .. n {
+            w |= int.widen(data[body + i]) << (i * 8u64)
+        }
+        w
+    }
+    Some(ShortReturnedPayload(word, int.narrow(n)))
+}
+
+fn encode_returned_slice(data: Bytes, first: u64, end: u64) -> Bytes {
+    let slice = list.slice(data, first, end)
+    let mut raw: Bytes = list.with_capacity(RETURNED_OUTCOME_PREFIX_BYTES + list.len(slice))
+    std.codec.put_tag(mut raw, 0u32)
+    result.unwrap(std.codec.put_bytes(mut raw, slice))
+    take raw
 }
 
 fn append_cross_spans_checked(
     mut mail: Deque[WireEvent],
     spans: List[CrossReplySpan],
-    data: Arc[Bytes],
+    mut raw_data: Option[Bytes],
+    mut shared_data: Option[Arc[Bytes]],
     start: u64,
     offset: u64,
     version: u64,
@@ -1175,6 +1255,8 @@ fn append_cross_spans_checked(
     let exc_len = list.len(exceptions)
     let mut exc_at = 0u64
     for span in spans {
+        let end = span.end & (PRIVATE_RETURN - 1u64)
+        let kind = span.end >> 61u64
         let status = if exc_len == 0u64 {
             CrossPreIssued
         } else {
@@ -1187,15 +1269,46 @@ fn append_cross_spans_checked(
                 CrossPreIssued
             }
         }
-        let payload = if status == CrossPreRevoked || first == span.end {
+        let payload = if status == CrossPreRevoked || (kind == 0u64 && first == end) {
             OwnedPayload(list.new())
-        } else if span.end <= 4294967295u64 {
-            SlicePayload(
-                arc.share(data),
-                WireByteSpan(lo: int.narrow(first), hi: int.narrow(span.end)),
-            )
         } else {
-            OwnedPayload(clone(list.slice(data, first, span.end)))
+            let short = match view raw_data {
+                Some(raw) => short_returned_payload(raw, first, end, kind),
+                None => match view shared_data {
+                    Some(shared) => short_returned_payload(shared, first, end, kind),
+                    None => None,
+                },
+            }
+            if let Some(take inline_payload) = take short {
+                take inline_payload
+            } else if kind == 1u64 {
+                match view raw_data {
+                    Some(raw) => OwnedPayload(encode_returned_slice(raw, first, end)),
+                    None => match view shared_data {
+                        Some(shared) => OwnedPayload(encode_returned_slice(shared, first, end)),
+                        None => OwnedPayload(list.new()),
+                    },
+                }
+            } else if end <= 4294967295u64 {
+                let shared = match view shared_data {
+                    Some(s) => arc.share(s),
+                    None => {
+                        let s = arc.new(option.unwrap(replace(mut raw_data, None)))
+                        let out = arc.share(s)
+                        shared_data = Some(take s)
+                        take out
+                    },
+                }
+                SlicePayload(take shared, WireByteSpan(lo: int.narrow(first), hi: int.narrow(end)))
+            } else {
+                match view raw_data {
+                    Some(raw) => OwnedPayload(clone(list.slice(raw, first, end))),
+                    None => match view shared_data {
+                        Some(shared) => OwnedPayload(clone(list.slice(shared, first, end))),
+                        None => OwnedPayload(list.new()),
+                    },
+                }
+            }
         }
         list.push(
             mut replies,
@@ -1211,7 +1324,7 @@ fn append_cross_spans_checked(
                 pre_fence_epoch: epoch,
             ),
         )
-        first = span.end
+        first = end
         index += 1u64
     }
     deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take replies)))
@@ -1230,8 +1343,19 @@ fn append_cross_spans(
     if option.is_none(cross_spans_end(spans, start, list.len(data))) {
         return
     }
-    let shared = arc.new(clone(data))
-    append_cross_spans_checked(mut mail, spans, shared, start, offset, version, epoch, exceptions)
+    let mut raw_data: Option[Bytes] = Some(clone(data))
+    let mut shared_data: Option[Arc[Bytes]] = None
+    append_cross_spans_checked(
+        mut mail,
+        spans,
+        mut raw_data,
+        mut shared_data,
+        start,
+        offset,
+        version,
+        epoch,
+        exceptions,
+    )
 }
 
 fn deliver_cross_spans[C: send, S: send](
@@ -1251,7 +1375,8 @@ fn deliver_cross_spans[C: send, S: send](
     if cross_spans_end(spans, 0u64, list.len(data)) != Some(list.len(data)) {
         return
     }
-    let shared = arc.new(take data)
+    let mut raw_data: Option[Bytes] = Some(take data)
+    let mut shared_data: Option[Arc[Bytes]] = None
     let mut first = 0u64
     let mut data_start = 0u64
     while first < total_spans {
@@ -1263,7 +1388,7 @@ fn deliver_cross_spans[C: send, S: send](
         let run = list.slice(spans, first, stop)
         let run_offset = first
         let start = data_start
-        data_start = spans[stop - 1u64].end
+        data_start = spans[stop - 1u64].end & (PRIVATE_RETURN - 1u64)
         first = stop
         let Some(i) = seat_position(owners, id) else {
             continue
@@ -1276,7 +1401,8 @@ fn deliver_cross_spans[C: send, S: send](
                         append_cross_spans_checked(
                             mut turn.intake.mail,
                             run,
-                            shared,
+                            mut raw_data,
+                            mut shared_data,
                             start,
                             offset + run_offset,
                             version,
@@ -1290,7 +1416,8 @@ fn deliver_cross_spans[C: send, S: send](
                 ) => append_cross_spans_checked(
                     mut row.turn.intake.mail,
                     run,
-                    shared,
+                    mut raw_data,
+                    mut shared_data,
                     start,
                     offset + run_offset,
                     version,
