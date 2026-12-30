@@ -946,67 +946,118 @@ type Spans {
     spans: Map[Bytes, (u64, i64)]
 }
 
-fn lower_expansion(text: Bytes, lower: Map[u32, List[u32]]) -> Bytes {
-    let mut codes: List[u32] = []
-    for code in scalars_of(text) {
-        list.append(mut codes, mapped_or_self(lower, code))
+// The ranges and lengths that push_converted in core/std/string-unicode.hirsel relies on.
+fn check_mappings(mappings: Map[u32, List[u32]]) -> Result[(), String] {
+    for code in sorted_keys(mappings) {
+        let mapped = option.unwrap(map.get(mappings, code))
+        if mapped == single(code) {
+            continue
+        }
+        if (0x5c0 <= code && code < 0x800)
+            || (0x3000 <= code && code < 0xa000)
+            || (0xac00 <= code && code < 0xd800) {
+            return Error("case mapping in a range that std copies: U+\(code:04X)")
+        }
+        if 0x400 <= code
+            && code < 0x480
+            && (list.len(mapped) != 1 || mapped[0] < 0x80 || mapped[0] >= 0x800) {
+            return Error("case mapping changes the length of U+\(code:04X)")
+        }
+        if list.len(utf8(mapped)) > 3 * list.len(utf8(single(code))) {
+            return Error("case mapping more than triples the length of U+\(code:04X)")
+        }
     }
-    utf8(codes)
+    Ok(())
 }
 
-fn fold_tables(
-    upper: Map[u32, List[u32]],
-    lower: Map[u32, List[u32]],
-    source: String,
-    spans: Spans,
-    cutoff: u32,
-    check: bool,
-) -> Result[String, String] {
-    let dotted_i = utf8(mapped_or_self(lower, 0x130))
-    if list.len(dotted_i) != 3 {
-        return Error("unexpected UTF-8 length for the lowercase of U+0130")
-    }
-    let mut payload = clone(dotted_i)
-    for text in spans.order {
-        let folded = lower_expansion(text, lower)
-        if list.len(folded) != list.len(text) {
-            return Error("folded uppercase expansions must preserve their byte widths")
+fn fold_tables(source: String, cutoff: u32, check: bool) -> Result[List[String], String] {
+    let mut expected: Map[u32, List[u32]] = map.new()
+    for entry in records(source) {
+        if list.len(entry) >= 3 && (entry[1] == "C" || entry[1] == "F") {
+            map.insert(mut expected, hex32(entry[0])?, hex_list(entry[2])?)
         }
-        list.append(mut payload, folded)
     }
-    if check {
-        let mut expected: Map[u32, List[u32]] = map.new()
-        for entry in records(source) {
-            if list.len(entry) >= 3 && (entry[1] == "C" || entry[1] == "F") {
-                map.insert(mut expected, hex32(entry[0])?, hex_list(entry[2])?)
+    check_mappings(expected)?
+    let mut delta_order: List[i64] = [0]
+    let mut delta_ids: Map[i64, u64] = map.new()
+    map.insert(mut delta_ids, 0i64, 0u64)
+    let mut spans: Map[Bytes, (u64, i64)] = map.new()
+    let mut expansion_order: List[Bytes] = []
+    let mut expansions: Bytes = list.new()
+    let mut actions: Bytes = list.new()
+    list.fill(mut actions, int.widen(cutoff), 0u8)
+    for code in 0 .. LIMIT {
+        if !is_scalar(code) || code < 0xB5 || code >= cutoff {
+            continue
+        }
+        let mapped = mapped_or_self(expected, code)
+        if mapped == single(code) {
+            continue
+        }
+        if list.len(mapped) == 1 {
+            let delta: i64 = int.widen(mapped[0]) - int.widen(code)
+            let id = match map.get(delta_ids, delta) {
+                Some(id) => id,
+                None => {
+                    let id = list.len(delta_order)
+                    map.insert(mut delta_ids, delta, id)
+                    list.push(mut delta_order, delta)
+                    id
+                },
             }
+            actions[int.widen(code)] = int.narrow(id)
         }
+    }
+    for code in 0 .. LIMIT {
+        if !is_scalar(code) || code < 0xB5 || code >= cutoff {
+            continue
+        }
+        let mapped = mapped_or_self(expected, code)
+        if list.len(mapped) == 1 {
+            continue
+        }
+        let text = utf8(mapped)
+        if list.len(text) > 15 {
+            return Error("case-fold expansion length exceeds 4 bits")
+        }
+        if !map.contains(spans, text) {
+            let packed: i64 = int.narrow((list.len(expansions) << 4) | list.len(text))
+            map.insert(mut spans, clone(text), (list.len(expansion_order), packed))
+            list.push(mut expansion_order, clone(text))
+            list.append(mut expansions, text)
+        }
+        let Some((index, _)) = map.get(spans, text) else {
+            return Error("lost case-fold expansion span")
+        }
+        actions[int.widen(code)] = int.narrow(list.len(delta_order) + index)
+    }
+    let mut data = clone(delta_order)
+    for text in expansion_order {
+        let Some((_, packed)) = map.get(spans, text) else {
+            return Error("lost case-fold expansion")
+        }
+        list.push(mut data, packed)
+    }
+    let trie = case_trie(actions)?
+    if check {
         for code in 0 .. LIMIT {
             if !is_scalar(code) {
                 continue
             }
-            let mapped: List[u32] = if code == 0x131 || code >= cutoff {
-                [code]
-            } else if code < 0xB5 {
-                mapped_or_self(lower, code)
-            } else if (0x13A0 <= code && code <= 0x13FD) || (0xAB70 <= code && code <= 0xABBF) {
-                mapped_or_self(upper, code)
+            let mapped: List[u32] = if code < 0xB5 || code >= cutoff {
+                mapped_or_self(expected, code)
             } else {
-                let from_code: u32 = if code == 0x1E9E {
-                    0xDF
+                let page = unpack(trie.first, int.widen(code >> 9), 8)
+                let block = unpack(trie.second, (page << 5) + int.widen((code >> 4) & 31), 8)
+                let action = unpack(trie.third, (block << 4) + int.widen(code & 15), 8)
+                let entry = data[action]
+                if action < list.len(delta_order) {
+                    [int.narrow(int.widen(code) + entry)]
                 } else {
-                    code
-                }
-                let capital = mapped_or_self(upper, from_code)
-                if list.len(capital) == 1 {
-                    mapped_or_self(lower, capital[0])
-                } else {
-                    let Some((_, span)) = map.get(spans.spans, utf8(capital)) else {
-                        return Error("no folded span for U+\(code:04X)")
-                    }
-                    let at: u64 = int.narrow((span >> 4) + 3)
-                    let width: u64 = int.narrow(span & 15)
-                    scalars_of(list.slice(payload, at, at + width))
+                    let span: u32 = int.truncate(entry)
+                    let at: u64 = int.widen(span >> 4)
+                    let width: u64 = int.widen(span & 15)
+                    scalars_of(list.slice(expansions, at, at + width))
                 }
             }
             if mapped != mapped_or_self(expected, code) {
@@ -1014,7 +1065,16 @@ fn fold_tables(
             }
         }
     }
-    Ok("const FOLD_EXPANSIONS: String =\n    \(text_literal(payload))")
+    Ok([
+        words("FOLD_L1", trie.first),
+        words("FOLD_L2", trie.second),
+        words("FOLD_L3", trie.third), "const FOLD_EXPANSION_BASE: u8 = \(list.len(delta_order))",
+        inline_decl(
+            "FOLD_DATA",
+            "i32",
+            decimals(data),
+        ), "const FOLD_EXPANSIONS: String =\n    \(text_literal(expansions))",
+    ])
 }
 
 fn case_tables(
@@ -1022,7 +1082,7 @@ fn case_tables(
     cutoff: u32,
     upper: bool,
     check: bool,
-) -> Result[(List[String], Spans), String] {
+) -> Result[List[String], String] {
     let keys = sorted_keys(mappings)
     if !upper {
         for code in keys {
@@ -1040,22 +1100,7 @@ fn case_tables(
     } else {
         0xC0
     }
-    for code in keys {
-        let mapped = option.unwrap(map.get(mappings, code))
-        if mapped == single(code) {
-            continue
-        }
-        if (0x5c0 <= code && code < 0x800)
-            || (0x3000 <= code && code < 0xa000)
-            || (0xac00 <= code && code < 0xd800) {
-            return Error("case mapping in a range that std copies: U+\(code:04X)")
-        }
-        if 0x400 <= code
-            && code < 0x480
-            && (list.len(mapped) != 1 || mapped[0] < 0x80 || mapped[0] >= 0x800) {
-            return Error("case mapping changes the length of U+\(code:04X)")
-        }
-    }
+    check_mappings(mappings)?
     let mut delta_order: List[i64] = [0]
     let mut delta_ids: Map[i64, u64] = map.new()
     map.insert(mut delta_ids, 0i64, 0u64)
@@ -1131,7 +1176,7 @@ fn case_tables(
     } else {
         list.push(mut decls, inline_decl("LOWER_DELTA", "i32", decimals(data)))
     }
-    Ok((take decls, take spans))
+    Ok(take decls)
 }
 
 fn expand(decompositions: Map[u32, Decomposition], code: u32, compatibility: bool) -> List[u32] {
@@ -1481,16 +1526,13 @@ pub fn generate(files: List[String], check: bool) -> Result[List[String], String
         "/// The Unicode Character Database version used by std.\npub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0)",
     ]
     extend(mut char_lines, char_tables(data.categories, props, derived, check)?)
-    let (upper_lines, spans) = case_tables(data.upper, cutoff, true, check)?
-    let (lower_lines, _) = case_tables(data.lower, cutoff, false, check)?
+    let upper_lines = case_tables(data.upper, cutoff, true, check)?
+    let lower_lines = case_tables(data.lower, cutoff, false, check)?
     let exclusions = properties(files[5], ["Full_Composition_Exclusion"])?
     let mut string_lines: List[String] = ["const CASE_LIMIT: u32 = 0x\(cutoff:x)"]
     extend(mut string_lines, upper_lines)
     extend(mut string_lines, lower_lines)
-    list.push(
-        mut string_lines,
-        fold_tables(data.upper, data.lower, files[4], spans, cutoff, check)?,
-    )
+    extend(mut string_lines, fold_tables(files[4], cutoff, check)?)
     extend(mut string_lines, normalization_tables(data.combining, data.decompositions, exclusions)?)
     let corpus_lines = normalization_corpus(files[6], data.categories)?
     Ok([render_region(char_lines), render_region(string_lines), render_region(corpus_lines)])
