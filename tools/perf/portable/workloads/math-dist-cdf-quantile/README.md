@@ -18,7 +18,7 @@ invalid rate inputs. `corpus.sha256` records input and quantized output hashes.
 Boost.Math is pinned to commit `fc7881cffec58231af1d11b2b21938053380af75`
 (boost-1.93.0) and compiled with clang++ C++20, `-O3 -march=x86-64-v3 -flto
 -fno-fast-math -DBOOST_MATH_STANDALONE`. The oracle check compares all output
-classes and records maximum observed error. This source revision has 118,523
+classes and records maximum observed error. This source revision has 118,522
 samples outside the requested 16-ULP and `1e-12` relative-error envelope. The
 maximum observed difference is 17,524 ULP and the maximum relative error is
 `2.1574807286129535e-12`. The discrepancy is retained in the receipt instead
