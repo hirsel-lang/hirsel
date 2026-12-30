@@ -462,13 +462,13 @@ fn main() {
                 }
             });
         }
-        "mul-base" | "mul-base-ct" | "mul" | "mul-ct" => {
+        "mul-base" | "mul-base-vs-ct" | "mul" | "mul-vs-ct" => {
             let (scalars, points) = load_products(&dir);
             units = scalars.len();
             results.reserve(units);
             ns = timed(window, || match op {
                 "mul-base" => results.extend(scalars.iter().map(mul_base_vartime)),
-                "mul-base-ct" => results.extend(scalars.iter().map(RistrettoPoint::mul_base)),
+                "mul-base-vs-ct" => results.extend(scalars.iter().map(RistrettoPoint::mul_base)),
                 "mul" => results.extend(scalars.iter().zip(&points).map(|(s, p)| mul_vartime(s, p))),
                 _ => results.extend(scalars.iter().zip(&points).map(|(s, p)| p * s)),
             });

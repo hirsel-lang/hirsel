@@ -46,7 +46,7 @@ check: corpus
 	sha256sum --quiet -c "$(root)answers.sha256"
 
 CPU ?= 6
-rows := decode-encode mul-base mul-base-ct mul mul-ct msm-32 msm-128 msm-512 verify
+rows := decode-encode mul-base mul-base-vs-ct mul mul-vs-ct msm-32 msm-128 msm-512 verify
 events := instructions:u,cycles:u,branches:u,branch-misses:u
 measure: check
 	@export LC_ALL=C

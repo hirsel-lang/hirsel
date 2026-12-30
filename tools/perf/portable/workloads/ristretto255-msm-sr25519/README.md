@@ -11,17 +11,18 @@ Dalek itself has no sr25519.
 |---|---|---|---|---|
 | `decode-encode` | point | `ristretto255.decode`, `encode` | `decompress`, `compress` | constant |
 | `mul-base` | product | `ristretto255.mul_base` | `vartime_double_scalar_mul_basepoint(0, identity, s)` | variable |
-| `mul-base-ct` | product | `ristretto255.mul_base` | `RistrettoPoint::mul_base` | constant |
+| `mul-base-vs-ct` | product | `ristretto255.mul_base` | `RistrettoPoint::mul_base` | constant |
 | `mul` | product | `ristretto255.mul` | `vartime_double_scalar_mul_basepoint(s, P, 0)` | variable |
-| `mul-ct` | product | `ristretto255.mul` | `P * s` | constant |
+| `mul-vs-ct` | product | `ristretto255.mul` | `P * s` | constant |
 | `msm-32`, `msm-128`, `msm-512` | point of a sum | `ristretto255.multiscalar_mul` | `vartime_multiscalar_mul` | variable |
 | `verify` | signature | `sr25519.verify` | `PublicKey::from_bytes`, `Signature::from_bytes`, `verify_simple` | variable |
 
 Every function of ours runs in variable time and takes public scalars and
 points only. `mul-base`, `mul`, the sums and `verify` therefore meet a peer
-function that makes the same promise. `mul-base-ct` and `mul-ct` set the same
-Hirsel work against the peer functions that are safe for a secret scalar. Ours
-are not a replacement for those. Dalek has no variable-time decoder or encoder,
+function that makes the same promise. In `mul-base-vs-ct` and `mul-vs-ct` the peer
+runs its constant-time function, which is safe for a secret scalar. Ours is the
+same variable-time function as in `mul-base` and `mul`, and is not a replacement
+for it. Dalek has no variable-time decoder or encoder,
 so `decode-encode` compares our branching code with its constant-time code.
 
 Dalek has no variable-time product of one point alone. The two rows that need
@@ -118,7 +119,7 @@ one encoding.
 These are **smoke** readings and support no claim about time. The
 [raw counts](measurements.tsv) come from an i9-13900 P-core (CPU 10, its sibling
 idle) on 2026-12-29, while the machine had a load of 8 to 9. Hirsel runs the same
-code in `mul-base` and `mul-base-ct`, and its cycles in the two agree within
+code in `mul-base` and `mul-base-vs-ct`, and its cycles in the two agree within
 0.2%. The engines alternated over six passes. The table has the medians of
 passes 1 to 5, in user mode, per unit: a point in the `msm` rows, an operation in
 the others. All events ran for the whole window on `cpu_core`, with `cpu_atom`
@@ -129,9 +130,9 @@ not counted. The compiler was `1af6fe6e6c1`. The peers were built with rustc
 |---|---:|---:|---:|---:|---:|---:|
 | `decode-encode` | 76,674 | 70,679 | 70,676 | 23,651 | 27,506 | 27,505 |
 | `mul-base` | 279,816 | 244,553 | 368,812 | 56,627 | 87,619 | 97,960 |
-| `mul-base-ct` | 279,816 | 128,881 | 128,911 | 56,689 | 33,160 | 33,290 |
+| `mul-base-vs-ct` | 279,816 | 128,881 | 128,911 | 56,689 | 33,160 | 33,290 |
 | `mul` | 511,167 | 260,033 | 400,653 | 102,485 | 94,480 | 106,350 |
-| `mul-ct` | 511,167 | 285,782 | 462,198 | 102,468 | 98,663 | 120,743 |
+| `mul-vs-ct` | 511,167 | 285,782 | 462,198 | 102,468 | 98,663 | 120,743 |
 | `msm-32` | 125,322 | 57,937 | 99,207 | 28,765 | 21,721 | 28,626 |
 | `msm-128` | 116,634 | 53,172 | 92,255 | 27,525 | 20,022 | 26,929 |
 | `msm-512` | 86,847 | 48,568 | 81,976 | 18,305 | 17,727 | 20,917 |
@@ -152,7 +153,7 @@ not counted. The compiler was `1af6fe6e6c1`. The peers were built with rustc
     `mulx` copies its operands. The open vein
     [x64-v3-mul-add-row](../../../mine/veins/x64-v3-mul-add-row/) isolates it.
     `mul` and the `msm` rows spend the largest share of their time here.
-* **`mul-base-ct`** compares different tables. Dalek adds from 32 tables of
+* **`mul-base-vs-ct`** compares different tables. Dalek adds from 32 tables of
   eight affine points and doubles four times. Hirsel has two tables of 32
   points and doubles 129 times. A table of Dalek's size is several hundred lines
   of constants, and was left alone.
