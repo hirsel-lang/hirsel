@@ -708,7 +708,55 @@ fn eval(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
             Next => Next,
             Back(take v) => Back(take v),
         },
-        tree.Match(binds, takes) => matched(p, mut m, n, binds, takes),
+        tree.Match(binds, mode) => matched(p, mut m, n, binds, mode),
+        tree.Switch(arms) => match eval(p, mut m, n.kids[0]) {
+            Go(take v) => {
+                let w = scope.width(n.kids[0].ty)
+                eval(p, mut m, n.kids[1 + chosen(w, arms, bits(v))])
+            },
+            Raise => Raise,
+            Out(take v) => Out(take v),
+            Next => Next,
+            Back(take v) => Back(take v),
+        },
+        tree.Within => match resolve(p, mut m, n.kids[0]) {
+            Ok(take spot) => {
+                let mut at: List[u64] = []
+                for i in 1u64 .. 4 {
+                    match eval(p, mut m, n.kids[i]) {
+                        Go(take v) => list.push(mut at, bits(v)),
+                        Raise => return Raise,
+                        Out(take v) => return Out(take v),
+                        Next => return Next,
+                        Back(take v) => return Back(take v),
+                    }
+                }
+                let (from, to, many) = (at[0], at[1], at[2])
+                let was = load(m, spot)
+                let size = count(was)
+                if from > size || to > size || many > size - std.order.max(from, to) {
+                    return raise(mut m, Bounds)
+                }
+                m.many += 64
+                let mut out: List[Value] = []
+                for i in 0u64 .. size {
+                    list.push(
+                        mut out,
+                        part(
+                            was,
+                            if i >= to && i - to < many {
+                                from + (i - to)
+                            } else {
+                                i
+                            },
+                        ),
+                    )
+                }
+                let _ = store(mut m, spot, Many(take out))
+                go(0)
+            },
+            Error(take f) => f,
+        },
         tree.For(id) => {
             let ends = match operands_of(p, mut m, n, 2) {
                 Ok(take v) => v,
@@ -990,6 +1038,8 @@ fn eval(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
             | tree.Convert(_)
             | tree.TryNarrow
             | tree.Root
+            | tree.Shape(_)
+            | tree.FromInt
             | tree.Fused
             | tree.FromBits
             | tree.ToBits
@@ -1152,6 +1202,8 @@ fn scalar(mut m: Machine, n: tree.Node, v: List[Value]) -> Flow {
             | tree.Both
             | tree.Either
             | tree.Root
+            | tree.Shape(_)
+            | tree.FromInt
             | tree.Fused
             | tree.Make
             | tree.Variant(_)
@@ -1164,6 +1216,7 @@ fn scalar(mut m: Machine, n: tree.Node, v: List[Value]) -> Flow {
             | tree.Swap
             | tree.If
             | tree.Match(..)
+            | tree.Switch(_)
             | tree.For(_)
             | tree.Each(..)
             | tree.While(_)
@@ -1181,6 +1234,7 @@ fn scalar(mut m: Machine, n: tree.Node, v: List[Value]) -> Flow {
             | tree.Push
             | tree.Pop
             | tree.Append
+            | tree.Within
             | tree.Show
             | tree.Isolate(_)
             | tree.Bound(_) => fail("an operation without a meaning"),
@@ -1189,6 +1243,11 @@ fn scalar(mut m: Machine, n: tree.Node, v: List[Value]) -> Flow {
 
 fn floated(m: Machine, n: tree.Node, v: List[Value]) -> u64 {
     let f = floats.fmt(n.ty.head == tree.Real(true))
+    if n.op == tree.FromInt {
+        let w = scope.width(n.kids[0].ty)
+        let size = floats.big(words.magnitude(w, bits(v[0])))
+        return floats.encode(f, floats.round(f, words.negative(w, bits(v[0])), size, 0, false))
+    }
     let x = real(n.ty, v[0])
     if n.op == tree.Negate {
         return floats.encode(
@@ -1203,6 +1262,9 @@ fn floated(m: Machine, n: tree.Node, v: List[Value]) -> u64 {
     }
     if n.op == tree.Root {
         return floats.encode(f, floats.root(f, x))
+    }
+    if let tree.Shape(how) = n.op {
+        return floats.encode(f, floats.shaped(f, how, x))
     }
     let y = real(n.ty, v[1])
     if n.op == tree.Least {
@@ -1334,8 +1396,12 @@ fn matched(
     mut m: Machine,
     n: tree.Node,
     binds: List[List[u64]],
-    takes: bool,
+    mode: tree.Mode,
 ) -> Flow {
+    if mode == tree.Lend {
+        return lending(p, mut m, n, binds)
+    }
+    let takes = mode == tree.Give
     let first = if takes {
         eval(p, mut m, n.kids[0])
     } else {
@@ -1367,6 +1433,42 @@ fn matched(
     }
     let flow = eval(p, mut m, n.kids[which + 1])
     finish(p, mut m, take flow, temps, slots)
+}
+
+/// A `mut` binding is the part it names: what the arm leaves in it stays there.
+fn lending(p: tree.Program, mut m: Machine, n: tree.Node, binds: List[List[u64]]) -> Flow {
+    let spot = match resolve(p, mut m, n.kids[0]) {
+        Ok(take s) => s,
+        Error(take f) => return f,
+    }
+    let Data(which, take fields) = load(m, spot) else {
+        return Raise
+    }
+    let (temps, slots) = (list.len(m.temps), list.len(m.slots))
+    let mut k = 0u64
+    for take x in fields {
+        list.push(mut m.slots, Slot(id: binds[which][k], value: take x, owned: false))
+        k += 1
+    }
+    let flow = eval(p, mut m, n.kids[which + 1])
+    let mut back: List[Value] = []
+    for i in 0u64 .. k {
+        list.push(mut back, replace(mut m.slots[slots + i].value, Gone))
+    }
+    let _ = store(mut m, spot, Data(which, take back))
+    finish(p, mut m, take flow, temps, slots)
+}
+
+/// The arm of a switch that has `x`, or the default after them all.
+fn chosen(w: tree.Width, arms: List[List[tree.Span]], x: u64) -> u64 {
+    for i in 0u64 .. list.len(arms) {
+        for s in arms[i] {
+            if words.compare(w, s.from, x) <= 0 && words.compare(w, x, s.to) <= 0 {
+                return i
+            }
+        }
+    }
+    list.len(arms)
 }
 
 /// Whether taking this variant's parts moves the value they came from.
