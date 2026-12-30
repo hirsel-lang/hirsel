@@ -818,11 +818,13 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
                 raise
             _log_phase("shells", "done", wall_s=time.monotonic() - t_phase)
         except Refused as exc:
-            # Either the seed refuses these shells, or it takes them and the CLI it stages refuses its own.
+            # The seed refuses these shells, or it takes them and the CLI it stages refuses its own, or that CLI's
+            # programs fail on them because a request has a new meaning under the same ABI. A checkout that
+            # cannot link its shells at all fails again below.
             if not any(why in str(exc) for why in ("invalid --tasks-shell: standalone.read_shell refused",
-                                                   "invalid Tasks shell")):
+                                                   "invalid Tasks shell", "Tasks shell build failed")):
                 raise
-            # These shells have another ABI. Link this checkout's shells with `seed` (which has its own working
+            # These shells do not fit. Link this checkout's shells with `seed` (which has its own working
             # Tasks shell for the linker's driver), then stage them with this checkout's CLI (which accepts the
             # new shell ABI even when `seed` does not).
             have_cli = cli.is_file()
