@@ -4,13 +4,13 @@
 pkg fn tighten(mut p: machine.Plan) {
     let mut none: Option[List[lower.DecisionNote]] = None
     let mut scratch = backend_scratch()
-    tighten_with(mut p, ir.empty_list(), mut none, mut scratch)
+    tighten_with(mut p, ir.empty_list(), [], mut none, mut scratch)
 }
 
 pkg fn tighten_noted(b: ir.Body, mut p: machine.Plan, mut notes: List[lower.DecisionNote]) {
     let mut opt: Option[List[lower.DecisionNote]] = Some(replace(mut notes, ir.empty_list()))
     let mut scratch = backend_scratch()
-    tighten_with(mut p, b.origins, mut opt, mut scratch)
+    tighten_with(mut p, b.origins, jumped_keys(b), mut opt, mut scratch)
     if let Some(take filled) = take opt {
         notes = take filled
     }
@@ -206,6 +206,7 @@ fn patterns(ops: List[machine.Op]) -> u64 {
 fn tighten_with(
     mut p: machine.Plan,
     origins: List[ir.Origin],
+    jumped: List[bool],
     mut notes: Option[List[lower.DecisionNote]],
     mut scratch: BackendScratch,
 ) {
@@ -268,7 +269,7 @@ fn tighten_with(
     if list.is_empty(ins) {
         drop_dead_words(mut p, mut ins, mut scratch, true)
     }
-    sink_words(mut p, mut ins, mut scratch)
+    sink_words(mut p, jumped, mut ins, mut scratch)
     if any & REPEATED_COMPARE != 0 {
         drop_repeated_compares(mut p, kinds)
     }
@@ -293,7 +294,7 @@ fn tighten_with(
     if any & ZERO_WORD != 0 {
         choose_clamped(mut p, mut ins, mut scratch)
     }
-    sink_past_branches(mut p, mut ins, mut scratch)
+    sink_past_branches(mut p, jumped, mut ins, mut scratch)
     scratch.kinds = take kinds
     scratch.ins = take ins
 }
@@ -4035,7 +4036,12 @@ fn cold_reader(
 
 // Set a constant that only one way out of a block reads on that way instead, when nothing else
 // leads there.
-fn sink_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+fn sink_words(
+    mut p: machine.Plan,
+    jumped: List[bool],
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+) {
     let mut count: List[u64] = []
     for i in 0u64 .. list.len(p.blocks) {
         for j in 0u64 .. list.len(p.blocks[i].ops) {
@@ -4052,7 +4058,9 @@ fn sink_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScrat
                 count = arrivals(p)
             }
             // Clearing a register sets the flags.
-            if !alone_from(p, count, i, t) || bits == 0 && !wide_flags(p.blocks[t].ops) {
+            if !alone_from(p, count, i, t)
+                || jumped_search(p, jumped, t)
+                || bits == 0 && !wide_flags(p.blocks[t].ops) {
                 continue
             }
             p.blocks[i].ops[j] = machine.Term
@@ -4117,6 +4125,55 @@ fn word_result(ops: List[machine.Op], j: u64) -> Option[u8] {
     }
 }
 
+// Which values are the key of a switch that leaves through a jump table. The table replaces the
+// compares, so it is found again only while nothing but compares stands between them.
+fn jumped_keys(b: ir.Body) -> List[bool] {
+    let mut out: List[bool] = []
+    if list.len(b.arms) < int.widen(direct.JUMPED) {
+        return out
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        if let ir.Switch(
+            value: key,
+            ..,
+        ) = b.blocks[t].term && option.is_some(direct.jump_table(b, t)) {
+            let x = ir.value_name(key)
+            while list.len(out) <= x {
+                list.push(mut out, false)
+            }
+            out[x] = true
+        }
+    }
+    out
+}
+
+// Where the compares that a jump table replaces start in `ops`, or its length.
+fn jumped_tail(jumped: List[bool], ops: List[machine.Op]) -> u64 {
+    let end = list.len(ops)
+    if list.is_empty(jumped) {
+        return end
+    }
+    let start = switch_tail_start(ops)
+    if start < end {
+        if let machine.Expect(name: x, ..) = ops[start] && x < list.len(jumped) && jumped[x] {
+            return start
+        }
+    }
+    end
+}
+
+// Whether block `t` holds some of the compares that a jump table replaces.
+fn jumped_search(p: machine.Plan, jumped: List[bool], t: u64) -> bool {
+    if t >= list.len(p.blocks) {
+        return false
+    }
+    if let machine.Search(..) = p.blocks[t].kind {
+        jumped_tail(jumped, p.blocks[t].ops) < list.len(p.blocks[t].ops)
+    } else {
+        false
+    }
+}
+
 // How far below a step the branch that leaves without its word is looked for.
 const SINK_REACH: u64 = 24
 
@@ -4125,6 +4182,8 @@ const SINK_REACH: u64 = 24
 // is not worth passing.
 fn colder_place(
     p: machine.Plan,
+    jumped: List[bool],
+    tail: u64,
     mut ins: List[u64],
     mut scratch: BackendScratch,
     mut count: List[u64],
@@ -4160,7 +4219,12 @@ fn colder_place(
                 if list.is_empty(count) {
                     count = arrivals(p)
                 }
-                return if alone_from(p, count, i, t) && (!flags || wide_flags(p.blocks[t].ops)) {
+                // The jump through a table overwrites rax and r10.
+                let kept = !jumped_search(p, jumped, t)
+                    && (k < tail || used & (reg_bit(machine.RAX) | reg_bit(machine.R10)) == 0)
+                return if kept
+                    && alone_from(p, count, i, t)
+                    && (!flags || wide_flags(p.blocks[t].ops)) {
                     Some((t, 0))
                 } else {
                     place
@@ -4172,7 +4236,7 @@ fn colder_place(
                 } else {
                     false
                 }
-            if !fails && (!flags || flags_free(p, i, k)) {
+            if k < tail && !fails && (!flags || flags_free(p, i, k)) {
                 place = Some((i, k + 1))
             }
             continue
@@ -4194,11 +4258,18 @@ fn colder_place(
 
 // Move each step on words in registers below the branches that leave without its word, so that it
 // runs only on the ways that read it.
-fn sink_past_branches(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+fn sink_past_branches(
+    mut p: machine.Plan,
+    jumped: List[bool],
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+) {
     let mut count: List[u64] = []
     // Passes that keep each block's live-ins may still have moved its operations.
     scratch.tail.block = int.U64_MAX
     for i in 0u64 .. list.len(p.blocks) {
+        // No move below crosses this point, so it stays where it is.
+        let tail = jumped_tail(jumped, p.blocks[i].ops)
         let mut j = list.len(p.blocks[i].ops)
         let mut branched = false
         while j > 0 {
@@ -4213,7 +4284,9 @@ fn sink_past_branches(mut p: machine.Plan, mut ins: List[u64], mut scratch: Back
             let Some(d) = word_result(p.blocks[i].ops, j) else {
                 continue
             }
-            let Some((t, to)) = colder_place(p, mut ins, mut scratch, mut count, i, j, d) else {
+            let Some(
+                (t, to),
+            ) = colder_place(p, jumped, tail, mut ins, mut scratch, mut count, i, j, d) else {
                 continue
             }
             if t == i {
