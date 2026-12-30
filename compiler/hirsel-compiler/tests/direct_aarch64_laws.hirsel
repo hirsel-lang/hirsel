@@ -3195,7 +3195,7 @@ fn x86_pack(
     mut regs: List[u64],
     mut high: List[Option[(u64, u64)]],
 ) {
-    if !x86_models(op) {
+    if !x86_models(op) && x86_lane_word(op, 0, 0) == None {
         fail("vector operation outside the plan model")
     }
     if machine.pack_lone(op) {
@@ -3232,6 +3232,10 @@ fn x86_pack(
         let (a, b) = x86_vector(regs, high, left)
         let (p, q) = x86_vector(regs, high, right)
         (a ^ p, b ^ q)
+    } else if x86_lane_word(op, 0, 0) != None {
+        let (a, b) = x86_vector(regs, high, left)
+        let (p, q) = x86_vector(regs, high, right)
+        (option.unwrap(x86_lane_word(op, a, p)), option.unwrap(x86_lane_word(op, b, q)))
     } else if let Some(wide) = x86_float_lanes(op) {
         let (a, b) = x86_vector(regs, high, left)
         let (p, q) = x86_vector(regs, high, right)
@@ -3250,6 +3254,152 @@ fn x86_pack(
         high[r] = None
     }
     x86_set_vector(mut regs, mut high, d, low, top)
+}
+
+// One word of the lane operations that need nothing but integers, or one exact sum.
+fn x86_lane_word(op: machine.PackOp, x: u64, y: u64) -> Option[u64] {
+    if op == machine.PackAnd {
+        return Some(x & y)
+    } else if op == machine.PackOr {
+        return Some(x | y)
+    } else if op == machine.PackAndNot {
+        return Some(y & ~x)
+    } else if op == machine.PackAddI64 {
+        return Some(int.wrapping_add(x, y))
+    } else if op == machine.PackEqI64 {
+        return Some(
+            if x == y {
+                ALL
+            } else {
+                0
+            },
+        )
+    }
+    let one = 0x3F800000u64
+    let mut out = 0u64
+    for half in 0u64 .. 2 {
+        let (a, b) = (x >> 32 * half & LOW32, y >> 32 * half & LOW32)
+        let v = if op == machine.PackAddI32 {
+            int.wrapping_add(a, b)
+        } else if op == machine.PackSubI32 {
+            int.wrapping_sub(a, b)
+        } else if op == machine.PackMulI32 {
+            int.wrapping_mul(a, b)
+        } else if op == machine.PackAddF32 {
+            xf_exact(false, a, one, b)
+        } else if op == machine.PackSubF32 {
+            xf_exact(false, a, one, b ^ xf_sign(false))
+        } else {
+            return None
+        }
+        out |= (v & LOW32) << 32 * half
+    }
+    Some(out)
+}
+
+fn x86_load_vector(mem: Map[u64, u64], at: u64) -> (u64, u64) {
+    let mut words: List[u64] = []
+    for k in 0u64 .. 4 {
+        ir.push(mut words, x86_load(mem, at + 4 * k, 4, false))
+    }
+    (words[0] | words[1] << 32, words[2] | words[3] << 32)
+}
+
+fn x86_store_vector(mut mem: Map[u64, u64], at: u64, v: (u64, u64)) {
+    let (low, top) = v
+    x86_store(mut mem, at, 4, low & LOW32)
+    x86_store(mut mem, at + 4, 4, low >> 32)
+    x86_store(mut mem, at + 8, 4, top & LOW32)
+    x86_store(mut mem, at + 12, 4, top >> 32)
+}
+
+// What an operation does to the upper halves of thirty-two byte registers, and whether that is all it
+// does. `upper` has nothing for a register whose upper half means nothing.
+fn x86_upper(
+    o: machine.Op,
+    mut regs: List[u64],
+    mut place: Option[u64],
+    mut upper: List[Option[(u64, u64)]],
+    mut high: List[Option[(u64, u64)]],
+    mut mem: Map[u64, u64],
+) -> bool {
+    x86_forget_high(o, mut upper)
+    if let machine.LoadAt(dst: d, at: x, width: 32, ..) = o {
+        let at = option.unwrap_or(place, x86_sum(regs, x))
+        place = None
+        let (low, top) = x86_load_vector(mem, at)
+        x86_set_vector(mut regs, mut high, d, low, top)
+        upper[int.widen(d) - 16] = Some(x86_load_vector(mem, at + 16))
+        return true
+    }
+    if let machine.StoreAt(src: s, at: x, width: 32) = o {
+        let at = option.unwrap_or(place, x86_sum(regs, x))
+        place = None
+        let Some(v) = upper[int.widen(s) - 16] else {
+            fail("stored an upper half that no operation set")
+        }
+        x86_store_vector(mut mem, at, x86_vector(regs, high, s))
+        x86_store_vector(mut mem, at + 16, v)
+        return true
+    }
+    if let machine.LoadPack(dst: d) = o {
+        upper[int.widen(d) - 16] = None
+    }
+    if let machine.MovePack(dst: d, src: s) = o {
+        let v = match s {
+            machine.Reg(r) => upper[int.widen(r) - 16],
+            machine.Slot(
+                off,
+            ) => if let (
+                Some(a),
+                Some(b),
+            ) = (ir.map_get(mem, off - 16), ir.map_get(mem, off - 24)) {
+                Some((a, b))
+            } else {
+                None
+            },
+        }
+        match d {
+            machine.Reg(r) => {
+                upper[int.widen(r) - 16] = v
+            }
+            machine.Slot(off) => {
+                let (a, b) = option.unwrap_or(v, (0xBAD0000u64, 0xBAD0000u64))
+                ir.map_insert(mut mem, off - 16, a)
+                ir.map_insert(mut mem, off - 24, b)
+            }
+        }
+    }
+    if let machine.Pack(op: op, count: n, dst: d, left: l, right: r) = o {
+        let mut out: Option[(u64, u64)] = None
+        let inputs = machine.pack_inputs(op).0
+        let copies = inputs == 0
+        if machine.doubles(op)
+            && (
+                copies
+                    || upper[int.widen(l) - 16] != None
+                        && (inputs < 2 || upper[int.widen(r) - 16] != None)
+            ) {
+            let mut low = clone(regs)
+            let mut top = clone(high)
+            if !copies {
+                for x in 0u64 .. 16 {
+                    top[x] = upper[x]
+                    if let Some((a, _)) = upper[x] {
+                        low[16 + x] = a
+                    }
+                }
+            }
+            x86_pack(op, option.unwrap_or(n, 0), d, l, r, mut low, mut top)
+            out = Some(x86_vector(low, top, d))
+        }
+        upper[0] = None
+        upper[1] = None
+        if d >= 16 {
+            upper[int.widen(d) - 16] = out
+        }
+    }
+    false
 }
 
 // Copies a vector. The slots `frame` counts from hold its low word at `off` and its high word
@@ -3303,6 +3453,19 @@ fn x86_run(p: machine.Plan, args: List[u64]) -> (u64, u64) {
 
 // `x86_run` with each float operation in the form for x86-64-v3 or for the baseline.
 fn x86_run_as(p: machine.Plan, args: List[u64], v3: bool) -> (u64, u64) {
+    let mut mem: Map[u64, u64] = map.new()
+    x86_run_on(p, args, v3, false, mut mem)
+}
+
+// Runs a plan on the memory given. `long` says that copies and lane operations take all thirty-two
+// bytes of a vector register.
+fn x86_run_on(
+    p: machine.Plan,
+    args: List[u64],
+    v3: bool,
+    long: bool,
+    mut mem: Map[u64, u64],
+) -> (u64, u64) {
     let mut regs: List[u64] = []
     for r in 0u64 .. 32 {
         ir.push(mut regs, 0xDEAD + r)
@@ -3312,9 +3475,9 @@ fn x86_run_as(p: machine.Plan, args: List[u64], v3: bool) -> (u64, u64) {
     }
     regs[int.widen(machine.R14)] = 1000
     regs[int.widen(machine.RBP)] = X86_RBP
-    let mut mem: Map[u64, u64] = map.new()
     let mut f = x86_flags(1, false, false)
     let mut high = x86_high_words()
+    let mut upper = x86_high_words()
     let mut known = false
     let mut place: Option[u64] = None
     let mut at = 0u64
@@ -3328,6 +3491,9 @@ fn x86_run_as(p: machine.Plan, args: List[u64], v3: bool) -> (u64, u64) {
             steps += 1
             assert(steps < 10000)
             x86_forget_high(o, mut high)
+            if long && x86_upper(o, mut regs, mut place, mut upper, mut high, mut mem) {
+                continue
+            }
             match o {
                 machine.Enter(..)
                     | machine.Origin(..)
@@ -3688,15 +3854,14 @@ fn x86_run_as(p: machine.Plan, args: List[u64], v3: bool) -> (u64, u64) {
                 }
                 machine.LoadPack(dst: d) => {
                     let at = option.unwrap_or(place, regs[int.widen(machine.R10)])
-                    let low = x86_load(mem, at, 8, false)
-                    x86_set_vector(mut regs, mut high, d, low, x86_load(mem, at + 8, 8, false))
+                    let (low, top) = x86_load_vector(mem, at)
+                    x86_set_vector(mut regs, mut high, d, low, top)
                     place = None
                 }
                 machine.StorePack(src: s) => {
                     let at = option.unwrap_or(place, regs[int.widen(machine.R10)])
                     let (low, top) = x86_vector(regs, high, s)
-                    x86_store(mut mem, at, 8, low)
-                    x86_store(mut mem, at + 8, 8, top)
+                    x86_store_vector(mut mem, at, (low, top))
                     place = None
                 }
                 machine.Literal(..)

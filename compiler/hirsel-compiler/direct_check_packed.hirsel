@@ -1,19 +1,29 @@
 // Whole vectors in a checked plan. A register holding vector `name` is tagged `name`. In the
 // frame its low word is tagged `name` and the word above it `name ^ HALF`, so one that lost
-// either word is no vector, and no word move can stand for a vector's.
+// either word is no vector, and no word move can stand for a vector's. Where the body has
+// doubled names every vector has four words in the frame, all tagged: the upper two of a
+// vector of sixteen bytes hold nothing, but are written with it.
 
 // A vector the operations before computed, not yet named.
 const PACKED: u64 = 18446744073709551500
 
 const HALF: u64 = 1099511627776
 
+const UPPER: u64 = 2199023255552
+
+// A doubled vector the operations before computed, not yet named.
+const DOUBLED: u64 = 18446744073709551400
+
 fn low_tag(wides: ir.Range, tag: u64) -> bool {
-    wides.len != 0 && (tag == PACKED || direct.in_range(wides, tag))
+    wides.len != 0 && (tag == PACKED || tag == DOUBLED || direct.in_range(wides, tag))
 }
 
 // Whether a word holds part of a vector.
 fn part_tag(wides: ir.Range, tag: u64) -> bool {
-    low_tag(wides, tag) || low_tag(wides, tag ^ HALF)
+    low_tag(wides, tag)
+        || low_tag(wides, tag ^ HALF)
+        || low_tag(wides, tag ^ UPPER)
+        || low_tag(wides, tag ^ UPPER ^ HALF)
 }
 
 // The tag of the vector at `at`, or UNKNOWN when none is whole there.
@@ -27,6 +37,14 @@ fn wide_at(c: Ctx, s: List[u64], at: machine.Loc, block: u64, op: u64) -> Result
         machine.Reg(_) => {}
         machine.Slot(off) => {
             if off < 8 || get(c, s, machine.Slot(off - 8), block, op)? != tag ^ HALF {
+                return Ok(UNKNOWN)
+            }
+            if c.doubled.len != 0
+                && (
+                    off < 24
+                        || get(c, s, machine.Slot(off - 16), block, op)? != tag ^ UPPER
+                        || get(c, s, machine.Slot(off - 24), block, op)? != tag ^ UPPER ^ HALF
+                ) {
                 return Ok(UNKNOWN)
             }
         }
@@ -49,6 +67,14 @@ fn set_wide(
             return Error(Shape(block: block, op: op))
         }
         let _ = set_live(c, mut s, mut live, machine.Slot(off - 8), tag ^ HALF, block, op)?
+        if c.doubled.len != 0 {
+            if off < 24 {
+                return Error(Shape(block: block, op: op))
+            }
+            let above = tag ^ UPPER
+            let _ = set_live(c, mut s, mut live, machine.Slot(off - 16), above, block, op)?
+            let _ = set_live(c, mut s, mut live, machine.Slot(off - 24), above ^ HALF, block, op)?
+        }
     }
     Ok(())
 }
@@ -95,20 +121,29 @@ fn define_wide(
     block: u64,
     op: u64,
 ) -> Result[(), CheckFault] {
-    if wide_at(c, sc.state, at, block, op)? != PACKED {
+    let made = if direct.in_range(c.doubled, name) {
+        DOUBLED
+    } else {
+        PACKED
+    }
+    if wide_at(c, sc.state, at, block, op)? != made {
         return Error(Result(block: block, op: op))
     }
     if !introduced(mut sc.named, name) {
-        kill_wide(mut sc.state, mut sc.live, name)
+        kill_wide(c, mut sc.state, mut sc.live, name)
     }
     set_wide(c, mut sc.state, mut sc.live, at, name, block, op)?
     ir.push(mut sc.group.defines, name)
     Ok(())
 }
 
-fn kill_wide(mut s: List[u64], mut live: List[u64], name: u64) {
+fn kill_wide(c: Ctx, mut s: List[u64], mut live: List[u64], name: u64) {
     kill_live(mut s, mut live, name)
     kill_live(mut s, mut live, name ^ HALF)
+    if c.doubled.len != 0 {
+        kill_live(mut s, mut live, name ^ UPPER)
+        kill_live(mut s, mut live, name ^ UPPER ^ HALF)
+    }
 }
 
 // What the home of parameter `param` holds, where an edge passes it `arg`.
@@ -122,7 +157,8 @@ fn passed(
     op: u64,
 ) -> Result[u64, CheckFault] {
     let wide = direct.in_range(c.wides, param)
-    if direct.in_range(c.wides, arg) != wide {
+    if direct.in_range(c.wides, arg) != wide
+        || direct.in_range(c.doubled, arg) != direct.in_range(c.doubled, param) {
         return Error(Shape(block: block, op: op))
     }
     if wide {
@@ -147,6 +183,27 @@ fn stored_wide(b: ir.Body, g: Group) -> Option[u64] {
     }
 }
 
+// Whether the open instruction reads a doubled vector.
+fn loads_doubled(b: ir.Body, g: Group) -> bool {
+    if !g.open || g.term {
+        return false
+    }
+    if let ir.Read(result: r, ..) = b.insts[g.inst] {
+        machine.is_doubled(b, r)
+    } else {
+        false
+    }
+}
+
+// Whether call `k` makes a doubled vector.
+fn makes_doubled(b: ir.Body, k: u64) -> bool {
+    let ir.Call(call: call) = b.insts[k] else {
+        return false
+    }
+    let results = b.calls[int.widen(call.id)].results
+    results.len == 1 && machine.is_doubled(b, b.pool[int.widen(results.start)])
+}
+
 fn check_pack(
     b: ir.Body,
     c: Ctx,
@@ -162,7 +219,22 @@ fn check_pack(
             set_wide(c, mut sc.state, mut sc.live, machine.Reg(d), PACKED, i, j)
         }
         machine.StorePack(src: s) => {
-            if stored_wide(b, sc.group) != Some(sc.state[int.widen(s)]) {
+            let tag = sc.state[int.widen(s)]
+            if stored_wide(b, sc.group) != Some(tag) || direct.in_range(c.doubled, tag) {
+                return Error(Operands(inst: sc.group.inst))
+            }
+            Ok(())
+        }
+        machine.LoadAt(dst: d, width: 32, ..) => {
+            if !loads_doubled(b, sc.group) {
+                return Error(Operands(inst: sc.group.inst))
+            }
+            forget_scratch(c, mut sc, i, j)?
+            set_wide(c, mut sc.state, mut sc.live, machine.Reg(d), DOUBLED, i, j)
+        }
+        machine.StoreAt(src: s, width: 32, ..) => {
+            let tag = sc.state[int.widen(s)]
+            if stored_wide(b, sc.group) != Some(tag) || !direct.in_range(c.doubled, tag) {
                 return Error(Operands(inst: sc.group.inst))
             }
             Ok(())
@@ -176,7 +248,9 @@ fn check_pack(
                 let last = machine.Reg(machine.XMM15)
                 let _ = set_live(c, mut sc.state, mut sc.live, last, UNKNOWN, i, j)?
             }
-            let tag = if machine.pack_wide(op) {
+            let tag = if makes_doubled(b, sc.group.inst) {
+                DOUBLED
+            } else if machine.pack_wide(op) {
                 PACKED
             } else {
                 RESULT
@@ -317,10 +391,17 @@ fn pack_reads(
     let ir.Call(call: call) = b.insts[k] else {
         return false
     }
+    let doubled = makes_doubled(b, k)
+    if doubled && !machine.doubles(op) {
+        return false
+    }
     let args = b.calls[int.widen(call.id)].args
     let regs = [l, r, machine.XMM15]
     for i in 0u64 .. int.widen(args.len) {
         let ir.ByValue(v) = b.args[int.widen(args.start) + i] else {
+            return false
+        }
+        if machine.is_doubled(b, v) != (doubled && machine.is_wide(b, v)) {
             return false
         }
         let name = ir.value_name(v)
@@ -356,6 +437,11 @@ fn legal_pack(o: machine.Op) -> bool {
         machine.MovePack(dst: d, src: s) => vector_place(d) && vector_place(s),
         machine.LoadPack(dst: r)
             | machine.StorePack(src: r) => vector_register(r) && r != machine.XMM1,
+        // Selection leaves the whole address in r10. Only encoding folds one into the access.
+        machine.LoadAt(dst: r, at: at, width: 32, ..)
+            | machine.StoreAt(src: r, at: at, width: 32) => {
+            vector_register(r) && r != machine.XMM1 && at == machine.at_address()
+        }
         machine.Pack(op: op, count: count, dst: d, left: l, right: r) => {
             let (wides, words) = machine.pack_inputs(op)
             let n = wides + words

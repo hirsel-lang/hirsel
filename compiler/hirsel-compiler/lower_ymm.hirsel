@@ -1,0 +1,1595 @@
+// Two 128-bit vectors that hold the halves of one 256-bit value become one name, for code that
+// only runs where every register is that wide.
+//
+// Blocks that always follow one another are one block first. Then
+// two names are one pair when the same lane-by-lane operation makes both in one block from
+// pairs, or when both are parameters of one block that each edge passes a pair. Both then
+// change together, and the pair is made where the later half was. So nothing between two loads
+// may write memory, and between two stores nothing may read it, write it or leave the block.
+// Names linked by such a rule stand or fall together.
+
+type YmmUse: plain {
+    // An instruction, or past those an edge.
+    site: u64,
+    arg: u64
+}
+
+type YmmPair: plain {
+    lo: u64,
+    hi: u64
+}
+
+type Ymm {
+    base: u64,
+    block: List[u64],
+    // The instruction that makes a name, or its place among its block's parameters.
+    at: List[u64],
+    param: List[bool],
+    // Each instruction's block.
+    home: List[u64],
+    left: List[u64],
+    uses: List[List[YmmUse]],
+    target: List[u64],
+    into: List[List[u64]],
+    pairs: List[YmmPair],
+    // Each pair's representative among those that stand or fall with it.
+    root: List[u64],
+    dead: List[bool],
+    of: List[u64],
+    twice: List[u64],
+    // The pair whose two halves an instruction stores, and the later store of the two.
+    stores: List[(u64, u64, u64)]
+}
+
+pkg fn doubled_vectors(b: ir.Body) -> Option[ir.Body] {
+    if b.packed.len < 2 || ir.end(b.packed) != int.widen(b.values) {
+        return None
+    }
+    let mut known = nothing_known()
+    if !know_flow(b, mut known) {
+        return None
+    }
+    let Some(take flow) = core.replace(mut known.flow, None) else {
+        return None
+    }
+    if let Some(take w) = ymm_unbroken(b, flow) {
+        known = nothing_known()
+        if !know_flow(w, mut known) {
+            return None
+        }
+        let Some(take after) = core.replace(mut known.flow, None) else {
+            return None
+        }
+        return ymm_doubled(w, after)
+    }
+    ymm_doubled(b, flow)
+}
+
+// The body with each block that only one other reaches, by a jump it always takes, run as the end
+// of that one. The block stays and holds nothing, but the last of a row keeps what follows its last
+// vector, so that a comparison stays next to the branch that reads it.
+fn ymm_unbroken(b: ir.Body, flow: PrFlow) -> Option[ir.Body] {
+    let n = list.len(b.blocks)
+    let mut after: List[u64] = ir.empty_list()
+    ir.fill(mut after, n, PR_NONE)
+    let mut inner: List[bool] = ir.empty_list()
+    ir.fill(mut inner, n, false)
+    let mut any = false
+    for u in 1u64 .. n {
+        if !flow.reach[u]
+            || flow.exc[u]
+            || b.blocks[u].params.len != 0
+            || list.len(flow.preds[u]) != 1 {
+            continue
+        }
+        let t = flow.preds[u][0]
+        if let ir.Jump(..) = b.blocks[t].term {
+            after[t] = u
+            inner[u] = true
+        }
+    }
+    let mut kept: List[u64] = list.with_capacity(n)
+    for t in 0u64 .. n {
+        let insts = b.blocks[t].insts
+        let from = if !inner[t] {
+            int.widen(insts.start)
+        } else if after[t] != PR_NONE {
+            ir.end(insts)
+        } else {
+            ymm_last(b, t)
+        }
+        any = any || inner[t] && from != int.widen(insts.start)
+        ir.push(mut kept, from)
+    }
+    if !any {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
+    for t in 0u64 .. n {
+        let start = list.len(insts)
+        for k in kept[t] .. ir.end(b.blocks[t].insts) {
+            ir.push(mut insts, b.insts[k])
+            ir.push(mut origins, b.origins[k])
+        }
+        let mut u = if inner[t] {
+            PR_NONE
+        } else {
+            after[t]
+        }
+        while u != PR_NONE {
+            for k in int.widen(b.blocks[u].insts.start) .. kept[u] {
+                ir.push(mut insts, b.insts[k])
+                ir.push(mut origins, b.origins[k])
+            }
+            u = after[u]
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    Some(take w)
+}
+
+// The end of the last instruction of block `t` that makes or reads a vector.
+fn ymm_last(b: ir.Body, t: u64) -> u64 {
+    let base: u64 = int.widen(b.packed.start)
+    let mut names: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut k = ir.end(b.blocks[t].insts)
+    while k > int.widen(b.blocks[t].insts.start) {
+        ir.clear(mut names)
+        ir.clear(mut defs)
+        ir.operands(b, b.insts[k - 1], mut names, mut defs)
+        for x in names {
+            if x >= base && x - base < int.widen(b.packed.len) {
+                return k
+            }
+        }
+        for x in defs {
+            if x >= base && x - base < int.widen(b.packed.len) {
+                return k
+            }
+        }
+        k -= 1
+    }
+    k
+}
+
+fn ymm_doubled(b: ir.Body, flow: PrFlow) -> Option[ir.Body] {
+    let mut y = ymm_facts(b)?
+    let words = follow_word_sums(b, flow)
+    let quiet = quiet_calls(b)
+    let mut done = 0u64
+    ymm_seed(b, words, quiet, mut y)
+    while done < list.len(y.pairs) {
+        if !ymm_follow(b, words, quiet, mut y, done) {
+            ymm_fail(mut y, done)
+        }
+        done += 1
+    }
+    let n = list.len(b.blocks)
+    let (take depth, _) = pk_loops(b, flow, pr_idoms(flow, n), n)
+    if !ymm_worth(b, mut y, depth) {
+        return None
+    }
+    let mut w = ymm_build(b, words, quiet, mut y)
+    if let Some(near) = ymm_near(w, flow) {
+        ymm_rebase(mut w, near)
+    }
+    Some(take w)
+}
+
+fn ymm_facts(b: ir.Body) -> Option[Ymm] {
+    let names = ir.names(b)
+    let base: u64 = int.widen(b.packed.start)
+    let wides: u64 = int.widen(b.packed.len)
+    let mut block: List[u64] = ir.empty_list()
+    ir.fill(mut block, names, PR_NONE)
+    let mut at = clone(block)
+    let mut param: List[bool] = ir.empty_list()
+    ir.fill(mut param, names, false)
+    let mut home: List[u64] = ir.empty_list()
+    ir.fill(mut home, list.len(b.insts), PR_NONE)
+    let mut left: List[u64] = ir.empty_list()
+    ir.fill(mut left, names, 0)
+    let mut uses: List[List[YmmUse]] = list.with_capacity(wides)
+    for _ in 0u64 .. wides {
+        ir.push(mut uses, ir.empty_list())
+    }
+    let mut into: List[List[u64]] = list.with_capacity(list.len(b.blocks))
+    for _ in 0u64 .. list.len(b.blocks) {
+        ir.push(mut into, ir.empty_list())
+    }
+    let mut target: List[u64] = ir.empty_list()
+    ir.fill(mut target, list.len(b.edges), PR_NONE)
+    let mut defs: List[u64] = ir.empty_list()
+    let mut used: List[u64] = ir.empty_list()
+    let mut edges: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let ps = b.blocks[t].params
+        for i in 0u64 .. int.widen(ps.len) {
+            let x = ir.value_name(b.pool[int.widen(ps.start) + i])
+            if block[x] != PR_NONE {
+                return None
+            }
+            block[x] = t
+            at[x] = i
+            param[x] = true
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.clear(mut defs)
+            ir.clear(mut used)
+            ir.operands(b, b.insts[k], mut used, mut defs)
+            home[k] = t
+            for d in defs {
+                if block[d] != PR_NONE {
+                    return None
+                }
+                block[d] = t
+                at[d] = k
+            }
+            for i in 0u64 .. list.len(used) {
+                let x = used[i]
+                left[x] += 1
+                if x >= base && x - base < wides {
+                    ir.push(mut uses[x - base], YmmUse(site: k, arg: i))
+                }
+            }
+        }
+        ir.clear(mut used)
+        ir.terminator_uses(b, t, mut used)
+        for x in used {
+            left[x] += 1
+        }
+        ir.clear(mut edges)
+        rw_term_edges(b, t, mut edges)
+        for e in edges {
+            if target[e] != PR_NONE {
+                return None
+            }
+            target[e] = int.widen(b.edges[e].target.id)
+            ir.push(mut into[target[e]], e)
+            let args = b.edges[e].args
+            for i in 0u64 .. int.widen(args.len) {
+                let x = ir.value_name(b.pool[int.widen(args.start) + i])
+                if x >= base && x - base < wides {
+                    ir.push(mut uses[x - base], YmmUse(site: list.len(b.insts) + e, arg: i))
+                }
+            }
+        }
+    }
+    let mut of: List[u64] = ir.empty_list()
+    ir.fill(mut of, wides, PR_NONE)
+    let twice = clone(of)
+    Some(Ymm(
+        base: base,
+        block: take block,
+        at: take at,
+        param: take param,
+        home: take home,
+        left: take left,
+        uses: take uses,
+        target: take target,
+        into: take into,
+        pairs: ir.empty_list(),
+        root: ir.empty_list(),
+        dead: ir.empty_list(),
+        of: take of,
+        twice: take twice,
+        stores: ir.empty_list(),
+    ))
+}
+
+// The first pairs are of vectors loaded or stored next to each other.
+fn ymm_seed(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) {
+    for t in 0u64 .. list.len(b.blocks) {
+        let mut loads: Map[(u64, u64, u64), u64] = map.new()
+        let mut stores: Map[(u64, u64, u64), u64] = map.new()
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let (a, v, store) = match b.insts[k] {
+                ir.Read(result: r, address: a) => (a, r, false),
+                ir.Store(address: a, value: v) => (a, v, true),
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Locate(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Call(..) => continue,
+            }
+            if !machine.is_wide(b, v) {
+                continue
+            }
+            let Some(at) = ymm_place(b, words, a) else {
+                continue
+            }
+            let below = (at.root, at.index, int.wrapping_sub(at.offset, 16))
+            let above = (at.root, at.index, int.wrapping_add(at.offset, 16))
+            for beside in [below, above] {
+                let found = if store {
+                    ir.map_get(stores, beside)
+                } else {
+                    ir.map_get(loads, beside)
+                }
+                let Some(j) = found else {
+                    continue
+                }
+                let (l, h) = if ymm_beside(b, words, j, k) {
+                    (j, k)
+                } else {
+                    (k, j)
+                }
+                if ymm_quiet_between(b, words, quiet, j, k, store) {
+                    let _ = ymm_pair(b, words, quiet, mut y, ymm_value(b, l), ymm_value(b, h))
+                }
+            }
+            if store {
+                ir.map_insert(mut stores, (at.root, at.index, at.offset), k)
+            } else {
+                ir.map_insert(mut loads, (at.root, at.index, at.offset), k)
+            }
+        }
+    }
+}
+
+fn ymm_value(b: ir.Body, k: u64) -> u64 {
+    if let ir.Read(result: v, ..) | ir.Store(value: v, ..) = b.insts[k] {
+        ir.value_name(v)
+    } else {
+        PR_NONE
+    }
+}
+
+// Where a vector lies in memory other than the frame's.
+fn ymm_place(b: ir.Body, words: WordSums, a: ir.AddressId) -> Option[HeldWord] {
+    let at = address_word(b, Some(sum_view(words)), a)?
+    if at.root >= SLOT_ROOTS {
+        None
+    } else {
+        Some(at)
+    }
+}
+
+// Whether access `h` is of the sixteen bytes after those of access `l`.
+fn ymm_beside(b: ir.Body, words: WordSums, l: u64, h: u64) -> bool {
+    let (ir.Read(address: x, ..) | ir.Store(address: x, ..)) = b.insts[l] else {
+        return false
+    }
+    let (ir.Read(address: z, ..) | ir.Store(address: z, ..)) = b.insts[h] else {
+        return false
+    }
+    let (Some(lower), Some(upper)) = (ymm_place(b, words, x), ymm_place(b, words, z)) else {
+        return false
+    }
+    same_place(lower, upper) && int.wrapping_sub(upper.offset, lower.offset) == 16
+}
+
+const YMM_BACK: u64 = 256
+
+// Whether the first of accesses `j` and `k` can move down to the second.
+fn ymm_quiet_between(
+    b: ir.Body,
+    words: WordSums,
+    quiet: List[bool],
+    j: u64,
+    k: u64,
+    store: bool,
+) -> bool {
+    let (first, last) = if j < k {
+        (j, k)
+    } else {
+        (k, j)
+    }
+    if last - first > YMM_BACK {
+        return false
+    }
+    let (ir.Read(address: from, ..) | ir.Store(address: from, ..)) = b.insts[first] else {
+        return false
+    }
+    let Some(mine) = ymm_place(b, words, from) else {
+        return false
+    }
+    for i in first + 1 .. last {
+        let clear = match b.insts[i] {
+            ir.Const(..) | ir.Literal(..) | ir.Compare(..) | ir.Locate(..) => true,
+            ir.Binary(fail: f, ..) => !store || f == None,
+            ir.Place(address: a, fail: f) => {
+                !store || f == None && !option.is_none(address_word(b, Some(sum_view(words)), a))
+            }
+            ir.Read(address: a, result: r) => !store || ymm_apart(b, words, mine, a, r),
+            ir.Store(address: a, value: v) => ymm_apart(b, words, mine, a, v),
+            ir.Drop(..) | ir.Tick(..) => false,
+            ir.Call(
+                call: c,
+            ) => quiet[int.widen(c.id)] && (machine.inline_pack(b, i) != None || !store),
+        }
+        if !clear {
+            return false
+        }
+    }
+    true
+}
+
+fn ymm_apart(b: ir.Body, words: WordSums, x: HeldWord, a: ir.AddressId, v: ir.ValueId) -> bool {
+    let Some(z) = ymm_place(b, words, a) else {
+        return false
+    }
+    let wide = if machine.is_wide(b, v) {
+        16
+    } else {
+        z.width
+    }
+    let after = int.wrapping_sub(z.offset, x.offset)
+    let before = int.wrapping_sub(x.offset, z.offset)
+    same_place(x, z) && (after >= 16 && after < 1u64 << 32 || before >= wide && before < 1u64 << 32)
+}
+
+fn ymm_call(b: ir.Body, k: u64) -> Option[(machine.PackOp, ir.CallRow)] {
+    let op = machine.vector_pack(b, k)?
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    Some((op, b.calls[int.widen(c.id)]))
+}
+
+fn ymm_same_word(b: ir.Body, y: Ymm, l: u64, h: u64) -> bool {
+    if l == h {
+        return true
+    }
+    if y.param[l] || y.param[h] || y.at[l] == PR_NONE || y.at[h] == PR_NONE {
+        return false
+    }
+    let (ir.Const(bits: x, ..), ir.Const(bits: z, ..)) = (b.insts[y.at[l]], b.insts[y.at[h]]) else {
+        return false
+    }
+    x == z
+}
+
+// The pair of `lo` and `hi`, made now if nothing forbids it.
+fn ymm_pair(
+    b: ir.Body,
+    words: WordSums,
+    quiet: List[bool],
+    mut y: Ymm,
+    lo: u64,
+    hi: u64,
+) -> Option[u64] {
+    if lo == hi {
+        return ymm_spread(b, mut y, lo, YMM_DEEP)
+    }
+    let (l, h) = (lo - y.base, hi - y.base)
+    let next = list.len(y.pairs)
+    if y.of[l] != PR_NONE || y.of[h] != PR_NONE {
+        return if y.of[l] == y.of[h] && y.pairs[y.of[l]].lo == lo {
+            Some(y.of[l])
+        } else {
+            None
+        }
+    }
+    if !ymm_alike(b, words, quiet, y, lo, hi) {
+        return None
+    }
+    y.of[l] = next
+    y.of[h] = next
+    ir.push(mut y.pairs, YmmPair(lo: lo, hi: hi))
+    ir.push(mut y.root, next)
+    ir.push(mut y.dead, false)
+    Some(next)
+}
+
+const YMM_DEEP: u64 = 4
+
+// The pair of one name with itself, made now if words in every lane are all it comes from. The
+// pairs it comes from are numbered before it.
+fn ymm_spread(b: ir.Body, mut y: Ymm, x: u64, deep: u64) -> Option[u64] {
+    let l = x - y.base
+    if y.twice[l] != PR_NONE {
+        return Some(y.twice[l])
+    }
+    if deep == 0 || y.param[x] || y.at[x] == PR_NONE {
+        return None
+    }
+    let (op, row) = ymm_call(b, y.at[x])?
+    if !machine.doubles(op) {
+        return None
+    }
+    for a in 0u64 .. machine.pack_inputs(op).0 {
+        let _ = ymm_spread(b, mut y, pk_arg(b, row, a), deep - 1)?
+    }
+    let next = list.len(y.pairs)
+    y.twice[l] = next
+    ir.push(mut y.pairs, YmmPair(lo: x, hi: x))
+    ir.push(mut y.root, next)
+    ir.push(mut y.dead, false)
+    Some(next)
+}
+
+fn ymm_alike(b: ir.Body, words: WordSums, quiet: List[bool], y: Ymm, lo: u64, hi: u64) -> bool {
+    if y.block[lo] == PR_NONE || y.block[lo] != y.block[hi] || y.param[lo] != y.param[hi] {
+        return false
+    }
+    if y.param[lo] {
+        return true
+    }
+    let (i, j) = (y.at[lo], y.at[hi])
+    if let ir.Read(..) = b.insts[i] {
+        return ymm_beside(b, words, i, j) && ymm_quiet_between(b, words, quiet, i, j, false)
+    }
+    let (Some((op, l)), Some((other, h))) = (ymm_call(b, i), ymm_call(b, j)) else {
+        return false
+    }
+    if op != other || !machine.doubles(op) {
+        return false
+    }
+    let (wides, plain) = machine.pack_inputs(op)
+    for a in wides .. wides + plain {
+        if !ymm_same_word(b, y, pk_arg(b, l, a), pk_arg(b, h, a)) {
+            return false
+        }
+    }
+    true
+}
+
+fn ymm_find(mut y: Ymm, p: u64) -> u64 {
+    let mut x = p
+    while y.root[x] != x {
+        y.root[x] = y.root[y.root[x]]
+        x = y.root[x]
+    }
+    x
+}
+
+fn ymm_fail(mut y: Ymm, p: u64) {
+    let r = ymm_find(mut y, p)
+    y.dead[r] = true
+}
+
+// Whether `lo` and `hi` are a pair, which then stands or falls with pair `p`.
+fn ymm_link(
+    b: ir.Body,
+    words: WordSums,
+    quiet: List[bool],
+    mut y: Ymm,
+    p: u64,
+    lo: u64,
+    hi: u64,
+) -> bool {
+    let Some(q) = ymm_pair(b, words, quiet, mut y, lo, hi) else {
+        return false
+    }
+    if lo == hi {
+        return true
+    }
+    let (x, z) = (ymm_find(mut y, p), ymm_find(mut y, q))
+    if x != z {
+        let dead = y.dead[x] || y.dead[z]
+        y.root[z] = x
+        y.dead[x] = dead
+    }
+    true
+}
+
+// Pairs what pair `p` is made of and what is made of it. False if either cannot be.
+fn ymm_follow(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm, p: u64) -> bool {
+    let YmmPair(lo: lo, hi: hi) = y.pairs[p]
+    if lo == hi {
+        return true
+    }
+    if y.param[lo] {
+        let t = y.block[lo]
+        let mut i = 0u64
+        if list.is_empty(y.into[t]) {
+            return false
+        }
+        while i < list.len(y.into[t]) {
+            let base: u64 = int.widen(b.edges[y.into[t][i]].args.start)
+            let l = ir.value_name(b.pool[base + y.at[lo]])
+            let h = ir.value_name(b.pool[base + y.at[hi]])
+            if !ymm_link(b, words, quiet, mut y, p, l, h) {
+                return false
+            }
+            i += 1
+        }
+    } else if let Some((op, l)) = ymm_call(b, y.at[lo]) {
+        let ir.Call(call: c) = b.insts[y.at[hi]] else {
+            return false
+        }
+        let h = b.calls[int.widen(c.id)]
+        for a in 0u64 .. machine.pack_inputs(op).0 {
+            if !ymm_link(b, words, quiet, mut y, p, pk_arg(b, l, a), pk_arg(b, h, a)) {
+                return false
+            }
+        }
+    }
+    let count = list.len(y.uses[lo - y.base])
+    if count != list.len(y.uses[hi - y.base]) || count != y.left[lo] || count != y.left[hi] {
+        return false
+    }
+    for i in 0u64 .. count {
+        let (u, v) = (y.uses[lo - y.base][i], y.uses[hi - y.base][i])
+        if !ymm_use(b, words, quiet, mut y, p, u, v) {
+            return false
+        }
+    }
+    true
+}
+
+// Whether use `u` of the low half and `v` of the high half are one use of the pair.
+fn ymm_use(
+    b: ir.Body,
+    words: WordSums,
+    quiet: List[bool],
+    mut y: Ymm,
+    p: u64,
+    u: YmmUse,
+    v: YmmUse,
+) -> bool {
+    let insts = list.len(b.insts)
+    if u.site >= insts {
+        if u.site != v.site {
+            return false
+        }
+        let t = y.target[u.site - insts]
+        let base: u64 = int.widen(b.blocks[t].params.start)
+        let l = ir.value_name(b.pool[base + u.arg])
+        let h = ir.value_name(b.pool[base + v.arg])
+        return ymm_link(b, words, quiet, mut y, p, l, h)
+    }
+    if v.site >= insts || u.arg != v.arg {
+        return false
+    }
+    if let ir.Store(..) = b.insts[u.site] {
+        if !ymm_beside(b, words, u.site, v.site)
+            || y.home[u.site] != y.home[v.site]
+            || !ymm_quiet_between(b, words, quiet, u.site, v.site, true) {
+            return false
+        }
+        ir.push(mut y.stores, (p, u.site, v.site))
+        return true
+    }
+    let (Some((_, l)), Some((_, h))) = (ymm_call(b, u.site), ymm_call(b, v.site)) else {
+        return false
+    }
+    let made = ir.value_name(b.pool[int.widen(l.results.start)])
+    let other = ir.value_name(b.pool[int.widen(h.results.start)])
+    machine.is_wide(b, b.pool[int.widen(l.results.start)])
+        && machine.is_wide(b, b.pool[int.widen(h.results.start)])
+        && made != other
+        && ymm_link(b, words, quiet, mut y, p, made, other)
+}
+
+fn ymm_lives(mut y: Ymm, p: u64) -> bool {
+    if p == PR_NONE {
+        return false
+    }
+    let r = ymm_find(mut y, p)
+    !y.dead[r]
+}
+
+// Whether every vector a loop makes is half of a pair, or one word in every lane that pairs
+// use. Half-width code in a loop is served better by the copy of the loop made later.
+fn ymm_worth(b: ir.Body, mut y: Ymm, depth: List[u64]) -> bool {
+    let mut any = false
+    for i in 0u64 .. int.widen(b.packed.len) {
+        let x = y.base + i
+        if y.block[x] == PR_NONE {
+            continue
+        }
+        if ymm_lives(mut y, y.of[i]) {
+            any = true
+        } else if depth[y.block[x]] != 0 && y.twice[i] == PR_NONE {
+            return false
+        }
+    }
+    any
+}
+
+// The body with each live pair as one name, numbered after every other vector.
+fn ymm_build(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) -> ir.Body {
+    let mut w = ir.dup(b)
+    let mut left = clone(y.left)
+    let count = list.len(y.pairs)
+    // The doubled name of each pair, from zero.
+    let mut made: List[u64] = ir.empty_list()
+    ir.fill(mut made, count, PR_NONE)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut out: List[u64] = ir.empty_list()
+    ir.fill(mut out, list.len(b.insts), PR_NONE)
+    let mut doubled = 0u64
+    for p in 0u64 .. count {
+        let YmmPair(lo: lo, hi: hi) = y.pairs[p]
+        if lo == hi || !ymm_lives(mut y, p) {
+            continue
+        }
+        made[p] = doubled
+        doubled += 1
+        if y.param[lo] {
+            continue
+        }
+        let (i, j) = (y.at[lo], y.at[hi])
+        let (first, last) = if i < j {
+            (i, j)
+        } else {
+            (j, i)
+        }
+        gone[first] = true
+        out[last] = p
+        let (Some((op, l)), Some((_, h))) = (ymm_call(b, i), ymm_call(b, j)) else {
+            continue
+        }
+        for a in 0u64 .. machine.pack_inputs(op).0 {
+            let (x, z) = (pk_arg(b, l, a), pk_arg(b, h, a))
+            left[x] -= 1
+            left[z] -= 1
+            if x == z && made[y.twice[x - y.base]] == PR_NONE {
+                made[y.twice[x - y.base]] = doubled
+                doubled += 1
+            }
+        }
+    }
+    let mut stored: List[(u64, u64, u64)] = ir.empty_list()
+    ir.fill(mut stored, list.len(b.insts), (PR_NONE, PR_NONE, PR_NONE))
+    for (p, i, j) in y.stores {
+        if made[p] == PR_NONE {
+            continue
+        }
+        let (first, last) = if i < j {
+            (i, j)
+        } else {
+            (j, i)
+        }
+        gone[first] = true
+        stored[last] = (p, i, j)
+    }
+    for e in 0u64 .. list.len(b.edges) {
+        if y.target[e] != PR_NONE {
+            ymm_edge(b, mut w, mut y, e, mut made, mut doubled, mut left)
+        }
+    }
+    for back in 0u64 .. count {
+        let p = count - 1 - back
+        let YmmPair(lo: x, hi: hi) = y.pairs[p]
+        if x != hi || made[p] == PR_NONE {
+            continue
+        }
+        let Some((op, row)) = ymm_call(b, y.at[x]) else {
+            continue
+        }
+        for a in 0u64 .. machine.pack_inputs(op).0 {
+            let z = pk_arg(b, row, a)
+            if left[x] == 0 {
+                left[z] -= 1
+            }
+            if made[y.twice[z - y.base]] == PR_NONE {
+                made[y.twice[z - y.base]] = doubled
+                doubled += 1
+            }
+        }
+    }
+    // An address only one of the two accesses takes goes with the access.
+    let mut moved: List[bool] = ir.empty_list()
+    ir.fill(mut moved, list.len(b.addresses), false)
+    for p in 0u64 .. count {
+        let YmmPair(lo: lo, hi: hi) = y.pairs[p]
+        if made[p] != PR_NONE && lo != hi && !y.param[lo] {
+            ymm_address(b, y, y.at[lo], y.at[hi], mut gone, mut moved)
+        }
+    }
+    for (p, i, j) in y.stores {
+        if made[p] != PR_NONE {
+            ymm_address(b, y, i, j, mut gone, mut moved)
+        }
+    }
+    // A copy of a pair is the pair.
+    let mut same: List[u64] = ir.empty_list()
+    ir.fill(mut same, doubled, PR_NONE)
+    for k in 0u64 .. list.len(out) {
+        if out[k] == PR_NONE {
+            continue
+        }
+        let q = ymm_copied(b, y, out[k])
+        if q != out[k] {
+            same[made[out[k]]] = made[q]
+            out[k] = PR_NONE
+            gone[k] = true
+        }
+    }
+    let sunk = ymm_sunk(b, words, quiet, y, made, out)
+    let late = ymm_late(b, words, quiet, y, out, stored)
+    ymm_constants(b, y, made, left, mut same, mut gone)
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(insts)
+        let mut held: List[u64] = ir.empty_list()
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let origin = b.origins[k]
+            let mut next = b.insts[k]
+            let mut from = PR_NONE
+            if out[k] != PR_NONE {
+                let p = out[k]
+                from = y.at[y.pairs[p].lo]
+                let last = y.at[y.pairs[p].hi]
+                let Some((op, l)) = ymm_call(b, from) else {
+                    if !sunk[p] {
+                        ymm_load(b, y, gone, made, moved, p, mut insts, mut origins)
+                    }
+                    continue
+                }
+                for a in 0u64 .. machine.pack_inputs(op).0 {
+                    if let Some((_, h)) = ymm_call(b, last) {
+                        let q = ymm_of(y, pk_arg(b, l, a), pk_arg(b, h, a))
+                        if sunk[q] {
+                            ymm_load(b, y, gone, made, moved, q, mut insts, mut origins)
+                        }
+                    }
+                }
+                next = ymm_twice(b, mut w, y, made, from, last, pk_value(made[p], true))
+            } else if stored[k].0 != PR_NONE {
+                if late[k] == PR_NONE {
+                    ymm_store(b, y, gone, made, moved, stored[k], mut insts, mut origins)
+                } else {
+                    ir.push(mut held, k)
+                }
+                continue
+            } else if gone[k] {
+                continue
+            }
+            let again = if from == PR_NONE {
+                ymm_again(b, y, made, k)
+            } else {
+                None
+            }
+            let Some((x, name)) = again else {
+                ir.push(mut insts, next)
+                ir.push(mut origins, origin)
+                for s in held {
+                    if late[s] == k {
+                        ymm_store(b, y, gone, made, moved, stored[s], mut insts, mut origins)
+                    }
+                }
+                continue
+            }
+            if left[x] != 0 {
+                ir.push(mut insts, next)
+                ir.push(mut origins, origin)
+            }
+            if same[name] != PR_NONE {
+                continue
+            }
+            let both = ymm_twice(b, mut w, y, made, k, k, pk_value(name, true))
+            ir.push(mut insts, both)
+            ir.push(mut origins, origin)
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    for t in 0u64 .. list.len(b.blocks) {
+        ymm_params(b, mut w, mut y, t, made)
+    }
+    let (take names, count) = ymm_settle(same)
+    ymm_number(mut w, y.base, names, count)
+    take w
+}
+
+// The loaded pairs that wait for the one operation that reads them, so that it can take them from
+// memory. Nothing from either half's load down to the operation writes where the pair is.
+fn ymm_sunk(
+    b: ir.Body,
+    words: WordSums,
+    quiet: List[bool],
+    y: Ymm,
+    made: List[u64],
+    out: List[u64],
+) -> List[bool] {
+    let mut sunk: List[bool] = ir.empty_list()
+    ir.fill(mut sunk, list.len(y.pairs), false)
+    for k in 0u64 .. list.len(b.insts) {
+        if out[k] == PR_NONE {
+            continue
+        }
+        let YmmPair(lo: lo, hi: hi) = y.pairs[out[k]]
+        let (Some((op, l)), Some((_, h))) = (ymm_call(b, y.at[lo]), ymm_call(b, y.at[hi])) else {
+            continue
+        }
+        for a in 0u64 .. machine.pack_inputs(op).0 {
+            let (x, z) = (pk_arg(b, l, a), pk_arg(b, h, a))
+            if x == z || y.param[x] || y.home[k] != y.block[x] || y.left[x] != 1 || y.left[z] != 1 {
+                continue
+            }
+            if let ir.Read(..) = b.insts[y.at[x]] {
+                sunk[
+                    y.of[x - y.base]
+                ] = ymm_quiet_between(b, words, quiet, y.at[x], k, false)
+                    && ymm_quiet_between(b, words, quiet, y.at[z], k, false)
+            }
+        }
+    }
+    sunk
+}
+
+// Loads pair `p`, from an address computed here if only the load takes it.
+fn ymm_load(
+    b: ir.Body,
+    y: Ymm,
+    gone: List[bool],
+    made: List[u64],
+    moved: List[bool],
+    p: u64,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+) {
+    let k = y.at[y.pairs[p].lo]
+    let ir.Read(address: a, ..) = b.insts[k] else {
+        return
+    }
+    if moved[int.widen(a.id)] {
+        ymm_place_here(b, y, gone, a, b.origins[k], mut insts, mut origins)
+    }
+    ir.push(mut insts, ir.Read(result: pk_value(made[p], true), address: a))
+    ir.push(mut origins, b.origins[k])
+}
+
+// Stores a pair where the first of its two accesses stores the low half.
+fn ymm_store(
+    b: ir.Body,
+    y: Ymm,
+    gone: List[bool],
+    made: List[u64],
+    moved: List[bool],
+    pair: (u64, u64, u64),
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+) {
+    let (p, k, _) = pair
+    let ir.Store(address: a, ..) = b.insts[k] else {
+        return
+    }
+    if moved[int.widen(a.id)] {
+        ymm_place_here(b, y, gone, a, b.origins[k], mut insts, mut origins)
+    }
+    ir.push(mut insts, ir.Store(address: a, value: pk_value(made[p], true)))
+    ir.push(mut origins, b.origins[k])
+}
+
+// How many values one branch tests for NaN lanes.
+const YMM_NANS: u64 = 4
+
+// For each stored pair of canonical lanes, by its later store, the last operation of its group that
+// makes lanes canonical. It is stored after that one, and then one branch can test the group. From
+// either half's store down to there nothing may read the place, write it or leave the block.
+fn ymm_late(
+    b: ir.Body,
+    words: WordSums,
+    quiet: List[bool],
+    y: Ymm,
+    out: List[u64],
+    stored: List[(u64, u64, u64)],
+) -> List[u64] {
+    let mut late: List[u64] = ir.empty_list()
+    ir.fill(mut late, list.len(b.insts), PR_NONE)
+    let mut group: List[u64] = ir.empty_list()
+    let mut n = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.clear(mut group)
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if stored[k].0 != PR_NONE {
+                let p = ymm_copied(b, y, stored[k].0)
+                if ymm_canonical(b, y, p) && y.home[y.at[y.pairs[p].lo]] == t {
+                    ir.push(mut group, k)
+                }
+            }
+            if out[k] == PR_NONE || !ymm_canonical(b, y, out[k]) {
+                continue
+            }
+            if n == YMM_NANS {
+                ir.clear(mut group)
+            }
+            let mut stay: List[u64] = ir.empty_list()
+            for s in group {
+                let (_, l, h) = stored[s]
+                if ymm_quiet_between(b, words, quiet, l, k, true)
+                    && ymm_quiet_between(b, words, quiet, h, k, true) {
+                    late[s] = k
+                    ir.push(mut stay, s)
+                }
+            }
+            n = if list.is_empty(stay) {
+                1
+            } else {
+                n + 1
+            }
+            group = take stay
+        }
+    }
+    late
+}
+
+// Pair `p`, or the one it is a copy of.
+fn ymm_copied(b: ir.Body, y: Ymm, p: u64) -> u64 {
+    let YmmPair(lo: lo, hi: hi) = y.pairs[p]
+    if y.param[lo] || lo == hi {
+        return p
+    }
+    if let (
+        Some((machine.PackOr, l)),
+        Some((_, h)),
+    ) = (ymm_call(b, y.at[lo]), ymm_call(b, y.at[hi])) {
+        let (x, z) = (pk_arg(b, l, 0), pk_arg(b, h, 0))
+        if x != z && pk_arg(b, l, 1) == x && pk_arg(b, h, 1) == z {
+            return y.of[x - y.base]
+        }
+    }
+    p
+}
+
+// Whether pair `p` is made by clearing NaN lanes.
+fn ymm_canonical(b: ir.Body, y: Ymm, p: u64) -> bool {
+    let x = y.pairs[p].lo
+    if y.param[x] {
+        return false
+    }
+    if let Some((machine.PackCanonicalF32 | machine.PackCanonicalF64, _)) = ymm_call(b, y.at[x]) {
+        return true
+    }
+    false
+}
+
+// Gives each doubled splat of a constant the first equal one of its block. Nothing is called in the
+// block, so the value can stay in its register. A constant only such a splat reads goes too.
+fn ymm_constants(
+    b: ir.Body,
+    y: Ymm,
+    made: List[u64],
+    left: List[u64],
+    mut same: List[u64],
+    mut gone: List[bool],
+) {
+    let mut calls: List[bool] = ir.empty_list()
+    ir.fill(mut calls, list.len(b.blocks), false)
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Call(..) | ir.Drop(..) = b.insts[k] && y.home[k] != PR_NONE {
+            if !machine.inline_call(b, k) {
+                calls[y.home[k]] = true
+            }
+        }
+    }
+    let mut held: Map[(u64, machine.PackOp, u64), u64] = map.new()
+    for k in 0u64 .. list.len(b.insts) {
+        if y.home[k] == PR_NONE || calls[y.home[k]] {
+            continue
+        }
+        let Some((x, name)) = ymm_again(b, y, made, k) else {
+            continue
+        }
+        let Some((op, bits, word)) = ymm_constant(b, y, x) else {
+            continue
+        }
+        let key = (y.home[k], op, bits)
+        let Some(first) = ir.map_get(held, key) else {
+            ir.map_insert(mut held, key, name)
+            continue
+        }
+        same[name] = first
+        if left[x] == 0 && left[word] == 1 {
+            gone[y.at[word]] = true
+        }
+    }
+}
+
+// The constant that vector `x` repeats, and its name.
+fn ymm_constant(b: ir.Body, y: Ymm, x: u64) -> Option[(machine.PackOp, u64, u64)] {
+    if y.param[x] {
+        return None
+    }
+    let (op, row) = ymm_call(b, y.at[x])?
+    if machine.pack_inputs(op) != (0, 1) {
+        return None
+    }
+    let word = pk_arg(b, row, 0)
+    if y.param[word] || y.at[word] == PR_NONE {
+        return None
+    }
+    let ir.Const(bits: bits, ..) = b.insts[y.at[word]] else {
+        return None
+    }
+    Some((op, bits, word))
+}
+
+// Each doubled name's number among those that are left, and how many are.
+fn ymm_settle(same: List[u64]) -> (List[u64], u64) {
+    let mut to: List[u64] = ir.empty_list()
+    let mut n = 0u64
+    for name in same {
+        if name == PR_NONE {
+            ir.push(mut to, n)
+            n += 1
+        } else {
+            ir.push(mut to, PR_NONE)
+        }
+    }
+    for i in 0u64 .. list.len(same) {
+        let mut first = i
+        while same[first] != PR_NONE {
+            first = same[first]
+        }
+        to[i] = to[first]
+    }
+    (to, n)
+}
+
+// The vector instruction `k` makes and the doubled name of it twice, where a pair uses one.
+fn ymm_again(b: ir.Body, y: Ymm, made: List[u64], k: u64) -> Option[(u64, u64)] {
+    let (_, row) = ymm_call(b, k)?
+    let v = b.pool[int.widen(row.results.start)]
+    if !machine.is_wide(b, v) {
+        return None
+    }
+    let x = ir.value_name(v)
+    let p = y.twice[x - y.base]
+    if p == PR_NONE || made[p] == PR_NONE {
+        return None
+    }
+    Some((x, made[p]))
+}
+
+// The pair two names are, or the pair of one name with itself.
+fn ymm_of(y: Ymm, lo: u64, hi: u64) -> u64 {
+    if lo == hi {
+        y.twice[lo - y.base]
+    } else {
+        y.of[lo - y.base]
+    }
+}
+
+// The live pairs among the parameters of block `t`: the place of each half, and the pair.
+fn ymm_joined(b: ir.Body, mut y: Ymm, t: u64) -> List[(u64, u64, u64)] {
+    let mut out: List[(u64, u64, u64)] = ir.empty_list()
+    let ps = b.blocks[t].params
+    for i in 0u64 .. int.widen(ps.len) {
+        let x = ir.value_name(b.pool[int.widen(ps.start) + i])
+        if x < y.base {
+            continue
+        }
+        let p = y.of[x - y.base]
+        if ymm_lives(mut y, p) && y.pairs[p].lo == x {
+            ir.push(mut out, (i, y.at[y.pairs[p].hi], p))
+        }
+    }
+    take out
+}
+
+fn ymm_edge(
+    b: ir.Body,
+    mut w: ir.Body,
+    mut y: Ymm,
+    e: u64,
+    mut made: List[u64],
+    mut doubled: u64,
+    mut left: List[u64],
+) {
+    let joined = ymm_joined(b, mut y, y.target[e])
+    if list.is_empty(joined) {
+        return
+    }
+    let args = b.edges[e].args
+    let base: u64 = int.widen(args.start)
+    let mut next: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. int.widen(args.len) {
+        if !pk_joins(joined, i) {
+            ir.push(mut next, b.pool[base + i])
+        }
+    }
+    for (i, j, _) in joined {
+        let lo = ir.value_name(b.pool[base + i])
+        let hi = ir.value_name(b.pool[base + j])
+        left[lo] -= 1
+        left[hi] -= 1
+        let q = ymm_of(y, lo, hi)
+        if made[q] == PR_NONE {
+            made[q] = doubled
+            doubled += 1
+        }
+        ir.push(mut next, pk_value(made[q], true))
+    }
+    let row = pk_pool(mut w, next)
+    w.edges[e].args = row
+}
+
+fn ymm_params(b: ir.Body, mut w: ir.Body, mut y: Ymm, t: u64, made: List[u64]) {
+    let joined = ymm_joined(b, mut y, t)
+    if list.is_empty(joined) {
+        return
+    }
+    let ps = b.blocks[t].params
+    let mut next: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. int.widen(ps.len) {
+        if !pk_joins(joined, i) {
+            ir.push(mut next, b.pool[int.widen(ps.start) + i])
+        }
+    }
+    for (_, _, p) in joined {
+        ir.push(mut next, pk_value(made[p], true))
+    }
+    let row = pk_pool(mut w, next)
+    w.blocks[t].params = row
+}
+
+// Marks the addresses of accesses `lo` and `hi`: the low one is computed next to the pair's
+// access and the high one not at all, where nothing else uses them and neither can fail. The sum
+// both start from goes along where they alone use it, and so does what only that sum reads.
+fn ymm_address(b: ir.Body, y: Ymm, lo: u64, hi: u64, mut gone: List[bool], mut moved: List[bool]) {
+    let mut bases: List[u64] = ir.empty_list()
+    for k in [lo, hi] {
+        let (ir.Read(address: a, ..) | ir.Store(address: a, ..)) = b.insts[k] else {
+            return
+        }
+        let name = ir.address_name(b, a)
+        if y.left[name] != 1 || y.at[name] == PR_NONE {
+            continue
+        }
+        if let ir.Place(fail: None, ..) = b.insts[y.at[name]] {
+            gone[y.at[name]] = true
+            if k == lo {
+                moved[int.widen(a.id)] = true
+            }
+            if let ir.ValueBase(v) = b.addresses[int.widen(a.id)].base {
+                ir.push(mut bases, ir.value_name(v))
+            }
+        }
+    }
+    if list.len(bases) != 2 || bases[0] != bases[1] {
+        return
+    }
+    let Some((l, r)) = ymm_sum(b, y, bases[0], 2, y.home[lo]) else {
+        return
+    }
+    gone[y.at[bases[0]]] = true
+    for x in [l, r] {
+        if ymm_sum(b, y, x, 1, y.home[lo]) != None {
+            gone[y.at[x]] = true
+        }
+    }
+}
+
+// The two operands of word `x`, if block `t` computes it without failing and uses it `uses` times.
+fn ymm_sum(b: ir.Body, y: Ymm, x: u64, uses: u64, t: u64) -> Option[(u64, u64)] {
+    if y.param[x] || y.block[x] != t || y.left[x] != uses {
+        return None
+    }
+    let ir.Binary(left: l, right: r, fail: None, ..) = b.insts[y.at[x]] else {
+        return None
+    }
+    Some((ir.value_name(l), ir.value_name(r)))
+}
+
+// Computes address `a` here, after the sums that go along with it.
+fn ymm_place_here(
+    b: ir.Body,
+    y: Ymm,
+    gone: List[bool],
+    a: ir.AddressId,
+    origin: ir.Origin,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+) {
+    if let ir.ValueBase(v) = b.addresses[int.widen(a.id)].base {
+        let x = ir.value_name(v)
+        if !y.param[x] && gone[y.at[x]] {
+            if let ir.Binary(left: l, right: r, ..) = b.insts[y.at[x]] {
+                for w in [ir.value_name(l), ir.value_name(r), x] {
+                    if y.param[w] || !gone[y.at[w]] {
+                        continue
+                    }
+                    if let ir.Binary(..) = b.insts[y.at[w]] {
+                        ir.push(mut insts, b.insts[y.at[w]])
+                        ir.push(mut origins, b.origins[y.at[w]])
+                    }
+                }
+            }
+        }
+    }
+    ir.push(mut insts, ir.Place(address: a, fail: None))
+    ir.push(mut origins, origin)
+}
+
+// The operation that instructions `i` and `j` do to the halves, on whole pairs.
+fn ymm_twice(
+    b: ir.Body,
+    mut w: ir.Body,
+    y: Ymm,
+    made: List[u64],
+    i: u64,
+    j: u64,
+    result: ir.ValueId,
+) -> ir.Inst {
+    let (Some((op, l)), Some((_, h))) = (ymm_call(b, i), ymm_call(b, j)) else {
+        return b.insts[i]
+    }
+    let (wides, plain) = machine.pack_inputs(op)
+    let mut args: List[ir.ValueId] = ir.empty_list()
+    for a in 0u64 .. wides + plain {
+        let x = pk_arg(b, l, a)
+        ir.push(
+            mut args,
+            if a < wides {
+                pk_value(made[ymm_of(y, x, pk_arg(b, h, a))], true)
+            } else {
+                pk_value(x, false)
+            },
+        )
+    }
+    pk_call(mut w, l.callee, args, result)
+}
+
+// Numbers the vectors that are left after the words, and the doubled ones after those.
+fn ymm_number(mut w: ir.Body, base: u64, names: List[u64], doubled: u64) {
+    let halves: u64 = int.widen(w.values)
+    let mut to: List[u64] = ir.empty_list()
+    ir.fill(mut to, halves, PR_NONE)
+    let mut next = base
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(w.blocks) {
+        ir.clear(mut defs)
+        let ps = w.blocks[t].params
+        for i in int.widen(ps.start) .. ir.end(ps) {
+            ir.push(mut defs, ir.value_name(w.pool[i]))
+        }
+        for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            if let ir.Read(result: r, ..) = w.insts[k] {
+                ir.push(mut defs, ir.value_name(r))
+            } else if let ir.Call(call: c) = w.insts[k] {
+                let row = w.calls[int.widen(c.id)].results
+                for i in int.widen(row.start) .. ir.end(row) {
+                    ir.push(mut defs, ir.value_name(w.pool[i]))
+                }
+            }
+        }
+        for d in defs {
+            if d >= base && d < halves {
+                to[d] = next
+                next += 1
+            }
+        }
+    }
+    for i in 0u64 .. list.len(w.pool) {
+        w.pool[i] = ymm_final(w.pool[i], base, to, next, names)
+    }
+    for i in 0u64 .. list.len(w.args) {
+        if let ir.ByValue(v) = w.args[i] {
+            w.args[i] = ir.ByValue(ymm_final(v, base, to, next, names))
+        }
+    }
+    for i in 0u64 .. list.len(w.insts) {
+        if let ir.Read(result: r, address: a) = w.insts[i] {
+            w.insts[i] = ir.Read(result: ymm_final(r, base, to, next, names), address: a)
+        } else if let ir.Store(address: a, value: v) = w.insts[i] {
+            w.insts[i] = ir.Store(address: a, value: ymm_final(v, base, to, next, names))
+        }
+    }
+    w.packed = pk_range(base, next + doubled)
+    w.doubled = pk_range(next, next + doubled)
+    w.values = ir.narrow(next + doubled)
+}
+
+// Rows nothing reaches any more may name a vector that is gone, and get the first word.
+fn ymm_final(
+    v: ir.ValueId,
+    base: u64,
+    to: List[u64],
+    doubled: u64,
+    names: List[u64],
+) -> ir.ValueId {
+    if v.id & PK_WIDE != 0 {
+        return pk_value(doubled + names[int.widen::[u32, u64](v.id ^ PK_WIDE)], false)
+    }
+    let x = ir.value_name(v)
+    if x < base {
+        v
+    } else if to[x] == PR_NONE {
+        ir.ValueId(id: 0)
+    } else {
+        pk_value(to[x], false)
+    }
+}
+
+// Adding a constant to an index moves the address by the constant times the scale, whatever wraps
+// around. So a sum `base + (index + constant) * scale` is an earlier one of its block, moved, when
+// they share the base, the index and the scale. Accesses take a place in the earlier one instead,
+// and the later sum is not made, when at least two accesses and nothing else use it.
+type YmmNear {
+    // The sum that stands in for each name, and how far past it the name is.
+    base: List[u64],
+    past: List[u64],
+    // How often each name is used.
+    uses: List[u64]
+}
+
+fn ymm_near(b: ir.Body, flow: PrFlow) -> Option[YmmNear] {
+    let names = ir.names(b)
+    let words = follow_word_sums(b, flow)
+    let mut uses: List[u64] = ir.empty_list()
+    ir.fill(mut uses, names, 0)
+    let mut at: List[u64] = ir.empty_list()
+    ir.fill(mut at, names, PR_NONE)
+    let mut defs: List[u64] = ir.empty_list()
+    let mut used: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut used, mut defs)
+            for d in defs {
+                at[d] = k
+            }
+        }
+        ir.terminator_uses(b, t, mut used)
+    }
+    for x in used {
+        uses[x] += 1
+    }
+    // For each name, how many of its uses are places that can move, and the accesses of those.
+    let mut places: List[u64] = ir.empty_list()
+    ir.fill(mut places, names, 0)
+    let mut accesses = clone(places)
+    for a in 0u64 .. list.len(b.addresses) {
+        if let Some((x, _)) = ymm_step(b, a) {
+            let name = ir.address_name(b, ir.AddressId(id: ir.narrow(a)))
+            if at[name] != PR_NONE {
+                places[x] += 1
+                accesses[x] += uses[name]
+            }
+        }
+    }
+    let mut base: List[u64] = ir.empty_list()
+    ir.fill(mut base, names, PR_NONE)
+    let mut moved = clone(places)
+    let mut any = false
+    for t in 0u64 .. list.len(b.blocks) {
+        let mut first: Map[(u64, u64, u64), (u64, u64)] = map.new()
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let Some((x, key, offset)) = ymm_scaled(b, words, at, k) else {
+                continue
+            }
+            if let Some((from, low)) = map.get(first, key) {
+                let more = int.wrapping_sub(offset, low)
+                if more < 1u64 << 30 && more % 8 == 0 {
+                    if accesses[x] > 1 && places[x] == uses[x] {
+                        base[x] = from
+                        moved[x] = more
+                        any = true
+                    }
+                    continue
+                }
+            }
+            map.insert(mut first, key, (x, offset))
+        }
+    }
+    if !any {
+        return None
+    }
+    Some(YmmNear(base: take base, past: take moved, uses: take uses))
+}
+
+// The sum that address `a` starts from, and its one constant step.
+fn ymm_step(b: ir.Body, a: u64) -> Option[(u64, ir.Step)] {
+    let row = b.addresses[a]
+    let ir.ValueBase(v) = row.base else {
+        return None
+    }
+    if row.steps.len != 1 {
+        return None
+    }
+    let step = b.steps[int.widen(row.steps.start)]
+    let small = if let ir.Field(n) = step {
+        n < 1u32 << 26
+    } else if let ir.Lane(offset: n, ..) = step {
+        n < 1u32 << 29
+    } else {
+        false
+    }
+    if small {
+        Some((ir.value_name(v), step))
+    } else {
+        None
+    }
+}
+
+// What instruction `k` makes, if a base and a scaled index: the name, what tells the base, the index
+// and the scale, and the constant they leave.
+fn ymm_scaled(
+    b: ir.Body,
+    words: WordSums,
+    at: List[u64],
+    k: u64,
+) -> Option[(u64, (u64, u64, u64), u64)] {
+    let ir.Binary(result: x, op: ir.Add, left: l, right: r, fail: None, ..) = b.insts[k] else {
+        return None
+    }
+    let (start, scaled) = (ir.value_name(l), ir.value_name(r))
+    if at[scaled] == PR_NONE || words.root[start] == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: op, left: i, right: c, fail: None, ..) = b.insts[at[scaled]] else {
+        return None
+    }
+    let (index, by) = (ir.value_name(i), ir.value_name(c))
+    if words.root[by] != PR_NONE || words.root[index] == PR_NONE {
+        return None
+    }
+    let scale = if let ir.Mul = op {
+        words.offset[by]
+    } else if let ir.Shl = op && words.offset[by] < 64 {
+        1u64 << ir.narrow(words.offset[by])
+    } else {
+        return None
+    }
+    let offset = int.wrapping_add(words.offset[start], int.wrapping_mul(words.offset[index], scale))
+    Some((ir.value_name(x), (words.root[start], words.root[index], scale), offset))
+}
+
+// Moves the addresses and drops the sums nothing uses any more, with what only they read.
+fn ymm_rebase(mut w: ir.Body, near: YmmNear) {
+    let mut left = clone(near.uses)
+    for a in 0u64 .. list.len(w.addresses) {
+        let Some((x, step)) = ymm_step(w, a) else {
+            continue
+        }
+        if near.base[x] == PR_NONE {
+            continue
+        }
+        let more = near.past[x]
+        let start = list.len(w.steps)
+        ir.push(
+            mut w.steps,
+            if let ir.Field(n) = step {
+                ir.Field(n + ir.narrow(more / 8))
+            } else if let ir.Lane(offset: n, width: width, signed: signed) = step {
+                ir.Lane(offset: n + ir.narrow(more), width: width, signed: signed)
+            } else {
+                step
+            },
+        )
+        w.addresses[
+            a
+        ] = ir.AddressRow(
+            base: ir.ValueBase(pk_value(near.base[x], false)),
+            steps: pk_range(start, start + 1),
+        )
+        left[near.base[x]] += 1
+        left[x] = 0
+    }
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut k = list.len(w.insts)
+    while k > 0 {
+        k -= 1
+        if let ir.Binary(result: x, left: l, right: r, fail: None, ..) = w.insts[k] {
+            let name = ir.value_name(x)
+            if left[name] == 0 && near.uses[name] != 0 {
+                gone[k] = true
+                left[ir.value_name(l)] -= 1
+                left[ir.value_name(r)] -= 1
+            }
+        }
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts))
+    for t in 0u64 .. list.len(w.blocks) {
+        let start = list.len(insts)
+        for j in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            if !gone[j] {
+                ir.push(mut insts, w.insts[j])
+                ir.push(mut origins, w.origins[j])
+            }
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+}

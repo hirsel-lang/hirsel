@@ -1,0 +1,789 @@
+// Each program runs twice on the plan interpreter: with its 256-bit values as pairs of vectors, and
+// with each in one register. The memory it leaves is checked against values worked out here.
+
+const YMM_AT: u64 = 0x10000
+
+// The words of `f`'s first argument after it ran. Both plans must leave the same ones.
+fn ymm_words(src: String, words: List[u32], more: List[u64]) -> List[u32] {
+    ymm_body_words(compiled_packed_body(src), words, more)
+}
+
+fn ymm_body_words(b: ir.Body, words: List[u32], more: List[u64]) -> List[u32] {
+    let Some(take w) = lower.doubled_vectors(b) else {
+        fail("no pair of vectors became one")
+    }
+    let out = ymm_left(b, words, more)
+    assert(ymm_left(w, words, more) == out)
+    out
+}
+
+fn ymm_left(b: ir.Body, words: List[u32], more: List[u64]) -> List[u32] {
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("selection refused")
+    }
+    if let Error(f) = direct_check.native_plan(b, p) {
+        fail(direct_error.plan_fault_text(f, b, p))
+    }
+    let mut mem: Map[u64, u64] = map.new()
+    let n = list.len(words)
+    for i in 0u64 .. n {
+        x86_store(mut mem, YMM_AT + 4 * i, 4, int.widen(words[i]))
+    }
+    let mut args: List[u64] = [YMM_AT]
+    for x in more {
+        list.push(mut args, x)
+    }
+    let (_, status) = x86_run_on(p, args, true, machine.long_vectors(b), mut mem)
+    assert(status == 0)
+    let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, true))
+    check_kernel_references(m)
+    let mut out: List[u32] = []
+    for i in 0u64 .. n {
+        list.push(mut out, int.truncate(x86_load(mem, YMM_AT + 4 * i, 4, false)))
+    }
+    out
+}
+
+fn ymm_input(n: u64) -> List[u32] {
+    let mut out: List[u32] = []
+    for i in 0u64 .. n {
+        list.push(mut out, int.truncate(int.wrapping_mul(i + 1, 0x9E3779B1)))
+    }
+    out
+}
+
+// Twenty values live round a loop, more than there are registers.
+@test
+fn a_256_bit_value_keeps_its_lanes_in_the_frame() {
+    let mut src = string.from(
+        "type V = Simd[u32, 8]\nfn f(mut c: Inline[u32, 160], n: u64) noalloc {\n",
+    )
+    for k in 0u64 .. 20 {
+        string.push(mut src, "let mut v\(k): V = inline.lanes(c, \(8 * k))\n")
+    }
+    string.push(mut src, "for i in 0u64 .. n {\nlet s: V = simd.splat(c[i])\n")
+    for k in 0u64 .. 20 {
+        string.push(mut src, "v\(k) = simd.wrapping_add(v\(k), v\((k + 1) % 20) ^ s)\n")
+    }
+    string.push(mut src, "}\n")
+    for k in 0u64 .. 20 {
+        string.push(mut src, "inline.set_lanes(mut c, \(8 * k), v\(k))\n")
+    }
+    string.push(mut src, "}\n")
+    let words = ymm_input(160)
+    let mut want = clone(words)
+    for i in 0u64 .. 3 {
+        for k in 0u64 .. 20 {
+            for x in 0u64 .. 8 {
+                want[
+                    8 * k + x
+                ] = int.wrapping_add(want[8 * k + x], want[8 * ((k + 1) % 20) + x] ^ words[i])
+            }
+        }
+    }
+    assert(ymm_words(src, words, [3]) == want)
+}
+
+// One block of vector code. Names from `v10` on are vectors.
+fn ymm_block(values: u32, addresses: String, code: String) -> ir.Body {
+    let mut text = "graph v1\nvalues \(values)\n"
+    string.push(mut text, addresses)
+    string.push(mut text, "b0(v0, v1):\n")
+    string.push(mut text, code)
+    string.push(mut text, "  return\n")
+    let Ok(take mut b) = graph.parse(text) else {
+        fail("the block does not parse")
+    }
+    b.packed = ir.Range(start: 10, len: values - 10)
+    ir.fill(mut b.origins, list.len(b.insts), ir.origin(0, false, 0))
+    b
+}
+
+// Two loaded halves have a write to the first between them, and two stored halves a read of the
+// first.
+@test
+fn a_write_between_two_halves_is_seen_by_the_later_one() {
+    let addresses =
+        #|addr a0 = v0 lane 160 8 0
+        #|addr a1 = v0 lane 176 8 0
+        #|addr a2 = v0 lane 192 8 0
+        #|addr a3 = v0 lane 208 8 0
+        #|addr a4 = v0 lane 0 8 0
+        #|addr a5 = v0 lane 4 4 0
+        #|addr a6 = v0 lane 16 8 0
+        #|addr a7 = v0 lane 64 8 0
+        #|addr a8 = v0 lane 80 8 0
+        #|addr a9 = v0 lane 32 8 0
+        #|addr a10 = v0 lane 48 8 0
+        #|addr a11 = v0 lane 96 8 0
+        #|addr a12 = v5 lane 96 4 0
+        #|addr a13 = v0 lane 112 8 0
+        #|addr a14 = v0 lane 0 4 0
+        #|
+    let code =
+        #|  address a0
+        #|  v10 = read a0
+        #|  address a1
+        #|  v11 = read a1
+        #|  v12 = call rt.v128_add_i32 (v10, v10)
+        #|  v13 = call rt.v128_add_i32 (v11, v11)
+        #|  address a2
+        #|  store a2, v12
+        #|  address a3
+        #|  store a3, v13
+        #|  address a4
+        #|  v14 = read a4
+        #|  v2 = const 5
+        #|  address a5
+        #|  store a5, v2
+        #|  address a6
+        #|  v15 = read a6
+        #|  v16 = call rt.v128_add_i32 (v14, v14)
+        #|  v17 = call rt.v128_add_i32 (v15, v15)
+        #|  address a7
+        #|  store a7, v16
+        #|  address a8
+        #|  store a8, v17
+        #|  address a9
+        #|  v18 = read a9
+        #|  address a10
+        #|  v19 = read a10
+        #|  v20 = call rt.v128_add_i32 (v18, v18)
+        #|  v21 = call rt.v128_add_i32 (v19, v19)
+        #|  address a11
+        #|  store a11, v20
+        #|  v3 = const 4
+        #|  v4 = mul v1, v3
+        #|  v5 = add v0, v4
+        #|  address a12
+        #|  v6 = read a12
+        #|  address a13
+        #|  store a13, v21
+        #|  address a14
+        #|  store a14, v6
+        #|
+    let b = ymm_block(22, addresses, code)
+    let words = ymm_input(64)
+    let mut want = clone(words)
+    for x in 0u64 .. 16 {
+        want[16 + x] = int.wrapping_mul(words[x], 2)
+    }
+    for x in 0u64 .. 8 {
+        want[48 + x] = int.wrapping_mul(words[40 + x], 2)
+    }
+    want[1] = 5
+    want[0] = want[26]
+    assert(ymm_body_words(b, words, [2]) == want)
+}
+
+// Halves that trade places, and one half read alone.
+@test
+fn halves_that_are_not_one_value_stay_apart() {
+    let addresses =
+        #|addr a0 = v0 lane 160 8 0
+        #|addr a1 = v0 lane 176 8 0
+        #|addr a2 = v0 lane 192 8 0
+        #|addr a3 = v0 lane 208 8 0
+        #|addr a4 = v0 lane 16 8 0
+        #|addr a5 = v0 lane 0 8 0
+        #|addr a6 = v0 lane 64 8 0
+        #|addr a7 = v0 lane 80 8 0
+        #|addr a8 = v0 lane 32 8 0
+        #|addr a9 = v0 lane 48 8 0
+        #|addr a10 = v0 lane 96 8 0
+        #|addr a11 = v0 lane 112 8 0
+        #|
+    let code =
+        #|  address a0
+        #|  v10 = read a0
+        #|  address a1
+        #|  v11 = read a1
+        #|  v12 = call rt.v128_add_i32 (v10, v10)
+        #|  v13 = call rt.v128_add_i32 (v11, v11)
+        #|  address a2
+        #|  store a2, v12
+        #|  address a3
+        #|  store a3, v13
+        #|  address a4
+        #|  v14 = read a4
+        #|  address a5
+        #|  v15 = read a5
+        #|  v16 = call rt.v128_add_i32 (v14, v14)
+        #|  v17 = call rt.v128_add_i32 (v15, v15)
+        #|  address a6
+        #|  store a6, v16
+        #|  address a7
+        #|  store a7, v17
+        #|  address a8
+        #|  v18 = read a8
+        #|  address a9
+        #|  v19 = read a9
+        #|  v20 = call rt.v128_add_i32 (v18, v18)
+        #|  v21 = call rt.v128_add_i32 (v19, v18)
+        #|  address a10
+        #|  store a10, v20
+        #|  address a11
+        #|  store a11, v21
+        #|
+    let b = ymm_block(22, addresses, code)
+    let words = ymm_input(64)
+    let mut want = clone(words)
+    for x in 0u64 .. 8 {
+        want[48 + x] = int.wrapping_mul(words[40 + x], 2)
+    }
+    for x in 0u64 .. 4 {
+        want[16 + x] = int.wrapping_mul(words[4 + x], 2)
+        want[20 + x] = int.wrapping_mul(words[x], 2)
+        want[24 + x] = int.wrapping_mul(words[8 + x], 2)
+        want[28 + x] = int.wrapping_add(words[12 + x], words[8 + x])
+    }
+    assert(ymm_body_words(b, words, [0]) == want)
+}
+
+// A product and the sum it goes into each round once, and every NaN is the same one.
+@test
+fn a_256_bit_product_and_sum_round_apart() {
+    let src = ymm_rounding()
+    // 1 + 2^-12 squared is 1 + 2^-11 + 2^-24, and the last term is lost when the product rounds.
+    let mut words: List[u32] = []
+    for v in [0x3F800800u32, 0x3F800800u32, 0xBF801000u32, 0u32] {
+        for _ in 0u64 .. 8 {
+            list.push(mut words, v)
+        }
+    }
+    words[3] = 0x7F800000
+    words[11] = 0
+    words[6] = 0xFFC01234
+    let mut want = clone(words)
+    want[27] = 0x7FC00000
+    want[30] = 0x7FC00000
+    assert(ymm_words(src, words, [1]) == want)
+}
+
+fn ymm_rounding() -> String {
+    #|type V = Simd[f32, 8]
+    #|fn f(mut c: Inline[f32, 32], n: u64) noalloc {
+    #|    let x: V = inline.lanes(c, 0)
+    #|    let y: V = inline.lanes(c, 8)
+    #|    let mut s: V = inline.lanes(c, 16)
+    #|    for _ in 0u64 .. n {
+    #|        s = simd.add(s, simd.mul(x, y))
+    #|    }
+    #|    inline.set_lanes(mut c, 24, s)
+    #|}
+    #|
+}
+
+// `x - y` and the splat take their loads. `z - a` would trade its inputs, and the sum's `w` is
+// read again after it.
+fn ymm_joining() -> String {
+    #|type V = Simd[u32, 8]
+    #|fn f(mut c: Inline[u32, 48]) noalloc {
+    #|    let x: V = inline.lanes(c, 0)
+    #|    let y: V = inline.lanes(c, 8)
+    #|    let a = simd.wrapping_sub(x, y)
+    #|    let z: V = inline.lanes(c, 16)
+    #|    let b = simd.wrapping_sub(z, a)
+    #|    let w: V = inline.lanes(c, 24)
+    #|    let d = simd.wrapping_add(b, w)
+    #|    let s: V = simd.splat(c[33])
+    #|    inline.set_lanes(mut c, 40, d ^ simd.wrapping_mul(w, s))
+    #|}
+    #|
+}
+
+// Runs the vector instructions of straight-line code on the words `rdi` points to.
+fn ymm_execute(code: List[u8], insns: List[u64], mut words: List[u32]) {
+    let mut regs: List[u32] = []
+    ir.fill(mut regs, 128, 0u32)
+    for pc in insns {
+        if code[pc] != 0xC5 && code[pc] != 0xC4 {
+            continue
+        }
+        let short = code[pc] == 0xC5
+        let (map, last, at) = if short {
+            (1u8, code[pc + 1], pc + 2)
+        } else {
+            (code[pc + 1] & 31, code[pc + 2], pc + 3)
+        }
+        let op = code[at]
+        if map == 1 && op == 0x77 {
+            for r in 0u64 .. 128 {
+                if r % 8 >= 4 {
+                    regs[r] = 0
+                }
+            }
+            continue
+        }
+        let high = if code[pc + 1] & 0x80 == 0 {
+            8u64
+        } else {
+            0
+        }
+        let far = if short || code[pc + 1] & 0x20 != 0 {
+            0u64
+        } else {
+            8
+        }
+        let modrm = code[at + 1]
+        let reg: u64 = int.widen(modrm >> 3 & 7)
+        let rm: u64 = int.widen(modrm & 7)
+        let dst = reg + high
+        let left: u64 = int.widen(~last >> 3 & 15)
+        let count = if last & 4 != 0 {
+            8u64
+        } else {
+            4
+        }
+        let mut from: Option[u64] = None
+        if modrm >> 6 != 3 {
+            assert(rm + far == 7, "only rdi holds an address")
+            let mut offset = 0u64
+            if modrm >> 6 == 1 {
+                offset = int.widen(code[at + 2])
+            } else if modrm >> 6 == 2 {
+                offset = int.widen(code[at + 2]) | int.widen(code[at + 3]) << 8
+            }
+            assert(offset % 4 == 0)
+            from = Some(offset / 4)
+        }
+        if map == 1 && op == 0x7F {
+            for x in 0u64 .. count {
+                words[option.unwrap(from) + x] = regs[8 * dst + x]
+            }
+            continue
+        }
+        let mut out: List[u32] = []
+        for x in 0u64 .. count {
+            let r = if map == 2 && op == 0x58 {
+                0
+            } else {
+                x
+            }
+            let b = if let Some(k) = from {
+                words[k + r]
+            } else {
+                regs[8 * (rm + far) + r]
+            }
+            let a = regs[8 * left + x]
+            list.push(
+                mut out,
+                match (map, op) {
+                    (1, 0x6F) | (2, 0x58) => b,
+                    (1, 0xFA) => int.wrapping_sub(a, b),
+                    (1, 0xFE) => int.wrapping_add(a, b),
+                    (1, 0xEF) => a ^ b,
+                    (2, 0x40) => int.wrapping_mul(a, b),
+                    (1, 0xDB) => a & b,
+                    (1, 0xDF) => ~a & b,
+                    (1, 0xEB) => a | b,
+                    (1, 0xC2) => if ymm_below(a, b) {
+                        0xFFFFFFFF
+                    } else {
+                        0
+                    },
+                    (1, 0x5D) => if ymm_below(a, b) {
+                        a
+                    } else {
+                        b
+                    },
+                    (1, 0x5F) => if ymm_below(b, a) {
+                        a
+                    } else {
+                        b
+                    },
+                    _ => fail("an instruction this does not run: \(map) \(op)"),
+                },
+            )
+        }
+        for x in 0u64 .. 8 {
+            regs[8 * dst + x] = if x < count {
+                out[x]
+            } else {
+                0
+            }
+        }
+    }
+}
+
+@test
+fn a_256_bit_load_joins_only_what_alone_reads_it() {
+    let Some(take b) = lower.doubled_vectors(compiled_packed_body(ymm_joining())) else {
+        fail("no pair of vectors became one")
+    }
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("selection refused")
+    }
+    let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, true))
+    let mut words = ymm_input(48)
+    let mut want = clone(words)
+    for x in 0u64 .. 8 {
+        let a = int.wrapping_sub(words[x], words[8 + x])
+        let w = words[24 + x]
+        let d = int.wrapping_add(int.wrapping_sub(words[16 + x], a), w)
+        want[40 + x] = d ^ int.wrapping_mul(w, words[33])
+    }
+    ymm_execute(m.bytes, m.exec.insns, mut words)
+    assert(words == want)
+}
+
+fn ymm_below(a: u32, b: u32) -> bool {
+    let x: f32 = float.from_bits32(a)
+    x < float.from_bits32(b)
+}
+
+// `minps` and `maxps` take their second operand for equal zeros and NaN, as the choices do that
+// stand alone. The last mask is read again.
+@test
+fn a_256_bit_choice_keeps_the_sign_of_zero_and_the_other_of_a_nan() {
+    let src =
+        #|type V = Simd[f32, 8]
+        #|fn f(mut c: Inline[f32, 64]) noalloc {
+        #|    let a: V = inline.lanes(c, 0)
+        #|    let b: V = inline.lanes(c, 8)
+        #|    inline.set_lanes(mut c, 16, simd.select(simd.lt(a, b), a, b))
+        #|    inline.set_lanes(mut c, 24, simd.select(simd.lt(a, b), b, a))
+        #|    inline.set_lanes(mut c, 32, simd.select(simd.lt(b, a), a, b))
+        #|    let m = simd.lt(b, a)
+        #|    inline.set_lanes(mut c, 40, simd.select(m, b, a))
+        #|    let d: V = inline.lanes(c, 56)
+        #|    inline.set_lanes(mut c, 48, simd.select(m, d, a))
+        #|}
+        #|
+    let Some(take b) = lower.doubled_vectors(compiled_packed_body(src)) else {
+        fail("no pair of vectors became one")
+    }
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("selection refused")
+    }
+    let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, true))
+    let one = 0x3F800000u32
+    let two = 0x40000000u32
+    let zero = 0u32
+    let less = 0x80000000u32
+    let nan = 0x7FC00000u32
+    let x = [one, two, zero, less, nan, one, less, two]
+    let y = [two, one, less, zero, one, nan, two, zero]
+    let mut words: List[u32] = []
+    ir.fill(mut words, 64, 0u32)
+    for i in 0u64 .. 8 {
+        words[i] = x[i]
+        words[8 + i] = y[i]
+        words[56 + i] = int.truncate(i + 7)
+    }
+    ymm_execute(m.bytes, m.exec.insns, mut words)
+    let want = [
+        [one, one, less, zero, one, nan, less, zero],
+        [two, two, zero, less, nan, one, two, two],
+        [two, two, less, zero, one, nan, two, two],
+        [one, one, zero, less, nan, one, less, zero],
+        [one, 8u32, zero, less, nan, one, less, 14u32],
+    ]
+    for i in 0u64 .. 40 {
+        assert(words[16 + i] == want[i / 8][i % 8], "word \(i)")
+    }
+}
+
+// One arm splats 5 and the other 9, and both are splatted after. So is 11, which a loop splats.
+@test
+fn a_repeated_constant_is_there_on_every_way_to_its_use() {
+    let src =
+        #|type V = Simd[u32, 8]
+        #|fn f(mut c: Inline[u32, 64], n: u64) noalloc {
+        #|    let a: V = inline.lanes(c, 0)
+        #|    if c[8] > 7 {
+        #|        inline.set_lanes(mut c, 16, simd.wrapping_add(a, simd.splat(5u32)))
+        #|    } else {
+        #|        inline.set_lanes(mut c, 24, simd.wrapping_add(a, simd.splat(9u32)))
+        #|    }
+        #|    inline.set_lanes(mut c, 32, simd.wrapping_mul(a, simd.splat(5u32)))
+        #|    inline.set_lanes(mut c, 40, simd.wrapping_mul(a, simd.splat(9u32)))
+        #|    for i in 0u64 .. n {
+        #|        let b: V = inline.lanes(c, 48)
+        #|        inline.set_lanes(mut c, 48, simd.wrapping_mul(b, simd.splat(11u32)))
+        #|    }
+        #|    inline.set_lanes(mut c, 56, simd.wrapping_sub(a, simd.splat(11u32)))
+        #|}
+        #|
+    for (first, n) in [(3u32, 0u64), (3u32, 2u64), (8u32, 0u64), (8u32, 1u64)] {
+        let mut words = ymm_input(64)
+        words[8] = first
+        let mut want = clone(words)
+        for x in 0u64 .. 8 {
+            let a = words[x]
+            if first > 7 {
+                want[16 + x] = int.wrapping_add(a, 5)
+            } else {
+                want[24 + x] = int.wrapping_add(a, 9)
+            }
+            want[32 + x] = int.wrapping_mul(a, 5)
+            want[40 + x] = int.wrapping_mul(a, 9)
+            for _ in 0u64 .. n {
+                want[48 + x] = int.wrapping_mul(want[48 + x], 11)
+            }
+            want[56 + x] = int.wrapping_sub(a, 11)
+        }
+        assert(ymm_words(src, words, [n]) == want)
+    }
+}
+
+// Between two loads and the one operation that reads them, a word of the first one's low half
+// changes and a word of the second one's high half.
+@test
+fn a_256_bit_load_does_not_see_a_write_after_it() {
+    let addresses =
+        #|addr a0 = v0 lane 0 8 0
+        #|addr a1 = v0 lane 16 8 0
+        #|addr a2 = v0 lane 32 8 0
+        #|addr a3 = v0 lane 48 8 0
+        #|addr a4 = v0 lane 4 4 0
+        #|addr a5 = v0 lane 52 4 0
+        #|addr a6 = v0 lane 64 8 0
+        #|addr a7 = v0 lane 80 8 0
+        #|
+    let code =
+        #|  address a0
+        #|  v10 = read a0
+        #|  address a1
+        #|  v11 = read a1
+        #|  address a2
+        #|  v12 = read a2
+        #|  address a3
+        #|  v13 = read a3
+        #|  v2 = const 5
+        #|  address a4
+        #|  store a4, v2
+        #|  address a5
+        #|  store a5, v2
+        #|  v14 = call rt.v128_sub_i32 (v10, v12)
+        #|  v15 = call rt.v128_sub_i32 (v11, v13)
+        #|  address a6
+        #|  store a6, v14
+        #|  address a7
+        #|  store a7, v15
+        #|
+    let words = ymm_input(24)
+    let mut want = clone(words)
+    want[1] = 5
+    want[13] = 5
+    for x in 0u64 .. 8 {
+        want[16 + x] = int.wrapping_sub(words[x], words[8 + x])
+    }
+    assert(ymm_body_words(ymm_block(16, addresses, code), words, [0]) == want)
+}
+
+// Between the store of eight cleared lanes and the next eight cleared, one of the stored words is
+// read, or written again. Each half has its turn.
+@test
+fn cleared_lanes_are_stored_before_their_place_is_used() {
+    let base =
+        #|addr a0 = v0 lane 0 8 0
+        #|addr a1 = v0 lane 16 8 0
+        #|addr a2 = v0 lane 32 8 0
+        #|addr a3 = v0 lane 48 8 0
+        #|addr a4 = v0 lane 64 8 0
+        #|addr a5 = v0 lane 80 8 0
+        #|addr a6 = v0 lane 96 8 0
+        #|addr a7 = v0 lane 112 8 0
+        #|addr a8 = v0 lane 128 4 0
+        #|
+    let before =
+        #|  address a0
+        #|  v10 = read a0
+        #|  address a1
+        #|  v11 = read a1
+        #|  address a2
+        #|  v12 = read a2
+        #|  address a3
+        #|  v13 = read a3
+        #|  v2 = const 5
+        #|  v14 = call rt.v128_canonical_f32 (v10)
+        #|  v15 = call rt.v128_canonical_f32 (v11)
+        #|  address a4
+        #|  store a4, v14
+        #|  address a5
+        #|  store a5, v15
+        #|  address a9
+        #|
+    let after =
+        #|  v16 = call rt.v128_canonical_f32 (v12)
+        #|  v17 = call rt.v128_canonical_f32 (v13)
+        #|  address a6
+        #|  store a6, v16
+        #|  address a7
+        #|  store a7, v17
+        #|  address a8
+        #|  store a8, v3
+        #|
+    let mut words: List[u32] = []
+    for x in 0u32 .. 33 {
+        list.push(mut words, 100 + x)
+    }
+    words[1] = 0x7fa00001
+    words[5] = 0xffc00003
+    words[14] = 0xff800001
+    for (x, reads) in [(17u64, true), (21u64, true), (17u64, false), (21u64, false)] {
+        let mut want = clone(words)
+        for i in 0u64 .. 16 {
+            want[16 + i] = words[i]
+        }
+        for i in [17u64, 21u64, 30u64] {
+            want[i] = 0x7fc00000
+        }
+        let mut turn = "  v3 = const 5\n  store a9, v2\n"
+        if reads {
+            turn = "  v3 = read a9\n"
+            want[32] = 0x7fc00000
+        } else {
+            want[x] = 5
+            want[32] = 5
+        }
+        let addresses = "\(base)addr a9 = v0 lane \(4 * x) 4 0\n"
+        let b = ymm_block(18, addresses, "\(before)\(turn)\(after)")
+        assert(ymm_body_words(b, words, [0]) == want)
+    }
+}
+
+// An addition before the operation that reads two loaded halves takes the sum their addresses
+// start from, or the product in that sum.
+@test
+fn the_sum_under_a_256_bit_load_is_there_for_another_reader() {
+    let addresses =
+        #|addr a0 = v4 lane 0 8 0
+        #|addr a1 = v4 lane 16 8 0
+        #|addr a2 = v0 lane 64 8 0
+        #|addr a3 = v0 lane 80 8 0
+        #|addr a4 = v0 lane 96 4 0
+        #|addr a5 = v0 lane 0 8 0
+        #|addr a6 = v0 lane 16 8 0
+        #|
+    let before =
+        #|  address a5
+        #|  v14 = read a5
+        #|  address a6
+        #|  v15 = read a6
+        #|  v2 = const 32
+        #|  v3 = mul v1, v2
+        #|  v4 = add v0, v3
+        #|  address a0
+        #|  v10 = read a0
+        #|  address a1
+        #|  v11 = read a1
+        #|
+    let after =
+        #|  v12 = call rt.v128_add_i32 (v10, v14)
+        #|  v13 = call rt.v128_add_i32 (v11, v15)
+        #|  address a2
+        #|  store a2, v12
+        #|  address a3
+        #|  store a3, v13
+        #|  address a4
+        #|  store a4, v5
+        #|
+    for (name, word) in [("v4", 0x10040u32), ("v3", 64u32)] {
+        let code = "\(before)  v5 = add v2, \(name)\n\(after)"
+        let words = ymm_input(26)
+        let mut want = clone(words)
+        for x in 0u64 .. 8 {
+            want[16 + x] = int.wrapping_add(words[8 + x], words[x])
+        }
+        want[24] = word
+        assert(ymm_body_words(ymm_block(16, addresses, code), words, [1]) == want)
+    }
+}
+
+// The second sum is the first one moved, or only looks like it: its scale, its index or its base is
+// another, it lies below, or something else reads it too.
+@test
+fn a_sum_stands_in_only_for_the_same_one_moved() {
+    let addresses =
+        #|addr a0 = v4 lane 0 8 0
+        #|addr a1 = v4 lane 16 8 0
+        #|addr a2 = v9 lane 0 8 0
+        #|addr a3 = v9 lane 16 8 0
+        #|addr a4 = v0 lane 160 8 0
+        #|addr a5 = v0 lane 168 4 0
+        #|addr a6 = v9 lane 0 8 0
+        #|addr a7 = v9 lane 16 8 0
+        #|addr a8 = v4 lane 0 8 0
+        #|addr a9 = v4 lane 16 8 0
+        #|
+    let before =
+        #|  v2 = const 32
+        #|  v3 = mul v1, v2
+        #|  v4 = add v0, v3
+        #|  address a0
+        #|  v10 = read a0
+        #|  address a1
+        #|  v11 = read a1
+        #|
+    let after =
+        #|  address a2
+        #|  v12 = read a2
+        #|  address a3
+        #|  v13 = read a3
+        #|  v14 = call rt.v128_add_i32 (v10, v12)
+        #|  v15 = call rt.v128_add_i32 (v11, v13)
+        #|  address a6
+        #|  store a6, v14
+        #|  address a7
+        #|  store a7, v15
+        #|  address a8
+        #|  store a8, v14
+        #|  address a9
+        #|  store a9, v15
+        #|
+    let moved =
+        #|  v6 = add v1, v5
+        #|  v7 = mul v6, v2
+        #|  v9 = add v0, v7
+        #|
+    let wider =
+        #|  v5 = const 1
+        #|  v6 = add v1, v5
+        #|  v8 = const 64
+        #|  v7 = mul v6, v8
+        #|  v9 = add v0, v7
+        #|
+    let index =
+        #|  address a4
+        #|  v5 = read a4
+        #|  v7 = mul v5, v2
+        #|  v9 = add v0, v7
+        #|
+    let start =
+        #|  address a4
+        #|  v5 = read a4
+        #|  v7 = mul v1, v2
+        #|  v9 = add v5, v7
+        #|
+    let read = "  address a5\n  store a5, v9\n"
+    // The second sum, the word that `a4` reads, and where the sum points.
+    for (
+        code,
+        word,
+        x,
+    ) in [
+        ("  v5 = const 1\n\(moved)", 0u32, 16u64),
+        ("  v5 = const 576460752303423489\n\(moved)", 0u32, 16u64),
+        ("  v5 = const 18446744073709551615\n\(moved)", 0u32, 0u64),
+        ("  v5 = const 1\n\(moved)\(read)", 0u32, 16u64),
+        (wider, 0u32, 32u64),
+        (index, 3u32, 24u64),
+        (start, 0x10040u32, 24u64),
+    ] {
+        let mut words = ymm_input(43)
+        words[40] = word
+        words[41] = 0
+        let mut want = clone(words)
+        for i in 0u64 .. 8 {
+            want[x + i] = int.wrapping_add(words[8 + i], words[x + i])
+            want[8 + i] = want[x + i]
+        }
+        if string.contains(code, read) {
+            want[42] = 0x10040
+        }
+        let b = ymm_block(16, addresses, "\(before)\(code)\(after)")
+        assert(ymm_body_words(b, words, [1]) == want)
+    }
+}

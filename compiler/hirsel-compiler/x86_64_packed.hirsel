@@ -288,7 +288,7 @@ fn canonical_group(mut a: Asm, at: At, ops: List[machine.Op]) -> Result[u64, Enc
 }
 
 // Copy each pair's second register to its first, and clear the lanes there that are NaN out of
-// line. One comparison covers two registers. `r` is 0 after either way.
+// line. One comparison covers two registers. `r` may be 0 after either way.
 fn canonical_branch(
     mut a: Asm,
     at: At,
@@ -301,11 +301,12 @@ fn canonical_branch(
     } else {
         0
     }
+    let size = vector_size(a)
     for (d, s) in pairs {
         if !a.v3 {
             xmm_copy(mut a, d, s)?
         } else if d != s {
-            vex_rr(mut a, 0, 1, false, 0x28, d, 0, s, None)?
+            vex_rr(mut a, size, 1, false, 0x28, d, 0, s, None)?
         }
     }
     let n = list.len(pairs)
@@ -324,26 +325,25 @@ fn canonical_branch(
             0
         }
         if a.v3 {
-            vex_rr(mut a, pp, 1, false, 0xC2, into, x, y, Some(3))?
+            vex_rr(mut a, pp | size, 1, false, 0xC2, into, x, y, Some(3))?
             if k != 0 {
-                vex_rr(mut a, 1, 1, false, 0xEB, 1, 1, 0, None)?
+                vex_rr(mut a, 1 | size, 1, false, 0xEB, 1, 1, 0, None)?
             }
         } else {
             xmm_copy(mut a, 1, x)?
             vector_pair(mut a, wide, 0xC2, 1, y, Some(3))?
         }
     }
-    if a.v3 {
-        vex_rr(mut a, pp, 1, false, 0x50, r, 0, 1, None)?
+    let field = if a.v3 {
+        branch_on_mask(mut a, size, pp)?
     } else {
         vector_pair(mut a, wide, 0x50, r, 1, None)?
+        zero_or_test(mut a, 0x85, r)?
+        insn(mut a, b"\x0f\x85")?
+        let field = list.len(a.bytes)
+        le32(mut a, 0)?
+        field
     }
-    zero_or_test(mut a, 0x85, r)?
-    start(mut a)
-    byte(mut a, 0x0F)?
-    byte(mut a, 0x85)?
-    let field = list.len(a.bytes)
-    le32(mut a, 0)?
     let y = r
         | if wide {
             CANONICAL_F64
@@ -382,7 +382,8 @@ fn close_lookup(mut a: Asm, s: LookupStub) -> Result[(), EncodeFault] {
             continue
         }
         if a.v3 {
-            canonical_lanes_v3(mut a, wide, 0, x, x)?
+            let size = vector_size(a)
+            canonical_lanes_v3(mut a, wide, size, x, x)?
         } else {
             canonical_lanes(mut a, wide, x, x)?
         }
@@ -971,7 +972,12 @@ fn stack_vectors(mut a: Asm, set: u64, opcode: u8) -> Result[(), EncodeFault] {
     if set == 0 {
         return Ok(())
     }
-    let room: u32 = 16 * int.count_ones(set)
+    let each: u32 = if a.long {
+        32
+    } else {
+        16
+    }
+    let room = each * int.count_ones(set)
     if opcode == 0x11 {
         sub_rsp(mut a, room)?
     }
@@ -979,8 +985,23 @@ fn stack_vectors(mut a: Asm, set: u64, opcode: u8) -> Result[(), EncodeFault] {
     let mut off = 0u32
     while bits != 0 {
         let r: u8 = ir.narrow(int.trailing_zeros(bits))
-        xmm_field_op(mut a, opcode, r - 16, machine.RSP, off)?
-        off += 16
+        if a.long {
+            let at = machine.Sum(
+                base: machine.RSP,
+                index: machine.NO_REG,
+                shift: 0,
+                offset: ir.narrow(int.widen::[u32, u64](off)),
+            )
+            let form: u8 = if opcode == 0x11 {
+                0x7F
+            } else {
+                0x6F
+            }
+            ymm_memory(mut a, 1, form, r - 16, 0x7E, at)?
+        } else {
+            xmm_field_op(mut a, opcode, r - 16, machine.RSP, off)?
+        }
+        off += each
         bits = bits & (bits - 1)
     }
     if opcode == 0x10 {
@@ -1064,6 +1085,9 @@ fn guard_call(
         },
     }
     stack_vectors(mut a, keep & ~ALL_REGS, 0x11)?
+    if a.long {
+        vzeroupper(mut a)?
+    }
     op(mut a, p, at, machine.Call(sym, machine.passes(machine.ARGS)))?
     stack_vectors(mut a, keep & ~ALL_REGS, 0x10)?
     stack_words(mut a, words, false)
@@ -2172,6 +2196,9 @@ fn pack_reads_xmm0_safe(op: machine.PackOp, count: Option[u64]) -> bool {
 }
 
 fn forward_pack_scratch(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    if scratch.long {
+        return
+    }
     scratch.tail.block = int.U64_MAX
     let mut changed = false
     for i in 0u64 .. list.len(p.blocks) {
@@ -2956,7 +2983,7 @@ fn copied_vector(d: u8, s: u8) -> machine.Op {
 // Bring canonical operations of a block together, so that one branch tests them. One moves up to
 // the operation that makes its lanes, and those before it move down there, past operations that
 // only do float arithmetic on their lanes. A loop on one block is left to the wide loops, which
-// group their own.
+// group their own, but a function that is all wide has none.
 fn group_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, i: u64) {
     let mut found = 0u64
     for o in view p.blocks[i].ops {
@@ -2966,7 +2993,8 @@ fn group_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScrat
             ..,
         ) = o {
             found += 1
-        } else if let machine.Branch(to: t, ..) | machine.Jump(to: t) = o && t == i {
+        } else if let machine.Branch(to: t, ..)
+            | machine.Jump(to: t) = o && t == i && !scratch.long {
             return
         }
     }
@@ -2991,13 +3019,13 @@ fn group_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScrat
         let mut k = at + 1
         let mut budget = 64u64
         while n < NAN_GROUP && budget != 0 && k < list.len(p.blocks[i].ops) {
-            budget -= 1
             let ops = view p.blocks[i].ops
             let o = ops[k]
             if silent(o) {
                 k += 1
                 continue
             }
+            budget -= 1
             if let machine.Pack(op: other, count: Some(_), dst: e, left: t, ..) = o && other == op {
                 if list.is_empty(ins) {
                     find_live_ins(p, mut ins, mut scratch)

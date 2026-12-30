@@ -1,0 +1,455 @@
+// Functions that keep a 256-bit vector in one register.
+//
+// Selection gives such a function 32 bytes for every vector register it copies or stores. Each
+// AVX2 operation used here does to the upper half of a register what it does to the lower one,
+// so an operation on a vector of sixteen bytes may take the wide form too: nothing reads what
+// that leaves above it. Older vector instructions must never meet a register whose upper half
+// is in use, so `vzeroupper` stands once on every way from the last wide operation to a call or
+// the return, and a function that still holds an older instruction is refused.
+
+const CLEAN_BYTES: u64 = 3
+
+// How vex_rr is asked for the registers a function copies whole.
+fn vector_size(a: Asm) -> u8 {
+    if a.long {
+        4
+    } else {
+        0
+    }
+}
+
+// The address of an access through r10 is made right before it, but for a reload of the vector
+// it stores. Naming the address in the access itself leaves reloads free to be any access.
+fn long_accesses(mut p: machine.Plan) -> bool {
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = replace(mut p.blocks[i].ops, [])
+        let mut out: List[machine.Op] = list.with_capacity(list.len(ops))
+        let mut made: Option[machine.Sum] = None
+        for j in 0u64 .. list.len(ops) {
+            let o = ops[j]
+            if let machine.Field(base: base, offset: offset) = o && names_access(ops, j) {
+                let Some(off): Option[i32] = int.try_narrow(offset) else {
+                    return false
+                }
+                made = Some(machine.Sum(base: base, index: machine.NO_REG, shift: 0, offset: off))
+                continue
+            }
+            if let machine.Lea(dst: d, slot: s) = o && d == machine.R10 && names_access(ops, j) {
+                let Some(x) = pack_slot(s) else {
+                    return false
+                }
+                made = Some(x)
+                continue
+            }
+            if let machine.MovePack(dst: machine.Reg(d), src: machine.Slot(s)) = o {
+                let Some(x) = pack_slot(s) else {
+                    return false
+                }
+                ir.push(mut out, machine.LoadAt(dst: d, at: x, width: 32, signed: false))
+                continue
+            }
+            if let machine.MovePack(dst: machine.Slot(s), src: machine.Reg(r)) = o {
+                let Some(x) = pack_slot(s) else {
+                    return false
+                }
+                ir.push(mut out, machine.StoreAt(src: r, at: x, width: 32))
+                continue
+            }
+            if let Some(x) = made && reaches_memory(o) {
+                made = None
+                if let machine.LoadAt(dst: d, width: w, ..) = o {
+                    ir.push(mut out, machine.LoadAt(dst: d, at: x, width: w, signed: false))
+                } else if let machine.StoreAt(src: r, width: w, ..) = o {
+                    ir.push(mut out, machine.StoreAt(src: r, at: x, width: w))
+                } else if let Some(access) = access_at(o, x) {
+                    ir.push(mut out, access)
+                }
+                continue
+            }
+            ir.push(mut out, o)
+        }
+        p.blocks[i].ops = take out
+    }
+    true
+}
+
+fn reaches_memory(o: machine.Op) -> bool {
+    if let machine.LoadPack(..) | machine.StorePack(..) = o {
+        return true
+    }
+    if let machine.LoadAt(at: x, width: 32, ..) | machine.StoreAt(at: x, width: 32, ..) = o {
+        return x == machine.at_address()
+    }
+    false
+}
+
+// Whether the address op `j` names is a wide access's, or has a reload before its access.
+fn names_access(ops: List[machine.Op], j: u64) -> bool {
+    let mut moved = false
+    for k in j + 1 .. list.len(ops) {
+        if silent(ops[k]) {
+            continue
+        }
+        if let machine.MovePack(..) = ops[k] {
+            moved = true
+            continue
+        }
+        let plain = if let machine.LoadPack(..) | machine.StorePack(..) = ops[k] {
+            true
+        } else {
+            false
+        }
+        return reaches_memory(ops[k]) && (moved || !plain)
+    }
+    false
+}
+
+// Where the memory access of a wide op lies once its base is the sum in `forms`.
+fn long_sum(forms: Inline[machine.Sum, 16], o: machine.Op) -> Option[machine.Sum] {
+    let (machine.LoadAt(at: x, width: 32, ..) | machine.StoreAt(at: x, width: 32, ..)) = o else {
+        return None
+    }
+    if x.base >= 16 || x.index != machine.NO_REG {
+        return None
+    }
+    let to = shifted(forms[int.widen(x.base)], int.widen(x.offset))?
+    if to == x || sum_regs(to) & reg_bit(machine.R10) != 0 {
+        return None
+    }
+    Some(to)
+}
+
+fn long_moved(o: machine.Op, x: machine.Sum) -> machine.Op {
+    if let machine.LoadAt(dst: d, width: w, signed: s, ..) = o {
+        machine.LoadAt(dst: d, at: x, width: w, signed: s)
+    } else if let machine.StoreAt(src: r, width: w, ..) = o {
+        machine.StoreAt(src: r, at: x, width: w)
+    } else {
+        o
+    }
+}
+
+// Whether `o` is made with 256-bit registers. A quotient or a root of what lies above a vector
+// of sixteen bytes would only take time.
+fn long_op(o: machine.Op) -> bool {
+    if let machine.MovePack(dst: machine.Reg(_), src: machine.Reg(_))
+        | machine.LoadAt(width: 32, ..)
+        | machine.StoreAt(width: 32, ..) = o {
+        return true
+    }
+    let machine.Pack(op: op, count: count, dst: d, ..) = o else {
+        return false
+    }
+    if let machine.PackDivF32
+        | machine.PackDivF64
+        | machine.PackSqrtF32
+        | machine.PackSqrtF64 = op {
+        return false
+    }
+    d >= 16 && ymm_operation(op, count)
+}
+
+fn long_block(ops: List[machine.Op]) -> bool {
+    for o in ops {
+        if long_op(o) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether the upper halves must be clear before `o`.
+fn long_leaves(o: machine.Op) -> bool {
+    if let machine.Call(..) | machine.Invoke | machine.Ret = o {
+        true
+    } else {
+        false
+    }
+}
+
+type LongClean {
+    // Blocks that clear the upper halves first.
+    starts: List[bool],
+    // Operations, counted from the function's first, that clear them right after.
+    after: List[u64],
+    // Blocks that clear them on their last way on, past every branch.
+    leaves: List[bool],
+    // How many operations are wide.
+    wides: u64,
+}
+
+fn no_cleans() -> LongClean {
+    LongClean(starts: [], after: [], leaves: [], wides: 0)
+}
+
+// Whether every way on from op `from` of block `i` clears the upper halves before it uses one.
+fn long_needed(p: machine.Plan, i: u64, from: u64, need: List[bool]) -> bool {
+    let ops = view p.blocks[i].ops
+    for j in from .. list.len(ops) {
+        if long_leaves(ops[j]) {
+            return true
+        }
+        if long_op(ops[j]) {
+            return false
+        }
+        if let machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) = ops[j] {
+            if t >= list.len(need) || !need[t] {
+                return false
+            }
+        } else if let machine.Jump(to: t) = ops[j] {
+            return t < list.len(need) && need[t]
+        } else if let machine.Trap = ops[j] {
+            return false
+        }
+    }
+    i + 1 < list.len(need) && need[i + 1]
+}
+
+// Each way on from block `i`, whose first op is the function's `first`: where to, whether upper
+// halves are still in use there, and whether it is the block's last way.
+fn long_ways(
+    p: machine.Plan,
+    i: u64,
+    first: u64,
+    start: bool,
+    after: List[u64],
+    from: u64,
+    mut ways: List[(u64, bool, bool)],
+) {
+    list.clear(mut ways)
+    let ops = view p.blocks[i].ops
+    let mut mark = from
+    let mut used = start
+    for j in 0u64 .. list.len(ops) {
+        if long_leaves(ops[j]) {
+            used = false
+        } else if long_op(ops[j]) {
+            used = mark == list.len(after) || after[mark] != first + j
+            if !used {
+                mark += 1
+            }
+        } else if let machine.Jump(to: t) = ops[j] {
+            ir.push(mut ways, (t, used, true))
+            return
+        } else if let machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) = ops[j] {
+            ir.push(mut ways, (t, used, false))
+        }
+    }
+    if !departs(ops) {
+        ir.push(mut ways, (i + 1, used, true))
+    }
+}
+
+// Where a function clears the upper halves of its registers. A shared failure block belongs to
+// ways that differ in what they leave there, so the block it goes on to does it.
+fn long_cleans(p: machine.Plan, exits: NativeExits) -> Option[LongClean] {
+    let n = list.len(p.blocks)
+    let mut need: List[bool] = list.with_capacity(n)
+    // Blocks whose last way on is not made as written.
+    let mut fixed: List[bool] = list.with_capacity(n)
+    let mut wides = 0u64
+    for i in 0u64 .. n {
+        let skipped = !list.is_empty(exits.omitted) && exits.omitted[i]
+        let shared = skipped || option.is_some(failure_key(p, p.blocks[i]))
+        ir.push(mut need, !shared)
+        ir.push(
+            mut fixed,
+            shared || !list.is_empty(exits.tables) && option.is_some(view exits.tables[i]),
+        )
+        for o in view p.blocks[i].ops {
+            if let machine.StepOut(..) = o {
+                return None
+            }
+            if long_op(o) {
+                wides += 1
+            }
+            if shared && (long_op(o) || long_leaves(o)) {
+                return None
+            }
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut i = n
+        while i > 0 {
+            i -= 1
+            if need[i] && !long_needed(p, i, 0, need) {
+                need[i] = false
+                changed = true
+            }
+        }
+    }
+    let mut after: List[u64] = []
+    let mut first = 0u64
+    let mut firsts: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let ops = view p.blocks[i].ops
+        ir.push(mut firsts, list.len(after))
+        for j in 0u64 .. list.len(ops) {
+            if long_op(ops[j]) && long_needed(p, i, j + 1, need) {
+                ir.push(mut after, first + j)
+            }
+        }
+        first += list.len(ops)
+    }
+    // Which blocks are reached with an upper half in use.
+    let mut reached: List[bool] = []
+    ir.fill(mut reached, n, false)
+    let mut ways: List[(u64, bool, bool)] = []
+    changed = true
+    while changed {
+        changed = false
+        first = 0
+        for i in 0u64 .. n {
+            long_ways(p, i, first, reached[i] && !need[i], after, firsts[i], mut ways)
+            for (t, used, _) in view ways {
+                if used && t < n && !reached[t] {
+                    reached[t] = true
+                    changed = true
+                }
+            }
+            first += list.len(p.blocks[i].ops)
+        }
+    }
+    // A block that is also reached with them clear, as the top of a loop is by its own way
+    // back, would clear them again each time. The ways that need it do it where they can.
+    let mut clear: List[bool] = []
+    ir.fill(mut clear, n, false)
+    let mut held: List[bool] = []
+    ir.fill(mut held, n, false)
+    let mut lasts: List[(u64, u64)] = []
+    first = 0
+    for i in 0u64 .. n {
+        long_ways(p, i, first, reached[i] && !need[i], after, firsts[i], mut ways)
+        for (t, used, last) in view ways {
+            if t < n && reached[t] && need[t] {
+                if !used {
+                    clear[t] = true
+                } else if last && !fixed[i] {
+                    ir.push(mut lasts, (i, t))
+                } else {
+                    held[t] = true
+                }
+            }
+        }
+        first += list.len(p.blocks[i].ops)
+    }
+    let mut leaves: List[bool] = []
+    ir.fill(mut leaves, n, false)
+    for (i, t) in lasts {
+        leaves[i] = clear[t] && !held[t]
+    }
+    let mut starts: List[bool] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        ir.push(mut starts, reached[i] && need[i] && !(clear[i] && !held[i]))
+    }
+    Some(LongClean(starts: take starts, after: take after, leaves: take leaves, wides: wides))
+}
+
+fn vzeroupper(mut a: Asm) -> Result[(), EncodeFault] {
+    insn(mut a, b"\xc5\xf8\x77")
+}
+
+// The loads of block `i` that the operation reading them makes itself.
+fn long_runs(
+    p: machine.Plan,
+    i: u64,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    mut runs: List[YmmRun],
+) -> Result[(), EncodeFault] {
+    let n = list.len(p.blocks[i].ops)
+    let mut tail = no_live_tail()
+    let mut j = 0u64
+    while j < n {
+        if let Some(take run) = joined_load(p, i, j, n, true, mut ins, mut scratch, mut tail)? {
+            j = run.end
+            ir.push(mut runs, take run)
+        } else {
+            j += 1
+        }
+    }
+    Ok(())
+}
+
+// Counts the wide ops among those from op `from` of a block to `to`, just made, and clears the
+// upper halves where they were the last. The block's first op is the function's `first`.
+fn long_made(
+    mut a: Asm,
+    cleans: LongClean,
+    ops: List[machine.Op],
+    first: u64,
+    from: u64,
+    to: u64,
+    mut wides: u64,
+    mut clean: u64,
+) -> Result[(), EncodeFault] {
+    for k in from .. to {
+        if long_op(ops[k]) {
+            wides += 1
+        }
+    }
+    if clean < list.len(cleans.after) && cleans.after[clean] < first + to {
+        clean += 1
+        return vzeroupper(mut a)
+    }
+    Ok(())
+}
+
+// Makes wide op `at.op` and returns the index past what it made.
+fn emit_long(mut a: Asm, at: At, ops: List[machine.Op]) -> Result[u64, EncodeFault] {
+    let o = ops[at.op]
+    if let machine.MovePack(dst: machine.Reg(d), src: machine.Reg(s)) = o {
+        ymm_copy(mut a, 4, d - 16, s - 16)?
+    } else if let machine.LoadAt(dst: d, at: x, width: w, signed: signed) = o {
+        load_at_op(mut a, d, x, w, signed)?
+    } else if let machine.StoreAt(src: s, at: x, width: w) = o {
+        store_at_op(mut a, s, x, w)?
+    } else if let machine.Pack(op: op, count: count, dst: d, left: l, right: r) = o {
+        if count != None && (op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64) {
+            return canonical_group(mut a, at, ops)
+        }
+        if l == r && l >= 16 && (op == machine.PackOr || op == machine.PackAnd) {
+            ymm_copy(mut a, 4, d - 16, l - 16)?
+            return Ok(at.op + 1)
+        }
+        pack_insns_v3(mut a, at, op, count, d, l, r, 4)?
+    } else {
+        return Error(Shape(block: at.block, op: at.op))
+    }
+    Ok(at.op + 1)
+}
+
+// The first instruction that sets half a vector register and leaves the other as it was.
+fn legacy_vector(a: Asm) -> Option[u64] {
+    let n = list.len(a.bytes)
+    for at in view a.insns {
+        let mut k = at
+        while k < n && (a.bytes[k] == 0x66 || a.bytes[k] == 0xF2 || a.bytes[k] == 0xF3) {
+            k += 1
+        }
+        if k < n && a.bytes[k] & 0xF0 == 0x40 {
+            k += 1
+        }
+        if k + 2 >= n || a.bytes[k] != 0x0F {
+            continue
+        }
+        let x = a.bytes[k + 1]
+        let old = if x == 0x38 {
+            a.bytes[k + 2] & 0xF0 != 0xF0
+        } else {
+            x == 0x3A
+                || x >= 0x10 && x <= 0x17
+                || x >= 0x28 && x <= 0x2F
+                || x >= 0x50 && x <= 0x7F
+                || x == 0xC2
+                || x >= 0xC4 && x <= 0xC6
+                || x >= 0xD0
+        }
+        if old {
+            return Some(at)
+        }
+    }
+    None
+}

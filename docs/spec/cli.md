@@ -2210,8 +2210,8 @@ which have AVX2, BMI2 and FMA. It needs the target `x86_64-unknown-linux-gnu`.
 `hirsel build --disable-pass NAME` compiles without an optimization pass, to measure what the
 pass does. Repeat it, or separate names with commas. `HIRSEL_DISABLE_PASSES` holds such a list
 too, and a build leaves out the passes that either one names. The passes are `promote`,
-`rewrite`, `reuse`, `loops`, `vectors`, `unroll`, `loop_tests` and `reuse_after_unroll`. The
-executable does the same as any other build of its sources.
+`rewrite`, `reuse`, `loops`, `vectors`, `unroll`, `loop_tests`, `reuse_after_unroll` and
+`doubled`. The executable does the same as any other build of its sources.
 
 Both options change the build identity, so no build reuses the code of one that chose otherwise.
 Neither `x86-64-v3` nor a left-out pass goes with `--recipe`, `--emit recipe`, `--remote`,

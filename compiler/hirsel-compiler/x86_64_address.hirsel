@@ -16,6 +16,20 @@ fn sum_regs(x: machine.Sum) -> u64 {
 }
 
 fn load_at_op(mut a: Asm, d: u8, x: machine.Sum, w: u8, signed: bool) -> Result[(), EncodeFault] {
+    if w == 32 {
+        return ymm_memory(mut a, 1, 0x6F, d - 16, 0x7E, x)
+    }
+    if a.v3 && d >= 16 {
+        if w == 16 {
+            return vex_mem_pack(mut a, 0x10, d - 16, x)
+        }
+        if w == 8 {
+            return vex_mem_pack(mut a, 0x7E, d - 16, x)
+        }
+        if w == 4 && !signed {
+            return ymm_memory(mut a, 1, 0x6E, d - 16, 0x79, x)
+        }
+    }
     if w == 16 {
         return sum_op(mut a, (false, false, [0x0Fu8, 0x10u8]), d - 16, x)
     }
@@ -37,6 +51,12 @@ fn load_at_op(mut a: Asm, d: u8, x: machine.Sum, w: u8, signed: bool) -> Result[
 }
 
 fn store_at_op(mut a: Asm, s: u8, x: machine.Sum, w: u8) -> Result[(), EncodeFault] {
+    if w == 32 {
+        return ymm_memory(mut a, 1, 0x7F, s - 16, 0x7E, x)
+    }
+    if a.v3 && w == 16 {
+        return vex_mem_pack(mut a, 0x11, s - 16, x)
+    }
     if w == 16 {
         return sum_op(mut a, (false, false, [0x0Fu8, 0x11u8]), s - 16, x)
     }
@@ -1094,10 +1114,28 @@ fn access_prefix(o: machine.Op) -> Option[(u8, u32, u64)] {
     None
 }
 
-// Scaling a two-register sum needs a third input. Use the already materialized
-// word (or the word just copied) as the index, keeping a window bias foldable.
+// The access that op `k` begins: its base and offset, the registers that also take the address,
+// and its place. A wide access names its own base.
+fn access_through(ops: List[machine.Op], k: u64) -> Option[(u8, i64, u64, u64)] {
+    if let Some((b, off, copied)) = access_prefix(ops[k]) {
+        return Some((b, int.widen(off), copied, past(ops, k + 1)))
+    }
+    let (
+        machine.LoadAt(at: x, width: 32, ..) | machine.StoreAt(at: x, width: 32, ..)
+    ) = ops[k] else {
+        return None
+    }
+    if x.index != machine.NO_REG {
+        return None
+    }
+    Some((x.base, int.widen(x.offset), 0, k))
+}
+
+// Scaling a two-register sum needs a third input, and scaling a scaled word may need more than a
+// factor of eight. Use the already materialized word (or the word just copied) as the index,
+// keeping a window bias foldable.
 fn scale_input(ops: List[machine.Op], j: u64, d: u8, x: machine.Sum) -> machine.Sum {
-    if x.base == machine.NO_REG || x.index == machine.NO_REG {
+    if x.index == machine.NO_REG {
         return x
     }
     let at = if let machine.ArithImm(..) = ops[j] {
@@ -1108,7 +1146,10 @@ fn scale_input(ops: List[machine.Op], j: u64, d: u8, x: machine.Sum) -> machine.
     if at >= list.len(ops) {
         return x
     }
-    if let machine.ShiftImm(op: machine.ShiftLeft, dst: r, ..) = ops[at] && r == d {
+    if let machine.ShiftImm(op: machine.ShiftLeft, dst: r, count: n) = ops[at] && r == d {
+        if x.base == machine.NO_REG && x.shift + n <= 3 {
+            return x
+        }
         if let Some(prev) = preceding_op(ops, j) {
             if let Some((to, from)) = word_move(ops, prev) && to == d {
                 return only(from)
@@ -1208,14 +1249,17 @@ fn sum_access(
             k += 1
             continue
         }
-        if let Some((b, off, copied)) = access_prefix(o) && b == d {
-            let at = past(ops, k + 1)
+        if let Some((b, off, copied, at)) = access_through(ops, k) && b == d {
             if at >= n {
                 return None
             }
-            let sum = shifted(cur_sum, int.widen(off))?
-            let (read_op, _) = read_sources(cur_forms, ops[at])
-            let access = access_at(read_op, sum)?
+            let sum = shifted(cur_sum, off)?
+            let access = if at == k {
+                long_moved(o, sum)
+            } else {
+                let (read_op, _) = read_sources(cur_forms, ops[at])
+                access_at(read_op, sum)?
+            }
             let (_, w) = reg_effect(p, ops, at)
             let after = live_at(p, ins, mut tail, i, at + 1) & ~w
             if copied & after != 0 {
@@ -1364,12 +1408,12 @@ fn has_sum_access(p: machine.Plan) -> bool {
 
 fn feeds_access(ops: List[machine.Op]) -> bool {
     let mut chained = false
-    for o in view ops {
+    for k in 0u64 .. list.len(ops) {
         if chained {
-            if option.is_some(access_prefix(o)) {
+            if option.is_some(access_through(ops, k)) {
                 return true
             }
-        } else if option.is_some(chain_op(o)) {
+        } else if option.is_some(chain_op(ops[k])) {
             chained = true
         }
     }
@@ -1496,6 +1540,10 @@ fn fuse_block(
         if let machine.Field(..) = o && !accesses(ops, past(ops, j + 1)) {
             made = o
             op_edited = false
+        }
+        if let Some(x) = long_sum(forms, o) {
+            made = long_moved(o, x)
+            op_edited = true
         }
         match o {
             machine.Load(..)
@@ -2645,10 +2693,10 @@ fn fold_forked(
                     return false
                 }
                 // Vector accesses are paired later by the address they share.
-                if let machine.StoreAt(src: s, width: w, ..) = new && (s == d || w == 16) {
+                if let machine.StoreAt(src: s, width: w, ..) = new && (s == d || w >= 16) {
                     return false
                 }
-                if let machine.LoadAt(width: 16, ..) = new {
+                if let machine.LoadAt(width: 16 | 32, ..) = new {
                     return false
                 }
                 uses += 1
@@ -3335,7 +3383,7 @@ fn fold_updates(
                         ir.clear(mut ins)
                         scratch.tail.block = int.U64_MAX
                     }
-                } else if let machine.LoadAt(width: w, ..) = ops[j] && w != 16 {
+                } else if let machine.LoadAt(width: w, ..) = ops[j] && w <= 8 {
                     let Some((move_at, mask, and_op, access)) = shifted_index(ops, j, live) else {
                         continue
                     }
@@ -4372,8 +4420,9 @@ pkg fn frame_accesses(mut p: machine.Plan, mut scratch: BackendScratch) {
                 find_live_ins(p, mut ins, mut scratch)
             }
             if let Some(take edits) = framed_uses(p, ins, mut scratch, i, j, d, -8 - off, vector) {
-                // `wide_loops` follows the frame addresses made in the loops it widens.
-                if vector && !folded {
+                // `wide_loops` follows the frame addresses made in the loops it widens. It widens none
+                // where each pair of halves has one register already.
+                if vector && !folded && !scratch.long {
                     if option.is_none(view wides) {
                         let Ok(take found) = wide_loops(p, no_exits(), mut ins, mut scratch) else {
                             return
