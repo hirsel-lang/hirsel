@@ -1376,6 +1376,8 @@ recipe, use `--emit recipe --code-store DIR` without `-o`. Assembly with
 `--recipe HASH` takes its target from the recipe and reports a null source
 profile. Combining it with `--target` or `--release` fails with
 `--recipe supplies its target and takes no profile override`.
+With `--json`, it writes a `hirsel-progress packed N` line to standard error each time a part of the
+build is complete, and N only rises.
 For ordinary native builds, the standalone compiler refuses `--emit staticlib`
 and `--emit module`. Under `--product compute`, it accepts `--emit wasm` for
 [Wasm compute](#wasm-compute) and `--emit staticlib` for

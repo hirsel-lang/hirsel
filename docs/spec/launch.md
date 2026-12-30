@@ -5036,9 +5036,10 @@ read it from the same serving record. Fleet's claim protocol is specified in
      with the kept prior recipes that also hold it. The helper skips an object that a
      published prior holds. `stall_ms` is the host's `admission_ms`: the worker and the
      launcher each end the attempt when that long passes without a completed step. The packed
-     compiler reports its steps as a count that only rises, and the worker forwards each new
-     count, at most one a second, as a `CodeListed` with no objects. A closure the worker cannot
-     list, or a publish that fails or completes nothing for `stall_ms`, answers `CodeMissing`.
+     compiler and the build of a dedicated image (`hirsel build --recipe`) report their steps as a
+     count that only rises, and the worker forwards each new count, at most one a second, as a
+     `CodeListed` with no objects. A closure the worker cannot list, or a publish that fails or
+     completes nothing for `stall_ms`, answers `CodeMissing`.
      For a bucket fork the launcher sends the worker `ListCode(attempt, assembly)`, which
      answers the same listing for an assembly the host holds, without priors, or `CodeMissing`
      with the assembly when the record is unknown or unreadable.

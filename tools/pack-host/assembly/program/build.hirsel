@@ -145,13 +145,55 @@ fn compiler_jobs(limit: String) -> u64 {
     }
 }
 
+type Compiling {
+    child: Proc,
+    output: ReadHalf,
+    errors: ReadHalf,
+}
+
+// The answer of a compiler that reports completed work. It may run for as long as it completes
+// some within each window.
+fn reported(
+    tasks: Tasks,
+    clock: Clock,
+    group: Dir,
+    take run: Compiling,
+    mut w: Window,
+    phase: String,
+    before: String,
+    progress: scoped fn() waits,
+) -> Result[String, Failure] waits {
+    let Compiling(child: take child, output: take output, errors: take errors) = take run
+    let mut proc = take child
+    let (from, output_reader, error_reader) = read_packed_streams(tasks, take output, take errors)
+    let (
+        take reply,
+        take said,
+    ) = packed_output(from, clock, mut w, progress) ?=> |why| Unassembled(take why)
+    let _ = task.join(take output_reader)
+    let _ = task.join(take error_reader)
+    match exec.wait(mut proc, At(clock, w.end)) {
+        Ok(
+            Exited(0),
+        ) => Ok(string.from_utf8(take reply) ?=> |_| Unassembled("invalid compiler reply")),
+        Ok(
+            Exited(_),
+        ) => Error(compiler_failure(phase, Ok(take reply), string.into_bytes(take said))),
+        Ok(
+            Signalled(9),
+        ) => Error(Unassembled(killed(group, "compiler killed during \(phase)", before))),
+        Ok(Signalled(..)) | Error(..) => Error(Unassembled("compiler stopped during \(phase)")),
+    }
+}
+
 fn compiler(
     p: Programs,
-    until: u64,
+    mut w: Window,
     phase: String,
     words: List[String],
+    progress: scoped fn() waits,
 ) -> Result[String, Failure] waits {
-    within(p.clock, until, phase)?
+    within(p.clock, w.end, phase)?
     let mut argv: List[Bytes] = []
     for word in words {
         list.push(mut argv, clone(string.as_bytes(word)))
@@ -188,20 +230,41 @@ fn compiler(
     ) else {
         return Error(Unassembled("missing compiler pipes"))
     }
+    let run = Compiling(child: take child, output: take output, errors: take errors)
+    compiler_answer(p.tasks, p.clock, p.group, take run, mut w, phase, before, progress)
+}
+
+// What a running compiler answers. Within a window that work renews, it has to report the work.
+fn compiler_answer(
+    tasks: Tasks,
+    clock: Clock,
+    group: Dir,
+    take run: Compiling,
+    mut w: Window,
+    phase: String,
+    before: String,
+    progress: scoped fn() waits,
+) -> Result[String, Failure] waits {
+    if !w.fixed {
+        return reported(tasks, clock, group, take run, mut w, phase, before, progress)
+    }
+    let gate = phase == "law check" || phase == "law gate"
+    let until = w.end
+    let Compiling(child: take child, output: take output, errors: take errors) = take run
     let mut proc = take child
-    let err = task.spawn(p.tasks, bytes 262144, (take errors, p.clock, until, 65536u64), drain)
+    let err = task.spawn(tasks, bytes 262144, (take errors, clock, until, 65536u64), drain)
     let limit = if phase == "law gate" {
         16777216u64
     } else {
         65536u64
     }
-    let out = drain((take output, p.clock, until, limit))
-    let status = exec.wait(mut proc, At(p.clock, until))
+    let out = drain((take output, clock, until, limit))
+    let status = exec.wait(mut proc, At(clock, until))
     drop(take proc)
     let diagnostics = task.join(take err)
-    within(p.clock, until, phase)?
+    within(clock, until, phase)?
     if let Ok(Signalled(9)) = status {
-        let why = killed(p.group, "compiler killed during \(phase)", before)
+        let why = killed(group, "compiler killed during \(phase)", before)
         return Error(
             if gate {
                 GateLost(take why)
@@ -415,7 +478,8 @@ fn publish_source(
     for word in given {
         list.push(mut words, clone(word))
     }
-    let output = ctx.compiler(until, "publication", words)?
+    let mut w = fixed_window(until)
+    let output = ctx.compiler(mut w, None, "publication", words)?
     Ok(
         std.digest.from_hex(string.trim(output))
             ?=> |_| Uncompiled("compiler did not return a recipe"),

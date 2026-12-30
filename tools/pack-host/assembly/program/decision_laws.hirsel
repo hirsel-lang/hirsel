@@ -757,7 +757,8 @@ fn decided(
         clock,
         tasks,
         compiler: scoped fn(
-            _: u64,
+            mut _: Window,
+            _: Option[Attempt],
             phase: String,
             words: List[String],
         ) -> Result[String, Failure] waits {
@@ -1008,7 +1009,8 @@ fn an_edit_rebuilds_only_the_program_it_changed(tasks: Tasks) waits {
         clock,
         tasks,
         compiler: scoped fn(
-            _: u64,
+            mut _: Window,
+            _: Option[Attempt],
             phase: String,
             words: List[String],
         ) -> Result[String, Failure] waits {
@@ -1260,7 +1262,12 @@ fn an_update_evaluates_no_release_whose_answer_it_already_has(tasks: Tasks) wait
         root,
         clock,
         tasks,
-        compiler: scoped fn(_: u64, _: String, _: List[String]) -> Result[String, Failure] waits {
+        compiler: scoped fn(
+            mut _: Window,
+            _: Option[Attempt],
+            _: String,
+            _: List[String],
+        ) -> Result[String, Failure] waits {
             Error(Unassembled("a published packed release needs no compiler"))
         },
         progress: scoped fn(_: Attempt) waits {},
@@ -1542,6 +1549,135 @@ fn a_packed_build_ends_only_when_its_compiler_completes_nothing(tasks: Tasks) wa
         let ended = heard(tasks, silent)
         assert(result.is_err(ended.said) && ended.ended_ms == 110000)
     }
+}
+
+type Builder: send {
+    time: Clock,
+    port: Served[ExecOp],
+    reports_s: List[u64],
+    ends_s: u64,
+}
+
+fn answer_child(mut port: Served[ExecOp], take call: Call[ExecOp], r: ExecReply) {
+    let _ = provide.reply(mut port, take call, provide.exec_reply(r))
+}
+
+// A child that reports work at each second of `reports_s`, then answers and ends.
+fn build_slowly(take b: Builder) waits {
+    let Builder(time, port: take served, reports_s, ends_s) = take b
+    let mut port = take served
+    let mut told = 0u64
+    let mut answered = false
+    let mut output: Option[Call[ExecOp]] = None
+    let mut waiting: Option[Call[ExecOp]] = None
+    while let Some(take next) = provide.next(mut port) {
+        let mut call = take next
+        match provide.exec_op(call) {
+            Spawn(
+                ..,
+            ) => answer_child(
+                mut port,
+                take call,
+                Started(proc: 1, stdin: 0, stdout: 3, stderr: 4),
+            ),
+            Recv(pipe: 4, ..) => {
+                if told < list.len(reports_s) {
+                    host.sleep_until(time, reports_s[told] * 1000000000)
+                    told += 1
+                    let line = "hirsel-progress packed \(told)\n"
+                    let n = provide.fill(mut port, mut call, string.as_bytes(line))
+                    answer_child(mut port, take call, Count(n))
+                } else {
+                    host.sleep_until(time, ends_s * 1000000000)
+                    answer_child(mut port, take call, Count(0))
+                    answered = true
+                }
+            },
+            Recv(..) => {
+                output = Some(take call)
+            },
+            Await(..) => {
+                waiting = Some(take call)
+            },
+            Signal(..) | Send(..) | Resize(..) | Released(..) => {
+                let _ = take call
+            },
+        }
+        if answered {
+            if let Some(take held) = replace(mut output, None) {
+                let mut read = take held
+                let n = if told == 0 {
+                    0
+                } else {
+                    provide.fill(mut port, mut read, b"built")
+                }
+                told = 0
+                answer_child(mut port, take read, Count(n))
+            }
+            if let Some(take held) = replace(mut waiting, None) {
+                answer_child(mut port, take held, Ended(Exited(0)))
+            }
+        }
+    }
+}
+
+// What the worker makes of a dedicated build, and the second at which it knows.
+fn dedicated_build(
+    tasks: Tasks,
+    reports_s: List[u64],
+    ends_s: u64,
+) -> (Result[String, Failure], u64) waits {
+    let (world, time) = std.sim.world.new(0, 0, 0)
+    let (e, port) = provide.exec(bytes 262144)
+    let (group, disk) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 65536, bytes 1048576)
+    let child = Builder(time, port: take port, reports_s: clone(reports_s), ends_s)
+    let server = task.spawn(tasks, bytes 1048576, take child, build_slowly)
+    let launch = Launch(
+        program: "hirsel",
+        args: [],
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let Ok(
+        Spawned(take proc, _, Some(take output), Some(take errors)),
+    ) = exec.spawn(e, launch) else {
+        fail("the compiler did not start")
+    }
+    let run = Compiling(child: take proc, output: take output, errors: take errors)
+    let mut w = window(time, 60000)
+    let driver = task.spawn(tasks, bytes 0, take world, drive)
+    let said = compiler_answer(
+        tasks,
+        time,
+        group,
+        take run,
+        mut w,
+        "assembly",
+        "",
+        scoped fn() waits {},
+    )
+    let ended_s = host.mono_ns(time) / 1000000000
+    drop(take e)
+    result.unwrap(task.join(take server))
+    drop(take group)
+    let _ = task.join(take disk)
+    result.unwrap(task.join(take driver))
+    (take said, ended_s)
+}
+
+// The limit is 60 s without completed work.
+// bug: the time of a dedicated build was fixed when it started, however much it completed.
+@test
+fn a_dedicated_build_ends_only_when_its_compiler_completes_nothing(tasks: Tasks) waits {
+    let (said, ended_s) = dedicated_build(tasks, [50, 100, 150], 200)
+    let Ok(reply) = view said else {
+        fail("a build that kept reporting was ended")
+    }
+    assert(reply == "built" && ended_s == 200)
+    let (silent, stopped_s) = dedicated_build(tasks, [50], 600)
+    assert(result.is_err(silent) && stopped_s == 110)
 }
 
 @test
