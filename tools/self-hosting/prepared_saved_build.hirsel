@@ -1329,8 +1329,8 @@ fn is_kept(index: HbinIndex, objects: Objects, blob: Blob) -> bool {
     hbin_address(index, blob) != None
 }
 
-// The chunks of the image that a save of `row` brings. A save writes one program, its last.
-fn image_chunks(row: Revision) -> List[Blob] {
+// A build brings its last program. A direct check brings its proof bytes in one piece.
+fn saved_chunks(row: Revision, whole: bool) -> List[Blob] {
     if let Some((_, _, _, _, _, image)) = view row.output {
         return clone(image.1)
     }
@@ -1338,6 +1338,9 @@ fn image_chunks(row: Revision) -> List[Blob] {
         if let Some((_, image, _)) = view programs[list.len(programs) - 1].image {
             return clone(image.1)
         }
+    }
+    if let RegionPages(pages) = view row.pages && whole {
+        return clone(pages.tables[PROOF_VALUES])
     }
     []
 }
@@ -1358,7 +1361,7 @@ fn evicted(
         }
     }
     if !list.is_empty(image) {
-        for chunk in image_chunks(row) {
+        for chunk in saved_chunks(row, true) {
             let _ = map.remove(mut lost, chunk.0)
         }
     }
@@ -1546,8 +1549,8 @@ type RowEnd: key =
     | RowFailed(String)
 
 // Saves `batch` from a hold of its own, on the file that `kept` has open if it can write there, and
-// leaves the file in `kept`. Answers how it ended for the last revision, the build, whose executable
-// is `image`. The check before it may fail alone.
+// leaves the file in `kept`. The last revision brings its executable or its direct check proofs
+// in `image`. The check before a build may fail alone.
 fn save_batch(
     store: self_host.BuildCache,
     mut kept: Option[Hbin],
@@ -1594,7 +1597,7 @@ fn row_saved(take end: RowEnd, mut notes: String) -> Result[(), String] {
 
 // Adds the revisions of `batch` to the history as one generation, each in front of the one before
 // it. A reader finds all of them or none. One that does not fit, or lacks a page, stays out and
-// keeps no other out. `image` is the executable of the last, or empty when its pages are with it.
+// keeps no other out. `image` holds the last revision's bytes, or is empty for pages already split.
 fn commit_generation_batch(
     store: self_host.BuildCache,
     mut held: HeldHistory,
@@ -1678,15 +1681,19 @@ fn write_batch(
     if !added {
         return Ok(())
     }
-    compile_stats.enter(mut timed)
-    let (live, kept, encoded) = fit_revisions(take rows, parses, capacity, (shard + 1) % SHARDS)?
-    compile_stats.handled(mut timed, kept.0, list.len(encoded))
-    compile_stats.leave(mut timed, "history_write")
     let whole = if ends[count - 1] == RowAdded {
         view image
     } else {
         view chunked
     }
+    compile_stats.enter(mut timed)
+    let (
+        live,
+        kept,
+        encoded,
+    ) = fit_revisions(take rows, parses, capacity, (shard + 1) % SHARDS, !list.is_empty(whole))?
+    compile_stats.handled(mut timed, kept.0, list.len(encoded))
+    compile_stats.leave(mut timed, "history_write")
     compile_stats.enter(mut timed)
     hbin_commit(
         held.dir,
@@ -1792,12 +1799,13 @@ fn stage_revision(
 }
 
 // Encodes the index of the first of `rows`, and of those after it that fit in the part for older
-// compiles. Answers with it the pages that they name, how many they are, and the image of the first.
+// compiles. Answers with it the pages that they name, how many they are, and the chunks of the first.
 fn fit_revisions(
     take rows: List[Revision],
     parses: u64,
     capacity: u64,
     shard: u64,
+    whole: bool,
 ) -> Result[(HbinLive, (u64, List[Blob]), Bytes), String] {
     let single: std.codec.Codec[Revision] = std.codec.of()
     let mut index_len = empty_index_len()?
@@ -1834,7 +1842,7 @@ fn fit_revisions(
     let mut encoded: Bytes = list.with_capacity(index_len)
     let index = (total, shard, take kept)
     std.codec.encode(codec, mut encoded, index) ?=> |_| "cannot encode native index"
-    Ok((take live, (list.len(index.2), image_chunks(index.2[0])), take encoded))
+    Ok((take live, (list.len(index.2), saved_chunks(index.2[0], whole)), take encoded))
 }
 
 fn empty_pages() -> PageDirectory {
@@ -3343,7 +3351,6 @@ pub fn save_revision(
         take saved,
         take component,
         None,
-        None,
         mut notes,
         mut timed,
     )?
@@ -3374,7 +3381,6 @@ pub fn save_generation(
         image,
         take saved,
         take component,
-        None,
         take checks,
         mut notes,
         mut timed,
@@ -3451,25 +3457,53 @@ pub fn save_checked(
     identity: Bytes,
     root: String,
     take facts: RevisionFacts,
+    proofs: Bytes,
     take accepted: Option[CheckArtifact],
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
-    let _ = save_using(
-        store,
-        mut kept,
+    let mut ready = prepare_revision(
         identity,
         root,
         None,
         [],
         (no_pages(), take facts),
         None,
+        no_held_check(),
         take accepted,
-        None,
         mut notes,
         mut timed,
     )?
-    Ok(())
+    attach_proofs(mut ready, proofs, mut timed)
+    let end = save_batch(store, mut kept, [take ready], proofs, mut notes, mut timed)
+    row_saved(take end, mut notes)
+}
+
+fn attach_proofs(mut ready: PreparedRevision, proofs: Bytes, mut timed: compile_stats.Sections) {
+    if list.is_empty(proofs) {
+        return
+    }
+    if let RegionPages(mut pages) = ready.row.pages {
+        compile_stats.enter(mut timed)
+        let mut seen: HbinLive = map.new()
+        let mut size = 0u64
+        let refs = chunk_refs(
+            proofs,
+            0,
+            scoped fn(part: Bytes) -> Blob {
+                (std.sha256.hash(part), list.len(part))
+            },
+        )
+        for (hash, n) in refs {
+            if !map.contains(ready.objects, hash) && !map.contains(seen, hash) {
+                map.insert(mut seen, hash, n)
+                size += n
+            }
+        }
+        pages.tables[PROOF_VALUES] = take refs
+        compile_stats.handled(mut timed, map.len(seen), size)
+        compile_stats.leave(mut timed, "history_encode")
+    }
 }
 
 pub fn image_fits(image: Bytes, mut notes: String) -> bool {
@@ -3493,7 +3527,6 @@ fn save_using(
     image: Bytes,
     take saved: (MemberPages, RevisionFacts),
     take component: Option[standalone.ComponentState],
-    take accepted: Option[CheckArtifact],
     take checks: Option[PreparedRevision],
     mut notes: String,
     mut timed: compile_stats.Sections,
@@ -3507,7 +3540,7 @@ fn save_using(
         take saved,
         take component,
         no_held_check(),
-        take accepted,
+        None,
         mut notes,
         mut timed,
     )
@@ -3521,11 +3554,22 @@ fn save_using(
         },
     }
     let mut said = clone(string.slice(notes, before, string.byte_len(notes)))
+    let none: Bytes = []
+    let without_image = if let RegionPages(_) = view ready.row.pages {
+        option.is_none(ready.row.output)
+    } else {
+        false
+    }
+    let executable = if without_image {
+        view none
+    } else {
+        view image
+    }
     let end = save_batch(
         store,
         mut kept,
         in_order(take checks, take ready),
-        image,
+        executable,
         mut notes,
         mut timed,
     )
