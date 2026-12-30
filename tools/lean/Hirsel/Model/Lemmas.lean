@@ -290,4 +290,337 @@ theorem stringPushChar_ok (h : fits 1 (s.utf8ByteSize + c.utf8Size) = true) :
     stringPushChar s c = pure (s.push c) := by simp [stringPushChar, h]
 end String
 
+
+/-- An integer made from any number is that number wrapped into range. -/
+class WrappingHInt (α : Type) [HInt α] : Prop extends LawfulHInt α where
+  toInt_ofInt_mod : ∀ n : Int, HInt.toInt (HInt.ofInt n : α) % 2 ^ HInt.bits α = n % 2 ^ HInt.bits α
+  bits_ofBits : ∀ u : UInt64,
+    HInt.toU64Bits (HInt.ofU64Bits (u &&& HInt.mask64 α) : α) = u &&& HInt.mask64 α
+
+theorem and_mask (u : UInt64) (k : Nat) (m : UInt64) (h : m.toNat = 2 ^ k - 1) :
+    (u &&& m).toNat < 2 ^ k := by
+  rw [UInt64.toNat_and, h, Nat.and_two_pow_sub_one_eq_mod]
+  exact Nat.mod_lt _ (Nat.two_pow_pos k)
+
+instance : WrappingHInt UInt8 where
+  toInt_ofInt_mod n := by simp [HInt.ofInt, HInt.bits]; omega
+  bits_ofBits u := by
+    have := and_mask u 8 (HInt.mask64 UInt8) rfl
+    generalize u &&& HInt.mask64 UInt8 = v at *
+    apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
+instance : WrappingHInt UInt16 where
+  toInt_ofInt_mod n := by simp [HInt.ofInt, HInt.bits]; omega
+  bits_ofBits u := by
+    have := and_mask u 16 (HInt.mask64 UInt16) rfl
+    generalize u &&& HInt.mask64 UInt16 = v at *
+    apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
+instance : WrappingHInt UInt32 where
+  toInt_ofInt_mod n := by simp [HInt.ofInt, HInt.bits]; omega
+  bits_ofBits u := by
+    have := and_mask u 32 (HInt.mask64 UInt32) rfl
+    generalize u &&& HInt.mask64 UInt32 = v at *
+    apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
+instance : WrappingHInt UInt64 where
+  toInt_ofInt_mod n := by simp [HInt.ofInt, HInt.bits]; omega
+  bits_ofBits _ := rfl
+instance : WrappingHInt Int8 where
+  toInt_ofInt_mod n := by
+    simp only [HInt.ofInt, HInt.bits, toInt_i8, Int8.toInt_ofInt]; exact Int.bmod_emod
+  bits_ofBits u := by
+    have := and_mask u 8 (HInt.mask64 Int8) rfl
+    apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
+instance : WrappingHInt Int16 where
+  toInt_ofInt_mod n := by
+    simp only [HInt.ofInt, HInt.bits, toInt_i16, Int16.toInt_ofInt]; exact Int.bmod_emod
+  bits_ofBits u := by
+    have := and_mask u 16 (HInt.mask64 Int16) rfl
+    apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
+instance : WrappingHInt Int32 where
+  toInt_ofInt_mod n := by
+    simp only [HInt.ofInt, HInt.bits, toInt_i32, Int32.toInt_ofInt]; exact Int.bmod_emod
+  bits_ofBits u := by
+    have := and_mask u 32 (HInt.mask64 Int32) rfl
+    apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp at *; omega
+instance : WrappingHInt Int64 where
+  toInt_ofInt_mod n := by
+    simp only [HInt.ofInt, HInt.bits, toInt_i64, Int64.toInt_ofInt]; exact Int.bmod_emod
+  bits_ofBits u := by
+    apply UInt64.toNat_inj.mp; simp only [HInt.toU64Bits, HInt.ofU64Bits]; simp
+
+section Wrap
+variable {α β : Type} [HInt α] [HInt β] [WrappingHInt α] {a b : α} {c : β} {n : UInt32}
+
+theorem wrappingAdd_mod : HInt.toInt (wrappingAdd a b) % 2 ^ HInt.bits α =
+    (HInt.toInt a + HInt.toInt b) % 2 ^ HInt.bits α := WrappingHInt.toInt_ofInt_mod _
+theorem wrappingSub_mod : HInt.toInt (wrappingSub a b) % 2 ^ HInt.bits α =
+    (HInt.toInt a - HInt.toInt b) % 2 ^ HInt.bits α := WrappingHInt.toInt_ofInt_mod _
+theorem wrappingMul_mod : HInt.toInt (wrappingMul a b) % 2 ^ HInt.bits α =
+    (HInt.toInt a * HInt.toInt b) % 2 ^ HInt.bits α := WrappingHInt.toInt_ofInt_mod _
+theorem wrappingNeg_mod : HInt.toInt (wrappingNeg a) % 2 ^ HInt.bits α =
+    -HInt.toInt a % 2 ^ HInt.bits α := WrappingHInt.toInt_ofInt_mod _
+theorem truncate_mod : HInt.toInt (truncate c : α) % 2 ^ HInt.bits α =
+    HInt.toInt c % 2 ^ HInt.bits α := WrappingHInt.toInt_ofInt_mod _
+theorem wrappingShl_bits : HInt.toU64Bits (wrappingShl a n) =
+    (HInt.toU64Bits a <<< (n.toNat % HInt.bits α).toUInt64) &&& HInt.mask64 α :=
+  WrappingHInt.bits_ofBits _
+theorem bitAnd_bits : HInt.toU64Bits (bitAnd a b) =
+    (HInt.toU64Bits a &&& HInt.toU64Bits b) &&& HInt.mask64 α := WrappingHInt.bits_ofBits _
+theorem bitOr_bits : HInt.toU64Bits (bitOr a b) =
+    (HInt.toU64Bits a ||| HInt.toU64Bits b) &&& HInt.mask64 α := WrappingHInt.bits_ofBits _
+theorem bitXor_bits : HInt.toU64Bits (bitXor a b) =
+    (HInt.toU64Bits a ^^^ HInt.toU64Bits b) &&& HInt.mask64 α := WrappingHInt.bits_ofBits _
+theorem bitNot_bits : HInt.toU64Bits (bitNot a) =
+    ~~~HInt.toU64Bits a &&& HInt.mask64 α := WrappingHInt.bits_ofBits _
+end Wrap
+
+section Total
+variable {α : Type} [HInt α] [LawfulHInt α] {a b : α}
+
+theorem toInt_clampToRange (r : Int) :
+    HInt.toInt (clampToRange α r) = max (HInt.minVal α) (min r (HInt.maxVal α)) := by
+  have z := LawfulHInt.inRange_toInt (HInt.ofInt 0 : α)
+  have e (k : Int) (l : HInt.minVal α ≤ k) (h : k ≤ HInt.maxVal α) :
+      HInt.toInt (HInt.ofInt k : α) = k :=
+    LawfulHInt.toInt_ofInt k (by simp [HInt.inRange, l, h])
+  simp only [HInt.inRange, decide_eq_true_eq] at z
+  simp only [clampToRange]
+  split
+  · rw [e _ (by omega) (by omega)]; omega
+  · split
+    · rw [e _ (by omega) (by omega)]; omega
+    · rw [e _ (by omega) (by omega)]; omega
+theorem toInt_saturatingAdd : HInt.toInt (saturatingAdd a b) =
+    max (HInt.minVal α) (min (HInt.toInt a + HInt.toInt b) (HInt.maxVal α)) :=
+  toInt_clampToRange _
+theorem toInt_saturatingSub : HInt.toInt (saturatingSub a b) =
+    max (HInt.minVal α) (min (HInt.toInt a - HInt.toInt b) (HInt.maxVal α)) :=
+  toInt_clampToRange _
+theorem toInt_saturatingMul : HInt.toInt (saturatingMul a b) =
+    max (HInt.minVal α) (min (HInt.toInt a * HInt.toInt b) (HInt.maxVal α)) :=
+  toInt_clampToRange _
+theorem checkedDiv_some (z : HInt.toInt b ≠ 0)
+    (h : HInt.inRange α ((HInt.toInt a).tdiv (HInt.toInt b)) = true) :
+    ∃ c, checkedDiv a b = some c ∧ HInt.toInt c = (HInt.toInt a).tdiv (HInt.toInt b) :=
+  ⟨_, by simp [checkedDiv, h, z], LawfulHInt.toInt_ofInt _ h⟩
+omit [LawfulHInt α] in
+theorem checkedDiv_none (h : HInt.toInt b = 0 ∨
+    HInt.inRange α ((HInt.toInt a).tdiv (HInt.toInt b)) = false) : checkedDiv a b = none := by
+  rcases h with h | h <;> simp [checkedDiv, h]
+theorem checkedRem_some (z : HInt.toInt b ≠ 0)
+    (h : HInt.inRange α ((HInt.toInt a).tmod (HInt.toInt b)) = true) :
+    ∃ c, checkedRem a b = some c ∧ HInt.toInt c = (HInt.toInt a).tmod (HInt.toInt b) :=
+  ⟨_, by simp [checkedRem, z], LawfulHInt.toInt_ofInt _ h⟩
+omit [LawfulHInt α] in
+theorem checkedRem_none (z : HInt.toInt b = 0) : checkedRem a b = none := by
+  simp [checkedRem, z]
+theorem mem_rangeInclusive {lo hi x : α} :
+    x ∈ rangeInclusive lo hi ↔ HInt.toInt lo ≤ HInt.toInt x ∧ HInt.toInt x ≤ HInt.toInt hi := by
+  have rl := LawfulHInt.inRange_toInt lo
+  have rh := LawfulHInt.inRange_toInt hi
+  simp only [HInt.inRange, decide_eq_true_eq] at rl rh
+  have back (i : Nat) (h : HInt.toInt lo + i ≤ HInt.toInt hi) :
+      HInt.toInt (HInt.ofInt (HInt.toInt lo + i) : α) = HInt.toInt lo + i :=
+    LawfulHInt.toInt_ofInt _ (by simp only [HInt.inRange, decide_eq_true_eq]; omega)
+  simp only [rangeInclusive]
+  split
+  · simp only [List.mem_map, List.mem_range, Int.ofNat_eq_natCast]
+    constructor
+    · rintro ⟨i, hi, rfl⟩
+      rw [back i (by omega)]; omega
+    · intro h
+      refine ⟨(HInt.toInt x - HInt.toInt lo).toNat, by omega, ?_⟩
+      apply LawfulHInt.toInt_inj
+      rw [back _ (by omega)]; omega
+  · simp; omega
+end Total
+
+theorem countTrailingAux_spec : ∀ (k x : Nat), x ≠ 0 → x < 2 ^ k →
+    x % 2 ^ countTrailingAux x k = 0 ∧ x / 2 ^ countTrailingAux x k % 2 = 1
+  | 0, x, z, h => by simp at h; omega
+  | k + 1, x, z, h => by
+    simp only [countTrailingAux, beq_iff_eq]
+    split
+    · simp_all [Nat.mod_one]
+    · have := countTrailingAux_spec k (x / 2) (by omega) (by rw [Nat.pow_succ] at h; omega)
+      rw [Nat.pow_add, Nat.pow_one, ← Nat.div_div_eq_div_mul, Nat.mod_mul]
+      omega
+theorem countLeadingAux_spec (w : Nat) : ∀ (k x : Nat), x ≠ 0 → x < 2 ^ k → k ≤ w →
+    2 ^ (w - 1 - countLeadingAux w x k) ≤ x ∧ x < 2 ^ (w - countLeadingAux w x k) ∧
+      countLeadingAux w x k < w
+  | 0, x, z, h, _ => by simp at h; omega
+  | k + 1, x, z, h, l => by
+    have p := Nat.two_pow_pos k
+    have d : x / 2 ^ k < 2 := by
+      rw [Nat.div_lt_iff_lt_mul p]; rw [Nat.pow_succ] at h; omega
+    simp only [countLeadingAux, beq_iff_eq]
+    split
+    · rename_i o
+      have : 2 ^ k ≤ x := Nat.le_of_not_lt fun s => by simp [Nat.div_eq_of_lt s] at o
+      rw [show w - 1 - (w - (k + 1)) = k by omega, show w - (w - (k + 1)) = k + 1 by omega]
+      exact ⟨this, h, by omega⟩
+    · rename_i o
+      have e : x / 2 ^ k = 0 := by
+        rcases Nat.lt_succ_iff_lt_or_eq.mp d with s | s
+        · exact Nat.lt_one_iff.mp s
+        · simp [s] at o
+      exact countLeadingAux_spec w k x z ((Nat.div_eq_zero_iff_lt p).mp e) (by omega)
+
+theorem countOnesAux_le : ∀ (k x : Nat), countOnesAux x k ≤ k
+  | 0, _ => Nat.le_refl 0
+  | k + 1, x => by
+    have := countOnesAux_le k (x / 2)
+    simp only [countOnesAux]; omega
+
+section Count
+variable {α : Type} [HInt α] {a : α}
+
+/-- The highest set bit is bit `bits - 1 - leadingZeros`. -/
+theorem leadingZeros_spec (w : HInt.bits α < 2 ^ 32) (z : (HInt.toU64Bits a).toNat ≠ 0)
+    (h : (HInt.toU64Bits a).toNat < 2 ^ HInt.bits α) :
+    2 ^ (HInt.bits α - 1 - (leadingZeros a).toNat) ≤ (HInt.toU64Bits a).toNat ∧
+      (HInt.toU64Bits a).toNat < 2 ^ (HInt.bits α - (leadingZeros a).toNat) := by
+  have s := countLeadingAux_spec (HInt.bits α) _ _ z h (Nat.le_refl _)
+  have e : (leadingZeros a).toNat =
+      countLeadingAux (HInt.bits α) (HInt.toU64Bits a).toNat (HInt.bits α) := by
+    simp only [leadingZeros, beq_iff_eq, z, ite_false, Nat.toUInt32, UInt32.toNat_ofNat']
+    exact Nat.mod_eq_of_lt (by omega)
+  rw [e]; exact ⟨s.1, s.2.1⟩
+/-- The lowest set bit is bit `trailingZeros`. -/
+theorem trailingZeros_spec (w : HInt.bits α < 2 ^ 32) (z : (HInt.toU64Bits a).toNat ≠ 0)
+    (h : (HInt.toU64Bits a).toNat < 2 ^ HInt.bits α) :
+    (HInt.toU64Bits a).toNat % 2 ^ (trailingZeros a).toNat = 0 ∧
+      (HInt.toU64Bits a).toNat / 2 ^ (trailingZeros a).toNat % 2 = 1 := by
+  have s := countTrailingAux_spec _ _ z h
+  have l : ∀ (k x : Nat), countTrailingAux x k ≤ k := by
+    intro k; induction k with
+    | zero => intro x; exact Nat.le_refl 0
+    | succ k ih => intro x; have := ih (x / 2); simp only [countTrailingAux]; split <;> omega
+  have e : (trailingZeros a).toNat = countTrailingAux (HInt.toU64Bits a).toNat (HInt.bits α) := by
+    have := l (HInt.bits α) (HInt.toU64Bits a).toNat
+    simp only [trailingZeros, beq_iff_eq, z, ite_false, Nat.toUInt32, UInt32.toNat_ofNat']
+    exact Nat.mod_eq_of_lt (by omega)
+  rw [e]; exact s
+theorem countOnes_le (w : HInt.bits α < 2 ^ 32) : (countOnes a).toNat ≤ HInt.bits α := by
+  have := countOnesAux_le (HInt.bits α) (HInt.toU64Bits a).toNat
+  simp only [countOnes, Nat.toUInt32, UInt32.toNat_ofNat']
+  rw [Nat.mod_eq_of_lt (by omega)]; exact this
+theorem ilog2_some (z : HInt.toInt a ≠ 0) :
+    ilog2 a = some ((HInt.bits α - 1).toUInt32 - leadingZeros a) := by simp [ilog2, z]
+theorem ilog2_none (z : HInt.toInt a = 0) : ilog2 a = none := by simp [ilog2, z]
+end Count
+
+theorem charFrom_some {n : UInt32} (h : n.isValidChar) : charFrom n = some ⟨n, h⟩ := by
+  simp [charFrom, h]
+theorem charFrom_none {n : UInt32} (h : ¬n.isValidChar) : charFrom n = none := by
+  simp [charFrom, h]
+theorem accumulateDigit_some {v l : UInt64} {r : UInt32} {d : UInt8}
+    (h : v.toNat * r.toNat + d.toNat ≤ l.toNat) :
+    ∃ c, accumulateDigit v r d l = some c ∧ c.toNat = v.toNat * r.toNat + d.toNat := by
+  have := l.toNat_lt
+  refine ⟨(v.toNat * r.toNat + d.toNat).toUInt64,
+    by simp only [accumulateDigit, h, ite_true], ?_⟩
+  simp only [Nat.toUInt64, UInt64.toNat_ofNat']; exact Nat.mod_eq_of_lt (by omega)
+theorem accumulateDigit_none {v l : UInt64} {r : UInt32} {d : UInt8}
+    (h : l.toNat < v.toNat * r.toNat + d.toNat) : accumulateDigit v r d l = none := by
+  simp only [accumulateDigit, Nat.not_le.mpr h, ite_false]
+theorem asciiDigit_some {b d : UInt8} {r : UInt32} (h : asciiDigit b r = some d) :
+    d.toNat < r.toNat := by
+  have small (k : Nat) (s : k < 256) (l : k < r.toNat) : k.toUInt8.toNat < r.toNat := by
+    simp only [Nat.toUInt8, UInt8.toNat_ofNat']; omega
+  have := b.toNat_lt
+  have := (b ||| 32).toNat_lt
+  simp only [asciiDigit] at h
+  rw [Option.ite_none_right_eq_some] at h
+  obtain ⟨l, h⟩ := h
+  simp only [Option.some.injEq] at h
+  rw [← h]
+  refine small _ ?_ l
+  split
+  · omega
+  · split <;> omega
+
+theorem mulWide_eq (a b : UInt64) :
+    (mulWide a b).1.toNat * 2 ^ 64 + (mulWide a b).2.toNat = a.toNat * b.toNat := by
+  have h : a.toNat * b.toNat < 2 ^ 64 * 2 ^ 64 := Nat.mul_lt_mul'' a.toNat_lt b.toNat_lt
+  simp only [mulWide, Nat.toUInt64, UInt64.toNat_ofNat']
+  have := Nat.div_lt_of_lt_mul h
+  omega
+theorem divWide_some {hi lo d : UInt64} (h : hi < d) : ∃ q r, divWide hi lo d = some (q, r) ∧
+    q.toNat * d.toNat + r.toNat = hi.toNat * 2 ^ 64 + lo.toNat ∧ r < d := by
+  have h' : hi.toNat < d.toNat := h
+  have ld := d.toNat_lt
+  have ll := lo.toNat_lt
+  have q : (hi.toNat * 2 ^ 64 + lo.toNat) / d.toNat < 2 ^ 64 := by
+    rw [Nat.div_lt_iff_lt_mul (by omega)]
+    have : (hi.toNat + 1) * 2 ^ 64 ≤ d.toNat * 2 ^ 64 := Nat.mul_le_mul_right _ h'
+    omega
+  have r : (hi.toNat * 2 ^ 64 + lo.toNat) % d.toNat < d.toNat := Nat.mod_lt _ (by omega)
+  refine ⟨((hi.toNat * 2 ^ 64 + lo.toNat) / d.toNat).toUInt64,
+    ((hi.toNat * 2 ^ 64 + lo.toNat) % d.toNat).toUInt64,
+    by simp only [divWide, ge_iff_le, UInt64.not_le.mpr h, ite_false], ?_, ?_⟩
+  · simp only [Nat.toUInt64, UInt64.toNat_ofNat']
+    rw [Nat.mod_eq_of_lt q, Nat.mod_eq_of_lt (Nat.lt_trans r ld), Nat.mul_comm]
+    exact Nat.div_add_mod _ _
+  · rw [UInt64.lt_iff_toNat_lt]
+    simp only [Nat.toUInt64, UInt64.toNat_ofNat']
+    rw [Nat.mod_eq_of_lt (Nat.lt_trans r ld)]; exact r
+theorem divWide_none {hi lo d : UInt64} (h : d ≤ hi) : divWide hi lo d = none := by
+  simp [divWide, h]
+theorem addCarry_eq (a b : UInt64) (c : Bool) : (addCarry a b c).1.toNat +
+    (addCarry a b c).2.toNat * 2 ^ 64 = a.toNat + b.toNat + c.toNat := by
+  have := a.toNat_lt; have := b.toNat_lt
+  cases c <;> simp [addCarry, Bool.toNat, cond_eq_ite] <;> split <;> omega
+theorem subBorrow_eq (a b : UInt64) (c : Bool) : (subBorrow a b c).1.toNat + b.toNat + c.toNat =
+    a.toNat + (subBorrow a b c).2.toNat * 2 ^ 64 := by
+  have := a.toNat_lt; have := b.toNat_lt
+  cases c <;> simp [subBorrow, Bool.toNat, cond_eq_ite] <;> split <;> omega
+
+theorem lexList_equal : ∀ {xs ys : List UInt8}, lexList xs ys = .equal ↔ xs = ys
+  | [], [] => by simp [lexList]
+  | [], _ :: _ => by simp [lexList]
+  | _ :: _, [] => by simp [lexList]
+  | x :: xs, y :: ys => by
+    have ih := @lexList_equal xs ys
+    rcases Nat.lt_trichotomy x.toNat y.toNat with h | h | h
+    · have n : x ≠ y := fun e => by simp [e] at h
+      simp [lexList, HOrd.cmp, h, n]
+    · have e : x = y := UInt8.toNat_inj.mp h
+      simp [lexList, HOrd.cmp, e, ih]
+    · have n : x ≠ y := fun e => by simp [e] at h
+      simp [lexList, HOrd.cmp, h, n, Nat.not_lt.mpr (Nat.le_of_lt h)]
+
+theorem listPop_eq (xs : List α) : listPop xs = (xs.getLast?, xs.dropLast) := by
+  rcases List.eq_nil_or_concat xs with rfl | ⟨i, l, rfl⟩ <;> simp [listPop]
+theorem listCopyFirst_ok {k : Nat} {xs : List α} {i n : UInt64} {ys : Inline α k}
+    (l : n.toNat ≤ ys.data.length) (h : i.toNat + n.toNat ≤ xs.length) :
+    listCopyFirst xs i ys n =
+      pure (xs.take i.toNat ++ ys.data.take n.toNat ++ xs.drop (i.toNat + n.toNat)) := by
+  simp [listCopyFirst, listCopyFromSlice, l, h, Nat.min_eq_left l]
+
+theorem stringViewUtf8_bytes (s : String) : stringViewUtf8 (stringAsBytes s) = some s := by
+  simp [stringViewUtf8, stringAsBytes, String.fromUTF8?, s.isValidUTF8]
+theorem stringViewUtf8_some {bs : List UInt8} {s : String} (h : stringViewUtf8 bs = some s) :
+    stringAsBytes s = bs := by
+  simp only [stringViewUtf8, String.fromUTF8?] at h
+  split at h <;> simp_all [stringAsBytes]
+  simp [← h]
+theorem stringFromUtf8_eq (bs : List UInt8) :
+    stringFromUtf8 bs = (stringViewUtf8 bs).elim (.error bs) .ok := by
+  simp only [stringFromUtf8, stringViewUtf8]; split <;> simp_all
+theorem stringOfBytes_ok {bs : List UInt8} {s : String} (h : stringViewUtf8 bs = some s) :
+    stringOfBytes bs = pure s := by
+  simp only [stringViewUtf8] at h; simp [stringOfBytes, h]
+theorem stringSlice_ok {s pre out : String} {lo hi : UInt64} (l : lo.toNat ≤ hi.toNat)
+    (h : hi.toNat ≤ (stringAsBytes s).length)
+    (p : stringViewUtf8 ((stringAsBytes s).take lo.toNat) = some pre)
+    (o : stringViewUtf8 (((stringAsBytes s).drop lo.toNat).take (hi.toNat - lo.toNat)) = some out) :
+    stringSlice s lo hi = pure out := by
+  simp only [stringViewUtf8, stringAsBytes] at h p o
+  simp only [stringSlice, l, h, p, o, and_self, ite_true]
+theorem stringTruncate_ok {s out : String} {n : UInt64}
+    (h : n.toNat ≤ (stringAsBytes s).length)
+    (o : stringViewUtf8 ((stringAsBytes s).take n.toNat) = some out) :
+    stringTruncate s n = pure out := by
+  simp only [stringViewUtf8, stringAsBytes] at h o
+  simp only [stringTruncate, gt_iff_lt, Nat.not_lt.mpr h, o, ite_false]
 end Hirsel.Model

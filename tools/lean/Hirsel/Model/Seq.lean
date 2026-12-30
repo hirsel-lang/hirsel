@@ -4,7 +4,7 @@ import Hirsel.Model.Int
 namespace Hirsel.Model
 
 instance : HOrd String where
-  cmp a b := lexList a.toUTF8.toList b.toUTF8.toList
+  cmp a b := lexList a.toUTF8.data.toList b.toUTF8.data.toList
 
 def listWithCapacity (size : Nat) (cap : UInt64) : Prog (List α) :=
   if fits size cap.toNat then pure [] else throw .capacity
@@ -173,7 +173,7 @@ def setWordBe [HInt α] (bs : List UInt8) (atIdx : UInt64) (x : α) : Prog (List
   else throw .bounds
 
 def stringAsBytes (s : String) : List UInt8 :=
-  s.toUTF8.toList
+  s.toUTF8.data.toList
 
 def stringByteLen (s : String) : UInt64 :=
   s.utf8ByteSize.toUInt64
@@ -208,7 +208,7 @@ def stringPushChar (s : String) (c : Char) : Prog String :=
   else throw .capacity
 
 def stringSlice (s : String) (lo hi : UInt64) : Prog String :=
-  let bs := s.toUTF8.toList
+  let bs := s.toUTF8.data.toList
   if lo.toNat ≤ hi.toNat ∧ hi.toNat ≤ bs.length then
     let pre := bs.take lo.toNat
     let mid := (bs.drop lo.toNat).take (hi.toNat - lo.toNat)
@@ -218,7 +218,7 @@ def stringSlice (s : String) (lo hi : UInt64) : Prog String :=
   else throw .bounds
 
 def stringTruncate (s : String) (n : UInt64) : Prog String :=
-  let bs := s.toUTF8.toList
+  let bs := s.toUTF8.data.toList
   if n.toNat > bs.length then throw .bounds
   else
     match String.fromUTF8? (ByteArray.mk (bs.take n.toNat).toArray) with
