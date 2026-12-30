@@ -3237,3 +3237,326 @@ fn turn_batch_inline_placed_owned_parity(
     assert(rep0 == types.key_word(5u64))
     Ok(())
 }
+
+// Class-level law: placed inline turns (`run_draft_in_turn` and `serve_ordered_in_turn`)
+// crossing open-group-full fallbacks (`frame_placed_owned` -> `FramedGeneral`), journal
+// group flushes, journal rotations, and checkpoint cuts must strictly advance the node
+// stamp watermark on every commit and reopen cleanly with exact row and reply parity.
+@test
+fn turn_batch_inline_placed_group_boundary_and_checkpoint_law(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut plan = journal_crash_options()
+    plan.group_bytes = 2048u32
+    plan.checkpoint_bytes = 8192u64
+    plan.pack_bytes = 1048576u64
+    let mut db = open_funded(tasks, dir, c, r, plan)?
+    assert(manage_journal_groups(mut db))
+    let accounts = bind_declaration(
+        mut db,
+        Migrate,
+        fn(mut decl) -> Result[Table[u64, u64], Error] {
+            let t = declare_table_with(
+                mut decl,
+                "accounts",
+                std.codec.key_u64(),
+                std.codec.of_u64(),
+            )?
+            finish(mut decl, take t)
+        },
+    )?
+    // Populate enough rows to build a multi-level B-tree (height >= 2) so any stamp
+    // watermark stall produces a child.stamp >= parent.stamp inversion on checkpoint/reopen.
+    let mut expect: Map[u64, u64] = map.new()
+    let rows = 512u64
+    let mut base_k = 0u64
+    while base_k < rows limit 16 {
+        let chunk_end = order.min(base_k + 64u64, rows)
+        let Committed(_) = run_scoped(
+            mut db,
+            None,
+            scoped fn(mut tx: Tx) -> Result[(), Error] {
+                for k in base_k .. chunk_end {
+                    put(mut tx, accounts, k, 10000u64)?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("seed rows")
+        }
+        for k in base_k .. chunk_end {
+            map.insert(mut expect, k, 10000u64)
+        }
+        base_k = chunk_end
+    }
+    let _ = checkpoint(mut db)?
+    let birth = keyed_time(db)
+    let q_binding = queue_binding([11u8; 16], [12u8; 16])
+    let QueueReady(
+        owner0,
+        None,
+        None,
+    ) = resume_queue(
+        mut db,
+        law_stream_name(b"inline-ckpt-caller", birth),
+        q_binding,
+        QueueEpoch(n: 1u64),
+        1u64,
+        None,
+        None,
+        true,
+    )? else {
+        fail("resume owner0")
+    }
+    let oplan = Plan(n_e: 131072u64, s_e: 1u64 << 24, reply_max: 64u64, trace: None)
+    // Phase 1: send-once placed inline turns crossing many group flushes & checkpoint cuts.
+    let mut last_tk: Option[Ticket] = None
+    let mut i = 0u64
+    while i < 220u64 limit 256 {
+        if !turn_batch_active(db) {
+            let _ = begin_turn_batch(mut db)?
+        }
+        let a = (i * 37u64) % rows
+        let b = (a + 193u64) % rows
+        let before_next = pages.holder_next_node(db.holders)
+        let Committed(
+            Done(ticket: tk, ..),
+        ) = run_draft_in_turn(
+            mut db,
+            None,
+            scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[u64, ()] {
+                apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: Tx) -> Result[u64, ()] {
+                        let va = option.unwrap(fetch(tx, accounts, a) ?=> |_| ())
+                        let vb = option.unwrap(fetch(tx, accounts, b) ?=> |_| ())
+                        put(mut tx, accounts, a, va - 1u64) ?=> |_| ()
+                        put(mut tx, accounts, b, vb + 1u64) ?=> |_| ()
+                        Ok(va - 1u64)
+                    },
+                )
+            },
+        )? else {
+            fail("send-once turn commit")
+        }
+        let after_next = pages.holder_next_node(db.holders)
+        assert(after_next > before_next)
+        let ea = option.unwrap(map.get(expect, a))
+        let eb = option.unwrap(map.get(expect, b))
+        map.insert(mut expect, a, ea - 1u64)
+        map.insert(mut expect, b, eb + 1u64)
+        last_tk = Some(tk)
+        if i % 55u64 == 54u64 {
+            end_turn_batch(mut db)?
+            let _ = submit_journal_group(mut db, true)?
+            durable(mut db, tk)?
+            let _ = checkpoint(mut db)?
+        }
+        i += 1u64
+    }
+    // Phase 2: recovered ordered placed inline turns crossing group flushes & checkpoint cuts.
+    let mut p = 0u64
+    let mut batch_first: Option[QueueIssue] = None
+    while p < 160u64 limit 200 {
+        if !turn_batch_active(db) {
+            let _ = begin_turn_batch(mut db)?
+        }
+        let a = (p * 53u64 + 7u64) % rows
+        let b = (a + 257u64) % rows
+        let before_next = pages.holder_next_node(db.holders)
+        let payload = types.key_word(p)
+        let TurnCommitted(
+            rec,
+            _,
+        ) = result
+            .unwrap(serve_ordered_in_turn(
+            mut db,
+            owner0,
+            p,
+            request_digest(b"ckpt-m", payload),
+            b"ckpt-m",
+            64u64,
+            oplan,
+            scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+                apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+                        let va = option.unwrap(fetch(tx, accounts, a) ?=> |_| b"f")
+                        let vb = option.unwrap(fetch(tx, accounts, b) ?=> |_| b"f")
+                        put(mut tx, accounts, a, va - 1u64) ?=> |_| b"p"
+                        put(mut tx, accounts, b, vb + 1u64) ?=> |_| b"p"
+                        Ok(types.key_word(p))
+                    },
+                )
+            },
+        )) else {
+            fail("ordered turn commit")
+        }
+        let after_next = pages.holder_next_node(db.holders)
+        assert(after_next > before_next)
+        let ea = option.unwrap(map.get(expect, a))
+        let eb = option.unwrap(map.get(expect, b))
+        map.insert(mut expect, a, ea - 1u64)
+        map.insert(mut expect, b, eb + 1u64)
+        last_tk = Some(rec.ticket)
+        if p % 40u64 == 0u64 {
+            batch_first = Some(queue_issue_committed(clone(owner0), p, rec.ticket))
+        }
+        if p % 40u64 == 39u64 {
+            end_turn_batch(mut db)?
+            let _ = submit_journal_group(mut db, true)?
+            durable(mut db, rec.ticket)?
+            let (
+                st,
+                issued_n,
+            ) = queue_issue_status_run(
+                mut db,
+                option.unwrap(replace(mut batch_first, None)),
+                40u64,
+            )?
+            assert(st == Issued && issued_n == 40u64)
+            assert(queue_cursor(mut db, owner0, Some(p))?)
+            let _ = checkpoint(mut db)?
+        }
+        p += 1u64
+    }
+    // Phase 3: hold a live snapshot pin across both send-once and ordered placed turns
+    // so `overwrite_placed_rows` returns false and exercises `finish_placed_*` fallbacks.
+    {
+        let _pin = snapshot(db)
+        if !turn_batch_active(db) {
+            let _ = begin_turn_batch(mut db)?
+        }
+        let before_so = pages.holder_next_node(db.holders)
+        let Committed(
+            Done(ticket: tk_pin, ..),
+        ) = run_draft_in_turn(
+            mut db,
+            None,
+            scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[u64, ()] {
+                apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: Tx) -> Result[u64, ()] {
+                        let va = option.unwrap(fetch(tx, accounts, 0u64) ?=> |_| ())
+                        let vb = option.unwrap(fetch(tx, accounts, 1u64) ?=> |_| ())
+                        put(mut tx, accounts, 0u64, va - 1u64) ?=> |_| ()
+                        put(mut tx, accounts, 1u64, vb + 1u64) ?=> |_| ()
+                        Ok(va - 1u64)
+                    },
+                )
+            },
+        )? else {
+            fail("pinned send-once turn commit")
+        }
+        assert(pages.holder_next_node(db.holders) > before_so)
+        let e0 = option.unwrap(map.get(expect, 0u64))
+        let e1 = option.unwrap(map.get(expect, 1u64))
+        map.insert(mut expect, 0u64, e0 - 1u64)
+        map.insert(mut expect, 1u64, e1 + 1u64)
+        last_tk = Some(tk_pin)
+        let before_ord = pages.holder_next_node(db.holders)
+        let TurnCommitted(
+            rec_pin,
+            _,
+        ) = result
+            .unwrap(serve_ordered_in_turn(
+            mut db,
+            owner0,
+            160u64,
+            request_digest(b"ckpt-m", types.key_word(160u64)),
+            b"ckpt-m",
+            64u64,
+            oplan,
+            scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+                apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+                        let va = option.unwrap(fetch(tx, accounts, 2u64) ?=> |_| b"f")
+                        let vb = option.unwrap(fetch(tx, accounts, 3u64) ?=> |_| b"f")
+                        put(mut tx, accounts, 2u64, va - 1u64) ?=> |_| b"p"
+                        put(mut tx, accounts, 3u64, vb + 1u64) ?=> |_| b"p"
+                        Ok(types.key_word(160u64))
+                    },
+                )
+            },
+        )) else {
+            fail("pinned ordered turn commit")
+        }
+        assert(pages.holder_next_node(db.holders) > before_ord)
+        let e2 = option.unwrap(map.get(expect, 2u64))
+        let e3 = option.unwrap(map.get(expect, 3u64))
+        map.insert(mut expect, 2u64, e2 - 1u64)
+        map.insert(mut expect, 3u64, e3 + 1u64)
+        last_tk = Some(rec_pin.ticket)
+    }
+    if turn_batch_active(db) {
+        end_turn_batch(mut db)?
+    }
+    let _ = submit_journal_group(mut db, true)?
+    durable(mut db, option.unwrap(last_tk))?
+    let _ = checkpoint(mut db)?
+    drop(take db)
+    // Reopen from disk (checkpoint packs + journal tail) and verify every row and latest reply.
+    let mut reopen_opts = plan
+    reopen_opts.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, reopen_opts)?
+    let accounts_re = bind_declaration(
+        mut reopened,
+        Migrate,
+        fn(mut decl) -> Result[Table[u64, u64], Error] {
+            let t = declare_table_with(
+                mut decl,
+                "accounts",
+                std.codec.key_u64(),
+                std.codec.of_u64(),
+            )?
+            finish(mut decl, take t)
+        },
+    )?
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    for k in 0u64 .. rows {
+        let want = option.unwrap(map.get(expect, k))
+        let got = option.unwrap(get(rd, snap, accounts_re, k)?)
+        assert(got == want)
+    }
+    let QueueReady(
+        re0,
+        _,
+        _,
+    ) = resume_queue(
+        mut reopened,
+        law_stream_name(b"inline-ckpt-caller", birth),
+        q_binding,
+        QueueEpoch(n: 2u64),
+        2u64,
+        Some(159u64),
+        Some(160u64),
+        false,
+    )? else {
+        fail("reopen resume owner0")
+    }
+    let TurnDuplicate(
+        0u8,
+        rep,
+    ) = retry_turn_position(
+        mut reopened,
+        re0,
+        160u64,
+        request_digest(b"ckpt-m", types.key_word(160u64)),
+        b"ckpt-m",
+        oplan,
+    ) else {
+        fail("reopen duplicate reply")
+    }
+    assert(rep == types.key_word(160u64))
+    Ok(())
+}
