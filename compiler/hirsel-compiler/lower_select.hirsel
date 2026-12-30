@@ -8,6 +8,9 @@ const SELECT_DEPTH: u64 = 4
 
 const SELECT_TEST: u64 = 4
 
+// How far back a word may come from memory for a test to count as one on loaded data.
+const SELECT_LOADED: u64 = 6
+
 // The most places the two words of a test may come from.
 const SELECT_PLACES: u64 = 8
 
@@ -54,10 +57,13 @@ type SelectPlan {
     slots: List[SelectSlot]
 }
 
-// Where every parameter lives, the edges into every block, and the words that take part in an address.
+// Where every parameter lives, the edges into every block, and the words that take part in an
+// address worked out in the blocks of `around`, or in any block where that is empty.
 type SelectWays {
     home: List[u64],
     into: List[List[u64]],
+    idom: List[u64],
+    around: List[bool],
     addressing: List[bool]
 }
 
@@ -146,18 +152,53 @@ fn select_arm(b: ir.Body, f: PrFlow, first: ir.EdgeId, mut def: List[u64]) -> Op
     None
 }
 
-// Whether a word comes from memory. A count or a length settles into one answer that is
-// predicted well; what a program loads need not.
-fn select_loaded(b: ir.Body, def: List[u64], v: ir.ValueId, depth: u64) -> bool {
+// Whether a word comes from memory, straight or through the ways into a block that is no loop's
+// head. A count or a length settles into one answer that is predicted well; what a program loads
+// need not.
+fn select_loaded(
+    b: ir.Body,
+    f: PrFlow,
+    def: List[u64],
+    ways: SelectWays,
+    v: ir.ValueId,
+    depth: u64,
+) -> bool {
+    if depth == 0 {
+        return false
+    }
     let k = def[ir.value_name(v)]
-    if k == PR_NONE || depth == 0 {
+    if k == PR_NONE {
+        let t = ways.home[ir.value_name(v)]
+        if t == PR_NONE || !list.is_empty(f.headers) && f.headers[t] {
+            return false
+        }
+        if list.len(ways.into[t]) > SELECT_PLACES {
+            return false
+        }
+        let mut slot = 0u64
+        while ir.param(b, t, slot) != v {
+            slot += 1
+        }
+        for e in ways.into[t] {
+            let args = b.edges[e].args
+            if slot < int.widen(args.len)
+                && select_loaded(b, f, def, ways, b.pool[int.widen(args.start) + slot], depth - 1) {
+                return true
+            }
+        }
         return false
     }
     if let ir.Read(..) = b.insts[k] {
         return true
     }
     if let ir.Binary(left: l, right: r, ..) | ir.Compare(left: l, right: r, ..) = b.insts[k] {
-        return select_loaded(b, def, l, depth - 1) || select_loaded(b, def, r, depth - 1)
+        return select_loaded(b, f, def, ways, l, depth - 1)
+            || select_loaded(b, f, def, ways, r, depth - 1)
+    }
+    if machine.inline_select(b, k) {
+        let (_, p, q, _) = select_picked(b, k)
+        return select_loaded(b, f, def, ways, p, depth - 1)
+            || select_loaded(b, f, def, ways, q, depth - 1)
     }
     false
 }
@@ -313,7 +354,6 @@ fn select_neighbours(b: ir.Body, def: List[u64], ways: SelectWays, v: ir.ValueId
     true
 }
 
-// The words that take part in an address, straight or through a few steps and joins.
 fn select_ways(b: ir.Body, f: PrFlow) -> SelectWays {
     let mut home: List[u64] = ir.empty_list()
     ir.fill(mut home, int.widen(b.values), PR_NONE)
@@ -329,29 +369,64 @@ fn select_ways(b: ir.Body, f: PrFlow) -> SelectWays {
             ir.push(mut into[int.widen::[u32, u64](b.edges[e].target.id)], e)
         }
     }
+    let mut idom: List[u64] = ir.empty_list()
+    if !list.is_empty(f.headers) {
+        idom = pr_idoms(f, list.len(b.blocks))
+    }
+    SelectWays(home: take home, into: take into, idom: take idom, around: [], addressing: [])
+}
+
+// The words that take part in an address in the blocks of `around`, straight or through a few
+// steps and joins there.
+fn select_addressing(
+    b: ir.Body,
+    f: PrFlow,
+    into: List[List[u64]],
+    around: List[bool],
+) -> List[bool] {
+    let every = list.is_empty(around)
     let mut out: List[bool] = ir.empty_list()
     ir.fill(mut out, int.widen(b.values), false)
-    for row in b.addresses {
-        if let ir.ValueBase(v) = row.base {
-            out[ir.value_name(v)] = true
-        }
-    }
-    for s in b.steps {
-        if let ir.Index(v) | ir.Element(v) | ir.Byte(v) = s {
-            out[ir.value_name(v)] = true
-        }
-    }
-    for _ in 0u64 .. SELECT_DEPTH {
-        for inst in b.insts {
-            if let ir.Binary(result: v, left: l, right: r, ..) = inst {
-                if out[ir.value_name(v)] {
-                    out[ir.value_name(l)] = true
-                    out[ir.value_name(r)] = true
+    let mut names: List[u64] = ir.empty_list()
+    for t in f.order {
+        if every || around[t] {
+            let r = b.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if let ir.Place(address: a, ..) = b.insts[k] {
+                    ir.address_operands(b, a, mut names)
                 }
             }
         }
+    }
+    for x in names {
+        if x < int.widen(b.values) {
+            out[x] = true
+        }
+    }
+    for _ in 0u64 .. SELECT_DEPTH {
         for t in f.order {
+            if !every && !around[t] {
+                continue
+            }
+            let r = b.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if let ir.Binary(result: v, left: l, right: x, ..) = b.insts[k] {
+                    if out[ir.value_name(v)] {
+                        out[ir.value_name(l)] = true
+                        out[ir.value_name(x)] = true
+                    }
+                } else if machine.inline_select(b, k) {
+                    let (_, p, q, v) = select_picked(b, k)
+                    if out[ir.value_name(v)] {
+                        out[ir.value_name(p)] = true
+                        out[ir.value_name(q)] = true
+                    }
+                }
+            }
             for e in into[t] {
+                if !every && !around[f.src[e]] {
+                    continue
+                }
                 let args = b.edges[e].args
                 for slot in 0u64 .. int.widen(args.len) {
                     if out[ir.value_name(ir.param(b, t, slot))] {
@@ -361,14 +436,32 @@ fn select_ways(b: ir.Body, f: PrFlow) -> SelectWays {
             }
         }
     }
-    SelectWays(home: take home, into: take into, addressing: take out)
+    out
 }
 
-// Whether a word handed to block `j` takes part in an address. The load behind a chosen word waits
-// for the choice, where a branch that is predicted lets it start at once.
-fn select_addresses(b: ir.Body, f: PrFlow, j: u64, words: u64, mut ways: SelectWays) -> bool {
+// Whether a word that block `t` chooses for block `j` takes part in an address before the innermost
+// loop around `t` is left. The load behind a chosen word waits for the choice, where a branch that
+// is predicted lets it start at once. After the loop it waits once.
+fn select_addresses(
+    b: ir.Body,
+    f: PrFlow,
+    t: u64,
+    j: u64,
+    words: u64,
+    mut ways: SelectWays,
+) -> bool {
     if list.is_empty(ways.home) {
         ways = select_ways(b, f)
+    }
+    let mut around: List[bool] = ir.empty_list()
+    if !list.is_empty(ways.idom) {
+        if let Some(take inside) = fork_loop(f, ways.idom, t) {
+            around = take inside
+        }
+    }
+    if list.is_empty(ways.addressing) || around != ways.around {
+        ways.addressing = select_addressing(b, f, ways.into, around)
+        ways.around = take around
     }
     for slot in 0u64 .. words {
         if ways.addressing[ir.value_name(ir.param(b, j, slot))] {
@@ -669,10 +762,13 @@ fn select_plan(
         return None
     }
     select_defs(b, mut def)
-    if !select_loaded(b, def, v, SELECT_DEPTH) {
+    if list.is_empty(ways.home) {
+        ways = select_ways(b, f)
+    }
+    if !select_loaded(b, f, def, ways, v, SELECT_LOADED) {
         return None
     }
-    if select_addresses(b, f, join, int.widen(left.args.len), mut ways)
+    if select_addresses(b, f, t, join, int.widen(left.args.len), mut ways)
         && !select_neighbours(b, def, ways, v) {
         return None
     }
@@ -880,7 +976,7 @@ fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     let mut def: List[u64] = ir.empty_list()
     let mut uses: List[u64] = ir.empty_list()
-    let mut ways = SelectWays(home: [], into: [], addressing: [])
+    let mut ways = SelectWays(home: [], into: [], idom: [], around: [], addressing: [])
     let mut plans: List[SelectPlan] = ir.empty_list()
     for t in f.order {
         if let Some(take x) = select_plan(b, f, t, mut def, mut uses, mut ways) {
@@ -994,7 +1090,7 @@ fn joined_test(
         let Some(join) = joined_choice(b, f, shared, apart, mut def) else {
             continue
         }
-        if select_addresses(b, f, join, int.widen(b.blocks[join].params.len), mut ways) {
+        if select_addresses(b, f, t, join, int.widen(b.blocks[join].params.len), mut ways) {
             continue
         }
         return Some(JoinedTest(
@@ -1069,7 +1165,7 @@ fn joined_choice(
 // asked the other way round, unless both do.
 fn joined_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     let mut def: List[u64] = ir.empty_list()
-    let mut ways = SelectWays(home: [], into: [], addressing: [])
+    let mut ways = SelectWays(home: [], into: [], idom: [], around: [], addressing: [])
     let mut found: List[JoinedTest] = ir.empty_list()
     let mut taken: List[u64] = ir.empty_list()
     for t in f.order {
