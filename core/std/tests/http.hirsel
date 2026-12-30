@@ -1081,3 +1081,451 @@ fn advance_body_payload_guards_bounds() {
     assert(std.http.body_payload(chunked) == None)
     assert(std.http.decode(mut chunked, b"\r\n0\r\n\r\n") == Done)
 }
+
+fn ref_hex_nibble(c: u8) -> Option[u64] {
+    if c >= b'0' && c <= b'9' {
+        Some(int.widen(c - b'0'))
+    } else if c >= b'a' && c <= b'f' {
+        Some(int.widen(c - b'a') + 10)
+    } else if c >= b'A' && c <= b'F' {
+        Some(int.widen(c - b'A') + 10)
+    } else {
+        None
+    }
+}
+
+// Burns (32768 - remaining) credit from DEFAULT_CHUNK_WORK using valid 1-byte chunks
+// (each chunk with extension length m spends m+4+2 - 5 = m+1 net credit).
+fn decoder_with_remaining_credit(remaining: u64) -> std.http.Decoder {
+    let head_raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let mut h = std.http1.head()
+    assert(std.http1.request(head_raw, mut h) == Complete)
+    let mut d = std.http.decoder(Chunked, h, 1048576, std.http1.HEAD_MAX)
+    let mut burn = 32768u64 - remaining
+    while burn > 0 {
+        let step = if burn > 1001 {
+            1001u64
+        } else {
+            burn
+        }
+        let mut chunk: Bytes = list.with_capacity(step + 8)
+        list.append(mut chunk, b"1;")
+        for _ in 0u64 .. step - 1 {
+            list.push(mut chunk, b'a')
+        }
+        list.append(mut chunk, b"\r\nx\r\n")
+        let mut out: Bytes = list.new()
+        let mut used = 0u64
+        let res = feed(mut d, chunk, mut out, mut used)
+        assert(res == Ok(false) && used == list.len(chunk) && out == b"x")
+        burn -= step
+    }
+    d
+}
+
+fn decode_single_chunk_head(line: Bytes, step: u64) -> Result[Option[u64], u16] {
+    let head_raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let mut h = std.http1.head()
+    assert(std.http1.request(head_raw, mut h) == Complete)
+    let mut d = std.http.decoder(Chunked, h, 18446744073709551615, std.http1.HEAD_MAX)
+    let mut at = 0u64
+    let n = list.len(line)
+    while at < n {
+        let stop = std.order.min(at + step, n)
+        let part = list.slice(line, at, stop)
+        let mut pos = 0u64
+        while pos < list.len(part) {
+            match std.http.decode(mut d, list.slice(part, pos, list.len(part))) {
+                More => {
+                    if d.used == 0 {
+                        return Ok(std.http.body_payload(d))
+                    }
+                    pos += d.used
+                },
+                Done => return Ok(Some(0)),
+                Data(_) => return Error(500),
+                Failed(e) => return Error(e.status),
+            }
+        }
+        at = stop
+    }
+    Ok(std.http.body_payload(d))
+}
+
+@test
+fn chunk_line_hex_lut_and_credit_boundaries() {
+    // Exhaustive 256-byte check on HEX_MAP in both nibble positions of chunk size.
+    for x in 0u64 .. 256 {
+        let c: u8 = int.truncate(x)
+        let mut single: Bytes = list.with_capacity(3)
+        list.push(mut single, c)
+        list.append(mut single, b"\r\n")
+        let mut second: Bytes = list.with_capacity(4)
+        list.push(mut second, b'1')
+        list.push(mut second, c)
+        list.append(mut second, b"\r\n")
+        match ref_hex_nibble(c) {
+            Some(nib) => {
+                if nib == 0 {
+                    list.append(mut single, b"\r\n")
+                }
+                assert(decode_single_chunk_head(single, 16) == Ok(Some(nib)))
+                assert(decode_single_chunk_head(second, 16) == Ok(Some(16u64 + nib)))
+                assert(decode_single_chunk_head(second, 1) == Ok(Some(16u64 + nib)))
+            },
+            None => {
+                assert(decode_single_chunk_head(single, 16) == Error(400))
+                if c != b';' && c != b' ' && c != b'\t' && c != 13 {
+                    assert(decode_single_chunk_head(second, 16) == Error(400))
+                }
+            },
+        }
+    }
+
+    // 16-digit full-width mixed-case hex values and 17-digit overflow rejection.
+    assert(decode_single_chunk_head(b"0123456789abcdef\r\n", 18) == Ok(Some(0x0123456789abcdefu64)))
+    assert(decode_single_chunk_head(b"FEDCBA9876543210\r\n", 3) == Ok(Some(0xfedcba9876543210u64)))
+    assert(decode_single_chunk_head(b"0123456789abcdef0\r\n", 20) == Error(400))
+    assert(decode_single_chunk_head(b"0123456789abcdef0\r\n", 1) == Error(400))
+
+    // Exact credit boundary inside Size: 6 credit allows "0001\r\n" (6 bytes), rejects "00001\r\n" (7 bytes) with 413.
+    let mut d_ok = decoder_with_remaining_credit(6)
+    assert(std.http.decode(mut d_ok, b"0001\r\n") == More)
+    assert(std.http.body_payload(d_ok) == Some(1u64))
+
+    let mut d_over_size = decoder_with_remaining_credit(6)
+    assert(
+        std.http.decode(mut d_over_size, b"00001\r\n")
+            == Failed(std.http.BodyError(status: 413, close: true)),
+    )
+
+    // Fragment ending exactly when credit hits 0 inside Size must return More, then 413 on next byte.
+    let mut d_split_size = decoder_with_remaining_credit(4)
+    assert(std.http.decode(mut d_split_size, b"0001") == More)
+    assert(
+        std.http.decode(mut d_split_size, b"\r\n")
+            == Failed(std.http.BodyError(status: 413, close: true)),
+    )
+
+    // Credit running out right between \r and \n in Size fast path -> 413.
+    let mut d_crlf_credit = decoder_with_remaining_credit(5)
+    assert(
+        std.http.decode(mut d_crlf_credit, b"0001\r\n")
+            == Failed(std.http.BodyError(status: 413, close: true)),
+    )
+
+    // Exact credit boundary inside Extension SIMD run (ExtToken and ExtQuote of length 40):
+    // "1;k=" (4) + 40 bytes + "\r\n" (2) = 46 bytes.
+    let mut ext_tok: Bytes = list.with_capacity(46)
+    list.append(mut ext_tok, b"1;k=")
+    for _ in 0u64 .. 40 {
+        list.push(mut ext_tok, b'z')
+    }
+    list.append(mut ext_tok, b"\r\n")
+    let mut d_tok_ok = decoder_with_remaining_credit(46)
+    assert(std.http.decode(mut d_tok_ok, ext_tok) == More)
+    assert(std.http.body_payload(d_tok_ok) == Some(1u64))
+    let mut d_tok_over = decoder_with_remaining_credit(45)
+    assert(
+        std.http.decode(mut d_tok_over, ext_tok)
+            == Failed(std.http.BodyError(status: 413, close: true)),
+    )
+
+    // "1;q=\"" (5) + 40 bytes + "\"\r\n" (3) = 48 bytes.
+    let mut ext_q: Bytes = list.with_capacity(48)
+    list.append(mut ext_q, b"1;q=\"")
+    for _ in 0u64 .. 40 {
+        list.push(mut ext_q, b'q')
+    }
+    list.append(mut ext_q, b"\"\r\n")
+    let mut d_q_ok = decoder_with_remaining_credit(48)
+    assert(std.http.decode(mut d_q_ok, ext_q) == More)
+    assert(std.http.body_payload(d_q_ok) == Some(1u64))
+    let mut d_q_over = decoder_with_remaining_credit(47)
+    assert(
+        std.http.decode(mut d_q_over, ext_q)
+            == Failed(std.http.BodyError(status: 413, close: true)),
+    )
+}
+
+@test
+fn chunk_extension_simd_run_and_limit_boundaries() {
+    let head = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let lengths: Inline[u64, 10] = [1, 15, 16, 17, 31, 32, 33, 63, 64, 65]
+
+    // 1. ExtName and ExtToken SIMD-32/16 + non-SIMD tchar punctuation across all lengths.
+    for n in lengths {
+        let mut line: Bytes = list.with_capacity(n * 2 + 16)
+        list.append(mut line, b"1;")
+        for i in 0u64 .. n {
+            let c: u8 = if i == n / 2 {
+                b'+'
+            } else if (i & 3u64) == 0 {
+                b'A'
+            } else if (i & 3u64) == 1 {
+                b'9'
+            } else if (i & 3u64) == 2 {
+                b'-'
+            } else {
+                b'_'
+            }
+            list.push(mut line, c)
+        }
+        list.push(mut line, b'=')
+        for i in 0u64 .. n {
+            let c: u8 = if i == 0 || i == n - 1 {
+                b'~'
+            } else {
+                b'k'
+            }
+            list.push(mut line, c)
+        }
+        list.append(mut line, b"\r\n")
+        assert(decode_single_chunk_head(line, list.len(line)) == Ok(Some(1)))
+        assert(decode_single_chunk_head(line, 19) == Ok(Some(1)))
+        assert(decode_single_chunk_head(line, 1) == Ok(Some(1)))
+    }
+
+    // Invalid byte inside 65-byte ExtName / ExtToken at SIMD boundaries -> 400.
+    let bad_tok_bytes: Inline[u8, 8] = [0u8, 0x1fu8, b'/', b':', b'@', b'[', 0x7fu8, 0x80u8]
+    let bad_offsets: Inline[u64, 8] = [0, 15, 16, 17, 31, 32, 33, 64]
+    for bad in bad_tok_bytes {
+        for off in bad_offsets {
+            let mut name_line: Bytes = list.with_capacity(72)
+            list.append(mut name_line, b"1;")
+            for i in 0u64 .. 65 {
+                list.push(
+                    mut name_line,
+                    if i == off {
+                        bad
+                    } else {
+                        b'a'
+                    },
+                )
+            }
+            list.append(mut name_line, b"=v\r\n")
+            assert(decode_single_chunk_head(name_line, list.len(name_line)) == Error(400))
+
+            let mut val_line: Bytes = list.with_capacity(72)
+            list.append(mut val_line, b"1;k=")
+            for i in 0u64 .. 65 {
+                list.push(
+                    mut val_line,
+                    if i == off {
+                        bad
+                    } else {
+                        b'b'
+                    },
+                )
+            }
+            list.append(mut val_line, b"\r\n")
+            assert(decode_single_chunk_head(val_line, list.len(val_line)) == Error(400))
+        }
+    }
+
+    // 2. ExtQuote SIMD-32/16 with HTAB (0x09), obs-text (0x80, 0xff), and escapes (\", \\, \<tab>).
+    for n in lengths {
+        let mut qline: Bytes = list.with_capacity(n + 24)
+        list.append(mut qline, b"1;q=\"")
+        for i in 0u64 .. n {
+            if i == n / 3 {
+                list.push(mut qline, 9u8)
+            } else if i == (n * 2) / 3 {
+                list.push(mut qline, 0x80u8)
+            } else if i == n - 1 {
+                list.push(mut qline, 0xffu8)
+            } else {
+                list.push(mut qline, b'x')
+            }
+        }
+        list.append(mut qline, b"\\\"\\\\\\\t\"\r\n")
+        assert(decode_single_chunk_head(qline, list.len(qline)) == Ok(Some(1)))
+        assert(decode_single_chunk_head(qline, 17) == Ok(Some(1)))
+        assert(decode_single_chunk_head(qline, 1) == Ok(Some(1)))
+    }
+
+    // Invalid control/DEL bytes inside 65-byte ExtQuote and inside ExtEscape at SIMD boundaries -> 400.
+    let bad_q_bytes: Inline[u8, 6] = [0u8, 8u8, 10u8, 13u8, 31u8, 127u8]
+    for bad in bad_q_bytes {
+        for off in bad_offsets {
+            let mut qline: Bytes = list.with_capacity(76)
+            list.append(mut qline, b"1;q=\"")
+            for i in 0u64 .. 65 {
+                list.push(
+                    mut qline,
+                    if i == off {
+                        bad
+                    } else {
+                        b'x'
+                    },
+                )
+            }
+            list.append(mut qline, b"\"\r\n")
+            assert(decode_single_chunk_head(qline, list.len(qline)) == Error(400))
+        }
+        // Invalid byte right after backslash escape inside long quoted value -> 400.
+        let mut esc_line: Bytes = list.with_capacity(50)
+        list.append(mut esc_line, b"1;q=\"")
+        for _ in 0u64 .. 34 {
+            list.push(mut esc_line, b'x')
+        }
+        list.push(mut esc_line, b'\\')
+        list.push(mut esc_line, bad)
+        list.append(mut esc_line, b"\"\r\n")
+        assert(decode_single_chunk_head(esc_line, list.len(esc_line)) == Error(400))
+    }
+
+    // Stray unescaped quote at offset 32 inside 65-byte ExtQuote followed by junk -> 400.
+    let mut stray_q: Bytes = list.with_capacity(76)
+    list.append(mut stray_q, b"1;q=\"")
+    for i in 0u64 .. 65 {
+        list.push(
+            mut stray_q,
+            if i == 32 {
+                b'"'
+            } else {
+                b'x'
+            },
+        )
+    }
+    list.append(mut stray_q, b"\"\r\n")
+    assert(decode_single_chunk_head(stray_q, list.len(stray_q)) == Error(400))
+
+    // 3. Whitespace SIMD-16 runs across SizeWs, ExtStart, ExtNameWs, ExtValueStart, ExtWs.
+    for n in [1u64, 15u64, 16u64, 17u64, 32u64, 33u64] {
+        let mut ws_line: Bytes = list.with_capacity(n * 5 + 16)
+        list.push(mut ws_line, b'1')
+        for i in 0u64 .. n {
+            list.push(
+                mut ws_line,
+                if (i & 1u64) == 0 {
+                    b' '
+                } else {
+                    b'\t'
+                },
+            )
+        }
+        list.push(mut ws_line, b';')
+        for _ in 0u64 .. n {
+            list.push(mut ws_line, b' ')
+        }
+        list.push(mut ws_line, b'k')
+        for _ in 0u64 .. n {
+            list.push(mut ws_line, b'\t')
+        }
+        list.push(mut ws_line, b'=')
+        for _ in 0u64 .. n {
+            list.push(mut ws_line, b' ')
+        }
+        list.push(mut ws_line, b'v')
+        for _ in 0u64 .. n {
+            list.push(mut ws_line, b'\t')
+        }
+        list.append(mut ws_line, b";flag\r\n")
+        assert(decode_single_chunk_head(ws_line, list.len(ws_line)) == Ok(Some(1)))
+        assert(decode_single_chunk_head(ws_line, 13) == Ok(Some(1)))
+    }
+    // Invalid byte inside 33-byte whitespace run -> 400.
+    for bad in [0u8, 11u8, 12u8, 127u8] {
+        for off in [0u64, 15u64, 16u64, 32u64] {
+            let mut bad_ws: Bytes = list.with_capacity(44)
+            list.push(mut bad_ws, b'1')
+            for i in 0u64 .. 33 {
+                list.push(
+                    mut bad_ws,
+                    if i == off {
+                        bad
+                    } else {
+                        b' '
+                    },
+                )
+            }
+            list.append(mut bad_ws, b";k=v\r\n")
+            assert(decode_single_chunk_head(bad_ws, list.len(bad_ws)) == Error(400))
+        }
+    }
+
+    // 4. Exact 1024-byte chunk-line limit across ExtName, ExtToken, ExtQuote, and SizeWs,
+    // including split directly between \r (byte 1023) and \n (byte 1024).
+    for kind in 0u64 .. 4 {
+        let mut exact: Bytes = list.with_capacity(1028)
+        let mut over: Bytes = list.with_capacity(1029)
+        if kind == 0 {
+            // ExtName: "0;" (2) + 1020 'a' + "\r\n" (2) = 1024
+            list.append(mut exact, b"0;")
+            for _ in 0u64 .. 1020 {
+                list.push(mut exact, b'a')
+            }
+            list.append(mut exact, b"\r\n\r\n")
+            list.append(mut over, b"0;")
+            for _ in 0u64 .. 1021 {
+                list.push(mut over, b'a')
+            }
+            list.append(mut over, b"\r\n\r\n")
+        } else if kind == 1 {
+            // ExtToken: "0;k=" (4) + 1018 'b' + "\r\n" (2) = 1024
+            list.append(mut exact, b"0;k=")
+            for _ in 0u64 .. 1018 {
+                list.push(mut exact, b'b')
+            }
+            list.append(mut exact, b"\r\n\r\n")
+            list.append(mut over, b"0;k=")
+            for _ in 0u64 .. 1019 {
+                list.push(mut over, b'b')
+            }
+            list.append(mut over, b"\r\n\r\n")
+        } else if kind == 2 {
+            // ExtQuote: "0;q=\"" (5) + 1016 'q' + "\"" (1) + "\r\n" (2) = 1024
+            list.append(mut exact, b"0;q=\"")
+            for _ in 0u64 .. 1016 {
+                list.push(mut exact, b'q')
+            }
+            list.append(mut exact, b"\"\r\n\r\n")
+            list.append(mut over, b"0;q=\"")
+            for _ in 0u64 .. 1017 {
+                list.push(mut over, b'q')
+            }
+            list.append(mut over, b"\"\r\n\r\n")
+        } else {
+            // SizeWs: "0" (1) + 1019 ' ' + ";a" (2) + "\r\n" (2) = 1024
+            list.push(mut exact, b'0')
+            for _ in 0u64 .. 1019 {
+                list.push(mut exact, b' ')
+            }
+            list.append(mut exact, b";a\r\n\r\n")
+            list.push(mut over, b'0')
+            for _ in 0u64 .. 1020 {
+                list.push(mut over, b' ')
+            }
+            list.append(mut over, b";a\r\n\r\n")
+        }
+        assert(body_split(head, exact, 0, 0, b"", 1026, 1026, false))
+        assert(body_split(head, exact, 0, 0, b"", 1026, 1023, false))
+        assert(body_split(head, exact, 0, 0, b"", 1026, 1000, false))
+        assert(body_split(head, over, 0, 400, b"", 0, 1027, false))
+        assert(body_split(head, over, 0, 400, b"", 0, 1023, false))
+    }
+
+    // 5. Zero-allocation check on SIMD chunk-extension decoding.
+    let simd_wire =
+        b"1;long_extension_name_0123456789abcdef=long_extension_token_value_0123456789abcdef;q=\"long quoted value 0123456789abcdef0123456789abcdef\"\r\na\r\n0\r\n\r\n"
+    let zero_alloc = bound bytes 0 {
+        let mut h = std.http1.head()
+        let mut d = std.http.decoder(Chunked, h, 16, std.http1.HEAD_MAX)
+        let s1 = std.http.decode(mut d, simd_wire)
+        if let Data(span) = s1 {
+            let at = d.used
+            let s2 = std.http.decode(mut d, list.slice(simd_wire, at, list.len(simd_wire)))
+            span.end - span.start == 1 && s2 == Done
+        } else {
+            false
+        }
+    }
+    assert(
+        if let Ok(true) = zero_alloc {
+            true
+        } else {
+            false
+        },
+    )
+}
