@@ -669,7 +669,7 @@ Custody frames in both directions have a 32-byte little-endian header:
 |---|---|
 | 1 resolved | Body is the recipe digest. `a` is the Place width. |
 | 2 started | |
-| 3 failed | `a` is 1 record, 2 kind, 3 image, 4 directory, 5 stream or assembly worker already open, 6 process, 8 release files, 9 a missing sealed value, 10 the pool cannot take the Place, 11 wrong executor or 12 unavailable assembly worker. `b` is the errno for 6. For 10 its low byte is the check below and the rest is a value. |
+| 3 failed | `a` is 1 record, 2 kind, 3 image, 4 directory, 5 stream or assembly worker already open, 6 process, 8 release files, 9 a missing sealed value, 10 the pool cannot take the Place, 11 wrong executor or 12 unavailable assembly worker. `b` is the errno for 6. When `pack-check` refused the assembly, `a` is 1, 3 or 11, `b` is 0 and the body is its reason, at most 240 bytes of UTF-8. Every other body is empty. For 10 its low byte is the check below and the rest is a value. |
 | 4 exited | `a` is 0 for an exit code, 1 for a signal, 2 when unconfirmed. `b` is the value and, in the high half, the OOM kill count, all ones when unknown. |
 | 5 ingress notice | Body is one ingress control record. |
 | 13 pool room | `a` is the pool's memory limit, 0 when it does not run and all ones when it has none. `b` is the memory it uses and cannot give back. Body is one `u64`, what a Place costs the pool beside its allowance. |

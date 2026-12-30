@@ -48,7 +48,7 @@ launch-laws:
 	refuse_status() { \
 	    local want=$$1 why=$$2; shift 2; \
 	    if ../pack-check "$$@" >plan 2>refusal; then return 1; else test $$? = "$$want"; fi; \
-	    test ! -s plan; grep -Fq "pack-check: $$why" refusal; \
+	    grep -Fq "pack-check: $$why" refusal; grep -Fq "$$why" plan; test "$$(wc -c <plan)" -le 240; \
 	}; \
 	refuse() { \
 	    local why=$$1; shift; \
@@ -73,7 +73,7 @@ launch-laws:
 	refuse_status 2 'not a module' "$$recipe" "$$bounds" "$$image"; \
 	mv original "objects/images/$$image"; \
 	chmod 0000 "objects/images/$$image"; \
-	refuse_status 1 "cannot read objects/images/$$image" "$$recipe" "$$bounds" "$$image"; \
+	refuse_status 1 "cannot read $$image of images" "$$recipe" "$$bounds" "$$image"; \
 	test -f "objects/images/$$image"; \
 	chmod 0600 "objects/images/$$image"; \
 	refuse 'not a serving Place' "$$program" "$$program_bounds" "$$image"; \

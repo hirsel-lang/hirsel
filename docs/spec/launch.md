@@ -3650,7 +3650,7 @@ peer return the secret bytes to the Place. Births of every class in one named po
 or in one partition of a `ScopedPool` class, share a PID, memory and seed exposure, side
 channels and crash fate; preview names the pool, the partition bound and the host's
 `host.places.pack_processes` pack hosts, shared by every pool. Process-owning grants
-(Foreign, Exec, Stdin, Env, Compiler, Loader, Handover, unrouted UDP or Unix sockets, positive `CoreAllowances.dedicated`, and
+(Foreign, Exec, Stdin, Env, Compiler, Loader, Handover, unrouted UDP or Unix sockets, a `Resolve` rule, positive `CoreAllowances.dedicated`, and
 `NetAllowances` with `busy_poll_us > 0` or `hw_timestamps: true`) force
 `Room::Process` and cause preview to refuse an explicit `Room::Pool(name)` or
 `Room::ScopedPool`. Preview reports the host enclosure warning.
@@ -4809,7 +4809,8 @@ or an open publication uses it.
 assembly. The launcher
 applies the [grant isolation rules](../../core/core/launch_grant.hirsel) to the
 verified Serve entry and its launch plan to select the artifact. Admission reports that decision to the deploy preview, including
-the reason for a dedicated process. A recorded execution uses a dedicated process.
+the reason for a dedicated process. A `Net` grant with a `Resolve` rule is such a reason, since a pool worker has no resolver. A recorded execution uses a dedicated process.
+When `pack-check` refuses an assembly, the start is refused with its sentence, at most 240 bytes.
 A packed Place uses the Front for TCP listening and holds only per-execution grants.
 On Linux, pooled Places map their relocated code straight from the checked image file
 in `objects/images/<digest>` with read-only `MAP_SHARED` (`r-xs`), so the kernel shares

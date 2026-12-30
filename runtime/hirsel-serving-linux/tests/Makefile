@@ -203,9 +203,9 @@ packed: serving-layout-guard
 	        fclose(f);
 	        char img[256];
 	        snprintf(img, sizeof img, "objects/images/%s", argv[3]);
-	        if (mode == '1') return 2;
-	        if (mode == '2') return 1;
-	        if (mode == '3') { replace(img, "fresh-good"); return 2; }
+	        if (mode == '1') { puts("a reason"); return 2; }
+	        if (mode == '2') { puts("a reason"); return 1; }
+	        if (mode == '3') { replace(img, "fresh-good"); puts("a reason"); return 2; }
 	        if (mode == '4') { replace(img, "fresh-accept"); emit_plan(); return 0; }
 	        if (mode == '5') { put("mode", "1"); replace(img, "replaced-once"); emit_plan(); return 0; }
 	        return 1;
