@@ -6,8 +6,10 @@ type Machine {
     rustc: String,
 }
 
+type Ended: key = Exit(u8) | Signal(u8) | Late
+
 type Ran {
-    code: u8,
+    ended: Ended,
     out: String,
     err: String,
 }
@@ -59,7 +61,8 @@ fn run(h: Machine, program: String, argv: List[String]) -> Result[Ran, String] w
         stderr: Pipe,
         foreground: false,
     )
-    let until: Until = At(h.clock, host.mono_ns(h.clock) + 120000000000)
+    let deadline = host.mono_ns(h.clock) + 120000000000
+    let until: Until = At(h.clock, deadline)
     let Spawned(
         take child,
         _,
@@ -71,18 +74,52 @@ fn run(h: Machine, program: String, argv: List[String]) -> Result[Ran, String] w
     let mut child = take child
     let mut out = take out
     let mut err = take err
-    let text = drain(mut out, until)?
-    let errors = drain(mut err, until)?
-    let Exited(code) = exec.wait(mut child, until) ?=> |_| "wait failed or timed out" else {
-        return Error("\(program) was killed by a signal")
+    let mut ended = Late
+    let mut text = string.new()
+    let mut errors = string.new()
+    match drained(mut out, mut err, until) {
+        Ok((take o, take e)) => {
+            text = take o
+            errors = take e
+            match exec.wait(mut child, until) {
+                Ok(Exited(code)) => {
+                    ended = Exit(code)
+                },
+                Ok(Signalled(n)) => {
+                    ended = Signal(n)
+                },
+                Error(TimedOut) => {},
+                Error(Denied | Aborted | Other(_)) => return Error("cannot wait for \(program)"),
+            }
+        },
+        Error(why) => if host.mono_ns(h.clock) < deadline {
+            return Error("\(program): \(why)")
+        },
     }
-    Ok(Ran(code: code, out: take text, err: take errors))
+    Ok(Ran(ended: ended, out: take text, err: take errors))
+}
+
+fn drained(
+    mut out: ReadHalf,
+    mut err: ReadHalf,
+    until: Until,
+) -> Result[(String, String), String] waits {
+    let text = drain(mut out, until)?
+    Ok((take text, drain(mut err, until)?))
+}
+
+fn died(program: String, done: Ran) -> String {
+    match done.ended {
+        Exit(code) => "\(program) exited \(code): \(done.err)\(done.out)",
+        Signal(n) => "\(program) was killed by signal \(n)",
+        Late => "\(program) ran out of time",
+    }
 }
 
 fn tool(h: Machine, program: String, argv: List[String]) -> Result[String, String] waits {
     let done = run(h, program, argv)?
-    if done.code != 0 {
-        return Error("\(program) exited \(done.code): \(done.err)\(done.out)")
+    if done.ended != Exit(0) {
+        return Error(died(program, done))
     }
     Ok(clone(done.out))
 }
@@ -99,15 +136,85 @@ fn reading(
     seed: u64,
 ) -> Result[discovery.oracle.Reading, String] waits {
     let done = run(h, "./\(image)", ["\(seed)"])?
-    let answer = discovery.oracle.observe(done.code, done.out, done.err)?
+    let Exit(code) = done.ended else {
+        return Error(died(image, done))
+    }
+    let answer = discovery.oracle.observe(code, done.out, done.err)?
     Ok(discovery.oracle.Reading(engine: engine, answer: take answer))
 }
 
-fn hirsel(h: Machine, source: String, seed: u64) -> Result[discovery.oracle.Reading, String] waits {
+/// The rule that refused `main.hirsel` itself. Any other refusal is about the setup.
+fn refused(raw: String) -> Option[String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return None
+        }
+        let Arr(all) = std.json.field(doc, "diagnostics")? else {
+            return None
+        }
+        for d in all {
+            let (
+                Some(at),
+                Some(rule),
+            ) = (std.json.field(d, "primary"), std.json.field(d, "rule")) else {
+                continue
+            }
+            if let (
+                Some(module),
+                Some(name),
+            ) = (std.json.field(at, "module"), std.json.as_text(rule)) {
+                if let Some(file) = std.json.as_text(module) {
+                    if file == "main.hirsel" {
+                        return Some(clone(name))
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The compiler's answer, or how it or its program failed to give one. SIGKILL is the
+/// machine's doing and stays an error, as does a build that ran out of time.
+fn hirsel(
+    h: Machine,
+    source: String,
+    seed: u64,
+) -> Result[Result[discovery.oracle.Reading, discovery.oracle.Fault], String] waits {
     save(h, "\(WORK)/hirsel.hdata", PACKAGE)?
     save(h, "\(WORK)/main.hirsel", source)?
-    let _ = tool(h, h.hirsel, ["build", ".", "--release", "--json", "-o", "hirsel-image"])?
-    reading(h, Hirsel, "hirsel-image", seed)
+    let built = run(h, h.hirsel, ["build", ".", "--release", "--json", "-o", "hirsel-image"])?
+    match built.ended {
+        Exit(0) => {},
+        Exit(101) => return Ok(Error(Crashed("compiler trap \(trap(built.err))"))),
+        Exit(_) => match refused(built.out) {
+            Some(rule) => return Ok(Error(Refused(rule))),
+            None => return Error(died("hirsel build", built)),
+        },
+        Signal(n) if n != 9 => return Ok(Error(Crashed("compiler signal \(n)"))),
+        Signal(_) | Late => return Error(died("hirsel build", built)),
+    }
+    let done = run(h, "./hirsel-image", ["\(seed)"])?
+    match done.ended {
+        Exit(code) => Ok(
+            match discovery.oracle.observe(code, done.out, done.err) {
+                Ok(
+                    take answer,
+                ) => Ok(discovery.oracle.Reading(engine: Hirsel, answer: take answer)),
+                Error(why) => Error(Garbled(why)),
+            },
+        ),
+        Signal(n) if n != 9 => Ok(Error(Crashed("program signal \(n)"))),
+        Signal(_) => Error(died("hirsel-image", done)),
+        Late => Ok(Error(Hung)),
+    }
+}
+
+fn trap(err: String) -> String {
+    match string.split_once(err, " at ") {
+        Some((cause, _)) => string.from(cause),
+        None => "without a cause",
+    }
 }
 
 fn c(
@@ -133,7 +240,12 @@ fn measure(
     p: discovery.gen_core.Program,
 ) -> Result[discovery.oracle.Finding, String] waits {
     let source = discovery.gen_core.hirsel(p)
-    let mut readings: List[discovery.oracle.Reading] = [hirsel(h, source, p.seed)?]
+    let mut readings: List[discovery.oracle.Reading] = [
+        match hirsel(h, source, p.seed)? {
+            Ok(r) => r,
+            Error(fault) => return Ok(Disagreement([(Hirsel, fault)])),
+        },
+    ]
     for r in c(h, discovery.gen_core.c(p), p.seed)? {
         list.push(mut readings, clone(r))
     }
@@ -190,7 +302,9 @@ fn mine(h: Machine, out: Stdout, from: u64, to: u64) -> Result[(), String] waits
                 continue
             },
         }
-        say(out, "\(seed)\t\(name)\t\(discovery.gen_core.size(p.tree)) nodes\t\(shown(finding))")?
+        say(
+            out, "\(seed)\t\(name)\t\(discovery.gen_core.size(p.tree)) nodes\t\(discovery.oracle.shown(finding))",
+        )?
         if finding == discovery.oracle.Agreement {
             continue
         }
@@ -202,39 +316,106 @@ fn mine(h: Machine, out: Stdout, from: u64, to: u64) -> Result[(), String] waits
         let least = discovery.reduce.minimize(p, 150, probe)?
         let path = emit(h, least.program)?
         say(
-            out, "\t\(discovery.gen_core.size(least.program.tree)) nodes after \(least.probes) probes\t\(shown(least.finding))\t\(path)",
+            out, "\t\(discovery.gen_core.size(least.program.tree)) nodes after \(least.probes) probes\t\(discovery.oracle.shown(least.finding))\t\(path)",
         )?
         let Some(q) = discovery.reduce.control(least.program) else {
             say(out, "\tno control")?
             continue
         }
-        say(out, "\tcontrol\t\(shown(measure(h, q)?))\t\(emit(h, q)?)")?
+        say(out, "\tcontrol\t\(discovery.oracle.shown(measure(h, q)?))\t\(emit(h, q)?)")?
     }
     Ok(())
 }
 
-fn shown(f: discovery.oracle.Finding) -> String {
-    match f {
-        Agreement => "agreement",
-        GuardKept(n) => "guard kept: \(n) branches in Hirsel, none in Clang",
-        Disagreement(wrong) => {
-            let mut text = "disagreement:"
-            for (engine, fault) in wrong {
-                let who = match engine {
-                    Hirsel => "Hirsel",
-                    Clang => "Clang",
-                    Gcc => "GCC",
-                    Rust => "Rust",
-                }
-                let what = match fault {
-                    WrongValue => "value",
-                    WrongEffects => "effects",
-                    WrongTrap(o) => discovery.witness.oracle(o),
-                }
-                string.push(mut text, " \(who) \(what)")
-            }
-            take text
+/// The compiler's reasons for the check on the guard line of a marked build.
+fn reasons(h: Machine, p: discovery.gen_core.Program) -> Result[List[String], String] waits {
+    let source = discovery.gen_core.hirsel(p)
+    let Some(line) = discovery.gen_core.guard_line(source) else {
+        return Error("the program has no guard line")
+    }
+    save(h, "\(WORK)/hirsel.hdata", PACKAGE)?
+    save(h, "\(WORK)/main.hirsel", source)?
+    match std.dir.remove_all(h.root, "\(WORK)/.build-id") {
+        Ok(()) | Error(NotFound) => {},
+        Error(
+            Denied | Exists | Closed | Other(_) | NoSpace,
+        ) => return Error("cannot clear the old debug bundle"),
+    }
+    let _ = tool(
+        h,
+        h.hirsel,
+        ["build", ".", "--release", "--prof-markers", "--json", "-o", "marked-image"],
+    )?
+    let bundle = string.trim(tool(h, "/usr/bin/find", [".build-id", "-name", "*.debug"])?)
+    let _ = tool(
+        h,
+        "/usr/bin/objcopy",
+        [
+            "--dump-section",
+            ".debug_hirsel_remarks=remarks.json",
+            string.from(bundle),
+            "marked.debug",
+        ],
+    )?
+    let mut raw = string.new()
+    std.file.read_string_bounded(h.root, mut raw, "\(WORK)/remarks.json", 16777216)
+        ?=> |_| "cannot read the remarks"
+    discovery.programs.guard_reasons(raw, "main.hirsel", line)
+}
+
+fn found(
+    h: Machine,
+    p: discovery.gen_core.Program,
+    finding: discovery.oracle.Finding,
+) -> discovery.programs.Verdict waits {
+    let mut why: List[String] = []
+    let mut unexplained: Option[String] = None
+    if !discovery.programs.wrong(finding) {
+        match reasons(h, p) {
+            Ok(take r) => {
+                why = take r
+            },
+            Error(e) => {
+                unexplained = Some(clone(e))
+            },
+        }
+    }
+    Found(discovery.programs.Hit(
+        program: clone(p),
+        finding: clone(finding),
+        reasons: take why,
+        unexplained: take unexplained,
+    ))
+}
+
+/// Measures one program. A finding that a second measurement does not repeat has failed.
+fn judge(
+    h: Machine,
+    p: discovery.gen_core.Program,
+    shrink: bool,
+) -> discovery.programs.Verdict waits {
+    let finding = match measure(h, p) {
+        Ok(take f) => take f,
+        Error(why) => return Failed(clone(why)),
+    }
+    if finding == discovery.oracle.Agreement {
+        return Agreed
+    }
+    if !shrink {
+        return found(h, p, finding)
+    }
+    let probe = scoped fn(
+        q: discovery.gen_core.Program,
+    ) -> Result[discovery.oracle.Finding, String] waits {
+        measure(h, q)
+    }
+    match discovery.reduce.minimize(p, 150, probe) {
+        Ok(least) => if least.finding == discovery.oracle.Agreement {
+            Failed("not repeated: \(discovery.oracle.shown(finding))")
+        } else {
+            found(h, least.program, least.finding)
         },
+        Error(_) => found(h, p, finding),
     }
 }
 
@@ -255,7 +436,7 @@ fn replay(h: Machine, out: Stdout, family: String) -> Result[(), String] waits {
                 if f != discovery.oracle.Agreement {
                     failed += 1
                 }
-                shown(f)
+                discovery.oracle.shown(f)
             },
             Error(why) => {
                 failed += 1
@@ -291,7 +472,12 @@ fn agrees(
     h: Machine,
     case: discovery.witness.MiningCase,
 ) -> Result[discovery.oracle.Finding, String] waits {
-    let mut readings: List[discovery.oracle.Reading] = [hirsel(h, case.source, case.seed)?]
+    let mut readings: List[discovery.oracle.Reading] = [
+        match hirsel(h, case.source, case.seed)? {
+            Ok(r) => r,
+            Error(fault) => return Ok(Disagreement([(Hirsel, fault)])),
+        },
+    ]
     if let Some(source) = case.peer_c {
         for r in c(h, source, case.seed)? {
             list.push(mut readings, clone(r))
@@ -305,7 +491,7 @@ fn agrees(
 }
 
 const USAGE: String =
-    "usage: differential HIRSEL RUSTC mine FROM TO | replay FAMILY... | ingest CASES.jsonl, in a scratch directory holding cases/"
+    "usage: differential HIRSEL RUSTC mine FROM TO | probe SEED | recheck PROGRAM.json | replay FAMILY... | ingest CASES.jsonl, in a scratch directory holding cases/"
 
 pub fn main(argv: Args, c: Clock, root: Dir, x: HostExec, out: Stdout) -> Result[(), String] waits {
     let mut words: List[String] = []
@@ -325,6 +511,27 @@ pub fn main(argv: Args, c: Clock, root: Dir, x: HostExec, out: Stdout) -> Result
     }
     if words[2] == "ingest" {
         return ingest(h, out, words[3])
+    }
+    if words[2] == "probe" {
+        let seed: u64 = int.parse(words[3]) ?=> |_| USAGE
+        let verdict = judge(h, discovery.gen_core.generate(seed), true)
+        return say(
+            out,
+            discovery.programs.encode(discovery.programs.Probe(seed: seed, verdict: take verdict))?,
+        )
+    }
+    if words[2] == "recheck" {
+        let mut raw = string.new()
+        std.file.read_string_bounded(root, mut raw, words[3], 1048576)
+            ?=> |_| "cannot read \(words[3])"
+        let p: discovery.gen_core.Program = discovery.programs.decode(raw)?
+        let verdict = judge(h, p, false)
+        return say(
+            out,
+            discovery
+                .programs
+                .encode(discovery.programs.Probe(seed: p.seed, verdict: take verdict))?,
+        )
     }
     if words[2] != "mine" || list.len(words) != 5 {
         return Error(USAGE)

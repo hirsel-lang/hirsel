@@ -71,6 +71,38 @@ under `ROOT`. Missing or stale evidence receives no credit. Runtime deltas,
 uncached build observations, code size, physical memory and logical reservations
 have separate columns.
 
+### Generated programs
+
+`mine programs` compares random programs built by Hirsel, Clang, GCC and Rust on
+the local machine. It takes no box and no reservation, and needs no profile beyond
+those of the miner. Install the driver beside `hirsel-perf`:
+
+```sh
+$HIRSEL build tools/perf/discovery/differential --frozen --package-store core/vendor \
+  --release --grant Exec=host -o "$STAGE/bin/differential"
+(cd "$INSTALL" && bin/hirsel-perf "$POLICY" mine programs --budget-seconds 1200)
+```
+
+Each run starts at the first seed no earlier run compared. `--count N` stops after
+N seeds and `--budget-seconds N` after N seconds; without either, a run takes 20
+minutes. `--seed-start N` starts elsewhere and never moves the cursor back.
+`--jobs N` sets the programs compared at once, 4 by default. `--kit`, `--driver`,
+`--rustc` and `--out` name other tools or another snapshot directory.
+
+| File in the snapshot directory | Contents |
+| --- | --- |
+| `programs-summary.json` | Counts of the run, its kit and the next seed. Also printed. |
+| `programs-wrong-answers.json` | Open wrong answers, crashes and refusals, each with an owner and a repro. They never enter the ranking. |
+| `opportunities.json` | The sweep's ranking with one group for each shrunk speed shape. |
+| `programs/state.json` | Seed cursor and open shapes. |
+| `programs/cases/<id>.hdata` | The shrunk program of each open shape. |
+
+A kit change replays every open shape first and closes those that now agree.
+A shape is `seen_in_real_code` when a profiled line of the last sweep kept a check
+for the same compiler reasons. Other generated shapes rank below every finding
+from real workloads. An open wrong answer does not fail the run. The run fails
+when no program could be compared.
+
 ### Hosts and snapshots
 
 With explicit `--hosts`, `mine --dry-run` probes unreserved machines and prints the

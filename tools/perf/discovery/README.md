@@ -50,6 +50,11 @@ cd DIR
 ./differential "$HIRSEL" "$(command -v rustc)" ingest memory.jsonl
 ```
 
+`probe SEED` compares one generated program and prints the result as JSON, with
+the shrunk program when it finds something. `recheck PROGRAM.json` compares a
+saved program again. [`mine programs`](../README.md#generated-programs) runs both
+and writes speed shapes to `discovery-inputs/programs.jsonl`.
+
 `mine` reports a disagreement between engines, or a trapping guard that Clang
 removes and Hirsel still branches on. It then [reduces](reduce.hirsel) the program
 while its answer, effects and finding hold, and pairs it with a control whose guard

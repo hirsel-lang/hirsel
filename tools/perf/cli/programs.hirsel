@@ -1,0 +1,330 @@
+// `mine programs`: a stream of generated programs, each run through the differential driver on
+// this machine. It takes no box and no reservation. The state file is the only cursor.
+
+const PROGRAMS_STATE: String = "programs/state.json"
+
+const PROGRAMS_WORK: String = "programs/work"
+
+const PROGRAMS_LOCK: String = ".hirsel-discover.lock"
+
+const PROGRAM_TIMEOUT_S: u64 = 900
+
+const PROGRAM_OUTPUT_MAX: u64 = 4194304
+
+/// This many seeds in a row without a comparison means the setup is broken, not the seeds.
+const PROGRAM_MISSES_MAX: u64 = 8
+
+const PROGRAM_CHECKPOINT: u64 = 16
+
+type ProgramJob: key + send = Seed(u64) | Again(discovery.programs.Shape)
+
+type ProgramTask: key + send {
+    slot: u64,
+    job: ProgramJob,
+}
+
+type ProgramCtx: send {
+    env: RuntimeEnv,
+    out: Dir,
+    rel: String,
+    kit: String,
+    driver: String,
+    rustc: String,
+}
+
+fn drive(ctx: ProgramCtx, t: ProgramTask) -> Result[discovery.programs.Probe, Fail] waits {
+    let here = "\(PROGRAMS_WORK)/\(t.slot)"
+    let mut argv = tool_env_prefix(ctx.env)
+    for word in [clone(ctx.driver), clone(ctx.kit), clone(ctx.rustc)] {
+        list.push(mut argv, clone(word))
+    }
+    match view t.job {
+        Seed(n) => {
+            list.push(mut argv, "probe")
+            list.push(mut argv, "\(n)")
+        },
+        Again(x) => {
+            let dir = subdir(ctx.out, here)?
+            put(
+                dir,
+                "program.json",
+                discovery.programs.encode(x.hit.program) ?=> |e| Producer(clone(e)),
+            )?
+            list.push(mut argv, "recheck")
+            list.push(mut argv, "program.json")
+        },
+    }
+    let raw = exec(ctx.env, MCA_HIRSEL_KIT, argv, "\(ctx.rel)/\(here)", PROGRAM_TIMEOUT_S)?
+    Ok(discovery.programs.decode(raw) ?=> |_| Producer("the driver printed no result"))
+}
+
+fn run_program(
+    take ctx: ProgramCtx,
+    take t: ProgramTask,
+) -> (ProgramTask, discovery.programs.Verdict) waits {
+    let verdict = match drive(ctx, t) {
+        Ok(p) => clone(p.verdict),
+        Error(why) => discovery.programs.Failed(fail_text(why)),
+    }
+    (take t, take verdict)
+}
+
+/// Real profiled lines and why the compiler kept their checks.
+pub fn check_sites(rows: List[MineReceipt]) -> List[discovery.programs.Site] {
+    let mut sites: Map[(String, String, u32), List[String]] = map.new()
+    for row in rows {
+        for f in row.findings {
+            let Some(r) = f.remark else {
+                continue
+            }
+            if f.omitted
+                || r.key.pass != "direct_check"
+                || option.unwrap_or(f.cycle_share, 0.0) <= 0.0 {
+                continue
+            }
+            let at = (clone(row.id), clone(r.key.file), r.key.line)
+            let mut why = option.unwrap_or(map.remove(mut sites, at), [])
+            if !list.contains(why, r.key.reason) {
+                list.push(mut why, clone(r.key.reason))
+            }
+            map.insert(mut sites, take at, take why)
+        }
+    }
+    let mut out: List[discovery.programs.Site] = []
+    for ((workload, file, line), why) in sites {
+        list.push(
+            mut out,
+            discovery.programs.Site(
+                workload: clone(workload),
+                file: clone(file),
+                line: int.widen(line),
+                reasons: clone(why),
+            ),
+        )
+    }
+    take out
+}
+
+fn save_programs(out: Dir, s: discovery.programs.State) -> Result[(), Fail] waits {
+    for x in s.shapes {
+        let path = discovery.programs.case_path(x)
+        if let Error(NotFound) = std.dir.stat(out, path) {
+            put(subdir(out, "programs/cases")?, "\(x.id).hdata", discovery.programs.case_text(x))?
+        }
+    }
+    let text = discovery.programs.encode(s) ?=> |e| Producer(clone(e))
+    put(subdir(out, "programs")?, "state.json", text)
+}
+
+/// The lock the other publisher of `opportunities.json` holds.
+fn publication_lock(env: RuntimeEnv, out: Dir) -> Result[std.file.Lock, Fail] waits {
+    for _ in 0u64 .. 60 {
+        match host.durable.lock_named(out, PROGRAMS_LOCK) {
+            Ok(take l) => return Ok(take l),
+            Error(Busy) => std.clock.sleep_ns(env.c, 1000000000),
+            Error(
+                LockIo(e),
+            ) => return Error(Unavailable("\(PROGRAMS_LOCK): \(host.durable.io_text(e))")),
+        }
+    }
+    Error(Unavailable("another publisher holds \(PROGRAMS_LOCK)"))
+}
+
+/// Writes what the state holds: the wrong answers apart, the speed shapes as discovery leads,
+/// the ranking built from them, then the summary.
+pub fn publish_programs(
+    out: Dir,
+    clock_s: f64,
+    s: discovery.programs.State,
+    sites: List[discovery.programs.Site],
+    b: discovery.programs.Batch,
+) -> Result[String, Fail] waits {
+    let wrong = discovery.programs.wrong_answers(s, b.kit_commit)
+    put(
+        out,
+        "programs-wrong-answers.json",
+        discovery.programs.encode(wrong) ?=> |e| Producer(clone(e)),
+    )?
+    put(
+        subdir(out, "discovery-inputs")?,
+        "programs.jsonl",
+        discovery.programs.leads(s, sites) ?=> |e| Producer(clone(e)),
+    )?
+    discovery.main.publish(out, clock_s) ?=> |e| Producer(clone(e))
+    let summary = discovery.programs.summarize(s, sites, b)
+    put(
+        out,
+        "programs-summary.json",
+        discovery.programs.encode(summary) ?=> |e| Producer(clone(e)),
+    )?
+    Ok(discovery.programs.text(summary, wrong))
+}
+
+fn mine_programs(env: RuntimeEnv, a: args.ProgramsArgs) -> Result[Report, Fail] waits {
+    let started = core.host.mono_ns(env.c)
+    let rel = data_path(env.data, a.out)?
+    let out = mine_dir(env.data, a.out, true)?
+    let state_dir = subdir(out, "programs")?
+    let _held = host.durable.lock_named(state_dir, "lock")
+        ?=> |_| Unavailable("another mine programs run holds \(a.out)/programs/lock")
+    let PinnedKit(
+        local_path: take kit,
+        remote_path: _,
+        revision: take revision,
+    ) = pin_local_kit(env, a.kit)
+    if revision == "" {
+        return Error(Unavailable("no kit with a revision at \(a.kit)"))
+    }
+    let mut s = discovery.programs.resume(read_text(state_dir, "state.json", 67108864)?)
+        ?=> |e| Invalid(clone(e))
+    let ctx = ProgramCtx(
+        env: clone(env),
+        out: clone(out),
+        rel: take rel,
+        kit: take kit,
+        driver: expand_home(env.environment, a.driver),
+        rustc: expand_home(env.environment, a.rustc),
+    )
+    let mut again: List[discovery.programs.Shape] = []
+    for x in s.shapes {
+        if x.last_kit != revision {
+            list.push(mut again, clone(x))
+        }
+    }
+    let start = option.unwrap_or(a.seed_start, s.next_seed)
+    let mut hand = start
+    let mut at = start
+    let mut free: List[u64] = []
+    for slot in 0u64 .. a.jobs {
+        let _ = subdir(out, "\(PROGRAMS_WORK)/\(slot)")?
+        list.push(mut free, slot)
+    }
+    let mut waiting: Map[u64, discovery.programs.Verdict] = map.new()
+    let mut pending: TaskSet[
+        (ProgramTask, discovery.programs.Verdict),
+    ] = task.set(a.jobs + 2) ?=> |_| Unavailable("cannot allocate the program workers")
+    let mut ran = 0u64
+    let mut failed = 0u64
+    let mut misses = 0u64
+    let mut fresh = 0u64
+    let mut fixed = 0u64
+    let mut notes = string.new()
+    loop {
+        let spent = (core.host.mono_ns(env.c) - started) / 1000000000
+        let more = misses < PROGRAM_MISSES_MAX
+            && hand - start < option.unwrap_or(a.count, 0xffffffffffffffff)
+            && spent < option.unwrap_or(a.budget_s, 0xffffffffffffffff)
+        while let Some(slot) = list.pop(mut free) {
+            let job = if let Some(take x) = list.pop(mut again) {
+                Again(take x)
+            } else if more && hand - start < option.unwrap_or(a.count, 0xffffffffffffffff) {
+                hand += 1
+                Seed(hand - 1)
+            } else {
+                list.push(mut free, slot)
+                break
+            }
+            let _ = task.add(
+                mut pending,
+                task.spawn(
+                    env.tasks,
+                    bytes 33554432,
+                    clone(ctx),
+                    ProgramTask(slot: slot, job: take job),
+                    run_program,
+                ),
+            )
+        }
+        let (done, verdict) = match task.next(mut pending, Never) {
+            Done(_, Ok(take r)) => take r,
+            Done(
+                _,
+                Error(Failed(causes)),
+            ) => return Error(Producer("program worker failed: \(std.task.causes_text(causes))")),
+            Done(_, Error(Cancelled(..)))
+                | TimedOut => return Error(Producer("program workers stopped unexpectedly")),
+            Empty => break,
+        }
+        list.push(mut free, done.slot)
+        if let discovery.programs.Failed(why) = view verdict {
+            failed += 1
+            if failed <= 3 {
+                let what = match view done.job {
+                    Seed(n) => "seed \(n)",
+                    Again(x) => "recheck of \(x.id)",
+                }
+                string.push(mut notes, "FAILED \(what): \(string.trim(why))\n")
+            }
+        }
+        match view done.job {
+            Again(x) => {
+                if discovery.programs.recheck(mut s, x.id, verdict, revision) {
+                    fixed += 1
+                    let path = discovery.programs.case_path(x)
+                    std.file.remove(out, path)
+                        ?=> |e| Unavailable("remove \(path): \(host.durable.io_text(e))")
+                }
+                continue
+            },
+            Seed(n) => {
+                map.insert(mut waiting, n, clone(verdict))
+            },
+        }
+        while let Some(v) = map.remove(mut waiting, at) {
+            if let discovery.programs.Failed(_) = v {
+                misses += 1
+            } else {
+                misses = 0
+                ran += 1
+            }
+            let new = discovery.programs.absorb(
+                mut s,
+                discovery.programs.Probe(seed: at, verdict: v),
+                revision,
+            )
+            at += 1
+            if new {
+                fresh += 1
+            }
+            if new || ran % PROGRAM_CHECKPOINT == 0 {
+                save_programs(out, s)?
+            }
+        }
+    }
+    std.dir.remove_all(out, PROGRAMS_WORK)
+        ?=> |e| Unavailable("clear \(PROGRAMS_WORK): \(host.durable.io_text(e))")
+    if ran == 0 {
+        return Error(Unavailable("no program was compared\n\(notes)"))
+    }
+    save_programs(out, s)?
+    let sites = match std.dir.narrow(out, "mine") {
+        Ok(d) => match load_mine(d) {
+            Ok(rows) => check_sites(rows),
+            Error(why) => {
+                string.push(mut notes, "NO REAL-CODE CHECK: \(fail_text(why))\n")
+                []
+            },
+        },
+        Error(_) => {
+            string.push(mut notes, "NO REAL-CODE CHECK: no sweep receipts in \(a.out)/mine\n")
+            []
+        },
+    }
+    let _publishing = publication_lock(env, out)?
+    let text = publish_programs(
+        out,
+        float.from_int(core.host.wall_ms(env.c)) / 1000.0,
+        s,
+        sites,
+        discovery.programs.Batch(
+            kit_commit: clone(revision),
+            seed_start: start,
+            programs_run: ran,
+            failed: failed,
+            new_findings: fresh,
+            fixed: fixed,
+            elapsed_secs: (core.host.mono_ns(env.c) - started) / 1000000000,
+        ),
+    )?
+    Ok(said("\(text)\(notes)"))
+}
