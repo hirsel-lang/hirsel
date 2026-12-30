@@ -14,62 +14,197 @@ pub type OriginPolicyParts: codec + key + send = Listed(List[String], bool) | Na
 
 pub type OriginError: key = InvalidOrigin(u64)
 
-fn serialized(value: Bytes, pattern: bool) -> bool noalloc {
-    let Some(text) = string.view_utf8(value) else {
+const HIGH_NIBBLES: Inline[u8, 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+const CLASS_SCHEME: u8 = 1
+
+const CLASS_ORIGIN_NAME: u8 = 2
+
+const CLASS_LOWER_HOST: u8 = 4
+
+const ORIGIN_CLASS: Inline[u8, 256] = origin_class_table()
+
+const ORIGIN_NAME_NIBBLES: Inline[u8, 16] = origin_name_nibbles()
+
+const LOWER_HOST_NIBBLES: Inline[u8, 16] = lower_host_nibbles()
+
+fn origin_class_table() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 128 {
+        let b: u8 = int.truncate(i)
+        let mut bits: u8 = 0
+        if int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'+' || b == b'-' || b == b'.' {
+            bits |= CLASS_SCHEME
+        }
+        if int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'.' || b == b'-' || b == b'_' {
+            bits |= CLASS_ORIGIN_NAME
+        }
+        if (b >= b'a' && b <= b'z') || int.is_ascii_digit(b) || b == b'-' || b == b'.' {
+            bits |= CLASS_LOWER_HOST
+        }
+        map[i] = bits
+    }
+    map
+}
+
+fn origin_name_nibbles() -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    let classes = origin_class_table()
+    for b in 0u8 .. 128 {
+        if (classes[b] & CLASS_ORIGIN_NAME) != 0 {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn lower_host_nibbles() -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    let classes = origin_class_table()
+    for b in 0u8 .. 128 {
+        if (classes[b] & CLASS_LOWER_HOST) != 0 {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn outside(v: Simd[u8, 16], low: Simd[u8, 16]) -> u64 noalloc {
+    let high: Simd[u8, 16] = simd.from(HIGH_NIBBLES)
+    let held = simd.swizzle(low, v & simd.splat(15)) & simd.swizzle(high, v >> 4)
+    simd.bitmask(simd.eq(held, simd.splat(0)))
+}
+
+fn valid_port(value: Bytes, start: u64, end: u64) -> bool noalloc {
+    let n = end - start
+    if n == 0 || n > 5 {
         return false
     }
-    let Ok(parsed) = uri.parse(text) else {
+    let first = int.wrapping_sub(value[start], b'1')
+    if first > 8 {
         return false
     }
-    let Some(host) = parsed.host else {
-        return false
-    }
-    if parsed.scheme == None
-        || parsed.userinfo != None
-        || parsed.path.start != parsed.path.end
-        || parsed.query != None
-        || parsed.fragment != None {
-        return false
-    }
-    if let Some(port) = parsed.port {
-        if port.start == port.end || port.end - port.start > 1 && value[port.start] == b'0' {
+    let mut port: u64 = int.widen(first) + 1
+    let mut i = start + 1
+    while i < end {
+        let d = int.wrapping_sub(value[i], b'0')
+        if d > 9 {
             return false
         }
-        let Ok(number) = int.parse_decimal_span(value, port.start, port.end, 65535) else {
-            return false
-        }
-        if number == 0 {
-            return false
-        }
+        port = port * 10 + int.widen(d)
+        i += 1
     }
-    match host {
-        Ip6(_) => true,
-        Name(name) => {
-            if name.start == name.end {
+    port <= 65535
+}
+
+fn valid_origin_name(value: Bytes, start: u64, end: u64, pattern: bool) -> bool noalloc {
+    if start >= end {
+        return false
+    }
+    let mut lo = start
+    if pattern && value[lo] == b'*' {
+        if lo + 1 == end {
+            return true
+        }
+        if lo + 2 >= end || value[lo + 1] != b'.' {
+            return false
+        }
+        lo += 2
+    }
+    if value[lo] == b'.' || value[end - 1] == b'.' {
+        return false
+    }
+    if end - lo >= 16 {
+        let low_orig: Simd[u8, 16] = simd.from(ORIGIN_NAME_NIBBLES)
+        let dot_vec: Simd[u8, 16] = simd.splat(b'.')
+        let mut i = lo
+        let mut prev_dot: u64 = 0
+        while i + 16 <= end {
+            let v: Simd[u8, 16] = list.lanes(value, i)
+            if outside(v, low_orig) != 0 {
                 return false
             }
-            for i in name.start .. name.end {
-                let b = value[i]
-                if pattern
-                    && i == name.start
-                    && b == b'*'
-                    && (i + 1 == name.end || i + 2 < name.end && value[i + 1] == b'.') {
-                    continue
-                }
-                if !(
-                    int.is_ascii_alpha(b)
-                        || int.is_ascii_digit(b)
-                        || b == b'.'
-                        || b == b'-'
-                        || b == b'_'
-                )
-                    || b == b'.' && (i == name.start || i + 1 == name.end || value[i - 1] == b'.') {
-                    return false
-                }
+            let d = simd.bitmask(simd.eq(v, dot_vec))
+            if (((d << 1) | prev_dot) & d) != 0 {
+                return false
             }
-            true
-        },
+            prev_dot = d >> 15
+            i += 16
+        }
+        if i < end {
+            let v: Simd[u8, 16] = list.lanes(value, end - 16)
+            if outside(v, low_orig) != 0 {
+                return false
+            }
+            let d = simd.bitmask(simd.eq(v, dot_vec))
+            if ((d << 1) & d) != 0 {
+                return false
+            }
+        }
+        return true
     }
+    let classes = view ORIGIN_CLASS
+    for i in lo .. end {
+        let b = value[i]
+        if (classes[b] & CLASS_ORIGIN_NAME) == 0 || (b == b'.' && value[i - 1] == b'.') {
+            return false
+        }
+    }
+    true
+}
+
+fn serialized(value: Bytes, pattern: bool) -> bool noalloc {
+    let n = list.len(value)
+    if n < 5 {
+        return false
+    }
+    let host_start: u64 = if n > 8
+        && (list.word_le(value, 0) | 0x0000002020202020u64) == 0x2f2f3a7370747468u64 {
+        8
+    } else if n > 7
+        && (list.word_le(value, 0) | 0x20202020u32) == 0x70747468u32
+        && value[4] == b':'
+        && value[5] == b'/'
+        && value[6] == b'/' {
+        7
+    } else {
+        if !int.is_ascii_alpha(value[0]) {
+            return false
+        }
+        let classes = view ORIGIN_CLASS
+        let mut i = 1u64
+        while i < n && (classes[value[i]] & CLASS_SCHEME) != 0 {
+            i += 1
+        }
+        if i + 3 >= n || value[i] != b':' || value[i + 1] != b'/' || value[i + 2] != b'/' {
+            return false
+        }
+        i + 3
+    }
+    if value[host_start] == b'[' {
+        let Some(close) = list.find_byte(value, host_start + 1, n, b']') else {
+            return false
+        }
+        let Some(addr) = string.view_utf8(list.slice(value, host_start + 1, close)) else {
+            return false
+        }
+        match net.parse_ip(addr) {
+            Ok(V6(..)) => {},
+            Ok(V4(..)) | Error(..) => return false,
+        }
+        if close + 1 == n {
+            return true
+        }
+        return value[close + 1] == b':' && valid_port(value, close + 2, n)
+    }
+    let end = option.unwrap_or(list.find_byte(value, host_start, n, b':'), n)
+    if !valid_origin_name(value, host_start, end, pattern) {
+        return false
+    }
+    if end == n {
+        return true
+    }
+    valid_port(value, end + 1, n)
 }
 
 pub fn origin_policy(
@@ -146,69 +281,106 @@ pub fn origin_policy_from_parts(
 }
 
 fn canonical_ipv6(value: Bytes) -> bool noalloc {
-    let Some(text) = string.view_utf8(value) else {
+    let n = list.len(value)
+    let Some(close) = list.find_byte(value, 9, n, b']') else {
         return false
     }
-    let Ok(parsed) = uri.parse(text) else {
+    if close == 9 {
         return false
     }
-    if parsed.scheme == None
-        || parsed.userinfo != None
-        || parsed.path.start != parsed.path.end
-        || parsed.query != None
-        || parsed.fragment != None {
-        return false
+    match net.parse_canonical_ip(list.slice(value, 9, close)) {
+        Some(V6(..)) => {},
+        Some(V4(..)) | None => return false,
     }
-    let Some(Ip6(host)) = parsed.host else {
-        return false
-    }
-    if net.parse_canonical_ip(list.slice(value, host.start, host.end)) == None {
-        return false
-    }
-    let Some(port) = parsed.port else {
+    if close + 1 == n {
         return true
     }
-    if port.start == port.end || port.end - port.start > 1 && value[port.start] == b'0' {
-        return false
+    value[close + 1] == b':' && valid_port(value, close + 2, n)
+}
+
+fn check_host_dots(value: Bytes, base: u64, dots: u64, mut start: u64) -> bool noalloc {
+    let mut m = dots
+    while m != 0 {
+        let at = base + int.widen(int.trailing_zeros(m))
+        let run = at - start
+        if run == 0 || run > 63 || value[at - 1] == b'-' || value[at + 1] == b'-' {
+            return false
+        }
+        start = at + 1
+        m &= m - 1
     }
-    let Ok(number) = int.parse_decimal_span(value, port.start, port.end, 65535) else {
-        return false
-    }
-    number != 0
+    true
 }
 
 pkg fn canonical_https(value: Bytes) -> bool noalloc {
     let n = list.len(value)
-    if n <= 8 || n > 8 + 253 + 6 || !list.starts_with(value, string.as_bytes("https://")) {
+    if n <= 8 || n > 8 + 253 + 6 || list.word_le(value, 0) != 0x2f2f3a7370747468u64 {
         return false
     }
     if value[8] == b'[' {
         return canonical_ipv6(value)
     }
     let end = option.unwrap_or(list.find_byte(value, 8, n, b':'), n)
-    if end > 8 + 253 {
+    let host_len = end - 8
+    if host_len == 0
+        || host_len > 253
+        || value[8] == b'.'
+        || value[8] == b'-'
+        || value[end - 1] == b'.'
+        || value[end - 1] == b'-' {
         return false
     }
     let mut start = 8u64
-    let mut numeric = true
-    for i in 8 .. end {
-        let b = value[i]
-        if b == b'.' {
-            if i == start || value[i - 1] == b'-' {
+    if host_len >= 16 {
+        let low_host: Simd[u8, 16] = simd.from(LOWER_HOST_NIBBLES)
+        let dot_vec: Simd[u8, 16] = simd.splat(b'.')
+        let mut i = 8u64
+        while i + 16 <= end {
+            let v: Simd[u8, 16] = list.lanes(value, i)
+            if outside(v, low_host) != 0 {
                 return false
             }
-            start = i + 1
-            numeric = true
-        } else {
-            if i - start >= 63 || i == start && b == b'-' {
+            let dots = simd.bitmask(simd.eq(v, dot_vec))
+            if dots != 0 && !check_host_dots(value, i, dots, mut start) {
                 return false
             }
-            if !int.is_ascii_digit(b) {
-                if !(b >= b'a' && b <= b'z' || b == b'-') {
+            i += 16
+        }
+        if i < end {
+            let last = end - 16
+            let shift = i - last
+            let v: Simd[u8, 16] = list.lanes(value, last)
+            if outside(v, low_host) != 0 {
+                return false
+            }
+            let dots = simd.bitmask(simd.eq(v, dot_vec)) >> shift
+            if dots != 0 && !check_host_dots(value, i, dots, mut start) {
+                return false
+            }
+        }
+        if end - start > 63 {
+            return false
+        }
+    } else {
+        let classes = view ORIGIN_CLASS
+        for i in 8u64 .. end {
+            let b = value[i]
+            if (classes[b] & CLASS_LOWER_HOST) == 0 {
+                return false
+            }
+            if b == b'.' {
+                if i == start || value[i - 1] == b'-' || value[i + 1] == b'-' {
                     return false
                 }
-                numeric = false
+                start = i + 1
             }
+        }
+    }
+    let mut numeric = true
+    for i in start .. end {
+        if int.wrapping_sub(value[i], b'0') > 9 {
+            numeric = false
+            break
         }
     }
     if numeric {
@@ -219,19 +391,10 @@ pkg fn canonical_https(value: Bytes) -> bool noalloc {
             return false
         }
     }
-    if value[end - 1] == b'-' {
-        return false
-    }
     if end == n {
         return true
     }
-    if end + 1 == n || value[end + 1] == b'0' {
-        return false
-    }
-    let Ok(port) = int.parse_decimal_span(value, end + 1, n, 65535) else {
-        return false
-    }
-    port != 0
+    valid_port(value, end + 1, n)
 }
 
 fn matches(pattern: Bytes, value: Bytes) -> bool noalloc {
@@ -287,10 +450,11 @@ fn single_origin(
     let mut origin: Option[http1.Span] = None
     let mut fields = http1.fields()
     while let Some(field) = http1.next_field(input, head, mut fields) {
-        if http1.equal_ascii(
-            list.slice(input, field.name.start, field.name.end),
-            string.as_bytes("origin"),
-        ) {
+        if field.name.end - field.name.start == 6
+            && http1.equal_ascii_lower(
+                list.slice(input, field.name.start, field.name.end),
+                b"origin",
+            ) {
             if origin != None {
                 return Error(())
             }
