@@ -320,7 +320,10 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   a text view anchored to `b`, or `None` for invalid input; it is `noalloc`.
   `string.try_append_utf8(mut s, b)` checks only `b`: it appends valid bytes as `string.push` does
   and returns `true`, or returns `false` with `s` unchanged and nothing admitted. A scalar split
-  across two calls is not valid in either. `string.make_ascii_upper(mut s)` and
+  across two calls is not valid in either. `string.push_utf16_le(mut s, b)` and `push_utf16_be`
+  append the longest well-formed UTF-16 prefix of `b` as UTF-8 and return the bytes of `b` they
+  took. They replace nothing: what is left starts with a surrogate whose partner is not in `b`, or
+  is one odd byte. `string.make_ascii_upper(mut s)` and
   `string.make_ascii_lower(mut s)` change `a`–`z` to `A`–`Z`, or the reverse, in place, and
   leave every other byte as it is, so `s` keeps its length and stays UTF-8 with no second
   check. For an owned `s` they admit nothing and cannot fail. A static `s` is first copied

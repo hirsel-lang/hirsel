@@ -17,6 +17,10 @@ Otherwise it returns `false` with `s` unchanged and allocates nothing. It never 
 already in `s`, so building a text from many chunks takes linear time. Each chunk must end at a
 scalar boundary.
 
+`string.push_utf16_le(mut s, b)` and `string.push_utf16_be` append UTF-16 as UTF-8 and return the
+bytes of `b` they took, all of them for a well-formed `b`. The rest starts at a surrogate whose
+partner is not in `b`, or is one odd byte: put it before the next chunk, or report it at the end.
+
 `string.find` returns the first matching byte offset at or after the given start.
 It allocates nothing and takes O(remaining bytes + pattern bytes) in the worst case.
 `string.contains` uses the same search from byte zero. An empty pattern always matches.

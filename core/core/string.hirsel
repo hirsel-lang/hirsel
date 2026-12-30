@@ -48,6 +48,290 @@ pub fn try_append_utf8(mut s: String, b: Bytes) -> bool {
     true
 }
 
+/// Appends the longest well-formed prefix of b, little-endian UTF-16, as UTF-8 and returns
+/// the bytes of b it took. The rest, when there is any, starts with a surrogate that has no
+/// partner in b, or is one odd byte. Nothing is replaced: at a result `at`, fewer than 4
+/// bytes left that start with a high surrogate, or 1 byte left, may be a character the next
+/// chunk completes; anything else is a lone surrogate. Fails: Capacity, with s unchanged.
+/// Alloc: GROWTH of s, by no more than the UTF-8 length of b. Cost: O(len(b)).
+/// Ex: `let taken = string.push_utf16_le(mut text, chunk)`
+pub fn push_utf16_le(mut s: String, b: Bytes) -> u64 {
+    push_utf16(mut s, b, true)
+}
+
+/// `push_utf16_le` for big-endian UTF-16.
+pub fn push_utf16_be(mut s: String, b: Bytes) -> u64 {
+    push_utf16(mut s, b, false)
+}
+
+// The bytes of four (lead, last) UTF-16 lane pairs that hold text, by which lanes are short:
+// in key bits 2k and 2k + 1, lane k takes no first byte and no second byte.
+const UTF16_PACK: Inline[Inline[u8, 16], 256] = utf16_pack()
+
+fn utf16_pack() -> Inline[Inline[u8, 16], 256] noalloc {
+    let mut table: Inline[Inline[u8, 16], 256] = [[0; 16]; 256]
+    for key in 0u64 .. 256 {
+        let mut row: Inline[u8, 16] = [0; 16]
+        let mut at: u64 = 0
+        for lane in 0u64 .. 4 {
+            let from: u8 = int.truncate(lane * 4)
+            row[at] = from
+            at += 1
+            if (key >> (2 * lane)) & 1 == 0 {
+                row[at] = from + 1
+                at += 1
+            }
+            if (key >> (2 * lane + 1)) & 1 == 0 {
+                row[at] = from + 2
+                at += 1
+            }
+        }
+        table[key] = row
+    }
+    table
+}
+
+fn utf16_unit(b: Bytes, at: u64, le: bool) -> u16 noalloc {
+    if le {
+        list.word_le(b, at)
+    } else {
+        list.word_be(b, at)
+    }
+}
+
+// The `left` bytes before `stop`, fewer than 16 and even, then zeros.
+fn utf16_tail(b: Bytes, stop: u64, left: u64) -> Simd[u8, 16] noalloc {
+    let mut lo: u64 = 0
+    let mut hi: u64 = 0
+    let from = stop - left
+    if left >= 8 {
+        lo = list.word_le(b, from)
+        if left > 8 {
+            let end: u64 = list.word_le(b, stop - 8)
+            hi = end >> (8 * (16 - left))
+        }
+    } else {
+        let mut at = stop
+        while at > from {
+            at -= 2
+            let unit: u16 = list.word_le(b, at)
+            lo = (lo << 16) | int.widen(unit)
+        }
+    }
+    simd.cast((simd.from([lo, hi]) : Simd[u64, 2]))
+}
+
+fn utf16_swap(v: Simd[u8, 16]) -> Simd[u8, 16] noalloc {
+    simd.shuffle(v, v, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14])
+}
+
+// Room for the UTF-8 of the units before `stop`, a surrogate counting as half a pair.
+cold fn reserve_utf16(mut s: String, b: Bytes, stop: u64, le: bool) {
+    let none: Simd[u16, 8] = simd.splat(0)
+    let mut need = stop / 2
+    let mut i: u64 = 0
+    while i < stop {
+        let left = stop - i
+        let mut raw: Simd[u8, 16] = simd.splat(0)
+        if left >= 16 {
+            raw = list.lanes(b, i)
+        } else {
+            raw = utf16_tail(b, stop, left)
+        }
+        if !le {
+            raw = utf16_swap(raw)
+        }
+        let units: Simd[u16, 8] = simd.cast(raw)
+        let class = units & simd.splat(0xF800)
+        let one = simd.eq(units & simd.splat(0xFF80), none)
+        let short = simd.eq(class, none) | simd.eq(class, simd.splat(0xD800))
+        let ones: u64 = int.widen(int.count_ones(simd.bitmask(one)))
+        let shorts: u64 = int.widen(int.count_ones(simd.bitmask(short)))
+        need += 16 - ones - shorts
+        i += 16
+    }
+    string.reserve(mut s, need)
+}
+
+// The units from `start` on, one at a time, up to the lone surrogate among them.
+cold fn push_utf16_units(mut s: String, b: Bytes, start: u64, le: bool) -> u64 {
+    let mut i = start
+    while list.len(b) - i >= 2 {
+        let unit: u32 = int.widen(utf16_unit(b, i, le))
+        if unit & 0xF800 != 0xD800 {
+            string.push_char(mut s, option.unwrap(char.from_u32(unit)))
+            i += 2
+            continue
+        }
+        if unit >= 0xDC00 || list.len(b) - i < 4 {
+            return i
+        }
+        let low: u32 = int.widen(utf16_unit(b, i + 2, le))
+        if low & 0xFC00 != 0xDC00 {
+            return i
+        }
+        let v = 0x10000 + ((unit & 0x3FF) << 10) + (low & 0x3FF)
+        string.push_char(mut s, option.unwrap(char.from_u32(v)))
+        i += 4
+    }
+    i
+}
+
+// Eight units a turn. A unit becomes a 16-bit `lead` lane and a `last` byte, a surrogate pair
+// two halves of two bytes each, and UTF16_PACK drops the bytes a shorter unit has no use for.
+fn push_utf16(mut s: String, b: Bytes, le: bool) -> u64 {
+    work_steps(2, list.len(b))
+    let mut stop = list.len(b) & ~1
+    if stop != 0 && utf16_unit(b, stop - 2, le) & 0xFC00 == 0xD800 {
+        stop -= 2
+    }
+    if stop == 0 {
+        return 0
+    }
+    let spare = int.saturating_sub(list.capacity(string.as_bytes(s)), string.byte_len(s))
+    if spare < stop / 2 * 3 {
+        reserve_utf16(mut s, b, stop, le)
+    }
+    let owned = replace(mut s, string.new())
+    let mut out = to_bytes(take owned)
+    let none: Simd[u16, 8] = simd.splat(0)
+    let wide: Simd[u16, 8] = simd.splat(0xFF80)
+    let wide_raw: Simd[u16, 8] = simd.splat(
+        if le {
+            0xFF80
+        } else {
+            0x80FF
+        },
+    )
+    let low6: Simd[u16, 8] = simd.splat(0x3F)
+    let mid6: Simd[u16, 8] = simd.splat(0x3F00)
+    let index: Simd[u8, 16] = simd.splat(0xF)
+    let mut i: u64 = 0
+    while i < stop {
+        let left = stop - i
+        let mut raw: Simd[u8, 16] = simd.splat(0)
+        if left >= 16 {
+            raw = list.lanes(b, i)
+        } else {
+            raw = utf16_tail(b, stop, left)
+        }
+        if !le {
+            raw = utf16_swap(raw)
+        }
+        let units: Simd[u16, 8] = simd.cast(raw)
+        if !simd.any(units & wide) {
+            let narrow: Simd[u8, 16] = simd.shuffle(
+                raw,
+                raw,
+                [0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14],
+            )
+            if left < 16 {
+                list.put_lanes(mut out, narrow, left / 2)
+                break
+            }
+            list.put_lanes(mut out, narrow, 8)
+            i += 16
+            while i + 32 <= stop {
+                let raw0: Simd[u8, 16] = list.lanes(b, i)
+                let raw1: Simd[u8, 16] = list.lanes(b, i + 16)
+                if simd.any((simd.cast(raw0 | raw1) : Simd[u16, 8]) & wide_raw) {
+                    break
+                }
+                let run: Simd[u8, 16] = if le {
+                    simd.shuffle(
+                        raw0,
+                        raw1,
+                        [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
+                    )
+                } else {
+                    simd.shuffle(
+                        raw0,
+                        raw1,
+                        [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31],
+                    )
+                }
+                list.put_lanes(mut out, run, 16)
+                i += 32
+            }
+            continue
+        }
+        let one = simd.eq(units & wide, none)
+        let class = units & simd.splat(0xF800)
+        let surrogate = simd.eq(class, simd.splat(0xD800))
+        let mut short = simd.eq(class, none)
+        let last = (units & low6) | simd.splat(0x80)
+        let next = (units << 8) & mid6
+        let two = (units >> 6) | next | simd.splat(0x80C0)
+        let three = (units >> 12) | ((units << 2) & mid6) | simd.splat(0x80E0)
+        let mut lead = (short & two) | (three & ~short)
+        // Bytes this turn makes that are not text yet: a NUL for each unit past `stop`, and
+        // the first half of a pair that the next turn takes whole.
+        let mut extra: u64 = 0
+        let mut step: u64 = 16
+        if left < 16 {
+            extra = 8 - left / 2
+            step = left
+        }
+        if simd.any(surrogate) {
+            let is_high = simd.eq(units & simd.splat(0xFC00), simd.splat(0xD800))
+            let is_low = surrogate ^ is_high
+            let after_high: Simd[u16, 8] = simd.shuffle(
+                none,
+                is_high,
+                [7, 8, 9, 10, 11, 12, 13, 14],
+            )
+            if simd.any(is_low ^ after_high) {
+                s = of_bytes(take out)
+                return push_utf16_units(mut s, b, i, le)
+            }
+            let before: Simd[u16, 8] = simd.shuffle(none, units, [7, 8, 9, 10, 11, 12, 13, 14])
+            let plane = simd.wrapping_add(units & simd.splat(0x3FF), simd.splat(0x40))
+            let high = (plane >> 8) | ((plane << 6) & mid6) | simd.splat(0x80F0)
+            let low = ((before & simd.splat(3)) << 4)
+                | ((units >> 6) & simd.splat(0xF))
+                | next
+                | simd.splat(0x8080)
+            lead = (lead & ~surrogate) | (is_high & high) | (is_low & low)
+            short = short | surrogate
+            if left >= 16 && utf16_unit(b, i + 14, le) & 0xFC00 == 0xD800 {
+                extra = 2
+                step = 14
+            }
+        }
+        lead = (one & units) | (lead & ~one)
+        let keys = simd.bitmask((simd.cast(short & (one | simd.splat(0xFF00))) : Simd[u8, 16]))
+        let lanes0: Simd[u16, 8] = simd.shuffle(lead, last, [0, 8, 1, 9, 2, 10, 3, 11])
+        let lanes1: Simd[u16, 8] = simd.shuffle(lead, last, [4, 12, 5, 13, 6, 14, 7, 15])
+        let key0 = keys & 0xFF
+        let key1 = keys >> 8
+        let pack0: Simd[u8, 16] = simd.from(UTF16_PACK[key0])
+        let pack1: Simd[u8, 16] = simd.from(UTF16_PACK[key1])
+        let bytes0 = simd.swizzle((simd.cast(lanes0) : Simd[u8, 16]), pack0 & index)
+        let bytes1 = simd.swizzle((simd.cast(lanes1) : Simd[u8, 16]), pack1 & index)
+        let size0: u64 = 12 - int.widen(int.count_ones(key0))
+        let size1: u64 = 12 - int.widen(int.count_ones(key1))
+        let at = list.len(out)
+        let size = size0 + size1 - extra
+        if list.capacity(out) - at >= 32 {
+            list.put_lanes(mut out, bytes0, 16)
+            list.truncate(mut out, at + size0)
+            list.put_lanes(mut out, bytes1, 16)
+            list.truncate(mut out, at + size)
+        } else {
+            let head = if size < size0 {
+                size
+            } else {
+                size0
+            }
+            list.put_lanes(mut out, bytes0, head)
+            list.put_lanes(mut out, bytes1, size - head)
+        }
+        i += step
+    }
+    s = of_bytes(take out)
+    stop
+}
+
 const ALPHABET: Inline[
     u8,
     64,

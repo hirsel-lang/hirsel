@@ -513,6 +513,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   | `int.parse` | input bytes | 16 | 0 |
   | `string.from_utf8`, `view_utf8`, `try_append_utf8`, `is_utf8`, `validate_utf8` and the repairs (`append_utf8_lossy_bytes`, `append_utf8_lossy`, `lossy_utf8`, `lossy_utf8_range`), the ASCII prefix | input bytes | 256 | 0 |
   | the same functions, past the prefix | input bytes | 8 | 0 |
+  | `string.push_utf16_le`, `push_utf16_be` | input bytes | 8 | 0 |
   | the UTF-8 repairs, the text they append | bytes appended in all | 4096 | 0 |
   | base64 encoding | input bytes | 8 | 0 |
   | ASCII case mapping, `string.scalar_count` | bytes | 64 | 0 |
