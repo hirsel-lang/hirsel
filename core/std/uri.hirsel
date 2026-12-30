@@ -82,6 +82,9 @@ fn set_bit(set: Set) -> u8 noalloc {
 // Bytes that form encoding writes as one byte. A space becomes '+'.
 const FORM_BIT: u8 = 64
 
+// RFC 3986 scheme continuation bytes: ALPHA / DIGIT / "+" / "-" / ".".
+const SCHEME_BIT: u8 = 128
+
 fn set_map() -> Inline[u8, 256] noalloc {
     let mut map: Inline[u8, 256] = [0; 256]
     for i in 0u64 .. 256 {
@@ -119,25 +122,36 @@ fn set_map() -> Inline[u8, 256] noalloc {
             || b == b' ' {
             bits |= FORM_BIT
         }
+        if int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'+' || b == b'-' || b == b'.' {
+            bits |= SCHEME_BIT
+        }
         map[i] = bits
     }
     map
 }
 
-// For the class with bit 1 << k, bit h of entry l in row k is set when it holds (h << 4) | l.
-// No class holds a byte above 127.
-const SET_NIBBLES: Inline[Inline[u8, 16], 7] = set_nibbles()
+// For the class with bit 1 << k (k < 7), bit h of entry l in row k is set when it holds (h << 4) | l.
+// Row 7 is RFC 3986 reg-name (UserInfo without ':'). No class holds a byte above 127.
+const REG_NAME_ROW: u64 = 7
+
+const SET_NIBBLES: Inline[Inline[u8, 16], 8] = set_nibbles()
 
 const HIGH_NIBBLES: Inline[u8, 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
 
-fn set_nibbles() -> Inline[Inline[u8, 16], 7] noalloc {
+fn set_nibbles() -> Inline[Inline[u8, 16], 8] noalloc {
     let map = set_map()
-    let mut rows: Inline[Inline[u8, 16], 7] = [[0; 16]; 7]
+    let mut rows: Inline[Inline[u8, 16], 8] = [[0; 16]; 8]
     for k in 0u8 .. 7 {
         for b in 0u8 .. 128 {
             if (map[b] >> k) & 1 != 0 {
                 rows[k][b & 15] |= 1u8 << (b >> 4)
             }
+        }
+    }
+    let user_bit = set_bit(UserInfo)
+    for b in 0u8 .. 128 {
+        if b != b':' && map[b] & user_bit != 0 {
+            rows[REG_NAME_ROW][b & 15] |= 1u8 << (b >> 4)
         }
     }
     rows
@@ -153,6 +167,12 @@ fn outside(v: Simd[u8, 16], low: Simd[u8, 16]) -> u64 noalloc {
     simd.bitmask(simd.eq(held, simd.splat(0)))
 }
 
+fn outside32(v: Simd[u8, 32], low: Simd[u8, 16]) -> u64 noalloc {
+    let high: Simd[u8, 16] = simd.from(HIGH_NIBBLES)
+    let held = simd.swizzle(low, v & simd.splat(15)) & simd.swizzle(high, v >> 4)
+    simd.bitmask(simd.eq(held, simd.splat(0)))
+}
+
 pkg fn allowed(b: u8, set: Set) -> bool noalloc {
     SET_MAP[b] & set_bit(set) != 0
 }
@@ -161,10 +181,9 @@ fn escaped(data: Bytes, i: u64, end: u64) -> Result[u8, Error] noalloc {
     if end - i < 3 {
         return Error(Invalid(i))
     }
-    let Some(hi) = int.ascii_digit(data[i + 1], 16) else {
-        return Error(Invalid(i))
-    }
-    let Some(lo) = int.ascii_digit(data[i + 2], 16) else {
+    let hi = hex.digit(data[i + 1])
+    let lo = hex.digit(data[i + 2])
+    if hi | lo > 15 {
         return Error(Invalid(i))
     }
     Ok((hi << 4) | lo)
@@ -323,9 +342,67 @@ fn scan_part(
     set: Set,
     query_delimits: bool,
 ) -> Result[u64, Error] noalloc {
-    let classes = view SET_MAP
     let mask = set_bit(set)
     let mut i = start
+    if end - i >= 16 {
+        let low = low_nibbles(mask)
+        while end - i >= 32 {
+            let bad = outside32(list.lanes(data, i), low)
+            if bad == 0 {
+                i += 32
+                continue
+            }
+            i += int.widen(int.trailing_zeros(bad))
+            let b = data[i]
+            if b == b'%' {
+                let _ = escaped(data, i, end)?
+                i += 3
+            } else if b == b'#' || query_delimits && b == b'?' {
+                return Ok(i)
+            } else {
+                return Error(Invalid(i))
+            }
+        }
+        while end - i >= 16 {
+            let bad = outside(list.lanes(data, i), low)
+            if bad == 0 {
+                i += 16
+                continue
+            }
+            i += int.widen(int.trailing_zeros(bad))
+            let b = data[i]
+            if b == b'%' {
+                let _ = escaped(data, i, end)?
+                i += 3
+            } else if b == b'#' || query_delimits && b == b'?' {
+                return Ok(i)
+            } else {
+                return Error(Invalid(i))
+            }
+        }
+        if i < end {
+            let tail_at = end - 16
+            let tail_bad = outside(list.lanes(data, tail_at), low)
+            while i < end {
+                let bad = tail_bad >> (i - tail_at)
+                if bad == 0 {
+                    return Ok(end)
+                }
+                i += int.widen(int.trailing_zeros(bad))
+                let b = data[i]
+                if b == b'%' {
+                    let _ = escaped(data, i, end)?
+                    i += 3
+                } else if b == b'#' || query_delimits && b == b'?' {
+                    return Ok(i)
+                } else {
+                    return Error(Invalid(i))
+                }
+            }
+        }
+        return Ok(i)
+    }
+    let classes = view SET_MAP
     while i < end {
         let b = data[i]
         if classes[b] & mask != 0 {
@@ -342,6 +419,70 @@ fn scan_part(
     Ok(i)
 }
 
+fn scan_reg_name(data: Bytes, start: u64, end: u64) -> Result[u64, Error] noalloc {
+    let mut i = start
+    if end - i >= 16 {
+        let low: Simd[u8, 16] = simd.from(SET_NIBBLES[REG_NAME_ROW])
+        while end - i >= 32 {
+            let bad = outside32(list.lanes(data, i), low)
+            if bad == 0 {
+                i += 32
+                continue
+            }
+            i += int.widen(int.trailing_zeros(bad))
+            if data[i] != b'%' {
+                return Ok(i)
+            }
+            let _ = escaped(data, i, end)?
+            i += 3
+        }
+        while end - i >= 16 {
+            let bad = outside(list.lanes(data, i), low)
+            if bad == 0 {
+                i += 16
+                continue
+            }
+            i += int.widen(int.trailing_zeros(bad))
+            if data[i] != b'%' {
+                return Ok(i)
+            }
+            let _ = escaped(data, i, end)?
+            i += 3
+        }
+        if i < end {
+            let tail_at = end - 16
+            let tail_bad = outside(list.lanes(data, tail_at), low)
+            while i < end {
+                let bad = tail_bad >> (i - tail_at)
+                if bad == 0 {
+                    return Ok(end)
+                }
+                i += int.widen(int.trailing_zeros(bad))
+                if data[i] != b'%' {
+                    return Ok(i)
+                }
+                let _ = escaped(data, i, end)?
+                i += 3
+            }
+        }
+        return Ok(i)
+    }
+    let classes = view SET_MAP
+    let mask = set_bit(UserInfo)
+    while i < end {
+        let b = data[i]
+        if b != b':' && classes[b] & mask != 0 {
+            i += 1
+        } else if b == b'%' {
+            let _ = escaped(data, i, end)?
+            i += 3
+        } else {
+            break
+        }
+    }
+    Ok(i)
+}
+
 fn digits_port(data: Bytes, s: http1.Span) -> Result[u16, Error] noalloc {
     match int.parse_decimal_span(data, s.start, s.end, 65535) {
         Ok(value) => Ok(int.narrow(value)),
@@ -350,83 +491,54 @@ fn digits_port(data: Bytes, s: http1.Span) -> Result[u16, Error] noalloc {
     }
 }
 
-fn parse_authority(
+fn is_authority_end(data: Bytes, i: u64, text_end: u64) -> bool noalloc {
+    i == text_end || data[i] == b'/' || data[i] == b'?' || data[i] == b'#'
+}
+
+fn scan_port_digits(data: Bytes, start: u64, text_end: u64) -> (u64, bool) noalloc {
+    let mut j = start
+    let mut acc: u64 = 0
+    let mut overflow = false
+    while j < text_end {
+        let d = int.wrapping_sub(data[j], b'0')
+        if d > 9 {
+            break
+        }
+        if !overflow {
+            acc = acc * 10 + int.widen(d)
+            if acc > 65535 {
+                overflow = true
+            }
+        }
+        j += 1
+    }
+    (j, overflow)
+}
+
+fn parse_ip6_authority(
     text: String,
-    start: u64,
+    data: Bytes,
+    userinfo: Option[http1.Span],
+    host_start: u64,
     text_end: u64,
 ) -> Result[(Option[http1.Span], Host, Option[http1.Span], u64), Error] noalloc {
-    let data = string.as_bytes(text)
-    // Until the first @, a colon can belong to userinfo or introduce a port.
-    let may_have_user = start < text_end && data[start] != b'['
-    let (end, first_at) = if text_end - start < 16 {
-        let mut first_at: Option[u64] = None
-        let mut end = start
-        while end < text_end && data[end] != b'/' && data[end] != b'?' && data[end] != b'#' {
-            if may_have_user && first_at == None && data[end] == b'@' {
-                first_at = Some(end)
-            }
-            end += 1
-        }
-        (end, first_at)
-    } else if may_have_user {
-        match find_delim4(data, start, text_end, b'@', b'/', b'?', b'#') {
-            None => (text_end, None),
-            Some(at) if data[at] == b'@' => {
-                let end = match find_delim3(data, at + 1, text_end, b'/', b'?', b'#') {
-                    Some(end) => end,
-                    None => text_end,
-                }
-                (end, Some(at))
-            },
-            Some(end) => (end, None),
-        }
-    } else {
-        let end = match find_delim3(data, start, text_end, b'/', b'?', b'#') {
-            Some(end) => end,
-            None => text_end,
-        }
-        (end, None)
+    let end = match find_delim3(data, host_start, text_end, b'/', b'?', b'#') {
+        Some(end) => end,
+        None => text_end,
     }
-    let mut userinfo: Option[http1.Span] = None
-    let mut host_start = start
-    if let Some(at) = first_at {
-        let _ = scan_part(data, start, at, UserInfo, false)?
-        userinfo = Some(span(start, at))
-        host_start = at + 1
+    let literal_start = host_start + 1
+    let mut close = literal_start
+    while close < end && data[close] != b']' {
+        close += 1
     }
-    let mut i = host_start
-    let host = if i < end && data[i] == b'[' {
-        let literal_start = i + 1
-        let mut close = literal_start
-        while close < end && data[close] != b']' {
-            close += 1
-        }
-        match net.parse_ip(string.slice(text, literal_start, close)) {
-            Ok(V6(_, _, _, _, _, _, _, _)) => if close == end {
-                return Error(Invalid(close))
-            },
-            Ok(V4(_, _, _, _)) => return Error(Invalid(close)),
-            Error(Invalid(relative)) => return Error(Invalid(literal_start + relative)),
-        }
-        i = close + 1
-        Ip6(span(literal_start, close))
-    } else {
-        // A reg-name accepts the userinfo bytes except ':' which starts the port.
-        let classes = view SET_MAP
-        let mask = set_bit(UserInfo)
-        while i < end && data[i] != b':' {
-            let b = data[i]
-            if classes[b] & mask != 0 {
-                i += 1
-            } else if b == b'%' {
-                let _ = escaped(data, i, end)?
-                i += 3
-            } else {
-                return Error(Invalid(i))
-            }
-        }
-        Name(span(host_start, i))
+    match net.parse_ip(string.slice(text, literal_start, close)) {
+        Ok(V6(_, _, _, _, _, _, _, _)) => if close == end {
+            return Error(Invalid(close))
+        },
+        Ok(V4(_, _, _, _)) => return Error(Invalid(close)),
+        Error(Invalid(relative)) => return Error(Invalid(literal_start + relative)),
     }
+    let i = close + 1
     let mut port: Option[http1.Span] = None
     if i < end {
         if data[i] != b':' {
@@ -436,7 +548,84 @@ fn parse_authority(
         let _ = digits_port(data, s)?
         port = Some(s)
     }
-    Ok((userinfo, host, port, end))
+    Ok((userinfo, Ip6(span(literal_start, close)), port, end))
+}
+
+fn parse_host_after_user(
+    text: String,
+    data: Bytes,
+    userinfo: http1.Span,
+    host_start: u64,
+    text_end: u64,
+) -> Result[(Option[http1.Span], Host, Option[http1.Span], u64), Error] noalloc {
+    if host_start < text_end && data[host_start] == b'[' {
+        return parse_ip6_authority(text, data, Some(userinfo), host_start, text_end)
+    }
+    let i = scan_reg_name(data, host_start, text_end)?
+    if is_authority_end(data, i, text_end) {
+        return Ok((Some(userinfo), Name(span(host_start, i)), None, i))
+    }
+    if data[i] == b':' {
+        let port_start = i + 1
+        let (j, overflow) = scan_port_digits(data, port_start, text_end)
+        if is_authority_end(data, j, text_end) {
+            if overflow {
+                return Error(Invalid(port_start))
+            }
+            return Ok((Some(userinfo), Name(span(host_start, i)), Some(span(port_start, j)), j))
+        }
+        let end = match find_delim3(data, j, text_end, b'/', b'?', b'#') {
+            Some(end) => end,
+            None => text_end,
+        }
+        let _ = digits_port(data, span(port_start, end))?
+    }
+    Error(Invalid(i))
+}
+
+fn parse_authority(
+    text: String,
+    start: u64,
+    text_end: u64,
+) -> Result[(Option[http1.Span], Host, Option[http1.Span], u64), Error] noalloc {
+    let data = string.as_bytes(text)
+    // Until the first @, a colon can belong to userinfo or introduce a port.
+    if start < text_end && data[start] == b'[' {
+        return parse_ip6_authority(text, data, None, start, text_end)
+    }
+    let i = scan_reg_name(data, start, text_end)?
+    if is_authority_end(data, i, text_end) {
+        return Ok((None, Name(span(start, i)), None, i))
+    }
+    if data[i] == b'@' {
+        return parse_host_after_user(text, data, span(start, i), i + 1, text_end)
+    }
+    if data[i] == b':' {
+        let port_start = i + 1
+        let (j, overflow) = scan_port_digits(data, port_start, text_end)
+        if is_authority_end(data, j, text_end) {
+            if overflow {
+                return Error(Invalid(port_start))
+            }
+            return Ok((None, Name(span(start, i)), Some(span(port_start, j)), j))
+        }
+        if data[j] == b'@' {
+            return parse_host_after_user(text, data, span(start, j), j + 1, text_end)
+        }
+        match find_delim4(data, j, text_end, b'@', b'/', b'?', b'#') {
+            Some(at) if data[at] == b'@' => {
+                let _ = scan_part(data, j, at, UserInfo, false)?
+                return parse_host_after_user(text, data, span(start, at), at + 1, text_end)
+            },
+            Some(end) => {
+                let _ = digits_port(data, span(port_start, end))?
+            },
+            None => {
+                let _ = digits_port(data, span(port_start, text_end))?
+            },
+        }
+    }
+    Error(Invalid(i))
 }
 
 /// Parses an RFC 3986 URI-reference. Components keep their raw bytes and
@@ -447,37 +636,53 @@ pub fn parse(text: String) -> Result[Uri, Error] noalloc {
     let end = list.len(data)
     let mut i: u64 = 0
     let mut scheme: Option[http1.Span] = None
-    let mut scheme_possible = end > 0 && int.is_ascii_alpha(data[0])
     let classes = view SET_MAP
-    let mask = set_bit(Segment)
-    while i < end {
-        let b = data[i]
-        if b == b'/' || b == b'?' || b == b'#' {
-            break
+    if end > 0 && int.is_ascii_alpha(data[0]) {
+        i = 1
+        while i < end && classes[data[i]] & SCHEME_BIT != 0 {
+            i += 1
         }
-        if b == b':' {
-            if !scheme_possible {
-                return Error(Invalid(i))
-            }
+        if i < end && data[i] == b':' {
             scheme = Some(span(0, i))
             i += 1
-            break
+        } else if i < end && data[i] != b'/' && data[i] != b'?' && data[i] != b'#' {
+            let mask = set_bit(Segment)
+            while i < end {
+                let b = data[i]
+                if b == b'/' || b == b'?' || b == b'#' {
+                    break
+                }
+                if b == b':' {
+                    return Error(Invalid(i))
+                }
+                if b == b'%' {
+                    let _ = escaped(data, i, end)?
+                    i += 3
+                } else if classes[b] & mask != 0 {
+                    i += 1
+                } else {
+                    return Error(Invalid(i))
+                }
+            }
         }
-        scheme_possible = scheme_possible
-            && (
-                int.is_ascii_alpha(b)
-                    || int.is_ascii_digit(b)
-                    || b == b'+'
-                    || b == b'-'
-                    || b == b'.'
-            )
-        if b == b'%' {
-            let _ = escaped(data, i, end)?
-            i += 3
-        } else if classes[b] & mask != 0 {
-            i += 1
-        } else {
-            return Error(Invalid(i))
+    } else if end > 0 && data[0] != b'/' && data[0] != b'?' && data[0] != b'#' {
+        let mask = set_bit(Segment)
+        while i < end {
+            let b = data[i]
+            if b == b'/' || b == b'?' || b == b'#' {
+                break
+            }
+            if b == b':' {
+                return Error(Invalid(i))
+            }
+            if b == b'%' {
+                let _ = escaped(data, i, end)?
+                i += 3
+            } else if classes[b] & mask != 0 {
+                i += 1
+            } else {
+                return Error(Invalid(i))
+            }
         }
     }
     let mut path_start: u64 = if scheme == None {
