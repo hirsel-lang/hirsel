@@ -409,7 +409,7 @@ fn parked_wire_service_bytes(seat_bytes: u64, calls: u64) -> u64 {
         + option.unwrap(charge.boxed(bytes[WireJoinWait]))
 }
 
-pub fn serving_bytes(c: WireConfig, owners: u64) -> Result[u64, Capacity] {
+pub fn serving_bytes(c: WireConfig, owners: u64) -> Result[u64, StartError] {
     let parked = parked_wire_service_bytes(
         bytes[Option[ParkedWireService[()]]],
         bytes[WireCallState[()]],
@@ -501,7 +501,7 @@ fn place_wire_serving_bytes[G: send](
     supplied: Option[Wire[G]],
     sockets: bool,
     links: bool,
-) -> Result[u64, Capacity] {
+) -> Result[u64, StartError] {
     let parked = parked_wire_service_bytes(
         bytes[Option[ParkedWireService[G]]],
         bytes[WireCallState[G]],
@@ -517,14 +517,13 @@ fn place_wire_serving_bytes[G: send](
         sockets,
     )?
     if links {
-        add_place_bytes(
-            serving,
-            link_transport_bytes(
-                owners,
-                c.socket.max_frame,
-                option.is_some(wire_admission(admission)),
-            )?,
+        let transport = link_transport_bytes(
+            owners,
+            c.socket.max_frame,
+            option.is_some(wire_admission(admission)),
         )
+            ?=> hosting_shortage
+        Ok(add_place_bytes(serving, transport) ?=> hosting_shortage)
     } else {
         Ok(serving)
     }
@@ -598,6 +597,36 @@ fn opening_bytes(c: WireConfig, owners: u64, service: u64) -> Result[u64, Capaci
     )
 }
 
+fn session_peak_bytes(c: WireConfig, owner_bytes: u64) -> Option[u64] noalloc {
+    let frame = c.socket.max_frame
+    let frame_round = int.checked_add(frame, 14u64)?
+    let rounded = charge.round(frame_round)?
+    let frames = int.checked_mul(6u64, frame)?
+    let job_fixed = int.checked_add(frames, 32768u64)?
+    let job = int.checked_add(c.n_service, job_fixed)?
+    let fixed_pool = int.checked_add(int.checked_add(c.budget, rounded)?, job)?
+    let fixed = int.checked_add(fixed_pool, c.n_granted)?
+    int.checked_add(fixed, owner_bytes)
+}
+
+fn session_ceiling_bound_for(
+    setting: String,
+    value: u64,
+    c: WireConfig,
+    owner_bytes: u64,
+    ceiling: u64,
+) -> Bound {
+    let name = match session_peak_bytes(c, owner_bytes) {
+        Some(peak) => "\(setting) (session peak \(peak) bytes)",
+        None => "\(setting) (session peak overflows u64)",
+    }
+    Bound(name: take name, value: value, limit: ceiling)
+}
+
+fn session_ceiling_bound(setting: String, value: u64, c: WireConfig, owner_bytes: u64) -> Bound {
+    session_ceiling_bound_for(setting, value, c, owner_bytes, c.wire_session_ceiling)
+}
+
 fn room_serving_bytes(
     c: WireConfig,
     service_bytes: u64,
@@ -607,22 +636,57 @@ fn room_serving_bytes(
     admission: Option[AdmissionPlan],
     bind_term: u64,
     sockets: bool,
-) -> Result[u64, Capacity] {
+) -> Result[u64, StartError] {
     if c.n_granted > c.wire_session_ceiling {
-        return Error(Capacity(requested: c.n_granted, available: c.wire_session_ceiling))
+        return Error(Exceeds(session_ceiling_bound(
+            "session.n_granted",
+            c.n_granted,
+            c,
+            rooms.sizing.owner_bytes,
+        )))
     }
     if owners > WIRE_OWNER_LIMIT {
-        return Error(Capacity(requested: owners, available: WIRE_OWNER_LIMIT))
+        return Error(Exceeds(Bound(name: "max_sessions", value: owners, limit: WIRE_OWNER_LIMIT)))
     }
     if bind_term > c.wire_session_ceiling {
-        return Error(Capacity(requested: bind_term, available: c.wire_session_ceiling))
+        return Error(Exceeds(session_ceiling_bound(
+            "wire.bind_bytes",
+            bind_term,
+            c,
+            rooms.sizing.owner_bytes,
+        )))
     }
     if let Some(make) = rooms.hooks {
         let hooks = make()
         if let Some(short) = (hooks.shortage)(rooms, c, owners) {
-            return Error(Capacity(requested: short.value, available: short.limit))
+            return Error(Exceeds(short))
         }
     }
+    Ok(
+        room_serving_capacity_bytes(
+            c,
+            service_bytes,
+            parked_service,
+            owners,
+            rooms,
+            admission,
+            bind_term,
+            sockets,
+        )
+            ?=> hosting_shortage,
+    )
+}
+
+fn room_serving_capacity_bytes(
+    c: WireConfig,
+    service_bytes: u64,
+    parked_service: Option[u64],
+    owners: u64,
+    rooms: RoomPlan,
+    admission: Option[AdmissionPlan],
+    bind_term: u64,
+    sockets: bool,
+) -> Result[u64, Capacity] {
     let Some(service) = charge.boxed(service_bytes) else {
         return Error(Capacity(requested: service_bytes, available: 18446744073709551608u64))
     }
@@ -777,27 +841,24 @@ fn shaped_wire_bytes[G: send, H: shareable + inert + send, S: send, A: send](
         operator.admission(settings),
     )?
     let transfer_bytes = host_transfer_bytes(p.backing, p.sizes) ?=> hosting_shortage
-    Ok(
-        operate_reservation(
-            p.grants,
-            p.wire,
-            app_bytes,
-            p.max_sessions,
-            listen_sockets(p.listen),
-            !startup.hosted && plain_dial_config(p),
-            startup.hosted,
-            startup.links,
-            startup.calls,
-            n_place,
-            transfer_bytes,
-            claims,
-            rooms,
-            admission,
-            wire_config,
-            n_publisher,
-            floor_park(p.backing, p.sizes),
-        )
-            ?=> hosting_shortage,
+    operate_reservation(
+        p.grants,
+        p.wire,
+        app_bytes,
+        p.max_sessions,
+        listen_sockets(p.listen),
+        !startup.hosted && plain_dial_config(p),
+        startup.hosted,
+        startup.links,
+        startup.calls,
+        n_place,
+        transfer_bytes,
+        claims,
+        rooms,
+        admission,
+        wire_config,
+        n_publisher,
+        floor_park(p.backing, p.sizes),
     )
 }
 
@@ -873,9 +934,9 @@ fn operate_reservation[G: send, H: shareable + inert + send, S: send](
     wire_config: WireConfig,
     n_publisher: u64,
     park: bool,
-) -> Result[u64, Capacity] {
-    let head = head_bytes(n_publisher, grants, rooms, supplied, park)?
-    let funded_head = add_place_bytes(head, claims)?
+) -> Result[u64, StartError] {
+    let head = head_bytes(n_publisher, grants, rooms, supplied, park) ?=> hosting_shortage
+    let funded_head = add_place_bytes(head, claims) ?=> hosting_shortage
     let serving = place_wire_serving_bytes(
         wire_config,
         sessions,
@@ -891,16 +952,18 @@ fn operate_reservation[G: send, H: shareable + inert + send, S: send](
         n_place,
         sessions,
         wire_owner_bind_bytes(supplied),
-    )?
-    let serving_total = add_place_bytes(serving, serve_unit_overhead)?
-    let tasks = add_place_bytes(funded_head, serving_total)?
-    let local = add_place_bytes(tasks, app_bytes)?
-    let operating = add_place_bytes(local, call_reserve)?
+    )
+        ?=> hosting_shortage
+    let serving_total = add_place_bytes(serving, serve_unit_overhead) ?=> hosting_shortage
+    let tasks = add_place_bytes(funded_head, serving_total) ?=> hosting_shortage
+    let local = add_place_bytes(tasks, app_bytes) ?=> hosting_shortage
+    let operating = add_place_bytes(local, call_reserve) ?=> hosting_shortage
     let hosted = add_place_bytes(
         operating,
-        host_control_bytes(n_place, host_control, transfer_bytes)?,
-    )?
-    add_place_bytes(hosted, OPERATE_OWN_BYTES)
+        host_control_bytes(n_place, host_control, transfer_bytes) ?=> hosting_shortage,
+    )
+        ?=> hosting_shortage
+    Ok(add_place_bytes(hosted, OPERATE_OWN_BYTES) ?=> hosting_shortage)
 }
 
 fn host_transfer_bytes(backing: Backing, sizes: store.Settings) -> Result[u64, Capacity] {
@@ -1246,8 +1309,7 @@ fn reserve_store_for_place[G: send, H: shareable + inert + send, S: send, A: sen
             wire_config,
             n_publisher,
             park,
-        )
-            ?=> hosting_shortage
+        )?
         let (
             take options,
             share,

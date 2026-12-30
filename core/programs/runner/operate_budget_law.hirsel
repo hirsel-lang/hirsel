@@ -2214,7 +2214,7 @@ fn serving_budget_charges_each_service_byte_and_refuses_overflow() {
             let quote = scoped fn(
                 c: WireConfig,
                 a: Option[AdmissionPlan],
-            ) -> Result[u64, Capacity] {
+            ) -> Result[u64, StartError] {
                 room_serving_bytes(
                     c,
                     bytes[WireSession[()]],
@@ -2241,7 +2241,7 @@ fn serving_budget_charges_each_service_byte_and_refuses_overflow() {
                     assert(result.unwrap(quote(cfg, admission)) == base + n)
                 }
                 cfg.n_service += 1u64
-                let Error(short) = quote(cfg, admission) else {
+                let Error(Full(short)) = quote(cfg, admission) else {
                     fail("a service reservation overflowed")
                 }
                 assert(short.requested > short.available)
@@ -2265,4 +2265,152 @@ fn serving_budget_charges_each_service_byte_and_refuses_overflow() {
             )))
         }
     }
+}
+
+fn ceiling_law_bind(_credential: Bytes) -> Result[BindAnswer[BoundCaller], BindRefusal] waits {
+    Ok(Anonymous)
+}
+
+@test
+fn session_ceiling_refusal_names_responsible_setting_and_peak(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    for ceiling in [WIRE_SESSION_CEILING, 8388608u64] {
+        let mut wire = wire_defaults(1048576u64, std.http_origin.native_origin())
+        wire.wire_session_ceiling = ceiling
+        wire.n_pool = 134217728u64
+        let quote = scoped fn(
+            w: WireConfig,
+            owners: u64,
+            bind_term: u64,
+        ) -> Result[u64, StartError] {
+            room_serving_bytes(
+                w,
+                bytes[WireSession[()]],
+                None,
+                owners,
+                no_rooms(),
+                None,
+                bind_term,
+                true,
+            )
+        }
+
+        wire.n_granted = ceiling
+        if let Error(problem) = quote(wire, 1u64, 0u64) {
+            return Error("n_granted at ceiling \(ceiling) refused: \(start_text(problem))")
+        }
+        wire.n_granted = ceiling + 1u64
+        let Error(ng_err) = quote(wire, 1u64, 0u64) else {
+            return Error("n_granted one byte over ceiling \(ceiling) was accepted")
+        }
+        let Exceeds(Bound(name: ng_name, value: ng_value, limit: ng_limit)) = view ng_err else {
+            return Error("expected Exceeds for n_granted, got: \(start_text(ng_err))")
+        }
+        let ng_peak = option.unwrap(session_peak_bytes(wire, 0u64))
+        let ng_text = start_text(ng_err)
+        if ng_value != ceiling + 1u64
+            || ng_limit != ceiling
+            || !string.starts_with(ng_name, "session.n_granted")
+            || option.is_none(string.find(ng_text, 0u64, "session.n_granted"))
+            || option.is_none(string.find(ng_text, 0u64, "place.wire_session_ceiling"))
+            || option.is_none(string.find(ng_text, 0u64, "\(ceiling + 1u64) bytes"))
+            || option.is_none(string.find(ng_text, 0u64, "(\(ceiling) bytes)"))
+            || option.is_none(string.find(ng_text, 0u64, "session peak \(ng_peak) bytes"))
+            || option.is_some(string.find(ng_text, 0u64, "build.root_limit"))
+            || option.is_some(string.find(ng_text, 0u64, " to at least ")) {
+            return Error("unexpected n_granted refusal text: \(ng_text)")
+        }
+
+        wire.n_granted = 0u64
+        if let Error(problem) = quote(wire, 1u64, ceiling) {
+            return Error("bind_term at ceiling \(ceiling) refused: \(start_text(problem))")
+        }
+        let Error(bind_err) = quote(wire, 1u64, ceiling + 1u64) else {
+            return Error("bind_term one byte over ceiling \(ceiling) was accepted")
+        }
+        let Exceeds(
+            Bound(name: bind_name, value: bind_value, limit: bind_limit),
+        ) = view bind_err else {
+            return Error("expected Exceeds for bind_term, got: \(start_text(bind_err))")
+        }
+        let bind_peak = option.unwrap(session_peak_bytes(wire, 0u64))
+        let bind_text = start_text(bind_err)
+        if bind_value != ceiling + 1u64
+            || bind_limit != ceiling
+            || !string.starts_with(bind_name, "wire.bind_bytes")
+            || option.is_none(string.find(bind_text, 0u64, "wire.bind_bytes"))
+            || option.is_none(string.find(bind_text, 0u64, "place.wire_session_ceiling"))
+            || option.is_none(string.find(bind_text, 0u64, "\(ceiling + 1u64) bytes"))
+            || option.is_none(string.find(bind_text, 0u64, "(\(ceiling) bytes)"))
+            || option.is_none(string.find(bind_text, 0u64, "session peak \(bind_peak) bytes"))
+            || option.is_some(string.find(bind_text, 0u64, "build.root_limit"))
+            || option.is_some(string.find(bind_text, 0u64, " to at least ")) {
+            return Error("unexpected bind_term refusal text: \(bind_text)")
+        }
+
+        if let Error(problem) = quote(wire, WIRE_OWNER_LIMIT, 0u64) {
+            return Error("owners at WIRE_OWNER_LIMIT refused: \(start_text(problem))")
+        }
+        let Error(owner_err) = quote(wire, WIRE_OWNER_LIMIT + 1u64, 0u64) else {
+            return Error("owners over WIRE_OWNER_LIMIT was accepted")
+        }
+        let Exceeds(
+            Bound(name: owner_name, value: owner_value, limit: owner_limit),
+        ) = view owner_err else {
+            return Error("expected Exceeds for max_sessions, got: \(start_text(owner_err))")
+        }
+        let owner_text = start_text(owner_err)
+        if owner_name != "max_sessions"
+            || owner_value != WIRE_OWNER_LIMIT + 1u64
+            || owner_limit != WIRE_OWNER_LIMIT
+            || option.is_some(string.find(owner_text, 0u64, "build.root_limit")) {
+            return Error("unexpected max_sessions refusal text: \(owner_text)")
+        }
+    }
+
+    let mut cfg = budget_config(memory_backing(), c, r, tasks, n, trace_sink)
+    cfg.session = wire_defaults(1048576u64, std.http_origin.native_origin())
+    cfg.session.n_pool = 134217728u64
+    cfg.session.n_granted = 33554432u64
+    let Error(op_err) = operate_bytes(cfg) else {
+        return Error("operate_bytes accepted over-ceiling n_granted")
+    }
+    let Error(task_err) = operate_task_bytes(cfg) else {
+        return Error("operate_task_bytes accepted over-ceiling n_granted")
+    }
+    let expected_peak = option.unwrap(session_peak_bytes(cfg.session, 0u64))
+    let expected_text = "place: session.n_granted (session peak \(expected_peak) bytes) is \(cfg.session.n_granted) bytes, above place.wire_session_ceiling (\(cfg.session.wire_session_ceiling) bytes)"
+    if start_text(op_err) != expected_text || start_text(task_err) != expected_text {
+        return Error(
+            "expected \(expected_text), got op=\(start_text(op_err)) task=\(start_text(task_err))",
+        )
+    }
+    let PlaceRefused(hosted_line) = place_open_refusal(op_err) else {
+        return Error("expected PlaceRefused for over-ceiling n_granted")
+    }
+    if hosted_line != expected_text {
+        return Error("expected hosted refusal \(expected_text), got \(hosted_line)")
+    }
+
+    let mut bind_cfg = budget_config(memory_backing(), c, r, tasks, n, trace_sink)
+    bind_cfg.session = wire_defaults(1048576u64, std.http_origin.native_origin())
+    let bind_at_ceiling = bind_cfg.session.wire_session_ceiling - BIND_CHILD_OVERHEAD_BYTES
+    bind_cfg.wire = Some(wire_plain(code.describe(ceiling_law_bind), bind_at_ceiling, 1000u64))
+    let _ = operate_bytes(bind_cfg) ?=> |e| start_text(e)
+    bind_cfg
+        .wire = Some(wire_plain(code.describe(ceiling_law_bind), bind_at_ceiling + 1u64, 1000u64))
+    let Error(bind_op_err) = operate_bytes(bind_cfg) else {
+        return Error("operate_bytes accepted over-ceiling wire.bind_bytes")
+    }
+    let expected_bind_peak = option.unwrap(session_peak_bytes(bind_cfg.session, 0u64))
+    let expected_bind_text = "place: wire.bind_bytes (session peak \(expected_bind_peak) bytes) is \(bind_cfg.session.wire_session_ceiling + 1u64) bytes, above place.wire_session_ceiling (\(bind_cfg.session.wire_session_ceiling) bytes)"
+    if start_text(bind_op_err) != expected_bind_text {
+        return Error("expected \(expected_bind_text), got \(start_text(bind_op_err))")
+    }
+    Ok(())
 }
