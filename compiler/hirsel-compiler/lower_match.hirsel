@@ -357,12 +357,17 @@ type TestedKeys: plain {
     holds: bool
 }
 
+// Where a test goes: along an edge, or as block `block` ends once it chose `value` for `result`.
+type TestedWay: plain =
+    Along(ir.EdgeId)
+    | Choosing(block: u64, result: ir.ValueId, value: ir.ValueId)
+
 type KeyTested: plain {
     keys: TestedKeys,
     // The block that looks a word up in a mask once this one found it in range, or `PR_NONE`.
     then: u64,
-    hit: ir.EdgeId,
-    miss: ir.EdgeId
+    hit: TestedWay,
+    miss: TestedWay
 }
 
 // The words up to `hi` from `lo` that an order test holds on, or fails on.
@@ -530,7 +535,7 @@ fn places_of(b: ir.Body, defs: List[u64], x: ir.ValueId, most: u64, mask: u64) -
     )
 }
 
-fn turned_keys(keys: TestedKeys, hit: ir.EdgeId, miss: ir.EdgeId) -> KeyTested {
+fn turned_keys(keys: TestedKeys, hit: TestedWay, miss: TestedWay) -> KeyTested {
     if keys.holds {
         KeyTested(keys: keys, then: PR_NONE, hit: hit, miss: miss)
     } else {
@@ -561,11 +566,11 @@ fn mask_tested(b: ir.Body, f: PrFlow, defs: List[u64], t: u64) -> Option[KeyTest
         return None
     }
     let mask = mask_at(b, defs, place, x)?
-    if !alike_ways(b, miss, n) || !only_tests(b, then) {
+    if !alike_ways(b, miss, n) || !only_tests(b, defs, then, None) {
         return None
     }
     let keys = places_of(b, defs, x, most, mask)
-    Some(KeyTested(keys: keys, then: then, hit: hit, miss: n))
+    Some(KeyTested(keys: keys, then: then, hit: Along(hit), miss: Along(n)))
 }
 
 fn key_tested(b: ir.Body, f: PrFlow, defs: List[u64], t: u64) -> Option[KeyTested] {
@@ -576,12 +581,76 @@ fn key_tested(b: ir.Body, f: PrFlow, defs: List[u64], t: u64) -> Option[KeyTeste
         return None
     }
     let keys = tested_keys(b, defs, v)?
-    Some(turned_keys(keys, y, n))
+    Some(turned_keys(keys, Along(y), Along(n)))
+}
+
+// The block that ends the work of `t`, past empty ones that only one block reaches, and the words
+// it hands on.
+fn hands_words(b: ir.Body, f: PrFlow, t: u64) -> Option[(u64, ir.Range)] {
+    let mut at = t
+    for _ in 0u64 .. 4 {
+        let e = match b.blocks[at].term {
+            ir.Jump(e) => e,
+            ir.Return(r) => return Some((at, r)),
+            ir.Branch(..) | ir.Switch(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {
+                return None
+            }
+        }
+        let row = b.edges[int.widen(e.id)]
+        let next: u64 = int.widen(row.target.id)
+        if row.args.len != 0 {
+            return Some((at, row.args))
+        }
+        if next == 0
+            || f.exc[next]
+            || list.len(f.preds[next]) != 1
+            || b.blocks[next].insts.len != 0
+            || b.blocks[next].params.len != 0 {
+            return None
+        }
+        at = next
+    }
+    None
+}
+
+// The test that block `t` ends with by choosing one word it hands on.
+fn key_chosen(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    mut uses: List[u64],
+    t: u64,
+) -> Option[KeyTested] {
+    let (last, args) = hands_words(b, f, t)?
+    let insts = b.blocks[t].insts
+    for i in int.widen(args.start) .. ir.end(args) {
+        let v = b.pool[i]
+        let k = defs[ir.value_name(v)]
+        if k == PR_NONE || k < int.widen(insts.start) || k >= ir.end(insts) {
+            continue
+        }
+        let Some((test, yes, no)) = rw_select(b, k) else {
+            continue
+        }
+        if list.is_empty(uses) {
+            uses = pr_uses(b)
+        }
+        if uses[ir.value_name(v)] != 1 {
+            return None
+        }
+        let keys = tested_keys(b, defs, test)?
+        return Some(turned_keys(
+            keys,
+            Choosing(block: last, result: v, value: yes),
+            Choosing(block: last, result: v, value: no),
+        ))
+    }
+    None
 }
 
 // Whether block `t` does nothing but test, so that its work can be done before the tests ahead
-// of it.
-fn only_tests(b: ir.Body, t: u64) -> bool {
+// of it. `chosen` is the word it chooses.
+fn only_tests(b: ir.Body, defs: List[u64], t: u64, chosen: Option[ir.ValueId]) -> bool {
     let blk = b.blocks[t]
     if blk.params.len != 0 {
         return false
@@ -592,23 +661,56 @@ fn only_tests(b: ir.Body, t: u64) -> bool {
             | ir.Binary(op: ir.Sub | ir.BitAnd | ir.BitOr | ir.Shr, fail: None, ..) = b.insts[k] {
             continue
         }
+        if let Some(v) = chosen && defs[ir.value_name(v)] == k {
+            continue
+        }
         return false
     }
     true
 }
 
-fn equal_ways(b: ir.Body, defs: List[u64], x: ir.EdgeId, y: ir.EdgeId) -> bool {
-    let (l, r) = (b.edges[int.widen(x.id)], b.edges[int.widen(y.id)])
-    if l.target != r.target || l.args.len != r.args.len {
+// The block a way enters, or none when it returns, and what it hands on.
+fn way_end(b: ir.Body, way: TestedWay) -> (u64, ir.Range) {
+    match way {
+        Along(e) => {
+            let row = b.edges[int.widen(e.id)]
+            (int.widen(row.target.id), row.args)
+        }
+        Choosing(block: t, ..) => match b.blocks[t].term {
+            ir.Jump(e) => {
+                let row = b.edges[int.widen(e.id)]
+                (int.widen(row.target.id), row.args)
+            }
+            ir.Return(r) => (PR_NONE, r),
+            ir.Branch(..) | ir.Switch(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {
+                (PR_NONE, ir.Range(start: 0, len: 0))
+            }
+        },
+    }
+}
+
+fn way_word(way: TestedWay, v: ir.ValueId) -> ir.ValueId {
+    if let Choosing(result: r, value: x, ..) = way && r == v {
+        x
+    } else {
+        v
+    }
+}
+
+fn equal_ways(b: ir.Body, defs: List[u64], x: TestedWay, y: TestedWay) -> bool {
+    let (to, args) = way_end(b, x)
+    let (other, rest) = way_end(b, y)
+    if to != other || args.len != rest.len {
         return false
     }
-    for i in 0u64 .. int.widen(l.args.len) {
-        let (v, u) = (b.pool[int.widen(l.args.start) + i], b.pool[int.widen(r.args.start) + i])
-        if v != u {
-            let Some(k) = word_const(b, defs, v) else {
+    for i in 0u64 .. int.widen(args.len) {
+        let l = way_word(x, b.pool[int.widen(args.start) + i])
+        let r = way_word(y, b.pool[int.widen(rest.start) + i])
+        if l != r {
+            let Some(k) = word_const(b, defs, l) else {
                 return false
             }
-            if word_const(b, defs, u) != Some(k) {
+            if word_const(b, defs, r) != Some(k) {
                 return false
             }
         }
@@ -634,11 +736,11 @@ fn switch_pays(
     defs: List[u64],
     keys: List[(u64, u64)],
     tests: List[KeyTested],
-    other: ir.EdgeId,
+    other: TestedWay,
 ) -> bool {
     let sign = 1u64 << 63
     let mut count = 0u64
-    let mut one: Option[ir.EdgeId] = None
+    let mut one: Option[TestedWay] = None
     let mut several = false
     let (mut lo, mut hi) = (int.U64_MAX, 0u64)
     let (mut least, mut most) = (int.U64_MAX, 0u64)
@@ -687,6 +789,7 @@ fn tests_in_turn(
     b: ir.Body,
     f: PrFlow,
     defs: List[u64],
+    mut uses: List[u64],
     mut within: List[bool],
     t: u64,
     first: KeyTested,
@@ -700,7 +803,10 @@ fn tests_in_turn(
         ways_on = 2
     }
     loop {
-        let row = b.edges[int.widen(other.id)]
+        let Along(e) = other else {
+            break
+        }
+        let row = b.edges[int.widen(e.id)]
         let next: u64 = int.widen(row.target.id)
         if row.args.len != 0
             || next == 0
@@ -710,10 +816,18 @@ fn tests_in_turn(
             || list.len(f.preds[next]) != ways_on {
             break
         }
-        let Some(test) = key_tested(b, f, defs, next) else {
+        let mut found = key_tested(b, f, defs, next)
+        if option.is_none(found) {
+            found = key_chosen(b, f, defs, mut uses, next)
+        }
+        let Some(test) = found else {
             break
         }
-        if test.keys.subject != first.keys.subject || !only_tests(b, next) {
+        let chosen = match test.hit {
+            Choosing(result: v, ..) => Some(v),
+            Along(_) => None,
+        }
+        if test.keys.subject != first.keys.subject || !only_tests(b, defs, next, chosen) {
             break
         }
         within[next] = true
@@ -761,12 +875,11 @@ fn switched_way(
     b: ir.Body,
     mut w: ir.Body,
     defs: List[u64],
-    mut made: List[(ir.EdgeId, u64)],
-    way: ir.EdgeId,
+    mut made: List[(TestedWay, u64)],
+    way: TestedWay,
 ) -> ir.EdgeId {
-    let row = b.edges[int.widen(way.id)]
-    let to: u64 = int.widen(row.target.id)
-    if row.args.len == 0 {
+    let (to, args) = way_end(b, way)
+    if let Along(_) = way && args.len == 0 {
         return fresh_edge(mut w, to, [])
     }
     let count = list.len(made)
@@ -777,8 +890,8 @@ fn switched_way(
     }
     let mut ops: List[ir.Inst] = []
     let mut words: List[ir.ValueId] = []
-    for k in int.widen(row.args.start) .. ir.end(row.args) {
-        let v = b.pool[k]
+    for k in int.widen(args.start) .. ir.end(args) {
+        let v = way_word(way, b.pool[k])
         if let Some(bits) = word_const(b, defs, v) {
             let word = match_constant(mut w, mut ops, bits)
             ir.push(mut words, word)
@@ -786,8 +899,12 @@ fn switched_way(
             ir.push(mut words, v)
         }
     }
-    let out = fresh_edge(mut w, to, words)
-    let block = crc_block(mut w, ir.Jump(out))
+    let term = if to == PR_NONE {
+        ir.Return(pk_pool(mut w, words))
+    } else {
+        ir.Jump(fresh_edge(mut w, to, words))
+    }
+    let block = crc_block(mut w, term)
     crc_append(mut w, block, ops, ir.origin(0, false, 0))
     ir.push(mut made, (way, block))
     fresh_edge(mut w, block, [])
@@ -800,6 +917,7 @@ fn switched_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         return None
     }
     let mut defs: List[u64] = []
+    let mut uses: List[u64] = []
     let mut within: List[bool] = []
     let mut changed: Option[ir.Body] = None
     for t in f.order {
@@ -816,7 +934,7 @@ fn switched_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         let Some(first) = key_tested(b, f, defs, t) else {
             continue
         }
-        let (take tests, take blocks) = tests_in_turn(b, f, defs, mut within, t, first)
+        let (take tests, take blocks) = tests_in_turn(b, f, defs, mut uses, mut within, t, first)
         if tests_made(tests) < SWITCHED_SET {
             continue
         }
@@ -834,19 +952,25 @@ fn switched_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         if let Some(mut w) = changed {
             let start = list.len(w.insts)
             for i in 0u64 .. list.len(blocks) {
+                let mut left_out = PR_NONE
+                if let Choosing(result: v, ..) = tests[i].hit {
+                    left_out = defs[ir.value_name(v)]
+                }
                 for from in [blocks[i], tests[i].then] {
                     if from == PR_NONE {
                         continue
                     }
                     let r = b.blocks[from].insts
                     for k in int.widen(r.start) .. ir.end(r) {
-                        ir.push(mut w.insts, b.insts[k])
-                        ir.push(mut w.origins, b.origins[k])
+                        if k != left_out {
+                            ir.push(mut w.insts, b.insts[k])
+                            ir.push(mut w.origins, b.origins[k])
+                        }
                     }
                 }
             }
             w.blocks[t].insts = pk_range(start, list.len(w.insts))
-            let mut made: List[(ir.EdgeId, u64)] = []
+            let mut made: List[(TestedWay, u64)] = []
             let otherwise = switched_way(b, mut w, defs, mut made, other)
             let mut arms: List[ir.Arm] = []
             for (key, i) in keys {
@@ -867,7 +991,69 @@ fn switched_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     Some(keep_reached(done, reached_blocks(done)))
 }
 
-// `b` with its runs of tests as switches.
+// Sends each jump into a block that only hands words on to where that block goes. Arms of nested
+// choices then meet in one place. A loop keeps the blocks that enter and repeat it.
+fn forward_jumps(mut w: ir.Body, f: PrFlow) -> bool {
+    let uses = pr_uses(w)
+    let mut hands_on: List[bool] = []
+    ir.fill(mut hands_on, list.len(w.blocks), false)
+    let mut any = false
+    let mut left = list.len(f.order)
+    while left > 0 {
+        left -= 1
+        let t = f.order[left]
+        let ir.Jump(e) = w.blocks[t].term else {
+            continue
+        }
+        let mut row = w.edges[int.widen(e.id)]
+        let mid: u64 = int.widen(row.target.id)
+        if let ir.Jump(out) = w.blocks[mid].term && hands_on[mid] {
+            let on = w.edges[int.widen(out.id)]
+            let mut args: List[ir.ValueId] = []
+            for k in int.widen(on.args.start) .. ir.end(on.args) {
+                let v = w.pool[k]
+                let i = pr_param_index(w, mid, v)
+                ir.push(
+                    mut args,
+                    if i == PR_NONE {
+                        v
+                    } else {
+                        w.pool[int.widen(row.args.start) + i]
+                    },
+                )
+            }
+            let edge = fresh_edge(mut w, int.widen(on.target.id), args)
+            w.blocks[t].term = ir.Jump(edge)
+            row = w.edges[int.widen(edge.id)]
+            any = true
+        }
+        let blk = w.blocks[t]
+        let to: u64 = int.widen(row.target.id)
+        if t == 0
+            || blk.insts.len != 0
+            || f.exc[t]
+            || w.raises[t] != 0
+            || !list.is_empty(f.headers) && (f.headers[t] || f.headers[to]) {
+            continue
+        }
+        let args = w.edges[int.widen(e.id)].args
+        let mut only = true
+        for k in int.widen(blk.params.start) .. ir.end(blk.params) {
+            let p = w.pool[k]
+            let mut here = 0u64
+            for j in int.widen(args.start) .. ir.end(args) {
+                if w.pool[j] == p {
+                    here += 1
+                }
+            }
+            only = only && uses[ir.value_name(p)] == here
+        }
+        hands_on[t] = only
+    }
+    any
+}
+
+// `b` with its runs of tests as switches, and those that only choose words as tables of them.
 fn switched_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !know_flow(b, mut known) {
         return None
@@ -880,6 +1066,18 @@ fn switched_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if know_flow(w, mut known) {
         if let Some(f) = view known.flow {
             let _ = drop_unused(mut w, f)
+            if forward_jumps(mut w, f) {
+                w = keep_reached(w, reached_blocks(w))
+            }
+        }
+    }
+    if know_flow(w, mut known) {
+        let tables = match view known.flow {
+            Some(f) => match_results(w, f),
+            None => None,
+        }
+        if let Some(take next) = take tables {
+            return Some(take next)
         }
     }
     Some(take w)
