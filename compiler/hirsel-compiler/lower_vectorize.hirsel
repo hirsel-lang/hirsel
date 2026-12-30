@@ -216,6 +216,105 @@ fn lane_stream(
     }
 }
 
+// The parameters of the loop's blocks that hold, on every turn, a word the head was first given,
+// each with its place there. Those of the head come first.
+fn unchanged_words(b: ir.Body, q: Turning) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = ir.empty_list()
+    let head = b.blocks[q.head].params
+    if head.len < 2 {
+        return take out
+    }
+    // The one way into each block, or `PR_NONE` where there are more.
+    let mut way: List[u64] = ir.empty_list()
+    ir.fill(mut way, list.len(b.blocks), PR_NONE)
+    let mut met: List[bool] = ir.empty_list()
+    ir.fill(mut met, list.len(b.blocks), false)
+    for e in 0u64 .. list.len(b.edges) {
+        let to: u64 = int.widen(b.edges[e].target.id)
+        way[to] = if met[to] {
+            PR_NONE
+        } else {
+            e
+        }
+        met[to] = true
+    }
+    let mut before: List[(u64, u64)] = ir.empty_list()
+    for t in q.blocks {
+        if t == q.head || way[t] == PR_NONE {
+            continue
+        }
+        let params = b.blocks[t].params
+        let args = b.edges[way[t]].args
+        for i in 0u64 .. int.widen(params.len) {
+            let to = ir.value_name(b.pool[int.widen(params.start) + i])
+            ir.push(mut before, (to, ir.value_name(b.pool[int.widen(args.start) + i])))
+        }
+    }
+    for i in 0u64 .. int.widen(head.len) {
+        let word = ir.value_name(b.pool[int.widen(head.start) + i])
+        let mut same = true
+        for e in q.back {
+            let next = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + i])
+            same = same && word_before(before, next) == word
+        }
+        if same {
+            ir.push(mut out, (word, i))
+        }
+    }
+    let words = list.len(out)
+    if words != 0 {
+        for (to, from) in before {
+            let first = word_before(before, from)
+            for k in 0u64 .. words {
+                let (word, at) = out[k]
+                if word == first {
+                    ir.push(mut out, (to, at))
+                }
+            }
+        }
+    }
+    take out
+}
+
+fn word_before(before: List[(u64, u64)], v: u64) -> u64 {
+    let mut at = v
+    for _ in 0u64 .. list.len(before) {
+        let mut next = at
+        for (to, from) in before {
+            if to == at {
+                next = from
+                break
+            }
+        }
+        if next == at {
+            break
+        }
+        at = next
+    }
+    at
+}
+
+// Gives those words the names they have before the loop.
+fn hold_unchanged(b: ir.Body, q: Turning, words: List[(u64, u64)], mut g: Front) {
+    let head: u64 = int.widen(b.blocks[q.head].params.start)
+    for (v, at) in words {
+        g.moved[v] = ir.value_name(g.params[at])
+        if v == ir.value_name(b.pool[head + at]) {
+            g.unchanged += 1
+        }
+    }
+}
+
+// Which word the loop starts with goes up by one a turn beside the count.
+fn rises_with(g: Front, v: u64) -> Option[u64] {
+    for word in g.rising {
+        if word.word == v && word.step == 1 {
+            return Some(word.at)
+        }
+    }
+    None
+}
+
 fn lane_index(
     b: ir.Body,
     s: Sums,
@@ -228,6 +327,9 @@ fn lane_index(
 ) -> Result[LaneStream, LaneMiss] {
     if index == c.count {
         return Ok(LaneStream(base: base, shift: PR_NONE, width: width))
+    }
+    if rises_with(g, index) != None {
+        return Ok(LaneStream(base: base, shift: index, width: width))
     }
     if let Some(
         ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: x, right: y, ..),
@@ -825,6 +927,7 @@ fn lane_front(
     let mut settled: List[Option[bool]] = ir.empty_list()
     ir.fill(mut settled, list.len(b.insts), None)
     let mut g = fresh_front(b, q)
+    g.rising = rising_words(b, s, q, c)
     if list.len(q.into) == 1 {
         let known = reached(b, f, s, f.src[q.into[0]], mut g.held)
         g.known = take known
@@ -869,6 +972,7 @@ fn lane_front(
             }
         }
     }
+    hold_unchanged(b, q, unchanged_words(b, q), mut g)
     (take g, take walked)
 }
 
@@ -1785,7 +1889,7 @@ fn lane_plan(
         }
         return Ok((place, lane_fold(b, s, bounds, q, u, c, g, place, read)?))
     }
-    if list.len(g.params) != 1 {
+    if list.len(g.params) != list.len(g.rising) + g.unchanged + 1 {
         return Error(MissStoreCarried)
     }
     if let Some(dst) = fields {
@@ -2203,6 +2307,7 @@ fn lane_base(
     u: Turned,
     stream: LaneStream,
     stride: u64,
+    count_at: u64,
     mut g: Front,
     mut w: ir.Body,
 ) -> u64 {
@@ -2210,7 +2315,11 @@ fn lane_base(
     if stream.shift == PR_NONE {
         return base
     }
-    let at = carry(b, s, u, mut g, mut w, stream.shift)
+    let word = rises_with(g, stream.shift)
+    let at = match word {
+        Some(i) => ir.value_name(g.params[i]),
+        None => carry(b, s, u, mut g, mut w, stream.shift),
+    }
     let top = front_constant(mut w, mut g, PK_ONES / stream.width - 1)
     let last = g.last
     let room = front_word(mut w, mut g, ir.Sub, top, last)
@@ -2218,7 +2327,11 @@ fn lane_base(
     front_less(mut w, mut g, last, top, mut fits)
     front_less(mut w, mut g, at, room, mut fits)
     front_test(mut w, mut g, fits)
-    let scaled = front_word(mut w, mut g, ir.Mul, at, stride)
+    let ahead = match word {
+        Some(_) => front_word(mut w, mut g, ir.Sub, at, ir.value_name(g.params[count_at])),
+        None => at,
+    }
+    let scaled = front_word(mut w, mut g, ir.Mul, ahead, stride)
     front_word(mut w, mut g, ir.Add, base, scaled)
 }
 
@@ -2265,11 +2378,11 @@ fn search_prefix(
         ir.push(mut g.insts, pick)
         stop = ir.value_name(end)
     }
-    let base = lane_base(b, s, u, stream, stride, mut g, mut w)
+    let base = lane_base(b, s, u, stream, stride, 0, mut g, mut w)
     let mut other = PR_NONE
     let mut targets: List[LanePair] = []
     if let Some(source) = scan.mismatch {
-        other = lane_base(b, s, u, source, stride, mut g, mut w)
+        other = lane_base(b, s, u, source, stride, 0, mut g, mut w)
     } else {
         for i in 0u64 .. 3 {
             if scan.needles[i] == PR_NONE {
@@ -2409,7 +2522,7 @@ fn vector_prefix(
     let mut batch = PR_NONE
     let mut seed = PR_NONE
     let stride = front_constant(mut w, mut g, stream.width)
-    let base = lane_base(b, s, u, stream, stride, mut g, mut w)
+    let base = lane_base(b, s, u, stream, stride, c.at, mut g, mut w)
     let mut start: List[ir.ValueId] = [value_of(count)]
     let mut params: List[ir.ValueId] = [fresh_value(mut w)]
     let mut running: List[LanePair] = ir.empty_list()
@@ -2432,12 +2545,12 @@ fn vector_prefix(
         MapLanes(input: BroadcastLane(..) | SameLanes, ..) => None,
     }
     if let Some(source) = second {
-        other = lane_base(b, s, u, source, stride, mut g, mut w)
+        other = lane_base(b, s, u, source, stride, c.at, mut g, mut w)
         if let MapLanes(input: ReadLanes2(a, _) | ReadLanes3(a, _, _), ..) = work {
-            first = lane_base(b, s, u, a, stride, mut g, mut w)
+            first = lane_base(b, s, u, a, stride, c.at, mut g, mut w)
         }
         if let MapLanes(input: ReadLanes3(_, _, z), ..) = work {
-            third = lane_base(b, s, u, z, stride, mut g, mut w)
+            third = lane_base(b, s, u, z, stride, c.at, mut g, mut w)
         }
         let width = if expand {
             2u64
@@ -2475,7 +2588,7 @@ fn vector_prefix(
         }
     }
     if let FoldLanes(input: FoldOther(source), ..) = work {
-        other = lane_base(b, s, u, source, stride, mut g, mut w)
+        other = lane_base(b, s, u, source, stride, c.at, mut g, mut w)
     }
     match work {
         FoldLanes(op: op, ty: ty, input: input) => {
@@ -2579,7 +2692,12 @@ fn vector_prefix(
                 input: ShiftBy(..),
             ) => {}
     }
-    if list.len(g.params) == 2 {
+    let writes = match work {
+        FillLanes(..) | MapLanes(..) => true,
+        FoldLanes(..) | CountLanes(..) | CountBytePair(..) => false,
+    }
+    let beside = writes && !list.is_empty(g.rising)
+    if !writes {
         let identity = front_constant(
             mut w,
             mut g,
@@ -2760,7 +2878,7 @@ fn vector_prefix(
     let mut left = clone(g.params)
     left[c.at] = value_of(next)
     let metered = g.bound != PR_NONE
-    let done = if list.is_empty(running) && !metered {
+    let done = if list.is_empty(running) && !metered && !beside {
         fresh_edge(mut w, g.home, left)
     } else {
         fresh_edge(mut w, turn + 1, ir.empty_list())
@@ -2795,14 +2913,23 @@ fn vector_prefix(
         let result = lane_finish(mut w, mut g, fold, kind, stream.width, initial, running)
         left[pos] = value_of(result)
     }
+    if beside {
+        let turns = front_word(mut w, mut g, ir.Sub, next, count)
+        for word in g.rising {
+            let step = front_constant(mut w, mut g, word.step)
+            let by = front_word(mut w, mut g, ir.Mul, turns, step)
+            let start = ir.value_name(g.params[word.at])
+            left[word.at] = value_of(front_word(mut w, mut g, ir.Add, start, by))
+        }
+    }
     if metered {
         let tail = fresh_edge(mut w, g.home, left)
-        if !list.is_empty(running) {
+        if !list.is_empty(running) || beside {
             let flush = fresh_edge(mut w, list.len(w.blocks) + 1, [])
             close_block(mut w, mut g, ir.Jump(flush))
         }
         settle_turns(mut w, next, count, FixedStep(1), g.origin, tail)
-    } else if !list.is_empty(running) {
+    } else if !list.is_empty(running) || beside {
         let tail = fresh_edge(mut w, g.home, left)
         close_block(mut w, mut g, ir.Jump(tail))
     }
