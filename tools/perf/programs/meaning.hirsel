@@ -16,13 +16,18 @@ pub type Cause: key =
     | Stack
 
 /// An integer is its low bits, a float its IEEE word, a bool 0 or 1. `Kept` is
-/// a resource: the number it reports when cleaned, its kind and its fields.
+/// a resource: the number it reports when cleaned, its kind and its fields. A map
+/// is `Many` pairs of a value and its key. `Shut` is a closure with what it holds,
+/// and `Near` one that reaches the variables around it.
 pub type Value: key =
     Bits(u64)
     | Chars(String)
     | Many(List[Value])
     | Data(u64, List[Value])
     | Kept(u64, u64, List[Value])
+    | Named(u64)
+    | Shut(u64, List[Value])
+    | Near(u64, u64)
     | Gone
 
 pub type Outcome: key = Returns(Value) | Fails(List[Cause])
@@ -62,9 +67,21 @@ type Limit {
     expired: bool,
 }
 
+/// Where a scoped closure finds the variables around it: the slots from `base` to
+/// `top`, then those `up` leads to. Zero leads nowhere.
+type Link: plain {
+    base: u64,
+    top: u64,
+    up: u64,
+}
+
 type Machine {
     slots: List[Slot],
     base: u64,
+    link: u64,
+    links: List[Link],
+    /// The closures made so far, each once.
+    codes: List[tree.Node],
     temps: List[Value],
     chain: List[Cause],
     trace: List[u64],
@@ -103,6 +120,9 @@ pub fn run(p: tree.Program, args: List[u64], relaxed: bool) -> Run {
     let mut m = Machine(
         slots: [],
         base: 0,
+        link: 0,
+        links: [],
+        codes: [],
         temps: [],
         chain: [],
         trace: [],
@@ -220,7 +240,7 @@ fn items(take v: Value) -> List[Value] {
         Many(take xs) => xs,
         Data(_, take xs) => xs,
         Kept(_, _, take xs) => xs,
-        Bits(_) | Chars(_) | Gone => [],
+        Bits(_) | Chars(_) | Named(_) | Shut(..) | Near(..) | Gone => [],
     }
 }
 
@@ -229,7 +249,7 @@ fn part(v: Value, i: u64) -> Value {
         Many(xs) => clone(xs[i]),
         Data(_, xs) => clone(xs[i]),
         Kept(_, _, xs) => clone(xs[i]),
-        Bits(_) | Chars(_) | Gone => Gone,
+        Bits(_) | Chars(_) | Named(_) | Shut(..) | Near(..) | Gone => Gone,
     }
 }
 
@@ -237,7 +257,7 @@ fn count(v: Value) -> u64 {
     match v {
         Many(xs) => list.len(xs),
         Chars(s) => string.byte_len(s),
-        Data(..) | Kept(..) | Bits(_) | Gone => 0,
+        Data(..) | Kept(..) | Bits(_) | Named(_) | Shut(..) | Near(..) | Gone => 0,
     }
 }
 
@@ -252,7 +272,7 @@ fn holds(v: Value) -> bool {
             }
             false
         },
-        Bits(_) | Chars(_) | Gone => false,
+        Bits(_) | Chars(_) | Named(_) | Shut(..) | Near(..) | Gone => false,
     }
 }
 
@@ -268,9 +288,10 @@ fn drop(p: tree.Program, mut m: Machine, take v: Value) -> bool {
             let mut ok = true
             if !c.quiet {
                 note(mut m, CLEANED + id)
-                let around = m.base
+                let around = (m.base, m.link)
                 let temps = list.len(m.temps)
                 m.base = list.len(m.slots)
+                m.link = 0
                 m.cleaning += 1
                 list.push(
                     mut m.slots,
@@ -285,7 +306,8 @@ fn drop(p: tree.Program, mut m: Machine, take v: Value) -> bool {
                     },
                 }
                 m.cleaning -= 1
-                m.base = around
+                m.base = around.0
+                m.link = around.1
             }
             drop_back(p, mut m, take fields) && ok
         },
@@ -297,7 +319,7 @@ fn drop(p: tree.Program, mut m: Machine, take v: Value) -> bool {
             }
             ok
         },
-        Bits(_) | Chars(_) | Gone => true,
+        Bits(_) | Chars(_) | Named(_) | Shut(..) | Near(..) | Gone => true,
     }
 }
 
@@ -356,14 +378,20 @@ fn alone(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
 // ---- places ----
 
 fn slot(m: Machine, id: u64) -> u64 {
-    let mut i = list.len(m.slots)
-    while i > m.base {
-        i -= 1
-        if m.slots[i].id == id {
-            return i
+    let mut at = Link(base: m.base, top: list.len(m.slots), up: m.link)
+    loop {
+        let mut i = at.top
+        while i > at.base {
+            i -= 1
+            if m.slots[i].id == id {
+                return i
+            }
         }
+        if at.up == 0 {
+            fail("a variable the checker let through")
+        }
+        at = m.links[at.up - 1]
     }
-    fail("a variable the checker let through")
 }
 
 fn read(v: Value, steps: List[u64], from: u64) -> Value {
@@ -372,7 +400,7 @@ fn read(v: Value, steps: List[u64], from: u64) -> Value {
     }
     match v {
         Many(xs) | Data(_, xs) | Kept(_, _, xs) => read(xs[steps[from]], steps, from + 1),
-        Bits(_) | Chars(_) | Gone => Gone,
+        Bits(_) | Chars(_) | Named(_) | Shut(..) | Near(..) | Gone => Gone,
     }
 }
 
@@ -384,7 +412,7 @@ fn write(mut v: Value, steps: List[u64], from: u64, take x: Value) -> Value {
         Many(mut xs) => write(mut xs[steps[from]], steps, from + 1, take x),
         Data(_, mut xs) => write(mut xs[steps[from]], steps, from + 1, take x),
         Kept(_, _, mut xs) => write(mut xs[steps[from]], steps, from + 1, take x),
-        Bits(_) | Chars(_) | Gone => Gone,
+        Bits(_) | Chars(_) | Named(_) | Shut(..) | Near(..) | Gone => Gone,
     }
 }
 
@@ -498,9 +526,21 @@ fn operands(
     n: tree.Node,
     looks: u64,
 ) -> Result[List[Value], Flow] {
+    several(p, mut m, n, looks, 0, list.len(n.kids))
+}
+
+/// The operands `from .. to`, the ones below `looks` read in place.
+fn several(
+    p: tree.Program,
+    mut m: Machine,
+    n: tree.Node,
+    looks: u64,
+    from: u64,
+    to: u64,
+) -> Result[List[Value], Flow] {
     let mut out: List[Value] = []
     let mut at: List[u64] = []
-    for i in 0u64 .. list.len(n.kids) {
+    for i in from .. to {
         let flow = if i < looks {
             looked(p, mut m, n.kids[i])
         } else {
@@ -719,53 +759,16 @@ fn eval(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
             Next => Next,
             Back(take v) => Back(take v),
         },
-        tree.Within => match resolve(p, mut m, n.kids[0]) {
-            Ok(take spot) => {
-                let mut at: List[u64] = []
-                for i in 1u64 .. 4 {
-                    match eval(p, mut m, n.kids[i]) {
-                        Go(take v) => list.push(mut at, bits(v)),
-                        Raise => return Raise,
-                        Out(take v) => return Out(take v),
-                        Next => return Next,
-                        Back(take v) => return Back(take v),
-                    }
-                }
-                let (from, to, many) = (at[0], at[1], at[2])
-                let was = load(m, spot)
-                let size = count(was)
-                if from > size || to > size || many > size - std.order.max(from, to) {
-                    return raise(mut m, Bounds)
-                }
-                m.many += 64
-                let mut out: List[Value] = []
-                for i in 0u64 .. size {
-                    list.push(
-                        mut out,
-                        part(
-                            was,
-                            if i >= to && i - to < many {
-                                from + (i - to)
-                            } else {
-                                i
-                            },
-                        ),
-                    )
-                }
-                let _ = store(mut m, spot, Many(take out))
-                go(0)
-            },
-            Error(take f) => f,
-        },
+        tree.Within => copy_within(p, mut m, n),
         tree.For(id) => {
-            let ends = match operands_of(p, mut m, n, 2) {
+            let ends = match several(p, mut m, n, 0, 0, 2) {
                 Ok(take v) => v,
                 Error(take f) => return f,
             }
             let w = scope.width(n.kids[0].ty)
             let mut i = bits(ends[0])
             while words.compare(w, i, bits(ends[1])) < 0 {
-                match pass(p, mut m, n.kids[2], id, Bits(i), true) {
+                match pass(p, mut m, n.kids[2], [Slot(id: id, value: Bits(i), owned: true)]) {
                     Go(_) | Next => {},
                     Raise => return Raise,
                     Out(_) => return go(0),
@@ -778,7 +781,8 @@ fn eval(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
             }
             go(0)
         },
-        tree.Each(id, takes) => each(p, mut m, n, id, takes),
+        tree.Each(id, takes) => each(p, mut m, n, [id], takes),
+        tree.Pairs(k, v, takes) => each(p, mut m, n, [k, v], takes),
         tree.While(most) => {
             let mut turns = 0u64
             loop {
@@ -861,171 +865,33 @@ fn eval(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
         },
         tree.Bound(k) => bounded(p, mut m, n, k),
         tree.Call(i) => {
-            let f = view p.funs[i]
-            let mut spots: List[Option[Spot]] = []
-            let mut args: List[Value] = []
-            let mut at: List[u64] = []
-            for j in 0u64 .. list.len(n.kids) {
-                let flow = match f.params[j].mode {
-                    tree.Give => eval(p, mut m, n.kids[j]),
-                    tree.Look => looked(p, mut m, n.kids[j]),
-                    tree.Lend => match resolve(p, mut m, n.kids[j]) {
-                        Ok(take s) => {
-                            list.push(mut spots, Some(take s))
-                            list.push(mut args, Gone)
-                            continue
-                        },
-                        Error(take f2) => f2,
-                    },
-                }
-                match flow {
-                    Go(take v) => {
-                        if f.params[j].mode == tree.Give && holds(v) {
-                            list.push(mut at, list.len(m.temps))
-                            list.push(mut m.temps, clone(v))
-                        }
-                        list.push(mut args, take v)
-                        list.push(mut spots, None)
-                    },
-                    Raise => return Raise,
-                    Out(take v) => return Out(take v),
-                    Next => return Next,
-                    Back(take v) => return Back(take v),
-                }
+            let mut modes: List[tree.Mode] = []
+            for q in p.funs[i].params {
+                list.push(mut modes, q.mode)
             }
-            for j in at {
-                m.temps[j] = Gone
-                event(mut m)
-            }
-            for j in 0u64 .. list.len(spots) {
-                if let Some(s) = spots[j] {
-                    args[j] = store(mut m, s, Gone)
-                }
-            }
-            let slots = list.len(m.slots)
-            let flow = enter(p, mut m, i, take args)
-            // A lent place holds what the callee left in it, however it left.
-            for j in 0u64 .. list.len(spots) {
-                if let Some(s) = spots[j] {
-                    let back = replace(mut m.temps[list.len(m.temps) - 1], Gone)
-                    let _ = list.pop(mut m.temps)
-                    let _ = store(mut m, s, take back)
-                }
-            }
-            list.truncate(mut m.slots, slots)
-            flow
+            applied(p, mut m, Named(i), n, 0, modes)
         },
-        tree.At if relaxed(m, n, tree.StorageIdentity) => {
-            let mut other = clone(n)
-            other.guard = false
-            other.kids[0].op = tree.Local(4)
-            eval(p, mut m, other)
-        },
-        tree.At => match operands(p, mut m, n, 1) {
-            Ok(take v) => {
-                let i = bits(v[1])
-                if i >= count(v[0]) {
-                    if relaxed(m, n, tree.BoundsGuard) {
-                        return go(0)
-                    }
-                    return raise(mut m, Bounds)
-                }
-                Go(part(v[0], i))
-            },
-            Error(take f) => f,
-        },
-        tree.Field(k) => match operands(p, mut m, n, 1) {
-            Ok(take v) => Go(part(v[0], k)),
-            Error(take f) => f,
-        },
-        tree.Window(lo, hi) => match operands(p, mut m, n, 1) {
-            Ok(take v) => {
-                if lo > hi || hi > count(v[0]) {
-                    return raise(mut m, Bounds)
-                }
-                let mut out: List[Value] = []
-                for i in lo .. hi {
-                    list.push(mut out, part(v[0], i))
-                }
-                Go(Many(take out))
-            },
-            Error(take f) => f,
-        },
-        tree.Clone | tree.Len | tree.Show | tree.Order(_) => match operands(p, mut m, n, 2) {
-            Ok(take v) => {
-                m.many += 64 * (1 + count(v[0]))
-                let t = view n.kids[0].ty
-                if let tree.Order(c) = n.op {
-                    return flag(compared(t, c, v[0], v[1]))
-                }
-                if n.op == tree.Clone {
-                    Go(item(v, 0))
-                } else if n.op == tree.Len {
-                    go(count(v[0]))
-                } else {
-                    Go(Chars(shown(t, v[0])))
-                }
-            },
-            Error(take f) => f,
-        },
-        tree.Items => match operands(p, mut m, n, 0) {
-            Ok(take v) => Go(Many(take v)),
-            Error(take f) => f,
-        },
-        tree.Make => match operands(p, mut m, n, 0) {
-            Ok(take v) => Go(Data(0, take v)),
-            Error(take f) => f,
-        },
-        tree.Variant(k) => match operands(p, mut m, n, 0) {
-            Ok(take v) => Go(Data(k, take v)),
-            Error(take f) => f,
-        },
-        tree.Open(id) => match operands(p, mut m, n, 0) {
-            Ok(take v) => {
-                m.many += 64
-                event(mut m)
-                if let tree.Own(kind) = n.ty.head {
-                    if !p.owns[kind].quiet {
-                        m.seen += 1
-                    }
-                    return Go(Kept(id, kind, take v))
-                }
-                Raise
-            },
-            Error(take f) => f,
-        },
-        tree.Unwrap => match operands(p, mut m, n, 0) {
-            Ok(take v) => if let Data(1, _) = v[0] {
-                Go(part(v[0], 0))
-            } else {
-                raise(mut m, Unwrap)
-            },
-            Error(take f) => f,
-        },
-        tree.Try => match operands(p, mut m, n, 0) {
-            Ok(take v) => if let Data(0, _) = v[0] {
-                Go(part(v[0], 0))
-            } else {
-                Back(item(v, 0))
-            },
-            Error(take f) => f,
-        },
-        tree.Assert => match operands(p, mut m, n, 0) {
-            Ok(take v) => if bits(v[0]) == 1 {
-                go(0)
-            } else {
-                raise(mut m, Failed("assert"))
-            },
-            Error(take f) => f,
-        },
-        tree.Mark => match operands(p, mut m, n, 0) {
-            Ok(take v) => {
-                m.seen += 1
-                note(mut m, bits(v[0]))
-                go(0)
-            },
-            Error(take f) => f,
-        },
+        tree.Invoke | tree.Name(_) | tree.Close(_) => callable(p, mut m, n),
+        tree.Put
+            | tree.Remove
+            | tree.Peek(_)
+            | tree.Update(_)
+            | tree.Upsert(_) => dictionary(p, mut m, n),
+        tree.At
+            | tree.Field(_)
+            | tree.Window(..)
+            | tree.Clone
+            | tree.Len
+            | tree.Show
+            | tree.Order(_)
+            | tree.Items
+            | tree.Make
+            | tree.Variant(_)
+            | tree.Open(_)
+            | tree.Unwrap
+            | tree.Try
+            | tree.Assert
+            | tree.Mark => operation(p, mut m, n),
         tree.Calc(_)
             | tree.Wrap(_)
             | tree.Maybe(_)
@@ -1050,18 +916,465 @@ fn eval(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
     }
 }
 
-fn operands_of(p: tree.Program, mut m: Machine, n: tree.Node, k: u64) -> Result[List[Value], Flow] {
-    let mut out: List[Value] = []
-    for i in 0u64 .. k {
-        match eval(p, mut m, n.kids[i]) {
-            Go(take v) => list.push(mut out, take v),
-            Raise => return Error(Raise),
-            Out(take v) => return Error(Out(take v)),
-            Next => return Error(Next),
-            Back(take v) => return Error(Back(take v)),
+fn callable(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
+    if let tree.Invoke = n.op {
+        return match looked(p, mut m, n.kids[0]) {
+            Go(take f) => {
+                let mut modes: List[tree.Mode] = []
+                for i in 1u64 .. list.len(n.kids) {
+                    list.push(mut modes, tree.mode(n.kids[0].ty, i - 1))
+                }
+                applied(p, mut m, f, n, 1, modes)
+            },
+            Raise => Raise,
+            Out(take v) => Out(take v),
+            Next => Next,
+            Back(take v) => Back(take v),
         }
     }
-    Ok(out)
+    if let tree.Name(i) = n.op {
+        return Go(Named(i))
+    }
+    if let tree.Close(_) = n.op {
+        return {
+            let mut code = 0u64
+            while code < list.len(m.codes) && m.codes[code] != n {
+                code += 1
+            }
+            if code == list.len(m.codes) {
+                list.push(mut m.codes, clone(n))
+            }
+            m.many += 2048
+            if tree.scoped_fn(n.ty) {
+                let around = Link(base: m.base, top: list.len(m.slots), up: m.link)
+                list.push(mut m.links, around)
+                return Go(Near(code, list.len(m.links)))
+            }
+            let mut held: List[Value] = []
+            for c in tree.captures(n) {
+                let v = eval(p, mut m, c)
+                if let tree.Local(id) = c.op && !tree.traits(p, c.ty).copies {
+                    let i = slot(m, id)
+                    m.slots[i].value = Gone
+                }
+                if let Go(take v) = v {
+                    list.push(mut held, take v)
+                }
+            }
+            Go(Shut(code, take held))
+        }
+    }
+    fail("unexpected operation")
+}
+
+fn dictionary(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
+    if let tree.Put = n.op {
+        return match resolve(p, mut m, n.kids[0]) {
+            Ok(take spot) => match several(p, mut m, n, 0, 1, 3) {
+                Ok(take v) => {
+                    m.many += 2048
+                    event(mut m)
+                    let mut pairs = items(store(mut m, spot, Gone))
+                    let at = keyed(pairs, v[0])
+                    let mut old: Value = Gone
+                    if at == list.len(pairs) {
+                        list.push(mut pairs, Data(0, [item(v, 1), item(v, 0)]))
+                    } else {
+                        old = replace(mut pairs[at], Data(0, [item(v, 1), item(v, 0)]))
+                    }
+                    let _ = store(mut m, spot, Many(take pairs))
+                    if drop(p, mut m, take old) {
+                        go(0)
+                    } else {
+                        Raise
+                    }
+                },
+                Error(take f) => f,
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Remove = n.op {
+        return match resolve(p, mut m, n.kids[0]) {
+            Ok(take spot) => match several(p, mut m, n, 2, 1, 2) {
+                Ok(take v) => {
+                    m.many += 2048
+                    let mut pairs = items(store(mut m, spot, Gone))
+                    let at = keyed(pairs, v[0])
+                    let out = if at < list.len(pairs) {
+                        some(part(list.remove(mut pairs, at), 0))
+                    } else {
+                        Data(0, [])
+                    }
+                    let _ = store(mut m, spot, Many(take pairs))
+                    Go(take out)
+                },
+                Error(take f) => f,
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Peek(id) = n.op {
+        return match several(p, mut m, n, 2, 0, 2) {
+            Ok(take v) => {
+                m.many += 2048
+                let at = keyed(items(item(v, 0)), v[1])
+                if at == count(v[0]) {
+                    return eval(p, mut m, n.kids[3])
+                }
+                let x = part(part(v[0], at), 0)
+                pass(p, mut m, n.kids[2], [Slot(id: id, value: take x, owned: false)])
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Update(id) | tree.Upsert(id) = n.op {
+        return match resolve(p, mut m, n.kids[0]) {
+            Ok(take spot) => {
+                let adds = n.op == tree.Upsert(id)
+                let last = list.len(n.kids) - 1
+                let looks = if adds {
+                    0u64
+                } else {
+                    2u64
+                }
+                match several(p, mut m, n, looks, 1, last) {
+                    Ok(take v) => {
+                        m.many += 4096
+                        let mut pairs = items(load(m, spot))
+                        let at = keyed(pairs, v[0])
+                        if at == list.len(pairs) {
+                            if !adds {
+                                return Go(Data(0, []))
+                            }
+                            list.push(mut pairs, Data(0, [item(v, 1), item(v, 0)]))
+                            let _ = store(mut m, spot, Many(clone(pairs)))
+                        }
+                        inside(p, mut m, n.kids[last], id, spot, at, !adds)
+                    },
+                    Error(take f) => f,
+                }
+            },
+            Error(take f) => f,
+        }
+    }
+    fail("unexpected operation")
+}
+
+fn copy_within(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
+    match resolve(p, mut m, n.kids[0]) {
+        Ok(take spot) => {
+            let mut at: List[u64] = []
+            for i in 1u64 .. 4 {
+                match eval(p, mut m, n.kids[i]) {
+                    Go(take v) => list.push(mut at, bits(v)),
+                    Raise => return Raise,
+                    Out(take v) => return Out(take v),
+                    Next => return Next,
+                    Back(take v) => return Back(take v),
+                }
+            }
+            let (from, to, many) = (at[0], at[1], at[2])
+            let was = load(m, spot)
+            let size = count(was)
+            if from > size || to > size || many > size - std.order.max(from, to) {
+                return raise(mut m, Bounds)
+            }
+            m.many += 64
+            let mut out: List[Value] = []
+            for i in 0u64 .. size {
+                list.push(
+                    mut out,
+                    part(
+                        was,
+                        if i >= to && i - to < many {
+                            from + (i - to)
+                        } else {
+                            i
+                        },
+                    ),
+                )
+            }
+            let _ = store(mut m, spot, Many(take out))
+            go(0)
+        },
+        Error(take f) => f,
+    }
+}
+
+fn operation(p: tree.Program, mut m: Machine, n: tree.Node) -> Flow {
+    if let tree.At = n.op && relaxed(m, n, tree.StorageIdentity) {
+        return {
+            let mut other = clone(n)
+            other.guard = false
+            other.kids[0].op = tree.Local(4)
+            eval(p, mut m, other)
+        }
+    }
+    if let tree.At = n.op {
+        return match operands(p, mut m, n, 1) {
+            Ok(take v) => {
+                let i = bits(v[1])
+                if i >= count(v[0]) {
+                    if relaxed(m, n, tree.BoundsGuard) {
+                        return go(0)
+                    }
+                    return raise(mut m, Bounds)
+                }
+                Go(part(v[0], i))
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Field(k) = n.op {
+        return match operands(p, mut m, n, 1) {
+            Ok(take v) => Go(part(v[0], k)),
+            Error(take f) => f,
+        }
+    }
+    if let tree.Window(lo, hi) = n.op {
+        return match operands(p, mut m, n, 1) {
+            Ok(take v) => {
+                if lo > hi || hi > count(v[0]) {
+                    return raise(mut m, Bounds)
+                }
+                let mut out: List[Value] = []
+                for i in lo .. hi {
+                    list.push(mut out, part(v[0], i))
+                }
+                Go(Many(take out))
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Clone | tree.Len | tree.Show | tree.Order(_) = n.op {
+        return match operands(p, mut m, n, 2) {
+            Ok(take v) => {
+                m.many += 64 * (1 + count(v[0]))
+                let t = view n.kids[0].ty
+                if let tree.Order(c) = n.op {
+                    return flag(compared(t, c, v[0], v[1]))
+                }
+                if n.op == tree.Clone {
+                    Go(item(v, 0))
+                } else if n.op == tree.Len {
+                    go(count(v[0]))
+                } else {
+                    Go(Chars(shown(t, v[0])))
+                }
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Items = n.op {
+        return match operands(p, mut m, n, 0) {
+            Ok(take v) => Go(Many(take v)),
+            Error(take f) => f,
+        }
+    }
+    if let tree.Make = n.op {
+        return match operands(p, mut m, n, 0) {
+            Ok(take v) => Go(Data(0, take v)),
+            Error(take f) => f,
+        }
+    }
+    if let tree.Variant(k) = n.op {
+        return match operands(p, mut m, n, 0) {
+            Ok(take v) => Go(Data(k, take v)),
+            Error(take f) => f,
+        }
+    }
+    if let tree.Open(id) = n.op {
+        return match operands(p, mut m, n, 0) {
+            Ok(take v) => {
+                m.many += 64
+                event(mut m)
+                if let tree.Own(kind) = n.ty.head {
+                    if !p.owns[kind].quiet {
+                        m.seen += 1
+                    }
+                    return Go(Kept(id, kind, take v))
+                }
+                Raise
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Unwrap = n.op {
+        return match operands(p, mut m, n, 0) {
+            Ok(take v) => if let Data(1, _) = v[0] {
+                Go(part(v[0], 0))
+            } else {
+                raise(mut m, Unwrap)
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Try = n.op {
+        return match operands(p, mut m, n, 0) {
+            Ok(take v) => if let Data(0, _) = v[0] {
+                Go(part(v[0], 0))
+            } else {
+                Back(item(v, 0))
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Assert = n.op {
+        return match operands(p, mut m, n, 0) {
+            Ok(take v) => if bits(v[0]) == 1 {
+                go(0)
+            } else {
+                raise(mut m, Failed("assert"))
+            },
+            Error(take f) => f,
+        }
+    }
+    if let tree.Mark = n.op {
+        return match operands(p, mut m, n, 0) {
+            Ok(take v) => {
+                m.seen += 1
+                note(mut m, bits(v[0]))
+                go(0)
+            },
+            Error(take f) => f,
+        }
+    }
+    fail("unexpected operation")
+}
+
+/// Where a map has a key, or its length.
+fn keyed(pairs: List[Value], k: Value) -> u64 {
+    for i in 0u64 .. list.len(pairs) {
+        if part(pairs[i], 1) == k {
+            return i
+        }
+    }
+    list.len(pairs)
+}
+
+/// Runs a callback on the value of entry `at`, which holds what it leaves there.
+fn inside(
+    p: tree.Program,
+    mut m: Machine,
+    body: tree.Node,
+    id: u64,
+    spot: Spot,
+    at: u64,
+    wraps: bool,
+) -> Flow {
+    let mut entry = clone(spot)
+    list.push(mut entry.steps, at)
+    list.push(mut entry.steps, 0)
+    let (temps, slots) = (list.len(m.temps), list.len(m.slots))
+    let x = store(mut m, entry, Gone)
+    list.push(mut m.slots, Slot(id: id, value: take x, owned: false))
+    let flow = eval(p, mut m, body)
+    let left = replace(mut m.slots[slots].value, Gone)
+    let _ = store(mut m, entry, take left)
+    match finish(p, mut m, take flow, temps, slots) {
+        Go(take v) | Back(take v) => if wraps {
+            Go(some(take v))
+        } else {
+            Go(take v)
+        },
+        Raise | Out(_) | Next => Raise,
+    }
+}
+
+/// Calls `f` with the children of `n` from `skip` on.
+fn applied(
+    p: tree.Program,
+    mut m: Machine,
+    f: Value,
+    n: tree.Node,
+    skip: u64,
+    modes: List[tree.Mode],
+) -> Flow {
+    let mut spots: List[Option[Spot]] = []
+    let mut args: List[Value] = []
+    let mut at: List[u64] = []
+    for j in 0u64 .. list.len(modes) {
+        let flow = match modes[j] {
+            tree.Give => eval(p, mut m, n.kids[skip + j]),
+            tree.Look => looked(p, mut m, n.kids[skip + j]),
+            tree.Lend => match resolve(p, mut m, n.kids[skip + j]) {
+                Ok(take s) => {
+                    list.push(mut spots, Some(take s))
+                    list.push(mut args, Gone)
+                    continue
+                },
+                Error(take f2) => f2,
+            },
+        }
+        match flow {
+            Go(take v) => {
+                if modes[j] == tree.Give && holds(v) {
+                    list.push(mut at, list.len(m.temps))
+                    list.push(mut m.temps, clone(v))
+                }
+                list.push(mut args, take v)
+                list.push(mut spots, None)
+            },
+            Raise => return Raise,
+            Out(take v) => return Out(take v),
+            Next => return Next,
+            Back(take v) => return Back(take v),
+        }
+    }
+    for j in at {
+        m.temps[j] = Gone
+        event(mut m)
+    }
+    for j in 0u64 .. list.len(spots) {
+        if let Some(s) = spots[j] {
+            args[j] = store(mut m, s, Gone)
+        }
+    }
+    let slots = list.len(m.slots)
+    let flow = match f {
+        Named(i) => enter(p, mut m, i, take args),
+        Shut(code, held) => {
+            let c = clone(m.codes[code])
+            let mut around: List[Slot] = []
+            for k in tree.captures(c) {
+                if let tree.Local(id) = k.op {
+                    let v = item(held, list.len(around))
+                    list.push(mut around, Slot(id: id, value: take v, owned: false))
+                }
+            }
+            closed(p, mut m, c, take args, take around, 0)
+        },
+        Near(code, link) => {
+            let c = clone(m.codes[code])
+            closed(p, mut m, c, take args, [], link)
+        },
+        Bits(_) | Chars(_) | Many(_) | Data(..) | Kept(..) | Gone => fail("a call of no function"),
+    }
+    // A lent place holds what the callee left in it, however it left.
+    for j in 0u64 .. list.len(spots) {
+        if let Some(s) = spots[j] {
+            let back = replace(mut m.temps[list.len(m.temps) - 1], Gone)
+            let _ = list.pop(mut m.temps)
+            let _ = store(mut m, s, take back)
+        }
+    }
+    list.truncate(mut m.slots, slots)
+    flow
+}
+
+fn closed(
+    p: tree.Program,
+    mut m: Machine,
+    c: tree.Node,
+    take args: List[Value],
+    take around: List[Slot],
+    link: u64,
+) -> Flow {
+    let tree.Close(params) = view c.op else {
+        fail("a closure that is none")
+    }
+    activated(p, mut m, params, c.kids[0], take args, take around, link)
 }
 
 pub fn shown(t: tree.Ty, v: Value) -> String {
@@ -1237,7 +1550,16 @@ fn scalar(mut m: Machine, n: tree.Node, v: List[Value]) -> Flow {
             | tree.Within
             | tree.Show
             | tree.Isolate(_)
-            | tree.Bound(_) => fail("an operation without a meaning"),
+            | tree.Bound(_)
+            | tree.Name(_)
+            | tree.Close(_)
+            | tree.Invoke
+            | tree.Put
+            | tree.Remove
+            | tree.Peek(_)
+            | tree.Update(_)
+            | tree.Upsert(_)
+            | tree.Pairs(..) => fail("an operation without a meaning"),
     }
 }
 
@@ -1328,29 +1650,32 @@ fn identity(c: tree.Calc, x: floats.F, y: floats.F, a: u64, b: u64) -> Option[u6
     }
 }
 
-/// One turn of a loop over `x`: its variable, the body, then its cleanup.
-fn pass(
-    p: tree.Program,
-    mut m: Machine,
-    inside: tree.Node,
-    id: u64,
-    take x: Value,
-    owned: bool,
-) -> Flow {
+/// One turn of a loop, or an arm: its variables, the body, then its cleanup.
+fn pass(p: tree.Program, mut m: Machine, inside: tree.Node, take own: List[Slot]) -> Flow {
     let (temps, slots) = (list.len(m.temps), list.len(m.slots))
-    list.push(mut m.slots, Slot(id: id, value: take x, owned: owned))
+    for take s in own {
+        list.push(mut m.slots, take s)
+    }
     let flow = eval(p, mut m, inside)
     finish(p, mut m, take flow, temps, slots)
 }
 
-fn each(p: tree.Program, mut m: Machine, n: tree.Node, id: u64, takes: bool) -> Flow {
+fn each(p: tree.Program, mut m: Machine, n: tree.Node, ids: List[u64], takes: bool) -> Flow {
     let first = if takes {
         eval(p, mut m, n.kids[0])
     } else {
         looked(p, mut m, n.kids[0])
     }
     let mut left: List[Value] = match first {
-        Go(take v) => items(take v),
+        Go(take v) => if let Chars(s) = v {
+            let mut each: List[Value] = []
+            for b in string.as_bytes(s) {
+                list.push(mut each, Bits(int.widen(b)))
+            }
+            each
+        } else {
+            items(take v)
+        },
         Raise => return Raise,
         Out(take v) => return Out(take v),
         Next => return Next,
@@ -1366,7 +1691,15 @@ fn each(p: tree.Program, mut m: Machine, n: tree.Node, id: u64, takes: bool) -> 
             list.reverse(mut rest)
             list.push(mut m.temps, Many(take rest))
         }
-        match pass(p, mut m, n.kids[1], id, take x, takes) {
+        let mut own: List[Slot] = []
+        if list.len(ids) == 1 {
+            list.push(mut own, Slot(id: ids[0], value: take x, owned: takes))
+        } else {
+            for i in 0u64 .. 2 {
+                list.push(mut own, Slot(id: ids[i], value: part(x, 1 - i), owned: takes))
+            }
+        }
+        match pass(p, mut m, n.kids[1], take own) {
             Go(_) | Next => {
                 if tick(mut m) {
                     let now = list.len(m.slots)
@@ -1561,9 +1894,6 @@ fn bounded(p: tree.Program, mut m: Machine, n: tree.Node, k: u64) -> Flow {
 /// temporaries, last parameter first, for the caller to put back.
 fn enter(p: tree.Program, mut m: Machine, i: u64, take args: List[Value]) -> Flow {
     let f = view p.funs[i]
-    let slots = list.len(m.slots)
-    let temps = list.len(m.temps)
-    let around = m.base
     let nested = m.nested
     if let Some(d) = f.depth {
         if nested == 0 {
@@ -1587,24 +1917,46 @@ fn enter(p: tree.Program, mut m: Machine, i: u64, take args: List[Value]) -> Flo
             return raise(mut m, Stack)
         }
     }
+    let flow = activated(p, mut m, f.params, f.body, take args, [], 0)
+    m.nested = nested
+    flow
+}
+
+/// Runs a body with its parameters, after what it holds.
+fn activated(
+    p: tree.Program,
+    mut m: Machine,
+    params: List[tree.Param],
+    body: tree.Node,
+    take args: List[Value],
+    take held: List[Slot],
+    link: u64,
+) -> Flow {
+    let (slots, temps) = (list.len(m.slots), list.len(m.temps))
+    let around = (m.base, m.link)
     m.many += 64
     m.base = slots
+    m.link = link
+    for take s in held {
+        list.push(mut m.slots, take s)
+    }
+    let own = list.len(m.slots)
     let mut j = 0u64
     for take a in args {
-        let q = view f.params[j]
+        let q = view params[j]
         list.push(mut m.slots, Slot(id: q.id, value: take a, owned: q.mode == tree.Give))
         j += 1
     }
-    let flow = eval(p, mut m, f.body)
+    let flow = eval(p, mut m, body)
     let mut lent: List[Value] = []
-    for k in 0u64 .. list.len(f.params) {
-        if f.params[k].mode == tree.Lend {
-            list.push(mut lent, replace(mut m.slots[slots + k].value, Gone))
+    for k in 0u64 .. list.len(params) {
+        if params[k].mode == tree.Lend {
+            list.push(mut lent, replace(mut m.slots[own + k].value, Gone))
         }
     }
     let out = finish(p, mut m, take flow, temps, slots)
-    m.base = around
-    m.nested = nested
+    m.base = around.0
+    m.link = around.1
     while let Some(take v) = list.pop(mut lent) {
         list.push(mut m.temps, take v)
     }

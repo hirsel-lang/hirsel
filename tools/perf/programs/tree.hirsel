@@ -25,8 +25,16 @@ pub type Head: codec + plain + key + readable + buildable =
     | Rec(u64)
     | Sum(u64)
     | Own(u64)
+    | Dict
+    | Array(u64)
+    | Fn(Kind, u64)
 
-/// `of` holds the parts of a `Seq`, `Opt`, `Res` or `Tup`. A `Res` fails with a u64.
+/// `fn`, `own fn` and `scoped fn`.
+pub type Kind: codec + plain + key + readable + buildable = Bare | Owning | Scoped
+
+/// `of` holds the parts of a `Seq`, `Opt`, `Res`, `Tup`, `Array` or `Dict`, and the
+/// parameters of a `Fn` before its result. The number in a `Fn` is the modes of its
+/// parameters, two bits each: given, read, lent or taken. A `Res` fails with a u64.
 pub type Ty: codec + key + send + readable + buildable {
     head: Head,
     of: List[Ty],
@@ -123,6 +131,15 @@ pub type Op: codec + key + send + readable + buildable =
     | Show
     | Isolate(Hold)
     | Bound(u64)
+    | Name(u64)
+    | Close(List[Param])
+    | Invoke
+    | Put
+    | Remove
+    | Peek(u64)
+    | Update(u64)
+    | Upsert(u64)
+    | Pairs(u64, u64, bool)
 
 pub type Node: codec + key + send + readable + buildable {
     op: Op,
@@ -181,7 +198,7 @@ pub type Program: codec + key + send + readable + buildable {
     runs: List[List[u64]],
 }
 
-pub const VERSION: u32 = 3
+pub const VERSION: u32 = 4
 
 /// A part a destructure leaves out.
 pub const OMITTED: u64 = 18446744073709551615
@@ -255,7 +272,7 @@ pub fn parts(p: Program, t: Ty, v: u64) -> List[Ty] {
         Rec(i) => clone(p.records[i]),
         Sum(i) => clone(p.sums[i][v]),
         Own(i) => clone(p.owns[i].fields),
-        Tup | Seq => clone(t.of),
+        Tup | Seq | Dict | Array(_) => clone(t.of),
         Opt => if v == 0 {
             []
         } else {
@@ -266,7 +283,7 @@ pub fn parts(p: Program, t: Ty, v: u64) -> List[Ty] {
         } else {
             [int(U64)]
         },
-        Int(_) | Real(_) | Bool | Text | Unit => [],
+        Int(_) | Real(_) | Bool | Text | Unit | Fn(..) => [],
     }
 }
 
@@ -274,7 +291,18 @@ pub fn variants(p: Program, t: Ty) -> u64 {
     match t.head {
         Sum(i) => list.len(p.sums[i]),
         Opt | Res => 2,
-        Int(_) | Real(_) | Bool | Text | Unit | Seq | Tup | Rec(_) | Own(_) => 1,
+        Int(_)
+            | Real(_)
+            | Bool
+            | Text
+            | Unit
+            | Seq
+            | Tup
+            | Rec(_)
+            | Own(_)
+            | Dict
+            | Array(_)
+            | Fn(..) => 1,
     }
 }
 
@@ -292,15 +320,17 @@ pub type Traits: plain + key {
 
 pub fn traits(p: Program, t: Ty) -> Traits {
     let mut out = match t.head {
-        Real(_) => Traits(copies: true, compares: false, clones: true),
+        Real(_) | Fn(Bare, _) => Traits(copies: true, compares: false, clones: true),
+        Dict => Traits(copies: false, compares: false, clones: true),
         Text | Seq => Traits(copies: false, compares: true, clones: true),
-        Own(_) => return Traits(copies: false, compares: false, clones: false),
+        Own(_) | Fn(..) => return Traits(copies: false, compares: false, clones: false),
         Int(_)
             | Bool
             | Unit
             | Opt
             | Res
             | Tup
+            | Array(_)
             | Rec(_)
             | Sum(_) => Traits(copies: true, compares: true, clones: true),
     }
@@ -370,6 +400,161 @@ pub fn anywhere(p: Program, test: scoped fn(Op) -> bool) -> bool {
     }
     for o in p.owns {
         if uses(o.body, test) {
+            return true
+        }
+    }
+    false
+}
+
+/// How a function of type `t` takes its parameter `i`.
+pub fn mode(t: Ty, i: u64) -> Mode {
+    let Fn(_, modes) = t.head else {
+        return Give
+    }
+    match (modes >> (2 * i)) & 3 {
+        1 => Look,
+        2 => Lend,
+        _ => Give,
+    }
+}
+
+/// Whether a function of type `t` takes a parameter that moves.
+pub fn moves(t: Ty, i: u64) -> bool {
+    if let Fn(_, modes) = t.head {
+        (modes >> (2 * i)) & 3 == 3
+    } else {
+        false
+    }
+}
+
+/// The type of a function with these parameters.
+pub fn callable(p: Program, kind: Kind, params: List[Param], result: Ty) -> Ty {
+    let mut modes = 0u64
+    let mut all: List[Ty] = []
+    for i in 0u64 .. list.len(params) {
+        let bits: u64 = match params[i].mode {
+            Give => if traits(p, params[i].ty).copies {
+                0
+            } else {
+                3
+            },
+            Look => 1,
+            Lend => 2,
+        }
+        modes |= bits << (2 * i)
+        list.push(mut all, clone(params[i].ty))
+    }
+    list.push(mut all, clone(result))
+    Ty(head: Fn(kind, modes), of: take all)
+}
+
+pub fn scoped_fn(t: Ty) -> bool {
+    if let Fn(Scoped, _) = t.head {
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether a value of type `t` can hold a resource, which no closure may capture.
+pub fn keeps(p: Program, t: Ty) -> bool {
+    if let Own(_) = t.head {
+        return true
+    }
+    for v in 0u64 .. variants(p, t) {
+        for q in parts(p, t, v) {
+            if !again(t, q) && keeps(p, q) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The names a node gives to what its children see.
+fn bound(op: Op) -> List[u64] {
+    if let Let(id, _) | For(id) | Each(id, _) | Peek(id) | Update(id) | Upsert(id) = op {
+        return [id]
+    }
+    if let Pairs(k, v, _) = op {
+        return [k, v]
+    }
+    if let Split(ids) = op {
+        return clone(ids)
+    }
+    let mut out: List[u64] = []
+    if let Close(params) = op {
+        for q in params {
+            list.push(mut out, q.id)
+        }
+    }
+    if let Match(binds, _) = op {
+        for ids in binds {
+            for id in ids {
+                list.push(mut out, id)
+            }
+        }
+    }
+    out
+}
+
+fn outside(n: Node, mut inside: List[u64], mut out: List[Node]) {
+    for id in bound(n.op) {
+        list.push(mut inside, id)
+    }
+    if let Local(id) | Take(id) = n.op {
+        for o in out {
+            if o.op == Local(id) {
+                return
+            }
+        }
+        if !list.contains(inside, id) {
+            list.push(mut out, local(id, n.ty))
+        }
+    }
+    for k in n.kids {
+        outside(k, mut inside, mut out)
+    }
+}
+
+/// The variables of the code around it that a node names, in order.
+pub fn captures(n: Node) -> List[Node] {
+    let mut inside: List[u64] = []
+    let mut out: List[Node] = []
+    outside(n, mut inside, mut out)
+    out
+}
+
+/// Whether an operation writes the place its first child names.
+fn first(op: Op) -> bool {
+    if let Set
+        | Swap
+        | Push
+        | Pop
+        | Append
+        | Within
+        | Put
+        | Remove
+        | Update(_)
+        | Upsert(_)
+        | Match(_, Lend) = op {
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether `n` may write the variable `id`: assign it, or lend it or a part of it.
+pub fn writes(p: Program, n: Node, id: u64) -> bool {
+    for i in 0u64 .. list.len(n.kids) {
+        let mut written = i == 0 && first(n.op)
+        if let Call(f) = n.op {
+            written = p.funs[f].params[i].mode == Lend
+        }
+        if n.op == Invoke && i > 0 {
+            written = mode(n.kids[0].ty, i - 1) == Lend
+        }
+        if written && root(n.kids[i]) == Some(id) || writes(p, n.kids[i], id) {
             return true
         }
     }

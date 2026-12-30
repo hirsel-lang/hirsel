@@ -3,7 +3,14 @@
 This package draws whole Hirsel programs, says what each one means, prints them as
 Hirsel, C and Rust, and shrinks them. [`tree.hirsel`](tree.hirsel) is the program
 tree: every construct is a typed node, and any node may sit inside any other that
-takes its type.
+takes its type. This includes maps, inline arrays and bare, owning and scoped
+functions. The drawer tracks which captures a closure can move or borrow and
+which resources remain for cleanup. For example, seed 35 of version 4 passes a
+scoped function that builds a map alongside a mutable resource.
+
+Under `sim`, each run shares the scheduler with another drawn run. A third
+task runs the first program without catching its failure. The test checks both
+transcripts and the causes that cross the task boundary on four schedules.
 
 [`meaning.hirsel`](meaning.hirsel) gives each run its answer, its trace, the causes
 of a failure in order and what was cleaned up. Its rules come from
