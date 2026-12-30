@@ -268,6 +268,38 @@ fn pending_ordered_slot(call: BatchCall) -> Option[u32] noalloc {
     }
 }
 
+fn wire_arguments_checked_with[G: send](
+    s: WireSession[G],
+    check: CheckedArgument,
+    queued: List[BatchCall],
+    bufs: List[Arc[Bytes]],
+) -> bool {
+    let limit = check.steps
+    let raw_validate = check.validate
+    let seen = bound bytes order.min(check.allowance, s.budget) {
+        let validate = scoped fn() -> Result[bool, OutOfTime] {
+            bound steps <= limit {
+                let mut sound = true
+                for call in queued {
+                    if let OrderedRawCall(raw) = view call {
+                        sound = sound
+                            && result.is_ok(raw_validate(wire_span_slice(bufs, raw.buf, raw.arg)))
+                    }
+                }
+                sound
+            }
+        }
+        isolate(validate)
+    }
+    match take seen {
+        Ok(Ok(Ok(Ok(sound)))) => sound,
+        Ok(Ok(Ok(Error(_)))) => false,
+        Ok(Ok(Error(_))) => false,
+        Ok(Error(_)) => false,
+        Error(_) => false,
+    }
+}
+
 // One bounded isolate checks every argument of a frame whose ordered calls name one entry, inside
 // the bytes and steps that entry allows a single argument. Whatever this cannot prove is checked
 // again alone, so each refusal still names its own call and reason.
@@ -301,40 +333,17 @@ fn wire_arguments_checked[G: send, H: shareable + inert + send](
     let Some(check) = ordinal_argument_check(r, resolved_ordinal(r, key, known_hint(known))) else {
         return false
     }
-    let limit = check.steps
-    let raw_validate = check.validate
-    let seen = bound bytes order.min(check.allowance, s.budget) {
-        let validate = scoped fn() -> Result[bool, OutOfTime] {
-            bound steps <= limit {
-                let mut sound = true
-                for call in queued {
-                    if let OrderedRawCall(raw) = view call {
-                        sound = sound
-                            && result.is_ok(raw_validate(wire_span_slice(bufs, raw.buf, raw.arg)))
-                    }
-                }
-                sound
-            }
-        }
-        isolate(validate)
-    }
-    match take seen {
-        Ok(Ok(Ok(Ok(sound)))) => sound,
-        Ok(Ok(Ok(Error(_)))) => false,
-        Ok(Ok(Error(_))) => false,
-        Ok(Error(_)) => false,
-        Error(_) => false,
-    }
+    wire_arguments_checked_with(s, check, queued, bufs)
 }
 
-fn wire_plan_ordered_raw[G: send, H: shareable + inert + send](
+fn wire_plan_ordered_raw_item[G: send, H: shareable + inert + send](
     s: WireSession[G],
     r: Registry[G, H],
-    take item: RawOrderedPending,
+    item: RawOrderedPending,
     bufs: List[Arc[Bytes]],
     now: u64,
     checked: bool,
-) -> Result[ServicePlan, u16] {
+) -> Result[RawPlannedOrdered, u16] {
     let Open(entries, ..) = view s.seat.handshake else {
         return Error(1008u16)
     }
@@ -351,7 +360,7 @@ fn wire_plan_ordered_raw[G: send, H: shareable + inert + send](
         digest,
         at,
         ..,
-    ) = take item
+    ) = item
     let key = wire_span_slice(bufs, buf, key_span)
     let raw = wire_span_slice(bufs, buf, arg_span)
     let index: u64 = int.widen(slot)
@@ -410,7 +419,7 @@ fn wire_plan_ordered_raw[G: send, H: shareable + inert + send](
         }
         Some((stream, verified))
     }
-    Ok(PlannedOrderedRaw(RawPlannedOrdered(
+    Ok(RawPlannedOrdered(
         handle,
         position,
         recovered,
@@ -421,7 +430,341 @@ fn wire_plan_ordered_raw[G: send, H: shareable + inert + send](
         maximum,
         deadline,
         refusal: take why,
-    )))
+    ))
+}
+
+fn wire_plan_ordered_raw[G: send, H: shareable + inert + send](
+    s: WireSession[G],
+    r: Registry[G, H],
+    take item: RawOrderedPending,
+    bufs: List[Arc[Bytes]],
+    now: u64,
+    checked: bool,
+) -> Result[ServicePlan, u16] {
+    let planned = wire_plan_ordered_raw_item(s, r, item, bufs, now, checked)?
+    Ok(PlannedOrderedRaw(take planned))
+}
+
+fn wire_plan_ordered_batch[G: send, H: shareable + inert + send](
+    mut s: WireSession[G],
+    r: Registry[G, H],
+    take queued0: List[BatchCall],
+    same_slot: bool,
+    first_slot: u32,
+) -> Result[ServicePlan, u16] {
+    let mut queued = take queued0
+    let count = list.len(queued)
+    let mut plans = if list.capacity(s.calls.ordered_plan_spare) >= count {
+        let mut reused = replace(mut s.calls.ordered_plan_spare, list.new())
+        list.clear(mut reused)
+        take reused
+    } else {
+        let _ = replace(mut s.calls.ordered_plan_spare, list.new())
+        list.with_capacity(count)
+    }
+    let now = host.mono_ns(s.origin.clock)
+    let mut fast_done = false
+    let mut failed: Option[u16] = None
+    if same_slot {
+        let handshake_ok = if let Open(entries, ..) = view s.seat.handshake {
+            let index: u64 = int.widen(first_slot)
+            if index < list.len(entries) {
+                let (mapped, known) = entries[index]
+                let placed_key: View[Bytes] = mapped
+                let mut ordinal: Option[u64] = None
+                let mut base_why: Option[Refusal] = None
+                let mut check_recovery = false
+                let mut recovery_mode: Option[Recovery] = None
+                if known_is_neither(known) {
+                    ordinal = registered_ordinal(r, placed_key)
+                    base_why = Some(NoEntry)
+                } else if known_is_registered(known) {
+                    ordinal = resolved_ordinal(r, placed_key, known_hint(known))
+                    if !wire_origin_allows_ordinal(r, ordinal, placed_key, s.seat.ingress) {
+                        base_why = Some(NotAllowed)
+                    } else {
+                        check_recovery = true
+                        recovery_mode = ordinal_recovery(r, ordinal)
+                    }
+                } else {
+                    ordinal = registered_ordinal(r, placed_key)
+                    if !wire_origin_allows_ordinal(r, ordinal, placed_key, s.seat.ingress) {
+                        base_why = Some(NotAllowed)
+                    }
+                }
+                let maximum = ordinal_reply_max(r, ordinal, placed_key)
+                let hint = ordinal_hint(ordinal)
+                let arg_check = if option.is_none(base_why) {
+                    ordinal_argument_check(r, ordinal)
+                } else {
+                    None
+                }
+                let checked = if count > 1u64 && known_is_registered(known) {
+                    match arg_check {
+                        Some(check) => wire_arguments_checked_with(s, check, queued, s.calls.bufs),
+                        None => true,
+                    }
+                } else {
+                    option.is_none(arg_check)
+                }
+                for call in queued {
+                    let OrderedRawCall(raw) = view call else {
+                        failed = Some(1008u16)
+                        break
+                    }
+                    let key = wire_span_slice(s.calls.bufs, raw.buf, raw.key)
+                    if placed_key != key {
+                        failed = Some(1008u16)
+                        break
+                    }
+                    let mut why: Option[Refusal] = match view base_why {
+                        Some(reason) => Some(clone(reason)),
+                        None => None,
+                    }
+                    if option.is_none(why) && check_recovery {
+                        if option.is_none(recovery_mode)
+                            || (recovery_mode == Some(Recovered)) == raw.once {
+                            why = Some(NotAllowed)
+                        }
+                    }
+                    let deadline = std.clock.deadline_after_ms(raw.at, int.widen(raw.deadline_ms))
+                    if option.is_none(why) {
+                        let arg_len: u64 = int.widen(raw.arg.hi - raw.arg.lo)
+                        if arg_len > s.budget {
+                            why = Some(Budget(Room(requested: arg_len, available: s.budget)))
+                        } else if raw.deadline_ms == 0u32 || deadline <= now {
+                            why = Some(Deadline)
+                        } else if !checked {
+                            if let Some(validator) = arg_check {
+                                let raw_arg = wire_span_slice(s.calls.bufs, raw.buf, raw.arg)
+                                if let Some(
+                                    take refusal,
+                                ) = validate_argument(validator, raw_arg, s.budget) {
+                                    why = Some(take refusal)
+                                }
+                            }
+                        }
+                    }
+                    let recovered = if raw.once {
+                        None
+                    } else {
+                        let Some(verified) = raw.digest else {
+                            failed = Some(1008u16)
+                            break
+                        }
+                        Some((raw.stream, verified))
+                    }
+                    list.push(
+                        mut plans,
+                        RawPlannedOrdered(
+                            handle: raw.handle,
+                            position: raw.position,
+                            recovered,
+                            buf: raw.buf,
+                            key: raw.key,
+                            arg: raw.arg,
+                            ordinal: hint,
+                            maximum,
+                            deadline,
+                            refusal: take why,
+                        ),
+                    )
+                }
+                fast_done = true
+            }
+            true
+        } else {
+            false
+        }
+        if !handshake_ok {
+            failed = Some(1008u16)
+        }
+    }
+    if option.is_none(failed) && !fast_done {
+        for call in queued {
+            let OrderedRawCall(raw) = view call else {
+                failed = Some(1008u16)
+                break
+            }
+            match wire_plan_ordered_raw_item(s, r, raw, s.calls.bufs, now, false) {
+                Ok(take planned) => list.push(mut plans, take planned),
+                Error(code) => {
+                    failed = Some(code)
+                    break
+                },
+            }
+        }
+    }
+    if let Some(code) = failed {
+        if !list.is_empty(s.calls.bufs) {
+            list.clear(mut s.calls.bufs)
+        }
+        list.clear(mut queued)
+        if list.capacity(queued) <= 64u64 {
+            s.calls.pending = take queued
+        }
+        list.clear(mut plans)
+        if list.capacity(plans) <= 64u64 {
+            s.calls.ordered_plan_spare = take plans
+        }
+        return Error(code)
+    }
+    list.clear(mut queued)
+    if list.capacity(queued) <= 64u64 {
+        s.calls.pending = take queued
+    }
+    Ok(PlannedOrderedBatch(take plans))
+}
+
+fn wire_post_ordered_batch[G: send](
+    s: WireSession[G],
+    mut state: WireProgress,
+    raw_plans: List[RawPlannedOrdered],
+    buf_base: u32,
+    batch: PostBatch,
+) -> Result[(), u16] {
+    if let CrossHead(_) = s.head {
+        let Open(caller, ..) = view s.seat.handshake else {
+            return Error(1008u16)
+        }
+        if option.is_none(state.requests.cross_caller) {
+            state.requests.cross_caller = Some(arc.share(caller))
+        }
+        if option.is_none(state.retained.ordered) {
+            let Some(first_parts) = deque.get(state.requests.call_credits, 0u64) else {
+                return Error(1008u16)
+            }
+            state
+                .retained
+                .ordered = Some(box.new(wire_ordered(first_parts.owner.epoch, cross_ordered())))
+        }
+        if let Some(mut wire) = state.retained.ordered {
+            if let CrossOrdered(mut cross) = wire.transport {
+                let PostBatch(now: at, generation) = batch
+                let retry_deadline = std.clock.deadline_after_ms(at, 10u64)
+                list.reserve(mut state.requests.cross_posts, list.len(raw_plans))
+                let mut cached_handle = 0u64
+                let mut cached_queue: Option[
+                    View[WireQueueHandle],
+                ] in state.retained.queue_handles = None
+                let mut cached_queue_id = 0u64
+                for raw in raw_plans {
+                    let Some(take funded) = deque.pop_front(mut state.requests.call_credits) else {
+                        return Error(1008u16)
+                    }
+                    let mut parts = take funded
+                    let id = parts.owner.sequence
+                    let number = raw.handle
+                    let mut has_cached = false
+                    if cached_handle == number {
+                        if let Some(_) = cached_queue {
+                            has_cached = true
+                        }
+                    }
+                    if !has_cached {
+                        let Some(found) = map.get(state.retained.queue_handles, number) else {
+                            return Error(1008u16)
+                        }
+                        let Some(qid) = found.cross_queue else {
+                            return Error(1008u16)
+                        }
+                        cached_handle = number
+                        cached_queue_id = qid
+                        cached_queue = Some(found)
+                    }
+                    let (local, digest) = match raw.recovered {
+                        Some((_, verified)) => (false, Some(verified)),
+                        None => (true, None),
+                    }
+                    if parts.digest != digest {
+                        return Error(1008u16)
+                    }
+                    if int.widen(parts.owner.reply_max) < raw.maximum {
+                        return Error(1013u16)
+                    }
+                    if parts.owner.epoch != wire.port.epoch {
+                        return Error(1008u16)
+                    }
+                    let Some(queue) = cached_queue else {
+                        return Error(1008u16)
+                    }
+                    queue_port_register_verified(
+                        mut wire.port,
+                        number,
+                        id,
+                        queue.owner,
+                        local,
+                        raw.position,
+                        digest,
+                    )?
+                    let reply_max = parts.owner.reply_max
+                    if prof.enabled() {
+                        if let Some((stream, _)) = raw.recovered {
+                            parts
+                                .owner
+                                .request = prof.word(stream_request_id(stream.n, raw.position))
+                        }
+                    }
+                    cross_send_posted(mut cross, id, cached_queue_id, generation, take parts)
+                    let refusal = match view raw.refusal {
+                        Some(why) => Some(clone(why)),
+                        None => None,
+                    }
+                    let meta = CrossOrderedMeta(
+                        queue_id: cached_queue_id,
+                        send_id: id,
+                        reply_max,
+                        refusal: take refusal,
+                    )
+                    let cross_item = CrossHeadItem(
+                        call: CrossCall(
+                            send_id: id.n,
+                            dispatch_ns: at,
+                            position: raw.position,
+                            recovered: raw.recovered,
+                            deadline: raw.deadline,
+                            ordinal: raw.ordinal,
+                            ordered: Some(take meta),
+                            activation: None,
+                        ),
+                        caller: None,
+                        key: WireRef(buf_base + raw.buf, raw.key),
+                        arg: WireRef(buf_base + raw.buf, raw.arg),
+                    )
+                    list.push(mut state.requests.cross_posts, take cross_item)
+                }
+                wire.retry_at = Some(retry_deadline)
+                return Ok(())
+            }
+        }
+        return Error(1011u16)
+    }
+    for raw in raw_plans {
+        state.requests.active_credit = deque.pop_front(mut state.requests.call_credits)
+        let refusal = match view raw.refusal {
+            Some(why) => Some(clone(why)),
+            None => None,
+        }
+        wire_post_ordered_raw(
+            s,
+            mut state,
+            RawPlannedOrdered(
+                handle: raw.handle,
+                position: raw.position,
+                recovered: raw.recovered,
+                buf: raw.buf,
+                key: raw.key,
+                arg: raw.arg,
+                ordinal: raw.ordinal,
+                maximum: raw.maximum,
+                deadline: raw.deadline,
+                refusal: take refusal,
+            ),
+            buf_base,
+            Some(batch),
+        )?
+    }
+    Ok(())
 }
 
 fn wire_post_ordered_raw[G: send](
@@ -502,6 +845,9 @@ fn wire_post_ordered_raw[G: send](
                 }
                 cross_send_posted(mut cross, id, queue_id, generation, take parts)
                 wire.retry_at = Some(std.clock.deadline_after_ms(at, 10u64))
+                if option.is_none(state.requests.cross_caller) {
+                    state.requests.cross_caller = Some(arc.share(caller))
+                }
                 let meta = CrossOrderedMeta(queue_id, send_id: id, reply_max, refusal: take refusal)
                 let cross_item = CrossHeadItem(
                     call: CrossCall(
@@ -514,7 +860,7 @@ fn wire_post_ordered_raw[G: send](
                         ordered: Some(take meta),
                         activation: None,
                     ),
-                    caller: arc.share(caller),
+                    caller: None,
                     key: WireRef(buf_base + buf, key_span),
                     arg: WireRef(buf_base + buf, arg_span),
                 )
