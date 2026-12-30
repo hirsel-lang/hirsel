@@ -1,4 +1,49 @@
 // Shared compiled pattern and matcher for path.matches and dir.glob.
+const HIGH_NIBBLES: Inline[u8, 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+// Exact nibble mask for {0x00, '*', '/', '?', '[', '\\'}:
+// 0x00 (lo=0,hi=0), 0x2a '*' (lo=10,hi=2), 0x2f '/' (lo=15,hi=2),
+// 0x3f '?' (lo=15,hi=3), 0x5b '[' (lo=11,hi=5), 0x5c '\\' (lo=12,hi=5).
+// High nibbles 8..15 map to 0 in HIGH_NIBBLES, so UTF-8 bytes >= 0x80 never match.
+const META_LOW_NIBBLES: Inline[u8, 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 32, 32, 0, 0, 12]
+
+const META_BYTE: Inline[bool, 256] = meta_byte_table()
+
+fn meta_byte_table() -> Inline[bool, 256] noalloc {
+    let mut map: Inline[bool, 256] = [false; 256]
+    map[0] = true
+    map[b'*'] = true
+    map[b'?'] = true
+    map[b'['] = true
+    map[b'\\'] = true
+    map[b'/'] = true
+    map
+}
+
+fn scan_literal_run(b: Bytes, start: u64, n: u64) -> u64 noalloc {
+    let mut i = start
+    if n - i >= 16 {
+        let low: Simd[u8, 16] = simd.from(META_LOW_NIBBLES)
+        let high: Simd[u8, 16] = simd.from(HIGH_NIBBLES)
+        let mask15: Simd[u8, 16] = simd.splat(15)
+        let zero: Simd[u8, 16] = simd.splat(0)
+        while i + 16 <= n {
+            let v: Simd[u8, 16] = list.lanes(b, i)
+            let held = simd.swizzle(low, v & mask15) & simd.swizzle(high, v >> 4)
+            let mask = simd.bitmask(simd.eq(held, zero)) ^ 0xffff
+            if mask != 0 {
+                return i + int.widen(int.trailing_zeros(mask))
+            }
+            i += 16
+        }
+    }
+    let meta = view META_BYTE
+    while i < n && !meta[b[i]] {
+        i += 1
+    }
+    i
+}
+
 type Range {
     lo: u32,
     hi: u32
@@ -125,21 +170,27 @@ fn forbidden_component(m: Pattern, lo: u64, hi: u64) -> bool noalloc {
     false
 }
 
-// Adds the scalar of p at `at` to the literal that ends the component starting at token
-// `first`, or starts one. Gives the offset after the scalar.
-fn push_literal(mut m: Pattern, first: u64, p: String, at: u64) -> u64 {
-    let (_, after) = scalar(p, at)
+// Appends a contiguous run of literal bytes b[from, to) to the literal that ends the
+// component starting at token `first`, or starts a new Literal token.
+fn push_literal_bytes(mut m: Pattern, first: u64, b: Bytes, from: u64, to: u64) {
     let start = list.len(m.text)
-    list.append(mut m.text, list.slice(string.as_bytes(p), at, after))
-    let end = list.len(m.text)
+    list.append(mut m.text, list.slice(b, from, to))
+    let end = start + (to - from)
     let count = list.len(m.tokens)
     if count > first {
         if let Literal(begin, _) = m.tokens[count - 1] {
             m.tokens[count - 1] = Literal(begin, end)
-            return after
+            return
         }
     }
     list.push(mut m.tokens, Literal(start, end))
+}
+
+// Adds the scalar of p at `at` to the literal that ends the component starting at token
+// `first`, or starts one. Gives the offset after the scalar.
+fn push_literal(mut m: Pattern, first: u64, p: String, at: u64) -> u64 {
+    let (_, after) = scalar(p, at)
+    push_literal_bytes(mut m, first, string.as_bytes(p), at, after)
     after
 }
 
@@ -152,7 +203,7 @@ pub fn compile(p: String) -> Result[Pattern, path.PatternError] {
         return Error(Syntax(0))
     }
     let mut m = Pattern(
-        parts: list.new(),
+        parts: list.with_capacity(order.min(n, 8)),
         tokens: list.with_capacity(order.min(n, 16)),
         ranges: list.new(),
         text: list.with_capacity(order.min(n, 256)),
@@ -162,7 +213,27 @@ pub fn compile(p: String) -> Result[Pattern, path.PatternError] {
     loop {
         let begin = at
         let start = list.len(m.tokens)
-        let recursive = at + 1 < n
+        let run_end = scan_literal_run(b, at, n)
+        if run_end > at && (run_end == n || b[run_end] == b'/') {
+            let len = run_end - at
+            if (len == 1 && b[at] == b'.') || (len == 2 && b[at] == b'.' && b[at + 1] == b'.') {
+                return Error(Syntax(begin))
+            }
+            let text_start = list.len(m.text)
+            list.append(mut m.text, list.slice(b, at, run_end))
+            list.push(mut m.tokens, Literal(text_start, text_start + len))
+            if literal_base {
+                m.base = run_end
+            }
+            list.push(mut m.parts, Tokens(start, start + 1))
+            if run_end == n {
+                return Ok(take m)
+            }
+            at = run_end + 1
+            continue
+        }
+        let recursive = run_end == at
+            && at + 1 < n
             && b[at] == b'*'
             && b[at + 1] == b'*'
             && (at + 2 == n || separator(b, at + 2) > 0)
@@ -171,6 +242,12 @@ pub fn compile(p: String) -> Result[Pattern, path.PatternError] {
             literal_base = false
             list.push(mut m.parts, Recursive)
         } else {
+            if run_end > at {
+                let text_start = list.len(m.text)
+                list.append(mut m.text, list.slice(b, at, run_end))
+                list.push(mut m.tokens, Literal(text_start, text_start + (run_end - at)))
+                at = run_end
+            }
             while at < n && separator(b, at) == 0 {
                 let (token, after) = match b[at] {
                     0 => return Error(Syntax(at)),
@@ -201,7 +278,9 @@ pub fn compile(p: String) -> Result[Pattern, path.PatternError] {
                         continue
                     }
                     _ => {
-                        at = push_literal(mut m, start, p, at)
+                        let next_end = scan_literal_run(b, at, n)
+                        push_literal_bytes(mut m, start, b, at, next_end)
+                        at = next_end
                         continue
                     }
                 }
@@ -290,6 +369,49 @@ fn is_recursive(m: Pattern, i: u64) -> bool noalloc {
 fn component_accepts(m: Pattern, lo: u64, hi: u64, part: String) -> bool noalloc {
     let b = string.as_bytes(part)
     let mut end = list.len(b)
+    let count = hi - lo
+    if count == 1 {
+        match m.tokens[lo] {
+            Literal(from, to) => return b == list.slice(m.text, from, to),
+            Star => return true,
+            Any => {
+                if end == 0 {
+                    return false
+                }
+                let (_, after) = scalar(part, 0)
+                return after == end
+            }
+            Class(start, stop, negated) => {
+                if end == 0 {
+                    return false
+                }
+                let (c, after) = scalar(part, 0)
+                return after == end && (class_has(m.ranges, start, stop, c) != negated)
+            }
+        }
+    }
+    if count == 2 {
+        if let (Star, Literal(from, to)) = (m.tokens[lo], m.tokens[lo + 1]) {
+            let size = to - from
+            return end >= size && list.starts_with_at(b, end - size, list.slice(m.text, from, to))
+        }
+        if let (Literal(from, to), Star) = (m.tokens[lo], m.tokens[lo + 1]) {
+            return end >= to - from && list.starts_with_at(b, 0, list.slice(m.text, from, to))
+        }
+    }
+    if count == 3 {
+        if let (
+            Literal(f0, t0),
+            Star,
+            Literal(f2, t2),
+        ) = (m.tokens[lo], m.tokens[lo + 1], m.tokens[lo + 2]) {
+            let s0 = t0 - f0
+            let s2 = t2 - f2
+            return end >= s0 + s2
+                && list.starts_with_at(b, 0, list.slice(m.text, f0, t0))
+                && list.starts_with_at(b, end - s2, list.slice(m.text, f2, t2))
+        }
+    }
     let mut at: u64 = 0
     let mut first = lo
     loop {
