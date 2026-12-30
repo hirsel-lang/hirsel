@@ -171,3 +171,370 @@ fn a_three_way_comparison_counts_above_less_below() {
         }
     }
 }
+
+// A limb, and its carry out in the word `out`.
+fn limb_into(sub: bool, dst: u8, src: u8, out: u8) -> List[machine.Op] {
+    let op = if sub {
+        machine.Sub
+    } else {
+        machine.Add
+    }
+    [
+        machine.Arith(op: op, dst: dst, src: src),
+        machine.SetBit(cond: machine.Below, dst: out),
+        machine.Extend(dst: out, src: out, width: 1, signed: false),
+    ]
+}
+
+// The code without the moves that keep the caller's rbx in the frame.
+fn without_saves(code: List[u8]) -> List[u8] {
+    let mut out: List[u8] = []
+    for insn in decoded(code) {
+        let at = insn.at
+        if insn.len == 4 && (insn.opcode == 0x89 || insn.opcode == 0x8B) && code[at + 2] == 0x5D {
+            continue
+        }
+        for k in at .. at + insn.len {
+            list.push(mut out, code[k])
+        }
+    }
+    out
+}
+
+@test
+fn a_carry_crosses_every_limb_past_a_mask_of_one_of_them() {
+    let max = int.U64_MAX
+    // Every limb passes the carry on, worked by hand: all ones and one, and nothing less one.
+    let ripples: List[
+        (bool, u64, Inline[u64, 4], Inline[u64, 4], u64),
+    ] = [
+        (false, 2, [max, max, max, max], [0, 0, 0, 0], 1),
+        (false, 4, [max, max, max, max], [0, 0, 0, 0], 1),
+        (false, 4, [max, max, max, max - 1], [0, 0, 0, max], 0),
+        (true, 2, [0, 0, 0, 0], [max, max, 0, 0], 1),
+        (true, 4, [0, 0, 0, 0], [max, max, max, max], 1),
+        (true, 4, [0, 0, 0, 1], [max, max, max, 0], 0),
+    ]
+    for masked in [false, true] {
+        for (sub, n, a, sums, out) in ripples {
+            let op = if sub {
+                "sub_borrow"
+            } else {
+                "add_carry"
+            }
+            for shown in 0u64 .. n + 1 {
+                let mut src = "fn f(a0: u64, a1: u64, a2: u64, a3: u64, y: u64) -> u64 {\n let (s0, c0) = int.\(op)(a0, y, false)\n"
+                for k in 1u64 .. n {
+                    if masked && k + 1 == n {
+                        string.push(mut src, " let m = a\(k) & 3\n")
+                    }
+                    string.push(mut src, " let (s\(k), c\(k)) = int.\(op)(a\(k), 0, c\(k - 1))\n")
+                }
+                let left = if shown == n {
+                    "int.add_carry(0, 0, c\(n - 1)).0"
+                } else {
+                    "s\(shown)"
+                }
+                let tail = if masked {
+                    " ^ (m << 8)"
+                } else {
+                    ""
+                }
+                string.push(mut src, " \(left)\(tail)\n}\n")
+                let want = if shown == n {
+                    out
+                } else {
+                    sums[shown]
+                }
+                let mask = if masked {
+                    (a[n - 1] & 3) << 8
+                } else {
+                    0
+                }
+                let code = without_saves(inside_frame(code_of(encoded(built_plan(src), 0, 0))))
+                let got = bytes_leave(code, [a[0], a[1], a[2], a[3], 1]).0
+                assert(got == want ^ mask, "\(src) \(got)")
+            }
+        }
+    }
+}
+
+fn low_two(r: u8) -> machine.Op {
+    machine.ArithImm(op: machine.And, dst: r, imm: 3)
+}
+
+fn mix(d: u8, s: u8) -> machine.Op {
+    machine.Arith(op: machine.Xor, dst: d, src: s)
+}
+
+@test
+fn an_operation_between_two_limbs_works_on_the_words_it_was_given() {
+    let ax = machine.RAX
+    let cx = machine.RCX
+    let dx = machine.RDX
+    let di = machine.RDI
+    let si = machine.RSI
+    let r8 = machine.R8
+    let r9 = machine.R9
+    let r10 = machine.R10
+    for sub in [false, true] {
+        // What stands between the limbs, the word the last carry goes into, and what is mixed
+        // into the answer.
+        let cases: List[
+            (List[machine.Op], u8, u8),
+        ] = [
+            ([low_two(dx)], dx, r8),
+            ([machine.ShiftImm(op: machine.ShiftRight, dst: dx, count: 1)], dx, r8),
+            // It takes a sum the chain made.
+            ([low_two(di)], di, r8),
+            ([machine.Arith(op: machine.And, dst: dx, src: di)], dx, r8),
+            // It writes a word the chain took.
+            ([low_two(si)], si, di),
+            // The old word is still needed, in a copy.
+            ([br_move(r9, dx), low_two(dx)], dx, r9),
+            // The second takes what the first made.
+            ([low_two(dx), mix(r8, dx)], dx, r8),
+            // Its own flags are asked.
+            (
+                [
+                    machine.Imm(dst: r8, bits: 0),
+                    low_two(dx),
+                    machine.SetBit(cond: machine.NonZero, dst: r8),
+                ],
+                dx,
+                r8,
+            ),
+        ]
+        for k in 0u64 .. list.len(cases) {
+            let (between, last, extra) = cases[k]
+            let mut ops = limb_into(sub, di, si, r10)
+            for o in view between {
+                list.push(mut ops, o)
+            }
+            for o in limb_into(sub, cx, r10, r10) {
+                list.push(mut ops, o)
+            }
+            let op = if sub {
+                machine.Sub
+            } else {
+                machine.Add
+            }
+            list.push(mut ops, machine.Arith(op: op, dst: last, src: r10))
+            list.push(mut ops, br_move(ax, last))
+            list.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: extra, count: 7))
+            list.push(mut ops, mix(ax, extra))
+            list.push(mut ops, mix(ax, cx))
+            let code = idiom_code(ops)
+            for x in idiom_words() {
+                for y in [0u64, 1u64, int.U64_MAX] {
+                    for w in [0u64, 1u64, int.U64_MAX] {
+                        for z in [0u64, 0x8000000000000006u64, int.U64_MAX] {
+                            let v = 0x35u64
+                            let (s, c) = limb_of(sub, x, y, 0)
+                            let (t, d) = limb_of(sub, w, 0, c)
+                            let (to, more) = match k {
+                                0 => (z & 3, v),
+                                1 => (z >> 1, v),
+                                2 => (s & 3, v),
+                                3 => (z & s, v),
+                                4 => (y & 3, s),
+                                5 => (z & 3, z),
+                                6 => (z & 3, v ^ (z & 3)),
+                                _ => (z & 3, one_when(z & 3 != 0)),
+                            }
+                            let want = limb_of(sub, to, 0, d).0 ^ (more << 7) ^ t
+                            let got = bytes_leave(code, [x, y, z, w, v, 0]).0
+                            assert(got == want, "\(k) \(sub) \(x) \(y) \(w) \(z): \(got)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn a_branch_after_a_chain_goes_where_its_own_question_sends_it() {
+    let ax = machine.RAX
+    let cx = machine.RCX
+    let dx = machine.RDX
+    let di = machine.RDI
+    let si = machine.RSI
+    let r8 = machine.R8
+    let r10 = machine.R10
+    for sub in [false, true] {
+        let op = if sub {
+            machine.Sub
+        } else {
+            machine.Add
+        }
+        for k in 0u64 .. 9 {
+            let mut ops = limb_into(sub, di, si, r10)
+            if k < 3 {
+                for o in limb_into(sub, cx, dx, r8) {
+                    list.push(mut ops, o)
+                }
+                for o in limb_into(sub, cx, r10, r10) {
+                    list.push(mut ops, o)
+                }
+                list.push(mut ops, machine.Arith(op: machine.Or, dst: r8, src: r10))
+            } else if k < 7 {
+                list.push(mut ops, machine.Arith(op: op, dst: cx, src: r10))
+            } else {
+                // The carry of the first limb, when the flag holds the second's.
+                for o in limb_into(sub, cx, r10, r8) {
+                    list.push(mut ops, o)
+                }
+                list.push(mut ops, machine.Test(r10))
+            }
+            let cond = match k {
+                0 | 5 | 7 => machine.NonZero,
+                1 | 8 => machine.Equal,
+                2 | 3 => machine.Below,
+                4 => machine.AboveEq,
+                _ => machine.Overflow,
+            }
+            list.push(mut ops, machine.Branch(cond: cond, to: 2))
+            list.push(mut ops, br_move(ax, cx))
+            let mut p = word_sequence(take ops)
+            list.push(
+                mut p.blocks,
+                machine.MBlock(
+                    kind: machine.Exit,
+                    ops: [
+                        br_move(ax, cx),
+                        machine.ArithImm(op: machine.Xor, dst: ax, imm: -1),
+                        machine.Imm(dst: dx, bits: 0),
+                        machine.Ret,
+                    ],
+                ),
+            )
+            let code = code_of(encoded(p, 0, 0))
+            for x in idiom_words() {
+                for y in [0u64, 1u64, int.U64_MAX] {
+                    for w in idiom_words() {
+                        for z in [0u64, 1u64, int.U64_MAX] {
+                            let (_, c) = limb_of(sub, x, y, 0)
+                            let with = if k < 3 {
+                                z
+                            } else {
+                                0
+                            }
+                            let (high, d) = limb_of(sub, w, with, c)
+                            // One signed step leaves the range only from its very end.
+                            let end = if sub {
+                                1u64 << 63
+                            } else {
+                                0x7fffffffffffffff
+                            }
+                            let taken = match k {
+                                0 | 3 => d == 1,
+                                1 | 4 => d == 0,
+                                2 => false,
+                                5 => high != 0,
+                                6 => c == 1 && w == end,
+                                7 => c == 1,
+                                _ => c == 0,
+                            }
+                            let want = if taken {
+                                ~high
+                            } else {
+                                high
+                            }
+                            let got = bytes_leave(code, [x, y, z, w]).0
+                            assert(got == want, "\(k) \(sub) \(x) \(y) \(w) \(z): \(got)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The code with its one store, of the word 8 bytes past rdi, writing r9 instead.
+fn storing_to_r9(code: List[u8]) -> List[u8] {
+    let mut out: List[u8] = []
+    let mut stores = 0u64
+    for insn in decoded(code) {
+        let end = insn.at + insn.len
+        let form = code[end - 2]
+        if insn.opcode == 0x89 && insn.len == 4 && form & 0xC7 == 0x47 {
+            assert(code[insn.at] & 0xFB == 0x48 && code[end - 1] == 8)
+            stores += 1
+            list.push(mut out, code[insn.at] | 1)
+            list.push(mut out, 0x89)
+            list.push(mut out, 0xC1 | (form & 0x38))
+        } else {
+            for k in insn.at .. end {
+                list.push(mut out, code[k])
+            }
+        }
+    }
+    assert(stores == 1)
+    out
+}
+
+@test
+fn a_store_between_two_limbs_writes_the_word_of_its_moment() {
+    let ax = machine.RAX
+    let cx = machine.RCX
+    let dx = machine.RDX
+    let si = machine.RSI
+    let r8 = machine.R8
+    let r10 = machine.R10
+    let place = machine.Sum(base: machine.RDI, index: machine.NO_REG, shift: 0, offset: 8)
+    for sub in [false, true] {
+        for k in 0u64 .. 3 {
+            let mut ops = limb_into(sub, si, dx, r10)
+            // A limb that the next one changes, a copy of a word from before, and the carry.
+            let stored = match k {
+                0 => si,
+                1 => ax,
+                _ => r10,
+            }
+            if k == 1 {
+                list.push(mut ops, br_move(ax, r8))
+            }
+            list.push(mut ops, machine.StoreAt(src: stored, at: place, width: 8))
+            for o in limb_into(sub, si, r10, r10) {
+                list.push(mut ops, o)
+            }
+            for o in limb_into(sub, cx, r10, r10) {
+                list.push(mut ops, o)
+            }
+            let op = if sub {
+                machine.Sub
+            } else {
+                machine.Add
+            }
+            list.push(mut ops, machine.Arith(op: op, dst: r8, src: r10))
+            list.push(mut ops, br_move(ax, r8))
+            list.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: ax, count: 9))
+            list.push(mut ops, mix(ax, cx))
+            list.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: ax, count: 9))
+            list.push(mut ops, mix(ax, si))
+            list.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: ax, count: 9))
+            list.push(mut ops, mix(ax, machine.R9))
+            let code = storing_to_r9(idiom_code(ops))
+            for x in idiom_words() {
+                for y in idiom_words() {
+                    for w in [0u64, 1u64, int.U64_MAX] {
+                        let v = 0x35u64
+                        let (s, c) = limb_of(sub, x, y, 0)
+                        let (t, d) = limb_of(sub, s, 0, c)
+                        let (u, e) = limb_of(sub, w, 0, d)
+                        let top = limb_of(sub, v, 0, e).0
+                        let left = match k {
+                            0 => s,
+                            1 => v,
+                            _ => c,
+                        }
+                        let want = ((((top << 9) ^ u) << 9) ^ t) << 9 ^ left
+                        let got = bytes_leave(code, [0, x, y, w, v, 0]).0
+                        assert(got == want, "\(k) \(sub) \(x) \(y) \(w): \(got)")
+                    }
+                }
+            }
+        }
+    }
+}

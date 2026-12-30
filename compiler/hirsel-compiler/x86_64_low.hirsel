@@ -1640,6 +1640,10 @@ type ChainStep =
     Put(dst: u8, src: Operand)
     | Keep(slot: u64, src: u8)
     | Fetch(dst: u8, at: machine.Sum, width: u8, signed: bool)
+    | Save(src: u8, at: machine.Sum, width: u8)
+    // `dst` with bits taken, set or turned by `src`, or shifted by a constant, before the
+    // chain first writes the flags.
+    | Alone(op: machine.Op, dst: u8, reads: u64)
     // `dst` = `x` plus or minus `y` and the carry, which leaves its own carry.
     | Limb(sub: bool, from: CarryFrom, dst: u8, x: Operand, y: Operand)
     // The carry of `x` less `y`.
@@ -1653,6 +1657,8 @@ type ChainFlags = NotAsked | Compared(u64, u64) | Carries(u64)
 type Chain {
     end: u64,
     steps: List[ChainStep],
+    // What the branch after the chain asks instead, when it asked for the last carry.
+    turn: Option[machine.Cond],
 }
 
 type ChainWalk {
@@ -1665,6 +1671,8 @@ type ChainWalk {
     copied: u64,
     cells: List[(u64, u64)],
     steps: List[ChainStep],
+    // Steps that go before all of `steps`.
+    first: List[ChainStep],
     // The carry in the flag.
     flag: Option[u64],
     asked: ChainFlags,
@@ -1925,6 +1933,26 @@ fn chain_read(ops: List[machine.Op], j: u64, limit: u64) -> Option[(u64, machine
     None
 }
 
+// A field and its store, which are one instruction too.
+fn chain_write(ops: List[machine.Op], j: u64, limit: u64) -> Option[(u64, machine.Op)] {
+    if let machine.StoreAt(..) = ops[j] {
+        return Some((j, ops[j]))
+    }
+    let machine.Field(base: b, offset: off) = ops[j] else {
+        return None
+    }
+    let k = past(ops, j + 1)
+    if k >= limit || off > 2147483647 {
+        return None
+    }
+    let x = machine.Sum(base: b, index: machine.NO_REG, shift: 0, offset: int.truncate(off))
+    let o = access_at(ops[k], x)?
+    if let machine.StoreAt(..) = o {
+        return Some((k, o))
+    }
+    None
+}
+
 fn chain_fetch(mut w: ChainWalk, o: machine.Op) -> bool {
     let machine.LoadAt(dst: d, at: x, width: width, signed: signed) = o else {
         return false
@@ -1944,6 +1972,132 @@ fn chain_fetch(mut w: ChainWalk, o: machine.Op) -> bool {
     chain_held(mut w, d, v, false)
     list.push(mut w.steps, Fetch(dst: d, at: x, width: width, signed: signed))
     true
+}
+
+// A store leaves the flags alone. It may write a word a slot of the frame shares, so no
+// slot's word counts as known after it.
+fn chain_save(mut w: ChainWalk, o: machine.Op) -> bool {
+    let machine.StoreAt(src: s, at: x, width: width) = o else {
+        return false
+    }
+    if width > 8 {
+        return false
+    }
+    for r in [s, x.base, x.index] {
+        if r != machine.NO_REG && (r >= 16 || w.want[int.widen(r)] != w.have[int.widen(r)]) {
+            return false
+        }
+    }
+    if s >= 16 {
+        return false
+    }
+    list.push(mut w.steps, Save(src: s, at: x, width: width))
+    list.truncate(mut w.cells, 0)
+    w.copied = 0
+    true
+}
+
+// Take op `j` out to before the chain when it works only on words from before it: registers
+// no step has written, into one no step has read. Its flags must not be what a later op asks.
+fn chain_alone(mut w: ChainWalk, o: machine.Op) -> bool {
+    let (d, reads) = if let machine.ArithImm(op: ao, dst: d, ..) = o && plain_bits(ao) {
+        (d, reg_bit(d))
+    } else if let machine.Arith(op: ao, dst: d, src: s) = o && plain_bits(ao) {
+        (d, reg_bit(d) | reg_bit(s))
+    } else if let machine.ShiftImm(dst: d, ..) = o {
+        (d, reg_bit(d))
+    } else {
+        return false
+    }
+    if d >= 16 || !w.opened || list.is_empty(w.steps) {
+        return false
+    }
+    if steps_touch(w.first, reads, d) || steps_touch(w.steps, reads, d) {
+        return false
+    }
+    for r in 0u64 .. 16 {
+        if reads & (1u64 << r) != 0 && (w.want[r] != r || w.have[r] != r) {
+            return false
+        }
+        if r != int.widen(d) && w.want[r] == int.widen(d) {
+            return false
+        }
+    }
+    for (_, v) in view w.cells {
+        if v == int.widen(d) {
+            return false
+        }
+    }
+    list.push(mut w.first, Alone(op: o, dst: d, reads: reads))
+    list.push(mut w.nodes, Unknown)
+    let v = list.len(w.nodes) - 1
+    w.want[int.widen(d)] = v
+    chain_held(mut w, d, v, false)
+    w.asked = NotAsked
+    true
+}
+
+// Whether a step writes one of the registers `reads`, or reads `d`.
+fn steps_touch(steps: List[ChainStep], reads: u64, d: u8) -> bool {
+    for s in view steps {
+        let (used, made) = step_effect(s)
+        if made & reads != 0 || used & reg_bit(d) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn plain_bits(o: machine.ArithOp) -> bool {
+    o == machine.And || o == machine.Or || o == machine.Xor
+}
+
+// The word condition `c` gives as an answer to what the plan last asked.
+fn chain_answer(mut w: ChainWalk, c: machine.Cond) -> Option[u64] {
+    match w.asked {
+        NotAsked => None,
+        Compared(l, r) => if c == machine.Below {
+            Some(chain_below(mut w, l, r))
+        } else if c == machine.Above {
+            Some(chain_below(mut w, r, l))
+        } else if c == machine.NonZero && w.nodes[r] == Number(0) {
+            if is_carry(w, l) && w.flag == Some(l) {
+                Some(l)
+            } else {
+                Some(chain_below(mut w, r, l))
+            }
+        } else {
+            None
+        },
+        Carries(v) => if c == machine.Below {
+            Some(v)
+        } else {
+            None
+        },
+    }
+}
+
+// How the branch after op `j` asks for the carry in the flag, when it is the only reader of
+// the plan's flags and that carry is its answer.
+fn chain_turn(mut w: ChainWalk, ops: List[machine.Op], j: u64, limit: u64) -> Option[machine.Cond] {
+    let at = past(ops, j + 1)
+    if at >= limit || !flags_dead(ops, at) {
+        return None
+    }
+    let machine.Branch(cond: c, ..) = ops[at] else {
+        return None
+    }
+    if c == machine.Overflow {
+        return None
+    }
+    let carry = w.flag?
+    if chain_answer(mut w, c) == Some(carry) {
+        Some(machine.Below)
+    } else if chain_answer(mut w, opposite(c)) == Some(carry) {
+        Some(machine.AboveEq)
+    } else {
+        None
+    }
 }
 
 // Follow op `j`, or say that the chain ends before it.
@@ -1992,14 +2146,15 @@ fn follow_chain(
         let y = w.want[int.widen(s)]
         if ao == machine.Or && w.opened {
             let Some(whole) = chain_whole(mut w, x, y) else {
-                return false
+                return chain_alone(mut w, ops[j])
             }
-            w.asked = NotAsked
+            let zero = chain_number(mut w, 0)
+            w.asked = Compared(whole, zero)
             chain_put(mut w, d, whole)
             return true
         }
         if ao != machine.Add && ao != machine.Sub {
-            return false
+            return chain_alone(mut w, ops[j])
         }
         return chain_sum(mut w, d, ao == machine.Sub, x, y, true, late)
     }
@@ -2071,22 +2226,8 @@ fn follow_chain(
         return true
     }
     if let machine.SetBit(cond: c, dst: d) = ops[j] && d < 16 {
-        let bit = match w.asked {
-            NotAsked => return false,
-            Compared(l, r) => if c == machine.Below {
-                chain_below(mut w, l, r)
-            } else if c == machine.Above {
-                chain_below(mut w, r, l)
-            } else if c == machine.NonZero && w.nodes[r] == Number(0) {
-                chain_below(mut w, r, l)
-            } else {
-                return false
-            },
-            Carries(v) => if c == machine.Below {
-                v
-            } else {
-                return false
-            },
+        let Some(bit) = chain_answer(mut w, c) else {
+            return false
         }
         let whole = is_carry(w, w.want[int.widen(d)]) || bits_clear(p, ops, j, d, ~255u64)
         if whole {
@@ -2108,7 +2249,7 @@ fn follow_chain(
             return true
         }
     }
-    false
+    chain_alone(mut w, ops[j])
 }
 
 // The register op `j` changes by adding or subtracting a word.
@@ -2321,6 +2462,8 @@ fn step_effect(s: ChainStep) -> (u64, u64) {
         Put(dst: d, src: x) => (operand_bit(x), reg_bit(d)),
         Keep(src: r, ..) => (reg_bit(r), 0),
         Fetch(dst: d, at: x, ..) => (sum_regs(x), reg_bit(d)),
+        Save(src: r, at: x, ..) => (sum_regs(x) | reg_bit(r), 0),
+        Alone(dst: d, reads: reads, ..) => (reads, reg_bit(d)),
         Limb(dst: d, x: x, y: y, ..) => (operand_bit(x) | operand_bit(y), reg_bit(d)),
         Ask(x: x, y: y) => (operand_bit(x) | operand_bit(y), 0),
         Raise(src: r, ..) => (reg_bit(r), 0),
@@ -2379,7 +2522,7 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
         while k > 0 {
             k -= 1
             let (reads, writes) = step_effect(steps[k])
-            if let Fetch(..) = steps[k] && reads & reg_bit(s) != 0 {
+            if let Fetch(..) | Save(..) | Alone(..) = steps[k] && reads & reg_bit(s) != 0 {
                 break
             }
             if writes == reg_bit(s) {
@@ -2402,7 +2545,7 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
                 }
                 Limb(sub: sub, from: from, dst: d, x: x, y: y)
             }
-            Keep(..) | Ask(..) | Raise(..) | Fetch(..) => continue,
+            Keep(..) | Ask(..) | Raise(..) | Fetch(..) | Save(..) | Alone(..) => continue,
         }
         steps[first] = first_step
         for k in first + 1 .. at {
@@ -2433,7 +2576,7 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
                     Raise(src: from, by: from)
                 }
                 Flag(dst: to) => Flag(dst: to),
-                Fetch(..) => steps[k],
+                Fetch(..) | Save(..) | Alone(..) => steps[k],
             }
         }
         for k in at + 1 .. list.len(steps) {
@@ -2541,7 +2684,8 @@ fn step_cost(s: ChainStep) -> Option[(u64, u64)] {
             },
         )),
         Keep(..) => Some((1, 8)),
-        Fetch(..) => Some((1, 9)),
+        Fetch(..) | Save(..) => Some((1, 9)),
+        Alone(op: o, ..) => Some((1, op_max_bytes(o))),
         Flag(..) => Some((2, 8)),
         Ask(x: AsNumber(_), ..) | Ask(x: InFrame(_), y: InFrame(_) | AsNumber(_)) => None,
         Ask(x: InFrame(_), y: InRegister(_)) => Some((1, 8)),
@@ -2736,6 +2880,7 @@ fn limb_order(
             Limb(sub: true, from: FlagIn, dst: temp, x: InRegister(h), y: InRegister(k)),
             Flag(dst: answer),
         ],
+        turn: None,
     ))
 }
 
@@ -2765,6 +2910,7 @@ fn carry_chain(
             copied: 0,
             cells: [],
             steps: [],
+            first: [],
             flag: None,
             asked: NotAsked,
             links: 0,
@@ -2782,7 +2928,7 @@ fn carry_chain(
                 w.asked = Compared(int.widen(r), zero)
             }
         }
-        let mut best: Option[(u64, u64)] = None
+        let mut best: Option[(u64, u64, u64, Option[machine.Cond])] = None
         let mut j = at.op
         for n in 0u64 .. 128 {
             j = if n == 0 {
@@ -2824,11 +2970,27 @@ fn carry_chain(
                 j = k
                 continue
             }
+            if w.links != 0 {
+                if let Some((k, write)) = chain_write(ops, j, limit) {
+                    if !chain_save(mut w, write) {
+                        break
+                    }
+                    j = k
+                    continue
+                }
+            }
             if !follow_chain(mut w, p, ops, j, late) {
                 break
             }
-            if w.links == 0 || !chain_word(w, ops[j]) || !flags_dead(ops, j) {
+            if w.links == 0 || !chain_word(w, ops[j]) {
                 continue
+            }
+            let mut turn: Option[machine.Cond] = None
+            if !flags_dead(ops, j) {
+                turn = chain_turn(mut w, ops, j, limit)
+                if turn == None {
+                    continue
+                }
             }
             let live = live_at(p, ins, mut tail, at.block, j + 1)
             let mut agrees = true
@@ -2839,14 +3001,21 @@ fn carry_chain(
                 }
             }
             if agrees {
-                best = Some((j + 1, list.len(w.steps)))
+                best = Some((j + 1, list.len(w.steps), list.len(w.first), turn))
             }
         }
-        let Some((end, count)) = best else {
+        let Some((end, count, firsts, turn)) = best else {
             continue
         }
         let live = live_at(p, ins, mut tail, at.block, end)
-        let mut steps = needed_steps(w.steps, count, live)
+        let mut all: List[ChainStep] = []
+        for k in 0u64 .. firsts {
+            list.push(mut all, w.first[k])
+        }
+        for k in 0u64 .. count {
+            list.push(mut all, w.steps[k])
+        }
+        let mut steps = needed_steps(all, firsts + count, live)
         land_steps(mut steps, live)
         let mut fits = settle_raises(mut steps, live)
         let mut plan_insns = 0u64
@@ -2868,7 +3037,7 @@ fn carry_chain(
             }
         }
         if fits && insns < plan_insns && room <= plan_bytes {
-            return Some(Chain(end: end, steps: take steps))
+            return Some(Chain(end: end, steps: take steps, turn: turn))
         }
     }
     None
@@ -2933,7 +3102,12 @@ fn put_operand(mut a: Asm, at: At, dst: u8, src: Operand) -> Result[(), EncodeFa
     }
 }
 
-fn emit_chain(mut a: Asm, at: At, steps: List[ChainStep]) -> Result[(), EncodeFault] {
+fn emit_chain(
+    mut a: Asm,
+    p: machine.Plan,
+    at: At,
+    steps: List[ChainStep],
+) -> Result[(), EncodeFault] {
     for s in view steps {
         match s {
             Put(dst: d, src: x) => put_operand(mut a, at, d, x)?,
@@ -2941,6 +3115,8 @@ fn emit_chain(mut a: Asm, at: At, steps: List[ChainStep]) -> Result[(), EncodeFa
             Fetch(dst: d, at: x, width: width, signed: signed) => {
                 load_at_op(mut a, d, x, width, signed)?
             }
+            Save(src: r, at: x, width: width) => store_at_op(mut a, r, x, width)?,
+            Alone(op: o, ..) => op(mut a, p, at, o)?,
             Flag(dst: d) => {
                 set_bit(mut a, machine.Below, d)?
                 low_op(mut a, [0x0F, 0xB6], d, d, false, true)?
