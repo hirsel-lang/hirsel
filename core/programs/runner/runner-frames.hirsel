@@ -1,0 +1,2232 @@
+const FRAME_POOL_CHUNK_BYTES: u64 = 65536u64
+
+const FRAME_POOL_MIN_CHUNK_BYTES: u64 = 4096u64
+
+const FRAME_POOL_MAX_CHUNKS: u64 = 32u64
+
+const FRAME_POOL_CHANNEL_SLOTS: u64 = 32u64
+
+const FRAME_POOL_MAX_BYTES: u64 = 2097152u64
+
+type FrameRequest: send {
+    watching: bool,
+    image_req: u64,
+}
+
+type FrameAsk: send {
+    cell: Latest[FrameRequest],
+    pool: Sender[Arc[Bytes]],
+}
+
+type HeadFrameFeed: send {
+    ask: Latest[FrameRequest],
+    watching: bool,
+    served_image: u64,
+    pending_image: bool,
+    orphan_dropped: u64,
+}
+
+type FramePacket: send {
+    chunks: List[Arc[Bytes]],
+    gap: bool,
+    dropped_chunks: u64,
+}
+
+type FramesBase: send {
+    version: u64,
+    commit_time: Option[u64],
+    store_id: store.StoreId,
+    logs: Map[u32, store.LogBounds],
+}
+
+type FrameEditValue = FramePut(Arc[Bytes]) | FrameDelete | FrameDirect
+
+type FrameEdit {
+    key: Bytes,
+    first_prior: u32,
+    value: FrameEditValue,
+}
+
+type PendingFrameRound {
+    old_logs: Map[u32, store.LogBounds],
+    new_logs: Map[u32, store.LogBounds],
+    edits: List[FrameEdit],
+}
+
+type DecodedFrameRound {
+    from_version: u64,
+    to_version: u64,
+    commit_time: Option[u64],
+    next_logs: Map[u32, store.LogBounds],
+    hits: List[(u64, bool)],
+    edits: List[FrameEdit],
+}
+
+type FrameDecodeOutcome = FrameDecoded(DecodedFrameRound) | FrameNeedGap
+
+type StagedFrameRound {
+    base: u64,
+    version: u64,
+    commit_time: Option[u64],
+    next_logs: Map[u32, store.LogBounds],
+    fenced: Fenced,
+    views: List[ViewRound],
+    reruns: List[(u64, ViewCause)],
+    direct_views: List[u64],
+    edits: List[FrameEdit],
+}
+
+type FrameViewResult = FrameViewProjected(SubUpdate) | FrameViewNeedsSnapshot | FrameViewNeedGap
+
+fn frame_ask(take pool: Sender[Arc[Bytes]]) -> FrameAsk {
+    FrameAsk(
+        cell: latest.new(arc.new(FrameRequest(watching: false, image_req: 0u64))),
+        pool: take pool,
+    )
+}
+
+fn head_frame_feed(take ask: Latest[FrameRequest]) -> HeadFrameFeed {
+    HeadFrameFeed(
+        ask: take ask,
+        watching: false,
+        served_image: 0u64,
+        pending_image: false,
+        orphan_dropped: 0u64,
+    )
+}
+
+fn frames_base_from_snapshot(s: store.Snapshot) -> FramesBase {
+    FramesBase(
+        version: store.version(s),
+        commit_time: store.commit_time(s),
+        store_id: store.snapshot_identity(s),
+        logs: store.snapshot_log_bounds(s),
+    )
+}
+
+fn clone_frame_packet_for_stage(packet: FramePacket) -> FramePacket {
+    let mut chunks: List[Arc[Bytes]] = list.with_capacity(list.len(packet.chunks))
+    for chunk in packet.chunks {
+        list.push(mut chunks, arc.share(chunk))
+    }
+    FramePacket(chunks: take chunks, gap: packet.gap, dropped_chunks: 0u64)
+}
+
+fn join_frame_packet(mut dst: FramePacket, take src: FramePacket) {
+    let FramePacket(chunks: take src_chunks, gap: src_gap, dropped_chunks: src_dropped) = take src
+    dst.gap = dst.gap || src_gap
+    dst.dropped_chunks = int.saturating_add(dst.dropped_chunks, src_dropped)
+    if dst.gap {
+        dst.dropped_chunks = int.saturating_add(dst.dropped_chunks, list.len(dst.chunks))
+        dst.dropped_chunks = int.saturating_add(dst.dropped_chunks, list.len(src_chunks))
+        dst.chunks = list.new()
+    } else {
+        for take chunk in take src_chunks {
+            list.push(mut dst.chunks, take chunk)
+        }
+    }
+}
+
+fn frame_pool_target(staging: u64) -> (u64, u64) {
+    let room = publisher_read_room()
+    let half_staging = staging / 2u64
+    let quarter_room = room / 4u64
+    let budget = order.min(FRAME_POOL_MAX_BYTES, order.min(half_staging, quarter_room))
+    if budget < FRAME_POOL_MIN_CHUNK_BYTES {
+        return (0u64, 0u64)
+    }
+    let chunk = order.min(
+        FRAME_POOL_CHUNK_BYTES,
+        order.max(FRAME_POOL_MIN_CHUNK_BYTES, budget / 4u64),
+    )
+    let chunks = order.min(FRAME_POOL_MAX_CHUNKS, order.max(1u64, budget / chunk))
+    (chunk, chunks)
+}
+
+fn refill_frame_pool(rounds: RoundRegister, mut state: PublicationState, staging: u64) {
+    if !state.frame_watching {
+        return
+    }
+    let Some(ask) = view rounds.frames else {
+        return
+    }
+    let (chunk_bytes, target_chunks) = frame_pool_target(staging)
+    if chunk_bytes == 0u64 || target_chunks == 0u64 {
+        return
+    }
+    let reserve = publisher_outcome_reserve()
+    while state.pool_chunks_live < target_chunks limit FRAME_POOL_MAX_CHUNKS {
+        if publisher_read_room() < int.saturating_add(chunk_bytes, reserve) {
+            break
+        }
+        let allocated = bound bytes chunk_bytes + 512u64 {
+            let mut raw: Bytes = list.new()
+            if let Error(_) = list.try_reserve(mut raw, chunk_bytes) {
+                None
+            } else {
+                Some(arc.new(take raw))
+            }
+        }
+        let Ok(Some(take chunk)) = take allocated else {
+            break
+        }
+        match channel.try_send(ask.pool, take chunk) {
+            Ok(()) => {
+                state.pool_chunks_live += 1u64
+            },
+            Error(_) => break,
+        }
+    }
+}
+
+fn recycle_frame_chunks(
+    rounds: RoundRegister,
+    mut state: PublicationState,
+    take packet: FramePacket,
+) {
+    let FramePacket(chunks: take chunks, dropped_chunks, ..) = take packet
+    state.pool_chunks_live = int.saturating_sub(state.pool_chunks_live, dropped_chunks)
+    let Some(ask) = view rounds.frames else {
+        state.pool_chunks_live = int.saturating_sub(state.pool_chunks_live, list.len(chunks))
+        return
+    }
+    if !state.frame_watching {
+        state.pool_chunks_live = int.saturating_sub(state.pool_chunks_live, list.len(chunks))
+        return
+    }
+    for take raw_chunk in take chunks {
+        let mut chunk = take raw_chunk
+        let cleared = arc.with_unique(
+            mut chunk,
+            fn(mut raw: Bytes) {
+                list.clear(mut raw)
+            },
+        )
+        if option.is_some(cleared) {
+            match channel.try_send(ask.pool, take chunk) {
+                Ok(()) => (),
+                Error(_) => {
+                    state.pool_chunks_live = int.saturating_sub(state.pool_chunks_live, 1u64)
+                },
+            }
+        } else {
+            state.pool_chunks_live = int.saturating_sub(state.pool_chunks_live, 1u64)
+        }
+    }
+}
+
+fn publish_frame_request(rounds: RoundRegister, watching: bool, image_req: u64) {
+    if let (Some(ask), Some(to)) = (view rounds.frames, view rounds.head) {
+        latest.publish(ask.cell, arc.new(FrameRequest(watching, image_req)))
+        wake_head(to)
+    }
+}
+
+fn ask_frame_image(rounds: RoundRegister, mut state: PublicationState, staging: u64) {
+    if option.is_none(rounds.frames) {
+        return
+    }
+    state.frame_watching = true
+    refill_frame_pool(rounds, mut state, staging)
+    if !state.frame_image_pending {
+        state.frame_image_req += 1u64
+        state.frame_image_pending = true
+        publish_frame_request(rounds, true, state.frame_image_req)
+    }
+}
+
+fn ask_frame_stop(rounds: RoundRegister, mut state: PublicationState) {
+    if option.is_none(rounds.frames) || !state.frame_watching {
+        return
+    }
+    state.frame_watching = false
+    state.frame_image_pending = false
+    publish_frame_request(rounds, false, state.frame_image_req)
+}
+
+fn route_hit_slice(
+    root: Option[Box[Route]],
+    low: View[Bytes],
+    high: Option[View[Bytes]],
+    read_only: bool,
+    cover_max: u64,
+    mut hits: Map[u64, bool],
+) -> Result[bool, Capacity] {
+    let Some(node) = view root else {
+        return Ok(false)
+    }
+    let max_at: View[Bytes] = node.max.at
+    let reaches_max = if node.max.included {
+        max_at >= low
+    } else {
+        max_at > low
+    }
+    if !reaches_max {
+        return Ok(false)
+    }
+    let mut matched = route_hit_slice(node.left, low, high, read_only, cover_max, mut hits)?
+    let route_low: View[Bytes] = node.key.low
+    let past = match high {
+        Some(end) => route_low >= end,
+        None => route_low > low,
+    }
+    if past {
+        return Ok(matched)
+    }
+    let read = node.key.route_position > cover_max
+    let end_at: View[Bytes] = node.end.at
+    let reaches_end = if node.end.included {
+        end_at >= low
+    } else {
+        end_at > low
+    }
+    if (read || !read_only) && reaches_end {
+        matched = true
+        if !map.contains(hits, node.key.serial) {
+            map.try_reserve(mut hits, 1u64)?
+            map.insert(mut hits, node.key.serial, read)
+        } else if read {
+            map.insert(mut hits, node.key.serial, true)
+        }
+    }
+    if route_hit_slice(node.right, low, high, read_only, cover_max, mut hits)? {
+        matched = true
+    }
+    Ok(matched)
+}
+
+fn decode_frame_round[G: send, H: shareable + inert + send](
+    b: Board[G, H],
+    base: FramesBase,
+    target_version: u64,
+    chunks: List[Arc[Bytes]],
+) -> FrameDecodeOutcome {
+    if target_version < base.version {
+        return FrameNeedGap
+    }
+    if target_version == base.version && list.is_empty(chunks) {
+        return FrameDecoded(DecodedFrameRound(
+            from_version: base.version,
+            to_version: base.version,
+            commit_time: base.commit_time,
+            next_logs: clone(base.logs),
+            hits: list.new(),
+            edits: list.new(),
+        ))
+    }
+    let room = publisher_read_room()
+    let attempted = bound bytes room {
+        decode_frame_round_inner(b.subs, base, target_version, chunks)
+    }
+    match take attempted {
+        Ok(take outcome) => take outcome,
+        Error(_) => FrameNeedGap,
+    }
+}
+
+fn decode_frame_round_inner(
+    subs: Subscriptions,
+    base: FramesBase,
+    target_version: u64,
+    chunks: List[Arc[Bytes]],
+) -> FrameDecodeOutcome {
+    let mut next_logs: Map[u32, store.LogBounds] = map.new()
+    if let Error(_) = map.try_reserve(mut next_logs, map.len(base.logs)) {
+        return FrameNeedGap
+    }
+    for (id, bounds) in base.logs {
+        map.insert(mut next_logs, id, bounds)
+    }
+    let mut hits: Map[u64, bool] = map.new()
+    let mut edits: List[FrameEdit] = list.new()
+    let mut edit_index: Map[Bytes, u64] = map.new()
+    let mut trims: List[(u32, store.LogSeq)] = list.new()
+    let mut last_time = base.commit_time
+    let decoded_last = store.decode_published_frames(
+        chunks,
+        base.version + 1u64,
+        scoped fn(_version: u64, at: u64) -> Result[(), ()] {
+            last_time = Some(at)
+            Ok(())
+        },
+        scoped fn(
+            key: View[Bytes],
+            prior: u32,
+            val: Option[View[Bytes]],
+            direct: bool,
+        ) -> Result[(), ()] {
+            if list.len(key) == 12u64 && (direct || option.is_some(val)) {
+                let col_id: u32 = list.word_be(key, 0u64)
+                let log_update = if let Some(bounds) = map.get(next_logs, col_id) {
+                    let seq_n: u64 = list.word_be(key, 4u64)
+                    let next_n = int.saturating_add(seq_n, 1u64)
+                    if next_n > bounds.next.n {
+                        Some(store.LogBounds(first: bounds.first, next: store.LogSeq(n: next_n)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+                if let Some(updated) = log_update {
+                    map.insert(mut next_logs, col_id, updated)
+                }
+            }
+            let matched = match route_hit_slice(
+                subs.root,
+                key,
+                None,
+                false,
+                subs.cover_max,
+                mut hits,
+            ) {
+                Ok(hit) => hit,
+                Error(_) => return Error(()),
+            }
+            if !matched {
+                return Ok(())
+            }
+            let owned_key = clone(key)
+            let owned_val: FrameEditValue = if direct {
+                FrameDirect
+            } else {
+                match val {
+                    Some(v) => FramePut(arc.new(clone(v))),
+                    None => FrameDelete,
+                }
+            }
+            if let Some(idx) = map.get(edit_index, owned_key) {
+                edits[idx].value = take owned_val
+            } else {
+                if let Error(_) = list.try_reserve(mut edits, 1u64) {
+                    return Error(())
+                }
+                if let Error(_) = map.try_reserve(mut edit_index, 1u64) {
+                    return Error(())
+                }
+                let idx = list.len(edits)
+                map.insert(mut edit_index, clone(owned_key), idx)
+                list.push(
+                    mut edits,
+                    FrameEdit(key: take owned_key, first_prior: prior, value: take owned_val),
+                )
+            }
+            Ok(())
+        },
+        scoped fn(col_id: u32, floor: store.LogSeq) -> Result[(), ()] {
+            if let Error(_) = list.try_reserve(mut trims, 1u64) {
+                return Error(())
+            }
+            list.push(mut trims, (col_id, floor))
+            Ok(())
+        },
+    )
+    let Ok(last_v) = decoded_last else {
+        return FrameNeedGap
+    }
+    if last_v != target_version {
+        return FrameNeedGap
+    }
+    for (col_id, floor) in trims {
+        if let Some(bounds) = map.get(next_logs, col_id) {
+            let first = if floor > bounds.first {
+                floor
+            } else {
+                bounds.first
+            }
+            let next = if floor > bounds.next {
+                floor
+            } else {
+                bounds.next
+            }
+            map.insert(mut next_logs, col_id, store.LogBounds(first, next))
+        }
+    }
+    for (col_id, old_b) in base.logs {
+        let Some(new_b) = map.get(next_logs, col_id) else {
+            return FrameNeedGap
+        }
+        if old_b.first != new_b.first || old_b.next != new_b.next {
+            let prefix = cover_prefix(col_id, 4u64)
+            if let Error(_) = route_hit(subs.root, prefix, None, true, subs.cover_max, mut hits) {
+                return FrameNeedGap
+            }
+        }
+        if new_b.first > old_b.first {
+            let trim_end = if old_b.next < new_b.first {
+                old_b.next
+            } else {
+                new_b.first
+            }
+            if old_b.first < trim_end {
+                let lo = cover_log_key(col_id, old_b.first)
+                let hi = cover_log_key(col_id, trim_end)
+                if let Error(
+                    _,
+                ) = route_hit(subs.root, lo, Some(view hi), false, subs.cover_max, mut hits) {
+                    return FrameNeedGap
+                }
+            }
+        }
+    }
+    if let (Some(from), Some(to)) = (base.commit_time, last_time) {
+        if from < to {
+            let passed = store.clock_key(from + 1u64)
+            let end = clock_end(to)
+            if let Error(
+                _,
+            ) = route_hit(subs.root, passed, Some(view end), false, subs.cover_max, mut hits) {
+                return FrameNeedGap
+            }
+        }
+    }
+    let mut final_edits: List[FrameEdit] = list.new()
+    if let Error(_) = list.try_reserve(mut final_edits, list.len(edits)) {
+        return FrameNeedGap
+    }
+    for take edit in take edits {
+        if edit.first_prior == 0u32 {
+            if let FrameDelete = view edit.value {
+                continue
+            }
+        }
+        let mut trimmed_out = false
+        if list.len(edit.key) == 12u64 {
+            let col_id: u32 = list.word_be(edit.key, 0u64)
+            if let Some(new_b) = map.get(next_logs, col_id) {
+                let seq = store.LogSeq(n: list.word_be(edit.key, 4u64))
+                if seq < new_b.first {
+                    trimmed_out = true
+                }
+            }
+        }
+        if !trimmed_out {
+            list.push(mut final_edits, take edit)
+        }
+    }
+    list.sort(
+        mut final_edits,
+        scoped fn(a: FrameEdit, right: FrameEdit) -> Order {
+            list.compare_bytes(a.key, right.key)
+        },
+    )
+    let mut ordered_hits: List[(u64, bool)] = list.new()
+    if let Error(_) = list.try_reserve(mut ordered_hits, map.len(hits)) {
+        return FrameNeedGap
+    }
+    for (serial, read) in hits {
+        list.push(mut ordered_hits, (serial, read))
+    }
+    list.sort(
+        mut ordered_hits,
+        scoped fn(a: (u64, bool), right: (u64, bool)) -> Order {
+            if a.0 < right.0 {
+                Less
+            } else if a.0 > right.0 {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    FrameDecoded(DecodedFrameRound(
+        from_version: base.version,
+        to_version: target_version,
+        commit_time: last_time,
+        next_logs: take next_logs,
+        hits: take ordered_hits,
+        edits: take final_edits,
+    ))
+}
+
+fn edit_lower_bound(edits: List[FrameEdit], target: View[Bytes]) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(edits)
+    while lo < hi limit list.len(edits) + 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        if list.compare_bytes(edits[mid].key, target) == Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn resolve_frame_spans(
+    spans: List[Cover],
+    bindings: List[BoundSlot],
+    logs: Map[u32, store.LogBounds],
+) -> Result[List[Cover], ()] {
+    let mut built: List[Cover] = list.with_capacity(list.len(spans))
+    for span in spans {
+        if let Some(length) = span.tail {
+            if length == 0u64 {
+                return Error(())
+            }
+            let col_id = bindings[span.slot].collection.1
+            let Some(ends) = map.get(logs, col_id) else {
+                return Error(())
+            }
+            let count = int.saturating_sub(ends.next.n, ends.first.n)
+            let take_n = order.min(length, count)
+            let first = store.LogSeq(n: ends.next.n - take_n)
+            if first < ends.next {
+                list.push(
+                    mut built,
+                    Cover(
+                        slot: span.slot,
+                        low: arc.new(cover_log_key(col_id, first)),
+                        high: arc.new(cover_log_key(col_id, ends.next)),
+                        tail: None,
+                    ),
+                )
+            }
+        } else {
+            list.push(mut built, clone(span))
+        }
+    }
+    Ok(merge_covers(take built))
+}
+
+fn trim_overlap_seq_bounds(
+    col_id: u32,
+    span_low: View[Bytes],
+    span_high: View[Bytes],
+    old_first: u64,
+    trim_end: u64,
+) -> (u64, u64) {
+    if old_first >= trim_end {
+        return (0u64, 0u64)
+    }
+    let first_key = cover_log_key(col_id, store.LogSeq(n: old_first))
+    let lo_seq = if list.compare_bytes(span_low, first_key) != Greater {
+        old_first
+    } else if list.len(span_low) < 4u64 {
+        old_first
+    } else {
+        let lo_col: u32 = list.word_be(span_low, 0u64)
+        if lo_col > col_id {
+            return (0u64, 0u64)
+        } else if lo_col < col_id {
+            old_first
+        } else if list.len(span_low) < 12u64 {
+            old_first
+        } else {
+            let s0: u64 = list.word_be(span_low, 4u64)
+            let k0 = cover_log_key(col_id, store.LogSeq(n: s0))
+            if list.compare_bytes(k0, span_low) == Less {
+                int.saturating_add(s0, 1u64)
+            } else {
+                s0
+            }
+        }
+    }
+    let end_key = cover_log_key(col_id, store.LogSeq(n: trim_end))
+    let hi_seq = if list.compare_bytes(span_high, end_key) != Less {
+        trim_end
+    } else if list.len(span_high) < 4u64 {
+        return (0u64, 0u64)
+    } else {
+        let hi_col: u32 = list.word_be(span_high, 0u64)
+        if hi_col < col_id {
+            return (0u64, 0u64)
+        } else if hi_col > col_id {
+            trim_end
+        } else if list.len(span_high) < 12u64 {
+            return (0u64, 0u64)
+        } else {
+            let s1: u64 = list.word_be(span_high, 4u64)
+            let k1 = cover_log_key(col_id, store.LogSeq(n: s1))
+            if list.compare_bytes(k1, span_high) == Less {
+                order.min(trim_end, int.saturating_add(s1, 1u64))
+            } else {
+                order.min(trim_end, s1)
+            }
+        }
+    }
+    if lo_seq >= hi_seq {
+        (0u64, 0u64)
+    } else {
+        (lo_seq, hi_seq)
+    }
+}
+
+fn clone_frame_edit_value(value: FrameEditValue) -> FrameEditValue {
+    match value {
+        FramePut(v) => FramePut(arc.share(v)),
+        FrameDelete => FrameDelete,
+        FrameDirect => FrameDirect,
+    }
+}
+
+fn clone_frame_edit(edit: FrameEdit) -> FrameEdit {
+    FrameEdit(
+        key: clone(edit.key),
+        first_prior: edit.first_prior,
+        value: clone_frame_edit_value(edit.value),
+    )
+}
+
+fn merge_frame_rounds(
+    rounds: List[PendingFrameRound],
+    start_idx: u64,
+) -> Result[PendingFrameRound, ()] {
+    let total = list.len(rounds)
+    if start_idx >= total {
+        return Error(())
+    }
+    let room = publisher_read_room()
+    let merged = bound bytes room {
+        if start_idx + 1u64 == total {
+            let single = view rounds[start_idx]
+            let mut edits: List[FrameEdit] = list.with_capacity(list.len(single.edits))
+            for edit in single.edits {
+                list.push(mut edits, clone_frame_edit(edit))
+            }
+            return Ok(PendingFrameRound(
+                old_logs: clone(single.old_logs),
+                new_logs: clone(single.new_logs),
+                edits: take edits,
+            ))
+        }
+        let old_logs = clone(rounds[start_idx].old_logs)
+        let new_logs = clone(rounds[total - 1u64].new_logs)
+        let mut edits: List[FrameEdit] = list.new()
+        let mut edit_index: Map[Bytes, u64] = map.new()
+        let mut r = start_idx
+        while r < total limit total - start_idx {
+            for edit in rounds[r].edits {
+                if let Some(idx) = map.get(edit_index, edit.key) {
+                    edits[idx].value = clone_frame_edit_value(edit.value)
+                } else {
+                    list.try_reserve(mut edits, 1u64) ?=> |_| ()
+                    map.try_reserve(mut edit_index, 1u64) ?=> |_| ()
+                    let idx = list.len(edits)
+                    map.insert(mut edit_index, clone(edit.key), idx)
+                    list.push(mut edits, clone_frame_edit(edit))
+                }
+            }
+            r += 1u64
+        }
+        let mut final_edits: List[FrameEdit] = list.new()
+        list.try_reserve(mut final_edits, list.len(edits)) ?=> |_| ()
+        for take edit in take edits {
+            if edit.first_prior == 0u32 {
+                if let FrameDelete = view edit.value {
+                    continue
+                }
+            }
+            let mut trimmed_out = false
+            if list.len(edit.key) == 12u64 {
+                let col_id: u32 = list.word_be(edit.key, 0u64)
+                if let Some(new_b) = map.get(new_logs, col_id) {
+                    let seq = store.LogSeq(n: list.word_be(edit.key, 4u64))
+                    if seq < new_b.first {
+                        trimmed_out = true
+                    }
+                }
+            }
+            if !trimmed_out {
+                list.push(mut final_edits, take edit)
+            }
+        }
+        list.sort(
+            mut final_edits,
+            scoped fn(a: FrameEdit, right: FrameEdit) -> Order {
+                list.compare_bytes(a.key, right.key)
+            },
+        )
+        let out: Result[
+            PendingFrameRound,
+            (),
+        ] = Ok(PendingFrameRound(
+            old_logs: take old_logs,
+            new_logs: take new_logs,
+            edits: take final_edits,
+        ))
+        take out
+    }
+    match take merged {
+        Ok(Ok(take out)) => Ok(take out),
+        Ok(Error(())) | Error(_) => Error(()),
+    }
+}
+
+fn emit_frame_tail_delta(
+    slot: u16,
+    lo: View[Bytes],
+    hi: View[Bytes],
+    inserting: bool,
+    binding: BoundSlot,
+    edits: List[FrameEdit],
+    out: Log[Row],
+) -> Result[(), ()] {
+    if list.len(lo) != 12u64 || list.len(hi) != 12u64 {
+        return Error(())
+    }
+    let col_id = binding.collection.1
+    let lo_col: u32 = list.word_be(lo, 0u64)
+    let hi_col: u32 = list.word_be(hi, 0u64)
+    if lo_col != col_id || hi_col != col_id {
+        return Error(())
+    }
+    let s_lo: u64 = list.word_be(lo, 4u64)
+    let s_hi: u64 = list.word_be(hi, 4u64)
+    if s_lo >= s_hi {
+        return Ok(())
+    }
+    if !inserting {
+        let mut s = s_lo
+        while s < s_hi limit s_hi - s_lo {
+            let key = cover_log_key(col_id, store.LogSeq(n: s))
+            log.append(out, Row(slot: slot, key: take key, value: None))
+            s += 1u64
+        }
+        return Ok(())
+    }
+    let mut idx = edit_lower_bound(edits, lo)
+    let mut s = s_lo
+    while s < s_hi limit s_hi - s_lo {
+        let expected_key = cover_log_key(col_id, store.LogSeq(n: s))
+        if idx >= list.len(edits) || edits[idx].key != expected_key {
+            return Error(())
+        }
+        let edit = view edits[idx]
+        let FramePut(val) = view edit.value else {
+            return Error(())
+        }
+        let change = store.Change(tree_key: clone(expected_key), value: Some(arc.share(val)))
+        let Ok(take published) = (binding.publish_value)(change) else {
+            return Error(())
+        }
+        log.append(out, Row(slot: slot, key: take expected_key, value: take published))
+        idx += 1u64
+        s += 1u64
+    }
+    Ok(())
+}
+
+fn view_can_frame_rerun[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    store_id: store.StoreId,
+    logs: Map[u32, store.LogBounds],
+    entry_key: Bytes,
+    image: Viewed,
+) -> bool {
+    let Some(Query(_, _, registered)) = registered_adapter(r, entry_key) else {
+        return false
+    }
+    let Some(bindings) = view registered.bindings else {
+        return false
+    }
+    for span in image.covers {
+        let binding = view bindings[span.slot]
+        if option.is_some(binding.ready) {
+            return false
+        }
+        if binding.collection.0 != store_id {
+            return false
+        }
+        if option.is_some(span.tail) && !map.contains(logs, binding.collection.1) {
+            return false
+        }
+    }
+    true
+}
+
+fn view_can_use_frames[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    base: FramesBase,
+    entry_key: Bytes,
+    image: Viewed,
+    cause: ViewCause,
+) -> bool {
+    if cause != CoverPatch {
+        return false
+    }
+    view_can_frame_rerun(r, base.store_id, base.logs, entry_key, image)
+}
+
+fn finish_frame_projection_issue(version: u64, take problem: ProjectionIssue) -> FrameViewResult {
+    runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+    match take problem {
+        ProjectionStopped(take why) => FrameViewProjected(EndSub(take why)),
+        ProjectionRead(_) => FrameViewNeedGap,
+    }
+}
+
+fn project_frame_view[G: send, H: shareable + inert + send](
+    b: Board[G, H],
+    old_logs: Map[u32, store.LogBounds],
+    new_logs: Map[u32, store.LogBounds],
+    edits: List[FrameEdit],
+    entry_key: Bytes,
+    image: Viewed,
+    version: u64,
+    snap: Option[View[store.Snapshot]],
+) -> FrameViewResult waits {
+    runner_mark_reactive_refill_begin(version, CoverPatch)
+    let Some(Query(_, _, registered)) = registered_adapter(b.r, entry_key) else {
+        runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+        return FrameViewNeedGap
+    }
+    let Some(bindings) = view registered.bindings else {
+        runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+        return FrameViewNeedGap
+    }
+    let rows = match row_log() {
+        Ok(take x) => take x,
+        Error(f) => {
+            runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+            return FrameViewProjected(EndSub(Refused(Budget(capacity_room(f)))))
+        },
+    }
+    if has_tail(image.covers) {
+        let segments_res = isolate(
+            scoped fn() -> Result[List[WindowSegment], ()] {
+                let before = resolve_frame_spans(image.covers, bindings, old_logs)?
+                let after = resolve_frame_spans(image.covers, bindings, new_logs)?
+                let ordered = cover_edges(before, after)
+                let mut segs: List[WindowSegment] = list.new()
+                let mut was = false
+                let mut now = false
+                for i in 0u64 .. int.saturating_sub(list.len(ordered), 1u64) {
+                    let edge = view ordered[i]
+                    if edge.before {
+                        was = !was
+                    } else {
+                        now = !now
+                    }
+                    let next = view ordered[i + 1u64]
+                    if edge.slot != next.slot || edge.key == next.key || !(was || now) {
+                        continue
+                    }
+                    if was && now {
+                        list.push(
+                            mut segs,
+                            WindowOverlap(Cover(
+                                slot: edge.slot,
+                                low: arc.share(edge.key),
+                                high: arc.share(next.key),
+                                tail: None,
+                            )),
+                        )
+                    } else {
+                        list.push(
+                            mut segs,
+                            WindowDelta(edge.slot, arc.share(edge.key), arc.share(next.key), now),
+                        )
+                    }
+                }
+                Ok(take segs)
+            },
+        )
+        let segments = match take segments_res {
+            Ok(Ok(Ok(take s))) => take s,
+            Ok(Ok(Error(()))) => {
+                runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+                return FrameViewNeedGap
+            },
+            Ok(Error(cs)) => {
+                runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+                return FrameViewProjected(EndSub(projection_cause(cs)))
+            },
+            Error(problem) => {
+                runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+                return FrameViewProjected(EndSub(Failed(OutOfBytes(capacity_room(problem)))))
+            },
+        }
+        for take segment in take segments {
+            match take segment {
+                WindowOverlap(take span) => {
+                    match emit_frame_overlap_rows(
+                        b.reads,
+                        b.read_handle,
+                        snap,
+                        span,
+                        bindings[span.slot],
+                        old_logs,
+                        new_logs,
+                        edits,
+                        rows,
+                    ) {
+                        Ok(()) => (),
+                        Error(OverlapNeedsSnapshot) => {
+                            runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+                            return FrameViewNeedsSnapshot
+                        },
+                        Error(
+                            OverlapProjection(take problem),
+                        ) => return finish_frame_projection_issue(version, take problem),
+                    }
+                },
+                WindowDelta(slot, take lo, take hi, now) => {
+                    if now {
+                        if let Some(at) = snap {
+                            if let Error(
+                                take problem,
+                            ) = emit_frame_entering_rows(
+                                b.reads,
+                                b.read_handle,
+                                at,
+                                slot,
+                                lo,
+                                hi,
+                                bindings,
+                                rows,
+                            ) {
+                                return finish_frame_projection_issue(version, take problem)
+                            }
+                            continue
+                        }
+                    }
+                    let delta_res = isolate(
+                        scoped fn() -> Result[(), ()] {
+                            emit_frame_tail_delta(slot, lo, hi, now, bindings[slot], edits, rows)
+                        },
+                    )
+                    match take delta_res {
+                        Ok(Ok(Ok(()))) => (),
+                        Ok(Ok(Error(()))) => {
+                            runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+                            return FrameViewNeedGap
+                        },
+                        Ok(Error(cs)) => {
+                            runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+                            return FrameViewProjected(EndSub(projection_cause(cs)))
+                        },
+                        Error(problem) => {
+                            runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+                            return FrameViewProjected(EndSub(Failed(OutOfBytes(capacity_room(
+                                problem,
+                            )))))
+                        },
+                    }
+                },
+            }
+        }
+    } else {
+        for span in image.covers {
+            match emit_frame_overlap_rows(
+                b.reads,
+                b.read_handle,
+                snap,
+                span,
+                bindings[span.slot],
+                old_logs,
+                new_logs,
+                edits,
+                rows,
+            ) {
+                Ok(()) => (),
+                Error(OverlapNeedsSnapshot) => {
+                    runner_mark_reactive_refill_end(version, CoverPatch, false, 0u64)
+                    return FrameViewNeedsSnapshot
+                },
+                Error(
+                    OverlapProjection(take problem),
+                ) => return finish_frame_projection_issue(version, take problem),
+            }
+        }
+    }
+    let group = project_group(take rows, list.new(), false, list.new())
+    if prof.enabled() {
+        runner_mark_reactive_refill_end(
+            version,
+            CoverPatch,
+            option.is_some(group),
+            group_packed_bytes(group),
+        )
+    }
+    FrameViewProjected(Rows(take group))
+}
+
+type FrameRoundProjection =
+    FrameRoundReady(List[ViewRound], List[(u64, ViewCause)], List[u64])
+    | FrameRoundGap
+
+fn project_frame_round_hits[G: send, H: shareable + inert + send](
+    b: Board[G, H],
+    base: FramesBase,
+    decoded: DecodedFrameRound,
+    target_version: u64,
+    snap: Option[View[store.Snapshot]],
+    for_stage: bool,
+) -> FrameRoundProjection waits {
+    let mut views: List[ViewRound] = list.with_capacity(list.len(decoded.hits))
+    let mut reruns: List[(u64, ViewCause)] = list.new()
+    let mut direct_views: List[u64] = list.new()
+    let mut projected: Option[CoverProjection] = None
+    for (serial, read) in decoded.hits {
+        let Some(shared) = seat_value(b.subs.indexed, serial) else {
+            continue
+        }
+        let Some(key) = shared.key else {
+            continue
+        }
+        let Some(image) = shared.image else {
+            fail("runner: missing live view image")
+        }
+        let mut members: List[SubId] = list.with_capacity(shared.live)
+        seat_walk(
+            shared.subscribers,
+            scoped fn(_serial: u64, id: SubId) {
+                let member = option.unwrap(sub_at(b.subs, id.who, id.sub))
+                if sub_is_live(member.state) {
+                    list.push(mut members, id)
+                }
+            },
+        )
+        if list.is_empty(members) {
+            continue
+        }
+        let first = members[0u64]
+        let member = option.unwrap(sub_at(b.subs, first.who, first.sub))
+        let cause = view_refill_cause(read, option.is_some(member.permission))
+        if !view_can_use_frames(b.r, base, key.entry, image, cause) {
+            list.push(mut reruns, (serial, cause))
+            continue
+        }
+        if let Some(prior) = projected {
+            if prior.entry == key.entry && prior.image.covers == image.covers {
+                list.push(
+                    mut views,
+                    ViewRound(
+                        serial: serial,
+                        key: clone(key),
+                        members: take members,
+                        cause: CoverPatch,
+                        update: Rows(clone(prior.group)),
+                    ),
+                )
+                continue
+            }
+        }
+        match project_frame_view(
+            b,
+            base.logs,
+            decoded.next_logs,
+            decoded.edits,
+            key.entry,
+            image,
+            target_version,
+            snap,
+        ) {
+            FrameViewProjected(take progress) => {
+                if for_stage && !staged_view_ok(progress) {
+                    return FrameRoundGap
+                }
+                if let Rows(group) = view progress {
+                    if packed_for_stage(group) {
+                        projected = Some(CoverProjection(
+                            entry: clone(key.entry),
+                            image: arc.share(image),
+                            group: clone(group),
+                        ))
+                    }
+                }
+                list.push(
+                    mut views,
+                    ViewRound(
+                        serial: serial,
+                        key: clone(key),
+                        members: take members,
+                        cause: CoverPatch,
+                        update: take progress,
+                    ),
+                )
+            },
+            FrameViewNeedsSnapshot => {
+                list.push(mut direct_views, serial)
+            },
+            FrameViewNeedGap => return FrameRoundGap,
+        }
+    }
+    FrameRoundReady(take views, take reruns, take direct_views)
+}
+
+fn stage_frame_round[G: send, H: shareable + inert + send](
+    b: Board[G, H],
+    target_version: u64,
+    packet: FramePacket,
+    allowance: u64,
+) -> Option[StagedFrameRound] waits {
+    if packet.gap {
+        return None
+    }
+    let base = match view b.base {
+        FramesAt(fb) => clone(fb),
+        RowsAt(s) => frames_base_from_snapshot(s),
+        VersionAt(_) | FollowerAt(_, _) => return None,
+    }
+    let room = publisher_staging_room(allowance)
+    let attempted = bound bytes room {
+        plan_staged_frames(b, base, target_version, packet.chunks)
+    }
+    match take attempted {
+        Ok(take prepared) => take prepared,
+        Error(_) => None,
+    }
+}
+
+fn plan_staged_frames[G: send, H: shareable + inert + send](
+    b: Board[G, H],
+    base: FramesBase,
+    target_version: u64,
+    chunks: List[Arc[Bytes]],
+) -> Option[StagedFrameRound] waits {
+    let FrameDecoded(take decoded) = decode_frame_round(b, base, target_version, chunks) else {
+        return None
+    }
+    let mut fenced = Fenced(sessions: map.new())
+    mark_round_hits(b.subs, decoded.hits, mut fenced)
+    let FrameRoundReady(
+        take views,
+        take reruns,
+        take direct_views,
+    ) = project_frame_round_hits(b, base, decoded, target_version, None, true) else {
+        return None
+    }
+    let keep_edits = !list.is_empty(reruns) || !list.is_empty(direct_views)
+    let DecodedFrameRound(
+        commit_time: ct,
+        next_logs: take next_logs,
+        edits: take decoded_edits,
+        ..,
+    ) = take decoded
+    let kept_edits = if keep_edits {
+        take decoded_edits
+    } else {
+        list.new()
+    }
+    Some(StagedFrameRound(
+        base: base.version,
+        version: target_version,
+        commit_time: ct,
+        next_logs: take next_logs,
+        fenced: take fenced,
+        views: take views,
+        reruns: take reruns,
+        direct_views: take direct_views,
+        edits: take kept_edits,
+    ))
+}
+
+fn deliver_complete_member(
+    mut subs: Subscriptions,
+    mut owes: Owes,
+    id: SubId,
+    version: u64,
+    generation: SubGeneration,
+    frame_limit: u64,
+    record_limit: u64,
+    value: Bytes,
+    materialized: List[Row],
+    covers: List[SlotCover],
+) {
+    let materialize = !subs.packed_transport
+        || match sub_at(subs, id.who, id.sub) {
+            Some(entry) => option.is_none(entry.input.room),
+            None => false,
+        }
+    match complete_group(record_limit, value, materialized, covers) {
+        Ok(take packed) => {
+            let mut single = owes_new()
+            let _ = owe(mut single, id.who, version)
+            if let Content(mut content) = single.rows[0u64].body {
+                if materialize {
+                    content.rows = wire_rows(clone(materialized), id.sub)
+                }
+                content.group_bytes = 8u64 + list.len(packed)
+                list.push(
+                    mut content.groups,
+                    OwedGroup(sub: id.sub, complete: true, payload: take packed),
+                )
+                content.frame_limit = frame_limit
+                content.record_bytes = content.group_bytes
+                content.record_limit = record_limit
+                stamp_rows(mut content.generations, id.sub, generation)
+            }
+            let k = owe(mut owes, id.who, version)
+            merge_owe(mut owes.rows[k], list.remove(mut single.rows, 0u64))
+            refuse_unfit_completes(mut subs, mut owes.rows[k])
+        },
+        Error(problem) => {
+            let k = owe(mut owes, id.who, version)
+            end_round_sub(
+                mut subs,
+                mut owes.rows[k],
+                id,
+                generation,
+                Refused(Budget(capacity_room(problem))),
+            )
+        },
+    }
+}
+
+fn refresh_view_complete_on_snapshot[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    mut owes: Owes,
+    mut fenced: Fenced,
+    serial: u64,
+    version: u64,
+    cause: ViewCause,
+) waits {
+    let (take key, take members, first_member) = {
+        let Some(shared) = seat_value(b.subs.indexed, serial) else {
+            return
+        }
+        let Some(key) = shared.key else {
+            return
+        }
+        let mut members: List[SubId] = list.with_capacity(shared.live)
+        seat_walk(
+            shared.subscribers,
+            scoped fn(_serial: u64, id: SubId) {
+                let member = option.unwrap(sub_at(b.subs, id.who, id.sub))
+                if sub_is_live(member.state) {
+                    list.push(mut members, id)
+                }
+            },
+        )
+        if list.is_empty(members) {
+            return
+        }
+        let first = members[0u64]
+        (clone(key), take members, first)
+    }
+    for id in members {
+        map.insert(mut fenced.sessions, id.who, ())
+    }
+    let rows = match row_log() {
+        Ok(take x) => take x,
+        Error(f) => {
+            apply_view_round(
+                b.r,
+                mut b.subs,
+                mut owes,
+                mut fenced,
+                serial,
+                take key,
+                members,
+                version,
+                cause,
+                EndSub(Refused(Budget(capacity_room(f)))),
+            )
+            return
+        },
+    }
+    let queried = {
+        let entry = option.unwrap(sub_at(b.subs, first_member.who, first_member.sub))
+        run_query_with(
+            b.r,
+            b.h,
+            b.reads,
+            b.read_handle,
+            published_rows(b.base),
+            entry.input,
+            rows,
+            QueryDiff(prior: None, old: None, frames: None),
+            match view entry.permission {
+                Some(v) => Some(v),
+                None => None,
+            },
+        )
+    }
+    match take queried {
+        Imaged(take current) => {
+            let materialized = slot_rows(take rows)
+            let image = arc.new(take current)
+            let size = view_charge(image)
+            if let Some(
+                in_place,
+            ) = try_refresh_view_in_place(mut b.subs, serial, key, members, image, size) {
+                for member in in_place {
+                    if member.due {
+                        continue
+                    }
+                    let record_limit = match sub_at(b.subs, member.id.who, member.id.sub) {
+                        Some(entry) => subscription_record_limit(entry.input),
+                        None => continue,
+                    }
+                    deliver_complete_member(
+                        mut b.subs,
+                        mut owes,
+                        member.id,
+                        version,
+                        member.generation,
+                        member.limit,
+                        record_limit,
+                        image.value,
+                        materialized,
+                        image.published,
+                    )
+                }
+            } else {
+                let new_routes = index_view(mut b.subs, Some(arc.share(image)), list.new())
+                for id in members {
+                    let Some((generation, due, frame_limit)) = live_instance(b.subs, id) else {
+                        continue
+                    }
+                    let record_limit = match sub_at(b.subs, id.who, id.sub) {
+                        Some(entry) => subscription_record_limit(entry.input),
+                        None => continue,
+                    }
+                    match view_admit(b.subs, id, size, new_routes) {
+                        Ok(ViewAdmission(serial: next, charge: charge)) => {
+                            move_subscription(mut b.subs, id, next, charge, true)
+                            if !due {
+                                deliver_complete_member(
+                                    mut b.subs,
+                                    mut owes,
+                                    id,
+                                    version,
+                                    generation,
+                                    frame_limit,
+                                    record_limit,
+                                    image.value,
+                                    materialized,
+                                    image.published,
+                                )
+                            }
+                        },
+                        Error(f) => {
+                            let k = owe(mut owes, id.who, version)
+                            end_round_sub(
+                                mut b.subs,
+                                mut owes.rows[k],
+                                id,
+                                generation,
+                                Refused(Budget(capacity_room(f))),
+                            )
+                        },
+                    }
+                }
+                if let Ok(next) = new_routes {
+                    if !drop_empty_view(mut b.subs, next) {
+                        let has_live = {
+                            let target = option.unwrap(seat_value(b.subs.indexed, next))
+                            target.live != 0u64
+                        }
+                        if has_live {
+                            publish_view(mut b.subs, next, take key)
+                        }
+                    }
+                }
+            }
+        },
+        Stopped(
+            take why,
+        ) => apply_view_round(
+            b.r,
+            mut b.subs,
+            mut owes,
+            mut fenced,
+            serial,
+            take key,
+            members,
+            version,
+            cause,
+            EndSub(take why),
+        ),
+        Faulted(
+            take why,
+            take reads,
+        ) => apply_view_round(
+            b.r,
+            mut b.subs,
+            mut owes,
+            mut fenced,
+            serial,
+            take key,
+            members,
+            version,
+            cause,
+            EndRead(take why, take reads),
+        ),
+        Lost(
+            problem,
+            _,
+        ) => apply_view_round(
+            b.r,
+            mut b.subs,
+            mut owes,
+            mut fenced,
+            serial,
+            take key,
+            members,
+            version,
+            cause,
+            ResetSubs(read_failed(problem)),
+        ),
+    }
+}
+
+fn deliver_split_refresh_member[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    mut owes: Owes,
+    id: SubId,
+    version: u64,
+    generation: SubGeneration,
+    limit: u64,
+    group_opt: Option[Option[Arc[GroupProjection]]],
+) waits {
+    match group_opt {
+        Some(Some(encoded_group)) => {
+            let _ = deliver_round_group(
+                mut b.subs,
+                mut owes,
+                id,
+                version,
+                generation,
+                limit,
+                encoded_group.rows,
+                encoded_group.packed,
+            )
+        },
+        Some(None) => (),
+        None => {
+            let fresh = repair_entry(mut b, id.who, id.sub, version)
+            let k = owe(mut owes, id.who, version)
+            merge_owe(mut owes.rows[k], take fresh)
+            refuse_unfit_completes(mut b.subs, mut owes.rows[k])
+        },
+    }
+}
+
+fn refresh_view_delta_on_snapshot[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    mut owes: Owes,
+    mut fenced: Fenced,
+    serial: u64,
+    version: u64,
+    cause: ViewCause,
+    rerun_start_idx: u64,
+    rounds_log: List[PendingFrameRound],
+    mut deferred_plain: Map[(u64, u32), (u64, u64)],
+) waits {
+    let (take key, take old_image, take members, first_member) = {
+        let Some(shared) = seat_value(b.subs.indexed, serial) else {
+            return
+        }
+        let Some(key) = shared.key else {
+            return
+        }
+        let Some(image) = shared.image else {
+            fail("runner: missing live view image")
+        }
+        let mut members: List[SubId] = list.with_capacity(shared.live)
+        seat_walk(
+            shared.subscribers,
+            scoped fn(_serial: u64, id: SubId) {
+                let member = option.unwrap(sub_at(b.subs, id.who, id.sub))
+                if sub_is_live(member.state) {
+                    list.push(mut members, id)
+                }
+            },
+        )
+        if list.is_empty(members) {
+            return
+        }
+        let first = members[0u64]
+        (clone(key), arc.share(image), take members, first)
+    }
+    let mut member_starts: Map[(u64, u32), u64] = map.new()
+    let mut first_start = rerun_start_idx
+    let mut all_same = true
+    for i in 0u64 .. list.len(members) {
+        let id = members[i]
+        map.insert(mut fenced.sessions, id.who, ())
+        let start = match map.remove(mut deferred_plain, (id.who, id.sub)) {
+            Some((plain_start, _)) => order.min(rerun_start_idx, plain_start),
+            None => rerun_start_idx,
+        }
+        map.insert(mut member_starts, (id.who, id.sub), start)
+        if i == 0u64 {
+            first_start = start
+        } else if start != first_start {
+            all_same = false
+        }
+    }
+    let Ok(take window0) = merge_frame_rounds(rounds_log, first_start) else {
+        refresh_view_complete_on_snapshot(mut b, mut owes, mut fenced, serial, version, cause)
+        return
+    }
+    let snap = published_rows(b.base)
+    if !view_can_frame_rerun(
+        b.r,
+        store.snapshot_identity(snap),
+        window0.old_logs,
+        key.entry,
+        old_image,
+    ) {
+        refresh_view_complete_on_snapshot(mut b, mut owes, mut fenced, serial, version, cause)
+        return
+    }
+    runner_mark_reactive_refill_begin(version, cause)
+    let rows = match row_log() {
+        Ok(take x) => take x,
+        Error(f) => {
+            runner_mark_reactive_refill_end(version, cause, false, 0u64)
+            apply_view_round(
+                b.r,
+                mut b.subs,
+                mut owes,
+                mut fenced,
+                serial,
+                take key,
+                members,
+                version,
+                cause,
+                EndSub(Refused(Budget(capacity_room(f)))),
+            )
+            return
+        },
+    }
+    let queried = {
+        let entry = option.unwrap(sub_at(b.subs, first_member.who, first_member.sub))
+        run_query_with(
+            b.r,
+            b.h,
+            b.reads,
+            b.read_handle,
+            snap,
+            entry.input,
+            rows,
+            QueryDiff(prior: None, old: Some(view old_image.covers), frames: Some(view window0)),
+            match view entry.permission {
+                Some(v) => Some(v),
+                None => None,
+            },
+        )
+    }
+    match take queried {
+        Imaged(take current) => {
+            let changed = current.value != old_image.value
+            let covers = changed_covers(old_image.published, current.published)
+            let group0 = project_group(take rows, current.value, changed, clone(covers))
+            if prof.enabled() {
+                runner_mark_reactive_refill_end(
+                    version,
+                    cause,
+                    option.is_some(group0),
+                    group_packed_bytes(group0),
+                )
+            }
+            if all_same {
+                apply_view_round(
+                    b.r,
+                    mut b.subs,
+                    mut owes,
+                    mut fenced,
+                    serial,
+                    take key,
+                    members,
+                    version,
+                    cause,
+                    Refreshed(take current, take group0),
+                )
+                return
+            }
+            let mut groups_by_start: Map[u64, Option[Option[Arc[GroupProjection]]]] = map.new()
+            map.insert(mut groups_by_start, first_start, Some(take group0))
+            if let Some(Query(_, _, reg)) = registered_adapter(b.r, key.entry) {
+                if let Some(bindings) = view reg.bindings {
+                    for (_, start) in member_starts {
+                        if map.contains(groups_by_start, start) {
+                            continue
+                        }
+                        let built: Option[
+                            Option[Arc[GroupProjection]],
+                        ] = match merge_frame_rounds(rounds_log, start) {
+                            Ok(take win) => match row_log() {
+                                Ok(
+                                    take alt_rows,
+                                ) => match rerun_frame_rows(
+                                    b.reads,
+                                    b.read_handle,
+                                    snap,
+                                    old_image.covers,
+                                    current.covers,
+                                    win.old_logs,
+                                    win.new_logs,
+                                    win.edits,
+                                    bindings,
+                                    alt_rows,
+                                ) {
+                                    Ok(
+                                        (),
+                                    ) => Some(project_group(
+                                        take alt_rows,
+                                        current.value,
+                                        changed,
+                                        clone(covers),
+                                    )),
+                                    Error(_) => None,
+                                },
+                                Error(_) => None,
+                            },
+                            Error(()) => None,
+                        }
+                        map.insert(mut groups_by_start, start, take built)
+                    }
+                }
+            }
+            let image = arc.new(take current)
+            let size = view_charge(image)
+            if let Some(
+                in_place,
+            ) = try_refresh_view_in_place(mut b.subs, serial, key, members, image, size) {
+                for member in in_place {
+                    if member.due {
+                        continue
+                    }
+                    let start = map.get_or(
+                        member_starts,
+                        (member.id.who, member.id.sub),
+                        first_start,
+                    )
+                    let grp = match map.get(groups_by_start, start) {
+                        Some(Some(g)) => Some(clone(g)),
+                        Some(None) | None => None,
+                    }
+                    deliver_split_refresh_member(
+                        mut b,
+                        mut owes,
+                        member.id,
+                        version,
+                        member.generation,
+                        member.limit,
+                        grp,
+                    )
+                }
+            } else {
+                let new_routes = index_view(mut b.subs, Some(arc.share(image)), list.new())
+                for id in members {
+                    let Some((generation, due, limit)) = live_instance(b.subs, id) else {
+                        continue
+                    }
+                    match view_admit(b.subs, id, size, new_routes) {
+                        Ok(ViewAdmission(serial: next, charge: charge)) => {
+                            move_subscription(mut b.subs, id, next, charge, true)
+                            if !due {
+                                let start = map.get_or(member_starts, (id.who, id.sub), first_start)
+                                let grp = match map.get(groups_by_start, start) {
+                                    Some(Some(g)) => Some(clone(g)),
+                                    Some(None) | None => None,
+                                }
+                                deliver_split_refresh_member(
+                                    mut b,
+                                    mut owes,
+                                    id,
+                                    version,
+                                    generation,
+                                    limit,
+                                    grp,
+                                )
+                            }
+                        },
+                        Error(f) => {
+                            let k = owe(mut owes, id.who, version)
+                            end_round_sub(
+                                mut b.subs,
+                                mut owes.rows[k],
+                                id,
+                                generation,
+                                Refused(Budget(capacity_room(f))),
+                            )
+                        },
+                    }
+                }
+                if let Ok(next) = new_routes {
+                    if !drop_empty_view(mut b.subs, next) {
+                        let has_live = {
+                            let target = option.unwrap(seat_value(b.subs.indexed, next))
+                            target.live != 0u64
+                        }
+                        if has_live {
+                            publish_view(mut b.subs, next, take key)
+                        }
+                    }
+                }
+            }
+        },
+        Stopped(take why) => {
+            runner_mark_reactive_refill_end(version, cause, false, 0u64)
+            apply_view_round(
+                b.r,
+                mut b.subs,
+                mut owes,
+                mut fenced,
+                serial,
+                take key,
+                members,
+                version,
+                cause,
+                EndSub(take why),
+            )
+        },
+        Faulted(take why, take reads) => {
+            runner_mark_reactive_refill_end(version, cause, false, 0u64)
+            apply_view_round(
+                b.r,
+                mut b.subs,
+                mut owes,
+                mut fenced,
+                serial,
+                take key,
+                members,
+                version,
+                cause,
+                EndRead(take why, take reads),
+            )
+        },
+        Lost(problem, _) => {
+            runner_mark_reactive_refill_end(version, cause, false, 0u64)
+            if let store.Foreign = view problem {
+                refresh_view_complete_on_snapshot(
+                    mut b,
+                    mut owes,
+                    mut fenced,
+                    serial,
+                    version,
+                    cause,
+                )
+            } else {
+                apply_view_round(
+                    b.r,
+                    mut b.subs,
+                    mut owes,
+                    mut fenced,
+                    serial,
+                    take key,
+                    members,
+                    version,
+                    cause,
+                    ResetSubs(read_failed(problem)),
+                )
+            }
+        },
+    }
+}
+
+fn rebuild_all_views_on_snapshot[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    mut owes: Owes,
+    mut fenced: Fenced,
+    version: u64,
+) waits {
+    let mut serials: List[u64] = list.with_capacity(list.len(b.subs.indexed.rows))
+    for (serial, shared) in b.subs.indexed.rows {
+        if shared.live != 0u64 && option.is_some(shared.key) {
+            list.push(mut serials, serial)
+        }
+    }
+    for serial in serials {
+        refresh_view_complete_on_snapshot(mut b, mut owes, mut fenced, serial, version, ReadHit)
+    }
+}
+
+fn needs_repair(joined: List[Joiner]) -> bool {
+    for j in joined {
+        if j.due
+            && (j.progressed || join_progressed(j.signals))
+            && !joiner_is_reset(j)
+            && caught_up(j) {
+            return true
+        }
+    }
+    false
+}
+
+fn collect_view_sessions(subs: Subscriptions, serial: u64, mut sessions: Map[u64, ()]) {
+    let Some(shared) = seat_value(subs.indexed, serial) else {
+        return
+    }
+    seat_walk(
+        shared.subscribers,
+        scoped fn(_s: u64, id: SubId) {
+            map.insert(mut sessions, id.who, ())
+        },
+    )
+}
+
+fn record_deferred_plain_sub(
+    mut deferred_plain: Map[(u64, u32), (u64, u64)],
+    who: u64,
+    sub: u32,
+    round_idx: u64,
+    serial: u64,
+) {
+    if !map.contains(deferred_plain, (who, sub)) {
+        map.insert(mut deferred_plain, (who, sub), (round_idx, serial))
+    }
+}
+
+fn defer_direct_view(
+    subs: Subscriptions,
+    serial: u64,
+    round_idx: u64,
+    mut deferred_sessions: Map[u64, ()],
+    mut deferred_plain: Map[(u64, u32), (u64, u64)],
+) {
+    let Some(shared) = seat_value(subs.indexed, serial) else {
+        return
+    }
+    seat_walk(
+        shared.subscribers,
+        scoped fn(_s: u64, id: SubId) {
+            if let Some(entry) = sub_at(subs, id.who, id.sub) {
+                if sub_is_live(entry.state) {
+                    map.insert(mut deferred_sessions, id.who, ())
+                    if entry.state != SubDue {
+                        record_deferred_plain_sub(
+                            mut deferred_plain,
+                            id.who,
+                            id.sub,
+                            round_idx,
+                            serial,
+                        )
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn record_pending_rerun(
+    mut pending_reruns: Map[u64, (u64, ViewCause)],
+    serial: u64,
+    round_idx: u64,
+    cause: ViewCause,
+) {
+    match map.get(pending_reruns, serial) {
+        Some((earliest, old_cause)) => {
+            let next_cause = if cause == PermissionRecheck || old_cause == PermissionRecheck {
+                PermissionRecheck
+            } else if cause == ReadHit || old_cause == ReadHit {
+                ReadHit
+            } else {
+                cause
+            }
+            map.insert(mut pending_reruns, serial, (earliest, next_cause))
+        },
+        None => {
+            map.insert(mut pending_reruns, serial, (round_idx, cause))
+        },
+    }
+}
+
+fn filter_view_members_for_deferred(
+    subs: Subscriptions,
+    serial: u64,
+    round_idx: u64,
+    take members: List[SubId],
+    deferred_sessions: Map[u64, ()],
+    mut deferred_plain: Map[(u64, u32), (u64, u64)],
+) -> List[SubId] {
+    if map.is_empty(deferred_sessions) {
+        return take members
+    }
+    let mut active: List[SubId] = list.with_capacity(list.len(members))
+    for id in members {
+        if map.contains(deferred_sessions, id.who) {
+            if let Some(entry) = sub_at(subs, id.who, id.sub) {
+                if sub_is_live(entry.state) && entry.state != SubDue {
+                    record_deferred_plain_sub(mut deferred_plain, id.who, id.sub, round_idx, serial)
+                }
+            }
+        } else {
+            list.push(mut active, id)
+        }
+    }
+    take active
+}
+
+fn apply_frame_view_rounds[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    mut owes: Owes,
+    mut fenced: Fenced,
+    version: u64,
+    round_idx: u64,
+    take views: List[ViewRound],
+    deferred_sessions: Map[u64, ()],
+    mut deferred_plain: Map[(u64, u32), (u64, u64)],
+) {
+    for take planned in take views {
+        let ViewRound(
+            serial: serial,
+            key: take key,
+            members: take members,
+            cause,
+            update: take progress,
+        ) = take planned
+        let filtered = filter_view_members_for_deferred(
+            b.subs,
+            serial,
+            round_idx,
+            take members,
+            deferred_sessions,
+            mut deferred_plain,
+        )
+        if !list.is_empty(filtered) {
+            apply_view_round(
+                b.r,
+                mut b.subs,
+                mut owes,
+                mut fenced,
+                serial,
+                take key,
+                filtered,
+                version,
+                cause,
+                take progress,
+            )
+        }
+    }
+}
+
+fn repair_deferred_members[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    mut owes: Owes,
+    mut fenced: Fenced,
+    version: u64,
+    members: List[SubId],
+) waits {
+    for id in members {
+        let Some(entry) = sub_at(b.subs, id.who, id.sub) else {
+            continue
+        }
+        if !sub_is_live(entry.state) || entry.state == SubDue {
+            continue
+        }
+        map.insert(mut fenced.sessions, id.who, ())
+        let fresh = repair_entry(mut b, id.who, id.sub, version)
+        let k = owe(mut owes, id.who, version)
+        merge_owe(mut owes.rows[k], take fresh)
+        refuse_unfit_completes(mut b.subs, mut owes.rows[k])
+    }
+}
+
+fn deliver_deferred_plain_deltas[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    mut owes: Owes,
+    mut fenced: Fenced,
+    version: u64,
+    rounds_log: List[PendingFrameRound],
+    take deferred_plain: Map[(u64, u32), (u64, u64)],
+) waits {
+    if map.is_empty(deferred_plain) {
+        return
+    }
+    let mut grouped: Map[(u64, u64), List[SubId]] = map.new()
+    for ((who, sub), (start_idx, serial)) in take deferred_plain {
+        let Some(entry) = sub_at(b.subs, who, sub) else {
+            continue
+        }
+        if !sub_is_live(entry.state) || entry.state == SubDue {
+            continue
+        }
+        let id = SubId(who: who, sub: sub, serial: entry.serial)
+        let group_key = (serial, start_idx)
+        if map.contains(grouped, group_key) {
+            let _ = map.update(
+                mut grouped,
+                group_key,
+                scoped fn(mut list_ref: List[SubId]) {
+                    list.push(mut list_ref, id)
+                },
+            )
+        } else {
+            let mut single: List[SubId] = list.with_capacity(1u64)
+            list.push(mut single, id)
+            map.insert(mut grouped, group_key, take single)
+        }
+    }
+    let mut keys: List[(u64, u64)] = list.with_capacity(map.len(grouped))
+    for (k, _) in grouped {
+        list.push(mut keys, k)
+    }
+    list.sort(
+        mut keys,
+        scoped fn(a: (u64, u64), right: (u64, u64)) -> Order {
+            if a.0 < right.0 {
+                Less
+            } else if a.0 > right.0 {
+                Greater
+            } else if a.1 < right.1 {
+                Less
+            } else if a.1 > right.1 {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    let snap = published_rows(b.base)
+    for group_key in keys {
+        let Some(take members) = map.remove(mut grouped, group_key) else {
+            continue
+        }
+        let (serial, start_idx) = group_key
+        for id in members {
+            map.insert(mut fenced.sessions, id.who, ())
+        }
+        let (take key, take image) = {
+            let Some(shared) = seat_value(b.subs.indexed, serial) else {
+                continue
+            }
+            let Some(key) = shared.key else {
+                continue
+            }
+            let Some(image) = shared.image else {
+                continue
+            }
+            (clone(key), arc.share(image))
+        }
+        let Ok(take window) = merge_frame_rounds(rounds_log, start_idx) else {
+            repair_deferred_members(mut b, mut owes, mut fenced, version, members)
+            continue
+        }
+        match project_frame_view(
+            b,
+            window.old_logs,
+            window.new_logs,
+            window.edits,
+            key.entry,
+            image,
+            version,
+            Some(view snap),
+        ) {
+            FrameViewProjected(take progress) => {
+                apply_view_round(
+                    b.r,
+                    mut b.subs,
+                    mut owes,
+                    mut fenced,
+                    serial,
+                    take key,
+                    members,
+                    version,
+                    CoverPatch,
+                    take progress,
+                )
+            },
+            FrameViewNeedsSnapshot | FrameViewNeedGap => {
+                repair_deferred_members(mut b, mut owes, mut fenced, version, members)
+            },
+        }
+    }
+}
+
+fn head_take_frame_packet(
+    mut db: store.Db,
+    mut ports: HeadPorts,
+) -> (Option[store.Snapshot], Option[FramePacket]) {
+    let Some(mut feed) = replace(mut ports.publisher_frames, None) else {
+        return (None, None)
+    }
+    let result: (
+        Option[store.Snapshot],
+        Option[FramePacket],
+    ) = if !feed.watching && !feed.pending_image {
+        (None, None)
+    } else if feed.pending_image {
+        feed.pending_image = false
+        let snap = store.snapshot(db)
+        let store.PublishedFrames(
+            chunks: take chunks,
+            gap,
+            dropped_chunks,
+        ) = store.take_published_frames(mut db, feed.watching)
+        let dropped = int.saturating_add(feed.orphan_dropped, dropped_chunks)
+        feed.orphan_dropped = 0u64
+        (Some(take snap), Some(FramePacket(chunks: take chunks, gap, dropped_chunks: dropped)))
+    } else {
+        let store.PublishedFrames(
+            chunks: take chunks,
+            gap,
+            dropped_chunks,
+        ) = store.take_published_frames(mut db, false)
+        let dropped = int.saturating_add(feed.orphan_dropped, dropped_chunks)
+        feed.orphan_dropped = 0u64
+        (None, Some(FramePacket(chunks: take chunks, gap, dropped_chunks: dropped)))
+    }
+    ports.publisher_frames = Some(take feed)
+    take result
+}
+
+fn head_needs_frame_snapshot(ports: HeadPorts) -> bool noalloc {
+    match view ports.publisher_frames {
+        Some(feed) => feed.pending_image,
+        None => false,
+    }
+}
+
+fn head_prepare_frame_release(
+    mut ports: HeadPorts,
+    mut db: store.Db,
+    out: PublisherPost,
+    mut funded: bool,
+) -> Result[(u64, Option[store.Snapshot], Option[FramePacket]), store.Error] waits {
+    if head_needs_frame_snapshot(ports) {
+        fund_head_reader(mut db, out, true, mut funded)?
+    }
+    let (take snap, take packet) = head_take_frame_packet(mut db, mut ports)
+    let version = match view snap {
+        Some(s) => store.version(s),
+        None => store.main_commit_version(db),
+    }
+    Ok((version, take snap, take packet))
+}
+
+fn head_push_sealed_frame(
+    mut held: Deque[Held],
+    ticket: store.Ticket,
+    version: u64,
+    take opt_snap: Option[store.Snapshot],
+    take opt_packet: Option[FramePacket],
+    take replies: List[GroupReply],
+) {
+    if let Some(take packet) = take opt_packet {
+        deque.push_back(
+            mut held,
+            FrameSealed(ticket, version, take opt_snap, take packet, take replies),
+        )
+    } else {
+        deque.push_back(mut held, Sealed(ticket, VersionAt(version), take replies))
+    }
+}
+
+fn head_emit_loose_frame_release[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take owed: Owed,
+) -> Result[(), store.Error] waits {
+    let (
+        version,
+        take snap,
+        take opt_packet,
+    ) = head_prepare_frame_release(mut hd.ports, mut hd.db, hd.out, mut hd.publisher_funded)?
+    let release = Release(version: Some(version), snapshot: take snap, owed: take owed)
+    if let Some(take packet) = take opt_packet {
+        if deque.len(hd.held) != 0u64 {
+            deque.push_back(mut hd.held, LooseFrames(take release, take packet))
+        } else {
+            publish_release_frames(mut hd, take release, take packet)
+        }
+    } else if deque.len(hd.held) != 0u64 {
+        deque.push_back(mut hd.held, Loose(take release))
+    } else {
+        publish_release(mut hd, take release)
+    }
+    Ok(())
+}
+
+fn merge_owes_into(mut dst: Owes, take src: Owes) {
+    let Owes(rows: take rows, ..) = take src
+    for take o in take rows {
+        let k = owe(mut dst, o.session, o.version)
+        merge_owe(mut dst.rows[k], take o)
+    }
+}

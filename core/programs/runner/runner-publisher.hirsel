@@ -172,12 +172,17 @@ fn publisher_of[G: send, H: shareable + inert + send](
                         fail("event boundary on plain publisher")
                     }
                 },
-                StageSnapshot(take newest) => {
+                StageFrames(version, take packet) => {
                     sweep_publication(mut b.subs, mut state.joined, mut topics)
-                    state.staged = if list.is_empty(b.subs.by_session.rows) {
+                    state
+                        .staged_frames = if list.is_empty(b.subs.by_session.rows)
+                        || state.pending_gap
+                        || packet.gap
+                        || !map.is_empty(state.pending_reruns)
+                        || !map.is_empty(state.deferred_plain) {
                         None
                     } else {
-                        stage_round(b, newest, staging)
+                        stage_frame_round(b, version, packet, staging)
                     }
                 },
                 CollectRelease(take answers) => {
@@ -190,22 +195,442 @@ fn publisher_of[G: send, H: shareable + inert + send](
                         take answers,
                     )
                 },
+                ApplyFrames(take opt_snap, take packet) => {
+                    let mut fenced = Fenced(sessions: map.new())
+                    let mut frame_owes = owes_new()
+                    if let Some(take snap) = take opt_snap {
+                        let snap_version = store.version(snap)
+                        state.at = snap_version
+                        state.frame_image_pending = false
+                        let mut served_deltas = false
+                        if !state.pending_gap && !packet.gap {
+                            let opt_old_base = match view b.base {
+                                FramesAt(fb) => Some(clone(fb)),
+                                RowsAt(s) => Some(frames_base_from_snapshot(s)),
+                                VersionAt(_) | FollowerAt(_, _) => None,
+                            }
+                            if let Some(old_base) = take opt_old_base {
+                                if !list.is_empty(b.subs.by_session.rows) {
+                                    let decoded = decode_frame_round(
+                                        b,
+                                        old_base,
+                                        snap_version,
+                                        packet.chunks,
+                                    )
+                                    if let FrameDecoded(take ready) = take decoded {
+                                        mark_round_hits(b.subs, ready.hits, mut fenced)
+                                        if let FrameRoundReady(
+                                            take views,
+                                            take reruns,
+                                            take direct_views,
+                                        ) = project_frame_round_hits(
+                                            b,
+                                            old_base,
+                                            ready,
+                                            snap_version,
+                                            Some(view snap),
+                                            false,
+                                        ) {
+                                            let round_idx = list.len(state.pending_rounds)
+                                            for (serial, cause) in take reruns {
+                                                record_pending_rerun(
+                                                    mut state.pending_reruns,
+                                                    serial,
+                                                    round_idx,
+                                                    cause,
+                                                )
+                                                collect_view_sessions(
+                                                    b.subs,
+                                                    serial,
+                                                    mut state.deferred_sessions,
+                                                )
+                                            }
+                                            for serial in take direct_views {
+                                                defer_direct_view(
+                                                    b.subs,
+                                                    serial,
+                                                    round_idx,
+                                                    mut state.deferred_sessions,
+                                                    mut state.deferred_plain,
+                                                )
+                                            }
+                                            apply_frame_view_rounds(
+                                                mut b,
+                                                mut frame_owes,
+                                                mut fenced,
+                                                snap_version,
+                                                round_idx,
+                                                take views,
+                                                state.deferred_sessions,
+                                                mut state.deferred_plain,
+                                            )
+                                            if !map.is_empty(state.pending_reruns)
+                                                || !map.is_empty(state.deferred_plain) {
+                                                let DecodedFrameRound(
+                                                    next_logs: take nl,
+                                                    edits: take ready_edits,
+                                                    ..,
+                                                ) = take ready
+                                                list.push(
+                                                    mut state.pending_rounds,
+                                                    PendingFrameRound(
+                                                        old_logs: clone(old_base.logs),
+                                                        new_logs: take nl,
+                                                        edits: take ready_edits,
+                                                    ),
+                                                )
+                                            }
+                                            served_deltas = true
+                                        }
+                                    }
+                                } else {
+                                    served_deltas = true
+                                }
+                            }
+                        }
+                        recycle_frame_chunks(rounds, mut state, take packet)
+                        refill_frame_pool(rounds, mut state, staging)
+                        b.base = RowsAt(take snap)
+                        if served_deltas {
+                            let rounds_log = replace(mut state.pending_rounds, list.new())
+                            let mut pending = replace(mut state.pending_reruns, map.new())
+                            let mut deferred_plain = replace(mut state.deferred_plain, map.new())
+                            state.deferred_sessions = map.new()
+                            state.pending_gap = false
+                            if !map.is_empty(pending) {
+                                let mut serials: List[u64] = list.with_capacity(map.len(pending))
+                                for (serial, _) in pending {
+                                    list.push(mut serials, serial)
+                                }
+                                list.sort(
+                                    mut serials,
+                                    scoped fn(a: u64, right: u64) -> Order {
+                                        std.order.compare(a, right)
+                                    },
+                                )
+                                for serial in serials {
+                                    if let Some(
+                                        (start_idx, cause),
+                                    ) = map.remove(mut pending, serial) {
+                                        refresh_view_delta_on_snapshot(
+                                            mut b,
+                                            mut frame_owes,
+                                            mut fenced,
+                                            serial,
+                                            snap_version,
+                                            cause,
+                                            start_idx,
+                                            rounds_log,
+                                            mut deferred_plain,
+                                        )
+                                    }
+                                }
+                            }
+                            if !map.is_empty(deferred_plain) {
+                                deliver_deferred_plain_deltas(
+                                    mut b,
+                                    mut frame_owes,
+                                    mut fenced,
+                                    snap_version,
+                                    rounds_log,
+                                    take deferred_plain,
+                                )
+                            }
+                        } else {
+                            state.pending_rounds = list.new()
+                            state.pending_reruns = map.new()
+                            state.deferred_sessions = map.new()
+                            state.deferred_plain = map.new()
+                            state.pending_gap = false
+                            if !list.is_empty(b.subs.by_session.rows) {
+                                rebuild_all_views_on_snapshot(
+                                    mut b,
+                                    mut frame_owes,
+                                    mut fenced,
+                                    snap_version,
+                                )
+                            }
+                        }
+                        merge_owes_into(mut state.owes, take frame_owes)
+                        for take ready in replace(mut state.parked, list.new()) {
+                            let ParkedSubscription(
+                                who,
+                                sub,
+                                generation,
+                                input: take input,
+                                plan,
+                            ) = take ready
+                            if !reset_replaced_plan(
+                                mut topics,
+                                mut b.subs,
+                                mut state.owes,
+                                who,
+                                state.at,
+                                plan,
+                                serving,
+                            ) {
+                                subscribe_publication(
+                                    mut topics,
+                                    mut b,
+                                    mut state.joined,
+                                    mut state.owes,
+                                    who,
+                                    sub,
+                                    generation,
+                                    take input,
+                                )
+                                if let Some(mut history) = capture {
+                                    dev_query_record(mut history, b, who, sub, generation)
+                                }
+                                history_joined(mut b, state.joined, who, sub, generation)
+                            }
+                        }
+                        repair(mut b, mut state.joined, mut state.owes)
+                        for take cmd in replace(mut state.parked_inspect, list.new()) {
+                            if let DevInspectRequest(
+                                request: take request,
+                                answer: take answer,
+                            ) = box.unbox(take cmd) {
+                                let result = dev_query_inspect(mut capture, mut b, request)
+                                // try_send-drop-ok: the requesting operator may have left
+                                let _ = channel.try_send(answer, take result)
+                            }
+                        }
+                        for take work_item in replace(mut state.parked_replay, list.new()) {
+                            let DevReplayPrepareWork(
+                                request: take request,
+                                answer: take answer,
+                            ) = box.unbox(take work_item)
+                            let step = dev_query_inspect_step(mut capture, mut b, request)
+                            // try_send-drop-ok: the requesting operator may have left
+                            let _ = channel.try_send(answer, take step)
+                        }
+                        let next_base = frames_base_from_snapshot(published_rows(b.base))
+                        if state.frame_watching || !list.is_empty(b.subs.by_session.rows) {
+                            b.base = FramesAt(take next_base)
+                        } else {
+                            b.base = VersionAt(next_base.version)
+                        }
+                    } else if state.pending_gap || packet.gap {
+                        let _ = replace(mut state.staged_frames, None)
+                        state.pending_rounds = list.new()
+                        state.pending_reruns = map.new()
+                        state.deferred_sessions = map.new()
+                        state.deferred_plain = map.new()
+                        recycle_frame_chunks(rounds, mut state, take packet)
+                        if list.is_empty(b.subs.by_session.rows) && list.is_empty(state.parked) {
+                            state.pending_gap = false
+                            b.base = VersionAt(state.at)
+                        } else {
+                            state.pending_gap = true
+                            ask_frame_image(rounds, mut state, staging)
+                        }
+                    } else {
+                        let planned = replace(mut state.staged_frames, None)
+                        let has_base = if let FramesAt(_) = view b.base {
+                            true
+                        } else {
+                            false
+                        }
+                        if !has_base {
+                            recycle_frame_chunks(rounds, mut state, take packet)
+                            if !list.is_empty(b.subs.by_session.rows)
+                                || !list.is_empty(state.parked) {
+                                ask_frame_image(rounds, mut state, staging)
+                            } else {
+                                b.base = VersionAt(state.at)
+                            }
+                        } else {
+                            let FramesAt(old_base) = view b.base else {
+                                fail("unreachable")
+                            }
+                            let store_id = old_base.store_id
+                            let mut gap_hit = false
+                            let mut next_commit_time = old_base.commit_time
+                            let mut next_logs: Option[Map[u32, store.LogBounds]] = None
+                            let mut views_out: List[ViewRound] = list.new()
+                            let mut reruns_out: List[(u64, ViewCause)] = list.new()
+                            let mut direct_views_out: List[u64] = list.new()
+                            let mut round_edits: List[FrameEdit] = list.new()
+                            let staged_hit = match view planned {
+                                Some(
+                                    p,
+                                ) => p.version == state.at
+                                    && p.base == old_base.version
+                                    && map.is_empty(state.pending_reruns)
+                                    && map.is_empty(state.deferred_plain),
+                                None => false,
+                            }
+                            if staged_hit {
+                                let Some(take p) = take planned else {
+                                    fail("unreachable")
+                                }
+                                let StagedFrameRound(
+                                    commit_time: ct,
+                                    next_logs: take nl,
+                                    fenced: take pf,
+                                    views: take pv,
+                                    reruns: take pr,
+                                    direct_views: take pd,
+                                    edits: take pe,
+                                    ..,
+                                ) = take p
+                                next_commit_time = ct
+                                next_logs = Some(take nl)
+                                fenced = take pf
+                                views_out = take pv
+                                reruns_out = take pr
+                                direct_views_out = take pd
+                                round_edits = take pe
+                                recycle_frame_chunks(rounds, mut state, take packet)
+                            } else {
+                                let decoded = decode_frame_round(
+                                    b,
+                                    old_base,
+                                    state.at,
+                                    packet.chunks,
+                                )
+                                recycle_frame_chunks(rounds, mut state, take packet)
+                                match take decoded {
+                                    FrameDecoded(take ready) => {
+                                        mark_round_hits(b.subs, ready.hits, mut fenced)
+                                        match project_frame_round_hits(
+                                            b,
+                                            old_base,
+                                            ready,
+                                            state.at,
+                                            None,
+                                            false,
+                                        ) {
+                                            FrameRoundReady(take pv, take pr, take pd) => {
+                                                let DecodedFrameRound(
+                                                    commit_time: ct,
+                                                    next_logs: take nl,
+                                                    edits: take re,
+                                                    ..,
+                                                ) = take ready
+                                                next_commit_time = ct
+                                                next_logs = Some(take nl)
+                                                views_out = take pv
+                                                reruns_out = take pr
+                                                direct_views_out = take pd
+                                                round_edits = take re
+                                            },
+                                            FrameRoundGap => {
+                                                gap_hit = true
+                                            },
+                                        }
+                                    },
+                                    FrameNeedGap => {
+                                        gap_hit = true
+                                    },
+                                }
+                            }
+                            if gap_hit {
+                                state.pending_rounds = list.new()
+                                state.pending_reruns = map.new()
+                                state.deferred_sessions = map.new()
+                                state.deferred_plain = map.new()
+                                state.pending_gap = true
+                                ask_frame_image(rounds, mut state, staging)
+                            } else {
+                                let round_idx = list.len(state.pending_rounds)
+                                for (serial, cause) in take reruns_out {
+                                    record_pending_rerun(
+                                        mut state.pending_reruns,
+                                        serial,
+                                        round_idx,
+                                        cause,
+                                    )
+                                    collect_view_sessions(
+                                        b.subs,
+                                        serial,
+                                        mut state.deferred_sessions,
+                                    )
+                                }
+                                for serial in take direct_views_out {
+                                    defer_direct_view(
+                                        b.subs,
+                                        serial,
+                                        round_idx,
+                                        mut state.deferred_sessions,
+                                        mut state.deferred_plain,
+                                    )
+                                }
+                                apply_frame_view_rounds(
+                                    mut b,
+                                    mut frame_owes,
+                                    mut fenced,
+                                    state.at,
+                                    round_idx,
+                                    take views_out,
+                                    state.deferred_sessions,
+                                    mut state.deferred_plain,
+                                )
+                                merge_owes_into(mut state.owes, take frame_owes)
+                                let has_pending = !map.is_empty(state.pending_reruns)
+                                    || !map.is_empty(state.deferred_plain)
+                                if has_pending {
+                                    if list.len(state.pending_rounds) >= 64u64
+                                        || publisher_read_room() == 0u64 {
+                                        state.pending_rounds = list.new()
+                                        state.pending_reruns = map.new()
+                                        state.deferred_sessions = map.new()
+                                        state.deferred_plain = map.new()
+                                        state.pending_gap = true
+                                    } else if let Some(nl) = view next_logs {
+                                        list.push(
+                                            mut state.pending_rounds,
+                                            PendingFrameRound(
+                                                old_logs: clone(old_base.logs),
+                                                new_logs: clone(nl),
+                                                edits: take round_edits,
+                                            ),
+                                        )
+                                    }
+                                }
+                                if let Some(take nl) = take next_logs {
+                                    b
+                                        .base = FramesAt(FramesBase(
+                                        version: state.at,
+                                        commit_time: next_commit_time,
+                                        store_id,
+                                        logs: take nl,
+                                    ))
+                                }
+                                if state.pending_gap || has_pending {
+                                    ask_frame_image(rounds, mut state, staging)
+                                }
+                            }
+                        }
+                    }
+                    publish_fences(
+                        b.subs,
+                        mut state.joined,
+                        take fenced,
+                        state.at,
+                        mut rounds,
+                        mut state.cross,
+                    )
+                    refill_frame_pool(rounds, mut state, staging)
+                    if state.frame_watching
+                        && list.is_empty(b.subs.by_session.rows)
+                        && list.is_empty(state.parked)
+                        && list.is_empty(state.parked_inspect)
+                        && list.is_empty(state.parked_replay)
+                        && option.is_none(capture) {
+                        state.unwatched += 1u64
+                        if state.unwatched >= UNWATCHED_ROUNDS {
+                            state.unwatched = 0u64
+                            ask_frame_stop(rounds, mut state)
+                        }
+                    }
+                },
                 ApplySnapshot(take snapshot) => {
                     let mut fenced = Fenced(sessions: map.new())
                     if let Some(take s) = take snapshot {
-                        state.owes = match replace(mut state.staged, None) {
-                            Some(
-                                take planned,
-                            ) if planned.version == state.at
-                                && planned.base
-                                    == published_version(
-                                        b.base,
-                                    ) => install_staged(mut b, mut fenced, take s, take planned),
-                            None | Some(..) => {
-                                b.newest = Some(take s)
-                                round(mut b, mut fenced)
-                            },
-                        }
+                        b.newest = Some(take s)
+                        state.owes = round(mut b, mut fenced)
                     } else {
                         b.base = VersionAt(state.at)
                         if state.asked == Some(false) {
@@ -275,6 +700,15 @@ fn publisher_of[G: send, H: shareable + inert + send](
                                 handle,
                                 retire: take retired,
                             ) = box.unbox(take boxed)
+                            if !map.is_empty(state.pending_reruns)
+                                || !map.is_empty(state.deferred_plain) {
+                                state.pending_rounds = list.new()
+                                state.pending_reruns = map.new()
+                                state.deferred_sessions = map.new()
+                                state.deferred_plain = map.new()
+                                state.pending_gap = true
+                                ask_frame_image(rounds, mut state, staging)
+                            }
                             let mut replanned: Map[u64, ()] = map.new()
                             for i in 0 .. list.len(state.joined) {
                                 if replaced_plan(state.joined[i].plan, Some(handle)) {
@@ -313,16 +747,35 @@ fn publisher_of[G: send, H: shareable + inert + send](
                                     generation,
                                     input: take input,
                                 ) = take resubscribe
-                                subscribe_publication(
-                                    mut topics,
-                                    mut b,
-                                    mut state.joined,
-                                    mut state.owes,
-                                    who,
-                                    sub,
-                                    generation,
-                                    box.unbox(take input),
-                                )
+                                if rows_absent(rounds, state, b.base) {
+                                    unpark(mut state.parked, who, Some(sub))
+                                    list.push(
+                                        mut state.parked,
+                                        ParkedSubscription(
+                                            who,
+                                            sub,
+                                            generation,
+                                            input: box.unbox(take input),
+                                            plan: None,
+                                        ),
+                                    )
+                                    if option.is_some(rounds.frames) {
+                                        ask_frame_image(rounds, mut state, staging)
+                                    } else if option.is_none(state.asked) {
+                                        ask_rows(rounds, mut state, true)
+                                    }
+                                } else {
+                                    subscribe_publication(
+                                        mut topics,
+                                        mut b,
+                                        mut state.joined,
+                                        mut state.owes,
+                                        who,
+                                        sub,
+                                        generation,
+                                        box.unbox(take input),
+                                    )
+                                }
                             }
                             retire_generation(take retired)
                         }
@@ -361,7 +814,9 @@ fn publisher_of[G: send, H: shareable + inert + send](
                             mut state.parked,
                             ParkedSubscription(who, sub, generation, input: take input, plan),
                         )
-                        if option.is_none(state.asked) {
+                        if option.is_some(rounds.frames) {
+                            ask_frame_image(rounds, mut state, staging)
+                        } else if option.is_none(state.asked) {
                             ask_rows(rounds, mut state, true)
                         }
                         return
@@ -392,6 +847,11 @@ fn publisher_of[G: send, H: shareable + inert + send](
                     }
                 },
                 InspectBoard(take command) => {
+                    if option.is_some(rounds.frames) && rows_absent(rounds, state, b.base) {
+                        list.push(mut state.parked_inspect, take command)
+                        ask_frame_image(rounds, mut state, staging)
+                        return
+                    }
                     if let DevInspectRequest(
                         request: take request,
                         answer: take answer,
@@ -402,6 +862,11 @@ fn publisher_of[G: send, H: shareable + inert + send](
                     }
                 },
                 PrepareReplay(take work) => {
+                    if option.is_some(rounds.frames) && rows_absent(rounds, state, b.base) {
+                        list.push(mut state.parked_replay, take work)
+                        ask_frame_image(rounds, mut state, staging)
+                        return
+                    }
                     let DevReplayPrepareWork(
                         request: take request,
                         answer: take answer,
@@ -428,12 +893,15 @@ fn publisher_of[G: send, H: shareable + inert + send](
                     // try_send-drop-ok: only the host waits on this acknowledgement
                     let _ = channel.try_send(answer, true)
                 },
-                DropBoardSubscription(who, sub) => match topics {
-                    Some(mut active) => event_unsubscribe(mut active, mut b.subs, who, sub),
-                    None => {
-                        unpark(mut state.parked, who, Some(sub))
-                        let _ = remove_sub(mut b.subs, who, sub)
-                    },
+                DropBoardSubscription(who, sub) => {
+                    let _ = map.remove(mut state.deferred_plain, (who, sub))
+                    match topics {
+                        Some(mut active) => event_unsubscribe(mut active, mut b.subs, who, sub),
+                        None => {
+                            unpark(mut state.parked, who, Some(sub))
+                            let _ = remove_sub(mut b.subs, who, sub)
+                        },
+                    }
                 },
                 LeaveBoard(who) => match topics {
                     Some(mut active) => event_left(mut active, mut b.subs, mut state.joined, who),
@@ -463,7 +931,21 @@ fn publisher_of[G: send, H: shareable + inert + send](
                 },
                 SettleBoard => {
                     sweep_publication(mut b.subs, mut state.joined, mut topics)
-                    repair(mut b, mut state.joined, mut state.owes)
+                    if option.is_some(rounds.frames) && rows_absent(rounds, state, b.base) {
+                        for i in 0u64 .. list.len(state.joined) {
+                            if join_progressed(state.joined[i].signals) {
+                                state.joined[i].progressed = true
+                            }
+                            if state.joined[i].due {
+                                hold_completes(mut b.subs, mut state.owes, state.joined[i].who)
+                            }
+                        }
+                        if needs_repair(state.joined) {
+                            ask_frame_image(rounds, mut state, staging)
+                        }
+                    } else {
+                        repair(mut b, mut state.joined, mut state.owes)
+                    }
                     let age = prepare_deliveries(mut b.subs, mut state, mut rounds)
                     let mut projected = owe_rows(replace(mut state.owes, owes_new()))
                     http_project_owes(mut b, mut projected)
@@ -557,9 +1039,10 @@ fn sweep_publication(
 type PublicationWork =
     ScheduleClock
     | ApplyBoundary(Box[EventBoundary])
-    | StageSnapshot(store.Snapshot)
+    | StageFrames(u64, FramePacket)
     | CollectRelease(Owed)
     | ApplySnapshot(Option[store.Snapshot])
+    | ApplyFrames(Option[store.Snapshot], FramePacket)
     | ApplyReader(Box[ReaderRelease])
     | RebindPublication(Box[store.Reader])
     | MeasureBoard(Sender[(u64, u64, u64)])
@@ -586,7 +1069,7 @@ type PublicationState {
     alarm: Option[ArmedTimer],
     retry: bool,
     clock_dirty: bool,
-    staged: Option[StagedRound],
+    staged_frames: Option[StagedFrameRound],
     reader_round: Option[(store.CheckpointTuple, Fenced)],
     sync_who: Map[u64, u64],
     owes: Owes,
@@ -595,6 +1078,17 @@ type PublicationState {
     parked: List[ParkedSubscription],
     asked: Option[bool],
     unwatched: u64,
+    frame_watching: bool,
+    frame_image_req: u64,
+    frame_image_pending: bool,
+    pool_chunks_live: u64,
+    pending_gap: bool,
+    pending_rounds: List[PendingFrameRound],
+    pending_reruns: Map[u64, (u64, ViewCause)],
+    deferred_sessions: Map[u64, ()],
+    deferred_plain: Map[(u64, u32), (u64, u64)],
+    parked_inspect: List[Box[DevInspection]],
+    parked_replay: List[Box[DevReplayPrepareWork]],
 }
 
 type ParkedSubscription: send {
@@ -626,6 +1120,13 @@ fn ask_rows(rounds: RoundRegister, mut state: PublicationState, wanted: bool) {
 // The head answers each ask with one change of base, so a subscription that comes while
 // rows are leaving waits for the versions that follow and then for the next image.
 fn rows_absent(rounds: RoundRegister, state: PublicationState, base: PublisherBase) -> bool {
+    if option.is_some(rounds.frames) {
+        return if let RowsAt(_) = view base {
+            false
+        } else {
+            true
+        }
+    }
     if option.is_none(rounds.rows) {
         return false
     }
@@ -855,7 +1356,7 @@ fn run_publisher(
         alarm: None,
         retry: false,
         clock_dirty: false,
-        staged: None,
+        staged_frames: None,
         reader_round: None,
         sync_who: map.new(),
         owes: owes_new(),
@@ -864,6 +1365,17 @@ fn run_publisher(
         parked: list.new(),
         asked: None,
         unwatched: 0u64,
+        frame_watching: false,
+        frame_image_req: 0u64,
+        frame_image_pending: false,
+        pool_chunks_live: 0u64,
+        pending_gap: false,
+        pending_rounds: list.new(),
+        pending_reruns: map.new(),
+        deferred_sessions: map.new(),
+        deferred_plain: map.new(),
+        parked_inspect: list.new(),
+        parked_replay: list.new(),
     )
     let mut minted = 0u64
     // On a trap, halt the round before dropping the owners or closing the inbox.
@@ -882,7 +1394,7 @@ fn run_publisher(
                 None => return,
             },
         }
-        let previous = replace(mut state.staged, None)
+        let previous_frames = replace(mut state.staged_frames, None)
         rearm_cross_pub_batch(mut state.cross, cross_serve)
         let e = match take got {
             Command(take cmd) => take cmd,
@@ -927,7 +1439,7 @@ fn run_publisher(
                 } else {
                     None
                 }
-                state.staged = take previous
+                state.staged_frames = take previous_frames
                 update_board(InspectBoard(take command), mut state, mut rounds)
                 if let Some(enabled) = notify_recording {
                     dev_recording = enabled
@@ -940,64 +1452,66 @@ fn run_publisher(
                 continue
             },
             DevReplayPrepare(take work) => {
-                state.staged = take previous
+                state.staged_frames = take previous_frames
                 update_board(PrepareReplay(take work), mut state, mut rounds)
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
             DevCall(take record) => {
-                state.staged = take previous
+                state.staged_frames = take previous_frames
                 update_board(RecordCall(take record), mut state, mut rounds)
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
             DevRecorded(take record) => {
-                state.staged = take previous
+                state.staged_frames = take previous_frames
                 update_board(RecordWrite(take record), mut state, mut rounds)
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
             HistoryWatch(take observer, take answer) => {
-                state.staged = take previous
+                state.staged_frames = take previous_frames
                 update_board(WatchHistory(take observer, take answer), mut state, mut rounds)
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
             MeasurePublisher(reply) => {
-                state.staged = take previous
+                state.staged_frames = take previous_frames
                 update_board(MeasureBoard(reply), mut state, mut rounds)
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
             RebindReader(take funded) => {
                 update_board(RebindPublication(take funded), mut state, mut rounds)
-                state.staged = take previous
+                state.staged_frames = take previous_frames
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
-            Staged(take candidate) => {
-                let _ = take previous
-                let mut newest = take candidate
+            StagedFrames(version, take packet) => {
+                let _ = take previous_frames
+                let mut newest_v = version
+                let mut acc = take packet
                 loop {
                     match next_publication(from, false) {
-                        Some(take other) => if let Command(Staged(_)) = view other {
-                            let Command(Staged(take later)) = take other else {
+                        Some(take other) => if let Command(StagedFrames(..)) = view other {
+                            let Command(StagedFrames(later_v, take later_p)) = take other else {
                                 fail("unreachable")
                             }
-                            newest = take later
+                            join_frame_packet(mut acc, take later_p)
+                            newest_v = later_v
                         } else {
-                            held = Some(take other);
+                            held = Some(take other)
                             break
                         },
                         None => break,
                     }
                 }
-                update_board(StageSnapshot(take newest), mut state, mut rounds)
+                update_board(StageFrames(newest_v, take acc), mut state, mut rounds)
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
             Regenerate => {
-                let _ = take previous
+                let _ = take previous_frames
                 update_board(RefreshBoard, mut state, mut rounds)
             },
             Halt => {
@@ -1016,6 +1530,63 @@ fn run_publisher(
                     map.insert(mut state.sync_who, who, order.max(prior, target))
                 }
             },
+            ReleasedFrames(take rel, take packet) => {
+                let Release(version: v, snapshot: take snap, owed: take answers) = take rel
+                let can_merge = option.is_none(snap)
+                    && option.is_none(previous_frames)
+                    && snapshot_without_output(answers)
+                    && can_merge_snapshots(from, state)
+                update_board(CollectRelease(take answers), mut state, mut rounds)
+                let mut newest = take snap
+                let mut newest_at = v
+                let mut acc_packet = take packet
+                if can_merge {
+                    loop {
+                        match next_publication(from, false) {
+                            Some(take other) => if let Command(ReleasedFrames(..)) = view other {
+                                let Command(
+                                    ReleasedFrames(take more, take more_p),
+                                ) = take other else {
+                                    fail("unreachable")
+                                }
+                                let Release(
+                                    version: mv,
+                                    snapshot: take ms,
+                                    owed: take ma,
+                                ) = take more
+                                if option.is_some(ms) || !snapshot_without_output(ma) {
+                                    held = Some(Command(ReleasedFrames(
+                                        Release(version: mv, snapshot: take ms, owed: take ma),
+                                        take more_p,
+                                    )))
+                                    break
+                                }
+                                update_board(CollectRelease(take ma), mut state, mut rounds)
+                                join_frame_packet(mut acc_packet, take more_p)
+                                if let Some(_) = mv {
+                                    newest_at = mv
+                                }
+                            } else if let Command(Drained) = view other {
+                                ()
+                            } else {
+                                held = Some(take other)
+                                break
+                            },
+                            None => break,
+                        }
+                    }
+                }
+                if let Some(version) = newest_at {
+                    if option.is_none(newest) {
+                        state.staged_frames = take previous_frames
+                    }
+                    state.at = version
+                    state.clock_dirty = true
+                    update_board(ApplyFrames(take newest, take acc_packet), mut state, mut rounds)
+                } else {
+                    recycle_frame_chunks(rounds, mut state, take acc_packet)
+                }
+            },
             Released(take rel) => {
                 let Release(version: v, snapshot: take snap, owed: take answers) = take rel
                 let images = option.is_some(snap)
@@ -1024,7 +1595,7 @@ fn run_publisher(
                 update_board(CollectRelease(take answers), mut state, mut rounds)
                 let mut newest = take snap
                 let mut newest_at = v
-                if option.is_none(previous) && (images || option.is_none(newest)) {
+                if images || option.is_none(newest) {
                     loop {
                         match next_publication(from, false) {
                             Some(take other) => if let Command(Released(_)) = view other {
@@ -1061,9 +1632,6 @@ fn run_publisher(
                     }
                 }
                 if let Some(version) = newest_at {
-                    if option.is_some(newest) {
-                        state.staged = take previous
-                    }
                     state.at = version
                     state.clock_dirty = true
                     update_board(ApplySnapshot(take newest), mut state, mut rounds)
@@ -1103,7 +1671,7 @@ fn run_publisher(
                         let _ = conn.try_send(worker, CrossDevRecording(true))
                     }
                 }
-                state.staged = take previous
+                state.staged_frames = take previous_frames
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
@@ -1518,6 +2086,7 @@ fn tell_relay(mut relay: List[Option[RelayTell]], at: u64) {
 type PublisherBase: send =
     RowsAt(store.Snapshot)
     | VersionAt(u64)
+    | FramesAt(FramesBase)
     | FollowerAt(store.Snapshot, Box[ReaderPublisher])
 
 type ReaderRelease: send {
@@ -1621,6 +2190,12 @@ fn arm_clock_wake(
             None | Some(..) => None,
         },
         VersionAt(_) => None,
+        FramesAt(fb) => match fb.commit_time {
+            Some(
+                now,
+            ) if now != ROUND_HALTED => first_clock_read(subs.root, store.clock_key(now + 1)),
+            None | Some(..) => None,
+        },
         FollowerAt(..) => None,
     }
     let unchanged = match (view prior, due) {
@@ -1649,6 +2224,7 @@ fn published_version(base: PublisherBase) -> u64 {
     match base {
         RowsAt(image) => store.version(image),
         FollowerAt(image, _) => store.version(image),
+        FramesAt(fb) => fb.version,
         VersionAt(version) => version
     }
 }
@@ -1657,7 +2233,7 @@ fn published_rows(base: PublisherBase) -> View[store.Snapshot] in base {
     match view base {
         RowsAt(image) => image,
         FollowerAt(image, _) => image,
-        VersionAt(_) => fail("runner: query needs a published image")
+        FramesAt(_) | VersionAt(_) => fail("runner: query needs a published image")
     }
 }
 
@@ -1665,7 +2241,7 @@ fn durable_release(take base: PublisherBase, take owed: Owed) -> Release {
     let version = published_version(base)
     let snapshot = match take base {
         RowsAt(take image) => Some(take image),
-        VersionAt(_) => None,
+        FramesAt(_) | VersionAt(_) => None,
         FollowerAt(..) => fail("reader publication uses its checkpoint")
     }
     Release(version: Some(version), snapshot: take snapshot, owed: take owed)

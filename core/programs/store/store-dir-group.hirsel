@@ -11,7 +11,324 @@ pkg opaque type GroupHead {
     credits: core.Cell[u8],
     returned: Inbox[()],
     max_bytes: u64,
-    mark: core.Cell[GroupMark]
+    mark: core.Cell[GroupMark],
+    tap_active: core.Cell[bool],
+    tap: core.Cell[FrameTap],
+    tap_pool: Option[Receiver[Arc[Bytes]]]
+}
+
+pkg type FrameTap {
+    enabled: bool,
+    gap: bool,
+    copied: u64,
+    dropped_chunks: u64,
+    current: Option[Arc[Bytes]],
+    chunks: List[Arc[Bytes]]
+}
+
+pkg fn empty_frame_tap() -> FrameTap {
+    FrameTap(
+        enabled: false,
+        gap: false,
+        copied: 0u64,
+        dropped_chunks: 0u64,
+        current: None,
+        chunks: list.new(),
+    )
+}
+
+pkg fn frame_tap_drop_held(mut tap: FrameTap) {
+    let mut dropped = list.len(tap.chunks)
+    if option.is_some(tap.current) {
+        dropped += 1u64
+        tap.current = None
+    }
+    tap.chunks = list.new()
+    tap.dropped_chunks = int.saturating_add(tap.dropped_chunks, dropped)
+}
+
+pkg fn frame_tap_overflow(mut tap: FrameTap) {
+    frame_tap_drop_held(mut tap)
+    tap.gap = true
+}
+
+pkg fn frame_tap_flush_current(mut tap: FrameTap) -> bool {
+    let Some(take buf) = replace(mut tap.current, None) else {
+        return true
+    }
+    if list.len(buf) == 0u64 {
+        tap.current = Some(take buf)
+        return true
+    }
+    if let Error(_) = list.try_reserve(mut tap.chunks, 1u64) {
+        tap.dropped_chunks = int.saturating_add(tap.dropped_chunks, 1u64)
+        frame_tap_overflow(mut tap)
+        return false
+    }
+    list.push(mut tap.chunks, take buf)
+    true
+}
+
+pkg fn frame_tap_append_slice(
+    mut tap: FrameTap,
+    pool: View[Option[Receiver[Arc[Bytes]]]],
+    src: View[Bytes],
+    start: u64,
+    end: u64,
+) {
+    if !tap.enabled || tap.gap || start >= end {
+        return
+    }
+    let mut at = start
+    while at < end limit end - start {
+        let need_fresh = match view tap.current {
+            Some(buf) => {
+                let len = list.len(buf)
+                let cap = list.capacity(buf)
+                if len >= cap {
+                    true
+                } else {
+                    let rem = end - at
+                    len != 0u64 && rem <= cap && rem > cap - len
+                }
+            },
+            None => true,
+        }
+        if need_fresh {
+            if !frame_tap_flush_current(mut tap) {
+                return
+            }
+            let Some(rx) = pool else {
+                frame_tap_overflow(mut tap)
+                return
+            }
+            match channel.try_receive(rx) {
+                Ok(take fresh) => {
+                    if list.capacity(fresh) == 0u64 {
+                        tap.dropped_chunks = int.saturating_add(tap.dropped_chunks, 1u64)
+                        frame_tap_overflow(mut tap)
+                        return
+                    }
+                    tap.current = Some(take fresh)
+                },
+                Error(_) => {
+                    frame_tap_overflow(mut tap)
+                    return
+                },
+            }
+        }
+        let Some(mut buf) = replace(mut tap.current, None) else {
+            frame_tap_overflow(mut tap)
+            return
+        }
+        let cap = list.capacity(buf)
+        let len = list.len(buf)
+        let take_n = order.min(end - at, int.saturating_sub(cap, len))
+        if take_n == 0u64 {
+            tap.dropped_chunks = int.saturating_add(tap.dropped_chunks, 1u64)
+            frame_tap_overflow(mut tap)
+            return
+        }
+        let wrote = arc.with_unique(
+            mut buf,
+            scoped fn(mut raw: Bytes) {
+                list.append(mut raw, list.slice(src, at, at + take_n))
+            },
+        )
+        if option.is_none(wrote) {
+            tap.dropped_chunks = int.saturating_add(tap.dropped_chunks, 1u64)
+            frame_tap_overflow(mut tap)
+            return
+        }
+        at += take_n
+        let full = list.len(buf) >= list.capacity(buf)
+        tap.current = Some(take buf)
+        if full && !frame_tap_flush_current(mut tap) {
+            return
+        }
+    }
+}
+
+pkg fn frame_tap_reset(mut tap: FrameTap) {
+    frame_tap_drop_held(mut tap)
+    tap.enabled = false
+    tap.gap = false
+    tap.copied = 0u64
+    tap.dropped_chunks = 0u64
+}
+
+pkg fn frame_tap_configure(
+    mut tap: FrameTap,
+    pool: View[Option[Receiver[Arc[Bytes]]]],
+    enabled: bool,
+    copied: u64,
+) -> u64 {
+    frame_tap_drop_held(mut tap)
+    if !enabled {
+        if let Some(rx) = pool {
+            while let Ok(_) = channel.try_receive(rx) forever {
+                tap.dropped_chunks = int.saturating_add(tap.dropped_chunks, 1u64)
+            }
+        }
+    }
+    tap.enabled = enabled
+    tap.gap = false
+    tap.copied = copied
+    replace(mut tap.dropped_chunks, 0u64)
+}
+
+pkg fn frame_tap_mark_gap(mut tap: FrameTap) {
+    if tap.enabled {
+        frame_tap_overflow(mut tap)
+    }
+}
+
+pkg fn frame_tap_take(
+    mut tap: FrameTap,
+    reset_after: bool,
+    copied: u64,
+) -> (List[Arc[Bytes]], bool, u64) {
+    if !tap.gap {
+        let _ = frame_tap_flush_current(mut tap)
+    }
+    let was_gap = tap.gap || !tap.enabled
+    let out_chunks = if was_gap {
+        frame_tap_drop_held(mut tap)
+        list.new()
+    } else {
+        replace(mut tap.chunks, list.new())
+    }
+    let dropped = replace(mut tap.dropped_chunks, 0u64)
+    if reset_after {
+        tap.enabled = true
+        tap.gap = false
+        tap.copied = copied
+    }
+    (take out_chunks, was_gap, dropped)
+}
+
+fn swap_tap(c: core.Cell[FrameTap], take next: FrameTap) -> FrameTap {
+    cell.with(
+        c,
+        take next,
+        fn(mut slot: FrameTap, take v: FrameTap) -> FrameTap {
+            replace(mut slot, take v)
+        },
+    )
+}
+
+fn swap_bytes(c: core.Cell[Bytes], take next: Bytes) -> Bytes {
+    cell.with(
+        c,
+        take next,
+        fn(mut slot: Bytes, take v: Bytes) -> Bytes {
+            replace(mut slot, take v)
+        },
+    )
+}
+
+fn tap_capture_active(group: GroupHead, used: u64, draining: bool) {
+    if !cell.get(group.tap_active) {
+        return
+    }
+    let mut tap = swap_tap(group.tap, empty_frame_tap())
+    if tap.enabled && !tap.gap && used > tap.copied {
+        let start = tap.copied
+        let active = swap_bytes(group.active, list.new())
+        frame_tap_append_slice(mut tap, view group.tap_pool, active, start, used)
+        let _ = swap_bytes(group.active, take active)
+    }
+    tap.copied = if draining {
+        0u64
+    } else {
+        used
+    }
+    let still_active = tap.enabled && !tap.gap
+    let _ = swap_tap(group.tap, take tap)
+    if !still_active {
+        cell.set(group.tap_active, false)
+    }
+}
+
+fn tap_reset_copied(group: GroupHead) {
+    if !cell.get(group.tap_active) {
+        return
+    }
+    cell.with(
+        group.tap,
+        (),
+        fn(mut tap: FrameTap, take _u: ()) {
+            tap.copied = 0u64
+        },
+    )
+}
+
+fn tap_capture_raw(group: GroupHead, raw: View[Bytes]) {
+    if !cell.get(group.tap_active) {
+        return
+    }
+    let mut tap = swap_tap(group.tap, empty_frame_tap())
+    if tap.enabled && !tap.gap {
+        frame_tap_append_slice(mut tap, view group.tap_pool, raw, 0u64, list.len(raw))
+    }
+    let still_active = tap.enabled && !tap.gap
+    let _ = swap_tap(group.tap, take tap)
+    if !still_active {
+        cell.set(group.tap_active, false)
+    }
+}
+
+pkg fn group_tap_attach(mut group: GroupHead, take pool: Receiver[Arc[Bytes]]) {
+    cell.set(group.tap_active, false)
+    cell.with(
+        group.tap,
+        (),
+        fn(mut tap: FrameTap, take _u: ()) {
+            frame_tap_reset(mut tap)
+        },
+    )
+    group.tap_pool = Some(take pool)
+}
+
+pkg fn group_tap_configure(group: GroupHead, enabled: bool) -> u64 {
+    let used = cell.get(group.mark).size
+    let mut tap = swap_tap(group.tap, empty_frame_tap())
+    let dropped = frame_tap_configure(mut tap, view group.tap_pool, enabled, used)
+    let _ = swap_tap(group.tap, take tap)
+    cell.set(group.tap_active, enabled)
+    dropped
+}
+
+pkg fn group_tap_mark_gap(group: GroupHead) {
+    cell.set(group.tap_active, false)
+    cell.with(
+        group.tap,
+        (),
+        fn(mut tap: FrameTap, take _u: ()) {
+            frame_tap_mark_gap(mut tap)
+        },
+    )
+}
+
+pkg fn group_tap_take(group: GroupHead, reset_after: bool) -> (List[Arc[Bytes]], bool, u64) {
+    let used = cell.get(group.mark).size
+    tap_capture_active(group, used, false)
+    let (
+        take chunks,
+        gap,
+        dropped,
+        active_after,
+    ) = cell.with(
+        group.tap,
+        (reset_after, used),
+        fn(mut tap: FrameTap, take arg: (bool, u64)) -> (List[Arc[Bytes]], bool, u64, bool) {
+            let (reset, mark_used) = arg
+            let (take out_chunks, was_gap, dropped) = frame_tap_take(mut tap, reset, mark_used)
+            (take out_chunks, was_gap, dropped, tap.enabled && !tap.gap)
+        },
+    )
+    cell.set(group.tap_active, active_after)
+    (take chunks, gap, dropped)
 }
 
 type GroupMark {
@@ -46,6 +363,8 @@ pkg fn group_head_storage(reserve: u64) -> u64 {
         + option.unwrap(charge.boxed(bytes[Bytes]))
         + option.unwrap(charge.boxed(bytes[u8]))
         + option.unwrap(charge.boxed(bytes[GroupMark]))
+        + option.unwrap(charge.boxed(bytes[bool]))
+        + option.unwrap(charge.boxed(bytes[FrameTap]))
         + option.unwrap(charge.boxed(bytes[Option[WriteNotice]]))
 }
 
@@ -66,27 +385,41 @@ pkg fn group_storage(reserve: u64) -> u64 {
 
 pkg fn group_head_cells(
     group_bytes: u32,
-) -> Result[(core.Cell[Bytes], core.Cell[u8], core.Cell[GroupMark]), store.Error] {
+) -> Result[
+    (core.Cell[Bytes], core.Cell[u8], core.Cell[GroupMark], core.Cell[bool], core.Cell[FrameTap]),
+    store.Error,
+] {
     let active = manifest.disk_read_buffer(group_payload(int.widen(group_bytes)))?
     Ok((
         cell.new(take active),
         cell.new(2u8),
         cell.new(GroupMark(frames: 0, last_frames: 0, size: 0, last_frame: store.FrameSeq(n: 0))),
+        cell.new(false),
+        cell.new(empty_frame_tap()),
     ))
 }
 
 pkg fn group_head_from_cells(
     group_bytes: u32,
-    take cells: (core.Cell[Bytes], core.Cell[u8], core.Cell[GroupMark]),
+    take cells: (
+        core.Cell[Bytes],
+        core.Cell[u8],
+        core.Cell[GroupMark],
+        core.Cell[bool],
+        core.Cell[FrameTap],
+    ),
     take returned: Inbox[()],
 ) -> GroupHead {
-    let (take active, take credits, take mark) = take cells
+    let (take active, take credits, take mark, take tap_active, take tap) = take cells
     GroupHead(
         active: take active,
         credits: take credits,
         returned: take returned,
         max_bytes: group_payload(int.widen(group_bytes)),
         mark: take mark,
+        tap_active: take tap_active,
+        tap: take tap,
+        tap_pool: None,
     )
 }
 
@@ -166,6 +499,7 @@ pkg fn seal_group_keep(
     if !acquire_ready(group, wait)? {
         return Ok(())
     }
+    tap_capture_active(group, mark.size, true)
     cell.set(
         group.mark,
         GroupMark(frames: 0, last_frames: mark.frames, size: 0, last_frame: mark.last_frame),
@@ -222,6 +556,7 @@ pkg fn try_seal_group(
     if mark.frames == 0 || group_over_chunk(group) || !try_acquire(group)? {
         return Ok(false)
     }
+    tap_capture_active(group, mark.size, false)
     let batch = cell.with(
         group.active,
         mark.size,
@@ -235,6 +570,7 @@ pkg fn try_seal_group(
     }
     match conn.try_send(sender, Group(take batch, mark.last_frame, mark.size, mark.frames)) {
         Ok(()) => {
+            tap_reset_copied(group)
             cell.set(
                 group.mark,
                 GroupMark(
@@ -346,6 +682,7 @@ pkg fn append_frame(
     }
     if size > group.max_bytes {
         let _ = acquire_ready(group, true)?
+        tap_capture_raw(group, raw)
         cell.set(group.mark, GroupMark(frames: 0, last_frames: 1, size: 0, last_frame: number))
         let chunk = order.min(group.max_bytes, LOG_UNIT_CHUNK)
         let mut at = 0u64

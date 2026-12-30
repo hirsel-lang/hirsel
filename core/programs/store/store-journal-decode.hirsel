@@ -263,6 +263,280 @@ fn journal_decode_logical(
     Ok(Fork(format.journal_decode_fork(file, raw)?))
 }
 
+fn published_decode_commit_payload(
+    raw: Bytes,
+    mut next_version: u64,
+    on_commit: scoped fn(u64, u64) -> Result[(), ()],
+    on_row: scoped fn(View[Bytes], u32, Option[View[Bytes]], bool) -> Result[(), ()],
+    on_trim: scoped fn(u32, LogSeq) -> Result[(), ()],
+) -> Result[bool, ()] {
+    let mut at = 0u64
+    let Ok(mut header) = parse_commit_header("<publisher>", raw, mut at) else {
+        return Error(())
+    }
+    if header.branch != 0u32 {
+        return Ok(false)
+    }
+    if header.version != next_version {
+        return Error(())
+    }
+    on_commit(header.version, header.at)?
+    next_version = match int.checked_add(next_version, 1u64) {
+        Some(v) => v,
+        None => return Error(()),
+    }
+    let mut sections = 0u64
+    while sections < 5u64 limit 5 {
+        sections += 1u64
+        let Ok(section) = next_commit_section("<publisher>", raw, mut at, mut header) else {
+            return Error(())
+        }
+        let Some(tag) = section else {
+            break
+        }
+        match tag {
+            0 => {
+                let res = format.visit_journal_ops(
+                    "<publisher>",
+                    raw,
+                    mut at,
+                    scoped fn(
+                        k0: u64,
+                        k1: u64,
+                        prior: u32,
+                        val: Option[(u64, u64)],
+                    ) -> Result[(), Error] {
+                        let slice: Option[View[Bytes]] = match val {
+                            Some((v0, v1)) => Some(list.slice(raw, v0, v1)),
+                            None => None,
+                        }
+                        if let Error(()) = on_row(list.slice(raw, k0, k1), prior, slice, false) {
+                            return Error(format.disk_fault("<publisher>", k0, Malformed))
+                        }
+                        Ok(())
+                    },
+                    scoped fn(collection: u32, floor: LogSeq) -> Result[(), Error] {
+                        if let Error(()) = on_trim(collection, floor) {
+                            return Error(format.disk_fault("<publisher>", 0u64, Malformed))
+                        }
+                        Ok(())
+                    },
+                    scoped fn(k0: u64, k1: u64, prior: u32) -> Result[(), Error] {
+                        if let Error(()) = on_row(list.slice(raw, k0, k1), prior, None, true) {
+                            return Error(format.disk_fault("<publisher>", k0, Malformed))
+                        }
+                        Ok(())
+                    },
+                )
+                if let Error(_) = res {
+                    return Error(())
+                }
+            },
+            1 => {
+                if let Error(
+                    _,
+                ) = visit_journal_streams(
+                    "<publisher>",
+                    raw,
+                    mut at,
+                    fn(_k0: u64, _k1: u64, _v: Option[(u64, u64)]) -> Result[(), Error] {
+                        Ok(())
+                    },
+                ) {
+                    return Error(())
+                }
+            },
+            2 => {
+                if let Error(_) = parse_journal_control_slice("<publisher>", raw, mut at) {
+                    return Error(())
+                }
+            },
+            _ => {
+                if let Error(
+                    _,
+                ) = visit_journal_keyed(
+                    "<publisher>",
+                    raw,
+                    mut at,
+                    fn(_t: u8, _k0: u64, _k1: u64, _v: Option[(u64, u64)]) -> Result[(), Error] {
+                        Ok(())
+                    },
+                ) {
+                    return Error(())
+                }
+            },
+        }
+    }
+    Ok(true)
+}
+
+fn published_decode_frame(
+    kind: u16,
+    payload: Bytes,
+    mut zstd: manifest.ZstdSlot,
+    mut next_version: u64,
+    on_commit: scoped fn(u64, u64) -> Result[(), ()],
+    on_row: scoped fn(View[Bytes], u32, Option[View[Bytes]], bool) -> Result[(), ()],
+    on_trim: scoped fn(u32, LogSeq) -> Result[(), ()],
+) -> Result[(), ()] {
+    if kind == 0x0011u16 {
+        let _ = published_decode_commit_payload(
+            payload,
+            mut next_version,
+            on_commit,
+            on_row,
+            on_trim,
+        )?
+        return Ok(())
+    }
+    if kind == format.COMMIT_ZSTD1_KIND {
+        let Ok(
+            take decoded,
+        ) = manifest.decode_commit_zstd1(
+            "<publisher>",
+            0u64,
+            mut zstd,
+            payload,
+            page_layout.ZSTD1_LOGICAL_MAX,
+        ) else {
+            return Error(())
+        }
+        let _ = published_decode_commit_payload(
+            decoded,
+            mut next_version,
+            on_commit,
+            on_row,
+            on_trim,
+        )?
+        return Ok(())
+    }
+    if kind == 0x0013u16 {
+        return Ok(())
+    }
+    Error(())
+}
+
+fn frame_stream_read(
+    chunks: List[Arc[Bytes]],
+    mut chunk_idx: u64,
+    mut offset: u64,
+    count: u64,
+    mut out: Bytes,
+) -> Result[(), ()] {
+    let mut need = count
+    while need != 0u64 limit count {
+        if chunk_idx >= list.len(chunks) {
+            return Error(())
+        }
+        let cur: View[Bytes] = chunks[chunk_idx]
+        let avail = list.len(cur) - offset
+        if avail == 0u64 {
+            chunk_idx += 1u64
+            offset = 0u64
+            continue
+        }
+        let take_n = order.min(need, avail)
+        list.append(mut out, list.slice(cur, offset, offset + take_n))
+        offset += take_n
+        need -= take_n
+        if offset == list.len(cur) {
+            chunk_idx += 1u64
+            offset = 0u64
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a sequence of tapped journal frame chunks using the replay decoder,
+/// checking that each main-branch commit advances the version by exactly +1.
+/// Returns the last main-branch version decoded (or `expected_first - 1` if none),
+/// or `Error(())` on any version gap, activation frame, or decode fault.
+pub fn decode_published_frames(
+    chunks: List[Arc[Bytes]],
+    expected_first: u64,
+    on_commit: scoped fn(u64, u64) -> Result[(), ()],
+    on_row: scoped fn(View[Bytes], u32, Option[View[Bytes]], bool) -> Result[(), ()],
+    on_trim: scoped fn(u32, LogSeq) -> Result[(), ()],
+) -> Result[u64, ()] {
+    let mut zstd = manifest.zstd_slot()
+    let mut next_version = expected_first
+    let mut chunk_idx = 0u64
+    let mut offset = 0u64
+    let mut total_bytes = 0u64
+    for chunk in chunks {
+        total_bytes = int.saturating_add(total_bytes, list.len(chunk))
+    }
+    let mut scratch: Bytes = list.new()
+    let mut header_buf: Bytes = list.with_capacity(16u64)
+    let mut steps = 0u64
+    while chunk_idx < list.len(chunks) limit total_bytes + list.len(chunks) + 1u64 {
+        steps += 1u64
+        let cur: View[Bytes] = chunks[chunk_idx]
+        if offset >= list.len(cur) {
+            chunk_idx += 1u64
+            offset = 0u64
+            continue
+        }
+        let avail = list.len(cur) - offset
+        let (kind, payload_len): (u16, u64) = if avail >= 16u64 {
+            let k: u16 = list.word_le(cur, offset)
+            let n: u32 = list.word_le(cur, offset + 4u64)
+            offset += 16u64
+            if offset == list.len(cur) {
+                chunk_idx += 1u64
+                offset = 0u64
+            }
+            (k, int.widen(n))
+        } else {
+            list.clear(mut header_buf)
+            frame_stream_read(chunks, mut chunk_idx, mut offset, 16u64, mut header_buf)?
+            let k: u16 = list.word_le(header_buf, 0u64)
+            let n: u32 = list.word_le(header_buf, 4u64)
+            (k, int.widen(n))
+        }
+        if payload_len > page_layout.ZSTD1_LOGICAL_MAX + 64u64 {
+            return Error(())
+        }
+        let contiguous = chunk_idx < list.len(chunks)
+            && list.len(chunks[chunk_idx]) - offset >= payload_len
+        if contiguous {
+            let frame_chunk: View[Bytes] = chunks[chunk_idx]
+            let payload_slice = list.slice(frame_chunk, offset, offset + payload_len)
+            offset += payload_len
+            if offset == list.len(frame_chunk) {
+                chunk_idx += 1u64
+                offset = 0u64
+            }
+            published_decode_frame(
+                kind,
+                payload_slice,
+                mut zstd,
+                mut next_version,
+                on_commit,
+                on_row,
+                on_trim,
+            )?
+        } else {
+            list.clear(mut scratch)
+            if let Error(_) = list.try_reserve(mut scratch, payload_len) {
+                return Error(())
+            }
+            frame_stream_read(chunks, mut chunk_idx, mut offset, payload_len, mut scratch)?
+            published_decode_frame(
+                kind,
+                scratch,
+                mut zstd,
+                mut next_version,
+                on_commit,
+                on_row,
+                on_trim,
+            )?
+        }
+    }
+    let _ = steps
+    Ok(int.saturating_sub(next_version, 1u64))
+}
+
 fn journal_prescan_commit(
     file: String,
     raw: Bytes,

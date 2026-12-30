@@ -647,3 +647,408 @@ fn covered_all_pages(
     }
     Ok(())
 }
+
+type FrameOverlapIssue = OverlapProjection(ProjectionIssue) | OverlapNeedsSnapshot
+
+fn frame_point_key_end(key: Bytes) -> Result[Bytes, ProjectionIssue] {
+    let mut end: Bytes = list.new()
+    list.try_reserve(mut end, list.len(key) + 1u64)
+        ?=> |problem| ProjectionStopped(Failed(OutOfBytes(capacity_room(problem))))
+    list.append(mut end, key)
+    list.push(mut end, 0u8)
+    Ok(take end)
+}
+
+fn point_read_frame_direct(
+    access: PublisherReads,
+    reader: store.Reader,
+    at: store.Snapshot,
+    key: Bytes,
+) -> Result[Option[store.Change], ProjectionIssue] waits {
+    let hi = frame_point_key_end(key)?
+    let mut source = store.open_span_changes(reader, at, key, hi)
+        ?=> |problem| ProjectionRead(take problem)
+    let row = (access.span)(reader, mut source, true) ?=> |problem| ProjectionRead(take problem)
+    Ok(take row)
+}
+
+fn emit_frame_overlap_slice(
+    slot: u16,
+    binding: BoundSlot,
+    edits: List[FrameEdit],
+    from_idx: u64,
+    to_idx: u64,
+    out: Log[Row],
+) -> Result[(), ProjectionIssue] {
+    if from_idx >= to_idx {
+        return Ok(())
+    }
+    projection_result(isolate(
+        scoped fn() -> Result[(), store.Error] {
+            let mut i = from_idx
+            while i < to_idx limit to_idx - from_idx {
+                let edit = view edits[i]
+                let change = store.Change(
+                    tree_key: clone(edit.key),
+                    value: match edit.value {
+                        FramePut(v) => Some(arc.share(v)),
+                        FrameDelete | FrameDirect => None,
+                    },
+                )
+                let published = (binding.publish_value)(change)?
+                log.append(out, Row(slot: slot, key: clone(edit.key), value: take published))
+                i += 1u64
+            }
+            Ok(())
+        },
+    ))
+}
+
+fn emit_frame_overlap_rows(
+    access: PublisherReads,
+    reader: store.Reader,
+    snap: Option[View[store.Snapshot]],
+    span: Cover,
+    binding: BoundSlot,
+    old_logs: Map[u32, store.LogBounds],
+    new_logs: Map[u32, store.LogBounds],
+    edits: List[FrameEdit],
+    out: Log[Row],
+) -> Result[(), FrameOverlapIssue] waits {
+    let col_id = binding.collection.1
+    if let (Some(old_b), Some(new_b)) = (map.get(old_logs, col_id), map.get(new_logs, col_id)) {
+        if new_b.first > old_b.first {
+            let trim_end = order.min(old_b.next.n, new_b.first.n)
+            projection_result(isolate(
+                scoped fn() -> Result[(), store.Error] {
+                    let (
+                        lo_seq,
+                        hi_seq,
+                    ) = trim_overlap_seq_bounds(
+                        col_id,
+                        span.low,
+                        span.high,
+                        old_b.first.n,
+                        trim_end,
+                    )
+                    let mut s = lo_seq
+                    while s < hi_seq limit hi_seq - lo_seq {
+                        let key = cover_log_key(col_id, store.LogSeq(n: s))
+                        log.append(out, Row(slot: span.slot, key: take key, value: None))
+                        s += 1u64
+                    }
+                    Ok(())
+                },
+            ))
+                ?=> |problem| OverlapProjection(take problem)
+        }
+    }
+    let start = edit_lower_bound(edits, span.low)
+    let mut i = start
+    let mut batch_start = start
+    while i < list.len(edits) limit list.len(edits) - start {
+        if list.compare_bytes(edits[i].key, span.high) != Less {
+            break
+        }
+        if let FrameDirect = view edits[i].value {
+            emit_frame_overlap_slice(span.slot, binding, edits, batch_start, i, out)
+                ?=> |problem| OverlapProjection(take problem)
+            let Some(at) = snap else {
+                return Error(OverlapNeedsSnapshot)
+            }
+            let direct_row = point_read_frame_direct(access, reader, at, edits[i].key)
+                ?=> |problem| OverlapProjection(take problem)
+            let direct_key = view edits[i].key
+            let direct_prior = edits[i].first_prior
+            projection_result(isolate(
+                scoped fn() -> Result[(), store.Error] {
+                    match view direct_row {
+                        Some(row) => {
+                            let published = (binding.publish_value)(row)?
+                            log.append(
+                                out,
+                                Row(slot: span.slot, key: clone(direct_key), value: take published),
+                            )
+                        },
+                        None => if direct_prior > 0u32 {
+                            log.append(
+                                out,
+                                Row(slot: span.slot, key: clone(direct_key), value: None),
+                            )
+                        },
+                    }
+                    Ok(())
+                },
+            ))
+                ?=> |problem| OverlapProjection(take problem)
+            batch_start = i + 1u64
+        }
+        i += 1u64
+    }
+    emit_frame_overlap_slice(span.slot, binding, edits, batch_start, i, out)
+        ?=> |problem| OverlapProjection(take problem)
+    Ok(())
+}
+
+fn flush_delete_key_batch(
+    out: Log[Row],
+    slot: u16,
+    keys: List[Bytes],
+) -> Result[(), ProjectionIssue] {
+    if list.is_empty(keys) {
+        return Ok(())
+    }
+    projection_result(isolate(
+        scoped fn() -> Result[(), store.Error] {
+            for key in keys {
+                log.append(out, Row(slot: slot, key: clone(key), value: None))
+            }
+            Ok(())
+        },
+    ))
+}
+
+fn push_delete_key_batch(
+    out: Log[Row],
+    slot: u16,
+    mut batch: List[Bytes],
+    take key: Bytes,
+) -> Result[(), ProjectionIssue] {
+    if list.len(batch) == list.capacity(batch) {
+        if let Error(_) = list.try_reserve(mut batch, 1u64) {
+            if list.is_empty(batch) {
+                return projection_result(isolate(
+                    scoped fn() -> Result[(), store.Error] {
+                        log.append(out, Row(slot: slot, key: clone(key), value: None))
+                        Ok(())
+                    },
+                ))
+            }
+            flush_delete_key_batch(out, slot, batch)?
+            list.clear(mut batch)
+        }
+    }
+    list.push(mut batch, take key)
+    if list.len(batch) >= PROJECTION_BATCH_SIZE {
+        flush_delete_key_batch(out, slot, batch)?
+        list.clear(mut batch)
+    }
+    Ok(())
+}
+
+fn emit_frame_entering_rows(
+    access: PublisherReads,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    slot: u16,
+    lo: Bytes,
+    hi: Bytes,
+    bindings: List[BoundSlot],
+    out: Log[Row],
+) -> Result[(), ProjectionIssue] waits {
+    let mut source = store.open_span_changes(reader, snap, lo, hi)
+        ?=> |problem| ProjectionRead(take problem)
+    let mut first = true
+    let mut batch: List[(CoverRow, bool)] = list.new()
+    while let Some(
+        take changed,
+    ) = (access.span)(reader, mut source, first) ?=> |problem| ProjectionRead(take problem) {
+        first = false
+        push_cover_batch(
+            out,
+            bindings,
+            mut batch,
+            CoverRow(slot: slot, change: take changed),
+            true,
+        )?
+    }
+    flush_cover_batch(out, bindings, batch)
+}
+
+fn emit_frame_leaving_rows(
+    access: PublisherReads,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    slot: u16,
+    lo: Bytes,
+    hi: Bytes,
+    binding: BoundSlot,
+    old_logs: Map[u32, store.LogBounds],
+    edits: List[FrameEdit],
+    out: Log[Row],
+) -> Result[(), ProjectionIssue] waits {
+    let col_id = binding.collection.1
+    if let Some(old_b) = map.get(old_logs, col_id) {
+        return projection_result(isolate(
+            scoped fn() -> Result[(), store.Error] {
+                let (
+                    lo_seq,
+                    hi_seq,
+                ) = trim_overlap_seq_bounds(col_id, lo, hi, old_b.first.n, old_b.next.n)
+                let mut s = lo_seq
+                while s < hi_seq limit hi_seq - lo_seq {
+                    let key = cover_log_key(col_id, store.LogSeq(n: s))
+                    log.append(out, Row(slot: slot, key: take key, value: None))
+                    s += 1u64
+                }
+                Ok(())
+            },
+        ))
+    }
+    let mut source = store.open_span_changes(reader, snap, lo, hi)
+        ?=> |problem| ProjectionRead(take problem)
+    let mut snap_row = (access.span)(reader, mut source, true)
+        ?=> |problem| ProjectionRead(take problem)
+    let mut edit_i = edit_lower_bound(edits, lo)
+    let mut batch: List[Bytes] = list.new()
+    loop {
+        let has_edit = edit_i < list.len(edits) && list.compare_bytes(edits[edit_i].key, hi) == Less
+        match (view snap_row, has_edit) {
+            (None, false) => return flush_delete_key_batch(out, slot, batch),
+            (Some(_), false) => {
+                let removed = option.unwrap(replace(mut snap_row, None))
+                push_delete_key_batch(out, slot, mut batch, clone(removed.tree_key))?
+                snap_row = (access.span)(reader, mut source, false)
+                    ?=> |problem| ProjectionRead(take problem)
+            },
+            (None, true) => {
+                if edits[edit_i].first_prior > 0u32 {
+                    push_delete_key_batch(out, slot, mut batch, clone(edits[edit_i].key))?
+                }
+                edit_i += 1u64
+            },
+            (Some(row), true) => match list.compare_bytes(row.tree_key, edits[edit_i].key) {
+                Less => {
+                    let removed = option.unwrap(replace(mut snap_row, None))
+                    push_delete_key_batch(out, slot, mut batch, clone(removed.tree_key))?
+                    snap_row = (access.span)(reader, mut source, false)
+                        ?=> |problem| ProjectionRead(take problem)
+                },
+                Equal => {
+                    let removed = option.unwrap(replace(mut snap_row, None))
+                    if edits[edit_i].first_prior > 0u32 {
+                        push_delete_key_batch(out, slot, mut batch, clone(removed.tree_key))?
+                    }
+                    snap_row = (access.span)(reader, mut source, false)
+                        ?=> |problem| ProjectionRead(take problem)
+                    edit_i += 1u64
+                },
+                Greater => {
+                    if edits[edit_i].first_prior > 0u32 {
+                        push_delete_key_batch(out, slot, mut batch, clone(edits[edit_i].key))?
+                    }
+                    edit_i += 1u64
+                },
+            },
+        }
+    }
+}
+
+fn rerun_frame_rows(
+    access: PublisherReads,
+    read_handle: store.Reader,
+    snap: store.Snapshot,
+    old: List[Cover],
+    new: List[Cover],
+    old_logs: Map[u32, store.LogBounds],
+    new_logs: Map[u32, store.LogBounds],
+    edits: List[FrameEdit],
+    bindings: List[BoundSlot],
+    out: Log[Row],
+) -> Result[(), ProjectionIssue] waits {
+    slots_ready(snap, new, bindings) ?=> |problem| ProjectionRead(take problem)
+    let before = if has_tail(old) {
+        projection_result(isolate(
+            scoped fn() -> Result[List[Cover], store.Error] {
+                match resolve_frame_spans(old, bindings, old_logs) {
+                    Ok(take spans) => Ok(take spans),
+                    Error(()) => Error(store.Foreign),
+                }
+            },
+        ))?
+    } else {
+        clone(old)
+    }
+    let after = if has_tail(new) {
+        image_spans(read_handle, snap, new, bindings)?
+    } else {
+        clone(new)
+    }
+    let segments = projection_result(isolate(
+        scoped fn() -> Result[List[WindowSegment], store.Error] {
+            let ordered = cover_edges(before, after)
+            let mut segs: List[WindowSegment] = list.new()
+            let mut was = false
+            let mut now = false
+            for i in 0u64 .. int.saturating_sub(list.len(ordered), 1u64) {
+                let edge = view ordered[i]
+                if edge.before {
+                    was = !was
+                } else {
+                    now = !now
+                }
+                let next = view ordered[i + 1u64]
+                if edge.slot != next.slot || edge.key == next.key || !(was || now) {
+                    continue
+                }
+                if was && now {
+                    list.push(
+                        mut segs,
+                        WindowOverlap(Cover(
+                            slot: edge.slot,
+                            low: arc.share(edge.key),
+                            high: arc.share(next.key),
+                            tail: None,
+                        )),
+                    )
+                } else {
+                    list.push(
+                        mut segs,
+                        WindowDelta(edge.slot, arc.share(edge.key), arc.share(next.key), now),
+                    )
+                }
+            }
+            Ok(take segs)
+        },
+    ))?
+    for take segment in take segments {
+        match take segment {
+            WindowOverlap(take span) => {
+                let binding = view bindings[span.slot]
+                match emit_frame_overlap_rows(
+                    access,
+                    read_handle,
+                    Some(view snap),
+                    span,
+                    binding,
+                    old_logs,
+                    new_logs,
+                    edits,
+                    out,
+                ) {
+                    Ok(()) => (),
+                    Error(OverlapProjection(take problem)) => return Error(take problem),
+                    Error(OverlapNeedsSnapshot) => return Error(ProjectionRead(store.Foreign)),
+                }
+            },
+            WindowDelta(slot, take lo, take hi, true) => {
+                emit_frame_entering_rows(access, read_handle, snap, slot, lo, hi, bindings, out)?
+            },
+            WindowDelta(slot, take lo, take hi, false) => {
+                emit_frame_leaving_rows(
+                    access,
+                    read_handle,
+                    snap,
+                    slot,
+                    lo,
+                    hi,
+                    bindings[slot],
+                    old_logs,
+                    edits,
+                    out,
+                )?
+            },
+        }
+    }
+    Ok(())
+}

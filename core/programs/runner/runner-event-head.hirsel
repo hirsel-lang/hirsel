@@ -274,8 +274,10 @@ fn window_charge[G: send, H: shareable + inert + send](hd: Head[G, H]) -> u64 {
                 used,
                 match item {
                     Sealed(_, _, group) => group_window_charge(hd.busy, group, reserved),
+                    FrameSealed(_, _, _, _, group) => group_window_charge(hd.busy, group, reserved),
                     EventSealed(pending) => group_window_charge(hd.busy, pending.group, reserved),
                     Loose(release) => owed_window_charge(release.owed, reserved),
+                    LooseFrames(release, _) => owed_window_charge(release.owed, reserved),
                 },
             )
         }
@@ -363,8 +365,9 @@ fn seal_event[G: send, H: shareable + inert + send](
 fn held_ticket(item: Held) -> Option[store.Ticket] {
     match item {
         Sealed(t, ..) => Some(t),
+        FrameSealed(t, ..) => Some(t),
         EventSealed(pending) => Some(pending.ticket),
-        Loose(_) => None,
+        Loose(_) | LooseFrames(..) => None,
     }
 }
 
@@ -435,17 +438,25 @@ type HeldRun: plain {
     count: u64,
     version: Option[u64],
     sealed: bool,
+    has_snapshot: bool,
+    has_frames: bool,
 }
 
-// The oldest held replies one Release can carry: every one is durable, and only the first
-// may bring an image, so each staged round still meets its own snapshot.
+// The oldest held replies one Release can carry: every one is durable, and a snapshot
+// never shares a Release with later versions, so each staged round meets its exact base.
 fn covered_run[G: send, H: shareable + inert + send](
     hd: Head[G, H],
     covered: Option[store.Ticket],
 ) -> Result[HeldRun, store.Error] {
-    let mut run = HeldRun(count: 0u64, version: None, sealed: false)
+    let mut run = HeldRun(
+        count: 0u64,
+        version: None,
+        sealed: false,
+        has_snapshot: false,
+        has_frames: false,
+    )
     while let Some(item) = deque.get(hd.held, run.count) {
-        let (version, image) = match item {
+        let (version, image, is_frames) = match item {
             Sealed(ticket, at, _) => {
                 if !ticket_in_prefix(ticket, covered) {
                     match store.ticket_acknowledged(hd.db, ticket) {
@@ -466,16 +477,39 @@ fn covered_run[G: send, H: shareable + inert + send](
                     } else {
                         true
                     },
+                    false,
                 )
             },
-            Loose(release) => (release.version, option.is_some(release.snapshot)),
+            FrameSealed(ticket, v, opt_snap, _, _) => {
+                if !ticket_in_prefix(ticket, covered) {
+                    match store.ticket_acknowledged(hd.db, ticket) {
+                        Ok(true) => (),
+                        Ok(false) => break,
+                        Error(take problem) => {
+                            if run.count == 0u64 {
+                                return Error(take problem)
+                            }
+                            break
+                        },
+                    }
+                }
+                (Some(v), option.is_some(opt_snap), true)
+            },
+            Loose(release) => (release.version, option.is_some(release.snapshot), false),
+            LooseFrames(release, _) => (release.version, option.is_some(release.snapshot), true),
             EventSealed(_) => break,
         }
-        if image && run.count != 0u64 {
+        if (image || run.has_snapshot) && run.count != 0u64 {
             break
         }
-        if let Sealed(..) = item {
+        if let Sealed(..) | FrameSealed(..) = item {
             run.sealed = true
+        }
+        if image {
+            run.has_snapshot = true
+        }
+        if is_frames {
+            run.has_frames = true
         }
         if option.is_some(version) {
             run.version = version
@@ -517,14 +551,20 @@ fn only_staged(group: List[GroupReply]) -> bool noalloc {
 
 fn handoff_run[G: send, H: shareable + inert + send](mut hd: Head[G, H], run: HeldRun) waits {
     let mut ready = Release(version: None, snapshot: None, owed: no_owed())
+    let mut frames_out: Option[FramePacket] = None
     let mut calls: List[TriggerAnswer] = list.new()
     let mut marks: List[(prof.Word, prof.Word)] = list.new()
     let mut joined = 0u64
     let mut refused = false
     while joined != run.count {
         let prior_calls = list.len(calls)
+        let mut next_packet: Option[FramePacket] = None
         let mut next = match pop_held(mut hd) {
             Loose(take release) => take release,
+            LooseFrames(take release, take packet) => {
+                next_packet = Some(take packet)
+                take release
+            },
             Sealed(
                 ticket,
                 take at,
@@ -572,12 +612,80 @@ fn handoff_run[G: send, H: shareable + inert + send](mut hd: Head[G, H], run: He
                 )
                 durable_release(take at, take answers)
             },
+            FrameSealed(ticket, version, take opt_snap, take packet, take group) => {
+                next_packet = Some(take packet)
+                if option.is_none(opt_snap) && !prof.enabled() && only_staged(group) {
+                    let prior = list.len(ready.owed.progress)
+                    for take reply in group {
+                        let StagedReplies(take plan) = take reply else {
+                            fail("runner: expected a prepared route")
+                        }
+                        if let Error(
+                            _,
+                        ) = confirm_route(
+                            mut hd.db,
+                            mut hd.ports,
+                            box.unbox(take plan),
+                            mut ready.owed.progress,
+                        ) {
+                            list.truncate(mut ready.owed.progress, prior)
+                            refused = true
+                            break
+                        }
+                    }
+                    if refused {
+                        break
+                    }
+                    ready.version = Some(version)
+                    if let Some(take p) = replace(mut next_packet, None) {
+                        match replace(mut frames_out, None) {
+                            Some(mut acc) => {
+                                join_frame_packet(mut acc, take p)
+                                frames_out = Some(take acc)
+                            },
+                            None => {
+                                frames_out = Some(take p)
+                            },
+                        }
+                    }
+                    joined += 1u64
+                    continue
+                } else {
+                    let mut prefix = prof.word(0u64)
+                    if prof.enabled() {
+                        prefix = prof.word(ticket_frame(ticket).n)
+                        let width = prof.word(list.len(group))
+                        mark_handoff(prof.EDGE_BEGIN, prefix, width, prof.REASON_NONE)
+                        list.push(mut marks, (prefix, width))
+                    }
+                    let answers = group_answers(
+                        mut hd.busy,
+                        hd.ports,
+                        hd.db,
+                        take group,
+                        prefix,
+                        mut calls,
+                    )
+                    Release(version: Some(version), snapshot: take opt_snap, owed: take answers)
+                }
+            },
             EventSealed(_) => fail("runner: an event boundary joined a reply run"),
         }
         if !confirm_head_replies(mut hd.db, mut hd.ports, mut next.owed) {
             list.truncate(mut calls, prior_calls)
             refused = true
             break
+        }
+        if let Some(take p) = take next_packet {
+            match replace(mut frames_out, None) {
+                Some(mut acc) => {
+                    join_frame_packet(mut acc, take p)
+                    frames_out = Some(take acc)
+                },
+                None => {
+                    frames_out = Some(take p)
+                },
+            }
         }
         if joined == 0u64 {
             ready = take next
@@ -594,7 +702,10 @@ fn handoff_run[G: send, H: shareable + inert + send](mut hd: Head[G, H], run: He
         if let Some(at) = ready.version {
             watermark_released(mut hd, at)
         }
-        send_release(mut hd, take ready)
+        match take frames_out {
+            Some(take packet) => send_release_frames(mut hd, take ready, take packet),
+            None => send_release(mut hd, take ready),
+        }
         if prof.enabled() {
             for (prefix, width) in marks {
                 mark_handoff(prof.EDGE_END, prefix, width, prof.REASON_COMMIT)

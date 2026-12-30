@@ -1,3 +1,103 @@
+fn law_seed_frame_pool(pool_tx: Sender[Arc[Bytes]]) {
+    for _ in 0u64 .. 8u64 {
+        let _ = channel.try_send(pool_tx, arc.new(list.with_capacity(65536u64)))
+    }
+}
+
+fn law_attach_head_frames(mut db: store.Db, mut ports: HeadPorts) -> FrameAsk {
+    let (
+        take pool_tx,
+        take pool_rx,
+    ): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(FRAME_POOL_CHANNEL_SLOTS)
+    law_seed_frame_pool(pool_tx)
+    store.attach_frame_tap(mut db, take pool_rx)
+    let _ = store.configure_frame_tap(mut db, true)
+    let ask = frame_ask(take pool_tx)
+    latest.publish(ask.cell, arc.new(FrameRequest(watching: true, image_req: 0u64)))
+    ports
+        .publisher_frames = Some(HeadFrameFeed(
+        ask: latest.handle(ask.cell),
+        watching: true,
+        served_image: 0u64,
+        pending_image: false,
+        orphan_dropped: 0u64,
+    ))
+    take ask
+}
+
+fn law_install_staged_frames[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    mut fenced: Fenced,
+    take prepared: StagedFrameRound,
+    take snap: Option[store.Snapshot],
+) -> Owes waits {
+    let old_base = match view b.base {
+        FramesAt(fb) => clone(fb),
+        RowsAt(s) => frames_base_from_snapshot(s),
+        VersionAt(_) | FollowerAt(_, _) => fail("expected RowsAt or FramesAt base"),
+    }
+    let StagedFrameRound(
+        version: version,
+        commit_time: ct,
+        next_logs: take next_logs,
+        fenced: take hits,
+        views: take views,
+        reruns: take reruns,
+        edits: take edits,
+        ..,
+    ) = take prepared
+    fenced = take hits
+    let mut owes = owes_new()
+    let mut deferred_sessions: Map[u64, ()] = map.new()
+    let mut deferred_plain: Map[(u64, u32), (u64, u64)] = map.new()
+    apply_frame_view_rounds(
+        mut b,
+        mut owes,
+        mut fenced,
+        version,
+        0u64,
+        take views,
+        deferred_sessions,
+        mut deferred_plain,
+    )
+    if !list.is_empty(reruns) {
+        let Some(take rerun_snap) = take snap else {
+            fail("rerun views require a snapshot")
+        }
+        b.base = RowsAt(take rerun_snap)
+        let mut rounds_log: List[PendingFrameRound] = list.new()
+        list.push(
+            mut rounds_log,
+            PendingFrameRound(
+                old_logs: clone(old_base.logs),
+                new_logs: clone(next_logs),
+                edits: take edits,
+            ),
+        )
+        for (serial, cause) in reruns {
+            refresh_view_delta_on_snapshot(
+                mut b,
+                mut owes,
+                mut fenced,
+                serial,
+                version,
+                cause,
+                0u64,
+                rounds_log,
+                mut deferred_plain,
+            )
+        }
+    }
+    b
+        .base = FramesAt(FramesBase(
+        version: version,
+        commit_time: ct,
+        store_id: old_base.store_id,
+        logs: take next_logs,
+    ))
+    take owes
+}
+
 fn staged_law_table(mut d: store.Declare) -> Result[store.Table[u64, u64], store.Error] {
     let declared = store.declare_table_with(mut d, "data", std.codec.key_u64(), std.codec.of_u64())?
     store.finish(mut d, take declared)
@@ -61,6 +161,13 @@ fn staged_round_checks(
         return Error("initial subscription")
     }
     let before = option.unwrap(sub_at(b.subs, 1u64, 1u32)).charge
+    let (
+        take pool_tx,
+        take pool_rx,
+    ): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(FRAME_POOL_CHANNEL_SLOTS)
+    law_seed_frame_pool(pool_tx)
+    store.attach_frame_tap(mut db, take pool_rx)
+    let _ = store.configure_frame_tap(mut db, true)
     let written: Result[
         store.Outcome[(), store.Error],
         store.Error,
@@ -76,6 +183,7 @@ fn staged_round_checks(
     let Committed(store.Done(ticket: ticket, ..)) = outcome else {
         return Error("group did not commit")
     }
+    let next = store.snapshot(db)
     let empty_registry: Registry[(), ()] = registry()
     let mut hd: Head[
         (),
@@ -87,13 +195,28 @@ fn staged_round_checks(
         take out,
         head_telemetry(trace_sink, random, 1000000),
     )
+    let ask = frame_ask(take pool_tx)
+    latest.publish(ask.cell, arc.new(FrameRequest(watching: true, image_req: 0u64)))
+    hd
+        .ports
+        .publisher_frames = Some(HeadFrameFeed(
+        ask: latest.handle(ask.cell),
+        watching: true,
+        served_image: 0u64,
+        pending_image: false,
+        orphan_dropped: 0u64,
+    ))
     hd.last = Some(ticket)
     result.unwrap(close_group(mut hd))
-    let Ok(Command(Staged(take next))) = channel.try_receive(plain_messages(inbox)) else {
+    let Ok(
+        Command(StagedFrames(v, take packet)),
+    ) = channel.try_receive(plain_messages(inbox)) else {
         return Error("head did not stage the sealed group")
     }
-    let v = store.version(next)
-    let Some(take prepared) = stage_round(b, next, 1048576u64) else {
+    if v != store.version(next) {
+        return Error("staged frame version disagrees with sealed snapshot")
+    }
+    let Some(take prepared) = stage_frame_round(b, v, packet, 1048576u64) else {
         return Error("publisher did not stage the update")
     }
     if published_version(b.base) != a
@@ -108,9 +231,10 @@ fn staged_round_checks(
     if let Error(Empty) = channel.try_receive(plain_messages(inbox)) {} else {
         return Error("head released before durable")
     }
+    let serial = prepared.reruns[0u64].0
     b.reads = failing_reads(ReclaimedBlock, ChangesPage)
     let mut projected: Option[CoverProjection] = None
-    let Some(failed) = view_round(b, next, prepared.views[0].serial, true, mut projected) else {
+    let Some(failed) = view_round(b, next, serial, true, mut projected) else {
         return Error("the affected view was skipped")
     }
     if staged_view_ok(failed.update) {
@@ -129,12 +253,20 @@ fn staged_round_checks(
     ) -> Result[store.ChangePage, store.Error] waits {
         Error(Foreign)
     }
-    if let None = stage_round(b, next, 1048576u64) {
+    let mut projected2: Option[CoverProjection] = None
+    let Some(fallback_ok) = view_round(b, next, serial, true, mut projected2) else {
         return Error("a cross-domain rerun did not fall back to span reads")
+    }
+    if !staged_view_ok(fallback_ok.update) {
+        return Error("a cross-domain rerun failed to stage")
     }
     let PublisherReads(span: take interrupted, ..) = failing_reads(ReclaimedBlock, ViewRead)
     b.reads.span = take interrupted
-    if let Some(_) = stage_round(b, next, 1048576u64) {
+    let mut projected3: Option[CoverProjection] = None
+    let Some(partial) = view_round(b, next, serial, true, mut projected3) else {
+        return Error("partial read check skipped the view")
+    }
+    if staged_view_ok(partial.update) {
         return Error("partial reads were staged")
     }
     if !release_load(visible, owner.fence, a) {
@@ -143,11 +275,7 @@ fn staged_round_checks(
     b.reads = publisher_reads()
     result.unwrap(release_held(mut hd, true))
     let Ok(
-        Command(
-            Released(
-                Release(version: Some(released), snapshot: Some(take snapshot), owed: take answers),
-            ),
-        ),
+        Command(ReleasedFrames(Release(version: Some(released), owed: take answers, ..), _)),
     ) = channel.try_receive(plain_messages(inbox)) else {
         return Error("durable group did not release")
     }
@@ -155,7 +283,12 @@ fn staged_round_checks(
         return Error("Release changed the staged version")
     }
     let mut fenced = Fenced(sessions: map.new())
-    let owes = owe_rows(install_staged(mut b, mut fenced, take snapshot, take prepared))
+    let owes = owe_rows(law_install_staged_frames(
+        mut b,
+        mut fenced,
+        take prepared,
+        Some(take next),
+    ))
     fence_round(mut joined, take fenced, v, mut rounds)
     if latest.read(visible).at != v || release_load(visible, owner.fence, a) {
         return Error("Release omitted the fence")
