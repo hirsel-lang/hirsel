@@ -22,7 +22,7 @@ Useful options:
   `hirsel.evidence.v2` bundle for pinned compiler claims into a new directory.
 - `--build-package DIR --out DIR` — build a standalone package image and canonical
   `hirsel.evidence.v2` bundle for pinned workspace-package claims into a new directory.
-- `--only <name>` — run one named claim or claim ID from `<package-dir>/verify.json`.
+- `--only <name>` — run one named claim or claim ID from `<package-dir>/verify.hdata`.
 - `--explain` — print full provenance digests, subjects, obligations, assumptions,
   permitted axioms, proof outcomes, and any disproof witness.
 - `--json` — machine-readable report.
@@ -82,12 +82,12 @@ succeed:
 
 ### 2. Claim Declarations and Pinned Contracts
 
-- Package manifests (`<package-dir>/verify.json`, `hirsel.verify.package.v1`)
+- Package manifests (`<package-dir>/verify.hdata`, `hirsel.verify.package.v1`)
   declare claim names, stable claim IDs (e.g. `hirsel.claim.liveness.bitmap.v2`),
   subject selectors/signatures, required obligations, assumptions, and the
   selected proof consumer. An optional top-level `timeout` duration bounds each
   run of the proof consumer.
-- Pinned contracts (`proofs/checked-ir/contracts.json`,
+- Pinned contracts (`proofs/checked-ir/verification.hdata`,
   `hirsel.verify.contracts.v2`) separately pin each claim ID's exact subjects,
   obligations, contract module and its SHA-256, theorem, and statement. Dropping
   an obligation, changing a subject, or editing a contract file without updating
@@ -150,14 +150,16 @@ against the staged base and pinned Doppio checker.
 `hirsel self-host stage --proof-checker CHECKER BASE` stages both into a new kit. `CHECKER`
 is Doppio's Linux x86-64 binary and `BASE` the raw export of
 `CheckedIR.TypedClaim`. The stage refuses a file that differs from its pin in
-`contracts.json`:
+`verification.hdata`:
 
 ```bash
 cd proofs/checked-ir
 lake build CheckedIR.TypedClaim
-jq -r '.consumers.lean4.base.roots[]' contracts.json \
-  | xargs lake env leanexport CheckedIR.TypedClaim -- > ../../target/base.export
-revision=$(jq -er .consumers.lean4.checker.revision contracts.json)
+lake env leanexport CheckedIR.TypedClaim -- \
+  CheckedIR.RequiredTyped CheckedIR.PowerOfTwoTyped CheckedIR.StoreSequenceTyped \
+  propext Classical.choice Quot.sound CheckedIR.evalValid_ne_outOfFuel \
+  CheckedIR.instDecidableEqBody String.ofList_toList List.le_refl > ../../target/base.export
+revision=$(grep -m1 'revision:' verification.hdata | sed -E 's/.*"([^"]+)".*/\1/')
 curl -sSfL -o ../../target/doppio \
   "https://raw.githubusercontent.com/leanprover/doppio/$revision/checker/bin/doppio"
 cd ../..
@@ -181,7 +183,7 @@ ends with the same facts on one line. The compact `hirsel.verify.recheck.v1` of
 
 ## Executable Properties, Proof Maintenance, and Untrusted Suggestions
 
-Packages can declare executable properties in `verify.json` (binding a subject
+Packages can declare executable properties in `verify.hdata` (binding a subject
 function and an executable boolean rule predicate in Hirsel) and verify them
 without changing ordinary builds (`hirsel build --release` produces byte-identical images).
 
@@ -381,7 +383,7 @@ path: its entry has 6 parameters and reads arguments 5 to 7 from the frame
 pointer. `StoreSequenceTyped` in `CheckedIR/TypedClaim.lean` states that for every
 input it returns 1 exactly when the `CheckedIR.Sequence` model publishes the one
 rewrite it describes; `CheckedIR/StoreSequenceContract.lean` proves it, and
-`contracts.json` and `core/programs/store/verify.json` register the
+`verification.hdata` and `core/programs/store/verify.hdata` register the
 `hirsel.claim.store.sequence_successor.v1` claim. The proof splits on each branch
 condition of the compiled body, so it does not depend on the order the source
 tests its guards in.

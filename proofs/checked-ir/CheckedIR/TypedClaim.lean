@@ -5,7 +5,7 @@ import CheckedIR.SequenceRule
 The pinned statements of every registered claim. A build proves one of them of its
 own evidence bundle. This module imports no build evidence, so its export is the
 shared base every build and every claim reuses; a new claim adds its predicate here
-and its name to the base roots in `contracts.json`.
+and its name to the base roots in `verification.hdata`.
 -/
 
 namespace CheckedIR
