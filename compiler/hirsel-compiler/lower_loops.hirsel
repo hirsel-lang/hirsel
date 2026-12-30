@@ -6219,6 +6219,8 @@ type Pick {
     at: u64,
     value: ir.ValueId,
     arms: List[PickArm],
+    // Other branches with one way in every copy.
+    settled: List[(u64, ir.EdgeId)],
     // The copy each word goes to, and where every other word goes.
     keys: List[(u64, u64)],
     otherwise: u64,
@@ -6767,6 +6769,7 @@ fn empty_pick(all: Turning, t: u64, v: ir.ValueId) -> Pick {
         at: t,
         value: v,
         arms: [],
+        settled: [],
         keys: [],
         otherwise: PR_NONE,
         routes: [],
@@ -6900,6 +6903,11 @@ fn kept_edges(b: ir.Body, pick: Pick, i: u64, t: u64, mut edges: List[u64]) {
 fn picked_edge(b: ir.Body, pick: Pick, i: u64, t: u64) -> Option[ir.EdgeId] {
     if t == pick.at {
         return Some(pick.arms[i].edge)
+    }
+    for (at, e) in pick.settled {
+        if at == t {
+            return Some(e)
+        }
     }
     let Some(key) = pick.arms[i].key else {
         return spared_edge(b, pick, i, t)
@@ -7262,7 +7270,8 @@ fn arm_edge(
 // limit on every turn. Where the loop turns fewer times than the words left before the
 // limit, a copy without that test and all it leads to does the same.
 type LoopRoomTest =
-    RoomForTurns(count: ir.ValueId, turns: Option[(ir.ValueId, ir.ValueId)])
+// Each turn adds at most `each` to the count.
+    RoomForTurns(count: ir.ValueId, each: u64, turns: Option[(ir.ValueId, ir.ValueId)])
     | RoomForEnd(end: ir.ValueId)
 
 type Room {
@@ -7281,7 +7290,11 @@ fn room_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut room = PICK_BODY
     let mut out: Option[ir.Body] = None
     for q in loop_groups(b, f, true, None) {
-        let Some(found) = loop_room(b, f, q) else {
+        let mut fit = loop_room(b, f, q)
+        if option.is_none(view fit) {
+            fit = loop_spare(b, f, q)
+        }
+        let Some(found) = fit else {
             continue
         }
         if found.pick.size > room {
@@ -7342,6 +7355,7 @@ fn loop_room(b: ir.Body, f: PrFlow, q: Turning) -> Option[Room] {
                 at: t,
                 value: v,
                 arms: [PickArm(edge: apart, key: None, keep: ir.empty_list())],
+                settled: [],
                 keys: ir.empty_list(),
                 otherwise: 0,
                 routes: [],
@@ -7360,9 +7374,313 @@ fn loop_room(b: ir.Body, f: PrFlow, q: Turning) -> Option[Room] {
             return Some(Room(
                 pick: pick,
                 limit: limit,
-                test: RoomForTurns(count: count, turns: turns),
+                test: RoomForTurns(count: count, each: 1, turns: turns),
             ))
         }
+    }
+    None
+}
+
+// A branch on whether a limit less a count reaches a number, with the way that has the room.
+type SpareTest: plain {
+    at: u64,
+    value: ir.ValueId,
+    limit: ir.ValueId,
+    count: ir.ValueId,
+    need: u64,
+    fits: ir.EdgeId,
+    // Either side may be the limit.
+    equal: bool
+}
+
+// The word of the head a value starts from, by its place there, and the most added to it.
+type Risen: plain {
+    from: u64,
+    most: u64
+}
+
+const SPARE_MOST: u64 = 1u64 << 32
+
+fn spare_test(b: ir.Body, q: Turning, u: Turned, t: u64) -> Option[SpareTest] {
+    let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[t].term else {
+        return None
+    }
+    let at = u.def[ir.value_name(v)]
+    if t == q.head || at == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = b.insts[at] else {
+        return None
+    }
+    let (limit, count, need, fits, lacks) = if op == ir.Eq || op == ir.Ne {
+        if ty != ir.U64 && ty != ir.I64 {
+            return None
+        }
+        if op == ir.Eq {
+            (l, r, 1u64, no, yes)
+        } else {
+            (l, r, 1u64, yes, no)
+        }
+    } else {
+        let made = u.def[ir.value_name(l)]
+        if ty != ir.U64 || made == PR_NONE {
+            return None
+        }
+        let ir.Binary(op: ir.Sub, left: limit, right: count, ..) = b.insts[made] else {
+            return None
+        }
+        let need = constant_bits(b, r)?
+        if op == ir.Lt {
+            (limit, count, need, no, yes)
+        } else if op == ir.Ge {
+            (limit, count, need, yes, no)
+        } else {
+            return None
+        }
+    }
+    if need == 0
+        || need > SPARE_MOST
+        || !q.inside[int.widen(b.edges[int.widen(fits.id)].target.id)]
+        || !calls_first(b, int.widen(b.edges[int.widen(lacks.id)].target.id)) {
+        return None
+    }
+    Some(SpareTest(
+        at: t,
+        value: v,
+        limit: limit,
+        count: count,
+        need: need,
+        fits: fits,
+        equal: op == ir.Eq || op == ir.Ne,
+    ))
+}
+
+fn risen_most(at: Option[Risen], more: Risen) -> Option[Risen] {
+    let Some(x) = at else {
+        return Some(more)
+    }
+    if x.from != more.from {
+        return None
+    }
+    Some(Risen(from: x.from, most: larger(x.most, more.most)))
+}
+
+// How far each word of a copy is past a word its head is given.
+fn risen_words(b: ir.Body, f: PrFlow, q: Turning, u: Turned, pick: Pick) -> List[Option[Risen]] {
+    let mut out: List[Option[Risen]] = []
+    ir.fill(mut out, int.widen(b.values), None)
+    let mut given: List[u64] = []
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, list.len(b.blocks), false)
+    for t in f.order {
+        if !q.inside[t] || !pick.arms[0].keep[t] {
+            continue
+        }
+        let params = b.blocks[t].params
+        ir.clear(mut given)
+        let mut known = true
+        if t != q.head {
+            for p in f.preds[t] {
+                if !pick.arms[0].keep[p] {
+                    continue
+                }
+                known = known && seen[p]
+                let mut edges: List[u64] = []
+                kept_edges(b, pick, 0, p, mut edges)
+                for e in edges {
+                    if int.widen::[u32, u64](b.edges[e].target.id) == t {
+                        ir.push(mut given, e)
+                    }
+                }
+            }
+        }
+        for n in 0u64 .. int.widen(params.len) {
+            let mut at = if t == q.head {
+                Some(Risen(from: n, most: 0))
+            } else {
+                None
+            }
+            if known {
+                for i in 0u64 .. list.len(given) {
+                    let e = given[i]
+                    let Some(
+                        x,
+                    ) = out[ir.value_name(b.pool[int.widen(b.edges[e].args.start) + n])] else {
+                        at = None
+                        break
+                    }
+                    if i != 0 && option.is_none(at) {
+                        break
+                    }
+                    at = risen_most(at, x)
+                }
+            }
+            out[ir.value_name(b.pool[int.widen(params.start) + n])] = at
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let ir.Binary(
+                op: ir.Add,
+                ty: ir.U64 | ir.I64,
+                result: r,
+                left: x,
+                right: y,
+                ..,
+            ) = b.insts[i] else {
+                continue
+            }
+            let (from, by) = if let Some(from) = out[ir.value_name(x)] {
+                (from, y)
+            } else if let Some(from) = out[ir.value_name(y)] {
+                (from, x)
+            } else {
+                continue
+            }
+            if let Some(more) = constant_bits(b, by) {
+                if more <= SPARE_MOST && from.most <= SPARE_MOST {
+                    out[ir.value_name(r)] = Some(Risen(from: from.from, most: from.most + more))
+                }
+            }
+        }
+        seen[t] = true
+    }
+    out
+}
+
+fn larger(x: u64, y: u64) -> u64 {
+    if x < y {
+        y
+    } else {
+        x
+    }
+}
+
+// The most a turn of a copy adds to each word its head is given.
+fn head_rises(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    pick: Pick,
+    risen: List[Option[Risen]],
+) -> List[Option[u64]] {
+    let mut out: List[Option[u64]] = []
+    for n in 0u64 .. int.widen(b.blocks[q.head].params.len) {
+        let mut most = Some(0u64)
+        for e in q.back {
+            if pick.arms[0].keep[f.src[e]] {
+                let next = risen[ir.value_name(b.pool[int.widen(b.edges[e].args.start) + n])]
+                most = match (most, next) {
+                    (Some(x), Some(at)) if at.from == n => Some(larger(x, at.most)),
+                    (None | Some(..), None | Some(..)) => None,
+                }
+            }
+        }
+        ir.push(mut out, most)
+    }
+    out
+}
+
+// A loop may ask for room several times in a turn. A copy that asks for none does the same when
+// what all its turns could add fits before the limit.
+fn loop_spare(b: ir.Body, f: PrFlow, q: Turning) -> Option[Room] {
+    if !natural_loop(f, q) || !head_repeats(b, f, q) {
+        return None
+    }
+    let cost = pick_cost(b, q)?
+    if cost > PICK_BODY {
+        return None
+    }
+    let within = turn_defs(b, q, None)
+    let mut tests: List[SpareTest] = []
+    for t in q.blocks {
+        if let Some(test) = spare_test(b, q, within, t) {
+            ir.push(mut tests, test)
+        }
+    }
+    if list.is_empty(tests) || cost > PICK_LOOP * list.len(tests) {
+        return None
+    }
+    let all = with_exits(b, f, q)?
+    let u = turn_defs(b, all, None)
+    if option.is_none(pick_cost(b, all)) || !calls_copy(b, all, u) {
+        return None
+    }
+    let head = b.blocks[q.head].params
+    let mut limit = 0u64
+    let mut count = 0u64
+    let mut need = 0u64
+    // The first round finds the tests of one list, and the second what they alone settle.
+    for round in 0u64 .. 2 {
+        let mut settled: List[(u64, ir.EdgeId)] = []
+        for test in tests {
+            ir.push(mut settled, (test.at, test.fits))
+        }
+        let mut pick = Pick(
+            all: clone(all),
+            at: tests[0].at,
+            value: tests[0].value,
+            arms: [PickArm(edge: tests[0].fits, key: None, keep: [])],
+            settled: take settled,
+            keys: [],
+            otherwise: 0,
+            routes: [],
+            entry: false,
+            size: 0,
+        )
+        keep_arm(b, q, mut pick, 0)
+        let risen = risen_words(b, f, q, u, pick)
+        let rises = head_rises(b, f, q, pick, risen)
+        let mut same: List[SpareTest] = []
+        need = 0
+        for test in tests {
+            for (x, y) in [(test.limit, test.count), (test.count, test.limit)] {
+                let (
+                    Some(top),
+                    Some(at),
+                ) = (risen[ir.value_name(x)], risen[ir.value_name(y)]) else {
+                    break
+                }
+                let steady = top.most == 0 && rises[top.from] == Some(0)
+                if steady && option.unwrap_or(rises[at.from], 0) != 0 {
+                    if list.is_empty(same) {
+                        limit = top.from
+                        count = at.from
+                    }
+                    if top.from == limit && at.from == count {
+                        need = larger(need, at.most + test.need)
+                        ir.push(mut same, test)
+                    }
+                    break
+                }
+                if !test.equal {
+                    break
+                }
+            }
+        }
+        if list.is_empty(same) {
+            return None
+        }
+        let whole = list.len(same) == list.len(tests)
+        tests = take same
+        if !whole {
+            continue
+        }
+        if pick.size > PICK_LOOP * list.len(tests) {
+            return None
+        }
+        let each = option.unwrap_or(rises[count], 0)
+        if need > each {
+            return None
+        }
+        let turns = most_turns(b, f, q, u, pick)?
+        return Some(Room(
+            pick: take pick,
+            limit: b.pool[int.widen(head.start) + limit],
+            test: RoomForTurns(
+                count: b.pool[int.widen(head.start) + count],
+                each: each,
+                turns: turns,
+            ),
+        ))
     }
     None
 }
@@ -7491,12 +7809,16 @@ fn one_less(b: ir.Body, u: Turned, x: ir.ValueId, v: ir.ValueId) -> bool {
 }
 
 fn constant_is(b: ir.Body, v: ir.ValueId, want: u64) -> bool {
+    constant_bits(b, v) == Some(want)
+}
+
+fn constant_bits(b: ir.Body, v: ir.ValueId) -> Option[u64] {
     for inst in b.insts {
         if let ir.Const(result: r, bits: bits) = inst && r == v {
-            return bits == want
+            return Some(bits)
         }
     }
-    false
+    None
 }
 
 // What bounds the turns of a copy: None for the bits of a word, or a count and its end.
@@ -7606,6 +7928,7 @@ fn room_for_index(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> Option[Room] 
                 at: t,
                 value: pick_word(b, t)?,
                 arms: [PickArm(edge: edge, key: None, keep: [])],
+                settled: [],
                 keys: [],
                 otherwise: 0,
                 routes: [],
@@ -7643,7 +7966,7 @@ fn copy_roomy(b: ir.Body, q: Turning, found: Room, mut w: ir.Body) {
     let mut insts: List[ir.Inst] = []
     let (spare, least) = match found.test {
         RoomForEnd(end: end) => (found.limit, end),
-        RoomForTurns(count: count, turns: turns) => {
+        RoomForTurns(count: count, each: each, turns: turns) => {
             let least = if let Some((start, end)) = turns {
                 room_word(end, start, given, mut insts, mut w)
             } else {
@@ -7651,7 +7974,30 @@ fn copy_roomy(b: ir.Body, q: Turning, found: Room, mut w: ir.Body) {
                 ir.push(mut insts, ir.Const(result: bits, bits: 64))
                 bits
             }
-            (room_word(found.limit, count, given, mut insts, mut w), least)
+            let mut spare = room_word(found.limit, count, given, mut insts, mut w)
+            if each != 1 {
+                let by = fresh_value(mut w)
+                let times = fresh_value(mut w)
+                let (op, bits) = if int.count_ones(each) == 1 {
+                    (ir.Shr, int.widen::[u32, u64](int.trailing_zeros(each)))
+                } else {
+                    (ir.Div, each)
+                }
+                ir.push(mut insts, ir.Const(result: by, bits: bits))
+                ir.push(
+                    mut insts,
+                    ir.Binary(
+                        op: op,
+                        ty: ir.U64,
+                        result: times,
+                        left: spare,
+                        right: by,
+                        fail: None,
+                    ),
+                )
+                spare = times
+            }
+            (spare, least)
         }
     }
     let fits = fresh_value(mut w)
