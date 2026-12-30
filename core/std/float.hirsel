@@ -217,11 +217,21 @@ fn short_wide_whole(b: Bytes, neg: u64, u0: u64) -> Option[f64] noalloc {
     let first = int.wrapping_add(int.wrapping_add(neg, dot_pos), 1)
     let places = int.wrapping_sub(n, first)
     let total = int.wrapping_sub(int.wrapping_sub(n, neg), 1)
-    if places == 0 || total > 15 {
+    if places == 0 {
         return None
     }
     let n8 = int.wrapping_sub(n, 8)
     let lo_mask = int.wrapping_sub(1u64 << (bit & 63), 1)
+    if total > 15 {
+        if total > 19 {
+            return None
+        }
+        // Seven digits around the point, one to four more, then the last eight.
+        let lead = ((u0 & lo_mask) << 8) | (u0 & (~lo_mask << 8))
+        let next = list.word_le(b, int.wrapping_add(neg, 8)) ^ ASCII_ZERO_WORD
+        let last = list.word_le(b, n8) ^ ASCII_ZERO_WORD
+        return long_decimal(0, lead, next, last, int.wrapping_sub(total, 15), places, neg)
+    }
     let mantissa = if places >= 8 {
         let packed = (u0 & lo_mask) | ((u0 >> 8) & ~lo_mask)
         let lead_word = packed << (int.wrapping_mul(int.wrapping_sub(16, total), 8) & 63)
@@ -248,6 +258,37 @@ fn short_wide_whole(b: Bytes, neg: u64, u0: u64) -> Option[f64] noalloc {
     let idx = (int.wrapping_sub(places, 1) | (neg << 4)) & 31
     let signed_m: i64 = int.truncate(mantissa)
     Some(float.from_int(signed_m) / SIGNED_POW10_64[idx])
+}
+
+// Up to 19 digits: `whole`, eight in lead, the first `extra` of next (1..=4) and eight in
+// last, the three words already XORed with ASCII_ZERO_WORD, with `places` after the point.
+fn long_decimal(
+    whole: u64,
+    lead: u64,
+    next: u64,
+    last: u64,
+    extra: u64,
+    places: u64,
+    neg: u64,
+) -> Option[f64] noalloc {
+    let align = int.wrapping_mul(int.wrapping_sub(4, extra), 8) & 63
+    let middle = (next << align) & 0xffffffff
+    let marks = digit_marks_xor(lead) | digit_marks_xor(middle) | digit_marks_xor(last)
+    if (marks & SIGN_BIT_MASK) != 0 {
+        return None
+    }
+    let head = int.wrapping_add(int.wrapping_mul(whole, 100000000), decimal_digits(lead))
+    let high = int.wrapping_add(
+        int.wrapping_mul(head, POW10_SCALE_1_16[int.wrapping_sub(extra, 1) & 15]),
+        decimal_quad(middle),
+    )
+    let digits = int.wrapping_add(int.wrapping_mul(high, 100000000), decimal_digits(last))
+    let scale: i64 = int.truncate(places)
+    let bits = normal64(int.wrapping_sub(0, scale), digits)
+    if bits == 0 {
+        return None
+    }
+    Some(float.from_bits64((neg << 63) | bits))
 }
 
 fn short_decimal_long_frac(
@@ -321,7 +362,13 @@ fn short_decimal_whole(b: Bytes) -> Option[f64] noalloc {
     let places = int.wrapping_sub(n, first)
     if places > 12 {
         if places > 16 {
-            return None
+            if int.wrapping_add(f_off, places) > 20 {
+                return None
+            }
+            let lead = list.word_le(b, first) ^ ASCII_ZERO_WORD
+            let next = list.word_le(b, int.wrapping_add(first, 8)) ^ ASCII_ZERO_WORD
+            let last = list.word_le(b, int.wrapping_sub(n, 8)) ^ ASCII_ZERO_WORD
+            return long_decimal(whole, lead, next, last, int.wrapping_sub(places, 16), places, neg)
         }
         return short_decimal_long_frac(b, whole, first, places, neg)
     }
@@ -630,18 +677,55 @@ fn rounded64(b: Bytes, n: Scanned) -> Result[f64, ParseError] noalloc {
         }
         return Ok(v * SIGNED_ONE_64[sign])
     }
+    let sign: u64 = if n.negative {
+        1 << 63
+    } else {
+        0
+    }
+    let bits = normal64(n.exponent, n.mantissa)
+    if bits != 0 && (!n.many || normal64(n.exponent, int.wrapping_add(n.mantissa, 1)) == bits) {
+        return Ok(float.from_bits64(sign | bits))
+    }
     let fmt = format64()
     let (m, e) = decide(fmt, b, n)
     if e == fmt.inf {
         return Error(OutOfRange)
     }
     let biased: u64 = int.narrow(e)
-    let sign: u64 = if n.negative {
-        1
-    } else {
-        0
+    Ok(float.from_bits64(m | (biased << 52) | sign))
+}
+
+// Eisel-Lemire for w x 10^q as the bits of a normal f64, or 0 when the result may be
+// subnormal, infinite, halfway or undecided, all of which `decide` settles.
+// Bias one lower and add the hidden bit so a carry increments the exponent.
+fn normal64(q: i64, w: u64) -> u64 noalloc {
+    let index: u64 = int.truncate(int.wrapping_add(q, 342))
+    if w == 0 || index > 650 {
+        return 0
     }
-    Ok(float.from_bits64(m | (biased << 52) | (sign << 63)))
+    let zeros: u64 = int.widen(int.leading_zeros(w))
+    let norm = w << (zeros & 63)
+    let (hi5, lo5) = core_ryu.parse_factor(index)
+    let (mut hi, mut lo) = int.mul_wide(norm, hi5)
+    if hi & 0x1ff == 0x1ff {
+        let (carry, _) = int.mul_wide(norm, lo5)
+        lo = int.wrapping_add(lo, carry)
+        if carry > lo {
+            hi = int.wrapping_add(hi, 1)
+        }
+    }
+    let upper = hi >> 63
+    let shift = int.wrapping_add(9, upper) & 63
+    let m = hi >> shift
+    if lo == ALL_ONES || (lo <= 1 && m << shift == hi) {
+        return 0
+    }
+    let scale: u64 = int.truncate(int.wrapping_add(power(q), 1022))
+    let biased = int.wrapping_sub(int.wrapping_add(scale, upper), zeros)
+    if biased >= 2045 {
+        return 0
+    }
+    int.wrapping_add(biased << 52, int.wrapping_add(m, 1) >> 1)
 }
 
 /// As parse64, rounded once to f32. Ex: `let y = float.parse32(token)?`
