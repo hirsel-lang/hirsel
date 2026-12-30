@@ -1749,9 +1749,23 @@ fn flush_queued_batch[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut queued_batch: List[QueueDelivery],
 ) {
+    hd.ports.last_queued_ticket = None
     if list.len(queued_batch) != 0u64 {
         list.push(mut hd.group, QueuedBatch(replace(mut queued_batch, list.new())))
     }
+}
+
+fn ticket_extends_one(prev: store.Ticket, next: store.Ticket) -> bool noalloc {
+    let store.Journal(seq, 0u32, prev_v) = prev.mark else {
+        return false
+    }
+    let store.Journal(next_seq, 0u32, next_v) = next.mark else {
+        return false
+    }
+    next_seq.n == seq.n + 1u64
+        && next_v == prev_v + 1u64
+        && prev.open == next.open
+        && prev.store == next.store
 }
 
 fn ordered_delivery_committed(
@@ -1768,7 +1782,7 @@ fn ordered_delivery_committed(
                 request,
                 payload: CrossQueueDelivery(CrossQueueReply(
                     body: ExactReply(take raw),
-                    position: Numbered(take issue),
+                    position: CrossReplyNumbered(box.new(take issue)),
                     meta: take meta,
                 )),
             )
@@ -1818,9 +1832,9 @@ fn sent_delivery(
         payload: CrossQueueDelivery(CrossQueueReply(
             body: fresh_reply(take outcome),
             position: if admitted {
-                CrossUnnumbered(q.id)
+                CrossReplyUnnumbered(q.id)
             } else {
-                InvalidQueueSend
+                CrossReplyInvalid
             },
             meta: CrossQueueDeliveryMeta(
                 row_id,
@@ -1864,22 +1878,59 @@ fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
     }
     store.record_wait_call(hd.db, version, ticket, q.dispatch_ns)
     if let Some(route) = view q.route {
+        let meta = turn_route_meta(route)
+        let follow = if !prof.enabled() && list.len(queued_batch) != 0u64 {
+            match hd.ports.last_queued_ticket {
+                Some(
+                    prev_ticket,
+                ) if ticket_extends_one(
+                    prev_ticket,
+                    ticket,
+                ) => match view queued_batch[list.len(queued_batch) - 1u64].payload {
+                    CrossQueueDelivery(prev) => {
+                        let numbered = match view prev.position {
+                            CrossReplyNumbered(_) | CrossReplyFollowNumbered => true,
+                            CrossReplyUnnumbered(_)
+                                | CrossReplyInvalid
+                                | CrossReplyOther(_) => false,
+                        }
+                        numbered
+                            && prev.meta.row_id == meta.row_id
+                            && prev.meta.queue_id == meta.queue_id
+                            && meta.send_id.n == prev.meta.send_id.n + 1u64
+                            && meta.position == prev.meta.position + 1u64
+                    },
+                    LocalQueueDelivery(_) => false,
+                },
+                Some(_) | None => false,
+            }
+        } else {
+            false
+        }
+        let position = if follow {
+            CrossReplyFollowNumbered
+        } else {
+            CrossReplyNumbered(box
+                .new(store.queue_issue_committed(
+                clone(option.unwrap(route.owner)),
+                route.call.position,
+                ticket,
+            )))
+        }
         list.push(
             mut queued_batch,
             QueueDelivery(
                 request: route.request,
                 payload: CrossQueueDelivery(CrossQueueReply(
                     body: ExactReply(take raw),
-                    position: Numbered(store.queue_issue_committed(
-                        clone(option.unwrap(route.owner)),
-                        route.call.position,
-                        ticket,
-                    )),
-                    meta: turn_route_meta(route),
+                    position: take position,
+                    meta: take meta,
                 )),
             ),
         )
+        hd.ports.last_queued_ticket = Some(ticket)
     } else {
+        hd.ports.last_queued_ticket = None
         let Some(Ordered(take first)) = replace(mut kept, None) else {
             fail("runner: expected queue worker")
         }
@@ -2160,6 +2211,7 @@ fn execute_cross_in_turn[G: send, H: shareable + inert + send](
         hd.last = Some(written)
     }
     if option.is_some(hd.last) {
+        hd.ports.last_queued_ticket = None
         list.push(mut queued_batch, sent_delivery(q, row_id, ordered, admitted, take outcome))
     } else {
         release_turn_answer(
@@ -2217,6 +2269,7 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
     if let Some(_) = hd.last {
         match take origin {
             Ordered(take recipient) => {
+                hd.ports.last_queued_ticket = None
                 list.push(
                     mut queued_batch,
                     ordered_outcome(take recipient, Immediate(take outcome), None),

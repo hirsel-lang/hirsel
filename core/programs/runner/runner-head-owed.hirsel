@@ -91,6 +91,7 @@ type HeadPorts: send {
     cross_issues: Map[(u64, CallSeq), store.QueueIssue],
     settle_for_fork: Option[SettleForkFn],
     forgotten: List[store.QueueOwner],
+    last_queued_ticket: Option[store.Ticket],
 }
 
 const CROSS_QUEUE_FAST_MAX: u64 = 8192u64
@@ -184,6 +185,7 @@ fn head_ports() -> HeadPorts {
         cross_issues: map.new(),
         settle_for_fork: None,
         forgotten: list.new(),
+        last_queued_ticket: None,
     )
 }
 
@@ -742,9 +744,49 @@ type LocalQueueReply: send {
 // goes back to the allocator before the next call.
 type CrossReplyBody: send = FreshReply(Outcome) | ShortReturn(u64, u64) | ExactReply(Bytes)
 
+// Compact position on staged cross-worker replies: hot paths stay 16 bytes
+// without carrying a full `QueueOutputPosition` per item, and contiguous
+// committed runs follow the first `CrossReplyNumbered` without cloning the
+// `QueueOwner` or boxing a second `QueueIssue`.
+type CrossReplyPosition: send =
+    CrossReplyNumbered(Box[store.QueueIssue])
+    | CrossReplyFollowNumbered
+    | CrossReplyUnnumbered(u64)
+    | CrossReplyInvalid
+    | CrossReplyOther(Box[QueueOutputPosition])
+
+fn cross_reply_position_from(take pos: QueueOutputPosition) -> CrossReplyPosition {
+    match take pos {
+        Numbered(take issue) => CrossReplyNumbered(box.new(take issue)),
+        CrossUnnumbered(id) => CrossReplyUnnumbered(id),
+        InvalidQueueSend => CrossReplyInvalid,
+        CrossNumbered(a, b) => CrossReplyOther(box.new(CrossNumbered(a, b))),
+        Unnumbered(take owner, p) => CrossReplyOther(box.new(Unnumbered(take owner, p))),
+        QueueStatus(take owner, p) => CrossReplyOther(box.new(QueueStatus(take owner, p))),
+        AlreadySettled(
+            take owner,
+            p,
+            c,
+        ) => CrossReplyOther(box.new(AlreadySettled(take owner, p, c))),
+    }
+}
+
+fn cross_reply_pos(pos: CrossReplyPosition, request: prof.Word) -> CrossQueuePos noalloc {
+    match view pos {
+        CrossReplyNumbered(_) | CrossReplyFollowNumbered => CrossPosNumbered,
+        CrossReplyUnnumbered(_) => if prof.enabled() {
+            CrossPosUnnumbered(prof.value(request))
+        } else {
+            CrossPosUnnumbered(0u64)
+        },
+        CrossReplyInvalid => CrossPosInvalid,
+        CrossReplyOther(other) => reply_position(other, request),
+    }
+}
+
 type CrossQueueReply: send {
     body: CrossReplyBody,
-    position: QueueOutputPosition,
+    position: CrossReplyPosition,
     meta: CrossQueueDeliveryMeta,
 }
 
@@ -905,7 +947,7 @@ fn ordered_outcome(
                     Immediate(take value) => fresh_reply(take value),
                     EncodedOutcome(take raw) => ExactReply(take raw),
                 },
-                position: take selected,
+                position: cross_reply_position_from(take selected),
                 meta: take meta,
             ))
         },
@@ -1145,7 +1187,7 @@ fn stage_queue_row_at(
         > head_to_serve_bytes(0u64, 0u64) {
         send_private_ordered(ports, mut batch)
     }
-    let pos = reply_position(position, request)
+    let pos = cross_reply_pos(position, request)
     let end = append_private_outcome(mut batch.ordered_data, body)
     list.push(
         mut batch.ordered,
@@ -1161,12 +1203,25 @@ fn stage_queue_row_at(
     batch.bytes_used += size
     batch.plan.retained += size
     batch.plan.count += 1u64
-    let fence = match take position {
-        Numbered(take issue) => CheckIssue(take issue),
-        InvalidQueueSend | CrossNumbered(..) => CheckRevoked,
-        Unnumbered(..) | CrossUnnumbered(_) | QueueStatus(..) | AlreadySettled(..) => CheckLive,
-    }
     let n = list.len(batch.plan.checks)
+    if let CrossReplyFollowNumbered = view position {
+        if n != 0u64 {
+            batch.plan.checks[n - 1u64].count += 1u64
+            return
+        }
+        fail("runner: follow numbered reply without leading issue")
+    }
+    let fence = match take position {
+        CrossReplyNumbered(take issue) => CheckIssue(box.unbox(take issue)),
+        CrossReplyFollowNumbered => fail("unreachable"),
+        CrossReplyUnnumbered(_) => CheckLive,
+        CrossReplyInvalid => CheckRevoked,
+        CrossReplyOther(take boxed) => match box.unbox(take boxed) {
+            Numbered(take issue) => CheckIssue(take issue),
+            InvalidQueueSend | CrossNumbered(..) => CheckRevoked,
+            Unnumbered(..) | CrossUnnumbered(_) | QueueStatus(..) | AlreadySettled(..) => CheckLive,
+        },
+    }
     if !prof.enabled() && n != 0u64 {
         let prev_route = view batch.plan.checks[n - 1u64].route
         if prev_route.queue_id == meta.queue_id && prev_route.row_id == meta.row_id {
