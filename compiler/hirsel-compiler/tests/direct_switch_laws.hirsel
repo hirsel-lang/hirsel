@@ -1489,54 +1489,68 @@ fn byte_get(mut c: ByteCpu, m: member.Member, base: u64, f: ByteField, size: u64
             if at >= base && at + size <= base + list.len(m.bytes) {
                 return byte_number(m, at - base, size)
             }
-            assert(at % 8 == 0)
+            assert(at % 8 + size <= 8)
             if at == c.shared {
                 c.touched += 1
             }
-            let Some(x) = ir.map_get(c.stack, at) else {
+            let Some(x) = ir.map_get(c.stack, at - at % 8) else {
                 fail("x86-64 read \(at), which nothing wrote")
             }
-            byte_low(x, size)
+            byte_low(x >> (at % 8 * 8), size)
         }
     }
 }
 
 fn byte_put(mut c: ByteCpu, f: ByteField, size: u64, x: u64) {
-    assert(size >= 4)
     match f {
         AtReg(r) => {
+            assert(size >= 4)
             c.r[r] = byte_low(x, size)
         }
         AtAddress(at) => {
-            assert(size == 8 && at % 8 == 0 && (at >= c.r[4] || at == c.shared))
+            assert(at % 8 + size <= 8 && (at >= c.r[4] || at == c.shared))
             if at == c.shared {
                 c.touched += 1
             }
-            ir.map_insert(mut c.stack, at, x)
+            let mut word = x
+            if size < 8 {
+                let Some(old) = ir.map_get(c.stack, at - at % 8) else {
+                    fail("x86-64 wrote part of \(at), which nothing wrote")
+                }
+                let mask = ((1u64 << (size * 8)) - 1) << (at % 8 * 8)
+                word = old & ~mask | (x << (at % 8 * 8)) & mask
+            }
+            ir.map_insert(mut c.stack, at - at % 8, word)
         }
     }
 }
 
-// Group one: add, or, and, sub, xor and cmp, by their field.
+// Group one: add, or, adc, sbb, and, sub, xor and cmp, by their field.
 fn byte_arith(mut c: ByteCpu, op: u64, x: u64, y: u64, size: u64) -> u64 {
     let a = byte_low(x, size)
     let b = byte_low(y, size)
     let top = 1u64 << (size * 8 - 1)
+    let carried = c.cf && (op == 2 || op == 3)
+    let more: u64 = if carried {
+        1
+    } else {
+        0
+    }
     let r = byte_low(
         match op {
-            0 => int.wrapping_add(a, b),
+            0 | 2 => int.wrapping_add(int.wrapping_add(a, b), more),
             1 => a | b,
             4 => a & b,
-            5 | 7 => int.wrapping_sub(a, b),
+            3 | 5 | 7 => int.wrapping_sub(int.wrapping_sub(a, b), more),
             6 => a ^ b,
             _ => fail("x86-64 arithmetic \(op)"),
         },
         size,
     )
-    c.cf = op == 0 && r < a || (op == 5 || op == 7) && a < b
-    c
-        .of = op == 0 && (a ^ r) & (b ^ r) & top != 0
-        || (op == 5 || op == 7) && (a ^ b) & (a ^ r) & top != 0
+    let adds = op == 0 || op == 2
+    let takes = op == 3 || op == 5 || op == 7
+    c.cf = adds && (r < a || carried && r == a) || takes && (a < b || carried && a == b)
+    c.of = adds && (a ^ r) & (b ^ r) & top != 0 || takes && (a ^ b) & (a ^ r) & top != 0
     c.zf = r == 0
     c.sf = r & top != 0
     r
@@ -1690,6 +1704,30 @@ fn byte_step(mut c: ByteCpu, m: member.Member, base: u64, by_address: bool) -> b
         let (reg, f) = byte_field(c, m, base, rex, mut pc)
         let x = byte_get(mut c, m, base, f, size)
         let _ = byte_arith(mut c, 4, x, c.r[reg], size)
+    } else if b == 0x88 {
+        let (reg, f) = byte_field(c, m, base, rex, mut pc)
+        // Without a prefix, 4 to 7 name the second bytes of the first four registers.
+        let x = if rex == 0 && reg >= 4 {
+            c.r[reg - 4] >> 8
+        } else {
+            c.r[reg]
+        }
+        byte_put(mut c, f, 1, x)
+    } else if b == 0xF7 {
+        let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
+        let x = byte_get(mut c, m, base, f, size)
+        if op == 0 {
+            let y = byte_signed(byte_number(m, pc, 4), 4)
+            pc += 4
+            let _ = byte_arith(mut c, 4, x, y, size)
+        } else if op == 2 {
+            byte_put(mut c, f, size, ~x)
+        } else if op == 3 {
+            let r = byte_arith(mut c, 5, 0, x, size)
+            byte_put(mut c, f, size, r)
+        } else {
+            fail("x86-64 group three \(op)")
+        }
     } else if b == 0x89 {
         let (reg, f) = byte_field(c, m, base, rex, mut pc)
         byte_put(mut c, f, size, c.r[reg])
