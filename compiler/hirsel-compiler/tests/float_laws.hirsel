@@ -948,8 +948,16 @@ fn x86_v3_fused_forms_keep_each_operand_in_its_place() {
                         let Some(
                             take code,
                         ) = x86_64.fused_code(size, scalar, wide, signs, d, from) else {
-                            // Two operands in memory, and the third where the result goes.
-                            assert(list.contains([x, y, z], 16) && list.contains([x, y, z], 17))
+                            // One instruction reads one operand from memory.
+                            let mut stored = 0u64
+                            for at in from {
+                                stored += if at >= 16 {
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                            assert(stored >= 2)
                             continue
                         }
                         let after = fused_words_after(code, wide, scalar)
@@ -994,7 +1002,24 @@ fn x86_v3_fused_forms_keep_each_operand_in_its_place() {
     }
 }
 
-type SignedFma: plain = Fma | ProductBy | Apart
+type SignedFma: plain = Fma | Twice | ProductBy | Apart
+
+// The result for operands that already have their signs.
+fn signed_result(wide: bool, after: SignedFma, p: u64, q: u64, r: u64) -> u64 {
+    let sign = xf_sign(wide)
+    let one = if wide {
+        0x3FF0000000000000u64
+    } else {
+        0x3F800000
+    }
+    match after {
+        Fma => xf_exact(wide, p, q, r),
+        Twice => xf_exact(wide, p, q, xf_exact(wide, p, q, r)),
+        ProductBy => xf_exact(wide, xf_exact(wide, p, q, r), r, sign),
+        // A product and a sum the program keeps apart round twice.
+        Apart => xf_exact(wide, xf_exact(wide, p, q, sign), one, r),
+    }
+}
 
 // A negated operand of a fused operation, with `n` for the ones that something else reads too.
 @test
@@ -1053,12 +1078,7 @@ fn x86_v3_scalar_fused_signs_match_exact_integer_products() {
                 } else {
                     z
                 }
-                let want = match after {
-                    Fma => xf_exact(wide, p, q, r),
-                    ProductBy => xf_exact(wide, xf_exact(wide, p, q, r), r, sign),
-                    // A product and a sum the program keeps apart round twice.
-                    Apart => xf_exact(wide, xf_exact(wide, p, q, sign), one, r),
-                }
+                let want = signed_result(wide, after, p, q, r)
                 let mut regs: List[u64] = list.filled(16, 0u64)
                 regs[int.widen(machine.arg_reg(0))] = x
                 regs[int.widen(machine.arg_reg(1))] = y
@@ -1088,6 +1108,86 @@ fn x86_v3_scalar_fused_signs_match_exact_integer_products() {
                     regs[int.widen(machine.arg_reg(1))] = one
                     regs[int.widen(machine.arg_reg(2))] = z
                     assert(xf_run(m.bytes, regs).regs[int.widen(machine.RAX)] == zero)
+                }
+            }
+        }
+    }
+}
+
+// The same signs folded into packed operations. Every lane has other operands, so a sign that
+// moves to the wrong operand or lane shows.
+@test
+fn x86_v3_packed_fused_signs_match_exact_integer_products() {
+    let forms: List[
+        (String, u64, u64, u64, SignedFma),
+    ] = [
+        ("simd.mul_add(a, b, c)", 0, 0, 0, Fma),
+        ("simd.mul_add(a, b, simd.neg(c))", 0, 0, 1, Fma),
+        ("simd.mul_add(simd.neg(a), b, c)", 1, 0, 0, Fma),
+        ("simd.mul_add(a, simd.neg(b), c)", 0, 1, 0, Fma),
+        ("simd.mul_add(simd.neg(a), b, simd.neg(c))", 1, 0, 1, Fma),
+        ("simd.mul_add(simd.neg(a), simd.neg(b), c)", 1, 1, 0, Fma),
+        ("simd.mul_add(simd.neg(a), simd.neg(b), simd.neg(c))", 1, 1, 1, Fma),
+        ("{ let n = simd.neg(a); simd.mul_add(n, b, simd.mul_add(n, b, c)) }", 1, 0, 0, Twice),
+        ("{ let n = simd.neg(c); simd.mul(simd.mul_add(a, b, n), n) }", 0, 0, 1, ProductBy),
+    ]
+    for wide in [false, true] {
+        let ty = if wide {
+            "Simd[f64, 2]"
+        } else {
+            "Simd[f32, 4]"
+        }
+        let bits = if wide {
+            "Simd[u64, 2]"
+        } else {
+            "Simd[u32, 4]"
+        }
+        let sign = xf_sign(wide)
+        for (body, na, nb, nc, after) in view forms {
+            for word in 0u64 .. 2 {
+                let b = compiled_packed_body(
+                    "fn f(p: u64, q: u64, r: u64) -> u64 noalloc {\n    let pq: Simd[u64, 2] = simd.from([p, q])\n    let qr: Simd[u64, 2] = simd.from([q, r])\n    let rp: Simd[u64, 2] = simd.from([r, p])\n    let a: \(ty) = simd.from_bits((simd.cast(pq) : \(bits)))\n    let b: \(ty) = simd.from_bits((simd.cast(qr) : \(bits)))\n    let c: \(ty) = simd.from_bits((simd.cast(rp) : \(bits)))\n    let v: \(ty) = \(body)\n    let out: Simd[u64, 2] = simd.cast(simd.to_bits(v))\n    simd.extract(out, \(word))\n}\n",
+                )
+                let Ok((take plan, _, _)) = direct.native_selection(b) else {
+                    fail("no selection")
+                }
+                let signed = x86_64.signed_plan(take plan)
+                let cases = fma_triples(wide)
+                for i in 0u64 .. list.len(cases) {
+                    if i > 40 && i % 13 != 0 {
+                        continue
+                    }
+                    let (i0, i1, i2) = cases[i]
+                    let mut p = i0
+                    let mut q = i1
+                    let mut r = i2
+                    if !wide {
+                        let (s, t, u) = cases[(i * 7 + 3) % list.len(cases)]
+                        p |= s << 32
+                        q |= t << 32
+                        r |= u << 32
+                    }
+                    let (x, y, z) = if word == 0 {
+                        (p, q, r)
+                    } else {
+                        (q, r, p)
+                    }
+                    let (got, _) = x86_run(signed, [p, q, r])
+                    for half in 0u64
+                        .. if wide {
+                            1u64
+                        } else {
+                            2
+                        } {
+                        let s = xf_low(wide, x >> (half * 32)) ^ (na * sign)
+                        let t = xf_low(wide, y >> (half * 32)) ^ (nb * sign)
+                        let r = xf_low(wide, z >> (half * 32)) ^ (nc * sign)
+                        let want = signed_result(wide, after, s, t, r)
+                        assert(
+                            xf_low(wide, got >> (half * 32))
+                                == want, "\(ty) \(body) word \(word) of \(p) \(q) \(r): \(got)",
+                        )
+                    }
                 }
             }
         }

@@ -279,6 +279,51 @@ fn xf_mem_read(code: Bytes, pc: u64, xx: u64, bx: u64, regs: List[u64]) -> (u64,
     (regs[32], end)
 }
 
+// The frame slot a memory operand names, and where the operand ends.
+fn xf_slot(code: Bytes, at: u64) -> (u64, u64) {
+    let m = xf_byte(code, at)
+    if m & 7 != 5 || m >> 6 == 0 || m >> 6 == 3 {
+        fail("memory operand outside the frame at \(at)")
+    }
+    if m >> 6 == 1 {
+        let off = xf_byte(code, at + 1)
+        return (
+            if off >= 0x80 {
+                off | 0xFFFFFFFFFFFFFF00
+            } else {
+                off
+            },
+            at + 2,
+        )
+    }
+    let off = xf_le(code, at + 1, 4)
+    (
+        if off >= 0x80000000 {
+            off | 0xFFFFFFFF00000000
+        } else {
+            off
+        },
+        at + 5,
+    )
+}
+
+// The word a memory operand names, and where the operand ends: the one word of memory a run
+// gives after its registers, else a word of the frame.
+fn xf_mem_word(
+    code: Bytes,
+    pc: u64,
+    xx: u64,
+    bx: u64,
+    regs: List[u64],
+    slots: Map[u64, u64],
+) -> (u64, u64) {
+    if list.len(regs) > 32 {
+        return xf_mem_read(code, pc, xx, bx, regs)
+    }
+    let (slot, end) = xf_slot(code, pc)
+    (slot_word(slots, slot), end)
+}
+
 fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
     let mut xmm: List[u64] = []
     for r in 0u64 .. 16 {
@@ -295,6 +340,7 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
     let mut pc = 0u64
     let mut steps = 0u64
     let mut overflow = false
+    let mut slots: Map[u64, u64] = map.new()
     while pc < list.len(code) {
         steps += 1
         if steps > 64 {
@@ -348,14 +394,11 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             let op = xf_byte(code, pc + 2)
             let modrm = xf_byte(code, pc + 3)
             let z = rx * 8 + ((modrm >> 3) & 7)
-            if modrm < 0xC0 {
-                assert(fields & 2 == 2)
-                let (v, end) = xf_mem_read(code, pc + 3, xx, bx, regs)
-                c.xmm[z] = xf_lane(d, c.xmm[l], xf_arith(d, op, xf_low(d, c.xmm[l]), xf_low(d, v)))
-                pc = end
-                continue
+            let (from, end) = if modrm >= 0xC0 {
+                (c.xmm[bx * 8 + (modrm & 7)], pc + 4)
+            } else {
+                xf_mem_word(code, pc + 3, xx, bx, regs, slots)
             }
-            let r = bx * 8 + (modrm & 7)
             if b == 0xC4 && prefix & 31 == 2 {
                 assert(fields & 3 == 1 && op & 1 == 1)
                 let wide = fields & 128 != 0
@@ -364,22 +407,22 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                     op,
                     xf_low(wide, c.xmm[z]),
                     xf_low(wide, c.xmm[l]),
-                    xf_low(wide, c.xmm[r]),
+                    xf_low(wide, from),
                 )
                 c.xmm[z] = xf_lane(wide, c.xmm[z], v)
-                pc += 4
+                pc = end
                 continue
             }
             c.xmm[z] = if fields & 2 == 2 {
-                xf_lane(d, c.xmm[l], xf_arith(d, op, xf_low(d, c.xmm[l]), xf_low(d, c.xmm[r])))
-            } else if op == 0xDB && d {
-                c.xmm[l] & c.xmm[r]
-            } else if op == 0xEB && d {
-                c.xmm[l] | c.xmm[r]
+                xf_lane(d, c.xmm[l], xf_arith(d, op, xf_low(d, c.xmm[l]), xf_low(d, from)))
+            } else if modrm >= 0xC0 && op == 0xDB && d {
+                c.xmm[l] & from
+            } else if modrm >= 0xC0 && op == 0xEB && d {
+                c.xmm[l] | from
             } else {
                 fail("unmodelled VEX \(op)")
             }
-            pc += 4
+            pc = end
         } else if b == 0xC3 {
             return c
         } else if b == 0x55 || b == 0xC9 {
@@ -401,12 +444,33 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             let m = xf_byte(code, pc + 2)
             let reg = ((m >> 3) & 7) | (rx << 3)
             if m >> 6 != 3 {
-                assert(legacy == 0xF2 || legacy == 0xF3, "memory operand at \(pc)")
-                let d = legacy == 0xF2
-                let (v, end) = xf_mem_read(code, pc + 2, xx, bx, regs)
-                c.xmm[
-                    reg
-                ] = xf_lane(d, c.xmm[reg], xf_arith(d, op, xf_low(d, c.xmm[reg]), xf_low(d, v)))
+                if list.len(regs) > 32 {
+                    assert(legacy == 0xF2 || legacy == 0xF3, "memory operand at \(pc)")
+                    let d = legacy == 0xF2
+                    let (v, end) = xf_mem_read(code, pc + 2, xx, bx, regs)
+                    c.xmm[
+                        reg
+                    ] = xf_lane(d, c.xmm[reg], xf_arith(d, op, xf_low(d, c.xmm[reg]), xf_low(d, v)))
+                    pc = end
+                    continue
+                }
+                let (slot, end) = xf_slot(code, pc + 2)
+                assert(bx == 0)
+                // A move that starts an XMM register clears the rest of it.
+                if legacy == 0xF2 && op == 0x10 || legacy == 0xF3 && op == 0x7E {
+                    c.xmm[reg] = slot_word(slots, slot)
+                } else if legacy == 0xF3 && op == 0x10 || legacy == 0x66 && op == 0x6E {
+                    c.xmm[reg] = xf_low(w, slot_word(slots, slot))
+                } else if legacy == 0xF2 && op == 0x11 || legacy == 0x66 && op == 0xD6 {
+                    ir.map_insert(mut slots, slot, c.xmm[reg])
+                } else if (legacy == 0xF2 || legacy == 0xF3) && op != 0x10 && op != 0x11 {
+                    let d = legacy == 0xF2
+                    let old = c.xmm[reg]
+                    let v = xf_arith(d, op, xf_low(d, old), xf_low(d, slot_word(slots, slot)))
+                    c.xmm[reg] = xf_lane(d, old, v)
+                } else {
+                    fail("unmodelled memory 0F \(op)")
+                }
                 pc = end
                 continue
             }
@@ -500,6 +564,16 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             } else {
                 fail("unmodelled 0F \(op)")
             }
+        } else if (b == 0x89 || b == 0x8B) && xf_byte(code, pc + 1) < 0xC0 {
+            let reg = ((xf_byte(code, pc + 1) >> 3) & 7) | (rx << 3)
+            let (slot, end) = xf_slot(code, pc + 1)
+            assert(w && bx == 0)
+            if b == 0x89 {
+                ir.map_insert(mut slots, slot, c.regs[reg])
+            } else {
+                c.regs[reg] = slot_word(slots, slot)
+            }
+            pc = end
         } else if b == 0x29 || b == 0x31 || b == 0x85 || b == 0x89 || b == 0xD1 || b == 0x83 {
             let m = xf_byte(code, pc + 1)
             if m >> 6 != 3 {
