@@ -185,7 +185,13 @@ pkg fn read_parse_buckets(
     for i in 0u64 .. list.len(input.units) {
         let unit = view input.units[i]
         let end = unit.start + unit.len
-        let hash = captured_hash(next.parse_cache, unit.name, ir.slice_list(input.text, start, end))
+        let hash = unit_read_digest(
+            next.parse_cache,
+            next.discovered,
+            i,
+            unit.name,
+            ir.slice_list(input.text, start, end),
+        )
         let bucket = parse_bucket(unit_parse_key(staged[i], unit.package == CORE_PACKAGE, hash))
         if !seen[bucket] {
             read(mut next.parse_cache, bucket)
@@ -668,8 +674,16 @@ pub fn standard_paths(
     Ok(())
 }
 
+fn remember_discovery(mut next: SourceReads, slot: u64, take data: Bytes, hash: Digest) {
+    while list.len(next.discovered) <= slot {
+        ir.push(mut next.discovered, None)
+    }
+    next.discovered[slot] = Some((take data, hash))
+}
+
 type StdRefs {
     refs: List[String],
+    digest: Option[Digest],
     // What a fresh scan gave, for the read that follows.
     lexed: Option[Result[List[source.lex.Token], source.lex.Refusal]]
 }
@@ -687,16 +701,16 @@ fn unit_std_refs(
     internal: bool,
     modules: Map[String, List[u64]],
 ) -> Result[StdRefs, String] {
+    let mut digest: Option[Digest] = None
     let key = match view prefix {
         Some(fixed) => {
             let hash = captured_hash(next.parse_cache, name, data)
-            if !internal
-                && next.parse_cache.record
-                && !map.contains(next.parse_cache.sources, name) {
-                while list.len(next.discovered) <= slot {
-                    ir.push(mut next.discovered, None)
+            if next.parse_cache.record && !map.contains(next.parse_cache.sources, name) {
+                if internal {
+                    digest = Some(hash)
+                } else {
+                    remember_discovery(mut next, slot, ir.dup(data), hash)
                 }
-                next.discovered[slot] = Some((ir.dup(data), hash))
             }
             Some(std_refs_key(fixed, hash))
         }
@@ -706,12 +720,13 @@ fn unit_std_refs(
         ir.map_insert(mut next.parse_cache.used, sk, true)
         if let Some((_, cached)) = map.get(next.parse_cache.std_refs, sk) {
             next.lex.discovery_reused += 1
-            return Ok(StdRefs(refs: ir.dup(cached), lexed: None))
+            return Ok(StdRefs(digest: digest, refs: ir.dup(cached), lexed: None))
         }
     }
     if let Some(saved) = source.syntax.saved_tokens(prior.rows, slot, name, data) {
         next.lex.discovery_reused += 1
         return Ok(StdRefs(
+            digest: digest,
             refs: discover_unit_std_refs(data, saved, aliases, internal, modules)?,
             lexed: None,
         ))
@@ -727,7 +742,7 @@ fn unit_std_refs(
             next.parse_dirty = true
         }
     }
-    Ok(StdRefs(refs: take refs, lexed: Some(take lexed)))
+    Ok(StdRefs(digest: digest, refs: take refs, lexed: Some(take lexed)))
 }
 
 pub fn standard_units(
@@ -881,7 +896,7 @@ fn standard_read_units(
     let Standard(
         verifiers: take verifiers,
         decoder: take decoder,
-        sources: take sources,
+        sources: take mut sources,
         modules: take modules,
     ) = standard_inventory(raw)?
     let mut needed: Map[String, bool] = map.new()
@@ -926,6 +941,7 @@ fn standard_read_units(
             let StdRefs(
                 refs: take refs,
                 lexed: take lexed,
+                ..,
             ) = unit_std_refs(prior, mut next, prefix, k, u.name, data, aliases, false, modules)?
             apply_std_refs(refs, modules, mut needed, mut pending)
             if let Some(take tokens) = take lexed {
@@ -933,11 +949,11 @@ fn standard_read_units(
             }
         }
     }
-    let mut std_lexed: List[
-        Option[Result[List[source.lex.Token], source.lex.Refusal]],
-    ] = ir.empty_list()
+    let mut std_reads: List[
+        (Option[Result[List[source.lex.Token], source.lex.Refusal]], Option[Digest]),
+    ] = list.with_capacity(list.len(sources))
     for _ in 0u64 .. list.len(sources) {
-        ir.push(mut std_lexed, None)
+        ir.push(mut std_reads, (None, None))
     }
     let std_prefix = if use_cache {
         Some(sorted_alias_bytes(inv_key, map.new(), true))
@@ -952,6 +968,7 @@ fn standard_read_units(
             let StdRefs(
                 refs: take refs,
                 lexed: take lexed,
+                digest: digest,
             ) = unit_std_refs(
                 prior,
                 mut next,
@@ -964,7 +981,7 @@ fn standard_read_units(
                 modules,
             )?
             apply_std_refs(refs, modules, mut needed, mut pending)
-            std_lexed[i] = take lexed
+            std_reads[i] = (take lexed, digest)
         }
         if !has_name(needed, "@decode") || list.is_empty(decoder) || decoder_bound(packages) {
             break
@@ -1009,6 +1026,7 @@ fn standard_read_units(
             let StdRefs(
                 refs: take refs,
                 lexed: take lexed,
+                ..,
             ) = unit_std_refs(prior, mut next, dec_prefix, k, name, data, std_only, false, modules)?
             apply_std_refs(refs, modules, mut needed, mut pending)
             if let Some(take tokens) = take lexed {
@@ -1049,9 +1067,10 @@ fn standard_read_units(
         }
         let data = view sources[i].2
         let unit = ir.cat2(folder, sources[i].1)
-        let slot = list.set(mut std_lexed, i, None)
+        let u = list.len(units)
+        let (take slot, digest) = list.set(mut std_reads, i, (None, None))
         if let Some(take r) = take slot {
-            hand(mut next, list.len(units), unit, data, take r)
+            hand(mut next, u, unit, data, take r)
         }
         ir.push(
             mut units,
@@ -1064,6 +1083,10 @@ fn standard_read_units(
             ),
         )
         ir.extend(mut text, data)
+        if let Some(hash) = digest {
+            let retained = replace(mut sources[i].2, [])
+            remember_discovery(mut next, u, take retained, hash)
+        }
     }
     Ok(())
 }
