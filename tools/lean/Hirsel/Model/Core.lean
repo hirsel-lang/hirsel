@@ -32,9 +32,6 @@ structure Refusals where
 def Refusals.never : Refusals :=
   { refuse := fun _ => false }
 
-def Refusals.always : Refusals :=
-  { refuse := fun _ => true }
-
 def MAX_BYTES : Nat := 2 ^ 57
 
 /-- Whether `len` elements of at least `size` bytes each stay under the size limit. -/
@@ -135,11 +132,6 @@ def unwrapResult : Except ε α → Prog α
 def unwrapOrOption (opt : Option α) (fallback : α) : α :=
   opt.getD fallback
 
-def unwrapOrResult (res : Except ε α) (fallback : α) : α :=
-  match res with
-  | .ok x => x
-  | .error _ => fallback
-
 def isSome : Option α → Bool
   | some _ => true
   | none => false
@@ -165,18 +157,6 @@ def lt [HOrd α] (a b : α) : Bool := HOrd.cmp a b == .less
 def le [HOrd α] (a b : α) : Bool := HOrd.cmp a b != .greater
 def gt [HOrd α] (a b : α) : Bool := HOrd.cmp a b == .greater
 def ge [HOrd α] (a b : α) : Bool := HOrd.cmp a b != .less
-
-def orderMin [HOrd α] (a b : α) : α :=
-  if lt b a then b else a
-
-def orderMax [HOrd α] (a b : α) : α :=
-  if lt b a then a else b
-
-def orderClamp [HOrd α] (x lo hi : α) : Prog α := do
-  if !le lo hi then throw .fail
-  if lt hi x then pure hi
-  else if lt x lo then pure lo
-  else pure x
 
 instance : HOrd Bool where
   cmp a b :=

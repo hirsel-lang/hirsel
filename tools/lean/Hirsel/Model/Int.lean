@@ -215,9 +215,6 @@ def intAbs [HInt α] (a : α) : Prog α :=
   let r := Int.ofNat (HInt.toInt a).natAbs
   if HInt.inRange α r then pure (HInt.ofInt r) else throw .overflow
 
-def unsignedAbs [HInt α] [HInt β] (a : α) : β :=
-  HInt.ofInt (HInt.toInt a).natAbs
-
 def divFloor [HInt α] (a b : α) : Prog α :=
   if HInt.toInt b == 0 then throw .division
   else
@@ -330,30 +327,6 @@ def subBorrow (a b : UInt64) (borrow : Bool) : UInt64 × Bool :=
 
 def charFrom (n : UInt32) : Option Char :=
   if h : n.isValidChar then some ⟨n, h⟩ else none
-
-def utf8Len (c : Char) : UInt64 :=
-  let n := c.val.toNat
-  if n < 0x80 then 1
-  else if n < 0x800 then 2
-  else if n < 0x10000 then 3
-  else 4
-
-def utf8Byte (c : Char) (idx : UInt64) : UInt8 :=
-  let n := c.val.toNat
-  let len := (utf8Len c).toNat
-  let j := idx.toNat
-  if len == 1 then n.toUInt8
-  else
-    let shift := (len - 1 - j) * 6
-    let part := n / (2 ^ shift)
-    if j == 0 then
-      let prefixMask := (0xff00 / (2 ^ len)) % 256
-      (prefixMask ||| part).toUInt8
-    else
-      (0x80 ||| (part % 64)).toUInt8
-
-def isAsciiDigit (b : UInt8) : Bool :=
-  b ≥ 48 && b ≤ 57
 
 def asciiDigit (b : UInt8) (radix : UInt32) : Option UInt8 :=
   let d : Nat :=

@@ -86,18 +86,6 @@ def listRemove (xs : List α) (i : UInt64) : Prog (α × List α) :=
   | some old => pure (old, xs.take i.toNat ++ xs.drop (i.toNat + 1))
   | none => throw .bounds
 
-def listSwapRemove (xs : List α) (i : UInt64) : Prog (α × List α) :=
-  match xs[i.toNat]? with
-  | none => throw .bounds
-  | some old =>
-    if i.toNat + 1 == xs.length then
-      pure (old, xs.take i.toNat)
-    else
-      match xs.reverse with
-      | [] => throw .bounds
-      | last :: initRev =>
-        pure (old, initRev.reverse.set i.toNat last)
-
 def listSwap (xs : List α) (i j : UInt64) : Prog (List α) :=
   match xs[i.toNat]?, xs[j.toNat]? with
   | some vi, some vj => pure ((xs.set i.toNat vj).set j.toNat vi)
@@ -115,18 +103,6 @@ def tryReserve (size used : Nat) (more : UInt64) (r : Refusals) : Except Capacit
     if !fits size (used + more.toNat) || r.refuse r.step then
       (.error ⟨r.req r.step, r.avail r.step⟩, next)
     else (.ok (), next)
-
-def listStartsWithAt [BEq α] (xs : List α) (atIdx : UInt64) (pref : List α) : Bool :=
-  atIdx.toNat + pref.length ≤ xs.length && (xs.drop atIdx.toNat).take pref.length == pref
-
-def findByteAux (needle : UInt8) (idx : Nat) : List UInt8 → Option UInt64
-  | [] => none
-  | b :: bs => if b == needle then some idx.toUInt64 else findByteAux needle (idx + 1) bs
-
-def listFindByte (xs : List UInt8) (lo hi : UInt64) (needle : UInt8) : Prog (Option UInt64) :=
-  if lo.toNat ≤ hi.toNat ∧ hi.toNat ≤ xs.length then
-    pure (findByteAux needle lo.toNat ((xs.drop lo.toNat).take (hi.toNat - lo.toNat)))
-  else throw .bounds
 
 def compareBytes (a b : List UInt8) : Order :=
   lexList a b
@@ -209,15 +185,9 @@ def stringOfBytes (bs : List UInt8) : Prog String :=
   | some s => pure s
   | none => throw .fail
 
-def stringWithCapacity (cap : UInt64) : Prog String :=
-  if fits 1 cap.toNat then pure ""
-  else throw .capacity
-
 def stringReserve (s : String) (additional : UInt64) : Prog String :=
   if fits 1 (s.utf8ByteSize + additional.toNat) then pure s
   else throw .capacity
-
-def stringClear (_s : String) : String := ""
 
 def stringPush (s t : String) : Prog String :=
   if fits 1 (s.utf8ByteSize + t.utf8ByteSize) then pure (s ++ t)

@@ -155,13 +155,6 @@ theorem checkedMul_none (h : HInt.inRange α (HInt.toInt a * HInt.toInt b) = fal
   simp only [ge, HOrd.cmp]; split
   · simp; omega
   · split <;> simp <;> omega
-theorem orderClamp_ok {x lo hi : α} (h : HInt.toInt lo ≤ HInt.toInt hi) :
-    orderClamp x lo hi =
-      pure (if HInt.toInt hi < HInt.toInt x then hi
-        else if HInt.toInt x < HInt.toInt lo then lo else x) := by
-  have : le lo hi = true := by simp [h]
-  simp only [orderClamp, this, lt_iff]
-  simp only [Bool.not_true, Bool.false_eq_true, ite_false]
   repeat (split <;> try rfl)
 
 theorem mem_range {lo hi x : α} :
@@ -289,8 +282,6 @@ end Words
 section String
 variable {s t : String} {c : Char} {n : UInt64}
 
-theorem stringWithCapacity_ok (h : fits 1 n.toNat = true) :
-    stringWithCapacity n = pure "" := by simp [stringWithCapacity, h]
 theorem stringReserve_ok (h : fits 1 (s.utf8ByteSize + n.toNat) = true) :
     stringReserve s n = pure s := by simp [stringReserve, h]
 theorem stringPush_ok (h : fits 1 (s.utf8ByteSize + t.utf8ByteSize) = true) :
