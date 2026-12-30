@@ -1,4 +1,6 @@
-type LoopCtx = ForLoop | RunLoop(String) | RetWrap
+// `Outer` is a loop or labelled block, by its expression, that a jump reaches from inside another
+// one. Leaving anything inside it hands over the `LoopAction` its own turn ends with.
+type LoopCtx = ForLoop | RunLoop(String) | RetWrap | Outer(u32, String)
 
 type PlaceStep = Part(ty: u32, idx: u64) | At(ty: u32, idx: String)
 
@@ -447,6 +449,7 @@ fn emit_packed_return(mut em: Emit, packed: String) {
                 em.dead = true
                 return
             },
+            Outer(..) => break,
             ForLoop => (),
         }
     }
@@ -454,8 +457,68 @@ fn emit_packed_return(mut em: Emit, packed: String) {
     em.dead = true
 }
 
+// `val` as it passes out through the outer loops from `from` inwards.
+fn through_outer(em: Emit, from: u64, val: String) -> String {
+    let mut out = clone(val)
+    for i in from .. list.len(em.loops) {
+        if let Outer(..) = em.loops[i] {
+            out = "(.ret \(out))"
+        }
+    }
+    take out
+}
+
+fn emit_jump(plan: Plan, mut em: Emit, e: source.syntax.ExprId, leaving: Option[String]) {
+    let far = option.copied(map.get(plan.far_jumps, e.index))
+    let mut i = list.len(em.loops)
+    while i > 0 {
+        i -= 1
+        let state = match em.loops[i] {
+            Outer(at, st) => {
+                if far != None && far != Some(at) {
+                    continue
+                }
+                clone(st)
+            },
+            RunLoop(st) => {
+                if far != None {
+                    continue
+                }
+                clone(st)
+            },
+            ForLoop => {
+                if far != None {
+                    continue
+                }
+                break
+            },
+            RetWrap => continue,
+        }
+        let end = match leaving {
+            Some(v) => "(.brk \(v) \(state))",
+            None => "(.cont \(state))",
+        }
+        if let Outer(..) = em.loops[i] {
+            emit_packed_return(mut em, through_outer(em, i + 1, end))
+        } else {
+            emit_line(mut em, "return \(end)")
+            em.dead = true
+        }
+        return
+    }
+    emit_line(
+        mut em,
+        if leaving == None {
+            "continue"
+        } else {
+            "break"
+        },
+    )
+    em.dead = true
+}
+
 fn emit_return_val(mut em: Emit, val: String) {
-    let packed = pack_return_expr(em, val)
+    let packed = through_outer(em, 0, pack_return_expr(em, val))
     emit_packed_return(mut em, packed)
 }
 
@@ -1771,8 +1834,18 @@ fn lower_ctor(
     take rows
 }
 
+fn row_lends(row: ArmRow) -> bool {
+    for b in row.shapes[0].binds {
+        if b.lent {
+            return true
+        }
+    }
+    false
+}
+
+// Whether the row is plain Lean patterns with one body for all of them.
 fn row_is_pure(row: ArmRow) -> bool {
-    if row.guard != None {
+    if row.guard != None || list.len(row.shapes) > 1 && row_lends(row) {
         return false
     }
     for s in row.shapes {
@@ -1977,29 +2050,43 @@ fn emit_arms(
         em.dead = outer || all_dead && em.dead
         return Ok(())
     }
-    let mut lends = false
+    let lends = row_lends(row)
     let mut names: List[String] = []
+    let mut lent: List[String] = []
     for b in row.shapes[0].binds {
         list.push(mut names, clone(b.name))
-        lends = lends || b.lent
+        if b.lent {
+            list.push(mut lent, clone(b.name))
+        }
     }
-    if lends && list.len(row.shapes) > 1 {
-        return Error(refuse_expr(
-            m,
-            mut em.lines,
-            row.body,
-            "pattern",
-            "a `mut` name under `|` alternatives with tests isn't supported yet",
-        ))
-    }
-    // A lent name's write rebuilds the whole value, so every part of it is kept.
-    let kept = if lends {
-        clone(row.shapes[0].parts[0])
+    let mut opened = clone(row.shapes[0])
+    let one_of = lends && list.len(row.shapes) > 1
+    // A lent name's write rebuilds the whole value, so every part of it is kept. Under `|`,
+    // the alternative that matched also gives the function that rebuilds it.
+    let some_pat = if one_of {
+        let back = fresh_tmp(mut em)
+        opened.parts = ["(\(back) \(joined(lent, " ")))"]
+        list.push(mut names, take back)
+        "| some \(tuple_text(names)) => do"
+    } else if lends {
+        "| some \(row.shapes[0].parts[0]) => do"
     } else {
-        tuple_text(names)
+        "| some \(tuple_text(names)) => do"
     }
     let mut tries: List[String] = []
     for s in row.shapes {
+        let kept = if one_of {
+            let mut parts: List[String] = []
+            for i in 0u64 .. list.len(names) - 1 {
+                list.push(mut parts, clone(names[i]))
+            }
+            list.push(mut parts, "fun \(joined(lent, " ")) => \(s.parts[0])")
+            tuple_text(parts)
+        } else if lends {
+            clone(s.parts[0])
+        } else {
+            tuple_text(names)
+        }
         let hit = if list.is_empty(s.tests) {
             "some \(kept)"
         } else {
@@ -2017,7 +2104,6 @@ fn emit_arms(
     } else {
         emit_let(mut em, joined(tries, " <|> "))
     }
-    let some_pat = "| some \(kept) => do"
     if let Some(g) = row.guard {
         let t = fresh_tmp(mut em)
         let (gr, gl) = expr_ctrl(m, g, false)
@@ -2051,7 +2137,7 @@ fn emit_arms(
     em.indent += 1
     emit_line(mut em, some_pat)
     em.indent += 1
-    emit_arm_body(m, c, plan, mut em, row.shapes[0], place, row.body)?;
+    emit_arm_body(m, c, plan, mut em, opened, place, row.body)?;
     em.indent -= 1
     let first_dead = em.dead
     em.dead = outer
@@ -2107,15 +2193,6 @@ fn emit_match(
         let arm = view m.arms[i]
         let named = lends && pattern_lends(m, c, arm.pattern)
         let shapes = lower_pat(m, c, plan, mut em, arm.pattern, Some(clone(subj)), named, named)
-        if named && list.len(shapes) > 1 {
-            return Error(refuse_expr(
-                m,
-                mut em.lines,
-                arm.body,
-                "pattern",
-                "a `mut` name under `|` alternatives isn't supported yet",
-            ))
-        }
         list.push(mut rows, ArmRow(shapes: take shapes, guard: arm.guard, body: arm.body))
     }
     if list.len(rows[0].shapes) == 1 && row_is_total(rows[0]) {
@@ -4368,6 +4445,35 @@ fn emit_and_or(
     Ok(take tmp)
 }
 
+// The type of what a loop carries from one turn to the next.
+fn state_type(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    state: List[u32],
+    counts: bool,
+) -> Result[String, Refusal] {
+    let mut parts: List[String] = []
+    for lid in state {
+        let ty = c.local_ty[int.widen(lid)]
+        list.push(mut parts, lean_type(m, c, plan, ty, source.syntax.NO_TOKEN, mut em.lines)?)
+    }
+    for sp in em.scoped_params {
+        list.push(mut parts, clone(sp.ty_var))
+    }
+    if em.uses_refusals {
+        list.push(mut parts, "Hirsel.Model.Refusals")
+    }
+    if counts {
+        list.push(mut parts, "Nat")
+    }
+    if list.is_empty(parts) {
+        return Ok("Unit")
+    }
+    Ok("(\(joined(parts, " × ")))")
+}
+
 fn emit_loop(
     m: source.syntax.Module,
     c: check.Checked,
@@ -4379,6 +4485,7 @@ fn emit_loop(
     body: source.syntax.ExprId,
 ) -> Result[String, Refusal] {
     let ty = c.types[int.widen(e.index)]
+    let is_block = body.index == e.index
     let mut parts: List[source.syntax.ExprId] = [body]
     if let Some(x) = cond {
         list.push(mut parts, x)
@@ -4428,6 +4535,11 @@ fn emit_loop(
     }
     let end = fresh_tmp(mut em)
     let ret_type = clone(em.ret_type)
+    let is_outer = is_block || map.contains(plan.jumped_to, e.index)
+    if is_outer {
+        let held = state_type(m, c, plan, mut em, state, laps != None)?
+        em.ret_type = "(Hirsel.Model.LoopAction \(held) \(lty) \(ret_type))"
+    }
     emit_line(
         mut em, "let \(end) ← Hirsel.Model.runLoop (β := \(lty)) (ρ := \(ret_type)) (fun \(pat) => do",
     )
@@ -4435,7 +4547,14 @@ fn emit_loop(
     for v in names {
         emit_line(mut em, "let mut \(v) := \(v)")
     }
-    list.push(mut em.loops, RunLoop(clone(st)))
+    list.push(
+        mut em.loops,
+        if is_outer {
+            Outer(e.index, clone(st))
+        } else {
+            RunLoop(clone(st))
+        },
+    )
     if let Some(x) = cond {
         let cv = emit_expr(m, c, plan, mut em, x)?
         emit_line(mut em, "if !\(cv) then")
@@ -4447,9 +4566,15 @@ fn emit_loop(
         emit_line(mut em, "if \(left) == 0 then throw Hirsel.Model.Cause.fail")
         emit_line(mut em, "\(left) := \(left) - 1")
     }
-    let _ = emit_expr(m, c, plan, mut em, body)?
-    emit_line(mut em, "pure (.cont \(st))")
+    if let Block(stmts: ss, tail: t, ..) = source.syntax.expr(m, body) && is_block {
+        let v = emit_block(m, c, plan, mut em, ss, t)?
+        emit_line(mut em, "pure (.brk \(v) \(st))")
+    } else {
+        let _ = emit_expr(m, c, plan, mut em, body)?
+        emit_line(mut em, "pure (.cont \(st))")
+    }
     let _ = list.pop(mut em.loops)
+    em.ret_type = clone(ret_type)
     em.indent -= 1
     em.dead = outer
     emit_line(mut em, ") \(start)")
@@ -4829,7 +4954,12 @@ fn emit_expr(
         If(condition: cond, yes: yes, no: no, ..) => {
             emit_if(m, c, plan, mut em, e, cond, yes, no)
         },
-        Block(stmts: ss, tail: t, ..) => emit_block(m, c, plan, mut em, ss, t),
+        Block(stmts: ss, tail: t, label: lbl, ..) => {
+            if lbl != source.syntax.NO_TOKEN {
+                return emit_loop(m, c, plan, mut em, e, None, None, e)
+            }
+            emit_block(m, c, plan, mut em, ss, t)
+        },
         Return(value: ov, ..) => {
             let v = match ov {
                 Some(x) => emit_expr(m, c, plan, mut em, x)?,
@@ -4843,21 +4973,11 @@ fn emit_expr(
                 Some(x) => emit_expr(m, c, plan, mut em, x)?,
                 None => "()",
             }
-            let line = match list.last(em.loops) {
-                Some(RunLoop(st)) => "return .brk \(v) \(st)",
-                Some(ForLoop) | Some(RetWrap) | None => "break",
-            }
-            emit_line(mut em, line)
-            em.dead = true
+            emit_jump(plan, mut em, e, Some(v))
             Ok("()")
         },
         Continue(..) => {
-            let line = match list.last(em.loops) {
-                Some(RunLoop(st)) => "return .cont \(st)",
-                Some(ForLoop) | Some(RetWrap) | None => "continue",
-            }
-            emit_line(mut em, line)
-            em.dead = true
+            emit_jump(plan, mut em, e, None)
             Ok("()")
         },
         For(pattern: pat, iter: iter, body: body, ..) => {
@@ -4871,12 +4991,15 @@ fn emit_expr(
             }
             let outer = em.dead
             let shapes = lower_pat(m, c, plan, mut em, pat, None, false, false)
-            if em.recursive {
+            let is_outer = map.contains(plan.jumped_to, e.index)
+            if em.recursive || is_outer {
                 let mutated = mutated_by(m, c, em, [body])
                 let mut names: List[String] = []
+                let mut state: List[u32] = []
                 for lid in em.declared {
                     if list.contains(mutated, lid) && local_is_mutable(em, lid) {
                         list.push(mut names, lookup_local(em, lid))
+                        list.push(mut state, lid)
                     }
                 }
                 for sp in em.scoped_params {
@@ -4893,6 +5016,10 @@ fn emit_expr(
                 }
                 let end = fresh_tmp(mut em)
                 let ret_type = clone(em.ret_type)
+                if is_outer {
+                    let held = state_type(m, c, plan, mut em, state, false)?
+                    em.ret_type = "(Hirsel.Model.LoopAction \(held) Unit \(ret_type))"
+                }
                 emit_line(
                     mut em, "let \(end) ← Hirsel.Model.runFor (ρ := \(ret_type)) \(items) (fun \(shapes[0].parts[0]) \(st_pat) => do",
                 )
@@ -4900,11 +5027,19 @@ fn emit_expr(
                 for vn in names {
                     emit_line(mut em, "let mut \(vn) := \(vn)")
                 }
-                list.push(mut em.loops, RunLoop(clone(st)))
+                list.push(
+                    mut em.loops,
+                    if is_outer {
+                        Outer(e.index, clone(st))
+                    } else {
+                        RunLoop(clone(st))
+                    },
+                )
                 open_binds(mut em, shapes[0], None)
                 let _ = emit_expr(m, c, plan, mut em, body)?
                 emit_line(mut em, "pure (.cont \(st))")
                 let _ = list.pop(mut em.loops)
+                em.ret_type = take ret_type
                 em.indent -= 1
                 em.dead = outer
                 emit_line(mut em, ") \(st)")

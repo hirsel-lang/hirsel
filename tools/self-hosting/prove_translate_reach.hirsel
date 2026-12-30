@@ -14,7 +14,56 @@ type ReachState {
     given_fns: Map[u64, bool],
     arc_update_fns: Map[u64, bool],
     call_sites: List[(u64, u64, source.syntax.Range)],
-    let_closures: Map[u32, u32]
+    let_closures: Map[u32, u32],
+    turns: List[Turn],
+    far_jumps: Map[u32, u32],
+    jumped_to: Map[u32, bool]
+}
+
+// A loop or labelled block around the expression being read.
+type Turn: plain {
+    index: u32,
+    label: u32,
+    is_block: bool
+}
+
+fn scan_turn(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut st: ReachState,
+    owner: u64,
+    turn: Turn,
+    parts: List[source.syntax.ExprId],
+    mut lines: List[check.FileLines],
+) -> Result[(), Refusal] {
+    list.push(mut st.turns, turn)
+    for x in parts {
+        scan_expr(m, c, mut st, owner, x, mut lines)?
+    }
+    let _ = list.pop(mut st.turns)
+    Ok(())
+}
+
+fn note_jump(m: source.syntax.Module, mut st: ReachState, e: source.syntax.ExprId, label: u32) {
+    let mut i = list.len(st.turns)
+    let last = i
+    while i > 0 {
+        i -= 1
+        let turn = st.turns[i]
+        let found = if label == source.syntax.NO_TOKEN {
+            !turn.is_block
+        } else {
+            turn.label != source.syntax.NO_TOKEN
+                && check.token_text(m, turn.label) == check.token_text(m, label)
+        }
+        if found {
+            if i + 1 < last {
+                map.insert(mut st.far_jumps, e.index, turn.index)
+                map.insert(mut st.jumped_to, turn.index, true)
+            }
+            return
+        }
+    }
 }
 
 fn push_unique_u64(mut xs: List[u64], v: u64) {
@@ -641,13 +690,7 @@ fn scan_expr(
         },
         Block(stmts: ss, tail: t, label: lbl, ..) => {
             if lbl != source.syntax.NO_TOKEN {
-                return Error(refuse_expr(
-                    m,
-                    mut lines,
-                    e,
-                    "labeled_block",
-                    "labeled block not yet supported",
-                ))
+                list.push(mut st.turns, Turn(index: e.index, label: lbl, is_block: true))
             }
             for i in check.low(ss) .. check.high(ss) {
                 match m.stmts[i] {
@@ -678,6 +721,9 @@ fn scan_expr(
             if let Some(x) = t {
                 scan_expr(m, c, mut st, owner, x, mut lines)?;
             }
+            if lbl != source.syntax.NO_TOKEN {
+                let _ = list.pop(mut st.turns)
+            }
             Ok(())
         },
         Return(value: ov, ..) => {
@@ -688,15 +734,7 @@ fn scan_expr(
             }
         },
         Break(label: lbl, value: ov, ..) => {
-            if lbl != source.syntax.NO_TOKEN {
-                return Error(refuse_expr(
-                    m,
-                    mut lines,
-                    e,
-                    "labeled_break",
-                    "labeled break not yet supported",
-                ))
-            }
+            note_jump(m, mut st, e, lbl)
             if let Some(v) = ov {
                 scan_expr(m, c, mut st, owner, v, mut lines)
             } else {
@@ -704,34 +742,28 @@ fn scan_expr(
             }
         },
         Continue(label: lbl, ..) => {
-            if lbl != source.syntax.NO_TOKEN {
-                return Error(refuse_expr(
-                    m,
-                    mut lines,
-                    e,
-                    "labeled_continue",
-                    "labeled continue not yet supported",
-                ))
-            }
+            note_jump(m, mut st, e, lbl)
             Ok(())
         },
-        Loop(body: b, limit: lim, ..) => {
+        Loop(body: b, limit: lim, label: lbl, ..) => {
             if let Some(l) = lim {
                 scan_expr(m, c, mut st, owner, l, mut lines)?
             }
-            scan_expr(m, c, mut st, owner, b, mut lines)
+            let turn = Turn(index: e.index, label: lbl, is_block: false)
+            scan_turn(m, c, mut st, owner, turn, [b], mut lines)
         },
-        While(condition: cond, body: b, limit: lim, ..) => {
+        While(condition: cond, body: b, limit: lim, label: lbl, ..) => {
             if let Some(l) = lim {
                 scan_expr(m, c, mut st, owner, l, mut lines)?
             }
-            scan_expr(m, c, mut st, owner, cond, mut lines)?;
-            scan_expr(m, c, mut st, owner, b, mut lines)
+            let turn = Turn(index: e.index, label: lbl, is_block: false)
+            scan_turn(m, c, mut st, owner, turn, [cond, b], mut lines)
         },
-        For(pattern: pat, iter: it, body: b, ..) => {
+        For(pattern: pat, iter: it, body: b, label: lbl, ..) => {
             scan_pat(m, c, mut st, pat, mut lines)?;
             scan_expr(m, c, mut st, owner, it, mut lines)?;
-            scan_expr(m, c, mut st, owner, b, mut lines)
+            let turn = Turn(index: e.index, label: lbl, is_block: false)
+            scan_turn(m, c, mut st, owner, turn, [b], mut lines)
         },
         Try(value: v, ..) => scan_expr(m, c, mut st, owner, v, mut lines),
         TryMap(value: v, mapper: mp, ..) => {
@@ -799,7 +831,10 @@ fn scan_expr(
                     mut lines,
                 )?
             }
-            scan_expr(m, c, mut st, owner, lifted.body, mut lines)
+            let around = replace(mut st.turns, [])
+            scan_expr(m, c, mut st, owner, lifted.body, mut lines)?;
+            st.turns = take around
+            Ok(())
         },
         Format(fields: a, ..) => {
             if kind == check.TAIL_FORMAT {
@@ -1258,6 +1293,9 @@ fn build_plan(
         arc_update_fns: map.new(),
         call_sites: [],
         let_closures: map.new(),
+        turns: [],
+        far_jumps: map.new(),
+        jumped_to: map.new(),
     )
     enqueue(mut st, rule)
     let mut cursor = 0u64
@@ -1459,6 +1497,8 @@ fn build_plan(
         sum_list: take sum_list,
         given_fns: take given_fns,
         arc_update_fns: take arc_update_fns,
+        far_jumps: take far_jumps,
+        jumped_to: take jumped_to,
         ..,
     ) = take st
     Ok(Plan(
@@ -1474,6 +1514,8 @@ fn build_plan(
         fn_sccs: take fn_sccs,
         type_sccs: take type_sccs,
         nested_rec: take nested_rec,
+        far_jumps: take far_jumps,
+        jumped_to: take jumped_to,
         ordered: take ordered,
         given_fns: take given_fns,
         arc_update_fns: take arc_update_fns,
