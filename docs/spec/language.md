@@ -905,12 +905,13 @@ expression. A `loop` evaluates to the value of the `break` that leaves it; `whil
 evaluate to unit. The body of a `loop`, `while` or `for` is checked against unit
 (LANG-11), so a value it should keep is bound or discarded with `;`. Any of them may carry
 a label, `'l:`. `break v` leaves the innermost loop with `v`, `break 'l v` the labelled
-block or loop; `continue` selects the innermost loop or the labelled one. The condition and
-the `limit` of a `while c` are outside that `while`: a `break` or `continue` in one acts on
-the loop around the `while`, and cannot name the `while`'s own label. A label cannot
-shadow an active label, and no exit crosses a closure. These are refused at the exit: a
-`break` or `continue` with no loop to leave, a `continue` whose label names a block, and a
-`break` with a value out of `while` or `for`, which have no value to give.
+block or loop; `continue` selects the innermost loop or the labelled one. The condition of a
+`while c`, the subject of a `while let p = e` and the `limit` of any loop are outside that
+loop: a `break` or `continue` in one acts on the loop around it, and cannot name its own
+label. A label cannot shadow an active label, and no exit crosses a closure. These are
+refused at the exit: a `break` or `continue` with no loop to leave, a `continue` whose label
+names a block, and a `break` with a value out of `while` or `for`, which have no value to
+give.
 A labelled block ends at its last expression and at each `break` that leaves it, and a
 `loop` at each `break`. Where that value owns storage, all of them give a view or all give
 an owned value, as the branches of an `if` do; the first that differs from the first is
@@ -935,6 +936,11 @@ pub fn main() -> Result[(), Exit] {
     n += 100                              // never runs: the `break` leaves the `loop`
   }
   assert(n == 3)
+  let left = loop {
+    while let Some(k) = ({ if n == 5 { break n }; Some(n) }) { n = k + 1 }
+    n += 100                              // never runs: the `break` gives the `loop` its value
+  }
+  assert(left == 5)
   Ok(())
 }
 ```
@@ -948,6 +954,9 @@ Outcome: success.
 
 ```hirsel
 fn f(c: bool) { while ({ if c { break }; true }) {} }     // refused: LANG-15, no loop around the while
+```
+```hirsel
+fn f(xs: List[u64]) { 'a: while let Some(_) = ({ if list.is_empty(xs) { break 'a }; list.get(xs, 0) }) {} }  // refused: LANG-15, 'a is not around the subject
 ```
 ```hirsel
 fn f(c: bool) -> u64 { 'b: { if c { continue 'b }; 1 } }  // refused: LANG-15, 'b labels a block
