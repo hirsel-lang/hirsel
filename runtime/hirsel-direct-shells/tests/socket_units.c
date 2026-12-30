@@ -979,49 +979,30 @@ static uint8_t burst_cohort_fairness(Word ctx, Word cfg, Word out) {
 // Even service across many ready sockets in one single-threaded unit (poll_direct).
 // With N closed-loop connections in FIFO order and 16-turn poll_turn harvesting,
 // every connection is served evenly and none waits behind a 15+1 hot subset.
-enum { EVEN_CONNS = 64, EVEN_ROUNDS = 24, EVEN_TOTAL = EVEN_CONNS * EVEN_ROUNDS };
+enum { EVEN_CONNS = 64, EVEN_LAG = 8, EVEN_ROUNDS = 24, EVEN_TOTAL = EVEN_CONNS * EVEN_ROUNDS };
 static int even_peers[EVEN_CONNS];
 static Word even_keys[EVEN_CONNS];
 static unsigned even_served[EVEN_CONNS], even_prev[EVEN_CONNS];
 static unsigned even_seq, even_max_gap;
-static atomic_int even_go, even_sent_first;
+static unsigned even_waiting[EVEN_LAG + 1], even_first, even_queued, even_sent;
 
-static void *even_peer_thread(void *unused) {
-    while (!atomic_load(&even_go)) sched_yield();
-    unsigned sent = 0, open_count = EVEN_CONNS;
-    for (unsigned i = 0; i < EVEN_CONNS; ++i) {
-        assert(send(even_peers[i], "a", 1, MSG_NOSIGNAL) == 1);
-        ++sent;
-    }
-    atomic_store(&even_sent_first, 1);
-    struct pollfd pfds[EVEN_CONNS];
-    unsigned map[EVEN_CONNS];
-    while (open_count > 0) {
-        unsigned n = 0;
-        for (unsigned i = 0; i < EVEN_CONNS; ++i) {
-            if (even_peers[i] >= 0) {
-                pfds[n] = (struct pollfd){even_peers[i], POLLIN, 0};
-                map[n++] = i;
-            }
-        }
-        int rc = poll(pfds, n, 10000);
-        assert(rc > 0);
-        for (unsigned j = 0; j < n; ++j) {
-            if (!(pfds[j].revents & POLLIN)) continue;
-            char b = 0;
-            assert(recv(pfds[j].fd, &b, 1, 0) == 1 && b == 'a');
-            unsigned idx = map[j];
-            if (sent < EVEN_TOTAL) {
-                assert(send(pfds[j].fd, "a", 1, MSG_NOSIGNAL) == 1);
-                ++sent;
-            } else {
-                close(pfds[j].fd);
-                even_peers[idx] = -1;
-                --open_count;
-            }
+// The peers answer from the unit's own thread, each EVEN_LAG services after its own, so
+// only the unit's order decides how long a ready socket waits, however busy the machine is.
+static void even_answer(unsigned idx) {
+    even_waiting[(even_first + even_queued++) % (EVEN_LAG + 1)] = idx;
+    while (even_queued > (even_sent < EVEN_TOTAL ? EVEN_LAG : 0)) {
+        unsigned at = even_waiting[even_first];
+        even_first = (even_first + 1) % (EVEN_LAG + 1);
+        --even_queued;
+        char b = 0;
+        assert(recv(even_peers[at], &b, 1, 0) == 1 && b == 'a');
+        if (even_sent < EVEN_TOTAL) {
+            assert(send(even_peers[at], "a", 1, MSG_NOSIGNAL) == 1);
+            ++even_sent;
+        } else {
+            close(even_peers[at]);
         }
     }
-    return unused;
 }
 
 static uint8_t even_worker(Word ctx, Word *result, Word *input) {
@@ -1043,6 +1024,7 @@ static uint8_t even_worker(Word ctx, Word *result, Word *input) {
         }
         Buffer data = {"a", 1, 1}, none = {"", 0, 0};
         assert(ok(hirsel_core_host_send_pair(ctx, key | 2, &data, &none, 0, 0, 0, 0)) == 1);
+        even_answer(idx);
     }
     leave(ctx, key);
     *result = 0;
@@ -1058,18 +1040,15 @@ static uint8_t even_socket_service(Word ctx, Word cfg, Word out) {
     memset(even_prev, 0, sizeof even_prev);
     even_seq = 0;
     even_max_gap = 0;
-    atomic_store(&even_go, 0);
-    atomic_store(&even_sent_first, 0);
+    even_first = even_queued = 0;
+    even_sent = EVEN_CONNS;
     for (unsigned i = 0; i < EVEN_CONNS; ++i) {
         even_keys[i] = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
         even_peers[i] = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
         assert(even_peers[i] >= 0 && !setsockopt(even_peers[i], IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
+        assert(send(even_peers[i], "a", 1, MSG_NOSIGNAL) == 1);
     }
     close(accepting);
-    pthread_t peer;
-    assert(!pthread_create(&peer, NULL, even_peer_thread, NULL));
-    atomic_store(&even_go, 1);
-    while (!atomic_load(&even_sent_first)) sched_yield();
     Word tasks[EVEN_CONNS];
     for (Word i = 0; i < EVEN_CONNS; ++i) {
         Spawn s = hirsel_core_spawn(ctx, 10, 65536, &i, even_worker, words, 0);
@@ -1081,7 +1060,6 @@ static uint8_t even_socket_service(Word ctx, Word cfg, Word out) {
         Join j = hirsel_core_join(ctx, tasks[i], &res, 0);
         assert(!j.kind && !j.status && !j.causes);
     }
-    assert(!pthread_join(peer, NULL));
     unsigned min_s = EVEN_TOTAL, max_s = 0;
     for (unsigned i = 0; i < EVEN_CONNS; ++i) {
         if (even_served[i] < min_s) min_s = even_served[i];
