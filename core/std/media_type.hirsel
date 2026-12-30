@@ -8,16 +8,91 @@ pub type MediaType {
 
 pub type Error: key = InvalidMediaType | RepeatedParameter
 
-fn is_token(value: Bytes) -> bool noalloc {
-    if list.len(value) == 0 {
-        return false
-    }
-    for byte in value {
-        if !http1.token(byte) {
-            return false
+// 0 = non-token, 1 = lowercase/non-alpha token, 2 = uppercase ASCII token ('A'..='Z').
+const TOKEN_MAP: Inline[u8, 256] = token_map()
+
+const HIGH_NIBBLES: Inline[u8, 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+const TOKEN_LOW_NIBBLES: Inline[u8, 16] = token_nibbles(true)
+
+const LOWER_TOKEN_LOW_NIBBLES: Inline[u8, 16] = token_nibbles(false)
+
+fn token_map() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 256 {
+        let b: u8 = int.truncate(i)
+        if http1.token(b) {
+            map[i] = if b >= b'A' && b <= b'Z' {
+                2
+            } else {
+                1
+            }
         }
     }
-    true
+    map
+}
+
+fn token_nibbles(include_upper: bool) -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    for b in 0u8 .. 128 {
+        if http1.token(b) && (include_upper || b < b'A' || b > b'Z') {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn outside(v: Simd[u8, 16], low: Simd[u8, 16]) -> u64 noalloc {
+    let high: Simd[u8, 16] = simd.from(HIGH_NIBBLES)
+    let held = simd.swizzle(low, v & simd.splat(15)) & simd.swizzle(high, v >> 4)
+    simd.bitmask(simd.eq(held, simd.splat(0)))
+}
+
+// Returns 0 for empty or invalid token, 1 for valid lowercase token, 2+ for valid token with uppercase.
+fn token_class(value: Bytes) -> u8 noalloc {
+    let n = list.len(value)
+    if n == 0 {
+        return 0
+    }
+    if n >= 16 {
+        let low_lc: Simd[u8, 16] = simd.from(LOWER_TOKEN_LOW_NIBBLES)
+        let low_any: Simd[u8, 16] = simd.from(TOKEN_LOW_NIBBLES)
+        let mut has_upper = false
+        let last = n - 16
+        let mut i: u64 = 0
+        while i < last {
+            let v: Simd[u8, 16] = list.lanes(value, i)
+            if outside(v, low_lc) != 0 {
+                if outside(v, low_any) != 0 {
+                    return 0
+                }
+                has_upper = true
+            }
+            i += 16
+        }
+        let tail: Simd[u8, 16] = list.lanes(value, last)
+        if outside(tail, low_lc) != 0 {
+            if outside(tail, low_any) != 0 {
+                return 0
+            }
+            has_upper = true
+        }
+        return if has_upper {
+            2
+        } else {
+            1
+        }
+    }
+    let classes = view TOKEN_MAP
+    let mut state: u8 = 1
+    for byte in value {
+        let c = classes[byte]
+        if c == 0 {
+            return 0
+        }
+        state |= c
+    }
+    state
 }
 
 fn skip_ows(text: Bytes, mut at: u64) noalloc {
@@ -26,22 +101,151 @@ fn skip_ows(text: Bytes, mut at: u64) noalloc {
     }
 }
 
-fn scan_token(text: Bytes, mut at: u64) noalloc {
-    while at < list.len(text) && http1.token(text[at]) {
+// Advances `at` past a token and returns true if any scanned byte was ASCII uppercase.
+fn scan_token_info(text: Bytes, mut at: u64) -> bool noalloc {
+    let n = list.len(text)
+    let classes = view TOKEN_MAP
+    let mut state: u8 = 1
+    let scalar_limit = if n - at > 8 {
+        at + 8
+    } else {
+        n
+    }
+    while at < scalar_limit {
+        let c = classes[text[at]]
+        if c == 0 {
+            return state != 1
+        }
+        state |= c
         at += 1
     }
+    let mut has_upper = state != 1
+    if n - at >= 16 {
+        let low_lc: Simd[u8, 16] = simd.from(LOWER_TOKEN_LOW_NIBBLES)
+        let low_any: Simd[u8, 16] = simd.from(TOKEN_LOW_NIBBLES)
+        while n - at >= 16 {
+            let v: Simd[u8, 16] = list.lanes(text, at)
+            let bad_lc = outside(v, low_lc)
+            if bad_lc == 0 {
+                at += 16
+                continue
+            }
+            let bad_any = outside(v, low_any)
+            if bad_any == 0 {
+                has_upper = true
+                at += 16
+                continue
+            }
+            let step: u64 = int.widen(int.trailing_zeros(bad_any))
+            if int.widen(int.trailing_zeros(bad_lc)) < step {
+                has_upper = true
+            }
+            at += step
+            return has_upper
+        }
+        if has_upper {
+            state = 3
+        }
+    }
+    while at < n {
+        let c = classes[text[at]]
+        if c == 0 {
+            break
+        }
+        state |= c
+        at += 1
+    }
+    state != 1
 }
 
 fn quoted_byte(byte: u8) -> bool noalloc {
     (byte >= 32 || byte == b'\t') && byte != 127
 }
 
+fn invalid_quoted_mask(v: Simd[u8, 16]) -> u64 noalloc {
+    let low_ctrl = simd.lt(v, simd.splat(32)) & ~simd.eq(v, simd.splat(b'\t'))
+    simd.bitmask(low_ctrl | simd.eq(v, simd.splat(127)))
+}
+
+fn all_quoted_bytes(run: Bytes) -> bool noalloc {
+    let n = list.len(run)
+    if n >= 16 {
+        let last = n - 16
+        let mut i: u64 = 0
+        while i < last {
+            if invalid_quoted_mask(list.lanes(run, i)) != 0 {
+                return false
+            }
+            i += 16
+        }
+        return invalid_quoted_mask(list.lanes(run, last)) == 0
+    }
+    for byte in run {
+        if !quoted_byte(byte) {
+            return false
+        }
+    }
+    true
+}
+
+fn count_quoted_escapes(value: Bytes) -> Result[u64, Error] noalloc {
+    let n = list.len(value)
+    let mut escapes: u64 = 0
+    let mut i: u64 = 0
+    if n >= 16 {
+        let quotes: Simd[u8, 16] = simd.splat(b'"')
+        let slashes: Simd[u8, 16] = simd.splat(b'\\')
+        while n - i >= 16 {
+            let v: Simd[u8, 16] = list.lanes(value, i)
+            if invalid_quoted_mask(v) != 0 {
+                return Error(InvalidMediaType)
+            }
+            let esc = simd.eq(v, quotes) | simd.eq(v, slashes)
+            escapes += int.widen(int.count_ones(simd.bitmask(esc)))
+            i += 16
+        }
+    }
+    while i < n {
+        let byte = value[i]
+        if !quoted_byte(byte) {
+            return Error(InvalidMediaType)
+        }
+        if byte == b'"' || byte == b'\\' {
+            escapes += 1
+        }
+        i += 1
+    }
+    Ok(escapes)
+}
+
 fn read_quoted(text: Bytes, mut at: u64) -> Result[Bytes, Error] {
     let n = list.len(text)
     at += 1
     if n - at <= 32 {
+        let start = at
+        while at < n {
+            let b = text[at]
+            if b == b'"' {
+                let end = at
+                at += 1
+                return Ok(clone(list.slice(text, start, end)))
+            }
+            if b == b'\\' {
+                break
+            }
+            if !quoted_byte(b) {
+                return Error(InvalidMediaType)
+            }
+            at += 1
+        }
+        if at == n {
+            return Error(InvalidMediaType)
+        }
         let mut buf: Inline[u8, 32] = [0; 32]
-        let mut used = 0u64
+        let mut used = at - start
+        for k in 0 .. used {
+            buf[k] = text[start + k]
+        }
         while at < n {
             if text[at] == b'"' {
                 at += 1
@@ -62,10 +266,8 @@ fn read_quoted(text: Bytes, mut at: u64) -> Result[Bytes, Error] {
     let mut out: Bytes = list.new()
     while let Some(end) = list.find_byte2(text, at, n, b'"', b'\\') {
         let run = list.slice(text, at, end)
-        for byte in run {
-            if !quoted_byte(byte) {
-                return Error(InvalidMediaType)
-            }
+        if !all_quoted_bytes(run) {
+            return Error(InvalidMediaType)
         }
         at = end + 1
         if text[end] == b'"' {
@@ -85,13 +287,17 @@ fn read_quoted(text: Bytes, mut at: u64) -> Result[Bytes, Error] {
     Error(InvalidMediaType)
 }
 
-fn read_token(text: Bytes, mut at: u64) -> Result[Bytes, Error] {
+fn read_token_case(text: Bytes, mut at: u64, fold: bool) -> Result[Bytes, Error] {
     let start = at
-    scan_token(text, mut at)
+    let has_upper = scan_token_info(text, mut at)
     if start == at {
         return Error(InvalidMediaType)
     }
-    Ok(clone(list.slice(text, start, at)))
+    let mut out = clone(list.slice(text, start, at))
+    if fold && has_upper {
+        http1.fold_ascii(mut out)
+    }
+    Ok(take out)
 }
 
 /// Appends the semicolon-delimited parameter suffix shared by media types and
@@ -100,14 +306,18 @@ fn read_token(text: Bytes, mut at: u64) -> Result[Bytes, Error] {
 /// An error leaves `out` at its entry length.
 pub fn parse_parameters(mut out: List[(Bytes, Bytes)], text: Bytes) -> Result[(), Error] {
     let from = list.len(out)
-    let result = read_parameters(mut out, text)
+    let result = read_parameters(mut out, text, false)
     if let Error(_) = result {
         list.truncate(mut out, from)
     }
     result
 }
 
-fn read_parameters(mut out: List[(Bytes, Bytes)], text: Bytes) -> Result[(), Error] {
+fn read_parameters(
+    mut out: List[(Bytes, Bytes)],
+    text: Bytes,
+    fold_keys: bool,
+) -> Result[(), Error] {
     let n = list.len(text)
     let mut at: u64 = 0
     skip_ows(text, mut at)
@@ -117,7 +327,7 @@ fn read_parameters(mut out: List[(Bytes, Bytes)], text: Bytes) -> Result[(), Err
         }
         at += 1
         skip_ows(text, mut at)
-        let key = read_token(text, mut at)?
+        let key = read_token_case(text, mut at, fold_keys)?
         skip_ows(text, mut at)
         if at == n || text[at] != b'=' {
             return Error(InvalidMediaType)
@@ -130,18 +340,12 @@ fn read_parameters(mut out: List[(Bytes, Bytes)], text: Bytes) -> Result[(), Err
         let v = if text[at] == b'"' {
             read_quoted(text, mut at)?
         } else {
-            read_token(text, mut at)?
+            read_token_case(text, mut at, false)?
         }
         list.push(mut out, (take key, take v))
         skip_ows(text, mut at)
     }
     Ok(())
-}
-
-fn lower(mut text: Bytes) noalloc {
-    for i in 0 .. list.len(text) {
-        text[i] = int.to_ascii_lower(text[i])
-    }
 }
 
 /// Parses a whole media type. Type, subtype and parameter names are lowercase.
@@ -150,39 +354,37 @@ pub fn parse(text: Bytes) -> Result[MediaType, Error] {
     let n = list.len(text)
     let mut at: u64 = 0
     skip_ows(text, mut at)
-    let mut kind = read_token(text, mut at)?
+    let kind = read_token_case(text, mut at, true)?
     if at == n || text[at] != b'/' {
         return Error(InvalidMediaType)
     }
     at += 1
-    let mut sub = read_token(text, mut at)?
+    let sub = read_token_case(text, mut at, true)?
     let mut parameters: List[(Bytes, Bytes)] = list.new()
-    parse_parameters(mut parameters, list.slice(text, at, n))?
-    let count = list.len(parameters)
-    if count <= 8 {
-        for i in 0 .. count {
-            lower(mut parameters[i].0)
-            let key = parameters[i].0
-            for j in 0 .. i {
-                if parameters[j].0 == key {
-                    return Error(RepeatedParameter)
+    if at < n {
+        read_parameters(mut parameters, list.slice(text, at, n), true)?
+        let count = list.len(parameters)
+        if count <= 16 {
+            for i in 0 .. count {
+                let key = parameters[i].0
+                for j in 0 .. i {
+                    if parameters[j].0 == key {
+                        return Error(RepeatedParameter)
+                    }
                 }
             }
-        }
-    } else {
-        let mut names: Map[Bytes, ()] = map.new()
-        map.reserve(mut names, count)
-        for i in 0 .. count {
-            lower(mut parameters[i].0)
-            let key = parameters[i].0
-            if map.contains(names, key) {
-                return Error(RepeatedParameter)
+        } else {
+            let mut names: Map[Bytes, ()] = map.new()
+            map.reserve(mut names, count)
+            for i in 0 .. count {
+                let key = parameters[i].0
+                if map.contains(names, key) {
+                    return Error(RepeatedParameter)
+                }
+                map.insert(mut names, clone(key), ())
             }
-            map.insert(mut names, clone(key), ())
         }
     }
-    lower(mut kind)
-    lower(mut sub)
     Ok(MediaType(kind: take kind, subtype: take sub, parameters: take parameters))
 }
 
@@ -196,11 +398,62 @@ pub fn parameter(m: MediaType, name: Bytes) -> Option[View[Bytes]] in m noalloc 
     None
 }
 
-fn write_token(mut out: Bytes, text: Bytes) {
-    for byte in text {
-        list.push(mut out, int.to_ascii_lower(byte))
+fn fold_ascii_word(word: u64) -> u64 noalloc {
+    let low = word & 0x7f7f7f7f7f7f7f7f
+    let at_least_a = int.wrapping_add(low, 0x3f3f3f3f3f3f3f3f)
+    let past_z = int.wrapping_add(low, 0x2525252525252525)
+    let upper = (at_least_a & ~past_z & ~word) & 0x8080808080808080
+    word | (upper >> 2)
+}
+
+fn fold_ascii_word32(word: u32) -> u32 noalloc {
+    let low = word & 0x7f7f7f7fu32
+    let at_least_a = int.wrapping_add(low, 0x3f3f3f3fu32)
+    let past_z = int.wrapping_add(low, 0x25252525u32)
+    let upper = (at_least_a & ~past_z & ~word) & 0x80808080u32
+    word | (upper >> 2)
+}
+
+fn write_token_cased(mut out: Bytes, text: Bytes, has_upper: bool) {
+    if !has_upper {
+        list.append(mut out, text)
+        return
+    }
+    let n = list.len(text)
+    let mut i: u64 = 0
+    if n >= 16 {
+        let a: Simd[u8, 16] = simd.splat(b'A')
+        let span: Simd[u8, 16] = simd.splat(26)
+        let bit: Simd[u8, 16] = simd.splat(0x20)
+        while n - i >= 16 {
+            let v: Simd[u8, 16] = list.lanes(text, i)
+            let upper = simd.lt(simd.wrapping_sub(v, a), span)
+            list.put_lanes(mut out, v | (upper & bit), 16)
+            i += 16
+        }
+    }
+    while n - i >= 8 {
+        let w: u64 = list.word_le(text, i)
+        list.put_word_le(mut out, fold_ascii_word(w))
+        i += 8
+    }
+    if n - i >= 4 {
+        let w: u32 = list.word_le(text, i)
+        list.put_word_le(mut out, fold_ascii_word32(w))
+        i += 4
+    }
+    while i < n {
+        list.push(mut out, int.to_ascii_lower(text[i]))
+        i += 1
     }
 }
+
+// Bit 0: value needs quoting. Bit 1: key has ASCII uppercase. Bit 2: quoted value has '"' or '\'.
+const PARAM_WRAP: u8 = 1
+
+const PARAM_KEY_UPPER: u8 = 2
+
+const PARAM_HAS_ESCAPES: u8 = 4
 
 /// Appends one parameter with quoted-pair escaping when quoted is true or the
 /// value is outside the token grammar. Invalid text and Capacity leave out unchanged.
@@ -210,49 +463,65 @@ pub fn write_parameter(
     value: Bytes,
     quoted: bool,
 ) -> Result[(), Error] {
-    let (size, wrap) = parameter_size(key, value, quoted)?
+    let (size, flags) = parameter_info(key, value, quoted)?
     list.reserve(mut out, size)
-    emit_parameter(mut out, key, value, wrap)
+    emit_parameter(mut out, key, value, flags)
     Ok(())
 }
 
-fn parameter_size(key: Bytes, value: Bytes, quoted: bool) -> Result[(u64, bool), Error] noalloc {
-    if !is_token(key) {
-        return Error(InvalidMediaType)
+fn parameter_value_info(
+    key: Bytes,
+    key_state: u8,
+    value: Bytes,
+    quoted: bool,
+) -> Result[(u64, u8), Error] noalloc {
+    let key_flag: u8 = if key_state != 1 {
+        PARAM_KEY_UPPER
+    } else {
+        0
     }
     let size = 3 + list.len(key) + list.len(value)
-    if !quoted && is_token(value) {
-        return Ok((size, false))
+    if !quoted && token_class(value) != 0 {
+        return Ok((size, key_flag))
     }
-    let mut escapes: u64 = 0
-    for byte in value {
-        if !quoted_byte(byte) {
-            return Error(InvalidMediaType)
-        }
-        if byte == b'"' || byte == b'\\' {
-            escapes += 1
-        }
+    let escapes = count_quoted_escapes(value)?
+    let esc_flag: u8 = if escapes != 0 {
+        PARAM_HAS_ESCAPES
+    } else {
+        0
     }
-    Ok((size + 2 + escapes, true))
+    Ok((size + 2 + escapes, PARAM_WRAP | key_flag | esc_flag))
 }
 
-fn emit_parameter(mut out: Bytes, key: Bytes, value: Bytes, wrap: bool) {
-    list.append(mut out, string.as_bytes("; "))
-    write_token(mut out, key)
-    list.push(mut out, b'=')
-    if wrap {
-        list.push(mut out, b'"')
-        let mut at = 0u64
-        let n = list.len(value)
-        while let Some(end) = list.find_byte2(value, at, n, b'"', b'\\') {
-            list.append(mut out, list.slice(value, at, end))
-            list.push(mut out, b'\\')
-            list.push(mut out, value[end])
-            at = end + 1
+fn parameter_info(key: Bytes, value: Bytes, quoted: bool) -> Result[(u64, u8), Error] noalloc {
+    let key_state = token_class(key)
+    if key_state == 0 {
+        return Error(InvalidMediaType)
+    }
+    parameter_value_info(key, key_state, value, quoted)
+}
+
+fn emit_parameter(mut out: Bytes, key: Bytes, value: Bytes, flags: u8) {
+    list.put_word_le(mut out, 0x203bu16)
+    write_token_cased(mut out, key, flags & PARAM_KEY_UPPER != 0)
+    if flags & PARAM_WRAP != 0 {
+        list.put_word_le(mut out, 0x223du16)
+        if flags & PARAM_HAS_ESCAPES != 0 {
+            let mut at = 0u64
+            let n = list.len(value)
+            while let Some(end) = list.find_byte2(value, at, n, b'"', b'\\') {
+                list.append(mut out, list.slice(value, at, end))
+                let pair: u16 = 0x5cu16 | (int.widen(value[end]) << 8)
+                list.put_word_le(mut out, pair)
+                at = end + 1
+            }
+            list.append(mut out, list.slice(value, at, n))
+        } else {
+            list.append(mut out, value)
         }
-        list.append(mut out, list.slice(value, at, n))
         list.push(mut out, b'"')
     } else {
+        list.push(mut out, b'=')
         list.append(mut out, value)
     }
 }
@@ -260,42 +529,111 @@ fn emit_parameter(mut out: Bytes, key: Bytes, value: Bytes, wrap: bool) {
 /// Appends a media type with lowercase names and token or quoted values.
 /// Invalid type, repeated names, invalid parameters and Capacity leave out unchanged.
 pub fn write(mut out: Bytes, m: MediaType) -> Result[(), Error] {
-    if !is_token(m.kind) || !is_token(m.subtype) {
+    let kind_state = token_class(m.kind)
+    let sub_state = token_class(m.subtype)
+    if kind_state == 0 || sub_state == 0 {
         return Error(InvalidMediaType)
     }
     let count = list.len(m.parameters)
     let mut size = list.len(m.kind) + 1 + list.len(m.subtype)
-    if count <= 8 {
+    let mut wrap_mask: u64 = 0
+    let mut upper_mask: u64 = 0
+    let mut esc_mask: u64 = 0
+    if count <= 16 {
         for i in 0 .. count {
             let (key, value) = view m.parameters[i]
-            for j in 0 .. i {
-                if http1.equal_ascii(m.parameters[j].0, key) {
-                    return Error(RepeatedParameter)
+            let key_state = token_class(key)
+            if key_state == 0 {
+                return Error(InvalidMediaType)
+            }
+            if upper_mask == 0 && key_state == 1 {
+                for j in 0 .. i {
+                    if m.parameters[j].0 == key {
+                        return Error(RepeatedParameter)
+                    }
+                }
+            } else {
+                for j in 0 .. i {
+                    if http1.equal_ascii(m.parameters[j].0, key) {
+                        return Error(RepeatedParameter)
+                    }
                 }
             }
-            let (extra, _) = parameter_size(key, value, false)?
+            let (extra, flags) = parameter_value_info(key, key_state, value, false)?
             size += extra
+            let bit = 1u64 << i
+            if flags & PARAM_WRAP != 0 {
+                wrap_mask |= bit
+            }
+            if flags & PARAM_KEY_UPPER != 0 {
+                upper_mask |= bit
+            }
+            if flags & PARAM_HAS_ESCAPES != 0 {
+                esc_mask |= bit
+            }
         }
     } else {
         let mut names: Map[Bytes, ()] = map.new()
         map.reserve(mut names, count)
-        for (key, value) in m.parameters {
-            let mut lower_key: Bytes = clone(key)
-            lower(mut lower_key)
-            if map.contains(names, lower_key) {
-                return Error(RepeatedParameter)
+        for i in 0 .. count {
+            let (key, value) = view m.parameters[i]
+            let key_state = token_class(key)
+            if key_state == 0 {
+                return Error(InvalidMediaType)
             }
-            map.insert(mut names, take lower_key, ())
-            let (extra, _) = parameter_size(key, value, false)?
+            if key_state != 1 {
+                let mut lower_key: Bytes = clone(key)
+                http1.fold_ascii(mut lower_key)
+                if map.contains(names, lower_key) {
+                    return Error(RepeatedParameter)
+                }
+                map.insert(mut names, take lower_key, ())
+            } else {
+                if map.contains(names, key) {
+                    return Error(RepeatedParameter)
+                }
+                map.insert(mut names, clone(key), ())
+            }
+            let (extra, flags) = parameter_value_info(key, key_state, value, false)?
             size += extra
+            if i < 64 {
+                let bit = 1u64 << i
+                if flags & PARAM_WRAP != 0 {
+                    wrap_mask |= bit
+                }
+                if flags & PARAM_KEY_UPPER != 0 {
+                    upper_mask |= bit
+                }
+                if flags & PARAM_HAS_ESCAPES != 0 {
+                    esc_mask |= bit
+                }
+            }
         }
     }
     list.reserve(mut out, size)
-    write_token(mut out, m.kind)
+    write_token_cased(mut out, m.kind, kind_state != 1)
     list.push(mut out, b'/')
-    write_token(mut out, m.subtype)
-    for (key, value) in m.parameters {
-        emit_parameter(mut out, key, value, !is_token(value))
+    write_token_cased(mut out, m.subtype, sub_state != 1)
+    for i in 0 .. count {
+        let (key, value) = view m.parameters[i]
+        let flags: u8 = if i < 64 {
+            let bit = 1u64 << i
+            let mut f: u8 = 0
+            if wrap_mask & bit != 0 {
+                f |= PARAM_WRAP
+            }
+            if upper_mask & bit != 0 {
+                f |= PARAM_KEY_UPPER
+            }
+            if esc_mask & bit != 0 {
+                f |= PARAM_HAS_ESCAPES
+            }
+            f
+        } else {
+            let (_, f) = parameter_info(key, value, false)?
+            f
+        }
+        emit_parameter(mut out, key, value, flags)
     }
     Ok(())
 }
