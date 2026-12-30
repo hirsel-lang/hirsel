@@ -29,6 +29,13 @@ fn digest_record(mut h: std.sha256.Sha256, raw: Bytes, consumed: u64, encoded: B
     std.sha256.add(mut h, encoded, 0, list.len(encoded))
 }
 
+type V2Parts: send {
+    command: proxy.Command,
+    endpoint: proxy.V2Endpoint,
+    tlvs: List[proxy.Tlv],
+    crc32c: bool
+}
+
 fn verify_v2(records: List[Bytes], out: Stdout) -> Result[(), String] waits {
     let mut h = std.sha256.start()
     for raw in records {
@@ -38,6 +45,17 @@ fn verify_v2(records: List[Bytes], out: Stdout) -> Result[(), String] waits {
         let encoded = proxy.encode_v2(header) ?=> |_| "v2 encode"
         if encoded != raw {
             return Error("v2 wire mismatch")
+        }
+        let parts_tlvs = proxy.decode_tlvs(header.tlvs)
+        let encoded_parts = proxy.encode_v2_parts(
+            header.command,
+            header.endpoint,
+            parts_tlvs,
+            header.crc32c,
+        )
+            ?=> |_| "v2 encode parts"
+        if encoded_parts != raw {
+            return Error("v2 parts wire mismatch")
         }
         digest_record(mut h, raw, consumed, encoded)
     }
@@ -76,7 +94,7 @@ fn verify_negative(records: List[Bytes], out: Stdout) -> Result[(), String] wait
     Ok(())
 }
 
-fn parse_v2_timed(
+fn v2_parse_timed(
     records: List[Bytes],
     passes: u64,
     d: Dir,
@@ -86,37 +104,25 @@ fn parse_v2_timed(
     op: String,
 ) -> Result[(), String] waits {
     let mut h = std.sha256.start()
-    let mut units = 0u64
-    let encode = op == "v2-encode"
-    for _ in 0u64 .. passes {
-        for item in records {
-            let raw = clone(item)
-            let Ok((header, consumed)) = proxy.parse_v2(clone(raw)) else {
-                return Error("v2 refusal")
-            }
-            let encoded = if encode {
-                proxy.encode_v2(header) ?=> |_| "v2 encode"
-            } else {
-                clone(raw)
-            }
-            if encode && encoded != raw {
-                return Error("v2 wire mismatch")
-            }
-            digest_record(mut h, raw, consumed, encoded)
+    for item in records {
+        let Ok((_, consumed)) = proxy.parse_v2(item) else {
+            return Error("v2 refusal")
         }
+        if consumed != list.len(item) {
+            return Error("v2 consumed mismatch")
+        }
+        digest_record(mut h, item, consumed, item)
     }
+    let mut units = 0u64
     perf_ctl(d, fifo, "enable\n")?
     let begin = host.mono_ns(clock)
     for _ in 0u64 .. passes {
         for item in records {
-            let Ok((header, _)) = proxy.parse_v2(item) else {
+            let Ok((_, consumed)) = proxy.parse_v2(item) else {
                 return Error("v2 refusal")
             }
-            if encode {
-                let encoded = proxy.encode_v2(header) ?=> |_| "v2 encode"
-                if encoded != item {
-                    return Error("v2 wire mismatch")
-                }
+            if consumed != list.len(item) {
+                return Error("v2 consumed mismatch")
             }
             units += 1
         }
@@ -130,58 +136,141 @@ fn parse_v2_timed(
     Ok(())
 }
 
-fn v1_timed(
+fn v2_encode_timed(
     records: List[Bytes],
     passes: u64,
     d: Dir,
     fifo: Option[String],
     clock: Clock,
     out: Stdout,
-    encode: bool,
 ) -> Result[(), String] waits {
     let mut h = std.sha256.start()
+    let mut parts: List[V2Parts] = list.with_capacity(list.len(records))
+    for item in records {
+        let Ok((header, consumed)) = proxy.parse_v2(item) else {
+            return Error("v2 refusal")
+        }
+        let tlvs = proxy.decode_tlvs(header.tlvs)
+        let encoded = proxy.encode_v2_parts(header.command, header.endpoint, tlvs, header.crc32c)
+            ?=> |_| "v2 encode"
+        if encoded != item {
+            return Error("v2 wire mismatch")
+        }
+        digest_record(mut h, item, consumed, encoded)
+        list.push(
+            mut parts,
+            V2Parts(
+                command: header.command,
+                endpoint: clone(header.endpoint),
+                tlvs: take tlvs,
+                crc32c: header.crc32c,
+            ),
+        )
+    }
+    let count = list.len(records)
     let mut units = 0u64
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
     for _ in 0u64 .. passes {
-        for item in records {
-            let Ok((endpoint, consumed)) = proxy.parse_v1(item) else {
-                return Error("v1 refusal")
+        let mut i = 0u64
+        while i < count {
+            let p = parts[i]
+            let encoded = proxy.encode_v2_parts(p.command, p.endpoint, p.tlvs, p.crc32c)
+                ?=> |_| "v2 encode"
+            if encoded != records[i] {
+                return Error("v2 wire mismatch")
             }
-            let encoded = if encode {
-                proxy.encode_v1(endpoint)
-            } else {
-                clone(item)
-            }
-            if encode && encoded != list.slice(item, 0, consumed) {
-                return Error("v1 wire mismatch")
-            }
-            digest_record(mut h, item, consumed, encoded)
+            units += 1
+            i += 1
         }
     }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+    stdout.write(
+        out, "{\"op\":\"v2-encode\",\"units\":\(units),\"digest\":\"\(std.sha256.hex_of(std.sha256.finish(h)))\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn v1_parse_timed(
+    records: List[Bytes],
+    passes: u64,
+    d: Dir,
+    fifo: Option[String],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut h = std.sha256.start()
+    for item in records {
+        let Ok((_, consumed)) = proxy.parse_v1(item) else {
+            return Error("v1 refusal")
+        }
+        digest_record(mut h, item, consumed, item)
+    }
+    let mut units = 0u64
     perf_ctl(d, fifo, "enable\n")?
     let begin = host.mono_ns(clock)
     for _ in 0u64 .. passes {
         for item in records {
-            let Ok((endpoint, consumed)) = proxy.parse_v1(item) else {
+            let Ok((_, consumed)) = proxy.parse_v1(item) else {
                 return Error("v1 refusal")
             }
-            if encode {
-                let encoded = proxy.encode_v1(endpoint)
-                if encoded != list.slice(item, 0, consumed) {
-                    return Error("v1 wire mismatch")
-                }
+            if consumed != list.len(item) {
+                return Error("v1 consumed mismatch")
             }
             units += 1
         }
     }
     let ns = host.mono_ns(clock) - begin
     perf_ctl(d, fifo, "disable\n")?
-    let op = if encode {
-        "v1-encode"
-    } else {
-        "v1-parse"
-    }
     stdout.write(
-        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(std.sha256.hex_of(std.sha256.finish(h)))\",\"kernel_ns\":\(ns)}\n",
+        out, "{\"op\":\"v1-parse\",\"units\":\(units),\"digest\":\"\(std.sha256.hex_of(std.sha256.finish(h)))\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn v1_encode_timed(
+    records: List[Bytes],
+    passes: u64,
+    d: Dir,
+    fifo: Option[String],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut h = std.sha256.start()
+    let mut endpoints: List[proxy.V1Endpoint] = list.with_capacity(list.len(records))
+    for item in records {
+        let Ok((endpoint, consumed)) = proxy.parse_v1(item) else {
+            return Error("v1 refusal")
+        }
+        let encoded = proxy.encode_v1(endpoint)
+        if encoded != list.slice(item, 0, consumed) {
+            return Error("v1 wire mismatch")
+        }
+        digest_record(mut h, item, consumed, encoded)
+        list.push(mut endpoints, endpoint)
+    }
+    let count = list.len(records)
+    let mut units = 0u64
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        let mut i = 0u64
+        while i < count {
+            let encoded = proxy.encode_v1(endpoints[i])
+            if encoded != records[i] {
+                return Error("v1 wire mismatch")
+            }
+            units += 1
+            i += 1
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+    stdout.write(
+        out, "{\"op\":\"v1-encode\",\"units\":\(units),\"digest\":\"\(std.sha256.hex_of(std.sha256.finish(h)))\",\"kernel_ns\":\(ns)}\n",
     )
         ?=> |_| "stdout"
     Ok(())
@@ -196,56 +285,53 @@ pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String]
     }
     let profile = word(argv, 1) == "profile"
     let fifo = counted(d, argv, 1)
-    let passes = if profile {
+    let mult = if profile {
         4u64
     } else {
         1u64
     }
     match op {
-        "v2-parse-min" => parse_v2_timed(
+        "v2-parse-min" => v2_parse_timed(
             load_records(d, "v2-min.bin", 67108864)?,
-            passes,
+            32 * mult,
             d,
             fifo,
             clock,
             out,
             op,
         ),
-        "v2-parse-heavy" => parse_v2_timed(
+        "v2-parse-heavy" => v2_parse_timed(
             load_records(d, "v2-heavy.bin", 67108864)?,
-            passes,
+            4 * mult,
             d,
             fifo,
             clock,
             out,
             op,
         ),
-        "v2-encode" => parse_v2_timed(
+        "v2-encode" => v2_encode_timed(
             load_records(d, "v2-encode.bin", 67108864)?,
-            passes,
+            mult,
             d,
             fifo,
             clock,
             out,
-            op,
         ),
-        "v1-parse" => v1_timed(
+        "v1-parse" => v1_parse_timed(
             load_records(d, "v1.bin", 67108864)?,
-            passes,
+            mult,
             d,
             fifo,
             clock,
             out,
-            false,
         ),
-        "v1-encode" => v1_timed(
+        "v1-encode" => v1_encode_timed(
             load_records(d, "v1.bin", 67108864)?,
-            passes,
+            mult,
             d,
             fifo,
             clock,
             out,
-            true,
         ),
         _ => Error(
             "expected verify, v2-parse-min, v2-parse-heavy, v2-encode, v1-parse or v1-encode",

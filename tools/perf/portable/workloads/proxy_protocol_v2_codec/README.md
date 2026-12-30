@@ -1,11 +1,12 @@
 # `proxy_protocol_v2_codec`
 
 Pure-Hirsel HAProxy PROXY Protocol v1 and v2 parsing and encoding from
-[`hirsel-lang/net_proto`](https://github.com/hirsel-lang/net_proto/tree/3bee1c98e152028e0d11528146e0abb6161bdc87)
+[`hirsel-lang/net_proto`](https://github.com/hirsel-lang/net_proto/tree/f28514ebd4206c365752d69b05953553388ecff1)
 (`proxy/v2.hirsel`, `proxy/tlv.hirsel`, `proxy/v1.hirsel`) against
 [`misalcedo/ppp`](https://github.com/misalcedo/ppp/tree/9f87faf031b168d69c272fc5c0ab97d37a152654)
-v2.3.0. The peer is built with `rustc --edition 2021 -C opt-level=3 -C lto=fat
--C codegen-units=1 -C target-cpu=x86-64-v3` through the reproducible Makefile.
+v2.3.0 with `crc32c` 0.6.9 (SSE4.2 hardware CRC-32C). The peer is built with
+`RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --locked` (`opt-level
+= 3`, `lto = "fat"`, `codegen-units = 1`) through the reproducible Makefile.
 
 ## Corpus and oracle
 
@@ -23,60 +24,75 @@ length and wire bytes after encode, and requires identical refusal for all
 negative records. The recorded oracle output is in `answers.txt` and its digest
 is pinned in `answers.sha256`. The corpus file digests are in `corpus.sha256`.
 
-## Timed rows
+## Timed rows and equal-work contract
 
-- `v2-parse-min` parses the minimal IPv4 and IPv6 headers.
-- `v2-parse-heavy` parses nested TLVs and verifies CRC-32C.
-- `v2-encode` builds v2 wire headers from the parsed records.
-- `v1-parse` parses the ASCII corpus.
-- `v1-encode` formats the parsed v1 endpoints.
+- `v2-parse-min` runs 32 passes over 32,768 minimal IPv4/TCP and IPv6/TCP
+  headers (1,048,576 parses).
+- `v2-parse-heavy` runs 4 passes over 32,768 TLS-heavy headers (131,072 parses)
+  with nested SSL TLVs and CRC-32C. Both sides validate CRC-32C (hardware
+  SSE4.2 `crc32c` on Rust, `std.crc32c` on Hirsel), UTF-8 on Authority and SSL
+  CN, ASCII on NetNS and ASCII SSL sub-TLVs, Unique-ID length bounds, SSL
+  reserved flag bits, and duplicate CRC-32C rejection, without allocating a
+  parsed TLV list in the hot loop.
+- `v2-encode` builds 131,072 v2 wire headers from preloaded structured endpoint
+  and TLV descriptors one TLV at a time (`encode_v2_parts` vs
+  `ppp::v2::Builder` with zero-copy `WriteToHeader` SSL encoding and hardware
+  CRC-32C).
+- `v1-parse` parses 131,072 ASCII lines.
+- `v1-encode` formats 131,072 parsed v1 endpoints.
 
 Each row preloads records before the timer, excludes process startup, corpus
-hashing and oracle digest accounting, and emits a SHA-256 digest, unit count and kernel nanoseconds. The
-measurement run uses interleaved pairs on one pinned P-core and checks that the
-atom PMU is not counted.
+hashing and oracle digest accounting, and emits a SHA-256 digest, unit count and
+kernel nanoseconds.
 
-The release image and the evidence twin were built twice in the same output
-directory on test host 4. The second build used `--prof-markers
---emit-evidence --json` and reproduced the release image byte-for-byte,
-SHA-256 `c4e332e5bed220bc21426510bade3f86af81660117d3f942db3f182dc8bc5781`.
-Normalized output digests remained identical across all five rows.
+### Resolution of the 2026-12-29 vs 2026-12-30 peer shift
 
-## Measured ratios and mining
+The original `peer.rs` contained a bit-by-bit `crc32c()` loop. Under
+`rustc 1.93.1` (LLVM 21, 2026-12-29) that loop compiled bit-by-bit, leaving
+`ppp` at 365.43M instructions / 220.2M cycles on `v2-parse-heavy` (0.178x
+cycles). Under `rustc 1.99.0` (LLVM 23.1.1, 2026-12-30) `LoopIdiomRecognize`
+synthesized a 256-entry table loop, dropping `ppp` to 53.97M instructions /
+58.15M cycles (1.109x cycles). Config epoch 2 replaces the hand-rolled loop with
+the `crc32c` 0.6.9 crate (hardware SSE4.2 `crc32b`/`crc32q`), aligns validation
+and structured encoding work on both sides, and increases `v2-parse-min` (32x)
+and `v2-parse-heavy` (4x) pass counts so single-core perf counters are stable.
 
-Measurements were collected on 2026-12-29 on test host 4, an Intel 13th Gen
-Core i9-13900. The timed engines were pinned to P-core `0` from the available
-P-core set `0-15` (governor `powersave`). The shared kit was
-`243a7f4e4a1d802670a5996f8b933bb875595ead`,
-`rustc 1.93.1 (01f6ddf75)`, and every counter row reported `100.00%` on
-`cpu_core` with `cpu_atom` `<not counted>`. Ratios below are medians of pairs
-0 through 5, with Hirsel divided by `ppp`.
+## Measured ratios
+
+Measurements were collected on 2026-12-30 with compiler kit
+`98a296613334-0f24aaf2-1798587306` and `rustc 1.99.0 (b940084d7 2026-09-28)`,
+using 9 alternating pairs (0 dropped) pinned to one core, plus 3 A/A noise pairs
+on `v2-parse-heavy`. Ratios are medians of Hirsel divided by `ppp`.
+
+### Intel 13th Gen Core i9-13900 (P-core 2, `cpu_core` 100.00%, `cpu_atom` `<not counted>`)
+
+A/A noise (`v2-parse-heavy`, n=3): 1.0000x instructions, 0.9965x cycles.
 
 | Row | Units | H/Peer instructions | H/Peer cycles | H/Peer branch misses | H/Peer kernel ns |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `v2-parse-min` | 32,768 | 1.256x | 1.775x | 1.049x | 1.788x |
-| `v2-parse-heavy` | 32,768 | 0.468x | 0.178x | 0.004x | 0.178x |
-| `v2-encode` | 131,072 | 0.795x | 0.335x | 0.654x | 0.343x |
-| `v1-parse` | 131,072 | 0.775x | 1.024x | 1.345x | 1.028x |
-| `v1-encode` | 131,072 | 0.479x | 0.575x | 0.816x | 0.580x |
+| `v2-parse-min` | 1,048,576 | 0.793x | 0.920x | 0.010x | 0.785x |
+| `v2-parse-heavy` | 131,072 | 0.916x | 0.867x | 0.107x | 1.029x |
+| `v2-encode` | 131,072 | 0.832x | 0.557x | 0.075x | 0.332x |
+| `v1-parse` | 131,072 | 0.808x | 0.931x | 1.307x | 1.208x |
+| `v1-encode` | 131,072 | 0.590x | 0.621x | 0.694x | 0.729x |
 
-`hirsel prof exec --pmu instructions` on the evidence twin, with a 64-pass
-profile mode, attributed the binary rows to `parse_v2` and its endpoint helper,
-the heavy row to `parse_tlvs` and `parse_ssl_tlv`, and the text rows to
-`parse_v1`, `parse_v1_ip6`, `parse_ip` and `format_v1_line`. After adding the
-fixed TCP/UDP v2 fast path and eliminating per-call byte-literal signature
-allocations, the remaining `v2-parse-min` gap (`1.256x` insns / `1.775x` cycles,
-`0.862x` branches) is compiler-owned: 8-byte-per-field `V2Header` layout,
-stack-spilled field temporaries before out-slot stores (`x64-spill-beside-free-registers`,
-`record-return-copy`, `x64-byte-default-layout`), and out-of-line nested drop
-calls on no-payload `V2Endpoint` variants (`scalar-enum-drop-call`). The heavy
-row also reproduces `slice-header-stores` and `unchanged-view-copied-back`. All
-of these veins already have registered probes in `tools/perf/mine/`.
+### AMD EPYC 7401P (core 2, 100.00% counter running)
+
+A/A noise (`v2-parse-heavy`, n=3): 1.0000x instructions, 1.0062x cycles.
+
+| Row | Units | H/Peer instructions | H/Peer cycles | H/Peer branch misses | H/Peer kernel ns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `v2-parse-min` | 1,048,576 | 0.793x | 0.653x | 0.006x | 0.703x |
+| `v2-parse-heavy` | 131,072 | 0.916x | 0.902x | 0.229x | 1.390x |
+| `v2-encode` | 131,072 | 0.832x | 0.638x | 0.364x | 1.287x |
+| `v1-parse` | 131,072 | 0.808x | 0.849x | 1.076x | 1.009x |
+| `v1-encode` | 131,072 | 0.590x | 0.532x | 0.377x | 0.534x |
 
 ## Package
 
-`package/proxy.hpkg` is `hirsel.ai/proxy@1` packed from net_proto revision
-`3bee1c98e152028e0d11528146e0abb6161bdc87`. It has `min_hirsel: 0.5.0` and only
-the `std@1` toolchain dependency, so no 0.7.0 package is placed in `core/vendor`.
-`hirsel/laws.hirsel` declares the package test used by the portable package-law
-gate.
+`package/proxy.hpkg` is `hirsel.ai/proxy@1` packed from `hirsel-lang/net_proto`
+revision `f28514ebd4206c365752d69b05953553388ecff1`
+(`root: sha256:2273c30eac0ab31181b354e461707b474963a741c5a01abe7ea826b29e87f050`).
+It has `min_hirsel: 0.5.0` and only the `std@1` toolchain dependency, so no
+0.7.0 package is placed in `core/vendor`. `hirsel/laws.hirsel` declares the
+package test used by the portable package-law gate.
