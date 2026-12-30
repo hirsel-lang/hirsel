@@ -1,0 +1,210 @@
+/// The one prover pack this toolchain accepts: Lean, `leanexport` and Doppio in one archive.
+/// A different archive is refused, whoever supplies it.
+pub const PACK_SHA256: String = "0e8f47e5abb4b05499d264b4199156489917e5bed93cf371a98d7a21639df0d0"
+
+const PACK_LIMIT: u64 = 536870912
+
+/// Where the pack can be fetched. Empty until the pack is published.
+const PACK_URL: String = ""
+
+pub type Pack {
+    root: String,
+    doppio: Bytes,
+}
+
+fn make_dirs(base: Dir, path: String) -> Result[(), String] waits {
+    let _ = std.dir.create_dir_all(base, clone(path)) ?=> |_| "Cannot create the directory \(path)."
+    Ok(())
+}
+
+fn write_text(dir: Dir, path: String, text: String) -> Result[(), String] waits {
+    if let Some(parent) = std.path.parent(path) {
+        if !string.is_empty(parent) {
+            make_dirs(dir, clone(parent))?
+        }
+    }
+    std.file.write(dir, clone(path), string.as_bytes(text)) ?=> |_| "Cannot write \(path)."
+    Ok(())
+}
+
+/// Reads a text file. `None` when there is none.
+fn read_text(dir: Dir, path: String, limit: u64) -> Result[Option[String], String] waits {
+    let mut out = string.new()
+    match std.file.read_string_bounded(dir, mut out, path, limit) {
+        Ok(()) => Ok(Some(take out)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(
+            ReadError(Io(Denied | Exists | Closed | Other(..) | NoSpace) | NotUtf8 | WrongKind(..))
+                | TooLarge(..),
+        ) => Error("Cannot read \(path)."),
+    }
+}
+
+/// The user cache and its absolute path. Lean and the sandbox need the path.
+fn cache_place(launcher: prepared_run.Launcher) -> Result[(Dir, String), String] waits {
+    let caches = prepared_run.caches(launcher) ?=> |_| "Cannot open the user cache."
+    let Some(root) = generation_platform.cache_root()? else {
+        return Error("Cannot find the user cache.")
+    }
+    let path = app_cli.whole_path(root)?
+    let here = prepared_run.dir_identity(caches, ".") ?=> |_| "Cannot inspect the user cache."
+    let (
+        _,
+        device,
+        inode,
+    ) = prepared_run.readonly_dir(clone(path)) ?=> |_| "Cannot open the user cache at \(path)."
+    if here != (device, inode) {
+        return Error("The user cache is not at \(path).")
+    }
+    Ok((caches, take path))
+}
+
+/// Opens the directory at `given`, making it and its parents when they are missing.
+fn out_dir(given: String) -> Result[Dir, String] waits {
+    let path = app_cli.whole_path(given)?
+    let mut parent = clone(path)
+    loop {
+        match prepared_run.writable_dir(parent) {
+            Ok(dir) => {
+                if parent == path {
+                    return Ok(dir)
+                }
+                let start = if parent == "/" {
+                    1u64
+                } else {
+                    string.byte_len(parent) + 1
+                }
+                let rest = string.slice(path, start, string.byte_len(path))
+                return Ok(
+                    std.dir.create_dir_all(dir, rest)
+                        ?=> |_| "Cannot create the directory \(given).",
+                )
+            },
+            Error(NotFound) if parent != "/" => {
+                parent = app_cli.app_parent_dir(parent)
+            },
+            Error(
+                NotFound | Denied | Exists | Closed | Other(..) | NoSpace,
+            ) => return Error("Cannot open the directory \(given)."),
+        }
+    }
+}
+
+fn program(name: String) -> Result[Bytes, String] waits {
+    let (dir, _, _) = prepared_run.readonly_dir("/usr/bin") ?=> |_| "Cannot open /usr/bin."
+    let mut out: Bytes = list.new()
+    std.file.read_bounded(dir, mut out, name, 16777216)
+        ?=> |_| "`hirsel prove` needs /usr/bin/\(name)."
+    Ok(take out)
+}
+
+/// The words that make bash start `path`, followed by its arguments. This launcher starts every
+/// program from memory, and two of them must start from their own path: AppArmor lets only that
+/// `bwrap` make a sandbox, and the `env` of Ubuntu 26.04 refuses to run from anywhere else.
+fn by_path(path: String) -> List[String] {
+    ["bash", "--norc", "-c", "exec \"$@\"", "bash", clone(path)]
+}
+
+fn open_pack(root: String) -> Result[Pack, String] waits {
+    let (dir, _, _) = prepared_run.readonly_dir(clone(root)) ?=> |_| "Cannot open the prover pack."
+    let mut doppio: Bytes = list.new()
+    std.file.read_bounded(dir, mut doppio, "bin/doppio", 16777216)
+        ?=> |_| "The prover pack has no bin/doppio."
+    if std.sha256.hex(doppio) != recheck.installed_lean_pins().checker_sha256 {
+        return Error("The prover pack holds a different Doppio from the one this toolchain trusts.")
+    }
+    Ok(Pack(root: clone(root), doppio: take doppio))
+}
+
+fn pack_archive(launcher: prepared_run.Launcher) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.new()
+    if let Some(path) = prepared_run.environment(launcher, "HIRSEL_PROVE_PACK") {
+        let (parent, leaf) = source_review_files.target(path)?
+        let (
+            dir,
+            _,
+            _,
+        ) = prepared_run.readonly_dir(parent)
+            ?=> |_| "Cannot open the directory that holds HIRSEL_PROVE_PACK."
+        std.file.read_bounded(dir, mut raw, leaf, PACK_LIMIT)
+            ?=> |_| "Cannot read the prover pack \(path)."
+    } else if string.is_empty(PACK_URL) {
+        return Error(
+            "The prover pack is not published yet. Set HIRSEL_PROVE_PACK to the pack archive.",
+        )
+    } else if prepared_run.offline(launcher) {
+        return Error("The prover pack is not here, and HIRSEL_OFFLINE forbids fetching it.")
+    } else {
+        let Some(network) = prepared_run.network(launcher) else {
+            return Error("The prover pack is not here, and this command cannot use the network.")
+        }
+        raw = prepared_run.registry_read(network, PACK_URL, PACK_URL, PACK_LIMIT, 120)
+            ?=> |why| "Cannot fetch the prover pack: \(why)"
+    }
+    if std.sha256.hex(raw) != PACK_SHA256 {
+        return Error("This is not the prover pack this toolchain trusts: its sha256 differs.")
+    }
+    Ok(take raw)
+}
+
+/// Opens the pack, unpacking it into the user's cache the first time.
+pub fn find_pack(launcher: prepared_run.Launcher) -> Result[Pack, String] waits {
+    let (caches, caches_abs) = cache_place(launcher)?
+    let home = "prove/packs/\(PACK_SHA256)"
+    if let Ok(_) = std.dir.stat(caches, clone(home)) {
+        return open_pack("\(caches_abs)/\(home)")
+    }
+    let raw = pack_archive(launcher)?
+    let stage = "prove/packs/.stage-\(prepared_run.now_ns())"
+    make_dirs(caches, clone(stage))?
+    let stage_abs = "\(caches_abs)/\(stage)"
+    if let Error(take why) = unpack(stage_abs, raw) {
+        let _ = std.dir.remove_all(caches, stage)
+        return Error(why)
+    }
+    if let Error(_) = host.rename_dir(caches, clone(stage), clone(home)) {
+        let _ = std.dir.remove_all(caches, stage)
+    }
+    open_pack("\(caches_abs)/\(home)")
+}
+
+fn unpack(stage_abs: String, raw: Bytes) -> Result[(), String] waits {
+    let dir = prepared_run.writable_dir(clone(stage_abs))
+        ?=> |_| "Cannot open the prover pack's directory."
+    let (
+        status,
+        timed_out,
+        _,
+        said,
+    ) = prepared_run.run_sealed_bounded(
+        dir,
+        program("tar")?,
+        ["tar", "--zstd", "-xf", "/dev/stdin", "-C", clone(stage_abs)],
+        raw,
+        300000,
+        65536,
+        65536,
+    )
+        ?=> |_| "Cannot start tar to unpack the prover pack."
+    if timed_out || status != 0 {
+        return Error("Cannot unpack the prover pack: \(string.lossy_utf8(said))")
+    }
+    let _ = open_pack(stage_abs)?
+    Ok(())
+}
+
+/// The way a proof was found, when this exact proof was checked before.
+fn saved_proof(launcher: prepared_run.Launcher, key: String) -> Option[String] waits {
+    let caches = result.ok(prepared_run.caches(launcher))?
+    result.ok(read_text(caches, "prove/results/\(key)", 4096))?
+}
+
+fn save_proof(launcher: prepared_run.Launcher, key: String, method: String) waits {
+    let Ok(caches) = prepared_run.caches(launcher) else {
+        return
+    }
+    let Ok(dir) = std.dir.create_dir_all(caches, "prove/results") else {
+        return
+    }
+    let _ = prepared_run.publish_unsynced(dir, key, string.as_bytes(method))
+}

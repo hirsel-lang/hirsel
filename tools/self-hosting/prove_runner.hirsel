@@ -1,0 +1,497 @@
+/// Only a backstop: the recipe and the solver stop after a fixed amount of work of their own.
+const LEAN_WAIT_MS: i64 = 600000
+
+const STATEMENT_MODULE: String = "Hirsel.Statement"
+
+/// Opaque constants of Lean's own library that its ordinary theorems rest on. They are exported
+/// with the statement, before any proof runs, because a proof may not bring in an opaque itself.
+const LIBRARY_OPAQUES: Inline[
+    String,
+    6,
+] = [
+    "String.Internal.append",
+    "System.Platform.getNumBits",
+    "Lean.opaqueId",
+    "mixHash",
+    "_private.Init.Data.Iterators.Basic.0.Std.Internal.idOpaque",
+    "_private.Init.WFExtrinsicFix.0.WellFounded.opaqueFix",
+]
+
+const LEAN: String = "lean -M 8192"
+
+type Mount {
+    outside: String,
+    inside: String,
+    writable: bool,
+}
+
+type LeanJob {
+    mounts: List[Mount],
+    script: String,
+    given: Bytes,
+}
+
+type LeanSaid {
+    status: u8,
+    late: bool,
+    out: Bytes,
+    said: String,
+}
+
+/// Everything the Lean runs of one command share.
+type Shop {
+    bash: Bytes,
+    pack: Pack,
+    work: Dir,
+    work_abs: String,
+    model_abs: String,
+    automatic: bool,
+}
+
+type Attempt = Accepted | Stuck(String) | Rejected(String)
+
+fn sandbox_argv(pack: Pack, job: LeanJob) -> List[String] {
+    let mut argv = by_path("/usr/bin/bwrap")
+    for word in [
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--ro-bind",
+        clone(pack.root),
+        "/lean",
+    ] {
+        list.push(mut argv, clone(word))
+    }
+    for mount in job.mounts {
+        list.push(
+            mut argv,
+            if mount.writable {
+                "--bind"
+            } else {
+                "--ro-bind"
+            },
+        )
+        list.push(mut argv, clone(mount.outside))
+        list.push(mut argv, clone(mount.inside))
+    }
+    for (
+        name,
+        value,
+    ) in [
+        ("PATH", "/lean/bin:/usr/bin:/bin"),
+        ("HOME", "/tmp"),
+        ("LEAN_SYSROOT", "/lean"),
+        ("LEAN_PATH", "/base:/proof"),
+    ] {
+        list.push(mut argv, "--setenv")
+        list.push(mut argv, clone(name))
+        list.push(mut argv, clone(value))
+    }
+    for word in ["--chdir", "/tmp", "--", "bash", "-o", "pipefail", "-c"] {
+        list.push(mut argv, clone(word))
+    }
+    list.push(mut argv, clone(job.script))
+    take argv
+}
+
+/// Runs every job in its own sandbox, with no network and no view of the user's files.
+fn lean_runs(
+    bash: Bytes,
+    pack: Pack,
+    work: Dir,
+    jobs: List[LeanJob],
+) -> Result[List[LeanSaid], String] waits {
+    let mut pool = prepared_run.sealed_pool()
+    let mut ids: List[u64] = list.new()
+    for job in jobs {
+        list.push(
+            mut ids,
+            prepared_run.pool_start(
+                mut pool,
+                work,
+                bash,
+                sandbox_argv(pack, job),
+                job.given,
+                LEAN_WAIT_MS,
+            )
+                ?=> |_| "Cannot start the Lean sandbox.",
+        )
+    }
+    let mut out: List[LeanSaid] = list.new()
+    for id in ids {
+        let (
+            status,
+            late,
+            take said_out,
+            said_err,
+        ) = prepared_run.pool_collect(mut pool, id)
+            ?=> |_| "The Lean sandbox could not be waited for."
+        list.push(
+            mut out,
+            LeanSaid(
+                status: status,
+                late: late,
+                out: take said_out,
+                said: string.lossy_utf8(said_err),
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+/// Compiles files in order. What Lean prints goes to standard error, at most a megabyte of it.
+fn compile_script(root: String, files: List[LeanFile], failed: u64) -> String {
+    let mut out = "cd \(root) || exit 9\n"
+    for file in files {
+        string.push(
+            mut out, "\(LEAN) -R \(root) -o '\(stem(file.path, ".lean")).olean' '\(file.path)' 2>&1 | head -c 1048576 >&2 || exit \(failed)\n",
+        )
+    }
+    take out
+}
+
+fn export_script(module_name: String, names: List[String]) -> String {
+    let mut out = "leanexport \(module_name) --"
+    for name in names {
+        string.push(mut out, " '\(name)'")
+    }
+    string.push(mut out, " || exit 11\n")
+    take out
+}
+
+/// Names go into shell words and Lean source, so anything but a plain dotted name is refused.
+fn plain_name(name: String) -> bool {
+    for c in string.as_bytes(name) {
+        let fine = c >= b'a' && c <= b'z'
+            || c >= b'A' && c <= b'Z'
+            || c >= b'0' && c <= b'9'
+            || c == b'_'
+            || c == b'.'
+            || c == b'/'
+            || c == b'-'
+            || c >= 128
+        if !fine {
+            return false
+        }
+    }
+    !string.is_empty(name) && !string.contains(name, "..") && !string.starts_with(name, "/")
+}
+
+fn check_names(files: List[LeanFile], names: List[String]) -> Result[(), String] {
+    for file in files {
+        if !plain_name(file.path) {
+            return Error("The Lean file name `\(file.path)` is not one Hirsel accepts.")
+        }
+    }
+    for name in names {
+        if !plain_name(name) {
+            return Error("The Lean name `\(name)` is not one Hirsel accepts.")
+        }
+    }
+    Ok(())
+}
+
+fn model_key(model: List[LeanFile], library: List[LeanFile]) -> String {
+    let mut out: Bytes = list.new()
+    push_framed(mut out, "pack", PACK_SHA256)
+    push_files(mut out, "model", model)
+    push_files(mut out, "library", library)
+    std.sha256.hex(out)
+}
+
+/// Compiles the model and Hirsel's own proof helpers once, and keeps them in the user's cache.
+fn open_shop(
+    launcher: prepared_run.Launcher,
+    pack: Pack,
+    work: Dir,
+    work_abs: String,
+    model: List[LeanFile],
+) -> Result[Shop, String] waits {
+    let _ = program("bwrap")?
+    let bash = program("bash")?
+    let (caches, caches_abs) = cache_place(launcher)?
+    let library: List[
+        LeanFile,
+    ] = [
+        LeanFile(path: "HirselAuto.lean", text: recipe_library()),
+        LeanFile(path: "HirselSolve.lean", text: search_library()),
+    ]
+    check_names(model, [])?
+    let home = "prove/models/\(model_key(model, library))"
+    let mut shop = Shop(
+        bash: take bash,
+        pack: clone(pack),
+        work: work,
+        work_abs: clone(work_abs),
+        model_abs: "\(caches_abs)/\(home)",
+        automatic: true,
+    )
+    if let Ok(_) = std.dir.stat(caches, clone(home)) {
+        shop.automatic = has_library(caches, home, library)
+        return Ok(take shop)
+    }
+    let stage = "prove/models/.stage-\(prepared_run.now_ns())"
+    for file in model {
+        write_text(caches, "\(stage)/\(file.path)", file.text)?
+    }
+    for file in library {
+        write_text(caches, "\(stage)/\(file.path)", file.text)?
+    }
+    let stage_abs = "\(caches_abs)/\(stage)"
+    let mounts: List[Mount] = [Mount(outside: clone(stage_abs), inside: "/base", writable: true)]
+    let built = lean_runs(
+        shop.bash,
+        pack,
+        work,
+        [
+            LeanJob(
+                mounts: clone(mounts),
+                script: compile_script("/base", import_order(model)?, 10),
+                given: b"",
+            ),
+        ],
+    )?
+    if built[0].status != 0 || built[0].late {
+        let _ = std.dir.remove_all(caches, clone(stage))
+        return Error("The Lean model does not compile.\n\(left_over(built[0].said, []))")
+    }
+    let mut jobs: List[LeanJob] = list.new()
+    for file in library {
+        list.push(
+            mut jobs,
+            LeanJob(
+                mounts: clone(mounts),
+                script: compile_script("/base", [clone(file)], 10),
+                given: b"",
+            ),
+        )
+    }
+    for ran in lean_runs(shop.bash, pack, work, jobs)? {
+        if ran.late {
+            let _ = std.dir.remove_all(caches, clone(stage))
+            return Error("Compiling Hirsel's proof helpers took too long.")
+        }
+    }
+    if let Error(_) = host.rename_dir(caches, clone(stage), clone(home)) {
+        let _ = std.dir.remove_all(caches, stage)
+    }
+    shop.automatic = has_library(caches, home, library)
+    Ok(take shop)
+}
+
+/// A model the helpers do not fit still checks proofs somebody wrote.
+fn has_library(caches: Dir, home: String, library: List[LeanFile]) -> bool waits {
+    for file in library {
+        if let Error(_) = std.dir.stat(caches, "\(home)/\(stem(file.path, ".lean")).olean") {
+            return false
+        }
+    }
+    true
+}
+
+fn base_mount(shop: Shop, slot: u64, writable: bool) -> Mount {
+    Mount(outside: "\(shop.work_abs)/\(slot)/base", inside: "/base", writable: writable)
+}
+
+fn statement_names(rule: ProveRule) -> List[String] {
+    let mut out: List[String] = [clone(rule.statement)]
+    for axiom in recheck.installed_lean_pins().allowed_axioms {
+        list.push(mut out, clone(axiom))
+    }
+    for name in LIBRARY_OPAQUES {
+        list.push(mut out, clone(name))
+    }
+    take out
+}
+
+/// Compiles and exports each rule's generated files alone. Every base is finished, checked and
+/// held in memory before any proof runs.
+fn base_exports(
+    shop: Shop,
+    rules: List[ProveRule],
+) -> Result[List[Result[Bytes, String]], String] waits {
+    let mut jobs: List[LeanJob] = list.new()
+    for i in 0u64 .. list.len(rules) {
+        let rule = view rules[i]
+        check_names(rule.files, [clone(rule.statement), clone(rule.theorem)])?
+        for file in rule.files {
+            write_text(shop.work, "\(i)/base/\(file.path)", file.text)?
+        }
+        let mut script = "cp -r /model/. /base/ || exit 9\n"
+        string.push(mut script, compile_script("/base", import_order(rule.files)?, 10))
+        string.push(mut script, export_script(STATEMENT_MODULE, statement_names(rule)))
+        list.push(
+            mut jobs,
+            LeanJob(
+                mounts: [
+                    Mount(outside: clone(shop.model_abs), inside: "/model", writable: false),
+                    base_mount(shop, i, true),
+                ],
+                script: take script,
+                given: b"",
+            ),
+        )
+    }
+    let mut out: List[Result[Bytes, String]] = list.new()
+    let ran = lean_runs(shop.bash, shop.pack, shop.work, jobs)?
+    for i in 0u64 .. list.len(ran) {
+        if ran[i].late || ran[i].status != 0 {
+            list.push(
+                mut out,
+                Error("The generated Lean does not compile.\n\(left_over(ran[i].said, []))"),
+            )
+            continue
+        }
+        let base = clone(ran[i].out)
+        list.push(
+            mut out,
+            match recheck.check_base_export(
+                base,
+                rules[i].statement,
+                recheck.installed_lean_pins().allowed_axioms,
+            ) {
+                Ok(()) => Ok(take base),
+                Error(why) => Error("The generated Lean is not a usable statement: \(why)."),
+            },
+        )
+    }
+    Ok(take out)
+}
+
+/// A proof to check: the rule's slot, its kept base, and its files with the main one last.
+type ProofTry {
+    slot: u64,
+    base: Bytes,
+    files: List[LeanFile],
+}
+
+/// Runs each proof in its own process, which can neither write the generated files nor reach the
+/// kept bytes, then decides from the exported bytes alone. Nothing the proof prints counts.
+fn check_proofs(
+    shop: Shop,
+    rules: List[ProveRule],
+    tries: List[ProofTry],
+) -> Result[List[Attempt], String] waits {
+    let mut jobs: List[LeanJob] = list.new()
+    for one in tries {
+        for file in one.files {
+            write_text(shop.work, "\(one.slot)/proof/\(file.path)", file.text)?
+        }
+        let mut names = statement_names(rules[one.slot])
+        list.push(mut names, clone(rules[one.slot].theorem))
+        let mut script = compile_script("/proof", one.files, 10)
+        string.push(mut script, export_script(MAIN_PROOF, names))
+        list.push(
+            mut jobs,
+            LeanJob(
+                mounts: [
+                    base_mount(shop, one.slot, false),
+                    Mount(
+                        outside: "\(shop.work_abs)/\(one.slot)/proof",
+                        inside: "/proof",
+                        writable: true,
+                    ),
+                ],
+                script: take script,
+                given: b"",
+            ),
+        )
+    }
+    let ran = lean_runs(shop.bash, shop.pack, shop.work, jobs)?
+    let mut out: List[Attempt] = list.new()
+    let mut pool = prepared_run.sealed_pool()
+    let mut checking: List[(u64, u64)] = list.new()
+    for i in 0u64 .. list.len(ran) {
+        let one = view tries[i]
+        if ran[i].late {
+            list.push(
+                mut out,
+                Rejected("Lean was still running after \(LEAN_WAIT_MS / 60000) minutes"),
+            )
+            continue
+        }
+        if ran[i].status == 10 {
+            list.push(mut out, Stuck(clone(ran[i].said)))
+            continue
+        }
+        if ran[i].status != 0 {
+            list.push(mut out, Rejected("the proof could not be exported"))
+            continue
+        }
+        if let Error(
+            take why,
+        ) = recheck.check_rule_export(
+            ran[i].out,
+            one.base,
+            rules[one.slot].statement,
+            rules[one.slot].theorem,
+            recheck.installed_lean_pins().allowed_axioms,
+        ) {
+            list.push(mut out, Rejected(take why))
+            continue
+        }
+        let id = prepared_run.pool_start(
+            mut pool,
+            shop.work,
+            shop.pack.doppio,
+            ["doppio", "/dev/stdin"],
+            ran[i].out,
+            LEAN_WAIT_MS,
+        )
+            ?=> |_| "Cannot start Doppio."
+        list.push(mut checking, (i, id))
+        list.push(mut out, Rejected("Doppio did not finish"))
+    }
+    for (i, id) in checking {
+        let (
+            status,
+            late,
+            _,
+            _,
+        ) = prepared_run.pool_collect(mut pool, id) ?=> |_| "Doppio could not be waited for."
+        if !late {
+            out[i] = if status == 0 {
+                Accepted
+            } else {
+                Rejected("Doppio did not accept the proof (exit \(status))")
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// Runs one Lean source against each rule's compiled files, only to learn something. Nothing here
+/// can count as a proof.
+fn ask_lean(shop: Shop, questions: List[(u64, String)]) -> Result[List[LeanSaid], String] waits {
+    let mut jobs: List[LeanJob] = list.new()
+    for (slot, text) in questions {
+        list.push(
+            mut jobs,
+            LeanJob(
+                mounts: [base_mount(shop, slot, false)],
+                script: "\(LEAN) --stdin 2>&1 | head -c 1048576 >&2",
+                given: clone(string.as_bytes(text)),
+            ),
+        )
+    }
+    lean_runs(shop.bash, shop.pack, shop.work, jobs)
+}

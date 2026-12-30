@@ -3851,6 +3851,7 @@ See the [command reference](cli-tools.md) for the following topics.
 - <a id="updating-dependencies"></a>[Updating dependencies](cli-tools.md#updating-dependencies)
   - <a id="reviewing-an-editable-release"></a>[Reviewing an editable release](cli-tools.md#reviewing-an-editable-release)
 - <a id="auditing-dependencies"></a>[Auditing dependencies](cli-tools.md#auditing-dependencies)
+- <a id="proving-rules"></a>[Proving rules](cli-tools.md#proving-rules)
 - <a id="cpu-profiles"></a>[CPU profiles](cli-tools.md#cpu-profiles)
   - <a id="host-sealed-secrets"></a>[Host-sealed secrets](cli-tools.md#host-sealed-secrets)
   - <a id="offline-documentation"></a>[Offline documentation](cli-tools.md#offline-documentation)

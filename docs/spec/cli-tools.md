@@ -2080,3 +2080,94 @@ the usage and description of every command, the ID and title of every rule, and 
 the `core` and `std` modules that have public declarations. It gives the command that prints
 one module's signatures. It takes no topic, `--list` or `--shape`. With `--json`, `result`
 is `{"name": "agent-bundle", "text": TEXT}`.
+
+## Proving rules
+
+`hirsel prove [DIR] [--exact NAME | --filter TEXT] [--write OUT] [--json]` proves the `@prove`
+rules of the package in `DIR`, in parallel. A normal build never needs Lean, and a proof result
+never changes whether or how a program builds.
+
+| Option | Effect |
+| --- | --- |
+| `--exact NAME` | Prove the one rule named `NAME`: its full name, or its last part when only one rule has it. |
+| `--filter TEXT` | Prove the rules whose full name contains `TEXT`. |
+| `--write OUT` | Write the generated Lean to `OUT/<module>/<rule>/` and stop. |
+| `--json` | Print one `v: 2` JSON envelope with the verdict of every selected rule. |
+
+`--exact` and `--filter` also reach a `@rule`. They cannot be used together.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Every selected rule was proved, or `--write` wrote its files. |
+| `1` | At least one rule is false, with an input on which the real rule fails. |
+| `2` | Wrong usage: unknown or conflicting options, no package in `DIR`, or no rule selected. |
+| `3` | No rule is false, and at least one was not proved, or the command could not run, as when `hirsel.lock` is missing. |
+
+For each selected rule, the command takes these steps:
+
+1. It runs the rule on generated inputs, as `hirsel test` does. If the rule fails on one, the rule
+   is false and Lean never starts.
+2. It translates the rule and everything it calls into Lean, under
+   `target/prove/lean/<module>/<rule>/`. A construct with no translation is refused with its file
+   and line.
+3. It checks a proof. If `<module>.proofs.lean` beside `<module>.hirsel` names the rule, that file
+   is the proof. Otherwise it is an automatic one, limited to a fixed amount of work and not to an
+   amount of time.
+4. If the proof does not finish, Lean's bit-level solver looks for an input on which the rule
+   fails. An input counts only if the real rule fails on it too. If the real rule passes where Lean
+   says it fails, the translation is wrong and the command says so. The solver never counts as a
+   proof.
+5. Otherwise the rule is not proved. The command prints what is left to prove and names the proof
+   file to write.
+
+A rule is proved only if at least one real input satisfies every `given` in it. A rule that fails
+only when a reserve is refused, in a way the real program cannot be made to show, is not proved. It
+is never called false.
+
+### The proof file
+
+A proof file imports `Hirsel.Statement` and can import other Lean files that sit beside it. It can
+prove several rules of its module, and all the rules it names share one generated program. For each
+rule it proves a theorem named after the rule, whose type is the generated statement:
+
+```lean
+import Hirsel.Statement
+
+theorem Hirsel.Proof.example_test_demo_0.layout.rows_fit :
+    Hirsel.Statement.example_test_demo_0.layout.rows_fit := by
+  unfold Hirsel.Statement.example_test_demo_0.layout.rows_fit
+  ...
+```
+
+Module names that start with `Hirsel` are kept for generated files. Of Lean's own library, a proof
+file can import the `Init` and `Std` modules, but not `Lean`.
+
+### What makes a proof count
+
+The generated files are compiled and exported on their own, before any proof runs, and `hirsel`
+keeps the exported bytes in memory. The proof then runs in a separate process with no network. It
+can read the generated files but cannot write them, and nothing it prints or returns is believed.
+Only its exported bytes are read, and they count when all of this holds:
+
+- They start with exactly the kept bytes.
+- After those bytes, no name is declared a second time, and there is no new `axiom`, `opaque` or
+  quotient.
+- `Hirsel.Proof.<package>.<module>.<rule>` is a theorem whose type is exactly
+  `Hirsel.Statement.<package>.<module>.<rule>`.
+- The only axioms are `propext`, `Classical.choice` and `Quot.sound`. A proof that relies on `sorry`,
+  `native_decide` or Lean's bit-level solver adds another one, so it does not count.
+- Doppio, a proof checker that is itself proved sound, accepts those same bytes.
+
+This all rests on the translation. If the translation of a rule is wrong in a way that makes a false
+rule provable, and no generated input makes the real rule fail, the command calls the rule proved.
+
+### The prover pack and the cache
+
+Lean, `leanexport` and Doppio come in one archive, the prover pack, which the first run unpacks into
+the user cache. `HIRSEL_PROVE_PACK` names a pack archive on this machine to use instead of fetching
+it. A pack with a different digest from the one built into `hirsel` is refused either way. The
+command also needs `env`, `bwrap`, `bash`, `tar` and `zstd` in `/usr/bin`.
+
+An accepted proof is remembered in the user cache under one digest of the statement, the generated
+Lean, the proof file and the files it imports, the Lean model, the prover pack and the accepted
+axioms. Changing any of them checks the proof again. Step 1 runs every time.

@@ -1,0 +1,347 @@
+/// One Lean source file, by its path under the Lean root.
+pub type LeanFile {
+    path: String,
+    text: String,
+}
+
+pub type ProveInput {
+    name: String,
+    /// `bool` or an integer type as the source writes it, or "" for any other.
+    ty: String,
+}
+
+/// A rule in Lean. Everything here comes from the translator, never from the package.
+pub type ProveRule {
+    name: String,
+    /// The full name of the rule's module, such as `example.test/demo@0/layout`.
+    home: String,
+    module_name: String,
+    rule: String,
+    file: String,
+    proof_file: String,
+    returns: String,
+    inputs: List[ProveInput],
+    refusals: bool,
+    files: List[LeanFile],
+    statement: String,
+    theorem: String,
+}
+
+pub type Translation =
+    Translated(ProveRule)
+    | Untranslated(construct: String, file: String, line: u64, message: String)
+
+pub type Candidate {
+    name: String,
+    rule: String,
+    prove: bool,
+    lean: Translation,
+}
+
+pub type Verdict =
+    Proved(cached: bool, method: String)
+    | RuleFalse(input: String, found_by: String)
+    | NotProved(reason: String, remaining: String, proof_file: String)
+    | RuleRefused(construct: String, file: String, line: u64, message: String)
+
+pub type RuleReport {
+    name: String,
+    verdict: Verdict,
+}
+
+const MAIN_PROOF: String = "HirselProof"
+
+fn push_framed(mut out: Bytes, tag: String, body: String) {
+    for part in [clone(tag), clone(body)] {
+        list.append(mut out, string.as_bytes("\(string.byte_len(part)):"))
+        list.append(mut out, string.as_bytes(part))
+    }
+}
+
+fn push_files(mut out: Bytes, tag: String, files: List[LeanFile]) {
+    push_framed(mut out, tag, "\(list.len(files))")
+    for file in files {
+        push_framed(mut out, file.path, file.text)
+    }
+}
+
+/// Names a finished proof by everything its answer depends on.
+pub fn proof_key(
+    rule: ProveRule,
+    model: List[LeanFile],
+    proof: List[LeanFile],
+    tools: List[String],
+    axioms: List[String],
+) -> String {
+    let mut out: Bytes = list.new()
+    push_framed(mut out, "format", "hirsel.prove.result.v1")
+    push_framed(mut out, "statement", rule.statement)
+    push_framed(mut out, "theorem", rule.theorem)
+    push_files(mut out, "generated", rule.files)
+    push_files(mut out, "model", model)
+    push_files(mut out, "proof", proof)
+    for tool in tools {
+        push_framed(mut out, "tool", tool)
+    }
+    for axiom in axioms {
+        push_framed(mut out, "axiom", axiom)
+    }
+    std.sha256.hex(out)
+}
+
+/// The modules a Lean file imports. Lean allows imports only at the top, after comments.
+pub fn lean_imports(source: String) -> List[String] {
+    let b = string.as_bytes(source)
+    let mut out: List[String] = list.new()
+    let mut named = false
+    let mut at = 0u64
+    while at < list.len(b) {
+        if b[at] <= b' ' {
+            at += 1
+            continue
+        }
+        if std.list.starts_with(list.slice(b, at, list.len(b)), b"--") {
+            while at < list.len(b) && b[at] != b'\n' {
+                at += 1
+            }
+            continue
+        }
+        if std.list.starts_with(list.slice(b, at, list.len(b)), b"/-") {
+            let mut depth = 0u64
+            while at < list.len(b) {
+                let rest = list.slice(b, at, list.len(b))
+                if std.list.starts_with(rest, b"/-") {
+                    depth += 1
+                    at += 2
+                } else if std.list.starts_with(rest, b"-/") {
+                    depth -= 1
+                    at += 2
+                    if depth == 0 {
+                        break
+                    }
+                } else {
+                    at += 1
+                }
+            }
+            continue
+        }
+        let start = at
+        while at < list.len(b) && b[at] > b' ' {
+            at += 1
+        }
+        let word = string.lossy_utf8(list.slice(b, start, at))
+        if word == "import" {
+            named = true
+        } else if named && word != "all" {
+            named = false
+            if !list.contains(out, word) {
+                list.push(mut out, take word)
+            }
+        } else if !list.contains(["module", "prelude", "public", "meta", "all"], word) {
+            break
+        }
+    }
+    take out
+}
+
+/// A path without its ending.
+fn stem(path: String, ending: String) -> String {
+    match std.string.strip_suffix(path, ending) {
+        Some(left) => clone(left),
+        None => clone(path),
+    }
+}
+
+/// `A.B` lives in `A/B.lean`. A name with an empty or odd part has no file.
+fn module_path(name: String) -> Option[String] {
+    let mut out = string.new()
+    for i in 0u64 .. string.byte_len(name) {
+        let c = string.as_bytes(name)[i]
+        if c == b'.' {
+            if i == 0 || i + 1 == string.byte_len(name) || string.as_bytes(name)[i - 1] == b'.' {
+                return None
+            }
+            string.push(mut out, "/")
+        } else if c == b'/' || c == b'\\' || c == 0 {
+            return None
+        } else {
+            string.push(mut out, string.lossy_utf8([c]))
+        }
+    }
+    if string.is_empty(out) {
+        None
+    } else {
+        Some("\(out).lean")
+    }
+}
+
+/// Orders files so that each comes after the ones it imports.
+fn import_order(files: List[LeanFile]) -> Result[List[LeanFile], String] {
+    let mut out: List[LeanFile] = list.new()
+    while list.len(out) < list.len(files) {
+        let before = list.len(out)
+        for file in files {
+            let mut ready = true
+            for done in out {
+                if done.path == file.path {
+                    ready = false
+                }
+            }
+            for name in lean_imports(file.text) {
+                let Some(path) = module_path(name) else {
+                    continue
+                }
+                let mut wanted = false
+                for other in files {
+                    wanted = wanted || other.path == path
+                }
+                for done in out {
+                    if done.path == path {
+                        wanted = false
+                    }
+                }
+                ready = ready && !wanted
+            }
+            if ready {
+                list.push(mut out, clone(file))
+            }
+        }
+        if list.len(out) == before {
+            return Error("These Lean files import each other in a circle.")
+        }
+    }
+    Ok(take out)
+}
+
+/// Where the first of these phrases that occurs starts.
+fn first_of(said: String, phrases: List[String]) -> Option[u64] {
+    for phrase in phrases {
+        if let Some(at) = std.string.find(said, 0, phrase) {
+            return Some(at)
+        }
+    }
+    None
+}
+
+/// The values the bit-level solver chose, in input order. An input it leaves out can be anything,
+/// so it becomes zero.
+fn solver_values(said: String, inputs: List[ProveInput]) -> Option[List[String]] {
+    let mut at = first_of(said, ["found a counterexample", "Consider the following assignment"])?
+    let mut values: List[String] = list.new()
+    for input in inputs {
+        list.push(
+            mut values,
+            if input.ty == "bool" {
+                "false"
+            } else {
+                "0"
+            },
+        )
+    }
+    while let Some((line, next)) = std.string.next_line(said, at) {
+        at = next
+        let Some((left, right)) = std.string.split_once(line, " = ") else {
+            continue
+        }
+        let Some(number) = std.string.strip_prefix(std.string.trim_ascii(left), "x") else {
+            continue
+        }
+        let Some(slot) = result.ok(std.int.parse_uint(number, 10)) else {
+            continue
+        }
+        if slot < list.len(inputs) {
+            values[slot] = solver_value(std.string.trim_ascii(right), inputs[slot].ty)?
+        }
+    }
+    Some(take values)
+}
+
+fn solver_value(said: String, ty: String) -> Option[String] {
+    if ty == "bool" {
+        return if said == "true" || said == "false" {
+            Some(clone(said))
+        } else {
+            None
+        }
+    }
+    let digits = match std.string.split_once(said, "#") {
+        Some((left, _)) => left,
+        None => view said,
+    }
+    if let Some(small) = std.string.strip_prefix(digits, "-") {
+        let _ = result.ok(std.int.parse_uint(small, 10))?
+        return Some(clone(digits))
+    }
+    let bits = result.ok(std.int.parse_uint(digits, 10))?
+    Some(
+        match ty {
+            "i8" if bits > 127 => "-\(256 - bits)",
+            "i16" if bits > 32767 => "-\(65536 - bits)",
+            "i32" if bits > 2147483647 => "-\(4294967296 - bits)",
+            "i64" if bits > 9223372036854775807 => "-\(18446744073709551615 - bits + 1)",
+            _ => "\(bits)",
+        },
+    )
+}
+
+fn assignment(inputs: List[ProveInput], values: List[String]) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(inputs) {
+        if i > 0 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, "\(inputs[i].name) = \(values[i])")
+    }
+    take out
+}
+
+/// The first lines of what Lean could not finish.
+fn left_over(said: String, inputs: List[ProveInput]) -> String {
+    let start = option.unwrap_or(first_of(said, ["unsolved goals", "error"]), 0)
+    let mut out = string.new()
+    let mut at = start
+    for _ in 0u64 .. 24 {
+        let Some((line, next)) = std.string.next_line(said, at) else {
+            break
+        }
+        string.push(mut out, line)
+        string.push(mut out, "\n")
+        at = next
+    }
+    if string.is_empty(out) {
+        return out
+    }
+    for i in 0u64 .. list.len(inputs) {
+        string.push(
+            mut out,
+            if i == 0 {
+                "Here "
+            } else {
+                ", "
+            },
+        )
+        string.push(mut out, "x\(i) is `\(inputs[i].name)`")
+    }
+    if !list.is_empty(inputs) {
+        string.push(mut out, ".")
+    }
+    take out
+}
+
+pub fn exit_status(reports: List[RuleReport]) -> u8 {
+    let mut status = if list.is_empty(reports) {
+        3u8
+    } else {
+        0u8
+    }
+    for report in reports {
+        match report.verdict {
+            Proved(..) => {},
+            RuleFalse(..) => return 1,
+            NotProved(..) | RuleRefused(..) => {
+                status = 3
+            },
+        }
+    }
+    status
+}

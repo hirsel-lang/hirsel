@@ -1,0 +1,217 @@
+/// The rules of a package in Lean, with the one reading of its sources they were made from.
+type Lean {
+    model: List[LeanFile],
+    rules: List[Candidate],
+    sources: Map[String, Bytes],
+    member: String,
+}
+
+fn proof_path(file: String) -> String {
+    "\(stem(file, ".hirsel")).proofs.lean"
+}
+
+/// How the source writes an input type the solver can search, or "" for any other.
+fn plain_type(ty: prove_translate.InputType) -> String {
+    if let IntInput(bits: bits, signed: signed) = ty {
+        return if signed {
+            "i\(bits)"
+        } else {
+            "u\(bits)"
+        }
+    }
+    if let BoolInput = ty {
+        return "bool"
+    }
+    ""
+}
+
+fn result_word(ty: prove_translate.InputType) -> String {
+    if let BoolInput = ty {
+        return "bool"
+    }
+    if let ResultInput(..) = ty {
+        return "result"
+    }
+    "unit"
+}
+
+fn lean_files(made: prove_translate.Translation) -> List[LeanFile] {
+    let mut files: List[LeanFile] = list.new()
+    for one in made.files {
+        list.push(mut files, LeanFile(path: clone(one.path), text: clone(one.text)))
+    }
+    take files
+}
+
+/// A proof file is one Lean file, so every rule it names has to be in the program it is compiled
+/// against. The rules that share one get their Lean together.
+fn share_proof_files(
+    m: source.syntax.Module,
+    c: check.Checked,
+    package: Dir,
+    rows: List[check.PackageRule],
+    mut rules: List[Candidate],
+) -> Result[(), String] waits {
+    let mut done: List[String] = list.new()
+    for i in 0u64 .. list.len(rules) {
+        let Translated(first) = view rules[i].lean else {
+            continue
+        }
+        let proof_file = clone(first.proof_file)
+        if list.contains(done, proof_file) {
+            continue
+        }
+        list.push(mut done, clone(proof_file))
+        let Some(text) = read_text(package, proof_file, 4194304)? else {
+            continue
+        }
+        let mut group: List[u64] = list.new()
+        let mut functions: List[u64] = list.new()
+        for k in i .. list.len(rules) {
+            if let Translated(other) = view rules[k].lean {
+                if other.proof_file == proof_file && names_word(text, other.rule) {
+                    list.push(mut group, k)
+                    list.push(mut functions, int.widen(rows[k].row))
+                }
+            }
+        }
+        if list.len(group) < 2 {
+            continue
+        }
+        let made = prove_translate.translate_together(m, c, functions)
+            ?=> |no| "\(proof_file): the rules it proves cannot share one program: \(no.message)"
+        for k in 0u64 .. list.len(group) {
+            let Translated(take shared) = clone(rules[group[k]].lean) else {
+                continue
+            }
+            if !made[k].kind.rule {
+                return Error("\(shared.name): its Lean statement does not say that the rule holds")
+            }
+            let mut rule = take shared
+            rule.refusals = made[k].kind.refusals
+            rule.files = lean_files(made[k])
+            rules[group[k]].lean = Translated(take rule)
+        }
+    }
+    Ok(())
+}
+
+fn beside(member: String, file: String) -> String {
+    match std.string.strip_prefix(file, "\(member)/") {
+        Some(inner) => clone(inner),
+        None => clone(file),
+    }
+}
+
+fn translated(
+    m: source.syntax.Module,
+    c: check.Checked,
+    row: check.PackageRule,
+    member: String,
+) -> Translation {
+    let made = match prove_translate.translate(m, c, int.widen(row.row)) {
+        Ok(take made) => take made,
+        Error(
+            no,
+        ) => return Untranslated(
+            construct: clone(no.construct),
+            file: beside(member, no.file),
+            line: no.line,
+            message: clone(no.message),
+        ),
+    }
+    let file = beside(member, row.file)
+    if !made.kind.rule {
+        return Untranslated(
+            construct: "rule",
+            file: file,
+            line: row.line,
+            message: "its Lean statement does not say that the rule holds",
+        )
+    }
+    let first: u64 = check.low(m.functions[int.widen(row.row)].params)
+    let mut inputs: List[ProveInput] = list.new()
+    for i in 0u64 .. list.len(made.inputs) {
+        list.push(
+            mut inputs,
+            ProveInput(
+                name: check.token_text(m, m.params[first + i].name),
+                ty: plain_type(made.inputs[i]),
+            ),
+        )
+    }
+    let name = check.def_path(m, int.widen(row.row))
+    let mut module_name = ""
+    std.string.join(mut module_name, row.module, "/")
+    Translated(ProveRule(
+        home: stem(name, "/\(row.name)"),
+        name: name,
+        module_name: take module_name,
+        rule: clone(row.name),
+        proof_file: proof_path(file),
+        file: file,
+        returns: result_word(made.result),
+        inputs: take inputs,
+        refusals: made.kind.refusals,
+        files: lean_files(made),
+        statement: clone(made.statement_name),
+        theorem: clone(made.proof_name),
+    ))
+}
+
+/// Reads and checks a package once, and translates each of its rules.
+fn translate_rules(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    package: Dir,
+    path: String,
+) -> Result[Lean, String] waits {
+    let (
+        raw,
+        member,
+        standard,
+    ) = compiler_flags_cli.capture_sources(d, t, launcher, path, compiler_flags_core.stored(None))?
+    let input = check.member_check_input(raw, member, standard)?
+    let mut next = check.source_reads(false)
+    let mut m = check.read_member(input, 67108864, check.source_reads(false), mut next)
+        ?=> |fault| driver_call.format_fault(input.text, input.units, clone(fault))
+    closed.compact_target(mut m, prepared_run.host_triple())
+        ?=> |_| "This machine has no `core.target`."
+    let c = check.check_entry(mut m, Some(check.eval_library_entry(input)))
+        ?=> |r| driver_call.format_refusal(m, r)
+    let mut rules: List[Candidate] = list.new()
+    let rows = check.package_rules(m, c, input.selected)
+    for row in rows {
+        list.push(
+            mut rules,
+            Candidate(
+                name: check.def_path(m, int.widen(row.row)),
+                rule: clone(row.name),
+                prove: row.kind == Prove,
+                lean: translated(m, c, row, member),
+            ),
+        )
+    }
+    share_proof_files(m, c, package, rows, mut rules)?
+    let mut model: List[LeanFile] = list.new()
+    for (name, data) in check.unpack_capture(prepared_run.embedded_lean_model())? {
+        let text = string.from_utf8(clone(data)) ?=> |_| "\(name) is not valid UTF-8"
+        list.push(mut model, LeanFile(path: clone(name), text: take text))
+    }
+    if list.is_empty(model) {
+        return Error(
+            "This hirsel was staged by one that had no Lean model to give it. Stage it once more with itself.",
+        )
+    }
+    Ok(Lean(
+        model: take model,
+        rules: take rules,
+        sources: check.unpack_capture(raw)?,
+        member: if string.is_empty(member) {
+            "."
+        } else {
+            member
+        },
+    ))
+}

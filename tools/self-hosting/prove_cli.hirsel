@@ -1,0 +1,601 @@
+/// One rule on its way to an answer.
+type Task {
+    at: u64,
+    rule: ProveRule,
+    files: List[LeanFile],
+    method: String,
+    key: String,
+    cached: bool,
+    proved: bool,
+    met: bool,
+    stuck: bool,
+    why: String,
+    left: String,
+}
+
+type Question {
+    task: u64,
+    slot: u64,
+    passing: bool,
+}
+
+const SAMPLE_WORDS: String = "generated inputs"
+
+fn option_value(
+    commands: List[table.Command],
+    request: parse.Request,
+    want: String,
+) -> Option[String] {
+    let cmd = view commands[request.command]
+    for opt in request.options {
+        if table.option_name(cmd, opt.option) == want {
+            return clone(opt.value)
+        }
+    }
+    None
+}
+
+/// The rules a command line asks for. Without a name that is every `@prove`. A name or a filter
+/// can also reach a `@rule`.
+fn select(
+    rules: List[Candidate],
+    exact: Option[String],
+    filter: Option[String],
+) -> Result[List[Candidate], String] {
+    let mut out: List[Candidate] = list.new()
+    for one in rules {
+        let wanted = if let Some(name) = view exact {
+            one.name == name || one.rule == name
+        } else if let Some(text) = view filter {
+            string.contains(one.name, text)
+        } else {
+            one.prove
+        }
+        if wanted {
+            list.push(mut out, clone(one))
+        }
+    }
+    if list.is_empty(out) {
+        return Error(
+            if let Some(name) = view exact {
+                "This package has no rule named `\(name)`."
+            } else if let Some(text) = view filter {
+                "No rule in this package has `\(text)` in its name."
+            } else {
+                "This package has no @prove rule."
+            },
+        )
+    }
+    if option.is_some(exact) && list.len(out) > 1 {
+        return Error("Several rules have that name. Use the full name, such as `\(out[0].name)`.")
+    }
+    Ok(take out)
+}
+
+fn names_word(text: String, word: String) -> bool {
+    let b = string.as_bytes(text)
+    let mut at = 0u64
+    while let Some(found) = std.string.find(text, at, word) {
+        let end = found + string.byte_len(word)
+        if (found == 0 || !ident_byte(b[found - 1]))
+            && (end == list.len(b) || !ident_byte(b[end])) {
+            return true
+        }
+        at = end
+    }
+    false
+}
+
+fn ident_byte(c: u8) -> bool {
+    c >= b'a' && c <= b'z'
+        || c >= b'A' && c <= b'Z'
+        || c >= b'0' && c <= b'9'
+        || c == b'_'
+        || c == b'\''
+}
+
+/// The proof somebody wrote for a rule, with the files it imports from beside it, in the order
+/// Lean needs them. `None` when the file does not mention the rule.
+fn hand_proof(package: Dir, rule: ProveRule) -> Result[Option[List[LeanFile]], String] waits {
+    let Some(text) = read_text(package, clone(rule.proof_file), 4194304)? else {
+        return Ok(None)
+    }
+    if !names_word(text, rule.rule) {
+        return Ok(None)
+    }
+    let mut home = string.new()
+    if let Some(parent) = std.path.parent(rule.proof_file) {
+        home = clone(parent)
+    }
+    let mut files: List[LeanFile] = [LeanFile(path: "\(MAIN_PROOF).lean", text: take text)]
+    let mut at = 0u64
+    while at < list.len(files) {
+        for name in lean_imports(files[at].text) {
+            let Some(path) = module_path(name) else {
+                return Error("Lean cannot import `\(name)`.")
+            }
+            let mut known = false
+            for file in files {
+                known = known || file.path == path
+            }
+            if known || name == "Hirsel" || string.starts_with(name, "Hirsel.") {
+                continue
+            }
+            let beside = if string.is_empty(home) {
+                clone(path)
+            } else {
+                "\(home)/\(path)"
+            }
+            if let Some(more) = read_text(package, beside, 4194304)? {
+                if string.starts_with(name, "Hirsel") {
+                    return Error("\(path) uses a name that Hirsel keeps for its own files.")
+                }
+                list.push(mut files, LeanFile(path: take path, text: take more))
+            }
+        }
+        at += 1
+        if at > 256 {
+            return Error("The proof file imports too many files.")
+        }
+    }
+    Ok(Some(import_order(files)?))
+}
+
+fn write_lean(out: Dir, model: List[LeanFile], rules: List[ProveRule]) -> Result[(), String] waits {
+    for rule in rules {
+        let home = "\(rule.module_name)/\(rule.rule)"
+        for file in model {
+            write_text(out, "\(home)/\(file.path)", file.text)?
+        }
+        for file in rule.files {
+            write_text(out, "\(home)/\(file.path)", file.text)?
+        }
+    }
+    Ok(())
+}
+
+/// Writes a copy of the package, so a rule can be run without touching the user's files. Names
+/// that start with `@` stand for stored packages, which `hirsel test` finds in the cache.
+fn copy_package(lean: Lean, work: Dir, work_abs: String) -> Result[(Dir, String), String] waits {
+    for (name, body) in lean.sources {
+        if string.starts_with(name, "@") {
+            continue
+        }
+        if let Some(parent) = std.path.parent(name) {
+            if !string.is_empty(parent) {
+                make_dirs(work, "real/\(parent)")?
+            }
+        } else {
+            make_dirs(work, "real")?
+        }
+        std.file.write(work, "real/\(name)", body) ?=> |_| "Cannot write a copy of \(name)."
+    }
+    let dir = prepared_run.writable_dir("\(work_abs)/real")
+        ?=> |_| "Cannot open the copy of the package."
+    Ok((dir, clone(lean.member)))
+}
+
+fn searchable(rule: ProveRule) -> bool {
+    for input in rule.inputs {
+        if input.ty != "bool" && !is_integer(input.ty) {
+            return false
+        }
+    }
+    !list.is_empty(rule.inputs)
+}
+
+/// Looks for a failing input of each stuck rule, and for one real input of each rule that has
+/// not met its conditions yet. The solver only suggests. The real rule decides.
+fn search_inputs(
+    launcher: prepared_run.Launcher,
+    shop: Shop,
+    real: (Dir, String),
+    model: List[LeanFile],
+    mut tasks: List[Task],
+    slots: List[u64],
+    mut verdicts: List[Option[Verdict]],
+) -> Result[(), String] waits {
+    let mut asked: List[Question] = list.new()
+    let mut texts: List[(u64, String)] = list.new()
+    for slot in 0u64 .. list.len(slots) {
+        let task = view tasks[slots[slot]]
+        if !searchable(task.rule) || !(task.stuck || task.proved) {
+            continue
+        }
+        for passing in [false, true] {
+            let wanted = if passing {
+                !task.met
+            } else {
+                task.stuck
+            }
+            if wanted {
+                list.push(mut asked, Question(task: slots[slot], slot: slot, passing: passing))
+                list.push(mut texts, (slot, search(task.rule, model, passing)))
+            }
+        }
+    }
+    let said = ask_lean(shop, texts)?
+    let mut cases: List[RealCase] = list.new()
+    let mut from: List[Question] = list.new()
+    let mut chosen: List[List[String]] = list.new()
+    for i in 0u64 .. list.len(asked) {
+        let one = view asked[i]
+        if said[i].status == 0 && !said[i].late {
+            if one.passing {
+                tasks[one.task].proved = false
+                tasks[one.task].stuck = false
+                tasks[one.task].why = "nothing satisfies its conditions"
+                tasks[one.task]
+                    .left = "Lean's solver found no input that every `given` lets through."
+            }
+            continue
+        }
+        let rule = clone(tasks[one.task].rule)
+        if let Some(values) = solver_values(said[i].said, rule.inputs) {
+            let mut tys: List[String] = list.new()
+            for input in rule.inputs {
+                list.push(mut tys, clone(input.ty))
+            }
+            list.push(
+                mut cases,
+                RealCase(
+                    home: clone(rule.home),
+                    file: clone(rule.file),
+                    rule: clone(rule.rule),
+                    returns: clone(rule.returns),
+                    tys: take tys,
+                    values: clone(values),
+                ),
+            )
+            list.push(mut from, clone(one))
+            list.push(mut chosen, clone(values))
+        }
+    }
+    let answers = real_cases(launcher, real.0, real.1, cases)?
+    let mut doubts: List[(u64, String)] = list.new()
+    let mut doubted: List[u64] = list.new()
+    for i in 0u64 .. list.len(answers) {
+        let at = from[i].task
+        match answers[i] {
+            Fails(_) => {
+                verdicts[
+                    tasks[at].at
+                ] = Some(RuleFalse(
+                    input: assignment(tasks[at].rule.inputs, chosen[i]),
+                    found_by: "the solver, and the real rule fails on it too",
+                ))
+            },
+            Holds => {
+                tasks[at].met = true
+                if !from[i].passing {
+                    list.push(mut doubts, (from[i].slot, disagreement(tasks[at].rule, chosen[i])))
+                    list.push(mut doubted, i)
+                }
+            },
+            Excused => {},
+            NoAnswer(why) => {
+                tasks[at]
+                    .left = "\(tasks[at].left)\nAn input the solver suggested could not be run: \(why)"
+            },
+        }
+    }
+    let checked = ask_lean(shop, doubts)?
+    for k in 0u64 .. list.len(checked) {
+        if checked[k].status == 0 && !checked[k].late {
+            let i = doubted[k]
+            let at = from[i].task
+            tasks[at].stuck = false
+            tasks[at]
+                .why =
+                "the translation is wrong: Lean says the rule fails for an input on which the real rule passes. This is a Hirsel bug"
+            tasks[at].left = assignment(tasks[at].rule.inputs, chosen[i])
+        }
+    }
+    Ok(())
+}
+
+fn task_verdict(task: Task) -> Verdict {
+    if task.proved && task.met {
+        return Proved(cached: task.cached, method: clone(task.method))
+    }
+    if task.proved {
+        return NotProved(
+            reason: "nothing satisfies its conditions",
+            remaining: "No real input that every `given` lets through was found.",
+            proof_file: "",
+        )
+    }
+    NotProved(
+        reason: clone(task.why),
+        remaining: clone(task.left),
+        proof_file: if task.stuck {
+            clone(task.rule.proof_file)
+        } else {
+            ""
+        },
+    )
+}
+
+fn prove_tasks(
+    launcher: prepared_run.Launcher,
+    real: (Dir, String),
+    work: Dir,
+    work_abs: String,
+    model: List[LeanFile],
+    mut tasks: List[Task],
+    mut verdicts: List[Option[Verdict]],
+) -> Result[(), String] waits {
+    let mut slots: List[u64] = list.new()
+    let mut rules: List[ProveRule] = list.new()
+    for i in 0u64 .. list.len(tasks) {
+        if !(tasks[i].proved && tasks[i].met) {
+            list.push(mut slots, i)
+            list.push(mut rules, clone(tasks[i].rule))
+        }
+    }
+    if list.is_empty(slots) {
+        return Ok(())
+    }
+    let shop = open_shop(launcher, find_pack(launcher)?, work, work_abs, model)?
+    let bases = base_exports(shop, rules)?
+    let mut tries: List[ProofTry] = list.new()
+    for slot in 0u64 .. list.len(slots) {
+        let at = slots[slot]
+        if tasks[at].proved {
+            continue
+        }
+        match bases[slot] {
+            Error(why) => {
+                tasks[at].why = clone(why)
+            },
+            Ok(base) => if tasks[at].method == AUTOMATIC && !shop.automatic {
+                tasks[at].why = "the automatic proof does not fit this Lean model"
+            } else {
+                list.push(
+                    mut tries,
+                    ProofTry(slot: slot, base: clone(base), files: clone(tasks[at].files)),
+                )
+            },
+        }
+    }
+    let attempts = check_proofs(shop, rules, tries)?
+    for i in 0u64 .. list.len(attempts) {
+        let at = slots[tries[i].slot]
+        match attempts[i] {
+            Accepted => {
+                tasks[at].proved = true
+                save_proof(launcher, tasks[at].key, tasks[at].method)
+            },
+            Stuck(said) => {
+                tasks[at].stuck = true
+                tasks[at].why = if tasks[at].method == AUTOMATIC {
+                    "the automatic proof did not finish"
+                } else {
+                    "the proof file does not prove it"
+                }
+                tasks[at].left = left_over(said, tasks[at].rule.inputs)
+            },
+            Rejected(why) => {
+                tasks[at].why = "the proof does not count: \(why)"
+            },
+        }
+    }
+    if shop.automatic {
+        search_inputs(launcher, shop, real, model, mut tasks, slots, mut verdicts)?
+    }
+    Ok(())
+}
+
+const AUTOMATIC: String = "automatic proof"
+
+fn find_run(runs: List[RealRun], name: String) -> Option[RealRun] {
+    for run in runs {
+        if run.definition == name {
+            return Some(clone(run))
+        }
+    }
+    None
+}
+
+fn prove_selected(
+    launcher: prepared_run.Launcher,
+    package: Dir,
+    work: Dir,
+    work_abs: String,
+    lean: Lean,
+    selected: List[Candidate],
+) -> Result[List[RuleReport], String] waits {
+    let model = view lean.model
+    let real = copy_package(lean, work, work_abs)?
+    let mut picks: List[String] = list.new()
+    for one in selected {
+        list.push(mut picks, "--exact")
+        list.push(mut picks, clone(one.name))
+    }
+    let runs = real_runs(launcher, real.0, real.1, picks)?
+    let mut verdicts: List[Option[Verdict]] = list.new()
+    let mut tasks: List[Task] = list.new()
+    let pins = recheck.installed_lean_pins()
+    for i in 0u64 .. list.len(selected) {
+        let Some(run) = find_run(runs, selected[i].name) else {
+            return Error("`hirsel test` did not run \(selected[i].name).")
+        }
+        list.push(mut verdicts, None)
+        if !run.passed {
+            verdicts[i] = Some(RuleFalse(input: clone(run.detail), found_by: SAMPLE_WORDS))
+            continue
+        }
+        match selected[i].lean {
+            Untranslated(construct, file, line, message) => {
+                verdicts[
+                    i
+                ] = Some(RuleRefused(
+                    construct: clone(construct),
+                    file: clone(file),
+                    line: line,
+                    message: clone(message),
+                ))
+            },
+            Translated(rule) => {
+                let written = hand_proof(package, rule)?
+                let method = if option.is_some(written) {
+                    clone(rule.proof_file)
+                } else {
+                    clone(AUTOMATIC)
+                }
+                let files = match written {
+                    Some(files) => clone(files),
+                    None => [LeanFile(path: "\(MAIN_PROOF).lean", text: recipe(rule, model))],
+                }
+                let mut keyed = clone(files)
+                if method == AUTOMATIC {
+                    list.push(mut keyed, LeanFile(path: "HirselAuto.lean", text: recipe_library()))
+                }
+                let key = proof_key(
+                    rule,
+                    model,
+                    keyed,
+                    [clone(PACK_SHA256), clone(pins.checker_sha256)],
+                    pins.allowed_axioms,
+                )
+                let saved = saved_proof(launcher, key)
+                list.push(
+                    mut tasks,
+                    Task(
+                        at: i,
+                        rule: clone(rule),
+                        files: take files,
+                        method: option.unwrap_or(clone(saved), take method),
+                        key: take key,
+                        cached: option.is_some(saved),
+                        proved: option.is_some(saved),
+                        met: run.tried,
+                        stuck: false,
+                        why: "",
+                        left: "",
+                    ),
+                )
+            },
+        }
+    }
+    prove_tasks(launcher, real, work, work_abs, model, mut tasks, mut verdicts)?
+    for task in tasks {
+        if option.is_none(verdicts[task.at]) {
+            verdicts[task.at] = Some(task_verdict(task))
+        }
+    }
+    let mut out: List[RuleReport] = list.new()
+    for i in 0u64 .. list.len(selected) {
+        let Some(verdict) = view verdicts[i] else {
+            return Error("\(selected[i].name) got no answer.")
+        }
+        list.push(mut out, RuleReport(name: clone(selected[i].name), verdict: clone(verdict)))
+    }
+    Ok(take out)
+}
+
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let json = parse.has_option(commands, request, "--json")
+    let exact = option_value(commands, request, "--exact")
+    let filter = option_value(commands, request, "--filter")
+    if option.is_some(exact) && option.is_some(filter) {
+        return render_failure(2, "Use --exact or --filter, not both.", json)
+    }
+    let path = option.unwrap_or(clone(request.positional), ".")
+    let Ok(home) = app_cli.whole_path(path) else {
+        return render_failure(2, "There is no directory \(path).", json)
+    }
+    let Ok(package) = prepared_run.writable_dir(clone(home)) else {
+        return render_failure(2, "Cannot open the directory \(path).", json)
+    }
+    if let Error(_) = host.stat(package, "hirsel.hdata") {
+        return render_failure(2, "\(path) is not a package: it has no hirsel.hdata.", json)
+    }
+    let lean = match translate_rules(d, t, launcher, package, path) {
+        Ok(take lean) => take lean,
+        Error(why) => return render_failure(3, why, json),
+    }
+    let selected = match select(lean.rules, exact, filter) {
+        Ok(take rules) => take rules,
+        Error(why) => return render_failure(2, why, json),
+    }
+    let mut rules: List[ProveRule] = list.new()
+    let mut refused: List[RuleReport] = list.new()
+    for one in selected {
+        match one.lean {
+            Translated(rule) => list.push(mut rules, clone(rule)),
+            Untranslated(
+                construct,
+                file,
+                line,
+                message,
+            ) => list.push(
+                mut refused,
+                RuleReport(
+                    name: clone(one.name),
+                    verdict: RuleRefused(
+                        construct: clone(construct),
+                        file: clone(file),
+                        line: line,
+                        message: clone(message),
+                    ),
+                ),
+            ),
+        }
+    }
+    let written = option_value(commands, request, "--write")
+    let target = option.unwrap_or(clone(written), "\(home)/target/prove/lean")
+    if let Error(why) = write_out(target, option.is_some(written), package, lean.model, rules) {
+        return render_failure(
+            if option.is_some(written) {
+                2
+            } else {
+                3
+            },
+            why,
+            json,
+        )
+    }
+    if option.is_some(written) {
+        if !list.is_empty(refused) {
+            return render_reports(refused, [], json)
+        }
+        return render_written(target, list.len(rules), json)
+    }
+    let run = "target/prove/run-\(prepared_run.now_ns())"
+    if let Error(why) = make_dirs(package, clone(run)) {
+        return render_failure(3, why, json)
+    }
+    let work_abs = "\(home)/\(run)"
+    let answer = match prepared_run.writable_dir(clone(work_abs)) {
+        Ok(work) => prove_selected(launcher, package, work, work_abs, lean, selected),
+        Error(_) => Error("Cannot open target/prove."),
+    }
+    let _ = std.dir.remove_all(package, run)
+    match answer {
+        Ok(reports) => render_reports(reports, [], json),
+        Error(why) => render_failure(3, why, json),
+    }
+}
+
+fn write_out(
+    target: String,
+    asked: bool,
+    package: Dir,
+    model: List[LeanFile],
+    rules: List[ProveRule],
+) -> Result[(), String] waits {
+    if !asked {
+        make_dirs(package, "target/prove/lean")?
+        let dir = host.open_dir(package, "target/prove/lean")
+            ?=> |_| "Cannot open target/prove/lean."
+        return write_lean(dir, model, rules)
+    }
+    write_lean(out_dir(target)?, model, rules)
+}
