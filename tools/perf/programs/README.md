@@ -19,7 +19,7 @@ to `WORK/found`.
 cp -r tools/perf/programs/saved DIR
 cd DIR
 ./programs "$HIRSEL" work dev,release,sim,wasm32,clang,gcc,rustc draw 0 64
-./programs "$HIRSEL" work dev,release,sim replay saved
+./programs "$HIRSEL" work dev,release,sim,wasm32 replay saved
 ```
 
 `draw FROM COUNT MINUTES LEAST` stops after `MINUTES` and fails if it compared fewer
