@@ -1051,6 +1051,40 @@ fn is_reject_abort(causes: Causes) -> bool {
     false
 }
 
+fn given_abort() -> Never noalloc {
+    fail("")
+}
+
+fn given_stop_site() -> Site {
+    if let Ok(Error(causes)) = isolate(
+        fn() {
+            given_abort()
+        },
+    ) {
+        for cause in causes {
+            return cause.site
+        }
+    }
+    fail("prop: could not read given stop site")
+}
+
+fn is_given_abort(causes: Causes) -> bool {
+    for cause in causes {
+        if let Fail(_) = cause.kind {
+            return cause.site == given_stop_site()
+        }
+        return false
+    }
+    false
+}
+
+/// Discards the current case when `cond` is false. Allowed only directly in a `@rule` or `@prove` body.
+pub fn given(cond: bool) noalloc {
+    if !cond {
+        given_abort()
+    }
+}
+
 fn encode_rejected_tape(tape: List[Choice]) -> String {
     let mut data: Bytes = list.new()
     bytebuf.append_uleb(mut data, list.len(tape))
@@ -1135,7 +1169,9 @@ fn generate[T](
     }
 }
 
-fn case_failure[T](cfg: Config, v: T, law: own fn(T) -> Result[(), String]) -> Option[FailureInfo] {
+type CaseOutcome = CasePassed | CaseDiscarded | CaseFailed(FailureInfo)
+
+fn run_case[T](cfg: Config, v: T, law: own fn(T) -> Result[(), String]) -> CaseOutcome {
     let run = bound bytes cfg.case_bytes {
         isolate(
             fn() -> Result[Result[(), String], OutOfTime] {
@@ -1147,11 +1183,15 @@ fn case_failure[T](cfg: Config, v: T, law: own fn(T) -> Result[(), String]) -> O
     }
     match take run {
         Error(_) => config_bytes(cfg.case_bytes),
-        Ok(Error(_)) => Some(failure_info(ByteCapacity, "Capacity")),
-        Ok(Ok(Error(causes))) => Some(cause_failure(causes)),
-        Ok(Ok(Ok(Error(_)))) => Some(failure_info(TimedOut, "OutOfTime")),
-        Ok(Ok(Ok(Ok(Error(text))))) => Some(failure_info(Returned, text)),
-        Ok(Ok(Ok(Ok(Ok(()))))) => None,
+        Ok(Error(_)) => CaseFailed(failure_info(ByteCapacity, "Capacity")),
+        Ok(Ok(Error(causes))) => if is_given_abort(causes) {
+            CaseDiscarded
+        } else {
+            CaseFailed(cause_failure(causes))
+        },
+        Ok(Ok(Ok(Error(_)))) => CaseFailed(failure_info(TimedOut, "OutOfTime")),
+        Ok(Ok(Ok(Ok(Error(text))))) => CaseFailed(failure_info(Returned, text)),
+        Ok(Ok(Ok(Ok(Ok(()))))) => CasePassed,
     }
 }
 
@@ -1229,7 +1269,7 @@ fn pure_candidate[T](
     if s.invalid || s.overrun {
         return None
     }
-    let Some(take info) = case_failure(cfg, value, law) else {
+    let CaseFailed(take info) = run_case(cfg, value, law) else {
         return None
     }
     Some(counterexample(take s, take info, label))
@@ -1331,9 +1371,9 @@ fn replay_result[T](
     g: Gen[T],
     index: u64,
     take s: Source,
-    take failure: Option[FailureInfo],
+    take outcome: CaseOutcome,
 ) -> Outcome {
-    let Some(take info) = take failure else {
+    let CaseFailed(take info) = take outcome else {
         fail("prop: replay token no longer fails")
     }
     let (repaired, unused) = replay_changes(s)
@@ -1356,7 +1396,7 @@ fn search_labeled[T](
 ) -> Outcome {
     if let Some(text) = c.replay {
         let (index, take value, take s) = replay_draw(c, g, text)
-        return replay_result(c, g, index, take s, case_failure(c, value, law))
+        return replay_result(c, g, index, take s, run_case(c, value, law))
     }
     let empty: Option[List[u64]] = None
     let mut cases: u64 = 0
@@ -1388,23 +1428,37 @@ fn search_labeled[T](
                         return GaveUp(cases, rejected)
                     }
                 } else {
-                    cases += 1
-                    if let Some(take info) = case_failure(c, value, law) {
-                        if eligible {
-                            coverage_event("", COVERAGE_DISCARD)
-                        }
-                        let shrink = shrink_case(
-                            c,
-                            g,
-                            law,
-                            index,
-                            counterexample(take s, take info, label),
-                            label,
-                        )
-                        return Falsified(shrunk_found(c, g, index, cases, take shrink))
-                    }
-                    if eligible {
-                        coverage_event("", COVERAGE_PASS)
+                    match run_case(c, value, law) {
+                        CasePassed => {
+                            cases += 1
+                            if eligible {
+                                coverage_event("", COVERAGE_PASS)
+                            }
+                        },
+                        CaseDiscarded => {
+                            if eligible {
+                                coverage_event("", COVERAGE_DISCARD)
+                            }
+                            rejected += 1
+                            if rejected > c.max_rejects {
+                                return GaveUp(cases, rejected)
+                            }
+                        },
+                        CaseFailed(take info) => {
+                            cases += 1
+                            if eligible {
+                                coverage_event("", COVERAGE_DISCARD)
+                            }
+                            let shrink = shrink_case(
+                                c,
+                                g,
+                                law,
+                                index,
+                                counterexample(take s, take info, label),
+                                label,
+                            )
+                            return Falsified(shrunk_found(c, g, index, cases, take shrink))
+                        },
                     }
                 }
             },
@@ -1506,16 +1560,24 @@ pub fn all[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> All
                 if s.invalid {
                     discarded += 1
                 } else {
-                    run += 1
-                    if let Some(take info) = case_failure(c, value, law) {
-                        return Falsified(found(
-                            c,
-                            g,
-                            index,
-                            run,
-                            0,
-                            counterexample(take s, take info, None),
-                        ))
+                    match run_case(c, value, law) {
+                        CasePassed => {
+                            run += 1
+                        },
+                        CaseDiscarded => {
+                            discarded += 1
+                        },
+                        CaseFailed(take info) => {
+                            run += 1
+                            return Falsified(found(
+                                c,
+                                g,
+                                index,
+                                run,
+                                0,
+                                counterexample(take s, take info, None),
+                            ))
+                        },
                     }
                 }
                 let Some(take next) = next_prefix(s.tape) else {
@@ -1918,7 +1980,7 @@ pub fn check_corpus[T](
     }
     let (take cfg, take saved, take bounds) = corpus_replay(input, c, key)
     let (take value, take s) = corpus_draw(cfg, g, saved, bounds)
-    let Some(take info) = case_failure(cfg, value, law) else {
+    let CaseFailed(take info) = run_case(cfg, value, law) else {
         corpus_stale()
     }
     corpus_report(

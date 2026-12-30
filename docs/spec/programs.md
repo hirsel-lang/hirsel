@@ -310,7 +310,23 @@ raising it misses every pass of the domain. Missing or damaged evidence requires
 A complete execution that contradicts this host's own pass records both observations
 locally, and the key stays disputed across pack eviction and re-download. One that
 contradicts a received pass records them under that tester, and only that tester's
-pass of the key stops serving. A test function can be named, called or taken as a value only by
+pass of the key stops serving. A function marked `@rule` or `@prove` is a test function that `hirsel test` runs on
+generated inputs. It takes no type parameters and may not wait; every parameter is a plain
+input whose type satisfies `readable + buildable` (no capabilities, `mut` or `take`). It
+returns `bool`, `()` or `Result[(), E]` for any `E`; returning `false`, returning `Error`,
+or raising any failure breaks the rule. The declaring package must depend on `std`.
+Without arguments, inputs come from `std.prop.any` under `std.prop.config()`; opaque types
+are built through their own validator (`finish` returns `None` when it refuses). `@rule(gen)`
+names a zero-argument function returning `std.prop.Gen` for the rule's input type (a single
+parameter's type, `()` for none, or a tuple for several), and `@rule(gen, config)` also
+names a `std.prop.Config` function or constant; `@prove` takes the same forms. Inside a
+rule's own body—never in a closure or another function it calls—`std.prop.given(cond)`
+discards the current input when `cond` is `false` so it does not count as a pass or
+failure; shrinking keeps only inputs that count. A failure names each input (`names = 65,
+bit = 1`). When too few cases count, a `@rule` fails; a `@prove` rule reports
+`no input tried` and does not fail. Pass reuse works as for a pure `@test`.
+
+A test function can be named, called or taken as a value only by
 another test function, and a value so taken may be passed on and called anywhere, as any function value;
 otherwise it is an ordinary function of its module (PROG-2), so it may call that module's
 private functions.
@@ -400,6 +416,15 @@ fn each[T]() -> Result[(), ()] { Ok(()) }                     // refused: PROG-4
 ```hirsel
 @test
 fn named(argv: Args) -> Result[(), ()] { Ok(()) }             // refused: PROG-4, Args is not a capability
+```
+```hirsel
+@rule
+fn adds_commute(a: u64, b: u64) -> bool { int.wrapping_add(a, b) == int.wrapping_add(b, a) }
+@prove
+fn strictly_positive(x: i64) -> bool {
+    std.prop.given(x > 0)
+    x >= 1
+}
 ```
 
 ### PROG-5: Code identity

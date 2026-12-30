@@ -446,7 +446,7 @@ or `match` subject cannot end in an unparenthesized block. The rule covers the s
 a guard after `&&`, which may end in a block. `for` patterns, `let` patterns
 without `else`, and `let`-condition patterns are checked for refutability after parsing
 ([LANG-17](language.md#lang-17-match)). An attribute applies only to its own target:
-`@test`, `@codec_value`, and `@private_kernel` to a function, `@compact` to a `type` that is neither `resource` nor `scoped`; a repeated
+`@test`, `@rule`, `@rule(gen)`, `@rule(gen, config)`, `@prove`, `@prove(gen)`, `@prove(gen, config)`, `@codec_value`, and `@private_kernel` to a function, `@compact` to a `type` that is neither `resource` nor `scoped`; a repeated
 attribute is refused by [LANG-7](language.md#lang-7-names), and an attribute on another item, a representation keyword on an alias,
 and `drop` on a declaration that is not `resource` are refused. In `bytes size: u64`, the mark
 declares `size` to be a byte count and the caller writes `bytes e`. In `bytes: u64`, LANG-2

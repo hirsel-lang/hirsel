@@ -259,7 +259,7 @@ partial proof, a sample, a recorded verdict or an unchecked certificate admits n
 verdict allows or refuses that code. It chooses none, and changes no acceptance,
 program-visible value, semantic revision, grant or replay, and a build that names no selection
 makes no such check. *v1:* LANG-2, LANG-5, PROG-6, SEM-8, MEM-28, MEM-30,
-CAP-9. "Contracts and facts" stays under "Not in v1".
+CAP-9. "Contracts and facts" stays under "Not in v1". A `@rule` or `@prove` declaration is a test function, not a contract on another function.
 
 **R29 (the closed cause list).** [FAIL-2](failure.md#fail-2-causes) owns the list of
 `CauseKind` cases. No later version adds, removes or changes a case. A later refusal
