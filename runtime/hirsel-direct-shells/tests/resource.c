@@ -23,6 +23,15 @@ static Word call(Word ctx, uint8_t mode, Word *args) {
     return r.value;
 }
 
+// A finalizer keeps seven words in its caller's frame from its begin to its end.
+static Word begin(Word ctx, Word p, Word slot[7]) {
+    return call(ctx, 2, (Word[]){p, (Word)slot});
+}
+
+static Word end(Word ctx, Word p, Word slot[7]) {
+    return call(ctx, 3, (Word[]){p, (Word)slot});
+}
+
 static void denied(Word ctx, Word handle, uint8_t mode, Word *args) {
     Outcome r = hirsel_core_host_io(ctx, 239, handle, args, mode, 7);
     assert(r.error == 1 && !r.value && !r.written && !r.status && !r.kind);
@@ -34,6 +43,7 @@ static void room(Word ctx, Word n) {
 }
 
 static void resource(Word ctx) {
+    Word slot[7];
     Word args[] = {16, 64, 24, 64};
     assert(hirsel_core_limit_enter(ctx, 119).ptr);
     Outcome r = hirsel_core_host_io(ctx, 239, 0, args, 0, 7);
@@ -46,10 +56,10 @@ static void resource(Word ctx) {
     assert(p && !(p & 63));
     memset((void *)p, 42, 16);
     room(ctx, 8);
-    assert(!call(ctx, 2, &p));
+    assert(!begin(ctx, p, slot));
     room(ctx, 64);
     assert(((uint8_t *)p)[15] == 42);
-    assert(!call(ctx, 3, &p));
+    assert(!end(ctx, p, slot));
     room(ctx, 72);
     assert(!call(ctx, 1, (Word[]){p, 24}));
     room(ctx, 128);
@@ -62,6 +72,7 @@ static void resource(Word ctx) {
 }
 
 static void zero_grant_lifecycle(Word ctx) {
+    Word slot[7];
     Word small[] = {24, 8, 24, 0};
     Word aligned[] = {16, 64, 24, 0};
     Word large[] = {200, 8, 200, 0};
@@ -72,7 +83,7 @@ static void zero_grant_lifecycle(Word ctx) {
     assert(p && !(p & 7));
     memset((void *)p, 77, 24);
     room(ctx, 512 - 56);
-    assert(!call(ctx, 2, &p));
+    assert(!begin(ctx, p, slot));
     room(ctx, 0);
     Grant inner = hirsel_core_byte_grant(ctx, 1);
     Grant outer_inside = hirsel_core_byte_grant(ctx, 0);
@@ -82,16 +93,16 @@ static void zero_grant_lifecycle(Word ctx) {
     room(ctx, 0);
     hirsel_core_limit_exit(ctx);
     assert(((uint8_t *)p)[23] == 77);
-    assert(!call(ctx, 3, &p));
+    assert(!end(ctx, p, slot));
     room(ctx, 512 - 56);
     assert(!call(ctx, 1, (Word[]){p, 24}));
     room(ctx, 512);
 
     p = call(ctx, 0, aligned);
     assert(p && !(p & 63));
-    assert(!call(ctx, 2, &p));
+    assert(!begin(ctx, p, slot));
     room(ctx, 0);
-    assert(!call(ctx, 3, &p));
+    assert(!end(ctx, p, slot));
     assert(!call(ctx, 1, (Word[]){p, 24}));
     room(ctx, 512);
 
@@ -131,6 +142,7 @@ static uint8_t produce_and_wait(Word ctx, Word *out, Word *in) {
 }
 
 static void cross_fiber_refunds(Word ctx) {
+    Word slot[7];
     assert(hirsel_core_limit_enter(ctx, 16384).ptr);
     Channel ch = hirsel_core_channel_new(ctx, 4, (Value){8, 8, 8, 0}, 7);
     Channel gate = hirsel_core_channel_new(ctx, 1, (Value){8, 8, 8, 0}, 7);
@@ -145,8 +157,8 @@ static void cross_fiber_refunds(Word ctx) {
     Transfer r0 = hirsel_core_receive(ctx, ch.receiver, &p0, 7);
     Transfer r1 = hirsel_core_receive(ctx, ch.receiver, &p1, 7);
     assert(r0.kind == 1 && !r0.status && r1.kind == 1 && !r1.status);
-    assert(!call(ctx, 2, &p0) && !call(ctx, 3, &p0) && !call(ctx, 1, (Word[]){p0, 24}));
-    assert(!call(ctx, 2, &p1) && !call(ctx, 3, &p1) && !call(ctx, 1, (Word[]){p1, 24}));
+    assert(!begin(ctx, p0, slot) && !end(ctx, p0, slot) && !call(ctx, 1, (Word[]){p0, 24}));
+    assert(!begin(ctx, p1, slot) && !end(ctx, p1, slot) && !call(ctx, 1, (Word[]){p1, 24}));
     Transfer g = hirsel_core_send(ctx, gate.sender, &go, 7);
     assert(g.kind == 1 && !g.status);
     Join j1 = hirsel_core_join(ctx, s1.task, &res, 7);
@@ -161,8 +173,8 @@ static void cross_fiber_refunds(Word ctx) {
     r0 = hirsel_core_receive(ctx, ch.receiver, &p0, 7);
     r1 = hirsel_core_receive(ctx, ch.receiver, &p1, 7);
     assert(r0.kind == 1 && !r0.status && r1.kind == 1 && !r1.status);
-    assert(!call(ctx, 2, &p0) && !call(ctx, 3, &p0) && !call(ctx, 1, (Word[]){p0, 24}));
-    assert(!call(ctx, 2, &p1) && !call(ctx, 3, &p1) && !call(ctx, 1, (Word[]){p1, 24}));
+    assert(!begin(ctx, p0, slot) && !end(ctx, p0, slot) && !call(ctx, 1, (Word[]){p0, 24}));
+    assert(!begin(ctx, p1, slot) && !end(ctx, p1, slot) && !call(ctx, 1, (Word[]){p1, 24}));
 
     hirsel_core_sender_drop(ch.sender);
     assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
