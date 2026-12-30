@@ -374,125 +374,79 @@ fn save_new_inline[Event: inert + shareable + send](
     slot
 }
 
-// A put of the width the row already has, to a row a read or the point index placed, in a draft
-// with no layer or index to consult: everything but the encoding is known before a byte is written.
-type HotPut: plain {
-    place: page_layout.PointPlace,
-    stamp: u64,
-    resident: u64,
-    frame: Option[u64],
-    ids: u64,
-    start: u64,
-    prior: u32,
-    slot: u64,
-    descends: bool
-}
-
+// Take a put whose `size` value bytes already end the arena at `start`, when it keeps the width of
+// a row a read or the point index placed and the draft has no layer or index to consult. Any other
+// put gets its key back, and nothing but those bytes has changed.
 fn hot_put[Event: inert + shareable + send](
-    tx: TxState[Event],
-    key: Bytes,
-    size: u64,
-) -> Option[HotPut] {
-    let rows = view tx.owned.ops.rows
-    // Its flags sit above any count this lane takes.
-    let count = rows.count_word
-    let arena = view rows.arena?
-    let start = list.len(arena)
-    if count >= 2
-        || !tx.owned.plain
-        || !list.is_empty(tx.owned.below)
-        || !map.is_empty(tx.owned.append)
-        || size > tx.owned.limits.value
-        || size > list.capacity(arena) - start {
-        return None
-    }
-    let row = match hot_row(tx, tx.marks.collections, key) {
-        Some(hit) => hit,
-        None => indexed_row(tx, key)?,
-    }
-    if page_layout.place_value(row.place) == 0 || int.widen(row.prior) != 1 + size {
-        return None
-    }
-    let mut descends = false
-    if count == 1 {
-        let first_key = view pages.data_row(rows, 0).key
-        if list.len(key) == 8 && list.len(first_key) == 8 {
-            let a: u64 = list.word_be(first_key, 0)
-            let b: u64 = list.word_be(key, 0)
-            if a == b {
-                return None
-            }
-            descends = a > b
-        } else {
-            match list.compare_bytes(first_key, key) {
-                Equal => return None,
-                Greater => {
-                    descends = true
-                },
-                Less => (),
-            }
-        }
-    }
-    let frame = match tx.owned.frame_bytes {
-        Some(current) => {
-            let after = int.saturating_add(current, 13 + list.len(key) + size)
-            if int.saturating_add(after, tx.owned.extra_bytes) - 16
-                > types.transaction_limit(tx.owned.limits) {
-                return None
-            }
-            Some(after)
-        },
-        None => None,
-    }
-    let ids = int.checked_add(tx.owned.ids, 6 * (page_layout.place_level(row.place) + 2) + 2)?
-    let charge = entry_len(list.len(key), size)
-    Some(HotPut(
-        place: row.place,
-        stamp: tx.marks.collections,
-        resident: if tx.owned.retain_old {
-            int.saturating_add(tx.owned.resident, charge)
-        } else {
-            order.max(tx.owned.resident, charge)
-        },
-        frame: frame,
-        ids: ids,
-        start: start,
-        prior: row.prior,
-        slot: count,
-        descends: descends,
-    ))
-}
-
-fn finish_hot_put[Event: inert + shareable + send](
     mut tx: TxState[Event],
     take key: Bytes,
+    start: u64,
     size: u64,
-    put: HotPut,
     tail: bool,
-) {
-    let slot = put.slot
+) -> Option[Bytes] {
+    // Its flags sit above any count this lane takes.
+    let slot = tx.owned.ops.rows.count_word
+    let found = match hot_row(tx, tx.marks.collections, key) {
+        Some(hit) => Some(hit),
+        None => indexed_row(tx, key),
+    }
+    let Some(row) = found else {
+        return Some(take key)
+    }
+    if page_layout.place_value(row.place) == 0
+        || int.widen(row.prior) != 1 + size
+        || size > tx.owned.limits.value
+        || !list.is_empty(tx.owned.below)
+        || !map.is_empty(tx.owned.append) {
+        return Some(take key)
+    }
+    let mut count_word = slot + 1
+    if slot == 1 {
+        match list.compare_bytes(pages.data_row(tx.owned.ops.rows, 0).key, key) {
+            Equal => return Some(take key),
+            Greater => {
+                count_word |= pages.DATA_ROWS_UNORDERED
+            },
+            Less => (),
+        }
+    }
+    let Some(
+        ids,
+    ) = int.checked_add(tx.owned.ids, 6 * (page_layout.place_level(row.place) + 2) + 2) else {
+        return Some(take key)
+    }
+    if let Some(current) = tx.owned.frame_bytes {
+        let after = int.saturating_add(current, 13 + list.len(key) + size)
+        if int.saturating_add(after, tx.owned.extra_bytes) - 16
+            > types.transaction_limit(tx.owned.limits) {
+            return Some(take key)
+        }
+        tx.owned.frame_bytes = Some(after)
+    }
+    hold_ids(mut tx, ids)
+    let charge = entry_len(list.len(key), size)
+    tx.owned.resident = if tx.owned.retain_old {
+        int.saturating_add(tx.owned.resident, charge)
+    } else {
+        order.max(tx.owned.resident, charge)
+    }
     tx.owned.ops.rows.first[
         slot
     ] = Some(format.DataOp(
         key: take key,
-        value: Some(format.PageSpan(int.truncate(put.start), int.truncate(size))),
+        value: Some(format.PageSpan(int.truncate(start), int.truncate(size))),
         trim: None,
-        prior: Some(put.prior),
+        prior: Some(row.prior),
     ))
-    tx.owned.ops.rows.places[slot] = put.place
-    tx.owned.ops.rows.placed = put.stamp
-    tx.owned.ops.rows.count_word = if put.descends {
-        (slot + 1) | pages.DATA_ROWS_UNORDERED
-    } else {
-        slot + 1
-    }
+    tx.owned.ops.rows.places[slot] = row.place
+    tx.owned.ops.rows.placed = tx.marks.collections
+    tx.owned.ops.rows.count_word = count_word
     if tail {
         tx.owned.frame_tail = tx.owned.counts.rows
     }
     tx.owned.counts.rows += 1
-    tx.owned.resident = put.resident
-    tx.owned.frame_bytes = put.frame
     tx.owned.wrote = true
+    None
 }
 
 pkg fn put_typed[Event: inert + shareable + send, V](
@@ -509,18 +463,31 @@ pkg fn put_typed[Event: inert + shareable + send, V](
 ) -> Result[(), store.Error] {
     let size = types.SCHEMA_PREFIX_BYTES + (std.codec.encoded_len(codec, v) ?=> |_| Limit(Value))
     let inline_limit = tx_collections_inline(tx)
-    if option.is_none(bound_records) && size <= inline_limit {
-        if let Some(put) = hot_put(tx, p, size) {
-            hold_ids(mut tx, put.ids)
-            if let Some(mut arena) = tx.owned.ops.rows.arena {
+    let mut key = take p
+    if option.is_none(bound_records)
+        && size <= inline_limit
+        && tx.owned.plain
+        && tx.owned.ops.rows.count_word < 2 {
+        let mut start: Option[u64] = None
+        if let Some(mut arena) = tx.owned.ops.rows.arena {
+            let at = list.len(arena)
+            if size <= list.capacity(arena) - at {
                 list.put_word_le(mut arena, schema)
-                if let Error(_) = std.codec.encode(codec, mut arena, v) {
-                    list.truncate(mut arena, put.start)
-                    return Error(Limit(Value))
+                if result.is_ok(std.codec.encode(codec, mut arena, v)) {
+                    start = Some(at)
+                } else {
+                    list.truncate(mut arena, at)
                 }
             }
-            finish_hot_put(mut tx, take p, size, put, tail)
-            return Ok(())
+        }
+        if let Some(at) = start {
+            let Some(take back) = hot_put(mut tx, take key, at, size, tail) else {
+                return Ok(())
+            }
+            if let Some(mut arena) = tx.owned.ops.rows.arena {
+                list.truncate(mut arena, at)
+            }
+            key = take back
         }
     }
     put_typed_slow(
@@ -530,7 +497,7 @@ pkg fn put_typed[Event: inert + shareable + send, V](
         schema,
         codec,
         bound_records,
-        take p,
+        take key,
         v,
         size,
         inline_limit,
