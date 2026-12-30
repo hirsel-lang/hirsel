@@ -225,6 +225,43 @@ def stringTruncate (s : String) (n : UInt64) : Prog String :=
     | some out => pure out
     | none => throw .bounds
 
+/-- An integer in `base`, with zeros up to `width` places counting the sign. -/
+def textOfInt [HInt α] (width base : Nat) (upper : Bool) (a : α) : String :=
+  let n := HInt.toInt a
+  let sign := if n < 0 then ['-'] else []
+  let digits := Nat.toDigits base n.natAbs
+  let digits := if upper then digits.map Char.toUpper else digits
+  String.ofList (sign ++ List.replicate (width - (sign.length + digits.length)) '0' ++ digits)
+
+def textOfBool (b : Bool) : String :=
+  if b then "true" else "false"
+
+def textOfChar (c : Char) : String :=
+  String.singleton c
+
+def textOfHex (bs : List UInt8) : String :=
+  String.ofList (bs.flatMap fun b => [Nat.digitChar (b.toNat / 16), Nat.digitChar (b.toNat % 16)])
+
+def textPadded (before after : Nat) (s : String) : String :=
+  String.ofList (List.replicate before ' ') ++ s ++ String.ofList (List.replicate after ' ')
+
+def textAlignLeft (width : Nat) (s : String) : String :=
+  textPadded 0 (width - s.length) s
+
+def textAlignRight (width : Nat) (s : String) : String :=
+  textPadded (width - s.length) 0 s
+
+def textAlignCenter (width : Nat) (s : String) : String :=
+  let pad := width - s.length
+  textPadded (pad / 2) (pad - pad / 2) s
+
+/-- The pieces of an interpolated text, sized together before any is written. -/
+def formatText (parts : List String) : Prog String :=
+  if fits 1 (String.join parts).utf8ByteSize then pure (String.join parts) else throw .capacity
+
+def formatBytes (parts : List (List UInt8)) : Prog (List UInt8) :=
+  if fits 1 parts.flatten.length then pure parts.flatten else throw .capacity
+
 instance [HOrd α] : HOrd (Inline α n) where
   cmp a b := lexList a.data b.data
 

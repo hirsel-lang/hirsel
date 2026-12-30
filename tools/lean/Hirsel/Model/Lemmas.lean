@@ -216,6 +216,10 @@ theorem listPush_ok (h : fits size (xs.length + 1) = true) :
     listPush size xs v = pure (xs ++ [v]) := by simp [listPush, h]
 theorem listAppend_ok (h : fits size (xs.length + ys.length) = true) :
     listAppend size xs ys = pure (xs ++ ys) := by simp [listAppend, h]
+theorem formatText_ok (h : fits 1 (String.join parts).utf8ByteSize = true) :
+    formatText parts = pure (String.join parts) := by simp [formatText, h]
+theorem formatBytes_ok (h : fits 1 parts.flatten.length = true) :
+    formatBytes parts = pure parts.flatten := by rw [formatBytes, ite_eq_left h]
 theorem listFill_ok (h : fits size (xs.length + n.toNat) = true) :
     listFill size xs n v = pure (xs ++ List.replicate n.toNat v) := by simp [listFill, h]
 theorem listReserve_ok (h : fits size (xs.length + n.toNat) = true) :
