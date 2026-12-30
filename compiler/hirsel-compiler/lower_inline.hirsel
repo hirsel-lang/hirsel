@@ -279,6 +279,35 @@ fn inline_cost(b: ir.Body) -> u64 {
             ir.Jump(..) | ir.Branch(..) | ir.Switch(..) | ir.Return(..) => false,
         }
     }
+    // A checked failure often passes through a tiny cleanup jump before it reaches its
+    // Raise/Propagate block. Keep those forwarding blocks out of the hot estimate too. A
+    // non-trivial call stays charged, so this only removes cleanup and value shuffles.
+    let mut cold_changed = true
+    while cold_changed {
+        cold_changed = false
+        for i in 1u64 .. list.len(b.blocks) {
+            if !reached[i] || cold[i] || b.blocks[i].insts.len > 4 {
+                continue
+            }
+            let ir.Jump(e) = b.blocks[i].term else {
+                continue
+            }
+            if !cold[int.widen(b.edges[int.widen(e.id)].target.id)] {
+                continue
+            }
+            let mut trivial = true
+            for k in int.widen(b.blocks[i].insts.start) .. ir.end(b.blocks[i].insts) {
+                if let ir.Call(..) = b.insts[k] && !machine.inline_call(b, k) {
+                    trivial = false
+                    break
+                }
+            }
+            if trivial {
+                cold[i] = true
+                cold_changed = true
+            }
+        }
+    }
     let n_vals: u64 = int.widen(b.values)
     let mut equiv: List[u64] = list.with_capacity(n_vals)
     for v in 0u64 .. n_vals {
@@ -1471,6 +1500,14 @@ fn profitable_inline(
     }
     let moved = moves_here(m, c, mut l, target)
     let mut rate = growth_rate(m, mut l, target, depth)
+    // A non-leaf helper used at several sites still pays its ABI marshaling at every site. When
+    // the helper is noalloc, account for that saved sret/aggregate traffic once per site. This
+    // keeps the decision linear and leaves single-site helpers on the ordinary growth budget.
+    let repeated = facts & LEAF_SINGLE != 0
+        && !moved
+        && rate == 1
+        && target < nf
+        && declared(m, mut l.program, target).noalloc
     let mut tried: Option[Result[ir.Body, String]] = None
     // Only a body that has room and costs more than its call has a use for a better rate. One that
     // makes a value to release allocates.
@@ -1561,7 +1598,11 @@ fn profitable_inline(
         32u64
     } else {
         // Account for passing the arguments and storing and reading the result pair.
-        let saved = if state {
+        let saved = if repeated {
+            // A repeated noalloc aggregate call pays its result and argument moves at every
+            // site. The copied words are the part the embedded body keeps in SSA.
+            leaf_call_cost(m, c, target, sig, values) + copy_words + words(m, c, sig.result)
+        } else if state {
             leaf_call_cost(m, c, target, sig, values) + 2 * (abi_args + 2)
         } else if rate > 1 {
             leaf_call_cost(m, c, target, sig, values)
@@ -1580,10 +1621,20 @@ fn profitable_inline(
             Ok(n) => n,
             Error(why) => return refuse_inline(mut l, why),
         }
-        cost - least(saved, cost / 2)
+        if repeated {
+            cost - least(saved, cost - least(cost, 1))
+        } else {
+            cost - least(saved, cost / 2)
+        }
     }
     let charge = int.div_ceil(cost, rate)
-    if cost <= cap || tier != 0 && rate > 1 && l.growth + charge <= INLINE_GROWTH + LEAF_RESERVE {
+    let short_wide = target < nf
+        && declared(m, mut l.program, target).noalloc
+        && words(m, c, sig.result) > 4
+        && cost <= 24
+    if cost <= cap
+        || short_wide
+        || tier != 0 && rate > 1 && l.growth + charge <= INLINE_GROWTH + LEAF_RESERVE {
         if !moved {
             l.growth += charge
         }
