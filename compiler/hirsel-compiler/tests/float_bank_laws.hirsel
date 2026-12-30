@@ -1,0 +1,451 @@
+// The bits of a fused result `t` as each boundary that can show them sees them. Function 1 maps
+// a word to three times itself plus one, as the x86-64 model's callee does.
+fn bank_boundaries(ty: String, word: String, bits: String) -> List[(String, u64)] {
+    let whole = if ty == "f64" {
+        ""
+    } else {
+        "int.widen"
+    }
+    let head = "fn f(a: \(word), b: \(word), c: \(word), n: u64) -> u64 {\n    let x = float.from_\(bits)(a)\n    let y = float.from_\(bits)(b)\n    let z = float.from_\(bits)(c)\n    let t = float.mul_add(x, y, z)\n"
+    let seen = "fn seen(x: \(ty)) -> u64 {\n    let w: u64 = \(whole)(float.to_\(bits)(x))\n    int.wrapping_add(int.wrapping_mul(w, 3), 1)\n}\n"
+    let mixed = "fn mixed(n: u64) -> u64 { int.wrapping_add(int.wrapping_mul(n, 3), 1) }\n"
+    [
+        ("\(head)    \(whole)(float.to_\(bits)(t))\n}\n", 0),
+        ("\(head)    seen(t)\n}\n\(seen)", 1),
+        (
+            "\(head)    let k = mixed(n)\n    let w: u64 = \(whole)(float.to_\(bits)(t))\n    w ^ k\n}\n\(mixed)",
+            2,
+        ),
+        (
+            "\(head)    if float.to_\(bits)(t) == float.to_\(bits)(float.sqrt(-1.0 - x * x)) { 1 } else { 0 }\n}\n",
+            3,
+        ),
+        (
+            "\(head)    let mut held: Inline[\(ty), 4] = [x; 4]\n    held[n & 3] = t\n    \(whole)(float.to_\(bits)(held[n & 3]))\n}\n",
+            0,
+        ),
+    ]
+}
+
+fn bank_plan(src: String) -> machine.Plan {
+    let (plan, _) = native_test_plan(compiled_float_graph(clone(cost_bodies(src)[0])))
+    plan
+}
+
+fn bank_shapes(wide: bool) -> (String, String, String, u8, u64, u64) {
+    if wide {
+        ("f64", "u64", "bits64", 11, 0x7FF8000000000000, 1u64 << 63)
+    } else {
+        ("f32", "u32", "bits32", 10, 0x7FC00000, 1u64 << 31)
+    }
+}
+
+@test
+fn a_fused_result_shows_one_nan_at_every_boundary() {
+    for wide in [false, true] {
+        let (ty, word, bits, k, nan, _) = bank_shapes(wide)
+        let triples = fma_triples(wide)
+        for (src, how) in bank_boundaries(ty, word, bits) {
+            let plan = bank_plan(src)
+            let link = source_link(src)
+            for i in 0u64 .. 96 {
+                // The first seven are chosen by hand and the rest are spread over all.
+                let (a, b, c) = triples[
+                    if i < 7 {
+                        i
+                    } else {
+                        i * 193 % list.len(triples)
+                    }
+                ]
+                let t = source.closed_vm.fused(k, a, b, c)
+                let want = if how == 0 {
+                    t
+                } else if how == 1 {
+                    int.wrapping_add(int.wrapping_mul(t, 3), 1)
+                } else if how == 2 {
+                    t ^ (3 * i + 1)
+                } else if t == nan {
+                    1
+                } else {
+                    0
+                }
+                let args: List[u64] = [a, b, c, i]
+                assert(x86_run(plan, args).0 == want, "x86 \(src) \(i)")
+                assert(fp_value(link, args) == want, "arm \(src) \(i)")
+            }
+        }
+    }
+}
+
+// Fused results kept in a list, whose elements anything may read as words.
+fn bank_stored(mut out: List[f64], a: List[f64], b: List[f64], c: List[f64]) {
+    let mut last: f64 = 0.0
+    for i in 0u64 .. list.len(a) {
+        let t = float.mul_add(a[i], b[i], c[i])
+        list.push(mut out, t)
+        last = float.mul_add(t, b[i], -last)
+        list.push(mut out, last)
+    }
+}
+
+@test
+fn stored_fused_results_read_back_as_the_exact_words() {
+    let mut a: List[f64] = []
+    let mut b: List[f64] = []
+    let mut c: List[f64] = []
+    let mut want: List[u64] = []
+    let mut last = 0u64
+    for (x, y, z) in fma_triples(true) {
+        list.push(mut a, float.from_bits64(x))
+        list.push(mut b, float.from_bits64(y))
+        list.push(mut c, float.from_bits64(z))
+        let t = source.closed_vm.fused(11, x, y, z)
+        last = source.closed_vm.fused(11, t, y, last ^ (1u64 << 63))
+        list.push(mut want, t)
+        list.push(mut want, last)
+    }
+    let mut out: List[f64] = []
+    bank_stored(mut out, a, b, c)
+    let mut seen: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(want) {
+        assert(float.to_bits64(out[i]) == want[i], "\(i)")
+        map.insert(mut seen, float.to_bits64(out[i]), i)
+    }
+    for w in want {
+        assert(map.contains(seen, w))
+    }
+}
+
+// Each turn feeds the last fused result back in, so its bits are only seen after the loop, or
+// not made at all when the loop takes no turn.
+@test
+fn a_fused_loop_rounds_once_a_turn_and_keeps_negated_zeros() {
+    for wide in [false, true] {
+        let (ty, word, bits, k, nan, sign) = bank_shapes(wide)
+        let out = if wide {
+            "float.to_bits64(t)"
+        } else {
+            "int.widen(float.to_bits32(t))"
+        }
+        let src = "fn f(a: \(word), b: \(word), c: \(word), n: u64) -> u64 {\n    let x = float.from_\(bits)(a)\n    let y = float.from_\(bits)(b)\n    let mut t = float.from_\(bits)(c)\n    for _ in 0u64 .. n { t = float.mul_add(x, y, -t) }\n    \(out)\n}\n"
+        let plan = bank_plan(src)
+        let signed = x86_64.signed_plan(clone(plan))
+        let link = source_link(src)
+        let triples = fma_triples(wide)
+        for i in 0u64 .. 96 {
+            let (a, b, c) = triples[
+                if i < 7 {
+                    i
+                } else {
+                    i * 193 % list.len(triples)
+                }
+            ]
+            let mut want = if fp_nan(wide, c) {
+                nan
+            } else {
+                c
+            }
+            for n in 0u64 .. 4 {
+                let args: List[u64] = [a, b, c, n]
+                assert(x86_run(plan, args).0 == want, "x86 \(ty) \(i) \(n)")
+                assert(x86_run(signed, args).0 == want, "x86 signed \(ty) \(i) \(n)")
+                assert(fp_value(link, args) == want, "arm \(ty) \(i) \(n)")
+                want = source.closed_vm.fused(k, a, b, want ^ sign)
+            }
+        }
+    }
+    // (1 + e)(1 - e) - 1 is -e squared, and zero when the product is rounded first.
+    let e = float.from_bits64(0x3FF0000000000001)
+    let d = float.from_bits64(0x3FEFFFFFFFFFFFFE)
+    assert(float.to_bits64(bank_residual(e, d, 1.0, 1)) == 0xB970000000000000)
+    assert(float.eq(e * d, 1.0))
+    assert(float.to_bits64(bank_residual(0.0, 0.0, 0.0, 1)) == 0)
+    assert(float.to_bits64(bank_residual(0.0, 0.0, 0.0, 0)) == 0)
+    assert(float.to_bits64(bank_residual(-0.0, 0.0, 0.0, 1)) == 1u64 << 63)
+}
+
+fn bank_residual(x: f64, y: f64, c: f64, n: u64) -> f64 {
+    let mut t = c
+    for _ in 0u64 .. n {
+        t = float.mul_add(x, y, -t)
+    }
+    t
+}
+
+const CROWD: u64 = 20
+
+// Twenty floats live around a loop, which no bank can hold. Every value is a small integer, so
+// the same turns on whole numbers give the result.
+fn bank_crowd_words(x: i64, s: i64, n: u64) -> i64 {
+    let mut v: List[i64] = []
+    for i in 0u64 .. CROWD {
+        list.push(mut v, x + int.narrow(i))
+    }
+    for _ in 0u64 .. n {
+        for i in 0u64 .. CROWD {
+            let p = v[(i + 7) % CROWD]
+            let q = v[(i + 13) % CROWD]
+            v[i] = if i % 5 == 0 {
+                p * s + q
+            } else if i % 5 == 1 {
+                p - q
+            } else if i % 5 == 2 {
+                p + q
+            } else if i % 5 == 3 {
+                p * s
+            } else {
+                -(p * s - q)
+            }
+        }
+    }
+    let mut sum = 0i64
+    let mut all = 0i64
+    for i in 0u64 .. CROWD {
+        sum = if i % 4 == 0 {
+            v[i] - sum
+        } else {
+            sum - v[i]
+        }
+        all += v[i]
+    }
+    sum * 3 - all
+}
+
+fn bank_crowd_source() -> String {
+    let mut src = "fn f(x: f64, s: f64, n: u64) -> f64 {\n"
+    for i in 0u64 .. CROWD {
+        src = "\(src)    let mut v\(i) = x + \(i).0\n"
+    }
+    src = "\(src)    for _ in 0u64 .. n {\n"
+    for i in 0u64 .. CROWD {
+        let p = "v\((i + 7) % CROWD)"
+        let q = "v\((i + 13) % CROWD)"
+        let made = if i % 5 == 0 {
+            "float.mul_add(\(p), s, \(q))"
+        } else if i % 5 == 1 {
+            "\(p) - \(q)"
+        } else if i % 5 == 2 {
+            "\(p) + \(q)"
+        } else if i % 5 == 3 {
+            "\(p) / s"
+        } else {
+            "-float.mul_add(\(p), s, -\(q))"
+        }
+        src = "\(src)        v\(i) = \(made)\n"
+    }
+    src = "\(src)    }\n    let mut sum: f64 = 0.0\n    let mut all: f64 = 0.0\n"
+    for i in 0u64 .. CROWD {
+        let turn = if i % 4 == 0 {
+            "v\(i) - sum"
+        } else {
+            "sum - v\(i)"
+        }
+        src = "\(src)    sum = \(turn)\n    all = v\(i) + all\n"
+    }
+    "\(src)    sum * 3.0 - all\n}\n"
+}
+
+@test
+fn more_floats_than_registers_keep_their_values_through_fused_turns() {
+    let src = bank_crowd_source()
+    let plan = bank_plan(src)
+    let mut folded = clone(plan)
+    let mut scratch = x86_64.backend_scratch()
+    x86_64.keep_spills(mut folded, mut scratch, true)
+    x86_64.frame_accesses(mut folded, mut scratch)
+    let link = source_link(src)
+    for (x, s) in [(3i64, 1i64), (3, -1), (-11, 1), (1000, -1)] {
+        for n in 0u64 .. 3 {
+            let want: f64 = float.from_int(bank_crowd_words(x, s, n))
+            let from: f64 = float.from_int(x)
+            let sign: f64 = float.from_int(s)
+            let args: List[u64] = [float.to_bits64(from), float.to_bits64(sign), n]
+            assert(x86_run(plan, args).0 == float.to_bits64(want), "x86 \(x) \(s) \(n)")
+            assert(x86_run(folded, args).0 == float.to_bits64(want), "x86 folded \(x) \(s) \(n)")
+            assert(fp_value(link, args) == float.to_bits64(want), "arm \(x) \(s) \(n)")
+            assert(float.eq(bank_crowd_turns(from, sign, n), want), "native \(x) \(s) \(n)")
+        }
+    }
+}
+
+fn bank_float(op: machine.FloatOp, out: u8, l: u8, r: u8) -> machine.Op {
+    machine.Float(op: op, wide: true, dst: out, left: l, right: r)
+}
+
+@test
+fn a_spilled_float_read_again_stays_in_its_register() {
+    let (a, b): (f64, f64) = (7.0, 2.0)
+    let (z, x, y) = (machine.XMM0 + 5, machine.XMM0 + 4, machine.XMM0 + 3)
+    let out = machine.XMM0 + 2
+    let reload = machine.Move(dst: machine.Reg(y), src: machine.Slot(0))
+    let kept = machine.Move(dst: machine.Slot(0), src: machine.Reg(z))
+    let other = machine.Move(dst: machine.Slot(1), src: machine.Reg(x))
+    let cases: List[
+        (List[machine.Op], f64),
+    ] = [
+        (
+            [
+                kept,
+                other,
+                reload,
+                bank_float(machine.FSub, out, x, y),
+                bank_float(machine.FMul, out, out, y),
+            ],
+            10.0,
+        ),
+        (
+            [
+                kept,
+                other,
+                reload,
+                bank_float(machine.FAdd, out, x, y),
+                bank_float(machine.FMul, out, out, y),
+            ],
+            18.0,
+        ),
+        (
+            [
+                kept,
+                other,
+                reload,
+                bank_float(machine.FDiv, out, x, y),
+                bank_float(machine.FMul, out, out, y),
+            ],
+            7.0,
+        ),
+        ([kept, other, reload, bank_float(machine.FSub, out, x, y)], 5.0),
+        ([kept, other, reload, bank_float(machine.FMul, out, y, x)], 14.0),
+        (
+            [
+                kept,
+                reload,
+                bank_float(machine.FSub, out, x, y),
+                bank_float(machine.FMul, out, out, y),
+            ],
+            10.0,
+        ),
+        ([kept, reload, bank_float(machine.FSub, out, x, y)], 5.0),
+        ([kept, reload, bank_float(machine.FSub, out, y, x)], -5.0),
+        ([kept, reload, bank_float(machine.FAdd, out, y, y)], 4.0),
+    ]
+    for (body, want) in cases {
+        let mut ops: List[
+            machine.Op,
+        ] = [
+            machine.Move(dst: machine.Reg(x), src: machine.Reg(machine.RDI)),
+            machine.Move(dst: machine.Reg(z), src: machine.Reg(machine.RSI)),
+        ]
+        for o in body {
+            list.push(mut ops, o)
+        }
+        list.push(mut ops, machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(out)))
+        list.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
+        list.push(mut ops, machine.Ret)
+        let original = machine.Plan(
+            sites: [],
+            blocks: [machine.MBlock(kind: machine.Entry, ops: ops)],
+            body: [0],
+            params: [ir.Range(start: 0, len: 0)],
+            homes: [],
+            frame: 16,
+            locals: [],
+            status: 8,
+        )
+        let mut folded = clone(original)
+        let mut scratch = x86_64.backend_scratch()
+        x86_64.frame_accesses(mut folded, mut scratch)
+        for p in [original, folded] {
+            let args: List[u64] = [float.to_bits64(a), float.to_bits64(b)]
+            assert(x86_run(p, args).0 == float.to_bits64(want))
+        }
+    }
+}
+
+// `bank_crowd_source`, run by the compiler that builds these laws.
+fn bank_crowd_turns(x: f64, s: f64, n: u64) -> f64 {
+    let mut v0 = x + 0.0
+    let mut v1 = x + 1.0
+    let mut v2 = x + 2.0
+    let mut v3 = x + 3.0
+    let mut v4 = x + 4.0
+    let mut v5 = x + 5.0
+    let mut v6 = x + 6.0
+    let mut v7 = x + 7.0
+    let mut v8 = x + 8.0
+    let mut v9 = x + 9.0
+    let mut v10 = x + 10.0
+    let mut v11 = x + 11.0
+    let mut v12 = x + 12.0
+    let mut v13 = x + 13.0
+    let mut v14 = x + 14.0
+    let mut v15 = x + 15.0
+    let mut v16 = x + 16.0
+    let mut v17 = x + 17.0
+    let mut v18 = x + 18.0
+    let mut v19 = x + 19.0
+    for _ in 0u64 .. n {
+        v0 = float.mul_add(v7, s, v13)
+        v1 = v8 - v14
+        v2 = v9 + v15
+        v3 = v10 / s
+        v4 = -float.mul_add(v11, s, -v17)
+        v5 = float.mul_add(v12, s, v18)
+        v6 = v13 - v19
+        v7 = v14 + v0
+        v8 = v15 / s
+        v9 = -float.mul_add(v16, s, -v2)
+        v10 = float.mul_add(v17, s, v3)
+        v11 = v18 - v4
+        v12 = v19 + v5
+        v13 = v0 / s
+        v14 = -float.mul_add(v1, s, -v7)
+        v15 = float.mul_add(v2, s, v8)
+        v16 = v3 - v9
+        v17 = v4 + v10
+        v18 = v5 / s
+        v19 = -float.mul_add(v6, s, -v12)
+    }
+    let mut sum: f64 = 0.0
+    let mut all: f64 = 0.0
+    sum = v0 - sum
+    all = v0 + all
+    sum = sum - v1
+    all = v1 + all
+    sum = sum - v2
+    all = v2 + all
+    sum = sum - v3
+    all = v3 + all
+    sum = v4 - sum
+    all = v4 + all
+    sum = sum - v5
+    all = v5 + all
+    sum = sum - v6
+    all = v6 + all
+    sum = sum - v7
+    all = v7 + all
+    sum = v8 - sum
+    all = v8 + all
+    sum = sum - v9
+    all = v9 + all
+    sum = sum - v10
+    all = v10 + all
+    sum = sum - v11
+    all = v11 + all
+    sum = v12 - sum
+    all = v12 + all
+    sum = sum - v13
+    all = v13 + all
+    sum = sum - v14
+    all = v14 + all
+    sum = sum - v15
+    all = v15 + all
+    sum = v16 - sum
+    all = v16 + all
+    sum = sum - v17
+    all = v17 + all
+    sum = sum - v18
+    all = v18 + all
+    sum = sum - v19
+    all = v19 + all
+    sum * 3.0 - all
+}
