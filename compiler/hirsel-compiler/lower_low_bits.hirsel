@@ -1,0 +1,341 @@
+// How many low bits of each word anything reads. A narrow wrapping operation is a whole-word one
+// and then an extension; where nothing reads above the narrow width, the extension goes.
+//
+// Sums, differences, products, bitwise operations and left shifts carry nothing downwards, so the
+// low bits of their results depend on the same low bits of their inputs. Every other reader,
+// and every operation that can fail, reads whole words. An operation of a narrow type is still
+// given extended words: one whose inputs no longer are becomes a whole-word operation.
+
+// Demands are 0, 8, 16, 32 or 64 bits, so each word's can grow four times at most.
+fn low_demand(bits: u64) -> u64 {
+    if bits == 0 {
+        0
+    } else if bits <= 8 {
+        8
+    } else if bits <= 16 {
+        16
+    } else if bits <= 32 {
+        32
+    } else {
+        64
+    }
+}
+
+type LowBits {
+    need: List[u64],
+    defs: List[u64],
+    // The block each parameter enters, and which of its parameters it is.
+    enters: List[(u64, u64)],
+    // The edges into block t are into[from[t]] up to into[from[t + 1]].
+    from: List[u64],
+    into: List[u64],
+    work: List[u64],
+}
+
+fn low_raise(mut s: LowBits, name: u64, bits: u64) {
+    if name < list.len(s.need) && s.need[name] < bits {
+        s.need[name] = low_demand(bits)
+        ir.push(mut s.work, name)
+    }
+}
+
+// The instruction that defines `v` when it can't fail.
+fn low_made(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[ir.Inst] {
+    let at = defs[ir.value_name(v)]
+    if at == PR_NONE {
+        return None
+    }
+    if let ir.Binary(fail: None, ..) = b.insts[at] {
+        return Some(b.insts[at])
+    }
+    None
+}
+
+// The word an instruction only cuts or extends, and how many of its low bits it keeps.
+fn low_cut(b: ir.Body, defs: List[u64], inst: ir.Inst) -> Option[(ir.ValueId, ir.ValueId, u64)] {
+    let ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: None) = inst else {
+        return None
+    }
+    if op == ir.Shl && rw_width(ty) < 64 && word_const(b, defs, y) == Some(0) {
+        return Some((r, x, rw_width(ty)))
+    }
+    if op == ir.BitAnd {
+        if let Some(m) = word_const(b, defs, y) {
+            return Some((r, x, int.widen(int.trailing_zeros(~m))))
+        }
+        if let Some(m) = word_const(b, defs, x) {
+            return Some((r, y, int.widen(int.trailing_zeros(~m))))
+        }
+    }
+    None
+}
+
+// A half word turned by a shift each way. Both backends take the masks around it as part of one
+// rotate, which costs less than the shifts alone.
+fn low_turned(b: ir.Body, defs: List[u64], v: ir.ValueId) -> bool {
+    let Some(ir.Binary(op: ir.BitOr, left: l, right: r, ..)) = low_made(b, defs, v) else {
+        return false
+    }
+    let Some(ir.Binary(op: one, left: x, ..)) = low_made(b, defs, l) else {
+        return false
+    }
+    let Some(ir.Binary(op: other, left: y, ..)) = low_made(b, defs, r) else {
+        return false
+    }
+    x == y && (one == ir.Shl && other == ir.Shr || one == ir.Shr && other == ir.Shl)
+}
+
+// Passes what `bits` of the result of `inst` ask of its inputs on to them.
+fn low_inputs(b: ir.Body, mut s: LowBits, inst: ir.Inst, bits: u64) {
+    let ir.Binary(op: op, ty: ty, left: x, right: y, fail: None, ..) = inst else {
+        return
+    }
+    let l = ir.value_name(x)
+    let r = ir.value_name(y)
+    let width = rw_width(ty)
+    match op {
+        ir.Add | ir.Sub | ir.Mul if width == 64 => {
+            low_raise(mut s, l, bits)
+            low_raise(mut s, r, bits)
+        }
+        ir.BitAnd | ir.BitOr | ir.BitXor => {
+            let mut left = bits
+            let mut right = bits
+            if op == ir.BitAnd {
+                if let Some(m) = word_const(b, s.defs, y) {
+                    left = fewer(bits, 64 - int.widen(int.leading_zeros(m)))
+                }
+                if let Some(m) = word_const(b, s.defs, x) {
+                    right = fewer(bits, 64 - int.widen(int.leading_zeros(m)))
+                }
+            }
+            low_raise(mut s, l, left)
+            low_raise(mut s, r, right)
+        }
+        ir.Shl => {
+            let kept = fewer(bits, width)
+            match word_const(b, s.defs, y) {
+                Some(n) if n < 64 => low_raise(mut s, l, int.saturating_sub(kept, n)),
+                Some(_) | None => {
+                    low_raise(mut s, l, kept)
+                    low_raise(mut s, r, 64)
+                }
+            }
+        }
+        ir.Shr => {
+            let read = match word_const(b, s.defs, y) {
+                Some(n) if n < 64 && low_demand(bits + n) <= width => bits + n,
+                Some(_) | None => 64,
+            }
+            low_raise(mut s, l, read)
+            low_raise(mut s, r, 64)
+        }
+        ir.Add | ir.Sub | ir.Mul | ir.Div | ir.Rem | ir.Min | ir.Max => {
+            low_raise(mut s, l, 64)
+            low_raise(mut s, r, 64)
+        }
+    }
+}
+
+fn low_edges(b: ir.Body, mut s: LowBits) {
+    let blocks = list.len(b.blocks)
+    ir.fill(mut s.from, blocks + 1, 0)
+    for e in b.edges {
+        s.from[int.widen::[u32, u64](e.target.id) + 1] += 1
+    }
+    for t in 0u64 .. blocks {
+        s.from[t + 1] += s.from[t]
+    }
+    let mut next = clone(s.from)
+    ir.fill(mut s.into, list.len(b.edges), 0)
+    for i in 0u64 .. list.len(b.edges) {
+        let t: u64 = int.widen(b.edges[i].target.id)
+        s.into[next[t]] = i
+        next[t] += 1
+    }
+    for t in 0u64 .. blocks {
+        for i in 0u64 .. int.widen(b.blocks[t].params.len) {
+            s.enters[ir.value_name(ir.param(b, t, i))] = (t, i)
+        }
+    }
+}
+
+// Everything that reads whole words, or the part of one it stores.
+fn low_roots(b: ir.Body, mut s: LowBits) {
+    let mut used: List[u64] = []
+    let mut made: List[u64] = []
+    for k in 0u64 .. list.len(b.insts) {
+        match view b.insts[k] {
+            ir.Const(..) | ir.Literal(..) | ir.Read(..) | ir.Locate(..) => {}
+            ir.Binary(op: op, fail: None, ..) if op != ir.Div && op != ir.Rem => {
+                if let Some(
+                    (r, x, _),
+                ) = low_cut(b, s.defs, b.insts[k]) && low_turned(b, s.defs, x) {
+                    low_raise(mut s, ir.value_name(r), 64)
+                }
+            }
+            ir.Store(address: a, value: v) => {
+                let (width, _) = direct.access(b, a)
+                low_raise(mut s, ir.value_name(v), 8 * int.widen::[u8, u64](width))
+            }
+            ir.Call(call: c) if machine.inline_select(b, k) => {
+                low_raise(mut s, pk_arg(b, b.calls[int.widen(c.id)], 0), 64)
+            }
+            ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => {
+                ir.clear(mut used)
+                ir.clear(mut made)
+                ir.operands(b, b.insts[k], mut used, mut made)
+                for v in used {
+                    low_raise(mut s, v, 64)
+                }
+            }
+        }
+    }
+    ir.clear(mut used)
+    let mut read: List[u64] = []
+    ir.fill(mut read, list.len(s.need), 0)
+    for t in 0u64 .. list.len(b.blocks) {
+        pr_term_direct_uses(b, t, mut read)
+    }
+    for v in 0u64 .. list.len(read) {
+        if read[v] != 0 {
+            ir.push(mut used, v)
+        }
+    }
+    for e in b.edges {
+        if e.args.len != b.blocks[int.widen(e.target.id)].params.len {
+            for i in int.widen(e.args.start) .. ir.end(e.args) {
+                ir.push(mut used, ir.value_name(b.pool[i]))
+            }
+        }
+    }
+    for v in used {
+        low_raise(mut s, v, 64)
+    }
+}
+
+fn low_spread(b: ir.Body, mut s: LowBits) {
+    while let Some(v) = ir.pop(mut s.work) {
+        let bits = s.need[v]
+        let (t, i) = s.enters[v]
+        if t != PR_NONE {
+            for k in s.from[t] .. s.from[t + 1] {
+                let args = b.edges[s.into[k]].args
+                if args.len == b.blocks[t].params.len {
+                    low_raise(
+                        mut s,
+                        ir.value_name(b.pool[int.widen::[u32, u64](args.start) + i]),
+                        bits,
+                    )
+                }
+            }
+            continue
+        }
+        let at = s.defs[v]
+        if at == PR_NONE {
+            continue
+        }
+        if let ir.Call(call: c) = b.insts[at] {
+            if machine.inline_select(b, at) {
+                let row = b.calls[int.widen(c.id)]
+                low_raise(mut s, pk_arg(b, row, 1), bits)
+                low_raise(mut s, pk_arg(b, row, 2), bits)
+            }
+        } else {
+            low_inputs(b, mut s, b.insts[at], bits)
+        }
+    }
+}
+
+// The whole-word form of a narrow operation that may now be given words that aren't extended,
+// or whose own extension nothing reads.
+fn low_whole(b: ir.Body, s: LowBits, inst: ir.Inst) -> Option[ir.Inst] {
+    let ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: None) = inst else {
+        return None
+    }
+    let width = rw_width(ty)
+    if width == 64 {
+        return None
+    }
+    let loose = match op {
+        ir.BitAnd | ir.BitOr | ir.BitXor => {
+            s.need[ir.value_name(x)] < 64 && word_const(b, s.defs, x) == None
+                || s.need[ir.value_name(y)] < 64 && word_const(b, s.defs, y) == None
+        }
+        ir.Shl => s.need[ir.value_name(r)] <= width,
+        ir.Shr => s.need[ir.value_name(x)] < 64,
+        ir.Add | ir.Sub | ir.Mul | ir.Div | ir.Rem | ir.Min | ir.Max => false,
+    }
+    if loose {
+        Some(word_op(op, r, x, y))
+    } else {
+        None
+    }
+}
+
+fn unread_extensions(b: ir.Body, mut _known: Known) -> Option[ir.Body] {
+    let mut any = false
+    for inst in b.insts {
+        if let ir.Binary(op: ir.BitAnd | ir.Shl, fail: None, ..) = inst {
+            any = true
+            break
+        }
+    }
+    if !any || !single_words(b) {
+        return None
+    }
+    let n = ir.names(b)
+    let mut s = LowBits(need: [], defs: made_at(b), enters: [], from: [], into: [], work: [])
+    any = false
+    for inst in b.insts {
+        if low_cut(b, s.defs, inst) != None {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return None
+    }
+    ir.fill(mut s.need, n, 0)
+    ir.fill(mut s.enters, n, (PR_NONE, 0))
+    low_edges(b, mut s)
+    low_roots(b, mut s)
+    low_spread(b, mut s)
+    let mut to: List[u64] = []
+    let mut gone: List[bool] = []
+    for k in 0u64 .. list.len(b.insts) {
+        let Some((r, x, kept)) = low_cut(b, s.defs, b.insts[k]) else {
+            continue
+        }
+        let bits = s.need[ir.value_name(r)]
+        if bits == 0 || bits > kept {
+            continue
+        }
+        if list.is_empty(to) {
+            pr_grow(mut to, n)
+            ir.fill(mut gone, list.len(b.insts), false)
+        }
+        to[ir.value_name(r)] = ir.value_name(x)
+        gone[k] = true
+    }
+    if list.is_empty(to) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    for k in 0u64 .. list.len(b.insts) {
+        if !gone[k] {
+            if let Some(inst) = low_whole(b, s, b.insts[k]) {
+                w.insts[k] = inst
+            }
+        }
+    }
+    pr_remove(mut w, to, gone)
+    let mut uses = pr_uses(w)
+    let _ = pr_trim_insts(mut w, mut uses)
+    Some(take w)
+}
