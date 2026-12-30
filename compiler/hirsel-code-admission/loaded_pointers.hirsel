@@ -3,7 +3,8 @@
 // be written: through another name, by a call that can reach it, or by an
 // operation that has no row here. Reading the pointer again starts over.
 type LoadedPointers {
-    // Index in stale_pointers for each pointer or address a write relies on.
+    // Index in stale_pointers for each pointer or address a write relies on, and each a copy
+    // is read through that depends on the same storage.
     of: List[Option[u32]],
     count: u64,
     reads: List[PointerRead],
@@ -428,6 +429,7 @@ fn loaded_pointers(
     p: Places,
     modes: List[PointerMode],
     n: DropNames,
+    shared: SharedValues,
     mut d: Debit,
 ) -> Result[LoadedPointers, AdmissionError] {
     let mut out = LoadedPointers(
@@ -480,7 +482,22 @@ fn loaded_pointers(
     )
     list.fill(mut at.below, paths, 0u32)
     let mut next = 0u64
-    while next < list.len(wanted) {
+    let mut copies = false
+    loop {
+        if next == list.len(wanted) {
+            if copies {
+                break
+            }
+            copies = true
+            for plan in shared.plans {
+                if let Some((from, _, _)) = copy_nodes(b, plan.act) {
+                    if already_read(n, at, from) {
+                        want_pointer(n, from, mut wanted, mut d)?
+                    }
+                }
+            }
+            continue
+        }
         let id = wanted[next]
         next += 1
         if option.is_some(out.of[id]) {
@@ -612,6 +629,25 @@ fn want_pointer(
     row(mut d, list.len(wanted), 8)?
     list.push(mut wanted, id)
     Ok(())
+}
+
+// Whether every pointer read on the way to what an operand names is noted.
+fn already_read(n: DropNames, at: PointerIndex, id: u64) -> bool {
+    let w = view n.words
+    for offset in [0u64, n.bank] {
+        for x in ids_at(w.names, offset + id) {
+            let mut node = x
+            while let Some(up) = drop_parent(w, node) {
+                if let DropAt(step: StepDeref, ..) = w.paths[node] {
+                    if at.below[up] == 0 {
+                        return false
+                    }
+                }
+                node = up
+            }
+        }
+    }
+    true
 }
 
 fn note_reads(
@@ -880,7 +916,27 @@ fn pointer_written(
     for q in ids_at(dg.names.below, read.node) {
         strand(dg, mut now, q)
     }
+    if !list.is_empty(now.routed) {
+        spend(mut spent, list.len(now.routed))?
+        outlast_name(mut now, place_mask(dg, ids_at(dg.names.below, read.node)))
+    }
     Ok(())
+}
+
+// These names may mean other storage from here on, so a write through one no
+// longer ends what was linked to the place it meant.
+fn outlast_name(mut now: Flow, places: Bytes) {
+    let old = replace(mut now.routed, list.new())
+    for entry in old {
+        let (q, _, by) = routed_parts(entry)
+        if q != by || places[q] == 0 {
+            list.push(mut now.routed, entry)
+        }
+    }
+}
+
+fn is_stranded(now: Flow, q: u64) -> bool {
+    (now.marks[now.at.derived + q] & STRANDED) != 0
 }
 
 // A place whose value is shared or gone keeps that however its name is
@@ -912,24 +968,37 @@ fn keeps_state(dg: DropGuards, now: Flow, q: u64) -> bool {
 
 // The storage `node` starts again: which of these places do too. One
 // behind a borrowed pointer it held is still there, and one a pointer
-// left behind may not be the one it means now.
-fn started_again(dg: DropGuards, mut now: Flow, node: u64, mut places: List[u64]) {
+// left behind may not be the one it means now: only the links made since the
+// name last changed what it means end there.
+fn started_again(
+    dg: DropGuards,
+    mut now: Flow,
+    node: u64,
+    mut places: List[u64],
+    mut spent: u64,
+) -> Result[(), AdmissionError] {
     let behind = read_pointer(dg.names.words, node)
     let mut kept = 0u64
     for i in 0u64 .. list.len(places) {
         let q = places[i]
         if lent_inside(dg, node, dg.names.tracked[q]) {
             strand(dg, mut now, q)
-            if (now.marks[now.at.derived + q] & STRANDED) != 0 {
+            if is_stranded(now, q) {
+                if !list.is_empty(now.routed) {
+                    spend(mut spent, list.len(now.routed))?
+                    outlast_name(mut now, place_mask(dg, [q]))
+                }
                 continue
             }
-        } else if behind && (now.marks[now.at.derived + q] & STRANDED) != 0 {
+        } else if behind && is_stranded(now, q) {
+            end_routed(dg, mut now, q, q, mut spent)?
             continue
         }
         places[kept] = q
         kept += 1
     }
     list.truncate(mut places, kept)
+    Ok(())
 }
 
 // A pointer read now is current. One made from another is as current.
