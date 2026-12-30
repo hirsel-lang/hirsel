@@ -100,6 +100,13 @@ static void offer(Word id, int fd) {
     send_right(channel[1], frame + 3, n + 5, fd);
 }
 
+// The launcher answers the caller once it hears that the socket reached the holder.
+static void taken(Word id) {
+    unsigned char frame[17];
+    assert(recv(channel[1], frame, 17, MSG_WAITALL) == 17);
+    assert(word(frame) == 9 && frame[8] == 13 && word(frame + 9) == id);
+}
+
 static void request(Word id, int policy) {
     unsigned char data[256];
     Word n;
@@ -167,6 +174,7 @@ static Word arrive_with(Word ctx, Word entry, Word room, int *peer) {
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
     offer(++offers, fds[0]);
     assert(!io(ctx, entry, (Word)args, 3));
+    taken(offers);
     Word id = word(out.data);
     clear(&out);
     *peer = fds[1];
@@ -381,6 +389,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word ignored) {
         clear(&out);
         if (tier == 2) accept_args[0] = 8192;
         assert(!io(ctx, entry, (Word)accept_args, 3));
+        if (tier == 2) taken(tier);
         Word b = word(out.data);
         assert(b == a + 1 && out.len == (tier == 1 ? 59 : 18));
         assert(out.data[8] == 1 && word(out.data + 9) == 123 && out.data[17] == tier);
@@ -403,6 +412,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word ignored) {
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
     offer(3, sockets[0]);
     assert(!io(ctx, entry, (Word)accept_args, 3));
+    taken(3);
     Word stream = word(out.data);
     clear(&out);
     unsigned char record[12] = {4,0,0,0,0,0,0,0, 'd','a','t','a'};

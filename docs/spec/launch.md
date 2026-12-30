@@ -4123,8 +4123,22 @@ and that `reach.base` matches the base it issued for that birth byte for byte.
 A failed check answers `Denied` before the Front directory is consulted.
 The directory picks the carrier. A remote, unresolved or moving holder answers
 `Public`. The caller can dial `reach.base` only if it has an address. A `Linked`
-result carries the `PlaceWire` for the session. With `SamePack`, require `Linked`
-to keep the session private.
+result carries the `PlaceWire` for the session. `AnyHostLink` links to every holder on the
+same host, in the caller's process or in another. `SamePack` links only within the caller's
+process and answers `Public` for a holder in another one, so require `Linked` to keep the
+session private. A holder that stops or moves during the call answers `Unavailable`, and the
+next `wire` resolves again.
+
+The launcher joins two processes on Linux. It makes a connected pair of stream sockets, offers
+one end over the holder's `places` stream with the caller's birth, and gives the caller the
+other end once the holder's process has taken the offer. An offer that is not taken ends at the
+caller's deadline. A holder has at most 8 offers waiting, and one process has at most 64 links
+to other processes; `wire` answers `Busy` above either bound. The launcher cuts a link when
+either process ends, when the holder's registration is withdrawn, replaced or moved, though its
+process may still drain, when the approved configuration of the Place's namespace changes, and
+when a new host session begins. A caller that still has the right gets a link from its next
+`wire`. On macOS a holder in another process answers `Unavailable`.
+
 A `PlaceWire` is a resource with no constructor or codec. It is the authority for its link's frames:
 `places.send(w, frame)` and `places.recv(w)` take only the link. Dropping it closes the
 link, and the peer's next receive answers `Gone`. `places.split(take w)` returns

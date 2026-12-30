@@ -989,6 +989,20 @@ Modes 4 to 9 of op 242 read the rights descriptor instead. Zero is None.
 | 9 | bytes | 0 | Widen the Unit's root limit |
 | 9 | bytes | 1 | Take bytes back from it |
 
+Modes 10 to 14 join two children of the launcher with a connected pair of
+stream sockets. An `end` is the key of a whole Socket.
+
+| Mode | Index (`handle`) | Role (`operand`) | Value |
+|---:|---|---|---|
+| 10 | out* | 0 | One end. `out` gets the other. Always zero on macOS |
+| 11 | end | 0 | Another Socket for the same end |
+| 12 | end | 0 | 1 after both directions are shut down for every copy |
+| 13 | end | 0 | 1 once the other end is gone or the pair was cut |
+| 14 | WriteHalf | [end, byte]* | 1 if the byte went out with a copy of the end, 2 if the stream is full, 0 if it is over |
+
+No mode waits. A process that dies does not end a pair while the launcher
+keeps a copy of its end, so the launcher cuts the pair with mode 12.
+
 Modes 6 and 7 walk one sequence of set 1 and 2 records in descriptor order.
 It has no gaps and never changes. Private rights are not counted in it. Mode 8
 needs the exact label and the matching kind: `3 << 32 | 16` for the
