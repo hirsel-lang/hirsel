@@ -4154,18 +4154,134 @@ fn turns_vectors(p: machine.Plan, vectors: List[bool], from: u64) -> bool {
     false
 }
 
+fn packs(o: machine.Op) -> bool {
+    if let machine.Pack(op: op, ..) = o {
+        return !machine.pack_lone(op)
+    }
+    if let machine.MovePack(..) = o {
+        return true
+    }
+    false
+}
+
 fn holds_vectors(ops: List[machine.Op]) -> bool {
     for o in view ops {
-        if wide_vector(o) {
+        if let machine.LoadAt(dst: r, ..) | machine.StoreAt(src: r, ..) = o && r >= machine.XMM0 {
+            return true
+        }
+        if packs(o) {
             return true
         }
     }
     false
 }
 
+// Float operation `o` with its operand `t` read from address `x` instead. An operand on the left
+// can change sides in a sum or product, since only which NaN results depends on the order.
+fn float_from(o: machine.Op, t: u8, x: machine.Sum) -> Option[machine.Op] {
+    let machine.Float(op: fo, wide: w, dst: d, left: l, right: r) = o else {
+        return None
+    }
+    if l == r {
+        return None
+    }
+    let swaps = fo == machine.FAdd || fo == machine.FMul
+    if r == t && (swaps || fo == machine.FSub || fo == machine.FDiv) {
+        return Some(machine.FloatAt(op: fo, wide: w, dst: d, left: l, at: x))
+    }
+    if l == t && swaps && d != t {
+        return Some(machine.FloatAt(op: fo, wide: w, dst: d, left: r, at: x))
+    }
+    None
+}
+
+// Float operation `o` reading register `s` where it read `t`. The result must land elsewhere: a
+// two-operand form writes it before it reads the right operand.
+fn float_with(o: machine.Op, t: u8, s: u8) -> Option[machine.Op] {
+    let machine.Float(op: fo, wide: w, dst: d, left: l, right: r) = o else {
+        return None
+    }
+    if l != t && r != t || d < machine.XMM0 || d == s {
+        return None
+    }
+    let left = if l == t {
+        s
+    } else {
+        l
+    }
+    let right = if r == t {
+        s
+    } else {
+        r
+    }
+    Some(machine.Float(op: fo, wide: w, dst: d, left: left, right: right))
+}
+
+// Let a float operation read a spilled operand from its frame word when nothing else reads the
+// register it was loaded into. A word stored just before is still in the register it came from.
+fn read_spilled_floats(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+) {
+    let mut scalar = false
+    let mut stored: Option[(u64, u64, u8)] = None
+    for j in 0u64 .. list.len(p.blocks[i].ops) {
+        if let machine.Move(dst: machine.Slot(s), src: machine.Reg(r)) = p.blocks[i].ops[j] {
+            stored = Some((j, s, r))
+            continue
+        }
+        let machine.Move(dst: machine.Reg(t), src: machine.Slot(s)) = p.blocks[i].ops[j] else {
+            continue
+        }
+        if t < machine.XMM0 {
+            continue
+        }
+        // Runs of vector ops are paired by the frame address they start at.
+        if !scalar {
+            for o in view p.blocks[i].ops {
+                if packs(o) {
+                    return
+                }
+            }
+            scalar = true
+        }
+        let last = replace(mut stored, None)
+        let k = past(p.blocks[i].ops, j + 1)
+        if k == list.len(p.blocks[i].ops) {
+            continue
+        }
+        let folded = if let Some(
+            (at, kept, r),
+        ) = last && kept == s && past(p.blocks[i].ops, at + 1) == j {
+            if r < machine.XMM0 {
+                None
+            } else {
+                float_with(p.blocks[i].ops[k], t, r)
+            }
+        } else if let Some(x) = pack_slot(s) {
+            float_from(p.blocks[i].ops[k], t, x)
+        } else {
+            None
+        }
+        let Some(o) = folded else {
+            continue
+        }
+        if list.is_empty(ins) {
+            find_live_ins(p, mut ins, mut scratch)
+        }
+        let (_, writes) = reg_effect(p, p.blocks[i].ops, k)
+        if live_at(p, ins, mut scratch.tail, i, k + 1) & ~writes & reg_bit(t) == 0 {
+            p.blocks[i].ops[j] = machine.Term
+            p.blocks[i].ops[k] = o
+        }
+    }
+}
+
 // Indexed accesses to words of the frame that name the frame's own register, so that no
-// instruction makes the address of the first word.
-fn frame_accesses(mut p: machine.Plan, mut scratch: BackendScratch) {
+// instruction makes the address of the first word. A spilled float is read where it is used.
+pkg fn frame_accesses(mut p: machine.Plan, mut scratch: BackendScratch) {
     let mut ins: List[u64] = []
     let mut vectors: List[bool] = []
     let mut vector = false
@@ -4176,7 +4292,7 @@ fn frame_accesses(mut p: machine.Plan, mut scratch: BackendScratch) {
     }
     let mut asked = 0u64
     for i in 0u64 .. list.len(p.blocks) {
-        // Runs of vector ops are paired by the frame address they start at.
+        read_spilled_floats(mut p, mut ins, mut scratch, i)
         if vectors[i] {
             continue
         }
