@@ -112,6 +112,34 @@ def runLoop (step : σ → Prog (LoopAction σ β ρ)) (init : σ) : Prog (Sum (
   | .ret r => pure (.inr r)
 partial_fixpoint
 
+def runFor (xs : List α) (step : α → σ → Prog (LoopAction σ Unit ρ)) (init : σ) :
+    Prog (Sum σ ρ) :=
+  match xs with
+  | [] => pure (.inl init)
+  | x :: rest => do
+    match ← step x init with
+    | .cont next => runFor rest step next
+    | .brk () final => pure (.inl final)
+    | .ret r => pure (.inr r)
+
+open Lean.Order in
+@[partial_fixpoint_monotone]
+theorem runFor_mono {γ : Sort u} [PartialOrder γ]
+    (xs : List α) (step : γ → α → σ → Prog (LoopAction σ Unit ρ)) (init : σ)
+    (h : monotone step) : monotone fun z => runFor xs (step z) init := by
+  induction xs generalizing init with
+  | nil => intro x y _; exact PartialOrder.rel_refl
+  | cons hd tl ih =>
+    intro x y hxy
+    simp only [runFor]
+    refine PartialOrder.rel_trans (MonoBind.bind_mono_left (h x y hxy hd init)) ?_
+    apply MonoBind.bind_mono_right
+    intro r
+    cases r with
+    | cont next => exact ih next x y hxy
+    | brk _ _ => exact PartialOrder.rel_refl
+    | ret _ => exact PartialOrder.rel_refl
+
 def assert (cond : Bool) : Prog Unit :=
   if cond then pure () else throw .fail
 

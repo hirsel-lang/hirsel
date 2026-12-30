@@ -1,4 +1,4 @@
-type LoopCtx = ForLoop | RunLoop(String)
+type LoopCtx = ForLoop | RunLoop(String) | RetWrap
 
 type PlaceStep = Part(ty: u32, idx: u64) | At(ty: u32, idx: String)
 
@@ -433,17 +433,24 @@ fn pack_return_expr(em: Emit, val: String) -> String {
 }
 
 fn emit_packed_return(mut em: Emit, packed: String) {
-    let mut in_run = false
-    for ctx in em.loops {
-        if let RunLoop(..) = ctx {
-            in_run = true
+    let mut i = list.len(em.loops)
+    while i > 0 {
+        i -= 1
+        match em.loops[i] {
+            RunLoop(..) => {
+                emit_line(mut em, "return .ret \(packed)")
+                em.dead = true
+                return
+            },
+            RetWrap => {
+                emit_line(mut em, "return (Sum.inr \(packed))")
+                em.dead = true
+                return
+            },
+            ForLoop => (),
         }
     }
-    if in_run {
-        emit_line(mut em, "return .ret \(packed)")
-    } else {
-        emit_line(mut em, "return \(packed)")
-    }
+    emit_line(mut em, "return \(packed)")
     em.dead = true
 }
 
@@ -1219,6 +1226,206 @@ fn collect_local_closure_writes(
     }
 }
 
+// Whether `e` contains a function-exiting jump (`return`/`?`) or a loop jump (`break`/`continue`)
+// targeting a loop outside `e`. Skips closure bodies.
+fn expr_ctrl(m: source.syntax.Module, e: source.syntax.ExprId, in_loop: bool) -> (bool, bool) {
+    match source.syntax.expr(m, e) {
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | SizeOf(..)
+            | Format(..)
+            | Unset(..)
+            | Closure(..) => (false, false),
+        Continue(label: lbl, ..) => (false, !in_loop || lbl != source.syntax.NO_TOKEN),
+        Break(label: lbl, value: ov, ..) => {
+            let mut r = false
+            let mut l = !in_loop || lbl != source.syntax.NO_TOKEN
+            if let Some(v) = ov {
+                let (vr, vl) = expr_ctrl(m, v, in_loop)
+                r = r || vr
+                l = l || vl
+            }
+            (r, l)
+        },
+        Return(value: ov, ..) => {
+            let mut l = false
+            if let Some(v) = ov {
+                let (_, vl) = expr_ctrl(m, v, in_loop)
+                l = vl
+            }
+            (true, l)
+        },
+        Try(value: x, ..) => {
+            let (_, xl) = expr_ctrl(m, x, in_loop)
+            (true, xl)
+        },
+        TryMap(value: a, mapper: b, ..) => {
+            let (_, al) = expr_ctrl(m, a, in_loop)
+            let (_, bl) = expr_ctrl(m, b, in_loop)
+            (true, al || bl)
+        },
+        Unary(operand: x, ..)
+            | Field(base: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | RegionBlock(body: x, ..)
+            | Entered(body: x, ..)
+            | Moved(operand: x, ..) => expr_ctrl(m, x, in_loop),
+        Loop(body: x, limit: limit, ..) => {
+            let mut l = false
+            if let Some(lm) = limit {
+                let (_, ll) = expr_ctrl(m, lm, in_loop)
+                l = l || ll
+            }
+            let (_, bl) = expr_ctrl(m, x, true)
+            (true, l || bl)
+        },
+        While(condition: a, limit: limit, body: b, ..) => {
+            let mut l = false
+            if let Some(lm) = limit {
+                let (_, ll) = expr_ctrl(m, lm, in_loop)
+                l = l || ll
+            }
+            let (_, cl) = expr_ctrl(m, a, true)
+            let (_, bl) = expr_ctrl(m, b, true)
+            (true, l || cl || bl)
+        },
+        For(iter: a, body: b, ..) => {
+            let (_, al) = expr_ctrl(m, a, in_loop)
+            let (_, bl) = expr_ctrl(m, b, true)
+            (true, al || bl)
+        },
+        Binary(left: a, right: b, ..)
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..) => {
+            let (ar, al) = expr_ctrl(m, a, in_loop)
+            let (br, bl) = expr_ctrl(m, b, in_loop)
+            (ar || br, al || bl)
+        },
+        Call(callee: f, args: a, ..) | Update(source: f, fields: a, ..) => {
+            let (mut r, mut l) = expr_ctrl(m, f, in_loop)
+            for i in check.low(a) .. check.high(a) {
+                let (ar, al) = expr_ctrl(m, m.args[i].value, in_loop)
+                r = r || ar
+                l = l || al
+            }
+            (r, l)
+        },
+        Elements(items: a, ..) | Tuple(items: a, ..) => {
+            let mut r = false
+            let mut l = false
+            for i in check.low(a) .. check.high(a) {
+                let (ar, al) = expr_ctrl(m, m.args[i].value, in_loop)
+                r = r || ar
+                l = l || al
+            }
+            (r, l)
+        },
+        If(condition: cond, yes: y, no: n, ..) => {
+            let (cr, cl) = expr_ctrl(m, cond, in_loop)
+            let (yr, yl) = expr_ctrl(m, y, in_loop)
+            let mut r = cr || yr
+            let mut l = cl || yl
+            if let Some(x) = n {
+                let (nr, nl) = expr_ctrl(m, x, in_loop)
+                r = r || nr
+                l = l || nl
+            }
+            (r, l)
+        },
+        Match(subject: s, arms: a, ..) => {
+            let (mut r, mut l) = expr_ctrl(m, s, in_loop)
+            for i in check.low(a) .. check.high(a) {
+                let arm = view m.arms[i]
+                if let Some(g) = arm.guard {
+                    let (gr, gl) = expr_ctrl(m, g, in_loop)
+                    r = r || gr
+                    l = l || gl
+                }
+                let (br, bl) = expr_ctrl(m, arm.body, in_loop)
+                r = r || br
+                l = l || bl
+            }
+            (r, l)
+        },
+        Block(stmts: ss, tail: t, ..) => {
+            let mut r = false
+            let mut l = false
+            for i in check.low(ss) .. check.high(ss) {
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => {
+                        let (vr, vl) = expr_ctrl(m, v, in_loop)
+                        r = r || vr
+                        l = l || vl
+                    },
+                    Assign(target: tgt, value: v, ..) => {
+                        let (tr, tl) = expr_ctrl(m, tgt, in_loop)
+                        let (vr, vl) = expr_ctrl(m, v, in_loop)
+                        r = r || tr || vr
+                        l = l || tl || vl
+                    },
+                }
+            }
+            if let Some(x) = t {
+                let (tr, tl) = expr_ctrl(m, x, in_loop)
+                r = r || tr
+                l = l || tl
+            }
+            (r, l)
+        },
+    }
+}
+
+fn exprs_ctrl(m: source.syntax.Module, es: List[source.syntax.ExprId]) -> (bool, bool) {
+    let mut r = false
+    let mut l = false
+    for e in es {
+        let (er, el) = expr_ctrl(m, e, false)
+        r = r || er
+        l = l || el
+    }
+    (r, l)
+}
+
+fn outer_mut_names(
+    m: source.syntax.Module,
+    c: check.Checked,
+    em: Emit,
+    es: List[source.syntax.ExprId],
+    extra_roots: List[u32],
+    decl_limit: u64,
+) -> List[String] {
+    let mut mutated = mutated_by(m, c, em, es)
+    for lid in extra_roots {
+        push_local(mut mutated, Some(lid))
+    }
+    let mut i = 0u64
+    while i < list.len(mutated) {
+        if let Some(a) = map.get(em.aliases, mutated[i]) {
+            push_local(mut mutated, Some(a.parent.root))
+        }
+        i += 1
+    }
+    let mut names: List[String] = []
+    for j in 0u64 .. decl_limit {
+        let lid = em.declared[j]
+        if list.contains(mutated, lid) && local_is_mutable(em, lid) {
+            list.push(mut names, lookup_local(em, lid))
+        }
+    }
+    for sp in em.scoped_params {
+        list.push(mut names, clone(sp.st_var))
+    }
+    if em.uses_refusals {
+        list.push(mut names, "h_refusals")
+    }
+    take names
+}
+
 // The locals `es` may write, with the places that writes to pattern names reach.
 fn mutated_by(
     m: source.syntax.Module,
@@ -1717,13 +1924,28 @@ fn emit_arms(
                 emit_expr(m, c, plan, mut em, g)?
             } else {
                 let t = fresh_tmp(mut em)
-                emit_line(mut em, "let \(t) : Bool ← if \(joined(s.tests, " && ")) then do")
+                let (gr, gl) = expr_ctrl(m, g, false)
+                let pure_guard = em.recursive
+                    && !gr
+                    && !gl
+                    && list.is_empty(outer_mut_names(m, c, em, [g], [], list.len(em.declared)))
+                let open = if pure_guard {
+                    "("
+                } else {
+                    ""
+                }
+                let close = if pure_guard {
+                    ")"
+                } else {
+                    ""
+                }
+                emit_line(mut em, "let \(t) : Bool ← \(open)if \(joined(s.tests, " && ")) then do")
                 em.indent += 2
                 let gv = emit_expr(m, c, plan, mut em, g)?
                 emit_line(mut em, "pure \(gv)")
                 em.indent -= 1
                 em.dead = outer
-                emit_line(mut em, "else pure false")
+                emit_line(mut em, "else pure false\(close)")
                 em.indent -= 1
                 t
             }
@@ -1808,11 +2030,30 @@ fn emit_arms(
         }
         list.push(mut tries, "(match \(subj) with | \(s.parts[0]) => \(hit)\(miss))")
     }
-    let mut sel = emit_let(mut em, joined(tries, " <|> "))
+    let mut sel = if em.recursive {
+        emit_run(mut em, "pure (\(joined(tries, " <|> ")))")
+    } else {
+        emit_let(mut em, joined(tries, " <|> "))
+    }
     let some_pat = "| some \(kept) => do"
     if let Some(g) = row.guard {
         let t = fresh_tmp(mut em)
-        emit_line(mut em, "let \(t) ← match \(sel) with")
+        let (gr, gl) = expr_ctrl(m, g, false)
+        let pure_guard = em.recursive
+            && !gr
+            && !gl
+            && list.is_empty(outer_mut_names(m, c, em, [g], [], list.len(em.declared)))
+        let open = if pure_guard {
+            "("
+        } else {
+            ""
+        }
+        let close = if pure_guard {
+            ")"
+        } else {
+            ""
+        }
+        emit_line(mut em, "let \(t) ← \(open)match \(sel) with")
         em.indent += 1
         emit_line(mut em, some_pat)
         em.indent += 1
@@ -1820,7 +2061,7 @@ fn emit_arms(
         emit_line(mut em, "pure (if \(gv) then \(sel) else none)")
         em.indent -= 1
         em.dead = outer
-        emit_line(mut em, "| _ => pure none")
+        emit_line(mut em, "| _ => pure none\(close)")
         em.indent -= 1
         sel = take t
     }
@@ -1878,6 +2119,7 @@ fn emit_match(
     if lends && !map.contains(em.mutable, subj) {
         subj = emit_let(mut em, subj)
     }
+    let outer_decl_n = list.len(em.declared)
     let mut rows: List[ArmRow] = []
     for i in check.low(arms) .. check.high(arms) {
         let arm = view m.arms[i]
@@ -1907,6 +2149,222 @@ fn emit_match(
         subj = emit_run(mut em, "pure \(subj)")
     }
     let ty = c.types[int.widen(e.index)]
+    let outer = em.dead
+    if em.recursive && ty != types.NEVER {
+        let mut scan_es: List[source.syntax.ExprId] = []
+        for r in rows {
+            if let Some(g) = r.guard {
+                list.push(mut scan_es, g)
+            }
+            list.push(mut scan_es, r.body)
+        }
+        let (has_ret, has_loop) = exprs_ctrl(m, scan_es)
+        if !has_loop {
+            let mut extra: List[u32] = []
+            if lends {
+                if let Some(p) = view place {
+                    list.push(mut extra, p.root)
+                }
+            }
+            let names = outer_mut_names(m, c, em, scan_es, extra, outer_decl_n)
+            let is_unit = ty == types.UNIT
+            let lty = if is_unit {
+                "Unit"
+            } else {
+                lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
+            }
+            if list.is_empty(names) && !has_ret {
+                if is_unit {
+                    emit_line(mut em, "let () ← (do")
+                    em.indent += 1
+                    emit_arms(m, c, plan, mut em, subj, place, rows, 0, None, false)?;
+                    let body_dead = em.dead
+                    em.indent -= 1
+                    em.dead = outer
+                    emit_line(mut em, ")")
+                    if body_dead {
+                        emit_unreachable(mut em)
+                    }
+                    return Ok("()")
+                }
+                let out = fresh_tmp(mut em)
+                emit_line(mut em, "let \(out) : \(lty) ← (do")
+                em.indent += 1
+                emit_arms(m, c, plan, mut em, subj, place, rows, 0, None, false)?;
+                let body_dead = em.dead
+                em.indent -= 1
+                em.dead = outer
+                emit_line(mut em, ")")
+                if body_dead {
+                    emit_unreachable(mut em)
+                }
+                return Ok(take out)
+            }
+            if !has_ret {
+                let res_var = if is_unit {
+                    "()"
+                } else {
+                    fresh_tmp(mut em)
+                }
+                let before = replace(mut em.out, "")
+                em.indent += 1
+                for vn in names {
+                    emit_line(mut em, "let mut \(vn) := \(vn)")
+                }
+                let inner_head = if is_unit {
+                    Some("")
+                } else {
+                    Some("let \(res_var) : \(lty) ← ")
+                }
+                emit_arms(m, c, plan, mut em, subj, place, rows, 0, inner_head, false)?;
+                let body_dead = em.dead
+                let mut ret_parts: List[String] = [clone(res_var)]
+                for vn in names {
+                    list.push(mut ret_parts, clone(vn))
+                }
+                if !body_dead {
+                    emit_line(mut em, "pure \(tuple_text(ret_parts))")
+                }
+                em.indent -= 1
+                let inner = replace(mut em.out, before)
+                em.dead = outer
+                if body_dead && is_unit {
+                    let dead_v = fresh_tmp(mut em)
+                    emit_line(mut em, "let \(dead_v) : Empty ← (do")
+                    string.push(mut em.out, inner)
+                    emit_line(mut em, ")")
+                    emit_line(mut em, "nomatch \(dead_v)")
+                    em.dead = true
+                    return Ok("()")
+                }
+                let out = if is_unit {
+                    "()"
+                } else {
+                    fresh_tmp(mut em)
+                }
+                let mut news: List[String] = []
+                for _ in names {
+                    list.push(mut news, fresh_tmp(mut em))
+                }
+                let mut pat_parts: List[String] = [
+                    if is_unit {
+                        "_"
+                    } else {
+                        clone(out)
+                    },
+                ]
+                for nv in news {
+                    list.push(mut pat_parts, clone(nv))
+                }
+                emit_line(mut em, "let \(tuple_text(pat_parts)) ← (do")
+                string.push(mut em.out, inner)
+                emit_line(mut em, ")")
+                for i in 0u64 .. list.len(names) {
+                    emit_line(mut em, "\(names[i]) := \(news[i])")
+                }
+                if body_dead {
+                    emit_unreachable(mut em)
+                }
+                return Ok(take out)
+            }
+            let res_var = if is_unit {
+                "()"
+            } else {
+                fresh_tmp(mut em)
+            }
+            let before = replace(mut em.out, "")
+            em.indent += 1
+            for vn in names {
+                emit_line(mut em, "let mut \(vn) := \(vn)")
+            }
+            list.push(mut em.loops, RetWrap)
+            let inner_head = if is_unit {
+                Some("")
+            } else {
+                Some("let \(res_var) : \(lty) ← ")
+            }
+            emit_arms(m, c, plan, mut em, subj, place, rows, 0, inner_head, false)?;
+            let _ = list.pop(mut em.loops)
+            let body_dead = em.dead
+            let mut ok_parts: List[String] = []
+            if !is_unit || list.is_empty(names) {
+                list.push(mut ok_parts, clone(res_var))
+            } else {
+                list.push(mut ok_parts, "()")
+            }
+            for vn in names {
+                list.push(mut ok_parts, clone(vn))
+            }
+            if !body_dead {
+                emit_line(mut em, "pure (Sum.inl \(tuple_text(ok_parts)))")
+            }
+            em.indent -= 1
+            let inner = replace(mut em.out, before)
+            em.dead = outer
+            let step = fresh_tmp(mut em)
+            if body_dead && is_unit {
+                let rt = clone(em.ret_type)
+                emit_line(mut em, "let \(step) : Sum Empty (\(rt)) ← (do")
+                string.push(mut em.out, inner)
+                emit_line(mut em, ")")
+                let ev = fresh_tmp(mut em)
+                let rv = fresh_tmp(mut em)
+                emit_line(mut em, "match \(step) with")
+                em.indent += 1
+                emit_line(mut em, "| Sum.inl \(ev) => nomatch \(ev)")
+                emit_line(mut em, "| Sum.inr \(rv) => do")
+                em.indent += 1
+                emit_packed_return(mut em, rv)
+                em.indent -= 2
+                em.dead = true
+                return Ok("()")
+            }
+            emit_line(mut em, "let \(step) ← (do")
+            string.push(mut em.out, inner)
+            emit_line(mut em, ")")
+            let out = if is_unit {
+                "()"
+            } else {
+                fresh_tmp(mut em)
+            }
+            let val_v = if is_unit {
+                "()"
+            } else {
+                fresh_tmp(mut em)
+            }
+            let mut news: List[String] = []
+            for _ in names {
+                list.push(mut news, fresh_tmp(mut em))
+            }
+            let mut inl_parts: List[String] = [clone(val_v)]
+            for nv in news {
+                list.push(mut inl_parts, clone(nv))
+            }
+            let rv = fresh_tmp(mut em)
+            if is_unit {
+                emit_line(mut em, "match \(step) with")
+            } else {
+                emit_line(mut em, "let \(out) : \(lty) ← match \(step) with")
+            }
+            em.indent += 1
+            emit_line(mut em, "| Sum.inl \(tuple_text(inl_parts)) => do")
+            em.indent += 1
+            for i in 0u64 .. list.len(names) {
+                emit_line(mut em, "\(names[i]) := \(news[i])")
+            }
+            emit_line(mut em, "pure \(val_v)")
+            em.indent -= 1
+            emit_line(mut em, "| Sum.inr \(rv) => do")
+            em.indent += 1
+            emit_packed_return(mut em, rv)
+            em.indent -= 2
+            em.dead = outer
+            if body_dead {
+                emit_unreachable(mut em)
+            }
+            return Ok(take out)
+        }
+    }
     if ty == types.UNIT || ty == types.NEVER {
         emit_arms(m, c, plan, mut em, subj, place, rows, 0, Some(""), false)?;
         return Ok("()")
@@ -3557,6 +4015,234 @@ fn emit_if(
     let ty = c.types[int.widen(e.index)]
     let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
     let outer = em.dead
+    if em.recursive && ty != types.NEVER {
+        let mut parts: List[source.syntax.ExprId] = [yes]
+        if let Some(x) = no {
+            list.push(mut parts, x)
+        }
+        let (has_ret, has_loop) = exprs_ctrl(m, parts)
+        if !has_loop {
+            let names = outer_mut_names(m, c, em, parts, [], list.len(em.declared))
+            let is_unit = ty == types.UNIT
+            if list.is_empty(names) && !has_ret {
+                let out = if is_unit {
+                    "()"
+                } else {
+                    fresh_tmp(mut em)
+                }
+                let head = if is_unit {
+                    "let () ← ("
+                } else {
+                    "let \(out) : \(lty) ← ("
+                }
+                emit_line(mut em, "\(head)if \(cv) then do")
+                em.indent += 2
+                emit_branch(m, c, plan, mut em, yes)?;
+                let yes_dead = em.dead
+                em.dead = outer
+                if let Some(x) = no {
+                    em.indent -= 1
+                    emit_line(mut em, "else do")
+                    em.indent += 1
+                    emit_branch(m, c, plan, mut em, x)?;
+                    em.indent -= 2
+                    let no_dead = em.dead
+                    em.dead = outer
+                    emit_line(mut em, ")")
+                    if yes_dead && no_dead {
+                        emit_unreachable(mut em)
+                    }
+                } else {
+                    em.indent -= 1
+                    emit_line(mut em, "else pure ())")
+                    em.indent -= 1
+                }
+                return Ok(take out)
+            }
+            if !has_ret {
+                let res_var = if is_unit {
+                    "()"
+                } else {
+                    fresh_tmp(mut em)
+                }
+                let before = replace(mut em.out, "")
+                em.indent += 1
+                for vn in names {
+                    emit_line(mut em, "let mut \(vn) := \(vn)")
+                }
+                let inner_head = if is_unit {
+                    ""
+                } else {
+                    "let \(res_var) : \(lty) ← "
+                }
+                emit_line(mut em, "\(inner_head)if \(cv) then do")
+                em.indent += 2
+                emit_branch(m, c, plan, mut em, yes)?;
+                let yes_dead = em.dead
+                em.dead = outer
+                if let Some(x) = no {
+                    em.indent -= 1
+                    emit_line(mut em, "else do")
+                    em.indent += 1
+                    emit_branch(m, c, plan, mut em, x)?
+                }
+                em.indent -= 2
+                let body_dead = outer || yes_dead && em.dead
+                em.dead = body_dead
+                let mut ret_parts: List[String] = [clone(res_var)]
+                for vn in names {
+                    list.push(mut ret_parts, clone(vn))
+                }
+                if !body_dead {
+                    emit_line(mut em, "pure \(tuple_text(ret_parts))")
+                }
+                em.indent -= 1
+                let inner = replace(mut em.out, before)
+                em.dead = outer
+                if body_dead && is_unit {
+                    let dead_v = fresh_tmp(mut em)
+                    emit_line(mut em, "let \(dead_v) : Empty ← (do")
+                    string.push(mut em.out, inner)
+                    emit_line(mut em, ")")
+                    emit_line(mut em, "nomatch \(dead_v)")
+                    em.dead = true
+                    return Ok("()")
+                }
+                let out = if is_unit {
+                    "()"
+                } else {
+                    fresh_tmp(mut em)
+                }
+                let mut news: List[String] = []
+                for _ in names {
+                    list.push(mut news, fresh_tmp(mut em))
+                }
+                let mut pat_parts: List[String] = [
+                    if is_unit {
+                        "_"
+                    } else {
+                        clone(out)
+                    },
+                ]
+                for nv in news {
+                    list.push(mut pat_parts, clone(nv))
+                }
+                emit_line(mut em, "let \(tuple_text(pat_parts)) ← (do")
+                string.push(mut em.out, inner)
+                emit_line(mut em, ")")
+                for i in 0u64 .. list.len(names) {
+                    emit_line(mut em, "\(names[i]) := \(news[i])")
+                }
+                if body_dead {
+                    emit_unreachable(mut em)
+                }
+                return Ok(take out)
+            }
+            let res_var = if is_unit {
+                "()"
+            } else {
+                fresh_tmp(mut em)
+            }
+            let before = replace(mut em.out, "")
+            em.indent += 1
+            for vn in names {
+                emit_line(mut em, "let mut \(vn) := \(vn)")
+            }
+            list.push(mut em.loops, RetWrap)
+            let inner_head = if is_unit {
+                ""
+            } else {
+                "let \(res_var) : \(lty) ← "
+            }
+            emit_line(mut em, "\(inner_head)if \(cv) then do")
+            em.indent += 2
+            emit_branch(m, c, plan, mut em, yes)?;
+            let yes_dead = em.dead
+            em.dead = outer
+            if let Some(x) = no {
+                em.indent -= 1
+                emit_line(mut em, "else do")
+                em.indent += 1
+                emit_branch(m, c, plan, mut em, x)?
+            }
+            em.indent -= 2
+            let _ = list.pop(mut em.loops)
+            let body_dead = outer || yes_dead && em.dead
+            em.dead = body_dead
+            let mut ok_parts: List[String] = [clone(res_var)]
+            for vn in names {
+                list.push(mut ok_parts, clone(vn))
+            }
+            if !body_dead {
+                emit_line(mut em, "pure (Sum.inl \(tuple_text(ok_parts)))")
+            }
+            em.indent -= 1
+            let inner = replace(mut em.out, before)
+            em.dead = outer
+            let step = fresh_tmp(mut em)
+            if body_dead && is_unit {
+                let rt = clone(em.ret_type)
+                emit_line(mut em, "let \(step) : Sum Empty (\(rt)) ← (do")
+                string.push(mut em.out, inner)
+                emit_line(mut em, ")")
+                let ev = fresh_tmp(mut em)
+                let rv = fresh_tmp(mut em)
+                emit_line(mut em, "match \(step) with")
+                em.indent += 1
+                emit_line(mut em, "| Sum.inl \(ev) => nomatch \(ev)")
+                emit_line(mut em, "| Sum.inr \(rv) => do")
+                em.indent += 1
+                emit_packed_return(mut em, rv)
+                em.indent -= 2
+                em.dead = true
+                return Ok("()")
+            }
+            emit_line(mut em, "let \(step) ← (do")
+            string.push(mut em.out, inner)
+            emit_line(mut em, ")")
+            let out = if is_unit {
+                "()"
+            } else {
+                fresh_tmp(mut em)
+            }
+            let val_v = if is_unit {
+                "()"
+            } else {
+                fresh_tmp(mut em)
+            }
+            let mut news: List[String] = []
+            for _ in names {
+                list.push(mut news, fresh_tmp(mut em))
+            }
+            let mut inl_parts: List[String] = [clone(val_v)]
+            for nv in news {
+                list.push(mut inl_parts, clone(nv))
+            }
+            let rv = fresh_tmp(mut em)
+            if is_unit {
+                emit_line(mut em, "match \(step) with")
+            } else {
+                emit_line(mut em, "let \(out) : \(lty) ← match \(step) with")
+            }
+            em.indent += 1
+            emit_line(mut em, "| Sum.inl \(tuple_text(inl_parts)) => do")
+            em.indent += 1
+            for i in 0u64 .. list.len(names) {
+                emit_line(mut em, "\(names[i]) := \(news[i])")
+            }
+            emit_line(mut em, "pure \(val_v)")
+            em.indent -= 1
+            emit_line(mut em, "| Sum.inr \(rv) => do")
+            em.indent += 1
+            emit_packed_return(mut em, rv)
+            em.indent -= 2
+            em.dead = outer
+            if body_dead {
+                emit_unreachable(mut em)
+            }
+            return Ok(take out)
+        }
+    }
     let out = if ty == types.UNIT || ty == types.NEVER {
         "()"
     } else {
@@ -3600,16 +4286,31 @@ fn emit_and_or(
     } else {
         "!\(lv)"
     }
-    emit_line(mut em, "let \(tmp) : Bool ← if \(test) then do")
-    em.indent += 2
-    emit_branch(m, c, plan, mut em, right)?;
-    em.indent -= 1
-    em.dead = outer
     let short = if is_and {
         "false"
     } else {
         "true"
     }
+    if em.recursive {
+        let (has_ret, has_loop) = expr_ctrl(m, right, false)
+        if !has_ret
+            && !has_loop
+            && list.is_empty(outer_mut_names(m, c, em, [right], [], list.len(em.declared))) {
+            emit_line(mut em, "let \(tmp) : Bool ← (if \(test) then do")
+            em.indent += 2
+            emit_branch(m, c, plan, mut em, right)?;
+            em.indent -= 1
+            em.dead = outer
+            emit_line(mut em, "else pure \(short))")
+            em.indent -= 1
+            return Ok(take tmp)
+        }
+    }
+    emit_line(mut em, "let \(tmp) : Bool ← if \(test) then do")
+    em.indent += 2
+    emit_branch(m, c, plan, mut em, right)?;
+    em.indent -= 1
+    em.dead = outer
     emit_line(mut em, "else pure \(short)")
     em.indent -= 1
     Ok(take tmp)
@@ -4097,7 +4798,7 @@ fn emit_expr(
             }
             let line = match list.last(em.loops) {
                 Some(RunLoop(st)) => "return .brk \(v) \(st)",
-                Some(ForLoop) | None => "break",
+                Some(ForLoop) | Some(RetWrap) | None => "break",
             }
             emit_line(mut em, line)
             em.dead = true
@@ -4106,7 +4807,7 @@ fn emit_expr(
         Continue(..) => {
             let line = match list.last(em.loops) {
                 Some(RunLoop(st)) => "return .cont \(st)",
-                Some(ForLoop) | None => "continue",
+                Some(ForLoop) | Some(RetWrap) | None => "continue",
             }
             emit_line(mut em, line)
             em.dead = true
@@ -4123,6 +4824,70 @@ fn emit_expr(
             }
             let outer = em.dead
             let shapes = lower_pat(m, c, plan, mut em, pat, None, false, false)
+            if em.recursive {
+                let mutated = mutated_by(m, c, em, [body])
+                let mut names: List[String] = []
+                for lid in em.declared {
+                    if list.contains(mutated, lid) && local_is_mutable(em, lid) {
+                        list.push(mut names, lookup_local(em, lid))
+                    }
+                }
+                for sp in em.scoped_params {
+                    list.push(mut names, clone(sp.st_var))
+                }
+                if em.uses_refusals {
+                    list.push(mut names, "h_refusals")
+                }
+                let st = tuple_text(names)
+                let st_pat = if list.is_empty(names) {
+                    "_"
+                } else {
+                    clone(st)
+                }
+                let end = fresh_tmp(mut em)
+                let ret_type = clone(em.ret_type)
+                emit_line(
+                    mut em, "let \(end) ← Hirsel.Model.runFor (ρ := \(ret_type)) \(items) (fun \(shapes[0].parts[0]) \(st_pat) => do",
+                )
+                em.indent += 2
+                for vn in names {
+                    emit_line(mut em, "let mut \(vn) := \(vn)")
+                }
+                list.push(mut em.loops, RunLoop(clone(st)))
+                open_binds(mut em, shapes[0], None)
+                let _ = emit_expr(m, c, plan, mut em, body)?
+                emit_line(mut em, "pure (.cont \(st))")
+                let _ = list.pop(mut em.loops)
+                em.indent -= 1
+                em.dead = outer
+                emit_line(mut em, ") \(st)")
+                em.indent -= 1
+                emit_line(mut em, "match \(end) with")
+                em.indent += 1
+                let mut news: List[String] = []
+                for _ in names {
+                    list.push(mut news, fresh_tmp(mut em))
+                }
+                let news_pat = if list.is_empty(news) {
+                    "_"
+                } else {
+                    tuple_text(news)
+                }
+                emit_line(mut em, "| .inl \(news_pat) => do")
+                em.indent += 1
+                for i in 0u64 .. list.len(names) {
+                    emit_line(mut em, "\(names[i]) := \(news[i])")
+                }
+                emit_line(mut em, "pure ()")
+                em.indent -= 1
+                let ret = fresh_tmp(mut em)
+                emit_line(mut em, "| .inr \(ret) => do")
+                em.indent += 1
+                emit_packed_return(mut em, ret)
+                em.indent -= 2
+                em.dead = outer
+                return Ok("()")
+            }
             emit_line(mut em, "for \(shapes[0].parts[0]) in \(items) do")
             em.indent += 1
             list.push(mut em.loops, ForLoop)
