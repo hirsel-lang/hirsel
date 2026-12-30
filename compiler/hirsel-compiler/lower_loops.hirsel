@@ -929,20 +929,34 @@ type ImmutableLiteralRef: plain {
     literal_root: u64
 }
 
-fn literal_info(b: ir.Body, v: u64) -> Option[(u32, u32)] {
-    for inst in b.insts {
-        if let ir.Literal(
-            result: r,
-            literal: lit,
-            placed: at,
-        ) = inst && ir.value_name(r) == v && lit < FUNCTION_NUMBER && at != check.NONE {
-            return Some((lit, at))
-        }
+fn literal_info(b: ir.Body, defs: List[u64], v: u64) -> Option[(u32, u32)] {
+    if defs[v] == PR_NONE {
+        return None
     }
-    None
+    match b.insts[defs[v]] {
+        ir.Literal(literal: lit, placed: at, ..) if lit < FUNCTION_NUMBER && at != check.NONE => {
+            Some((lit, at))
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => None,
+    }
 }
 
-fn immutable_literal_ref(b: ir.Body, a: ir.AddressId) -> Option[ImmutableLiteralRef] {
+// `defs` is where each value is made, or nothing until the first such read asks.
+fn immutable_literal_ref(
+    b: ir.Body,
+    mut defs: List[u64],
+    a: ir.AddressId,
+) -> Option[ImmutableLiteralRef] {
     let row = b.addresses[int.widen(a.id)]
     if row.steps.len != 1 {
         return None
@@ -957,7 +971,10 @@ fn immutable_literal_ref(b: ir.Body, a: ir.AddressId) -> Option[ImmutableLiteral
         return None
     }
     let root = ir.value_name(v)
-    let (lit, at) = literal_info(b, root)?
+    if list.is_empty(defs) {
+        defs = all_value_defs(b)
+    }
+    let (lit, at) = literal_info(b, defs, root)?
     Some(ImmutableLiteralRef(key: (int.widen(lit), int.widen(at)), literal_root: root))
 }
 
@@ -3183,7 +3200,15 @@ fn rewrite_biased_strided_muls(b: ir.Body, mut known: Known) -> Option[ir.Body] 
     }
     let defs = all_value_defs(b)
     let (iv_map, iv_head) = build_strided_iv_map(b, f, defs)
-    let n_vals = list.len(iv_map)
+    let mut strided: List[u64] = ir.empty_list()
+    for sv in 0u64 .. list.len(iv_map) {
+        if iv_head[sv] != PR_NONE {
+            ir.push(mut strided, sv)
+        }
+    }
+    if list.is_empty(strided) {
+        return None
+    }
     let mut hits: List[(u64, u64, u64, u64, u64)] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
         let span = b.blocks[t].insts
@@ -3208,10 +3233,9 @@ fn rewrite_biased_strided_muls(b: ir.Body, mut known: Known) -> Option[ir.Body] 
             let other_n = ir.value_name(other)
             let mut match_sv = PR_NONE
             let mut bias = 0u64
-            for sv in 0u64 .. n_vals {
+            for sv in strided {
                 if iv_map[sv].0 == other_n
                     && iv_map[sv].1 == stride
-                    && iv_head[sv] != PR_NONE
                     && pr_dominates(f.idom, iv_head[sv], t) {
                     match_sv = sv
                     break
@@ -3220,10 +3244,9 @@ fn rewrite_biased_strided_muls(b: ir.Body, mut known: Known) -> Option[ir.Body] 
             if match_sv == PR_NONE {
                 if let Some((base_v, c)) = peel_add_const(b, defs, other) {
                     let bv = ir.value_name(base_v)
-                    for sv in 0u64 .. n_vals {
+                    for sv in strided {
                         if iv_map[sv].0 == bv
                             && iv_map[sv].1 == stride
-                            && iv_head[sv] != PR_NONE
                             && pr_dominates(f.idom, iv_head[sv], t) {
                             match_sv = sv
                             bias = int.wrapping_mul(c, stride)
@@ -6543,9 +6566,10 @@ fn pick_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     let mut room = PICK_BODY
     let mut s: Option[Sums] = None
+    let mut readers: Option[Readers] = None
     let mut out: Option[ir.Body] = None
     for q in loop_groups(b, f, true, None) {
-        let Some(pick) = loop_pick(b, f, q, mut s) else {
+        let Some(pick) = loop_pick(b, f, q, mut s, mut readers) else {
             continue
         }
         if pick.size > room {
@@ -6569,11 +6593,21 @@ fn pick_word(b: ir.Body, t: u64) -> Option[ir.ValueId] {
     }
 }
 
-fn loop_pick(b: ir.Body, f: PrFlow, q: Turning, mut s: Option[Sums]) -> Option[Pick] {
+fn loop_pick(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    mut s: Option[Sums],
+    mut readers: Option[Readers],
+) -> Option[Pick] {
     if !natural_loop(f, q) {
         return None
     }
     let cost = pick_cost(b, q)?
+    // No word has more than PICK_TESTS tests that count.
+    if cost > PICK_LOOP * PICK_TESTS {
+        return None
+    }
     let mut most = 0u64
     for t in q.blocks {
         if let Some(v) = pick_word(b, t) {
@@ -6589,7 +6623,7 @@ fn loop_pick(b: ir.Body, f: PrFlow, q: Turning, mut s: Option[Sums]) -> Option[P
     if !head_repeats(b, f, q) {
         return None
     }
-    let all = with_exits(b, f, q)?
+    let all = with_exits(b, f, q, mut readers)?
     let u = turn_defs(b, all, None)
     if option.is_none(pick_cost(b, all)) || !calls_copy(b, all, u) {
         return None
@@ -6732,9 +6766,77 @@ fn block_cost(b: ir.Body, t: u64) -> u64 {
     n
 }
 
+// Which blocks read each name, and how the blocks nest by dominance, so that what a loop hands
+// to the blocks after it is found without looking at every block.
+type Readers {
+    // The last of the reads of each name. A read has its block and the read of the name before it.
+    last: List[u64],
+    reads: List[(u64, u64)],
+    // The blocks that `t` dominates, and `t` first, are those from `nest[spot[t]]` to before `end[t]`.
+    nest: List[u64],
+    spot: List[u64],
+    end: List[u64]
+}
+
+fn readers_of(b: ir.Body, f: PrFlow) -> Readers {
+    let mut r = Readers(last: [], reads: [], nest: [], spot: [], end: [])
+    ir.fill(mut r.last, ir.names(b), PR_NONE)
+    let mut uses: List[u64] = []
+    let mut made: List[u64] = []
+    for t in f.order {
+        ir.clear(mut uses)
+        ir.clear(mut made)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.operands(b, b.insts[i], mut uses, mut made)
+        }
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            let before = r.last[x]
+            if before == PR_NONE || r.reads[before].0 != t {
+                r.last[x] = list.len(r.reads)
+                ir.push(mut r.reads, (t, before))
+            }
+        }
+    }
+    let n = list.len(b.blocks)
+    let mut size: List[u64] = []
+    ir.fill(mut size, n, 1)
+    let mut i = list.len(f.order)
+    while i > 1 {
+        i -= 1
+        let t = f.order[i]
+        size[f.idom[t]] += size[t]
+    }
+    let mut free: List[u64] = []
+    ir.fill(mut free, n, 0)
+    ir.fill(mut r.nest, n, PR_NONE)
+    ir.fill(mut r.spot, n, 0)
+    ir.fill(mut r.end, n, 0)
+    for i in 0u64 .. list.len(f.order) {
+        let t = f.order[i]
+        if i != 0 {
+            r.spot[t] = free[f.idom[t]]
+            free[f.idom[t]] += size[t]
+        }
+        r.nest[r.spot[t]] = t
+        r.end[t] = r.spot[t] + size[t]
+        free[t] = r.spot[t] + 1
+    }
+    take r
+}
+
+fn nested_in(r: Readers, roots: List[u64], t: u64) -> bool {
+    for x in roots {
+        if r.spot[t] >= r.spot[x] && r.spot[t] < r.end[x] {
+            return true
+        }
+    }
+    false
+}
+
 // The loop with the blocks after it that a copy must have of its own: those that read what
 // the loop computes on a way out other than the head's, and what lies between.
-fn with_exits(b: ir.Body, f: PrFlow, q: Turning) -> Option[Turning] {
+fn with_exits(b: ir.Body, f: PrFlow, q: Turning, mut readers: Option[Readers]) -> Option[Turning] {
     let mut all = Turning(
         head: q.head,
         blocks: clone(q.blocks),
@@ -6742,68 +6844,114 @@ fn with_exits(b: ir.Body, f: PrFlow, q: Turning) -> Option[Turning] {
         into: clone(q.into),
         back: clone(q.back),
     )
-    let after = side_exits(b, f, q)
-    if list.is_empty(after) {
+    if !leaves_aside(f, q) {
         return Some(take all)
     }
-    let mut left = PICK_EXITS
-    while let Some(t) = reading_exit(b, f, after, all) {
-        let mut pending: List[u64] = [t]
-        while let Some(x) = ir.pop(mut pending) {
-            if all.inside[x] || !after[x] {
-                continue
-            }
-            if left == 0 {
-                return None
-            }
-            left -= 1
-            if let ir.Raise(..) = b.blocks[x].term {
-                let mut uses: List[u64] = []
-                ir.terminator_uses(b, x, mut uses)
-                if !list.is_empty(uses) {
-                    return None
+    if option.is_none(view readers) {
+        readers = Some(readers_of(b, f))
+    }
+    let Some(r) = view readers else {
+        return None
+    }
+    let headed = past_head(f, q, r)
+    let mut uses: List[u64] = []
+    let mut made: List[u64] = []
+    let mut pending: List[u64] = []
+    let mut at = 0u64
+    while at < list.len(all.blocks) {
+        let d = all.blocks[at]
+        at += 1
+        ir.clear(mut made)
+        for i in int.widen(b.blocks[d].params.start) .. ir.end(b.blocks[d].params) {
+            ir.push(mut made, ir.value_name(b.pool[i]))
+        }
+        for i in int.widen(b.blocks[d].insts.start) .. ir.end(b.blocks[d].insts) {
+            add_word_defs(b, b.insts[i], mut made)
+        }
+        for v in made {
+            let mut read = r.last[v]
+            while read != PR_NONE {
+                let (t, before) = r.reads[read]
+                read = before
+                ir.push(mut pending, t)
+                while let Some(x) = ir.pop(mut pending) {
+                    if all.inside[x] || nested_in(r, headed, x) {
+                        continue
+                    }
+                    if list.len(all.blocks) == list.len(q.blocks) + PICK_EXITS {
+                        return None
+                    }
+                    if let ir.Raise(..) = b.blocks[x].term {
+                        ir.clear(mut uses)
+                        ir.terminator_uses(b, x, mut uses)
+                        if !list.is_empty(uses) {
+                            return None
+                        }
+                    }
+                    all.inside[x] = true
+                    ir.push(mut all.blocks, x)
+                    for p in f.preds[x] {
+                        ir.push(mut pending, p)
+                    }
                 }
             }
-            all.inside[x] = true
-            for p in f.preds[x] {
-                ir.push(mut pending, p)
-            }
         }
+    }
+    if list.len(all.blocks) != list.len(q.blocks) {
         // A copy renames an address where it is placed, so blocks keep the order of the flow.
-        ir.clear(mut all.blocks)
-        for x in f.order {
-            if all.inside[x] {
-                ir.push(mut all.blocks, x)
-            }
+        for i in 0u64 .. list.len(all.blocks) {
+            all.blocks[i] = f.rank[all.blocks[i]]
+        }
+        list.sort_ordered(mut all.blocks)
+        for i in 0u64 .. list.len(all.blocks) {
+            all.blocks[i] = f.order[all.blocks[i]]
         }
     }
     Some(take all)
 }
 
-// The blocks past a loop that it reaches other than through its head, or nothing without any.
-fn side_exits(b: ir.Body, f: PrFlow, q: Turning) -> List[bool] {
-    let mut after: List[bool] = []
-    let mut pending: List[u64] = []
+// Whether a loop leaves other than through its head.
+fn leaves_aside(f: PrFlow, q: Turning) -> bool {
     for t in q.blocks {
         if t != q.head {
             for x in f.succs[t] {
-                ir.push(mut pending, x)
+                if !q.inside[x] {
+                    return true
+                }
             }
         }
     }
-    while let Some(t) = ir.pop(mut pending) {
-        if q.inside[t] || !list.is_empty(after) && after[t] {
-            continue
+    false
+}
+
+// The blocks right below a loop's head that every way out reaches through the head. Of the
+// blocks the head dominates outside the loop, these and what they dominate are all that no
+// other way out reaches: a way to any of the rest passes the last block above it in the loop,
+// or joins one that does.
+fn past_head(f: PrFlow, q: Turning, r: Readers) -> List[u64] {
+    let mut out: List[u64] = []
+    let mut at = r.spot[q.head] + 1
+    while at < r.end[q.head] {
+        let t = r.nest[at]
+        if !q.inside[t] {
+            ir.push(mut out, t)
         }
-        if list.is_empty(after) {
-            ir.fill(mut after, list.len(b.blocks), false)
+        at = r.end[t]
+    }
+    let mut i = 0u64
+    while i < list.len(out) {
+        let mut aside = false
+        for p in f.preds[out[i]] {
+            aside = aside || p != q.head && (q.inside[p] || !nested_in(r, out, p))
         }
-        after[t] = true
-        for x in f.succs[t] {
-            ir.push(mut pending, x)
+        if aside {
+            let _ = list.remove(mut out, i)
+            i = 0
+        } else {
+            i += 1
         }
     }
-    after
+    out
 }
 
 fn reading_exit(b: ir.Body, f: PrFlow, after: List[bool], all: Turning) -> Option[u64] {
@@ -7590,11 +7738,12 @@ fn room_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         return None
     }
     let mut room = PICK_BODY
+    let mut readers: Option[Readers] = None
     let mut out: Option[ir.Body] = None
     for q in loop_groups(b, f, true, None) {
-        let mut fit = loop_room(b, f, q)
+        let mut fit = loop_room(b, f, q, mut readers)
         if option.is_none(view fit) {
-            fit = loop_spare(b, f, q)
+            fit = loop_spare(b, f, q, mut readers)
         }
         let Some(found) = fit else {
             continue
@@ -7613,11 +7762,11 @@ fn room_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     out
 }
 
-fn loop_room(b: ir.Body, f: PrFlow, q: Turning) -> Option[Room] {
+fn loop_room(b: ir.Body, f: PrFlow, q: Turning, mut readers: Option[Readers]) -> Option[Room] {
     if !natural_loop(f, q) || pick_cost(b, q)? > PICK_LOOP || !head_repeats(b, f, q) {
         return None
     }
-    let all = with_exits(b, f, q)?
+    let all = with_exits(b, f, q, mut readers)?
     let u = turn_defs(b, all, None)
     if option.is_none(pick_cost(b, all)) || !calls_copy(b, all, u) {
         return None
@@ -7883,7 +8032,7 @@ fn head_rises(
 
 // A loop may ask for room several times in a turn. A copy that asks for none does the same when
 // what all its turns could add fits before the limit.
-fn loop_spare(b: ir.Body, f: PrFlow, q: Turning) -> Option[Room] {
+fn loop_spare(b: ir.Body, f: PrFlow, q: Turning, mut readers: Option[Readers]) -> Option[Room] {
     if !natural_loop(f, q) || !head_repeats(b, f, q) {
         return None
     }
@@ -7901,7 +8050,7 @@ fn loop_spare(b: ir.Body, f: PrFlow, q: Turning) -> Option[Room] {
     if list.is_empty(tests) || cost > PICK_LOOP * list.len(tests) {
         return None
     }
-    let all = with_exits(b, f, q)?
+    let all = with_exits(b, f, q, mut readers)?
     let u = turn_defs(b, all, None)
     if option.is_none(pick_cost(b, all)) || !calls_copy(b, all, u) {
         return None
@@ -8192,7 +8341,13 @@ fn turn_limit(b: ir.Body, q: Turning, u: Turned, t: u64) -> Option[(u64, u64, ir
 
 // Even without a fixed stride, index < end <= length suffices on every visit.
 // A short list takes the original loop: it may leave before the first bad index.
-fn room_for_index(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> Option[Room] {
+fn room_for_index(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    u: Turned,
+    mut readers: Option[Readers],
+) -> Option[Room] {
     if b.task_base != 0 || !natural_loop(f, q) || !head_repeats(b, f, q) {
         return None
     }
@@ -8221,7 +8376,7 @@ fn room_for_index(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> Option[Room] 
             if pick_cost(b, q)? > PICK_LOOP {
                 return None
             }
-            let all = with_exits(b, f, q)?
+            let all = with_exits(b, f, q, mut readers)?
             if option.is_none(pick_cost(b, all)) || !calls_copy(b, all, turn_defs(b, all, None)) {
                 return None
             }
@@ -8610,6 +8765,7 @@ fn lead_reads(
         }
     }
     let mut any = false
+    let mut defs: List[u64] = []
     let mut names: Option[Handed] = None
     let mut incoming: List[List[u64]] = []
     let mut lists = ListNames(to: ir.empty_list(), kept: ir.empty_list())
@@ -8795,7 +8951,7 @@ fn lead_reads(
                     }
                     ir.Read(result: r, address: a) => {
                         let name = ir.value_name(r)
-                        if let Some(data) = immutable_literal_ref(b, a) {
+                        if let Some(data) = immutable_literal_ref(b, mut defs, a) {
                             if let Some(prev) = ir.map_get(lit_reads, data.key) {
                                 to[name] = prev
                                 gone[i] = true
@@ -10471,6 +10627,7 @@ fn split_or_close(
     let mut owned: Option[ir.Body] = None
     let mut any = false
     let mut room = PICK_BODY
+    let mut readers: Option[Readers] = None
     for q in view loops {
         let size = loop_size(b, q)
         if size > SPLIT_INSTS {
@@ -10516,7 +10673,9 @@ fn split_or_close(
             if room == 0 {
                 continue
             }
-            if let Some(found) = room_for_index(b, f, q, u) && found.pick.size <= room {
+            if let Some(
+                found,
+            ) = room_for_index(b, f, q, u, mut readers) && found.pick.size <= room {
                 room -= found.pick.size
                 if option.is_none(view owned) {
                     owned = Some(ir.dup(b))
