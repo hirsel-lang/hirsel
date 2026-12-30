@@ -2,8 +2,8 @@
 
 The portable runner exercises the verifier in `core/std/x509_chain.hirsel`.
 The standard library publishes that file under `std.x509_key`. The standalone
-leaf parser and signature check come from the frozen `hirsel.ai/pki@1` package
-in `hirsel-lang/certs` at `efb6e0516bf0dd397e67c5e153c2ee4f751c05fa`.
+leaf parser and signature check come from the frozen `hirsel.ai/pki@2` package
+in `hirsel-lang/certs` at `0b04406d3bec8aa4762bb4d8c95862d9f7ea2d6d`.
 The peer is rustls/webpki 0.103.17 at
 `7d4f8d83cc13d3f4169ef774aebb6319a376e000` with ring 0.17.14.
 
@@ -64,9 +64,10 @@ The runner pins both engines to the same CPU and controls the counting window.
 
 - `setup_ns` reports input loading, hex decoding and hashing separately per invocation.
 - `parse` times 128 passes of standalone leaf decoding and checks the ordered
-  success bits. PKI materializes owned fields. Webpki borrows from the DER.
-- `anchors` times 256 passes over 64 roots. Hirsel builds a subject index.
-  Webpki constructs a vector of trust anchors.
+  success bits. Both borrow from the DER, but PKI checks more:
+  see [parse](#what-parse-compares).
+- `anchors` times 256 passes over 64 roots. Hirsel copies each subject and key
+  and builds a subject index. Webpki borrows both and constructs a vector.
 - `verify` times four passes over all 128 chains with preloaded immutable DER
   and parsed anchors. This includes path construction, server EKU, constraints,
   validity, signature checks and DNS or IP SAN verification.
@@ -75,3 +76,20 @@ Each row hashes its measured outputs after disabling counters and divides by
 the actual number of leaves, anchors or chains across all passes. Verification
 codes in order from zero are accept, expired, not-yet-valid, name-mismatch,
 unknown-issuer and invalid. Hashes in `workload.json` pin every measured row.
+
+## What parse compares
+
+`EndEntityCert::try_from` finds the names, validity, public key and extension
+values of a certificate and leaves their contents unread until a later call
+needs them. `pki.parse_certificate` refuses a certificate when any of these is
+malformed, and also checks that an ECDSA signature is a DER sequence of two
+integers. The row keeps those checks, because callers rely on them.
+
+Medians of nine interleaved samples on a busy i9-13900, per leaf:
+
+| Parser | Cycles | Instructions |
+| --- | ---: | ---: |
+| PKI 1.0.1, which copied every field | 3,539 | 7,417 |
+| PKI 2.0.0 | 2,207 | 4,634 |
+| PKI 2.0.0 without the checks webpki leaves out | 878 | 2,204 |
+| webpki | 814 | 2,234 |
