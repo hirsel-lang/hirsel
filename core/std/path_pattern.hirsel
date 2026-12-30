@@ -4,7 +4,8 @@ type Range {
     hi: u32
 }
 
-type Token = Literal(u32) | Any | Star | Class(u64, u64, bool)
+// Literal is a range of the pattern's text, Class one of its ranges.
+type Token = Literal(u64, u64) | Any | Star | Class(u64, u64, bool)
 
 type Component = Recursive | Tokens(u64, u64)
 
@@ -12,6 +13,7 @@ pub opaque type Pattern {
     parts: List[Component],
     tokens: List[Token],
     ranges: List[Range],
+    text: Bytes,
     base: u64
 }
 
@@ -95,7 +97,7 @@ fn dot_token(m: Pattern, token: Token) -> bool noalloc {
     match token {
         Star => false,
         Any => false,
-        Literal(c) => c == 0x2e,
+        Literal(start, end) => end - start == 1 && m.text[start] == b'.',
         Class(start, end, negated) => {
             let mut found = false
             for i in start .. end {
@@ -110,6 +112,11 @@ fn dot_token(m: Pattern, token: Token) -> bool noalloc {
 
 fn forbidden_component(m: Pattern, lo: u64, hi: u64) -> bool noalloc {
     if hi - lo == 1 {
+        if let Literal(start, end) = m.tokens[lo] {
+            if end - start == 2 {
+                return m.text[start] == b'.' && m.text[start + 1] == b'.'
+            }
+        }
         return dot_token(m, m.tokens[lo])
     }
     if hi - lo == 2 {
@@ -118,7 +125,25 @@ fn forbidden_component(m: Pattern, lo: u64, hi: u64) -> bool noalloc {
     false
 }
 
-/// Validates the entire pattern and builds its component and scalar positions.
+// Adds the scalar of p at `at` to the literal that ends the component starting at token
+// `first`, or starts one. Gives the offset after the scalar.
+fn push_literal(mut m: Pattern, first: u64, p: String, at: u64) -> u64 {
+    let (_, after) = scalar(p, at)
+    let start = list.len(m.text)
+    list.append(mut m.text, list.slice(string.as_bytes(p), at, after))
+    let end = list.len(m.text)
+    let count = list.len(m.tokens)
+    if count > first {
+        if let Literal(begin, _) = m.tokens[count - 1] {
+            m.tokens[count - 1] = Literal(begin, end)
+            return after
+        }
+    }
+    list.push(mut m.tokens, Literal(start, end))
+    after
+}
+
+/// Validates the entire pattern and builds its components, literals and scalar positions.
 pub fn compile(p: String) -> Result[Pattern, path.PatternError] {
     let b = string.as_bytes(p)
     let n = list.len(b)
@@ -128,8 +153,9 @@ pub fn compile(p: String) -> Result[Pattern, path.PatternError] {
     }
     let mut m = Pattern(
         parts: list.new(),
-        tokens: list.with_capacity(order.min(n, 256)),
+        tokens: list.with_capacity(order.min(n, 16)),
         ranges: list.new(),
+        text: list.with_capacity(order.min(n, 256)),
         base: 0,
     )
     let mut literal_base = true
@@ -171,12 +197,12 @@ pub fn compile(p: String) -> Result[Pattern, path.PatternError] {
                         if b[at + 1] == 0 {
                             return Error(Syntax(at + 1))
                         }
-                        let (c, after) = scalar(p, at + 1)
-                        (Literal(c), after)
+                        at = push_literal(mut m, start, p, at + 1)
+                        continue
                     }
                     _ => {
-                        let (c, after) = scalar(p, at)
-                        (Literal(c), after)
+                        at = push_literal(mut m, start, p, at)
+                        continue
                     }
                 }
                 list.push(mut m.tokens, token)
@@ -215,21 +241,39 @@ fn class_has(ranges: List[Range], lo: u64, hi: u64, c: u32) -> bool noalloc {
     false
 }
 
-fn token_accepts(m: Pattern, token: Token, c: u32) -> bool noalloc {
+// Whether `?` or a class accepts the scalar c.
+fn scalar_accepts(m: Pattern, token: Token, c: u32) -> bool noalloc {
     match token {
         Star => false,
         Any => true,
-        Literal(x) => x == c,
+        Literal(_, _) => false,
         Class(start, end, negated) => class_has(m.ranges, start, end, c) != negated,
     }
 }
 
-fn is_star(m: Pattern, i: u64) -> bool noalloc {
-    if let Star = m.tokens[i] {
-        true
-    } else {
-        false
+// Where text[from, to) first occurs in b[at, end).
+fn find_literal(
+    m: Pattern,
+    from: u64,
+    to: u64,
+    b: Bytes,
+    at: u64,
+    end: u64,
+) -> Option[u64] noalloc {
+    let literal = list.slice(m.text, from, to)
+    let size = to - from
+    if end - at < size {
+        return None
     }
+    let limit = end - size + 1
+    let mut next = at
+    while let Some(found) = list.find_byte(b, next, limit, literal[0]) {
+        if list.starts_with_at(b, found, literal) {
+            return Some(found)
+        }
+        next = found + 1
+    }
+    None
 }
 
 fn is_recursive(m: Pattern, i: u64) -> bool noalloc {
@@ -252,35 +296,57 @@ fn component_accepts(m: Pattern, lo: u64, hi: u64, part: String) -> bool noalloc
         if first == hi {
             return at == end
         }
-        if is_star(m, first) {
+        let token = m.tokens[first]
+        if let Star = token {
             break
         }
-        if at == end {
-            return false
+        if let Literal(from, to) = token {
+            if !list.starts_with_at(b, at, list.slice(m.text, from, to)) {
+                return false
+            }
+            at += to - from
+        } else {
+            if at == end {
+                return false
+            }
+            let (c, after) = scalar(part, at)
+            if !scalar_accepts(m, token, c) {
+                return false
+            }
+            at = after
         }
-        let (c, after) = scalar(part, at)
-        if !token_accepts(m, m.tokens[first], c) {
-            return false
-        }
-        at = after
         first += 1
     }
     let mut last = hi - 1
-    while !is_star(m, last) {
-        if at == end {
-            return false
+    loop {
+        let token = m.tokens[last]
+        if let Star = token {
+            break
         }
-        end -= 1
-        while b[end] & 0xC0 == 0x80 {
+        if let Literal(from, to) = token {
+            let size = to - from
+            if end - at < size
+                || !list.starts_with_at(b, end - size, list.slice(m.text, from, to)) {
+                return false
+            }
+            end -= size
+        } else {
+            if at == end {
+                return false
+            }
             end -= 1
-        }
-        let (c, _) = scalar(part, end)
-        if !token_accepts(m, m.tokens[last], c) {
-            return false
+            while b[end] & 0xC0 == 0x80 {
+                end -= 1
+            }
+            let (c, _) = scalar(part, end)
+            if !scalar_accepts(m, token, c) {
+                return false
+            }
         }
         last -= 1
     }
-    // A mismatch restarts the run after the latest star, one scalar further on.
+    // A mismatch restarts the run after the latest star, one scalar further on. A run that
+    // needs more bytes than are left would need them from any later start too.
     let mut run = first
     let mut again = at
     let mut i = first
@@ -291,6 +357,29 @@ fn component_accepts(m: Pattern, lo: u64, hi: u64, part: String) -> bool noalloc
             run = i
             continue
         }
+        if let Literal(from, to) = token {
+            if i == run {
+                let Some(found) = find_literal(m, from, to, b, at, end) else {
+                    return false
+                }
+                let (_, after) = scalar(part, found)
+                again = after
+                at = found + (to - from)
+                i += 1
+                continue
+            }
+            if end - at < to - from {
+                return false
+            }
+            if list.starts_with_at(b, at, list.slice(m.text, from, to)) {
+                at += to - from
+                i += 1
+            } else {
+                at = again
+                i = run
+            }
+            continue
+        }
         if at == end {
             return false
         }
@@ -298,7 +387,7 @@ fn component_accepts(m: Pattern, lo: u64, hi: u64, part: String) -> bool noalloc
         if i == run {
             again = after
         }
-        if token_accepts(m, token, c) {
+        if scalar_accepts(m, token, c) {
             at = after
             i += 1
         } else {
@@ -332,9 +421,9 @@ fn recursive_accepts(m: Pattern, p: String, first: u64, from: u64) -> bool noall
         if at == end {
             return false
         }
-        let mut start = end - 1
-        while start > at && b[start - 1] != b'/' {
-            start -= 1
+        let start = match list.rfind_byte(b, at, end - 1, b'/') {
+            Some(slash) => slash + 1,
+            None => at,
         }
         if !part_accepts(m, last, string.slice(p, start, end - 1)) {
             return false
