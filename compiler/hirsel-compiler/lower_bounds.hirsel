@@ -3195,6 +3195,121 @@ type RoomFacts {
     // Of the start and the end of every block, as `split_idoms` numbers them.
     dom: List[u64],
     taken: List[CheckedLess],
+    scaled: List[Multiple],
+}
+
+// `times` of `word`, whose failure to fit a word leaves the block.
+type Multiple: plain {
+    word: u64,
+    times: u64,
+    block: u64,
+    inst: u64,
+}
+
+// The exact sum a word is: so many of each of some words, and a constant.
+type Total {
+    parts: List[(u64, u64)],
+    plus: u64,
+}
+
+const TOTAL_DEPTH: u64 = 6
+
+const MAX_MULTIPLES: u64 = 64
+
+fn whole_total(v: u64) -> Total {
+    Total(parts: [(v, 1)], plus: 0)
+}
+
+fn add_parts(mut to: Total, from: Total, times: u64) -> Option[()] {
+    to.plus = int.checked_add(to.plus, int.checked_mul(from.plus, times)?)?
+    for (word, n) in from.parts {
+        let more = int.checked_mul(n, times)?
+        let mut met = false
+        for i in 0u64 .. list.len(to.parts) {
+            if to.parts[i].0 == word {
+                to.parts[i].1 = int.checked_add(to.parts[i].1, more)?
+                met = true
+            }
+        }
+        if !met && more > 0 {
+            ir.push(mut to.parts, (word, more))
+        }
+    }
+    Some(())
+}
+
+// `whole` less `x`, when `whole` has at least as much of everything.
+fn total_less(whole: Total, x: Total) -> Option[Total] {
+    if whole.plus < x.plus {
+        return None
+    }
+    let mut rest = Total(parts: [], plus: whole.plus - x.plus)
+    let mut found = 0u64
+    for (word, n) in whole.parts {
+        let mut keep = n
+        for (other, m) in x.parts {
+            if other == word {
+                if m > n {
+                    return None
+                }
+                keep = n - m
+                found += 1
+            }
+        }
+        if keep > 0 {
+            ir.push(mut rest.parts, (word, keep))
+        }
+    }
+    if found == list.len(x.parts) {
+        Some(take rest)
+    } else {
+        None
+    }
+}
+
+// Each sum and product on the way fails where it would wrap, so a word that is there is exact.
+fn total_of(b: ir.Body, defs: List[u64], v: u64, depth: u64) -> Total {
+    if let Some(bits) = bits_made(b, defs, v) {
+        return Total(parts: [], plus: bits)
+    }
+    if depth == 0 || defs[v] == PR_NONE {
+        return whole_total(v)
+    }
+    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: lost, ..) = b.insts[defs[v]] else {
+        return whole_total(v)
+    }
+    let (x, y) = (ir.value_name(l), ir.value_name(r))
+    if op == ir.Sub && (ty == ir.U64 || ty == ir.I64) {
+        let from = total_of(b, defs, x, depth - 1)
+        let by = total_of(b, defs, y, depth - 1)
+        return match total_less(from, by) {
+            Some(take rest) => rest,
+            None => whole_total(v),
+        }
+    }
+    if ty != ir.U64 || lost == None {
+        return whole_total(v)
+    }
+    let mut sum = Total(parts: [], plus: 0)
+    if op == ir.Add {
+        for part in [x, y] {
+            if add_parts(mut sum, total_of(b, defs, part, depth - 1), 1) == None {
+                return whole_total(v)
+            }
+        }
+        return sum
+    }
+    if op == ir.Mul {
+        for (word, by) in [(x, y), (y, x)] {
+            if let Some(times) = bits_made(b, defs, by) {
+                if add_parts(mut sum, total_of(b, defs, word, depth - 1), times) == None {
+                    return whole_total(v)
+                }
+                return sum
+            }
+        }
+    }
+    whole_total(v)
 }
 
 // That `word + room` stays within `whole` each time the block taking `word` is entered.
@@ -4003,6 +4118,32 @@ fn before_end(b: ir.Body, f: PrFlow, q: RoomFacts, probe: u64, end: u64, t: u64)
     None
 }
 
+// A smaller multiple of a word fits where a larger one did.
+fn earlier_multiple(b: ir.Body, q: RoomFacts, i: u64, t: u64) -> bool {
+    let Some((word, times)) = checked_multiple(b, q.defs, i) else {
+        return false
+    }
+    for row in q.scaled {
+        if row.word == word
+            && row.times >= times
+            && (
+                row.block == t && row.inst < i
+                    || row.block != t && pr_dominates(q.dom, row.block * 2 + 1, t * 2)
+            ) {
+            return true
+        }
+    }
+    false
+}
+
+fn checked_multiple(b: ir.Body, defs: List[u64], i: u64) -> Option[(u64, u64)] {
+    if let ir.Binary(op: ir.Add | ir.Mul, ty: ir.U64, result: v, fail: Some(_), ..) = b.insts[i] {
+        index_product(b, defs, ir.value_name(v))
+    } else {
+        None
+    }
+}
+
 // Only a comparison on the way into t can justify dropping an arithmetic
 // trap. A later check in t may rely on this operation having succeeded.
 fn earlier_room(b: ir.Body, f: PrFlow, q: RoomFacts, i: u64, t: u64) -> bool {
@@ -4119,6 +4260,18 @@ fn order_kept(b: ir.Body, f: PrFlow, q: RoomFacts, o: Order, t: u64) -> bool {
     let mut claims: List[RoomClaim] = []
     let mut left = ROOM_STEPS
     if q.defs[o.high] != PR_NONE {
+        let whole = total_of(b, q.defs, o.high, TOTAL_DEPTH)
+        if let Some(rest) = total_less(whole, total_of(b, q.defs, o.low, TOTAL_DEPTH)) {
+            if rest.plus >= over {
+                return true
+            }
+        }
+        if list.len(whole.parts) == 1 && whole.parts[0].1 == 1 && whole.parts[0].0 != o.high {
+            let room = int.saturating_sub(over, whole.plus)
+            if has_room(b, f, q, o.low, whole.parts[0].0, room, t, mut claims, mut left) {
+                return true
+            }
+        }
         if let ir.Binary(
             op: ir.Sub,
             ty: ir.U64 | ir.I64,
@@ -4169,6 +4322,7 @@ fn room_facts(b: ir.Body, f: PrFlow, take defs: List[u64]) -> RoomFacts {
     let mut home: List[u64] = []
     ir.fill(mut home, list.len(defs), PR_NONE)
     let mut taken: List[CheckedLess] = []
+    let mut scaled: List[Multiple] = []
     for t in f.order {
         let block = b.blocks[t]
         for j in int.widen(block.params.start) .. ir.end(block.params) {
@@ -4190,6 +4344,11 @@ fn room_facts(b: ir.Body, f: PrFlow, take defs: List[u64]) -> RoomFacts {
                     )
                 }
             }
+            if let Some((word, times)) = checked_multiple(b, defs, k) {
+                if list.len(scaled) < MAX_MULTIPLES {
+                    ir.push(mut scaled, Multiple(word: word, times: times, block: t, inst: k))
+                }
+            }
         }
     }
     let mut at: List[u64] = []
@@ -4206,7 +4365,13 @@ fn room_facts(b: ir.Body, f: PrFlow, take defs: List[u64]) -> RoomFacts {
         }
     }
     let dom = split_idoms(f, list.len(b.blocks))
-    RoomFacts(defs: take defs, home: take home, dom: take dom, taken: take taken)
+    RoomFacts(
+        defs: take defs,
+        home: take home,
+        dom: take dom,
+        taken: take taken,
+        scaled: take scaled,
+    )
 }
 
 fn loops_around(loops: List[Turning], t: u64) -> u64 {
@@ -4291,7 +4456,7 @@ fn settled_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     for t in f.order {
         let range = b.blocks[t].insts
         for i in int.widen(range.start) .. ir.end(range) {
-            if earlier_room(b, f, q, i, t) {
+            if earlier_multiple(b, q, i, t) || earlier_room(b, f, q, i, t) {
                 ir.push(mut exact, i)
             }
         }
