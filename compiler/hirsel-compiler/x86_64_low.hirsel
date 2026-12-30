@@ -4851,6 +4851,132 @@ fn copy_bit_probes(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backend
     }
 }
 
+// Whether a conditional move, a set bit and anything else read the flags op `j` sets.
+fn flag_readers(ops: List[machine.Op], j: u64) -> (bool, bool, bool) {
+    let mut k = j + 1
+    let (mut picks, mut sets, mut others) = (false, false, false)
+    while k < list.len(ops) && !clobbers_flags(ops[k]) {
+        if let machine.Select(..) = ops[k] {
+            picks = true
+        } else if let machine.SetBit(..) = ops[k] {
+            sets = true
+        } else if flags_read(ops[k]) != None {
+            others = true
+        }
+        k += 1
+    }
+    (picks, sets, others)
+}
+
+fn only_selects(ops: List[machine.Op], j: u64) -> bool {
+    flag_readers(ops, j) == (true, false, false)
+}
+
+// Test the bits of `r` that op `j` asks about where they already stand. The word they were moved
+// down from is then neither copied nor shifted. A field that is not at the bottom still compares
+// with zero as it did, for its mask leaves the sign out. One bit that picks between words is
+// shifted out into the carry instead: Intel's cores move on a carry sooner than on a zero. A bit
+// made of the answer is left to the carry chains that look for its mask.
+fn test_in_place(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    r: u8,
+) -> bool {
+    let ops = view p.blocks[i].ops
+    let mut masked: Option[(u64, i32)] = None
+    let mut shifted: Option[(u64, u8)] = None
+    let mut copied: Option[(u64, u8)] = None
+    let mut changed = 0u64
+    let mut k = j
+    for _ in 0u64 .. 12 {
+        let Some(before) = preceding_op(ops, k) else {
+            break
+        }
+        k = before
+        if may_leave(ops[k]) || leaves_registers(ops[k]) {
+            break
+        }
+        let (reads, writes) = reg_effect(p, ops, k)
+        if (reads | writes) & reg_bit(r) == 0 {
+            changed = changed | writes
+            continue
+        }
+        if let machine.ArithImm(
+            op: machine.And,
+            dst: d,
+            imm: n,
+        ) = ops[k] && d == r && masked == None && flags_dead(ops, k) {
+            masked = Some((k, n))
+        } else if let machine.ShiftImm(
+            op: machine.ShiftRight | machine.ShiftArith,
+            dst: d,
+            count: n,
+        ) = ops[k] && d == r && masked != None && shifted == None && flags_dead(ops, k) {
+            shifted = Some((k, n))
+        } else {
+            if let Some(
+                (d, from),
+            ) = word_move(
+                ops,
+                k,
+            ) && d == r && from != r && masked != None && changed & reg_bit(from) == 0 {
+                copied = Some((k, from))
+            }
+            break
+        }
+    }
+    let Some((and_at, low)) = masked else {
+        return false
+    }
+    if flag_readers(ops, j).1 {
+        return false
+    }
+    let down: u8 = if let Some((_, n)) = shifted {
+        n
+    } else {
+        0
+    }
+    let out = down + int.narrow::[u32, u8](int.trailing_zeros(low)) + 1
+    let carry = low > 0 && low & (low - 1) == 0 && out < 64 && only_selects(ops, j)
+    if !carry
+        && (
+            shifted == None && copied == None && preceding_op(ops, j) == Some(and_at)
+                || down > 0 && (low < 0 || down > 30 || low > 2147483647i32 >> int.widen(down))
+        ) {
+        return false
+    }
+    if list.is_empty(ins) {
+        solve_live(p, mut ins, mut scratch, true)
+    }
+    if live_at(p, ins, mut scratch.tail, i, j + 1) & reg_bit(r) != 0
+        || carry && !rewrite_bool_flags(mut p.blocks[i].ops, j, machine.Below) {
+        return false
+    }
+    p.blocks[i].ops[and_at] = machine.Term
+    if let Some((at, _)) = shifted {
+        p.blocks[i].ops[at] = machine.Term
+    }
+    p.blocks[i].ops[j] = if carry {
+        machine.ShiftImm(op: machine.ShiftRight, dst: r, count: out)
+    } else {
+        machine.ArithImm(op: machine.And, dst: r, imm: low << int.widen(down))
+    }
+    if let Some((at, from)) = copied {
+        p.blocks[i].ops[at] = machine.Term
+        // The word is copied right before its test, which the encoder makes of the two.
+        let mut m = and_at
+        while m + 1 < j {
+            p.blocks[i].ops[m] = p.blocks[i].ops[m + 1]
+            m += 1
+        }
+        p.blocks[i].ops[j - 1] = machine.Move(dst: machine.Reg(r), src: machine.Reg(from))
+    }
+    true
+}
+
 // Drop `test r, r` / `cmp r, 0` when a preceding flag-setting ALU or non-zero immediate
 // shift already set ZF and SF from `r` and every flag consumer reads only those.
 fn elide_tests(
@@ -4876,6 +5002,12 @@ fn elide_tests(
                     | machine.Expect(..)
                     | machine.Define(..) => continue,
                 machine.Test(r) | machine.CmpImm(left: r, imm: 0) => {
+                    if r < 16 && test_in_place(mut p, mut ins, mut scratch, i, j, r) {
+                        tested = 0
+                        saved = None
+                        dropped = true
+                        continue
+                    }
                     if tested & reg_bit(r) != 0 && mask_test(mut p, mut ins, mut scratch, i, j, r) {
                         tested = 0
                         saved = None
