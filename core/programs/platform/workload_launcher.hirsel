@@ -75,6 +75,14 @@ pub type Action: send =
     | CloseListener(u64)
     | AnswerPlaces(u64, Bytes)
     | ClosePlaces(u64)
+    // Make the pair of this number and send one end with this frame on a child's stream.
+    | OfferLink(u64, u64, Bytes)
+    // Send the kept end with this frame, and hold on to a copy of it.
+    | PassLink(u64, u64, Bytes)
+    // End a link in both directions and close the copy.
+    | CutLink(u64)
+    // Report every kept link that either side ended.
+    | WatchLinks
     // Sweep the release files. These generations are held as well as the Catalog's roots.
     | SweepAssets(List[Bytes])
     // One whole frame on a child's handover stream, with a held descriptor or 0.
@@ -122,6 +130,9 @@ pub type Report: send =
     | PlacesTooLarge(u64, u64)
     // The stream ended, or the child does not read its answers.
     | PlacesClosed(u64)
+    // The number of a link whose pair or copy this host could not make.
+    | LinkFailed(u64)
+    | LinkOver(u64)
     | JournalOffered(u64, u64)
     // The descriptor host-run holds, or 0, then its free room beside a plain frame.
     | HandoverFrame(u64, u64, u64, Bytes)
@@ -259,6 +270,9 @@ pub opaque type State {
     carried: Map[launcher.Child, u64],
     ask_deadlines: List[(u64, u64, u64)],
     places_serial: u64,
+    // The pairs between two children, by the number of their offer.
+    links: Map[u64, HostLink],
+    link_look: Option[u64],
     // The newest withdrawal fence of each namespace generation.
     fences: Map[u64, u64],
     // Zero of this process's clock on the host's, which other processes read.
@@ -320,6 +334,8 @@ pub fn initial() -> State {
         carried: map.new(),
         ask_deadlines: list.new(),
         places_serial: 0,
+        links: map.new(),
+        link_look: None,
         fences: map.new(),
         origin: None,
         dev: false,
@@ -2427,6 +2443,8 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
             id,
         ) => list.push(mut out, AnswerPlaces(op, places_managed_answer(id, [STATUS_UNAVAILABLE]))),
         PlacesClosed(op) => places_lost(mut l, op, mut out),
+        LinkFailed(number) => link_failed(mut l, number, mut out),
+        LinkOver(number) => end_link(mut l, number, mut out),
         HandoverFrame(op, fd, room, take frame) => {
             handover_received(mut l, op, fd, room, take frame, mut out)
         },
@@ -2799,6 +2817,7 @@ fn move_front(mut l: State, g: launcher.Group, mut out: List[Action]) {
             front.withdrawn = true
             map.insert(mut l.fronts, clone(g), take front)
             list.push(mut out, OrderIngress(ingress_order(INGRESS_WITHDRAW, number, list.new())))
+            links_retired(mut l, number, mut out)
         }
         return
     }
@@ -2867,6 +2886,7 @@ fn front_gone(
         return
     }
     let _ = map.remove(mut l.fronts, g)
+    links_retired(mut l, number, mut out)
     if !withdrawn && !drained {
         if let Some(take child) = child_of(l, op) {
             if let Some((requested, available)) = capacity {
@@ -4021,8 +4041,14 @@ type ChildSide {
     places: Option[PlacesStream]
 }
 
+// One frame for a child, and the link's end that travels with it.
+type PlacesOut: send {
+    body: Bytes,
+    end: Option[Socket]
+}
+
 type PlacesStream {
-    answers: Sender[Bytes],
+    answers: Sender[PlacesOut],
     rooms: Rooms,
     reading: Task[()],
     writing: Task[()]
@@ -4587,15 +4613,39 @@ fn read_places(take seed: PlacesReader) -> () waits {
     let _ = channel.send(to, Observed(PlacesClosed(op)))
 }
 
-fn write_places(take opened: Receiver[WriteHalf], take answers: Receiver[Bytes]) -> () waits {
+fn write_places(
+    c: Clock,
+    take opened: Receiver[WriteHalf],
+    take answers: Receiver[PlacesOut],
+) -> () waits {
     let Ok(take half) = channel.receive(opened) else {
         return
     }
     let mut output = take half
-    while let Ok(take body) = channel.receive(answers) {
+    while let Ok(take next) = channel.receive(answers) {
+        let PlacesOut(body: take body, end: take end) = take next
         let mut head: Bytes = list.new()
         std.codec.put_u64(mut head, list.len(body))
-        if list.len(body) == 0 || result.is_err(net.send_all(mut output, head, body, Never)) {
+        if list.len(body) == 0 {
+            return
+        }
+        let mut sent = 0u64
+        if let Some(right) = view end {
+            // The end rides on the frame's first byte.
+            let mut nap = 1u64
+            while sent == 0 {
+                match runner.link_pass(output, right, head[0]) {
+                    Passed => sent = 1,
+                    StreamFull => {
+                        std.clock.sleep_ns(c, nap * 1000000)
+                        nap = order.min(nap * 2, 100)
+                    },
+                    StreamOver => return,
+                }
+            }
+        }
+        let rest = list.slice(head, sent, 8)
+        if result.is_err(net.send_all(mut output, rest, body, Never)) {
             return
         }
     }
@@ -4818,7 +4868,7 @@ fn fund_child(
     let mut streams: List[Halves] = list.new()
     list.push(mut streams, (take give_input, take give_output))
     if option.is_some(process.places) {
-        let Some((take places, take halves)) = open_places(tasks, op, to) else {
+        let Some((take places, take halves)) = open_places(c, tasks, op, to) else {
             close_child(take side)
             return None
         }
@@ -4851,10 +4901,15 @@ fn connect_child(
 
 type Halves = (Sender[ReadHalf], Sender[WriteHalf])
 
-fn open_places(tasks: Tasks, op: u64, to: Sender[Feed]) -> Option[(PlacesStream, Halves)] waits {
+fn open_places(
+    c: Clock,
+    tasks: Tasks,
+    op: u64,
+    to: Sender[Feed],
+) -> Option[(PlacesStream, Halves)] waits {
     let (give_input, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
     let (give_output, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
-    let (answers, take queued): (Sender[Bytes], Receiver[Bytes]) = channel.new(32)
+    let (answers, take queued): (Sender[PlacesOut], Receiver[PlacesOut]) = channel.new(32)
     let (take rooms, take reader_rooms) = new_rooms()
     let Ok(
         take reading,
@@ -4868,7 +4923,14 @@ fn open_places(tasks: Tasks, op: u64, to: Sender[Feed]) -> Option[(PlacesStream,
     }
     let Ok(
         take writing,
-    ) = task.try_spawn(tasks, bytes CHILD_TASK_BYTES, take output, take queued, write_places) else {
+    ) = task.try_spawn(
+        tasks,
+        bytes CHILD_TASK_BYTES,
+        c,
+        take output,
+        take queued,
+        write_places,
+    ) else {
         let _ = task.cancel_join(take reading)
         return None
     }
@@ -4879,6 +4941,24 @@ fn open_places(tasks: Tasks, op: u64, to: Sender[Feed]) -> Option[(PlacesStream,
         writing: take writing,
     )
     Some((take stream, (take give_input, take give_output)))
+}
+
+// A child that does not read what it is sent loses its stream.
+fn answer_places(
+    mut l: State,
+    sides: Map[u64, ChildSide],
+    op: u64,
+    take sent: PlacesOut,
+    mut next: List[Action],
+) {
+    let Some(ChildSide(places: Some(stream), ..)) = map.get(sides, op) else {
+        return
+    }
+    if result.is_err(channel.try_send(stream.answers, take sent)) {
+        for take more in reported(mut l, PlacesClosed(op)) {
+            list.push(mut next, take more)
+        }
+    }
 }
 
 fn close_places(take stream: PlacesStream) waits {
@@ -4985,6 +5065,8 @@ pub fn serve(
     l.bucket_forks.custody = take custody_scope
     l.origin = runner.lifecycle_origin(c)
     let mut sides: Map[u64, ChildSide] = map.new()
+    // The launcher's copy of the caller's end of each link.
+    let mut links: Map[u64, Socket] = map.new()
     let mut assembly: Option[AssemblySide] = None
     let mut pending: Option[PendingRequest] = None
     let mut sweeping: Option[Sender[List[Bytes]]] = None
@@ -5364,13 +5446,43 @@ pub fn serve(
                         }
                     }
                 },
-                AnswerPlaces(op, body) => if let Some(side) = map.get(sides, op) {
-                    if let Some(stream) = side.places {
-                        if result.is_err(channel.try_send(stream.answers, take body)) {
-                            for take more in reported(mut l, PlacesClosed(op)) {
-                                list.push(mut next, take more)
-                            }
+                AnswerPlaces(op, body) => {
+                    let sent = PlacesOut(body: take body, end: None)
+                    answer_places(mut l, sides, op, take sent, mut next)
+                },
+                OfferLink(number, op, frame) => match runner.link_pair() {
+                    Some(take pair) => {
+                        let (take kept, take given) = take pair
+                        map.insert(mut links, number, take kept)
+                        let sent = PlacesOut(body: take frame, end: Some(take given))
+                        answer_places(mut l, sides, op, take sent, mut next)
+                    },
+                    None => handle_report(mut l, LinkFailed(number), mut next),
+                },
+                PassLink(number, op, frame) => {
+                    let twin = match map.get(links, number) {
+                        Some(end) => runner.link_twin(end),
+                        None => None,
+                    }
+                    if option.is_none(twin) {
+                        handle_report(mut l, LinkFailed(number), mut next)
+                    } else {
+                        let sent = PlacesOut(body: take frame, end: take twin)
+                        answer_places(mut l, sides, op, take sent, mut next)
+                    }
+                },
+                CutLink(number) => if let Some(take end) = map.remove(mut links, number) {
+                    runner.link_cut(end)
+                },
+                WatchLinks => {
+                    let mut over: List[u64] = list.new()
+                    for (number, end) in links {
+                        if runner.link_over(end) {
+                            list.push(mut over, number)
                         }
+                    }
+                    for number in over {
+                        handle_report(mut l, LinkOver(number), mut next)
                     }
                 },
                 ClosePlaces(op) => if let Some(take held) = map.remove(mut sides, op) {

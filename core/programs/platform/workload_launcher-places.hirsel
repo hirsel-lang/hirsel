@@ -29,14 +29,37 @@ type PlacesAsk {
     link: Option[LinkAsk]
 }
 
-type LinkPhase = AwaitSeek | AwaitFinding | FindingSent
+type LinkPhase = AwaitSeek | AwaitFinding | FindingSent | Offered(u64)
 
 type LinkAsk {
     birth: String,
     policy: u8,
     // The ingress order that looks for the holder, once the Catalog agreed.
     ticket: Option[u64],
-    phase: LinkPhase
+    phase: LinkPhase,
+    admitted: Option[LinkCaller]
+}
+
+// Who asks, as the Catalog names it: the namespace whose configuration allows the link,
+// and the caller's own birth.
+type LinkCaller {
+    generation: u64,
+    birth: Bytes
+}
+
+// The holder has not taken its end yet, nobody waits for that any more, or both have theirs.
+type LinkStep = Waiting | Forsaken | Joined
+
+// A connected pair between two children on this host. The loop keeps a copy of the
+// caller's end until the link ends, except of a forsaken one.
+type HostLink {
+    // The caller's stream and its number for the ask.
+    source: CallSource,
+    generation: u64,
+    // The stream that was offered the other end, and the registration that was found.
+    holder: u64,
+    registration: u64,
+    step: LinkStep
 }
 
 type PlacesSide {
@@ -262,6 +285,21 @@ const PLACES_HELD: u64 = 4096
 // command queue room for the Catalog.
 const PLACES_SENT: u64 = 16
 
+// A child's runtime queues this many offers and drops the next.
+const LINKS_WAITING: u64 = 8
+
+// Links of one child and of this host. Each costs the launcher a descriptor.
+const LINKS_EACH: u64 = 64
+
+const LINKS_ALL: u64 = 1024
+
+// The end of a link shows only when asked for, so the loop looks this often.
+const LINK_LOOK_NS: u64 = 1000000000
+
+const PLACES_LINK_TAKEN: u8 = 13
+
+const PLACES_OFFER: u8 = 129
+
 const LINK_PUBLIC_ONLY: u8 = 0
 
 const LINK_SAME_PACK: u8 = 1
@@ -365,6 +403,11 @@ fn stop_ask(
     } else if !ordered {
         tell(mut out, PlacesCancelled(clone(child), id))
     }
+    if let Some(link) = ask.link {
+        if let Offered(number) = link.phase {
+            forsake_link(mut l, number, mut out)
+        }
+    }
 }
 
 fn drop_ask(mut l: State, mut side: PlacesSide, op: u64, id: u64, mut out: List[Action]) {
@@ -386,12 +429,15 @@ fn places_lost(mut l: State, op: u64, mut out: List[Action]) {
             stop_ask(mut l, side.child, op, id, ask, mut out)
         }
         list.push(mut out, ClosePlaces(op))
+        links_lost(mut l, op, mut out)
         prune_ask_deadlines(mut l)
     }
 }
 
 // A new host session knows none of the asks that the ended one left open.
 fn places_forgotten(mut l: State, mut out: List[Action]) {
+    // It cannot tell what it withdrew before it opened this session.
+    links_withdrawn(mut l, None, mut out)
     for (_, op) in replace(mut l.carried, map.new()) {
         if let Some(take side) = map.remove(mut l.places, op) {
             for (id, ask) in side.asks {
@@ -423,6 +469,10 @@ fn places_forgotten(mut l: State, mut out: List[Action]) {
 }
 
 fn places_frame(mut l: State, op: u64, frame: Bytes, mut out: List[Action]) {
+    if list.len(frame) == 9 && frame[0] == PLACES_LINK_TAKEN {
+        links_taken(mut l, op, u64_at(frame, 1), mut out)
+        return
+    }
     let Some(take held) = map.remove(mut l.places, op) else {
         return
     }
@@ -649,7 +699,9 @@ fn link_asked(mut side: PlacesSide, id: u64, frame: Bytes, due: u64) -> Option[u
             started: 0,
             parameter: u64_at(frame, 62 + u64_at(frame, 54)),
             due: Some(due),
-            link: Some(LinkAsk(birth: take birth, policy, ticket: None, phase: AwaitSeek)),
+            link: Some(
+                LinkAsk(birth: take birth, policy, ticket: None, phase: AwaitSeek, admitted: None),
+            ),
         ),
     )
     None
@@ -1056,10 +1108,16 @@ fn link_admitted(
     if option.is_some(link.ticket) {
         return Some(PlacesAsk(opcode, started, parameter, due: Some(due), link: Some(take link)))
     }
-    if body != b"\x00" {
+    if list.len(body) != LINK_ADMITTED_BYTES || body[0] != 0 {
         places_refuse(op, id, link_refusal(body), mut out)
         return None
     }
+    link.admitted = Some(
+        LinkCaller(
+            generation: u64_at(body, 1),
+            birth: clone(list.slice(body, 9, LINK_ADMITTED_BYTES)),
+        ),
+    )
     if link.policy == LINK_PUBLIC_ONLY {
         list.push(mut out, AnswerPlaces(op, places_answer(id, 0, b"\x00")))
         return None
@@ -1079,6 +1137,9 @@ fn link_admitted(
     list.push(mut out, OrderIngress(ingress_order(INGRESS_LINK, ticket, rest)))
     Some(PlacesAsk(opcode, started, parameter, due: Some(due), link: Some(take link)))
 }
+
+// A zero, the namespace generation and the caller's birth.
+const LINK_ADMITTED_BYTES: u64 = 50
 
 // The child's runtime takes no other status for an open.
 fn link_refusal(body: Bytes) -> u8 {
@@ -1179,9 +1240,8 @@ fn place_found(
     }
 }
 
-// The ingress names a holder on this host by its transfer number. This launcher
-// passes no stream between two children, so such a holder takes no link: the
-// caller dials the public route if it allowed for that.
+// The ingress names a holder on this host by its transfer number. A caller that takes
+// links from its own pack only gets `Public`, and any other one end of a connected pair.
 fn link_found(mut l: State, ticket: u64, answer: Bytes, mut out: List[Action]) {
     let Some(source) = link_of(l, ticket) else {
         return
@@ -1190,21 +1250,277 @@ fn link_found(mut l: State, ticket: u64, answer: Bytes, mut out: List[Action]) {
         return
     }
     let mut side = take held
-    if let Some(ask) = map.remove(mut side.asks, source.id) {
-        let same_pack = match ask.link {
-            Some(link) => link.policy == LINK_SAME_PACK,
+    if let Some(take found) = map.remove(mut side.asks, source.id) {
+        let mut ask = take found
+        let local = list.len(answer) == 10 && list.starts_with(answer, b"\x00\x01")
+        let any_host = match ask.link {
+            Some(link) => link.policy == LINK_ANY_HOST,
             None => false,
         }
-        let local = list.len(answer) == 10 && list.starts_with(answer, b"\x00\x01")
-        if answer == b"\x00\x00" || local && same_pack {
+        if answer == b"\x00\x00" || local && !any_host {
             let body = places_answer(source.id, 0, b"\x00")
             list.push(mut out, AnswerPlaces(source.op, take body))
+        } else if local {
+            match offer_link(mut l, source, ask.link, u64_at(answer, 2), mut out) {
+                Ok(number) => {
+                    if let Some(mut link) = ask.link {
+                        link.phase = Offered(number)
+                    }
+                    map.insert(mut side.asks, source.id, take ask)
+                },
+                Error(status) => places_refuse(source.op, source.id, status, mut out),
+            }
         } else {
             places_refuse(source.op, source.id, link_refusal(answer), mut out)
         }
     }
     map.insert(mut l.places, source.op, take side)
     prune_ask_deadlines(mut l)
+}
+
+// Offers one end of a new pair to the stream behind `registration`. The caller's own
+// stream is out of `l.places` meanwhile.
+fn offer_link(
+    mut l: State,
+    source: CallSource,
+    asked: Option[LinkAsk],
+    registration: u64,
+    mut out: List[Action],
+) -> Result[u64, u8] {
+    let mut holder: Option[u64] = None
+    for (_, front) in l.fronts {
+        if front.number == Some(registration) && !front.withdrawn {
+            holder = Some(front.op)
+        }
+    }
+    let Some(op) = holder else {
+        return Error(STATUS_UNAVAILABLE)
+    }
+    let Some(LinkAsk(admitted: Some(caller), ..)) = view asked else {
+        return Error(STATUS_UNAVAILABLE)
+    }
+    // A carried stream has no descriptor to pass an end over.
+    if op != source.op && !map.contains(l.places, op) || option.is_some(carrier_of(l, source.op)) {
+        return Error(STATUS_UNAVAILABLE)
+    }
+    let mut waiting = 0u64
+    let mut to = 0u64
+    let mut from = 0u64
+    for (_, link) in l.links {
+        if link.holder == op && link.step != Joined {
+            waiting += 1
+        }
+        if link.holder == op || link.source.op == op {
+            to += 1
+        }
+        if link.holder == source.op || link.source.op == source.op {
+            from += 1
+        }
+    }
+    if waiting >= LINKS_WAITING
+        || to >= LINKS_EACH
+        || from >= LINKS_EACH
+        || map.len(l.links) >= LINKS_ALL {
+        return Error(STATUS_BUSY)
+    }
+    let Some(number) = next_places_serial(mut l) else {
+        return Error(STATUS_BUSY)
+    }
+    let mut frame: Bytes = [PLACES_OFFER]
+    list.put_word_le(mut frame, number)
+    // A wire link, over a socket.
+    list.append(mut frame, b"\x00\x02")
+    list.put_word_le(mut frame, registration)
+    // Its source is a Place.
+    list.push(mut frame, 1u8)
+    list.append(mut frame, caller.birth)
+    map.insert(
+        mut l.links,
+        number,
+        HostLink(
+            source,
+            generation: caller.generation,
+            holder: op,
+            registration,
+            step: Waiting,
+        ),
+    )
+    list.push(mut out, OfferLink(number, op, take frame))
+    Ok(number)
+}
+
+fn links_where(l: State, wanted: scoped fn(HostLink) -> bool) -> List[u64] {
+    let mut found: List[u64] = list.new()
+    for (number, link) in l.links {
+        if wanted(link) {
+            list.push(mut found, number)
+        }
+    }
+    take found
+}
+
+// The holder took every offer up to `newest`, so each caller that still waits gets its end.
+fn links_taken(mut l: State, op: u64, newest: u64, mut out: List[Action]) {
+    let open = links_where(
+        l,
+        scoped fn(link: HostLink) -> bool {
+            link.holder == op && link.step != Joined
+        },
+    )
+    for number in open {
+        if number > newest {
+            continue
+        }
+        let Some(take link) = map.remove(mut l.links, number) else {
+            continue
+        }
+        if link.step == Forsaken || !link_ask_over(mut l, link.source) {
+            continue
+        }
+        let mut payload: Bytes = [2u8]
+        list.put_word_le(mut payload, link.registration)
+        let answer = places_answer(link.source.id, 0, payload)
+        list.push(mut out, PassLink(number, link.source.op, take answer))
+        let mut joined = take link
+        joined.step = Joined
+        map.insert(mut l.links, number, take joined)
+        if option.is_none(l.link_look) {
+            l.link_look = Some(l.now + LINK_LOOK_NS)
+        }
+    }
+    prune_ask_deadlines(mut l)
+}
+
+fn link_ask_over(mut l: State, source: CallSource) -> bool {
+    map.update(
+        mut l.places,
+        source.op,
+        scoped fn(mut side: PlacesSide) -> bool {
+            option.is_some(map.remove(mut side.asks, source.id))
+        },
+    )
+        == Some(true)
+}
+
+// The caller's end closes. The offer keeps its room until the holder takes it or ends.
+fn forsake_link(mut l: State, number: u64, mut out: List[Action]) {
+    if let Some(take link) = map.remove(mut l.links, number) {
+        let mut left = take link
+        left.step = Forsaken
+        map.insert(mut l.links, number, take left)
+    }
+    list.push(mut out, CutLink(number))
+}
+
+// One side may not keep this link any longer, or has closed it.
+fn end_link(mut l: State, number: u64, mut out: List[Action]) {
+    let Some(HostLink(source, step, ..)) = map.get(l.links, number) else {
+        return
+    }
+    let at = clone(source)
+    match step {
+        Forsaken => (),
+        Waiting => {
+            forsake_link(mut l, number, mut out)
+            if link_ask_over(mut l, at) {
+                places_refuse(at.op, at.id, STATUS_UNAVAILABLE, mut out)
+            }
+        },
+        Joined => {
+            let _ = map.remove(mut l.links, number)
+            list.push(mut out, CutLink(number))
+        },
+    }
+}
+
+// No pair was made, or the caller's end could not be copied.
+fn link_failed(mut l: State, number: u64, mut out: List[Action]) {
+    let Some(take link) = map.remove(mut l.links, number) else {
+        return
+    }
+    list.push(mut out, CutLink(number))
+    if link_ask_over(mut l, link.source) || link.step == Joined {
+        places_refuse(link.source.op, link.source.id, STATUS_UNAVAILABLE, mut out)
+    }
+    prune_ask_deadlines(mut l)
+}
+
+// The stream `op` is gone. A process that dies does not end a link while the launcher
+// holds a copy of it.
+fn links_lost(mut l: State, op: u64, mut out: List[Action]) {
+    let gone = links_where(
+        l,
+        scoped fn(link: HostLink) -> bool {
+            link.holder == op || link.source.op == op && link.step == Joined
+        },
+    )
+    for number in gone {
+        end_link(mut l, number, mut out)
+        let _ = map.remove(mut l.links, number)
+    }
+}
+
+// The registration no longer answers for its Place, though its process may still drain.
+fn links_retired(mut l: State, registration: u64, mut out: List[Action]) {
+    let held = links_where(
+        l,
+        scoped fn(link: HostLink) -> bool {
+            link.registration == registration
+        },
+    )
+    for number in held {
+        end_link(mut l, number, mut out)
+    }
+    prune_ask_deadlines(mut l)
+}
+
+// The approved configuration of a namespace changed, or of any with None. What it admitted
+// before has to ask again.
+fn links_withdrawn(mut l: State, generation: Option[u64], mut out: List[Action]) {
+    let mut asked: List[CallSource] = list.new()
+    for (op, side) in l.places {
+        for (id, ask) in side.asks {
+            if let Some(LinkAsk(admitted: Some(caller), ..)) = view ask.link {
+                if option.unwrap_or(generation, caller.generation) == caller.generation {
+                    list.push(mut asked, CallSource(op, id))
+                }
+            }
+        }
+    }
+    let admitted = links_where(
+        l,
+        scoped fn(link: HostLink) -> bool {
+            option.unwrap_or(generation, link.generation) == link.generation
+        },
+    )
+    for number in admitted {
+        end_link(mut l, number, mut out)
+    }
+    for source in asked {
+        if link_ask_over(mut l, source) {
+            places_refuse(source.op, source.id, STATUS_UNAVAILABLE, mut out)
+        }
+    }
+    prune_ask_deadlines(mut l)
+}
+
+// While links are joined, the loop looks now and then for ones that ended.
+fn links_passed(mut l: State, mut out: List[Action]) {
+    if option.unwrap_or(l.link_look, l.now + 1) > l.now {
+        return
+    }
+    let joined = links_where(
+        l,
+        scoped fn(link: HostLink) -> bool {
+            link.step == Joined
+        },
+    )
+    l.link_look = if list.is_empty(joined) {
+        None
+    } else {
+        list.push(mut out, WatchLinks)
+        Some(l.now + LINK_LOOK_NS)
+    }
 }
 
 // The status, the binding, then rights, validity and credits. What follows
@@ -1416,6 +1732,10 @@ fn places_withdrawn(
     grants: List[u64],
     mut out: List[Action],
 ) {
+    if sequence == 0 {
+        links_withdrawn(mut l, Some(generation), mut out)
+        return
+    }
     let newest = match map.get(l.fences, generation) {
         Some(held) => order.max(held, fence),
         None => fence,
@@ -1466,6 +1786,9 @@ pub fn next_due(l: State) -> Option[u64] {
         let due = l.ask_deadlines[0u64].0
         next = Some(order.min(due, option.unwrap_or(next, due)))
     }
+    if let Some(due) = l.link_look {
+        next = Some(order.min(due, option.unwrap_or(next, due)))
+    }
     for (_, run) in l.runs {
         if let Some(due) = limit_of(run) {
             next = Some(order.min(due, option.unwrap_or(next, due)))
@@ -1504,6 +1827,7 @@ pub fn passed(mut l: State, now: u64) -> List[Action] {
         }
     }
     prune_ask_deadlines(mut l)
+    links_passed(mut l, mut out)
     publications_passed(mut l, mut out)
     limits_passed(mut l, mut out)
     handover_passed(mut l, mut out)
