@@ -44,15 +44,16 @@ fn queue_stream(live: txn.LiveQueue) -> Arc[Bytes] noalloc {
     arc.share(live.stream)
 }
 
-fn current_live_queue(db: Db, owner: QueueOwner) -> Option[View[txn.LiveQueue]] in db noalloc {
-    if owner.slot >= list.len(db.call_streams.slots) {
+fn current_live_queue_in(
+    streams: txn.CallStreamState,
+    owner: QueueOwner,
+) -> Option[View[txn.LiveQueue]] in streams noalloc {
+    if owner.slot >= list.len(streams.slots) {
         return None
     }
-    let Some(live) = view db.call_streams.slots[owner.slot] else {
+    let Some(live) = view streams.slots[owner.slot] else {
         return None
     }
-    // `live.generation` is a fresh `Unique` per slot installation and `QueueOwner` is opaque
-    // with a single constructor copying `store`, `opened`, `epoch`, `claim`, and `binding`.
     if owner.generation == Some(live.generation)
         && live.epoch == owner.epoch
         && live.claim == owner.claim {
@@ -60,6 +61,10 @@ fn current_live_queue(db: Db, owner: QueueOwner) -> Option[View[txn.LiveQueue]] 
     } else {
         None
     }
+}
+
+fn current_live_queue(db: Db, owner: QueueOwner) -> Option[View[txn.LiveQueue]] in db noalloc {
+    current_live_queue_in(db.call_streams, owner)
 }
 
 fn queue_is_current(db: Db, owner: QueueOwner) -> bool noalloc {
@@ -682,36 +687,68 @@ fn issue_covered(db: Db, issue: QueueIssue) -> Result[bool, Error] {
 }
 
 pub fn queue_issue_status(mut db: Db, issue: QueueIssue) -> Result[QueueIssueStatus, Error] {
-    if !queue_owner_active(db, issue.owner)? {
+    healthy(db)?
+    let owner = view issue.owner
+    if owner.slot >= list.len(db.call_streams.slots) {
         return Ok(OwnerLost)
     }
-    if !issue_covered(db, issue)? {
-        return Ok(NotYetIssued)
+    let open = open_token(db)
+    let store_hi = db.store.hi
+    let store_lo = db.store.lo
+    let t = view issue.ticket
+    let acked_ok = if !types.same(store_hi, store_lo, t.store.hi, t.store.lo) || t.open != open {
+        Error(Foreign)
+    } else if !is_disk(db) {
+        match t.mark {
+            Journal(n, _, _) => Ok(n <= FrameSeq(n: db.accounting.changes)),
+            Cut(_) => Ok(covered(db, t.mark)),
+        }
+    } else {
+        Ok(covered(db, t.mark))
     }
-    let p = issue.position
-
-    if let Some(mut live) = db.call_streams.slots[issue.owner.slot] {
-        if txn.prefix_below(txn.latest_position(live.header), Some(p)) {
+    let vis_ok = issue.visibility == 0u64
+        || covered(db, Journal(FrameSeq(n: issue.visibility), 0, 0))
+    if let Some(mut live) = db.call_streams.slots[owner.slot] {
+        if owner.generation != Some(live.generation)
+            || live.epoch != owner.epoch
+            || live.claim != owner.claim {
+            return Ok(OwnerLost)
+        }
+        if !(acked_ok?) || !vis_ok {
+            return Ok(NotYetIssued)
+        }
+        let p = issue.position
+        let Some((latest_p, _)) = view live.header.latest else {
+            return Ok(NotYetIssued)
+        }
+        if latest_p < p {
             return Ok(NotYetIssued)
         }
         if let Some((seq, version)) = txn.reply_mark(live, p) {
-            let Journal(n, 0, v) = issue.ticket.mark else {
+            let Journal(n, 0, v) = t.mark else {
                 return Ok(NotYetIssued)
             }
             if n != seq || v != version {
                 return Ok(NotYetIssued)
             }
         }
-        if !txn.prefix_below(live.issued, Some(p)) {
-            return Ok(Issued)
-        }
-        if txn.next_position(live.issued) != Some(p) {
-            return Ok(NotYetIssued)
+        match live.issued {
+            Some(issued) => {
+                if p <= issued {
+                    return Ok(Issued)
+                }
+                if issued == 0xffffffffffffffffu64 || p != issued + 1u64 {
+                    return Ok(NotYetIssued)
+                }
+            },
+            None => if p != 0u64 {
+                return Ok(NotYetIssued)
+            },
         }
         live.issued = Some(p)
         Ok(Issued)
     } else {
-        return Ok(OwnerLost)
+        Ok(OwnerLost)
     }
 }
 
@@ -841,6 +878,7 @@ fn load_entry_charges(
 
 fn rebuild_stream_totals(mut db: Db) -> Result[(), Error] {
     db.call_streams.caller_bytes = map.new()
+    db.call_streams.total_caller_bytes = 0u64
     db.call_streams.place_bytes = 0u64
     db
         .call_streams
@@ -877,6 +915,7 @@ fn rebuild_stream_totals(mut db: Db) -> Result[(), Error] {
             continue
         }
         let c = txn.entry(row.key, row.value)
+        db.call_streams.total_caller_bytes += c
         let updated = map.update(
             mut db.call_streams.caller_bytes,
             caller,
@@ -1091,7 +1130,61 @@ fn apply_window_commit(mut db: Db, wc: txn.WindowCommit) {
             }
         }
     }
+    db.call_streams.total_caller_bytes = db.call_streams.total_caller_bytes - place_sub + place_add
     db.call_streams.place_bytes = db.call_streams.place_bytes - place_sub + place_add
+}
+
+fn apply_window_commit_stamped(
+    mut db: Db,
+    wc: txn.WindowCommit,
+    sequence: FrameSeq,
+    version: u64,
+) -> (Unique, u64) {
+    let mut place_sub = wc.self_trimmed_charge
+    let place_add = wc.added_charge
+    let (generation, stream_len) = if let Some(mut live) = db.call_streams.slots[wc.slot] {
+        if wc.self_trimmed_charge != wc.added_charge {
+            let self_caller = option.unwrap(txn.stream_caller_prefix(live.stream))
+            adjust_caller_bytes_existing(
+                mut db.call_streams.caller_bytes,
+                self_caller,
+                wc.self_trimmed_charge,
+                wc.added_charge,
+            )
+        }
+        live.header = wc.header
+        txn.charge_ring_slide_stamped(
+            mut live.entry_charges,
+            wc.self_trimmed_count,
+            txn.pack_entry_slot(wc.added_charge, wc.added_parts),
+            sequence,
+            version,
+        )
+        (live.generation, list.len(live.stream))
+    } else {
+        fail("store: vacant committed queue")
+    }
+    if let Some(donors) = view wc.donors {
+        for donor in donors {
+            place_sub += donor.trimmed_charge
+            if let Some(mut other) = db.call_streams.slots[donor.slot] {
+                let donor_caller = option.unwrap(txn.stream_caller_prefix(other.stream))
+                adjust_caller_bytes_existing(
+                    mut db.call_streams.caller_bytes,
+                    donor_caller,
+                    donor.trimmed_charge,
+                    0u64,
+                )
+                other.header = donor.header
+                txn.charge_ring_pop_n(mut other.entry_charges, donor.trimmed_count)
+            } else {
+                fail("store: vacant committed donor")
+            }
+        }
+    }
+    db.call_streams.total_caller_bytes = db.call_streams.total_caller_bytes - place_sub + place_add
+    db.call_streams.place_bytes = db.call_streams.place_bytes - place_sub + place_add
+    (generation, stream_len)
 }
 
 fn apply_stream_cache_commit(
@@ -1157,6 +1250,11 @@ fn apply_stream_cache_commit(
                         old_charge,
                         new_charge,
                     )
+                    db
+                        .call_streams
+                        .total_caller_bytes = db.call_streams.total_caller_bytes -
+                        old_charge
+                        + new_charge
                 }
             }
         }
@@ -1221,6 +1319,33 @@ fn refresh_live_queues_after_stream_ops(mut db: Db, replies: pages.DataRows) {
     }
 }
 
+fn queue_room_for(db: Db, stream: Bytes, retained_bytes: u64) -> (u64, u64) {
+    let n_callers = map.len(db.call_streams.caller_bytes)
+    let mut caller_used: u64 = if retained_bytes > 0u64 && n_callers == 1u64 {
+        db.call_streams.total_caller_bytes
+    } else if n_callers == 0u64 {
+        0u64
+    } else {
+        let caller = list.slice(stream, 0, list.len(stream) - 16)
+        match map.get(db.call_streams.caller_bytes, caller) {
+            Some(used) => used,
+            None => 0u64,
+        }
+    }
+    let mut place_used = db.call_streams.place_bytes
+    if !list.is_empty(db.call_streams.queue_admits) {
+        for active in db.call_streams.queue_admits {
+            let grant = view active.window
+            place_used = int.saturating_add(place_used, grant.place_debit)
+            if same_queue_caller(stream, live_queue(db.call_streams, grant.slot).stream) {
+                caller_used = int.saturating_add(caller_used, grant.caller_debit)
+            }
+        }
+    }
+    let limits = db.call_streams.window_limits
+    (int.saturating_sub(limits.caller, caller_used), int.saturating_sub(limits.place, place_used))
+}
+
 fn queue_room(db: Db, stream: Bytes) -> Result[(u64, u64), Error] {
     let caller = list.slice(stream, 0, list.len(stream) - 16)
     let mut caller_used: u64 = match map.get(db.call_streams.caller_bytes, caller) {
@@ -1282,14 +1407,14 @@ fn prepare_own_trim(
     room: u64,
     mut trims: List[txn.StreamTrim],
 ) -> Result[Option[(u64, u64)], Error] {
-    let header = live.header
+    let header = view live.header
     let first = txn.next_position(header.cursor)
     if txn.prefix_below(first, live.acknowledged) && trims_paced(db) {
         let count = paced_trims(p)
         let limits = db.call_streams.window_limits
         if let Some(
             (through, charge),
-        ) = prepare_queue_trim(db, stream, live, mut trims, 0, Some(count))? {
+        ) = prepare_queue_trim(db, stream, live, mut trims, 0, Some(count), true)? {
             if p - through - 1 < limits.count
                 && int.saturating_add(header.retained_bytes - charge, maximum) <= limits.bytes
                 && int.saturating_sub(maximum, charge) <= room {
@@ -1297,7 +1422,7 @@ fn prepare_own_trim(
             }
         }
     }
-    prepare_queue_trim(db, stream, live, mut trims, 0, None)
+    prepare_queue_trim(db, stream, live, mut trims, 0, None, true)
 }
 
 fn prepare_queue_trim(
@@ -1307,15 +1432,17 @@ fn prepare_queue_trim(
     mut trims: List[txn.StreamTrim],
     slot: u64,
     most: Option[u64],
+    is_self: bool,
 ) -> Result[Option[(u64, u64)], Error] {
     let Some(acknowledged) = live.acknowledged else {
         return Ok(None)
     }
-    let header = live.header
+    let header = view live.header
     if header.epoch != live.epoch || !txn.prefix_below(header.cursor, Some(acknowledged)) {
         return Ok(None)
     }
-    if option.is_some(live.admit) || queue_pinned(db, live.slot) {
+    if option.is_some(live.admit)
+        || (!list.is_empty(db.call_streams.queue_admits) && queue_pinned(db, live.slot)) {
         return Ok(None)
     }
     let first = option.unwrap(txn.next_position(header.cursor))
@@ -1330,6 +1457,7 @@ fn prepare_queue_trim(
             mut trims,
             txn.StreamTrim(
                 slot: live.slot,
+                generation: live.generation,
                 stream: clone(stream),
                 epoch: live.epoch,
                 base: header.cursor,
@@ -1337,13 +1465,14 @@ fn prepare_queue_trim(
                 charge,
                 first_slot,
                 extra_slots: list.new(),
-                header,
+                header: live.header,
             ),
         )
     } else {
-        if trims[slot].stream != stream {
+        if trims[slot].generation != live.generation {
             list.clear(mut trims[slot].stream)
             list.append(mut trims[slot].stream, stream)
+            trims[slot].generation = live.generation
         }
         trims[slot].slot = live.slot
         trims[slot].epoch = live.epoch
@@ -1351,7 +1480,9 @@ fn prepare_queue_trim(
         trims[slot].through = through
         trims[slot].charge = charge
         trims[slot].first_slot = first_slot
-        trims[slot].header = header
+        if !is_self {
+            trims[slot].header = live.header
+        }
         list.clear(mut trims[slot].extra_slots)
     }
     let extra = through - first
@@ -1563,7 +1694,9 @@ pub fn admit_queue(
         }
         let donor = live_queue(db.call_streams, index)
         let slot = list.len(trims)
-        if let Some((_, charge)) = prepare_queue_trim(db, other, donor, mut trims, slot, None)? {
+        if let Some(
+            (_, charge),
+        ) = prepare_queue_trim(db, other, donor, mut trims, slot, None, false)? {
             if same {
                 caller_trim += charge
             }

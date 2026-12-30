@@ -2,7 +2,9 @@ type OrderedScratch {
     track: core.Cell[txn.TxTrack],
     cache: core.Cell[txn.TxLocalCache],
     warm: txn.WriterWarm,
-    prepared: txn.PreparedPool
+    prepared: txn.PreparedPool,
+    no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    no_attempt: Option[core.Cell[pager.TieredTouchSet]],
 }
 
 type ResidentTurn {
@@ -66,6 +68,7 @@ type ActiveTurnBatch {
     followers: BatchFollowers,
     stream_copy_bound: u32,
     resident: Option[ResidentTurn],
+    resident_no_paging: bool,
 }
 
 type TurnBatch = BatchIdle(Option[pages.StreamIndex]) | BatchActive(ActiveTurnBatch)
@@ -118,15 +121,22 @@ fn dir_batch_staged_bytes(db: Db) -> u64 noalloc {
 fn turn_captures_tiered(mut db: Db) -> bool {
     if let BatchActive(mut active) = db.turn_batch {
         if let Some(known) = view active.resident {
-            let roots = view pages.holder_heads(db.holders)[0].roots
-            if pages.tree_stamp(roots.collections) == known.root
-                && option.is_none(pages.holder_bases(db.holders))
-                && option.is_none(roots.collections.checkpoint)
-                && pages.tree_stamp(roots.catalog) == known.catalog
-                && txn.tree_generation(roots.collections) == known.generation {
-                return false
+            if active.resident_no_paging {
+                if pages.resident_matches_zero(db.holders, known.root, known.catalog) {
+                    return false
+                }
+            } else {
+                let roots = view pages.holder_heads(db.holders)[0].roots
+                if pages.tree_stamp(roots.collections) == known.root
+                    && option.is_none(pages.holder_bases(db.holders))
+                    && option.is_none(roots.collections.checkpoint)
+                    && pages.tree_stamp(roots.catalog) == known.catalog
+                    && txn.tree_generation(roots.collections) == known.generation {
+                    return false
+                }
             }
             active.resident = None
+            active.resident_no_paging = false
         }
     }
     call_captures_tiered(db, 0)
@@ -160,6 +170,7 @@ fn remember_inline_turn(mut db: Db, inline_pages: bool) {
                 catalog: pages.tree_stamp(roots.catalog),
                 generation: txn.tree_generation(roots.collections),
             ))
+            active.resident_no_paging = option.is_none(roots.collections.paging)
         }
     }
 }
@@ -250,6 +261,7 @@ pub fn begin_turn_batch(mut db: Db) -> Result[u64, Error] waits {
         journal: take staging,
         followers,
         resident: None,
+        resident_no_paging: false,
     ))
     if prof.enabled() {
         db.writer_scratch.serial = prof.word(prof.value(db.writer_scratch.serial) + 1u64)
@@ -543,7 +555,11 @@ fn close_turn_batch(
         fail("store: active batch lost during flush")
     }
     let mut spare = take streams
-    pages.clear_stream_index(mut spare)
+    if let Some(held) = view db.writer_scratch.scratch {
+        txn.clear_stream_index_warm(held.warm, mut spare)
+    } else {
+        pages.clear_stream_index(mut spare)
+    }
     db.turn_batch = BatchIdle(Some(take spare))
     if prof.enabled() {
         prof.mark(
@@ -804,25 +820,33 @@ fn turn_streams_admitted(mut db: Db, mut draft: txn.Prepared, rows: u64) -> bool
     if rows == 0u64 {
         return true
     }
-    if result.is_err(prepare_stream_cache_commit(mut db, mut draft)) {
-        return false
-    }
     if let Some(wc) = view draft.window_commit {
-        if let Some(staged) = view wc.staged {
-            let (first, latest) = format.window_positions(wc.header, wc.self_trimmed_count)
-            if let BatchActive(mut active) = db.turn_batch {
-                return result
-                    .is_ok(pages.reserve_stream_window(
-                    mut active.streams,
-                    wc.slot,
-                    staged.stream,
-                    first,
-                    latest,
-                    rows,
-                ))
+        if option.is_some(wc.staged) {
+            if let Some(mut live) = db.call_streams.slots[wc.slot] {
+                if wc.self_trimmed_count == 0u64 {
+                    if result.is_err(txn.charge_ring_try_reserve(mut live.entry_charges, 1u64)) {
+                        return false
+                    }
+                }
+                let (first, latest) = format.window_positions(wc.header, wc.self_trimmed_count)
+                if let BatchActive(mut active) = db.turn_batch {
+                    return result
+                        .is_ok(pages.reserve_stream_window(
+                        mut active.streams,
+                        wc.slot,
+                        live.generation,
+                        live.stream,
+                        first,
+                        latest,
+                        rows,
+                    ))
+                }
             }
             return false
         }
+    }
+    if result.is_err(prepare_stream_cache_commit(mut db, mut draft)) {
+        return false
     }
     if let BatchActive(mut active) = db.turn_batch {
         return result.is_ok(pages.reserve_stream_index(mut active.streams, rows))
@@ -866,33 +890,49 @@ fn install_turn_streams(mut db: Db, mut draft: txn.Prepared) {
     }
 }
 
-// `install_turn_streams` for a staged window.
-fn install_turn_window(mut db: Db, mut draft: txn.Prepared) {
+fn install_turn_window_stamped(
+    mut db: Db,
+    mut draft: txn.Prepared,
+    sequence: FrameSeq,
+    version: u64,
+) {
     if let Some(mut wc) = draft.window_commit {
-        apply_window_commit(mut db, wc)
-        let Some(take staged) = replace(mut wc.staged, None) else {
+        let (generation, stream_len) = apply_window_commit_stamped(mut db, wc, sequence, version)
+        let Some(take entry) = replace(mut wc.staged, None) else {
             fail("store: an expanded window reached its turn's index")
         }
-        stage_turn_window(mut db, take staged, wc)
+        let Some(scratch) = view db.writer_scratch.scratch else {
+            fail("store: a placed window outside its scratch")
+        }
+        if let BatchActive(mut active) = db.turn_batch {
+            active.edited = true
+            if let Error(
+                take fallback,
+            ) = txn.coalesce_window_warm_fast(
+                scratch.warm,
+                mut active.streams,
+                wc.slot,
+                generation,
+                stream_len,
+                take entry,
+                wc.header,
+                wc.self_trimmed_count,
+            ) {
+                let live = live_queue(db.call_streams, wc.slot)
+                txn.coalesce_window_warm_slow(
+                    scratch.warm,
+                    mut active.streams,
+                    wc.slot,
+                    generation,
+                    live.stream,
+                    take fallback,
+                    wc.header,
+                    wc.self_trimmed_count,
+                )
+            }
+        }
     }
     draft.window_commit = None
-}
-
-fn stage_turn_window(mut db: Db, take staged: pages.StagedWindow, wc: txn.WindowCommit) {
-    let Some(scratch) = view db.writer_scratch.scratch else {
-        fail("store: a placed window outside its scratch")
-    }
-    if let BatchActive(mut active) = db.turn_batch {
-        active.edited = true
-        txn.coalesce_window_warm(
-            scratch.warm,
-            mut active.streams,
-            wc.slot,
-            take staged,
-            wc.header,
-            wc.self_trimmed_count,
-        )
-    }
 }
 
 fn draft_window_slot(draft: txn.Prepared) -> Option[u64] {
@@ -1028,9 +1068,6 @@ fn commit_placed_in_turn(
     if !carried {
         remember_inline_turn(mut db, true)
     }
-    if stream_rows != 0 {
-        install_turn_window(mut db, mut draft)
-    }
     db.accounting.resident = draft.live
     pages.advance_head(mut db.holders, 0u64, info.at)
     db.accounting.changes += 1
@@ -1040,6 +1077,9 @@ fn commit_placed_in_turn(
         db.frame_seq
     } else {
         FrameSeq(n: db.accounting.changes)
+    }
+    if stream_rows != 0 {
+        install_turn_window_stamped(mut db, mut draft, sequence, info.id.version)
     }
     Some((
         Ticket(
@@ -1061,7 +1101,7 @@ fn finish_placed_in_turn[R, A](
     let mut draft = take prepared
     if let Some((ticket, size)) = commit_placed_in_turn(mut db, mut draft, info) {
         if let Some(scratch) = view db.writer_scratch.scratch {
-            txn.recycle_prepared(scratch.prepared, scratch.cache, scratch.warm, take draft)
+            txn.recycle_placed_prepared(scratch.prepared, scratch.cache, scratch.warm, take draft)
         }
         if size != 0 {
             stage_turn_bytes(mut db, size)?
@@ -1133,12 +1173,10 @@ fn finish_placed_ordered_in_turn(
     info: CallInfo,
 ) -> Result[TurnOrderedResult, ServeError] waits {
     let mut draft = take prepared
-    let slot = draft_window_slot(draft)
     if let Some((ticket, size)) = commit_placed_in_turn(mut db, mut draft, info) {
         if let Some(scratch) = view db.writer_scratch.scratch {
-            txn.recycle_prepared(scratch.prepared, scratch.cache, scratch.warm, take draft)
+            txn.recycle_placed_prepared(scratch.prepared, scratch.cache, scratch.warm, take draft)
         }
-        stamp_window_reply(mut db, ticket, slot)
         if size != 0 {
             serve_after(stage_turn_bytes(mut db, size))?
         }
@@ -1223,45 +1261,42 @@ fn finish_ordered_in_turn(
     take accepted: Ran[Bytes, ServeReply],
 ) -> Result[TurnOrderedResult, ServeError] waits {
     let done = finish_ordered_in_turn_inner(mut db, take accepted)
-    end_ordered_in_turn(mut db, take done)
+    if option.is_some(db.writer_scratch.attempt_span) {
+        end_ordered_in_turn(mut db, done)
+    }
+    take done
 }
 
-fn end_ordered_in_turn(
-    mut db: Db,
-    take res: Result[TurnOrderedResult, ServeError],
-) -> Result[TurnOrderedResult, ServeError] {
-    if option.is_some(db.writer_scratch.attempt_span) {
-        let (r, ver) = match view res {
-            Ok(TurnCommitted(_, v)) => (Committed, v),
-            Ok(TurnKept(_, _)) => (Kept, 0u64),
-            Ok(TurnFailed(_, Conflict(_))) => (Conflict, 0u64),
-            Ok(TurnParked(_)) => (Parked, 0u64),
-            Ok(
-                store.TurnCommitted(..)
-                    | store.TurnKept(..)
-                    | store.TurnFailed(
-                        _,
-                        store.Raised(..)
-                            | store.OutOfSteps(..)
-                            | store.OutOfBytes(..)
-                            | store.Conflict(..)
-                            | store.ReplyMax(..),
-                    )
-                    | store.TurnNoRoom(..)
-                    | store.TurnParked(..)
-                    | store.TurnDuplicate(..)
-                    | store.TurnSettled(..)
-                    | store.TurnGap(..)
-                    | store.TurnJoined
-                    | store.TurnBusy
-                    | store.TurnLost
-                    | store.TurnMismatch,
-            )
-                | Error(..) => (Stopped, 0u64),
-        }
-        end_attempt(mut db.writer_scratch.attempt_span, r, ver)
+fn end_ordered_in_turn(mut db: Db, res: Result[TurnOrderedResult, ServeError]) {
+    let (r, ver) = match view res {
+        Ok(TurnCommitted(_, v)) => (Committed, v),
+        Ok(TurnKept(_, _)) => (Kept, 0u64),
+        Ok(TurnFailed(_, Conflict(_))) => (Conflict, 0u64),
+        Ok(TurnParked(_)) => (Parked, 0u64),
+        Ok(
+            store.TurnCommitted(..)
+                | store.TurnKept(..)
+                | store.TurnFailed(
+                    _,
+                    store.Raised(..)
+                        | store.OutOfSteps(..)
+                        | store.OutOfBytes(..)
+                        | store.Conflict(..)
+                        | store.ReplyMax(..),
+                )
+                | store.TurnNoRoom(..)
+                | store.TurnParked(..)
+                | store.TurnDuplicate(..)
+                | store.TurnSettled(..)
+                | store.TurnGap(..)
+                | store.TurnJoined
+                | store.TurnBusy
+                | store.TurnLost
+                | store.TurnMismatch,
+        )
+            | Error(..) => (Stopped, 0u64),
     }
-    take res
+    end_attempt(mut db.writer_scratch.attempt_span, r, ver)
 }
 
 /// Serve one ordered call in the open turn, or in a turn of its own.
@@ -1303,6 +1338,35 @@ pub fn serve_ordered_in_turn(
     take served
 }
 
+type TurnWindowSpec: plain {
+    slot: u64,
+    epoch: QueueEpoch,
+    predecessor: Option[u64],
+    caller_debit: u64,
+    place_debit: u64
+}
+
+fn build_window_grant(
+    live: txn.LiveQueue,
+    spec: TurnWindowSpec,
+    digest: Inline[u8, 32],
+    take trims: List[txn.StreamTrim],
+) -> txn.WindowGrant {
+    txn.WindowGrant(
+        slot: live.slot,
+        generation: live.generation,
+        claim: live.claim,
+        binding: live.header.binding,
+        epoch: spec.epoch,
+        digest,
+        predecessor: spec.predecessor,
+        caller_debit: spec.caller_debit,
+        place_debit: spec.place_debit,
+        header: live.header,
+        trims: take trims,
+    )
+}
+
 fn serve_ordered_at(
     mut db: Db,
     owner: QueueOwner,
@@ -1314,12 +1378,11 @@ fn serve_ordered_at(
     wall: u64,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
 ) -> Result[TurnOrderedResult, ServeError] waits {
-    let Some(live) = current_live_queue(db, owner) else {
+    let Some(live) = current_live_queue_in(db.call_streams, owner) else {
         return Ok(TurnLost)
     }
-    let header = live.header
-    let held = queue_stream(live)
-    let stream = list.slice(held, 0, list.len(held))
+    let header = view live.header
+    let stream = view live.stream
     let birth_t: u64 = list.word_be(stream, list.len(stream) - 16u64)
     let time = order.max(wall, pages.holder_heads(db.holders)[0u64].at)
     let control = stream_control(db) ?=> |take problem| Before(take problem, None)
@@ -1329,12 +1392,14 @@ fn serve_ordered_at(
             birth_t,
             txn.age_floor(time, db.call_streams.stream_retention_ms),
         ) {
+        let held = queue_stream(live)
+        let expired = list.slice(held, 0, list.len(held))
         serve_before(flush_turn_batch(mut db))?
-        let name = option.unwrap(format.parse_stream_key(stream))
+        let name = option.unwrap(format.parse_stream_key(expired))
         let _ = serve_before(admit_stream(
             mut db,
             name,
-            clone(stream),
+            clone(expired),
             p,
             digest,
             time,
@@ -1368,7 +1433,7 @@ fn serve_ordered_at(
         }
         return Ok(TurnJoined)
     }
-    if queue_pinned(db, owner.slot) {
+    if !list.is_empty(db.call_streams.queue_admits) && queue_pinned(db, owner.slot) {
         return Ok(TurnBusy)
     }
     if reply_max > types.FORMAT_VALUE_MAX {
@@ -1378,87 +1443,86 @@ fn serve_ordered_at(
         Some(take held) => take held,
         None => list.new(),
     }
-    let key_size = order.min(list.len(entry), txn.WINDOW_CALL_KEY_MAX)
-    let maximum = txn.window_entry_charge(stream, key_size, reply_max)
-    let limits = db.call_streams.window_limits
-    let mut cursor = header.cursor
-    let mut caller_trim = 0u64
-    let mut place_trim = 0u64
-    let (
-        caller_room,
-        place_room,
-    ) = queue_room(db, stream) ?=> |take problem| Before(take problem, None)
-    if let Some(
-        (through, charge),
-    ) = prepare_own_trim(
-        db,
-        stream,
-        live,
-        p,
-        maximum,
-        order.min(caller_room, place_room),
-        mut trims,
-    )
-        ?=> |take problem| Before(take problem, None) {
-        cursor = Some(through)
-        caller_trim = charge
-        place_trim = charge
-    } else {
-        list.clear(mut trims)
-    }
-    let first = option.unwrap(txn.next_position(cursor))
-    if p - first >= limits.count
-        || int.saturating_add(header.retained_bytes - caller_trim, maximum) > limits.bytes {
-        return Ok(TurnBusy)
-    }
-    if int.saturating_sub(maximum, caller_trim) > caller_room
-        || int.saturating_sub(maximum, place_trim) > place_room {
-        for (other, index) in db.call_streams.queues {
-            if int.saturating_sub(maximum, caller_trim) <= caller_room
-                && int.saturating_sub(maximum, place_trim) <= place_room {
-                break
-            }
-            let same = same_queue_caller(other, stream)
-            if index == owner.slot
-                || (!same && int.saturating_sub(maximum, place_trim) <= place_room) {
-                continue
-            }
-            let donor = live_queue(db.call_streams, index)
-            let slot = list.len(trims)
-            if let Some(
-                (_, charge),
-            ) = prepare_queue_trim(db, other, donor, mut trims, slot, None)
-                ?=> |take problem| Before(take problem, None) {
-                if same {
-                    caller_trim += charge
+    let spec = {
+        let key_size = order.min(list.len(entry), txn.WINDOW_CALL_KEY_MAX)
+        let maximum = txn.window_entry_charge(stream, key_size, reply_max)
+        let limits = db.call_streams.window_limits
+        let mut cursor = header.cursor
+        let mut caller_trim = 0u64
+        let mut place_trim = 0u64
+        let (caller_room, place_room) = queue_room_for(db, stream, header.retained_bytes)
+        if let Some(
+            (through, charge),
+        ) = prepare_own_trim(
+            db,
+            stream,
+            live,
+            p,
+            maximum,
+            order.min(caller_room, place_room),
+            mut trims,
+        )
+            ?=> |take problem| Before(take problem, None) {
+            cursor = Some(through)
+            caller_trim = charge
+            place_trim = charge
+        } else {
+            list.clear(mut trims)
+        }
+        let first = option.unwrap(txn.next_position(cursor))
+        if p - first >= limits.count
+            || int.saturating_add(header.retained_bytes - caller_trim, maximum) > limits.bytes {
+            return Ok(TurnBusy)
+        }
+        if int.saturating_sub(maximum, caller_trim) > caller_room
+            || int.saturating_sub(maximum, place_trim) > place_room {
+            for (other, index) in db.call_streams.queues {
+                if int.saturating_sub(maximum, caller_trim) <= caller_room
+                    && int.saturating_sub(maximum, place_trim) <= place_room {
+                    break
                 }
-                place_trim += charge
+                let same = same_queue_caller(other, stream)
+                if index == owner.slot
+                    || (!same && int.saturating_sub(maximum, place_trim) <= place_room) {
+                    continue
+                }
+                let donor = live_queue(db.call_streams, index)
+                let slot = list.len(trims)
+                if let Some(
+                    (_, charge),
+                ) = prepare_queue_trim(db, other, donor, mut trims, slot, None, false)
+                    ?=> |take problem| Before(take problem, None) {
+                    if same {
+                        caller_trim += charge
+                    }
+                    place_trim += charge
+                }
             }
         }
-    }
-    let caller_debit = int.saturating_sub(maximum, caller_trim)
-    let place_debit = int.saturating_sub(maximum, place_trim)
-    if caller_debit > caller_room || place_debit > place_room {
-        return Ok(TurnBusy)
+        let caller_debit = int.saturating_sub(maximum, caller_trim)
+        let place_debit = int.saturating_sub(maximum, place_trim)
+        if caller_debit > caller_room || place_debit > place_room {
+            return Ok(TurnBusy)
+        }
+        TurnWindowSpec(
+            slot: live.slot,
+            epoch: owner.epoch,
+            predecessor: q,
+            caller_debit,
+            place_debit,
+        )
     }
     let Some(reserve) = call_reserves(plan) else {
         return Error(Before(Limit(Transaction), None))
     }
-    let grant = txn.WindowGrant(
-        slot: live.slot,
-        generation: live.generation,
-        claim: live.claim,
-        binding: header.binding,
-        epoch: owner.epoch,
-        digest: digest.b,
-        predecessor: q,
-        caller_debit,
-        place_debit,
-        header,
-        trims: take trims,
-    )
     // Tiered stores delegate to the parkable drive_served path after flushing 1..k-1.
     if turn_captures_tiered(mut db) {
+        let grant = build_window_grant(
+            live_queue(db.call_streams, spec.slot),
+            spec,
+            digest.b,
+            take trims,
+        )
         serve_before(flush_turn_batch(mut db))?
         let complete = serve_before(materialize_ordered_completion(
             mut db,
@@ -1517,23 +1581,25 @@ fn serve_ordered_at(
         Some(k) => k,
         None => view entry,
     }
+    let mut fallback: OrderedFallback = FallbackNone
     let mut step = run_ordered_in_turn_once(
         mut db,
-        stream,
         p,
         digest,
         call_key,
         reply_max,
-        grant,
+        spec,
+        trims,
         ci,
         plan,
         reserve,
         turn_batch_active(db),
+        mut fallback,
         body,
     )
     // Exact n_e boundary parity: if conservative stream_copy_bound caused OutOfBytes
     // inside TurnBatch, flush 1..k-1 and re-run call k on exact plan_inline_draft.
-    if let OrderedRetryExact = view step {
+    if let FallbackRetryExact = view fallback {
         if let Error(take problem) = flush_turn_batch(mut db) {
             if let Some(take held) = take cached {
                 db.writer_scratch.call_key = Some(take held)
@@ -1544,42 +1610,49 @@ fn serve_ordered_at(
             ensure_attempt_span(mut db, plan)
             open_attempt(mut db.writer_scratch.attempt_span, plan, ci.trace, 1u64)
         }
+        fallback = FallbackNone
         step = run_ordered_in_turn_once(
             mut db,
-            stream,
             p,
             digest,
             call_key,
             reply_max,
-            grant,
+            spec,
+            trims,
             ci,
             plan,
             reserve,
             false,
+            mut fallback,
             body,
         )
     }
     if let Some(take held) = take cached {
         db.writer_scratch.call_key = Some(take held)
     }
-    match take step {
-        OrderedDone(take result) => {
-            if turn_batch_active(db) && list.len(grant.trims) <= 1 {
-                let txn.WindowGrant(trims: take used, ..) = take grant
-                db.writer_scratch.trims = Some(take used)
+    match take fallback {
+        FallbackNone => {
+            if turn_batch_active(db) && list.len(trims) <= 1 {
+                db.writer_scratch.trims = Some(take trims)
             }
-            take result
+            take step
         },
-        OrderedRetryExact => fail("store: unexpected second exact retry"),
-        OrderedBefore(take problem) => {
+        FallbackRetryExact => fail("store: unexpected second exact retry"),
+        FallbackBefore(take problem) => {
             serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
             Error(Before(take problem, None))
         },
-        OrderedNoRoom(take problem) => {
+        FallbackNoRoom(take problem) => {
             serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
             Ok(TurnNoRoom(take problem))
         },
-        OrderedStop(take stop) => {
+        FallbackStop(take stop) => {
+            let grant = build_window_grant(
+                live_queue(db.call_streams, spec.slot),
+                spec,
+                digest.b,
+                take trims,
+            )
             serve_before(flush_turn_batch(mut db))?
             let complete = serve_before(materialize_ordered_completion(
                 mut db,
@@ -1596,6 +1669,7 @@ fn serve_ordered_at(
 
 type PlacedFrame {
     prepared: Box[txn.Prepared],
+    stream: Option[Arc[Bytes]],
     ci: CallInfo,
     start: u64,
     size: u64,
@@ -1619,9 +1693,12 @@ fn frame_placed(
         let (start, available) = directory_commit_room(db, directory)
         let mut size = txn.placed_frame_bytes(prepared.ops)
         let mut compressed = format.COMMIT_ZSTD1_MIN_BYTES
+        let mut stream: Option[Arc[Bytes]] = None
         if let Some(wc) = view prepared.window_commit {
-            if let Some(staged) = view wc.staged {
-                size += window_section_bytes(wc, staged)
+            if let Some(entry) = view wc.staged {
+                let live = live_queue(db.call_streams, wc.slot)
+                size += window_section_bytes(wc, live.stream, entry)
+                stream = Some(queue_stream(live))
             }
             compressed = format.COMMIT_ZSTD1_STREAM_MIN_BYTES
         }
@@ -1631,6 +1708,7 @@ fn frame_placed(
                 journal.group_buffer(group),
                 PlacedFrame(
                     prepared: take prepared,
+                    stream: take stream,
                     ci,
                     start,
                     size,
@@ -1647,21 +1725,30 @@ fn frame_placed(
 }
 
 fn expand_placed_window(db: Db, mut draft: txn.Prepared) {
-    if option.is_none(draft.window_commit) {
+    let Some(wc) = view draft.window_commit else {
         return
     }
     let Some(scratch) = view db.writer_scratch.scratch else {
         fail("store: a placed window outside its scratch")
     }
     let inline = pages.holder_heads(db.holders)[0].roots.streams.inline
-    txn.expand_prepared_window(mut draft, scratch.warm, inline)
+    let stream = view live_queue(db.call_streams, wc.slot).stream
+    txn.expand_prepared_window(mut draft, scratch.warm, inline, stream)
 }
 
 fn stage_placed_frame(
     mut active: Bytes,
     take input: PlacedFrame,
 ) -> Result[Box[txn.Prepared], Capacity] {
-    let PlacedFrame(prepared: take held, ci, start, size, group_limit, single_hint) = take input
+    let PlacedFrame(
+        prepared: take held,
+        stream: take stream_arc,
+        ci,
+        start,
+        size,
+        group_limit,
+        single_hint,
+    ) = take input
     let mut draft = take held
     list.truncate(mut active, start)
     pager.reserve_group_frame_hint(mut active, size, group_limit, single_hint)?
@@ -1679,10 +1766,13 @@ fn stage_placed_frame(
     list.set_word_le(mut active, start + 28, ci.at)
     assert(txn.stage_placed_rows(mut active, start + 36, sections, draft.ops) == start + rows)
     if let Some(wc) = view draft.window_commit {
-        let Some(staged) = view wc.staged else {
+        let Some(entry) = view wc.staged else {
             fail("store: a placed draft lost its window")
         }
-        assert(place_window_rows(mut active, start + rows, wc, staged) == start + size)
+        let Some(stream) = view stream_arc else {
+            fail("store: a placed draft lost its stream")
+        }
+        assert(place_window_rows(mut active, start + rows, wc, stream, entry) == start + size)
     }
     draft.frame = Some(InGroup(size))
     Ok(take draft)
@@ -1770,7 +1860,6 @@ fn run_draft_in_turn_once[R, A](
     steps: Option[u64],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
-    let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
     let _ = ensure_writer_scratch(mut db, false)
     let (take caught, _) = {
         let Some(scratch) = view db.writer_scratch.scratch else {
@@ -1779,18 +1868,15 @@ fn run_draft_in_turn_once[R, A](
         let track = view scratch.track
         let local_cache = view scratch.cache
         let head = view pages.holder_heads(db.holders)[0]
-        txn.reserve_prepared(scratch.prepared)
-        txn.reset_tx_track(track)
-        txn.ready_row_arena(local_cache)
-        txn.begin_warm_call(scratch.warm, false)
+        txn.begin_turn_scratch(scratch.prepared, track, local_cache, scratch.warm, false, true)
         let perform: scoped[view] fn() -> (
             Finished[R, A],
             u64,
         ) = scoped fn() -> (Finished[R, A], u64) {
-            let finished: Finished[
+            let mut finished: Finished[
                 R,
                 A,
-            ] = match execute_resident_turn(
+            ] = execute_resident_turn(
                 tx_start(db),
                 pages.holder_bases(db.holders),
                 db.accounting.tiered,
@@ -1800,29 +1886,32 @@ fn run_draft_in_turn_once[R, A](
                 ci,
                 track,
                 scratch,
-                no_pins,
                 body,
-            ) {
-                Prepared(take value, take draft) if draft.placed => {
+            )
+            let needs_frame = match view finished {
+                Prepared(_, draft) => !draft.placed || is_disk(db),
+                RolledBack(_) | DraftFault(_) | Drifted(_, _) => false,
+            }
+            if needs_frame {
+                let Prepared(take value, take draft) = take finished else {
+                    fail("unreachable")
+                }
+                finished = if draft.placed {
                     match frame_placed(db, head.roots.collections, ci, take draft) {
                         Ok(take framed) => Prepared(take value, take framed),
                         Error(problem) => RolledBack(Refused(Allocation(problem))),
                     }
-                },
-                Prepared(take value, take draft) => {
+                } else {
                     frame_unplaced_draft_in_turn(
                         db,
                         head.roots,
                         ci,
                         track,
-                        no_pins,
+                        scratch.no_pins,
                         take value,
                         take draft,
                     )
-                },
-                RolledBack(take o) => RolledBack(take o),
-                DraftFault(take problem) => DraftFault(take problem),
-                Drifted(take name, take seen) => Drifted(take name, take seen),
+                }
             }
             (take finished, txn.tx_track_issued(track))
         }
