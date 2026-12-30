@@ -2505,8 +2505,9 @@ pages, including cache hits. `parse_libraries` selects and appends library sourc
 `parse_derive` generates additional source, and `parse_resume` counts units read after the
 assembled prefix.
 
-Within `constants`, `constant_checks` covers cycle checks for `nofail` functions and
-finalizers. `constant_descriptions` counts generic instances inspected for type descriptions.
+Within `constants`, `constant_validate` checks whether a plain check can reuse saved
+constant values under the current targets and evaluation limits. `constant_checks` covers
+cycle checks for `nofail` functions and finalizers. `constant_descriptions` counts generic instances inspected for type descriptions.
 `constant_plan` checks dependencies and plans evaluation. `constants_ran` times the loop
 that produces values and counts only evaluations it performed. `constant_replay` restores
 a complete set of saved values. `constant_pack` packs results for the next check.
