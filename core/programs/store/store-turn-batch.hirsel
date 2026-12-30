@@ -2,7 +2,9 @@ type OrderedScratch {
     track: core.Cell[txn.TxTrack],
     cache: core.Cell[txn.TxLocalCache],
     warm: txn.WriterWarm,
-    prepared: txn.PreparedPool
+    prepared: txn.PreparedPool,
+    no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    no_attempt: Option[core.Cell[pager.TieredTouchSet]],
 }
 
 type ResidentTurn {
@@ -543,7 +545,11 @@ fn close_turn_batch(
         fail("store: active batch lost during flush")
     }
     let mut spare = take streams
-    pages.clear_stream_index(mut spare)
+    if let Some(held) = view db.writer_scratch.scratch {
+        txn.clear_stream_index_warm(held.warm, mut spare)
+    } else {
+        pages.clear_stream_index(mut spare)
+    }
     db.turn_batch = BatchIdle(Some(take spare))
     if prof.enabled() {
         prof.mark(
@@ -1237,45 +1243,42 @@ fn finish_ordered_in_turn(
     take accepted: Ran[Bytes, ServeReply],
 ) -> Result[TurnOrderedResult, ServeError] waits {
     let done = finish_ordered_in_turn_inner(mut db, take accepted)
-    end_ordered_in_turn(mut db, take done)
+    if option.is_some(db.writer_scratch.attempt_span) {
+        end_ordered_in_turn(mut db, done)
+    }
+    take done
 }
 
-fn end_ordered_in_turn(
-    mut db: Db,
-    take res: Result[TurnOrderedResult, ServeError],
-) -> Result[TurnOrderedResult, ServeError] {
-    if option.is_some(db.writer_scratch.attempt_span) {
-        let (r, ver) = match view res {
-            Ok(TurnCommitted(_, v)) => (Committed, v),
-            Ok(TurnKept(_, _)) => (Kept, 0u64),
-            Ok(TurnFailed(_, Conflict(_))) => (Conflict, 0u64),
-            Ok(TurnParked(_)) => (Parked, 0u64),
-            Ok(
-                store.TurnCommitted(..)
-                    | store.TurnKept(..)
-                    | store.TurnFailed(
-                        _,
-                        store.Raised(..)
-                            | store.OutOfSteps(..)
-                            | store.OutOfBytes(..)
-                            | store.Conflict(..)
-                            | store.ReplyMax(..),
-                    )
-                    | store.TurnNoRoom(..)
-                    | store.TurnParked(..)
-                    | store.TurnDuplicate(..)
-                    | store.TurnSettled(..)
-                    | store.TurnGap(..)
-                    | store.TurnJoined
-                    | store.TurnBusy
-                    | store.TurnLost
-                    | store.TurnMismatch,
-            )
-                | Error(..) => (Stopped, 0u64),
-        }
-        end_attempt(mut db.writer_scratch.attempt_span, r, ver)
+fn end_ordered_in_turn(mut db: Db, res: Result[TurnOrderedResult, ServeError]) {
+    let (r, ver) = match view res {
+        Ok(TurnCommitted(_, v)) => (Committed, v),
+        Ok(TurnKept(_, _)) => (Kept, 0u64),
+        Ok(TurnFailed(_, Conflict(_))) => (Conflict, 0u64),
+        Ok(TurnParked(_)) => (Parked, 0u64),
+        Ok(
+            store.TurnCommitted(..)
+                | store.TurnKept(..)
+                | store.TurnFailed(
+                    _,
+                    store.Raised(..)
+                        | store.OutOfSteps(..)
+                        | store.OutOfBytes(..)
+                        | store.Conflict(..)
+                        | store.ReplyMax(..),
+                )
+                | store.TurnNoRoom(..)
+                | store.TurnParked(..)
+                | store.TurnDuplicate(..)
+                | store.TurnSettled(..)
+                | store.TurnGap(..)
+                | store.TurnJoined
+                | store.TurnBusy
+                | store.TurnLost
+                | store.TurnMismatch,
+        )
+            | Error(..) => (Stopped, 0u64),
     }
-    take res
+    end_attempt(mut db.writer_scratch.attempt_span, r, ver)
 }
 
 /// Serve one ordered call in the open turn, or in a turn of its own.
@@ -1538,6 +1541,7 @@ fn serve_ordered_at(
         Some(k) => k,
         None => view entry,
     }
+    let mut fallback: OrderedFallback = FallbackNone
     let mut step = run_ordered_in_turn_once(
         mut db,
         p,
@@ -1549,11 +1553,12 @@ fn serve_ordered_at(
         plan,
         reserve,
         turn_batch_active(db),
+        mut fallback,
         body,
     )
     // Exact n_e boundary parity: if conservative stream_copy_bound caused OutOfBytes
     // inside TurnBatch, flush 1..k-1 and re-run call k on exact plan_inline_draft.
-    if let OrderedRetryExact = view step {
+    if let FallbackRetryExact = view fallback {
         if let Error(take problem) = flush_turn_batch(mut db) {
             if let Some(take held) = take cached {
                 db.writer_scratch.call_key = Some(take held)
@@ -1564,6 +1569,7 @@ fn serve_ordered_at(
             ensure_attempt_span(mut db, plan)
             open_attempt(mut db.writer_scratch.attempt_span, plan, ci.trace, 1u64)
         }
+        fallback = FallbackNone
         step = run_ordered_in_turn_once(
             mut db,
             p,
@@ -1575,30 +1581,31 @@ fn serve_ordered_at(
             plan,
             reserve,
             false,
+            mut fallback,
             body,
         )
     }
     if let Some(take held) = take cached {
         db.writer_scratch.call_key = Some(take held)
     }
-    match take step {
-        OrderedDone(take result) => {
+    match take fallback {
+        FallbackNone => {
             if turn_batch_active(db) && list.len(grant.trims) <= 1 {
                 let txn.WindowGrant(trims: take used, ..) = take grant
                 db.writer_scratch.trims = Some(take used)
             }
-            take result
+            take step
         },
-        OrderedRetryExact => fail("store: unexpected second exact retry"),
-        OrderedBefore(take problem) => {
+        FallbackRetryExact => fail("store: unexpected second exact retry"),
+        FallbackBefore(take problem) => {
             serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
             Error(Before(take problem, None))
         },
-        OrderedNoRoom(take problem) => {
+        FallbackNoRoom(take problem) => {
             serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
             Ok(TurnNoRoom(take problem))
         },
-        OrderedStop(take stop) => {
+        FallbackStop(take stop) => {
             serve_before(flush_turn_batch(mut db))?
             let complete = serve_before(materialize_ordered_completion(
                 mut db,
@@ -1806,7 +1813,6 @@ fn run_draft_in_turn_once[R, A](
     steps: Option[u64],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
-    let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
     let _ = ensure_writer_scratch(mut db, false)
     let (take caught, _) = {
         let Some(scratch) = view db.writer_scratch.scratch else {
@@ -1823,10 +1829,10 @@ fn run_draft_in_turn_once[R, A](
             Finished[R, A],
             u64,
         ) = scoped fn() -> (Finished[R, A], u64) {
-            let finished: Finished[
+            let mut finished: Finished[
                 R,
                 A,
-            ] = match execute_resident_turn(
+            ] = execute_resident_turn(
                 tx_start(db),
                 pages.holder_bases(db.holders),
                 db.accounting.tiered,
@@ -1836,29 +1842,32 @@ fn run_draft_in_turn_once[R, A](
                 ci,
                 track,
                 scratch,
-                no_pins,
                 body,
-            ) {
-                Prepared(take value, take draft) if draft.placed => {
+            )
+            let needs_frame = match view finished {
+                Prepared(_, draft) => !draft.placed || is_disk(db),
+                RolledBack(_) | DraftFault(_) | Drifted(_, _) => false,
+            }
+            if needs_frame {
+                let Prepared(take value, take draft) = take finished else {
+                    fail("unreachable")
+                }
+                finished = if draft.placed {
                     match frame_placed(db, head.roots.collections, ci, take draft) {
                         Ok(take framed) => Prepared(take value, take framed),
                         Error(problem) => RolledBack(Refused(Allocation(problem))),
                     }
-                },
-                Prepared(take value, take draft) => {
+                } else {
                     frame_unplaced_draft_in_turn(
                         db,
                         head.roots,
                         ci,
                         track,
-                        no_pins,
+                        scratch.no_pins,
                         take value,
                         take draft,
                     )
-                },
-                RolledBack(take o) => RolledBack(take o),
-                DraftFault(take problem) => DraftFault(take problem),
-                Drifted(take name, take seen) => Drifted(take name, take seen),
+                }
             }
             (take finished, txn.tx_track_issued(track))
         }
