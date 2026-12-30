@@ -680,9 +680,9 @@ Laws:
 pub type Termination = Exited(u8) | Signalled(u8)
 pub type Signal = SigInt | SigTerm | SigKill
 
-pub fn wait(mut p: Proc, until: Until) -> Result[Termination, ExecError] waits
+pub fn wait(mut p: Proc, until: Until) -> Result[Termination, ExecError] waits nofail
 pub fn release(take p: Proc) -> u64 waits
-pub fn signal(mut p: Proc, s: Signal) -> Result[(), ExecError] waits
+pub fn signal(mut p: Proc, s: Signal) -> Result[(), ExecError] waits nofail
 pub fn resize(mut p: Proc, size: TermSize) -> Result[(), ExecError] waits
 ```
 
