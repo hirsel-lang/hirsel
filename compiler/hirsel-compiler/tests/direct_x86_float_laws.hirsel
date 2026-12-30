@@ -324,6 +324,25 @@ fn xf_mem_word(
     (slot_word(slots, slot), end)
 }
 
+// A word turned or shifted by a constant: 0 left round, 1 right round, 4 left, 5 right.
+fn xf_turn(wide: bool, kind: u64, from: u64, count: u64) -> u64 {
+    let bits = if wide {
+        64u64
+    } else {
+        32
+    }
+    assert(count > 0 && count < bits)
+    let v = xf_low(wide, from)
+    let (up, down) = match kind {
+        0 => (count, bits - count),
+        1 => (bits - count, count),
+        4 => return xf_low(wide, v << count),
+        5 => return v >> count,
+        _ => fail("unmodelled shift \(kind)"),
+    }
+    xf_low(wide, v << up) | (v >> down)
+}
+
 fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
     let mut xmm: List[u64] = []
     for r in 0u64 .. 16 {
@@ -343,7 +362,7 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
     let mut slots: Map[u64, u64] = map.new()
     while pc < list.len(code) {
         steps += 1
-        if steps > 64 {
+        if steps > 4096 {
             fail("the operation does not terminate")
         }
         let mut legacy = 0u64
@@ -376,6 +395,17 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 bx = (~prefix >> 5) & 1
                 fields = xf_byte(code, pc + 2)
                 pc += 1
+            }
+            if b == 0xC4 && prefix & 31 == 3 && xf_byte(code, pc + 2) == 0xF0 {
+                assert(fields & 0x7F == 0x7B)
+                let modrm = xf_byte(code, pc + 3)
+                assert(modrm >= 0xC0)
+                let from = c.regs[bx * 8 + (modrm & 7)]
+                c.regs[
+                    rx * 8 + ((modrm >> 3) & 7)
+                ] = xf_turn(fields & 128 != 0, 1, from, xf_byte(code, pc + 4))
+                pc += 5
+                continue
             }
             if b == 0xC4 && prefix & 31 == 3 {
                 let d = xf_byte(code, pc + 2) == 0x0B
@@ -655,7 +685,7 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 c.regs[reg] = slot_word(slots, slot)
             }
             pc = end
-        } else if b == 0x29 || b == 0x31 || b == 0x85 || b == 0x89 || b == 0xD1 || b == 0x83 {
+        } else if b == 0x29 || b == 0x31 || b == 0x85 || b == 0x89 || b == 0xD1 {
             let m = xf_byte(code, pc + 1)
             if m >> 6 != 3 {
                 fail("memory operand at \(pc)")
@@ -684,23 +714,119 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 c.regs[rm] = v >> 1
                 xf_flags(mut c, w, v >> 1)
                 c.cf = v & 1 == 1
-            } else if b == 0x83 && reg & 7 == 7 && w && xf_byte(code, pc) == 1 {
-                pc += 1
-                overflow = c.regs[rm] == MIN
-            } else if b == 0x83 && reg & 7 == 1 && w {
-                let imm = xf_byte(code, pc)
-                pc += 1
-                let ext = if imm >= 0x80 {
-                    imm | 0xFFFFFFFFFFFFFF00
-                } else {
-                    imm
-                }
-                let v = c.regs[rm] | ext
-                c.regs[rm] = v
-                xf_flags(mut c, w, v)
             } else {
                 fail("unmodelled group \(b) /\(reg & 7)")
             }
+        } else if (b == 0x01 || b == 0x09 || b == 0x39 || b == 0x83)
+            && xf_byte(code, pc + 1) >= 0xC0 {
+            let m = xf_byte(code, pc + 1)
+            let rm = (m & 7) | (bx << 3)
+            let named = (m >> 3) & 7
+            // 0 add, 1 or, 4 and, 5 subtract, 7 compare
+            let (kind, right) = if b == 0x83 {
+                let imm = xf_byte(code, pc + 2)
+                pc += 3
+                (
+                    named,
+                    if imm >= 0x80 {
+                        imm | 0xFFFFFFFFFFFFFF00
+                    } else {
+                        imm
+                    },
+                )
+            } else {
+                pc += 2
+                (b >> 3, c.regs[named | (rx << 3)])
+            }
+            let left = xf_low(w, c.regs[rm])
+            let by = xf_low(w, right)
+            let v = xf_low(
+                w,
+                match kind {
+                    0 => int.wrapping_add(left, by),
+                    1 => left | by,
+                    4 => left & by,
+                    5 | 7 => int.wrapping_sub(left, by),
+                    _ => fail("unmodelled group 131 /\(kind)"),
+                },
+            )
+            xf_flags(mut c, w, v)
+            let sign = xf_sign(w)
+            overflow = if kind == 0 {
+                c.cf = v < left
+                ~(left ^ by) & (left ^ v) & sign != 0
+            } else if kind >= 5 {
+                c.cf = left < by
+                (left ^ by) & (left ^ v) & sign != 0
+            } else {
+                false
+            }
+            if kind != 7 {
+                c.regs[rm] = v
+            }
+        } else if (b == 0xF6 || b == 0xF7) && (xf_byte(code, pc + 1) >> 3) == 0x18 {
+            // A test against a constant: of the low byte, or of the word.
+            let r = (xf_byte(code, pc + 1) & 7) | (bx << 3)
+            let size = if b == 0xF6 {
+                assert(rex || r < 4)
+                1u64
+            } else {
+                4
+            }
+            let raw = xf_le(code, pc + 2, size)
+            let imm = if w && size == 4 && raw >> 31 == 1 {
+                raw | 0xFFFFFFFF00000000
+            } else {
+                raw
+            }
+            xf_flags(mut c, w && size == 4, c.regs[r] & imm)
+            assert(size == 4 || imm < 0x80)
+            pc += 2 + size
+        } else if b == 0x8D {
+            let m = xf_byte(code, pc + 1)
+            pc += 2
+            let mut at = 0u64
+            let mut low = m & 7
+            if low == 4 {
+                let sib = xf_byte(code, pc)
+                pc += 1
+                low = sib & 7
+                let index = ((sib >> 3) & 7) | (xx << 3)
+                if index != 4 {
+                    at = c.regs[index] << (sib >> 6)
+                }
+            }
+            let size = if m >> 6 == 1 {
+                1u64
+            } else if m >> 6 == 2 || low == 5 {
+                4
+            } else {
+                0
+            }
+            if m >> 6 != 0 || low != 5 {
+                at = int.wrapping_add(at, c.regs[low | (bx << 3)])
+            }
+            if size != 0 {
+                let raw = xf_le(code, pc, size)
+                let top = 1u64 << (size * 8 - 1)
+                at = int.wrapping_add(at, int.wrapping_sub(raw ^ top, top))
+            }
+            pc += size
+            c.regs[((m >> 3) & 7) | (rx << 3)] = xf_low(w, at)
+        } else if b == 0xC1 {
+            let m = xf_byte(code, pc + 1)
+            assert(m >= 0xC0)
+            let rm = (m & 7) | (bx << 3)
+            c.regs[rm] = xf_turn(w, (m >> 3) & 7, c.regs[rm], xf_byte(code, pc + 2))
+            pc += 3
+        } else if b == 0xFF && xf_byte(code, pc + 1) >> 3 == 0x18 {
+            let rm = (xf_byte(code, pc + 1) & 7) | (bx << 3)
+            let carry = c.cf
+            let v = xf_low(w, int.wrapping_add(c.regs[rm], 1))
+            c.regs[rm] = v
+            xf_flags(mut c, w, v)
+            c.cf = carry
+            pc += 2
         } else if b >= 0xB8 && b <= 0xBF {
             let r = (b & 7) | (bx << 3)
             let n = if w {
@@ -1881,6 +2007,179 @@ fn double_homes_outside_the_bank_compute_what_the_host_computes() {
                 assert(ran[0] == want && ran[1] == 0)
                 for p in plans {
                     assert(x86_run(p, args) == (want, 0))
+                }
+            }
+        }
+    }
+}
+
+// The bits the source below turns, in the order it turns them, and the loop's number for each group.
+// They pass through memory, so no compiler can turn them while they are still in a float register.
+fn turned_bits(a: f64, b: f64, c: f64, n: u64) -> List[u64] {
+    let mut out: List[u64] = []
+    let mut x = a
+    let mut y = b
+    let mut z = c
+    for i in 0u64 .. n {
+        let t: f64 = float.from_int(int.truncate::[u64, i64](i + 1))
+        let p = if i & 1 == 0 {
+            x * a - t
+        } else {
+            y * c + z
+        }
+        let q = if i & 2 == 0 {
+            y * b - p
+        } else {
+            x + p
+        }
+        let r = if i & 1 == 0 {
+            p * q - x
+        } else {
+            z - q
+        }
+        list.push(mut out, float.to_bits64(a))
+        list.push(mut out, float.to_bits64(t))
+        list.push(mut out, float.to_bits64(p))
+        list.push(mut out, float.to_bits64(q))
+        list.push(mut out, float.to_bits64(r))
+        x = q
+        y = r
+        z = p
+    }
+    take out
+}
+
+fn turned_bits32(a: f32, b: f32, c: f32, n: u64) -> List[u64] {
+    let mut out: List[u64] = []
+    let mut x = a
+    let mut y = b
+    let mut z = c
+    for i in 0u64 .. n {
+        let t: f32 = float.from_int(int.truncate::[u64, i64](i + 1))
+        let p = if i & 1 == 0 {
+            x * a - t
+        } else {
+            y * c + z
+        }
+        let q = if i & 2 == 0 {
+            y * b - p
+        } else {
+            x + p
+        }
+        let r = if i & 1 == 0 {
+            p * q - x
+        } else {
+            z - q
+        }
+        list.push(mut out, int.widen(float.to_bits32(a)))
+        list.push(mut out, int.widen(float.to_bits32(t)))
+        list.push(mut out, int.widen(float.to_bits32(p)))
+        list.push(mut out, int.widen(float.to_bits32(q)))
+        list.push(mut out, int.widen(float.to_bits32(r)))
+        x = q
+        y = r
+        z = p
+    }
+    take out
+}
+
+// A rotation reads a word that is still in a float register as well as one in a general register.
+// The two banks share their low register numbers, so the encoded bytes are what has to run.
+@test
+fn turning_the_bits_of_a_float_reads_the_register_that_holds_them() {
+    for (
+        ty,
+        word,
+        bits,
+        k,
+    ) in [
+        ("f64", "u64", 64u64, 7u64),
+        ("f64", "u64", 64u64, 37u64),
+        ("f32", "u32", 32u64, 5u64),
+        ("f32", "u32", 32u64, 19u64),
+    ] {
+        let wide = bits == 64
+        // Each form, how far round to the left it turns, and whether it adds. Zero is not a turn.
+        for (
+            form,
+            round,
+            adds,
+        ) in [
+            (0u64, k, true),
+            (1u64, bits - k, false),
+            (2u64, k, false),
+            (3u64, bits - k, true),
+            (4u64, 0u64, false),
+        ] {
+            let mut folds = string.new()
+            for v in ["a", "t", "p", "q", "r"] {
+                let x = "float.to_bits\(bits)(\(v))"
+                let turned = match form {
+                    0 => "int.wrapping_add(h, int.rotate_left(\(x), \(k)))",
+                    1 => "h ^ int.rotate_right(\(x), \(k))",
+                    2 => "h ^ (int.wrapping_shl(\(x), \(k)) | int.wrapping_shr(\(x), \(bits - k)))",
+                    3 => "int.wrapping_add(h, int.wrapping_shr(\(x), \(k)) | int.wrapping_shl(\(x), \(bits - k)))",
+                    _ => "h ^ int.wrapping_shr(\(x), \(k)) ^ int.wrapping_shl(\(x), \(k))",
+                }
+                string.push(mut folds, "        h = \(turned)\n")
+            }
+            let text = "fn f(a: \(ty), b: \(ty), c: \(ty), n: u64) -> \(word) noalloc {\n    let mut h: \(word) = 0\n    let mut x = a\n    let mut y = b\n    let mut z = c\n    for i in 0u64 .. n {\n        let t: \(ty) = float.from_int(int.truncate::[u64, i64](i + 1))\n        let p = if i & 1 == 0 { x * a - t } else { y * c + z }\n        let q = if i & 2 == 0 { y * b - p } else { x + p }\n        let r = if i & 1 == 0 { p * q - x } else { z - q }\n\(folds)        x = q\n        y = r\n        z = p\n    }\n    h\n}\n"
+            let b = compiled_packed_body(text)
+            for v3 in [false, true] {
+                let Ok((take p, _, take live)) = direct.native_selection(b) else {
+                    fail("no selection")
+                }
+                let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, v3))
+                let _ = result.unwrap(direct_check.decode(code_of(m)))
+                for (
+                    x,
+                    y,
+                    z,
+                ) in [
+                    (1.5f64, -2.25f64, 0.1f64),
+                    (-0.0f64, 3.0e10f64, -7.125f64),
+                    (1.0e-30f64, 1.0f64, float.from_bits64(0x7FF0000000000000)),
+                ] {
+                    for n in [0u64, 1u64, 5u64] {
+                        let mut regs: List[u64] = []
+                        for r in 0u64 .. 16 {
+                            list.push(mut regs, 0xDEAD_0000_0000_0000 + r)
+                        }
+                        let xs: f32 = float.narrow(x)
+                        let ys: f32 = float.narrow(y)
+                        let zs: f32 = float.narrow(z)
+                        let words = if wide {
+                            turned_bits(x, y, z, n)
+                        } else {
+                            turned_bits32(xs, ys, zs, n)
+                        }
+                        let args: List[u64] = if wide {
+                            [float.to_bits64(x), float.to_bits64(y), float.to_bits64(z), n]
+                        } else {
+                            [fp_bits32(xs), fp_bits32(ys), fp_bits32(zs), n]
+                        }
+                        for i in 0u64 .. 4 {
+                            regs[int.widen(machine.arg_reg(i))] = args[i]
+                        }
+                        let mut want = 0u64
+                        for i in 0u64 .. list.len(words) {
+                            let v = if round != 0 {
+                                xf_turn(wide, 0, words[i], round)
+                            } else {
+                                xf_turn(wide, 5, words[i], k) ^ xf_turn(wide, 4, words[i], k)
+                            }
+                            want = if adds {
+                                xf_low(wide, int.wrapping_add(want, v))
+                            } else {
+                                want ^ v
+                            }
+                        }
+                        let got = xf_run(m.bytes, regs).regs[int.widen(machine.RAX)]
+                        assert(
+                            got
+                                == want, "v3 \(v3) \(ty) form \(form) of \(x) \(y) \(z), \(n) times",
+                        )
+                    }
                 }
             }
         }
