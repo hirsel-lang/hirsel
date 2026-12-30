@@ -1,6 +1,4 @@
-// Compile cost against reachable code, read from saved `hirsel build --json --report-phases`
-// responses. Rows name a build by its position, and a program of an App by its key too, never by
-// path or package.
+// The measured cost of a compile, from a build response or its metrics file.
 
 /// What the check decided. Each body it needed was either reused or rechecked, whichever package
 /// it came from, so the two add up to those bodies.
@@ -10,6 +8,13 @@ pub type Decisions {
     reasons: List[(String, u64)],
     // How many times a body was checked, over every round.
     visits: Option[u64],
+}
+
+pub type Stage {
+    elapsed: Option[u64],
+    workers: Option[u64],
+    instructions: Option[u64],
+    count: Option[u64],
 }
 
 /// `None` is a number the build did not report, never 0.
@@ -31,6 +36,9 @@ pub type Build {
     passes: List[(String, Option[u64], Option[u64])],
     // Phases, then the work summed over workers inside them as `work NAME`.
     phases: List[(String, u64)],
+    stages: Map[(String, String), Stage],
+    losses: List[(String, u64)],
+    metrics: bool,
 }
 
 fn count(doc: std.json.Json, path: String) -> Result[Option[u64], String] {
@@ -70,7 +78,51 @@ fn push_timed(
     Ok(())
 }
 
-fn decisions(doc: std.json.Json) -> Result[Option[Decisions], String] {
+fn read_stages(doc: std.json.Json, metrics: bool) -> Result[Map[(String, String), Stage], String] {
+    let mut out: Map[(String, String), Stage] = map.new()
+    let Some(rows) = std.json.field(doc, "stages") else {
+        return Ok(take out)
+    }
+    let Some(n) = std.json.array_len(rows) else {
+        return Error("stages must be an array")
+    }
+    let mut measured = false
+    for i in 0u64 .. n {
+        let Some(row) = std.json.array_get(rows, i) else {
+            return Error("missing stage \(i)")
+        }
+        let name = std.json.text_field(row, "name") ?=> |_| "stage \(i) has no name"
+        let within = std.json.opt_text_field(row, "within") ?=> |_| "invalid parent of \(name)"
+        if string.is_empty(name)
+            || within == Some("")
+            || option.is_none(std.json.field(row, "within")) {
+            return Error("invalid stage \(i)")
+        }
+        let key = (option.unwrap_or(take within, ""), take name)
+        if map.contains(out, key) {
+            return Error("repeated stage \(key.0)/\(key.1)")
+        }
+        let item = Stage(
+            elapsed: count(row, "/elapsed_ns")?,
+            workers: count(row, "/worker_work_ns")?,
+            instructions: count(row, "/instructions_u")?,
+            count: count(row, "/count")?,
+        )
+        if string.is_empty(key.0) && item.elapsed != None {
+            measured = true
+        }
+        map.insert(mut out, take key, take item)
+    }
+    if metrics && !measured {
+        return Error("the metrics file gives no measured top-level stage")
+    }
+    Ok(take out)
+}
+
+fn decisions(
+    doc: std.json.Json,
+    stages: Map[(String, String), Stage],
+) -> Result[Option[Decisions], String] {
     let Some(found) = std.json.pointer(doc, "/invalidation") else {
         return Ok(None)
     }
@@ -100,17 +152,9 @@ fn decisions(doc: std.json.Json) -> Result[Option[Decisions], String] {
     if sum != rechecked {
         return Error("its reasons explain \(sum) rechecked bodies, not \(rechecked)")
     }
-    let mut visits: Option[u64] = None
-    if let Some(stages) = std.json.pointer(doc, "/stages") {
-        for k in 0u64 .. option.unwrap_or(std.json.array_len(stages), 0) {
-            let Some(row) = std.json.array_get(stages, k) else {
-                break
-            }
-            if std.json.text_field(row, "name") == Ok("recheck")
-                && std.json.text_field(row, "within") == Ok("bodies") {
-                visits = count(row, "/count")?
-            }
-        }
+    let visits = match map.get(stages, ("bodies", "recheck")) {
+        Some(row) => row.count,
+        None => None,
     }
     Ok(Some(Decisions(reused: reused, rechecked: rechecked, reasons: take rows, visits: visits)))
 }
@@ -132,7 +176,11 @@ fn passes(doc: std.json.Json) -> Result[List[(String, Option[u64], Option[u64])]
     Ok(take out)
 }
 
-fn program(result: std.json.Json, take name: Option[String]) -> Result[Build, String] {
+fn program(
+    result: std.json.Json,
+    take name: Option[String],
+    metrics: bool,
+) -> Result[Build, String] {
     let Some(items) = std.json.field(result, "phases") else {
         return Error("no phases; build with --json --report-phases")
     }
@@ -144,7 +192,23 @@ fn program(result: std.json.Json, take name: Option[String]) -> Result[Build, St
     if let Some(rows) = std.json.field(result, "work") {
         push_timed(mut phases, rows, "work ")?
     }
-    let restored = if let Some(True) = std.json.pointer(result, "/native/artifact_hit") {
+    let stages = read_stages(result, metrics)?
+    let mut losses: List[(String, u64)] = []
+    for (
+        path,
+        label,
+    ) in [
+        ("/dropped", "trace events"),
+        ("/dropped_waves", "waves"),
+        ("/invalidation/dropped_body_rows", "body rows"),
+    ] {
+        if let Some(n) = count(result, path)? && n > 0 {
+            list.push(mut losses, (clone(label), n))
+        }
+    }
+    let restored = if metrics {
+        map.contains(stages, ("", "artifact_hit"))
+    } else if let Some(True) = std.json.pointer(result, "/native/artifact_hit") {
         true
     } else {
         false
@@ -155,13 +219,30 @@ fn program(result: std.json.Json, take name: Option[String]) -> Result[Build, St
         reachable: count(result, "/reachable/bodies")?,
         definitions: count(result, "/checked_definitions")?,
         rechecked: count(result, "/rechecked")?,
-        check: decisions(result)?,
+        check: decisions(result, stages)?,
         discoveries: count(result, "/native/lowering_hits")?,
         probes: count(result, "/native/probe_hits")?,
-        compiled: count(result, "/native/compiled")?,
-        reused: count(result, "/native/reused")?,
+        compiled: count(
+            result,
+            if metrics {
+                "/counters/compiled"
+            } else {
+                "/native/compiled"
+            },
+        )?,
+        reused: count(
+            result,
+            if metrics {
+                "/counters/reused"
+            } else {
+                "/native/reused"
+            },
+        )?,
         passes: passes(result)?,
         phases: take phases,
+        stages: take stages,
+        losses: take losses,
+        metrics: metrics,
     ))
 }
 
@@ -175,7 +256,7 @@ fn push_program(
         return Error("a program has no \(member)")
     }
     let name = "\(under)\(own)"
-    list.push(mut out, program(row, Some(clone(name))) ?=> |why| "\(name): \(why)")
+    list.push(mut out, program(row, Some(clone(name)), false) ?=> |why| "\(name): \(why)")
     Ok(take name)
 }
 
@@ -196,26 +277,43 @@ fn written_by_this_build(doc: std.json.Json) -> Result[(), String] {
     }
 }
 
-/// The counts, phases and work of each executable in a response: one, or for an App each
-/// program.
+/// One metrics file, one build response or all programs in an App build.
 pub fn read(response: String) -> Result[List[Build], String] {
     region heap {
         let Ok(doc) = std.json.parse(heap, response) else {
-            return Error("not a JSON build response")
+            return Error("expected a JSON build response or metrics file")
+        }
+        if option.is_none(std.json.field(doc, "v"))
+            && option.is_none(std.json.field(doc, "command"))
+            && option.is_none(std.json.field(doc, "result"))
+            && option.is_some(std.json.field(doc, "stages"))
+            && option.is_some(std.json.field(doc, "dropped"))
+            && option.is_some(std.json.field(doc, "largest_function_start_spread_ns")) {
+            let _ = count(doc, "/largest_function_start_spread_ns")?
+            return Ok([program(doc, None, true)?])
         }
         written_by_this_build(doc)?
         let Some(result) = std.json.field(doc, "result") else {
             return Error("no build result")
         }
         let Some(rows) = std.json.array_len(result) else {
-            return Ok([program(result, None)?])
+            return Ok([program(result, None, false)?])
         }
         let mut out: List[Build] = []
         for i in 0u64 .. rows {
             let Some(row) = std.json.array_get(result, i) else {
                 break
             }
-            let _ = push_program(mut out, row, "key", "")?
+            let key = push_program(mut out, row, "key", "")?
+            if let Some(helpers) = std.json.field(row, "helpers") {
+                let Some(n) = std.json.array_len(helpers) else {
+                    return Error("\(key): helpers must be an array")
+                }
+                for j in 0u64 .. n {
+                    let helper = option.unwrap(std.json.array_get(helpers, j))
+                    let _ = push_program(mut out, helper, "name", "\(key) helper ")?
+                }
+            }
         }
         Ok(take out)
     }
@@ -286,9 +384,14 @@ fn layers(mut out: String, b: Build) {
         },
         None => string.push(mut out, "  check: reused bodies and reasons unreported\n"),
     }
-    string.push(
-        mut out, "  lowering: replayed \(shown(b.discoveries)) discoveries and \(shown(b.probes)) probes\n",
-    )
+    if b.metrics && b.compiled == None && b.reused == None && list.is_empty(b.passes) {
+        return
+    }
+    if !b.metrics {
+        string.push(
+            mut out, "  lowering: replayed \(shown(b.discoveries)) discoveries and \(shown(b.probes)) probes\n",
+        )
+    }
     if let (Some(compiled), Some(reused)) = (b.compiled, b.reused) {
         string.push(
             mut out, "  codegen: compiled \(share(compiled, reused)) functions, reused \(reused)\n",
@@ -316,6 +419,82 @@ fn layers(mut out: String, b: Build) {
         }
     }
     string.push(mut out, "\n")
+}
+
+fn milliseconds(ns: u64) -> String {
+    if ns > 0 && ns < 10000 {
+        "<0.01"
+    } else {
+        hundredths(ns / 10000)
+    }
+}
+
+type Measure = Elapsed | WorkerSum | Instructions
+
+fn measurement(s: Stage, by: Measure) -> Option[u64] {
+    match by {
+        Elapsed => s.elapsed,
+        WorkerSum => s.workers,
+        Instructions => s.instructions,
+    }
+}
+
+fn largest(mut out: String, builds: List[Build], by: Measure) {
+    let mut peaks: Map[(String, String), u64] = map.new()
+    for b in builds {
+        for (key, s) in b.stages {
+            if string.is_empty(key.0) {
+                continue
+            }
+            if let Some(n) = measurement(s, by) {
+                if let Some(prev) = map.get(peaks, key) && prev >= n {
+                    continue
+                }
+                map.insert(mut peaks, clone(key), n)
+            }
+        }
+    }
+    if map.is_empty(peaks) {
+        return
+    }
+    let mut rows: List[((String, String), u64)] = []
+    for (key, n) in peaks {
+        list.push(mut rows, (clone(key), n))
+    }
+    list.sort_stable(
+        mut rows,
+        fn(a, b) -> Order {
+            order.compare(b.1, a.1)
+        },
+    )
+    let what = match by {
+        Elapsed => "elapsed ms",
+        WorkerSum => "summed worker ms",
+        Instructions => "user instructions",
+    }
+    let limit = order.min(list.len(rows), 8u64)
+    string.push(
+        mut out, "Top \(limit) of \(list.len(rows)) stages by \(what) (includes children, columns in report order)\n",
+    )
+    for i in 0u64 .. limit {
+        let key = view rows[i].0
+        string.push(mut out, "  \(key.0)/\(key.1)")
+        for b in builds {
+            let value = match map.get(b.stages, key) {
+                Some(s) => measurement(s, by),
+                None => None,
+            }
+            let text = match value {
+                None => "unreported",
+                Some(n) => match by {
+                    Instructions => "\(n)",
+                    Elapsed | WorkerSum => milliseconds(n),
+                },
+            }
+            string.push(mut out, "  \(text)")
+        }
+        string.push(mut out, "\n")
+    }
 }
 
 /// What each build reused and its phase times, then each phase's growth between the smallest and
@@ -357,27 +536,45 @@ pub fn table(builds: List[Build]) -> String {
             Some(name) => " (\(name))",
             None => "",
         }
-        string.push(mut out, "build \(i + 1)\(label): reachable \(shown(b.reachable))")
+        if b.metrics {
+            string.push(mut out, "metrics \(i + 1)")
+        } else {
+            string.push(mut out, "build \(i + 1)\(label): reachable \(shown(b.reachable))")
+        }
         if b.restored {
             string.push(
                 mut out,
                 ", restored a finished executable: nothing to check, lower or compile\n",
             )
         } else {
-            string.push(
-                mut out, ", source definitions \(shown(b.definitions)), rechecked bodies \(shown(b.rechecked))\n",
-            )
+            if b.metrics {
+                string.push(mut out, "\n")
+            } else {
+                string.push(
+                    mut out, ", source definitions \(shown(b.definitions)), rechecked bodies \(shown(b.rechecked))\n",
+                )
+            }
             layers(mut out, b)
         }
+        for (kind, n) in b.losses {
+            string.push(mut out, "  dropped \(n) \(kind)\n")
+        }
         for row in b.phases {
+            if b.metrics {
+                string.push(mut out, "  \(row.0) \(milliseconds(row.1)) ms\n")
+                continue
+            }
             let each = match b.reachable {
                 Some(n) if n > 0 => "\(row.1 / n)",
                 None | Some(..) => "-",
             }
             string.push(
-                mut out, "  \(row.0) \(hundredths(row.1 / 10000)) ms, \(each) ns per reachable body\n",
+                mut out, "  \(row.0) \(milliseconds(row.1)) ms, \(each) ns per reachable body\n",
             )
         }
+    }
+    for by in [Elapsed, WorkerSum, Instructions] {
+        largest(mut out, builds, by)
     }
     if let Some((a, z)) = ends && builds[a].reachable < builds[z].reachable {
         string.push(mut out, "growth from build \(a + 1) to build \(z + 1) (1.00 is linear):")

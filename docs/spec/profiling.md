@@ -2473,7 +2473,21 @@ replay timings. Inspect bounded windows with `hirsel prof timeline`,
 
 Three `hirsel prof` subcommands work offline without reading a `.hprof`
 file. `hirsel prof builds REPORT.json...` reads saved `hirsel build
---json --report-phases` responses. For each it prints the reachable bodies, the
+--json --report-phases` responses and the JSON files that `--metrics` writes.
+To compare checks before and after an edit, run
+`hirsel check --self-profile --metrics before.json`, make the edit, then run
+`hirsel check --self-profile --metrics after.json` and
+`hirsel prof builds before.json after.json`.
+
+The stage tables show up to eight stages per measure, ranked by the largest
+reading across the reports. Each column follows the argument order. The
+parent and stage name together identify a row. Elapsed time, time summed
+across workers, and user instructions have separate tables. A parent includes
+its children, so adding rows can count the same work twice. A missing reading
+prints as `unreported`. The report also shows any lost trace events, worker
+waves and per-body rows.
+
+For each build response the command prints the reachable bodies, the
 declarations outside the standard library and the bodies it rechecked, in every package. Then each layer that reuses work has a line of its own, because no two count
 the same things: the bodies the check rechecked out of all it rechecked or reused, with the
 reasons and how many times it ran over a body; the call discoveries and probes lowering
