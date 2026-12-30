@@ -223,6 +223,9 @@ fn refuse_inline(mut l: Lower, why: String) -> bool {
 
 const INLINE_GROWTH: u64 = 256
 
+// Loops past this many around a call no longer make its body cheaper to copy.
+const GROWTH_LOOPS: u64 = 3
+
 // What small `noalloc` leaves in loops may add once a caller has spent `INLINE_GROWTH`. Each turn
 // would pay for the call and the check of its failure, so these bodies have room that no larger
 // one can use up. Past it they are calls again.
@@ -343,15 +346,14 @@ fn inline_cost(b: ir.Body) -> u64 {
     cost
 }
 
-fn trial_cost(
+fn trial_body(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     target: u64,
     values: List[List[ir.ValueId]],
     indirect: List[bool],
-    cap: u64,
-) -> Result[u64, String] {
+) -> Result[ir.Body, String] {
     let sig = signature_of(c, mut l.program, target)
     let nf = list.len(m.functions)
     let lifted = target >= nf && target - nf < list.len(c.lifted)
@@ -457,7 +459,51 @@ fn trial_cost(
     if let Error(_) = view got {
         return Error("trial_lower_failed")
     }
-    trial_price(take body, cap)
+    Ok(take body)
+}
+
+// Whether a run of `b` that does not fail calls nothing, so it neither allocates nor releases. Its
+// step does not count, since the body takes that wherever it stands.
+fn calls_nothing(b: ir.Body) -> bool {
+    let reached = reached_blocks(b)
+    for i in 0u64 .. list.len(b.blocks) {
+        let block = b.blocks[i]
+        let failing = match block.term {
+            ir.Raise(..) | ir.Propagate => true,
+            ir.Jump(..) | ir.Branch(..) | ir.Switch(..) | ir.Return(..) | ir.Unreachable => false,
+        }
+        if !reached[i] || failing {
+            continue
+        }
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            match b.insts[k] {
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    if !quiet_call(b, row) && !takes_step(b, row) {
+                        return false
+                    }
+                },
+                ir.Drop(..) => return false,
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Store(..)
+                    | ir.Tick(..) => {}
+            }
+        }
+    }
+    true
+}
+
+fn takes_step(b: ir.Body, row: ir.CallRow) -> bool {
+    let ir.Runtime(r) = row.callee else {
+        return false
+    }
+    ir.spelled(b, r, "task_tick")
 }
 
 fn trial_price(take body: ir.Body, cap: u64) -> Result[u64, String] {
@@ -1295,7 +1341,9 @@ fn profitable_inline(
         } else {
             l.growth
         }
-        if spent + cost > INLINE_GROWTH {
+        let depth = caller_loop_depth(m, c, l, target)
+        let charge = int.div_ceil(cost, growth_rate(m, mut l, target, depth))
+        if spent + charge > INLINE_GROWTH {
             if l.program.forward.trace {
                 push_decision(
                     mut l.program.decisions,
@@ -1305,7 +1353,7 @@ fn profitable_inline(
                     "inline",
                     "non_leaf_growth_cap",
                     Profitability,
-                    evidence_cap("estimated_instructions", spent + cost, INLINE_GROWTH),
+                    evidence_cap("estimated_instructions", spent + charge, INLINE_GROWTH),
                     6,
                     0,
                     1,
@@ -1317,7 +1365,7 @@ fn profitable_inline(
             return false
         }
         if !moved {
-            l.growth += cost
+            l.growth += charge
         }
         return true
     }
@@ -1415,9 +1463,27 @@ fn profitable_inline(
     if homes >= 2 && facts & LEAF_SINGLE != 0 && list.is_empty(l.exits) {
         limit = INLINE_GROWTH
     }
-    // A body that moves here leaves no copy, and its wide result stays out of memory.
     let moved = moves_here(m, c, mut l, target)
-    if moved && check.inline_wide(m, c, target) {
+    let mut rate = growth_rate(m, mut l, target, depth)
+    let mut tried: Option[Result[ir.Body, String]] = None
+    // Only a body that has room and costs more than its call has a use for a better rate. One that
+    // makes a value to release allocates.
+    if depth > 0
+        && rate == 1
+        && (moved || l.growth < INLINE_GROWTH)
+        && !needs_drop(m, c, mut l, sig.result)
+        && (tier == 0 || tier * 3 > leaf_call_cost(m, c, target, sig, values)) {
+        let body = trial_body(m, c, mut l, target, values, indirect)
+        if let Ok(b) = view body {
+            if calls_nothing(b) {
+                rate = loop_rate(depth)
+            }
+        }
+        tried = Some(take body)
+    }
+    // A body that moves here leaves no copy. In a loop its call is saved on each turn, and a wide
+    // result stays out of memory anywhere.
+    if moved && (rate > 1 || check.inline_wide(m, c, target)) {
         limit = INLINE_GROWTH
     }
     let remaining = if moved {
@@ -1425,7 +1491,7 @@ fn profitable_inline(
     } else if l.growth >= INLINE_GROWTH {
         0u64
     } else {
-        INLINE_GROWTH - l.growth
+        (INLINE_GROWTH - l.growth) * rate
     }
     let mut cap = if remaining < limit {
         remaining
@@ -1440,7 +1506,7 @@ fn profitable_inline(
         && !l.program.tasks
         && list.is_empty(l.exits)
         && fits_leaf_reserve(m, mut l, target, 1) {
-        cap = least(SPECIALIZED_LEAF_COST, INLINE_GROWTH + LEAF_RESERVE - l.growth)
+        cap = least(SPECIALIZED_LEAF_COST, (INLINE_GROWTH + LEAF_RESERVE - l.growth) * rate)
     }
     if list.len(l.exits) >= 8 {
         if l.program.forward.trace {
@@ -1482,18 +1548,29 @@ fn profitable_inline(
         // Account for passing the arguments and storing and reading the result pair.
         let saved = if state {
             leaf_call_cost(m, c, target, sig, values) + 2 * (abi_args + 2)
+        } else if rate > 1 {
+            leaf_call_cost(m, c, target, sig, values)
         } else {
             0u64
         }
-        let cost = match trial_cost(m, c, mut l, target, values, indirect, cap + saved) {
+        let body = match take tried {
+            Some(take body) => body,
+            None => trial_body(m, c, mut l, target, values, indirect),
+        }
+        let priced = match take body {
+            Ok(take body) => trial_price(take body, cap + saved),
+            Error(take why) => Error(take why),
+        }
+        let cost = match priced {
             Ok(n) => n,
             Error(why) => return refuse_inline(mut l, why),
         }
         cost - least(saved, cost / 2)
     }
-    if cost <= cap || tier != 0 && depth > 0 && fits_leaf_reserve(m, mut l, target, cost) {
+    let charge = int.div_ceil(cost, rate)
+    if cost <= cap || tier != 0 && depth > 0 && fits_leaf_reserve(m, mut l, target, charge) {
         if !moved {
-            l.growth += cost
+            l.growth += charge
         }
         return true
     }
@@ -1516,6 +1593,21 @@ fn profitable_inline(
         )
     }
     false
+}
+
+// How many estimated instructions a caller charges as one for a body inside `depth` loops. The
+// turns repeat what the call costs while the copy stands once.
+fn loop_rate(depth: u64) -> u64 {
+    least(depth, GROWTH_LOOPS) + 1
+}
+
+// The rate of `f`. A body that may allocate pays for that on each turn too, so it is charged whole.
+fn growth_rate(m: source.syntax.Module, mut l: Lower, f: u64, depth: u64) -> u64 {
+    if f < list.len(m.functions) && declared(m, mut l.program, f).noalloc {
+        loop_rate(depth)
+    } else {
+        1
+    }
 }
 
 // Whether a leaf that adds `cost` still fits in what this caller keeps for leaves in its loops.
