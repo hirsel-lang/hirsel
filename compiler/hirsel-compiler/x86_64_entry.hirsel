@@ -3159,6 +3159,7 @@ fn live_at(p: machine.Plan, ins: List[u64], mut tail: LiveTail, i: u64, k: u64) 
 // before that particular transfer kill its successor's live registers.
 type Incoming {
     pred: u64,
+    to: u64,
     keep: u64,
     next: u64,
 }
@@ -3170,13 +3171,19 @@ type LiveLink: plain {
     local: u64,
     previous: u64,
     fall: u64,
+    // What was live only by a use or a way out that has gone, until another is found.
+    lost: u64,
+    // Whether the operations changed since the last solve.
     dirty: bool,
+    // Whether they did, or what is live past them, since dead words were last dropped.
+    revisit: bool,
     tail: bool,
 }
 
 pkg type BackendScratch {
     links: List[LiveLink],
     edges: List[Incoming],
+    changed: List[u64],
     ins: List[u64],
     tail: LiveTail,
     ends: List[u64],
@@ -3184,7 +3191,15 @@ pkg type BackendScratch {
 }
 
 pkg fn backend_scratch() -> BackendScratch {
-    BackendScratch(links: [], edges: [], ins: [], tail: no_live_tail(), ends: [], kinds: [])
+    BackendScratch(
+        links: [],
+        edges: [],
+        changed: [],
+        ins: [],
+        tail: no_live_tail(),
+        ends: [],
+        kinds: [],
+    )
 }
 
 pkg fn live_ins(p: machine.Plan) -> List[u64] {
@@ -3237,7 +3252,9 @@ fn propagate_live(
                 local: 0,
                 previous: 0,
                 fall: 0,
-                dirty: true,
+                lost: 0,
+                dirty: false,
+                revisit: true,
                 tail: false,
             ),
         )
@@ -3248,11 +3265,16 @@ fn propagate_live(
         list.clear(mut ins)
         list.fill(mut ins, n, 0)
     }
+    list.clear(mut scratch.changed)
     for i in 0u64 .. n {
+        let mut lost = 0u64
         if refresh {
             if !scratch.links[i].dirty {
                 continue
             }
+            list.push(mut scratch.changed, i)
+            scratch.links[i].dirty = false
+            scratch.links[i].revisit = true
         } else {
             scratch.links[i].start = list.len(scratch.edges)
         }
@@ -3323,12 +3345,16 @@ fn propagate_live(
                     if t >= n {
                         used = used | (keep & ALL_REGS)
                     } else if refresh {
+                        lost = lost | (scratch.edges[at].keep & ~keep & scratch.links[t].previous)
                         scratch.edges[at].keep = keep
                         at += 1
                     } else {
                         let head = scratch.links[t].first
                         scratch.links[t].first = list.len(scratch.edges)
-                        list.push(mut scratch.edges, Incoming(pred: i, keep: keep, next: head))
+                        list.push(
+                            mut scratch.edges,
+                            Incoming(pred: i, to: t, keep: keep, next: head),
+                        )
                     }
                     if let machine.Jump(..) = ops[j] {
                         scratch.links[i].tail = j + 1 < list.len(ops)
@@ -3397,15 +3423,27 @@ fn propagate_live(
             // The backwards sweep already ignored deleted ops. Only Site
             // observes a changed predecessor after removing Term markers.
             // A changed successor below will reopen this block as usual.
-            scratch.links[i].dirty = site || scratch.links[i].tail
+            scratch.links[i].revisit = site || scratch.links[i].tail
         }
         // Physical fallthrough carries both banks. Keep it separate from the
         // explicit transfers, which the loop passes enumerate by instruction.
+        if refresh && i + 1 < n {
+            lost = lost | (scratch.links[i].fall & ~keep & scratch.links[i + 1].previous)
+        }
         scratch.links[i].fall = keep
         if i + 1 == n || list.is_empty(ops) {
             used = used | (keep & ALL_REGS)
         }
+        if refresh {
+            scratch.links[i].lost = lost | (scratch.links[i].local & ~used)
+        }
         scratch.links[i].local = used
+    }
+    if refresh {
+        for i in 0u64 .. n {
+            ins[i] = scratch.links[i].previous
+        }
+        return settle_live(mut ins, mut scratch)
     }
     let mut pending = n
     for i in 0u64 .. n {
@@ -3425,7 +3463,7 @@ fn propagate_live(
         while falls || e != int.U64_MAX {
             let edge = if falls {
                 falls = false
-                Incoming(pred: t - 1, keep: scratch.links[t - 1].fall, next: e)
+                Incoming(pred: t - 1, to: t, keep: scratch.links[t - 1].fall, next: e)
             } else {
                 scratch.edges[e]
             }
@@ -3442,18 +3480,112 @@ fn propagate_live(
         }
     }
     for t in 0u64 .. n {
-        if refresh && ins[t] != scratch.links[t].previous {
-            if t > 0 && scratch.links[t - 1].fall != 0 {
-                scratch.links[t - 1].dirty = true
-            }
-            let mut e = scratch.links[t].first
-            while e != int.U64_MAX {
-                scratch.links[scratch.edges[e].pred].dirty = true
-                e = scratch.edges[e].next
-            }
-        }
         scratch.links[t].previous = ins[t]
     }
+}
+
+// What is live into each block, from what was before `scratch.changed` changed. First takes out
+// all that rested on a use or a way out that has gone, even around a cycle, then puts back what
+// something else still needs.
+fn settle_live(mut ins: List[u64], mut scratch: BackendScratch) {
+    let n = list.len(ins)
+    let mut hit = replace(mut scratch.changed, [])
+    let mut work: List[u64] = []
+    for t in hit {
+        if scratch.links[t].lost & ins[t] != 0 {
+            scratch.links[t].lost = scratch.links[t].lost & ins[t]
+            list.push(mut work, t)
+        } else {
+            scratch.links[t].lost = 0
+        }
+    }
+    while let Some(t) = list.pop(mut work) {
+        let gone = scratch.links[t].lost
+        let mut e = scratch.links[t].first
+        let mut falls = t > 0 && scratch.links[t - 1].fall != 0
+        while falls || e != int.U64_MAX {
+            let (i, keep) = if falls {
+                (t - 1, scratch.links[t - 1].fall)
+            } else {
+                (scratch.edges[e].pred, scratch.edges[e].keep)
+            }
+            if falls {
+                falls = false
+            } else {
+                e = scratch.edges[e].next
+            }
+            let row = scratch.links[i]
+            let more = gone & keep & ins[i] & ~row.local & ~row.lost
+            if more != 0 {
+                if row.lost == 0 {
+                    list.push(mut hit, i)
+                }
+                scratch.links[i].lost = row.lost | more
+                list.push(mut work, i)
+            }
+        }
+    }
+    for t in hit {
+        ins[t] = ins[t] & ~scratch.links[t].lost
+        scratch.links[t].lost = 0
+    }
+    for t in hit {
+        let row = scratch.links[t]
+        let mut live = ins[t] | row.local
+        if t + 1 < n {
+            live = live | (row.fall & ins[t + 1])
+        }
+        let end = if t + 1 < n {
+            scratch.links[t + 1].start
+        } else {
+            list.len(scratch.edges)
+        }
+        for e in row.start .. end {
+            live = live | (scratch.edges[e].keep & ins[scratch.edges[e].to])
+        }
+        if live != ins[t] {
+            ins[t] = live
+            list.push(mut work, t)
+        }
+    }
+    while let Some(t) = list.pop(mut work) {
+        let live = ins[t]
+        let mut e = scratch.links[t].first
+        let mut falls = t > 0 && scratch.links[t - 1].fall != 0
+        while falls || e != int.U64_MAX {
+            let (i, keep) = if falls {
+                (t - 1, scratch.links[t - 1].fall)
+            } else {
+                (scratch.edges[e].pred, scratch.edges[e].keep)
+            }
+            if falls {
+                falls = false
+            } else {
+                e = scratch.edges[e].next
+            }
+            if ins[i] | (live & keep) != ins[i] {
+                ins[i] = ins[i] | (live & keep)
+                list.push(mut hit, i)
+                list.push(mut work, i)
+            }
+        }
+    }
+    for t in hit {
+        if ins[t] == scratch.links[t].previous {
+            continue
+        }
+        scratch.links[t].previous = ins[t]
+        if t > 0 && scratch.links[t - 1].fall != 0 {
+            scratch.links[t - 1].revisit = true
+        }
+        let mut e = scratch.links[t].first
+        while e != int.U64_MAX {
+            scratch.links[scratch.edges[e].pred].revisit = true
+            e = scratch.edges[e].next
+        }
+    }
+    list.clear(mut hit)
+    scratch.changed = take hit
 }
 
 // Query the uses of temporaries in a finished plan. Only writers that combine
