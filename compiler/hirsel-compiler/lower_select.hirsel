@@ -1,0 +1,839 @@
+const SELECT_BLOCKS: u64 = 6
+
+const SELECT_WORK: u64 = 12
+
+const SELECT_WORDS: u64 = 3
+
+const SELECT_DEPTH: u64 = 4
+
+const SELECT_TEST: u64 = 4
+
+// The most places the two words of a test may come from.
+const SELECT_PLACES: u64 = 8
+
+// One way of a branch: the words it works out, the checked steps it takes and the edge it leaves by.
+type SelectArm {
+    first: u64,
+    words: List[u64],
+    steps: List[u64],
+    out: u64
+}
+
+type SelectStep: plain {
+    inst: u64,
+    slot: u64,
+    on_yes: bool
+}
+
+type SelectPlan {
+    block: u64,
+    condition: ir.ValueId,
+    yes: SelectArm,
+    no: SelectArm,
+    join: u64,
+    steps: List[SelectStep]
+}
+
+// Where every parameter lives, the edges into every block, and the words that take part in an address.
+type SelectWays {
+    home: List[u64],
+    into: List[List[u64]],
+    addressing: List[bool]
+}
+
+fn select_defs(b: ir.Body, mut def: List[u64]) {
+    if list.is_empty(def) {
+        ir.fill(mut def, int.widen(b.values), PR_NONE)
+        for i in 0u64 .. list.len(b.insts) {
+            if let ir.Const(result: v, ..)
+                | ir.Binary(result: v, ..)
+                | ir.Compare(result: v, ..)
+                | ir.Read(result: v, ..)
+                | ir.Locate(result: v, ..) = b.insts[i] {
+                def[ir.value_name(v)] = i
+            }
+        }
+    }
+}
+
+// Whether instruction `k` only works out a word, cheaply, whatever its inputs are.
+fn select_word_work(b: ir.Body, k: u64, mut def: List[u64]) -> bool {
+    select_defs(b, mut def)
+    if let ir.Binary(op: ir.Mul, left: l, right: r, ..) = b.insts[k] {
+        if word_const(b, def, l) == None && word_const(b, def, r) == None {
+            return false
+        }
+    }
+    let alone = ir.Block(
+        params: ir.Range(start: 0, len: 0),
+        insts: pk_range(k, k + 1),
+        term: ir.Unreachable,
+    )
+    choice_work(b, alone, mut def)
+}
+
+fn select_arm(b: ir.Body, f: PrFlow, first: ir.EdgeId, mut def: List[u64]) -> Option[SelectArm] {
+    let mut arm = SelectArm(first: PR_NONE, words: [], steps: [], out: int.widen(first.id))
+    let mut work = 0u64
+    for _ in 0u64 .. SELECT_BLOCKS {
+        let row = b.edges[arm.out]
+        let s: u64 = int.widen(row.target.id)
+        if row.args.len != 0 || s == 0 || f.exc[s] || list.len(f.preds[s]) != 1 {
+            return Some(take arm)
+        }
+        if arm.first == PR_NONE {
+            arm.first = s
+        }
+        let r = b.blocks[s].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            work += 1
+            if work > SELECT_WORK {
+                return None
+            }
+            if let ir.Binary(op: ir.Add | ir.Sub, fail: Some(_), ..) = b.insts[k] {
+                ir.push(mut arm.steps, k)
+            } else if select_word_work(b, k, mut def) {
+                ir.push(mut arm.words, k)
+            } else {
+                return None
+            }
+        }
+        let ir.Jump(out) = b.blocks[s].term else {
+            return None
+        }
+        arm.out = int.widen(out.id)
+    }
+    None
+}
+
+// Whether a word comes from memory. A count or a length settles into one answer that is
+// predicted well; what a program loads need not.
+fn select_loaded(b: ir.Body, def: List[u64], v: ir.ValueId, depth: u64) -> bool {
+    let k = def[ir.value_name(v)]
+    if k == PR_NONE || depth == 0 {
+        return false
+    }
+    if let ir.Read(..) = b.insts[k] {
+        return true
+    }
+    if let ir.Binary(left: l, right: r, ..) | ir.Compare(left: l, right: r, ..) = b.insts[k] {
+        return select_loaded(b, def, l, depth - 1) || select_loaded(b, def, r, depth - 1)
+    }
+    false
+}
+
+fn select_stripped(b: ir.Body, def: List[u64], v: ir.ValueId) -> ir.ValueId {
+    let mut at = v
+    for _ in 0u64 .. SELECT_DEPTH {
+        let k = def[ir.value_name(at)]
+        if k == PR_NONE {
+            return at
+        }
+        let ir.Binary(op: op, left: l, right: r, ..) = b.insts[k] else {
+            return at
+        }
+        if (op == ir.Add || op == ir.Sub) && option.is_some(word_const(b, def, r)) {
+            at = l
+        } else if op == ir.Add && option.is_some(word_const(b, def, l)) {
+            at = r
+        } else {
+            return at
+        }
+    }
+    at
+}
+
+// Whether two words are a constant apart, whatever the program loaded.
+fn select_beside(b: ir.Body, def: List[u64], x: ir.ValueId, y: ir.ValueId, depth: u64) -> bool {
+    let p = select_stripped(b, def, x)
+    let q = select_stripped(b, def, y)
+    if p == q || option.is_some(word_const(b, def, p)) && option.is_some(word_const(b, def, q)) {
+        return true
+    }
+    let i = def[ir.value_name(p)]
+    let j = def[ir.value_name(q)]
+    if depth == 0 || i == PR_NONE || j == PR_NONE {
+        return false
+    }
+    if let (
+        ir.Binary(op: o, left: l, right: r, ..),
+        ir.Binary(op: a, left: m, right: n, ..),
+    ) = (b.insts[i], b.insts[j]) {
+        if o != a || !select_beside(b, def, l, m, depth - 1) {
+            return false
+        }
+        if o == ir.Add || o == ir.Sub {
+            return select_beside(b, def, r, n, depth - 1)
+        }
+        let by = word_const(b, def, r)
+        return (o == ir.Mul || o == ir.Shl)
+            && (r == n || option.is_some(by) && by == word_const(b, def, n))
+    }
+    false
+}
+
+fn select_beside_place(b: ir.Body, def: List[u64], x: ir.AddressId, y: ir.AddressId) -> bool {
+    let p = b.addresses[int.widen(x.id)]
+    let q = b.addresses[int.widen(y.id)]
+    if p.steps.len != q.steps.len {
+        return false
+    }
+    for i in 0u64 .. int.widen(p.steps.len) {
+        let l = b.steps[int.widen(p.steps.start) + i]
+        let r = b.steps[int.widen(q.steps.start) + i]
+        let near = if let (ir.Index(v), ir.Index(w))
+            | (ir.Element(v), ir.Element(w))
+            | (ir.Byte(v), ir.Byte(w)) = (l, r) {
+            select_beside(b, def, v, w, SELECT_DEPTH)
+        } else if let (ir.Lane(width: v, ..), ir.Lane(width: w, ..)) = (l, r) {
+            v == w
+        } else {
+            l == r
+        }
+        if !near {
+            return false
+        }
+    }
+    if let (ir.ValueBase(l), ir.ValueBase(r)) = (p.base, q.base) {
+        select_beside(b, def, l, r, SELECT_DEPTH)
+    } else {
+        p.base == q.base
+    }
+}
+
+// The places a word was read from, straight or on every way into the blocks that hand it on.
+fn select_places(
+    b: ir.Body,
+    def: List[u64],
+    ways: SelectWays,
+    v: ir.ValueId,
+    depth: u64,
+    mut places: List[ir.AddressId],
+) -> bool {
+    if list.len(places) == SELECT_PLACES {
+        return false
+    }
+    let k = def[ir.value_name(v)]
+    if k != PR_NONE {
+        if let ir.Read(address: a, ..) = b.insts[k] {
+            ir.push(mut places, a)
+            return true
+        }
+        return false
+    }
+    if depth == 0 {
+        return false
+    }
+    let t = ways.home[ir.value_name(v)]
+    if t == PR_NONE {
+        return false
+    }
+    let mut slot = 0u64
+    while ir.param(b, t, slot) != v {
+        slot += 1
+    }
+    for e in ways.into[t] {
+        let args = b.edges[e].args
+        if slot >= int.widen(args.len)
+            || !select_places(
+                b,
+                def,
+                ways,
+                b.pool[int.widen(args.start) + slot],
+                depth - 1,
+                mut places,
+            ) {
+            return false
+        }
+    }
+    !list.is_empty(places)
+}
+
+// Whether a test sets neighbours against each other: words read a constant way apart. Which is
+// less says nothing about the next pair. Two places that each move by their own choices are not
+// neighbours, and in sorted data one of them wins again and again.
+fn select_neighbours(b: ir.Body, def: List[u64], ways: SelectWays, v: ir.ValueId) -> bool {
+    let k = def[ir.value_name(v)]
+    if k == PR_NONE {
+        return false
+    }
+    let ir.Compare(left: l, right: r, ..) = b.insts[k] else {
+        return false
+    }
+    let mut places: List[ir.AddressId] = ir.empty_list()
+    if !select_places(b, def, ways, l, SELECT_DEPTH, mut places)
+        || !select_places(b, def, ways, r, SELECT_DEPTH, mut places) {
+        return false
+    }
+    for i in 1u64 .. list.len(places) {
+        if !select_beside_place(b, def, places[0], places[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// The words that take part in an address, straight or through a few steps and joins.
+fn select_ways(b: ir.Body, f: PrFlow) -> SelectWays {
+    let mut home: List[u64] = ir.empty_list()
+    ir.fill(mut home, int.widen(b.values), PR_NONE)
+    let mut into: List[List[u64]] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.push(mut into, ir.empty_list())
+        for slot in 0u64 .. int.widen(b.blocks[t].params.len) {
+            home[ir.value_name(ir.param(b, t, slot))] = t
+        }
+    }
+    for e in 0u64 .. list.len(f.src) {
+        if f.src[e] != PR_NONE {
+            ir.push(mut into[int.widen::[u32, u64](b.edges[e].target.id)], e)
+        }
+    }
+    let mut out: List[bool] = ir.empty_list()
+    ir.fill(mut out, int.widen(b.values), false)
+    for row in b.addresses {
+        if let ir.ValueBase(v) = row.base {
+            out[ir.value_name(v)] = true
+        }
+    }
+    for s in b.steps {
+        if let ir.Index(v) | ir.Element(v) | ir.Byte(v) = s {
+            out[ir.value_name(v)] = true
+        }
+    }
+    for _ in 0u64 .. SELECT_DEPTH {
+        for inst in b.insts {
+            if let ir.Binary(result: v, left: l, right: r, ..) = inst {
+                if out[ir.value_name(v)] {
+                    out[ir.value_name(l)] = true
+                    out[ir.value_name(r)] = true
+                }
+            }
+        }
+        for t in f.order {
+            for e in into[t] {
+                let args = b.edges[e].args
+                for slot in 0u64 .. int.widen(args.len) {
+                    if out[ir.value_name(ir.param(b, t, slot))] {
+                        out[ir.value_name(b.pool[int.widen(args.start) + slot])] = true
+                    }
+                }
+            }
+        }
+    }
+    SelectWays(home: take home, into: take into, addressing: take out)
+}
+
+// Whether a word handed to block `j` takes part in an address. The load behind a chosen word waits
+// for the choice, where a branch that is predicted lets it start at once.
+fn select_addresses(b: ir.Body, f: PrFlow, j: u64, words: u64, mut ways: SelectWays) -> bool {
+    if list.is_empty(ways.home) {
+        ways = select_ways(b, f)
+    }
+    for slot in 0u64 .. words {
+        if ways.addressing[ir.value_name(ir.param(b, j, slot))] {
+            return true
+        }
+    }
+    false
+}
+
+fn select_out(b: ir.Body, arm: SelectArm, slot: u64) -> ir.ValueId {
+    b.pool[int.widen(b.edges[arm.out].args.start) + slot]
+}
+
+// `x + n` on one way and `x` on the other is `x + (n or 0)`. Adding or taking zero never fails, so
+// the checked step may run on both ways.
+fn select_steps(
+    b: ir.Body,
+    uses: List[u64],
+    arm: SelectArm,
+    other: SelectArm,
+    on_yes: bool,
+    mut steps: List[SelectStep],
+) -> bool {
+    for k in arm.steps {
+        let ir.Binary(op: op, result: out, left: l, right: r, ..) = b.insts[k] else {
+            return false
+        }
+        let mut found = false
+        for slot in 0u64 .. int.widen(b.edges[arm.out].args.len) {
+            if select_out(b, arm, slot) != out {
+                continue
+            }
+            let kept = select_out(b, other, slot)
+            if kept != l && (op != ir.Add || kept != r) || uses[ir.value_name(out)] != 1 {
+                return false
+            }
+            ir.push(mut steps, SelectStep(inst: k, slot: slot, on_yes: on_yes))
+            found = true
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+fn select_plan(
+    b: ir.Body,
+    f: PrFlow,
+    t: u64,
+    mut def: List[u64],
+    mut uses: List[u64],
+    mut ways: SelectWays,
+) -> Option[SelectPlan] {
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    if y == n || f.exc[t] {
+        return None
+    }
+    let take yes = select_arm(b, f, y, mut def)?
+    let take no = select_arm(b, f, n, mut def)?
+    let left = b.edges[yes.out]
+    let right = b.edges[no.out]
+    let join: u64 = int.widen(left.target.id)
+    if left.target != right.target
+        || left.args.len != right.args.len
+        || join == 0
+        || join == t
+        || f.exc[join]
+        || yes.first != PR_NONE && yes.first == no.first {
+        return None
+    }
+    if list.len(f.preds[join]) == 2 && selects(b, f, y, n, mut def) {
+        return None
+    }
+    select_defs(b, mut def)
+    if !select_loaded(b, def, v, SELECT_DEPTH) {
+        return None
+    }
+    if select_addresses(b, f, join, int.widen(left.args.len), mut ways)
+        && !select_neighbours(b, def, ways, v) {
+        return None
+    }
+    if list.is_empty(uses) {
+        uses = pr_uses(b)
+    }
+    let mut steps: List[SelectStep] = []
+    if !select_steps(b, uses, yes, no, true, mut steps)
+        || !select_steps(b, uses, no, yes, false, mut steps) {
+        return None
+    }
+    let mut words = 0u64
+    for slot in 0u64 .. int.widen(left.args.len) {
+        if select_out(b, yes, slot) != select_out(b, no, slot) {
+            words += 1
+        }
+    }
+    if words > SELECT_WORDS {
+        return None
+    }
+    Some(SelectPlan(
+        block: t,
+        condition: v,
+        yes: take yes,
+        no: take no,
+        join: join,
+        steps: take steps,
+    ))
+}
+
+// The word a checked step adds: its own on the way that takes it, zero on the other.
+fn select_amount(
+    b: ir.Body,
+    mut w: ir.Body,
+    def: List[u64],
+    callee: ir.Callee,
+    x: SelectPlan,
+    step: SelectStep,
+    amount: ir.ValueId,
+) -> ir.ValueId {
+    let origin = b.origins[step.inst]
+    if word_const(b, def, amount) == Some(1) && is_compare_word(b, def, x.condition) {
+        return if step.on_yes {
+            x.condition
+        } else {
+            select_turned(b, mut w, def, x.condition)
+        }
+    }
+    let made = fresh_value(mut w)
+    let zero = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Const(result: zero, bits: 0))
+    ir.push(mut w.origins, origin)
+    let (p, q) = if step.on_yes {
+        (amount, zero)
+    } else {
+        (zero, amount)
+    }
+    let pick = pk_call(mut w, callee, [x.condition, p, q], made)
+    ir.push(mut w.insts, pick)
+    ir.push(mut w.origins, origin)
+    made
+}
+
+// The checked steps, once for both ways, and the words each way handed on.
+fn select_emit(
+    b: ir.Body,
+    mut w: ir.Body,
+    def: List[u64],
+    callee: ir.Callee,
+    x: SelectPlan,
+) -> List[ir.ValueId] {
+    let origin = ir.origin(0, false, 0)
+    let mut out: List[ir.ValueId] = []
+    for slot in 0u64 .. int.widen(b.edges[x.yes.out].args.len) {
+        ir.push(mut out, select_out(b, x.yes, slot))
+    }
+    for step in x.steps {
+        let ir.Binary(
+            op: op,
+            ty: ty,
+            left: l,
+            right: r,
+            fail: fault,
+            ..,
+        ) = b.insts[step.inst] else {
+            continue
+        }
+        let kept = select_out(
+            b,
+            if step.on_yes {
+                x.no
+            } else {
+                x.yes
+            },
+            step.slot,
+        )
+        let amount = if kept == l {
+            r
+        } else {
+            l
+        }
+        let by = select_amount(b, mut w, def, callee, x, step, amount)
+        let next = fresh_value(mut w)
+        ir.push(
+            mut w.insts,
+            ir.Binary(op: op, ty: ty, result: next, left: kept, right: by, fail: fault),
+        )
+        ir.push(mut w.origins, b.origins[step.inst])
+        out[step.slot] = next
+    }
+    for slot in 0u64 .. list.len(out) {
+        let p = select_out(b, x.yes, slot)
+        let q = select_out(b, x.no, slot)
+        if p == q || out[slot] != p {
+            continue
+        }
+        let word = fresh_value(mut w)
+        let pick = pk_call(mut w, callee, [x.condition, p, q], word)
+        ir.push(mut w.insts, pick)
+        ir.push(mut w.origins, origin)
+        out[slot] = word
+    }
+    out
+}
+
+// Branches whose ways only choose words, on what the program loaded. Both ways' words are worked
+// out first, and one jump hands on the chosen ones.
+fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut def: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut ways = SelectWays(home: [], into: [], addressing: [])
+    let mut plans: List[SelectPlan] = ir.empty_list()
+    for t in f.order {
+        if let Some(take x) = select_plan(b, f, t, mut def, mut uses, mut ways) {
+            ir.push(mut plans, take x)
+        }
+    }
+    if list.is_empty(plans) || !pr_single(b, word_defs(b)) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let callee = intrinsic_name(mut w, machine.SELECT_WORD)
+    let mut repeats = false
+    for x in view plans {
+        let start = list.len(w.insts)
+        let own = b.blocks[x.block].insts
+        for k in int.widen(own.start) .. ir.end(own) {
+            ir.push(mut w.insts, b.insts[k])
+            ir.push(mut w.origins, b.origins[k])
+        }
+        for k in x.yes.words {
+            ir.push(mut w.insts, b.insts[k])
+            ir.push(mut w.origins, b.origins[k])
+        }
+        for k in x.no.words {
+            ir.push(mut w.insts, b.insts[k])
+            ir.push(mut w.origins, b.origins[k])
+        }
+        repeats = repeats || !list.is_empty(x.yes.words) && !list.is_empty(x.no.words)
+        let out = select_emit(b, mut w, def, callee, x)
+        w.blocks[x.block].insts = pk_range(start, list.len(w.insts))
+        let exit = fresh_edge(mut w, x.join, out)
+        w.blocks[x.block].term = ir.Jump(exit)
+    }
+    let clean = keep_reached(w, reached_blocks(w))
+    if repeats {
+        return Some(option.unwrap_or(reuse_words(clean, mut known), clean))
+    }
+    Some(take clean)
+}
+
+// A test that asks a second one on only one of its ways, where both tests share their other way.
+type JoinedTest: plain {
+    block: u64,
+    next: u64,
+    first: ir.ValueId,
+    second: ir.ValueId,
+    // The way both share, and the way only the second leaves by.
+    shared: ir.EdgeId,
+    apart: ir.EdgeId,
+    shared_first: bool,
+    shared_second: bool
+}
+
+fn select_same_edge(b: ir.Body, x: ir.EdgeId, y: ir.EdgeId) -> bool {
+    let p = b.edges[int.widen(x.id)]
+    let q = b.edges[int.widen(y.id)]
+    if p.target != q.target || p.args.len != q.args.len {
+        return false
+    }
+    for i in 0u64 .. int.widen(p.args.len) {
+        if b.pool[int.widen(p.args.start) + i] != b.pool[int.widen(q.args.start) + i] {
+            return false
+        }
+    }
+    true
+}
+
+fn joined_test(
+    b: ir.Body,
+    f: PrFlow,
+    t: u64,
+    mut def: List[u64],
+    mut ways: SelectWays,
+) -> Option[JoinedTest] {
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    if y == n || f.exc[t] {
+        return None
+    }
+    for on_yes in [true, false] {
+        let (into, shared) = if on_yes {
+            (y, n)
+        } else {
+            (n, y)
+        }
+        let row = b.edges[int.widen(into.id)]
+        let m: u64 = int.widen(row.target.id)
+        if row.args.len != 0 || m == 0 || m == t || f.exc[m] || list.len(f.preds[m]) != 1 {
+            continue
+        }
+        let ir.Branch(condition: c, yes: p, no: q) = b.blocks[m].term else {
+            continue
+        }
+        let r = b.blocks[m].insts
+        if p == q || int.widen(r.len) > SELECT_TEST {
+            continue
+        }
+        let (apart, shared_second) = if select_same_edge(b, p, shared) {
+            (q, true)
+        } else if select_same_edge(b, q, shared) {
+            (p, false)
+        } else {
+            continue
+        }
+        let mut pure = true
+        for k in int.widen(r.start) .. ir.end(r) {
+            pure = pure && select_word_work(b, k, mut def)
+        }
+        if !pure {
+            continue
+        }
+        let Some(join) = joined_choice(b, f, shared, apart, mut def) else {
+            continue
+        }
+        if select_addresses(b, f, join, int.widen(b.blocks[join].params.len), mut ways) {
+            continue
+        }
+        return Some(JoinedTest(
+            block: t,
+            next: m,
+            first: v,
+            second: c,
+            shared: shared,
+            apart: apart,
+            shared_first: !on_yes,
+            shared_second: shared_second,
+        ))
+    }
+    None
+}
+
+// The block a way of a joined test works its words out in, if it has one, then the block it leaves
+// for and how many words it hands on. `ways` edges come to the first of these.
+fn joined_way(
+    b: ir.Body,
+    f: PrFlow,
+    e: ir.EdgeId,
+    ways: u64,
+    mut def: List[u64],
+) -> (u64, u64, u64) {
+    let row = b.edges[int.widen(e.id)]
+    let t: u64 = int.widen(row.target.id)
+    let blk = b.blocks[t]
+    if let ir.Jump(out) = blk.term {
+        if t != 0
+            && !f.exc[t]
+            && blk.params.len == 0
+            && list.len(f.preds[t]) == ways
+            && choice_work(b, blk, mut def) {
+            let next = b.edges[int.widen(out.id)]
+            return (t, int.widen(next.target.id), int.widen(next.args.len))
+        }
+    }
+    (PR_NONE, t, int.widen(row.args.len))
+}
+
+// Where the two ways of a joined test meet, if they only choose words and nothing else comes
+// there. The shared way comes in twice until the tests are one.
+fn joined_choice(
+    b: ir.Body,
+    f: PrFlow,
+    shared: ir.EdgeId,
+    apart: ir.EdgeId,
+    mut def: List[u64],
+) -> Option[u64] {
+    let (over, join, words) = joined_way(b, f, shared, 2, mut def)
+    let (under, other, handed) = joined_way(b, f, apart, 1, mut def)
+    let ways = if over == PR_NONE {
+        3u64
+    } else {
+        2u64
+    }
+    if join != other
+        || join == 0
+        || f.exc[join]
+        || over == PR_NONE && under == PR_NONE
+        || words == 0
+        || words != handed
+        || words > SELECT_WORDS
+        || list.len(f.preds[join]) != ways {
+        return None
+    }
+    Some(join)
+}
+
+// `first or second` as one word, asked once. A test that leaves by the shared way when it fails is
+// asked the other way round, unless both do.
+fn joined_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
+    let mut def: List[u64] = ir.empty_list()
+    let mut ways = SelectWays(home: [], into: [], addressing: [])
+    let mut found: List[JoinedTest] = ir.empty_list()
+    let mut taken: List[u64] = ir.empty_list()
+    for t in f.order {
+        if let Some(x) = joined_test(b, f, t, mut def, mut ways) {
+            if !list.contains(taken, t) {
+                select_defs(b, mut def)
+                let both = !x.shared_first && !x.shared_second
+                if both && is_compare_word(b, def, x.first) && is_compare_word(b, def, x.second)
+                    || !both
+                        && (x.shared_first || is_compare_word(b, def, x.first))
+                        && (x.shared_second || is_compare_word(b, def, x.second)) {
+                    ir.push(mut found, x)
+                    ir.push(mut taken, x.next)
+                }
+            }
+        }
+    }
+    if list.is_empty(found) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    for x in found {
+        let start = list.len(w.insts)
+        for from in [x.block, x.next] {
+            let r = b.blocks[from].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                ir.push(mut w.insts, b.insts[k])
+                ir.push(mut w.origins, b.origins[k])
+            }
+        }
+        let origin = ir.origin(0, false, 0)
+        let both = !x.shared_first && !x.shared_second
+        let first = if both || x.shared_first {
+            x.first
+        } else {
+            select_turned(b, mut w, def, x.first)
+        }
+        let second = if both || x.shared_second {
+            x.second
+        } else {
+            select_turned(b, mut w, def, x.second)
+        }
+        let word = fresh_value(mut w)
+        let op = if both {
+            ir.BitAnd
+        } else {
+            ir.BitOr
+        }
+        ir.push(
+            mut w.insts,
+            ir.Binary(op: op, ty: ir.I64, result: word, left: first, right: second, fail: None),
+        )
+        ir.push(mut w.origins, origin)
+        w.blocks[x.block].insts = pk_range(start, list.len(w.insts))
+        w.blocks[x.block].term = if both {
+            ir.Branch(condition: word, yes: x.apart, no: x.shared)
+        } else {
+            ir.Branch(condition: word, yes: x.shared, no: x.apart)
+        }
+    }
+    Some(keep_reached(w, reached_blocks(w)))
+}
+
+fn select_turned(b: ir.Body, mut w: ir.Body, def: List[u64], v: ir.ValueId) -> ir.ValueId {
+    let k = def[ir.value_name(v)]
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = b.insts[k] else {
+        return v
+    }
+    let made = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Compare(op: ir.opposite(op), ty: ty, result: made, left: l, right: r))
+    ir.push(mut w.origins, b.origins[k])
+    made
+}
+
+// The choices of `b`, with tests that share a way joined and ways that only choose merged first.
+fn selected_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let joined = match view known.flow {
+        Some(f) => joined_tests(b, f),
+        None => None,
+    }
+    if let Some(take w) = take joined {
+        if know_flow(w, mut known) {
+            if let Some(take picked) = merged_choices(w, mut known) {
+                return Some(take picked)
+            }
+        }
+        return Some(take w)
+    }
+    merged_choices(b, mut known)
+}
+
+fn merged_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if let Some(take w) = merged_arms(b, mut known) {
+        if know_flow(w, mut known) {
+            if let Some(take picked) = value_choices(w, mut known) {
+                return Some(take picked)
+            }
+        }
+        return Some(take w)
+    }
+    value_choices(b, mut known)
+}
