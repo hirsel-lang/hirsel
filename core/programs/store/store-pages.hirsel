@@ -1386,15 +1386,37 @@ pkg fn open_page_collection(
     Ok(())
 }
 
-// Keep the first two rows inline. The count's high bit records the first
-// append whose full encoded key is not above the preceding one.
+// Keep the first two rows inline. The count's high bits record key-order inversions,
+// chunk rows, and arena-inline placed keys (avoiding heap key buffers on the hot path).
 pkg const DATA_ROWS_UNORDERED: u64 = 1u64 << 63
 
 const DATA_ROWS_CHUNKS: u64 = 1u64 << 62
 
+pkg const DATA_ROWS_INLINE_PLACED: u64 = 1u64 << 61
+
+pkg type PlacedSpan: plain {
+    key_start: u16,
+    key_len: u16,
+    val_start: u16,
+    val_len: u16,
+    prior: u32
+}
+
+pkg const EMPTY_PLACED_SPAN: PlacedSpan = PlacedSpan(
+    key_start: 0,
+    key_len: 0,
+    val_start: 0,
+    val_len: 0,
+    prior: 0,
+)
+
+const NO_PLACED_SPANS: Inline[PlacedSpan, 2] = [EMPTY_PLACED_SPAN; 2]
+
 pkg type DataRows: shareable + send {
     count_word: u64,
     first: Inline[Option[format.DataOp], 2],
+    // Arena-inline key/value spans when `DATA_ROWS_INLINE_PLACED` is set in `count_word`.
+    placed_spans: Inline[PlacedSpan, 2],
     // Fetched places follow the two inline operations while they keep their slots.
     places: Inline[page_layout.PointPlace, 2],
     // The stamp of the tree whose reads proved those places' value offsets, or zero.
@@ -1409,6 +1431,7 @@ pkg fn new_data_rows() -> DataRows noalloc {
     DataRows(
         count_word: 0,
         first: [None, None],
+        placed_spans: NO_PLACED_SPANS,
         places: NO_ROW_PLACES,
         placed: 0,
         rest: None,
@@ -1431,7 +1454,11 @@ pkg fn data_rows_arena(rows: DataRows) -> View[Bytes] in rows noalloc {
 }
 
 pkg fn data_row_count(rows: DataRows) -> u64 noalloc {
-    rows.count_word & (DATA_ROWS_CHUNKS - 1)
+    rows.count_word & (DATA_ROWS_INLINE_PLACED - 1)
+}
+
+pkg fn rows_inline_placed(rows: DataRows) -> bool noalloc {
+    rows.count_word & DATA_ROWS_INLINE_PLACED != 0
 }
 
 pkg fn draft_has_chunks(rows: DataRows) -> bool {
@@ -1444,6 +1471,55 @@ pkg fn mark_chunk_rows(mut rows: DataRows) {
 
 pkg fn rows_ascending(rows: DataRows) -> bool noalloc {
     rows.count_word & DATA_ROWS_UNORDERED == 0
+}
+
+pkg fn data_row_key(rows: DataRows, slot: u64) -> View[Bytes] in rows noalloc {
+    if rows_inline_placed(rows) {
+        let span = rows.placed_spans[slot]
+        let from: u64 = int.widen(span.key_start)
+        return list.slice(data_rows_arena(rows), from, from + int.widen(span.key_len))
+    }
+    view data_row(rows, slot).key
+}
+
+pkg fn data_row_op_size(rows: DataRows, slot: u64, stream: bool) -> u64 noalloc {
+    if rows_inline_placed(rows) {
+        let span = rows.placed_spans[slot]
+        let head = if stream {
+            9u64
+        } else {
+            13u64
+        }
+        return head + int.widen(span.key_len) + int.widen(span.val_len)
+    }
+    format.data_op_size(data_row(rows, slot), stream)
+}
+
+/// Promote arena-inline placed rows into `rows.first[0..n]` before any general mutation
+/// or cold fallback inspects `format.DataOp` entries directly.
+pkg fn materialize_inline_placed(mut rows: DataRows) {
+    if !rows_inline_placed(rows) {
+        return
+    }
+    let n = data_row_count(rows)
+    for slot in 0 .. n {
+        let span = rows.placed_spans[slot]
+        let from: u64 = int.widen(span.key_start)
+        let key_copy = clone(list.slice(
+            data_rows_arena(rows),
+            from,
+            from + int.widen(span.key_len),
+        ))
+        rows.first[
+            slot
+        ] = Some(format.DataOp(
+            key: take key_copy,
+            value: Some(format.PageSpan(int.widen(span.val_start), int.widen(span.val_len))),
+            trim: None,
+            prior: Some(span.prior),
+        ))
+    }
+    rows.count_word = rows.count_word & ~DATA_ROWS_INLINE_PLACED
 }
 
 pkg fn data_row(rows: DataRows, slot: u64) -> View[format.DataOp] in rows noalloc {
@@ -1462,6 +1538,9 @@ pkg fn data_row(rows: DataRows, slot: u64) -> View[format.DataOp] in rows noallo
 
 // Move one row out. Its slot is not read again.
 pkg fn take_data_row(mut rows: DataRows, slot: u64) -> format.DataOp {
+    if rows_inline_placed(rows) {
+        materialize_inline_placed(mut rows)
+    }
     if slot < 2 {
         let Some(take row) = replace(mut rows.first[slot], None) else {
             fail("store: missing staged row")
@@ -1478,6 +1557,9 @@ pkg fn take_data_row(mut rows: DataRows, slot: u64) -> format.DataOp {
 }
 
 pkg fn set_data_row_value(mut rows: DataRows, slot: u64, take value: Option[format.StagedValue]) {
+    if rows_inline_placed(rows) {
+        materialize_inline_placed(mut rows)
+    }
     if slot < 2 {
         if let Some(mut row) = rows.first[slot] {
             row.value = take value
@@ -1488,6 +1570,11 @@ pkg fn set_data_row_value(mut rows: DataRows, slot: u64, take value: Option[form
 }
 
 pkg fn data_row_value_bytes(rows: DataRows, slot: u64) -> Option[View[Bytes]] in rows noalloc {
+    if rows_inline_placed(rows) {
+        let span = rows.placed_spans[slot]
+        let from: u64 = int.widen(span.val_start)
+        return Some(list.slice(data_rows_arena(rows), from, from + int.widen(span.val_len)))
+    }
     let row = data_row(rows, slot)
     match view row.value {
         Some(raw) => match format.staged_span(raw) {
@@ -1503,6 +1590,9 @@ pkg fn data_row_value_bytes(rows: DataRows, slot: u64) -> Option[View[Bytes]] in
 }
 
 pkg fn push_data_row(mut rows: DataRows, take row: format.DataOp) {
+    if rows_inline_placed(rows) {
+        materialize_inline_placed(mut rows)
+    }
     let n = data_row_count(rows)
     let inversion = n > 0
         && rows_ascending(rows)
@@ -1558,6 +1648,15 @@ pkg fn index_inline_append(mut ops: DataOps, key: Bytes) -> bool {
 pkg fn op_slot(ops: DataOps, key: Bytes) -> Option[u64] {
     let n = data_row_count(ops.rows)
     if n == 0 {
+        return None
+    }
+    if rows_inline_placed(ops.rows) {
+        if data_row_key(ops.rows, 0) == key {
+            return Some(0)
+        }
+        if n == 2 && data_row_key(ops.rows, 1) == key {
+            return Some(1)
+        }
         return None
     }
     if rows_ascending(ops.rows) {

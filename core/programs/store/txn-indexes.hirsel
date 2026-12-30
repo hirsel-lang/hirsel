@@ -423,7 +423,7 @@ fn hot_put[Event: inert + shareable + send](
         }
         tx.owned.frame_bytes = Some(after)
     }
-    hold_ids(mut tx, ids)
+    tx.owned.ids = ids
     let charge = entry_len(list.len(key), size)
     tx.owned.resident = if tx.owned.retain_old {
         int.saturating_add(tx.owned.resident, charge)
@@ -447,6 +447,157 @@ fn hot_put[Event: inert + shareable + send](
     tx.owned.counts.rows += 1
     tx.owned.wrote = true
     None
+}
+
+// Hot inline put: keeps both the encoded key and value bytes inside `tx.owned.ops.rows.arena`
+// via `PlacedSpan`, avoiding `warm.keys` cell round-trips and heap key buffers.
+fn hot_put_inline[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    key: Bytes,
+    key_start: u64,
+    key_len: u64,
+    val_start: u64,
+    val_len: u64,
+) -> bool {
+    let cw = tx.owned.ops.rows.count_word
+    let slot = if cw == 0u64 {
+        0u64
+    } else if cw == (pages.DATA_ROWS_INLINE_PLACED | 1u64) {
+        1u64
+    } else {
+        return false
+    }
+    let found = match hot_row(tx, tx.marks.collections, key) {
+        Some(hit) => Some(hit),
+        None => indexed_row(tx, key),
+    }
+    let Some(row) = found else {
+        return false
+    }
+    if page_layout.place_value(row.place) == 0
+        || int.widen(row.prior) != 1 + val_len
+        || val_len > tx.owned.limits.value
+        || !list.is_empty(tx.owned.below)
+        || !map.is_empty(tx.owned.append) {
+        return false
+    }
+    let mut count_word = pages.DATA_ROWS_INLINE_PLACED | (slot + 1)
+    if slot == 1 {
+        let prev = pages.data_row_key(tx.owned.ops.rows, 0)
+        match list.compare_bytes(prev, key) {
+            Equal => return false,
+            Greater => {
+                count_word |= pages.DATA_ROWS_UNORDERED
+            },
+            Less => (),
+        }
+    }
+    let Some(
+        ids,
+    ) = int.checked_add(tx.owned.ids, 6 * (page_layout.place_level(row.place) + 2) + 2) else {
+        return false
+    }
+    if let Some(current) = tx.owned.frame_bytes {
+        let after = int.saturating_add(current, 13 + key_len + val_len)
+        if int.saturating_add(after, tx.owned.extra_bytes) - 16
+            > types.transaction_limit(tx.owned.limits) {
+            return false
+        }
+        tx.owned.frame_bytes = Some(after)
+    }
+    tx.owned.ids = ids
+    let charge = entry_len(key_len, val_len)
+    tx.owned.resident = if tx.owned.retain_old {
+        int.saturating_add(tx.owned.resident, charge)
+    } else {
+        order.max(tx.owned.resident, charge)
+    }
+    tx.owned.ops.rows.placed_spans[
+        slot
+    ] = pages.PlacedSpan(
+        key_start: int.truncate(key_start),
+        key_len: int.truncate(key_len),
+        val_start: int.truncate(val_start),
+        val_len: int.truncate(val_len),
+        prior: row.prior,
+    )
+    tx.owned.ops.rows.places[slot] = row.place
+    tx.owned.ops.rows.placed = tx.marks.collections
+    tx.owned.ops.rows.count_word = count_word
+    tx.owned.counts.rows += 1
+    tx.owned.wrote = true
+    true
+}
+
+/// Borrowed-key fast path for `store.put` on a hot table: encodes both key and value
+/// into the transaction's recycled row arena with zero heap key allocation or `warm.keys`
+/// traffic, falling back to `put_typed_slow` on any miss, growth, or 3rd row.
+pkg fn put_typed_view[Event: inert + shareable + send, V](
+    mut tx: TxState[Event],
+    registry: indexes.IndexRows,
+    id: u32,
+    schema: u16,
+    codec: std.codec.Codec[V],
+    key: Bytes,
+    v: V,
+    point_event: fn(take Bytes) -> Event,
+) -> Result[(), store.Error] {
+    let size = types.SCHEMA_PREFIX_BYTES + (std.codec.encoded_len(codec, v) ?=> |_| Limit(Value))
+    let inline_limit = tx_collections_inline(tx)
+    let key_len = list.len(key)
+    let cw = tx.owned.ops.rows.count_word
+    if size <= inline_limit
+        && tx.owned.plain
+        && (cw == 0u64 || cw == (pages.DATA_ROWS_INLINE_PLACED | 1u64)) {
+        let total = key_len + size
+        let mut at: Option[u64] = None
+        if let Some(mut arena) = tx.owned.ops.rows.arena {
+            let start = list.len(arena)
+            if total <= list.capacity(arena) - start && start + total <= 65535u64 {
+                let _ = list.append_within(mut arena, key)
+                list.put_word_le(mut arena, schema)
+                if result.is_ok(std.codec.encode(codec, mut arena, v)) {
+                    at = Some(start)
+                } else {
+                    list.truncate(mut arena, start)
+                }
+            }
+        }
+        if let Some(start) = at {
+            if hot_put_inline(mut tx, key, start, key_len, start + key_len, size) {
+                return Ok(())
+            }
+            if let Some(mut arena) = tx.owned.ops.rows.arena {
+                list.truncate(mut arena, start)
+            }
+        }
+    }
+    let tail = tx.owned.frame_tail == pages.OPEN_FRAME_TAIL
+    let mut owned_key = match (
+        if tail {
+            take_tail_key(tx, id)
+        } else {
+            take_recycled_key(tx, id, key_len)
+        }
+    ) {
+        Some(take buf) => take buf,
+        None => catalog.prefixed(id, key_len - 4, tail)?,
+    }
+    list.append(mut owned_key, list.slice(key, 4, key_len))
+    put_typed_slow(
+        mut tx,
+        registry,
+        id,
+        schema,
+        codec,
+        None,
+        take owned_key,
+        v,
+        size,
+        inline_limit,
+        tail,
+        point_event,
+    )
 }
 
 pkg fn put_typed[Event: inert + shareable + send, V](
@@ -520,6 +671,7 @@ fn put_typed_slow[Event: inert + shareable + send, V](
     tail: bool,
     point_event: fn(take Bytes) -> Event,
 ) -> Result[(), store.Error] {
+    pages.materialize_inline_placed(mut tx.owned.ops.rows)
     if option.is_none(bound_records) && size <= inline_limit {
         let frame = put_frame_len(tx, p, size, tx.owned.frame_bytes)?
         // Frame pricing already looked through every layer. Only an absent

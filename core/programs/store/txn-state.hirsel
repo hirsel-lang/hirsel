@@ -147,6 +147,23 @@ pkg opaque type TxOwned {
     plain: bool
 }
 
+pkg fn owned_placed_meta(owned: TxOwned) -> PlacedCommit noalloc {
+    PlacedCommit(
+        base_stamp: owned.ops.rows.placed,
+        first_stamp: owned.private_from,
+        next_id: owned.ids,
+        frame_size: match owned.frame_bytes {
+            Some(size) => size,
+            None => 0u64,
+        },
+        swap: !pages.rows_ascending(owned.ops.rows),
+    )
+}
+
+pkg fn set_owned_frame_size(mut owned: TxOwned, size: u64) noalloc {
+    owned.frame_bytes = Some(size)
+}
+
 pkg fn draft_record_bytes() -> u64 {
     option.unwrap(charge.boxed(bytes[TxOwned]))
 }
@@ -342,6 +359,11 @@ pkg fn transaction_collection_pages[Event: inert + shareable + send](
 pkg fn current_tx_view[Event: inert + shareable + send](
     tx: TxState[Event],
 ) -> Result[TxView, store.Error] {
+    if let Some(track) = cache_track(tx.cache) {
+        if tx.owned.ids >= tx.owned.private_from {
+            tx_track_raise_issued(track, tx.owned.ids)
+        }
+    }
     // Take the cache out while editing it. An error or an interrupted bound
     // can discard the working tree without leaving a partially applied view.
     let existing = if let SnapshotCache(_, _) = tx.cache {
@@ -392,28 +414,57 @@ fn advance_tx_view(
     // A Log only appends, so first-write order is sequence order within a
     // Log. Table and index edits on different keys commute in this view.
     let arena = pages.data_rows_arena(rows)
+    let inline_placed = pages.rows_inline_placed(rows)
     if let Some(take dirty) = replace(mut v.dirty, None) {
         for (slot, _) in dirty.slots {
-            materialize_row(
-                mut v.tree,
-                pages.data_row(rows, slot),
-                arena,
-                memory_only,
-                v.first,
-                mut v.draw,
-            )?
+            if inline_placed {
+                let span = rows.placed_spans[slot]
+                let op = format.DataOp(
+                    key: clone(pages.data_row_key(rows, slot)),
+                    value: Some(format.PageSpan(
+                        int.widen(span.val_start),
+                        int.widen(span.val_len),
+                    )),
+                    trim: None,
+                    prior: Some(span.prior),
+                )
+                materialize_row(mut v.tree, op, arena, memory_only, v.first, mut v.draw)?
+            } else {
+                materialize_row(
+                    mut v.tree,
+                    pages.data_row(rows, slot),
+                    arena,
+                    memory_only,
+                    v.first,
+                    mut v.draw,
+                )?
+            }
         }
     }
     for slot in v.row .. pages.data_row_count(rows) {
         if v.popped != Some(slot) {
-            materialize_row(
-                mut v.tree,
-                pages.data_row(rows, slot),
-                arena,
-                memory_only,
-                v.first,
-                mut v.draw,
-            )?
+            if inline_placed {
+                let span = rows.placed_spans[slot]
+                let op = format.DataOp(
+                    key: clone(pages.data_row_key(rows, slot)),
+                    value: Some(format.PageSpan(
+                        int.widen(span.val_start),
+                        int.widen(span.val_len),
+                    )),
+                    trim: None,
+                    prior: Some(span.prior),
+                )
+                materialize_row(mut v.tree, op, arena, memory_only, v.first, mut v.draw)?
+            } else {
+                materialize_row(
+                    mut v.tree,
+                    pages.data_row(rows, slot),
+                    arena,
+                    memory_only,
+                    v.first,
+                    mut v.draw,
+                )?
+            }
         }
     }
     v.popped = None
@@ -504,6 +555,7 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
 // an empty overlay over the same rows. The callback starts with nothing owned
 // to copy. When it overruns, restore this overlay once the work is dropped.
 pkg fn freeze[Event: inert + shareable + send](mut tx: TxState[Event]) {
+    pages.materialize_inline_placed(mut tx.owned.ops.rows)
     tx.owned.append = map.new()
     let stream_ops = match replace(mut tx.owned.stream_ops, None) {
         Some(take boxed) => box.unbox(take boxed),
@@ -878,7 +930,7 @@ pkg fn put_frame_len[Event: inert + shareable + send](
     let transaction = types.transaction_limit(tx.owned.limits)
     if list.is_empty(tx.owned.below) {
         let old = match pages.op_slot(tx.owned.ops, key) {
-            Some(slot) => format.data_op_size(pages.data_row(tx.owned.ops.rows, slot), false),
+            Some(slot) => pages.data_row_op_size(tx.owned.ops.rows, slot, false),
             None => 0u64,
         }
         let after = int.saturating_add(current - old, width)
@@ -947,6 +999,7 @@ pkg fn apply_put[Event: inert + shareable + send](
     take val: Bytes,
     tail: bool,
 ) -> Result[(), store.Error] {
+    pages.materialize_inline_placed(mut tx.owned.ops.rows)
     let val_len = list.len(val)
     let inline_limit = tx_collections_inline(tx)
     let charge = memory_data_charge_len(tx, p, val_len)
@@ -1144,7 +1197,7 @@ fn staged_max_slot(rows: pages.DataRows, id: u32) -> Option[u64] {
     let count = pages.data_row_count(rows)
     if pages.rows_ascending(rows) {
         let last = count - 1
-        if list.word_be(pages.data_row(rows, last).key, 0) == id {
+        if list.word_be(pages.data_row_key(rows, last), 0) == id {
             return Some(last)
         }
     }
@@ -1155,11 +1208,11 @@ fn staged_max_slot(rows: pages.DataRows, id: u32) -> Option[u64] {
     }
     let mut best: Option[u64] = None
     for i in 0 .. count {
-        let key = view pages.data_row(rows, i).key
+        let key = pages.data_row_key(rows, i)
         let collection: u32 = list.word_be(key, 0)
         if collection == id {
             if let Some(at) = best {
-                if list.compare_bytes(pages.data_row(rows, at).key, key) != Less {
+                if list.compare_bytes(pages.data_row_key(rows, at), key) != Less {
                     continue
                 }
             }
@@ -1396,16 +1449,16 @@ fn charge_at[Event: inert + shareable + send](
                 return Ok((0u64, height, None, page_layout.EMPTY_POINT_PLACE))
             }
             let (old, prior): (u64, Option[u32]) = match staged_at(tx, key, slot) {
-                Some(op) => (
+                Some(meta) => (
                     if tx.owned.retain_old {
                         0u64
                     } else {
-                        match op.value {
-                            Some(value) => entry_len(list.len(key), format.staged_len(value)),
+                        match meta.value_len {
+                            Some(width) => entry_len(list.len(key), width),
                             None => 0u64,
                         }
                     },
-                    op.prior,
+                    meta.prior,
                 ),
                 None => {
                     let stored = pager.checkpoint_pinned_prior(
@@ -1445,16 +1498,16 @@ fn charge_at[Event: inert + shareable + send](
         return Ok((0u64, height, None, page_layout.EMPTY_POINT_PLACE))
     }
     let staged_price: Option[(u64, Option[u32])] = match staged_at(tx, key, slot) {
-        Some(op) => Some((
+        Some(meta) => Some((
             if tx.owned.retain_old {
                 0u64
             } else {
-                match op.value {
-                    Some(value) => entry_len(list.len(key), format.staged_len(value)),
+                match meta.value_len {
+                    Some(width) => entry_len(list.len(key), width),
                     None => 0u64,
                 }
             },
-            op.prior,
+            meta.prior,
         )),
         None => None,
     }
@@ -1619,13 +1672,13 @@ pkg fn delete_refund[Event: inert + shareable + send](
         if let Some(checkpoint) = view collections.checkpoint {
             if !pager.tiered_data_key(collections, key) {
                 if let Some(edit) = staged_op(tx, key) {
-                    let Some(raw) = view edit.value else {
+                    let Some(width) = edit.value_len else {
                         return Ok(None)
                     }
                     let charge = if tx.owned.retain_old {
                         0u64
                     } else {
-                        entry_len(list.len(key), format.staged_len(raw))
+                        entry_len(list.len(key), width)
                     }
                     return Ok(Some(indexes.DataRefund(charge, prior: edit.prior)))
                 }
@@ -1681,13 +1734,13 @@ pkg fn delete_refund[Event: inert + shareable + send](
     if let Some(bank) = tx.bank {
         if !pager.tiered_data_key(tx_roots(tx).collections, key) {
             if let Some(edit) = staged_op(tx, key) {
-                let Some(raw) = view edit.value else {
+                let Some(width) = edit.value_len else {
                     return Ok(None)
                 }
                 let charge = if tx.owned.retain_old {
                     0u64
                 } else {
-                    entry_len(list.len(key), format.staged_len(raw))
+                    entry_len(list.len(key), width)
                 }
                 return Ok(Some(indexes.DataRefund(charge, prior: edit.prior)))
             }
@@ -1736,6 +1789,7 @@ fn stage_delete[Event: inert + shareable + send](
     refund: indexes.DataRefund,
     popped: bool,
 ) -> Result[(), store.Error] {
+    pages.materialize_inline_placed(mut tx.owned.ops.rows)
     let height = transaction_write_height(tx, p)?
     let _ = reserve_ids(mut tx, height)?
     tx.owned.append = map.new()
@@ -1883,11 +1937,29 @@ fn staged_row[Event: inert + shareable + send](
     None
 }
 
-// The row this Tx or a layer beneath it staged for key, if any.
+type StagedMeta: plain {
+    value_len: Option[u64],
+    prior: Option[u32]
+}
+
+fn staged_meta_of(rows: pages.DataRows, slot: u64) -> StagedMeta noalloc {
+    if pages.rows_inline_placed(rows) {
+        let span = rows.placed_spans[slot]
+        return StagedMeta(value_len: Some(int.widen(span.val_len)), prior: Some(span.prior))
+    }
+    let op = pages.data_row(rows, slot)
+    let value_len = match view op.value {
+        Some(raw) => Some(format.staged_len(raw)),
+        None => None,
+    }
+    StagedMeta(value_len, prior: op.prior)
+}
+
+// The value width and prior this Tx or a layer beneath it staged for key, if any.
 fn staged_op[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
-) -> Option[View[format.DataOp]] in tx {
+) -> Option[StagedMeta] {
     if pages.data_row_count(tx.owned.ops.rows) == 0 && list.is_empty(tx.owned.below) {
         return None
     }
@@ -1898,9 +1970,9 @@ fn staged_at[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
     slot: Option[u64],
-) -> Option[View[format.DataOp]] in tx {
+) -> Option[StagedMeta] {
     if let Some(at) = slot {
-        return Some(pages.data_row(tx.owned.ops.rows, at))
+        return Some(staged_meta_of(tx.owned.ops.rows, at))
     }
     if list.is_empty(tx.owned.below) {
         return None
@@ -1908,7 +1980,7 @@ fn staged_at[Event: inert + shareable + send](
     if let Some(at) = newest_layer(tx.owned.below, false, key) {
         let layer = view tx.owned.below[at]
         if let Some(slot) = pages.op_slot(layer.ops, key) {
-            return Some(pages.data_row(layer.ops.rows, slot))
+            return Some(staged_meta_of(layer.ops.rows, slot))
         }
     }
     None
@@ -2184,13 +2256,12 @@ fn drop_turn_draft(cache: core.Cell[TxLocalCache], warm: WriterWarm) {
 }
 
 pkg fn begin_resident_owned_direct(
-    base: pages.Roots,
+    plain: bool,
     cache: core.Cell[TxLocalCache],
     start: TxStart,
     reuse: bool,
+    ensure_arena: bool,
 ) -> Box[TxOwned] {
-    let plain = option.is_none(view base.catalog.checkpoint)
-        && option.is_none(view base.collections.checkpoint)
     if reuse {
         let spare = cell.with(
             cache,
@@ -2215,11 +2286,17 @@ pkg fn begin_resident_owned_direct(
             reusable.frame_bytes = frame_bytes
             reusable.limits = start.limits
             reusable.plain = plain
+            if ensure_arena && option.is_none(reusable.ops.rows.arena) {
+                reusable.ops.rows.arena = Some(list.with_capacity(RECYCLED_ARENA_CAP))
+            }
             return take reusable
         }
     }
     let mut fresh = new_owned(start, false)
     fresh.plain = plain
+    if ensure_arena {
+        fresh.ops.rows.arena = Some(list.with_capacity(RECYCLED_ARENA_CAP))
+    }
     take fresh
 }
 
@@ -2464,6 +2541,23 @@ fn save_empty_tx(mut local: TxLocalCache, take spare: Box[TxOwned]) {
 }
 
 /// Binds a detached `TxOwned` over the attempt's `scope` views.
+pkg fn owned_ids(owned: TxOwned) -> u64 noalloc {
+    owned.ids
+}
+
+pkg fn owned_private_from(owned: TxOwned) -> u64 noalloc {
+    owned.private_from
+}
+
+pkg fn sync_track_issued[Event: inert + shareable + send](
+    track: core.Cell[TxTrack],
+    state: TxState[Event],
+) {
+    if state.owned.ids >= state.owned.private_from {
+        tx_track_raise_issued(track, state.owned.ids)
+    }
+}
+
 pkg fn bind_tx_owned[Event: inert + shareable + send](
     scope: TxViews[Event],
     id: store.StoreId,

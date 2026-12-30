@@ -22,6 +22,7 @@ type WriterScratch {
     call_text: Option[Bytes],
     call_key: Option[Bytes],
     attempt_span: Option[AttemptSpan],
+    window_ready: bool,
 }
 
 fn point_index_stats(db: Db) -> Option[txn.PointIndexStats] {
@@ -40,6 +41,7 @@ fn empty_writer_scratch() -> WriterScratch {
         call_text: None,
         call_key: None,
         attempt_span: None,
+        window_ready: false,
     )
 }
 
@@ -811,6 +813,68 @@ fn stage_turn_bytes(mut db: Db, size: u64) -> Result[(), Error] waits {
     Ok(())
 }
 
+type TurnFinished[R, A] = TurnPlaced(R, Box[txn.TxOwned]) | TurnGeneral(Box[Finished[R, A]])
+
+fn turn_streams_admitted_window(mut db: Db, wc: txn.WindowCommit, rows: u64) -> bool {
+    let BatchActive(active) = view db.turn_batch else {
+        return false
+    }
+    if turn_flush_tight(db, active, rows) {
+        return false
+    }
+    if !option.is_some(wc.staged) {
+        return false
+    }
+    if let Some(mut live) = db.call_streams.slots[wc.slot] {
+        if wc.self_trimmed_count == 0u64 {
+            if result.is_err(txn.charge_ring_try_reserve(mut live.entry_charges, 1u64)) {
+                return false
+            }
+        }
+        let (first, latest) = format.window_positions(wc.header, wc.self_trimmed_count)
+        if let BatchActive(mut active) = db.turn_batch {
+            return result
+                .is_ok(pages.reserve_stream_window(
+                mut active.streams,
+                wc.slot,
+                live.generation,
+                live.stream,
+                first,
+                latest,
+                rows,
+            ))
+        }
+    }
+    false
+}
+
+fn turn_frame_admitted_size(db: Db, size: u64) -> Option[u64] {
+    let DiskDb(state) = view db.mode else {
+        return if size == 0u64 {
+            Some(0u64)
+        } else {
+            None
+        }
+    }
+    if size == 0u64 {
+        return None
+    }
+    let staged: u64 = match view db.turn_batch {
+        BatchActive(active) => match view active.journal {
+            DirStaging(staging) => int.widen(staging.staged_bytes),
+            NoDirStaging => return None,
+        },
+        BatchIdle(_) => 0,
+    }
+    let queue = queue_accounting(state)
+    let limit = txn.available_journal(state.options.journal_limit, db.call_streams.keyed_credit)
+    if queue.inflight + staged > db.limits.frame - size
+        || option.is_some(txn.journal_refusal(queue.uncovered + staged, size, limit)) {
+        return None
+    }
+    Some(size)
+}
+
 fn turn_streams_admitted(mut db: Db, mut draft: txn.Prepared, rows: u64) -> bool {
     let BatchActive(active) = view db.turn_batch else {
         return false
@@ -896,11 +960,11 @@ fn install_turn_streams(mut db: Db, mut draft: txn.Prepared) {
 
 fn install_turn_window_stamped(
     mut db: Db,
-    mut draft: txn.Prepared,
+    take window: Option[txn.WindowCommit],
     sequence: FrameSeq,
     version: u64,
 ) {
-    if let Some(mut wc) = draft.window_commit {
+    if let Some(mut wc) = take window {
         let (generation, stream_len) = apply_window_commit_stamped(mut db, wc, sequence, version)
         let Some(take entry) = replace(mut wc.staged, None) else {
             fail("store: an expanded window reached its turn's index")
@@ -910,9 +974,7 @@ fn install_turn_window_stamped(
         }
         if let BatchActive(mut active) = db.turn_batch {
             active.edited = true
-            if let Error(
-                take fallback,
-            ) = txn.coalesce_window_warm_fast(
+            match txn.coalesce_window_warm_fast(
                 scratch.warm,
                 mut active.streams,
                 wc.slot,
@@ -922,21 +984,27 @@ fn install_turn_window_stamped(
                 wc.header,
                 wc.self_trimmed_count,
             ) {
-                let live = live_queue(db.call_streams, wc.slot)
-                txn.coalesce_window_warm_slow(
-                    scratch.warm,
-                    mut active.streams,
-                    wc.slot,
-                    generation,
-                    live.stream,
-                    take fallback,
-                    wc.header,
-                    wc.self_trimmed_count,
-                )
+                Ok(true) => (),
+                Ok(false) => {
+                    db.writer_scratch.window_ready = false
+                },
+                Error(take fallback) => {
+                    db.writer_scratch.window_ready = false
+                    let live = live_queue(db.call_streams, wc.slot)
+                    txn.coalesce_window_warm_slow(
+                        scratch.warm,
+                        mut active.streams,
+                        wc.slot,
+                        generation,
+                        live.stream,
+                        take fallback,
+                        wc.header,
+                        wc.self_trimmed_count,
+                    )
+                },
             }
         }
     }
-    draft.window_commit = None
 }
 
 fn draft_window_slot(draft: txn.Prepared) -> Option[u64] {
@@ -1024,50 +1092,51 @@ fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] 
     ))
 }
 
-// `commit_unshared_in_turn` for a placed draft, which needs no plan. None leaves the head,
-// the pages and the draft's rows as they were.
+// `commit_unshared_in_turn` for a placed draft, which commits directly from `TxOwned`
+// without `PreparedPool` or a page plan. None leaves the head, pages and rows unchanged.
 fn commit_placed_in_turn(
     mut db: Db,
-    mut draft: txn.Prepared,
+    mut held: txn.TxOwned,
     info: CallInfo,
 ) -> Option[(Ticket, u64)] {
+    let meta = txn.owned_placed_meta(held)
+    let live = txn.owned_resident(held)
     if has_lazy_checkpoint(db)
-        || draft.live
-            > txn.available_resident(
-                db.accounting,
-                txn.draft_credit(db.call_streams.keyed_credit, draft.keyed),
-            ) {
+        || live > txn.available_resident(db.accounting, db.call_streams.keyed_credit) {
         return None
     }
-    let size = turn_frame_admitted(db, draft.frame)?
+    let size = turn_frame_admitted_size(db, meta.frame_size)?
     // Outside a batch nothing would publish the new head to a follower.
     if let BatchIdle(_) = view db.turn_batch {
         if option.is_some(branch_follower_slot(db.followers, 0u32)) {
             return None
         }
     }
-    let stream_rows = match view draft.window_commit {
-        Some(wc) => 2 + wc.self_trimmed_count,
+    let stream_rows = match txn.owned_window_commit(held) {
+        Some(wc) => {
+            let rows = 2 + wc.self_trimmed_count
+            if !turn_streams_admitted_window(mut db, wc, rows) {
+                return None
+            }
+            rows
+        },
         None => 0u64,
-    }
-    if stream_rows != 0 && !turn_streams_admitted(mut db, mut draft, stream_rows) {
-        return None
     }
     if !pages.edit_inline_collection(
         mut db.holders,
         0u64,
         scoped fn(mut tree: pages.PageTree) -> bool {
-            txn.overwrite_placed(mut tree, draft)
+            txn.overwrite_placed_rows(mut tree, txn.owned_rows(held), meta.first_stamp, meta.swap)
         },
     ) {
         return None
     }
     if let Some(scratch) = view db.writer_scratch.scratch {
-        txn.carry_hot_rows(scratch.warm, draft.base_stamp, draft.first_stamp)
+        txn.carry_hot_rows(scratch.warm, meta.base_stamp, meta.first_stamp)
     }
     let mut carried = false
     if let BatchActive(mut active) = db.turn_batch {
-        carried = carry_inline_turn(mut active, draft.base_stamp, draft.first_stamp)
+        carried = carry_inline_turn(mut active, meta.base_stamp, meta.first_stamp)
         if active.followers != NoFollowers {
             active.followers = FollowersDirty
         }
@@ -1075,7 +1144,7 @@ fn commit_placed_in_turn(
     if !carried {
         remember_inline_turn(mut db, true)
     }
-    db.accounting.resident = draft.live
+    db.accounting.resident = live
     pages.advance_head(mut db.holders, 0u64, info.at)
     db.accounting.changes += 1
     let sequence = if let DiskDb(mut state) = db.mode {
@@ -1086,7 +1155,12 @@ fn commit_placed_in_turn(
         FrameSeq(n: db.accounting.changes)
     }
     if stream_rows != 0 {
-        install_turn_window_stamped(mut db, mut draft, sequence, info.id.version)
+        install_turn_window_stamped(
+            mut db,
+            txn.take_owned_window_commit(mut held),
+            sequence,
+            info.id.version,
+        )
     }
     Some((
         Ticket(
@@ -1101,24 +1175,33 @@ fn commit_placed_in_turn(
 
 fn finish_placed_in_turn[R, A](
     mut db: Db,
-    take value: Result[R, A],
-    take prepared: Box[txn.Prepared],
+    take value: R,
+    take owned: Box[txn.TxOwned],
     info: CallInfo,
 ) -> Result[Outcome[R, A], Error] waits {
-    let mut draft = take prepared
-    if let Some((ticket, size)) = commit_placed_in_turn(mut db, mut draft, info) {
+    let mut held = take owned
+    if let Some((ticket, size)) = commit_placed_in_turn(mut db, mut held, info) {
         if let Some(scratch) = view db.writer_scratch.scratch {
-            txn.recycle_placed_prepared(scratch.prepared, scratch.cache, scratch.warm, take draft)
+            txn.recycle_placed_owned(scratch.cache, scratch.warm, take held)
         }
         if size != 0 {
             stage_turn_bytes(mut db, size)?
         }
-        return Ok(committed_outcome(take value, ticket, info, None))
+        return Ok(Committed(Done(
+            value: take value,
+            ticket: ticket,
+            info: Some(info),
+            reads: list.new(),
+        )))
     }
+    let Some(scratch) = view db.writer_scratch.scratch else {
+        fail("store: placed commit outside scratch")
+    }
+    let mut draft = txn.placed_owned_into_prepared(scratch.prepared, scratch.cache, take held)
     txn.plan_placed_draft(mut draft, pages.holder_heads(db.holders)[0].roots.collections.root)
     finish_draft_in_turn(
         mut db,
-        take value,
+        Ok(take value),
         txn.RanDraft(draft: take draft, info: info, reads: None),
     )
 }
@@ -1175,25 +1258,30 @@ fn ordered_turn_committed(
 
 fn finish_placed_ordered_in_turn(
     mut db: Db,
-    take value: Result[Bytes, ServeReply],
-    take prepared: Box[txn.Prepared],
+    take reply: Bytes,
+    take owned: Box[txn.TxOwned],
     info: CallInfo,
 ) -> Result[TurnOrderedResult, ServeError] waits {
-    let mut draft = take prepared
-    if let Some((ticket, size)) = commit_placed_in_turn(mut db, mut draft, info) {
+    let mut held = take owned
+    if let Some((ticket, size)) = commit_placed_in_turn(mut db, mut held, info) {
         if let Some(scratch) = view db.writer_scratch.scratch {
-            txn.recycle_placed_prepared(scratch.prepared, scratch.cache, scratch.warm, take draft)
+            txn.recycle_placed_owned(scratch.cache, scratch.warm, take held)
         }
         if size != 0 {
             serve_after(stage_turn_bytes(mut db, size))?
         }
-        return Ok(ordered_turn_committed(db, ticket, take value))
+        return Ok(TurnCommitted(Receipt(ticket: ticket, reply: take reply), info.id.version))
     }
+    db.writer_scratch.window_ready = false
+    let Some(scratch) = view db.writer_scratch.scratch else {
+        fail("store: placed commit outside scratch")
+    }
+    let mut draft = txn.placed_owned_into_prepared(scratch.prepared, scratch.cache, take held)
     expand_placed_window(db, mut draft)
     txn.plan_placed_draft(mut draft, pages.holder_heads(db.holders)[0].roots.collections.root)
     finish_ordered_in_turn_inner(
         mut db,
-        RanCommit(take value, txn.RanDraft(draft: take draft, info: info, reads: None)),
+        RanCommit(Ok(take reply), txn.RanDraft(draft: take draft, info: info, reads: None)),
     )
 }
 
@@ -1457,7 +1545,7 @@ fn serve_ordered_at(
         let mut cursor = header.cursor
         let mut caller_trim = 0u64
         let mut place_trim = 0u64
-        let (caller_room, place_room) = queue_room_for(db, stream, header.retained_bytes)
+        let (caller_room, place_room) = queue_room_for(db, stream, header.retained_bytes, maximum)
         if let Some(
             (through, charge),
         ) = prepare_own_trim(
@@ -1675,33 +1763,40 @@ fn serve_ordered_at(
 }
 
 type PlacedFrame {
-    prepared: Box[txn.Prepared],
+    owned: Box[txn.TxOwned],
     stream: Option[Arc[Bytes]],
-    ci: CallInfo,
+    branch: u32,
+    version: u64,
+    at: u64,
     start: u64,
+    rows: u64,
     size: u64,
     group_limit: u64,
     single_hint: bool
 }
 
-// `frame_draft` for a draft of placed overwrites, which holds every prior and has a data
-// section, then a queue reply's rows. A frame the open group has no room for, or one large
-// enough to compress, goes there.
-fn frame_placed(
+type FramedPlaced = FramedOwned(Box[txn.TxOwned]) | FramedGeneral(Box[txn.Prepared])
+
+// `frame_draft` for a placed `TxOwned`, which holds every prior and has a data section,
+// then a queue reply's rows. A frame the open group has no room for, or one large enough
+// to compress, materializes a `Prepared` and goes to `frame_draft`.
+fn frame_placed_owned(
     db: Db,
     base: pages.PageTree,
     ci: CallInfo,
-    take prepared: Box[txn.Prepared],
-) -> Result[Box[txn.Prepared], Capacity] {
+    scratch: OrderedScratch,
+    take owned: Box[txn.TxOwned],
+) -> Result[FramedPlaced, Capacity] {
     let DiskDb(state) = view db.mode else {
-        return Ok(take prepared)
+        return Ok(FramedOwned(take owned))
     }
     if let DirJournal(directory) = view state.backend {
         let (start, available) = directory_commit_room(db, directory)
-        let mut size = txn.placed_frame_bytes(prepared.ops)
+        let rows = txn.placed_frame_bytes(txn.owned_rows(owned))
+        let mut size = rows
         let mut compressed = format.COMMIT_ZSTD1_MIN_BYTES
         let mut stream: Option[Arc[Bytes]] = None
-        if let Some(wc) = view prepared.window_commit {
+        if let Some(wc) = txn.owned_window_commit(owned) {
             if let Some(entry) = view wc.staged {
                 let live = live_queue(db.call_streams, wc.slot)
                 size += window_section_bytes(wc, live.stream, entry)
@@ -1711,24 +1806,30 @@ fn frame_placed(
         }
         if size <= available && size <= db.limits.frame && size < compressed {
             let group = journal.draft_group(directory)
-            return cell.with(
+            let mut held = cell.with(
                 journal.group_buffer(group),
                 PlacedFrame(
-                    prepared: take prepared,
+                    owned: take owned,
                     stream: take stream,
-                    ci,
+                    branch: ci.id.branch,
+                    version: ci.id.version,
+                    at: ci.at,
                     start,
+                    rows,
                     size,
                     group_limit: journal.group_limit(group),
                     single_hint: journal.group_single_hint(group),
                 ),
                 stage_placed_frame,
-            )
+            )?
+            txn.set_owned_frame_size(mut held, size)
+            return Ok(FramedOwned(take held))
         }
     }
-    let mut draft = take prepared
+    let mut draft = txn.placed_owned_into_prepared(scratch.prepared, scratch.cache, take owned)
     expand_placed_window(db, mut draft)
-    frame_draft(db, base, ci, false, take draft)
+    txn.plan_placed_draft(mut draft, base.root)
+    Ok(FramedGeneral(frame_draft(db, base, ci, false, take draft)?))
 }
 
 fn expand_placed_window(db: Db, mut draft: txn.Prepared) {
@@ -1746,33 +1847,35 @@ fn expand_placed_window(db: Db, mut draft: txn.Prepared) {
 fn stage_placed_frame(
     mut active: Bytes,
     take input: PlacedFrame,
-) -> Result[Box[txn.Prepared], Capacity] {
+) -> Result[Box[txn.TxOwned], Capacity] {
     let PlacedFrame(
-        prepared: take held,
+        owned: take held,
         stream: take stream_arc,
-        ci,
+        branch,
+        version,
+        at,
         start,
+        rows,
         size,
         group_limit,
         single_hint,
     ) = take input
-    let mut draft = take held
     list.truncate(mut active, start)
     pager.reserve_group_frame_hint(mut active, size, group_limit, single_hint)?
-    let windowed = option.is_some(draft.window_commit)
-    let mut rows = size
-    let mut sections = 1u8
-    if windowed {
-        rows = txn.placed_frame_bytes(draft.ops)
-        sections = 2
+    let ops = txn.owned_rows(held)
+    let window = txn.owned_window_commit(held)
+    let sections: u8 = if option.is_some(window) {
+        2u8
+    } else {
+        1u8
     }
     list.fill(mut active, size, 0u8)
     list.set_word_le(mut active, start, 0x00010011u64 | ((size - 16) << 32))
-    list.set_word_le(mut active, start + 16, ci.id.branch)
-    list.set_word_le(mut active, start + 20, ci.id.version)
-    list.set_word_le(mut active, start + 28, ci.at)
-    assert(txn.stage_placed_rows(mut active, start + 36, sections, draft.ops) == start + rows)
-    if let Some(wc) = view draft.window_commit {
+    list.set_word_le(mut active, start + 16, branch)
+    list.set_word_le(mut active, start + 20, version)
+    list.set_word_le(mut active, start + 28, at)
+    assert(txn.stage_placed_rows(mut active, start + 36, sections, ops) == start + rows)
+    if let Some(wc) = window {
         let Some(entry) = view wc.staged else {
             fail("store: a placed draft lost its window")
         }
@@ -1781,8 +1884,7 @@ fn stage_placed_frame(
         }
         assert(place_window_rows(mut active, start + rows, wc, stream, entry) == start + size)
     }
-    draft.frame = Some(InGroup(size))
-    Ok(take draft)
+    Ok(take held)
 }
 
 fn finish_draft_in_turn[R, A](
@@ -1868,19 +1970,15 @@ fn run_draft_in_turn_once[R, A](
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
     let _ = ensure_writer_scratch(mut db, false)
-    let (take caught, _) = {
+    let (take caught, high) = {
         let Some(scratch) = view db.writer_scratch.scratch else {
             fail("store: ordered turn scratch missing")
         }
         let track = view scratch.track
         let local_cache = view scratch.cache
         let head = view pages.holder_heads(db.holders)[0]
-        txn.begin_turn_scratch(scratch.prepared, track, local_cache, scratch.warm, false, true)
-        let perform: scoped[view] fn() -> (
-            Finished[R, A],
-            u64,
-        ) = scoped fn() -> (Finished[R, A], u64) {
-            let mut finished: Finished[
+        let perform: scoped[view] fn() -> TurnFinished[R, A] = scoped fn() -> TurnFinished[R, A] {
+            let finished: TurnFinished[
                 R,
                 A,
             ] = execute_resident_turn(
@@ -1895,44 +1993,55 @@ fn run_draft_in_turn_once[R, A](
                 scratch,
                 body,
             )
-            let needs_frame = match view finished {
-                Prepared(_, draft) => !draft.placed || is_disk(db),
-                RolledBack(_) | DraftFault(_) | Drifted(_, _) => false,
-            }
-            if needs_frame {
-                let Prepared(take value, take draft) = take finished else {
-                    fail("unreachable")
-                }
-                finished = if draft.placed {
-                    match frame_placed(db, head.roots.collections, ci, take draft) {
-                        Ok(take framed) => Prepared(take value, take framed),
-                        Error(problem) => RolledBack(Refused(Allocation(problem))),
+            match take finished {
+                TurnPlaced(take value, take owned) => {
+                    if !is_disk(db) {
+                        return TurnPlaced(take value, take owned)
                     }
-                } else {
-                    frame_unplaced_draft_in_turn(
-                        db,
-                        head.roots,
-                        ci,
-                        track,
-                        scratch.no_pins,
-                        take value,
-                        take draft,
-                    )
-                }
+                    match frame_placed_owned(db, head.roots.collections, ci, scratch, take owned) {
+                        Ok(FramedOwned(take framed)) => TurnPlaced(take value, take framed),
+                        Ok(
+                            FramedGeneral(take draft),
+                        ) => TurnGeneral(box.new(Prepared(Ok(take value), take draft))),
+                        Error(
+                            problem,
+                        ) => TurnGeneral(box.new(RolledBack(Refused(Allocation(problem))))),
+                    }
+                },
+                TurnGeneral(take general_box) => {
+                    let out = match box.unbox(take general_box) {
+                        Prepared(
+                            take value,
+                            take draft,
+                        ) => frame_unplaced_draft_in_turn(
+                            db,
+                            head.roots,
+                            ci,
+                            track,
+                            scratch.no_pins,
+                            take value,
+                            take draft,
+                        ),
+                        RolledBack(take o) => RolledBack(take o),
+                        DraftFault(take p) => DraftFault(take p),
+                        Drifted(take n, take s) => Drifted(take n, take s),
+                    }
+                    TurnGeneral(box.new(take out))
+                },
             }
-            (take finished, txn.tx_track_issued(track))
         }
-        let ran = run_attempt_steps(steps, perform)
-        // A placed draft released its state, and with it the cache.
-        let placed = if let (Ok(Ok(Ok((Prepared(_, draft), _)))), _) = view ran {
-            draft.placed
+        let (take ran, _) = run_attempt_steps(steps, perform)
+        let high = if let Ok(Ok(Ok(TurnPlaced(_, owned)))) = view ran {
+            txn.owned_placed_meta(owned).next_id
         } else {
-            false
-        }
-        if !placed {
+            let issued = txn.tx_track_issued(track)
+            txn.reset_tx_track(track)
+            txn.ready_warm_keys(scratch.warm)
             txn.reset_tx_local_cache(local_cache)
+            txn.reserve_prepared(scratch.prepared)
+            issued
         }
-        take ran
+        (take ran, high)
     }
     match take caught {
         Error(problem) => Ok(Refused(Allocation(problem))),
@@ -1943,49 +2052,51 @@ fn run_draft_in_turn_once[R, A](
         Ok(
             Ok(Error(limit)),
         ) => Ok(Stopped(OutOfTime(steps: option.unwrap(steps), site: limit.site))),
-        Ok(Ok(Ok((take result, high)))) => {
+        Ok(Ok(Ok(take result))) => {
             if high > pages.holder_next_node(db.holders) {
                 pages.set_next_node(mut db.holders, high)
             }
             match take result {
-                Prepared(take outcome, take prepared) => {
-                    let info = CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None)
-                    if prepared.placed {
-                        return finish_placed_in_turn(mut db, take outcome, take prepared, info)
-                    }
-                    let accepted: Ran[
-                        R,
-                        A,
-                    ] = txn.prepared_into_ran(
-                        info,
-                        take outcome,
-                        take prepared,
-                        None,
-                        match view db.writer_scratch.scratch {
-                            Some(s) => Some(view s.prepared),
-                            None => None,
-                        },
-                    )
-                    match take accepted {
-                        RanSkipped(
-                            take value,
-                            take seen,
-                        ) => Ok(Committed(commit_skipped(db, 0u64, take value, take seen))),
-                        RanCommit(
-                            take value,
-                            take draft,
-                        ) => finish_draft_in_turn(mut db, take value, take draft),
-                    }
-                },
-                RolledBack(take o) => Ok(take o),
-                DraftFault(take problem) => {
-                    flush_turn_batch_inner(mut db, 0u64, false)?
-                    Error(take problem)
-                },
-                Drifted(take name, take seen) => {
-                    flush_turn_batch(mut db)?
-                    trip_drift(mut db, 0u64, seen)?
-                    Ok(Failed(Drift(take name)))
+                TurnPlaced(
+                    take outcome,
+                    take owned,
+                ) => finish_placed_in_turn(mut db, take outcome, take owned, ci),
+                TurnGeneral(take general_box) => match box.unbox(take general_box) {
+                    Prepared(take outcome, take prepared) => {
+                        let accepted: Ran[
+                            R,
+                            A,
+                        ] = txn.prepared_into_ran(
+                            ci,
+                            take outcome,
+                            take prepared,
+                            None,
+                            match view db.writer_scratch.scratch {
+                                Some(s) => Some(view s.prepared),
+                                None => None,
+                            },
+                        )
+                        match take accepted {
+                            RanSkipped(
+                                take value,
+                                take seen,
+                            ) => Ok(Committed(commit_skipped(db, 0u64, take value, take seen))),
+                            RanCommit(
+                                take value,
+                                take draft,
+                            ) => finish_draft_in_turn(mut db, take value, take draft),
+                        }
+                    },
+                    RolledBack(take o) => Ok(take o),
+                    DraftFault(take problem) => {
+                        flush_turn_batch_inner(mut db, 0u64, false)?
+                        Error(take problem)
+                    },
+                    Drifted(take name, take seen) => {
+                        flush_turn_batch(mut db)?
+                        trip_drift(mut db, 0u64, seen)?
+                        Ok(Failed(Drift(take name)))
+                    },
                 },
             }
         },

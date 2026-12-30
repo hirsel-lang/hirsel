@@ -244,11 +244,13 @@ fn settle_inline_stage[R, A](
 }
 
 fn writer_scratch(resident_limit: u64) -> Option[OrderedScratch] {
+    let warm = txn.new_writer_warm(resident_limit)
+    txn.ready_warm_keys(warm)
     Some(OrderedScratch(
         track: txn.new_tx_track(),
         cache: txn.new_tx_local_cache(),
-        warm: txn.new_writer_warm(resident_limit),
-        prepared: cell.new(None),
+        warm: take warm,
+        prepared: txn.new_prepared_pool(),
         no_pins: map.new(),
         no_attempt: None,
     ))
@@ -297,7 +299,7 @@ fn stage_resident[R, A](
         let Some(scratch) = view db.writer_scratch.scratch else {
             fail("store: writer scratch missing")
         }
-        txn.begin_warm_call(scratch.warm, false)
+        txn.ready_warm_keys(scratch.warm)
         txn.reset_tx_track(scratch.track)
         let result = isolate(
             scoped fn() -> DraftResult[R, A] {
@@ -869,7 +871,7 @@ fn draft_call(
 // Encoding spends the call's steps and the head's frame bytes.
 fn frame_served_in_place(db: Db, ci: CallInfo, mut staged: Finished[Bytes, ServeReply]) {
     let needs_frame = match view staged {
-        Prepared(_, prepared) => !prepared.placed || is_disk(db),
+        Prepared(_, _) => true,
         RolledBack(_) | DraftFault(_) | Drifted(_, _) => false,
     }
     if !needs_frame {
@@ -884,18 +886,12 @@ fn frame_served_in_place(db: Db, ci: CallInfo, mut staged: Finished[Bytes, Serve
     ) else {
         fail("unreachable")
     }
-    staged = match (
-        if prepared.placed {
-            frame_placed(db, pages.holder_heads(db.holders)[0].roots.collections, ci, take prepared)
-        } else {
-            frame_draft(
-                db,
-                pages.holder_heads(db.holders)[0].roots.collections,
-                ci,
-                false,
-                take prepared,
-            )
-        }
+    staged = match frame_draft(
+        db,
+        pages.holder_heads(db.holders)[0].roots.collections,
+        ci,
+        false,
+        take prepared,
     ) {
         Ok(take framed) => Prepared(take value, take framed),
         Error(
@@ -904,6 +900,45 @@ fn frame_served_in_place(db: Db, ci: CallInfo, mut staged: Finished[Bytes, Serve
             value: StoreFailure(Full(Allocation(problem))),
             ticket: None,
         ))),
+    }
+}
+
+fn frame_served_turn_in_place(
+    db: Db,
+    ci: CallInfo,
+    scratch: OrderedScratch,
+    take staged: TurnFinished[Bytes, ServeReply],
+) -> TurnFinished[Bytes, ServeReply] {
+    match take staged {
+        TurnPlaced(take value, take owned) => {
+            if !is_disk(db) {
+                return TurnPlaced(take value, take owned)
+            }
+            match frame_placed_owned(
+                db,
+                pages.holder_heads(db.holders)[0].roots.collections,
+                ci,
+                scratch,
+                take owned,
+            ) {
+                Ok(FramedOwned(take framed)) => TurnPlaced(take value, take framed),
+                Ok(
+                    FramedGeneral(take draft),
+                ) => TurnGeneral(box.new(Prepared(Ok(take value), take draft))),
+                Error(
+                    problem,
+                ) => TurnGeneral(box
+                    .new(RolledBack(Aborted(Undone(
+                    value: StoreFailure(Full(Allocation(problem))),
+                    ticket: None,
+                ))))),
+            }
+        },
+        TurnGeneral(take general_box) => {
+            let mut general = box.unbox(take general_box)
+            frame_served_in_place(db, ci, mut general)
+            TurnGeneral(box.new(take general))
+        },
     }
 }
 
@@ -1236,7 +1271,7 @@ fn execute_ordered_turn(
     spec: TurnWindowSpec,
     trims: List[txn.StreamTrim],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
-) -> Finished[Bytes, ServeReply] {
+) -> TurnFinished[Bytes, ServeReply] {
     let no_reads: Option[View[read.ReadLog[Read]]] = None
     let scope = txn.TxViews(
         bank: Some(view bank),
@@ -1248,11 +1283,13 @@ fn execute_ordered_turn(
         attempt: view scratch.no_attempt,
         pins: SinglePins(view scratch.no_pins),
     )
+    let plain = option.is_none(view base.catalog.checkpoint)
+        && option.is_none(view base.collections.checkpoint)
     let writes = write_index_service(registry)
     let mut draft = BodyDraft(
         grant: None,
         scope: scope,
-        owned: Some(txn.begin_resident_owned_direct(base, scratch.cache, start, reuse)),
+        owned: Some(txn.begin_resident_owned_direct(plain, scratch.cache, start, reuse, false)),
         store_id: start.store,
         info: view ci,
         sink: sink,
@@ -1277,9 +1314,9 @@ fn execute_ordered_turn(
         if list.len(output) <= reply_max {
             match txn.stage_window_row_live(
                 mut held,
-                base.streams,
+                page_layout.level(page_layout.image_of(base.streams.root)),
+                base.streams.inline,
                 Some(view scratch.warm),
-                track,
                 live,
                 trims,
                 spec.epoch,
@@ -1291,14 +1328,16 @@ fn execute_ordered_turn(
                 output,
             ) {
                 Ok(WindowReady) => {
-                    if let Some(
-                        take prepared,
-                    ) = txn.seal_placed(mut held, base, track, scratch.prepared, false, deferral) {
-                        txn.release_placed_owned(scratch.cache, take held)
+                    if txn.seal_placed_owned(
+                        mut held,
+                        base.collections.root,
+                        option.is_some(view base.collections.replay),
+                        deferral,
+                    ) {
                         let Ok(take ok_bytes) = take answer else {
                             fail("unreachable")
                         }
-                        return Prepared(Ok(take ok_bytes), take prepared)
+                        return TurnPlaced(take ok_bytes, take held)
                     }
                     staged = true
                 },
@@ -1312,7 +1351,8 @@ fn execute_ordered_turn(
             }
         }
     }
-    finish_general_ordered_turn(
+    TurnGeneral(box
+        .new(finish_general_ordered_turn(
         scope,
         draft.store_id,
         tiered_bytes,
@@ -1333,7 +1373,7 @@ fn execute_ordered_turn(
         take answer,
         staged,
         take stage_err,
-    )
+    )))
 }
 
 fn run_ordered_in_turn_once(
@@ -1367,19 +1407,25 @@ fn run_ordered_in_turn_once(
         return Ok(TurnBusy)
     }
     let _ = ensure_writer_scratch(mut db, false)
-    let (take caught, _) = {
+    if !db.writer_scratch.window_ready {
+        if let Some(scratch) = view db.writer_scratch.scratch {
+            txn.begin_turn_scratch(scratch.warm, true)
+        }
+        db.writer_scratch.window_ready = true
+    }
+    let tight_limit = plan.n_e < int.saturating_add(txn.draft_record_bytes(), 4096u64)
+    let (take caught, high, placed_ok) = {
         let Some(scratch) = view db.writer_scratch.scratch else {
             fail("store: ordered turn scratch missing")
         }
         let track = view scratch.track
         let local_cache = view scratch.cache
-        txn.begin_turn_scratch(scratch.prepared, track, local_cache, scratch.warm, true, false)
         let sink = plan_sink(plan)
         let live = live_queue(db.call_streams, spec.slot)
         let perform: scoped[view] fn() -> Result[
-            (Finished[Bytes, ServeReply], u64),
+            TurnFinished[Bytes, ServeReply],
             Capacity,
-        ] = scoped fn() -> Result[(Finished[Bytes, ServeReply], u64), Capacity] {
+        ] = scoped fn() -> Result[TurnFinished[Bytes, ServeReply], Capacity] {
             let start = tx_start(db)
             let deferral = if turn_batch_active(db) {
                 Some(turn_batch_stream_copy_bound(db))
@@ -1387,7 +1433,7 @@ fn run_ordered_in_turn_once(
                 None
             }
             let charge = txn.reserve_turn_draft(local_cache, scratch.warm, start, plan.n_e)
-            let draft = bound bytes plan.n_e {
+            let draft: Result[TurnFinished[Bytes, ServeReply], Capacity] = bound bytes plan.n_e {
                 let staged = bound bytes (plan.n_e - charge) {
                     execute_ordered_turn(
                         start,
@@ -1413,46 +1459,46 @@ fn run_ordered_in_turn_once(
                         body,
                     )
                 }
-                let mut planned: Finished[Bytes, ServeReply] = (take staged)?
-                let unplaced = match view planned {
-                    Prepared(_, draft) => !draft.placed,
-                    RolledBack(_) | DraftFault(_) | Drifted(_, _) => false,
+                match (take staged)? {
+                    TurnPlaced(take value, take owned) => TurnPlaced(take value, take owned),
+                    TurnGeneral(take general_box) => {
+                        let planned = match box.unbox(take general_box) {
+                            Prepared(
+                                take value,
+                                take draft,
+                            ) => prepare_unplaced_ordered(
+                                db,
+                                track,
+                                scratch.no_pins,
+                                take value,
+                                take draft,
+                            ),
+                            RolledBack(take o) => RolledBack(take o),
+                            DraftFault(take p) => DraftFault(take p),
+                            Drifted(take n, take s) => Drifted(take n, take s),
+                        }
+                        TurnGeneral(box.new(take planned))
+                    },
                 }
-                if unplaced {
-                    let Prepared(take value, take draft) = take planned else {
-                        fail("unreachable")
-                    }
-                    planned = prepare_unplaced_ordered(
-                        db,
-                        track,
-                        scratch.no_pins,
-                        take value,
-                        take draft,
-                    )
-                }
-                (take planned, txn.tx_track_issued(track))
             }
-            let (mut staged, high) = (take draft)?
-            let needs_frame = match view staged {
-                Prepared(_, draft) => !draft.placed || is_disk(db),
-                RolledBack(_) | DraftFault(_) | Drifted(_, _) => false,
-            }
-            if needs_frame {
-                frame_served_in_place(db, ci, mut staged)
-            }
-            Ok((take staged, high))
+            let staged = (take draft)?
+            Ok(frame_served_turn_in_place(db, ci, scratch, take staged))
         }
-        let ran = run_attempt_steps(Some(grant.steps), perform)
-        // A placed draft released its state, and with it the cache.
-        let placed = if let (Ok(Ok(Ok(Ok((Prepared(_, draft), _))))), _) = view ran {
-            draft.placed
+        let (take ran, _) = run_attempt_steps(Some(grant.steps), perform)
+        let (high, placed) = if let Ok(Ok(Ok(Ok(TurnPlaced(_, owned))))) = view ran {
+            (txn.owned_placed_meta(owned).next_id, true)
         } else {
-            false
-        }
-        if !placed {
+            let issued = txn.tx_track_issued(track)
+            txn.reset_tx_track(track)
+            txn.ready_warm_keys(scratch.warm)
             txn.reset_tx_local_cache(local_cache)
+            txn.reserve_prepared(scratch.prepared)
+            (issued, false)
         }
-        take ran
+        (take ran, high, placed)
+    }
+    if !placed_ok || tight_limit {
+        db.writer_scratch.window_ready = false
     }
     let mut next_id = pages.holder_next_node(db.holders)
     let failed_outcome: Outcome[Bytes, ServeReply] = match take caught {
@@ -1463,60 +1509,59 @@ fn run_ordered_in_turn_once(
         },
         Ok(Ok(Error(limit))) => Stopped(OutOfTime(steps: plan.s_e, site: limit.site)),
         Ok(Ok(Ok(Error(problem)))) => Refused(Allocation(problem)),
-        Ok(Ok(Ok(Ok((take result, high))))) => {
+        Ok(Ok(Ok(Ok(take result)))) => {
             if high > next_id {
                 next_id = high
             }
             match take result {
-                Prepared(take outcome, take prepared) => {
+                TurnPlaced(take outcome, take owned) => {
                     pages.set_next_node(mut db.holders, next_id)
                     let info = CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None)
-                    if prepared.placed {
-                        let done = finish_placed_ordered_in_turn(
-                            mut db,
+                    let done = finish_placed_ordered_in_turn(mut db, take outcome, take owned, info)
+                    if option.is_some(db.writer_scratch.attempt_span) {
+                        end_ordered_in_turn(mut db, done)
+                    }
+                    return take done
+                },
+                TurnGeneral(take general_box) => match box.unbox(take general_box) {
+                    Prepared(take outcome, take prepared) => {
+                        pages.set_next_node(mut db.holders, next_id)
+                        let info = CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None)
+                        let accepted: Ran[
+                            Bytes,
+                            ServeReply,
+                        ] = txn.prepared_into_ran(
+                            info,
                             take outcome,
                             take prepared,
-                            info,
+                            None,
+                            match view db.writer_scratch.scratch {
+                                Some(s) => Some(view s.prepared),
+                                None => None,
+                            },
                         )
-                        if option.is_some(db.writer_scratch.attempt_span) {
-                            end_ordered_in_turn(mut db, done)
+                        return finish_ordered_in_turn(mut db, take accepted)
+                    },
+                    RolledBack(take o) => take o,
+                    DraftFault(take problem) => {
+                        pages.set_next_node(mut db.holders, next_id)
+                        end_attempt(mut db.writer_scratch.attempt_span, Stopped, 0u64)
+                        fallback = FallbackBefore(take problem)
+                        return Ok(TurnBusy)
+                    },
+                    Drifted(take name, take seen) => {
+                        pages.set_next_node(mut db.holders, next_id)
+                        if let Error(take problem) = flush_turn_batch(mut db) {
+                            end_attempt(mut db.writer_scratch.attempt_span, Stopped, 0u64)
+                            return Error(Before(take problem, None))
                         }
-                        return take done
-                    }
-                    let accepted: Ran[
-                        Bytes,
-                        ServeReply,
-                    ] = txn.prepared_into_ran(
-                        info,
-                        take outcome,
-                        take prepared,
-                        None,
-                        match view db.writer_scratch.scratch {
-                            Some(s) => Some(view s.prepared),
-                            None => None,
-                        },
-                    )
-                    return finish_ordered_in_turn(mut db, take accepted)
-                },
-                RolledBack(take o) => take o,
-                DraftFault(take problem) => {
-                    pages.set_next_node(mut db.holders, next_id)
-                    end_attempt(mut db.writer_scratch.attempt_span, Stopped, 0u64)
-                    fallback = FallbackBefore(take problem)
-                    return Ok(TurnBusy)
-                },
-                Drifted(take name, take seen) => {
-                    pages.set_next_node(mut db.holders, next_id)
-                    if let Error(take problem) = flush_turn_batch(mut db) {
+                        if let Error(take problem) = trip_drift(mut db, 0u64, seen) {
+                            end_attempt(mut db.writer_scratch.attempt_span, Stopped, 0u64)
+                            return Error(Before(take problem, None))
+                        }
                         end_attempt(mut db.writer_scratch.attempt_span, Stopped, 0u64)
-                        return Error(Before(take problem, None))
-                    }
-                    if let Error(take problem) = trip_drift(mut db, 0u64, seen) {
-                        end_attempt(mut db.writer_scratch.attempt_span, Stopped, 0u64)
-                        return Error(Before(take problem, None))
-                    }
-                    end_attempt(mut db.writer_scratch.attempt_span, Stopped, 0u64)
-                    return Error(Before(Drift(take name), None))
+                        return Error(Before(Drift(take name), None))
+                    },
                 },
             }
         },
@@ -2385,6 +2430,7 @@ fn seal_general_draft[R, A](
     take outcome: Result[R, A],
 ) -> DraftResult[R, A] {
     let mut state = take body
+    txn.sync_track_issued(track, state)
     let decision = txn.check_body_outcome(mut state, take outcome, keep_reply, base, resident)
     let finished: Finished[R, A] = match take decision {
         BodyReady(take value, returned_ok) => {
@@ -2444,7 +2490,7 @@ fn execute_resident_turn[R, A](
     track: core.Cell[txn.TxTrack],
     scratch: OrderedScratch,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
-) -> Finished[R, A] {
+) -> TurnFinished[R, A] {
     let no_reads: Option[View[read.ReadLog[Read]]] = None
     let scope = txn.TxViews(
         bank: Some(view bank),
@@ -2456,11 +2502,13 @@ fn execute_resident_turn[R, A](
         attempt: view scratch.no_attempt,
         pins: SinglePins(view scratch.no_pins),
     )
+    let plain = option.is_none(view base.catalog.checkpoint)
+        && option.is_none(view base.collections.checkpoint)
     let writes = write_index_service(registry)
     let mut draft = BodyDraft(
         grant: None,
         scope: scope,
-        owned: Some(txn.begin_resident_owned_direct(base, scratch.cache, start, true)),
+        owned: Some(txn.begin_resident_owned_direct(plain, scratch.cache, start, true, true)),
         store_id: start.store,
         info: view ci,
         sink: None,
@@ -2473,14 +2521,20 @@ fn execute_resident_turn[R, A](
     }
     let mut held = take ended
     if result.is_ok(outcome) {
-        if let Some(
-            take prepared,
-        ) = txn.seal_placed(mut held, base, track, scratch.prepared, false, None) {
-            txn.release_placed_owned(scratch.cache, take held)
-            return Prepared(take outcome, take prepared)
+        if txn.seal_placed_owned(
+            mut held,
+            base.collections.root,
+            option.is_some(view base.collections.replay),
+            None,
+        ) {
+            let Ok(take ok_val) = take outcome else {
+                fail("unreachable")
+            }
+            return TurnPlaced(take ok_val, take held)
         }
     }
-    checked_draft(finish_general_draft(
+    TurnGeneral(box
+        .new(checked_draft(finish_general_draft(
         scope,
         draft.store_id,
         true,
@@ -2495,7 +2549,7 @@ fn execute_resident_turn[R, A](
         true,
         take held,
         take outcome,
-    ))
+    ))))
 }
 
 fn execute_draft[R, A](

@@ -552,6 +552,10 @@ pkg type Prepared {
 
 pkg type PreparedPool = core.Cell[Option[Box[Prepared]]]
 
+pkg fn new_prepared_pool() -> PreparedPool {
+    cell.new(Some(box.new(vacant_prepared())))
+}
+
 fn vacant_prepared() -> Prepared {
     Prepared(
         pages: NoRanPages,
@@ -708,6 +712,9 @@ pkg fn untouched_body[Event: inert + shareable + send](tx: TxState[Event]) -> bo
 }
 
 fn move_prepared_rows(mut dst: pages.DataRows, mut src: pages.DataRows) {
+    if pages.rows_inline_placed(src) {
+        pages.materialize_inline_placed(mut src)
+    }
     if pages.data_row_count(src) > 2 {
         dst = replace(mut src, pages.new_data_rows())
     } else if src.count_word != 0 {
@@ -737,36 +744,44 @@ fn placed_row(rows: pages.DataRows, slot: u64) -> bool noalloc {
 /// Seal a draft of nothing but overwrites whose places this call's reads proved. None leaves
 /// the draft to `seal_prepared`, which also refuses a plan over the memory bound. A draft not
 /// `planned` here still pays for its plan, which only `plan_placed_draft` builds. A queue reply
-/// seals with its staged window only where `deferral` prices leaving it owed to the open turn batch.
-pkg fn seal_placed(
+pkg type PlacedCommit: plain {
+    base_stamp: u64,
+    first_stamp: u64,
+    next_id: u64,
+    frame_size: u64,
+    swap: bool
+}
+
+/// Prove and budget a placed overwrite directly on `owned` without touching `PreparedPool`.
+pkg fn seal_placed_owned(
     mut owned: TxOwned,
-    base: pages.Roots,
-    track: core.Cell[TxTrack],
-    pool: PreparedPool,
-    planned: bool,
+    root: Arc[page_layout.Page],
+    has_replay: bool,
     deferral: Option[u64],
-) -> Option[Box[Prepared]] {
+) -> bool {
     let rows = view owned.ops.rows
+    let inline_placed = pages.rows_inline_placed(rows)
     let swap = !pages.rows_ascending(rows)
-    let count = if swap {
-        rows.count_word ^ pages.DATA_ROWS_UNORDERED
-    } else {
-        rows.count_word
-    }
+    let count = pages.data_row_count(rows)
     let stream_rows = match view owned.stream_ops {
         Some(ops) => ops.rows.count_word,
         None => 0u64,
     }
-    let (owed, windowed) = match view owned.window_commit {
-        None => (0u64, false),
-        Some(wc) if option.is_some(wc.staged) => (deferral?, true),
-        Some(_) => return None,
+    let owed = match view owned.window_commit {
+        None => 0u64,
+        Some(wc) if option.is_some(wc.staged) => match deferral {
+            Some(bound) => bound,
+            None => return false,
+        },
+        Some(_) => return false,
     }
     if rows.placed == 0
-        || rows.placed != page_layout.stamp(page_layout.image_of(base.collections.root))
+        || rows.placed != page_layout.stamp(page_layout.image_of(root))
+        || count == 0
         || count > 2
+        || pages.draft_has_chunks(rows)
         || stream_rows != 0
-        || option.is_some(view base.collections.replay)
+        || has_replay
         || !owned.plain
         || owned.own != 0
         || match view owned.abort {
@@ -777,52 +792,118 @@ pkg fn seal_placed(
         || !map.is_empty(owned.ops.logs)
         || !map.is_empty(owned.ops.cells)
         || prof.enabled()
-        || !placed_row(rows, 0)
-        || (count == 2 && !placed_row(rows, 1)) {
-        return None
+        || (!inline_placed && (!placed_row(rows, 0) || (count == 2 && !placed_row(rows, 1)))) {
+        return false
     }
     let (left, right) = if swap {
         (1u64, 0u64)
     } else {
         (0u64, 1u64)
     }
-    let (
-        charge,
-        stamps,
-    ) = page_layout.placed_cost(
-        base.collections.root,
-        rows.places[left],
-        rows.places[right],
-        count == 2,
-    )?
+    let Some(
+        (charge, stamps),
+    ) = page_layout.placed_cost(root, rows.places[left], rows.places[right], count == 2) else {
+        return false
+    }
     let first_stamp = owned.private_from
-    let next = int.checked_add(first_stamp, stamps)?
+    let Some(next) = int.checked_add(first_stamp, stamps) else {
+        return false
+    }
     if result.is_err(
         bound bytes int.saturating_add(charge, owed) {
             ()
         },
     ) {
-        return None
+        return false
     }
-    let mut draft = cell.replace(pool, None)?
+    let last_stamp = next - 1
+    if last_stamp > owned.ids {
+        owned.ids = last_stamp
+    }
+    owned.frame_bytes = None
+    true
+}
+
+/// Materialize a `Prepared` draft from a placed `TxOwned` on cold fallbacks (shared root,
+/// oversized/compressed frame, or non-turn `execute_draft`), releasing the emptied `TxOwned`.
+pkg fn placed_owned_into_prepared(
+    pool: PreparedPool,
+    cache: core.Cell[TxLocalCache],
+    take owned_box: Box[TxOwned],
+) -> Box[Prepared] {
+    let mut owned = take owned_box
+    let meta = owned_placed_meta(owned)
+    let mut draft = match cell.replace(pool, None) {
+        Some(take held) => take held,
+        None => box.new(vacant_prepared()),
+    }
     if !is_inline_ran(draft.pages) {
         draft.pages = InlineRan(empty_inline_draft())
     }
-    tx_track_raise_issued(track, next - 1)
     draft.tiered = None
     draft.live = owned.resident
     move_prepared_rows(mut draft.ops, mut owned.ops.rows)
-    draft.order = if swap {
+    draft.order = if meta.swap {
         ReversePair
     } else {
         InOrder
     }
-    draft.base_stamp = draft.ops.placed
-    if windowed {
+    draft.base_stamp = meta.base_stamp
+    if option.is_some(view owned.window_commit) {
+        draft.window_commit = replace(mut owned.window_commit, None)
+    }
+    draft.frame = if meta.frame_size != 0u64 {
+        Some(InGroup(meta.frame_size))
+    } else {
+        None
+    }
+    draft.frame_tail = owned.frame_tail
+    draft.first_stamp = meta.first_stamp
+    draft.admits_data = true
+    draft.admits_rows = true
+    draft.disposition = PrepareCommit
+    draft.placed = true
+    release_placed_owned(cache, take owned)
+    take draft
+}
+
+/// seals with its staged window only where `deferral` prices leaving it owed to the open turn batch.
+pkg fn seal_placed(
+    mut owned: TxOwned,
+    base: pages.Roots,
+    track: core.Cell[TxTrack],
+    pool: PreparedPool,
+    planned: bool,
+    deferral: Option[u64],
+) -> Option[Box[Prepared]] {
+    if !seal_placed_owned(
+        mut owned,
+        base.collections.root,
+        option.is_some(view base.collections.replay),
+        deferral,
+    ) {
+        return None
+    }
+    let meta = owned_placed_meta(owned)
+    let mut draft = cell.replace(pool, None)?
+    if !is_inline_ran(draft.pages) {
+        draft.pages = InlineRan(empty_inline_draft())
+    }
+    tx_track_raise_issued(track, meta.next_id)
+    draft.tiered = None
+    draft.live = owned.resident
+    move_prepared_rows(mut draft.ops, mut owned.ops.rows)
+    draft.order = if meta.swap {
+        ReversePair
+    } else {
+        InOrder
+    }
+    draft.base_stamp = meta.base_stamp
+    if option.is_some(view owned.window_commit) {
         draft.window_commit = replace(mut owned.window_commit, None)
     }
     draft.frame_tail = owned.frame_tail
-    draft.first_stamp = first_stamp
+    draft.first_stamp = meta.first_stamp
     draft.admits_data = true
     draft.admits_rows = true
     draft.disposition = PrepareCommit
@@ -874,11 +955,46 @@ fn placed_first(draft: Prepared) -> u64 noalloc {
 
 /// Commit a placed draft in one walk. False means some page is shared and nothing was written.
 pkg fn overwrite_placed(mut tree: pages.PageTree, draft: Prepared) -> bool {
-    let rows = view draft.ops
+    overwrite_placed_rows(mut tree, draft.ops, draft.first_stamp, placed_first(draft) == 1)
+}
+
+pkg fn overwrite_placed_rows(
+    mut tree: pages.PageTree,
+    rows: pages.DataRows,
+    first_stamp: u64,
+    swap: bool,
+) -> bool {
     let Some(arena) = view rows.arena else {
         return false
     }
-    let left = placed_first(draft)
+    let left = if swap {
+        1u64
+    } else {
+        0u64
+    }
+    let count = pages.data_row_count(rows)
+    if pages.rows_inline_placed(rows) {
+        let left_span = rows.placed_spans[left]
+        let left_from: u64 = int.widen(left_span.val_start)
+        let first = list.slice(arena, left_from, left_from + int.widen(left_span.val_len))
+        let left_place = view rows.places[left]
+        if count != 2 {
+            return page_layout.overwrite_placed_one(mut tree.root, left_place, first_stamp, first)
+        }
+        let right = 1 - left
+        let right_span = rows.placed_spans[right]
+        let right_from: u64 = int.widen(right_span.val_start)
+        let second = list.slice(arena, right_from, right_from + int.widen(right_span.val_len))
+        let right_place = view rows.places[right]
+        return page_layout.overwrite_placed_pair(
+            mut tree.root,
+            left_place,
+            right_place,
+            first_stamp,
+            first,
+            second,
+        )
+    }
     let Some(left_row) = view rows.first[left] else {
         return false
     }
@@ -888,8 +1004,8 @@ pkg fn overwrite_placed(mut tree: pages.PageTree, draft: Prepared) -> bool {
     let left_from: u64 = int.widen(left_start)
     let first = list.slice(arena, left_from, left_from + int.widen(left_width))
     let left_place = view rows.places[left]
-    if pages.data_row_count(rows) != 2 {
-        return page_layout.overwrite_placed_one(mut tree.root, left_place, draft.first_stamp, first)
+    if count != 2 {
+        return page_layout.overwrite_placed_one(mut tree.root, left_place, first_stamp, first)
     }
     let right = 1 - left
     let Some(right_row) = view rows.first[right] else {
@@ -905,7 +1021,7 @@ pkg fn overwrite_placed(mut tree: pages.PageTree, draft: Prepared) -> bool {
         mut tree.root,
         left_place,
         right_place,
-        draft.first_stamp,
+        first_stamp,
         first,
         second,
     )
@@ -920,6 +1036,7 @@ pkg fn seal_prepared[Event: inert + shareable + send](
     returned_ok: bool,
     pool: Option[View[PreparedPool]],
 ) -> Result[Box[Prepared], store.Error] {
+    pages.materialize_inline_placed(mut tx.owned.ops.rows)
     let mut first_stamp = tx.owned.private_from
     if map.len(tx.owned.ops.logs) != 0 {
         match seal_log_trims(mut tx, mut first_stamp) {
@@ -1159,7 +1276,15 @@ pkg fn overwrite_unshared(
 /// sections, the data section's head, and each row's tag, prior, two lengths and bytes.
 pkg fn placed_frame_bytes(rows: pages.DataRows) -> u64 noalloc {
     let mut size = 42u64
-    for slot in 0 .. pages.data_row_count(rows) {
+    let count = pages.data_row_count(rows)
+    if pages.rows_inline_placed(rows) {
+        for slot in 0 .. count {
+            let span = rows.placed_spans[slot]
+            size += 13 + int.widen(span.key_len) + int.widen(span.prior) - 1
+        }
+        return size
+    }
+    for slot in 0 .. count {
         if let Some(row) = view rows.first[slot] {
             size += 13 + list.len(row.key) + int.widen(option.unwrap(row.prior)) - 1
         }
@@ -1184,6 +1309,31 @@ pkg fn stage_placed_rows(
     }
     let swap = !pages.rows_ascending(rows)
     let mut at = start + 6
+    if pages.rows_inline_placed(rows) {
+        for i in 0 .. count {
+            let slot = if swap {
+                count - 1 - i
+            } else {
+                i
+            }
+            let span = rows.placed_spans[slot]
+            let key_from: u64 = int.widen(span.key_start)
+            let key_len: u64 = int.widen(span.key_len)
+            let key = list.slice(arena, key_from, key_from + key_len)
+            let val_from: u64 = int.widen(span.val_start)
+            let width: u64 = int.widen(span.val_len)
+            let value = list.slice(arena, val_from, val_from + width)
+            out[at] = 1u8
+            let stored_key: u32 = int.truncate(key_len)
+            list.set_word_le(mut out, at + 1, stored_key)
+            page_inline.write_fixed_bytes(mut out, at + 5, key)
+            at += 5 + key_len
+            list.set_word_le(mut out, at, int.widen(span.prior) | (width << 32))
+            page_inline.write_fixed_bytes(mut out, at + 8, value)
+            at += 8 + width
+        }
+        return at
+    }
     for i in 0 .. count {
         let slot = if swap {
             count - 1 - i
@@ -1239,35 +1389,61 @@ fn placed_value(rows: pages.DataRows, slot: u64) -> Option[View[Bytes]] in rows 
     Some(list.slice(arena, from, from + int.widen(width)))
 }
 
-pkg fn recycle_placed_prepared(
-    pool: PreparedPool,
+/// Recycle a committed placed `TxOwned` directly back into `cache`, keeping its row arena
+/// in place so neither `PreparedPool` nor `recycle_row_arena` is touched.
+pkg fn recycle_placed_owned(
     cache: core.Cell[TxLocalCache],
     warm: WriterWarm,
-    take prepared_box: Box[Prepared],
+    take owned_box: Box[TxOwned],
 ) {
-    let mut draft = take prepared_box
-    recycle_row_arena(cache, mut draft.ops)
-    let tail_slot = draft.frame_tail
-    let count = draft.ops.count_word & (0x7fffffffffffffffu64)
-    if count != 0u64 {
-        retire_key(warm, mut draft.ops, 0, tail_slot)
+    let mut owned = take owned_box
+    if !pages.rows_inline_placed(owned.ops.rows) {
+        let tail_slot = owned.frame_tail
+        let count = pages.data_row_count(owned.ops.rows)
+        if count != 0u64 {
+            retire_key(warm, mut owned.ops.rows, 0, tail_slot)
+        }
+        if count == 2u64 {
+            retire_key(warm, mut owned.ops.rows, 1, tail_slot)
+        }
     }
-    if count == 2u64 {
-        retire_key(warm, mut draft.ops, 1, tail_slot)
+    owned.ops.rows.count_word = 0u64
+    owned.ops.rows.placed = 0u64
+    let mut keep_arena = true
+    if let Some(mut arena) = owned.ops.rows.arena {
+        if list.capacity(arena) == RECYCLED_ARENA_CAP {
+            list.clear(mut arena)
+        } else {
+            keep_arena = false
+        }
     }
-    draft.ops.count_word = 0u64
-    draft.ops.placed = 0
-    draft.ops.arena = None
-    draft.placed = false
-    if option.is_some(draft.frame) {
-        draft.frame = None
+    if !keep_arena {
+        owned.ops.rows.arena = None
     }
-    draft.order = InOrder
-    draft.directory = KeepDirectory
-    draft.keep_slots = false
-    draft.exact = false
-    draft.admits_rows = false
-    cell.set(pool, Some(take draft))
+    if option.is_some(view owned.window_commit) {
+        owned.window_commit = None
+    }
+    if list.capacity(owned.below) != 0
+        || option.is_some(view owned.stream_ops)
+        || option.is_some(view owned.roots)
+        || option.is_some(view owned.tiered_writes)
+        || option.is_some(owned.ops.rows.rest)
+        || !map.is_empty(owned.cell_priors)
+        || !map.is_empty(owned.ops.slots)
+        || !map.is_empty(owned.ops.fingerprints)
+        || owned.counts.cell_rows != 0
+        || owned.counts.trim_rows != 0 {
+        clear_tx_cache(cache, true)
+        return
+    }
+    owned.base_collection = None
+    owned.wrote = false
+    owned.counts = ZERO_STAGE_COUNTS
+    owned.extra_bytes = 0u64
+    if !map.is_empty(owned.append) {
+        owned.append = map.new()
+    }
+    cell.with(cache, take owned, save_empty_tx)
 }
 
 pkg fn recycle_prepared(
