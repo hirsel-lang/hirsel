@@ -1,6 +1,6 @@
 // The declared output of a Place that the host runs, in a pack worker or in a process of its own.
-// Each record is one write to the error stream of the host and fits PIPE_BUF. The write waits for a
-// slow log, so only the Place that writes waits and nothing holds its output meanwhile.
+// Each record is one write to the error stream of the host and fits PIPE_BUF. A slow log holds up
+// only the task that writes, and nothing holds its output meanwhile.
 @private_kernel
 fn log_hex(dst: u64, value: u64) noalloc {
     let mut i = 0
@@ -18,31 +18,21 @@ fn log_hex(dst: u64, value: u64) noalloc {
     }
 }
 
-// Whether the stream took all of the record.
+// Writes a record for each line, after `place[OP] ` and the tag, in the turn of the caller. The
+// answer counts the bytes of the lines that the log took, and has the error that ended the writing.
+// `secret` wipes the copy each record is built in.
 @private_kernel
-fn log_print(line: u64, n: u64) -> bool noalloc {
-    let mut done = 0
-    let mut more = true
-    while more {
-        let rc = c.hirsel_core_host_write(2, line + done, n - done)
-        if rc > 0 && rc <= n - done {
-            done = done + rc
-            more = done < n
-        } else {
-            more = rt.sys_errno(rc) == 4
-        }
-    }
-    done == n
-}
-
-// Writes a record for each line, after `place[OP] ` and the tag, and answers whether the log took
-// them all. `secret` wipes the copy each record is built in.
-@private_kernel
-fn log_records(cfg: u64, handle: u64, data: u64, n: u64, secret: bool) -> bool noalloc {
-    let lock = cfg + rt.offset_of(LiveConfig, log) + rt.offset_of(LogTarget, lock)
+fn log_records(
+    ctx: u64,
+    handle: u64,
+    data: u64,
+    n: u64,
+    secret: bool,
+    deadline: u64,
+) -> Outcome noalloc {
     let line = rt.stack_alloc(4096, 8)
     rt.store64(line, 0x5b6563616c70)
-    log_hex(line + 6, rt.borrow(LiveConfig, cfg).log.op)
+    log_hex(line + 6, rt.borrow(LiveConfig, config_of(ctx)).log.op)
     rt.store16(line + 22, 0x205d)
     rt.store64(
         line + 24,
@@ -52,10 +42,10 @@ fn log_records(cfg: u64, handle: u64, data: u64, n: u64, secret: bool) -> bool n
             0x203a727265647473
         },
     )
-    link_lock(lock)
     let mut at = 0
+    let mut taken = 0
+    let mut error = 0
     let mut more = true
-    let mut took = true
     while more {
         let mut size = 32
         let mut tail = true
@@ -77,14 +67,16 @@ fn log_records(cfg: u64, handle: u64, data: u64, n: u64, secret: bool) -> bool n
             }
         }
         rt.store8(line + size, 10)
-        took = log_print(line, size + 1)
-        more = at < n && took
+        error = c.hirsel_core_output_send(ctx, 2, line, size + 1, deadline).error
+        if error == 0 {
+            taken = at
+        }
+        more = at < n && error == 0
     }
-    link_unlock(lock)
     if secret {
         rt.wipe(line, 4096)
     }
-    took
+    result(taken, error, taken)
 }
 
 @private_kernel
@@ -94,10 +86,26 @@ fn logged(cfg: u64) -> bool noalloc {
 
 // Op 12 or 13 of such a Place. The program has no answer for a log that is gone.
 @private_kernel
-fn log_write(cfg: u64, handle: u64, operand: u64) -> Outcome noalloc {
+fn log_write(ctx: u64, handle: u64, operand: u64, site: u64) -> Outcome noalloc {
     let n = rt.load64(operand + 8)
+    let mut r = result(n, 0, n)
     if n != 0 {
-        let took = log_records(cfg, handle, rt.load64(operand), n, false)
+        let turn = c.hirsel_core_output_take(ctx, 2, 0xffffffffffffffff)
+        let sent = if turn == 0 {
+            log_records(ctx, handle, rt.load64(operand), n, false, 0xffffffffffffffff)
+        } else {
+            result(0, 0, 0)
+        }
+        if turn == 0 {
+            c_void.hirsel_core_output_pass(ctx, 2)
+        }
+        if turn != 0 || (sent.error != 0 && c.hirsel_core_cancel_visible(ctx) != 0u8) {
+            r = if sent.written == 0 && c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+                cancelled()
+            } else {
+                sent
+            }
+        }
     }
-    result(n, 0, n)
+    r
 }

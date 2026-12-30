@@ -180,8 +180,7 @@ type KernelConfig {
 // Where a Place that the host runs writes its declared output: the host's log. `op` is the custody
 // operation that started the Place, and 0 in a run that has standard streams of its own.
 type LogTarget {
-    op: u64,
-    lock: u64
+    op: u64
 }
 
 type LiveConfig {

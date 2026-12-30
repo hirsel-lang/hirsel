@@ -26,6 +26,7 @@ extern fn hirsel_core_reactor_publish(dir: u64, report: u64) -> bool noalloc
 extern fn hirsel_core_host_read(fd: u64, data: u64, n: u64) -> u64 noalloc
 extern fn hirsel_core_host_write(fd: u64, data: u64, n: u64) -> u64 noalloc
 extern fn hirsel_core_host_close(fd: u64) -> u64 noalloc
+extern fn hirsel_core_host_fstat(fd: u64, out: u64) -> u64 noalloc
 extern fn hirsel_core_host_nofile_raise() noalloc
 extern fn hirsel_core_host_dir_fd(ctx: u64, form: u64, id: u64, out: u64) -> bool noalloc
 extern fn hirsel_core_shared_poll(ctx: u64, pass: u64) -> u64 noalloc

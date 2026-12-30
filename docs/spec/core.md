@@ -839,10 +839,20 @@ Outcome: success.
   is ordered between a line's text and its newline
   ([CONC-10](tasks.md#conc-10-event-order)); their `written` counts bytes of that
   composite, so `written == string.byte_len(s) + 1` means the whole line is out, and
-  `written <= string.byte_len(s)` means the LF was not committed. On macOS
+  `written <= string.byte_len(s)` means the LF was not committed. A slow reader of a
+  standard stream stops only the task that writes to it: the write waits for room, and the
+  worker runs its other tasks. The bytes of one write stay together in the
+  program's output. Later writes to the
+  same stream wait behind it in the order they came, also those to the other standard stream
+  when both are the same file. A cancellation reaches a write that waits. Before
+  its first byte it raises `Cancelled`; after it the write ends with
+  `WriteError(written, Other(ECANCELED))`, and the next write goes on from there. The host
+  leaves the descriptor's flags as they are, since other processes can share them. In a
+  simulated or recorded run a write waits with its worker, so the order of steps does not
+  depend on the reader. On macOS
   the kernel gives no count for a write it took part of and then failed, as when a pipe's
   reader goes away while the writer waits for room. So the host there waits for room in a
-  pipe or a stream socket before each write longer than `PIPE_BUF` and offers no more than
+  pipe before each write longer than `PIPE_BUF` and offers no more than
   that room, which the kernel takes whole: `written` is exact while the program is the
   stream's only writer, and with another writer it is never more than was committed.
   `host.try_lock` tries

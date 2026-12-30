@@ -297,8 +297,8 @@ while it waits in progress for readiness, through its provider's abort, whose re
 operation's `Aborted` error. The request stays pending until the next cancellation point
 unless the operation observes it as part of returning the typed error.
 An operation that does not wait after issue is reached only at issue,
-and in v1 only the socket operations, `stdin.read`, `stdin.read_secret`, the
-Unix socket operations ([NET-13](net.md#net-13-unix-streams), [NET-14](net.md#net-14-unix-datagrams)),
+and in v1 only the socket operations, `stdin.read`, `stdin.read_secret`, writes to the
+standard streams (with the results that [core](core.md) gives), the Unix socket operations ([NET-13](net.md#net-13-unix-streams), [NET-14](net.md#net-14-unix-datagrams)),
 I/O on a child's pipe halves, and `exec.wait` ([EXEC-5](exec.md#exec-5-wait-and-signal)) wait after issue.
 A deadline `At(c, t)` is held on `c`'s own timers, never by the operation's provider: on a
 host `Clock` it passes at host monotonic time `t`, and on a virtual `Clock`

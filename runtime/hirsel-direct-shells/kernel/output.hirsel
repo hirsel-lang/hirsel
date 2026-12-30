@@ -1,0 +1,380 @@
+// Standard output and error. A write that finds no room parks its task until the reader takes
+// some, and later writes to the same file wait behind it in the order they came. Every process
+// that shares a descriptor shares its flags, so nothing here changes them.
+//
+// `way` is how a write to the file can come back instead of waiting:
+//   1  no reader can hold it up: a file or a device such as /dev/null
+//   2  a pipe, with a flag on each write
+//   3  a socket, with a flag on each send
+//   4  a description of our own that never waits
+//   5  ask for the room first and offer no more. Another process that writes to the same file
+//      can take that room in between, and the write then waits for the reader.
+type OutputFile {
+    lock: u64,
+    busy: u64,
+    waiting: u64,
+    way: u64,
+    // One more than the descriptor that `way` needs besides the stream's, until the run ends.
+    own: u64
+}
+
+// Both streams can be one file. Then `one` is set and `out` stands for both, so that a write to
+// either keeps its bytes together.
+type OutputFiles {
+    one: u64,
+    out: OutputFile,
+    err: OutputFile
+}
+
+type OutputTurn {
+    next: u64,
+    previous: u64,
+    ready: u64,
+    clock: u64,
+    deadline: u64,
+    ctx: u64
+}
+
+@private_kernel
+fn output_files(ctx: u64) -> u64 noalloc {
+    root_state(rt.borrow(DirectContext, ctx).root) + rt.offset_of(DirectRootState, outputs)
+}
+
+@private_kernel
+fn output_learn(file: u64, fd: u64, st: u64) noalloc {
+    let f = rt.borrow_mut(OutputFile, file)
+    let way = if c.hirsel_core_host_fstat(fd, st) == 0 {
+        output_way(fd, st)
+    } else {
+        1
+    }
+    f.way = if way == 4 {
+        output_adopt(file, fd)
+    } else {
+        way
+    }
+}
+
+// Open what the way to write needs besides the stream. The answer is that way, or the one that
+// needs nothing.
+@private_kernel
+fn output_adopt(file: u64, fd: u64) -> u64 noalloc {
+    let own = output_own(fd)
+    if rt.sys_errno(own) == 0 {
+        let f = rt.borrow_mut(OutputFile, file)
+        f.own = own + 1
+        output_owned()
+    } else {
+        5
+    }
+}
+
+// The first write that could wait looks at both streams, for the whole run.
+@private_kernel
+fn output_file(ctx: u64, fd: u64) -> u64 noalloc {
+    let input = rt.borrow(KernelConfig, rt.borrow(DirectContext, ctx).config).input
+    let first = rt.load32(input + 48)
+    let mut files = rt.atomic_load64(output_files(ctx), Acquire)
+    if files == 0 {
+        let fresh = c.calloc(1, bytes[OutputFiles])
+        if fresh == 0 {
+            stop(102)
+        }
+        let a = rt.stack_alloc(144, 8)
+        let b = rt.stack_alloc(144, 8)
+        rt.zero(a, 144)
+        rt.zero(b, 144)
+        // A Place that the host runs has no streams of its own, and writes the host's log.
+        let second = rt.load32(input + 52)
+        let own = fd == first || fd == second
+        let out = if own {
+            first
+        } else {
+            fd
+        }
+        let err = if own {
+            second
+        } else {
+            fd
+        }
+        output_learn(fresh + rt.offset_of(OutputFiles, out), out, a)
+        output_learn(fresh + rt.offset_of(OutputFiles, err), err, b)
+        // The device and the inode.
+        if rt.load32(a) == rt.load32(b) && rt.load64(a + 8) == rt.load64(b + 8) {
+            let all = rt.borrow_mut(OutputFiles, fresh)
+            all.one = 1
+        }
+        files = rt.atomic_cas64(output_files(ctx), 0, fresh, AcqRel)
+        if files == 0 {
+            files = fresh
+        } else {
+            output_free(fresh)
+        }
+    }
+    if fd == first || rt.borrow(OutputFiles, files).one != 0 {
+        files + rt.offset_of(OutputFiles, out)
+    } else {
+        files + rt.offset_of(OutputFiles, err)
+    }
+}
+
+@private_kernel
+fn output_close(ctx: u64) noalloc {
+    let files = rt.load64(output_files(ctx))
+    if files != 0 {
+        output_free(files)
+    }
+}
+
+@private_kernel
+fn output_free(files: u64) noalloc {
+    output_disown(files + rt.offset_of(OutputFiles, out))
+    output_disown(files + rt.offset_of(OutputFiles, err))
+    c_void.free(files)
+}
+
+@private_kernel
+fn output_disown(file: u64) noalloc {
+    let own = rt.borrow(OutputFile, file).own
+    if own != 0 {
+        let closed = c.hirsel_core_host_close(own - 1)
+    }
+}
+
+@private_kernel
+fn output_way_word(file: u64) -> u64 noalloc {
+    file + rt.offset_of(OutputFile, way)
+}
+
+// One write that does not wait for the reader. It answers EAGAIN when the file has no room.
+@private_kernel
+fn output_put(file: u64, fd: u64, data: u64, n: u64) -> u64 noalloc {
+    let way = rt.atomic_load64(output_way_word(file), Relaxed)
+    if way == 1 {
+        c.hirsel_core_host_write(fd, data, n)
+    } else if way == 2 {
+        let rc = output_offer(way, fd, data, n)
+        let errno = rt.sys_errno(rc)
+        // A named pipe, an older kernel or a sandbox does not take the flag.
+        if errno == 95 || errno == 38 || errno == 22 || errno == 1 {
+            rt.atomic_store64(output_way_word(file), output_adopt(file, fd), Relaxed)
+            output_put(file, fd, data, n)
+        } else {
+            rc
+        }
+    } else if way == 3 {
+        output_offer(way, fd, data, n)
+    } else if way == 4 {
+        c.hirsel_core_host_write(rt.borrow(OutputFile, file).own - 1, data, n)
+    } else {
+        let room = output_room(rt.borrow(OutputFile, file).own, fd)
+        if room == 0 {
+            0 - 11
+        } else if rt.sys_errno(room) != 0 {
+            room
+        } else {
+            let size = if n < room {
+                n
+            } else {
+                room
+            }
+            c.hirsel_core_host_write(fd, data, size)
+        }
+    }
+}
+
+// Take the turn to write to the file, behind the writes that wait for it. The answer is 0 with
+// the turn, 1 after a cancellation and 2 after `deadline`, a host monotonic time.
+@private_kernel
+fn output_turn(ctx: u64, file: u64, deadline: u64) -> u64 noalloc {
+    let f = rt.borrow_mut(OutputFile, file)
+    lock(file)
+    if f.busy == 0 {
+        f.busy = 1
+        unlock(file)
+        0
+    } else {
+        let turn = rt.stack_alloc(bytes[OutputTurn], 8)
+        rt.zero(turn, bytes[OutputTurn])
+        let mine = rt.borrow_mut(OutputTurn, turn)
+        mine.ctx = ctx
+        let ready = turn + rt.offset_of(OutputTurn, ready)
+        let head = file + rt.offset_of(OutputFile, waiting)
+        dlist_push(head, turn, rt.offset_of(OutputTurn, previous))
+        unlock(file)
+        while rt.atomic_load64(ready, Acquire) == 0
+            && hirsel_core_cancel_visible(ctx) == 0u8
+            && (deadline == 0xffffffffffffffff || host_nanos(1) < deadline) {
+            park_wait(ctx, ready, 0, deadline, true)
+        }
+        // The write before this one hands over its turn under the lock.
+        lock(file)
+        let given = rt.atomic_load64(ready, Acquire) != 0
+        if !given {
+            dlist_unlink(head, turn, rt.offset_of(OutputTurn, previous))
+        }
+        unlock(file)
+        if given {
+            0
+        } else if hirsel_core_cancel_visible(ctx) != 0u8 {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+@private_kernel
+fn output_pass(file: u64) noalloc {
+    let f = rt.borrow_mut(OutputFile, file)
+    lock(file)
+    let turn = f.waiting
+    if turn == 0 {
+        f.busy = 0
+    } else {
+        dlist_unlink(
+            file + rt.offset_of(OutputFile, waiting),
+            turn,
+            rt.offset_of(OutputTurn, previous),
+        )
+        signal_predicate(rt.borrow(OutputTurn, turn).ctx, turn + rt.offset_of(OutputTurn, ready))
+    }
+    unlock(file)
+}
+
+// The IoError of a failed write. A reader that is gone is `Closed`, as at a sealed stream.
+@private_kernel
+fn output_error(errno: u64) -> u64 noalloc {
+    if errno == 1 || errno == 13 {
+        2
+    } else if errno == 9 || errno == 32 {
+        4
+    } else if errno == 28 {
+        6
+    } else {
+        (errno << 32) | 5
+    }
+}
+
+// Write in the turn of the caller. Only a wait observes a cancellation or `deadline`.
+@private_kernel
+fn output_send(ctx: u64, file: u64, fd: u64, data: u64, n: u64, deadline: u64) -> Outcome noalloc {
+    let mut done = 0
+    let mut error = 0
+    let mut roomy = false
+    while done < n && error == 0 {
+        let rc = output_put(file, fd, data + done, n - done)
+        let errno = rt.sys_errno(rc)
+        if errno == 0 && rc > 0 && rc <= n - done {
+            done = done + rc
+            roomy = false
+        } else if errno == 11 || errno == 35 {
+            if hirsel_core_cancel_visible(ctx) != 0u8
+                || (deadline != 0xffffffffffffffff && host_nanos(1) >= deadline) {
+                error = output_cancelled()
+            } else if roomy {
+                // A terminal can have room, but not for the next character.
+                let nap = [0u64, 0u64, 0u64]
+                park_wait(ctx, rt.ptr(nap), 0, host_nanos(1) + 5000000, true)
+                roomy = false
+            } else {
+                let on = if rt.atomic_load64(output_way_word(file), Relaxed) == 4 {
+                    rt.borrow(OutputFile, file).own - 1
+                } else {
+                    fd
+                }
+                let woken = hirsel_core_io_wait(ctx, on, 2, 0, deadline, 0, false)
+                let failed = rt.sys_errno(woken)
+                if failed != 0 && failed != 4 {
+                    error = output_error(failed)
+                }
+                roomy = true
+            }
+        } else if errno != 4 {
+            error = output_error(errno)
+        }
+    }
+    Outcome(value: done, error: error, written: done, status: 0u8, kind: 0u8)
+}
+
+// The write waits here with its thread.
+@private_kernel
+fn output_block(fd: u64, data: u64, n: u64) -> Outcome noalloc {
+    let mut done = 0
+    let mut error = 0
+    while done < n && error == 0 {
+        let rc = c.hirsel_core_host_write(fd, data + done, n - done)
+        let errno = rt.sys_errno(rc)
+        if errno == 0 && rc > 0 && rc <= n - done {
+            done = done + rc
+        } else if errno == 11 || errno == 35 {
+            // Another process can have made the shared description non-blocking.
+            let ready = c.hirsel_core_host_poll(rt.ptr([fd | (4 << 32)]), 1, 0xffffffffffffffff)
+        } else if errno != 4 {
+            error = output_error(errno)
+        }
+    }
+    Outcome(value: done, error: error, written: done, status: 0u8, kind: 0u8)
+}
+
+// Whether the run has no other task that a wait of this thread could hold up.
+@private_kernel
+fn output_alone(ctx: u64) -> bool noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    ctx == cx.root
+        && rt.atomic_load64(ctx + rt.offset_of(DirectContext, pool), Acquire) == 0
+        && rt.borrow(TaskShard, root_registry(ctx)).head == 0
+}
+
+// Write all of `n` bytes to a standard stream. A cancellation raises Cancelled if it comes
+// before the first byte, and is an error of the write after it.
+// A simulated or recorded run waits with its thread, so its order of steps stays the same.
+@private_kernel
+pub fn hirsel_core_output_write(
+    ctx: u64,
+    fd: u64,
+    data: u64,
+    n: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let file = if n == 0 || poll_eager(ctx) || (output_alone(ctx) && n <= output_whole()) {
+        0
+    } else {
+        output_file(ctx, fd)
+    }
+    if file == 0 || rt.atomic_load64(output_way_word(file), Relaxed) == 1 {
+        output_block(fd, data, n)
+    } else {
+        let mut r = Outcome(value: 0, error: output_cancelled(), written: 0, status: 0u8, kind: 0u8)
+        if output_turn(ctx, file, 0xffffffffffffffff) == 0 {
+            r = output_send(ctx, file, fd, data, n, 0xffffffffffffffff)
+            output_pass(file)
+        }
+        if r.written == 0 && r.error == output_cancelled() {
+            r.status = hirsel_core_poll_cancel(ctx, site)
+        }
+        r
+    }
+}
+
+// The turn for several writes that belong together, with the answers of `output_turn`.
+@private_kernel
+pub fn hirsel_core_output_take(ctx: u64, fd: u64, deadline: u64) -> u64 noalloc {
+    output_turn(ctx, output_file(ctx, fd), deadline)
+}
+
+@private_kernel
+pub fn hirsel_core_output_send(
+    ctx: u64,
+    fd: u64,
+    data: u64,
+    n: u64,
+    deadline: u64,
+) -> Outcome noalloc {
+    output_send(ctx, output_file(ctx, fd), fd, data, n, deadline)
+}
+
+@private_kernel
+pub fn hirsel_core_output_pass(ctx: u64, fd: u64) noalloc {
+    output_pass(output_file(ctx, fd))
+}
