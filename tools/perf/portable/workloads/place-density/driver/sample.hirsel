@@ -1,4 +1,4 @@
-type Process: codec {
+type Process: codec + readable {
     pid: u64,
     name: String,
     path: String,
@@ -7,7 +7,7 @@ type Process: codec {
     fds: u64,
 }
 
-type Memory: codec {
+type Memory: codec + readable {
     processes: List[Process],
     pss: u64,
     anon_pss: u64,
@@ -32,7 +32,7 @@ type Memory: codec {
     pool_sock: u64,
 }
 
-type PoolBreakdown: codec {
+type PoolBreakdown: codec + readable {
     held: u64,
     stacks: u64,
     tables: u64,
@@ -54,7 +54,7 @@ type PoolBreakdown: codec {
     text_pss: u64,
 }
 
-type Counts: codec {
+type Counts: codec + readable {
     active: u64,
     idle: u64,
     parked: u64,
@@ -65,7 +65,7 @@ type Counts: codec {
     hub: String,
 }
 
-type Sample: codec {
+type Sample: codec + readable {
     phase: String,
     at_ns: u64,
     count: Counts,
@@ -119,6 +119,73 @@ fn usage(h: Host, d: Dir, pid: u64, name: String) -> Result[(String, u64), Strin
     Ok((take rollup, fds))
 }
 
+fn ended(h: Host, pid: u64) -> Result[bool, String] waits {
+    let mut raw = string.new()
+    match std.file.read_string(h.proc, mut raw, "\(pid)/status") {
+        Ok(()) => {},
+        // 3 is ESRCH, a process that ended after its file was opened.
+        Error(Io(NotFound | Other(3))) => return Ok(true),
+        Error(Io(Denied | Exists | Closed | Other(_) | NoSpace) | NotUtf8 | WrongKind(_)) => {
+            return Error("cannot read the state of \(pid)")
+        },
+    }
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if let Some(state) = string.strip_prefix(line, "State:\t") {
+            return Ok(string.starts_with(state, "Z") || string.starts_with(state, "X"))
+        }
+    }
+    Error("missing state of \(pid)")
+}
+
+fn process(h: Host, group: Dir, path: String, pid: u64, mut m: Memory) -> Result[(), String] waits {
+    let d = std.dir.narrow(h.proc, "\(pid)") ?=> |_| "lost process \(pid)"
+    let name = load(d, "comm")?
+    let (take rollup, fds) = usage(h, d, pid, name)?
+    let pss = counter(rollup, "Pss:")?
+    let anon = counter(rollup, "Pss_Anon:")?
+
+    m.pss += pss
+    m.anon_pss += anon
+    m.fds += fds
+    if name == "pack-worker" {
+        m.workers += 1
+        m.pool_pss += pss
+        m.pool_anon += anon
+        m
+            .pool_tasks += list.len(
+            entries(std.dir.narrow(d, "task") ?=> |_| "cannot open packed tasks")?,
+        )
+        m.pool_fds += fds
+        m.pool_current += number(load(group, "memory.current")?)?
+        let stat = load(group, "memory.stat")?
+        m.pool_file += counter(stat, "inactive_file")? + counter(stat, "active_file")?
+        m.pool_limit += number(load(group, "memory.max")?)?
+        m.pool_anon_cg += counter(stat, "anon")?
+        m.pool_kernel += counter(stat, "kernel")?
+        m.pool_kernel_stack += counter(stat, "kernel_stack")?
+        m.pool_pagetables += counter(stat, "pagetables")?
+        m.pool_slab += counter(stat, "slab")?
+        m.pool_sock += counter(stat, "sock")?
+    }
+    list.push(mut m.processes, Process(pid, name: take name, path: clone(path), pss, anon, fds))
+    Ok(())
+}
+
+fn child_census(
+    h: Host,
+    group: Dir,
+    name: String,
+    path: String,
+    mut m: Memory,
+) -> Result[(), String] waits {
+    let child = std.dir.narrow(group, name) ?=> |_| "lost cgroup \(name)"
+    census(h, child, "\(path)/\(name)", mut m)
+}
+
+// A process or group can end between its listing and its reads. It then holds nothing, so
+// whatever was read of it is dropped. An error on one that still exists stands.
 fn census(h: Host, group: Dir, path: String, mut m: Memory) -> Result[(), String] waits {
     let members = load(group, "cgroup.procs")?
     let mut at = 0u64
@@ -128,41 +195,31 @@ fn census(h: Host, group: Dir, path: String, mut m: Memory) -> Result[(), String
             continue
         }
         let pid = number(line)?
-        let d = std.dir.narrow(h.proc, line) ?=> |_| "lost process \(pid)"
-        let name = load(d, "comm")?
-        let (take rollup, fds) = usage(h, d, pid, name)?
-        let pss = counter(rollup, "Pss:")?
-        let anon = counter(rollup, "Pss_Anon:")?
-
-        m.pss += pss
-        m.anon_pss += anon
-        m.fds += fds
-        if name == "pack-worker" {
-            m.workers += 1
-            m.pool_pss += pss
-            m.pool_anon += anon
-            m
-                .pool_tasks += list.len(
-                entries(std.dir.narrow(d, "task") ?=> |_| "cannot open packed tasks")?,
-            )
-            m.pool_fds += fds
-            m.pool_current += number(load(group, "memory.current")?)?
-            let stat = load(group, "memory.stat")?
-            m.pool_file += counter(stat, "inactive_file")? + counter(stat, "active_file")?
-            m.pool_limit += number(load(group, "memory.max")?)?
-            m.pool_anon_cg += counter(stat, "anon")?
-            m.pool_kernel += counter(stat, "kernel")?
-            m.pool_kernel_stack += counter(stat, "kernel_stack")?
-            m.pool_pagetables += counter(stat, "pagetables")?
-            m.pool_slab += counter(stat, "slab")?
-            m.pool_sock += counter(stat, "sock")?
+        let mut grown = clone(m)
+        match process(h, group, path, pid, mut grown) {
+            Ok(()) => {
+                m = take grown
+            },
+            Error(take why) => {
+                if !ended(h, pid)? {
+                    return Error(take why)
+                }
+            },
         }
-        list.push(mut m.processes, Process(pid, name: take name, path: clone(path), pss, anon, fds))
     }
     for e in entries(group)? {
         if let Directory = e.kind {
-            let child = std.dir.narrow(group, e.name) ?=> |_| "lost cgroup \(e.name)"
-            census(h, child, "\(path)/\(e.name)", mut m)?
+            let mut grown = clone(m)
+            match child_census(h, group, e.name, path, mut grown) {
+                Ok(()) => {
+                    m = take grown
+                },
+                Error(take why) => {
+                    let Error(NotFound) = std.dir.narrow(group, e.name) else {
+                        return Error(take why)
+                    }
+                },
+            }
         }
     }
     Ok(())
@@ -407,17 +464,7 @@ fn sample(
             return Error("\(keys[i]) was \(state)")
         }
     }
-    // A worker can leave between the group listing and its process reads.
-    // Retry the whole census. Never fill in missing process costs with zero.
-    let mem = match memory(h) {
-        Ok(take m) => take m,
-        Error(take why) => {
-            if phase != "cooling" {
-                return Error(take why)
-            }
-            memory(h)?
-        }
-    }
+    let mem = memory(h)?
     if count.active + count.idle + count.starting + count.failed == 0
         && mem.workers != 0
         && count.evicted != 0 {

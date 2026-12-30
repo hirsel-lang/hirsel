@@ -26,6 +26,8 @@ only those objects, an empty catalog and new Stores. The unit caps memory at
 The sampler reads every descendant, including the catalog, ingress, launcher,
 Hub and any remaining assembly processes. `mem.jsonl` contains the process list
 with PSS and open descriptor counts, cgroup memory and host state at each cut.
+A process or group that ends between listing and reading counts as gone, with no
+memory. Any other read error fails the row.
 The separate 128 MiB run writes `pool-mem.jsonl` and `pool.json`.
 
 The Hub and packed child adapt the actor-churn App. The child increments a
