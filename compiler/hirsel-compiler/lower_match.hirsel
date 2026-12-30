@@ -736,8 +736,12 @@ fn switch_pays(
     defs: List[u64],
     keys: List[(u64, u64)],
     tests: List[KeyTested],
-    other: TestedWay,
 ) -> bool {
+    let made = tests_made(tests)
+    if made < SWITCHED_SET {
+        return false
+    }
+    let other = tests[list.len(tests) - 1].miss
     let sign = 1u64 << 63
     let mut count = 0u64
     let mut one: Option[TestedWay] = None
@@ -768,15 +772,12 @@ fn switch_pays(
         least = order.min(least, key ^ sign)
         most = order.max(most, key ^ sign)
     }
-    if count < SWITCHED {
-        return false
-    }
-    let made = tests_made(tests)
     let span = order.min(hi - lo, most - least)
     if !several {
-        return span < 64
+        return count >= int.widen(direct.MASKED) && span < 64
     }
     made >= SWITCHED
+        && count >= SWITCHED
         && (
             direct.jump_density(count, span)
                 || made >= int.widen(direct.SEARCHED) && count < 2 * made
@@ -841,6 +842,28 @@ fn tests_in_turn(
         }
     }
     (take tests, take blocks)
+}
+
+// The end of the tests from `from` on that all go one way, on keys that one mask has places for.
+fn set_end(b: ir.Body, defs: List[u64], tests: List[KeyTested], from: u64) -> u64 {
+    let sign = 1u64 << 63
+    let (mut lo, mut hi) = (int.U64_MAX, 0u64)
+    let (mut least, mut most) = (int.U64_MAX, 0u64)
+    for i in from .. list.len(tests) {
+        let keys = tests[i].keys
+        let last: u64 = int.saturating_sub(63, int.widen(int.leading_zeros(keys.mask)))
+        for key in [keys.low, int.wrapping_add(keys.low, int.wrapping_mul(last, keys.step))] {
+            lo = order.min(lo, key)
+            hi = order.max(hi, key)
+            least = order.min(least, key ^ sign)
+            most = order.max(most, key ^ sign)
+        }
+        let near = order.min(hi - lo, most - least) < 64
+        if i > from && (!near || !equal_ways(b, defs, tests[from].hit, tests[i].hit)) {
+            return i
+        }
+    }
+    list.len(tests)
 }
 
 // Each key the tests hold on, in rising order, with the first test that holds on it.
@@ -910,6 +933,53 @@ fn switched_way(
     fresh_edge(mut w, block, [])
 }
 
+// Makes the tests of blocks `blocks` a switch on `keys` at the end of the first.
+fn switch_run(
+    b: ir.Body,
+    mut w: ir.Body,
+    defs: List[u64],
+    tests: List[KeyTested],
+    blocks: List[u64],
+    keys: List[(u64, u64)],
+) {
+    let start = list.len(w.insts)
+    for i in 0u64 .. list.len(blocks) {
+        let mut left_out = PR_NONE
+        if let Choosing(result: v, ..) = tests[i].hit {
+            left_out = defs[ir.value_name(v)]
+        }
+        for from in [blocks[i], tests[i].then] {
+            if from == PR_NONE {
+                continue
+            }
+            let r = b.blocks[from].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if k != left_out {
+                    ir.push(mut w.insts, b.insts[k])
+                    ir.push(mut w.origins, b.origins[k])
+                }
+            }
+        }
+    }
+    let t = blocks[0]
+    w.blocks[t].insts = pk_range(start, list.len(w.insts))
+    let mut made: List[(TestedWay, u64)] = []
+    let otherwise = switched_way(b, mut w, defs, mut made, tests[list.len(tests) - 1].miss)
+    let mut arms: List[ir.Arm] = []
+    for (key, i) in keys {
+        let edge = switched_way(b, mut w, defs, mut made, tests[i].hit)
+        ir.push(mut arms, ir.Arm(key: key, edge: edge))
+    }
+    let first_arm = list.len(w.arms)
+    ir.extend(mut w.arms, arms)
+    w.blocks[t]
+        .term = ir.Switch(
+        value: tests[0].keys.subject,
+        arms: pk_range(first_arm, list.len(w.arms)),
+        otherwise: otherwise,
+    )
+}
+
 // Tests of one word against constants, each made where the one before it failed, as the switch
 // they spell out. The first test that holds decides.
 fn switched_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
@@ -938,53 +1008,32 @@ fn switched_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         if tests_made(tests) < SWITCHED_SET {
             continue
         }
-        let keys = first_holds(tests)
-        let other = tests[list.len(tests) - 1].miss
-        if !switch_pays(b, defs, keys, tests, other) {
-            continue
+        // Tests that are no switch together may still test for sets of keys, one after another.
+        let all = list.len(tests)
+        let mut from = 0u64
+        let mut to = if switch_pays(b, defs, first_holds(tests), tests) {
+            all
+        } else {
+            set_end(b, defs, tests, 0)
         }
-        if option.is_none(view changed) {
-            if !single_words(b) {
-                return None
-            }
-            changed = Some(ir.dup(b))
-        }
-        if let Some(mut w) = changed {
-            let start = list.len(w.insts)
-            for i in 0u64 .. list.len(blocks) {
-                let mut left_out = PR_NONE
-                if let Choosing(result: v, ..) = tests[i].hit {
-                    left_out = defs[ir.value_name(v)]
+        while from < all {
+            let run = list.slice(tests, from, to)
+            let keys = first_holds(run)
+            if switch_pays(b, defs, keys, run) {
+                if option.is_none(view changed) {
+                    if !single_words(b) {
+                        return None
+                    }
+                    changed = Some(ir.dup(b))
                 }
-                for from in [blocks[i], tests[i].then] {
-                    if from == PR_NONE {
-                        continue
-                    }
-                    let r = b.blocks[from].insts
-                    for k in int.widen(r.start) .. ir.end(r) {
-                        if k != left_out {
-                            ir.push(mut w.insts, b.insts[k])
-                            ir.push(mut w.origins, b.origins[k])
-                        }
-                    }
+                if let Some(mut w) = changed {
+                    switch_run(b, mut w, defs, run, list.slice(blocks, from, to), keys)
                 }
             }
-            w.blocks[t].insts = pk_range(start, list.len(w.insts))
-            let mut made: List[(TestedWay, u64)] = []
-            let otherwise = switched_way(b, mut w, defs, mut made, other)
-            let mut arms: List[ir.Arm] = []
-            for (key, i) in keys {
-                let edge = switched_way(b, mut w, defs, mut made, tests[i].hit)
-                ir.push(mut arms, ir.Arm(key: key, edge: edge))
+            from = to
+            if from < all {
+                to = set_end(b, defs, tests, from)
             }
-            let first_arm = list.len(w.arms)
-            ir.extend(mut w.arms, arms)
-            w.blocks[t]
-                .term = ir.Switch(
-                value: first.keys.subject,
-                arms: pk_range(first_arm, list.len(w.arms)),
-                otherwise: otherwise,
-            )
         }
     }
     let done = changed?
