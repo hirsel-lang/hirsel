@@ -405,12 +405,18 @@ pkg fn plan_placed_overwrite(
 }
 
 fn placed_units(place: PointPlace, from: u64) -> u64 noalloc {
-    let mut units = 0u64
-    // A place charges nothing below its leaf.
-    for depth in from .. 4 {
-        units += int.widen(place.charges[depth])
+    let c = place.charges
+    if from == 0 {
+        int.widen(c[0u64]) + int.widen(c[1u64]) + int.widen(c[2u64]) + int.widen(c[3u64])
+    } else if from == 1 {
+        int.widen(c[1u64]) + int.widen(c[2u64]) + int.widen(c[3u64])
+    } else if from == 2 {
+        int.widen(c[2u64]) + int.widen(c[3u64])
+    } else if from == 3 {
+        int.widen(c[3u64])
+    } else {
+        0u64
     }
-    units
 }
 
 /// What `plan_placed_overwrite` would charge for these key-ordered overwrites and how many
@@ -424,7 +430,12 @@ pkg fn placed_cost(
     if root.loose || left.value == 0 {
         return None
     }
-    let units = direct_copy_units(root) + placed_units(left, 0)
+    let lc = left.charges
+    let units = direct_copy_units(root)
+        + int.widen(lc[0u64])
+        + int.widen(lc[1u64])
+        + int.widen(lc[2u64])
+        + int.widen(lc[3u64])
     let depth = page_inline.path_depth(left.path)
     if !pair {
         return Some((8 * units, 2 + depth))
@@ -2183,13 +2194,21 @@ pkg fn overwrite_unshared(
         == Some(true)
 }
 
-scoped type PairWrite {
-    left_stamp: u64,
-    right_stamp: u64,
-    left_value: u64,
-    right_value: u64,
-    first: View[Bytes],
-    second: View[Bytes],
+fn write_leaf_value(mut raw: Bytes, offset: u64, data: Bytes) noalloc {
+    let n = list.len(data)
+    if n == 10 {
+        let lo: u64 = list.word_le(data, 0)
+        let hi: u16 = list.word_le(data, 8)
+        list.set_word_le(mut raw, offset, lo)
+        list.set_word_le(mut raw, offset + 8, hi)
+        return ()
+    }
+    if n == 8 {
+        let w: u64 = list.word_le(data, 0)
+        list.set_word_le(mut raw, offset, w)
+        return ()
+    }
+    page_inline.write_fixed_bytes(mut raw, offset, data)
 }
 
 fn below_unshared(mut page: Page, slot: u64, path: page_inline.RowPath) -> bool {
@@ -2222,17 +2241,86 @@ fn write_below(
             scoped fn(mut child: Page) -> bool {
                 let (next, rest) = page_inline.row_path_step(path)
                 if page_inline.row_path_empty(rest) {
-                    page_inline.write_fixed_bytes(mut child.image.raw, offset, value)
-                } else if !write_below(
-                    mut child,
-                    next,
-                    rest,
-                    int.wrapping_add(stamp, step),
-                    step,
-                    offset,
-                    value,
-                ) {
-                    return false
+                    write_leaf_value(mut child.image.raw, offset, value)
+                } else {
+                    let (leaf_slot, rest2) = page_inline.row_path_step(rest)
+                    if page_inline.row_path_empty(rest2) {
+                        let leaf_stamp = int.wrapping_add(stamp, step)
+                        let leaf_ok = match child.kids[next] {
+                            HotPage(
+                                mut leaf_kid,
+                            ) => arc.with_unique(
+                                mut leaf_kid,
+                                scoped fn(mut leaf: Page) -> bool {
+                                    write_leaf_value(mut leaf.image.raw, offset, value)
+                                    list.set_word_le(mut leaf.image.raw, 8, leaf_stamp)
+                                    true
+                                },
+                            ),
+                            ColdPage(_) => None,
+                        }
+                        if leaf_ok != Some(true) {
+                            return false
+                        }
+                        refresh_branch_edge(mut child.image.raw, next, leaf_stamp)
+                    } else {
+                        let (_, rest3) = page_inline.row_path_step(rest2)
+                        if page_inline.row_path_empty(rest3) {
+                            let br_stamp = int.wrapping_add(stamp, step)
+                            let leaf_stamp = int.wrapping_add(br_stamp, step)
+                            let br_ok = match child.kids[next] {
+                                HotPage(
+                                    mut br_kid,
+                                ) => arc.with_unique(
+                                    mut br_kid,
+                                    scoped fn(mut br: Page) -> bool {
+                                        let leaf_ok = match br.kids[leaf_slot] {
+                                            HotPage(
+                                                mut leaf_kid,
+                                            ) => arc.with_unique(
+                                                mut leaf_kid,
+                                                scoped fn(mut leaf: Page) -> bool {
+                                                    write_leaf_value(
+                                                        mut leaf.image.raw,
+                                                        offset,
+                                                        value,
+                                                    )
+                                                    list.set_word_le(
+                                                        mut leaf.image.raw,
+                                                        8,
+                                                        leaf_stamp,
+                                                    )
+                                                    true
+                                                },
+                                            ),
+                                            ColdPage(_) => None,
+                                        }
+                                        if leaf_ok != Some(true) {
+                                            return false
+                                        }
+                                        refresh_branch_edge(mut br.image.raw, leaf_slot, leaf_stamp)
+                                        list.set_word_le(mut br.image.raw, 8, br_stamp)
+                                        true
+                                    },
+                                ),
+                                ColdPage(_) => None,
+                            }
+                            if br_ok != Some(true) {
+                                return false
+                            }
+                            refresh_branch_edge(mut child.image.raw, next, br_stamp)
+                        } else if !write_below(
+                            mut child,
+                            next,
+                            rest,
+                            int.wrapping_add(stamp, step),
+                            step,
+                            offset,
+                            value,
+                        ) {
+                            return false
+                        }
+                    }
                 }
                 list.set_word_le(mut child.image.raw, 8, stamp)
                 true
@@ -2254,7 +2342,12 @@ fn write_pair_below(
     left: page_inline.RowPath,
     right: page_inline.RowPath,
     stamp: u64,
-    pair: PairWrite,
+    left_stamp: u64,
+    right_stamp: u64,
+    left_value: u64,
+    right_value: u64,
+    first: Bytes,
+    second: Bytes,
 ) -> bool {
     let written = match page.kids[slot] {
         HotPage(mut kid) => arc.with_unique(
@@ -2263,37 +2356,213 @@ fn write_pair_below(
                 let (at, rest) = page_inline.row_path_step(left)
                 let (other, other_rest) = page_inline.row_path_step(right)
                 let done = if page_inline.row_path_empty(rest) {
-                    page_inline.write_fixed_bytes(mut child.image.raw, pair.left_value, pair.first)
-                    page_inline.write_fixed_bytes(
-                        mut child.image.raw,
-                        pair.right_value,
-                        pair.second,
-                    )
+                    write_leaf_value(mut child.image.raw, left_value, first)
+                    write_leaf_value(mut child.image.raw, right_value, second)
                     true
                 } else if at == other {
-                    write_pair_below(mut child, at, rest, other_rest, stamp - 1, pair)
+                    write_pair_below(
+                        mut child,
+                        at,
+                        rest,
+                        other_rest,
+                        stamp - 1,
+                        left_stamp,
+                        right_stamp,
+                        left_value,
+                        right_value,
+                        first,
+                        second,
+                    )
                 } else {
-                    let step = int.wrapping_sub(0u64, 1)
-                    // Proven unshared first, so a refusal leaves both branches untouched.
-                    below_unshared(mut child, other, other_rest)
-                        && write_below(
-                            mut child,
-                            at,
-                            rest,
-                            pair.left_stamp,
-                            step,
-                            pair.left_value,
-                            pair.first,
-                        )
-                        && write_below(
-                            mut child,
-                            other,
-                            other_rest,
-                            pair.right_stamp,
-                            step,
-                            pair.right_value,
-                            pair.second,
-                        )
+                    let (left_leaf_slot, left_tail) = page_inline.row_path_step(rest)
+                    if page_inline.row_path_empty(left_tail) {
+                        let mut left_slot = replace(mut child.kids[at], ColdPage(unlocated(0u64)))
+                        let mut ok = false
+                        if let HotPage(mut left_kid) = left_slot {
+                            if let HotPage(mut right_kid) = child.kids[other] {
+                                ok = arc.with_unique(
+                                    mut left_kid,
+                                    scoped fn(mut left_leaf: Page) -> bool {
+                                        arc.with_unique(
+                                            mut right_kid,
+                                            scoped fn(mut right_leaf: Page) -> bool {
+                                                write_leaf_value(
+                                                    mut left_leaf.image.raw,
+                                                    left_value,
+                                                    first,
+                                                )
+                                                list.set_word_le(
+                                                    mut left_leaf.image.raw,
+                                                    8,
+                                                    left_stamp,
+                                                )
+                                                write_leaf_value(
+                                                    mut right_leaf.image.raw,
+                                                    right_value,
+                                                    second,
+                                                )
+                                                list.set_word_le(
+                                                    mut right_leaf.image.raw,
+                                                    8,
+                                                    right_stamp,
+                                                )
+                                                true
+                                            },
+                                        )
+                                            == Some(true)
+                                    },
+                                )
+                                    == Some(true)
+                            }
+                        }
+                        child.kids[at] = take left_slot
+                        if ok {
+                            refresh_branch_pair(
+                                mut child.image.raw,
+                                at,
+                                left_stamp,
+                                other,
+                                right_stamp,
+                            )
+                        }
+                        ok
+                    } else {
+                        let (_, left_tail2) = page_inline.row_path_step(left_tail)
+                        if page_inline.row_path_empty(left_tail2) {
+                            let (right_leaf_slot, _) = page_inline.row_path_step(other_rest)
+                            let mut left_slot = replace(
+                                mut child.kids[at],
+                                ColdPage(unlocated(0u64)),
+                            )
+                            let mut ok = false
+                            if let HotPage(mut left_br_kid) = left_slot {
+                                if let HotPage(mut right_br_kid) = child.kids[other] {
+                                    ok = arc.with_unique(
+                                        mut left_br_kid,
+                                        scoped fn(mut left_br: Page) -> bool {
+                                            let both = arc.with_unique(
+                                                mut right_br_kid,
+                                                scoped fn(mut right_br: Page) -> bool {
+                                                    let wrote = match left_br.kids[left_leaf_slot] {
+                                                        HotPage(
+                                                            mut left_leaf_kid,
+                                                        ) => match right_br.kids[right_leaf_slot] {
+                                                            HotPage(
+                                                                mut right_leaf_kid,
+                                                            ) => arc.with_unique(
+                                                                mut left_leaf_kid,
+                                                                scoped fn(
+                                                                    mut left_leaf: Page,
+                                                                ) -> bool {
+                                                                    arc.with_unique(
+                                                                        mut right_leaf_kid,
+                                                                        scoped fn(
+                                                                            mut right_leaf: Page,
+                                                                        ) -> bool {
+                                                                            write_leaf_value(
+                                                                                mut left_leaf
+                                                                                    .image
+                                                                                    .raw,
+                                                                                left_value,
+                                                                                first,
+                                                                            )
+                                                                            list.set_word_le(
+                                                                                mut left_leaf
+                                                                                    .image
+                                                                                    .raw,
+                                                                                8,
+                                                                                left_stamp - 1,
+                                                                            )
+                                                                            write_leaf_value(
+                                                                                mut right_leaf
+                                                                                    .image
+                                                                                    .raw,
+                                                                                right_value,
+                                                                                second,
+                                                                            )
+                                                                            list.set_word_le(
+                                                                                mut right_leaf
+                                                                                    .image
+                                                                                    .raw,
+                                                                                8,
+                                                                                right_stamp - 1,
+                                                                            )
+                                                                            true
+                                                                        },
+                                                                    )
+                                                                        == Some(true)
+                                                                },
+                                                            ),
+                                                            ColdPage(_) => None,
+                                                        },
+                                                        ColdPage(_) => None,
+                                                    }
+                                                    if wrote != Some(true) {
+                                                        return false
+                                                    }
+                                                    refresh_branch_edge(
+                                                        mut right_br.image.raw,
+                                                        right_leaf_slot,
+                                                        right_stamp - 1,
+                                                    )
+                                                    list.set_word_le(
+                                                        mut right_br.image.raw,
+                                                        8,
+                                                        right_stamp,
+                                                    )
+                                                    true
+                                                },
+                                            )
+                                            if both != Some(true) {
+                                                return false
+                                            }
+                                            refresh_branch_edge(
+                                                mut left_br.image.raw,
+                                                left_leaf_slot,
+                                                left_stamp - 1,
+                                            )
+                                            list.set_word_le(mut left_br.image.raw, 8, left_stamp)
+                                            true
+                                        },
+                                    )
+                                        == Some(true)
+                                }
+                            }
+                            child.kids[at] = take left_slot
+                            if ok {
+                                refresh_branch_pair(
+                                    mut child.image.raw,
+                                    at,
+                                    left_stamp,
+                                    other,
+                                    right_stamp,
+                                )
+                            }
+                            ok
+                        } else {
+                            let step = int.wrapping_sub(0u64, 1)
+                            // Proven unshared first, so a refusal leaves both branches untouched.
+                            below_unshared(mut child, other, other_rest)
+                                && write_below(
+                                    mut child,
+                                    at,
+                                    rest,
+                                    left_stamp,
+                                    step,
+                                    left_value,
+                                    first,
+                                )
+                                && write_below(
+                                    mut child,
+                                    other,
+                                    other_rest,
+                                    right_stamp,
+                                    step,
+                                    right_value,
+                                    second,
+                                )
+                        }
+                    }
                 }
                 if done {
                     list.set_word_le(mut child.image.raw, 8, stamp)
@@ -2310,6 +2579,89 @@ fn write_pair_below(
     true
 }
 
+pkg fn overwrite_placed_one(
+    mut root: Arc[Page],
+    map_slot: u64,
+    path: page_inline.RowPath,
+    offset: u64,
+    stamp: u64,
+    value: Bytes,
+) -> bool {
+    arc.with_unique(
+        mut root,
+        scoped fn(mut map_page: Page) -> bool {
+            let done = write_below(mut map_page, map_slot, path, stamp + 1, 1, offset, value)
+            if done {
+                list.set_word_le(mut map_page.image.raw, 8, stamp)
+            }
+            done
+        },
+    )
+        == Some(true)
+}
+
+pkg fn overwrite_placed_pair(
+    mut root: Arc[Page],
+    left_map_slot: u64,
+    left_path: page_inline.RowPath,
+    left_value: u64,
+    right_map_slot: u64,
+    right_path: page_inline.RowPath,
+    right_value: u64,
+    stamp: u64,
+    first: Bytes,
+    second: Bytes,
+) -> bool {
+    arc.with_unique(
+        mut root,
+        scoped fn(mut map_page: Page) -> bool {
+            let depth = page_inline.path_depth(left_path)
+            let done = if left_map_slot != right_map_slot {
+                below_unshared(mut map_page, right_map_slot, right_path)
+                    && write_below(
+                        mut map_page,
+                        left_map_slot,
+                        left_path,
+                        stamp + 1,
+                        1,
+                        left_value,
+                        first,
+                    )
+                    && write_below(
+                        mut map_page,
+                        right_map_slot,
+                        right_path,
+                        stamp + 2 + depth,
+                        1,
+                        right_value,
+                        second,
+                    )
+            } else {
+                // Each branch below the fork is stamped leaf first, then the pages they share.
+                let split = depth - page_inline.path_fork(left_path, right_path)
+                write_pair_below(
+                    mut map_page,
+                    left_map_slot,
+                    left_path,
+                    right_path,
+                    stamp + 1 + split + depth,
+                    stamp + split,
+                    stamp + 2 * split,
+                    left_value,
+                    right_value,
+                    first,
+                    second,
+                )
+            }
+            if done {
+                list.set_word_le(mut map_page.image.raw, 8, stamp)
+            }
+            done
+        },
+    )
+        == Some(true)
+}
+
 /// `overwrite_unshared` straight from the places `placed_cost` accepted, with the stamps
 /// `stamp_direct` would give their plan. `right` and `second` count only for a `pair`.
 pkg fn overwrite_placed(
@@ -2321,68 +2673,28 @@ pkg fn overwrite_placed(
     first: Bytes,
     second: Bytes,
 ) -> bool {
-    arc.with_unique(
+    if !pair {
+        return overwrite_placed_one(
+            mut root,
+            int.widen(left.map_slot),
+            left.path,
+            int.widen(left.value),
+            stamp,
+            first,
+        )
+    }
+    overwrite_placed_pair(
         mut root,
-        scoped fn(mut map_page: Page) -> bool {
-            let slot: u64 = int.widen(left.map_slot)
-            let depth = page_inline.path_depth(left.path)
-            let done = if !pair {
-                write_below(
-                    mut map_page,
-                    slot,
-                    left.path,
-                    stamp + 1,
-                    1,
-                    int.widen(left.value),
-                    first,
-                )
-            } else if left.map_slot != right.map_slot {
-                let other: u64 = int.widen(right.map_slot)
-                below_unshared(mut map_page, other, right.path)
-                    && write_below(
-                        mut map_page,
-                        slot,
-                        left.path,
-                        stamp + 1,
-                        1,
-                        int.widen(left.value),
-                        first,
-                    )
-                    && write_below(
-                        mut map_page,
-                        other,
-                        right.path,
-                        stamp + 2 + depth,
-                        1,
-                        int.widen(right.value),
-                        second,
-                    )
-            } else {
-                // Each branch below the fork is stamped leaf first, then the pages they share.
-                let split = depth - page_inline.path_fork(left.path, right.path)
-                write_pair_below(
-                    mut map_page,
-                    slot,
-                    left.path,
-                    right.path,
-                    stamp + 1 + split + depth,
-                    PairWrite(
-                        left_stamp: stamp + split,
-                        right_stamp: stamp + 2 * split,
-                        left_value: int.widen(left.value),
-                        right_value: int.widen(right.value),
-                        first: view first,
-                        second: view second,
-                    ),
-                )
-            }
-            if done {
-                list.set_word_le(mut map_page.image.raw, 8, stamp)
-            }
-            done
-        },
+        int.widen(left.map_slot),
+        left.path,
+        int.widen(left.value),
+        int.widen(right.map_slot),
+        right.path,
+        int.widen(right.value),
+        stamp,
+        first,
+        second,
     )
-        == Some(true)
 }
 
 /// Pages a direct plan edits, counting shared ancestors once.
@@ -2479,6 +2791,38 @@ fn patch_leaf(mut page: Page, run: PatchRun, edge: u64, mut row: u64, source: In
     }
 }
 
+fn refresh_branch_edge(mut raw: Bytes, slot: u64, id: u64) noalloc {
+    let n = u16_at(raw, 2)
+    let at = u16_at(raw, list.len(raw) - 2 * (n - slot))
+    let edge = at + 2 + u16_at(raw, at)
+    let pack: u64 = list.word_le(raw, edge)
+    if pack == 0u64 {
+        list.set_word_le(mut raw, edge + 28, id)
+        return ()
+    }
+    put_ptr(mut raw, edge, unlocated(id))
+}
+
+fn refresh_branch_pair(mut raw: Bytes, slot0: u64, id0: u64, slot1: u64, id1: u64) noalloc {
+    let dir = list.len(raw) - 2 * u16_at(raw, 2)
+    let at0 = u16_at(raw, dir + 2 * slot0)
+    let edge0 = at0 + 2 + u16_at(raw, at0)
+    let pack0: u64 = list.word_le(raw, edge0)
+    if pack0 == 0u64 {
+        list.set_word_le(mut raw, edge0 + 28, id0)
+    } else {
+        put_ptr(mut raw, edge0, unlocated(id0))
+    }
+    let at1 = u16_at(raw, dir + 2 * slot1)
+    let edge1 = at1 + 2 + u16_at(raw, at1)
+    let pack1: u64 = list.word_le(raw, edge1)
+    if pack1 == 0u64 {
+        list.set_word_le(mut raw, edge1 + 28, id1)
+    } else {
+        put_ptr(mut raw, edge1, unlocated(id1))
+    }
+}
+
 fn refresh_patch_edge(mut page: Page, slot: u64, id: u64) noalloc {
     let raw = view page.image.raw
     let fields: u64 = list.word_le(raw, 0)
@@ -2489,8 +2833,8 @@ fn refresh_patch_edge(mut page: Page, slot: u64, id: u64) noalloc {
     } else {
         cell
     }
-    let pack: PackSeq = PackSeq(n: list.word_le(raw, edge))
-    if pack.n == 0 {
+    let pack: u64 = list.word_le(raw, edge)
+    if pack == 0u64 {
         // Nothing but the stamp of an unlocated pointer is set.
         list.set_word_le(mut page.image.raw, edge + 28, id)
         return ()
