@@ -3950,8 +3950,8 @@ cannot be a configuration's version.
 The host records the issuer, incarnation and activation with this choice and
 returns a `Route` for the whole publication.
 
-One publication can be open for a birth. An identical request for the same
-activation returns the same publication, even at the
+One publication can be open for a birth. An identical request returns the
+same publication, also after an upgrade that kept it, and even at the
 [`host.places.published` limit](../launch-settings.md#host-places-published).
 A different permitted choice answers `Exposed(text)` and keeps the open one.
 A new publication with no room answers `HostFull`. Changing a live choice
@@ -3969,16 +3969,21 @@ neither starts a Place nor grants control.
 
 The host asks the ingress to check the authority with `CheckSite` and
 compares the answer with the current publication before reporting it.
-An endpoint is a snapshot. Resolve again after a change of activation.
+An endpoint is a snapshot. A change of activation keeps the `id` and origin of
+a publication that stays open. The host does not tell the holder when a
+publication ends. The holder sees `Private` here.
 
 **Serve and wake.** The Catalog and ingress share one launcher session.
 The host synchronizes open publications with `PublishSite` and withdraws
 invalid ones with `EndSite`. Activation zero awaits genesis. The first
 activation advances that publication if its version serves the selected protocols,
-and withdraws it otherwise. A later change of activation or
-incarnation, retirement or loss of the approved ceiling withdraws it.
-A holder can expose the new activation. Changing which member carries the
-same registration updates the issuer without changing the Place's activation.
+and withdraws it otherwise. A later activation, whether an upgrade or a return
+to an older version, does the same in the transaction that commits it. The
+publication keeps its ID, address and wake choice. A version that lacks a
+selected protocol ends it. So does an `End` recorded before that commit.
+A change of incarnation, retirement or loss of the approved ceiling withdraws
+it too. Changing which member carries the same registration updates the issuer
+without changing the Place's activation.
 
 The Front checks the requested suffix and protocol. It needs a live holder
 at the published activation. If the holder is absent the host rechecks the
@@ -3988,9 +3993,12 @@ birth's publication before answering the seek.
 - With wake enabled, the host requests a [normal start](../../core/programs/runner/RUNNER-SPEC.md#143-waking).
   Without it the request can still join a start already under way.
   `Waking` lets the request wait within its deadline.
-- An activation that replaces a publication answers `Waking` or `Unwakeable`
-  until a holder exposes it. The Front seeks again for the requests that
-  wait when a publication ends.
+- While the ingress moves an open publication to a new activation, the answer is
+  `Waking` or `Unwakeable`. The Front closes the sessions of the old activation
+  and delivers nothing more to it. It seeks again for the requests that wait,
+  and the new version serves them.
+- If an activation ended the publication, the answer is the same until a holder
+  exposes the new version.
 - `Unwakeable`, `HostFull` and `TenantFull` refuse the arrival. If a start
   fails or the launcher has no room, the host releases waiting requests
   immediately. Unavailable service gives HTTP 503 with `Retry-After` before

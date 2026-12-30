@@ -3,6 +3,7 @@ type HeldSite {
     number: u64,
     class: PlacesId,
     publication: u64,
+    activation: u64,
     ending: bool,
 }
 
@@ -98,21 +99,32 @@ fn sites_used(h: Host) -> Result[u64, Refused] waits {
 }
 
 /// Whether an open publication is served now. `NotYet` waits for the first activation or for an
-/// adoption. `Replaced` and `Withdrawn` never serve again, but the holder of a `Replaced` one is
-/// expected to expose the new release of its Place.
+/// adoption. `Replaced` and `Withdrawn` never serve again, but the holder of a `Replaced` one, which
+/// a later activation did not take along, is expected to expose the new release of its Place.
 fn site_standing(
     tx: store.Tx,
     t: Tables,
     class: PlacesId,
     service: BirthService,
 ) -> Result[SiteStanding, Refused] {
+    let Some(group) = st(store.fetch(tx, t.groups, service.birth))? else {
+        return Ok(Withdrawn)
+    }
+    standing_with(tx, t, class, service, group)
+}
+
+/// `site_standing` for the birth's row as `group` gives it, which may not be saved yet.
+fn standing_with(
+    tx: store.Tx,
+    t: Tables,
+    class: PlacesId,
+    service: BirthService,
+    group: GroupRow,
+) -> Result[SiteStanding, Refused] {
     let Some(row) = st(store.fetch(tx, t.place_configs, class))? else {
         return Ok(Withdrawn)
     }
     let Some(hub) = hub_row(tx, t, class, row)? else {
-        return Ok(Withdrawn)
-    }
-    let Some(group) = st(store.fetch(tx, t.groups, service.birth))? else {
         return Ok(Withdrawn)
     }
     for incarnation in [hub.incarnation, group.incarnation] {
@@ -142,6 +154,33 @@ fn site_standing(
             Served
         },
     )
+}
+
+/// Takes the open publication of a Place to the activation that `g` now runs. It stays where it is
+/// if it would not be served there, and the next pass ends it.
+fn carry_publication(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    g: GroupRow,
+) -> Result[(), Refused] {
+    let Some(class) = group_config(g) else {
+        return Ok(())
+    }
+    let key = service_key(class, name)
+    let Some(mut service) = st(store.fetch(tx, t.place_services, key))? else {
+        return Ok(())
+    }
+    if service.state != Open
+        || service.activation == g.activation
+        || option.is_some(unserved(g, service.protocols)) {
+        return Ok(())
+    }
+    service.activation = g.activation
+    match standing_with(tx, t, class, service, g)? {
+        Served => st(store.put(mut tx, t.place_services, key, service)),
+        NotYet | Replaced | Withdrawn => Ok(()),
+    }
 }
 
 fn open_services(h: Host) -> Result[List[(PlacesId, BirthService)], Refused] waits {
@@ -339,7 +378,9 @@ fn settle_sites(
             continue
         }
         if let Some((class, service)) = view wanted {
-            if sites[i].publication == service.publication && same_places(sites[i].class, class) {
+            if sites[i].publication == service.publication
+                && sites[i].activation == service.activation
+                && same_places(sites[i].class, class) {
                 kept = true
                 continue
             }
@@ -362,6 +403,7 @@ fn settle_sites(
                         number,
                         class: clone(class),
                         publication: service.publication,
+                        activation: service.activation,
                         ending: false,
                     ),
                 )
@@ -482,7 +524,7 @@ fn site_sought(
         Ok(None) | Error(_) => false,
     }
     if !awaits_genesis && !site_open(h, birth) {
-        return match site_replaced(h, class, birth) {
+        return match site_awaited(h, class, birth) {
             Ok(false) => Unregistered,
             Ok(true) if place_coming(h, birth) => Waking,
             Ok(true) | Error(_) => Unwakeable,
@@ -500,12 +542,10 @@ fn site_sought(
     }
 }
 
-/// Whether only an upgrade of the Place ended its publication. A request then waits for the next one.
-fn site_replaced(h: Host, class: PlacesId, birth: String) -> Result[bool, Refused] waits {
+/// Whether a request waits for the site: the ingress has yet to take the publication, or an upgrade
+/// ended it and the holder is expected to expose the new release.
+fn site_awaited(h: Host, class: PlacesId, birth: String) -> Result[bool, Refused] waits {
     let Some(service) = birth_service(h, class, birth)? else {
-        return Ok(false)
-    }
-    if service.state != Ended(None) {
         return Ok(false)
     }
     let standing = place_look(
@@ -517,8 +557,9 @@ fn site_replaced(h: Host, class: PlacesId, birth: String) -> Result[bool, Refuse
         ?=> |_| Busy(0u64)
     Ok(
         match standing {
-            Replaced => true,
-            Served | NotYet | Withdrawn => false,
+            Served => service.state == Open,
+            Replaced => service.state == Ended(None),
+            NotYet | Withdrawn => false,
         },
     )
 }
