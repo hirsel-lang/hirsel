@@ -35,7 +35,10 @@ extern Outcome hirsel_core_secret_derive_hkdf_sha256(Word, Word, Buffer *, Buffe
 extern Outcome hirsel_core_secret_aead_seal(Word, Word, Word, uint8_t, Buffer *, Word, Word, Buffer *, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_aead_open(Word, Word, Word, uint8_t, Buffer *, Word, Word, Buffer *, Buffer *, Buffer *, Word);
 extern void hirsel_core_media_drop(Word, Word);
-extern Word __real_hirsel_core_host_clock_gettime(Word, Word *);
+extern Outcome hirsel_core_schedule_import_srtp(Word, Word, Word, Word);
+extern Outcome hirsel_core_schedule_opener(Word, Word, Word, Word);
+extern Outcome hirsel_core_packet_seal(Word, Word, Word, Buffer *, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_packet_open_into(Word, Word, Word, Word, Buffer *, Word, Word, Buffer *, Buffer *, Word);
 extern Word __real_hirsel_core_aes_mode(void);
 extern Word __real_hirsel_core_field_mode(void);
 extern Allocation __real_hirsel_core_alloc(Word, Word, Word, Word, Word, uint8_t, uint8_t);
@@ -157,9 +160,9 @@ Word __wrap_hirsel_core_host_getrandom(uint8_t *p, Word n, Word flags) {
     return n;
 }
 
-// The compared runs see one wall time.
+// The compared runs see one time.
 Word __wrap_hirsel_core_host_clock_gettime(Word which, Word *ts) {
-    if (which) return __real_hirsel_core_host_clock_gettime(which, ts);
+    (void)which;
     ts[0] = 1800000000;
     ts[1] = 0;
     return 0;
@@ -537,10 +540,50 @@ static void mac(Word ctx) {
         key = narrowed(ctx, key, "mac kdf");
         ok(CALL(hirsel_core_secret_hmac_sha512(ctx, key, &data, tag, 0)));
         publish(tag, 64);
+        Word sha1[] = {(Word)&data, (Word)tag};
+        ok(CALL(hirsel_core_host_io(ctx, 236, key, sha1, 1, 0)));
+        publish(tag, 20);
         Word next = ok(CALL(hirsel_core_secret_derive_hkdf_sha256(ctx, key, &salt, &data, 100, &child, 0)));
         hirsel_core_secret_drop(ctx, next);
         hirsel_core_secret_drop(ctx, key);
     }
+}
+
+// AES-CM with HMAC-SHA1-80 over every payload length up to 200. The expected value is the
+// FNV-1a of those packets from OpenSSL's AES-128-CTR and HMAC-SHA1 with the RFC 3711 key
+// derivation. Under Valgrind SHA-1 runs without the CPU's instructions.
+static void srtp(Word ctx) {
+    static uint8_t raw[30], wire[222], back[200];
+    uint8_t roc[4] = {0};
+    Word hash = 0xcbf29ce484222325u, handles[2], ends[2];
+    Buffer extra = {roc, 4, 0};
+    for (Word i = 0; i < 2; i++) {
+        for (Word k = 0; k < 30; k++) raw[k] = k * 7 + 1;
+        secret(raw, 30);
+        Word key = seal(ctx, raw, 30, i ? "srtp_import(receive)" : "srtp_import(send)");
+        handles[i] = ok(CALL(hirsel_core_schedule_import_srtp(ctx, 0, key, 0)));
+    }
+    ends[0] = ok(CALL(hirsel_core_schedule_sealer(ctx, handles[0], 3, 0xcafebabe, 0, 0)));
+    ends[1] = ok(CALL(hirsel_core_schedule_opener(ctx, handles[1], 3, 0)));
+    for (Word n = 0; n <= 200; n++) {
+        for (Word i = 0; i < 12 + n; i++) wire[i] = i * 167 + n;
+        Buffer packet = {wire, 12 + n, sizeof wire}, out = {back, 0, sizeof back};
+        if (n % 25) ok(hirsel_core_packet_seal(ctx, ends[0], n, &packet, 0, 12, &extra, 0));
+        else ok(CALL(hirsel_core_packet_seal(ctx, ends[0], n, &packet, 0, 12, &extra, 0)));
+        assert(packet.len == n + 22);
+        publish(wire + 12, n + 10);
+        for (Word i = 0; i < n + 22; i++) hash = (hash ^ wire[i]) * 0x100000001b3;
+        if (n % 25) continue;
+        ok(CALL(hirsel_core_packet_open_into(ctx, ends[1], 0xcafebabe, n, &packet, 0, 12, &extra, &out, 0)));
+        VALGRIND_MAKE_MEM_DEFINED(back, sizeof back);
+        for (Word i = 0; i < n; i++) assert(back[i] == (uint8_t)((i + 12) * 167 + n));
+        wire[n + 21] ^= 1;
+        out.len = 0;
+        refused(CALL(hirsel_core_packet_open_into(ctx, ends[1], 0xcafebabe, n, &packet, 0, 12, &extra, &out, 0)), 4);
+    }
+    if (hash != 0xa6eb88a9cb48bda6) fprintf(stderr, "srtp: packets hash to %lx\n", hash);
+    assert(hash == 0xa6eb88a9cb48bda6);
+    for (Word i = 0; i < 2; i++) hirsel_core_media_drop(ctx, ends[i]), hirsel_core_media_drop(ctx, handles[i]);
 }
 
 // Mix the key with public bytes through scratch into one child and 32 disclosed bytes.
@@ -627,7 +670,7 @@ static void capture(Word ctx) {
 static const struct { const char *name; void (*run)(Word); } operations[] = {
     {"rsa", rsa}, {"ed25519", ed25519}, {"p256", p256}, {"mldsa65", mldsa65}, {"x25519", x25519},
     {"ecdh p256", ecdh256}, {"ecdh p384", ecdh384}, {"mlkem768", mlkem768}, {"mlkem1024", mlkem1024},
-    {"aead", aead}, {"mac", mac}, {"protected", protected}, {"compare", compare}, {"capture", capture}
+    {"aead", aead}, {"mac", mac}, {"srtp", srtp}, {"protected", protected}, {"compare", compare}, {"capture", capture}
 };
 
 static size_t chosen;
