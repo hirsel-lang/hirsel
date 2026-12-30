@@ -256,10 +256,8 @@ static uint8_t position_server(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
-static void gone(Word ctx, Outcome r) {
-    Word causes = hirsel_core_causes_take(ctx);
-    assert(r.status == 1 && !r.value && !r.error && !r.written && causes);
-    hirsel_core_causes_drop(causes);
+static void gone(Outcome r) {
+    assert(!r.status && !r.value && r.error == 4 && !r.written);
 }
 
 static void served_positions(Word ctx) {
@@ -286,7 +284,7 @@ static void served_positions(Word ctx) {
     assert(file_at(ctx, 178, file, INT64_MAX, 1).error == (5 | (27UL << 32)));
     assert(file_at(ctx, 178, file, far_at, 4097).error == (5 | (5UL << 32)));
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
-    gone(ctx, file_at(ctx, 173, file, 0, 1));
+    gone(file_at(ctx, 173, file, 0, 1));
     file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 2, 0));
     assert(file_at(ctx, 37, file, 0, (Word)&buf).error == 2);
     assert(file_at(ctx, 38, file, 0, (Word)&buf).error == 2);
@@ -535,11 +533,10 @@ static uint8_t close_or_drop(Word ctx, Word *result, Word *input) {
             hirsel_core_hostfile_drop(ctx, file);
         } else {
             Outcome r = hirsel_core_host_op(ctx, 3, file, NULL, 0, 0);
-            if (r.status) gone(ctx, r);
-            else assert(i % 4 == 2 && !r.error);
+            gone(r);
         }
         meet(race);
-        gone(ctx, hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0).outcome);
+        gone(hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0).outcome);
         hirsel_core_hostfile_drop(ctx, file);
     }
     *result = WithdrawRounds;
@@ -606,7 +603,7 @@ static void moved_dirs(Word ctx) {
         Outcome r = hirsel_core_host_stat(ctx, 46, dir, &name, 0, 0).outcome;
         assert(!r.status && r.error == 4);
         hirsel_core_hostfile_drop(ctx, dir);
-        gone(ctx, hirsel_core_host_stat(ctx, 46, dir, &name, 0, 0).outcome);
+        gone(hirsel_core_host_stat(ctx, 46, dir, &name, 0, 0).outcome);
     }
     hirsel_core_hostfile_drop(ctx, reuse.written);
     assert(hirsel_core_test_index_probes(ctx, 4).kind == before);
@@ -779,7 +776,7 @@ static void views(Word ctx) {
     denied(hirsel_core_host_dir_restrict(ctx, plain, 1, 0));
     denied(hirsel_core_host_dir_entry(ctx, 83, none, &app, &buf, 0));
     hirsel_core_hostfile_drop(ctx, plain);
-    denied(hirsel_core_host_dir_restrict(ctx, none, 0, 0));
+    gone(hirsel_core_host_dir_restrict(ctx, none, 0, 0));
 
     Word root = ok(hirsel_core_served_cell(ctx, 5, 160, 15));
     Word task = spawn(ctx, root, views_server);
@@ -805,7 +802,7 @@ static void views(Word ctx) {
     assert(ok(stat.outcome) == 123 && !stat.outcome.kind);
     assert(stat.outcome.written == UINT64_MAX && stat.inode == 4294967297UL);
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
-    gone(ctx, hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0).outcome);
+    gone(hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0).outcome);
     denied(hirsel_core_host_dir_entry(ctx, 214, dir | (1UL << 62), &tmp, &bin, 0));
     ok(hirsel_core_host_dir_entry(ctx, 214, dir, &tmp, &bin, 0));
 
@@ -849,7 +846,7 @@ static void views(Word ctx) {
     ok(hirsel_core_host_op(ctx, 3, other, NULL, 0, 0));
     hirsel_core_hostfile_drop(ctx, child);
     hirsel_core_hostfile_drop(ctx, temp);
-    gone(ctx, hirsel_core_host_dir_restrict(ctx, view, 0, 0));
+    gone(hirsel_core_host_dir_restrict(ctx, view, 0, 0));
     hirsel_core_hostfile_drop(ctx, dir);
     Word value = 0;
     Join j = hirsel_core_join(ctx, task, &value, 1);
@@ -920,7 +917,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     ok(hirsel_core_host_op(ctx, 16, f, NULL, 0, 0));
     ok(hirsel_core_host_op(ctx, 3, f, NULL, 0, 0));
     hirsel_core_hostfile_drop(ctx, f);
-    ok(hirsel_core_host_op(ctx, 3, f, NULL, 0, 0));
+    gone(hirsel_core_host_op(ctx, 3, f, NULL, 0, 0));
     Word ro = dir | (1UL << 62);
     assert(hirsel_core_host_dir_entry(ctx, 14, ro, &tmp, &target, 0).error == 2);
     ok(hirsel_core_host_dir_entry(ctx, 14, dir, &tmp, &target, 0));

@@ -104,9 +104,7 @@ pub fn trigger(mut t: StopTrigger)
   reply. A `Call` dropped without a reply settles its caller as a sealed port does.
 - **Sealing.** Cleaning the `Served` end, or the end of its task, seals the port: every
   queued and later call completes with `Closed` (`Dir`, `Stdout`, `Stderr`) or `Reset`
-  (`Net`), and drops of its handles still succeed. A call issued before the seal keeps
-  that result when the port is then withdrawn (Cell lifetime, below) before its caller
-  resumes. A sealed `Net` port retires its dropped
+  (`Net`), and drops of its handles still succeed. A sealed `Net` port retires its dropped
   `UdpSocket` ids at the seal and later ones at their drop, since no server will take their
   `Released` ([NET-16](net.md#net-16-udp-sockets-and-batches)). `provide.next` returns `None` only at
   quiescence ([FAIL-15](failure.md#fail-15-run-stops)), which belongs to the run and not to
@@ -118,12 +116,13 @@ pub fn trigger(mut t: StopTrigger)
   remain. The port's price, and 32 for each `Dir` id issued, stay charged until the limit
   ends.
 - **Terminal.** `provide.stdout` and `provide.stderr` take the stream's terminal
-  explicitly: `None` is not a terminal, and `Some(size)` is a terminal of that size. Until the
-  port is withdrawn `stdout.is_terminal` and `stderr.is_terminal` on the result return
+  explicitly: `None` is not a terminal, and `Some(size)` is a terminal of that size.
+  `stdout.is_terminal` and `stderr.is_terminal` on the result return
   whether it is `Some`, and `stdout.size` and `stderr.size` return the size, or `None` when
   either dimension is 0 ([Size](../../core/std/api/stdin.md#size)). Both are answered by the
-  capability itself, never queued on the port, and a sealed port still answers them. There
-  is no virtual `Stdin`. A model-world stream answers `false` and `None`.
+  capability itself, never queued on the port, and a sealed port still answers them. Once
+  the port is withdrawn they return `false` and `None`, as a model-world stream does. There
+  is no virtual `Stdin`.
   [`stdin.read_key`](../../core/std/api/stdin.md#reading-one-key) uses the live
   standard input grant (provider operation 217, recipe 424). A nonterminal
   or simulated input refuses it with `NotTerminal`.
@@ -172,13 +171,15 @@ pub fn trigger(mut t: StopTrigger)
   ([MEM-24](budgets.md#mem-24-logical-charges)).
   The charge it still holds is refunded then, not handed over, and its memory is freed
   once no operation in progress uses it. Its capability is plain, so a copy can
-  outlive the limit; every operation through such a copy, a `ClockHand`'s and a
+  outlive the limit. Every operation through a copy of a Clock, Random or Process
+  capability, a `ClockHand`'s and a
   `StopTrigger`'s and a `Stops` value's included, fails at issue with `Bounds`, as an exhausted
   `provide.random_tape` does. A wait parked on the cell when it is withdrawn is readied
   and fails the same way, and an `Until` on a withdrawn clock has passed. A withdrawn port
-  is sealed: every unsettled call, a parked one included, fails its caller with `Bounds`,
-  and so does every later operation through its capability or handles but a close, which
-  succeeds; a parked `provide.next` fails with `Bounds`, and so does every later one. A
+  is sealed: every unsettled call, a parked one included, and every later operation through
+  its capability or handles returns what a sealed port's does (Sealing, above), and
+  `net.denials` then counts nothing. Its server's own `provide.next` fails with `Bounds`,
+  parked or later. A
   `Call` its server already holds is settled: `payload` and `fill` supply nothing and
   `reply` returns `Error(Withdrawn)`. The slot can serve a new port of the same vocabulary.
   The new port has fresh designations even when its server uses the same object IDs, and no

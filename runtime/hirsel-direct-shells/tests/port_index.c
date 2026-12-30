@@ -27,6 +27,7 @@ extern Outcome hirsel_core_port_next(Word, Word, Word);
 extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
 extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
 typedef struct { void *data; Word len, cap; } Buffer;
+extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_call_payload_prefix(Word, Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
@@ -147,10 +148,8 @@ static void withdraw_caller(Word ctx, Word port, Value word) {
     refused(ctx, hirsel_core_call_word(ctx, call, 0, 0));
 }
 
-static void gone(Word ctx, Outcome r) {
-    Word causes = hirsel_core_causes_take(ctx);
-    assert(r.status == 1 && !r.value && !r.error && !r.written && causes);
-    hirsel_core_causes_drop(causes);
+static void gone(Outcome r) {
+    assert(!r.status && !r.value && r.error == 5 && !r.written);
 }
 
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
@@ -197,11 +196,13 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(ok(hirsel_core_port_reply(ctx, ports[1], calls[2], 0, 0, 0, 0, 0, 0, 0, 0)) == 1);
     refused(ctx, hirsel_core_call_word(ctx, calls[2], 0, 0));
     refused(ctx, hirsel_core_poll_port(ctx, UINT64_MAX, 0));
+    char byte;
+    Buffer room = {&byte, 0, 1};
     for (Word k = 0; k < count; ++k) {
         Word i = (k * 37) % count;
         if (i != 1 && i != 3) hirsel_core_drop_call(ctx, calls[i]);
         hirsel_core_socket_drop(ctx, sockets[i]);
-        gone(ctx, hirsel_core_net_split(ctx, sockets[i], 0));
+        gone(hirsel_core_host_recv_bounded(ctx, sockets[i], &room, 1, 0, 0, 0, 0));
         Word notice = ok(hirsel_core_port_next(ctx, ports[i], 0));
         assert(ok(hirsel_core_call_word(ctx, notice, 1, 0)) == i + 1);
         hirsel_core_drop_call(ctx, notice);

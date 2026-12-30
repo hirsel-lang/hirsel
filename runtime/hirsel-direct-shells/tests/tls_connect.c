@@ -248,10 +248,13 @@ static Word narrow_client(Word ctx, Word net, char *pattern, Word port, unsigned
     return ok(hirsel_core_host_io(ctx, 24, net, &rules, 0, 0));
 }
 
-static void gone(Word ctx, Outcome r) {
-    Word causes = hirsel_core_causes_take(ctx);
-    assert(r.status == 1 && !r.value && !r.error && !r.written && causes);
-    hirsel_core_causes_drop(causes);
+static void gone(Outcome r) {
+    assert(!r.status && !r.value && r.error == 5 && !r.written);
+}
+
+static Outcome send_nothing(Word ctx, Word socket) {
+    Buffer none = {0};
+    return hirsel_core_host_send_pair(ctx, socket, &none, &none, 0, 0, 0, 0);
 }
 
 static void check_verified(Word ctx, Word net, Word listener, Word clock, unsigned char *pin) {
@@ -280,7 +283,7 @@ static void check_verified(Word ctx, Word net, Word listener, Word clock, unsign
         assert(!r.status && r.error == verified[i].error);
         if (r.error) {
             assert(!r.value && !args[8] && !args[13] && !args[14] && !args[15] && !args[16]);
-            gone(ctx, hirsel_core_net_split(ctx, a.value, 0));
+            gone(send_nothing(ctx, a.value));
             continue;
         }
         assert(r.value == a.value && r.written == 1 && !memcmp(args + 13, peer, sizeof peer));
@@ -534,8 +537,7 @@ static void check_post_withdrawal_verified_name(Word ctx, Word clock) {
     assert(hirsel_core_test_index_probes(ctx, 3).count == base + 1);
     // Exiting the limit withdraws the port and removes its socket row; the kind-17 writer must outlive it.
     hirsel_core_limit_exit(ctx);
-    Buffer none = {0};
-    gone(ctx, hirsel_core_host_send_pair(ctx, write_half, &none, &none, 0, 0, 0, 0));
+    gone(send_nothing(ctx, write_half));
     named(ctx, write_half, "withdrawn.test");
     hirsel_core_socket_drop(ctx, read_half);
     named(ctx, write_half, "withdrawn.test");
@@ -591,7 +593,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         if (error[i]) {
             assert(!r.value && !r.written);
             for (int j = 9; j < 14; ++j) assert(!request[j]);
-            gone(ctx, hirsel_core_net_split(ctx, socket, 0));
+            gone(send_nothing(ctx, socket));
         } else {
             assert(r.value == socket && r.written == (i == PUBLIC ? 0 : 2));
             Word group = i == PUBLIC ? 0x1d : i == HYBRID ? 0x11ec : 0x202;

@@ -959,7 +959,7 @@ operations), fresh kind-checked ids issued only by a reply, and cross-provider h
 - **Error replies.** A `Failed` or `IoFailed` reply delivers no bytes. It discards whatever
   the server staged, so the caller's buffer is unchanged, and it issues no ids.
 - **An observed Proc.** After a server answers `Ended`, later waits return the cached
-  value locally, subject to cancellation and withdrawal. Each subsequent signal goes to
+  value locally until the port is sealed, subject to cancellation. Each subsequent signal goes to
   the server and delivers its reply. The server receives one release when the Proc drops.
 - **Released.** Dropping a served `Proc` queues `Released(id, Whole)`, and dropping a pipe
   half queues `Released(id, Read)` or `Released(id, Write)`. Each id's release notice is

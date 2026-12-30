@@ -1225,7 +1225,8 @@ The global ELF function `hirsel_core_terminal_query` marks support for
 op 233. A nonterminal returns zero. A terminal returns
 `(1 << 32) | (rows << 16) | cols`, keeping bit 32 even without a size.
 Live queries use the selected output descriptor. Provided streams retain
-their terminal word after the serving port closes. Queries allocate
+their terminal word after the serving port closes, and return zero once
+its limit ends. Queries allocate
 nothing and neither enqueue nor consume requests. A mismatched stream id
 or kind, unsupported mode or nonzero operand returns error 1.
 

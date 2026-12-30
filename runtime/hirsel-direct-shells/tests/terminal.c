@@ -43,13 +43,6 @@ static void check(Word ctx, Word id, Word operand, uint8_t mode, Word value, Wor
     assert(!r.status && !r.kind && !r.written && r.error == error && r.value == value);
 }
 
-static void withdrawn(Word ctx, Word id, uint8_t mode) {
-    Outcome r = hirsel_core_host_io(ctx, 233, id, 0, mode, 7);
-    Word causes = hirsel_core_causes_take(ctx);
-    assert(r.status == 1 && !r.value && !r.error && !r.written && causes);
-    hirsel_core_causes_drop(causes);
-}
-
 static void provided(Word ctx, uint8_t mode, Word word) {
     Outcome (*provide)(Word, Word, Word, Word) =
         mode == 8 ? hirsel_core_provide_stdout : hirsel_core_provide_stderr;
@@ -70,7 +63,7 @@ static void provided(Word ctx, uint8_t mode, Word word) {
     // The next stream can take the freed memory but not the name.
     Outcome next = provide(ctx, 0, sized, 7);
     assert(!next.status && !next.error && next.value != r.value);
-    withdrawn(ctx, r.value, mode);
+    check(ctx, r.value, 0, mode, 0, 0);
     check(ctx, next.value, 0, mode, sized, 0);
 }
 
