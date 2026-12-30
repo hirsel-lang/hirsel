@@ -1,9 +1,16 @@
 # Map index (implementation)
 
-This is an implementation document, not part of the language specification. It fixes how a Map
-stores and finds its entries so that `core.map`, the code the compiler emits for a Map and every
-engine agree on one layout under one normal-form version
-([PROG-10](../spec/programs.md#prog-10-code-addresses)). The language promises only what
+This is an implementation document, not part of the language specification. It states how a Map
+stores and finds its entries. There are two layouts, and a Map never passes between them:
+
+- **Native code** uses the rows and linearly probed buckets under **Native index**. The layout is in
+  `compiler/hirsel-source/plan.hirsel`, the code in `compiler/hirsel-compiler/lower_map.hirsel`.
+- The bodies of `core.map` and packed recipes use the entry slots and control bytes that every
+  section after **Native index** describes, under one normal-form version
+  ([PROG-10](../spec/programs.md#prog-10-code-addresses)). The recipe code is in
+  `compiler/hirsel-compiler/closed_map_index.hirsel`.
+
+The language promises only what
 [SEM-5](../spec/semantics.md#sem-5-maps) and [PROG-11](../spec/programs.md#prog-11-map-index)
 say; everything here may change with a new normal-form version. It moved out of the specification
 on 2026-11-23 (Sam's Spec Q4 = A).
@@ -11,6 +18,36 @@ on 2026-11-23 (Sam's Spec Q4 = A).
 None of it is observable. No value, admission, refund, step, cleanup order or iteration order
 depends on it, on the run's Map key, on the keys derived from it, or on which placement mode a
 Map is in ([SEM-5](../spec/semantics.md#sem-5-maps)).
+
+**Native index.** A native Map is one word, the address of its block. The block is a 48-byte
+header, then `cap` rows, then the buckets. The six header words are the address of the rows, the
+live count, the capacity, the index size, the number of removed rows and the number of used rows.
+The index size is the capacity rounded up to a power of two, at least 4. Its top bit is set while
+the Map is in fast mode. An empty Map without storage is a shared block whose index size is 0.
+
+A row is its key, its value and its hash. The top bit of a stored hash marks a live row. Rows are
+kept in insertion order, which is the iteration order.
+
+There are twice as many buckets as the index size, so at least half are empty. A bucket takes
+4 bytes while the index size is at most 2^23, and 8 bytes above that. With mask = bucket count − 1,
+a bucket holds one of:
+
+| word | meaning |
+|---|---|
+| 0 | empty |
+| mask | removed |
+| any other | the row number plus one in the bits of the mask, and the hash bits above the mask |
+
+A probe starts at bucket hash & mask and goes to the next bucket, wrapping at the end, until it
+finds the key or an empty bucket. It reads a row only when the hash bits in the bucket are the
+key's. An insertion takes the first removed bucket it passed, or else the empty one. Removal writes
+a removed bucket. When the next bucket is empty it writes an empty one instead, and also empties
+the removed buckets just before it. An insertion into a fast Map that walks 128 buckets changes
+the Map to strong hashes, and the index is built again.
+
+For a scalar key, or a `String` or byte key of 8 to 16 bytes, in a fast Map with 4-byte buckets, the
+probe is emitted in place, one bucket at a time. It leaves the walk to the general probe when an
+insertion meets a removed bucket or has gone 8 buckets from its first.
 
 **Carrier.** A Map's carrier is `{data, used, cap}`: the block, the number of initialized entry
 slots, and the capacity. While `cap` is 0 the Map has no block and `used` is 0. Then `data` is not
