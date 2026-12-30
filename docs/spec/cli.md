@@ -2353,11 +2353,15 @@ are:
 | `cat` | Event |
 | --- | --- |
 | `phase` | A phase of the build, on the main thread. |
+| `stage` | One measured interval on the main thread. `args.within` names its parent in `otherData.stages`. |
 | `unit` | A function one thread checked, lowered or compiled. |
 | `pass` | A pass over that function, which `args.unit` names. |
 | `limit` | An instant event. The function in `args.unit` reached the limit the event names. It is empty for a constant evaluated outside any function. |
 
-`args.instructions_u` and `args.bytes` of the first three are the instructions the work took
+Repeated visits to a stage appear separately. Its row in `otherData.stages` combines them.
+Worker totals and stages with only a duration have no interval to put on the timeline.
+
+`args.instructions_u` and `args.bytes` of a `phase`, `unit` or `pass` are the instructions the work took
 and the change in the bytes its thread holds. A `unit` or `pass` is recorded directly for the
 first 512 events of a compile (so short warm edits emit unit events without needing to cross a
 10 ms boundary) and thereafter whenever it crosses a multiple of 10 ms from the start. The
