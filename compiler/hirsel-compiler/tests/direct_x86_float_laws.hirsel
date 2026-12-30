@@ -217,6 +217,14 @@ fn xf_whole(d: bool, mode: u64, v: u64) -> u64 {
         }
 }
 
+// The float an instruction reads through a memory operand, and where its encoding ends. Such a
+// run gives the one word of memory and its address after the thirty-two registers.
+fn xf_mem_read(code: Bytes, pc: u64, xx: u64, bx: u64, regs: List[u64]) -> (u64, u64) {
+    let (addr, end) = xf_mem_addr(code, pc + 1, xf_byte(code, pc), xx, bx, regs)
+    assert(addr == regs[33])
+    (regs[32], end)
+}
+
 fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
     let mut xmm: List[u64] = []
     for r in 0u64 .. 16 {
@@ -247,11 +255,13 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
         }
         let mut w = false
         let mut rx = 0u64
+        let mut xx = 0u64
         let mut bx = 0u64
         let rex = b >= 0x40 && b <= 0x4F
         if rex {
             w = b & 8 != 0
             rx = (b >> 2) & 1
+            xx = (b >> 1) & 1
             bx = b & 1
             pc += 1
             b = xf_byte(code, pc)
@@ -262,6 +272,7 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             rx = (~prefix >> 7) & 1
             if b == 0xC4 {
                 assert(prefix & 31 == 1 || prefix & 31 == 3)
+                xx = (~prefix >> 6) & 1
                 bx = (~prefix >> 5) & 1
                 fields = xf_byte(code, pc + 2)
                 pc += 1
@@ -282,8 +293,14 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             let l = (~fields >> 3) & 15
             let op = xf_byte(code, pc + 2)
             let modrm = xf_byte(code, pc + 3)
-            assert(modrm >= 0xC0)
             let z = rx * 8 + ((modrm >> 3) & 7)
+            if modrm < 0xC0 {
+                assert(fields & 2 == 2)
+                let (v, end) = xf_mem_read(code, pc + 3, xx, bx, regs)
+                c.xmm[z] = xf_lane(d, c.xmm[l], xf_arith(d, op, xf_low(d, c.xmm[l]), xf_low(d, v)))
+                pc = end
+                continue
+            }
             let r = bx * 8 + (modrm & 7)
             c.xmm[z] = if fields & 2 == 2 {
                 xf_lane(d, c.xmm[l], xf_arith(d, op, xf_low(d, c.xmm[l]), xf_low(d, c.xmm[r])))
@@ -314,10 +331,17 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 continue
             }
             let m = xf_byte(code, pc + 2)
-            if m >> 6 != 3 {
-                fail("memory operand at \(pc)")
-            }
             let reg = ((m >> 3) & 7) | (rx << 3)
+            if m >> 6 != 3 {
+                assert(legacy == 0xF2 || legacy == 0xF3, "memory operand at \(pc)")
+                let d = legacy == 0xF2
+                let (v, end) = xf_mem_read(code, pc + 2, xx, bx, regs)
+                c.xmm[
+                    reg
+                ] = xf_lane(d, c.xmm[reg], xf_arith(d, op, xf_low(d, c.xmm[reg]), xf_low(d, v)))
+                pc = end
+                continue
+            }
             let rm = (m & 7) | (bx << 3)
             pc += 3
             if op == 0x28 && legacy == 0 {
@@ -813,6 +837,44 @@ fn x86_scalar_binary_results_preserve_inputs_across_all_aliases() {
                             if k != int.widen(d) {
                                 assert(ran.xmm[k - 16] == regs[k])
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    list.fill(mut regs, 2, 0)
+    let sums = [
+        machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: 0),
+        machine.Sum(base: machine.R13, index: machine.R11, shift: 3, offset: 0),
+        machine.Sum(base: machine.RSI, index: machine.R11, shift: 2, offset: 0x18),
+        machine.Sum(base: machine.R12, index: machine.RDX, shift: 0, offset: 0x1234),
+        machine.Sum(base: machine.NO_REG, index: machine.R10, shift: 3, offset: 0x100),
+    ]
+    for wide in [false, true] {
+        let (six, two) = if wide {
+            (float.to_bits64(6.0), float.to_bits64(2.0))
+        } else {
+            (0x40C00000u64, 0x40000000u64)
+        }
+        for op in [machine.FAdd, machine.FSub, machine.FMul, machine.FDiv] {
+            for x in sums {
+                for (d, l) in [(18u8, 18u8), (18u8, 31u8), (31u8, 19u8), (25u8, machine.R8)] {
+                    for v3 in [false, true] {
+                        for i in 0u64 .. 32 {
+                            regs[i] = 0x10000 * (i + 1)
+                        }
+                        regs[int.widen(l)] = six
+                        regs[32] = two
+                        regs[33] = xf_sum_addr(regs, x)
+                        let (code, starts) = x86_64.float_memory_code(op, wide, d, l, x, v3)
+                        assert(list.len(decoded(code)) == list.len(starts))
+                        assert(list.len(starts) == 1 || !v3 || l < 16)
+                        let ran = xf_run(code, regs)
+                        let got = xf_low(wide, ran.xmm[int.widen(d - 16)])
+                        assert(got == xf_want(op, wide, six, two))
+                        for k in 16u64 .. 32 {
+                            assert(k == int.widen(d) || ran.xmm[k - 16] == regs[k])
                         }
                     }
                 }
