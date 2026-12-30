@@ -1,0 +1,1077 @@
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut bytes_in: Bytes = []
+    std.file.read(d, mut bytes_in, path) ?=> |_| "cannot read \(path)"
+    Ok(take bytes_in)
+}
+
+fn write_text(
+    d: Dir,
+    dir_path: String,
+    file_name: String,
+    text: String,
+) -> Result[(), String] waits {
+    if !string.is_empty(dir_path) {
+        let _ = std.dir.create_dir_all(d, dir_path) ?=> |_| "cannot create dir \(dir_path)"
+        std.file.write(d, "\(dir_path)/\(file_name)", string.as_bytes(text))
+            ?=> |_| "cannot write \(dir_path)/\(file_name)"
+    } else {
+        std.file.write(d, file_name, string.as_bytes(text)) ?=> |_| "cannot write \(file_name)"
+    }
+    Ok(())
+}
+
+fn record_file(mut capture: Bytes, path: String, data: Bytes) {
+    list.put_word_le(mut capture, int.narrow::[u64, u32](string.byte_len(path)))
+    list.append(mut capture, string.as_bytes(path))
+    list.put_word_le(mut capture, int.narrow::[u64, u32](list.len(data)))
+    list.append(mut capture, data)
+}
+
+type LoadedProgram {
+    m: source.syntax.Module,
+    c: check.Checked,
+    selected: u32
+}
+
+fn load_and_check(
+    root: Dir,
+    store: Dir,
+    checkout: Dir,
+    member: String,
+) -> Result[LoadedProgram, String] waits {
+    let mut capture: Bytes = []
+    record_file(mut capture, "hirsel.hdata", read_file(root, "hirsel.hdata")?)
+    let mut standard: Bytes = []
+    for sources in [false, true] {
+        let mut issue: Option[check.ManifestIssue] = None
+        let plan = check.capture_located(
+            capture,
+            member,
+            false,
+            true,
+            true,
+            false,
+            sources,
+            mut issue,
+        )?
+        for path in plan.paths {
+            if let Some(key) = string.strip_prefix(path, "@store/") {
+                let file = "\(string.slice(key, 0, 2))/\(string.slice(key, 2, 64))"
+                record_file(mut capture, path, read_file(store, file)?)
+            } else if string.starts_with(path, "@archive/") {
+                continue
+            } else {
+                record_file(mut capture, path, read_file(root, path)?)
+            }
+        }
+        if plan.standard {
+            let manifest = read_file(checkout, "core/std/hirsel.hdata")?
+            let decoder = read_file(checkout, "compiler/hirsel-guest-eval/data_image.hirsel")?
+            let Some(glue) = string.view_utf8(decoder) else {
+                return Error("invalid decoder source")
+            }
+            record_file(mut standard, "hirsel.hdata", manifest)
+            for (name, path) in check.standard_capture_paths(manifest, glue)? {
+                record_file(mut standard, name, read_file(checkout, path)?)
+            }
+        }
+    }
+    let prior = check.source_reads(false)
+    let mut next = check.source_reads(false)
+    let input = check.member_request_input(prior, mut next, capture, member, standard, false, true)?
+    let mut m = check.read_member(input, 134217728, prior, mut next)
+        ?=> |_| "cannot parse member sources"
+    closed.compact_target(mut m, "x86_64-unknown-linux-gnu") ?=> |_| "cannot bind core.target"
+    let selected = check.member_entry(input, m, true)?
+    let mut c = check.check_entry(mut m, Some(take selected)) ?=> |r| clone(r.message)
+    let mut grants: List[native.Grant] = []
+    for d in input.dirs {
+        list.push(mut grants, native.directory_grant(d))
+    }
+    native.bind_dir_views(mut c, grants)
+    Ok(LoadedProgram(m: take m, c: take c, selected: input.selected))
+}
+
+fn replace_once(haystack: String, needle: String, repl: String) -> String {
+    let hb = string.as_bytes(haystack)
+    let nb = string.as_bytes(needle)
+    let hlen = list.len(hb)
+    let nlen = list.len(nb)
+    if nlen == 0 || nlen > hlen {
+        return clone(haystack)
+    }
+    for i in 0u64 .. hlen - nlen + 1 {
+        if list.starts_with_at(hb, i, nb) {
+            let mut out = clone(string.slice(haystack, 0, i))
+            string.push(mut out, repl)
+            string.push(mut out, string.slice(haystack, i + nlen, hlen))
+            return take out
+        }
+    }
+    clone(haystack)
+}
+
+fn unit_mod_label(m: source.syntax.Module, unit_idx: u32) -> String {
+    let u = view m.units[int.widen(unit_idx)]
+    if list.is_empty(u.module) {
+        return "main"
+    }
+    let mut out = ""
+    for i in 0u64 .. list.len(u.module) {
+        if i > 0 {
+            string.push(mut out, ".")
+        }
+        string.push(mut out, u.module[i])
+    }
+    take out
+}
+
+fn unit_mod_slug(m: source.syntax.Module, unit_idx: u32) -> String {
+    let u = view m.units[int.widen(unit_idx)]
+    if list.is_empty(u.module) {
+        return "main"
+    }
+    let mut out = ""
+    for i in 0u64 .. list.len(u.module) {
+        if i > 0 {
+            string.push(mut out, "_")
+        }
+        string.push(mut out, u.module[i])
+    }
+    take out
+}
+
+fn ln(mut s: String, line: String) {
+    string.push(mut s, line)
+    string.push(mut s, "\n")
+}
+
+fn driver_source(imports: List[String]) -> String {
+    let mut s = ""
+    ln(mut s, "import Hirsel.Model")
+    for imp in imports {
+        ln(mut s, "import \(imp)")
+    }
+    ln(mut s, "")
+    ln(mut s, "open Hirsel.Model")
+    ln(mut s, "")
+    ln(mut s, "def causeName : Cause → String")
+    ln(mut s, "  | .overflow => \"overflow\"")
+    ln(mut s, "  | .bounds => \"bounds\"")
+    ln(mut s, "  | .division => \"division\"")
+    ln(mut s, "  | .unwrap => \"unwrap\"")
+    ln(mut s, "  | .fail => \"fail\"")
+    ln(mut s, "  | .capacity => \"capacity\"")
+    ln(mut s, "")
+    ln(mut s, "def fmtBool (b : Bool) : String := if b then \"true\" else \"false\"")
+    ln(mut s, "")
+    ln(mut s, "def fmtOrder : Order → String")
+    ln(mut s, "  | .less => \"Less\"")
+    ln(mut s, "  | .equal => \"Equal\"")
+    ln(mut s, "  | .greater => \"Greater\"")
+    ln(mut s, "")
+    ln(mut s, "def fmtOpt [ToString α] : Option α → String")
+    ln(mut s, "  | none => \"None\"")
+    ln(mut s, "  | some v => s!\"Some({v})\"")
+    ln(mut s, "")
+    ln(mut s, "def fmtList [ToString α] (xs : List α) : String :=")
+    ln(mut s, "  \"[\" ++ String.intercalate \",\" (xs.map toString) ++ \"]\"")
+    ln(mut s, "")
+    ln(mut s, "def emit (name : String) (idx : Nat) (r : Prog String) : IO Unit :=")
+    ln(mut s, "  match r with")
+    ln(mut s, "  | .ok s => IO.println s!\"CASE {name} {idx} OK:{s}\"")
+    ln(mut s, "  | .error c => IO.println s!\"CASE {name} {idx} ERR:{causeName c}\"")
+    ln(mut s, "")
+    ln(mut s, "def main : IO Unit := do")
+    ln(
+        mut s,
+        "  emit \"scalars.add_u8\" 0 (toString <$> Case_scalars_add_u8.local_prove_corpus_scalars_add_u8 200 55)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.add_u8\" 1 (toString <$> Case_scalars_add_u8.local_prove_corpus_scalars_add_u8 255 1)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.sub_u8\" 0 (toString <$> Case_scalars_sub_u8.local_prove_corpus_scalars_sub_u8 10 10)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.sub_u8\" 1 (toString <$> Case_scalars_sub_u8.local_prove_corpus_scalars_sub_u8 0 1)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.mul_u8\" 0 (toString <$> Case_scalars_mul_u8.local_prove_corpus_scalars_mul_u8 15 17)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.mul_u8\" 1 (toString <$> Case_scalars_mul_u8.local_prove_corpus_scalars_mul_u8 16 16)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_u16\" 0 (toString <$> Case_scalars_div_u16.local_prove_corpus_scalars_div_u16 1000 7)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_u16\" 1 (toString <$> Case_scalars_div_u16.local_prove_corpus_scalars_div_u16 1000 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.rem_u16\" 0 (toString <$> Case_scalars_rem_u16.local_prove_corpus_scalars_rem_u16 1000 7)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.rem_u16\" 1 (toString <$> Case_scalars_rem_u16.local_prove_corpus_scalars_rem_u16 1000 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.add_u32\" 0 (toString <$> Case_scalars_add_u32.local_prove_corpus_scalars_add_u32 4294967294 1)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.add_u32\" 1 (toString <$> Case_scalars_add_u32.local_prove_corpus_scalars_add_u32 4294967295 1)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.sub_u64\" 0 (toString <$> Case_scalars_sub_u64.local_prove_corpus_scalars_sub_u64 100 42)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.sub_u64\" 1 (toString <$> Case_scalars_sub_u64.local_prove_corpus_scalars_sub_u64 42 43)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.arith_i8\" 0 (toString <$> Case_scalars_arith_i8.local_prove_corpus_scalars_arith_i8 (-7) 2)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.arith_i8\" 1 (toString <$> Case_scalars_arith_i8.local_prove_corpus_scalars_arith_i8 (Int8.ofInt (-128)) (-1))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.arith_i8\" 2 (toString <$> Case_scalars_arith_i8.local_prove_corpus_scalars_arith_i8 (Int8.ofInt (-128)) 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.rem_i8\" 0 (toString <$> Case_scalars_rem_i8.local_prove_corpus_scalars_rem_i8 (-7) 2)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.rem_i8\" 1 (toString <$> Case_scalars_rem_i8.local_prove_corpus_scalars_rem_i8 (Int8.ofInt (-128)) (-1))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.rem_i8\" 2 (toString <$> Case_scalars_rem_i8.local_prove_corpus_scalars_rem_i8 (Int8.ofInt (-128)) 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.neg_i8\" 0 (toString <$> Case_scalars_neg_i8.local_prove_corpus_scalars_neg_i8 (-127))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.neg_i8\" 1 (toString <$> Case_scalars_neg_i8.local_prove_corpus_scalars_neg_i8 (Int8.ofInt (-128)))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.add_i16\" 0 (toString <$> Case_scalars_add_i16.local_prove_corpus_scalars_add_i16 (Int16.ofInt (-32768)) 1)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.add_i16\" 1 (toString <$> Case_scalars_add_i16.local_prove_corpus_scalars_add_i16 32767 1)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.mul_i32\" 0 (toString <$> Case_scalars_mul_i32.local_prove_corpus_scalars_mul_i32 (-1000) 2000)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.mul_i32\" 1 (toString <$> Case_scalars_mul_i32.local_prove_corpus_scalars_mul_i32 (Int32.ofInt (-2147483648)) (-1))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_i64\" 0 (toString <$> Case_scalars_div_i64.local_prove_corpus_scalars_div_i64 (Int64.ofInt (-9223372036854775808)) 2)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_i64\" 1 (toString <$> Case_scalars_div_i64.local_prove_corpus_scalars_div_i64 (Int64.ofInt (-9223372036854775808)) (-1))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.rem_i64\" 0 (toString <$> Case_scalars_rem_i64.local_prove_corpus_scalars_rem_i64 (Int64.ofInt (-9223372036854775808)) (-1))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.neg_i64\" 0 (toString <$> Case_scalars_neg_i64.local_prove_corpus_scalars_neg_i64 (Int64.ofInt (-9223372036854775808)))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.min_literals\" 0 (do let (a, b, c, d) ← Case_scalars_min_literals.local_prove_corpus_scalars_min_literals; pure s!\"({a},{b},{c},{d})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.shl_u8\" 0 (toString <$> Case_scalars_shl_u8.local_prove_corpus_scalars_shl_u8 1 7)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.shl_u8\" 1 (toString <$> Case_scalars_shl_u8.local_prove_corpus_scalars_shl_u8 1 8)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.shr_u8\" 0 (toString <$> Case_scalars_shr_u8.local_prove_corpus_scalars_shr_u8 128 7)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.shr_u8\" 1 (toString <$> Case_scalars_shr_u8.local_prove_corpus_scalars_shr_u8 128 8)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.shl_i32\" 0 (toString <$> Case_scalars_shl_i32.local_prove_corpus_scalars_shl_i32 1 31)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.shl_i32\" 1 (toString <$> Case_scalars_shl_i32.local_prove_corpus_scalars_shl_i32 1 32)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.shr_i32\" 0 (toString <$> Case_scalars_shr_i32.local_prove_corpus_scalars_shr_i32 (-8) 2)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.shr_i32\" 1 (toString <$> Case_scalars_shr_i32.local_prove_corpus_scalars_shr_i32 (-8) 32)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.bitwise_u32\" 0 (toString <$> Case_scalars_bitwise_u32.local_prove_corpus_scalars_bitwise_u32 0xF0F0 0x0FF0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.bitwise_i16\" 0 (toString <$> Case_scalars_bitwise_i16.local_prove_corpus_scalars_bitwise_i16 (-123) 456)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.cmp_i8\" 0 (do let (a, b, c, d, e, f) ← Case_scalars_cmp_i8.local_prove_corpus_scalars_cmp_i8 (-5) 3; pure s!\"({fmtBool a},{fmtBool b},{fmtBool c},{fmtBool d},{fmtBool e},{fmtBool f})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.checked_ops_u8\" 0 (do let (a, b, c, d, e) ← Case_scalars_checked_ops_u8.local_prove_corpus_scalars_checked_ops_u8 200 100; pure s!\"({fmtOpt a},{fmtOpt b},{fmtOpt c},{fmtOpt d},{fmtOpt e})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.checked_ops_u8\" 1 (do let (a, b, c, d, e) ← Case_scalars_checked_ops_u8.local_prove_corpus_scalars_checked_ops_u8 10 0; pure s!\"({fmtOpt a},{fmtOpt b},{fmtOpt c},{fmtOpt d},{fmtOpt e})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.checked_ops_i8\" 0 (do let (a, b, c) ← Case_scalars_checked_ops_i8.local_prove_corpus_scalars_checked_ops_i8 (Int8.ofInt (-128)) 7; pure s!\"({fmtOpt a},{fmtOpt b},{fmtOpt c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.checked_ops_i8\" 1 (do let (a, b, c) ← Case_scalars_checked_ops_i8.local_prove_corpus_scalars_checked_ops_i8 (-12) 8; pure s!\"({fmtOpt a},{fmtOpt b},{fmtOpt c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.wrapping_ops_u8\" 0 (do let (a, b, c, d, e, f) ← Case_scalars_wrapping_ops_u8.local_prove_corpus_scalars_wrapping_ops_u8 200 100 9; pure s!\"({a},{b},{c},{d},{e},{f})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.saturating_ops_i8\" 0 (do let (a, b, c) ← Case_scalars_saturating_ops_i8.local_prove_corpus_scalars_saturating_ops_i8 (-100) 50; pure s!\"({a},{b},{c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.saturating_ops_u8\" 0 (do let (a, b, c) ← Case_scalars_saturating_ops_u8.local_prove_corpus_scalars_saturating_ops_u8 200 210; pure s!\"({a},{b},{c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.narrow_i16_to_u8\" 0 (toString <$> Case_scalars_narrow_i16_to_u8.local_prove_corpus_scalars_narrow_i16_to_u8 255)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.narrow_i16_to_u8\" 1 (toString <$> Case_scalars_narrow_i16_to_u8.local_prove_corpus_scalars_narrow_i16_to_u8 (-1))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.narrow_i16_to_u8\" 2 (toString <$> Case_scalars_narrow_i16_to_u8.local_prove_corpus_scalars_narrow_i16_to_u8 256)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.narrow_u16_to_i8\" 0 (toString <$> Case_scalars_narrow_u16_to_i8.local_prove_corpus_scalars_narrow_u16_to_i8 127)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.narrow_u16_to_i8\" 1 (toString <$> Case_scalars_narrow_u16_to_i8.local_prove_corpus_scalars_narrow_u16_to_i8 128)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.try_narrow_i16_to_u8\" 0 (fmtOpt <$> Case_scalars_try_narrow_i16_to_u8.local_prove_corpus_scalars_try_narrow_i16_to_u8 42)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.try_narrow_i16_to_u8\" 1 (fmtOpt <$> Case_scalars_try_narrow_i16_to_u8.local_prove_corpus_scalars_try_narrow_i16_to_u8 (-5))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.truncate_u32_to_u8\" 0 (toString <$> Case_scalars_truncate_u32_to_u8.local_prove_corpus_scalars_truncate_u32_to_u8 0x1234AB)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.widen_i8_to_i64\" 0 (toString <$> Case_scalars_widen_i8_to_i64.local_prove_corpus_scalars_widen_i8_to_i64 (Int8.ofInt (-128)))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.widen_u8_to_i64\" 0 (toString <$> Case_scalars_widen_u8_to_i64.local_prove_corpus_scalars_widen_u8_to_i64 255)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.abs_i8\" 0 (toString <$> Case_scalars_abs_i8.local_prove_corpus_scalars_abs_i8 (-42))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.abs_i8\" 1 (toString <$> Case_scalars_abs_i8.local_prove_corpus_scalars_abs_i8 (Int8.ofInt (-128)))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.unsigned_abs_i8\" 0 (toString <$> Case_scalars_unsigned_abs_i8.local_prove_corpus_scalars_unsigned_abs_i8 (Int8.ofInt (-128)))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_floor_i8\" 0 (toString <$> Case_scalars_div_floor_i8.local_prove_corpus_scalars_div_floor_i8 (-7) 2)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_floor_i8\" 1 (toString <$> Case_scalars_div_floor_i8.local_prove_corpus_scalars_div_floor_i8 (Int8.ofInt (-128)) (-1))",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_floor_i8\" 2 (toString <$> Case_scalars_div_floor_i8.local_prove_corpus_scalars_div_floor_i8 7 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_ceil_i8\" 0 (toString <$> Case_scalars_div_ceil_i8.local_prove_corpus_scalars_div_ceil_i8 7 2)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_ceil_i8\" 1 (toString <$> Case_scalars_div_ceil_i8.local_prove_corpus_scalars_div_ceil_i8 (-7) 2)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.bit_counts_u32\" 0 (do let (a, b, c, d, e) ← Case_scalars_bit_counts_u32.local_prove_corpus_scalars_bit_counts_u32 0x12345678; pure s!\"({a},{b},{c},{d},{e})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.bit_counts_u32\" 1 (do let (a, b, c, d, e) ← Case_scalars_bit_counts_u32.local_prove_corpus_scalars_bit_counts_u32 0; pure s!\"({a},{b},{c},{d},{e})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.ilog2_u32\" 0 (fmtOpt <$> Case_scalars_ilog2_u32.local_prove_corpus_scalars_ilog2_u32 1024)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.ilog2_u32\" 1 (fmtOpt <$> Case_scalars_ilog2_u32.local_prove_corpus_scalars_ilog2_u32 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.rotate_u16\" 0 (do let (a, b) ← Case_scalars_rotate_u16.local_prove_corpus_scalars_rotate_u16 0x1234 4; pure s!\"({a},{b})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.wide_ops_u64\" 0 (do let (hi, lo) ← Case_scalars_wide_ops_u64.local_prove_corpus_scalars_wide_ops_u64 18446744073709551615 2; pure s!\"({hi},{lo})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_wide_u64\" 0 (do match ← Case_scalars_div_wide_u64.local_prove_corpus_scalars_div_wide_u64 1 5 3 with | none => pure \"None\" | some (q, r) => pure s!\"Some(({q},{r}))\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.div_wide_u64\" 1 (do match ← Case_scalars_div_wide_u64.local_prove_corpus_scalars_div_wide_u64 5 0 3 with | none => pure \"None\" | some (q, r) => pure s!\"Some(({q},{r}))\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.carry_borrow_u64\" 0 (do let ((sum, c), (d, b)) ← Case_scalars_carry_borrow_u64.local_prove_corpus_scalars_carry_borrow_u64 18446744073709551615 1 true; pure s!\"(({sum},{fmtBool c}),({d},{fmtBool b}))\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.char_ops\" 0 (do match ← Case_scalars_char_ops.local_prove_corpus_scalars_char_ops 0x20AC with | none => pure \"None\" | some (u, l, b) => pure s!\"Some(({u},{l},{b}))\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.char_ops\" 1 (do match ← Case_scalars_char_ops.local_prove_corpus_scalars_char_ops 0xD800 with | none => pure \"None\" | some (u, l, b) => pure s!\"Some(({u},{l},{b}))\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.order_ops\" 0 (do let (o, mn, mx, cl) ← Case_scalars_order_ops.local_prove_corpus_scalars_order_ops 15 10 0 12; pure s!\"({fmtOrder o},{mn},{mx},{cl})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.order_ops\" 1 (do let (o, mn, mx, cl) ← Case_scalars_order_ops.local_prove_corpus_scalars_order_ops 5 5 10 2; pure s!\"({fmtOrder o},{mn},{mx},{cl})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.short_circuit_and\" 0 (fmtBool <$> Case_scalars_short_circuit_and.local_prove_corpus_scalars_short_circuit_and false 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.short_circuit_and\" 1 (fmtBool <$> Case_scalars_short_circuit_and.local_prove_corpus_scalars_short_circuit_and true 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.short_circuit_or\" 0 (fmtBool <$> Case_scalars_short_circuit_or.local_prove_corpus_scalars_short_circuit_or true 255)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.short_circuit_or\" 1 (fmtBool <$> Case_scalars_short_circuit_or.local_prove_corpus_scalars_short_circuit_or false 255)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.eval_order_args\" 0 (toString <$> Case_scalars_eval_order_args.local_prove_corpus_scalars_eval_order_args 255 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.eval_order_args_rev\" 0 (toString <$> Case_scalars_eval_order_args_rev.local_prove_corpus_scalars_eval_order_args_rev 255 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"scalars.eval_order_binop\" 0 (toString <$> Case_scalars_eval_order_binop.local_prove_corpus_scalars_eval_order_binop 255 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"data.record_order_fields\" 0 (do let p ← Case_data_record_order_fields.local_prove_corpus_data_record_order_fields 255 0; pure s!\"({p.first},{p.second})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"data.record_update_nested\" 0 (do let n ← Case_data_record_update_nested.local_prove_corpus_data_record_update_nested { first := 3, second := 4 } true 5; pure s!\"(({n.pair.first},{n.pair.second}),{fmtBool n.tag})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"data.shape_area\" 0 (toString <$> Case_data_shape_area.local_prove_corpus_data_shape_area (.Rect 4 7))",
+    )
+    ln(
+        mut s,
+        "  emit \"data.shape_area\" 1 (toString <$> Case_data_shape_area.local_prove_corpus_data_shape_area (.Circle 5))",
+    )
+    ln(
+        mut s,
+        "  emit \"data.tree_sum\" 0 (toString <$> Case_data_tree_sum.local_prove_corpus_data_tree_sum (.Branch (.Leaf 3) (.Branch (.Leaf 4) (.Leaf 5))))",
+    )
+    ln(
+        mut s,
+        "  emit \"data.option_result_ops\" 0 (do let (a, b, c, d) ← Case_data_option_result_ops.local_prove_corpus_data_option_result_ops (some 12) (.error 9); pure s!\"({fmtBool a},{fmtBool b},{c},{d})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"data.unwrap_opt\" 0 (toString <$> Case_data_unwrap_opt.local_prove_corpus_data_unwrap_opt none)",
+    )
+    ln(
+        mut s,
+        "  emit \"data.unwrap_res\" 0 (toString <$> Case_data_unwrap_res.local_prove_corpus_data_unwrap_res (.error 3))",
+    )
+    ln(
+        mut s,
+        "  emit \"data.inline_ops\" 0 (toString <$> Case_data_inline_ops.local_prove_corpus_data_inline_ops 10 2 50)",
+    )
+    ln(
+        mut s,
+        "  emit \"data.inline_ops\" 1 (toString <$> Case_data_inline_ops.local_prove_corpus_data_inline_ops 10 4 50)",
+    )
+    ln(
+        mut s,
+        "  emit \"data.assert_and_fail\" 0 (toString <$> Case_data_assert_and_fail.local_prove_corpus_data_assert_and_fail 5)",
+    )
+    ln(
+        mut s,
+        "  emit \"data.assert_and_fail\" 1 (toString <$> Case_data_assert_and_fail.local_prove_corpus_data_assert_and_fail 0)",
+    )
+    ln(
+        mut s,
+        "  emit \"data.assert_and_fail\" 2 (toString <$> Case_data_assert_and_fail.local_prove_corpus_data_assert_and_fail 13)",
+    )
+    ln(
+        mut s,
+        "  emit \"data.cross_module_and_std\" 0 (toString <$> Case_data_cross_module_and_std.local_prove_corpus_data_cross_module_and_std 48 18)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.match_ranges_and_guards\" 0 (toString <$> Case_control_match_ranges_and_guards.local_prove_corpus_control_match_ranges_and_guards (-3) true)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.match_ranges_and_guards\" 1 (toString <$> Case_control_match_ranges_and_guards.local_prove_corpus_control_match_ranges_and_guards (-3) false)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.match_ranges_and_guards\" 2 (toString <$> Case_control_match_ranges_and_guards.local_prove_corpus_control_match_ranges_and_guards 1 false)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.match_ranges_and_guards\" 3 (toString <$> Case_control_match_ranges_and_guards.local_prove_corpus_control_match_ranges_and_guards 6 false)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.match_ranges_and_guards\" 4 (toString <$> Case_control_match_ranges_and_guards.local_prove_corpus_control_match_ranges_and_guards 7 false)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.if_let_and_let_else\" 0 (toString <$> Case_control_if_let_and_let_else.local_prove_corpus_control_if_let_and_let_else none)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.if_let_and_let_else\" 1 (toString <$> Case_control_if_let_and_let_else.local_prove_corpus_control_if_let_and_let_else (some 0))",
+    )
+    ln(
+        mut s,
+        "  emit \"control.if_let_and_let_else\" 2 (toString <$> Case_control_if_let_and_let_else.local_prove_corpus_control_if_let_and_let_else (some 4))",
+    )
+    ln(
+        mut s,
+        "  emit \"control.for_range_and_breaks\" 0 (toString <$> Case_control_for_range_and_breaks.local_prove_corpus_control_for_range_and_breaks 10 5)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.while_and_early_return\" 0 (toString <$> Case_control_while_and_early_return.local_prove_corpus_control_while_and_early_return 10 6)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.while_and_early_return\" 1 (toString <$> Case_control_while_and_early_return.local_prove_corpus_control_while_and_early_return 6 99)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.loop_break_value\" 0 (toString <$> Case_control_loop_break_value.local_prove_corpus_control_loop_break_value 2)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.rec_fact\" 0 (toString <$> Case_control_rec_fact.local_prove_corpus_control_rec_fact 6)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.is_even\" 0 (fmtBool <$> Case_control_is_even.local_prove_corpus_control_is_even 7)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.is_even\" 1 (fmtBool <$> Case_control_is_even.local_prove_corpus_control_is_even 8)",
+    )
+    ln(
+        mut s,
+        "  emit \"control.try_and_try_map\" 0 (do match ← Case_control_try_and_try_map.local_prove_corpus_control_try_and_try_map (.ok 10) (some 5) 0 with | .ok v => pure s!\"Ok({v})\" | .error .BadZero => pure \"Err(BadZero)\" | .error (.BadCode c) => pure s!\"Err(BadCode({c}))\" | .error .FromOpt => pure \"Err(FromOpt)\")",
+    )
+    ln(
+        mut s,
+        "  emit \"control.try_and_try_map\" 1 (do match ← Case_control_try_and_try_map.local_prove_corpus_control_try_and_try_map (.error 7) (some 5) 2 with | .ok v => pure s!\"Ok({v})\" | .error .BadZero => pure \"Err(BadZero)\" | .error (.BadCode c) => pure s!\"Err(BadCode({c}))\" | .error .FromOpt => pure \"Err(FromOpt)\")",
+    )
+    ln(
+        mut s,
+        "  emit \"control.try_and_try_map\" 2 (do match ← Case_control_try_and_try_map.local_prove_corpus_control_try_and_try_map (.ok 10) none 1 with | .ok v => pure s!\"Ok({v})\" | .error .BadZero => pure \"Err(BadZero)\" | .error (.BadCode c) => pure s!\"Err(BadCode({c}))\" | .error .FromOpt => pure \"Err(FromOpt)\")",
+    )
+    ln(
+        mut s,
+        "  emit \"control.mut_param_and_nested_place\" 0 (do let (a, b, c) ← Case_control_mut_param_and_nested_place.local_prove_corpus_control_mut_param_and_nested_place 4 1; pure s!\"({a},{b},{c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"control.mut_param_and_nested_place\" 1 (do let (a, b, c) ← Case_control_mut_param_and_nested_place.local_prove_corpus_control_mut_param_and_nested_place 4 5; pure s!\"({a},{b},{c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_index_and_get\" 0 (do let (g, v) ← Case_seq_list_index_and_get.local_prove_corpus_seq_list_index_and_get [10, 20, 30] 2; pure s!\"({fmtOpt g},{v})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_index_and_get\" 1 (do let (g, v) ← Case_seq_list_index_and_get.local_prove_corpus_seq_list_index_and_get [10, 20, 30] 3; pure s!\"({fmtOpt g},{v})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_mutations\" 0 (fmtList <$> Case_seq_list_mutations.local_prove_corpus_seq_list_mutations [1, 2, 3] 2 4)",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_mutations\" 1 (fmtList <$> Case_seq_list_mutations.local_prove_corpus_seq_list_mutations [1, 2] 5 4)",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_slice_and_copy\" 0 (fmtList <$> Case_seq_list_slice_and_copy.local_prove_corpus_seq_list_slice_and_copy [10, 20, 30, 40] 1 3)",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_slice_and_copy\" 1 (fmtList <$> Case_seq_list_slice_and_copy.local_prove_corpus_seq_list_slice_and_copy [10, 20] 2 2)",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_slice_and_copy\" 2 (fmtList <$> Case_seq_list_slice_and_copy.local_prove_corpus_seq_list_slice_and_copy [10, 20] 2 1)",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_copy_within_edge\" 0 (fmtList <$> Case_seq_list_copy_within_edge.local_prove_corpus_seq_list_copy_within_edge [1, 2, 3, 4, 5] 0 2 3)",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_copy_within_edge\" 1 (fmtList <$> Case_seq_list_copy_within_edge.local_prove_corpus_seq_list_copy_within_edge [1, 2, 3, 4, 5] 2 0 3)",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_copy_within_edge\" 2 (fmtList <$> Case_seq_list_copy_within_edge.local_prove_corpus_seq_list_copy_within_edge [1, 2, 3] 0 1 3)",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.list_swap_truncate_pop\" 0 (do let (p, xs) ← Case_seq_list_swap_truncate_pop.local_prove_corpus_seq_list_swap_truncate_pop [10, 20, 30, 40] 0 3 3; pure s!\"({fmtOpt p},{fmtList xs})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.bytes_words_le_be\" 0 (do let (w16, w32, w64, bs) ← Case_seq_bytes_words_le_be.local_prove_corpus_seq_bytes_words_le_be [1, 2, 3, 4, 5, 6, 7, 8, 9] 1; pure s!\"({w16},{w32},{w64},{fmtList bs})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.bytes_words_le_be\" 1 (do let (w16, w32, w64, bs) ← Case_seq_bytes_words_le_be.local_prove_corpus_seq_bytes_words_le_be [1, 2, 3, 4, 5, 6, 7, 8] 1; pure s!\"({w16},{w32},{w64},{fmtList bs})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.bytes_search_and_cmp\" 0 (do let (o, sw, fb) ← Case_seq_bytes_search_and_cmp.local_prove_corpus_seq_bytes_search_and_cmp [1, 2, 3, 4] [2, 3] 1 0 4 3; pure s!\"({fmtOrder o},{fmtBool sw},{fmtOpt fb})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.bytes_search_and_cmp\" 1 (do let (o, sw, fb) ← Case_seq_bytes_search_and_cmp.local_prove_corpus_seq_bytes_search_and_cmp [1, 2, 3, 4] [2, 3] 1 3 2 3; pure s!\"({fmtOrder o},{fmtBool sw},{fmtOpt fb})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.string_ops\" 0 (do match ← Case_seq_string_ops.local_prove_corpus_seq_string_ops (stringAsBytes \"héllo\") 0 3 6 with | .ok (l, e, sub) => pure s!\"Ok(({l},{fmtBool e},{sub}))\" | .error c => pure s!\"Err({c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.string_ops\" 1 (do match ← Case_seq_string_ops.local_prove_corpus_seq_string_ops (stringAsBytes \"héllo\") 0 2 6 with | .ok (l, e, sub) => pure s!\"Ok(({l},{fmtBool e},{sub}))\" | .error c => pure s!\"Err({c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.string_ops\" 2 (do match ← Case_seq_string_ops.local_prove_corpus_seq_string_ops [0xFF, 0xFE] 0 1 1 with | .ok (l, e, sub) => pure s!\"Ok(({l},{fmtBool e},{sub}))\" | .error c => pure s!\"Err({c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.string_ops\" 3 (do match ← Case_seq_string_ops.local_prove_corpus_seq_string_ops (stringAsBytes \"héllo\") 0 3 99 with | .ok (l, e, sub) => pure s!\"Ok(({l},{fmtBool e},{sub}))\" | .error c => pure s!\"Err({c})\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.string_view_and_into\" 0 (do match ← Case_seq_string_view_and_into.local_prove_corpus_seq_string_view_and_into [65, 66, 67] with | none => pure \"None\" | some (n, bs) => pure s!\"Some(({n},{fmtList bs}))\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.try_reserve_direct\" 0 (do let (r, _) ← Case_seq_try_reserve_direct.local_prove_corpus_seq_try_reserve_direct 16 Refusals.never; match r with | .ok n => pure s!\"Ok({n})\" | .error _ => pure \"Err(Capacity)\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.try_reserve_direct\" 1 (do let (r, _) ← Case_seq_try_reserve_direct.local_prove_corpus_seq_try_reserve_direct 16 Refusals.always; match r with | .ok n => pure s!\"Ok({n})\" | .error _ => pure \"Err(Capacity)\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.try_reserve_direct\" 2 (do let (r, _) ← Case_seq_try_reserve_direct.local_prove_corpus_seq_try_reserve_direct 0 Refusals.always; match r with | .ok n => pure s!\"Ok({n})\" | .error _ => pure \"Err(Capacity)\")",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.try_reserve_transitive\" 0 (do let (b, _) ← Case_seq_try_reserve_transitive.local_prove_corpus_seq_try_reserve_transitive 8 Refusals.never; pure (fmtBool b))",
+    )
+    ln(
+        mut s,
+        "  emit \"seq.try_reserve_transitive\" 1 (do let (b, _) ← Case_seq_try_reserve_transitive.local_prove_corpus_seq_try_reserve_transitive 8 Refusals.always; pure (fmtBool b))",
+    )
+    take s
+}
+
+fn run_corpus(
+    root: Dir,
+    store: Dir,
+    checkout: Dir,
+    out_dir: Dir,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let loaded = load_and_check(root, store, checkout, ".")?
+    let mut imports: List[String] = []
+    let mut translated: u64 = 0
+    for i in 0u64 .. list.len(loaded.m.functions) {
+        let f = view loaded.m.functions[i]
+        if loaded.m.units[int.widen(f.unit)].package != loaded.selected {
+            continue
+        }
+        if f.visibility != source.syntax.PUBLIC {
+            continue
+        }
+        let mod_slug = unit_mod_slug(loaded.m, f.unit)
+        if mod_slug == "main" {
+            continue
+        }
+        if map.contains(loaded.c.function_args, int.narrow(i)) {
+            continue
+        }
+        let fn_name = check.token_text(loaded.m, f.name)
+        let first = prove_translate.translate(loaded.m, loaded.c, i)
+            ?=> |r| "refused \(mod_slug).\(fn_name): [\(r.construct)] \(r.file):\(r.line) \(r.message)"
+        let second = prove_translate.translate(loaded.m, loaded.c, i)
+            ?=> |r| "second pass refused \(mod_slug).\(fn_name): \(r.message)"
+        if first != second {
+            return Error("non-deterministic output on \(mod_slug).\(fn_name)")
+        }
+        let case_id = "\(mod_slug)_\(fn_name)"
+        for gf in first.files {
+            if gf.path == "Hirsel/Program.lean" {
+                write_text(out_dir, "cases/\(case_id)/Hirsel", "Program.lean", gf.text)?
+                let ns = "Case_\(case_id)"
+                let wrapped = replace_once(
+                    replace_once(gf.text, "namespace Hirsel.Program", "namespace \(ns)"),
+                    "end Hirsel.Program", "end \(ns)",
+                )
+                write_text(out_dir, "driver", "\(ns).lean", wrapped)?
+                list.push(mut imports, take ns)
+            } else if gf.path == "Hirsel/Statement.lean" {
+                write_text(out_dir, "cases/\(case_id)/Hirsel", "Statement.lean", gf.text)?
+            }
+        }
+        translated += 1
+    }
+    write_text(out_dir, "driver", "CorpusDriver.lean", driver_source(imports))?
+    let _ = stdout.write(out, "translated \(translated) corpus functions (deterministic)\n")
+    Ok(())
+}
+
+type RefusalBucket {
+    construct: String,
+    count: u64,
+    sample_fn: String,
+    sample_file: String,
+    sample_line: u64,
+    sample_msg: String
+}
+
+fn add_refusal(
+    mut buckets: List[RefusalBucket],
+    take fn_label: String,
+    r: prove_translate.Refusal,
+) {
+    for i in 0u64 .. list.len(buckets) {
+        if buckets[i].construct == r.construct {
+            buckets[i].count += 1
+            return
+        }
+    }
+    list.push(
+        mut buckets,
+        RefusalBucket(
+            construct: clone(r.construct),
+            count: 1,
+            sample_fn: take fn_label,
+            sample_file: clone(r.file),
+            sample_line: r.line,
+            sample_msg: clone(r.message),
+        ),
+    )
+}
+
+fn sort_buckets(mut buckets: List[RefusalBucket]) {
+    let n = list.len(buckets)
+    for i in 0u64 .. n {
+        let mut best = i
+        for j in i + 1 .. n {
+            if buckets[j].count > buckets[best].count
+                || buckets[j].count == buckets[best].count
+                    && order.compare(buckets[j].construct, buckets[best].construct) == Less {
+                best = j
+            }
+        }
+        if best != i {
+            list.swap(mut buckets, i, best)
+        }
+    }
+}
+
+fn run_probe(
+    root: Dir,
+    store: Dir,
+    checkout: Dir,
+    out_dir: Dir,
+    member: String,
+    max_emit: u64,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let loaded = load_and_check(root, store, checkout, member)?
+    let mut total: u64 = 0
+    let mut generic_count: u64 = 0
+    let mut translated: u64 = 0
+    let mut emitted: u64 = 0
+    let mut buckets: List[RefusalBucket] = []
+    for i in 0u64 .. list.len(loaded.m.functions) {
+        let f = view loaded.m.functions[i]
+        if loaded.m.units[int.widen(f.unit)].package != loaded.selected {
+            continue
+        }
+        if map.contains(loaded.c.function_args, int.narrow(i)) {
+            continue
+        }
+        if check.signature_only(f) {
+            continue
+        }
+        if f.generics.len > 0 {
+            generic_count += 1
+            continue
+        }
+        total += 1
+        let mod_lbl = unit_mod_label(loaded.m, f.unit)
+        let fn_name = check.token_text(loaded.m, f.name)
+        let label = "\(mod_lbl).\(fn_name)"
+        match prove_translate.translate(loaded.m, loaded.c, i) {
+            Ok(first) => {
+                let second = prove_translate.translate(loaded.m, loaded.c, i)
+                    ?=> |r| "second pass failed on \(label): \(r.message)"
+                if first != second {
+                    return Error("non-deterministic output on \(label)")
+                }
+                translated += 1
+                if emitted < max_emit {
+                    let slug = "\(emitted)_\(unit_mod_slug(loaded.m, f.unit))_\(fn_name)"
+                    for gf in first.files {
+                        if gf.path == "Hirsel/Program.lean" {
+                            write_text(
+                                out_dir, "probe_\(member)/\(slug)/Hirsel",
+                                "Program.lean",
+                                gf.text,
+                            )?
+                        } else if gf.path == "Hirsel/Statement.lean" {
+                            write_text(
+                                out_dir, "probe_\(member)/\(slug)/Hirsel",
+                                "Statement.lean",
+                                gf.text,
+                            )?
+                        }
+                    }
+                    emitted += 1
+                }
+            },
+            Error(r) => add_refusal(mut buckets, take label, r),
+        }
+    }
+    sort_buckets(mut buckets)
+    let refused = total - translated
+    let mut report = "PROBE \(member): concrete=\(total) generic_skipped=\(generic_count) translated=\(translated) refused=\(refused)\n"
+    for b in buckets {
+        string.push(
+            mut report, "  \(b.construct): \(b.count) (e.g. \(b.sample_fn) @ \(b.sample_file):\(b.sample_line): \(b.sample_msg))\n",
+        )
+    }
+    let _ = stdout.write(out, report)
+    Ok(())
+}
+
+fn split_case_lines(raw: Bytes) -> Result[List[String], String] {
+    let Some(text) = string.view_utf8(raw) else {
+        return Error("non-utf8 output")
+    }
+    let mut lines: List[String] = []
+    let bs = string.as_bytes(text)
+    let n = list.len(bs)
+    let mut start: u64 = 0
+    for i in 0u64 .. n {
+        if bs[i] == 10u8 {
+            let line = clone(string.slice(text, start, i))
+            if string.starts_with(line, "CASE ") {
+                list.push(mut lines, take line)
+            }
+            start = i + 1
+        }
+    }
+    if start < n {
+        let line = clone(string.slice(text, start, n))
+        if string.starts_with(line, "CASE ") {
+            list.push(mut lines, take line)
+        }
+    }
+    Ok(take lines)
+}
+
+fn run_compare(
+    out_dir: Dir,
+    real_path: String,
+    lean_path: String,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let real_lines = split_case_lines(read_file(out_dir, real_path)?)?
+    let lean_lines = split_case_lines(read_file(out_dir, lean_path)?)?
+    let rn = list.len(real_lines)
+    let ln = list.len(lean_lines)
+    let mut mismatches: u64 = 0
+    let common = if rn < ln {
+        rn
+    } else {
+        ln
+    }
+    for i in 0u64 .. common {
+        if real_lines[i] != lean_lines[i] {
+            let _ = stdout.write(
+                out, "MISMATCH #\(i):\n  real: \(real_lines[i])\n  lean: \(lean_lines[i])\n",
+            )
+            mismatches += 1
+        }
+    }
+    if rn != ln {
+        let _ = stdout.write(out, "COUNT MISMATCH: real=\(rn) lean=\(ln)\n")
+        mismatches += 1
+    }
+    if mismatches > 0 {
+        return Error("\(mismatches) mismatches out of \(rn) cases")
+    }
+    let _ = stdout.write(out, "MATCHED \(rn)/\(rn) cases identically\n")
+    Ok(())
+}
+
+fn parse_u64(s: String) -> u64 {
+    let bs = string.as_bytes(s)
+    let mut acc: u64 = 0
+    for b in bs {
+        if b < 48 || b > 57 {
+            return acc
+        }
+        acc = acc * 10 + int.widen(b - 48)
+    }
+    acc
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    store: Dir,
+    checkout: Dir,
+    out_dir: Dir,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if args.len(argv) < 1 {
+        let _ = stderr.write(
+            err,
+            "usage: runner corpus | probe MEMBER [MAX_EMIT] | compare REAL LEAN\n",
+        )
+        return Error(Exit(status: 64))
+    }
+    let cmd = option.unwrap(args.get(argv, 0))
+    let res = if cmd == "corpus" {
+        run_corpus(root, store, checkout, out_dir, out)
+    } else if cmd == "probe" {
+        if args.len(argv) < 2 {
+            Error("probe requires MEMBER")
+        } else {
+            let member = option.unwrap(args.get(argv, 1))
+            let max_emit = if let Some(s) = args.get(argv, 2) {
+                parse_u64(s)
+            } else {
+                0
+            }
+            run_probe(root, store, checkout, out_dir, member, max_emit, out)
+        }
+    } else if cmd == "compare" {
+        if args.len(argv) < 3 {
+            Error("compare requires REAL LEAN")
+        } else {
+            let rp = option.unwrap(args.get(argv, 1))
+            let lp = option.unwrap(args.get(argv, 2))
+            run_compare(out_dir, rp, lp, out)
+        }
+    } else {
+        Error("unknown command: \(cmd)")
+    }
+    match res {
+        Ok(()) => Ok(()),
+        Error(why) => {
+            let _ = stderr.write(err, "prove-runner: \(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

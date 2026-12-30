@@ -1,0 +1,560 @@
+pub type GeneratedFile: key {
+    path: String,
+    text: String
+}
+
+pub type InputType: key =
+    UnitInput
+    | BoolInput
+    | IntInput(bits: u8, signed: bool)
+    | CharInput
+    | StringInput
+    | BytesInput
+    | OrderInput
+    | CapacityInput
+    | ListInput(Box[InputType])
+    | InlineInput(Box[InputType], u64)
+    | OptionInput(Box[InputType])
+    | ResultInput(Box[InputType], Box[InputType])
+    | TupleInput(List[InputType])
+    | RecordInput(name: String, fields: List[(String, InputType)])
+    | SumInput(name: String, variants: List[(String, List[(String, InputType)])])
+
+pub type Translation: key {
+    files: List[GeneratedFile],
+    statement_name: String,
+    proof_name: String,
+    inputs: List[InputType]
+}
+
+pub type Refusal: key {
+    construct: String,
+    file: String,
+    line: u64,
+    message: String
+}
+
+type Plan {
+    rule: u64,
+    functions: List[u64],
+    constants: List[u64],
+    records: List[u32],
+    sums: List[u32],
+    fn_names: Map[u64, String],
+    const_names: Map[u64, String],
+    rec_names: Map[u32, String],
+    sum_names: Map[u32, String],
+    fn_recursive: Map[u64, bool],
+    fn_refusals: Map[u64, bool],
+    fn_sccs: List[List[u64]],
+    type_sccs: List[List[TypeNode]],
+    nested_rec: Map[TypeNode, bool],
+    given_fns: Map[u64, bool]
+}
+
+type TypeNode: plain + key = RecordNode(u32) | SumNode(u32)
+
+pub fn translate(
+    m: source.syntax.Module,
+    c: check.Checked,
+    rule: u64,
+) -> Result[Translation, Refusal] {
+    if rule >= list.len(m.functions) {
+        return Error(Refusal(
+            construct: "rule",
+            file: "",
+            line: 0,
+            message: "rule function index out of range",
+        ))
+    }
+    let mut lines: List[check.FileLines] = []
+    let plan = build_plan(m, c, rule, mut lines)?
+    let mut inputs: List[InputType] = []
+    let sig = view c.signatures[rule]
+    let f = view m.functions[rule]
+    for i in 0u64 .. list.len(sig.params) {
+        let p = m.params[check.low(f.params) + i]
+        if p.mode == source.syntax.MUT {
+            return Error(refuse_token(
+                m,
+                mut lines,
+                p.name,
+                "rule_mut_param",
+                "rule function cannot take a mut parameter",
+            ))
+        }
+        let mut seen: List[u32] = []
+        let desc = describe_input_type(m, c, sig.params[i], mut seen, p.name, mut lines)?
+        list.push(mut inputs, take desc)
+    }
+    let program_text = emit_program(m, c, plan, mut lines)?
+    let (stmt_name, proof_name) = rule_lean_names(m, rule)
+    let statement_text = emit_statement(m, c, plan, stmt_name, mut lines)?
+    Ok(Translation(
+        files: [
+            GeneratedFile(path: "Hirsel/Program.lean", text: take program_text),
+            GeneratedFile(path: "Hirsel/Statement.lean", text: take statement_text),
+        ],
+        statement_name: take stmt_name,
+        proof_name: take proof_name,
+        inputs: take inputs,
+    ))
+}
+
+pub fn translate_by_name(
+    m: source.syntax.Module,
+    c: check.Checked,
+    name: String,
+) -> Result[Translation, Refusal] {
+    for i in 0u64 .. list.len(m.functions) {
+        if check.token_text(m, m.functions[i].name) == name
+            && !map.contains(c.function_args, int.narrow(i)) {
+            return translate(m, c, i)
+        }
+    }
+    Error(Refusal(
+        construct: "rule",
+        file: "",
+        line: 0,
+        message: "rule function not found: \(name)",
+    ))
+}
+
+fn map_str_opt(m: Map[u64, String], k: u64) -> Option[String] {
+    match map.get(m, k) {
+        Some(v) => Some(clone(v)),
+        None => None,
+    }
+}
+
+fn map_str_get(m: Map[u64, String], k: u64, fallback: String) -> String {
+    match map.get(m, k) {
+        Some(v) => clone(v),
+        None => clone(fallback),
+    }
+}
+
+fn map_str_req(m: Map[u64, String], k: u64) -> String {
+    match map.get(m, k) {
+        Some(v) => clone(v),
+        None => "",
+    }
+}
+
+fn map_u32_str_opt(m: Map[u32, String], k: u32) -> Option[String] {
+    match map.get(m, k) {
+        Some(v) => Some(clone(v)),
+        None => None,
+    }
+}
+
+fn map_u32_str_req(m: Map[u32, String], k: u32) -> String {
+    match map.get(m, k) {
+        Some(v) => clone(v),
+        None => "",
+    }
+}
+
+fn map_bool_get(m: Map[u64, bool], k: u64, fallback: bool) -> bool {
+    option.unwrap_or(option.copied(map.get(m, k)), fallback)
+}
+
+fn map_u64_get(m: Map[u64, u64], k: u64, fallback: u64) -> u64 {
+    option.unwrap_or(option.copied(map.get(m, k)), fallback)
+}
+
+fn map_str_u64_get(m: Map[String, u64], k: String, fallback: u64) -> u64 {
+    option.unwrap_or(option.copied(map.get(m, k)), fallback)
+}
+
+fn map_u64s_get(m: Map[u64, List[u64]], k: u64) -> List[u64] {
+    match map.get(m, k) {
+        Some(v) => clone(v),
+        None => [],
+    }
+}
+
+fn is_core_order_sum(m: source.syntax.Module, s_idx: u32) -> bool {
+    let s = view m.sums[int.widen(s_idx)]
+    let u = view m.units[int.widen(s.unit)]
+    u.name == "core" && check.spelled(m, s.name, "Order")
+}
+
+fn refuse_token(
+    m: source.syntax.Module,
+    mut lines: List[check.FileLines],
+    token: u32,
+    construct: String,
+    message: String,
+) -> Refusal {
+    if token == source.syntax.NO_TOKEN || int.widen(token) >= list.len(m.tokens) {
+        return Refusal(construct: clone(construct), file: "", line: 0, message: clone(message))
+    }
+    let offset = source.lex.span_of(m.tokens[int.widen(token)]).start
+    let (file, line, _) = check.source_position(m, mut lines, offset)
+    Refusal(construct: clone(construct), file: take file, line: line, message: clone(message))
+}
+
+fn expr_token(m: source.syntax.Module, e: source.syntax.ExprId) -> u32 {
+    match source.syntax.expr(m, e) {
+        Literal(token: t)
+            | Name(token: t)
+            | Unit(token: t)
+            | Unary(token: t, ..)
+            | Binary(token: t, ..)
+            | Call(token: t, ..)
+            | Index(token: t, ..)
+            | If(token: t, ..)
+            | Block(token: t, ..)
+            | Return(token: t, ..)
+            | Loop(token: t, ..)
+            | While(token: t, ..)
+            | For(token: t, ..)
+            | Interval(token: t, ..)
+            | Break(token: t, ..)
+            | Continue(token: t, ..)
+            | Try(token: t, ..)
+            | TryMap(token: t, ..)
+            | Match(token: t, ..)
+            | Elements(token: t, ..)
+            | Repeat(token: t, ..)
+            | Format(token: t, ..)
+            | Tuple(token: t, ..)
+            | Ascribe(token: t, ..)
+            | Moved(token: t, ..)
+            | Explicit(token: t, ..)
+            | Closure(token: t, ..)
+            | Bound(token: t, ..)
+            | StepBound(token: t, ..)
+            | RegionBlock(token: t, ..)
+            | SizeOf(token: t, ..)
+            | Unset(token: t, ..)
+            | Entered(token: t, ..)
+            | Update(token: t, ..) => t,
+        Field(name: t, ..) => t,
+    }
+}
+
+fn refuse_expr(
+    m: source.syntax.Module,
+    mut lines: List[check.FileLines],
+    e: source.syntax.ExprId,
+    construct: String,
+    message: String,
+) -> Refusal {
+    refuse_token(m, mut lines, expr_token(m, e), construct, message)
+}
+
+fn is_lean_keyword(s: String) -> bool {
+    s == "def"
+        || s == "end"
+        || s == "match"
+        || s == "in"
+        || s == "where"
+        || s == "with"
+        || s == "type"
+        || s == "structure"
+        || s == "inductive"
+        || s == "let"
+        || s == "if"
+        || s == "then"
+        || s == "else"
+        || s == "for"
+        || s == "do"
+        || s == "return"
+        || s == "fun"
+        || s == "mut"
+        || s == "by"
+        || s == "have"
+        || s == "show"
+        || s == "from"
+        || s == "import"
+        || s == "open"
+        || s == "namespace"
+        || s == "section"
+        || s == "variable"
+        || s == "theorem"
+        || s == "lemma"
+        || s == "axiom"
+        || s == "class"
+        || s == "instance"
+        || s == "deriving"
+        || s == "partial"
+        || s == "termination_by"
+        || s == "decreasing_by"
+        || s == "macro"
+        || s == "syntax"
+        || s == "elab"
+        || s == "set_option"
+        || s == "attribute"
+        || s == "private"
+        || s == "protected"
+        || s == "noncomputable"
+        || s == "unsafe"
+        || s == "opaque"
+        || s == "abbrev"
+        || s == "export"
+        || s == "universe"
+        || s == "public"
+        || s == "local"
+        || s == "scoped"
+        || s == "true"
+        || s == "false"
+        || s == "none"
+        || s == "some"
+        || s == "ok"
+        || s == "error"
+        || s == "unit"
+        || s == "self"
+        || s == "break"
+        || s == "continue"
+        || s == "while"
+        || s == "repeat"
+        || s == "unless"
+        || s == "try"
+        || s == "catch"
+        || s == "finally"
+        || s == "throw"
+        || s == "pure"
+        || s == "mutual"
+        || s == "extends"
+        || s == "renaming"
+        || s == "hiding"
+        || s == "exposing"
+        || s == "all"
+        || s == "as"
+        || s == "at"
+        || s == "of"
+        || s == "is"
+        || s == "set"
+        || s == "rec"
+        || s == "nomatch"
+        || s == "nofun"
+        || s == "macro_rules"
+        || s == "infix"
+        || s == "infixl"
+        || s == "infixr"
+        || s == "prefix"
+        || s == "postfix"
+        || s == "notation"
+        || s == "Prop"
+        || s == "Type"
+        || s == "Sort"
+        || s == "List"
+        || s == "Option"
+        || s == "Except"
+        || s == "String"
+        || s == "Bool"
+        || s == "Char"
+        || s == "Unit"
+        || s == "Nat"
+        || s == "Int"
+        || s == "UInt8"
+        || s == "UInt16"
+        || s == "UInt32"
+        || s == "UInt64"
+        || s == "Int8"
+        || s == "Int16"
+        || s == "Int32"
+        || s == "Int64"
+        || s == "Order"
+        || s == "Capacity"
+        || s == "Inline"
+        || s == "Prod"
+        || s == "Sum"
+        || s == "Empty"
+}
+
+fn sanitize_ident(raw: String) -> String {
+    let bs = string.as_bytes(raw)
+    if list.is_empty(bs) {
+        return "_empty"
+    }
+    let mut out: Bytes = []
+    for i in 0u64 .. list.len(bs) {
+        let b = bs[i]
+        let alpha = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95
+        let digit = b >= 48 && b <= 57
+        if i == 0 && digit {
+            list.push(mut out, 95)
+        }
+        if alpha || digit {
+            list.push(mut out, b)
+        } else {
+            list.push(mut out, 95)
+        }
+    }
+    let mut text = result.unwrap(string.from_utf8(take out))
+    if text == "_" {
+        return "_u"
+    }
+    if is_lean_keyword(text) {
+        string.push(mut text, "_")
+    }
+    take text
+}
+
+fn unit_pkg_segment(m: source.syntax.Module, unit_idx: u32) -> String {
+    let u = view m.units[int.widen(unit_idx)]
+    let pkg_id = m.packages[int.widen(u.package)].id
+    if string.is_empty(pkg_id) {
+        "main"
+    } else {
+        sanitize_ident(pkg_id)
+    }
+}
+
+fn unit_mod_segments(m: source.syntax.Module, unit_idx: u32) -> String {
+    let u = view m.units[int.widen(unit_idx)]
+    if list.is_empty(u.module) {
+        return "main"
+    }
+    let mut out = ""
+    for i in 0u64 .. list.len(u.module) {
+        if i > 0 {
+            string.push(mut out, ".")
+        }
+        string.push(mut out, sanitize_ident(u.module[i]))
+    }
+    take out
+}
+
+fn unit_prefix(m: source.syntax.Module, unit_idx: u32) -> String {
+    let u = view m.units[int.widen(unit_idx)]
+    let mut out = unit_pkg_segment(m, unit_idx)
+    if list.is_empty(u.module) {
+        string.push(mut out, "_main")
+    } else {
+        for seg in u.module {
+            string.push(mut out, "_")
+            string.push(mut out, sanitize_ident(seg))
+        }
+    }
+    take out
+}
+
+fn rule_lean_names(m: source.syntax.Module, rule: u64) -> (String, String) {
+    let f = view m.functions[rule]
+    let pkg_seg = unit_pkg_segment(m, f.unit)
+    let mod_seg = unit_mod_segments(m, f.unit)
+    let fn_seg = sanitize_ident(check.token_text(m, f.name))
+    let suffix = "\(pkg_seg).\(mod_seg).\(fn_seg)"
+    ("Hirsel.Statement.\(suffix)", "Hirsel.Proof.\(suffix)")
+}
+
+fn is_given_fn(m: source.syntax.Module, c: check.Checked, f_idx: u64) -> bool {
+    let f = view m.functions[f_idx]
+    if check.token_text(m, f.name) != "given" {
+        return false
+    }
+    let u = view m.units[int.widen(f.unit)]
+    let pkg_id = m.packages[int.widen(u.package)].id
+    let is_std = pkg_id == "std" || pkg_id == "core"
+    let is_prop = list.len(u.module) == 1 && u.module[0] == "prop"
+    if !is_std || !is_prop {
+        return false
+    }
+    let sig = view c.signatures[f_idx]
+    list.len(sig.params) == 1 && sig.params[0] == types.BOOL && sig.result == types.UNIT
+}
+
+fn is_rule_result_type(c: check.Checked, ty: u32) -> bool {
+    if ty == types.BOOL || ty == types.UNIT {
+        return true
+    }
+    if let types.ResultOf(ok: ok, ..) = c.tys[int.widen(ty)] {
+        return ok == types.UNIT
+    }
+    false
+}
+
+fn emit_program(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut lines: List[check.FileLines],
+) -> Result[String, Refusal] {
+    let mut out =
+        "import Hirsel.Model\n\nset_option linter.unusedVariables false\n\nnamespace Hirsel.Program\n\n"
+    for scc in plan.type_sccs {
+        let block = emit_type_scc(m, c, plan, scc, mut lines)?
+        string.push(mut out, block)
+        string.push(mut out, "\n")
+    }
+    for k in plan.constants {
+        let block = emit_constant(m, c, plan, k, mut lines)?
+        string.push(mut out, block)
+        string.push(mut out, "\n")
+    }
+    for scc in plan.fn_sccs {
+        let block = emit_fn_scc(m, c, plan, scc, mut lines)?
+        string.push(mut out, block)
+        string.push(mut out, "\n")
+    }
+    string.push(mut out, "end Hirsel.Program\n")
+    Ok(take out)
+}
+
+fn emit_statement(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    stmt_name: String,
+    mut lines: List[check.FileLines],
+) -> Result[String, Refusal] {
+    let f = view m.functions[plan.rule]
+    let sig = view c.signatures[plan.rule]
+    let fn_name = map_str_req(plan.fn_names, plan.rule)
+    let uses_refusals = map_bool_get(plan.fn_refusals, plan.rule, false)
+    let mut has_mut = false
+    for i in 0u64 .. list.len(sig.params) {
+        if m.params[check.low(f.params) + i].mode == source.syntax.MUT {
+            has_mut = true
+        }
+    }
+    let mut out = "import Hirsel.Model\nimport Hirsel.Program\n\n"
+    string.push(mut out, "def \(stmt_name) : Prop :=\n")
+    let mut param_names: List[String] = []
+    let mut binders = ""
+    let mut wf_hyps = ""
+    for i in 0u64 .. list.len(sig.params) {
+        let p = m.params[check.low(f.params) + i]
+        let pname = "p_\(sanitize_ident(check.token_text(m, p.name)))_\(i)"
+        let pty = lean_type(m, c, plan, sig.params[i], p.name, mut lines)?
+        list.push(mut param_names, clone(pname))
+        string.push(mut binders, " (\(pname) : \(pty))")
+        if type_needs_wf(c, sig.params[i]) {
+            string.push(mut wf_hyps, " Hirsel.Model.wf \(pname) →")
+        }
+    }
+    if uses_refusals {
+        string.push(
+            mut binders,
+            " (h_refuse : Nat → Bool) (h_req : Nat → UInt64) (h_avail : Nat → UInt64)",
+        )
+    }
+    if !string.is_empty(binders) {
+        string.push(mut out, "  ∀\(binders),\(wf_hyps)\n")
+    }
+    let mut call = "Hirsel.Program.\(fn_name)"
+    for pname in param_names {
+        string.push(mut call, " \(pname)")
+    }
+    if uses_refusals {
+        string.push(mut call, " { refuse := h_refuse, req := h_req, avail := h_avail, step := 0 }")
+    }
+    let is_rule = !has_mut && is_rule_result_type(c, sig.result)
+    let holds_fn = if is_rule {
+        if uses_refusals {
+            "Hirsel.Model.HoldsWithRefusals"
+        } else {
+            "Hirsel.Model.Holds"
+        }
+    } else if uses_refusals {
+        "Hirsel.Model.HoldsAnyWithRefusals"
+    } else {
+        "Hirsel.Model.HoldsAny"
+    }
+    string.push(mut out, "    \(holds_fn) (\(call))\n")
+    Ok(take out)
+}
