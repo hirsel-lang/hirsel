@@ -30,6 +30,14 @@ pub type VariantInput: key {
     fields: List[(String, InputType)]
 }
 
+pub type StatementKind: plain + key {
+    // Whether the statement says that the rule holds. One for a function that is not a rule is true
+    // whatever the function returns.
+    rule: bool,
+    // Whether it is about every way in which a reserve can be refused.
+    refusals: bool
+}
+
 pub type Translation: key {
     files: List[GeneratedFile],
     program_name: String,
@@ -37,7 +45,8 @@ pub type Translation: key {
     statement_name: String,
     proof_name: String,
     inputs: List[InputType],
-    result: InputType
+    result: InputType,
+    kind: StatementKind
 }
 
 pub type Refusal: key {
@@ -48,7 +57,6 @@ pub type Refusal: key {
 }
 
 type Plan {
-    rule: u64,
     records: List[u32],
     sums: List[u32],
     names: Map[u64, String],
@@ -82,16 +90,52 @@ pub fn translate(
     c: check.Checked,
     rule: u64,
 ) -> Result[Translation, Refusal] {
-    if rule >= list.len(m.functions) {
-        return Error(Refusal(
-            construct: "rule",
-            file: "",
-            line: 0,
-            message: "rule function index out of range",
-        ))
+    let mut out = translate_together(m, c, [rule])?
+    Ok(option.unwrap(list.pop(mut out)))
+}
+
+// One program with a statement for each of `rules`, so one proof file can prove them all.
+pub fn translate_together(
+    m: source.syntax.Module,
+    c: check.Checked,
+    rules: List[u64],
+) -> Result[List[Translation], Refusal] {
+    for rule in rules {
+        if rule >= list.len(m.functions) {
+            return Error(Refusal(
+                construct: "rule",
+                file: "",
+                line: 0,
+                message: "rule function index out of range",
+            ))
+        }
     }
     let mut lines: List[check.FileLines] = []
-    let plan = build_plan(m, c, rule, mut lines)?
+    let plan = build_plan(m, c, rules, mut lines)?
+    let mut statement_text = "import Hirsel.Model\nimport Hirsel.Program\n\nopen Hirsel.Program\n"
+    let mut out: List[Translation] = []
+    for rule in rules {
+        list.push(mut out, translate_rule(m, c, plan, rule, mut statement_text, mut lines)?)
+    }
+    let program_text = emit_program(m, c, plan, mut lines)?
+    for i in 0u64 .. list.len(out) {
+        out[i]
+            .files = [
+            GeneratedFile(path: "Hirsel/Program.lean", text: clone(program_text)),
+            GeneratedFile(path: "Hirsel/Statement.lean", text: clone(statement_text)),
+        ]
+    }
+    Ok(take out)
+}
+
+fn translate_rule(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    rule: u64,
+    mut statement_text: String,
+    mut lines: List[check.FileLines],
+) -> Result[Translation, Refusal] {
     let mut inputs: List[InputType] = []
     let sig = view c.signatures[rule]
     let f = view m.functions[rule]
@@ -103,19 +147,16 @@ pub fn translate(
     }
     let mut seen: List[u32] = []
     let result = describe_input_type(m, c, plan, sig.result, mut seen, f.name, mut lines)?
-    let program_text = emit_program(m, c, plan, mut lines)?
     let (stmt_name, proof_name) = rule_lean_names(m, rule)
-    let statement_text = emit_statement(m, c, plan, stmt_name, mut lines)?
+    let kind = emit_statement(m, c, plan, rule, stmt_name, mut statement_text, mut lines)?
     Ok(Translation(
-        files: [
-            GeneratedFile(path: "Hirsel/Program.lean", text: take program_text),
-            GeneratedFile(path: "Hirsel/Statement.lean", text: take statement_text),
-        ],
+        files: [],
         program_name: "Hirsel.Program.\(map_str_req(plan.names, rule))",
         statement_name: take stmt_name,
         proof_name: take proof_name,
         inputs: take inputs,
         result: take result,
+        kind: kind,
     ))
 }
 
@@ -438,20 +479,21 @@ fn emit_statement(
     m: source.syntax.Module,
     c: check.Checked,
     plan: Plan,
+    rule: u64,
     stmt_name: String,
+    mut out: String,
     mut lines: List[check.FileLines],
-) -> Result[String, Refusal] {
-    let f = view m.functions[plan.rule]
-    let sig = view c.signatures[plan.rule]
-    let fn_name = map_str_req(plan.names, plan.rule)
-    let uses_refusals = map_bool_get(plan.fn_refusals, plan.rule, false)
+) -> Result[StatementKind, Refusal] {
+    let f = view m.functions[rule]
+    let sig = view c.signatures[rule]
+    let fn_name = map_str_req(plan.names, rule)
+    let uses_refusals = map_bool_get(plan.fn_refusals, rule, false)
     let mut has_mut = false
     for i in 0u64 .. list.len(sig.params) {
         if m.params[check.low(f.params) + i].mode == source.syntax.MUT {
             has_mut = true
         }
     }
-    let mut out = "import Hirsel.Model\nimport Hirsel.Program\n\nopen Hirsel.Program\n\n"
     let mut path = "«"
     for i in 0u64 .. string.byte_len(stmt_name) {
         let part = string.slice(stmt_name, i, i + 1)
@@ -464,13 +506,13 @@ fn emit_statement(
             },
         )
     }
-    string.push(mut out, "def \(path)» : Prop :=\n")
+    string.push(mut out, "\ndef \(path)» : Prop :=\n")
     let mut param_names: List[String] = []
     let mut binders = ""
     let mut wf_hyps = ""
     let mut has_scoped_state = false
     for i in 0u64 .. list.len(sig.params) {
-        if is_scoped_param_stateful(plan, plan.rule, i) {
+        if is_scoped_param_stateful(plan, rule, i) {
             has_scoped_state = true
             string.push(mut binders, " (σ_\(i) : Type)")
         }
@@ -478,7 +520,7 @@ fn emit_statement(
     for i in 0u64 .. list.len(sig.params) {
         let p = m.params[check.low(f.params) + i]
         let pname = "p_\(sanitize_ident(check.token_text(m, p.name)))_\(i)"
-        if is_scoped_param_stateful(plan, plan.rule, i) {
+        if is_scoped_param_stateful(plan, rule, i) {
             let sty = "σ_\(i)"
             let pty = lean_callable_type(
                 m,
@@ -539,5 +581,5 @@ fn emit_statement(
         "Hirsel.Model.HoldsAny (\(call))"
     }
     string.push(mut out, "    \(stmt_expr)\n")
-    Ok(take out)
+    Ok(StatementKind(rule: is_rule, refusals: uses_refusals))
 }
