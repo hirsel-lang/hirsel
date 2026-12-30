@@ -139,7 +139,7 @@ fn pack_touches_slot(loc: machine.Loc, slot: u64) -> bool {
     }
 }
 
-fn sum_may_touch_slot(sum: machine.Sum, slot: u64) -> bool {
+fn sum_may_touch_slot(sum: machine.Sum, width: u8, slot: u64) -> bool {
     if sum.base != machine.RBP {
         return false
     }
@@ -147,7 +147,8 @@ fn sum_may_touch_slot(sum: machine.Sum, slot: u64) -> bool {
         return true
     }
     let want: i64 = 0i64 - 8i64 - int.narrow::[u64, i64](slot)
-    int.widen(sum.offset) == want
+    let from: i64 = int.widen(sum.offset)
+    from < want + 8 && want < from + int.widen(width)
 }
 
 fn touches_slot(p: machine.Plan, o: machine.Op, slot: u64) -> bool {
@@ -162,10 +163,10 @@ fn touches_slot(p: machine.Plan, o: machine.Op, slot: u64) -> bool {
             | machine.CmpSlot(slot: at, ..)
             | machine.CmpSlotImm(slot: at, ..) => at == slot,
         machine.TaskGuard(site: loc, ..) => loc == machine.Slot(slot),
+        machine.LoadAt(at: sum, width: w, ..)
+            | machine.StoreAt(at: sum, width: w, ..) => sum_may_touch_slot(sum, w, slot),
         machine.Address(at: sum, ..)
-            | machine.LoadAt(at: sum, ..)
-            | machine.StoreAt(at: sum, ..)
-            | machine.FloatAt(at: sum, ..) => sum_may_touch_slot(sum, slot),
+            | machine.FloatAt(at: sum, ..) => sum_may_touch_slot(sum, 8, slot),
         machine.Status(..) | machine.KeepStatus => slot == p.status,
         machine.Enter(..)
             | machine.Imm(..)
@@ -221,7 +222,7 @@ fn writes_slot(p: machine.Plan, o: machine.Op, slot: u64) -> bool {
     match o {
         machine.Move(dst: d, ..) => d == machine.Slot(slot),
         machine.MovePack(dst: d, ..) => pack_touches_slot(d, slot),
-        machine.StoreAt(at: sum, ..) => sum_may_touch_slot(sum, slot),
+        machine.StoreAt(at: sum, width: w, ..) => sum_may_touch_slot(sum, w, slot),
         machine.Status(..) | machine.KeepStatus => slot == p.status,
         machine.Enter(..)
             | machine.Imm(..)
@@ -635,6 +636,24 @@ fn save_around(
     take out
 }
 
+fn reach_with(
+    mut ways: List[Option[(u64, bool)]],
+    mut work: List[u64],
+    to: u64,
+    held: u64,
+    saved: bool,
+) {
+    let mut now = (held, saved)
+    if let Some((h, s)) = ways[to] {
+        now = (h & held, s && saved)
+        if now == (h, s) {
+            return
+        }
+    }
+    ways[to] = Some(now)
+    ir.push(mut work, to)
+}
+
 fn verify_rewrite_for(
     p: machine.Plan,
     blocks: List[machine.MBlock],
@@ -647,18 +666,24 @@ fn verify_rewrite_for(
     if n == 0 {
         return true
     }
-    let mut seen: List[bool] = ir.empty_list()
-    let mut in_reg: List[bool] = ir.empty_list()
-    let mut in_slot: List[bool] = ir.empty_list()
-    ir.fill(mut seen, n, false)
-    ir.fill(mut in_reg, n, false)
-    ir.fill(mut in_slot, n, false)
-    seen[0] = true
-    in_reg[0] = true
+    let bit = reg_bit(r)
+    // r10 and r11 are written by operations that don't say so.
+    let copies = ALL_REGS & ~(reg_bit(machine.R10) | reg_bit(machine.R11))
+    // The registers that hold the caller's word on entry to each block reached, and whether the
+    // slot does. A loop that ends in the restore can read the slot into a register before it
+    // turns, and restore from that.
+    let mut ways: List[Option[(u64, bool)]] = ir.empty_list()
+    for _ in 0u64 .. n {
+        ir.push(mut ways, None)
+    }
+    ways[0] = Some((bit, false))
     let mut work: List[u64] = [0]
     while let Some(i) = list.pop(mut work) {
-        let mut reg = in_reg[i]
-        let mut saved = in_slot[i]
+        let Some((held_in, saved_in)) = ways[i] else {
+            continue
+        }
+        let mut held = held_in
+        let mut saved = saved_in
         let ops = view blocks[i].ops
         let mut ended = false
         for j in 0u64 .. list.len(ops) {
@@ -667,107 +692,93 @@ fn verify_rewrite_for(
                     | machine.Term
                     | machine.Expect(..)
                     | machine.Define(..) => continue,
-                machine.Move(
-                    dst: machine.Slot(at),
-                    src: machine.Reg(s),
-                ) if Some(at) == slot && s == r => {
-                    if !reg {
-                        return false
+                machine.Move(dst: d, src: s) => {
+                    let (good, needed) = match s {
+                        machine.Reg(x) => (held & reg_bit(x) != 0, x == r),
+                        machine.Slot(at) => (saved && Some(at) == slot, Some(at) == slot),
                     }
-                    saved = true
-                    continue
-                }
-                machine.Move(
-                    dst: machine.Reg(d),
-                    src: machine.Slot(at),
-                ) if d == r && Some(at) == slot => {
-                    if !saved {
-                        return false
+                    match d {
+                        machine.Slot(at) => if Some(at) == slot {
+                            if needed && !good {
+                                return false
+                            }
+                            saved = good
+                        },
+                        machine.Reg(x) => {
+                            if x == r && needed && !good {
+                                return false
+                            }
+                            held = held & ~reg_bit(x)
+                            if good {
+                                held = held | reg_bit(x) & (bit | copies)
+                            }
+                        }
                     }
-                    reg = true
                     continue
                 }
                 machine.Branch(to: to, ..) | machine.TaskGuard(to: to, ..) => {
                     if let machine.TaskGuard(
                         ..,
-                    ) = ops[j] && (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
+                    ) = ops[
+                        j
+                    ] && (r == machine.R14 || strict_calls && r == machine.R15) && held & bit == 0 {
                         return false
                     }
+                    if let machine.TaskGuard(..) = ops[j] {
+                        held = held & bit
+                    }
                     if to < n {
-                        if !seen[to] {
-                            seen[to] = true
-                            in_reg[to] = reg
-                            in_slot[to] = saved
-                            ir.push(mut work, to)
-                        } else {
-                            let nr = in_reg[to] && reg
-                            let ns = in_slot[to] && saved
-                            if nr != in_reg[to] || ns != in_slot[to] {
-                                in_reg[to] = nr
-                                in_slot[to] = ns
-                                ir.push(mut work, to)
-                            }
-                        }
+                        reach_with(mut ways, mut work, to, held, saved)
                     }
                     continue
                 }
                 machine.Jump(to: to) => {
                     if to < n {
-                        if !seen[to] {
-                            seen[to] = true
-                            in_reg[to] = reg
-                            in_slot[to] = saved
-                            ir.push(mut work, to)
-                        } else {
-                            let nr = in_reg[to] && reg
-                            let ns = in_slot[to] && saved
-                            if nr != in_reg[to] || ns != in_slot[to] {
-                                in_reg[to] = nr
-                                in_slot[to] = ns
-                                ir.push(mut work, to)
-                            }
-                        }
+                        reach_with(mut ways, mut work, to, held, saved)
                     }
                     ended = true
                     break
                 }
                 machine.Ret => {
-                    if !reg {
+                    if held & bit == 0 {
                         return false
                     }
                     ended = true
                     break
                 }
                 machine.Trap => {
-                    if strict_traps && !reg {
+                    if strict_traps && held & bit == 0 {
                         return false
                     }
                     ended = true
                     break
                 }
                 machine.Call(member.Function(_) | member.Runtime(_), _) => {
-                    if (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
+                    if (r == machine.R14 || strict_calls && r == machine.R15) && held & bit == 0 {
                         return false
                     }
+                    held = held & bit
                     continue
                 }
                 machine.Call(..) | machine.Invoke => {
-                    if (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
+                    if (r == machine.R14 || strict_calls && r == machine.R15) && held & bit == 0 {
                         return false
                     }
-                    reg = false
+                    held = 0
                     continue
                 }
                 machine.Charge => {
-                    if r == machine.R14 && !reg {
+                    if r == machine.R14 && held & bit == 0 {
                         return false
                     }
+                    held = held & bit
                     continue
                 }
                 machine.StepOut(..) => {
-                    if (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
+                    if (r == machine.R14 || strict_calls && r == machine.R15) && held & bit == 0 {
                         return false
                     }
+                    held = held & bit
                     continue
                 }
                 machine.Enter(..)
@@ -844,26 +855,14 @@ fn verify_rewrite_for(
                 saved = false
             }
             let (_, writes) = kept_effect(p, ops, j, r)
+            let (_, clobbered) = reg_effect(p, ops, j)
+            held = held & (bit | ~clobbered)
             if writes {
-                reg = false
+                held = held & ~bit
             }
         }
         if !ended && i + 1 < n {
-            let to = i + 1
-            if !seen[to] {
-                seen[to] = true
-                in_reg[to] = reg
-                in_slot[to] = saved
-                ir.push(mut work, to)
-            } else {
-                let nr = in_reg[to] && reg
-                let ns = in_slot[to] && saved
-                if nr != in_reg[to] || ns != in_slot[to] {
-                    in_reg[to] = nr
-                    in_slot[to] = ns
-                    ir.push(mut work, to)
-                }
-            }
+            reach_with(mut ways, mut work, i + 1, held, saved)
         }
     }
     true
