@@ -1438,81 +1438,6 @@ fn wire_queue_control_with_limit(b: Bytes, tag: u32, wants_max: u64) -> Result[(
     wire_counted_tail(b, at + 1u64, QUEUE_PENDING_BYTES, QUEUE_PENDING_MAX)
 }
 
-fn wire_read_call(b: Bytes, count: u64, first: StartSpan) -> Result[Frame, u16] {
-    let mut items: List[CallStart] = list.with_capacity(count)
-    let mut next = first.end
-    for i in 0u64 .. count {
-        let span = if i == 0u64 {
-            first
-        } else {
-            wire_call_item(b, mut next)?
-        }
-        let trace = if span.end == span.hi + 4u64 {
-            None
-        } else {
-            let codec: std.codec.Codec[std.telemetry.Context] = std.codec.of()
-            Some(std.codec.decode(codec, list.slice(b, span.hi + 4u64, span.end)) ?=> |_| 1007u16)
-        }
-        let position: u64 = list.word_le(b, span.lo - 20u64)
-        let deadline_ms: u32 = list.word_le(b, span.lo - 8u64)
-        let arg = clone(list.slice(b, span.lo, span.hi))
-        let slot = span.slot
-        let item = match span.tag {
-            0u32 => {
-                let stream = store.StreamId(
-                    t: list.word_le(b, span.key_lo),
-                    n: list.word_le(b, span.key_lo + 8u64),
-                )
-                StreamStart(
-                    span.declared,
-                    CallItem(stream, p: position, slot, deadline_ms, arg: take arg, trace),
-                )
-            },
-            1u32 => LocalStart(
-                span.declared,
-                LocalItem(id: position, slot, deadline_ms, arg: take arg, trace),
-            ),
-            _ => {
-                let queued = QueueCallItem(
-                    handle: list.word_le(b, span.key_lo - 20u64),
-                    epoch: list.word_le(b, span.key_lo - 12u64),
-                    key: clone(list.slice(b, span.key_lo, span.key_hi)),
-                    position,
-                    slot,
-                    deadline_ms,
-                    arg: take arg,
-                    trace,
-                )
-                if span.tag == 2u32 {
-                    NumberedStart(span.declared, take queued)
-                } else {
-                    OnceStart(span.declared, take queued)
-                }
-            },
-        }
-        list.push(mut items, take item)
-    }
-    let n: u32 = list.word_le(b, next)
-    next += 4u64
-    let mut cursors: List[SettledCursor] = if n == 0u32 {
-        list.new()
-    } else {
-        list.with_capacity(int.widen(n))
-    }
-    for _ in 0u32 .. n {
-        list.push(
-            mut cursors,
-            SettledCursor(
-                handle: list.word_le(b, next),
-                epoch: list.word_le(b, next + 8u64),
-                through: list.word_le(b, next + 16u64),
-            ),
-        )
-        next += 24u64
-    }
-    Ok(Call(take items, take cursors))
-}
-
 type WireByteSpan: send {
     lo: u32,
     hi: u32,
@@ -1653,6 +1578,178 @@ fn raw_call_batch_to_frame(take raw: RawCallBatch) -> Frame {
         list.push(mut starts, raw_call_item_to_start(buf, take item))
     }
     Call(take starts, take cursors)
+}
+
+fn call_starts_to_raw_batch(
+    take starts: List[CallStart],
+    take cursors: List[SettledCursor],
+) -> RawCallBatch {
+    let mut total = 0u64
+    for start in starts {
+        match view start {
+            StreamStart(_, item) => {
+                total += list.len(item.arg)
+            },
+            LocalStart(_, item) => {
+                total += list.len(item.arg)
+            },
+            NumberedStart(_, item) | OnceStart(_, item) => {
+                total += list.len(item.key) + list.len(item.arg)
+            },
+        }
+    }
+    let mut buf: Bytes = list.with_capacity(total)
+    let mut items: List[RawCallItem] = list.with_capacity(list.len(starts))
+    let mut has_stream = false
+    for take start in starts {
+        match take start {
+            StreamStart(declared, take item) => {
+                has_stream = true
+                let CallItem(stream, p, slot, deadline_ms, arg: take arg, trace) = take item
+                let lo: u32 = int.narrow(list.len(buf))
+                list.append(mut buf, arg)
+                let hi: u32 = int.narrow(list.len(buf))
+                list.push(
+                    mut items,
+                    RawCallItem(
+                        declared,
+                        slot,
+                        deadline_ms,
+                        arg: WireByteSpan(lo, hi),
+                        trace,
+                        kind: RawStream(stream, p),
+                    ),
+                )
+            },
+            LocalStart(declared, take item) => {
+                let LocalItem(id, slot, deadline_ms, arg: take arg, trace) = take item
+                let lo: u32 = int.narrow(list.len(buf))
+                list.append(mut buf, arg)
+                let hi: u32 = int.narrow(list.len(buf))
+                list.push(
+                    mut items,
+                    RawCallItem(
+                        declared,
+                        slot,
+                        deadline_ms,
+                        arg: WireByteSpan(lo, hi),
+                        trace,
+                        kind: RawLocal(id),
+                    ),
+                )
+            },
+            NumberedStart(declared, take item) => {
+                let QueueCallItem(
+                    handle,
+                    epoch,
+                    key: take key,
+                    position,
+                    slot,
+                    deadline_ms,
+                    arg: take arg,
+                    trace,
+                ) = take item
+                let key_lo: u32 = int.narrow(list.len(buf))
+                list.append(mut buf, key)
+                let key_hi: u32 = int.narrow(list.len(buf))
+                let arg_lo: u32 = int.narrow(list.len(buf))
+                list.append(mut buf, arg)
+                let arg_hi: u32 = int.narrow(list.len(buf))
+                list.push(
+                    mut items,
+                    RawCallItem(
+                        declared,
+                        slot,
+                        deadline_ms,
+                        arg: WireByteSpan(lo: arg_lo, hi: arg_hi),
+                        trace,
+                        kind: RawNumbered(
+                            handle,
+                            epoch,
+                            WireByteSpan(lo: key_lo, hi: key_hi),
+                            position,
+                        ),
+                    ),
+                )
+            },
+            OnceStart(declared, take item) => {
+                let QueueCallItem(
+                    handle,
+                    epoch,
+                    key: take key,
+                    position,
+                    slot,
+                    deadline_ms,
+                    arg: take arg,
+                    trace,
+                ) = take item
+                let key_lo: u32 = int.narrow(list.len(buf))
+                list.append(mut buf, key)
+                let key_hi: u32 = int.narrow(list.len(buf))
+                let arg_lo: u32 = int.narrow(list.len(buf))
+                list.append(mut buf, arg)
+                let arg_hi: u32 = int.narrow(list.len(buf))
+                list.push(
+                    mut items,
+                    RawCallItem(
+                        declared,
+                        slot,
+                        deadline_ms,
+                        arg: WireByteSpan(lo: arg_lo, hi: arg_hi),
+                        trace,
+                        kind: RawOnce(
+                            handle,
+                            epoch,
+                            WireByteSpan(lo: key_lo, hi: key_hi),
+                            position,
+                        ),
+                    ),
+                )
+            },
+        }
+    }
+    RawCallBatch(buf: arc.new(take buf), items: take items, cursors: take cursors, has_stream)
+}
+
+fn detach_raw_call_batch(mut raw: RawCallBatch) {
+    let mut total = 0u64
+    for item in raw.items {
+        total += int.widen(item.arg.hi - item.arg.lo)
+        if let RawNumbered(_, _, key, _) | RawOnce(_, _, key, _) = item.kind {
+            total += int.widen(key.hi - key.lo)
+        }
+    }
+    let mut compact: Bytes = list.with_capacity(total)
+    for i in 0 .. list.len(raw.items) {
+        let arg_lo: u32 = int.narrow(list.len(compact))
+        let a = raw.items[i].arg
+        list.append(mut compact, list.slice(raw.buf, int.widen(a.lo), int.widen(a.hi)))
+        let arg_hi: u32 = int.narrow(list.len(compact))
+        raw.items[i].arg = WireByteSpan(lo: arg_lo, hi: arg_hi)
+        match raw.items[i].kind {
+            RawNumbered(handle, epoch, key, position) => {
+                let key_lo: u32 = int.narrow(list.len(compact))
+                list.append(mut compact, list.slice(raw.buf, int.widen(key.lo), int.widen(key.hi)))
+                let key_hi: u32 = int.narrow(list.len(compact))
+                raw.items[i]
+                    .kind = RawNumbered(
+                    handle,
+                    epoch,
+                    WireByteSpan(lo: key_lo, hi: key_hi),
+                    position,
+                )
+            },
+            RawOnce(handle, epoch, key, position) => {
+                let key_lo: u32 = int.narrow(list.len(compact))
+                list.append(mut compact, list.slice(raw.buf, int.widen(key.lo), int.widen(key.hi)))
+                let key_hi: u32 = int.narrow(list.len(compact))
+                raw.items[i]
+                    .kind = RawOnce(handle, epoch, WireByteSpan(lo: key_lo, hi: key_hi), position)
+            },
+            RawStream(..) | RawLocal(..) => (),
+        }
+    }
+    raw.buf = arc.new(take compact)
 }
 
 fn burst_has_call(rows: List[(u64, u64)], body: Bytes) -> bool noalloc {
@@ -1808,7 +1905,8 @@ fn wire_decode_with_limits(
             cost,
             first,
         ) = wire_scan_call_with_limits(b, remaining, frame_max, calls_max, wants_max)?
-        return Ok((wire_read_call(b, cost.calls, first)?, Some(cost)))
+        let raw = wire_read_call_raw(arc.new(clone(b)), 0u64, b, cost.calls, first)?
+        return Ok((raw_call_batch_to_frame(take raw), Some(cost)))
     }
     if tag == 12u32 {
         return Ok((wire_read_window(b), None))

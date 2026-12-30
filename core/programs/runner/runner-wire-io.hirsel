@@ -945,8 +945,7 @@ type ServiceAllocationJob[C: send]: send {
 }
 
 type WireCallInput: send =
-    BatchInput(Frame, u64, Deque[CreditParts])
-    | BatchInputRaw(RawCallBatch, u64, Deque[CreditParts])
+    BatchInputRaw(RawCallBatch, u64, Deque[CreditParts])
     // The plans a call frame has left, the next one last.
     | BatchPlans(List[ServicePlan])
 
@@ -994,23 +993,6 @@ fn wire_apply_call_input[C: send](
     allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
 ) -> Result[(Option[Frame], Option[List[ServicePlan]]), u16] {
     let plan = match take input {
-        BatchInput(take frame, at, take parts) => {
-            work.state.requests.call_credits = take parts
-            let immediate = apply_input(mut service, mut work, WClient(take frame, at))?
-            if !work.state.requests.plan_call {
-                return Ok((take immediate, None))
-            }
-            work.state.requests.plan_call = false
-            let mut planned = allocate(mut service, PlanCall)?
-            if let PlanRefusal(..) = planned {
-                let popped = deque.pop_front(mut work.state.requests.call_credits)
-                work.state.requests.active_credit = popped
-            }
-            if let PlannedCalls(mut plans, true) = planned {
-                list.reverse(mut plans)
-            }
-            take planned
-        },
         BatchInputRaw(take raw, at, take parts) => {
             work.state.requests.call_credits = take parts
             work.state.requests.raw_call = Some(take raw)
@@ -1061,10 +1043,8 @@ fn wire_apply_call_input[C: send](
                                 | runner.Uncallable,
                             _,
                         )
-                        | runner.PlannedOrdered(..)
                         | runner.PlannedOrderedRaw(..)
                         | runner.PlannedCalls(..)
-                        | runner.PlannedLocal(..)
                         | runner.PlannedLocalRaw(..)
                         | runner.PlannedCallRaw(..)
                         | runner.LocalRefusal(..)
@@ -1081,7 +1061,8 @@ fn wire_apply_call_input[C: send](
         ) {
             list.push(mut prefix, option.unwrap(list.pop(mut remaining)))
         }
-        (PlannedCalls(take prefix, false), Some(take remaining))
+        let more = !list.is_empty(remaining)
+        (PlannedCalls(take prefix, more), Some(take remaining))
     } else {
         (take plan, None)
     }
@@ -1543,121 +1524,69 @@ fn wire_message_core(
         ),
         None | Some(..) => NO_CREDIT,
     }
-    if let Some(buf) = view source {
-        if list.len(payload) >= 4u64
-            && list.word_le(payload, 0u64) == 1u32
-            && base + list.len(payload) <= int.widen(int.U32_MAX) {
-            let (
-                cost,
-                first,
-            ) = wire_scan_call_with_limits(payload, remaining, frame_max, calls_max, wants_max)
-                ?=> |code| Protocol(code)
-            let raw = wire_read_call_raw(buf, base, payload, cost.calls, first)
-                ?=> |code| Protocol(code)
-            let Some(idx) = peer_i else {
-                return Error(Protocol(1008u16))
-            }
-            let n = list.len(raw.items)
-            if list.len(trailer) != digest_trailer_bytes(n) {
-                return Error(Protocol(1007u16))
-            }
-            let mut sequence = CallSeq(n: ledger.peers.rows[idx].1.window.arrived.calls)
-            if !credit_arrived_at(mut ledger, idx, epoch, cost) {
-                return Error(Protocol(1008u16))
-            }
-            credit_floor_arrived_at(mut ledger, idx, epoch, at)
-            let mut funded: Deque[CreditParts] = deque.with_capacity(n)
-            for i in 0 .. n {
-                let digest = if trailer[n * 32u64 + i / 8u64]
-                    & (1u8 << (int.truncate(i % 8u64) : u8))
-                    != 0u8 {
-                    store.read_request_digest(trailer, i * 32u64)
-                } else {
-                    None
-                }
-                let (declared, initial, slot, metadata) = raw_start_lengths(raw.items[i])
-                let item_cost = if n == 1u64 {
-                    cost.byte_count
-                } else {
-                    start_charge(declared, initial, metadata, frame_max) ?=> |code| Protocol(code)
-                }
-                deque.push_back(
-                    mut funded,
-                    credit_parts(
-                        return_to,
-                        epoch,
-                        sequence,
-                        item_cost,
-                        credit_price_slot_at(mut ledger, idx, slot),
-                        digest,
-                    ),
-                )
-                sequence = next_call_seq(sequence)
-            }
-            return Ok(Some(DecodedRaw(take raw, at, take funded, take scratch)))
+    if list.len(payload) >= 4u64 && list.word_le(payload, 0u64) == 1u32 {
+        let (
+            cost,
+            first,
+        ) = wire_scan_call_with_limits(payload, remaining, frame_max, calls_max, wants_max)
+            ?=> |code| Protocol(code)
+        let (raw_buf, raw_base) = match view source {
+            Some(
+                buf,
+            ) if base + list.len(payload) <= int.widen(int.U32_MAX) => (arc.share(buf), base),
+            None | Some(..) => (arc.new(clone(payload)), 0u64),
         }
+        let raw = wire_read_call_raw(raw_buf, raw_base, payload, cost.calls, first)
+            ?=> |code| Protocol(code)
+        let Some(idx) = peer_i else {
+            return Error(Protocol(1008u16))
+        }
+        let n = list.len(raw.items)
+        if list.len(trailer) != digest_trailer_bytes(n) {
+            return Error(Protocol(1007u16))
+        }
+        let mut sequence = CallSeq(n: ledger.peers.rows[idx].1.window.arrived.calls)
+        if !credit_arrived_at(mut ledger, idx, epoch, cost) {
+            return Error(Protocol(1008u16))
+        }
+        credit_floor_arrived_at(mut ledger, idx, epoch, at)
+        let mut funded: Deque[CreditParts] = deque.with_capacity(n)
+        for i in 0 .. n {
+            let digest = if trailer[n * 32u64 + i / 8u64] & (1u8 << (int.truncate(i % 8u64) : u8))
+                != 0u8 {
+                store.read_request_digest(trailer, i * 32u64)
+            } else {
+                None
+            }
+            let (declared, initial, slot, metadata) = raw_start_lengths(raw.items[i])
+            let item_cost = if n == 1u64 {
+                cost.byte_count
+            } else {
+                start_charge(declared, initial, metadata, frame_max) ?=> |code| Protocol(code)
+            }
+            deque.push_back(
+                mut funded,
+                credit_parts(
+                    return_to,
+                    epoch,
+                    sequence,
+                    item_cost,
+                    credit_price_slot_at(mut ledger, idx, slot),
+                    digest,
+                ),
+            )
+            sequence = next_call_seq(sequence)
+        }
+        return Ok(Some(DecodedRaw(take raw, at, take funded, take scratch)))
     }
     match wire_decode_with_limits(payload, remaining, frame_max, calls_max, wants_max) {
-        Ok((take frame, charge)) => {
-            let mut parts: Option[Deque[CreditParts]] = None
-            if let Some(cost) = charge {
-                let Some(idx) = peer_i else {
-                    return Error(Protocol(1008u16))
-                }
-                let Call(items, _) = view frame else {
-                    fail("charged payload is not a Call")
-                }
-                let n = list.len(items)
-                if list.len(trailer) != digest_trailer_bytes(n) {
-                    return Error(Protocol(1007u16))
-                }
-                let mut sequence = CallSeq(n: ledger.peers.rows[idx].1.window.arrived.calls)
-                if !credit_arrived_at(mut ledger, idx, epoch, cost) {
-                    return Error(Protocol(1008u16))
-                }
-                credit_floor_arrived_at(mut ledger, idx, epoch, at)
-                parts = Some(deque.with_capacity(n))
-                let mut funded = option.unwrap(replace(mut parts, None))
-                for i in 0 .. n {
-                    let digest = if trailer[n * 32u64 + i / 8u64]
-                        & (1u8 << (int.truncate(i % 8u64) : u8))
-                        != 0u8 {
-                        store.read_request_digest(trailer, i * 32u64)
-                    } else {
-                        None
-                    }
-                    let (declared, initial, slot, metadata) = start_lengths(items[i])
-                    let item_cost = if n == 1u64 {
-                        cost.byte_count
-                    } else {
-                        start_charge(declared, initial, metadata, frame_max)
-                            ?=> |code| Protocol(code)
-                    }
-                    deque.push_back(
-                        mut funded,
-                        credit_parts(
-                            return_to,
-                            epoch,
-                            sequence,
-                            item_cost,
-                            credit_price_slot_at(mut ledger, idx, slot),
-                            digest,
-                        ),
-                    )
-                    sequence = next_call_seq(sequence)
-                }
-                parts = Some(take funded)
-            }
-            let parts = match take parts {
-                Some(take parts) => take parts,
-                None => deque.new(),
-            }
+        Ok((take frame, _)) => {
             let arrived = if let Hello(..) = frame {
                 host.mono_ns(clock)
             } else {
                 at
             }
-            Ok(Some(Decoded(take frame, arrived, take parts, take scratch)))
+            Ok(Some(Decoded(take frame, arrived, deque.new(), take scratch)))
         },
         Error(code) => Error(Protocol(code)),
     }
@@ -1801,63 +1730,6 @@ fn start_assembly(
     ))
 }
 
-fn assemble_starts(
-    handles: Map[u64, WireQueueHandle],
-    mut pending: Map[CallSeq, HeldArgument],
-    maximum: u64,
-    argument_max: u64,
-    take frame: Frame,
-    arrival: u64,
-    take parts: Deque[CreditParts],
-    take backing: Option[WireScratch],
-) -> Result[Option[WirePacket], u16] {
-    let mut split = 0u64
-    if let Call(items, _) = frame {
-        for index in 0 .. list.len(items) {
-            let Some(part) = deque.get(parts, index) else {
-                return Error(1007u16)
-            }
-            let (length, initial, _, _) = start_lengths(items[index])
-            if int.widen(part.owner.byte_count) > maximum || int.widen(length) > argument_max {
-                return Error(1008u16)
-            }
-            if int.widen(length) != initial {
-                split += 1u64
-            }
-        }
-    }
-    if split == 0u64 {
-        return Ok(Some(Decoded(take frame, arrival, take parts, take backing)))
-    }
-    let Call(take starts, take cursors) = take frame else {
-        return Error(1007u16)
-    }
-    let mut credits = take parts
-    let inline_count = list.len(starts) - split
-    let mut ready: List[CallStart] = list.with_capacity(inline_count)
-    let mut funded: Deque[CreditParts] = deque.with_capacity(inline_count)
-    for take start in starts {
-        let (length, initial, _, _) = start_lengths(start)
-        let part = option.unwrap(deque.pop_front(mut credits))
-        if initial == int.widen(length) {
-            list.push(mut ready, take start)
-            deque.push_back(mut funded, take part)
-        } else {
-            let id = part.owner.sequence
-            if map.contains(pending, id) {
-                return Error(1008u16)
-            }
-            let route = argument_route(start, handles)?
-            let held = start_assembly(take route, take start, arrival, take part)?
-            map.insert(mut pending, id, take held)
-        }
-    }
-    if list.len(ready) == 0u64 && list.len(cursors) == 0u64 {
-        return Ok(Some(Fragment))
-    }
-    Ok(Some(Decoded(Call(take ready, take cursors), arrival, take funded, take backing)))
-}
-
 fn assemble_starts_raw(
     handles: Map[u64, WireQueueHandle],
     mut pending: Map[CallSeq, HeldArgument],
@@ -1884,16 +1756,41 @@ fn assemble_starts_raw(
     if split == 0u64 {
         return Ok(Some(DecodedRaw(take raw, arrival, take parts, take backing)))
     }
-    assemble_starts(
-        handles,
-        mut pending,
-        maximum,
-        argument_max,
-        raw_call_batch_to_frame(take raw),
+    let RawCallBatch(buf: take buf, items: take items, cursors: take cursors, ..) = take raw
+    let mut credits = take parts
+    let inline_count = list.len(items) - split
+    let mut ready: List[RawCallItem] = list.with_capacity(inline_count)
+    let mut funded: Deque[CreditParts] = deque.with_capacity(inline_count)
+    let mut has_stream = false
+    for take item in items {
+        let (length, initial, _, _) = raw_start_lengths(item)
+        let part = option.unwrap(deque.pop_front(mut credits))
+        if initial == int.widen(length) {
+            if let RawStream(..) = item.kind {
+                has_stream = true
+            }
+            list.push(mut ready, take item)
+            deque.push_back(mut funded, take part)
+        } else {
+            let id = part.owner.sequence
+            if map.contains(pending, id) {
+                return Error(1008u16)
+            }
+            let start = raw_call_item_to_start(buf, take item)
+            let route = argument_route(start, handles)?
+            let held = start_assembly(take route, take start, arrival, take part)?
+            map.insert(mut pending, id, take held)
+        }
+    }
+    if list.len(ready) == 0u64 && list.len(cursors) == 0u64 {
+        return Ok(Some(Fragment))
+    }
+    Ok(Some(DecodedRaw(
+        RawCallBatch(buf: take buf, items: take ready, cursors: take cursors, has_stream),
         arrival,
-        take parts,
+        take funded,
         take backing,
-    )
+    )))
 }
 
 fn assemble_piece(
@@ -1959,7 +1856,12 @@ fn assemble_piece_with_limit(
     let mut parts: Deque[CreditParts] = deque.new()
     let HeldArgument(start: take start, arrival, credit: take credit, ..) = take row
     deque.push_back(mut parts, take credit)
-    Ok(Some(Decoded(Call([take start], list.new()), arrival, take parts, None)))
+    Ok(Some(DecodedRaw(
+        call_starts_to_raw_batch([take start], list.new()),
+        arrival,
+        take parts,
+        None,
+    )))
 }
 
 fn shared_message[C: send](
@@ -2054,24 +1956,7 @@ fn shared_message_from[C: send](
     if shared.ledger.floor_raise || shared.ledger.floor_refresh {
         let _ = credit_publish_raises(mut shared.ledger, shared.owners, false)
     }
-    let assembled = if let Ok(Some(Decoded(..))) = view parsed {
-        let Ok(Some(Decoded(take frame, arrival, take parts, take backing))) = take parsed else {
-            fail("unreachable")
-        }
-        Ok(
-            assemble_starts(
-                handles,
-                mut arguments,
-                item_max,
-                shared.limits.budget,
-                take frame,
-                arrival,
-                take parts,
-                take backing,
-            )
-                ?=> |code| Protocol(code),
-        )
-    } else if let Ok(Some(DecodedRaw(..))) = view parsed {
+    let assembled = if let Ok(Some(DecodedRaw(..))) = view parsed {
         let Ok(Some(DecodedRaw(take raw, arrival, take parts, take backing))) = take parsed else {
             fail("unreachable")
         }
@@ -2381,7 +2266,7 @@ fn wire_isolated_call[C: send](
     take job: Box[WireCallSlot[C]],
 ) -> Option[(Box[WireCallSlot[C]], Option[Box[WireTasks]])] {
     let mut largest = 0u64
-    if let Some(BatchInput(_, _, parts)) | Some(BatchInputRaw(_, _, parts)) = view job.input {
+    if let Some(BatchInputRaw(_, _, parts)) = view job.input {
         for i in 0u64 .. deque.len(parts) {
             let item = option.unwrap(deque.get(parts, i))
             largest = order.max(largest, int.widen(item.owner.byte_count))

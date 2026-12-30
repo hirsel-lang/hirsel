@@ -257,57 +257,10 @@ fn wire_end_argument[G: send](
     )
 }
 
-fn wire_accept_ordered[G: send](
-    mut s: WireSession[G],
-    work: WireWork,
-    length: u32,
-    take item: QueueCallItem,
-    once: bool,
-    digest: Option[store.RequestDigest],
-    at: u64,
-) -> Result[(), u16] {
-    if int.widen(length) != list.len(item.arg) {
-        return Error(1007u16)
-    }
-    let Some(queue) = map.get(work.state.retained.queue_handles, item.handle) else {
-        return Error(1008u16)
-    }
-    if store.queue_owner_epoch(queue.owner) != queue_item_epoch(item) {
-        return Error(1008u16)
-    }
-    if once {
-        if option.is_some(digest) {
-            return Error(1008u16)
-        }
-        list.push(mut s.calls.pending, OrderedOnceCall(queue.stream, take item, at))
-    } else {
-        let Some(verified) = digest else {
-            return Error(1008u16)
-        }
-        list.push(mut s.calls.pending, OrderedCall(queue.stream, take item, verified, at))
-    }
-    Ok(())
-}
-
-fn wire_plan_ordered[G: send, H: shareable + inert + send](
-    s: WireSession[G],
-    r: Registry[G, H],
-    stream: StreamId,
-    once: bool,
-    take item: QueueCallItem,
-    digest: Option[store.RequestDigest],
-    at: u64,
-) -> Result[ServicePlan, u16] {
-    let now = host.mono_ns(s.origin.clock)
-    wire_plan_ordered_at(s, r, stream, once, take item, digest, at, now)
-}
-
 fn pending_ordered_slot(call: BatchCall) -> Option[u32] noalloc {
     match view call {
-        OrderedOnceCall(_, item, _) => Some(item.slot),
-        OrderedCall(_, item, _, _) => Some(item.slot),
         OrderedRawCall(raw) => Some(raw.slot),
-        StreamCall(..) | LocalCall(..) | StreamRawCall(..) | LocalRawCall(..) => None,
+        StreamRawCall(..) | LocalRawCall(..) => None,
     }
 }
 
@@ -351,16 +304,9 @@ fn wire_arguments_checked[G: send, H: shareable + inert + send](
             bound steps <= limit {
                 let mut sound = true
                 for call in queued {
-                    match view call {
-                        OrderedOnceCall(_, item, _) | OrderedCall(_, item, _, _) => {
-                            sound = sound && result.is_ok(raw_validate(item.arg))
-                        },
-                        OrderedRawCall(raw) => {
-                            sound = sound
-                                && result
-                                    .is_ok(raw_validate(wire_span_slice(bufs, raw.buf, raw.arg)))
-                        },
-                        StreamCall(..) | LocalCall(..) | StreamRawCall(..) | LocalRawCall(..) => (),
+                    if let OrderedRawCall(raw) = view call {
+                        sound = sound
+                            && result.is_ok(raw_validate(wire_span_slice(bufs, raw.buf, raw.arg)))
                     }
                 }
                 sound
@@ -375,124 +321,6 @@ fn wire_arguments_checked[G: send, H: shareable + inert + send](
         Ok(Error(_)) => false,
         Error(_) => false,
     }
-}
-
-fn wire_plan_ordered_at[G: send, H: shareable + inert + send](
-    s: WireSession[G],
-    r: Registry[G, H],
-    stream: StreamId,
-    once: bool,
-    take item: QueueCallItem,
-    digest: Option[store.RequestDigest],
-    at: u64,
-    now: u64,
-) -> Result[ServicePlan, u16] {
-    wire_plan_ordered_checked(s, r, stream, once, take item, digest, at, now, false)
-}
-
-fn wire_plan_ordered_checked[G: send, H: shareable + inert + send](
-    s: WireSession[G],
-    r: Registry[G, H],
-    stream: StreamId,
-    once: bool,
-    take item: QueueCallItem,
-    digest: Option[store.RequestDigest],
-    at: u64,
-    now: u64,
-    checked: bool,
-) -> Result[ServicePlan, u16] {
-    let Open(caller, entries) = view s.seat.handshake else {
-        return Error(1008u16)
-    }
-    let QueueCallItem(
-        handle,
-        position,
-        slot,
-        deadline_ms,
-        key: take key,
-        arg: take raw,
-        ..,
-    ) = take item
-    let index: u64 = int.widen(slot)
-    let mut ordinal: Option[u64] = None
-    let mut why: Option[Refusal] = None
-    if index >= list.len(entries) {
-        ordinal = registered_ordinal(r, key)
-        why = Some(NoEntry)
-    } else {
-        let (mapped, known) = entries[index]
-        let placed_key: View[Bytes] = mapped
-        if placed_key != key {
-            return Error(1008u16)
-        }
-        if known_is_neither(known) {
-            ordinal = registered_ordinal(r, key)
-            why = Some(NoEntry)
-        } else if known_is_registered(known) {
-            ordinal = resolved_ordinal(r, key, known_hint(known))
-            if !wire_origin_allows_ordinal(r, ordinal, key, s.seat.ingress) {
-                why = Some(NotAllowed)
-            } else {
-                let mode = ordinal_recovery(r, ordinal)
-                if option.is_none(mode) || (mode == Some(Recovered)) == once {
-                    why = Some(NotAllowed)
-                }
-            }
-        } else {
-            ordinal = registered_ordinal(r, key)
-            if !wire_origin_allows_ordinal(r, ordinal, key, s.seat.ingress) {
-                why = Some(NotAllowed)
-            }
-        }
-    }
-    let context = wire_call_context(s, caller, at, now, list.len(raw))
-    if option.is_none(why) {
-        let check = if checked {
-            None
-        } else {
-            ordinal_argument_check(r, ordinal)
-        }
-        if let Error(
-            take refusal,
-        ) = validate_admitted_argument(check, context, raw, at, int.widen(deadline_ms)) {
-            why = Some(take refusal)
-        }
-    }
-    let deadline = std.clock.deadline_after_ms(at, int.widen(deadline_ms))
-    let maximum = ordinal_reply_max(r, ordinal, key)
-    let hint = ordinal_hint(ordinal)
-    let op = if once {
-        let Admitted(caller: take caller, expires_at_ms, ..) = take context
-        let mut sent = owned_local_send(
-            take caller,
-            expires_at_ms,
-            maximum,
-            take key,
-            take raw,
-            deadline,
-        )
-        sent.ordinal = hint
-        QueueLocal(position, take sent)
-    } else {
-        let Some(verified) = digest else {
-            return Error(1008u16)
-        }
-        let Admitted(caller: take caller, budget, expires_at_ms, ..) = take context
-        let mut sent = owned_stream_send(
-            store.StreamKey(caller: take caller, id: stream),
-            budget,
-            expires_at_ms,
-            maximum,
-            take key,
-            position,
-            take raw,
-            deadline,
-            verified,
-        )
-        sent.ordinal = hint
-        QueueCall(take sent)
-    }
-    Ok(PlannedOrdered(handle, take op, take why))
 }
 
 fn wire_plan_ordered_raw[G: send, H: shareable + inert + send](
@@ -570,64 +398,28 @@ fn wire_plan_ordered_raw[G: send, H: shareable + inert + send](
     let deadline = std.clock.deadline_after_ms(at, int.widen(deadline_ms))
     let maximum = ordinal_reply_max(r, ordinal, key)
     let hint = ordinal_hint(ordinal)
-    if let CrossHead(_) = s.head {
-        let recovered = if once {
-            None
-        } else {
-            let Some(verified) = digest else {
-                return Error(1008u16)
-            }
-            Some((stream, verified))
-        }
-        let Admitted(caller: take admitted_caller, ..) = take context
-        return Ok(PlannedOrderedRaw(RawPlannedOrdered(
-            handle,
-            position,
-            recovered,
-            caller: take admitted_caller,
-            buf,
-            key: key_span,
-            arg: arg_span,
-            ordinal: hint,
-            maximum,
-            deadline,
-            refusal: take why,
-        )))
-    }
-    let owned_key = clone(key)
-    let owned_arg = clone(raw)
-    let op = if once {
-        let Admitted(caller: take admitted_caller, expires_at_ms, ..) = take context
-        let mut sent = owned_local_send(
-            take admitted_caller,
-            expires_at_ms,
-            maximum,
-            take owned_key,
-            take owned_arg,
-            deadline,
-        )
-        sent.ordinal = hint
-        QueueLocal(position, take sent)
+    let recovered = if once {
+        None
     } else {
         let Some(verified) = digest else {
             return Error(1008u16)
         }
-        let Admitted(caller: take admitted_caller, budget, expires_at_ms, ..) = take context
-        let mut sent = owned_stream_send(
-            store.StreamKey(caller: take admitted_caller, id: stream),
-            budget,
-            expires_at_ms,
-            maximum,
-            take owned_key,
-            position,
-            take owned_arg,
-            deadline,
-            verified,
-        )
-        sent.ordinal = hint
-        QueueCall(take sent)
+        Some((stream, verified))
     }
-    Ok(PlannedOrdered(handle, take op, take why))
+    let Admitted(caller: take admitted_caller, ..) = take context
+    Ok(PlannedOrderedRaw(RawPlannedOrdered(
+        handle,
+        position,
+        recovered,
+        caller: take admitted_caller,
+        buf,
+        key: key_span,
+        arg: arg_span,
+        ordinal: hint,
+        maximum,
+        deadline,
+        refusal: take why,
+    )))
 }
 
 fn wire_post_ordered_raw[G: send](
@@ -655,108 +447,19 @@ fn wire_post_ordered_raw[G: send](
         deadline,
         refusal: take refusal,
     ) = take raw
-    let Some(queue) = map.get(state.retained.queue_handles, number) else {
-        return Error(1008u16)
-    }
-    let Some(queue_id) = wire_cross_queue(state.retained.claims, number) else {
-        return Error(1008u16)
-    }
-    let (local, digest) = match recovered {
-        Some((_, verified)) => (false, Some(verified)),
-        None => (true, None),
-    }
-    if parts.digest != digest {
-        return Error(1008u16)
-    }
-    if int.widen(parts.owner.reply_max) < maximum {
-        return Error(1013u16)
-    }
-    if option.is_none(state.retained.ordered) {
-        state.retained.ordered = Some(box.new(wire_ordered(parts.owner.epoch, cross_ordered())))
-    }
-    if let Some(mut wire) = state.retained.ordered {
-        if let CrossOrdered(mut cross) = wire.transport {
-            if parts.owner.epoch != wire.port.epoch {
-                return Error(1008u16)
-            }
-            queue_port_register_verified(
-                mut wire.port,
-                number,
-                id,
-                queue.owner,
-                local,
-                position,
-                digest,
-            )?
-            let reply_max = parts.owner.reply_max
-            if prof.enabled() {
-                if let Some((stream, _)) = recovered {
-                    parts.owner.request = prof.word(stream_request_id(stream.n, position))
-                }
-            }
-            let PostBatch(now: at, generation) = match batch {
-                Some(read) => read,
-                None => PostBatch(
-                    now: host.mono_ns(s.origin.clock),
-                    generation: wire_cross_watermark(state.retained.cross_watermark).generation,
-                ),
-            }
-            cross_send_posted(mut cross, id, queue_id, generation, take parts)
-            wire.retry_at = Some(std.clock.deadline_after_ms(at, 10u64))
-            let meta = CrossOrderedMeta(queue_id, send_id: id, reply_max, refusal: take refusal)
-            let cross_item = CrossHeadItem(
-                call: CrossCall(
-                    send_id: id.n,
-                    dispatch_ns: at,
-                    position,
-                    recovered,
-                    deadline,
-                    ordinal,
-                    ordered: Some(take meta),
-                    activation: None,
-                ),
-                caller: take caller,
-                key: WireRef(buf_base + buf, key_span),
-                arg: WireRef(buf_base + buf, arg_span),
-            )
-            list.push(mut state.requests.cross_posts, take cross_item)
-            return Ok(())
-        }
-    }
-    Error(1011u16)
-}
-
-// Read once for a frame's calls. A generation that moved since leaves the row to the Head's check.
-type PostBatch: shareable {
-    now: u64,
-    generation: ServingGeneration,
-}
-
-fn wire_post_ordered_core(
-    head: WireHead,
-    clock: Clock,
-    me: Option[WirePort],
-    mut state: WireProgress,
-    number: u64,
-    take op: QueueOperation,
-    take refusal: Option[Refusal],
-    batch: Option[PostBatch],
-) -> Result[(), u16] {
-    let Some(take funded) = replace(mut state.requests.active_credit, None) else {
-        return Error(1008u16)
-    }
-    let mut parts = take funded
-    let id = parts.owner.sequence
     // Handles are never recycled. A replaced claim invalidates even a plan
     // prepared before the replacement.
     let Some(queue) = map.get(state.retained.queue_handles, number) else {
         return Error(1008u16)
     }
-    if let CrossHead(_) = head {
+    if let CrossHead(_) = s.head {
         let Some(queue_id) = wire_cross_queue(state.retained.claims, number) else {
             return Error(1008u16)
         }
-        let (position, local, digest, maximum) = queue_operation_info(op)
+        let (local, digest) = match recovered {
+            Some((_, verified)) => (false, Some(verified)),
+            None => (true, None),
+        }
         if parts.digest != digest {
             return Error(1008u16)
         }
@@ -782,58 +485,20 @@ fn wire_post_ordered_core(
                 )?
                 let reply_max = parts.owner.reply_max
                 if prof.enabled() {
-                    if let QueueCall(Send(stream: store.StreamKey(id: stream, ..), ..)) = op {
+                    if let Some((stream, _)) = recovered {
                         parts.owner.request = prof.word(stream_request_id(stream.n, position))
                     }
                 }
                 let PostBatch(now: at, generation) = match batch {
                     Some(read) => read,
                     None => PostBatch(
-                        now: host.mono_ns(clock),
+                        now: host.mono_ns(s.origin.clock),
                         generation: wire_cross_watermark(state.retained.cross_watermark).generation,
                     ),
                 }
                 cross_send_posted(mut cross, id, queue_id, generation, take parts)
                 wire.retry_at = Some(std.clock.deadline_after_ms(at, 10u64))
                 let meta = CrossOrderedMeta(queue_id, send_id: id, reply_max, refusal: take refusal)
-                let (
-                    take caller,
-                    take key,
-                    ordinal,
-                    take arg,
-                    deadline,
-                    recovered,
-                ) = match take op {
-                    QueueCall(
-                        Send(
-                            stream: store.StreamKey(caller: take caller, id: stream),
-                            key: take key,
-                            ordinal,
-                            arg: take arg,
-                            deadline,
-                            digest: verified,
-                            ..,
-                        ),
-                    ) => (
-                        take caller,
-                        take key,
-                        ordinal,
-                        take arg,
-                        deadline,
-                        Some((stream, verified)),
-                    ),
-                    QueueLocal(
-                        _,
-                        LocalSend(
-                            caller: take caller,
-                            key: take key,
-                            ordinal,
-                            arg: take arg,
-                            deadline,
-                            ..,
-                        ),
-                    ) => (take caller, take key, ordinal, take arg, deadline, None),
-                }
                 let cross_item = CrossHeadItem(
                     call: CrossCall(
                         send_id: id.n,
@@ -846,8 +511,8 @@ fn wire_post_ordered_core(
                         activation: None,
                     ),
                     caller: take caller,
-                    key: WireOwned(take key),
-                    arg: WireOwned(take arg),
+                    key: WireRef(buf_base + buf, key_span),
+                    arg: WireRef(buf_base + buf, arg_span),
                 )
                 list.push(mut state.requests.cross_posts, take cross_item)
                 return Ok(())
@@ -858,6 +523,37 @@ fn wire_post_ordered_core(
     let PostedHead(lease) = view state.retained.head else {
         return Error(1008u16)
     }
+    let owned_key = clone(wire_span_slice(state.requests.cross_bufs, buf_base + buf, key_span))
+    let owned_arg = clone(wire_span_slice(state.requests.cross_bufs, buf_base + buf, arg_span))
+    let op = match recovered {
+        Some((stream, verified)) => {
+            let mut sent = owned_stream_send(
+                store.StreamKey(caller: take caller, id: stream),
+                s.budget,
+                None,
+                maximum,
+                take owned_key,
+                position,
+                take owned_arg,
+                deadline,
+                verified,
+            )
+            sent.ordinal = ordinal
+            QueueCall(take sent)
+        },
+        None => {
+            let mut sent = owned_local_send(
+                take caller,
+                None,
+                maximum,
+                take owned_key,
+                take owned_arg,
+                deadline,
+            )
+            sent.ordinal = ordinal
+            QueueLocal(position, take sent)
+        },
+    }
     if option.is_none(state.retained.ordered) {
         state.retained.ordered = Some(box.new(wire_ordered(parts.owner.epoch, local_ordered())))
     }
@@ -867,14 +563,14 @@ fn wire_post_ordered_core(
             let answer = answer_sender(mut local.answers, demand)
             let at = match batch {
                 Some(read) => read.now,
-                None => host.mono_ns(clock),
+                None => host.mono_ns(s.origin.clock),
             }
             let mut request = match queue_send_at(
                 mut wire.port,
                 number,
                 lease,
                 queue.owner,
-                clock,
+                s.origin.clock,
                 at,
                 take op,
                 take parts,
@@ -892,14 +588,14 @@ fn wire_post_ordered_core(
                 Requested(mut q) => if let Ordered(mut route) = q.origin {
                     route.refusal = replace(mut why, None)
                     if let LocalQueueRoute(mut target) = route.route {
-                        target.wake = Some(wire_me_port(me))
+                        target.wake = Some(wire_me_port(s.me))
                         target.watch = take claim
                     }
                 },
                 LocalRequested(mut q) => if let Ordered(mut route) = q.origin {
                     route.refusal = replace(mut why, None)
                     if let LocalQueueRoute(mut target) = route.route {
-                        target.wake = Some(wire_me_port(me))
+                        target.wake = Some(wire_me_port(s.me))
                         target.watch = take claim
                     }
                 },
@@ -922,24 +618,10 @@ fn wire_post_ordered_core(
     Error(1011u16)
 }
 
-fn wire_post_ordered[G: send](
-    s: WireSession[G],
-    mut state: WireProgress,
-    number: u64,
-    take op: QueueOperation,
-    take refusal: Option[Refusal],
-    batch: Option[PostBatch],
-) -> Result[(), u16] {
-    wire_post_ordered_core(
-        s.head,
-        s.origin.clock,
-        s.me,
-        mut state,
-        number,
-        take op,
-        take refusal,
-        batch,
-    )
+// Read once for a frame's calls. A generation that moved since leaves the row to the Head's check.
+type PostBatch: shareable {
+    now: u64,
+    generation: ServingGeneration,
 }
 
 fn ordered_wire_reply(wire: WireOrdered, row: QueueStaged) -> Result[QueueReply, u16] {
@@ -2459,69 +2141,6 @@ fn wire_report_cursors[G: send](
     wire_report_cursors_core(s.seat, s.head, s.me, mut work, cursors, s.origin.wire_wants_max)
 }
 
-fn wire_plan_local[G: send, H: shareable + inert + send](
-    s: WireSession[G],
-    r: Registry[G, H],
-    take item: LocalItem,
-    at: u64,
-) -> Result[ServicePlan, u16] {
-    let now = host.mono_ns(s.origin.clock)
-    wire_plan_local_at(s, r, take item, at, now)
-}
-
-fn wire_plan_local_at[G: send, H: shareable + inert + send](
-    s: WireSession[G],
-    r: Registry[G, H],
-    take item: LocalItem,
-    at: u64,
-    now: u64,
-) -> Result[ServicePlan, u16] {
-    let LocalItem(id, slot: wire_slot, deadline_ms, arg: take arg, ..) = take item
-    let Open(caller, entries) = view s.seat.handshake else {
-        return Error(1008u16)
-    }
-    let index: u64 = int.widen(wire_slot)
-    if index >= list.len(entries) {
-        return Ok(LocalRefusal(id, Refused(NoEntry)))
-    }
-    let (key, known) = entries[index]
-    if known_is_neither(known) {
-        return Ok(LocalRefusal(id, Refused(NoEntry)))
-    }
-    let ordinal = if known_is_registered(known) {
-        resolved_ordinal(r, key, known_hint(known))
-    } else {
-        registered_ordinal(r, key)
-    }
-    if !wire_origin_allows_ordinal(r, ordinal, key, s.seat.ingress) {
-        return Ok(LocalRefusal(id, Refused(NotAllowed)))
-    }
-    if known_is_gone(known) {
-        return Ok(LocalRefusal(id, Failed(Gone)))
-    }
-    if option.is_none(ordinal) {
-        return Ok(LocalRefusal(id, Refused(NoEntry)))
-    }
-    let recovery = ordinal_recovery(r, ordinal)
-    if option.is_none(recovery) || recovery == Some(Recovered) {
-        return Ok(LocalRefusal(id, Refused(Malformed(Bad(kind: 6u32, at: 0u64)))))
-    }
-    let amount = list.len(arg)
-    if amount > s.budget {
-        return Ok(LocalRefusal(id, Refused(Budget(Room(requested: amount, available: s.budget)))))
-    }
-    let until = std.clock.deadline_after_ms(at, int.widen(deadline_ms))
-    if deadline_ms == 0u32 || until <= now {
-        return Ok(LocalRefusal(id, Refused(Deadline)))
-    }
-    if let Some(check) = ordinal_argument_check(r, ordinal) {
-        if let Some(take refusal) = validate_argument(check, arg, s.budget) {
-            return Ok(LocalRefusal(id, Refused(take refusal)))
-        }
-    }
-    Ok(PlannedLocal(id, clone(caller), clone(key), ordinal_hint(ordinal), take arg, until, at))
-}
-
 fn wire_plan_local_raw[G: send, H: shareable + inert + send](
     s: WireSession[G],
     r: Registry[G, H],
@@ -2573,17 +2192,14 @@ fn wire_plan_local_raw[G: send, H: shareable + inert + send](
             return Ok(LocalRefusal(id, Refused(take refusal)))
         }
     }
-    if let CrossHead(_) = s.head {
-        return Ok(PlannedLocalRaw(RawPlannedLocal(
-            id,
-            caller: clone(caller),
-            key: clone(key),
-            ordinal: ordinal_hint(ordinal),
-            buf,
-            arg: arg_span,
-            deadline: until,
-            at,
-        )))
-    }
-    Ok(PlannedLocal(id, clone(caller), clone(key), ordinal_hint(ordinal), clone(arg), until, at))
+    Ok(PlannedLocalRaw(RawPlannedLocal(
+        id,
+        caller: clone(caller),
+        key: clone(key),
+        ordinal: ordinal_hint(ordinal),
+        buf,
+        arg: arg_span,
+        deadline: until,
+        at,
+    )))
 }
