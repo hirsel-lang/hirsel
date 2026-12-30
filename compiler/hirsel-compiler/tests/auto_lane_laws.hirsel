@@ -1080,12 +1080,12 @@ fn fills_match_scalar_wherever_the_index_starts_and_however_the_list_is_passed()
 }
 
 @test
-fn a_fill_in_a_task_takes_the_steps_of_its_scalar_loop() {
+fn stores_in_a_task_take_the_steps_of_their_scalar_loop() {
     let text =
         #|fn f(mut x: List[u64], from: u64, n: u64, v: u64) -> u64 {
         #|    let mut at = from
         #|    for _ in 0u64 .. n {
-        #|        x[at] = v
+        #|        x[at] = EXPR
         #|        at += 1
         #|    }
         #|    at
@@ -1096,17 +1096,19 @@ fn a_fill_in_a_task_takes_the_steps_of_its_scalar_loop() {
         #|    f(mut x, 0, 1, 1)
         #|}
         #|
-    let raw = cost_bodies(text)
-    let fast = lane_decision(raw[0], "invariant_fill", true)
-    for n in [0u64, 7u64, 8u64, 15u64, 16u64, 17u64, 40u64] {
-        for steps in 1u64 .. 60 {
-            let want = fill_steps(raw[0], n, steps)
-            assert(fill_steps(fast, n, steps) == want, "\(n) turns in \(steps) steps")
+    for (expr, reason) in [("v", "invariant_fill"), ("(x[at] ^ v) & 77", "computed_map")] {
+        let raw = cost_bodies(swap(text, "EXPR", expr))
+        let fast = lane_decision(raw[0], reason, true)
+        for n in [0u64, 7u64, 8u64, 15u64, 16u64, 17u64, 40u64] {
+            for steps in 1u64 .. 60 {
+                let want = store_steps(raw[0], n, steps)
+                assert(store_steps(fast, n, steps) == want, "\(n) turns in \(steps) steps")
+            }
         }
     }
 }
 
-fn fill_steps(b: ir.Body, n: u64, steps: u64) -> (Option[List[u64]], u64, u64, List[u64]) {
+fn store_steps(b: ir.Body, n: u64, steps: u64) -> (Option[List[u64]], u64, u64, List[u64]) {
     let mut vm = rn_vm()
     let data = rn_alloc(mut vm, 8 * n + 16)
     for i in 0u64 .. n + 2 {
@@ -1123,6 +1125,271 @@ fn fill_steps(b: ir.Body, n: u64, steps: u64) -> (Option[List[u64]], u64, u64, L
         list.push(mut stores, rn_load(vm, data + i * 8))
     }
     (take out, vm.status, rn_load(vm, RN_STEPS), take stores)
+}
+
+type MapRun: key {
+    status: u64,
+    place: Bytes,
+    words: List[u64]
+}
+
+// Runs `f(mut t, p, q, from, n, k)` over lists that start at these words of one block of memory.
+fn map_run(
+    link: layout.Link,
+    width: u64,
+    starts: (u64, u64, u64),
+    lens: (u64, u64),
+    words: List[u64],
+) -> MapRun {
+    let base = STACK_TOP - 8192
+    let (t, p, q) = starts
+    let (out, len) = lens
+    let heap: List[
+        u64,
+    ] = [HEAP + 8, base + t * 8, out, out, base + p * 8, len, len, base + q * 8, len, len]
+    let mut args: List[u64] = [HEAP, HEAP + 32, HEAP + 56]
+    list.append(mut args, words)
+    let mut c = cpu(link.image, heap, [], link.starts[0], args, 1000, 2048)
+    let doubles: List[
+        u64,
+    ] = [
+        0x3FF8000000000000,
+        0x8000000000000000,
+        0x7FF0000000000000,
+        0xFFF8000000000034,
+        0x4008000000000000,
+        0x0000000000000001,
+        0x7FF0000000000001,
+        0xC01C000000000000,
+        0x7FEFFFFFFFFFFFFF,
+        0,
+        0xFFF0000000000000,
+    ]
+    let singles: List[
+        u64,
+    ] = [
+        0x800000003FC00000,
+        0x404000007F800000,
+        0x7F800001FFC00034,
+        0x00000001C0E00000,
+        0xFF8000007F7FFFFF,
+    ]
+    for i in 0u64 .. 300 {
+        let word = if width == 8 {
+            doubles[(i * 7 + i / 11) % list.len(doubles)]
+        } else {
+            singles[(i * 3 + i / 5) % list.len(singles)]
+        }
+        store_at(mut c, base + i * 8, 8, word)
+    }
+    let x = returned(execute_cpu(mut c))
+    let stores = clone(list.slice(c.mem, 1024, 1324))
+    if x[1] == 0 {
+        return MapRun(status: 0, place: [], words: take stores)
+    }
+    MapRun(status: x[1] & 255, place: place_text(link.image, x[1] >> 8), words: take stores)
+}
+
+@test
+fn computed_maps_match_scalar_across_overlaps_and_an_index_that_runs_out() {
+    let text =
+        #|fn f(mut t: List[TY], p: List[TY], q: List[TY], from: u64, n: u64, k: TY) {
+        #|    for j in 0u64 .. n {
+        #|        t[from + j] = EXPR
+        #|    }
+        #|}
+        #|
+    for (
+        ty,
+        width,
+        k,
+        expr,
+    ) in [
+        ("f64", 8u64, 0x4008000000000000u64, "t[from + j] - k * p[j]"),
+        ("f64", 8u64, 0x8000000000000000u64, "k * p[j] - t[from + j]"),
+        ("f64", 8u64, 0x3FD5555555555555u64, "(t[from + j] - p[j]) / (q[j] + k)"),
+        ("f64", 8u64, 0x3FF0000000000001u64, "t[from + j] - k * t[n + j]"),
+        ("f64", 8u64, 0x7FF8000000000000u64, "p[j] * k + q[j] * p[j]"),
+        ("f32", 4u64, 0x3F800001u64, "t[from + j] - k * p[j]"),
+        ("f32", 4u64, 0x40400000u64, "(p[j] * k - q[j]) * k"),
+        ("f32", 4u64, 0x80000000u64, "p[j] * k"),
+        ("u64", 8u64, 0x0F0F1234567890FFu64, "t[from + j] ^ (p[j] & k)"),
+        ("u64", 8u64, 0x8000000000000001u64, "int.wrapping_sub(k, int.wrapping_add(p[j], q[j]))"),
+        ("i64", 8u64, 0x8000000000000001u64, "int.wrapping_sub(t[from + j], p[j] | k) & q[j]"),
+        (
+            "u32",
+            4u64,
+            0x9E3779B1u64,
+            "int.wrapping_add(int.wrapping_mul(t[from + j], k), int.wrapping_sub(p[j], q[j]))",
+        ),
+        ("i32", 4u64, 0xFFFFFFFFFFFFFFF9u64, "int.wrapping_mul(int.wrapping_sub(p[j], k), k)"),
+        ("u16", 2u64, 0xABCDu64, "(p[j] | k) & ~t[from + j]"),
+        ("u8", 1u64, 0x35u64, "int.wrapping_sub(q[j], int.wrapping_mul(p[j], k)) ^ t[from + j]"),
+    ] {
+        let mut source = swap(text, "EXPR", expr)
+        for _ in 0u64 .. 4 {
+            source = swap(source, "TY", ty)
+        }
+        let raw = placed_loops(source)
+        let slow = lane_image(raw[0])
+        let fast = lane_image(lane_decision(raw[0], "computed_map", true))
+        let each = 8 / width
+        for n in 0u64 .. 41 {
+            for from in [0u64, each * 3] {
+                for starts in [
+                    (100u64, 0u64, 200u64),
+                    (100u64, 100u64, 200u64),
+                    (100u64, 101u64, 0u64),
+                    (100u64, 97u64, 100u64),
+                    (100u64, 140u64, 60u64),
+                    (100u64, 103u64, 103u64),
+                ] {
+                    for lens in [
+                        (n * 2 + from, n),
+                        ((n + from) / 2, n),
+                        (n * 2 + from, n / 2),
+                        (from, n + 1),
+                    ] {
+                        let words: List[u64] = [from, n, k]
+                        let want = map_run(slow, width, starts, lens, words)
+                        let got = map_run(fast, width, starts, lens, words)
+                        assert(
+                            got
+                                == want, "\(expr) in \(ty): \(n) from \(from), second list at \(starts.1) of \(lens.0) and \(lens.1)",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn lanes_axpy(mut t: List[f64], p: List[f64], from: u64, n: u64, k: f64) {
+    for j in 0u64 .. n {
+        t[from + j] = t[from + j] - k * p[j]
+    }
+}
+
+fn lanes_axpy_narrow(mut t: List[f32], p: List[f32], from: u64, n: u64, k: f32) {
+    for j in 0u64 .. n {
+        t[from + j] = t[from + j] - k * p[j]
+    }
+}
+
+fn lanes_rows(mut t: List[f64], from: u64, at: u64, n: u64, k: f64) {
+    for j in 0u64 .. n {
+        t[from + j] = (t[at + j] + k) * t[from + j]
+    }
+}
+
+fn lanes_masked(mut t: List[u64], p: List[u64], from: u64, n: u64, k: u64) {
+    for j in 0u64 .. n {
+        t[from + j] = t[from + j] ^ (p[j] & k)
+    }
+}
+
+fn lanes_mixed(mut t: List[u32], p: List[u32], from: u64, n: u64, k: u32) {
+    for j in 0u64 .. n {
+        t[from + j] = int.wrapping_add(int.wrapping_mul(t[from + j], k), p[j])
+    }
+}
+
+fn lanes_filled(mut t: List[u32], from: u64, n: u64, v: u32) {
+    let mut at = from
+    for _ in 0u64 .. n {
+        t[at] = v
+        at += 1
+    }
+}
+
+fn lanes_pushed(mut t: List[f64], n: u64, v: f64) {
+    for _ in 0u64 .. n {
+        list.push(mut t, v)
+    }
+}
+
+// Every word the loops above leave behind over `n` turns, from three starts, folded into one.
+fn lanes_digest(n: u64) -> u64 {
+    let words: Inline[
+        u64,
+        11,
+    ] = [
+        0x3FF8000000000000,
+        0x8000000000000000,
+        0x7FF0000000000000,
+        0x7FF8000000000000,
+        0x4008000000000000,
+        0x0000000000000001,
+        0xC01C000000000000,
+        0x7FEFFFFFFFFFFFFF,
+        0,
+        0xFFF0000000000000,
+        0x3FD5555555555555,
+    ]
+    let mut sum = n
+    for from in 0u64 .. 3 {
+        let mut wide: List[f64] = []
+        let mut narrow: List[f32] = []
+        let mut whole: List[u64] = []
+        let mut half: List[u32] = []
+        for i in 0u64 .. n + 5 {
+            let word = words[(i * 3 + from) % 11]
+            list.push(mut wide, float.from_bits64(word))
+            list.push(mut narrow, float.narrow(float.from_bits64(word)))
+            list.push(mut whole, int.wrapping_mul(word, 0x9E3779B97F4A7C15))
+            list.push(mut half, int.truncate(word >> 40))
+        }
+        let p = clone(wide)
+        let q = clone(narrow)
+        let r = clone(whole)
+        let s = clone(half)
+        for k in [3.5f64, -0.0f64] {
+            lanes_axpy(mut wide, p, from, n, k)
+            lanes_axpy_narrow(mut narrow, q, from, n, float.narrow(k))
+        }
+        for (into, at) in [(0u64, 1u64), (1u64, 0u64), (4u64, 0u64), (0u64, 4u64), (2u64, 2u64)] {
+            lanes_rows(mut wide, into, at, n, 0.75)
+        }
+        lanes_masked(mut whole, r, from, n, 0x0F0F1234567890FF)
+        lanes_mixed(mut half, s, from, n, 0x9E3779B1)
+        for x in half {
+            sum = int.wrapping_add(int.wrapping_mul(sum, 31), int.widen(x))
+        }
+        lanes_filled(mut half, from, n, 0x89ABCDEF)
+        list.reserve(mut wide, n + 1)
+        lanes_pushed(mut wide, n, -0.0)
+        for x in wide {
+            sum = int.wrapping_add(int.wrapping_mul(sum, 31), float.to_bits64(x))
+        }
+        for x in narrow {
+            sum = int.wrapping_add(int.wrapping_mul(sum, 31), int.widen(float.to_bits32(x)))
+        }
+        for x in whole {
+            sum = int.wrapping_add(int.wrapping_mul(sum, 31), x)
+        }
+        for x in half {
+            sum = int.wrapping_add(int.wrapping_mul(sum, 31), int.widen(x))
+        }
+    }
+    sum
+}
+
+fn lanes_digests() -> Inline[u64, 41] {
+    let mut all: Inline[u64, 41] = [0; 41]
+    for n in 0u64 .. 41 {
+        all[n] = lanes_digest(n)
+    }
+    all
+}
+
+const LANES_DIGESTS: Inline[u64, 41] = lanes_digests()
+
+// The constant is worked out by the interpreter, and the calls here run the machine code.
+@test
+fn native_fills_and_computed_maps_match_the_interpreter() {
+    for n in 0u64 .. 41 {
+        assert(lanes_digest(n) == LANES_DIGESTS[n], "\(n) turns")
+    }
 }
 
 @test
@@ -2405,7 +2672,10 @@ fn lane_refusals_name_what_stopped_them() {
             "reduction_width_mismatch",
         ),
         ("mut xs: List[f64], k: f64)", "\(up) xs[i] = xs[i] * k }", "single_stream_f64_map"),
-        ("mut xs: List[f32], k: f32)", "\(up) xs[i] = xs[i] * k + k }", "map_operand_not_loaded"),
+        (
+            "mut xs: List[f32], k: f32)", "\(up) xs[i] = float.sqrt(xs[i]) * k }",
+            "map_operand_not_loaded",
+        ),
         ("mut xs: List[f32])", "\(up) xs[i] = float.sqrt(xs[i]) }", "unsupported_float_operation"),
         (
             "mut xs: List[f32], k: f32)", "\(up)\nlet x = xs[i]\nxs[i] = if float.lt(x, k) { 1.0 } else { x }\n}",
@@ -2416,7 +2686,7 @@ fn lane_refusals_name_what_stopped_them() {
             "map_input_changes_in_loop",
         ),
         (
-            "mut xs: List[u32], k: u32)", "\(up) xs[i] = int.wrapping_sub(k, xs[i]) }",
+            "mut xs: List[u32], k: u32)", "\(up) xs[i] = int.wrapping_sub(k, xs[i] << 3) }",
             "map_operand_not_loaded",
         ),
         (
