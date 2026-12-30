@@ -190,7 +190,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`gltf-glb-scene-decode`](workloads/gltf-glb-scene-decode/README.md) | Decoding and refusing GLB scenes with `hirsel.ai/gltf` against cgltf 1.15, and building rigs, clips and hashes |
 | [`http1-head-parse`](workloads/http1-head-parse/README.md) | Request and response heads, pipelines, partial feeds and rejections against httparse 1.10.1. |
 | [`sfv-priority`](workloads/sfv-priority/README.md) | RFC 9218 HTTP Priority Structured Fields dictionary parsing and canonical formatting with `hirsel.ai/http_wire` against `ngtcp2/sfparse`. |
-| [`jsonschema-2020-validate`](workloads/jsonschema-2020-validate/README.md) | Compile, check, traverse deep references and drop validators with the extended draft 2020-12 keyword set against Rust jsonschema 0.68.0. |
+| [`jsonschema-2020-validate`](workloads/jsonschema-2020-validate/README.md) | Compile, check, traverse deep references and drop validators with `hirsel.ai/jsonschema`, over the draft 2020-12 keywords that `jsonschema-validate` leaves out, against Rust jsonschema 0.68.0. |
 | [`jsonschema-validate`](workloads/jsonschema-validate/README.md) | Checking and refusing instances and compiling and dropping schemas with `hirsel.ai/jsonschema` against the Rust jsonschema crate 0.68.0. |
 | [`ssh-openssh-sig-verify`](workloads/ssh-openssh-sig-verify/README.md) | OpenSSH key lines and blobs, fingerprints and detached SSHSIG verification with `hirsel.ai/ssh` against the Rust ssh-key crate 0.7.1. |
 | [`ristretto255-msm-sr25519`](workloads/ristretto255-msm-sr25519/README.md) | Ristretto255 encoding, products and multi-scalar sums, and sr25519 verification, with `hirsel.ai/public_crypto` against curve25519-dalek 4.2.0 and schnorrkel 0.11.5. |

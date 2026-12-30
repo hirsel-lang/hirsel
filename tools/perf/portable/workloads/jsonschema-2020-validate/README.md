@@ -6,14 +6,12 @@ On the first build it downloads the two pinned source archives and locked
 Cargo dependencies. The peer cache lives under
 `$HOME/.cache/hirsel-bench-peers/jsonschema-2020-validate`.
 
-The pure Hirsel implementation adapts
-[hirsel-lang/jsonschema](https://github.com/hirsel-lang/jsonschema/tree/01fde2f1db5cf52228e6337797b1d49c2456c558)
-at `01fde2f1db5cf52228e6337797b1d49c2456c558`. The JS rule numbers refer
-to that revision's design. This workload extends its validator for the frozen
-corpus, including dependent and pattern properties, unique items, conditional
-subschemas and annotations for unevaluated items and properties. The sibling
-[jsonschema-validate](../jsonschema-validate/README.md) measures the published
-library on its own corpus.
+The Hirsel side is [hirsel.ai/jsonschema](https://github.com/hirsel-lang/jsonschema/tree/d20355001572809167b58edb937f653641667c12)
+at `d20355001572809167b58edb937f653641667c12`, bound from `package/jsonschema.hpkg` with
+its closure. The corpus uses dependent and pattern properties, unique items,
+conditional subschemas and annotations for unevaluated items and properties. The
+sibling [jsonschema-validate](../jsonschema-validate/README.md) measures the same
+library on schemas without them.
 
 The reference is [Stranger6667/jsonschema 0.68.0](https://github.com/Stranger6667/jsonschema/tree/32e898ffe0aaede9665fcc51f64b24627fc09f12)
 at `32e898ffe0aaede9665fcc51f64b24627fc09f12`. The harness uses edition 2024,
@@ -70,66 +68,50 @@ generation, JSON loading and parsing, and hashing are outside the window.
 | deep-ref | Check group zero eight times, 2,048 checks | Hash ordered verdicts |
 | drop | Clear 1,024 previously compiled validators | Require an empty batch and hash the schema bytes |
 
-The [raw readings](measurements.tsv) were collected on 2026-12-29 on
-test host 5, an Intel Core i9-13900 with Linux 7.0.0-22 and perf 7.0.14,
-using the shared kit `243a7f4e4a1d` and rustc 1.99.0. The binary SHA-256
-values were
-`654d9b635635838dcbf6da66a76fedb1bc19c8abc98ddf1a08f282159bf38bac` (Hirsel)
-and `cae619ea428ab29695fad2fdb5492721706fbc1f83e7b87690c2ec4edf355f35` (peer).
+The [raw readings](measurements.tsv) hold every sample that counts.
+Measured on 30 December 2026 with the shared kit `3d4cddd588dd`, rustc 1.99.0 and
+perf 7.0.14, library revision `d20355001572`. Both sides are x86-64-v3 release builds.
+Counts are user-mode totals for one row, and each figure is the median of the samples
+that count, taken in alternating order on pinned cores.
 
-Both engines ran on CPU 10, a performance core. The box was shared: load1
-was 3.5 at the start and 3.4 at the end, the sibling was not reserved and the
-governor was `powersave`. Read the cycle ratios as paired comparisons and
-the instruction counts as the stable figure. Both hardware events ran at
-100% on cpu_core. Instructions and cycles are user-mode counts. Branch and
-cache misses include kernel activity.
+The hosts were shared, and a busy sibling thread shifts the ratios. A sample counts only
+if the other thread of its core ran for at most 4% of the counted window, as the
+distributed-cycles counter shows on Intel and the scheduler's run time on AMD. AMD windows
+under 20 ms are judged over the whole process instead. All other samples were dropped.
 
-For each row one warmup pair preceded five pairs in alternating order.
-Each engine's median is the total per row. Ratios divide Hirsel by Rust.
+Ratios divide Hirsel by Rust. *Before* is the cycle ratio of the validator this workload
+used until now, from the same runs. A/A divides two halves of the Hirsel samples, and the
+last column counts the samples of Hirsel and Rust.
 
-| Row | Hirsel cycles | Rust cycles | Ratio | Hirsel instructions | Rust instructions | Ratio |
-|---|---:|---:|---:|---:|---:|---:|
-| compile | 124,403,211 | 179,010,845 | 0.695 | 355,734,370 | 359,828,157 | 0.989 |
-| check | 103,012,551 | 89,875,285 | 1.146 | 498,907,482 | 291,004,858 | 1.714 |
-| deep-ref | 49,585,551 | 43,794,168 | 1.132 | 260,339,613 | 169,360,955 | 1.537 |
-| drop | 27,592,643 | 25,965,482 | 1.063 | 24,054,983 | 55,183,883 | 0.436 |
+Intel Core i9-13900, performance cores (158 of 417 samples dropped):
+
+| Row | Hirsel cycles | Rust cycles | Ratio | Before | Hirsel instructions | Rust instructions | Ratio | A/A | Samples |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| compile | 75,416,272 | 180,328,466 | 0.42 | 0.65 | 231,992,972 | 359,825,640 | 0.64 | 0.997 | 40, 13 |
+| check | 92,020,565 | 90,476,612 | 1.02 | 1.10 | 429,058,904 | 290,973,896 | 1.47 | 0.994 | 31, 10 |
+| deep-ref | 46,240,159 | 43,470,888 | 1.06 | 1.11 | 233,792,098 | 168,566,966 | 1.39 | 1.003 | 49, 16 |
+| drop | 9,107,212 | 23,863,806 | 0.38 | 1.07 | 6,622,200 | 55,184,528 | 0.12 | 1.023 | 23, 14 |
+
+AMD EPYC 7401P (1105 of 1384 samples dropped):
+
+| Row | Hirsel cycles | Rust cycles | Ratio | Before | Hirsel instructions | Rust instructions | Ratio | A/A | Samples |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| compile | 142,445,564 | 342,213,218 | 0.42 | 0.60 | 231,993,837 | 359,636,084 | 0.65 | 1.010 | 47, 21 |
+| check | 164,135,097 | 142,841,202 | 1.15 | 1.28 | 429,059,758 | 290,971,360 | 1.47 | 1.004 | 42, 14 |
+| deep-ref | 86,097,307 | 81,049,099 | 1.06 | 1.15 | 233,792,899 | 168,446,262 | 1.39 | 0.990 | 21, 19 |
+| drop | 8,157,092 | 32,869,872 | 0.25 | 0.82 | 6,623,175 | 55,185,936 | 0.12 | 1.016 | 40, 18 |
 
 ## Where the time goes
 
-Compilation does more work so that a check can do less. For each object
-schema it records the order of its named members, which are required, and
-whether a whole branch accepts any value of one type. Small name sets
-compare bytes in place of hashing, and patterns of the form `^literal`
-compare a prefix.
+The peer times `is_valid`, which gives a verdict and no reason. The Hirsel rows time its
+counterpart `conforms`. It loops over each object once and notes where every name that a
+subschema asks for stands, so `allOf`, `anyOf`, references and conditionals read a member's
+place instead of searching for it again. On the way it refuses duplicate names and charges
+the work budget. Setup and the package tests require `conforms` and `check` to agree on
+every case that does not assert a format, and on every bound.
 
-The peer times `is_valid`, which gives a verdict and no reason. The Hirsel
-rows time its counterpart `conforms`, in [judge.hirsel](hirsel/judge.hirsel).
-It visits each value once with its subschema, and on the way refuses
-duplicate names and oversized decimal exponents and charges the work budget.
-A value it cannot settle goes to `check`, which reads the instance first,
-then evaluates it and gives the path and reason of the first violation.
-Setup and the package tests require both to agree on every case that does not
-assert a format, and on every bound.
+A compiled schema is a few flat tables. That is why `drop` frees little and why `compile`
+takes less than half the cycles of the peer.
 
-Timing `check` in these rows cost 1.84 times the instructions in `check` and
-1.86 times in `deep-ref`. Samples taken only between enable and disable now
-put 36% of the `check` row in the object member pass and 8% in the pattern
-automaton.
-
-### Isolated compiler issue
-
-An earlier duplicate-name scan here, `repeats`, branched on the remaining
-byte count to load a word or a byte, saved that condition with `setae`, then
-tested it again and selected the stride with `cmovne`. The
-[standalone loop](../../../mine/veins/x64-load-width-stride/main.hirsel)
-keeps that branch and cursor choice. GCC 15.2 puts an immediate add of eight
-or one in the corresponding load arm. The arithmetic choices in
-`x64-condition-retested` have no such load branch.
-
-The [baseline](../../../mine/veins/x64-load-width-stride/baseline.hdata)
-uses seven alternating pairs at each of 10,003, 3,010,003 and 6,010,003
-iterations on CPU 14. Both sides hash the same prefixes of length 1 through
-64. All outputs matched. Swapping the first two bytes changed the first
-output from `10174151768546910722` to `9390263466866505501`. Subtracting
-the low median from the high median gives 2.118× the cycles and
-1.729× the instructions of the C twin on test host 5.
+On Intel `hirsel.ai/regex` takes 9% of the instructions of `check` and 11% of those of
+`deep-ref`, nearly all in its automaton loop.
