@@ -474,6 +474,13 @@ pkg fn drop_spill_stores(mut p: machine.Plan) {
     }
 }
 
+fn spill_bank() -> u64 {
+    machine.passes(machine.ARGS)
+        | reg_bit(machine.RAX)
+        | reg_bit(machine.R10)
+        | reg_bit(machine.R11)
+}
+
 // Every read of this spill must follow a store in the same straight-line block.
 // The frame may be reused on either side, but no exit can observe a missing store.
 fn local_spills(
@@ -487,10 +494,7 @@ fn local_spills(
         return []
     }
     let ops = view p.blocks[i].ops
-    let bank = machine.passes(machine.ARGS)
-        | reg_bit(machine.RAX)
-        | reg_bit(machine.R10)
-        | reg_bit(machine.R11)
+    let bank = spill_bank()
     let mut free = bank
     let mut live = entry_live(ins, i + 1)
     let mut reads = 0u64
@@ -532,25 +536,156 @@ fn local_spills(
     take changes
 }
 
-pkg fn keep_spills(mut p: machine.Plan, mut scratch: BackendScratch, v3: bool) {
-    let mut candidates: List[u64] = []
-    for i in 0u64 .. list.len(p.blocks) {
-        let ops = view p.blocks[i].ops
-        if list.len(ops) < 32 {
-            continue
-        }
-        let mut writes = 0u64
-        for o in ops {
-            if let machine.Move(dst: machine.Slot(_), ..) = o {
-                writes += 1
-                if writes == 3 {
-                    ir.push(mut candidates, i)
-                    break
+fn spill_read(p: machine.Plan, o: machine.Op) -> Option[u64] {
+    let (s, bank) = read_home(o)?
+    if bank == ALL_REGS && s >= frame.HOMES && s < p.frame && s != p.status {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn reload_reg(o: machine.Op) -> u64 {
+    if let machine.Move(dst: machine.Reg(r), ..) = o {
+        reg_bit(r)
+    } else {
+        0
+    }
+}
+
+// Keep a private word from one read to the next. A register is free for that
+// interval if dead at the first read and not written or lent out before the next.
+fn keep_reloads(
+    p: machine.Plan,
+    ins: List[u64],
+    facts: SlotFacts,
+    i: u64,
+) -> Option[List[machine.Op]] {
+    let ops = view p.blocks[i].ops
+    let bank = spill_bank()
+    let mut next: Map[u64, u64] = map.new()
+    let mut busy: Inline[u64, 16] = [int.U64_MAX; 16]
+    let mut kept: List[(u8, bool)] = []
+    let mut live = entry_live(ins, i + 1)
+    let mut stop = list.len(ops)
+    let mut j = stop
+    while j > 0 {
+        j -= 1
+        let o = ops[j]
+        live = live_before(p, ins, ops, j, live)
+        let writes = writes_of(p, ops, j)
+        if let machine.Move(dst: machine.Slot(s), ..) = o {
+            let _ = ir.map_remove(mut next, s)
+        } else if loop_op_forbidden(o) || slot_or_control_barrier(o, int.U64_MAX) {
+            stop = j
+        } else if let Some(s) = spill_read(p, o) && !exposed(facts.shared, s) {
+            let later = ir.map_get(next, s)
+            ir.map_insert(mut next, s, j)
+            if let Some(k) = later && k < stop {
+                let dst = reload_reg(o)
+                let mut free = bank & ~live & (~writes | dst)
+                let mut bits = free
+                while bits != 0 {
+                    let r: u64 = int.widen(int.trailing_zeros(bits))
+                    bits = bits & (bits - 1)
+                    if busy[r] < k {
+                        free = free & ~(1u64 << ir.narrow(r))
+                    }
+                }
+                if !list.is_empty(kept) && kept[k].0 != machine.NO_REG {
+                    free = free & reg_bit(kept[k].0)
+                } else {
+                    let last = reload_reg(ops[k])
+                    let reuse = free & (dst | last)
+                    if reuse != 0 || dst == 0 || last == 0 {
+                        free = reuse
+                    }
+                }
+                if free != 0 {
+                    if list.is_empty(kept) {
+                        list.fill(mut kept, list.len(ops), (machine.NO_REG, false))
+                    }
+                    let r: u8 = ir.narrow(int.trailing_zeros(free))
+                    kept[k] = (r, false)
+                    kept[j] = (r, true)
+                    busy[int.widen(r)] = j
                 }
             }
         }
+        let mut bits = writes & bank
+        while bits != 0 {
+            busy[int.widen::[u32, u64](int.trailing_zeros(bits))] = j
+            bits = bits & (bits - 1)
+        }
     }
-    if list.is_empty(candidates) {
+    if list.is_empty(kept) {
+        return None
+    }
+    let mut out: List[machine.Op] = list.with_capacity(list.len(ops))
+    let mut copied = machine.NO_REG
+    for k in 0u64 .. list.len(ops) {
+        let (r, load) = kept[k]
+        if r == machine.NO_REG {
+            if let machine.Extend(
+                dst: d,
+                src: s,
+                width: w,
+                signed: sign,
+            ) = ops[k] && d == s && d == copied {
+                push_extend(mut out, d, w, sign)
+            } else {
+                list.push(mut out, ops[k])
+            }
+            if !silent(ops[k]) {
+                copied = machine.NO_REG
+            }
+            continue
+        }
+        if load {
+            let (s, _) = option.unwrap(read_home(ops[k]))
+            list.push(mut out, machine.Move(dst: machine.Reg(r), src: machine.Slot(s)))
+        }
+        if let machine.Move(dst: machine.Reg(d), ..) = ops[k] {
+            shift_move(mut out, d, r)
+            copied = d
+        } else {
+            list.push(mut out, from_register(ops[k], r))
+            copied = machine.NO_REG
+        }
+    }
+    Some(take out)
+}
+
+pkg fn keep_spills(mut p: machine.Plan, mut scratch: BackendScratch, v3: bool) {
+    let mut candidates: List[u64] = []
+    let mut repeated: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[i].ops
+        let mut writes = 0u64
+        let mut seen = 0u64
+        let mut repeat = false
+        for o in ops {
+            if let machine.Move(dst: machine.Slot(_), ..) = o && list.len(ops) >= 32 {
+                writes += 1
+                if writes == 3 {
+                    ir.push(mut candidates, i)
+                }
+            }
+            if let Some(s) = spill_read(p, o) && !repeat {
+                let bit = 1u64 << ((s / 8) % 64)
+                if seen & bit != 0 {
+                    ir.push(mut repeated, i)
+                    repeat = true
+                } else {
+                    seen = seen | bit
+                }
+            }
+            if repeat && (writes >= 3 || list.len(ops) < 32) {
+                break
+            }
+        }
+    }
+    if list.is_empty(candidates) && list.is_empty(repeated) {
         return
     }
     let facts = slot_facts(p)
@@ -561,6 +696,11 @@ pkg fn keep_spills(mut p: machine.Plan, mut scratch: BackendScratch, v3: bool) {
             allocate_shifts(mut p, ins, facts, i)
         }
         spill_block(mut p, ins, facts, i)
+    }
+    for i in repeated {
+        if let Some(take ops) = keep_reloads(p, ins, facts, i) {
+            p.blocks[i].ops = take ops
+        }
     }
 }
 

@@ -97,3 +97,177 @@ fn x86_inner_loop_accumulator_does_not_shared_spill_on_overwrite_hint() {
     }
     assert(inner_params >= 2, "expected inner-loop parameters for k and sum")
 }
+
+// Reverse the argument order on the way to the latch and back. The two
+// parameter lists are cliques, so a word cannot take an occupied slot alone.
+fn carried_words(width: u64) -> ir.Body {
+    let head = 5u64
+    let latch = head + width + 1
+    let next = latch + width
+    let mut entry = "v0"
+    let mut params = "v\(head)"
+    let mut args = ""
+    let mut back = "v\(next)"
+    let mut names = ""
+    let mut out = ""
+    for i in 0u64 .. width {
+        let v = head + i + 1
+        let r = latch + width - 1 - i
+        string.push(mut entry, ", v\(1 + i % 3)")
+        string.push(mut params, ", v\(v)")
+        if i > 0 {
+            string.push(mut args, ", ")
+            string.push(mut names, ", ")
+            let z = next + 2 * i
+            let last = if i == 1 {
+                head + 1
+            } else {
+                z - 2
+            }
+            string.push(
+                mut out, "  v\(z - 1) = add v\(last), v\(last)\n  v\(z) = bitxor v\(z - 1), v\(v)\n",
+            )
+        }
+        string.push(mut args, "v\(head + width - i)")
+        string.push(mut names, "v\(latch + i)")
+        string.push(mut back, ", v\(r)")
+    }
+    let result = next + 2 * (width - 1)
+    load(
+        "graph v1\nvalues \(result + 1)\nb0(v0, v1, v2, v3):\n  v4 = const 1\n  jump b1(\(entry))\nb1(\(params)):\n  branch v\(head), b2(\(args)), b3\nb2(\(names)):\n  v\(next) = sub v\(head), v4\n  jump b1(\(back))\nb3:\n\(out)  return v\(result)\n",
+    )
+}
+
+@test
+fn loop_edges_keep_noninterfering_words_in_the_same_spill_slot() {
+    for width in [24u64, 41u64] {
+        let b = carried_words(width)
+        let (p, h, _) = result.unwrap(direct.native_selection(b))
+        assert(direct_check.native_plan(b, p) == Ok(()))
+        let mut copies = 0u64
+        let mut spills = 0u64
+        for i in 0u64 .. width {
+            let from = ir.value_name(ir.param(b, 1, i + 1))
+            let to = ir.value_name(ir.param(b, 2, width - i - 1))
+            if let (machine.Slot(s), machine.Slot(t)) = (h.locs[from], h.locs[to]) {
+                spills += 1
+                if s != t {
+                    copies += 1
+                }
+            }
+        }
+        for n in [0u64, 1u64, 5u64] {
+            let args: List[u64] = [n, 3u64, 19u64, 91u64]
+            let mut answer = 0u64
+            for i in 0u64 .. width {
+                answer = int.wrapping_add(answer, answer) ^ args[1 + i % 3]
+            }
+            assert(x86_run(p, args) == (answer, 0))
+        }
+        assert(spills != 0 && copies == 0, "\(copies) copies among \(spills) spills")
+    }
+}
+
+@test
+fn x86_keeps_repeated_spill_reads_until_the_slot_changes() {
+    let mut p = frame_plan(48, 40)
+    p.blocks[1]
+        .ops = [
+        machine.Move(dst: machine.Slot(16), src: machine.Reg(machine.RDI)),
+        machine.Jump(to: 2),
+    ]
+    let mut ops: List[machine.Op] = []
+    for i in 0u64 .. 2 {
+        if i == 1 {
+            list.push(mut ops, machine.Move(dst: machine.Slot(16), src: machine.Reg(machine.RSI)))
+        }
+        for j in 0u64 .. 4 {
+            list.push(mut ops, machine.Move(dst: machine.Reg(machine.RAX), src: machine.Slot(16)))
+            if j == 0 {
+                list.push(
+                    mut ops,
+                    machine.Extend(dst: machine.RAX, src: machine.RAX, width: 1, signed: false),
+                )
+            } else {
+                list.push(
+                    mut ops,
+                    machine.ArithImm(op: machine.Add, dst: machine.RAX, imm: int.narrow(j)),
+                )
+            }
+            list.push(mut ops, machine.Arith(op: machine.Add, dst: machine.RDX, src: machine.RAX))
+        }
+    }
+    list.push(mut ops, machine.Move(dst: machine.Reg(machine.RAX), src: machine.Slot(16)))
+    list.push(mut ops, machine.Ret)
+    list.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: take ops))
+    let mut q = clone(p)
+    let mut scratch = x86_64.backend_scratch()
+    x86_64.keep_spills(mut q, mut scratch, true)
+    for x in edge_words() {
+        for y in [0u64, 13u64, int.U64_MAX] {
+            assert(x86_run(q, [x, y, 42]) == x86_run(p, [x, y, 42]))
+        }
+    }
+    let mut reads = 0u64
+    for o in q.blocks[2].ops {
+        if let machine.Move(src: machine.Slot(16), ..) = o {
+            reads += 1
+        }
+    }
+    assert(list.len(q.blocks[2].ops) <= list.len(p.blocks[2].ops))
+    assert(reads == 2, "\(reads) reads across two definitions")
+}
+
+@test
+fn x86_interleaved_reloads_leave_live_arguments_and_stop_at_calls() {
+    let mut p = frame_plan(48, 40)
+    let mut ops: List[
+        machine.Op,
+    ] = [
+        machine.Move(dst: machine.Slot(16), src: machine.Reg(machine.RDI)),
+        machine.Move(dst: machine.Slot(24), src: machine.Reg(machine.RSI)),
+    ]
+    for pass in 0u64 .. 2 {
+        if pass == 1 {
+            list.push(mut ops, machine.Arith(op: machine.Xor, dst: machine.RDI, src: machine.RDX))
+            list.push(mut ops, machine.Call(member.Function(1), machine.passes(1)))
+            list.push(mut ops, br_move(machine.RDX, machine.RAX))
+        }
+        list.push(mut ops, machine.ArithSlot(op: machine.Xor, dst: machine.RDX, slot: 16))
+        for _ in 0u64 .. 3 {
+            for slot in [16u64, 24u64] {
+                list.push(
+                    mut ops,
+                    machine.Move(dst: machine.Reg(machine.RAX), src: machine.Slot(slot)),
+                )
+                list.push(mut ops, machine.ArithImm(op: machine.Mul, dst: machine.RAX, imm: 31))
+                list.push(
+                    mut ops,
+                    machine.Arith(op: machine.Add, dst: machine.RDX, src: machine.RAX),
+                )
+            }
+        }
+        if pass == 0 {
+            for r in [machine.RSI, machine.RCX, machine.R8, machine.R9] {
+                list.push(mut ops, machine.Arith(op: machine.Xor, dst: machine.RDX, src: r))
+            }
+        }
+    }
+    list.push(mut ops, br_move(machine.RAX, machine.RDX))
+    list.push(mut ops, machine.Ret)
+    p.blocks[1].ops = take ops
+    let mut q = clone(p)
+    let mut scratch = x86_64.backend_scratch()
+    x86_64.keep_spills(mut q, mut scratch, false)
+    for x in edge_words() {
+        let args: List[u64] = [x, x ^ 91, 23, 45, 67, 89]
+        assert(x86_run(q, args) == x86_run(p, args))
+    }
+    let mut reads = 0u64
+    for o in q.blocks[1].ops {
+        if let machine.Move(src: machine.Slot(_), ..) | machine.ArithSlot(..) = o {
+            reads += 1
+        }
+    }
+    assert(reads == 4, "\(reads) reads of two words across a call")
+}
