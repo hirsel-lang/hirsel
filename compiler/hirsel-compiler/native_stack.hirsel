@@ -23,41 +23,50 @@ pub type StackGraph: codec {
     roles: Bytes,
     callbacks: List[u64],
     cleaning: List[(u64, List[u32], List[u64])],
+    // 1 for each member that a finalizer reaches.
+    finalizing: Bytes,
 }
 
 fn no_stack_graph() -> StackGraph {
-    StackGraph(roles: [], callbacks: [], cleaning: [])
+    StackGraph(roles: [], callbacks: [], cleaning: [], finalizing: [])
 }
 
-// Each member as the proof reads it. A routine has no frame here: the proof counts the deepest one.
+// What a member is to the proof.
+const CALLED_BACK: u8 = 1
+
+const WALKS: u8 = 2
+
+const FINALIZES: u8 = 3
+
+const PRIVATE: u8 = 4
+
+// An image as its two proofs read it.
+type StackImage {
+    bodies: List[stack_proof.StackBody],
+    finalizers: List[FinalizerImage],
+}
+
+// Each member as the proof reads it, and what a finalizer is to it: a body that ends a chain, as one
+// with a check does, because `finalizer_reach` counts what runs below it. A routine has no frame here: the proof counts the deepest one.
 // What a routine calls may be called from anywhere, except by the start routine, which only runs
 // at the top of the stack. The routine that enters a protected kernel is a runtime routine like
 // any other that calls back.
-fn stack_bodies(
-    m: source.syntax.Module,
-    c: check.Checked,
-    next: Inputs,
-    members: List[member.Member],
-) -> List[stack_proof.StackBody] {
-    let mut graph = no_stack_graph()
-    stack_graph(m, c, next, members, mut graph)
-}
-
 fn stack_role(m: source.syntax.Module, c: check.Checked, next: Inputs, item: member.Member) -> u8 {
     if let member.Function(id) = item.header.origin && int.widen(id) >= list.len(c.signatures) {
         if let Some((action, _)) = helper_of(next, item) {
             if lower.is_callback(action) {
-                return 1
+                return CALLED_BACK
             }
-            if action == lower.RELEASE_WALK
-                || action == lower.CAPTURE_WALK
-                || action == lower.ERASED_WALK {
-                return 2
+            if lower.is_finalizer_helper(action) {
+                return FINALIZES
+            }
+            if lower.is_walk(action) {
+                return WALKS
             }
         }
     }
     if is_private(m, item) {
-        4u8
+        PRIVATE
     } else {
         0u8
     }
@@ -69,7 +78,7 @@ pkg fn stack_graph(
     next: Inputs,
     members: List[member.Member],
     mut graph: StackGraph,
-) -> List[stack_proof.StackBody] {
+) -> StackImage {
     let n = list.len(members)
     let mut places = member.symbol_table()
     let mut reusable = true
@@ -94,9 +103,15 @@ pkg fn stack_graph(
     let mut kernels: List[u64] = ir.empty_list()
     let mut called_back: List[u64] = ir.empty_list()
     let mut cleaning: List[(u64, List[u32])] = ir.empty_list()
+    let mut finalizing: List[u64] = ir.empty_list()
+    let mut named: List[u64] = ir.empty_list()
+    let mut by_routine: List[(u32, u64)] = ir.empty_list()
     for i in 0u64 .. n {
         let item = view members[i]
-        let guarded = item.exec.guarded
+        if flags[i] == FINALIZES {
+            ir.push(mut finalizing, i)
+        }
+        let guarded = item.exec.guarded || flags[i] == FINALIZES
         // The return address and the saved frame pointer are part of a frame.
         let mut frame = item.exec.frame + 16
         let mut calls: List[u64] = ir.empty_list()
@@ -125,14 +140,20 @@ pkg fn stack_graph(
                 ir.push(mut calls, n)
                 continue
             }
+            if let member.Runtime(id) = item.header.origin && routine {
+                ir.push(mut by_routine, (id, at))
+            }
             if protected {
                 ir.push(mut kernels, at)
             } else if routine || names_only(r.kind) {
                 ir.push(mut taken, at)
-            } else if flags[at] == 1 {
+                if !routine && flags[at] != CALLED_BACK {
+                    ir.push(mut named, at)
+                }
+            } else if flags[at] == CALLED_BACK {
                 ir.push(mut called_back, at)
             } else if !guarded {
-                if at == i && flags[at] == 2 {
+                if at == i && flags[at] == WALKS {
                     frame = 2 * (item.exec.frame + 16)
                 } else {
                     ir.push(mut calls, at)
@@ -188,11 +209,121 @@ pkg fn stack_graph(
             ir.push(mut graph.cleaning, (at, ir.dup(used), ir.dup(bodies[at].releases)))
         }
     }
+    let mut finalizers: List[FinalizerImage] = []
+    if !list.is_empty(finalizing) {
+        let found = FinalizerEdges(
+            places: take places,
+            routines: take routines,
+            callbacks: take callbacks,
+            by_routine: take by_routine,
+        )
+        for at in finalizing {
+            let held = match helper_of(next, members[at]) {
+                Some((_, ty)) if may_hold_code(m, c, ty) => ir.dup(named),
+                Some(_) | None => [],
+            }
+            let image = finalizer_image(
+                at,
+                held,
+                fn(i: u64) -> FinalizerBody {
+                    member_body(m, c, next, members, found, flags, i)
+                },
+            )
+            ir.push(mut finalizers, take image)
+        }
+        if reusable {
+            ir.fill(mut graph.finalizing, n, 0u8)
+            for image in finalizers {
+                for at in image.reached {
+                    graph.finalizing[at] = 1
+                }
+            }
+        }
+        let FinalizerEdges(callbacks: take kept, ..) = take found
+        callbacks = take kept
+    }
     if reusable {
         graph.roles = take flags
         graph.callbacks = ir.dup(callbacks.every)
     }
-    take bodies
+    StackImage(bodies: take bodies, finalizers: take finalizers)
+}
+
+// What names the bodies that a routine may run.
+type FinalizerEdges {
+    places: member.SymbolTable,
+    routines: CleaningRoutines,
+    callbacks: Callbacks,
+    // Each function that a routine of the image calls or names.
+    by_routine: List[(u32, u64)],
+}
+
+fn member_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    next: Inputs,
+    members: List[member.Member],
+    found: FinalizerEdges,
+    flags: Bytes,
+    i: u64,
+) -> FinalizerBody {
+    let item = view members[i]
+    let mut out = FinalizerBody(
+        frame: item.exec.frame + 16,
+        calls: [],
+        named: [],
+        runs: [],
+        points: false,
+    )
+    let mut used: List[u32] = []
+    let mut adapts = false
+    let mut spelled: Map[u64, bool] = map.new()
+    for r in item.refs {
+        ir.map_insert(mut spelled, r.insn, true)
+        if let member.Runtime(id) = r.target {
+            if cleans(found.routines, id) {
+                ir.push(mut used, id)
+            }
+            adapts = adapts || runs_adapters(found.routines, id)
+            for (routine, at) in found.by_routine {
+                if routine == id {
+                    ir.push(mut out.runs, at)
+                }
+            }
+            continue
+        }
+        let member.Function(_) = r.target else {
+            continue
+        }
+        let Some(at) = member.symbol_get(found.places, r.target) else {
+            continue
+        }
+        if flags[at] == CALLED_BACK {
+            continue
+        }
+        if at == i && flags[at] == WALKS {
+            out.frame = 2 * (item.exec.frame + 16)
+        } else if names_only(r.kind) {
+            ir.push(mut out.named, at)
+        } else {
+            ir.push(mut out.calls, at)
+        }
+    }
+    for insn in item.exec.calls {
+        out.points = out.points || !map.contains(spelled, insn)
+    }
+    if !list.is_empty(used) {
+        let helper = helper_of(next, item)
+        ir.extend(mut out.runs, cleaned_by(m, c, found.routines, found.callbacks, used, helper))
+    }
+    if adapts {
+        for at in found.callbacks.every {
+            if let Some((action, _)) = helper_of(next, members[at]) && !lower.is_task_body(action) {
+                ir.push(mut out.runs, at)
+            }
+        }
+    }
+    out
 }
 
 type StackEdges {
@@ -208,6 +339,7 @@ fn stack_edges(
 ) -> Option[StackEdges] {
     let mut edges = StackEdges(fixed: map.new(), calls: map.new())
     let row = view old.rows[k]
+    let guarded = row.guarded || roles[k] == FINALIZES
     let routine = if let member.Runtime(id) = row.origin {
         id != START
     } else {
@@ -223,15 +355,15 @@ fn stack_edges(
             None => layout.patch_at(old.rows, k, i),
         }
         match r.target {
-            member.Runtime(_) => if !row.guarded {
+            member.Runtime(_) => if !guarded {
                 ir.map_insert(mut edges.fixed, (r.target, false), true)
             },
             member.Function(_) => {
                 let at = member.symbol_get(old.old_by_origin, r.target)?
                 let named = routine || names_only(r.kind)
-                if named || roles[at] == 1 || at == k && roles[k] == 2 {
+                if named || roles[at] == CALLED_BACK || at == k && roles[k] == WALKS {
                     ir.map_insert(mut edges.fixed, (r.target, named), true)
-                } else if !row.guarded && !old.rows[at].guarded {
+                } else if !guarded && !old.rows[at].guarded && roles[at] != FINALIZES {
                     ir.map_insert(mut edges.calls, at, true)
                 }
             },
@@ -302,6 +434,8 @@ pkg fn same_stack(
     let mut remap: List[u64] = list.with_capacity(n)
     ir.fill(mut remap, n, n)
     let mut roles = ir.dup(table.stack.roles)
+    let mut finalizing = ir.dup(table.stack.finalizing)
+    let reaches = !list.is_empty(finalizing)
     let mut dirty: List[u64] = []
     for i in 0u64 .. n {
         let item = view members[i]
@@ -332,14 +466,23 @@ pkg fn same_stack(
         }
         if k != i {
             roles[i] = table.stack.roles[k]
+            if reaches {
+                finalizing[i] = table.stack.finalizing[k]
+            }
         }
         if (i == 0 || i >= list.len(s.features) || !s.features[i].matches)
-            && !layout.same_patches(old.rows, k, item.refs, false) {
+            // A call through a pointer below a finalizer is in no reference.
+            && (
+                reaches && finalizing[i] == 1 || !layout.same_patches(old.rows, k, item.refs, false)
+            ) {
             ir.push(mut dirty, k)
         }
     }
     for k in dirty {
-        if !covered_edges(old, table.stack.roles, members, remap, k) {
+        // A new edge below a finalizer may close a cycle or lengthen its chain, and so may a handle
+        // of a new kind for a payload.
+        if reaches && (table.stack.finalizing[k] == 1 || gives_cleaner(next, members[remap[k]]))
+            || !covered_edges(old, table.stack.roles, members, remap, k) {
             return None
         }
     }
@@ -384,11 +527,26 @@ pkg fn same_stack(
         roles: take roles,
         callbacks: replace(mut callbacks.every, []),
         cleaning: take cleaning,
+        finalizing: take finalizing,
     ))
 }
 
+// Whether the body gives a routine the cleanup of a payload, as one that makes a handle does.
+fn gives_cleaner(next: Inputs, item: member.Member) -> bool {
+    for r in item.refs {
+        if let Some((action, _)) = helper_named(next, r.target) && lower.cleans_payload(action) {
+            return true
+        }
+    }
+    false
+}
+
 fn helper_of(next: Inputs, item: member.Member) -> Option[(u8, u32)] {
-    let member.Function(id) = item.header.origin else {
+    helper_named(next, item.header.origin)
+}
+
+fn helper_named(next: Inputs, name: member.Symbol) -> Option[(u8, u32)] {
+    let member.Function(id) = name else {
         return None
     }
     let slot = ir.map_get(next.index, id)?
@@ -412,17 +570,21 @@ fn is_private(m: source.syntax.Module, item: member.Member) -> bool {
 fn stack_body_text(
     m: source.syntax.Module,
     c: check.Checked,
-    next: Inputs,
-    item: member.Member,
+    function: Option[u32],
+    helper: Option[(u8, u32)],
     mut lines: List[check.FileLines],
 ) -> String {
-    if let member.Function(id) = item.header.origin {
+    if let Some(id) = function {
         if int.widen(id) < list.len(c.signatures) {
             return check.source_site(m, mut lines, ir.narrow(position_of(m, c, int.widen(id))))
         }
     }
-    let Some((action, ty)) = helper_of(next, item) else {
+    let Some((action, ty)) = helper else {
         return "a generated body"
+    }
+    if lower.is_finalizer_helper(action) {
+        let site = check.source_site(m, mut lines, finalizer_start(m, c, ty))
+        return ir.cat4("the finalizer of `", types.type_text(m, c.tys, ty), "` at ", site)
     }
     if lower.is_fn_helper(action) {
         let site = check.source_site(m, mut lines, ir.narrow(position_of(m, c, int.widen(ty))))
@@ -477,6 +639,16 @@ fn stack_body_text(
     ir.cat3(text, " at ", check.source_site(m, mut lines, start))
 }
 
+// Where the body of the finalizer of `ty` starts.
+fn finalizer_start(m: source.syntax.Module, c: check.Checked, ty: u32) -> u32 {
+    if let types.RecordOf(r) = c.tys[int.widen(ty)] {
+        if let Some(own) = m.records[int.widen(r)].finalizer {
+            return source.syntax.expr_span(m, own.body).start
+        }
+    }
+    0
+}
+
 fn stack_fault_text(
     m: source.syntax.Module,
     c: check.Checked,
@@ -500,22 +672,58 @@ fn stack_fault_text(
         ),
         stack_proof.Missing(body: i) => (": this calls a body that is not there: ", [i]),
     }
-    let mut lines: List[check.FileLines] = ir.empty_list()
     let mut out = ir.cat2("FAIL-17: the stack below the allowance does not hold this program", what)
+    put_chain(member_rows(m, c, next, members, bodies), mut out)
+    take out
+}
+
+// The name and the frame of each member at `places`.
+fn member_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    next: Inputs,
+    members: List[member.Member],
+    places: List[u64],
+) -> List[(String, u64)] {
+    let mut lines: List[check.FileLines] = ir.empty_list()
+    let mut out: List[(String, u64)] = list.with_capacity(list.len(places))
+    for at in places {
+        let text = member_text(m, c, next, members[at], mut lines)
+        ir.push(mut out, (take text, members[at].exec.frame + 16))
+    }
+    out
+}
+
+fn member_text(
+    m: source.syntax.Module,
+    c: check.Checked,
+    next: Inputs,
+    item: member.Member,
+    mut lines: List[check.FileLines],
+) -> String {
+    let function = if let member.Function(id) = item.header.origin {
+        Some(id)
+    } else {
+        None
+    }
+    stack_body_text(m, c, function, helper_of(next, item), mut lines)
+}
+
+// Names the bodies of a chain in the order they call each other, with the frame of each.
+fn put_chain(chain: List[(String, u64)], mut out: String) {
     let mut sum = 0u64
-    for at in bodies {
-        sum += members[at].exec.frame + 16
+    for (_, frame) in chain {
+        sum += frame
     }
     // A long chain names the frames that matter to it.
-    let floor = if list.len(bodies) > 16 {
+    let floor = if list.len(chain) > 16 {
         sum / 32
     } else {
         0
     }
     let mut left_out = 0u64
     let mut first = true
-    for at in bodies {
-        let frame = members[at].exec.frame + 16
+    for (text, frame) in chain {
         if frame < floor && !first {
             left_out += 1
             continue
@@ -524,13 +732,36 @@ fn stack_fault_text(
             ir.put_text(mut out, ", ")
         }
         first = false
-        ir.put_text(mut out, stack_body_text(m, c, next, members[at], mut lines))
+        ir.put_text(mut out, text)
         ir.put_text(mut out, ir.numbered(" (", frame, " bytes)"))
     }
     if left_out > 0 {
         ir.put_text(mut out, ir.numbered(", and ", left_out, " with smaller frames"))
     }
-    take out
+}
+
+// Why a finalizer of the image does not fit in the stack that is kept for it.
+fn member_refusal(
+    m: source.syntax.Module,
+    c: check.Checked,
+    next: Inputs,
+    members: List[member.Member],
+    finalizers: List[FinalizerImage],
+) -> Option[String] {
+    let mut lines: List[check.FileLines] = []
+    for image in finalizers {
+        let refusal = finalizer_refusal(
+            image,
+            mut lines,
+            fn(at: u64, mut lines: List[check.FileLines]) -> String {
+                member_text(m, c, next, members[at], mut lines)
+            },
+        )
+        if option.is_some(refusal) {
+            return take refusal
+        }
+    }
+    None
 }
 
 pkg fn linked_members(
@@ -565,11 +796,16 @@ pkg fn linked_members(
         s.stack = take graph
         return Ok((take batch, take proved))
     }
-    let Error(fault) = stack_proof.prove(stack_graph(m, c, batch.next, members, mut s.stack)) else {
+    let image = stack_graph(m, c, batch.next, members, mut s.stack)
+    if let Some(take why) = member_refusal(m, c, batch.next, members, image.finalizers) {
+        return Error(take why)
+    }
+    let Error(fault) = stack_proof.prove(image.bodies) else {
         return Ok((take batch, take proved))
     }
     // With tasks, a body has a check unless it is a small leaf or a generated one, and compiling
-    // again adds none. What the runtime takes on Darwin is not known yet.
+    // again adds none. What the runtime takes on Darwin is not known yet, so there only the
+    // finalizers are proved, and not the chain that leads to one.
     if check.task_root(c) || check.scoped_root(c) {
         if batch.target == member.Aarch64Darwin {
             s.stack = no_stack_graph()
@@ -585,10 +821,14 @@ pkg fn linked_members(
         take again,
         take whole,
     ) = compiled_members(mut s, m, c, object, grants, mut trace) ?=> |why| ir.cat2(EVERY_CHECK, why)
-    if let Error(
-        fault,
-    ) = stack_proof.prove(stack_bodies(m, c, again.next, direct_check.proved(whole))) {
-        return Error(stack_fault_text(m, c, again.next, direct_check.proved(whole), fault))
+    let members = direct_check.proved(whole)
+    let mut graph = no_stack_graph()
+    let image = stack_graph(m, c, again.next, members, mut graph)
+    if let Some(take why) = member_refusal(m, c, again.next, members, image.finalizers) {
+        return Error(take why)
+    }
+    if let Error(fault) = stack_proof.prove(image.bodies) {
+        return Error(stack_fault_text(m, c, again.next, members, fault))
     }
     Ok((take again, take whole))
 }

@@ -46,16 +46,14 @@ fn a_refused_activation_drops_its_owned_arguments_and_the_run_goes_on() -> Resul
 @test
 fn finalizers_of_a_refused_recursion_run_in_the_cleanup_margin() -> Result[(), ()] {
     let source =
-        #|fn deep(n: u64) -> u64 {
-        #|    if n > 1000000 {
-        #|        let mut wide: Inline[u64, 512] = [0u64; 512]
-        #|        wide[n % 512] = n
-        #|        return wide[0]
-        #|    }
-        #|    if n == 0 { 0 } else { deep(n - 1) + 1 }
+        #|fn wide(n: u64) -> u64 {
+        #|    let mut row: Inline[u64, 25000] = [n; 25000]
+        #|    row[n % 25000] = n + 1
+        #|    row[(n * 7) % 25000]
         #|}
         #|resource type Probe { out: Stdout, depth: u64 } drop(p) {
-        #|    if deep(p.depth % 2 + 6) > 5 && p.depth > 99998 { let _ = stdout.write(p.out, "p") }
+        #|    let near = p.depth % 500 != 0 || wide(p.depth + 1) > 0
+        #|    if near && p.depth > 99998 { let _ = stdout.write(p.out, "p") }
         #|}
         #|fn probed(out: Stdout, n: u64) -> u64 {
         #|    if n > 1000000 {
@@ -279,8 +277,11 @@ fn a_generated_release_that_leads_back_to_its_caller_is_refused() -> Result[(), 
         Error(why) => fail(why),
     }
     let members = clone(direct_check.proved(proved))
-    let mut graph = native.StackGraph(roles: [], callbacks: [], cleaning: [])
-    let bodies = native.stack_graph(m, c, batch.next, members, mut graph)
+    let mut graph = native.StackGraph(roles: [], callbacks: [], cleaning: [], finalizing: [])
+    let native.StackImage(
+        bodies: bodies,
+        ..,
+    ) = native.stack_graph(m, c, batch.next, members, mut graph)
     assert(result.is_ok(stack_proof.prove(bodies)))
     let mut closed = 0u64
     for i in 0u64 .. list.len(bodies) {
@@ -299,8 +300,16 @@ fn a_generated_release_that_leads_back_to_its_caller_is_refused() -> Result[(), 
             let mut r = data_ref(member.CallRel32, 0, 0)
             r.target = members[i].header.origin
             list.push(mut back[callee].refs, r)
-            let mut again = native.StackGraph(roles: [], callbacks: [], cleaning: [])
-            let around = native.stack_graph(m, c, batch.next, back, mut again)
+            let mut again = native.StackGraph(
+                roles: [],
+                callbacks: [],
+                cleaning: [],
+                finalizing: [],
+            )
+            let native.StackImage(
+                bodies: around,
+                ..,
+            ) = native.stack_graph(m, c, batch.next, back, mut again)
             if let Error(stack_proof.Cycle(..)) = stack_proof.prove(around) {
                 closed += 1
             } else {
@@ -310,4 +319,130 @@ fn a_generated_release_that_leads_back_to_its_caller_is_refused() -> Result[(), 
     }
     assert(closed > 0)
     Ok(())
+}
+
+// A resource whose finalizer runs `body`, in a program that has the functions `rows` too.
+fn finalizer_program(rows: String, body: String) -> String {
+    let wide =
+        #|fn one(n: u64) -> u64 {
+        #|    let mut row: Inline[u64, 14000] = [n; 14000]
+        #|    row[n % 14000] = n + 1
+        #|    row[(n * 7) % 14000] + two(n + 3)
+        #|}
+        #|fn two(n: u64) -> u64 {
+        #|    let mut row: Inline[u64, 14000] = [n; 14000]
+        #|    row[n % 14000] = n + 1
+        #|    row[(n * 7) % 14000]
+        #|}
+        #|fn deep(n: u64) -> u64 { if n == 0 { 0 } else { deep(n - 1) * 3 + 1 } }
+        #|fn again(n: u64) -> u64 {
+        #|    if n > 0 { let _ = result.unwrap(Held(n: n - 1, f: two)) }
+        #|    n
+        #|}
+        #|resource type Held { n: u64, f: fn(u64) -> u64 }
+    let main =
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let _held = result.unwrap(Held(n: 3, f: two))
+        #|    Ok(())
+        #|}
+        #|
+    "\(rows)\n\(wide) drop(h) {\n\(body)\n}\n\(main)"
+}
+
+/// oracle: the margin of 262,144 bytes (FAIL-17). `one` and `two` have arrays of 112,000 bytes each.
+/// bug: a finalizer whose calls do not fit builds, and stops halfway when it starts near the limit.
+@test
+fn a_finalizer_that_may_not_fit_is_refused_by_name() -> Result[(), String] {
+    let cycle = "can reach a cycle of calls"
+    let large = "more than the 262144 kept for it"
+    let row = "let mut row: Inline[u64, 14000] = [h.n; 14000]\nrow[h.n % 14000] = 7\n"
+    let cases: List[
+        (String, Option[String]),
+    ] = [
+        ("assert(one(h.n) < 1000)", None),
+        (
+            "let mut row: Inline[u64, 40000] = [h.n; 40000]\nrow[h.n] = 7\nassert(row[(h.n * 7) % 40000] < 1000)",
+            Some(clone(large)),
+        ),
+        ("\(row)assert(one(row[(h.n * 7) % 14000]) < 1000)", Some(large)),
+        ("assert(deep(h.n) < 1000)", Some(clone(cycle))),
+        ("assert(again(h.n) < 1000)", Some(clone(cycle))),
+        ("let f = h.f\nassert(f(h.n) < 1000)", None),
+    ]
+    for (body, why) in cases {
+        finalizer_builds(finalizer_program("", body), body, false, why)?
+    }
+    // A desk hands out resources on the channel where one says that it ended.
+    let desk =
+        #|type Desk: send = Handed(Held) | Ended(End)
+        #|type End: send = Plain | At(u64)
+        #|resource type Held: send { n: u64, desk: Sender[Desk] } drop(p) { let _ = channel.try_send(p.desk, Ended(Plain)) }
+        #|pub fn main(tasks: Tasks) -> Result[(), Exit] {
+        #|    let (desk, inbox): (Sender[Desk], Receiver[Desk]) = channel.new(1)
+        #|    let _ = channel.try_send(desk, Handed(result.unwrap(Held(n: 5, desk: channel.sender(desk)))))
+        #|    let _ = take inbox
+        #|    Ok(())
+        #|}
+        #|
+    let written = "let _ = channel.try_send(p.desk, Ended(Plain))"
+    let handed = "Handed(result.unwrap(Held(n: p.n - 1, desk: channel.sender(p.desk))))"
+    let again = swap(desk, written, "let _ = channel.try_send(p.desk, \(handed))")
+    let either = "let some = if p.n == 0 { Ended(Plain) } else { \(handed) }"
+    let bound = swap(desk, written, "\(either)\n let _ = channel.try_send(p.desk, take some)")
+    finalizer_builds(desk, "a case written in the send", true, None)?
+    finalizer_builds(again, "a resource written in the send", true, Some(clone(cycle)))?
+    finalizer_builds(bound, "a message that is bound", true, Some(clone(cycle)))?
+    // Only a pointer in the resource leads to `deep`.
+    let body = "let f = h.f\nassert(f(h.n) < 1000)"
+    let named = swap(finalizer_program("", body), "Held(n: 3, f: two)", "Held(n: 3, f: deep)")
+    finalizer_builds(named, "a pointer to deep", false, Some(clone(cycle)))
+}
+
+fn finalizer_builds(
+    source: String,
+    case: String,
+    tasks: bool,
+    why: Option[String],
+) -> Result[(), String] {
+    let (m, c) = st_check_source(source) ?=> |_| "\(case): not checked"
+    let rows: List[(u32, u64, bool, bool)] = if tasks {
+        [(types.TASKS, 0u64, false, false)]
+    } else {
+        []
+    }
+    for target in [member.X86_64Linux, member.Aarch64Linux, member.Aarch64Darwin] {
+        let mut s = native.session()
+        let mut trace = native.walk()
+        let object = Some((0u64, target, true, false))
+        let got = match native.linked_members(mut s, m, c, object, rows, mut trace) {
+            Ok(_) => None,
+            Error(text) => Some(text),
+        }
+        finalizer_answer(case, got, why)?
+    }
+    let (m, c) = check_windows_program_module(source)?
+    let grants: List[native.Grant] = if tasks {
+        [option.unwrap(native.grant("Tasks"))]
+    } else {
+        []
+    }
+    let got = match win_pe_compiles(m, c, grants) {
+        Ok(_) => None,
+        Error(text) => Some(text),
+    }
+    finalizer_answer("\(case) on Windows", got, why)
+}
+
+fn finalizer_answer(case: String, got: Option[String], why: Option[String]) -> Result[(), String] {
+    match (got, why) {
+        (None, None) => Ok(()),
+        (
+            Some(text),
+            Some(part)
+        ) if string.contains(text, "FAIL-17")
+            && string.contains(text, part)
+            && string.contains(text, "the finalizer of `Held`") => Ok(()),
+        (Some(text), _) => Error("\(case): \(text)"),
+        (None, Some(_)) => Error("\(case): built"),
+    }
 }

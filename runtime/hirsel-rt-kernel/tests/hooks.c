@@ -229,7 +229,7 @@ static void causes(void) {
     hirsel_core_context_free(ctx);
 }
 
-extern void hirsel_core_finalizer_begin(W,W,W), hirsel_core_finalizer_end(W,W), hirsel_core_resource_free(W,W);
+extern void hirsel_core_finalizer_begin(W,W,W), hirsel_core_finalizer_end(W,W,W), hirsel_core_resource_free(W,W);
 extern void hirsel_core_reached(W,W);
 extern Allocation hirsel_core_resource_alloc(W,W,W,W,W);
 static W resource(W ctx) {
@@ -245,30 +245,30 @@ static void failed(W ctx,W site) {
 // FAIL-2: a failure in a core function has the site of the call that reached it. The drops that
 // the failure causes have calls of their own, whose sites differ.
 static void reached(void) {
-    W ctx = hirsel_core_context_new(1048576), all[4], outer[4], inner[4];
+    W ctx = hirsel_core_context_new(1048576), all[4], outer[4], inner[4], slot[4][7];
     hirsel_core_task_bind(ctx);
     assert(hirsel_core_isolate_enter(ctx,outer).entered);
     for (W i = 0; i < 4; i++) all[i] = resource(ctx);
     failed(ctx,1);
     hirsel_core_raise_builtin(ctx,1,0);
-    hirsel_core_finalizer_begin(ctx,all[0],0);
+    hirsel_core_finalizer_begin(ctx,all[0],(W)slot[0]);
     failed(ctx,3);
     hirsel_core_raise_builtin(ctx,1,0);
-    hirsel_core_finalizer_begin(ctx,all[1],0);
-    hirsel_core_finalizer_begin(ctx,all[2],0);
+    hirsel_core_finalizer_begin(ctx,all[1],(W)slot[1]);
+    hirsel_core_finalizer_begin(ctx,all[2],(W)slot[2]);
     assert(hirsel_core_isolate_enter(ctx,inner).entered);
     failed(ctx,20);
     caught(ctx,20,20);
     failed(ctx,5);
-    hirsel_core_finalizer_end(ctx,all[2]);
+    hirsel_core_finalizer_end(ctx,all[2],(W)slot[2]);
     failed(ctx,6);
-    hirsel_core_finalizer_end(ctx,all[1]);
+    hirsel_core_finalizer_end(ctx,all[1],(W)slot[1]);
     hirsel_core_raise_builtin(ctx,1,7);
     hirsel_core_reached(ctx,4);
-    hirsel_core_finalizer_begin(ctx,all[3],0);
+    hirsel_core_finalizer_begin(ctx,all[3],(W)slot[3]);
     failed(ctx,8);
-    hirsel_core_finalizer_end(ctx,all[3]);
-    hirsel_core_finalizer_end(ctx,all[0]);
+    hirsel_core_finalizer_end(ctx,all[3],(W)slot[3]);
+    hirsel_core_finalizer_end(ctx,all[0],(W)slot[0]);
     hirsel_core_reached(ctx,2);
     failed(ctx,9);
     caught(ctx,1,9);

@@ -1493,7 +1493,7 @@ fn typed_primitive(
                 || kind == check.CONNECTION_NEW
         )
             && typed_handle(m, e) {
-            typed_service(m, c, mut l, e, first, t, take values)?
+            typed_service(m, c, mut l, e, first, t, take values, !list.is_empty(modes))?
         } else if kind == check.MAKE_ASCII_CASE {
             let home = typed_home(mut l, places[int.widen(args[0].id)])
             make_ascii_case(mut l, home, c.target[i])
@@ -1947,9 +1947,11 @@ fn typed_channel_send(
     c: check.Checked,
     mut l: Lower,
     ty: u32,
+    e: source.syntax.ExprId,
     ch: ir.ValueId,
     val: List[ir.ValueId],
     poll: bool,
+    discarded: bool,
 ) -> Result[Values, String] {
     let Some((_, err_ty)) = result_parts(c, ty) else {
         return Error("expected send result")
@@ -1969,6 +1971,13 @@ fn typed_channel_send(
         let ok_v = variant_value(m, c, mut l, ty, 0, ir.empty_list())
         jump(mut l, done, ok_v)
         l.cur = Some(err_b)
+        if discarded {
+            release_unsent(m, c, mut l, e, types.payload(m, c.tys, c.field_ty, err_ty, 0)[0], val)
+            let empty = variant_value(m, c, mut l, ty, 0, [])
+            jump(mut l, done, empty)
+            l.cur = Some(done)
+            return Ok(Some(params_of(l, done)))
+        }
         let is_full = compare(mut l, ir.Eq, types.U64, code, one_v)
         let full_b = block(mut l, 0)
         let closed_b = block(mut l, 0)
@@ -1998,6 +2007,116 @@ fn typed_channel_send(
     }
     l.cur = Some(done)
     Ok(Some(params_of(l, done)))
+}
+
+// Whether the call is a send that does not wait. One whose result nobody reads releases a refused
+// message itself.
+pkg fn sends_or_releases(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    let Some((q, n)) = check.handle_call_target(m, e.index) else {
+        return false
+    }
+    let unit = check.token_text(m, q)
+    (unit == "channel" || unit == "conn")
+        && check.token_text(m, n) == "try_send"
+        && typed_handle(m, e)
+}
+
+// Release a message that the call `e` could not send. Only the parts of the case that the call
+// writes are released, so a finalizer may send a case of a type that can hold its own resource
+// (FAIL-17).
+fn release_unsent(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    item: u32,
+    message: List[ir.ValueId],
+) {
+    let Call(args: args, ..) = source.syntax.expr(m, e) else {
+        return
+    }
+    let mark = list.len(l.scope)
+    hold_written(m, c, mut l, check.arg(m, args, 1).value, item, message, 0)
+    let previous = replace(mut l.unwind, true)
+    close_to(m, c, mut l, mark)
+    l.unwind = previous
+}
+
+// Hold the parts of the value of `x`, whose words start at `from`, down to those that `x` does not
+// write as a constructor.
+fn hold_written(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+    t: u32,
+    words_of: List[ir.ValueId],
+    from: u64,
+) {
+    let Some((first, parts)) = written_parts(m, c, x, t) else {
+        hold_temp(m, c, mut l, slice(words_of, from, words(m, c, t)), t)
+        return
+    }
+    let mut at = from + first
+    for (part, ty) in parts {
+        hold_written(m, c, mut l, part, ty, words_of, at)
+        at += words(m, c, ty)
+    }
+}
+
+// The fields that `x` writes for a value of type `t`, in the order of their declaration, and the
+// word at which they start.
+fn written_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    t: u32,
+) -> Option[(u64, List[(source.syntax.ExprId, u32)])] {
+    let at: u64 = int.widen(x.index)
+    if c.types[at] != t || resource_of(m, c, t) != None {
+        return None
+    }
+    if let Ascribe(value: inner, ..) = source.syntax.expr(m, x) {
+        return written_parts(m, c, inner, t)
+    }
+    let tuple = if let Tuple(..) = source.syntax.expr(m, x) {
+        true
+    } else {
+        false
+    }
+    let (first, tag) = if c.kind[at] == check.VARIANT {
+        (1u64, c.target[at])
+    } else if c.kind[at] == check.RECORD || tuple {
+        (0u64, 0u32)
+    } else {
+        return None
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE || reader_fields(m, c, t, tag) != None {
+        return None
+    }
+    let fields = types.payload(m, c.tys, c.field_ty, t, tag)
+    let args = if let Call(args: args, ..) | Tuple(items: args, ..) = source.syntax.expr(m, x) {
+        args
+    } else {
+        source.syntax.Range(start: 0, len: 0)
+    }
+    if list.len(fields) != int.widen(args.len) {
+        return None
+    }
+    let mut parts: List[(source.syntax.ExprId, u32)] = []
+    for ty in fields {
+        ir.push(mut parts, (x, ty))
+    }
+    for k in 0u64 .. list.len(fields) {
+        let arg = check.low(args) + k
+        let field = if tuple || c.arg_field[arg] == check.NONE {
+            k
+        } else {
+            int.widen(c.arg_field[arg])
+        }
+        parts[field] = (m.args[arg].value, fields[field])
+    }
+    Some((first, take parts))
 }
 
 fn typed_channel_receive(
@@ -2121,10 +2240,13 @@ fn typed_conn_send(
     c: check.Checked,
     mut l: Lower,
     ty: u32,
+    e: source.syntax.ExprId,
+    item: u32,
     plan: ConnLayout,
     client: ir.ValueId,
     data: List[ir.ValueId],
     poll: bool,
+    discarded: bool,
 ) -> Result[Values, String] {
     let buf = scratch_words(mut l, plan.size + 1)
     let mut packed = ir.dup(data)
@@ -2151,22 +2273,28 @@ fn typed_conn_send(
     let ok = block(mut l, 0)
     branch(mut l, code, error, ok)
     l.cur = Some(error)
-    let tag = if poll {
-        // The runtime answers 1 Closed, 2 Full or 3 TooLarge.
-        let zero = constant(mut l, 0)
-        let unit = constant(mut l, 1)
-        let full = constant(mut l, 2)
-        let is_full = compare(mut l, ir.Eq, types.U64, code, full)
-        let is_closed = compare(mut l, ir.Eq, types.U64, code, unit)
-        let other = select(mut l, is_closed, unit, full)
-        select(mut l, is_full, zero, other)
+    if discarded {
+        release_unsent(m, c, mut l, e, item, data)
+        let empty = variant_value(m, c, mut l, ty, 0, [])
+        jump(mut l, done, empty)
     } else {
-        constant(mut l, 0)
+        let tag = if poll {
+            // The runtime answers 1 Closed, 2 Full or 3 TooLarge.
+            let zero = constant(mut l, 0)
+            let unit = constant(mut l, 1)
+            let full = constant(mut l, 2)
+            let is_full = compare(mut l, ir.Eq, types.U64, code, full)
+            let is_closed = compare(mut l, ir.Eq, types.U64, code, unit)
+            let other = select(mut l, is_closed, unit, full)
+            select(mut l, is_full, zero, other)
+        } else {
+            constant(mut l, 0)
+        }
+        let mut returned: List[ir.ValueId] = [tag]
+        ir.extend(mut returned, data)
+        let bad = variant_value(m, c, mut l, ty, 1, returned)
+        jump(mut l, done, bad)
     }
-    let mut returned: List[ir.ValueId] = [tag]
-    ir.extend(mut returned, data)
-    let bad = variant_value(m, c, mut l, ty, 1, returned)
-    jump(mut l, done, bad)
     l.cur = Some(ok)
     if plan.size > list.len(data) {
         connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, data, ReleaseHeaders)
@@ -2349,6 +2477,7 @@ fn typed_connection(
     first: u32,
     name: String,
     data: List[ir.ValueId],
+    discarded: bool,
 ) -> Result[Values, String] {
 
     if name == "client" {
@@ -2385,7 +2514,19 @@ fn typed_connection(
     }
     let rest = slice(data, 1, list.len(data) - 1)
     if name == "send" || name == "try_send" {
-        return typed_conn_send(m, c, mut l, ty, plan, data[0], rest, name == "try_send")
+        return typed_conn_send(
+            m,
+            c,
+            mut l,
+            ty,
+            e,
+            item,
+            plan,
+            data[0],
+            rest,
+            name == "try_send",
+            discarded,
+        )
     }
     typed_conn_receive(m, c, mut l, ty, item, plan, data[0], rest, name == "try_receive")
 }
@@ -2575,6 +2716,7 @@ fn typed_service(
     first: u32,
     ty: u32,
     take values: List[ir.ValueId],
+    discarded: bool,
 ) -> Result[Values, String] {
     let Some((q, n)) = check.handle_call_target(m, e.index) else {
         return Error("missing service name")
@@ -2744,7 +2886,7 @@ fn typed_service(
         return unlowered_call(m, c, mut l, e)
     }
     if unit == "conn" {
-        return typed_connection(m, c, mut l, ty, e, first, name, values)
+        return typed_connection(m, c, mut l, ty, e, first, name, values, discarded)
     }
     if unit == "channel" {
         let ch = values[0]
@@ -2757,7 +2899,7 @@ fn typed_service(
         }
         let rest = slice(values, 1, list.len(values) - 1)
         if name == "send" || name == "try_send" {
-            return typed_channel_send(m, c, mut l, ty, ch, rest, name == "try_send")
+            return typed_channel_send(m, c, mut l, ty, e, ch, rest, name == "try_send", discarded)
         }
         return typed_channel_receive(m, c, mut l, ty, first, ch, rest, name == "try_receive")
     }

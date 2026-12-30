@@ -757,8 +757,8 @@ pointers. TLS keys are borrowed Secret designations.
 | 238 | 3 | scram_close | 0 | 0 | 0 |
 | 239 | 0 | resource_alloc | n, alignment, storage, grant | pointer or requested bytes | available bytes on Capacity |
 | 239 | 1 | resource_free | p, storage | 0 | 0 |
-| 239 | 2 | finalizer_begin | p, slot* (48), kept until the end | 0 | 0 |
-| 239 | 3 | finalizer_end | p | 0 | 0 |
+| 239 | 2 | finalizer_begin | p, slot* (56), kept until the end | 0 | 0 |
+| 239 | 3 | finalizer_end | p, the same slot* | 0 | 0 |
 | 239 | 4 | channel_sender | p | retained sender | 0 |
 | 239 | 5 | check_begin | bytes | check frame, or 1 when none may start | 0 |
 | 239 | 6 | check_end | frame | 0 | 0 |

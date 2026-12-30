@@ -1,0 +1,423 @@
+// The stack proof of finalizers (FAIL-17), from the members of an image or from its lowered bodies.
+
+// What the proof reads of one body that a finalizer reaches.
+type FinalizerBody {
+    frame: u64,
+    calls: List[u64],
+    // Code that it names, which it or anything below it may call through a pointer.
+    named: List[u64],
+    // What the routines that it calls may run for it.
+    runs: List[u64],
+    // Whether it calls anything through a pointer.
+    points: bool,
+}
+
+// All that a finalizer reaches, itself first. A last body with no entry in `reached` stands for
+// the calls through a pointer.
+type FinalizerImage {
+    bodies: List[stack_proof.StackBody],
+    reached: List[u64],
+}
+
+fn finalizer_image(
+    root: u64,
+    // The code that a pointer in the resource may lead to.
+    held: List[u64],
+    body: scoped fn(u64) -> FinalizerBody,
+) -> FinalizerImage {
+    let mut rows: Map[u64, u64] = map.new()
+    let mut reached: List[u64] = []
+    let mut bodies: List[stack_proof.StackBody] = []
+    let mut pointed: List[u64] = []
+    let mut pointers: List[u64] = []
+    let _ = reach(mut rows, mut reached, root)
+    while list.len(bodies) < list.len(reached) {
+        let row = list.len(bodies)
+        let FinalizerBody(
+            frame: frame,
+            calls: take calls,
+            named: take named,
+            runs: take runs,
+            points: points,
+        ) = body(reached[row])
+        let mut below: List[u64] = list.with_capacity(list.len(calls) + 1)
+        for at in calls {
+            ir.push(mut below, reach(mut rows, mut reached, at))
+        }
+        let mut releases: List[u64] = []
+        for at in runs {
+            ir.push(mut releases, reach(mut rows, mut reached, at))
+        }
+        for at in named {
+            let to = reach(mut rows, mut reached, at)
+            ir.push(mut releases, to)
+            ir.push(mut pointed, to)
+        }
+        if points {
+            if list.is_empty(pointers) {
+                for at in held {
+                    ir.push(mut pointed, reach(mut rows, mut reached, at))
+                }
+            }
+            ir.push(mut pointers, row)
+        }
+        ir.push(
+            mut bodies,
+            stack_proof.StackBody(
+                frame: frame,
+                checked: false,
+                taken: false,
+                calls: take below,
+                callback: false,
+                dispatches: false,
+                releases: take releases,
+            ),
+        )
+    }
+    if !list.is_empty(pointers) {
+        let through = list.len(bodies)
+        for row in pointers {
+            ir.push(mut bodies[row].calls, through)
+        }
+        ir.push(
+            mut bodies,
+            stack_proof.StackBody(
+                frame: 0,
+                checked: false,
+                taken: false,
+                calls: take pointed,
+                callback: false,
+                dispatches: false,
+                releases: [],
+            ),
+        )
+    }
+    FinalizerImage(bodies: take bodies, reached: take reached)
+}
+
+// The row of the body `at` among those reached, added when it is new.
+fn reach(mut rows: Map[u64, u64], mut reached: List[u64], at: u64) -> u64 {
+    if let Some(row) = ir.map_get(rows, at) {
+        return row
+    }
+    let row = list.len(reached)
+    ir.map_insert(mut rows, at, row)
+    ir.push(mut reached, at)
+    row
+}
+
+// Why a finalizer does not fit in the stack that is kept for it. `text` describes a body.
+fn finalizer_refusal(
+    image: FinalizerImage,
+    mut lines: List[check.FileLines],
+    text: scoped fn(u64, mut List[check.FileLines]) -> String,
+) -> Option[String] {
+    let Error(fault) = stack_proof.prove_cleanup(image.bodies) else {
+        return None
+    }
+    let endless = if let stack_proof.Endless(..) = fault {
+        true
+    } else {
+        false
+    }
+    let (mut out, chain) = match fault {
+        stack_proof.Endless(
+            bodies: around,
+        ) => (
+            "FAIL-17: a finalizer can reach a cycle of calls, so its stack has no bound: ",
+            ir.dup(around),
+        ),
+        stack_proof.Large(
+            bytes: n,
+            bodies: chain,
+        ) => (
+            ir.cat2(
+                ir.numbered(
+                    "FAIL-17: a finalizer takes ",
+                    n,
+                    " bytes of stack with what it calls, more than the ",
+                ),
+                ir.numbered("", stack_proof.CLEANUP, " kept for it: "),
+            ),
+            ir.dup(chain),
+        ),
+    }
+    let mut texts: List[(String, u64)] = []
+    for row in chain {
+        let named = if row < list.len(image.reached) {
+            text(image.reached[row], mut lines)
+        } else {
+            "code through a pointer"
+        }
+        ir.push(mut texts, (take named, image.bodies[row].frame))
+    }
+    put_chain(texts, mut out)
+    if endless {
+        ir.put_text(
+            mut out,
+            ". A message that a finalizer sends with `let _ = channel.try_send(..)` ends as its whole type if it is refused, unless the call writes the case, as in `channel.try_send(to, Done(n))`",
+        )
+    }
+    Some(take out)
+}
+
+// Whether a resource of the type `root` may hold a callable, whose code its finalizer does not name.
+fn may_hold_code(m: source.syntax.Module, c: check.Checked, root: u32) -> bool {
+    let mut seen: Map[u32, bool] = map.new()
+    let mut open: List[u32] = [root]
+    while let Some(t) = ir.pop(mut open) {
+        if ir.map_get(seen, t) != None {
+            continue
+        }
+        ir.map_insert(mut seen, t, true)
+        if types.is_held(t) {
+            return true
+        }
+        if int.widen(t) < types.FIRST_COMPOSITE {
+            continue
+        }
+        match view c.tys[int.widen(t)] {
+            types.CallableOf(..)
+                | types.CodeOf(_)
+                | types.StaticFnOf(_)
+                | types.ViewParamOf(_)
+                | types.Formal(..)
+                | types.Applied(..)
+                | types.RegionParam
+                | types.Stream(..) => return true,
+            types.SecretOf(p)
+                | types.ServedOf(p)
+                | types.CallOf(p)
+                | types.SenderOf(p)
+                | types.ReceiverOf(p)
+                | types.SharedOf(p)
+                | types.CellOf(p)
+                | types.BoxOf(p)
+                | types.ArcOf(p)
+                | types.RcOf(p)
+                | types.ClientOf(p)
+                | types.InboxOf(p)
+                | types.TaskOf(p)
+                | types.TaskSetOf(p)
+                | types.LatestOf(p)
+                | types.PublisherOf(p)
+                | types.ReaderOf(p)
+                | types.ListOf(p)
+                | types.ColumnsOf(p) => ir.push(mut open, p),
+            types.InlineOf(element: p, ..) => ir.push(mut open, p),
+            types.MapOf(k: k, v: v) => {
+                ir.push(mut open, k)
+                ir.push(mut open, v)
+            },
+            types.RecordOf(_)
+                | types.TupleOf(
+                    ..,
+                ) => ir.extend(mut open, types.payload(m, c.tys, c.field_ty, t, 0)),
+            types.SumOf(_) | types.OptionOf(_) | types.OptionViewOf(..) | types.ResultOf(..) => {
+                for tag in 0u32 .. types.tags(m, c.tys, t) {
+                    ir.extend(mut open, types.payload(m, c.tys, c.field_ty, t, tag))
+                }
+            },
+            types.Fixed | types.CompactRef(..) | types.FrozenBuffer | types.SimdOf(..) => {},
+        }
+    }
+    false
+}
+
+pkg type LoweredProgram {
+    // Every body by its number. One that is not in the image has no blocks.
+    bodies: List[ir.Body],
+    // The action and the type of each body past the functions.
+    helpers: List[(u8, u32)],
+}
+
+// The cleanups that a body's calls of the routines in `used` may run.
+fn cleaned_by(
+    m: source.syntax.Module,
+    c: check.Checked,
+    routines: CleaningRoutines,
+    callbacks: Callbacks,
+    used: List[u32],
+    helper: Option[(u8, u32)],
+) -> List[u64] {
+    if let Some((action, ty)) = helper && lower.is_release_helper(action) {
+        return held_cleaners(m, c, routines, callbacks, used, released_types(m, c, action, ty))
+    }
+    handled_cleaners(c, routines, callbacks, used)
+}
+
+fn lowered_helper(c: check.Checked, p: LoweredProgram, at: u64) -> Option[(u8, u32)] {
+    let first = list.len(c.signatures)
+    if at >= first && at - first < list.len(p.helpers) {
+        Some(p.helpers[at - first])
+    } else {
+        None
+    }
+}
+
+// Refuses a program with a finalizer that may take more stack than is kept for it. `linked` has
+// the number and the frame of each body in the image.
+pkg fn prove_lowered_finalizers(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: LoweredProgram,
+    linked: List[(u32, u64)],
+) -> Result[(), String] {
+    let mut frames: List[u64] = list.with_capacity(list.len(p.bodies))
+    ir.fill(mut frames, list.len(p.bodies), 0)
+    let mut callbacks = Callbacks(cleaners: [], every: [])
+    let mut finalizers: List[(u64, u32)] = []
+    for (id, frame) in linked {
+        let at: u64 = int.widen(id)
+        frames[at] = frame
+        let Some((action, ty)) = lowered_helper(c, p, at) else {
+            continue
+        }
+        if lower.is_finalizer_helper(action) {
+            ir.push(mut finalizers, (at, ty))
+        } else if lower.is_callback(action) {
+            ir.push(mut callbacks.every, at)
+            if lower.cleans_payload(action) {
+                ir.push(mut callbacks.cleaners, (ty, at))
+            }
+        }
+    }
+    let routines = cleaning_routines()
+    let mut held_any = false
+    for (_, ty) in finalizers {
+        held_any = held_any || may_hold_code(m, c, ty)
+    }
+    let mut named: List[u64] = []
+    if held_any {
+        for (id, _) in linked {
+            ir.extend(mut named, lowered_names(c, p, p.bodies[int.widen(id)]))
+        }
+    }
+    let mut lines: List[check.FileLines] = []
+    for (root, ty) in finalizers {
+        let held = if may_hold_code(m, c, ty) {
+            ir.dup(named)
+        } else {
+            []
+        }
+        let image = finalizer_image(
+            root,
+            held,
+            fn(at: u64) -> FinalizerBody {
+                lowered_body(m, c, p, routines, callbacks, frames[at], at)
+            },
+        )
+        let refusal = finalizer_refusal(
+            image,
+            mut lines,
+            fn(at: u64, mut lines: List[check.FileLines]) -> String {
+                stack_body_text(m, c, Some(ir.narrow(at)), lowered_helper(c, p, at), mut lines)
+            },
+        )
+        if let Some(take why) = take refusal {
+            return Error(take why)
+        }
+    }
+    Ok(())
+}
+
+// The code that a lowered body names without a call. A callback is only for the routine it is
+// given to, which `cleaned_by` and `runs_adapters` cover.
+fn lowered_names(c: check.Checked, p: LoweredProgram, b: ir.Body) -> List[u64] {
+    let mut all: List[u64] = []
+    for call in b.calls {
+        if let ir.TaskEntry(id) = call.callee {
+            ir.push(mut all, int.widen(id))
+        }
+    }
+    for address in b.addresses {
+        if let ir.FunctionBase(id) = address.base {
+            ir.push(mut all, int.widen(id))
+        }
+    }
+    for inst in b.insts {
+        if let ir.Literal(literal: number, ..) = inst && number >= lower.FUNCTION_NUMBER {
+            ir.push(mut all, int.widen(number ^ lower.FUNCTION_NUMBER))
+        }
+    }
+    let mut out: List[u64] = []
+    for at in all {
+        if at < list.len(p.bodies) && !helper_is(lowered_helper(c, p, at), lower.is_callback) {
+            ir.push(mut out, at)
+        }
+    }
+    out
+}
+
+fn lowered_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: LoweredProgram,
+    routines: CleaningRoutines,
+    callbacks: Callbacks,
+    frame: u64,
+    at: u64,
+) -> FinalizerBody {
+    let b = view p.bodies[at]
+    let helper = lowered_helper(c, p, at)
+    let mut out = FinalizerBody(
+        frame: frame,
+        calls: [],
+        named: lowered_names(c, p, b),
+        runs: [],
+        points: false,
+    )
+    let mut used: List[u32] = []
+    let mut adapts = false
+    for call in b.calls {
+        match call.callee {
+            ir.Direct(id) => {
+                let to: u64 = int.widen(id)
+                if to == at && helper_is(helper, lower.is_walk) {
+                    out.frame = 2 * frame
+                } else if to < list.len(p.bodies) {
+                    ir.push(mut out.calls, to)
+                }
+            },
+            ir.Runtime(r) => {
+                let id = spelled_routine(routines, b, r)
+                if cleans(routines, id) {
+                    ir.push(mut used, id)
+                }
+                adapts = adapts || runs_adapters(routines, id)
+            },
+            ir.Indirect(..) | ir.Closure(..) => {
+                out.points = true
+            },
+            ir.TaskEntry(..) | ir.Import(..) => {},
+        }
+    }
+    if !list.is_empty(used) {
+        ir.extend(mut out.runs, cleaned_by(m, c, routines, callbacks, used, helper))
+    }
+    if adapts {
+        for to in callbacks.every {
+            if !helper_is(lowered_helper(c, p, to), lower.is_task_body) {
+                ir.push(mut out.runs, to)
+            }
+        }
+    }
+    out
+}
+
+fn helper_is(helper: Option[(u8, u32)], what: fn(u8) -> bool) -> bool {
+    match helper {
+        Some((action, _)) => what(action),
+        None => false,
+    }
+}
+
+// The number of the task routine that a body calls by name, or 0.
+fn spelled_routine(routines: CleaningRoutines, b: ir.Body, r: ir.Range) -> u32 {
+    for i in 0u64 .. list.len(routines.names) {
+        if ir.spelled(b, r, routines.names[i]) {
+            return direct.TASK_FIRST + ir.narrow(i)
+        }
+    }
+    0
+}

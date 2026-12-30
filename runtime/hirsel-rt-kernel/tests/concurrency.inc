@@ -398,11 +398,11 @@ static void packed_step_tests(W ctx) {
 // A host's stop ends the run within one window, in cleanup too, and no step limit catches it.
 static void packed_stop_tests(void) {
     for (W i = 0; i < 4; i++) {
-        W ctx = hirsel_core_context_new(1048576), limit[7] = {0}, small[7] = {0}, paid = 0;
+        W ctx = hirsel_core_context_new(1048576), limit[7] = {0}, small[7] = {0}, slot[7], paid = 0;
         hirsel_core_task_bind(ctx);
         W owned = resource(ctx);
         atomic_store(stop_byte(ctx), 1);
-        if (i % 2) hirsel_core_finalizer_begin(ctx, owned, 0);
+        if (i % 2) hirsel_core_finalizer_begin(ctx, owned, (W)slot);
         assert(hirsel_core_step_enter_at(ctx, (W)limit, 1ULL << 40, UINT64_MAX));
         atomic_store(stop_byte(ctx), 2);
         if (i < 2) {

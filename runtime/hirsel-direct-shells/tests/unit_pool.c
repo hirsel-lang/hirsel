@@ -39,7 +39,7 @@ typedef struct { bool caught; Word site; } Catch;
 extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
 extern void hirsel_core_free_value(Word, Word, Word);
 extern void hirsel_core_finalizer_begin(Word, Word, Word);
-extern void hirsel_core_finalizer_end(Word, Word);
+extern void hirsel_core_finalizer_end(Word, Word, Word);
 extern void hirsel_core_refunds_drain(Word);
 typedef struct { Word kind, limit; } Grant;
 extern Grant hirsel_core_byte_grant(Word, Word);
@@ -357,9 +357,9 @@ static void trade(Word ctx, Word i) {
 
 // Each unit finalizes a resource another task created, and frees the other finalizer's block.
 static uint8_t finalize(Word ctx, Word *result, Word *input) {
-    Word i = *input, before = budget(ctx);
+    Word i = *input, before = budget(ctx), slot[7];
     meet();
-    hirsel_core_finalizer_begin(ctx, owned[i], 0);
+    hirsel_core_finalizer_begin(ctx, owned[i], (Word)slot);
     assert(budget(ctx) == 256);
     trade(ctx, i);
     hirsel_core_free_value(ctx, traded[!i], 64);
@@ -368,7 +368,7 @@ static uint8_t finalize(Word ctx, Word *result, Word *input) {
     assert(budget(ctx) == 256);
     trade(ctx, i);
     if (i) hirsel_core_free_value(ctx, traded[0], 64);
-    hirsel_core_finalizer_end(ctx, owned[i]);
+    hirsel_core_finalizer_end(ctx, owned[i], (Word)slot);
     if (!i) hirsel_core_free_value(ctx, traded[1], 64);
     assert(budget(ctx) == before);
     *result = 1;

@@ -455,22 +455,17 @@ functions.
 - **The refusal.** Every activation of user code is checked at its entry, once its whole
   frame is made and before any of its code runs: if that frame reaches past the allowance,
   the activation is refused. The activations are those of a function or callable value, of
-  a finalizer when cleanup runs it, and of a callable that a core function calls back
-  (MEM-30's list). A refused activation fails at its entry with primary cause `Stack`,
+  a callable that a core function calls back (MEM-30's list). A finalizer and all that it
+  calls are never refused (see *Finalizers* below). A refused activation fails at its entry with primary cause `Stack`,
   whose site is the body of the refused function.
   - The callee's commit point (FAIL-3) is its entry, so it already holds its `take`
     arguments. The refused activation's own cleanup drops them (FAIL-8), as for any failure
     at the first operation of a body; the caller's temporaries are cleaned as for a failing
     call. Those drops can enter a finalizer while the refused activation's frame is still
-    made. A finalizer borrows its receiver, so a finalizer refused at its own entry holds
-    nothing to drop and enters no further user code. At most two frames of user code
-    therefore lie past the allowance at once, and the engine reserve holds both.
+    made, so that frame and the finalizer's stack may both lie past the allowance.
   - A program with tasks and a recipe make no check in a small leaf, which runs in the engine
     reserve instead. A small leaf has at most 16 parameters and 64 expressions, takes and returns
     only integers and `Bool`, and holds no call and no loop.
-  - A refused finalizer is a finalizer failure (FAIL-12). Its resource's fields are still
-    cleaned mechanically, the cause goes into the resource's cell (FAIL-10), and cleanup
-    continues.
 - **The cause.** `Stack` is a payload-free case of core's `CauseKind` (FAIL-2). Raising it
   admits nothing and uses a cell that is already reserved (FAIL-10). Its PROG-3 line is
   `Stack at SITE`.
@@ -484,20 +479,40 @@ functions.
   ([core crypto](core-crypto.md#argon2id)). The module's declared memory is a limit there. A host that
   runs out of memory is not a limit and is always the run stop `HostMemory` (FAIL-15).
   A logical byte refusal reports the request and the available credit to the guest.
+  A finalizer's activations may take the cleanup reserve too, but no build proves yet that it
+  suffices, so there one can still fail with `Stack` (FAIL-12).
 - **Who catches it.** It is an ordinary failure. FAIL-8's cleanup runs on every exit edge
   it takes. `isolate` catches it like any other cause (FAIL-16). A bound scope does not
   catch it: neither `bound bytes`, as it does not catch `Capacity` (MEM-25), nor
   `bound steps`, which catches only its own `OutOfTime` (MEM-30). If nothing catches it, it
   ends its task (FAIL-14) and the joiner receives `Failed(causes)`. In `main` it ends the
   run with status 101. No other task is touched.
+- **Finalizers.** A finalizer never fails with `Stack`, however deep the program is when cleanup
+  starts. A native build works out the most stack that each finalizer takes with everything it can
+  reach, and refuses the build, naming FAIL-17, the finalizer and the chain, when that is more than
+  the cleanup margin or has no bound.
+  - Everything counts: functions with a check of their own, the callbacks and nested finalizers that
+    a runtime routine may run, and code called through a pointer. Such a call may lead to any code
+    that the finalizer or anything it reaches names, and to any code that the program names when the
+    resource may hold a callable. So a finalizer cannot recurse, nor end a value whose release runs
+    the same finalizer again from its own body. Long chains of resources are left to drop, which
+    runs one finalizer at a time.
+  - A send whose result is discarded, `let _ = channel.try_send(to, message)` or the same with
+    `conn.try_send`, ends a message that is refused without making the `Error` that would return
+    it. Where the call writes the message as a case, a record or a tuple, only the fields written
+    there are released, and so on for each field that is written that way too. So a finalizer may
+    send `Done(n)` to an inbox whose type can also carry the finalizer's own resource. A message
+    that comes from a binding or a call is released as its whole type. This holds in every
+    native build and depends on no optimization.
+  - While a finalizer runs, the limit that activations are checked against lies lower, by one frame
+    at the ceiling, the longest chain without a check and the margin. So no check in it refuses. A
+    nested finalizer leaves the limit as it is, and the end of the outermost one restores it.
 - **Cleanup near the edge.** The first `Stack` refusal in a task releases the cleanup
-  margin, so the finalizers of the cleanup that follows have room to run below the
-  allowance; an `isolate` that returns or catches takes it back. Mechanical release
-  (FAIL-13) runs in the engine reserve and always fits. A finalizer whose activation does
-  not fit in the margin is refused as above. So cleanup always ends, and each finalizer that
-  could not run adds one `Stack` cause to the chain.
-- **The frame ceiling.** The ceiling on one frame is half the allowance, so that the two
-  frames of a refusal's cleanup fit in the engine reserve. A function of user code whose
+  margin to the generated code that the cleanup runs; an `isolate` that returns or catches takes it
+  back. Mechanical release (FAIL-13) runs in the engine reserve and always fits. So cleanup always
+  ends.
+- **The frame ceiling.** The ceiling on one frame is half the allowance, so that a refused
+  frame and the cleanup beneath it fit in the engine reserve. A function of user code whose
   own frame, the locals it holds, is larger than the ceiling is refused when it is built,
   naming FAIL-17 at the function, with the frame's size and the ceiling in the message.
   A native build applies the same ceiling to every machine frame it emits, measured after
@@ -547,7 +562,7 @@ functions.
 - **Activations without a check.** Every activation without a check runs in the engine
   reserve. A native build proves for each program that the code compiled by Hirsel between
   two checks fits there: the deepest chain of calls that makes no check, three times over
-  for a refusal and the finalizer refused in its cleanup, with one runtime routine and one
+  for a refusal and the finalizer that runs in its cleanup, with one runtime routine and one
   signal frame below it. A cycle of calls has a check in it, and so has a function that is
   called through a pointer. A runtime routine may also call compiled code back, to release a
   value that it holds or to run a protected kernel. The proof counts the runtime transition
@@ -555,8 +570,9 @@ functions.
   the payloads it can hold. A runtime call with an unknown target allows every callback.
   When the proof fails, the build compiles a program without `Tasks` again with a check
   in every function and proves that. It refuses a program with `Tasks`, and
-  names the bodies of the chain with their frames. On Darwin the proof of a program with
-  `Tasks` refuses nothing yet. Native foreign code is not part of the chain, because it runs
+  names the bodies of the chain with their frames. On Darwin this proof of a program with
+  `Tasks` refuses nothing yet, and a Windows build does not make it. Both still refuse a
+  finalizer that does not fit. Native foreign code is not part of the chain, because it runs
   on a host stack.
 - **Below the allowance.** No run stop reports a stack. An access to the guard is
   termination by the host (FAIL-15). A host that refuses stack growth is the run stop
@@ -574,10 +590,9 @@ The whole reservation counts against `RLIMIT_AS` from the moment it is mapped, a
 pages become writable only when first touched, so an unused reservation costs neither
 memory nor the data limit. From the top: the allowance, 7.5 MiB; the cleanup margin,
 256 KiB, room for 64 activations of a 4 KiB frame (HotSpot's reserved zone plays the same
-part); and the engine reserve, the rest. The engine reserve holds two frames at the
-3.75 MiB ceiling, the refused activation and one finalizer beneath it, plus 512 KiB for
-the runtime and generated glue, so no frame of user code reaches the guard. Those
-terms sum to 16,515,072 bytes, which the reservation covers. The limit is
+part); and the engine reserve, the rest. A finalizer lowers the limit by 4,390,912 bytes: a frame at
+the 3.75 MiB ceiling, 192 KiB for the chain from that frame to the finalizer, and the margin. The
+4,521,984 bytes below that limit hold a runtime routine and a signal frame. The limit is
 one word of the task's context, at byte 24 of its first cache line, committed before the
 task first runs. A task takes its stack when it first runs; one cancelled before then may
 take none when releasing its inputs runs no user code. An `isolate` saves the word at entry

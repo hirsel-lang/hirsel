@@ -252,8 +252,9 @@ imports. ABI revision 26 adds `hirsel_core_reached`, which gives a failure insid
 function the site of the call that reached it (FAIL-2). ABI revision 27 adds
 `hirsel_core_alloc_small`, `hirsel_core_free_small` and `hirsel_core_free_miss`, the allocator's
 routines for small blocks. ABI revision 28 passes
-`hirsel_core_finalizer_begin` a slot for the finalizer's step account (MEM-30). Installation requires the matching ABI digest. Older identities are
-not rewritten.
+`hirsel_core_finalizer_begin` a slot for the finalizer's step account (MEM-30). ABI revision 29
+passes the slot to `hirsel_core_finalizer_end` too, which restores the stack limit from it
+(FAIL-17). Installation requires the matching ABI digest. Older identities are not rewritten.
 
 ### Fixups
 
@@ -1173,7 +1174,7 @@ line. Loaded and linked code read its words at the offsets below.
 | 0 | 8 | `payer` | the slot of the byte budget that pays now ([MEM-19](budgets.md#mem-19-limits)) |
 | 8 | 8 | `events` | the task's event gate; zero when nothing observes the task |
 | 16 | 8 | `steps` | the signed remaining step window ([MEM-30](budgets.md#mem-30-step-bounds)) |
-| 24 | 8 | `stack_limit` | the lowest stack address an activation may enter with ([FAIL-17](failure.md)) |
+| 24 | 8 | `stack_limit` | the lowest stack address an activation may enter with ([FAIL-17](failure.md)). A set bit 0 marks a limit that a refusal lowered, and bit 1 one that a finalizer lowered |
 | 32 | 16 | `fast_salt` | the two map salt words |
 | 48 | 8 | `heap_heads` | the task heap's size-class free-list heads; null until code pops blocks inline |
 | 56 | 8 | `execution` | the record of the execution this task runs for (PACK-13) |

@@ -160,6 +160,7 @@ static void verify_grant_refunds(void) {
     Context *receiver = hirsel_core_context_new(ROOM);
     hirsel_core_task_bind(source);
     void *foreign = allocate(source);
+    uint64_t slots[DEPTH][7];
     for (int i = 0; i < DEPTH; ++i) {
         resources[i] = hirsel_core_resource_alloc(source, 8, 8, 8, GRANT).pointer;
         assert(resources[i]);
@@ -167,7 +168,7 @@ static void verify_grant_refunds(void) {
     const uint64_t remaining = ROOM - DEPTH * (GRANT + 8 + 32);
     hirsel_core_task_bind(receiver);
     for (int i = 0; i <= DEPTH; ++i) {
-        if (i) hirsel_core_finalizer_begin(receiver, resources[i - 1], NULL);
+        if (i) hirsel_core_finalizer_begin(receiver, resources[i - 1], slots[i - 1]);
         assert(hirsel_core_frame_admit(receiver, FRAME, false).pointer);
         pending[i] = allocate(receiver);
     }
@@ -187,7 +188,7 @@ static void verify_grant_refunds(void) {
         assert_room(receiver, (i ? GRANT : ROOM) - FRAME);
         hirsel_core_frame_refund(receiver, FRAME);
         if (i) {
-            hirsel_core_finalizer_end(receiver, resources[i - 1]);
+            hirsel_core_finalizer_end(receiver, resources[i - 1], slots[i - 1]);
             hirsel_core_resource_free(resources[i - 1], 8);
         }
     }
