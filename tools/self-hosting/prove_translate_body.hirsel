@@ -16,11 +16,24 @@ type Alias {
     rebuild: String
 }
 
+type ScopedParam: key {
+    local: u32,
+    ty_var: String,
+    st_var: String
+}
+
+type StateSlot: key = LocalSlot(u32) | ScopedParamSlot(u32)
+
 type Emit {
     out: String,
     indent: u64,
     next_tmp: u64,
     mut_params: List[u32],
+    scoped_params: List[ScopedParam],
+    own_scoped_params: List[ScopedParam],
+    closure_state: Option[List[StateSlot]],
+    local_closures: Map[u32, List[StateSlot]],
+    scoped_depth: u64,
     uses_refusals: bool,
     ret_type: String,
     loops: List[LoopCtx],
@@ -62,6 +75,11 @@ fn new_emit(mut_params: List[u32], uses_refusals: bool, take ret_type: String) -
         indent: 1,
         next_tmp: 0,
         mut_params: clone(mut_params),
+        scoped_params: [],
+        own_scoped_params: [],
+        closure_state: None,
+        local_closures: map.new(),
+        scoped_depth: 1,
         uses_refusals,
         ret_type: take ret_type,
         loops: [],
@@ -73,6 +91,149 @@ fn new_emit(mut_params: List[u32], uses_refusals: bool, take ret_type: String) -
         recursive: false,
         lines: [],
     )
+}
+
+fn find_scoped_param(em: Emit, lid: u32) -> Option[ScopedParam] {
+    for sp in em.scoped_params {
+        if sp.local == lid {
+            return Some(clone(sp))
+        }
+    }
+    None
+}
+
+fn push_unique_slot(mut xs: List[StateSlot], s: StateSlot) {
+    if !list.contains(xs, s) {
+        list.push(mut xs, s)
+    }
+}
+
+fn closure_effective_writes(em: Emit, lifted: check.Lifted) -> List[StateSlot] {
+    let mut out: List[StateSlot] = []
+    for lid in lifted.writes {
+        push_unique_slot(mut out, LocalSlot(lid))
+    }
+    for cap in lifted.captures {
+        if find_scoped_param(em, cap) != None {
+            push_unique_slot(mut out, ScopedParamSlot(cap))
+        } else if let Some(sub) = map.get(em.local_closures, cap) {
+            for s in sub {
+                push_unique_slot(mut out, s)
+            }
+        }
+    }
+    take out
+}
+
+fn state_slot_value(em: Emit, slot: StateSlot) -> String {
+    match slot {
+        LocalSlot(lid) => lookup_local(em, lid),
+        ScopedParamSlot(lid) => match find_scoped_param(em, lid) {
+            Some(sp) => clone(sp.st_var),
+            None => "()",
+        },
+    }
+}
+
+fn state_slot_type(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    em: Emit,
+    slot: StateSlot,
+    tok: u32,
+    mut lines: List[check.FileLines],
+) -> Result[String, Refusal] {
+    match slot {
+        LocalSlot(lid) => lean_type(m, c, plan, c.local_ty[int.widen(lid)], tok, mut lines),
+        ScopedParamSlot(lid) => match find_scoped_param(em, lid) {
+            Some(sp) => Ok(clone(sp.ty_var)),
+            None => Ok("Unit"),
+        },
+    }
+}
+
+fn state_tuple_value(em: Emit, slots: List[StateSlot]) -> String {
+    if list.is_empty(slots) {
+        return "()"
+    }
+    let mut parts: List[String] = []
+    for s in slots {
+        list.push(mut parts, state_slot_value(em, s))
+    }
+    tuple_text(parts)
+}
+
+fn state_tuple_type(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    em: Emit,
+    slots: List[StateSlot],
+    tok: u32,
+    mut lines: List[check.FileLines],
+) -> Result[String, Refusal] {
+    if list.is_empty(slots) {
+        return Ok("Unit")
+    }
+    let mut parts: List[String] = []
+    for s in slots {
+        list.push(mut parts, state_slot_type(m, c, plan, em, s, tok, mut lines)?)
+    }
+    if list.len(parts) == 1 {
+        Ok(clone(parts[0]))
+    } else {
+        Ok("(\(joined(parts, " × ")))")
+    }
+}
+
+fn write_state_slots(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    slots: List[StateSlot],
+    val: String,
+) {
+    let n = list.len(slots)
+    if n == 0 {
+        return
+    }
+    let mut vals: List[String] = []
+    if n == 1 {
+        list.push(mut vals, clone(val))
+    } else {
+        for _ in 0u64 .. n {
+            list.push(mut vals, fresh_tmp(mut em))
+        }
+        emit_line(mut em, "let \(tuple_text(vals)) := \(val)")
+    }
+    for i in 0u64 .. n {
+        match slots[i] {
+            LocalSlot(lid) => {
+                let p = Place(root: lid, steps: [], bases: [], value: lookup_local(em, lid))
+                write_place(m, c, plan, mut em, p, vals[i], false)
+            },
+            ScopedParamSlot(lid) => {
+                if let Some(sp) = find_scoped_param(em, lid) {
+                    emit_line(mut em, "\(sp.st_var) := \(vals[i])")
+                }
+            },
+        }
+    }
+}
+
+fn slots_overlap(a: List[StateSlot], b: List[StateSlot]) -> bool {
+    for x in a {
+        if list.contains(b, x) {
+            return true
+        }
+    }
+    false
+}
+
+fn slots_overlap_place(slots: List[StateSlot], p: Place) -> bool {
+    list.contains(slots, LocalSlot(p.root))
 }
 
 fn emit_line(mut em: Emit, text: String) {
@@ -205,6 +366,11 @@ fn fn_return_lean_type(
             list.push(mut parts, lean_type(m, c, plan, sig.params[i], p.name, mut lines)?)
         }
     }
+    for i in 0u64 .. int.widen(f.params.len) {
+        if is_scoped_param_stateful(plan, f_idx, i) {
+            list.push(mut parts, "σ_\(i)")
+        }
+    }
     if map_bool_get(plan.fn_refusals, f_idx, false) {
         list.push(mut parts, "Hirsel.Model.Refusals")
     }
@@ -253,10 +419,17 @@ fn pack_return_expr(em: Emit, val: String) -> String {
     for lid in em.mut_params {
         list.push(mut parts, lookup_local(em, lid))
     }
+    for sp in em.own_scoped_params {
+        list.push(mut parts, clone(sp.st_var))
+    }
     if em.uses_refusals {
         list.push(mut parts, "h_refusals")
     }
-    tuple_text(parts)
+    let base = tuple_text(parts)
+    match em.closure_state {
+        Some(slots) => "(\(base), \(state_tuple_value(em, slots)))",
+        None => take base,
+    }
 }
 
 fn emit_packed_return(mut em: Emit, packed: String) {
@@ -339,17 +512,47 @@ fn emit_function(
     em.recursive = map_bool_get(plan.fn_recursive, f_idx, false)
     let base = c.local_base[f_idx]
     let mut out = "def \(map_str_req(plan.names, f_idx))"
+    for i in 0u64 .. int.widen(f.params.len) {
+        if is_scoped_param_stateful(plan, f_idx, i) {
+            string.push(mut out, " {σ_\(i) : Type}")
+        }
+    }
     let mut rebound: List[String] = []
     for i in 0u64 .. int.widen(f.params.len) {
         let p = m.params[check.low(f.params) + i]
         let lid: u32 = base + int.narrow(i)
-        let is_mut = p.mode == source.syntax.MUT
-            || c.local_binding[int.widen(lid)] != check.Immutable
-        let vname = local_var_name(m, mut em, lid, p.name, is_mut)
-        let pty = lean_type(m, c, plan, sig.params[i], p.name, mut lines)?
-        string.push(mut out, " (\(vname) : \(pty))")
-        if is_mut {
-            list.push(mut rebound, take vname)
+        if is_scoped_param_stateful(plan, f_idx, i) {
+            let vname = local_var_name(m, mut em, lid, p.name, false)
+            let sty = "σ_\(i)"
+            let st_var = "st_\(i)"
+            let pty = lean_callable_type(
+                m,
+                c,
+                plan,
+                sig.params[i],
+                Some(clone(sty)),
+                1,
+                p.name,
+                mut lines,
+            )?
+            string.push(mut out, " (\(vname) : \(pty)) (\(st_var) : \(sty))")
+            let sp = ScopedParam(local: lid, ty_var: sty, st_var: clone(st_var))
+            list.push(mut em.scoped_params, clone(sp))
+            list.push(mut em.own_scoped_params, take sp)
+            list.push(mut rebound, take st_var)
+        } else if types.callable_scope(c.tys, sig.params[i]) == Some(source.syntax.SCOPED) {
+            let vname = local_var_name(m, mut em, lid, p.name, false)
+            let pty = lean_callable_type(m, c, plan, sig.params[i], None, 1, p.name, mut lines)?
+            string.push(mut out, " (\(vname) : \(pty))")
+        } else {
+            let is_mut = p.mode == source.syntax.MUT
+                || c.local_binding[int.widen(lid)] != check.Immutable
+            let vname = local_var_name(m, mut em, lid, p.name, is_mut)
+            let pty = lean_type(m, c, plan, sig.params[i], p.name, mut lines)?
+            string.push(mut out, " (\(vname) : \(pty))")
+            if is_mut {
+                list.push(mut rebound, take vname)
+            }
         }
     }
     if uses_refusals {
@@ -897,6 +1100,125 @@ fn collect_mutated(
     }
 }
 
+fn collect_local_closure_writes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    em: Emit,
+    e: source.syntax.ExprId,
+    mut out: List[u32],
+) {
+    let at: u64 = int.widen(e.index)
+    if let Name(..) = source.syntax.expr(m, e) {
+        if c.kind[at] == check.LOCAL {
+            if let Some(slots) = map.get(em.local_closures, c.target[at]) {
+                for s in slots {
+                    if let LocalSlot(w) = s {
+                        push_local(mut out, Some(w))
+                    }
+                }
+            }
+        }
+        return
+    }
+    match source.syntax.expr(m, e) {
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | Continue(..)
+            | SizeOf(..)
+            | Format(..)
+            | Unset(..) => (),
+        Unary(operand: x, ..)
+            | Field(base: x, ..)
+            | Try(value: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | Moved(operand: x, ..)
+            | Closure(body: x, ..)
+            | RegionBlock(body: x, ..)
+            | Entered(body: x, ..) => collect_local_closure_writes(m, c, em, x, mut out),
+        Loop(body: x, limit: limit, ..) => {
+            if let Some(l) = limit {
+                collect_local_closure_writes(m, c, em, l, mut out)
+            }
+            collect_local_closure_writes(m, c, em, x, mut out)
+        },
+        Binary(left: a, right: b, ..)
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | For(iter: a, body: b, ..)
+            | TryMap(value: a, mapper: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..) => {
+            collect_local_closure_writes(m, c, em, a, mut out)
+            collect_local_closure_writes(m, c, em, b, mut out)
+        },
+        While(condition: a, limit: limit, body: b, ..) => {
+            if let Some(l) = limit {
+                collect_local_closure_writes(m, c, em, l, mut out)
+            }
+            collect_local_closure_writes(m, c, em, a, mut out)
+            collect_local_closure_writes(m, c, em, b, mut out)
+        },
+        Call(callee: f, args: a, ..) => {
+            collect_local_closure_writes(m, c, em, f, mut out)
+            for i in check.low(a) .. check.high(a) {
+                collect_local_closure_writes(m, c, em, m.args[i].value, mut out)
+            }
+        },
+        Update(source: s, fields: a, ..) => {
+            collect_local_closure_writes(m, c, em, s, mut out)
+            for i in check.low(a) .. check.high(a) {
+                collect_local_closure_writes(m, c, em, m.args[i].value, mut out)
+            }
+        },
+        Elements(items: a, ..) | Tuple(items: a, ..) => {
+            for i in check.low(a) .. check.high(a) {
+                collect_local_closure_writes(m, c, em, m.args[i].value, mut out)
+            }
+        },
+        If(condition: cond, yes: y, no: n, ..) => {
+            collect_local_closure_writes(m, c, em, cond, mut out)
+            collect_local_closure_writes(m, c, em, y, mut out)
+            if let Some(x) = n {
+                collect_local_closure_writes(m, c, em, x, mut out)
+            }
+        },
+        Return(value: ov, ..) | Break(value: ov, ..) => {
+            if let Some(v) = ov {
+                collect_local_closure_writes(m, c, em, v, mut out)
+            }
+        },
+        Match(subject: s, arms: a, ..) => {
+            collect_local_closure_writes(m, c, em, s, mut out)
+            for i in check.low(a) .. check.high(a) {
+                let arm = view m.arms[i]
+                if let Some(g) = arm.guard {
+                    collect_local_closure_writes(m, c, em, g, mut out)
+                }
+                collect_local_closure_writes(m, c, em, arm.body, mut out)
+            }
+        },
+        Block(stmts: ss, tail: t, ..) => {
+            for i in check.low(ss) .. check.high(ss) {
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => {
+                        collect_local_closure_writes(m, c, em, v, mut out)
+                    },
+                    Assign(target: tgt, value: v, ..) => {
+                        collect_local_closure_writes(m, c, em, tgt, mut out)
+                        collect_local_closure_writes(m, c, em, v, mut out)
+                    },
+                }
+            }
+            if let Some(x) = t {
+                collect_local_closure_writes(m, c, em, x, mut out)
+            }
+        },
+    }
+}
+
 // The locals `es` may write, with the places that writes to pattern names reach.
 fn mutated_by(
     m: source.syntax.Module,
@@ -907,6 +1229,9 @@ fn mutated_by(
     let mut out: List[u32] = []
     for e in es {
         collect_mutated(m, c, e, mut out)
+        if !map.is_empty(em.local_closures) {
+            collect_local_closure_writes(m, c, em, e, mut out)
+        }
     }
     let mut i = 0u64
     while i < list.len(out) {
@@ -1610,7 +1935,10 @@ fn min_bytes(m: source.syntax.Module, c: check.Checked, ty: u32) -> u64 {
     if ty == types.STRING || ty == types.CAPACITY {
         return 8
     }
-    if let types.ListOf(..) | types.BoxOf(..) | types.ArcOf(..) = c.tys[int.widen(ty)] {
+    if let types.ListOf(..)
+        | types.BoxOf(..)
+        | types.ArcOf(..)
+        | types.CallableOf(..) = c.tys[int.widen(ty)] {
         return 8
     }
     let mut sum = 0u64
@@ -1723,7 +2051,8 @@ fn emit_binary_op(mut em: Emit, op: u8, lhs: String, rhs: String) -> String {
     }
 }
 
-// The call of `f_idx` on `args`, with its `mut` results installed in `lent`.
+// The call of `f_idx` on `args`, with its `mut` results installed in `lent`
+// and any stateful `scoped fn` outputs installed in `scoped_wbs`.
 fn emit_function_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1732,6 +2061,7 @@ fn emit_function_call(
     f_idx: u64,
     args: List[String],
     lent: List[Place],
+    scoped_wbs: List[List[StateSlot]],
     again: bool,
 ) -> String {
     let mut all = clone(args)
@@ -1739,11 +2069,21 @@ fn emit_function_call(
     if refuses {
         list.push(mut all, "h_refusals")
     }
-    let call = joined([map_str_req(plan.names, f_idx), joined(all, " ")], " ")
+    let call = if list.is_empty(all) {
+        map_str_req(plan.names, f_idx)
+    } else {
+        "\(map_str_req(plan.names, f_idx)) \(joined(all, " "))"
+    }
     let ret = fresh_tmp(mut em)
     let mut outs: List[String] = [clone(ret)]
     for _ in lent {
         list.push(mut outs, fresh_tmp(mut em))
+    }
+    let mut sc_outs: List[String] = []
+    for _ in scoped_wbs {
+        let t = fresh_tmp(mut em)
+        list.push(mut sc_outs, clone(t))
+        list.push(mut outs, take t)
     }
     let next = fresh_tmp(mut em)
     if refuses {
@@ -1753,6 +2093,9 @@ fn emit_function_call(
     for i in 0u64 .. list.len(lent) {
         write_place(m, c, plan, mut em, lent[i], outs[i + 1], again)
     }
+    for i in 0u64 .. list.len(scoped_wbs) {
+        write_state_slots(m, c, plan, mut em, scoped_wbs[i], sc_outs[i])
+    }
     if refuses {
         emit_line(mut em, "h_refusals := \(next)")
     }
@@ -1760,6 +2103,686 @@ fn emit_function_call(
         em.dead = true
     }
     take ret
+}
+
+fn emit_function_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    f_idx: u64,
+) -> Result[String, Refusal] {
+    let tok = expr_token(m, e)
+    let f = view m.functions[f_idx]
+    let sig = view c.signatures[f_idx]
+    let d = em.scoped_depth
+    if map_bool_get(plan.given_fns, f_idx, false) {
+        let body = if plan.has_refusals {
+            "(fun (_a0 : Bool) (_hr : Hirsel.Model.Refusals) => do Hirsel.Model.given _a0; pure ((), _hr))"
+        } else {
+            "(fun (_a0 : Bool) => do Hirsel.Model.given _a0; pure ())"
+        }
+        return Ok(emit_let(mut em, body))
+    }
+    if map_bool_get(plan.arc_update_fns, f_idx, false) {
+        let h_ty = lean_type(m, c, plan, sig.params[0], tok, mut em.lines)?
+        let f_ty = lean_callable_type(
+            m,
+            c,
+            plan,
+            sig.params[1],
+            Some("σ_\(d)_1"),
+            d + 1,
+            tok,
+            mut em.lines,
+        )?
+        let lam = if plan.has_refusals {
+            "(fun {σ_\(d)_1 : Type} (_h : \(h_ty)) (_f : \(f_ty)) (_st : σ_\(d)_1) (_hr : Hirsel.Model.Refusals) => do let ((_r, _h', _hr'), _st') ← _f _st _h _hr; pure (_r, _h', _st', _hr'))"
+        } else {
+            "(fun {σ_\(d)_1 : Type} (_h : \(h_ty)) (_f : \(f_ty)) (_st : σ_\(d)_1) => do let ((_r, _h'), _st') ← _f _st _h; pure (_r, _h', _st'))"
+        }
+        return Ok(emit_let(mut em, lam))
+    }
+    let fn_refuses = map_bool_get(plan.fn_refusals, f_idx, false)
+    let mut binders: List[String] = []
+    let mut params: List[String] = []
+    let mut call_args: List[String] = []
+    let mut out_count = 1u64
+    for i in 0u64 .. list.len(sig.params) {
+        let p = m.params[check.low(f.params) + i]
+        if types.callable_scope(c.tys, sig.params[i]) == Some(source.syntax.SCOPED) {
+            let sty = "σ_\(d)_\(i)"
+            list.push(mut binders, "{\(sty) : Type}")
+            let pty = lean_callable_type(
+                m,
+                c,
+                plan,
+                sig.params[i],
+                Some(clone(sty)),
+                d + 1,
+                p.name,
+                mut em.lines,
+            )?
+            list.push(mut params, "(_a\(i) : \(pty)) (_st\(i) : \(sty))")
+            list.push(mut call_args, "_a\(i)")
+            list.push(mut call_args, "_st\(i)")
+            out_count += 1
+        } else {
+            let pty = lean_type(m, c, plan, sig.params[i], p.name, mut em.lines)?
+            list.push(mut params, "(_a\(i) : \(pty))")
+            list.push(mut call_args, "_a\(i)")
+            if p.mode == source.syntax.MUT {
+                out_count += 1
+            }
+        }
+    }
+    if list.is_empty(sig.params) {
+        list.push(mut params, "(_u : Unit)")
+    }
+    if plan.has_refusals {
+        list.push(mut params, "(_hr : Hirsel.Model.Refusals)")
+    }
+    if fn_refuses {
+        list.push(mut call_args, "_hr")
+    }
+    let head_parts = if list.is_empty(binders) {
+        joined(params, " ")
+    } else {
+        "\(joined(binders, " ")) \(joined(params, " "))"
+    }
+    let call = if list.is_empty(call_args) {
+        map_str_req(plan.names, f_idx)
+    } else {
+        "\(map_str_req(plan.names, f_idx)) \(joined(call_args, " "))"
+    }
+    let body = if fn_refuses == plan.has_refusals {
+        call
+    } else if out_count == 1 {
+        "do let _r ← \(call); pure (_r, _hr)"
+    } else {
+        let mut rs: List[String] = []
+        for k in 0u64 .. out_count {
+            list.push(mut rs, "_r\(k)")
+        }
+        let mut res = clone(rs)
+        list.push(mut res, "_hr")
+        "do let \(tuple_text(rs)) ← \(call); pure \(tuple_text(res))"
+    }
+    let val_expr = "(fun \(head_parts) => \(body))"
+    if list.is_empty(binders) {
+        Ok(emit_let(mut em, val_expr))
+    } else {
+        let fn_ty = lean_callable_type(
+            m,
+            c,
+            plan,
+            c.types[int.widen(e.index)],
+            None,
+            d,
+            expr_token(m, e),
+            mut em.lines,
+        )?
+        Ok(emit_typed(mut em, fn_ty, val_expr))
+    }
+}
+
+fn emit_closure_lambda(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut outer: Emit,
+    e: source.syntax.ExprId,
+    stateful: bool,
+    eff_writes: List[StateSlot],
+) -> Result[String, Refusal] {
+    let at: u64 = int.widen(e.index)
+    let Closure(params: ps, ..) = source.syntax.expr(m, e) else {
+        return Error(refuse_expr(m, mut outer.lines, e, "closure", "expected closure expression"))
+    }
+    let lifted = view c.lifted[int.widen(c.target[at])]
+    let Some((param_tys, res_ty)) = types.callable_parts(c.tys, lifted.ty) else {
+        return Error(refuse_expr(m, mut outer.lines, e, "closure", "missing closure signature"))
+    }
+    let modes = types.callable_modes(c.tys, lifted.ty)
+    let d = outer.scoped_depth
+    let mut mut_params: List[u32] = []
+    for i in 0u64 .. list.len(param_tys) {
+        if modes[i] == source.syntax.MUT {
+            list.push(mut mut_params, lifted.first + int.narrow(i))
+        }
+    }
+    let mut ret_parts: List[
+        String,
+    ] = [lean_type(m, c, plan, res_ty, lifted.token, mut outer.lines)?]
+    for i in 0u64 .. list.len(param_tys) {
+        if modes[i] == source.syntax.MUT {
+            let p = m.params[check.low(ps) + i]
+            list.push(mut ret_parts, lean_type(m, c, plan, param_tys[i], p.name, mut outer.lines)?)
+        }
+    }
+    for i in 0u64 .. list.len(param_tys) {
+        if types.callable_scope(c.tys, param_tys[i]) == Some(source.syntax.SCOPED) {
+            list.push(mut ret_parts, "σ_\(d)_\(i)")
+        }
+    }
+    if plan.has_refusals {
+        list.push(mut ret_parts, "Hirsel.Model.Refusals")
+    }
+    let base_ret = if list.len(ret_parts) == 1 {
+        clone(ret_parts[0])
+    } else {
+        "(\(joined(ret_parts, " × ")))"
+    }
+    let st_ty = if stateful {
+        state_tuple_type(m, c, plan, outer, eff_writes, lifted.token, mut outer.lines)?
+    } else {
+        "Unit"
+    }
+    let full_ret = if stateful {
+        "(\(base_ret) × \(st_ty))"
+    } else {
+        take base_ret
+    }
+    let mut inner = Emit(
+        out: "",
+        indent: outer.indent + 1,
+        next_tmp: outer.next_tmp,
+        mut_params: take mut_params,
+        scoped_params: [],
+        own_scoped_params: [],
+        closure_state: if stateful {
+            Some(clone(eff_writes))
+        } else {
+            None
+        },
+        local_closures: map.new(),
+        scoped_depth: d + 1,
+        uses_refusals: plan.has_refusals,
+        ret_type: clone(full_ret),
+        loops: [],
+        names: clone(outer.names),
+        declared: [],
+        mutable: map.new(),
+        aliases: map.new(),
+        dead: false,
+        recursive: outer.recursive,
+        lines: clone(outer.lines),
+    )
+    let mut binders: List[String] = []
+    let mut header_params: List[String] = []
+    let mut rebound: List[String] = []
+    for i in 0u64 .. list.len(param_tys) {
+        if types.callable_scope(c.tys, param_tys[i]) == Some(source.syntax.SCOPED) {
+            list.push(mut binders, "{σ_\(d)_\(i) : Type}")
+        }
+    }
+    let st_param = if stateful {
+        let p = fresh_tmp(mut inner)
+        list.push(mut header_params, "(\(p) : \(st_ty))")
+        take p
+    } else {
+        ""
+    }
+    if list.is_empty(param_tys) {
+        list.push(mut header_params, "(_u : Unit)")
+    } else {
+        for i in 0u64 .. list.len(param_tys) {
+            let p = m.params[check.low(ps) + i]
+            let lid: u32 = lifted.first + int.narrow(i)
+            if types.callable_scope(c.tys, param_tys[i]) == Some(source.syntax.SCOPED) {
+                let vname = local_var_name(m, mut inner, lid, p.name, false)
+                let sty = "σ_\(d)_\(i)"
+                let st_var = "st_\(d)_\(i)"
+                let pty = lean_callable_type(
+                    m,
+                    c,
+                    plan,
+                    param_tys[i],
+                    Some(clone(sty)),
+                    d + 1,
+                    p.name,
+                    mut inner.lines,
+                )?
+                list.push(mut header_params, "(\(vname) : \(pty)) (\(st_var) : \(sty))")
+                let sp = ScopedParam(local: lid, ty_var: sty, st_var: clone(st_var))
+                list.push(mut inner.scoped_params, clone(sp))
+                list.push(mut inner.own_scoped_params, take sp)
+                list.push(mut rebound, take st_var)
+            } else {
+                let is_mut = modes[i] == source.syntax.MUT
+                    || c.local_binding[int.widen(lid)] != check.Immutable
+                let vname = local_var_name(m, mut inner, lid, p.name, is_mut)
+                let pty = lean_type(m, c, plan, param_tys[i], p.name, mut inner.lines)?
+                list.push(mut header_params, "(\(vname) : \(pty))")
+                if is_mut {
+                    list.push(mut rebound, take vname)
+                }
+            }
+        }
+    }
+    if plan.has_refusals {
+        list.push(mut header_params, "(h_refusals : Hirsel.Model.Refusals)")
+        list.push(mut rebound, "h_refusals")
+    }
+    // Unpack outer captured mutable locals and captured stateful scoped params.
+    if stateful && !list.is_empty(eff_writes) {
+        let mut unpacked: List[String] = []
+        if list.len(eff_writes) == 1 {
+            list.push(mut unpacked, clone(st_param))
+        } else {
+            for _ in eff_writes {
+                list.push(mut unpacked, fresh_tmp(mut inner))
+            }
+            emit_line(mut inner, "let \(tuple_text(unpacked)) := \(st_param)")
+        }
+        for k in 0u64 .. list.len(eff_writes) {
+            match eff_writes[k] {
+                LocalSlot(lid) => {
+                    let vname = lookup_local(inner, lid)
+                    map.insert(mut inner.mutable, clone(vname), lid)
+                    list.push(mut inner.declared, lid)
+                    emit_line(mut inner, "let mut \(vname) := \(unpacked[k])")
+                },
+                ScopedParamSlot(p_lid) => {
+                    if let Some(sp) = find_scoped_param(outer, p_lid) {
+                        emit_line(mut inner, "let mut \(sp.st_var) := \(unpacked[k])")
+                        list.push(mut inner.scoped_params, take sp)
+                    }
+                },
+            }
+        }
+    }
+    // Pass through any captured local mutating closures so inner calls know their slots.
+    for cap in lifted.captures {
+        if let Some(sub) = map.get(outer.local_closures, cap) {
+            map.insert(mut inner.local_closures, cap, clone(sub))
+        }
+    }
+    for vname in rebound {
+        emit_line(mut inner, "let mut \(vname) := \(vname)")
+    }
+    let val = emit_expr(m, c, plan, mut inner, lifted.body)?
+    emit_line(mut inner, "pure \(pack_return_expr(inner, val))")
+    outer.next_tmp = inner.next_tmp
+    outer.lines = clone(inner.lines)
+    let head = if list.is_empty(binders) {
+        joined(header_params, " ")
+    } else {
+        "\(joined(binders, " ")) \(joined(header_params, " "))"
+    }
+    let tmp = fresh_tmp(mut outer)
+    if list.is_empty(binders) {
+        emit_line(mut outer, "let \(tmp) := (fun \(head) => (do")
+    } else {
+        let st_opt: Option[String] = if stateful {
+            Some(clone(st_ty))
+        } else {
+            None
+        }
+        let fn_ty = lean_callable_type(
+            m,
+            c,
+            plan,
+            lifted.ty,
+            st_opt,
+            d,
+            lifted.token,
+            mut outer.lines,
+        )?
+        emit_line(mut outer, "let \(tmp) : \(fn_ty) := (fun \(head) => (do")
+    }
+    string.push(mut outer.out, inner.out)
+    emit_line(mut outer, " : Hirsel.Model.Prog \(full_ret)))")
+    Ok(take tmp)
+}
+
+fn adapt_stateless_to_stateful(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    raw_fn: String,
+    expected_ty: u32,
+    tok: u32,
+) -> Result[String, Refusal] {
+    let Some((param_tys, _)) = types.callable_parts(c.tys, expected_ty) else {
+        return Error(refuse_token(m, mut em.lines, tok, "closure", "expected callable type"))
+    }
+    let d = em.scoped_depth
+    let mut binders: List[String] = []
+    let mut params: List[String] = ["(_st : Unit)"]
+    let mut call_args: List[String] = []
+    if list.is_empty(param_tys) {
+        list.push(mut params, "(_u : Unit)")
+        list.push(mut call_args, "_u")
+    } else {
+        for j in 0u64 .. list.len(param_tys) {
+            if types.callable_scope(c.tys, param_tys[j]) == Some(source.syntax.SCOPED) {
+                let sty = "σ_\(d)_\(j)"
+                list.push(mut binders, "{\(sty) : Type}")
+                let pty = lean_callable_type(
+                    m,
+                    c,
+                    plan,
+                    param_tys[j],
+                    Some(clone(sty)),
+                    d + 1,
+                    tok,
+                    mut em.lines,
+                )?
+                list.push(mut params, "(_a\(j) : \(pty)) (_st\(j) : \(sty))")
+                list.push(mut call_args, "_a\(j)")
+                list.push(mut call_args, "_st\(j)")
+            } else {
+                let pty = lean_type(m, c, plan, param_tys[j], tok, mut em.lines)?
+                list.push(mut params, "(_a\(j) : \(pty))")
+                list.push(mut call_args, "_a\(j)")
+            }
+        }
+    }
+    if plan.has_refusals {
+        list.push(mut params, "(_hr : Hirsel.Model.Refusals)")
+        list.push(mut call_args, "_hr")
+    }
+    let head = if list.is_empty(binders) {
+        joined(params, " ")
+    } else {
+        "\(joined(binders, " ")) \(joined(params, " "))"
+    }
+    let val_expr = "(fun \(head) => do let _r ← \(raw_fn) \(joined(call_args, " ")); pure (_r, ()))"
+    if list.is_empty(binders) {
+        Ok(emit_let(mut em, val_expr))
+    } else {
+        let fn_ty = lean_callable_type(m, c, plan, expected_ty, Some("Unit"), d, tok, mut em.lines)?
+        Ok(emit_typed(mut em, fn_ty, val_expr))
+    }
+}
+
+fn unwrap_trivial_expr(m: source.syntax.Module, e: source.syntax.ExprId) -> source.syntax.ExprId {
+    if let Ascribe(value: x, ..) | Moved(operand: x, ..) = source.syntax.expr(m, e) {
+        return unwrap_trivial_expr(m, x)
+    }
+    e
+}
+
+fn emit_stateful_scoped_arg(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    expected_ty: u32,
+) -> Result[(String, String, List[StateSlot]), Refusal] {
+    let inner = unwrap_trivial_expr(m, e)
+    let at: u64 = int.widen(inner.index)
+    if c.kind[at] == check.CLOSURE {
+        let lifted = view c.lifted[int.widen(c.target[at])]
+        let eff = closure_effective_writes(em, lifted)
+        let fn_val = emit_closure_lambda(m, c, plan, mut em, inner, true, eff)?
+        let st_init = state_tuple_value(em, eff)
+        return Ok((fn_val, st_init, take eff))
+    }
+    if let Name(..) = source.syntax.expr(m, inner) {
+        if c.kind[at] == check.LOCAL {
+            let lid = c.target[at]
+            if let Some(sp) = find_scoped_param(em, lid) {
+                return Ok((lookup_local(em, lid), clone(sp.st_var), [ScopedParamSlot(lid)]))
+            }
+            if let Some(slots) = map.get(em.local_closures, lid) {
+                let st_init = state_tuple_value(em, slots)
+                return Ok((lookup_local(em, lid), st_init, clone(slots)))
+            }
+        }
+    }
+    let raw = emit_expr(m, c, plan, mut em, e)?
+    let adapted = adapt_stateless_to_stateful(
+        m,
+        c,
+        plan,
+        mut em,
+        raw,
+        expected_ty,
+        expr_token(m, e),
+    )?
+    Ok((adapted, "()", []))
+}
+
+fn emit_call_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    e: source.syntax.ExprId,
+    callee_e: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[String, Refusal] {
+    let at: u64 = int.widen(e.index)
+    let ft = c.target[at]
+    let Some((param_tys, res_ty)) = types.callable_parts(c.tys, ft) else {
+        return Error(refuse_expr(m, mut em.lines, e, "closure", "callable call without signature"))
+    }
+    let modes = types.callable_modes(c.tys, ft)
+    let exprs = arg_values(m, args)
+    let n = list.len(exprs)
+    // Resolve callee first (LANG-6).
+    let inner_callee = unwrap_trivial_expr(m, callee_e)
+    let c_at: u64 = int.widen(inner_callee.index)
+    let mut callee_val = ""
+    let mut callee_slots: Option[List[StateSlot]] = None
+    if let Name(..) = source.syntax.expr(m, inner_callee) {
+        if c.kind[c_at] == check.LOCAL {
+            let lid = c.target[c_at]
+            if find_scoped_param(em, lid) != None {
+                callee_val = lookup_local(em, lid)
+                callee_slots = Some([ScopedParamSlot(lid)])
+            } else if let Some(slots) = map.get(em.local_closures, lid) {
+                callee_val = lookup_local(em, lid)
+                callee_slots = Some(clone(slots))
+            }
+        }
+    }
+    if string.is_empty(callee_val) {
+        let raw_callee = emit_expr(m, c, plan, mut em, callee_e)?
+        callee_val = settled(m, c, mut em, raw_callee, exprs)
+    }
+    let mut vals: List[String] = []
+    let mut lent: List[Place] = []
+    let mut scoped_wbs: List[List[StateSlot]] = []
+    for i in 0u64 .. n {
+        if modes[i] == source.syntax.MUT {
+            let p = resolve_place(m, c, plan, mut em, exprs[i])?
+            for q in lent {
+                if places_overlap(p, q) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "partial_borrow",
+                        "two `mut` arguments that lend parts of one place aren't supported yet",
+                    ))
+                }
+            }
+            if let Some(c_slots) = view callee_slots {
+                if slots_overlap_place(c_slots, p) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "closure",
+                        "mut argument overlaps callable's captured state",
+                    ))
+                }
+            }
+            for wb in scoped_wbs {
+                if slots_overlap_place(wb, p) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "closure",
+                        "mut argument overlaps closure's captured state",
+                    ))
+                }
+            }
+            list.push(mut vals, clone(p.value))
+            list.push(mut lent, take p)
+        } else if types.callable_scope(c.tys, param_tys[i]) == Some(source.syntax.SCOPED) {
+            let (
+                fn_val,
+                st_init,
+                wb,
+            ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[i], param_tys[i])?
+            if let Some(c_slots) = view callee_slots {
+                if slots_overlap(c_slots, wb) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "closure",
+                        "re-entrant call to a mutating scoped callable is not supported",
+                    ))
+                }
+            }
+            for p in lent {
+                if slots_overlap_place(wb, p) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "closure",
+                        "closure capture overlaps mut argument",
+                    ))
+                }
+            }
+            for prev in scoped_wbs {
+                if slots_overlap(prev, wb) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "closure",
+                        "two closure arguments share mutable captured state",
+                    ))
+                }
+            }
+            list.push(mut vals, take fn_val)
+            list.push(mut vals, take st_init)
+            list.push(mut scoped_wbs, take wb)
+        } else {
+            let v = emit_expr(m, c, plan, mut em, exprs[i])?
+            list.push(mut vals, settled(m, c, mut em, v, list.slice(exprs, i + 1, n)))
+        }
+    }
+    let again = list.len(lent) > 1
+        || !list.is_empty(lent) && list.contains(mutated_by(m, c, em, exprs), lent[0].root)
+    let mut call_args: List[String] = []
+    if let Some(c_slots) = view callee_slots {
+        list.push(mut call_args, state_tuple_value(em, c_slots))
+    }
+    if n == 0 {
+        list.push(mut call_args, "()")
+    } else {
+        for v in vals {
+            list.push(mut call_args, clone(v))
+        }
+    }
+    if plan.has_refusals {
+        list.push(mut call_args, "h_refusals")
+    }
+    let call_text = "\(callee_val) \(joined(call_args, " "))"
+    let ret = fresh_tmp(mut em)
+    let mut base_outs: List[String] = [clone(ret)]
+    for _ in lent {
+        list.push(mut base_outs, fresh_tmp(mut em))
+    }
+    let mut sc_outs: List[String] = []
+    for _ in scoped_wbs {
+        let t = fresh_tmp(mut em)
+        list.push(mut sc_outs, clone(t))
+        list.push(mut base_outs, take t)
+    }
+    let next = fresh_tmp(mut em)
+    if plan.has_refusals {
+        list.push(mut base_outs, clone(next))
+    }
+    if let Some(c_slots) = take callee_slots {
+        let st_out = fresh_tmp(mut em)
+        emit_line(mut em, "let (\(tuple_text(base_outs)), \(st_out)) ← \(call_text)")
+        for i in 0u64 .. list.len(lent) {
+            write_place(m, c, plan, mut em, lent[i], base_outs[i + 1], again)
+        }
+        for i in 0u64 .. list.len(scoped_wbs) {
+            write_state_slots(m, c, plan, mut em, scoped_wbs[i], sc_outs[i])
+        }
+        write_state_slots(m, c, plan, mut em, c_slots, st_out)
+    } else {
+        emit_line(mut em, "let \(tuple_text(base_outs)) ← \(call_text)")
+        for i in 0u64 .. list.len(lent) {
+            write_place(m, c, plan, mut em, lent[i], base_outs[i + 1], again)
+        }
+        for i in 0u64 .. list.len(scoped_wbs) {
+            write_state_slots(m, c, plan, mut em, scoped_wbs[i], sc_outs[i])
+        }
+    }
+    if plan.has_refusals {
+        emit_line(mut em, "h_refusals := \(next)")
+    }
+    if res_ty == types.NEVER {
+        em.dead = true
+    }
+    Ok(take ret)
+}
+
+fn emit_arc_update(
+    m: source.syntax.Module,
+    c: check.Checked,
+    plan: Plan,
+    mut em: Emit,
+    f_idx: u64,
+    args: source.syntax.Range,
+) -> Result[String, Refusal] {
+    let exprs = arg_values(m, args)
+    let p_h = resolve_place(m, c, plan, mut em, exprs[0])?
+    let sig = view c.signatures[f_idx]
+    let (
+        fn_val,
+        st_init,
+        wb,
+    ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[1], sig.params[1])?
+    if slots_overlap_place(wb, p_h) {
+        return Error(refuse_expr(
+            m,
+            mut em.lines,
+            exprs[1],
+            "closure",
+            "arc.update closure capture overlaps target Arc",
+        ))
+    }
+    let mut call_args: List[String] = [take st_init, clone(p_h.value)]
+    if plan.has_refusals {
+        list.push(mut call_args, "h_refusals")
+    }
+    let ret = fresh_tmp(mut em)
+    let new_h = fresh_tmp(mut em)
+    let st_out = fresh_tmp(mut em)
+    let next = fresh_tmp(mut em)
+    let mut base_outs: List[String] = [clone(ret), clone(new_h)]
+    if plan.has_refusals {
+        list.push(mut base_outs, clone(next))
+    }
+    emit_line(
+        mut em, "let (\(tuple_text(base_outs)), \(st_out)) ← \(fn_val) \(joined(call_args, " "))",
+    )
+    write_place(m, c, plan, mut em, p_h, new_h, false)
+    write_state_slots(m, c, plan, mut em, wb, st_out)
+    if plan.has_refusals {
+        emit_line(mut em, "h_refusals := \(next)")
+    }
+    if sig.result == types.NEVER {
+        em.dead = true
+    }
+    Ok(take ret)
 }
 
 fn in_field_order(c: check.Checked, args: source.syntax.Range, vals: List[String]) -> List[String] {
@@ -2080,10 +3103,20 @@ fn emit_call(
     let k = c.kind[at]
     let ty = c.types[at]
     let target = c.target[at]
+    if k == check.CALL_VALUE {
+        let Call(callee: callee_e, ..) = source.syntax.expr(m, e) else {
+            return Error(refuse_expr(m, mut em.lines, e, "closure", "expected call expression"))
+        }
+        return emit_call_value(m, c, plan, mut em, e, callee_e, args)
+    }
+    if k == check.FUNCTION && map_bool_get(plan.arc_update_fns, int.widen(target), false) {
+        return emit_arc_update(m, c, plan, mut em, int.widen(target), args)
+    }
     let exprs = arg_values(m, args)
     let n = list.len(exprs)
     let mut vals: List[String] = []
     let mut lent: List[Place] = []
+    let mut scoped_wbs: List[List[StateSlot]] = []
     for i in 0u64 .. n {
         if m.args[check.low(args) + i].mode == source.syntax.MUT {
             let p = resolve_place(m, c, plan, mut em, exprs[i])?
@@ -2098,8 +3131,52 @@ fn emit_call(
                     ))
                 }
             }
+            for wb in scoped_wbs {
+                if slots_overlap_place(wb, p) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "closure",
+                        "mut argument overlaps closure's captured state",
+                    ))
+                }
+            }
             list.push(mut vals, clone(p.value))
             list.push(mut lent, take p)
+        } else if k == check.FUNCTION && is_scoped_param_stateful(plan, int.widen(target), i) {
+            let f_idx: u64 = int.widen(target)
+            let sig = view c.signatures[f_idx]
+            let (
+                fn_val,
+                st_init,
+                wb,
+            ) = emit_stateful_scoped_arg(m, c, plan, mut em, exprs[i], sig.params[i])?
+            for p in lent {
+                if slots_overlap_place(wb, p) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "closure",
+                        "closure capture overlaps mut argument",
+                    ))
+                }
+            }
+            for prev in scoped_wbs {
+                if slots_overlap(prev, wb) {
+                    return Error(refuse_expr(
+                        m,
+                        mut em.lines,
+                        exprs[i],
+                        "closure",
+                        "two closure arguments share mutable captured state",
+                    ))
+                }
+            }
+            list.push(mut vals, take fn_val)
+            list.push(mut vals, take st_init)
+            list.push(mut scoped_wbs, take wb)
         } else {
             let v = emit_expr(m, c, plan, mut em, exprs[i])?
             list.push(mut vals, settled(m, c, mut em, v, list.slice(exprs, i + 1, n)))
@@ -2112,6 +3189,9 @@ fn emit_call(
         return Ok("()")
     }
     if k == check.HANDLE_CALL || k == check.HANDLE_TAKE {
+        if k == check.HANDLE_CALL && check.payload_clone(m, e.index) {
+            return Ok(clone(vals[0]))
+        }
         let name = call_name(m, e)
         if name == "arc.new"
             || name == "arc.share"
@@ -2133,7 +3213,7 @@ fn emit_call(
             emit_line(mut em, "Hirsel.Model.given \(vals[0])")
             return Ok("()")
         }
-        return Ok(emit_function_call(m, c, plan, mut em, f_idx, vals, lent, again))
+        return Ok(emit_function_call(m, c, plan, mut em, f_idx, vals, lent, scoped_wbs, again))
     }
     if k == check.RECORD || k == check.CORE_RECORD || k == check.VARIANT {
         let head = if k == check.VARIANT {
@@ -2383,6 +3463,9 @@ fn emit_loop(
     for lid in state {
         list.push(mut names, lookup_local(em, lid))
     }
+    for sp in em.scoped_params {
+        list.push(mut names, clone(sp.st_var))
+    }
     if em.uses_refusals {
         list.push(mut names, "h_refusals")
     }
@@ -2481,10 +3564,12 @@ fn emit_try(
     let ty = c.types[int.widen(e.index)]
     let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
     let outer = em.dead
+    let scr = fresh_tmp(mut em)
+    emit_line(mut em, "let \(scr) ← pure \(v)")
     let out = fresh_tmp(mut em)
     let good = fresh_tmp(mut em)
     let err = fresh_tmp(mut em)
-    emit_line(mut em, "let \(out) : \(lty) ← match \(v) with")
+    emit_line(mut em, "let \(out) : \(lty) ← match \(scr) with")
     em.indent += 1
     if on_option {
         emit_line(mut em, "| .some \(good) => pure \(good)")
@@ -2501,7 +3586,53 @@ fn emit_try(
     }
     if let Some((param, f)) = mapper {
         let at: u64 = int.widen(f.index)
-        let mapped = if c.kind[at] == check.MAPPED_VARIANT {
+        let mapped = if c.kind[int.widen(e.index)] == check.CALL_VALUE {
+            let inner_callee = unwrap_trivial_expr(m, f)
+            let c_at: u64 = int.widen(inner_callee.index)
+            let mut callee_val = ""
+            let mut callee_slots: Option[List[StateSlot]] = None
+            if let Name(..) = source.syntax.expr(m, inner_callee) {
+                if c.kind[c_at] == check.LOCAL {
+                    let lid = c.target[c_at]
+                    if find_scoped_param(em, lid) != None {
+                        callee_val = lookup_local(em, lid)
+                        callee_slots = Some([ScopedParamSlot(lid)])
+                    } else if let Some(slots) = map.get(em.local_closures, lid) {
+                        callee_val = lookup_local(em, lid)
+                        callee_slots = Some(clone(slots))
+                    }
+                }
+            }
+            if string.is_empty(callee_val) {
+                callee_val = emit_expr(m, c, plan, mut em, f)?
+            }
+            let mut call_args: List[String] = []
+            if let Some(c_slots) = view callee_slots {
+                list.push(mut call_args, state_tuple_value(em, c_slots))
+            }
+            list.push(mut call_args, clone(given))
+            if plan.has_refusals {
+                list.push(mut call_args, "h_refusals")
+            }
+            let call_text = "\(callee_val) \(joined(call_args, " "))"
+            let ret = fresh_tmp(mut em)
+            let next = fresh_tmp(mut em)
+            let mut base_outs: List[String] = [clone(ret)]
+            if plan.has_refusals {
+                list.push(mut base_outs, clone(next))
+            }
+            if let Some(c_slots) = take callee_slots {
+                let st_out = fresh_tmp(mut em)
+                emit_line(mut em, "let (\(tuple_text(base_outs)), \(st_out)) ← \(call_text)")
+                write_state_slots(m, c, plan, mut em, c_slots, st_out)
+            } else {
+                emit_line(mut em, "let \(tuple_text(base_outs)) ← \(call_text)")
+            }
+            if plan.has_refusals {
+                emit_line(mut em, "h_refusals := \(next)")
+            }
+            take ret
+        } else if c.kind[at] == check.MAPPED_VARIANT {
             let ctor = variant_ctor_name(m, c, plan, c.types[at], c.target[at])
             applied(
                 ctor,
@@ -2519,6 +3650,7 @@ fn emit_try(
                 mut em,
                 int.widen(c.target[at]),
                 [clone(given)],
+                [],
                 [],
                 false,
             )
@@ -2552,17 +3684,48 @@ fn emit_block(
     for i in check.low(stmts) .. check.high(stmts) {
         match m.stmts[i] {
             Let(name: tok, mutable: is_mut, value: x, ..) => {
-                let v = emit_expr(m, c, plan, mut em, x)?
                 let lid = c.binds[i]
-                if lid != check.NONE {
-                    let mutable = is_mut || c.local_binding[int.widen(lid)] != check.Immutable
-                    let name = local_var_name(m, mut em, lid, tok, mutable)
-                    let word = if mutable {
-                        "let mut"
-                    } else {
-                        "let"
+                let inner_x = unwrap_trivial_expr(m, x)
+                let x_at: u64 = int.widen(inner_x.index)
+                let mut handled = false
+                if lid != check.NONE && c.kind[x_at] == check.CLOSURE {
+                    let lifted = view c.lifted[int.widen(c.target[x_at])]
+                    let eff = closure_effective_writes(em, lifted)
+                    if !list.is_empty(eff) {
+                        let v = emit_closure_lambda(m, c, plan, mut em, inner_x, true, eff)?
+                        let name = local_var_name(m, mut em, lid, tok, false)
+                        emit_line(mut em, "let \(name) := \(v)")
+                        map.insert(mut em.local_closures, lid, take eff)
+                        handled = true
                     }
-                    emit_line(mut em, "\(word) \(name) := \(v)")
+                }
+                if !handled {
+                    let v = emit_expr(m, c, plan, mut em, x)?
+                    if lid != check.NONE {
+                        let mutable = is_mut || c.local_binding[int.widen(lid)] != check.Immutable
+                        let name = local_var_name(m, mut em, lid, tok, mutable)
+                        let word = if mutable {
+                            "let mut"
+                        } else {
+                            "let"
+                        }
+                        if !mutable
+                            && types.callable_parts(c.tys, c.local_ty[int.widen(lid)]) != None {
+                            let lty = lean_callable_type(
+                                m,
+                                c,
+                                plan,
+                                c.local_ty[int.widen(lid)],
+                                None,
+                                em.scoped_depth,
+                                tok,
+                                mut em.lines,
+                            )?
+                            emit_line(mut em, "let \(name) : \(lty) := \(v)")
+                        } else {
+                            emit_line(mut em, "\(word) \(name) := \(v)")
+                        }
+                    }
                 }
             },
             Eval(x) => {
@@ -2607,6 +3770,9 @@ fn emit_expr(
         Unit(..) => Ok("()"),
         Literal(..) => Ok(lean_scalar_value(c, unwrap_view_box(c, ty), c.bits[at])),
         Name(..) => {
+            if k == check.FUNCTION_VALUE {
+                return emit_function_value(m, c, plan, mut em, e, int.widen(target))
+            }
             if k == check.LOCAL {
                 return Ok(lookup_local(em, target))
             }
@@ -2624,9 +3790,13 @@ fn emit_expr(
             let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
             Ok(emit_typed(mut em, lty, head))
         },
-        Ascribe(value: x, ..) | Moved(operand: x, ..) | Explicit(callee: x, ..) => {
+        Explicit(callee: x, ..) => {
+            if k == check.FUNCTION_VALUE {
+                return emit_function_value(m, c, plan, mut em, e, int.widen(target))
+            }
             emit_expr(m, c, plan, mut em, x)
         },
+        Ascribe(value: x, ..) | Moved(operand: x, ..) => emit_expr(m, c, plan, mut em, x),
         Unary(op: op, operand: x, ..) => {
             let v = emit_expr(m, c, plan, mut em, x)?
             Ok(
@@ -2652,6 +3822,9 @@ fn emit_expr(
             Ok(emit_binary_op(mut em, op, vs[0], vs[1]))
         },
         Field(base: b, ..) => {
+            if k == check.FUNCTION_VALUE {
+                return emit_function_value(m, c, plan, mut em, e, int.widen(target))
+            }
             if k == check.VARIANT {
                 let lty = lean_type(m, c, plan, ty, expr_token(m, e), mut em.lines)?
                 let head = variant_ctor_name(m, c, plan, ty, target)
@@ -2788,8 +3961,21 @@ fn emit_expr(
         Match(subject: subj, arms: arms, token: t) => {
             emit_match(m, c, plan, mut em, e, subj, arms, t)
         },
-        Closure(..)
-            | Format(..)
+        Closure(..) => {
+            let lifted = view c.lifted[int.widen(target)]
+            let eff = closure_effective_writes(em, lifted)
+            if !list.is_empty(eff) {
+                return Error(refuse_expr(
+                    m,
+                    mut em.lines,
+                    e,
+                    "closure",
+                    "mutating scoped closure in this position is not supported",
+                ))
+            }
+            emit_closure_lambda(m, c, plan, mut em, e, false, [])
+        },
+        Format(..)
             | Bound(..)
             | StepBound(..)
             | RegionBlock(..)

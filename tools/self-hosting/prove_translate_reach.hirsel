@@ -8,7 +8,12 @@ type ReachState {
     type_seen: Map[u32, bool],
     edges: Map[u64, List[u64]],
     fn_direct_refusal: Map[u64, bool],
-    given_fns: Map[u64, bool]
+    fn_has_call_value: Map[u64, bool],
+    fn_taken_as_value: Map[u64, bool],
+    given_fns: Map[u64, bool],
+    arc_update_fns: Map[u64, bool],
+    call_sites: List[(u64, u64, source.syntax.Range)],
+    let_closures: Map[u32, u32]
 }
 
 fn push_unique_u64(mut xs: List[u64], v: u64) {
@@ -44,9 +49,26 @@ fn reach_node(mut st: ReachState, owner: u64, node: u64) {
 fn reach_fn(m: source.syntax.Module, c: check.Checked, mut st: ReachState, owner: u64, f_idx: u64) {
     if is_given_fn(m, c, f_idx) {
         map.insert(mut st.given_fns, f_idx, true)
+    } else if is_arc_update_fn(m, c, f_idx) {
+        map.insert(mut st.arc_update_fns, f_idx, true)
     } else {
         reach_node(mut st, owner, f_idx)
     }
+}
+
+fn unwrap_closure_lifted(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+) -> Option[u32] {
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] == check.CLOSURE {
+        return Some(c.target[at])
+    }
+    if let Ascribe(value: x, ..) | Moved(operand: x, ..) = source.syntax.expr(m, e) {
+        return unwrap_closure_lifted(m, c, x)
+    }
+    None
 }
 
 fn visit_type(
@@ -152,8 +174,26 @@ fn visit_type(
         types.RcOf(..) => {
             Error(refuse_token(m, mut lines, tok, "rc", "Rc type not yet supported"))
         },
-        types.CallableOf(..) | types.StaticFnOf(..) => {
-            Error(refuse_token(m, mut lines, tok, "closure", "callable type not yet supported"))
+        types.CallableOf(waits: w, ..) => {
+            if w {
+                return Error(refuse_token(
+                    m,
+                    mut lines,
+                    tok,
+                    "waits",
+                    "waits/async callable not supported",
+                ))
+            }
+            if let Some((ps, res)) = types.callable_parts(c.tys, ty) {
+                for p in ps {
+                    visit_type(m, c, mut st, p, tok, mut lines)?
+                }
+                visit_type(m, c, mut st, res, tok, mut lines)?;
+            }
+            Ok(())
+        },
+        types.StaticFnOf(..) => {
+            Error(refuse_token(m, mut lines, tok, "closure", "static fn type not yet supported"))
         },
         types.SimdOf(..) => {
             Error(refuse_token(m, mut lines, tok, "simd", "Simd type not yet supported"))
@@ -296,15 +336,12 @@ fn check_call_kind_supported(
         return Error(refuse_expr(m, mut lines, e, "map", "Map operation not yet supported"))
     }
     if k == check.CALL_VALUE {
-        return Error(refuse_expr(
-            m,
-            mut lines,
-            e,
-            "closure",
-            "indirect callable call not yet supported",
-        ))
+        return Ok(())
     }
     if k == check.HANDLE_CALL || k == check.HANDLE_TAKE {
+        if k == check.HANDLE_CALL && check.payload_clone(m, e.index) {
+            return Ok(())
+        }
         let name = call_name(m, e)
         if name == "arc.new"
             || name == "arc.share"
@@ -468,13 +505,10 @@ fn scan_expr(
         Literal(..) | Unit(..) => Ok(()),
         Name(..) => {
             if kind == check.FUNCTION_VALUE {
-                return Error(refuse_expr(
-                    m,
-                    mut lines,
-                    e,
-                    "closure",
-                    "function value not yet supported",
-                ))
+                let f_idx: u64 = int.widen(c.target[at])
+                reach_fn(m, c, mut st, owner, f_idx)
+                map.insert(mut st.fn_taken_as_value, f_idx, true)
+                return Ok(())
             }
             if kind == check.LOCAL
                 || kind == check.CONSTANT
@@ -487,10 +521,16 @@ fn scan_expr(
                 Error(refuse_expr(m, mut lines, e, "name_kind", "unsupported name kind \(kind)"))
             }
         },
-        Unary(operand: x, ..)
-            | Ascribe(value: x, ..)
-            | Moved(operand: x, ..)
-            | Explicit(callee: x, ..) => {
+        Explicit(callee: x, ..) => {
+            if kind == check.FUNCTION_VALUE {
+                let f_idx: u64 = int.widen(c.target[at])
+                reach_fn(m, c, mut st, owner, f_idx)
+                map.insert(mut st.fn_taken_as_value, f_idx, true)
+                return Ok(())
+            }
+            scan_expr(m, c, mut st, owner, x, mut lines)
+        },
+        Unary(operand: x, ..) | Ascribe(value: x, ..) | Moved(operand: x, ..) => {
             scan_expr(m, c, mut st, owner, x, mut lines)
         },
         Binary(left: a, right: b, ..)
@@ -500,6 +540,12 @@ fn scan_expr(
             scan_expr(m, c, mut st, owner, b, mut lines)
         },
         Field(base: b, ..) => {
+            if kind == check.FUNCTION_VALUE {
+                let f_idx: u64 = int.widen(c.target[at])
+                reach_fn(m, c, mut st, owner, f_idx)
+                map.insert(mut st.fn_taken_as_value, f_idx, true)
+                return Ok(())
+            }
             if kind == check.COLUMN {
                 return Error(refuse_expr(
                     m,
@@ -514,12 +560,23 @@ fn scan_expr(
         Call(callee: f, args: a, ..) => {
             check_call_kind_supported(m, c, e, mut lines)?;
             if kind == check.FUNCTION {
-                reach_fn(m, c, mut st, owner, int.widen(c.target[at]))
+                let f_idx: u64 = int.widen(c.target[at])
+                reach_fn(m, c, mut st, owner, f_idx)
+                if is_arc_update_fn(m, c, f_idx) {
+                    if owner < list.len(m.functions) {
+                        map.insert(mut st.fn_has_call_value, owner, true)
+                    }
+                } else if owner < list.len(m.functions) {
+                    list.push(mut st.call_sites, (owner, f_idx, a))
+                }
             }
             if kind == check.LIST_RESERVE && ty != types.UNIT && owner < list.len(m.functions) {
                 map.insert(mut st.fn_direct_refusal, owner, true)
             }
             if kind == check.CALL_VALUE {
+                if owner < list.len(m.functions) {
+                    map.insert(mut st.fn_has_call_value, owner, true)
+                }
                 scan_expr(m, c, mut st, owner, f, mut lines)?
             }
             for i in check.low(a) .. check.high(a) {
@@ -571,7 +628,10 @@ fn scan_expr(
                                 c.local_ty[int.widen(lid)],
                                 expr_token(m, v),
                                 mut lines,
-                            )?
+                            )?;
+                            if let Some(lift_idx) = unwrap_closure_lifted(m, c, v) {
+                                map.insert(mut st.let_closures, lid, lift_idx)
+                            }
                         }
                         scan_expr(m, c, mut st, owner, v, mut lines)?
                     },
@@ -644,13 +704,10 @@ fn scan_expr(
         TryMap(value: v, mapper: mp, ..) => {
             scan_expr(m, c, mut st, owner, v, mut lines)?;
             if kind == check.CALL_VALUE {
-                return Error(refuse_expr(
-                    m,
-                    mut lines,
-                    e,
-                    "closure",
-                    "callable mapper in ?=> not yet supported",
-                ))
+                if owner < list.len(m.functions) {
+                    map.insert(mut st.fn_has_call_value, owner, true)
+                }
+                return scan_expr(m, c, mut st, owner, mp, mut lines)
             }
             let mp_at: u64 = int.widen(mp.index)
             if c.kind[mp_at] == check.MAPPED_VARIANT {
@@ -685,7 +742,32 @@ fn scan_expr(
             }
             Ok(())
         },
-        Closure(..) => Error(refuse_expr(m, mut lines, e, "closure", "closure not yet supported")),
+        Closure(waits: w, params: ps, ..) => {
+            if w {
+                return Error(refuse_expr(
+                    m,
+                    mut lines,
+                    e,
+                    "waits",
+                    "waits/async closure not supported",
+                ))
+            }
+            let lift_idx: u64 = int.widen(c.target[at])
+            let lifted = view c.lifted[lift_idx]
+            visit_type(m, c, mut st, lifted.ty, lifted.token, mut lines)?;
+            for i in 0u64 .. int.widen(ps.len) {
+                let p = m.params[check.low(ps) + i]
+                visit_type(
+                    m,
+                    c,
+                    mut st,
+                    c.local_ty[int.widen(lifted.first) + i],
+                    p.name,
+                    mut lines,
+                )?
+            }
+            scan_expr(m, c, mut st, owner, lifted.body, mut lines)
+        },
         Format(
             ..,
         ) => Error(refuse_expr(
@@ -766,6 +848,14 @@ fn collect_type_deps(
                 collect_type_deps(m, c, it, true, mut deps, mut visited)
             }
         },
+        types.CallableOf(..) => {
+            if let Some((ps, res)) = types.callable_parts(c.tys, ty) {
+                for p in ps {
+                    collect_type_deps(m, c, p, true, mut deps, mut visited)
+                }
+                collect_type_deps(m, c, res, true, mut deps, mut visited)
+            }
+        },
         types.Fixed
             | types.Formal(..)
             | types.Applied(..)
@@ -792,8 +882,7 @@ fn collect_type_deps(
             | types.FrozenBuffer
             | types.MapOf(..)
             | types.ColumnsOf(..)
-            | types.SimdOf(..)
-            | types.CallableOf(..) => (),
+            | types.SimdOf(..) => (),
     }
 }
 
@@ -1008,6 +1097,102 @@ fn assign_unique_names_u32(items: List[u32], bases: List[String]) -> Map[u32, St
     take out
 }
 
+fn lifted_is_stateful(
+    m: source.syntax.Module,
+    c: check.Checked,
+    caller: u64,
+    lift_idx: u32,
+    let_closures: Map[u32, u32],
+    scoped_stateful: Map[(u64, u64), bool],
+    mut seen: List[u32],
+) -> bool {
+    if list.contains(seen, lift_idx) {
+        return false
+    }
+    list.push(mut seen, lift_idx)
+    let lifted = view c.lifted[int.widen(lift_idx)]
+    if !list.is_empty(lifted.writes) {
+        return true
+    }
+    let base = c.local_base[caller]
+    let nparams = m.functions[caller].params.len
+    for cap in lifted.captures {
+        if cap >= base && cap < base + nparams {
+            let pidx: u64 = int.widen(cap - base)
+            if option.unwrap_or(option.copied(map.get(scoped_stateful, (caller, pidx))), false) {
+                return true
+            }
+        }
+        if let Some(sub_lift) = option.copied(map.get(let_closures, cap)) {
+            if lifted_is_stateful(m, c, caller, sub_lift, let_closures, scoped_stateful, mut seen) {
+                return true
+            }
+        } else if types.callable_scope(c.tys, c.local_ty[int.widen(cap)])
+            == Some(source.syntax.SCOPED) {
+            // A captured `scoped fn` parameter of an enclosing closure is always polymorphic/stateful.
+            if cap < base || cap >= base + nparams {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn expr_is_stateful_scoped(
+    m: source.syntax.Module,
+    c: check.Checked,
+    caller: u64,
+    e: source.syntax.ExprId,
+    let_closures: Map[u32, u32],
+    scoped_stateful: Map[(u64, u64), bool],
+) -> bool {
+    if let Ascribe(value: x, ..) | Moved(operand: x, ..) = source.syntax.expr(m, e) {
+        return expr_is_stateful_scoped(m, c, caller, x, let_closures, scoped_stateful)
+    }
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] == check.CLOSURE {
+        let mut seen: List[u32] = []
+        return lifted_is_stateful(
+            m,
+            c,
+            caller,
+            c.target[at],
+            let_closures,
+            scoped_stateful,
+            mut seen,
+        )
+    }
+    if let Name(..) = source.syntax.expr(m, e) {
+        if c.kind[at] == check.LOCAL {
+            let lid = c.target[at]
+            let base = c.local_base[caller]
+            let nparams = m.functions[caller].params.len
+            if lid >= base && lid < base + nparams {
+                let pidx: u64 = int.widen(lid - base)
+                return option.unwrap_or(
+                    option.copied(map.get(scoped_stateful, (caller, pidx))),
+                    false,
+                )
+            }
+            if let Some(sub_lift) = option.copied(map.get(let_closures, lid)) {
+                let mut seen: List[u32] = []
+                return lifted_is_stateful(
+                    m,
+                    c,
+                    caller,
+                    sub_lift,
+                    let_closures,
+                    scoped_stateful,
+                    mut seen,
+                )
+            }
+            return types.callable_scope(c.tys, c.local_ty[int.widen(lid)])
+                == Some(source.syntax.SCOPED)
+        }
+    }
+    types.callable_scope(c.tys, c.types[at]) == Some(source.syntax.SCOPED)
+}
+
 fn build_plan(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1024,7 +1209,12 @@ fn build_plan(
         type_seen: map.new(),
         edges: map.new(),
         fn_direct_refusal: map.new(),
+        fn_has_call_value: map.new(),
+        fn_taken_as_value: map.new(),
         given_fns: map.new(),
+        arc_update_fns: map.new(),
+        call_sites: [],
+        let_closures: map.new(),
     )
     enqueue(mut st, rule)
     let mut cursor = 0u64
@@ -1065,7 +1255,15 @@ fn build_plan(
         visit_type(m, c, mut st, sig.result, f.name, mut lines)?;
         scan_expr(m, c, mut st, node, f.body, mut lines)?
     }
+    let has_refusals = !map.is_empty(st.fn_direct_refusal)
     let mut fn_refusals = clone(st.fn_direct_refusal)
+    if has_refusals {
+        for f_idx in st.nodes {
+            if f_idx < list.len(m.functions) && map_bool_get(st.fn_has_call_value, f_idx, false) {
+                map.insert(mut fn_refusals, f_idx, true)
+            }
+        }
+    }
     let mut changed = true
     while changed {
         changed = false
@@ -1077,6 +1275,46 @@ fn build_plan(
                         map.insert(mut fn_refusals, f_idx, true)
                         changed = true
                         break
+                    }
+                }
+            }
+        }
+    }
+    let mut scoped_stateful: Map[(u64, u64), bool] = map.new()
+    for f_idx in st.nodes {
+        if f_idx < list.len(m.functions)
+            && (f_idx == rule || map_bool_get(st.fn_taken_as_value, f_idx, false)) {
+            let sig = view c.signatures[f_idx]
+            for pi in 0u64 .. list.len(sig.params) {
+                if types.callable_scope(c.tys, sig.params[pi]) == Some(source.syntax.SCOPED) {
+                    map.insert(mut scoped_stateful, (f_idx, pi), true)
+                }
+            }
+        }
+    }
+    let mut sc_changed = true
+    while sc_changed {
+        sc_changed = false
+        for site in st.call_sites {
+            let (caller, callee, args) = site
+            let sig = view c.signatures[callee]
+            for pi in 0u64 .. list.len(sig.params) {
+                if types.callable_scope(c.tys, sig.params[pi]) == Some(source.syntax.SCOPED)
+                    && !option.unwrap_or(
+                        option.copied(map.get(scoped_stateful, (callee, pi))),
+                        false,
+                    ) {
+                    let arg_e = m.args[check.low(args) + pi].value
+                    if expr_is_stateful_scoped(
+                        m,
+                        c,
+                        caller,
+                        arg_e,
+                        st.let_closures,
+                        scoped_stateful,
+                    ) {
+                        map.insert(mut scoped_stateful, (callee, pi), true)
+                        sc_changed = true
                     }
                 }
             }
@@ -1171,6 +1409,7 @@ fn build_plan(
         rec_list: take rec_list,
         sum_list: take sum_list,
         given_fns: take given_fns,
+        arc_update_fns: take arc_update_fns,
         ..,
     ) = take st
     Ok(Plan(
@@ -1182,9 +1421,12 @@ fn build_plan(
         sum_names: take sum_names,
         fn_recursive: take fn_recursive,
         fn_refusals: take fn_refusals,
+        has_refusals,
         fn_sccs: take fn_sccs,
         type_sccs: take type_sccs,
         nested_rec: take nested_rec,
         given_fns: take given_fns,
+        arc_update_fns: take arc_update_fns,
+        scoped_stateful: take scoped_stateful,
     ))
 }

@@ -21,6 +21,7 @@ pub type InputType: key =
     | SumInput(name: String, lean: String, variants: List[VariantInput])
     // The enclosing record or sum of this name.
     | RecursiveInput(String)
+    | CallableInput
 
 pub type VariantInput: key {
     name: String,
@@ -54,10 +55,13 @@ type Plan {
     sum_names: Map[u32, String],
     fn_recursive: Map[u64, bool],
     fn_refusals: Map[u64, bool],
+    has_refusals: bool,
     fn_sccs: List[List[u64]],
     type_sccs: List[List[TypeNode]],
     nested_rec: Map[TypeNode, bool],
-    given_fns: Map[u64, bool]
+    given_fns: Map[u64, bool],
+    arc_update_fns: Map[u64, bool],
+    scoped_stateful: Map[(u64, u64), bool]
 }
 
 type TypeNode: plain + key = RecordNode(u32) | SumNode(u32)
@@ -364,6 +368,32 @@ fn is_given_fn(m: source.syntax.Module, c: check.Checked, f_idx: u64) -> bool {
     list.len(sig.params) == 1 && sig.params[0] == types.BOOL && sig.result == types.UNIT
 }
 
+fn is_arc_update_fn(m: source.syntax.Module, c: check.Checked, f_idx: u64) -> bool {
+    let f = view m.functions[f_idx]
+    if check.token_text(m, f.name) != "update" {
+        return false
+    }
+    let u = view m.units[int.widen(f.unit)]
+    let pkg_id = m.packages[int.widen(u.package)].id
+    let is_std = pkg_id == "std" || pkg_id == "core"
+    let is_arc = list.len(u.module) == 1 && u.module[0] == "arc"
+    if !is_std || !is_arc {
+        return false
+    }
+    let sig = view c.signatures[f_idx]
+    if list.len(sig.params) != 2 || m.params[check.low(f.params)].mode != source.syntax.MUT {
+        return false
+    }
+    let types.ArcOf(_) = c.tys[int.widen(sig.params[0])] else {
+        return false
+    }
+    types.callable_scope(c.tys, sig.params[1]) == Some(source.syntax.SCOPED)
+}
+
+fn is_scoped_param_stateful(plan: Plan, f_idx: u64, param_idx: u64) -> bool {
+    option.unwrap_or(option.copied(map.get(plan.scoped_stateful, (f_idx, param_idx))), false)
+}
+
 fn is_rule_result_type(c: check.Checked, ty: u32) -> bool {
     if ty == types.BOOL || ty == types.UNIT {
         return true
@@ -430,14 +460,43 @@ fn emit_statement(
     let mut param_names: List[String] = []
     let mut binders = ""
     let mut wf_hyps = ""
+    let mut has_scoped_state = false
+    for i in 0u64 .. list.len(sig.params) {
+        if is_scoped_param_stateful(plan, plan.rule, i) {
+            has_scoped_state = true
+            string.push(mut binders, " (σ_\(i) : Type)")
+        }
+    }
     for i in 0u64 .. list.len(sig.params) {
         let p = m.params[check.low(f.params) + i]
         let pname = "p_\(sanitize_ident(check.token_text(m, p.name)))_\(i)"
-        let pty = lean_type(m, c, plan, sig.params[i], p.name, mut lines)?
-        list.push(mut param_names, clone(pname))
-        string.push(mut binders, " (\(pname) : \(pty))")
-        if let Some(fact) = wf_text(m, c, plan, sig.params[i], pname, 0) {
-            string.push(mut wf_hyps, " \(fact) →")
+        if is_scoped_param_stateful(plan, plan.rule, i) {
+            let sty = "σ_\(i)"
+            let pty = lean_callable_type(
+                m,
+                c,
+                plan,
+                sig.params[i],
+                Some(clone(sty)),
+                0,
+                p.name,
+                mut lines,
+            )?
+            let st_name = "st_\(i)"
+            list.push(mut param_names, clone(pname))
+            list.push(mut param_names, clone(st_name))
+            string.push(mut binders, " (\(pname) : \(pty)) (\(st_name) : \(sty))")
+        } else {
+            let pty = if types.callable_scope(c.tys, sig.params[i]) == Some(source.syntax.SCOPED) {
+                lean_callable_type(m, c, plan, sig.params[i], None, 0, p.name, mut lines)?
+            } else {
+                lean_type(m, c, plan, sig.params[i], p.name, mut lines)?
+            }
+            list.push(mut param_names, clone(pname))
+            string.push(mut binders, " (\(pname) : \(pty))")
+            if let Some(fact) = wf_text(m, c, plan, sig.params[i], pname, 0) {
+                string.push(mut wf_hyps, " \(fact) →")
+            }
         }
     }
     if uses_refusals {
@@ -456,7 +515,7 @@ fn emit_statement(
     if uses_refusals {
         string.push(mut call, " { refuse := h_refuse, req := h_req, avail := h_avail, step := 0 }")
     }
-    let is_rule = !has_mut && is_rule_result_type(c, sig.result)
+    let is_rule = !has_mut && !has_scoped_state && is_rule_result_type(c, sig.result)
     let holds_fn = if is_rule {
         if uses_refusals {
             "Hirsel.Model.HoldsWithRefusals"
