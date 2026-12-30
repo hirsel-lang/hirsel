@@ -7,7 +7,8 @@ pkg fn calls_self(b: ir.Body, id: u32) -> bool {
     false
 }
 
-fn returns_call(b: ir.Body, from: u64, row: ir.CallRow) -> bool {
+// Whether block `from` only returns what `row` gives, or `combined` where one is named.
+fn returns_call(b: ir.Body, from: u64, row: ir.CallRow, combined: Option[ir.ValueId]) -> bool {
     let Some(fail_at) = row.fail else {
         return false
     }
@@ -25,8 +26,8 @@ fn returns_call(b: ir.Body, from: u64, row: ir.CallRow) -> bool {
                 }
                 for j in 0u64 .. int.widen(sent.len) {
                     let word = ir.value_name(b.pool[int.widen(sent.start) + j])
-                    if option.unwrap_or(ir.map_get(bound, word), word)
-                        != ir.value_name(b.pool[int.widen(row.results.start) + j]) {
+                    let given = option.unwrap_or(combined, b.pool[int.widen(row.results.start) + j])
+                    if option.unwrap_or(ir.map_get(bound, word), word) != ir.value_name(given) {
                         return false
                     }
                 }
@@ -241,19 +242,76 @@ fn only_unread_names(b: ir.Body, uses: List[u64], from: u64, end: u64) -> bool {
     true
 }
 
-// The self call of a tail site. Only names that nothing reads follow it.
-fn site_call(b: ir.Body, t: u64) -> u64 {
-    let r = b.blocks[t].insts
-    let mut last: u64 = int.widen(r.start)
-    for k in int.widen(r.start) .. ir.end(r) {
-        if let ir.Call(..) = b.insts[k] {
-            last = k
-        }
+// The word that combining by `op` leaves alone, where the order of combining whole words
+// cannot change the answer. Only a sum or product at `I64` with no failure wraps.
+fn combine_identity(op: ir.BinaryOp, ty: ir.Int) -> Option[u64] {
+    match op {
+        ir.Add => if ty == ir.I64 {
+            Some(0)
+        } else {
+            None
+        },
+        ir.Mul => if ty == ir.I64 {
+            Some(1)
+        } else {
+            None
+        },
+        ir.BitOr | ir.BitXor => Some(0),
+        ir.BitAnd => Some(int.U64_MAX),
+        ir.Sub | ir.Div | ir.Rem | ir.Shl | ir.Shr | ir.Min | ir.Max => None,
     }
-    last
 }
 
-fn tail_sites(b: ir.Body, id: u32, fixed: u64) -> Option[List[u64]] {
+type Combine: plain {
+    at: u64,
+    op: ir.BinaryOp,
+    other: ir.ValueId,
+    result: ir.ValueId,
+}
+
+// The one reader of `got`, the word self call `k` gives, when it combines that word with
+// another. Nothing between them can fail or touch memory.
+fn combined_after(
+    b: ir.Body,
+    uses: List[u64],
+    k: u64,
+    end: u64,
+    got: ir.ValueId,
+) -> Option[Combine] {
+    if uses[ir.value_name(got)] != 1 {
+        return None
+    }
+    for i in k + 1 .. end {
+        if let ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: None) = b.insts[i] {
+            if x == got || y == got {
+                let _ = combine_identity(op, ty)?
+                let other = if x == got {
+                    y
+                } else {
+                    x
+                }
+                return Some(Combine(at: i, op: op, other: other, result: r))
+            }
+            continue
+        }
+        if let ir.Const(..) = b.insts[i] {
+            continue
+        }
+        if !unread_name(b, uses, i) {
+            return None
+        }
+    }
+    None
+}
+
+type TailSite: plain {
+    block: u64,
+    call: u64,
+    combine: Option[Combine],
+}
+
+// Where the body calls itself last. Every site that combines does so by one operation.
+fn tail_sites(b: ir.Body, id: u32, fixed: u64) -> Option[List[TailSite]] {
     let entry = b.blocks[0]
     let arity: u64 = int.widen(entry.params.len)
     if fixed > arity || entry.insts.len < 2 || b.packed.len != 0 || !list.is_empty(b.slot_words) {
@@ -298,7 +356,8 @@ fn tail_sites(b: ir.Body, id: u32, fixed: u64) -> Option[List[u64]] {
             located_at[ir.value_name(v)] = k
         }
     }
-    let mut sites: List[u64] = []
+    let mut sites: List[TailSite] = []
+    let mut by: Option[ir.BinaryOp] = None
     for t in 0u64 .. list.len(b.blocks) {
         let r = b.blocks[t].insts
         for k in int.widen(r.start) .. ir.end(r) {
@@ -315,17 +374,33 @@ fn tail_sites(b: ir.Body, id: u32, fixed: u64) -> Option[List[u64]] {
                             continue
                         }
                     }
-                    if row.callee != ir.Direct(id)
-                        || t == 0
-                        || !only_unread_names(b, uses, k + 1, ir.end(r))
+                    if row.callee != ir.Direct(id) || t == 0 {
+                        return None
+                    }
+                    let combine = if row.results.len == 1 {
+                        combined_after(b, uses, k, ir.end(r), b.pool[int.widen(row.results.start)])
+                    } else {
+                        None
+                    }
+                    let mut last = k
+                    let mut given: Option[ir.ValueId] = None
+                    if let Some(c) = combine {
+                        if option.unwrap_or(by, c.op) != c.op {
+                            return None
+                        }
+                        by = Some(c.op)
+                        last = c.at
+                        given = Some(c.result)
+                    }
+                    if !only_unread_names(b, uses, last + 1, ir.end(r))
                         || row.args.len != entry.params.len
                         || ir.cleaning(b.origins[k])
                         || b.origins[k].site != 0
-                        || !returns_call(b, t, row)
+                        || !returns_call(b, t, row, given)
                         || !forwards_inputs(b, row, fixed, located_at) {
                         return None
                     }
-                    ir.push(mut sites, t)
+                    ir.push(mut sites, TailSite(block: t, call: k, combine: combine))
                 }
                 ir.Const(..)
                     | ir.Literal(..)
@@ -385,6 +460,39 @@ fn stack_floor_start(b: ir.Body, start: u64, at: u64, floor: ir.ValueId) -> Opti
     None
 }
 
+fn push_block(
+    mut b: ir.Body,
+    params: List[ir.ValueId],
+    inst: ir.Inst,
+    origin: ir.Origin,
+    term: ir.Terminator,
+) {
+    let taken = pk_pool(mut b, params)
+    let begin = list.len(b.insts)
+    ir.push(mut b.insts, inst)
+    ir.push(mut b.origins, origin)
+    let insts = pk_range(begin, begin + 1)
+    ir.push(mut b.blocks, ir.Block(params: taken, insts: insts, term: term))
+    ir.push(mut b.raises, 0)
+}
+
+// Send every returned word through one block that combines it with `total`, what the
+// iterations before it left to combine.
+fn combine_returns(mut b: ir.Body, op: ir.BinaryOp, total: ir.ValueId, origin: ir.Origin) {
+    let out = list.len(b.blocks)
+    for t in 0u64 .. out {
+        if let ir.Return(sent) = b.blocks[t].term {
+            let word = b.pool[int.widen(sent.start)]
+            let edge = fresh_edge(mut b, out, [word])
+            b.blocks[t].term = ir.Jump(edge)
+        }
+    }
+    let word = fresh_value(mut b)
+    let answer = fresh_value(mut b)
+    let given = pk_pool(mut b, [answer])
+    push_block(mut b, [word], word_op(op, answer, total, word), origin, ir.Return(given))
+}
+
 fn loop_self_calls(
     mut b: ir.Body,
     id: u32,
@@ -409,8 +517,8 @@ fn loop_self_calls(
     for j in fixed .. int.widen(entry.params.len) {
         let param = ir.param(b, 0, j)
         let mut changes = false
-        for t in sites {
-            let ir.Call(call: c) = b.insts[site_call(b, t)] else {
+        for site in sites {
+            let ir.Call(call: c) = b.insts[site.call] else {
                 fail("lost self call")
             }
             let args = b.calls[int.widen(c.id)].args
@@ -437,6 +545,18 @@ fn loop_self_calls(
     let cost = fresh_value(mut b)
     ir.push(mut initial, here)
     ir.push(mut carried, depth)
+    let mut combine: Option[Combine] = None
+    for site in sites {
+        if option.is_some(site.combine) {
+            combine = site.combine
+        }
+    }
+    let seed = fresh_value(mut b)
+    let total = fresh_value(mut b)
+    if option.is_some(combine) {
+        ir.push(mut initial, seed)
+        ir.push(mut carried, total)
+    }
     let start = fresh_edge(mut b, head, initial)
     let params = pk_pool(mut b, carried)
     let begin = list.len(b.insts)
@@ -453,11 +573,17 @@ fn loop_self_calls(
     ir.push(mut b.blocks, ir.Block(params: params, insts: insts, term: entry.term))
     ir.push(mut b.raises, 0)
     b.blocks[0].term = ir.Jump(start)
+    if let Some(c) = combine {
+        combine_returns(mut b, c.op, total, guard)
+        let ready = fresh_edge(mut b, list.len(b.blocks), [])
+        let identity = option.unwrap(combine_identity(c.op, ir.I64))
+        push_block(mut b, [], ir.Const(result: seed, bits: identity), guard, ir.Jump(start))
+        b.blocks[0].term = ir.Jump(ready)
+    }
     b.insts[at + 1] = ir.Const(result: cost, bits: TAIL_FRAME_BYTES)
-    let mut calls: List[u64] = []
-    for t in sites {
-        let k = site_call(b, t)
-        ir.push(mut calls, k)
+    for site in sites {
+        let t = site.block
+        let k = site.call
         let ir.Call(call: c) = b.insts[k] else {
             fail("lost self call")
         }
@@ -474,6 +600,12 @@ fn loop_self_calls(
             k
         ] = ir.Binary(op: ir.Sub, ty: ir.I64, result: next, left: depth, right: cost, fail: None)
         ir.push(mut args, next)
+        if let Some(c) = site.combine {
+            b.insts[c.at] = word_op(c.op, c.result, total, c.other)
+            ir.push(mut args, c.result)
+        } else if option.is_some(combine) {
+            ir.push(mut args, total)
+        }
         if let ir.Jump(e) = b.blocks[t].term {
             let sent = pk_pool(mut b, args)
             b.edges[int.widen(e.id)] = ir.Edge(target: ir.BlockId(id: ir.narrow(head)), args: sent)
@@ -485,8 +617,12 @@ fn loop_self_calls(
     let mut gone: List[bool] = []
     ir.fill(mut gone, prefix, true)
     ir.fill(mut gone, list.len(b.insts) - prefix, false)
-    for i in 0u64 .. list.len(sites) {
-        for k in calls[i] + 1 .. ir.end(b.blocks[sites[i]].insts) {
+    for site in sites {
+        let last = match site.combine {
+            Some(c) => c.at,
+            None => site.call,
+        }
+        for k in last + 1 .. ir.end(b.blocks[site.block].insts) {
             gone[k] = true
         }
     }
