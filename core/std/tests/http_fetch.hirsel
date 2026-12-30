@@ -452,6 +452,101 @@ fn fetch_bounded_codings_law(tasks: Tasks, seed_grant: Env) waits {
     assert(support.simulated(tasks, support.seed(seed_grant, 1), fetch_bounded_codings))
 }
 
+// The coding a response names, or None when the fetch refuses it as unsupported.
+fn named_coding(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    request_field: String,
+    coding: String,
+) -> Option[Option[std.http_client.ContentCoding]] waits {
+    let (site, address) = bind_fixture(n)
+    let end = host.mono_ns(c) + 2000000000
+    let mut exchange = wire_exchange(
+        "GET",
+        "/data",
+        b"",
+        false,
+        false,
+        reply(200, coding_fields(coding), b"raw"),
+    )
+    exchange.may_close = true
+    let peer = task.spawn(
+        tasks,
+        bytes 65536,
+        Peer(listener: take site, clock: c, deadline: end, exchanges: [take exchange]),
+        serve,
+    )
+    let p = result
+        .unwrap(std.http_client.pool(n, c, tasks, System, PublicWeb1, std.http_client.limits(64)))
+    let mut req = get_request(address.port, "/data")
+    req.headers = [std.http_client.Header(name: string.from(request_field), value: Public(b"v"))]
+    let found: Option[
+        Option[std.http_client.ContentCoding],
+    ] = match std.http_client.fetch(std.http_client.handle(p), req, end) {
+        Ok(response) => Some(std.http_client.fetch_coding(response)),
+        Error(e) => {
+            let Coding(std.http_client.Unsupported) = e else {
+                fail("another refusal")
+            }
+            None
+        },
+    }
+    assert(result.unwrap(task.join(take peer)))
+    found
+}
+
+fn coding_names(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let values: List[
+        (String, Option[Option[std.http_client.ContentCoding]]),
+    ] = [
+        ("GZip", Some(Some(std.http_client.Gzip))),
+        ("X-gzIP", Some(Some(std.http_client.Gzip))),
+        ("zStD", Some(Some(std.http_client.Zstd))),
+        ("DEflatE", Some(Some(std.http_client.Deflate))),
+        ("IdentitY", Some(None)),
+        ("xzip", None),
+        ("gzix", None),
+        ("xstd", None),
+        ("zstx", None),
+        ("x_gzip", None),
+        ("x-gzix", None),
+        ("xeflate", None),
+        ("deflatx", None),
+        ("xdentity", None),
+        ("identitx", None),
+        ("br", None),
+    ]
+    for (value, want) in values {
+        assert(named_coding(n, c, tasks, "X-Plain", value) == want)
+    }
+    for (
+        field,
+        automatic,
+    ) in [
+        ("rANGe", false),
+        ("Accept-ENCODING", false),
+        ("xange", true),
+        ("rangx", true),
+        ("xccept-encoding", true),
+        ("accept_encoding", true),
+        ("accept-encodinx", true),
+    ] {
+        let want = if automatic {
+            Some(std.http_client.Gzip)
+        } else {
+            None
+        }
+        assert(named_coding(n, c, tasks, field, "gzip") == Some(want))
+    }
+    true
+}
+
+@test
+fn fetch_coding_names_law(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(tasks, support.seed(seed_grant, 1), coding_names))
+}
+
 fn route_to(url: String) -> String {
     let mut fields = string.from("Location: ")
     string.push(mut fields, url)
@@ -541,6 +636,119 @@ fn cross_origin_fields(n: Net, c: Clock, tasks: Tasks, forward: bool) -> bool wa
 @test
 fn fetch_cross_origin_fields_law(tasks: Tasks, seed_grant: Env) waits {
     assert(support.simulated(tasks, support.seed(seed_grant, 1), fetch_cross_origin_fields))
+}
+
+type Capture: send {
+    listener: Listener,
+    until: Until,
+    location: String
+}
+
+// Answers one request with a redirect and one with 200, returning each request's head.
+fn capture_heads(take job: Capture) -> List[Bytes] waits {
+    let Capture(listener: take site, until: until, location: location) = take job
+    let mut accepting = take site
+    let mut heads: List[Bytes] = list.new()
+    let (socket, _) = result.unwrap(host.accept(mut accepting, until))
+    let (r, w) = net.split(take socket)
+    let mut input = take r
+    let mut output = take w
+    for response in [
+        reply(303, route_to(location), b""),
+        reply(200, "Lxcation: /no\r\nContent-Encodinx: gzip\r\n", b"end"),
+    ] {
+        let mut wire: Bytes = list.with_capacity(8192)
+        let mut h = std.http1.head()
+        while std.http1.request(wire, mut h) != Complete {
+            let room = 8192 - list.len(wire)
+            assert(result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) != 0)
+        }
+        result.unwrap(std.net.send_all(mut output, response, b"", until))
+        list.push(mut heads, take wire)
+    }
+    heads
+}
+
+// A changed method drops the body fields and the proxy credential by name. Every spelling
+// one byte away from those names is an ordinary field and stays.
+fn dropped_fields_by_name(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let guarded = [
+        "digest",
+        "cOnTeNt-TyPe",
+        "LAST-MODIFIED",
+        "content-encoding",
+        "Content-Language",
+        "CONTENT-location",
+        "pRoXy-AuThOrIzAtIoN",
+    ]
+    for at in 0u64 .. 19 {
+        let (site, address) = bind_fixture(n)
+        let end = host.mono_ns(c) + 2000000000
+        let peer = task.spawn(
+            tasks,
+            bytes 65536,
+            Capture(listener: take site, until: At(c, end), location: "/second"),
+            capture_heads,
+        )
+        let mut fields: List[std.http_client.Header] = list.new()
+        let mut near: List[Bytes] = list.new()
+        for name in guarded {
+            list.push(
+                mut fields,
+                std.http_client.Header(name: string.from(name), value: Public(b"v")),
+            )
+            let mut other = std.http.copy_bytes(string.as_bytes(name))
+            let i = at % list.len(other)
+            other[i] = if other[i] == b'-' {
+                b'_'
+            } else if other[i] == b'x' || other[i] == b'X' {
+                b'q'
+            } else {
+                b'x'
+            }
+            list.push(
+                mut fields,
+                std.http_client.Header(
+                    name: result.unwrap(string.from_utf8(clone(other))),
+                    value: Public(b"v"),
+                ),
+            )
+            list.push(mut near, take other)
+        }
+        let p = result
+            .unwrap(std.http_client.pool(
+            n,
+            c,
+            tasks,
+            System,
+            PublicWeb1,
+            std.http_client.limits(64),
+        ))
+        let req = std.http_client.Fetch(
+            method: "POST",
+            url: fixture_url(address.port, "/first"),
+            headers: take fields,
+            body: [Plain(b"")],
+        )
+        let response = result.unwrap(std.http_client.fetch(std.http_client.handle(p), req, end))
+        assert(std.http_client.status(std.http_client.fetch_head(response)) == 200)
+        assert(body_of(take response) == b"end")
+        let heads = result.unwrap(task.join(take peer))
+        let mut h = std.http1.head()
+        assert(std.http1.request(heads[1], mut h) == Complete)
+        for name in guarded {
+            assert(!expect_field(heads[1], h, string.as_bytes(name)))
+        }
+        for name in near {
+            assert(expect_field(heads[1], h, name))
+        }
+    }
+    true
+}
+
+@test
+fn fetch_dropped_fields_by_name_law(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(tasks, support.seed(seed_grant, 1), dropped_fields_by_name))
 }
 
 fn redirect_close_peer(take job: Peer) -> bool waits {
@@ -2148,6 +2356,9 @@ fn retry_after_cases(n: Net, c: Clock, tasks: Tasks) -> bool waits {
         (honor, "GET", 503, "Retry-After: 2\r\n", None),
         (honor, "GET", 503, "Retry-After: 0\r\nRetry-After: 0\r\n", None),
         (honor, "GET", 503, "Retry-After: bad\r\n", None),
+        (honor, "GET", 503, "Retry_After: 0\r\n", None),
+        (honor, "GET", 503, "Retry-Aftex: 0\r\n", None),
+        (honor, "GET", 503, "Xetry-After: 0\r\n", None),
         (honor, "GET", 429, "Retry-After: Thu, 01 Jan 1970 00:00:00 GMT\r\n", Some(0)),
         (Honor(5000, 1), "GET", 429, "Retry-After: 4\r\n", None),
         (honor, "GET", 429, "rEtRy-AfTeR: 1\r\n", Some(1000000000)),
