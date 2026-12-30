@@ -4977,6 +4977,112 @@ fn test_in_place(
     true
 }
 
+// A word drops the bit that op `j` asks about in a copy, `r`, and one of two words is picked by
+// it. The shift that dropped the bit leaves it in the carry, so do that shift last and ask no
+// more. A word worked out from the shifted one before the pick shifts a copy of its own.
+fn shift_last(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    r: u8,
+) -> bool {
+    let ops = view p.blocks[i].ops
+    let mut masked: Option[(u64, u8)] = None
+    let mut shifted: Option[u64] = None
+    let mut taken: Option[(u64, u8)] = None
+    let mut k = j
+    let mut at = j
+    let mut word = machine.NO_REG
+    for _ in 0u64 .. 12 {
+        let Some(before) = preceding_op(ops, k) else {
+            return false
+        }
+        k = before
+        if may_leave(ops[k]) || leaves_registers(ops[k]) {
+            return false
+        }
+        if let Some((d, from)) = word_move(ops, k) && d == r && from < 16 {
+            at = k
+            word = from
+            break
+        }
+        if let machine.ArithImm(
+            op: machine.And,
+            dst: d,
+            imm: n,
+        ) = ops[k] && d == r && masked == None && n > 0 && n & (n - 1) == 0 && flags_dead(ops, k) {
+            masked = Some((k, int.narrow::[u32, u8](int.trailing_zeros(n)) + 1))
+            continue
+        }
+        let (reads, writes) = reg_effect(p, ops, k)
+        if (reads | writes) & reg_bit(r) != 0 {
+            return false
+        }
+    }
+    let Some((and_at, out)) = masked else {
+        return false
+    }
+    if word == machine.NO_REG || word == r {
+        return false
+    }
+    for m in at + 1 .. j {
+        let (reads, writes) = reg_effect(p, ops, m)
+        if (reads | writes) & reg_bit(word) == 0 {
+            continue
+        }
+        if let machine.ShiftImm(
+            op: machine.ShiftRight | machine.ShiftArith,
+            dst: d,
+            count: n,
+        ) = ops[m] && d == word && n == out && shifted == None && flags_dead(ops, m) {
+            shifted = Some(m)
+        } else if let Some(
+            (d, from),
+        ) = word_move(
+            ops,
+            m,
+        ) && from == word
+            && d < 16
+            && d != word
+            && shifted != None
+            && taken == None
+            && flags_dead(ops, m) {
+            taken = Some((m, d))
+        } else {
+            return false
+        }
+    }
+    let Some(shift_at) = shifted else {
+        return false
+    }
+    if !only_selects(ops, j) {
+        return false
+    }
+    if list.is_empty(ins) {
+        solve_live(p, mut ins, mut scratch, true)
+    }
+    if live_at(p, ins, mut scratch.tail, i, j + 1) & reg_bit(r) != 0
+        || !rewrite_bool_flags(mut p.blocks[i].ops, j, machine.Below) {
+        return false
+    }
+    let shift = p.blocks[i].ops[shift_at]
+    p.blocks[i].ops[at] = machine.Term
+    p.blocks[i].ops[and_at] = machine.Term
+    p.blocks[i].ops[shift_at] = machine.Term
+    if let Some((take_at, d)) = taken {
+        for m in shift_at .. take_at {
+            p.blocks[i].ops[m] = p.blocks[i].ops[m + 1]
+        }
+        if let machine.ShiftImm(op: op, count: n, ..) = shift {
+            p.blocks[i].ops[take_at] = machine.ShiftImm(op: op, dst: d, count: n)
+        }
+    }
+    p.blocks[i].ops[j] = shift
+    true
+}
+
 // Drop `test r, r` / `cmp r, 0` when a preceding flag-setting ALU or non-zero immediate
 // shift already set ZF and SF from `r` and every flag consumer reads only those.
 fn elide_tests(
@@ -5002,7 +5108,11 @@ fn elide_tests(
                     | machine.Expect(..)
                     | machine.Define(..) => continue,
                 machine.Test(r) | machine.CmpImm(left: r, imm: 0) => {
-                    if r < 16 && test_in_place(mut p, mut ins, mut scratch, i, j, r) {
+                    if r < 16
+                        && (
+                            shift_last(mut p, mut ins, mut scratch, i, j, r)
+                                || test_in_place(mut p, mut ins, mut scratch, i, j, r)
+                        ) {
                         tested = 0
                         saved = None
                         dropped = true
