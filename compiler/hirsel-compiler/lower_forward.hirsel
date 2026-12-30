@@ -3854,45 +3854,100 @@ fn tagged_err_dfs(
     ok
 }
 
-fn ok_blk_reaches_void_return(
+// Why `out` could be read, written or abandoned by a failure in `from .. to`, once its words at
+// `offset` hold their final values.
+fn out_tail_refusal(
     b: ir.Body,
     info: BodyInfo,
-    blk_id: u64,
-    ok_blk: u64,
-    err_blk: u64,
-) -> bool {
-    let mut cur = ok_blk
-    let mut hops = 0u64
-    loop {
-        match b.blocks[cur].term {
-            ir.Return(ret_vals) => return ret_vals.len == 0,
-            ir.Jump(e) => {
-                if hops >= 4 {
-                    return false
-                }
-                let jb: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
-                if jb == 0
-                    || jb == blk_id
-                    || jb == ok_blk
-                    || jb == err_blk
-                    || jb == cur
-                    || b.blocks[jb].insts.len != 0 {
-                    return false
-                }
-                for pi in 0u64 .. int.widen(b.blocks[jb].params.len) {
-                    if info.val_uses[ir.value_name(ir.param(b, jb, pi))] != 0 {
-                        return false
-                    }
-                }
-                cur = jb
-                hops += 1
-            }
-            ir.Branch(..)
-                | ir.Switch(..)
-                | ir.Raise(..)
-                | ir.Propagate
-                | ir.Unreachable => return false,
+    from: u64,
+    to: u64,
+    out: u32,
+    out_addr: ir.AddressId,
+    offset: u32,
+    words: u64,
+    may_fail: bool,
+) -> Option[String] {
+    for m in from .. to {
+        if !may_fail && ir.fail_of(b, b.insts[m]) != None {
+            return Some("out_trailing_can_fail")
         }
+        match b.insts[m] {
+            ir.Call(..) => return Some("out_trailing_call"),
+            ir.Drop(address: a, ..) => if !private_forward_drop(b, info, a, out_addr) {
+                return Some("out_trailing_drop")
+            },
+            ir.Tick(..) => return Some("out_trailing_tick"),
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..) => {}
+        }
+        if inst_touches_dst_out(b, m, out, offset, words, true) {
+            return Some("out_trailing_read_write")
+        }
+    }
+    None
+}
+
+// Why control may not go from `start` in `blk` to a void return with `out` untouched. The way
+// there may take up to four jumps, through blocks that cannot fail and are not in `barred`.
+fn out_return_refusal(
+    b: ir.Body,
+    info: BodyInfo,
+    blk: u64,
+    start: u64,
+    out: u32,
+    out_addr: ir.AddressId,
+    offset: u32,
+    words: u64,
+    may_fail: bool,
+    barred: List[u64],
+) -> Option[String] {
+    let mut seen: List[u64] = [blk]
+    let mut cur = blk
+    let mut from = start
+    loop {
+        if let Some(
+            reason,
+        ) = out_tail_refusal(
+            b,
+            info,
+            from,
+            ir.end(b.blocks[cur].insts),
+            out,
+            out_addr,
+            offset,
+            words,
+            may_fail && cur == blk,
+        ) {
+            return Some(reason)
+        }
+        if let ir.Return(ret_vals) = b.blocks[cur].term {
+            return if ret_vals.len == 0 {
+                None
+            } else {
+                Some("out_not_void_return")
+            }
+        }
+        let ir.Jump(e) = b.blocks[cur].term else {
+            return Some("out_not_return")
+        }
+        let next: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+        if next == 0 || list.len(seen) > 4 || is_in_list(seen, next) || is_in_list(barred, next) {
+            return Some("out_not_return")
+        }
+        for pi in 0u64 .. int.widen(b.blocks[next].params.len) {
+            if info.val_uses[ir.value_name(ir.param(b, next, pi))] != 0 {
+                return Some("out_not_return")
+            }
+        }
+        ir.push(mut seen, next)
+        from = int.widen(b.blocks[next].insts.start)
+        cur = next
     }
 }
 
@@ -3914,9 +3969,6 @@ fn try_tagged_branch(
     mut walk: ForwardWalk,
 ) -> Option[TaggedPlan] {
     if info.pred_count[ok_blk] != 1 || b.blocks[ok_blk].params.len != 0 {
-        return None
-    }
-    if !ok_blk_reaches_void_return(b, info, blk_id, ok_blk, err_blk) {
         return None
     }
     let tmp_hi: u64 = int.widen(base_slot)
@@ -4083,24 +4135,20 @@ fn try_tagged_branch(
             push_fail(b, m, mut walk.pending)
         }
     }
-    for m in st_max + 1 .. ok_end {
-        match b.insts[m] {
-            ir.Call(..) | ir.Tick(..) => return None,
-            ir.Drop(address: a, ..) => if !private_forward_drop(b, info, a, out_addr) {
-                return None
-            },
-            ir.Const(..)
-                | ir.Literal(..)
-                | ir.Binary(..)
-                | ir.Compare(..)
-                | ir.Place(..)
-                | ir.Read(..)
-                | ir.Locate(..)
-                | ir.Store(..) => {}
-        }
-        if inst_touches_dst_out(b, m, out, offset, width, true) {
-            return None
-        }
+    if out_return_refusal(
+        b,
+        info,
+        ok_blk,
+        st_max + 1,
+        out,
+        out_addr,
+        offset,
+        width,
+        true,
+        [blk_id, err_blk],
+    )
+        != None {
+        return None
     }
     let mut written_init: List[bool] = ir.empty_list()
     ir.fill(mut written_init, width, false)
@@ -4608,58 +4656,21 @@ fn try_candidate(
                 return refuse_forward(mut log, Some(ObservedOutput), "out_escaped")
             }
             if sink == None {
-                let ir.Return(ret_vals) = b.blocks[cur_blk].term else {
-                    return refuse_forward(mut log, Some(ObservedOutput), "out_not_return")
-                }
-                if ret_vals.len != 0 {
-                    return refuse_forward(mut log, Some(ObservedOutput), "out_not_void_return")
-                }
-                for m in st_max + 1 .. ir.end(b.blocks[cur_blk].insts) {
-                    if ir.fail_of(b, b.insts[m]) != None {
-                        return refuse_forward(
-                            mut log,
-                            Some(ObservedOutput),
-                            "out_trailing_can_fail",
-                        )
-                    }
-                    match b.insts[m] {
-                        ir.Call(
-                            ..,
-                        ) => return refuse_forward(
-                            mut log,
-                            Some(ObservedOutput),
-                            "out_trailing_call",
-                        ),
-                        ir.Drop(address: a, ..) => if !private_forward_drop(b, info, a, out_addr) {
-                            return refuse_forward(
-                                mut log,
-                                Some(ObservedOutput),
-                                "out_trailing_drop",
-                            )
-                        },
-                        ir.Tick(
-                            ..,
-                        ) => return refuse_forward(
-                            mut log,
-                            Some(ObservedOutput),
-                            "out_trailing_tick",
-                        ),
-                        ir.Const(..)
-                            | ir.Literal(..)
-                            | ir.Binary(..)
-                            | ir.Compare(..)
-                            | ir.Place(..)
-                            | ir.Read(..)
-                            | ir.Locate(..)
-                            | ir.Store(..) => {}
-                    }
-                    if inst_touches_dst_out(b, m, out, offset, n, true) {
-                        return refuse_forward(
-                            mut log,
-                            Some(ObservedOutput),
-                            "out_trailing_read_write",
-                        )
-                    }
+                if let Some(
+                    reason,
+                ) = out_return_refusal(
+                    b,
+                    info,
+                    cur_blk,
+                    st_max + 1,
+                    out,
+                    out_addr,
+                    offset,
+                    n,
+                    false,
+                    [],
+                ) {
+                    return refuse_forward(mut log, Some(ObservedOutput), reason)
                 }
             }
         }
