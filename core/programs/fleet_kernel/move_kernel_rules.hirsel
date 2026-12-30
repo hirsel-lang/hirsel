@@ -1,0 +1,184 @@
+fn permits_and_heads() -> std.prop.Gen[(PermitRow, HeadView)] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> (PermitRow, HeadView) {
+            let near = fn(mut s: std.prop.Source) -> u64 {
+                std.prop.below(mut s, 3)
+            }
+            let expect = HeadPair(epoch: near(mut s), holder: id16_from_u64(near(mut s)))
+            let permit = PermitRow(
+                attempt: id16_from_u64(near(mut s)),
+                expect,
+                target_node: near(mut s),
+                target_incarnation: 1,
+                generation: 1,
+                is_recovery: false,
+            )
+            let epoch = near(mut s)
+            let origin = OriginFrame(
+                epoch,
+                attempt: id16_from_u64(near(mut s)),
+                class: Permit,
+                permit_epoch: near(mut s),
+                permit_attempt: id16_from_u64(near(mut s)),
+            )
+            let head = HeadView(
+                pair: HeadPair(epoch, holder: id16_from_u64(near(mut s))),
+                origin: if near(mut s) == 0 {
+                    None
+                } else {
+                    Some(origin)
+                },
+            )
+            (permit, head)
+        },
+        fn(v: (PermitRow, HeadView), mut out: String) {
+            std.show.push(mut out, v)
+        },
+    )
+}
+
+// Two contenders may hold a permit for the same place. Telling both that they won would run it
+// twice, so the head itself has to name the winner.
+@rule(permits_and_heads)
+fn a_permit_is_won_only_by_the_attempt_the_head_names(permit: PermitRow, head: HeadView) -> bool {
+    match settle_permit(permit, head) {
+        SettledWon(_) => match head.origin {
+            Some(origin) => origin.permit_attempt == permit.attempt,
+            None => false,
+        },
+        SettledOpen | SettledDead(_) => true,
+    }
+}
+
+fn first_head() -> HeadView {
+    HeadView(pair: HeadPair(epoch: 1, holder: id16_from_u64(1)), origin: None)
+}
+
+fn start(head: HeadView) -> State {
+    init_state(42, fleet_resources.numbers.FIRST_CONTROLLER, 1, 1, head)
+}
+
+fn next_event(mut src: std.prop.Source, s: State, mut head: HeadView) -> Event {
+    let node = 1 + std.prop.below(mut src, 3)
+    let open = list.len(s.open_permits)
+    match std.prop.below(mut src, 10) {
+        0 | 1 => return RequestMove(node, 1, desired_generation(s), 0),
+        2 => return RequestRecovery(node, 1, desired_generation(s), 0),
+        3 => return ControllerTakeover(
+            fleet_resources.numbers.ControllerEpoch(n: s.controller_epoch + 1),
+            node,
+            head,
+        ),
+        4 => {
+            head
+                .pair = HeadPair(
+                epoch: head.pair.epoch + 1,
+                holder: id16_from_u64(100 + head.pair.epoch),
+            )
+        },
+        5 => return Timeout(BarrierWindow(fleet_resources.numbers.ControllerEpoch(
+            n: s.controller_epoch,
+        ))),
+        6 => return match std.prop.below(mut src, 4) {
+            0 => Crash,
+            1 => DisruptionFreeze(node == 1),
+            2 => IncumbentProbeOk(
+                node,
+                1,
+                head,
+                fleet_resources.numbers.ControllerEpoch(n: s.controller_epoch),
+            ),
+            _ => Restart,
+        },
+        _ => (),
+    }
+    if open == 0 {
+        return HeadRead(head)
+    }
+    let permit = s.open_permits[std.prop.below(mut src, open)]
+    match std.prop.below(mut src, 8) {
+        0 => HeadRead(head),
+        1 => Timeout(ClaimSettlement(permit.attempt)),
+        2 | 3 => ClaimOutcome(permit.attempt, ClaimDeposed(head.pair)),
+        4 => ClaimOutcome(permit.attempt, ClaimSuperseded(head.pair)),
+        5 => ClaimOutcome(permit.attempt, ClaimHeld),
+        6 => ClaimOutcome(permit.attempt, ClaimLost),
+        _ => ClaimOutcome(permit.attempt, ClaimUndecided),
+    }
+}
+
+fn histories() -> std.prop.Gen[(u64, List[Event])] {
+    std.prop.make(
+        fn(mut src: std.prop.Source) -> (u64, List[Event]) {
+            let slots = 2 + std.prop.below(mut src, 7)
+            let policy = Policy(outbox: slots, history: 4, window: 100)
+            let mut head = first_head()
+            let mut s = start(head)
+            let mut events: List[Event] = []
+            for _ in 0 .. std.prop.below(mut src, 49) {
+                let event = next_event(mut src, s, mut head)
+                let (take next, _) = step_with(policy, s, event)
+                s = take next
+                list.push(mut events, take event)
+            }
+            (slots, take events)
+        },
+        fn(v: (u64, List[Event]), mut out: String) {
+            std.show.push(mut out, v)
+        },
+    )
+}
+
+fn many_histories() -> std.prop.Config {
+    let mut c = std.prop.config()
+    c.cases = 1000
+    c
+}
+
+// The outbox is small, and a full one refuses the commands a move needs. Whatever happened
+// before, one restart, one newer head and one barrier timeout must leave it empty, and the place
+// must then accept a move and the recovery of that move.
+@rule(histories, many_histories)
+fn move_outbox_recovers_after_any_history(slots: u64, history: List[Event]) -> bool {
+    std.prop.given(slots >= 2)
+    let policy = Policy(outbox: slots, history: 4, window: 100)
+    let mut s = start(first_head())
+    for event in history {
+        let (take next, _) = step_with(policy, s, event)
+        s = take next
+        if list.len(s.outbox) > slots {
+            return false
+        }
+    }
+    std.prop.given(s.known_head.pair.epoch < 18446744073709551615)
+    let newer = HeadPair(epoch: s.known_head.pair.epoch + 1, holder: id16_zero())
+    let quiet: List[
+        Event,
+    ] = [
+        Restart,
+        DisruptionFreeze(false),
+        HeadRead(HeadView(pair: newer, origin: None)),
+        Timeout(BarrierWindow(fleet_resources.numbers.ControllerEpoch(n: s.controller_epoch))),
+    ]
+    for event in quiet {
+        let (take next, _) = step_with(policy, s, event)
+        s = take next
+    }
+    if !list.is_empty(s.outbox) || !list.is_empty(s.open_permits) {
+        return false
+    }
+    let target = 1 + s.incumbent_node % 3
+    let (
+        moving,
+        _,
+    ) = step_with(policy, s, RequestMove(target, 1, fleet_resources.numbers.FIRST_ORDER, 0))
+    let (
+        recovering,
+        _,
+    ) = step_with(
+        policy,
+        moving,
+        RequestRecovery(1 + target % 3, 1, fleet_resources.numbers.FIRST_ORDER, 0),
+    )
+    list.len(moving.open_permits) == 1 && list.len(recovering.open_permits) == 2
+}
