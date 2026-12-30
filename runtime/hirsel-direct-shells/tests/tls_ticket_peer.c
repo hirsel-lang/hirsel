@@ -187,6 +187,18 @@ static int protocol(SSL *s, const unsigned char **out, unsigned char *n, const u
         == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
+// Local port probes can reach the listener between cases. They close without a
+// word or speak HTTP, so take the first connection that starts a TLS handshake.
+static int accept_client(int listener) {
+    for (;;) {
+        unsigned char kind;
+        int fd = accept(listener, NULL, NULL);
+        assert(fd >= 0);
+        if (recv(fd, &kind, 1, MSG_PEEK) == 1 && kind == 22) return fd;
+        close(fd);
+    }
+}
+
 static void front(int listener, const char *suite, int cached) {
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     int version = now->tls12 ? TLS1_2_VERSION : TLS1_3_VERSION;
@@ -200,9 +212,9 @@ static void front(int listener, const char *suite, int cached) {
     SSL_CTX_set_client_hello_cb(ctx, hello, NULL);
     SSL_CTX_set_alpn_select_cb(ctx, protocol, NULL);
     if (now->variant == PRESENTING) SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, any_client);
-    int fd = accept(listener, NULL, NULL);
+    int fd = accept_client(listener);
     SSL *s = SSL_new(ctx);
-    assert(fd >= 0 && s && SSL_set_fd(s, fd));
+    assert(s && SSL_set_fd(s, fd));
     offers = 0;
     if (SSL_accept(s) != 1) { ERR_print_errors_fp(stderr); assert(0); }
     if (offers != cached * now->offers || SSL_session_reused(s) != (cached && now->reused))
