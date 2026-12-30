@@ -11,7 +11,7 @@ fn decimal_members(
 }
 
 pub fn decimal_library() -> Result[(source.syntax.Module, check.Checked), String] {
-    let Ok(take parsed) = check.read(ir.dup(string.as_bytes(check.DECIMAL_SOURCE)), 1048576) else {
+    let Ok(take parsed) = check.read_decimal_library() else {
         return Error("cannot parse decimal library")
     }
     let mut m = take parsed
@@ -24,7 +24,8 @@ fn defines_decimal_helpers(m: source.syntax.Module, c: check.Checked, i: u64) ->
         return true
     }
     for e in check.body_expressions(m, m.functions[i].body) {
-        if c.kind[int.widen(e)] == check.ASSERT {
+        let k = c.kind[int.widen(e)]
+        if k == check.ASSERT || k == check.FAIL {
             return true
         }
     }
@@ -67,34 +68,29 @@ fn emit_decimal(
         ir.push(mut ids, member.Runtime(first + ir.narrow(list.len(ops) + i)))
     }
     for k in 0u64 .. list.len(ops) {
-        let mut found = false
-        for i in 0u64 .. list.len(m.functions) {
-            if check.spelled(m, m.functions[i].name, ops[k].1) {
-                let sig = view c.signatures[i]
-                if list.len(sig.params) != int.widen(ops[k].2)
-                    || types.words(m, c.tys, c.field_ty, sig.result) != int.widen(ops[k].3) {
-                    return Error("decimal library signature mismatch")
-                }
-                for j in 0u64 .. list.len(sig.params) {
-                    let by_ref = j == 0 && ops[k].3 == 0
-                    if by_ref && sig.modes[j] != source.syntax.MUT
-                        || !by_ref
-                            && (
-                                sig.modes[j] != source.syntax.PLAIN
-                                    || types.words(m, c.tys, c.field_ty, sig.params[j]) != 1
-                            ) {
-                        return Error("decimal library argument mismatch")
-                    }
-                }
-                ids[i] = member.Runtime(first + ir.narrow(k))
-                if roots[k] {
-                    enqueue(mut seen, mut pending, ir.narrow(i))?
-                }
-                found = true
+        let Some(row) = check.decimal_op_function(m, ops[k]) else {
+            return Error("missing decimal library definition")
+        }
+        let i: u64 = int.widen(row)
+        let sig = view c.signatures[i]
+        if list.len(sig.params) != int.widen(ops[k].2)
+            || types.words(m, c.tys, c.field_ty, sig.result) != int.widen(ops[k].3) {
+            return Error("decimal library signature mismatch")
+        }
+        for j in 0u64 .. list.len(sig.params) {
+            let by_ref = j == 0 && ops[k].3 == 0
+            if by_ref && sig.modes[j] != source.syntax.MUT
+                || !by_ref
+                    && (
+                        sig.modes[j] != source.syntax.PLAIN
+                            || types.words(m, c.tys, c.field_ty, sig.params[j]) != 1
+                    ) {
+                return Error("decimal library argument mismatch")
             }
         }
-        if !found {
-            return Error("missing decimal library definition")
+        ids[i] = member.Runtime(first + ir.narrow(k))
+        if roots[k] {
+            enqueue(mut seen, mut pending, row)?
         }
     }
     // Resolve helper edges before rebasing them. Mark only the core operations
@@ -120,7 +116,7 @@ fn emit_decimal(
             }
             take lowered
         }
-        decimal_addresses(mut body, functions, target)?
+        decimal_addresses(mut body, c, tables, functions, target)?
         let mut item = compile_target(body, pool, target)?
         item.header.origin = ids[i]
         item.defs[0].symbol = ids[i]
@@ -141,70 +137,324 @@ fn emit_decimal(
     Ok(take items)
 }
 
-// A plain inline table is read through word zero of its static header. The
-// runtime owns no application header slots. Bind that read to the address
-// of the table's own member before the usual graph rewrites and selection.
-fn decimal_addresses(mut b: ir.Body, functions: u64, target: member.Target) -> Result[(), String] {
-    for i in 0u64 .. list.len(b.insts) {
-        let ir.Literal(result: v, literal: row, ..) = b.insts[i] else {
-            continue
-        }
-        let mut header = v
-        let mut j = i + 1
-        if target == member.Aarch64Darwin {
-            let ir.Call(call: base) = b.insts[j] else {
-                return Error("missing decimal static base")
+fn decimal_value(mut b: ir.Body) -> ir.ValueId {
+    let id = ir.ValueId(id: b.values)
+    b.values += 1
+    id
+}
+
+fn decimal_slot(mut b: ir.Body, words: u32) -> ir.SlotId {
+    let mut n = list.len(b.slot_words)
+    for row in view b.addresses {
+        if let ir.SlotBase(s) = row.base {
+            let need: u64 = int.widen(s.id) + 1
+            if need > n {
+                n = need
             }
-            let call = b.calls[int.widen(base.id)]
-            let ir.Runtime(name) = call.callee else {
-                return Error("invalid decimal static base")
+        }
+    }
+    while list.len(b.slot_words) < n {
+        ir.push(mut b.slot_words, 1u32)
+    }
+    ir.push(mut b.slot_words, words)
+    ir.SlotId(id: ir.narrow(n))
+}
+
+fn decimal_addr(mut b: ir.Body, base: ir.AddressBase, steps: List[ir.Step]) -> ir.AddressId {
+    let start: u32 = ir.narrow(list.len(b.steps))
+    for s in steps {
+        ir.push(mut b.steps, s)
+    }
+    let id: u32 = ir.narrow(list.len(b.addresses))
+    ir.push(
+        mut b.addresses,
+        ir.AddressRow(base: base, steps: ir.Range(start: start, len: ir.narrow(list.len(steps)))),
+    )
+    ir.AddressId(id: id)
+}
+
+fn decimal_table_call(mut b: ir.Body, functions: u64, row: u32, data: ir.ValueId) -> ir.Inst {
+    let call = ir.CallId(id: ir.narrow(list.len(b.calls)))
+    let results = ir.Range(start: ir.narrow(list.len(b.pool)), len: 1)
+    ir.push(mut b.pool, data)
+    ir.push(
+        mut b.calls,
+        ir.CallRow(
+            callee: ir.Direct(ir.narrow(functions + int.widen(row))),
+            args: ir.Range(start: 0, len: 0),
+            results,
+            fail: None,
+        ),
+    )
+    ir.Call(call)
+}
+
+fn emit_decimal_inst(
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    has_origins: bool,
+    inst: ir.Inst,
+    orig: ir.Origin,
+) {
+    ir.push(mut insts, inst)
+    if has_origins {
+        ir.push(mut origins, orig)
+    }
+}
+
+// A plain inline table is read through word zero of its static header, while a
+// static string literal passes the header address directly. Bind each literal to
+// the address of the table's own member before the usual graph rewrites and selection.
+fn decimal_addresses(
+    mut b: ir.Body,
+    c: check.Checked,
+    tables: List[u64],
+    functions: u64,
+    target: member.Target,
+) -> Result[(), String] {
+    let has_origins = list.len(b.origins) == list.len(b.insts)
+    let zero_orig = ir.origin(0, false, 0)
+    let mut new_insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
+    let mut new_origins: List[ir.Origin] = if has_origins {
+        list.with_capacity(list.len(b.origins))
+    } else {
+        ir.empty_list()
+    }
+    for k in 0u64 .. list.len(b.blocks) {
+        let start: u64 = int.widen(b.blocks[k].insts.start)
+        let end = start + int.widen(b.blocks[k].insts.len)
+        let out_start = list.len(new_insts)
+        let mut i = start
+        while i < end {
+            let orig_i = if has_origins {
+                b.origins[i]
+            } else {
+                zero_orig
             }
-            let ir.Binary(
-                op: ir.Add,
-                result: h,
-                left: a,
-                right: d,
-                fail: None,
-                ..,
-            ) = b.insts[j + 1] else {
-                return Error("missing decimal header offset")
+            let ir.Literal(result: v, literal: row, ..) = b.insts[i] else {
+                emit_decimal_inst(mut new_insts, mut new_origins, has_origins, b.insts[i], orig_i)
+                i += 1
+                continue
             }
-            if !ir.spelled(b, name, "static_base")
-                || a != b.pool[int.widen(call.results.start)]
-                || d != v {
-                return Error("invalid decimal header offset")
+            if int.widen(row) >= list.len(tables) {
+                return Error("decimal literal out of range")
             }
-            b.insts[j] = ir.Const(result: a, bits: 0)
-            header = h
-            j += 2
+            let mut header = v
+            let mut j = i + 1
+            let mut darwin_a = v
+            if target == member.Aarch64Darwin {
+                if j + 1 >= end {
+                    return Error("missing decimal static base")
+                }
+                let ir.Call(call: base) = b.insts[j] else {
+                    return Error("missing decimal static base")
+                }
+                let call = b.calls[int.widen(base.id)]
+                let ir.Runtime(name) = call.callee else {
+                    return Error("invalid decimal static base")
+                }
+                let ir.Binary(
+                    op: ir.Add,
+                    result: h,
+                    left: a,
+                    right: d,
+                    fail: None,
+                    ..,
+                ) = b.insts[j + 1] else {
+                    return Error("missing decimal header offset")
+                }
+                if !ir.spelled(b, name, "static_base")
+                    || a != b.pool[int.widen(call.results.start)]
+                    || d != v {
+                    return Error("invalid decimal header offset")
+                }
+                darwin_a = a
+                header = h
+                j += 2
+            }
+            let mut is_table = false
+            let mut data_out = v
+            if j + 1 < end {
+                if let (
+                    ir.Place(address: addr, fail: None),
+                    ir.Read(result: data, address: src),
+                ) = (b.insts[j], b.insts[j + 1]) {
+                    let place = b.addresses[int.widen(addr.id)]
+                    if addr == src
+                        && place.base == ir.ValueBase(header)
+                        && place.steps.len == 1
+                        && b.steps[int.widen(place.steps.start)] == ir.Field(0) {
+                        is_table = true
+                        data_out = data
+                    }
+                }
+            }
+            if is_table {
+                emit_decimal_inst(
+                    mut new_insts,
+                    mut new_origins,
+                    has_origins,
+                    ir.Const(result: v, bits: 0),
+                    orig_i,
+                )
+                if target == member.Aarch64Darwin {
+                    let orig_1 = if has_origins {
+                        b.origins[i + 1]
+                    } else {
+                        zero_orig
+                    }
+                    let orig_2 = if has_origins {
+                        b.origins[i + 2]
+                    } else {
+                        zero_orig
+                    }
+                    emit_decimal_inst(
+                        mut new_insts,
+                        mut new_origins,
+                        has_origins,
+                        ir.Const(result: darwin_a, bits: 0),
+                        orig_1,
+                    )
+                    emit_decimal_inst(
+                        mut new_insts,
+                        mut new_origins,
+                        has_origins,
+                        b.insts[i + 2],
+                        orig_2,
+                    )
+                }
+                let orig_j = if has_origins {
+                    b.origins[j]
+                } else {
+                    zero_orig
+                }
+                let orig_j1 = if has_origins {
+                    b.origins[j + 1]
+                } else {
+                    zero_orig
+                }
+                emit_decimal_inst(mut new_insts, mut new_origins, has_origins, b.insts[j], orig_j)
+                let call = decimal_table_call(mut b, functions, row, data_out)
+                emit_decimal_inst(mut new_insts, mut new_origins, has_origins, call, orig_j1)
+                i = j + 2
+                continue
+            }
+            if b.packed.len != 0 {
+                return Error("decimal literal header in packed body")
+            }
+            if target == member.Aarch64Darwin {
+                let orig_1 = if has_origins {
+                    b.origins[i + 1]
+                } else {
+                    zero_orig
+                }
+                emit_decimal_inst(
+                    mut new_insts,
+                    mut new_origins,
+                    has_origins,
+                    ir.Const(result: v, bits: 0),
+                    orig_i,
+                )
+                emit_decimal_inst(
+                    mut new_insts,
+                    mut new_origins,
+                    has_origins,
+                    ir.Const(result: darwin_a, bits: 0),
+                    orig_1,
+                )
+            }
+            let data = decimal_value(mut b)
+            let len_v = decimal_value(mut b)
+            let zero_v = decimal_value(mut b)
+            let call = decimal_table_call(mut b, functions, row, data)
+            emit_decimal_inst(mut new_insts, mut new_origins, has_origins, call, orig_i)
+            let slot = decimal_slot(mut b, 3)
+            let slot_addr = decimal_addr(mut b, ir.SlotBase(slot), [])
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Place(address: slot_addr, fail: None),
+                orig_i,
+            )
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Locate(result: header, address: slot_addr),
+                orig_i,
+            )
+            let addr0 = decimal_addr(mut b, ir.ValueBase(header), [ir.Field(0)])
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Place(address: addr0, fail: None),
+                orig_i,
+            )
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Store(address: addr0, value: data),
+                orig_i,
+            )
+            let byte_len = list.len(check.pooled(c, tables[int.widen(row)]))
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Const(result: len_v, bits: byte_len),
+                orig_i,
+            )
+            let addr1 = decimal_addr(mut b, ir.ValueBase(header), [ir.Field(1)])
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Place(address: addr1, fail: None),
+                orig_i,
+            )
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Store(address: addr1, value: len_v),
+                orig_i,
+            )
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Const(result: zero_v, bits: 0),
+                orig_i,
+            )
+            let addr2 = decimal_addr(mut b, ir.ValueBase(header), [ir.Field(2)])
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Place(address: addr2, fail: None),
+                orig_i,
+            )
+            emit_decimal_inst(
+                mut new_insts,
+                mut new_origins,
+                has_origins,
+                ir.Store(address: addr2, value: zero_v),
+                orig_i,
+            )
+            i = j
         }
-        let ir.Place(address: addr, fail: None) = b.insts[j] else {
-            return Error("missing decimal table address")
-        }
-        let ir.Read(result: data, address: src) = b.insts[j + 1] else {
-            return Error("missing decimal table read")
-        }
-        let place = b.addresses[int.widen(addr.id)]
-        if addr != src
-            || place.base != ir.ValueBase(header)
-            || place.steps.len != 1
-            || b.steps[int.widen(place.steps.start)] != ir.Field(0) {
-            return Error("invalid decimal table read")
-        }
-        let call = ir.CallId(id: ir.narrow(list.len(b.calls)))
-        let results = ir.Range(start: ir.narrow(list.len(b.pool)), len: 1)
-        ir.push(mut b.pool, data)
-        ir.push(
-            mut b.calls,
-            ir.CallRow(
-                callee: ir.Direct(ir.narrow(functions + int.widen(row))),
-                args: ir.Range(start: 0, len: 0),
-                results,
-                fail: None,
-            ),
+        b.blocks[k]
+            .insts = ir.Range(
+            start: ir.narrow(out_start),
+            len: ir.narrow(list.len(new_insts) - out_start),
         )
-        b.insts[i] = ir.Const(result: v, bits: 0)
-        b.insts[j + 1] = ir.Call(call)
+    }
+    b.insts = take new_insts
+    if has_origins {
+        b.origins = take new_origins
     }
     Ok(())
 }
