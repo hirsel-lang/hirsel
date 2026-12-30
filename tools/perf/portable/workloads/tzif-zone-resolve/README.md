@@ -1,7 +1,7 @@
 # TZif parsing and time zone conversion
 
 The Hirsel driver calls `parse`, `offset_at`, `to_local` and `from_local` from
-[hirsel-lang/formats](https://github.com/hirsel-lang/formats/tree/81afbfbd9c9e3836fa24539e55a5b371e2e42de0/packages/tz).
+[hirsel-lang/formats](https://github.com/hirsel-lang/formats/tree/c483133124b7299db92b09b952e5bafb1eea8ff3/packages/tz).
 [zone.hirsel](hirsel/zone.hirsel), [tzif.hirsel](hirsel/tzif.hirsel) and
 [posix.hirsel](hirsel/posix.hirsel) are verbatim under the [MIT license](hirsel/LICENSE).
 The driver supplies the TZif bytes, so the embedded database and its loader
@@ -86,30 +86,36 @@ count.
 
 ## P-core measurements
 
-On 2026-12-29 at 04:16 UTC, test host 4 ran the two release binaries on
-CPU 0 of an i9-13900 with the performance governor. The kit was
-`243a7f4e4a1d802670a5996f8b933bb875595ead`, rustc was 1.99.0 and perf
-was 7.0.14. Both binaries targeted x86-64-v3. The run restored powersave
-and released the reservation.
+On 2026-12-30, an i9-13900 P-core (CPU 11) ran the release binaries built with
+kit `98a296613334-0f24aaf2-1798587306` targeting `x86-64-v3`, using `hirsel.ai/tz`
+at `c483133124b7299db92b09b952e5bafb1eea8ff3` (single-table packed transition
+times and `i32` offsets, branchless `base`/`size` binary search, folded
+fixed-offset footers, unsigned wall-clock division in `to_local`, and single-pass
+pre-reserved parsing).
 
-These are per-column medians of five interleaved Hirsel and Jiff pairs after
-one warm-up pair. [Raw readings](samples.tsv) exclude warm-ups. Wall times
-varied considerably on the first three rows, so compare user cycles. Each
-miss rate divides median misses by median branches.
+These are per-column medians of nine interleaved samples after one warm-up
+sample. [Raw readings](samples.tsv) exclude warm-ups. Because wall times include
+shared-host contention, compare user cycles. Each miss rate divides median
+misses by median branches.
 
 | Row | Calls | Hirsel instructions | Hirsel cycles | Hirsel ms | Jiff instructions | Jiff cycles | Jiff ms | Cycles H/J | Miss rate H/J |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| parse | 34304 | 1079410051 | 198570145 | 49.762 | 1680569519 | 422900330 | 136.225 | 0.470× | 0.11% / 0.39% |
-| offset_at | 4194304 | 696330095 | 715257204 | 215.962 | 822098953 | 357804245 | 118.300 | 1.999× | 10.00% / 4.05% |
-| to_local | 2097152 | 790350807 | 583511568 | 178.238 | 583017118 | 231856066 | 54.812 | 2.517× | 5.40% / 3.86% |
-| from_local | 2097152 | 1146644394 | 534304958 | 101.209 | 777710538 | 391274614 | 74.104 | 1.366× | 3.35% / 4.01% |
+| parse | 34304 | 763860036 | 286039770 | 558.862 | 1703748198 | 750486107 | 1568.664 | 0.381× | 0.24% / 0.74% |
+| offset_at | 4194304 | 575763854 | 367085767 | 377.160 | 822099198 | 536553520 | 411.983 | 0.684× | 2.68% / 4.10% |
+| to_local | 2097152 | 659418752 | 466690828 | 211.653 | 583017321 | 350055095 | 277.184 | 1.333× | 1.57% / 3.96% |
+| from_local | 2097152 | 549408410 | 312810525 | 257.859 | 777709938 | 543273655 | 395.178 | 0.576× | 2.28% / 4.17% |
+
+`parse`, `offset_at`, and `from_local` all run in fewer user cycles than Jiff
+1.1.1 (0.381×, 0.684×, and 0.576×). In `to_local`, the remaining +116.6M cycle
+gap over Jiff is accounted for by `std.time.from_days` in `core/std/time.hirsel`
+(28.5% of `to_local` samples / ~128M cycles, with nine signed 64-bit divisions,
+14 overflow traps, and an unpredictable month branch vs Jiff's branchless
+unsigned 32-bit EAF date conversion).
 
 The outer `taskset` restricted `perf stat` to CPUs 0–15 from
-`/sys/devices/cpu_core/cpus`. The inner one pinned each child to CPU 0.
-All 48 workload observations, including warm-ups, matched the expected
-operation counts and digests. Across those and the 42 compiler reproducer
-observations, all four user events ran at 100% on `cpu_core` and showed
-`<not counted>` on `cpu_atom`.
+`/sys/devices/cpu_core/cpus`. The inner one pinned each child to CPU 11.
+All workload observations matched the expected operation counts and digests,
+with 100% counter coverage on `cpu_core` and `<not counted>` on `cpu_atom`.
 
 ## Profiles and compiler reproducer
 

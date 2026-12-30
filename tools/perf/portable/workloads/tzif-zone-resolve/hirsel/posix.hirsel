@@ -218,33 +218,56 @@ fn parse_tz_string(raw: Bytes, extended: bool, mut names: Bytes) -> Result[Foote
     Ok(Footer(standard, season: Some(Season(daylight, start, end: end_rule))))
 }
 
-fn first_day(year: u16, month: u8) -> i64 {
-    std.time.days(option.unwrap(std.time.date(year, month, 1)))
+const MONTH_STARTS: Inline[u16, 13] = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+
+const MONTH_LEN: Inline[u8, 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+fn is_leap(year: u16) -> bool noalloc {
+    (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
-fn rule_days(year: u16, day: RuleDay) -> i64 {
+fn jan1_days(year: u16) -> i64 noalloc {
+    let y: u64 = int.widen(year) + 399
+    let days = y * 365 + (y >> 2) - y / 100 + y / 400
+    int.narrow::[u64, i64](days) - 865259
+}
+
+fn rule_days_in(jan1: i64, leap: bool, day: RuleDay) -> i64 noalloc {
     match day {
         Julian(n) => {
-            let ordinal: i64 = int.widen(n)
-            let leap_day: i64 = if ordinal >= 60 && std.time.date(year, 2, 29) != None {
+            let leap_day: i64 = if n >= 60 && leap {
                 1
             } else {
                 0
             }
-            first_day(year, 1) + ordinal - 1 + leap_day
+            jan1 + int.widen(n) - 1 + leap_day
         },
-        Ordinal(n) => first_day(year, 1) + int.widen(n),
+        Ordinal(n) => jan1 + int.widen(n),
         MonthWeek(month, week, weekday) => {
-            let first = first_day(year, month)
-            let after = if month == 12 {
-                first_day(year + 1, 1)
-            } else {
-                first_day(year, month + 1)
-            }
-            let wanted: i64 = int.widen(weekday)
-            let week_number: i64 = int.widen(week)
-            let picked = first + floor_mod(wanted - (first + 4), 7) + 7 * (week_number - 1)
-            if picked >= after {
+            let m: u64 = int.widen(month)
+            let first = jan1
+                + int.widen(MONTH_STARTS[m])
+                + (
+                    if leap && month > 2 {
+                        1
+                    } else {
+                        0
+                    }
+                )
+            let mlen: i64 = int.widen(MONTH_LEN[m])
+                + (
+                    if leap && month == 2 {
+                        1
+                    } else {
+                        0
+                    }
+                )
+            let shifted: u64 = int.narrow(first + 719534)
+            let wday = shifted % 7
+            let delta = (int.widen(weekday) + 7 - wday) % 7
+            let week_offset: i64 = 7 * (int.widen(week) - 1)
+            let picked = first + int.narrow(delta) + week_offset
+            if picked >= first + mlen {
                 picked - 7
             } else {
                 picked
@@ -261,38 +284,59 @@ fn calendar_second(seconds: i64) -> i64 {
     anchor + floor_mod(seconds % cycle - anchor, cycle)
 }
 
+// Summer time from its start in year y to the next end. An end later than the next year's
+// start makes the summers run together.
+fn summer_in(footer: Footer, season: Season, y: u16, jan1: i64, leap: bool) -> (i64, i64) noalloc {
+    let start = rule_days_in(jan1, leap, season.start.day) * DAY_SECONDS
+        + season.start.clock -
+        int.widen(footer.standard.offset)
+    let end = rule_days_in(jan1, leap, season.end.day) * DAY_SECONDS
+        + season.end.clock -
+        int.widen(season.daylight.offset)
+    if start < end {
+        (start, end)
+    } else {
+        let next_jan1 = jan1
+            + (
+                if leap {
+                    366
+                } else {
+                    365
+                }
+            )
+        let next_end = rule_days_in(next_jan1, is_leap(y + 1), season.end.day) * DAY_SECONDS
+            + season.end.clock -
+            int.widen(season.daylight.offset)
+        (start, next_end)
+    }
+}
+
 fn footer_type(footer: Footer, seconds: i64) -> LocalType {
     let Some(season) = footer.season else {
         return footer.standard
     }
     let at = calendar_second(seconds)
     let year = std.time.year(option.unwrap(std.time.from_days(at / DAY_SECONDS)))
-    let standard_offset: i64 = int.widen(footer.standard.offset)
-    let daylight_offset: i64 = int.widen(season.daylight.offset)
-    let mut last_start = 0i64
-    let mut last_end = 0i64
+    let mut jan1 = jan1_days(year - 2)
     for y in year - 2 .. year + 2 {
-        let start = rule_days(y, season.start.day) * DAY_SECONDS
-            + season.start.clock -
-            standard_offset
-        let end = rule_days(y, season.end.day) * DAY_SECONDS + season.end.clock - daylight_offset
-        if start <= at {
-            last_start = start
+        let leap = is_leap(y)
+        let (start, end) = summer_in(footer, season, y, jan1, leap)
+        if start <= at && at < end {
+            return season.daylight
         }
-        if end <= at {
-            last_end = end
+        jan1 += if leap {
+            366
+        } else {
+            365
         }
     }
-    if last_start >= last_end {
-        season.daylight
-    } else {
-        footer.standard
-    }
+    footer.standard
 }
 
 // Adds the footer's types, and its changes after the last one in the file.
 fn list_changes(
-    mut changes: List[Transition],
+    mut times: List[i64],
+    mut kinds: List[u16],
     mut types: List[LocalType],
     footer: Footer,
 ) -> Result[(), Error] {
@@ -302,33 +346,50 @@ fn list_changes(
         return Ok(())
     }
     list.push(mut types, season.daylight)
-    let told = list.len(changes)
+    let told = list.len(times)
     let last = if told == 0 {
         0
     } else {
-        changes[told - 1].at
+        times[told - 1]
     }
     let Some(day) = std.time.from_days(int.div_floor(last, DAY_SECONDS)) else {
         return Ok(())
     }
-    let standard_offset: i64 = int.widen(footer.standard.offset)
-    let daylight_offset: i64 = int.widen(season.daylight.offset)
     // Rule times reach a week into the years beside their own.
-    for y in order.max(std.time.year(day), 1) - 1 .. LISTED_BEFORE + 1 {
-        let start = rule_days(y, season.start.day) * DAY_SECONDS
-            + season.start.clock -
-            standard_offset
-        let end = rule_days(y, season.end.day) * DAY_SECONDS + season.end.clock - daylight_offset
-        for (at, kind) in [(end, standard), (start, standard + 1)] {
-            if at <= last || at >= LISTED_BEFORE_SECONDS {
-                continue
+    let first = order.max(std.time.year(day), 2) - 2
+    if first < LISTED_BEFORE + 1 {
+        let extra: u64 = int.widen(LISTED_BEFORE + 1 - first) * 2
+        let packed = (told + extra + 2) >> 1
+        let _ = list.try_reserve(mut times, extra + packed)
+        let _ = list.try_reserve(mut kinds, extra)
+    }
+    let mut jan1 = jan1_days(first)
+    let first_leap = is_leap(first)
+    let (mut start, mut end) = summer_in(footer, season, first, jan1, first_leap)
+    jan1 += if first_leap {
+        366
+    } else {
+        365
+    }
+    for y in first + 1 .. LISTED_BEFORE + 2 {
+        let leap = is_leap(y)
+        let (next_start, next_end) = summer_in(footer, season, y, jan1, leap)
+        if next_start > end {
+            if start > last && start < LISTED_BEFORE_SECONDS {
+                list.push(mut times, start)
+                list.push(mut kinds, standard + 1)
             }
-            // Where both fall on one second, summer time comes last and so holds.
-            let mut place = list.len(changes)
-            while place > told && (changes[place - 1].at, changes[place - 1].kind) > (at, kind) {
-                place -= 1
+            if end > last && end < LISTED_BEFORE_SECONDS {
+                list.push(mut times, end)
+                list.push(mut kinds, standard)
             }
-            list.insert(mut changes, place, Transition(at, kind))
+            start = next_start
+        }
+        end = order.max(end, next_end)
+        jan1 += if leap {
+            366
+        } else {
+            365
         }
     }
     Ok(())

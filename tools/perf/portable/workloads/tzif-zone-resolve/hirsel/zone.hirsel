@@ -41,26 +41,40 @@ pub type LocalTime {
     name: String
 }
 
-type Transition {
-    at: i64,
-    kind: u16
-}
-
 pub opaque type Zone: send {
-    // The file's changes, then those the footer gives up to LAST_LISTED.
-    changes: List[Transition],
+    // First `count` entries are the sorted change times (file then footer up to LISTED_BEFORE).
+    // Following `count` are packed pairs of i32 offsets for lo = 0..=count,
+    // with UNSPECIFIED_OFFSET marking `-00` or unspecified post-transition intervals.
+    table: List[i64],
+    count: u64,
+    // Equals `count` when a seasonal POSIX footer governs >= last transition; u64::MAX otherwise.
+    footer_at: u64,
+    kinds: List[u16],
     types: List[LocalType],
     // The abbreviations, each up to a zero byte.
     names: Bytes,
-    footer: Option[Footer],
-    // Whether the footer also holds before the first change.
+    // Non-empty only when a seasonal (DST) POSIX footer needs runtime evaluation.
+    footer: List[Footer],
+    // Whether the seasonal footer also holds before the first change.
     ruled: bool,
     // The least and greatest offsets in types.
     low: i32,
     high: i32
 }
 
+const UNSPECIFIED_OFFSET: i32 = -2147483648i32
+
+const UNSPECIFIED_KIND: u16 = 65535u16
+
+const NO_FOOTER_AT: u64 = 18446744073709551615u64
+
 const DAY_SECONDS: i64 = 86400
+
+const MIN_WALL_SEC: i64 = -62167219200
+
+const MAX_WALL_SEC: i64 = 253402300799
+
+const MIN_EPOCH_DAY: i64 = -719528
 
 fn floor_mod(n: i64, divisor: i64) -> i64 {
     let rem = n % divisor
@@ -71,51 +85,161 @@ fn floor_mod(n: i64, divisor: i64) -> i64 {
     }
 }
 
+fn encoded_offset(entry: LocalType) -> u64 noalloc {
+    let raw: i32 = if entry.known {
+        entry.offset
+    } else {
+        UNSPECIFIED_OFFSET
+    }
+    let bits: u32 = int.truncate(raw)
+    int.widen(bits)
+}
+
+fn kind_offset(types: List[LocalType], kind: u16) -> u64 noalloc {
+    if kind == UNSPECIFIED_KIND {
+        let bits: u32 = int.truncate(UNSPECIFIED_OFFSET)
+        int.widen(bits)
+    } else {
+        encoded_offset(types[int.widen(kind)])
+    }
+}
+
 fn new_zone(
-    take changes: List[Transition],
+    take times: List[i64],
+    take raw_kinds: List[u16],
     take types: List[LocalType],
     take names: Bytes,
     footer: Option[Footer],
     ruled: bool,
-) -> Zone {
+) -> Result[Zone, Error] {
+    let mut table = take times
+    let mut kinds = take raw_kinds
+    let mut lut: Inline[u64, 260] = [0; 260]
+    let ntypes = list.len(types)
     let mut low = types[0].offset
     let mut high = low
-    for entry in types {
+    for i in 0u64 .. ntypes {
+        let entry = types[i]
         low = order.min(low, entry.offset)
         high = order.max(high, entry.offset)
+        lut[i] = encoded_offset(entry)
     }
-    Zone(changes: take changes, types: take types, names: take names, footer, ruled, low, high)
+    let count = list.len(table)
+    let mut footer_list: List[Footer] = []
+    let mut footer_at = NO_FOOTER_AT
+    let mut is_ruled = false
+    match footer {
+        Some(rule) => {
+            if rule.season != None {
+                footer_list = [rule]
+                footer_at = count
+                is_ruled = ruled
+            } else {
+                kinds[count] = int.narrow(ntypes - 1)
+            }
+        },
+        None => {
+            if count > 0 {
+                kinds[count] = UNSPECIFIED_KIND
+            }
+        },
+    }
+    let total = count + 1
+    let words = (total + 1) >> 1
+    match list.try_reserve(mut table, words) {
+        Ok(()) => {},
+        Error(e) => return Error(Allocation(e)),
+    }
+    let mut k: u64 = 0
+    while k + 1 < count {
+        let lo_off = lut[int.widen(kinds[k])]
+        let hi_off = lut[int.widen(kinds[int.wrapping_add(k, 1)])]
+        list.push(mut table, int.truncate(lo_off | (hi_off << 32)))
+        k = int.wrapping_add(k, 2)
+    }
+    if k + 1 < total {
+        let lo_off = lut[int.widen(kinds[k])]
+        let hi_off = kind_offset(types, kinds[count])
+        list.push(mut table, int.truncate(lo_off | (hi_off << 32)))
+    } else if k < total {
+        list.push(mut table, int.truncate(kind_offset(types, kinds[count])))
+    }
+    Ok(Zone(
+        table: take table,
+        count,
+        footer_at,
+        kinds: take kinds,
+        types: take types,
+        names: take names,
+        footer: take footer_list,
+        ruled: is_ruled,
+        low,
+        high,
+    ))
 }
 
-fn before(change: Transition, seconds: i64) -> bool noalloc {
-    change.at <= seconds
+fn search_times(times: List[i64], seconds: i64) -> u64 noalloc {
+    let n = list.len(times)
+    if n == 0 {
+        return 0
+    }
+    let mut base: u64 = 0
+    let mut size: u64 = n
+    while size > 1 {
+        let half = size >> 1
+        let mid = int.wrapping_add(base, half)
+        base = if times[mid] <= seconds {
+            mid
+        } else {
+            base
+        }
+        size -= half
+    }
+    int.wrapping_add(
+        base,
+        if times[base] <= seconds {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+fn table_offset(table: List[i64], count: u64, lo: u64) -> i32 noalloc {
+    let word: u64 = int.truncate(table[int.wrapping_add(count, lo >> 1)])
+    let shift = (lo & 1) << 5
+    let raw: u32 = int.truncate(word >> shift)
+    int.truncate(raw)
 }
 
 fn local_type(z: Zone, seconds: i64) -> Result[LocalType, Error] {
-    let count = list.len(z.changes)
-    let lo = list.partition_point(z.changes, seconds, before)
-    if lo == count || lo == 0 && z.ruled {
-        if let Some(rule) = z.footer {
-            return Ok(footer_type(rule, seconds))
-        }
-        if count != 0 {
-            return Error(Unspecified)
-        }
+    let count = z.count
+    let lo = search_times(list.slice(z.table, 0, count), seconds)
+    if lo == z.footer_at || lo == 0 && z.ruled {
+        return Ok(footer_type(z.footer[0], seconds))
     }
-    let index: u64 = if lo == 0 {
-        0
-    } else {
-        int.widen(z.changes[lo - 1].kind)
+    let kind = z.kinds[lo]
+    if kind == UNSPECIFIED_KIND {
+        return Error(Unspecified)
     }
-    Ok(z.types[index])
+    Ok(z.types[int.widen(kind)])
 }
 
 fn utc_offset(z: Zone, seconds: i64) -> Result[i32, Error] {
-    let found = local_type(z, seconds)?
-    if !found.known {
+    let count = z.count
+    let lo = search_times(list.slice(z.table, 0, count), seconds)
+    if lo == z.footer_at || lo == 0 && z.ruled {
+        let found = footer_type(z.footer[0], seconds)
+        if !found.known {
+            return Error(Unspecified)
+        }
+        return Ok(found.offset)
+    }
+    let off = table_offset(z.table, count, lo)
+    if off == UNSPECIFIED_OFFSET {
         return Error(Unspecified)
     }
-    Ok(found.offset)
+    Ok(off)
 }
 
 /// Seconds east of UTC, including historical offsets that are not whole minutes.
@@ -143,17 +267,26 @@ pub fn local_at(z: Zone, utc: std.time.Timestamp) -> Result[LocalTime, Error] {
 pub fn to_local(z: Zone, utc: std.time.Timestamp) -> Result[std.time.Civil, Error] {
     let east: i64 = int.widen(offset_at(z, utc)?)
     let wall = std.time.unix_secs(utc) + east
-    let clock = floor_mod(wall, DAY_SECONDS)
-    let Some(date) = std.time.from_days((wall - clock) / DAY_SECONDS) else {
+    if wall < MIN_WALL_SEC || wall > MAX_WALL_SEC {
         return Error(Range)
     }
+    let shifted: u64 = int.narrow(wall - MIN_WALL_SEC)
+    let day_index = shifted / 86400
+    let clock = int.wrapping_sub(shifted, int.wrapping_mul(day_index, 86400))
+    let Some(date) = std.time.from_days(int.narrow(day_index) + MIN_EPOCH_DAY) else {
+        return Error(Range)
+    }
+    let hour = clock / 3600
+    let rem = int.wrapping_sub(clock, int.wrapping_mul(hour, 3600))
+    let minute = rem / 60
+    let second = int.wrapping_sub(rem, int.wrapping_mul(minute, 60))
     let Some(
         civil,
     ) = std.time.at(
         date,
-        int.narrow(clock / 3600),
-        int.narrow(clock / 60 % 60),
-        int.narrow(clock % 60),
+        int.narrow(hour),
+        int.narrow(minute),
+        int.narrow(second),
         std.time.subsec_nanos(utc),
     ) else {
         return Error(Range)
@@ -217,24 +350,40 @@ pub fn from_local(z: Zone, civil: std.time.Civil) -> Result[Resolution, Error] {
     let hour: i64 = int.widen(std.time.hour(civil))
     let minute: i64 = int.widen(std.time.minute(civil))
     let second: i64 = int.widen(std.time.second(civil))
-    let wall = std.time.days(std.time.date_of(civil)) * DAY_SECONDS
-        + hour * 3600
-        + minute * 60
-        + second
+    let wall = int.wrapping_add(
+        int.wrapping_add(
+            int.wrapping_mul(std.time.days(std.time.date_of(civil)), DAY_SECONDS),
+            int.wrapping_mul(hour, 3600),
+        ),
+        int.wrapping_add(int.wrapping_mul(minute, 60), second),
+    )
     let nanos = std.time.nanos(civil)
+    let count = z.count
+    let min_utc = int.wrapping_sub(wall, int.widen(z.high))
+    let max_utc = int.wrapping_sub(wall, int.widen(z.low))
     // With no change between the earliest and latest instants this can be, one type decides.
-    let through = list.partition_point(z.changes, wall - int.widen(z.high), before)
-    if through > 0
-        && through < list.len(z.changes)
-        && wall - int.widen(z.low) < z.changes[through].at {
-        let current = z.types[int.widen(z.changes[through - 1].kind)]
-        if current.known {
-            return Ok(Unique(timestamp(wall - int.widen(current.offset), nanos)?))
+    let through = search_times(list.slice(z.table, 0, count), min_utc)
+    if through != z.footer_at
+        && (through > 0 || !z.ruled)
+        && (through == count || max_utc < z.table[through]) {
+        let off = table_offset(z.table, count, through)
+        if off != UNSPECIFIED_OFFSET {
+            return Ok(Unique(timestamp(int.wrapping_sub(wall, int.widen(off)), nanos)?))
         }
+        return Error(Unspecified)
     }
     let mut found = Matches(early: None, late: None, unknown: false)
-    for entry in z.types {
-        candidate(z, mut found, wall, entry.offset)?
+    // Past the last change only the seasonal footer's offsets can apply.
+    if through == z.footer_at {
+        let rule = z.footer[0]
+        candidate(z, mut found, wall, rule.standard.offset)?
+        if let Some(season) = rule.season {
+            candidate(z, mut found, wall, season.daylight.offset)?
+        }
+    } else {
+        for entry in z.types {
+            candidate(z, mut found, wall, entry.offset)?
+        }
     }
     if let Some(first) = found.early {
         let early = timestamp(first, nanos)?
