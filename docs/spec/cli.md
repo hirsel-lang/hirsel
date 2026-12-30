@@ -2496,6 +2496,21 @@ stages of a check are:
 | `finish` | Checking the whole program last, and preparing it for lowering. | Function bodies |
 | `release` | Collecting cleanup advice, and freeing the checked program before the next check. | 0 |
 
+Within `source_read_parse`, `source_scan_hash` covers discovery and cache lookups separately
+from `source_parse`. Both `source_parse` and its first part, `parse_prepare`, count original
+units. `parse_serial` and `parse_workers` count the units parsed on each path. The elapsed
+time of `parse_workers` includes dispatch and collection on the main thread. `parse_retry` counts attempts
+abandoned before a serial retry. `parse_assemble` counts all original units assembled from
+pages, including cache hits. `parse_libraries` selects and appends library sources,
+`parse_derive` generates additional source, and `parse_resume` counts units read after the
+assembled prefix.
+
+Within `constants`, `constant_checks` covers cycle checks for `nofail` functions and
+finalizers. `constant_descriptions` counts generic instances inspected for type descriptions.
+`constant_plan` checks dependencies and plans evaluation. `constants_ran` times the loop
+that produces values and counts only evaluations it performed. `constant_replay` restores
+a complete set of saved values. `constant_pack` packs results for the next check.
+
 A stage that did not run has no row. Within `bodies`, `body_keys`, `proof_decode`,
 `dependency_visits`, `recheck` and `proof_capture` divide `worker_work_ns`. Their counts cover every
 round: `dependency_visits` counts each time a declaration that a proof names was looked up to
