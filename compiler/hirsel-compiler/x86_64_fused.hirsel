@@ -704,3 +704,150 @@ fn sign_facts(mut out: HalfFacts, f: HalfFacts, o: machine.Op) {
         }
     }
 }
+
+// The halves a carryless product multiplies: bit 0 is set for the left operand's high word, bit
+// 4 for the right one's.
+fn product_halves(op: machine.PackOp, count: Option[u64]) -> Option[u8] {
+    if op == machine.PackProductLow {
+        Some(int.truncate(option.unwrap_or(count, 0)))
+    } else if op == machine.PackProductHigh {
+        Some(int.truncate(option.unwrap_or(count, 17)))
+    } else {
+        None
+    }
+}
+
+// For an op that only moves halves: what is left of it once nothing reads both, the vector it
+// makes, and the register and half that each half comes from.
+fn halves_from(o: machine.Op) -> Option[(machine.Op, u8, (u8, u8), (u8, u8))] {
+    let machine.Pack(op: op, count: None, dst: d, left: l, right: r) = o else {
+        return None
+    }
+    let (low, high) = if op == machine.PackSplatI64 {
+        ((l, 0u8), (l, 0u8))
+    } else if op == machine.PackLowLow {
+        ((l, 0u8), (r, 0u8))
+    } else if op == machine.PackHighHigh {
+        ((l, 1u8), (r, 1u8))
+    } else if op == machine.PackLowHigh {
+        ((l, 0u8), (r, 1u8))
+    } else if op == machine.PackHighLow {
+        ((l, 1u8), (r, 0u8))
+    } else {
+        return None
+    }
+    if op == machine.PackSplatI64 && l < 16 {
+        let word = machine.Move(dst: machine.Reg(d), src: machine.Reg(l))
+        return Some((word, d, (d, 0), (d, 0)))
+    }
+    if low.0 < 18 || high.0 < 18 || d < 16 {
+        return None
+    }
+    Some((machine.Term, d, low, high))
+}
+
+// A carryless product names the half it takes of each operand, so a vector made only to move
+// halves for products is not needed.
+fn fold_halves(mut p: machine.Plan, mut scratch: BackendScratch) {
+    let mut ins: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut j = list.len(p.blocks[i].ops)
+        let mut multiplies = false
+        while j > 0 {
+            j -= 1
+            if let machine.Pack(
+                op: op,
+                count: n,
+                ..,
+            ) = p.blocks[i].ops[j] && product_halves(op, n) != None {
+                multiplies = true
+                continue
+            }
+            if !multiplies {
+                continue
+            }
+            let Some((rest, d, low, high)) = halves_from(p.blocks[i].ops[j]) else {
+                continue
+            }
+            if list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+                scratch.tail.block = int.U64_MAX
+            }
+            if let Some(take made) = product_readers(p, ins, mut scratch, i, j, d, low, high) {
+                for (k, o) in made {
+                    p.blocks[i].ops[k] = o
+                }
+                p.blocks[i].ops[j] = rest
+                scratch.tail.block = int.U64_MAX
+            }
+        }
+    }
+    scratch.tail.block = int.U64_MAX
+}
+
+// The products of block `i` that read `d` after op `j`, reading where its halves come from.
+fn product_readers(
+    p: machine.Plan,
+    ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    d: u8,
+    low: (u8, u8),
+    high: (u8, u8),
+) -> Option[List[(u64, machine.Op)]] {
+    let ops = view p.blocks[i].ops
+    let mut made: List[(u64, machine.Op)] = []
+    let mut written = 0u64
+    for k in j + 1 .. list.len(ops) {
+        if control(ops[k]) {
+            if live_at(p, ins, mut scratch.tail, i, k) & reg_bit(d) != 0 {
+                return None
+            }
+            return Some(take made)
+        }
+        let (used, defs) = reg_effect(p, ops, k)
+        if used & reg_bit(d) != 0 {
+            let machine.Pack(op: op, count: n, dst: to, left: l, right: r) = ops[k] else {
+                return None
+            }
+            let Some(halves) = product_halves(op, n) else {
+                return None
+            }
+            let (mut x, mut y) = ((l, halves & 1), (r, halves >> 4))
+            let mut read = 0u64
+            if l == d {
+                x = if x.1 == 0 {
+                    low
+                } else {
+                    high
+                }
+                read = reg_bit(x.0)
+            }
+            if r == d {
+                y = if y.1 == 0 {
+                    low
+                } else {
+                    high
+                }
+                read = read | reg_bit(y.0)
+            }
+            if read & written != 0 {
+                return None
+            }
+            let picks: u64 = int.widen(x.1 | y.1 << 4)
+            list.push(
+                mut made,
+                (k, machine.Pack(op: op, count: Some(picks), dst: to, left: x.0, right: y.0)),
+            )
+        }
+        written = written | defs
+        if defs & reg_bit(d) != 0 {
+            return Some(take made)
+        }
+    }
+    if live_at(p, ins, mut scratch.tail, i, list.len(ops)) & reg_bit(d) != 0 {
+        return None
+    }
+    Some(take made)
+}
