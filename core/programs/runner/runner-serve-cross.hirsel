@@ -1013,7 +1013,7 @@ fn expand_completed_queue(mut into: List[CrossQueueReplyPayload], take queue: Co
     }
 }
 
-fn take_cross_tail(mut mail: Deque[WireEvent]) -> Option[List[CrossQueueReplyPayload]] {
+fn take_cross_tail(mut mail: Deque[WireEvent]) -> Option[List[ServeQueueReply]] {
     if let Some(WireEvent(e: CrossQueueRepliesEv(_))) = deque.back(mail) {
         if let Some(WireEvent(e: CrossQueueRepliesEv(take items))) = deque.pop_back(mut mail) {
             return Some(take items)
@@ -1022,10 +1022,7 @@ fn take_cross_tail(mut mail: Deque[WireEvent]) -> Option[List[CrossQueueReplyPay
     None
 }
 
-fn push_cross_replies_to_mail(
-    mut mail: Deque[WireEvent],
-    take replies: List[CrossQueueReplyPayload],
-) {
+fn push_cross_replies_to_mail(mut mail: Deque[WireEvent], take replies: List[ServeQueueReply]) {
     let combined = match take_cross_tail(mut mail) {
         Some(take tail) => {
             let mut items = take tail
@@ -1038,6 +1035,17 @@ fn push_cross_replies_to_mail(
         None => take replies,
     }
     deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take combined)))
+}
+
+fn push_cross_payloads_to_mail(
+    mut mail: Deque[WireEvent],
+    take replies: List[CrossQueueReplyPayload],
+) {
+    let mut converted: List[ServeQueueReply] = list.with_capacity(list.len(replies))
+    for take r in replies {
+        list.push(mut converted, serve_queue_reply_from_payload(take r))
+    }
+    push_cross_replies_to_mail(mut mail, take converted)
 }
 
 fn cross_span_status(
@@ -1069,7 +1077,7 @@ fn cross_spans_end(spans: List[CrossReplySpan], start: u64, size: u64) -> Option
 fn append_cross_spans_checked(
     mut mail: Deque[WireEvent],
     spans: List[CrossReplySpan],
-    data: Bytes,
+    data: Arc[Bytes],
     start: u64,
     offset: u64,
     version: u64,
@@ -1080,7 +1088,7 @@ fn append_cross_spans_checked(
     if n == 0u64 {
         return
     }
-    let mut replies: List[CrossQueueReplyPayload] = match take_cross_tail(mut mail) {
+    let mut replies: List[ServeQueueReply] = match take_cross_tail(mut mail) {
         Some(take tail) => {
             let mut items = take tail
             list.reserve(mut items, n)
@@ -1106,13 +1114,18 @@ fn append_cross_spans_checked(
             }
         }
         let payload = if status == CrossPreRevoked || first == span.end {
-            list.new()
+            OwnedPayload(list.new())
+        } else if span.end <= 4294967295u64 {
+            SlicePayload(
+                arc.share(data),
+                WireByteSpan(lo: int.narrow(first), hi: int.narrow(span.end)),
+            )
         } else {
-            clone(list.slice(data, first, span.end))
+            OwnedPayload(clone(list.slice(data, first, span.end)))
         }
         list.push(
             mut replies,
-            CrossQueueReplyPayload(
+            ServeQueueReply(
                 row_id: span.row_id,
                 send_id: span.send_id,
                 queue_id: span.queue_id,
@@ -1143,14 +1156,15 @@ fn append_cross_spans(
     if option.is_none(cross_spans_end(spans, start, list.len(data))) {
         return
     }
-    append_cross_spans_checked(mut mail, spans, data, start, offset, version, epoch, exceptions)
+    let shared = arc.new(clone(data))
+    append_cross_spans_checked(mut mail, spans, shared, start, offset, version, epoch, exceptions)
 }
 
 fn deliver_cross_spans[C: send, S: send](
     mut owners: SeatTable[u64, SessionTask[C, S]],
     mut ready: Deque[u64],
     spans: List[CrossReplySpan],
-    data: Bytes,
+    take data: Bytes,
     offset: u64,
     version: u64,
     epoch: OwnerFenceEpoch,
@@ -1163,6 +1177,7 @@ fn deliver_cross_spans[C: send, S: send](
     if cross_spans_end(spans, 0u64, list.len(data)) != Some(list.len(data)) {
         return
     }
+    let shared = arc.new(take data)
     let mut first = 0u64
     let mut data_start = 0u64
     while first < total_spans {
@@ -1187,7 +1202,7 @@ fn deliver_cross_spans[C: send, S: send](
                         append_cross_spans_checked(
                             mut turn.intake.mail,
                             run,
-                            data,
+                            shared,
                             start,
                             offset + run_offset,
                             version,
@@ -1201,7 +1216,7 @@ fn deliver_cross_spans[C: send, S: send](
                 ) => append_cross_spans_checked(
                     mut row.turn.intake.mail,
                     run,
-                    data,
+                    shared,
                     start,
                     offset + run_offset,
                     version,
@@ -1221,7 +1236,7 @@ fn deliver_cross_queue_replies[C: send, S: send](
     mut owners: SeatTable[u64, SessionTask[C, S]],
     mut ready: Deque[u64],
     id: u64,
-    take replies: List[CrossQueueReplyPayload],
+    take replies: List[ServeQueueReply],
 ) {
     let Some(i) = seat_position(owners, id) else {
         return
@@ -1256,11 +1271,11 @@ fn deliver_cross_batch[C: send, S: send](
         list.push(mut shared_blobs, arc.new(take b))
     }
     if !list.is_empty(deliveries) && !list.is_empty(ordered) {
-        let mut by_row: Map[u64, List[CrossQueueReplyPayload]] = map.new()
+        let mut by_row: Map[u64, List[ServeQueueReply]] = map.new()
         for take reply in ordered {
             let id = reply.row_id
             let mut rows = option.unwrap_or(map.remove(mut by_row, id), list.new())
-            list.push(mut rows, take reply)
+            list.push(mut rows, serve_queue_reply_from_payload(take reply))
             map.insert(mut by_row, id, take rows)
         }
         for take d in deliveries {
@@ -1299,17 +1314,13 @@ fn deliver_cross_batch[C: send, S: send](
     while first_run < n && ordered[first_run].row_id == row {
         first_run += 1u64
     }
-    if first_run == n {
-        deliver_cross_queue_replies(mut owners, mut ready, row, take ordered)
-        return
-    }
-    let mut run: List[CrossQueueReplyPayload] = list.with_capacity(first_run)
+    let mut run: List[ServeQueueReply] = list.with_capacity(first_run)
     for take reply in ordered {
         if reply.row_id != row {
             deliver_cross_queue_replies(mut owners, mut ready, row, replace(mut run, list.new()))
             row = reply.row_id
         }
-        list.push(mut run, take reply)
+        list.push(mut run, serve_queue_reply_from_payload(take reply))
     }
     deliver_cross_queue_replies(mut owners, mut ready, row, take run)
 }
