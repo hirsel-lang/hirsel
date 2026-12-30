@@ -912,21 +912,13 @@ fn simulated_network_round_trip(tasks: Tasks, env: Env) -> Result[(), ()] waits 
   Ok(())
 }
 
-fn show_pair(p: (u64, u64), mut out: String) {
-  string.push(mut out, "\(p.0)")
-  string.push(mut out, ",")
-  string.push(mut out, "\(p.1)")
+fn below_a_thousand() -> std.prop.Gen[(u64, u64)] {
+  std.prop.pair(std.prop.u64_in(0, 999), std.prop.u64_in(0, 999))
 }
 
-@test
-fn law_addition_commutes() -> Result[(), ()] {
-  let gen = std.prop.make(fn(mut s: std.prop.Source) -> (u64, u64) {
-    (std.prop.below(mut s, 1000), std.prop.below(mut s, 1000))
-  }, show_pair)
-  std.prop.check(std.prop.config(), gen, fn(p: (u64, u64)) -> Result[(), String] {
-    assert(p.0 + p.1 == p.1 + p.0)
-    Ok(())
-  })
+@rule(below_a_thousand)
+fn addition_commutes(a: u64, b: u64) -> bool {
+  a + b == b + a
 }
 ```
 
@@ -1437,8 +1429,8 @@ A parameter or return type can supply the expected `List[T]`. In `total([3, n])`
 `total` takes a `List[u64]`, so the literal reserves two slots and checks both
 elements as `u64`.
 
-For a law over many inputs, use `std.prop.check(config, gen, law)` as in §6: an `assert` that
-fails inside the law fails that case, and the case is shrunk and reported. For time and the
+For a law over many inputs, write a `@rule` function as in §6: an input for which it returns
+`false` or an `assert` in it fails is shrunk and reported. For time and the
 network, run the test against `std.sim.world` and `provide.net` (§6) and sweep seeds with
 `hirsel test --all --sim --seeds 100`.
 

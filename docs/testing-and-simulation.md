@@ -35,9 +35,9 @@ fn division_gives_back_its_input(a: u64, b: u64) -> bool {
 }
 ```
 
-`std.prop.given(cond)` says when the rule applies. An input for which it is false does not count, and a failure never shrinks to one. Call it in the rule's own body, not in a function the rule calls. If too few inputs count, a `@rule` fails, and a `@prove` passes with the note `no input tried`.
+`std.prop.given(cond)` says when the rule applies. An input for which it is false does not count, and a failure never shrinks to one. Call it in the rule's own body, not in a function the rule calls. If more than 1,000 inputs are thrown away before 100 count, a `@rule` fails, and a `@prove` passes with a note: `no input tried`, or `only N inputs tried`.
 
-A failure shows the smallest input found, by name: `names = 65, bit = 1`. Opaque types are built through their own validator, so a rule sees only valid values. `@rule(gen)` names a function that returns the `std.prop.Gen` to use instead of `std.prop.any`, and `@rule(gen, config)` also names a `std.prop.Config`.
+A failure shows the smallest input found, by name: `names = 65, bit = 1`. Opaque types are built through their own validator, so a rule sees only valid values. `@rule(gen)` names a function that returns the `std.prop.Gen` to use instead of `std.prop.any`, and `@rule(gen, config)` also names a `std.prop.Config`, which can change those two numbers.
 
 [`std.prop`](../core/std/api/prop.md) also has `check`, `search` and `all` (every input of a bounded choice tree), to call from a `@test`.
 

@@ -10,10 +10,12 @@ or ambient.
 The engine records every choice on a tape. It shrinks by editing that tape and
 running the generator and the law again on the edit. No type has a shrink function.
 
+Most properties are best written as a `@rule` function ([rules](#rules-and-given)).
+Call `check`, `search` or `all` from a `@test` when the test itself needs the outcome.
+
 Shrinking runs in the engine, inside the test's own run, under the test's limits.
-`hirsel test` is not changed. A property test that takes no parameters is still
-fixed by its program and configuration, so its pass may be reused as any other
-[test's](../../../docs/spec/programs.md#prog-4-tests).
+A property test that takes no capabilities is fixed by its program and configuration,
+so its pass may be reused as any other [test's](../../../docs/spec/programs.md#prog-4-tests).
 
 ## Generators
 
@@ -166,7 +168,8 @@ discarded cases.
 
 `hirsel test` runs each `@rule` and `@prove` function
 ([PROG-4](../../../docs/spec/programs.md)) through `check_rule`. A failure shows each input under
-its parameter's name, as in `names = 65, bit = 1`, and what the rule returned. To run one saved
+its parameter's name, as in `names = 65, bit = 1`, and what the rule returned. The values are shown
+with `std.show`, so the `show` of a generator given to `@rule(gen)` is not used. To run one saved
 input again, return `replay(config(), TOKEN)` from the config function of `@rule(gen, config)`, with the
 token that the failure shows.
 
@@ -178,7 +181,8 @@ to passed and failed:
 - Shrinking never moves to an input that is thrown away.
 - A replay of one fails with `replayed input no longer counts`.
 
-When too few inputs count, `check_rule` fails for a `@rule`. For a `@prove` rule `hirsel test`
+Too few inputs count when more than `max_rejects` are thrown away before `cases` have counted: by
+default, more than 1,000 before 100. `check_rule` then fails for a `@rule`. For a `@prove` rule `hirsel test`
 reports a pass with the note `no input tried`, or `only N inputs tried`.
 
 `given` may only be called directly in the body of a `@rule` or `@prove` function,
