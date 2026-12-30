@@ -19,7 +19,7 @@ make -C "$out" -f "$PWD/Makefile" check
 ## Sources
 
 The [lock](hirsel.lock) pins the archives produced by `hirsel pack .` at
-[H2 6.0.0](https://github.com/hirsel-lang/h2/tree/927556fe54e7779232c55652f942cb15d3f7c244)
+[H2 6.0.0](https://github.com/hirsel-lang/h2/tree/379aa3657360ddeb8c4bb0aaf9474c66644cb611)
 and [http_wire 1.0.6](https://github.com/hirsel-lang/http_wire/tree/b0bf291f084ab43df9cb9dbdf85d5b8134ee6d66).
 See the [package notices](package/README.md).
 The [Makefile](Makefile) checks the source archive digest, generates the
@@ -122,6 +122,12 @@ pair. Medians are per block.
 | Decode | 19,184 | 19,467 | 1,759.46 | 2,812.52 |
 | Frame | 1,089 | 538 | 59.73 | 51.83 |
 | Refuse | 330 | 422 | 11.91 | 49.82 |
+
+These are from H2 `927556f`. The pinned revision writes a frame header as one
+word and one byte. Against H2 `15f0f98`, frame then takes 0.79× the instructions,
+and 0.91× the cycles on the i9-13900 and 0.83× on an EPYC 7401P: 1.28× and 1.10×
+the peer's (medians of 15 interleaved pairs on busy machines). The other rows
+retire the same instructions.
 
 ## Profiles and reductions
 

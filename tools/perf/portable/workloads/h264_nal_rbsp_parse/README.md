@@ -7,7 +7,7 @@ builds both drivers and checks every unit before any row runs. It needs
 
 The Hirsel driver calls `media_bits.h264` from
 [hirsel-lang/realtime](https://github.com/hirsel-lang/realtime) at
-`53df376080845053e1cd989ef10f18f2ba89b0f2`, held in [vendor](vendor/).
+`5c142701772aadfc8df38a77581ccf483b361be0`, held in [vendor](vendor/).
 [The peer](peer.rs) calls
 [h264-reader 0.10.0](https://github.com/dholroyd/h264-reader/tree/b2c5715d20ea40d47756129c86bbaf2ed0d39e90),
 built with fat LTO, one codegen unit and `-C target-cpu=x86-64-v3` from the
@@ -28,8 +28,7 @@ The two sides do not do equal work everywhere:
 * h264-reader keeps every SPS and PPS field, including scaling lists and VUI.
   Hirsel checks those fields and keeps only what its callers use.
 * h264-reader has no RTP parser, so `rtp` compares a library with a function
-  written for this row. That function walks a STAP-A once. `parse_rtp`
-  validates the whole packet, and `stap_next` then walks it again.
+  written for this row. Both walk a STAP-A once.
 * `SliceHeader::from_bits` reads the whole slice header, so `slice` does not
   use it.
 
@@ -103,7 +102,13 @@ during the load, and reads an Exp-Golomb code with one leading-zero count.
 `rtp` is behind. `parse_rtp` returns a 64-byte `Result`. Each return fills the
 words its variant does not use with zeros
 ([none-writes-payload](../../../mine/veins/none-writes-payload/)), and the
-caller unpacks the rest. The second walk of each STAP-A adds to that.
+caller unpacks the rest.
+
+The table is from realtime `53df376`, where `parse_rtp` walked a STAP-A to
+validate it and `stap_next` walked it again. Without the first walk `rtp` takes
+0.90× the instructions and 0.89× the cycles, 2.8× the peer's cycles (medians of
+seven interleaved pairs on a busy test host 3). The other rows retire the same
+instructions as before.
 
 ## Earlier results
 
