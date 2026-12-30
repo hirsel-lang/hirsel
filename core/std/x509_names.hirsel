@@ -1,51 +1,157 @@
+const DNS_HIGH_NIBBLES: Inline[u8, 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+// 0 = invalid, 1 = ASCII digit, 2 = ASCII letter or '_', 3 = '-', 4 = '.'.
+const DNS_CLASS: Inline[u8, 256] = dns_class_table()
+
+const DNS_NIBBLES: Inline[u8, 16] = dns_nibbles()
+
+// Bitmask over tags in 0x80..0xbf for {0x81, 0x82, 0x86, 0x87, 0x88, 0xa0, 0xa3, 0xa4, 0xa5}.
+const GENERAL_NAME_TAG_MASK: u64 = 0x00000039000001c6
+
+fn dns_class_table() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 128 {
+        let b: u8 = int.truncate(i)
+        if b >= b'0' && b <= b'9' {
+            map[i] = 1
+        } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' {
+            map[i] = 2
+        } else if b == b'-' {
+            map[i] = 3
+        } else if b == b'.' {
+            map[i] = 4
+        }
+    }
+    map
+}
+
+fn dns_nibbles() -> Inline[u8, 16] noalloc {
+    let mut rows: Inline[u8, 16] = [0; 16]
+    let classes = dns_class_table()
+    for b in 0u8 .. 128 {
+        if classes[b] != 0 {
+            rows[b & 15] |= 1u8 << (b >> 4)
+        }
+    }
+    rows
+}
+
+fn dns_outside(v: Simd[u8, 16], low: Simd[u8, 16]) -> u64 noalloc {
+    let high: Simd[u8, 16] = simd.from(DNS_HIGH_NIBBLES)
+    let held = simd.swizzle(low, v & simd.splat(15)) & simd.swizzle(high, v >> 4)
+    simd.bitmask(simd.eq(held, simd.splat(0)))
+}
+
 pkg fn dns_id(name: Bytes, wildcard: bool) -> bool noalloc {
     let n = list.len(name)
     if n == 0 || n > 253 {
         return false
     }
     let star = wildcard && n > 2 && name[0] == b'*' && name[1] == b'.'
-    let mut start = if star {
-        2u64
+    let lo: u64 = if star {
+        2
     } else {
-        0u64
+        0
     }
-    let mut numeric = true
-    let mut labels = 0u64
-    for i in start .. n + 1 {
-        if i == n || name[i] == b'.' {
-            if i == start || i - start > 63 || name[start] == b'-' || name[i - 1] == b'-' {
+    if name[lo] == b'.' || name[lo] == b'-' || name[n - 1] == b'.' || name[n - 1] == b'-' {
+        return false
+    }
+    if n - lo >= 16 {
+        let low: Simd[u8, 16] = simd.from(DNS_NIBBLES)
+        let dot_vec: Simd[u8, 16] = simd.splat(b'.')
+        let hyp_vec: Simd[u8, 16] = simd.splat(b'-')
+        let mut i = lo
+        let mut label_start = lo
+        let mut prev_dot = 0u64
+        let mut prev_hyp = 0u64
+        while i + 16 <= n {
+            let v: Simd[u8, 16] = list.lanes(name, i)
+            if dns_outside(v, low) != 0 {
                 return false
             }
-            labels += 1
-            if i == n {
-                return !numeric && (!star || labels >= 2)
-            }
-            numeric = true
-            start = i + 1
-        } else {
-            let b = int.to_ascii_lower(name[i])
-            if b >= b'0' && b <= b'9' {
-                continue
-            }
-            if (b < b'a' || b > b'z') && b != b'-' && b != b'_' {
+            let d = simd.bitmask(simd.eq(v, dot_vec))
+            let h = simd.bitmask(simd.eq(v, hyp_vec))
+            let d_shift = (d << 1) | prev_dot
+            let h_shift = (h << 1) | prev_hyp
+            if ((d_shift & (d | h)) | (h_shift & d)) != 0 {
                 return false
             }
-            numeric = false
+            if d != 0 {
+                let first_dot = i + int.widen(int.trailing_zeros(d))
+                if first_dot - label_start > 63 {
+                    return false
+                }
+                label_start = i + 64 - int.widen(int.leading_zeros(d))
+            } else if i + 16 - label_start > 63 {
+                return false
+            }
+            prev_dot = d >> 15
+            prev_hyp = h >> 15
+            i += 16
         }
+        if i < n {
+            let tail = n - 16
+            let v: Simd[u8, 16] = list.lanes(name, tail)
+            if dns_outside(v, low) != 0 {
+                return false
+            }
+            let d = simd.bitmask(simd.eq(v, dot_vec))
+            let h = simd.bitmask(simd.eq(v, hyp_vec))
+            if (((d << 1) & (d | h)) | ((h << 1) & d)) != 0 {
+                return false
+            }
+            let d_new = d >> (i - tail)
+            if d_new != 0 {
+                let first_dot = i + int.widen(int.trailing_zeros(d_new))
+                if first_dot - label_start > 63 {
+                    return false
+                }
+                label_start = i + 64 - int.widen(int.leading_zeros(d_new))
+            }
+        }
+        if n - label_start > 63 || (star && label_start == lo) {
+            return false
+        }
+        let mut k = label_start
+        while k < n {
+            if int.wrapping_sub(name[k], b'0') > 9 {
+                return true
+            }
+            k += 1
+        }
+        return false
     }
-    false
+    let classes = view DNS_CLASS
+    let mut prev: u8 = 0
+    let mut has_dot = false
+    let mut numeric = true
+    for i in lo .. n {
+        let cls = classes[name[i]]
+        if cls == 0 {
+            return false
+        }
+        if cls == 4 {
+            if prev >= 3 {
+                return false
+            }
+            has_dot = true
+            numeric = true
+        } else {
+            if cls == 3 && prev == 4 {
+                return false
+            }
+            if cls != 1 {
+                numeric = false
+            }
+        }
+        prev = cls
+    }
+    !numeric && (!star || has_dot)
 }
 
 fn valid_general_name_tag(tag: u8) -> bool noalloc {
-    tag == 0xa0
-        || tag == 0x81
-        || tag == 0x82
-        || tag == 0xa3
-        || tag == 0xa4
-        || tag == 0xa5
-        || tag == 0x86
-        || tag == 0x87
-        || tag == 0x88
+    let off = int.wrapping_sub(tag, 0x80)
+    off < 64 && (((GENERAL_NAME_TAG_MASK >> int.widen(off)) & 1) != 0)
 }
 
 fn matches_server(der: Bytes, san: Option[Body], name: String) -> Result[bool, ()] {
@@ -60,10 +166,14 @@ fn matches_server(der: Bytes, san: Option[Body], name: String) -> Result[bool, (
         n
     }
     let host = list.slice(wanted, 0, end)
-    let ip = net.parse_ip(name)
-    if result.is_err(ip) && !dns_id(host, false) {
+    let ip: Option[Ip] = if dns_id(host, false) {
+        None
+    } else if let Ok(address) = net.parse_ip(name) {
+        Some(address)
+    } else {
         return Ok(false)
     }
+    let mut host_dot = end + 1
     let mut at = names.start
     while at < names.end {
         let tag = der[at]
@@ -72,7 +182,7 @@ fn matches_server(der: Bytes, san: Option[Body], name: String) -> Result[bool, (
         }
         let value = field(der, mut at, names.end, tag)?
         let id = body(der, value)
-        if let Ok(address) = ip {
+        if let Some(address) = ip {
             if tag == 0x87 && (list.len(id) == 4 || list.len(id) == 16) {
                 let found = if list.len(id) == 4 {
                     net.from_v4_bits(list.word_be(id, 0))
@@ -83,16 +193,20 @@ fn matches_server(der: Bytes, san: Option[Body], name: String) -> Result[bool, (
                     return Ok(true)
                 }
             }
-        } else if tag == 0x82 && dns_id(id, true) {
+        } else if tag == 0x82 {
             if http1.equal_ascii(id, host) {
                 return Ok(true)
             }
-            if id[0] == b'*' {
-                let mut dot = 0u64
-                while dot < end && host[dot] != b'.' {
-                    dot += 1
+            if list.len(id) > 2 && id[0] == b'*' && id[1] == b'.' {
+                if host_dot > end {
+                    host_dot = option.unwrap_or(list.find_byte(host, 0, end, b'.'), end)
                 }
-                if http1.equal_ascii(list.slice(id, 1, list.len(id)), list.slice(host, dot, end)) {
+                if host_dot < end
+                    && http1.equal_ascii(
+                        list.slice(id, 1, list.len(id)),
+                        list.slice(host, host_dot, end),
+                    )
+                    && dns_id(id, true) {
                     return Ok(true)
                 }
             }
@@ -114,31 +228,33 @@ fn in_dns_subtree(name: Bytes, base: Bytes, excluded: bool) -> bool noalloc {
     }
     // A wildcard must not straddle an exclusion of one host.
     if excluded && n > 0 && name[0] == b'*' && base[0] != b'.' {
-        let mut dot = 0u64
-        while dot < m && base[dot] != b'.' {
-            dot += 1
-        }
+        let dot = option.unwrap_or(list.find_byte(base, 0, m, b'.'), m)
         return http1.equal_ascii(list.slice(name, 1, n), list.slice(base, dot, m))
     }
     false
 }
 
+fn contiguous_mask_u64(m: u64) -> bool noalloc {
+    let inv = m ^ 0xffffffffffffffffu64
+    (inv & int.wrapping_add(inv, 1)) == 0
+}
+
 fn valid_ip_mask(base: Bytes) -> bool noalloc {
     let n = list.len(base)
-    if n != 8 && n != 32 {
-        return false
+    if n == 8 {
+        let m: u32 = list.word_be(base, 4)
+        let inv = m ^ 0xffffffffu32
+        return (inv & int.wrapping_add(inv, 1)) == 0
     }
-    let mut ended = false
-    for i in n / 2 .. n {
-        for bit in 0u64 .. 8 {
-            if base[i] & (0x80u8 >> int.narrow(bit)) == 0 {
-                ended = true
-            } else if ended {
-                return false
-            }
+    if n == 32 {
+        let hi: u64 = list.word_be(base, 16)
+        let lo: u64 = list.word_be(base, 24)
+        if hi == 0xffffffffffffffffu64 {
+            return contiguous_mask_u64(lo)
         }
+        return lo == 0 && contiguous_mask_u64(hi)
     }
-    true
+    false
 }
 
 fn in_ip_subtree(name: Bytes, base: Bytes, valid: bool) -> Result[bool, ()] noalloc {
@@ -153,12 +269,19 @@ fn in_ip_subtree(name: Bytes, base: Bytes, valid: bool) -> Result[bool, ()] noal
     if !valid {
         return Error(())
     }
-    for i in 0 .. n {
-        if ((name[i] ^ base[i]) & base[n + i]) != 0 {
-            return Ok(false)
-        }
+    if n == 4 {
+        let nw: u32 = list.word_le(name, 0)
+        let bw: u32 = list.word_le(base, 0)
+        let mw: u32 = list.word_le(base, 4)
+        return Ok(((nw ^ bw) & mw) == 0)
     }
-    Ok(true)
+    let n0: u64 = list.word_le(name, 0)
+    let b0: u64 = list.word_le(base, 0)
+    let m0: u64 = list.word_le(base, 16)
+    let n1: u64 = list.word_le(name, 8)
+    let b1: u64 = list.word_le(base, 8)
+    let m1: u64 = list.word_le(base, 24)
+    Ok((((n0 ^ b0) & m0) | ((n1 ^ b1) & m1)) == 0)
 }
 
 fn valid_dns_base(base: Bytes) -> bool noalloc {
