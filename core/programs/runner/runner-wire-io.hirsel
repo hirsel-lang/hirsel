@@ -744,6 +744,9 @@ type WireShared[C: send] {
     settling: Map[(ConnectionEpoch, CallSeq), ()],
     // Credit the row turns settled that no place publish has announced yet.
     unpublished: bool,
+    // True when every session on this serve loop uses `CrossHead`, keeping all `CreditPart`s
+    // inside the serve task so they need no per-call `CreditGuard` resource allocation.
+    serve_cross: bool,
     sessions: u64,
     maximum: u64,
     frame_max: u64,
@@ -1494,6 +1497,7 @@ fn wire_message_with_limits(
         mut ledger,
         calls_max,
         wants_max,
+        false,
     )
 }
 
@@ -1511,6 +1515,7 @@ fn wire_message_core(
     mut ledger: PlaceCredit,
     calls_max: u32,
     wants_max: u64,
+    serve_cross: bool,
 ) -> Result[Option[WirePacket], std.wsock.Error] {
     let peer_i = seat_position(ledger.peers, epoch)
     let remaining = match peer_i {
@@ -1564,17 +1569,13 @@ fn wire_message_core(
             } else {
                 start_charge(declared, initial, metadata, frame_max) ?=> |code| Protocol(code)
             }
-            deque.push_back(
-                mut funded,
-                credit_parts(
-                    return_to,
-                    epoch,
-                    sequence,
-                    item_cost,
-                    credit_price_slot_at(mut ledger, idx, slot),
-                    digest,
-                ),
-            )
+            let slot_max = credit_price_slot_at(mut ledger, idx, slot)
+            let parts = if serve_cross {
+                credit_parts_serve(epoch, sequence, item_cost, slot_max, digest)
+            } else {
+                credit_parts(return_to, epoch, sequence, item_cost, slot_max, digest)
+            }
+            deque.push_back(mut funded, take parts)
             sequence = next_call_seq(sequence)
         }
         return Ok(Some(DecodedRaw(take raw, at, take funded, take scratch)))
@@ -1950,6 +1951,7 @@ fn shared_message_from[C: send](
             mut shared.ledger,
             shared.limits.calls_max,
             shared.limits.wire_wants_max,
+            shared.serve_cross,
         ),
         Error(e) => Error(e),
     }
@@ -2099,14 +2101,24 @@ fn shared_settle[C: send](mut shared: WireShared[C], mut freed: List[CreditPart]
     let mut run_epoch = NO_CONNECTION
     let mut run_max = 0u32
     while let Some(take part) = list.pop(mut parts) {
-        let CreditPart(epoch, sequence, byte_count, reply_max, whole, ..) = take part
+        let CreditPart(
+            epoch,
+            sequence,
+            byte_count,
+            reply_max,
+            whole,
+            guard: take guard,
+            ..,
+        ) = take part
+        disarm_credit_guard(take guard)
         let last = list.len(parts)
         let returned = if whole {
             true
         } else if last != 0u64
             && parts[last - 1u64].epoch == epoch
             && parts[last - 1u64].sequence == sequence {
-            let CreditPart(..) = option.unwrap(list.pop(mut parts))
+            let CreditPart(guard: take second_guard, ..) = option.unwrap(list.pop(mut parts))
+            disarm_credit_guard(take second_guard)
             true
         } else {
             shared_call_settled(
@@ -2131,6 +2143,9 @@ fn shared_settle[C: send](mut shared: WireShared[C], mut freed: List[CreditPart]
     }
     if map.len(shared.settling) == 0u64 {
         shared.settling = map.new()
+    }
+    if list.capacity(parts) <= 256u64 {
+        freed = take parts
     }
 }
 
@@ -2162,7 +2177,22 @@ fn shared_released[C: send](mut shared: WireShared[C], take filled: List[CreditR
             },
             CreditLeft(epoch) => {
                 let _ = seat_remove(mut shared.owners, epoch)
-                credit_leave(mut shared.ledger, epoch)
+                if shared.serve_cross {
+                    if map.len(shared.settling) != 0u64 {
+                        let mut stale: List[(ConnectionEpoch, CallSeq)] = list.new()
+                        for (k, _) in shared.settling {
+                            if k.0 == epoch {
+                                list.push(mut stale, k)
+                            }
+                        }
+                        for k in stale {
+                            let _ = map.remove(mut shared.settling, k)
+                        }
+                    }
+                    credit_leave_serve(mut shared.ledger, epoch)
+                } else {
+                    credit_leave(mut shared.ledger, epoch)
+                }
                 refresh = true
             },
         }
@@ -2584,6 +2614,7 @@ fn wire_shared[C: send](
         owners: seat_table(),
         settling: map.new(),
         unpublished: false,
+        serve_cross: false,
         sessions,
         maximum: wire_window_item(window.byte_count),
         frame_max: c.socket.max_frame,

@@ -5,7 +5,16 @@ fn freed_calls(mut work: WireWork) -> List[ReleasedCall] {
     let parts = replace(mut work.state.writes.freed, list.new())
     let mut calls: List[ReleasedCall] = list.with_capacity(list.len(parts))
     for take part in parts {
-        let CreditPart(epoch, sequence, byte_count, reply_max, whole, ..) = take part
+        let CreditPart(
+            epoch,
+            sequence,
+            byte_count,
+            reply_max,
+            whole,
+            guard: take guard,
+            ..,
+        ) = take part
+        disarm_credit_guard(take guard)
         list.push(mut calls, ReleasedCall(epoch, sequence, byte_count, reply_max, whole))
     }
     take calls
@@ -1180,5 +1189,86 @@ fn admission_settings_resolution() -> Result[(), ()] {
             false
         },
     )
+    Ok(())
+}
+
+@test
+fn serve_owned_credit_settles_and_leaves_cleanly(
+    tasks: Tasks,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let size = 64u64
+    let want = WindowWant(calls: 4u32, byte_count: size * 4u64, head_bytes: int.narrow(size))
+    let (to, _): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(8u64)
+    let (take place, lease, _) = floor_law_place(tasks, clock, to, want, 256u64)
+    let mut shared = take place
+    shared.serve_cross = true
+    let epoch = lease.epoch
+    let i = option.unwrap(seat_position(shared.ledger.peers, epoch))
+    let one = CreditAmount(calls: 1u64, byte_count: size)
+    for seq in 1u64 .. 5u64 {
+        if !credit_arrived_at(mut shared.ledger, i, epoch, one) {
+            return Error("expected serve-owned credit arrival \(seq)")
+        }
+    }
+    // Call 1: whole serve-owned credit settled in one turn.
+    let CreditParts(
+        owner: take c1,
+        ..,
+    ) = credit_parts_serve(epoch, CallSeq(n: 1u64), size, DEFAULT_REPLY_MAX, None)
+    if option.is_some(c1.guard) {
+        return Error("serve-owned whole credit carried a guard")
+    }
+    // Call 2: split serve-owned credit, both halves settled in separate turns.
+    let CreditParts(
+        owner: take c2_raw,
+        ..,
+    ) = credit_parts_serve(epoch, CallSeq(n: 2u64), size, DEFAULT_REPLY_MAX, None)
+    let (take c2_owner, take c2_head) = credit_split(take c2_raw)
+    if option.is_some(c2_owner.guard) || option.is_some(c2_head.guard) {
+        return Error("serve-owned split credit carried a guard")
+    }
+    // Call 3: split serve-owned credit, only one half settles before disconnect.
+    let CreditParts(
+        owner: take c3_raw,
+        ..,
+    ) = credit_parts_serve(epoch, CallSeq(n: 3u64), size, DEFAULT_REPLY_MAX, None)
+    let (take c3_owner, take c3_head) = credit_split(take c3_raw)
+    // Call 4: whole serve-owned credit never settles before disconnect.
+    let CreditParts(
+        owner: take c4,
+        ..,
+    ) = credit_parts_serve(epoch, CallSeq(n: 4u64), size, DEFAULT_REPLY_MAX, None)
+
+    let mut freed: List[CreditPart] = list.new()
+    credit_free(mut freed, take c1)
+    credit_free(mut freed, take c2_owner)
+    shared_settle(mut shared, mut freed)
+    if list.len(freed) != 0u64 || list.capacity(freed) == 0u64 {
+        return Error("shared_settle did not recycle freed buffer")
+    }
+    credit_free(mut freed, take c2_head)
+    credit_free(mut freed, take c3_owner)
+    shared_settle(mut shared, mut freed)
+    if shared.ledger.held.calls != 2u64 || shared.ledger.held.byte_count != size * 2u64 {
+        return Error(
+            "expected 2 unsettled calls before leave, got \(shared.ledger.held.calls) calls",
+        )
+    }
+    if map.len(shared.settling) != 1u64 {
+        return Error("expected 1 half-settled entry in settling map")
+    }
+    drop(take c3_head)
+    drop(take c4)
+    shared_released(mut shared, [CreditLeft(epoch)])
+    if shared.ledger.held != NO_CREDIT || shared.ledger.backing != 0u64 {
+        return Error(
+            "CreditLeft leaked serve-owned credit: calls=\(shared.ledger.held.calls) backing=\(shared.ledger.backing)",
+        )
+    }
+    if map.len(shared.settling) != 0u64 {
+        return Error("CreditLeft left stale settling entries: \(map.len(shared.settling))")
+    }
+    drop(take lease)
     Ok(())
 }

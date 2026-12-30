@@ -98,9 +98,8 @@ resource type WireScratch: send {
     let _ = channel.try_send(scratch.to, ScratchReleased(scratch.epoch, scratch.byte_count))
 }
 
-// A call's whole credit, or one of the two halves `credit_split` makes of it.
-resource type CreditPart: send {
-    request: prof.Word,
+// Resource guard attached to a `CreditPart` when it may cross out of the serve task.
+resource type CreditGuard: send {
     to: Sender[CreditRelease],
     epoch: ConnectionEpoch,
     sequence: CallSeq,
@@ -121,6 +120,25 @@ resource type CreditPart: send {
     )
 }
 
+// A call's whole credit, or one of the two halves `credit_split` makes of it.
+// On cross-unit serve loops, calls never leave the serve task, so `guard` is `None` and the
+// peer's `serve_held` / `serve_backing` returns any unsettled credit on `CreditLeft`.
+type CreditPart: send {
+    request: prof.Word,
+    epoch: ConnectionEpoch,
+    sequence: CallSeq,
+    byte_count: u32,
+    reply_max: u32,
+    whole: bool,
+    guard: Option[CreditGuard],
+}
+
+fn disarm_credit_guard(take guard: Option[CreditGuard]) {
+    if let Some(take g) = take guard {
+        let CreditGuard(..) = take g
+    }
+}
+
 // A session turn keeps the parts it frees in its write progress, and the serve task settles
 // them into the ledger when the turn ends (wire_row_slice): no message and no relay hop.
 // A part still frees only at `Sent` or when its head answer reaches the session task
@@ -136,8 +154,13 @@ fn credit_room(mut freed: List[CreditPart], n: u64) {
 fn credit_free(mut freed: List[CreditPart], take part: CreditPart) {
     if list.len(freed) == list.capacity(freed) {
         if let Error(_) = list.try_reserve(mut freed, order.max(4u64, list.len(freed))) {
-            drop(take part)
-            return
+            if option.is_some(part.guard) {
+                drop(take part)
+                return
+            }
+            if let Error(_) = list.try_reserve(mut freed, 1u64) {
+                fail("runner: no room to record serve-owned credit return")
+            }
         }
     }
     list.push(mut freed, take part)
@@ -162,16 +185,45 @@ fn credit_parts(
     maximum: u64,
     digest: Option[store.RequestDigest],
 ) -> CreditParts {
-    let owner = result
-        .unwrap(CreditPart(
-        request: prof.word(NO_REQUEST),
+    let byte_count: u32 = int.narrow(size)
+    let reply_max: u32 = int.narrow(maximum)
+    let guard = result
+        .unwrap(CreditGuard(
         to: channel.sender(to),
+        epoch,
+        sequence,
+        byte_count,
+        reply_max,
+        whole: true,
+    ))
+    let owner = CreditPart(
+        request: prof.word(NO_REQUEST),
+        epoch,
+        sequence,
+        byte_count,
+        reply_max,
+        whole: true,
+        guard: Some(take guard),
+    )
+    CreditParts(owner: take owner, digest)
+}
+
+fn credit_parts_serve(
+    epoch: ConnectionEpoch,
+    sequence: CallSeq,
+    size: u64,
+    maximum: u64,
+    digest: Option[store.RequestDigest],
+) -> CreditParts {
+    let owner = CreditPart(
+        request: prof.word(NO_REQUEST),
         epoch,
         sequence,
         byte_count: int.narrow(size),
         reply_max: int.narrow(maximum),
         whole: true,
-    ))
+        guard: None,
+    )
     CreditParts(owner: take owner, digest)
 }
 
@@ -180,16 +232,32 @@ fn credit_split(take part: CreditPart) -> (CreditPart, CreditPart) {
     assert(part.whole)
     let mut owner = take part
     owner.whole = false
-    let head = result
-        .unwrap(CreditPart(
+    let head_guard = match view owner.guard {
+        Some(
+            g,
+        ) => Some(result
+            .unwrap(CreditGuard(
+            to: channel.sender(g.to),
+            epoch: owner.epoch,
+            sequence: owner.sequence,
+            byte_count: owner.byte_count,
+            reply_max: owner.reply_max,
+            whole: false,
+        ))),
+        None => None,
+    }
+    if let Some(mut g) = owner.guard {
+        g.whole = false
+    }
+    let head = CreditPart(
         request: prof.word(NO_REQUEST),
-        to: channel.sender(owner.to),
         epoch: owner.epoch,
         sequence: owner.sequence,
         byte_count: owner.byte_count,
         reply_max: owner.reply_max,
         whole: false,
-    ))
+        guard: take head_guard,
+    )
     (take owner, take head)
 }
 
@@ -1009,6 +1077,14 @@ fn credit_finished(
 }
 
 fn credit_leave(mut book: PlaceCredit, epoch: ConnectionEpoch) {
+    credit_leave_with(mut book, epoch, false)
+}
+
+fn credit_leave_serve(mut book: PlaceCredit, epoch: ConnectionEpoch) {
+    credit_leave_with(mut book, epoch, true)
+}
+
+fn credit_leave_with(mut book: PlaceCredit, epoch: ConnectionEpoch, release_all: bool) {
     if let (_, _, Some(_), _) = credit_wait_status(book, epoch) {
         credit_unmark(mut book, epoch)
     }
@@ -1042,6 +1118,16 @@ fn credit_leave(mut book: PlaceCredit, epoch: ConnectionEpoch) {
     book.backing -= freed
     credit_return(mut peer.window, unused)
     credit_subtract(mut book.held, mut book.callers, peer.caller, unused)
+    if release_all {
+        let held = credit_outstanding(peer.window)
+        if held != NO_CREDIT {
+            let held_backing = peer.backing
+            peer.backing = 0u64
+            book.backing -= held_backing
+            credit_return(mut peer.window, held)
+            credit_subtract(mut book.held, mut book.callers, peer.caller, held)
+        }
+    }
     if credit_outstanding(peer.window) != NO_CREDIT {
         if let Some(mut lease) = peer.lease {
             lease.want = NO_WANT
