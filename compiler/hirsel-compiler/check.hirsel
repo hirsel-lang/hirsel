@@ -492,7 +492,16 @@ pub type Finding: key {
 
 pub type Scope {
     names: List[u32],
-    locals: List[u32]
+    locals: List[u32],
+    // Once more than `FEW` names are in scope: the number of each spelling, its innermost row
+    // by that number, and per row its number and the row it hides.
+    ids: Map[Bytes, u32],
+    inner: List[u32],
+    rows: List[(u32, u32)]
+}
+
+fn no_scope() -> Scope {
+    Scope(names: [], locals: [], ids: map.new(), inner: [], rows: [])
 }
 
 pub type TypeDecl: plain = RecordDecl(u32) | SumDecl(u32) | AliasDecl(u32)
@@ -591,7 +600,7 @@ fn body_check(kind: BodyKind) -> BodyCheck {
     BodyCheck(
         members: [],
         kind: kind,
-        scope: Scope(names: [], locals: []),
+        scope: no_scope(),
         touched_aliases: [],
         waits: false,
         noalloc: false,
@@ -621,9 +630,14 @@ fn start_body(mut c: Ctx, kind: BodyKind, unit: u32) {
     fresh.touched_aliases = replace(mut c.body.touched_aliases, [])
     ir.clear(mut c.body.scope.names)
     ir.clear(mut c.body.scope.locals)
+    ir.clear(mut c.body.scope.inner)
+    ir.clear(mut c.body.scope.rows)
+    if !map.is_empty(c.body.scope.ids) {
+        c.body.scope.ids = map.new()
+    }
     ir.clear(mut c.body.breaks)
     ir.clear(mut c.body.closures)
-    fresh.scope = replace(mut c.body.scope, Scope(names: [], locals: []))
+    fresh.scope = replace(mut c.body.scope, no_scope())
     fresh.breaks = replace(mut c.body.breaks, [])
     fresh.closures = replace(mut c.body.closures, [])
     c.body = take fresh
@@ -1256,6 +1270,14 @@ fn find_break(
 
 fn local_of(m: source.syntax.Module, c: Ctx, t: u32) -> Option[u32] {
     let n = list.len(c.body.scope.names)
+    if n > int.widen(FEW) {
+        let id = map.get(c.body.scope.ids, source.syntax.spelling(m, t))?
+        let row = c.body.scope.inner[int.widen(id)]
+        if row == NONE {
+            return None
+        }
+        return Some(c.body.scope.locals[int.widen(row)])
+    }
     for k in 0u64 .. n {
         let i = n - 1 - k
         if same_name(m, c.body.scope.names[i], t) {
@@ -1265,7 +1287,38 @@ fn local_of(m: source.syntax.Module, c: Ctx, t: u32) -> Option[u32] {
     None
 }
 
-pub fn bind(mut c: Ctx, name: u32, ty: u32, mutable: bool) -> u32 {
+fn enter_scope(m: source.syntax.Module, mut s: Scope, name: u32, local: u32) {
+    ir.push(mut s.names, name)
+    ir.push(mut s.locals, local)
+    if list.len(s.names) <= int.widen(FEW) {
+        return
+    }
+    for row in list.len(s.rows) .. list.len(s.names) {
+        let text = source.syntax.spelling(m, s.names[row])
+        let mut id: u32 = ir.narrow(list.len(s.inner))
+        if let Some(known) = map.get(s.ids, text) {
+            id = known
+        } else {
+            map.insert(mut s.ids, clone(text), id)
+            ir.push(mut s.inner, NONE)
+        }
+        ir.push(mut s.rows, (id, s.inner[int.widen(id)]))
+        s.inner[int.widen(id)] = ir.narrow(row)
+    }
+}
+
+/// Take out of scope every name but the first `mark`.
+pub fn leave_scope(mut c: Ctx, mark: u64) {
+    ir.truncate(mut c.body.scope.names, mark)
+    ir.truncate(mut c.body.scope.locals, mark)
+    while list.len(c.body.scope.rows) > mark {
+        let (id, hidden) = c.body.scope.rows[list.len(c.body.scope.rows) - 1]
+        c.body.scope.inner[int.widen(id)] = hidden
+        let _ = ir.pop(mut c.body.scope.rows)
+    }
+}
+
+pub fn bind(m: source.syntax.Module, mut c: Ctx, name: u32, ty: u32, mutable: bool) -> u32 {
     let local: u32 = ir.narrow(list.len(c.item.local_ty))
     ir.push(mut c.item.local_ty, ty)
     ir.push(
@@ -1277,8 +1330,7 @@ pub fn bind(mut c: Ctx, name: u32, ty: u32, mutable: bool) -> u32 {
         },
     )
     ir.push(mut c.item.local_view, false)
-    ir.push(mut c.body.scope.names, name)
-    ir.push(mut c.body.scope.locals, local)
+    enter_scope(m, mut c.body.scope, name, local)
     local
 }
 
@@ -1638,11 +1690,10 @@ fn infer_bare(
             patterns.binding_name(m, c, n)?
             let mark = list.len(c.body.scope.names)
             let arena = intern(mut c, types.RegionParam)
-            let slot = bind(mut c, n, arena, false)
+            let slot = bind(m, mut c, n, arena, false)
             c.item.target[int.widen(e.index)] = slot
             let result = expr(m, mut c, b, want)?
-            ir.truncate(mut c.body.scope.names, mark)
-            ir.truncate(mut c.body.scope.locals, mark)
+            leave_scope(mut c, mark)
             if let Some(t) = leaves_region(c, result, n) {
                 return Error(region_leak(m, c, b, t, n))
             }
@@ -1757,8 +1808,7 @@ fn infer_bare(
             let bt = expr(m, mut c, b, types.UNIT)?
             expect(m, c, b, bt, types.UNIT)?
             let _ = pop_break(mut c)
-            ir.truncate(mut c.body.scope.names, mark)
-            ir.truncate(mut c.body.scope.locals, mark)
+            leave_scope(mut c, mark)
             types.UNIT
         }
         Interval(
@@ -2116,13 +2166,12 @@ fn try_map(
     }
     let mark = list.len(c.body.scope.names)
     if p != source.syntax.NO_TOKEN && !spelled(m, p, "_") {
-        let local = bind(mut c, p, err, false)
+        let local = bind(m, mut c, p, err, false)
         c.item.target[int.widen(e.index)] = local
     }
     let mt = expr(m, mut c, f, ferr)?
     expect(m, c, f, mt, ferr)?
-    ir.truncate(mut c.body.scope.names, mark)
-    ir.truncate(mut c.body.scope.locals, mark)
+    leave_scope(mut c, mark)
     expect(m, c, e, ok, want)?
     Ok(set(mut c, e, ok))
 }
