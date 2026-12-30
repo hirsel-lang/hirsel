@@ -1547,5 +1547,383 @@ fn maintenance_report(
     budget: verification.MaintenanceBudget,
     mut proof: proof_outcome.Check,
 ) -> render.Output waits {
-    render.Output(status: 3, out: "", err: "")
+    let registry = match installed_registry() {
+        Error(e) => return refused(only, 3, e),
+        Ok(take r) => take r,
+    }
+    let raw_bytes = match load(d, prop_path, MAX_PACKAGE_SOURCE_BYTES, "property binding") {
+        Ok(take b) => take b,
+        Error(f) => return refused(only, f.status, f.reason),
+    }
+    let config = match verification.decode_verify_properties(raw_bytes) {
+        Ok(take value) => take value,
+        Error(why) => return refused(only, 2, why),
+    }
+    let props = match verification.properties_from_hdata(config) {
+        Ok(take ps) => take ps,
+        Error(why) => return refused(only, 2, why),
+    }
+    let prop = match verification.select_property(props, only) {
+        Ok(take p) => take p,
+        Error(why) => return refused(only, 2, why),
+    }
+    let mut attempts: List[verification.StrategyAttempt] = []
+    // Step 1: Recheck first when no explicit replacement suggestion was requested.
+    if suggestion_path == None {
+        match property_recheck_core(d, launcher, prop, registry, dir, rule_path, image, mut proof) {
+            Ok((img_sha, sub_sha, rule_sha, reason)) => {
+                list.push(
+                    mut attempts,
+                    verification.StrategyAttempt(
+                        strategy: "recheck_existing",
+                        kind: "kernel_recheck",
+                        outcome: "proved",
+                        steps_used: 0,
+                        elapsed_ms: 0,
+                        memory_bytes: 0,
+                        detail: clone(reason),
+                    ),
+                )
+                let ctx = verification.MaintenanceContext(
+                    claim_id: clone(prop.claim_id),
+                    package: clone(prop.package),
+                    subject_selector: clone(prop.subject_selector),
+                    rule_selector: clone(prop.rule_selector),
+                    image_sha256: clone(img_sha),
+                    subject_body_sha256: clone(sub_sha),
+                    rule_body_sha256: clone(rule_sha),
+                    theorem: "CheckedIR.propertyProof",
+                    allowed_axioms: clone(registry.axioms),
+                )
+                let m = verification.MaintenanceReport(
+                    mode: "recheck_first",
+                    proved_by: Some("recheck_existing"),
+                    budget: budget,
+                    strategies_run: 1,
+                    steps_used: 0,
+                    elapsed_ms: 0,
+                    peak_memory_bytes: 0,
+                    context: take ctx,
+                    attempts: take attempts,
+                )
+                return render_property_explain(
+                    prop,
+                    registry,
+                    "proved",
+                    reason,
+                    img_sha,
+                    sub_sha,
+                    rule_sha,
+                    Null,
+                    Some(take m),
+                    None,
+                    0,
+                )
+            },
+            Error(f) => {
+                list.push(
+                    mut attempts,
+                    verification.StrategyAttempt(
+                        strategy: "recheck_existing",
+                        kind: "kernel_recheck",
+                        outcome: "missed",
+                        steps_used: 0,
+                        elapsed_ms: 0,
+                        memory_bytes: 0,
+                        detail: clone(f.reason),
+                    ),
+                )
+            },
+        }
+    }
+    // Step 2: Bind subject evidence, approved rule, and placed image.
+    let bound = match load_and_bind_property_inputs(
+        d,
+        prop, "\(dir)/evidence.json",
+        rule_path,
+        image,
+    ) {
+        Ok(take b) => take b,
+        Error(f) => return refused(prop.claim_id, f.status, f.reason),
+    }
+    let ctx = verification.MaintenanceContext(
+        claim_id: clone(prop.claim_id),
+        package: clone(prop.package),
+        subject_selector: clone(prop.subject_selector),
+        rule_selector: clone(prop.rule_selector),
+        image_sha256: clone(bound.image_sha),
+        subject_body_sha256: clone(bound.sub_sha),
+        rule_body_sha256: clone(bound.rule_sha),
+        theorem: "CheckedIR.propertyProof",
+        allowed_axioms: clone(registry.axioms),
+    )
+    let sub_body = match verification.validate_prop_def(
+        bound.sub_def,
+        prop.subject_selector,
+        prop.subject_params,
+        prop.subject_result,
+    ) {
+        Ok(take b) => take b,
+        Error(why) => {
+            let m = verification.MaintenanceReport(
+                mode: "bounded_maintain",
+                proved_by: None,
+                budget: budget,
+                strategies_run: list.len(attempts),
+                steps_used: 0,
+                elapsed_ms: 0,
+                peak_memory_bytes: 0,
+                context: take ctx,
+                attempts: take attempts,
+            )
+            return render_property_explain(
+                prop,
+                registry,
+                "unsupported",
+                why,
+                bound.image_sha,
+                bound.sub_sha,
+                bound.rule_sha,
+                Null,
+                Some(take m),
+                None,
+                3,
+            )
+        },
+    }
+    let rule_body = match verification.validate_prop_def(
+        bound.rule_def,
+        prop.rule_selector,
+        prop.rule_params,
+        prop.rule_result,
+    ) {
+        Ok(take b) => take b,
+        Error(why) => {
+            let m = verification.MaintenanceReport(
+                mode: "bounded_maintain",
+                proved_by: None,
+                budget: budget,
+                strategies_run: list.len(attempts),
+                steps_used: 0,
+                elapsed_ms: 0,
+                peak_memory_bytes: 0,
+                context: take ctx,
+                attempts: take attempts,
+            )
+            return render_property_explain(
+                prop,
+                registry,
+                "unsupported",
+                why,
+                bound.image_sha,
+                bound.sub_sha,
+                bound.rule_sha,
+                Null,
+                Some(take m),
+                None,
+                3,
+            )
+        },
+    }
+    // Step 3: Fast bounded counterexample replay — never mask broken implementations.
+    let mut rep = verification.replay_property_bodies(prop, sub_body, rule_body, 256)
+    list.push(
+        mut attempts,
+        verification.StrategyAttempt(
+            strategy: "bounded_replay",
+            kind: "counterexample_search",
+            outcome: if rep.verdict == "replayed_counterexample" {
+                "counterexample"
+            } else if rep.verdict == "unsupported" {
+                "unsupported"
+            } else {
+                "missed"
+            },
+            steps_used: rep.steps_used,
+            elapsed_ms: 0,
+            memory_bytes: rep.memory_bytes,
+            detail: clone(rep.reason),
+        ),
+    )
+    let mut elapsed = 0u64
+    if rep.verdict == "inconclusive" {
+        let began = prepared_run.now_ns()
+        let deadline = began + budget.max_time_ms * 1000000
+        let found = z3_counterexample(launcher, prop, sub_body, rule_body, budget, deadline)
+        elapsed = (prepared_run.now_ns() - began) / 1000000
+        let (outcome, detail) = match take found {
+            Ok(Some(take hit)) => {
+                let steps = rep.steps_used + hit.steps_used
+                let peak = order.max(rep.memory_bytes, hit.memory_bytes)
+                rep = take hit
+                rep.steps_used = steps
+                rep.memory_bytes = peak
+                ("counterexample", clone(rep.reason))
+            },
+            Ok(None) => ("missed", "no satisfying counterexample; not a proof"),
+            Error(why) => ("inconclusive", clone(why)),
+        }
+        list.push(
+            mut attempts,
+            verification.StrategyAttempt(
+                strategy: "z3_qf_bv",
+                kind: "counterexample_search",
+                outcome: take outcome,
+                steps_used: 0,
+                elapsed_ms: elapsed,
+                memory_bytes: 0,
+                detail: take detail,
+            ),
+        )
+    }
+    if rep.verdict == "replayed_counterexample" || rep.verdict == "unsupported" {
+        let m = verification.MaintenanceReport(
+            mode: "bounded_maintain",
+            proved_by: None,
+            budget: budget,
+            strategies_run: list.len(attempts),
+            steps_used: rep.steps_used,
+            elapsed_ms: elapsed,
+            peak_memory_bytes: rep.memory_bytes,
+            context: take ctx,
+            attempts: take attempts,
+        )
+        return render_property_explain(
+            prop,
+            registry,
+            rep.verdict,
+            rep.reason,
+            bound.image_sha,
+            bound.sub_sha,
+            bound.rule_sha,
+            clone(rep.witness),
+            Some(take m),
+            None,
+            rep.status,
+        )
+    }
+    // Step 4: Untrusted proof-only suggestion OR deterministic bounded strategy plan.
+    let mut parsed_suggestion: Option[verification.ProofSuggestion] = None
+    let mut mode_name = "bounded_maintain"
+    let mut reason_text = string.new()
+    if let Some(sp) = suggestion_path {
+        mode_name = "suggestion_validate"
+        let sbytes = match load(d, sp, 32768, "proof suggestion") {
+            Ok(take b) => take b,
+            Error(f) => return refused(prop.claim_id, f.status, f.reason),
+        }
+        let sug_config = match verification.decode_verify_suggestion(sbytes) {
+            Ok(take value) => take value,
+            Error(why) => return refused(prop.claim_id, 2, why),
+        }
+        let sug = match verification.suggestion_from_hdata(sug_config) {
+            Ok(take s) => take s,
+            Error(why) => return refused(prop.claim_id, 2, why),
+        }
+        if let Error(
+            why,
+        ) = verification.bind_proof_suggestion(
+            sug,
+            prop,
+            bound.image_sha,
+            bound.sub_sha,
+            bound.rule_sha,
+        ) {
+            return refused(prop.claim_id, 2, why)
+        }
+        list.push(
+            mut attempts,
+            verification.StrategyAttempt(
+                strategy: "external_suggestion",
+                kind: clone(sug.kind),
+                outcome: "staged_untrusted",
+                steps_used: 0,
+                elapsed_ms: 0,
+                memory_bytes: 0,
+                detail: "untrusted suggestion bound to exact context; fresh Lean elaboration and Doppio recheck required",
+            ),
+        )
+        reason_text =
+            "untrusted proof suggestion validated and staged; fresh elaboration and offline recheck required"
+        parsed_suggestion = Some(take sug)
+    } else {
+        let feats = verification.classify_property_ir(prop, sub_body, rule_body)
+        let plan = match verification.plan_maintenance_strategies(prop, feats, strategy, budget) {
+            Ok(take xs) => take xs,
+            Error(why) => return refused(prop.claim_id, 2, why),
+        }
+        for st in plan {
+            list.push(
+                mut attempts,
+                verification.StrategyAttempt(
+                    strategy: clone(st),
+                    kind: "deterministic_tactic",
+                    outcome: "scheduled",
+                    steps_used: 0,
+                    elapsed_ms: 0,
+                    memory_bytes: 0,
+                    detail: "bounded maintenance strategy within configured heartbeat/time/memory budget",
+                ),
+            )
+        }
+        reason_text =
+            "existing proof missing or stale; bounded maintenance plan prepared and remaining obligations exported (no proof checked yet)"
+    }
+    let m = verification.MaintenanceReport(
+        mode: take mode_name,
+        proved_by: None,
+        budget: budget,
+        strategies_run: list.len(attempts),
+        steps_used: rep.steps_used,
+        elapsed_ms: elapsed,
+        peak_memory_bytes: rep.memory_bytes,
+        context: take ctx,
+        attempts: take attempts,
+    )
+    if let Some(dest) = out_dir {
+        if let Error(_) = std.dir.create_dir(d, dest) {
+            return refused(prop.claim_id, 2, "maintenance output must be a new directory")
+        }
+        let output = match host.open_dir(d, dest) {
+            Ok(take o) => take o,
+            Error(_) => return refused(prop.claim_id, 2, "cannot open maintenance output"),
+        }
+        let prop_hdata = verification.render_property_hdata(prop, bound.rule_sha)
+        let contract = generate_contract_lean(
+            prop,
+            bound.image_sha,
+            bound.sources_sha,
+            bound.shell_sha,
+            bound.rule_sha,
+            strategy,
+            budget,
+            parsed_suggestion,
+        )
+        let maint_json = "\(verification.render(verification.maintenance_report_json(m)))\n"
+        if result.is_err(std.file.write(output, "evidence.json", string.as_bytes(bound.ev_raw)))
+            || result.is_err(std.file.write(output, "rule.json", string.as_bytes(bound.rule_raw)))
+            || result.is_err(std.file.write(output, "property.hdata", string.as_bytes(prop_hdata)))
+            || result
+                .is_err(std.file.write(
+                output, "\(prop.claim_id).contract.lean",
+                string.as_bytes(contract),
+            ))
+            || result
+                .is_err(std.file.write(output, "maintenance.json", string.as_bytes(maint_json))) {
+            return refused(prop.claim_id, 1, "cannot write maintenance artifacts")
+        }
+    }
+    return render_property_explain(
+        prop,
+        registry,
+        "inconclusive",
+        reason_text,
+        bound.image_sha,
+        bound.sub_sha,
+        bound.rule_sha,
+        Null,
+        Some(take m),
+        None,
+        3,
+    )
 }
