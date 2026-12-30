@@ -11,6 +11,10 @@ fn counted(b: ir.Body, consts: Consts, k: u64) -> Option[(u64, u64)] {
             ..,
         ) if (op == ir.Shl || op == ir.Shr)
             && const_shift(b, consts, k) == None => Some((ir.value_name(x), ir.value_name(r))),
+        ir.Call(..) if machine.inline_turn(b, k) != None && fixed_turn(b, consts, k) == None => {
+            let (_, n, r) = machine.turn_names(b, k)?
+            Some((ir.value_name(n), ir.value_name(r)))
+        }
         ir.Const(..)
             | ir.Literal(..)
             | ir.Binary(..)
@@ -23,6 +27,28 @@ fn counted(b: ir.Body, consts: Consts, k: u64) -> Option[(u64, u64)] {
             | ir.Tick(..)
             | ir.Call(..) => None,
     }
+}
+
+// How far left a turn by a constant count goes.
+fn fixed_turn(b: ir.Body, consts: Consts, k: u64) -> Option[u8] {
+    let t = machine.inline_turn(b, k)?
+    let (_, n, _) = machine.turn_names(b, k)?
+    fixed_turn_of(consts, t, ir.value_name(n))
+}
+
+fn fixed_turn_of(consts: Consts, t: machine.Turn, count: u64) -> Option[u8] {
+    let n = const_of(consts, count)?
+    let left = if t.right {
+        int.wrapping_sub(0, n)
+    } else {
+        n
+    }
+    let most: u64 = if t.wide {
+        63
+    } else {
+        31
+    }
+    Some(ir.narrow(left & most))
 }
 
 fn first_counted(b: ir.Body, consts: Consts, t: u64) -> Option[u64] {
@@ -137,8 +163,11 @@ fn count_shifts(b: ir.Body, live: liveness.Live, consts: Consts, weight: List[u6
 }
 
 fn has_shift_op(b: ir.Body) -> bool {
-    for inst in view b.insts {
-        if let ir.Binary(op: op, ..) = inst && (op == ir.Shl || op == ir.Shr) {
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Binary(op: op, ..) = b.insts[k] && (op == ir.Shl || op == ir.Shr) {
+            return true
+        }
+        if machine.inline_turn(b, k) != None {
             return true
         }
     }
@@ -304,21 +333,49 @@ fn shift(
     let ir.Binary(ty: ty, right: right, fail: f, ..) = b.insts[k] else {
         return
     }
-    let count = ir.value_name(right)
     let width = width_of(ty)
-    let scratch = if f == None {
+    let limit = if f == None {
+        None
+    } else {
+        Some((width, stub))
+    }
+    shift_by(mut ops, h, bl, k, ir.value_name(right), limit, op, dst)
+    if width < 64 && op == machine.ShiftLeft {
+        let pad: u8 = ir.narrow(64 - width)
+        let back = if signed(ty) {
+            machine.ShiftArith
+        } else {
+            machine.ShiftRight
+        }
+        ir.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: dst, count: pad))
+        ir.push(mut ops, machine.ShiftImm(op: back, dst: dst, count: pad))
+    }
+}
+
+// Shifts `dst` by the value `count`, going to the stub of `limit` where it is no smaller.
+fn shift_by(
+    mut ops: List[machine.Op],
+    h: Homes,
+    bl: Builder,
+    k: u64,
+    count: u64,
+    limit: Option[(u64, u64)],
+    op: machine.ShiftOp,
+    dst: u8,
+) {
+    let scratch = if limit == None {
         machine.RCX
     } else {
         machine.R10
     }
     let keeps = !list.is_empty(h.keeps) && h.keeps[k]
     let saved = machine.Move(dst: machine.Reg(machine.R11), src: machine.Reg(machine.RCX))
-    if keeps && f == None {
+    if keeps && limit == None {
         ir.push(mut ops, saved)
     }
     remake(mut ops, h, bl, count)
     let n = word_operand(mut ops, h, bl, count, scratch)
-    if f != None {
+    if let Some((width, stub)) = limit {
         ir.push(mut ops, machine.Imm(dst: machine.R11, bits: width))
         ir.push(mut ops, machine.Cmp(left: n, right: machine.R11))
         ir.push(mut ops, machine.Branch(cond: machine.AboveEq, to: stub))
@@ -331,14 +388,41 @@ fn shift(
     if keeps {
         ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RCX), src: machine.Reg(machine.R11)))
     }
-    if width < 64 && op == machine.ShiftLeft {
-        let pad: u8 = ir.narrow(64 - width)
-        let back = if signed(ty) {
-            machine.ShiftArith
+}
+
+fn turn_ops(
+    mut ops: List[machine.Op],
+    h: Homes,
+    bl: Builder,
+    k: u64,
+    t: machine.Turn,
+    names: (ir.ValueId, ir.ValueId, ir.ValueId),
+) {
+    let (x, n, r) = names
+    let word = ir.value_name(x)
+    let count = ir.value_name(n)
+    let out = ir.value_name(r)
+    let home = data_reg(h.locs[out])
+    if let Some(left) = fixed_turn_of(bl.consts, t, count) {
+        remake(mut ops, h, bl, count)
+        list.push(mut ops, machine.Expect(loc: h.locs[count], name: count))
+        remake(mut ops, h, bl, word)
+        let src = word_operand(mut ops, h, bl, word, home)
+        let op = if t.wide {
+            machine.TurnWord(left)
         } else {
-            machine.ShiftRight
+            machine.TurnLow(left)
         }
-        ir.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: dst, count: pad))
-        ir.push(mut ops, machine.ShiftImm(op: back, dst: dst, count: pad))
+        ir.push(mut ops, machine.BitCount(op: op, dst: home, src: src))
+        define_reg(mut ops, h, out, home)
+        return
     }
+    let dst = if home == machine.RCX || home == machine.R11 || h.locs[count] == machine.Reg(home) {
+        machine.RAX
+    } else {
+        home
+    }
+    input_word(mut ops, h, bl, dst, word)
+    shift_by(mut ops, h, bl, k, count, None, machine.ShiftTurn(t), dst)
+    define_reg(mut ops, h, out, dst)
 }

@@ -149,6 +149,17 @@ fn overwritten(
     short: bool,
     k: u64,
 ) -> Option[(u64, u64)] {
+    if machine.inline_turn(b, k) != None {
+        let (x, _, r) = machine.turn_names(b, k)?
+        let after = liveness.row_of(live, k)?
+        let (from, to) = (ir.value_name(x), ir.value_name(r))
+        if liveness.has(live.rows, after, from) || remade[from] {
+            return None
+        }
+        c.heir[to] = true
+        c.root[to] = c.root[from]
+        return Some((from, to))
+    }
     let ir.Binary(op: op, ty: ty, result: r, left: l, right: x, ..) = b.insts[k] else {
         return None
     }
@@ -245,15 +256,21 @@ fn displacing(
     lent: List[bool],
     k: u64,
 ) -> Option[(u64, u64)] {
-    let ir.Binary(op: op, result: r, left: l, right: x, ..) = b.insts[k] else {
-        return None
+    let (
+        l,
+        x,
+        r,
+        splits,
+    ) = if let ir.Binary(op: op, result: r, left: l, right: x, ..) = b.insts[k] {
+        let less = op == ir.Sub && !answer[ir.value_name(x)] && !lent[ir.value_name(r)]
+        (l, x, r, less || op == ir.Shl || op == ir.Shr)
+    } else {
+        let (l, x, r) = machine.turn_names(b, k)?
+        (l, x, r, true)
     }
     let right = ir.value_name(x)
     let after = liveness.row_of(live, k)?
-    if (op == ir.Sub && !answer[right] && !lent[ir.value_name(r)] || op == ir.Shl || op == ir.Shr)
-        && l != x
-        && !remade[right]
-        && !liveness.has(live.rows, after, right) {
+    if splits && l != x && !remade[right] && !liveness.has(live.rows, after, right) {
         Some((right, ir.value_name(r)))
     } else {
         None
@@ -1183,7 +1200,8 @@ fn scratch_uses(
                         || option.unwrap_or(machine.inline_count(b, k), 0) >= 2
                         || machine.fixed_words(b, k) != None
                 )
-            (dx, false, false, None)
+            let turn = !is_arm(convention) && counted(b, consts, k) != None
+            (dx, turn && !native, turn, None)
         }
         ir.Drop(..) => (native, true, false, None),
         ir.Tick(..) => (false, convention == Runtime, false, None),
@@ -1553,7 +1571,9 @@ fn remake_constants(
                 }
             }
             // A constant count is part of the shift.
-            ir.Call(..) if pack_count(b, consts, k) != None => {}
+            ir.Call(
+                ..,
+            ) if pack_count(b, consts, k) != None || fixed_turn(b, consts, k) != None => {}
             ir.Const(..)
                 | ir.Literal(..)
                 | ir.Place(..)
@@ -1960,8 +1980,8 @@ fn return_homes(b: ir.Body, m: Limits, mut h: Homes) {
 }
 
 // Whether the instruction takes `made` before it writes the accumulator.
-fn takes_first(inst: ir.Inst, made: ir.ValueId) -> bool {
-    match inst {
+fn takes_first(b: ir.Body, k: u64, made: ir.ValueId) -> bool {
+    match b.insts[k] {
         ir.Binary(op: op, ty: ty, left: l, right: r, ..) => match op {
             ir.Add | ir.BitAnd | ir.BitOr | ir.BitXor => l == made || r == made,
             ir.Mul => l == made || r == made && ty != ir.U64,
@@ -1969,23 +1989,32 @@ fn takes_first(inst: ir.Inst, made: ir.ValueId) -> bool {
             ir.Min | ir.Max => false,
         },
         ir.Compare(left: l, ..) => l == made,
+        ir.Call(..) => match machine.turn_names(b, k) {
+            Some((x, _, _)) => x == made,
+            None => false,
+        },
         ir.Read(..)
             | ir.Const(..)
             | ir.Literal(..)
             | ir.Locate(..)
             | ir.Place(..)
             | ir.Store(..)
-            | ir.Call(..)
             | ir.Drop(..)
             | ir.Tick(..) => false,
     }
 }
 
-// A constant, or a shift by one, whose result has another register never writes the accumulator.
+// A constant, or a shift or turn by one, whose result has another register never writes the accumulator.
 fn spares_rax(b: ir.Body, consts: Consts, h: Homes, k: u64) -> bool {
     let result = match b.insts[k] {
         ir.Const(result: v, ..) => v,
         ir.Binary(result: v, ..) if const_shift(b, consts, k) != None => v,
+        ir.Call(..) if fixed_turn(b, consts, k) != None => {
+            let Some((_, _, v)) = machine.turn_names(b, k) else {
+                return false
+            }
+            v
+        }
         ir.Binary(..)
             | ir.Compare(..)
             | ir.Read(..)
@@ -2011,12 +2040,15 @@ fn passed_homes(b: ir.Body, m: Limits, f: frame.Frame, consts: Consts, mut h: Ho
         for j in int.widen::[u32, u64](block.insts.start) .. end {
             let made = match b.insts[j] {
                 ir.Read(result: v, ..) | ir.Binary(result: v, ..) | ir.Compare(result: v, ..) => v,
+                ir.Call(..) => match machine.turn_names(b, j) {
+                    Some((_, _, v)) => v,
+                    None => continue,
+                },
                 ir.Const(..)
                     | ir.Literal(..)
                     | ir.Locate(..)
                     | ir.Place(..)
                     | ir.Store(..)
-                    | ir.Call(..)
                     | ir.Drop(..)
                     | ir.Tick(..) => continue,
             }
@@ -2028,10 +2060,10 @@ fn passed_homes(b: ir.Body, m: Limits, f: frame.Frame, consts: Consts, mut h: Ho
                 continue
             }
             let mut k = j + 1
-            while k < end && !takes_first(b.insts[k], made) && spares_rax(b, consts, h, k) {
+            while k < end && !takes_first(b, k, made) && spares_rax(b, consts, h, k) {
                 k += 1
             }
-            if k < end && takes_first(b.insts[k], made) {
+            if k < end && takes_first(b, k, made) {
                 h.locs[x] = machine.Reg(machine.RAX)
             }
         }

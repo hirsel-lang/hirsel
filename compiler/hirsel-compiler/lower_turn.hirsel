@@ -1,0 +1,452 @@
+// Two shifts that join both ends of one word turn it. The joined word becomes one runtime
+// call that every target has an instruction for, however the shifts and their counts were
+// written. A shift that can still fail keeps its pair.
+
+const LOW_WORD: u64 = 4294967295
+
+const TURN_STEPS: u64 = 8
+
+// The count is `add` more than `base`, or than zero less `base` when `negated`, up to a
+// multiple of the width. `name` is the deepest value that is the whole count, or what is left
+// of zero when `back`.
+type TurnCount: plain {
+    base: u64,
+    negated: bool,
+    add: u64,
+    name: ir.ValueId,
+    back: bool,
+}
+
+type TurnShift: plain {
+    ty: ir.Int,
+    word: ir.ValueId,
+    count: ir.ValueId,
+}
+
+type TurnSite: plain {
+    inst: u64,
+    turn: machine.Turn,
+    word: ir.ValueId,
+    count: ir.ValueId,
+}
+
+// The other operand of `op` with a constant on either side, and the constant.
+fn beside_const(
+    b: ir.Body,
+    def: List[u64],
+    l: ir.ValueId,
+    r: ir.ValueId,
+) -> Option[(ir.ValueId, u64)] {
+    if let Some(n) = word_const(b, def, r) {
+        return Some((l, n))
+    }
+    Some((r, word_const(b, def, l)?))
+}
+
+fn masked_word(b: ir.Body, def: List[u64], v: ir.ValueId) -> Option[(ir.ValueId, u64)] {
+    let i = def[ir.value_name(v)]
+    if i == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.BitAnd, left: l, right: r, ..) = b.insts[i] else {
+        return None
+    }
+    beside_const(b, def, l, r)
+}
+
+// The word whose low 32 bits `v` holds.
+fn low_source(b: ir.Body, def: List[u64], v: ir.ValueId) -> ir.ValueId {
+    if let Some((x, n)) = masked_word(b, def, v) && n == LOW_WORD {
+        x
+    } else {
+        v
+    }
+}
+
+fn turn_count(b: ir.Body, def: List[u64], v: ir.ValueId, width: u64) -> TurnCount {
+    let mut c = TurnCount(base: ir.value_name(v), negated: false, add: 0, name: v, back: false)
+    for _ in 0u64 .. TURN_STEPS {
+        let i = def[c.base]
+        if i == PR_NONE {
+            break
+        }
+        let mut more = 0u64
+        let mut flips = false
+        let next = if let ir.Const(bits: n, ..) = b.insts[i] {
+            more = n
+            None
+        } else if let ir.Binary(op: op, left: l, right: r, ..) = b.insts[i] {
+            if op == ir.Sub {
+                if let Some(n) = word_const(b, def, r) {
+                    more = int.wrapping_sub(0, n)
+                    Some(l)
+                } else if let Some(n) = word_const(b, def, l) {
+                    more = n
+                    flips = true
+                    Some(r)
+                } else {
+                    break
+                }
+            } else {
+                let Some((x, n)) = beside_const(b, def, l, r) else {
+                    break
+                }
+                if op == ir.Add {
+                    more = n
+                } else if op != ir.BitAnd || n & (width - 1) != width - 1 {
+                    break
+                }
+                Some(x)
+            }
+        } else {
+            break
+        }
+        c.add = if c.negated {
+            int.wrapping_sub(c.add, more)
+        } else {
+            int.wrapping_add(c.add, more)
+        }
+            & (width - 1)
+        c.negated = c.negated != flips
+        let Some(x) = next else {
+            c.base = PR_NONE
+            c.name = v
+            c.back = false
+            break
+        }
+        c.base = ir.value_name(x)
+        if c.add == 0 {
+            c.name = x
+            c.back = c.negated
+        }
+    }
+    c
+}
+
+fn turn_shift(b: ir.Body, def: List[u64], v: ir.ValueId, op: ir.BinaryOp) -> Option[TurnShift] {
+    let i = def[ir.value_name(v)]
+    if i == PR_NONE {
+        return None
+    }
+    if let ir.Binary(
+        op: found,
+        ty: ty,
+        left: x,
+        right: n,
+        fail: None,
+        ..,
+    ) = b.insts[i] && found == op {
+        Some(TurnShift(ty: ty, word: x, count: n))
+    } else {
+        None
+    }
+}
+
+// Whether the count of a shift is below 32. A 32-bit shift that cannot fail has shown it.
+fn short_shift(b: ir.Body, def: List[u64], s: TurnShift) -> bool {
+    if rw_width(s.ty) == 32 {
+        return true
+    }
+    if let Some(n) = word_const(b, def, s.count) {
+        return n < 32
+    }
+    if let Some((_, n)) = masked_word(b, def, s.count) {
+        n < 32
+    } else {
+        false
+    }
+}
+
+// The turn `left | right` makes, whether its word has nothing above the turned bits, and the
+// value whose high 32 bits must be clear for it.
+fn turn_pair(
+    b: ir.Body,
+    def: List[u64],
+    left: ir.ValueId,
+    right: ir.ValueId,
+) -> Option[(TurnSite, bool, Option[u64])] {
+    let high = low_source(b, def, left)
+    let l = turn_shift(b, def, high, ir.Shl)?
+    let r = turn_shift(b, def, right, ir.Shr)?
+    if rw_width(l.ty) < 32 || rw_signed(r.ty) || rw_width(r.ty) < 32 {
+        return None
+    }
+    let word = low_source(b, def, r.word)
+    let half = low_source(b, def, l.word) == word
+        && short_shift(b, def, l)
+        && short_shift(b, def, r)
+    let full = l.word == r.word && high == left && rw_width(l.ty) == 64 && rw_width(r.ty) == 64
+    for wide in [false, true] {
+        if wide && !full || !wide && !half {
+            continue
+        }
+        let width: u64 = if wide {
+            64
+        } else {
+            32
+        }
+        let n = turn_count(b, def, l.count, width)
+        let m = turn_count(b, def, r.count, width)
+        if n.base != m.base
+            || n.base != PR_NONE && n.negated == m.negated
+            || (n.add + m.add) & (width - 1) != 0 {
+            continue
+        }
+        let turn = machine.Turn(right: n.back, wide: wide)
+        let (word, from): (ir.ValueId, Option[u64]) = if wide {
+            (l.word, None)
+        } else {
+            (word, Some(ir.value_name(r.word)))
+        }
+        let exact = wide || l.ty == ir.U32 || high != left
+        return Some((TurnSite(inst: 0, turn: turn, word: word, count: n.name), exact, from))
+    }
+    None
+}
+
+// The words that must be clear above their low 32 bits for the result of instruction `k` to
+// be, or None where it can be anything.
+fn clean_inputs(b: ir.Body, def: List[u64], k: u64) -> Option[Inline[Option[ir.ValueId], 2]] {
+    match b.insts[k] {
+        ir.Const(bits: n, ..) if n <= LOW_WORD => Some([None, None]),
+        ir.Compare(..) => Some([None, None]),
+        ir.Read(address: a, ..) => {
+            let (width, signed) = direct.access(b, a)
+            if width < 8 && !signed {
+                Some([None, None])
+            } else {
+                None
+            }
+        }
+        ir.Binary(op: op, ty: ty, left: l, right: r, ..) => match op {
+            ir.BitAnd => match beside_const(b, def, l, r) {
+                Some((_, n)) if n <= LOW_WORD => Some([None, None]),
+                Some((x, _)) => Some([Some(x), None]),
+                None => Some([Some(l), Some(r)]),
+            },
+            ir.BitOr | ir.BitXor | ir.Min | ir.Max => Some([Some(l), Some(r)]),
+            ir.Shr if !rw_signed(ty) && option.unwrap_or(word_const(b, def, r), 0) >= 32 => {
+                Some([None, None])
+            }
+            ir.Shr => Some([Some(l), None]),
+            ir.Div | ir.Rem if !rw_signed(ty) => Some([Some(l), None]),
+            ir.Add | ir.Sub | ir.Mul | ir.Shl if !rw_signed(ty) && rw_width(ty) <= 32 => {
+                Some([None, None])
+            }
+            ir.Add | ir.Sub | ir.Mul | ir.Shl | ir.Div | ir.Rem => None,
+        },
+        ir.Call(call: c) => {
+            let args: u64 = int.widen(b.calls[int.widen(c.id)].args.start)
+            if machine.inline_select(b, k) {
+                let (ir.ByValue(y), ir.ByValue(n)) = (b.args[args + 1], b.args[args + 2]) else {
+                    return None
+                }
+                Some([Some(y), Some(n)])
+            } else if let Some(t) = machine.inline_turn(b, k) && !t.wide {
+                Some([None, None])
+            } else if let Some(op) = machine.inline_bit_count(b, k) && op != machine.SwapBytes {
+                Some([None, None])
+            } else {
+                None
+            }
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Place(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => None,
+    }
+}
+
+// The values each value makes unclean when it is: a list per value, linked through `next`.
+type CleanReaders {
+    first: List[u64],
+    next: List[u64],
+    reader: List[u64],
+}
+
+fn clean_reader(mut s: CleanReaders, from: ir.ValueId, to: u64) {
+    ir.push(mut s.next, s.first[ir.value_name(from)])
+    s.first[ir.value_name(from)] = list.len(s.reader)
+    ir.push(mut s.reader, to)
+}
+
+fn unclean(mut clean: List[bool], mut work: List[u64], v: u64) {
+    if clean[v] {
+        clean[v] = false
+        ir.push(mut work, v)
+    }
+}
+
+// The values with nothing above their low 32 bits. Each starts out clean and stays so until
+// something it is made from is not.
+fn clean_words(b: ir.Body, def: List[u64]) -> List[bool] {
+    let names = ir.names(b)
+    let mut clean: List[bool] = ir.empty_list()
+    ir.fill(mut clean, names, true)
+    let mut work: List[u64] = ir.empty_list()
+    let mut readers = CleanReaders(first: [], next: [], reader: [])
+    ir.fill(mut readers.first, names, PR_NONE)
+    let mut fed: List[bool] = ir.empty_list()
+    ir.fill(mut fed, names, false)
+    for edge in b.edges {
+        let t: u64 = int.widen(edge.target.id)
+        let args: u64 = int.widen(edge.args.start)
+        for p in 0u64 .. int.widen(b.blocks[t].params.len) {
+            let to = ir.value_name(ir.param(b, t, p))
+            if p < int.widen(edge.args.len) {
+                clean_reader(mut readers, b.pool[args + p], to)
+                fed[to] = true
+            } else {
+                unclean(mut clean, mut work, to)
+            }
+        }
+    }
+    for p in 0u64 .. int.widen(b.blocks[0].params.len) {
+        fed[ir.value_name(ir.param(b, 0, p))] = false
+    }
+    for v in 0u64 .. names {
+        if def[v] == PR_NONE {
+            if !fed[v] {
+                unclean(mut clean, mut work, v)
+            }
+        } else if let Some(inputs) = clean_inputs(b, def, def[v]) {
+            for input in inputs {
+                if let Some(x) = input {
+                    clean_reader(mut readers, x, v)
+                }
+            }
+        } else {
+            unclean(mut clean, mut work, v)
+        }
+    }
+    while let Some(v) = ir.pop(mut work) {
+        let mut at = readers.first[v]
+        while at != PR_NONE {
+            unclean(mut clean, mut work, readers.reader[at])
+            at = readers.next[at]
+        }
+    }
+    take clean
+}
+
+// How often each value is read for its low 32 bits alone.
+fn low_reads(b: ir.Body, def: List[u64]) -> List[u64] {
+    let mut reads: List[u64] = ir.empty_list()
+    ir.fill(mut reads, ir.names(b), 0)
+    for inst in view b.insts {
+        if let ir.Binary(op: ir.BitAnd, left: l, right: r, ..) = inst {
+            if let Some((x, n)) = beside_const(b, def, l, r) && n <= LOW_WORD {
+                reads[ir.value_name(x)] += 1
+            }
+        } else if let ir.Binary(op: ir.Shl, ty: ty, left: x, right: r, ..) = inst {
+            if rw_width(ty) <= 32 && word_const(b, def, r) == Some(0) && x != r {
+                reads[ir.value_name(x)] += 1
+            }
+        } else if let ir.Store(address: a, value: v) = inst {
+            let (width, _) = direct.access(b, a)
+            if width <= 4 {
+                reads[ir.value_name(v)] += 1
+            }
+        }
+    }
+    take reads
+}
+
+fn turn_sites(b: ir.Body, def: List[u64]) -> List[TurnSite] {
+    let mut sites: List[TurnSite] = []
+    let mut clean: List[bool] = []
+    let mut uses: List[u64] = []
+    let mut low: List[u64] = []
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Binary(op: ir.BitOr, result: v, left: l, right: r, ..) = b.insts[k] else {
+            continue
+        }
+        let found = match turn_pair(b, def, l, r) {
+            Some(pair) => Some(pair),
+            None => turn_pair(b, def, r, l),
+        }
+        let Some((site, exact, from)) = found else {
+            continue
+        }
+        if let Some(word) = from {
+            if list.is_empty(clean) {
+                clean = clean_words(b, def)
+            }
+            if !clean[word] {
+                continue
+            }
+        }
+        if !exact {
+            if list.is_empty(uses) {
+                uses = pr_uses(b)
+                low = low_reads(b, def)
+            }
+            if uses[ir.value_name(v)] != low[ir.value_name(v)] {
+                continue
+            }
+        }
+        list.push(mut sites, TurnSite(inst: k, turn: site.turn, word: site.word, count: site.count))
+    }
+    take sites
+}
+
+fn has_shift_pair(b: ir.Body) -> bool {
+    let mut left = false
+    let mut right = false
+    let mut joined = false
+    for inst in view b.insts {
+        if let ir.Binary(op: op, fail: None, ..) = inst {
+            left = left || op == ir.Shl
+            right = right || op == ir.Shr
+            joined = joined || op == ir.BitOr
+        }
+    }
+    left && right && joined
+}
+
+fn rw_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if !has_shift_pair(b) || !single_words(b) {
+        return None
+    }
+    let def = made_at(b)
+    let sites = turn_sites(b, def)
+    if list.is_empty(sites) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut to: List[u64] = []
+    pr_grow(mut to, ir.names(b))
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut low: List[bool] = []
+    ir.fill(mut low, ir.names(b), false)
+    for s in sites {
+        let ir.Binary(result: v, ..) = b.insts[s.inst] else {
+            continue
+        }
+        let callee = intrinsic_name(mut w, machine.turn_name(s.turn))
+        let call = pk_call(mut w, callee, [s.word, s.count], v)
+        w.insts[s.inst] = call
+        low[ir.value_name(v)] = !s.turn.wide
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Binary(op: ir.BitAnd, result: v, left: l, right: r, ..) = b.insts[k] {
+            if let Some(
+                (x, n),
+            ) = beside_const(b, def, l, r) && n == LOW_WORD && low[ir.value_name(x)] {
+                to[ir.value_name(v)] = ir.value_name(x)
+                gone[k] = true
+            }
+        }
+    }
+    pr_remove(mut w, to, gone)
+    if know_flow(b, mut known) {
+        if let Some(f) = view known.flow {
+            let _ = drop_unused(mut w, f)
+        }
+    }
+    Some(take w)
+}
