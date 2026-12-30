@@ -688,158 +688,6 @@ fn replay_packed(
     Ok((take item, replace(mut calls[0], [])))
 }
 
-// The common direct x86 row is one code section with rel32 references
-// and byte deltas. Bound each column once. Other encodings and all
-// externally supplied rows go through the general canonical reader.
-pkg fn plan_code(
-    buf: Bytes,
-    origin: u32,
-    callees: List[u32],
-    placed: List[u32],
-    ranks: List[u32],
-) -> Option[member.Member] {
-    let end = list.len(buf)
-    if end < 41 {
-        return None
-    }
-    let size: u64 = int.widen(ir.word_le::[u32](buf, 8))
-    if size > end - 41 {
-        return None
-    }
-    let head = 12 + size
-    let flags = buf[head]
-    if flags & 7 != 0 || int.widen::[u32, u64](ir.word_le(buf, head + 1)) != size {
-        return None
-    }
-    let count: u64 = int.widen(ir.word_le::[u32](buf, head + 5))
-    let mut at = head + 9
-    if count > (end - at - 20) / 29 {
-        return None
-    }
-    let mut refs: List[member.Reference] = list.with_capacity(count)
-    for _ in 0u64 .. count {
-        let tag = buf[at]
-        let insn: u64 = int.widen(ir.word_le::[u32](buf, at + 5))
-        let slot: u32 = ir.word_le(buf, at + 25)
-        if (tag != 32 && tag != 33 && tag != 160)
-            || ir.word_le::[u32](buf, at + 1) != 0
-            || int.widen::[u32, u64](ir.word_le(buf, at + 9)) != insn + 1
-            || ir.word_le::[u32](buf, at + 13) != 4
-            || ir.word_le::[u64](buf, at + 17) != 4 {
-            return None
-        }
-        let target = if tag == 160 {
-            member.Runtime(slot)
-        } else if int.widen(slot) < list.len(callees) {
-            member.Function(callees[int.widen(slot)])
-        } else {
-            return None
-        }
-        list.push(
-            mut refs,
-            member.Reference(
-                kind: if tag == 33 {
-                    member.JumpRel32
-                } else {
-                    member.CallRel32
-                },
-                section: 0,
-                insn: insn,
-                field: insn + 1,
-                width: 4,
-                addend: -4,
-                pc: member.FieldStart,
-                target: target,
-            ),
-        )
-        at += 29
-    }
-    let frame: u64 = ir.word_le(buf, at)
-    let status: u64 = ir.word_le(buf, at + 8)
-    at += 16
-    let mut ok = true
-    let insns = instruction_offsets(buf, mut at, end, mut ok)
-    let calls = member_offsets(buf, mut at, end, mut ok)
-    let returns = member_offsets(buf, mut at, end, mut ok)
-    let failures = rd32(buf, mut at, mut ok)
-    if !ok || failures > (end - at) / 8 {
-        return None
-    }
-    let mut fails: List[member.FailSite] = list.with_capacity(failures)
-    for _ in 0u64 .. failures {
-        let insn = rd32(buf, mut at, mut ok)
-        let site = rd32(buf, mut at, mut ok)
-        list.push(mut fails, member.FailSite(insn: insn, site: site))
-    }
-    let source = placed_source(code_source(buf, mut at, mut ok), callees, mut ok)
-    let mut literals = literal_uses(buf, mut at, mut ok)
-    if !ok || at != end {
-        return None
-    }
-    let mut code = ir.dup(ir.slice_list(buf, 12, head))
-    for j in 0u64 .. list.len(literals) {
-        let k: u64 = int.widen(literals[j].literal)
-        if k >= list.len(callees) || callees[k] >= SOURCE_SLOT {
-            return None
-        }
-        let id = callees[k]
-        let word = if id < LITERAL_SLOT && int.widen::[u32, u64](id) < list.len(ranks) {
-            literals[j].literal = lower.FUNCTION_NUMBER | id
-            ranks[int.widen(id)]
-        } else if id >= LITERAL_SLOT
-            && int.widen::[u32, u64](id ^ LITERAL_SLOT) < list.len(placed) {
-            literals[j].literal = id ^ LITERAL_SLOT
-            placed[int.widen(id ^ LITERAL_SLOT)]
-        } else {
-            return None
-        }
-        if !member.place_literal(mut code, member.X86_64Linux, literals[j].field, word) {
-            return None
-        }
-    }
-    let sym = member.Function(origin)
-    let align = code_align_from_flags(flags)
-    Some(member.Member(
-        header: member.Header(
-            schema: member.SCHEMA,
-            target: member.X86_64Linux,
-            backend: member.DIRECT,
-            origin: sym,
-            revision: 0,
-            sections: 1,
-            limit: ir.word_le(buf, 0),
-        ),
-        bytes: take code,
-        sections: [member.Section(role: member.Code, align: align, start: 0, len: size, zero: 0)],
-        defs: [
-            member.Def(
-                symbol: sym,
-                revision: 0,
-                visibility: member.Exported,
-                section: 0,
-                offset: 0,
-                extent: size,
-                role: member.Code,
-            ),
-        ],
-        refs: take refs,
-        exec: member.Exec(
-            entry: 0,
-            frame: frame,
-            status: status,
-            leaf: flags & 16 != 0,
-            guarded: flags & 32 != 0,
-            counted: flags & 64 != 0,
-            insns: take insns,
-            calls: take calls,
-            returns: take returns,
-            fails: take fails,
-            source: take source,
-            literals: take literals,
-        ),
-    ))
-}
-
 pkg fn scoped_plan_code(
     raw: Bytes,
     expected_scope: Digest,
@@ -856,7 +704,22 @@ pkg fn scoped_plan_code(
     if digest_at(raw, body_end) != expected_scope {
         return None
     }
-    plan_code(ir.slice_list(raw, 0, body_end), id, callees, literals, ranks)
+    let mut ok = true
+    let item = decode_canonical_member(
+        raw,
+        0,
+        body_end,
+        id,
+        callees,
+        literals,
+        ranks,
+        member.X86_64Linux,
+        mut ok,
+    )
+    if !ok {
+        return None
+    }
+    Some(take item)
 }
 
 fn planned_page(batch: Batch, row: PlannedMember) -> Option[MemberRef] {
