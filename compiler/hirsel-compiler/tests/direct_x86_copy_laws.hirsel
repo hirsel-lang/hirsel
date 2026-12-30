@@ -1312,6 +1312,10 @@ fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
     while code[pc] != 0xC9 && code[pc] != 0xC3 {
         steps += 1
         let mulx = code[pc] == 0xC4
+        let half = code[pc] == 0x66
+        if half {
+            pc += 1
+        }
         let mut rex = 0u8
         let mut lower = 0u64
         if mulx {
@@ -1340,6 +1344,18 @@ fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
             }
             continue
         }
+        if op == 0x72 || op == 0x0F82 {
+            let (to, len) = if op == 0x72 {
+                (sign_extended(int.widen(int.truncate::[u8, i8](code[pc]))), 1u64)
+            } else {
+                (int.widen(list.word_le::[u32](code, pc)), 4u64)
+            }
+            pc += len
+            if carry {
+                pc = int.wrapping_add(pc, to)
+            }
+            continue
+        }
         let m = code[pc]
         let mut addr: Option[u64] = None
         let reg: u64 = int.widen((m >> 3) & 7 | ((rex >> 2) & 1) << 3)
@@ -1363,7 +1379,11 @@ fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
             continue
         }
         let low = 0xFFFFFFFFu64
-        let word = if rex & 8 == 0 {
+        let word = if op == 0x80 {
+            0xFF
+        } else if half {
+            0xFFFF
+        } else if rex & 8 == 0 {
             low
         } else {
             int.U64_MAX
@@ -1424,6 +1444,21 @@ fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
             )
         } else if op == 0x0FB6 {
             regs[reg] = old & 255
+        } else if op == 0x0FB7 {
+            regs[reg] = old & 0xFFFF
+        } else if op == 0x0FAB || op == 0x0FB3 || op == 0x0FBB {
+            assert(option.is_none(addr) && rex & 8 != 0)
+            let bit = 1u64 << (regs[reg] & 63)
+            result = Some(
+                if op == 0x0FAB {
+                    old | bit
+                } else if op == 0x0FB3 {
+                    old & ~bit
+                } else {
+                    old ^ bit
+                },
+            )
+            carry = old & bit != 0
         } else if op == 0x39 || op == 0x3B {
             assert(rex & 8 != 0)
             carry = if op == 0x39 {
@@ -1450,15 +1485,50 @@ fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
             let (sum, out) = int.add_carry(regs[reg], old, carry && op == 0x13)
             regs[reg] = sum
             carry = out
-        } else if op == 0x83 {
-            assert(reg & 7 == 0 || reg & 7 == 2)
-            let n = sign_extended(int.widen(int.truncate::[u8, i8](code[pc])))
-            pc += 1
-            let (sum, out) = int.add_carry(old, n, carry && reg & 7 == 2)
-            result = Some(sum)
-            carry = out
-        } else if op == 0xC1 && reg & 7 == 4 {
-            result = Some(old << int.widen(code[pc]))
+        } else if op == 0x80 || op == 0x81 || op == 0x83 {
+            let mut n = 0u64
+            if op == 0x81 {
+                let long: i64 = int.widen(list.word_le::[i32](code, pc))
+                n = int.truncate(long)
+                pc += 4
+            } else {
+                n = sign_extended(int.widen(int.truncate::[u8, i8](code[pc])))
+                pc += 1
+            }
+            let kind = reg & 7
+            if kind == 0 || kind == 2 {
+                let (sum, out) = int.add_carry(old, n, carry && kind == 2)
+                result = Some(sum)
+                carry = if word == int.U64_MAX {
+                    out
+                } else {
+                    (old & word) + (n & word) > word
+                }
+            } else if kind == 5 {
+                result = Some(int.wrapping_sub(old, n))
+                carry = old & word < n & word
+            } else {
+                assert(kind == 1 || kind == 4 || kind == 6)
+                result = Some(
+                    if kind == 1 {
+                        old | n
+                    } else if kind == 4 {
+                        old & n
+                    } else {
+                        old ^ n
+                    },
+                )
+                carry = false
+            }
+        } else if op == 0xC1 && (reg & 7 == 4 || reg & 7 == 5) {
+            let n: u64 = int.widen(code[pc])
+            result = Some(
+                if reg & 7 == 4 {
+                    old << n
+                } else {
+                    old >> n
+                },
+            )
             pc += 1
         } else {
             fail("unexpected row byte \(op) at \(pc)")
@@ -3424,6 +3494,493 @@ fn x86_low_near_power_product_in_loop_uses_32bit_shift_and_preserves_semantics()
                     bytes_leave(bt_code, [x, bit])
                         == x86_run(bt_plan, [x, bit]), "live_kind=\(live_kind) x=\(x) bit=\(bit)",
                 )
+            }
+        }
+    }
+}
+
+type ChangeCase {
+    name: String,
+    ops: List[machine.Op],
+    before: List[(u64, u64)],
+    after: List[(u64, u64)],
+    answer: u64,
+}
+
+fn change_mem(words: List[(u64, u64)]) -> Map[u64, u64] {
+    let mut mem: Map[u64, u64] = map.new()
+    for (place, word) in words {
+        map.insert(mut mem, place, word)
+    }
+    mem
+}
+
+fn change_at(shift: u8) -> machine.Sum {
+    machine.Sum(base: machine.RSI, index: machine.R9, shift: shift, offset: 8)
+}
+
+fn change_ops(o: machine.ArithOp, width: u8, n: i32, at: machine.Sum) -> List[machine.Op] {
+    [
+        machine.LoadAt(dst: machine.R8, at: at, width: width, signed: false),
+        machine.ArithImm(op: o, dst: machine.R8, imm: n),
+        machine.StoreAt(src: machine.R8, at: at, width: width),
+    ]
+}
+
+// The word that bit `rdi` is in, from the list of words at `rsi + 8`, with that bit changed: its
+// address goes to a register and the count is copied to rcx before the word is put back. The word is
+// loaded into `word`, and the count is copied before or after the one to shift is made.
+fn change_bit_ops(o: machine.ArithOp, word: u8, count_first: bool) -> List[machine.Op] {
+    let one = machine.Imm(dst: machine.R11, bits: 1)
+    let count = br_move(machine.RCX, machine.RDI)
+    let at = change_at(3)
+    let mut ops: List[
+        machine.Op,
+    ] = [
+        br_move(machine.R9, machine.RDI),
+        machine.ShiftImm(op: machine.ShiftRight, dst: machine.R9, count: 6),
+        machine.Address(dst: machine.RDX, at: at),
+        machine.LoadAt(dst: word, at: at, width: 8, signed: false),
+        if count_first {
+            count
+        } else {
+            one
+        },
+        if count_first {
+            one
+        } else {
+            count
+        },
+        machine.Shift(op: machine.ShiftLeft, dst: machine.R11),
+    ]
+    if o == machine.And {
+        list.push(mut ops, machine.ArithImm(op: machine.Xor, dst: machine.R11, imm: -1))
+    }
+    list.push(mut ops, machine.Arith(op: o, dst: word, src: machine.R11))
+    list.push(
+        mut ops,
+        machine.StoreAt(
+            src: word,
+            at: machine.Sum(base: machine.RDX, index: machine.NO_REG, shift: 0, offset: 0),
+            width: 8,
+        ),
+    )
+    ops
+}
+
+// The bytes of a change are those that llvm-mc 21 gives the instructions named beside it.
+@test
+fn x86_a_word_changed_in_memory_takes_one_instruction() {
+    let b = rv_finish(load("graph v1\nvalues 1\nb0(v0):\n  return v0\n"))
+    let (_, _, take live) = result.unwrap(direct.native_selection(b))
+    let far = machine.Sum(base: machine.R9, index: machine.NO_REG, shift: 0, offset: 16)
+    let near = change_at(3)
+    let cases: List[
+        (String, List[machine.Op], Bytes),
+    ] = [
+        (
+            "add qword ptr [rsi + 8*r9 + 8], 1",
+            change_ops(machine.Add, 8, 1, near),
+            b"\x4A\x83\x44\xCE\x08\x01",
+        ),
+        (
+            "sub qword ptr [r9 + 16], 300",
+            change_ops(machine.Sub, 8, 300, far),
+            b"\x49\x81\x69\x10\x2C\x01\x00\x00",
+        ),
+        (
+            "or dword ptr [r9 + 16], 300",
+            change_ops(machine.Or, 4, 300, far),
+            b"\x41\x81\x49\x10\x2C\x01\x00\x00",
+        ),
+        (
+            "xor dword ptr [rsi + 4*r9 + 8], -128",
+            change_ops(machine.Xor, 4, -128, change_at(2)),
+            b"\x42\x83\x74\x8E\x08\x80",
+        ),
+        (
+            "add word ptr [rsi + 2*r9 + 8], 1",
+            change_ops(machine.Add, 2, 1, change_at(1)),
+            b"\x66\x42\x83\x44\x4E\x08\x01",
+        ),
+        (
+            "and byte ptr [rsi + r9 + 8], -8",
+            change_ops(machine.And, 1, 0xF8, change_at(0)),
+            b"\x42\x80\x64\x0E\x08\xF8",
+        ),
+        (
+            "sub qword ptr [rbp - 24], 1",
+            [
+                machine.Move(dst: machine.Reg(machine.R8), src: machine.Slot(16)),
+                machine.ArithImm(op: machine.Sub, dst: machine.R8, imm: 1),
+                machine.Move(dst: machine.Slot(16), src: machine.Reg(machine.R8)),
+            ],
+            b"\x48\x83\x6D\xE8\x01",
+        ),
+        (
+            "mov ecx, dword ptr [r9 + 16]; add qword ptr [rsi + 8*r9 + 8], rcx",
+            [
+                machine.LoadAt(dst: machine.R8, at: near, width: 8, signed: false),
+                machine.LoadAt(dst: machine.RCX, at: far, width: 4, signed: false),
+                machine.Arith(op: machine.Add, dst: machine.RCX, src: machine.R8),
+                machine.StoreAt(src: machine.RCX, at: near, width: 8),
+            ],
+            b"\x41\x8B\x49\x10\x4A\x01\x4C\xCE\x08",
+        ),
+        (
+            "mov r9, rdi; shr r9, 6; xor ecx, ecx; bts rcx, rdi; or qword ptr [rsi + 8*r9 + 8], rcx",
+            change_bit_ops(machine.Or, machine.R8, false),
+            b"\x49\x89\xF9\x49\xC1\xE9\x06\x31\xC9\x48\x0F\xAB\xF9\x4A\x09\x4C\xCE\x08",
+        ),
+        (
+            "mov r9, rdi; shr r9, 6; xor ecx, ecx; btc rcx, rdi; xor qword ptr [rsi + 8*r9 + 8], rcx",
+            change_bit_ops(machine.Xor, machine.R9, false),
+            b"\x49\x89\xF9\x49\xC1\xE9\x06\x31\xC9\x48\x0F\xBB\xF9\x4A\x31\x4C\xCE\x08",
+        ),
+        (
+            "mov r9, rdi; shr r9, 6; mov rcx, -1; btr rcx, rdi; and qword ptr [rsi + 8*r9 + 8], rcx",
+            change_bit_ops(machine.And, machine.R8, true),
+            b"\x49\x89\xF9\x49\xC1\xE9\x06\x48\xC7\xC1\xFF\xFF\xFF\xFF\x48\x0F\xB3\xF9\x4A\x21\x4C\xCE\x08",
+        ),
+    ]
+    for (name, ops, want) in view cases {
+        for v3 in [false, true] {
+            let p = word_sequence(clone(ops))
+            let code = code_of(result.unwrap(x86_64.encode_target(b, live, take p, 0, v3)))
+            assert(result.is_ok(direct_check.decode(code)), name)
+            assert(list.slice(code, 0, list.len(want)) == want, name)
+        }
+    }
+}
+
+// The words that a change leaves in memory, worked out by hand. A change made in place must use
+// the address, the count and the loaded words of the ops it stands for.
+@test
+fn x86_a_changed_word_and_what_is_read_after_it_stay_the_same() {
+    let b = rv_finish(load("graph v1\nvalues 1\nb0(v0):\n  return v0\n"))
+    let (_, _, take live) = result.unwrap(direct.native_selection(b))
+    let at = change_at(3)
+    let beside = machine.Sum(base: machine.RSI, index: machine.R9, shift: 3, offset: 16)
+    let named = machine.Sum(base: machine.RDX, index: machine.NO_REG, shift: 0, offset: 0)
+    let load = machine.LoadAt(dst: machine.R8, at: at, width: 8, signed: false)
+    let store = machine.StoreAt(src: machine.R8, at: at, width: 8)
+    let five = machine.ArithImm(op: machine.Add, dst: machine.R8, imm: 5)
+    let mut cases: List[
+        ChangeCase,
+    ] = [
+        ChangeCase(
+            name: "changed word read again",
+            ops: [load, five, store, br_move(machine.RAX, machine.R8)],
+            before: [(8216u64, 40u64)],
+            after: [(8216u64, 45u64)],
+            answer: 45,
+        ),
+        ChangeCase(
+            name: "word stored in between",
+            ops: [load, machine.StoreAt(src: machine.RDI, at: at, width: 8), five, store],
+            before: [(8216u64, 40u64)],
+            after: [(8216u64, 45u64)],
+            answer: 7,
+        ),
+        ChangeCase(
+            name: "index changed in between",
+            ops: [load, machine.ArithImm(op: machine.Add, dst: machine.R9, imm: 1), five, store],
+            before: [(8216u64, 40u64), (8224u64, 1u64)],
+            after: [(8216u64, 40u64), (8224u64, 45u64)],
+            answer: 7,
+        ),
+        ChangeCase(
+            name: "index is the loaded word",
+            ops: [
+                machine.LoadAt(dst: machine.R9, at: at, width: 8, signed: false),
+                machine.ArithImm(op: machine.Add, dst: machine.R9, imm: 1),
+                machine.StoreAt(src: machine.R9, at: at, width: 8),
+            ],
+            before: [(8216u64, 4u64), (8240u64, 9u64)],
+            after: [(8216u64, 4u64), (8240u64, 5u64)],
+            answer: 7,
+        ),
+        ChangeCase(
+            name: "added word loaded in between",
+            ops: [
+                load,
+                machine.LoadAt(dst: machine.RCX, at: beside, width: 4, signed: false),
+                machine.Arith(op: machine.Add, dst: machine.R8, src: machine.RCX),
+                store,
+            ],
+            before: [(8216u64, 40u64), (8224u64, 0x900000002u64)],
+            after: [(8216u64, 42u64), (8224u64, 0x900000002u64)],
+            answer: 7,
+        ),
+        ChangeCase(
+            name: "taken from the word loaded in between",
+            ops: [
+                load,
+                machine.LoadAt(dst: machine.RCX, at: beside, width: 8, signed: false),
+                machine.Arith(op: machine.Sub, dst: machine.RCX, src: machine.R8),
+                machine.StoreAt(src: machine.RCX, at: at, width: 8),
+            ],
+            before: [(8216u64, 40u64), (8224u64, 100u64)],
+            after: [(8216u64, 60u64), (8224u64, 100u64)],
+            answer: 7,
+        ),
+        ChangeCase(
+            name: "added word loaded into the index",
+            ops: [
+                load,
+                machine.LoadAt(dst: machine.R9, at: beside, width: 8, signed: false),
+                machine.Arith(op: machine.Add, dst: machine.R8, src: machine.R9),
+                store,
+            ],
+            before: [(8216u64, 40u64), (8224u64, 4u64), (8232u64, 1u64)],
+            after: [(8216u64, 40u64), (8224u64, 4u64), (8232u64, 44u64)],
+            answer: 7,
+        ),
+        ChangeCase(
+            name: "address read again",
+            ops: [
+                machine.Address(dst: machine.RDX, at: at),
+                load,
+                five,
+                machine.StoreAt(src: machine.R8, at: named, width: 8),
+                br_move(machine.RAX, machine.RDX),
+            ],
+            before: [(8216u64, 40u64)],
+            after: [(8216u64, 45u64)],
+            answer: 8216,
+        ),
+        ChangeCase(
+            name: "count is the loaded word",
+            ops: [
+                load,
+                machine.Imm(dst: machine.R11, bits: 1),
+                br_move(machine.RCX, machine.R8),
+                machine.Shift(op: machine.ShiftLeft, dst: machine.R11),
+                machine.Arith(op: machine.Or, dst: machine.R8, src: machine.R11),
+                store,
+            ],
+            before: [(8216u64, 68u64)],
+            after: [(8216u64, 84u64)],
+            answer: 7,
+        ),
+    ]
+    let full = 0x11223344FFFFFFFFu64
+    for (
+        width,
+        sum,
+    ) in [
+        (1u8, 0x11223344FFFFFF00u64),
+        (2u8, 0x11223344FFFF0000u64),
+        (4u8, 0x1122334400000000u64),
+        (8u8, 0x1122334500000000u64),
+    ] {
+        list.push(
+            mut cases,
+            ChangeCase(
+                name: "add one to \(width) bytes",
+                ops: change_ops(machine.Add, width, 1, at),
+                before: [(8216, full)],
+                after: [(8216, sum)],
+                answer: 7,
+            ),
+        )
+        // The carry is that of the whole word.
+        let mut ops = change_ops(machine.Add, width, 1, at)
+        list.push(mut ops, machine.SetBit(dst: machine.RAX, cond: machine.Below))
+        list.push(
+            mut ops,
+            machine.Extend(dst: machine.RAX, src: machine.RAX, width: 1, signed: false),
+        )
+        list.push(
+            mut cases,
+            ChangeCase(
+                name: "carry of \(width) bytes",
+                ops: take ops,
+                before: [(8216, full)],
+                after: [(8216, sum)],
+                answer: 0,
+            ),
+        )
+    }
+    for case in view cases {
+        let mut ops = clone(case.ops)
+        let mut answers = false
+        for o in view ops {
+            if let machine.Move(dst: machine.Reg(r), ..)
+                | machine.SetBit(dst: r, ..) = o && r == 0 {
+                answers = true
+            }
+        }
+        if !answers {
+            list.push(mut ops, br_move(machine.RAX, machine.RDI))
+        }
+        let p = word_sequence(take ops)
+        for v3 in [false, true] {
+            let code = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, v3)))
+            let mut regs = list.filled(16, 0u64)
+            regs[int.widen(machine.RSI)] = 8192
+            regs[int.widen(machine.R9)] = 2
+            regs[int.widen(machine.RDI)] = 7
+            let mut mem = change_mem(case.before)
+            let _ = row_exec(code, mut regs, mut mem)
+            assert(regs[0] == case.answer, case.name)
+            for (place, word) in case.after {
+                assert(copy_mem(mem, place) == word, "\(case.name) at \(place)")
+            }
+        }
+    }
+}
+
+// Bit `n` of a list of words is bit `n mod 64` of word `n / 64`, for any `n`.
+@test
+fn x86_a_bit_changed_in_memory_is_the_one_its_index_names() {
+    let b = rv_finish(load("graph v1\nvalues 1\nb0(v0):\n  return v0\n"))
+    let (_, _, take live) = result.unwrap(direct.native_selection(b))
+    for (
+        n,
+        place,
+        bit,
+    ) in [
+        (0u64, 8200u64, 0x1u64),
+        (31u64, 8200u64, 0x80000000u64),
+        (32u64, 8200u64, 0x100000000u64),
+        (63u64, 8200u64, 0x8000000000000000u64),
+        (64u64, 8208u64, 0x1u64),
+        (127u64, 8208u64, 0x8000000000000000u64),
+        (200u64, 8224u64, 0x100u64),
+        (4096u64, 8712u64, 0x1u64),
+    ] {
+        for (
+            o,
+            old,
+            new,
+        ) in [
+            (machine.Or, 0u64, bit),
+            (machine.Or, int.U64_MAX, int.U64_MAX),
+            (machine.And, int.U64_MAX, int.U64_MAX - bit),
+            (machine.And, 0u64, 0u64),
+            (machine.Xor, 0u64, bit),
+            (machine.Xor, bit, 0u64),
+        ] {
+            for (
+                word,
+                count_first,
+                v3,
+            ) in [
+                (machine.R8, false, false),
+                (machine.R8, true, true),
+                (machine.R9, false, true),
+                (machine.R9, true, false),
+            ] {
+                let mut ops = change_bit_ops(o, word, count_first)
+                list.push(mut ops, br_move(machine.RAX, machine.RDI))
+                let p = word_sequence(take ops)
+                let code = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, v3)))
+                let mut regs = list.filled(16, 0u64)
+                regs[int.widen(machine.RSI)] = 8192
+                regs[int.widen(machine.RDI)] = n
+                let mut mem = change_mem([(place, old)])
+                let _ = row_exec(code, mut regs, mut mem)
+                assert(regs[0] == n && map.len(mem) == 1)
+                assert(copy_mem(mem, place) == new, "bit \(n)")
+            }
+        }
+    }
+}
+
+// The registers and order that the compiler itself gives a changed word still make one change.
+@test
+fn x86_loops_that_change_a_word_of_a_list_change_it_in_memory() {
+    let marks =
+        #|fn f(mut words: List[u64], half: u64, start: u64, factor: u64) {
+        #|    let mut idx = start
+        #|    while idx < half {
+        #|        let w = idx >> 6u64
+        #|        words[w] = words[w] | (1u64 << (idx & 63u64))
+        #|        idx += factor
+        #|    }
+        #|}
+        #|
+    let counts =
+        #|fn f(mut count: List[u64], keys: List[u64]) {
+        #|    for i in 0u64 .. list.len(keys) {
+        #|        let k = keys[i]
+        #|        count[k] = int.wrapping_add(count[k], 1)
+        #|    }
+        #|}
+        #|
+    let sums =
+        #|fn f(mut sum: List[u64], keys: List[u64], more: List[u64]) {
+        #|    for i in 0u64 .. list.len(keys) {
+        #|        let k = keys[i]
+        #|        sum[k] = int.wrapping_add(sum[k], more[i])
+        #|    }
+        #|}
+        #|
+    for (
+        name,
+        src,
+        opcode,
+    ) in [("marks", marks, 0x09u8), ("counts", counts, 0x83u8), ("sums", sums, 0x01u8)] {
+        let code = code_of(re_compiled(lowered_first_body(src)))
+        let mut indexed = false
+        for ins in decoded(code) {
+            let i = ins.at
+            if code[i] & 0xF8 == 0x48 && code[i + 1] == opcode && code[i + 2] & 0xC7 == 0x04 {
+                indexed = true
+            }
+        }
+        assert(indexed, name)
+    }
+}
+
+// A checked sum that does not fit leaves the word in memory as it was.
+@test
+fn x86_a_checked_sum_in_memory_fails_before_its_store() {
+    let b = rv_finish(load("graph v1\nvalues 1\nb0(v0):\n  return v0\n"))
+    let (_, _, take live) = result.unwrap(direct.native_selection(b))
+    let at = change_at(3)
+    for sum in [
+        machine.ArithImm(op: machine.Add, dst: machine.R8, imm: 2),
+        machine.Arith(op: machine.Add, dst: machine.R8, src: machine.RDI),
+    ] {
+        let mut p = word_sequence([
+            machine.LoadAt(dst: machine.R8, at: at, width: 8, signed: false),
+            sum,
+            machine.Branch(cond: machine.Below, to: 2),
+            machine.StoreAt(src: machine.R8, at: at, width: 8),
+            machine.Imm(dst: machine.RAX, bits: 0),
+        ])
+        ir.truncate(mut p.blocks, 2)
+        list.push(
+            mut p.blocks,
+            machine.MBlock(
+                kind: machine.Body(block: 1),
+                ops: [
+                    machine.Imm(dst: machine.RAX, bits: 1),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        )
+        for v3 in [false, true] {
+            let code = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, v3)))
+            for (
+                old,
+                new,
+                failed,
+            ) in [
+                (40u64, 42u64, 0u64),
+                (int.U64_MAX - 2, int.U64_MAX, 0u64),
+                (int.U64_MAX - 1, int.U64_MAX - 1, 1u64),
+            ] {
+                let mut regs = list.filled(16, 0u64)
+                regs[int.widen(machine.RSI)] = 8192
+                regs[int.widen(machine.R9)] = 2
+                regs[int.widen(machine.RDI)] = 2
+                let mut mem = change_mem([(8216u64, old)])
+                let _ = row_exec(code, mut regs, mut mem)
+                assert(copy_mem(mem, 8216) == new && regs[0] == failed)
             }
         }
     }

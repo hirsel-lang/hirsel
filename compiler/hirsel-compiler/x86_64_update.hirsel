@@ -1,0 +1,281 @@
+// Words changed where they are: one instruction in place of a load, an operation and a store.
+
+type Place: key = FrameWord(u64) | Memory(machine.Sum)
+
+type WordAccess {
+    reg: u8,
+    at: Place,
+    width: u8,
+    op: machine.Op,
+    end: u64,
+}
+
+// `ByWord` first makes the word in `src` with op `load`, when there is one. `ByBit` makes its mask
+// in `mask`, one of the update's `dead`, where `opcode` puts bit `count` mod 64 into no bits or takes it from all of them.
+type Change =
+    ByConstant(op: machine.ArithOp, imm: i32)
+    | ByWord(op: machine.ArithOp, src: u8, load: Option[machine.Op])
+    | ByBit(op: machine.ArithOp, opcode: u8, count: u8, mask: u8)
+
+// It stands for the ops before `end` and leaves other words than they do in the registers `dead`.
+type Update {
+    end: u64,
+    at: Place,
+    width: u8,
+    change: Change,
+    dead: u64,
+}
+
+fn place_regs(at: Place) -> u64 {
+    match at {
+        FrameWord(_) => 0,
+        Memory(x) => sum_regs(x),
+    }
+}
+
+// The load into a register, or the store of one, that starts at op `j`.
+fn word_access(ops: List[machine.Op], j: u64, loads: bool) -> Option[WordAccess] {
+    if j >= list.len(ops) {
+        return None
+    }
+    let mut o = ops[j]
+    let mut end = j + 1
+    if let machine.Field(base: b, offset: off) = o {
+        let k = past(ops, end)
+        if k >= list.len(ops) {
+            return None
+        }
+        let x = machine.Sum(base: b, index: machine.NO_REG, shift: 0, offset: int.try_narrow(off)?)
+        o = access_at(ops[k], x)?
+        end = k + 1
+    }
+    let (reg, at, width) = if let machine.LoadAt(dst: r, at: x, width: w, ..) = o && loads {
+        (r, Memory(x), w)
+    } else if let machine.StoreAt(src: r, at: x, width: w) = o && !loads {
+        (r, Memory(x), w)
+    } else if let machine.Move(dst: machine.Reg(r), src: machine.Slot(off)) = o && loads {
+        (r, FrameWord(off), 8u8)
+    } else if let machine.Move(dst: machine.Slot(off), src: machine.Reg(r)) = o && !loads {
+        (r, FrameWord(off), 8u8)
+    } else {
+        return None
+    }
+    if reg >= 16 {
+        return None
+    }
+    Some(WordAccess(reg: reg, at: at, width: width, op: o, end: end))
+}
+
+// `at` with the sum that `named` puts in a register in place of that register.
+fn named_place(at: Place, named: Option[(u8, machine.Sum)]) -> Option[Place] {
+    if let Some((d, x)) = named && place_regs(at) & reg_bit(d) != 0 {
+        if let Memory(y) = at && y.base == d && y.index == machine.NO_REG {
+            return Some(Memory(shifted(x, int.widen(y.offset))?))
+        }
+        return None
+    }
+    Some(at)
+}
+
+// The change of one bit that starts at op `j`, or at the copy of its count into rcx, and the
+// register that has the count.
+fn bit_change(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[(PutBit, u8)] {
+    if let Some(s) = count_copy(ops, j) {
+        let k = past(ops, j + 1)
+        if k >= list.len(ops) {
+            return None
+        }
+        let t = put_bit(p, ops, k)?
+        return if t.count == machine.RCX && t.src != machine.RCX && t.dst != machine.RCX {
+            Some((t, s))
+        } else {
+            None
+        }
+    }
+    let t = put_bit(p, ops, j)?
+    Some((t, t.count))
+}
+
+// The change that starts at op `j` with a load, or with the address that the load or the store
+// uses. A change by a register needs an index: some processors keep the word last stored at a
+// fixed distance from a register at hand, but not for the memory operand of such a change.
+// One bit costs more this way on Golden Cove (+17% cycles on the sieve), and is kept for its gain on Zen.
+fn find_update(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Update] {
+    let mut from = j
+    let mut named: Option[(u8, machine.Sum)] = None
+    let mut unmade = 0u64
+    if let machine.Address(dst: d, at: x) = ops[j] {
+        if x.index == machine.RSP || x.index == machine.NO_REG && x.base == machine.NO_REG {
+            return None
+        }
+        named = Some((d, x))
+        unmade = reg_bit(d)
+        from = past(ops, j + 1)
+    }
+    let load = word_access(ops, from, true)?
+    let at = named_place(load.at, named)?
+    let r = load.reg
+    if unmade & reg_bit(r) != 0 {
+        return None
+    }
+    let indexed = if let Memory(x) = at {
+        x.index != machine.NO_REG
+    } else {
+        false
+    }
+    unmade = unmade | reg_bit(r)
+    let mut written = reg_bit(r)
+    let mut result = r
+    let mut k = past(ops, load.end)
+    if k >= list.len(ops) {
+        return None
+    }
+    let change = if let machine.ArithImm(op: o, dst: d, imm: n) = ops[k] {
+        let n: i32 = match load.width {
+            1 => int.widen(int.truncate::[i32, i8](n)),
+            2 => int.widen(int.truncate::[i32, i16](n)),
+            _ => n,
+        }
+        // Two-byte constants stall the decoder.
+        if d != r || o == machine.Mul || load.width == 2 && !short_imm(n) {
+            return None
+        }
+        if load.width != 8 && !flags_dead(ops, k) {
+            return None
+        }
+        ByConstant(op: o, imm: n)
+    } else if !indexed || load.width < 4 {
+        return None
+    } else if let Some((t, count)) = bit_change(p, ops, k) {
+        if t.src != r || (unmade | reg_bit(t.dst)) & reg_bit(count) != 0 {
+            return None
+        }
+        let o = match t.opcode {
+            0xAB => machine.Or,
+            0xBB => machine.Xor,
+            _ => machine.And,
+        }
+        result = t.dst
+        written = written | t.dead | reg_bit(t.dst)
+        if count != t.count {
+            written = written | reg_bit(t.count)
+        }
+        k = t.end - 1
+        let free = (unmade | written) & ~(place_regs(at) | reg_bit(count))
+        if free == 0 {
+            return None
+        }
+        ByBit(op: o, opcode: t.opcode, count: count, mask: int.truncate(int.trailing_zeros(free)))
+    } else {
+        let mut made: Option[machine.Op] = None
+        if let Some(other) = word_access(ops, k, true) {
+            if place_regs(other.at) & unmade != 0 || reg_bit(other.reg) & unmade != 0 {
+                return None
+            }
+            written = written | reg_bit(other.reg)
+            made = Some(other.op)
+            k = past(ops, other.end)
+            if k >= list.len(ops) {
+                return None
+            }
+        }
+        let machine.Arith(op: o, dst: d, src: s) = ops[k] else {
+            return None
+        }
+        let by = if d == r {
+            s
+        } else if s == r && o != machine.Sub {
+            d
+        } else {
+            return None
+        }
+        if o == machine.Mul
+            || reg_bit(by) & unmade != 0
+            || option.is_some(made) && written & reg_bit(by) == 0
+            || load.width != 8 && !flags_dead(ops, k) {
+            return None
+        }
+        result = d
+        written = written | reg_bit(d)
+        ByWord(op: o, src: by, load: made)
+    }
+    let store = word_access(ops, past(ops, k + 1), false)?
+    if store.reg != result
+        || store.width != load.width
+        || place_regs(store.at) & written != 0
+        || named_place(store.at, named)? != at {
+        return None
+    }
+    let dead = if let ByWord(..) = change {
+        // The word read in between comes before the address is.
+        if written & ~reg_bit(r) & place_regs(at) != 0 {
+            return None
+        }
+        unmade | reg_bit(result)
+    } else {
+        unmade | written
+    }
+    Some(Update(end: store.end, at: at, width: load.width, change: change, dead: dead))
+}
+
+fn change_op(mut a: Asm, at: At, opcode: u8, reg: u8, t: Update) -> Result[(), EncodeFault] {
+    match t.at {
+        FrameWord(off) => frame_op(mut a, at, opcode, reg, off),
+        Memory(x) => sum_op(mut a, (t.width == 2, t.width == 8, [opcode]), reg, x),
+    }
+}
+
+// Make the change that starts at op `j`, and return the op after it.
+fn memory_update(
+    mut a: Asm,
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    limit: u64,
+) -> Result[Option[u64], EncodeFault] {
+    let Some(t) = find_update(p, p.blocks[i].ops, j) else {
+        return Ok(None)
+    }
+    if t.end > limit {
+        return Ok(None)
+    }
+    if list.is_empty(ins) {
+        find_live_ins(p, mut ins, mut scratch)
+    }
+    if live_at(p, ins, mut scratch.tail, i, t.end) & t.dead != 0 {
+        return Ok(None)
+    }
+    let at = At(block: i, op: j)
+    match t.change {
+        ByConstant(op: o, imm: n) => {
+            let opcode: u8 = if t.width == 1 {
+                0x80
+            } else if short_imm(n) {
+                0x83
+            } else {
+                0x81
+            }
+            change_op(mut a, at, opcode, memory_opcode(o) >> 3, t)?
+            immediate(mut a, n)?
+        }
+        ByWord(op: o, src: s, load: load) => {
+            if let Some(made) = load {
+                op(mut a, p, at, made)?
+            }
+            change_op(mut a, at, memory_opcode(o) - 2, s, t)?
+        }
+        ByBit(op: o, opcode: opcode, count: count, mask: m) => {
+            if o == machine.And {
+                low_op(mut a, [0xC7], 0, m, true, false)?
+                le32(mut a, 0xFFFFFFFF)?
+            } else {
+                low_op(mut a, [0x31], m, m, false, false)?
+            }
+            low_op(mut a, [0x0F, opcode], count, m, true, false)?
+            change_op(mut a, at, memory_opcode(o) - 2, m, t)?
+        }
+    }
+    Ok(Some(t.end))
+}
