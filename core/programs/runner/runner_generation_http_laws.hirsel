@@ -153,6 +153,24 @@ fn http_switch_new_fallback(
     path: String,
     _report: Stderr,
 ) -> Result[std.http.Response, std.http.HandlerError] waits {
+    if std.http.path(req) == b"/large.bin" {
+        let mut name = string.from(path)
+        string.push(mut name, "/large.bin")
+        let known = result.unwrap(std.dir.stat(dir, name))
+        return std.http.response_file(
+            200u16,
+            std.http_writer.FileSpan(
+                root: dir,
+                path: take name,
+                size: known.size,
+                modified_ns: known.modified_ns,
+                inode: known.inode,
+                offset: 0u64,
+                length: known.size,
+                edits: InPlace,
+            ),
+        )
+    }
     if std.http.path(req) != b"/page.html" {
         return std.http.response(404u16, b"", false)
     }
@@ -395,6 +413,19 @@ type HttpSwitchHold =
     | QuietEvents
     | OwedEvents
     | RemovedFeed
+    | RetiredReplies
+
+// More than the socket buffers of both ends hold, so an unread reply stays unfinished.
+const HTTP_SWITCH_LARGE: u64 = 16777216u64
+
+const HTTP_SWITCH_DRAIN_MS: u64 = 1500u64
+
+const HTTP_SWITCH_WRITE_MS: u64 = 8000u64
+
+type HttpSwitchRetired {
+    reply: Bytes,
+    ended_ms: u64,
+}
 
 type HttpSwitchSeen {
     before: HttpLawReply,
@@ -406,6 +437,7 @@ type HttpSwitchSeen {
     streamed: Option[HttpSwitchStream],
     after_raw: Bytes,
     heard: Option[HttpSwitchHeard],
+    retired: Option[HttpSwitchRetired],
 }
 
 fn http_switch_seen(when: String, reply: HttpLawReply) -> String {
@@ -481,6 +513,11 @@ fn http_switch_law(
         PublisherGenerations[TriggerContext, TriggerLawTables],
     ) = channel.new(1u64)
     let (made_to, made): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let mut http = app_http_law_http()
+    if let RetiredReplies = hold {
+        http.drain_ms = HTTP_SWITCH_DRAIN_MS
+        http.write_ms = HTTP_SWITCH_WRITE_MS
+    }
     let app: PlaceHttp[
         TriggerContext,
         TriggerLawTables,
@@ -491,7 +528,7 @@ fn http_switch_law(
             app: HttpApp(seed: take made_to, connect: http_switch_connect, drive: None),
             managed: list.new(),
             fallback: Some(HttpFallback(dir: d, path: "site", respond: None)),
-            http: app_http_law_http(),
+            http: take http,
             relay: RelayConfig(
                 http_max: 4u64,
                 sends_max: 4u64,
@@ -859,7 +896,7 @@ fn http_switch_law(
             let (take input, take output) = http_switch_open(n, c, mut front, "GET", "/events")
             Some((take input, take output))
         },
-        QuietEvents | RemovedFeed => None,
+        QuietEvents | RemovedFeed | RetiredReplies => None,
         OwedEvents => {
             // The Head runs nothing between the verdict and the publication, so this call
             // stays owed while its session's generation is replaced.
@@ -894,7 +931,8 @@ fn http_switch_law(
                 | runner.EarlyState
                 | runner.QuietEvents
                 | runner.OwedEvents
-                | runner.RemovedFeed => http_switch_send(
+                | runner.RemovedFeed
+                | runner.RetiredReplies => http_switch_send(
                 c,
                 mut request_out,
                 http_switch_get_request("/value"),
@@ -923,7 +961,8 @@ fn http_switch_law(
                 | runner.EarlyState
                 | runner.QuietEvents
                 | runner.OwedEvents
-                | runner.RemovedFeed => {
+                | runner.RemovedFeed
+                | runner.RetiredReplies => {
                 holding = Some(http_switch_reply(c, take input))
             },
         }
@@ -980,7 +1019,34 @@ fn http_switch_law(
         let _ = (take sr, take sw, take sb)
         released = http_switch_released::[TriggerContext](c, old_handle)
     }
-    let _ = std.task.cancel_join(take serving)
+    let mut retired_seen: Option[HttpSwitchRetired] = None
+    if let RetiredReplies = hold {
+        let mut large: Bytes = list.with_capacity(HTTP_SWITCH_LARGE)
+        for _ in 0u64 .. HTTP_SWITCH_LARGE {
+            list.push(mut large, b'x')
+        }
+        let mut file = result.unwrap(host.open(d, "site/large.bin", CreateNew))
+        result.unwrap(host.write(mut file, large))
+        let _ = host.close(take file)
+        let (take read_in, take read_out, take read_seen) = http_switch_large(n, c, mut front)
+        let unread = http_switch_large(n, c, mut front)
+        // As when the Head is halted: serving retires with no deadline sent to the server.
+        let stopped = host.mono_ns(c)
+        raise_order(orders, false, false, false, true)
+        result.unwrap(channel.send(serve_to, ServeWake))
+        std.clock.sleep_ns(c, 200000000u64)
+        let mut reading = take read_in
+        let mut reply = take read_seen
+        http_switch_stream(c, mut reading, mut reply, None, 4000u64)
+        let _ = std.task.join(take serving)
+        retired_seen = Some(HttpSwitchRetired(
+            reply: clone(reply.sent),
+            ended_ms: (host.mono_ns(c) - stopped) / 1000000u64,
+        ))
+        let _ = (take reading, take read_out, take unread)
+    } else {
+        let _ = std.task.cancel_join(take serving)
+    }
     let _ = (take front, take wire_owner)
     order_head(orders, head_to, false, true, false)
     loop {
@@ -1043,6 +1109,7 @@ fn http_switch_law(
         streamed: take streamed,
         after_raw: take after_raw,
         heard: take heard,
+        retired: take retired_seen,
     )
 }
 
@@ -1131,6 +1198,24 @@ fn switched_http_serves_route_only_successor_binds(
         return Error(http_switch_seen("after the switch", after))
     }
     Ok(())
+}
+
+// Asks for the large file and reads until its reply has begun.
+fn http_switch_large(
+    n: Net,
+    c: Clock,
+    mut front: HttpSwitchFront,
+) -> (ReadHalf, WriteHalf, HttpSwitchStream) waits {
+    let (take input, take output) = http_switch_open(n, c, mut front, "GET", "/large.bin")
+    let mut request_out = take output
+    http_switch_send(c, mut request_out, http_switch_get_request("/large.bin"))
+    let mut reading = take input
+    let mut seen = HttpSwitchStream(sent: list.new(), closed: false)
+    http_switch_stream(c, mut reading, mut seen, Some(b"\r\n\r\nx"), 4000u64)
+    if seen.closed || !http_switch_has(seen.sent, b"\r\n\r\nx") {
+        fail("the large reply did not begin before serving retired")
+    }
+    (take reading, take request_out, take seen)
 }
 
 fn http_switch_held_seen(seen: HttpSwitchSeen, body: Bytes) -> Result[(), String] {
@@ -1270,6 +1355,35 @@ fn http_switch_stopped_seen(seen: HttpSwitchSeen, end: Bytes) -> Result[(), Stri
     }
     if seen.after.status != 200u16 || seen.after.body != b"\"2\"" {
         return Error(http_switch_seen("after the switch", seen.after))
+    }
+    Ok(())
+}
+
+// Serving can retire before anyone has given the HTTP server a deadline. A reply that has
+// begun still arrives whole, and one that nobody reads ends with the drain time.
+@test
+fn retired_http_finishes_begun_replies(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    n: Net,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let seen = http_switch_law(d, c, r, n, tasks, trace_sink, false, "/value", RetiredReplies)
+    let Some(retired) = view seen.retired else {
+        return Error(string.from("serving did not retire"))
+    }
+    let mut parsed = std.http1.head()
+    if std.http1.response(retired.reply, mut parsed) != Complete {
+        return Error(string.from("the begun reply lost its head"))
+    }
+    let body = list.len(retired.reply) - parsed.end
+    if body != HTTP_SWITCH_LARGE {
+        return Error("the begun reply was cut after \(body) of \(HTTP_SWITCH_LARGE) bytes")
+    }
+    if retired.ended_ms >= HTTP_SWITCH_WRITE_MS / 2u64 {
+        return Error("an unread reply held serving for \(retired.ended_ms) ms")
     }
     Ok(())
 }
