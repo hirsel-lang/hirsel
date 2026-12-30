@@ -1529,3 +1529,166 @@ fn chunk_extension_simd_run_and_limit_boundaries() {
         },
     )
 }
+
+// Verifies SWAR "chunked" matching, SIMD-16 OWS skip, SIMD-32/16 + LUT token scans,
+// and SIMD-32/16 quoted-string scans in transfer_framing across every lane boundary.
+@test
+fn transfer_framing_swar_and_simd_boundaries() {
+    // 1. Standalone 7-byte "chunked" fast path (mixed case) and single-byte near-misses.
+    for good in [
+        b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"POST / HTTP/1.1\r\nTransfer-Encoding: CHUNKED\r\n\r\n",
+        b"POST / HTTP/1.1\r\nTransfer-Encoding: cHuNkEd\r\n\r\n",
+    ] {
+        assert(frame_case(good, 99, Ok(Chunked)))
+    }
+    let base_chunked = b"chunked"
+    for pos in 0u64 .. 7 {
+        let mut req: Bytes = list.with_capacity(64)
+        list.append(mut req, b"POST / HTTP/1.1\r\nTransfer-Encoding: ")
+        let mut tok = std.http.copy_bytes(base_chunked)
+        tok[pos] = if tok[pos] == b'x' {
+            b'z'
+        } else {
+            b'x'
+        }
+        list.append(mut req, tok)
+        list.append(mut req, b"\r\n\r\n")
+        assert(frame_case(req, 99, refused(501)))
+    }
+    // Repeated standalone chunked across two headers must still be refused 400 (second header
+    // must NOT take the !chunked fast path).
+    assert(frame_case(
+        b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: CHUNKED\r\n\r\n",
+        99,
+        refused(400),
+    ))
+
+    // 2. SIMD-16 OWS runs (15, 16, 17, 32, 33 bytes of mixed ' ' / '\t') around separators.
+    for ows_len in [1u64, 15u64, 16u64, 17u64, 32u64, 33u64] {
+        let mut req: Bytes = list.with_capacity(256)
+        list.append(mut req, b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip")
+        for i in 0u64 .. ows_len {
+            list.push(
+                mut req,
+                if i % 2 == 0 {
+                    b' '
+                } else {
+                    b'\t'
+                },
+            )
+        }
+        list.push(mut req, b',')
+        for i in 0u64 .. ows_len {
+            list.push(
+                mut req,
+                if i % 2 == 0 {
+                    b'\t'
+                } else {
+                    b' '
+                },
+            )
+        }
+        list.append(mut req, b"chunked\r\n\r\n")
+        assert(frame_case(req, 99, refused(501)))
+    }
+
+    // 3. SIMD-32 / SIMD-16 + TRANSFER_TOKEN_MAP LUT boundaries (len 15..48, special tchars, bad chars).
+    for tok_len in [15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 48u64] {
+        let mut req: Bytes = list.with_capacity(256)
+        list.append(mut req, b"POST / HTTP/1.1\r\nTransfer-Encoding: ")
+        for i in 0u64 .. tok_len {
+            list.push(
+                mut req,
+                if i % 7 == 0 {
+                    b'-'
+                } else {
+                    b'a' + int.truncate(i % 26)
+                },
+            )
+        }
+        list.append(mut req, b";p!#$%&'*+.^_`|~=v!#$%&'*+.^_`|~, chunked\r\n\r\n")
+        assert(frame_case(req, 99, refused(501)))
+
+        // Non-alphanumeric valid tchar inside SIMD-32/16 block (positions 0, mid, tok_len - 1).
+        for pos in [0u64, tok_len / 2, tok_len - 1] {
+            let mut req_t: Bytes = list.with_capacity(256)
+            list.append(mut req_t, b"POST / HTTP/1.1\r\nTransfer-Encoding: ")
+            let start = list.len(req_t)
+            for i in 0u64 .. tok_len {
+                list.push(mut req_t, b'a' + int.truncate(i % 26))
+            }
+            req_t[start + pos] = b'+'
+            list.append(mut req_t, b", chunked\r\n\r\n")
+            assert(frame_case(req_t, 99, refused(501)))
+
+            // Invalid separator inside SIMD-32/16 block must return 400 (not 501).
+            let mut req_bad: Bytes = list.with_capacity(256)
+            list.append(mut req_bad, b"POST / HTTP/1.1\r\nTransfer-Encoding: ")
+            let bstart = list.len(req_bad)
+            for i in 0u64 .. tok_len {
+                list.push(mut req_bad, b'a' + int.truncate(i % 26))
+            }
+            req_bad[bstart + pos] = b'/'
+            list.append(mut req_bad, b", chunked\r\n\r\n")
+            assert(frame_case(req_bad, 99, refused(400)))
+        }
+    }
+
+    // 4. SIMD-32 / SIMD-16 quoted-string scans (len 0, 15, 16, 17, 31, 32, 33, 65):
+    //    printable ASCII, embedded \t, obs-text (>= 0x80), escaped \" and \\, and DEL/CTL refusal.
+    for qlen in [0u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 65u64] {
+        let mut req: Bytes = list.with_capacity(256)
+        list.append(mut req, b"POST / HTTP/1.1\r\nTransfer-Encoding: br;q=\"")
+        for i in 0u64 .. qlen {
+            list.push(mut req, b'A' + int.truncate(i % 26))
+        }
+        list.append(mut req, b"\\\"\t\\\t\x80\xff\\\\\", chunked\r\n\r\n")
+        assert(frame_case(req, 99, refused(501)))
+    }
+    // Embedded tab & obs-text inside 32-byte SIMD window stay valid (501 unknown coding).
+    assert(frame_case(
+        b"POST / HTTP/1.1\r\nTransfer-Encoding: br;q=\"0123456789abcdef\t0123456789abcdef\xc3\xa9\", chunked\r\n\r\n",
+        99,
+        refused(501),
+    ))
+    // Unterminated quote or trailing backslash at end of 32-byte window must refuse 400.
+    assert(frame_case(
+        b"POST / HTTP/1.1\r\nTransfer-Encoding: br;q=\"0123456789abcdef0123456789abcdef\\\r\n\r\n",
+        99,
+        refused(400),
+    ))
+    // Direct transfer_framing test: control bytes (0x00, 0x1f, 0x7f) inside 32-byte and 16-byte
+    // SIMD quoted-string runs must be caught by transfer_quote_run_end and refused with 400.
+    let clean_q =
+        b"POST / HTTP/1.1\r\nTransfer-Encoding: br;q=\"0123456789abcdef0123456789abcdef0123456789abcdef\", chunked\r\n\r\n"
+    let mut h_q = std.http1.head()
+    assert(std.http1.request(clean_q, mut h_q) == Complete)
+    assert(std.http_connection_fields.transfer_framing(clean_q, view h_q, 1u64) == refused(501))
+    let q_start = h_q.fields[0].value.start + 6
+    for bad_byte in [0u8, 0x1fu8, 0x7fu8] {
+        for offset in [0u64, 15u64, 16u64, 31u64, 32u64, 47u64] {
+            let mut dirty = std.http.copy_bytes(clean_q)
+            dirty[q_start + offset] = bad_byte
+            assert(
+                std.http_connection_fields.transfer_framing(dirty, view h_q, 1u64) == refused(400),
+            )
+        }
+    }
+
+    // 5. Zero-allocation verification on SIMD transfer-framing scan.
+    let te_raw =
+        b"POST / HTTP/1.1\r\nTransfer-Encoding: custom-encoding-0123456789abcdef;param=\"0123456789abcdef0123456789abcdef\\\"ok\",                chunked\r\n\r\n"
+    let mut h_zero = std.http1.head()
+    assert(std.http1.request(te_raw, mut h_zero) == Complete)
+    let zero_alloc = bound bytes 0 {
+        std.http.framing(te_raw, view h_zero, 99) == refused(501)
+    }
+    assert(
+        if let Ok(true) = zero_alloc {
+            true
+        } else {
+            false
+        },
+    )
+}

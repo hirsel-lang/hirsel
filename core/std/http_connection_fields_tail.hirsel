@@ -1,9 +1,12 @@
 pub fn valid_field(name: Bytes, value: Bytes) -> bool noalloc {
-    if !http1.valid_field(name, value) {
+    let vn = list.len(value)
+    if vn != 0 && (value[0] <= 32 || value[vn - 1] <= 32) {
         return false
     }
-    let n = list.len(value)
-    n == 0 || value[0] > 32 && value[n - 1] > 32
+    if valid_field_fast(name, value) {
+        return true
+    }
+    http1.valid_field(name, value)
 }
 
 pub type RequestField: key =
@@ -63,6 +66,22 @@ pub fn field_value(c: u8) -> bool noalloc {
 
 fn transfer_ows_end(b: Bytes, start: u64, end: u64) -> u64 noalloc {
     let mut at = start
+    if at < end && !whitespace(b[at]) {
+        return at
+    }
+    if end - at >= 16 {
+        let sp16: Simd[u8, 16] = simd.splat(b' ')
+        let tab16: Simd[u8, 16] = simd.splat(b'\t')
+        while end - at >= 16 {
+            let chunk: Simd[u8, 16] = list.lanes(b, at)
+            let ws = simd.eq(chunk, sp16) | simd.eq(chunk, tab16)
+            let stop = simd.bitmask(ws) ^ 0xffffu64
+            if stop != 0 {
+                return at + int.widen(int.trailing_zeros(stop))
+            }
+            at += 16
+        }
+    }
     while at < end && whitespace(b[at]) {
         at += 1
     }
@@ -71,7 +90,49 @@ fn transfer_ows_end(b: Bytes, start: u64, end: u64) -> u64 noalloc {
 
 fn transfer_token_end(b: Bytes, start: u64, end: u64) -> u64 noalloc {
     let mut at = start
-    while at < end && http1.token(b[at]) {
+    if end - at >= 32 {
+        let a32: Simd[u8, 32] = simd.splat(b'a')
+        let alpha_span32: Simd[u8, 32] = simd.splat(26)
+        let zero32: Simd[u8, 32] = simd.splat(b'0')
+        let digit_span32: Simd[u8, 32] = simd.splat(10)
+        let lower32: Simd[u8, 32] = simd.splat(0x20)
+        let hyphen32: Simd[u8, 32] = simd.splat(b'-')
+        let under32: Simd[u8, 32] = simd.splat(b'_')
+        while end - at >= 32 {
+            let chunk: Simd[u8, 32] = list.lanes(b, at)
+            let alpha = simd.lt(simd.wrapping_sub(chunk | lower32, a32), alpha_span32)
+            let digit = simd.lt(simd.wrapping_sub(chunk, zero32), digit_span32)
+            let fast = alpha | digit | simd.eq(chunk, hyphen32) | simd.eq(chunk, under32)
+            let stop = simd.bitmask(fast) ^ 0xffffffffu64
+            if stop != 0 {
+                at += int.widen(int.trailing_zeros(stop))
+                break
+            }
+            at += 32
+        }
+    }
+    if end - at >= 16 {
+        let a16: Simd[u8, 16] = simd.splat(b'a')
+        let alpha_span16: Simd[u8, 16] = simd.splat(26)
+        let zero16: Simd[u8, 16] = simd.splat(b'0')
+        let digit_span16: Simd[u8, 16] = simd.splat(10)
+        let lower16: Simd[u8, 16] = simd.splat(0x20)
+        let hyphen16: Simd[u8, 16] = simd.splat(b'-')
+        let under16: Simd[u8, 16] = simd.splat(b'_')
+        while end - at >= 16 {
+            let chunk: Simd[u8, 16] = list.lanes(b, at)
+            let alpha = simd.lt(simd.wrapping_sub(chunk | lower16, a16), alpha_span16)
+            let digit = simd.lt(simd.wrapping_sub(chunk, zero16), digit_span16)
+            let fast = alpha | digit | simd.eq(chunk, hyphen16) | simd.eq(chunk, under16)
+            let stop = simd.bitmask(fast) ^ 0xffffu64
+            if stop != 0 {
+                at += int.widen(int.trailing_zeros(stop))
+                break
+            }
+            at += 16
+        }
+    }
+    while at < end && TRANSFER_TOKEN_MAP[b[at]] != 0 {
         at += 1
     }
     at
@@ -90,6 +151,10 @@ fn transfer_value_end(b: Bytes, start: u64, end: u64) -> Result[u64, http.BodyEr
     }
     let mut at = start + 1
     while at < end {
+        at = transfer_quote_run_end(b, at, end)
+        if at == end {
+            break
+        }
         let c = b[at]
         at += 1
         if c == b'"' {
@@ -134,6 +199,10 @@ pub fn transfer_framing(
     let mut unknown = false
     let mut next = http1.FieldCursor(index: 63, offset: 0)
     while let Some(value) = next_marked(b, h, mut remaining, mut next, b"transfer-encoding") {
+        if !chunked && value.end - value.start == 7 && is_chunked_7(b, value.start) {
+            chunked = true
+            continue
+        }
         let mut at = value.start
         loop {
             let start = transfer_ows_end(b, at, value.end)
@@ -141,7 +210,7 @@ pub fn transfer_framing(
             if chunked || start == end {
                 return Error(http.BodyError(status: 400, close: true))
             }
-            chunked = http1.equal_ascii(list.slice(b, start, end), string.as_bytes("chunked"))
+            chunked = end - start == 7 && is_chunked_7(b, start)
             unknown = unknown || !chunked
             at = transfer_ows_end(b, end, value.end)
             if at < value.end && b[at] == b';' {
@@ -296,7 +365,7 @@ pkg fn judge_field(
         ExpectField => {
             if r.expect
                 || version == 0
-                || !http1.equal_ascii(part(b, value), string.as_bytes("100-continue")) {
+                || !(value.end - value.start == 12 && is_100_continue_12(b, value.start)) {
                 refuse(mut r, 417)
             }
             r.expect = true
@@ -370,8 +439,13 @@ pub fn request_policy(b: Bytes, h: View[http1.Head]) -> Result[RequestHead, u16]
         if b[colon] != b':' || end - colon < 3 || b[colon + 1] != b'/' || b[colon + 2] != b'/' {
             return Error(501)
         }
-        let scheme = list.slice(b, start, colon)
-        if !http1.equal_ascii_lower(scheme, b"http") && !http1.equal_ascii_lower(scheme, b"https") {
+        let scheme_len = colon - start
+        if !(
+            scheme_len == 4 && eq32(b, start, PAT_HTTP_SCHEME)
+                || scheme_len == 5
+                    && eq32(b, start, PAT_HTTP_SCHEME)
+                    && ((b[start + 4] ^ b's') & 0xdfu8) == 0
+        ) {
             return Error(400)
         }
         let host_start = colon + 3
@@ -528,4 +602,202 @@ pkg fn response_metadata(
         length,
         keep,
     ))
+}
+
+const PAT_CHUNKED: Swar2 = swar2(b"chunked", 4, 3, 4)
+
+const PAT_100_CONTINUE: Swar2 = swar2(b"100-continue", 8, 4, 8)
+
+const PAT_HTTP_SCHEME: Swar = swar(b"http", 0, 4)
+
+const FIELD_HIGH_BITS: u64 = 0x8080808080808080
+
+fn transfer_token_map() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 256 {
+        if http1.token(int.truncate(i)) {
+            map[i] = 1
+        }
+    }
+    map
+}
+
+const TRANSFER_TOKEN_MAP: Inline[u8, 256] = transfer_token_map()
+
+fn is_chunked_7(b: Bytes, at: u64) -> bool noalloc {
+    let w0: u64 = int.widen(list.word_le::[u32](b, at))
+    let w1: u64 = int.widen(list.word_le::[u32](b, at + 3))
+    (
+        ((w0 ^ PAT_CHUNKED.a.word) & PAT_CHUNKED.a.mask)
+            | ((w1 ^ PAT_CHUNKED.b.word) & PAT_CHUNKED.b.mask)
+    )
+        == 0
+}
+
+fn is_100_continue_12(b: Bytes, at: u64) -> bool noalloc {
+    (
+        ((list.word_le::[u64](b, at) ^ PAT_100_CONTINUE.a.word) & PAT_100_CONTINUE.a.mask)
+            | ((list.word_le::[u64](b, at + 4) ^ PAT_100_CONTINUE.b.word) & PAT_100_CONTINUE.b.mask)
+    )
+        == 0
+}
+
+fn transfer_quote_run_end(b: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let mut at = start
+    if end - at >= 32 {
+        let sp32: Simd[u8, 32] = simd.splat(32)
+        let del32: Simd[u8, 32] = simd.splat(127)
+        let quote32: Simd[u8, 32] = simd.splat(b'"')
+        let slash32: Simd[u8, 32] = simd.splat(b'\\')
+        while end - at >= 32 {
+            let chunk: Simd[u8, 32] = list.lanes(b, at)
+            let stop = simd.bitmask(
+                simd.lt(chunk, sp32)
+                    | simd.eq(chunk, del32)
+                    | simd.eq(chunk, quote32)
+                    | simd.eq(chunk, slash32),
+            )
+            if stop != 0 {
+                return at + int.widen(int.trailing_zeros(stop))
+            }
+            at += 32
+        }
+    }
+    if end - at >= 16 {
+        let sp16: Simd[u8, 16] = simd.splat(32)
+        let del16: Simd[u8, 16] = simd.splat(127)
+        let quote16: Simd[u8, 16] = simd.splat(b'"')
+        let slash16: Simd[u8, 16] = simd.splat(b'\\')
+        while end - at >= 16 {
+            let chunk: Simd[u8, 16] = list.lanes(b, at)
+            let stop = simd.bitmask(
+                simd.lt(chunk, sp16)
+                    | simd.eq(chunk, del16)
+                    | simd.eq(chunk, quote16)
+                    | simd.eq(chunk, slash16),
+            )
+            if stop != 0 {
+                return at + int.widen(int.trailing_zeros(stop))
+            }
+            at += 16
+        }
+    }
+    while at < end {
+        let c = b[at]
+        if c < 32 || c == 127 || c == b'"' || c == b'\\' {
+            break
+        }
+        at += 1
+    }
+    at
+}
+
+// True iff every byte is ASCII A-Z, a-z, 0-9, '-', or '.'.
+fn plain_field_token_word(word: u64) -> bool noalloc {
+    let ascii = word & ~FIELD_HIGH_BITS
+    let folded = ascii | 0x2020202020202020
+    let letter = int.wrapping_add(folded, 0x1f1f1f1f1f1f1f1f)
+        & ~int.wrapping_add(folded, 0x0505050505050505)
+    let plain = int.wrapping_add(ascii, 0x5353535353535353)
+        & ~int.wrapping_add(ascii, 0x4646464646464646)
+        & ~int.wrapping_sub(FIELD_HIGH_BITS, ascii ^ 0x2f2f2f2f2f2f2f2f)
+    ((letter | plain) & ~word & FIELD_HIGH_BITS) == FIELD_HIGH_BITS
+}
+
+// True iff every byte is printable ASCII (0x20..=0x7e).
+fn plain_field_value_word(word: u64) -> bool noalloc {
+    let low = word & ~FIELD_HIGH_BITS
+    (
+        int.wrapping_add(low, 0x6060606060606060)
+            & ~int.wrapping_add(low, 0x0101010101010101)
+            & ~word
+            & FIELD_HIGH_BITS
+    )
+        == FIELD_HIGH_BITS
+}
+
+fn valid_field_fast(name: Bytes, value: Bytes) -> bool noalloc {
+    let nn = list.len(name)
+    if nn == 0 {
+        return false
+    }
+    let name_ok = if nn >= 16 {
+        let a16: Simd[u8, 16] = simd.splat(b'a')
+        let alpha_span16: Simd[u8, 16] = simd.splat(26)
+        let zero16: Simd[u8, 16] = simd.splat(b'0')
+        let digit_span16: Simd[u8, 16] = simd.splat(10)
+        let lower16: Simd[u8, 16] = simd.splat(0x20)
+        let hyphen16: Simd[u8, 16] = simd.splat(b'-')
+        let last = nn - 16
+        let mut i = 0u64
+        let mut ok = true
+        while i < last {
+            let chunk: Simd[u8, 16] = list.lanes(name, i)
+            let alpha = simd.lt(simd.wrapping_sub(chunk | lower16, a16), alpha_span16)
+            let digit = simd.lt(simd.wrapping_sub(chunk, zero16), digit_span16)
+            let fast = alpha | digit | simd.eq(chunk, hyphen16)
+            if (simd.bitmask(fast) ^ 0xffffu64) != 0 {
+                ok = false
+                break
+            }
+            i += 16
+        }
+        if ok {
+            let tail: Simd[u8, 16] = list.lanes(name, last)
+            let alpha = simd.lt(simd.wrapping_sub(tail | lower16, a16), alpha_span16)
+            let digit = simd.lt(simd.wrapping_sub(tail, zero16), digit_span16)
+            let fast = alpha | digit | simd.eq(tail, hyphen16)
+            (simd.bitmask(fast) ^ 0xffffu64) == 0
+        } else {
+            false
+        }
+    } else if nn >= 8 {
+        plain_field_token_word(list.word_le(name, 0))
+            && plain_field_token_word(list.word_le(name, nn - 8))
+    } else if nn >= 4 {
+        let lo: u64 = int.widen(list.word_le::[u32](name, 0))
+        let hi: u64 = int.widen(list.word_le::[u32](name, nn - 4))
+        plain_field_token_word(lo | (hi << 32))
+    } else {
+        false
+    }
+    if !name_ok {
+        return false
+    }
+    let vn = list.len(value)
+    if vn == 0 {
+        return true
+    }
+    if vn >= 16 {
+        let sp16: Simd[u8, 16] = simd.splat(32)
+        let span16: Simd[u8, 16] = simd.splat(95)
+        let last = vn - 16
+        let mut i = 0u64
+        while i < last {
+            let chunk: Simd[u8, 16] = list.lanes(value, i)
+            let ok = simd.lt(simd.wrapping_sub(chunk, sp16), span16)
+            if (simd.bitmask(ok) ^ 0xffffu64) != 0 {
+                return false
+            }
+            i += 16
+        }
+        let tail: Simd[u8, 16] = list.lanes(value, last)
+        let ok = simd.lt(simd.wrapping_sub(tail, sp16), span16)
+        return (simd.bitmask(ok) ^ 0xffffu64) == 0
+    }
+    if vn >= 8 {
+        return plain_field_value_word(list.word_le(value, 0))
+            && plain_field_value_word(list.word_le(value, vn - 8))
+    }
+    if vn >= 4 {
+        let lo: u64 = int.widen(list.word_le::[u32](value, 0))
+        let hi: u64 = int.widen(list.word_le::[u32](value, vn - 4))
+        return plain_field_value_word(lo | (hi << 32))
+    }
+    for c in value {
+        if c < 32 || c >= 127 {
+            return false
+        }
+    }
+    true
 }

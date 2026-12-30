@@ -1548,3 +1548,157 @@ fn reply_error_until_refusal_wire_variants(n: Net, c: Clock) waits {
         assert(got == expected)
     }
 }
+
+// Verifies SWAR/SIMD-16 single_field matching on all 8 long single-valued headers
+// (lengths 13..32), valid_field SWAR/SIMD boundaries, and Expect/scheme SWAR checks.
+@test
+fn single_field_simd_and_valid_field_boundaries() {
+    let long_singles: Inline[
+        (Bytes, Bytes),
+        8,
+    ] = [
+        (b"CoNtEnT-RaNgE", b"content-range"),
+        (b"LaSt-MoDiFiEd", b"last-modified"),
+        (b"CoNtEnT-LoCaTiOn", b"content-location"),
+        (b"CoNtEnT-DiSpOsItIoN", b"content-disposition"),
+        (b"AcCeSs-CoNtRoL-MaX-AgE", b"access-control-max-age"),
+        (b"StRiCt-TrAnSpOrT-SeCuRiTy", b"strict-transport-security"),
+        (b"AcCeSs-CoNtRoL-AlLoW-OrIgIn", b"access-control-allow-origin"),
+        (b"AcCeSs-CoNtRoL-AlLoW-CrEdEnTiAlS", b"access-control-allow-credentials"),
+    ]
+    for (mixed, lower) in long_singles {
+        // Mixed-case duplicates must be rejected as single-valued collisions.
+        assert(
+            if let Error(
+                HeaderInvalid,
+            ) = std
+                .http
+                .ready_fields([
+                (std.http.copy_bytes(mixed), b"v1"),
+                (std.http.copy_bytes(lower), b"v2"),
+            ]) {
+                true
+            } else {
+                false
+            },
+        )
+        // Mutating any single byte (including hyphens -> '_' and letters -> 'x'/'z')
+        // must NOT match single_field, so duplicating that mutated header succeeds.
+        let n = list.len(lower)
+        for pos in 0u64 .. n {
+            let mut mutated = std.http.copy_bytes(lower)
+            let c = mutated[pos]
+            mutated[pos] = if c == b'-' {
+                b'_'
+            } else if c == b'x' {
+                b'z'
+            } else {
+                b'x'
+            }
+            assert(result
+                .is_ok(std
+                .http
+                .ready_fields([(std.http.copy_bytes(mutated), b"v1"), (take mutated, b"v2")])))
+        }
+        // Length +/- 1 near-misses must also not collide.
+        let shorter = std.http.copy_bytes(list.slice(lower, 0, n - 1))
+        assert(result
+            .is_ok(std
+            .http
+            .ready_fields([(std.http.copy_bytes(shorter), b"v1"), (take shorter, b"v2")])))
+        let mut longer = std.http.copy_bytes(lower)
+        list.push(mut longer, b's')
+        assert(result
+            .is_ok(std
+            .http
+            .ready_fields([(std.http.copy_bytes(longer), b"v1"), (take longer, b"v2")])))
+    }
+
+    // valid_field SWAR (4..15) and SIMD-16 (16..36) name/value boundary checks.
+    assert(!std.http_connection_fields.valid_field(b"", b"v"))
+    for len in 1u64 .. 37 {
+        let mut name: Bytes = list.with_capacity(len)
+        let mut val: Bytes = list.with_capacity(len)
+        for i in 0u64 .. len {
+            list.push(
+                mut name,
+                if i % 5 == 0 {
+                    b'-'
+                } else {
+                    b'a' + int.truncate(i % 26)
+                },
+            )
+            list.push(mut val, b'!' + int.truncate(i % 90))
+        }
+        assert(std.http_connection_fields.valid_field(name, b""))
+        assert(std.http_connection_fields.valid_field(name, val))
+
+        // Special tchar in name (hits fallback from fast SIMD/SWAR path) stays valid.
+        let mut tchar_name = std.http.copy_bytes(name)
+        tchar_name[len - 1] = b'_'
+        assert(std.http_connection_fields.valid_field(tchar_name, val))
+        tchar_name[0] = b'~'
+        assert(std.http_connection_fields.valid_field(tchar_name, val))
+
+        // Invalid space/DEL/high-byte in name must fail at start, middle, and end.
+        for bad_c in [b' ', b':', b'/', 127u8, 0x80u8] {
+            for pos in [0u64, len / 2, len - 1] {
+                let mut bad_name = std.http.copy_bytes(name)
+                bad_name[pos] = bad_c
+                assert(!std.http_connection_fields.valid_field(bad_name, val))
+            }
+        }
+
+        // Leading/trailing space or tab in value must fail.
+        for edge_c in [b' ', b'\t', 0u8, 31u8] {
+            let mut bad_lead = std.http.copy_bytes(val)
+            bad_lead[0] = edge_c
+            assert(!std.http_connection_fields.valid_field(name, bad_lead))
+            let mut bad_trail = std.http.copy_bytes(val)
+            bad_trail[len - 1] = edge_c
+            assert(!std.http_connection_fields.valid_field(name, bad_trail))
+        }
+
+        // Interior tab and obs-text (>= 0x80) are valid field values; interior controls/DEL are not.
+        if len >= 3 {
+            let mid = len / 2
+            let mut with_tab = std.http.copy_bytes(val)
+            with_tab[mid] = b'\t'
+            assert(std.http_connection_fields.valid_field(name, with_tab))
+            let mut with_obs = std.http.copy_bytes(val)
+            with_obs[mid] = 0xc3u8
+            assert(std.http_connection_fields.valid_field(name, with_obs))
+            for bad_v in [0u8, 0x0au8, 0x0du8, 0x1fu8, 127u8] {
+                let mut bad_val = std.http.copy_bytes(val)
+                bad_val[mid] = bad_v
+                assert(!std.http_connection_fields.valid_field(name, bad_val))
+            }
+        }
+    }
+
+    // Expect: 100-continue SWAR boundaries (mixed-case valid vs single-byte near-misses -> 417).
+    let raw_ok = b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-CoNtInUe\r\n\r\n"
+    let mut h_ok = std.http1.head()
+    assert(std.http1.request(raw_ok, mut h_ok) == Complete)
+    let meta_ok = result.unwrap(std.http_connection_fields.request_policy(raw_ok, view h_ok))
+    assert(meta_ok.expect_continue)
+
+    for bad_expect in [
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100_continue\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 101-continue\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continu3\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue!\r\n\r\n",
+    ] {
+        assert(request_refused(bad_expect, 417))
+    }
+
+    // Absolute-form scheme SWAR near-misses must refuse with 400.
+    for bad_scheme in [
+        b"GET httx://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET ht_p://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET httpt://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET httpsx://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    ] {
+        assert(request_refused(bad_scheme, 400))
+    }
+}
