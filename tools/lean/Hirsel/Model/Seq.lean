@@ -117,6 +117,19 @@ def tryReserve (size used : Nat) (more : UInt64) (r : Refusals) : Except Capacit
       (.error ⟨r.req r.step, r.avail r.step⟩, next)
     else (.ok (), next)
 
+/-- Entering `bound bytes`: whether memory grants the bytes, and the error when it doesn't. -/
+def enterBound (r : Refusals) : Bool × Capacity × Refusals :=
+  (!r.refuse r.step, ⟨r.req r.step, r.avail r.step⟩, { r with step := r.step + 1 })
+
+/-- Whether this build records profiling marks, which no value decides. -/
+def observed (r : Refusals) : Bool × Refusals :=
+  (r.refuse r.step, { r with step := r.step + 1 })
+
+/-- A `prof.Word` holds its number when the build records marks, and otherwise reads as zero. -/
+def observedWord (id : UInt64) (r : Refusals) : UInt64 × Refusals :=
+  let (on, next) := observed r
+  (if on then id else 0, next)
+
 def compareBytes (a b : List UInt8) : Order :=
   lexList a b
 
