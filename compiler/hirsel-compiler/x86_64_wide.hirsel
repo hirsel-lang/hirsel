@@ -50,8 +50,8 @@ type WideHalf: key =
     | OpHalf(machine.PackOp, Option[u64], u64, u64)
     // Lanes of the second half where the first, a mask of whole lanes, is set, else of the third.
     | PickHalf(u64, u64, u64)
-    // Fused multiply-add `left * right + addend`: whether the lanes are f64.
-    | FmaHalf(bool, u64, u64, u64)
+    // Fused multiply-add `left * right + addend`: whether the lanes are f64, and its signs.
+    | FmaHalf(bool, u64, u64, u64, u64)
 
 type WideOp =
     WideHead(WideHalf, WideHalf)
@@ -75,8 +75,8 @@ type WideOp =
     | WideBest(bool, bool)
     // 64-bit lane picks whose low and high 128-bit halves differ (`vshufpd imm8`).
     | WideShuf64(u8)
-    // Fused multiply-add `left * right + mask`: whether the lanes are f64.
-    | WideFma(bool)
+    // Fused multiply-add `left * right + mask`: whether the lanes are f64, and its signs.
+    | WideFma(bool, u64)
 
 type WideStep {
     op: WideOp,
@@ -1615,9 +1615,9 @@ fn wide_parts(w: WideLoop, lo: u64, hi: u64) -> Option[(WideOp, Inline[(u64, u64
         }
         return None
     }
-    if let (FmaHalf(w0, a, b, c), FmaHalf(w1, x, y, z)) = (w.halves[lo], w.halves[hi]) {
-        return if w0 == w1 {
-            Some((WideFma(w0), [(a, x), (b, y), (c, z)]))
+    if let (FmaHalf(w0, s0, a, b, c), FmaHalf(w1, s1, x, y, z)) = (w.halves[lo], w.halves[hi]) {
+        return if w0 == w1 && s0 == s1 {
+            Some((WideFma(w0, s0), [(a, x), (b, y), (c, z)]))
         } else {
             None
         }
@@ -2607,11 +2607,12 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool], ones: u64) -> Option[()] 
         }
         if let machine.Pack(op: op, count: n, dst: d, left: l, right: r) = o {
             if machine.pack_fma(op) {
-                if n != None || d < 16 || l < 16 || r < 16 {
+                if d < 16 || l < 16 || r < 16 {
                     return None
                 }
                 let h = FmaHalf(
                     op == machine.PackMulAddF64,
+                    fused_signs(n),
                     regs[int.widen(l - 16)],
                     regs[int.widen(r - 16)],
                     regs[15],
@@ -3892,8 +3893,15 @@ fn wide_reload(mut w: WideLoop) -> bool {
 
 // Whether a step could take pair `i` from memory.
 fn wide_takes(step: WideStep, i: u64) -> bool {
-    if let WideFma(_) = step.op {
-        return step.mask == i && step.mask != step.left && step.mask != step.right
+    if let WideFma(..) = step.op {
+        // The other two must be in registers, so memory can stand for one operand alone.
+        let mut reads = 0u64
+        for one in [step.left, step.right, step.mask] {
+            if one == i {
+                reads += 1
+            }
+        }
+        return reads == 1
     }
     let WidePack(op, n) = step.op else {
         return false
@@ -3986,15 +3994,18 @@ fn wide_folds(w: WideLoop, i: u64, u: u64) -> bool {
     true
 }
 
-// Which pairs their one reader takes from memory, as its right or addend operand.
+// Which pairs their one reader takes from memory: any operand of a fused operation, else the right.
 fn wide_folded(mut w: WideLoop) -> List[bool] {
     let mut out: List[bool] = []
     ir.fill(mut out, list.len(w.steps), false)
     for u in 0u64 .. list.len(w.steps) {
         let step = w.steps[u]
-        if let WideFma(_) = step.op {
-            if wide_folds(w, step.mask, u) {
-                out[step.mask] = true
+        if let WideFma(..) = step.op {
+            for one in [step.mask, step.right, step.left] {
+                if wide_folds(w, one, u) {
+                    out[one] = true
+                    break
+                }
             }
             continue
         }
@@ -4291,55 +4302,18 @@ fn wide_paint(mut w: WideLoop, tables: bool) -> bool {
                     free
                 },
             ))
-            if let WideFma(_) = w.steps[i].op {
-                let s = w.steps[i]
-                let lr = if s.left != NO_YMM {
-                    w.steps[s.left].reg
-                } else {
-                    machine.NO_REG
-                }
-                let rr = if s.right != NO_YMM {
-                    w.steps[s.right].reg
-                } else {
-                    machine.NO_REG
-                }
-                let cr = if s.mask != NO_YMM {
-                    w.steps[s.mask].reg
-                } else {
-                    machine.NO_REG
-                }
-                if let Some(
-                    head,
-                ) = ir.map_get(
-                    goal,
-                    i,
-                ) && free & reg_bit(w.steps[head].reg) != 0
-                    && (
-                        head == s.left
-                            || head == s.right
-                            || head != s.mask
-                            || (lr == machine.NO_REG || free & reg_bit(lr) == 0)
-                                && (rr == machine.NO_REG || free & reg_bit(rr) == 0)
-                    ) {
-                    r = w.steps[head].reg
-                } else if lr != machine.NO_REG && free & reg_bit(lr) != 0 {
-                    r = lr
-                } else if rr != machine.NO_REG && free & reg_bit(rr) != 0 {
-                    r = rr
-                } else if cr != machine.NO_REG && r == cr && free & ~reg_bit(cr) != 0 {
-                    let alt = free & ~reg_bit(cr)
-                    r = ir.narrow(int.trailing_zeros(
-                        if alt & ~wanted != 0 {
-                            alt & ~wanted
-                        } else {
-                            alt
-                        },
-                    ))
-                }
-            } else if let Some(
-                head,
-            ) = ir.map_get(goal, i) && free & reg_bit(w.steps[head].reg) != 0 {
+            if let Some(head) = ir.map_get(goal, i) && free & reg_bit(w.steps[head].reg) != 0 {
                 r = w.steps[head].reg
+            } else if let WideFma(..) = w.steps[i].op {
+                // Any operand's register can take the result without a copy.
+                let s = w.steps[i]
+                for one in [s.left, s.right, s.mask] {
+                    let held = w.steps[one].reg
+                    if held != machine.NO_REG && free & reg_bit(held) != 0 {
+                        r = held
+                        break
+                    }
+                }
             } else if wide_mends(w, i) && free & reg_bit(w.steps[w.steps[i].left].reg) != 0 {
                 r = w.steps[w.steps[i].left].reg
             }
@@ -4920,37 +4894,22 @@ fn wide_make(
             vex_rr(mut a, size | pp, 1, false, opcode, d, l, r, None)
         }
         WideShuf64(imm) => vex_rr(mut a, 1 | size, 1, false, 0xC6, d, l, r, Some(imm)),
-        WideFma(wide) => {
-            let c = w.steps[step.mask].reg
-            if c == machine.NO_REG {
-                let Some(x) = wide_source(w, step.mask) else {
+        WideFma(wide, signs) => {
+            let mut from = [FusedReg(l), FusedReg(r), FusedReg(0)]
+            let reads = [step.left, step.right, step.mask]
+            for i in 0u64 .. 3 {
+                let one = reads[i]
+                let held = w.steps[one].reg
+                from[i] = if held != machine.NO_REG {
+                    FusedReg(held)
+                } else if let Some(x) = wide_source(w, one) {
+                    FusedAt(x)
+                } else {
                     return Error(Shape(block: at.block, op: at.op))
                 }
-                let wbit: u8 = if wide {
-                    0x80
-                } else {
-                    0
-                }
-                let (head, other) = if d == r {
-                    (r, l)
-                } else {
-                    (l, r)
-                }
-                ymm_copy(mut a, size, d, head)?
-                return ymm_memory(mut a, 2, 0xA8, d, wbit | 1 | size | ((~other & 15) << 3), x)
             }
-            if d == l {
-                vex_rr(mut a, 1 | size, 2, wide, 0xA8, d, r, c, None)
-            } else if d == r {
-                vex_rr(mut a, 1 | size, 2, wide, 0xA8, d, l, c, None)
-            } else if d != c {
-                ymm_copy(mut a, size, d, l)?
-                vex_rr(mut a, 1 | size, 2, wide, 0xA8, d, r, c, None)
-            } else {
-                ymm_copy(mut a, size, 0, l)?
-                vex_rr(mut a, 1 | size, 2, wide, 0xA8, 0, r, c, None)?
-                ymm_copy(mut a, size, d, 0)
-            }
+            let shape = FusedShape(size: size, scalar: false, wide: wide, signs: signs)
+            fused(mut a, shape, d, from[0], from[1], from[2])
         }
         WidePack(op, n) => {
             if let Some(m) = wide_table(step.op) {
@@ -6198,11 +6157,15 @@ fn wide_dead_addrs(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                         item_used[step.at] = item_used[step.at] | sum_regs(x)
                     }
                 },
-                WideFma(_) => if step.mask != NO_YMM && w.steps[step.mask].reg == machine.NO_REG {
-                    if let Some(x) = wide_source(w, step.mask) {
-                        item_used[step.at] = item_used[step.at] | sum_regs(x)
+                WideFma(..) => {
+                    for one in [step.left, step.right, step.mask] {
+                        if w.steps[one].reg == machine.NO_REG {
+                            if let Some(x) = wide_source(w, one) {
+                                item_used[step.at] = item_used[step.at] | sum_regs(x)
+                            }
+                        }
                     }
-                },
+                }
                 WideHead(..)
                     | WideSlots(..)
                     | WideSpread(..)
@@ -6934,18 +6897,19 @@ fn wide_taken(
 }
 
 fn wide_half_op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFault] {
-    if let machine.Pack(op: fo, dst: d, left: l, right: r, ..) = o && machine.pack_fma(fo) {
-        if d < 16 || l < 16 || r < 16 || d == 31 && d != l && d != r {
+    if let machine.Pack(op: fo, count: n, dst: d, left: l, right: r) = o && machine.pack_fma(fo) {
+        if d < 16 || l < 16 || r < 16 {
             return Error(Shape(block: at.block, op: at.op))
         }
-        return fused_lanes(mut a, fo == machine.PackMulAddF64, d - 16, l - 16, r - 16)
+        let wide = fo == machine.PackMulAddF64
+        return fused_lanes(mut a, wide, fused_signs(n), d - 16, l - 16, r - 16)
     }
     op(mut a, p, at, o)
 }
 
 fn wide_uses_fma(w: WideLoop) -> bool {
     for step in view w.steps {
-        if let WideFma(_) = step.op {
+        if let WideFma(..) = step.op {
             return true
         }
     }

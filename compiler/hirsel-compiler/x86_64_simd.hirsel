@@ -72,15 +72,17 @@ pkg fn ask_fma_code() -> Option[List[u8]] {
     Some(replace(mut a.bytes, []))
 }
 
-// d = x * y + xmm15 in every lane, for vector registers 0 to 15.
-fn fused_lanes(mut a: Asm, wide: bool, d: u8, x: u8, y: u8) -> Result[(), EncodeFault] {
-    let (l, r) = if d == y {
-        (y, x)
-    } else {
-        (x, y)
-    }
-    xmm_copy(mut a, d, l)?
-    vex_rr(mut a, 1, 2, wide, 0xA8, d, r, 15, None)
+// d = x * y + xmm15 in every lane with these signs, for vector registers 0 to 15.
+fn fused_lanes(
+    mut a: Asm,
+    wide: bool,
+    signs: u64,
+    d: u8,
+    x: u8,
+    y: u8,
+) -> Result[(), EncodeFault] {
+    let shape = FusedShape(size: 0, scalar: false, wide: wide, signs: signs)
+    fused(mut a, shape, d, FusedReg(x), FusedReg(y), FusedReg(15))
 }
 
 fn open_fma(
@@ -88,6 +90,7 @@ fn open_fma(
     at: At,
     wide: bool,
     packed: Option[(u8, u8, u8)],
+    signs: u64,
     keep: u64,
     mut stubs: List[FmaStub],
     mut nans: List[NanStub],
@@ -95,7 +98,7 @@ fn open_fma(
     let field = fma_guard(mut a)?
     if a.v3 || a.lookup == Cached {
         if let Some((d, x, y)) = packed {
-            fused_lanes(mut a, wide, d - 16, x - 16, y - 16)?
+            fused_lanes(mut a, wide, signs, d - 16, x - 16, y - 16)?
         } else {
             for i in 0u64 .. 3 {
                 xmm_move(mut a, 0x6E, wide, ir.narrow(i), machine.arg_reg(i))?
@@ -2002,7 +2005,10 @@ fn ymm_access(ops: List[machine.Op], j: u64, words: bool) -> Option[(machine.Op,
 
 // Whether `count` stands in for the right operand of `op`.
 fn pack_counted(op: machine.PackOp, count: Option[u64]) -> bool {
-    count != None && op != machine.PackMulI32 && unpack_opcode(op, count) == None
+    count != None
+        && op != machine.PackMulI32
+        && !machine.pack_fma(op)
+        && unpack_opcode(op, count) == None
 }
 
 fn half_products(op: machine.PackOp, count: Option[u64]) -> bool {
@@ -2463,10 +2469,28 @@ type HalfFacts: plain + key {
     zip: u64,
     // Every bit of the register is set (all 64 bits for a GPR, all 128 bits for a vector).
     ones: u64,
+    // The low 64 or 32 bits are the sign of a float alone, or those of every lane in a vector are.
+    low64: u64,
+    low32: u64,
+    sign64: u64,
+    sign32: u64,
 }
 
 fn no_half_facts() -> HalfFacts {
-    HalfFacts(short: 0, zero: 0, full: 0, first: 0, zip_low: 0, zip_high: 0, zip: 0, ones: 0)
+    HalfFacts(
+        short: 0,
+        zero: 0,
+        full: 0,
+        first: 0,
+        zip_low: 0,
+        zip_high: 0,
+        zip: 0,
+        ones: 0,
+        low64: 0,
+        low32: 0,
+        sign64: 0,
+        sign32: 0,
+    )
 }
 
 // Whether `o` may change registers its own operands do not name.
@@ -2623,7 +2647,12 @@ fn half_facts_after(p: machine.Plan, f: HalfFacts, ops: List[machine.Op], j: u64
         zip_high: f.zip_high & ~gone,
         zip: f.zip & ~gone,
         ones: f.ones & ~gone,
+        low64: f.low64 & ~gone,
+        low32: f.low32 & ~gone,
+        sign64: f.sign64 & ~gone,
+        sign32: f.sign32 & ~gone,
     )
+    sign_facts(mut out, f, ops[j])
     if let machine.Imm(dst: d, bits: n) = ops[j] {
         if n == 0x0B0A030209080100 {
             out.zip_low |= reg_bit(d)
@@ -2720,6 +2749,10 @@ fn half_facts_reach(
         zip_high: old.zip_high & next.zip_high,
         zip: old.zip & next.zip,
         ones: old.ones & next.ones,
+        low64: old.low64 & next.low64,
+        low32: old.low32 & next.low32,
+        sign64: old.sign64 & next.sign64,
+        sign32: old.sign32 & next.sign32,
     )
     if common == old {
         return false
@@ -6067,6 +6100,30 @@ fn scan_vector_gaps(
                         ),
                     )
                     j = end
+                    continue
+                }
+            }
+        }
+        if v3 {
+            if let Some(run) = fused_run(ops, j, to) {
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                }
+                if live_at(p, ins, mut tail, i, run.end) & run.dead == 0 {
+                    let mut a = assembler(p.frame, Cached, true)
+                    fused(mut a, run.shape, run.dst, run.from[0], run.from[1], run.from[2])?
+                    ir.push(
+                        mut runs,
+                        YmmRun(
+                            first: j,
+                            end: run.end,
+                            bytes: replace(mut a.bytes, []),
+                            insns: replace(mut a.insns, []),
+                            data: [],
+                            records: [],
+                        ),
+                    )
+                    j = run.end
                     continue
                 }
             }
