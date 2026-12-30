@@ -154,7 +154,7 @@ pub fn search[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> 
 pub fn check[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> Result[(), ()]
 pub fn check_coverage[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String], label: String) -> Result[(), ()]
 pub fn given(cond: bool) noalloc
-pub fn check_rule[T: readable](prove: bool, c: Config, take g: Gen[T], take names: List[String], law: own fn(T) -> Result[(), String]) -> Result[(), String]
+pub fn check_rule[T: readable, R: readable](prove: bool, c: Config, take g: Gen[T], take names: List[String], take rule: own fn(T) -> R)
 pub fn report(f: Found, mut out: String)
 pub fn token(f: Found, mut out: String)
 ```
@@ -162,27 +162,27 @@ pub fn token(f: Found, mut out: String)
 `Passed(cases)` counts valid cases, and `GaveUp(cases, rejected)` also counts
 discarded cases.
 
-### Preconditions (`given`) and `@rule` / `@prove`
+### Rules and `given`
 
-`given(cond)` discards the current case when `cond` is `false`. A discarded case is
-a third outcome alongside passed and failed:
+`hirsel test` runs each `@rule` and `@prove` function
+([PROG-4](../../../docs/spec/programs.md)) through `check_rule`. A failure shows each input under
+its parameter's name, as in `names = 65, bit = 1`, and what the rule returned. To run one saved
+input again, return `replay(config(), TOKEN)` from the config function of `@rule(gen, config)`, with the
+token that the failure shows.
 
-- In `search`, a discarded case increments the rejected counter (counted toward
-  `max_rejects` and `GaveUp`), does not increment `cases`, and is never reported as a
-  failure.
-- In `all`, a discarded case increments `discarded` (counted toward `Held(run, discarded)`
-  and `Truncated(run, discarded)`), does not increment `run`, and continues the walk.
-- During shrinking, any edit that discards the case is rejected as a shrink candidate,
-  so a failing case always shrinks to an input that satisfies every `given`.
-- In replay, a discarded case does not report a failure (`Passed(0)`).
+`given(cond)` throws the current input away when `cond` is false. That is a third outcome, next
+to passed and failed:
 
-In user code, `given` may only be called directly inside a `@rule` or `@prove` body,
+- `search` counts the input against `max_rejects`, not as one of its `cases`.
+- `all` counts it in `discarded`, not in `run`, and goes on.
+- Shrinking never moves to an input that is thrown away.
+- A replay of one fails with `replayed input no longer counts`.
+
+When too few inputs count, `check_rule` fails for a `@rule`. For a `@prove` rule `hirsel test`
+reports a pass with the note `no input tried`, or `only N inputs tried`.
+
+`given` may only be called directly in the body of a `@rule` or `@prove` function,
 never inside a closure or a helper function it calls (`PROG-4`).
-
-`check_rule` backs `@rule` and `@prove` test execution: it wraps `g` to print each
-input by its parameter name (`names = 65, bit = 1`) on failure, fails a `@rule` on
-`GaveUp`, and reports `no input tried` without failing for a `@prove` whose cases
-were all discarded.
 
 `check_coverage` has the same verdict and case cap as `check`. A recording build
 can report how many passing fresh random cases at that call site had at least

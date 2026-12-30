@@ -310,26 +310,29 @@ raising it misses every pass of the domain. Missing or damaged evidence requires
 A complete execution that contradicts this host's own pass records both observations
 locally, and the key stays disputed across pack eviction and re-download. One that
 contradicts a received pass records them under that tester, and only that tester's
-pass of the key stops serving. A function marked `@rule` or `@prove` is a test function that `hirsel test` runs on
-generated inputs. It takes no type parameters and may not wait; every parameter is a plain
-input whose type satisfies `readable + buildable` (no capabilities, `mut` or `take`). It
-returns `bool`, `()` or `Result[(), E]` for any `E`; returning `false`, returning `Error`,
-or raising any failure breaks the rule. The declaring package must depend on `std`.
-Without arguments, inputs come from `std.prop.any` under `std.prop.config()`; opaque types
-are built through their own validator (`finish` returns `None` when it refuses). `@rule(gen)`
-names a zero-argument function returning `std.prop.Gen` for the rule's input type (a single
-parameter's type, `()` for none, or a tuple for several), and `@rule(gen, config)` also
-names a `std.prop.Config` function or constant; `@prove` takes the same forms. Inside a
-rule's own body—never in a closure or another function it calls—`std.prop.given(cond)`
-discards the current input when `cond` is `false` so it does not count as a pass or
-failure; shrinking keeps only inputs that count. A failure names each input (`names = 65,
-bit = 1`). When too few cases count, a `@rule` fails; a `@prove` rule reports
-`no input tried` and does not fail. Pass reuse works as for a pure `@test`.
-
-A test function can be named, called or taken as a value only by
+pass of the key stops serving. A test function can be named, called or taken as a value only by
 another test function, and a value so taken may be passed on and called anywhere, as any function value;
 otherwise it is an ordinary function of its module (PROG-2), so it may call that module's
 private functions.
+
+A function marked `@rule` or `@prove` is a test function that `hirsel test` runs on generated
+inputs. Its package must depend on `std`. It takes no type parameters and may not wait. Every
+parameter is a plain input whose type is `readable + buildable`: no capability, `mut` or `take`.
+It returns `bool`, `()` or `Result[(), E]` with a `readable` `E`. Returning `false` or an
+`Error`, and any failure, break the rule. Unlike a `@test`, it can name no other test function.
+
+Inputs come from `std.prop.any` under `std.prop.config()`, and an opaque type is built through
+its own validator, so a rule sees only values that the program could have. `@rule(gen)` names a
+function that takes nothing and returns a `std.prop.Gen` of the rule's input: the type of its one
+parameter, a tuple of several, or `()` for none. `@rule(gen, config)` also names a
+`std.prop.Config` constant, or a function that returns one. `@prove` takes the same forms.
+
+`std.prop.given(cond)` says when a rule applies: while `cond` is false, the input does not count,
+neither as a pass nor as a failure, and shrinking keeps only inputs that count. It is called only
+in the rule's own body, never in a closure or in a function the rule calls. When too few inputs
+count, a `@rule` fails. A `@prove` rule passes with the note `no input tried`, or with the number
+of inputs that counted. A failure names each input, as in `names = 65, bit = 1`. A pass is
+reused as a pure `@test`'s is.
 
 For an emitting Runner transaction, a test can call `runner.run_event_tx_fixture` with its
 Store, registered feeds, event limits and transaction body. The fixture commits through

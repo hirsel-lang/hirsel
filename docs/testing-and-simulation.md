@@ -17,7 +17,7 @@ To test a full Place (transactions, live query diffs, wire codecs, and relative 
 
 ## Property testing (`@rule`, `@prove`, `std.prop`)
 
-Write a property directly as a top-level function marked `@rule` or `@prove` whose parameters are ordinary `readable + buildable` inputs (no capabilities, `mut`, `take`, type parameters, or `waits`) and whose result is `bool`, `()`, or `Result[(), E]`. `hirsel test` runs both `@rule` and `@prove` on generated inputs from `std.prop.any` and reuses passing results like any pure `@test`:
+Write a property as a function marked `@rule` or `@prove`. Its parameters are the inputs, and it holds by returning `true`, `()` or `Ok(())`. `hirsel test` runs it on generated inputs and reuses a pass as it does for a pure `@test`. `@prove` also promises a proof. [PROG-4](spec/programs.md) has the exact form.
 
 ```hirsel
 @rule
@@ -29,15 +29,17 @@ fn reverse_involution(xs: List[u64]) -> bool {
 }
 
 @prove
-fn positive_successor(n: u64) -> bool {
-    std.prop.given(n < 1000)
-    n + 1 > n
+fn division_gives_back_its_input(a: u64, b: u64) -> bool {
+    std.prop.given(b != 0)
+    a / b * b + a % b == a
 }
 ```
 
-Use `@rule(gen)` or `@rule(gen, config)` (and the same forms on `@prove`) to supply a custom `std.prop.Gen` function and optional `std.prop.Config` function or constant. Opaque types with `via` are built through their own validator, so rules only see valid values. Call `std.prop.given(cond)` directly inside the rule's own body to discard inputs that do not satisfy a precondition: discarded inputs do not count as passes or failures, and shrinking only keeps inputs that count. A failing rule prints each input by parameter name (for example `names = 65, bit = 1`). If too few inputs count, a `@rule` fails while a `@prove` reports `no input tried` without failing.
+`std.prop.given(cond)` says when the rule applies. An input for which it is false does not count, and a failure never shrinks to one. Call it in the rule's own body, not in a function the rule calls. If too few inputs count, a `@rule` fails, and a `@prove` passes with the note `no input tried`.
 
-For custom drivers or exhaustive choice-tree checks, [`std.prop`](../core/std/api/prop.md) also exposes `search`, `all`, and `check` directly.
+A failure shows the smallest input found, by name: `names = 65, bit = 1`. Opaque types are built through their own validator, so a rule sees only valid values. `@rule(gen)` names a function that returns the `std.prop.Gen` to use instead of `std.prop.any`, and `@rule(gen, config)` also names a `std.prop.Config`.
+
+[`std.prop`](../core/std/api/prop.md) also has `check`, `search` and `all` (every input of a bounded choice tree), to call from a `@test`.
 
 Every generator draws choices from an explicit `std.prop.Source` backed by a `std.rand.Pcg` seeded from the test's seed and case index, with no global RNG. The engine records each draw (`below`, `word`, `weighted`, `span`) on an internal choice tape and shrinks failing cases by editing that tape and re-running the generator. You never write per-type shrinkers. Replay a failure token with the same generator and bounds. A changed choice tree can invalidate a token.
 
