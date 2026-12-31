@@ -153,7 +153,126 @@ pub fn select_package_units(
     Ok(take units)
 }
 
-fn git_units(d: Dir, doc: source.hdata.Document) -> Result[List[(String, Bytes)], String] waits {
+// The flat launcher resolves a dependency through the alias of its package and root module.
+// Only project the exact edges it understands. Following these rows bounds the walk to five
+// libraries and keeps a second alias, an unrelated package or a floor binding out of the stage.
+fn git_bindings(id: String, legacy: bool) -> Result[List[(String, String)], String] {
+    let std = ("std", "std@1")
+    match id {
+        "hirsel.ai/git@1" => if legacy {
+            Ok([std])
+        } else {
+            Ok([
+                ("regex", "hirsel.ai/regex@2"),
+                ("source_tree", "hirsel.ai/source_tree@1"),
+                std,
+                ("tz", "hirsel.ai/tz@2"),
+            ])
+        },
+        "hirsel.ai/regex@2" => Ok([std, ("ucd", "hirsel.ai/unicode@1")]),
+        "hirsel.ai/source_tree@1" | "hirsel.ai/tz@2" | "hirsel.ai/unicode@1" => Ok([std]),
+        _ => Error("unexpected Git dependency \(id)"),
+    }
+}
+
+fn git_lock_row(
+    rows: List[source.lock.LockRow],
+    id: String,
+) -> Result[View[source.lock.LockRow], String] in rows {
+    for row in rows {
+        if row.id == id {
+            return Ok(row)
+        }
+    }
+    Error("missing \(id) in compiler/hirsel.lock")
+}
+
+fn git_closure(
+    d: Dir,
+    head: Inline[u8, 32],
+    authority: u32,
+    release: Option[String],
+) -> Result[List[(String, Bytes)], String] waits {
+    let Some(dir) = check.audit_grant_mask("Dir") else {
+        return Error("missing Dir authority")
+    }
+    let Some(tasks) = check.audit_grant_mask("Tasks") else {
+        return Error("missing Tasks authority")
+    }
+    let legacy = authority == dir
+    if !legacy && authority != (dir | tasks) {
+        return Error("expected Dir and Tasks authority for hirsel.ai/git@1")
+    }
+    let raw = read_regular_bounded(d, "compiler/hirsel.lock", source.hdata.limits().bytes)?
+    let rows = source.lock.read(raw)?
+    let standard = git_lock_row(rows, "std@1")?
+    if standard.kind != source.lock.Toolchain || !list.is_empty(standard.edges) {
+        return Error("expected toolchain std@1 in compiler/hirsel.lock")
+    }
+    let store = std.dir.narrow(d, "core/vendor") ?=> |_| "cannot open core/vendor"
+    let mut pending: List[
+        (String, String, Inline[u8, 32], source.lock.LockSource),
+    ] = [("git", "hirsel.ai/git@1", head, source.lock.Store)]
+    let mut units: List[(String, Bytes)] = []
+    while let Some((take alias, take id, root, take locator)) = list.pop(mut pending) {
+        let row = git_lock_row(rows, id)?
+        if row.kind != source.lock.Published(take locator)
+            || row.root != Some(root)
+            || !list.is_empty(row.tested) {
+            return Error("\(id): binding differs from compiler/hirsel.lock")
+        }
+        let Some(content) = pkg_archive_core.store_read(store, root, release)? else {
+            return Error("missing \(id) \(source.lock.root_display(root))")
+        }
+        let expected = git_bindings(id, legacy)?
+        if content.id != id
+            || content.version != row.version
+            || list.len(content.bindings) != list.len(expected)
+            || list.len(row.edges) != list.len(expected) {
+            return Error("\(id): unexpected Git package or dependencies")
+        }
+        for i in 0u64 .. list.len(expected) {
+            let b = view content.bindings[i]
+            if b.alias != expected[i].0
+                || b.id != expected[i].1
+                || !std.list.contains(row.edges, b.id) {
+                return Error("\(id): unexpected Git binding \(b.alias) = \(b.id)")
+            }
+            if b.tag == 0 && b.id == "std@1" {
+                continue
+            }
+            let Some(pin) = b.root else {
+                return Error("\(id): missing pin for \(b.id)")
+            }
+            if b.tag != 1 {
+                return Error("\(id): expected exact binding for \(b.id)")
+            }
+            list.push(mut pending, (clone(b.alias), clone(b.id), pin, source.lock.Via(clone(id))))
+        }
+        for member in content.members {
+            if member.len > SOURCE_FILE_LIMIT_BYTES {
+                return Error("file exceeds limit: \(member.path)")
+            }
+            let module = source.content.joined(member.module)
+            // Regex imports the Unicode root as ucd. In a flat graph the root is the alias.
+            let name = if alias == "ucd" && module == "unicode" {
+                "ucd"
+            } else {
+                take module
+            }
+            let body = list.slice(content.raw, member.start, member.start + member.len)
+            // native.mark_stored recognizes pinned packages by their file-less units.
+            list.push(mut units, ("\(alias).\(name)", clone(body)))
+        }
+    }
+    Ok(take units)
+}
+
+fn git_units(
+    d: Dir,
+    doc: source.hdata.Document,
+    release: Option[String],
+) -> Result[List[(String, Bytes)], String] waits {
     let Some(node) = hdata_find_field(doc, source.hdata.root(), "dependencies") else {
         return Error("missing CLI dependencies")
     }
@@ -176,34 +295,12 @@ fn git_units(d: Dir, doc: source.hdata.Document) -> Result[List[(String, Bytes)]
             source: pkg_resolve.StoreSource,
             authority_mask: authority_mask,
         ) = dep.binding else {
-            return Error("expected stored hirsel.ai/git@1 with Dir authority")
+            return Error("expected stored hirsel.ai/git@1")
         }
-        if package_name != "hirsel.ai/git"
-            || major != 1
-            || Some(authority_mask) != check.audit_grant_mask("Dir") {
-            return Error("expected stored hirsel.ai/git@1 with Dir authority")
+        if package_name != "hirsel.ai/git" || major != 1 {
+            return Error("expected stored hirsel.ai/git@1")
         }
-        let store = std.dir.narrow(d, "core/vendor") ?=> |_| "cannot open core/vendor"
-        let Some(
-            content,
-        ) = pkg_archive_core.store_read(store, root, generation_platform.release())? else {
-            return Error("missing Git package \(source.lock.root_display(root))")
-        }
-        if content.id != "hirsel.ai/git@1"
-            || list.len(content.bindings) != 1
-            || content.bindings[0].id != "std@1"
-            || content.bindings[0].tag != 0 {
-            return Error("expected hirsel.ai/git@1 with only std@1")
-        }
-        let mut units: List[(String, Bytes)] = []
-        for take file in pkg_archive_core.content_sources(content) {
-            if list.len(file.body) > SOURCE_FILE_LIMIT_BYTES {
-                return Error("file exceeds limit: \(file.path)")
-            }
-            let pkg_archive_core.DecodedSource(module: take parts, body: take body, ..) = take file
-            list.push(mut units, ("git.\(source.content.joined(parts))", take body))
-        }
-        return Ok(take units)
+        return git_closure(d, root, authority_mask, release)
     }
     Error("missing CLI Git dependency")
 }
@@ -238,7 +335,7 @@ fn load_cli_units(
         Ok(take parsed) => take parsed,
         Error(_) => return Error("failed to parse compiler/hirsel-cli-args/hirsel.hdata"),
     }
-    for take unit in git_units(d, cli_doc)? {
+    for take unit in git_units(d, cli_doc, generation_platform.release())? {
         list.push(mut out, take unit)
     }
     let cli_sources = hdata_read_sources(cli_doc, source.hdata.root())?
