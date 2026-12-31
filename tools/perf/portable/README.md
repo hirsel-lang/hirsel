@@ -173,7 +173,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 
 ## Workloads
 
-The sibling `hirsel-public-benchmarks` repository supplies four paired suites.
+The sibling `hirsel-public-benchmarks` repository supplies five paired suites.
 Pass the suite directory to `--workload` when making the bundle or running it
 in place. For example, select `--rows iteration-koru/fms-hash-opaque`. The
 miner stages each selected directory from the sibling repository's `main`.
@@ -187,6 +187,7 @@ same logical visit count as a runtime-bound loop.
 | `iteration-koru` | 13 literal, runtime-bound, array, callback and channel cases against Rust with kernel time |
 | `json-koru` | Recognition, tokens, DOM traversal, partial and full typed decoding against Go with parse and batch times |
 | `ecs-koru` | 29 component iteration, insertion, fusion, layout, sparse access and churn cases against C. Each row checks the final state and work count and measures kernel time. |
+| `temporal-mini` | Seven paired three-step workflow cases against C with zlib. Memory, buffered and fsync modes compare 250 and 1,000 workflows per batch. A 251-workflow case checks the partial final batch. The oracle checks event counts, commits, WAL bytes and the checksum. |
 
 ### Built-in workloads
 
