@@ -497,6 +497,8 @@ fn only_the_same_files_tools_and_setting_compare() -> Result[(), String] {
 
 fn outcome(status: judge.Status) -> judge.Outcome {
     judge.Outcome(
+        variant: "faithful",
+        evidence_samples: list.new(),
         workload: "w",
         row: "r",
         engine: "e",
@@ -591,6 +593,8 @@ fn only_measured_rows_pass_or_become_a_baseline() -> Result[(), String] {
 
 fn ran(row: String, commit: String, landed: u64, at: u64) -> judge.Outcome {
     judge.Outcome(
+        variant: "faithful",
+        evidence_samples: list.new(),
         workload: "w",
         row: clone(row),
         engine: "e",
@@ -1266,6 +1270,123 @@ fn a_counted_zero_stays_on_its_counter() -> Result[(), String] {
     )?
     if option.is_some(counted_zero.unavailable) || !float.eq(counted_zero.values[0], 0.0) {
         return Error("a reported profile zero was not kept")
+    }
+    Ok(())
+}
+
+const ASM_SHA: String = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+fn variant_row(fields: String) -> Result[workload.Row, String] {
+    let w = workload.parse(
+        "{\"schema\":\"hirsel.perf.workload/1\",\"id\":\"w\",\"title\":\"trees\",\"rows\":[{\"id\":\"r\"\(fields),\"engines\":[{\"engine\":\"e\",\"argv\":[\"trees\"]},{\"engine\":\"ref\",\"argv\":[\"peer\"]}],\"metrics\":[{\"name\":\"p50\",\"unit\":\"ns\",\"better\":\"lower\",\"from\":\"wall\"}],\"checks\":{\"expect\":{\"/nodes\":19659600},\"same\":[\"/answer\"]}}]}",
+    )?
+    Ok(clone(w.rows[0]))
+}
+
+@test
+fn variant_evidence_is_typed_and_belongs_to_one_engine() -> Result[(), String] {
+    let r = variant_row(
+        ",\"variant\":\"arena\",\"evidence\":{\"work\":[\"/nodes\"],\"live\":[\"/answer\"],\"phases\":[{\"name\":\"build\",\"path\":\"/build\"},{\"name\":\"walk\",\"path\":\"/walk\"}],\"assembly\":[{\"engine\":\"e\",\"path\":\"/asm\",\"sha256\":\"\(ASM_SHA)\",\"instructions\":16}]}",
+    )?
+    let input = "{\"nodes\":19659600,\"answer\":5,\"build\":700,\"walk\":300"
+    let asm = ",\"asm\":{\"sha256\":\"\(ASM_SHA)\",\"instructions\":16}}"
+    let got = judge.read(r, r.arms[0], sample("\(input)\(asm)"))?
+    let peer = judge.read(r, r.arms[1], sample("\(input)}"))?
+    assert(r.variant == "arena" && got.same == peer.same)
+    let common =
+        "{\"work\":{\"/nodes\":19659600},\"live\":{\"/answer\":5},\"phases\":[{\"name\":\"build\",\"ns\":700},{\"name\":\"walk\",\"ns\":300}]"
+    assert(peer.evidence == Some("\(common)}"))
+    let expected = "\(common),\"assembly\":[{\"engine\":\"e\",\"path\":\"/asm\",\"sha256\":\"\(ASM_SHA)\",\"instructions\":16}]}"
+    assert(got.evidence == Some(clone(expected)))
+    let mut o = outcome(Ok)
+    o.variant = clone(r.variant)
+    o.evidence_samples = [clone(expected)]
+    let json = judge.result_json(report([o]))
+    assert(string.contains(json, "\"evidence_samples\":[\(expected)]"))
+    for bad in [
+        "\(input)}", "\(input),\"asm\":{\"sha256\":\"\(ASM_SHA)\",\"instructions\":17}}", "\(input),\"asm\":{\"sha256\":\"\(ASM_SHA)\",\"instructions\":\"16\"}}", "\(input),\"asm\":{\"sha256\":\"bogus\",\"instructions\":16}}", "{\"nodes\":16383,\"answer\":5,\"build\":700,\"walk\":300\(asm)", "{\"nodes\":19659600,\"answer\":5,\"build\":700,\"walk\":301\(asm)", "{\"nodes\":19659600,\"answer\":5,\"build\":700\(asm)", "{\"nodes\":19659600,\"answer\":5,\"build\":700,\"walk\":0\(asm)", "{\"nodes\":19659600,\"answer\":5,\"build\":700,\"walk\":5.5\(asm)", "{\"nodes\":19659600,\"answer\":5,\"build\":700,\"walk\":\"5\"\(asm)",
+    ] {
+        if result.is_ok(judge.read(r, r.arms[0], sample(bad))) {
+            return Error("accepted incorrect evidence \(bad)")
+        }
+    }
+    for bad in ["0", "false", "null", "\"1\"", "1.5", "[]", "{}"] {
+        let stdout = "{\"nodes\":19659600,\"answer\":\(bad),\"build\":700,\"walk\":300}"
+        assert(result.is_err(judge.read(r, r.arms[1], sample(stdout))))
+    }
+    Ok(())
+}
+
+@test
+fn variants_partition_baselines_tiers_and_scale_series() -> Result[(), String] {
+    let normal = variant_row("")?
+    assert(normal.variant == "faithful" && option.is_none(normal.evidence))
+    let reading = judge.read(normal, normal.arms[0], sample("{\"nodes\":19659600,\"answer\":5}"))?
+    assert(option.is_none(reading.evidence))
+    let mut rows: List[judge.Outcome] = list.new()
+    for v in ["faithful", "parallel", "arena", "fold", "hoisted"] {
+        let r = variant_row(",\"variant\":\"\(v)\"")?
+        let mut o = outcome(Ok)
+        o.variant = clone(r.variant)
+        o.tier = Some("trees")
+        o.values[0].value = float.from_int(list.len(rows) + 1u64)
+        list.push(mut rows, take o)
+    }
+    let means = judge.means(rows)
+    assert(list.len(means) == 5 && means[0].tier == "trees" && means[4].tier == "trees@hoisted")
+    let json = judge.result_json(report(rows))
+    let past = judge.baseline(json)?
+    assert(past.values[0].row == "w/r" && past.values[4].row == "w/r@hoisted")
+    for i in 0u64 .. list.len(rows) {
+        let (
+            _,
+            _,
+            xs,
+        ) = judge.judge(
+            workload.row_key("w/r", rows[i].variant),
+            "e",
+            "d",
+            "t",
+            judge.setting(machine()),
+            Some(clone(past)),
+            normal.metrics,
+            [[7.0]],
+            "",
+        )
+        let Some(value) = xs[0].baseline else {
+            return Error("lost baseline for \(rows[i].variant)")
+        }
+        assert(float.eq(value, rows[i].values[0].value))
+    }
+    let mut sizes = shape_outcomes("n")
+    sizes[0].variant = "fold"
+    sizes[1].variant = "fold"
+    assert(list.is_empty(judge.growth(sizes)))
+    Ok(())
+}
+
+@test
+fn variant_schema_refuses_invalid_or_ambiguous_evidence() -> Result[(), String] {
+    for x in [
+        "\"variant\":\"fastest\"",
+        "\"variant\":null",
+        "\"evidence\":{}",
+        "\"evidence\":{\"live\":[]}",
+        "\"evidence\":{\"work\":[\"nodes\"]}",
+        "\"evidence\":{\"work\":[\"/nodes\",\"/nodes\"]}",
+        "\"evidence\":{\"work\":[\"/nodes\"],\"live\":[\"/nodes\"]}",
+        "\"evidence\":{\"phases\":[{\"name\":\"a\",\"path\":\"/n\"},{\"name\":\"a\",\"path\":\"/m\"}]}",
+        "\"evidence\":{\"assembly\":[{\"engine\":\"unknown\",\"path\":\"/asm\",\"instructions\":16}]}",
+        "\"evidence\":{\"assembly\":[{\"engine\":\"e\",\"path\":\"/asm\",\"sha256\":\"bad\"}]}",
+        "\"evidence\":{\"assembly\":[{\"engine\":\"e\",\"path\":\"/asm\",\"instructions\":0}]}",
+        "\"evidence\":{\"assembly\":[{\"engine\":\"e\",\"path\":\"/asm\",\"instructions\":null}]}",
+        "\"evidence\":{\"assembly\":[{\"engine\":\"e\",\"path\":\"/asm\"}]}",
+        "\"evidence\":{\"assembly\":[{\"path\":\"/asm\",\"instructions\":4}]}",
+        "\"evidence\":{\"assembly\":[{\"engine\":\"e\",\"path\":\"/asm\",\"instruction\":4}]}",
+    ] {
+        if result.is_ok(variant_row(",\(x)")) {
+            return Error("accepted \(x)")
+        }
     }
     Ok(())
 }

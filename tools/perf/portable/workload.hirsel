@@ -73,6 +73,34 @@ pub type Reference: key + send {
 /// The entry of `same` that stands for the bytes of the row's artifact.
 pub const ARTIFACT: String = "artifact"
 
+/// The comparison class of a benchmark implementation. `faithful` is the default and
+/// preserves the direct contract of the reference implementation.
+pub fn variants() -> List[String] {
+    ["faithful", "parallel", "arena", "fold", "hoisted"]
+}
+
+pub type PhaseEvidence: key + send {
+    name: String,
+    path: String
+}
+
+/// A declared emitted-code receipt. All paths refer to the measured program's JSON output.
+/// The digest and instruction count are optional independently, so a workload may require one
+/// or both without inventing evidence for an engine that did not emit it.
+pub type AssemblyEvidence: key + send {
+    engine: String,
+    path: String,
+    sha256: Option[String],
+    instructions: Option[u64]
+}
+
+pub type Evidence: key + send {
+    work: List[String],
+    live: List[String],
+    phases: List[PhaseEvidence],
+    assembly: List[AssemblyEvidence]
+}
+
 /// A row's size in a series whose cost must grow linearly with `n`.
 pub type Scale: key + send {
     series: String,
@@ -100,6 +128,8 @@ pub type Checks: key + send {
 
 pub type Row: key + send {
     id: String,
+    /// One of `faithful`, `parallel`, `arena`, `fold`, or `hoisted`.
+    variant: String,
     samples: u64,
     warmup: u64,
     timeout_s: u64,
@@ -113,9 +143,20 @@ pub type Row: key + send {
     /// The finished file every sample leaves. Its sizes are recorded whether or not a metric
     /// reads one.
     artifact: Option[String],
+    evidence: Option[Evidence],
     arms: List[Arm],
     metrics: List[Metric],
     checks: Checks
+}
+
+/// Baselines use this qualified key so different implementation variants never compare with
+/// one another. The default keeps the historical row identity intact.
+pub fn row_key(id: String, variant: String) -> String {
+    if variant == "faithful" {
+        clone(id)
+    } else {
+        "\(id)@\(variant)"
+    }
 }
 
 /// A program outside the bundle: `argv` must exit zero and print `expect`.
@@ -454,12 +495,144 @@ fn checks[in r](x: std.json.Json in r, at: String) -> Result[Checks, String] {
     ))
 }
 
+pub fn variant[in r](x: std.json.Json in r, at: String) -> Result[String, String] {
+    let v = option.unwrap_or(opt_text(x, at, "variant")?, "faithful")
+    if !list.contains(variants(), v) {
+        return Error("\(at).variant must be one of \(joined(variants()))")
+    }
+    Ok(v)
+}
+
+fn evidence_path(path: String, at: String, mut used: List[String]) -> Result[(), String] {
+    if !string.starts_with(path, "/") || path == "/" || list.contains(used, path) {
+        return Error("\(at) requires distinct output paths starting with /, got \(path)")
+    }
+    list.push(mut used, clone(path))
+    Ok(())
+}
+
+fn evidence_paths[in r](
+    e: std.json.Json in r,
+    at: String,
+    key: String,
+    mut used: List[String],
+) -> Result[List[String], String] {
+    let Some(v) = std.json.field(e, key) else {
+        return Ok(list.new())
+    }
+    let paths = texts(v, "\(at).\(key)")?
+    if list.is_empty(paths) {
+        return Error("\(at).\(key) cannot be empty")
+    }
+    for path in paths {
+        evidence_path(path, "\(at).\(key)", mut used)?
+    }
+    Ok(paths)
+}
+
+fn parse_evidence[in r](
+    e: std.json.Json in r,
+    at: String,
+    arms: List[Arm],
+) -> Result[Evidence, String] {
+    only(e, at, ["work", "live", "phases", "assembly"])?
+    let mut used: List[String] = list.new()
+    let work = evidence_paths(e, at, "work", mut used)?
+    let live = evidence_paths(e, at, "live", mut used)?
+    let mut phases: List[PhaseEvidence] = list.new()
+    if let Some(all) = std.json.field(e, "phases") {
+        let n = option.unwrap_or(std.json.array_len(all), 0u64)
+        if n == 0 {
+            return Error("\(at).phases must be a non-empty list")
+        }
+        for i in 0u64 .. n {
+            let Some(p) = std.json.array_get(all, i) else {
+                return Error("\(at).phases[\(i)] is missing")
+            }
+            let here = "\(at).phases[\(i)]"
+            only(p, here, ["name", "path"])?
+            let path = text(p, here, "path")?
+            evidence_path(path, here, mut used)?
+            let name = id(p, here, "name")?
+            for seen in phases {
+                if seen.name == name {
+                    return Error("\(at).phases repeats \(name)")
+                }
+            }
+            list.push(mut phases, PhaseEvidence(name: name, path: path))
+        }
+    }
+    let mut assembly: List[AssemblyEvidence] = list.new()
+    if let Some(all) = std.json.field(e, "assembly") {
+        let n = option.unwrap_or(std.json.array_len(all), 0u64)
+        if n == 0 {
+            return Error("\(at).assembly must be a non-empty list")
+        }
+        for i in 0u64 .. n {
+            let Some(a) = std.json.array_get(all, i) else {
+                return Error("\(at).assembly[\(i)] is missing")
+            }
+            let here = "\(at).assembly[\(i)]"
+            only(a, here, ["engine", "path", "sha256", "instructions"])?
+            let engine = id(a, here, "engine")?
+            let mut found = false
+            for arm in arms {
+                if arm.engine == engine {
+                    found = true
+                }
+            }
+            if !found {
+                return Error("\(here).engine \(engine) is not in this row")
+            }
+            let path = text(a, here, "path")?
+            if !string.starts_with(path, "/") || path == "/" || list.contains(used, path) {
+                return Error("\(here).path must point to an assembly record")
+            }
+            let sha = opt_text(a, here, "sha256")?
+            if let Some(s) = sha {
+                if !model.wire.is_hex(s, 64u64) {
+                    return Error("\(here).sha256 must be 64 lowercase hex characters")
+                }
+            }
+            let instructions = match std.json.field(a, "instructions") {
+                None => None,
+                Some(v) => match std.json.as_u64(v) {
+                    Some(n) => Some(n),
+                    None => return Error("\(here).instructions must be a positive integer"),
+                },
+            }
+            if instructions == Some(0u64) || (option.is_none(sha) && option.is_none(instructions)) {
+                return Error("\(here) requires a digest or a positive instruction count")
+            }
+            for prior in assembly {
+                if prior.engine == engine && prior.path == path {
+                    return Error("\(at).assembly repeats \(engine)/\(path)")
+                }
+            }
+            list.push(
+                mut assembly,
+                AssemblyEvidence(
+                    engine: engine,
+                    path: path,
+                    sha256: sha,
+                    instructions: instructions,
+                ),
+            )
+        }
+    }
+    if list.is_empty(used) && list.is_empty(assembly) {
+        return Error("\(at) declares nothing")
+    }
+    Ok(Evidence(work: work, live: live, phases: phases, assembly: assembly))
+}
+
 fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
     only(
         x,
         at,
         [
             "id",
+            "variant",
             "samples",
             "warmup",
             "timeout_s",
@@ -471,8 +644,10 @@ fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
             "engines",
             "metrics",
             "checks",
+            "evidence",
         ],
     )?
+    let variant = variant(x, at)?
     let server: Option[Server] = match std.json.field(x, "server") {
         None => None,
         Some(s) => {
@@ -553,6 +728,10 @@ fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
         return Error("\(at) needs at least one engine and one metric")
     }
     let artifact = opt_text(x, at, "artifact")?
+    let evidence = match std.json.field(x, "evidence") {
+        None => None,
+        Some(e) => Some(parse_evidence(e, "\(at).evidence", arms)?),
+    }
     let mut sized = false
     for m in metrics {
         match m.source {
@@ -601,6 +780,7 @@ fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
     }
     Ok(Row(
         id: id(x, at, "id")?,
+        variant: variant,
         samples: number(x, at, "samples", 3u64, 1u64, 1000u64)?,
         warmup: number(x, at, "warmup", 0u64, 0u64, 1000u64)?,
         timeout_s: number(x, at, "timeout_s", 600u64, 1u64, 86400u64)?,
@@ -612,6 +792,7 @@ fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
         scale: scale,
         server: server,
         artifact: artifact,
+        evidence: evidence,
         arms: arms,
         metrics: metrics,
         checks: rules,

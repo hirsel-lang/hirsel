@@ -13,6 +13,7 @@ pub type Sample {
 
 /// A sample's metrics in row order and what its peers must repeat.
 pub type Reading {
+    evidence: Option[String],
     values: List[f64],
     same: List[String],
     unavailable: Option[String]
@@ -66,6 +67,8 @@ pub type Outcome {
     workload: String,
     row: String,
     engine: String,
+    variant: String,
+    evidence_samples: List[String],
     /// SHA-256 over the workload's files, and the programs it found outside the bundle.
     digest: String,
     tools: String,
@@ -254,6 +257,124 @@ fn at_path(x: std.json.Json, path: String) -> Option[View[std.json.Json]] in x {
     }
 }
 
+fn evidence_number(doc: std.json.Json, path: String) -> Result[u64, String] {
+    let Some(v) = at_path(doc, path) else {
+        return Error("missing evidence at \(path)")
+    }
+    match std.json.as_u64(v) {
+        Some(n) if n > 0u64 => Ok(n),
+        Some(_) | None => Error("evidence at \(path) must be a positive integer"),
+    }
+}
+
+fn applies(e: workload.Evidence, engine: String) -> bool {
+    if !list.is_empty(e.work) || !list.is_empty(e.live) || !list.is_empty(e.phases) {
+        return true
+    }
+    for a in e.assembly {
+        if a.engine == engine {
+            return true
+        }
+    }
+    false
+}
+
+fn evidence_sample(
+    row: workload.Row,
+    engine: String,
+    doc: std.json.Json,
+    wall_ns: Option[f64],
+) -> Result[Option[String], String] {
+    let Some(e) = row.evidence else {
+        return Ok(None)
+    }
+    if !applies(e, engine) {
+        return Ok(None)
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    if !list.is_empty(e.work) {
+        std.json.builder_key(mut b, "work")
+        std.json.begin_object(mut b)
+        for path in e.work {
+            let count = evidence_number(doc, path)?
+            std.json.builder_field_u64(mut b, path, count)
+        }
+        std.json.end_object(mut b)
+    }
+    if !list.is_empty(e.live) {
+        std.json.builder_key(mut b, "live")
+        std.json.begin_object(mut b)
+        for path in e.live {
+            let Some(v) = at_path(doc, path) else {
+                return Error("missing liveness evidence at \(path)")
+            }
+            if std.json.as_bool(v) != Some(true)
+                && option.unwrap_or(std.json.as_u64(v), 0u64) == 0
+                && option.unwrap_or(std.json.as_i64(v), 0i64) == 0 {
+                return Error("liveness evidence at \(path) must be true or a nonzero integer")
+            }
+            kept(mut b, path, v)
+        }
+        std.json.end_object(mut b)
+    }
+    if !list.is_empty(e.phases) {
+        let Some(wall) = wall_ns else {
+            return Error("cannot check phase timing without wall time")
+        }
+        let mut elapsed = 0u64
+        std.json.builder_key(mut b, "phases")
+        std.json.begin_array(mut b)
+        for p in e.phases {
+            let ns = evidence_number(doc, p.path)?
+            elapsed = int.saturating_add(elapsed, ns)
+            if !(float.from_int(elapsed) <= wall) {
+                return Error("phase \(p.name) exceeds the measured wall time")
+            }
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "name", p.name)
+            std.json.builder_field_u64(mut b, "ns", ns)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+    }
+    let mut emitted = false
+    for a in e.assembly {
+        if a.engine != engine {
+            continue
+        }
+        let Some(record) = at_path(doc, a.path) else {
+            return Error("no assembly for \(engine) at \(a.path)")
+        }
+        if !emitted {
+            std.json.builder_key(mut b, "assembly")
+            std.json.begin_array(mut b)
+            emitted = true
+        }
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "engine", engine)
+        std.json.builder_field_str(mut b, "path", a.path)
+        if let Some(want) = a.sha256 {
+            if std.json.text_field(record, "sha256") != Ok(clone(want)) {
+                return Error("wrong assembly digest for \(engine) at \(a.path)")
+            }
+            std.json.builder_field_str(mut b, "sha256", want)
+        }
+        if let Some(n) = a.instructions {
+            if std.json.u64_field(record, "instructions") != Ok(n) {
+                return Error("wrong static instruction count for \(engine) at \(a.path)")
+            }
+            std.json.builder_field_u64(mut b, "instructions", n)
+        }
+        std.json.end_object(mut b)
+    }
+    if emitted {
+        std.json.end_array(mut b)
+    }
+    std.json.end_object(mut b)
+    Ok(Some(std.json.finish_builder(take b)))
+}
+
 /// Text that differs whenever two JSON values do.
 fn spelled(x: std.json.Json, mut out: String) {
     if let Some(s) = workload.scalar(x) {
@@ -356,6 +477,11 @@ fn wants_output(row: workload.Row, arm: workload.Arm) -> bool {
     }
     if let Some(own) = arm.checks {
         if reads(own) {
+            return true
+        }
+    }
+    if let Some(e) = row.evidence {
+        if applies(e, arm.engine) {
             return true
         }
     }
@@ -676,6 +802,7 @@ fn read_in[in r](
     s: Sample,
     doc: std.json.Json in r,
 ) -> Result[Reading, String] {
+    let evidence = evidence_sample(row, arm.engine, doc, around(s, Wall))?
     check_in(row.checks, doc)?
     if let Some(own) = arm.checks {
         check_in(own, doc)?
@@ -706,6 +833,7 @@ fn read_in[in r](
         for metric in row.metrics {
             if metric.source == Counter(workload.DECIDING) {
                 return Ok(Reading(
+                    evidence: None,
                     values: list.new(),
                     same: take same,
                     unavailable: Some("phase PMU unavailable"),
@@ -728,6 +856,7 @@ fn read_in[in r](
                         return Error("the output's \(p) is not a number")
                     }
                     return Ok(Reading(
+                        evidence: None,
                         values: list.new(),
                         same: take same,
                         unavailable: Some("the compiler could not measure \(p)"),
@@ -762,7 +891,7 @@ fn read_in[in r](
     list.push(mut values, cycles)
     list.push(mut values, recorded_count(s, "branch-misses"))
     list.push(mut values, recorded_count(s, "cache-misses"))
-    Ok(Reading(values: values, same: same, unavailable: None))
+    Ok(Reading(evidence: evidence, values: values, same: same, unavailable: None))
 }
 
 /// The sample's metrics, or why it cannot count.
@@ -1311,7 +1440,8 @@ pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
         let Some(s) = o.scale else {
             continue
         }
-        let key = "\(o.workload)/\(s.series)/\(o.engine)"
+        let group = workload.row_key(s.series, o.variant)
+        let key = "\(o.workload)/\(group)/\(o.engine)"
         if list.contains(done, key) {
             continue
         }
@@ -1325,7 +1455,10 @@ pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
             let Some(t) = p.scale else {
                 continue
             }
-            if p.workload != o.workload || p.engine != o.engine || t.series != s.series {
+            if p.workload != o.workload
+                || p.engine != o.engine
+                || t.series != s.series
+                || p.variant != o.variant {
                 continue
             }
             for v in p.values {
@@ -1359,7 +1492,7 @@ pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
             Growth(
                 workload: clone(o.workload),
                 engine: clone(o.engine),
-                series: clone(s.series),
+                series: group,
                 metric: metric,
                 points: list.len(xs),
                 shape: shape,
@@ -1391,19 +1524,19 @@ pub type Crossover {
 
 fn growth_points(
     outcomes: List[Outcome],
-    workload: String,
+    suite: String,
     engine: String,
     series: String,
 ) -> List[(u64, f64, String, bool)] {
     let mut out: List[(u64, f64, String, bool)] = list.new()
     for o in outcomes {
-        if o.workload != workload || o.engine != engine {
+        if o.workload != suite || o.engine != engine {
             continue
         }
         let Some(s) = o.scale else {
             continue
         }
-        if s.series != series {
+        if workload.row_key(s.series, o.variant) != series {
             continue
         }
         for v in o.values {
@@ -1445,7 +1578,7 @@ pub fn crossovers(outcomes: List[Outcome]) -> List[Crossover] {
         let Some(s) = o.scale else {
             continue
         }
-        let key = (clone(o.workload), clone(s.series))
+        let key = (clone(o.workload), workload.row_key(s.series, o.variant))
         if !list.contains(series, key) {
             list.push(mut series, take key)
         }
@@ -1550,12 +1683,13 @@ pub fn means(outcomes: List[Outcome]) -> List[Mean] {
         let Some(tier) = o.tier else {
             continue
         }
+        let group = workload.row_key(tier, o.variant)
         for v in o.values {
             let mut at = list.len(out)
             for i in 0u64 .. list.len(out) {
                 let m = out[i]
                 if m.workload == o.workload
-                    && m.tier == tier
+                    && m.tier == group
                     && m.engine == o.engine
                     && m.metric == v.name {
                     at = i
@@ -1566,7 +1700,7 @@ pub fn means(outcomes: List[Outcome]) -> List[Mean] {
                     mut out,
                     Mean(
                         workload: clone(o.workload),
-                        tier: clone(tier),
+                        tier: clone(group),
                         engine: clone(o.engine),
                         metric: clone(v.name),
                         unit: clone(v.unit),
@@ -1657,6 +1791,15 @@ pub fn result_json(r: Report) -> String {
         std.json.begin_object(mut b)
         std.json.builder_field_str(mut b, "row", "\(o.workload)/\(o.row)")
         std.json.builder_field_str(mut b, "engine", o.engine)
+        std.json.builder_field_str(mut b, "variant", o.variant)
+        if !list.is_empty(o.evidence_samples) {
+            std.json.builder_key(mut b, "evidence_samples")
+            std.json.begin_array(mut b)
+            for report in o.evidence_samples {
+                assert(result.is_ok(std.json.builder_raw(mut b, report)))
+            }
+            std.json.end_array(mut b)
+        }
         std.json.builder_field_str(mut b, "workload_sha256", o.digest)
         std.json.builder_field_str(mut b, "tools", o.tools)
         std.json.builder_field_str(mut b, "commit", o.commit)
@@ -1890,6 +2033,7 @@ fn past_values[in r](doc: std.json.Json in r) -> Result[Baseline, String] {
         if text(x, "status")? != "ok" {
             continue
         }
+        let row = workload.row_key(text(x, "row")?, workload.variant(x, "baseline row")?)
         let measured_at = match std.json.field(x, "measured_at") {
             Some(_) => {
                 let at = std.json.u64_field(x, "measured_at") ?=> |_| string.from(BAD_FIELD)
@@ -1906,7 +2050,7 @@ fn past_values[in r](doc: std.json.Json in r) -> Result[Baseline, String] {
             list.push(
                 mut artifacts,
                 PastArtifact(
-                    row: text(x, "row")?,
+                    row: clone(row),
                     engine: text(x, "engine")?,
                     digest: text(x, "workload_sha256")?,
                     tools: text(x, "tools")?,
@@ -1922,7 +2066,7 @@ fn past_values[in r](doc: std.json.Json in r) -> Result[Baseline, String] {
                 list.push(
                     mut values,
                     Past(
-                        row: text(x, "row")?,
+                        row: clone(row),
                         engine: text(x, "engine")?,
                         digest: text(x, "workload_sha256")?,
                         tools: text(x, "tools")?,
@@ -2046,7 +2190,7 @@ fn peers(r: Report, o: Outcome, name: String, value: f64, higher: bool) -> Strin
     let mut out = string.new()
     let mut first = true
     for p in r.outcomes {
-        if p.workload != o.workload || p.row != o.row {
+        if p.workload != o.workload || p.row != o.row || p.variant != o.variant {
             continue
         }
         if first {
@@ -2280,7 +2424,7 @@ pub fn report_text(r: Report) -> String {
             list.push(mut unselected, "\(o.workload)/\(o.row)")
             continue
         }
-        let head = "| \(o.workload)/\(o.row) | \(o.engine)"
+        let head = "| \(o.workload)/\(workload.row_key(o.row, o.variant)) | \(o.engine)"
         let tested = match o.measured_at {
             Some(t) => model.amsterdam.text(t),
             None => string.from("—"),
