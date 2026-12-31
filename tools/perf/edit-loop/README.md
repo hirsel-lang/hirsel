@@ -61,9 +61,11 @@ The repository paths supply Git objects. They need the public benchmarks commit 
 
 ## Read the comparison
 
-Open the [local viewer](viewer.html) in a browser and choose `full/report.json`. It reads the file locally. Choose a program, build mode, step group and statistic. The data structure and generated groups give each program equal weight by taking the median of its per-program statistics. **Hirsel clocks** shows a dash when any readings for a clock are missing from the selection.
+Open the [local viewer](viewer.html) in a browser and choose `full/report.json`. It reads the file locally and checks each compiler's command times against the reported median and p95 in every mode. Choose a program, build mode, step group and statistic. The data structure and generated groups give each program equal weight by taking the median of its per-program statistics. **Hirsel clocks** shows a dash when any readings for a clock are missing from the selection.
 
-**Hirsel vs Go** compares release builds for workloads both compilers ran. Choose one command or a sequence. **New app + first repeat** includes the first unchanged build. **Edit + changed repeat** includes the first build after the edit and its unchanged repeat. **All six commands** also includes the second unchanged build and undo. For each program and compiler, the viewer sums command wall times within each trial, then takes the median across rounds. Setup, program checks and gaps between commands are excluded, so the sum measures time spent in compiler commands within a session.
+**Hirsel vs Go** compares release builds for all paired programs by default. When both groups are present, choose **Data structures** or **Generated programs** to limit the rows, ratio and win count to that group.
+
+Choose one command or a sequence. **New app + first repeat** includes the first unchanged build. **Repeat 1 + Repeat 2** combines just the two unchanged builds before the edit (`noop` and `settled`). **Edit + changed repeat** includes the first build after the edit and its unchanged repeat. **All six commands** spans the new app through undo. For each program and compiler, the viewer sums command wall times within each trial, then takes the median across rounds. Setup, program checks and gaps between commands are excluded.
 
 Each row shows the percentage difference from Go. The overall ratio is the geometric mean of the per-program Hirsel times divided by their Go times. A ratio below 1 means Hirsel took less time on that measure. The win count gives each program one vote and excludes ties.
 
