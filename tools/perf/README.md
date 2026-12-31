@@ -272,6 +272,18 @@ with its peer and `[fresh]`, `[stale]` or `[missing]`, and lists those to measur
 under "Peer benches to run again". `mine/veins.json` has the same in `peer_benches` and
 `flags`, beside `weights` and `veins`.
 
+Board C pairs a warm no-op with a single body edit in each of five portable programs.
+Each probe builds the extracted source once in the shared cache. A fixed-width comment
+identifies this run so an earlier sweep cannot supply the edited executable. The comment
+stays the same across all three builds. A failed build, a missing or ambiguous edit, or
+an unexpected edit kind leaves the pair out and names the problem in the sweep report.
+
+`compile_speed.md` and `compile_speed.json` rank elapsed costs. Add only top-level phases
+to recover the compile time. Rows such as `check/bodies` break down a phase. Queue time
+is part of elapsed time. Worker time sums work that can run concurrently. A zero is a
+measurement, and a dash or JSON null marks a missing measurement. The `report-phases_*.json`
+files also keep stages with only worker time.
+
 The live receipts are read from `--bench-dir`<!-- doc-ref: external -->, or from the `live` directory beside the
 receipt directory when there is one.
 

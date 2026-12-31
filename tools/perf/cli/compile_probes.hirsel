@@ -134,7 +134,8 @@ fn shell_quote(text: String) -> String {
 
 /// Shell script that reads a `portable_sources()` tarball from stdin into a throwaway scratch dir
 /// and runs a seed build, a clean `WarmNoOp` build, and a single-function-body `BodyOnly` build
-/// for every configured probe app.
+/// for every configured probe app. A fixed-width comment stays identical within the three builds
+/// and keeps later sweeps from restoring an earlier edited executable as a no-op.
 pub fn compile_probe_script(kit: String) -> String {
     let probes = incremental_probes()
     let mut extract = string.from("core/vendor")
@@ -144,9 +145,11 @@ pub fn compile_probe_script(kit: String) -> String {
     }
     let mut s =
         #|set -eu
-        #|tmp=$(mktemp -d "${TMPDIR:-/tmp}/hirsel-compile-probes.XXXXXX")
-        #|trap 'rm -rf "$tmp"' EXIT
-        #|export LC_ALL=C HIRSEL_RESIDENT_MAX=0 HIRSEL_CACHE_DIR="$tmp/cache" HIRSEL_MAX_JOBS=4
+        #|scratch="$HOME/.cache/hirsel-scratch"
+        #|mkdir -p "$scratch"
+        #|tmp=$(mktemp -d "$scratch/compile-probes.XXXXXXXXXXXX")
+        #|trap 'rm -rf "${tmp:?}"' EXIT
+        #|export LC_ALL=C HIRSEL_RESIDENT_MAX=0 HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=4
         #|
     string.push(mut s, "h=\(kit_word(remote_home_path(kit)))\n")
     string.push(
@@ -159,23 +162,30 @@ pub fn compile_probe_script(kit: String) -> String {
     string.push(mut s, "tar -xzf - -C \"$tmp\" \(extract)\n")
     string.push(
         mut s,
-        #|run_probe() {
-        #|  local name=$1 pkg=$2 rel=$3 before=$4 after=$5
+        #|run_probe() (
+        #|  name=$1 pkg=$2 rel=$3 before=$4 after=$5
         #|  shift 5
-        #|  local work="$tmp/work-$name"
-        #|  mkdir -p "$work"
-        #|  cp -R "$tmp/$pkg" "$work/app"
-        #|  cd "$work"
-        #|  "$h" lock app --offline --package-store "$tmp/core/vendor" >/dev/null
-        #|  "$h" build app --release --frozen --offline --package-store "$tmp/core/vendor" --no-debug-bundle --json --report-phases "$@" -o "$work/bin" >/dev/null
-        #|  local warm body
-        #|  warm=$("$h" build app --release --frozen --offline --package-store "$tmp/core/vendor" --no-debug-bundle --json --report-phases "$@" -o "$work/bin")
-        #|  printf '@probe %s warm_noop %s\n' "$name" "$(printf '%s' "$warm" | tr -d '\n')"
-        #|  awk -v b="$before" -v a="$after" 'BEGIN{n=0} {i=index($0,b); if(!n && i>0){$0=substr($0,1,i-1) a substr($0,i+length(b)); n=1} print} END{if(!n) exit 7}' "$work/app/$rel" > "$work/app/$rel.new"
-        #|  mv "$work/app/$rel.new" "$work/app/$rel"
-        #|  body=$("$h" build app --release --frozen --offline --package-store "$tmp/core/vendor" --no-debug-bundle --json --report-phases "$@" -o "$work/bin")
-        #|  printf '@probe %s body_only %s\n' "$name" "$(printf '%s' "$body" | tr -d '\n')"
-        #|}
+        #|  fail() { printf '@probe %s failed %s\n' "$name" "$1"; exit 0; }
+        #|  cd "$tmp/$pkg" || fail source
+        #|  build() {
+        #|    "$h" build . --release --frozen --offline --package-store "$tmp/core/vendor" --no-debug-bundle --json --report-phases "$@" -o "$tmp/$name"
+        #|  }
+        #|  "$h" lock . --offline --package-store "$tmp/core/vendor" >/dev/null || fail lock
+        #|  printf '\n// Board C %s\n' "${tmp##*.}" >> "$rel" || fail source
+        #|  build "$@" >/dev/null || fail seed
+        #|  warm=$(build "$@") || fail warm_noop
+        #|  awk -v b="$before" -v a="$after" '
+        #|    (i=index($0,b)) != 0 {
+        #|      if (seen++ || index(substr($0,i+1),b) || a==b) exit 7
+        #|      $0=substr($0,1,i-1) a substr($0,i+length(b))
+        #|    }
+        #|    {print}
+        #|    END {if(!seen) exit 7}
+        #|  ' "$rel" > "$rel.new" || fail edit
+        #|  mv "$rel.new" "$rel" || fail edit
+        #|  body=$(build "$@") || fail body_only
+        #|  printf '@probe %s %s\t%s\n' "$name" "$warm" "$body"
+        #|)
         #|
         ,
     )
@@ -186,70 +196,76 @@ pub fn compile_probe_script(kit: String) -> String {
             string.push(mut flags, shell_quote(clone(f)))
         }
         string.push(
-            mut s, "( run_probe \(shell_quote(p.project)) \(shell_quote(p.package_dir)) \(shell_quote(p.edit_file)) \(shell_quote(p.before)) \(shell_quote(p.after))\(flags) ) || printf '@probe_err %s failed\\n' \(shell_quote(p.project))\n",
+            mut s, "run_probe \(shell_quote(p.project)) \(shell_quote(p.package_dir)) \(shell_quote(p.edit_file)) \(shell_quote(p.before)) \(shell_quote(p.after))\(flags)\n",
         )
     }
     take s
 }
 
-fn expected_probe_kind(tag: String) -> Option[model.compile_speed.EditKind] {
-    match tag {
-        "warm_noop" => Some(model.compile_speed.WarmNoOp),
-        "body_only" => Some(model.compile_speed.BodyOnly),
-        _ => None,
+fn probe_report(
+    project: String,
+    raw: String,
+    expected: model.compile_speed.EditKind,
+) -> Result[(String, model.compile_speed.CompileReport), String] {
+    let mut report = model.compile_speed.parse_report(raw) ?=> |e| model.compile_speed.error_text(e)
+    if report.edit_kind != expected {
+        return Error(
+            "expected \(model.compile_speed.edit_kind_name(expected)), got \(model.compile_speed.edit_kind_name(report.edit_kind))",
+        )
     }
+    report.project = clone(project)
+    Ok((probe_filename(project, expected), take report))
 }
 
-/// Parses `@probe <project> <warm_noop|body_only> <json>` lines emitted by `compile_probe_script`.
-/// Refuses any report whose observed `edit_kind` does not match the probe tag.
+/// Admit both observations of a probe together, using the compiler's observed edit kinds.
 pub fn parse_compile_probe_output(
     output: String,
 ) -> (List[(String, model.compile_speed.CompileReport)], List[String]) {
     let mut reports: List[(String, model.compile_speed.CompileReport)] = []
     let mut errors: List[String] = []
+    let mut projects: List[String] = []
+    for p in incremental_probes() {
+        list.push(mut projects, clone(p.project))
+    }
+    let mut seen: List[String] = []
     let mut next = 0u64
     while let Some((line, after)) = string.next_split(output, next, "\n") {
         next = after
-        let trimmed = string.trim(line)
-        if let Some(err) = string.strip_prefix(trimmed, "@probe_err ") {
-            list.push(mut errors, "compile probe: \(err)")
+        let Some(rest) = string.strip_prefix(string.trim(line), "@probe ") else {
             continue
         }
-        let Some(rest) = string.strip_prefix(trimmed, "@probe ") else {
-            continue
-        }
-        let Some((project_s, after_proj)) = string.split_once(rest, " ") else {
+        let Some((project, payload)) = string.split_once(rest, " ") else {
             list.push(mut errors, "compile probe: incomplete line")
             continue
         }
-        let Some((tag_s, raw_json)) = string.split_once(after_proj, " ") else {
-            list.push(mut errors, "compile probe \(project_s): missing payload")
+        let name = string.from(project)
+        if !list.contains(projects, name) || list.contains(seen, name) {
+            list.push(mut errors, "compile probe \(name): unknown or repeated project")
             continue
         }
-        let project = string.from(project_s)
-        let tag = string.from(tag_s)
-        let Some(expected) = expected_probe_kind(clone(tag)) else {
-            list.push(mut errors, "compile probe \(project): unknown probe kind \(tag)")
+        list.push(mut seen, clone(name))
+        if let Some(stage) = string.strip_prefix(payload, "failed ") {
+            list.push(mut errors, "compile probe \(name): failed \(stage)")
             continue
         }
-        match model.compile_speed.parse_report(string.from(raw_json)) {
-            Ok(take parsed) => {
-                if parsed.edit_kind != expected {
-                    list.push(
-                        mut errors, "compile probe \(project) (\(tag)): got \(model.compile_speed.edit_kind_name(parsed.edit_kind))",
-                    )
-                    continue
-                }
-                let mut saved = take parsed
-                saved.project = clone(project)
-                let filename = probe_filename(project, saved.edit_kind)
-                list.push(mut reports, (filename, take saved))
+        let Some((warm, body)) = string.split_once(payload, "\t") else {
+            list.push(mut errors, "compile probe \(project): missing pair")
+            continue
+        }
+        let first = probe_report(name, string.from(warm), model.compile_speed.WarmNoOp)
+        let second = probe_report(name, string.from(body), model.compile_speed.BodyOnly)
+        match (take first, take second) {
+            (Ok(take a), Ok(take b)) => {
+                list.push(mut reports, take a)
+                list.push(mut reports, take b)
             },
-            Error(
-                e,
-            ) => list.push(
-                mut errors, "compile probe \(project) (\(tag)): \(model.compile_speed.error_text(e))",
-            ),
+            (Error(why), _)
+                | (_, Error(why)) => list.push(mut errors, "compile probe \(name): \(why)"),
+        }
+    }
+    for name in projects {
+        if !list.contains(seen, name) {
+            list.push(mut errors, "compile probe \(name): missing result")
         }
     }
     (take reports, take errors)

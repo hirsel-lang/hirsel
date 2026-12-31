@@ -31,9 +31,10 @@ pub type BodyKeyCause: codec + key {
 
 pub type CompileStage: codec + key {
     name: String,
-    wall_ns: u64,
-    queue_ns: u64,
-    worker_work_ns: u64,
+    // Board C adds wall and queue. Compiler elapsed time already includes queue.
+    wall_ns: Option[u64],
+    queue_ns: Option[u64],
+    worker_work_ns: Option[u64],
     work_done: u64,
     reused_bodies: u64,
     changed_body_work: u64,
@@ -68,15 +69,17 @@ fn count(x: std.json.Json, name: String) -> Result[u64, CompileError] {
     Ok(std.json.u64_field(x, name) ?=> |_| Missing(clone(name)))
 }
 
+fn measured(x: std.json.Json, name: String) -> Result[Option[u64], CompileError] {
+    Ok(std.json.opt_u64_field(x, name) ?=> |_| Invalid(clone(name)))
+}
+
 fn optional_count(x: std.json.Json, name: String) -> Result[u64, CompileError] {
-    let value = std.json.opt_u64_field(x, name) ?=> |_| Invalid(clone(name))
-    Ok(option.unwrap_or(value, 0u64))
+    Ok(option.unwrap_or(measured(x, name)?, 0u64))
 }
 
 fn first_count(x: std.json.Json, names: List[String]) -> Result[u64, CompileError] {
     for name in names {
-        let value = std.json.opt_u64_field(x, name) ?=> |_| Invalid(clone(name))
-        match value {
+        match measured(x, name)? {
             Some(value) => return Ok(value),
             None => (),
         }
@@ -113,12 +116,35 @@ fn invalidation(x: std.json.Json) -> Result[BodyKeyCause, CompileError] {
     ))
 }
 
+fn wall_without_queue(
+    elapsed: Option[u64],
+    queue: Option[u64],
+) -> Result[Option[u64], CompileError] {
+    let Some(ns) = elapsed else {
+        return Ok(None)
+    }
+    let wall = int.checked_sub(ns, option.unwrap_or(queue, 0u64)) ?=> |_| Invalid("queue_ns")
+    Ok(Some(wall))
+}
+
 fn stage(x: std.json.Json) -> Result[CompileStage, CompileError] {
+    let queue = measured(x, "queue_ns")?
+    let workers = measured(x, "worker_work_ns")?
+    let wall = match measured(x, "wall_ns")? {
+        Some(ns) => Some(ns),
+        None => match measured(x, "elapsed_ns")? {
+            Some(ns) => wall_without_queue(Some(ns), queue)?,
+            None => measured(x, "self_ns")?,
+        },
+    }
+    if wall == None && workers == None && queue == None {
+        return Error(Missing("wall_ns"))
+    }
     Ok(CompileStage(
         name: text(x, "name")?,
-        wall_ns: first_count(x, ["wall_ns", "elapsed_ns", "self_ns"])?,
-        queue_ns: optional_count(x, "queue_ns")?,
-        worker_work_ns: optional_count(x, "worker_work_ns")?,
+        wall_ns: wall,
+        queue_ns: queue,
+        worker_work_ns: workers,
         work_done: optional_count(x, "work_done")?,
         reused_bodies: optional_count(x, "reused_bodies")?,
         changed_body_work: optional_count(x, "changed_body_work")?,
@@ -193,12 +219,18 @@ fn main_reason(result: std.json.Json) -> String {
     best
 }
 
-fn response_stage(name: String, ns: u64, work: u64, reused: u64, cause: String) -> CompileStage {
+fn response_stage(
+    name: String,
+    ns: Option[u64],
+    work: u64,
+    reused: u64,
+    cause: String,
+) -> CompileStage {
     CompileStage(
         name: clone(name),
         wall_ns: ns,
-        queue_ns: 0,
-        worker_work_ns: 0,
+        queue_ns: None,
+        worker_work_ns: None,
         work_done: work,
         reused_bodies: reused,
         changed_body_work: 0,
@@ -206,8 +238,19 @@ fn response_stage(name: String, ns: u64, work: u64, reused: u64, cause: String) 
     )
 }
 
-// What `hirsel build --json --report-phases` prints. Its phases follow one another, so they add up
-// to the wall time. A stage inside a phase is named under it, and one that was not timed is left out.
+// The compiler's top-level stage names for phases with a more descriptive label.
+fn phase_stage(name: String) -> String {
+    match name {
+        "parse" => "source_read_parse",
+        "lower" => "lowering_passes",
+        "lower_codegen" => "lowering_codegen",
+        "link" => "layout_link",
+        _ => clone(name),
+    }
+}
+
+// Only the ordered phases add to the total. Their stage rows carry independent worker
+// measurements. Nested stages and work outside the phases still belong in the report.
 fn build_response(
     doc: std.json.Json,
     result: std.json.Json,
@@ -227,21 +270,29 @@ fn build_response(
     let cause = main_reason(result)
     let mut wall = 0u64
     let mut out: List[CompileStage] = list.new()
+    let mut roots: Map[String, u64] = map.new()
     for i in 0u64 .. option.unwrap_or(std.json.array_len(phases), 0u64) {
         let Some(row) = std.json.array_get(phases, i) else {
             return Error(Invalid("phases"))
         }
         let name = text(row, "name")?
         let ns = count(row, "ns")?
-        wall = int.saturating_add(wall, ns)
+        wall = int.checked_add(wall, ns) ?=> |_| Invalid("phases")
+        // The compiler folds repeated visits into a single stage.
+        let stage_name = phase_stage(name)
+        if let Some(at) = map.get(roots, stage_name) {
+            out[at].wall_ns = Some(option.unwrap_or(out[at].wall_ns, 0u64) + ns)
+            continue
+        }
+        map.put(mut roots, take stage_name, list.len(out))
         list.push(
             mut out,
             match name {
-                "check" => response_stage(name, ns, rechecked, kept, cause),
+                "check" => response_stage(name, Some(ns), rechecked, kept, cause),
                 "lower" | "codegen" | "lower_codegen" => {
-                    response_stage(name, ns, compiled, reused, "")
+                    response_stage(name, Some(ns), compiled, reused, "")
                 },
-                _ => response_stage(name, ns, 0, 0, ""),
+                _ => response_stage(name, Some(ns), 0, 0, ""),
             },
         )
     }
@@ -249,16 +300,40 @@ fn build_response(
         return Error(Invalid("phases"))
     }
     if let Some(nested) = std.json.field(result, "stages") {
-        for i in 0u64 .. option.unwrap_or(std.json.array_len(nested), 0u64) {
+        let count = std.json.array_len(nested) ?=> |_| Invalid("stages")
+        for i in 0u64 .. count {
             let Some(row) = std.json.array_get(nested, i) else {
                 return Error(Invalid("stages"))
             }
             let name = text(row, "name")?
             let within = std.json.opt_text_field(row, "within") ?=> |_| Invalid("within")
-            let elapsed = std.json.opt_u64_field(row, "elapsed_ns") ?=> |_| Invalid("elapsed_ns")
-            if let (Some(parent), Some(ns)) = (within, elapsed) {
-                list.push(mut out, response_stage("\(parent)/\(name)", ns, 0, 0, ""))
+            let elapsed = measured(row, "elapsed_ns")?
+            let queue = measured(row, "queue_ns")?
+            let workers = measured(row, "worker_work_ns")?
+            if elapsed == None && queue == None && workers == None {
+                continue
             }
+            // Only phases have unqualified names in the board's wall-time rollup.
+            let path = match (within, map.get(roots, name)) {
+                (Some(parent), _) => "\(parent)/\(name)",
+                (None, None) => "outside_phases/\(name)",
+                (None, Some(at)) => {
+                    if out[at].queue_ns != None || out[at].worker_work_ns != None {
+                        return Error(Invalid("stages"))
+                    }
+                    if elapsed != None && elapsed != out[at].wall_ns {
+                        return Error(Invalid("elapsed_ns"))
+                    }
+                    out[at].wall_ns = wall_without_queue(out[at].wall_ns, queue)?
+                    out[at].queue_ns = queue
+                    out[at].worker_work_ns = workers
+                    continue
+                },
+            }
+            let mut s = response_stage(path, wall_without_queue(elapsed, queue)?, 0, 0, "")
+            s.queue_ns = queue
+            s.worker_work_ns = workers
+            list.push(mut out, take s)
         }
     }
     Ok(CompileReport(
@@ -333,9 +408,9 @@ pub fn report_json(r: CompileReport) -> String {
     for stage in r.stages {
         std.json.begin_object(mut b)
         std.json.builder_field_str(mut b, "name", stage.name)
-        std.json.builder_field_u64(mut b, "wall_ns", stage.wall_ns)
-        std.json.builder_field_u64(mut b, "queue_ns", stage.queue_ns)
-        std.json.builder_field_u64(mut b, "worker_work_ns", stage.worker_work_ns)
+        std.json.builder_field_opt_u64(mut b, "wall_ns", stage.wall_ns)
+        std.json.builder_field_opt_u64(mut b, "queue_ns", stage.queue_ns)
+        std.json.builder_field_opt_u64(mut b, "worker_work_ns", stage.worker_work_ns)
         std.json.builder_field_u64(mut b, "work_done", stage.work_done)
         std.json.builder_field_u64(mut b, "reused_bodies", stage.reused_bodies)
         std.json.builder_field_u64(mut b, "changed_body_work", stage.changed_body_work)
@@ -370,6 +445,8 @@ pub type CompileRank: codec {
     stage: String,
     body_key: BodyKeyCause,
     critical_path_ns: u64,
+    queue_ns: Option[u64],
+    worker_work_ns: Option[u64],
     replay_floor_ns: u64,
     residual_ns: u64,
     redo_amplification: Option[f64],
@@ -392,7 +469,14 @@ pub fn rank(reports: List[CompileReport]) -> List[CompileRank] {
     let mut out: List[CompileRank] = list.new()
     for report in reports {
         for stage in report.stages {
-            let (critical, rest) = residual(stage.wall_ns, stage.queue_ns, report.replay_floor_ns)
+            let Some(wall) = stage.wall_ns else {
+                // Worker totals can overlap. They never stand in for elapsed time.
+                continue
+            }
+            let (
+                critical,
+                rest,
+            ) = residual(wall, option.unwrap_or(stage.queue_ns, 0u64), report.replay_floor_ns)
             let amp: Option[f64] = if stage.changed_body_work == 0u64 {
                 None
             } else {
@@ -411,6 +495,8 @@ pub fn rank(reports: List[CompileReport]) -> List[CompileRank] {
                     stage: clone(stage.name),
                     body_key: clone(stage.invalidation),
                     critical_path_ns: critical,
+                    queue_ns: stage.queue_ns,
+                    worker_work_ns: stage.worker_work_ns,
                     replay_floor_ns: report.replay_floor_ns,
                     residual_ns: rest,
                     redo_amplification: amp,
@@ -462,6 +548,8 @@ pub fn render_json(rows: List[CompileRank]) -> String {
         std.json.builder_field_str(mut b, "invalidation_cause", row.body_key.cause)
         std.json.builder_field_str(mut b, "first_difference", row.body_key.first_difference)
         std.json.builder_field_u64(mut b, "critical_path_ns", row.critical_path_ns)
+        std.json.builder_field_opt_u64(mut b, "queue_ns", row.queue_ns)
+        std.json.builder_field_opt_u64(mut b, "worker_work_ns", row.worker_work_ns)
         std.json.builder_field_u64(mut b, "replay_floor_ns", row.replay_floor_ns)
         std.json.builder_field_u64(mut b, "wall_minus_replay_floor_ns", row.residual_ns)
         optional_f64(mut b, "redo_amplification", row.redo_amplification)
@@ -472,13 +560,50 @@ pub fn render_json(rows: List[CompileRank]) -> String {
     std.json.finish_builder(take b)
 }
 
+fn duration(ns: Option[u64]) -> String {
+    match ns {
+        Some(value) => std.format.format_duration_ns(value),
+        None => "—",
+    }
+}
+
+fn cause_text(body: BodyKeyCause) -> String {
+    if body.cause == "" && body.first_difference == "" {
+        "—"
+    } else if body.cause == "" {
+        clone(body.first_difference)
+    } else if body.first_difference == "" {
+        clone(body.cause)
+    } else {
+        "\(body.cause) (\(body.first_difference))"
+    }
+}
+
 pub fn render_markdown(rows: List[CompileRank]) -> String {
+    let has_floor = list.any(
+        rows,
+        scoped fn(r: CompileRank) -> bool {
+            r.replay_floor_ns > 0
+        },
+    )
     let mut out =
-        "## Board C — Compile-Speed Veins\n\n| Project | Edit | Stage | BodyKey cause | Wall + queue − replay floor (ns) | Redo amplification | Cost per reused body |\n|---|---|---|---|---:|---:|---:|\n"
+        "## Board C — Compile-Speed Veins\n\nElapsed includes queue time. Worker work sums time across threads and can overlap. A dash means no measurement.\n\n| Project | Edit | Stage | Elapsed | Queue | Worker work |"
+    if has_floor {
+        string.push(mut out, " Above replay floor |")
+    }
+    string.push(mut out, " BodyKey cause | Redo × | ns/reused body |\n|---|---|---|---:|---:|---:|")
+    if has_floor {
+        string.push(mut out, "---:|")
+    }
+    string.push(mut out, "---|---:|---:|\n")
     for row in rows {
         string.push(
-            mut out, "| \(row.project) | \(edit_kind_name(row.edit_kind)) | \(row.stage) | \(row.body_key.cause) (\(row.body_key.first_difference)) | \(row.residual_ns) | ",
+            mut out, "| \(row.project) | \(edit_kind_name(row.edit_kind)) | \(row.stage) | \(std.format.format_duration_ns(row.critical_path_ns)) | \(duration(row.queue_ns)) | \(duration(row.worker_work_ns)) |",
         )
+        if has_floor {
+            string.push(mut out, " \(std.format.format_duration_ns(row.residual_ns)) |")
+        }
+        string.push(mut out, " \(cause_text(row.body_key)) | ")
         match row.redo_amplification {
             Some(x) => std.float.push_fixed64(mut out, x, 3u64),
             None => string.push(mut out, "—")
