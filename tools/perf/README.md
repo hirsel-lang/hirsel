@@ -273,6 +273,10 @@ under "Peer benches to run again". `mine/veins.json` has the same in `peer_bench
 `flags`, beside `weights` and `veins`.
 
 Board C pairs a warm no-op with a single body edit in each of five portable programs.
+The first table in `compile_speed.md` sums compiler phases for each build. It shows
+a report count for duplicate measurements. A warm executable restore can record only
+`artifact_hit`. The table excludes time the CLI spends outside the compiler phases.
+
 Each probe builds the extracted source once in the shared cache. A fixed-width comment
 identifies this run so an earlier sweep cannot supply the edited executable. The comment
 stays the same across all three builds. A failed build, a missing or ambiguous edit, or

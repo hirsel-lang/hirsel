@@ -2360,6 +2360,9 @@ are:
 
 Repeated visits to a stage appear separately. Its row in `otherData.stages` combines them.
 Worker totals and stages with only a duration have no interval to put on the timeline.
+For a build, the trace ends before the executable is written. The final `--metrics`
+and `--json` reports include that write under `save/image_write`. When the compiler
+restores the executable, `artifact_hit` can be the only recorded phase.
 
 `args.instructions_u` and `args.bytes` of a `phase`, `unit` or `pass` are the instructions the work took
 and the change in the bytes its thread holds. A `unit` or `pass` is recorded directly for the
