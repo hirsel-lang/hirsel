@@ -311,6 +311,10 @@ writes draft 2020-12 documents from these plans.
 `json.push_quoted(mut out, value)` appends one escaped JSON string, including
 quotes, to a String. `json.append_quoted` writes the same bytes to a Bytes buffer.
 
+Use `std.json.count_array(input)` to count the direct elements of a top-level
+array in one pass without allocating. It validates nested values and trailing
+input, reports `WrongKind` for a different root kind and uses `DEFAULT_LIMITS`.
+
 Use `decode` to read one complete value into an owned type or stream over it in place.
 Compose `visit_object` and `visit_array` for scoped, allocation-free traversal over
 `mut Cursor`, or `record_of` and `list_of(mut out, s, mut c, item)` to populate owned
