@@ -1363,7 +1363,7 @@ fn profitable_inline(
             }
         } else if bound_builder(m, c, mut l, target) {
             let body = embedded_body_of(m, c, mut l.program, target)
-            let Some((n, _)) = callback_body_cost(m, c, body, None, false) else {
+            let Some((n, _)) = callback_body_cost(m, c, l.program, body, None, false) else {
                 return refuse_inline(mut l, "bound_builder_unpriced")
             }
             n
@@ -2383,7 +2383,7 @@ fn callback_inline_cost(
         } else {
             None
         }
-        let (price, invoked) = callback_body_cost(m, c, body, receiver, false)?
+        let (price, invoked) = callback_body_cost(m, c, l.program, body, receiver, false)?
         if target == f && sig.result == types.UNIT && !invoked {
             return None
         }
@@ -2476,8 +2476,16 @@ fn bound_builder(m: source.syntax.Module, c: check.Checked, mut l: Lower, target
     true
 }
 
-// A scoped record whose fields are all callbacks that return to their caller.
-fn callback_record(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+// A scoped callback type can admit suspension even when this program has no
+// scheduler. Keep the effect restriction for task lowering and open libraries.
+fn embedded_callback_word(c: check.Checked, p: Program, t: u32) -> bool {
+    if !p.tasks && c.entry != None {
+        return types.scoped_callable(c.tys, t)
+    }
+    callback_word(c, t)
+}
+
+fn callback_record(m: source.syntax.Module, c: check.Checked, p: Program, t: u32) -> bool {
     if int.widen(t) < types.FIRST_COMPOSITE {
         return false
     }
@@ -2489,7 +2497,7 @@ fn callback_record(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
         return false
     }
     for i in check.low(row.fields) .. check.high(row.fields) {
-        if !callback_word(c, c.field_ty[i]) {
+        if !embedded_callback_word(c, p, c.field_ty[i]) {
             return false
         }
     }
@@ -2645,7 +2653,7 @@ fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u
             return None
         }
         let literal = lifted_of(m, c, mut l.program, f - list.len(m.functions))
-        if !callback_word(c, literal.ty) {
+        if !embedded_callback_word(c, l.program, literal.ty) {
             return None
         }
         carries = true
@@ -2657,11 +2665,11 @@ fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u
     for i in first .. list.len(sig.params) {
         let t = sig.params[i]
         if sig.modes[i] == source.syntax.PLAIN {
-            if callback_record(m, c, t) {
+            if callback_record(m, c, l.program, t) {
                 carries = true
                 continue
             }
-            if callback_word(c, t) {
+            if embedded_callback_word(c, l.program, t) {
                 continue
             }
             if let types.RecordOf(r) = c.tys[int.widen(t)] {
@@ -2677,9 +2685,14 @@ fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u
             return None
         }
     }
+    let local = if lifted {
+        owner == l.law_caller || c.entry != None && in_exits(l.exits, owner)
+    } else {
+        c.entry != None && !receiver
+    }
     if !carries && !makes_callback_record(m, c, mut l, f)
         || !ordinary_owner(m, owner)
-        || m.functions[owner].waits && (!lifted || l.program.tasks || owner != l.law_caller)
+        || m.functions[owner].waits && (l.program.tasks || !local)
         || unread_here(m, c, l, f)
         || check.runs_check(c, f)
         || check.runs_check(c, l.law_caller)
@@ -2689,7 +2702,7 @@ fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u
         return None
     }
     let body = embedded_body_of(m, c, mut l.program, f)
-    let (cost, invoked) = callback_body_cost(m, c, body, None, receiver)?
+    let (cost, invoked) = callback_body_cost(m, c, l.program, body, None, receiver)?
     if receiver && !invoked {
         return None
     }
@@ -2704,7 +2717,7 @@ fn makes_callback_record(m: source.syntax.Module, c: check.Checked, mut l: Lower
     }
     let mut named = false
     for t in signature_of(c, mut l.program, f).params {
-        if callback_record(m, c, t) {
+        if callback_record(m, c, l.program, t) {
             return false
         }
         if let types.StaticFnOf(_) = c.tys[int.widen(t)] {
@@ -2720,7 +2733,7 @@ fn makes_callback_record(m: source.syntax.Module, c: check.Checked, mut l: Lower
     }
     for id in check.written_nodes(m, body).exprs {
         let k: u64 = int.widen(id)
-        if c.kind[k] == check.RECORD && callback_record(m, c, c.types[k]) {
+        if c.kind[k] == check.RECORD && callback_record(m, c, l.program, c.types[k]) {
             return true
         }
     }
@@ -2746,7 +2759,7 @@ fn callbacks_known(
             && known_callee_literal(c, mut l, values[slot][0]) != None
     }
     for i in 0u64 .. list.len(values) {
-        if !callback_record(m, c, sig.params[i]) {
+        if !callback_record(m, c, l.program, sig.params[i]) {
             continue
         }
         let n = words(m, c, sig.params[i])
@@ -2967,6 +2980,7 @@ const CALLBACK_MAKER: u64 = 44
 fn callback_body_cost(
     m: source.syntax.Module,
     c: check.Checked,
+    p: Program,
     body: source.syntax.ExprId,
     receiver: Option[source.syntax.ExprId],
     list_receiver: bool,
@@ -2985,7 +2999,7 @@ fn callback_body_cost(
                     return None
                 }
                 let t = c.local_ty[int.widen(c.binds[k])]
-                if !types.plain(m, c.tys, c.field_ty, t) && !callback_record(m, c, t) {
+                if !types.plain(m, c.tys, c.field_ty, t) && !callback_record(m, c, p, t) {
                     return None
                 }
             }
@@ -3072,7 +3086,7 @@ fn callback_body_cost(
                         op == check.RECORD
                             && (
                                 types.plain(m, c.tys, c.field_ty, c.types[k])
-                                    || callback_record(m, c, c.types[k])
+                                    || callback_record(m, c, p, c.types[k])
                             )
                     )
                     && op != check.LIST_PUSH
@@ -3791,7 +3805,10 @@ fn embed_body(
         let n = words(m, c, sig.params[k])
         let calls = if sig.modes[k] == source.syntax.PLAIN
             && l.program.addressing != NamedRoom
-            && (callback_record(m, c, sig.params[k]) || callback_word(c, sig.params[k])) {
+            && (
+                callback_record(m, c, l.program, sig.params[k])
+                    || embedded_callback_word(c, l.program, sig.params[k])
+            ) {
             callback_functions(c, mut l, n, values[i], places[i], indirect[i])
         } else {
             ir.empty_list()
