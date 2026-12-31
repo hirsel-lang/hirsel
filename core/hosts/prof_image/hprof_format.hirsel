@@ -734,31 +734,39 @@ fn encode_summaries(mut out: Bytes, fns: List[FnCpuSummaryRow], lines: List[Line
 
 const REMARK_FIXED_BYTES: u64 = 44
 
+pub fn encoded_remark_size(r: CodegenRemarkRow) -> u64 noalloc {
+    REMARK_FIXED_BYTES
+        + string.byte_len(r.file)
+        + string.byte_len(r.kind)
+        + string.byte_len(r.outcome)
+        + string.byte_len(r.evidence_level)
+        + string.byte_len(r.details)
+}
+
 fn remark_bytes(rows: List[CodegenRemarkRow]) -> u64 noalloc {
-    let mut size = 4u64 + list.len(rows) * REMARK_FIXED_BYTES
+    let mut size = 4u64
     for r in rows {
-        size += string.byte_len(r.file)
-            + string.byte_len(r.kind)
-            + string.byte_len(r.outcome)
-            + string.byte_len(r.evidence_level)
-            + string.byte_len(r.details)
+        size += encoded_remark_size(r)
     }
     size
 }
 
+fn encode_remark(mut out: Bytes, r: CodegenRemarkRow) {
+    put_u64(mut out, r.function_id)
+    put_str(mut out, r.file)
+    put_u32(mut out, r.line)
+    put_u32(mut out, r.col)
+    put_str(mut out, r.kind)
+    put_str(mut out, r.outcome)
+    put_str(mut out, r.evidence_level)
+    put_u64(mut out, r.count)
+    put_str(mut out, r.details)
+}
+
 fn encode_remarks(mut out: Bytes, rows: List[CodegenRemarkRow]) {
     put_u32(mut out, int.truncate(list.len(rows)))
-    for i in 0u64 .. list.len(rows) {
-        let r = view rows[i]
-        put_u64(mut out, r.function_id)
-        put_str(mut out, r.file)
-        put_u32(mut out, r.line)
-        put_u32(mut out, r.col)
-        put_str(mut out, r.kind)
-        put_str(mut out, r.outcome)
-        put_str(mut out, r.evidence_level)
-        put_u64(mut out, r.count)
-        put_str(mut out, r.details)
+    for r in rows {
+        encode_remark(mut out, r)
     }
 }
 
@@ -1021,8 +1029,7 @@ fn has_only_snapshot_sections(p: Hprof) -> bool noalloc {
         && list.is_empty(p.code.rows)
 }
 
-pub fn encode(p: Hprof) -> Bytes {
-    let snap = is_snapshot(p) && has_only_snapshot_sections(p)
+fn encode_prefix(p: Hprof, snap: bool) -> Bytes {
     let approx = 256u64
         + list.len(p.meta) * 32
         + list.len(p.mappings) * 96
@@ -1084,6 +1091,14 @@ pub fn encode(p: Hprof) -> Bytes {
         let s9 = begin_section(mut out, SEC_SUMMARIES)
         encode_summaries(mut out, p.fn_cpu_summary, p.line_cpu_summary)
         end_section(mut out, s9)
+    }
+    take out
+}
+
+pub fn encode(p: Hprof) -> Bytes {
+    let snap = is_snapshot(p) && has_only_snapshot_sections(p)
+    let mut out = encode_prefix(p, snap)
+    if !snap {
         let s10 = begin_section(mut out, SEC_CODEGEN_REMARKS)
         let size = remark_bytes(p.codegen_remarks)
         let mut tail: Bytes = []
@@ -1102,6 +1117,55 @@ pub fn encode(p: Hprof) -> Bytes {
     let crc = std.crc32.hash(out)
     list.put_word_le(mut out, crc)
     take out
+}
+
+pub fn stream_remarks(
+    p: Hprof,
+    count: u64,
+    size: u64,
+    visit: scoped fn(scoped fn(CodegenRemarkRow)) -> Result[(), String],
+    send: scoped fn(Bytes) -> Result[(), String],
+) -> Result[(), String] {
+    let Some(n) = int.try_narrow::[u64, u32](count) else {
+        return Error("too many compiler remarks for a .hprof profile")
+    }
+    let mut out = encode_prefix(p, false)
+    let length = begin_section(mut out, SEC_CODEGEN_REMARKS)
+    list.set_word_le(mut out, length, size + 4)
+    put_u32(mut out, n)
+    let mut crc = std.crc32.hash(out)
+    send(out)?
+    list.clear(mut out)
+    let mut failure: Option[String] = None
+    let mut written = 0u64
+    let mut seen = 0u64
+    visit(
+        scoped fn(row: CodegenRemarkRow) {
+            if option.is_some(failure) {
+                return
+            }
+            encode_remark(mut out, row)
+            written += encoded_remark_size(row)
+            seen += 1
+            if list.len(out) >= 262144 {
+                crc = std.crc32.update(crc, out, 0, list.len(out))
+                if let Error(e) = send(out) {
+                    failure = Some(clone(e))
+                }
+                list.clear(mut out)
+            }
+        },
+    )?
+    if let Some(e) = failure {
+        return Error(clone(e))
+    }
+    if seen != count || written != size {
+        return Error("compiler remarks changed while writing the capture")
+    }
+    encode_tail(mut out, p)
+    crc = std.crc32.update(crc, out, 0, list.len(out))
+    list.put_word_le(mut out, crc)
+    send(out)
 }
 
 fn encode_tail(mut out: Bytes, p: Hprof) {
@@ -1521,6 +1585,59 @@ fn decode_summaries(
     Ok((take fns, take lines))
 }
 
+type RemarkReadError {
+    short: bool,
+    message: String,
+}
+
+fn remark_string(
+    mut c: std.cursor.Cursor,
+    limit: u64,
+    keep: bool,
+) -> Result[String, RemarkReadError] {
+    let value = std.cursor.take_text(mut c, U32Le, limit)
+        ?=> |e| RemarkReadError(
+            short: e == std.cursor.Short,
+            message: "invalid or truncated .hprof string",
+        )
+    if keep {
+        Ok(clone(value))
+    } else {
+        Ok("")
+    }
+}
+
+fn read_profile_remark(
+    mut c: std.cursor.Cursor,
+    limit: u64,
+    keep: bool,
+) -> Result[CodegenRemarkRow, RemarkReadError] {
+    let function_id = std.cursor.take_le::[u64](mut c)
+        ?=> |_| RemarkReadError(short: true, message: "truncated .hprof u64")
+    let file = remark_string(mut c, limit, keep)?
+    let line = std.cursor.take_le::[u32](mut c)
+        ?=> |_| RemarkReadError(short: true, message: "truncated .hprof u32")
+    let col = std.cursor.take_le::[u32](mut c)
+        ?=> |_| RemarkReadError(short: true, message: "truncated .hprof u32")
+    let kind = remark_string(mut c, limit, keep)?
+    let outcome = remark_string(mut c, limit, keep)?
+    let evidence_level = remark_string(mut c, limit, keep)?
+    let count = std.cursor.take_le::[u64](mut c)
+        ?=> |_| RemarkReadError(short: true, message: "truncated .hprof u64")
+    let details = remark_string(mut c, limit, keep)?
+    Ok(CodegenRemarkRow(
+        function_id: function_id,
+        file: take file,
+        line: line,
+        col: col,
+        kind: take kind,
+        outcome: take outcome,
+        evidence_level: take evidence_level,
+        count: count,
+        details: take details,
+    ))
+}
+
 fn decode_remarks(raw: Bytes) -> Result[List[CodegenRemarkRow], String] {
     let mut c = std.cursor.new(raw)
     let n = safe_capacity(
@@ -1530,47 +1647,101 @@ fn decode_remarks(raw: Bytes) -> Result[List[CodegenRemarkRow], String] {
     )?
     let mut out: List[CodegenRemarkRow] = list.with_capacity(n)
     for _ in 0u64 .. n {
-        let function_id = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated .hprof u64"
-        let file = clone(
-            std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-                ?=> |_| "invalid or truncated .hprof string",
-        )
-        let line = std.cursor.take_le::[u32](mut c) ?=> |_| "truncated .hprof u32"
-        let col = std.cursor.take_le::[u32](mut c) ?=> |_| "truncated .hprof u32"
-        let kind = clone(
-            std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-                ?=> |_| "invalid or truncated .hprof string",
-        )
-        let outcome = clone(
-            std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-                ?=> |_| "invalid or truncated .hprof string",
-        )
-        let evidence_level = clone(
-            std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-                ?=> |_| "invalid or truncated .hprof string",
-        )
-        let count = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated .hprof u64"
-        let details = clone(
-            std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-                ?=> |_| "invalid or truncated .hprof string",
-        )
-        list.push(
-            mut out,
-            CodegenRemarkRow(
-                function_id: function_id,
-                file: file,
-                line: line,
-                col: col,
-                kind: kind,
-                outcome: outcome,
-                evidence_level: evidence_level,
-                count: count,
-                details: details,
-            ),
-        )
+        let row = read_profile_remark(mut c, list.len(raw), true) ?=> |e| clone(e.message)
+        list.push(mut out, take row)
     }
     std.cursor.end(c) ?=> |_| "trailing bytes in .hprof section"
     Ok(take out)
+}
+
+pub opaque type MappedRemarks {
+    file: std.mmap.Map,
+    offsets: List[u64],
+    start: u64,
+    block: Bytes,
+}
+
+fn read_block(mut rows: MappedRemarks, at: u64, size: u64) -> Result[(), String] {
+    rows.start = at
+    list.clear(mut rows.block)
+    list.reserve(mut rows.block, size)
+    std.mmap.read_exact(mut rows.file, at, size, mut rows.block) ?=> |_| "could not read file"
+    Ok(())
+}
+
+fn remark_length(raw: Bytes, remaining: u64) -> Result[u64, RemarkReadError] {
+    let mut cursor = std.cursor.new(raw)
+    let _ = read_profile_remark(mut cursor, remaining, false)?
+    Ok(list.len(raw) - std.cursor.remaining(cursor))
+}
+
+fn index_remarks(mut rows: MappedRemarks, start: u64, end: u64) -> Result[(), String] {
+    if end - start < 4 {
+        return Error("truncated .hprof u32")
+    }
+    read_block(mut rows, start, std.order.min(end - start, 65536u64))?
+    let n = safe_capacity(
+        int.widen(list.word_le::[u32](rows.block, 0)),
+        end - start - 4,
+        REMARK_FIXED_BYTES,
+    )?
+    rows.offsets = list.with_capacity(n + 1)
+    let mut at = start + 4
+    for _ in 0u64 .. n {
+        list.push(mut rows.offsets, at)
+        loop {
+            let stop = rows.start + list.len(rows.block)
+            match remark_length(
+                list.slice(rows.block, at - rows.start, list.len(rows.block)),
+                end - at,
+            ) {
+                Ok(n) => {
+                    at += n
+                    break
+                },
+                Error(e) => {
+                    if !e.short || stop == end {
+                        return Error(clone(e.message))
+                    }
+                },
+            }
+            let size = std.order.max(65536u64, 2 * (stop - at))
+            read_block(mut rows, at, std.order.min(size, end - at))?
+        }
+    }
+    if at != end {
+        return Error("trailing bytes in .hprof section")
+    }
+    list.push(mut rows.offsets, at)
+    rows.start = start + 4
+    list.clear(mut rows.block)
+    Ok(())
+}
+
+pub fn mapped_count(rows: MappedRemarks) -> u64 noalloc {
+    int.saturating_sub(list.len(rows.offsets), 1)
+}
+
+pub fn mapped_remark(mut rows: MappedRemarks, index: u64) -> Result[CodegenRemarkRow, String] {
+    let start = rows.offsets[index]
+    let end = rows.offsets[index + 1]
+    let until = rows.start + list.len(rows.block)
+    if start < rows.start || end > until {
+        if index != 0 && (start > until || start < rows.start) {
+            let raw = object.mapped_bytes(mut rows.file, start, end - start)?
+            let mut cursor = std.cursor.new(raw)
+            let row = read_profile_remark(mut cursor, end - start, true) ?=> |e| clone(e.message)
+            std.cursor.end(cursor) ?=> |_| "trailing bytes in .hprof section"
+            return Ok(take row)
+        }
+        let length = std.order.max(65536u64, end - start)
+        let remaining = rows.offsets[mapped_count(rows)] - start
+        read_block(mut rows, start, std.order.min(length, remaining))?
+    }
+    let mut c = std.cursor.new(list.slice(rows.block, start - rows.start, end - rows.start))
+    let row = read_profile_remark(mut c, end - start, true) ?=> |e| clone(e.message)
+    std.cursor.end(c) ?=> |_| "trailing bytes in .hprof section"
+    Ok(take row)
 }
 
 fn decode_memory(raw: Bytes, mut p: Hprof) -> Result[(), String] {
@@ -2245,19 +2416,52 @@ fn meta_has_target(entries: List[MetaEntry]) -> bool noalloc {
     false
 }
 
+pub fn decode_mapped(
+    take file: std.mmap.Map,
+    head: Bytes,
+    mask: u32,
+) -> Result[(Hprof, MappedRemarks), String] {
+    let mut mapped = Some(MappedRemarks(file: take file, offsets: [], start: 0, block: []))
+    let p = decode_input(head, mut mapped, mask)?
+    Ok((take p, option.unwrap(take mapped)))
+}
+
 pub fn decode_sections(raw: Bytes, mask: u32) -> Result[Hprof, String] {
-    let total = list.len(raw)
+    let mut mapped: Option[MappedRemarks] = None
+    decode_input(raw, mut mapped, mask)
+}
+
+fn valid_crc(raw: Bytes, mut mapped: Option[MappedRemarks], end: u64) -> Result[bool, String] {
+    if let Some(mut rows) = mapped {
+        let mut at = 0u64
+        let mut crc = 0u32
+        while at < end {
+            let n = std.order.min(end - at, 262144u64)
+            read_block(mut rows, at, n)?
+            crc = std.crc32.update(crc, rows.block, 0, n)
+            at += n
+        }
+        read_block(mut rows, end, 4)?
+        return Ok(crc == list.word_le(rows.block, 0))
+    }
+    Ok(std.crc32.update(0, raw, 0, end) == list.word_le(raw, end))
+}
+
+fn decode_input(raw: Bytes, mut mapped: Option[MappedRemarks], mask: u32) -> Result[Hprof, String] {
+    let total = match mapped {
+        Some(rows) => std.mmap.len(rows.file),
+        None => list.len(raw),
+    }
     if !std.list.starts_with(raw, b"HPROF\0\0") {
         return Error("this is \(kind_of(raw)), not a .hprof profile")
     }
     if total < 24 {
         return Error("this .hprof file is cut short")
     }
-    let mut c = std.cursor.over(raw, 0, total - 4) ?=> |_| "this .hprof file is cut short"
+    let mut c = std.cursor.over(raw, 0, 20) ?=> |_| "this .hprof file is cut short"
     std.cursor.expect_magic(mut c, b"HPROF\0\0\x01")
         ?=> |_| "this .hprof file is from another version of hirsel: capture it again, or read it with the hirsel that wrote it"
-    let expected_crc: u32 = list.word_le(raw, total - 4)
-    if std.crc32.update(0, raw, 0, total - 4) != expected_crc {
+    if !valid_crc(raw, mut mapped, total - 4)? {
         return Error("corrupt .hprof file: CRC-32 checksum mismatch")
     }
     let version = std.cursor.take_le::[u32](mut c) ?=> |_| "truncated .hprof version"
@@ -2275,7 +2479,15 @@ pub fn decode_sections(raw: Bytes, mask: u32) -> Result[Hprof, String] {
     let mut seen: u32 = 0
     let mut seen_count: u64 = 0
     let mut fallback_snapshot = false
+    let mut at = 20u64
     for _ in 0u32 .. section_count {
+        let available = std.order.min(total - 4 - at, 12u64)
+        let header = if let Some(mut rows) = mapped {
+            object.mapped_bytes(mut rows.file, at, available)?
+        } else {
+            clone(list.slice(raw, at, at + available))
+        }
+        let mut c = std.cursor.new(header)
         let tag = std.cursor.take_le::[u16](mut c) ?=> |_| "truncated .hprof section tag"
         let sflags = std.cursor.take_le::[u16](mut c) ?=> |_| "truncated .hprof section flags"
         if sflags != 0 {
@@ -2290,50 +2502,28 @@ pub fn decode_sections(raw: Bytes, mask: u32) -> Result[Hprof, String] {
         }
         seen |= bit
         seen_count += 1
-        let payload = std.cursor.take_frame(mut c, U64Le, int.U64_MAX)
-            ?=> |_| "truncated .hprof section payload"
+        let size = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated .hprof section payload"
+        let start = at + 12
+        if size > total - 4 - start {
+            return Error("truncated .hprof section payload")
+        }
+        at = start + size
         let want = (mask & bit) != 0
-        if tag == SEC_RUN_META {
-            if want {
-                p.meta = decode_meta(payload)?
-                fallback_snapshot = !meta_has_target(p.meta)
-            } else if flags == 0 && section_count == 6 {
-                let meta = decode_meta(payload)?
-                fallback_snapshot = !meta_has_target(meta)
-            }
-        } else if !want {
+        if !want && !(tag == SEC_RUN_META && flags == 0 && section_count == 6) {
             continue
-        } else if tag == SEC_MAPPINGS {
-            p.mappings = decode_mappings(payload)?
-        } else if tag == SEC_THREADS {
-            p.threads = decode_threads(payload)?
-        } else if tag == SEC_FUNCTIONS {
-            p.functions = decode_functions(payload)?
-        } else if tag == SEC_FRAMES {
-            p.frames = decode_frames(payload)?
-        } else if tag == SEC_CALLSITES {
-            p.callsites = decode_callsites(payload)?
-        } else if tag == SEC_CPU_SAMPLES {
-            p.cpu_samples = decode_cpu_samples(payload)?
-        } else if tag == SEC_SOURCE_SNIPPETS {
-            p.source_snippets = decode_snippets(payload)?
-        } else if tag == SEC_SUMMARIES {
-            let (fns, lines) = decode_summaries(payload)?
-            p.fn_cpu_summary = take fns
-            p.line_cpu_summary = take lines
-        } else if tag == SEC_CODEGEN_REMARKS {
-            p.codegen_remarks = decode_remarks(payload)?
-        } else if tag == SEC_MEMORY {
-            decode_memory(payload, mut p)?
-        } else if tag == SEC_TASKS {
-            decode_tasks(payload, mut p)?
-        } else if tag == SEC_STAGES_AND_UNITS {
-            decode_stages_and_units(payload, mut p)?
-        } else if tag == SEC_CODE {
-            p.code = decode_code(payload)?
+        }
+        if let Some(mut rows) = mapped {
+            if tag == SEC_CODEGEN_REMARKS {
+                index_remarks(mut rows, start, at)?
+            } else {
+                let payload = object.mapped_bytes(mut rows.file, start, size)?
+                decode_payload(mut p, tag, payload, want, mut fallback_snapshot)?
+            }
+        } else {
+            decode_payload(mut p, tag, list.slice(raw, start, at), want, mut fallback_snapshot)?
         }
     }
-    if std.cursor.remaining(c) != 0 {
+    if at != total - 4 {
         return Error("trailing bytes after last .hprof section")
     }
     let whole = if flags == FLAG_SNAPSHOT {
@@ -2345,6 +2535,53 @@ pub fn decode_sections(raw: Bytes, mask: u32) -> Result[Hprof, String] {
         return Error("corrupt .hprof file: it holds \(seen_count) of its \(SECTIONS) sections")
     }
     Ok(take p)
+}
+
+fn decode_payload(
+    mut p: Hprof,
+    tag: u16,
+    payload: Bytes,
+    want: bool,
+    mut fallback_snapshot: bool,
+) -> Result[(), String] {
+    if tag == SEC_RUN_META {
+        if want {
+            p.meta = decode_meta(payload)?
+            fallback_snapshot = !meta_has_target(p.meta)
+        } else {
+            let meta = decode_meta(payload)?
+            fallback_snapshot = !meta_has_target(meta)
+        }
+    } else if tag == SEC_MAPPINGS {
+        p.mappings = decode_mappings(payload)?
+    } else if tag == SEC_THREADS {
+        p.threads = decode_threads(payload)?
+    } else if tag == SEC_FUNCTIONS {
+        p.functions = decode_functions(payload)?
+    } else if tag == SEC_FRAMES {
+        p.frames = decode_frames(payload)?
+    } else if tag == SEC_CALLSITES {
+        p.callsites = decode_callsites(payload)?
+    } else if tag == SEC_CPU_SAMPLES {
+        p.cpu_samples = decode_cpu_samples(payload)?
+    } else if tag == SEC_SOURCE_SNIPPETS {
+        p.source_snippets = decode_snippets(payload)?
+    } else if tag == SEC_SUMMARIES {
+        let (fns, lines) = decode_summaries(payload)?
+        p.fn_cpu_summary = take fns
+        p.line_cpu_summary = take lines
+    } else if tag == SEC_CODEGEN_REMARKS {
+        p.codegen_remarks = decode_remarks(payload)?
+    } else if tag == SEC_MEMORY {
+        decode_memory(payload, mut p)?
+    } else if tag == SEC_TASKS {
+        decode_tasks(payload, mut p)?
+    } else if tag == SEC_STAGES_AND_UNITS {
+        decode_stages_and_units(payload, mut p)?
+    } else if tag == SEC_CODE {
+        p.code = decode_code(payload)?
+    }
+    Ok(())
 }
 
 pub fn decode(raw: Bytes) -> Result[Hprof, String] {

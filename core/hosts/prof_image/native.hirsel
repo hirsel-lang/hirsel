@@ -227,6 +227,68 @@ pub fn native_capture(
     ordinal: u64,
     sources: Option[Dir],
 ) -> Result[hprof_format.Hprof, String] {
+    let mut deferred: Option[CaptureRows] = None
+    native_capture_with_rows(d, r, ordinal, sources, mut deferred)
+}
+
+pub opaque type CaptureRows {
+    source: Option[image.RemarkInput],
+    functions: List[u64],
+    size: u64,
+}
+
+pub fn native_stream(
+    d: Dir,
+    r: supervisor.CaptureCommand,
+    ordinal: u64,
+    sources: Option[Dir],
+) -> Result[(hprof_format.Hprof, CaptureRows), String] {
+    let mut deferred = Some(CaptureRows(source: None, functions: [], size: 0))
+    let p = native_capture_with_rows(d, r, ordinal, sources, mut deferred)?
+    Ok((take p, option.unwrap(take deferred)))
+}
+
+pub fn send_capture(
+    p: hprof_format.Hprof,
+    take rows: CaptureRows,
+    send: scoped fn(Bytes) -> Result[(), String],
+) -> Result[(), String] {
+    let CaptureRows(source: take source, functions: take functions, size) = take rows
+    let Some(take input) = take source else {
+        return send(hprof_format.encode(p))
+    }
+    let mut mapped = take input
+    let mut index = 0u64
+    hprof_format.stream_remarks(
+        p,
+        list.len(functions),
+        size,
+        scoped fn(add: scoped fn(hprof_format.CodegenRemarkRow)) -> Result[(), String] {
+            image.visit_remark_input(
+                mut mapped,
+                scoped fn(take row: image.SourceRemark, _span: std.json.Span) {
+                    if index < list.len(functions) {
+                        add(codegen_row(take row, functions[index]))
+                    }
+                    index += 1
+                },
+            )?
+            if index != list.len(functions) {
+                return Error("compiler remarks changed while writing the capture")
+            }
+            Ok(())
+        },
+        send,
+    )
+}
+
+fn native_capture_with_rows(
+    d: Dir,
+    r: supervisor.CaptureCommand,
+    ordinal: u64,
+    sources: Option[Dir],
+    mut deferred: Option[CaptureRows],
+) -> Result[hprof_format.Hprof, String] {
     let settings = supervisor.cpu_settings(r)
     let attach = if let Attach(..) = r.target {
         true
@@ -562,12 +624,19 @@ pub fn native_capture(
     if loaded != 0 {
         input.loaded = Some((std.utf8.lossy_range(r.input, 0, list.len(r.input)), loaded))
     }
-    let (take captured, take notes) = assemble_profile(d, input)?
+    let (take captured, take notes) = assemble_with_rows(d, input, mut deferred)?
     let mut p = take captured
     if r.memory == MemExact {
         mark_exact(mut p, ordinal == 0)?
     }
-    if supervisor.reports_quality(r) && list.is_empty(p.codegen_remarks) && hirsel_program(d)? {
+    let missing = match deferred {
+        Some(rows) => list.is_empty(rows.functions),
+        None => true,
+    }
+    if supervisor.reports_quality(r)
+        && missing
+        && list.is_empty(p.codegen_remarks)
+        && hirsel_program(d)? {
         hprof_format.meta_set(mut p.meta, "compiler_remarks", "missing", false)
     }
     if !list.is_empty(r.counts) {
@@ -590,10 +659,10 @@ pub fn native_capture(
 // Whether the debug file that the launcher found beside an attached program is that program's.
 // Any other file is left out, as nobody asked for it.
 fn matching_debug(d: Dir) -> bool {
-    let Ok(raw) = read_dir_bytes(d, "debug") else {
+    let Ok(file) = std.file.open(d, "debug", Read) else {
         return false
     }
-    let Ok(dbg) = image.debug_bytes(raw) else {
+    let Ok(mapped) = std.mmap.open(take file, Normal) else {
         return false
     }
     let Ok(main_bytes) = read_dir_bytes(d, "main.exe") else {
@@ -602,8 +671,11 @@ fn matching_debug(d: Dir) -> bool {
     let Ok(main_obj) = object.parse(main_bytes) else {
         return false
     }
-    result.unwrap_or(image.verify_detached_debug(main_obj, main_bytes, dbg), false)
-        && result.is_ok(image.validate_remarks_from_object(dbg))
+    let Ok(Some((obj, take debug))) = image.verified_debug(take mapped, main_obj, main_bytes) else {
+        return false
+    }
+    let mut input = take debug
+    result.is_ok(image.validate_mapped_remarks(mut input, obj))
 }
 
 // Whether the Hirsel compiler made the program, so that a debug file could hold its remarks.
@@ -700,9 +772,15 @@ pub fn count_addresses(d: Dir, r: supervisor.CaptureCommand) -> Result[Bytes, St
         "main.exe",
         debug,
         true,
-        scoped fn(raw: Bytes, _digests: Map[String, String]) -> Result[(), String] {
-            image.visit_remarks_json(
+        false,
+        scoped fn(
+            raw: Bytes,
+            mut mapped: Option[image.RemarkInput],
+            _digests: Map[String, String],
+        ) -> Result[(), String] {
+            image.visit_image_remarks(
                 raw,
+                mut mapped,
                 scoped fn(take row: image.SourceRemark) {
                     for (file, line, col) in positions {
                         if row.file == file
@@ -2018,12 +2096,7 @@ fn direct_memory(
     direct_finish(mut b, mut notes, take st)
 }
 
-fn read_chunk_at(
-    mut f: HostFile,
-    off: u64,
-    want: u64,
-    mut buf: Bytes,
-) -> Result[u64, String] {
+fn read_chunk_at(mut f: HostFile, off: u64, want: u64, mut buf: Bytes) -> Result[u64, String] {
     list.clear(mut buf)
     while list.len(buf) < want {
         let n = std.file.read_at(mut f, off + list.len(buf), mut buf)
@@ -2787,7 +2860,7 @@ pub fn allocation_profile_with_rate(
 
 // Refuses a program whose image or debug file cannot be read, before it starts.
 pub fn check_mach_image(d: Dir, exe_file: String) -> Result[(), String] {
-    let _ = load_main_image(d, exe_file, "", true, image.validate_remarks)?
+    let _ = load_main_image(d, exe_file, "", true, false, image.validate_remarks)?
     Ok(())
 }
 
@@ -2821,7 +2894,12 @@ pub fn mach_memory(
         return Error("invalid allocation interval")
     }
     let exe = string.from_utf8(clone(r.input)) ?=> |_| "invalid executable path"
-    let (take main_img, tier, _) = load_main_image(d, exe_file, "", true, image.validate_remarks)?
+    let (
+        take main_img,
+        tier,
+        _,
+        _,
+    ) = load_main_image(d, exe_file, "", true, false, image.validate_remarks)?
     let id = record.Identity(dev_major: 0, dev_minor: 0, inode: 0)
     let imgs = ImageSet(main: take main_img, main_id: clone(id), aux: [], slab: None, page: 0)
     let main = view imgs.main

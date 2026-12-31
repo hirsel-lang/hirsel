@@ -801,6 +801,149 @@ fn count_bytes(pairs: List[(u64, u64)]) -> Bytes {
 }
 
 @test
+fn count_capture_streams_verified_detached_remarks_losslessly(tasks: Tasks) {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 4194304)
+    let server = task.spawn(tasks, bytes 25165824, Disk(port: take port, clock: clock), serve_disk)
+    let mut files = staged_files(full_syn(1), shape_of("staged"), [])
+    let (take exe, _) = split_elf(0, SYN_IN_MAIN)
+    files[0].1 = take exe
+    let cost = copy_of("64", "8")
+    let counted = "[\"app/target\",\"app/target#1\",\"src/a\",7,2,\"direct_copy\",\"avoidable\",2,{\"scope\":\"static\",\(cost),\"emitted\":[4096,4110]}]"
+    let shared = "[\"app/other\",\"app/other#1\",\"src/b\",8,1,\"direct_copy\",\"avoidable\",1,{\"scope\":\"static\",\(cost),\"emitted\":[4096,4110]}]"
+    let missed =
+        "[\"app/other\",\"app/other#1\",\"src/b\",9,1,\"opt\",\"missed\",3,{\"scope\":\"static\",\"decision_id\":\"A\"}]"
+    let mut doc = "[\(shared),\(missed),[\"d\",\"i\",\"s\",1,2,\"k\",\"applied\",1,{\"scope\":\"static\",\"noise\":\""
+    pad_remark(mut doc, 70000)
+    string.push(mut doc, "\"}]")
+    let mut noise = ""
+    pad_remark(mut noise, 2048)
+    for i in 0u64 .. 1024 {
+        string.push(
+            mut doc, ",[\"d\",\"i\",\"s\",\(i),1,\"k\",\"applied\",1,{\"scope\":\"static\",\"noise\":\"\(noise)\"}]",
+        )
+    }
+    string.push(mut doc, ",\(counted),\(missed)]")
+    // Build-id and symbols are needed even when the remarks are much larger than the read window.
+    let mut note: Bytes = []
+    put_all(mut note, 4, [4u64, 4, 3])
+    list.append(mut note, b"GNU\0")
+    put_le(mut note, 0xabcd0000, 4)
+    let debug = syn_program(
+        0,
+        SYN_IN_MAIN,
+        false,
+        [
+            (".debug_hirsel_remarks", 1u64, clone(string.as_bytes(doc))),
+            (".note.gnu.build-id", 7, take note),
+            (".debug_info", 1, [1u8]),
+            (".debug_line", 1, [1u8]),
+        ],
+    )
+    let _ = take doc
+    list.push(mut files, ("debug", clone(debug)))
+    list.push(mut files, ("counts", count_bytes([(4096u64, 13u64)])))
+    write_all(d, take files)
+    let Capture(
+        request,
+    ) = result
+        .unwrap(supervisor
+        .parse([
+        "exec",
+        "app",
+        "--out",
+        "p",
+        "--pmu",
+        "cpu-clock",
+        "--count",
+        "src/a:7:2",
+        "--debug",
+        "app.debug",
+    ])) else {
+        fail("expected capture")
+    }
+    let prelaunch = bound bytes 1048576 {
+        let addrs = result.unwrap(prof_rolling.count_addresses(d, request))
+        list.len(addrs) == 8 && le_at(addrs, 0, 8) == SYN_TEXT
+    }
+    assert(result.unwrap(prelaunch))
+    let p = result.unwrap(prof_rolling.native_capture(d, request, 0, None))
+    assert(hprof_format.meta_get(p, "sidecar_sha256") == Some(std.digest.sha256_hex(debug)))
+    assert(hprof_format.meta_get(p, "symbol_tier") == Some("full_dwarf"))
+    assert(hprof_format.meta_get(p, "execution_counts") == Some("enabled"))
+    assert(list.len(p.codegen_remarks) == 1029)
+    // A bundle must carry exactly the native section's digest, with all unrelated sites retained.
+    let mut bundle: Bytes = []
+    list.append(mut bundle, b"HIRSELDB")
+    put_all(mut bundle, 4, [1u64, 1])
+    list.push(mut bundle, 12u8)
+    list.append(mut bundle, b"native-dwarf")
+    list.put_word_le(mut bundle, list.len(debug))
+    list.append(mut bundle, debug)
+    let _ = take debug
+    result.unwrap(std.file.write(d, "debug", bundle))
+    let _ = take bundle
+    let (streamed, take rows) = result.unwrap(prof_rolling.native_stream(d, request, 0, None))
+    let mut saved: Bytes = []
+    let mut largest = 0u64
+    result
+        .unwrap(prof_rolling.send_capture(
+        streamed,
+        take rows,
+        scoped fn(part: Bytes) -> Result[(), String] {
+            largest = std.order.max(largest, list.len(part))
+            list.append(mut saved, part)
+            Ok(())
+        },
+    ))
+    assert(largest < 524288 && saved == hprof_format.encode(p))
+    result.unwrap(std.file.write(d, "p", saved))
+    let queries: List[
+        List[String],
+    ] = [
+        ["query", "costs", "p", "--filter", "*target*", "--json"],
+        ["query", "costs", "p", "--observed", "--json"],
+        ["query", "remarks", "p", "--json"],
+        ["query", "top", "p", "--json"],
+    ]
+    for words in queries {
+        let spec = result
+            .unwrap(supervisor.parse_query_spec(
+            words[1],
+            words[2],
+            list.slice(words, 3, list.len(words)),
+            true,
+        ))
+        let expected = answer_text(result.unwrap(prof_query.query_json(p, spec)))
+        let check = bound bytes 1572864 {
+            answered(d, words) == expected
+        }
+        assert(result.unwrap(check), words[1])
+        if words[3] == "--filter" {
+            assert(json_number_at(expected, "/result/rows/0/dynamic/executions", 13.0), expected)
+        }
+    }
+    saved[100] = saved[100] ^ 1u8
+    result.unwrap(std.file.write(d, "p", saved))
+    assert(
+        refusal(main.run_query(d, ["query", "costs", "p"])) == refusal(hprof_format.decode(saved)),
+    )
+    result.unwrap(std.file.write(d, "debug", debug_elf(Some([1u8, 2]), b"[]")))
+    assert(
+        refusal(prof_rolling.count_addresses(d, request))
+            == "detached debug does not match the captured executable",
+    )
+    let broken = string.as_bytes("[\(counted),[]]")
+    result.unwrap(std.file.write(d, "debug", debug_elf(Some([0u8, 0, 0xcd, 0xab]), broken)))
+    assert(
+        refusal(prof_rolling.count_addresses(d, request))
+            == refusal(image.parse_remarks_json(broken)),
+    )
+    let _ = take d
+    result.unwrap(task.join(take server))
+}
+
+@test
 fn copied_bytes_need_a_count_at_every_site() {
     // A timed/sampled capture without `--count` never infers copied bytes from CPU samples.
     let timed = result.unwrap(prof_query.query_costs(cost_capture(None), 10))

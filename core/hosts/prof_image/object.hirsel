@@ -71,7 +71,7 @@ pub fn section_raw_range(raw: Bytes, sec: Section) -> Result[(u64, u64), String]
     section_range(list.len(raw), sec)
 }
 
-fn section_range(size: u64, sec: Section) -> Result[(u64, u64), String] noalloc {
+pub fn section_range(size: u64, sec: Section) -> Result[(u64, u64), String] noalloc {
     if sec.nobits {
         return Ok((0, 0))
     }
@@ -158,35 +158,38 @@ pub fn section_addr_and_bytes(
     }
 }
 
-fn parse_gnu_build_id_notes(raw: Bytes, start: u64, end: u64) -> Option[Bytes] {
-    if start > end || end > list.len(raw) {
-        return None
+fn parse_gnu_build_id_notes(
+    size: u64,
+    start: u64,
+    end: u64,
+    read: scoped fn(u64, u64) -> Result[Bytes, String],
+) -> Result[Option[Bytes], String] {
+    if start > end || end > size {
+        return Ok(None)
     }
     let mut pos = start
-    while pos <= end && end - pos >= 12 {
-        let namesz = word_at(raw, pos, U32Le)?
-        let descsz = word_at(raw, pos + 4, U32Le)?
-        let ntype = word_at(raw, pos + 8, U32Le)?
+    while end - pos >= 12 {
+        let header = read(pos, 12)?
+        let namesz: u64 = int.widen(list.word_le::[u32](header, 0))
+        let descsz: u64 = int.widen(list.word_le::[u32](header, 4))
+        let ntype: u32 = list.word_le(header, 8)
         pos += 12
         let name_aligned = ((namesz + 3) / 4) * 4
         let desc_aligned = ((descsz + 3) / 4) * 4
         if name_aligned > end - pos {
-            return None
+            return Ok(None)
         }
         let name_start = pos
         pos += name_aligned
         if desc_aligned > end - pos {
-            return None
+            return Ok(None)
         }
-        let desc_start = pos
+        if ntype == 3 && namesz == 4 && read(name_start, 4)? == b"GNU\0" {
+            return Ok(Some(read(pos, descsz)?))
+        }
         pos += desc_aligned
-        if ntype == 3
-            && namesz == 4
-            && list.compare_bytes(list.slice(raw, name_start, name_start + 4), b"GNU\0") == Equal {
-            return Some(clone(list.slice(raw, desc_start, desc_start + descsz)))
-        }
     }
-    None
+    Ok(None)
 }
 
 fn parse_debuglink(raw: Bytes, sec: Section) -> Option[(String, u32)] {
@@ -295,7 +298,7 @@ fn parse_elf(
                 )
             } else if ptype == 4 && option.is_none(build_id) {
                 if let Some(end) = int.checked_add(poff, pfilesz) {
-                    build_id = parse_gnu_build_id_notes(raw, poff, end)
+                    build_id = parse_gnu_build_id_notes(n, poff, end, read)?
                 }
             }
         }
@@ -379,7 +382,7 @@ fn parse_elf(
             }
             if sh_type == 7 && option.is_none(build_id) {
                 if let Some(end) = int.checked_add(sh_offset, sh_size) {
-                    build_id = parse_gnu_build_id_notes(raw, sh_offset, end)
+                    build_id = parse_gnu_build_id_notes(n, sh_offset, end, read)?
                 }
             }
             list.push(mut sections, take sec)
@@ -608,44 +611,53 @@ pub fn mapped_bytes(mut file: std.mmap.Map, at: u64, count: u64) -> Result[Bytes
     Ok(take buf)
 }
 
-pub fn mapped_section(
+pub fn mapped_headers(
     mut file: std.mmap.Map,
+    origin: u64,
+    n: u64,
     head: Bytes,
-    name: String,
-) -> Result[Option[SectionData], String] {
-    let n = std.mmap.len(file)
-    let obj = if std.list.starts_with(head, b"\x7fELF") {
-        parse_elf(
+) -> Result[ObjectFile, String] {
+    if std.list.starts_with(head, b"\x7fELF") {
+        return parse_elf(
             head,
             false,
             n,
             scoped fn(at: u64, count: u64) -> Result[Bytes, String] {
-                mapped_bytes(mut file, at, count)
+                mapped_bytes(mut file, origin + at, count)
             },
-        )?
-    } else if word_at(head, 0, U32Le) == Some(0xfeedfacf) && n >= 32 {
+        )
+    }
+    if word_at(head, 0, U32Le) == Some(0xfeedfacf) && n >= 32 {
         let commands = word_at(head, 20, U32Le) ?=> |_| "truncated Mach-O header"
         if commands > n - 32 {
             return Error("truncated Mach-O load commands")
         }
-        parse_macho(mapped_bytes(mut file, 0, 32 + commands)?, false)?
-    } else {
-        parse_headers(head)?
+        return parse_macho(mapped_bytes(mut file, origin, 32 + commands)?, false)
     }
+    parse_headers(head)
+}
+
+pub fn mapped_section(
+    mut file: std.mmap.Map,
+    origin: u64,
+    size: u64,
+    obj: ObjectFile,
+    name: String,
+) -> Result[Option[SectionData], String] {
     let Some(idx) = debug_section_index(obj, name) else {
         return Ok(None)
     }
     let sec = view obj.sections[idx]
-    let (start, end) = section_range(n, sec)?
+    let (start, end) = section_range(size, sec)?
     if sec.compressed || string.starts_with(sec.name, ".zdebug_") {
-        let raw = mapped_bytes(mut file, start, end - start)?
+        let raw = mapped_bytes(mut file, origin + start, end - start)?
         if let Owned(
             take data,
         ) = decompress_elf_slice(raw, 0, end - start, sec.compressed, sec.name)? {
             return Ok(Some(Owned(take data)))
         }
     }
-    Ok(Some(Slice(start, end)))
+    Ok(Some(Slice(origin + start, origin + end)))
 }
 
 pub fn parse(raw: Bytes) -> Result[ObjectFile, String] {
@@ -660,35 +672,38 @@ fn compare_symbols(a: Symbol, b: Symbol) -> Order noalloc {
     std.order.then(order.compare(a.start, b.start), order.compare(a.end, b.end))
 }
 
+fn elf_symbol_tables(
+    size: u64,
+    obj: ObjectFile,
+    sec: Section,
+) -> Option[(u64, u64, u64, u64)] noalloc {
+    if sec.link == 0 || sec.link >= list.len(obj.sections) {
+        return None
+    }
+    let strsec = view obj.sections[sec.link]
+    let str_end = int.checked_add(strsec.offset, strsec.size)?
+    let sym_end = int.checked_add(sec.offset, sec.size)?
+    if str_end > size || sym_end > size {
+        return None
+    }
+    Some((sec.offset, sym_end, strsec.offset, str_end))
+}
+
 fn read_elf_symtab(
     raw: Bytes,
+    strings: Bytes,
     obj: ObjectFile,
     sec: Section,
     detached: bool,
     mut out: List[Symbol],
 ) {
-    if sec.link == 0 || sec.link >= list.len(obj.sections) {
-        return
-    }
-    let strsec = view obj.sections[sec.link]
-    let Some(str_end) = int.checked_add(strsec.offset, strsec.size) else {
-        return
-    }
-    if str_end > list.len(raw) {
-        return
-    }
-    let Some(sym_end) = int.checked_add(sec.offset, sec.size) else {
-        return
-    }
-    if sym_end > list.len(raw) {
-        return
-    }
+    let sym_end = list.len(raw)
     let entsize = if sec.entsize >= 24 {
         sec.entsize
     } else {
         24u64
     }
-    let mut pos = sec.offset
+    let mut pos = 0u64
     while pos <= sym_end && sym_end - pos >= entsize {
         let Some(name_off) = word_at(raw, pos, U32Le) else {
             break
@@ -718,10 +733,10 @@ fn read_elf_symtab(
         if !is_text {
             continue
         }
-        if name_off >= strsec.size {
+        if name_off >= list.len(strings) {
             continue
         }
-        let Some((name, _)) = read_cstr(raw, strsec.offset + name_off, str_end) else {
+        let Some((name, _)) = read_cstr(strings, name_off, list.len(strings)) else {
             continue
         }
         if string.is_empty(name) {
@@ -844,7 +859,16 @@ pub fn text_symbols(raw: Bytes, obj: ObjectFile, detached: bool) -> List[Symbol]
         Elf => {
             for sec in obj.sections {
                 if sec.kind == 2 || sec.kind == 11 {
-                    read_elf_symtab(raw, obj, sec, detached, mut out)
+                    if let Some((a, b, c, e)) = elf_symbol_tables(list.len(raw), obj, sec) {
+                        read_elf_symtab(
+                            list.slice(raw, a, b),
+                            list.slice(raw, c, e),
+                            obj,
+                            sec,
+                            detached,
+                            mut out,
+                        )
+                    }
                 }
             }
             std.list.sort_stable(mut out, compare_symbols)
@@ -862,6 +886,29 @@ pub fn text_symbols(raw: Bytes, obj: ObjectFile, detached: bool) -> List[Symbol]
         },
     }
     take out
+}
+
+pub fn mapped_debug_symbols(
+    mut file: std.mmap.Map,
+    origin: u64,
+    size: u64,
+    obj: ObjectFile,
+) -> Result[List[Symbol], String] {
+    if obj.format == MachO {
+        return Ok(text_symbols(mapped_bytes(mut file, origin, size)?, obj, true))
+    }
+    let mut out: List[Symbol] = []
+    for sec in obj.sections {
+        if sec.kind == 2 || sec.kind == 11 {
+            if let Some((a, b, c, e)) = elf_symbol_tables(size, obj, sec) {
+                let syms = mapped_bytes(mut file, origin + a, b - a)?
+                let strings = mapped_bytes(mut file, origin + c, e - c)?
+                read_elf_symtab(syms, strings, obj, sec, true, mut out)
+            }
+        }
+    }
+    std.list.sort_stable(mut out, compare_symbols)
+    Ok(take out)
 }
 
 pub fn merge_and_sort_symbols(take init_a: List[Symbol], b: List[Symbol]) -> List[Symbol] {

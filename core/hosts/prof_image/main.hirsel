@@ -972,12 +972,14 @@ fn run_query_at(
     let limit = spec.limit
     let filter = view spec.filter
     let text = spec.format == supervisor.TextReport
-    let raw = if sub == "remarks" || sub == "costs" {
+    let decisions = sub == "remarks" || sub == "costs"
+    let mask = saved_sections(sub, text)
+    let mut p = if decisions || (mask & hprof_format.MASK_CODEGEN_REMARKS) == 0 {
         let file = std.file.open(d, path, Read) ?=> |e| unread("file", path, std.file.Io(e))
         let mut mapped = std.mmap.open(take file, Normal) ?=> |_| "could not read file: \(path)"
         let size = std.mmap.len(mapped)
         let head = object.mapped_bytes(mut mapped, 0, std.order.min(size, 64u64))?
-        if hprof_format.is_object(head) || std.list.starts_with(head, b"[") {
+        if decisions && (hprof_format.is_object(head) || std.list.starts_with(head, b"[")) {
             if spec.observed {
                 return Error("--observed requires a .hprof capture")
             }
@@ -1001,12 +1003,15 @@ fn run_query_at(
             let found = prof_query.mapped_remarks(take input, limit)?
             return Ok(prof_query.remarks_answer(take out, take found))
         }
-        object.mapped_bytes(mut mapped, 0, size)?
+        let (take loaded, take rows) = hprof_format.decode_mapped(take mapped, head, mask)?
+        prof_rolling.validate_sections(loaded, mask)?
+        if decisions {
+            return prof_query.query_mapped(loaded, spec, take rows)
+        }
+        take loaded
     } else {
-        read_file_bytes(d, path)?
+        open_saved(read_file_bytes(d, path)?, sub, text)?
     }
-    let mut p = open_saved(raw, sub, text)?
-    let _ = take raw
     if let Some(path) = spec.debug {
         prof_query.resolve_code(
             mut p,
@@ -1296,7 +1301,27 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
                     }
                 }
             }
-            return match native_command(d, other, input, rpc, words, err, cwd) {
+            let mut failed = false
+            let reply = native_command(
+                d,
+                other,
+                input,
+                rpc,
+                words,
+                err,
+                cwd,
+                scoped fn(part: Bytes) -> Result[(), String] {
+                    if let Error(_) = stdout.write_bytes(out, part) {
+                        failed = true
+                        return Error("cannot write profile")
+                    }
+                    Ok(())
+                },
+            )
+            if failed {
+                return Error(Exit(status: 74))
+            }
+            return match reply {
                 Ok(raw) => {
                     stdout.write_bytes(out, raw) ?=> |_| Exit(status: 74)
                     Ok(())
@@ -1659,6 +1684,7 @@ fn native_command(
     words: List[String],
     err: Stderr,
     cwd: String,
+    send: scoped fn(Bytes) -> Result[(), String],
 ) -> Result[Bytes, String] {
     match rpc {
         MachPlan | Heap(_) => return mach_reader(d, words, rpc),
@@ -1864,7 +1890,7 @@ fn native_command(
             | Check(..)
             | Invalid => return Error("invalid capture operation"),
     }
-    let p = prof_rolling.native_capture(d, r, ordinal, other)?
+    let (p, take rows) = prof_rolling.native_stream(d, r, ordinal, other)?
     if supervisor.reports_quality(r) {
         let mut report = capture_report(p)?
         let missing = option.unwrap_or(hprof_format.meta_u64(p, "source_sites_missing")?, 0)
@@ -1885,7 +1911,8 @@ fn native_command(
             stderr.write(err, report) ?=> |_| "cannot report capture quality"
         }
     }
-    Ok(hprof_format.encode(p))
+    prof_rolling.send_capture(p, take rows, send)?
+    Ok([])
 }
 
 fn offline_command(

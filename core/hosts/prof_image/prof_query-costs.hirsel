@@ -176,7 +176,7 @@ fn same_cost_in_hprof(
     fact: Option[image.RemarkFact],
     cost: image.CostDetails,
 ) -> Result[bool, String] {
-    let a = view p.codegen_remarks[existing_remark]
+    let a = profile_remark(p, mut cache, existing_remark)?
     if a.line != r.line
         || a.col != r.col
         || a.file != r.file
@@ -254,6 +254,19 @@ fn remark_reason_only(raw: String) -> Option[String] {
     }
 }
 
+fn compare_weight(
+    a_tier: u8,
+    b_tier: u8,
+    observed: Order,
+    a_weight: u64,
+    b_weight: u64,
+) -> Order noalloc {
+    std.order.then(
+        order.compare(a_tier, b_tier),
+        std.order.then(observed, order.compare(b_weight, a_weight)),
+    )
+}
+
 fn compare_costs(
     a_tier: u8,
     b_tier: u8,
@@ -271,14 +284,7 @@ fn compare_costs(
     a_details: String,
     b_details: String,
 ) -> Order {
-    let mut o = order.compare(a_tier, b_tier)
-    if o != Equal {
-        return o
-    }
-    if observed != Equal {
-        return observed
-    }
-    o = order.compare(b_weight, a_weight)
+    let mut o = compare_weight(a_tier, b_tier, observed, a_weight, b_weight)
     if o != Equal {
         return o
     }
@@ -727,7 +733,7 @@ fn materialize_hprof_costs(
     let mut need_index: Map[(u32, u32, u32, u32), u64] = map.new()
     for w in 0u64 .. list.len(winners) {
         let entry = view table.rows[winners[w]]
-        let r = view p.codegen_remarks[entry.remark]
+        let r = profile_remark(p, mut cache, entry.remark)?
         let parsed = remark_details(mut cache, r.details)?
         let image.RemarkDetails(
             cost: take known,
@@ -771,8 +777,8 @@ fn materialize_hprof_costs(
         }
     }
     if !map.is_empty(need_pos) {
-        for idx in 0u64 .. list.len(p.codegen_remarks) {
-            let r = view p.codegen_remarks[idx]
+        for idx in 0u64 .. profile_remark_count(p, cache) {
+            let r = profile_remark(p, mut cache, idx)?
             if copy_only && !is_copy_remark_kind(r.kind) {
                 continue
             }
@@ -984,8 +990,8 @@ fn costs_for(
     }
     let mut counted_rows: Map[u64, ()] = map.new()
     let mut spans: List[CostSpan] = list.new()
-    for idx in 0u64 .. list.len(p.codegen_remarks) {
-        let r = view p.codegen_remarks[idx]
+    for idx in 0u64 .. profile_remark_count(p, ctx.remarks) {
+        let r = profile_remark(p, mut ctx.remarks, idx)?
         if copy_only && !is_copy_remark_kind(r.kind) {
             continue
         }
@@ -1125,32 +1131,52 @@ fn costs_for(
             continue
         }
         list.push(mut matched_ids, i)
-        let r = view p.codegen_remarks[t.rows[i].remark]
+        let r = profile_remark(p, mut ctx.remarks, t.rows[i].remark)?
         push_cost_outcome(mut outcome_rows, r.kind, r.outcome, t.rows[i].static_count)
     }
-    let outcomes = if list.is_empty(p.codegen_remarks) {
+    let outcomes = if profile_remark_count(p, ctx.remarks) == 0 {
         None
     } else {
         sort_cost_outcomes(mut outcome_rows)
         Some(take outcome_rows)
     }
+    let mut sort_error: Option[String] = None
     std.list.sort_stable(
         mut matched_ids,
         scoped fn(ia: u64, ib: u64) -> Order {
             let a = view t.rows[ia]
             let b = view t.rows[ib]
-            let ra = view p.codegen_remarks[a.remark]
-            let rb = view p.codegen_remarks[b.remark]
+            let observed = if a.has_observed && b.has_observed {
+                order.compare(b.obs_period, a.obs_period)
+            } else {
+                Equal
+            }
+            let aw = cost_weight(a.copied_excess, a.static_count)
+            let bw = cost_weight(b.copied_excess, b.static_count)
+            let o = compare_weight(a.rank_tier, b.rank_tier, observed, aw, bw)
+            if o != Equal {
+                return o
+            }
+            let ra = match profile_remark(p, mut ctx.remarks, a.remark) {
+                Ok(take r) => take r,
+                Error(e) => {
+                    sort_error = Some(clone(e))
+                    return Equal
+                },
+            }
+            let rb = match profile_remark(p, mut ctx.remarks, b.remark) {
+                Ok(take r) => take r,
+                Error(e) => {
+                    sort_error = Some(clone(e))
+                    return Equal
+                },
+            }
             compare_costs(
                 a.rank_tier,
                 b.rank_tier,
-                if a.has_observed && b.has_observed {
-                    order.compare(b.obs_period, a.obs_period)
-                } else {
-                    Equal
-                },
-                cost_weight(a.copied_excess, a.static_count),
-                cost_weight(b.copied_excess, b.static_count),
+                observed,
+                aw,
+                bw,
                 ra.file,
                 rb.file,
                 ra.line,
@@ -1164,6 +1190,9 @@ fn costs_for(
             )
         },
     )
+    if let Some(error) = sort_error {
+        return Error(clone(error))
+    }
     let selection = if mode == ObservedCosts {
         let before = list.len(matched_ids)
         std.list.retain(
@@ -1269,7 +1298,12 @@ fn visit_static_rows(
     visit: scoped fn(image.SourceRemark, std.json.Span),
 ) -> Result[(), String] {
     if let Some(mut input) = source {
-        return image.visit_remark_input(mut input, visit)
+        return image.visit_remark_input(
+            mut input,
+            scoped fn(take row: image.SourceRemark, span: std.json.Span) {
+                visit(row, span)
+            },
+        )
     }
     for i in 0u64 .. list.len(remarks) {
         visit(remarks[i], std.json.Span(start: i, end: i + 1))
@@ -2312,7 +2346,7 @@ fn same_decision_hprof(
     comparing: bool,
     same_profile: bool,
 ) -> Result[bool, String] {
-    let ra = view pa.codegen_remarks[existing_remark]
+    let ra = profile_remark(pa, mut cache_a, existing_remark)?
     if ra.line != rb.line || ra.col != rb.col || ra.kind != rb.kind || ra.file != rb.file {
         return Ok(false)
     }
@@ -2396,7 +2430,7 @@ fn materialize_hprof_decisions(
     let mut need_applied = false
     for w in 0u64 .. list.len(winners) {
         let entry = view entries[winners[w]]
-        let r = view p.codegen_remarks[entry.remark]
+        let r = profile_remark(p, mut cache, entry.remark)?
         let Some(f) = prof_export.function_row(p, r.function_id) else {
             return Error("missing compiler decision function")
         }
@@ -2440,8 +2474,8 @@ fn materialize_hprof_decisions(
         }
     }
     if !map.is_empty(need_pos) {
-        for idx in 0u64 .. list.len(p.codegen_remarks) {
-            let r = view p.codegen_remarks[idx]
+        for idx in 0u64 .. profile_remark_count(p, cache) {
+            let r = profile_remark(p, mut cache, idx)?
             let is_missed = r.outcome == "missed"
             if is_missed {
                 if !need_missed {
@@ -2771,8 +2805,8 @@ fn decisions(
     }
     let mut spans: List[CostSpan] = []
     let mut lines: Map[DecisionLine, LineDecisions] = map.new()
-    for idx in 0u64 .. list.len(p.codegen_remarks) {
-        let r = view p.codegen_remarks[idx]
+    for idx in 0u64 .. profile_remark_count(p, cache) {
+        let r = profile_remark(p, mut cache, idx)?
         if r.outcome != "missed" {
             continue
         }

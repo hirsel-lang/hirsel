@@ -329,13 +329,16 @@ fn load_main_image(
     exe_file: String,
     sidecar_file: String,
     beside: bool,
-    visit: scoped fn(Bytes, Map[String, String]) -> Result[(), String],
-) -> Result[(image.Image, String, Option[String]), String] {
+    need_digest: bool,
+    visit: scoped fn(
+        Bytes,
+        mut Option[image.RemarkInput],
+        Map[String, String],
+    ) -> Result[(), String],
+) -> Result[(image.Image, String, Option[String], Option[image.RemarkInput]), String] {
     let main_bytes = read_dir_bytes(d, exe_file)?
     let main_obj = object.parse(main_bytes)?
-    let mut sidecar_sha: Option[String] = None
     let explicit = !string.is_empty(sidecar_file)
-    let mut main_source = image.local_symbols(main_bytes)
     if explicit || beside {
         let search = if explicit {
             image.DebugFile(clone(sidecar_file))
@@ -343,41 +346,46 @@ fn load_main_image(
             image.BesideImage
         }
         for path in image.debug_candidates(main_obj, main_bytes, exe_file, search) {
-            let mut raw: Bytes = []
-            match std.file.read(d, mut raw, path) {
-                Error(Io(NotFound)) if !explicit => continue,
+            let file = match std.file.open(d, path, Read) {
+                Error(NotFound) if !explicit => continue,
                 Error(
-                    std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
-                        | std.file.NotUtf8
-                        | std.file.WrongKind(..),
+                    NotFound | Denied | Exists | Closed | Other(..) | NoSpace,
                 ) => return Error("could not read debug file: \(path)"),
-                Ok(()) => {},
+                Ok(take f) => take f,
             }
-            let dbg = image.debug_bytes(raw)?
-            if !image.verify_detached_debug(main_obj, main_bytes, dbg)? {
+            let source = std.mmap.open(take file, Normal)
+                ?=> |_| "could not read debug file: \(path)"
+            let Some(
+                (take headers, take input),
+            ) = image.verified_debug(take source, main_obj, main_bytes)? else {
                 return Error("detached debug does not match the captured executable")
             }
-            sidecar_sha = Some(std.digest.sha256_hex(dbg))
-            main_source = if list.len(dbg) == list.len(raw) {
-                image.DetachedDwarf(take raw)
+            let mut debug = take input
+            let digest = if need_digest {
+                Some(image.debug_digest(mut debug)?)
             } else {
-                image.DetachedDwarf(clone(dbg))
+                None
             }
-            break
+            let mut mapped = Some(take debug)
+            let img = image.from_verified_debug(
+                main_obj,
+                main_bytes,
+                take headers,
+                mut mapped,
+                visit,
+            )?
+            return Ok((take img, "full_dwarf", take digest, take mapped))
         }
     }
-    let tier = symbol_tier_str(main_source)
-    let main_img = image.from_object_visiting(main_obj, main_bytes, main_source, true, visit)?
-    Ok((take main_img, take tier, take sidecar_sha))
+    let source = image.local_symbols(main_bytes)
+    let tier = symbol_tier_str(source)
+    let img = image.from_object_visiting(main_obj, main_bytes, source, true, visit)?
+    Ok((take img, take tier, None, None))
 }
 
 // An image the supervisor staged: its own DWARF, else its detached debug, else
 // whatever symbols it carries. The error says why it cannot be used.
-fn load_aux_image(
-    d: Dir,
-    spec: CaptureAux,
-    arch: object.Arch,
-) -> Result[image.Image, String] {
+fn load_aux_image(d: Dir, spec: CaptureAux, arch: object.Arch) -> Result[image.Image, String] {
     let raw = read_dir_bytes(d, spec.staged_file)?
     let local = image.local_symbols(raw)
     let embedded = if let image.EmbeddedDwarf = local {
@@ -2033,7 +2041,7 @@ fn source_remark(
     mut notes: SourceNotes,
     take r: image.SourceRemark,
     digests: Map[String, String],
-) {
+) -> hprof_format.CodegenRemarkRow {
     let fid = prof_import.intern_function(
         mut b,
         Some(clone(r.def_path)),
@@ -2046,6 +2054,10 @@ fn source_remark(
         None => None,
     }
     note_source(mut notes, r.file, r.line, digest)
+    codegen_row(take r, fid)
+}
+
+fn codegen_row(take r: image.SourceRemark, fid: u64) -> hprof_format.CodegenRemarkRow {
     let image.SourceRemark(
         file: file,
         line: line,
@@ -2056,19 +2068,16 @@ fn source_remark(
         details: details,
         ..,
     ) = take r
-    list.push(
-        mut b.hprof.codegen_remarks,
-        hprof_format.CodegenRemarkRow(
-            function_id: fid,
-            file: take file,
-            line: line,
-            col: col,
-            kind: take kind,
-            outcome: take outcome,
-            evidence_level: "source_remark",
-            count: count,
-            details: take details,
-        ),
+    hprof_format.CodegenRemarkRow(
+        function_id: fid,
+        file: take file,
+        line: line,
+        col: col,
+        kind: take kind,
+        outcome: take outcome,
+        evidence_level: "source_remark",
+        count: count,
+        details: take details,
     )
 }
 
@@ -2115,11 +2124,7 @@ pub fn build_capture_output(d: Dir, bundle_path: String) -> Result[Bytes, String
 }
 
 // `prof-image build-rolling`: the profile of what a rolling recorder held at a cut.
-pub fn build_rolling_hprof(
-    d: Dir,
-    bundle_path: String,
-    obs_path: String,
-) -> Result[Bytes, String] {
+pub fn build_rolling_hprof(d: Dir, bundle_path: String, obs_path: String) -> Result[Bytes, String] {
     let raw = read_dir_bytes(d, bundle_path)?
     let mut bundle = decode_bundle(raw)?
     bundle.cpu.raw = take raw
@@ -2209,6 +2214,15 @@ fn assemble_profile(
     d: Dir,
     input: AssemblyInput,
 ) -> Result[(hprof_format.Hprof, SourceNotes), String] {
+    let mut deferred: Option[CaptureRows] = None
+    assemble_with_rows(d, input, mut deferred)
+}
+
+fn assemble_with_rows(
+    d: Dir,
+    input: AssemblyInput,
+    mut deferred: Option[CaptureRows],
+) -> Result[(hprof_format.Hprof, SourceNotes), String] {
     let is_rolling = if let Some(RollingRecords(_)) = input.perf {
         true
     } else {
@@ -2220,25 +2234,40 @@ fn assemble_profile(
         take main_img,
         tier,
         sidecar_sha,
+        take debug,
     ) = load_main_image(
         d,
         input.main_exe_file,
         input.sidecar_file,
         input.mode == "run",
-        scoped fn(raw: Bytes, digests: Map[String, String]) -> Result[(), String] {
-            let count = image.remark_count(raw)?
+        true,
+        scoped fn(
+            raw: Bytes,
+            mut mapped: Option[image.RemarkInput],
+            digests: Map[String, String],
+        ) -> Result[(), String] {
             if is_rolling {
-                return Ok(())
+                return image.validate_remarks(raw, mut mapped, digests)
             }
-            list.reserve(mut b.hprof.codegen_remarks, count)
-            image.visit_remarks_json(
+            let stream = option.is_some(mapped)
+            image.visit_image_remarks(
                 raw,
+                mut mapped,
                 scoped fn(take r: image.SourceRemark) {
-                    source_remark(mut b, mut notes, take r, digests)
+                    let row = source_remark(mut b, mut notes, take r, digests)
+                    if let Some(mut rows) = deferred && stream {
+                        rows.size += hprof_format.encoded_remark_size(row)
+                        list.push(mut rows.functions, row.function_id)
+                    } else {
+                        list.push(mut b.hprof.codegen_remarks, take row)
+                    }
                 },
             )
         },
     )?
+    if let Some(mut rows) = deferred && !list.is_empty(rows.functions) {
+        rows.source = take debug
+    }
     if !runs_on(main_img.arch, input.target) {
         return Error("the program's image is not for the \(input.target) it is said to have run on")
     }
@@ -2394,11 +2423,7 @@ fn precise_levels(events: List[CaptureEvent]) -> String {
 
 // `prof-image add-sources`: the profile with the source snippets the
 // supervisor read for it, from an HSRCIN01 manifest of (file, line, text).
-pub fn add_sources(
-    d: Dir,
-    hprof_path: String,
-    manifest_path: String,
-) -> Result[Bytes, String] {
+pub fn add_sources(d: Dir, hprof_path: String, manifest_path: String) -> Result[Bytes, String] {
     let raw = read_dir_bytes(d, hprof_path)?
     let mut p = hprof_format.decode(raw)?
     let manifest = read_dir_bytes(d, manifest_path)?
