@@ -46,9 +46,7 @@ scoped type WordView {
 }
 
 type Accesses {
-    // Loop retention hashes private. Above 128 slots a trailing bit tags the range encoding.
     private: List[bool],
-    private_range: Option[(u64, u64)],
     reads: bool,
     stores: bool
 }
@@ -273,17 +271,7 @@ fn set_term(b: ir.Body, mut owned: Option[ir.Body], t: u64, term: ir.Terminator)
 
 pkg fn reuse_words(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut plan = NoReads
-    let mut cache = inactive_lower_fact_cache()
-    reuse_prepared_cached(b, mut known, mut plan, false, mut cache)
-}
-
-pkg fn reuse_words_cached(
-    b: ir.Body,
-    mut known: Known,
-    mut cache: LowerFactCache,
-) -> Option[ir.Body] {
-    let mut plan = NoReads
-    reuse_prepared_cached(b, mut known, mut plan, false, mut cache)
+    reuse_prepared(b, mut known, mut plan, false)
 }
 
 fn reuse_prepared(
@@ -291,17 +279,6 @@ fn reuse_prepared(
     mut known: Known,
     mut plan: Retention,
     flow_ready: bool,
-) -> Option[ir.Body] {
-    let mut cache = inactive_lower_fact_cache()
-    reuse_prepared_cached(b, mut known, mut plan, flow_ready, mut cache)
-}
-
-fn reuse_prepared_cached(
-    b: ir.Body,
-    mut known: Known,
-    mut plan: Retention,
-    flow_ready: bool,
-    mut cache: LowerFactCache,
 ) -> Option[ir.Body] {
     if let NoReads = view plan && !single_words(b) {
         note_unread(mut known, Some(WordWrittenTwice))
@@ -348,8 +325,8 @@ fn reuse_prepared_cached(
         (changed, s.access.reads)
     } else {
         let mut s = match view owned {
-            Some(w) => reuse_sums_cached_with_effects(w, known.effects, mut notes, mut cache),
-            None => reuse_sums_cached_with_effects(b, known.effects, mut notes, mut cache),
+            Some(w) => reuse_sums(w, known.effects, mut notes),
+            None => reuse_sums(b, known.effects, mut notes),
         }
         let changed = reuse_analyzed(b, mut owned, f, mut s, mut notes, mut carried_rf, true)
         (changed, s.access.reads)
@@ -367,8 +344,8 @@ fn reuse_prepared_cached(
     }
     if let Some(f_cur) = view known.flow {
         let fused = match view owned {
-            Some(w) => fuse_comparisons_with(w, f_cur, reads, None, mut cache),
-            None => fuse_comparisons_with(b, f_cur, reads, take carried_rf, mut cache),
+            Some(w) => fuse_comparisons(w, f_cur, reads, None),
+            None => fuse_comparisons(b, f_cur, reads, take carried_rf),
         }
         if let Some(take fw) = take fused {
             let mut clean = match without_unreached(fw, mut known) {
@@ -407,32 +384,8 @@ fn reuse_analyzed(
     changed
 }
 
-fn reuse_sums(b: ir.Body, mut notes: Option[Asker]) -> Sums {
-    let memory = call_memory(b)
-    let analyze = memory.access.reads || memory.access.stores || option.is_some(view notes)
-    let mut s = body_sums(identity_word_sums(int.widen(b.values)), take memory)
-    if analyze {
-        analyze_words(b, mut s, mut notes)
-    }
-    take s
-}
-
-fn reuse_sums_cached(b: ir.Body, mut notes: Option[Asker], mut cache: LowerFactCache) -> Sums {
-    reuse_sums_cached_with_effects(b, [], mut notes, mut cache)
-}
-
-fn reuse_sums_cached_with_effects(
-    b: ir.Body,
-    effects: List[(u32, CalleeEffect)],
-    mut notes: Option[Asker],
-    mut cache: LowerFactCache,
-) -> Sums {
-    let memory = if cache.active {
-        let (_, take mem) = effect_memory_cached_with_effects(b, effects, mut cache)
-        take mem
-    } else {
-        call_memory_with_effects(b, effects)
-    }
+fn reuse_sums(b: ir.Body, effects: List[(u32, CalleeEffect)], mut notes: Option[Asker]) -> Sums {
+    let memory = call_memory_with_effects(b, effects)
     let analyze = memory.access.reads || memory.access.stores || option.is_some(view notes)
     let mut s = body_sums(identity_word_sums(int.widen(b.values)), take memory)
     if analyze {
@@ -499,7 +452,7 @@ fn bare_sums(b: ir.Body) -> Sums {
     body_sums(
         identity_word_sums(int.widen(b.values)),
         CallMemory(
-            access: Accesses(private: [], private_range: None, reads: false, stores: false),
+            access: Accesses(private: [], reads: false, stores: false),
             quiet: [],
             readonly: [],
             pause: [],
@@ -643,8 +596,14 @@ fn call_memory_with_effects(b: ir.Body, effects: List[(u32, CalleeEffect)]) -> C
                 | ir.Call(..) => {}
         }
     }
+    let private = if reads || stores {
+        let mut slot_of: List[u64] = []
+        pr_candidates(b, mut slot_of)
+    } else {
+        ir.empty_list()
+    }
     CallMemory(
-        access: frame_accesses(b, reads, stores),
+        access: Accesses(private: take private, reads, stores),
         quiet: quiet_calls(b),
         pause: take pause,
         readonly: take readonly,
@@ -653,47 +612,6 @@ fn call_memory_with_effects(b: ir.Body, effects: List[(u32, CalleeEffect)]) -> C
         direct_argmem: take direct_argmem,
         direct_mut_args: take direct_mut_args,
     )
-}
-
-// A single exposed address rules out every lower slot. Most wide frames therefore
-// have one private suffix, even when the frame has tens of thousands of slots.
-fn frame_accesses(b: ir.Body, reads: bool, stores: bool) -> Accesses {
-    let mut access = Accesses(private: [], private_range: None, reads, stores)
-    if !reads && !stores {
-        return take access
-    }
-    let mut slot_of: List[u64] = []
-    let mut slots = pr_candidates(b, mut slot_of)
-    let n = list.len(slots)
-    if n == 0 {
-        return take access
-    }
-    if n > 128 {
-        let mut start = 0u64
-        while start < n && !slots[start] {
-            start += 1
-        }
-        if start == n {
-            return take access
-        }
-        let mut end = start
-        while end < n && slots[end] {
-            end += 1
-        }
-        if end == n {
-            access.private_range = Some((start, end))
-            for i in 0u64 .. 64 {
-                slots[i] = (start >> i) & 1 != 0
-                slots[64 + i] = (end >> i) & 1 != 0
-            }
-            slots[128] = true
-            ir.truncate(mut slots, 129)
-        } else {
-            list.push(mut slots, false)
-        }
-    }
-    access.private = take slots
-    take access
 }
 
 fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) -> AliasInfo {
@@ -2691,9 +2609,6 @@ fn private_slot(s: Sums, x: HeldWord) -> bool {
         return false
     }
     let slot = x.root - SLOT_ROOTS
-    if let Some((start, end)) = s.access.private_range {
-        return slot >= start && slot < end
-    }
     slot < list.len(s.access.private) && s.access.private[slot]
 }
 
@@ -6782,7 +6697,6 @@ fn fuse_match_range_arm(
     const_val: List[Option[u64]],
     consumed: List[bool],
     mut rf: Option[FuseRangeFacts],
-    mut cache: LowerFactCache,
     p: u64,
     cmp1: FuseCmp,
     p_to_b_yes: bool,
@@ -6880,59 +6794,18 @@ fn fuse_match_range_arm(
             if at_def != PR_NONE && at_def >= mid_start && at_def < mid_end {
                 false
             } else {
-                let mut used_cache = false
                 if option.is_none(view rf) {
-                    if cache.active {
-                        ensure_cached_range_facts(b, f, mut cache)
-                        used_cache = true
-                    } else {
-                        rf = Some(fuse_collect_range_facts(b, f))
-                    }
+                    rf = Some(fuse_collect_range_facts(b, f))
                 }
-                if used_cache {
-                    match view cache.range_facts {
-                        Some(info) => {
-                            let at_idx = info.facts.at[at_name]
-                            if at_idx != PR_NONE && at_idx >= mid_start && at_idx < mid_end {
-                                false
-                            } else {
-                                word_max(
-                                    b,
-                                    f,
-                                    info.idom,
-                                    sum_view(info.words),
-                                    info.to,
-                                    info.facts,
-                                    at_name,
-                                    p,
-                                )
-                                    <= max_at
-                            }
-                        }
-                        None => false,
-                    }
+                let Some(info) = view rf else {
+                    return None
+                }
+                let at_idx = info.facts.at[at_name]
+                if at_idx != PR_NONE && at_idx >= mid_start && at_idx < mid_end {
+                    false
                 } else {
-                    match view rf {
-                        Some(info) => {
-                            let at_idx = info.facts.at[at_name]
-                            if at_idx != PR_NONE && at_idx >= mid_start && at_idx < mid_end {
-                                false
-                            } else {
-                                word_max(
-                                    b,
-                                    f,
-                                    info.idom,
-                                    sum_view(info.words),
-                                    info.to,
-                                    info.facts,
-                                    at_name,
-                                    p,
-                                )
-                                    <= max_at
-                            }
-                        }
-                        None => false,
-                    }
+                    word_max(b, f, info.idom, sum_view(info.words), info.to, info.facts, at_name, p)
+                        <= max_at
                 }
             }
         }
@@ -7089,17 +6962,11 @@ fn prior_guarded_read(
     None
 }
 
-fn fuse_comparisons(b: ir.Body, f: PrFlow, reads: bool) -> Option[ir.Body] {
-    let mut cache = inactive_lower_fact_cache()
-    fuse_comparisons_with(b, f, reads, None, mut cache)
-}
-
-fn fuse_comparisons_with(
+fn fuse_comparisons(
     b: ir.Body,
     f: PrFlow,
     reads: bool,
     take carried_rf: Option[FuseRangeFacts],
-    mut cache: LowerFactCache,
 ) -> Option[ir.Body] {
     let mut has_branch = false
     for p in f.order {
@@ -7244,7 +7111,6 @@ fn fuse_comparisons_with(
                 const_val,
                 consumed,
                 mut rf,
-                mut cache,
                 p,
                 cmp1,
                 true,
@@ -7259,7 +7125,6 @@ fn fuse_comparisons_with(
                     const_val,
                     consumed,
                     mut rf,
-                    mut cache,
                     p,
                     cmp1,
                     false,
@@ -7405,706 +7270,10 @@ fn fuse_comparisons_with(
     Some(take w)
 }
 
-// Proof-carrying lowering optimization facts keyed by exact premise digest.
-// Bounds facts mirror `lower_bounds.hirsel`'s `BoundWord` (`top`, `nonzero`, `length`, `is_start`,
-// `room`, `answers`) plus the dominator-tree digest (`dom_digest`), enabling clean future export
-// directly from `lower_bounds.hirsel`.
-pkg type LowerFactKind: key + plain =
-    LowerBoundsFact
-    | LowerEffectFact
-    | LowerAliasFact
-    | LowerRetainFact
-
-pkg fn lower_fact_kind_tag(kind: LowerFactKind) -> u8 {
-    match kind {
-        LowerBoundsFact => 1,
-        LowerEffectFact => 2,
-        LowerAliasFact => 3,
-        LowerRetainFact => 4,
-    }
-}
-
-pkg type LowerBoundWord: plain + key {
-    top: u64,
-    nonzero: bool,
-    length: bool,
-    is_start: bool,
-    room: u64,
-    answers: u32,
-    dom_digest: Inline[u32, 8],
-}
-
-pkg type LowerFactStats: plain + key {
-    replayed: u64,
-    derived: u64,
-    invalidated: u64,
-}
-
-type CarriedRetainDecision = RetainNone | RetainSome(fields: List[RetainField])
-
-pkg type LowerFactCache {
-    active: bool,
-    effect_premise: Option[Inline[u32, 8]],
-    effect_mem: Option[CallMemory],
-    range_premise: Option[Inline[u32, 8]],
-    range_facts: Option[FuseRangeFacts],
-    index_premise: Option[Inline[u32, 8]],
-    index_proof: Option[IndexProof],
-    retain_facts: Map[Inline[u32, 8], CarriedRetainDecision],
-    retain_by_head: Map[u64, Inline[u32, 8]],
-    bound_facts: Map[Inline[u32, 8], LowerBoundWord],
-    bound_by_site: Map[(u64, u64), Inline[u32, 8]],
-    stats: LowerFactStats,
-}
-
-pkg fn empty_lower_fact_cache() -> LowerFactCache {
-    LowerFactCache(
-        active: true,
-        effect_premise: None,
-        effect_mem: None,
-        range_premise: None,
-        range_facts: None,
-        index_premise: None,
-        index_proof: None,
-        retain_facts: map.new(),
-        retain_by_head: map.new(),
-        bound_facts: map.new(),
-        bound_by_site: map.new(),
-        stats: LowerFactStats(replayed: 0, derived: 0, invalidated: 0),
-    )
-}
-
-fn inactive_lower_fact_cache() -> LowerFactCache {
-    let mut cache = empty_lower_fact_cache()
-    cache.active = false
-    take cache
-}
-
-pkg fn lower_fact_stats(cache: LowerFactCache) -> LowerFactStats {
-    cache.stats
-}
-
-fn lf_put_u8(mut buf: Bytes, x: u8) {
-    ir.push(mut buf, x)
-}
-
-fn lf_put_bool(mut buf: Bytes, b: bool) {
-    ir.push(
-        mut buf,
-        if b {
-            1u8
-        } else {
-            0u8
-        },
-    )
-}
-
-fn lf_put_u32(mut buf: Bytes, x: u32) {
-    ir.put_word_le(mut buf, x)
-}
-
-fn lf_put_u64(mut buf: Bytes, x: u64) {
-    ir.put_word_le(mut buf, x)
-}
-
 fn lf_put_digest(mut buf: Bytes, d: Inline[u32, 8]) {
     for i in 0u64 .. 4 {
         let lo: u64 = int.widen(d[2 * i])
         let hi: u64 = int.widen(d[2 * i + 1])
         list.put_word_le(mut buf, lo | hi << 32)
     }
-}
-
-fn lf_put_opt_block(mut buf: Bytes, blk: Option[ir.BlockId]) {
-    match blk {
-        Some(id) => {
-            lf_put_u8(mut buf, 1)
-            lf_put_u32(mut buf, id.id)
-        }
-        None => lf_put_u8(mut buf, 0),
-    }
-}
-
-fn lf_put_binary_op(mut buf: Bytes, op: ir.BinaryOp) {
-    let tag: u8 = match op {
-        ir.Add => 1,
-        ir.Sub => 2,
-        ir.Mul => 3,
-        ir.Div => 4,
-        ir.Rem => 5,
-        ir.Shl => 6,
-        ir.Shr => 7,
-        ir.BitAnd => 8,
-        ir.BitOr => 9,
-        ir.BitXor => 10,
-        ir.Min => 11,
-        ir.Max => 12,
-    }
-    lf_put_u8(mut buf, tag)
-}
-
-fn lf_put_compare_op(mut buf: Bytes, op: ir.CompareOp) {
-    let tag: u8 = match op {
-        ir.Eq => 1,
-        ir.Ne => 2,
-        ir.Lt => 3,
-        ir.Le => 4,
-        ir.Gt => 5,
-        ir.Ge => 6,
-    }
-    lf_put_u8(mut buf, tag)
-}
-
-fn lf_put_int(mut buf: Bytes, ty: ir.Int) {
-    let tag: u8 = match ty {
-        ir.I64 => 1,
-        ir.U64 => 2,
-        ir.U32 => 3,
-        ir.U16 => 4,
-        ir.U8 => 5,
-        ir.I32 => 6,
-        ir.I16 => 7,
-        ir.I8 => 8,
-    }
-    lf_put_u8(mut buf, tag)
-}
-
-fn lf_put_spelling(mut buf: Bytes, b: ir.Body, r: ir.Range) {
-    let start: u64 = int.widen(r.start)
-    let end = ir.end(r)
-    lf_put_u32(mut buf, r.len)
-    if end <= string.byte_len(b.spelling) {
-        let have = string.as_bytes(b.spelling)
-        for i in start .. end {
-            lf_put_u8(mut buf, have[i])
-        }
-    }
-}
-
-fn lf_hash_address_depth(mut buf: Bytes, b: ir.Body, a: ir.AddressId, depth: u64) {
-    if depth > 8 || int.widen(a.id) >= list.len(b.addresses) {
-        lf_put_u8(mut buf, 0xFF)
-        lf_put_u32(mut buf, a.id)
-        return
-    }
-    let row = b.addresses[int.widen(a.id)]
-    match row.base {
-        ir.SlotBase(s) => {
-            lf_put_u8(mut buf, 1)
-            lf_put_u32(mut buf, s.id)
-        }
-        ir.ValueBase(v) => {
-            lf_put_u8(mut buf, 2)
-            lf_put_u32(mut buf, v.id)
-        }
-        ir.BaseAddress(inner) => {
-            lf_put_u8(mut buf, 3)
-            lf_hash_address_depth(mut buf, b, inner, depth + 1)
-        }
-        ir.FunctionBase(n) => {
-            lf_put_u8(mut buf, 4)
-            lf_put_u32(mut buf, n)
-        }
-        ir.DataBase(n) => {
-            lf_put_u8(mut buf, 5)
-            lf_put_u32(mut buf, n)
-        }
-        ir.StackBase => lf_put_u8(mut buf, 6),
-        ir.ContextBase => lf_put_u8(mut buf, 7),
-    }
-    lf_put_u32(mut buf, row.steps.len)
-    for k in int.widen(row.steps.start) .. ir.end(row.steps) {
-        match b.steps[k] {
-            ir.Field(n) => {
-                lf_put_u8(mut buf, 1)
-                lf_put_u32(mut buf, n)
-            }
-            ir.Index(v) => {
-                lf_put_u8(mut buf, 2)
-                lf_put_u32(mut buf, v.id)
-            }
-            ir.Element(v) => {
-                lf_put_u8(mut buf, 3)
-                lf_put_u32(mut buf, v.id)
-            }
-            ir.Byte(v) => {
-                lf_put_u8(mut buf, 4)
-                lf_put_u32(mut buf, v.id)
-            }
-            ir.Lane(offset: o, width: w, signed: s) => {
-                lf_put_u8(mut buf, 5)
-                lf_put_u32(mut buf, o)
-                lf_put_u8(mut buf, w)
-                lf_put_bool(mut buf, s)
-            }
-            ir.Deref => lf_put_u8(mut buf, 6),
-        }
-    }
-}
-
-fn lf_hash_address(mut buf: Bytes, b: ir.Body, a: ir.AddressId) {
-    lf_hash_address_depth(mut buf, b, a, 0)
-}
-
-fn lf_hash_call(mut buf: Bytes, b: ir.Body, c: ir.CallId) {
-    let cid: u64 = int.widen(c.id)
-    if cid >= list.len(b.calls) {
-        lf_put_u8(mut buf, 0xFF)
-        lf_put_u32(mut buf, c.id)
-        return
-    }
-    let row = view b.calls[cid]
-    match row.callee {
-        ir.Direct(n) => {
-            lf_put_u8(mut buf, 1)
-            lf_put_u32(mut buf, n)
-        }
-        ir.TaskEntry(n) => {
-            lf_put_u8(mut buf, 2)
-            lf_put_u32(mut buf, n)
-        }
-        ir.Indirect(v) => {
-            lf_put_u8(mut buf, 3)
-            lf_put_u32(mut buf, v.id)
-        }
-        ir.Closure(a) => {
-            lf_put_u8(mut buf, 4)
-            lf_hash_address(mut buf, b, a)
-        }
-        ir.Runtime(r) => {
-            lf_put_u8(mut buf, 5)
-            lf_put_spelling(mut buf, b, r)
-        }
-        ir.Import(row: n, context: ctx, indirect: ind) => {
-            lf_put_u8(mut buf, 6)
-            lf_put_u32(mut buf, n)
-            lf_put_bool(mut buf, ctx)
-            lf_put_bool(mut buf, ind)
-        }
-    }
-    lf_put_u32(mut buf, row.args.len)
-    for k in int.widen(row.args.start) .. ir.end(row.args) {
-        match b.args[k] {
-            ir.ByValue(v) => {
-                lf_put_u8(mut buf, 1)
-                lf_put_u32(mut buf, v.id)
-            }
-            ir.ByAddress(a) => {
-                lf_put_u8(mut buf, 2)
-                lf_hash_address(mut buf, b, a)
-            }
-        }
-    }
-    lf_put_u32(mut buf, row.results.len)
-    for k in int.widen(row.results.start) .. ir.end(row.results) {
-        lf_put_u32(mut buf, b.pool[k].id)
-    }
-    lf_put_opt_block(mut buf, row.fail)
-}
-
-fn lf_hash_inst(mut buf: Bytes, b: ir.Body, inst: ir.Inst) {
-    match inst {
-        ir.Const(result: r, bits: bits) => {
-            lf_put_u8(mut buf, 1)
-            lf_put_u32(mut buf, r.id)
-            lf_put_u64(mut buf, bits)
-        }
-        ir.Literal(result: r, literal: lit, ..) => {
-            lf_put_u8(mut buf, 2)
-            lf_put_u32(mut buf, r.id)
-            lf_put_u32(mut buf, lit)
-        }
-        ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: fl) => {
-            lf_put_u8(mut buf, 3)
-            lf_put_binary_op(mut buf, op)
-            lf_put_int(mut buf, ty)
-            lf_put_u32(mut buf, r.id)
-            lf_put_u32(mut buf, l.id)
-            lf_put_u32(mut buf, x.id)
-            lf_put_opt_block(mut buf, fl)
-        }
-        ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
-            lf_put_u8(mut buf, 4)
-            lf_put_compare_op(mut buf, op)
-            lf_put_int(mut buf, ty)
-            lf_put_u32(mut buf, r.id)
-            lf_put_u32(mut buf, l.id)
-            lf_put_u32(mut buf, x.id)
-        }
-        ir.Place(address: a, fail: fl) => {
-            lf_put_u8(mut buf, 5)
-            lf_hash_address(mut buf, b, a)
-            lf_put_opt_block(mut buf, fl)
-        }
-        ir.Read(result: r, address: a) => {
-            lf_put_u8(mut buf, 6)
-            lf_put_u32(mut buf, r.id)
-            lf_put_bool(mut buf, machine.is_wide(b, r))
-            lf_hash_address(mut buf, b, a)
-        }
-        ir.Locate(result: r, address: a) => {
-            lf_put_u8(mut buf, 7)
-            lf_put_u32(mut buf, r.id)
-            lf_hash_address(mut buf, b, a)
-        }
-        ir.Store(address: a, value: v) => {
-            lf_put_u8(mut buf, 8)
-            lf_put_u32(mut buf, v.id)
-            lf_put_bool(mut buf, machine.is_wide(b, v))
-            lf_hash_address(mut buf, b, a)
-        }
-        ir.Drop(address: a, fail: fl) => {
-            lf_put_u8(mut buf, 9)
-            lf_hash_address(mut buf, b, a)
-            lf_put_opt_block(mut buf, fl)
-        }
-        ir.Tick(stack: st, fail: fl) => {
-            lf_put_u8(mut buf, 10)
-            match st {
-                Some(n) => {
-                    lf_put_u8(mut buf, 1)
-                    lf_put_u32(mut buf, n)
-                }
-                None => lf_put_u8(mut buf, 0),
-            }
-            lf_put_opt_block(mut buf, fl)
-        }
-        ir.Call(call: c) => {
-            lf_put_u8(mut buf, 11)
-            lf_hash_call(mut buf, b, c)
-        }
-    }
-}
-
-fn lf_hash_edge(mut buf: Bytes, b: ir.Body, e: ir.EdgeId) {
-    let id: u64 = int.widen(e.id)
-    if id >= list.len(b.edges) {
-        lf_put_u32(mut buf, e.id)
-        return
-    }
-    let edge = b.edges[id]
-    lf_put_u32(mut buf, edge.target.id)
-    lf_put_u32(mut buf, edge.args.len)
-    for k in int.widen(edge.args.start) .. ir.end(edge.args) {
-        lf_put_u32(mut buf, b.pool[k].id)
-    }
-}
-
-fn lf_hash_term(mut buf: Bytes, b: ir.Body, term: ir.Terminator) {
-    match term {
-        ir.Jump(e) => {
-            lf_put_u8(mut buf, 1)
-            lf_hash_edge(mut buf, b, e)
-        }
-        ir.Branch(condition: cond, yes: y, no: n) => {
-            lf_put_u8(mut buf, 2)
-            lf_put_u32(mut buf, cond.id)
-            lf_hash_edge(mut buf, b, y)
-            lf_hash_edge(mut buf, b, n)
-        }
-        ir.Switch(value: v, arms: arms, otherwise: other) => {
-            lf_put_u8(mut buf, 3)
-            lf_put_u32(mut buf, v.id)
-            lf_put_u32(mut buf, arms.len)
-            for k in int.widen(arms.start) .. ir.end(arms) {
-                lf_put_u64(mut buf, b.arms[k].key)
-                lf_hash_edge(mut buf, b, b.arms[k].edge)
-            }
-            lf_hash_edge(mut buf, b, other)
-        }
-        ir.Raise(cause: cause, cleanup: cl) => {
-            lf_put_u8(mut buf, 4)
-            match cause {
-                ir.Bounds => lf_put_u8(mut buf, 1),
-                ir.Unwrap(a) => {
-                    lf_put_u8(mut buf, 2)
-                    match a {
-                        Some(addr) => {
-                            lf_put_u8(mut buf, 1)
-                            lf_hash_address(mut buf, b, addr)
-                        }
-                        None => lf_put_u8(mut buf, 0),
-                    }
-                }
-                ir.Fail(a) => {
-                    lf_put_u8(mut buf, 3)
-                    lf_hash_address(mut buf, b, a)
-                }
-                ir.Assert(op: op, text: t, left: l, right: r) => {
-                    lf_put_u8(mut buf, 4)
-                    lf_put_compare_op(mut buf, op)
-                    lf_hash_address(mut buf, b, t)
-                    lf_hash_address(mut buf, b, l)
-                    lf_hash_address(mut buf, b, r)
-                }
-                ir.Capacity(requested: req, available: avail) => {
-                    lf_put_u8(mut buf, 5)
-                    lf_put_u32(mut buf, req.id)
-                    lf_put_u32(mut buf, avail.id)
-                }
-                ir.Recorded => lf_put_u8(mut buf, 6),
-                ir.Stack => lf_put_u8(mut buf, 7),
-            }
-            lf_put_opt_block(mut buf, cl)
-        }
-        ir.Return(r) => {
-            lf_put_u8(mut buf, 5)
-            lf_put_u32(mut buf, r.len)
-            for k in int.widen(r.start) .. ir.end(r) {
-                lf_put_u32(mut buf, b.pool[k].id)
-            }
-        }
-        ir.Propagate => lf_put_u8(mut buf, 6),
-        ir.Unreachable => lf_put_u8(mut buf, 7),
-    }
-}
-
-fn dom_digest(f: PrFlow) -> Inline[u32, 8] {
-    let mut buf: Bytes = list.with_capacity(list.len(f.order) * 16 + 32)
-    lf_put_u8(mut buf, 0xD1)
-    lf_put_u64(mut buf, list.len(f.order))
-    for t in f.order {
-        lf_put_u64(mut buf, t)
-        lf_put_bool(mut buf, f.exc[t])
-        lf_put_u64(mut buf, list.len(f.preds[t]))
-        for p in f.preds[t] {
-            lf_put_u64(mut buf, p)
-        }
-    }
-    lf_put_u64(mut buf, list.len(f.idom))
-    for d in f.idom {
-        lf_put_u64(mut buf, d)
-    }
-    check.digest_bytes(buf)
-}
-
-// Exact premise digest for body-level range/bounds facts (`FuseRangeFacts`, `IndexProof`,
-// `LowerBoundWord`). Covers CFG/dominators, block params, and every instruction that can
-// contribute to `WordSums`, `Facts`, or branch/condition bounds.
-fn bounds_premise_digest(b: ir.Body, f: PrFlow) -> Inline[u32, 8] {
-    let mut buf: Bytes = list.with_capacity(list.len(b.insts) * 16 + 64)
-    lf_put_u8(mut buf, 0xB1)
-    lf_put_u32(mut buf, b.values)
-    lf_put_digest(mut buf, dom_digest(f))
-    for t in f.order {
-        let blk = b.blocks[t]
-        lf_put_u64(mut buf, t)
-        lf_put_u32(mut buf, blk.params.len)
-        for k in int.widen(blk.params.start) .. ir.end(blk.params) {
-            lf_put_u32(mut buf, b.pool[k].id)
-        }
-        for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            match b.insts[i] {
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Binary(..)
-                    | ir.Compare(..)
-                    | ir.Read(..)
-                    | ir.Call(..) => lf_hash_inst(mut buf, b, b.insts[i]),
-                ir.Place(..) | ir.Locate(..) | ir.Store(..) | ir.Drop(..) | ir.Tick(..) => {}
-            }
-        }
-        lf_hash_term(mut buf, b, blk.term)
-    }
-    check.digest_bytes(buf)
-}
-
-// Exact premise digest for `CallMemory` (effect/noalloc/readonly/pause/private-slot facts).
-// Ignores pure arithmetic/constants/branches so pure edits replay `CallMemory` in O(1).
-fn effect_premise_digest(b: ir.Body, effects: List[(u32, CalleeEffect)]) -> Inline[u32, 8] {
-    let mut buf: Bytes = list.with_capacity(list.len(b.calls) * 24 + 64)
-    lf_put_u8(mut buf, 0xE2)
-    lf_put_u64(mut buf, list.len(b.slot_words))
-    for sw in view b.slot_words {
-        lf_put_u32(mut buf, sw)
-    }
-    lf_put_u64(mut buf, list.len(b.calls))
-    for cid in 0u64 .. list.len(b.calls) {
-        lf_hash_call(mut buf, b, ir.CallId(id: ir.narrow(cid)))
-        if let ir.Direct(f) = b.calls[cid].callee {
-            let eff = callee_effect_lookup(effects, f)
-            lf_put_u8(mut buf, eff.flags)
-            lf_put_u8(mut buf, eff.expected_args)
-            lf_put_u64(mut buf, eff.mut_arg_mask)
-        }
-    }
-    for i in 0u64 .. list.len(b.insts) {
-        match b.insts[i] {
-            ir.Call(call: c) => {
-                lf_put_u8(mut buf, 1)
-                lf_put_u32(mut buf, c.id)
-                lf_put_bool(mut buf, is_tick(b, i))
-            }
-            ir.Read(..)
-                | ir.Store(..)
-                | ir.Locate(..)
-                | ir.Drop(..)
-                | ir.Place(..)
-                | ir.Tick(..) => {
-                lf_put_u8(mut buf, 2)
-                lf_hash_inst(mut buf, b, b.insts[i])
-            }
-            ir.Const(..) | ir.Literal(..) | ir.Binary(..) | ir.Compare(..) => {}
-        }
-    }
-    check.digest_bytes(buf)
-}
-
-fn clone_call_memory(mem: CallMemory) -> CallMemory {
-    CallMemory(
-        access: Accesses(
-            private: clone(mem.access.private),
-            private_range: mem.access.private_range,
-            reads: mem.access.reads,
-            stores: mem.access.stores,
-        ),
-        quiet: clone(mem.quiet),
-        readonly: clone(mem.readonly),
-        pause: clone(mem.pause),
-        direct_readonly: clone(mem.direct_readonly),
-        direct_nocapture: clone(mem.direct_nocapture),
-        direct_argmem: clone(mem.direct_argmem),
-        direct_mut_args: clone(mem.direct_mut_args),
-    )
-}
-
-pkg fn effect_memory_cached(b: ir.Body, mut cache: LowerFactCache) -> (Inline[u32, 8], CallMemory) {
-    effect_memory_cached_with_effects(b, [], mut cache)
-}
-
-fn effect_memory_cached_with_effects(
-    b: ir.Body,
-    effects: List[(u32, CalleeEffect)],
-    mut cache: LowerFactCache,
-) -> (Inline[u32, 8], CallMemory) {
-    let premise = effect_premise_digest(b, effects)
-    if cache.effect_premise == Some(premise) {
-        if let Some(mem) = view cache.effect_mem {
-            cache.stats.replayed += 1
-            return (premise, clone_call_memory(mem))
-        }
-    }
-    if option.is_some(cache.effect_premise) {
-        cache.stats.invalidated += 1
-    }
-    cache.stats.derived += 1
-    let mem = call_memory_with_effects(b, effects)
-    let out = clone_call_memory(mem)
-    cache.effect_premise = Some(premise)
-    cache.effect_mem = Some(take mem)
-    (premise, take out)
-}
-
-fn ensure_cached_range_facts(b: ir.Body, f: PrFlow, mut cache: LowerFactCache) -> Inline[u32, 8] {
-    let premise = bounds_premise_digest(b, f)
-    if cache.range_premise == Some(premise) && option.is_some(view cache.range_facts) {
-        cache.stats.replayed += 1
-        return premise
-    }
-    if option.is_some(cache.range_premise) {
-        cache.stats.invalidated += 1
-    }
-    cache.stats.derived += 1
-    cache.range_premise = Some(premise)
-    cache.range_facts = Some(fuse_collect_range_facts(b, f))
-    premise
-}
-
-// Derives or replays a `LowerBoundWord` (aligned with `lower_bounds.hirsel:73-140`
-// `BoundWord`/`room`/`dom`) for SSA value `v` at block `at_blk`, keyed by exact premise digest.
-pkg fn derive_bound_word_fact(
-    b: ir.Body,
-    mut known: Known,
-    v: u64,
-    at_blk: u64,
-    mut cache: LowerFactCache,
-) -> Option[(Inline[u32, 8], LowerBoundWord)] {
-    if !know_flow(b, mut known) {
-        return None
-    }
-    let Some(f) = view known.flow else {
-        return None
-    }
-    if v >= int.widen(b.values) || at_blk >= list.len(b.blocks) {
-        return None
-    }
-    let dom = dom_digest(f)
-    let body_premise = bounds_premise_digest(b, f)
-    let mut site_buf: Bytes = list.with_capacity(64)
-    lf_put_u8(mut site_buf, 0xB2)
-    lf_put_digest(mut site_buf, body_premise)
-    lf_put_u64(mut site_buf, v)
-    lf_put_u64(mut site_buf, at_blk)
-    let site_premise = check.digest_bytes(site_buf)
-    if let Some(word) = ir.map_get(cache.bound_facts, site_premise) {
-        cache.stats.replayed += 1
-        return Some((site_premise, word))
-    }
-    let site_key = (v, at_blk)
-    if let Some(prev) = ir.map_get(cache.bound_by_site, site_key) && prev != site_premise {
-        cache.stats.invalidated += 1
-    }
-    let _ = ensure_cached_range_facts(b, f, mut cache)
-    let Some(info) = view cache.range_facts else {
-        return None
-    }
-    let top = word_max(b, f, info.idom, sum_view(info.words), info.to, info.facts, v, at_blk)
-    let lo = if v < list.len(info.facts.lo) {
-        info.facts.lo[v]
-    } else {
-        0u64
-    }
-    let nonzero = lo > 0
-    let room = if top < PR_NONE {
-        if top >= lo {
-            top - lo + 1
-        } else {
-            0u64
-        }
-    } else {
-        0u64
-    }
-    let answers: u32 = if top < PR_NONE && nonzero {
-        3
-    } else if top < PR_NONE {
-        2
-    } else if nonzero {
-        1
-    } else {
-        0
-    }
-    let word = LowerBoundWord(
-        top: top,
-        nonzero: nonzero,
-        length: false,
-        is_start: false,
-        room: room,
-        answers: answers,
-        dom_digest: dom,
-    )
-    cache.stats.derived += 1
-    ir.map_insert(mut cache.bound_facts, site_premise, word)
-    ir.map_insert(mut cache.bound_by_site, site_key, site_premise)
-    Some((site_premise, word))
-}
-
-pkg fn effect_memory_summary(
-    b: ir.Body,
-    mut cache: LowerFactCache,
-) -> (Inline[u32, 8], List[bool], List[bool], List[bool]) {
-    let (
-        premise,
-        CallMemory(quiet: take quiet, readonly: take readonly, pause: take pause, ..),
-    ) = effect_memory_cached(b, mut cache)
-    (premise, take quiet, take readonly, take pause)
-}
-
-pkg fn derive_bound_word_for_body(
-    b: ir.Body,
-    v: u64,
-    at_blk: u64,
-    mut cache: LowerFactCache,
-) -> Option[(Inline[u32, 8], LowerBoundWord)] {
-    let mut k = nothing_known()
-    derive_bound_word_fact(b, mut k, v, at_blk, mut cache)
 }

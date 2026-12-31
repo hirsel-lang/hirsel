@@ -24,24 +24,6 @@ type RetainRound = NoRetention | KeptLists(ir.Body) | KeptFields(ir.Body) | Clos
 type Retention = NoReads | InspectLoops | AnalyzedLoops(Sums, List[Turning])
 
 fn retain_list_headers(b: ir.Body, mut known: Known, take plan: Retention) -> Option[ir.Body] {
-    let mut cache = inactive_lower_fact_cache()
-    retain_list_headers_cached(b, mut known, take plan, mut cache)
-}
-
-pkg fn retain_headers_cached(
-    b: ir.Body,
-    mut known: Known,
-    mut cache: LowerFactCache,
-) -> Option[ir.Body] {
-    retain_list_headers_cached(b, mut known, InspectLoops, mut cache)
-}
-
-pkg fn retain_list_headers_cached(
-    b: ir.Body,
-    mut known: Known,
-    take plan: Retention,
-    mut cache: LowerFactCache,
-) -> Option[ir.Body] {
     let mut first = take plan
     let mut done: List[(u64, u64)] = ir.empty_list()
     let mut cur: Option[ir.Body] = None
@@ -49,19 +31,11 @@ pkg fn retain_list_headers_cached(
     while rounds < RETAINED_LOOPS {
         let lists = rounds == 0 && list.len(done) < RETAINED_LISTS
         let mut next = match view cur {
-            Some(w) => retain_round(w, mut known, mut done, lists, true, InspectLoops, mut cache),
-            None => retain_round(
-                b,
-                mut known,
-                mut done,
-                lists,
-                true,
-                replace(mut first, NoReads),
-                mut cache,
-            ),
+            Some(w) => retain_round(w, mut known, mut done, lists, true, InspectLoops),
+            None => retain_round(b, mut known, mut done, lists, true, replace(mut first, NoReads)),
         }
         if let ClosedGuards(w) = view next {
-            next = retain_round(w, mut known, mut done, false, false, InspectLoops, mut cache)
+            next = retain_round(w, mut known, mut done, false, false, InspectLoops)
         }
         match take next {
             KeptLists(take w) => {
@@ -90,7 +64,6 @@ fn retain_round(
     lists: bool,
     close: bool,
     take plan: Retention,
-    mut cache: LowerFactCache,
 ) -> RetainRound {
     if !know_flow(b, mut known) {
         return NoRetention
@@ -101,6 +74,9 @@ fn retain_round(
     let (take mut s, take loops) = match take plan {
         NoReads => return NoRetention,
         AnalyzedLoops(take sums, take loops) => {
+            if list.is_empty(loops) {
+                return NoRetention
+            }
             if body_has_direct_effects(b, known.effects) && list.is_empty(sums.direct_readonly) {
                 let mut refreshed = plain_sums_with_effects(b, known.effects)
                 follow_sums(b, f, mut refreshed)
@@ -113,28 +89,24 @@ fn retain_round(
             if !single_words(b) {
                 return NoRetention
             }
+            let loops = loop_groups(b, f, false, None)
+            if list.is_empty(loops) {
+                return NoRetention
+            }
             let mut s = plain_sums_with_effects(b, known.effects)
             follow_sums(b, f, mut s)
-            let loops = turning_loops(b, f, s, false, false)
             (take s, take loops)
         }
     }
-    if !list.is_empty(loops) {
-        follow_params(b, mut s)
-    }
+    follow_params(b, mut s)
+    let mut makers: List[u64] = ir.empty_list()
     if lists && b.packed.len == 0 && list.contains(s.list, true) {
-        if let Some(take w) = retain_one_each(b, f, s, loops, mut done) {
+        if let Some(take w) = retain_one_each(b, f, s, loops, mut done, mut makers) {
             return KeptLists(take w)
         }
     }
-    if list.is_empty(loops) {
-        return NoRetention
-    }
-    if list.len(loops) > 1 {
-        cache.active = true
-    }
     let mut index = GuardUses(last: [], sites: [])
-    if let Some(take w) = retain_fields_pass(b, f, s, loops, mut index, mut cache) {
+    if let Some(take w) = retain_fields_pass(b, f, s, loops, mut makers, mut index) {
         return KeptFields(take w)
     }
     if close {
@@ -245,12 +217,9 @@ fn retain_one_each(
     s: Sums,
     loops: List[Turning],
     mut done: List[(u64, u64)],
+    mut makers: List[u64],
 ) -> Option[ir.Body] {
-    if list.is_empty(loops) {
-        return None
-    }
     let orig_blocks = list.len(b.blocks)
-    let def = made_at(b)
     let mut touched: List[bool] = ir.empty_list()
     ir.fill(mut touched, orig_blocks, false)
     let mut w = ir.empty()
@@ -287,6 +256,12 @@ fn retain_one_each(
             continue
         }
         let u = turned(b, s, q)
+        let Some(take lists) = retain_candidates(b, f, s, q, u) else {
+            continue
+        }
+        if list.is_empty(lists) {
+            continue
+        }
         let mut held: List[HeldWord] = ir.empty_list()
         let mut known = if reuse_p != PR_NONE {
             reached(b, f, s, reuse_p, mut held)
@@ -296,10 +271,6 @@ fn retain_one_each(
             ir.empty_list()
         }
         given_roots(b, s, mut known)
-        made_roots(b, f, s, def, q, mut known)
-        let Some(take lists) = retain_candidates(b, f, s, q, u, known) else {
-            continue
-        }
         let mut ptr = PR_NONE
         let mut has_reserve = false
         for x in lists {
@@ -312,7 +283,10 @@ fn retain_one_each(
             }
             if !again {
                 if let Some(grows) = retain_fits(b, s, q, x) {
-                    if !keeps_own_header(b, f, s, def, q, x, grows) {
+                    if list.is_empty(makers) {
+                        makers = made_at(b)
+                    }
+                    if !keeps_own_header(b, f, s, makers, q, x, grows, known) {
                         continue
                     }
                     ptr = x
@@ -414,15 +388,8 @@ fn overlaps_header(b: ir.Body, s: Sums, ptr: u64, at: HeldWord) -> bool {
     false
 }
 
-// The lists a loop grows or counts down that it finds already made.
-fn retain_candidates(
-    b: ir.Body,
-    f: PrFlow,
-    s: Sums,
-    q: Turning,
-    u: Turned,
-    known: List[u64],
-) -> Option[List[u64]] {
+// The lists defined outside the loop whose length it may change.
+fn retain_candidates(b: ir.Body, f: PrFlow, s: Sums, q: Turning, u: Turned) -> Option[List[u64]] {
     let mut out: List[u64] = ir.empty_list()
     let mut seen_order: List[bool] = ir.empty_list()
     ir.fill(mut seen_order, list.len(b.blocks), false)
@@ -452,7 +419,6 @@ fn retain_candidates(
                         && at.root < list.len(s.list)
                         && !made_in(u, at.root)
                         && s.list[at.root]
-                        && listed_in(known, at.root)
                         && !listed_in(out, at.root) {
                         ir.push(mut out, at.root)
                     }
@@ -465,7 +431,6 @@ fn retain_candidates(
                     if target < list.len(s.list)
                         && !made_in(u, target)
                         && s.list[target]
-                        && listed_in(known, target)
                         && !listed_in(out, target) {
                         ir.push(mut out, target)
                     }
@@ -656,24 +621,6 @@ fn stable_joined_header(
     proved
 }
 
-// Adds the lists that joined a header of their own on the way to the loop.
-fn made_roots(b: ir.Body, f: PrFlow, s: Sums, def: List[u64], q: Turning, mut known: List[u64]) {
-    for t in 1u64 .. list.len(b.blocks) {
-        if q.inside[t] {
-            continue
-        }
-        for i in 0u64 .. int.widen(b.blocks[t].params.len) {
-            let v = ir.param(b, t, i)
-            let x = ir.value_name(v)
-            if x < list.len(s.list) && s.list[x] && !listed_in(known, x) {
-                if made_apart(b, f, def, v, 4) {
-                    ir.push(mut known, x)
-                }
-            }
-        }
-    }
-}
-
 // Whether a length written back after the loop never lands in the header lists share, which
 // nothing may write. A loop that grows the list without asking knew the answer before it.
 fn keeps_own_header(
@@ -684,9 +631,19 @@ fn keeps_own_header(
     q: Turning,
     ptr: u64,
     grows: bool,
+    known: List[u64],
 ) -> bool {
+    // Candidates are defined outside the loop. Only a joined parameter can supply
+    // its own header when the preheader and given roots do not already cover it.
+    let reached = listed_in(known, ptr)
+    if !reached && def[ptr] != PR_NONE {
+        return false
+    }
     if made_apart(b, f, def, ir.ValueId(id: ir.narrow(ptr)), 4) {
         return true
+    }
+    if !reached {
+        return false
     }
     if grows {
         for t in q.blocks {
@@ -774,7 +731,7 @@ fn own_lengths(
     b: ir.Body,
     f: PrFlow,
     s: Sums,
-    def: List[u64],
+    mut makers: List[u64],
     q: Turning,
     guard: LoopGuard,
     take fields: List[RetainField],
@@ -791,11 +748,15 @@ fn own_lengths(
             && x.width == 8
             && !x.packed
             && x.root < SLOT_ROOTS
-            && local_of(s, field_as_word(x)) == None
-            && may_name_list(b, def, x.root)
-            && !made_apart(b, f, def, ir.ValueId(id: ir.narrow(x.root)), 4)
-            && !writes_length(b, s, q, start, x.root) {
-            continue
+            && local_of(s, field_as_word(x)) == None {
+            if list.is_empty(makers) {
+                makers = made_at(b)
+            }
+            if may_name_list(b, makers, x.root)
+                && !made_apart(b, f, makers, ir.ValueId(id: ir.narrow(x.root)), 4)
+                && !writes_length(b, s, q, start, x.root) {
+                continue
+            }
         }
         ir.push(mut out, x)
     }
@@ -1578,8 +1539,6 @@ fn indexed_apart(
     f: PrFlow,
     s: Sums,
     mut proof: Option[IndexProof],
-    mut cache: LowerFactCache,
-    mut bounds_premise: Option[Inline[u32, 8]],
     def: List[u64],
     q: Turning,
     c_opt: Option[Counted],
@@ -1608,39 +1567,10 @@ fn indexed_apart(
     if ix.idx == iy.idx {
         return false
     }
-    let use_cached = if cache.active {
-        let bp = match bounds_premise {
-            Some(d) => d,
-            None => {
-                let d = bounds_premise_digest(b, f)
-                bounds_premise = Some(d)
-                d
-            }
-        }
-        if cache.index_premise == Some(bp) && option.is_some(view cache.index_proof) {
-            cache.stats.replayed += 1
-        } else {
-            if option.is_some(cache.index_premise) {
-                cache.stats.invalidated += 1
-            }
-            cache.stats.derived += 1
-            cache.index_premise = Some(bp)
-            cache.index_proof = Some(index_proof(b, f, s))
-        }
-        true
-    } else {
-        if option.is_none(view proof) {
-            proof = Some(index_proof(b, f, s))
-        }
-        false
+    if option.is_none(view proof) {
+        proof = Some(index_proof(b, f, s))
     }
-    let Some(info) = (
-        if use_cached {
-            view cache.index_proof
-        } else {
-            view proof
-        }
-    ) else {
+    let Some(info) = view proof else {
         return false
     }
     let idom = view info.idom
@@ -1678,8 +1608,6 @@ fn field_may_overlap(
     f: PrFlow,
     s: Sums,
     mut proof: Option[IndexProof],
-    mut cache: LowerFactCache,
-    mut bounds_premise: Option[Inline[u32, 8]],
     def: List[u64],
     q: Turning,
     c_opt: Option[Counted],
@@ -1690,20 +1618,7 @@ fn field_may_overlap(
     if !may_overlap(s, cand, other) {
         return false
     }
-    !indexed_apart(
-        b,
-        f,
-        s,
-        mut proof,
-        mut cache,
-        mut bounds_premise,
-        def,
-        q,
-        c_opt,
-        cand,
-        other,
-        at_blk,
-    )
+    !indexed_apart(b, f, s, mut proof, def, q, c_opt, cand, other, at_blk)
 }
 
 fn is_inv_ptr_expr(b: ir.Body, u: Turned, v: u64, depth: u64) -> bool {
@@ -2867,8 +2782,6 @@ fn collect_retain_fields(
     f: PrFlow,
     s: Sums,
     mut proof: Option[IndexProof],
-    mut cache: LowerFactCache,
-    mut bounds_premise: Option[Inline[u32, 8]],
     def: List[u64],
     packed_args: List[bool],
     q: Turning,
@@ -3119,20 +3032,7 @@ fn collect_retain_fields(
                         if led_apart(b, s, at, word) || cand.mutable && led_apart(b, s, word, at) {
                             continue
                         }
-                        if field_may_overlap(
-                            b,
-                            f,
-                            s,
-                            mut proof,
-                            mut cache,
-                            mut bounds_premise,
-                            def,
-                            q,
-                            c_opt,
-                            word,
-                            at,
-                            t,
-                        ) {
+                        if field_may_overlap(b, f, s, mut proof, def, q, c_opt, word, at, t) {
                             ok = false
                             break
                         }
@@ -3155,20 +3055,7 @@ fn collect_retain_fields(
                         if led_apart(b, s, word, at) {
                             continue
                         }
-                        if field_may_overlap(
-                            b,
-                            f,
-                            s,
-                            mut proof,
-                            mut cache,
-                            mut bounds_premise,
-                            def,
-                            q,
-                            c_opt,
-                            word,
-                            at,
-                            t,
-                        ) {
+                        if field_may_overlap(b, f, s, mut proof, def, q, c_opt, word, at, t) {
                             ok = false
                             break
                         }
@@ -4163,331 +4050,15 @@ fn retain_fields_apply(
     }
 }
 
-fn hash_sums_val(
-    mut buf: Bytes,
-    b: ir.Body,
-    s: Sums,
-    def: List[u64],
-    u: Turned,
-    packed_args: List[bool],
-    v: u64,
-    depth: u64,
-) {
-    lf_put_u64(mut buf, v)
-    if v < list.len(s.root) {
-        lf_put_u64(mut buf, s.root[v])
-        lf_put_u64(mut buf, s.offset[v])
-    } else {
-        lf_put_u64(mut buf, PR_NONE)
-        lf_put_u64(mut buf, 0)
-    }
-    lf_put_bool(mut buf, v < list.len(s.list) && s.list[v])
-    lf_put_bool(mut buf, v < list.len(s.element) && s.element[v])
-    lf_put_bool(mut buf, v < list.len(s.given) && s.given[v])
-    lf_put_bool(mut buf, list.contains(s.lent, v))
-    lf_put_bool(mut buf, v < list.len(s.param_root) && s.param_root[v])
-    lf_put_bool(mut buf, v < list.len(s.addr_escaped) && s.addr_escaped[v])
-    lf_put_u64(
-        mut buf,
-        if v < list.len(s.local_base) {
-            s.local_base[v]
-        } else {
-            PR_NONE
-        },
-    )
-    lf_put_bool(mut buf, v < u.names && made_in(u, v))
-    lf_put_bool(mut buf, !list.is_empty(packed_args) && v < list.len(packed_args) && packed_args[v])
-    if let Some(info) = view s.aliases {
-        lf_put_u8(mut buf, 1)
-        lf_put_u64(
-            mut buf,
-            if v < list.len(info.base) {
-                info.base[v]
-            } else {
-                PR_NONE
-            },
-        )
-        lf_put_u64(
-            mut buf,
-            if v < list.len(info.elem_owner) {
-                info.elem_owner[v]
-            } else {
-                PR_NONE
-            },
-        )
-        lf_put_bool(mut buf, v < list.len(info.given_ptr) && info.given_ptr[v])
-        lf_put_u64(
-            mut buf,
-            if v < list.len(info.param_base) {
-                info.param_base[v]
-            } else {
-                PR_NONE
-            },
-        )
-        if let Some(led) = view info.led_from {
-            lf_put_u64(
-                mut buf,
-                if v < list.len(led.from) {
-                    led.from[v]
-                } else {
-                    LED_ELSEWHERE
-                },
-            )
-            lf_put_u64(mut buf, led.moved)
-        }
-        if v < list.len(s.local_base)
-            && s.local_base[v] != PR_NONE
-            && s.local_base[v] < list.len(info.slot_escaped) {
-            lf_put_bool(mut buf, info.slot_escaped[s.local_base[v]])
-            lf_put_bool(mut buf, info.climbs)
-        }
-        if let Some(lists) = view info.lists {
-            lf_put_u8(mut buf, 1)
-            lf_put_bool(mut buf, v < list.len(lists.bare_handle) && lists.bare_handle[v])
-            lf_put_bool(mut buf, v < list.len(lists.fixed_list) && lists.fixed_list[v])
-            let owner = if v < list.len(info.elem_owner) {
-                info.elem_owner[v]
-            } else {
-                PR_NONE
-            }
-            lf_put_bool(mut buf, owner < list.len(lists.fixed_list) && lists.fixed_list[owner])
-            if v < list.len(lists.home) {
-                lf_put_u64(mut buf, lists.home[v].0)
-                lf_put_u64(mut buf, lists.home[v].1)
-            }
-            lf_put_bool(mut buf, v < list.len(lists.fresh) && lists.fresh[v])
-            lf_put_bool(mut buf, v < list.len(lists.outside) && lists.outside[v])
-            if let Some(led) = view lists.led {
-                lf_put_bool(mut buf, v < list.len(led) && led[v])
-            }
-        } else {
-            lf_put_u8(mut buf, 0)
-        }
-    } else {
-        lf_put_u8(mut buf, 0)
-    }
-    if depth < 2 && v < list.len(def) && def[v] != PR_NONE {
-        let di = def[v]
-        lf_put_u8(mut buf, 1)
-        lf_hash_inst(mut buf, b, b.insts[di])
-        match b.insts[di] {
-            ir.Binary(left: l, right: x, fail: None, ..) => {
-                hash_sums_val(mut buf, b, s, def, u, packed_args, ir.value_name(l), depth + 1)
-                hash_sums_val(mut buf, b, s, def, u, packed_args, ir.value_name(x), depth + 1)
-            }
-            ir.Locate(address: a, ..) => {
-                let row = b.addresses[int.widen(a.id)]
-                if let ir.ValueBase(bv) = row.base {
-                    hash_sums_val(mut buf, b, s, def, u, packed_args, ir.value_name(bv), depth + 1)
-                }
-            }
-            ir.Const(..)
-                | ir.Literal(..)
-                | ir.Binary(op: _, ty: _, result: _, left: _, right: _, fail: None | Some(..))
-                | ir.Compare(..)
-                | ir.Place(..)
-                | ir.Read(..)
-                | ir.Store(..)
-                | ir.Drop(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
-        }
-    } else {
-        lf_put_u8(mut buf, 0)
-    }
-}
-
-// Exact premise digest for `collect_retain_fields` on loop `q`.
-// Covers ONLY loop `q`'s blocks, instructions, calls/effects, preheader roots/held words,
-// alias/ownership/root facts for referenced values, guard shape, and (only when `indexed_ptr`
-// occurs) body bounds premise. Editing an unrelated loop leaves this digest identical.
-fn loop_retain_premise(
-    b: ir.Body,
-    f: PrFlow,
-    s: Sums,
-    def: List[u64],
-    packed_args: List[bool],
-    q: Turning,
-    u: Turned,
-    known_roots: List[u64],
-    held: List[HeldWord],
-    guard: LoopGuard,
-    mut bounds_premise: Option[Inline[u32, 8]],
-) -> Inline[u32, 8] {
-    let mut buf: Bytes = list.with_capacity(list.len(q.blocks) * 96 + 128)
-    lf_put_u8(mut buf, 0xC0)
-    lf_put_u64(mut buf, q.head)
-    lf_put_u32(mut buf, b.blocks[q.head].params.len)
-    lf_put_u64(mut buf, list.len(q.blocks))
-    for t in q.blocks {
-        lf_put_u64(mut buf, t)
-    }
-    lf_put_u64(mut buf, list.len(q.into))
-    for e in q.into {
-        lf_put_u64(mut buf, e)
-        lf_hash_edge(mut buf, b, ir.EdgeId(id: ir.narrow(e)))
-    }
-    lf_put_u64(mut buf, list.len(q.back))
-    for e in q.back {
-        lf_put_u64(mut buf, e)
-        lf_hash_edge(mut buf, b, ir.EdgeId(id: ir.narrow(e)))
-    }
-    lf_put_bool(mut buf, guard.can_guard)
-    lf_put_u64(mut buf, guard.body_blk)
-    lf_put_u64(mut buf, list.len(known_roots))
-    for root in known_roots {
-        lf_put_u64(mut buf, root)
-    }
-    lf_put_u64(mut buf, list.len(held))
-    for h in view held {
-        lf_put_u64(mut buf, h.root)
-        lf_put_u64(mut buf, h.index)
-        lf_put_u64(mut buf, h.offset)
-        lf_put_u64(mut buf, h.width)
-        lf_put_bool(mut buf, h.signed)
-        lf_put_bool(mut buf, h.packed)
-        lf_put_u64(mut buf, h.value)
-    }
-    lf_put_u64(mut buf, list.len(s.access.private))
-    for priv_slot in view s.access.private {
-        lf_put_bool(mut buf, priv_slot)
-    }
-    if let Some(info) = view s.aliases {
-        lf_put_u64(mut buf, info.kept_slots)
-    }
-    let mut seen_val: Map[u64, bool] = map.new()
-    let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
-    let mut may_index_apart = false
-    for t in q.blocks {
-        lf_put_u64(mut buf, t)
-        lf_put_bool(mut buf, f.exc[t])
-        lf_put_u64(mut buf, list.len(f.preds[t]))
-        for p in f.preds[t] {
-            lf_put_u64(mut buf, p)
-        }
-        let blk = b.blocks[t]
-        lf_put_u32(mut buf, blk.params.len)
-        for k in int.widen(blk.params.start) .. ir.end(blk.params) {
-            let v = ir.value_name(b.pool[k])
-            lf_put_u64(mut buf, v)
-            if !ir.map_contains(seen_val, v) {
-                ir.map_insert(mut seen_val, v, true)
-                hash_sums_val(mut buf, b, s, def, u, packed_args, v, 0)
-            }
-        }
-        lf_put_u32(mut buf, blk.insts.len)
-        for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            let inst = b.insts[i]
-            lf_hash_inst(mut buf, b, inst)
-            if let ir.Call(call: c) = inst {
-                let cid: u64 = int.widen(c.id)
-                lf_put_bool(mut buf, s.quiet[cid])
-                lf_put_bool(mut buf, s.readonly[cid])
-                lf_put_bool(mut buf, s.pause[cid])
-                lf_put_bool(mut buf, is_direct_readonly(s, cid))
-                lf_put_bool(mut buf, is_direct_argmem(s, cid))
-                lf_put_u64(mut buf, direct_mut_mask(s, cid))
-                lf_put_u64(mut buf, list_reserve_target(b, s, b.calls[cid]))
-            }
-            if !may_index_apart {
-                match inst {
-                    ir.Read(result: r, address: a) => {
-                        if let Some(
-                            at,
-                        ) = touched(
-                            b,
-                            s,
-                            a,
-                            r,
-                        ) && at.index == PR_NONE
-                            && at.root < SLOT_ROOTS
-                            && option.is_some(indexed_ptr(b, def, s, at.root)) {
-                            may_index_apart = true
-                        }
-                    }
-                    ir.Store(address: a, value: v) => {
-                        if let Some(
-                            at,
-                        ) = touched(
-                            b,
-                            s,
-                            a,
-                            v,
-                        ) && at.index == PR_NONE
-                            && at.root < SLOT_ROOTS
-                            && option.is_some(indexed_ptr(b, def, s, at.root)) {
-                            may_index_apart = true
-                        }
-                    }
-                    ir.Const(..)
-                        | ir.Literal(..)
-                        | ir.Binary(..)
-                        | ir.Compare(..)
-                        | ir.Place(..)
-                        | ir.Locate(..)
-                        | ir.Drop(..)
-                        | ir.Tick(..)
-                        | ir.Call(..) => {}
-                }
-            }
-            ir.clear(mut uses)
-            ir.clear(mut defs)
-            ir.operands(b, inst, mut uses, mut defs)
-            for v in uses {
-                if !ir.map_contains(seen_val, v) {
-                    ir.map_insert(mut seen_val, v, true)
-                    hash_sums_val(mut buf, b, s, def, u, packed_args, v, 0)
-                    if v < list.len(s.root)
-                        && s.root[v] != PR_NONE
-                        && !ir.map_contains(seen_val, s.root[v]) {
-                        ir.map_insert(mut seen_val, s.root[v], true)
-                        hash_sums_val(mut buf, b, s, def, u, packed_args, s.root[v], 0)
-                    }
-                }
-            }
-            for v in defs {
-                if !ir.map_contains(seen_val, v) {
-                    ir.map_insert(mut seen_val, v, true)
-                    hash_sums_val(mut buf, b, s, def, u, packed_args, v, 0)
-                    if v < list.len(s.root)
-                        && s.root[v] != PR_NONE
-                        && !ir.map_contains(seen_val, s.root[v]) {
-                        ir.map_insert(mut seen_val, s.root[v], true)
-                        hash_sums_val(mut buf, b, s, def, u, packed_args, s.root[v], 0)
-                    }
-                }
-            }
-        }
-        lf_hash_term(mut buf, b, blk.term)
-    }
-    if may_index_apart {
-        let bp = match bounds_premise {
-            Some(d) => d,
-            None => {
-                let d = bounds_premise_digest(b, f)
-                bounds_premise = Some(d)
-                d
-            }
-        }
-        lf_put_u8(mut buf, 1)
-        lf_put_digest(mut buf, bp)
-    } else {
-        lf_put_u8(mut buf, 0)
-    }
-    check.digest_bytes(buf)
-}
-
 fn retain_fields_pass(
     b: ir.Body,
     f: PrFlow,
     s: Sums,
     loops: List[Turning],
+    mut makers: List[u64],
     mut index: GuardUses,
-    mut cache: LowerFactCache,
 ) -> Option[ir.Body] {
     let mut proof: Option[IndexProof] = None
-    let mut bounds_premise: Option[Inline[u32, 8]] = None
     let mut def: List[u64] = ir.empty_list()
     ir.fill(mut def, int.widen(b.values), PR_NONE)
     for i in 0u64 .. list.len(b.insts) {
@@ -4498,7 +4069,6 @@ fn retain_fields_pass(
             def[ir.value_name(r)] = i
         }
     }
-    let mut makers: List[u64] = ir.empty_list()
     let mut packed_args: List[bool] = ir.empty_list()
     for row in b.calls {
         if let ir.Runtime(r) = row.callee && machine.pack_spelled(b, r) != None {
@@ -4560,79 +4130,24 @@ fn retain_fields_pass(
         }
         given_roots(b, s, mut known_roots)
         let guard = check_loop_guard(b, f, q, mut index)
-        let opt_fields: Option[List[RetainField]] = if cache.active {
-            let lp = loop_retain_premise(
-                b,
-                f,
-                s,
-                def,
-                packed_args,
-                q,
-                u,
-                known_roots,
-                held,
-                guard,
-                mut bounds_premise,
-            )
-            if let Some(decision) = view map.get(cache.retain_facts, lp) {
-                cache.stats.replayed += 1
-                match decision {
-                    RetainNone => None,
-                    RetainSome(fields: fs) => Some(clone(fs)),
-                }
-            } else {
-                if let Some(prev) = ir.map_get(cache.retain_by_head, q.head) && prev != lp {
-                    cache.stats.invalidated += 1
-                }
-                cache.stats.derived += 1
-                let derived = collect_retain_fields(
-                    b,
-                    f,
-                    s,
-                    mut proof,
-                    mut cache,
-                    mut bounds_premise,
-                    def,
-                    packed_args,
-                    q,
-                    u,
-                    known_roots,
-                    held,
-                    guard,
-                )
-                match view derived {
-                    Some(
-                        fs,
-                    ) => ir.map_insert(mut cache.retain_facts, lp, RetainSome(fields: clone(fs))),
-                    None => ir.map_insert(mut cache.retain_facts, lp, RetainNone),
-                }
-                ir.map_insert(mut cache.retain_by_head, q.head, lp)
-                take derived
-            }
-        } else {
-            collect_retain_fields(
-                b,
-                f,
-                s,
-                mut proof,
-                mut cache,
-                mut bounds_premise,
-                def,
-                packed_args,
-                q,
-                u,
-                known_roots,
-                held,
-                guard,
-            )
-        }
-        let Some(take found) = take opt_fields else {
+        let Some(
+            take found,
+        ) = collect_retain_fields(
+            b,
+            f,
+            s,
+            mut proof,
+            def,
+            packed_args,
+            q,
+            u,
+            known_roots,
+            held,
+            guard,
+        ) else {
             continue
         }
-        if list.is_empty(makers) {
-            makers = made_at(b)
-        }
-        let fields = own_lengths(b, f, s, makers, q, guard, take found)
+        let fields = own_lengths(b, f, s, mut makers, q, guard, take found)
         if list.is_empty(fields) {
             continue
         }
