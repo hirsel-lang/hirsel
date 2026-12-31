@@ -36,12 +36,17 @@ taskset -c "$CPU" ./edit-loop compare "$HIRSEL" generated --rounds 1
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" heap-release \
   --benchmarks "$BENCHMARKS" --workload heap --mode release
 
+# Include Cargo beside the direct rustc invocations in all three modes.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" tiny-cargo --workload tiny --cargo
+
 # A single pass through the large Hirsel workspace.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" compiler-only \
   --compiler "$REPO" --workload compiler --rounds 1
 ```
 
 The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `release`, `dev` or `check`. `--workload` selects a single name from the rows below. Omitting both repository arguments runs the generated programs. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
+
+Add `--cargo` with Cargo on `PATH` to include a project build for every paired workload. Each trial wraps the same Rust files in a dependency-free 2024 edition crate with its own target directory. An offline lockfile is prepared before timing. The timed commands use one job and Cargo's normal profiles with `cargo build --release`, `cargo build` or `cargo check`. The Hirsel compiler workspace has no peer implementation.
 
 | Workload | Source and purpose |
 |---|---|
@@ -67,7 +72,8 @@ Open `full/README.md` for milliseconds by workload and `full/report.json` for th
 - **New app** gives each trial a distinct application identity. Toolchains, dependencies, OS pages and shared caches stay warm. This is an application-cold measurement. Generated and data-structure builds require zero initial Hirsel native hits. The full compiler can reuse shared members and relink. Its results include the actual counts.
 - **Unchanged 1 and 2** keep the exact argument vector and output paths. The first call may wait for cache publication. Either can encounter work from the previous request, so keep both. Direct `rustc -O` and GCC compile again even when the file has not changed.
 - **One body** changes an expression with an observable result. A normal Hirsel edit must recheck the named body alone. For the compiler workspace the first edit after exact hits can restore less state. It has its own measurement before the steady edit. **Changed repeat** checks the new result again. **Undo** must recover the original source and, in executable modes, the original binary digest.
-- **Release** runs Hirsel with `--release`, Go with `go build -v`, rustc with `-O` both directly and with a per-trial incremental directory, and GCC with `-O3` on the data structures. **Dev** pairs Hirsel's default build with incremental rustc and `-Cdebuginfo=2`. **Check** pairs `hirsel check` with incremental `rustc --emit=metadata`. These check modes have different semantics. Rust timings invoke rustc directly. Cargo can skip an unchanged invocation.
+- **Release** runs Hirsel with `--release`, Go with `go build -v`, rustc with `-O` both directly and with a per-trial incremental directory, and GCC with `-O3` on the data structures. **Dev** pairs Hirsel's default build with incremental rustc and `-Cdebuginfo=2`. **Check** pairs `hirsel check` with incremental `rustc --emit=metadata`. These check modes have different semantics.
+- **Cargo** times the whole project command, including its decision to reuse an unchanged crate. Each `cargo_fresh` value in the sample records Cargo's JSON artifact flag. The runner requires reuse on both unchanged builds and the changed repeat, and new work on the first build, edit and undo. The Cargo row appears in **All compilers** when selected. Both rustc rows always invoke rustc directly.
 - **Validation** checks the program at every executable step. Generated programs use four argument counts. Data structures compare the ten unique rows with pinned answers after removing only the variable execution time. The compiler checks a one-function source and verifies its edited response. Go's verbose package list distinguishes new builds, hits and edits. Invalid runs exit with an error. Use only a complete `report.json` with `status` equal to `ok`.
 
 The **Hirsel compiler clocks** table compares new apps and edits. Command wall measures launch through exit. Process wall and process CPU come from the compiler. Each cell gives the median milliseconds and the number of observations for that clock. A dash means the clock was absent. Rows without either process clock are omitted. The command measurements above still include every round.
@@ -76,7 +82,7 @@ A background cache writer can outlive the command that started it. A writer alre
 
 In `report.json`, `trials[].samples[].elapsed_ns` holds command wall time. The sample's `metrics.accounting` retains `process_wall_ns` and `process_cpu_ns` when reported. The corresponding `summary[]` fields give each clock's count, median and p95. Hits can omit process clocks. Look for settlement and publication details in `metrics.cache[].reason`, and for the compiler's save behavior and outcome in `metrics.execution.actual_save` and `metrics.execution.classification`.
 
-The runner keeps a separate stderr log and each original Hirsel `--metrics` file under the trial directory. It moves the metrics after timing so the destination stays constant across invocations. Inspect a sequence with the built-in profiler. Set `READER` to a compatible version such as `ca19bb4c4e00` if the measured kit predates support for reading saved metrics.
+The runner keeps a separate log for each command under the trial directory. Cargo logs contain the JSON event stream from stdout. Other compilers' logs contain stderr. The runner also moves each original Hirsel `--metrics` file there after timing so the destination stays constant across invocations. Inspect a sequence with the built-in profiler. Set `READER` to a compatible version such as `ca19bb4c4e00` if the measured kit predates support for reading saved metrics.
 
 ```bash
 trial=full/heap-release-hirsel-1
