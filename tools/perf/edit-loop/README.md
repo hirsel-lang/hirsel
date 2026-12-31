@@ -56,6 +56,8 @@ The repository paths supply Git objects. They need the public benchmarks commit 
 
 ## Read the comparison
 
+Open the [local viewer](viewer.html) in a browser and choose `full/report.json`. It reads the file locally. Choose a program, build mode, step group and statistic. The data structure and generated groups give each program equal weight by taking the median of its per-program statistics. **Hirsel vs Go** shows release medians for the same step, the percentage difference for each program and the geometric mean of the time ratios. **Hirsel clocks** shows a dash when any readings for a clock are missing from the selection.
+
 Open `full/README.md` for milliseconds by workload and `full/report.json` for the raw nanoseconds, command arguments, identities, input hashes, expected answers, stdout and counters. Use identical machines, CPU affinity, workload selections and flags when comparing kits. The median uses the middle sample or the midpoint of the two middle samples. The nearest-rank p95 is the maximum below 20 samples.
 
 - **New app** gives each trial a distinct application identity. Toolchains, dependencies, OS pages and shared caches stay warm. This is an application-cold measurement. Generated and data-structure builds require zero initial Hirsel native hits. The full compiler can reuse shared members and relink. Its results include the actual counts.
@@ -65,6 +67,8 @@ Open `full/README.md` for milliseconds by workload and `full/report.json` for th
 - **Validation** checks the program at every executable step. Generated programs use four argument counts. Data structures compare the ten unique rows with pinned answers after removing only the variable execution time. The compiler checks a one-function source and verifies its edited response. Go's verbose package list distinguishes new builds, hits and edits. Invalid runs exit with an error. Use only a complete `report.json` with `status` equal to `ok`.
 
 The **Hirsel compiler clocks** table compares new apps and edits. Command wall measures launch through exit. Process wall and process CPU come from the compiler. Each cell gives the median milliseconds and the number of observations for that clock. A dash means the clock was absent. Rows without either process clock are omitted. The command measurements above still include every round.
+
+A background cache writer can outlive the command that started it. A writer already running on another core can consume CPU there even though the runner and each foreground compiler are pinned to one CPU. When comparing two runs, check for changes in the gap between process wall and process CPU and read both unchanged invocations. The cost of the same cache write can move between them.
 
 In `report.json`, `trials[].samples[].elapsed_ns` holds command wall time. The sample's `metrics.accounting` retains `process_wall_ns` and `process_cpu_ns` when reported. The corresponding `summary[]` fields give each clock's count, median and p95. Hits can omit process clocks. Look for settlement and publication details in `metrics.cache[].reason`, and for the compiler's save behavior and outcome in `metrics.execution.actual_save` and `metrics.execution.classification`.
 
