@@ -906,6 +906,69 @@ fn shut(mut p: Parser) {
     leave(mut p)
 }
 
+type ControlHead: plain = BlockWord | LoopWord | WhileWord | ForWord
+
+type ExpressionHead: plain =
+    Atom(u8)
+    | AccessMark(u8)
+    | UnaryMark(u8)
+    | ReturnWord
+    | BreakWord
+    | ContinueWord
+    | BytesWord
+    | MatchWord
+    | RegionWord
+    | Control(ControlHead)
+    | IfWord
+    | FnWord
+    | ScopedWord
+
+fn expression_head(p: Parser) -> ExpressionHead {
+    let t = tok(p)
+    let k = lex.kind_of(t)
+    if k == lex.LBRACE {
+        return Control(BlockWord)
+    }
+    if k == lex.MINUS {
+        return UnaryMark(NEG)
+    }
+    if k == lex.OPERATOR {
+        let span = lex.span_of(t)
+        if lex.spelled(p.src, span, "!") {
+            return UnaryMark(NOT)
+        }
+        if lex.spelled(p.src, span, "~") {
+            return UnaryMark(INVERT)
+        }
+    }
+    if k != lex.KEYWORD {
+        return Atom(k)
+    }
+    let s = lex.span_of(t)
+    let Some(text) = string.view_utf8(list.slice(p.src, int.widen(s.start), lex.end(s))) else {
+        return Atom(k)
+    }
+    match text {
+        "take" => AccessMark(TAKE),
+        "mut" => AccessMark(MUT),
+        "view" => AccessMark(VIEW),
+        "copy" => AccessMark(COPY),
+        "return" => ReturnWord,
+        "break" => BreakWord,
+        "continue" => ContinueWord,
+        "bytes" => BytesWord,
+        "match" => MatchWord,
+        "region" => RegionWord,
+        "loop" => Control(LoopWord),
+        "while" => Control(WhileWord),
+        "for" => Control(ForWord),
+        "if" => IfWord,
+        "fn" => FnWord,
+        "scoped" => ScopedWord,
+        _ => Atom(k),
+    }
+}
+
 // Classify a binary operator once at the precedence where it binds.
 fn binary_op(p: Parser) -> Option[(u64, u8)] {
     let t = tok(p)
@@ -945,12 +1008,12 @@ fn binary_op(p: Parser) -> Option[(u64, u8)] {
 
 // Read operators at or above the minimum precedence. Only tighter operators
 // belong to the right operand, so chains at one level associate to the left.
-fn binary(mut p: Parser, minimum: u64) -> Result[ExprId, Fault] {
+fn binary(mut p: Parser, minimum: u64, head: ExpressionHead) -> Result[ExprId, Fault] {
     if minimum == 1 {
         enter(mut p)?
     }
     let start = here(p)
-    let mut left = unary(mut p)?
+    let mut left = unary(mut p, head)?
     let mut compared = false
     while let Some((level, op)) = binary_op(p) {
         if level < minimum {
@@ -961,7 +1024,8 @@ fn binary(mut p: Parser, minimum: u64) -> Result[ExprId, Fault] {
         }
         let at = here(p)
         p.at += 1
-        let right = binary(mut p, level + 1)?
+        let next = expression_head(p)
+        let right = binary(mut p, level + 1, next)?
         left = push(mut p, start, Binary(op: op, left: left, right: right, token: at))
         compared = level == 3
     }
@@ -971,53 +1035,38 @@ fn binary(mut p: Parser, minimum: u64) -> Result[ExprId, Fault] {
     Ok(left)
 }
 
-fn unary(mut p: Parser) -> Result[ExprId, Fault] {
+fn unary(mut p: Parser, head: ExpressionHead) -> Result[ExprId, Fault] {
     let at = here(p)
-    let mode = if keyword_is(p, "take") {
-        TAKE
-    } else if keyword_is(p, "mut") {
-        MUT
-    } else if keyword_is(p, "view") {
-        VIEW
-    } else if keyword_is(p, "copy") {
-        COPY
-    } else {
-        PLAIN
-    }
-    if mode != PLAIN {
+    if let AccessMark(mode) = head {
         p.at += 1
         enter(mut p)?
-        let operand = unary(mut p)?
+        let next = expression_head(p)
+        let operand = unary(mut p, next)?
         leave(mut p)
         if mode == TAKE && word_is(p, lex.IDENT, "with") && continuing(p) {
             return update(mut p, at, operand)
         }
         return Ok(push(mut p, at, Moved(mode: mode, operand: operand, token: at)))
     }
-    let op = if kind_is(p, lex.MINUS) {
-        NEG
-    } else if operator_is(p, "!") {
-        NOT
-    } else if operator_is(p, "~") {
-        INVERT
-    } else {
-        return postfix(mut p)
+    if let UnaryMark(op) = head {
+        p.at += 1
+        enter(mut p)?
+        let next = expression_head(p)
+        let operand = unary(mut p, next)?
+        leave(mut p)
+        return Ok(push(mut p, at, Unary(op: op, operand: operand, token: at)))
     }
-    p.at += 1
-    enter(mut p)?
-    let operand = unary(mut p)?
-    leave(mut p)
-    Ok(push(mut p, at, Unary(op: op, operand: operand, token: at)))
+    postfix(mut p, head)
 }
 
 // Field access, indexing, calls and `?` / `?=> mapper` / `?=> |pattern| mapper` after a primary. A
 // bracket, parenthesis or `::` that starts a line outside parentheses and brackets starts a
 // new statement instead.
-fn postfix(mut p: Parser) -> Result[ExprId, Fault] {
+fn postfix(mut p: Parser, head: ExpressionHead) -> Result[ExprId, Fault] {
     let around = p.links
     p.links = 0
     let start = here(p)
-    let mut e = primary(mut p)?
+    let mut e = primary(mut p, head)?
     loop {
         if kind_is(p, lex.DOT) {
             link(mut p, here(p))?
@@ -1051,7 +1100,8 @@ fn postfix(mut p: Parser) -> Result[ExprId, Fault] {
             p.at += 1
             if !operator_is(p, "|") {
                 enter(mut p)?
-                let mapper = unary(mut p)?
+                let next = expression_head(p)
+                let mapper = unary(mut p, next)?
                 leave(mut p)
                 link(mut p, at)?
                 e = push(mut p, start, TryMap(value: e, param: NO_TOKEN, mapper: mapper, token: at))
@@ -1072,7 +1122,8 @@ fn postfix(mut p: Parser) -> Result[ExprId, Fault] {
             }
             p.at += 1
             enter(mut p)?
-            let mut mapper = unary(mut p)?
+            let next = expression_head(p)
+            let mut mapper = unary(mut p, next)?
             leave(mut p)
             if let Some(pat) = binding {
                 // Bind the error to the opening pipe (never a source name).
@@ -1134,27 +1185,27 @@ fn call_args(mut p: Parser, callee: ExprId, start: u32) -> Result[ExprId, Fault]
             label = here(p)
             p.at += 2
         }
-        let mut mode = if keyword_is(p, "mut") {
-            MUT
-        } else if keyword_is(p, "take") {
-            TAKE
-        } else if keyword_is(p, "view") {
-            VIEW
-        } else if keyword_is(p, "bytes") && !next_is(p, lex.LBRACKET) && !bytes_named(p) {
+        let head = expression_head(p)
+        let mut mode = if let AccessMark(mark) = head {
+            mark
+        } else if let BytesWord = head && !next_is(p, lex.LBRACKET) && !bytes_named(p) {
             BYTE_COUNT
-        } else if word_is(p, lex.IDENT, "steps")
-            && (next_is(p, lex.IDENT) || next_is(p, lex.INTEGER)) {
+        } else if let Atom(
+            kind,
+        ) = head && kind == lex.IDENT
+            && (next_is(p, lex.IDENT) || next_is(p, lex.INTEGER))
+            && word_is(p, lex.IDENT, "steps") {
             STEP_COUNT
-        } else if keyword_is(p, "copy") {
-            COPY
         } else {
             PLAIN
         }
         let marked = here(p)
-        if mode != PLAIN {
+        let mut value = if mode == PLAIN {
+            expression_from(mut p, head)?
+        } else {
             p.at += 1
+            expression(mut p)?
         }
-        let mut value = expression(mut p)?
         if mode == TAKE && word_is(p, lex.IDENT, "with") && continuing(p) {
             value = update(mut p, marked, value)?
             mode = PLAIN
@@ -1202,75 +1253,95 @@ fn arg_range(mut p: Parser, items: List[Arg]) -> Range {
     Range(start: start, len: int.narrow(list.len(items)))
 }
 
-fn primary(mut p: Parser) -> Result[ExprId, Fault] {
-    let t = tok(p)
+fn primary(mut p: Parser, head: ExpressionHead) -> Result[ExprId, Fault] {
     let at = here(p)
-    if lex.kind_of(t) == lex.INTEGER
-        || lex.kind_of(t) == lex.FLOAT
-        || lex.kind_of(t) == lex.BOOL
-        || lex.kind_of(t) == lex.BYTE
-        || lex.kind_of(t) == lex.CHAR
-        || lex.kind_of(t) == lex.BYTES
-        || lex.kind_of(t) == lex.STRING {
+    let k = match head {
+        Atom(kind) => kind,
+        MatchWord => return match_expr(mut p),
+        RegionWord => {
+            p.at += 1
+            let n = name(mut p)?
+            let body = block(mut p)?
+            return Ok(push(mut p, at, RegionBlock(name: n, body: body, token: at)))
+        },
+        BytesWord => {
+            if next_is(p, lex.LBRACKET) {
+                return size_query(mut p, false)
+            }
+            return Error(refuse_name(p, UNSUPPORTED))
+        },
+        Control(control) => return labeled_control(mut p, NO_TOKEN, control),
+        IfWord => return conditional(mut p),
+        FnWord => return closure(mut p, false),
+        ScopedWord => return closure(mut p, true),
+        ReturnWord
+            | BreakWord
+            | ContinueWord
+            | AccessMark(_)
+            | UnaryMark(_) => return Error(refuse_name(p, UNSUPPORTED)),
+    }
+    if k == lex.IDENT {
+        let next = if p.at + 1 < list.len(p.toks) {
+            lex.kind_of(p.toks[p.at + 1])
+        } else {
+            lex.EOF
+        }
+        if (next == lex.KEYWORD || next == lex.IDENT) && word_is(p, lex.IDENT, "bound") {
+            if next_word_is(p, lex.KEYWORD, "bytes") {
+                p.at += 2
+                enter(mut p)?
+                let size = expression(mut p)?
+                let body = block(mut p)?
+                leave(mut p)
+                return Ok(push(mut p, at, Bound(size: size, body: body, token: at)))
+            }
+            if next_word_is(p, lex.IDENT, "steps") {
+                p.at += 2
+                let at_most = operator_is(p, "<=")
+                if at_most {
+                    p.at += 1
+                }
+                enter(mut p)?
+                let size = expression(mut p)?
+                let body = block(mut p)?
+                leave(mut p)
+                return Ok(push(
+                    mut p,
+                    at,
+                    StepBound(size: size, body: body, at_most: at_most, token: at),
+                ))
+            }
+        }
+        if next == lex.LBRACKET && !p.plain_local && word_is(p, lex.IDENT, "plain") {
+            return size_query(mut p, true)
+        }
+        p.at += 1
+        return Ok(push(mut p, at, Name(token: at)))
+    }
+    if k == lex.INTEGER
+        || k == lex.FLOAT
+        || k == lex.BOOL
+        || k == lex.BYTE
+        || k == lex.CHAR
+        || k == lex.BYTES
+        || k == lex.STRING {
         p.at += 1
         return Ok(push(mut p, at, Literal(token: at)))
     }
-    if lex.kind_of(t) == lex.RAW_LINE {
+    if k == lex.RAW_LINE {
         p.at += 1
         while kind_is(p, lex.RAW_LINE) && lex.raw_line_continues(p.src, p.toks[p.at - 1], tok(p)) {
             p.at += 1
         }
         return Ok(push(mut p, at, Literal(token: at)))
     }
-    if lex.kind_of(t) == lex.FORMAT_START {
+    if k == lex.FORMAT_START {
         return format(mut p)
     }
-    if lex.kind_of(t) == lex.LBRACKET {
+    if k == lex.LBRACKET {
         return elements(mut p)
     }
-    if keyword_is(p, "match") {
-        return match_expr(mut p)
-    }
-    if word_is(p, lex.IDENT, "bound") && next_word_is(p, lex.KEYWORD, "bytes") {
-        p.at += 2
-        enter(mut p)?
-        let size = expression(mut p)?
-        let body = block(mut p)?
-        leave(mut p)
-        return Ok(push(mut p, at, Bound(size: size, body: body, token: at)))
-    }
-    if word_is(p, lex.IDENT, "bound") && next_word_is(p, lex.IDENT, "steps") {
-        p.at += 2
-        let at_most = operator_is(p, "<=")
-        if at_most {
-            p.at += 1
-        }
-        enter(mut p)?
-        let size = expression(mut p)?
-        let body = block(mut p)?
-        leave(mut p)
-        return Ok(push(mut p, at, StepBound(size: size, body: body, at_most: at_most, token: at)))
-    }
-    if keyword_is(p, "region") {
-        p.at += 1
-        let n = name(mut p)?
-        let body = block(mut p)?
-        return Ok(push(mut p, at, RegionBlock(name: n, body: body, token: at)))
-    }
-    let plain = word_is(p, lex.IDENT, "plain") && !p.plain_local
-    if (plain || keyword_is(p, "bytes")) && next_is(p, lex.LBRACKET) {
-        p.at += 2
-        p.wide += 1
-        let ty = type_expr(mut p)?
-        p.wide -= 1
-        expect_kind(mut p, lex.RBRACKET)?
-        return Ok(push(mut p, at, SizeOf(ty: ty, plain: plain, token: at)))
-    }
-    if lex.kind_of(t) == lex.IDENT {
-        p.at += 1
-        return Ok(push(mut p, at, Name(token: at)))
-    }
-    if lex.kind_of(t) == lex.LPAREN {
+    if k == lex.LPAREN {
         p.at += 1
         if kind_is(p, lex.RPAREN) {
             p.at += 1
@@ -1299,46 +1370,41 @@ fn primary(mut p: Parser) -> Result[ExprId, Fault] {
         set_expr_span(mut p.exprs, int.widen(e.index), span)
         return Ok(e)
     }
-    if lex.kind_of(t) == lex.LBRACE
-        || keyword_is(p, "loop")
-        || keyword_is(p, "while")
-        || keyword_is(p, "for") {
-        return labeled_control(mut p, NO_TOKEN)
-    }
-    if keyword_is(p, "if") {
-        return conditional(mut p)
-    }
-    if (keyword_is(p, "fn") && next_is(p, lex.LPAREN)) || keyword_is(p, "scoped") {
-        return closure(mut p)
-    }
-    if lex.kind_of(t) == lex.LABEL {
+    if k == lex.LABEL {
         p.at += 1
         expect_kind(mut p, lex.COLON)?
-        if !kind_is(p, lex.LBRACE)
-            && !keyword_is(p, "loop")
-            && !keyword_is(p, "while")
-            && !keyword_is(p, "for") {
+        let Control(control) = expression_head(p) else {
             return Error(refuse(p, EXPECTED_EXPRESSION))
         }
         enter(mut p)?
-        let body = labeled_control(mut p, at)?
+        let body = labeled_control(mut p, at, control)?
         leave(mut p)
         let span = span_since(p, at)
         set_expr_span(mut p.exprs, int.widen(body.index), span)
         return Ok(body)
     }
-    if lex.kind_of(t) == lex.KEYWORD {
+    if k == lex.KEYWORD {
         return Error(refuse_name(p, UNSUPPORTED))
     }
     Error(refuse(p, EXPECTED_EXPRESSION))
 }
 
-fn labeled_control(mut p: Parser, label: u32) -> Result[ExprId, Fault] {
+fn size_query(mut p: Parser, plain: bool) -> Result[ExprId, Fault] {
     let at = here(p)
-    if kind_is(p, lex.LBRACE) {
+    p.at += 2
+    p.wide += 1
+    let ty = type_expr(mut p)?
+    p.wide -= 1
+    expect_kind(mut p, lex.RBRACKET)?
+    Ok(push(mut p, at, SizeOf(ty: ty, plain: plain, token: at)))
+}
+
+fn labeled_control(mut p: Parser, label: u32, head: ControlHead) -> Result[ExprId, Fault] {
+    let at = here(p)
+    if let BlockWord = head {
         return block_labeled(mut p, label)
     }
-    if keyword_is(p, "loop") {
+    if let LoopWord = head {
         p.at += 1
         enter(mut p)?
         let limit_at = here(p)
@@ -1348,7 +1414,7 @@ fn labeled_control(mut p: Parser, label: u32) -> Result[ExprId, Fault] {
         leave(mut p)
         return Ok(push(mut p, at, Loop(body: body, limit: limit, label: label, token: at)))
     }
-    if keyword_is(p, "while") {
+    if let WhileWord = head {
         p.at += 1
         if keyword_is(p, "let") {
             return while_let(mut p, at, label)
@@ -1473,12 +1539,14 @@ fn if_let(mut p: Parser, at: u32) -> Result[ExprId, Fault] {
     }
     p.at += 1
     let first = here(p)
-    let value = binary(mut p, 3)?
+    let next = expression_head(p)
+    let value = binary(mut p, 3, next)?
     block_free(p, first, BARE_BLOCK_SUBJECT)?
     let mut guard: Option[ExprId] = None
     if operator_is(p, "&&") {
         p.at += 1
-        guard = Some(binary(mut p, 2)?)
+        let next = expression_head(p)
+        guard = Some(binary(mut p, 2, next)?)
     }
     if !kind_is(p, lex.LBRACE) {
         return Error(refuse(p, EXPECTED_TOKEN))
@@ -1537,15 +1605,15 @@ fn nowait_mark(mut p: Parser) -> bool {
     true
 }
 
-fn closure(mut p: Parser) -> Result[ExprId, Fault] {
+fn closure(mut p: Parser, is_scoped: bool) -> Result[ExprId, Fault] {
     let at = here(p)
-    let scope = if keyword_is(p, "scoped") {
+    let scope = if is_scoped {
         p.at += 1
         SCOPED
     } else {
         PLAIN
     }
-    if !keyword_is(p, "fn") || !next_is(p, lex.LPAREN) {
+    if (is_scoped && !keyword_is(p, "fn")) || !next_is(p, lex.LPAREN) {
         return Error(refuse(p, UNSUPPORTED))
     }
     p.at += 1
@@ -1902,8 +1970,13 @@ fn bare_exit_end(p: Parser) -> Result[(), Fault] {
 /// An expression: `return` with its optional value, `break`, `continue`, or an operator
 /// expression with an optional `..` or `..=` upper bound.
 fn expression(mut p: Parser) -> Result[ExprId, Fault] {
+    let next = expression_head(p)
+    expression_from(mut p, next)
+}
+
+fn expression_from(mut p: Parser, head: ExpressionHead) -> Result[ExprId, Fault] {
     let at = here(p)
-    if keyword_is(p, "return") {
+    if let ReturnWord = head {
         p.at += 1
         if !starts_line(p) && kind_is(p, lex.LABEL) {
             return Error(refuse(p, UNSUPPORTED))
@@ -1918,7 +1991,7 @@ fn expression(mut p: Parser) -> Result[ExprId, Fault] {
         }
         return Ok(push(mut p, at, Return(value: value, token: at)))
     }
-    if keyword_is(p, "break") {
+    if let BreakWord = head {
         p.at += 1
         let mut label = NO_TOKEN
         if !starts_line(p) && kind_is(p, lex.LABEL) {
@@ -1936,7 +2009,7 @@ fn expression(mut p: Parser) -> Result[ExprId, Fault] {
         label = exit_label(mut p, at, label)
         return Ok(push(mut p, at, Break(label: label, value: value, token: at)))
     }
-    if keyword_is(p, "continue") {
+    if let ContinueWord = head {
         p.at += 1
         let mut label = NO_TOKEN
         if !starts_line(p) && kind_is(p, lex.LABEL) {
@@ -1950,12 +2023,13 @@ fn expression(mut p: Parser) -> Result[ExprId, Fault] {
         label = exit_label(mut p, at, label)
         return Ok(push(mut p, at, Continue(label: label, token: at)))
     }
-    let low = binary(mut p, 1)?
+    let low = binary(mut p, 1, head)?
     let inclusive = operator_is(p, "..=")
     if inclusive || operator_is(p, "..") {
         let dots = here(p)
         p.at += 1
-        let high = binary(mut p, 1)?
+        let next = expression_head(p)
+        let high = binary(mut p, 1, next)?
         return Ok(push(
             mut p,
             at,
