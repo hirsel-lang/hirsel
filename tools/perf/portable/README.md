@@ -173,7 +173,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 
 ## Workloads
 
-The sibling `hirsel-public-benchmarks` repository supplies three paired suites.
+The sibling `hirsel-public-benchmarks` repository supplies four paired suites.
 Pass the suite directory to `--workload` when making the bundle or running it
 in place. For example, select `--rows iteration-koru/fms-hash-opaque`. The
 miner stages each selected directory from the sibling repository's `main`.
@@ -186,6 +186,7 @@ same logical visit count as a runtime-bound loop.
 | `osprey-compute-kernels` | 22 integer, recursion, allocation and text kernels against C with exact output hashes and peak RSS |
 | `iteration-koru` | 13 literal, runtime-bound, array, callback and channel cases against Rust with kernel time |
 | `json-koru` | Recognition, tokens, DOM traversal, partial and full typed decoding against Go with parse and batch times |
+| `ecs-koru` | 29 component iteration, insertion, fusion, layout, sparse access and churn cases against C. Each row checks the final state and work count and measures kernel time. |
 
 ### Built-in workloads
 
