@@ -548,14 +548,6 @@ fn forward_lanes(mut b: ir.Body) -> bool {
     true
 }
 
-const HDR_UNRELATED: u64 = 0
-
-const HDR_BASE: u64 = 1
-
-const HDR_OTHER: u64 = 2
-
-const HDR_FIELD_BASE: u64 = 3
-
 const HDR_DEF_PARAM: u64 = NO_INDEX - 1
 
 type HdrValueDefs {
@@ -691,146 +683,224 @@ fn hdr_val_dominates_block_entry(
     }
 }
 
-fn hdr_addr_uses_val(b: ir.Body, a: ir.AddressId, v: ir.ValueId) -> bool {
-    let na = list.len(b.addresses)
-    let mut cur = a
-    for _ in 0u64 .. na {
-        let row = b.addresses[int.widen(cur.id)]
-        for i in int.widen(row.steps.start) .. ir.end(row.steps) {
-            match b.steps[i] {
-                ir.Index(x) | ir.Element(x) | ir.Byte(x) if x == v => return true,
-                ir.Index(..)
-                    | ir.Element(..)
-                    | ir.Byte(..)
-                    | ir.Field(..)
-                    | ir.Lane(..)
-                    | ir.Deref => {}
-            }
-        }
-        match row.base {
-            ir.ValueBase(x) => return x == v,
-            ir.BaseAddress(parent) => {
-                cur = parent
-            }
-            ir.SlotBase(..)
-                | ir.FunctionBase(..)
-                | ir.DataBase(..)
-                | ir.StackBase
-                | ir.ContextBase => return false,
-        }
-    }
-    true
+type HeaderRoots {
+    low: List[u64],
+    slot: List[u64],
+    value: List[u64],
+    width: List[u64]
 }
 
-fn hdr_classify_addrs(
+type HeaderField: plain {
+    group: u64,
+    field: u64
+}
+
+type HeaderSite: plain {
+    block: u64,
+    inst: u64,
+    field: u64
+}
+
+type HeaderIndex {
+    addr_def_inst: List[u64],
+    addr_uses: List[u64],
+    rejected: List[bool],
+    sites: List[List[HeaderSite]]
+}
+
+fn hdr_reject(mut rejected: List[bool], group: u64) {
+    if group != NO_INDEX {
+        rejected[group] = true
+    }
+}
+
+// A plain field can name only one disjoint group. An unsupported address
+// disqualifies every header it mentions, including indices and overlapping slots.
+fn hdr_field(
     b: ir.Body,
-    low: List[u64],
-    lo: u64,
-    hi: u64,
-    width: u64,
-    hdr: ir.ValueId,
-    base_addr: ir.AddressId,
-) -> List[u64] {
-    let na = list.len(b.addresses)
-    let mut kind: List[u64] = ir.empty_list()
-    ir.fill(mut kind, na, HDR_UNRELATED)
-    for i in 0u64 .. na {
-        let row = b.addresses[i]
-        if i == int.widen(base_addr.id) {
-            kind[i] = HDR_BASE
-            continue
+    roots: HeaderRoots,
+    a: ir.AddressId,
+    mut rejected: List[bool],
+    mut spans: List[u64],
+) -> HeaderField {
+    let unrelated = HeaderField(group: NO_INDEX, field: 0)
+    let addr = b.addresses[int.widen(a.id)]
+    if let ir.SlotBase(s) = addr.base && addr.steps.len == 0 {
+        let sid: u64 = int.widen(s.id)
+        let group = roots.slot[sid]
+        if group == NO_INDEX || roots.width[group] == 0 {
+            return unrelated
         }
-        let aid = ir.AddressId(id: ir.narrow(i))
+        let hi = roots.low[sid] + roots.width[group] - 1
+        return HeaderField(group: group, field: hi - sid)
+    }
+    if let ir.ValueBase(v) = addr.base && addr.steps.len == 1 {
+        if let ir.Field(f) = b.steps[int.widen(addr.steps.start)] {
+            let group = roots.value[ir.value_name(v)]
+            let field: u64 = int.widen(f)
+            if group != NO_INDEX && field < roots.width[group] {
+                return HeaderField(group: group, field: field)
+            }
+        }
+    }
+    let mut at = a
+    for _ in 0u64 .. list.len(b.addresses) {
+        let row = b.addresses[int.widen(at.id)]
+        for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+            if let ir.Index(v) | ir.Element(v) | ir.Byte(v) = b.steps[i] {
+                hdr_reject(mut rejected, roots.value[ir.value_name(v)])
+            }
+        }
         match row.base {
-            ir.SlotBase(s) => {
-                let sid: u64 = int.widen(s.id)
-                if sid >= lo && sid <= hi {
-                    if row.steps.len == 0 {
-                        kind[i] = HDR_FIELD_BASE + (hi - sid)
-                    } else {
-                        kind[i] = HDR_OTHER
-                    }
-                } else if row.steps.len != 0 {
-                    if hdr_addr_uses_val(b, aid, hdr) {
-                        kind[i] = HDR_OTHER
-                    } else if let Some(span) = forward_span(b, low, aid, false) {
-                        if span.lo <= hi && span.hi >= lo {
-                            kind[i] = HDR_OTHER
-                        }
-                    } else {
-                        kind[i] = HDR_OTHER
-                    }
-                }
-            }
-            ir.ValueBase(v) if v == hdr => {
-                if row.steps.len == 1 {
-                    if let ir.Field(f) = b.steps[int.widen(row.steps.start)] {
-                        let fw: u64 = int.widen(f)
-                        if fw < width {
-                            kind[i] = HDR_FIELD_BASE + fw
-                            continue
-                        }
-                    }
-                }
-                kind[i] = HDR_OTHER
-            }
             ir.BaseAddress(parent) => {
-                let mut cur = parent
-                let mut settled = false
-                let mut touches = hdr_addr_uses_val(b, aid, hdr)
-                if !touches {
-                    for _ in 0u64 .. na {
-                        match b.addresses[int.widen(cur.id)].base {
-                            ir.BaseAddress(next) => {
-                                cur = next
-                            }
-                            ir.SlotBase(s) => {
-                                let sid: u64 = int.widen(s.id)
-                                touches = sid >= lo && sid <= hi
-                                settled = true
-                                break
-                            }
-                            ir.ValueBase(v) => {
-                                touches = v == hdr
-                                settled = true
-                                break
-                            }
-                            ir.FunctionBase(..)
-                                | ir.DataBase(..)
-                                | ir.StackBase
-                                | ir.ContextBase => {
-                                settled = true
-                                break
-                            }
-                        }
-                    }
-                    if !settled {
-                        touches = true
-                    }
-                    if !touches {
-                        if let Some(span) = forward_span(b, low, aid, false) {
-                            if span.lo <= hi && span.hi >= lo {
-                                touches = true
-                            }
-                        }
-                    }
-                }
-                if touches {
-                    kind[i] = HDR_OTHER
-                }
+                at = parent
             }
-            ir.ValueBase(..)
-                | ir.FunctionBase(..)
-                | ir.DataBase(..)
-                | ir.StackBase
-                | ir.ContextBase => {
-                if hdr_addr_uses_val(b, aid, hdr) {
-                    kind[i] = HDR_OTHER
+            ir.ValueBase(v) => {
+                hdr_reject(mut rejected, roots.value[ir.value_name(v)])
+                return unrelated
+            }
+            ir.SlotBase(s) => {
+                hdr_reject(mut rejected, roots.slot[int.widen(s.id)])
+                if let Some(span) = forward_span(b, roots.low, a, false) {
+                    if list.is_empty(spans) {
+                        ir.fill(mut spans, list.len(roots.slot), NO_INDEX)
+                    }
+                    spans[span.hi] = least(spans[span.hi], span.lo)
+                    return unrelated
+                }
+                break
+            }
+            ir.FunctionBase(..) | ir.DataBase(..) | ir.ContextBase => return unrelated,
+            ir.StackBase => break,
+        }
+    }
+    for gi in 0u64 .. list.len(rejected) {
+        rejected[gi] = true
+    }
+    unrelated
+}
+
+fn hdr_site(mut sites: List[List[HeaderSite]], group: u64, block: u64, inst: u64, field: u64) {
+    if group == NO_INDEX {
+        return
+    }
+    let n = list.len(sites[group])
+    if n > 0 {
+        let previous = sites[group][n - 1]
+        if previous.block == block && previous.inst == inst {
+            return
+        }
+    }
+    ir.push(mut sites[group], HeaderSite(block: block, inst: inst, field: field))
+}
+
+// Index only addresses that occur in the body. A Place's parent is an
+// address use for uniqueness, but its projection determines the alias span.
+fn hdr_index(b: ir.Body, roots: HeaderRoots) -> HeaderIndex {
+    let nv: u64 = int.widen(b.values)
+    let na = list.len(b.addresses)
+    let ng = list.len(roots.width)
+    let mut index = HeaderIndex(
+        addr_def_inst: [],
+        addr_uses: [],
+        rejected: [],
+        sites: list.with_capacity(ng),
+    )
+    ir.fill(mut index.addr_def_inst, na, NO_INDEX)
+    ir.fill(mut index.addr_uses, na, 0)
+    ir.fill(mut index.rejected, ng, false)
+    for _ in 0u64 .. ng {
+        ir.push(mut index.sites, [])
+    }
+    let mut spans: List[u64] = []
+    let mut fields: List[Option[HeaderField]] = []
+    ir.fill(mut fields, na, None)
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    for t in 0u64 .. list.len(b.blocks) {
+        let r = b.blocks[t].insts
+        let end = ir.end(r)
+        for k in int.widen(r.start) .. end + 1 {
+            ir.clear(mut uses)
+            if k == end {
+                ir.terminator_uses(b, t, mut uses)
+            } else if let ir.Place(address: a, ..) = b.insts[k] {
+                let aid: u64 = int.widen(a.id)
+                index.addr_def_inst[aid] = k
+                if let ir.BaseAddress(parent) = b.addresses[aid].base {
+                    index.addr_uses[int.widen(parent.id)] += 1
+                }
+                ir.push(mut uses, ir.address_name(b, a))
+            } else {
+                ir.clear(mut defs)
+                ir.operands(b, b.insts[k], mut uses, mut defs)
+            }
+            for name in view uses {
+                if name < nv {
+                    hdr_site(mut index.sites, roots.value[name], t, k, NO_INDEX)
+                } else {
+                    let aid = name - nv
+                    if k == end || index.addr_def_inst[aid] != k {
+                        index.addr_uses[aid] += 1
+                    }
+                    let f = match fields[aid] {
+                        Some(found) => found,
+                        None => {
+                            let found = hdr_field(
+                                b,
+                                roots,
+                                ir.AddressId(id: ir.narrow(aid)),
+                                mut index.rejected,
+                                mut spans,
+                            )
+                            fields[aid] = Some(found)
+                            found
+                        }
+                    }
+                    hdr_site(mut index.sites, f.group, t, k, f.field)
                 }
             }
         }
     }
-    take kind
+    let mut floor = NO_INDEX
+    let mut at = list.len(spans)
+    while at > 0 {
+        at -= 1
+        floor = least(floor, spans[at])
+        if floor <= at {
+            hdr_reject(mut index.rejected, roots.slot[at])
+        }
+    }
+    index
+}
+
+// Sites arrive in block and instruction order. Keep the first escape of this
+// group in each block. Reaching it from an escape makes the whole block unsafe.
+fn hdr_escape_points(
+    f: PrFlow,
+    group: u64,
+    escapes: List[(u64, u64)],
+    mut first: List[(u64, u64)],
+    mut stack: List[u64],
+) {
+    for (t, k) in escapes {
+        let (seen, _) = first[t]
+        if seen != group {
+            first[t] = (group, k)
+            if f.reach[t] {
+                ir.push(mut stack, t)
+            }
+        }
+    }
+    while let Some(t) = ir.pop(mut stack) {
+        for s in view f.succs[t] {
+            let (seen, _) = first[s]
+            if seen != group {
+                ir.push(mut stack, s)
+            }
+            first[s] = (group, 0)
+        }
+    }
 }
 
 fn hdr_dom_lca(idom: List[u64], a: u64, b: u64) -> u64 {
@@ -946,116 +1016,6 @@ fn hdr_repeats_within(f: PrFlow, def_blk: u64, sink_blk: u64) -> bool {
         }
     }
     false
-}
-
-fn hdr_uses_val_in_inst(b: ir.Body, inst: ir.Inst, v: ir.ValueId) -> bool {
-    match inst {
-        ir.Const(..) | ir.Literal(..) | ir.Tick(..) => false,
-        ir.Binary(left: l, right: r, ..) | ir.Compare(left: l, right: r, ..) => l == v || r == v,
-        ir.Store(value: x, ..) => x == v,
-        ir.Place(address: a, ..) => hdr_addr_uses_val(b, a, v),
-        ir.Read(..) | ir.Locate(..) | ir.Drop(..) => false,
-        ir.Call(call: c) => {
-            let row = b.calls[int.widen(c.id)]
-            if let ir.Indirect(x) = row.callee && x == v {
-                return true
-            }
-            for i in int.widen(row.args.start) .. ir.end(row.args) {
-                if let ir.ByValue(x) = b.args[i] && x == v {
-                    return true
-                }
-            }
-            false
-        }
-    }
-}
-
-fn hdr_term_uses(b: ir.Body, t: u64, hdr: ir.ValueId, kind: List[u64]) -> (bool, bool) {
-    let mut bad = false
-    let mut esc = false
-    match b.blocks[t].term {
-        ir.Jump(e) => {
-            let edge = b.edges[int.widen(e.id)]
-            for i in int.widen(edge.args.start) .. ir.end(edge.args) {
-                if b.pool[i] == hdr {
-                    esc = true
-                }
-            }
-        }
-        ir.Branch(condition: c, yes: y, no: n) => {
-            if c == hdr {
-                esc = true
-            }
-            for e in [y, n] {
-                let edge = b.edges[int.widen(e.id)]
-                for i in int.widen(edge.args.start) .. ir.end(edge.args) {
-                    if b.pool[i] == hdr {
-                        esc = true
-                    }
-                }
-            }
-        }
-        ir.Switch(value: v, arms: arms, otherwise: o) => {
-            if v == hdr {
-                esc = true
-            }
-            for i in int.widen(arms.start) .. ir.end(arms) {
-                let edge = b.edges[int.widen(b.arms[i].edge.id)]
-                for j in int.widen(edge.args.start) .. ir.end(edge.args) {
-                    if b.pool[j] == hdr {
-                        esc = true
-                    }
-                }
-            }
-            let edge = b.edges[int.widen(o.id)]
-            for j in int.widen(edge.args.start) .. ir.end(edge.args) {
-                if b.pool[j] == hdr {
-                    esc = true
-                }
-            }
-        }
-        ir.Return(r) => {
-            for i in int.widen(r.start) .. ir.end(r) {
-                if b.pool[i] == hdr {
-                    esc = true
-                }
-            }
-        }
-        ir.Raise(cause: cause, ..) => match cause {
-            ir.Fail(a) | ir.Unwrap(Some(a)) => {
-                let k = kind[int.widen(a.id)]
-                if k == HDR_OTHER {
-                    bad = true
-                } else if k != HDR_UNRELATED {
-                    esc = true
-                }
-            }
-            ir.Assert(text: tx, left: l, right: r, ..) => {
-                for a in [tx, l, r] {
-                    let k = kind[int.widen(a.id)]
-                    if k == HDR_OTHER {
-                        bad = true
-                    } else if k != HDR_UNRELATED {
-                        esc = true
-                    }
-                }
-            }
-            ir.Capacity(requested: q, available: av) => {
-                if q == hdr || av == hdr {
-                    esc = true
-                }
-            }
-            ir.Bounds
-                | ir.Unwrap(None | Some(..))
-                | ir.Fail(..)
-                | ir.Assert(..)
-                | ir.Capacity(..)
-                | ir.Recorded
-                | ir.Stack => {}
-        },
-        ir.Propagate | ir.Unreachable => {}
-    }
-    (bad, esc)
 }
 
 fn hdr_slot_addr_kind(b: ir.Body, low: List[u64], s: u64) -> List[u64] {
@@ -1724,9 +1684,7 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
     let Some(f) = pr_flow(pr_exits(b)) else {
         return false
     }
-    let split_idom = split_idoms(f, nb)
-    let idom = pr_idoms(f, nb)
-    let info = analyze(b, check.NONE, groups)
+    let blocked = forward_blocked(b, groups)
     let vdef = hdr_value_defs(b)
     let exposed = exposed_slots(b)
     let mut floor_above: List[u64] = ir.empty_list()
@@ -1742,22 +1700,11 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
     }
     let nv: u64 = int.widen(b.values)
     let ni = list.len(b.insts)
-    let na = list.len(b.addresses)
-    let mut gone: List[bool] = ir.empty_list()
-    ir.fill(mut gone, ni, false)
-    let mut claimed: List[bool] = ir.empty_list()
-    ir.fill(mut claimed, ni, false)
-    let mut moved_val: List[bool] = ir.empty_list()
-    ir.fill(mut moved_val, nv, false)
-    let mut protected_val: List[bool] = ir.empty_list()
-    ir.fill(mut protected_val, nv, false)
-    let mut to: List[u64] = ir.empty_list()
-    let mut renamed = false
-    let mut any = false
-    let mut dead_ranges: List[(u64, u64)] = ir.empty_list()
-    let mut sink_plans: List[LocalHeaderPlan] = ir.empty_list()
-    let can_compact = out == check.NONE || out == 0
-
+    let mut width_by_group: List[u64] = []
+    ir.fill(mut width_by_group, ng, 0)
+    let mut group_by_value: List[u64] = []
+    ir.fill(mut group_by_value, nv, NO_INDEX)
+    let mut candidates: List[u64] = []
     for gi in 0u64 .. ng {
         let (start_u32, width_u32) = groups[gi]
         let lo: u64 = int.widen(start_u32)
@@ -1769,7 +1716,7 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
             continue
         }
         let hi = lo + width - 1
-        if !forward_plain(info.blocked, hi, width) {
+        if !forward_plain(blocked, hi, width) {
             continue
         }
         let mut disjoint = true
@@ -1797,7 +1744,6 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
         }
         let loc_k = grp_loc_k[gi]
         let loc_blk = grp_loc_blk[gi]
-        let loc_addr = grp_loc_addr[gi]
         let loc_val = grp_loc_val[gi]
         let loc_vi0 = ir.value_name(loc_val)
         if !f.reach[loc_blk]
@@ -1807,20 +1753,66 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
             || vdef.inst[loc_vi0] != loc_k {
             continue
         }
-        let loc_aid: u64 = int.widen(loc_addr.id)
-        if info.addr_defs[loc_aid] != 1 || info.addr_uses[loc_aid] != 1 {
+        width_by_group[gi] = width
+        group_by_value[loc_vi0] = gi
+        ir.push(mut candidates, gi)
+    }
+    if list.is_empty(candidates) {
+        return false
+    }
+    let roots = HeaderRoots(
+        low: take low,
+        slot: take slot_grp,
+        value: take group_by_value,
+        width: take width_by_group,
+    )
+    let mut info = hdr_index(b, roots)
+    let mut remaining = replace(mut info.addr_uses, [])
+    let mut init_group: List[u64] = []
+    ir.fill(mut init_group, ni, NO_INDEX)
+    let mut first_esc: List[(u64, u64)] = []
+    ir.fill(mut first_esc, nb, (NO_INDEX, NO_INDEX))
+    let mut stack: List[u64] = []
+    let split_idom = split_idoms(f, nb)
+    let idom = pr_idoms(f, nb)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, ni, false)
+    let mut claimed: List[bool] = ir.empty_list()
+    ir.fill(mut claimed, ni, false)
+    let mut moved_val: List[bool] = ir.empty_list()
+    ir.fill(mut moved_val, nv, false)
+    let mut protected_val: List[bool] = ir.empty_list()
+    ir.fill(mut protected_val, nv, false)
+    let mut to: List[u64] = ir.empty_list()
+    let mut renamed = false
+    let mut any = false
+    let mut dead_ranges: List[(u64, u64)] = ir.empty_list()
+    let mut sink_plans: List[LocalHeaderPlan] = ir.empty_list()
+    let can_compact = out == check.NONE || out == 0
+
+    for gi in candidates {
+        if info.rejected[gi] {
             continue
         }
+        let (start, width_u32) = groups[gi]
+        let lo: u64 = int.widen(start)
+        let width: u64 = int.widen(width_u32)
+        let hi = lo + width - 1
+        let loc_k = grp_loc_k[gi]
+        let loc_blk = grp_loc_blk[gi]
+        let loc_val = grp_loc_val[gi]
+        let loc_aid: u64 = int.widen(grp_loc_addr[gi].id)
         let loc_place = info.addr_def_inst[loc_aid]
-        if loc_place == NO_INDEX
-            || info.inst_block[loc_place] != loc_blk
+        let def_r = b.blocks[loc_blk].insts
+        if remaining[loc_aid] != 1
+            || loc_place == NO_INDEX
+            || loc_place < int.widen(def_r.start)
             || loc_place >= loc_k
             || ir.fail_of(b, b.insts[loc_place]) != None
             || claimed[loc_place]
             || claimed[loc_k] {
             continue
         }
-        let kind = hdr_classify_addrs(b, low, lo, hi, width, loc_val, loc_addr)
         // Find the `width` whole-word initialization stores in `loc_blk`.
         let mut store_k: List[u64] = ir.empty_list()
         let mut store_place: List[u64] = ir.empty_list()
@@ -1831,20 +1823,19 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
         let mut init_ok = true
         let mut init_first = loc_place
         let mut init_last = loc_k
-        let def_r = b.blocks[loc_blk].insts
-        for k in int.widen(def_r.start) .. ir.end(def_r) {
+        for site in view info.sites[gi] {
+            let k = site.inst
+            if site.field == NO_INDEX || k == ir.end(b.blocks[site.block].insts) {
+                continue
+            }
             let ir.Store(address: a, value: v) = b.insts[k] else {
                 continue
             }
-            let ak = kind[int.widen(a.id)]
-            if ak == HDR_UNRELATED {
-                continue
-            }
-            if ak < HDR_FIELD_BASE || ak >= HDR_FIELD_BASE + width {
+            let field = site.field
+            if site.block != loc_blk || field >= width {
                 init_ok = false
                 break
             }
-            let field = ak - HDR_FIELD_BASE
             if store_k[field] != NO_INDEX
                 || v == loc_val
                 || machine.is_wide(b, v)
@@ -1854,13 +1845,13 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
                 break
             }
             let aid: u64 = int.widen(a.id)
-            if info.addr_defs[aid] != 1 || info.addr_uses[aid] != 1 {
+            if remaining[aid] != 1 {
                 init_ok = false
                 break
             }
             let pk = info.addr_def_inst[aid]
             if pk == NO_INDEX
-                || info.inst_block[pk] != loc_blk
+                || pk < int.widen(def_r.start)
                 || pk >= k
                 || ir.fail_of(b, b.insts[pk]) != None
                 || claimed[pk]
@@ -1886,13 +1877,11 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
         if !init_ok {
             continue
         }
-        let mut is_init: List[bool] = ir.empty_list()
-        ir.fill(mut is_init, ni, false)
-        is_init[loc_place] = true
-        is_init[loc_k] = true
+        init_group[loc_place] = gi
+        init_group[loc_k] = gi
         for field in 0u64 .. width {
-            is_init[store_place[field]] = true
-            is_init[store_k[field]] = true
+            init_group[store_place[field]] = gi
+            init_group[store_k[field]] = gi
         }
         // Keep the init span atomic: reject any failure, side effect, store, or header/alias use
         // inside `init_first .. init_last + 1` outside the `width` init stores themselves.
@@ -1902,218 +1891,64 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
                 init_ok = false
                 break
             }
-            if let ir.Call(..) | ir.Drop(..) | ir.Tick(..) = inst {
-                init_ok = false
-                break
-            }
-            if is_init[k] {
-                continue
-            }
-            match inst {
-                ir.Store(..) => {
+            if init_group[k] != gi {
+                if let ir.Call(..) | ir.Drop(..) | ir.Tick(..) | ir.Store(..) = inst {
                     init_ok = false
                     break
-                }
-                ir.Read(address: a, ..) | ir.Place(address: a, ..) | ir.Locate(address: a, ..) => {
-                    if kind[int.widen(a.id)] != HDR_UNRELATED
-                        || hdr_uses_val_in_inst(b, inst, loc_val) {
-                        init_ok = false
-                        break
-                    }
-                }
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Binary(..)
-                    | ir.Compare(..)
-                    | ir.Drop(..)
-                    | ir.Tick(..)
-                    | ir.Call(..) => {
-                    if hdr_uses_val_in_inst(b, inst, loc_val) {
-                        init_ok = false
-                        break
-                    }
                 }
             }
         }
         if !init_ok {
             continue
         }
-        // Scan all blocks to verify immutability and classify field reads vs escaping uses.
-        let mut reads: List[(u64, u64, u64, ir.ValueId, ir.AddressId)] = ir.empty_list()
-        let mut escapes: List[(u64, u64)] = ir.empty_list()
-        let mut field_places: List[(u64, u64, ir.AddressId)] = ir.empty_list()
+        let mut reads: List[(u64, u64, u64, ir.ValueId, ir.AddressId)] = []
+        let mut escapes: List[(u64, u64)] = []
+        let mut field_places: List[(u64, u64, ir.AddressId)] = []
         let mut body_ok = true
-        for t in 0u64 .. nb {
-            let r = b.blocks[t].insts
-            for k in int.widen(r.start) .. ir.end(r) {
-                if is_init[k] {
-                    continue
-                }
-                let inst = b.insts[k]
-                match inst {
-                    ir.Place(address: a, fail: fl) => {
-                        let ak = kind[int.widen(a.id)]
-                        if ak == HDR_OTHER || ak == HDR_BASE {
-                            body_ok = false
-                            break
-                        }
-                        if ak >= HDR_FIELD_BASE && ak < HDR_FIELD_BASE + width {
-                            if fl != None {
-                                body_ok = false
-                                break
-                            }
-                            ir.push(mut field_places, (t, k, a))
-                        } else if hdr_uses_val_in_inst(b, inst, loc_val) {
-                            body_ok = false
-                            break
-                        }
-                    }
-                    ir.Store(address: a, value: v) => {
-                        if kind[int.widen(a.id)] != HDR_UNRELATED {
-                            body_ok = false
-                            break
-                        }
-                        if v == loc_val {
-                            ir.push(mut escapes, (t, k))
-                        }
-                    }
-                    ir.Locate(address: a, ..) => {
-                        if kind[int.widen(a.id)] != HDR_UNRELATED {
-                            body_ok = false
-                            break
-                        }
-                    }
-                    ir.Drop(address: a, ..) => {
-                        if kind[int.widen(a.id)] != HDR_UNRELATED {
-                            body_ok = false
-                            break
-                        }
-                    }
-                    ir.Read(result: res, address: a) => {
-                        let ak = kind[int.widen(a.id)]
-                        if ak == HDR_OTHER || ak == HDR_BASE {
-                            body_ok = false
-                            break
-                        }
-                        if ak >= HDR_FIELD_BASE && ak < HDR_FIELD_BASE + width {
-                            let ri = ir.value_name(res)
-                            if machine.is_wide(b, res)
-                                || ri >= nv
-                                || vdef.count[ri] != 1
-                                || vdef.inst[ri] != k {
-                                body_ok = false
-                                break
-                            }
-                            ir.push(mut reads, (t, k, ak - HDR_FIELD_BASE, res, a))
-                        }
-                    }
-                    ir.Call(call: c) => {
-                        let row = b.calls[int.widen(c.id)]
-                        let mut call_esc = false
-                        match row.callee {
-                            ir.Indirect(v) if v == loc_val => {
-                                call_esc = true
-                            }
-                            ir.Closure(a) => {
-                                let ak = kind[int.widen(a.id)]
-                                if ak == HDR_OTHER {
-                                    body_ok = false
-                                    break
-                                }
-                                if ak != HDR_UNRELATED {
-                                    call_esc = true
-                                }
-                            }
-                            ir.Indirect(..)
-                                | ir.Direct(..)
-                                | ir.TaskEntry(..)
-                                | ir.Runtime(..)
-                                | ir.Import(..) => {}
-                        }
-                        for i in int.widen(row.args.start) .. ir.end(row.args) {
-                            match b.args[i] {
-                                ir.ByValue(v) if v == loc_val => {
-                                    call_esc = true
-                                }
-                                ir.ByAddress(a) => {
-                                    let ak = kind[int.widen(a.id)]
-                                    if ak == HDR_OTHER {
-                                        body_ok = false
-                                        break
-                                    }
-                                    if ak != HDR_UNRELATED {
-                                        call_esc = true
-                                    }
-                                }
-                                ir.ByValue(..) => {}
-                            }
-                        }
-                        if !body_ok {
-                            break
-                        }
-                        if call_esc {
-                            ir.push(mut escapes, (t, k))
-                        }
-                    }
-                    ir.Const(..)
-                        | ir.Literal(..)
-                        | ir.Binary(..)
-                        | ir.Compare(..)
-                        | ir.Tick(..) => {
-                        if hdr_uses_val_in_inst(b, inst, loc_val) {
-                            ir.push(mut escapes, (t, k))
-                        }
-                    }
-                }
+        for site in view info.sites[gi] {
+            let t = site.block
+            let k = site.inst
+            if k == ir.end(b.blocks[t].insts) {
+                ir.push(mut escapes, (t, k))
+                continue
             }
-            if !body_ok {
-                break
+            if init_group[k] == gi {
+                continue
             }
-            let (t_bad, t_esc) = hdr_term_uses(b, t, loc_val, kind)
-            if t_bad {
+            if t == loc_blk && k >= init_first && k <= init_last {
                 body_ok = false
                 break
             }
-            if t_esc {
-                ir.push(mut escapes, (t, ir.end(r)))
+            match b.insts[k] {
+                ir.Place(address: a, fail: None) => ir.push(mut field_places, (t, k, a)),
+                ir.Read(result: res, address: a) => {
+                    let ri = ir.value_name(res)
+                    if machine.is_wide(b, res)
+                        || ri >= nv
+                        || vdef.count[ri] != 1
+                        || vdef.inst[ri] != k {
+                        body_ok = false
+                        break
+                    }
+                    ir.push(mut reads, (t, k, site.field, res, a))
+                }
+                ir.Place(..) | ir.Locate(..) | ir.Drop(..) => {
+                    body_ok = false
+                    break
+                }
+                ir.Store(..) | ir.Call(..) | ir.Binary(..) | ir.Compare(..) => {
+                    ir.push(mut escapes, (t, k))
+                }
+                ir.Const(..) | ir.Literal(..) | ir.Tick(..) => {}
             }
         }
         if !body_ok {
             continue
         }
-        // Compute blocks reachable from any escaping use (along all normal and fail edges).
-        let mut first_esc: List[u64] = ir.empty_list()
-        ir.fill(mut first_esc, nb, NO_INDEX)
-        let mut esc_reach: List[bool] = ir.empty_list()
-        ir.fill(mut esc_reach, nb, false)
-        let mut stack: List[u64] = ir.empty_list()
-        for (et, ek) in escapes {
-            if ek < first_esc[et] {
-                first_esc[et] = ek
-            }
-            if f.reach[et] {
-                for s in view f.succs[et] {
-                    if !esc_reach[s] {
-                        esc_reach[s] = true
-                        ir.push(mut stack, s)
-                    }
-                }
-            }
-        }
-        while let Some(cur) = ir.pop(mut stack) {
-            for s in view f.succs[cur] {
-                if !esc_reach[s] {
-                    esc_reach[s] = true
-                    ir.push(mut stack, s)
-                }
-            }
+        if !list.is_empty(reads) && !list.is_empty(escapes) {
+            hdr_escape_points(f, gi, escapes, mut first_esc, mut stack)
         }
         // Forward reads that are strictly dominated by init + stored SSA word and pre-escape.
-        let mut rem_addr_uses: List[u64] = ir.empty_list()
-        ir.fill(mut rem_addr_uses, na, 0)
-        for (_, _, a) in field_places {
-            rem_addr_uses[int.widen(a.id)] = info.addr_uses[int.widen(a.id)]
-        }
         let mut rem_blocks: List[u64] = ir.empty_list()
         for (et, _) in escapes {
             ir.push(mut rem_blocks, et)
@@ -2131,7 +1966,8 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
             }
             let val_dom_ok = hdr_val_live_stationary(vdef, gone, moved_val, sv)
                 && hdr_val_dominates_inst(split_idom, f, vdef, sv, rt, rk)
-            let pre_escape = !esc_reach[rt] && (first_esc[rt] == NO_INDEX || rk < first_esc[rt])
+            let (owner, first) = first_esc[rt]
+            let pre_escape = owner != gi || rk < first
             if dom_ok && val_dom_ok && pre_escape && !claimed[rk] && !protected_val[ri] {
                 pr_grow(mut to, nv)
                 to[ri] = ir.value_name(sv)
@@ -2143,8 +1979,8 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
                 forwarded_here = true
                 any = true
                 let aid: u64 = int.widen(a.id)
-                if rem_addr_uses[aid] > 0 {
-                    rem_addr_uses[aid] -= 1
+                if remaining[aid] > 0 {
+                    remaining[aid] -= 1
                 }
             } else {
                 ir.push(mut rem_blocks, rt)
@@ -2152,7 +1988,7 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
         }
         for (pt, pk, a) in field_places {
             let aid: u64 = int.widen(a.id)
-            if rem_addr_uses[aid] == 0 && info.addr_defs[aid] == 1 && !claimed[pk] {
+            if remaining[aid] == 0 && info.addr_def_inst[aid] == pk && !claimed[pk] {
                 gone[pk] = true
                 claimed[pk] = true
             } else {
