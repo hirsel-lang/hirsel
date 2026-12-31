@@ -181,19 +181,23 @@
         margin: 5px 0;
       }
       #edits caption,
-      #smt summary {
+      summary {
         margin-top: 16px;
         font-weight: 600;
         text-align: left;
       }
-      #smt summary {
+      summary {
         cursor: pointer;
         font-size: 13px;
       }
-      :is(#edits, #smt) :is(th, td) {
+      :is(#edits, details) :is(th, td) {
         padding: 5px 0;
         font-size: 12px;
         overflow-wrap: anywhere;
+      }
+      #stageRows th.command {
+        padding-top: 14px;
+        font-weight: 650;
       }
       #err {
         color: var(--destructive, #a22323);
@@ -318,6 +322,47 @@
             <p id="method"></p>
             <p id="caveat"></p>
           </footer>
+          <details id="commands">
+            <summary id="commandSummary"></summary>
+            <p class="small">
+              <span id="commandStat"></span> in milliseconds across rounds for each Hirsel command.
+              Difference is wall time minus the reported phase sum, calculated within each round.
+              Phases can overlap or leave work out. The difference can be negative and cannot identify a wait.
+              A dash means some rounds lack a complete phase sum.
+            </p>
+            <table aria-labelledby="commandSummary">
+              <thead>
+                <tr>
+                  <th scope="col">Workload · step</th>
+                  <th scope="col">Wall</th>
+                  <th scope="col">Phase sum</th>
+                  <th scope="col">Difference</th>
+                  <th scope="col">Pairs</th>
+                </tr>
+              </thead>
+              <tbody id="commandRows"></tbody>
+            </table>
+            <details id="history">
+              <summary id="historySummary"></summary>
+              <p class="small">
+                Compare open sizes and read counts before attributing changes to a host or revision.
+                Stage times can overlap phases and each other. Each row keeps its parent stage.
+                A dash means no reading. Older reports may have more detail in the original metrics files.
+              </p>
+              <table aria-labelledby="historySummary">
+                <thead>
+                  <tr>
+                    <th scope="col">Stage · parent</th>
+                    <th scope="col">Elapsed (ms)</th>
+                    <th scope="col">Bytes</th>
+                    <th scope="col">Count</th>
+                    <th scope="col">User instructions</th>
+                  </tr>
+                </thead>
+                <tbody id="stageRows"></tbody>
+              </table>
+            </details>
+          </details>
           <details id="smt">
             <summary id="smtSummary"></summary>
             <p class="small">
@@ -474,6 +519,7 @@
         }
         return programs;
       }
+      const hasSmt = (v) => v?.schema === "hirsel-compile-comparison/v2";
       function validateSmt(rows, pinned) {
         if (!Array.isArray(rows) || !rows.length) throw Error("Missing SMT observations.");
         let last = -1;
@@ -527,7 +573,7 @@
               s.elapsed_ns <= 0
             )
               throw Error("Invalid sample for " + id + ".");
-            validateSmt(s.smt, v.logical_cpu);
+            if (hasSmt(v)) validateSmt(s.smt, v.logical_cpu);
             times.set(s.step, s.elapsed_ns);
           }
           rounds.set(a.round, times);
@@ -558,7 +604,7 @@
         return medians;
       }
       function setData(v) {
-        if (v?.schema !== "hirsel-compile-comparison/v2")
+        if (!hasSmt(v) && v?.schema !== "hirsel-compile-comparison/v1")
           throw Error("Use viewer.html from the benchmark revision that wrote this report.");
         if (
           v.status !== "ok" ||
@@ -752,24 +798,116 @@
         $("caveat").textContent =
           "Process time includes time off CPU. Saved results can omit both process clocks. See the Markdown report for counts.";
       }
-      function showSmt(include, steps) {
-        const selected = [], cpus = new Set(), missing = new Map();
+      const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString("en-US") : "—");
+      const stepLabel = (workload, step) => workload === "compiler" && step === "edit" ? "Next edit" : stages[step];
+      const durationMs = (ns) => (ns / 1e6).toLocaleString("en-US", { maximumSignificantDigits: 5 });
+      function historyTable(byStep) {
+        const body = $("stageRows");
+        body.replaceChildren();
+        if (!$("history").open) return;
+        for (const samples of byStep.values()) {
+          for (const { arm, step, wall, phase, difference, history } of samples) {
+            const label = [
+              arm.workload, modes[arm.mode], stepLabel(arm.workload, step), "Round " + arm.round,
+              durationMs(wall) + " ms wall",
+              phase == null ? "Phase sum unavailable"
+                : durationMs(phase) + " ms phases · " + durationMs(difference) + " ms difference",
+            ];
+            const header = cell(body.insertRow(), "th", label.join(" · "));
+            header.colSpan = 5;
+            header.className = "command";
+            if (!history.length) cell(body.insertRow(), "td", "No history open or read reported").colSpan = 5;
+            for (const h of history) {
+              const tr = body.insertRow();
+              const stage = cell(tr, "th", h.name);
+              stage.scope = "row";
+              cell(stage, "small", h.within ?? "—");
+              cell(tr, "td", Number.isSafeInteger(h.elapsed_ns) ? durationMs(h.elapsed_ns) : "—");
+              const bytes = cell(tr, "td", count(h.bytes));
+              if (h.bytes_read != null && h.bytes_read !== h.bytes) cell(bytes, "small", count(h.bytes_read) + " read");
+              cell(tr, "td", count(h.count));
+              cell(tr, "td", count(h.instructions_u));
+            }
+          }
+        }
+      }
+      function commandTimes(selected, stat) {
+        const byStep = new Map();
+        let total = 0, paired = 0, withHistory = 0, low = Infinity, high = 0;
+        for (const [arm, s] of selected) {
+          if (arm.compiler !== "hirsel") continue;
+          const phases = [...readings(s.metrics?.phases, false).values()];
+          const sum = phases.reduce((n, p) => n + (p.ns ?? NaN), 0);
+          const phase = phases.length && Number.isSafeInteger(sum) ? sum : null;
+          const wall = s.elapsed_ns;
+          const stages = Array.isArray(s.metrics?.stages) ? s.metrics.stages : [];
+          const history = stages.filter((r) => /^history_(open(\(.+\))?|read)$/.test(r?.name));
+          for (const h of history) {
+            if (h.name === "history_read" || !Number.isSafeInteger(h.bytes) || h.bytes < 0) continue;
+            low = Math.min(low, h.bytes);
+            high = Math.max(high, h.bytes);
+          }
+          const key = [arm.workload, arm.mode, s.step].join("/");
+          if (!byStep.has(key)) byStep.set(key, []);
+          const difference = phase == null ? null : wall - phase;
+          byStep.get(key).push({ arm, step: s.step, wall, phase, difference, history });
+          total++;
+          if (phase != null) paired++;
+          if (history.length) withHistory++;
+        }
+        const sizes = low === Infinity ? "No history open size reported"
+          : "History open " + count(low) + (low === high ? "" : "–" + count(high)) + " bytes";
+        $("commandSummary").textContent = "Hirsel wall vs phases · " + paired + "/" + total + " paired · " + sizes;
+        $("historySummary").textContent = "History opens and reads · " + withHistory + "/" + total + " commands";
+        $("commandStat").textContent = stat === "p95" ? "p95" : "Median";
+        const rows = $("commandRows");
+        rows.replaceChildren();
+        for (const samples of byStep.values()) {
+          const { arm, step } = samples[0];
+          const tr = rows.insertRow();
+          const label = cell(tr, "th", arm.workload + " · " + stepLabel(arm.workload, step));
+          label.scope = "row";
+          cell(label, "small", modes[arm.mode]);
+          for (const key of ["wall", "phase", "difference"]) {
+            const values = samples.map((s) => s[key]);
+            if (values.includes(null)) cell(tr, "td", "—");
+            else {
+              const n = values.length;
+              const ns = stat === "p95" ? values.sort((a, b) => a - b)[n - 1 - Math.floor(n / 20)] : median(values);
+              cell(tr, "td", durationMs(ns));
+            }
+          }
+          cell(tr, "td", samples.filter((s) => s.phase != null).length + "/" + samples.length);
+        }
+        $("history").ontoggle = () => historyTable(byStep);
+        historyTable(byStep);
+      }
+      function observations(include, steps, stat = "median") {
+        const selected = [];
+        for (const { arm, samples } of data.trials) {
+          if (!include(arm)) continue;
+          for (const s of samples) if (steps.includes(s.step)) selected.push([arm, s]);
+        }
+        commandTimes(selected, stat);
+        $("smt").hidden = !hasSmt(data);
+        if ($("smt").hidden) {
+          $("smt").ontoggle = null;
+          $("smtSummary").textContent = "";
+          $("smtRows").replaceChildren();
+          return;
+        }
+        const cpus = new Set(), missing = new Map();
         let covered = 0, low = Infinity, high = 0;
         const percent = (ticks) => 100 * ticks.busy / ticks.total;
         const pct = (n) => n.toLocaleString("en-US") + "%";
-        for (const { arm, samples } of data.trials) {
-          if (!include(arm)) continue;
-          for (const s of samples) {
-            if (!steps.includes(s.step)) continue;
-            selected.push([arm, s]);
-            if (s.smt.every((r) => r.ticks)) covered++;
-            for (const r of s.smt) {
-              if (r.cpu != null) cpus.add(r.cpu);
-              if (!r.ticks) missing.set(r.missing, (missing.get(r.missing) || 0) + 1);
-              else {
-                low = Math.min(low, percent(r.ticks));
-                high = Math.max(high, percent(r.ticks));
-              }
+        for (const [, s] of selected) {
+          if (s.smt.every((r) => r.ticks)) covered++;
+          for (const r of s.smt) {
+            if (r.cpu != null) cpus.add(r.cpu);
+            if (!r.ticks) missing.set(r.missing, (missing.get(r.missing) || 0) + 1);
+            else {
+              low = Math.min(low, percent(r.ticks));
+              high = Math.max(high, percent(r.ticks));
             }
           }
         }
@@ -786,7 +924,7 @@
           for (const [a, s] of selected) {
             const tr = rows.insertRow();
             cell(tr, "th", a.round + " · " + a.workload).scope = "row";
-            const step = a.workload === "compiler" && s.step === "edit" ? "Next edit" : stages[s.step];
+            const step = stepLabel(a.workload, s.step);
             const tool = a.compiler === "rustc-incremental" ? "rustc incremental" : compilers[a.compiler];
             cell(tr, "td", tool + " · " + modes[a.mode] + " · " + step);
             cell(tr, "td", ms(s.elapsed_ns / 1e6));
@@ -804,7 +942,6 @@
         const rows = $("editRows");
         rows.replaceChildren();
         $("edits").hidden = !selected.length;
-        const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString("en-US") : "—");
         for (const mode of selected) {
           const trials = data.trials
             .filter(({ arm }) => arm.workload === "compiler" && arm.mode === mode)
@@ -845,9 +982,10 @@
             : "") +
           (s === "p95" && data.rounds < 20 ? "With fewer than 20 samples p95 is the maximum. " : "");
         if (how === "clocks") {
-          showSmt(
+          observations(
             (a) => choice.includes(a.workload) && a.mode === m && a.compiler === "hirsel",
             Object.keys(stages),
+            s,
           );
           $("method").textContent = explain;
           return clocks(rows, large, s);
@@ -860,7 +998,7 @@
               : large
                 ? ["first", "noop", "settled", "resume_edit", "edit", "repeat", "undo"]
                 : ["first", "noop", "settled", "edit"];
-        showSmt((a) => choice.includes(a.workload) && a.mode === m, keys);
+        observations((a) => choice.includes(a.workload) && a.mode === m, keys, s);
         const names = ["hirsel", "go", "cargo", "rustc-incremental", "rustc", "gcc"].filter((p) =>
           rows.some((r) => r.compiler === p),
         );
@@ -922,7 +1060,7 @@
         const programs = data.workloads.filter((w) =>
           group === "paired" ? w !== "compiler" : groups[group].includes(w),
         );
-        showSmt(
+        observations(
           (a) => programs.includes(a.workload) && a.mode === "release" && ["hirsel", "go"].includes(a.compiler),
           grouped ? sequences[key].steps : [key],
         );
@@ -994,7 +1132,7 @@
         const passes = level === "passes";
         const programs = profileRounds(w, step);
         const choice = Object.hasOwn(groups, w) ? groups[w] : [w];
-        showSmt((a) => choice.includes(a.workload) && a.compiler === "hirsel" && a.mode !== "check", [step]);
+        observations((a) => choice.includes(a.workload) && a.compiler === "hirsel" && a.mode !== "check", [step]);
         const pairs = programs.flat();
         const times = (read) => ["dev", "release"].map((mode) => {
           const values = programs.map((rounds) => rounds.map((r) => read(r[mode])));
