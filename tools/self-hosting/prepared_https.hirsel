@@ -1871,6 +1871,8 @@ pub fn release_flight(take lock: HostFile) {
 
 pub type Blob = (Inline[u8, 32], u64)
 
+type ProofNames = (Blob, u64, u64)
+
 type BodyHashes = List[Inline[u32, 8]]
 
 // Its key, its runtime's digest, what it reaches, the source files and bytes it was built from,
@@ -2753,7 +2755,7 @@ fn matching_revisions(
     let checker = list.slice(identity, 0, CHECKER_BYTES)
     let writer = writer_identity()
     let mut own: List[Revision] = []
-    let mut lent: List[Revision] = []
+    let mut lent: List[u64] = []
     let mut same_writer = false
     let mut changed_writer = false
     for _ in 0u64 .. count {
@@ -2764,11 +2766,14 @@ fn matching_revisions(
         let same = saved_writer == writer
         same_writer = same_writer || same
         changed_writer = changed_writer || !same
-        let exact = saved_identity == identity
-        let borrow = list.is_empty(own)
-            && list.len(lent) < others
-            && std.list.starts_with(saved_identity, checker)
-        if !same || total > capacity || (!exact && !borrow) {
+        let eligible = same && total <= capacity
+        if !eligible || saved_identity != identity {
+            if eligible
+                && list.is_empty(own)
+                && list.len(lent) < others
+                && std.list.starts_with(saved_identity, checker) {
+                list.push(mut lent, start)
+            }
             skip_revision_tail(raw, mut at)?
             continue
         }
@@ -2777,22 +2782,21 @@ fn matching_revisions(
         if let RegionPages(index) = view row.pages && list.len(index.tables) != TABLE_COUNT {
             return Error(std.codec.Invalid(start))
         }
-        if exact {
-            list.push(mut own, take row)
-        } else {
-            list.push(mut lent, take row)
-        }
+        list.push(mut own, take row)
     }
     if at != list.len(raw) {
         return Error(std.codec.Trailing(at))
     }
+    if list.is_empty(own) {
+        for start in lent {
+            let mut cursor = start
+            let row = std.codec.take_with(raw, mut cursor, codec)?
+            list.push(mut own, take row)
+        }
+    }
     compile_stats.handled(mut timed, count, list.len(raw))
     timed.compiler_changed = total <= capacity && changed_writer && !same_writer
-    if list.is_empty(own) {
-        Ok(take lent)
-    } else {
-        Ok(take own)
-    }
+    Ok(take own)
 }
 
 pub fn exact_check(
@@ -3016,7 +3020,8 @@ fn read_checkpoint(
     if row.guard != next.guard && in_common(wanted_bodies(next), bodies) * 16 < list.len(bodies) {
         return None
     }
-    let mut cp = load_checkpoint(store, mut reader, row, take bodies, false, mut timed)?
+    let mut pending: Option[List[ProofNames]] = None
+    let mut cp = load_checkpoint(store, mut reader, row, take bodies, mut pending, mut timed)?
     if !request_ranges(store, mut reader, row, mut cp, next, mut timed) {
         return None
     }
@@ -3045,12 +3050,39 @@ fn read_names(
     true
 }
 
+fn read_proof_names(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    page: ProofNames,
+    mut rows: List[check.ProofRow],
+    mut timed: compile_stats.Sections,
+) -> bool {
+    let (ref, first, end) = page
+    let Some(take data) = history_object(store, mut reader, ref) else {
+        return false
+    }
+    compile_stats.handled(mut timed, 1, list.len(data))
+    let names: std.codec.Codec[List[String]] = std.codec.of()
+    let Ok(take group) = std.codec.decode(names, data) else {
+        return false
+    }
+    if end > list.len(rows) || list.len(group) != end - first {
+        return false
+    }
+    let mut i = first
+    for take name in group {
+        rows[i].name = take name
+        i += 1
+    }
+    true
+}
+
 fn history_rows(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
     row: PageDirectory,
     mut cp: check.Checkpoint,
-    sparse: bool,
+    mut pending: Option[List[ProofNames]],
     mut timed: compile_stats.Sections,
 ) -> bool {
     let paired = row.local_rows
@@ -3078,32 +3110,18 @@ fn history_rows(
             }
             // Copy order is private until discovery finishes. Only declarations
             // can recover their names from the current input before that point.
-            let mut need_names = !sparse
+            let mut need_names = false
             for i in first .. list.len(cp.proofs) {
                 if int.widen::[u32, u64](cp.proofs[i].quiet[0]) >= list.len(cp.bodies) {
                     need_names = true
                     break
                 }
             }
-            if need_names {
-                let Some(
-                    take data,
-                ) = history_object(store, mut reader, row.tables[PROOF_INDEX][at + 1]) else {
-                    return false
-                }
-                compile_stats.handled(mut timed, 1, list.len(data))
-                let names: std.codec.Codec[List[String]] = std.codec.of()
-                let Ok(take group) = std.codec.decode(names, data) else {
-                    return false
-                }
-                if list.len(group) != list.len(cp.proofs) - first {
-                    return false
-                }
-                let mut i = first
-                for take name in group {
-                    cp.proofs[i].name = take name
-                    i += 1
-                }
+            let names = (row.tables[PROOF_INDEX][at + 1], first, list.len(cp.proofs))
+            if let Some(mut pages) = pending && !need_names {
+                list.push(mut pages, names)
+            } else if !read_proof_names(store, mut reader, names, mut cp.proofs, mut timed) {
+                return false
             }
         } else {
             let Ok(take group) = std.codec.decode(codec, raw) else {
@@ -3220,7 +3238,7 @@ fn load_checkpoint(
     mut reader: Option[Hbin],
     row: PageDirectory,
     take bodies: BodyHashes,
-    sparse: bool,
+    mut pending: Option[List[ProofNames]],
     mut timed: compile_stats.Sections,
 ) -> Option[check.Checkpoint] {
     let data = history_pages(store, mut reader, row.tables[OUTLINE])?
@@ -3241,7 +3259,7 @@ fn load_checkpoint(
         }
         cp.facts = take kept
     }
-    if !history_rows(store, mut reader, row, mut cp, sparse, mut timed) {
+    if !history_rows(store, mut reader, row, mut cp, mut pending, mut timed) {
         return None
     }
     let proofs = history_pages(store, mut reader, row.tables[PROOF_VALUES])?
@@ -3249,7 +3267,7 @@ fn load_checkpoint(
     cp.blob = take proofs
     let lengths = page_lengths(row.tables[BODY_VALUES])
     let need = check.proof_pages(cp, lengths, [])?
-    if !sparse {
+    if option.is_none(view pending) {
         if !read_names(store, mut reader, row.tables[DECLARATIONS], mut cp, mut timed) {
             return None
         }

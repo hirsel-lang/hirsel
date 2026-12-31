@@ -1470,16 +1470,21 @@ fn hold_history(
     let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
     let mut parses: Option[SeenParses] = None
     let mut kept: Option[HostFile] = None
-    if let Some(IdleHistory(arena: Hbin(file: take file, ..), parses: take seen)) = take idle {
+    let mut prior: Option[(HbinStamp, HbinIndex)] = None
+    if let Some(IdleHistory(arena: take arena, parses: take seen)) = take idle {
+        let Hbin(file: take file, index: take index, stamp: stamp, ..) = take arena
         kept = Some(take file)
+        if let Some(had) = stamp {
+            prior = Some((had, take index))
+        }
         parses = take seen
     }
     compile_stats.enter(mut timed)
     let (take file, size, opened) = hbin_hold(dir, take kept)?
     compile_stats.leave(mut timed, "history_lock")
     compile_stats.enter(mut timed)
-    let mut arena = hbin_held(take file, size)
-    let mut work = HistoryWork(opens: opened, read: hbin_index_bytes(arena.index), grown: 0)
+    let (take mut arena, read) = hbin_resume(dir, take file, size, opened, take prior)
+    let mut work = HistoryWork(opens: opened, read: read, grown: 0)
     if size > history_capacity(store) {
         // A compaction that keeps failing may not let the file grow.
         let _ = host.unlock(mut arena.file)
@@ -1868,6 +1873,7 @@ fn empty_pages() -> PageDirectory {
 pub opaque type HeldCheck {
     reader: Option[Hbin],
     pages: PageDirectory,
+    pending_names: List[ProofNames],
     bodies: BodyHashes,
     files: BodyHashes,
     matching: List[bool],
@@ -1880,6 +1886,7 @@ pub fn no_held_check() -> HeldCheck {
     HeldCheck(
         reader: None,
         pages: empty_pages(),
+        pending_names: [],
         bodies: [],
         files: [],
         matching: [],
@@ -2796,7 +2803,7 @@ pub fn begin_settlement(
     let mut at = native.clock_ns()
     let mut spent = 0u64
     let mut timed = compile_stats.sections(true)
-    let mut current = reopen_history(store, mut reader, "settle", mut timed)
+    let mut current = reopen_history_pages(store, mut reader, "settle", mut timed)
     reader = replace(mut current, None)
     native.lap(mut at, mut spent)
     Settlement(
@@ -2819,20 +2826,31 @@ pub fn begin_settlement(
     )
 }
 
-/// What `save` cost, for the report of a later build.
-pub fn settlement_cost(save: Settlement) -> String {
-    let mut opens = 0u64
-    for section in view save.timed.done {
-        if string.starts_with(section.name, "history_open(") {
-            opens += section.count
-        }
+pub opaque type SettlementCost {
+    spent: u64,
+    sections: List[compile_stats.Section],
+}
+
+pub fn settlement_cost(take save: Settlement) -> SettlementCost {
+    let Settlement(spent: spent, timed: take timed, ..) = take save
+    let compile_stats.Sections(done: take sections, ..) = take timed
+    SettlementCost(spent: spent, sections: take sections)
+}
+
+pub fn settlement_tier(take cost: SettlementCost) -> build_report.Tier {
+    let SettlementCost(spent: spent, sections: take sections) = take cost
+    let mut parts: List[(String, u64, u64, u64, u64)] = []
+    for take section in sections {
+        let compile_stats.Section(
+            name: take name,
+            from: start,
+            to: end,
+            count: count,
+            byte_count: size,
+        ) = take section
+        list.push(mut parts, (take name, start, end, count, size))
     }
-    let files = if opens == 1 {
-        "file"
-    } else {
-        "files"
-    }
-    "settled in \(save.spent / 1000000) ms, \(opens) \(files) opened"
+    build_report.previous_settlement(spent, parts)
 }
 
 // A publisher copying the history cannot take the next ticket yet. Let the
@@ -2895,6 +2913,7 @@ fn settle_stage(
         }
         SettleChecks(take made) => {
             if let Some(take key) = replace(mut save.checks, None) {
+                compile_stats.enter(mut save.timed)
                 save
                     .staged = encode_checks(
                     save.store,
@@ -4159,13 +4178,23 @@ pub fn prior_revision(
     mut reader: Option[Hbin],
     own: List[Revision],
     checks: Option[Bytes],
+    take check_rows: Option[List[Revision]],
     checking: bool,
     root: String,
     next: check.Checkpoint,
     mut stats: compile_stats.CheckStats,
 ) -> (Option[u64], RevisionFacts) {
     if let Some(identity) = view checks && !checking {
-        prior_build_revision(store, mut reader, own, identity, root, next, mut stats)
+        prior_build_revision(
+            store,
+            mut reader,
+            own,
+            identity,
+            take check_rows,
+            root,
+            next,
+            mut stats,
+        )
     } else {
         prior_check_revision(store, mut reader, own, root, next, checking, mut stats)
     }
@@ -4223,7 +4252,7 @@ pub fn read_build(
     let (
         chosen,
         take facts,
-    ) = prior_revision(from.store, mut reader, own, checks, false, root, next, mut stats)
+    ) = prior_revision(from.store, mut reader, own, checks, None, false, root, next, mut stats)
     let (
         take members,
         _,
@@ -4247,6 +4276,15 @@ pub fn last_build_check(
         driver_call.OTHER_CHECKS,
         mut stats.sections,
     )
+    shared_checkpoint(store, rows, mut held, mut stats)
+}
+
+pub fn shared_checkpoint(
+    store: self_host.BuildCache,
+    rows: List[Revision],
+    mut held: HeldCheck,
+    mut stats: compile_stats.CheckStats,
+) -> Option[check.Checkpoint] {
     if list.len(rows) != 1 || rows[0].root != SHARED_PROOFS {
         return None
     }
@@ -4255,14 +4293,16 @@ pub fn last_build_check(
     }
     compile_stats.enter(mut stats.sections)
     let keys = history_keys(store, mut held.reader, pages.tables[INPUT_KEYS], mut stats.sections)
+    let mut pending: Option[List[ProofNames]] = Some([])
     let loaded = if let Some(take bodies) = take keys {
-        load_checkpoint(store, mut held.reader, pages, take bodies, true, mut stats.sections)
+        load_checkpoint(store, mut held.reader, pages, take bodies, mut pending, mut stats.sections)
     } else {
         None
     }
     compile_stats.leave(mut stats.sections, "checkpoint_read")
     if option.is_some(view loaded) {
         held.pages = clone(pages)
+        held.pending_names = option.unwrap_or(take pending, [])
     }
     take loaded
 }
@@ -4324,6 +4364,7 @@ fn prior_build_revision(
     mut reader: Option[Hbin],
     own: List[Revision],
     checks: Bytes,
+    take check_rows: Option[List[Revision]],
     root: String,
     next: check.Checkpoint,
     mut stats: compile_stats.CheckStats,
@@ -4335,13 +4376,16 @@ fn prior_build_revision(
         chosen = Some(at)
         lowering = take saved
     }
-    let rows = history_revisions(
-        store,
-        reader,
-        checks,
-        driver_call.OTHER_CHECKS,
-        mut stats.sections,
-    )
+    let rows = match take check_rows {
+        Some(take selected) => take selected,
+        None => history_revisions(
+            store,
+            reader,
+            checks,
+            driver_call.OTHER_CHECKS,
+            mut stats.sections,
+        ),
+    }
     let (_, take facts) = prior_check_revision(store, mut reader, rows, "", next, false, mut stats)
     let mut proofs = check.no_checkpoint()
     if let CheckpointRevision(take saved, _, _) = take facts {
@@ -4579,11 +4623,13 @@ pub fn ready_proofs(
         && (list.is_empty(held.pages.tables[BODY_VALUES]) || !list.is_empty(deferred)) {
         return true
     }
-    let ok = (
-        !held.pages.local_rows
-            || history_rows(store, mut held.reader, held.pages, mut cp, false, mut timed)
-    )
-        && read_names(store, mut held.reader, held.pages.tables[DECLARATIONS], mut cp, mut timed)
+    for page in replace(mut held.pending_names, []) {
+        if !read_proof_names(store, mut held.reader, page, mut cp.proofs, mut timed) {
+            drop_check(mut held)
+            return false
+        }
+    }
+    let ok = read_names(store, mut held.reader, held.pages.tables[DECLARATIONS], mut cp, mut timed)
         && read_cold(store, mut held.reader, held.pages.tables[BODY_VALUES], mut cp, [], mut timed)
     drop_check(mut held)
     ok
