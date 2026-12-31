@@ -1533,12 +1533,20 @@ fn save_waits(
     WaitInputs(seed: seed, uses: take uses)
 }
 
-fn restore_waits(mut graph: WaitGraph, i: u64, idx: RevIndex, saved: SavedWaits) -> bool {
+fn restore_waits(
+    mut graph: WaitGraph,
+    i: u64,
+    idx: RevIndex,
+    saved: SavedWaits,
+    recorded: bool,
+) -> bool {
     let WaitInputs(seed: seed, uses: uses) = view saved else {
         return true
     }
     let start = list.len(graph.uses)
     let watched = list.len(graph.watchers)
+    let required = list.len(graph.required)
+    let mut task = graph.cleanup.task
     let functions = ir.narrow::[u64, u32](list.len(idx.fn_names))
     let tasks = functions + ir.narrow::[u64, u32](list.len(idx.rec_names))
     for (name, check_type) in view uses {
@@ -1551,15 +1559,21 @@ fn restore_waits(mut graph: WaitGraph, i: u64, idx: RevIndex, saved: SavedWaits)
             TaskCleanup => Some(tasks),
         }
         let Some(target) = row else {
+            ir.truncate(mut graph.required, required)
             ir.truncate(mut graph.watchers, watched)
             ir.truncate(mut graph.uses, start)
             return false
         }
         if target == tasks {
-            graph.cleanup.task = true
+            task = true
         }
         if let Some(expected) = check_type {
+            if expected && recorded && list.is_empty(graph.known) && target < functions {
+                ir.push(mut graph.required, (target, ir.narrow(i)))
+                continue
+            }
             if inferred_wait(graph, target) != expected {
+                ir.truncate(mut graph.required, required)
                 ir.truncate(mut graph.watchers, watched)
                 ir.truncate(mut graph.uses, start)
                 return false
@@ -1572,6 +1586,7 @@ fn restore_waits(mut graph: WaitGraph, i: u64, idx: RevIndex, saved: SavedWaits)
             ir.push(mut graph.uses, (target, ir.narrow(i)))
         }
     }
+    graph.cleanup.task = task
     if seed {
         ir.push(mut graph.seeds, ir.narrow(i))
     }
@@ -1673,7 +1688,7 @@ fn replay_body(
                     }
                 }
             } else {
-                let _ = restore_waits(mut c.waits, i, idx, cached.waits)
+                let _ = restore_waits(mut c.waits, i, idx, cached.waits, false)
             }
         }
         return Ok(true)
@@ -1748,7 +1763,7 @@ fn replay_body(
         }
         ir.push(mut called_ids, (fn_id, remap_saved_type(remapped, cached.called[j].1)))
     }
-    if c.waits.collect && !restore_waits(mut c.waits, i, idx, cached.waits) {
+    if c.waits.collect && !restore_waits(mut c.waits, i, idx, cached.waits, named) {
         return Ok(false)
     }
     let cursors = match map.remove(mut c.unread.literals, i) {
@@ -3185,6 +3200,15 @@ fn round_with_session(
         single = None
         let inferred = infer_waits(mut m, mut c, work.opened, inspect, mut s.stats)
         c.waits.collect = false
+        if result.is_ok(inferred) && !requested(c) {
+            for (target, caller) in c.waits.required {
+                if !m.functions[int.widen(target)].waits {
+                    let slot = s.recording.rows[int.widen(caller)]
+                    ir.map_insert(mut s.recording.changed_waits, slot, true)
+                    c.waits.again = true
+                }
+            }
+        }
         // The provisional proof predates move checking. It can supply effects
         // and requests here, but can never replace the final checked body.
         let retry = c.waits.preliminary && !c.waits.again && result.is_ok(inferred) && !requested(c)
@@ -3829,14 +3853,10 @@ fn check_session_product(
         && s.recording.previous.checked_pages.count > list.len(m.functions)
         && outline_differs(s.recording.next, s.recording.previous) == None
     let mut single: Option[source.syntax.Bases] = None
-    let mut retry = false
+    let mut retry: Option[String] = None
     loop {
-        if replace(mut s.recording.templates.over, false) || retry {
-            let why = if replace(mut retry, false) {
-                "callback_batch"
-            } else {
-                "templates"
-            }
+        if replace(mut s.recording.templates.over, false) || option.is_some(retry) {
+            let why = option.unwrap_or(replace(mut retry, None), "templates")
             compile_stats.read_again(mut s.stats.sections, why)
             single = None
             source.syntax.cut(mut m, written)
@@ -3870,6 +3890,7 @@ fn check_session_product(
             ir.fill(mut r.settled, list.len(m.functions), false)
         }
         let complete = list.is_empty(r.settled)
+        let changed_waits = map.len(s.recording.changed_waits)
         let outcome = round_with_session(
             selected,
             mut m,
@@ -3885,8 +3906,14 @@ fn check_session_product(
             mut single,
         )
         if option.is_some(single) && retry_batch(c, result.is_err(outcome)) {
-            retry = true
+            retry = Some("callback_batch")
             continue
+        }
+        if map.len(s.recording.changed_waits) != changed_waits {
+            // An unsupported callback type can leave an obsolete specialization
+            // in the saved schedule. Rediscover its requests from the source.
+            retry = Some("callback_effect")
+            s.recording.reads = EveryBody
         }
         known_waits = replace(mut c.waits.known, [])
         let explore = result.is_ok(outcome)
@@ -3917,7 +3944,7 @@ fn check_session_product(
         } else {
             s.rewritten.inferred = replace(mut c.waits.raised, [])
         }
-        if s.recording.templates.over {
+        if s.recording.templates.over || option.is_some(retry) {
             continue
         }
         if s.recording.paging == Stopped {
