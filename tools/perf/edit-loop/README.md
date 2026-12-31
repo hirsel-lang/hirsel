@@ -49,7 +49,7 @@ The default is five interleaved rounds. Each round rotates workload and compiler
 | `sibling-1024`, `sibling-4096` | A large, unchanged sibling with 1,024 or 4,096 reachable units next to a small edited function |
 | `collapse-4096` | Deliberately collapsible control for optimizers that can eliminate the chain |
 | `fanout` | Sixteen imported modules with branch-heavy functions |
-| `heap`, `hashmap`, `btree`, `unionfind` | Four data structures, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
+| `heap`, `hashmap`, `btree`, `unionfind`, `dlist`, `radix`, `rbtree`, `rtree`, `skiplist` | All nine data structures in the pinned repository, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
 | `compiler` | Hirsel's production compiler and two local dependencies. Add `--compiler PATH` |
 
 The repository paths supply Git objects. They need the public benchmarks commit `17a04a3fae863f972c4642686cf33f980812afd4` and the Hirsel commit `cb8826d56217deac8b6e077149334a01ce610e35` respectively. The runner reads committed inputs without editing the checkouts. It creates a three-package workspace for the compiler with its test-only dependencies removed. Setup, locking, Go standard library preparation, result checks and hashing happen outside the timer.
