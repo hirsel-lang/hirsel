@@ -768,17 +768,263 @@ fn same_result(
         && !has_needed_bodies(p.needed_bodies)
 }
 
-// `around` holds `dirty` and the bodies that one of them stands in or may come to stand in.
+pkg opaque type ProbeChanges {
+    producer: u64,
+    bits: u64,
+    rows: List[(Inline[u32, 8], Probe)],
+    observations: u64,
+}
+
+fn reads_producer(row: Probe, producer: Inline[u32, 8]) -> bool {
+    if list.contains(row.callees, producer) {
+        return true
+    }
+    for r in row.again {
+        if list.contains(r.callees, producer) {
+            return true
+        }
+    }
+    false
+}
+
+// Each observation names its exact callee inputs. The first visit can
+// precede settlement of later functions or ones that had to run again.
+// Only use a reconstructed prefix when the saved digest confirms it.
+fn retry_reader(
+    m: source.syntax.Module,
+    c: check.Checked,
+    probes: Probes,
+    mut p: Program,
+    mut idx: check.LoweringIndex,
+    mut change: ProbeChanges,
+    i: u64,
+    key: Inline[u32, 8],
+    names: List[Inline[u32, 8]],
+    seen: Option[Inline[u32, 8]],
+    indexed: bool,
+    first: bool,
+) -> Option[Option[Inline[u32, 8]]] {
+    let edges = resolve_probe_callees(mut idx, names)?
+    let f = change.producer
+    if !list.contains(edges, ir.narrow(f)) {
+        return Some(seen)
+    }
+    let mut later: List[(u64, List[(u32, u64)])] = []
+    if native.planned(p, check.NONE, edges) != seen {
+        if !first {
+            return None
+        }
+        for id in edges {
+            let j: u64 = int.widen(id)
+            if list.is_empty(p.known[j]) {
+                continue
+            }
+            let prior = view map.get(probes.rows, check.fn_canonical_id(idx, j)?)?
+            if j >= i || !list.is_empty(prior.again) {
+                ir.push(mut later, (j, replace(mut p.known[j], [])))
+            }
+        }
+        if native.planned(p, check.NONE, edges) != seen {
+            return None
+        }
+    }
+    let mut next = seen
+    if !list.is_empty(p.known[f]) {
+        let old = replace(mut p.known[f][0].1, change.bits)
+        let row = observe(m, c, i, mut p, Some(key))
+        p.known[f][0].1 = old
+        if row.body == None
+            || row.callees != edges
+            || row.indexed != indexed
+            || !list.is_empty(row.same)
+            || !list.is_empty(row.words)
+            || has_needed_bodies(p.needed_bodies) {
+            return None
+        }
+        next = row.seen
+        change.observations += 1
+    }
+    for take (j, take words) in take later {
+        p.known[j] = take words
+    }
+    Some(next)
+}
+
+// A numeric result can change value while leaving the exact same word out
+// on its first probe. Require every reader to keep its inputs, except for
+// that word, and to contribute no constants of its own to the work queue.
+fn retry_scalar(
+    m: source.syntax.Module,
+    c: check.Checked,
+    probes: Probes,
+    readers: List[u64],
+    mut p: Program,
+    mut idx: check.LoweringIndex,
+) -> Option[ProbeChanges] {
+    let f = readers[0]
+    if register_width(m, c, mut p, f) != 1 || p.read[f] != EVERY || check.called_by_value(c, f) {
+        return None
+    }
+    let producer = check.fn_canonical_id(idx, f)?
+    for i in readers {
+        if i >= list.len(m.functions) || check.left_unread(m, c, i) {
+            return None
+        }
+        if i != f && register_width(m, c, mut p, i) > 0 {
+            let reader = view map.get(probes.rows, check.fn_canonical_id(idx, i)?)?
+            if !reads_producer(reader, producer) {
+                return None
+            }
+        }
+    }
+    let original = view map.get(probes.rows, producer)?
+    if !list.is_empty(original.again)
+        || original.same != p.known[f]
+        || !list.is_empty(original.functions)
+        || original.own_raw != ir.narrow(f) {
+        return None
+    }
+    let edges = resolve_probe_callees(mut idx, original.callees)?
+    if list.contains(edges, ir.narrow(f)) || native.planned(p, check.NONE, edges) != original.seen {
+        return None
+    }
+    check.index_plan_calls(m, c, mut idx, probes.bodies, ir.dup(p.single))
+    p.unread_embeds = check.unread_embeds(m, c, probes.bodies)
+    let helpers = replace(mut p.helpers, [])
+    let bodies = replace(mut p.bodies, Planned)
+    let key = check.lowering_body_key(
+        m,
+        c,
+        mut idx,
+        f,
+        p.header_counts,
+        p.view_ptrs,
+        p.inline_loans,
+        p.recursive,
+        p.verifier_units,
+    )?
+    let old = replace(mut p.known[f], [])
+    let row = observe(m, c, f, mut p, Some(key))
+    p.known[f] = take old
+    if row.body == None
+        || row.callees != edges
+        || row.seen != original.seen
+        || row.indexed != original.indexed
+        || has_needed_bodies(p.needed_bodies)
+        || list.len(row.words) != 1
+        || row.words[0].0 != 0
+        || row.words != row.same {
+        return None
+    }
+    let mut next = ir.dup(original)
+    next.body = row.body
+    next.same = ir.dup(row.same)
+    let mut change = ProbeChanges(
+        producer: f,
+        bits: row.words[0].1,
+        rows: [(producer, take next)],
+        observations: 1,
+    )
+    for (name, old) in view probes.rows {
+        if !reads_producer(old, producer) {
+            continue
+        }
+        let i: u64 = int.widen(old.own_raw)
+        if !list.contains(readers, i)
+            || check.fn_canonical_id(idx, i) != Some(name)
+            || !list.is_empty(old.same)
+            || !list.is_empty(p.known[i])
+            || register_width(m, c, mut p, i) == 0
+            || p.read[i] != EVERY {
+            return None
+        }
+        let body = check.lowering_body_key(
+            m,
+            c,
+            mut idx,
+            i,
+            p.header_counts,
+            p.view_ptrs,
+            p.inline_loans,
+            p.recursive,
+            p.verifier_units,
+        )?
+        if old.body != Some(body) {
+            return None
+        }
+        let mut current = ir.dup(old)
+        current
+            .seen = retry_reader(
+            m,
+            c,
+            probes,
+            mut p,
+            mut idx,
+            mut change,
+            i,
+            body,
+            old.callees,
+            old.seen,
+            old.indexed,
+            true,
+        )?
+        for k in 0u64 .. list.len(old.again) {
+            let r = view old.again[k]
+            if !list.is_empty(r.same) {
+                return None
+            }
+            current.again[k]
+                .seen = retry_reader(
+                m,
+                c,
+                probes,
+                mut p,
+                mut idx,
+                mut change,
+                i,
+                body,
+                r.callees,
+                r.seen,
+                r.indexed,
+                false,
+            )?
+        }
+        ir.push(mut change.rows, (name, take current))
+    }
+    p.helpers = take helpers
+    p.bodies = bodies
+    Some(take change)
+}
+
+pkg fn accept_result(mut p: Program, change: ProbeChanges) {
+    p.known[change.producer][0].1 = change.bits
+}
+
+pkg fn advance_results(mut probes: Probes, take change: ProbeChanges) {
+    let ProbeChanges(rows: take rows, observations: count, ..) = take change
+    probes.lowered = count
+    probes.reused = map.len(probes.rows) - list.len(rows)
+    for take (name, take row) in take rows {
+        let page = int.widen::[u32, u64](row.own_raw) / PLAN_WIDTH
+        if page < list.len(probes.pages) {
+            probes.pages[page] = None
+        }
+        ir.map_insert(mut probes.rows, name, take row)
+    }
+}
+
+// `around` also holds readers of a changed scalar and bodies that could embed an edit.
 pkg fn resume_plan(
     m: source.syntax.Module,
     c: check.Checked,
     probes: Probes,
     dirty: List[u64],
     around: List[u64],
+    readers: List[u64],
     mut saved: SettledPlan,
     addressing: Addressing,
     check_all: bool,
-) -> Option[(Program, check.LoweringIndex, bool)] {
+) -> Option[(Program, check.LoweringIndex, bool, Option[ProbeChanges])] {
     let n = list.len(c.signatures)
     if list.len(saved.called) != list.len(c.called)
         || list.len(saved.headers) != n
@@ -844,6 +1090,7 @@ pkg fn resume_plan(
     if has_needed_bodies(p.needed_bodies) {
         return None
     }
+    let mut updates: Option[ProbeChanges] = None
     for i in dirty {
         let borrowed = view_result(m, c, i, mut p)
         let result = c.signatures[i].result
@@ -856,9 +1103,13 @@ pkg fn resume_plan(
             || p.view_ptrs[i]
             || view_ptr_candidate_shape(m, c, mut p, i)
             || !check.same_bindings(m, c, probes.bodies, mut idx, saved.bindings, i)
-            || !same_result(m, c, probes, i, saved.widths[i], mut p, mut idx)
             || map.contains(p.bounds.answers, ir.narrow(i))
             || !same_read_row(m, c, probes.reads, i) {
+            return None
+        }
+        if !list.is_empty(readers) && i == readers[0] {
+            updates = Some(retry_scalar(m, c, probes, readers, mut p, mut idx)?)
+        } else if !same_result(m, c, probes, i, saved.widths[i], mut p, mut idx) {
             return None
         }
     }
@@ -871,7 +1122,7 @@ pkg fn resume_plan(
             return None
         }
     }
-    Some((take p, take idx, same_types))
+    Some((take p, take idx, same_types, take updates))
 }
 
 pkg fn extend_plan_helpers(

@@ -2716,6 +2716,7 @@ type DeltaWork {
     base: Digest,
     plan: LoweringPlanSummary,
     targets: List[u32],
+    result: Option[(u64, Digest, lower.ProbeChanges)],
     edited: List[u64],
     // The edited bodies that others hold, with their new digests.
     embeds: List[(u64, u8, Digest)],
@@ -2787,6 +2788,85 @@ fn around_edits(inputs: Inputs, edited: List[u64]) -> List[u64] {
     let mut all = with_embedders(inputs.facts, edited)
     check.add_embedding_callers(lower.planned_calls(inputs.probes), mut all, MOST_REPLAYED)
     take all
+}
+
+// Only ask for readers of a previously settled, non-embedded scalar.
+// The proof check below must still account for every actual read.
+fn result_readers(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    edited: List[u64],
+) -> List[u64] {
+    let Some(plan) = view s.inputs.facts.plan else {
+        return []
+    }
+    if list.len(edited) != 1 || s.inputs.carry || c.test_entry || !list.is_empty(c.test_dispatch) {
+        return []
+    }
+    let i = edited[0]
+    let rows = lower.planned_calls(s.inputs.probes)
+    if i >= list.len(plan.columns.known)
+        || i >= list.len(plan.columns.widths)
+        || plan.columns.widths[i] != 0
+        || list.len(plan.columns.known[i]) != 1
+        || plan.columns.known[i][0].0 != 0
+        || !check.function_reached(c, i)
+        || check.body_own_embeds(rows, i)
+        || saved_digest(s.inputs.facts, i, 2) != None
+        || saved_digest(s.inputs.facts, i, 8) == None {
+        return []
+    }
+    let mut marked: List[bool] = []
+    ir.fill(mut marked, list.len(c.signatures), false)
+    marked[i] = true
+    let mut readers: List[u64] = [i]
+    for k in 0u64 .. list.len(c.signatures) {
+        if check.names_any(rows, k, marked) {
+            if k == i || k >= list.len(m.functions) || list.len(readers) >= MOST_REPLAYED {
+                return []
+            }
+            ir.push(mut readers, k)
+        }
+    }
+    let all = with_embedders(s.inputs.facts, readers)
+    if list.len(all) > MOST_REPLAYED {
+        return []
+    }
+    take all
+}
+
+fn packed_result_read(raw: Bytes, producer: u32) -> bool {
+    for k in 0u64 .. count_at(raw, OUTSIDE_AT) {
+        let at = OUTSIDE_AT + 4 + k * READ_WIDTH
+        if raw[at] == lower.RESULT_WORDS && ir.word_le::[u32](raw, at + 1) == producer {
+            return true
+        }
+    }
+    false
+}
+
+fn all_result_readers(inputs: Inputs, readers: List[u64]) -> bool {
+    let f: u32 = ir.narrow(readers[0])
+    for (_, (_, raw)) in inputs.facts.callbacks {
+        if !valid_discovery(raw) || packed_result_read(raw, f) {
+            return false
+        }
+    }
+    for i in 0u64 .. list.len(inputs.fn_proofs) {
+        if let Some(proof) = view inputs.fn_proofs[i] {
+            for read in proof.outside {
+                if read.kind == lower.RESULT_WORDS && read.slot == f && !list.contains(readers, i) {
+                    return false
+                }
+            }
+        } else if let Some(raw) = proof_bytes(inputs.facts, i) {
+            if packed_result_read(raw, f) && !list.contains(readers, i) {
+                return false
+            }
+        }
+    }
+    true
 }
 
 // Adds the callback variants of `owner` that hold a body of `edited` to `out`. None if one of
@@ -3314,7 +3394,7 @@ fn delta_columns(
     c: check.Checked,
     mut batch: Batch,
     hooks: bool,
-    take edited: Option[List[u64]],
+    take edited: Option[(List[u64], List[u64])],
     mut refused: bool,
 ) -> Option[ColumnPlan] {
     if !s.inputs.release_replay
@@ -3360,9 +3440,13 @@ fn delta_columns(
         && list.len(facts.backing) != (list.len(facts.names) + LOWERING_ROWS - 1) / LOWERING_ROWS {
         return None
     }
-    let written = match take edited {
+    let (take written, take readers) = match take edited {
         Some(take rows) => take rows,
-        None => check.plan_edits(m, c, lower.planned_calls(s.inputs.probes))?,
+        None => {
+            let rows = check.plan_edits(m, c, lower.planned_calls(s.inputs.probes))?
+            let results = result_readers(s, m, c, rows)
+            (take rows, take results)
+        }
     }
     // An edited body outside the program leaves its image alone. Its row keeps the old text, so it
     // still counts as edited once the program reaches it.
@@ -3372,7 +3456,12 @@ fn delta_columns(
             ir.push(mut changed, i)
         }
     }
-    let around = around_edits(s.inputs, changed)
+    let mut around = around_edits(s.inputs, changed)
+    for i in readers {
+        if !list.contains(around, i) {
+            ir.push(mut around, i)
+        }
+    }
     if list.len(around) > MOST_REPLAYED {
         return None
     }
@@ -3393,16 +3482,29 @@ fn delta_columns(
         mut p,
         mut idx,
         same_types,
+        take probes,
     ) = lower.resume_plan(
         m,
         c,
         s.inputs.probes,
         changed,
         around,
+        readers,
         mut plan.columns,
         addressing(batch.target),
         s.check_all,
     )?
+    let updated = if let Some(take probes) = take probes {
+        let i = readers[0]
+        if !all_result_readers(s.inputs, readers)
+            || saved_digest(facts, i, 8)? != result_words_digest(p, idx, i) {
+            return None
+        }
+        lower.accept_result(mut p, probes)
+        Some((i, result_words_digest(p, idx, i), take probes))
+    } else {
+        None
+    }
     if !list.is_empty(bounds) {
         if let Error(_) = lower.prepare_bounds(m, c, mut p) {
             return None
@@ -3493,6 +3595,14 @@ fn delta_columns(
             add_variants(facts, plan, p.helpers, n, i, changed, mut replayed)?
         } else if !written {
             return None
+        }
+    }
+    for i in readers {
+        if i >= list.len(coded) || !coded[i] || map.contains(p.callbacks, ir.narrow(i)) {
+            return None
+        }
+        if !list.contains(replayed, i) {
+            ir.push(mut replayed, i)
         }
     }
     if list.len(replayed) > MOST_REPLAYED {
@@ -3749,6 +3859,7 @@ fn delta_columns(
         base: base.shared,
         plan: take plan,
         targets: take targets,
+        result: take updated,
         edited: take changed,
         embeds: take embeds,
         dirty: take dirty,
@@ -3819,7 +3930,7 @@ fn try_delta(
     c: check.Checked,
     mut batch: Batch,
     hooks: bool,
-    take edited: Option[List[u64]],
+    take edited: Option[(List[u64], List[u64])],
 ) {
     if !plan_ready(s) || option.is_some(view s.columns) {
         return
@@ -4078,6 +4189,7 @@ fn compile_delta(
         base: base,
         plan: mut plan,
         targets: take targets,
+        result: take updated,
         edited: take edited,
         embeds: take embeds,
         dirty: mut dirty,
@@ -4272,6 +4384,10 @@ fn compile_delta(
     batch.next.fn_proofs = replace(mut s.inputs.fn_proofs, [])
     for i in edited {
         advance_text(mut batch.next, m, c, i)
+    }
+    if let Some((i, key, take probes)) = take updated {
+        lower.advance_results(mut batch.next.probes, take probes)
+        advance_result(mut batch.next, i, key)
     }
     for take (i, take proof) in take changes {
         match take proof {
