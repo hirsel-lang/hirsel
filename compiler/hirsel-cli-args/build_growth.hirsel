@@ -8,6 +8,8 @@ pub type Decisions {
     reasons: List[(String, u64)],
     // How many times a body was checked, over every round.
     visits: Option[u64],
+    // A body can occur in more than one check, so these rows do not sum to the totals.
+    checks: List[(String, Option[u64], Option[u64], Option[u64])],
 }
 
 pub type Stage {
@@ -17,12 +19,13 @@ pub type Stage {
     count: Option[u64],
 }
 
+pub type Hit: key = NoHit | Executable | SavedCheck | UnknownHit
+
 /// `None` is a number the build did not report, never 0.
 pub type Build {
     // The program of an App, by its key, and `None` when the response is of one executable.
     program: Option[String],
-    // The build took a finished executable, so its zeros measured no work.
-    restored: bool,
+    hit: Hit,
     reachable: Option[u64],
     // Declarations outside the standard library: not the bodies `rechecked` counts.
     definitions: Option[u64],
@@ -152,11 +155,61 @@ fn decisions(
     if sum != rechecked {
         return Error("its reasons explain \(sum) rechecked bodies, not \(rechecked)")
     }
-    let visits = match map.get(stages, ("bodies", "recheck")) {
-        Some(row) => row.count,
-        None => None,
+    let mut visits = count(found, "/attempts")?
+    if let Some(row) = map.get(stages, ("bodies", "recheck")) && row.count != None {
+        visits = row.count
     }
-    Ok(Some(Decisions(reused: reused, rechecked: rechecked, reasons: take rows, visits: visits)))
+    let mut checks: List[(String, Option[u64], Option[u64], Option[u64])] = []
+    if let Some(parts) = std.json.field(found, "checks")
+        && map.contains(stages, ("", "artifact_hit")) {
+        for j in 0u64 .. option.unwrap_or(std.json.array_len(parts), 0) {
+            let item = option.unwrap(std.json.array_get(parts, j))
+            let name = std.json.text_field(item, "name") ?=> |_| "a check has no name"
+            list.push(
+                mut checks,
+                (take name, count(item, "/reused")?, count(item, "/rechecked")?, count(item, "/attempts")?),
+            )
+        }
+    }
+    Ok(Some(Decisions(reused, rechecked, reasons: take rows, visits, checks: take checks)))
+}
+
+// A saved check and a restored executable share the artifact_hit stage. A hit on another
+// cache or a lookup with no answer says nothing about whether an executable was restored.
+fn artifact(
+    doc: std.json.Json,
+    metrics: bool,
+    stages: Map[(String, String), Stage],
+    check: Option[Decisions],
+) -> Result[Hit, String] {
+    if !metrics {
+        if let Some(True) = std.json.pointer(doc, "/native/artifact_hit") {
+            return Ok(Executable)
+        }
+        return Ok(NoHit)
+    }
+    if !map.contains(stages, ("", "artifact_hit")) {
+        return Ok(NoHit)
+    }
+    if let Some(rows) = std.json.field(doc, "cache") {
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0) {
+            let row = option.unwrap(std.json.array_get(rows, i))
+            let Ok("executable") = std.json.text_field(row, "cache") else {
+                continue
+            }
+            if let Some(n) = count(row, "/hits")? && n > 0 {
+                if option.is_some(view check) {
+                    return Ok(UnknownHit)
+                }
+                return Ok(Executable)
+            }
+        }
+    }
+    if let Some(c) = view check && c.reused > 0 && c.rechecked == 0
+        && (c.visits == None || c.visits == Some(0)) {
+        return Ok(SavedCheck)
+    }
+    Ok(UnknownHit)
 }
 
 fn passes(doc: std.json.Json) -> Result[List[(String, Option[u64], Option[u64])], String] {
@@ -206,20 +259,15 @@ fn program(
             list.push(mut losses, (clone(label), n))
         }
     }
-    let restored = if metrics {
-        map.contains(stages, ("", "artifact_hit"))
-    } else if let Some(True) = std.json.pointer(result, "/native/artifact_hit") {
-        true
-    } else {
-        false
-    }
+    let check = decisions(result, stages)?
+    let hit = artifact(result, metrics, stages, check)?
     Ok(Build(
         program: take name,
-        restored: restored,
+        hit,
         reachable: count(result, "/reachable/bodies")?,
         definitions: count(result, "/checked_definitions")?,
         rechecked: count(result, "/rechecked")?,
-        check: decisions(result, stages)?,
+        check: take check,
         discoveries: count(result, "/native/lowering_hits")?,
         probes: count(result, "/native/probe_hits")?,
         compiled: count(
@@ -391,6 +439,11 @@ fn layers(mut out: String, b: Build) {
                 string.push(mut out, ", \(reason) \(n)")
             }
             string.push(mut out, "; body checks run \(shown(c.visits))\n")
+            for (name, reused, rechecked, attempts) in c.checks {
+                string.push(
+                    mut out, "    \(name): rechecked \(shown(rechecked)) bodies, reused \(shown(reused)), body checks run \(shown(attempts))\n",
+                )
+            }
         },
         None => string.push(mut out, "  check: reused bodies and reasons unreported\n"),
     }
@@ -514,7 +567,7 @@ pub fn table(builds: List[Build]) -> String {
     let mut ends: Option[(u64, u64)] = None
     for i in 0u64 .. list.len(builds) {
         let b = view builds[i]
-        if b.restored {
+        if b.hit != NoHit {
             continue
         }
         for row in b.phases {
@@ -551,19 +604,22 @@ pub fn table(builds: List[Build]) -> String {
         } else {
             string.push(mut out, "build \(i + 1)\(label): reachable \(shown(b.reachable))")
         }
-        if b.restored {
-            string.push(
+        match b.hit {
+            Executable => string.push(
                 mut out,
                 ", restored a finished executable: nothing to check, lower or compile\n",
-            )
-        } else {
-            if b.metrics {
+            ),
+            SavedCheck => string.push(mut out, ", reused a saved check\n"),
+            UnknownHit => string.push(mut out, ", artifact hit (kind unreported)\n"),
+            NoHit => if b.metrics {
                 string.push(mut out, "\n")
             } else {
                 string.push(
                     mut out, ", source definitions \(shown(b.definitions)), rechecked bodies \(shown(b.rechecked))\n",
                 )
-            }
+            },
+        }
+        if b.hit != Executable {
             layers(mut out, b)
         }
         for (kind, n) in b.losses {

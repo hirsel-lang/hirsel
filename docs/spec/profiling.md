@@ -2508,6 +2508,13 @@ its children, so adding rows can count the same work twice. A missing reading
 prints as `unreported`. The report also shows any lost trace events, worker
 waves and per-body rows.
 
+A top-level `artifact_hit` stage can mean a saved check or a finished executable.
+The metrics reader identifies an executable by a positive hit in the executable
+cache. For a saved check it shows the reused bodies, zero rechecks, and the
+counts for each named check when available. Named checks can share bodies,
+so their counts need not add up to the total. If the evidence is missing or
+conflicts, it leaves the kind unreported and keeps the measured counts.
+
 For each build response the command prints the reachable bodies, the
 declarations outside the standard library and the bodies it rechecked, in every package. Then each layer that reuses work has a line of its own, because no two count
 the same things: the bodies the check rechecked out of all it rechecked or reused, with the
