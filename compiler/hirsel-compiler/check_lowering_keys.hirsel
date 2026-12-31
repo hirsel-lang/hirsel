@@ -515,19 +515,23 @@ fn compute_type_digest(
     if i >= list.len(c.tys) {
         return [0x63u32, t, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
     }
-    let met = lookup_memo(idx.visit, i)
-    if met != 0 {
-        idx.lowest = order.min(idx.lowest, met)
-        let mut back: Bytes = [0x67]
-        put_u64(mut back, int.wrapping_sub(met, idx.place))
-        return digest_bytes(back)
+    if idx.place != 0 {
+        let met = lookup_memo(idx.visit, i)
+        if met != 0 {
+            idx.lowest = order.min(idx.lowest, met)
+            let mut back: Bytes = [0x67]
+            put_u64(mut back, int.wrapping_sub(met, idx.place))
+            return digest_bytes(back)
+        }
     }
-    let cycle = known_cycle(idx, i)
     // Within its own cycle a type's digest depends on what the walk has met.
-    if cycle == 0 || cycle != idx.cycle {
-        if let Some(d) = known_type(idx, i) {
+    let cycle = if let Some(d) = known_type(idx, i) {
+        if idx.cycle == 0 || known_cycle(idx, i) != idx.cycle {
             return d
         }
+        idx.cycle
+    } else {
+        known_cycle(idx, i)
     }
     let (outer_place, outer_cycle, outer_lowest) = (idx.place, idx.cycle, idx.lowest)
     let first = list.len(idx.completed)
@@ -1324,8 +1328,9 @@ fn fn_sig_digest(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, i:
     if let Some(d) = lookup_memo(idx.fn_sigs, i) {
         return d
     }
-    let mut buf: Bytes = [0x74]
     let sig = view c.signatures[i]
+    let mut buf: Bytes = list.with_capacity(128 + list.len(sig.params) * 34)
+    put_u8(mut buf, 0x74)
     put_u64(mut buf, list.len(sig.params))
     for t in sig.params {
         put_type_key(mut buf, m, c, mut idx, t)
@@ -1358,9 +1363,11 @@ fn fn_sig_digest(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, i:
         put_bool(mut buf, f.codec_value)
         put_bool(mut buf, f.private_kernel)
         put_bool(mut buf, f.secret_fn)
-        put_bool(mut buf, signature_only(f))
-        put_bool(mut buf, signature_only(f) && foreign_unit(m, f.unit))
-        if signature_only(f) && foreign_unit(m, f.unit) {
+        let declared = signature_only(f)
+        let foreign = declared && foreign_unit(m, f.unit)
+        put_bool(mut buf, declared)
+        put_bool(mut buf, foreign)
+        if foreign {
             for binding in c.foreign {
                 if binding.unit == f.unit {
                     source.content.write_wasm_binding(mut buf, binding.binding, true)
@@ -1968,24 +1975,55 @@ fn by_name(names: List[Digest], take ids: List[u64]) -> List[u64] {
     take out
 }
 
-// `inline_callees`, judging each callee once.
-fn key_callees(
+fn key_callee(
     m: source.syntax.Module,
     c: Checked,
     mut idx: LoweringIndex,
+    id: u64,
+    mut out: List[u64],
+) {
+    if embeddable(m, c, mut idx, id) && !list.contains(out, id) {
+        ir.push(mut out, id)
+    }
+}
+
+fn put_key_callees(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    header_counts: List[u64],
     owner: u64,
     e: u32,
     mut out: List[u64],
 ) {
+    let dispatch = dispatched_types(m, c, e)
+    let at: u64 = int.widen(e)
+    let direct = c.kind[at] == FUNCTION
+    if list.is_empty(dispatch) {
+        if direct {
+            let id: u64 = int.widen(c.target[at])
+            if id != owner {
+                key_callee(m, c, mut idx, id, mut out)
+            }
+        }
+        return
+    }
     let mut named: List[u64] = ir.empty_list()
-    named_callees(m, c, e, mut named)
+    if direct {
+        ir.push(mut named, int.widen(c.target[at]))
+    }
+    for ft in dispatch {
+        fitting_functions(m, c, ft, mut named)
+    }
     // `called` follows the order bodies were checked in, which differs between builds.
     for id in by_name(idx.fn_ids, take named) {
-        if (id != owner || c.kind[int.widen(e)] != FUNCTION)
-            && embeddable(m, c, mut idx, id)
-            && !list.contains(out, id) {
-            ir.push(mut out, id)
+        if id != owner || !direct {
+            key_callee(m, c, mut idx, id, mut out)
         }
+    }
+    for ft in dispatch {
+        put_callable_targets(mut buf, m, c, mut idx, header_counts, ft, true)
     }
 }
 
@@ -2119,10 +2157,7 @@ fn lowering_body_key_nodes(
             put_u8(mut buf, 0)
         }
         put_u8(mut buf, k)
-        key_callees(m, c, mut idx, i, e, mut embedded)
-        for ft in dispatched_types(m, c, e) {
-            put_callable_targets(mut buf, m, c, mut idx, header_counts, ft, true)
-        }
+        put_key_callees(mut buf, m, c, mut idx, header_counts, i, e, mut embedded)
         if k == CONSTANT {
             let cid: u64 = int.widen(raw_t)
             if cid >= list.len(c.const_words) {
@@ -2195,9 +2230,7 @@ fn lowering_body_key_nodes(
             for w in row.writes {
                 put_u32(mut buf, local_offset(w, base, end)?)
             }
-        } else if k == FUNCTION {
-            put_fn_ref(mut buf, m, c, mut idx, header_counts, view_ptrs, raw_t)
-        } else if k == FUNCTION_VALUE {
+        } else if k == FUNCTION || k == FUNCTION_VALUE {
             put_fn_ref(mut buf, m, c, mut idx, header_counts, view_ptrs, raw_t)
         } else if k == RECORD {
             if int.widen(raw_t) < list.len(m.records) {
@@ -2295,10 +2328,10 @@ fn lowering_body_key_nodes(
     let mut depth = 1u64
     for k in int.widen::[u32, u64](nodes.first_token) + 1 .. list.len(m.tokens) {
         let t = m.tokens[k]
-        if source.lex.kind_of(t) == source.lex.LBRACE {
+        let kind = source.lex.kind_of(t)
+        if kind == source.lex.LBRACE {
             depth += 1
-        }
-        if source.lex.kind_of(t) == source.lex.RBRACE {
+        } else if kind == source.lex.RBRACE {
             depth -= 1
             if depth == 0 {
                 ir.extend(
@@ -2342,10 +2375,7 @@ fn lowering_literal_body_key(
         let j: u64 = int.widen(e)
         let k = c.kind[j]
         let raw_t = c.target[j]
-        key_callees(m, c, mut idx, i, e, mut embedded)
-        for ft in dispatched_types(m, c, e) {
-            put_callable_targets(mut buf, m, c, mut idx, header_counts, ft, true)
-        }
+        put_key_callees(mut buf, m, c, mut idx, header_counts, i, e, mut embedded)
         if k == CONSTANT {
             let val = const_value_key(m, c, mut idx, int.widen(raw_t))?
             put_digest(mut buf, val)

@@ -9,6 +9,11 @@ const LOOP_RESULT: u64 = 4
 
 const NO_CYCLE: u64 = 1000000
 
+type InlineVisit: plain =
+    InlineDirect(at: u32, mut_scoped: bool, slices: u64)
+    | InlineIndirect
+    | InlineBlocked(u32)
+
 type InlineBudget {
     steps: bool,
     /// Whether a body may be lent a value of any owned type, and not only what it can read whole.
@@ -16,20 +21,30 @@ type InlineBudget {
     looped: bool,
     left: u64,
     fails: bool,
-    /// The function whose own body is judged, its calls to others taken as they stand.
-    own: Option[u64],
-    /// Whether each callee stays a call, because the bodies of all of them do not fit.
-    apart: bool,
+    packed: bool,
     current: u64,
     /// Local slice headers that may only be read by a non-retaining operation.
     slices: List[u32],
+    inherited: u64,
+    collect: bool,
+    /// What remains of the body's own budget at each point that depends on its caller.
+    visits: List[(u64, InlineVisit)],
+    /// The expression being judged, which is the one that refused once a judgement fails.
+    at: u32,
+}
+
+type InlineExpansion {
+    looped: bool,
+    left: u64,
+    fails: bool,
+    /// Whether each callee stays a call, because the bodies of all of them do not fit.
+    apart: bool,
     /// Call stack of functions currently being expanded, for mutual-recursion cycle detection.
     active: List[u64],
     /// Shallowest index in `active` reached by a cycle inside the current call, or `NO_CYCLE`.
     cycle_depth: u64,
-    /// The functions this judgement asked about, whether or not it took them.
+    /// Seeded with the root when the caller needs every function this judgement asked about.
     judged: List[u64],
-    /// The expression being judged, which is the one that refused once a judgement fails.
     at: u32,
 }
 
@@ -73,22 +88,38 @@ pkg fn inlined(m: source.syntax.Module, c: Checked, id: u64) -> Option[bool] {
     }
 }
 
-fn inline_budget(own: Option[u64], steps: bool, lent: bool) -> InlineBudget {
+fn inline_limit(steps: bool) -> u64 {
+    if steps {
+        STEP_NODES
+    } else {
+        INLINE_NODES
+    }
+}
+
+fn inline_budget(id: u64, steps: bool, lent: bool, collect: bool) -> InlineBudget {
     InlineBudget(
         steps: steps,
         lent: lent,
         looped: false,
-        left: if steps {
-            STEP_NODES
-        } else {
-            INLINE_NODES
-        },
+        left: inline_limit(steps),
         fails: false,
-        own: own,
-        apart: false,
-        current: 0,
+        packed: false,
+        current: id,
         slices: ir.empty_list(),
-        active: ir.empty_list(),
+        inherited: 0,
+        collect: collect,
+        visits: ir.empty_list(),
+        at: NONE,
+    )
+}
+
+fn inline_expansion(id: u64, steps: bool, apart: bool) -> InlineExpansion {
+    InlineExpansion(
+        looped: false,
+        left: inline_limit(steps),
+        fails: false,
+        apart: apart,
+        active: [id],
         cycle_depth: NO_CYCLE,
         judged: ir.empty_list(),
         at: NONE,
@@ -101,13 +132,13 @@ pkg fn inline_shape(
     id: u64,
     steps: bool,
 ) -> Option[(bool, u64, bool)] {
-    let mut budget = inline_budget(None, steps, !steps)
-    ir.push(mut budget.active, id)
-    let limit = budget.left
-    if !inline_alone(m, c, id, steps, !steps) {
+    let mut body = inline_budget(id, steps, !steps, true)
+    if !inline_function(m, c, mut body) {
         return None
     }
-    if inline_function(m, c, id, mut budget) {
+    let mut budget = inline_expansion(id, steps, false)
+    let limit = budget.left
+    if expand_inline(m, c, body, mut budget) {
         return Some((budget.fails, limit - budget.left, budget.looped))
     }
     if steps || budget.left > 0 || budget.cycle_depth == 0 || !inline_wide(m, c, id) {
@@ -115,10 +146,8 @@ pkg fn inline_shape(
     }
     // The body fits and what it calls does not. What the calls run is unread, so it may loop, and
     // only a trial can price it.
-    budget = inline_budget(None, false, true)
-    budget.apart = true
-    ir.push(mut budget.active, id)
-    if inline_function(m, c, id, mut budget) {
+    budget = inline_expansion(id, false, true)
+    if expand_inline(m, c, body, mut budget) {
         Some((true, limit, true))
     } else {
         None
@@ -207,11 +236,11 @@ pkg fn inline_loops_reading(
     id: u64,
     mut judged: List[u64],
 ) -> bool {
-    let mut budget = inline_budget(None, false, true)
-    ir.push(mut budget.active, id)
+    let mut body = inline_budget(id, false, true, true)
+    let mut budget = inline_expansion(id, false, false)
     ir.push(mut budget.judged, id)
-    let stands = inline_alone(m, c, id, false, true) && inline_function(m, c, id, mut budget)
-    let InlineBudget(looped: looped, judged: take asked, ..) = take budget
+    let stands = inline_function(m, c, mut body) && expand_inline(m, c, body, mut budget)
+    let InlineExpansion(looped: looped, judged: take asked, ..) = take budget
     judged = take asked
     !stands || looped
 }
@@ -233,8 +262,14 @@ pkg fn native_unit(m: source.syntax.Module, u: u32) -> bool {
         )
 }
 
-fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: InlineBudget) -> bool {
-    if inline_unread(m, c, id) || !inline_ordinary(m, c, id) {
+fn inline_function(m: source.syntax.Module, c: Checked, mut budget: InlineBudget) -> bool {
+    let id = budget.current
+    if runs_check(c, id)
+        || inline_unread(m, c, id)
+        || id < list.len(m.functions)
+            && !signature_only(m.functions[id])
+            && ends_in_return(m, m.functions[id].body)
+        || !inline_ordinary(m, c, id) {
         return false
     }
     let nf = list.len(m.functions)
@@ -289,20 +324,10 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
         }
         packed = true
     }
-    let body = inline_body_expr(m, c, id)
-    let outer = budget.current
-    let slices = list.len(budget.slices)
-    let fails = budget.fails
-    budget.current = id
-    budget.fails = false
-    let ok = inline_expr(m, c, body, mut budget)
-    ir.truncate(mut budget.slices, slices)
-    budget.current = outer
     // `inline_plan` holds no function that takes or gives a packet, so a failure in one would
     // have no source to name in its caller.
-    let named = !packed || !budget.fails
-    budget.fails = budget.fails || fails
-    ok && named
+    budget.packed = packed
+    inline_expr(m, c, inline_body_expr(m, c, id), mut budget) && (!packed || !budget.fails)
 }
 
 pkg fn vector_scalar(t: u32) -> bool {
@@ -443,12 +468,10 @@ pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, 
             ("result_type", None)
         }
     }
-    let mut own = inline_budget(Some(id), false, true)
-    let alone = inline_function(m, c, id, mut own)
-    let mut whole = inline_budget(None, false, true)
-    ir.push(mut whole.active, id)
-    if alone {
-        let _ = inline_function(m, c, id, mut whole)
+    let mut own = inline_budget(id, false, true, true)
+    if inline_function(m, c, mut own) {
+        let mut whole = inline_expansion(id, false, false)
+        let _ = expand_inline(m, c, own, mut whole)
         return if whole.cycle_depth == 0 {
             ("recursive_callee", Some(whole.at))
         } else if whole.left == 0 {
@@ -534,15 +557,8 @@ fn inline_candidate(m: source.syntax.Module, c: Checked, id: u64, steps: bool) -
 }
 
 fn inline_alone(m: source.syntax.Module, c: Checked, id: u64, steps: bool, lent: bool) -> bool {
-    if runs_check(c, id)
-        || inline_unread(m, c, id)
-        || id < list.len(m.functions)
-            && !signature_only(m.functions[id])
-            && ends_in_return(m, m.functions[id].body) {
-        return false
-    }
-    let mut budget = inline_budget(Some(id), steps, lent)
-    inline_function(m, c, id, mut budget)
+    let mut budget = inline_budget(id, steps, lent, false)
+    inline_function(m, c, mut budget)
 }
 
 fn ends_in_return(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
@@ -1394,6 +1410,22 @@ fn inline_value(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> 
 
 type SliceUse: plain + key = OrdinaryUse | BindSlice | ReadSlice | CloneSlice
 
+fn inline_local(local: u32, mut budget: InlineBudget) -> bool {
+    if !list.contains(budget.slices, local) {
+        return true
+    }
+    if budget.inherited == 0
+        || list.contains(
+            list.slice(budget.slices, budget.inherited, list.len(budget.slices)),
+            local,
+        ) {
+        return false
+    }
+    // An inherited header can refuse expansion only after the body passes on its own.
+    ir.push(mut budget.visits, (budget.left, InlineBlocked(budget.at)))
+    true
+}
+
 fn inline_expr(
     m: source.syntax.Module,
     c: Checked,
@@ -1442,7 +1474,7 @@ fn inline_operand(
             if c.kind[at] != LOCAL {
                 return c.kind[at] == CONSTANT
             }
-            use == ReadSlice || use == CloneSlice || !list.contains(budget.slices, c.target[at])
+            use == ReadSlice || use == CloneSlice || inline_local(c.target[at], mut budget)
         }
         Moved(mode: mode, operand: x, ..) => {
             let mut words = INLINE_WORDS
@@ -1868,7 +1900,7 @@ fn inline_scoped_chain(
     match source.syntax.expr(m, e) {
         Name(..) => {
             c.kind[at] == LOCAL
-                && !list.contains(budget.slices, c.target[at])
+                && inline_local(c.target[at], mut budget)
                 && budget.lent
                 && inline_scoped_place(m, c, ty)
         }
@@ -2032,7 +2064,7 @@ fn inline_path(
         Name(
             ..,
         ) if written => return c.kind[at] == LOCAL
-            && !list.contains(budget.slices, c.target[at])
+            && inline_local(c.target[at], mut budget)
             && (
                 inline_place(m, c, c.types[at])
                     || budget.lent && inline_owner(m, c, c.types[at])
@@ -2338,16 +2370,85 @@ fn inline_call(
             return false
         }
         budget.left -= 4
+        if budget.collect {
+            ir.push(mut budget.visits, (budget.left, InlineIndirect))
+        }
         return true
     }
     if kind != FUNCTION {
         return true
     }
     budget.at = ir.narrow(at)
-    let id: u64 = int.widen(c.target[at])
-    if let Some(own) = budget.own {
-        return id != own
+    if int.widen(c.target[at]) == budget.current {
+        return false
     }
+    if budget.collect {
+        let target = InlineDirect(
+            at: budget.at,
+            mut_scoped: mut_scoped,
+            slices: list.len(budget.slices),
+        )
+        ir.push(mut budget.visits, (budget.left, target))
+    }
+    true
+}
+
+// The body has been checked on its own. Spend its nodes up to each call before probing
+// the callee, so an exhausted budget and a cycle still win in traversal order.
+fn expand_inline(
+    m: source.syntax.Module,
+    c: Checked,
+    body: InlineBudget,
+    mut budget: InlineExpansion,
+) -> bool {
+    let outer_fails = budget.fails
+    budget.fails = body.fails
+    budget.looped = budget.looped || body.looped
+    let mut previous = inline_limit(body.steps)
+    for (left, visit) in body.visits {
+        let cost = previous - left
+        if cost > budget.left {
+            budget.left = 0
+            return false
+        }
+        budget.left -= cost
+        previous = left
+        match visit {
+            InlineIndirect => if budget.left == 0 {
+                return false
+            },
+            InlineBlocked(at) => {
+                budget.at = at
+                return false
+            }
+            InlineDirect(at: at, mut_scoped: mut_scoped, slices: slices) => {
+                budget.at = at
+                if !expand_callee(m, c, body, mut_scoped, slices, mut budget) {
+                    return false
+                }
+            }
+        }
+    }
+    let rest = previous - body.left
+    if rest > budget.left {
+        budget.left = 0
+        return false
+    }
+    budget.left -= rest
+    let named = !body.packed || !budget.fails
+    budget.fails = budget.fails || outer_fails
+    named
+}
+
+fn expand_callee(
+    m: source.syntax.Module,
+    c: Checked,
+    body: InlineBudget,
+    mut_scoped: bool,
+    slices: u64,
+    mut budget: InlineExpansion,
+) -> bool {
+    let id: u64 = int.widen(c.target[int.widen(budget.at)])
     for pos in 0u64 .. list.len(budget.active) {
         if budget.active[pos] == id {
             if pos < budget.cycle_depth {
@@ -2356,17 +2457,24 @@ fn inline_call(
             return false
         }
     }
-    ir.push(mut budget.judged, id)
+    if !list.is_empty(budget.judged) {
+        ir.push(mut budget.judged, id)
+    }
     let depth = list.len(budget.active)
     let saved_left = budget.left
     let saved_looped = budget.looped
     let saved_cycle = budget.cycle_depth
     let saved_fails = budget.fails
     let saved_at = budget.at
-    if !budget.apart && inline_alone(m, c, id, budget.steps, budget.lent) {
+    let mut child = inline_budget(id, body.steps, body.lent, true)
+    if !budget.apart && slices != 0 {
+        ir.extend(mut child.slices, list.slice(body.slices, 0, slices))
+        child.inherited = slices
+    }
+    if !budget.apart && inline_function(m, c, mut child) {
         ir.push(mut budget.active, id)
         budget.cycle_depth = NO_CYCLE
-        let ok = inline_function(m, c, id, mut budget)
+        let ok = expand_inline(m, c, child, mut budget)
         let _ = ir.pop(mut budget.active)
         let child_cycle = budget.cycle_depth
         if ok {
@@ -2385,7 +2493,7 @@ fn inline_call(
             return false
         }
         // In MEM-30 step analysis, keep strict transitive rejection when a candidate fails.
-        if budget.steps {
+        if body.steps {
             budget.cycle_depth = saved_cycle
             return false
         }
@@ -2399,7 +2507,7 @@ fn inline_call(
     if mut_scoped {
         return false
     }
-    if !budget.steps {
+    if !body.steps {
         if budget.left <= 4 {
             budget.left = 0
             return false
@@ -2407,7 +2515,7 @@ fn inline_call(
         budget.left -= 4
     }
     budget.fails = true
-    inline_ordinary(m, c, id) || budget.lent && cell_operation(m, id)
+    inline_ordinary(m, c, id) || body.lent && cell_operation(m, id)
 }
 
 // A cell operation has no written body. Its call stands wherever its cell can be read.

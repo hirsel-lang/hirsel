@@ -29,6 +29,33 @@ fn file_hashes(m: source.syntax.Module, c: check.Checked, s: native.Session) -> 
     take out
 }
 
+type EmbeddedStamp: plain {
+    start: u64,
+    end: u64,
+    body: Option[u64],
+    name: Option[u64],
+}
+
+type StampSources {
+    paths: Map[u64, String],
+    embedded: Map[u64, EmbeddedStamp],
+    bytes: Bytes,
+}
+
+fn stamp_sources() -> StampSources {
+    StampSources(paths: map.new(), embedded: map.new(), bytes: [])
+}
+
+fn stamp_path(mut buf: Bytes, m: source.syntax.Module, i: u64, mut paths: Map[u64, String]) {
+    if let Some(path) = map.get(paths, i) {
+        put_sized_bytes(mut buf, string.as_bytes(path))
+    } else {
+        let path = check.unit_path(m, i)
+        put_sized_bytes(mut buf, string.as_bytes(path))
+        ir.map_insert(mut paths, i, take path)
+    }
+}
+
 // Compare file-relative positions. A change to an earlier file shifts every
 // token in the concatenated module without changing any of these positions.
 fn stamp_place(
@@ -36,16 +63,18 @@ fn stamp_place(
     m: source.syntax.Module,
     at: Option[u32],
     mut files: Map[u64, bool],
-) {
+    mut paths: Map[u64, String],
+) -> Option[u64] {
     let Some(offset) = at else {
         ir.put_word_le(mut buf, 0u64)
-        return
+        return None
     }
     let i = check.source_file(m, offset)
     ir.put_word_le(mut buf, 1u64)
-    put_sized_bytes(mut buf, string.as_bytes(check.unit_path(m, i)))
+    stamp_path(mut buf, m, i, mut paths)
     ir.put_word_le(mut buf, int.widen::[u32, u64](offset) - m.units[i].start)
     ir.map_insert(mut files, i, true)
+    Some(i)
 }
 
 fn stamp_body(
@@ -55,22 +84,47 @@ fn stamp_body(
     base: u64,
     embedded: bool,
     mut files: Map[u64, bool],
+    mut sources: StampSources,
 ) {
     let Some(i) = based_definition(c, base) else {
         ir.put_word_le(mut buf, 0u64)
         return
     }
-    ir.put_word_le(mut buf, 1u64)
-    stamp_place(mut buf, m, written_at(m, c, i), mut files)
+    // Within this image every embedding of i names the same body and declaration.
+    // The file order, like the call site that follows these bytes, belongs to the unit.
     if embedded {
-        if i < list.len(m.functions) {
-            put_sized_bytes(mut buf, string.as_bytes(check.def_path(m, i)))
-            let token = source.syntax.token(m, m.functions[i].name)
-            stamp_place(mut buf, m, Some(source.lex.span_of(token).start), mut files)
-        } else {
-            ir.put_word_le(mut buf, 0u64)
+        if let Some(old) = ir.map_get(sources.embedded, i) {
+            ir.put_bytes(mut buf, ir.slice_list(sources.bytes, old.start, old.end))
+            if let Some(file) = old.body {
+                ir.map_insert(mut files, file, true)
+            }
+            if let Some(file) = old.name {
+                ir.map_insert(mut files, file, true)
+            }
+            return
         }
     }
+    let start = list.len(buf)
+    ir.put_word_le(mut buf, 1u64)
+    let body = stamp_place(mut buf, m, written_at(m, c, i), mut files, mut sources.paths)
+    if !embedded {
+        return
+    }
+    let name = if i < list.len(m.functions) {
+        put_sized_bytes(mut buf, string.as_bytes(check.def_path(m, i)))
+        let token = source.syntax.token(m, m.functions[i].name)
+        stamp_place(mut buf, m, Some(source.lex.span_of(token).start), mut files, mut sources.paths)
+    } else {
+        ir.put_word_le(mut buf, 0u64)
+        None
+    }
+    let at = list.len(sources.bytes)
+    ir.put_bytes(mut sources.bytes, ir.slice_list(buf, start, list.len(buf)))
+    ir.map_insert(
+        mut sources.embedded,
+        i,
+        EmbeddedStamp(start: at, end: list.len(sources.bytes), body: body, name: name),
+    )
 }
 
 // A CU depends on its placed definitions and source rows, including the
@@ -85,6 +139,7 @@ fn unit_stamp(
     hashes: List[Bytes],
     generated: List[bool],
     parallel: bool,
+    mut sources: StampSources,
 ) -> Bytes {
     if option.is_none(native.cache_flags(s)) {
         return []
@@ -104,7 +159,8 @@ fn unit_stamp(
             let mut data: Bytes = []
             let mut used: Map[u64, bool] = map.new()
             let sites = ir.slice_list(row, n * w / workers, n * (w + 1) / workers)
-            stamp_sites(m, c, s, link, sites, runtime, mut data, mut used)
+            let mut local = stamp_sources()
+            stamp_sites(m, c, s, link, sites, runtime, mut data, mut used, mut local)
             for (i, _) in used {
                 ir.put_word_le(mut data, i)
             }
@@ -123,14 +179,14 @@ fn unit_stamp(
             }
         }
     } else {
-        stamp_sites(m, c, s, link, row, runtime, mut buf, mut files)
+        stamp_sites(m, c, s, link, row, runtime, mut buf, mut files, mut sources)
     }
     for (i, _) in files {
         ir.put_bytes(mut buf, hashes[i])
         if generated[i] {
             ir.put_word_le(mut buf, 0u64)
         } else {
-            put_sized_bytes(mut buf, string.as_bytes(check.unit_path(m, i)))
+            stamp_path(mut buf, m, i, mut sources.paths)
         }
     }
     sha256_bytes(buf)
@@ -145,6 +201,7 @@ fn stamp_sites(
     runtime: List[String],
     mut buf: Bytes,
     mut files: Map[u64, bool],
+    mut sources: StampSources,
 ) {
     for site in row {
         let item = view link.members[site.slot]
@@ -152,17 +209,17 @@ fn stamp_sites(
         let (take name, origin) = def_origin(m, c, s, runtime, d.symbol)
         ir.put_word_le(mut buf, d.extent)
         put_sized_bytes(mut buf, string.as_bytes(name))
-        stamp_place(mut buf, m, origin, mut files)
+        let _ = stamp_place(mut buf, m, origin, mut files, mut sources.paths)
         let src = view item.exec.source
         if d.symbol != item.header.origin || d.offset != 0 || src.base == 0 {
             ir.put_byte(mut buf, 0u8)
             continue
         }
         ir.put_byte(mut buf, 1u8)
-        stamp_body(mut buf, m, c, src.base, false, mut files)
+        stamp_body(mut buf, m, c, src.base, false, mut files, mut sources)
         ir.put_word_le(mut buf, list.len(src.inlined))
         for call in src.inlined {
-            stamp_body(mut buf, m, c, call.base, true, mut files)
+            stamp_body(mut buf, m, c, call.base, true, mut files, mut sources)
             ir.put_word_le(mut buf, call.call)
         }
         ir.put_word_le(mut buf, list.len(src.rows))

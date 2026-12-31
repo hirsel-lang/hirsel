@@ -551,6 +551,9 @@ fn few_read(read: u64, n: u64) -> bool {
 // Columns indexed by the same function numbers as Probes.bodies. The probe
 // pages already own the call edges and the individual contributions to read.
 pkg type SettledPlan: codec {
+    type_graph: Inline[u32, 8],
+    type_names: Map[u32, Inline[u32, 8]],
+    called: List[(u32, u32)],
     bindings: Map[u32, Inline[u32, 8]],
     headers: List[u64],
     widths: List[u64],
@@ -568,6 +571,22 @@ pkg type SettledPlan: codec {
     callbacks: Map[u32, List[check.CallbackVariant]],
 }
 
+fn name_plan_helpers(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut idx: check.LoweringIndex,
+    helpers: List[(u8, u32)],
+    from: u64,
+    mut names: Map[u32, Inline[u32, 8]],
+) {
+    for k in from .. list.len(helpers) {
+        let (action, t) = helpers[k]
+        if !is_fn_helper(action) && !map.contains(names, t) {
+            ir.map_insert(mut names, t, check.lowering_type_digest(m, c, mut idx, t))
+        }
+    }
+}
+
 pkg fn settle_plan(
     m: source.syntax.Module,
     c: check.Checked,
@@ -575,6 +594,13 @@ pkg fn settle_plan(
     probes: Probes,
     mut idx: check.LoweringIndex,
 ) -> SettledPlan {
+    let mut names = ir.dup(p.table_ids)
+    for (_, t) in c.called {
+        if !map.contains(names, t) {
+            ir.map_insert(mut names, t, check.lowering_type_digest(m, c, mut idx, t))
+        }
+    }
+    name_plan_helpers(m, c, mut idx, p.helpers, 0, mut names)
     let mut widths: List[u64] = list.with_capacity(list.len(p.header_counts))
     for i in 0u64 .. list.len(p.header_counts) {
         ir.push(
@@ -587,6 +613,9 @@ pkg fn settle_plan(
         )
     }
     SettledPlan(
+        type_graph: check.plan_type_graph(m, c, p.held_takes),
+        type_names: take names,
+        called: ir.dup(c.called),
         bindings: check.plan_bindings(m, c, probes.bodies, mut idx),
         headers: replace(mut p.header_counts, []),
         widths: take widths,
@@ -603,6 +632,63 @@ pkg fn settle_plan(
         helpers: replace(mut p.helpers, []),
         callbacks: replace(mut p.callbacks, map.new()),
     )
+}
+
+// A replay can intern extra types before a callable or helper. Preserve the
+// one-to-one numbering of every type retained by the plan, including finalizers.
+fn follow_plan_types(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut idx: check.LoweringIndex,
+    mut saved: SettledPlan,
+    graph: Inline[u32, 8],
+) -> Option[bool] {
+    if saved.type_graph == graph {
+        if saved.called != c.called {
+            return None
+        }
+        return Some(true)
+    }
+    let mut places: Map[u32, u32] = map.new()
+    let mut names: Map[u32, Inline[u32, 8]] = map.new()
+    for (old, key) in saved.type_names {
+        let t = if int.widen(old) < list.len(c.tys)
+            && check.lowering_type_digest(m, c, mut idx, old) == key {
+            old
+        } else {
+            check.resolve_type_id(m, c, mut idx, key)?
+        }
+        if map.contains(names, t) {
+            return None
+        }
+        ir.map_insert(mut places, old, t)
+        ir.map_insert(mut names, t, key)
+    }
+    for k in 0u64 .. list.len(saved.called) {
+        let (f, t) = saved.called[k]
+        if (f, map.get(places, t)?) != c.called[k] {
+            return None
+        }
+    }
+    for k in 0u64 .. list.len(saved.helpers) {
+        let (action, t) = saved.helpers[k]
+        if !is_fn_helper(action) {
+            saved.helpers[k].1 = map.get(places, t)?
+        }
+    }
+    let mut tables: Map[u32, Inline[u32, 8]] = map.new()
+    for (old, key) in saved.table_ids {
+        let t = map.get(places, old)?
+        if map.get(names, t)? != key {
+            return None
+        }
+        ir.map_insert(mut tables, t, key)
+    }
+    saved.table_ids = take tables
+    saved.called = ir.dup(c.called)
+    saved.type_names = take names
+    saved.type_graph = graph
+    Some(false)
 }
 
 fn same_read_row(m: source.syntax.Module, c: check.Checked, rows: BodyReads, i: u64) -> bool {
@@ -692,9 +778,10 @@ pkg fn resume_plan(
     mut saved: SettledPlan,
     addressing: Addressing,
     check_all: bool,
-) -> Option[(Program, check.LoweringIndex)] {
+) -> Option[(Program, check.LoweringIndex, bool)] {
     let n = list.len(c.signatures)
-    if list.len(saved.headers) != n
+    if list.len(saved.called) != list.len(c.called)
+        || list.len(saved.headers) != n
         || list.len(saved.views) != n
         || list.len(saved.widths) != n
         || list.len(saved.known) != n
@@ -715,6 +802,8 @@ pkg fn resume_plan(
         return None
     }
     check.index_literal_sites(c, mut idx)
+    let graph = check.plan_type_graph(m, c, p.held_takes)
+    let same_types = follow_plan_types(m, c, mut idx, mut saved, graph)?
     let locals = list.len(c.local_ty)
     ir.fill(mut p.positions, locals, 0)
     ir.fill(mut p.need, list.len(c.tys), 0u8)
@@ -782,7 +871,18 @@ pkg fn resume_plan(
             return None
         }
     }
-    Some((take p, take idx))
+    Some((take p, take idx, same_types))
+}
+
+pkg fn extend_plan_helpers(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut idx: check.LoweringIndex,
+    helpers: List[(u8, u32)],
+    mut saved: SettledPlan,
+) {
+    name_plan_helpers(m, c, mut idx, helpers, list.len(saved.helpers), mut saved.type_names)
+    saved.helpers = ir.dup(helpers)
 }
 
 pkg fn return_plan(mut p: Program, mut saved: SettledPlan) {

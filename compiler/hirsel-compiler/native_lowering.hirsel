@@ -231,6 +231,12 @@ fn matched_fn_places(cur_names: List[Digest], old_names: List[Digest]) -> (List[
     (take new_to_old, take old_to_new)
 }
 
+fn fact_slots_fit(saved: SavedFacts, m: source.syntax.Module, c: check.Checked) -> bool {
+    list.len(saved.const_ids) <= list.len(m.constants) * 2 + 64
+        && list.len(saved.target_tys) <= list.len(c.tys) * 2 + 256
+        && list.len(saved.held_ids) <= list.len(c.tys) + 64
+}
+
 fn init_fact_cache(
     s: Session,
     m: source.syntax.Module,
@@ -320,11 +326,7 @@ fn init_fact_cache(
     // A fixed limit forced large programs to decode every proof on every edit.
     // Another program's table holds values that are not this program's, and a saved plan with one
     // of those is refused by every later build.
-    let preserve_fact_slots = same_layout
-        && !s.inputs.lent
-        && list.len(saved.const_ids) <= list.len(m.constants) * 2 + 64
-        && list.len(saved.target_tys) <= list.len(c.tys) * 2 + 256
-        && list.len(saved.held_ids) <= list.len(c.tys) + 64
+    let preserve_fact_slots = same_layout && !s.inputs.lent && fact_slots_fit(saved, m, c)
     let mut next_facts = no_saved_facts()
     if eligible {
         next_facts.nf = nf
@@ -2713,6 +2715,7 @@ type DeltaBody {
 type DeltaWork {
     base: Digest,
     plan: LoweringPlanSummary,
+    targets: List[u32],
     edited: List[u64],
     // The edited bodies that others hold, with their new digests.
     embeds: List[(u64, u8, Digest)],
@@ -2727,7 +2730,7 @@ type DeltaWork {
 // Preserve the interned outside table only if the new lowering reads the
 // very same slots. A change to a constant, target set or helper takes the
 // normal validation path.
-fn same_outside(facts: SavedFacts, old: FnDiscovery, core: lower.Core) -> bool {
+fn same_outside(facts: SavedFacts, targets: List[u32], old: FnDiscovery, core: lower.Core) -> bool {
     if core.outside_flags & lower.OUTSIDE_UNCACHEABLE != 0
         || (core.outside_flags & lower.OUTSIDE_READS_POOL != 0) != (old.pool_digest != None)
         || list.len(old.outside) != list.len(core.outside) {
@@ -2752,8 +2755,8 @@ fn same_outside(facts: SavedFacts, old: FnDiscovery, core: lower.Core) -> bool {
             if slot >= list.len(facts.target_tys) {
                 return false
             }
-            let (ty, _, literals, whole) = facts.target_tys[slot]
-            if whole || ty != read.slot / 2 || literals != (read.slot & 1 != 0) {
+            let (_, _, literals, whole) = facts.target_tys[slot]
+            if whole || targets[slot] != read.slot / 2 || literals != (read.slot & 1 != 0) {
                 return false
             }
         } else if read.slot != was.slot {
@@ -2828,6 +2831,7 @@ fn prepare_delta_body(
     m: source.syntax.Module,
     c: check.Checked,
     inputs: Inputs,
+    targets: List[u32],
     batch: Batch,
     base: check.LoweringBase,
     i: u64,
@@ -2856,7 +2860,7 @@ fn prepare_delta_body(
     }
     if proof.base != body_base(base, core.outside_flags)
         || lower.has_needed_bodies(p.needed_bodies)
-        || !same_outside(inputs.facts, proof, core)
+        || !same_outside(inputs.facts, targets, proof, core)
         || option.is_some(view proof.site) != !list.is_empty(core.body.sites) {
         return None
     }
@@ -3131,12 +3135,7 @@ fn delta_walk(
 }
 
 // Puts the rows of `plan` in the order of `walk` and adds one for each new helper.
-fn follow_walk(
-    mut plan: LoweringPlanSummary,
-    walk: List[u32],
-    dirty: Map[u32, DeltaBody],
-    helpers: List[(u8, u32)],
-) -> bool {
+fn follow_walk(mut plan: LoweringPlanSummary, walk: List[u32], dirty: Map[u32, DeltaBody]) -> bool {
     let mut rows: Map[u32, PlannedMember] = map.new()
     for take row in replace(mut plan.order, []) {
         ir.map_insert(mut rows, row.id, take row)
@@ -3149,9 +3148,9 @@ fn follow_walk(
         let Some(body) = view map.get(dirty, id) else {
             return false
         }
-        if let HelperProof(HelperKey(action: action, ty: ty), proof) = view body.proof {
+        if let HelperProof(HelperKey(action: action, ..), proof) = view body.proof {
             if !lower.is_dispatch_helper(action) {
-                ir.map_insert(mut plan.helper_keys, id, (ty, proof.own_key))
+                ir.map_insert(mut plan.helper_keys, id, proof.own_key)
             }
         }
         ir.push(
@@ -3167,7 +3166,6 @@ fn follow_walk(
             ),
         )
     }
-    plan.columns.helpers = ir.dup(helpers)
     plan.image = []
     plan.linked = None
     map.is_empty(rows)
@@ -3341,8 +3339,8 @@ fn delta_columns(
         || facts.around_all != c.around.all
         || facts.files != c.around.files
         || list.len(facts.unit_names) != list.len(m.units)
-        || held.types_count != list.len(c.tys)
-        || held.called != c.called
+        || !fact_slots_fit(facts, m, c)
+        || list.len(facts.target_tys) != list.len(facts.target_vals)
         || held.numbers != c.numbers
         || held.sources != c.source_numbers.numbers
         || held.task_offset != c.task_offset {
@@ -3394,6 +3392,7 @@ fn delta_columns(
     let (
         mut p,
         mut idx,
+        same_types,
     ) = lower.resume_plan(
         m,
         c,
@@ -3436,12 +3435,6 @@ fn delta_columns(
         || check.arc_payloads_key(m, c, mut idx) != facts.arc_payloads {
         return None
     }
-    let same_types = check.plan_type_graph(m, c, p.held_takes) == plan.type_graph
-    for (ty, key) in p.table_ids {
-        if !same_types && check.lowering_type_digest(m, c, mut idx, ty) != key {
-            return None
-        }
-    }
     for k in 0u64 .. list.len(facts.const_ids) {
         let id: u64 = int.widen(facts.const_raws[k])
         if check.const_canonical_id(m, mut idx, id)? != facts.const_ids[k]
@@ -3455,12 +3448,14 @@ fn delta_columns(
             return None
         }
     }
+    let mut targets: List[u32] = list.with_capacity(list.len(facts.target_tys))
     for k in 0u64 .. list.len(facts.target_tys) {
-        let (ft, digest, literals, whole) = facts.target_tys[k]
-        if check.lowering_type_digest(m, c, mut idx, ft) != digest
-            || check.targets_key(m, c, idx, ft, literals, whole) != facts.target_vals[k] {
+        let (hint, digest, literals, whole) = facts.target_tys[k]
+        let ft = check.resolve_callable_type(m, c, mut idx, hint, digest)?
+        if check.targets_key(m, c, idx, ft, literals, whole) != facts.target_vals[k] {
             return None
         }
+        ir.push(mut targets, ft)
     }
     follow_literals(c, mut idx, mut plan)
     let mut embeds: List[(u64, u8, Digest)] = []
@@ -3579,7 +3574,7 @@ fn delta_columns(
     for i in replayed {
         let Some(
             take body,
-        ) = prepare_delta_body(m, c, s.inputs, batch, base, i, mut p, mut idx) else {
+        ) = prepare_delta_body(m, c, s.inputs, targets, batch, base, i, mut p, mut idx) else {
             refused = !lower.has_needed_bodies(p.needed_bodies)
             return None
         }
@@ -3594,9 +3589,12 @@ fn delta_columns(
             refused = !lower.has_needed_bodies(p.needed_bodies)
             return None
         }
-        if !list.is_empty(walk) && !follow_walk(mut plan, walk, dirty, p.helpers) {
-            refused = true
-            return None
+        if !list.is_empty(walk) {
+            if !follow_walk(mut plan, walk, dirty) {
+                refused = true
+                return None
+            }
+            lower.extend_plan_helpers(m, c, mut idx, p.helpers, mut plan.columns)
         }
     }
     lap(mut at, mut spans.lower)
@@ -3666,7 +3664,7 @@ fn delta_columns(
                 }
             } else if !lower.is_finalizer_helper(action) && !lower.is_fn_helper(action) {
                 let (ty, own) = if same_types && !lower.is_dispatch_helper(action) {
-                    map.get(plan.helper_keys, row.id)?
+                    (map.get(plan.columns.type_names, arg)?, map.get(plan.helper_keys, row.id)?)
                 } else {
                     (
                         check.lowering_type_digest(m, c, mut idx, arg),
@@ -3750,6 +3748,7 @@ fn delta_columns(
     let work = DeltaWork(
         base: base.shared,
         plan: take plan,
+        targets: take targets,
         edited: take changed,
         embeds: take embeds,
         dirty: take dirty,
@@ -4078,6 +4077,7 @@ fn compile_delta(
     let DeltaWork(
         base: base,
         plan: mut plan,
+        targets: take targets,
         edited: take edited,
         embeds: take embeds,
         dirty: mut dirty,
@@ -4264,6 +4264,9 @@ fn compile_delta(
         stage_lap(timed, mut st_at, mut batch.marks.stages.assemble_ns)
     }
     batch.next.facts = replace(mut s.inputs.facts, no_saved_facts())
+    for k in 0u64 .. list.len(targets) {
+        batch.next.facts.target_tys[k].0 = targets[k]
+    }
     batch.next.probes = replace(mut s.inputs.probes, lower.probes())
     batch.next.proofs = replace(mut s.inputs.proofs, map.new())
     batch.next.fn_proofs = replace(mut s.inputs.fn_proofs, [])
