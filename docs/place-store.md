@@ -135,7 +135,7 @@ A projector keeps derived tables current with a source `Table[K, V]`, either `Lo
 
 ### Live Runner queries
 
-Runner queries run inside `store.look` and return `runner.Answer[R]` with up to 16 covers across all registered **slots** before merging.
+Runner queries run inside `store.look` and return `runner.Answer[R]` with up to the activated `place.cover_max` covers across all registered **slots** before merging. The setting defaults to 16. The limit applies while each cover constructor appends a span, so the N+1st span returns `Error(Limit(Key))` and leaves the first N spans unchanged.
 
 - Register each covered table with `runner.table_slot("notes", code.describe(note_table))?` (or `runner.slot` for multi-slot queries) and pass the slots to `runner.query` / `runner.query_as`.
 - Inside the query body, `runner.table_answer("notes", tables.notes, Unbounded, Unbounded)` is shorthand for returning `()` plus one `runner.cover` span over `"notes"`.
