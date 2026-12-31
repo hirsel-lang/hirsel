@@ -1,0 +1,323 @@
+// Fixed-layout trading/settlement kernel derived from
+// modern-systems-benchmark @ 5edbfc33b3a870807c45bbb24de893d303fda365.
+// This implementation keeps the independent order-book and ledger oracle in Hirsel.
+const SYMBOLS: u64 = 8
+const LEVELS: u64 = 256
+const USERS: u64 = 255
+const ACCOUNTS: u64 = 256
+const FEE: u64 = 255
+const TOTAL: u64 = 2048
+const INITIAL_CASH: i64 = 1000000000
+const INITIAL_POS: i64 = 1000000
+const FEE_DIV: u64 = 1000
+const PRIME: u64 = 1099511628211
+const OFFSET: u64 = 14695981039346656037
+
+type Order {
+    meta: u64,
+    qty: u64,
+    hold: u64,
+    prev: i64,
+    next: i64,
+    active: bool,
+}
+
+type Book {
+    orders: List[Order],
+    bid_head: Inline[i64, 2048],
+    bid_tail: Inline[i64, 2048],
+    ask_head: Inline[i64, 2048],
+    ask_tail: Inline[i64, 2048],
+    bid_bits: Inline[u64, 32],
+    ask_bits: Inline[u64, 32],
+    best_bid: Inline[i64, 8],
+    best_ask: Inline[i64, 8],
+    cash: Inline[i64, 256],
+    cash_hold: Inline[i64, 256],
+    pos: Inline[i64, 2048],
+    pos_hold: Inline[i64, 2048],
+    accepted: u64,
+    rejected: u64,
+    fills: u64,
+    cancelled: u64,
+    replaced: u64,
+    stp: u64,
+    volume: u64,
+    notional: u64,
+    fees: u64,
+    md: u64,
+    hash: u64,
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    int.wrapping_mul(h ^ x, PRIME)
+}
+
+fn price(sym: u64, level: u64) -> u64 {
+    100000u64 + sym * 10000u64 + level
+}
+
+fn meta(sym: u64, side: u64, level: u64, acct: u64) -> u64 {
+    sym | (side << 3) | (level << 4) | (acct << 12)
+}
+
+fn m_sym(x: u64) -> u64 { x & 7u64 }
+fn m_side(x: u64) -> u64 { (x >> 3) & 1u64 }
+fn m_level(x: u64) -> u64 { (x >> 4) & 255u64 }
+fn m_acct(x: u64) -> u64 { x >> 12 }
+
+fn bit(level: u64) -> u64 { 1u64 << int.truncate(level & 63u64) }
+fn slot(sym: u64, level: u64) -> u64 { sym * LEVELS + level }
+fn bit_slot(sym: u64, level: u64) -> u64 { sym * 4u64 + (level >> 6) }
+
+fn set_bit(mut b: Book, side: u64, sym: u64, level: u64) {
+    let at = bit_slot(sym, level)
+    if side == 0 { b.bid_bits[at] |= bit(level) } else { b.ask_bits[at] |= bit(level) }
+}
+fn clear_bit(mut b: Book, side: u64, sym: u64, level: u64) {
+    let at = bit_slot(sym, level)
+    if side == 0 { b.bid_bits[at] &= ~bit(level) } else { b.ask_bits[at] &= ~bit(level) }
+}
+
+fn next_ask(b: Book, sym: u64, level: i64) -> i64 {
+    let mut p: u64 = int.narrow::[i64, u64](level + 1)
+    while p < LEVELS {
+        let at = bit_slot(sym, p)
+        if b.ask_bits[at] & bit(p) != 0 { return int.narrow::[u64, i64](p) }
+        p += 1
+    }
+    256
+}
+fn next_bid(b: Book, sym: u64, level: i64) -> i64 {
+    let mut p = level - 1
+    while p >= 0 {
+        let up: u64 = int.narrow::[i64, u64](p)
+        let at = bit_slot(sym, up)
+        if b.bid_bits[at] & bit(up) != 0 { return p }
+        p -= 1
+    }
+    -1
+}
+
+fn remove_book(mut b: Book, id: u64) {
+    let o = b.orders[id]
+    let sym = m_sym(o.meta)
+    let side = m_side(o.meta)
+    let level = m_level(o.meta)
+    let at = slot(sym, level)
+    if side == 0 {
+        if o.prev < 0 { b.bid_head[at] = o.next } else { b.orders[int.narrow::[i64, u64](o.prev)].next = o.next }
+        if o.next < 0 { b.bid_tail[at] = o.prev } else { b.orders[int.narrow::[i64, u64](o.next)].prev = o.prev }
+        if b.bid_head[at] < 0 {
+            clear_bit(mut b, 0, sym, level)
+            if b.best_bid[sym] == int.narrow::[u64, i64](level) { b.best_bid[sym] = next_bid(b, sym, b.best_bid[sym]) }
+        }
+    } else {
+        if o.prev < 0 { b.ask_head[at] = o.next } else { b.orders[int.narrow::[i64, u64](o.prev)].next = o.next }
+        if o.next < 0 { b.ask_tail[at] = o.prev } else { b.orders[int.narrow::[i64, u64](o.next)].prev = o.prev }
+        if b.ask_head[at] < 0 {
+            clear_bit(mut b, 1, sym, level)
+            if b.best_ask[sym] == int.narrow::[u64, i64](level) { b.best_ask[sym] = next_ask(b, sym, b.best_ask[sym]) }
+        }
+    }
+    b.orders[id].active = false
+}
+
+fn rest(mut b: Book, id: u64, sym: u64, side: u64, level: u64, qty: u64) {
+    let at = slot(sym, level)
+    let old = if side == 0 { b.bid_tail[at] } else { b.ask_tail[at] }
+    b.orders[id].qty = qty
+    b.orders[id].active = true
+    b.orders[id].prev = old
+    b.orders[id].next = -1
+    if side == 0 {
+        if old < 0 { b.bid_head[at] = int.narrow::[u64, i64](id) } else { b.orders[int.narrow::[i64, u64](old)].next = int.narrow::[u64, i64](id) }
+        b.bid_tail[at] = int.narrow::[u64, i64](id)
+        set_bit(mut b, 0, sym, level)
+        if b.best_bid[sym] < int.narrow::[u64, i64](level) { b.best_bid[sym] = int.narrow::[u64, i64](level) }
+    } else {
+        if old < 0 { b.ask_head[at] = int.narrow::[u64, i64](id) } else { b.orders[int.narrow::[i64, u64](old)].next = int.narrow::[u64, i64](id) }
+        b.ask_tail[at] = int.narrow::[u64, i64](id)
+        set_bit(mut b, 1, sym, level)
+        if b.best_ask[sym] > int.narrow::[u64, i64](level) { b.best_ask[sym] = int.narrow::[u64, i64](level) }
+    }
+}
+
+fn release(mut b: Book, id: u64) {
+    let o = b.orders[id]
+    let sym = m_sym(o.meta)
+    let side = m_side(o.meta)
+    let acct = m_acct(o.meta)
+    if side == 0 {
+        if o.hold > 0 {
+            b.cash[acct] += int.narrow::[u64, i64](o.hold)
+            b.cash_hold[acct] -= int.narrow::[u64, i64](o.hold)
+            b.orders[id].hold = 0
+        }
+    } else if o.qty > 0 {
+        let at = acct * SYMBOLS + sym
+        b.pos[at] += int.narrow::[u64, i64](o.qty)
+        b.pos_hold[at] -= int.narrow::[u64, i64](o.qty)
+    }
+    b.orders[id].qty = 0
+}
+
+fn reject(mut b: Book, reason: u64) {
+    b.rejected += 1
+    b.hash = mix(b.hash, 1)
+    b.hash = mix(b.hash, reason)
+}
+
+fn match_order(mut b: Book, id: u64, sym: u64, side: u64, acct: u64, limit: i64, qty: u64) -> u64 {
+    let base = sym * LEVELS
+    let mut left = qty
+    while left > 0 {
+        let lvl = if side == 0 { b.best_ask[sym] } else { b.best_bid[sym] }
+        if side == 0 {
+            if lvl >= 256 || lvl > limit { break }
+        } else if lvl < 0 || lvl < limit { break }
+        let at = base + int.narrow::[i64, u64](lvl)
+        let k = if side == 0 { b.ask_head[at] } else { b.bid_head[at] }
+        if k < 0 { break }
+        let kid = int.narrow::[i64, u64](k)
+        let ko = b.orders[kid]
+        let kacct = m_acct(ko.meta)
+        if kacct == acct {
+            let rem = ko.qty
+            release(mut b, kid)
+            remove_book(mut b, kid)
+            b.stp += 1
+            b.hash = mix(b.hash, 7); b.hash = mix(b.hash, kid); b.hash = mix(b.hash, rem)
+            continue
+        }
+        let fill = if left < ko.qty { left } else { ko.qty }
+        let nt = fill * price(sym, int.narrow::[i64, u64](lvl))
+        let fee = nt / FEE_DIV
+        let total = nt + fee
+        let buyer = if side == 0 { acct } else { kacct }
+        let seller = if side == 0 { kacct } else { acct }
+        let hold_id = if side == 0 { id } else { kid }
+        b.orders[hold_id].hold -= total
+        b.cash_hold[buyer] -= int.narrow::[u64, i64](total)
+        b.cash[seller] += int.narrow::[u64, i64](nt)
+        b.cash[FEE] += int.narrow::[u64, i64](fee)
+        let ps = seller * SYMBOLS + sym
+        let pb = buyer * SYMBOLS + sym
+        b.pos_hold[ps] -= int.narrow::[u64, i64](fill)
+        b.pos[pb] += int.narrow::[u64, i64](fill)
+        b.fills += 1; b.volume += fill; b.notional += nt; b.fees += fee
+        b.hash = mix(b.hash, 8); b.hash = mix(b.hash, kid); b.hash = mix(b.hash, price(sym, int.narrow::[i64, u64](lvl)))
+        b.hash = mix(b.hash, fill); b.hash = mix(b.hash, nt); b.hash = mix(b.hash, fee); b.hash = mix(b.hash, buyer); b.hash = mix(b.hash, seller)
+        left -= fill
+        b.orders[kid].qty = ko.qty - fill
+        if b.orders[kid].qty == 0 {
+            if m_side(ko.meta) == 0 && b.orders[kid].hold > 0 {
+                let hd = b.orders[kid].hold
+                b.cash[kacct] += int.narrow::[u64, i64](hd)
+                b.cash_hold[kacct] -= int.narrow::[u64, i64](hd)
+                b.orders[kid].hold = 0
+            }
+            remove_book(mut b, kid)
+        }
+    }
+    b.orders[id].qty = left
+    left
+}
+
+fn empty(n: u64) -> Book {
+    let mut orders: List[Order] = list.with_capacity(n)
+    list.fill(mut orders, n, Order(meta: 0, qty: 0, hold: 0, prev: -1, next: -1, active: false))
+    let mut cash: Inline[i64, 256] = [0; 256]
+    let mut cash_hold: Inline[i64, 256] = [0; 256]
+    let mut pos: Inline[i64, 2048] = [0; 2048]
+    let pos_hold: Inline[i64, 2048] = [0; 2048]
+    for a in 0u64 .. USERS { cash[a] = INITIAL_CASH; for s in 0u64 .. SYMBOLS { pos[a * SYMBOLS + s] = INITIAL_POS } }
+    Book(orders: take orders, bid_head: [-1; 2048], bid_tail: [-1; 2048], ask_head: [-1; 2048], ask_tail: [-1; 2048], bid_bits: [0; 32], ask_bits: [0; 32], best_bid: [-1; 8], best_ask: [256; 8], cash, cash_hold, pos, pos_hold, accepted: 0, rejected: 0, fills: 0, cancelled: 0, replaced: 0, stp: 0, volume: 0, notional: 0, fees: 0, md: OFFSET, hash: OFFSET)
+}
+
+fn target(i: u64) -> i64 {
+    if i == 0 { -1 } else { int.narrow::[u64, i64](((i * 1664525u64 + 1013904223u64) >> 16) % i) }
+}
+
+fn run(take b: Book, n: u64) -> Book {
+    for i in 0u64 .. n {
+        let h0 = int.wrapping_add(int.wrapping_mul(i, 2654435761u64), 1013904223u64)
+        let kind = (h0 >> 16) % 100
+        let sym = ((int.wrapping_add(int.wrapping_mul(i, 2246822519u64), 37u64)) >> 16) % SYMBOLS
+        let side = i & 1u64
+        let qty = 1u64 + h0 % 1000u64
+        let level = ((int.wrapping_add(int.wrapping_mul(i, 1103515245u64), 12345u64)) >> 16) % LEVELS
+        let acct = ((int.wrapping_add(int.wrapping_mul(i, 3266489917u64), 17u64)) >> 16) % USERS
+        let symside = sym * 2u64 + side
+        let p = price(sym, level)
+        let id = i
+        if kind < 55 {
+            let req = p * qty + (p * qty) / FEE_DIV
+            let ok = if side == 0 { b.cash[acct] >= int.narrow::[u64, i64](req) } else { b.pos[acct * SYMBOLS + sym] >= int.narrow::[u64, i64](qty) }
+            if !ok { reject(mut b, 5) } else {
+                if side == 0 { b.cash[acct] -= int.narrow::[u64, i64](req); b.cash_hold[acct] += int.narrow::[u64, i64](req); b.orders[id].hold = req } else { b.pos[acct * SYMBOLS + sym] -= int.narrow::[u64, i64](qty); b.pos_hold[acct * SYMBOLS + sym] += int.narrow::[u64, i64](qty) }
+                b.orders[id].meta = meta(sym, side, level, acct); b.orders[id].qty = qty; b.accepted += 1
+                b.hash = mix(b.hash, 2); b.hash = mix(b.hash, id); b.hash = mix(b.hash, p); b.hash = mix(b.hash, qty); b.hash = mix(b.hash, acct); b.hash = mix(b.hash, symside)
+                let rem = match_order(mut b, id, sym, side, acct, int.narrow::[u64, i64](level), qty)
+                if rem > 0 { rest(mut b, id, sym, side, level, rem) } else { release(mut b, id) }
+            }
+        } else if kind < 65 {
+            let req = price(sym, 255) * qty + (price(sym, 255) * qty) / FEE_DIV
+            let ok = if side == 0 { b.cash[acct] >= int.narrow::[u64, i64](req) } else { b.pos[acct * SYMBOLS + sym] >= int.narrow::[u64, i64](qty) }
+            if !ok { reject(mut b, 5) } else {
+                if side == 0 { b.cash[acct] -= int.narrow::[u64, i64](req); b.cash_hold[acct] += int.narrow::[u64, i64](req); b.orders[id].hold = req } else { b.pos[acct * SYMBOLS + sym] -= int.narrow::[u64, i64](qty); b.pos_hold[acct * SYMBOLS + sym] += int.narrow::[u64, i64](qty) }
+                b.orders[id].meta = meta(sym, side, level, acct); b.orders[id].qty = qty; b.accepted += 1
+                b.hash = mix(b.hash, 3); b.hash = mix(b.hash, id); b.hash = mix(b.hash, qty); b.hash = mix(b.hash, symside)
+                let rem = match_order(mut b, id, sym, side, acct, if side == 0 { 256 } else { -1 }, qty)
+                if rem > 0 { b.hash = mix(b.hash, 9); b.hash = mix(b.hash, id); b.hash = mix(b.hash, rem) }
+                release(mut b, id)
+            }
+        } else if kind < 80 {
+            let t = target(i)
+            if t < 0 || !b.orders[int.narrow::[i64, u64](t)].active { reject(mut b, 2) } else { let j = int.narrow::[i64, u64](t); let o = b.orders[j]; let oldq = o.qty; let op = price(m_sym(o.meta), m_level(o.meta)); release(mut b, j); remove_book(mut b, j); b.cancelled += 1; b.hash = mix(b.hash, 6); b.hash = mix(b.hash, j); b.hash = mix(b.hash, oldq); b.hash = mix(b.hash, op) }
+        } else if kind < 90 {
+            let t = target(i)
+            if t < 0 || !b.orders[int.narrow::[i64, u64](t)].active { reject(mut b, 3) } else {
+                let j = int.narrow::[i64, u64](t); let o = b.orders[j]; let ts = m_sym(o.meta); let td = m_side(o.meta); let ta = m_acct(o.meta); let oldq = o.qty; let oldh = o.hold; let np = price(ts, level); let req = np * qty + (np * qty) / FEE_DIV
+                let ok = if td == 0 { b.cash[ta] + int.narrow::[u64, i64](oldh) >= int.narrow::[u64, i64](req) } else { b.pos[ta * SYMBOLS + ts] + int.narrow::[u64, i64](oldq) >= int.narrow::[u64, i64](qty) }
+                if !ok { reject(mut b, 4) } else { release(mut b, j); remove_book(mut b, j); if td == 0 { b.cash[ta] -= int.narrow::[u64, i64](req); b.cash_hold[ta] += int.narrow::[u64, i64](req); b.orders[j].hold = req } else { b.pos[ta * SYMBOLS + ts] -= int.narrow::[u64, i64](qty); b.pos_hold[ta * SYMBOLS + ts] += int.narrow::[u64, i64](qty) }; b.orders[j].meta = meta(ts, td, level, ta); b.orders[j].qty = qty; b.replaced += 1; b.hash = mix(b.hash, 5); b.hash = mix(b.hash, j); b.hash = mix(b.hash, np); b.hash = mix(b.hash, qty); let rem = match_order(mut b, j, ts, td, ta, int.narrow::[u64, i64](level), qty); if rem > 0 { rest(mut b, j, ts, td, level, rem) } else { release(mut b, j) } }
+            }
+        } else if kind < 95 {
+            let req = p * qty + (p * qty) / FEE_DIV
+            let ok = if side == 0 { b.cash[acct] >= int.narrow::[u64, i64](req) } else { b.pos[acct * SYMBOLS + sym] >= int.narrow::[u64, i64](qty) }
+            if !ok { reject(mut b, 5) } else { if side == 0 { b.cash[acct] -= int.narrow::[u64, i64](req); b.cash_hold[acct] += int.narrow::[u64, i64](req); b.orders[id].hold = req } else { b.pos[acct * SYMBOLS + sym] -= int.narrow::[u64, i64](qty); b.pos_hold[acct * SYMBOLS + sym] += int.narrow::[u64, i64](qty) }; b.orders[id].meta = meta(sym, side, level, acct); b.orders[id].qty = qty; b.accepted += 1; b.hash = mix(b.hash, 4); b.hash = mix(b.hash, id); b.hash = mix(b.hash, p); b.hash = mix(b.hash, qty); b.hash = mix(b.hash, acct); b.hash = mix(b.hash, symside); let rem = match_order(mut b, id, sym, side, acct, int.narrow::[u64, i64](level), qty); if rem > 0 { b.hash = mix(b.hash, 9); b.hash = mix(b.hash, id); b.hash = mix(b.hash, rem) }; release(mut b, id) }
+        } else { reject(mut b, 1) }
+        b.md = mix(b.md, sym + 1); b.md = mix(b.md, int.narrow::[i64, u64](b.best_bid[sym] + 1)); b.md = mix(b.md, int.narrow::[i64, u64](b.best_ask[sym]))
+    }
+    b
+}
+
+fn ledger_hash(b: Book) -> u64 {
+    let mut h = OFFSET
+    for a in 0u64 .. ACCOUNTS { h = mix(h, int.narrow::[i64, u64](b.cash[a])); h = mix(h, int.narrow::[i64, u64](b.cash_hold[a])); for s in 0u64 .. SYMBOLS { let at = a * SYMBOLS + s; h = mix(h, int.narrow::[i64, u64](b.pos[at])); h = mix(h, int.narrow::[i64, u64](b.pos_hold[at])) } }
+    h
+}
+fn book_hash(b: Book) -> u64 {
+    let mut h = OFFSET
+    for i in 0u64 .. list.len(b.orders) { if b.orders[i].active { h = mix(h, i); h = mix(h, b.orders[i].meta); h = mix(h, b.orders[i].qty); h = mix(h, b.orders[i].hold) } }
+    h
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let text = match args.get(argv, at) { Some(x) => clone(x), None => "1000000" }
+    let n: u64 = int.parse(text) ?=> |_| "bad N"
+    Ok(n)
+}
+fn word(argv: Args, at: u64) -> String { match args.get(argv, at) { Some(x) => clone(x), None => "" } }
+
+pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), String] {
+    if word(argv, 0) != "atomic" { return Error("expected atomic") }
+    let n = number(argv, 1)?
+    let start = host.mono_ns(clock)
+    let mut initial = empty(n)
+    let b = run(take initial, n)
+    let ns = host.mono_ns(clock) - start
+    let text = "{\"op\":\"atomic\",\"messages\":\(n),\"accepted\":\(b.accepted),\"rejected\":\(b.rejected),\"fills\":\(b.fills),\"cancelled\":\(b.cancelled),\"replaced\":\(b.replaced),\"stp\":\(b.stp),\"volume\":\(b.volume),\"notional\":\(b.notional),\"fees\":\(b.fees),\"md\":\(b.md),\"ledger\":\(ledger_hash(b)),\"book\":\(book_hash(b)),\"checksum\":\(b.hash),\"work\":\(n),\"kernel_ns\":\(ns)}\n"
+    stdout.write(out, text) ?=> |_| "write failed"
+    Ok(())
+}
