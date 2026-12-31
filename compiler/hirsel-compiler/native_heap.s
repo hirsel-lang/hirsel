@@ -108,11 +108,17 @@
     movups xmm1, [\source + 16]
     movups [\destination], xmm0
     movups [\destination + 16], xmm1
-    add \source, 32
-    add \destination, 32
-    sub \count, 32
+    movups xmm0, [\source + 32]
+    movups xmm1, [\source + 48]
+    movups [\destination + 32], xmm0
+    movups [\destination + 48], xmm1
+    add \source, 64
+    add \destination, 64
+    sub \count, 64
     cmp \count, 64
     ja .Lcopy_more\@
+    cmp \count, 32
+    jb .Lcopy_last\@
 .Lcopy_tail\@:
     movups xmm0, [\source]
     movups xmm1, [\source + 16]
@@ -120,6 +126,7 @@
     movups [\destination + 16], xmm1
     cmp \count, 32
     je .Lcopy_done\@
+.Lcopy_last\@:
     lea r10, [\source + \count - 32]
     movups xmm0, [r10]
     movups xmm1, [r10 + 16]
@@ -664,6 +671,30 @@
     mov [\head], rdx
 .endm
 
+# Dispatch initializes the worker epoch with its complete owner tag.
+.macro commit_block charge, class
+    or \class, [rdi + EPOCH - STATE]
+    mov [rax], \class
+    mov [rax + 8], \charge
+    add rax, 16
+    mov [rdi + 24], r11
+.endm
+
+.macro trim_cache
+    mov rdx, [rdi + CACHE]
+    test rdx, rdx
+    je .Lallocated\@
+    cache_room rdi, r10, rcx
+    cmp [rdi + CACHE + 8], r10
+    jbe .Lallocated\@
+    mov r8, rdi
+    mov r10, rax
+    flush_cache
+    mov rdi, r8
+    mov rax, r10
+.Lallocated\@:
+.endm
+
 # rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
 # zero=2 clears it if bits 32 and up of the caller's alignment at [rsp + 16] ask for that.
@@ -973,25 +1004,9 @@
     add r11, \charge
     mov r9d, DIRECT_CLASS
 .Lcommit\@:
-    # Dispatch initializes the worker epoch with its complete owner tag.
-    or r9, [rdi + EPOCH - STATE]
-    mov [rax], r9
-    mov [rax + 8], \charge
-    add rax, 16
-    mov [rdi + 24], r11
+    commit_block \charge, r9
     observe rax, rsi, r9, \caller
-    mov rdx, [rdi + CACHE]
-    test rdx, rdx
-    je .Lallocated\@
-    cache_room rdi, r10, rcx
-    cmp [rdi + CACHE + 8], r10
-    jbe .Lallocated\@
-    mov r8, rdi
-    mov r10, rax
-    flush_cache
-    mov rdi, r8
-    mov rax, r10
-.Lallocated\@:
+    trim_cache
 .endm
 
 # rdx is the count at FREED and r11 the state. The heap must hold 1 << \times times its charge.
@@ -1956,77 +1971,30 @@
     sub \dst, 4
 .endm
 
-.section .text.list_one_block,"ax"
-    # list_one_block(stride=rdi, count=rsi, logical=rdx, alignment=rcx) -> a list of count items
-    # as list_new and list_reserve leave it, with its storage in the header's block if it fits.
-.ifndef HIRSEL_DEBUG_HEAP
-    # Most lists take a block the boot thread freed before, for items as wide as their charge.
-    # Threads, a profiler, kept mappings and every refusal are left to the code below.
-    cmp rdi, rdx
-    jne .Lone_other
-    cmp rcx, 16
-    ja .Lone_other
-    mov rax, rsi
-    mul rdi
-    mov rdx, rdi
-    jo .Lone_other
-    lea r9, [rax - 1]
-    cmp r9, LIST_STORAGE_LIMIT
-    jae .Lone_other
-    mov r8, [STATE + MT_FLAG]
-    or r8, [OBSERVE]
-    or r8, [STATE + CACHE]
-    jne .Lone_other
-    lea r9, [rax + 7]
-    and r9, -8
-    mov r11, [LIMIT]
-    add r11, r9
-    jc .Lone_other
-    lea r10, [rax + LIST_STORAGE + 15]
-    shr r10, 4
-    mov rax, [FREE + 8*r10]
-    test rax, rax
-    je .Lone_other
-    mov r8, [rax + 8]
-    test r8, r8
-    je .Lone_last
-    cmp r8, 65535
-    jbe .Lone_bad_link
-    prefetcht0 [r8]
-.Lone_last:
-    mov [FREE + 8*r10], r8
-    mov [LIMIT], r11
-    or r10, [EPOCH]
-    mov [rax], r10
-    mov [rax + 8], r9
-    lea rcx, [rax + 16 + LIST_STORAGE]
-    add rax, 16
-    xor edx, edx
-    mov [rax], rcx
-    mov [rax + 8], rsi
-    mov [rax + 16], rsi
-    mov [rax + 24], rdx
-    ret
-.Lone_bad_link:
-    ud2
-.Lone_other:
-.endif
+.macro list_frame
     push r15
     push r13
     sub rsp, 24
+.endm
+
+.section .text.list_one_block,"ax"
+    # list_one_block(stride=rdi, count=rsi, logical=rdx, alignment=rcx) -> a list of count items
+    # as list_new and list_reserve leave it, with its storage in the header's block if it fits.
     mov r8, rdx
     cmp rcx, 16
-    ja .Laligned
+    ja .Lone_separate
     mov rax, rsi
     mul rdi
-    jo .Lapart
+    jo .Lone_separate
     lea r9, [rax - 1]
     cmp r9, LIST_STORAGE_LIMIT
-    jae .Lapart
+    jae .Lone_separate
+    lea r9, [rax + LIST_STORAGE]
     # MEM-28: the first storage stays behind on growth to at least max(2*count, 4).
     # Only a narrower logical width needs checking, so the product is at most 4*480.
     cmp rdi, r8
-    jbe .Lone_fits
+    je .Lone_price
+    jb .Lone_fits
     lea r10, [rsi+rsi]
     mov r11d, 4
     cmp r10, r11
@@ -2035,16 +2003,46 @@
     add r10, 7
     and r10, -8
     cmp rax, r10
-    ja .Lapart
+    ja .Lone_separate
 .Lone_fits:
-    lea r9, [rax + LIST_STORAGE]
     mov rax, rsi
     mul r8
-    jo .Lapart
+    jo .Lone_separate
+.Lone_price:
     add rax, 7
-    jc .Lapart
+    jc .Lone_separate
     and rax, -8
-    mov r15, rax
+    mov r8, rax
+.ifndef HIRSEL_DEBUG_HEAP
+    # A returned block on the boot thread needs no frame. Its charge can still
+    # displace cached mappings, exactly as for a block from the bump arena.
+    mov edi, STATE
+    mov rcx, [rdi + MT_FLAG]
+    or rcx, [rdi + OBSERVE - STATE]
+    jne .Lone_slow
+    mov r11, [rdi + 24]
+    add r11, r8
+    jc .Lone_slow
+    lea rcx, [r9 + 15]
+    shr rcx, 4
+    lea r10, [rdi + 8*rcx + 64]
+    mov rax, [r10]
+    test rax, rax
+    je .Lone_slow
+    pop_free r10
+    commit_block r8, rcx
+    lea rcx, [rax + LIST_STORAGE]
+    mov [rax], rcx
+    mov [rax + 8], rsi
+    mov [rax + 16], rsi
+    mov qword ptr [rax + 24], 0
+    trim_cache
+    xor edx, edx
+    ret
+.Lone_slow:
+.endif
+    list_frame
+    mov r15, r8
     mov r13, rsi
     mov rsi, r9
 .Ltake_block:
@@ -2063,7 +2061,10 @@
     pop r13
     pop r15
     ret
-.Laligned:
+.Lone_separate:
+    list_frame
+    cmp rcx, 16
+    jbe .Lapart
     test rsi, rsi
     je .Lapart
     mov rax, rsi
