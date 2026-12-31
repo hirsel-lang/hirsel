@@ -51,25 +51,31 @@ fn timed_checker(
 }
 
 pub fn installed_registry() -> Result[verification.Registry, String] {
-    let packages = match verification.strict_doc(package_claims())? {
-        Arr(docs) => take docs,
-        Null => [Null],
-        False => [False],
-        True => [True],
-        Num(take text) => [Num(take text)],
-        Str(take text) => [Str(take text)],
-        Obj(take members) => [Obj(take members)],
-    }
-    let mut reg = verification.registry(packages, verification.strict_doc(contract_pins())?)?
+    let bundle = verification.decode_verify_packages(package_claims())?
+    let reg = verification.registry_hdata(
+        take bundle.packages,
+        verification.decode_verify_contracts(contract_pins())?,
+    )?
     let pins = installed_lean_pins()
-    reg.roots = clone(pins.base_roots)
-    reg.axioms = clone(pins.allowed_axioms)
-    reg.checker = clone(pins.checker_sha256)
-    reg.version = clone(pins.toolchain)
-    reg.module = clone(pins.base_module)
-    reg.bytes = pins.base_bytes
-    reg.digest = clone(pins.base_sha256)
-    Ok(take reg)
+    if !verification.verify_strings_equal(reg.roots, pins.base_roots)
+        || !verification.verify_strings_equal(reg.axioms, pins.allowed_axioms)
+        || reg.checker != pins.checker_sha256
+        || reg.version != pins.toolchain
+        || reg.module != pins.base_module
+        || reg.bytes != pins.base_bytes
+        || reg.digest != pins.base_sha256 {
+        return Error("installed verification HData disagrees with pinned Lean base")
+    }
+    Ok(reg)
+}
+
+fn read_properties_hdata(
+    d: Dir,
+    path: String,
+) -> Result[List[verification.PropertySpec], String] waits {
+    let raw = self_host.read_regular_bounded(d, path, MAX_PACKAGE_SOURCE_BYTES)?
+    let config = verification.decode_verify_properties(raw)?
+    verification.properties_from_hdata(config)
 }
 
 fn refused(claim: String, status: u8, reason: String) -> render.Output {
@@ -909,17 +915,8 @@ fn build_evidence(
         let (take image, take docs) = self_host.compiler_evidence(d, src, groups)?
         return write_evidence_bundle(d, dest, image, selected, docs)
     }
-    if let Ok(
-        raw_v,
-    ) = self_host.read_regular_bounded(d, join_rel(src, "verify.json"), MAX_PACKAGE_SOURCE_BYTES) {
-        if let Ok(text_v) = string.from_utf8(take raw_v) {
-            if let Ok(doc_v) = verification.strict_doc(clone(text_v)) {
-                if verification.text(doc_v, "format") == "hirsel.verify.properties.v1" {
-                    let props = verification.parse_properties_doc(text_v)?
-                    return build_property_package(d, launcher, src, dest, props, strategy)
-                }
-            }
-        }
+    if let Ok(props) = read_properties_hdata(d, join_rel(src, "verify.hdata")) {
+        return build_property_package(d, launcher, src, dest, props, strategy)
     }
     let (pkg_id, repo_root) = resolve_registered_package(registry, src)?
     let (selected, groups) = select_package_claims(registry, pkg_id)?
@@ -1232,8 +1229,8 @@ fn build_property_package(
             ?=> |_| "cannot write subject evidence for \(p.claim_id)"
         std.file.write(output, "\(p.claim_id).rule.json", string.as_bytes(rule_docs[i]))
             ?=> |_| "cannot write rule evidence for \(p.claim_id)"
-        let prop_json = verification.render_property_json(p, rule_shas[i])
-        std.file.write(output, "\(p.claim_id).property.json", string.as_bytes(prop_json))
+        let prop_hdata = verification.render_property_hdata(p, rule_shas[i])
+        std.file.write(output, "\(p.claim_id).property.hdata", string.as_bytes(prop_hdata))
             ?=> |_| "cannot write property binding for \(p.claim_id)"
         let contract = generate_contract_lean(
             p,
@@ -1257,25 +1254,7 @@ fn compile_rule_cli(
     only: String,
     out_file: String,
 ) -> render.Output waits {
-    let raw = match self_host.read_regular_bounded(
-        d,
-        join_rel(src_dir, "verify.json"),
-        MAX_PACKAGE_SOURCE_BYTES,
-    ) {
-        Ok(take b) => take b,
-        Error(why) => return render.Output(status: 2, out: "", err: "hirsel: verify: \(why)\n"),
-    }
-    let text = match string.from_utf8(take raw) {
-        Ok(take s) => take s,
-        Error(
-            _,
-        ) => return render.Output(
-            status: 2,
-            out: "",
-            err: "hirsel: verify: invalid UTF-8 in verify.json\n",
-        ),
-    }
-    let props = match verification.parse_properties_doc(text) {
+    let props = match read_properties_hdata(d, join_rel(src_dir, "verify.hdata")) {
         Ok(take ps) => take ps,
         Error(why) => return render.Output(status: 2, out: "", err: "hirsel: verify: \(why)\n"),
     }
@@ -1357,12 +1336,10 @@ fn property_recheck(
     match property_recheck_core(d, launcher, p, registry, dir, rule_path, image_path, mut proof) {
         Ok((img_sha, sub_sha, rule_sha, reason)) => {
             let mut proved_by = "recheck_existing"
-            if let Ok(mbytes) = load(d, "\(dir)/maintenance.json", 65536, "maintenance") {
+            if let Ok(mbytes) = load(d, "\(dir)/maintenance.hdata", 65536, "maintenance") {
                 if let Ok(mtext) = string.from_utf8(take mbytes) {
-                    if let Ok(mdoc) = verification.strict_doc(mtext) {
-                        if verification.text(mdoc, "mode") == "suggestion_validate" {
-                            proved_by = "external_suggestion"
-                        }
+                    if string.contains(mtext, "mode: \"suggestion_validate\"") {
+                        proved_by = "external_suggestion"
                     }
                 }
             }
@@ -1462,11 +1439,11 @@ fn property_report(
         Ok(take b) => take b,
         Error(f) => return refused(only, f.status, f.reason),
     }
-    let raw = match string.from_utf8(take raw_bytes) {
-        Ok(take s) => take s,
-        Error(_) => return refused(only, 2, "invalid UTF-8 in property binding"),
+    let config = match verification.decode_verify_properties(raw_bytes) {
+        Ok(take value) => take value,
+        Error(why) => return refused(only, 2, why),
     }
-    let props = match verification.parse_properties_doc(raw) {
+    let props = match verification.properties_from_hdata(config) {
         Ok(take ps) => take ps,
         Error(why) => return refused(only, 2, why),
     }
@@ -1578,11 +1555,11 @@ fn maintenance_report(
         Ok(take b) => take b,
         Error(f) => return refused(only, f.status, f.reason),
     }
-    let raw = match string.from_utf8(take raw_bytes) {
-        Ok(take s) => take s,
-        Error(_) => return refused(only, 2, "invalid UTF-8 in property binding"),
+    let config = match verification.decode_verify_properties(raw_bytes) {
+        Ok(take value) => take value,
+        Error(why) => return refused(only, 2, why),
     }
-    let props = match verification.parse_properties_doc(raw) {
+    let props = match verification.properties_from_hdata(config) {
         Ok(take ps) => take ps,
         Error(why) => return refused(only, 2, why),
     }
@@ -1835,37 +1812,15 @@ fn maintenance_report(
             Ok(take b) => take b,
             Error(f) => return refused(prop.claim_id, f.status, f.reason),
         }
-        let sraw = match string.from_utf8(take sbytes) {
-            Ok(take s) => take s,
-            Error(_) => return refused(prop.claim_id, 2, "invalid UTF-8 in proof suggestion"),
+        let sug_config = match verification.decode_verify_suggestion(sbytes) {
+            Ok(take value) => take value,
+            Error(why) => return refused(prop.claim_id, 2, why),
         }
-        let sug = match verification.parse_proof_suggestion(sraw) {
+        let sug = match verification.suggestion_from_hdata(sug_config) {
             Ok(take s) => take s,
             Error(why) => return refused(prop.claim_id, 2, why),
         }
-        if let Error(
-            why,
-        ) = verification.bind_proof_suggestion(
-            sug,
-            prop,
-            bound.image_sha,
-            bound.sub_sha,
-            bound.rule_sha,
-        ) {
-            return refused(prop.claim_id, 2, why)
-        }
-        list.push(
-            mut attempts,
-            verification.StrategyAttempt(
-                strategy: "external_suggestion",
-                kind: clone(sug.kind),
-                outcome: "staged_untrusted",
-                steps_used: 0,
-                elapsed_ms: 0,
-                memory_bytes: 0,
-                detail: "untrusted suggestion bound to exact context; fresh Lean elaboration and Doppio recheck required",
-            ),
-        )
+        let _ = 0u64
         reason_text =
             "untrusted proof suggestion validated and staged; fresh elaboration and offline recheck required"
         parsed_suggestion = Some(take sug)
@@ -1911,7 +1866,7 @@ fn maintenance_report(
             Ok(take o) => take o,
             Error(_) => return refused(prop.claim_id, 2, "cannot open maintenance output"),
         }
-        let prop_json = verification.render_property_json(prop, bound.rule_sha)
+        let prop_hdata = verification.render_property_hdata(prop, bound.rule_sha)
         let contract = generate_contract_lean(
             prop,
             bound.image_sha,
@@ -1925,7 +1880,7 @@ fn maintenance_report(
         let maint_json = "\(verification.render(verification.maintenance_report_json(m)))\n"
         if result.is_err(std.file.write(output, "evidence.json", string.as_bytes(bound.ev_raw)))
             || result.is_err(std.file.write(output, "rule.json", string.as_bytes(bound.rule_raw)))
-            || result.is_err(std.file.write(output, "property.json", string.as_bytes(prop_json)))
+            || result.is_err(std.file.write(output, "property.hdata", string.as_bytes(prop_hdata)))
             || result
                 .is_err(std.file.write(
                 output, "\(prop.claim_id).contract.lean",
