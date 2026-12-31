@@ -46,6 +46,16 @@ whole prerelease is at most 255 bytes. There is no build metadata (`+…`). Vers
 ordered by [Semantic Versioning 2.0.0 §11](https://semver.org/#spec-item-11).
 The identity's major is `MAJOR`. The version, including its prerelease, enters `C`.
 
+**Published API compatibility.** A publication compares the checked public API
+surface with the previous release of the same package name. An unchanged
+surface permits a patch release. Added exports require a minor release for
+`1.y.z` and later. A changed or removed export requires a major release for
+`1.y.z` and later. For `0.y.z`, the minor number is the compatibility line, so
+any API contract change starts a new minor line. A patch in the same `0.y`
+line must retain the exact checked API surface. Invalid or unsupported API
+surfaces are refused. The first release has no earlier surface and may use
+`0.y.z`, including the normal `0.1.0` package scaffold.
+
 **Encoding.** In `C`, a number is unsigned LEB128 with no redundant byte, and a text is its
 byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
 
