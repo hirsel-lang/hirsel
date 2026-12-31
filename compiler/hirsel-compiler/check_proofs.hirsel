@@ -85,6 +85,7 @@ type Recording {
     tiers: Bytes,
     max_changed_durability: u8,
     dep_rows: List[u32],
+    pending_deps: List[u64],
     dep_digest: List[Digest],
     schedule_rows: Bytes,
     bound: Option[BoundRows],
@@ -123,10 +124,10 @@ type Recording {
     changes: NameChanges,
     // Where the source spells one of them, in order.
     spelled: List[u64],
+    spelled_tokens: u64,
     next: Checkpoint,
     // Declaration ordering is shared by every body in a complete round.
     declaration_order: List[u64],
-    declared: List[u64],
     kept: List[bool],
     fresh: List[Bytes],
     // The digest of each function's proof in `next`, or zeros for one without a proof.
@@ -143,6 +144,7 @@ fn no_recording() -> Recording {
         tiers: [],
         max_changed_durability: HIGH,
         dep_rows: [],
+        pending_deps: [],
         dep_digest: [],
         schedule_rows: [],
         bound: None,
@@ -169,9 +171,9 @@ fn no_recording() -> Recording {
         unchanged: ir.empty_list(),
         changes: no_changes(),
         spelled: ir.empty_list(),
+        spelled_tokens: 0,
         next: no_checkpoint(),
         declaration_order: ir.empty_list(),
-        declared: ir.empty_list(),
         kept: ir.empty_list(),
         fresh: ir.empty_list(),
         said: ir.empty_list(),
@@ -529,6 +531,8 @@ fn begin_proofs(
     if !complete && r.previous.schedule != [0; 8] && outline_differs(r.next, r.previous) == None {
         find_rows(m, idx, mut r)
         r.changes = no_changes()
+        ir.clear(mut r.spelled)
+        r.spelled_tokens = 0
         r.unchanged = []
         for i in 0u64 .. list.len(r.rows) {
             list.push(
@@ -538,6 +542,7 @@ fn begin_proofs(
         }
         r.names = Named
         r.dep_rows = []
+        r.pending_deps = []
         r.dep_digest = []
         return
     }
@@ -558,6 +563,7 @@ fn begin_proofs(
     // Only saved proofs can depend on a changed spelling. Publish the
     // settled name table even when there were no readers to invalidate.
     if complete || !named && readers {
+        let mut from = 0u64
         if r.names == Ordered {
             r.changes = no_changes()
         } else if !named || !same_declared_borrows(c, r.next.names) {
@@ -569,19 +575,22 @@ fn begin_proofs(
             }
             r.next.names = take names
             r.names = Named
+        } else if r.spelled_tokens <= list.len(m.tokens) {
+            from = r.spelled_tokens
         }
         note_written(m, c, mut idx, mut r)
-        r.spelled = changed_spellings(m, r.changes)
+        if from == 0 {
+            ir.clear(mut r.spelled)
+        }
+        if from < list.len(m.tokens) {
+            extend_spellings(m, r.changes, from, mut r.spelled)
+        }
+        r.spelled_tokens = list.len(m.tokens)
     }
     round_dependencies(m, c, mut idx, mut r)
     note_unchanged(m, c, mut idx, mut r)
     if complete {
         r.declaration_order = declaration_order(m)
-        r.declared = if r.names == Ordered {
-            []
-        } else {
-            ir.dup(r.declaration_order)
-        }
     }
 }
 
@@ -670,14 +679,29 @@ fn spells(m: source.syntax.Module, places: List[u64], i: u64) -> bool {
 // Where the source spells a name in `changes`, in order.
 fn changed_spellings(m: source.syntax.Module, changes: NameChanges) -> List[u64] {
     let mut out: List[u64] = ir.empty_list()
-    for (at, _) in changed_words(m, changes) {
-        ir.push(mut out, at)
-    }
+    extend_spellings(m, changes, 0, mut out)
     take out
 }
 
+// Generic copies append tokens. A generated token may point back into the original text.
+fn extend_spellings(m: source.syntax.Module, changes: NameChanges, from: u64, mut out: List[u64]) {
+    let extra = changed_words(m, changes, from)
+    let mut kept = list.len(out)
+    let mut added = list.len(extra)
+    ir.fill(mut out, added, 0)
+    while added > 0 {
+        if kept > 0 && out[kept - 1] > extra[added - 1].0 {
+            kept -= 1
+            out[kept + added] = out[kept]
+        } else {
+            added -= 1
+            out[kept + added] = extra[added].0
+        }
+    }
+}
+
 // The same with the token of each.
-fn changed_words(m: source.syntax.Module, changes: NameChanges) -> List[(u64, u32)] {
+fn changed_words(m: source.syntax.Module, changes: NameChanges, from: u64) -> List[(u64, u32)] {
     let mut out: List[(u64, u32)] = ir.empty_list()
     if map.len(changes.by_name) == 0 {
         return take out
@@ -693,7 +717,7 @@ fn changed_words(m: source.syntax.Module, changes: NameChanges) -> List[(u64, u3
         }
     }
     let mut sorted = true
-    for t in 0u64 .. list.len(m.tokens) {
+    for t in from .. list.len(m.tokens) {
         let span = source.lex.span_of(m.tokens[t])
         let at: u64 = int.widen(span.start)
         let n: u64 = int.widen(span.len)
@@ -1064,6 +1088,7 @@ fn proof_tier(
 
 fn round_dependencies(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recording) {
     ir.clear(mut r.dep_rows)
+    ir.clear(mut r.pending_deps)
     ir.clear(mut r.dep_digest)
     r.max_changed_durability = 0
     if r.names == Ordered {
@@ -1095,7 +1120,11 @@ fn round_dependencies(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r:
     }
     for (kind, name) in view r.previous.strings {
         let row = read_index(idx, kind, name)
-        ir.push(mut r.dep_rows, option.unwrap_or(row, NONE))
+        let resolved = option.unwrap_or(row, NONE)
+        if resolved == NONE && kind <= DECL_MODULE {
+            ir.push(mut r.pending_deps, list.len(r.dep_rows))
+        }
+        ir.push(mut r.dep_rows, resolved)
         if compare {
             let d = match row {
                 Some(i) => read_digest(m, c, mut idx, kind, i, name),
@@ -1345,30 +1374,7 @@ fn inspect_recorded(
         ir.push(mut visits, ir.dup(c.item.asked))
     }
     let cap = PendingCapture(fn_index: i, key: take reads, nodes: take nodes, result: take result)
-    let mut order: List[u64] = []
-    if list.is_empty(r.declared) {
-        for visit in visits {
-            for (tag, site) in visit {
-                if tag & AWAITED != 0 && site != source.syntax.NO_TOKEN {
-                    order = if !list.is_empty(r.declaration_order) {
-                        ir.dup(r.declaration_order)
-                    } else {
-                        declaration_order(m)
-                    }
-                    break
-                }
-            }
-            if !list.is_empty(order) {
-                break
-            }
-        }
-    }
-    let declared = if list.is_empty(order) {
-        view r.declared
-    } else {
-        view order
-    }
-    if let Some(take body) = capture_body(m, c, mut idx, cap, None, declared, visits) {
+    if let Some(take body) = capture_body(m, c, mut idx, cap, None, r.declaration_order, visits) {
         let (take packed, take sites) = pack_proof(m, c, i, cap.nodes, body)
         put_u32(mut out, ir.narrow(i))
         put_digest(mut out, key)
@@ -1645,6 +1651,7 @@ fn finish_proofs(
     mut r: Recording,
     mut w: FactsWalk,
     mut stats: compile_stats.CheckStats,
+    lowering: bool,
 ) -> bool {
     if !records_proofs(r) {
         return true
@@ -1675,8 +1682,10 @@ fn finish_proofs(
     }
     list.sort_ordered(mut found)
     let mut rows: List[ProofRow] = []
-    let mut said: List[Digest] = list.with_capacity(nf)
-    ir.fill(mut said, nf, [0; 8])
+    let mut said: List[Digest] = []
+    if lowering {
+        ir.fill(mut said, nf, [0; 8])
+    }
     let held = list.len(r.previous.blob)
     let old_count = list.len(r.previous.strings)
     // Only the offset within page zero has to fit. The store accounts for
@@ -1825,88 +1834,80 @@ fn finish_proofs(
                 continue
             }
             let same = i < list.len(r.unchanged) && r.unchanged[i]
-            if patch && (same || list.len(rows[int.widen(slot)].quiet) < UNREAD_CALLS) {
-                let row = view rows[int.widen(slot)]
-                let Some(take digest) = checked_digest(m, c, idx, pool.names, row) else {
-                    if patch {
-                        r.previous.patched = Some((old_count, take patched))
+            if !patch || !same && list.len(rows[int.widen(slot)].quiet) >= UNREAD_CALLS {
+                let mut row = if patch {
+                    ir.dup(rows[int.widen(slot)])
+                } else {
+                    ir.dup(r.previous.proofs[int.widen(slot)])
+                }
+                let mut retained = same && same_order
+                if same && !retained {
+                    if let Some(take quiet) = quiet_now(r, row.quiet) {
+                        row.quiet = take quiet
+                        retained = true
                     }
-                    if stays {
-                        rollback_proofs(mut r, held)
+                }
+                if !retained && list.len(row.quiet) >= UNREAD_CALLS {
+                    card_clear(mut nodes)
+                    walk_expr_nodes(m, mut nodes, m.functions[i].body)
+                    let numbers = (
+                        row.quiet[1],
+                        int.widen::[u32, u64](row.quiet[2]),
+                        int.widen::[u32, u64](row.quiet[3]),
+                    )
+                    let columns = row.quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX)
+                    let mut summary = note_calls(
+                        m,
+                        c,
+                        i,
+                        nodes,
+                        local_base,
+                        mut h,
+                        numbers,
+                        entry_sites(row.quiet),
+                    )
+                    if !entry_sites(row.quiet) && discarded_host_result(m, c, nodes) {
+                        ir.clear(mut summary)
                     }
-                    stop_recording(mut r)
-                    r.reads = StartOver
-                    return false
-                }
-                said[i] = take digest
-                continue
-            }
-            let mut row = if patch {
-                ir.dup(rows[int.widen(slot)])
-            } else {
-                ir.dup(r.previous.proofs[int.widen(slot)])
-            }
-            let mut retained = same && same_order
-            if same && !retained {
-                if let Some(take quiet) = quiet_now(r, row.quiet) {
-                    row.quiet = take quiet
-                    retained = true
-                }
-            }
-            if !retained && list.len(row.quiet) >= UNREAD_CALLS {
-                card_clear(mut nodes)
-                walk_expr_nodes(m, mut nodes, m.functions[i].body)
-                let numbers = (
-                    row.quiet[1],
-                    int.widen::[u32, u64](row.quiet[2]),
-                    int.widen::[u32, u64](row.quiet[3]),
-                )
-                let columns = row.quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX)
-                let mut summary = note_calls(
-                    m,
-                    c,
-                    i,
-                    nodes,
-                    local_base,
-                    mut h,
-                    numbers,
-                    entry_sites(row.quiet),
-                )
-                if !entry_sites(row.quiet) && discarded_host_result(m, c, nodes) {
-                    ir.clear(mut summary)
-                }
-                if !list.is_empty(summary) {
-                    summary[4] |= columns
-                    if row.quiet[4] & CALLABLE_SITES != 0 {
-                        if let Some(end) = quiet_calls_end(row.quiet) {
-                            save_callable_sites(
-                                mut summary,
-                                ir.slice_list(row.quiet, end, list.len(row.quiet) - 1),
-                            )
-                        } else {
-                            ir.clear(mut summary)
+                    if !list.is_empty(summary) {
+                        summary[4] |= columns
+                        if row.quiet[4] & CALLABLE_SITES != 0 {
+                            if let Some(end) = quiet_calls_end(row.quiet) {
+                                save_callable_sites(
+                                    mut summary,
+                                    ir.slice_list(row.quiet, end, list.len(row.quiet) - 1),
+                                )
+                            } else {
+                                ir.clear(mut summary)
+                            }
                         }
                     }
+                    row.quiet = take summary
+                    walked_facts(m, c, i, nodes, mut spare, mut w)
                 }
-                row.quiet = take summary
-                walked_facts(m, c, i, nodes, mut spare, mut w)
-            }
-            if list.len(row.quiet) < UNREAD_CALLS && row.start < PROOF_STRIDE {
-                row.quiet = [ir.narrow(i)]
-            }
-            if !stays {
-                if row.start >= PROOF_STRIDE {
-                    stop_recording(mut r)
-                    return true
+                if list.len(row.quiet) < UNREAD_CALLS && row.start < PROOF_STRIDE {
+                    row.quiet = [ir.narrow(i)]
                 }
-                compact_proof_row(mut row, r.previous.blob, r.previous.strings, mut pool, mut blob)
-            }
-            if patch {
-                let old = replace(mut rows[int.widen(slot)], take row)
-                ir.push(mut r.undo_rows, (slot, take old))
-                ir.push(mut patched, slot)
-            } else {
-                ir.push(mut rows, take row)
+                if !stays {
+                    if row.start >= PROOF_STRIDE {
+                        stop_recording(mut r)
+                        return true
+                    }
+                    compact_proof_row(
+                        mut row,
+                        r.previous.blob,
+                        r.previous.strings,
+                        mut pool,
+                        mut blob,
+                    )
+                }
+                if patch {
+                    let old = replace(mut rows[int.widen(slot)], take row)
+                    ir.push(mut r.undo_rows, (slot, take old))
+                    ir.push(mut patched, slot)
+                } else {
+                    ir.push(mut rows, take row)
+                }
             }
         } else {
             continue
@@ -1914,9 +1915,7 @@ fn finish_proofs(
         if !patch {
             slots[i] = ir.narrow(list.len(rows) - 1)
         }
-        let Some(
-            take digest,
-        ) = checked_digest(m, c, idx, pool.names, rows[int.widen(slots[i])]) else {
+        if !check_digest(m, c, idx, pool.names, rows[int.widen(slots[i])], i, mut said) {
             if patch {
                 r.previous.patched = Some((old_count, take patched))
             }
@@ -1927,7 +1926,6 @@ fn finish_proofs(
             r.reads = StartOver
             return false
         }
-        said[i] = take digest
     }
     let whole = list.len(blob)
     if patch {
@@ -1962,28 +1960,32 @@ fn finish_proofs(
 }
 
 // The front is sealed before evaluation. Lowering also reads the values the tail placed.
-fn checked_digest(
+fn check_digest(
     m: source.syntax.Module,
     c: Ctx,
     idx: RevIndex,
     strings: List[(u64, String)],
     row: ProofRow,
-) -> Option[Digest] {
-    if list.is_empty(row.constants) {
-        return Some(row.digest)
-    }
+    i: u64,
+    mut said: List[Digest],
+) -> bool {
     let mut answer = row.digest
     for id in row.constants {
         let at: u64 = int.widen(id)
         if at >= list.len(strings) {
-            return None
+            return false
         }
         let Some(k) = name_index(idx.const_by_name, strings[at].1) else {
-            return None
+            return false
         }
-        answer = with_const_words(m, c, int.widen(k), answer)
+        if !list.is_empty(said) {
+            answer = with_const_words(m, c, int.widen(k), answer)
+        }
     }
-    Some(answer)
+    if !list.is_empty(said) {
+        said[i] = take answer
+    }
+    true
 }
 
 fn rollback_proofs(mut r: Recording, held: u64) {
