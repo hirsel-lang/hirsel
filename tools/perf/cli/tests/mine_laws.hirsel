@@ -974,6 +974,94 @@ fn a_lost_contention_run_does_not_read_as_a_cold_axis(root: Dir) -> Result[(), S
     Ok(())
 }
 
+@test
+fn a_product_receipt_that_never_profiles_stays_cold(root: Dir) -> Result[(), String] waits {
+    let portfolio = mine.manifest.load_portfolio(root)?
+    let line =
+        "place-objects/small on box load1=0.01 revision=1111111111111111111111111111111111111111 kit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let objects = swept("place-objects", [clone(line)])
+    let full = swept("place-objects-full", [line])
+    let churn = swept("actor-churn", [])
+    let wal = swept(
+        "wal_commit",
+        ["portable PMU profile ranks no functions: 18 samples are too few"],
+    )
+    let mut density = swept("place-density", ["it has no profile samples"])
+    let mut receipt = measured(NEW_KIT)
+    receipt.workload_id = "place-density"
+    receipt.digest_status = model.mine.DigestMismatch
+    density.candidate = Some(receipt)
+    let planned = commands.planned_axes([objects, full, churn, wal, density], Ok(portfolio))
+    let mut saw_objects = false
+    let mut saw_full = false
+    let mut saw_churn = false
+    let mut saw_wal = false
+    let mut saw_density = false
+    for row in clone(planned) {
+        if row.id == "place-objects" {
+            saw_objects = true
+            assert(row.axis == model.vocab.KernelOffCpuTime && option.is_none(row.lost))
+        } else if row.id == "place-objects-full" {
+            saw_full = true
+            assert(row.axis == model.vocab.KernelOffCpuTime && option.is_none(row.lost))
+        } else if row.id == "actor-churn" {
+            saw_churn = true
+            assert(row.axis == model.vocab.KernelOffCpuTime && option.is_none(row.lost))
+        } else if row.id == "wal_commit" {
+            saw_wal = true
+            let Some(why) = row.lost else {
+                return Error("a real profile loss was dropped")
+            }
+            assert(why == "portable PMU profile ranks no functions: 18 samples are too few")
+        } else if row.id == "place-density" {
+            saw_density = true
+            assert(row.axis == model.vocab.PeakMemoryCacheFootprint)
+            let Some(why) = row.lost else {
+                return Error("a mismatched digest was treated as a product contract")
+            }
+            assert(why == "its output digest did not match")
+        }
+    }
+    assert(saw_objects && saw_full && saw_churn && saw_wal && saw_density)
+    let matrix = model.coverage.derive_matrix(NEW_KIT, "now", [], [], planned)
+    let text = model.coverage.render_coldest_cells_markdown(matrix)
+    assert(!string.contains(text, "place-objects (no samples:"))
+    assert(!string.contains(text, "place-objects-full (no samples:"))
+    assert(!string.contains(text, "actor-churn (no samples:"))
+    assert(!string.contains(text, "it has no profile samples"))
+    assert(string.contains(
+        text,
+        "wal_commit (no samples: portable PMU profile ranks no functions: 18 samples are too few)",
+    ))
+    assert(string.contains(text, "place-density (no samples: its output digest did not match)"))
+    for c in matrix.axes {
+        if c.axis == model.vocab.KernelOffCpuTime {
+            assert(c.status == model.coverage.Unmeasured)
+            let mut wal_miss = false
+            for missed in c.missed {
+                if missed.id == "place-objects"
+                    || missed.id == "place-objects-full"
+                    || missed.id == "actor-churn" {
+                    return Error("a product that never profiles was marked lost")
+                }
+                if missed.id == "wal_commit" {
+                    wal_miss = true
+                }
+            }
+            assert(wal_miss)
+        } else if c.axis == model.vocab.PeakMemoryCacheFootprint {
+            assert(
+                c.status == model.coverage.Unmeasured
+                    && list.len(c.missed) == 1
+                    && c.missed[0].id == "place-density",
+            )
+        } else if c.axis == model.vocab.FiberChannelLockContention {
+            assert(c.status == model.coverage.Cold && list.is_empty(c.missed))
+        }
+    }
+    Ok(())
+}
+
 fn status(
     m: model.coverage.CoverageMatrix,
     axis: model.vocab.Axis,
@@ -3921,7 +4009,10 @@ fn score_kit_cli_flags_and_suite_stream_parser_cover_all_six_suites() {
         "PROVENANCE\tstore.v1 host=box-a core=0 pmu=cycles:u source=store-abc peer_sha256=peer prev_kit_sha256=prev curr_kit_sha256=curr contract=per-row-r3-v1\nNOTE\t3-seed parity OK\nUNPORTED\tCSV::Parse\nUNPORTED\tEtc::LogParser\nUNPORTED\tTemplate::Regex\nSAMPLE\tMatmul::Single\tprev\t0\t1000\t2000\nSAMPLE\tMatmul::Single\tcurr\t0\t980\t1950\nSAMPLE\tMatmul::Single\tpeer\t0\t990\t1980\nROWNOTE\tMatmul::Single\tfast\nFAIL\tSort::Quick\tcurr\t1\tboom\n"
     let parsed = commands.parse_suite_stream("langarena", "Rust", stream)
     assert(parsed.not_measured_reason == None)
-    assert(parsed.provenance == "store.v1 host=box-a core=0 pmu=cycles:u source=store-abc peer_sha256=peer prev_kit_sha256=prev curr_kit_sha256=curr contract=per-row-r3-v1")
+    assert(
+        parsed.provenance
+            == "store.v1 host=box-a core=0 pmu=cycles:u source=store-abc peer_sha256=peer prev_kit_sha256=prev curr_kit_sha256=curr contract=per-row-r3-v1",
+    )
     assert(parsed.suite_note == "3-seed parity OK")
     assert(parsed.unported == ["CSV::Parse", "Etc::LogParser", "Template::Regex"])
     assert(list.len(parsed.rows) == 2u64)
@@ -4221,12 +4312,21 @@ fn score_kit_suite_scripts_guard_every_required_fixture_before_measuring() {
     assert(string.contains(store, "FIRST_MISSING_STORE=\"$cand/vendor\""))
     assert(string.contains(store, "missing required Store source fixture on %s: %s"))
     // Store provenance identifies the exact peer, kits, source fixture, and per-row contract.
-    assert(string.contains(store, "PROVENANCE\\tstore.v1 host=%s core=%s pmu=%s source=%s peer_sha256=%s prev_kit_sha256=%s curr_kit_sha256=%s contract=per-row-r3-v1"))
+    assert(string.contains(
+        store,
+        "PROVENANCE\\tstore.v1 host=%s core=%s pmu=%s source=%s peer_sha256=%s prev_kit_sha256=%s curr_kit_sha256=%s contract=per-row-r3-v1",
+    ))
     assert(string.contains(store, "PEER_SHA256=$(sha256sum \"$PEER\""))
     assert(string.contains(store, "measure_cmd 'store/r3-per-row'"))
     assert(!string.contains(store, "measure_cmd 'store/r3'"))
-    assert(string.contains(store, "ROWNOTE\\tstore/r3-batch\\twithheld: no matched batch peer arm is staged"))
-    assert(string.contains(store, "FAIL\\tstore/r3-batch\\tpeer\\t2\\tmatched batch peer arm is not staged"))
+    assert(string.contains(
+        store,
+        "ROWNOTE\\tstore/r3-batch\\twithheld: no matched batch peer arm is staged",
+    ))
+    assert(string.contains(
+        store,
+        "FAIL\\tstore/r3-batch\\tpeer\\t2\\tmatched batch peer arm is not staged",
+    ))
 
     // HTTP (W0): guards tool/server manifests+lockfiles, axum peer, plus Intel tls-server/go-tls/TLS DER fixtures.
     assert(string.contains(http_amd, "require_dir \"$P/http-src/tool\""))
