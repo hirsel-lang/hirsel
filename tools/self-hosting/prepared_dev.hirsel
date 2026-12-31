@@ -445,9 +445,14 @@ fn remember_source(d: Dir, session: Session, app: app_cli.DevApp) -> Result[(), 
     Ok(())
 }
 
-fn files_digest(workspace: Dir, files: List[String]) -> String {
-    let snap = watch_cli.build_snapshot(workspace, files, watch_dirs(files), map.new())
-    std.hex.encode(bytebuf.view_inline(watch_cli.snapshot_digest(snap), 0, 32))
+type WaitingEdit {
+    files: List[String],
+    digest: String,
+    snapshot: watch_cli.Snapshot,
+}
+
+fn files_digest(mut snap: watch_cli.Snapshot) -> String {
+    std.hex.encode(bytebuf.view_inline(watch_cli.snapshot_digest(mut snap), 0, 32))
 }
 
 /// Waits until the session has settled the contents the watched files have now.
@@ -460,7 +465,7 @@ fn settled_edit(d: Dir, target: String) -> Result[watch_cli.DevEdit, String] {
     } else {
         live.dir
     }
-    let mut chosen: Option[(List[String], String)] = None
+    let mut chosen: Option[WaitingEdit] = None
     loop {
         let Some(take now) = live_edit(live.dir, live.path) else {
             return Error("the dev session ended before the edit settled")
@@ -468,20 +473,37 @@ fn settled_edit(d: Dir, target: String) -> Result[watch_cli.DevEdit, String] {
         if now.session != live.edit.session {
             return Error("the dev session ended before the edit settled")
         }
-        if let Some((files, wanted)) = view chosen {
-            if now.digest == wanted && now.files == files {
+        let same_files = if let Some(mut pending) = chosen {
+            let same = now.files == pending.files
+            if same && now.digest == pending.digest {
                 return Ok(take now)
             }
-            if files_digest(workspace, files) != wanted {
+            watch_cli.refresh_snapshot(workspace, mut pending.snapshot)
+            if files_digest(mut pending.snapshot) != pending.digest {
                 return Error("a newer save superseded the edit")
             }
+            same
+        } else {
+            false
         }
-        let here = files_digest(workspace, now.files)
-        if now.digest == here {
-            return Ok(take now)
-        }
-        if option.is_none(chosen) {
-            chosen = Some((clone(now.files), take here))
+        if !same_files {
+            let mut snap = watch_cli.build_snapshot(
+                workspace,
+                now.files,
+                watch_dirs(now.files),
+                map.new(),
+            )
+            let here = files_digest(mut snap)
+            if now.digest == here {
+                return Ok(take now)
+            }
+            if option.is_none(view chosen) {
+                chosen = Some(WaitingEdit(
+                    files: clone(now.files),
+                    digest: take here,
+                    snapshot: take snap,
+                ))
+            }
         }
         prepared_run.pause_ms(100)
     }
@@ -3312,7 +3334,7 @@ fn follow_app(
             }
         }
         let mut snap = watch_cli.build_snapshot(d, files, watch_dirs(files), seen)
-        let snap_digest = watch_cli.snapshot_digest(clone(snap))
+        let snap_digest = watch_cli.snapshot_digest(mut snap)
         let unserved = match view published {
             Some(Ok(rows)) => !all_installed(app.places, rows),
             Some(Error(_)) => true,
@@ -3803,13 +3825,13 @@ fn follow_app(
             if parsed.no_reload {
                 continue
             }
-            let edited = watch_cli.snapshot_changed(d, mut snap, host.wall_ms(session.clock))
-            if edited {
+            let mut edited: Option[Inline[u8, 32]] = None
+            if watch_cli.snapshot_changed(d, mut snap, host.wall_ms(session.clock)) {
                 held = None
                 // Before the plan, so that an edit made while it runs is seen.
-                snap = watch_cli.build_snapshot(d, files, watch_dirs(files), map.new())
-                let edit_digest = watch_cli.snapshot_digest(clone(snap))
-                if same_digest(failed_digest, Some(clone(edit_digest))) {
+                watch_cli.refresh_snapshot(d, mut snap)
+                edited = Some(watch_cli.snapshot_digest(mut snap))
+                if same_digest(failed_digest, edited) {
                     continue
                 }
                 record_edit(d, session, app, files, None, DevBuilding, "")?
@@ -3825,33 +3847,23 @@ fn follow_app(
                     Error(diag) => {
                         let why = app_cli.diag_message(diag)
                         dev_problem(session, why)?
-                        record_edit(
-                            d,
-                            session,
-                            app,
-                            files,
-                            Some(clone(edit_digest)),
-                            DevFailed,
-                            why,
-                        )?
-                        failed_digest = Some(clone(edit_digest))
+                        record_edit(d, session, app, files, edited, DevFailed, why)?
+                        failed_digest = take edited
                         continue
                     },
                 }
                 if let Some(why) = refusal(parsed, next) {
                     dev_problem(session, why)?
-                    let failed = Some(clone(edit_digest))
-                    record_edit(d, session, app, files, failed, DevFailed, why)?
-                    failed_digest = Some(clone(edit_digest))
+                    record_edit(d, session, app, files, edited, DevFailed, why)?
+                    failed_digest = take edited
                     continue
                 }
                 if !same_places(app, next) {
                     let why =
                         "the App's Places, assets, program or sealed values changed; restart hirsel dev"
                     dev_problem(session, why)?
-                    let refused = Some(clone(edit_digest))
-                    record_edit(d, session, app, files, refused, DevRestart, why)?
-                    failed_digest = Some(clone(edit_digest))
+                    record_edit(d, session, app, files, edited, DevRestart, why)?
+                    failed_digest = take edited
                     continue
                 }
                 failed_digest = None
@@ -3871,20 +3883,18 @@ fn follow_app(
                     next.review,
                 ) {
                     Ok(rows) => if !list.is_empty(rows) {
-                        if edited {
+                        if option.is_some(view edited) {
                             let why = app_cli.held_edit_text(next.review, rows)
                             dev_problem(session, why)?
-                            let asked = Some(watch_cli.snapshot_digest(clone(snap)))
-                            record_edit(d, session, app, files, asked, DevFailed, why)?
+                            record_edit(d, session, app, files, edited, DevFailed, why)?
                         }
                         held = Some(take next)
                         continue
                     },
                     Error(why) => {
-                        if edited {
+                        if option.is_some(view edited) {
                             dev_problem(session, why)?
-                            let asked = Some(watch_cli.snapshot_digest(clone(snap)))
-                            record_edit(d, session, app, files, asked, DevFailed, why)?
+                            record_edit(d, session, app, files, edited, DevFailed, why)?
                         }
                         held = Some(take next)
                         continue
