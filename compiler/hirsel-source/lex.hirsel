@@ -32,8 +32,10 @@ pub const MAX_SOURCE: u64 = 536870911
 /// The row of a token of `kind` at `s`. Reading refuses a source longer than `MAX_SOURCE`
 /// before it makes a row, so a span that does not fit is a fault of the compiler.
 pub fn token(kind: u8, s: Span) -> Token {
-    let start: u64 = int.widen(s.start)
-    let len: u64 = int.widen(s.len)
+    packed_token(kind, int.widen(s.start), int.widen(s.len))
+}
+
+fn packed_token(kind: u8, start: u64, len: u64) -> Token {
     let k: u64 = int.widen(kind)
     if (start | len) > MAX_SOURCE || k > MAX_KIND {
         beyond()
@@ -503,12 +505,14 @@ fn hex_value(b: u8) -> Option[u32] {
     }
 }
 
-fn word_kind(src: Bytes, s: Span) -> u8 {
-    let n: u64 = int.widen(s.len)
+fn word_kind(src: Bytes, base: u64, n: u64) -> u8 {
     if n < 2 || n > 8 || n == 7 {
         return IDENT
     }
-    let base: u64 = int.widen(s.start)
+    reserved_word(src, base, n)
+}
+
+fn reserved_word(src: Bytes, base: u64, n: u64) -> u8 {
     let mut word = 0u64
     if base + 8 <= list.len(src) {
         word = list.word_le(src, base)
@@ -571,7 +575,7 @@ fn word_kind(src: Bytes, s: Span) -> u8 {
 
 /// Whether the span spells one of the reserved keywords (LANG-2).
 pub fn keyword(src: Bytes, s: Span) -> bool {
-    word_kind(src, s) != IDENT
+    word_kind(src, int.widen(s.start), int.widen(s.len)) != IDENT
 }
 
 fn line_end(src: Bytes, from: u64) -> u64 {
@@ -1028,34 +1032,8 @@ fn hex_bytes(src: Bytes, start: u64) -> Result[u64, Refusal] {
 }
 
 // Longest match on at most three bytes.
-fn punctuation(src: Bytes, i: u64) -> Option[(u8, u64)] {
-    let b = src[i]
+fn operator(src: Bytes, i: u64, b: u8) -> Option[(u8, u64)] {
     let b1 = at(src, i + 1)
-    let b2 = at(src, i + 2)
-    if b == b'(' {
-        return Some((LPAREN, 1))
-    }
-    if b == b')' {
-        return Some((RPAREN, 1))
-    }
-    if b == b'[' {
-        return Some((LBRACKET, 1))
-    }
-    if b == b']' {
-        return Some((RBRACKET, 1))
-    }
-    if b == b'{' {
-        return Some((LBRACE, 1))
-    }
-    if b == b'}' {
-        return Some((RBRACE, 1))
-    }
-    if b == b',' {
-        return Some((COMMA, 1))
-    }
-    if b == b';' {
-        return Some((SEMICOLON, 1))
-    }
     if b == b':' {
         return Some(
             if b1 == b':' {
@@ -1070,7 +1048,7 @@ fn punctuation(src: Bytes, i: u64) -> Option[(u8, u64)] {
     }
     if b == b'?' {
         return Some(
-            if b1 == b'=' && b2 == b'>' {
+            if b1 == b'=' && at(src, i + 2) == b'>' {
                 (OPERATOR, 3)
             } else {
                 (OPERATOR, 1)
@@ -1079,7 +1057,7 @@ fn punctuation(src: Bytes, i: u64) -> Option[(u8, u64)] {
     }
     if b == b'.' {
         return Some(
-            if b1 == b'.' && b2 == b'=' {
+            if b1 == b'.' && at(src, i + 2) == b'=' {
                 (OPERATOR, 3)
             } else if b1 == b'.' {
                 (OPERATOR, 2)
@@ -1090,7 +1068,7 @@ fn punctuation(src: Bytes, i: u64) -> Option[(u8, u64)] {
     }
     if b == b'<' || b == b'>' {
         return Some(
-            if b1 == b && b2 == b'=' {
+            if b1 == b && at(src, i + 2) == b'=' {
                 (OPERATOR, 3)
             } else if b1 == b || b1 == b'=' {
                 (OPERATOR, 2)
@@ -1201,34 +1179,32 @@ fn format_spec(src: Bytes, start: u64, field: u64) -> Result[u64, Refusal] {
     Error(refusal(UNTERMINATED, field, field + 2))
 }
 
+type OpenField: plain {
+    start: u64,
+    depth: u64
+}
+
 // Refuses the innermost field still open at a line end.
-fn closed(fields: List[u64]) -> Result[(), Refusal] {
+fn closed(fields: List[OpenField]) -> Result[(), Refusal] {
     let n = list.len(fields)
     if n == 0 {
         return Ok(())
     }
-    let open = fields[n - 1]
+    let open = fields[n - 1].start
     Error(refusal(UNTERMINATED, open, open + 2))
 }
 
-fn name_end(src: Bytes, from: u64) -> u64 {
-    let n = list.len(src)
-    let mut i = from
-    while i + 16 <= n {
-        let v: Simd[u8, 16] = list.lanes(src, i)
-        let lower = v | simd.splat(32)
-        let letters = simd.lt(simd.wrapping_sub(lower, simd.splat(b'a')), simd.splat(26))
-        let digits = simd.lt(simd.wrapping_sub(v, simd.splat(b'0')), simd.splat(10))
-        let stop = simd.bitmask(letters | digits | simd.eq(v, simd.splat(b'_'))) ^ 0xffff
-        if stop != 0 {
-            return i + int.widen(int.trailing_zeros(stop))
-        }
-        i += 16
+// One bit per byte that cannot continue a name. The first byte is always checked by letter.
+fn name_stops(src: Bytes, base: u64, generated: bool) -> u64 {
+    let v: Simd[u8, 16] = list.lanes(src, base)
+    let lower = v | simd.splat(32)
+    let letters = simd.lt(simd.wrapping_sub(lower, simd.splat(b'a')), simd.splat(26))
+    let digits = simd.lt(simd.wrapping_sub(v, simd.splat(b'0')), simd.splat(10))
+    let mut valid = letters | digits | simd.eq(v, simd.splat(b'_'))
+    if generated {
+        valid = valid | simd.eq(v, simd.splat(b'$'))
     }
-    while i < n && name_byte(src[i]) {
-        i += 1
-    }
-    i
+    simd.bitmask(valid) ^ 0xffff
 }
 
 pub fn scan_source_text(text: String) -> Result[List[Token], Refusal] {
@@ -1258,14 +1234,22 @@ fn tokenize(src: Bytes, source: bool, generated: bool) -> Result[List[Token], Re
     let n = list.len(src)
     let mut tokens: List[Token] = list.with_capacity(n / 4 + 1)
     // The open fields of the current line: where each `\(` starts and its nesting depth.
-    let mut fields: List[u64] = list.new()
-    let mut depths: List[u64] = list.new()
+    let mut fields: List[OpenField] = list.new()
     let mut i = 0u64
     let mut newline = false
     let mut previous = EOF
+    // Names in the same 16-byte block share its stop bits. The cursor only moves forward.
+    let mut name_limit = 0u64
+    let mut stops = 0u64
     loop {
-        while i < n {
-            let b = src[i]
+        let mut b = 0u8
+        loop {
+            if i == n {
+                closed(fields)?
+                list.push(mut tokens, packed_token(EOF, n, 0))
+                return Ok(take tokens)
+            }
+            b = src[i]
             if b == b' ' || b == b'\t' {
                 i += 1
                 if i < n && src[i] == b' ' {
@@ -1292,63 +1276,60 @@ fn tokenize(src: Bytes, source: bool, generated: bool) -> Result[List[Token], Re
                 break
             }
         }
-        if i == n {
-            closed(fields)?
-            list.push(mut tokens, token(EOF, span(n, n)))
-            return Ok(take tokens)
-        }
         let start = i
-        let b = src[i]
         let mut kind = OPERATOR
-        let level = list.len(depths)
-        let bare = level > 0 && depths[level - 1] == 0
-        if bare && b == b')' {
-            let (stop, more) = fragment(src, start, i, false, true)?
-            list.truncate(mut fields, level - 1)
-            list.truncate(mut depths, level - 1)
-            if more {
-                list.push(mut fields, stop - 2)
-                list.push(mut depths, 0)
-            }
-            kind = if more {
-                FORMAT_MIDDLE
+        if letter(b) {
+            let hashes = if b == b'r' {
+                raw_hashes(src, i + 1)
+            } else if b == b'b' && at(src, i + 1) == b'r' {
+                raw_hashes(src, i + 2)
             } else {
-                FORMAT_END
+                None
             }
-            i = stop
-        } else if bare && b == b':' && at(src, i + 1) != b':' && previous != LABEL {
-            kind = FORMAT_SPEC
-            i = format_spec(src, start, fields[level - 1])?
-        } else if letter(b) {
-            if b == b'x' && at(src, i + 1) == b'"' {
+            if let Some(h) = hashes {
+                let in_bytes = b == b'b'
+                kind = if in_bytes {
+                    BYTES
+                } else {
+                    STRING
+                }
+                let prefix = if in_bytes {
+                    3u64
+                } else {
+                    2u64
+                }
+                i = raw(src, start, i + prefix + h, h, in_bytes)?
+            } else if b == b'x' && at(src, i + 1) == b'"' {
                 kind = BYTES
                 i = hex_bytes(src, start)?
-            } else if b == b'r' && raw_hashes(src, i + 1) != None {
-                let Some(h) = raw_hashes(src, i + 1) else {
-                    return Error(refusal(UNTERMINATED, start, i))
-                }
-                kind = STRING
-                i = raw(src, start, i + 2 + h, h, false)?
             } else if b == b'b' && at(src, i + 1) == b'\'' {
                 kind = BYTE
                 i = character_literal(src, start, true)?
             } else if b == b'b' && at(src, i + 1) == b'"' {
                 kind = BYTES
                 i = quoted(src, start, i + 1, true)?
-            } else if b == b'b' && at(src, i + 1) == b'r' && raw_hashes(src, i + 2) != None {
-                let Some(h) = raw_hashes(src, i + 2) else {
-                    return Error(refusal(UNTERMINATED, start, i))
-                }
-                kind = BYTES
-                i = raw(src, start, i + 3 + h, h, true)?
             } else {
-                i = name_end(src, i + 1)
-                if generated {
-                    while i < n && (name_byte(src[i]) || src[i] == b'$') {
-                        i += 1
+                i += 1
+                loop {
+                    if i >= name_limit {
+                        let base = i & 0xfffffffffffffff0
+                        if base + 16 > n {
+                            while i < n && (name_byte(src[i]) || generated && src[i] == b'$') {
+                                i += 1
+                            }
+                            break
+                        }
+                        stops = name_stops(src, base, generated)
+                        name_limit = base + 16
                     }
+                    let remaining = stops >> (i & 15)
+                    if remaining != 0 {
+                        i += int.widen(int.trailing_zeros(remaining))
+                        break
+                    }
+                    i = name_limit
                 }
-                kind = word_kind(src, span(start, i))
+                kind = word_kind(src, start, i - start)
             }
         } else if digit(b) {
             let (k, stop) = number(src, start, previous == DOT)?
@@ -1373,8 +1354,7 @@ fn tokenize(src: Bytes, source: bool, generated: bool) -> Result[List[Token], Re
         } else if b == b'"' {
             let (stop, more) = fragment(src, start, i, false, source)?
             if more {
-                list.push(mut fields, stop - 2)
-                list.push(mut depths, 0)
+                list.push(mut fields, OpenField(start: stop - 2, depth: 0))
             }
             kind = if more {
                 FORMAT_START
@@ -1382,39 +1362,64 @@ fn tokenize(src: Bytes, source: bool, generated: bool) -> Result[List[Token], Re
                 STRING
             }
             i = stop
-        } else if b == b'\'' && label_end(src, i) != None {
-            let Some(stop) = label_end(src, i) else {
-                return Error(refusal(BAD_CHARACTER, start, i))
-            }
-            let name = span(start + 1, stop)
-            if spelled(src, name, "_") || keyword(src, name) {
-                return Error(refusal(KEYWORD_LABEL, start, stop))
-            }
-            kind = LABEL
-            i = stop
         } else if b == b'\'' {
-            kind = CHAR
-            i = character_literal(src, start, false)?
+            if let Some(stop) = label_end(src, i) {
+                let name = span(start + 1, stop)
+                if spelled(src, name, "_") || keyword(src, name) {
+                    return Error(refusal(KEYWORD_LABEL, start, stop))
+                }
+                kind = LABEL
+                i = stop
+            } else {
+                kind = CHAR
+                i = character_literal(src, start, false)?
+            }
         } else {
-            match punctuation(src, i) {
-                Some((k, w)) => {
-                    if level > 0 {
-                        if opens(k) {
-                            depths[level - 1] += 1
-                        } else if closes(k) && depths[level - 1] > 0 {
-                            depths[level - 1] -= 1
+            let level = list.len(fields)
+            let bare = level > 0 && fields[level - 1].depth == 0
+            if bare && b == b')' {
+                let (stop, more) = fragment(src, start, i, false, true)?
+                if more {
+                    fields[level - 1].start = stop - 2
+                    kind = FORMAT_MIDDLE
+                } else {
+                    list.truncate(mut fields, level - 1)
+                    kind = FORMAT_END
+                }
+                i = stop
+            } else if bare && b == b':' && at(src, i + 1) != b':' && previous != LABEL {
+                kind = FORMAT_SPEC
+                i = format_spec(src, start, fields[level - 1].start)?
+            } else {
+                let (k, width): (u8, u64) = match b {
+                    b'(' => (LPAREN, 1),
+                    b')' => (RPAREN, 1),
+                    b'[' => (LBRACKET, 1),
+                    b']' => (RBRACKET, 1),
+                    b'{' => (LBRACE, 1),
+                    b'}' => (RBRACE, 1),
+                    b',' => (COMMA, 1),
+                    b';' => (SEMICOLON, 1),
+                    _ => {
+                        let Some(op) = operator(src, i, b) else {
+                            let (_, w) = scalar(src, i)
+                            return Error(refusal(INVALID_CHARACTER, start, start + w))
                         }
+                        op
                     }
-                    kind = k
-                    i += w
-                },
-                None => {
-                    let (_, w) = scalar(src, i)
-                    return Error(refusal(INVALID_CHARACTER, start, start + w))
-                },
+                }
+                if level > 0 {
+                    if opens(k) {
+                        fields[level - 1].depth += 1
+                    } else if closes(k) && fields[level - 1].depth > 0 {
+                        fields[level - 1].depth -= 1
+                    }
+                }
+                kind = k
+                i += width
             }
         }
-        list.push(mut tokens, token(kind, span(start, i)))
+        list.push(mut tokens, packed_token(kind, start, i - start))
         if kind != COMMENT && kind != DOC {
             previous = kind
         }
