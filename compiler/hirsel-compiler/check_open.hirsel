@@ -65,9 +65,137 @@ fn open_mark(c: Ctx, i: u64) -> OpenMark {
     )
 }
 
+// The same open round has the same syntax, type rows and borrow contracts.
+// Keep the typed inputs to a successful move walk. Only a plain callback's
+// wait bit may differ, and only on its slot and bare reads passed as arguments.
+type OpenMoveInputs: key {
+    result: u32,
+    locals: List[(u32, u8)],
+    exprs: List[(u32, u8, u32)],
+    pats: List[(u32, u8, u32)],
+    fields: List[u32],
+    lifted: List[(u32, u32, u32, u32, List[u32], List[u32])],
+}
+
+fn open_move_inputs(
+    m: source.syntax.Module,
+    c: Ctx,
+    i: u64,
+    base: u64,
+    lifted: u64,
+    declared: List[u32],
+) -> Option[OpenMoveInputs] {
+    let f = m.functions[i]
+    // A noalloc walk can resolve additional bounds on cleanup.
+    if f.noalloc || f.nofail || f.secret_fn {
+        return None
+    }
+    let mut eligible = false
+    let mut locals: List[(u32, u8)] = list.with_capacity(list.len(c.item.local_ty) - base)
+    let mut changed: Map[u32, u32] = map.new()
+    for k in base .. list.len(c.item.local_ty) {
+        let j = k - base
+        let mut t = c.item.local_ty[k]
+        if j < list.len(declared) {
+            let plain = m.params[low(f.params) + j].mode == source.syntax.PLAIN
+                && types.callable_waits(c.tys, declared[j])
+                && types.callable_scope(c.tys, declared[j]) == Some(source.syntax.PLAIN)
+            eligible = eligible || plain
+            if t != declared[j] {
+                if !plain || t != c.signatures[i].params[j] {
+                    return None
+                }
+                ir.map_insert(mut changed, ir.narrow(k), declared[j])
+                t = declared[j]
+            }
+        }
+        ir.push(mut locals, (t, local_flags_of(c, k)))
+    }
+    if !eligible {
+        return None
+    }
+    let nodes = checkpoint_nodes(m, i)
+    let mut inputs = OpenMoveInputs(
+        result: c.signatures[i].result,
+        locals: take locals,
+        exprs: list.with_capacity(list.len(nodes.exprs)),
+        pats: list.with_capacity(list.len(nodes.pats)),
+        fields: [],
+        lifted: [],
+    )
+    // Body nodes visit a call before its arguments. A use in another
+    // position, a capture, or a changed call target needs its own walk.
+    let mut forwarded: Map[u32, u32] = map.new()
+    for id in nodes.exprs {
+        let k: u64 = int.widen(id)
+        let kind = c.item.kind[k]
+        let target = c.item.target[k]
+        let mut ty = c.item.types[k]
+        if kind == FUNCTION && map.len(changed) != 0 {
+            if let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: id)) {
+                for j in low(args) .. high(args) {
+                    let a = m.args[j]
+                    let at: u64 = int.widen(a.value.index)
+                    if a.mode == source.syntax.PLAIN && c.item.kind[at] == LOCAL {
+                        if let Some(t) = map.get(changed, c.item.target[at])
+                            && passed_mode(m, target, j - low(args)) == source.syntax.PLAIN {
+                            ir.map_insert(mut forwarded, a.value.index, t)
+                        }
+                    }
+                }
+            }
+        } else if kind == LOCAL && ir.map_contains(changed, target) {
+            if ty != c.item.local_ty[int.widen(target)] {
+                return None
+            }
+            ty = ir.map_get(forwarded, id)?
+        } else if kind == CLOSURE {
+            let e = source.syntax.ExprId(index: id)
+            if let Closure(noalloc: true, ..) = source.syntax.expr(m, e) {
+                return None
+            }
+        }
+        ir.push(mut inputs.exprs, (ty, kind, target))
+    }
+    for id in nodes.args {
+        ir.push(mut inputs.fields, c.item.arg_field[int.widen(id)])
+    }
+    for id in nodes.pats {
+        let k: u64 = int.widen(id)
+        ir.push(mut inputs.pats, (c.item.pat_ty[k], c.item.pat_kind[k], c.item.pat_target[k]))
+    }
+    for id in nodes.stmts {
+        ir.push(mut inputs.fields, c.item.binds[int.widen(id)])
+    }
+    for id in nodes.pat_fields {
+        ir.push(mut inputs.fields, c.item.pat_field[int.widen(id)])
+    }
+    for k in lifted .. list.len(c.item.lifted) {
+        let row = view c.item.lifted[k]
+        if types.callable_noalloc(c.tys, row.ty) {
+            return None
+        }
+        for cap in view row.captures {
+            if ir.map_contains(changed, cap) {
+                return None
+            }
+        }
+        ir.push(mut inputs.lifted, (
+            row.first, row.body.index, row.ty, c.item.lifted_sigs[k].result,
+            ir.dup(row.captures), ir.dup(row.writes),
+        ))
+    }
+    Some(take inputs)
+}
+
 // Check the open body of generic function `i`. True when it stands, false when it has to be read
 // again once the copies it asked for are made or its refusal is on the list.
-fn open_check(m: source.syntax.Module, mut c: Ctx, i: u64) -> Result[bool, Refusal] {
+fn open_check(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    i: u64,
+    mut flows: Map[u64, OpenMoveInputs],
+) -> Result[bool, Refusal] {
     let before = list.len(c.item.inspection.refusals)
     let base = list.len(c.item.local_ty)
     let mut names = no_header_names()
@@ -89,9 +217,25 @@ fn open_check(m: source.syntax.Module, mut c: Ctx, i: u64) -> Result[bool, Refus
         return Ok(false)
     }
     c.signatures[i] = take header
+    let original = ir.dup(c.signatures[i].params)
+    let lifted = list.len(c.item.lifted)
+    let seeds = list.len(c.waits.seeds)
     open_callback_inputs(m, mut c, i)
     if !inspect_body(m, mut c, i)? || c.generic.pending {
         return Ok(false)
+    }
+    // Only a seeded variant discards its cleanup edges in open_round.
+    // Its typing has already observed all calls and specializations.
+    if list.len(c.waits.seeds) != seeds
+        && (c.waits.open.active == NONE || ir.map_contains(flows, i)) {
+        if let Some(take inputs) = open_move_inputs(m, c, i, base, lifted, original) {
+            if c.waits.open.active == NONE {
+                ir.map_insert(mut flows, i, take inputs)
+            } else if let Some(first) = view map.get(flows, i) && first == inputs {
+                leave_scope(mut c, 0)
+                return Ok(true)
+            }
+        }
     }
     c.waits.caller = ir.narrow(i)
     let moved = moves(m, mut c, i, base, list.len(c.item.local_ty))
@@ -102,6 +246,7 @@ fn open_check(m: source.syntax.Module, mut c: Ctx, i: u64) -> Result[bool, Refus
         }
         ir.push(mut c.item.inspection.refusals, (FunctionItem(i), take r))
         abandon_body(mut c)
+        let _ = ir.map_remove(mut flows, i)
     }
     Ok(before == list.len(c.item.inspection.refusals))
 }
@@ -429,6 +574,7 @@ fn open_round(
     mut opened: OpenBodies,
     mut pending: Map[u64, List[u32]],
 ) -> Result[bool, Refusal] {
+    let mut flows: Map[u64, OpenMoveInputs] = map.new()
     let mut again = false
     let seeds = list.len(c.waits.seeds)
     let uses = list.len(c.waits.uses)
@@ -465,7 +611,7 @@ fn open_round(
         let waiting = replace(mut c.generic.pending, false)
         let maker = replace(mut c.generic.maker, ir.narrow(i + 1))
         c.waits.open.active = variant
-        let accepted = open_check(m, mut c, i)?
+        let accepted = open_check(m, mut c, i, mut flows)?
         c.waits.open.active = NONE
         if variant == NONE {
             opened.accepted[i] = accepted
