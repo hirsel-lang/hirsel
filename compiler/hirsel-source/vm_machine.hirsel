@@ -76,6 +76,8 @@ type CauseChain: send {
 
 type ExecState {
     policy: PolicyConfig,
+    callers: List[Frame],
+    edge_args: List[Cell],
     root_cap: u64,
     frame_bytes_live: u64,
     frame_bytes_charged: u64,
@@ -168,6 +170,8 @@ fn account(steps: u64, cap: u64, guest: bool) -> Account {
 fn exec_state(policy: ExecPolicy, root_cap: u64) -> ExecState {
     ExecState(
         policy: policy_config(policy),
+        callers: list.new(),
+        edge_args: list.new(),
         root_cap: root_cap,
         frame_bytes_live: 0,
         frame_bytes_charged: 0,
@@ -444,12 +448,16 @@ fn note_activations(mut st: ExecState, activations: u64) {
     st.needs.activations = order.max(st.needs.activations, activations)
 }
 
-fn arg_cells(ids: List[u32], values: List[Cell]) -> Result[List[Cell], Refusal] {
-    let mut args: List[Cell] = list.with_capacity(list.len(ids))
+fn arg_cells(ids: List[u32], values: List[Cell], mut args: List[Cell]) -> Result[(), Refusal] {
+    if list.capacity(args) < list.len(ids) {
+        args = list.with_capacity(list.len(ids))
+    } else {
+        list.clear(mut args)
+    }
     for v in ids {
         list.push(mut args, read(values, int.widen(v))?)
     }
-    Ok(take args)
+    Ok(())
 }
 
 fn jump_edge(
@@ -458,8 +466,10 @@ fn jump_edge(
     e: closed_ops.Edge,
     mut f: Frame,
     mut a: Account,
+    mut args: List[Cell],
 ) -> Result[(), Refusal] {
-    let args = arg_cells(e.args, f.values)?
+    // All sources precede the target charge and assignments, even for a loop-carried swap.
+    arg_cells(e.args, f.values, mut args)?
     begin(mirror, r, mut f, mut a, int.widen(e.target), args)
 }
 
@@ -496,13 +506,13 @@ fn terminate(
     let db = view r.decoded[f.function]
     let term = view db.code.blocks[f.block].term
     match term {
-        closed_ops.Jump(e) => jump_edge(mirror, r, e, mut f, mut a)?,
+        closed_ops.Jump(e) => jump_edge(mirror, r, e, mut f, mut a, mut st.edge_args)?,
         closed_ops.Branch(cond_id, yes_e, no_e) => {
             let pred = read(f.values, int.widen(cond_id))?
             if pred.bits != 0 {
-                jump_edge(mirror, r, yes_e, mut f, mut a)?
+                jump_edge(mirror, r, yes_e, mut f, mut a, mut st.edge_args)?
             } else {
-                jump_edge(mirror, r, no_e, mut f, mut a)?
+                jump_edge(mirror, r, no_e, mut f, mut a, mut st.edge_args)?
             }
         },
         closed_ops.Switch(sel_id, arms, fallback) => {
@@ -510,17 +520,19 @@ fn terminate(
             let mut matched = false
             for arm in arms {
                 if arm.value == selector.bits {
-                    jump_edge(mirror, r, arm.edge, mut f, mut a)?
+                    jump_edge(mirror, r, arm.edge, mut f, mut a, mut st.edge_args)?
                     matched = true
                     break
                 }
             }
             if !matched {
-                jump_edge(mirror, r, fallback, mut f, mut a)?
+                jump_edge(mirror, r, fallback, mut f, mut a, mut st.edge_args)?
             }
         },
         closed_ops.Return(vals) => {
-            return Ok(Return(arg_cells(vals, f.values)?))
+            let mut args: List[Cell] = list.new()
+            arg_cells(vals, f.values, mut args)?
+            return Ok(Return(take args))
         },
         closed_ops.Raise(cause, handler) => {
             if a.guest {
@@ -571,6 +583,26 @@ fn member(src: Bytes, r: Rule, row: u64, arm: u64, which: u64) -> Result[(u64, u
     Error(Malformed(c.at))
 }
 
+fn projection_row(db: DecodedBody, dst: u64, element: Option[u64]) -> Result[u64, Refusal] {
+    if let Some(row) = element {
+        return Ok(row)
+    }
+    let spec = view db.code.addresses[dst]
+    let base_id: u64 = int.widen(spec.base_id)
+    match spec.base_kind {
+        0 => if db.slot_is_row[base_id] {
+            return Ok(db.slot_rows[base_id])
+        },
+        1 => if db.value_kinds[base_id] == 1 {
+            return Ok(db.value_rows[base_id])
+        },
+        _ => if db.addr_is_row[base_id] {
+            return Ok(db.addr_rows[base_id])
+        },
+    }
+    Error(Malformed(dst))
+}
+
 fn locate(
     src: Bytes,
     r: Rule,
@@ -586,23 +618,7 @@ fn locate(
         1 => read(f.values, base_id)?,
         _ => read(f.addresses, base_id)?,
     }
-    let mut cur_row: Option[u64] = match spec.base_kind {
-        0 => if db.slot_is_row[base_id] {
-            Some(db.slot_rows[base_id])
-        } else {
-            None
-        },
-        1 => if db.value_kinds[base_id] == 1 {
-            Some(db.value_rows[base_id])
-        } else {
-            None
-        },
-        _ => if db.addr_is_row[base_id] {
-            Some(db.addr_rows[base_id])
-        } else {
-            None
-        },
-    }
+    let mut element: Option[u64] = None
     let mut field_at = 0u64
     let mut selected = false
     f.packed[dst] = false
@@ -630,10 +646,7 @@ fn locate(
                 let mut row = if selected {
                     row_at(src, r, field_at)?
                 } else {
-                    let Some(r0) = cur_row else {
-                        return Error(Malformed(dst))
-                    }
-                    r0
+                    projection_row(db, dst, element)?
                 }
                 let repr = src[r.layouts[row] + 32]
                 if repr == 7 || repr == 8 || repr == 10 || repr == 11 {
@@ -660,7 +673,7 @@ fn locate(
                         }
                         field_at = child
                         selected = true
-                        cur_row = None
+                        element = None
                         continue
                     }
                     if edge == 2 || edge == 3 {
@@ -694,7 +707,7 @@ fn locate(
                 p = plus(p, delta)?
                 field_at = child
                 selected = true
-                cur_row = None
+                element = None
             },
             closed_ops.VariantFieldStep(arm_id, which_id) => {
                 let arm: u64 = int.widen(arm_id)
@@ -702,10 +715,7 @@ fn locate(
                 let mut row = if selected {
                     row_at(src, r, field_at)?
                 } else {
-                    let Some(r0) = cur_row else {
-                        return Error(Malformed(dst))
-                    }
-                    r0
+                    projection_row(db, dst, element)?
                 }
                 let repr = src[r.layouts[row] + 32]
                 if repr == 7 || repr == 8 || repr == 10 || repr == 11 {
@@ -723,7 +733,7 @@ fn locate(
                 p = plus(p, delta)?
                 field_at = child
                 selected = true
-                cur_row = None
+                element = None
             },
             closed_ops.IndexStep(v) => {
                 indexed = Some(reg_bits(f.values, int.widen(v))?)
@@ -742,10 +752,10 @@ fn locate(
                 if src[r.layouts[child] + 32] == 7 {
                     field_at = one_field(src, r.layouts[child])?
                     selected = true
-                    cur_row = None
+                    element = None
                 } else {
                     selected = false
-                    cur_row = Some(child)
+                    element = Some(child)
                 }
             },
             closed_ops.OffsetStep(v) => {
@@ -1181,6 +1191,7 @@ fn execute(
             f.values[int.widen(dst_id)] = read(f.addresses, int.widen(addr_id))?
         },
         closed_ops.Create(dst_id, avail_id, entry_opt, ckind, csite, charge, capacity, n_id, _) => {
+            charge_room(mut h, mut a, mut st, f, charge.amount)?
             create(
                 src,
                 r,
@@ -1207,6 +1218,7 @@ fn execute(
             meter.release(mut a.bytes, price)
         },
         closed_ops.ChargeEnter(addr_id, adm_id, avail_id, charge, replace_flag) => {
+            charge_room(mut h, mut a, mut st, f, charge.amount)?
             let addr: u64 = int.widen(addr_id)
             let admitted: u64 = int.widen(adm_id)
             let available: u64 = int.widen(avail_id)
@@ -1258,6 +1270,7 @@ fn execute(
             copy_range(mut h, to, from, n)?
         },
         closed_ops.Grow(dst_id, avail_id, addr_id, charge, _, cap_id, moved_id, refund_id) => {
+            charge_room(mut h, mut a, mut st, f, charge.amount)?
             grow(
                 src,
                 r,
@@ -1401,6 +1414,9 @@ fn execute(
             f.failure = opt_u64(fail_opt)
         },
         closed_ops.BoundBytesEnter(fits_id, avail_id, n_id) => {
+            if !st.policy.charge_frames {
+                sweep(mut h, mut a, mut st, f)
+            }
             if !st.policy.allow_extended {
                 return Error(Malformed(57))
             }
@@ -1525,6 +1541,9 @@ fn execute(
             }
         },
         closed_ops.IsolateEnter(entered_id, avail_id) => {
+            if !st.policy.charge_frames {
+                make_room(mut h, mut a, mut st, f, 32)
+            }
             if !st.policy.allow_extended {
                 return Error(Malformed(63))
             }
@@ -1771,12 +1790,12 @@ fn dispatch(
     mut st: ExecState,
     args: List[Cell],
 ) -> Result[List[Cell], Refusal] {
-    let mut callers: List[Frame] = list.new()
     let mut f = enter(mirror, r, mut h, mut a, mut st, 0, 0, args)?
-    let result = turns(mirror, src, r, mut h, mut a, mut st, mut callers, mut f)
+    let result = turns(mirror, src, r, mut h, mut a, mut st, mut f)
     if let Error(reason) = result && reason != Failed {
-        mark_trail(r, mut st, callers, f)
+        mark_trail(r, mut st, f)
     }
+    list.clear(mut st.callers)
     result
 }
 
@@ -1814,83 +1833,29 @@ fn leave_cells(mut cells: List[Cell], made: (u32, u32), kept: List[u32]) {
     }
 }
 
-// Whether `inst` needs room that storage no longer held could give, or reads how much is held.
-fn wants_room(
-    inst: closed_ops.Inst,
-    h: Heap,
-    a: Account,
-    st: ExecState,
-    f: Frame,
-) -> Result[bool, Refusal] {
-    let need = match inst {
-        closed_ops.Create(_, _, _, _, _, charge, _, _, _)
-            | closed_ops.Grow(_, _, _, charge, _, _, _, _)
-            | closed_ops.ChargeEnter(_, _, _, charge, _) => {
-            reg_bits(f.values, int.widen(charge.amount))?
-        },
-        closed_ops.IsolateEnter(_, _) => 32,
-        closed_ops.BoundBytesEnter(_, _, _) => return Ok(true),
-        closed_ops.Const(..)
-            | closed_ops.Static(..)
-            | closed_ops.Function(..)
-            | closed_ops.Descriptor(..)
-            | closed_ops.Unary(..)
-            | closed_ops.Binary(..)
-            | closed_ops.Compare(..)
-            | closed_ops.Convert(..)
-            | closed_ops.IntOp(..)
-            | closed_ops.FloatFma(..)
-            | closed_ops.ScalarUnary(..)
-            | closed_ops.Locate(..)
-            | closed_ops.Load(..)
-            | closed_ops.Store(..)
-            | closed_ops.SlotLive(..)
-            | closed_ops.SlotDead(..)
-            | closed_ops.MaskBit(..)
-            | closed_ops.Call(..)
-            | closed_ops.Address(..)
-            | closed_ops.Discard(..)
-            | closed_ops.ChargeLive(..)
-            | closed_ops.ChargeRefund(..)
-            | closed_ops.Copy(..)
-            | closed_ops.TagRead(..)
-            | closed_ops.TagWrite(..)
-            | closed_ops.RegionOpen(..)
-            | closed_ops.RegionClose(..)
-            | closed_ops.RegionTrim(..)
-            | closed_ops.Drop(..)
-            | closed_ops.Share(..)
-            | closed_ops.Release(..)
-            | closed_ops.Unique(..)
-            | closed_ops.Step(..)
-            | closed_ops.Promote(..)
-            | closed_ops.VecWidth(..)
-            | closed_ops.VecOp(..)
-            | closed_ops.VecTernary(..)
-            | closed_ops.VecShuffle(..)
-            | closed_ops.VecGetLane(..)
-            | closed_ops.VecPutLane(..)
-            | closed_ops.Invariant(..)
-            | closed_ops.Point(..)
-            | closed_ops.ClosureInit(..)
-            | closed_ops.CarrierInit(..)
-            | closed_ops.SeqItem(..)
-            | closed_ops.SeqTruncate(..)
-            | closed_ops.Exchange(..)
-            | closed_ops.BoundBytesLeave
-            | closed_ops.BoundStepsEnter(..)
-            | closed_ops.BoundStepsLeave(..)
-            | closed_ops.IsolateLeave
-            | closed_ops.IsolateCatchCauses(..)
-            | closed_ops.IsolateFailCauses(..)
-            | closed_ops.IsolateCauseItem(..)
-            | closed_ops.IsolateCauseNext(..)
-            | closed_ops.Refuse(..)
-            | closed_ops.Count(..)
-            | closed_ops.Ended(..)
-            | closed_ops.Moved(..) => return Ok(false),
+fn sweep(mut h: Heap, mut a: Account, mut st: ExecState, f: Frame) {
+    reclaim(mut h, mut a, st.callers, f)
+    st.sweep = 2 * list.len(h.blocks) + 256
+}
+
+fn make_room(mut h: Heap, mut a: Account, mut st: ExecState, f: Frame, need: u64) {
+    if need > a.bytes.cap - a.bytes.used || list.len(h.blocks) > st.sweep {
+        sweep(mut h, mut a, mut st, f)
     }
-    Ok(need > a.bytes.cap - a.bytes.used || list.len(h.blocks) > st.sweep)
+}
+
+fn charge_room(
+    mut h: Heap,
+    mut a: Account,
+    mut st: ExecState,
+    f: Frame,
+    amount: u32,
+) -> Result[(), Refusal] {
+    if !st.policy.charge_frames {
+        let need = reg_bits(f.values, int.widen(amount))?
+        make_room(mut h, mut a, mut st, f, need)
+    }
+    Ok(())
 }
 
 // Charged storage that ends with its last owner. The rest lasts until the run ends.
@@ -1972,7 +1937,7 @@ fn reclaim(mut h: Heap, mut a: Account, callers: List[Frame], f: Frame) {
     }
 }
 
-fn mark_trail(r: Rule, mut st: ExecState, callers: List[Frame], f: Frame) {
+fn mark_trail(r: Rule, mut st: ExecState, f: Frame) {
     list.clear(mut st.trail)
     let code = view r.decoded[f.function].code
     if !list.is_empty(code.inst_sites) {
@@ -1982,10 +1947,10 @@ fn mark_trail(r: Rule, mut st: ExecState, callers: List[Frame], f: Frame) {
             list.push(mut st.trail, code.inst_sites[f.block][f.inst_idx - 1])
         }
     }
-    let mut i = list.len(callers)
+    let mut i = list.len(st.callers)
     while i != 0 {
         i -= 1
-        let g = view callers[i]
+        let g = view st.callers[i]
         let sites = view r.decoded[g.function].code.inst_sites
         if !list.is_empty(sites) {
             list.push(mut st.trail, sites[g.block][g.inst_idx - 1])
@@ -2000,34 +1965,38 @@ fn turns(
     mut h: Heap,
     mut a: Account,
     mut st: ExecState,
-    mut callers: List[Frame],
     mut f: Frame,
 ) -> Result[List[Cell], Refusal] {
     loop {
-        let inst_count = list.len(r.decoded[f.function].code.blocks[f.block].insts)
-        let action = if f.inst_idx >= inst_count {
-            let causes = list.len(a.causes)
-            st.ending = true
-            let ended = terminate(mirror, r, h, mut f, mut a, mut st)?
-            if list.len(a.causes) != causes {
-                mark_trail(r, mut st, callers, f)
+        let db = view r.decoded[f.function]
+        let insts = view db.code.blocks[f.block].insts
+        let inst_count = list.len(insts)
+        // Only Next from an instruction stays in this block. A terminator or handler can
+        // change it even when the frame stays the same.
+        let action: Action = loop {
+            if f.inst_idx >= inst_count {
+                let causes = list.len(a.causes)
+                st.ending = true
+                let ended = terminate(mirror, r, h, mut f, mut a, mut st)?
+                if list.len(a.causes) != causes {
+                    mark_trail(r, mut st, f)
+                }
+                st.ending = false
+                break take ended
             }
-            st.ending = false
-            ended
-        } else {
             instruction(mirror, mut a)?
             let idx = f.inst_idx
             f.inst_idx += 1
             f.failure = None
             st.cause_recorded = false
-            let db = view r.decoded[f.function]
-            let inst = view db.code.blocks[f.block].insts[idx]
-            if !st.policy.charge_frames && wants_room(inst, h, a, st, f)? {
-                reclaim(mut h, mut a, callers, f)
-                st.sweep = 2 * list.len(h.blocks) + 256
-            }
-            let action = match execute(mirror, src, r, db, mut h, mut a, mut st, mut f, inst) {
-                Ok(x) => x,
+            let inst = view insts[idx]
+            match execute(mirror, src, r, db, mut h, mut a, mut st, mut f, inst) {
+                Ok(take x) => {
+                    if let Next = x {
+                        continue
+                    }
+                    break take x
+                },
                 Error(reason) => {
                     if reason != Failed {
                         return Error(reason)
@@ -2036,33 +2005,33 @@ fn turns(
                         let entry = instruction_cause_entry(inst, f)?
                         record_cause(mut a, mut st, take entry)
                     }
-                    mark_trail(r, mut st, callers, f)
+                    mark_trail(r, mut st, f)
                     if let Some(target) = f.failure {
                         begin(mirror, r, mut f, mut a, target, list.new())?
-                        continue
+                        break Next
                     }
-                    Propagate
+                    break Propagate
                 },
             }
-            take action
         }
         match take action {
             Next => {},
             Admit => {
-                if list.len(callers) + 1 >= st.policy.max_activations {
+                let depth = list.len(st.callers) + 1
+                if depth >= st.policy.max_activations {
                     return Error(Activations)
                 }
-                note_activations(mut st, list.len(callers) + 2)
+                note_activations(mut st, depth + 1)
             },
             Enter(target, arguments) => {
-                let depth = list.len(callers) + 1
+                let depth = list.len(st.callers) + 1
                 let mut child = enter(mirror, r, mut h, mut a, mut st, depth, target, arguments)?
                 child.covered = f.covered
-                list.push(mut callers, replace(mut f, take child))
+                list.push(mut st.callers, replace(mut f, take child))
             },
             Return(take results) => {
                 leave(r, mut h, mut a, mut st, f)?
-                let Some(parent) = list.pop(mut callers) else {
+                let Some(parent) = list.pop(mut st.callers) else {
                     return Ok(take results)
                 }
                 f = take parent
@@ -2075,7 +2044,7 @@ fn turns(
             Propagate => {
                 loop {
                     leave(r, mut h, mut a, mut st, f)?
-                    let Some(parent) = list.pop(mut callers) else {
+                    let Some(parent) = list.pop(mut st.callers) else {
                         return Error(Failed)
                     }
                     f = take parent
