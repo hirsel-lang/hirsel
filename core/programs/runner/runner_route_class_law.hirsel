@@ -1,0 +1,277 @@
+fn class_bytes(tag: u8, n: u64) -> Bytes {
+    let mut key: Bytes = list.new()
+    list.push(mut key, tag)
+    list.put_word_be(mut key, n)
+    key
+}
+
+fn class_note(limit: u64, covers: u64, what: String) -> String {
+    let mut msg = string.from(what)
+    string.push(mut msg, " at limit ")
+    string.push(mut msg, "\(limit)")
+    string.push(mut msg, " covers ")
+    string.push(mut msg, "\(covers)")
+    msg
+}
+
+fn class_image(cover_count: u64) -> Arc[Viewed] {
+    let mut covers: List[Cover] = list.new()
+    for i in 0u64 .. cover_count {
+        list.push(
+            mut covers,
+            Cover(
+                slot: 0u16,
+                low: arc.new(class_bytes(1u8, i)),
+                high: arc.new(class_bytes(1u8, i + 1u64)),
+                tail: None,
+            ),
+        )
+    }
+    let mut reads: List[store.Read] = list.new()
+    list.push(mut reads, store.Span(class_bytes(2u8, 0u64), class_bytes(2u8, 1u64)))
+    list.push(mut reads, store.Span(class_bytes(3u8, 0u64), class_bytes(3u8, 0u64)))
+    arc.new(Viewed(
+        covers: take covers,
+        published: list.new(),
+        value: list.new(),
+        reads: take reads,
+    ))
+}
+
+fn class_input(issuer: u8, n: u64) -> SubscriptionInput {
+    SubscriptionInput(
+        required: None,
+        grants: None,
+        room: Some(SubscriptionLease(
+            debit: arc.new(64u64),
+            ledger: 65536u64,
+            frame_limit: 262144u64,
+            record_limit: 262144u64,
+            json_keys: false,
+        )),
+        key: arc.new(class_bytes(4u8, n)),
+        arg: list.new(),
+        caller: arc.new(store.Caller(issuer: issuer, subject: list.new())),
+    )
+}
+
+fn class_hit(
+    subs: Subscriptions,
+    serial: u64,
+    key: Bytes,
+    read_only: bool,
+) -> Result[Option[bool], String] {
+    let mut hits: Map[u64, bool] = map.new()
+    if let Error(_) = route_hit(subs.root, clone(key), None, read_only, mut hits) {
+        return Error("route hit failed")
+    }
+    let mut sliced: Map[u64, bool] = map.new()
+    if let Error(_) = route_hit_slice(subs.root, key, None, read_only, mut sliced) {
+        return Error("frame route hit failed")
+    }
+    let direct = option.copied(map.get(hits, serial))
+    let framed = option.copied(map.get(sliced, serial))
+    if direct != framed {
+        return Error("read and frame classification disagreed")
+    }
+    Ok(direct)
+}
+
+fn class_fence(
+    subs: Subscriptions,
+    serial: u64,
+    read: bool,
+    first: bool,
+    second: bool,
+) -> Result[(), String] {
+    let mut fenced = Fenced(sessions: map.new())
+    mark_round_hits(subs, [(serial, read)], mut fenced)
+    if map.contains(fenced.sessions, 1u64) != first
+        || map.contains(fenced.sessions, 2u64) != second {
+        return Error("session fence did not follow the route kind")
+    }
+    Ok(())
+}
+
+fn class_expect(
+    subs: Subscriptions,
+    serial: u64,
+    key: Bytes,
+    read_only: bool,
+    want: Option[bool],
+    first: bool,
+    second: bool,
+) -> Result[(), String] {
+    let got = class_hit(subs, serial, key, read_only)?
+    if got != want {
+        return Error("route kind did not match the staged cover or read")
+    }
+    if let Some(read) = got {
+        class_fence(subs, serial, read, first, second)?
+    }
+    Ok(())
+}
+
+fn class_join(
+    mut subs: Subscriptions,
+    who: u64,
+    issuer: u8,
+    key: Arc[ViewKey],
+    image: Arc[Viewed],
+) -> Result[(), String] {
+    if let Error(_) = add_subscription(
+        mut subs,
+        who,
+        1u32,
+        SubGeneration(n: 1u64),
+        class_input(issuer, who),
+        Some((arc.share(key), arc.share(image), None)),
+        0u64,
+        list.new(),
+    ) {
+        return Error("subscription did not join")
+    }
+    Ok(())
+}
+
+fn class_case(db: store.Db, limit: u64, cover_count: u64) -> Result[(), String] waits {
+    let mut subs = subscriptions_with_cover_max(limit)
+    if subs.cover_max != limit {
+        return Error(class_note(limit, cover_count, string.from("subscription lost its limit")))
+    }
+    let key = arc.new(ViewKey(
+        entry: arc.new(class_bytes(9u8, limit)),
+        argument: class_bytes(9u8, cover_count),
+        audience: AnyCaller,
+    ))
+    let image = class_image(cover_count)
+    class_join(mut subs, 1u64, 1u8, arc.share(key), arc.share(image))?
+    class_join(mut subs, 2u64, 2u8, arc.share(key), arc.share(image))?
+    let serial = option.unwrap(sub_at(subs, 1u64, 1u32)).routes
+    if option.unwrap(sub_at(subs, 2u64, 1u32)).routes != serial {
+        return Error(class_note(limit, cover_count, string.from("subscribers split the view")))
+    }
+    let shared = option.unwrap(seat_value(subs.indexed, serial))
+    if shared.live != 2u64 || list.len(shared.routes) != cover_count + 1u64 {
+        return Error(class_note(limit, cover_count, string.from("live routes were not staged")))
+    }
+    let read_key = class_bytes(2u8, 0u64)
+    let empty_key = class_bytes(3u8, 0u64)
+    class_expect(subs, serial, clone(read_key), false, Some(true), true, true)
+        ?=> |_| class_note(limit, cover_count, string.from("live read did not fence"))
+    class_expect(subs, serial, clone(read_key), true, Some(true), true, true)
+        ?=> |_| class_note(limit, cover_count, string.from("read-only read missed"))
+    class_expect(subs, serial, empty_key, false, None, false, false)
+        ?=> |_| class_note(limit, cover_count, string.from("empty read was staged"))
+    if cover_count != 0u64 {
+        let first = class_bytes(1u8, 0u64)
+        let last = class_bytes(1u8, cover_count - 1u64)
+        class_expect(subs, serial, clone(first), false, Some(false), false, false)
+            ?=> |_| class_note(limit, cover_count, string.from("cover hit fenced"))
+        class_expect(subs, serial, clone(first), true, None, false, false)
+            ?=> |_| class_note(limit, cover_count, string.from("read-only cover hit"))
+        class_expect(subs, serial, last, false, Some(false), false, false)
+            ?=> |_| class_note(limit, cover_count, string.from("later cover was classified as a read"))
+    }
+    end_entry(mut subs, 1u64, 1u32)
+    let ended = option.unwrap(sub_at(subs, 1u64, 1u32))
+    let halfway = option.unwrap(seat_value(subs.indexed, serial))
+    if ended.state != SubEnded
+        || halfway.live != 1u64
+        || list.len(halfway.routes) != cover_count + 1u64
+        || option.is_none(halfway.key)
+        || option.is_none(halfway.image) {
+        return Error(class_note(
+            limit,
+            cover_count,
+            string.from("one departure dropped the live view"),
+        ))
+    }
+    class_expect(subs, serial, clone(read_key), false, Some(true), true, true)
+        ?=> |_| class_note(limit, cover_count, string.from("ended peer lost the read fence"))
+    end_entry(mut subs, 2u64, 1u32)
+    let retired = option.unwrap(seat_value(subs.indexed, serial))
+    if option.unwrap(sub_at(subs, 2u64, 1u32)).state != SubEnded
+        || retired.live != 0u64
+        || list.len(retired.routes) != 1u64
+        || option.is_some(retired.key)
+        || option.is_some(retired.image) {
+        return Error(class_note(limit, cover_count, string.from("ending kept a live image or a cover")))
+    }
+    class_expect(subs, serial, clone(read_key), false, Some(true), true, true)
+        ?=> |_| class_note(limit, cover_count, string.from("ended read did not fence"))
+    class_expect(subs, serial, clone(read_key), true, Some(true), true, true)
+        ?=> |_| class_note(limit, cover_count, string.from("ended read-only hit missed"))
+    if cover_count != 0u64 {
+        class_expect(
+            subs,
+            serial,
+            class_bytes(1u8, cover_count - 1u64),
+            false,
+            None,
+            false,
+            false,
+        ) ?=> |_| class_note(limit, cover_count, string.from("ended cover route remained"))
+    }
+    let registered: Registry[(), ()] = registry()
+    let mut board = Board(
+        r: take registered,
+        h: arc.new(()),
+        read_handle: result.unwrap(store.reader(db)),
+        reads: publisher_reads(),
+        base: RowsAt(store.snapshot(db)),
+        newest: None,
+        subs: take subs,
+    )
+    let mut projected: Option[CoverProjection] = None
+    if option.is_some(view_round(board, store.snapshot(db), serial, true, mut projected)) {
+        return Error(class_note(limit, cover_count, string.from("ended entry reran the view")))
+    }
+    let _ = remove_sub(mut board.subs, 1u64, 1u32)
+    if option.is_some(sub_at(board.subs, 1u64, 1u32))
+        || option.is_none(seat_value(board.subs.indexed, serial)) {
+        return Error(class_note(limit, cover_count, string.from("one unsubscribe removed the view")))
+    }
+    class_expect(board.subs, serial, clone(read_key), false, Some(true), false, true)
+        ?=> |_| class_note(limit, cover_count, string.from("remaining subscriber lost the read"))
+    let _ = remove_sub(mut board.subs, 2u64, 1u32)
+    if option.is_some(sub_at(board.subs, 2u64, 1u32))
+        || option.is_some(seat_value(board.subs.indexed, serial))
+        || option.is_some(board.subs.root) {
+        return Error(class_note(
+            limit,
+            cover_count,
+            string.from("final unsubscribe left a route"),
+        ))
+    }
+    let gone = class_hit(
+        board.subs,
+        serial,
+        read_key,
+        false,
+    ) ?=> |_| class_note(limit, cover_count, string.from("removed route could not be probed"))
+    if option.is_some(gone) {
+        return Error(class_note(limit, cover_count, string.from("final unsubscribe left a hit")))
+    }
+    Ok(())
+}
+
+fn route_class_keeps_read_fences(clock: Clock, random: Random) -> Result[(), String] waits {
+    let mut db = result.unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    for limit in [1u64, 8u64, 14u64, 15u64, 16u64, 32u64] {
+        for cover_count in [0u64, 1u64, 16u64] {
+            class_case(db, limit, cover_count)?
+        }
+    }
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
+@test
+fn test_route_class_keeps_read_fences(clock: Clock, random: Random) -> Result[(), String] waits {
+    route_class_keeps_read_fences(clock, random)
+}
