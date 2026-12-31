@@ -3693,15 +3693,28 @@ fn offset_order(
     s: WordView,
     to: List[u64],
     k: Facts,
-    t: u64,
-    low: u64,
+    path: OrderPath,
+    start: (u64, u64),
     high: u64,
 ) -> Option[bool] {
-    let (base, offset) = option.unwrap_or(add_const_parts(b, s, to, k, low), (low, 0))
-    let end = if k.enters[high].0 != PR_NONE
-        && !list.is_empty(f.headers)
-        && f.headers[k.enters[high].0] {
-        started(b, f, idom, s, to, k, high, ir.Add)?
+    let (base, offset) = start
+    let head = k.enters[high].0
+    let end = if head != PR_NONE && !list.is_empty(f.headers) && f.headers[head] {
+        if list.len(f.preds[head]) < 2 {
+            return None
+        }
+        let ways = passed(b, f, to, k, high)
+        let mut sum = false
+        for (_, arg) in ways {
+            if let Some(ir.Binary(op: ir.Add, ..)) = mask_inst(b, k.at, value_of(arg)) {
+                sum = true
+                break
+            }
+        }
+        if !sum {
+            return None
+        }
+        starts_with(b, f, idom, s, to, k, high, ir.Add, ways)?
     } else {
         high
     }
@@ -3711,7 +3724,7 @@ fn offset_order(
         }
         if exact_parts(b, to, k, end) != None
             || k.top[base] <= int.U64_MAX - width
-            || most_at(b, f, idom, s, to, k, base, t, FACT_DEPTH) <= int.U64_MAX - width {
+            || most_on(b, f, idom, s, to, k, base, path, FACT_DEPTH) <= int.U64_MAX - width {
             return Some(offset < width)
         }
     } else if let Some((ir.Add, l, r)) = exact_parts(b, to, k, end) && (base == l || base == r) {
@@ -3720,7 +3733,7 @@ fn offset_order(
         } else {
             l
         }
-        let width = lowest_at(b, f, idom, s, to, k, step, t, FACT_DEPTH)
+        let width = lowest_on(b, f, idom, s, to, k, step, path, FACT_DEPTH)
         if offset <= width {
             return Some(offset < width)
         }
@@ -3744,7 +3757,7 @@ fn words_below(
         return true
     }
     let mut bounds = BoundsAt(cap: None, floor: None)
-    let mut orders: Option[List[Order]] = None
+    let mut orders: Option[OrderPath] = None
     below_with_bounds(b, f, idom, s, to, k, q, t, mut bounds, mut orders)
 }
 
@@ -3753,6 +3766,14 @@ fn words_below(
 type BoundsAt: plain {
     cap: Option[u64],
     floor: Option[u64],
+}
+
+// A wrapping subtraction contributes an order but not an arithmetic
+// premise for lifting bounds through sums or differences.
+type OrderPath {
+    block: u64,
+    all: List[Order],
+    wrapped: List[u64]
 }
 
 // All directions of a comparison see the same immutable path. Direct
@@ -3765,8 +3786,9 @@ fn comparison_orders(
     to: List[u64],
     k: Facts,
     t: u64,
-) -> List[Order] {
+) -> OrderPath {
     let mut edges: List[Order] = []
+    let mut wrapped: List[u64] = []
     let mut walk = Climb(node: t * 2, left: FACT_CLIMB)
     while let Some((edge, same)) = next_order(b, f, idom, s, to, k, mut walk) {
         let ways: u64 = if same {
@@ -3782,11 +3804,12 @@ fn comparison_orders(
             }
             list.push(mut edges, o)
             if let Some(wo) = wrapping_sub_order(b, s, to, k, o) {
+                list.push(mut wrapped, list.len(edges))
                 list.push(mut edges, wo)
             }
         }
     }
-    take edges
+    OrderPath(block: t, all: take edges, wrapped: take wrapped)
 }
 
 // After "while i < end && a[i] ...", testing the same condition again
@@ -3857,16 +3880,22 @@ fn below_with_bounds(
     q: Order,
     t: u64,
     mut bounds: BoundsAt,
-    mut orders: Option[List[Order]],
+    mut orders: Option[OrderPath],
 ) -> bool {
     if by_definition(b, f, idom, s, to, k, q, FACT_DEPTH) {
         return true
+    }
+    if option.is_none(view orders) {
+        orders = Some(comparison_orders(b, f, idom, s, to, k, t))
+    }
+    let Some(path) = view orders else {
+        return false
     }
     if !q.strict || !word_is(s, q.high, 0) {
         let cap = if let Some(value) = bounds.cap {
             value
         } else {
-            let value = most_at(b, f, idom, s, to, k, q.low, t, FACT_DEPTH)
+            let value = most_on(b, f, idom, s, to, k, q.low, path, FACT_DEPTH)
             bounds.cap = Some(value)
             value
         }
@@ -3874,7 +3903,7 @@ fn below_with_bounds(
             let floor = if let Some(value) = bounds.floor {
                 value
             } else {
-                let value = lowest_at(b, f, idom, s, to, k, q.high, t, FACT_DEPTH)
+                let value = lowest_on(b, f, idom, s, to, k, q.high, path, FACT_DEPTH)
                 bounds.floor = Some(value)
                 value
             }
@@ -3887,12 +3916,7 @@ fn below_with_bounds(
         return true
     }
     let sum = exact_parts(b, to, k, q.low)
-    if option.is_none(view orders) {
-        orders = Some(comparison_orders(b, f, idom, s, to, k, t))
-    }
-    let Some(all) = view orders else {
-        return false
-    }
+    let all = view path.all
     for o in all {
         if try_edge_direct(b, f, idom, s, to, k, q, sum, o) {
             return true
@@ -3909,6 +3933,8 @@ fn below_with_bounds(
             return true
         }
         let high_sub = edge_proves_sub_safe(b, s, to, k, edges, q.high)
+        let low_parts = add_const_parts(b, s, to, k, q.low)
+        let start = option.unwrap_or(low_parts, (q.low, 0))
         let mut reach = Reach(vals: [q.low; 16], stricts: [false; 16], count: 1)
         for e in edges {
             if q.low == e.low {
@@ -3916,14 +3942,14 @@ fn below_with_bounds(
             }
             if cursor_order(b, f, idom, s, to, k, q.low, e.low) {
                 push_reach(mut reach, s, e.high, e.strict)
-            } else if let Some(strict) = offset_order(b, f, idom, s, to, k, t, q.low, e.low) {
+            } else if let Some(strict) = offset_order(b, f, idom, s, to, k, path, start, e.low) {
                 if checked_on_exit(b, f, idom, s, to, k, e.low, q.high, t) {
                     return true
                 }
                 push_reach(mut reach, s, e.high, strict || e.strict)
             }
         }
-        if let Some((base, off)) = add_const_parts(b, s, to, k, q.low) {
+        if let Some((base, off)) = low_parts {
             let mut bases = Reach(vals: [base; 16], stricts: [false; 16], count: 1)
             let mut bidx = 0u64
             while bidx < bases.count {
@@ -4203,131 +4229,132 @@ fn lowest_at(
     if s.root[x] == PR_NONE {
         return s.offset[x]
     }
+    let path = comparison_orders(b, f, idom, s, to, k, t)
+    lowest_on(b, f, idom, s, to, k, x, path, depth)
+}
+
+fn lowest_on(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    x: u64,
+    path: OrderPath,
+    depth: u64,
+) -> u64 {
+    if s.root[x] == PR_NONE {
+        return s.offset[x]
+    }
     let mut bot = k.lo[x]
-    let mut walk = Climb(node: t * 2, left: FACT_CLIMB)
-    while let Some((edge, same)) = next_order(b, f, idom, s, to, k, mut walk) {
-        let ways: u64 = if same {
-            2
-        } else {
-            1
+    let mut wrapped = 0u64
+    for i in 0u64 .. list.len(path.all) {
+        let o = path.all[i]
+        if wrapped < list.len(path.wrapped) && path.wrapped[wrapped] == i {
+            wrapped += 1
+            if o.high != x {
+                continue
+            }
         }
-        for way in 0 .. ways {
-            let o = if way == 0 {
-                edge
+        let parts = if o.high != x && k.exact[o.high] && !k.signed[o.high] {
+            exact_parts(b, to, k, o.high)
+        } else {
+            None
+        }
+        if o.high == x {
+            let low = if s.root[o.low] == PR_NONE {
+                s.offset[o.low]
+            } else if depth > 0 {
+                lowest_on(b, f, idom, s, to, k, o.low, path, depth - 1)
             } else {
-                Order(low: edge.high, high: edge.low, strict: false)
+                k.lo[o.low]
             }
-            let parts = if o.high != x && k.exact[o.high] && !k.signed[o.high] {
-                exact_parts(b, to, k, o.high)
+            bot = more(
+                bot,
+                if o.strict {
+                    added(low, 1)
+                } else {
+                    low
+                },
+            )
+        } else if let Some((ir.Sub, sub_l, sub_r)) = parts && sub_l == x {
+            let low = if s.root[o.low] == PR_NONE {
+                s.offset[o.low]
+            } else if depth > 0 {
+                lowest_on(b, f, idom, s, to, k, o.low, path, depth - 1)
             } else {
-                None
+                k.lo[o.low]
             }
-            if o.high == x {
-                let low = if s.root[o.low] == PR_NONE {
-                    s.offset[o.low]
-                } else if depth > 0 {
-                    lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
+            if !(o.strict && low == 18446744073709551615) {
+                let eff = if o.strict {
+                    low + 1
                 } else {
-                    k.lo[o.low]
+                    low
                 }
-                bot = more(
-                    bot,
-                    if o.strict {
-                        added(low, 1)
-                    } else {
-                        low
-                    },
-                )
-            } else if let Some((ir.Sub, sub_l, sub_r)) = parts && sub_l == x {
-                let low = if s.root[o.low] == PR_NONE {
-                    s.offset[o.low]
+                let r_lo = if s.root[sub_r] == PR_NONE {
+                    s.offset[sub_r]
                 } else if depth > 0 {
-                    lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
+                    lowest_on(b, f, idom, s, to, k, sub_r, path, depth - 1)
                 } else {
-                    k.lo[o.low]
+                    k.lo[sub_r]
                 }
-                if !(o.strict && low == 18446744073709551615) {
-                    let eff = if o.strict {
-                        low + 1
-                    } else {
-                        low
-                    }
+                bot = more(bot, added(eff, r_lo))
+            }
+        } else if let Some((sa, sub_r)) = sat_sub_parts(b, f, idom, s, to, k, o.high) && sa == x {
+            let low = if s.root[o.low] == PR_NONE {
+                s.offset[o.low]
+            } else if depth > 0 {
+                lowest_on(b, f, idom, s, to, k, o.low, path, depth - 1)
+            } else {
+                k.lo[o.low]
+            }
+            if !(o.strict && low == 18446744073709551615) {
+                let eff = if o.strict {
+                    low + 1
+                } else {
+                    low
+                }
+                if eff >= 1 {
                     let r_lo = if s.root[sub_r] == PR_NONE {
                         s.offset[sub_r]
                     } else if depth > 0 {
-                        lowest_at(b, f, idom, s, to, k, sub_r, t, depth - 1)
+                        lowest_on(b, f, idom, s, to, k, sub_r, path, depth - 1)
                     } else {
                         k.lo[sub_r]
                     }
                     bot = more(bot, added(eff, r_lo))
                 }
-            } else if let Some(
-                (sa, sub_r),
-            ) = sat_sub_parts(b, f, idom, s, to, k, o.high) && sa == x {
-                let low = if s.root[o.low] == PR_NONE {
-                    s.offset[o.low]
-                } else if depth > 0 {
-                    lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
-                } else {
-                    k.lo[o.low]
-                }
-                if !(o.strict && low == 18446744073709551615) {
-                    let eff = if o.strict {
-                        low + 1
-                    } else {
-                        low
-                    }
-                    if eff >= 1 {
-                        let r_lo = if s.root[sub_r] == PR_NONE {
-                            s.offset[sub_r]
-                        } else if depth > 0 {
-                            lowest_at(b, f, idom, s, to, k, sub_r, t, depth - 1)
-                        } else {
-                            k.lo[sub_r]
-                        }
-                        bot = more(bot, added(eff, r_lo))
-                    }
-                }
-            } else if let Some((ir.Add, add_l, add_r)) = parts && (add_l == x || add_r == x) {
-                let low = if s.root[o.low] == PR_NONE {
-                    s.offset[o.low]
-                } else if depth > 0 {
-                    lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
-                } else {
-                    k.lo[o.low]
-                }
-                if !(o.strict && low == 18446744073709551615) {
-                    let eff = if o.strict {
-                        low + 1
-                    } else {
-                        low
-                    }
-                    let other = if add_l == x {
-                        add_r
-                    } else {
-                        add_l
-                    }
-                    let other_hi = if s.root[other] == PR_NONE {
-                        s.offset[other]
-                    } else if depth > 0 {
-                        most_at(b, f, idom, s, to, k, other, t, depth - 1)
-                    } else {
-                        k.top[other]
-                    }
-                    if eff > other_hi {
-                        bot = more(bot, eff - other_hi)
-                    }
-                }
             }
-            if let Some(wo) = wrapping_sub_order(b, s, to, k, o) && wo.high == x {
-                let low = if s.root[wo.low] == PR_NONE {
-                    s.offset[wo.low]
-                } else if depth > 0 {
-                    lowest_at(b, f, idom, s, to, k, wo.low, t, depth - 1)
+        } else if let Some((ir.Add, add_l, add_r)) = parts && (add_l == x || add_r == x) {
+            let low = if s.root[o.low] == PR_NONE {
+                s.offset[o.low]
+            } else if depth > 0 {
+                lowest_on(b, f, idom, s, to, k, o.low, path, depth - 1)
+            } else {
+                k.lo[o.low]
+            }
+            if !(o.strict && low == 18446744073709551615) {
+                let eff = if o.strict {
+                    low + 1
                 } else {
-                    k.lo[wo.low]
+                    low
                 }
-                bot = more(bot, low)
+                let other = if add_l == x {
+                    add_r
+                } else {
+                    add_l
+                }
+                let other_hi = if s.root[other] == PR_NONE {
+                    s.offset[other]
+                } else if depth > 0 {
+                    most_on(b, f, idom, s, to, k, other, path, depth - 1)
+                } else {
+                    k.top[other]
+                }
+                if eff > other_hi {
+                    bot = more(bot, eff - other_hi)
+                }
             }
         }
     }
@@ -4335,8 +4362,8 @@ fn lowest_at(
         return bot
     }
     if let Some((sa, sb)) = sat_sub_parts(b, f, idom, s, to, k, x) {
-        let a_lo = lowest_at(b, f, idom, s, to, k, sa, t, depth - 1)
-        let b_hi = most_at(b, f, idom, s, to, k, sb, t, depth - 1)
+        let a_lo = lowest_on(b, f, idom, s, to, k, sa, path, depth - 1)
+        let b_hi = most_on(b, f, idom, s, to, k, sb, path, depth - 1)
         let sat = if a_lo > b_hi {
             a_lo - b_hi
         } else {
@@ -4345,8 +4372,8 @@ fn lowest_at(
         return more(bot, sat)
     }
     if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, x) {
-        let y_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
-        let n_lo = lowest_at(b, f, idom, s, to, k, n, t, depth - 1)
+        let y_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
+        let n_lo = lowest_on(b, f, idom, s, to, k, n, path, depth - 1)
         return more(
             bot,
             if mm == 2 {
@@ -4357,8 +4384,8 @@ fn lowest_at(
         )
     }
     if let Some((_, y, n)) = select_word_parts(b, to, k, x) {
-        let y_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
-        let n_lo = lowest_at(b, f, idom, s, to, k, n, t, depth - 1)
+        let y_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
+        let n_lo = lowest_on(b, f, idom, s, to, k, n, path, depth - 1)
         return more(bot, fewer(y_lo, n_lo))
     }
     if k.at[x] == PR_NONE {
@@ -4400,7 +4427,7 @@ fn lowest_at(
             if ty == ir.U64 && bot == 0 {
                 for (word, neg) in [(la, y), (y, la)] {
                     if negates_word(b, s, to, k, neg, word)
-                        && lowest_at(b, f, idom, s, to, k, word, t, depth - 1) > 0 {
+                        && lowest_on(b, f, idom, s, to, k, word, path, depth - 1) > 0 {
                         return 1
                     }
                 }
@@ -4408,17 +4435,17 @@ fn lowest_at(
             k.ones[x]
         }
         ir.BitOr => {
-            let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a_lo = lowest_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
             more(a_lo, c_lo)
         }
         ir.Add => {
-            let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a_hi = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             let plain = !rw_signed(ty) || a_hi <= limit && c_hi <= limit
             if (word64 || plain && k.exact[x]) && int.checked_add(a_hi, c_hi) != None {
-                let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
-                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+                let a_lo = lowest_on(b, f, idom, s, to, k, la, path, depth - 1)
+                let c_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
                 // Where nothing can run, a least value may be past the greatest one.
                 option.unwrap_or(int.checked_add(a_lo, c_lo), 0)
             } else {
@@ -4426,12 +4453,12 @@ fn lowest_at(
             }
         }
         ir.Mul => {
-            let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a_hi = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             let plain = !rw_signed(ty) || a_hi <= limit && c_hi <= limit
             if (word64 || plain && k.exact[x]) && int.checked_mul(a_hi, c_hi) != None {
-                let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
-                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+                let a_lo = lowest_on(b, f, idom, s, to, k, la, path, depth - 1)
+                let c_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
                 // Where nothing can run, a least value may be past the greatest one.
                 option.unwrap_or(int.checked_mul(a_lo, c_lo), 0)
             } else {
@@ -4439,8 +4466,8 @@ fn lowest_at(
             }
         }
         ir.Sub => {
-            let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a_lo = lowest_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             if ((k.exact[x] && !k.signed[x]) || word64) && a_lo > c_hi {
                 a_lo - c_hi
             } else {
@@ -4448,11 +4475,11 @@ fn lowest_at(
             }
         }
         ir.Div => {
-            let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a_hi = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             let plain = !rw_signed(ty) || a_hi <= limit && c_hi <= limit
             if plain && c_hi > 0 {
-                let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+                let a_lo = lowest_on(b, f, idom, s, to, k, la, path, depth - 1)
                 a_lo / c_hi
             } else {
                 0
@@ -4460,16 +4487,17 @@ fn lowest_at(
         }
         ir.Shr if s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
             let plain = !rw_signed(ty)
-                || most_at(b, f, idom, s, to, k, la, t, depth - 1) <= limit && s.offset[y] <= limit
+                || most_on(b, f, idom, s, to, k, la, path, depth - 1) <= limit
+                    && s.offset[y] <= limit
             if plain {
-                lowest_at(b, f, idom, s, to, k, la, t, depth - 1) >> s.offset[y]
+                lowest_on(b, f, idom, s, to, k, la, path, depth - 1) >> s.offset[y]
             } else {
                 0
             }
         }
         ir.Shl if s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
             let sh = s.offset[y]
-            let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let a_hi = most_on(b, f, idom, s, to, k, la, path, depth - 1)
             let plain = !rw_signed(ty) || a_hi <= limit && sh <= limit
             let ceiling = if word64 {
                 18446744073709551615u64
@@ -4477,22 +4505,22 @@ fn lowest_at(
                 limit
             }
             if (word64 || plain && k.exact[x]) && a_hi <= (ceiling >> sh) {
-                lowest_at(b, f, idom, s, to, k, la, t, depth - 1) << sh
+                lowest_on(b, f, idom, s, to, k, la, path, depth - 1) << sh
             } else {
                 0
             }
         }
         ir.Shl if ty == ir.U64 && s.root[y] != PR_NONE => {
-            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let c_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             let eff_hi = if k.exact[x] {
                 fewer(c_hi, 63)
             } else {
                 c_hi
             }
             if eff_hi < 64 {
-                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
-                let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-                let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+                let c_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
+                let a_hi = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+                let a_lo = lowest_on(b, f, idom, s, to, k, la, path, depth - 1)
                 if c_lo <= eff_hi && a_lo <= a_hi && a_hi <= (18446744073709551615u64 >> eff_hi) {
                     a_lo << c_lo
                 } else {
@@ -4600,6 +4628,25 @@ fn most_at(
     if s.root[x] == PR_NONE {
         return s.offset[x]
     }
+    let path = comparison_orders(b, f, idom, s, to, k, t)
+    most_on(b, f, idom, s, to, k, x, path, depth)
+}
+
+fn most_on(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    x: u64,
+    path: OrderPath,
+    depth: u64,
+) -> u64 {
+    if s.root[x] == PR_NONE {
+        return s.offset[x]
+    }
+    let t = path.block
     let mut top = k.top[x]
     // The held tests are those of the block the walk is in.
     if t == k.block {
@@ -4620,103 +4667,88 @@ fn most_at(
     ) && (k.lo[counted] > 0 || guard_proves_ne(b, f, idom, s, to, k, counted, 0, false, t)) {
         top -= 1
     }
-    let mut walk = Climb(node: t * 2, left: FACT_CLIMB)
-    while let Some((edge, same)) = next_order(b, f, idom, s, to, k, mut walk) {
-        let ways: u64 = if same {
-            2
-        } else {
-            1
+    let mut wrapped = 0u64
+    for i in 0u64 .. list.len(path.all) {
+        let o = path.all[i]
+        if wrapped < list.len(path.wrapped) && path.wrapped[wrapped] == i {
+            wrapped += 1
+            if o.low != x {
+                continue
+            }
         }
-        for way in 0 .. ways {
-            let o = if way == 0 {
-                edge
+        let parts = if o.low != x && k.exact[o.low] && !k.signed[o.low] {
+            exact_parts(b, to, k, o.low)
+        } else {
+            None
+        }
+        if o.low == x {
+            let high = if s.root[o.high] == PR_NONE {
+                s.offset[o.high]
+            } else if depth > 0 {
+                most_on(b, f, idom, s, to, k, o.high, path, depth - 1)
             } else {
-                Order(low: edge.high, high: edge.low, strict: false)
+                k.top[o.high]
             }
-            let parts = if o.low != x && k.exact[o.low] && !k.signed[o.low] {
-                exact_parts(b, to, k, o.low)
+            top = fewer(
+                top,
+                if o.strict && high > 0 {
+                    high - 1
+                } else {
+                    high
+                },
+            )
+        } else if let Some((ir.Sub, sub_l, sub_r)) = parts && sub_l == x {
+            let high = if s.root[o.high] == PR_NONE {
+                s.offset[o.high]
+            } else if depth > 0 {
+                most_on(b, f, idom, s, to, k, o.high, path, depth - 1)
             } else {
-                None
+                k.top[o.high]
             }
-            if o.low == x {
-                let high = if s.root[o.high] == PR_NONE {
-                    s.offset[o.high]
-                } else if depth > 0 {
-                    most_at(b, f, idom, s, to, k, o.high, t, depth - 1)
+            if !(o.strict && high == 0) {
+                let eff = if o.strict {
+                    high - 1
                 } else {
-                    k.top[o.high]
+                    high
                 }
-                top = fewer(
-                    top,
-                    if o.strict && high > 0 {
-                        high - 1
-                    } else {
-                        high
-                    },
-                )
-            } else if let Some((ir.Sub, sub_l, sub_r)) = parts && sub_l == x {
-                let high = if s.root[o.high] == PR_NONE {
-                    s.offset[o.high]
+                let r_hi = if s.root[sub_r] == PR_NONE {
+                    s.offset[sub_r]
                 } else if depth > 0 {
-                    most_at(b, f, idom, s, to, k, o.high, t, depth - 1)
+                    most_on(b, f, idom, s, to, k, sub_r, path, depth - 1)
                 } else {
-                    k.top[o.high]
+                    k.top[sub_r]
                 }
-                if !(o.strict && high == 0) {
-                    let eff = if o.strict {
-                        high - 1
-                    } else {
-                        high
-                    }
-                    let r_hi = if s.root[sub_r] == PR_NONE {
-                        s.offset[sub_r]
-                    } else if depth > 0 {
-                        most_at(b, f, idom, s, to, k, sub_r, t, depth - 1)
-                    } else {
-                        k.top[sub_r]
-                    }
-                    top = fewer(top, added(eff, r_hi))
-                }
-            } else if let Some((ir.Add, add_l, add_r)) = parts && (add_l == x || add_r == x) {
-                let high = if s.root[o.high] == PR_NONE {
-                    s.offset[o.high]
-                } else if depth > 0 {
-                    most_at(b, f, idom, s, to, k, o.high, t, depth - 1)
-                } else {
-                    k.top[o.high]
-                }
-                if !(o.strict && high == 0) {
-                    let eff = if o.strict {
-                        high - 1
-                    } else {
-                        high
-                    }
-                    let other = if add_l == x {
-                        add_r
-                    } else {
-                        add_l
-                    }
-                    let other_lo = if s.root[other] == PR_NONE {
-                        s.offset[other]
-                    } else if depth > 0 {
-                        lowest_at(b, f, idom, s, to, k, other, t, depth - 1)
-                    } else {
-                        k.lo[other]
-                    }
-                    if eff >= other_lo {
-                        top = fewer(top, eff - other_lo)
-                    }
-                }
+                top = fewer(top, added(eff, r_hi))
             }
-            if let Some(wo) = wrapping_sub_order(b, s, to, k, o) && wo.low == x {
-                let high = if s.root[wo.high] == PR_NONE {
-                    s.offset[wo.high]
-                } else if depth > 0 {
-                    most_at(b, f, idom, s, to, k, wo.high, t, depth - 1)
+        } else if let Some((ir.Add, add_l, add_r)) = parts && (add_l == x || add_r == x) {
+            let high = if s.root[o.high] == PR_NONE {
+                s.offset[o.high]
+            } else if depth > 0 {
+                most_on(b, f, idom, s, to, k, o.high, path, depth - 1)
+            } else {
+                k.top[o.high]
+            }
+            if !(o.strict && high == 0) {
+                let eff = if o.strict {
+                    high - 1
                 } else {
-                    k.top[wo.high]
+                    high
                 }
-                top = fewer(top, high)
+                let other = if add_l == x {
+                    add_r
+                } else {
+                    add_l
+                }
+                let other_lo = if s.root[other] == PR_NONE {
+                    s.offset[other]
+                } else if depth > 0 {
+                    lowest_on(b, f, idom, s, to, k, other, path, depth - 1)
+                } else {
+                    k.lo[other]
+                }
+                if eff >= other_lo {
+                    top = fewer(top, eff - other_lo)
+                }
             }
         }
     }
@@ -4724,8 +4756,8 @@ fn most_at(
         return top
     }
     if let Some((sa, sb)) = sat_sub_parts(b, f, idom, s, to, k, x) {
-        let a_hi = most_at(b, f, idom, s, to, k, sa, t, depth - 1)
-        let b_lo = lowest_at(b, f, idom, s, to, k, sb, t, depth - 1)
+        let a_hi = most_on(b, f, idom, s, to, k, sa, path, depth - 1)
+        let b_lo = lowest_on(b, f, idom, s, to, k, sb, path, depth - 1)
         let sat = if a_hi >= b_lo {
             a_hi - b_lo
         } else {
@@ -4734,8 +4766,8 @@ fn most_at(
         return fewer(top, sat)
     }
     if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, x) {
-        let y_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
-        let n_hi = most_at(b, f, idom, s, to, k, n, t, depth - 1)
+        let y_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
+        let n_hi = most_on(b, f, idom, s, to, k, n, path, depth - 1)
         return fewer(
             top,
             if mm == 1 {
@@ -4746,8 +4778,8 @@ fn most_at(
         )
     }
     if let Some((_, y, n)) = select_word_parts(b, to, k, x) {
-        let y_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
-        let n_hi = most_at(b, f, idom, s, to, k, n, t, depth - 1)
+        let y_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
+        let n_hi = most_on(b, f, idom, s, to, k, n, path, depth - 1)
         return fewer(top, more(y_hi, n_hi))
     }
     if k.at[x] == PR_NONE {
@@ -4796,18 +4828,18 @@ fn most_at(
     let word64 = fail == None && (ty == ir.I64 || ty == ir.U64)
     let derived = match op {
         ir.BitAnd => {
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             fewer(a, c)
         }
         ir.BitOr | ir.BitXor => {
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             filled(a | c)
         }
         ir.Add => {
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             let plain = !rw_signed(ty) || a <= limit && c <= limit
             if word64 {
                 option.unwrap_or(int.checked_add(a, c), 18446744073709551615)
@@ -4818,8 +4850,8 @@ fn most_at(
             }
         }
         ir.Mul => {
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             let plain = !rw_signed(ty) || a <= limit && c <= limit
             if word64 {
                 option.unwrap_or(int.checked_mul(a, c), 18446744073709551615)
@@ -4830,8 +4862,8 @@ fn most_at(
             }
         }
         ir.Sub if k.exact[x] && !k.signed[x] => {
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
             if a >= c_lo {
                 a - c_lo
             } else {
@@ -4839,11 +4871,11 @@ fn most_at(
             }
         }
         ir.Sub if word64 => {
-            let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a_lo = lowest_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             if a_lo >= c_hi {
-                let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+                let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+                let c_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
                 if a >= c_lo {
                     a - c_lo
                 } else {
@@ -4854,11 +4886,11 @@ fn most_at(
             }
         }
         ir.Div => {
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             let plain = !rw_signed(ty) || a <= limit && c <= limit
             if plain {
-                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+                let c_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
                 if c_lo > 0 {
                     a / c_lo
                 } else {
@@ -4869,8 +4901,8 @@ fn most_at(
             }
         }
         ir.Rem => {
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             let plain = !rw_signed(ty) || a <= limit && c <= limit
             if plain {
                 fewer(a, more(c, 1) - 1)
@@ -4879,7 +4911,7 @@ fn most_at(
             }
         }
         ir.Shr if s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
             let plain = !rw_signed(ty) || a <= limit && s.offset[y] <= limit
             if plain {
                 a >> s.offset[y]
@@ -4888,8 +4920,8 @@ fn most_at(
             }
         }
         ir.Shr => {
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
+            let c = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             if !rw_signed(ty) || a <= limit && c <= limit {
                 a
             } else {
@@ -4898,7 +4930,7 @@ fn most_at(
         }
         ir.Shl if s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
             let sh = s.offset[y]
-            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
             let plain = !rw_signed(ty) || a <= limit && sh <= limit
             let ceiling = if word64 {
                 18446744073709551615u64
@@ -4912,14 +4944,14 @@ fn most_at(
             }
         }
         ir.Shl if ty == ir.U64 && s.root[y] != PR_NONE => {
-            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let c = most_on(b, f, idom, s, to, k, y, path, depth - 1)
             let eff_hi = if k.exact[x] {
                 fewer(c, 63)
             } else {
                 c
             }
             if eff_hi < 64 {
-                let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+                let a = most_on(b, f, idom, s, to, k, la, path, depth - 1)
                 if a <= (18446744073709551615u64 >> eff_hi) {
                     a << eff_hi
                 } else {
@@ -5717,7 +5749,7 @@ fn decided(
     if signed {
         return signed_decision(b, f, idom, s, to, k, ty, op, a, c, t)
     }
-    let mut orders: Option[List[Order]] = None
+    let mut orders: Option[OrderPath] = None
     let mut forward_bounds = BoundsAt(cap: None, floor: None)
     let mut reverse_bounds = BoundsAt(cap: None, floor: None)
     if op == ir.Eq || op == ir.Ne {
