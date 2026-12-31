@@ -197,6 +197,40 @@ fn test_horizon_boundary_pairs() -> Result[(), Error] {
         fail("horizon: 9th residual must merge two earliest ends into (max days, max end_ms)")
     }
 
+    // Dominated 9th residual. Ends rise with the long rows, then two short rows
+    // end earlier, so the earliest pair is (5, 1d) and (4, 2d), not the 30-day row.
+    // Commit times are the shortening installs; the opening 30-day install is at 0.
+    let mut dominated = horizon_test_blank()
+    let shorten_days = [30u32, 29u32, 28u32, 27u32, 26u32, 25u32, 6u32, 5u32, 4u32, 3u32]
+    let shorten_at = [0u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 1u64, 2u64]
+    for step in 0u64 .. 10 {
+        manifest.horizon_install(
+            mut dominated,
+            horizon_test_policy(step + 1, shorten_days[step], shorten_at[step] * day),
+        )?
+    }
+    let want_days = [30u32, 29u32, 28u32, 27u32, 26u32, 25u32, 6u32, 5u32]
+    let want_end_days = [10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 2u64]
+    if list.len(dominated.residuals) != manifest.HORIZON_RESIDUALS {
+        fail("horizon: dominated 9th residual must keep 8 rows")
+    }
+    for i in 0u64 .. manifest.HORIZON_RESIDUALS {
+        let got = dominated.residuals[i]
+        if got.days != want_days[i] || got.end_ms != want_end_days[i] * day {
+            fail("horizon: dominated merge kept the wrong residual pair")
+        }
+    }
+    // days stays 3, and the 30-day row still sets the cutoff, so liveness and
+    // cutoff remain on the safe side of the unmerged history.
+    if !manifest.horizon_take_time(
+        mut dominated,
+        Some(horizon_test_time(10, false, 7 * day, 0x11, 0x22)),
+    )
+        || !manifest.horizon_term_live(dominated)
+        || manifest.horizon_cutoff(dominated) != 0 {
+        fail("horizon: dominated merge must stay live with the 30-day cutoff")
+    }
+
     // 5. horizon_take_time: revision <= r.revision, time_ms >= r.time_ms, retired, fleet/scope, drop expired.
     let mut rt = horizon_test_blank()
     manifest.horizon_install(mut rt, horizon_test_policy(1, 10, 5 * day))?
@@ -462,6 +496,90 @@ fn oracle_cutoff(days: u32, time_ms: u64, history: List[manifest.Residual]) -> u
     best
 }
 
+// A residual is live while T − days, floored at 0, has not passed its end.
+fn spec_residual_live(q: manifest.Residual, time_ms: u64) -> bool {
+    let span = int.widen(q.days) * manifest.DAY_MS
+    int.saturating_sub(time_ms, span) <= q.end_ms
+}
+
+// Rank by (end_ms, index) with an insertion sort. The merged row replaces the
+// earliest end and the other earliest end is dropped. It is not moved to min(index).
+fn spec_merge_earliest(mut kept: List[manifest.Residual]) {
+    let n = list.len(kept)
+    let mut rank: List[u64] = list.new()
+    for i in 0 .. n {
+        let mut at = 0u64
+        while at < list.len(rank) limit n {
+            let j = rank[at]
+            let earlier = kept[i].end_ms < kept[j].end_ms
+                || (kept[i].end_ms == kept[j].end_ms && i < j)
+            if earlier {
+                break
+            }
+            at += 1
+        }
+        list.insert(mut rank, at, i)
+    }
+    let first = rank[0]
+    let second = rank[1]
+    let merged = manifest.Residual(
+        days: order.max(kept[first].days, kept[second].days),
+        end_ms: order.max(kept[first].end_ms, kept[second].end_ms),
+    )
+    let mut out: List[manifest.Residual] = list.with_capacity(n - 1)
+    for i in 0 .. n {
+        if i == first {
+            list.push(mut out, merged)
+        } else if i != second {
+            list.push(mut out, kept[i])
+        }
+    }
+    kept = take out
+}
+
+// Keep days > max(prior, next), push (prior, C) when prior > next, and merge a 9th.
+fn spec_note_install(mut kept: List[manifest.Residual], prior: u32, next: u32, at_ms: u64) {
+    let mut next_kept: List[manifest.Residual] = list.with_capacity(manifest.HORIZON_RESIDUALS + 1)
+    let ceiling = order.max(prior, next)
+    for q in kept {
+        if q.days > ceiling {
+            list.push(mut next_kept, q)
+        }
+    }
+    if prior > next {
+        list.push(mut next_kept, manifest.Residual(days: prior, end_ms: at_ms))
+    }
+    if list.len(next_kept) > manifest.HORIZON_RESIDUALS {
+        spec_merge_earliest(mut next_kept)
+    }
+    kept = take next_kept
+}
+
+fn spec_drop_expired(mut kept: List[manifest.Residual], time_ms: u64) {
+    if time_ms == 0 {
+        return
+    }
+    let mut live: List[manifest.Residual] = list.with_capacity(list.len(kept))
+    for q in kept {
+        if spec_residual_live(q, time_ms) {
+            list.push(mut live, q)
+        }
+    }
+    kept = take live
+}
+
+fn spec_residuals_equal(prod: List[manifest.Residual], spec: List[manifest.Residual]) -> bool {
+    if list.len(prod) != list.len(spec) {
+        return false
+    }
+    for i in 0 .. list.len(prod) {
+        if prod[i].days != spec[i].days || prod[i].end_ms != spec[i].end_ms {
+            return false
+        }
+    }
+    true
+}
+
 fn horizon_schedules() -> std.prop.Gen[HorizonSchedule] {
     std.prop.make(
         draw_horizon_schedule,
@@ -487,6 +605,7 @@ fn test_horizon_policy_prop_differential(sched: HorizonSchedule) -> Result[(), S
     let mut oracle_time = 0u64
     let mut oracle_clock = manifest.DAY_MS
     let mut oracle_history: List[manifest.Residual] = list.new()
+    let mut spec_kept: List[manifest.Residual] = list.new()
     let mut merged_ever = false
 
     for op in sched.ops {
@@ -516,6 +635,7 @@ fn test_horizon_policy_prop_differential(sched: HorizonSchedule) -> Result[(), S
                         merged_ever = true
                     }
                 }
+                spec_note_install(mut spec_kept, oracle_days, days, oracle_clock)
                 if oracle_days > days {
                     list.push(
                         mut oracle_history,
@@ -556,10 +676,14 @@ fn test_horizon_policy_prop_differential(sched: HorizonSchedule) -> Result[(), S
                 if expect_taken {
                     oracle_time = proof_t
                 }
+                spec_drop_expired(mut spec_kept, oracle_time)
             },
         }
         if prod.revision != oracle_rev || prod.days != oracle_days || prod.time_ms != oracle_time {
             return Error(string.from("horizon record state diverged from oracle"))
+        }
+        if !spec_residuals_equal(prod.residuals, spec_kept) {
+            return Error(string.from("horizon residuals diverged from ordered spec"))
         }
         if list.len(prod.residuals) > manifest.HORIZON_RESIDUALS {
             return Error(string.from("residuals exceeded HORIZON_RESIDUALS cap"))
