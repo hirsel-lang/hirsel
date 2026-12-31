@@ -21,11 +21,11 @@ HIRSEL_MAX_JOBS=8 "$HIRSEL" build tools/perf/edit-loop --release --frozen \
 cd "$RUN"
 ```
 
-Run the complete matrix, or pick one of the smaller examples below. Choose a new relative output directory each time. The runner prints the path to its Markdown report.
+Run the full comparison with Cargo on `PATH`, or pick a smaller example below. Omit `--cargo` to skip Cargo project builds. Choose a new relative output directory each time. The runner prints the path to its Markdown report.
 
 ```bash
 taskset -c "${CPU:?choose one allowed CPU}" ./edit-loop compare "$HIRSEL" full \
-  --benchmarks "$BENCHMARKS" --compiler "$REPO"
+  --benchmarks "$BENCHMARKS" --compiler "$REPO" --cargo
 ```
 
 ```bash
@@ -46,7 +46,7 @@ taskset -c "$CPU" ./edit-loop compare "$HIRSEL" compiler-only \
 
 The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `release`, `dev` or `check`. `--workload` selects a single name from the rows below. Omitting both repository arguments runs the generated programs. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
 
-Add `--cargo` with Cargo on `PATH` to include a project build for every paired workload. Each trial wraps the same Rust files in a dependency-free 2024 edition crate with its own target directory. An offline lockfile is prepared before timing. The timed commands use one job and Cargo's normal profiles with `cargo build --release`, `cargo build` or `cargo check`. The Hirsel compiler workspace has no peer implementation.
+With `--cargo`, every paired workload includes a project build. Each trial wraps the same Rust files in a dependency-free 2024 edition crate with its own target directory. An offline lockfile is prepared before timing. The timed commands use one job and Cargo's normal profiles with `cargo build --release`, `cargo build` or `cargo check`. The Hirsel compiler workspace has no peer implementation.
 
 | Workload | Source and purpose |
 |---|---|
@@ -57,7 +57,7 @@ Add `--cargo` with Cargo on `PATH` to include a project build for every paired w
 | `heap`, `hashmap`, `btree`, `unionfind`, `dlist`, `radix`, `rbtree`, `rtree`, `skiplist` | All nine data structures in the pinned repository, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
 | `compiler` | Hirsel's production compiler and two local dependencies. Add `--compiler PATH` |
 
-The repository paths supply Git objects. They need the public benchmarks commit `17a04a3fae863f972c4642686cf33f980812afd4` and the Hirsel commit `cb8826d56217deac8b6e077149334a01ce610e35` respectively. The runner reads committed inputs without editing the checkouts. It creates a three-package workspace for the compiler with its test-only dependencies removed. Setup, locking, Go standard library preparation, result checks and hashing happen outside the timer.
+The repository paths supply Git objects. They need the public benchmarks commit `49c4c9606b81f23d52507e10edcbda78b29d22c6` and the Hirsel commit `3ee359bca18610de052950159d6cc17b50f50893` respectively. The runner reads committed inputs without editing the checkouts. It creates a three-package workspace for the compiler with its test-only dependencies removed. Setup, locking, Go standard library preparation, result checks and hashing happen outside the timer.
 
 ## Read the comparison
 
