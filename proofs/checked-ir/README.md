@@ -1,6 +1,6 @@
 # Checked IR Proofs (`proofs/checked-ir`)
 
-Opt-in Lean 4.35 proof consumer for canonical `hirsel.evidence.v2` bundles exported
+Opt-in Lean 4.36 proof consumer for canonical `hirsel.evidence.v2` bundles exported
 from the Hirsel resident standalone compiler after final image placement.
 
 Ordinary Hirsel builds, tests, and self-hosting checks have no Lean dependency.

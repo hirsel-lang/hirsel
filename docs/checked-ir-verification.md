@@ -1,7 +1,7 @@
 # Checked-IR Verification
 
 Hirsel separates **canonical IR evidence export** (owned by the Hirsel compiler)
-from **proof consumption** (opt-in external consumers; Lean 4.35 is the first).
+from **proof consumption** (opt-in external consumers; Lean 4.36 is the first).
 Ordinary builds, tests, and self-hosting checks never invoke or depend on any
 proof assistant.
 
@@ -12,7 +12,9 @@ claim (`liveness.words_for` and `liveness.tail_mask` composed over all `u64`), t
 recheck an exported proof bundle offline:
 
 ```bash
-hirsel verify --build-compiler compiler/hirsel-compiler --out proof
+hirsel verify --build-compiler compiler --out proof
+cp proof/hirsel.claim.liveness.bitmap.v2.json proof/evidence.json
+# Export the Lean proof against proof/evidence.json as proof/proof.zst.
 hirsel verify --recheck proof --only liveness.bitmap --image proof/image --explain
 ```
 
@@ -26,8 +28,8 @@ Useful options:
 - `--explain` — print full provenance digests, subjects, obligations, assumptions,
   permitted axioms, proof outcomes, and any disproof witness.
 - `--json` — machine-readable report.
-- `--out <new-dir>` — write the generated bundle (`evidence.json` and `image`, or
-  a staged maintenance contract) to a new directory; an existing `<new-dir>` is refused.
+- `--out <new-dir>` — write the generated bundle (`<claim-id>.json` and `image`, or
+  a staged maintenance contract) to a new directory. The directory must be new.
 
 `hirsel verify` exit codes are documented in
 [Offline Recheck](#offline-recheck-hirsel-verify---recheck): `0` proved, `1` rejected
@@ -82,13 +84,13 @@ succeed:
 
 ### 2. Claim Declarations and Pinned Contracts
 
-- Package manifests (`<package-dir>/verify.hdata`, `hirsel.verify.package.v1`)
-  declare claim names, stable claim IDs (e.g. `hirsel.claim.liveness.bitmap.v2`),
-  subject selectors/signatures, required obligations, assumptions, and the
-  selected proof consumer. An optional top-level `timeout` duration bounds each
-  run of the proof consumer.
-- Pinned contracts (`proofs/checked-ir/verification.hdata`,
-  `hirsel.verify.contracts.v2`) separately pin each claim ID's exact subjects,
+- Each registered package supplies a `verify_v1.Package` HData document in
+  `<package-dir>/verify.hdata`. The `hirsel.verify.package.v1` format declares claim
+  names, stable claim IDs (e.g. `hirsel.claim.liveness.bitmap.v2`), subject
+  selectors and signatures, required obligations, assumptions, and the proof
+  consumer. See the [compiler manifest](../compiler/hirsel-compiler/verify.hdata).
+- The [`verify_v1.Contracts` document](../proofs/checked-ir/verification.hdata)
+  (`hirsel.verify.contracts.v2`) separately pins each claim ID's exact subjects,
   obligations, contract module and its SHA-256, theorem, and statement. Dropping
   an obligation, changing a subject, or editing a contract file without updating
   its pin is refused.
@@ -101,16 +103,17 @@ succeed:
   starts with exactly these base bytes, so a per-build recheck needs only the
   Zstd-compressed suffix (about 450 KB for `liveness.bitmap`) plus the installed
   base, and Doppio checks the whole reconstructed export.
-- The native recheck compiles every claim pinned with a Lean consumer into a
-  `recheck_claims()` table at staging. Seeds staged before contracts v2 emit a
-  single `recheck_claim()`; `stage_hirsel` then stages once from a private view
-  in that shape and restages with the result.
+- Staging reads the package paths from the contracts and embeds their HData
+  with the contracts in the launcher. Before selecting a claim, the installed
+  verifier joins the declarations by claim ID and compares the shared base
+  and checker with the installed Lean pins.
 
 ## Offline Recheck (`hirsel verify --recheck`)
 
 ```bash
-hirsel verify --build-compiler compiler/hirsel-compiler --out proof
-# Build the pinned Lean contract against proof/evidence.json and write proof/proof.zst, then:
+hirsel verify --build-compiler compiler --out proof
+cp proof/hirsel.claim.liveness.bitmap.v2.json proof/evidence.json
+# Build the pinned Lean contract against proof/evidence.json and write proof/proof.zst.
 mkdir offline && mv proof offline/ && mv offline/proof/image offline/compiler-elf && cd offline
 hirsel verify --recheck proof --only liveness.bitmap --image ./compiler-elf --json
 ```
@@ -183,9 +186,18 @@ ends with the same facts on one line. The compact `hirsel.verify.recheck.v1` of
 
 ## Executable Properties, Proof Maintenance, and Untrusted Suggestions
 
-Packages can declare executable properties in `verify.hdata` (binding a subject
-function and an executable boolean rule predicate in Hirsel) and verify them
-without changing ordinary builds (`hirsel build --release` produces byte-identical images).
+A package can use a [`verify_v1.Properties` document](../tools/tests/optimization/fixtures/rewrite/properties.hdata)
+as its `verify.hdata`. Each property binds a subject function to one boolean
+predicate or one independent reference implementation. The document format is
+`hirsel.verify.properties.v1`. Set `rule_body_sha256` to `None` before compilation.
+Ordinary release builds produce byte-identical images.
+
+For each claim, `--build-package` writes `<claim-id>.property.hdata` with the
+compiled rule digest in `Some("…")`. Supply this file to `--property` and the
+matching `<claim-id>.rule.json` evidence to `--rule`. The subject evidence is
+`<claim-id>.json`. A maintenance output directory uses `property.hdata`,
+`evidence.json`, `rule.json`, and `maintenance.json` for the binding, subject
+evidence, rule evidence, and maintenance report respectively.
 
 ### Bounded Proof Maintenance (`hirsel verify --maintain`)
 
@@ -243,10 +255,15 @@ hirsel verify --maintain DIR --only CLAIM --property FILE --rule FILE --image FI
 
 ### Untrusted Proof-Only Suggestions (`--suggestion FILE`)
 
-External solvers or coding agents may submit a `hirsel.verify.suggestion.v1`
-JSON document targeting an unresolved obligation (`predicate_total`,
-`subject_satisfies_predicate`, or `combined`) via `--maintain ... --suggestion FILE`.
-Every suggestion is treated as untrusted:
+Pass a [`verify_v1.Suggestion` HData document](../config/schema/fixtures/verify-suggestion.hdata)
+to `--maintain ... --suggestion FILE`. Set `format` to `"hirsel.verify.suggestion.v1"`
+and copy the claim, selectors, and digests from the current obligation.
+A predicate claim accepts `predicate_total` or `subject_satisfies_predicate`.
+An equivalence claim accepts `subject_equals_reference` and requires
+`rule_tactic: None`. Either claim accepts `combined`. Write a supplied tactic as
+`Some("…")` and an absent tactic as `None`.
+
+The verifier applies the following checks to every suggestion.
 
 - Strict schema validation (`format`, `claim_id`, `subject_selector`,
   `rule_selector`, `image_sha256`, `subject_body_sha256`, `rule_body_sha256`,
@@ -262,7 +279,7 @@ Every suggestion is treated as untrusted:
 - Validated suggestions are spliced only into the proof body of the
   verifier-generated `CheckedIR.propertyProof` theorem (the recipient statement
   and evidence/rule bindings are never controlled by the suggestion) and still
-  require fresh Lean 4.35 elaboration, axiom audit, pinned export, and offline
+  require fresh Lean 4.36 elaboration, axiom audit, pinned export, and offline
   `hirsel verify --recheck` to reach `proved`.
 
 ### Scope Limits
@@ -275,7 +292,7 @@ Every suggestion is treated as untrusted:
   deterministic ladder and require an external proof-only suggestion checked by
   the same Lean and Doppio gate.
 
-## Lean 4.35 Consumer (`proofs/checked-ir`)
+## Lean 4.36 Consumer (`proofs/checked-ir`)
 
 - **One reusable acyclic scalar IR semantics** (`CheckedIR/Validate.lean` and
   `CheckedIR/Eval.lean`): validates table bounds, edge-argument arities,
@@ -324,7 +341,7 @@ What the proof checks:
   verified `C2 == C3` standalone image, shell, and sources digests.
 - Acyclicity, table/edge well-formedness, termination, and all-`u64` functional
   correctness under `CheckedIR.Eval`.
-- Statement completeness and axiom purity via Lean 4.35's kernel.
+- Statement completeness and axiom purity via Lean 4.36's kernel.
 
 What remains in the trusted computing base:
 - The Hirsel compiler faithfully emits the same post-forwarding `ir.Body` that
@@ -334,7 +351,7 @@ What remains in the trusted computing base:
   semantics.
 - `load_checked_evidence` reads the JSON file produced by the resident compiler
   and runs `CheckedIR.Decode.decodeEvidence` during elaboration.
-- The Lean 4.35 kernel and `lake` build driver.
+- The Lean 4.36 kernel and `lake` build driver.
 
 [Selected assembly](spec/cli.md#selected-assembly) has a trusted base of its own. Without
 `--proof` it uses nothing above. The compiler proves the selected bytes equal to the lowered body itself, for
