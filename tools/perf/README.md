@@ -1,5 +1,10 @@
 # Hirsel performance mining
 
+For an on-demand [compilation speed comparison](edit-loop/README.md), use
+`edit-loop compare`. It runs release, dev and check workloads on one CPU and
+keeps per-invocation results for Hirsel, rustc, Go and GCC. It works independently
+of the miner and its published dashboards.
+
 The performance system is a pure-Hirsel portfolio miner. Build the operator from
 this checkout with the shared kit and the frozen package store.
 
@@ -146,6 +151,8 @@ pairs Hirsel with `rustc`, Clang or GCC on a supported native target. Each compi
 builds the program five times on one pinned core and the resulting programs must
 agree on their answers. Hirsel reads the shared cache with `--no-cache-write`.
 Every Hirsel build must compile at least one function and reuse none.
+For unchanged invocations and verified edits, see the
+[compilation benchmark](edit-loop/README.md#read-the-comparison).
 
 For an absolute `--out`, grant its first path component as the first `--dir`.
 For example, `/data/hirsel-perf-snapshots/mine` requires `/data`.

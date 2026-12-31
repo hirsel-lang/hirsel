@@ -1,8 +1,85 @@
-# Edit to running result
+# Compilation benchmarks
+
+Use `edit-loop compare` to measure the time between launching a compiler and getting its result. It covers new applications, two unchanged invocations, a one-body edit, the next unchanged invocation and undo. The optional compiler workload also separates the first edit after the unchanged builds from a subsequent edit. [Edit to running result](#edit-to-running-result) measures the full build and application run for archived Hirsel projects.
+
+## Run a comparison
+
+Start in the Hirsel checkout on a quiet Linux x86-64 host. Choose one idle logical CPU from `taskset -pc $$`, preferably a performance core with an idle sibling. Set `CPU` to its number. Use an installed Hirsel kit with a sibling `revision` file, the normal shared cache, Git, GNU tar and coreutils. For external comparisons put rustc with edition 2024 support, Go and GCC on `PATH`. The data structures use Go 1.27. The compiler-only selection needs no peer toolchains.
+
+Build the runner once. The examples use the public [benchmarks repository](https://github.com/hirsel-lang/benchmarks) beside the Hirsel checkout, under the name `hirsel-public-benchmarks`. Set `BENCHMARKS` to a different absolute path if needed.
+
+```bash
+set -euo pipefail
+REPO="$PWD"
+BENCHMARKS="${BENCHMARKS:-$(dirname "$REPO")/hirsel-public-benchmarks}"
+export HIRSEL="$(readlink -f "${HIRSEL:-$HOME/.cache/hirsel/live/hirsel}")"
+export HIRSEL_CACHE_DIR="${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}"
+mkdir -p "$HOME/.cache/hirsel-scratch"
+RUN="$(mktemp -d "$HOME/.cache/hirsel-scratch/compare.XXXXXXXX")"
+HIRSEL_MAX_JOBS=8 "$HIRSEL" build tools/perf/edit-loop --release --frozen \
+  --package-store core/vendor --grant Exec=host -o "$RUN/edit-loop"
+cd "$RUN"
+```
+
+Run the complete matrix, or pick one of the smaller examples below. Choose a new relative output directory each time. The runner prints the path to its Markdown report.
+
+```bash
+taskset -c "${CPU:?choose one allowed CPU}" ./edit-loop compare "$HIRSEL" full \
+  --benchmarks "$BENCHMARKS" --compiler "$REPO"
+```
+
+```bash
+# One pass through the five generated programs, without other repositories.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" generated --rounds 1
+
+# Five release rounds for one of the paired workloads.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" heap-release \
+  --benchmarks "$BENCHMARKS" --workload heap --mode release
+
+# A single pass through the large Hirsel workspace.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" compiler-only \
+  --compiler "$REPO" --workload compiler --rounds 1
+```
+
+The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `release`, `dev` or `check`. `--workload` selects a single name from the rows below. Omitting both repository arguments runs the generated programs. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
+
+| Workload | Source and purpose |
+|---|---|
+| `tiny` | Compiler and linker startup on a small input-dependent program |
+| `sibling-1024`, `sibling-4096` | A large, unchanged sibling with 1,024 or 4,096 reachable units next to a small edited function |
+| `collapse-4096` | Deliberately collapsible control for optimizers that can eliminate the chain |
+| `fanout` | Sixteen imported modules with branch-heavy functions |
+| `heap`, `hashmap`, `btree`, `unionfind` | Four data structures, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
+| `compiler` | Hirsel's production compiler and two local dependencies. Add `--compiler PATH` |
+
+The repository paths supply Git objects. They need the public benchmarks commit `17a04a3fae863f972c4642686cf33f980812afd4` and the Hirsel commit `cb8826d56217deac8b6e077149334a01ce610e35` respectively. The runner reads committed inputs without editing the checkouts. It creates a three-package workspace for the compiler with its test-only dependencies removed. Setup, locking, Go standard library preparation, result checks and hashing happen outside the timer.
+
+## Read the comparison
+
+Open `full/README.md` for milliseconds by workload and `full/report.json` for the raw nanoseconds, command arguments, identities, input hashes, expected answers, stdout and counters. Use identical machines, CPU affinity, workload selections and flags when comparing kits. The median uses the middle sample or the midpoint of the two middle samples. The nearest-rank p95 is the maximum below 20 samples.
+
+- **New app** gives each trial a distinct application identity. Toolchains, dependencies, OS pages and shared caches stay warm. This is an application-cold measurement. Generated and data-structure builds require zero initial Hirsel native hits. The full compiler can reuse shared members and relink. Its results include the actual counts.
+- **Unchanged 1 and 2** keep the exact argument vector and output paths. The first call may wait for cache publication. Either can encounter work from the previous request, so keep both. Direct `rustc -O` and GCC compile again even when the file has not changed.
+- **One body** changes an expression with an observable result. A normal Hirsel edit must recheck the named body alone. For the compiler workspace the first edit after exact hits can restore less state. It has its own measurement before the steady edit. **Changed repeat** checks the new result again. **Undo** must recover the original source and, in executable modes, the original binary digest.
+- **Release** runs Hirsel with `--release`, Go with `go build -v`, rustc with `-O` both directly and with a per-trial incremental directory, and GCC with `-O3` on the data structures. **Dev** pairs Hirsel's default build with incremental rustc and `-Cdebuginfo=2`. **Check** pairs `hirsel check` with incremental `rustc --emit=metadata`. These check modes have different semantics. Rust timings invoke rustc directly. Cargo can skip an unchanged invocation.
+- **Validation** checks the program at every executable step. Generated programs use four argument counts. Data structures compare the ten unique rows with pinned answers after removing only the variable execution time. The compiler checks a one-function source and verifies its edited response. Go's verbose package list distinguishes new builds, hits and edits. Invalid runs exit with an error. Use only a complete `report.json` with `status` equal to `ok`.
+
+The runner keeps a separate stderr log and each original Hirsel `--metrics` file under the trial directory. It moves the metrics after timing so the destination stays constant across invocations. Inspect a sequence with the built-in profiler. Set `READER` to a compatible version such as `ca19bb4c4e00` if the measured kit predates support for reading saved metrics.
+
+```bash
+trial=full/heap-release-hirsel-1
+"${READER:-$HIRSEL}" prof builds "$trial"/{first,noop,settled,edit,repeat,undo}.metrics.json
+trial=full/compiler-release-hirsel-1
+"${READER:-$HIRSEL}" prof builds "$trial"/{first,noop,settled,resume_edit,edit,repeat,undo}.metrics.json
+```
+
+The profiler reports phase and cache evidence. End-to-end wall time in the comparison includes launching, waiting for a resident and writing the result. Phase sums can omit some of that work.
+
+## Edit to running result
 
 Measure a release build and the resulting program through exit on Linux. Each command must exit successfully and produce its exact expected stdout, including newlines. The [cases](targets.hirsel) exercise hjq rounding, Codebase history formatting against a local empty project, and the headless Ramshoot simulation with 254 bots. The simulation checks the full state, packet and combined digests along with the edited statistics.
 
-## Run
+### Run the archived projects
 
 The following archives work together on Linux with shared kit `91d7929c4e9e58a0734936294d3ee3c21c240b7d`. Set `CHECKOUTS` to the directory containing the repositories, `BOX` to the selected host and `RUN` to an existing absolute scratch directory there. Stage these exact commits as uncompressed Git archives from Bash.
 
@@ -33,7 +110,7 @@ The Ramshoot archive pins all three digests in `determinism/determinism_laws.hir
 
 Codebase is blocked on this kit. Its archive at `d71f59af76cf9b3dd43517fcc2ab8295853aa902` fails `--locked` before measurement. Commit `50120f9d58ef9fcc74baa97a0a8eda22ad7aba60` has the same lock. Both pin `hirsel.ai/s3@2` at 2.0.7, while the kit's Store requires 2.1.1 and `hirsel.ai/xml@2`. Keep the archived locks intact and select the supported targets explicitly.
 
-## Read the receipt
+### Read the receipt
 
 Before the warm build, the runner appends a fixed-width comment derived from the fresh scratch directory name to the measured file. This gives each run distinct source bytes while keeping the shared cache enabled. The comment stays unchanged for the warm build and all five pairs. To reproduce a sample's file digest, append the row's exact `source_suffix` to the archived file, then apply the replacements through that sample in order.
 

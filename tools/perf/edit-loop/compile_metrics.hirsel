@@ -1,0 +1,216 @@
+type CompileCache: codec + readable + buildable {
+    cache: String,
+    hits: Option[u64],
+    misses: Option[u64]
+}
+
+type CompileBody: codec + readable + buildable {
+    name: String,
+    reason: String
+}
+
+type CompileChecks: codec + readable + buildable {
+    reused: u64,
+    rechecked: u64,
+    unnamed: u64,
+    dropped_body_rows: u64,
+    reasons: Map[String, u64],
+    bodies: List[CompileBody]
+}
+
+type CompileMetrics: codec + readable + buildable {
+    dropped: u64,
+    phases: List[Phase],
+    cache: Option[List[CompileCache]],
+    counters: Option[Counters],
+    invalidation: Option[CompileChecks]
+}
+
+fn cache_tally(m: CompileMetrics, name: String) -> Result[(u64, u64), String] {
+    let mut found: Option[(u64, u64)] = None
+    if let Some(rows) = m.cache {
+        for row in rows {
+            if row.cache == name {
+                let (None, Some(hits), Some(misses)) = (found, row.hits, row.misses) else {
+                    return Error("duplicate or incomplete \(name) counts")
+                }
+                found = Some((hits, misses))
+            }
+        }
+    }
+    let Some(counts) = found else {
+        return Error("missing \(name) counts")
+    }
+    Ok(counts)
+}
+
+fn verify_checks(inv: CompileChecks, step: String, body: String) -> Result[(), String] {
+    let named = list.len(inv.bodies)
+    if inv.rechecked < named || inv.rechecked - named != inv.unnamed {
+        return Error("inconsistent rechecked body counts")
+    }
+    if step == "first" {
+        let fresh = std.map.get_or(inv.reasons, "new_body", 0u64)
+        let cold = std.map.get_or(inv.reasons, "no_saved_revision", 0u64)
+        if (fresh == 0 && cold == 0) || fresh > inv.rechecked || cold > inv.rechecked - fresh {
+            return Error("first invocation did not check fresh bodies")
+        }
+        let Some((package, _)) = std.string.split_once(body, "/main/") else {
+            return Error("expected edit in main")
+        }
+        for b in inv.bodies {
+            let own = b.name == body
+                || (inv.unnamed > 0 && string.starts_with(b.name, "\(package)/"))
+            if own && (b.reason == "new_body" || b.reason == "no_saved_revision") {
+                return Ok(())
+            }
+        }
+        if string.ends_with(body, "/\(COMPILER_EDIT)")
+            && named > 0
+            && inv.dropped_body_rows == inv.unnamed
+            && fresh + cold > named {
+            return Ok(())
+        }
+        return Error("expected a fresh check of \(body)")
+    }
+    if step == "resume_edit" && inv.rechecked > 1 {
+        let mut left = inv.rechecked
+        let mut changed = false
+        for (reason, count) in inv.reasons {
+            if count == 0 || count > left {
+                return Error("inconsistent recheck reasons after unchanged builds")
+            }
+            left -= count
+            if reason == "new_body" || reason == "no_saved_revision" || reason == "body_changed" {
+                changed = true
+            }
+        }
+        if left != 0 || !changed || named == 0 || inv.dropped_body_rows != inv.unnamed {
+            return Error("missing body work after unchanged builds")
+        }
+        for b in inv.bodies {
+            if b.name == body {
+                return Ok(())
+            }
+        }
+        if inv.unnamed > 0 {
+            return Ok(())
+        }
+        return Error("missing recheck of \(body)")
+    }
+    if step == "edit" || step == "resume_edit" || (step == "undo" && inv.rechecked > 0) {
+        if inv.rechecked != 1
+            || map.len(inv.reasons) != 1
+            || list.len(inv.bodies) != 1
+            || inv.bodies[0].name != body
+            || inv.bodies[0].reason != "body_changed" {
+            return Error("expected exactly one body change in \(body), rechecked \(inv.rechecked)")
+        }
+        if let Some(n) = map.get(inv.reasons, "body_changed") && n == 1 {
+            return Ok(())
+        }
+        return Error("missing body_changed count")
+    }
+    if inv.rechecked != 0 || !map.is_empty(inv.reasons) {
+        return Error("unchanged check rechecked \(inv.rechecked) bodies")
+    }
+    Ok(())
+}
+
+fn compile_metrics(
+    raw: String,
+    step: String,
+    mode: String,
+    body: String,
+) -> Result[CompileMetrics, String] {
+    let fmt: std.json.Format[CompileMetrics] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let parsed = std.json.from_string_in_scope(fmt, raw) ?=> |_| "invalid Hirsel --metrics report"
+    if parsed.dropped != 0 || list.is_empty(parsed.phases) {
+        return Error("incomplete Hirsel --metrics report")
+    }
+    let mut phases: List[String] = []
+    for p in parsed.phases {
+        if list.contains(phases, p.name) {
+            return Error("duplicate phase \(p.name)")
+        }
+        list.push(mut phases, clone(p.name))
+    }
+    let restored = list.contains(phases, "artifact_hit")
+    let workspace = string.ends_with(body, "/\(COMPILER_EDIT)")
+    let changed = step == "first" || step == "edit" || step == "resume_edit"
+    if step == "resume_edit" && !workspace {
+        return Error("unexpected compiler-only step")
+    }
+    if restored && changed {
+        return Error("unexpected artifact hit for \(step)")
+    }
+    if mode != "check" {
+        let counts = cache_tally(parsed, "executable")?
+        if restored {
+            if counts != (1, 0) {
+                return Error("unexpected executable hit")
+            }
+            return Ok(take parsed)
+        }
+        if counts != (0, 1) || (!changed && step != "undo") {
+            return Error("missing executable hit or inconsistent cache counts")
+        }
+        let (hits, misses) = cache_tally(parsed, "members")?
+        if workspace {
+            if (hits == 0 && misses == 0) || !list.contains(phases, "link") {
+                return Error("missing compiler workspace link evidence")
+            }
+        } else if (step == "first" && hits != 0) || (step != "undo" && misses == 0) {
+            return Error("unexpected native work, \(hits) cached, \(misses) compiled")
+        }
+    }
+    let Some(inv) = parsed.invalidation else {
+        return Error("missing check counters")
+    }
+    if restored {
+        if inv.rechecked != 0 || inv.reused == 0 {
+            return Error("unexpected check restore")
+        }
+    } else if !list.contains(phases, "check") {
+        return Error("missing check phase")
+    }
+    verify_checks(inv, step, body)?
+    Ok(take parsed)
+}
+
+fn go_packages(
+    c: CompileCase,
+    id: String,
+    step: String,
+    raw: String,
+) -> Result[List[String], String] {
+    let mut expected: List[String] = []
+    if step == "first" {
+        for (path, _) in c.files {
+            if let Some(dir) = std.path.parent(path) && string.ends_with(path, ".go") {
+                let package = "\(id)/\(dir)"
+                if !list.contains(expected, package) {
+                    list.push(mut expected, take package)
+                }
+            }
+        }
+    }
+    if step == "first" || step == "edit" {
+        list.push(mut expected, clone(id))
+    }
+    let mut compiled: List[String] = []
+    let mut at = 0u64
+    while at < string.byte_len(raw) {
+        let Some((line, next)) = string.next_split(raw, at, "\n") else {
+            return Error("invalid go build -v output")
+        }
+        list.push(mut compiled, clone(line))
+        at = next
+    }
+    list.sort_ordered(mut compiled)
+    list.sort_ordered(mut expected)
+    if compiled != expected {
+        return Error("unexpected go build -v package list for \(id): \(raw)")
+    }
+    Ok(take compiled)
+}

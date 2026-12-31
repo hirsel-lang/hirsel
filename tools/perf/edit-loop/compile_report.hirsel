@@ -1,0 +1,343 @@
+type Arm: codec + readable {
+    workload: String,
+    mode: String,
+    compiler: String,
+    round: u64,
+    id: String,
+    directory: String
+}
+
+type CompileSample: codec + readable {
+    step: String,
+    elapsed_ns: u64,
+    source_sha256: String,
+    executable_sha256: Option[String],
+    stdout: List[String],
+    metrics: Option[CompileMetrics],
+    go_packages: Option[List[String]]
+}
+
+type Trial: codec + readable {
+    arm: Arm,
+    program: String,
+    flags: List[String],
+    inputs_sha256: Map[String, String],
+    main_file: String,
+    before: String,
+    after: String,
+    resume_edit: Option[State],
+    probes: List[CompileProbe],
+    samples: List[CompileSample]
+}
+
+type CompileSummary: codec + readable {
+    workload: String,
+    mode: String,
+    compiler: String,
+    step: String,
+    wall_ns: Distribution
+}
+
+type Comparison: codec + readable {
+    schema: String,
+    status: String,
+    started_utc: String,
+    ended_utc: String,
+    host: String,
+    os: String,
+    cpu: String,
+    logical_cpu: u64,
+    load1: f64,
+    load1_end: f64,
+    hirsel_revision: String,
+    hirsel_sha256: String,
+    structures_revision: Option[String],
+    compiler_revision: Option[String],
+    versions: Map[String, String],
+    settings: Map[String, String],
+    go_setup: List[String],
+    rounds: u64,
+    workloads: List[String],
+    modes: List[String],
+    summary: List[CompileSummary],
+    trials: List[Trial]
+}
+
+fn compile_summary(plan: Selection, runs: List[Trial]) -> Result[List[CompileSummary], String] {
+    let mut summary: List[CompileSummary] = []
+    for name in plan.workloads {
+        for mode in plan.modes {
+            for peer in arms(name, mode) {
+                for step in steps(name) {
+                    let mut times: List[u64] = []
+                    for run in runs {
+                        if run.arm.workload == name
+                            && run.arm.mode == mode
+                            && run.arm.compiler == peer {
+                            for sample in run.samples {
+                                if sample.step == step {
+                                    if run.arm.round != list.len(times) + 1 {
+                                        return Error(
+                                            "missing or duplicate round for \(name) \(mode) \(peer) \(step)",
+                                        )
+                                    }
+                                    list.push(mut times, sample.elapsed_ns)
+                                }
+                            }
+                        }
+                    }
+                    if list.len(times) != plan.rounds {
+                        return Error("incomplete comparison for \(name) \(mode) \(peer) \(step)")
+                    }
+                    list.push(
+                        mut summary,
+                        CompileSummary(
+                            workload: clone(name),
+                            mode: clone(mode),
+                            compiler: clone(peer),
+                            step: clone(step),
+                            wall_ns: option.unwrap(percentiles(take times)),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    Ok(take summary)
+}
+
+fn compiler_counts(mut text: String, runs: List[Trial]) {
+    string.push(
+        mut text,
+        "\nBodies rechecked by round. The first edit follows two unchanged invocations. The next edit changes the same function again.\n\n| Mode | Round | First edit | Of these, new bodies | Next edit |\n|---|---:|---:|---:|---:|\n",
+    )
+    for run in runs {
+        if run.arm.workload != "compiler" {
+            continue
+        }
+        for sample in run.samples {
+            if sample.step == "resume_edit" || sample.step == "edit" {
+                let Some(CompileMetrics(invalidation: Some(inv), ..)) = sample.metrics else {
+                    fail("compiler edit is missing its checked metrics")
+                }
+                if sample.step == "resume_edit" {
+                    let fresh = std.map.get_or(inv.reasons, "new_body", 0u64)
+                    string.push(
+                        mut text, "| \(run.arm.mode) | \(run.arm.round) | \(inv.rechecked) | \(fresh) |",
+                    )
+                } else {
+                    string.push(mut text, " \(inv.rechecked) |\n")
+                }
+            }
+        }
+    }
+}
+
+fn markdown(c: Comparison) -> String {
+    let rounds = if c.rounds == 1 {
+        "1 round"
+    } else {
+        "\(c.rounds) rounds"
+    }
+    let mut text = "# Compile comparison\n\n\(c.host) · \(c.cpu) · CPU \(c.logical_cpu) · \(c.started_utc) · \(rounds)\n\n"
+    for tool in ["hirsel", "rustc", "go", "gcc"] {
+        if let Some(version) = map.get(c.versions, tool) {
+            let Some((line, _)) = string.next_split(version, 0, "\n") else {
+                continue
+            }
+            string.push(mut text, "- \(line)\n")
+        }
+    }
+    let unit = if c.rounds == 1 {
+        "Single observation"
+    } else {
+        "Median / p95"
+    }
+    string.push(
+        mut text, "\n**\(unit) in milliseconds.** Each cell measures the compiler invocation through exit on one logical CPU. New app uses a fresh package identity and shared toolchain caches. Fixture setup, locking and executable checks are outside timing.\n\n",
+    )
+    if std.map.contains(c.versions, "rustc") {
+        string.push(mut text, "Incremental rustc has a separate cache per trial. ")
+        if list.contains(c.modes, "release") {
+            string.push(mut text, "Direct rustc recompiles on every invocation. ")
+        }
+        if std.map.contains(c.versions, "gcc") {
+            string.push(mut text, "GCC recompiles all C files together. ")
+        }
+    }
+    if list.contains(c.modes, "check") {
+        string.push(mut text, "Check runs no executable. ")
+    }
+    string.push(
+        mut text,
+        "See [report.json](report.json) for exact arguments, counters, samples and input digests.\n",
+    )
+    for name in c.workloads {
+        string.push(mut text, "\n## \(name)\n\n")
+        if name == "collapse-4096" {
+            string.push(
+                mut text,
+                "Optimizers can eliminate this chain. Treat this workload as a control.\n\n",
+            )
+        } else if name == "compiler" {
+            string.push(mut text, "Hirsel compiler only, source revision \(COMPILER_REVISION).\n\n")
+        } else if data_case(name) {
+            string.push(mut text, "Public data structure workload from \(STRUCTURES_REVISION).\n\n")
+        } else {
+            string.push(mut text, "Generated program with four checked argument counts.\n\n")
+        }
+        if name == "compiler" {
+            string.push(
+                mut text,
+                "| Mode | Compiler | New app | Unchanged 1 | Unchanged 2 | First edit | Next edit | Changed repeat | Undo |\n|---|---|---:|---:|---:|---:|---:|---:|---:|\n",
+            )
+        } else {
+            string.push(
+                mut text,
+                "| Mode | Compiler | New app | Unchanged 1 | Unchanged 2 | One body | Changed repeat | Undo |\n|---|---|---:|---:|---:|---:|---:|---:|\n",
+            )
+        }
+        for s in c.summary {
+            if s.workload != name {
+                continue
+            }
+            if s.step == "first" {
+                string.push(mut text, "| \(s.mode) | \(s.compiler) |")
+            }
+            string.push(mut text, " ")
+            std.float.push_fixed64(mut text, float.from_int(s.wall_ns.median) / 1000000.0, 2)
+            if c.rounds > 1 {
+                string.push(mut text, " / ")
+                std.float.push_fixed64(mut text, float.from_int(s.wall_ns.p95) / 1000000.0, 2)
+            }
+            string.push(mut text, " |")
+            if s.step == "undo" {
+                string.push(mut text, "\n")
+            }
+        }
+        if name == "compiler" {
+            compiler_counts(mut text, c.trials)
+        }
+    }
+    take text
+}
+
+fn tool_versions(h: Host, plan: Selection) -> Result[Map[String, String], String] waits {
+    let mut tools: Map[String, String] = map.new()
+    for name in plan.workloads {
+        for mode in plan.modes {
+            for peer in arms(name, mode) {
+                let key = if peer == "rustc-incremental" {
+                    "rustc"
+                } else {
+                    clone(peer)
+                }
+                if std.map.contains(tools, key) {
+                    continue
+                }
+                let program = if key == "hirsel" {
+                    clone(h.hirsel)
+                } else {
+                    clone(key)
+                }
+                let args: List[String] = match key {
+                    "go" => ["version"],
+                    "rustc" => ["--version", "--verbose"],
+                    _ => ["--version"],
+                }
+                let version = capture_stream(
+                    h,
+                    "",
+                    program,
+                    args,
+                    [],
+                    compile_environment(),
+                    false,
+                    300,
+                )?
+                if string.trim(version.text) == "" {
+                    return Error("no version from \(program)")
+                }
+                map.insert(mut tools, take key, clone(string.trim(version.text)))
+            }
+        }
+    }
+    Ok(take tools)
+}
+
+fn compare(h: Host, plan: Selection) -> Result[String, String] waits {
+    let cpus = field(h, "/proc/self/status", "Cpus_allowed_list")?
+    let cpu = int.parse_uint(cpus, 10)
+        ?=> |_| "use taskset -c CPU to select one logical CPU, got \(cpus)"
+    let kit_start = kit(h)?
+    let versions = tool_versions(h, plan)?
+    let mut settings: Map[String, String] = map.new()
+    for (name, value) in compile_environment() {
+        map.insert(mut settings, clone(name), clone(value))
+    }
+    let mut structures: Option[String] = None
+    let mut compiler: Option[String] = None
+    for name in plan.workloads {
+        if data_case(name) {
+            structures = Some(STRUCTURES_REVISION)
+        } else if name == "compiler" {
+            compiler = Some(COMPILER_REVISION)
+        }
+    }
+    std.dir.create_dir(h.root, plan.output) ?=> |_| "expected a new output directory \(plan.output)"
+    let started = info(h, "date", ["-u", "+%FT%TZ"])?
+    let load = load1(h)?
+    let mut tmp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+    string.push(mut tmp, "compile-")
+    let _ = std.dir.create_temp(h.root, mut tmp) ?=> |_| "cannot create build directory"
+    let go_setup: List[String] = if std.map.contains(versions, "go") {
+        ["build", "fmt", "math", "os", "runtime", "slices", "strconv", "time"]
+    } else {
+        []
+    }
+    let outcome = trials(h, plan, tmp, go_setup)
+    std.dir.remove_all(h.root, tmp) ?=> |_| "cannot remove \(tmp)"
+    let runs = outcome?
+    if kit(h)? != kit_start {
+        return Error("toolchain changed during measurement")
+    }
+    let current = tool_versions(h, plan)?
+    for tool in ["hirsel", "rustc", "go", "gcc"] {
+        if map.get(versions, tool) != map.get(current, tool) {
+            return Error("\(tool) changed during measurement")
+        }
+    }
+    let summary = compile_summary(plan, runs)?
+    let report = Comparison(
+        schema: "hirsel-compile-comparison/v1",
+        status: "ok",
+        started_utc: take started,
+        ended_utc: info(h, "date", ["-u", "+%FT%TZ"])?,
+        host: info(h, "uname", ["-n"])?,
+        os: info(h, "uname", ["-srm"])?,
+        cpu: field(h, "/proc/cpuinfo", "model name")?,
+        logical_cpu: cpu,
+        load1: load,
+        load1_end: load1(h)?,
+        hirsel_revision: clone(kit_start.revision),
+        hirsel_sha256: clone(kit_start.sha256),
+        structures_revision: take structures,
+        compiler_revision: take compiler,
+        versions: take versions,
+        settings: take settings,
+        go_setup: take go_setup,
+        rounds: plan.rounds,
+        workloads: clone(plan.workloads),
+        modes: clone(plan.modes),
+        summary: take summary,
+        trials: take runs,
+    )
+    let fmt: std.json.Format[
+        Comparison,
+    ] = std.json.interop(RejectUnknown) ?=> |_| "cannot prepare comparison report"
+    let mut json = string.new()
+    std.json.push_typed(mut json, fmt, report) ?=> |_| "cannot encode comparison"
+    write_text(h, "\(plan.output)/report.json", json)?
+    write_text(h, "\(plan.output)/README.md", markdown(report))?
+    Ok("\(plan.output)/README.md")
+}

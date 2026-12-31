@@ -1,6 +1,8 @@
 # Portable benchmarks
 
-For same-host Hirsel, rustc, Clang and GCC runs, see [checked compiler comparisons](compare/README.md).
+For same-host Hirsel, rustc, Go and GCC builds and edits, use the
+[compilation benchmark](../edit-loop/README.md). The [portfolio miner](../README.md)
+also runs clean portable comparisons against rustc, Clang or GCC.
 
 One archive measures one Hirsel commit on another machine. It carries the
 commit's toolchain, its verified benchmark kits, the runner and the workloads.

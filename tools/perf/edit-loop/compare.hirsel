@@ -1,0 +1,501 @@
+const COMPARE_USAGE: String =
+    "usage: taskset -c CPU edit-loop compare /path/to/hirsel OUTPUT [--rounds N] [--benchmarks PATH] [--compiler PATH] [--workload NAME] [--mode release|dev|check]"
+
+type CompileProbe: codec + readable + key {
+    argv: List[String],
+    stdin: String,
+    before: String,
+    after: String
+}
+
+type CompileCase {
+    files: List[(String, String)],
+    main_file: String,
+    before: String,
+    after: String,
+    probes: List[CompileProbe]
+}
+
+type Selection {
+    output: String,
+    rounds: u64,
+    workloads: List[String],
+    modes: List[String],
+    benchmarks: String,
+    compiler: String
+}
+
+fn selection(words: List[String]) -> Result[Selection, String] {
+    if list.len(words) % 2 != 1 || !std.path.is_valid(words[0]) {
+        return Error(COMPARE_USAGE)
+    }
+    let mut rounds = 5u64
+    let mut benchmarks = string.new()
+    let mut compiler = string.new()
+    let mut workload = string.new()
+    let mut mode = string.new()
+    let mut seen: List[String] = []
+    let mut at = 1u64
+    while at < list.len(words) {
+        let flag = view words[at]
+        let value = view words[at + 1]
+        if string.is_empty(value) || list.contains(seen, flag) {
+            return Error(COMPARE_USAGE)
+        }
+        list.push(mut seen, clone(flag))
+        match flag {
+            "--rounds" => {
+                rounds = int.parse_uint(value, 10) ?=> |_| "invalid round count"
+            },
+            "--benchmarks" => {
+                benchmarks = clone(value)
+            },
+            "--compiler" => {
+                compiler = clone(value)
+            },
+            "--workload" => {
+                workload = clone(value)
+            },
+            "--mode" => {
+                mode = clone(value)
+            },
+            _ => return Error("unknown option \(flag)\n\(COMPARE_USAGE)"),
+        }
+        at += 2
+    }
+    if rounds == 0 {
+        return Error("expected a positive round count")
+    }
+    let mut names = generated_names()
+    if benchmarks != "" {
+        for name in structure_names() {
+            list.push(mut names, clone(name))
+        }
+    }
+    if compiler != "" {
+        list.push(mut names, "compiler")
+    }
+    if workload != "" {
+        if !list.contains(names, workload) {
+            return Error(
+                "unavailable workload \(workload), supply --benchmarks for structures or --compiler for compiler",
+            )
+        }
+        names = [take workload]
+    }
+    let mut modes: List[String] = ["release", "dev", "check"]
+    if mode != "" {
+        if !list.contains(modes, mode) {
+            return Error("unknown mode \(mode)")
+        }
+        modes = [take mode]
+    }
+    Ok(Selection(
+        output: clone(words[0]),
+        rounds: rounds,
+        workloads: take names,
+        modes: take modes,
+        benchmarks: take benchmarks,
+        compiler: take compiler,
+    ))
+}
+
+fn data_case(name: String) -> bool {
+    list.contains(structure_names(), name)
+}
+
+fn arms(name: String, mode: String) -> List[String] {
+    if name == "compiler" {
+        ["hirsel"]
+    } else if mode != "release" {
+        ["hirsel", "rustc-incremental"]
+    } else if data_case(name) {
+        ["hirsel", "rustc", "rustc-incremental", "go", "gcc"]
+    } else {
+        ["hirsel", "rustc", "rustc-incremental", "go"]
+    }
+}
+
+fn steps(workload: String) -> List[String] {
+    if workload == "compiler" {
+        ["first", "noop", "settled", "resume_edit", "edit", "repeat", "undo"]
+    } else {
+        ["first", "noop", "settled", "edit", "repeat", "undo"]
+    }
+}
+
+fn compile_environment() -> List[(String, String)] {
+    [
+        ("HIRSEL_MAX_JOBS", "1"),
+        ("RUSTC_THREADS", "1"),
+        ("GOMAXPROCS", "1"),
+        ("CGO_ENABLED", "0"),
+        ("GOTOOLCHAIN", "local"),
+        ("GOPROXY", "off"),
+        ("GOWORK", "off"),
+        ("GOFLAGS", ""),
+    ]
+}
+
+fn compile_target(name: String) -> String {
+    if name == "compiler" {
+        "compiler/hirsel-compiler"
+    } else {
+        "."
+    }
+}
+
+fn compile_lock(name: String) -> String {
+    if name == "compiler" {
+        "compiler/hirsel.lock"
+    } else {
+        "hirsel.lock"
+    }
+}
+
+fn compile_body(a: Arm) -> String {
+    let path = if a.workload == "compiler" {
+        COMPILER_EDIT
+    } else if data_case(a.workload) {
+        "main/mix64"
+    } else {
+        "main/near"
+    }
+    "local/\(a.id)@1/\(path)"
+}
+
+fn compile_command(a: Arm, c: CompileCase, hirsel: String) -> (String, List[String]) {
+    if a.compiler == "hirsel" {
+        let command = if a.mode == "check" {
+            "check"
+        } else {
+            "build"
+        }
+        let mut flags: List[
+            String,
+        ] = [
+            take command,
+            compile_target(a.workload),
+            "--frozen",
+            "--offline",
+            "--metrics",
+            "metrics.json",
+        ]
+        if a.mode != "check" {
+            list.push(mut flags, "-o")
+            list.push(mut flags, "program")
+        }
+        if a.mode == "release" {
+            list.push(mut flags, "--release")
+        }
+        return (clone(hirsel), take flags)
+    }
+    if a.compiler == "go" {
+        return ("go", ["build", "-v", "-o", "program", "."])
+    }
+    if a.compiler == "gcc" {
+        let mut flags: List[String] = ["-std=c17", "-O3", clone(c.main_file)]
+        for (path, _) in c.files {
+            if path != c.main_file && string.ends_with(path, ".c") {
+                list.push(mut flags, clone(path))
+            }
+        }
+        list.push(mut flags, "-o")
+        list.push(mut flags, "program")
+        return ("gcc", take flags)
+    }
+    let mut flags: List[
+        String,
+    ] = ["--edition", "2024", "--crate-name", clone(a.id), clone(c.main_file), "-o", "program"]
+    list.push(
+        mut flags,
+        match a.mode {
+            "release" => "-O",
+            "dev" => "-Cdebuginfo=2",
+            _ => "--emit=metadata",
+        },
+    )
+    if a.compiler == "rustc-incremental" {
+        list.push(mut flags, "-Cincremental=inc")
+    }
+    ("rustc", take flags)
+}
+
+fn write_text(h: Host, path: String, value: String) -> Result[(), String] waits {
+    std.file.write(h.root, path, string.as_bytes(value)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn file_digest(h: Host, cwd: String, file: String) -> Result[String, String] waits {
+    let sum = capture(h, cwd, "/usr/bin/sha256sum", [clone(file)], [])?
+    let Some((digest, _)) = std.string.split_once(sum.text, " ") else {
+        return Error("missing SHA-256 for \(file)")
+    }
+    Ok(clone(digest))
+}
+
+fn fixture(h: Host, plan: Selection, dir: String, a: Arm) -> Result[CompileCase, String] waits {
+    let language = match a.compiler {
+        "rustc" | "rustc-incremental" => "rust",
+        "gcc" => "c",
+        _ => clone(a.compiler),
+    }
+    if a.workload == "compiler" {
+        compiler_case(h, plan.compiler, dir, a.id)
+    } else if data_case(a.workload) {
+        structure_case(h, plan.benchmarks, a.workload, language, a.id)
+    } else {
+        generated_case(a.workload, language, a.id)
+    }
+}
+
+fn prepare(
+    h: Host,
+    dir: String,
+    a: Arm,
+    c: CompileCase,
+) -> Result[Map[String, String], String] waits {
+    let mut hashes: Map[String, String] = map.new()
+    for (path, text) in c.files {
+        if !std.path.is_valid(path) || option.is_some(map.get(hashes, path)) {
+            return Error("invalid or duplicate fixture path \(path)")
+        }
+        if let Some(parent) = std.path.parent(path) {
+            let _ = std.dir.create_dir_all(h.root, "\(dir)/\(parent)")
+                ?=> |_| "cannot create \(parent)"
+        }
+        write_text(h, "\(dir)/\(path)", text)?
+        map.insert(mut hashes, clone(path), std.sha256.hex(string.as_bytes(text)))
+    }
+    if option.is_none(map.get(hashes, c.main_file)) || list.is_empty(c.probes) {
+        return Error("missing edit site file or output probes")
+    }
+    for p in c.probes {
+        if p.before == p.after || p.before == "" || p.after == "" {
+            return Error("edit needs distinct nonempty answers")
+        }
+    }
+    if a.compiler == "hirsel" {
+        let _ = capture_stream(
+            h,
+            dir,
+            h.hirsel,
+            ["lock", compile_target(a.workload), "--offline"],
+            [],
+            compile_environment(),
+            true,
+            300,
+        )?
+        let lock = compile_lock(a.workload)
+        map.insert(mut hashes, clone(lock), file_digest(h, dir, lock)?)
+    }
+    Ok(take hashes)
+}
+
+fn outputs(
+    h: Host,
+    dir: String,
+    a: Arm,
+    c: CompileCase,
+    step: String,
+) -> Result[List[String], String] waits {
+    let mut answers: List[String] = []
+    for p in c.probes {
+        let Run(
+            text: take text,
+            ..,
+        ) = capture(h, dir, "./program", p.argv, string.as_bytes(p.stdin))?
+        let expected = match step {
+            "resume_edit" => clone(compiler_resume().expected),
+            "edit" | "repeat" => clone(p.after),
+            _ => clone(p.before),
+        }
+        if data_case(a.workload) {
+            verify(expected, structure_answer(a.workload, text)?)?
+        } else {
+            verify(expected, text)?
+        }
+        // Keep the exact stdout, releasing the much larger pipe buffer between probes.
+        let mut answer = string.with_capacity(string.byte_len(text))
+        string.push(mut answer, text)
+        list.push(mut answers, take answer)
+    }
+    Ok(take answers)
+}
+
+fn check_image(previous: List[CompileSample], source: String, image: String) -> Result[(), String] {
+    for sample in previous {
+        let Some(prior) = sample.executable_sha256 else {
+            return Error("missing previous executable")
+        }
+        if (sample.source_sha256 == source) != (prior == image) {
+            return Error("executable disagrees with \(sample.step) source change")
+        }
+    }
+    Ok(())
+}
+
+fn compile_trial(h: Host, plan: Selection, dir: String, a: Arm) -> Result[Trial, String] waits {
+    let c = fixture(h, plan, dir, a)?
+    let hashes = prepare(h, dir, a, c)?
+    let (program, flags) = compile_command(a, c, h.hirsel)
+    let evidence = "\(plan.output)/\(a.directory)"
+    std.dir.create_dir(h.root, evidence) ?=> |_| "cannot create \(evidence)"
+    let path = "\(dir)/\(c.main_file)"
+    let original = read_text(h.root, path)?
+    let mut fragment = clone(c.before)
+    let mut resume_edit: Option[State] = None
+    let mut samples: List[CompileSample] = []
+    let timeout = if a.workload == "compiler" {
+        1200u64
+    } else {
+        300u64
+    }
+    for step in steps(a.workload) {
+        if step == "resume_edit" || step == "edit" || step == "undo" {
+            let next = match step {
+                "resume_edit" => {
+                    let state = compiler_resume()
+                    resume_edit = Some(clone(state))
+                    clone(state.source)
+                },
+                "edit" => clone(c.after),
+                _ => clone(c.before),
+            }
+            let changed = patch(read_text(h.root, path)?, fragment, next)?
+            write_text(h, path, changed)?
+            fragment = take next
+        }
+        let current = read_text(h.root, path)?
+        let same = if fragment == c.before {
+            current == original
+        } else {
+            current == patch(original, c.before, fragment)?
+        }
+        if !same {
+            return Error("unexpected \(step) source in \(path)")
+        }
+        let source = std.sha256.hex(string.as_bytes(current))
+        let build = capture_stream(h, dir, program, flags, [], compile_environment(), true, timeout)
+            ?=> |why| "\(step): \(why)"
+        let file = "\(evidence)/\(step)"
+        write_text(h, "\(file).log", build.text)?
+        let mut metrics: Option[CompileMetrics] = None
+        let mut compiled: Option[List[String]] = None
+        if a.compiler == "hirsel" {
+            let dest = "\(file).metrics.json"
+            core.host.rename_new(h.root, "\(dir)/metrics.json", dest)
+                ?=> |_| "missing or repeated \(dest)"
+            metrics = Some(
+                compile_metrics(read_text(h.root, dest)?, step, a.mode, compile_body(a))
+                    ?=> |why| "\(step): \(why)",
+            )
+        } else if a.compiler == "go" {
+            compiled = Some(go_packages(c, a.id, step, build.text)?)
+        }
+        let mut binary: Option[String] = None
+        let mut stdout: List[String] = []
+        if a.mode == "check" {
+            if program == "rustc" {
+                std.file.remove(h.root, "\(dir)/program") ?=> |_| "missing rustc metadata"
+            }
+        } else {
+            let digest = file_digest(h, dir, "program")?
+            check_image(samples, source, digest) ?=> |why| "\(step): \(why)"
+            binary = Some(take digest)
+            stdout = outputs(h, dir, a, c, step) ?=> |why| "\(step): \(why)"
+        }
+        list.push(
+            mut samples,
+            CompileSample(
+                step: clone(step),
+                elapsed_ns: build.ns,
+                source_sha256: take source,
+                executable_sha256: take binary,
+                stdout: take stdout,
+                metrics: take metrics,
+                go_packages: take compiled,
+            ),
+        )
+    }
+    for (file, expected) in c.files {
+        if read_text(h.root, "\(dir)/\(file)")? != expected {
+            return Error("source changed at \(file)")
+        }
+    }
+    if a.compiler == "hirsel" {
+        let lock = compile_lock(a.workload)
+        if file_digest(h, dir, lock)? != option.unwrap(map.get(hashes, lock)) {
+            return Error("lock changed at \(lock)")
+        }
+    }
+    let CompileCase(
+        main_file: take main_file,
+        before: take before,
+        after: take after,
+        probes: take probes,
+        ..,
+    ) = take c
+    Ok(Trial(
+        arm: clone(a),
+        program: take program,
+        flags: take flags,
+        inputs_sha256: take hashes,
+        main_file: take main_file,
+        before: take before,
+        after: take after,
+        resume_edit: take resume_edit,
+        probes: take probes,
+        samples: take samples,
+    ))
+}
+
+fn trials(
+    h: Host,
+    plan: Selection,
+    scratch: String,
+    go_setup: List[String],
+) -> Result[List[Trial], String] waits {
+    if !list.is_empty(go_setup) {
+        let _ = capture_stream(h, scratch, "go", go_setup, [], compile_environment(), true, 300)?
+    }
+    let mut results: List[Trial] = []
+    let mut probes: Map[String, List[CompileProbe]] = map.new()
+    let n = list.len(plan.workloads)
+    for k in 0u64 .. plan.rounds {
+        for j in 0u64 .. n {
+            let index = (k + j) % n
+            let name = view plan.workloads[index]
+            for mode in plan.modes {
+                let peers = arms(name, mode)
+                let digest = std.sha256.hex(string.as_bytes("\(scratch)/\(name)/\(mode)/\(k)"))
+                let id = "p\(string.slice(digest, 0, 20))"
+                for i in 0u64 .. list.len(peers) {
+                    let peer = view peers[(k + index + i) % list.len(peers)]
+                    let label = "\(name)-\(mode)-\(peer)-\(k + 1)"
+                    let a = Arm(
+                        workload: clone(name),
+                        mode: clone(mode),
+                        compiler: clone(peer),
+                        round: k + 1,
+                        id: clone(id),
+                        directory: clone(label),
+                    )
+                    let dir = "\(scratch)/\(label)"
+                    std.dir.create_dir(h.root, dir) ?=> |_| "cannot create \(dir)"
+                    let trial = compile_trial(h, plan, dir, a) ?=> |why| "\(label): \(why)"
+                    std.dir.remove_all(h.root, dir) ?=> |_| "cannot remove \(dir)"
+                    if let Some(expected) = map.get(probes, name) {
+                        if expected != trial.probes {
+                            return Error("probes disagree across trials for \(name)")
+                        }
+                    } else {
+                        map.insert(mut probes, clone(name), clone(trial.probes))
+                    }
+                    list.push(mut results, take trial)
+                }
+            }
+        }
+    }
+    Ok(take results)
+}
