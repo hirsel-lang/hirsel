@@ -2732,6 +2732,151 @@ fn boundary_definitions(n: u64) -> List[(member.Symbol, u64)] {
     take out
 }
 
+fn encoded_history_index(index: HistoryIndex) -> Bytes {
+    let mut raw: Bytes = []
+    result.unwrap(std.codec.encode(std.codec.of::[HistoryIndex](), mut raw, index))
+    take raw
+}
+
+fn assert_no_prior_manifest(store: self_host.BuildCache, mut held: HeldHistory) {
+    let mut timed = compile_stats.sections(false)
+    let (shard, rows, spans, raw) = prior_manifest(store, mut held, mut timed)
+    assert(shard == 0 && list.is_empty(rows) && list.is_empty(spans) && option.is_none(raw))
+}
+
+@test
+fn publisher_preserves_exact_row_ranges_through_replacement_and_eviction(
+    tasks: Tasks,
+) -> Result[(), String] {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = result
+        .unwrap(std.sim.fs.mount_with_rights(
+        tasks,
+        time,
+        std.sim.fs.new(),
+        [host.ReadPosixMetadata],
+        262144,
+        bytes 33554432,
+    ))
+    let store = opened(disk, 31)?
+    let mut timed = compile_stats.sections(false)
+    let first = Revision(
+        accepted: None,
+        writer: writer_identity(),
+        identity: identity("a1"),
+        root: "first",
+        output: None,
+        pages: RegionPages(empty_pages()),
+        component: [],
+        members: [],
+    )
+    let mut middle = clone(first)
+    middle.root = "middle"
+    middle.pages = NoPages
+    let mut last = clone(middle)
+    last.root = "the last row"
+    let original = encoded_history_index((
+        int.U64_MAX,
+        3,
+        [clone(first), clone(middle), clone(last)],
+    ))
+    let mut replacement = clone(middle)
+    replacement.pages = RegionPages(empty_pages())
+    let full = encoded_history_index((0, 4, [clone(replacement), clone(first), clone(last)]))
+    let boundary = option.unwrap(pack.record_pack_bytes((list.len(full) + 7) / 8 * 8, 1, 8388608))
+    let mut idle: Option[IdleHistory] = None
+    let mut published: Option[PublishedRows] = None
+    for turn in 0u64 .. 2 {
+        let mut held = hold_history(store, replace(mut idle, None), mut timed)?
+        if turn == 0 {
+            assert_no_prior_manifest(store, mut held)
+            let mut short = clone(original)
+            list.truncate(mut short, list.len(original) - 1)
+            let mut trailing = clone(original)
+            list.push(mut trailing, 9u8)
+            let mut wrong = clone(last)
+            let mut pages = empty_pages()
+            let _ = list.pop(mut pages.tables)
+            wrong.pages = RegionPages(take pages)
+            let incomplete = encoded_history_index((0, 3, [clone(first), take wrong]))
+            let damaged: List[Bytes] = [take short, take trailing, take incomplete]
+            for invalid in damaged {
+                hbin_commit(
+                    held.dir,
+                    store.master,
+                    mut held.arena,
+                    map.new(),
+                    map.new(),
+                    [],
+                    [],
+                    invalid,
+                    mut timed,
+                )?
+                assert_no_prior_manifest(store, mut held)
+            }
+            hbin_commit(
+                held.dir,
+                store.master,
+                mut held.arena,
+                map.new(),
+                map.new(),
+                [],
+                [],
+                original,
+                mut timed,
+            )?
+            let (shard, rows, spans, raw) = prior_manifest(store, mut held, mut timed)
+            assert(shard == 3 && list.len(rows) == 3 && list.len(spans) == 3 && option.is_some(raw))
+            for i in 0u64 .. list.len(rows) {
+                let mut expected: Bytes = []
+                result.unwrap(std.codec.encode(std.codec.of::[Revision](), mut expected, rows[i]))
+                let span = spans[i]
+                assert(list.slice(original, span.start, span.start + span.size) == expected)
+            }
+        } else {
+            let previous = option.unwrap(replace(mut published, None))
+            assert(held.work.opens == 0 && held.work.read == HBIN_START)
+            assert(held.arena.stamp != None && held.arena.index.slot == previous.slot)
+            let mut other = clone(store)
+            other.master[0] ^= 1
+            held.published = Some(clone(previous))
+            assert_no_prior_manifest(other, mut held)
+            held.published = Some(take previous)
+        }
+        let mut limited = clone(store)
+        limited.capacity = (boundary - turn) * 4 / 3 * STORE_SHARE
+        let ready = PreparedRevision(
+            row: clone(replacement),
+            objects: map.new(),
+            component: [],
+            slots: [],
+            repairs: [],
+            late: false,
+        )
+        let ends = commit_generation_batch(limited, mut held, [take ready], [], mut timed)
+        assert(ends == [RowAdded])
+        let mut wanted: List[Revision] = [clone(replacement), clone(first)]
+        if turn == 0 {
+            list.push(mut wanted, clone(last))
+        }
+        let n = list.len(encoded_history_index((0, 4 + turn, clone(wanted))))
+        let size = option.unwrap(pack.record_pack_bytes((n + 7) / 8 * 8, 1, 8388608))
+        let expected = encoded_history_index((size, 4 + turn, take wanted))
+        let actual = option.unwrap(hbin_unseal(store, held.arena.index))
+        assert(list.compare_bytes(expected, actual) == Equal)
+        published = replace(mut held.published, None)
+        idle = Some(release_history(store, take held, mut timed))
+    }
+    drop(take idle)
+    drop(take disk)
+    let _ = server
+    drop(take hand)
+    Ok(())
+}
+
 @test
 fn only_the_first_reference_charges_a_history_page() {
     let a = std.sha256.hash(b"abc")
@@ -2765,8 +2910,9 @@ fn only_the_first_reference_charges_a_history_page() {
     assert(added == [b, c] && option.unwrap(map.get(live, a)) == 3)
     // Refusing the older row must leave the shared page in the live set.
     list.push(mut older.members, (std.sha256.hash(b"other"), 65536))
-    let (kept, (rows, _), _) = result
-        .unwrap(fit_revisions([take newest, take older], 0, 65536, 0, false))
+    let raw = encoded_history_index((0, 0, [take newest, take older]))
+    let (_, take saved, spans) = result.unwrap(decode_manifest(raw))
+    let (kept, (rows, _), _) = result.unwrap(fit_revisions(take saved, spans, 0, 65536, 0, false))
     assert(rows == 1 && map.len(kept) == 1)
     assert(option.unwrap(map.get(kept, a)) == 3)
 }
