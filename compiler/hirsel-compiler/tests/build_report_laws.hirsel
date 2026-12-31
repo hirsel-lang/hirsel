@@ -2695,6 +2695,8 @@ fn fast_traffic_and_remarks_match_reference_paths() -> Result[(), ()] {
                     [],
                     lower.body_callee_effects(m, c, b),
                     mut sel_scratch,
+                    false,
+                    0,
                 ))
                 assert(actual == expected)
             }
@@ -3356,6 +3358,8 @@ fn frame_census_counts_call_saved_vectors_as_spills_on_every_target() -> Result[
                 [],
                 [],
                 mut sel_scratch,
+                false,
+                0,
             ))
             assert(fast == row, "fast_traffic_json diverged from traffic_json")
             let (want_stores, want_loads) = if target == member.X86_64Linux {
@@ -3437,4 +3441,138 @@ fn frame_census_counts_call_saved_vectors_as_spills_on_every_target() -> Result[
     }
     assert(found)
     Ok(())
+}
+
+fn br_clock_20() -> u64 {
+    20
+}
+
+fn br_clock_40() -> u64 {
+    40
+}
+
+fn br_clock_45() -> u64 {
+    45
+}
+
+@test
+fn doubled_retry_accounts_only_the_unreported_interval() {
+    let b = compiled_packed_body(ymm_joining())
+    let wide = lower.doubled_vectors(b)
+    assert(option.is_some(wide))
+    let mut at = 10u64
+    let mut work = lower.no_passes()
+    lower.pass_doubled(mut work, b, wide, mut at, br_clock_20)
+    lower.pass_doubled_retry(mut work, mut at, br_clock_40)
+    assert(at == 10 && list.is_empty(lower.pass_rows(work)))
+    lower.observe_passes(mut work)
+    lower.pass_doubled(mut work, b, wide, mut at, br_clock_20)
+    // An early refusal charges the entire interval. A late refusal charges only
+    // the part after the last stage that advanced the clock.
+    lower.pass_doubled_retry(mut work, mut at, br_clock_40)
+    lower.pass_emitted(mut work, lower.PASS_SELECT, b, 0, mut at, br_clock_45)
+    let rows = lower.pass_rows(work)
+    assert(list.len(rows) == 2)
+    assert(rows[0].name == "select" && rows[0].ns == Some(5))
+    assert(rows[1].name == "doubled" && rows[1].ns == Some(30))
+    assert(rows[1].bodies == 1 && rows[1].changed == Some(1))
+    let mut late = lower.no_passes()
+    lower.observe_passes(mut late)
+    at = 10
+    lower.pass_doubled(mut late, b, wide, mut at, br_clock_20)
+    lower.pass_emitted(mut late, lower.PASS_VERIFY, b, 0, mut at, br_clock_40)
+    lower.pass_doubled_retry(mut late, mut at, br_clock_45)
+    let split = lower.pass_rows(late)
+    assert(list.len(split) == 2)
+    assert(split[0].name == "plan_verify" && split[0].ns == Some(20))
+    assert(split[1].name == "doubled" && split[1].ns == Some(15))
+}
+
+@test
+fn whole_stack_reports_follow_selected_vectors_and_pass_flags() {
+    // Enough pairs to force distinct allocations in the two plans.
+    let mut src = string.from(
+        "type V = Simd[u32, 8]\nfn f(mut c: Inline[u32, 160], n: u64) noalloc {\n",
+    )
+    for k in 0u64 .. 20 {
+        string.push(mut src, "let mut v\(k): V = inline.lanes(c, \(8 * k))\n")
+    }
+    string.push(mut src, "for i in 0u64 .. n {\nlet s: V = simd.splat(c[i])\n")
+    for k in 0u64 .. 20 {
+        string.push(mut src, "v\(k) = simd.wrapping_add(v\(k), v\((k + 1) % 20) ^ s)\n")
+    }
+    string.push(mut src, "}\n")
+    for k in 0u64 .. 20 {
+        string.push(mut src, "inline.set_lanes(mut c, \(8 * k), v\(k))\n")
+    }
+    string.push(
+        mut src,
+        "}\npub fn main() -> Result[(), Exit] {\nlet mut c: Inline[u32, 160] = [0; 160]\nf(mut c, 3)\nassert(c[0] == 0)\nOk(())\n}\n",
+    )
+    let mut m = read_single(src)
+    let mut sem = check.session()
+    let Ok((c, _)) = check.check_session(mut sem, mut m) else {
+        fail("check wide body")
+    }
+    let off = option.unwrap(lower.pass_set(["doubled"]))
+    for (v3, disabled) in [(true, 0u64), (true, off), (false, 0u64)] {
+        let mut s = native.incremental(code.describe(revision_fingerprint), native.empty_members())
+        native.configure_reports(mut s, true, false)
+        native.set_x86_v3(mut s, v3)
+        native.compile_without(mut s, disabled)
+        s.marks = native.fresh_marks(true)
+        let _ = br_forward_image(mut s, m, c)
+        let widened = v3 && disabled == 0
+        let mut saw = false
+        for row in native.pass_rows(s.marks, s.spans) {
+            if row.name == "doubled" {
+                assert(option.unwrap(row.changed) > 0)
+                saw = true
+            }
+        }
+        assert(saw == widened)
+        let rows = ws_rows(m, c, s)
+        let row = ws_row(rows, "//f")
+        let Some(link) = native.checked_link(s) else {
+            fail("wide link")
+        }
+        let mut checked = false
+        for slot in 0u64 .. list.len(s.inputs.rows) {
+            let b = native.input_body(s.inputs.rows[slot])
+            let (
+                take base,
+                _,
+            ) = result
+                .unwrap(evidence.compiled_under(b, disabled, lower.body_callee_effects(m, c, b)))
+            let Some(take wide) = lower.doubled_vectors(base) else {
+                continue
+            }
+            let item = view link.members[slot + 1]
+            assert(option.is_some(native.matched_doubled(base, item, v3, disabled)) == widened)
+            let mut notes: List[lower.DecisionNote] = []
+            let chosen = if widened {
+                view wide
+            } else {
+                view base
+            }
+            let Ok((_, take homes, _)) = direct.native_selection_noted(chosen, mut notes) else {
+                fail("wide selection")
+            }
+            let want = native.whole_stack_facts_of(b, homes, notes, [])
+            assert(row.homes == want.homes && row.remarks == want.remarks)
+            assert(row.ir_counts == want.ir_counts)
+            checked = true
+        }
+        assert(checked)
+        assert(native.warm_whole_stack_cache(m, c, mut s) == Ok(()))
+        assert(ws_rows(m, c, s) == rows)
+        let cache = clone(native.whole_stack_cache(s))
+        assert(!map.is_empty(cache.entries))
+        native.set_x86_v3(mut s, v3)
+        assert(!map.is_empty(native.whole_stack_cache(s).entries))
+        native.set_x86_v3(mut s, !v3)
+        assert(map.is_empty(native.whole_stack_cache(s).entries))
+        native.load_whole_stack_cache(mut s, take cache)
+        assert(map.is_empty(native.whole_stack_cache(s).entries))
+    }
 }

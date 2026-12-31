@@ -207,14 +207,19 @@ pub type WholeStackBodyFacts: key + codec {
 }
 
 pub type WholeStackCache: codec {
+    x86_v3: bool,
+    disabled: u64,
     entries: Map[Digest, WholeStackBodyFacts]
 }
 
 pub fn empty_whole_stack_cache() -> WholeStackCache {
-    WholeStackCache(entries: map.new())
+    WholeStackCache(x86_v3: false, disabled: 0, entries: map.new())
 }
 
 pub fn load_whole_stack_cache(mut s: Session, take cache: WholeStackCache) {
+    if cache.x86_v3 != s.x86_v3 || cache.disabled != s.inputs.disabled {
+        return
+    }
     s.whole_stack_cache = take cache
     s.whole_stack_dirty = false
 }
@@ -601,22 +606,29 @@ fn whole_stack_zero_clock() -> u64 {
 
 fn whole_stack_body_facts(
     b: ir.Body,
-    arm: bool,
+    item: member.Member,
+    v3: bool,
+    off: u64,
     providers: List[(String, u64)],
     take effects: List[(u32, lower.CalleeEffect)],
 ) -> Result[WholeStackBodyFacts, String] {
     let mut work = lower.no_passes()
-    let rewritten = lower.compiled_body_with_effects(
+    let rewritten = lower.compiled_without_effects(
         b,
+        off,
         take effects,
         mut work,
         whole_stack_zero_clock,
     )
         ?=> lower.rewrite_diagnostic
     let mut notes: List[lower.DecisionNote] = ir.empty_list()
-    let homes = match view rewritten {
-        Some(w) => whole_stack_homes(w, arm, mut notes)?,
-        None => whole_stack_homes(b, arm, mut notes)?,
+    let body = match view rewritten {
+        Some(w) => view w,
+        None => view b,
+    }
+    let homes = match matched_doubled(body, item, v3, off) {
+        Some(wide) => whole_stack_homes(wide, false, mut notes)?,
+        None => whole_stack_homes(body, member.is_arm64(item.header.target), mut notes)?,
     }
     Ok(selected_facts(b, homes, notes, providers))
 }
@@ -794,7 +806,8 @@ fn compute_whole_stack_facts(
     m: source.syntax.Module,
     c: check.Checked,
     s: Session,
-    jobs: List[(u64, bool)],
+    link: layout.Link,
+    jobs: List[u64],
     providers: List[(String, u64)],
 ) -> Result[List[WholeStackBodyFacts], String] {
     let n = list.len(jobs)
@@ -808,10 +821,17 @@ fn compute_whole_stack_facts(
             let mut buf: Bytes = list.with_capacity(((n / workers) + 1) * 128)
             let mut k = w
             while k < n {
-                let (slot, arm) = jobs[k]
+                let slot = jobs[k]
                 let b = input_body(s.inputs.rows[slot])
                 let effects = lower.body_callee_effects(m, c, b)
-                match whole_stack_body_facts(b, arm, providers, take effects) {
+                match whole_stack_body_facts(
+                    b,
+                    link.members[slot + 1],
+                    s.x86_v3,
+                    s.inputs.disabled,
+                    providers,
+                    take effects,
+                ) {
                     Ok(take facts) => put_whole_stack_facts(mut buf, k, facts),
                     Error(why) => {
                         put_whole_stack_error(mut buf, why)
@@ -858,10 +878,20 @@ fn compute_whole_stack_facts(
         return Ok(take out)
     }
     let mut out: List[WholeStackBodyFacts] = list.with_capacity(n)
-    for (slot, arm) in jobs {
+    for slot in jobs {
         let b = input_body(s.inputs.rows[slot])
         let effects = lower.body_callee_effects(m, c, b)
-        ir.push(mut out, whole_stack_body_facts(b, arm, providers, take effects)?)
+        ir.push(
+            mut out,
+            whole_stack_body_facts(
+                b,
+                link.members[slot + 1],
+                s.x86_v3,
+                s.inputs.disabled,
+                providers,
+                take effects,
+            )?,
+        )
     }
     Ok(take out)
 }
@@ -936,7 +966,7 @@ pub fn warm_whole_stack_cache_with(
     let mut active: Map[Digest, bool] = map.new()
     let mut next_entries: Map[Digest, WholeStackBodyFacts] = map.new()
     let mut miss_keys: List[Digest] = ir.empty_list()
-    let mut miss_jobs: List[(u64, bool)] = ir.empty_list()
+    let mut miss_jobs: List[u64] = ir.empty_list()
     let mut local: Map[u64, WholeStackBodyFacts] = map.new()
     for slot in 0u64 .. list.len(s.inputs.rows) {
         if slot + 1 >= list.len(link.members) {
@@ -970,7 +1000,7 @@ pub fn warm_whole_stack_cache_with(
                 continue
             }
             ir.push(mut miss_keys, digest)
-            ir.push(mut miss_jobs, (slot, member.is_arm64(item.header.target)))
+            ir.push(mut miss_jobs, slot)
         }
     }
     if map.is_empty(next_entries)
@@ -981,7 +1011,7 @@ pub fn warm_whole_stack_cache_with(
         return Ok(())
     }
     if !list.is_empty(miss_jobs) {
-        let computed = compute_whole_stack_facts(m, c, s, miss_jobs, direct.provider_ops())?
+        let computed = compute_whole_stack_facts(m, c, s, link, miss_jobs, direct.provider_ops())?
         let mut i = 0u64
         for take facts in take computed {
             map.insert(mut next_entries, miss_keys[i], take facts)
@@ -994,6 +1024,8 @@ pub fn warm_whole_stack_cache_with(
         }
     }
     s.link_facts = take local
+    s.whole_stack_cache.x86_v3 = s.x86_v3
+    s.whole_stack_cache.disabled = s.inputs.disabled
     s.whole_stack_cache.entries = take next_entries
     s.whole_stack_dirty = true
     Ok(())
@@ -1018,7 +1050,7 @@ pub fn whole_stack_rows(
     let mut active: List[(u64, u32, u64, Option[Digest])] = ir.empty_list()
     let mut sites: List[(u64, u64)] = ir.empty_list()
     let mut miss_pos: List[u64] = ir.empty_list()
-    let mut miss_jobs: List[(u64, bool)] = ir.empty_list()
+    let mut miss_jobs: List[u64] = ir.empty_list()
     for slot in 0u64 .. list.len(s.inputs.rows) {
         if slot + 1 >= list.len(link.members) {
             return Error("whole-stack rows: a compiled member is missing from the link")
@@ -1048,13 +1080,13 @@ pub fn whole_stack_rows(
         ir.push(mut sites, (slot, cs))
         if !hit {
             ir.push(mut miss_pos, pos)
-            ir.push(mut miss_jobs, (slot, member.is_arm64(item.header.target)))
+            ir.push(mut miss_jobs, slot)
         }
     }
     let computed = if list.is_empty(miss_jobs) {
         []
     } else {
-        compute_whole_stack_facts(m, c, s, miss_jobs, direct.provider_ops())?
+        compute_whole_stack_facts(m, c, s, link, miss_jobs, direct.provider_ops())?
     }
     let mut miss_at: Map[u64, u64] = map.new()
     for k in 0u64 .. list.len(miss_pos) {
@@ -1882,12 +1914,22 @@ pub fn compile_without(mut s: Session, disabled: u64) {
         next.member_abi = s.member_abi
         s = take next
     }
+    clear_selection_facts(mut s)
     s.inputs.disabled = disabled
     sync_member_scope(mut s)
 }
 
+fn clear_selection_facts(mut s: Session) {
+    s.whole_stack_cache = empty_whole_stack_cache()
+    s.link_facts = map.new()
+    s.whole_stack_dirty = false
+}
+
 /// Enable or disable x86-64-v3 codegen on `s`, keeping any attached member cache scope in sync.
 pub fn set_x86_v3(mut s: Session, enabled: bool) {
+    if s.x86_v3 != enabled {
+        clear_selection_facts(mut s)
+    }
     s.x86_v3 = enabled
     sync_member_scope(mut s)
 }
