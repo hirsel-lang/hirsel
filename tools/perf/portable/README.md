@@ -188,6 +188,7 @@ same logical visit count as a runtime-bound loop.
 | `json-koru` | Recognition, tokens, DOM traversal, partial and full typed decoding against Go with parse and batch times |
 | `ecs-koru` | 29 component iteration, insertion, fusion, layout, sparse access and churn cases against C. Each row checks the final state and work count and measures kernel time. |
 | `temporal-mini` | Seven paired three-step workflow cases against C with zlib. Memory, buffered and fsync modes compare 250 and 1,000 workflows per batch. A 251-workflow case checks the partial final batch. The oracle checks event counts, commits, WAL bytes and the checksum. |
+| `netwasm-compute` | Three allocation-free CRC32, sort and NBody kernels against C with exact output, liveness and work-count checks. |
 
 ### Built-in workloads
 
