@@ -175,6 +175,139 @@ fn load1(h: Host) -> Result[f64, String] {
     Ok(std.float.parse64(first) ?=> |_| "cannot parse load")
 }
 
+type SiblingProbe {
+    cpus: List[u64],
+    args: List[String]
+}
+
+fn sibling_probe(mask: String, pinned: u64) -> Result[SiblingProbe, String] {
+    let words = string.split(mask, ",")
+    let n = string.piece_count(words)
+    let mut found = false
+    let mut cpus: List[u64] = []
+    let mut args: List[String] = ["-F"]
+    for i in 0u64 .. n {
+        let Some(word) = string.piece(words, n - 1 - i) else {
+            return Error("Topology unavailable")
+        }
+        if string.byte_len(word) > 8 || (i + 1 < n && string.byte_len(word) != 8) {
+            return Error("Topology unavailable")
+        }
+        let mut bits = int.parse_uint(word, 16) ?=> |_| "Topology unavailable"
+        let mut cpu = i * 32
+        while bits != 0 {
+            if bits % 2 == 1 {
+                if cpu == pinned {
+                    found = true
+                } else {
+                    list.push(mut cpus, cpu)
+                    list.push(mut args, "-e")
+                    list.push(mut args, "cpu\(cpu) ")
+                }
+            }
+            cpu += 1
+            bits /= 2
+        }
+    }
+    if !found {
+        return Error("Topology unavailable")
+    }
+    if list.is_empty(cpus) {
+        return Error("No SMT sibling")
+    }
+    list.push(mut args, "-m\(list.len(cpus))")
+    list.push(mut args, "/proc/stat")
+    Ok(SiblingProbe(cpus: take cpus, args: take args))
+}
+
+fn sibling_snapshot(h: Host, probe: Result[SiblingProbe, String]) -> String {
+    let Ok(p) = probe else {
+        return ""
+    }
+    result.unwrap_or(info(h, "grep", p.args), "")
+}
+
+fn cpu_ticks(stat: String, cpu: u64) -> Result[List[u64], String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(stat, at) {
+        at = next
+        let Some(row) = string.strip_prefix(line, "cpu\(cpu) ") else {
+            continue
+        }
+        let mut ticks: List[u64] = []
+        let mut pos = 0u64
+        while list.len(ticks) < 8 {
+            let Some((word, end)) = string.next_word(row, pos, char.is_whitespace) else {
+                return Error("Incomplete counters")
+            }
+            pos = end
+            list.push(mut ticks, int.parse_uint(word, 10) ?=> |_| "Invalid counters")
+        }
+        return Ok(take ticks)
+    }
+    Error("Counters unavailable")
+}
+
+type SiblingTicks: codec + readable {
+    busy: u64,
+    total: u64
+}
+
+type SiblingReading: codec + readable {
+    cpu: Option[u64],
+    ticks: Option[SiblingTicks],
+    missing: Option[String]
+}
+
+fn sibling_delta(before: String, after: String, cpu: u64) -> Result[SiblingTicks, String] {
+    let a = cpu_ticks(before, cpu)?
+    let b = cpu_ticks(after, cpu)?
+    let mut busy = 0u64
+    let mut total = 0u64
+    for i in 0u64 .. 8 {
+        if b[i] < a[i] {
+            return Error("Counter decreased")
+        }
+        let delta = b[i] - a[i]
+        if delta > int.U64_MAX - total {
+            return Error("Invalid counters")
+        }
+        total += delta
+        if i != 3 && i != 4 && i != 7 {
+            busy += delta
+        }
+    }
+    if total == 0 {
+        return Error("No tick elapsed")
+    }
+    Ok(SiblingTicks(busy: busy, total: total))
+}
+
+fn sibling_readings(
+    probe: Result[SiblingProbe, String],
+    before: String,
+    after: String,
+) -> List[SiblingReading] {
+    let mut rows: List[SiblingReading] = []
+    match probe {
+        Error(why) => return [SiblingReading(cpu: None, ticks: None, missing: Some(clone(why)))],
+        Ok(p) => {
+            for cpu in p.cpus {
+                let row = match sibling_delta(before, after, cpu) {
+                    Ok(
+                        take ticks,
+                    ) => SiblingReading(cpu: Some(cpu), ticks: Some(take ticks), missing: None),
+                    Error(
+                        take why,
+                    ) => SiblingReading(cpu: Some(cpu), ticks: None, missing: Some(take why)),
+                }
+                list.push(mut rows, take row)
+            }
+        },
+    }
+    take rows
+}
+
 fn field(h: Host, path: String, key: String) -> Result[String, String] {
     let line = info(h, "grep", ["-m1", "^\(key)", clone(path)])?
     let Some((_, value)) = std.string.split_once(line, ":") else {
