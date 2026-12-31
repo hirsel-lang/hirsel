@@ -1,7 +1,7 @@
 # Installed optimization checks
 
 This program follows one kernel through an installed `hirsel`, the way a consumer would: find the
-hotspot, check a rewrite of it, then compare release builds. Nightly runs every check.
+hotspot, check a rewrite of it, then compare release builds. Run the verification checks explicitly.
 
 Run from the checkout root. The host must let you sample your own processes
 (`kernel.perf_event_paranoid` of 2 or less).
@@ -44,9 +44,11 @@ hirsel-perf codegen-census costliest --observed tally.json route.json
 ```
 
 `proof` also needs a kit staged with `--proof-checker` (see
-[checked IR verification](../../../docs/checked-ir-verification.md)) and a second profile, `lake`,
-that names the pinned Lean toolchain's `lake` with the same `work` directory. Grant it with
-`Exec=$work/exec.hdata hirsel,lake`.
+[checked IR verification](../../../docs/checked-ir-verification.md)). Add
+`"lake=$(realpath "$(command -v lake)")"` to the `exec_policy` invocation, grant
+`Exec=$work/exec.hdata hirsel,lake`, and pass only `proof` after `--` to the
+optimization program. The check confirms that an invalid maintenance report
+cannot supply a verdict or change the provenance of a fresh kernel recheck.
 
 `release` compares sampled CPU time with a wide margin. It is not a benchmark. Use
 [hirsel-perf](../../perf/README.md) for paired timing.

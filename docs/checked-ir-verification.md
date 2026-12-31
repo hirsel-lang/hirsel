@@ -197,7 +197,10 @@ compiled rule digest in `Some("…")`. Supply this file to `--property` and the
 matching `<claim-id>.rule.json` evidence to `--rule`. The subject evidence is
 `<claim-id>.json`. A maintenance output directory uses `property.hdata`,
 `evidence.json`, `rule.json`, and `maintenance.json` for the binding, subject
-evidence, rule evidence, and maintenance report respectively.
+evidence, rule evidence, and maintenance report respectively. The report records
+the strategy used to prepare a contract. Rechecking derives its verdict and
+provenance from the supplied bindings, evidence, proof and pinned checker. It
+does not read the previous report.
 
 ### Bounded Proof Maintenance (`hirsel verify --maintain`)
 
@@ -255,7 +258,7 @@ hirsel verify --maintain DIR --only CLAIM --property FILE --rule FILE --image FI
 
 ### Untrusted Proof-Only Suggestions (`--suggestion FILE`)
 
-Pass a [`verify_v1.Suggestion` HData document](../config/schema/fixtures/verify-suggestion.hdata)
+Pass a [`verify_v1.Suggestion` HData document](../proofs/gate/check/fixtures/verify-suggestion.hdata)
 to `--maintain ... --suggestion FILE`. Set `format` to `"hirsel.verify.suggestion.v1"`
 and copy the claim, selectors, and digests from the current obligation.
 A predicate claim accepts `predicate_total` or `subject_satisfies_predicate`.
