@@ -978,3 +978,294 @@ fn perturbing_a_checked_answer_changes_the_oracle_token() -> Result[(), String] 
     }
     Ok(())
 }
+
+fn count_text(n: Option[u64]) -> String {
+    match n {
+        Some(v) => "\(v)",
+        None => "absent",
+    }
+}
+
+fn holds(got: f64, want: Option[u64]) -> bool {
+    match want {
+        Some(n) => float.eq(got, float.from_int(n)),
+        None => got < 0.0,
+    }
+}
+
+fn perf_events() -> List[String] {
+    ["instructions:u", "cycles:u", "branch-misses", "cache-misses"]
+}
+
+fn perf_line(value: String, event: String, runtime: String, pct: String) -> String {
+    "\(value);;\(event);\(runtime);\(pct);;\n"
+}
+
+/// Counts the parser accepted, including a counted zero, in the order the runner records them.
+fn taken(branch: u64, cache: u64) -> Result[List[(workload.Source, f64)], String] {
+    let text = "# started\n\n\(perf_line("100000", "instructions:u", "100", "100.00"))\(perf_line("50000", "cycles:u", "100", "100.00"))\(perf_line("\(branch)", "branch-misses", "100", "100.00"))\(perf_line("\(cache)", "cache-misses", "100", "100.00"))"
+    let counts = host.counters.parse_either(text, perf_events())
+        ?=> |e| host.counters.count_error_text(e)
+    let mut out: List[(workload.Source, f64)] = [(Wall, 1000.0)]
+    for c in counts {
+        list.push(mut out, (Counter(clone(c.event)), float.from_int(c.value)))
+    }
+    Ok(out)
+}
+
+fn watched(branch: Option[u64], cache: Option[u64]) -> List[(workload.Source, f64)] {
+    let mut out: List[
+        (workload.Source, f64),
+    ] = [(Wall, 1000.0), (Counter("instructions:u"), 100000.0), (Counter("cycles:u"), 50000.0)]
+    if let Some(n) = branch {
+        list.push(mut out, (Counter("branch-misses"), float.from_int(n)))
+    }
+    if let Some(n) = cache {
+        list.push(mut out, (Counter("cache-misses"), float.from_int(n)))
+    }
+    out
+}
+
+fn saw(take around: List[(workload.Source, f64)]) -> judge.Sample {
+    judge.Sample(around: around, artifact: None, stdout: "{\"x\":1}")
+}
+
+fn counted_row(metrics: String) -> Result[workload.Row, String] {
+    let w = workload.parse(
+        "{\"schema\":\"hirsel.perf.workload/1\",\"id\":\"w\",\"title\":\"t\",\"rows\":[{\"id\":\"r\",\"engines\":[{\"engine\":\"e\",\"argv\":[\"true\"]}],\"metrics\":[\(metrics)],\"checks\":{\"same\":[\"/x\"]}}]}",
+    )?
+    Ok(clone(w.rows[0]))
+}
+
+fn field_count(json: String, key: String) -> Result[Option[u64], String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, json) else {
+            return Error("result is not JSON")
+        }
+        let Ok(rows) = std.json.array_field(doc, "rows") else {
+            return Error("result has no rows")
+        }
+        let Some(row) = std.json.array_get(rows, 0u64) else {
+            return Error("result has no row")
+        }
+        match std.json.field(row, key) {
+            None => Ok(None),
+            Some(v) => match std.json.as_u64(v) {
+                Some(n) => Ok(Some(n)),
+                None => Error("\(key) is not a whole count"),
+            },
+        }
+    }
+}
+
+fn same_count(got: Option[u64], want: Option[u64]) -> bool {
+    match (got, want) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        (Some(..), None) | (None, Some(..)) => false,
+    }
+}
+
+/// Judge the readings. A flat `instructions:u` stays flat against its own baseline: the tail
+/// cannot move the deciding count or the status word.
+fn judged(row: workload.Row, take samples: List[List[f64]], ins: bool) -> Result[String, String] {
+    let here = judge.setting(machine())
+    let mut past: List[judge.Past] = list.new()
+    if ins {
+        let mut one = measured("d", "t", 100000.0)
+        one.metric = "ins"
+        list.push(mut past, take one)
+    }
+    let (status, why, values) = judge.judge(
+        "w/r",
+        "e",
+        "d",
+        "t",
+        here,
+        if ins {
+            Some(judge.Baseline(setting: clone(here), values: past, artifacts: list.new()))
+        } else {
+            None
+        },
+        row.metrics,
+        samples,
+        "",
+    )
+    if status != Ok {
+        return Error("status became \(judge.status_text(status)): \(why)")
+    }
+    if ins
+        && (
+            !float.eq(values[0].value, 100000.0)
+                || values[0].verdict != Flat
+                || !float.eq(option.unwrap_or(values[0].baseline, 0.0), 100000.0)
+        ) {
+        return Error("the deciding count or its baseline moved")
+    }
+    let mut out = outcome(status)
+    out.why = clone(why)
+    out.values = values
+    let json = judge.result_json(report([take out]))
+    if !string.contains(json, "\"passed\":true") || !string.contains(json, "\"status\":\"ok\"") {
+        return Error("the row no longer passes")
+    }
+    Ok(json)
+}
+
+fn counters_match(json: String, branch: Option[u64], cache: Option[u64]) -> Result[(), String] {
+    let got_branch = field_count(clone(json), "raw_branch_misses")?
+    let got_cache = field_count(clone(json), "raw_cache_misses")?
+    if !same_count(got_branch, branch) || !same_count(got_cache, cache) {
+        return Error(
+            "branch \(count_text(branch)) cache \(count_text(cache)) published branch \(count_text(got_branch)) cache \(count_text(got_cache))",
+        )
+    }
+    if !same_count(field_count(clone(json), "raw_instructions")?, Some(100000u64))
+        || !same_count(field_count(json, "raw_cycles")?, Some(50000u64)) {
+        return Error("instruction or cycle tail moved")
+    }
+    Ok(())
+}
+
+/// A counted zero stays on its own counter, including through the median of several samples.
+/// Absence is not a zero, a refusal is not a reading, and an unavailable profile is not either.
+@test
+fn a_counted_zero_stays_on_its_counter() -> Result[(), String] {
+    let good = "# started\n\n\(perf_line("100000", "instructions:u", "100", "100.00"))\(perf_line("50000", "cycles:u", "100", "100.00"))\(perf_line("9", "cache-misses", "100", "100.00"))"
+    for (
+        text,
+        needle,
+    ) in [
+        ("\(good)\(perf_line("<not counted>", "branch-misses", "0", "100.00"))", "not counted"),
+        ("\(good)\(perf_line("<not supported>", "branch-misses", "0", "100.00"))", "not supported"),
+        (clone(good), "missing"),
+        ("\(good)\(perf_line("0", "branch-misses", "0", "100.00"))", "zero runtime"),
+        ("\(good)\(perf_line("0", "branch-misses", "100", "50.00"))", "full coverage"),
+    ] {
+        match host.counters.parse_either(text, perf_events()) {
+            Ok(_) => return Error("accepted a count that was \(needle)"),
+            Error(e) => if !string.contains(host.counters.count_error_text(e), needle) {
+                return Error("\(host.counters.count_error_text(e)), not \(needle)")
+            },
+        }
+    }
+    let ins =
+        "\"name\":\"ins\",\"unit\":\"n\",\"better\":\"lower\",\"from\":\"counter\",\"path\":\"instructions:u\""
+    let row = counted_row("{\(ins)}")?
+    let patterns: List[
+        (Option[u64], Option[u64]),
+    ] = [
+        (Some(0u64), Some(100u64)),
+        (Some(40u64), Some(0u64)),
+        (Some(0u64), Some(0u64)),
+        (Some(15u64), Some(25u64)),
+        (None, Some(80u64)),
+        (Some(10u64), None),
+        (None, None),
+    ]
+    let mut samples: List[List[f64]] = list.new()
+    for (branch, cache) in patterns {
+        let want_branch = branch
+        let want_cache = cache
+        let around = match (branch, cache) {
+            (Some(b), Some(c)) => taken(b, c)?,
+            (Some(b), None) => watched(Some(b), None),
+            (None, Some(c)) => watched(None, Some(c)),
+            (None, None) => watched(None, None),
+        }
+        let reading = judge.read(clone(row), row.arms[0], saw(take around))?
+        let n = list.len(row.metrics)
+        if list.len(reading.values) != n + 4
+            || !float.eq(reading.values[n], 100000.0)
+            || !float.eq(reading.values[n + 1], 50000.0)
+            || !holds(reading.values[n + 2], want_branch)
+            || !holds(reading.values[n + 3], want_cache) {
+            return Error(
+                "branch \(count_text(want_branch)) cache \(count_text(want_cache)) left its slot",
+            )
+        }
+        counters_match(judged(clone(row), [clone(reading.values)], true)?, want_branch, want_cache)?
+        list.push(mut samples, clone(reading.values))
+    }
+    // Measured branch 0, 40, 0, 15, 10: median 10. Measured cache 100, 0, 0, 25, 80: median 25.
+    // A dropped zero, an absent treated as zero, or a cache count in the branch slot moves these.
+    counters_match(judged(clone(row), take samples, true)?, Some(10u64), Some(25u64))?
+    let branch_zero =
+        "{\"name\":\"branch\",\"unit\":\"n\",\"better\":\"lower\",\"from\":\"counter\",\"path\":\"branch-misses\",\"zero\":true}"
+    let allowed = counted_row("{\(ins)},\(branch_zero)")?
+    let zero_around = taken(0u64, 100u64)?
+    let zero_reading = judge.read(clone(allowed), allowed.arms[0], saw(take zero_around))?
+    let n = list.len(allowed.metrics)
+    if !float.eq(zero_reading.values[1], 0.0)
+        || !holds(zero_reading.values[n + 2], Some(0u64))
+        || !holds(zero_reading.values[n + 3], Some(100u64)) {
+        return Error("a metric that allows zero dropped the counted branch miss")
+    }
+    counters_match(
+        judged(clone(allowed), [clone(zero_reading.values)], true)?,
+        Some(0u64),
+        Some(100u64),
+    )?
+    let refused = counted_row(
+        "{\(ins)},{\"name\":\"branch\",\"unit\":\"n\",\"better\":\"lower\",\"from\":\"counter\",\"path\":\"branch-misses\"}",
+    )?
+    let refused_around = taken(0u64, 4u64)?
+    match judge.read(clone(refused), refused.arms[0], saw(take refused_around)) {
+        Ok(_) => return Error("a counted zero passed a metric that forbids zero"),
+        Error(why) => if !string.contains(why, "not positive") {
+            return Error(why)
+        },
+    }
+    match judge.read(clone(allowed), allowed.arms[0], saw(watched(None, Some(100u64)))) {
+        Ok(_) => return Error("a missing branch counter became a measurement"),
+        Error(why) => if !string.contains(why, "not recorded") {
+            return Error(why)
+        },
+    }
+    let wall = counted_row(
+        "{\"name\":\"wall_ns\",\"unit\":\"ns\",\"better\":\"lower\",\"from\":\"wall\"}",
+    )?
+    let bare = judge.read(clone(wall), wall.arms[0], saw([(Wall, 1000.0)]))?
+    let base = list.len(wall.metrics)
+    if !float.eq(bare.values[base], 0.0)
+        || !float.eq(bare.values[base + 1], 0.0)
+        || !(bare.values[base + 2] < 0.0)
+        || !(bare.values[base + 3] < 0.0) {
+        return Error("an uncounted event was stored as a zero")
+    }
+    let bare_json = judged(clone(wall), [clone(bare.values)], false)?
+    for key in ["raw_instructions", "raw_cycles", "raw_branch_misses", "raw_cache_misses"] {
+        if option.is_some(field_count(clone(bare_json), key)?) {
+            return Error("\(key) was published for a sample that did not count it")
+        }
+    }
+    let profile = workload.parse(
+        "{\"schema\":\"hirsel.perf.workload/1\",\"id\":\"w\",\"title\":\"t\",\"rows\":[{\"id\":\"r\",\"engines\":[{\"engine\":\"e\",\"argv\":[\"true\"]}],\"metrics\":[{\"name\":\"instructions\",\"unit\":\"instructions\",\"better\":\"lower\",\"from\":\"output\",\"path\":\"/result/profile/name=check/instructions_u\",\"zero\":true}],\"checks\":{\"expect\":{\"/exit\":0}}}]}",
+    )?
+    let prow = clone(profile.rows[0])
+    let unavailable = judge.read(
+        clone(prow),
+        prow.arms[0],
+        judge.Sample(
+            around: [(Wall, 1000.0)],
+            artifact: None,
+            stdout: "{\"exit\":0,\"result\":{\"profile\":[{\"name\":\"check\",\"instructions_u\":null}]}}",
+        ),
+    )?
+    if option.is_none(unavailable.unavailable) || !list.is_empty(unavailable.values) {
+        return Error("an unavailable profile counter became a measurement")
+    }
+    let counted_zero = judge.read(
+        clone(prow),
+        prow.arms[0],
+        judge.Sample(
+            around: [(Wall, 1000.0)],
+            artifact: None,
+            stdout: "{\"exit\":0,\"result\":{\"profile\":[{\"name\":\"check\",\"instructions_u\":0}]}}",
+        ),
+    )?
+    if option.is_some(counted_zero.unavailable) || !float.eq(counted_zero.values[0], 0.0) {
+        return Error("a reported profile zero was not kept")
+    }
+    Ok(())
+}

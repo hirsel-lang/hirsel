@@ -86,8 +86,12 @@ values that came before:
   divided by the square root of two. It is never taken below 0.01 %.
 - `instructions:u` decides. A change beyond its noise is `significant`, and one
   that also matters in size makes the row `REGRESSED`.
-- Wall time or cycles past `limit_pct` while `instructions:u` did not regress is
-  `inconclusive`: the row did not pass, and it is no baseline for a later run.
+- A flat or improved `instructions:u`, compared and not `Unclear`, with wall
+  time, cycles, or any other limited counter past `limit_pct` is `REGRESSED`
+  with verdict `uarch-ipc`. Only an `Unclear` deciding count stays
+  `inconclusive`. Either word fails the row, and neither is a baseline for a
+  later run. A limited output field does not take that path: it is `REGRESSED`
+  as a significant change, not `uarch-ipc`.
 - A row without counters is judged by `limit_pct` alone.
 
 Wall time is read from the monotonic clock. Counted commands run without address
