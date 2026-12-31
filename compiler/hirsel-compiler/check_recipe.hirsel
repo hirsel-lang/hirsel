@@ -500,7 +500,7 @@ fn resolve_member_selected(
         )
         rechecked = entered_count(c.entered)
         let settle = !requested(c)
-        if settle && complete {
+        if settle && complete && !c.waits.again {
             if stats.enabled {
                 name_bodies(m, c, [], mut stats)
             }
@@ -556,6 +556,7 @@ fn round(
         return Ok((entry, local_base))
     }
     open_bodies(m, mut c, mut opened)?
+    c.waits.collect = complete
     let dirty = start_discovery(m, mut settled)
     let mut skip_moves: List[bool] = ir.empty_list()
     let mut entered = 0u64
@@ -600,7 +601,10 @@ fn round(
         compile_stats.body_round(mut stats, before, entered, 0)
     }
     if complete && !requested(c) {
-        infer_waits_fixed_point(mut m, c, functions, entry)?
+        infer_waits(mut m, mut c.waits)?
+        if c.waits.again {
+            return Ok((entry, local_base))
+        }
     }
     finish_discovery(m, mut c, mut headers, complete, dirty)
     // Move checking reads callee parameter modes, which a call awaiting its instance lacks.
@@ -639,42 +643,90 @@ fn round(
     Ok((entry, local_base))
 }
 
-// Waiting is a transitive body effect. The ordinary body pass checks each body once, while a
-// callee declared later may only acquire its inferred effect after its own body is visited. Probe
-// the already typed bodies until no function changes. Probes write only the function effect and
-// reuse the settled signatures and expression columns from the completed round.
-fn infer_waits_fixed_point(
-    mut m: source.syntax.Module,
-    c: Ctx,
-    functions: u64,
-    entry: Option[u32],
-) -> Result[(), Refusal] {
-    let mut pass = 0u64
-    loop {
-        let mut changed = false
-        for i in 0u64 .. functions {
-            let f = m.functions[i]
-            if (f.generics.len != 0 && !f.codec_value) || signature_only(f) {
+// A direct use propagates a wait to the caller. A use in a callback type,
+// a literal or a profiling guard needs the ordinary typing rules instead.
+type WaitGraph {
+    collect: bool,
+    caller: u32,
+    guarded: bool,
+    seeds: List[u32],
+    uses: List[(u32, u32)],
+    again: bool
+}
+
+fn no_waits() -> WaitGraph {
+    WaitGraph(collect: false, caller: NONE, guarded: false, seeds: [], uses: [], again: false)
+}
+
+fn wait_type(mut c: Ctx, target: u32) {
+    if c.waits.caller != NONE {
+        ir.push(mut c.waits.uses, (target, NONE))
+    }
+}
+
+fn wait_call(mut c: Ctx, target: u32, waits: bool) {
+    if waits {
+        c.body.waits = true
+    } else if c.waits.caller != NONE {
+        if c.waits.guarded || !list.is_empty(c.body.closures) {
+            wait_type(mut c, target)
+        } else if !c.body.waits {
+            ir.push(mut c.waits.uses, (target, c.waits.caller))
+        }
+    }
+}
+
+// Propagate each newly inferred effect once over the reverse call graph.
+// Only a change to a type-dependent use asks for another body round.
+fn infer_waits(mut m: source.syntax.Module, mut graph: WaitGraph) -> Result[(), Refusal] {
+    if list.is_empty(graph.seeds) {
+        return Ok(())
+    }
+    let mut first: List[u32] = []
+    ir.fill(mut first, list.len(m.functions), NONE)
+    let mut links: List[u32] = list.with_capacity(list.len(graph.uses))
+    for (callee, _) in graph.uses {
+        let i: u64 = int.widen(callee)
+        ir.push(mut links, first[i])
+        first[i] = ir.narrow(list.len(links) - 1)
+    }
+    // Source-order inference sees a later declaration's change on the next
+    // pass. Keep that diagnostic order without revisiting settled callees.
+    let mut next: List[u32] = []
+    while !list.is_empty(graph.seeds) {
+        let mut refused = NONE
+        let mut at = 0u64
+        while at < list.len(graph.seeds) {
+            let callee = graph.seeds[at]
+            at += 1
+            let i: u64 = int.widen(callee)
+            if m.functions[i].waits {
                 continue
             }
-            // Tests, simulator wrappers and the selected program entry may wait by context. Their
-            // body allowance is not part of the callable effect that other functions should see.
-            if f.test || f.sim && !sim_uses_prop(m, c, i) || waits_as_entry(m, c, i, entry) {
+            if m.functions[i].nowait {
+                refused = order.min(refused, callee)
                 continue
             }
-            let before = f.waits
-            let mut probe = ir.dup(c)
-            check_function_body(m, mut probe, i, None)?
-            let after = probe.body.waits
-            if before != after {
-                m.functions[i].waits = after
-                changed = true
+            m.functions[i].waits = true
+            let mut edge = first[i]
+            while edge != NONE {
+                let slot: u64 = int.widen(edge)
+                let caller = graph.uses[slot].1
+                edge = links[slot]
+                if caller == NONE {
+                    graph.again = true
+                } else if caller > callee {
+                    ir.push(mut graph.seeds, caller)
+                } else {
+                    ir.push(mut next, caller)
+                }
             }
         }
-        pass += 1
-        if !changed || pass > functions + 1 {
-            break
+        if refused != NONE {
+            return Error(nowait_refusal(m, int.widen(refused)))
         }
+        ir.clear(mut graph.seeds)
+        trade(mut graph.seeds, mut next)
     }
     Ok(())
 }
