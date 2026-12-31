@@ -4,16 +4,17 @@ Measure a release build and the resulting program through exit on Linux. Each co
 
 ## Run
 
-Stage uncompressed Git archives for the requested repositories in a scratch directory on the benchmark host. Set `CHECKOUTS` to the local directory containing the repositories, `BOX` to the selected host and `RUN` to an existing absolute scratch directory there. The default all-target run includes the three repositories. An explicit `hjq hirsel-codebase` run stages only those two repositories and never wakes Ramshoot. Run the following in Bash.
+The following archives work together on Linux with shared kit `91d7929c4e9e58a0734936294d3ee3c21c240b7d`. Set `CHECKOUTS` to the directory containing the repositories, `BOX` to the selected host and `RUN` to an existing absolute scratch directory there. Stage these exact commits as uncompressed Git archives from Bash.
 
 ```bash
-set -eo pipefail
-for repo in hirsel-hjq hirsel-codebase; do
-    src="${CHECKOUTS:?}/$repo"
-    sha=$(git -C "$src" rev-parse HEAD)
-    printf '%s %s\n' "$repo" "$sha"
-    git -C "$src" archive --format=tar "$sha" | ssh "$BOX" "tee '$RUN/$repo.tar' >/dev/null"
-done
+set -euo pipefail
+stage_edit_archive() {
+    local repo=$1 sha=$2
+    git -C "${CHECKOUTS:?}/$repo" archive --format=tar "$sha" |
+        ssh "${BOX:?}" "tee '${RUN:?}/$repo.tar' >/dev/null"
+}
+stage_edit_archive hirsel-hjq 4721934e5330c7930c1312a96c1076d43b8534d1
+stage_edit_archive ramshoot 8cee99c351552339f559a0d692965769c6cf61b6
 ```
 
 On that Linux host, start at the Hirsel repository root with the same `RUN` and an allowed CPU list in `CPUS`. The shared kit needs its sibling `revision` file. Use the existing package store and shared cache. The runner uses Git, GNU tar, grep and coreutils under `/usr/bin`.
@@ -23,10 +24,14 @@ export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
 "$HIRSEL" build tools/perf/edit-loop --release --locked --grant Exec=host -o "$RUN/edit-loop"
 cd "$RUN"
-taskset -c "$CPUS" ./edit-loop --json "$HIRSEL" hjq hirsel-codebase > edit-loop.json
+taskset -c "$CPUS" ./edit-loop --json "$HIRSEL" hjq ramshoot > edit-loop.json
 ```
 
-With the staged archives in `RUN`, invoke `./edit-loop --json "$HIRSEL" hjq hirsel-codebase` to select multiple targets. A single target remains supported, and omitting targets preserves the historical all-target behavior. The runner reads each commit with `git get-tar-commit-id`, extracts each archive under a fresh directory, builds with `--locked`, and removes that directory on return. Keep the receipt and discard the staged files after measurement.
+For hjq alone, stage just its archive and pass only `hjq`. Omitting targets requests all three, including `hirsel-codebase`. The runner reads each commit with `git get-tar-commit-id`, extracts each archive under a fresh directory, builds with `--locked`, and removes that directory on return. Keep the receipt and discard the staged files after measurement.
+
+The Ramshoot archive pins all three digests in `determinism/determinism_laws.hirsel`. Its `determinism/README.md` traces the changes in packet framing and crate contacts and records the totals for all 120 ticks. The earlier scenario at `0ff216f19db4a19a887e34c2322737b662481799` has a stale lock on this kit.
+
+Codebase is blocked on this kit. Its archive at `d71f59af76cf9b3dd43517fcc2ab8295853aa902` fails `--locked` before measurement. Commit `50120f9d58ef9fcc74baa97a0a8eda22ad7aba60` has the same lock. Both pin `hirsel.ai/s3@2` at 2.0.7, while the kit's Store requires 2.1.1 and `hirsel.ai/xml@2`. Keep the archived locks intact and select the supported targets explicitly.
 
 ## Read the receipt
 
