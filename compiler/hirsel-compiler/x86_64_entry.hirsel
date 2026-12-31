@@ -214,7 +214,7 @@ pkg fn encode_with_scratch(
     reuse_headers(b, mut p)
     let inlined = !closed && inline_routines(mut p, v3, option.is_some(guard), pair, mut scratch)
     rewrite_arithmetic(b, live, mut p)
-    clean_up(b, live, mut p, Native(guard), mut scratch)
+    clean_up(b, live, mut p, Native(guard, pair), mut scratch)
     if inlined {
         lift_loop_vectors(mut p, mut scratch)
     }
@@ -337,7 +337,7 @@ pkg fn encode_with_scratch(
 
 // The code a plan is cleaned up for: a source build's, with the early return ahead of its
 // frame, or a recipe's on either machine.
-type CleanUp = Native(Option[EarlyReturn]) | Runtime | RuntimeArm
+type CleanUp = Native(Option[EarlyReturn], bool) | Runtime | RuntimeArm
 
 // Keep the checked plan's original load when the allocator spilled the
 // earlier word, or anything has overwritten its register.
@@ -505,7 +505,7 @@ fn clean_up(
         pass_context(mut p)
     }
     fold_flag_branches(b, live, mut p, mut scratch)
-    if let Native(guard) = how {
+    if let Native(guard, _) = how {
         if let Some(g) = guard {
             compact_offsets(b, g, mut p)
             p.blocks[1].ops = []
@@ -519,9 +519,9 @@ fn clean_up(
         let mut none: Option[List[lower.DecisionNote]] = None
         tighten_with(mut p, ir.empty_list(), jumped_keys(b), mut none, mut scratch)
     }
-    if let Native(_) = how {
+    if let Native(_, pair) = how {
         place_constants(mut p, mut scratch)
-        drop_unread_constants(mut p, mut scratch.ins, machine.R11, returns_pair(b))
+        drop_unread_constants(mut p, mut scratch.ins, machine.R11, pair)
     }
     let mut computed: List[u64] = []
     if list.is_empty(live.layout) {
@@ -532,7 +532,7 @@ fn clean_up(
     } else {
         view live.layout
     }
-    if let Native(guard) = how {
+    if let Native(guard, _) = how {
         place_saves(
             mut p,
             weight,
@@ -689,7 +689,7 @@ fn branch_on_flags(
     if list.is_empty(ins) {
         find_live_ins(p, mut ins, mut scratch)
     }
-    if live_at(p, ins, mut scratch.tail, block, n - 2) & (reg_bit(temp) | reg_bit(d)) != 0 {
+    if (entry_live(ins, yes) | entry_live(ins, no)) & (reg_bit(temp) | reg_bit(d)) != 0 {
         return
     }
     for i in end .. tail {
@@ -1241,13 +1241,12 @@ fn span_reciprocal(d: u64, span: u64) -> Option[(u64, u8)] {
     None
 }
 
-fn signed_constant_division(ops: List[machine.Op], i: u64, span: u64) -> Option[ConstantDivision] {
-    let machine.Imm(dst: by, bits: divisor) = ops[i] else {
-        return None
-    }
-    if by != machine.R10 {
-        return None
-    }
+fn signed_constant_division(
+    ops: List[machine.Op],
+    i: u64,
+    divisor: u64,
+    span: u64,
+) -> Option[ConstantDivision] {
     let mut at = i + 1
     if at < list.len(ops) {
         if let machine.Expect(..) = ops[at] {
@@ -1456,17 +1455,18 @@ pkg fn signed_constant_divisions(spans: List[u64], mut ops: List[machine.Op]) {
             } else {
                 63
             }
+        } else if let machine.Imm(dst: by, bits: divisor) = ops[i] && by == machine.R10 {
+            if let Some(d) = signed_constant_division(ops, i, divisor, span) {
+                for k in kept .. i {
+                    ir.push(mut out, ops[k])
+                }
+                push_constant_division(mut out, d)
+                i = d.end
+                kept = i
+                continue
+            }
         }
-        let Some(d) = signed_constant_division(ops, i, span) else {
-            i += 1
-            continue
-        }
-        for k in kept .. i {
-            ir.push(mut out, ops[k])
-        }
-        push_constant_division(mut out, d)
-        i = d.end
-        kept = i
+        i += 1
     }
     if kept == 0 {
         return
@@ -3250,8 +3250,194 @@ fn solve_live(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, 
     propagate_live(p, mut ins, mut scratch, refresh, false)
 }
 
-fn has_incoming(scratch: BackendScratch, i: u64) -> bool {
-    scratch.links[i].first != int.U64_MAX || i > 0 && scratch.links[i - 1].fall != 0
+fn live_links(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    i: u64,
+    refresh: bool,
+    after_drop: bool,
+    mut scratch: BackendScratch,
+) -> u64 {
+    let n = list.len(p.blocks)
+    let mut lost = 0u64
+    if refresh {
+        scratch.links[i].dirty = false
+        scratch.links[i].revisit = true
+    } else {
+        scratch.links[i].start = list.len(scratch.edges)
+        // The initial worklist runs backwards. Heads are one-based, with zero at the end.
+        scratch.links[i].next = i
+    }
+    let mut at = scratch.links[i].start
+    let mut address = false
+    let mut site = false
+    let mut used = 0u64
+    let mut keep = int.U64_MAX
+    for j in 0u64 .. list.len(ops) {
+        let op = view ops[j]
+        match op {
+            machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => continue,
+            machine.Move(dst: d, src: s) => {
+                used = used | (keep & loc_bit(s))
+                keep = keep & ~loc_bit(d)
+            }
+            machine.Imm(dst: d, ..) | machine.Literal(dst: d, ..) => {
+                keep = keep & ~reg_bit(d)
+            }
+            machine.Arith(dst: d, src: s, ..) | machine.Select(dst: d, src: s, ..) => {
+                used = used | (keep & (reg_bit(d) | reg_bit(s)))
+                keep = keep & ~reg_bit(d)
+            }
+            machine.ArithImm(dst: d, ..)
+                | machine.ShiftImm(dst: d, ..)
+                | machine.SetBit(dst: d, ..) => {
+                used = used | (keep & reg_bit(d))
+                keep = keep & ~reg_bit(d)
+            }
+            machine.Cmp(left: l, right: r) | machine.TestBit(bits: l, at: r) => {
+                used = used | (keep & (reg_bit(l) | reg_bit(r)))
+            }
+            machine.Test(r) | machine.CmpImm(left: r, ..) | machine.CmpLiteral(left: r, ..) => {
+                used = used | (keep & reg_bit(r))
+            }
+            machine.Field(base: b, ..) => {
+                used = used | (keep & reg_bit(b))
+                address = true
+            }
+            machine.Lea(dst: d, ..) => {
+                if d == machine.R10 {
+                    address = true
+                } else {
+                    keep = keep & ~reg_bit(d)
+                }
+            }
+            machine.Load(dst: d) | machine.LoadNarrow(dst: d, ..) | machine.LoadPack(dst: d) => {
+                if !address {
+                    used = used | (keep & reg_bit(machine.R10))
+                }
+                keep = keep & ~reg_bit(d)
+                address = false
+            }
+            machine.Store(src: s) | machine.StoreNarrow(src: s, ..) | machine.StorePack(src: s) => {
+                if !address {
+                    used = used | (keep & reg_bit(machine.R10))
+                }
+                used = used | (keep & reg_bit(s))
+                address = false
+            }
+            machine.Jump(to: t) | machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) => {
+                if let machine.TaskGuard(..) = op {
+                    let (u, d) = reg_effect(p, ops, j)
+                    used = used | (keep & u)
+                    keep = keep & ~d
+                }
+                if t >= n {
+                    used = used | (keep & ALL_REGS)
+                } else if refresh {
+                    lost = lost | (scratch.edges[at].keep & ~keep & scratch.previous[t])
+                    scratch.edges[at].keep = keep
+                    at += 1
+                } else {
+                    let head = scratch.links[t].first
+                    scratch.links[t].first = list.len(scratch.edges)
+                    list.push(mut scratch.edges, Incoming(pred: i, to: t, keep: keep, next: head))
+                }
+                if let machine.Jump(..) = op {
+                    scratch.links[i].tail = j + 1 < list.len(ops)
+                    keep = 0
+                    break
+                }
+            }
+            machine.Ret => {
+                used = used | (keep & scratch.tail.returned)
+                scratch.links[i].tail = j + 1 < list.len(ops)
+                keep = 0
+                break
+            }
+            machine.Trap => {
+                scratch.links[i].tail = j + 1 < list.len(ops)
+                keep = 0
+                break
+            }
+            machine.Enter(..)
+                | machine.Status(..)
+                | machine.KeepStatus
+                | machine.Site(..)
+                | machine.TaskSite(..)
+                | machine.BitCount(..)
+                | machine.Prefetch(..)
+                | machine.Wide(..)
+                | machine.Shift(..)
+                | machine.Float(..)
+                | machine.CanonFloat(..)
+                | machine.FloatAt(..)
+                | machine.FloatFlags(..)
+                | machine.Pack(..)
+                | machine.MovePack(..)
+                | machine.Address(..)
+                | machine.LoadAt(..)
+                | machine.StoreAt(..)
+                | machine.Extend(..)
+                | machine.ArithSlot(..)
+                | machine.CmpSlot(..)
+                | machine.CmpSlotImm(..)
+                | machine.Charge
+                | machine.StepOut(..)
+                | machine.Call(..)
+                | machine.Count(..)
+                | machine.Invoke
+                | machine.SymbolAddress(..)
+                | machine.FrameAddress(..)
+                | machine.TaskEntry(..) => {
+                if after_drop {
+                    if let machine.Site(..) = op {
+                        site = true
+                    }
+                }
+                let (reads, writes) = reg_effect(p, ops, j)
+                used = used | (reads & keep)
+                keep = keep & ~writes
+            }
+        }
+    }
+    if after_drop {
+        // The backwards sweep already ignored deleted ops. Only Site
+        // observes a changed predecessor after removing Term markers.
+        // A changed successor below will reopen this block as usual.
+        scratch.links[i].revisit = site || scratch.links[i].tail
+    }
+    // Physical fallthrough carries both banks. Keep it separate from the
+    // explicit transfers, which the loop passes enumerate by instruction.
+    if refresh && i + 1 < n {
+        lost = lost | (scratch.links[i].fall & ~keep & scratch.previous[i + 1])
+    }
+    scratch.links[i].fall = keep
+    if i + 1 == n || list.is_empty(ops) {
+        used = used | (keep & ALL_REGS)
+    }
+    if refresh {
+        scratch.links[i].lost = lost | (scratch.links[i].local & ~used)
+    }
+    scratch.links[i].local = used
+    used
+}
+
+fn pass_live(
+    mut ins: List[u64],
+    mut links: List[LiveLink],
+    i: u64,
+    more: u64,
+    pending: u64,
+) -> u64 {
+    let before = ins[i]
+    if before | more != before {
+        ins[i] = before | more
+        if links[i].next == int.U64_MAX {
+            links[i].next = pending
+            return i + 1
+        }
+    }
+    pending
 }
 
 fn propagate_live(
@@ -3282,10 +3468,10 @@ fn propagate_live(
         )
         list.clear(mut scratch.edges)
         list.reserve(mut scratch.edges, n)
-    }
-    if list.len(ins) != n {
-        list.clear(mut ins)
-        list.fill(mut ins, n, 0)
+        if list.len(ins) != n {
+            list.clear(mut ins)
+            list.fill(mut ins, n, 0)
+        }
     }
     let mut hit = replace(mut scratch.touched, [])
     let count = if refresh {
@@ -3300,173 +3486,10 @@ fn propagate_live(
         } else {
             x
         }
-        let mut lost = 0u64
-        if refresh {
-            scratch.links[i].dirty = false
-            scratch.links[i].revisit = true
-        } else {
-            scratch.links[i].start = list.len(scratch.edges)
+        let local = live_links(p, p.blocks[i].ops, i, refresh, after_drop, mut scratch)
+        if !refresh {
+            ins[i] = local
         }
-        let mut at = scratch.links[i].start
-        let ops = view p.blocks[i].ops
-        let mut address = false
-        let mut site = false
-        let mut used = 0u64
-        let mut keep = int.U64_MAX
-        for j in 0u64 .. list.len(ops) {
-            match view ops[j] {
-                machine.Origin(..)
-                    | machine.Term
-                    | machine.Expect(..)
-                    | machine.Define(..) => continue,
-                machine.Move(dst: d, src: s) => {
-                    used = used | (keep & loc_bit(s))
-                    keep = keep & ~loc_bit(d)
-                }
-                machine.Imm(dst: d, ..) | machine.Literal(dst: d, ..) => {
-                    keep = keep & ~reg_bit(d)
-                }
-                machine.Arith(dst: d, src: s, ..) | machine.Select(dst: d, src: s, ..) => {
-                    used = used | (keep & (reg_bit(d) | reg_bit(s)))
-                    keep = keep & ~reg_bit(d)
-                }
-                machine.ArithImm(dst: d, ..)
-                    | machine.ShiftImm(dst: d, ..)
-                    | machine.SetBit(dst: d, ..) => {
-                    used = used | (keep & reg_bit(d))
-                    keep = keep & ~reg_bit(d)
-                }
-                machine.Field(base: b, ..) => {
-                    used = used | (keep & reg_bit(b))
-                    address = true
-                }
-                machine.Lea(dst: d, ..) => {
-                    if d == machine.R10 {
-                        address = true
-                    } else {
-                        keep = keep & ~reg_bit(d)
-                    }
-                }
-                machine.Load(dst: d)
-                    | machine.LoadNarrow(dst: d, ..)
-                    | machine.LoadPack(dst: d) => {
-                    if !address {
-                        used = used | (keep & reg_bit(machine.R10))
-                    }
-                    keep = keep & ~reg_bit(d)
-                    address = false
-                }
-                machine.Store(src: s)
-                    | machine.StoreNarrow(src: s, ..)
-                    | machine.StorePack(src: s) => {
-                    if !address {
-                        used = used | (keep & reg_bit(machine.R10))
-                    }
-                    used = used | (keep & reg_bit(s))
-                    address = false
-                }
-                machine.Jump(to: t) | machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) => {
-                    if let machine.TaskGuard(..) = ops[j] {
-                        let (u, d) = reg_effect(p, ops, j)
-                        used = used | (keep & u)
-                        keep = keep & ~d
-                    }
-                    if t >= n {
-                        used = used | (keep & ALL_REGS)
-                    } else if refresh {
-                        lost = lost | (scratch.edges[at].keep & ~keep & scratch.previous[t])
-                        scratch.edges[at].keep = keep
-                        at += 1
-                    } else {
-                        let head = scratch.links[t].first
-                        scratch.links[t].first = list.len(scratch.edges)
-                        list.push(
-                            mut scratch.edges,
-                            Incoming(pred: i, to: t, keep: keep, next: head),
-                        )
-                    }
-                    if let machine.Jump(..) = ops[j] {
-                        scratch.links[i].tail = j + 1 < list.len(ops)
-                        keep = 0
-                        break
-                    }
-                }
-                machine.Ret => {
-                    used = used | (keep & scratch.tail.returned)
-                    scratch.links[i].tail = j + 1 < list.len(ops)
-                    keep = 0
-                    break
-                }
-                machine.Trap => {
-                    scratch.links[i].tail = j + 1 < list.len(ops)
-                    keep = 0
-                    break
-                }
-                machine.Enter(..)
-                    | machine.Status(..)
-                    | machine.KeepStatus
-                    | machine.Site(..)
-                    | machine.TaskSite(..)
-                    | machine.BitCount(..)
-                    | machine.Prefetch(..)
-                    | machine.Wide(..)
-                    | machine.Shift(..)
-                    | machine.Float(..)
-                    | machine.CanonFloat(..)
-                    | machine.FloatAt(..)
-                    | machine.FloatFlags(..)
-                    | machine.Pack(..)
-                    | machine.MovePack(..)
-                    | machine.Cmp(..)
-                    | machine.CmpImm(..)
-                    | machine.CmpLiteral(..)
-                    | machine.TestBit(..)
-                    | machine.Address(..)
-                    | machine.LoadAt(..)
-                    | machine.StoreAt(..)
-                    | machine.Extend(..)
-                    | machine.ArithSlot(..)
-                    | machine.CmpSlot(..)
-                    | machine.CmpSlotImm(..)
-                    | machine.Charge
-                    | machine.StepOut(..)
-                    | machine.Call(..)
-                    | machine.Count(..)
-                    | machine.Invoke
-                    | machine.SymbolAddress(..)
-                    | machine.FrameAddress(..)
-                    | machine.TaskEntry(..)
-                    | machine.Test(..) => {
-                    if after_drop {
-                        if let machine.Site(..) = ops[j] {
-                            site = true
-                        }
-                    }
-                    let (reads, writes) = reg_effect(p, ops, j)
-                    used = used | (reads & keep)
-                    keep = keep & ~writes
-                }
-            }
-        }
-        if after_drop {
-            // The backwards sweep already ignored deleted ops. Only Site
-            // observes a changed predecessor after removing Term markers.
-            // A changed successor below will reopen this block as usual.
-            scratch.links[i].revisit = site || scratch.links[i].tail
-        }
-        // Physical fallthrough carries both banks. Keep it separate from the
-        // explicit transfers, which the loop passes enumerate by instruction.
-        if refresh && i + 1 < n {
-            lost = lost | (scratch.links[i].fall & ~keep & scratch.previous[i + 1])
-        }
-        scratch.links[i].fall = keep
-        if i + 1 == n || list.is_empty(ops) {
-            used = used | (keep & ALL_REGS)
-        }
-        if refresh {
-            scratch.links[i].lost = lost | (scratch.links[i].local & ~used)
-        }
-        scratch.links[i].local = used
     }
     if refresh {
         list.clear(mut ins)
@@ -3474,36 +3497,23 @@ fn propagate_live(
         return settle_live(mut ins, mut scratch, take hit)
     }
     let mut pending = n
-    for i in 0u64 .. n {
-        let live = scratch.links[i].local
-        ins[i] = live
-        if live != 0 && has_incoming(scratch, i) {
-            scratch.links[i].next = pending
-            pending = i
-        }
-    }
-    while pending < n {
-        let t = pending
+    while pending != 0 {
+        let t = pending - 1
         pending = scratch.links[t].next
         scratch.links[t].next = int.U64_MAX
+        let live = ins[t]
+        if live == 0 {
+            continue
+        }
+        if t > 0 && scratch.links[t - 1].fall != 0 {
+            let from = t - 1
+            let more = live & scratch.links[from].fall
+            pending = pass_live(mut ins, mut scratch.links, from, more, pending)
+        }
         let mut e = scratch.links[t].first
-        let mut falls = t > 0 && scratch.links[t - 1].fall != 0
-        while falls || e != int.U64_MAX {
-            let edge = if falls {
-                falls = false
-                Incoming(pred: t - 1, to: t, keep: scratch.links[t - 1].fall, next: e)
-            } else {
-                scratch.edges[e]
-            }
-            let i = edge.pred
-            let live = ins[i] | (ins[t] & edge.keep)
-            if live != ins[i] {
-                ins[i] = live
-                if scratch.links[i].next == int.U64_MAX && has_incoming(scratch, i) {
-                    scratch.links[i].next = pending
-                    pending = i
-                }
-            }
+        while e != int.U64_MAX {
+            let edge = scratch.edges[e]
+            pending = pass_live(mut ins, mut scratch.links, edge.pred, live & edge.keep, pending)
             e = edge.next
         }
     }
