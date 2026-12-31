@@ -744,14 +744,59 @@ pkg type JournalFork {
     watermark: u64
 }
 
-pkg type JournalActivationCollection: send {
+pkg type ActivationRowsKind: key + send = ActivationTable | ActivationIndex | ActivationBlobs
+
+pkg type ActivationRowsBody: send {
     key: Bytes,
-    kind: u8,
+    kind: ActivationRowsKind,
+    compress: bool,
+    rows: List[(Bytes, Bytes)]
+}
+
+pkg type ActivationCellBody: send {
+    key: Bytes,
+    compress: bool,
+    cell_inline: Option[Bytes],
+    rows: List[(Bytes, Bytes)]
+}
+
+pkg type ActivationLogBody: send {
+    key: Bytes,
     compress: bool,
     log_first: store.LogSeq,
     log_next: store.LogSeq,
-    cell_inline: Option[Bytes],
     rows: List[(Bytes, Bytes)]
+}
+
+pkg type JournalActivationCollection: send =
+    ActivationRows(ActivationRowsBody)
+    | ActivationCell(ActivationCellBody)
+    | ActivationLog(ActivationLogBody)
+
+pkg fn activation_rows_kind_byte(kind: ActivationRowsKind) -> u8 noalloc {
+    match kind {
+        ActivationTable => 1,
+        ActivationIndex => 2,
+        ActivationBlobs => 5,
+    }
+}
+
+pkg fn activation_collection_key(col: JournalActivationCollection) -> View[Bytes] in col noalloc {
+    match view col {
+        ActivationRows(body) => view body.key,
+        ActivationCell(body) => view body.key,
+        ActivationLog(body) => view body.key,
+    }
+}
+
+pkg fn activation_collection_rows(
+    col: JournalActivationCollection,
+) -> View[List[(Bytes, Bytes)]] in col noalloc {
+    match view col {
+        ActivationRows(body) => view body.rows,
+        ActivationCell(body) => view body.rows,
+        ActivationLog(body) => view body.rows,
+    }
 }
 
 pkg type JournalActivation: send {
@@ -1088,6 +1133,23 @@ pkg fn journal_decode_fork(file: String, raw: Bytes) -> Result[JournalFork, stor
     ))
 }
 
+fn activation_compress_byte(compress: bool) -> u8 noalloc {
+    if compress {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+fn append_activation_rows(mut payload: Bytes, rows: List[(Bytes, Bytes)]) -> Result[(), Capacity] {
+    le(mut payload, list.len(rows), 4)?
+    for (rk, rv) in rows {
+        blob(mut payload, rk)?
+        blob(mut payload, rv)?
+    }
+    Ok(())
+}
+
 pkg fn encode_activation_frame(
     ctx: DiskContext,
     offset: u64,
@@ -1104,32 +1166,34 @@ pkg fn encode_activation_frame(
     }
     le(mut payload, list.len(act.collections), 4)?
     for col in act.collections {
-        list.append(mut payload, col.key)
-        list.push(mut payload, col.kind)
-        list.push(
-            mut payload,
-            if col.compress {
-                1u8
-            } else {
-                0u8
+        match col {
+            ActivationRows(body) => {
+                list.append(mut payload, body.key)
+                list.push(mut payload, activation_rows_kind_byte(body.kind))
+                list.push(mut payload, activation_compress_byte(body.compress))
+                append_activation_rows(mut payload, body.rows)?
             },
-        )
-        if col.kind == 4u8 {
-            le(mut payload, col.log_first.n, 8)?
-            le(mut payload, col.log_next.n, 8)?
-        } else if col.kind == 3u8 {
-            match view col.cell_inline {
-                Some(raw) => {
-                    list.push(mut payload, 1u8)
-                    blob(mut payload, raw)?
-                },
-                None => list.push(mut payload, 0u8),
-            }
-        }
-        le(mut payload, list.len(col.rows), 4)?
-        for (rk, rv) in col.rows {
-            blob(mut payload, rk)?
-            blob(mut payload, rv)?
+            ActivationCell(body) => {
+                list.append(mut payload, body.key)
+                list.push(mut payload, 3u8)
+                list.push(mut payload, activation_compress_byte(body.compress))
+                match body.cell_inline {
+                    Some(raw) => {
+                        list.push(mut payload, 1u8)
+                        blob(mut payload, raw)?
+                    },
+                    None => list.push(mut payload, 0u8),
+                }
+                append_activation_rows(mut payload, body.rows)?
+            },
+            ActivationLog(body) => {
+                list.append(mut payload, body.key)
+                list.push(mut payload, 4u8)
+                list.push(mut payload, activation_compress_byte(body.compress))
+                le(mut payload, body.log_first.n, 8)?
+                le(mut payload, body.log_next.n, 8)?
+                append_activation_rows(mut payload, body.rows)?
+            },
         }
     }
     disk_seal(ctx, offset, ACTIVATION_KIND, 1, payload)
@@ -1243,18 +1307,36 @@ pkg fn journal_decode_activation(
             }
             list.push(mut rows, (take rk, take rv))
         }
-        list.push(
-            mut collections,
-            JournalActivationCollection(
+        let built = if kind == 4u8 {
+            ActivationLog(ActivationLogBody(
                 key: take col_key,
-                kind,
                 compress,
                 log_first,
                 log_next,
+                rows: take rows,
+            ))
+        } else if kind == 3u8 {
+            ActivationCell(ActivationCellBody(
+                key: take col_key,
+                compress,
                 cell_inline: take cell_inline,
                 rows: take rows,
-            ),
-        )
+            ))
+        } else {
+            let rows_kind = match kind {
+                1 => ActivationTable,
+                2 => ActivationIndex,
+                5 => ActivationBlobs,
+                _ => return Error(disk_fault(file, pos, Malformed)),
+            }
+            ActivationRows(ActivationRowsBody(
+                key: take col_key,
+                kind: rows_kind,
+                compress,
+                rows: take rows,
+            ))
+        }
+        list.push(mut collections, take built)
     }
     if pos != list.len(raw) {
         return Error(disk_fault(file, pos, Malformed))

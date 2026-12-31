@@ -413,6 +413,57 @@ fn apply_raw_data_ops(
     Ok(())
 }
 
+fn install_activation_collection(
+    file: String,
+    mut roots: pages.Roots,
+    mut kinds: Map[u32, u8],
+    mut next_stamp: u64,
+    private_from: u64,
+    value_limit: u64,
+    empty: Arc[page_layout.Page],
+    coll_inline: u64,
+    key: Bytes,
+    kind_byte: u8,
+    rows: List[(Bytes, Bytes)],
+    record: scoped fn(Arc[page_layout.Page]) -> Result[Bytes, store.Error],
+) -> Result[(), store.Error] {
+    if list.len(key) != 4 {
+        return Error(format.disk_fault(file, 0, Malformed))
+    }
+    let id: u32 = list.word_be(key, 0)
+    if map.remove(mut kinds, id) != Some(kind_byte) {
+        return Error(format.disk_fault(file, 0, Malformed))
+    }
+    let mut child = arc.share(empty)
+    for (rk, rv) in rows {
+        if list.len(rv) > value_limit {
+            return Error(format.disk_fault(file, 0, Malformed))
+        }
+        pages
+            .page_result(page_layout.insert(
+            mut child,
+            rk,
+            rv,
+            None,
+            coll_inline,
+            private_from,
+            mut next_stamp,
+        ))?
+    }
+    let descriptor = record(arc.share(child))?
+    pages
+        .page_result(page_layout.insert(
+        mut roots.collections.root,
+        key,
+        descriptor,
+        Some(take child),
+        coll_inline,
+        private_from,
+        mut next_stamp,
+    ))?
+    Ok(())
+}
+
 pkg fn journal_apply_activation(
     file: String,
     mut replay: pager.JournalReplay,
@@ -483,61 +534,97 @@ pkg fn journal_apply_activation(
             }
             let coll_inline = roots.collections.inline
             for col in act.collections {
-                if list.len(col.key) != 4 || col.log_first > col.log_next {
-                    return Error(format.disk_fault(file, 0, Malformed))
-                }
-                let id: u32 = list.word_be(col.key, 0)
-                if map.remove(mut kinds, id) != Some(col.kind) {
-                    return Error(format.disk_fault(file, 0, Malformed))
-                }
-                let mut child = arc.share(empty_coll)
-                for (rk, rv) in col.rows {
-                    if list.len(rv) > value_limit {
-                        return Error(format.disk_fault(file, 0, Malformed))
-                    }
-                    pages
-                        .page_result(page_layout.insert(
-                        mut child,
-                        rk,
-                        rv,
-                        None,
-                        coll_inline,
-                        private_from,
-                        mut next_stamp,
-                    ))?
-                }
-                let descriptor = match col.kind {
-                    3u8 => {
-                        let inline_view = match view col.cell_inline {
-                            Some(raw) => Some(view raw),
-                            None => None,
+                match col {
+                    format.ActivationLog(
+                        format.ActivationLogBody(
+                            key: key,
+                            compress: compress,
+                            log_first: first,
+                            log_next: next,
+                            rows: rows,
+                        ),
+                    ) => {
+                        if first > next {
+                            return Error(format.disk_fault(file, 0, Malformed))
                         }
-                        pages.cell_record(child, inline_view)?
+                        install_activation_collection(
+                            file,
+                            mut roots,
+                            mut kinds,
+                            mut next_stamp,
+                            private_from,
+                            value_limit,
+                            arc.share(empty_coll),
+                            coll_inline,
+                            key,
+                            4u8,
+                            rows,
+                            scoped fn(child: Arc[page_layout.Page]) -> Result[Bytes, store.Error] {
+                                pages.log_record(child, first, next, ResidentMemory, compress)
+                            },
+                        )?
                     },
-                    4u8 => pages.log_record(
-                        child,
-                        col.log_first,
-                        col.log_next,
-                        ResidentMemory,
-                        col.compress,
-                    )?,
-                    _ => pages.rooted_collection_record(
-                        child,
-                        col.kind,
-                        ResidentMemory,
-                        col.compress,
-                    )?,
+                    format.ActivationCell(
+                        format.ActivationCellBody(
+                            key: key,
+                            compress: _,
+                            cell_inline: inline,
+                            rows: rows,
+                        ),
+                    ) => {
+                        install_activation_collection(
+                            file,
+                            mut roots,
+                            mut kinds,
+                            mut next_stamp,
+                            private_from,
+                            value_limit,
+                            arc.share(empty_coll),
+                            coll_inline,
+                            key,
+                            3u8,
+                            rows,
+                            scoped fn(child: Arc[page_layout.Page]) -> Result[Bytes, store.Error] {
+                                let inline_view = match view inline {
+                                    Some(raw) => Some(view raw),
+                                    None => None,
+                                }
+                                pages.cell_record(child, inline_view)
+                            },
+                        )?
+                    },
+                    format.ActivationRows(
+                        format.ActivationRowsBody(
+                            key: key,
+                            kind: rows_kind,
+                            compress: compress,
+                            rows: rows,
+                        ),
+                    ) => {
+                        let kind_byte = format.activation_rows_kind_byte(rows_kind)
+                        install_activation_collection(
+                            file,
+                            mut roots,
+                            mut kinds,
+                            mut next_stamp,
+                            private_from,
+                            value_limit,
+                            arc.share(empty_coll),
+                            coll_inline,
+                            key,
+                            kind_byte,
+                            rows,
+                            scoped fn(child: Arc[page_layout.Page]) -> Result[Bytes, store.Error] {
+                                pages.rooted_collection_record(
+                                    child,
+                                    kind_byte,
+                                    ResidentMemory,
+                                    compress,
+                                )
+                            },
+                        )?
+                    },
                 }
-                pages
-                    .page_result(page_layout.insert(
-                    mut roots.collections.root,
-                    col.key,
-                    descriptor,
-                    Some(take child),
-                    coll_inline,
-                    private_from,
-                    mut next_stamp,
-                ))?
             }
             if map.len(kinds) != 0 {
                 return Error(format.disk_fault(file, 0, Malformed))
