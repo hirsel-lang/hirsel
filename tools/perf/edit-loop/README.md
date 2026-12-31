@@ -29,8 +29,11 @@ taskset -c "${CPU:?choose one allowed CPU}" ./edit-loop compare "$HIRSEL" full \
 ```
 
 ```bash
-# One pass through the five generated programs, without other repositories.
+# One pass through all generated programs, without other repositories.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" generated --rounds 1
+
+# Change the tariff used by eight route modules and the entry point.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" tariff --workload producer --cargo
 
 # Five release rounds for one of the paired workloads.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" heap-release \
@@ -62,14 +65,19 @@ With `--cargo`, every paired workload includes a project build. Each trial wraps
 | `sibling-1024`, `sibling-4096` | A large, unchanged sibling with 1,024 or 4,096 reachable units next to a small edited function |
 | `collapse-4096` | Deliberately collapsible control for optimizers that can eliminate the chain |
 | `fanout` | Sixteen imported modules with branch-heavy functions |
+| `producer` | A shared parcel tariff called directly by eight delivery routes and the entry point. The edit changes the price per unit from 17 to 18 cents |
 | `heap`, `hashmap`, `btree`, `unionfind`, `dlist`, `radix`, `rbtree`, `rtree`, `skiplist` | All nine data structures in the pinned repository, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
 | `compiler` | Hirsel's production compiler and two local dependencies. Add `--compiler PATH` |
 
 The repository paths supply Git objects. They need the public benchmarks commit `49c4c9606b81f23d52507e10edcbda78b29d22c6` and the Hirsel commit `3ee359bca18610de052950159d6cc17b50f50893` respectively. The runner reads committed inputs without editing the checkouts. It creates a three-package workspace for the compiler with its test-only dependencies removed. Setup, locking, Go standard library preparation, result checks and hashing happen outside the timer.
 
+The `producer` program prices one parcel of size `x`, the argument count. Each route `i` from 1 to 8 prices two more of sizes `x + i` and `x * i + 3`. If `x > 4 * i`, the route adds a parcel of size `floor(x / 2) + i`. The tariff charges 125 cents per parcel plus the unit price and a five-cent surcharge for each unit over 24. Only the unit price changes. For 0, 1, 17 and 129 arguments the fixed totals in cents are 3145, 3910, 19609 and 141211 before the edit and 3205, 4015, 20476 and 147624 after it.
+
 ## Read the comparison
 
 Open the [local viewer](viewer.html) in a browser and choose `full/report.json`. It reads the file locally and checks each compiler's command times against the reported median and p95 in every mode. Choose a program, build mode, step group and statistic. The data structure and generated groups give each program equal weight by taking the median of its per-program statistics. **Hirsel clocks** shows a dash when any readings for a clock are missing from the selection.
+
+Choose **Shared tariff · 8 routes** and include the edit to see the reported work. Hirsel must recheck exactly `tariff/total`. Go must build all ten packages on the first invocation and the edit, then reuse them on the unchanged commands and undo. Body and package counts measure different units. Each trial records the entry point in `main_file` and the file patched and hashed for each sample in `edit_file`. Earlier reports edited the entry point directly.
 
 Expand **Hirsel wall vs phases** on any tab to compare the time from launch through exit with the compiler's reported phases. The table shows each selected Hirsel program, mode and command separately, even for a sequence or group. **Pairs** counts rounds with a complete phase sum. The viewer subtracts that sum from command wall time in each round before taking the median or p95. If any round lacks a complete sum, the wall time remains and the other two columns show a dash.
 
