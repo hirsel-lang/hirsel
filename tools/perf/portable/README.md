@@ -114,11 +114,48 @@ bash hirsel-perf/run --measure --rows store
 and takes one checked sample of every engine. It names every unmet need, writes
 no result and exits 0 only when every selected row passed. `--measure` runs no
 `setup`. It refuses a row without a passing `--prepare`, or one whose bundle or
-files have changed since, and uses the setup up.
+files have changed since. The prepared files remain available for profiling.
 
 To prepare on a build machine and measure on another, copy the whole prepared
 `hirsel-perf` directory and every `--workload` directory to the same absolute
 paths on the measuring machine, then run `--measure` there with the same arguments.
+
+### Inspect every profiled row
+
+The miner runs `hirsel prof exec` after measuring and asks `hirsel prof top`
+for cycle and instruction rankings separately. To repeat that phase in the
+prepared miner directory, use the same row selection and a full Hirsel kit.
+
+```sh
+./portable "--hirsel-exec=runner/portable/exec.policy shell" "$PWD" "$PATH" "$HOME" \
+  --phase profile --profile-bin "$HIRSEL" --rows clickbench
+jq '.rows[] | {row, error, quality: .cycles.result.quality.verdict,
+  top: .cycles.result.result.rows[0].function}' work/runs/clickbench/profile.json
+```
+
+Each selected workload writes one `work/runs/WORKLOAD/profile.json` document
+with schema `hirsel.perf.profiles/1`. Its `rows` array follows workload order.
+Every entry names its `row` and includes `cycles`, `instructions`, `launch` and
+`error`. An unavailable row has an error string. Unavailable probes are null.
+A withheld ranking still reports its quality and an empty function list.
+`primary` names the row used for the workload finding. A ranked row takes
+precedence, then the greater capture sample count, then the earlier row.
+If no samples were available the primary is null.
+
+Use the event's `result.result.coverage.total.period` as the denominator for
+its functions' `self_total`. The capture-wide `result.quality.samples_total`
+includes all events. Count the same capture once. Adaptive retries may merge
+several rankings. For a merged event, `result.quality.captures` holds each
+contributing quality record. A source location survives a merge only when
+all observations of that function agree. The row's `.hprof` is the latest
+attempt and can have fewer samples than the merged table.
+
+In a mine snapshot, open `VEINS-detail.md` to see per-row event counts,
+quality and gaps. `WORKLOAD.profile.json` holds the complete tables.
+`WORKLOAD.json` indexes them in `profiles.rows` and binds them by
+`profiles.sha256`. Its `profile_case`, `profile_samples` and findings describe
+the primary row alone. The peer estimate belongs to that same row if its
+timing was clean. The slowest clean query can be a different row.
 
 ## Keep the results
 
