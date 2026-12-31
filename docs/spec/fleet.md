@@ -2233,11 +2233,11 @@ and nothing in either names a process, a host or an application.
 | `fleet.place_receipts[(generation, operation)]` | the birth it assigned |
 | `fleet.place_approvals[request]` | the approval, with the App it belongs to and its holders, and the generation it made |
 
-- **Ensure.** `EnsurePlace(key, room, seed_digest)` runs in one transaction: it checks the
-  caller's rights, the namespace's room and open state, and the key. An absent
+- **Ensure.** `EnsurePlace(key, seed_digest)` runs in one transaction: it checks the
+  caller's rights, the deployed class room and open state, and the key. An absent
   key gets a fresh birth and charges one Place to the namespace and the tenant.
-  A live key with the same room and seed digest answers its
-  birth and charges nothing. A different room or seed digest is `PlacesConflict` and
+  A live key with the same class-derived room and seed digest answers its
+  birth and charges nothing. A different seed digest is `PlacesConflict` and
   writes nothing. Creation starts nothing and needs no host. A fork destination is ensured the
   same way first, so unseated Places and pending forks count against every limit.
 - **Operations.** Each ensure carries a 16-byte operation ID. Its receipt
@@ -2245,7 +2245,7 @@ and nothing in either names a process, a host or an application.
   answer, also when another member of the App sends it. A retry of an ensure whose birth has
   since retired answers `PlaceGone(birth)`. Only a new
   operation ID makes a new birth, and that birth inherits no route, seat or
-  receipt. The same ID with another key, room or seed digest is `PlacesOperationReused`.
+  receipt. The same ID with another key or seed digest is `PlacesOperationReused`.
   Receipts last as long as the namespace and are bounded by its operation limit.
 - **Lifetimes.** The charge belongs to the namespace. A Place keeps its charge
   when a holder stops or loses its right. Closing a namespace refuses new births and

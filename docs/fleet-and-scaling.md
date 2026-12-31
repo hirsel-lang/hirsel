@@ -22,9 +22,9 @@ A [Place class](/docs/spec/launch/#place-classes) is a configuration approved fo
 an App installation. Its holders share a namespace, a budget and the Places
 registered under it. A hosted program can hold `Places` without running a
 Place itself. The operator approves the code or publication limit, grants,
-room, resources and optional wildcard site.
+class room, resources and optional wildcard site.
 
-- `places.ensure(p, key, seed, room, template, intent)` registers a Place and
+- `places.ensure(p, key, seed, template, intent)` registers a Place and
   returns `Created` or `Exists`. A new key gets a random birth. Repeating the
   same request keeps the birth and costs no extra slot.
 - A Place can stay private and receive a scoped call or link. A holder with

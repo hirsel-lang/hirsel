@@ -71,8 +71,8 @@ See the [`directory` module](https://github.com/hirsel-lang/durable/blob/main/te
   that `ensure` uses for the Place. The row names it until a move to another template answers
   `Ok` (TEN-8). For `Code::Pinned`, the class line selects the template and every row's
   `template` is `None`.
-- **Room.** `add` takes the [room](launch.md#ensure) its Place runs in, and every `ensure` for
-  that epoch names it. A live key ensured in another room answers `Conflict`.
+- **Room.** `add` fixes the room in the class configuration. Every `ensure` for that epoch
+  derives that room from the deployed class, so callers cannot request a conflicting room.
   `unmoved` holds the refusal of the last move the Place was asked to make, with the
   template it was asked to move to, until a move answers `Ok`. An entry added again
   after its removal takes the template `add` names and no refusal.
@@ -141,7 +141,7 @@ See the [`effects` module](https://github.com/hirsel-lang/durable/blob/main/tena
   and `drive` and `census` run there. A transact or query entry never holds `Places`:
   `stage` and `repair` only write jobs, and a Hub that wants a `census` before `repair`
   runs it in a granted entry and passes the keys on.
-- **`Ensure`** calls `places.ensure(p, key, seed, room, template, intent)` with the application's seed bytes. `Created` and `Exists` both
+- **`Ensure`** calls `places.ensure(p, key, seed, template, intent)` with the application's seed bytes. `Created` and `Exists` both
   answer `Reached(reach)`. **`Remove`** calls `places.remove(p, key, expected, intent)` and answers
   `Removed`. A refusal answers `Refused(r)`. **`Upgrade(template, fates)`** calls
   `places.upgrade(p, key, expected, template, activation, fates, intent)` and answers `Moved(m)` or

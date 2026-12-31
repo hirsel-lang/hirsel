@@ -253,7 +253,7 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
         else if (rows[i].op == 5 || rows[i].op == 14 || rows[i].op == 17) n += field(req + n, "x", 1);
         else {
             n += field(req + n, "a\0b", 3);
-            if (rows[i].op == 1) { ++n; n += field(req + n, "seed", 4); }
+            if (rows[i].op == 1) n += field(req + n, "seed", 4);
             else { memcpy(req + n, place, 41); n += 41; }
             if (rows[i].op != 15) n += 16;
             if (rows[i].op == 6) n += field(req + n, "", 0);
@@ -301,27 +301,27 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
     unsigned char bad[88] = {1, 7};
     field(bad + 9, "a\0b", 3);
     for (unsigned i = 0; i < 5; ++i) {
-        Word n = 45 + template(bad + 45, i != 4);
-        if (i == 0) bad[45] = 2;
-        if (i == 1) word(bad + 46, 31), --n;
-        if (i == 2) word(bad + 46, 33), ++n;
-        if (i == 3) word(bad + 46, UINT64_MAX);
+        Word n = 44 + template(bad + 44, i != 4);
+        if (i == 0) bad[44] = 2;
+        if (i == 1) word(bad + 45, 31), --n;
+        if (i == 2) word(bad + 45, 33), ++n;
+        if (i == 3) word(bad + 45, UINT64_MAX);
         if (i == 4) ++n;
         assert(manage(ctx, root, bad, n, &output) == 4);
     }
-    assert(manage(ctx, root, bad, 45, &output) == 4);
+    assert(manage(ctx, root, bad, 44, &output) == 4);
     silent();
 
-    unsigned char ensure[46] = {1, 7};
+    unsigned char ensure[45] = {1, 7};
     field(ensure + 9, "a\0x", 3);
     assert(manage(ctx, a, ensure, sizeof ensure, &output) == 4);
     silent();
     ensure[19] = 'b';
     answer("\004", 1);
     assert(manage(ctx, empty, ensure, sizeof ensure, &output) == 4 && !output.len);
-    managed(frame, 99);
-    unsigned char *tail = frame + 46;
-    assert(!memcmp(frame, ensure, 46) && !get(tail) && get(tail + 8) == 3);
+    managed(frame, 98);
+    unsigned char *tail = frame + 45;
+    assert(!memcmp(frame, ensure, 45) && !get(tail) && get(tail + 8) == 3);
     assert(get(tail + 16) == 3 && !memcmp(tail + 24, "a\0b", 3));
     assert(get(tail + 27) == 1 && tail[35] == 'a' && !get(tail + 36) && !get(tail + 44) && !tail[52]);
 
@@ -360,7 +360,7 @@ static Word question(unsigned char *q, unsigned char op) {
     q[1] = 7;
     if (op == 3) return n + 9;
     n += field(q + n, "k", 1);
-    if (op == 1) return ++n, n += field(q + n, "", 0) + 16, n + template(q + n, false);
+    if (op == 1) return n += field(q + n, "", 0) + 16, n + template(q + n, false);
     if (op == 2 || op == 6) {
         memcpy(q + n, place, 41);
         n += 57;

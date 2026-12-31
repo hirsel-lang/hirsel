@@ -504,7 +504,7 @@ pub fn attenuate[A: codec, R: codec](r: Ref[A, R], rights: List[Right], validity
 pub fn revoke[A: codec, R: codec](r: Ref[A, R], timeout_ms: u32) -> Result[(), CallError] waits
 pub fn delegate[A: codec, R: codec](r: Ref[A, R], generation: u64, birth: PlaceKey, rights: List[Right], validity_ms: u32, credits: u32, request: Inline[u8, 16], timeout_ms: u32) -> Result[u64, CallError] waits
 pub fn withdraw[A: codec, R: codec](r: Ref[A, R], grant: u64, timeout_ms: u32) -> Result[(), CallError] waits
-pub fn ensure(p: Places, key: Bytes, seed: Bytes, room: Room, template: Option[Template], intent: Intent) -> Result[Ensured, Refused] waits
+pub fn ensure(p: Places, key: Bytes, seed: Bytes, template: Option[Template], intent: Intent) -> Result[Ensured, Refused] waits
 pub fn inspect(p: Places, generation: u64, key: Bytes, expected: Option[PlaceKey]) -> Result[Inspection, Refused] waits
 pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, intent: Intent) -> Result[Forked, ForkRefused] waits
 pub fn resolve_cut(p: Places, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, mode: CutMode, intent: Intent) -> Result[CutId, ForkRefused] waits

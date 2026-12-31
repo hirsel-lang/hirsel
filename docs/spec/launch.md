@@ -3755,8 +3755,8 @@ Law `class_net_allowances_forces_process_displays_preview_and_holds_on_change`.
 
 #### What `ensure` supplies
 
-`ensure(p, key, seed, room, template, intent)` supplies an application key, seed bytes and a
-room. `template` selects the version the Place is born with:
+`ensure(p, key, seed, template, intent)` supplies an application key and seed bytes. The
+deployed class supplies the Place room. `template` selects the version the Place is born with:
 
 - A Published class requires `Some(t)`, where `t` is a `Template` that `publish` returned.
   `None` answers `Error(Unpublished)`, and so does a template the class does not hold. The host
@@ -3882,7 +3882,7 @@ the controller's record ([FLT-10](fleet.md#place-identity-and-the-registry)).
 
 #### `ensure`
 
-`ensure(p, key, seed, room, template, intent)` is one transaction of the Catalog. It first
+`ensure(p, key, seed, template, intent)` is one transaction of the Catalog. It first
 checks the manager's authority and the receipt of `intent.operation`:
 
 | The Catalog has | Answer | Effect |
@@ -3890,15 +3890,15 @@ checks the manager's authority and the receipt of `intent.operation`:
 | the receipt of this request, and its birth is live | `Ok(Exists(reach))` | none |
 | the receipt of this request, and its birth was removed | `Error(Gone)` | none |
 | the receipt of another request | `Error(Conflict)` | none |
-| a live birth for the key, with the same room, seed digest and version | `Ok(Exists(reach))` | write the receipt |
-| a live birth for the key with a different room or seed digest | `Error(Conflict)` | none |
+| a live birth for the key, with the same class-derived room, seed digest and version | `Ok(Exists(reach))` | write the receipt |
+| a live birth for the key with a different seed digest | `Error(Conflict)` | none |
 | a live birth for the key whose current version is not `template` | `Error(Denied)` | none |
 | no birth for the key, and the configuration is closed | `Error(Denied)` | none |
 | no birth for the key, and a bound is reached | `Error(Full(limit))` | none |
 | no birth for the key | `Ok(Created(reach))` | assign a birth, index the key, write the group row and the receipt, and charge it, in one commit |
 
-`room` is `Process` or `Packed`, and the first `ensure` fixes it for the birth. `intent` holds
-the nonzero generation of the namespace and a 16-byte operation identity. A program that
+The deployed class fixes the birth's `Process` or `Packed` room, and Fleet stamps that resolved
+room on the birth. `intent` holds the nonzero generation of the namespace and a 16-byte operation identity. A program that
 retries sends the same `Intent`.
 
 The seed digest is SHA-256 of the seed bytes. A key or seed over its size setting is

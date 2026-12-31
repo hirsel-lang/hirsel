@@ -1144,7 +1144,7 @@ could not finish the build and the caller can retry the same publication.
 
 | Opcode | Request | Right | Fields |
 | --- | --- | --- | --- |
-| 1 | ensure | 1 | key, u8 room, seed, 16-byte operation, template |
+| 1 | ensure | 1 | key, seed, 16-byte operation, template |
 | 2 | remove | 4 | key, birth, 16-byte operation |
 | 3 | list | 2 | u8 0 or u8 1 and the key to start after, u64 limit |
 | 5, 14 | publish, assets | 8 | body |
