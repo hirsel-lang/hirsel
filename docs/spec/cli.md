@@ -2519,7 +2519,10 @@ A stage that did not run has no row. Within `bodies`, `body_keys`, `proof_decode
 `dependency_visits`, `recheck` and `proof_capture` divide `worker_work_ns`. Their counts cover every
 round: `dependency_visits` counts each time a declaration that a proof names was looked up to
 compare the two, `proof_decode` the proofs unpacked, and `recheck` the times a body was checked. A
-proof that asks for nothing replays without being unpacked.
+proof that asks for nothing replays without being unpacked. The elapsed time in
+`bodies/wait_inference` covers the propagation of waiting effects after body checks.
+Its count is the number of recorded dependencies, including uses in callable types.
+The same call can be recorded again when a new effect requires another round.
 
 `one_thread_retry`, within `bodies` or `ownership`, appears only when a round split over threads
 gave no answer, because a thread crashed or could not be started. One thread then did the whole
