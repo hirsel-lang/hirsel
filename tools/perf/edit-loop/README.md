@@ -44,6 +44,14 @@ taskset -c "$CPU" ./edit-loop compare "$HIRSEL" compiler-only \
   --compiler "$REPO" --workload compiler --rounds 1
 ```
 
+To measure the same compiler workload across restarts, prefix the command with the two resident settings below. The runner passes them to each compiler process. This disables resident reuse while keeping the shared cache and the same sequence of edits.
+
+```bash
+HIRSEL_RESIDENT_MAX=0 HIRSEL_RESIDENT_IDLE_MS=100 \
+  taskset -c "$CPU" ./edit-loop compare "$HIRSEL" compiler-restart \
+  --compiler "$REPO" --workload compiler --rounds 1
+```
+
 The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `release`, `dev` or `check`. `--workload` selects a single name from the rows below. Omitting both repository arguments runs the generated programs. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
 
 With `--cargo`, every paired workload includes a project build. Each trial wraps the same Rust files in a dependency-free 2024 edition crate with its own target directory. An offline lockfile is prepared before timing. The timed commands use one job and Cargo's normal profiles with `cargo build --release`, `cargo build` or `cargo check`. The Hirsel compiler workspace has no peer implementation.
@@ -62,6 +70,10 @@ The repository paths supply Git objects. They need the public benchmarks commit 
 ## Read the comparison
 
 Open the [local viewer](viewer.html) in a browser and choose `full/report.json`. It reads the file locally and checks each compiler's command times against the reported median and p95 in every mode. Choose a program, build mode, step group and statistic. The data structure and generated groups give each program equal weight by taking the median of its per-program statistics. **Hirsel clocks** shows a dash when any readings for a clock are missing from the selection.
+
+Choose **Hirsel compiler workspace** to see both edits in each round below the chart. The first follows two unchanged builds. The next changes the same function again. **Replay failed** counts rechecked bodies with reason `replay_failed`. **Checkpoint reads** shows the compiler's `checkpoint_read` stage count. A dash means the count was unavailable. A missing stage tells you nothing about resident reuse. Older reports may have this evidence only in the original metrics files.
+
+The next edit still requires exactly one rechecked body. If reopening a checkpoint causes additional rechecks, the run stops before writing a comparison. Inspect `resume_edit.metrics.json` and `edit.metrics.json` in the failed trial's directory with `hirsel prof builds`. The stage counts are in each file's `stages` array.
 
 **Dev vs release** compares Hirsel's default and release builds on a new app or a body edit. Choose **Build phases** for the whole compiler or **Backend passes** for individual optimizations and emission. Both columns use the same scale. The viewer takes the median across rounds for each program, then the median across programs. It combines separate lowering and code generation clocks within each command. A missing reading in any selected round gives a dash. Pass times can overlap, so their sum cannot predict the savings from disabling passes.
 
