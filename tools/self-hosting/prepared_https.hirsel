@@ -2713,16 +2713,43 @@ fn hbin_revisions(
     (shard, take rows)
 }
 
-fn skip_history_blobs(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
-    let width = std.codec.least(std.codec.of::[Blob]())
+fn skip_history_array(raw: Bytes, mut at: u64, width: u64) -> Result[(), std.codec.DecodeError] {
     let count = std.codec.take_count(raw, mut at, width)?
     at += count * width
     Ok(())
 }
 
+fn skip_history_image(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
+    let _ = std.codec.take_option(raw, mut at, std.codec.of::[Blob]())?
+    skip_history_array(raw, mut at, std.codec.least(std.codec.of::[Blob]()))?
+    let _ = std.codec.take_with(raw, mut at, std.codec.of::[Inline[u8, 32]]())?
+    skip_history_array(raw, mut at, std.codec.least(std.codec.of::[u32]()))
+}
+
+fn skip_history_programs(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
+    let count = std.codec.take_count(raw, mut at, std.codec.least(std.codec.of::[TestProgram]()))?
+    let blobs = std.codec.least(std.codec.of::[Blob]())
+    let pages = std.codec.least(std.codec.of::[CodePage]())
+    for _ in 0u64 .. count {
+        let _ = std.codec.take_with(raw, mut at, std.codec.of::[(Inline[u8, 32], u64, u64)]())?
+        skip_history_array(raw, mut at, blobs)?
+        if std.codec.take_tag(raw, mut at, 2)? == 1 {
+            let _ = std.codec.take_with(raw, mut at, std.codec.of::[Blob]())?
+            skip_history_image(raw, mut at)?
+            let _ = std.codec.take_with(raw, mut at, std.codec.of::[Inline[u8, 32]]())?
+        }
+        skip_history_array(raw, mut at, pages)?
+    }
+    Ok(())
+}
+
 fn skip_revision_tail(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
-    let _ = std.codec.take_string(raw, mut at)?
-    let _ = std.codec.take_option(raw, mut at, std.codec.of::[OutputRef]())?
+    let _ = std.codec.take_string_view(raw, mut at)?
+    if std.codec.take_tag(raw, mut at, 2)? == 1 {
+        let _ = std.codec.take_with(raw, mut at, std.codec.of::[ArtifactInfo]())?
+        skip_history_image(raw, mut at)?
+    }
+    let width = std.codec.least(std.codec.of::[Blob]())
     let pages = std.codec.take_tag(raw, mut at, 3)?
     if pages == 1 {
         let _ = std.codec.take_with(raw, mut at, std.codec.of::[Inline[u32, 8]]())?
@@ -2731,31 +2758,33 @@ fn skip_revision_tail(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeErr
             return Error(std.codec.Invalid(at - 4))
         }
         for _ in 0u64 .. TABLE_COUNT {
-            skip_history_blobs(raw, mut at)?
+            skip_history_array(raw, mut at, width)?
         }
     } else if pages == 2 {
-        let _ = std.codec.take_list(raw, mut at, std.codec.of::[TestProgram]())?
+        skip_history_programs(raw, mut at)?
     }
-    skip_history_blobs(raw, mut at)?
-    skip_history_blobs(raw, mut at)
+    skip_history_array(raw, mut at, width)?
+    skip_history_array(raw, mut at, width)
 }
 
-fn matching_revisions(
-    raw: Bytes,
+pub opaque type HistoryQuery {
+    raw: Arc[Bytes],
+    rows: List[(u64, u64, u64, u64)],
+    compiler_changed: bool,
+}
+
+fn index_revisions(
+    take raw: Arc[Bytes],
     capacity: u64,
-    identity: Bytes,
-    others: u64,
     mut timed: compile_stats.Sections,
-) -> Result[List[Revision], std.codec.DecodeError] {
+) -> Result[HistoryQuery, std.codec.DecodeError] {
     let codec: std.codec.Codec[Revision] = std.codec.of()
     let mut at = 0u64
     let total = std.codec.take_u64(raw, mut at)?
     let _ = std.codec.take_u64(raw, mut at)?
     let count = std.codec.take_count(raw, mut at, std.codec.least(codec))?
-    let checker = list.slice(identity, 0, CHECKER_BYTES)
     let writer = writer_identity()
-    let mut own: List[Revision] = []
-    let mut lent: List[u64] = []
+    let mut rows: List[(u64, u64, u64, u64)] = []
     let mut same_writer = false
     let mut changed_writer = false
     for _ in 0u64 .. count {
@@ -2763,40 +2792,54 @@ fn matching_revisions(
         let _ = std.codec.take_option(raw, mut at, std.codec.of::[CheckArtifact]())?
         let saved_writer = std.codec.take_bytes_view(raw, mut at)?
         let saved_identity = std.codec.take_bytes_view(raw, mut at)?
+        let end = at
+        let first = end - list.len(saved_identity)
+        skip_revision_tail(raw, mut at)?
         let same = saved_writer == writer
         same_writer = same_writer || same
         changed_writer = changed_writer || !same
-        let eligible = same && total <= capacity
-        if !eligible || saved_identity != identity {
-            if eligible
-                && list.is_empty(own)
-                && list.len(lent) < others
-                && std.list.starts_with(saved_identity, checker) {
-                list.push(mut lent, start)
-            }
-            skip_revision_tail(raw, mut at)?
-            continue
+        if same && total <= capacity {
+            list.push(mut rows, (start, first, end, at))
         }
-        at = start
-        let row = std.codec.take_with(raw, mut at, codec)?
-        if let RegionPages(index) = view row.pages && list.len(index.tables) != TABLE_COUNT {
-            return Error(std.codec.Invalid(start))
-        }
-        list.push(mut own, take row)
     }
     if at != list.len(raw) {
         return Error(std.codec.Trailing(at))
     }
-    if list.is_empty(own) {
-        for start in lent {
-            let mut cursor = start
-            let row = std.codec.take_with(raw, mut cursor, codec)?
-            list.push(mut own, take row)
-        }
-    }
     compile_stats.handled(mut timed, count, list.len(raw))
-    timed.compiler_changed = total <= capacity && changed_writer && !same_writer
-    Ok(take own)
+    Ok(HistoryQuery(
+        raw: take raw,
+        rows: take rows,
+        compiler_changed: total <= capacity && changed_writer && !same_writer,
+    ))
+}
+
+fn matching_revisions(
+    query: HistoryQuery,
+    identity: Bytes,
+    others: u64,
+) -> Result[List[Revision], std.codec.DecodeError] {
+    let checker = list.slice(identity, 0, CHECKER_BYTES)
+    let mut own = false
+    let mut selected: List[(u64, u64)] = []
+    for (start, first, end, after) in query.rows {
+        let saved = list.slice(query.raw, first, end)
+        if saved == identity {
+            if !own {
+                list.clear(mut selected)
+                own = true
+            }
+        } else if own || list.len(selected) >= others || !std.list.starts_with(saved, checker) {
+            continue
+        }
+        list.push(mut selected, (start, after))
+    }
+    let codec: std.codec.Codec[Revision] = std.codec.of()
+    let mut rows: List[Revision] = list.with_capacity(list.len(selected))
+    for (start, end) in selected {
+        let row = std.codec.decode(codec, list.slice(query.raw, start, end))?
+        list.push(mut rows, take row)
+    }
+    Ok(take rows)
 }
 
 pub fn exact_check(
@@ -2841,16 +2884,42 @@ pub fn history_revisions(
     others: u64,
     mut timed: compile_stats.Sections,
 ) -> List[Revision] {
+    let query = history_query(store, reader, mut timed)
+    query_revisions(query, identity, others, mut timed)
+}
+
+pub fn history_query(
+    store: self_host.BuildCache,
+    reader: Option[Hbin],
+    mut timed: compile_stats.Sections,
+) -> Option[HistoryQuery] {
     let Some(snapshot) = view reader else {
-        return []
+        return None
     }
     compile_stats.enter(mut timed)
     timed.compiler_changed = false
-    let rows = if let Some(take raw) = hbin_unseal(store, snapshot.index) {
-        result.unwrap_or(matching_revisions(raw, store.capacity, identity, others, mut timed), [])
+    let query = if let Some(take raw) = hbin_unseal(store, snapshot.index) {
+        result.ok(index_revisions(take raw, store.capacity, mut timed))
     } else {
-        []
+        None
     }
+    compile_stats.leave(mut timed, "history_read")
+    take query
+}
+
+pub fn query_revisions(
+    query: Option[HistoryQuery],
+    identity: Bytes,
+    others: u64,
+    mut timed: compile_stats.Sections,
+) -> List[Revision] {
+    let Some(index) = view query else {
+        return []
+    }
+    compile_stats.enter(mut timed)
+    let found = matching_revisions(index, identity, others)
+    timed.compiler_changed = index.compiler_changed && result.is_ok(view found)
+    let rows = result.unwrap_or(take found, [])
     compile_stats.leave(mut timed, "history_read")
     take rows
 }
