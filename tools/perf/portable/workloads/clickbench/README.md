@@ -77,3 +77,21 @@ Respect those terms when using or redistributing it. The
 [public benchmark's reference notes](https://github.com/hirsel-lang/benchmarks/blob/main/clickbench/reference/NOTICE.md)
 explain exact sums and counts for averages, tie ordering and byte-preserving
 text output. DuckDB is [MIT licensed](https://github.com/duckdb/duckdb/blob/8d78114e90a53823803660bf821f6073ac87da8c/LICENSE).
+
+## Sampling depth
+
+The profiler copies 65,408 bytes of the user stack per sample on this workload.
+Shorter copies can stop inside the callbacks used by the Parquet decoder and
+spill sorter. The setting affects profiling only. Inspect the capture for lost
+samples and failed unwinds even when the number of truncated stacks is zero.
+
+The fastest scans have more repetitions so the same command can serve the
+counter window and a separate statistical capture. The two engines always use
+the same number of repetitions for a given row. Compare per-query metrics.
+For a direct capture use the same stack setting as the portable runner.
+
+```sh
+hirsel prof exec ./hirsel --pmu cycles,instructions --set host.prof.stack_bytes=65408 \
+  --out q33.hprof -- time 33 8
+hirsel prof top q33.hprof --event cycles --by self
+```

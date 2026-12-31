@@ -433,6 +433,10 @@ workloads packed in it, so share it only with people who may see them.
   line in `n` by more than 5 % of its largest value.
 - `config_epoch` on the workload is a number to raise when the way it measures
   changes and earlier values no longer compare.
+- `profile_stack_bytes` sets the user stack copy per CPU sample during profiling.
+  Leave it out to use the profiler default. Use a multiple of eight between 8
+  and 65,408 bytes when truncated stacks hide callers. Larger copies put more
+  pressure on the recording buffers. Check sample losses before using a ranking.
 - `checks` needs at least one entry. `expect` fixes output fields, `at_most`
   bounds them, `equal` compares two of them, `same` must agree across engines and samples,
   `stdout_sha256` fixes stdout, and `verify` must exit 0 given the file
