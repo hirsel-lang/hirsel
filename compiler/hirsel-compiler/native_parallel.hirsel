@@ -590,15 +590,15 @@ type JobRules {
     key: Option[MemberKey],
 }
 
+// An embedded or specialized call can use the callees of a body without its ordinary member.
+type JobState: plain + key = CallsOnly | Queued | Answered
+
 // The bodies the walk will reach, by name, and what is known of each.
 type Frontier {
-    // True for a body that was queued, false for one the walk takes from a saved proof or a hook.
-    asked: Map[u64, bool],
+    asked: Map[u64, JobState],
     queue: List[(u64, u64)],
-    // Queued bodies whose checked callees were not asked for yet.
+    // Checked rows whose callees were not asked for yet.
     unopened: List[u64],
-    // Inline-candidate bodies traversed for callees without speculative compilation.
-    skipped: Map[u64, bool],
     // Prepared bodies as `put_attempt` writes them, until the walk takes each.
     made: Map[u64, Bytes],
     scanned: u64,
@@ -619,7 +619,6 @@ fn frontier(seed: Option[u64]) -> Frontier {
         asked: map.new(),
         queue: [],
         unopened: [],
-        skipped: map.new(),
         made: map.new(),
         scanned: 0,
         look: FIRST_LOOK,
@@ -917,21 +916,21 @@ fn add_work(mut to: Spans, from: Spans) {
     }
 }
 
-// The bodies of `names` in order, as `put_attempt` writes them. None when no worker could run.
+// The bodies of `jobs` in order, as `put_attempt` writes them. None when no worker could run.
 fn prepare_shared(
     m: source.syntax.Module,
     c: check.Checked,
     p: lower.Program,
-    names: List[u64],
+    jobs: List[(u64, u64)],
     workers: u64,
     rules: JobRules,
     saved: Map[Digest, MemberRef],
     put_off: u64,
     mut spans: Spans,
 ) -> Result[Option[List[Bytes]], String] {
-    let mut costs: List[u64] = list.with_capacity(list.len(names))
-    for name in names {
-        list.push(mut costs, job_work(job_cost(m, c, name)))
+    let mut costs: List[u64] = list.with_capacity(list.len(jobs))
+    for (_, size) in jobs {
+        list.push(mut costs, job_work(size))
     }
     let plan = schedule(costs, workers, m.visits, BySize)
     let observing = !list.is_empty(spans.passes.detail)
@@ -955,7 +954,7 @@ fn prepare_shared(
                     m,
                     c,
                     mut own,
-                    names[q],
+                    jobs[q].0,
                     rules,
                     saved,
                     mut timed,
@@ -987,8 +986,8 @@ fn prepare_shared(
     }
     let joined = clock_ns()
     let bufs = take replies
-    let mut out: List[Bytes] = list.with_capacity(list.len(names))
-    for _ in names {
+    let mut out: List[Bytes] = list.with_capacity(list.len(jobs))
+    for _ in jobs {
         list.push(mut out, [])
     }
     for w in 0u64 .. workers {
@@ -1011,17 +1010,20 @@ fn prepare_shared(
         }
     }
     if observing {
-        record_wave(mut spans, "prepare", list.len(names), bufs, started, joined, put_off)
+        record_wave(mut spans, "prepare", list.len(jobs), bufs, started, joined, put_off)
     }
     Ok(Some(take out))
 }
 
 fn job_cost(m: source.syntax.Module, c: check.Checked, name: u64) -> u64 {
-    if name >= HELPER_JOB {
-        lowering_cost(m, c, list.len(c.signatures))
-    } else {
-        lowering_cost(m, c, name)
+    if name < HELPER_JOB {
+        return lowering_cost(m, c, name)
     }
+    let kind: u8 = ir.narrow(name >> 32 & 255)
+    if lower.is_callback_variant(kind) || lower.is_row_entry(kind) {
+        return lowering_cost(m, c, name & 4294967295)
+    }
+    lowering_cost(m, c, list.len(c.signatures))
 }
 
 // About how long a body of source cost `cost` compiles.
@@ -1087,11 +1089,11 @@ fn queue_job(
     mut work: Frontier,
     name: u64,
 ) {
-    ir.map_insert(mut work.asked, name, true)
-    list.push(mut work.queue, (name, job_cost(m, c, name)))
-    if work.width > 1 {
+    if work.width > 1 && name < HELPER_JOB && ir.map_get(work.asked, name) != Some(CallsOnly) {
         list.push(mut work.unopened, name)
     }
+    ir.map_insert(mut work.asked, name, Queued)
+    list.push(mut work.queue, (name, job_cost(m, c, name)))
     if name < list.len(m.functions) && check.any_unread(c) {
         collect_needed_for_lower(m, c, lower.planned_calls(probes), mut p, name)
     }
@@ -1113,18 +1115,18 @@ fn ask(
     mut work: Frontier,
     name: u64,
 ) {
-    if ir.map_contains(work.asked, name) {
+    if let Some(state) = ir.map_get(work.asked, name) && state != CallsOnly {
         return
     }
     if name < HELPER_JOB {
         if launcher && unbound_launcher_import(m, name)
             || map.contains(selected, ir.narrow::[u64, u32](name)) {
-            ir.map_insert(mut work.asked, name, false)
+            ir.map_insert(mut work.asked, name, Answered)
             return
         }
         if hooks {
             if let Some(take hook) = parallel_hook_name(m, c, name) {
-                ir.map_insert(mut work.asked, name, false)
+                ir.map_insert(mut work.asked, name, Answered)
                 if let Ok(item) = parallel_hook_member(m, ir.narrow(name), hook) {
                     for r in item.refs {
                         if let member.Function(f) = r.target {
@@ -1151,7 +1153,7 @@ fn ask(
         }
     }
     if saved_answers(s, mut batch, mut cache, m, c, mut p, mut lidx, base, name) {
-        ir.map_insert(mut work.asked, name, false)
+        ir.map_insert(mut work.asked, name, Answered)
         return
     }
     queue_job(m, c, batch.next.probes, mut p, mut work, name)
@@ -1160,77 +1162,64 @@ fn ask(
 // Takes the next bodies to prepare from the queue, with the workers to prepare them on. Heavy
 // bodies launch first alongside light backfill so the longest body sets the wave floor rather than
 // a late straggler wave. `first` is the body the walk waits for. It always fits.
-fn next_jobs(mut work: Frontier, first: u64, mut load: Load) -> (List[u64], u64) {
+fn next_jobs(mut work: Frontier, first: u64, mut load: Load) -> (List[(u64, u64)], u64) {
+    let mut jobs = replace(mut work.queue, [])
+    if list.len(jobs) == 1 {
+        load.prepared += 1
+        return (take jobs, 1)
+    }
     let serial = work.width < 2
     let mut total = 0u64
-    for (_, cost) in work.queue {
+    for (_, cost) in jobs {
         total += cost
     }
-    let mut room = 0u64
-    if work.backlog < work.budget {
-        room = work.budget - work.backlog
-    }
-    let limit = room / COST_BYTES
-    let tight = !serial && total > limit
-    let mut names: List[u64] = []
-    let mut rest: List[(u64, u64)] = []
-    let mut cost = 0u64
-    let mut effort = 0u64
-    if serial || (tight && limit == 0) {
-        list.push(mut names, first)
-        for (name, size) in work.queue {
+    let limit = int.saturating_sub(work.budget, work.backlog) / COST_BYTES
+    if serial || total > limit {
+        let mut cost = 0u64
+        let mut rank: List[(u64, u64)] = []
+        for k in 0u64 .. list.len(jobs) {
+            let (name, size) = jobs[k]
             if name == first {
                 cost = size
-                effort = job_work(size)
-            } else {
-                if tight {
+            } else if serial || limit == 0 {
+                if !serial {
                     load.refused += 1
                 }
-                list.push(mut rest, (name, size))
-            }
-        }
-    } else if !tight {
-        names = list.with_capacity(list.len(work.queue))
-        for (name, size) in work.queue {
-            cost += size
-            effort += job_work(size)
-            list.push(mut names, name)
-        }
-    } else {
-        list.push(mut names, first)
-        let mut order: List[(u64, u64)] = list.with_capacity(list.len(work.queue))
-        for k in 0u64 .. list.len(work.queue) {
-            let (name, size) = work.queue[k]
-            if name == first {
-                cost = size
-                effort = job_work(size)
+                list.push(mut work.queue, (name, size))
             } else {
-                ir.push(mut order, (int.U64_MAX - job_work(size), k))
+                list.push(mut rank, (int.U64_MAX - job_work(size), k))
             }
         }
-        list.sort_ordered(mut order)
-        for (_, k) in order {
-            let (name, size) = work.queue[k]
+        let mut selected: List[(u64, u64)] = [(first, cost)]
+        list.sort_ordered(mut rank)
+        for (_, k) in rank {
+            let (name, size) = jobs[k]
             if cost + size > limit {
                 load.refused += 1
-                list.push(mut rest, (name, size))
+                list.push(mut work.queue, (name, size))
                 continue
             }
             cost += size
-            effort += job_work(size)
-            list.push(mut names, name)
+            list.push(mut selected, (name, size))
+        }
+        jobs = take selected
+    }
+    load.prepared += list.len(jobs)
+    let mut effort = 0u64
+    let mut helpers = 0u64
+    for (name, size) in jobs {
+        effort += job_work(size)
+        if name >= HELPER_JOB {
+            helpers += 1
         }
     }
-    work.queue = take rest
-    load.prepared += list.len(names)
     let mut workers = effort / WORKER_WORK
-    if workers > list.len(names) {
-        workers = list.len(names)
+    // A generated body has no source span. Give a batch of helpers the usual job-count width.
+    if workers < work.width && helpers != 0 {
+        workers = order.max(workers, worker_count(helpers))
     }
-    if workers > work.width {
-        workers = work.width
-    }
-    (take names, workers)
+    let width = order.min(order.min(workers, work.width), list.len(jobs))
+    (take jobs, width)
 }
 
 // Prepares bodies until the one the walk waits for is ready, following what each asks for, and
@@ -1261,13 +1250,13 @@ fn prepare_through(
     } else {
         0u64
     }
-    if ir.map_get(work.asked, name) != Some(true) {
+    if ir.map_get(work.asked, name) != Some(Queued) {
         queue_job(m, c, batch.next.probes, mut p, mut work, name)
     }
     while work.scanned <= next {
         if let Some(done) = job_name(pending[work.scanned], n, p.helpers) {
-            if !ir.map_contains(work.asked, done) {
-                ir.map_insert(mut work.asked, done, false)
+            if ir.map_get(work.asked, done) != Some(Queued) {
+                ir.map_insert(mut work.asked, done, Answered)
             }
         }
         work.scanned += 1
@@ -1296,7 +1285,7 @@ fn prepare_through(
             mut work,
             later,
         )
-        if ir.map_get(work.asked, later) == Some(false) {
+        if ir.map_get(work.asked, later) == Some(Answered) {
             left -= 1
         }
     }
@@ -1311,7 +1300,7 @@ fn prepare_through(
             }
             let (take named, _) = check.named_calls(lower.planned_calls(batch.next.probes), caller)
             for callee in named {
-                if check.left_unread(m, c, callee) {
+                if ir.map_contains(work.asked, callee) || check.left_unread(m, c, callee) {
                     continue
                 }
                 if s.inputs.lent {
@@ -1322,12 +1311,12 @@ fn prepare_through(
                         continue
                     }
                 }
-                if check.body_own_embeds(lower.planned_calls(batch.next.probes), callee) {
-                    if !ir.map_contains(work.asked, callee)
-                        && !ir.map_contains(work.skipped, callee) {
-                        ir.map_insert(mut work.skipped, callee, true)
-                        list.push(mut work.unopened, callee)
-                    }
+                if check.body_own_embeds(lower.planned_calls(batch.next.probes), callee)
+                    || p.component_headers == None
+                        && p.bodies != lower.Planned
+                        && map.contains(p.callbacks, ir.narrow::[u64, u32](callee)) {
+                    ir.map_insert(mut work.asked, callee, CallsOnly)
+                    list.push(mut work.unopened, callee)
                     continue
                 }
                 ask(
@@ -1351,14 +1340,14 @@ fn prepare_through(
             return Error("unsettled body in the lowering queue")
         }
         let refused = batch.spans.load.refused
-        let (names, workers) = next_jobs(mut work, name, mut batch.spans.load)
+        let (jobs, workers) = next_jobs(mut work, name, mut batch.spans.load)
         let put_off = batch.spans.load.refused - refused
         let mut spans = no_spans()
         if batch.marks.timed {
             lower.observe_passes(mut spans.passes)
         }
         let mut packed: Option[List[Bytes]] = None
-        let mut wants: List[Wants] = list.with_capacity(list.len(names))
+        let mut wants: List[Wants] = list.with_capacity(list.len(jobs))
         let saved = match view batch.next.prior {
             Some((_, prior)) => prior.index,
             None => view none,
@@ -1366,7 +1355,7 @@ fn prepare_through(
         if workers > 1 {
             lower.prepare_all_locals(m, c, mut p)
             stage_lap(timed, mut st_at, mut batch.marks.stages.discover_ns)
-            packed = prepare_shared(m, c, p, names, workers, rules, saved, put_off, mut spans)?
+            packed = prepare_shared(m, c, p, jobs, workers, rules, saved, put_off, mut spans)?
             stage_lap(timed, mut st_at, mut batch.marks.stages.compile_wall_ns)
             if option.is_none(view packed) {
                 work.width = 1
@@ -1383,14 +1372,14 @@ fn prepare_through(
                     }
                     list.push(mut wants, take asked)
                     work.backlog += list.len(row)
-                    ir.map_insert(mut work.made, names[q], take row)
+                    ir.map_insert(mut work.made, jobs[q].0, take row)
                     q += 1
                 }
                 found = take_prepared(mut work, name, n, rules.target)?
                 stage_lap(timed, mut st_at, mut batch.marks.stages.assemble_ns)
             }
             None => {
-                for one in names {
+                for (one, _) in jobs {
                     let attempt = prepare_body(
                         m,
                         c,
