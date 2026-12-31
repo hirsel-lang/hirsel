@@ -780,6 +780,124 @@ pub fn validate_direct_remark(r: SourceRemark) -> Result[RemarkDetails, String] 
 const OTHER_REMARKS: String =
     "these are not compiler remarks that this hirsel reads: build the program again with this hirsel"
 
+pub opaque type RemarkInput {
+    file: std.mmap.Map,
+    data: object.SectionData,
+}
+
+pub fn remark_input(take file: std.mmap.Map, head: Bytes) -> Result[Option[RemarkInput], String] {
+    let mut source = take file
+    let data = if std.list.starts_with(head, b"[") {
+        object.Slice(0, std.mmap.len(source))
+    } else {
+        let Some(take section) = object.mapped_section(mut source, head, REMARK_SECTION)? else {
+            return Ok(None)
+        }
+        take section
+    }
+    Ok(Some(RemarkInput(file: take source, data: take data)))
+}
+
+fn read_remark_span(raw: Bytes) -> Result[SourceRemark, String] {
+    let Some(s) = string.view_utf8(raw) else {
+        return Error(clone(OTHER_REMARKS))
+    }
+    let depth = std.json.DEFAULT_LIMITS.max_depth - 1
+    let row = std.json.decode_with_limits(
+        s,
+        std.json.Limits(max_depth: depth),
+        fn(text: String, mut c: std.json.Cursor) -> Result[SourceRemark, std.json.Error] {
+            read_remark(text, mut c, true)
+        },
+    )
+        ?=> |_| OTHER_REMARKS
+    Ok(take row)
+}
+
+pub fn remark_at(mut source: RemarkInput, span: std.json.Span) -> Result[SourceRemark, String] {
+    match source.data {
+        object.Slice(
+            start,
+            _,
+        ) => read_remark_span(
+            object.mapped_bytes(mut source.file, start + span.start, span.end - span.start)?,
+        ),
+        object.Owned(data) => read_remark_span(list.slice(data, span.start, span.end)),
+    }
+}
+
+type RemarkArray: key = Opening | FirstRow | MoreRows | Separator | Finished
+
+pub fn visit_remark_input(
+    mut source: RemarkInput,
+    visit: scoped fn(SourceRemark, std.json.Span),
+) -> Result[(), String] {
+    let size = match source.data {
+        object.Slice(start, end) => end - start,
+        object.Owned(data) => list.len(data),
+    }
+    let mut part: Bytes = []
+    let mut base = 0u64
+    let mut at = 0u64
+    let mut state = Opening
+    let mut frame = std.json.frame_cursor()
+    loop {
+        let before = list.len(part) - at
+        if at != 0 {
+            list.copy_within(mut part, at, 0, before)
+            list.truncate(mut part, before)
+            base += at
+            at = 0
+        }
+        let from = base + before
+        let amount = std.order.min(size - from, 65536u64)
+        list.reserve(mut part, amount)
+        match source.data {
+            object.Slice(start, _) => {
+                std.mmap.read_exact(mut source.file, start + from, amount, mut part)
+                    ?=> |_| "could not read file"
+            },
+            object.Owned(data) => list.append(mut part, list.slice(data, from, from + amount)),
+        }
+        let eof = from + amount == size
+        while at < list.len(part) {
+            let b = part[at]
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                at += 1
+                continue
+            }
+            if state == Opening && b == b'[' {
+                state = FirstRow
+            } else if (state == FirstRow || state == Separator) && b == b']' {
+                state = Finished
+            } else if state == Separator && b == b',' {
+                state = MoreRows
+            } else if (state == FirstRow || state == MoreRows) && b == b'[' {
+                match std.json.next_frame(part, at, eof, mut frame) {
+                    FrameValue(span) => {
+                        let row = read_remark_span(list.slice(part, span.start, span.end))?
+                        visit(row, std.json.Span(start: base + span.start, end: base + span.end))
+                        state = Separator
+                        at = span.end
+                        continue
+                    },
+                    FrameNeedMore => break,
+                    FrameEmpty => return Error(clone(OTHER_REMARKS)),
+                }
+            } else {
+                return Error(clone(OTHER_REMARKS))
+            }
+            at += 1
+        }
+        if eof {
+            if state != Finished {
+                return Error(clone(OTHER_REMARKS))
+            }
+            return Ok(())
+        }
+    }
+}
+
 fn scan_remarks(
     raw: Bytes,
     keep: bool,

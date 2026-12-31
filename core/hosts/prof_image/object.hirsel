@@ -68,13 +68,17 @@ pub fn find_section_index(obj: ObjectFile, name: String) -> Option[u64] noalloc 
 pub type SectionData = Slice(u64, u64) | Owned(Bytes)
 
 pub fn section_raw_range(raw: Bytes, sec: Section) -> Result[(u64, u64), String] noalloc {
+    section_range(list.len(raw), sec)
+}
+
+fn section_range(size: u64, sec: Section) -> Result[(u64, u64), String] noalloc {
     if sec.nobits {
         return Ok((0, 0))
     }
     let Some(end) = int.checked_add(sec.offset, sec.size) else {
         return Error("section range overflow")
     }
-    if sec.offset > end || end > list.len(raw) {
+    if sec.offset > end || end > size {
         return Error("section out of bounds")
     }
     Ok((sec.offset, end))
@@ -94,23 +98,24 @@ pub fn section_data(
     obj: ObjectFile,
     name: String,
 ) -> Result[Option[SectionData], String] {
+    let Some(idx) = debug_section_index(obj, name) else {
+        return Ok(None)
+    }
+    let sec = view obj.sections[idx]
+    let (start, end) = section_raw_range(raw, sec)?
+    Ok(Some(decompress_elf_slice(raw, start, end, sec.compressed, sec.name)?))
+}
+
+fn debug_section_index(obj: ObjectFile, name: String) -> Option[u64] {
     if let Some(idx) = find_section_index(obj, name) {
-        let sec = view obj.sections[idx]
-        let (start, end) = section_raw_range(raw, sec)?
-        let data = decompress_elf_slice(raw, start, end, sec.compressed, sec.name)?
-        return Ok(Some(take data))
+        return Some(idx)
     }
     if string.starts_with(name, ".debug_") {
         let mut zname = clone(".z")
         string.push(mut zname, string.slice(name, 1, string.byte_len(name)))
-        if let Some(idx) = find_section_index(obj, zname) {
-            let sec = view obj.sections[idx]
-            let (start, end) = section_raw_range(raw, sec)?
-            let data = decompress_elf_slice(raw, start, end, sec.compressed, sec.name)?
-            return Ok(Some(take data))
-        }
+        return find_section_index(obj, zname)
     }
-    Ok(None)
+    None
 }
 
 pub fn section_uncompressed_bytes(
@@ -200,8 +205,40 @@ fn parse_debuglink(raw: Bytes, sec: Section) -> Option[(String, u32)] {
     Some((name, int.truncate(crc)))
 }
 
-fn parse_elf(raw: Bytes, compute_digest: bool) -> Result[ObjectFile, String] {
-    let n = list.len(raw)
+fn elf_section_name(
+    raw: Bytes,
+    start: u64,
+    end: u64,
+    read: scoped fn(u64, u64) -> Result[Bytes, String],
+) -> Result[String, String] {
+    if end <= list.len(raw) {
+        return Ok(
+            match read_cstr(raw, start, end) {
+                Some((s, _)) => s,
+                None => "",
+            },
+        )
+    }
+    let mut name: Bytes = []
+    let mut at = start
+    while at < end {
+        let part = read(at, std.order.min(128u64, end - at))?
+        if let Some(stop) = std.list.find_byte(part, 0, list.len(part), 0u8) {
+            list.append(mut name, list.slice(part, 0, stop))
+            return Ok(std.utf8.lossy(name))
+        }
+        list.append(mut name, part)
+        at += list.len(part)
+    }
+    Ok("")
+}
+
+fn parse_elf(
+    raw: Bytes,
+    compute_digest: bool,
+    n: u64,
+    read: scoped fn(u64, u64) -> Result[Bytes, String],
+) -> Result[ObjectFile, String] {
     if n < 64 {
         return Error("truncated ELF header")
     }
@@ -244,12 +281,13 @@ fn parse_elf(raw: Bytes, compute_digest: bool) -> Result[ObjectFile, String] {
             if at > n || n - at < 56 {
                 return Error("truncated ELF program headers")
             }
-            let ptype = word_at(raw, at, U32Le) ?=> |_| "truncated ELF phdr"
-            let pflags = word_at(raw, at + 4, U32Le) ?=> |_| "truncated ELF phdr"
-            let poff = word_at(raw, at + 8, U64Le) ?=> |_| "truncated ELF phdr"
-            let pvaddr = word_at(raw, at + 16, U64Le) ?=> |_| "truncated ELF phdr"
-            let pfilesz = word_at(raw, at + 32, U64Le) ?=> |_| "truncated ELF phdr"
-            let palign = word_at(raw, at + 48, U64Le) ?=> |_| "truncated ELF phdr"
+            let ph = read(at, 56)?
+            let ptype = word_at(ph, 0, U32Le) ?=> |_| "truncated ELF phdr"
+            let pflags = word_at(ph, 4, U32Le) ?=> |_| "truncated ELF phdr"
+            let poff = word_at(ph, 8, U64Le) ?=> |_| "truncated ELF phdr"
+            let pvaddr = word_at(ph, 16, U64Le) ?=> |_| "truncated ELF phdr"
+            let pfilesz = word_at(ph, 32, U64Le) ?=> |_| "truncated ELF phdr"
+            let palign = word_at(ph, 48, U64Le) ?=> |_| "truncated ELF phdr"
             if ptype == 1 && (pflags & 1) != 0 {
                 list.push(
                     mut segments,
@@ -271,27 +309,26 @@ fn parse_elf(raw: Bytes, compute_digest: bool) -> Result[ObjectFile, String] {
         if shentsize < 64 || shoff > n || n - shoff < 64 {
             return Error("invalid ELF section header table")
         }
-        if shnum == 0 {
-            shnum = word_at(raw, shoff + 32, U64Le) ?=> |_| "truncated ELF section 0"
-        }
-        if shstrndx == 65535 {
-            shstrndx = word_at(raw, shoff + 40, U32Le) ?=> |_| "truncated ELF section 0"
+        if shnum == 0 || shstrndx == 65535 {
+            let zero = read(shoff, 64)?
+            if shnum == 0 {
+                shnum = word_at(zero, 32, U64Le) ?=> |_| "truncated ELF section 0"
+            }
+            if shstrndx == 65535 {
+                shstrndx = word_at(zero, 40, U32Le) ?=> |_| "truncated ELF section 0"
+            }
         }
         let mut shstr_start = 0u64
         let mut shstr_end = 0u64
         if shstrndx > 0 && shstrndx < shnum {
             if let Some(off) = int.checked_mul(shstrndx, shentsize) {
-                if let Some(at) = int.checked_add(shoff, off) {
-                    if let (
-                        Some(so),
-                        Some(ss),
-                    ) = (word_at(raw, at + 24, U64Le), word_at(raw, at + 32, U64Le)) {
-                        if let Some(se) = int.checked_add(so, ss) {
-                            if se <= n {
-                                shstr_start = so
-                                shstr_end = se
-                            }
-                        }
+                if let Some(at) = int.checked_add(shoff, off) && at <= n && n - at >= 40 {
+                    let entry = read(at + 24, 16)?
+                    let so: u64 = list.word_le(entry, 0)
+                    let ss: u64 = list.word_le(entry, 8)
+                    if so <= n && ss <= n - so {
+                        shstr_start = so
+                        shstr_end = so + ss
                     }
                 }
             }
@@ -306,19 +343,17 @@ fn parse_elf(raw: Bytes, compute_digest: bool) -> Result[ObjectFile, String] {
             if at > n || n - at < 64 {
                 return Error("truncated ELF section headers")
             }
-            let name_off = word_at(raw, at, U32Le) ?=> |_| "truncated ELF shdr"
-            let sh_type = word_at(raw, at + 4, U32Le) ?=> |_| "truncated ELF shdr"
-            let sh_flags = word_at(raw, at + 8, U64Le) ?=> |_| "truncated ELF shdr"
-            let sh_addr = word_at(raw, at + 16, U64Le) ?=> |_| "truncated ELF shdr"
-            let sh_offset = word_at(raw, at + 24, U64Le) ?=> |_| "truncated ELF shdr"
-            let sh_size = word_at(raw, at + 32, U64Le) ?=> |_| "truncated ELF shdr"
-            let sh_link = word_at(raw, at + 40, U32Le) ?=> |_| "truncated ELF shdr"
-            let sh_entsize = word_at(raw, at + 56, U64Le) ?=> |_| "truncated ELF shdr"
+            let sh = read(at, 64)?
+            let name_off = word_at(sh, 0, U32Le) ?=> |_| "truncated ELF shdr"
+            let sh_type = word_at(sh, 4, U32Le) ?=> |_| "truncated ELF shdr"
+            let sh_flags = word_at(sh, 8, U64Le) ?=> |_| "truncated ELF shdr"
+            let sh_addr = word_at(sh, 16, U64Le) ?=> |_| "truncated ELF shdr"
+            let sh_offset = word_at(sh, 24, U64Le) ?=> |_| "truncated ELF shdr"
+            let sh_size = word_at(sh, 32, U64Le) ?=> |_| "truncated ELF shdr"
+            let sh_link = word_at(sh, 40, U32Le) ?=> |_| "truncated ELF shdr"
+            let sh_entsize = word_at(sh, 56, U64Le) ?=> |_| "truncated ELF shdr"
             let name = if shstr_end > shstr_start && name_off < shstr_end - shstr_start {
-                match read_cstr(raw, shstr_start + name_off, shstr_end) {
-                    Some((s, _)) => s,
-                    None => "",
-                }
+                elf_section_name(raw, shstr_start + name_off, shstr_end, read)?
             } else {
                 ""
             }
@@ -550,7 +585,14 @@ fn parse_inner(raw: Bytes, compute_digest: bool) -> Result[ObjectFile, String] {
         return Error("file too short to be ELF or Mach-O")
     }
     if list.compare_bytes(list.slice(raw, 0, 4), b"\x7fELF") == Equal {
-        return parse_elf(raw, compute_digest)
+        return parse_elf(
+            raw,
+            compute_digest,
+            list.len(raw),
+            scoped fn(at: u64, count: u64) -> Result[Bytes, String] {
+                Ok(clone(list.slice(raw, at, at + count)))
+            },
+        )
     }
     if let Some(magic) = word_at(raw, 0, U32Le) {
         if magic == 0xfeedfacf {
@@ -558,6 +600,52 @@ fn parse_inner(raw: Bytes, compute_digest: bool) -> Result[ObjectFile, String] {
         }
     }
     Error("unsupported object format (expected little-endian 64-bit ELF or Mach-O)")
+}
+
+pub fn mapped_bytes(mut file: std.mmap.Map, at: u64, count: u64) -> Result[Bytes, String] {
+    let mut buf: Bytes = list.with_capacity(count)
+    std.mmap.read_exact(mut file, at, count, mut buf) ?=> |_| "could not read file"
+    Ok(take buf)
+}
+
+pub fn mapped_section(
+    mut file: std.mmap.Map,
+    head: Bytes,
+    name: String,
+) -> Result[Option[SectionData], String] {
+    let n = std.mmap.len(file)
+    let obj = if std.list.starts_with(head, b"\x7fELF") {
+        parse_elf(
+            head,
+            false,
+            n,
+            scoped fn(at: u64, count: u64) -> Result[Bytes, String] {
+                mapped_bytes(mut file, at, count)
+            },
+        )?
+    } else if word_at(head, 0, U32Le) == Some(0xfeedfacf) && n >= 32 {
+        let commands = word_at(head, 20, U32Le) ?=> |_| "truncated Mach-O header"
+        if commands > n - 32 {
+            return Error("truncated Mach-O load commands")
+        }
+        parse_macho(mapped_bytes(mut file, 0, 32 + commands)?, false)?
+    } else {
+        parse_headers(head)?
+    }
+    let Some(idx) = debug_section_index(obj, name) else {
+        return Ok(None)
+    }
+    let sec = view obj.sections[idx]
+    let (start, end) = section_range(n, sec)?
+    if sec.compressed || string.starts_with(sec.name, ".zdebug_") {
+        let raw = mapped_bytes(mut file, start, end - start)?
+        if let Owned(
+            take data,
+        ) = decompress_elf_slice(raw, 0, end - start, sec.compressed, sec.name)? {
+            return Ok(Some(Owned(take data)))
+        }
+    }
+    Ok(Some(Slice(start, end)))
 }
 
 pub fn parse(raw: Bytes) -> Result[ObjectFile, String] {

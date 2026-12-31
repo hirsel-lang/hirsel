@@ -136,6 +136,121 @@ fn cost_remarks() -> List[image.SourceRemark] {
     ]
 }
 
+fn pad_remark(mut doc: String, end: u64) {
+    let run = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    while string.byte_len(doc) < end {
+        let n = std.order.min(end - string.byte_len(doc), string.byte_len(run))
+        string.push(mut doc, string.slice(run, 0, n))
+    }
+}
+
+@test
+fn static_queries_stream_sections_across_json_boundaries(tasks: Tasks) {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 4194304)
+    let server = task.spawn(tasks, bytes 33554432, Disk(port: take port, clock: clock), serve_disk)
+    let cost = copy_of("64", "8")
+    let first = "[\"elsewhere\",\"i\",\"p\",7,2,\"copy\",\"avoidable\",2,{\"scope\":\"static\",\(cost),\"emitted\":[10,20]}]"
+    let next = "[\"chosen\",\"j\",\"p\",7,2,\"copy\",\"avoidable\",3,{\"scope\":\"static\",\(cost),\"emitted\":[30,40]}]"
+    let other = "[\"elsewhere\",\"i\",\"p\",7,2,\"copy\",\"avoidable\",80,{\"scope\":\"static\",\(copy_of("63", "8"))}]"
+    let miss =
+        "[\"elsewhere\",\"inst\",\"q\",9,1,\"opt\",\"missed\",11,{\"scope\":\"static\",\"decision_id\":\"A\"}]"
+    let again =
+        "[\"second\",\"inst\",\"q\",9,1,\"opt\",\"missed\",88,{\"scope\":\"static\",\"decision_id\":\"A\",\"reason\":\"not first\"}]"
+    let mut doc = "[ \(first), \(other), \(miss), [\"d\",\"a\",\"s\",1,2,\"k\",\"applied\",1,{\"scope\":\"static\",\"noise\":\""
+    pad_remark(mut doc, 65535)
+    string.push(mut doc, "\\\"]},{[")
+    pad_remark(mut doc, 131071)
+    string.push(mut doc, "é\"}],\n \(next), \(again)")
+    for i in 0u64 .. 9 {
+        string.push(
+            mut doc, ",[\"chosen\",\"i\",\"z\",\(i),1,\"copy\",\"required\",1,{\"scope\":\"static\",\(cost)}]",
+        )
+    }
+    string.push(mut doc, " ]\t")
+    let raw = string.as_bytes(doc)
+    let all = result.unwrap(image.parse_remarks_json(raw))
+    result.unwrap(std.file.write(d, "remarks", raw))
+    let obj = debug_elf(Some([0xabu8, 0xcd]), raw)
+    result.unwrap(std.file.write(d, "detached", obj))
+    let mut costs = std.json.builder()
+    let expected = result.unwrap(prof_query.filtered_static_costs(all, 1, "*chosen*"))
+    assert(expected.rows.total == 10 && list.len(expected.rows.rows) == 1)
+    let winner = view expected.rows.rows[0]
+    assert(winner.static_count == 5 && list.len(winner.sites) == 2)
+    assert(winner.sites[0].definition == "elsewhere" && winner.sites[1].definition == "chosen")
+    assert(
+        winner.sites[0].emitted == Some([(10, 20)]) && winner.sites[1].emitted == Some([(30, 40)]),
+    )
+    assert(expected.misses.deduped_sites == 1 && expected.misses.rows.rows[0].count == 11)
+    assert(expected.misses.rows.rows[0].sites[1].definition == "second")
+    prof_query.write_costs(mut costs, expected)
+    let cost_json = std.json.finish_builder(take costs)
+    let mut remarks = std.json.builder()
+    prof_query.write_remarks(mut remarks, result.unwrap(prof_query.query_remarks_static(all, 1)))
+    let remark_json = std.json.finish_builder(take remarks)
+    for path in ["remarks", "detached"] {
+        let found = answered(
+            d,
+            ["query", "costs", clone(path), "--limit", "1", "--filter", "*chosen*", "--json"],
+        )
+        assert(found == "{\"quality\":null,\"result\":\(cost_json)}\n")
+        let groups = answered(d, ["query", "remarks", clone(path), "--limit", "1", "--json"])
+        assert(groups == "{\"quality\":null,\"result\":\(remark_json)}\n")
+    }
+    let invalid = "[\"d\",\"i\",\"s\",1,2,\"k\",\"applied\",1,{}]"
+    let bad_miss = "[\"d\",\"i\",\"s\",1,2,\"\",\"missed\",1,{}]"
+    let ordered = "[\(invalid),\(bad_miss)]"
+    result.unwrap(std.file.write(d, "bad", string.as_bytes(ordered)))
+    assert(
+        refusal(main.run_query(d, ["query", "costs", "bad", "--filter", "absent"]))
+            == "remark kind must not be empty",
+    )
+    assert(
+        refusal(main.run_query(d, ["query", "remarks", "bad"]))
+            == "direct remark is missing required 'scope': 'static'",
+    )
+    for bad in [
+        "[",
+        "[,]", "[\(first),]", "[\(invalid),\(bad_miss),[]]", "[\(first) \(next)]", "[\(first)][]", "[\(first),[1]", "[\(first)]]", "[\(first),\n",
+    ] {
+        let failure = refusal(image.parse_remarks_json(string.as_bytes(bad)))
+        assert(failure != "accepted")
+        result.unwrap(std.file.write(d, "bad", debug_elf(None, string.as_bytes(bad))))
+        assert(refusal(main.run_query(d, ["query", "costs", "bad"])) == failure)
+    }
+    for cut in [65535u64, 65536u64, 65537u64, 131072u64, list.len(raw) - 2] {
+        let prefix = list.slice(raw, 0, cut)
+        let failure = refusal(image.parse_remarks_json(prefix))
+        assert(failure != "accepted")
+        result.unwrap(std.file.write(d, "bad", prefix))
+        assert(refusal(main.run_query(d, ["query", "remarks", "bad"])) == failure)
+    }
+    let truncated = list.slice(obj, 0, list.len(obj) - 1)
+    result.unwrap(std.file.write(d, "bad", truncated))
+    assert(
+        refusal(main.run_query(d, ["query", "costs", "bad"]))
+            == refusal(image.read_remarks_from_object(truncated)),
+    )
+    let mut many = "[\(first)"
+    let mut noise = ""
+    pad_remark(mut noise, 1024)
+    for i in 0u64 .. 1024 {
+        string.push(
+            mut many, ",[\"d\",\"i\",\"s\",\(i),1,\"k\",\"applied\",1,{\"scope\":\"static\",\"noise\":\"\(noise)\",\(cost)}]",
+        )
+    }
+    string.push(mut many, ",\(next)]")
+    result.unwrap(std.file.write(d, "large", debug_elf(None, string.as_bytes(many))))
+    let within = bound bytes 524288 {
+        let small = answered(d, ["query", "costs", "large", "--filter", "*chosen*", "--json"])
+        json_array_len_at(small, "/result/rows/0/sites", 2)
+    }
+    assert(result.unwrap(within))
+    let _ = take d
+    result.unwrap(task.join(take server))
+}
+
 fn cost_row(r: prof_query.CostsResult, line: u32) -> View[prof_query.CostRow] in r {
     for i in 0u64 .. list.len(r.rows.rows) {
         if r.rows.rows[i].line == line {
