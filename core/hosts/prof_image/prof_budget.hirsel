@@ -1169,133 +1169,144 @@ fn cpu_sampling_inexact_reason(
     Ok(None)
 }
 
+type CopyTotals {
+    matched: bool,
+    all_counted: bool,
+    actual: u64,
+    unobserved: u64,
+    unknown_size_observed: u64,
+    offenders: List[Offender],
+    failure: Option[BudgetError],
+}
+
+// One row contributes to each applicable rule. The ordering is the same as
+// the full report, so truncating a stable offender ranking retains early ties.
+fn observe_copy(
+    mut totals: CopyTotals,
+    row: prof_query.CostRow,
+    rule: Rule,
+) -> Result[(), BudgetError] {
+    let want_bytes = rule.metric == CopyBytes
+    let matches = if want_bytes {
+        row.outcome != "required"
+    } else {
+        is_avoidable_outcome(row.outcome)
+    }
+    if !matches || !cost_row_matches_scope(row, rule.scope) {
+        return Ok(())
+    }
+    totals.matched = true
+    match view row.observed {
+        Some(obs) if option.is_some(obs.executions) && obs.unmapped_sites == 0 => {},
+        None | Some(..) => {
+            totals.all_counted = false
+        },
+    }
+    let (
+        is_obs,
+        obs_count,
+        bytes_val,
+        unknown_sz,
+    ): (bool, u64, u64, bool) = match view row.observed {
+        None => (false, 0u64, 0u64, false),
+        Some(obs) => match obs.executions {
+            Some(execs) => {
+                if execs == 0 {
+                    (false, 0u64, 0u64, false)
+                } else {
+                    match obs.copied_bytes {
+                        Some(cb) => (true, execs, cb, false),
+                        None => match known_amount(row.cost.copied_bytes) {
+                            Some(
+                                sz,
+                            ) => (
+                                true,
+                                execs,
+                                checked_mul_budget(execs, sz, "copied bytes")?,
+                                false,
+                            ),
+                            None => (true, execs, 0u64, true),
+                        },
+                    }
+                }
+            },
+            None => {
+                let samples = if row.kind == "direct_result" {
+                    obs.own.samples
+                } else {
+                    obs.with_callees.samples
+                }
+                if samples == 0 {
+                    (false, 0u64, 0u64, false)
+                } else {
+                    match known_amount(row.cost.copied_bytes) {
+                        Some(
+                            sz,
+                        ) => (
+                            true,
+                            samples,
+                            checked_mul_budget(row.static_count, sz, "copied bytes")?,
+                            false,
+                        ),
+                        None => (true, samples, 0u64, true),
+                    }
+                }
+            },
+        },
+    }
+    if !is_obs {
+        totals.unobserved += 1
+        return Ok(())
+    }
+    if unknown_sz {
+        totals.unknown_size_observed += 1
+    }
+    if want_bytes {
+        totals.actual = checked_add_budget(totals.actual, bytes_val, "copied bytes")?
+    } else {
+        totals.actual = checked_add_budget(totals.actual, row.static_count, "avoidable copy count")?
+    }
+    list.push(
+        mut totals.offenders,
+        Offender(
+            file: clone(row.file),
+            line: row.line,
+            col: row.col,
+            def_path: cost_row_def_path(row),
+            kind: clone(row.kind),
+            outcome: Some(clone(row.outcome)),
+            observed: obs_count,
+            bytes: bytes_val,
+            reason: clone(row.reason),
+        ),
+    )
+    if list.len(totals.offenders) >= 2 * MAX_OFFENDERS {
+        sort_top_offenders(mut totals.offenders, want_bytes)
+    }
+    Ok(())
+}
+
 fn eval_copy_rule_dynamic(
     p: hprof_format.Hprof,
-    costs: prof_query.CostsResult,
+    totals: CopyTotals,
     rule: Rule,
 ) -> Result[RuleVerdict, BudgetError] {
+    if let Some(e) = totals.failure {
+        return Error(clone(e))
+    }
     let want_bytes = rule.metric == CopyBytes
-    let mut matching_indices: List[u64] = []
-    for i in 0u64 .. list.len(costs.rows.rows) {
-        let row = view costs.rows.rows[i]
-        if !is_copy_kind(row.kind) {
-            continue
-        }
-        let kind_match = if want_bytes {
-            row.outcome != "required"
-        } else {
-            is_avoidable_outcome(row.outcome)
-        }
-        if kind_match && cost_row_matches_scope(row, rule.scope) {
-            list.push(mut matching_indices, i)
-        }
-    }
-
-    let mut all_counted = !list.is_empty(matching_indices)
-    for idx in matching_indices {
-        let row = view costs.rows.rows[idx]
-        match view row.observed {
-            Some(obs) if option.is_some(obs.executions) && obs.unmapped_sites == 0 => {},
-            None | Some(..) => {
-                all_counted = false
-                break
-            },
-        }
-    }
-
+    let all_counted = totals.matched && totals.all_counted
     let basis = if all_counted {
         "counted"
     } else {
         "sampled"
     }
-    let mut actual = 0u64
-    let mut unobserved = 0u64
-    let mut unknown_size_observed = 0u64
-    let mut offenders: List[Offender] = []
-
-    for idx in matching_indices {
-        let row = view costs.rows.rows[idx]
-        let (
-            is_obs,
-            obs_count,
-            bytes_val,
-            unknown_sz,
-        ): (bool, u64, u64, bool) = match view row.observed {
-            None => (false, 0u64, 0u64, false),
-            Some(obs) => match obs.executions {
-                Some(execs) => {
-                    if execs == 0 {
-                        (false, 0u64, 0u64, false)
-                    } else {
-                        match obs.copied_bytes {
-                            Some(cb) => (true, execs, cb, false),
-                            None => match known_amount(row.cost.copied_bytes) {
-                                Some(
-                                    sz,
-                                ) => (
-                                    true,
-                                    execs,
-                                    checked_mul_budget(execs, sz, "copied bytes")?,
-                                    false,
-                                ),
-                                None => (true, execs, 0u64, true),
-                            },
-                        }
-                    }
-                },
-                None => {
-                    let samples = if row.kind == "direct_result" {
-                        obs.own.samples
-                    } else {
-                        obs.with_callees.samples
-                    }
-                    if samples == 0 {
-                        (false, 0u64, 0u64, false)
-                    } else {
-                        match known_amount(row.cost.copied_bytes) {
-                            Some(
-                                sz,
-                            ) => (
-                                true,
-                                samples,
-                                checked_mul_budget(row.static_count, sz, "copied bytes")?,
-                                false,
-                            ),
-                            None => (true, samples, 0u64, true),
-                        }
-                    }
-                },
-            },
-        }
-        if !is_obs {
-            unobserved += 1
-            continue
-        }
-        if unknown_sz {
-            unknown_size_observed += 1
-        }
-        if want_bytes {
-            actual = checked_add_budget(actual, bytes_val, "copied bytes")?
-        } else {
-            actual = checked_add_budget(actual, row.static_count, "avoidable copy count")?
-        }
-        list.push(
-            mut offenders,
-            Offender(
-                file: clone(row.file),
-                line: row.line,
-                col: row.col,
-                def_path: cost_row_def_path(row),
-                kind: clone(row.kind),
-                outcome: Some(clone(row.outcome)),
-                observed: obs_count,
-                bytes: bytes_val,
-                reason: clone(row.reason),
-            ),
-        )
-    }
+    let actual = totals.actual
+    let unobserved = totals.unobserved
+    let unknown_size_observed = totals.unknown_size_observed
 
     if actual > rule.limit {
+        let mut offenders = clone(totals.offenders)
         sort_top_offenders(mut offenders, want_bytes)
         return Ok(RuleVerdict(
             rule: clone(rule),
@@ -1308,7 +1319,7 @@ fn eval_copy_rule_dynamic(
     }
 
     if !all_counted {
-        if let Some(why) = cpu_sampling_inexact_reason(p, !list.is_empty(matching_indices))? {
+        if let Some(why) = cpu_sampling_inexact_reason(p, totals.matched)? {
             return Error(InexactCapture(why))
         }
     }
@@ -1404,6 +1415,14 @@ fn eval_copy_rule_static(
 }
 
 pub fn evaluate(p: hprof_format.Hprof, rules: List[Rule]) -> Result[BudgetReport, BudgetError] {
+    evaluate_with_rows(p, None, rules)
+}
+
+pub fn evaluate_with_rows(
+    p: hprof_format.Hprof,
+    take rows: Option[hprof_format.MappedRemarks],
+    rules: List[Rule],
+) -> Result[BudgetReport, BudgetError] {
     if list.is_empty(rules) {
         return Error(InvalidRule(
             "budget requires at least one rule; pass --budget RULE or --budget-file FILE.hdata",
@@ -1419,8 +1438,8 @@ pub fn evaluate(p: hprof_format.Hprof, rules: List[Rule]) -> Result[BudgetReport
 
     let need_mem = needs_exact_mem(rules)
     let need_copy = needs_remarks(rules)
-    let has_remarks = !list.is_empty(p.codegen_remarks)
-        && hprof_format.meta_get(p, "compiler_remarks") != Some("missing")
+    let count = hprof_format.remark_count(p, rows)
+    let has_remarks = count > 0 && hprof_format.meta_get(p, "compiler_remarks") != Some("missing")
     let exact_mem = hprof_format.meta_get(p, "mem_mode") == Some("exact")
 
     if need_mem {
@@ -1452,28 +1471,50 @@ pub fn evaluate(p: hprof_format.Hprof, rules: List[Rule]) -> Result[BudgetReport
     } else {
         0u64
     }
-    let costs_opt: Option[prof_query.CostsResult] = if need_copy {
-        match prof_query.costs_for_budget(p) {
-            Ok(c) => Some(take c),
-            Error(msg) => return Error(InexactCapture(msg)),
+    let mut copies: List[CopyTotals] = []
+    if need_copy {
+        for _ in rules {
+            list.push(
+                mut copies,
+                CopyTotals(
+                    matched: false,
+                    all_counted: true,
+                    actual: 0,
+                    unobserved: 0,
+                    unknown_size_observed: 0,
+                    offenders: [],
+                    failure: None,
+                ),
+            )
         }
-    } else {
-        None
+        // Keep rule failures in their original order, after cost validation.
+        prof_query.visit_budget_costs(
+            p,
+            take rows,
+            scoped fn(take row: prof_query.CostRow) {
+                for i in 0u64 .. list.len(rules) {
+                    if is_copy_metric(rules[i].metric) && option.is_none(copies[i].failure) {
+                        if let Error(e) = observe_copy(mut copies[i], row, rules[i]) {
+                            copies[i].failure = Some(clone(e))
+                        }
+                    }
+                }
+            },
+        )
+            ?=> |msg| InexactCapture(clone(msg))
     }
 
     let mut verdicts: List[RuleVerdict] = list.with_capacity(list.len(rules))
     let mut all_passed = true
-    for r in rules {
+    for i in 0u64 .. list.len(rules) {
+        let r = view rules[i]
         let v = match r.metric {
             Allocs | AllocBytes => eval_alloc_rule(p, apart, meta_incomplete, r)?,
             PeakBytes => eval_peak_bytes_rule(p, r)?,
             LiveEndBytes => eval_live_end_rule(p, apart, meta_incomplete, r)?,
             RefusedBounds => eval_refused_bounds_rule(p, apart, r)?,
             AvoidableCopies | CopyBytes => {
-                let Some(costs) = view costs_opt else {
-                    return Error(MissingRemarks)
-                }
-                eval_copy_rule_dynamic(p, costs, r)?
+                eval_copy_rule_dynamic(p, copies[i], r)?
             },
         }
         if !v.passed {

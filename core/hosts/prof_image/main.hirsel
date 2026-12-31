@@ -732,14 +732,26 @@ fn budget_decode_mask(rules: List[prof_budget.Rule]) -> u32 noalloc {
     mask
 }
 
-fn open_budget_profile(
-    raw: Bytes,
-    rules: List[prof_budget.Rule],
-) -> Result[hprof_format.Hprof, String] {
-    let mask = budget_decode_mask(rules)
-    let p = hprof_format.decode_sections(raw, mask)?
-    prof_rolling.validate_sections(p, mask)?
-    Ok(take p)
+// Keep one descriptor through the file-kind check, checksum and indexed queries.
+fn mapped_file(d: Dir, path: String) -> Result[std.mmap.Map, String] {
+    let file = std.file.open(d, path, Read) ?=> |e| unread("file", path, std.file.Io(e))
+    let source = std.mmap.open(take file, Normal) ?=> |_| "could not read file: \(path)"
+    Ok(take source)
+}
+
+fn file_head(mut source: std.mmap.Map) -> Result[Bytes, String] {
+    let n = std.order.min(std.mmap.len(source), 64u64)
+    object.mapped_bytes(mut source, 0, n)
+}
+
+fn read_profile(
+    d: Dir,
+    path: String,
+    mask: u32,
+) -> Result[(hprof_format.Hprof, hprof_format.MappedRemarks), String] {
+    let mut source = mapped_file(d, path)?
+    let head = file_head(mut source)?
+    hprof_format.decode_mapped(take source, head, mask)
 }
 
 fn static_function_names(raw: Bytes) -> List[String] {
@@ -773,7 +785,39 @@ fn read_all_stdin_bytes(input: Stdin) -> Result[Bytes, String] {
     Ok(take out)
 }
 
-fn evaluate_budget_bytes(
+fn evaluate_budget_input(
+    head: Bytes,
+    take file: Option[std.mmap.Map],
+    rules: List[prof_budget.Rule],
+) -> Result[prof_budget.BudgetReport, prof_budget.BudgetError] {
+    let mask = budget_decode_mask(rules)
+    if !hprof_format.is_object(head) && !std.list.starts_with(head, b"[") {
+        let (p, take rows) = if let Some(take source) = take file {
+            let (
+                take loaded,
+                take index,
+            ) = hprof_format.decode_mapped(take source, head, mask)
+                ?=> |msg| prof_budget.InexactCapture(clone(msg))
+            (take loaded, Some(take index))
+        } else {
+            let loaded = hprof_format.decode_sections(head, mask)
+                ?=> |msg| prof_budget.InexactCapture(clone(msg))
+            (take loaded, None)
+        }
+        prof_rolling.validate_sections(p, mask) ?=> |msg| prof_budget.InexactCapture(clone(msg))
+        return prof_budget.evaluate_with_rows(p, take rows, rules)
+    }
+    if let Some(take source) = take file {
+        let mut mapped = take source
+        let n = std.mmap.len(mapped)
+        let raw = object.mapped_bytes(mut mapped, 0, n)
+            ?=> |msg| prof_budget.InexactCapture(clone(msg))
+        return evaluate_static_budget(raw, rules)
+    }
+    evaluate_static_budget(head, rules)
+}
+
+fn evaluate_static_budget(
     raw: Bytes,
     rules: List[prof_budget.Rule],
 ) -> Result[prof_budget.BudgetReport, prof_budget.BudgetError] {
@@ -786,21 +830,14 @@ fn evaluate_budget_bytes(
         let funcs = static_function_names(raw)
         return prof_budget.evaluate_static_with_functions(remarks, funcs, rules)
     }
-    if std.list.starts_with(raw, b"[") {
-        let remarks = match image.parse_remarks_json(raw) {
-            Ok(rs) => rs,
-            Error(msg) => return Error(prof_budget.InvalidRule(msg)),
-        }
-        return prof_budget.evaluate_static(remarks, rules)
+    let remarks = match image.parse_remarks_json(raw) {
+        Ok(rs) => rs,
+        Error(msg) => return Error(prof_budget.InvalidRule(msg)),
     }
-    let p = match open_budget_profile(raw, rules) {
-        Ok(p) => p,
-        Error(msg) => return Error(prof_budget.InexactCapture(msg)),
-    }
-    prof_budget.evaluate(p, rules)
+    prof_budget.evaluate_static(remarks, rules)
 }
 
-fn run_budget_offline(
+pub fn run_budget_offline(
     d: Dir,
     other: Dir,
     leaf: bool,
@@ -820,8 +857,9 @@ fn run_budget_offline(
             list.push(mut rules, clone(fr))
         }
     }
-    let raw = read_file_bytes(d, operand(spec.input, leaf)?)?
-    let report = match evaluate_budget_bytes(raw, rules) {
+    let mut file = mapped_file(d, operand(spec.input, leaf)?)?
+    let head = file_head(mut file)?
+    let report = match evaluate_budget_input(head, Some(take file), rules) {
         Ok(r) => r,
         Error(e) => return Error(prof_budget.error_message(e)),
     }
@@ -907,7 +945,7 @@ fn run_budget_check(
             return write_error(err, msg)
         },
     }
-    let report = match evaluate_budget_bytes(hprof_bytes, rules) {
+    let report = match evaluate_budget_input(hprof_bytes, None, rules) {
         Ok(rep) => rep,
         Error(e) => {
             let msg = prof_budget.error_message(e)
@@ -974,44 +1012,34 @@ fn run_query_at(
     let text = spec.format == supervisor.TextReport
     let decisions = sub == "remarks" || sub == "costs"
     let mask = saved_sections(sub, text)
-    let mut p = if decisions || (mask & hprof_format.MASK_CODEGEN_REMARKS) == 0 {
-        let file = std.file.open(d, path, Read) ?=> |e| unread("file", path, std.file.Io(e))
-        let mut mapped = std.mmap.open(take file, Normal) ?=> |_| "could not read file: \(path)"
-        let size = std.mmap.len(mapped)
-        let head = object.mapped_bytes(mut mapped, 0, std.order.min(size, 64u64))?
-        if decisions && (hprof_format.is_object(head) || std.list.starts_with(head, b"[")) {
-            if spec.observed {
-                return Error("--observed requires a .hprof capture")
-            }
-            let Some(take input) = image.remark_input(take mapped, head)? else {
-                return Error(
-                    "this program holds no compiler remarks: give the .debug file that `hirsel build --prof-markers` writes on Linux",
-                )
-            }
-            let mut out = std.json.builder()
-            std.json.begin_object(mut out)
-            std.json.builder_key(mut out, "quality")
-            std.json.builder_null(mut out)
-            std.json.builder_key(mut out, "result")
-            if sub == "costs" {
-                let costs = prof_query.mapped_costs(take input, limit, filter)?
-                if text {
-                    return Ok(prof_query.answer(prof_query.costs_text(costs)))
-                }
-                return Ok(prof_query.costs_answer(take out, take costs))
-            }
-            let found = prof_query.mapped_remarks(take input, limit)?
-            return Ok(prof_query.remarks_answer(take out, take found))
+    let mut mapped = mapped_file(d, path)?
+    let head = file_head(mut mapped)?
+    if decisions && (hprof_format.is_object(head) || std.list.starts_with(head, b"[")) {
+        if spec.observed {
+            return Error("--observed requires a .hprof capture")
         }
-        let (take loaded, take rows) = hprof_format.decode_mapped(take mapped, head, mask)?
-        prof_rolling.validate_sections(loaded, mask)?
-        if decisions {
-            return prof_query.query_mapped(loaded, spec, take rows)
+        let Some(take input) = image.remark_input(take mapped, head)? else {
+            return Error(
+                "this program holds no compiler remarks: give the .debug file that `hirsel build --prof-markers` writes on Linux",
+            )
         }
-        take loaded
-    } else {
-        open_saved(read_file_bytes(d, path)?, sub, text)?
+        let mut out = std.json.builder()
+        std.json.begin_object(mut out)
+        std.json.builder_key(mut out, "quality")
+        std.json.builder_null(mut out)
+        std.json.builder_key(mut out, "result")
+        if sub == "costs" {
+            let costs = prof_query.mapped_costs(take input, limit, filter)?
+            if text {
+                return Ok(prof_query.answer(prof_query.costs_text(costs)))
+            }
+            return Ok(prof_query.costs_answer(take out, take costs))
+        }
+        let found = prof_query.mapped_remarks(take input, limit)?
+        return Ok(prof_query.remarks_answer(take out, take found))
     }
+    let (mut p, take rows) = hprof_format.decode_mapped(take mapped, head, mask)?
+    prof_rolling.validate_sections(p, mask)?
     if let Some(path) = spec.debug {
         prof_query.resolve_code(
             mut p,
@@ -1020,8 +1048,9 @@ fn run_query_at(
     }
     if sub == "causes" || sub == "summary" {
         return Ok(prof_query.answer(
-            prof_query.report(
+            prof_query.report_with_rows(
                 p,
+                Some(take rows),
                 saved_path(cwd, spec.input)?,
                 spec.units,
                 limit,
@@ -1033,11 +1062,14 @@ fn run_query_at(
     if sub == "diff" {
         let head_name = option.unwrap(clone(spec.target))
         let head_path = string.as_bytes(head_name)
-        let head = open_saved(read_file_bytes(other, operand(head_path, leaf)?)?, sub, text)?
+        let (head, take after) = read_profile(other, operand(head_path, leaf)?, mask)?
+        prof_rolling.validate_sections(head, mask)?
         return Ok(prof_query.answer(
-            prof_query.comparison(
+            prof_query.comparison_with_rows(
                 p,
+                Some(take rows),
                 head,
+                Some(take after),
                 saved_path(cwd, spec.input)?,
                 saved_path(cwd, head_path)?,
                 spec.base_units,
@@ -1054,11 +1086,7 @@ fn run_query_at(
         let stages = prof_query_joins.query_stages_summary(p, limit)?
         return Ok(prof_query.answer(prof_query_joins.stages_text(stages)))
     }
-    if text {
-        let costs = prof_query.filtered_costs(p, limit, filter, spec.observed)?
-        return Ok(prof_query.answer(prof_query.costs_text(costs)))
-    }
-    prof_query.query_json(p, spec)
+    prof_query.query_mapped(p, spec, take rows)
 }
 
 pub fn run_timeline_cmd(d: Dir, words: List[String], as_html: bool) -> Result[String, String] {
@@ -1085,8 +1113,7 @@ fn run_timeline_spec(d: Dir, spec: supervisor.TimelineSpec, leaf: bool) -> Resul
     } else {
         "timeline"
     }
-    let raw = read_file_bytes(d, operand(spec.input, leaf)?)?
-    let p = hprof_format.decode_sections(raw, saved_sections(op, false))?
+    let (p, _) = read_profile(d, operand(spec.input, leaf)?, saved_sections(op, false))?
     let _ = prof_rolling.validate_capture_mode(p)?
     let tj = prof_export.timeline(
         p,
@@ -1130,8 +1157,7 @@ fn run_export_bytes(d: Dir, words: List[String]) -> Result[Bytes, String] {
     if list.len(words) != 2 {
         return Error("usage: prof-image <export-pprof|export-folded> <file.hprof>")
     }
-    let raw = read_file_bytes(d, words[1])?
-    let p = hprof_format.decode_sections(raw, saved_sections(words[0], false))?
+    let (p, _) = read_profile(d, words[1], saved_sections(words[0], false))?
     let _ = prof_rolling.validate_capture_mode(p)?
     if words[0] == "export-folded" {
         prof_export.export_folded(p)
@@ -1188,8 +1214,7 @@ fn run_report_capture(d: Dir, words: List[String]) -> Result[String, String] {
     if list.len(words) != 2 {
         return Error("usage: prof-image report-capture <file.hprof>")
     }
-    let raw = read_file_bytes(d, words[1])?
-    let p = hprof_format.decode(raw)?
+    let (p, _) = read_profile(d, words[1], hprof_format.MASK_ALL)?
     capture_report(p)
 }
 
@@ -1602,10 +1627,7 @@ fn export_spec(d: Dir, spec: supervisor.ExportSpec, leaf: bool) -> Result[Bytes,
         }
         return run_export_bytes(d, [sub, path])
     }
-    let p = hprof_format.decode_sections(
-        read_file_bytes(d, path)?,
-        saved_sections("export-folded-mem", false),
-    )?
+    let (p, _) = read_profile(d, path, saved_sections("export-folded-mem", false))?
     let _ = prof_rolling.validate_capture_mode(p)?
     if hprof_format.meta_get(p, "memory_enabled") != Some("1") {
         return Error("no allocation observations")
@@ -1934,13 +1956,15 @@ fn offline_command(
             )?,
         )),
         Snapshot(s) => {
-            let p = open_saved(read_file_bytes(d, operand(s.input, leaf)?)?, "snapshot", false)?
+            let mask = saved_sections("snapshot", false)
+            let (p, take rows) = read_profile(d, operand(s.input, leaf)?, mask)?
+            prof_rolling.validate_sections(p, mask)?
             let saved = saved_path(cwd, s.input)?
             if !s.json {
                 stderr.write(err, "Reopen: \(prof_query.reopen(saved))\n")
                     ?=> |_| "cannot report snapshot"
             }
-            prof_rolling.saved_snapshot(p, saved)
+            prof_rolling.saved_snapshot_with_rows(p, saved, Some(take rows))
         },
         Export(spec) => export_spec(d, spec, leaf),
         Timeline(spec) => {

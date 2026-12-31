@@ -944,6 +944,149 @@ fn count_capture_streams_verified_detached_remarks_losslessly(tasks: Tasks) {
 }
 
 @test
+fn saved_reports_keep_costs_without_loading_the_remark_section(tasks: Tasks) {
+    let ordinary = ranked_recording(tasks)
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 4194304)
+    let server = task.spawn(tasks, bytes 25165824, Disk(port: take port, clock: clock), serve_disk)
+    // Includes direct and wrapped query output, timeline, snapshots and exports.
+    compare_saved_queries(d, hprof_format.encode(ordinary), true)
+
+    let mut p = cost_capture(Some(count_bytes([(0x401100u64, 25u64)])))
+    let mut other = cost_capture(Some(count_bytes([(0x401100u64, 26u64)])))
+    let duplicate = clone(p.codegen_remarks[0])
+    list.push(mut p.codegen_remarks, take duplicate)
+    let misses = decision_capture()
+    for miss in misses.codegen_remarks {
+        list.push(mut p.codegen_remarks, clone(miss))
+    }
+    let mut changed = clone(misses.codegen_remarks[0])
+    changed.count += 2
+    list.push(mut other.codegen_remarks, take changed)
+    // The full output of all costs would itself exceed the scoped limit.
+    let mut expression = ""
+    pad_remark(mut expression, 4096)
+    let details = "{\"scope\":\"static\",\"emitted\":[4198656,4198672],\"cost\":{\"mechanism\":\"inline_copy\",\"copied_bytes\":64,\"needed_bytes\":8,\"expression\":\"\(expression)\"}}"
+    for i in 0u32 .. 768 {
+        let mut r = clone(p.codegen_remarks[0])
+        r.file = "other/file"
+        r.line = i + 1
+        r.details = clone(details)
+        list.push(mut p.codegen_remarks, take r)
+    }
+    let raw = hprof_format.encode(p)
+    assert(list.len(raw) > 3145728)
+    result.unwrap(std.file.write(d, "p", raw))
+    result.unwrap(std.file.write(d, "other", hprof_format.encode(other)))
+    for op in ["summary", "causes"] {
+        for text in [false, true] {
+            let expected = result.unwrap(prof_query.report(p, "p", None, 5, op == "causes", text))
+            let option = if text {
+                "--text"
+            } else {
+                "--json"
+            }
+            let check = bound bytes 2097152 {
+                answered(d, ["query", clone(op), "p", "--limit", "5", clone(option)]) == expected
+            }
+            assert(result.unwrap(check), op)
+            if !text {
+                assert(json_number_at(expected, "/result/costs/rows/0/dynamic/executions", 25.0))
+                assert(json_number_at(
+                    expected,
+                    "/result/costs/rows/0/dynamic/copied_bytes",
+                    20800.0,
+                ))
+                assert(json_array_len_at(expected, "/result/costs/rows/0/sites", 2))
+            }
+        }
+    }
+    for text in [false, true] {
+        let expected = result
+            .unwrap(prof_query.comparison(
+            p,
+            other,
+            "p",
+            "other",
+            None,
+            None,
+            false,
+            false,
+            100,
+            4,
+            text,
+        ))
+        let option = if text {
+            "--text"
+        } else {
+            "--json"
+        }
+        let check = bound bytes 2097152 {
+            answered(d, ["query", "diff", "p", "other", "--limit", "4", clone(option)]) == expected
+        }
+        assert(result.unwrap(check), "diff")
+        if !text {
+            assert(json_number_at(expected, "/result/deltas/costs/rows/0/absolute/base", 25.0))
+            assert(json_number_at(expected, "/result/deltas/costs/rows/0/absolute/head", 26.0))
+            assert(json_bool_at(expected, "/result/deltas/costs/truncated", true))
+        }
+    }
+    let commands: List[
+        List[String],
+    ] = [
+        ["query", "schema", "p", "--json"],
+        ["query", "annotate", "p", "app.hirsel:7", "--code", "--json"],
+        ["query", "annotate", "p", "app/pick", "--limit", "1", "--json"],
+        ["query", "costs", "p", "--limit", "3", "--json"],
+    ]
+    for words in commands {
+        let spec = result
+            .unwrap(supervisor.parse_query_spec(
+            words[1],
+            "p",
+            list.slice(words, 3, list.len(words)),
+            true,
+        ))
+        let expected = answer_text(result.unwrap(prof_query.query_json(p, spec)))
+        let check = bound bytes 2097152 {
+            answered(d, words) == expected
+        }
+        assert(result.unwrap(check), words[1])
+    }
+    let spec = result
+        .unwrap(supervisor.parse_budget_spec(
+        "p",
+        ["--budget", "avoidable-copies=0", "--budget", "copy-bytes=1", "--json"],
+    ))
+    let report = result
+        .unwrap(prof_budget.evaluate(p, result.unwrap(prof_budget.parse_rules(spec.rules))))
+    assert(!report.passed && report.has_remarks && list.len(report.verdicts[0].offenders) == 10)
+    assert(report.verdicts[1].actual == 20800 + 768 * 25 * 64)
+    let check = bound bytes 2097152 {
+        let (actual, status) = result.unwrap(main.run_budget_offline(d, d, false, spec))
+        status == 3 && actual == prof_budget.report_json(report, None, None)
+    }
+    assert(result.unwrap(check))
+    // CRC is global. With a good CRC a malformed remark is decoded only for
+    // queries whose section mask requests the table.
+    let mut small = hprof_format.encode(ordinary)
+    let section = sections_of(small)[9]
+    put_at(mut small, section.from + 12, 4, 0xffffffff)
+    result.unwrap(std.file.write(d, "bad", small))
+    let error = refusal(main.open_saved(small, "summary", false))
+    assert(error != "accepted" && refusal(main.run_query(d, ["query", "summary", "bad"])) == error)
+    let malformed = resealed(small)
+    result.unwrap(std.file.write(d, "bad", malformed))
+    let why = refusal(main.open_saved(malformed, "summary", false))
+    assert(why != "accepted" && why != error)
+    assert(refusal(main.run_query(d, ["query", "summary", "bad"])) == why)
+    assert(refusal(main.run_query(d, ["query", "diff", "p", "bad"])) == why)
+    assert(result.is_ok(main.run_query(d, ["query", "top", "bad"])))
+    let _ = take d
+    result.unwrap(task.join(take server))
+}
+
+@test
 fn copied_bytes_need_a_count_at_every_site() {
     // A timed/sampled capture without `--count` never infers copied bytes from CPU samples.
     let timed = result.unwrap(prof_query.query_costs(cost_capture(None), 10))

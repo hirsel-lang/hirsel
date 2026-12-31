@@ -764,21 +764,22 @@ type RemarkCache {
     details: Map[String, image.RemarkDetails],
 }
 
-fn remark_cache(p: hprof_format.Hprof, meta: Metadata) -> RemarkCache {
+fn remark_cache(
+    p: hprof_format.Hprof,
+    meta: Metadata,
+    take rows: Option[hprof_format.MappedRemarks],
+) -> RemarkCache {
+    let count = hprof_format.remark_count(p, rows)
     RemarkCache(
-        mapped: None,
+        mapped: take rows,
         details: map.new(),
-        available: !list.is_empty(p.codegen_remarks)
-            && meta_get(meta, "compiler_remarks") != Some("missing"),
+        available: count > 0 && meta_get(meta, "compiler_remarks") != Some("missing"),
         cpu_enabled: meta_get(meta, "cpu_enabled") != Some("0"),
     )
 }
 
 fn profile_remark_count(p: hprof_format.Hprof, cache: RemarkCache) -> u64 noalloc {
-    match cache.mapped {
-        Some(rows) => hprof_format.mapped_count(rows),
-        None => list.len(p.codegen_remarks),
-    }
+    hprof_format.remark_count(p, cache.mapped)
 }
 
 fn profile_remark(
@@ -786,10 +787,7 @@ fn profile_remark(
     mut cache: RemarkCache,
     index: u64,
 ) -> Result[hprof_format.CodegenRemarkRow, String] {
-    if let Some(mut rows) = cache.mapped {
-        return hprof_format.mapped_remark(mut rows, index)
-    }
-    Ok(clone(p.codegen_remarks[index]))
+    hprof_format.remark_at(p, mut cache.mapped, index)
 }
 
 fn remark_details(mut cache: RemarkCache, raw: String) -> Result[image.RemarkDetails, String] {
@@ -812,10 +810,17 @@ type QueryContext {
 }
 
 fn query_context(p: hprof_format.Hprof) -> Result[QueryContext, String] {
+    context_with_rows(p, None)
+}
+
+fn context_with_rows(
+    p: hprof_format.Hprof,
+    take rows: Option[hprof_format.MappedRemarks],
+) -> Result[QueryContext, String] {
     let joins = prof_query_joins.join_context(p, metadata(p))?
     let apart = stacks_apart(p)
     let quality = quality_for(p, apart, joins)?
-    let remarks = remark_cache(p, joins.meta)
+    let remarks = remark_cache(p, joins.meta, take rows)
     Ok(QueryContext(
         joins: take joins,
         apart: take apart,
@@ -977,12 +982,7 @@ pub fn query_mapped(
     spec: supervisor.QuerySpec,
     take rows: hprof_format.MappedRemarks,
 ) -> Result[Answer, String] {
-    let mut ctx = query_context(p)?
-    ctx
-        .remarks
-        .available = hprof_format.mapped_count(rows) > 0
-        && meta_get(ctx.joins.meta, "compiler_remarks") != Some("missing")
-    ctx.remarks.mapped = Some(take rows)
+    let mut ctx = context_with_rows(p, Some(take rows))?
     if spec.format == supervisor.TextReport {
         let costs = costs_for(p, spec.limit, mut ctx, true, spec.filter, cost_view(spec.observed))?
         return Ok(answer(costs_text(costs)))
@@ -1037,7 +1037,7 @@ fn write_query_result(
     } else if sub == "tail" {
         write_tail(mut out, query_tail_with(p, limit, ctx.joins.meta)?)
     } else if sub == "schema" {
-        write_schema(mut out, query_schema(p))
+        write_schema(mut out, schema_with_count(p, profile_remark_count(p, ctx.remarks)))
     } else if sub == "peak-mem" {
         write_peak_mem(mut out, peak_memory(p, ctx.joins.meta, limit)?)
     } else if sub == "stages" {
@@ -1051,9 +1051,13 @@ fn write_query_result(
         prof_query_joins.write_losses(mut out, prof_query_joins.losses_for(p, limit, ctx.joins)?)
     } else if sub == "annotate" {
         let t = option.unwrap(clone(spec.target))
-        let lines = query_annotate_with(p, t, limit, ctx.joins.meta, mut ctx.remarks)?
+        if limit == 0 {
+            return Error("--limit must be positive")
+        }
+        let selected = select(p, t, mut ctx.remarks)?
+        let lines = query_annotate_with(p, t, selected, limit, ctx.joins.meta, mut ctx.remarks)?
         let machine = if spec.code {
-            Some(query_code(p, t, limit)?)
+            Some(code_for(p, selected, limit)?)
         } else {
             None
         }
@@ -2120,6 +2124,10 @@ fn schema_table(
 }
 
 pub fn query_schema(p: hprof_format.Hprof) -> List[SchemaTable] {
+    schema_with_count(p, list.len(p.codegen_remarks))
+}
+
+fn schema_with_count(p: hprof_format.Hprof, count: u64) -> List[SchemaTable] {
     [
         schema_table(1, "run_meta", list.len(p.meta), false, ["key", "value", "is_u64"]),
         schema_table(
@@ -2212,7 +2220,7 @@ pub fn query_schema(p: hprof_format.Hprof) -> List[SchemaTable] {
         schema_table(
             10,
             "codegen_remark",
-            list.len(p.codegen_remarks),
+            count,
             false,
             [
                 "function_id",
@@ -3058,10 +3066,18 @@ pub type SummaryResult {
 }
 
 pub fn query_summary(p: hprof_format.Hprof, limit: u64) -> Result[SummaryResult, String] {
+    summary_with_rows(p, None, limit)
+}
+
+pub fn summary_with_rows(
+    p: hprof_format.Hprof,
+    take rows: Option[hprof_format.MappedRemarks],
+    limit: u64,
+) -> Result[SummaryResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    let mut ctx = query_context(p)?
+    let mut ctx = context_with_rows(p, take rows)?
     summary_for(p, limit, false, mut ctx)
 }
 
@@ -3610,10 +3626,22 @@ pub fn report(
     causes: bool,
     text: bool,
 ) -> Result[String, String] {
+    report_with_rows(p, None, path, flag, limit, causes, text)
+}
+
+pub fn report_with_rows(
+    p: hprof_format.Hprof,
+    take rows: Option[hprof_format.MappedRemarks],
+    path: String,
+    flag: Option[String],
+    limit: u64,
+    causes: bool,
+    text: bool,
+) -> Result[String, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    let mut ctx = query_context(p)?
+    let mut ctx = context_with_rows(p, take rows)?
     let w = indexed_work(ctx.joins.meta, flag)?
     let s = summary_for(p, limit, causes, mut ctx)?
     let c = view s.causes

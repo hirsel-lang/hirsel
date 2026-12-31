@@ -1,6 +1,10 @@
 // --- Query 9: Annotate ---
 
-fn resolve_source_file(p: hprof_format.Hprof, file: String) -> Result[Option[String], String] {
+fn resolve_source_file(
+    p: hprof_format.Hprof,
+    file: String,
+    mut cache: RemarkCache,
+) -> Result[Option[String], String] {
     if string.byte_len(file) == 0 {
         return Ok(None)
     }
@@ -8,8 +12,11 @@ fn resolve_source_file(p: hprof_format.Hprof, file: String) -> Result[Option[Str
     for i in 0u64 .. list.len(p.line_cpu_summary) {
         map.insert(mut all_files, clone(p.line_cpu_summary[i].file), ())
     }
-    for i in 0u64 .. list.len(p.codegen_remarks) {
-        map.insert(mut all_files, clone(p.codegen_remarks[i].file), ())
+    for i in 0u64 .. profile_remark_count(p, cache) {
+        let r = profile_remark(p, mut cache, i)?
+        if !map.contains(all_files, r.file) {
+            map.insert(mut all_files, clone(r.file), ())
+        }
     }
     for i in 0u64 .. list.len(p.frames) {
         if let Some(f) = p.frames[i].file {
@@ -231,7 +238,11 @@ fn llvm_details(details: String, instance: String) -> Result[String, std.json.Er
 }
 
 // `target` is a definition path, instance or name, or FILE:LINE.
-fn select(p: hprof_format.Hprof, target: String) -> Result[Selection, String] {
+fn select(
+    p: hprof_format.Hprof,
+    target: String,
+    mut cache: RemarkCache,
+) -> Result[Selection, String] {
     let tb = string.as_bytes(target)
     let tn = list.len(tb)
     let mut colon: Option[u64] = None
@@ -252,7 +263,7 @@ fn select(p: hprof_format.Hprof, target: String) -> Result[Selection, String] {
         }
     }
     if option.is_some(line_target) {
-        if let Some(resolved) = resolve_source_file(p, file_target)? {
+        if let Some(resolved) = resolve_source_file(p, file_target, mut cache)? {
             file_target = resolved
         }
     }
@@ -272,22 +283,23 @@ pub fn query_annotate(
     target: String,
     limit: u64,
 ) -> Result[Annotation, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
     let meta = metadata(p)
-    let mut cache = remark_cache(p, meta)
-    query_annotate_with(p, target, limit, meta, mut cache)
+    let mut cache = remark_cache(p, meta, None)
+    let selected = select(p, target, mut cache)?
+    query_annotate_with(p, target, selected, limit, meta, mut cache)
 }
 
 fn query_annotate_with(
     p: hprof_format.Hprof,
     target: String,
+    selected: Selection,
     limit: u64,
     meta: Metadata,
     mut cache: RemarkCache,
 ) -> Result[Annotation, String] {
-    if limit == 0 {
-        return Error("--limit must be positive")
-    }
-    let selected = select(p, target)?
     let file_target = view selected.file
     let line_target = selected.line
     let match_fns = view selected.functions
@@ -313,8 +325,8 @@ fn query_annotate_with(
             list.push(mut places[at].cpu, i)
         }
     }
-    for i in 0u64 .. list.len(p.codegen_remarks) {
-        let r = p.codegen_remarks[i]
+    for i in 0u64 .. profile_remark_count(p, cache) {
+        let r = profile_remark(p, mut cache, i)?
         let hit = match line_target {
             Some(ln) => r.file == file_target && r.line == ln,
             None => map.contains(match_fns, r.function_id),
@@ -421,7 +433,7 @@ fn query_annotate_with(
             u64,
         ] = map.new()
         for ri in rows.remarks {
-            let r = view p.codegen_remarks[ri]
+            let r = profile_remark(p, mut cache, ri)?
             let mut def_path: Option[String] = None
             let mut sym_fallback: Option[String] = None
             let mut inst: Option[String] = None
@@ -2161,6 +2173,11 @@ fn metric_value(a: Figures, key: String) -> Option[f64] {
     option.unwrap_or(option.copied(map.get(a.values, key)), None)
 }
 
+fn changed_value(delta: Option[f64], norm: Change) -> bool {
+    float.gt(float.abs(option.unwrap_or(delta, 0.0)), 0.0)
+        || float.gt(float.abs(option.unwrap_or(norm.delta, 0.0)), 0.0)
+}
+
 fn changed_text(mut out: String, kind: String, a: Figures, z: Figures, bw: Work, hw: Work) {
     let mut shown = 0u64
     for name in metric_names(a, z) {
@@ -2168,8 +2185,7 @@ fn changed_text(mut out: String, kind: String, a: Figures, z: Figures, bw: Work,
         let head = metric_value(z, name)
         let delta = difference(base, head)
         let norm = normalized_change(base, head, bw, hw)
-        if float.gt(float.abs(option.unwrap_or(delta, 0.0)), 0.0)
-            || float.gt(float.abs(option.unwrap_or(norm.delta, 0.0)), 0.0) {
+        if changed_value(delta, norm) {
             string.push(mut out, "\(kind) \(name) \(signed_value(delta))")
             if option.is_some(norm.delta) {
                 string.push(mut out, " · per unit \(signed_value(norm.delta))")
@@ -2217,19 +2233,103 @@ fn figures(values: List[(String, Option[f64])]) -> Figures {
     take group
 }
 
+// Each observed cost contributes three consecutive metrics. Keep one position for
+// the key's first appearance and each side's last value, just like figure().
+type CostMeasurements {
+    executions: Option[u64],
+    copied_bytes: Option[u64],
+    period: u64,
+}
+
+type CostPair {
+    name: String,
+    base: Option[CostMeasurements],
+    head: Option[CostMeasurements],
+}
+
+type ComparedCosts {
+    positions: Map[String, u64],
+    rows: List[CostPair],
+    text: bool,
+    limit: u64,
+}
+
+fn remember_cost(mut c: ComparedCosts, row: CostRow, on_head: bool) {
+    let Some(o) = view row.observed else {
+        return
+    }
+    let key = "\(row.file):\(row.line):\(row.col) \(row.kind) \(row.outcome)"
+    let at = if let Some(i) = option.copied(map.get(c.positions, key)) {
+        i
+    } else {
+        // Text only shows a change with both values known. JSON needs the
+        // visible prefix plus one further metric to report truncation.
+        if (c.text && on_head) || (!c.text && list.len(c.rows) > c.limit / 3) {
+            return
+        }
+        let i = list.len(c.rows)
+        map.insert(mut c.positions, clone(key), i)
+        list.push(mut c.rows, CostPair(name: take key, base: None, head: None))
+        i
+    }
+    let m = CostMeasurements(
+        executions: o.executions,
+        copied_bytes: o.copied_bytes,
+        period: o.exclusive.period,
+    )
+    if on_head {
+        c.rows[at].head = Some(take m)
+    } else {
+        c.rows[at].base = Some(take m)
+    }
+}
+
+fn cost_value(side: Option[CostMeasurements], name: String) -> Option[f64] {
+    let Some(m) = view side else {
+        return None
+    }
+    match name {
+        "executions" => number_value(m.executions),
+        "copied_bytes" => number_value(m.copied_bytes),
+        _ => Some(real(m.period)),
+    }
+}
+
+fn cost_figures(take c: ComparedCosts, bw: Work, hw: Work) -> (Figures, Figures) {
+    let mut left = figures([])
+    let mut right = figures([])
+    for row in c.rows {
+        for metric in ["executions", "copied_bytes", "exclusive_period"] {
+            let a = cost_value(row.base, metric)
+            let z = cost_value(row.head, metric)
+            if c.text && !changed_value(difference(a, z), normalized_change(a, z, bw, hw)) {
+                continue
+            }
+            let name = "\(row.name) \(metric)"
+            figure(mut left, name, a)
+            figure(mut right, name, z)
+            if c.text && list.len(left.names) == 3 {
+                return (take left, take right)
+            }
+        }
+    }
+    (take left, take right)
+}
+
 type Breakdown {
     causes: CausesResult,
     metrics: Metrics,
     stages: Figures,
     waits: Figures,
     io: Figures,
-    costs: Figures,
 }
 
 fn breakdown(
     p: hprof_format.Hprof,
     limit: u64,
     mut ctx: QueryContext,
+    mut costs: ComparedCosts,
+    on_head: bool,
 ) -> Result[Breakdown, String] {
     let causes = causes_for(p, limit, mut ctx, false)?
     let sites = io_sites(p)?
@@ -2260,22 +2360,23 @@ fn breakdown(
         )
         figure(mut waits_by_cause, "\(row.state) \(row.cause) open_ns", Some(real(row.open_ns)))
     }
-    let mut costs = figures([])
-    for row in costs_for(p, int.U64_MAX, mut ctx, false, "*", EveryCost)?.rows.rows {
-        if let Some(o) = view row.observed {
-            let key = "\(row.file):\(row.line):\(row.col) \(row.kind) \(row.outcome)"
-            figure(mut costs, "\(key) executions", number_value(o.executions))
-            figure(mut costs, "\(key) copied_bytes", number_value(o.copied_bytes))
-            figure(mut costs, "\(key) exclusive_period", Some(real(o.exclusive.period)))
-        }
-    }
+    let _ = visit_costs(
+        p,
+        int.U64_MAX,
+        mut ctx,
+        false,
+        "*",
+        EveryCost,
+        scoped fn(take row: CostRow) {
+            remember_cost(mut costs, row, on_head)
+        },
+    )?
     Ok(Breakdown(
         causes: take causes,
         metrics: take totals,
         stages: take stages,
         waits: take waits_by_cause,
         io: take io,
-        costs: take costs,
     ))
 }
 
@@ -2325,15 +2426,49 @@ pub fn comparison(
     limit: u64,
     text: bool,
 ) -> Result[String, String] {
-    let mut before = query_context(base)?
-    let mut after = query_context(head)?
+    comparison_with_rows(
+        base,
+        None,
+        head,
+        None,
+        base_path,
+        head_path,
+        base_flag,
+        head_flag,
+        inclusive,
+        instance,
+        min_pct,
+        limit,
+        text,
+    )
+}
+
+pub fn comparison_with_rows(
+    base: hprof_format.Hprof,
+    take left: Option[hprof_format.MappedRemarks],
+    head: hprof_format.Hprof,
+    take right: Option[hprof_format.MappedRemarks],
+    base_path: String,
+    head_path: String,
+    base_flag: Option[String],
+    head_flag: Option[String],
+    inclusive: bool,
+    instance: bool,
+    min_pct: u64,
+    limit: u64,
+    text: bool,
+) -> Result[String, String] {
+    let mut before = context_with_rows(base, take left)?
+    let mut after = context_with_rows(head, take right)?
     let bw = indexed_work(before.joins.meta, base_flag)?
     let hw = indexed_work(after.joins.meta, head_flag)?
     let why = incomparable(bw, hw)
     let r = compare(mut before, mut after, base, head, inclusive, instance, min_pct, limit, bw, hw)?
     let bq = view r.base_quality
-    let a = breakdown(base, limit, mut before)?
-    let z = breakdown(head, limit, mut after)?
+    let mut costs = ComparedCosts(positions: map.new(), rows: [], text: text, limit: limit)
+    let a = breakdown(base, limit, mut before, mut costs, false)?
+    let z = breakdown(head, limit, mut after, mut costs, true)?
+    let (a_costs, z_costs) = cost_figures(take costs, bw, hw)
     let mut command = "hirsel prof diff \(shell_word(base_path)) \(shell_word(head_path)) --text"
     let mut args: List[
         String,
@@ -2394,7 +2529,7 @@ pub fn comparison(
         changed_text(mut out, "Stage", a.stages, z.stages, bw, hw)
         changed_text(mut out, "Wait", a.waits, z.waits, bw, hw)
         changed_text(mut out, "I/O", a.io, z.io, bw, hw)
-        changed_text(mut out, "Cost", a.costs, z.costs, bw, hw)
+        changed_text(mut out, "Cost", a_costs, z_costs, bw, hw)
         changed_text(
             mut out,
             "Residual",
@@ -2476,7 +2611,7 @@ pub fn comparison(
     changes(mut b, "stages", a.stages, z.stages, bw, hw, limit)
     changes(mut b, "waits", a.waits, z.waits, bw, hw, limit)
     changes(mut b, "io", a.io, z.io, bw, hw, limit)
-    changes(mut b, "costs", a.costs, z.costs, bw, hw, limit)
+    changes(mut b, "costs", a_costs, z_costs, bw, hw, limit)
     std.json.end_object(mut b)
     std.json.end_object(mut b)
     std.json.end_object(mut b)
@@ -2511,8 +2646,8 @@ fn decision_entry_changed(
     if a.samples != z.samples || a.period != z.period || a.count != z.count {
         return Ok(true)
     }
-    let ra = view base.codegen_remarks[a.remark]
-    let rz = view head.codegen_remarks[z.remark]
+    let ra = profile_remark(base, mut base_cache, a.remark)?
+    let rz = profile_remark(head, mut head_cache, z.remark)?
     if ra.details == rz.details {
         return Ok(false)
     }
@@ -2538,7 +2673,7 @@ fn lookup_entry_in(
     mut dst_cache: RemarkCache,
     dst_table: DecisionTable,
 ) -> Result[Option[u64], String] {
-    let r = view src.codegen_remarks[entry.remark]
+    let r = profile_remark(src, mut src_cache, entry.remark)?
     if !map.contains(dst_table.index, (r.line, r.col, entry.sum, 0)) {
         return Ok(None)
     }

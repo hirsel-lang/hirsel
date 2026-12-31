@@ -87,6 +87,15 @@ pub type CostsResult {
     rows: prof_export.Table[CostRow],
 }
 
+// Many rows share a label. Keep one copy through ranking so equal weights
+// never cause random reads of the two source rows at each comparison.
+type CostLabel: key {
+    file: String,
+    kind: String,
+    outcome: String,
+    reason: Option[String],
+}
+
 type CompactCost {
     remark: u64,
     static_count: u64,
@@ -94,7 +103,9 @@ type CompactCost {
     site_count: u64,
     unmapped_sites: u64,
     obs_period: u64,
-    sum: u32,
+    label: u64,
+    line: u32,
+    col: u32,
     matched: bool,
     required: bool,
     direct_result: bool,
@@ -247,13 +258,6 @@ fn cost_weight(excess: u64, count: u64) -> u64 noalloc {
     int.saturating_mul(int.saturating_add(excess, 1), count)
 }
 
-fn remark_reason_only(raw: String) -> Option[String] {
-    match image.parse_remark_details(raw) {
-        Ok(d) => clone(d.reason),
-        Error(_) => None,
-    }
-}
-
 fn compare_weight(
     a_tier: u8,
     b_tier: u8,
@@ -281,8 +285,8 @@ fn compare_costs(
     b_col: u32,
     a_kind: String,
     b_kind: String,
-    a_details: String,
-    b_details: String,
+    a_reason: Option[String],
+    b_reason: Option[String],
 ) -> Order {
     let mut o = compare_weight(a_tier, b_tier, observed, a_weight, b_weight)
     if o != Equal {
@@ -300,10 +304,7 @@ fn compare_costs(
     if o != Equal {
         return o
     }
-    if a_details == b_details {
-        return Equal
-    }
-    order.compare(remark_reason_only(a_details), remark_reason_only(b_details))
+    order.compare(a_reason, b_reason)
 }
 
 fn push_cost_outcome(mut out: List[CostOutcome], kind: String, outcome: String, static_count: u64) {
@@ -715,7 +716,7 @@ fn cost_samples(hit: (u64, u64), total: u64) -> CostSamples {
     )
 }
 
-fn materialize_hprof_costs(
+fn emit_hprof_costs(
     p: hprof_format.Hprof,
     mut cache: RemarkCache,
     table: CostTable,
@@ -726,13 +727,11 @@ fn materialize_hprof_costs(
     allocated: CostHits,
     counted: Map[u64, Option[u64]],
     context: RemarksDynamicContext,
-    copy_only: bool,
-) -> Result[List[CostRow], String] {
-    let mut rows: List[CostRow] = list.with_capacity(list.len(winners))
-    let mut need_pos: Map[(u32, u32), ()] = map.new()
-    let mut need_index: Map[(u32, u32, u32, u32), u64] = map.new()
-    for w in 0u64 .. list.len(winners) {
-        let entry = view table.rows[winners[w]]
+    extras: List[(u64, u64)],
+    emit: scoped fn(take CostRow),
+) -> Result[(), String] {
+    for orig in winners {
+        let entry = view table.rows[orig]
         let r = profile_remark(p, mut cache, entry.remark)?
         let parsed = remark_details(mut cache, r.details)?
         let image.RemarkDetails(
@@ -745,97 +744,52 @@ fn materialize_hprof_costs(
         ) = take parsed
         let cost = option.unwrap(take known)
         let definition = cost_def_of(p, r.function_id)
-        list.push(
-            mut rows,
-            CostRow(
-                file: clone(r.file),
-                line: r.line,
-                col: r.col,
-                kind: clone(r.kind),
-                outcome: clone(r.outcome),
-                reason: take reason,
-                fact: take fact,
-                cost: take cost,
-                sites: [
-                    CostSiteRow(
-                        definition: take definition,
-                        inlined_at: take inlined_at,
-                        emitted: take emitted,
-                    ),
-                ],
-                static_count: entry.static_count,
-                observed: None,
-            ),
+        let mut row = CostRow(
+            file: clone(r.file),
+            line: r.line,
+            col: r.col,
+            kind: clone(r.kind),
+            outcome: clone(r.outcome),
+            reason: take reason,
+            fact: take fact,
+            cost: take cost,
+            sites: [
+                CostSiteRow(
+                    definition: take definition,
+                    inlined_at: take inlined_at,
+                    emitted: take emitted,
+                ),
+            ],
+            static_count: entry.static_count,
+            observed: None,
         )
         if entry.site_count > 1 {
-            map.insert(mut need_pos, (r.line, r.col), ())
-            let mut turn = 0u32
-            while map.contains(need_index, (r.line, r.col, entry.sum, turn)) {
-                turn += 1
-            }
-            map.insert(mut need_index, (r.line, r.col, entry.sum, turn), w)
-        }
-    }
-    if !map.is_empty(need_pos) {
-        for idx in 0u64 .. profile_remark_count(p, cache) {
-            let r = profile_remark(p, mut cache, idx)?
-            if copy_only && !is_copy_remark_kind(r.kind) {
-                continue
-            }
-            if !map.contains(need_pos, (r.line, r.col)) {
-                continue
-            }
-            let parsed = remark_details(mut cache, r.details)?
-            let image.RemarkDetails(
-                cost: take known,
-                reason: take reason,
-                fact: take fact,
-                inlined_at: take inlined_at,
-                emitted: take emitted,
-                ..,
-            ) = take parsed
-            let Some(take cost) = take known else {
-                continue
-            }
-            let definition = cost_def_of(p, r.function_id)
-            let sum = cost_sum_fields(r.file, r.kind, reason, cost, r.line, definition)
-            let mut turn = 0u32
-            while let Some(w) = option.copied(map.get(need_index, (r.line, r.col, sum, turn))) {
-                let entry = view table.rows[winners[w]]
-                if same_cost_in_hprof(
-                    p,
-                    mut cache,
-                    entry.remark,
-                    r,
-                    definition,
-                    reason,
-                    fact,
-                    cost,
-                )? {
-                    if idx > entry.remark {
-                        list.push(
-                            mut rows[w].sites,
-                            CostSiteRow(
-                                definition: take definition,
-                                inlined_at: take inlined_at,
-                                emitted: take emitted,
-                            ),
-                        )
-                    }
-                    break
-                }
-                turn += 1
+            let at = std.list.partition_point(
+                extras,
+                orig,
+                fn(site: (u64, u64), id: u64) -> bool noalloc {
+                    site.0 < id
+                },
+            )
+            for i in at .. at + entry.site_count - 1 {
+                let other = profile_remark(p, mut cache, extras[i].1)?
+                let details = remark_details(mut cache, other.details)?
+                list.push(
+                    mut row.sites,
+                    CostSiteRow(
+                        definition: cost_def_of(p, other.function_id),
+                        inlined_at: clone(details.inlined_at),
+                        emitted: clone(details.emitted),
+                    ),
+                )
             }
         }
-    }
-    if has_bases && !list.is_empty(rows) {
-        for w in 0u64 .. list.len(winners) {
-            let orig = winners[w]
+        if has_bases && entry.unmapped_sites < entry.site_count {
             let mut unmapped = 0u64
             let mut executions = Some(0u64)
             let mut visits = Some(0u64)
             let mut starts: List[u64] = []
-            for site in rows[w].sites {
+            for site in row.sites {
                 let Some(ranges) = view site.emitted else {
                     unmapped += 1
                     executions = None
@@ -863,15 +817,12 @@ fn materialize_hprof_costs(
                     None
                 }
             }
-            if unmapped == list.len(rows[w].sites) {
-                continue
-            }
-            let copied = if let (Some(n), Known(size)) = (visits, rows[w].cost.copied_bytes) {
+            let copied = if let (Some(n), Known(size)) = (visits, row.cost.copied_bytes) {
                 int.checked_mul(n, size)
             } else {
                 None
             }
-            rows[w]
+            row
                 .observed = Some(CostObservation(
                 own: cost_samples(hit_get(sampled.own, orig), context.total_period),
                 with_callees: cost_samples(
@@ -889,8 +840,9 @@ fn materialize_hprof_costs(
                 unmapped_sites: unmapped,
             ))
         }
+        emit(take row)
     }
-    Ok(take rows)
+    Ok(())
 }
 
 fn is_copy_remark_kind(kind: String) -> bool noalloc {
@@ -925,9 +877,14 @@ pub fn filtered_costs(
     costs_for(p, limit, mut ctx, true, filter, cost_view(observed))
 }
 
-pub fn costs_for_budget(p: hprof_format.Hprof) -> Result[CostsResult, String] {
-    let mut ctx = query_context(p)?
-    costs_for(p, int.U64_MAX, mut ctx, false, "*", CopyCosts)
+pub fn visit_budget_costs(
+    p: hprof_format.Hprof,
+    take rows: Option[hprof_format.MappedRemarks],
+    visit: scoped fn(take CostRow),
+) -> Result[(), String] {
+    let mut ctx = context_with_rows(p, take rows)?
+    let _ = visit_costs(p, int.U64_MAX, mut ctx, false, "*", CopyCosts, visit)?
+    Ok(())
 }
 
 fn costs_for(
@@ -937,6 +894,33 @@ fn costs_for(
     include_misses: bool,
     filter: String,
     mode: CostView,
+) -> Result[CostsResult, String] {
+    let mut rows: List[CostRow] = []
+    let mut report = visit_costs(
+        p,
+        limit,
+        mut ctx,
+        include_misses,
+        filter,
+        mode,
+        scoped fn(take row: CostRow) {
+            list.push(mut rows, take row)
+        },
+    )?
+    report.rows.rows = take rows
+    Ok(take report)
+}
+
+// Emit rows in report order and return the table metadata. A comparison or budget
+// can use every measured cost without retaining every site and its source details.
+fn visit_costs(
+    p: hprof_format.Hprof,
+    limit: u64,
+    mut ctx: QueryContext,
+    include_misses: bool,
+    filter: String,
+    mode: CostView,
+    emit: scoped fn(take CostRow),
 ) -> Result[CostsResult, String] {
     let copy_only = mode == CopyCosts
     let context = context_for(p, ctx.quality)?
@@ -977,6 +961,9 @@ fn costs_for(
         sort_unique_u64(mut active_pcs)
     }
     let mut t = CostTable(index: map.new(), rows: list.new())
+    let mut extras: List[(u64, u64)] = []
+    let empty: List[CostLabel] = []
+    let mut labels = map.index_set(empty)
     let mut counted: Map[u64, Option[u64]] = map.new()
     for c in p.runtime_counters {
         if c.entity_kind == "code_address" && c.counter == "executions" {
@@ -1032,6 +1019,7 @@ fn costs_for(
             Some(at) => {
                 t.rows[at].static_count += r.count
                 t.rows[at].site_count += 1
+                list.push(mut extras, (at, idx))
                 t.rows[at].unmapped_sites += unmapped
                 if matched {
                     t.rows[at].matched = true
@@ -1057,7 +1045,17 @@ fn costs_for(
                         site_count: 1,
                         unmapped_sites: unmapped,
                         obs_period: 0,
-                        sum: sum,
+                        label: map.include_owned(
+                            mut labels,
+                            CostLabel(
+                                file: clone(r.file),
+                                kind: clone(r.kind),
+                                outcome: clone(r.outcome),
+                                reason: clone(parsed.reason),
+                            ),
+                        ),
+                        line: r.line,
+                        col: r.col,
                         matched: matched,
                         required: r.outcome == "required",
                         direct_result: r.kind == "direct_result",
@@ -1131,8 +1129,8 @@ fn costs_for(
             continue
         }
         list.push(mut matched_ids, i)
-        let r = profile_remark(p, mut ctx.remarks, t.rows[i].remark)?
-        push_cost_outcome(mut outcome_rows, r.kind, r.outcome, t.rows[i].static_count)
+        let label = option.unwrap(map.key_at(labels, t.rows[i].label))
+        push_cost_outcome(mut outcome_rows, label.kind, label.outcome, t.rows[i].static_count)
     }
     let outcomes = if profile_remark_count(p, ctx.remarks) == 0 {
         None
@@ -1140,7 +1138,6 @@ fn costs_for(
         sort_cost_outcomes(mut outcome_rows)
         Some(take outcome_rows)
     }
-    let mut sort_error: Option[String] = None
     std.list.sort_stable(
         mut matched_ids,
         scoped fn(ia: u64, ib: u64) -> Order {
@@ -1153,24 +1150,8 @@ fn costs_for(
             }
             let aw = cost_weight(a.copied_excess, a.static_count)
             let bw = cost_weight(b.copied_excess, b.static_count)
-            let o = compare_weight(a.rank_tier, b.rank_tier, observed, aw, bw)
-            if o != Equal {
-                return o
-            }
-            let ra = match profile_remark(p, mut ctx.remarks, a.remark) {
-                Ok(take r) => take r,
-                Error(e) => {
-                    sort_error = Some(clone(e))
-                    return Equal
-                },
-            }
-            let rb = match profile_remark(p, mut ctx.remarks, b.remark) {
-                Ok(take r) => take r,
-                Error(e) => {
-                    sort_error = Some(clone(e))
-                    return Equal
-                },
-            }
+            let ra = option.unwrap(map.key_at(labels, a.label))
+            let rb = option.unwrap(map.key_at(labels, b.label))
             compare_costs(
                 a.rank_tier,
                 b.rank_tier,
@@ -1179,20 +1160,17 @@ fn costs_for(
                 bw,
                 ra.file,
                 rb.file,
-                ra.line,
-                rb.line,
-                ra.col,
-                rb.col,
+                a.line,
+                b.line,
+                a.col,
+                b.col,
                 ra.kind,
                 rb.kind,
-                ra.details,
-                rb.details,
+                ra.reason,
+                rb.reason,
             )
         },
     )
-    if let Some(error) = sort_error {
-        return Error(clone(error))
-    }
     let selection = if mode == ObservedCosts {
         let before = list.len(matched_ids)
         std.list.retain(
@@ -1216,7 +1194,14 @@ fn costs_for(
     if limit < total_rows {
         list.truncate(mut matched_ids, limit)
     }
-    let rows = materialize_hprof_costs(
+    // Stable grouping preserves the source order established by the equality check.
+    std.list.sort_stable(
+        mut extras,
+        fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    emit_hprof_costs(
         p,
         mut ctx.remarks,
         t,
@@ -1227,7 +1212,8 @@ fn costs_for(
         allocated,
         counted,
         context,
-        copy_only,
+        extras,
+        emit,
     )?
     Ok(CostsResult(
         selection: take selection,
@@ -1242,7 +1228,7 @@ fn costs_for(
         },
         warnings: clone(ctx.quality.warnings),
         unclaimed_by_function: prof_export.capped(take unclaimed, limit),
-        rows: prof_export.Table(rows: take rows, limit: limit, total: total_rows),
+        rows: prof_export.Table(rows: [], limit: limit, total: total_rows),
     ))
 }
 
@@ -1387,8 +1373,8 @@ fn rank_static(mut groups: List[StaticGroup], costs: bool, limit: u64) {
                     b.first.col,
                     a.first.kind,
                     b.first.kind,
-                    a.first.details,
-                    b.first.details,
+                    a.details.reason,
+                    b.details.reason,
                 )
             } else {
                 order.compare(b.count, a.count)
@@ -2912,8 +2898,8 @@ fn decisions_against(
         if !is_missed && map.is_empty(before.index) {
             break
         }
-        for idx in 0u64 .. list.len(head.codegen_remarks) {
-            let r = view head.codegen_remarks[idx]
+        for idx in 0u64 .. profile_remark_count(head, cache) {
+            let r = profile_remark(head, mut cache, idx)?
             if r.outcome != outcome {
                 continue
             }
@@ -3057,7 +3043,8 @@ fn selected_misses(
         return Ok(empty_misses(false, limit))
     }
     let mut sel_fns: Map[u64, ()] = map.new()
-    for r in p.codegen_remarks {
+    for idx in 0u64 .. profile_remark_count(p, cache) {
+        let r = profile_remark(p, mut cache, idx)?
         if r.outcome == "missed" && remark_selected(r, selected) {
             map.insert(mut sel_fns, r.function_id, ())
         }
@@ -3068,8 +3055,8 @@ fn selected_misses(
     let mut t = empty_decision_table()
     let mut spans: List[CostSpan] = []
     let mut lines: Map[DecisionLine, LineDecisions] = map.new()
-    for idx in 0u64 .. list.len(p.codegen_remarks) {
-        let r = view p.codegen_remarks[idx]
+    for idx in 0u64 .. profile_remark_count(p, cache) {
+        let r = profile_remark(p, mut cache, idx)?
         if r.outcome != "missed" || !map.contains(sel_fns, r.function_id) {
             continue
         }
@@ -3228,8 +3215,8 @@ fn selected_misses(
             if map.len(relevant) > 0 {
                 sort_unique_u64(mut active_pcs)
                 if !list.is_empty(active_pcs) || !map.is_empty(need_lines) {
-                    for idx in 0u64 .. list.len(p.codegen_remarks) {
-                        let r = view p.codegen_remarks[idx]
+                    for idx in 0u64 .. profile_remark_count(p, cache) {
+                        let r = profile_remark(p, mut cache, idx)?
                         if r.outcome != "missed" || map.contains(sel_fns, r.function_id) {
                             continue
                         }
