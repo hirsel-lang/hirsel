@@ -182,7 +182,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`wal-commit`](workloads/wal-commit/README.md) | A write-ahead log that syncs one record, or one from each of 16 writers, before it wakes them, against C |
 | [`blake3-streaming`](workloads/blake3-streaming/README.md) | BLAKE3 of whole, chunked and short inputs, and long outputs, against its C implementation |
 | [`sqlite-engine-read`](workloads/sqlite-engine-read/README.md) | Read-only SQLite queries against SQLite 3.54.1 with separate timings for fresh and reused statements over 100,000 rows |
-| [`clickbench`](workloads/clickbench/README.md) | Ten ClickBench queries over one Parquet file with `hirsel.ai/parquet`, against DuckDB on one thread |
+| [`clickbench`](workloads/clickbench/README.md) | All 43 ClickBench queries over the same generated Parquet file with `hirsel.ai/hits_bench` and DuckDB on one thread |
 | [`orderbook`](workloads/orderbook/README.md) | Matching ten million orders by price and time, as a stream and one at a time, against C++ |
 | [`fft-f64`](workloads/fft-f64/README.md) | Planned complex and real Fourier transforms with RustFFT and realfft |
 | [`dense-linalg-f64`](workloads/dense-linalg-f64/README.md) | Dense f64 products, factorizations and solves with faer |

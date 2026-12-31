@@ -1,36 +1,79 @@
-# Queries over a Parquet table
+# ClickBench on a shared Parquet file
 
-Run `bash hirsel-perf/run --rows clickbench` in a Linux x86-64 bundle with G++, GNU Make, curl,
-Python 3 and AVX2. Setup downloads the peer. Each row runs on one thread. The driver uses
-`hirsel.ai/parquet` at the content root in [its manifest](hirsel/hirsel.hdata).
+The portable rows `clickbench/q1` through `clickbench/q43` use the one-based query
+numbers in [ClickBench for DuckDB](https://github.com/ClickHouse/ClickBench/blob/6a24dbfc49a683e588ee3603e7fd02dc91509a69/duckdb/queries.sql).
+The [Hirsel driver](hirsel/main.hirsel) calls the public
+[`hirsel.ai/hits_bench` package](https://github.com/hirsel-lang/benchmarks/tree/main/clickbench)
+at the revision in [hirsel.lock](hirsel.lock). The [Makefile](Makefile) uses
+that revision for the DuckDB C++ peer too.
 
-A row is one query of [ClickBench](https://github.com/ClickHouse/ClickBench), by its number:
+## Run and profile
 
-| Row | Query |
-|---|---|
-| q1, q2 | Count all rows, and those with an advertising engine |
-| q3 | Two sums and a count |
-| q5, q6 | Count distinct users and distinct phrases |
-| q8, q13, q16 | Count by engine, phrase and user, in order of the count |
-| q20 | Find the rows of one user |
-| q21 | Count the addresses that contain `google` |
+On Linux x86-64 with AVX2, GNU Make, tar, g++, taskset and user-space perf
+counters, run a single query or the whole suite in a portable bundle.
 
-A unit is one query: opening the file, reading its footer, planning, decoding and writing the
-answer as text. One query runs before the clock starts, so the file is in the page cache.
+```sh
+bash hirsel-perf/run --prepare --rows clickbench/q21
+bash hirsel-perf/run --measure --rows clickbench/q21
+bash hirsel-perf/run --rows clickbench
+```
 
-## Peer
+Hirsel builds offline from this workspace's `vendor/`. On a cache miss the
+peer setup uses curl to fetch the [DuckDB 2.0.1 shared library](https://github.com/duckdb/duckdb/releases/tag/v2.0.1),
+the query file and the matching peer source. It checks [their SHA-256
+digests](sources.sha256) before using any input. For offline setup populate
+`$HOME/.cache/hirsel-bench-peers/clickbench/inputs/` on a connected host and
+copy that directory to the measurement host. To warm it from a checkout, run
+the following from the repository root.
 
-The peer is [DuckDB 1.4.3](https://github.com/duckdb/duckdb/releases/tag/v1.4.3) on one thread, the
-released library checked against [`duckdb.sha256`](duckdb.sha256). `peer.cpp` holds the SQL. Ties
-are ordered by the key, so every answer is unique.
+```sh
+W=$PWD/tools/perf/portable/workloads/clickbench
+scratch=$(mktemp -d)
+make -C "$scratch" -f "$W/Makefile" inputs
+```
 
-## Input
+To investigate one query outside the timed comparison, build the release
+driver in that scratch directory. Keep the executable and its debug data with
+the profile. Adjust the round count to capture a useful number of samples.
 
-`hirsel generate` writes 250,000 rows of five columns with Zstandard pages and 32,768 rows in a
-group. [`table.sha256`](table.sha256) pins the file.
+```sh
+hirsel build "$W/hirsel" --release --frozen --package-store "$W/vendor" \
+  --target-cpu x86-64-v3 --grant Args --grant Tasks --grant Clock \
+  --grant Stdout --dir "$scratch" -o "$scratch/hirsel"
+cd "$scratch"
+make -f "$W/Makefile" check
+hirsel prof exec ./hirsel --pmu cycles,instructions --out q21.hprof -- time 21 200
+hirsel prof top q21.hprof --event cycles
+```
 
-## Oracle
+## Input and measurement
 
-Setup compares every answer of both engines with [`answers.txt`](answers.txt), and each sample
-compares its answer again. The laws in [`hirsel/laws.hirsel`](hirsel/laws.hirsel) run the queries
-over small tables with hand-derived answers.
+The generated fixture has 250,000 rows, 28 columns and eight Zstandard row
+groups, with 32,768 rows per full group and seed zero. [table.sha256](table.sha256)
+pins the file. The rows measure a warm Parquet scan on one logical CPU. DuckDB
+uses a single thread and reads the same file through a view. Results describe
+this generated workload separately from the full ClickBench dataset and
+DuckDB's loaded-table leaderboard.
+
+Setup verifies the file and compares both engines' full answer streams with
+[answers.txt](answers.txt), produced by the pinned DuckDB peer. This also runs
+when selecting just one row. Each process runs one untimed query before opening
+the counter window. Inside the window each repeat executes the query, renders
+the result and checks it against that first answer. The runner checks each
+sample's answer and round count again, alternates engines, and reports time,
+instructions, cycles, branch misses and cache misses per query.
+
+[The consumer law](hirsel/laws.hirsel) checks the SHA-256 of all 43 canonical
+answer lines for each of three smaller fixtures. The `(rows, rows per group,
+seed)` tuples are `(0, 3, 0)`, `(1, 1, 0)` and `(1023, 17, 1000005)`. To
+reproduce a reference digest, write the corresponding `hits_bench` fixture and
+run `./peer answers FILE queries.sql | sha256sum`.
+
+## Reference terms
+
+The [ClickBench contributors](https://github.com/ClickHouse/ClickBench/tree/6a24dbfc49a683e588ee3603e7fd02dc91509a69)
+license the external query file under [CC BY-NC-SA 4.0](https://github.com/ClickHouse/ClickBench/blob/6a24dbfc49a683e588ee3603e7fd02dc91509a69/LICENSE).
+Respect those terms when using or redistributing it. The
+[public benchmark's reference notes](https://github.com/hirsel-lang/benchmarks/blob/main/clickbench/reference/NOTICE.md)
+explain exact sums and counts for averages, tie ordering and byte-preserving
+text output. DuckDB is [MIT licensed](https://github.com/duckdb/duckdb/blob/8d78114e90a53823803660bf821f6073ac87da8c/LICENSE).
