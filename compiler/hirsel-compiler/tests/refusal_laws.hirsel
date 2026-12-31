@@ -652,6 +652,107 @@ fn a_program_that_breaks_one_rule_gets_one_refusal_naming_it() {
     }
 }
 
+// One refusal from the check that walks stage bodies, or acceptance.
+fn stage_verdict(source: String) -> Result[check.Refusal, String] {
+    let raw = cbp_single_pkg_capture("pub fn main() -> Result[(), Exit] { Ok(()) }\n\(source)")
+    let input = result.unwrap(check.member_check_input(raw, ".", []))
+    let mut next = check.diagnostic_reads()
+    let Ok(mut m) = check.read_member(input, 1048576, check.source_reads(false), mut next) else {
+        return Error("read")
+    }
+    if list.len(m.faults) != 0 {
+        return Error("syntax")
+    }
+    let entry = result.unwrap(check.member_entry(input, m, true))
+    match check.check_entry(mut m, Some(entry)) {
+        Error(r) => Ok(r),
+        Ok(_) => Error("accepted"),
+    }
+}
+
+// A stage body is judged through every expression it evaluates, not only the forms the
+// first arms of the walk named. Each wrapper below is itself legal; the call or the
+// handle it hides is what CONC-14 refuses.
+@test
+fn a_stage_body_is_judged_through_every_expression_it_evaluates() {
+    let call = "code.callable(code.describe(one))()"
+    let head = "fn one() -> u64 { 1u64 }\nfn mapped() -> Result[u64, u64] { let r: Result[u64, u64] = Ok(1u64); Ok(r ?=> |_| \(call)) }\nfn step(take c: u64, key: u64, v: u64) -> (u64, Option[u64]) { (c, Some(v)) }\nfn wire(mut f: Flow, out: Into[u64]) { let _ = flow.stage(mut f, out, 1, bytes 0, steps 100, 0, code.describe(body)) }\n"
+    let open = "let (s, r): (Sender[u64], Receiver[u64]) = channel.new(1)"
+    let row = "type Row { n: u64 }\n"
+    let call_msg = "flow stage body may not call through a callable value"
+    let hold_msg = "flow stage body may not hold a resource or capability"
+    for (
+        inner,
+        message,
+    ) in [
+        ("loop limit \(call) { () }", clone(call_msg)),
+        ("loop limit 1 { let _ = \(call) }", clone(call_msg)),
+        ("while \(call) == 0u64 { break }", clone(call_msg)),
+        ("while true limit \(call) { break }", clone(call_msg)),
+        ("for _ in \(call) .. 2u64 { break }", clone(call_msg)),
+        ("let Ok(_) = (bound bytes \(call) { () }) else { return (0, None) }", clone(call_msg)),
+        ("let Ok(_) = (bound bytes 64 { \(call) }) else { return (0, None) }", clone(call_msg)),
+        ("let Ok(_) = (bound steps \(call) { () }) else { return (0, None) }", clone(call_msg)),
+        ("let Ok(_) = (bound steps 64 { \(call) }) else { return (0, None) }", clone(call_msg)),
+        ("let _ = region r { \(call) }", clone(call_msg)),
+        ("let base = Row(n: 1u64); let _ = take base with { n: \(call) }", clone(call_msg)),
+        ("let Ok(n) = mapped() else { return (0, None) }; let _ = n", clone(call_msg)),
+        ("let _ = \"\\(\(call))\"", clone(call_msg)),
+        ("let _ = [\(call); 1]", clone(call_msg)),
+        ("loop limit 1 { \(open); let _ = s; let _ = r }", clone(hold_msg)),
+        ("while true limit 1 { \(open); let _ = s; let _ = r; break }", clone(hold_msg)),
+        (
+            "let Ok(_) = (bound bytes 64 { \(open); let _ = s; let _ = r; () }) else { return (0, None) }",
+            clone(hold_msg),
+        ),
+        (
+            "let Ok(_) = (bound steps 64 { \(open); let _ = s; let _ = r; () }) else { return (0, None) }",
+            clone(hold_msg),
+        ),
+        ("let n = region g { \(open); let _ = s; let _ = r; 0u64 }; let _ = n", clone(hold_msg)),
+    ] {
+        let source = "\(row)\(head)fn body(take c: u64, key: u64, v: u64) -> (u64, Option[u64]) { \(inner); (c, Some(v)) }\n"
+        let Ok(found) = stage_verdict(source) else {
+            fail("\(inner): accepted")
+        }
+        let Some(why) = check.finding(found) else {
+            fail("\(inner): \(found.message)")
+        }
+        if why.rule != "CONC-14" || why.message != message {
+            fail("\(inner): \(why.rule) \(why.message)")
+        }
+    }
+    for inner in [
+        "loop limit 1 { let f = fn() -> u64 { 1u64 }; let _ = f }",
+        "loop limit 1 { let n = 0u64; let _ = n }",
+        "loop limit 1 { let _ = c + v }",
+    ] {
+        let source = "\(head)fn body(take c: u64, key: u64, v: u64) -> (u64, Option[u64]) { \(inner); (c, Some(v)) }\n"
+        match stage_verdict(source) {
+            Error(why) => if why != "accepted" {
+                fail("control \(inner): \(why)")
+            },
+            Ok(found) => fail("control \(inner): \(found.message)"),
+        }
+    }
+    let named = "\(head)fn pick() -> fn(take u64, u64, u64) -> (u64, Option[u64]) { step }\nfn body(take c: u64, key: u64, v: u64) -> (u64, Option[u64]) { (c, Some(v)) }\nfn wire_named(mut f: Flow, out: Into[u64]) { let _ = flow.stage(mut f, out, 1, bytes 0, steps 100, 0, pick()) }\n"
+    let Ok(found) = stage_verdict(named) else {
+        fail("named function: accepted")
+    }
+    let Some(why) = check.finding(found) else {
+        fail("named function: \(found.message)")
+    }
+    assert(why.rule == "CONC-14" && why.message == "stage body must be a static function")
+    let open_loop = "\(head)fn body(take c: u64, key: u64, v: u64) -> (u64, Option[u64]) { loop { let _ = \(call) }; (c, Some(v)) }\n"
+    let Ok(open_found) = stage_verdict(open_loop) else {
+        fail("unlimited loop: accepted")
+    }
+    let Some(open_why) = check.finding(open_found) else {
+        fail("unlimited loop: \(open_found.message)")
+    }
+    assert(open_why.rule == "CONC-14" && open_why.message == call_msg)
+}
+
 // A module that declares `List` gets core's list where it wrote its own name, or the reverse.
 @test
 fn a_refusal_between_a_type_and_the_core_type_it_hides_says_how_to_name_core_s() {
