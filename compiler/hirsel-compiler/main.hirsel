@@ -13,8 +13,14 @@ const MAX_REQUEST_BYTES: u64 = 134217728
 
 const MAX_HEADER_BYTES: u64 = 65536
 
+pub opaque type ParentCheck: key {
+    digest: Bytes,
+    with_tests: bool
+}
+
 pub type ResidentSession {
     sources: check.SourceReads,
+    parent: Option[ParentCheck],
     sem: check.Session,
     bun: bundle.Session,
     code: native.Session,
@@ -24,6 +30,7 @@ pub type ResidentSession {
 pub fn resident_session() -> ResidentSession {
     ResidentSession(
         sources: check.source_reads(true),
+        parent: None,
         sem: check.session(),
         bun: bundle.session(),
         code: native.session(),
@@ -279,13 +286,13 @@ fn unit_sources_digest(names: List[String], ends: List[u64], source: Bytes) -> B
     standalone.sha256_bytes(buf)
 }
 
-fn package_sources_digest(member: String, std_bytes: Bytes, capture: Bytes) -> Bytes {
+fn package_sources_digest(member: String, std_pin: Bytes, pin: Bytes) -> Bytes {
     let mut buf: Bytes = ir.empty_list()
     let mbytes = string.as_bytes(member)
     ir.put_word_le(mut buf, ir.narrow::[u64, u32](list.len(mbytes)))
     ir.extend(mut buf, mbytes)
-    ir.extend(mut buf, standalone.sha256_bytes(std_bytes))
-    ir.extend(mut buf, standalone.sha256_bytes(capture))
+    ir.extend(mut buf, std_pin)
+    ir.extend(mut buf, pin)
     standalone.sha256_bytes(buf)
 }
 
@@ -294,12 +301,13 @@ fn package_sources_digest(member: String, std_bytes: Bytes, capture: Bytes) -> B
 fn source_request(
     prior: check.SourceReads,
     mut next: check.SourceReads,
+    mut parent: Option[ParentCheck],
     mode: String,
     extra: List[String],
     take raw: Bytes,
 ) -> Result[SourceRequest, (u8, String)] {
     if !list.is_empty(extra) && extra[0] == "--package" {
-        return package_request(prior, mut next, mode, extra, raw)
+        return package_request(prior, mut next, mut parent, mode, extra, raw)
     }
     if mode == "test" {
         return Error((64, "test mode requires --package"))
@@ -535,9 +543,18 @@ fn test_options(
     Ok(())
 }
 
-fn check_parent(capture: Bytes, member: String, std_bytes: Bytes) -> Result[bool, (u8, String)] {
+fn check_parent(
+    mut saved: Option[ParentCheck],
+    digest: Bytes,
+    capture: Bytes,
+    member: String,
+    std_bytes: Bytes,
+) -> Result[bool, (u8, String)] {
+    if let Some(prior) = view saved && prior.digest == digest {
+        return Ok(prior.with_tests)
+    }
     let mut reads = check.source_reads(false)
-    if let Some(
+    let with_tests = if let Some(
         parent,
     ) = check.analysis_parent(mut reads, capture, member, std_bytes) ?=> |why| (65u8, ir.dup(why)) {
         let parsed = check.read_member(
@@ -552,9 +569,12 @@ fn check_parent(capture: Bytes, member: String, std_bytes: Bytes) -> Result[bool
         if let Error(r) = check.check_entry(mut production, Some(entry)) {
             return Error((65, module_refusal(production, capture, true, r)))
         }
-        return Ok(true)
+        true
+    } else {
+        false
     }
-    Ok(false)
+    saved = Some(ParentCheck(digest: ir.dup(digest), with_tests: with_tests))
+    Ok(with_tests)
 }
 
 fn package_entry(
@@ -600,6 +620,7 @@ fn package_entry(
 fn package_request(
     prior: check.SourceReads,
     mut next: check.SourceReads,
+    mut parent: Option[ParentCheck],
     mode: String,
     extra: List[String],
     raw: Bytes,
@@ -670,7 +691,7 @@ fn package_request(
         return Error((64, "expected check, standalone or test package request"))
     }
     let after_shell = start
-    if supplied {
+    let std_pin = if supplied {
         let Some(n) = parse_u64(extra[4], MAX_REQUEST_BYTES) else {
             return Error((64, "invalid std size"))
         }
@@ -684,14 +705,23 @@ fn package_request(
         if standalone.sha256_bytes(ir.slice_list(raw, after_shell, start)) != hash {
             return Error((65, "std capture digest mismatch"))
         }
+        hash
+    } else {
+        standalone.sha256_bytes([])
     }
     let capture = ir.slice_list(raw, start, list.len(raw))
     if standalone.sha256_bytes(capture) != pin {
         return Error((65, "capture digest mismatch"))
     }
     let std_bytes = ir.slice_list(raw, after_shell, start)
+    let sources_digest: Bytes = if mode == "check" || !list.is_empty(evidence_defs) {
+        package_sources_digest(extra[1], std_pin, pin)
+    } else {
+        ir.empty_list()
+    }
     let with_tests = mode == "test"
-        || mode == "check" && check_parent(capture, extra[1], std_bytes)?
+        || mode == "check"
+            && check_parent(mut parent, sources_digest, capture, extra[1], std_bytes)?
     // Std discovery shares the request's read: it hands the units it lexes to read_member.
     let input = check.member_request_input(
         prior,
@@ -727,11 +757,6 @@ fn package_request(
         take fixtures,
     )?
     let check.MemberInput(units: take units, dirs: take dirs, net: take net, ..) = take input
-    let sources_digest: Bytes = if list.is_empty(evidence_defs) {
-        ir.empty_list()
-    } else {
-        package_sources_digest(extra[1], std_bytes, capture)
-    }
     Ok(SourceRequest(
         selected: Some(entry),
         module: take m,
@@ -1832,7 +1857,8 @@ fn handle_source(
         first = 3
     }
     let args = ir.slice_list(extra, first, list.len(extra))
-    let mut req = match source_request(rs.sources, mut next, mode, args, take raw) {
+    let mut parent = ir.dup(rs.parent)
+    let mut req = match source_request(rs.sources, mut next, mut parent, mode, args, take raw) {
         Ok(take r) => r,
         Error((status, why)) => {
             return Reply(
@@ -1872,6 +1898,7 @@ fn handle_source(
     }
     if instances {
         let report = instance_report(req.module, c, root, count)
+        rs.parent = take parent
         check.commit_reads(mut rs.sources, take next)
         return Reply(
             status: 0,
@@ -1930,6 +1957,7 @@ fn handle_source(
             }
         }
     }
+    rs.parent = take parent
     check.commit_reads(mut rs.sources, take next)
     Reply(
         status: 0,
@@ -2497,9 +2525,11 @@ pub fn compile_once(
         (native.empty_members(), [], take raw)
     }
     let mut next = check.source_reads(false)
+    let mut parent: Option[ParentCheck] = None
     let mut req = source_request(
         check.source_reads(false),
         mut next,
+        mut parent,
         mode,
         cache_args.rest,
         take payload,
