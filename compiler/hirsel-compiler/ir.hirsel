@@ -317,13 +317,14 @@ pub fn value_name(v: ValueId) -> u64 noalloc {
     int.widen(v.id)
 }
 
-pub fn address_name(b: Body, a: AddressId) -> u64 noalloc {
-    int.widen(b.values) + int.widen(a.id)
+// Both sums fit in 33 bits even when the row is invalid.
+pub fn address_name(b: Body, a: AddressId) -> u64 nofail {
+    int.wrapping_add(int.widen(b.values), int.widen(a.id))
 }
 
 // The end of a range, which a loaded body keeps within its pool.
-pub fn end(r: Range) -> u64 noalloc {
-    int.widen(r.start) + int.widen(r.len)
+pub fn end(r: Range) -> u64 nofail {
+    int.wrapping_add(int.widen(r.start), int.widen(r.len))
 }
 
 pub fn param(b: Body, block: u64, i: u64) -> ValueId noalloc {
@@ -333,10 +334,7 @@ pub fn param(b: Body, block: u64, i: u64) -> ValueId noalloc {
 // The block an instruction's failure continues in.
 pub fn fail_of(b: Body, inst: Inst) -> Option[BlockId] noalloc {
     match view inst {
-        Binary(fail: f, ..) => f,
-        Place(fail: f, ..) => f,
-        Drop(fail: f, ..) => f,
-        Tick(fail: f, ..) => f,
+        Binary(fail: f, ..) | Place(fail: f, ..) | Drop(fail: f, ..) | Tick(fail: f, ..) => f,
         Call(call: c) => b.calls[int.widen(c.id)].fail,
         Const(..) | Literal(..) | Compare(..) | Read(..) | Locate(..) | Store(..) => None,
     }
@@ -825,7 +823,7 @@ pub type Invalid: key {
     reason: String,
 }
 
-pub fn invalid(phase: Phase, table: String, row: u64, reason: String) -> Invalid {
+pub cold fn invalid(phase: Phase, table: String, row: u64, reason: String) -> Invalid {
     Invalid(phase, table: dup(table), row, reason: dup(reason))
 }
 
@@ -845,53 +843,59 @@ pub fn diagnostic(take fault: Invalid) -> String {
     )
 }
 
-// Both lowering and evidence export require located, completely assembled IR.
-// Check the rows before following references, including on the no-rewrite path.
-fn inline_row(b: Body, site: u32) -> bool noalloc {
-    list.is_empty(b.inlined) || int.widen::[u32, u64](site) >> INLINE_SITE <= list.len(b.inlined)
+fn last_inline_site(rows: u64) -> u64 noalloc {
+    let last: u64 = int.widen(int.U32_MAX)
+    if rows == 0 || rows >= last >> INLINE_SITE {
+        return last
+    }
+    ((rows + 1) << INLINE_SITE) - 1
 }
 
+cold fn invalid_instruction(phase: Phase, i: u64) -> Result[(), Invalid] {
+    Error(invalid(phase, "insts", i, "invalid operand, result or failure target"))
+}
+
+// Both lowering and evidence export require located, completely assembled IR.
+// Check the rows before following references, including on the no-rewrite path.
 pub fn validate(b: Body, phase: Phase) -> Result[(), Invalid] {
     let blocks = list.len(b.blocks)
     let insts = list.len(b.insts)
     if blocks == 0 || list.len(b.origins) != insts || list.len(b.raises) != blocks {
         return Error(invalid(phase, "body", 0, "missing entry or misaligned origins/raises"))
     }
-    let addrs = list.len(b.addresses)
-    let steps = list.len(b.steps)
-    let calls = list.len(b.calls)
-    let edges = list.len(b.edges)
-    let arms = list.len(b.arms)
-    let pool = list.len(b.pool)
-    let args = list.len(b.args)
-    let spell = string.byte_len(b.spelling)
-    let sites = list.len(b.sites)
-    let vals = b.values
     // A task body numbers its sites from `task_base` in the program's task-site table.
-    let local = b.task_base == 0
-    if local || !list.is_empty(b.inlined) {
+    let rows = list.len(b.inlined)
+    if b.task_base == 0 || rows != 0 {
+        let last = last_inline_site(rows)
+        let sites = if b.task_base == 0 {
+            list.len(b.sites)
+        } else {
+            last
+        }
+        let last_written = (last << 1) | 1
         for i in 0u64 .. list.len(b.origins) {
-            let o = b.origins[i]
-            if local && int.widen(o.site) > sites
-                || !local && !inline_row(b, o.site)
-                || !inline_row(b, written_at(o)) {
+            let o = view b.origins[i]
+            if int.widen(o.site) > sites || int.widen(o.written) > last_written {
                 return Error(invalid(phase, "origins", i, "unknown instruction site"))
             }
         }
         for i in 0u64 .. list.len(b.raises) {
-            let r = b.raises[i]
-            if local && int.widen(r) > sites || !local && !inline_row(b, r) {
+            if int.widen(b.raises[i]) > sites {
                 return Error(invalid(phase, "raises", i, "unknown raise site"))
             }
         }
     }
-    for i in 0u64 .. list.len(b.pool) {
+    let vals = b.values
+    let pool = list.len(b.pool)
+    for i in 0u64 .. pool {
         let v = b.pool[i]
         if v.id >= vals {
             return Error(invalid(phase, "pool", i, "value outside namespace"))
         }
     }
-    for i in 0u64 .. list.len(b.args) {
+    let addrs = list.len(b.addresses)
+    let args = list.len(b.args)
+    for i in 0u64 .. args {
         let a = b.args[i]
         let ok = match a {
             ByValue(v) => v.id < vals,
@@ -901,8 +905,9 @@ pub fn validate(b: Body, phase: Phase) -> Result[(), Invalid] {
             return Error(invalid(phase, "args", i, "argument outside namespace"))
         }
     }
-    for i in 0u64 .. list.len(b.addresses) {
-        let row = b.addresses[i]
+    let steps = list.len(b.steps)
+    for i in 0u64 .. addrs {
+        let row = view b.addresses[i]
         let base_ok = match row.base {
             SlotBase(_) | FunctionBase(_) | DataBase(_) | StackBase | ContextBase => true,
             ValueBase(v) => v.id < vals,
@@ -912,9 +917,8 @@ pub fn validate(b: Body, phase: Phase) -> Result[(), Invalid] {
             return Error(invalid(phase, "addresses", i, "invalid address base or step range"))
         }
     }
-    for i in 0u64 .. list.len(b.steps) {
-        let s = b.steps[i]
-        let ok = match s {
+    for i in 0u64 .. steps {
+        let ok = match view b.steps[i] {
             Index(v) | Element(v) | Byte(v) => v.id < vals,
             Field(_) | Deref => true,
             Lane(width: w, ..) => w == 1 || w == 2 || w == 4 || w == 8,
@@ -923,9 +927,10 @@ pub fn validate(b: Body, phase: Phase) -> Result[(), Invalid] {
             return Error(invalid(phase, "steps", i, "invalid operand or scalar width"))
         }
     }
+    let edges = list.len(b.edges)
     let mut check_transfers = false
-    for i in 0u64 .. list.len(b.edges) {
-        let e = b.edges[i]
+    for i in 0u64 .. edges {
+        let e = view b.edges[i]
         if int.widen(e.target.id) >= blocks || end(e.args) > pool {
             return Error(invalid(phase, "edges", i, "invalid target or argument range"))
         }
@@ -937,14 +942,17 @@ pub fn validate(b: Body, phase: Phase) -> Result[(), Invalid] {
             check_transfers = true
         }
     }
-    for i in 0u64 .. list.len(b.arms) {
+    let arms = list.len(b.arms)
+    for i in 0u64 .. arms {
         let arm = b.arms[i]
         if int.widen(arm.edge.id) >= edges {
             return Error(invalid(phase, "arms", i, "invalid switch edge"))
         }
     }
-    for i in 0u64 .. list.len(b.calls) {
-        let row = b.calls[i]
+    let calls = list.len(b.calls)
+    let spell = string.byte_len(b.spelling)
+    for i in 0u64 .. calls {
+        let row = view b.calls[i]
         let callee_ok = match row.callee {
             Indirect(v) => v.id < vals,
             Closure(x) => int.widen(x.id) < addrs,
@@ -963,52 +971,68 @@ pub fn validate(b: Body, phase: Phase) -> Result[(), Invalid] {
             ))
         }
     }
-    for i in 0u64 .. list.len(b.insts) {
-        let mut target: Option[BlockId] = None
-        let ok = match view b.insts[i] {
-            Const(result: r, ..) | Literal(result: r, ..) => r.id < vals,
+    for i in 0u64 .. insts {
+        let target = match view b.insts[i] {
+            Const(result: r, ..) | Literal(result: r, ..) => {
+                if r.id >= vals {
+                    return invalid_instruction(phase, i)
+                }
+                continue
+            }
             Binary(result: r, left: l, right: x, fail: f, ..) => {
-                target = f
-                r.id < vals && l.id < vals && x.id < vals
+                if r.id >= vals || l.id >= vals || x.id >= vals {
+                    return invalid_instruction(phase, i)
+                }
+                f
             }
-            Compare(result: r, left: l, right: x, ..) => r.id < vals && l.id < vals && x.id < vals,
+            Compare(result: r, left: l, right: x, ..) => {
+                if r.id >= vals || l.id >= vals || x.id >= vals {
+                    return invalid_instruction(phase, i)
+                }
+                continue
+            }
             Place(address: a, fail: f) | Drop(address: a, fail: f) => {
-                target = f
-                int.widen(a.id) < addrs
+                if int.widen(a.id) >= addrs {
+                    return invalid_instruction(phase, i)
+                }
+                f
             }
-            Read(result: r, address: a) | Locate(result: r, address: a) => {
-                r.id < vals && int.widen(a.id) < addrs
+            Read(result: v, address: a)
+                | Locate(result: v, address: a)
+                | Store(address: a, value: v) => {
+                if v.id >= vals || int.widen(a.id) >= addrs {
+                    return invalid_instruction(phase, i)
+                }
+                continue
             }
-            Store(address: a, value: v) => int.widen(a.id) < addrs && v.id < vals,
-            Tick(fail: f, ..) => {
-                target = f
-                true
-            }
+            Tick(fail: f, ..) => f,
             Call(call: id) => {
                 let call: u64 = int.widen(id.id)
-                if call < calls {
-                    target = b.calls[call].fail
+                if call >= calls {
+                    return invalid_instruction(phase, i)
                 }
-                call < calls
+                b.calls[call].fail
             }
         }
-        if !ok || !opt_blk_ok(target, blocks) {
-            return Error(invalid(phase, "insts", i, "invalid operand, result or failure target"))
-        }
-        if let Some(f) = target && b.blocks[int.widen(f.id)].params.len != 0 {
-            return Error(invalid(phase, "insts", i, "failure target requires arguments"))
+        if let Some(f) = target {
+            let block: u64 = int.widen(f.id)
+            if block >= blocks {
+                return invalid_instruction(phase, i)
+            }
+            if b.blocks[block].params.len != 0 {
+                return Error(invalid(phase, "insts", i, "failure target requires arguments"))
+            }
         }
     }
     let mut cursor = 0u64
-    for i in 0u64 .. list.len(b.blocks) {
-        let blk = b.blocks[i]
-        if int.widen(blk.insts.start) != cursor
-            || end(blk.params) > pool
-            || end(blk.insts) > insts {
+    for i in 0u64 .. blocks {
+        let blk = view b.blocks[i]
+        let next = end(blk.insts)
+        if int.widen(blk.insts.start) != cursor || end(blk.params) > pool || next > insts {
             return Error(invalid(phase, "blocks", i, "invalid parameter or instruction range"))
         }
-        cursor = end(blk.insts)
-        let ok = match blk.term {
+        cursor = next
+        let ok = match view blk.term {
             Jump(e) => int.widen(e.id) < edges,
             Branch(condition: cond, yes: y, no: n) => {
                 cond.id < vals && int.widen(y.id) < edges && int.widen(n.id) < edges

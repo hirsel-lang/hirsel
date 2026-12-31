@@ -1479,18 +1479,20 @@ fn pr_locates(b: ir.Body) -> bool {
 // Names a word reached through a slot's address as the slot it is, so that the address is no
 // longer taken where nothing else reads it. A field `n` words up lies `n` slots below.
 fn pr_direct(mut w: ir.Body, f: PrFlow, exits: List[u64]) -> bool {
-    if !pr_locates(w) || !pr_direct_fields(mut w, f) {
+    if !pr_locates(w) {
+        return false
+    }
+    let Some((valid, take mut uses)) = pr_direct_fields(mut w, f) else {
         return false
     }
     if pr_has_join_params(w) {
         // A joined address nothing reads any more must not keep its slot in the frame.
-        let mut uses: List[u64] = ir.empty_list()
-        let _ = pr_trim_into(mut w, mut uses, false, exits)
+        let _ = pr_trim_into(mut w, mut uses, valid, exits)
     }
     true
 }
 
-fn pr_direct_fields(mut w: ir.Body, f: PrFlow) -> bool {
+fn pr_direct_fields(mut w: ir.Body, f: PrFlow) -> Option[(bool, List[u64])] {
     // Keep a vector's adjacent fields on one base until whole_vectors has
     // paired them. Splitting them here creates long-lived scalar temporaries.
     let mut packets: List[bool] = []
@@ -1606,7 +1608,7 @@ fn pr_direct_fields(mut w: ir.Body, f: PrFlow) -> bool {
         }
     }
     if !changed {
-        return false
+        return None
     }
     let mut uses = pr_uses(w)
     let mut gone: List[bool] = ir.empty_list()
@@ -1619,9 +1621,12 @@ fn pr_direct_fields(mut w: ir.Body, f: PrFlow) -> bool {
         while k > int.widen(r.start) {
             k -= 1
             match view w.insts[k] {
-                ir.Locate(result: r, ..) => {
+                ir.Locate(result: r, address: a) => {
                     let v = ir.value_name(r)
-                    gone[k] = top[v] < PR_CONSTANT && uses[v] == 0
+                    if !gone[k] && top[v] < PR_CONSTANT && uses[v] == 0 {
+                        gone[k] = true
+                        uses[ir.address_name(w, a)] -= 1
+                    }
                 }
                 ir.Binary(result: r, left: l, right: x, fail: None, ..) => {
                     let v = ir.value_name(r)
@@ -1645,8 +1650,9 @@ fn pr_direct_fields(mut w: ir.Body, f: PrFlow) -> bool {
             }
         }
     }
+    let valid = pr_full_ranges(w)
     pr_remove(mut w, ir.empty_list(), gone)
-    true
+    Some((valid, take uses))
 }
 
 fn pr_slot_base(b: ir.Body, a: ir.AddressId) -> u64 {
@@ -1929,6 +1935,9 @@ fn pr_arrive(
 
 // Names each cold block's parameter after the one value every way in finds in its slot.
 fn pr_arrived(came: PrArrived, base: u64, mut to: List[u64]) -> bool {
+    if list.is_empty(came.values) {
+        return false
+    }
     let mut one: List[u64] = ir.empty_list()
     let mut many: List[bool] = ir.empty_list()
     ir.fill(mut one, list.len(came.last), PR_NONE)
@@ -2039,7 +2048,7 @@ fn pr_promote(mut w: ir.Body, f: PrFlow, mut refused: List[u64]) -> (bool, bool)
             refused[s] = marks[s]
         }
     }
-    if unused && !moved {
+    if unused && !moved && (w.packed.len != 0 || !pr_full_ranges(w)) {
         // A run that takes no word out still leaves the blocks in order.
         let mut gone: List[bool] = ir.empty_list()
         ir.fill(mut gone, list.len(w.insts), false)
@@ -2133,17 +2142,6 @@ fn pr_promote_slots(
                     list.push(mut pending, p)
                 }
             }
-        }
-    }
-    let mut edge_preds: List[u64] = ir.empty_list()
-    let mut only: List[u64] = ir.empty_list()
-    ir.fill(mut edge_preds, n, 0)
-    ir.fill(mut only, n, PR_NONE)
-    for e in 0u64 .. list.len(w.edges) {
-        if f.src[e] != PR_NONE {
-            let t: u64 = int.widen(w.edges[e].target.id)
-            edge_preds[t] += 1
-            only[t] = f.src[e]
         }
     }
     // A failure passes no arguments. A slot can still leave memory when every way into the block
@@ -2247,7 +2245,6 @@ fn pr_promote_slots(
                         if list.is_empty(cold) {
                             let nv: u64 = int.widen(w.values)
                             ir.fill(mut def_blk, nv, PR_NONE)
-                            let mut used_tmp: List[u64] = ir.empty_list()
                             let mut made_tmp: List[u64] = ir.empty_list()
                             for b_idx in 0u64 .. n {
                                 let ps = w.blocks[b_idx].params
@@ -2256,9 +2253,8 @@ fn pr_promote_slots(
                                 }
                                 for k in int.widen(w.blocks[b_idx].insts.start)
                                     .. ir.end(w.blocks[b_idx].insts) {
-                                    ir.clear(mut used_tmp)
                                     ir.clear(mut made_tmp)
-                                    ir.operands(w, w.insts[k], mut used_tmp, mut made_tmp)
+                                    add_word_defs(w, w.insts[k], mut made_tmp)
                                     for dv in made_tmp {
                                         if dv < nv {
                                             def_blk[dv] = b_idx
@@ -2299,8 +2295,11 @@ fn pr_promote_slots(
     // those slots at each join instead of a second blocks-by-slots table.
     let mut param: List[u64] = []
     let mut joins: List[(u64, u64)] = []
+    let mut active: List[u64] = []
     let mut came = PrArrived(values: [], last: [])
-    list.fill(mut joins, n, (0, 0))
+    if m != 0 {
+        list.fill(mut joins, n, (0, 0))
+    }
     let mut exit: List[u64] = ir.empty_list()
     let mut here: List[u64] = ir.empty_list()
     ir.fill(mut here, list.len(slots) - m, PR_NONE)
@@ -2309,37 +2308,45 @@ fn pr_promote_slots(
     while !settled {
         settled = true
         ir.clear(mut param)
+        ir.clear(mut active)
         ir.clear(mut exit)
         ir.fill(mut exit, n * m, PR_NONE)
         ir.clear(mut to)
-        for t in f.order {
-            if t == 0 || edge_preds[t] < 2 && (list.is_empty(cold) || !cold[t]) {
-                continue
-            }
-            let start = list.len(param)
-            for j in 0u64 .. words {
-                let mut bits = live[t * words + j]
-                while bits != 0 {
-                    let c = (j << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
-                    let s = old[c]
-                    if good[s] {
-                        let c = cand[s]
-                        exit[t * m + c] = base + list.len(param)
-                        list.push(mut param, c)
+        if m != 0 {
+            for t in f.order {
+                if t == 0 || list.len(f.preds[t]) < 2 && (list.is_empty(cold) || !cold[t]) {
+                    continue
+                }
+                let start = list.len(param)
+                for j in 0u64 .. words {
+                    let mut bits = live[t * words + j]
+                    while bits != 0 {
+                        let c = (j << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
+                        let s = old[c]
+                        if good[s] {
+                            let c = cand[s]
+                            exit[t * m + c] = base + list.len(param)
+                            list.push(mut param, c)
+                        }
+                        bits = bits & (bits - 1)
                     }
-                    bits = bits & (bits - 1)
+                }
+                joins[t] = (start, list.len(param))
+                if start != list.len(param) {
+                    list.push(mut active, t)
                 }
             }
-            joins[t] = (start, list.len(param))
         }
         pr_grow(mut to, base + list.len(param))
         ir.clear(mut came.values)
-        ir.clear(mut came.last)
-        ir.fill(mut came.last, list.len(param), PR_NONE)
+        if !list.is_empty(cold) {
+            ir.clear(mut came.last)
+            ir.fill(mut came.last, list.len(param), PR_NONE)
+        }
         for t in f.order {
             let row = t * m
-            if edge_preds[t] == 1 && !f.exc[t] {
-                list.copy_within(mut exit, only[t] * m, row, m)
+            if m != 0 && !f.exc[t] && list.len(f.preds[t]) == 1 {
+                list.copy_within(mut exit, f.preds[t][0] * m, row, m)
             }
             for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
                 if !list.is_empty(cold) {
@@ -2402,6 +2409,9 @@ fn pr_promote_slots(
                 }
             }
         }
+        if list.is_empty(active) {
+            continue
+        }
         for e in 0u64 .. list.len(w.edges) {
             if f.src[e] == PR_NONE {
                 continue
@@ -2426,7 +2436,7 @@ fn pr_promote_slots(
         let mut trivial = true
         while trivial {
             trivial = false
-            for t in f.order {
+            for t in active {
                 if !list.is_empty(cold) && cold[t] {
                     continue
                 }
@@ -2460,7 +2470,7 @@ fn pr_promote_slots(
                 trivial = true
             }
         }
-        for t in f.order {
+        for t in active {
             if list.is_empty(cold) || !cold[t] {
                 continue
             }
@@ -2487,54 +2497,66 @@ fn pr_promote_slots(
     if !any {
         return false
     }
-    let mut kept: List[List[u64]] = list.with_capacity(n)
-    for t in 0u64 .. n {
-        let mut ps: List[u64] = ir.empty_list()
+    // Reuse the join spans for the parameters surviving the fixed point.
+    let mut kept: List[u64] = []
+    let mut top = base
+    for t in active {
         let (start, end) = joins[t]
+        let at = list.len(kept)
         for j in start .. end {
             let p = base + j
             if pr_resolve(to, p) == p {
-                list.push(mut ps, j)
+                list.push(mut kept, j)
+                top = p + 1
             }
         }
-        list.push(mut kept, take ps)
+        joins[t] = (at, list.len(kept))
     }
-    for e in 0u64 .. list.len(w.edges) {
-        if f.src[e] == PR_NONE {
-            continue
+    if !list.is_empty(kept) {
+        for e in 0u64 .. list.len(w.edges) {
+            if f.src[e] == PR_NONE {
+                continue
+            }
+            let t: u64 = int.widen(w.edges[e].target.id)
+            let (first, last) = joins[t]
+            if first == last {
+                continue
+            }
+            let old = w.edges[e].args
+            let start = list.len(w.pool)
+            for i in int.widen(old.start) .. ir.end(old) {
+                let v = w.pool[i]
+                list.push(mut w.pool, v)
+            }
+            for i in first .. last {
+                let j = kept[i]
+                let v = pr_resolve(to, exit[f.src[e] * m + param[j]])
+                list.push(mut w.pool, ir.ValueId(id: ir.narrow(v)))
+            }
+            w.edges[e]
+                .args = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start))
         }
-        let t: u64 = int.widen(w.edges[e].target.id)
-        if list.is_empty(kept[t]) {
-            continue
+        for t in 0u64 .. n {
+            let (first, last) = joins[t]
+            if first == last {
+                continue
+            }
+            let old = w.blocks[t].params
+            let start = list.len(w.pool)
+            for i in int.widen(old.start) .. ir.end(old) {
+                let v = w.pool[i]
+                list.push(mut w.pool, v)
+            }
+            for i in first .. last {
+                let j = kept[i]
+                list.push(mut w.pool, ir.ValueId(id: ir.narrow(base + j)))
+            }
+            w.blocks[t]
+                .params = ir.Range(
+                start: ir.narrow(start),
+                len: ir.narrow(list.len(w.pool) - start),
+            )
         }
-        let old = w.edges[e].args
-        let start = list.len(w.pool)
-        for i in int.widen(old.start) .. ir.end(old) {
-            let v = w.pool[i]
-            list.push(mut w.pool, v)
-        }
-        for j in kept[t] {
-            let v = pr_resolve(to, exit[f.src[e] * m + param[j]])
-            list.push(mut w.pool, ir.ValueId(id: ir.narrow(v)))
-        }
-        w.edges[e]
-            .args = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start))
-    }
-    for t in 0u64 .. n {
-        if list.is_empty(kept[t]) {
-            continue
-        }
-        let old = w.blocks[t].params
-        let start = list.len(w.pool)
-        for i in int.widen(old.start) .. ir.end(old) {
-            let v = w.pool[i]
-            list.push(mut w.pool, v)
-        }
-        for j in kept[t] {
-            list.push(mut w.pool, ir.ValueId(id: ir.narrow(base + j)))
-        }
-        w.blocks[t]
-            .params = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start))
     }
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, list.len(w.insts), false)
@@ -2542,14 +2564,6 @@ fn pr_promote_slots(
         let s = pr_slot(w, slot_of, w.insts[k])
         if s != PR_NONE && cand[s] != PR_NONE && good[s] {
             gone[k] = true
-        }
-    }
-    let mut top = base
-    for t in 0u64 .. n {
-        for j in kept[t] {
-            if base + j + 1 > top {
-                top = base + j + 1
-            }
         }
     }
     w.values = ir.narrow(top)
@@ -2570,6 +2584,19 @@ fn pr_v(to: List[u64], v: ir.ValueId) -> ir.ValueId {
 // write can reach a later block's input.
 fn pr_compact(mut w: ir.Body, gone: List[bool]) -> bool {
     pr_compact_into(mut w, [], gone)
+}
+
+// A count over the instruction table survives removal of known uses only
+// when rebuilding in block order neither discards gaps nor repeats rows.
+fn pr_full_ranges(w: ir.Body) -> bool {
+    let mut next = 0u64
+    for blk in view w.blocks {
+        if int.widen(blk.insts.start) != next {
+            return false
+        }
+        next = ir.end(blk.insts)
+    }
+    next == list.len(w.insts) && next == list.len(w.origins)
 }
 
 fn pr_compact_into(mut w: ir.Body, to: List[u64], gone: List[bool]) -> bool {
@@ -3298,20 +3325,34 @@ fn pr_leak_on(b: ir.Body, top: List[u64], e: ir.EdgeId) -> u64 {
     most
 }
 
-// One past the highest slot whose address can be known at each block's entry. What a failure
-// continues in counts as knowing them all, since no edge passes it values.
-fn pr_leaked(b: ir.Body, f: PrFlow, top: List[u64], n: u64) -> List[u64] {
+// One past the highest slot exposed by each instruction and terminator, and
+// the corresponding bound already known on entry to each reachable block.
+type PrLeaks {
+    insts: List[u64],
+    ends: List[u64],
+    known: List[u64]
+}
+
+fn pr_leaked(b: ir.Body, f: PrFlow, top: List[u64], n: u64) -> PrLeaks {
     let blocks = list.len(b.blocks)
     let mut own: List[u64] = []
     let mut known: List[u64] = []
+    let mut insts: List[u64] = []
+    let mut ends: List[u64] = []
     ir.fill(mut own, blocks, 0)
     ir.fill(mut known, blocks, 0)
+    ir.fill(mut insts, list.len(b.insts), 0)
+    ir.fill(mut ends, blocks, 0)
     for t in f.order {
         let mut most = pr_leak_end(b, top, t)
+        ends[t] = most
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            most = order.max(most, pr_leak(b, top, b.insts[i]))
+            let leak = pr_leak(b, top, b.insts[i])
+            insts[i] = leak
+            most = order.max(most, leak)
         }
         own[t] = most
+        // A failure passes no values to its continuation.
         if f.exc[t] {
             known[t] = n
         }
@@ -3330,20 +3371,15 @@ fn pr_leaked(b: ir.Body, f: PrFlow, top: List[u64], n: u64) -> List[u64] {
             }
         }
     }
-    known
+    PrLeaks(insts: take insts, ends: take ends, known: take known)
 }
 
 // How many loops each block is in.
 fn pr_depths(f: PrFlow, blocks: u64) -> List[u64] {
     let mut depth: List[u64] = []
-    let mut place: List[u64] = []
     let mut seen: List[u64] = []
     ir.fill(mut depth, blocks, 0)
-    ir.fill(mut place, blocks, PR_NONE)
     ir.fill(mut seen, blocks, PR_NONE)
-    for i in 0u64 .. list.len(f.order) {
-        place[f.order[i]] = i
-    }
     for h in f.order {
         if !f.headers[h] {
             continue
@@ -3352,7 +3388,7 @@ fn pr_depths(f: PrFlow, blocks: u64) -> List[u64] {
         seen[h] = h
         depth[h] += 1
         for p in f.preds[h] {
-            if place[p] != PR_NONE && place[p] >= place[h] && seen[p] != h {
+            if f.rank[p] >= f.rank[h] && seen[p] != h {
                 seen[p] = h
                 list.push(mut open, p)
             }
@@ -3360,7 +3396,7 @@ fn pr_depths(f: PrFlow, blocks: u64) -> List[u64] {
         while let Some(t) = list.pop(mut open) {
             depth[t] += 1
             for p in f.preds[t] {
-                if place[p] > place[h] && place[p] != PR_NONE && seen[p] != h {
+                if f.rank[p] > f.rank[h] && seen[p] != h {
                     seen[p] = h
                     list.push(mut open, p)
                 }
@@ -3370,14 +3406,10 @@ fn pr_depths(f: PrFlow, blocks: u64) -> List[u64] {
     depth
 }
 
-// What `pr_part` knows of a body: the slots it looks at, the slot each address names whole, one
-// past the highest slot each value is the address of, the same of what is known at each block,
-// and what each block costs to run.
 type PrParted {
     slots: List[u64],
     bit_of: List[u64],
-    top: List[u64],
-    known: List[u64],
+    leaks: PrLeaks,
     cost: List[u64]
 }
 
@@ -3426,7 +3458,7 @@ fn pr_memory_live(b: ir.Body, f: PrFlow, p: PrParted) -> List[u64] {
         while i > 0 {
             i -= 1
             let t = f.order[i]
-            let mut now = pr_between(p, 0, pr_leak_end(b, p.top, t))
+            let mut now = pr_between(p, 0, p.leaks.ends[t])
             for s in f.succs[t] {
                 now = now | live[s]
             }
@@ -3443,7 +3475,7 @@ fn pr_memory_live(b: ir.Body, f: PrFlow, p: PrParted) -> List[u64] {
                 } else {
                     now = now | bit
                 }
-                let leak = pr_leak(b, p.top, inst)
+                let leak = p.leaks.insts[k]
                 if leak != 0 {
                     now = now | pr_between(p, 0, leak)
                 }
@@ -3465,7 +3497,8 @@ fn pr_memory_live(b: ir.Body, f: PrFlow, p: PrParted) -> List[u64] {
 type PrFlushes {
     insts: List[u64],
     ends: List[u64],
-    edges: List[u64]
+    // Only edges that may need a write-back, in original edge order.
+    edges: List[(u64, u64)]
 }
 
 fn pr_flushes(b: ir.Body, f: PrFlow, p: PrParted) -> PrFlushes {
@@ -3473,13 +3506,12 @@ fn pr_flushes(b: ir.Body, f: PrFlow, p: PrParted) -> PrFlushes {
     let mut out = PrFlushes(insts: [], ends: [], edges: [])
     ir.fill(mut out.insts, list.len(b.insts), 0)
     ir.fill(mut out.ends, list.len(b.blocks), 0)
-    ir.fill(mut out.edges, list.len(b.edges), 0)
-    let mut last = clone(p.known)
+    let mut last = clone(p.leaks.known)
     for t in f.order {
-        let mut known = p.known[t]
+        let mut known = p.leaks.known[t]
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let inst = b.insts[k]
-            let next = order.max(known, pr_leak(b, p.top, inst))
+            let next = order.max(known, p.leaks.insts[k])
             let mut due = pr_between(p, known, next)
             if let Some(to) = ir.fail_of(b, inst) {
                 due = due | live[int.widen(to.id)] & pr_between(p, known, PR_NONE)
@@ -3487,7 +3519,7 @@ fn pr_flushes(b: ir.Body, f: PrFlow, p: PrParted) -> PrFlushes {
             out.insts[k] = due
             known = next
         }
-        let next = order.max(known, pr_leak_end(b, p.top, t))
+        let next = order.max(known, p.leaks.ends[t])
         let mut due = pr_between(p, known, next)
         if let ir.Raise(cleanup: Some(to), ..) = b.blocks[t].term {
             due = due | live[int.widen(to.id)] & pr_between(p, known, PR_NONE)
@@ -3501,11 +3533,11 @@ fn pr_flushes(b: ir.Body, f: PrFlow, p: PrParted) -> PrFlushes {
             continue
         }
         let to: u64 = int.widen(b.edges[e].target.id)
-        let due = pr_between(p, last[from], p.known[to]) & live[to]
+        let due = pr_between(p, last[from], p.leaks.known[to]) & live[to]
         if let ir.Jump(_) = b.blocks[from].term {
             out.ends[from] = out.ends[from] | due
-        } else {
-            out.edges[e] = due
+        } else if due != 0 {
+            list.push(mut out.edges, (e, due))
         }
     }
     out
@@ -3517,6 +3549,10 @@ fn pr_flush_written(b: ir.Body, f: PrFlow, p: PrParted, mut due: PrFlushes) -> (
     let blocks = list.len(b.blocks)
     let mut late: List[u64] = []
     let mut set: List[u64] = []
+    let mut exits: List[(u64, u64)] = []
+    if !list.is_empty(due.edges) {
+        list.fill(mut exits, blocks, (0, 0))
+    }
     ir.fill(mut late, blocks, 0)
     ir.fill(mut set, blocks, PR_NONE)
     let mut unset = 0u64
@@ -3532,7 +3568,7 @@ fn pr_flush_written(b: ir.Body, f: PrFlow, p: PrParted, mut due: PrFlushes) -> (
             } else {
                 set[t]
             }
-            let mut known = p.known[t]
+            let mut known = p.leaks.known[t]
             for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
                 let inst = b.insts[k]
                 if last {
@@ -3547,7 +3583,7 @@ fn pr_flush_written(b: ir.Body, f: PrFlow, p: PrParted, mut due: PrFlushes) -> (
                 } else if last {
                     unset = unset | bit & ~held
                 }
-                known = order.max(known, pr_leak(b, p.top, inst))
+                known = order.max(known, p.leaks.insts[k])
             }
             if last {
                 due.ends[t] = due.ends[t] & dirty
@@ -3564,19 +3600,20 @@ fn pr_flush_written(b: ir.Body, f: PrFlow, p: PrParted, mut due: PrFlushes) -> (
                     moved = true
                 }
             }
-            if last {
-                for e in 0u64 .. list.len(b.edges) {
-                    if due.edges[e] != 0 && f.src[e] == t {
-                        due.edges[e] = due.edges[e] & dirty
-                        blank = blank | due.edges[e] & ~held
-                    }
-                }
+            if last && !list.is_empty(exits) {
+                exits[t] = (dirty, held)
             }
         }
         if last {
             break
         }
         last = !moved
+    }
+    for i in 0u64 .. list.len(due.edges) {
+        let (e, bits) = due.edges[i]
+        let (dirty, held) = exits[f.src[e]]
+        due.edges[i] = (e, bits & dirty)
+        blank = blank | bits & dirty & ~held
     }
     (unset, blank)
 }
@@ -3600,7 +3637,7 @@ fn pr_worth(b: ir.Body, f: PrFlow, p: PrParted, due: PrFlushes, unset: u64) -> (
     ir.fill(mut stores, PART_SLOTS, 0)
     ir.fill(mut back, PART_SLOTS, 0)
     for t in f.order {
-        let mut known = p.known[t]
+        let mut known = p.leaks.known[t]
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let inst = b.insts[k]
             pr_weigh(mut back, due.insts[k], p.cost[t])
@@ -3610,14 +3647,14 @@ fn pr_worth(b: ir.Body, f: PrFlow, p: PrParted, due: PrFlushes, unset: u64) -> (
             } else {
                 pr_weigh(mut reads, bit, p.cost[t])
             }
-            known = order.max(known, pr_leak(b, p.top, inst))
+            known = order.max(known, p.leaks.insts[k])
         }
         pr_weigh(mut back, due.ends[t], p.cost[t])
     }
-    for e in 0u64 .. list.len(b.edges) {
-        if due.edges[e] != 0 {
+    for (e, bits) in due.edges {
+        if bits != 0 {
             let to: u64 = int.widen(b.edges[e].target.id)
-            pr_weigh(mut back, due.edges[e], order.min(p.cost[f.src[e]], p.cost[to]))
+            pr_weigh(mut back, bits, order.min(p.cost[f.src[e]], p.cost[to]))
         }
     }
     let mut taken = 0u64
@@ -3727,14 +3764,14 @@ fn pr_part(b: ir.Body, f: PrFlow) -> Option[(ir.Body, u64, u64)] {
         }
     }
     let PrAddresses(top: take top, ..) = pr_addresses(b, f, [])
-    let known = pr_leaked(b, f, top, n)
-    let mut p = PrParted(slots: [], bit_of: [], top: take top, known: take known, cost: [])
+    let leaks = pr_leaked(b, f, top, n)
+    let mut p = PrParted(slots: [], bit_of: [], leaks: take leaks, cost: [])
     ir.fill(mut p.bit_of, list.len(b.addresses), 0)
     let mut index: List[u64] = []
     ir.fill(mut index, n, PR_NONE)
     p.cost = pr_costs(b, f)
     for t in f.order {
-        let mut known = p.known[t]
+        let mut known = p.leaks.known[t]
         if p.cost[t] == 1 {
             continue
         }
@@ -3750,7 +3787,7 @@ fn pr_part(b: ir.Body, f: PrFlow) -> Option[(ir.Body, u64, u64)] {
                     ir.push(mut p.slots, s)
                 }
             }
-            known = order.max(known, pr_leak(b, p.top, b.insts[k]))
+            known = order.max(known, p.leaks.insts[k])
         }
     }
     if list.is_empty(p.slots) {
@@ -3803,7 +3840,7 @@ fn pr_part(b: ir.Body, f: PrFlow) -> Option[(ir.Body, u64, u64)] {
             }
         }
         let mut known = if f.reach[t] {
-            p.known[t]
+            p.leaks.known[t]
         } else {
             PR_NONE
         }
@@ -3827,13 +3864,13 @@ fn pr_part(b: ir.Body, f: PrFlow) -> Option[(ir.Body, u64, u64)] {
             if stays {
                 pr_line(mut out, inst, origin)
             }
-            known = order.max(known, pr_leak(b, p.top, inst))
+            known = order.max(known, p.leaks.insts[k])
         }
         pr_write_back(mut w, p, fresh, due.ends[t] & back, origin, mut out)
         w.blocks[t].insts = pk_range(start, list.len(out.insts))
     }
-    for e in 0u64 .. list.len(b.edges) {
-        if due.edges[e] & back == 0 {
+    for (e, bits) in due.edges {
+        if bits & back == 0 {
             continue
         }
         let start = list.len(out.insts)
@@ -3843,7 +3880,7 @@ fn pr_part(b: ir.Body, f: PrFlow) -> Option[(ir.Body, u64, u64)] {
         } else {
             b.origins[ir.end(row) - 1]
         }
-        pr_write_back(mut w, p, fresh, due.edges[e] & back, origin, mut out)
+        pr_write_back(mut w, p, fresh, bits & back, origin, mut out)
         let on = b.edges[e]
         ir.push(mut w.edges, on)
         let edge = ir.EdgeId(id: ir.narrow(list.len(w.edges) - 1))
@@ -3985,7 +4022,7 @@ fn pr_overwritten(
     f: PrFlow,
     addresses: PrAddresses,
     fields: PrFields,
-    known: List[u64],
+    leaks: PrLeaks,
 ) -> u64 {
     let n = pr_slots(b)
     let mut at: List[u64] = []
@@ -4034,10 +4071,10 @@ fn pr_overwritten(
         moved = false
         for t in f.order {
             let mut now = old[t] & ~fields.by_block[t]
-            let mut reach = known[t]
+            let mut reach = leaks.known[t]
             for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
                 let inst = b.insts[k]
-                reach = order.max(reach, pr_leak(b, addresses.top, inst))
+                reach = order.max(reach, leaks.insts[k])
                 match inst {
                     ir.Read(address: a, ..) => {
                         if let Some((v, field)) = pr_field_of(b, a) {
@@ -4435,7 +4472,11 @@ fn pr_split(b: ir.Body, mut k: Known) -> Option[ir.Body] {
     let Some((take mut w, first, undefined)) = take parted else {
         return None
     }
-    let _ = know_flow(w, mut k)
+    // Only edge write-backs add blocks. All other changes preserve ordered exits.
+    let split_edges = list.len(w.blocks) != list.len(b.blocks)
+    if split_edges {
+        let _ = know_flow(w, mut k)
+    }
     let taken = match view k.flow {
         Some(f) => {
             let mut refused: List[u64] = ir.empty_list()
@@ -4453,7 +4494,9 @@ fn pr_split(b: ir.Body, mut k: Known) -> Option[ir.Body] {
         }
     }
     if left {
-        let _ = know_flow(b, mut k)
+        if split_edges {
+            let _ = know_flow(b, mut k)
+        }
         return None
     }
     for i in 0u64 .. list.len(w.addresses) {
@@ -4645,7 +4688,7 @@ fn pr_has_join_params(b: ir.Body) -> bool {
     false
 }
 
-fn pr_trim_insts(mut w: ir.Body, mut uses: List[u64]) -> bool {
+fn pr_trim_insts(mut w: ir.Body, mut uses: List[u64]) -> (bool, bool) {
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, list.len(w.insts), false)
     let mut removed = false
@@ -4681,10 +4724,12 @@ fn pr_trim_insts(mut w: ir.Body, mut uses: List[u64]) -> bool {
         gone[k] = true
         removed = true
     }
-    if removed {
-        pr_apply(mut w, ir.empty_list(), gone)
+    if !removed {
+        return (false, true)
     }
-    removed
+    let valid = w.packed.len == 0 && pr_full_ranges(w)
+    pr_apply(mut w, ir.empty_list(), gone)
+    (true, valid)
 }
 
 fn pr_trim_into(
@@ -4697,8 +4742,7 @@ fn pr_trim_into(
         if !have_uses {
             uses = pr_uses(w)
         }
-        let removed = pr_trim_insts(mut w, mut uses)
-        return (removed, !removed)
+        return pr_trim_insts(mut w, mut uses)
     }
     if have_uses {
         // Seed parameter liveness with only non-edge uses. Each serialized
@@ -4734,8 +4778,7 @@ fn pr_trim_into(
     }
     if !any_candidate {
         pr_add_term_edge_uses(w, exits, mut uses)
-        let removed = pr_trim_insts(mut w, mut uses)
-        return (removed, !removed)
+        return pr_trim_insts(mut w, mut uses)
     }
     let mut pid: List[u64] = ir.empty_list()
     ir.fill(mut pid, int.widen(w.values), PR_NONE)
@@ -4839,8 +4882,8 @@ fn pr_trim_into(
     } else {
         pr_add_term_edge_uses(w, exits, mut uses)
     }
-    let removed = pr_trim_insts(mut w, mut uses)
-    (changed || removed, !removed)
+    let (removed, valid) = pr_trim_insts(mut w, mut uses)
+    (changed || removed, valid)
 }
 
 // A freshly settled owner can be moved straight into another call. If its
