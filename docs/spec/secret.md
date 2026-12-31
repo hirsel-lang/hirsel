@@ -320,15 +320,15 @@ standard streams are.
 The `tty` module reads from that terminal.
 
 ```hirsel signatures core/tty
-pub fn read_line(t: ControllingTerminal, prompt: String, until: Until) -> Result[Bytes, ReadError] waits
-pub fn read_secret(t: ControllingTerminal, prompt: String, uses: String, until: Until) -> Result[Secret[Bytes], ReadError] waits
+pub fn read_line(t: ControllingTerminal, prompt: String, until: Until) -> Result[Bytes, ReadError]
+pub fn read_secret(t: ControllingTerminal, prompt: String, uses: String, until: Until) -> Result[Secret[Bytes], ReadError]
 ```
 
 The `stdin` module reads from standard input.
 
 ```hirsel signatures core/stdin
-pub fn capture_line(i: Stdin, uses: String, until: Until) -> Result[Option[Secret[Bytes]], delivery.IntakeError] waits
-pub fn capture_fields(i: Stdin, secret_name: String, public_names: List[String], uses: String, until: Until) -> Result[Option[delivery.Fields], delivery.IntakeError] waits
+pub fn capture_line(i: Stdin, uses: String, until: Until) -> Result[Option[Secret[Bytes]], delivery.IntakeError]
+pub fn capture_fields(i: Stdin, secret_name: String, public_names: List[String], uses: String, until: Until) -> Result[Option[delivery.Fields], delivery.IntakeError]
 ```
 
 `exec.capture_line` and `exec.capture_fields` are the same reads over a child's output pipe.

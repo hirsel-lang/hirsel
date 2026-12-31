@@ -1,13 +1,13 @@
 # HTTP/3 QPACK
 
 The four rows call the QPACK implementation from
-[hirsel-lang/h3](https://github.com/hirsel-lang/h3/tree/c6055611c91da325fe0f0ada4ea0f800b6e727cb)
+[hirsel-lang/h3](https://github.com/hirsel-lang/h3/tree/0265660ba49f68d8fdf5d38f9c6aeaebb94be68f)
 and [nghttp3 1.20.0](https://github.com/ngtcp2/nghttp3/tree/e06a4e9d4e40880e396484c29db30413ac0ffaba).
-The [workspace](hirsel.hdata) keeps H3's dependency on
+The [workspace](hirsel.hdata) pins H3 with
 [http_wire 1.0.6](https://github.com/hirsel-lang/http_wire/tree/b0bf291f084ab43df9cb9dbdf85d5b8134ee6d66)
-separate from the runner's HTTP stack. The [archive](package/h3.hpkg) comes from
-`hirsel pack . -o h3.hpkg` at that H3 commit after `hirsel lock`. Its root is
-`sha256:1c7d1855cd99e0eda9df1eec4dc5f8e1157a78cecddaa5cf40698ae42208cb25`.
+using the same roots as Runner. To reproduce the [archive](package/h3.hpkg),
+run `hirsel lock` and `hirsel pack . -o h3.hpkg` at that H3 commit. Its root is
+`sha256:8873d687ac39d61941925176ab23b7d0933f427a9c5a44daf158784b1810be86`.
 The [Makefile](Makefile) compiles the QPACK translation units and their dependencies
 with `cc -O3 -DNDEBUG -march=x86-64-v3`. The first peer build needs Git access
 to the pinned commit. The portfolio's peer build command can populate the cache.

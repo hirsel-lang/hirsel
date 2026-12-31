@@ -19,8 +19,8 @@ pub fn is_dns_message(text: Bytes) -> bool
 pub fn request_url(resolver: String, n: dns.Name, kind: dns.RrType, mut out: String) -> Result[u64, DohError]
 pub fn check(status: u16, content_type: Option[Bytes], body: Bytes, n: dns.Name, kind: dns.RrType) -> Result[dns.Answer, DohError]
 pub fn check_wire(status: u16, content_type: Option[Bytes], take body: Bytes, n: dns.Name, kind: dns.RrType, limits: dns.WireLimits) -> Result[dns.WireAnswer, DohError]
-pub fn query(c: http_client.Client, resolver: String, name: dns.Name, kind: dns.RrType, deadline_ns: u64) -> Result[dns.Answer, DohError] waits
-pub fn query_wire(c: http_client.Client, resolver: String, name: dns.Name, kind: dns.RrType, limits: dns.WireLimits, deadline_ns: u64) -> Result[dns.WireAnswer, DohError] waits
+pub fn query(c: http_client.Client, resolver: String, name: dns.Name, kind: dns.RrType, deadline_ns: u64) -> Result[dns.Answer, DohError]
+pub fn query_wire(c: http_client.Client, resolver: String, name: dns.Name, kind: dns.RrType, limits: dns.WireLimits, deadline_ns: u64) -> Result[dns.WireAnswer, DohError]
 ```
 
 ## Exchange

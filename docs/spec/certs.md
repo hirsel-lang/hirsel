@@ -33,14 +33,14 @@ pub type DnsApi: send = Route53(dns_route53.Provider) | Cloudflare(dns_cloudflar
 pub opaque type DnsProvider: send { refresh: Option[Cred], api: DnsApi, carrier: Sender[DnsExchange], clock: Clock }
 pub type DnsError: codec + send = Declined(u16, String) | Garbled | Crowded | Unsigned | Unanswered
     | Unreached | Overdue | Ungranted
-pub fn present(p: DnsProvider, name: String, value: String, until: Until) -> Result[(), DnsError] waits
-pub fn clear(p: DnsProvider, name: String, value: String, until: Until) -> Result[(), DnsError] waits
-pub fn lookup(p: DnsProvider, name: String, value: String, until: Until) -> Result[bool, DnsError] waits
+pub fn present(p: DnsProvider, name: String, value: String, until: Until) -> Result[(), DnsError]
+pub fn clear(p: DnsProvider, name: String, value: String, until: Until) -> Result[(), DnsError]
+pub fn lookup(p: DnsProvider, name: String, value: String, until: Until) -> Result[bool, DnsError]
 
 pub type Carried: codec + send = Replied(Reply) | Unsent | Doubt
 pub type Line: send { net: Net, clock: Clock, trust: Trust, wait_ms: u64 }
 pub const REPLY_MAX: u64 = 1048576
-pub fn carrier(directory: String, take line: Line, tasks: Tasks, take ca: Receiver[Exchange], take dns: Receiver[DnsExchange]) waits
+pub fn carrier(directory: String, take line: Line, tasks: Tasks, take ca: Receiver[Exchange], take dns: Receiver[DnsExchange])
 ```
 
 ### CERT-1: Tables

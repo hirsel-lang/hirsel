@@ -14,7 +14,7 @@ The following editions define the wire formats and procedures used by this profi
 
 ### TURN-1: Scope
 
-`turn@1` provides a sans-I/O client and relay. A client reaches the relay by UDP, TCP
+`turn@2` provides a sans-I/O client and relay. A client reaches the relay by UDP, TCP
 or TLS over TCP. Each allocation has one IPv4 or IPv6 relayed UDP address. TURN-7
 defines the answers for other requested transports, address families and port reservations.
 The caller opens no DTLS listener.
@@ -743,5 +743,5 @@ URLs. Advertise `turn:` for UDP, `turn:` with `transport=tcp` for plain TCP, and
 the firewall fallback port (443), plain TCP needs a dedicated address and TLS
 uses the H1 front.
 
-The package is `hirsel.ai/turn@1`, published from the
-[realtime repository](https://github.com/hirsel-lang/realtime/tree/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn).
+The package is `hirsel.ai/turn@2`, published from the
+[realtime repository](https://github.com/hirsel-lang/realtime/tree/8eceef0da2aad58bd56ef5cdf511970174caa93c/turn).

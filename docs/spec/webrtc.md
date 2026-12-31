@@ -23,9 +23,9 @@ and `flexfec-03` wire profiles, including the libwebrtc extensions and 3GPP vide
 [TLS-8](tls.md#tls-8-packet-ciphers-and-key-agreement) owns key and counter lifetimes.
 [NET-15 through NET-17](net.md#udp) own UDP authority and batch commitment.
 
-The package is `hirsel.ai/webrtc_sfu@2`, published from the
-[realtime repository](https://github.com/hirsel-lang/realtime/tree/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/webrtc_sfu).
-A service binds it, and binds `hirsel.ai/turn@1` when it names TURN types. The service entry point is
+The package is `hirsel.ai/webrtc_sfu@3`, published from the
+[realtime repository](https://github.com/hirsel-lang/realtime/tree/8eceef0da2aad58bd56ef5cdf511970174caa93c/webrtc_sfu).
+A service binds it, and binds `hirsel.ai/turn@2` when it names TURN types. The service entry point is
 `signal.serve_pool`.
 
 ## Session shape
@@ -594,8 +594,8 @@ pub fn inboxes(addr: Addr, index: u16, units: u16, plane: Plane) -> Result[(Door
 pub fn unit(r: Random, clock: Clock, index: u16, doors: List[Doors], take control: Inbox[ControlMessage], take media: Inbox[router.Carried], out_bytes: u64, out_packets: u64, plane: Plane) -> Result[Unit, router.RouterError]
 pub fn begin(mut u: Unit, now: u64, take c: router.Change) -> Result[(), router.RouterError]
 pub fn finished(mut u: Unit, room: peer.RoomId) -> Option[Result[router.Answer, router.RouterError]]
-pub fn call(mut u: Unit, clock: Clock, mut sock: UdpSocket, take c: router.Change) -> Result[router.Answer, router.RouterError] waits
-pub fn turn(mut u: Unit, clock: Clock, mut sock: UdpSocket, until: u64) -> Result[Option[u64], router.RouterError] waits
+pub fn call(mut u: Unit, clock: Clock, mut sock: UdpSocket, take c: router.Change) -> Result[router.Answer, router.RouterError]
+pub fn turn(mut u: Unit, clock: Clock, mut sock: UdpSocket, until: u64) -> Result[Option[u64], router.RouterError]
 pub fn take_events(mut u: Unit) -> List[Event]
 ```
 
@@ -1424,7 +1424,7 @@ pub type ServiceTiming: key {
 
 pub fn read_timing(input: Bytes, envelope: std.data.Limits) -> Result[ServiceTiming, TimingReadError]
 pub fn serve_pool[S: codec + send, M: codec + send](take p: Pool[S, M]) -> Result[(),
-    ServeError] waits
+    ServeError]
 pub type RoomCost {
     replicated: u64,
     per_session: u64,

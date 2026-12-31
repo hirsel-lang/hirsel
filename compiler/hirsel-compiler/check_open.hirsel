@@ -1,6 +1,6 @@
 // The body of a generic function is checked once, called or not, with its type parameters open:
 // nothing is known of them but their bounds. It is never lowered, so its check leaves nothing
-// behind but types and the copies of the generic types it names.
+// behind but types, copies of the generic types it names and its suspension proof.
 
 // How the call of `f` passes argument `i`. A generic function has no signature of its own.
 fn passed_mode(m: source.syntax.Module, f: u32, i: u64) -> u8 {
@@ -89,10 +89,14 @@ fn open_check(m: source.syntax.Module, mut c: Ctx, i: u64) -> Result[bool, Refus
         return Ok(false)
     }
     c.signatures[i] = take header
-    if !inspect_body(m, mut c, i, None)? || c.generic.pending {
+    open_callback_inputs(m, mut c, i)
+    if !inspect_body(m, mut c, i)? || c.generic.pending {
         return Ok(false)
     }
-    if let Error(take r) = moves(m, mut c, i, base, list.len(c.item.local_ty)) {
+    c.waits.caller = ir.narrow(i)
+    let moved = moves(m, mut c, i, base, list.len(c.item.local_ty))
+    c.waits.caller = NONE
+    if let Error(take r) = take moved {
         if !c.item.inspection.enabled {
             return Error(take r)
         }
@@ -182,26 +186,340 @@ fn refused_function(c: Ctx, i: u64) -> bool {
     false
 }
 
+// An open T must not escape into a concrete copy of apply[T](x, callback).
+// Its callback bounds are already known. Check that combination under the
+// template's own type bounds, sharing it between calls and through recursion.
+type OpenCallback {
+    target: u32,
+    quiet: List[bool],
+    accepted: bool,
+    waits: bool
+}
+
+type OpenCallbacks {
+    rows: List[OpenCallback],
+    active: u32,
+    dependencies: List[u32],
+    paths: Map[u32, u32]
+}
+
+fn no_open_callbacks() -> OpenCallbacks {
+    OpenCallbacks(rows: [], active: NONE, dependencies: [], paths: map.new())
+}
+
+fn open_callback_variant(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    target: u32,
+    args: List[u32],
+    at: u32,
+) -> Result[u32, Refusal] {
+    let mut quiet: List[bool] = []
+    let g = m.functions[int.widen(target)].generics
+    for i in int.widen(g.len) .. list.len(args) {
+        ir.push(mut quiet, !types.callable_waits(c.tys, args[i]))
+    }
+    let mut k = 0u64
+    while k < list.len(c.waits.open.rows) {
+        if c.waits.open.rows[k].target == target && c.waits.open.rows[k].quiet == quiet {
+            break
+        }
+        k += 1
+    }
+    if k == list.len(c.waits.open.rows) {
+        if k >= MOST_INSTANCES {
+            return Error(refuse(
+                m, at, "LANG-12",
+                ir.numbered("the program uses more than ", MOST_INSTANCES, " generic instances"),
+            ))
+        }
+        ir.push(mut c.waits.open.rows, OpenCallback(
+            target: target, quiet: take quiet, accepted: false, waits: false,
+        ))
+    }
+    ir.push(mut c.waits.open.dependencies, ir.narrow(k))
+    Ok(ir.narrow(k))
+}
+
+fn open_callback_call(mut c: Ctx, variant: u32, at: u32) {
+    let k: u64 = int.widen(variant)
+    if c.waits.open.rows[k].waits {
+        c.body.waits = true
+        // Two sites can name the same template with opposite effects.
+        // Only a waiting combination belongs on a suspension path.
+        if c.waits.explaining == Some(list.len(c.body.closures)) && !c.waits.guarded {
+            let target = c.waits.open.rows[k].target
+            ir.push(mut c.waits.uses, (target, at))
+            ir.map_insert(mut c.waits.open.paths, at, variant)
+        }
+    }
+}
+
+fn open_callback_inputs(m: source.syntax.Module, mut c: Ctx, i: u64) {
+    if c.waits.open.active == NONE {
+        return
+    }
+    let f = m.functions[i]
+    let mut k = 0u64
+    for j in 0u64 .. int.widen(f.params.len) {
+        let p = m.params[low(f.params) + j]
+        let t = c.signatures[i].params[j]
+        if specializes_callback(m, c.tys, f.unit, p, t) {
+            let quiet = c.waits.open.rows[int.widen(c.waits.open.active)].quiet[k]
+            let input = callback_input(m, mut c, f, p, t, quiet)
+            c.signatures[i].params[j] = input
+            k += 1
+        }
+    }
+}
+
+// A generic body leaves no lowered nodes or concrete signature. Keep just its
+// suspension edges until the ordinary bodies and their call graph are ready.
+type OpenWaits {
+    row: u32,
+    seed: bool,
+    calls: List[u32],
+    watches: List[u32],
+    drops: List[(u32, u32)],
+    variant: u32,
+    dependencies: List[u32],
+    transient: bool
+}
+
+type OpenBodies {
+    accepted: List[bool],
+    effects: List[OpenWaits],
+    variants: List[OpenCallback]
+}
+
+fn no_open_bodies() -> OpenBodies {
+    OpenBodies(accepted: [], effects: [], variants: [])
+}
+
+// Appending copies moves cleanup nodes. Remember the record index instead
+// of the temporary graph index, with NONE for a task.
+fn open_drop(m: source.syntax.Module, target: u32) -> u32 {
+    if target == task_cleanup(m) { NONE } else { target - ir.narrow(list.len(m.functions)) }
+}
+
+fn attach_open_calls(proof: OpenWaits, caller: u32, mut graph: WaitGraph) {
+    if proof.seed {
+        ir.push(mut graph.seeds, caller)
+    }
+    for target in proof.calls {
+        ir.push(mut graph.uses, (target, caller))
+    }
+}
+
+fn attach_open_waits(m: source.syntax.Module, opened: OpenBodies, mut graph: WaitGraph) {
+    for proof in view opened.effects {
+        let caller = if proof.variant == NONE { proof.row } else { NONE }
+        attach_open_calls(proof, caller, mut graph)
+        for target in proof.watches {
+            ir.push(mut graph.uses, (target, NONE))
+        }
+        for (record, literal) in proof.drops {
+            let target = if record == NONE {
+                graph.cleanup.task = true
+                task_cleanup(m)
+            } else {
+                ir.narrow(list.len(m.functions)) + record
+            }
+            if literal == NONE {
+                ir.push(mut graph.uses, (target, caller))
+            } else {
+                ir.push(mut graph.cleanup.literals, (target, literal))
+                ir.push(mut graph.uses, (target, NONE))
+            }
+        }
+    }
+}
+
+// Only a wait that changes a type needs another open check. Calls between
+// generic bodies participate in the same fixed point as concrete calls.
+fn revisit_open_bodies(m: source.syntax.Module, mut graph: WaitGraph, mut opened: OpenBodies) {
+    let mut at = 0u64
+    while at < list.len(opened.effects) {
+        let mut changed = false
+        let variant = opened.effects[at].variant
+        for k in opened.effects[at].dependencies {
+            if graph.open.rows[int.widen(k)].waits {
+                changed = true
+                break
+            }
+        }
+        for target in opened.effects[at].watches {
+            if m.functions[int.widen(target)].waits || inferred_wait(graph, target) {
+                changed = true
+                break
+            }
+        }
+        for (record, literal) in opened.effects[at].drops {
+            let target = if record == NONE {
+                task_cleanup(m)
+            } else {
+                ir.narrow(list.len(m.functions)) + record
+            }
+            if literal != NONE && inferred_wait(graph, cleanup_literal(m, literal))
+                || variant != NONE && literal == NONE && inferred_wait(graph, target) {
+                changed = true
+                break
+            }
+        }
+        if changed {
+            if variant == NONE {
+                opened.accepted[int.widen(opened.effects[at].row)] = false
+            } else {
+                graph.open.rows[int.widen(variant)].accepted = false
+            }
+            let last = option.unwrap(ir.pop(mut opened.effects))
+            if at < list.len(opened.effects) {
+                opened.effects[at] = take last
+            }
+        } else {
+            at += 1
+        }
+    }
+}
+
 // Check every generic body that no earlier round of this check accepted.
 fn open_bodies(
     m: source.syntax.Module,
     mut c: Ctx,
-    mut accepted: List[bool],
+    mut opened: OpenBodies,
 ) -> Result[(), Refusal] {
-    while list.len(accepted) < c.generic.functions {
-        ir.push(mut accepted, false)
+    while list.len(opened.accepted) < c.generic.functions {
+        ir.push(mut opened.accepted, false)
     }
-    for i in 0u64 .. c.generic.functions {
-        if accepted[i] || !open_body(m, c, m.functions[i]) || refused_function(c, i) {
+    let collect = replace(mut c.waits.collect, true)
+    let discovery = replace(mut c.waits.discovery, true)
+    c.waits.open.rows = replace(mut opened.variants, [])
+    let mut pending: List[bool] = []
+    let mut more: Result[bool, Refusal] = Ok(true)
+    while let Ok(true) = more {
+        revisit_open_bodies(m, mut c.waits, mut opened)
+        more = open_round(m, mut c, mut opened, mut pending)
+    }
+    // A refusal can be retried after making pending copies. Keep each proof's variant rows.
+    opened.variants = replace(mut c.waits.open.rows, [])
+    c.waits.collect = collect
+    c.waits.discovery = discovery
+    let _ = more?
+    Ok(())
+}
+
+// The open callback combinations form a finite worklist. Each can acquire
+// a wait once. A change reopens only bodies that used that combination.
+fn open_round(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut opened: OpenBodies,
+    mut pending: List[bool],
+) -> Result[bool, Refusal] {
+    let mut again = false
+    let seeds = list.len(c.waits.seeds)
+    let uses = list.len(c.waits.uses)
+    let watchers = list.len(c.waits.watchers)
+    let literals = list.len(c.waits.cleanup.literals)
+    let task = c.waits.cleanup.task
+    let mut next = 0u64
+    while next < c.generic.functions + list.len(c.waits.open.rows) {
+        let row = next
+        next += 1
+        let mut variant = NONE
+        let i = if row < c.generic.functions {
+            if opened.accepted[row] || !open_body(m, c, m.functions[row]) {
+                continue
+            }
+            row
+        } else {
+            let at = row - c.generic.functions
+            if c.waits.open.rows[at].accepted {
+                continue
+            }
+            variant = ir.narrow(at)
+            int.widen::[u32, u64](c.waits.open.rows[at].target)
+        }
+        if row < list.len(pending) && pending[row] || refused_function(c, i) {
             continue
         }
         let from = open_mark(c, i)
         let waiting = replace(mut c.generic.pending, false)
         let maker = replace(mut c.generic.maker, ir.narrow(i + 1))
-        accepted[i] = open_check(m, mut c, i)?
+        c.waits.open.active = variant
+        let accepted = open_check(m, mut c, i)?
+        c.waits.open.active = NONE
+        if variant == NONE {
+            opened.accepted[i] = accepted
+        } else {
+            c.waits.open.rows[int.widen(variant)].accepted = accepted
+        }
+        let seed = list.len(c.waits.seeds) != seeds
+        let depends = !list.is_empty(c.waits.open.dependencies)
+        // Only a callback variant can change inside this loop. A body waiting
+        // for an instance and reading no variant needs the next outer round,
+        // where the requested copies have been made. It stays unaccepted.
+        if !accepted && c.generic.pending && !depends {
+            if next > list.len(pending) {
+                ir.fill(mut pending, next - list.len(pending), false)
+            }
+            pending[row] = true
+        }
+        if accepted && (seed || list.len(c.waits.uses) != uses || depends) {
+            let mut proof = OpenWaits(
+                row: ir.narrow(i),
+                seed: seed,
+                calls: [],
+                watches: [],
+                drops: [],
+                variant: variant,
+                dependencies: [],
+                transient: depends || list.len(c.waits.cleanup.literals) != literals
+                    || !list.is_empty(c.waits.known) && list.len(c.waits.watchers) != watchers,
+            )
+            for k in c.waits.open.dependencies {
+                if !c.waits.open.rows[int.widen(k)].waits {
+                    ir.push(mut proof.dependencies, k)
+                }
+            }
+            for k in uses .. list.len(c.waits.uses) {
+                let (target, caller) = c.waits.uses[k]
+                if int.widen(target) >= list.len(m.functions) {
+                    if caller != NONE {
+                        if variant != NONE && inferred_wait(c.waits, target) {
+                            proof.seed = true
+                        } else {
+                            ir.push(mut proof.drops, (open_drop(m, target), NONE))
+                        }
+                    }
+                } else if caller != NONE {
+                    ir.push(mut proof.calls, target)
+                } else if !inferred_wait(c.waits, target) {
+                    ir.push(mut proof.watches, target)
+                }
+            }
+            for k in literals .. list.len(c.waits.cleanup.literals) {
+                let (target, expr) = c.waits.cleanup.literals[k]
+                if !inferred_wait(c.waits, cleanup_literal(m, expr)) {
+                    ir.push(mut proof.drops, (open_drop(m, target), expr))
+                }
+            }
+            if variant != NONE && proof.seed {
+                c.waits.open.rows[int.widen(variant)].waits = true
+                again = true
+            } else {
+                ir.push(mut opened.effects, take proof)
+            }
+        }
+        ir.clear(mut c.waits.open.dependencies)
+        ir.truncate(mut c.waits.seeds, seeds)
+        ir.truncate(mut c.waits.uses, uses)
+        ir.truncate(mut c.waits.watchers, watchers)
+        ir.truncate(mut c.waits.cleanup.literals, literals)
+        c.waits.cleanup.task = task
         c.generic.maker = maker
         c.generic.pending = c.generic.pending || waiting
         close_body(m, mut c, i, from)
     }
-    Ok(())
+    Ok(again)
 }

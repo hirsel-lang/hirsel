@@ -11,7 +11,7 @@ pub fn node() -> Node noalloc
 pub fn sends_udp(mut machine: Node, n: Net, own: Ip, peer: Ip)
 pub fn connects_tcp(mut machine: Node, n: Net, own: Ip, peer: Ip)
 pub fn runs(mut machine: Node, take task: Task[()])
-pub fn crash(take machine: Node) -> Result[(), NetError] waits
+pub fn crash(take machine: Node) -> Result[(), NetError]
 ```
 
 `sends_udp` records a `sim.udp` link

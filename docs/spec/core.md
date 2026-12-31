@@ -3,9 +3,10 @@
 The core library is source: one file per core module under
 [`core/core/`](../../core/core/). Each file is a module ([LANG-7](language.md#lang-7-names))
 of the package `core`, which differs from any other package in one power: a function there
-may end at its header, and is then provided by the implementation. A core function with a
-body is ordinary code under the ordinary rules. Either way its contract is its header and
-this page, and nothing is inferred from its body ([LANG-8](language.md#lang-8-signatures)).
+may end at its header, and is then provided by the implementation. The checker infers suspension from a
+core function's body as it does for any other function. A bodiless declaration may
+wait unless its header promises `nowait` ([LANG-8](language.md#lang-8-signatures)).
+This page specifies the operations' behaviour beyond those signatures.
 A bodiless function that is not `pub` is visible only in its module
 ([PROG-2](programs.md#prog-2-visibility)) and is not part of the contract. A type declared
 there with no body is built in, so its summary is the one the table below gives it.
@@ -662,7 +663,7 @@ Outcome: success.
   only shared nodes on edited paths.
 - **Maps.** `map.insert` inserts an absent key or replaces a present key's value; a
   present key admits nothing, and a refused growth takes neither the key nor the value. `map.update(mut m, k, f)`, where
-  `f: scoped fn(mut V) -> R`, runs `f` once on the value of `k` in place and returns
+  `f: scoped fn(mut V) -> R nowait`, runs `f` once on the value of `k` in place and returns
   `Some(r)`, or returns `None` without calling `f` when `k` is absent; it makes one lookup,
   never inserts and admits nothing. `map.update_or_insert(mut m, take k, take initial, f)`
   makes one lookup. It inserts `initial` only if `k` is absent, then calls `f` once on
@@ -1047,7 +1048,7 @@ Outcome: success.
   cancellation never interrupts one. The run's other tasks keep running during a sync. It may hold up
   the thread that runs them only while each of them waits for a task of the run, so that nothing but
   the syncing task could make one ready. `host.mkstemp(d, mut name) ->
-  Result[HostFile, IoError] waits` is `host.mkdtemp` for a regular file. It applies the same
+  Result[HostFile, IoError]` is `host.mkdtemp` for a regular file. It applies the same
   `host.TEMP_NAME_SPARE_BYTES` check (`Bounds` before issue), prefix rules and fresh suffix. It makes one
   exclusive create that never opens an existing file, and a result open for writing as
   `CreateNew` opens one. It is a cancellation point at issue only, and a cancellation
@@ -1105,8 +1106,8 @@ Outcome: success.
   independent of every other value the run observes; like every provider result they pass
   the replay point at issue and at delivery ([CAP-8](capabilities.md#cap-8-the-replay-point)),
   and a simulation supplies its own.
-  `host.stops(p: Process) -> Stops waits noalloc` subscribes to stop signals.
-  `host.next_stop(mut s: Stops) -> StopSignal waits noalloc` consumes one
+  `host.stops(p: Process) -> Stops noalloc` subscribes to stop signals.
+  `host.next_stop(mut s: Stops) -> StopSignal noalloc` consumes one
   `Interrupt`, `Terminate`, `HangUp` or `Quit`. A standalone process may call
   `host.end_by(take s, signal) -> Never` after cleanup
   ([CAP-5](capabilities.md#cap-5-provider-operations)).

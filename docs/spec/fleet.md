@@ -103,7 +103,7 @@ namespace, and writes nothing:
 
 ```text
 pub type HeadSettlement: codec + key + shareable + cross = HeadOpen | HeadWon(ClaimEpoch) | HeadDead(Claim)
-pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: AttemptId, op_ms: u64) -> Result[HeadSettlement, Error] waits
+pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: AttemptId, op_ms: u64) -> Result[HeadSettlement, Error]
 ```
 
 | Fresh head read | Settlement | Controller action |
@@ -191,7 +191,7 @@ package carries them to and from the Place's head:
 ```text
 pub fn head_claim(pair: move_kernel.HeadPair) -> store.Claim
 pub fn head_auth(auth: move_kernel.ClaimAuth) -> store.ClaimAuth
-pub fn place_head(mut client: s3.Client, expect: Option[store.StoreId], op_ms: u64) -> Result[(store.StoreId, move_kernel.HeadView), store.Error] waits
+pub fn place_head(mut client: s3.Client, expect: Option[store.StoreId], op_ms: u64) -> Result[(store.StoreId, move_kernel.HeadView), store.Error]
 ```
 
 - A holder is `hi` then `lo`, each little-endian, the order of the head pair. An attempt is
@@ -1646,7 +1646,7 @@ post-send stall.
 
 ## FLT-6: Code trust, revocation clearance, transport and bucket boundaries
 
-- **Transport.** Pinned [QUIC](quic.md) (`quic@3`) using SPKI netmap pins directly (no fleet
+- **Transport.** Pinned [QUIC](quic.md) (`quic@4`) using SPKI netmap pins directly (no fleet
   CA). Every peer-authenticated request verifies the connection's authenticated pin via
   `quic.peer_pin` and binds it to the claimed peer **node identity** (`NodeId`) against the
   current enrolled roster/netmap pin set — never accepting an unverified peer-declared `NodeId`
@@ -2018,7 +2018,7 @@ The shell owns capabilities, storage, sockets, clocks and step budgets (`bound s
 
 | Rule | Normative requirement |
 |---|---|
-| **K1** | `step` takes no capability parameter and is not `waits`; no tasks, channels, finalizers, resource drops or host operations. |
+| **K1** | `step` takes no capability parameter and cannot wait. It uses no tasks, channels, finalizers, resource drops or host operations. |
 | **K2** | No indirect calls inside `step` or `keys`; dispatch strictly on enums via `match`. |
 | **K3** | Every collection in `State` enforces a declared capacity cap. The shell owns `bound steps` / `bound bytes` scopes; `step` contains no `bound` scope. Bound exhaustion is a crash handled by the shell and modeled in the abstract spec. |
 | **K4** | `State`, `Event`, `Action`, `Key` and `Obs` are `codec` types ([SEM-10](semantics.md#sem-10-codecs)), giving one canonical byte encoding for tapes, NDJSON and ITF exports. |

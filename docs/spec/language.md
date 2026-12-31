@@ -24,7 +24,7 @@ caller-owned temporary until the callee is entered
 ([FAIL-3](failure.md#fail-3-commit-points)).
 
 ```hirsel
-fn f(d: Dir) -> Result[(HostFile, HostFile), IoError] waits {
+fn f(d: Dir) -> Result[(HostFile, HostFile), IoError] {
   Ok((host.open(d, "a", Read)?, host.open(d, "b", Read)?))   // a is opened first
 }
 ```
@@ -203,9 +203,9 @@ fn g() -> env.EnvError { let e: env.EnvError = NotUtf8; e } // the fix: an expec
 
 ### LANG-8: Signatures
 
-Every top-level function writes a complete signature: parameter names, modes and types,
+Every top-level function writes its parameter names, modes and types,
 the result type and its anchors ([OWN-20](ownership.md#own-20-scoped-results-name-their-anchor)),
-`waits` and region outlives clauses ([MEM-6](memory.md#mem-6-roots)). Checking a body
+any effect bounds and region outlives clauses ([MEM-6](memory.md#mem-6-roots)). Checking a body
 uses the signatures, borrow summaries and [type summaries](ownership.md#own-2-type-summaries)
 it names.
 
@@ -234,21 +234,47 @@ A closure writes its parameter names and modes. It writes every parameter type, 
 of them when its expected type gives them ([LANG-11](#lang-11-typing-is-local)); its
 result type may be omitted when the expected type gives it.
 
-`waits` says that a call may wait and may observe cancellation
-([CONC-7](tasks.md#conc-7-cancellation-points)). The program entry `main` can wait
-with or without a written `waits` ([PROG-3](programs.md#prog-3-entry)). A bodiless core
-function's or foreign function's
-([FFI-2](foreign.md#ffi-2-foreign-modules)) `waits` is as written.
-A function or closure that invokes a callable whose type is `waits` must declare
-`waits`, subject to the entry and cleanup rules. The mark is an upper bound and
-is valid even when the body makes no waiting calls. Cleanup never counts: finalizers and the
-cleanup of task handles run shielded and observe no cancellation
-([FAIL-11](failure.md#fail-11-resources), [CONC-8](tasks.md#conc-8-abandoned-handles)), so a
-finalizer may call `waits` operations without being marked, and no implicit cleanup makes a
-function `waits`. A flow transform's reach holds no resource, so its implicit cleanup
-runs no user code.
+**Suspension.** The checker infers whether a function or closure may wait from its calls and
+cleanup, including in public functions and generic instances.
+A direct call inherits the callee's effect through helpers and mutually recursive
+calls. The entry `main` and ordinary tests may wait by default. Constructing or
+passing a closure does not invoke it. Waiting operations may observe cancellation
+([CONC-7](tasks.md#conc-7-cancellation-points)). Entering a user function that can
+wait adds no cancellation point.
 
-`noalloc` after a header, after `waits` when both are written, promises that a call admits
+A callable type such as `fn(Clock)` accepts both waiting and non-waiting functions.
+An invocation of an unknown callback may wait. When the callback is known, use its
+effect at that call. An immutable local keeps its initializer's known non-waiting
+effect even under a wider callable annotation. A mutable slot uses its declared
+bound. A `take` parameter keeps the known effect unless the body assigns to it or
+lends it with `mut`. A mutable loan must preserve the callback's guarantees because
+the callee may replace it. When a helper passes a callback on, the effect depends
+on whether and how the callee invokes it.
+
+Write `nowait` after the result, or after the parameters for an omitted result, to
+require that neither calls nor cleanup can wait. The checker refuses a body that breaks this
+bound. For a named function it reports `LANG-8` at the function name and shows a
+shortest path to a waiting operation. The path names calls, callback invocations
+and cleanup that may wait. A `nowait` callable type admits only non-waiting callbacks
+([LANG-13](#lang-13-callables)). On a bodiless core or
+[foreign declaration](foreign.md#ffi-2-foreign-modules), the call may wait unless
+the declaration promises `nowait`. The provider must uphold that promise.
+
+An effect bound follows the innermost open callable header. In `fn() -> fn() nowait`,
+the returned callback cannot wait. In `fn() -> (fn()) nowait`, the call that returns
+the callback cannot wait. The same grouping applies to `noalloc` and `nofail`.
+
+A function may wait if it releases a resource whose finalizer can wait, including
+through a helper or a nested field. Abandoning a task handle or task set may also
+wait. This applies to explicit drops, replacement of an owned value and cleanup
+on scope exits. Borrowing a value or moving it on to another owner does not run
+its cleanup. A finalizer that cannot wait adds no suspension effect.
+
+Cleanup still runs shielded and observes no cancellation
+([FAIL-11](failure.md#fail-11-resources), [CONC-8](tasks.md#conc-8-abandoned-handles)).
+A flow transform's reach holds no resource, so its implicit cleanup runs no user code.
+
+`noalloc` after a header, after `nowait` when both are written, promises that a call admits
 nothing ([MEM-21](budgets.md#mem-21-admission)) on any path, including failure and the
 cleanup of every value the call drops. It is part of the callable type (LANG-13). The promise
 is checked from signatures and the core operations below. It is never inferred for a
@@ -303,7 +329,7 @@ here, at the operation, besides everything a `noalloc` body refuses:
 - recursion, directly or through other functions, whether the body calls or only names them.
 
 `list.get_mut` changes a list element in such a body
-([core library](core.md#contracts-the-signatures-do-not-state)). A `nofail waits` function may
+([core library](core.md#contracts-the-signatures-do-not-state)). A `nofail` function that can wait may
 still end early when a wait observes cancellation. A closure takes the mark as it takes
 `noalloc`: written after its header, or because a `nofail` callable type is expected of it. One
 written `noalloc` is not `nofail`.
@@ -327,10 +353,12 @@ three. `cold` stands only before `fn` in a function item, after any `pub` or `pk
 cannot be cold. Core and std mark their own slow paths the same way.
 
 ```hirsel
-fn twice(x: u64) -> u64 { x * 2 }
+fn pause(c: Clock, deadline: u64) { host.sleep_until(c, deadline) }
+fn later(c: Clock) { pause(c, 1000) }
+fn stamp(c: Clock) -> u64 nowait noalloc { host.mono_ns(c) }
 ```
 ```hirsel
-fn twice(x: u64) -> u64 waits { x * 2 }
+fn pause(c: Clock) nowait { host.sleep_until(c, 0) }  // refused: LANG-8, pause can wait
 ```
 ```hirsel
 fn sum(xs: List[u64]) -> u64 noalloc {
@@ -509,6 +537,13 @@ None } else { Some(1u64) }` has the type `if c { Some(1u64) } else { None }` has
 hole still open when the last branch or arm has been typed is refused by
 [LANG-12](#lang-12-generics), at the first value that left it open. The join ends with its
 `if` or `match`: no hole outlives it, and no later statement, use or exit fills one.
+
+When the possible callback values of an expression differ only in suspension,
+the result may wait if any value may wait. This includes the completing arms of
+an `if` or `match`, the values of `break` in a `loop` and every exit of a labelled
+block. When a closure's result is inferred, the same rule applies to its tail
+and all of its `return` values. A written `nowait` requirement still applies to
+every such value.
 
 A call has exactly one argument per parameter, in order. A missing argument is refused at
 the call's closing parenthesis, and an extra one at the first extra argument. A call
@@ -801,10 +836,13 @@ where the closure is defined, and a closure that does not fit is refused here; t
 diagnostic points at the first `mut` entry. A `scoped[view] fn` fits a `scoped fn` of the
 same parameters and result, losing its promise; a `scoped fn` never fits a `scoped[view]
 fn`. Its result names no anchor but a region (OWN-20). An owning closure is never `shareable`
-([OWN-4](ownership.md#own-4-bounds)). A callable type also says whether it is `waits` and whether it is `noalloc` or `nofail` (LANG-8). A `nofail` callable
-fits a `noalloc` type, and either fits a type with neither word. A callable fits a callable type
-when its parameter modes and types and its result are identical, its kind is admitted, and
-the expected type admits its declared `waits` mark. A callable that does not fit is
+([OWN-4](ownership.md#own-4-bounds)). A callable type may require `nowait`, `noalloc` or
+`nofail` (LANG-8). A non-waiting callable fits both `fn() nowait` and `fn()` when
+it takes no arguments and returns `()`. A callable that may wait fits only the
+second of those types. A `nofail` callable fits a `noalloc` type, and either fits a
+type with neither word. A callable fits a callable type when its parameter modes
+and types and its result are identical, its kind is admitted, and it meets all
+the expected effect bounds. A callable that does not fit is
 refused here, at the callable.
 The refusal names the expected and the found callable type and the first part that differs:
 a parameter by position, the result, the marks, or the kind.
@@ -1155,7 +1193,7 @@ fn zero(x: f64) -> u64 { match float.total_order(x, 0.0) { Equal => 1, Less | Gr
 fn zero(x: f64) -> u64 { match x { 0.0 => 1, _ => 2 } }   // refused: LANG-17, f64 is not key
 ```
 ```hirsel
-fn read_some(mut input: Option[HostFile], mut buf: Bytes) -> Result[u64, IoError] waits {
+fn read_some(mut input: Option[HostFile], mut buf: Bytes) -> Result[u64, IoError] {
   match input { Some(mut f) => host.read(mut f, mut buf), None => Ok(0) }
 }
 ```
@@ -1319,8 +1357,8 @@ constants it names, without running anything.
 **What an initialiser may call.** It may call any function, with no marker on the function,
 except these:
 
-- A function whose type is `waits`. An initialiser is not a `waits` context, so the call is
-  refused at the call, before anything runs.
+- A function that may wait. An initialiser must never wait, so the checker refuses
+  the call before anything runs.
 - A function that needs a capability. The initialiser holds none to pass: authority enters a
   program only through its entry ([CAP-1](capabilities.md#cap-1-authority-is-explicit)). Calls
   requiring one, including every form of task spawn, are type errors. Task set

@@ -146,14 +146,14 @@ pub type Received: send = Text(Bytes) | Binary(Bytes) | Pong(Bytes) | PeerClose(
 pub type Kind: key = TextFrame | BinaryFrame | PingFrame | PongFrame | CloseFrame
 pub type Opened: send { input: ReadHalf, output: WriteHalf, read_ahead: Bytes, cursor: u64, protocol: Option[String] }
 pub opaque type Session: send
-pub fn open(take input: ReadHalf, take output: WriteHalf, take opening: Offer, clock: Clock, deadline: u64) -> Result[Opened, Error] waits
-pub fn open_sealed(take input: ReadHalf, take output: WriteHalf, take opening: Offer, take token: Secret[Bytes], secure: bool, clock: Clock, deadline: u64) -> Result[Opened, Error] waits
-pub fn connect(n: Net, trust: Option[Trust], clock: Clock, random: Random, url: String, take config: Config, deadline: u64) -> Result[(Session, Option[String]), Error] waits
-pub fn connect_with(n: Net, trust: Option[Trust], clock: Clock, random: Random, url: String, take config: Config, opts: TcpOptions, deadline: u64) -> Result[(Session, Option[String]), Error] waits
+pub fn open(take input: ReadHalf, take output: WriteHalf, take opening: Offer, clock: Clock, deadline: u64) -> Result[Opened, Error]
+pub fn open_sealed(take input: ReadHalf, take output: WriteHalf, take opening: Offer, take token: Secret[Bytes], secure: bool, clock: Clock, deadline: u64) -> Result[Opened, Error]
+pub fn connect(n: Net, trust: Option[Trust], clock: Clock, random: Random, url: String, take config: Config, deadline: u64) -> Result[(Session, Option[String]), Error]
+pub fn connect_with(n: Net, trust: Option[Trust], clock: Clock, random: Random, url: String, take config: Config, opts: TcpOptions, deadline: u64) -> Result[(Session, Option[String]), Error]
 pub fn post(mut session: Session, kind: Kind, payload: Bytes, random: Random) -> Result[(), Error]
-pub fn flush(mut session: Session, clock: Clock, until: u64) -> Result[bool, Error] waits
-pub fn send(mut session: Session, kind: Kind, payload: Bytes, clock: Clock, random: Random, deadline: u64) -> Result[(), Error] waits
-pub fn receive(mut session: Session, clock: Clock, random: Random, deadline: u64) -> Result[Received, Error] waits
+pub fn flush(mut session: Session, clock: Clock, until: u64) -> Result[bool, Error]
+pub fn send(mut session: Session, kind: Kind, payload: Bytes, clock: Clock, random: Random, deadline: u64) -> Result[(), Error]
+pub fn receive(mut session: Session, clock: Clock, random: Random, deadline: u64) -> Result[Received, Error]
 ```
 
 `open` writes the offer's request and reads the response until it is complete.

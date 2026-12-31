@@ -59,13 +59,13 @@ receiving call's capabilities for that call. A later authority facade is reserve
 ([reserved](reserved.md), R19).
 
 ```hirsel
-fn load(d: Dir, p: String, f: fn(Dir, String) -> Result[u64, IoError] waits) -> Result[u64, IoError] waits {
+fn load(d: Dir, p: String, f: fn(Dir, String) -> Result[u64, IoError]) -> Result[u64, IoError] {
   f(d, p)
 }
 ```
 ```hirsel
-fn opener(d: Dir) -> own fn(String) -> Result[HostFile, IoError] waits {
-  fn(p: String) -> Result[HostFile, IoError] waits { host.open(d, p, Read) }   // refused: LANG-14, captures Dir
+fn opener(d: Dir) -> own fn(String) -> Result[HostFile, IoError] {
+  fn(p: String) -> Result[HostFile, IoError] { host.open(d, p, Read) }   // refused: LANG-14, captures Dir
 }
 ```
 
@@ -336,7 +336,7 @@ admissions against a virtual provider as against the host for the same operation
 ([MEM-24](budgets.md#mem-24-logical-charges)). Programs cannot tell providers apart except by the
 values the operations return. An engine may call a provider in more than one
 form, never with different behaviour: a provider that forwards every operation to another
-is indistinguishable from it. A provider operation that may wait is declared `waits` and is a cancellation point
+is indistinguishable from it. A provider operation that may wait is a cancellation point
 at its issue ([CONC-7](tasks.md#conc-7-cancellation-points)). Provider operations state
 their allocation in their result types as every operation does
 ([MEM-21](budgets.md#mem-21-admission)); host memory behind them is not charged, except a
@@ -350,7 +350,7 @@ sent from there. When `stdout` takes only `C3` of `C3 A9 78` and returns `writte
 next call sends `A9 78`, each byte exactly once:
 
 ```hirsel
-fn write_all(out: Stdout, b: Bytes) -> Result[(), WriteError] waits {
+fn write_all(out: Stdout, b: Bytes) -> Result[(), WriteError] {
   let mut done: u64 = 0
   while done < list.len(b) {
     match stdout.write_bytes(out, list.slice(b, done, list.len(b))) {
@@ -367,7 +367,7 @@ followed by the suffix, and `name` ends as that whole name; a prefix holding `/`
 gives `Denied` and creates nothing:
 
 ```hirsel
-fn scratch(d: Dir) -> Result[(Dir, String), IoError] waits {
+fn scratch(d: Dir) -> Result[(Dir, String), IoError] {
   let mut name = string.new()
   string.reserve(mut name, 2 + host.TEMP_NAME_SPARE_BYTES)
   string.push(mut name, "t-")
@@ -381,7 +381,7 @@ directory after it ([core](core.md)); a crash at any point leaves `snap` holding
 bytes or the new, and the new once `sync_dir` has returned `Ok(())`:
 
 ```hirsel
-fn replace(d: Dir, b: Bytes) -> Result[(), IoError] waits {
+fn replace(d: Dir, b: Bytes) -> Result[(), IoError] {
   let mut f = host.open(d, "snap.tmp", Write)?
   match host.write(mut f, b) { Ok(()) => {}, Error(e) => return Error(e.error) }
   host.sync(mut f)?
@@ -499,28 +499,28 @@ pub type Fates: codec + send { all: Option[HeldFate], entries: List[EntryFate] }
 
 ```hirsel signatures core/places
 pub fn ref[A: codec, R: codec](p: Places, generation: u64, birth: PlaceKey, entry: String) -> Result[Ref[A, R], CallError]
-pub fn call[A: codec, R: codec](r: Ref[A, R], start: CallStart, take arg: A, timeout_ms: u32) -> Result[R, CallError] waits
+pub fn call[A: codec, R: codec](r: Ref[A, R], start: CallStart, take arg: A, timeout_ms: u32) -> Result[R, CallError]
 pub fn attenuate[A: codec, R: codec](r: Ref[A, R], rights: List[Right], validity_ms: u32, credits: u32) -> Result[Ref[A, R], CallError]
-pub fn revoke[A: codec, R: codec](r: Ref[A, R], timeout_ms: u32) -> Result[(), CallError] waits
-pub fn delegate[A: codec, R: codec](r: Ref[A, R], generation: u64, birth: PlaceKey, rights: List[Right], validity_ms: u32, credits: u32, request: Inline[u8, 16], timeout_ms: u32) -> Result[u64, CallError] waits
-pub fn withdraw[A: codec, R: codec](r: Ref[A, R], grant: u64, timeout_ms: u32) -> Result[(), CallError] waits
-pub fn ensure(p: Places, key: Bytes, seed: Bytes, template: Option[Template], intent: Intent) -> Result[Ensured, Refused] waits
-pub fn inspect(p: Places, generation: u64, key: Bytes, expected: Option[PlaceKey]) -> Result[Inspection, Refused] waits
-pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, intent: Intent) -> Result[Forked, ForkRefused] waits
-pub fn resolve_cut(p: Places, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, mode: CutMode, intent: Intent) -> Result[CutId, ForkRefused] waits
+pub fn revoke[A: codec, R: codec](r: Ref[A, R], timeout_ms: u32) -> Result[(), CallError]
+pub fn delegate[A: codec, R: codec](r: Ref[A, R], generation: u64, birth: PlaceKey, rights: List[Right], validity_ms: u32, credits: u32, request: Inline[u8, 16], timeout_ms: u32) -> Result[u64, CallError]
+pub fn withdraw[A: codec, R: codec](r: Ref[A, R], grant: u64, timeout_ms: u32) -> Result[(), CallError]
+pub fn ensure(p: Places, key: Bytes, seed: Bytes, template: Option[Template], intent: Intent) -> Result[Ensured, Refused]
+pub fn inspect(p: Places, generation: u64, key: Bytes, expected: Option[PlaceKey]) -> Result[Inspection, Refused]
+pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, intent: Intent) -> Result[Forked, ForkRefused]
+pub fn resolve_cut(p: Places, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, mode: CutMode, intent: Intent) -> Result[CutId, ForkRefused]
 pub fn append_cut_id_prefix(mut out: Bytes, store_hi: u64, store_lo: u64, branch: u32, boundary: CutBoundary) -> bool noalloc
 pub fn cut_id_bytes(id: CutId) -> Bytes
 pub fn cut_id_of_bytes(raw: Bytes) -> Result[CutId, ForkRefused]
-pub fn remove(p: Places, key: Bytes, expected: PlaceKey, intent: Intent) -> Result[(), Refused] waits
-pub fn list(p: Places, generation: u64, after: Option[Bytes], limit: u32) -> Result[List[Child], Refused] waits
-pub fn publish(p: Places, tree: Tree, guard: PublicationGuard, intent: Intent) -> Result[Published, PublishRefused] waits
-pub fn publication(p: Places, intent: Intent) -> Result[Published, PublishRefused] waits
-pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, template: Template, activation: u64, fates: Fates, intent: Intent) -> Result[Moved, MoveRefused] waits
+pub fn remove(p: Places, key: Bytes, expected: PlaceKey, intent: Intent) -> Result[(), Refused]
+pub fn list(p: Places, generation: u64, after: Option[Bytes], limit: u32) -> Result[List[Child], Refused]
+pub fn publish(p: Places, tree: Tree, guard: PublicationGuard, intent: Intent) -> Result[Published, PublishRefused]
+pub fn publication(p: Places, intent: Intent) -> Result[Published, PublishRefused]
+pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, template: Template, activation: u64, fates: Fates, intent: Intent) -> Result[Moved, MoveRefused]
 
 pub fn seed_bytes(s: Seed) -> Bytes
 pub fn seed_key(s: Seed) -> Bytes
 pub fn seed_place(s: Seed) -> PlaceKey
-pub fn seed_hosted_exchange(s: Seed, request: Bytes) -> Option[Bytes] waits
+pub fn seed_hosted_exchange(s: Seed, request: Bytes) -> Option[Bytes]
 ```
 
 `append_cut_id_prefix` appends the first 69 bytes of the 101-byte little-endian
@@ -642,10 +642,10 @@ one it came from open ([Place references](launch.md#place-references)).
 
 ```hirsel signatures core/places
 pub type Operation: key + send = Ensure | List | Remove | Publish | Upgrade | Fork | Expose | Grant | End | Status | Control | Link | Refer | Hosted
-pub fn hosted_exchange(p: Places, request: Bytes) -> Option[Bytes] waits
+pub fn hosted_exchange(p: Places, request: Bytes) -> Option[Bytes]
 pub fn restrict(p: Places, operations: List[Operation]) -> Places
 pub fn ensure_only(p: Places) -> Places
-pub fn within(p: Places, prefix: Bytes) -> Places
+pub fn within(p: Places, prefix: Bytes) -> Places nowait
 pub fn generation(p: Places) -> u64
 ```
 
@@ -816,10 +816,10 @@ it has no `provide` constructor and no attenuation. The four sink operations of 
 `telemetry` module take it:
 
 ```hirsel signatures core/telemetry
-pub fn emit[E: plain](t: Telemetry, name: Name, e: E) noalloc
-pub fn open(t: Telemetry, span: SpanId) noalloc
-pub fn close[E: plain](t: Telemetry, span: SpanId, name: Name, e: E) noalloc
-pub fn add(t: Telemetry, c: Cell, n: u64) noalloc
+pub fn emit[E: plain](t: Telemetry, name: Name, e: E) nowait noalloc
+pub fn open(t: Telemetry, span: SpanId) nowait noalloc
+pub fn close[E: plain](t: Telemetry, span: SpanId, name: Name, e: E) nowait noalloc
+pub fn add(t: Telemetry, c: Cell, n: u64) nowait noalloc
 ```
 
 **Write-only.** Each operation returns `()` whatever the sink did. No operation reports
@@ -866,8 +866,8 @@ in declaration order, of the outermost variant of `d`, or 0 for such a type. A v
 payload enters neither.
 
 ```hirsel signatures core/telemetry
-pub fn dims[D: key](c: Counter[D]) -> u64 noalloc
-pub fn dim[D: key](d: D) -> u64 noalloc
+pub fn dims[D: key](c: Counter[D]) -> u64 nowait noalloc
+pub fn dim[D: key](d: D) -> u64 nowait noalloc
 ```
 
 **The read side.** `TelemetrySource` is the capability to read every unit's sink. It is a
@@ -907,7 +907,7 @@ present reading of the clock every record's stamp comes from, so a reader can pl
 stamp in wall time, and word 2 the processes the launcher started with no region.
 
 ```hirsel signatures core/telemetry
-pub fn drain[B: plain](s: TelemetrySource, slot: u64, sink: u64, mut into: B) -> u64 noalloc
-pub fn cell(s: TelemetrySource, slot: u64, sink: u64, at: u64) -> u64 noalloc
+pub fn drain[B: plain](s: TelemetrySource, slot: u64, sink: u64, mut into: B) -> u64 nowait noalloc
+pub fn cell(s: TelemetrySource, slot: u64, sink: u64, at: u64) -> u64 nowait noalloc
 ```
 

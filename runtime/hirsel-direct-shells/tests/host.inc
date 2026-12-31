@@ -1,6 +1,6 @@
 struct Process { outcome: Reply, input: u64, output: u64, err: u64 }
 struct StatOutcome { outcome: Reply, inode: u64 }
-struct Component { run: fn(u64, u64) -> () }
+struct Component { run: fn(u64, u64) -> () nowait }
 extern fn hirsel_core_entry_grant(config: u64, kind: u8, ordinal: u64) -> u64 noalloc
 extern fn hirsel_core_host_send_secret(ctx: u64, key: u64, wire: u64, secrets: u64, marks: u64, until: u8, clock: u64, deadline: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_clock_advance_to(ctx: u64, hand: u64, mono: u64, site: u64) -> Reply noalloc

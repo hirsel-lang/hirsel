@@ -98,9 +98,10 @@ and [Linux C consumer](tests/abi.c) for runnable examples.
   Call via `c.read(fd, buf, n)`, or `c_void.name(...)` for void. Undeclared
   C imports use the word ABI with one consistent signature. References to
   exports via `c` or `c_void` resolve within the same compilation.
-* Function names are values. Declare a callback as `fn(i32) -> i32` and call
-  it with `f(x)` or `table.run(x)`. Fixed signatures support up to 64 arguments
-  and left-to-right evaluation. There is no closure environment. See the Darwin
+* Function names are values. The bare runtime accepts only plain `nowait`
+  callback types, including in extern parameters. Declare a callback as
+  `fn(i32) -> i32 nowait` and call it with `f(x)` or `table.run(x)`. Fixed
+  signatures support up to 64 arguments and left-to-right evaluation. There is no closure environment. See the Darwin
   exceptions below for direct variadic calls.
 * System V AMD64 assigns integer arguments to six registers and scalar
   `f32` and `f64` arguments independently to eight XMM registers. Remaining

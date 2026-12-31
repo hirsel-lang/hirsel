@@ -979,7 +979,7 @@ fn synthesize_rule_wrapper(mut m: source.syntax.Module, r: u32) -> Option[u32] {
             scope: source.syntax.PLAIN,
             params: source.syntax.Range(start: param_start, len: 1),
             result: Some(result_ty),
-            waits: false,
+            nowait: true,
             noalloc: false,
             nofail: false,
             body: closure_body,
@@ -1242,7 +1242,62 @@ fn sim_qualified_type(
     rule_push_type(mut m, source.syntax.Qualified(module: first, name: nm, args: args))
 }
 
-fn synthesize_sim_wrapper(mut m: source.syntax.Module, r: u32) -> Option[u32] {
+// A generated simulation's entry signature depends on the checked body. A
+// plain test listing resolves that body before adding a wrapper, including
+// the effects of helpers, specialized callbacks and finalizers.
+fn sim_task_rows(
+    m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    recipe: bool,
+    mut stats: compile_stats.CheckStats,
+) -> Result[List[u32], Refusal] {
+    let Some(entry) = view selected else {
+        return Ok([])
+    }
+    if entry.library || entry.row == NONE {
+        return Ok([])
+    }
+    let mut candidates: List[u32] = []
+    for i in 0u64 .. order.max(1u64, list.len(entry.suite)) {
+        let row = if i == 0 { entry.row } else { entry.suite[i] }
+        if !sim_needs_wrapper(m, row) {
+            continue
+        }
+        let f = view m.functions[int.widen(row)]
+        if f.nowait {
+            continue
+        }
+        let mut takes_tasks = false
+        for j in low(f.params) .. high(f.params) {
+            let k = sim_param_syntax_kind(m, f.unit, m.params[j].ty, 0)
+            if k == SIM_PARAM_TASKS || k == SIM_PARAM_CAP {
+                takes_tasks = true
+                break
+            }
+        }
+        if !takes_tasks {
+            ir.push(mut candidates, row)
+        }
+    }
+    if list.is_empty(candidates) {
+        return Ok([])
+    }
+    let mut original = ir.dup(m)
+    let mut listing = ir.dup(entry)
+    listing.row = NONE
+    listing.suite = []
+    let mut count = 0u64
+    let _ = resolve_member(mut original, Some(take listing), mut count, recipe, false, mut stats)?
+    let mut tasks: List[u32] = []
+    for row in candidates {
+        if original.functions[int.widen(row)].waits {
+            ir.push(mut tasks, row)
+        }
+    }
+    Ok(take tasks)
+}
+
+fn synthesize_sim_wrapper(mut m: source.syntax.Module, r: u32, waits: bool) -> Option[u32] {
     if !sim_needs_wrapper(m, r) {
         return None
     }
@@ -1273,7 +1328,7 @@ fn synthesize_sim_wrapper(mut m: source.syntax.Module, r: u32) -> Option[u32] {
             has_seed = true
         }
     }
-    let use_tasks = f.waits || has_tasks || !list.is_empty(cap_indices)
+    let use_tasks = waits || has_tasks || !list.is_empty(cap_indices)
     let input_ty = sim_type_list_expr(mut m, ir.dup(input_tys), at)
     let result_ty = match f.result {
         Some(ty) => ty,
@@ -1448,7 +1503,7 @@ fn synthesize_sim_wrapper(mut m: source.syntax.Module, r: u32) -> Option[u32] {
                 scope: source.syntax.PLAIN,
                 params: source.syntax.Range(start: param_start, len: 1),
                 result: Some(result_ty),
-                waits: false,
+                nowait: true,
                 noalloc: false,
                 nofail: false,
                 body: closure_body,
@@ -1479,11 +1534,7 @@ fn synthesize_sim_wrapper(mut m: source.syntax.Module, r: u32) -> Option[u32] {
         }
         let ctx_ty = sim_type_list_expr(mut m, ir.dup(ctx_tys), at)
         let ctx_expr = if list.is_empty(ctx_toks) {
-            walk_node(
-                mut m,
-                at,
-                source.syntax.Tuple(items: source.syntax.Range(start: 0, len: 0), token: at),
-            )
+            walk_node(mut m, at, Unit(token: at))
         } else if list.len(ctx_toks) == 1 {
             walk_node(mut m, at, source.syntax.Name(token: ctx_toks[0]))
         } else {
@@ -1590,7 +1641,7 @@ fn synthesize_sim_wrapper(mut m: source.syntax.Module, r: u32) -> Option[u32] {
                 scope: source.syntax.PLAIN,
                 params: source.syntax.Range(start: param_start, len: 1),
                 result: Some(result_ty),
-                waits: true,
+                nowait: false,
                 noalloc: false,
                 nofail: false,
                 body: closure_body,
@@ -1659,7 +1710,11 @@ fn needs_test_wrapper(m: source.syntax.Module, row: u32) -> bool {
     is_rule(m.functions[i]) || sim_needs_wrapper(m, row)
 }
 
-fn synthesize_test_wrapper(mut m: source.syntax.Module, row: u32) -> Option[u32] {
+fn synthesize_test_wrapper(
+    mut m: source.syntax.Module,
+    row: u32,
+    tasks: List[u32],
+) -> Option[u32] {
     let i: u64 = int.widen(row)
     if i >= list.len(m.functions) {
         return None
@@ -1667,13 +1722,14 @@ fn synthesize_test_wrapper(mut m: source.syntax.Module, row: u32) -> Option[u32]
     if is_rule(m.functions[i]) {
         synthesize_rule_wrapper(mut m, row)
     } else {
-        synthesize_sim_wrapper(mut m, row)
+        synthesize_sim_wrapper(mut m, row, list.contains(tasks, row))
     }
 }
 
 fn prepare_rule_wrappers(
     mut m: source.syntax.Module,
     selected: Option[MemberEntry],
+    tasks: List[u32],
 ) -> Option[MemberEntry] {
     let Some(found) = selected else {
         return None
@@ -1696,7 +1752,7 @@ fn prepare_rule_wrappers(
     }
     let mut mapped: Map[u32, u32] = map.new()
     if entry.row != NONE && needs_test_wrapper(m, entry.row) {
-        if let Some(w) = synthesize_test_wrapper(mut m, entry.row) {
+        if let Some(w) = synthesize_test_wrapper(mut m, entry.row, tasks) {
             ir.map_insert(mut mapped, entry.row, w)
             entry.row = w
         }
@@ -1706,7 +1762,7 @@ fn prepare_rule_wrappers(
         if let Some(w) = map.get(mapped, row) {
             entry.suite[k] = w
         } else if needs_test_wrapper(m, row) {
-            if let Some(w) = synthesize_test_wrapper(mut m, row) {
+            if let Some(w) = synthesize_test_wrapper(mut m, row, tasks) {
                 ir.map_insert(mut mapped, row, w)
                 entry.suite[k] = w
             }

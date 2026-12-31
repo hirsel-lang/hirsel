@@ -72,7 +72,7 @@ enum ts_symbol_identifiers {
   anon_sym_LPAREN = 50,
   anon_sym_RPAREN = 51,
   anon_sym_own = 52,
-  anon_sym_waits = 53,
+  anon_sym_nowait = 53,
   anon_sym_noalloc = 54,
   anon_sym_nofail = 55,
   anon_sym_PLUS = 56,
@@ -312,7 +312,7 @@ static const char * const ts_symbol_names[] = {
   [anon_sym_LPAREN] = "(",
   [anon_sym_RPAREN] = ")",
   [anon_sym_own] = "own",
-  [anon_sym_waits] = "waits",
+  [anon_sym_nowait] = "nowait",
   [anon_sym_noalloc] = "noalloc",
   [anon_sym_nofail] = "nofail",
   [anon_sym_PLUS] = "+",
@@ -552,7 +552,7 @@ static const TSSymbol ts_symbol_map[] = {
   [anon_sym_LPAREN] = anon_sym_LPAREN,
   [anon_sym_RPAREN] = anon_sym_RPAREN,
   [anon_sym_own] = anon_sym_own,
-  [anon_sym_waits] = anon_sym_waits,
+  [anon_sym_nowait] = anon_sym_nowait,
   [anon_sym_noalloc] = anon_sym_noalloc,
   [anon_sym_nofail] = anon_sym_nofail,
   [anon_sym_PLUS] = anon_sym_PLUS,
@@ -951,7 +951,7 @@ static const TSSymbolMetadata ts_symbol_metadata[] = {
     .visible = true,
     .named = false,
   },
-  [anon_sym_waits] = {
+  [anon_sym_nowait] = {
     .visible = true,
     .named = false,
   },
@@ -4449,71 +4449,71 @@ static bool ts_lex_keywords(TSLexer *lexer, TSStateId state) {
       if (lookahead == 'i') ADVANCE(47);
       END_STATE();
     case 16:
-      if (lookahead == 'a') ADVANCE(48);
-      if (lookahead == 'h') ADVANCE(49);
-      if (lookahead == 'i') ADVANCE(50);
+      if (lookahead == 'h') ADVANCE(48);
+      if (lookahead == 'i') ADVANCE(49);
       END_STATE();
     case 17:
-      if (lookahead == 'u') ADVANCE(51);
+      if (lookahead == 'u') ADVANCE(50);
       END_STATE();
     case 18:
-      if (lookahead == 'e') ADVANCE(52);
+      if (lookahead == 'e') ADVANCE(51);
       END_STATE();
     case 19:
-      if (lookahead == 't') ADVANCE(53);
+      if (lookahead == 't') ADVANCE(52);
       END_STATE();
     case 20:
-      if (lookahead == 'd') ADVANCE(54);
-      if (lookahead == 'n') ADVANCE(55);
-      if (lookahead == 'p') ADVANCE(56);
+      if (lookahead == 'd') ADVANCE(53);
+      if (lookahead == 'n') ADVANCE(54);
+      if (lookahead == 'p') ADVANCE(55);
       END_STATE();
     case 21:
-      if (lookahead == 'o') ADVANCE(57);
+      if (lookahead == 'o') ADVANCE(56);
       END_STATE();
     case 22:
-      if (lookahead == 's') ADVANCE(58);
+      if (lookahead == 's') ADVANCE(57);
       END_STATE();
     case 23:
-      if (lookahead == 'l') ADVANCE(59);
+      if (lookahead == 'l') ADVANCE(58);
       END_STATE();
     case 24:
-      if (lookahead == 'o') ADVANCE(60);
+      if (lookahead == 'o') ADVANCE(59);
       END_STATE();
     case 25:
       ACCEPT_TOKEN(anon_sym_fn);
       END_STATE();
     case 26:
-      if (lookahead == 'r') ADVANCE(61);
+      if (lookahead == 'r') ADVANCE(60);
       END_STATE();
     case 27:
       ACCEPT_TOKEN(anon_sym_if);
       END_STATE();
     case 28:
       ACCEPT_TOKEN(anon_sym_in);
-      if (lookahead == 'e') ADVANCE(62);
-      if (lookahead == 't') ADVANCE(63);
+      if (lookahead == 'e') ADVANCE(61);
+      if (lookahead == 't') ADVANCE(62);
       END_STATE();
     case 29:
-      if (lookahead == 'y') ADVANCE(64);
+      if (lookahead == 'y') ADVANCE(63);
       END_STATE();
     case 30:
-      if (lookahead == 't') ADVANCE(65);
+      if (lookahead == 't') ADVANCE(64);
       END_STATE();
     case 31:
-      if (lookahead == 'm') ADVANCE(66);
+      if (lookahead == 'm') ADVANCE(65);
       END_STATE();
     case 32:
-      if (lookahead == 'o') ADVANCE(67);
+      if (lookahead == 'o') ADVANCE(66);
       END_STATE();
     case 33:
-      if (lookahead == 't') ADVANCE(68);
+      if (lookahead == 't') ADVANCE(67);
       END_STATE();
     case 34:
-      if (lookahead == 't') ADVANCE(69);
+      if (lookahead == 't') ADVANCE(68);
       END_STATE();
     case 35:
-      if (lookahead == 'a') ADVANCE(70);
-      if (lookahead == 'f') ADVANCE(71);
+      if (lookahead == 'a') ADVANCE(69);
+      if (lookahead == 'f') ADVANCE(70);
+      if (lookahead == 'w') ADVANCE(71);
       END_STATE();
     case 36:
       if (lookahead == 'd') ADVANCE(72);
@@ -4557,71 +4557,71 @@ static bool ts_lex_keywords(TSLexer *lexer, TSStateId state) {
       if (lookahead == 'i') ADVANCE(86);
       END_STATE();
     case 49:
-      if (lookahead == 'i') ADVANCE(87);
+      if (lookahead == 't') ADVANCE(87);
       END_STATE();
     case 50:
-      if (lookahead == 't') ADVANCE(88);
+      if (lookahead == 'n') ADVANCE(88);
       END_STATE();
     case 51:
-      if (lookahead == 'n') ADVANCE(89);
+      if (lookahead == 'a') ADVANCE(89);
       END_STATE();
     case 52:
-      if (lookahead == 'a') ADVANCE(90);
+      if (lookahead == 'e') ADVANCE(90);
       END_STATE();
     case 53:
       if (lookahead == 'e') ADVANCE(91);
       END_STATE();
     case 54:
-      if (lookahead == 'e') ADVANCE(92);
+      if (lookahead == 't') ADVANCE(92);
       END_STATE();
     case 55:
-      if (lookahead == 't') ADVANCE(93);
+      if (lookahead == 'y') ADVANCE(93);
       END_STATE();
     case 56:
-      if (lookahead == 'y') ADVANCE(94);
+      if (lookahead == 's') ADVANCE(94);
       END_STATE();
     case 57:
-      if (lookahead == 's') ADVANCE(95);
+      if (lookahead == 'e') ADVANCE(95);
       END_STATE();
     case 58:
-      if (lookahead == 'e') ADVANCE(96);
+      if (lookahead == 's') ADVANCE(96);
       END_STATE();
     case 59:
-      if (lookahead == 's') ADVANCE(97);
+      if (lookahead == 'a') ADVANCE(97);
       END_STATE();
     case 60:
-      if (lookahead == 'a') ADVANCE(98);
+      ACCEPT_TOKEN(anon_sym_for);
+      if (lookahead == 'e') ADVANCE(98);
       END_STATE();
     case 61:
-      ACCEPT_TOKEN(anon_sym_for);
-      if (lookahead == 'e') ADVANCE(99);
+      if (lookahead == 'r') ADVANCE(99);
       END_STATE();
     case 62:
-      if (lookahead == 'r') ADVANCE(100);
+      if (lookahead == 'e') ADVANCE(100);
       END_STATE();
     case 63:
-      if (lookahead == 'e') ADVANCE(101);
-      END_STATE();
-    case 64:
       ACCEPT_TOKEN(anon_sym_key);
       END_STATE();
-    case 65:
+    case 64:
       ACCEPT_TOKEN(anon_sym_let);
       END_STATE();
+    case 65:
+      if (lookahead == 'i') ADVANCE(101);
+      END_STATE();
     case 66:
-      if (lookahead == 'i') ADVANCE(102);
+      if (lookahead == 'p') ADVANCE(102);
       END_STATE();
     case 67:
-      if (lookahead == 'p') ADVANCE(103);
+      if (lookahead == 'c') ADVANCE(103);
       END_STATE();
     case 68:
-      if (lookahead == 'c') ADVANCE(104);
-      END_STATE();
-    case 69:
       ACCEPT_TOKEN(anon_sym_mut);
       END_STATE();
+    case 69:
+      if (lookahead == 'l') ADVANCE(104);
+      END_STATE();
     case 70:
-      if (lookahead == 'l') ADVANCE(105);
+      if (lookahead == 'a') ADVANCE(105);
       END_STATE();
     case 71:
       if (lookahead == 'a') ADVANCE(106);
@@ -4669,65 +4669,65 @@ static bool ts_lex_keywords(TSLexer *lexer, TSStateId state) {
       if (lookahead == 'w') ADVANCE(119);
       END_STATE();
     case 86:
-      if (lookahead == 't') ADVANCE(120);
+      if (lookahead == 'l') ADVANCE(120);
       END_STATE();
     case 87:
-      if (lookahead == 'l') ADVANCE(121);
+      if (lookahead == 'h') ADVANCE(121);
       END_STATE();
     case 88:
-      if (lookahead == 'h') ADVANCE(122);
+      if (lookahead == 'd') ADVANCE(122);
       END_STATE();
     case 89:
-      if (lookahead == 'd') ADVANCE(123);
+      if (lookahead == 'k') ADVANCE(123);
       END_STATE();
     case 90:
-      if (lookahead == 'k') ADVANCE(124);
+      if (lookahead == '_') ADVANCE(124);
+      if (lookahead == 's') ADVANCE(125);
       END_STATE();
     case 91:
-      if (lookahead == '_') ADVANCE(125);
-      if (lookahead == 's') ADVANCE(126);
+      if (lookahead == 'c') ADVANCE(126);
       END_STATE();
     case 92:
-      if (lookahead == 'c') ADVANCE(127);
+      if (lookahead == 'i') ADVANCE(127);
       END_STATE();
     case 93:
-      if (lookahead == 'i') ADVANCE(128);
-      END_STATE();
-    case 94:
       ACCEPT_TOKEN(anon_sym_copy);
       END_STATE();
-    case 95:
-      if (lookahead == 's') ADVANCE(129);
+    case 94:
+      if (lookahead == 's') ADVANCE(128);
       END_STATE();
-    case 96:
+    case 95:
       ACCEPT_TOKEN(anon_sym_else);
       END_STATE();
+    case 96:
+      if (lookahead == 'e') ADVANCE(129);
+      END_STATE();
     case 97:
-      if (lookahead == 'e') ADVANCE(130);
+      if (lookahead == 't') ADVANCE(130);
       END_STATE();
     case 98:
-      if (lookahead == 't') ADVANCE(131);
+      if (lookahead == 'v') ADVANCE(131);
       END_STATE();
     case 99:
-      if (lookahead == 'v') ADVANCE(132);
+      if (lookahead == 't') ADVANCE(132);
       END_STATE();
     case 100:
-      if (lookahead == 't') ADVANCE(133);
+      if (lookahead == 'g') ADVANCE(133);
       END_STATE();
     case 101:
-      if (lookahead == 'g') ADVANCE(134);
+      if (lookahead == 't') ADVANCE(134);
       END_STATE();
     case 102:
-      if (lookahead == 't') ADVANCE(135);
-      END_STATE();
-    case 103:
       ACCEPT_TOKEN(anon_sym_loop);
       END_STATE();
+    case 103:
+      if (lookahead == 'h') ADVANCE(135);
+      END_STATE();
     case 104:
-      if (lookahead == 'h') ADVANCE(136);
+      if (lookahead == 'l') ADVANCE(136);
       END_STATE();
     case 105:
-      if (lookahead == 'l') ADVANCE(137);
+      if (lookahead == 'i') ADVANCE(137);
       END_STATE();
     case 106:
       if (lookahead == 'i') ADVANCE(138);
@@ -4772,61 +4772,61 @@ static bool ts_lex_keywords(TSLexer *lexer, TSStateId state) {
       ACCEPT_TOKEN(anon_sym_view);
       END_STATE();
     case 120:
-      if (lookahead == 's') ADVANCE(148);
+      if (lookahead == 'e') ADVANCE(148);
       END_STATE();
     case 121:
-      if (lookahead == 'e') ADVANCE(149);
-      END_STATE();
-    case 122:
       ACCEPT_TOKEN(anon_sym_with);
       END_STATE();
-    case 123:
+    case 122:
       ACCEPT_TOKEN(anon_sym_bound);
       END_STATE();
-    case 124:
+    case 123:
       ACCEPT_TOKEN(anon_sym_break);
       END_STATE();
-    case 125:
-      if (lookahead == 'a') ADVANCE(150);
+    case 124:
+      if (lookahead == 'a') ADVANCE(149);
       END_STATE();
-    case 126:
+    case 125:
       ACCEPT_TOKEN(anon_sym_bytes);
       END_STATE();
-    case 127:
+    case 126:
       ACCEPT_TOKEN(anon_sym_codec);
       END_STATE();
-    case 128:
-      if (lookahead == 'n') ADVANCE(151);
+    case 127:
+      if (lookahead == 'n') ADVANCE(150);
       END_STATE();
-    case 129:
+    case 128:
       ACCEPT_TOKEN(anon_sym_cross);
       END_STATE();
-    case 130:
+    case 129:
       ACCEPT_TOKEN(anon_sym_false);
       END_STATE();
-    case 131:
+    case 130:
       ACCEPT_TOKEN(anon_sym_float);
       END_STATE();
-    case 132:
-      if (lookahead == 'e') ADVANCE(152);
+    case 131:
+      if (lookahead == 'e') ADVANCE(151);
       END_STATE();
-    case 133:
+    case 132:
       ACCEPT_TOKEN(anon_sym_inert);
       END_STATE();
-    case 134:
-      if (lookahead == 'e') ADVANCE(153);
+    case 133:
+      if (lookahead == 'e') ADVANCE(152);
       END_STATE();
-    case 135:
+    case 134:
       ACCEPT_TOKEN(anon_sym_limit);
       END_STATE();
-    case 136:
+    case 135:
       ACCEPT_TOKEN(anon_sym_match);
       END_STATE();
+    case 136:
+      if (lookahead == 'o') ADVANCE(153);
+      END_STATE();
     case 137:
-      if (lookahead == 'o') ADVANCE(154);
+      if (lookahead == 'l') ADVANCE(154);
       END_STATE();
     case 138:
-      if (lookahead == 'l') ADVANCE(155);
+      if (lookahead == 't') ADVANCE(155);
       END_STATE();
     case 139:
       if (lookahead == 'e') ADVANCE(156);
@@ -4856,28 +4856,28 @@ static bool ts_lex_keywords(TSLexer *lexer, TSStateId state) {
       if (lookahead == 'm') ADVANCE(162);
       END_STATE();
     case 148:
-      ACCEPT_TOKEN(anon_sym_waits);
-      END_STATE();
-    case 149:
       ACCEPT_TOKEN(anon_sym_while);
       END_STATE();
-    case 150:
+    case 149:
       if (lookahead == 'r') ADVANCE(163);
       END_STATE();
-    case 151:
+    case 150:
       if (lookahead == 'u') ADVANCE(164);
       END_STATE();
-    case 152:
+    case 151:
       if (lookahead == 'r') ADVANCE(165);
       END_STATE();
-    case 153:
+    case 152:
       if (lookahead == 'r') ADVANCE(166);
       END_STATE();
-    case 154:
+    case 153:
       if (lookahead == 'c') ADVANCE(167);
       END_STATE();
-    case 155:
+    case 154:
       ACCEPT_TOKEN(anon_sym_nofail);
+      END_STATE();
+    case 155:
+      ACCEPT_TOKEN(anon_sym_nowait);
       END_STATE();
     case 156:
       if (lookahead == 'd') ADVANCE(168);
@@ -6107,7 +6107,7 @@ static const uint16_t ts_parse_table[LARGE_STATE_COUNT][SYMBOL_COUNT] = {
     [anon_sym_LPAREN] = ACTIONS(1),
     [anon_sym_RPAREN] = ACTIONS(1),
     [anon_sym_own] = ACTIONS(1),
-    [anon_sym_waits] = ACTIONS(1),
+    [anon_sym_nowait] = ACTIONS(1),
     [anon_sym_noalloc] = ACTIONS(1),
     [anon_sym_nofail] = ACTIONS(1),
     [anon_sym_PLUS] = ACTIONS(1),
@@ -16216,7 +16216,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_in,
       anon_sym_LBRACK,
       anon_sym_COMMA,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -16320,7 +16320,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_in,
       anon_sym_LBRACK,
       anon_sym_COMMA,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -19487,7 +19487,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_RBRACK,
       anon_sym_LPAREN,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_PLUS,
@@ -19533,7 +19533,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_RBRACK,
       anon_sym_LPAREN,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_PLUS,
@@ -27301,7 +27301,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -27416,7 +27416,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -27454,7 +27454,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_in,
       anon_sym_LBRACK,
       anon_sym_COMMA,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -27463,7 +27463,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1047), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(506), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -27527,7 +27527,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1053), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(454), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -27591,7 +27591,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1067), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(518), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -27780,7 +27780,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1077), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(468), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -27822,7 +27822,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1083), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(501), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -27851,7 +27851,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_in,
       anon_sym_LBRACK,
       anon_sym_COMMA,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -27904,7 +27904,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1089), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(499), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -27968,7 +27968,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1097), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(442), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -28010,7 +28010,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1103), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(484), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -28053,7 +28053,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28099,7 +28099,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28220,7 +28220,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28234,7 +28234,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28248,7 +28248,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28266,7 +28266,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [15338] = 2,
@@ -28278,7 +28278,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28292,7 +28292,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28306,7 +28306,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28320,7 +28320,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28334,7 +28334,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28348,7 +28348,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28362,7 +28362,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28379,12 +28379,12 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [15468] = 5,
     ACTIONS(1155), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1157), 1,
       anon_sym_noalloc,
     ACTIONS(1159), 1,
@@ -28458,7 +28458,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28472,7 +28472,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28486,7 +28486,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28515,7 +28515,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28529,7 +28529,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28546,7 +28546,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [15670] = 2,
@@ -28558,14 +28558,14 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [15686] = 5,
     ACTIONS(1185), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1187), 1,
       anon_sym_noalloc,
     ACTIONS(1189), 1,
@@ -28593,7 +28593,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [15728] = 2,
@@ -28605,7 +28605,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28619,7 +28619,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28633,7 +28633,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28647,7 +28647,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28664,7 +28664,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [15810] = 2,
@@ -28676,7 +28676,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28694,7 +28694,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [15846] = 2,
@@ -28706,7 +28706,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28720,7 +28720,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28734,7 +28734,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28748,7 +28748,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28765,12 +28765,12 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [15928] = 5,
     ACTIONS(1211), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1213), 1,
       anon_sym_noalloc,
     ACTIONS(1215), 1,
@@ -28794,7 +28794,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28808,7 +28808,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28822,7 +28822,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28836,7 +28836,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28850,7 +28850,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28864,7 +28864,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28873,7 +28873,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1225), 1,
       anon_sym_DASH_GT,
     ACTIONS(1227), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(620), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -28896,7 +28896,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28926,7 +28926,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28944,14 +28944,14 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16142] = 6,
     ACTIONS(1225), 1,
       anon_sym_DASH_GT,
     ACTIONS(1245), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(600), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -28974,7 +28974,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -28988,7 +28988,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29005,12 +29005,12 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16216] = 5,
     ACTIONS(1251), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1253), 1,
       anon_sym_noalloc,
     ACTIONS(1255), 1,
@@ -29029,7 +29029,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1225), 1,
       anon_sym_DASH_GT,
     ACTIONS(1257), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(614), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -29047,7 +29047,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1225), 1,
       anon_sym_DASH_GT,
     ACTIONS(1261), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(549), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -29065,7 +29065,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1225), 1,
       anon_sym_DASH_GT,
     ACTIONS(1265), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(558), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -29083,7 +29083,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1225), 1,
       anon_sym_DASH_GT,
     ACTIONS(1269), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(568), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -29101,7 +29101,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1225), 1,
       anon_sym_DASH_GT,
     ACTIONS(1273), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(573), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -29119,7 +29119,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1225), 1,
       anon_sym_DASH_GT,
     ACTIONS(1277), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(585), 1,
       sym__return_type,
     ACTIONS(3), 2,
@@ -29177,7 +29177,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29191,7 +29191,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29205,7 +29205,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29223,7 +29223,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16496] = 2,
@@ -29235,7 +29235,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29249,14 +29249,14 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16528] = 5,
     ACTIONS(1304), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1306), 1,
       anon_sym_noalloc,
     ACTIONS(1308), 1,
@@ -29283,12 +29283,12 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16568] = 5,
     ACTIONS(1312), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1314), 1,
       anon_sym_noalloc,
     ACTIONS(1316), 1,
@@ -29312,7 +29312,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29326,7 +29326,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29343,7 +29343,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16640] = 2,
@@ -29355,14 +29355,14 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16656] = 5,
     ACTIONS(1322), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1324), 1,
       anon_sym_noalloc,
     ACTIONS(1326), 1,
@@ -29390,7 +29390,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16698] = 2,
@@ -29402,7 +29402,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29416,7 +29416,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29430,7 +29430,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29444,7 +29444,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29462,7 +29462,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16782] = 2,
@@ -29474,7 +29474,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29488,7 +29488,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29502,7 +29502,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29516,7 +29516,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -29533,12 +29533,12 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16864] = 5,
     ACTIONS(1348), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1350), 1,
       anon_sym_noalloc,
     ACTIONS(1352), 1,
@@ -29566,7 +29566,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_COMMA,
       anon_sym_RBRACK,
       anon_sym_RPAREN,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_LBRACE,
       anon_sym_EQ,
   [16906] = 3,
@@ -29621,7 +29621,7 @@ static const uint16_t ts_small_parse_table[] = {
       sym__trivia_newline,
     ACTIONS(1111), 6,
       sym__expression_newline,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -29691,7 +29691,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1117), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -29732,7 +29732,7 @@ static const uint16_t ts_small_parse_table[] = {
       sym__expression_newline,
       anon_sym_in,
       anon_sym_COMMA,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -29916,7 +29916,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1336), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17332] = 2,
@@ -29926,7 +29926,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1201), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -29938,7 +29938,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1207), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -29950,7 +29950,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1207), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -29965,12 +29965,12 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1101), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17390] = 5,
     ACTIONS(1446), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1448), 1,
       anon_sym_noalloc,
     ACTIONS(1450), 1,
@@ -29990,7 +29990,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1217), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30002,7 +30002,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1221), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30014,7 +30014,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1221), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30026,7 +30026,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1081), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30042,7 +30042,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1239), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17484] = 2,
@@ -30052,7 +30052,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1239), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30064,7 +30064,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1239), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30079,12 +30079,12 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1081), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17528] = 5,
     ACTIONS(1456), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1458), 1,
       anon_sym_noalloc,
     ACTIONS(1460), 1,
@@ -30104,7 +30104,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1051), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30116,7 +30116,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1294), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30128,7 +30128,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1294), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30140,7 +30140,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1045), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30156,7 +30156,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1296), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17622] = 2,
@@ -30166,7 +30166,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1296), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30178,7 +30178,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1296), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30194,7 +30194,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1151), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17668] = 3,
@@ -30207,12 +30207,12 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1045), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17684] = 5,
     ACTIONS(1470), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1472), 1,
       anon_sym_noalloc,
     ACTIONS(1474), 1,
@@ -30232,7 +30232,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1318), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30244,7 +30244,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1318), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30259,7 +30259,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1065), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17748] = 2,
@@ -30269,14 +30269,14 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1065), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17762] = 5,
     ACTIONS(1476), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1478), 1,
       anon_sym_noalloc,
     ACTIONS(1480), 1,
@@ -30300,7 +30300,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1328), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17800] = 2,
@@ -30310,7 +30310,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1328), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30322,7 +30322,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1328), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30334,7 +30334,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1219), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30346,7 +30346,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1334), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30373,7 +30373,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1336), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30385,7 +30385,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1336), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30397,7 +30397,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1342), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30409,7 +30409,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1342), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30424,12 +30424,12 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1334), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [17948] = 5,
     ACTIONS(1494), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1496), 1,
       anon_sym_noalloc,
     ACTIONS(1498), 1,
@@ -30449,7 +30449,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1137), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30461,7 +30461,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1137), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30473,7 +30473,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1201), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30489,7 +30489,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1141), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [18028] = 2,
@@ -30499,7 +30499,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1141), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30511,7 +30511,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1141), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30523,7 +30523,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1147), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30535,7 +30535,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1147), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30547,7 +30547,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1151), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30559,7 +30559,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1151), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30571,7 +30571,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1223), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30582,7 +30582,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1504), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(257), 1,
       sym_block,
     STATE(652), 1,
@@ -30603,7 +30603,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1051), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [18166] = 7,
@@ -30612,7 +30612,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1508), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(123), 1,
       sym_block,
     STATE(655), 1,
@@ -30625,7 +30625,7 @@ static const uint16_t ts_small_parse_table[] = {
       anon_sym_nofail,
   [18190] = 5,
     ACTIONS(1512), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1514), 1,
       anon_sym_noalloc,
     ACTIONS(1516), 1,
@@ -30660,7 +30660,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1175), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30671,7 +30671,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1520), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(138), 1,
       sym_block,
     STATE(656), 1,
@@ -30689,7 +30689,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1177), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30731,7 +30731,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1231), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30758,7 +30758,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1043), 1,
       anon_sym_DASH_GT,
     ACTIONS(1528), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     STATE(237), 1,
       sym_block,
     STATE(643), 1,
@@ -30776,7 +30776,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1181), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30788,7 +30788,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1181), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30803,7 +30803,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1075), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [18426] = 2,
@@ -30813,14 +30813,14 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1075), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [18440] = 5,
     ACTIONS(1532), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1534), 1,
       anon_sym_noalloc,
     ACTIONS(1536), 1,
@@ -30844,7 +30844,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1191), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [18478] = 2,
@@ -30854,7 +30854,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1191), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30866,7 +30866,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1191), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30881,7 +30881,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1095), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [18522] = 2,
@@ -30891,14 +30891,14 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1095), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [18536] = 5,
     ACTIONS(1542), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1544), 1,
       anon_sym_noalloc,
     ACTIONS(1546), 1,
@@ -30947,7 +30947,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1179), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30959,7 +30959,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1197), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30971,7 +30971,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1199), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30983,7 +30983,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1101), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -30999,7 +30999,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1201), 5,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_SEMI,
       anon_sym_RBRACE,
   [18668] = 2,
@@ -31009,7 +31009,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(1139), 7,
       sym__expression_newline,
       anon_sym_in,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_SEMI,
@@ -31063,7 +31063,7 @@ static const uint16_t ts_small_parse_table[] = {
       sym__trivia_newline,
     ACTIONS(1562), 5,
       anon_sym_DASH_GT,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -31100,7 +31100,7 @@ static const uint16_t ts_small_parse_table[] = {
       sym__trivia_newline,
     ACTIONS(1564), 5,
       anon_sym_DASH_GT,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -31122,7 +31122,7 @@ static const uint16_t ts_small_parse_table[] = {
       sym__trivia_newline,
     ACTIONS(1568), 5,
       anon_sym_DASH_GT,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -31170,7 +31170,7 @@ static const uint16_t ts_small_parse_table[] = {
       sym__trivia_newline,
     ACTIONS(1584), 5,
       anon_sym_DASH_GT,
-      anon_sym_waits,
+      anon_sym_nowait,
       anon_sym_noalloc,
       anon_sym_nofail,
       anon_sym_LBRACE,
@@ -31190,7 +31190,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(49), 1,
       anon_sym_LBRACE,
     ACTIONS(1591), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1593), 1,
       anon_sym_noalloc,
     ACTIONS(1595), 1,
@@ -31289,7 +31289,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(49), 1,
       anon_sym_LBRACE,
     ACTIONS(1597), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1599), 1,
       anon_sym_noalloc,
     ACTIONS(1601), 1,
@@ -31331,7 +31331,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(165), 1,
       anon_sym_LBRACE,
     ACTIONS(1603), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1605), 1,
       anon_sym_noalloc,
     ACTIONS(1607), 1,
@@ -31345,7 +31345,7 @@ static const uint16_t ts_small_parse_table[] = {
     ACTIONS(165), 1,
       anon_sym_LBRACE,
     ACTIONS(1609), 1,
-      anon_sym_waits,
+      anon_sym_nowait,
     ACTIONS(1611), 1,
       anon_sym_noalloc,
     ACTIONS(1613), 1,

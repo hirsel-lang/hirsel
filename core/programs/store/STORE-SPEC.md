@@ -53,8 +53,8 @@ pub fn bucket_transport(kind: Kind) -> Option[Transport]
 pub type Shortage: send { need: u64, have: u64, parts: List[(String, u64)] }
 pub fn directory_writer_need(o: Settings) -> u64
 pub fn place_need(kind: Kind, o: Settings) -> Result[u64, Shortage]
-pub fn directory_place_need(d: Dir, clock: Clock, o: Settings) -> Result[u64, Error] waits
-pub fn require_writable_directory(d: Dir, target: String) -> Result[(), Error] waits
+pub fn directory_place_need(d: Dir, clock: Clock, o: Settings) -> Result[u64, Error]
+pub fn require_writable_directory(d: Dir, target: String) -> Result[(), Error]
 pub opaque type PlacePlan: send
 pub fn planned(kind: Kind, share: u64, o: Settings) -> Result[PlacePlan, Shortage]
 pub fn planned_bytes(p: PlacePlan) -> u64
@@ -65,14 +65,14 @@ pub fn writer_bytes(p: WriterPlan) -> u64
 
 pub opaque type Db                         // not send: holds Task handles (CONC-1/2). RUN db_task.
 pub type Refusal { error: Error, authority: Authority }   // D1: a failed open's error and the Authority it took, handed back whole
-pub fn open_authority(tasks: Tasks, take authority: Authority, c: Clock, r: Random, input: Opening) -> Result[Db, Refusal] waits   // opens; a writer open of objects@1 or sim@1 claims (§12.3); takes `authority`, hands it back with every failure
-pub fn close(take db: Db) -> Result[(), Error] waits   // §1.10: always consumes, always releases and joins
+pub fn open_authority(tasks: Tasks, take authority: Authority, c: Clock, r: Random, input: Opening) -> Result[Db, Refusal]   // opens; a writer open of objects@1 or sim@1 claims (§12.3); takes `authority`, hands it back with every failure
+pub fn close(take db: Db) -> Result[(), Error]   // §1.10: always consumes, always releases and joins
 pub fn identity(db: Db) -> StoreId
 pub type DirectoryLocator: send = DirectDir(Dir) | Subdir(Dir, String)   // §3.4b: durable locator; Subdir holds 0 per-session dir FDs while idle
 pub opaque type IdleDirectory: send
-pub fn deactivate(take db: Db) -> Result[IdleDirectory, Error] waits
-pub fn deactivate_at(take db: Db, take locator: DirectoryLocator) -> Result[IdleDirectory, Error] waits
-pub fn activate(idle: IdleDirectory, tasks: Tasks, c: Clock, r: Random) -> Result[Db, Error] waits
+pub fn deactivate(take db: Db) -> Result[IdleDirectory, Error]
+pub fn deactivate_at(take db: Db, take locator: DirectoryLocator) -> Result[IdleDirectory, Error]
+pub fn activate(idle: IdleDirectory, tasks: Tasks, c: Clock, r: Random) -> Result[Db, Error]
 pub fn idle_from_opening(take locator: DirectoryLocator, store: StoreId, input: Opening) -> Result[IdleDirectory, Error]
 pub opaque type DirectorySession
 ```
@@ -248,28 +248,28 @@ pub fn seq_key_span[V](t: SeqTable[V], lo: Bound[u64], hi: Bound[u64]) -> Result
 pub fn declared_table[K, V](t: TableDecl[K, V]) -> Result[Table[K, V], Error]
 
 pub fn index[J, K, V](mut d: Declare, mut t: TableDecl[K, V], name: String, kind: IndexKind,
-        by: StaticFn[fn(K, V) -> Result[List[J], Capacity]], take key: std.codec.Key[J]) -> Result[Index[J, K, V, ()], Error]
+        by: StaticFn[fn(K, V) -> Result[List[J], Capacity] nowait], take key: std.codec.Key[J]) -> Result[Index[J, K, V, ()], Error]
 pub fn index_one[J, K, V](mut d: Declare, mut t: TableDecl[K, V], name: String, kind: IndexKind,
-        by: StaticFn[fn(K, V) -> Result[J, Capacity]], take key: std.codec.Key[J]) -> Result[Index[J, K, V, ()], Error]
+        by: StaticFn[fn(K, V) -> Result[J, Capacity] nowait], take key: std.codec.Key[J]) -> Result[Index[J, K, V, ()], Error]
 pub fn covering[J, K, V, P](mut d: Declare, mut t: TableDecl[K, V], name: String, kind: IndexKind,
-        by: StaticFn[fn(K, V) -> Result[List[J], Capacity]], take key: std.codec.Key[J],
-        project: StaticFn[fn(K, V) -> Result[P, Capacity]], take payload: std.codec.Codec[P]) -> Result[Index[J, K, V, P], Error]
+        by: StaticFn[fn(K, V) -> Result[List[J], Capacity] nowait], take key: std.codec.Key[J],
+        project: StaticFn[fn(K, V) -> Result[P, Capacity] nowait], take payload: std.codec.Codec[P]) -> Result[Index[J, K, V, P], Error]
 pub fn covering_row[J, K, V](mut d: Declare, mut t: TableDecl[K, V], name: String, kind: IndexKind,
-        by: StaticFn[fn(K, V) -> Result[List[J], Capacity]], take key: std.codec.Key[J]) -> Result[Index[J, K, V, V], Error]   // the identity projection
+        by: StaticFn[fn(K, V) -> Result[List[J], Capacity] nowait], take key: std.codec.Key[J]) -> Result[Index[J, K, V, V], Error]   // the identity projection
 pub fn finish[K, V](mut d: Declare, take t: TableDecl[K, V]) -> Result[Table[K, V], Error]
 pub fn declare(db: Db, mode: Mode) -> Result[Declare, Error]             // Migrate or Open; Follower is `declare_follower`
-pub fn declare_migrate(mut db: Db) -> Result[Declare, Error] waits       // hydrates a lazy Directory checkpoint before starting `Migrate`
+pub fn declare_migrate(mut db: Db) -> Result[Declare, Error]       // hydrates a lazy Directory checkpoint before starting `Migrate`
 pub fn declare_follower(f: Follower) -> Declare
 pub fn declare_read_only(source: ReadOnly) -> Declare
 pub fn seal_read_only(source: ReadOnly, take d: Declare) -> Result[(), Error]
-pub fn bind_read_only[H](source: ReadOnly, schema: fn(mut Declare) -> Result[H, Error]) -> Result[H, Error]
-pub fn seal(mut db: Db, take d: Declare) -> Result[Ticket, Error] waits  // Migrate: the one schema commit; Open: checks undeclared names, commits nothing
+pub fn bind_read_only[H](source: ReadOnly, schema: fn(mut Declare) -> Result[H, Error] nowait) -> Result[H, Error]
+pub fn seal(mut db: Db, take d: Declare) -> Result[Ticket, Error]  // Migrate: the one schema commit; Open: checks undeclared names, commits nothing
 pub fn seal_follower(f: Follower, take d: Declare) -> Result[(), Error]  // checks undeclared names at the captured base
 
 pub fn former(mut d: Declare, name: String) -> Result[(), Error]                 // "Former and renamed collections"
 pub fn renamed(mut d: Declare, from: String, to: String) -> Result[(), Error]
 pub fn evolve[O: codec, N: codec, E: inert + send, A](mut d: Declare, name: String, // "Evolving rows"
-        reads: ReadList, env: E, hop: StaticFn[fn(mut Lookup, E, take O) -> Result[N, A]]) -> Result[(), Error]
+        reads: ReadList, env: E, hop: StaticFn[fn(mut Lookup, E, take O) -> Result[N, A] nowait]) -> Result[(), Error]
 pub fn compact(mut d: Declare, name: String) -> Result[(), Error]
 pub opaque type FormerTable[K, V]: send                                       // "Seeding tables"
 pub opaque type Target[K, V]: shareable + send
@@ -281,10 +281,10 @@ pub fn seed_target[K, V](mut d: Declare, name: String, take key: std.codec.Key[K
         take value: std.codec.Codec[V]) -> Result[Target[K, V], Error]
 pub fn owns[K, V](t: Target[K, V]) -> Owned
 pub fn seed_from[K, V, E: inert + send, A](mut d: Declare, name: String, source: Table[K, V], filled: List[Owned],
-        reads: ReadList, env: E, fold: StaticFn[fn(mut Seed, mut Lookup, E, K, take V) -> Result[(), A]]) -> Result[(), Error]
+        reads: ReadList, env: E, fold: StaticFn[fn(mut Seed, mut Lookup, E, K, take V) -> Result[(), A] nowait]) -> Result[(), Error]
 pub fn seed_from_former[K, V, E: inert + send, A](mut d: Declare, name: String, source: FormerTable[K, V],
         filled: List[Owned], reads: ReadList, env: E,
-        fold: StaticFn[fn(mut Seed, mut Lookup, E, K, take V) -> Result[(), A]]) -> Result[(), Error]
+        fold: StaticFn[fn(mut Seed, mut Lookup, E, K, take V) -> Result[(), A] nowait]) -> Result[(), Error]
 pub fn emit[K, V](mut out: Seed, t: Target[K, V], key: K, value: V) -> Result[(), Error]
 pub opaque type ReadHandle: shareable + send                                  // "Reads in a hop or seed"
 pub opaque type ReadList: shareable + send
@@ -312,7 +312,7 @@ Renaming a sequence table preserves both IDs. A compatible schema append keeps b
 
 An applicable `evolve` or `compact` follows the table planner below. Each input key produces exactly one value at that key under the single new schema number. The cut gives the rows and rebuilt indexes fresh IDs and retains the original private counter ID and its live value, even if all rows were erased. The first row ID identifies the line through subsequent conversions and renames. Planning reports one table build and one observer cut. Earlier handles remain readable on their snapshots. A write through an earlier handle, including a parked transaction resumed after the cut, fails with `Stale(old id)` before allocation. A fresh declaration or an inapplicable instruction follows the ordinary stored-shape rules.
 
-**The registry (DX Q1).** Each `Db` and each `Follower` owns one index registry: a map from table id to the erased extractors and projections of that table's indexes, in declaration order. Each entry is an owning `own[send] fn(K, V) -> Result[(List[Bytes], Bytes), Capacity]` that returns the sorted, deduplicated encoded keys and the encoded payload. `seal` installs it. A write `Tx` made by `run`, `run_on` or `serve` borrows the Store operations for its declared index rows. The database owns the extractors while the attempt runs. In a packed body, the mutable draft and the read-only index operations are separate parameters. `run_draft`, `serve_draft` and `resume_draft` (and their caller-borrowed `*_scoped` forms, alongside `look_scoped`) run such a body, and `apply_body` gives it the `Tx` for the call. A read-only transaction receives no write operations. `put` and `delete` look up the table id there, once per call. A table id the registry lacks (a `Table` from another `Declare` of this open) is `Stale(id)`. So there is no epoch: the catalog and the registry change together, at `seal`, and a handle names only an id. A `Follower`'s registry has no extractors, and its Tx cannot be a write Tx.
+**The registry (DX Q1).** Each `Db` and each `Follower` owns one index registry: a map from table id to the erased extractors and projections of that table's indexes, in declaration order. Each entry is an owning `own[send] fn(K, V) -> Result[(List[Bytes], Bytes), Capacity] nowait` that returns the sorted, deduplicated encoded keys and the encoded payload. `seal` installs it. A write `Tx` made by `run`, `run_on` or `serve` borrows the Store operations for its declared index rows. The database owns the extractors while the attempt runs. In a packed body, the mutable draft and the read-only index operations are separate parameters. `run_draft`, `serve_draft` and `resume_draft` (and their caller-borrowed `*_scoped` forms, alongside `look_scoped`) run such a body, and `apply_body` gives it the `Tx` for the call. A read-only transaction receives no write operations. `put` and `delete` look up the table id there, once per call. A table id the registry lacks (a `Table` from another `Declare` of this open) is `Stale(id)`. So there is no epoch: the catalog and the registry change together, at `seal`, and a handle names only an id. A `Follower`'s registry has no extractors, and its Tx cannot be a write Tx.
 
 **What `Declare` does, by mode.**
 - The catalog entry of a table holds its name, its key schema, its value schema list (D1, below) and, for each index, the index's:
@@ -365,7 +365,7 @@ pub type IndexState: codec + shareable + send = Backfilling(Option[Bytes]) | Pub
 - **`Public`.** The index is complete and serves reads.
 - **`Failed(first, second)`.** The builder found one `Unique` key under two primary keys, `first` (the entry's owner) and `second` (the row that repeats it). Reads are `NotReady(name)`. `rebuild_index`, or a `Migrate` declaration of the index, restarts it from an empty index.
 
-**Aggregates.** `aggregate[G, K, V](mut d, mut t, name, by: StaticFn[fn(K, V) -> Result[List[(G, u64)], Capacity]], key: Key[G]) -> Result[Aggregate[G], Error]` declares an aggregate index over `t`. Each row gives the parts `(g, value)`; the row counts once in each distinct group it names, with the sum of the values it gave that group.
+**Aggregates.** `aggregate[G, K, V](mut d, mut t, name, by: StaticFn[fn(K, V) -> Result[List[(G, u64)], Capacity] nowait], key: Key[G]) -> Result[Aggregate[G], Error]` declares an aggregate index over `t`. Each row gives the parts `(g, value)`; the row counts once in each distinct group it names, with the sum of the values it gave that group.
 - **Rows.** The aggregate's collection holds one row per group with rows: key `id u32 BE ‖ G`, value `count u64 LE ‖ sum u64 LE`. A group whose count reaches 0 has no row.
 - **Writes.** `put` and `delete` plan each changed group's new totals (the old row's part out, the new row's in) with the rest of the edit, before staging any of it. A sum past `u64` is `Limit(Value)`.
 - **Claims.** A write changes the totals only where the aggregate claims the row: a `Public` aggregate, or a `Backfilling(Some(c))` one with the row's key at or before `c`. A row past the cursor is counted once, by the chunk that reaches it. This differs from an entry index, whose writes run ahead of the cursor: an overwrite there is idempotent, an increment is not.
@@ -388,11 +388,11 @@ A block with one to seven integer members stores their slot numbers in strictly 
 PostgreSQL GIN keeps a short posting list with its term and moves larger lists to posting trees (PostgreSQL, `src/backend/access/gin/README`). Lucene's `Lucene104PostingsFormat` and Tantivy's `src/postings/compression/mod.rs` pack ordered document IDs in blocks. Hirsel's integer mask gives each row a stable bit address for transactional edits. Search's block-max reader (`search/blockmax.hirsel`) keeps scoring metadata separately so it can skip reading the member keys and scores of a pruned block.
 
 **Search form B (form A, D14 = A).** The `search@1` package ranks a table's rows by BM25. It uses only public store calls (D10). The caller chooses term-frequency saturation `k1` and length normalization `b` through the package's [`bm25` constructor](https://github.com/hirsel-lang/search/blob/main/search/README.md) for indexed and in-memory ranking.
-- **Declaration.** `search.declare(mut d, mut t, name, stop_words, terms)` takes one extractor, `terms: StaticFn[fn(K, V) -> Result[List[(Term, u64)], Capacity]]`. Normally it is `search.analyze(analyzer, text)`: one `(Corpus, length)` part, then one `(Posting(term, tf, length), 1)` part for each distinct term. It declares:
+- **Declaration.** `search.declare(mut d, mut t, name, stop_words, terms)` takes one extractor, `terms: StaticFn[fn(K, V) -> Result[List[(Term, u64)], Capacity] nowait]`. Normally it is `search.analyze(analyzer, text)`: one `(Corpus, length)` part, then one `(Posting(term, tf, length), 1)` part for each distinct term. It declares:
   - `name.stats`, an aggregate whose group key codec writes `0` for `Corpus` and `1 ‖ term` for a posting. The corpus group's totals are the row count N and the token sum. A term group's count is its document frequency. A row with no terms is counted in N. The store records the extractor's revision, so a changed analyzer rebuilds it.
   - `name`, a projector over the table (§1.14) with the default cadence. Its `name.mentions` table maps a generation and primary key to the row's token count and terms, or a delete mask. The shared posting index `name.postings` on these mentions supplies the member keys. For each generation, term and block base, `name.headers` records the last key, count and least token count for each distinct term frequency. For each generation and term, `name.ceilings` records the Pareto frontier of those blocks' (term frequency, least token count) pairs, in increasing term frequency, written in the fold's own transactions and dropped with the generation. The headers were `name.blocks` before the ceilings existed: a store holding `name.blocks` refuses the declaration (`Undeclared`) and is rebuilt from the source. `name.scores` stores one packed entry per block holding each member's term frequency and token count in ascending key order: frame-of-reference bitpacked lanes of `tf - 1` and of the token count less the block's least, behind a two-byte width header and the least count as a varint, or, where that is smaller, both lanes as LEB128 varints behind an escape byte. The posting index gives the member count. A store whose `name.scores` holds the earlier raw-word layout refuses the declaration (its value type changed) and is rebuilt from the source.
 - **Writes.** There is no search write call. The aggregate changes in the row's own transaction; the generations change only through `tend`'s projector quanta (§11.12a).
-- **Query.** `search.query(tx, s, text, k, params, allows)` reads the corpus group and one group per distinct query term in `tx`. It takes no `waits`. It scores every tail row (`read_tail`) from the row itself, or every row when there is no base. Then it reads every live generation's ceiling row for each query term. A generation's ceiling is, per term, the greatest contribution over its frontier multiplied by 1 + 2^-48, summed in query order: contribution grows with tf exactly and is monotone in token count with rounding, and its five correctly rounded operations put a dominated pair's computed value within a factor 1 + 2^-50 of the dominating pair's, so no row of the generation scores above it. Generations with no query term are skipped. The rest are visited by ceiling descending, then oldest first; once the heap is full, a generation whose ceiling is below the k-th score stops the visit without reading any header, posting or score of it or of the generations after it. For each generation visited, it reads the query terms' block headers and moves through their postings in windows: a window ends at the least last key of the blocks the terms stand in. A window whose block bounds, summed in query order, cannot enter the heap is passed without reading a posting. Otherwise the terms whose bounds, taken from the least, cannot place a row alone are non-essential: they are read only at a row the essential terms hold, and only when that row's own contributions plus their block bounds can still enter. Every row read is scored with form A's arithmetic in query order. A block's bound is the greatest contribution over its frontier; each correctly rounded operation of the contribution is monotone, so no posting exceeds it. A bound equal to the k-th score prunes only where every row it covers has a key after the k-th hit's, which loses the tie. A row that would enter is checked against the tail's keys and each newer generation's mentions, then `allows(key)`. A query in a transaction sees that transaction's own writes. Equal scores rank in increasing order of the primary key's encoded bytes. `search.query_filtered(tx, s, text, k, params, filter, ordinal, allows)` takes a `Filter = Every | Only(BitSet)` over `ordinal(key)`, as `hirsel.ai/vector@1`'s prefilter: a tail row outside it is not scored, and a loaded posting block keeps only the rows inside it, so a block with none is passed without fetching its `name.scores` entry.
+- **Query.** `search.query(tx, s, text, k, params, allows)` reads the corpus group and one group per distinct query term in `tx`. It never waits. It scores every tail row (`read_tail`) from the row itself, or every row when there is no base. Then it reads every live generation's ceiling row for each query term. A generation's ceiling is, per term, the greatest contribution over its frontier multiplied by 1 + 2^-48, summed in query order: contribution grows with tf exactly and is monotone in token count with rounding, and its five correctly rounded operations put a dominated pair's computed value within a factor 1 + 2^-50 of the dominating pair's, so no row of the generation scores above it. Generations with no query term are skipped. The rest are visited by ceiling descending, then oldest first; once the heap is full, a generation whose ceiling is below the k-th score stops the visit without reading any header, posting or score of it or of the generations after it. For each generation visited, it reads the query terms' block headers and moves through their postings in windows: a window ends at the least last key of the blocks the terms stand in. A window whose block bounds, summed in query order, cannot enter the heap is passed without reading a posting. Otherwise the terms whose bounds, taken from the least, cannot place a row alone are non-essential: they are read only at a row the essential terms hold, and only when that row's own contributions plus their block bounds can still enter. Every row read is scored with form A's arithmetic in query order. A block's bound is the greatest contribution over its frontier; each correctly rounded operation of the contribution is monotone, so no posting exceeds it. A bound equal to the k-th score prunes only where every row it covers has a key after the k-th hit's, which loses the tie. A row that would enter is checked against the tail's keys and each newer generation's mentions, then `allows(key)`. A query in a transaction sees that transaction's own writes. Equal scores rank in increasing order of the primary key's encoded bytes. `search.query_filtered(tx, s, text, k, params, filter, ordinal, allows)` takes a `Filter = Every | Only(BitSet)` over `ordinal(key)`, as `hirsel.ai/vector@1`'s prefilter: a tail row outside it is not scored, and a loaded posting block keeps only the rows inside it, so a block with none is passed without fetching its `name.scores` entry.
 - **Cost.** Each query scores every unprojected tail row. Block-max pruning applies to published generations.
 - **Readiness.** If the aggregate is not `Public`, the query is `NotReady` with its name. Before the projector first publishes, the query scores every row. `search.rebuild(mut db, s)` demotes the aggregate and requests a rebuild of the generations.
 - **Overflow.** A term group's sum equals its count, which is at most the row count, so it cannot overflow. A corpus sum past `u64` on a put to a `Public` aggregate is `Limit(Value)`, and the write stages nothing. During a build it is the stall described under "Aggregates".
@@ -429,7 +429,7 @@ PostgreSQL GIN keeps a short posting list with its term and moves larger lists t
 - `WalkReport { checked, done, findings }`: `checked` counts the rows and entries read since `begin_verify`; `done` says no index is left, and the walk then starts again from the first index.
 - **Not here.** A read-only walk for an operator's request (Store 1.4) and the Tiered location classes 3 and 4 on crash cuts (L41's walker, after 2010 S3–S5).
 
-**Expiry (Store 4.1, plan §III.4).** `expire_rows[K, V](mut d, mut t, by: StaticFn[fn(K, V) -> Option[u64]]) -> Result[(), Error]` declares that `t`'s rows expire: `by` gives a row its expiry time in keyed-time milliseconds (`keyed_time`, §1.8), or `None` for a row that never expires.
+**Expiry (Store 4.1, plan §III.4).** `expire_rows[K, V](mut d, mut t, by: StaticFn[fn(K, V) -> Option[u64] nowait]) -> Result[(), Error]` declares that `t`'s rows expire: `by` gives a row its expiry time in keyed-time milliseconds (`keyed_time`, §1.8), or `None` for a row that never expires.
 - **No index kind of its own.** The declaration is an ordinary `Many` index on `key_u64`, named `hirsel.expiry` on that table: entry `id u32 BE ‖ at u64 BE ‖ K`, no payload. A row with `None` has no entry. Its record, composite identity, states, builder, drift, walker and catch-up are every index's, and no format changes. A table has at most one expiry; a second declaration is `Exists`. A release that stops declaring it drops the index under `Migrate` and is `Undeclared("hirsel.expiry")` under `Open`, as for any index.
 - **The sweep.** `sweep_expired(mut db, limits: Limits) -> Result[Swept, Error]` reads `now = keyed_time(db)` once and deletes, in one commit at that time, the rows whose expiry is at or before `now`, in (table catalog order, expiry, key) order, through the ordinary delete: every index and aggregate on the table changes in the same commit and the change feed sees an ordinary delete. It takes at most `limits.rows` rows and, after the first, stops before the row bytes it takes would pass `limits.byte_limit`; the first due row always goes, so a row larger than the limit is not stuck. `Swept { rows, ticket }` gives the count and the commit, `ticket: None` when nothing was due. `limits.rows == 0` is `Limit(Transaction)`.
 - **Which tables.** Only `Public` expiry indexes this release binds. While one is building, its table's rows wait for it.
@@ -589,9 +589,9 @@ pub type Done[R] { value: R, ticket: Ticket, info: Option[CallInfo], reads: List
 pub type Read: shareable + send = Point(Bytes) | Span(Bytes, Bytes)   // data-tree keys (§2.4), the bytes of Change.tree_key; span [lo, hi) (I1)
 pub type Bound[K] = Unbounded | Included(K) | Excluded(K)   // std.omap's names (D9); K need not be ordered
 
-pub fn run[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits   // None: no step scope (AC1); §13.3: plain fn + inert env, and None is Missing("steps") on a retry-capable call
-pub fn run_scoped[R, A](mut db: Db, steps: Option[u64], body: scoped[view] fn(mut Tx) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
-pub fn run_on[E: inert, R, A](mut db: Db, b: Branch, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
+pub fn run[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[Outcome[R, A], Error]   // None: no step scope (AC1); §13.3: plain fn + inert env, and None is Missing("steps") on a retry-capable call
+pub fn run_scoped[R, A](mut db: Db, steps: Option[u64], body: scoped[view] fn(mut Tx) -> Result[R, A] nowait) -> Result[Outcome[R, A], Error]
+pub fn run_on[E: inert, R, A](mut db: Db, b: Branch, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[Outcome[R, A], Error]
 
 pub fn fetch[K, V](tx: Tx, t: Table[K, V], k: K) -> Result[Option[V], Error]       // a fresh value; F5
 pub fn prefetch_many[K, V](tx: Tx, t: Table[K, V], keys: List[K]) -> Result[(), Error]   // resolve paths without decoding or recording reads (§13.3)
@@ -603,7 +603,7 @@ pub fn delete_prefix[K, V, Q](mut tx: Tx, t: Table[K, V], q: Q, take key: std.co
 pub fn mark_version[K](mut tx: Tx, labels: Table[K, Position], key: K) -> Result[(), Error]
 pub fn put_next[V](mut tx: Tx, t: SeqTable[V], v: V) -> Result[u64, Error]
 pub fn seq_fetch[V](tx: Tx, t: SeqTable[V], id: u64) -> Result[Option[V], Error]
-pub fn seq_get[V](r: Reader, s: Snapshot, t: SeqTable[V], id: u64) -> Result[Option[V], Error] waits
+pub fn seq_get[V](r: Reader, s: Snapshot, t: SeqTable[V], id: u64) -> Result[Option[V], Error]
 pub fn seq_replace[V](mut tx: Tx, t: SeqTable[V], id: u64, v: V) -> Result[bool, Error]
 pub fn seq_delete[V](mut tx: Tx, t: SeqTable[V], id: u64) -> Result[bool, Error]
 
@@ -631,25 +631,25 @@ pub type Served = Committed(Receipt) | Kept(Receipt) | Failed(Pending, Stop) | N
 pub type ServeError = Before(Error, Option[Pending]) | After(Error)   // conclude returns Some(p) on refusal before publication
 pub opaque type Pending   // AM1: not copy, codec or send; the Completion, and on NoRoom the outcome it would have stored
 pub fn serve[E: inert](mut db: Db, take complete: Completion, plan: Plan, env: E,
-        body: fn(mut Tx, E) -> Result[Bytes, Bytes]) -> Result[Served, ServeError] waits   // §13.3: plain fn + inert env; AN1: one isolated execution, the body's; with `conclude`, the only writer of a reply
-pub fn conclude(mut db: Db, take pending_run: Pending, take output: Bytes, reserve: Reserve) -> Result[Served, ServeError] waits   // AM1, AM6: r in one streams-only commit, no code run; Reserve = Resident | Claim
+        body: fn(mut Tx, E) -> Result[Bytes, Bytes] nowait) -> Result[Served, ServeError]   // §13.3: plain fn + inert env; AN1: one isolated execution, the body's; with `conclude`, the only writer of a reply
+pub fn conclude(mut db: Db, take pending_run: Pending, take output: Bytes, reserve: Reserve) -> Result[Served, ServeError]   // AM1, AM6: r in one streams-only commit, no code run; Reserve = Resident | Claim
 pub fn untried(take complete: Completion) -> Pending   // AM1: for a position that runs nothing (a gone key)
 
 pub opaque type Rows[K, V]: send         // Arc shares of a path + bounds + Key[K] + Codec[V]
-pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Error] waits   // §13.4: takes a Reader and waits
+pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Error]   // §13.4: takes a Reader and waits
 pub opaque scoped type IndexRows[K, V]          // index cursor, primary Table, View[Log[Read]] of its Tx (J1)
 pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Error]   // records the index gap it scanned and Point(table id ‖ Key[K]) per row returned
 pub opaque scoped type IndexEntries[J, K, P]
 pub fn next_entry[J, K, P](mut r: IndexEntries[J, K, P]) -> Result[Option[(J, K, P)], Error]   // records the index gap only
 pub scoped type I8Code = Lent(View[Bytes]) | Owned(List[i8])
-pub fn next_i8_entry[K, T](mut r: IndexEntries[(), K, List[i8]], visit: scoped[view] fn(take K, I8Code) -> T) -> Result[Option[T], Error]   // lends current-schema List[i8] codes from the page
-pub fn visit_i8_entries[K, V, E](tx: Tx, ix: Index[(), K, V, List[i8]], visit: scoped fn(take K, I8Code) -> Result[Visit, E]) -> Result[Result[(), E], Error]   // every entry, a leaf at a time
+pub fn next_i8_entry[K, T](mut r: IndexEntries[(), K, List[i8]], visit: scoped[view] fn(take K, I8Code) -> T nowait) -> Result[Option[T], Error]   // lends current-schema List[i8] codes from the page
+pub fn visit_i8_entries[K, V, E](tx: Tx, ix: Index[(), K, V, List[i8]], visit: scoped fn(take K, I8Code) -> Result[Visit, E] nowait) -> Result[Result[(), E], Error]   // every entry, a leaf at a time
 pub scoped type BytesEntry = LentBytes(View[Bytes]) | OwnedBytes(Bytes)
-pub fn next_bytes_entry[J, K, T](mut r: IndexEntries[J, K, Bytes], visit: scoped[view] fn(take J, take K, BytesEntry) -> T) -> Result[Option[T], Error]   // lends current-schema Bytes payloads from the page
-pub fn visit_bytes_entries[J, K, V, E](tx: Tx, ix: Index[J, K, V, Bytes], lo: Bound[J], hi: Bound[J], visit: scoped fn(take J, take K, BytesEntry) -> Result[Visit, E]) -> Result[Result[(), E], Error]   // every entry in bounds, a leaf at a time
+pub fn next_bytes_entry[J, K, T](mut r: IndexEntries[J, K, Bytes], visit: scoped[view] fn(take J, take K, BytesEntry) -> T nowait) -> Result[Option[T], Error]   // lends current-schema Bytes payloads from the page
+pub fn visit_bytes_entries[J, K, V, E](tx: Tx, ix: Index[J, K, V, Bytes], lo: Bound[J], hi: Bound[J], visit: scoped fn(take J, take K, BytesEntry) -> Result[Visit, E] nowait) -> Result[Result[(), E], Error]   // every entry in bounds, a leaf at a time
 pub scoped type StringEntry = LentString(View[String]) | OwnedString(String)
-pub fn next_string_entry[J, K, T](mut r: IndexEntries[J, K, String], visit: scoped[view] fn(take J, take K, StringEntry) -> T) -> Result[Option[T], Error]   // lends current-schema String payloads from the page
-pub fn visit_string_entries[J, K, V, E](tx: Tx, ix: Index[J, K, V, String], lo: Bound[J], hi: Bound[J], visit: scoped fn(take J, take K, StringEntry) -> Result[Visit, E]) -> Result[Result[(), E], Error]   // every entry in bounds, a leaf at a time
+pub fn next_string_entry[J, K, T](mut r: IndexEntries[J, K, String], visit: scoped[view] fn(take J, take K, StringEntry) -> T nowait) -> Result[Option[T], Error]   // lends current-schema String payloads from the page
+pub fn visit_string_entries[J, K, V, E](tx: Tx, ix: Index[J, K, V, String], lo: Bound[J], hi: Bound[J], visit: scoped fn(take J, take K, StringEntry) -> Result[Visit, E] nowait) -> Result[Result[(), E], Error]   // every entry in bounds, a leaf at a time
 ```
 
 `put_next` reads the next ID from the transaction's staged Cell, including enclosing layers. The allocatable interval is 0 through `u64::MAX - 1`, inclusive. An exhausted counter returns `Limit(Ids)` before staging data or reserving stamps. An occupied candidate or malformed counter returns `Corrupt(Malformed)`. One private transaction layer stages the row, its indexes and the Cell. A typed error discards those edits and preserves the ordinary abort-only Unique or Cold-attempt state. The Cell's data key appears once in a successful COMMIT, with the final high-water for that table. Its edit survives deletion of any rows allocated in that COMMIT. A discarded transaction layer also discards its allocations. `seq_replace` and `seq_delete` return false for an absent row. Deletion, expiry and popping rows preserve the counter.
@@ -671,7 +671,7 @@ pub fn visit_string_entries[J, K, V, E](tx: Tx, ix: Index[J, K, V, String], lo: 
 **What `run` does.**
 - It runs `body` inside `isolate` in the caller's task. Reads append to a `Log[Read]` through a view. RUN: `tx_body` is the whole shape, with Tx, isolate, Log and `scoped[view]`, and it is ACCEPTED.
 - `fetch` copies the row out, so the transaction is never frozen.
-- `run` is `waits` for two reasons. After publishing, it hands the frame to the journal with a waiting `send` (§3.3), which waits only when 128 frames are already queued. And a commit that would pass `resident_limit` while the account holds unsettled charges waits for them to be settled before it is refused (§1.11, I4). The second wait comes before publish and the first after it, so a transaction is never cancelled halfway (§3.7).
+- `run` may wait for two reasons. After publishing, it hands the frame to the journal with a waiting `send` (§3.3), which waits only when 128 frames are already queued. And a commit that would pass `resident_limit` while the account holds unsettled charges waits for them to be settled before it is refused (§1.11, I4). The second wait comes before publish and the first after it, so a transaction is never cancelled halfway (§3.7).
 
 **What each outcome means:**
 
@@ -727,7 +727,7 @@ When skipped:
 **`rollback_writes_on_overrun` (Spec Q1).**
 
 ```hirsel signatures store/store
-pub fn rollback_writes_on_overrun[R, E](mut tx: Tx, steps: u64, body: scoped[view] fn(mut Tx) -> Result[R, E]) -> Result[Result[R, E], OutOfTime]
+pub fn rollback_writes_on_overrun[R, E](mut tx: Tx, steps: u64, body: scoped[view] fn(mut Tx) -> Result[R, E] nowait) -> Result[Result[R, E], OutOfTime]
 ```
 
 It runs `body` under `bound steps steps` (MEM-30) on a working transaction, so an overrun rolls back the writes `body` staged and the transaction goes on. A return installs the work as `rollback_writes_on_error` does: on `Ok` with its table writes, on a typed `Error` without them. Reads, issued ids and appends to a log the caller owns stay either way (MEM-29, FAIL-16). Its costs are bounds, not counts:
@@ -772,20 +772,20 @@ completion authority and paging state needed to try again.
 
 ### 1.4 No key scopes
 
-The store does no authorization. A Tx may read and write every key of its store, and a program decides access itself from the Caller the runner gives it. A `transact` or `granted` body receives the calling session's Caller. A query receives one only when it is registered as caller-dependent (`runner.query_as`, body `fn(Tx, H, Caller, take A)`, RUNNER-SPEC rule 2). The runner then gives the body the subscribing session's bound Caller at its first run, at every rerun and at every repair. A caller-independent query (`runner.query`, body `fn(Tx, H, take A)`) receives no Caller. In both kinds each subscription keeps its own Cover and read set, so no query result passes between subscriptions. Nothing in the store changes: the Tx, `look` and the read set are the same for both kinds. A handle from another store is still `Foreign` (§1.12).
+The store does no authorization. A Tx may read and write every key of its store, and a program decides access itself from the Caller the runner gives it. A `transact` or `granted` body receives the calling session's Caller. A query receives one only when it is registered as caller-dependent (`runner.query_as`, body `fn(Tx, H, Caller, take A) nowait`, RUNNER-SPEC rule 2). The runner then gives the body the subscribing session's bound Caller at its first run, at every rerun and at every repair. A caller-independent query (`runner.query`, body `fn(Tx, H, take A) nowait`) receives no Caller. In both kinds each subscription keeps its own Cover and read set, so no query result passes between subscriptions. Nothing in the store changes: the Tx, `look` and the read set are the same for both kinds. A handle from another store is still `Foreign` (§1.12).
 
 To make access checks something the checker enforces, an application keeps its protected tables in one access module that turns the Caller into scoped, resource-bound proofs and registers every entry through `runner.transact_via_recovered`, `runner.query_as_via` and `runner.triggers.transact_via`. The store is unchanged by this; see [Authorization with proofs](../../../docs/COOKBOOK.md#8-authorization-with-proofs).
 
 ### 1.5 Snapshots and queries on any task
 
-Reads that can fetch a frame take a per-task `Reader` and wait. This includes keyset pages and their resumes. See §13.4 for the current signatures and §13.3 for `look` with its `inert` environment and `fn(Tx, E)` body. The listing below records the earlier API shapes.
+Reads that can fetch a frame take a per-task `Reader` and wait. This includes keyset pages and their resumes. See §13.4 for the current signatures and §13.3 for `look` with its `inert` environment and `fn(Tx, E) nowait` body. The listing below records the earlier API shapes.
 
 ```hirsel signatures store/store
 pub opaque type Snapshot: shareable + send   // StoreId, open number, branch, version, three Arc roots. RUN snapshot_task.
 pub fn snapshot(db: Db) -> Snapshot                  // main branch head
 pub fn snapshot_of(db: Db, b: Branch) -> Result[Snapshot, Error]
 pub fn version(s: Snapshot) -> u64
-pub fn follow(mut db: Db, b: Branch) -> Result[Latest[Snapshot], Error] waits   // D5; Full(Capacity) when the root is refused
+pub fn follow(mut db: Db, b: Branch) -> Result[Latest[Snapshot], Error]   // D5; Full(Capacity) when the root is refused
 
 pub type Looked[R] = Seen(Seen[R]) | Failed(Causes, List[Read]) | Refused(StoreCapacity, List[Read]) | Stopped(OutOfTime, List[Read])
 pub type Seen[R] { value: R, version: u64, reads: List[Read] }
@@ -836,10 +836,10 @@ pub type Limits: shareable + send { rows: u64, byte_limit: u64, postings: u64 } 
 pub opaque type Resume: send
 pub type Page[K, V]: send { rows: List[(K, V)], byte_count: u64, next: Option[Resume] }
 pub type Resumed[K, V]: send = Paged(Page[K, V]) | Moved(u64)
-pub fn scan_page[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], l: Limits) -> Result[Page[K, V], Error] waits
-pub fn find_page[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V, P], lo: Bound[J], hi: Bound[J], l: Limits) -> Result[Page[K, V], Error] waits
-pub fn scan_next[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], take r: Resume, l: Limits) -> Result[Resumed[K, V], Error] waits
-pub fn find_next[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V, P], take r: Resume, l: Limits) -> Result[Resumed[K, V], Error] waits
+pub fn scan_page[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], l: Limits) -> Result[Page[K, V], Error]
+pub fn find_page[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V, P], lo: Bound[J], hi: Bound[J], l: Limits) -> Result[Page[K, V], Error]
+pub fn scan_next[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], take r: Resume, l: Limits) -> Result[Resumed[K, V], Error]
+pub fn find_next[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V, P], take r: Resume, l: Limits) -> Result[Resumed[K, V], Error]
 ```
 
 - **From the cursor that exists.** A page reads the same byte cursor as `scan` or `find`, over the same logical key bounds. It is not a second read path. A row's **logical key** is its data-tree key: table id (u32 BE) ‖ key codec bytes for a table, and index id ‖ J ‖ K for an index entry. An index orders entries with equal J by K, so the logical key orders every entry totally.
@@ -856,7 +856,7 @@ pub fn find_next[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V
 - **Moved is the stale result.** In process, the caller holds the Snapshot, so the version a continuation names cannot be gone while the caller still has it. What can happen is that a caller passes another Snapshot, for example a newer `snapshot(db)`. Continuing on it would mix two versions in one listing, so it is refused with `Moved`, which carries the version that was passed, and the caller starts again with `scan_page` or `find_page`. A continuation does not keep a Snapshot alive. The caller decides how long its Snapshot lives, and a retained version across restarts is a pin (§1.9).
 - **Not in a transaction.** Pages read a Snapshot only. Use `range` or `lookup` in a transaction. Each cursor step records its scanned gap, and `next_indexed` also records a primary Point for each row it returns (§1.3). A future Tx page API would need its own read-set rule.
 
-- **M3's `Reader`.** M3 gives the Snapshot reads (`get`, `scan`, `find`, `count`, the pages and their resumes, `changes` and `changes_page`) a per-task `r: Reader` first parameter and `waits` (§13.4). DX changes nothing else about them; the signatures above are the pre-M3 forms with `Shape` replaced by `Table`.
+- **M3's `Reader`.** M3 gives the Snapshot reads (`get`, `scan`, `find`, `count`, the pages and their resumes, `changes` and `changes_page`) a per-task `r: Reader` first parameter and may wait (§13.4). DX changes nothing else about them; the signatures above are the pre-M3 forms with `Shape` replaced by `Table`.
 
 ### 1.6 Tickets and durability
 
@@ -867,10 +867,10 @@ pub type ManifestGeneration: plain + codec + key + ordered + shareable + send + 
 pub type Mark = Journal(FrameSeq, u32, u64) | Cut(ManifestGeneration)   // journal frame sequence with the commit's branch id and version (§12.5); or checkpoint generation
 pub type FrameSeq: plain + codec + key + ordered + shareable + send + cross { n: u64 }      // the number of a commit frame in this open
 pub type Ticket { store: StoreId, open: u64, mark: Mark }
-pub fn durable(mut db: Db, t: Ticket) -> Result[(), Error] waits
+pub fn durable(mut db: Db, t: Ticket) -> Result[(), Error]
 pub fn acknowledge(mut db: Db) -> Result[(), Error]
 pub fn ticket_acknowledged(db: Db, t: Ticket) -> Result[bool, Error]
-pub fn checkpoint(mut db: Db) -> Result[Ticket, Error] waits
+pub fn checkpoint(mut db: Db) -> Result[Ticket, Error]
 ```
 
 **What a ticket promises.**
@@ -890,9 +890,9 @@ pub fn checkpoint(mut db: Db) -> Result[Ticket, Error] waits
 pub opaque type Level: send                                          // bound to its StoreId and declaration; no equality, no order
 pub fn level(db: Db, name: String) -> Result[Level, Error]           // NoLevel(name) if undeclared; never remapped
 pub fn levels(db: Db) -> List[String]                                // weakest first
-pub fn durable_at(mut db: Db, receipt: Ticket, requested: Level) -> Result[(), Error] waits   // Foreign for another store's Level
+pub fn durable_at(mut db: Db, receipt: Ticket, requested: Level) -> Result[(), Error]   // Foreign for another store's Level
 pub type Position: codec + shareable + cross { store: StoreId, branch: u32, version: u64 }      // a branch version; valid across opens and machines
-pub fn position(mut db: Db, receipt: Ticket) -> Result[Position, Error] waits   // a Journal ticket only (Cut: Missing("position")); waits durable(t); the branch and version recorded at issue
+pub fn position(mut db: Db, receipt: Ticket) -> Result[Position, Error]   // a Journal ticket only (Cut: Missing("position")); waits durable(t); the branch and version recorded at issue
 ```
 
 ### 1.7 CallInfo
@@ -931,7 +931,7 @@ pub type Admission = Admitted(Completion) | Duplicate(Stored) | Rejected(u64)
                    | RequestMismatch | HistoryUnavailable | StreamFuture(u64) | StreamOverloaded
 pub type StreamId: codec + key + shareable + send { t: u64, n: u64 }
 pub type StreamKey: codec + key + shareable + send { caller: Caller, id: StreamId }
-pub fn admit(mut db: Db, stream: StreamKey, p: u64, d: RequestDigest) -> Result[Admission, Error] waits
+pub fn admit(mut db: Db, stream: StreamKey, p: u64, d: RequestDigest) -> Result[Admission, Error]
 pub type Stored { reply: Bytes }   // AN2: the saved reply, unchanged
 pub fn stream_latest(db: Db, stream: StreamKey) -> Result[Option[(u64, RequestDigest)], Error]
 pub fn stream_named(mut db: Db, caller: Caller, n: u64) -> Result[Option[StreamId], Error]
@@ -1016,14 +1016,14 @@ A sequence allocation belongs to one table identity on one branch lineage. Pins 
 ```hirsel signatures store/store
 pub type Branch { store: StoreId, id: u32 }
 pub fn main_branch(db: Db) -> Branch                            // id 0 of this store
-pub fn fork(mut db: Db, name: String, from: Snapshot) -> Result[(Branch, Ticket), Error] waits
+pub fn fork(mut db: Db, name: String, from: Snapshot) -> Result[(Branch, Ticket), Error]
 pub fn branch(db: Db, name: String) -> Option[Branch]
 pub fn branches(db: Db) -> List[Branch]                         // main plus all live branches
-pub fn adopt(mut db: Db, b: Branch) -> Result[Ticket, Error] waits     // fast-forward main to b, then delete b
-pub fn delete_branch(mut db: Db, b: Branch) -> Result[Ticket, Error] waits
-pub fn pin(mut db: Db, name: String, s: Snapshot) -> Result[Ticket, Error] waits
-pub fn set_pin(mut db: Db, name: String, s: Snapshot) -> Result[Ticket, Error] waits
-pub fn unpin(mut db: Db, name: String) -> Result[Ticket, Error] waits
+pub fn adopt(mut db: Db, b: Branch) -> Result[Ticket, Error]     // fast-forward main to b, then delete b
+pub fn delete_branch(mut db: Db, b: Branch) -> Result[Ticket, Error]
+pub fn pin(mut db: Db, name: String, s: Snapshot) -> Result[Ticket, Error]
+pub fn set_pin(mut db: Db, name: String, s: Snapshot) -> Result[Ticket, Error]
+pub fn unpin(mut db: Db, name: String) -> Result[Ticket, Error]
 pub fn pinned(db: Db, name: String) -> Option[Snapshot]
 ```
 
@@ -1170,9 +1170,9 @@ pub type Source = Local | Follower(Follower)
 pub opaque type ProjectionDecl: shareable + send
 pub type Delta[K, V] { generation: u32, at: u64, key: K, value: Option[V] }    // `at`: the source version the commit makes current
 pub type Fold[E: inert + send, K, V, A]: send { env: E,                          // StaticFn fields, so the store keeps the fold
-        apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A]],   // folds one page, taken through `next_change` (TEND-3)
-        merge: StaticFn[fn(mut Tx, E, Merge, Limits) -> Result[Option[Bytes], A]],
-        drop: StaticFn[fn(mut Tx, E, u32, Limits) -> Result[bool, A]] }
+        apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A] nowait],   // folds one page, taken through `next_change` (TEND-3)
+        merge: StaticFn[fn(mut Tx, E, Merge, Limits) -> Result[Option[Bytes], A] nowait],
+        drop: StaticFn[fn(mut Tx, E, u32, Limits) -> Result[bool, A] nowait] }
 pub opaque type FoldPage[K, V]                                                  // one page of a pass's changes, in key order
 pub fn next_change[K, V](mut page: FoldPage[K, V], written: u64) -> Result[Option[Delta[K, V]], Error]   // None at the page's end or, after the first, once `written` reaches P (TEND-3)
 pub type Stepped = Folded(u64) | Paged(u64) | Published(u64) | Merging | Merged(u32) | Dropped(u32) | Reloaded | Idle   // one step, run as a `tend` quantum (TEND-1)
@@ -1181,8 +1181,10 @@ pub fn projection(mut d: Declare, name: String) -> Result[ProjectionDecl, Error]
 // Registered with the declaration; every apply, merge or drop commit is bounded at `steps` (§13.3)
 pub fn projector[K, V, E: inert + send](mut d: Declare, decl: ProjectionDecl, source: Table[K, V], take from: Source,
         fold: Fold[E, K, V, Error], c: Cadence, steps: u64) -> Result[(), Error]
+pub fn local_projector[K, V, E: inert + send](mut d: Declare, decl: ProjectionDecl, source: Table[K, V],
+        fold: Fold[E, K, V, Error], c: Cadence, steps: u64) -> Result[(), Error] nowait
 pub fn projector_names(db: Db) -> List[String]                                  // registration order
-pub fn rebuild(mut db: Db, name: String) -> Result[Ticket, Error] waits
+pub fn rebuild(mut db: Db, name: String) -> Result[Ticket, Error]
 pub type Tail[K, V] { rows: List[(K, Option[V])], next: Option[Bytes] }
 pub fn read_tail[K, V](tx: Tx, decl: ProjectionDecl, source: Table[K, V], resume: Option[Bytes], l: Limits) -> Result[Option[Tail[K, V]], Error]
 pub fn binding[K, V](input: Table[K, V], b: Branch) -> Binding
@@ -1241,6 +1243,10 @@ A due tail is folded before an open merge advances, so a source written faster t
 
 A projector can register a different cadence.
 
+`local_projector(mut d, decl, source, fold, c, steps)` has the same checks, refusals and
+registration effect as `projector(mut d, decl, source, Local, fold, c, steps)`. A synchronous
+schema can call it because it never acquires a follower whose retirement could wait.
+
 **Driving.** A projector is registered with the declaration that names its tables: `projector(mut d, decl, source, from, fold, c, steps)` records it in `d`, and `seal` (or a staged migration's activation) hands the declaration's projectors to the Db, replacing those of the previous declaration. A second registration of one name in a declaration is `Conflict(name)`. The store keeps, per projector, its state between steps (the declaration, the source, the cadence, the held base and target Snapshots, the row as last read) and the step itself, a closure that alone knows the source's and the fold's types, as the index registry keeps an index's extractor (§1.2). So the fold is three `StaticFn`s over a `send` environment. A step opens its own Reader over the source (the store's, or the follower's), with `VALUE_LIMIT` + 1 MiB of pins when the store has a pager, so the Db holds no resource. A step runs only as a projector quantum of `tend(mut db, limits)` (§11.12a TEND-1, TEND-9): the runner's head calls `tend` on idle turns (RUNNER-SPEC §12.5), and a program without a runner calls it itself. `rebuild(mut db, name)` requests a rebuild of a registered projector. Re-declaring with another cadence or source replaces the projector, invalidates any outstanding Local projector pin request or refusal of the previous declaration, and drops any unpublished in-flight cut carrying a projector pin, so no cut published after the re-declaration installs a pin for the old request. A cut already published installs its pin: a projector the new declaration keeps reuses it or queues its release on its first step. **Nothing outlives the declaration that owned it.** A Local projector owns the pins of both its image slots. Each seal (and so each reopen, whose program seals its declaration again) queues for release every projector pin that no Local projector of the new declaration owns: the image pin of a dropped projector, its stale-slot pin, and the pin a cut already published installs. They are released as a stale-slot pin is (§1.14 "Publishing"): in the cut class (TEND-5), only after the image-publishing commit that pin served, in a cut whose `Pin` makes that commit durable before the MANIFEST drops the pin, and every `Snapshot` taken before the release's `Install` keeps its image and tail base. A dropped projector's image rows stay: `read_tail` over a projection whose pin is gone is None, so its caller reads the source. A declaration that brings a projector back before the release installs withdraws the queued release of its pins and drops an unpublished cut releasing one, so the pin its image names is never released; a release already published drops it, and the projector rebuilds, because its image then names no base. The next step finds the row as it is and rebinds if the source changed.
 
 **Read-only binding.** `declare_read_only` and `declare_follower` accept `projector` with `Source::Local` and bind its name without registering a runnable fold. The source table must belong to the captured store and be declared in this declaration. The projection binds through the captured `hirsel.projections` table, whose absence is `Missing("hirsel.projections")`. A duplicate projector name is `Conflict(name)`. `Source::Follower` is `Foreign` in both declarations.
@@ -1280,7 +1286,7 @@ pub type OwedCause: codec + shareable + send = Permanent | Transient | Capacity 
 pub type Owed: codec + shareable + send { duty: Duty, cause: OwedCause }
 pub fn attention(db: Db) -> Result[Attention, Error]
 pub fn attention_mark(db: Db) -> (u64, u64)
-pub fn journal_owed(mut service: JournalService) -> Result[List[Owed], Error] waits
+pub fn journal_owed(mut service: JournalService) -> Result[List[Owed], Error]
 ```
 
 `Attention` holds `indexes` (every index on main's head in catalog order, with its build state; §1.2), `drift` (§1.2 "Drift") and `owed`.
@@ -1326,7 +1332,7 @@ Laws (L-OW2, O6): `upkeep_jobs_owed` in `tend_quantum_laws.hirsel` refuses each 
 
 ### 1.17 Synchronous in-memory store
 
-Pure compute modules (including `wasm32-unknown-unknown` packages with `authority: []`) cannot invoke `waits` or construct host capabilities (`Clock`, `Random`, `Dir`, `Tasks`). `MemoryDb` provides a synchronous, authority-free in-memory Store over the same `Declare`, `Tx`, `Snapshot`, `Table`, `SeqTable`, `Index`, `Cell`, and `Log` handles, together with Format-25 journal-segment export and validated replay.
+Pure compute modules (including `wasm32-unknown-unknown` packages with `authority: []`) cannot perform waiting operations or construct host capabilities (`Clock`, `Random`, `Dir`, `Tasks`). `MemoryDb` provides a synchronous, authority-free in-memory Store over the same `Declare`, `Tx`, `Snapshot`, `Table`, `SeqTable`, `Index`, `Cell`, and `Log` handles, together with Format-25 journal-segment export and validated replay.
 
 ```hirsel signatures store/store
 pub const SYNC_JOURNAL_HEADER_BYTES: u64 = 72
@@ -1337,17 +1343,17 @@ pub fn memory_identity(db: MemoryDb) -> StoreId
 pub fn memory_snapshot(db: MemoryDb) -> Snapshot
 pub fn memory_declare(db: MemoryDb, mode: Mode) -> Result[Declare, Error]
 pub fn memory_seal(mut db: MemoryDb, take d: Declare) -> Result[Ticket, Error]
-pub fn memory_bind_declaration[H](mut db: MemoryDb, mode: Mode, schema: fn(mut Declare) -> Result[H, Error]) -> Result[H, Error]
-pub fn memory_run[E: inert, R, A](mut db: MemoryDb, at_ms: u64, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error]
-pub fn memory_run_framed[E: inert, R, A](mut db: MemoryDb, at_ms: u64, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[MemoryCommit[R, A], Error]
-pub fn memory_look[E: inert, R](s: Snapshot, steps: Option[u64], env: E, body: fn(Tx, E) -> R) -> Result[Looked[R], Error]
-pub fn memory_look_scoped[R](s: Snapshot, steps: Option[u64], body: scoped[view] fn(Tx) -> R) -> Result[Looked[R], Error]
+pub fn memory_bind_declaration[H](mut db: MemoryDb, mode: Mode, schema: fn(mut Declare) -> Result[H, Error] nowait) -> Result[H, Error]
+pub fn memory_run[E: inert, R, A](mut db: MemoryDb, at_ms: u64, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[Outcome[R, A], Error]
+pub fn memory_run_framed[E: inert, R, A](mut db: MemoryDb, at_ms: u64, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[MemoryCommit[R, A], Error]
+pub fn memory_look[E: inert, R](s: Snapshot, steps: Option[u64], env: E, body: fn(Tx, E) -> R nowait) -> Result[Looked[R], Error]
+pub fn memory_look_scoped[R](s: Snapshot, steps: Option[u64], body: scoped[view] fn(Tx) -> R nowait) -> Result[Looked[R], Error]
 pub fn memory_replay(mut db: MemoryDb, raw: Bytes) -> Result[Ticket, Error]
 ```
 
 - **Opening and time.** `open_memory(id, resident_limit)` takes an explicit `StoreId` and a positive `resident_limit` (`0` refuses with `Missing("resident_limit")`), and holds no `Clock`, `Random`, file, channel, or task handle. Each transaction supplies `at_ms`, clamped monotonically against the current head timestamp (`order.max(at_ms, head.at)`), so `info(mut tx).at`, `commit_time(s)`, and `is_due(tx, deadline)` are deterministic.
 - **Schema declaration.** `memory_declare`, `memory_seal`, and `memory_bind_declaration` accept `Migrate` and `Open` declarations using the standard `Declare` builders (tables, sequence tables, secondary/unique indexes, row expiry, cells, logs). Projectors (`Unsupported(0)`) and Tiered index builds (`Tiered(Memory)`) are refused.
-- **Transactions and snapshots.** `memory_run` and `memory_run_framed` execute `Tx` bodies synchronously with full isolation, step bounds, resident admission, and `Unique` index conflict detection. `memory_snapshot` captures an immutable point-in-time `Snapshot`; `memory_look` and `memory_look_scoped` read any non-Tiered, non-shared `Snapshot` synchronously without a `Reader` or `waits` (refusing Tiered or shared snapshots with `Tiered(Memory)`).
+- **Transactions and snapshots.** `memory_run` and `memory_run_framed` execute `Tx` bodies synchronously with full isolation, step bounds, resident admission, and `Unique` index conflict detection. `memory_snapshot` captures an immutable point-in-time `Snapshot`; `memory_look` and `memory_look_scoped` read any non-Tiered, non-shared `Snapshot` synchronously without a `Reader` or any waiting calls (refusing Tiered or shared snapshots with `Tiered(Memory)`).
 - **Journal-frame export and replay.** Whenever a `memory_run_framed` commit advances head, `MemoryCommit.frame` holds a self-contained Format-25 journal segment: a 72-byte `HEADER` (`role = 2`, bound to `StoreId` and segment sequence) followed by the checksummed `COMMIT` frame (`kind = 0x0011`, bound at offset `SYNC_JOURNAL_HEADER_BYTES`). Skipped read-only commits, aborts, failures, refusals, and step stops return `frame = None`. `memory_replay(mut db, raw)` validates the Format-25 `HEADER` (identity, format word, checksum), requires at least one `COMMIT` frame, verifies every frame's XXH3 binding checksum, kind, flags, payload structure, consecutive version, prior-row checks, and `resident_limit`, and installs the resulting roots atomically. Any truncated, tampered, malformed, foreign-identity, or out-of-order input returns `Error(Corrupt(_))` (or `NewStore` / `Unsupported` / `Full(Resident(_))`) and leaves `db` unchanged.
 
 ---
@@ -2033,7 +2039,7 @@ Before keeping the base, merge the leased and imported rows in key order through
 - the value decodes under the table's current schema number in the staged catalog and is within `VALUE_LIMIT`;
 - for every index NEW declares on the table, the extracted entry for the new value equals the one for the old value.
 
-M1–M3 then check the frame's order (sorted by (id, key), no duplicates), the first two bullets, read from the catalog and collection roots the export lease captured, and `VALUE_LIMIT` before the import is bound. A frame row on a table the import replaces is also refused there, since `stage_rewrite` writes none. They do not re-extract index entries: OLD holds no extractor for an index NEW adds, and it takes NEW-built ranges on their inventory digest. Any failure there is `ImportMalformed`. The file's SHA-256, the attempt witness, covers the frame. C1–C7 apply the rewrites to the cut's roots after the replacement ranges and before the account check, which counts them. Because the cutover refuses `Drift` unless the head equals the exported base, a validated rewrite still names a row that exists with its exported bytes. A standalone install (§12.7) stages the same rewrite with `stage_rewrite[K, V](mut staged: StagedMigration, t: Table[K, V], k: K, v: V) -> Result[(), Error]` on its live store under `LOCK`, with the same four checks. A missing row is `Missing("row")`, and a changed index entry is `Changed(<index name>)`; in the prepare child either fails prepare with that error. **Tiered.** On a Tiered table a rewrite is a row of the same activation cut as on any other table: the cut reads the old leaf as a cut read on quota K  and writes the new value in that cut, and on log@1 an activation of a store holding a Tiered collection is admitted (M3b-S4 export, M3b-S5 Migrate and install, a hot Tiered build runs through writer cuts under the build pin, §13.10a). Under M3b (§13.10a), `stage_rewrite` on a Cold row queues the rewrite, and the `waits` call that consumes the staging (`write_prepared`, `install_activation`) checks every queued rewrite in one writer call attempt charged to `writer_pin_bytes`, with the same refusals plus `Full(Cache(Capacity))`. OLD's leased-base check runs in the PREPARED validator's first pass, and a `PREPARED` binds only through the completion witness the runner records after `write_prepared` returns. The store gives a rewrite no meaning: only the runner decides which rows to rewrite and with what values.
+M1–M3 then check the frame's order (sorted by (id, key), no duplicates), the first two bullets, read from the catalog and collection roots the export lease captured, and `VALUE_LIMIT` before the import is bound. A frame row on a table the import replaces is also refused there, since `stage_rewrite` writes none. They do not re-extract index entries: OLD holds no extractor for an index NEW adds, and it takes NEW-built ranges on their inventory digest. Any failure there is `ImportMalformed`. The file's SHA-256, the attempt witness, covers the frame. C1–C7 apply the rewrites to the cut's roots after the replacement ranges and before the account check, which counts them. Because the cutover refuses `Drift` unless the head equals the exported base, a validated rewrite still names a row that exists with its exported bytes. A standalone install (§12.7) stages the same rewrite with `stage_rewrite[K, V](mut staged: StagedMigration, t: Table[K, V], k: K, v: V) -> Result[(), Error]` on its live store under `LOCK`, with the same four checks. A missing row is `Missing("row")`, and a changed index entry is `Changed(<index name>)`; in the prepare child either fails prepare with that error. **Tiered.** On a Tiered table a rewrite is a row of the same activation cut as on any other table: the cut reads the old leaf as a cut read on quota K  and writes the new value in that cut, and on log@1 an activation of a store holding a Tiered collection is admitted (M3b-S4 export, M3b-S5 Migrate and install, a hot Tiered build runs through writer cuts under the build pin, §13.10a). Under M3b (§13.10a), `stage_rewrite` on a Cold row queues the rewrite, and the waiting call that consumes the staging (`write_prepared`, `install_activation`) checks every queued rewrite in one writer call attempt charged to `writer_pin_bytes`, with the same refusals plus `Full(Cache(Capacity))`. OLD's leased-base check runs in the PREPARED validator's first pass, and a `PREPARED` binds only through the completion witness the runner records after `write_prepared` returns. The store gives a rewrite no meaning: only the runner decides which rows to rewrite and with what values.
 
 **V3–V6 and C1–C7.** After the runner pauses and settles admitted work, validate
 attempt and digest, identity and main branch, head version, next table id, and
@@ -2113,7 +2119,7 @@ All of these cuts, and the damage cases, run in the model (§3.9), except the tw
 **Settle wait in `run` (I4).** It comes before publish. A cancel there drops the transaction and changes nothing, like a cancel before `run`.
 
 **What a cancellation is.**
-- CONC-7 (tasks.md:111-122): a cancellation is observed only at a core `waits` operation's entry or its wait, and observing it "is a failure with cause `Cancelled` …, which runs the task's cleanup".
+- CONC-7 (tasks.md:111-122): a cancellation is observed only at a waiting core operation's entry or its wait, and observing it "is a failure with cause `Cancelled` …, which runs the task's cleanup".
 - FAIL-16 (failure.md:260-265): `isolate` does not catch it.
 
 **What follows for the store:**
@@ -2903,13 +2909,13 @@ The listing below replaced `Limits` (§1.5 "Keyset pages") and `Fold.apply` (§1
 ```hirsel signatures store/store
 pub type Limits: shareable + send { rows: u64, byte_limit: u64, postings: u64 }
 pub type Fold[E: inert + send, K, V, A]: send { env: E,
-        apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A]],   // one page; reports its postings to `next_change`
-        merge: StaticFn[fn(mut Tx, E, Merge, Limits) -> Result[Option[Bytes], A]],
-        drop: StaticFn[fn(mut Tx, E, u32, Limits) -> Result[bool, A]] }
+        apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A] nowait],   // one page; reports its postings to `next_change`
+        merge: StaticFn[fn(mut Tx, E, Merge, Limits) -> Result[Option[Bytes], A] nowait],
+        drop: StaticFn[fn(mut Tx, E, u32, Limits) -> Result[bool, A] nowait] }
 pub type CutStage = Pin | Participants | Staging | Account | Lineage | Closure | Frames | Layout | Lists | Emit | Retire | Publish | Install | Remove
 pub type Tended = Cut(CutStage) | Removed(u64) | Projected(String, Stepped) | Idle   // what this call did
 pub type Debt { did: Tended, cut: Option[CutStage], journal: u64, tail: u64, merges: u64, retiring: u64, removals: u64 }
-pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]] waits
+pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]]
 pub fn idle(d: Debt) -> bool                                                     // every count 0 and `cut` None
 ```
 
@@ -2937,7 +2943,7 @@ A `tend` with no debt makes no commit and no cut, yields, and returns an idle `D
 - So Q = max(`limits.rows` × S_u + ⌈`limits.byte_limit` / `PAGE_MAX`⌉ × S_f, `steps`). S_u is the step cost of one unit. S_f is the step cost of encoding and writing one frame of at most `PAGE_MAX` bytes; a frame of n bytes costs ⌈n / `PAGE_MAX`⌉ × S_f. Both are build constants of one OMap step at depth ≤ 65. Law L-TEND measures them in the store crash simulation and asserts this formula with the step histogram per stage. This text gives no value for either. Law `test_tend2_cut_quantum_units` (`tend_quantum_laws.hirsel`) asserts the unit bound for each shape a cut walks row by row: a BLOB-heavy and a moved-heavy deferred queue, and class-0, class-1 and class-2 heavy pack inventories under a Tiered-idle scan. Each quantum visits at most `limits.rows` rows, and the quanta together reach the hand-derived result of one uncapped walk.
 
 <a id="tend-3"></a>**TEND-3. A page is bounded by rows, bytes and postings.** `Limits` gains `postings` (P). Every reader built on `Limits` bounds rows and bytes and ignores `postings`: `scan_page`, `find_page`, `scan_next`, `find_next`, `changes_page`, `read_tail` and `sweep_expired`. P reaches only a projector's fold:
-- `apply` folds a whole page: `apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A]]`. It takes the page's changes with `next_change(mut page, written)`, where `written` is the postings it has written for the changes taken so far. A posting is the consumer's unit of derived output: what one change adds to the derived rows, counted so that P bounds a page's writes (search counts one per distinct term per passage, vector one per code).
+- `apply` folds a whole page: `apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A] nowait]`. It takes the page's changes with `next_change(mut page, written)`, where `written` is the postings it has written for the changes taken so far. A posting is the consumer's unit of derived output: what one change adds to the derived rows, counted so that P bounds a page's writes (search counts one per distinct term per passage, vector one per code).
 - A pass page stops before the next change once the postings it has written reach P: `next_change` returns None, and the pass resumes at the first change not taken.
 - `merge` and `drop` receive `limits` and stop between keys once their written postings reach P.
 - Masked keys count as rows (`merge_generations` visits each distinct key once, whether Present or Masked). `merge_generations(tx, t, inputs, start, limits, visit)` takes the merge's `limits`: its visitor returns the postings it wrote for the key, and the page ends after `limits.rows` keys or once they reach P, after at least one key.
@@ -3180,11 +3186,11 @@ pub type ScrubRead: codec + key + shareable + send = Direct | BufferedFallback |
 pub type ScrubReport: send { generation: ManifestGeneration, checked: u64, next: Option[format.FileSeq], provenance: Option[ScrubRead], faults: List[Fault] }
 pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error]
 pub fn begin_scrub(mut db: Db) -> Result[Scrub, Error]
-pub fn scrub_step(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error] waits
+pub fn scrub_step(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error]
 pub type RepairSource: send = Image(Dir, BackupOpen)
 pub type RepairStatus: send { damaged: u64, repaired: u64, unrepaired: u64, bytes_left: u64, ops_left: u64, ms_left: u64 }
 pub fn repair_status(mut db: Db) -> RepairStatus
-pub fn scrub_repair(mut db: Db) -> Result[Option[Ticket], Error] waits
+pub fn scrub_repair(mut db: Db) -> Result[Option[Ticket], Error]
 ```
 
 Open checks every listed pack once. After that, the Store answers from resident pages, so damage to the on-disk copy stays hidden until the next open. A scrub rereads that copy while the Store stays open. An operator requests it and paces it. A fault marks its pack damaged, and the next cut repairs the pack by writing its live frames into new packs from a verified copy (Repair, below). TigerBeetle's grid scrubber (`src/vsr/grid_scrubber.zig`) also bypasses the block cache and tracks blocks that a concurrent checkpoint releases.
@@ -3277,10 +3283,10 @@ A resumed tour takes fresh leases, validates completed ranges against the curren
 
 ### 11.19 Read-only open and multi-unit shared capture
 
-`open_read_only(d: Dir, c: Clock, opening: Opening) -> Result[ReadOnly, Error] waits`
+`open_read_only(d: Dir, c: Clock, opening: Opening) -> Result[ReadOnly, Error]`
 captures an existing log@1 Directory store using §3.3b's reader protocol. The caller supplies the clock. Capture waits without a deadline. Table reads use the captured roots. Section 12.5 covers followers.
 
-**Least funding.** `read_only_opening(d: Dir) -> Result[Opening, Error] waits` reads the MANIFEST without the Directory lock and returns the least Opening `open_read_only` funds for it: the recorded limits, `resident_limit` = max(the recorded account, Memory plus Tiered, 1 MiB), and the share `directory_writer_need` gives for those settings. A read-only capture starts no pager and reserves no cache, so a Tiered MANIFEST adds no Tiered term. A journal tail past the last cut can replay above the recorded account; that open is `Full(Resident(c))`, and `read_only_opening_at(d, c.requested)` is the least Opening for the replayed account.
+**Least funding.** `read_only_opening(d: Dir) -> Result[Opening, Error]` reads the MANIFEST without the Directory lock and returns the least Opening `open_read_only` funds for it: the recorded limits, `resident_limit` = max(the recorded account, Memory plus Tiered, 1 MiB), and the share `directory_writer_need` gives for those settings. A read-only capture starts no pager and reserves no cache, so a Tiered MANIFEST adds no Tiered term. A journal tail past the last cut can replay above the recorded account; that open is `Full(Resident(c))`, and `read_only_opening_at(d, c.requested)` is the least Opening for the replayed account.
 
 **A Tiered Directory.** `open_read_only` opens a Directory whose MANIFEST lists Tiered collections. The capture validates the whole graph as it does for a Memory store and keeps Cold slots Cold. It starts no pager task and reserves no cache.
 
@@ -3296,7 +3302,7 @@ captures an existing log@1 Directory store using §3.3b's reader protocol. The c
 
 Law: `read_only_capture_reads_tiered_rows` (`store_capture_laws.hirsel`) for the Directory rows, with the live writer's `Db` as oracle and a removed pack for the refusal.
 
-`open_read_only_pin(d: Dir, c: Clock, opening: Opening, name: String) -> Result[ReadOnly, Error] waits`
+`open_read_only_pin(d: Dir, c: Clock, opening: Opening, name: String) -> Result[ReadOnly, Error]`
 uses the same protocol and selects the named application pin from that capture. It
 returns `Missing(name)` when the captured manifest has no such pin.
 
@@ -3305,7 +3311,7 @@ returns `Missing(name)` when the captured manifest has no such pin.
 ```hirsel signatures store/store
 pub opaque type SharedCapture: shareable + send + cross
 
-pub fn open_shared(d: Dir, c: Clock, opening: Opening) -> Result[SharedCapture, Error] waits
+pub fn open_shared(d: Dir, c: Clock, opening: Opening) -> Result[SharedCapture, Error]
 pub fn follower_share(f: Follower, b: Branch) -> Result[SharedCapture, Error]
 pub fn share_capture(cap: SharedCapture) -> SharedCapture
 pub fn shared_read_only(cap: SharedCapture) -> Result[ReadOnly, Error]
@@ -3356,10 +3362,10 @@ pub type LevelUntil: send = Never | At(u64) | AfterSynced(String, pages.EntrySeq
 pub type LevelHold: send { level: String, until: LevelUntil }
 pub type LevelKind: send = Requested(pages.EntrySeq) | Synced(pages.EntrySeq) | Mark(u64)            // a position, or the law's label
 pub type LevelEvent: send { level: String, epoch: ClaimEpoch, kind: LevelKind, at_ns: u64 }
-pub fn level_world(tasks: Tasks, clock: Clock, take holds: List[LevelHold], world_bytes: u64) -> Result[LevelWorld, Error] waits   // clock: the sim's
+pub fn level_world(tasks: Tasks, clock: Clock, take holds: List[LevelHold], world_bytes: u64) -> Result[LevelWorld, Error]   // clock: the sim's
 pub fn level_sync(mut w: LevelWorld) -> Result[LevelSync, Error]                // one per open, and one per law that marks
-pub fn level_mark(mut s: LevelSync, label: u64) -> Result[(), Error] waits      // logs Mark(label) at the sim clock's now
-pub fn level_log(take w: LevelWorld) -> Result[List[LevelEvent], Error] waits   // ends the world and returns its log in order
+pub fn level_mark(mut s: LevelSync, label: u64) -> Result[(), Error]      // logs Mark(label) at the sim clock's now
+pub fn level_log(take w: LevelWorld) -> Result[List[LevelEvent], Error]   // ends the world and returns its log in order
 ```
 
 The creating task owns `LevelWorld` because it holds the CONC-1 task handle. Dropping that handle before `level_log` joins it cancels the world. Opens receive the sendable `LevelSync` endpoint.
@@ -3520,12 +3526,12 @@ The client maps **412** to `Mismatch` (for `If-Match`) and `Exists` (for `If-Non
 ```hirsel signatures s3/s3
 pub type Conditional: send = Applied(Meta) | Mismatch
 pub type Precondition: send = Match(ETag) | Absent
-pub fn store_if(mut c: Client, key: String, pre: Precondition, take body: Bytes, deadline_ns: u64) -> (Result[Conditional, Error], Bytes) waits
-pub fn store_if_retry(mut c: Client, key: String, pre: Precondition, take body: Bytes, deadline_ns: u64) -> (Result[Conditional, Error], Bytes) waits
-pub fn store_if_issue(mut c: Client, key: String, pre: Precondition, take body: Bytes, deadline_ns: u64) -> Result[PendingStore, (Bytes, Error)] waits
-pub fn store_if_finish(mut c: Client, take pending: PendingStore) -> (Result[Conditional, Error], Bytes) waits noalloc
+pub fn store_if(mut c: Client, key: String, pre: Precondition, take body: Bytes, deadline_ns: u64) -> (Result[Conditional, Error], Bytes)
+pub fn store_if_retry(mut c: Client, key: String, pre: Precondition, take body: Bytes, deadline_ns: u64) -> (Result[Conditional, Error], Bytes)
+pub fn store_if_issue(mut c: Client, key: String, pre: Precondition, take body: Bytes, deadline_ns: u64) -> Result[PendingStore, (Bytes, Error)]
+pub fn store_if_finish(mut c: Client, take pending: PendingStore) -> (Result[Conditional, Error], Bytes) noalloc
 pub fn endpoint_secure(c: Client) -> bool noalloc                             // https
-pub fn bucket_location(mut c: Client, deadline_ns: u64) -> Result[String, Error] waits     // GetBucketLocation's LocationConstraint
+pub fn bucket_location(mut c: Client, deadline_ns: u64) -> Result[String, Error]     // GetBucketLocation's LocationConstraint
 ```
 
 `store_if` retries only three things: what cannot have been delivered (no request byte committed), 409, and 400 `RequestTimeout`. Every other outcome after delivery may have started is returned as it is: `Applied`, `Mismatch` (412), or `Uncertain(reason)` (timeout, reset after the body, 5xx, 503 `SlowDown`, 429). It never resolves by HEAD or by put id, because the store's Q5 rule (§12.3) is the only resolver. `store_no_clobber`'s resolving path stays for callers outside the authority. `complete` gains the 200-with-`Error` and `NoSuchUpload` distinctions above.
@@ -3763,8 +3769,8 @@ pub type OriginProof: codec + key + shareable + cross = Permit | Continue(Option
 pub type Origin: codec + key + shareable + cross { epoch: u64, attempt: AttemptId, proof: OriginProof }
 pub type HeadView { store: StoreId, activation: u64, binding: Bytes, claim: Claim, progress: u64, origin: Option[Origin] }
 pub type HeadSettlement: codec + key + shareable + cross = HeadOpen | HeadWon(ClaimEpoch) | HeadDead(Claim)
-pub fn head_view(mut client: s3.Client, expect: Option[StoreId], op_ms: u64) -> Result[HeadView, Error] waits
-pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: AttemptId, op_ms: u64) -> Result[HeadSettlement, Error] waits
+pub fn head_view(mut client: s3.Client, expect: Option[StoreId], op_ms: u64) -> Result[HeadView, Error]
+pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: AttemptId, op_ms: u64) -> Result[HeadSettlement, Error]
 pub fn follower_head(f: Follower) -> Result[HeadView, Error]
 ```
 
@@ -3871,24 +3877,24 @@ pub opaque type Follower                                                     // 
 pub opaque type Followers
 pub fn followers() -> Followers
 pub opaque type FollowerService                                              // B: not send; holds the provisioning task's Task handle
-pub fn follower_service(tasks: Tasks, budget: u64) -> Result[FollowerService, Error] waits   // start outside every step bound (below)
-pub fn close_follower_service(take s: FollowerService) -> Result[(), Error] waits
+pub fn follower_service(tasks: Tasks, budget: u64) -> Result[FollowerService, Error]   // start outside every step bound (below)
+pub fn close_follower_service(take s: FollowerService) -> Result[(), Error]
 pub opaque type FollowerOwner: send                                          // a request endpoint of one service
 pub fn follower_owner(s: FollowerService) -> Result[FollowerOwner, Error]
 pub opaque type FollowerSlot: send                                           // the sole command endpoint of one provisioned apply worker
-pub fn follower_slot(owner: FollowerOwner, p: FollowerPlan) -> Result[FollowerSlot, Error] waits
-pub fn follower(mut source: Followers, take slot: FollowerSlot, take authority: Authority, c: Clock, expect: Option[StoreId]) -> Result[Follower, Error] waits   // B: replaces (tasks, a, c, o)
+pub fn follower_slot(owner: FollowerOwner, p: FollowerPlan) -> Result[FollowerSlot, Error]
+pub fn follower(mut source: Followers, take slot: FollowerSlot, take authority: Authority, c: Clock, expect: Option[StoreId]) -> Result[Follower, Error]   // B: replaces (tasks, a, c, o)
 // `declare_follower(f)` binds handles in mode Follower (§1.2)
-pub fn follower_floor(mut f: Follower, at_most: u64) -> Result[Option[Snapshot], Error] waits   // (M2): the newest retained checkpoint at or below a version, for a projector's base (§1.14)
+pub fn follower_floor(mut f: Follower, at_most: u64) -> Result[Option[Snapshot], Error]   // (M2): the newest retained checkpoint at or below a version, for a projector's base (§1.14)
 pub fn follower_branch(f: Follower, name: String) -> Option[Branch]
 pub fn applied(f: Follower, b: Branch) -> Result[Position, Error]
-pub fn catch_up(mut f: Follower, deadline_ns: u64) -> Result[Position, Error] waits   // main's applied Position
-pub fn at_least(mut f: Follower, p: Position, deadline_ns: u64) -> Result[Snapshot, Error] waits
-pub fn fresh(mut f: Follower, deadline_ns: u64) -> Result[Snapshot, Error] waits
+pub fn catch_up(mut f: Follower, deadline_ns: u64) -> Result[Position, Error]   // main's applied Position
+pub fn at_least(mut f: Follower, p: Position, deadline_ns: u64) -> Result[Snapshot, Error]
+pub fn fresh(mut f: Follower, deadline_ns: u64) -> Result[Snapshot, Error]
 pub fn snapshot_follower(f: Follower, b: Branch) -> Result[Snapshot, Error]          // Gone(id) for a deleted branch, Unseen(id) before creation, Foreign for another store
-pub fn fresh_snapshot(mut db: Db, deadline_ns: u64) -> Result[Snapshot, Error] waits   // the holder's fresh read
+pub fn fresh_snapshot(mut db: Db, deadline_ns: u64) -> Result[Snapshot, Error]   // the holder's fresh read
 pub type Position: codec + shareable + cross { store: StoreId, branch: u32, version: u64 }
-pub fn position(mut db: Db, receipt: Ticket) -> Result[Position, Error] waits
+pub fn position(mut db: Db, receipt: Ticket) -> Result[Position, Error]
 pub type Claim: codec + key + shareable + cross { epoch: u64, holder: HolderId }                                      // the head pair
 pub type HeadView { store: StoreId, activation: u64, binding: Bytes, claim: Claim, progress: u64, origin: Option[Origin] }
 pub fn follower_head(f: Follower) -> Result[HeadView, Error]                         // the head the published state was loaded from
@@ -4270,7 +4276,7 @@ Followers and importers take ownership of the authorities they receive. Section 
 
 | Case | Schedule | Home | Oracle and expected values | The bug only it catches |
 |---|---|---|---|---|
-| **S0, holds and the request log** (infrastructure) | `s3.sim`'s `Config` gains `holds: List[Hold]`, with `Hold{method, key, from: u64, count: u64, until: Until, then: Then}`, `Until = Requested(method, key, nth) \| Applied(method, key, nth) \| At(ns) \| Never` and `Then = Apply \| Drop \| ApplyLoseReply \| DenyAccess`. The service parks the `from`-th through `from + count − 1`-th requests matching (method, key), counted from the service's start, after it receives them and before it decides them. It keeps serving every other request, so a parked request blocks only its own lane. When `until` is met it applies `then`: Drop decides nothing and sends no reply, as a lost request, and ApplyLoseReply decides the request and resets the connection before the reply. DenyAccess returns HTTP 403 with S3 code AccessDenied without applying the request. `Report` gains `requests: List[Request{request, method, key, status, applied, at_ns}]`: every request in the order the service decided it, GETs and refused requests included, stamped on the sim clock. `requested(e, method, key, nth) waits` returns once that request has been received. `Endpoint` becomes `send` (it holds only a `Net`), so a law runs an actor that must block in its own task, with a client made there. **Actors.** In each row, "in a task" means that actor's calls run in a task the law spawns. Every other actor is the law's task. A law that must act while an actor is parked first waits with `requested`. | the `s3.sim` module of `hirsel.ai/s3` | none: it is a fixture. Its one check goes in the existing s3 law file: a parked PUT is invisible to a GET until its `until` is met, and a Dropped one is never applied | — |
+| **S0, holds and the request log** (infrastructure) | `s3.sim`'s `Config` gains `holds: List[Hold]`, with `Hold{method, key, from: u64, count: u64, until: Until, then: Then}`, `Until = Requested(method, key, nth) \| Applied(method, key, nth) \| At(ns) \| Never` and `Then = Apply \| Drop \| ApplyLoseReply \| DenyAccess`. The service parks the `from`-th through `from + count − 1`-th requests matching (method, key), counted from the service's start, after it receives them and before it decides them. It keeps serving every other request, so a parked request blocks only its own lane. When `until` is met it applies `then`: Drop decides nothing and sends no reply, as a lost request, and ApplyLoseReply decides the request and resets the connection before the reply. DenyAccess returns HTTP 403 with S3 code AccessDenied without applying the request. `Report` gains `requests: List[Request{request, method, key, status, applied, at_ns}]`: every request in the order the service decided it, GETs and refused requests included, stamped on the sim clock. `requested(e, method, key, nth)` returns once that request has been received. `Endpoint` becomes `send` (it holds only a `Net`), so a law runs an actor that must block in its own task, with a client made there. **Actors.** In each row, "in a task" means that actor's calls run in a task the law spawns. Every other actor is the law's task. A law that must act while an actor is parked first waits with `requested`. | the `s3.sim` module of `hirsel.ai/s3` | none: it is a fixture. Its one check goes in the existing s3 law file: a parked PUT is invisible to a GET until its `until` is met, and a Dropped one is never applied | — |
 | **L52-W1, a reclaimed read under another pair** | L52's text. Hold B's GET of C20's MANIFEST (`from` 1, `count` 1, `until: Applied(DELETE, that key, 1)`, Apply). B opens in a task. After `requested` on that GET, C opens, advances its CLAIM at 21, cuts at 22 with `retain` 1 and reclaims. B's GET is then NotFound | `bucket_laws.hirsel`, new `bucket_test_m2_claim_witness` | B returns `Superseded(C's pair)`. In `requests`, B's only request after the NotFound is one head GET, and there is no GET of C22's entry. The register history holds no write by B. C's next advance is Advanced | a witness or rebase that adopts a head of another pair (it fetches C22) |
 | **L52-W2, a lost witness** | As W1, but after `requested` A cuts C22 with `retain` 1 and reclaims C20. B's witness GET sees A's pair at 22. Also hold B's GET of C22's entry (`until: Applied(DELETE, that key, 1)`). After `requested` on it, C opens, claims, cuts C24 with `retain` 1 and reclaims C22 | as W1, a second schedule | B's GET of C22's entry is NotFound. B's next request is a fresh head GET, which sees C's pair, and B returns `Superseded(C's pair)`. The register holds no write by B | rebasing on a witness verdict without a fresh head GET and its pair check |
 | **L54-M, the Q5 matrix beyond the advance** | For each of genesis step 6's create, claim step 5's replace and an activation CHECKPOINT's head write (on `bucket_test_m2_prepared_install`'s setup): (a) `ResetAfterBody` once; (b) `ResetBeforeBody` once; (c) the write held in a task (`until: Applied(PUT, head, n + 1)`, Drop, where n is its own head PUT's count), and after `requested`, another creator or claimant's write applied; (d) the write held the same way with ApplyLoseReply, and `until` the other claimant's GET of the head; (e) `InternalError` once, then `Clean`; (f) `ResetBeforeBody` on every attempt in the budget | `bucket_laws.hirsel`, one table-driven `bucket_test_m2_q5_matrix` over (write, schedule) | genesis: (a), (b) and (e) open at epoch 1; (c) and (d) are `Lost`; (f) is `Remote`. Claim: (a), (b) and (e) are `Claimed(e + 1)`; (c) is `Superseded(actual)` with `actual` the overtaking holder's pair. In (d) the overtaking holder replaces the first claim and the first claimant returns `Undecided`. In (f) the incumbent's head stays put and the claimant returns `Remote`. Activation: (a), (b) and (e) are installed; (d) is `Store(Fenced(e))` and the reconciliation reports installed; (c) is `Store(Fenced(e))` and it reports not installed; (f) is `Remote`. In every case, an Ok outcome's exact bytes are in the register history | resolving a genesis by its put id; resolving a claim by tag; "Fenced means not activated" |
@@ -4321,31 +4327,31 @@ pub fn read_stream_plan(input: Bytes, limits: std.data.Limits) -> Result[StreamP
 pub fn stream_service_bytes(plan: StreamPlan, op_ms: u64) -> Result[u64, Error]
 pub type StreamRelayed = host_stream.StreamRelayed               // the host's relayed-client op, below
 pub type StreamLinks = host_stream.StreamLinks                   // the host's link ops, below
-pub fn journal_service(tasks: Tasks, take a: Authority, take pool: Authority, plan: StreamPlan, budget: u64, c: Clock, r: Random, links: StreamLinks) -> Result[JournalService, Refusal] waits
-pub fn journal_slot(mut s: JournalService, place: String) -> Result[JournalSlot, Error] waits
-pub fn journal_seat_slot(mut s: JournalService, place: String, take object: Socket, pool: Option[String]) -> Result[JournalSlot, Error] waits   // serves the seat's object link (§12.11.12); `pool` is a Pool Place's pool root
-pub fn streamed(tasks: Tasks, clock: Clock, random: Random, take slot: JournalSlot, relayed: StreamRelayed) -> Result[Authority, Error] waits   // a writer Authority whose opens attach, over a local link
+pub fn journal_service(tasks: Tasks, take a: Authority, take pool: Authority, plan: StreamPlan, budget: u64, c: Clock, r: Random, links: StreamLinks) -> Result[JournalService, Refusal]
+pub fn journal_slot(mut s: JournalService, place: String) -> Result[JournalSlot, Error]
+pub fn journal_seat_slot(mut s: JournalService, place: String, take object: Socket, pool: Option[String]) -> Result[JournalSlot, Error]   // serves the seat's object link (§12.11.12); `pool` is a Pool Place's pool root
+pub fn streamed(tasks: Tasks, clock: Clock, random: Random, take slot: JournalSlot, relayed: StreamRelayed) -> Result[Authority, Error]   // a writer Authority whose opens attach, over a local link
 pub fn streamed_seat(tasks: Tasks, clock: Clock, random: Random, take slot: JournalSlot, take input: ReadHalf, take output: WriteHalf, relayed: StreamRelayed) -> Result[Authority, Error]   // the same, over the seat's object link
 pub fn stream_reader(take a: Authority, root: StreamRoot) -> Result[Authority, Error]   // a read-only Authority (§12.11.9)
-pub fn close_journal_service(take s: JournalService) -> Result[(), Error] waits
+pub fn close_journal_service(take s: JournalService) -> Result[(), Error]
 pub type JanitorAsk = host_stream.JanitorAsk                     // one ask of the service's janitor (§12.11.6 A4)
 pub type JanitorClose = JanitorClosed | JanitorCleaned
-pub fn journal_janitor_asks(mut s: JournalService) -> Result[List[host_stream.JanitorAsk], Error] waits   // drains the asks raised since the last call
+pub fn journal_janitor_asks(mut s: JournalService) -> Result[List[host_stream.JanitorAsk], Error]   // drains the asks raised since the last call
 pub fn janitor_ask_prefix(ask: JanitorAsk) -> String             // the key prefix of the Place the ask names
 pub fn janitor_ask_claim(ask: JanitorAsk) -> Claim                  // the head pair the ask was raised over
-pub fn janitor_close(tasks: Tasks, mut service: JournalService, c: Clock, r: Random, input: Opening, attempt: AttemptId, ask: JanitorAsk) -> Result[JanitorClose, Error] waits
-pub fn journal_observe_head(tasks: Tasks, mut service: JournalService, clock: Clock, random: Random, place: String, expect: Option[StoreId]) -> Result[Option[StreamHeadObservation], Error] waits
+pub fn janitor_close(tasks: Tasks, mut service: JournalService, c: Clock, r: Random, input: Opening, attempt: AttemptId, ask: JanitorAsk) -> Result[JanitorClose, Error]
+pub fn journal_observe_head(tasks: Tasks, mut service: JournalService, clock: Clock, random: Random, place: String, expect: Option[StoreId]) -> Result[Option[StreamHeadObservation], Error]
 ```
 
 The host passes the lane pool's link operations as function values (`s3.serve_link`, `s3.serve_link_stream`, `s3.relayed`, `net.split`), so `Net` charges the host's package, never `store@1`:
 
 ```hirsel signatures store/host_stream
-pub type StreamRelayed = fn(Tasks, Clock, Random, take s3.LinkEnd, take s3.LinkFacts) -> Result[s3.Client, s3.Error]
+pub type StreamRelayed = fn(Tasks, Clock, Random, take s3.LinkEnd, take s3.LinkFacts) -> Result[s3.Client, s3.Error] nowait
 pub type StreamLinks: shareable + send {
-    serve_link: fn(mut s3.LanePool, take s3.LinkTerms, take Client[s3.LinkReply]) -> Result[(s3.LinkId, Client[s3.LinkCall]), s3.Error],
-    serve_link_stream: fn(mut s3.LanePool, take s3.LinkTerms, take ReadHalf, take WriteHalf) -> Result[s3.LinkId, s3.Error],
+    serve_link: fn(mut s3.LanePool, take s3.LinkTerms, take Client[s3.LinkReply]) -> Result[(s3.LinkId, Client[s3.LinkCall]), s3.Error] nowait,
+    serve_link_stream: fn(mut s3.LanePool, take s3.LinkTerms, take ReadHalf, take WriteHalf) -> Result[s3.LinkId, s3.Error] nowait,
     relayed: StreamRelayed,
-    split: fn(take Socket) -> (ReadHalf, WriteHalf) }
+    split: fn(take Socket) -> (ReadHalf, WriteHalf) nowait }
 ```
 
 - At host open, [`host.journal`](../../../docs/operator-settings.md#host-journal) selects standalone operation or a stream plan. A streamed in-process host requires Bucket authority under [`host.backing`](../../../docs/operator-settings.md#host-backing). It starts one journal service and gives each Place a slot. The Store service also accepts a strong sim authority.
@@ -5098,7 +5104,7 @@ The map is filled as follows:
 - **Charging and refusal.** Each primary the batch reads is touched and counted as in `fetch_many`'s batch, and a touch that would pass the partition, or that cannot be reserved, ends the batch. The latch and its demand are the first miss's, so a primary that does not fit is demanded by a later attempt and refused there exactly as a single row's read is.
 - The rows the batch reads are discarded with the attempt. The batch ends before the walk returns `Err(Missed)`. A Reader's `find` cursor reads one row per attempt loop, and the primaries it pinned stay in the Reader's map for its next rows, so it has nothing to batch.
 
-**Abort and rerun (Q1, F13).** A body is never `waits`. A latched attempt is undone (FAIL-16: its writes are dropped, and its staged ops and log are discarded), and the call reruns from the start once the pager has delivered its batch, which is added to the call's pin map. The pin map survives between attempts at one root and is released when the call ends. A Reader's map is kept for its next read.
+**Abort and rerun (Q1, F13).** A body must never wait. A latched attempt is undone (FAIL-16: its writes are dropped, and its staged ops and log are discarded), and the call reruns from the start once the pager has delivered its batch, which is added to the call's pin map. The pin map survives between attempts at one root and is released when the call ends. A Reader's map is kept for its next read.
 
 **The Reader's pin map.** A Reader's Snapshot reads (`get`, `next` on a Snapshot cursor, and the page reads) share one map in the Reader's partition, which outlives each read. A read takes the map at its root: a map of another root or another partition is emptied first, so no frame crosses a capture change. The frames that earlier reads left are **carried**. To make room, the carried frames are spent first, oldest first: an untouched one is evicted, and one the attempt touched joins the read's own pins as their newest. Only then are the read's own untouched pins evicted, newest-first. A carried frame never holds room a read needs, so a read installs every frame it would install from an empty map, and its result and refusals are those of a read from an empty map; only the number of its demands differs. A cursor's window counts its own deliveries over its `next` calls; a `get` and a page read start at k = 1. A read that finds the map taken by a read it runs inside uses an empty map of its own. `look`, `run` and `serve` bodies keep a map per call.
 
@@ -5131,17 +5137,17 @@ The map is filled as follows:
 **Bodies carry no authority and no sink (replaces D-M3-1).** A body the store may run more than once must leave nothing behind when an attempt is discarded, and must read nothing that differs between attempts. Its type carries that rule, with one signature on every store (Q2's one-API rule):
 
 ```hirsel signatures store/store
-pub fn run[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
-pub fn run_scoped[R, A](mut db: Db, steps: Option[u64], body: scoped[view] fn(mut Tx) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
-pub fn run_on[E: inert, R, A](mut db: Db, b: Branch, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
-pub fn look[E: inert, R](r: Reader, s: Snapshot, steps: Option[u64], env: E, body: fn(Tx, E) -> R) -> Result[Looked[R], Error] waits
+pub fn run[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[Outcome[R, A], Error]
+pub fn run_scoped[R, A](mut db: Db, steps: Option[u64], body: scoped[view] fn(mut Tx) -> Result[R, A] nowait) -> Result[Outcome[R, A], Error]
+pub fn run_on[E: inert, R, A](mut db: Db, b: Branch, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[Outcome[R, A], Error]
+pub fn look[E: inert, R](r: Reader, s: Snapshot, steps: Option[u64], env: E, body: fn(Tx, E) -> R nowait) -> Result[Looked[R], Error]
 ```
 
 - A plain `fn` captures nothing (LANG-13). Its only input besides the Tx is `env`, and `E: inert` (OWN-4) holds no resource, capability, scoped value, region reference, opaque owner or raw handle. So a body holds no `Sender`, `Log`, `Latest`, channel end, `Random`, `Clock` or other capability: it cannot draw entropy, read a clock or append to a caller's log between attempts. Its randomness and time are `info(tx)`'s seed and `at` (§1.7), which are fixed per call.
 - **Ordinary writes still work.** `Table`, `Index`, `Cell` and `Log` handles are `shareable` values with codec readers and no extractor, so they are inert and travel in `env`: `run(db, steps, (h.users, h.by_email, args), body)`.
 - **Inner scoped closures are fine.** A body may build and call `scoped` closures over its own locals inside one attempt. They end with the attempt.
 - **One input, a fresh attempt.** `env` is the call's one input and is passed by view to every attempt. Each attempt gets a fresh Tx, read log and staged ops. The value the body returns is the attempt's only output, and only the deciding attempt's is returned.
-- `serve` (§1.3) changes the same way: `body: fn(mut Tx, E) -> Result[Bytes, Bytes]` with `env: E` (`E: inert`). The runner passes the entry's `StaticFn`, H, the Caller and the argument bytes as `env`, and its adapter decodes A afresh in every attempt (RUNNER  rule 4).
+- `serve` (§1.3) changes the same way: `body: fn(mut Tx, E) -> Result[Bytes, Bytes] nowait` with `env: E` (`E: inert`). The runner passes the entry's `StaticFn`, H, the Caller and the argument bytes as `env`, and its adapter decodes A afresh in every attempt (RUNNER  rule 4).
 - These replace the `scoped[view] fn` forms of §1.3 and §1.5 and `E: shareable`, which let a body hold a seeded `Random` or a captured `Log`.
 - So a discarded attempt leaves no effect behind it except steps and what it leaves in the pager's cache.
 
@@ -5174,7 +5180,7 @@ The caller holds the other half, an opaque, move-only `Parked`. It carries the e
 ```hirsel signatures store/store
 pub opaque type Parked   // move-only; not copy, codec or send
 pub fn park_id(p: Parked) -> u64
-pub fn resume_parked[E: inert](mut db: Db, take p: Parked, env: E, body: fn(mut Tx, E) -> Result[Bytes, Bytes]) -> Result[Served, ServeError] waits
+pub fn resume_parked[E: inert](mut db: Db, take p: Parked, env: E, body: fn(mut Tx, E) -> Result[Bytes, Bytes] nowait) -> Result[Served, ServeError]
 pub fn poll_parked(mut db: Db) -> Result[List[u64], Error]
 pub fn cancel_parked(mut db: Db, take p: Parked) -> Pending
 pub fn park_notices(mut db: Db) -> Option[Receiver[()]]
@@ -5182,15 +5188,15 @@ pub opaque type ParkedRun   // move-only; not copy, codec or send
 pub type RunStep[R, A] = Decided(Outcome[R, A]) | RunParked(ParkedRun)
 pub fn parked_run_id(p: ParkedRun) -> u64
 pub fn cancel_parked_run(mut db: Db, take p: ParkedRun)
-pub fn run_parkable[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[RunStep[R, A], Error] waits
-pub fn run_on_parkable[E: inert, R, A](mut db: Db, b: Branch, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[RunStep[R, A], Error] waits
-pub fn run_with_reply_parkable[E: inert, R, A](mut db: Db, steps: Option[u64], keep_reply: fn(A) -> bool, env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[RunStep[R, A], Error] waits
-pub fn run_draft_parkable[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut BodyDraft, WriteIndexes, E) -> Result[R, A]) -> Result[RunStep[R, A], Error] waits
-pub fn run_draft_scoped_parkable[R, A](mut db: Db, steps: Option[u64], body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A]) -> Result[RunStep[R, A], Error] waits
-pub fn resume_run[E: inert, R, A](mut db: Db, take p: ParkedRun, env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[RunStep[R, A], Error] waits
-pub fn resume_run_with_reply[E: inert, R, A](mut db: Db, take p: ParkedRun, keep_reply: fn(A) -> bool, env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[RunStep[R, A], Error] waits
-pub fn resume_run_draft[E: inert, R, A](mut db: Db, take p: ParkedRun, env: E, body: fn(mut BodyDraft, WriteIndexes, E) -> Result[R, A]) -> Result[RunStep[R, A], Error] waits
-pub fn resume_run_draft_scoped[R, A](mut db: Db, take p: ParkedRun, body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A]) -> Result[RunStep[R, A], Error] waits
+pub fn run_parkable[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[RunStep[R, A], Error]
+pub fn run_on_parkable[E: inert, R, A](mut db: Db, b: Branch, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[RunStep[R, A], Error]
+pub fn run_with_reply_parkable[E: inert, R, A](mut db: Db, steps: Option[u64], keep_reply: fn(A) -> bool nowait, env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[RunStep[R, A], Error]
+pub fn run_draft_parkable[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut BodyDraft, WriteIndexes, E) -> Result[R, A] nowait) -> Result[RunStep[R, A], Error]
+pub fn run_draft_scoped_parkable[R, A](mut db: Db, steps: Option[u64], body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A] nowait) -> Result[RunStep[R, A], Error]
+pub fn resume_run[E: inert, R, A](mut db: Db, take p: ParkedRun, env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[RunStep[R, A], Error]
+pub fn resume_run_with_reply[E: inert, R, A](mut db: Db, take p: ParkedRun, keep_reply: fn(A) -> bool nowait, env: E, body: fn(mut Tx, E) -> Result[R, A] nowait) -> Result[RunStep[R, A], Error]
+pub fn resume_run_draft[E: inert, R, A](mut db: Db, take p: ParkedRun, env: E, body: fn(mut BodyDraft, WriteIndexes, E) -> Result[R, A] nowait) -> Result[RunStep[R, A], Error]
+pub fn resume_run_draft_scoped[R, A](mut db: Db, take p: ParkedRun, body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A] nowait) -> Result[RunStep[R, A], Error]
 ```
 
 **States.**
@@ -5280,28 +5286,28 @@ The queue, its pins and its demands are in memory only, and recovery reads none 
 
 ```hirsel signatures store/store
 pub opaque resource type Reader: send                     // not shareable; owns a Sender[PagerReq], its delivery Receiver and its pin reservation (no CacheDir)
-pub fn reader(db: Db) -> Result[Reader, Error] waits
+pub fn reader(db: Db) -> Result[Reader, Error]
 pub opaque type ReaderSource: send
 pub fn reader_source(db: Db) -> ReaderSource
 pub fn copy_reader_source(source: ReaderSource) -> ReaderSource
 pub fn deferred_app_reader(take source: ReaderSource) -> Result[Reader, Error]
-pub fn follower_reader(f: Follower, pin_bytes: u64) -> Result[Reader, Error] waits
-pub fn get[K, V](r: Reader, s: Snapshot, t: Table[K, V], k: K) -> Result[Option[V], Error] waits      // Table, not Shape
-pub fn scan[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K]) -> Result[Rows[K, V], Error] waits
-pub fn find[J, K, V, P](r: Reader, s: Snapshot, ix: Index[J, K, V, P], lo: Bound[J], hi: Bound[J]) -> Result[Rows[K, V], Error] waits   // Index carries its payload type
-pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Error] waits
-pub fn span_changes(r: Reader, s: Snapshot, lo: Bytes, hi: Bytes) -> Result[List[Change], Error] waits
-pub fn changes(r: Reader, a: Snapshot, b: Snapshot) -> Result[Changes, Error] waits   // rows and trimmed Log spans (§14.8)
-pub fn changes_page(r: Reader, a: Option[Snapshot], b: Snapshot, lo: Bytes, hi: Bytes, l: Limits) -> Result[ChangePage, Error] waits   // (§1.5)
-pub fn count_at[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K]) -> Result[u64, Error] waits   // AP7's bounded count descends interiors
-pub fn split_points[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], max_parts: u32) -> Result[List[K], Error] waits   // advisory interior split keys for parallel scans
+pub fn follower_reader(f: Follower, pin_bytes: u64) -> Result[Reader, Error]
+pub fn get[K, V](r: Reader, s: Snapshot, t: Table[K, V], k: K) -> Result[Option[V], Error]      // Table, not Shape
+pub fn scan[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K]) -> Result[Rows[K, V], Error]
+pub fn find[J, K, V, P](r: Reader, s: Snapshot, ix: Index[J, K, V, P], lo: Bound[J], hi: Bound[J]) -> Result[Rows[K, V], Error]   // Index carries its payload type
+pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Error]
+pub fn span_changes(r: Reader, s: Snapshot, lo: Bytes, hi: Bytes) -> Result[List[Change], Error]
+pub fn changes(r: Reader, a: Snapshot, b: Snapshot) -> Result[Changes, Error]   // rows and trimmed Log spans (§14.8)
+pub fn changes_page(r: Reader, a: Option[Snapshot], b: Snapshot, lo: Bytes, hi: Bytes, l: Limits) -> Result[ChangePage, Error]   // (§1.5)
+pub fn count_at[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K]) -> Result[u64, Error]   // AP7's bounded count descends interiors
+pub fn split_points[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], max_parts: u32) -> Result[List[K], Error]   // advisory interior split keys for parallel scans
 pub type SplitPointsOptions: cross { max_parts: Option[u32], max_bytes: Option[u64], max_plan_pages: Option[u64] }
 pub fn default_split_points_options() -> SplitPointsOptions
-pub fn split_points_with_options[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], max_parts: u32, options: SplitPointsOptions) -> Result[List[K], Error] waits
-pub fn scan_page[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], l: Limits) -> Result[Page[K, V], Error] waits
-pub fn find_page[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V, P], lo: Bound[J], hi: Bound[J], l: Limits) -> Result[Page[K, V], Error] waits
-pub fn scan_next[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], take r: Resume, l: Limits) -> Result[Resumed[K, V], Error] waits
-pub fn find_next[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V, P], take r: Resume, l: Limits) -> Result[Resumed[K, V], Error] waits
+pub fn split_points_with_options[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], max_parts: u32, options: SplitPointsOptions) -> Result[List[K], Error]
+pub fn scan_page[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], l: Limits) -> Result[Page[K, V], Error]
+pub fn find_page[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V, P], lo: Bound[J], hi: Bound[J], l: Limits) -> Result[Page[K, V], Error]
+pub fn scan_next[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], take r: Resume, l: Limits) -> Result[Resumed[K, V], Error]
+pub fn find_next[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V, P], take r: Resume, l: Limits) -> Result[Resumed[K, V], Error]
 
 pub opaque scoped type TxRows[K, V]                     // a transaction's range cursor; bounds, its Tx's identity, Key[K] and Codec[V]
 pub fn next_in[K, V](tx: Tx, mut r: TxRows[K, V]) -> Result[Option[(K, V)], Error]   // steps through the attempt's resolver; a miss latches (§13.3)
@@ -5323,7 +5329,7 @@ Moving a Reader transfers its grant. Dropping it releases its ownership mechanic
 - `scan` and `find` only build the cursor. `next` reads and waits.
 - `Snapshot` stays `shareable + send` and holds no cache handle.
 - **Bare-Snapshot `get_bytes`, `scan_bytes`, `ViewRows`, `next_view` and `value_view` are deleted** (§1.11). Zero-copy point reads are `look(r, s, ..)` bodies calling `fetch_bytes(tx, ..)`, whose views are `in tx` and end with the body. Scoped leaf visitors lend resident rows for one callback invocation.
-- A read sees Cold frames only through its Reader's root-scoped pin map (§13.3 "The Reader's pin map"), filled by demands the pager serves. The map holds frames only: neither the Reader nor a cursor holds a demand, a latch or other pager state across `waits` (Q3).
+- A read sees Cold frames only through its Reader's root-scoped pin map (§13.3 "The Reader's pin map"), filled by demands the pager serves. The map holds frames only: neither the Reader nor a cursor holds a demand, a latch or other pager state across waits (Q3).
 - A cursor between `next` calls holds its position (the last key), its demand count and no frames. Each `next` resolves through its snapshot's root: it seeks its row first in the leaf of the cursor's last Cold row, when the Reader's map holds that leaf and the row lies strictly inside it, and otherwise descends from the root. The frames it pinned stay in the Reader's map for its next `next`. A page read seeks each row in the leaf of its previous row the same way.
 - A read's attempts run as §13.3's, against the Reader's partition, with no parked or held state. A read never blocks the Db task.
 - A Reader belongs to one task (CONC-13). Sending it moves it.
@@ -5336,12 +5342,12 @@ Moving a Reader transfers its grant. Dropping it releases its ownership mechanic
 pub type Visit: key = Continue | Stop
 pub opaque scoped type RowView[K, V]
 
-pub fn visit_scan[K, V, E](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E]) -> Result[Result[(), E], Error] waits
-pub fn visit_scan_resident[K, V, E](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E]) -> Result[Result[(), E], Error]
-pub fn visit_scan_reverse[K, V, E](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E]) -> Result[Result[(), E], Error] waits
-pub fn visit_scan_resident_reverse[K, V, E](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E]) -> Result[Result[(), E], Error]
-pub fn visit_range[K, V, E](tx: Tx, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E]) -> Result[Result[(), E], Error]
-pub fn visit_range_reverse[K, V, E](tx: Tx, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E]) -> Result[Result[(), E], Error]
+pub fn visit_scan[K, V, E](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E] nowait) -> Result[Result[(), E], Error]
+pub fn visit_scan_resident[K, V, E](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E] nowait) -> Result[Result[(), E], Error]
+pub fn visit_scan_reverse[K, V, E](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E] nowait) -> Result[Result[(), E], Error]
+pub fn visit_scan_resident_reverse[K, V, E](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E] nowait) -> Result[Result[(), E], Error]
+pub fn visit_range[K, V, E](tx: Tx, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E] nowait) -> Result[Result[(), E], Error]
+pub fn visit_range_reverse[K, V, E](tx: Tx, t: Table[K, V], lo: Bound[K], hi: Bound[K], visit: scoped fn(RowView[K, V]) -> Result[Visit, E] nowait) -> Result[Result[(), E], Error]
 
 pub fn row_key[K, V](row: RowView[K, V]) -> Result[K, Error]
 pub fn row_key_parts[K, V](row: RowView[K, V]) -> (View[Bytes], View[Bytes]) in row noalloc
@@ -5351,7 +5357,7 @@ pub fn row_current_payload[K, V](row: RowView[K, V]) -> Result[Option[View[Bytes
 pub fn row_decode[K, V](row: RowView[K, V]) -> Result[V, Error]
 ```
 
-- **Single check & snapshot binding.** `visit_scan_resident` and `visit_scan_resident_reverse` are non-`waits` and use the same reader-to-snapshot identity check as `read_access` (`Foreign` if the store, open, or capture id differs), table store match (`Foreign`), `readable` (`I3` catalog check -> `Stale(t.id)`), and residency (`ResidentTiered` -> `Tiered(Scan)`) **once** at scan entry before touching any leaf. `visit_range` and `visit_range_reverse` check `check_table_read(tx, t)` and residency (`Tiered(Scan)`) once at entry. Because the call is non-`waits` over immutable pages (with `tx` frozen as a view in `visit_range`), there are no cancellation points mid-leaf (`CONC-7`), no pager pins held across waits (Q3), and no concurrent mutation of `tx` mid-scan (`OWN-9`). The resident walk uses either the snapshot's `Arc[Page]` roots or `SharedCapture`'s `SharedBacking` slabs directly.
+- **Single check & snapshot binding.** `visit_scan_resident` and `visit_scan_resident_reverse` never wait and use the same reader-to-snapshot identity check as `read_access` (`Foreign` if the store, open, or capture id differs), table store match (`Foreign`), `readable` (`I3` catalog check -> `Stale(t.id)`), and residency (`ResidentTiered` -> `Tiered(Scan)`) **once** at scan entry before touching any leaf. `visit_range` and `visit_range_reverse` check `check_table_read(tx, t)` and residency (`Tiered(Scan)`) once at entry. Because the call never waits while reading immutable pages (with `tx` frozen as a view in `visit_range`), there are no cancellation points mid-leaf (`CONC-7`), no pager pins held across waits (Q3), and no concurrent mutation of `tx` mid-scan (`OWN-9`). The resident walk uses either the snapshot's `Arc[Page]` roots or `SharedCapture`'s `SharedBacking` slabs directly.
 - **Borrow scope (no escape).** `RowView[K, V]` is a `scoped type` (`OWN-22`) passed to a `scoped fn` (`OWN-21`). Under `OWN-19`–`OWN-21`, `visit` may capture outer caller accumulators `mut`, but neither `row` nor any `View[Bytes] in row` from `row_key_parts`, `row_bytes`, or `row_current_payload` can be stored in an outer slot, held in a collection/own/resource value, captured by an owning closure, sent, or returned in `Result[Visit, E]`.
 - **Ordering and lazy decode/projection.** Bounds `(lo, hi)` use the exact byte bounds of `scan`/`range`, visiting rows in strictly ascending (`visit_scan`, `visit_range`) or strictly descending (`visit_scan_reverse`, `visit_range_reverse`) encoded key order via a tight intra-leaf slot loop (inline cells borrow leaf bytes; BLOB cells borrow blob bytes directly). `row_key_parts` borrows `(prefix, suffix)` with 0 copies; `row_key_into` appends into caller-owned scratch; `row_key` decodes `K` on demand (reusing one scan-local `Cell[Bytes]` scratch when `prefix > 0`, `MEM-29`, with no per-row allocation to assemble the key). `row_bytes` validates schema tag `== current` and exact `u32` length framing (matching `take_bytes` errors) and returns a zero-copy `View[Bytes] in row`. `row_current_payload` returns `Ok(Some(view))` only when the 2-byte schema tag equals `readers.current`, `Ok(None)` when the row uses an older evolved schema (caller falls back to `row_decode`, preserving `D1`/`L17`), and `Error(Stale(t.id))` on an unknown tag (`L34`).
 - **Early stop, mid-scan error, and failure.** Pre-visit store errors return outer `Error(...)` with 0 visits and 0 `Tx` reads recorded. Inside `visit`, `Ok(Stop)` terminates immediately with 0 further rows or leaves touched and returns `Ok(Ok(()))`. Returning `Error(e)` terminates immediately, cleans up scan scratch, returns `Ok(Error(e))`, and leaves `Reader`, `Snapshot`, and `Table` clean and reusable (no sticky fault; caller's earlier `mut` capture updates stand). Runtime failures (`fail`, `Capacity`, `OutOfTime`) are not caught by `visit_scan`; they propagate via `FAIL-8`/`MEM-30`, refunding all scan scratch and releasing handle freezes. On `Tx`, `visit_range` / `visit_range_reverse` record the exact same prefix read spans as `next_in` (`L15`, `L26`): up to and including the row that returned `Stop` or `Error(e)` (never a tail gap past an early stop), and the remaining tail gap on exhaustion. Read observations own their encoded span endpoints as `next_in` does.
@@ -5851,7 +5857,7 @@ A failure is `Corrupt` for that read. It is never a value, and nothing is delete
 - **Between cuts.** `account_tiered` changes only by each commit's charge (§13.1 "COMMIT data ops carry their prior row"). A cut's settle is the only step that recomputes it, and it sets both class accounts with their modes. **A commit's settle recomputes `account_memory` alone** (AP15 "Settle"). It is triggered by the Memory admission, the only resident admission, and it walks no Tiered tree. That is why replay's `account_tiered` equals the crashed writer's, while open recomputes `account_memory` (§13.7 step 8). A replay overlay's entries (§13.7) are in the resident account and count toward `dirty_bytes` until the fold cut publishes.
 - `Accounts.tiered` is the Tiered part of `logical`, and `Accounts.rerun_steps` the steps of reruns (§13.3).
 - The Tiered plan in §1.1 owns the cache, pin, dirty and pager grants. An open with only Memory holders and no deferred Cold work starts without a pager. A live change keeps its installed plan until close.
-- **Residency changes.** `set_residency(mut db: Db, id: u32, r: Residency) -> Result[(), Error] waits`, with `Residency = Memory | Tiered(compress: bool)`, is a schema commit.
+- **Residency changes.** `set_residency(mut db: Db, id: u32, r: Residency) -> Result[(), Error]`, with `Residency = Memory | Tiered(compress: bool)`, is a schema commit.
   - On disk, check writer health, resolve `id` on main and return `Stale(id)` for an absent collection or `Missing("residency")` for a Cell. Tables, Logs, secondary and aggregate indexes, and Blobs admit either direction. For an eligible collection already in the requested mode, with the same `compress` when Tiered, return success before funding, stream settlement or publication.
   - **The compression policy.** `compress` is the Tiered residency's policy, descriptor byte 54 (§11.4): `true` lets the cut write the collection's eligible frames Zstd1, `false` writes them Raw (§13.1 "Compress once at the cut"). It travels in the residency move of the schema commit's `ProposedMain(residency: …)`, never in a commit kind of its own. Memory → Tiered records it with the change. On a collection already Tiered, a different `compress` is `SetCompress`: the cut rewrites the descriptor alone, so no frame is rewritten in place and nothing is loaded, re-stamped or queued. Frames already written keep their encoding until a re-encode, that is the next cut that emits their page or blob, compaction's relocation included, which writes them under the policy then in force. Every rebuild of the descriptor (a commit's apply, a fold, an index build or demotion, replay's re-creation, a restore's or fork's install) carries the prior byte 54. A new index on a Tiered table takes the table's policy, as it takes its residency. An import keeps the importing store's policy for each range it replaces; a range it creates, and any other new or Memory collection, takes the default, `true`. Tiered → Memory drops the policy; a later promotion names it again.
   - A change advances main one version at its existing timestamp. It preserves rows, Log bounds, index state, other descriptors and branch positions. First Bucket promotion uses §1.1's admission. Open and live installation use the same StoreId, open epoch, writer slot, bounded queue and notice channel. The pager shares the retained object read opener, per-operation timeout, optional cache grant Open and live installation resolve the cache subdirectory once from the same grant. Both work without a cache. The journal keeps its claim, register and transport ownership. A definitely refused first cut cancels and joins only its provisional pager, refunds its grant and clears per-cut intent. AP6 governs consumed stamp draws. Last demotion keeps the funded worker and ceiling for this open. Reopen selects the plan anew from all holders and deferred work.
@@ -5942,7 +5948,7 @@ pub type TieredRefusal: shareable + cross = Memory | Export | Scan | Shared
   - **The child's side.** The child applies the rounds to its own Tiered ranges with the same resolver through its own pager and writer partition, cutting at `dirty_bytes`: `patch_index_ranges`, `round_ops` and `range_totals`.
 - **`stage_rewrite` on a Cold row.** The header is unchanged.
   - **Staging.** On a row in a Tiered range, `stage_rewrite` runs the checks that need no row and queues the rewrite unchecked.
-  - **The consuming call checks.** The queued checks run in the `waits` call that consumes the staging: `write_prepared` in the prepare child, `install_activation` in a standalone install. They run as one writer call attempt over every queued rewrite, charged to `writer_pin_bytes`, and a miss reruns the whole attempt. Edits apply only after all pass.
+  - **The consuming call checks.** The queued checks run in the waiting call that consumes the staging: `write_prepared` in the prepare child, `install_activation` in a standalone install. They run as one writer call attempt over every queued rewrite, charged to `writer_pin_bytes`, and a miss reruns the whole attempt. Edits apply only after all pass.
   - **Refusals:**
     - a missing row is `Missing("row")`;
     - a changed index entry is `Changed(<index name>)`;
@@ -6211,7 +6217,7 @@ pub type Retain: codec = Forever | Keep(u64)   // §14.4a
 pub fn cell_fetch[V](tx: Tx, c: Cell[V]) -> Result[Option[V], Error]                       // records Point(id)
 pub fn cell_set[V](mut tx: Tx, c: Cell[V], v: V) -> Result[(), Error]                      // elided when equal; records nothing
 pub fn cell_clear[V](mut tx: Tx, c: Cell[V]) -> Result[(), Error]                          // elided when already empty; records nothing
-pub fn cell_get[V](r: Reader, s: Snapshot, c: Cell[V]) -> Result[Option[V], Error] waits   // §13.4's Reader form
+pub fn cell_get[V](r: Reader, s: Snapshot, c: Cell[V]) -> Result[Option[V], Error]   // §13.4's Reader form
 ```
 
 - **Staging.** `cell_set` encodes v (current schema number ‖ codec bytes, D1) and checks `Limit(Value)`. It then compares the encoded bytes with the Tx's current stored value of the Cell, read through the layers (O(depth)): the nearest op or revert for key `id` (a delete reads as empty, a revert as the head's value), else the head's value. **Equal bytes stage nothing**, so the call writes no op, no page and no frame byte. Unequal bytes stage a put of key `id`, after the transaction-size check on a store with a journal (§14.7). If the new bytes equal the head's value, the call's layer removes its own op for `id` instead, and records a revert when a deeper layer still holds one (below). So A → B → A in one Tx leaves no op. `cell_clear` does the same with "empty" in place of a value, staging a delete.
@@ -6236,10 +6242,10 @@ pub fn log_fetch[V](tx: Tx, l: Log[V], seq: LogSeq) -> Result[Option[V], Error] 
 pub fn last[V](tx: Tx, l: Log[V]) -> Result[Option[(LogSeq, V)], Error]                             // O(height)
 pub fn bounds[V](tx: Tx, l: Log[V]) -> Result[LogBounds, Error]                                  // O(map height)
 pub fn log_range[V](tx: Tx, l: Log[V], lo: Bound[LogSeq], hi: Bound[LogSeq]) -> Result[TxRows[LogSeq, V], Error] in tx   // stepped by next_in (§13.4)
-pub fn log_get[V](r: Reader, s: Snapshot, l: Log[V], seq: LogSeq) -> Result[Option[V], Error] waits
-pub fn log_last[V](r: Reader, s: Snapshot, l: Log[V]) -> Result[Option[(LogSeq, V)], Error] waits
-pub fn log_bounds[V](r: Reader, s: Snapshot, l: Log[V]) -> Result[LogBounds, Error] waits
-pub fn log_scan[V](r: Reader, s: Snapshot, l: Log[V], lo: Bound[LogSeq], hi: Bound[LogSeq]) -> Result[Rows[LogSeq, V], Error] waits   // read with §13.4's `next`
+pub fn log_get[V](r: Reader, s: Snapshot, l: Log[V], seq: LogSeq) -> Result[Option[V], Error]
+pub fn log_last[V](r: Reader, s: Snapshot, l: Log[V]) -> Result[Option[(LogSeq, V)], Error]
+pub fn log_bounds[V](r: Reader, s: Snapshot, l: Log[V]) -> Result[LogBounds, Error]
+pub fn log_scan[V](r: Reader, s: Snapshot, l: Log[V], lo: Bound[LogSeq], hi: Bound[LogSeq]) -> Result[Rows[LogSeq, V], Error]   // read with §13.4's `next`
 ```
 
 **The Tx's Log state.** On a Tx's first write to a Log, the Tx reads that Log's descriptor from its head (O(map height)) and keeps (first, next) for it. Then:
@@ -6278,7 +6284,7 @@ These are logical page visits per attempt, plus the value bytes read or decoded.
 ### 14.4a Retention
 
 ```hirsel signatures store/store
-pub fn retain_step(mut db: Db, limit: u64) -> Result[Option[Ticket], Error] waits
+pub fn retain_step(mut db: Db, limit: u64) -> Result[Option[Ticket], Error]
 ```
 
 A Log declares how much of itself it keeps. `Forever` keeps every entry until a program trims it. `Keep(n)` keeps the newest n: entries below `next − n` are removed by the retention sweep, never by an append or a read.
@@ -6364,7 +6370,7 @@ The trim sorts first and the appends follow at next_seq. Example (§14.4's neste
 ```hirsel signatures store/store
 pub type Trimmed { lo: Bytes, hi: Bytes }            // every Log key k with lo ≤ k < hi was present at a and is absent at b
 pub type Changes { rows: List[Change], trimmed: List[Trimmed], bounds: List[Bytes], incarnations: List[Incarnation] }   // bounds = the 4-byte ids of Logs whose bounds differ
-pub fn changes(r: Reader, a: Snapshot, b: Snapshot) -> Result[Changes, Error] waits
+pub fn changes(r: Reader, a: Snapshot, b: Snapshot) -> Result[Changes, Error]
 pub type ChangePage { changes: List[Change], trimmed: List[Trimmed], bounds: List[Bytes], incarnations: List[Incarnation], next: Option[Bytes] }
 ```
 
@@ -6405,8 +6411,8 @@ A consumer reads a span's endpoints as bounds on Log keys. Example: with id 7, a
 **The tail window.** For a Snapshot s whose Log has bounds (f, n), the tail window of length t ≥ 1 is the sequence range W(s, t) = [n − min(t, n − f), n) (t = 0 is `Missing("n")`). Every term is non-negative because f ≤ n, so t > n needs no unsigned case: a new Log with n = 1 and t = 10 has W = [0, 1).
 
 ```hirsel signatures store/store
-pub fn tail_window[V](r: Reader, s: Snapshot, l: Log[V], t: u64) -> Result[LogBounds, Error] waits                  // O(map height)
-pub fn window_changes[V](r: Reader, a: Snapshot, b: Snapshot, l: Log[V], t: u64) -> Result[List[Change], Error] waits
+pub fn tail_window[V](r: Reader, s: Snapshot, l: Log[V], t: u64) -> Result[LogBounds, Error]                  // O(map height)
+pub fn window_changes[V](r: Reader, a: Snapshot, b: Snapshot, l: Log[V], t: u64) -> Result[List[Change], Error]
 ```
 
 `window_changes` gives, in key order:
@@ -6447,9 +6453,9 @@ Its size is at most 2t plus the overlap's differences. Its cost  is O(map height
 
 ### 14.11 Edge, Prop and Queue
 
-- **`Edge[A, B]`** is a library helper in package `store`, not a collection kind: a `Table[(A, B), ()]` plus a `Many` index whose extractor `fn((A, B), ()) -> Result[List[B], Capacity]` returns `[b]`. Out-edges of a are `range_prefix(t, a, ..)`, and in-edges of b are `lookup(ix, b)`. It adds no format and no law.
+- **`Edge[A, B]`** is a library helper in package `store`, not a collection kind: a `Table[(A, B), ()]` plus a `Many` index whose extractor `fn((A, B), ()) -> Result[List[B], Capacity] nowait` returns `[b]`. Out-edges of a are `range_prefix(t, a, ..)`, and in-edges of b are `lookup(ix, b)`. It adds no format and no law.
 - **`Prop`** is dropped: a `Table[K, V]` or a `Cell[V]` holds what it held.
-- **`Queue`** is not specified. It is revisited after triggers move to partial `fn(K, V)` indexes.
+- **`Queue`** is not specified. It is revisited after triggers move to partial `fn(K, V) nowait` indexes.
 
 ### 14.12 Memory and steps
 
@@ -6610,11 +6616,11 @@ The signed manifest carries the expected old value itself, so a party that can w
 **Authority.** Making and reading a backup take different grants, and neither holds the other's key. As with the checkpoint key, the host package holding the `Secret[Bytes]` passes the secret-touching function values (`sign`, `recipient`, `open_object`, `open_chunk`, `share_secret`), so `store@1` reaches no `Secret`:
 
 ```hirsel signatures store/manifest
-pub type BackupSignFn = fn(Secret[Bytes], Random, Bytes) -> Result[Bytes, KeyError]
-pub type BackupRecipientFn = fn(Secret[Bytes], mut Bytes) -> Result[u64, KeyError]
-pub type BackupOpenObjectFn = fn(Secret[Bytes], hse1.Object, u64, hse1.Commitment, Bytes) -> Result[hse1.Opening, KeyError]
-pub type BackupOpenChunkFn = fn(mut hse1.Opening, u64, Bytes, mut Bytes) -> Result[(), KeyError] noalloc
-pub type BackupShareSecretFn = fn(Secret[Bytes]) -> Secret[Bytes] noalloc
+pub type BackupSignFn = fn(Secret[Bytes], Random, Bytes) -> Result[Bytes, KeyError] nowait
+pub type BackupRecipientFn = fn(Secret[Bytes], mut Bytes) -> Result[u64, KeyError] nowait
+pub type BackupOpenObjectFn = fn(Secret[Bytes], hse1.Object, u64, hse1.Commitment, Bytes) -> Result[hse1.Opening, KeyError] nowait
+pub type BackupOpenChunkFn = fn(mut hse1.Opening, u64, Bytes, mut Bytes) -> Result[(), KeyError] nowait noalloc
+pub type BackupShareSecretFn = fn(Secret[Bytes]) -> Secret[Bytes] nowait noalloc
 pub type KeyEpoch: plain + codec + key + ordered + shareable + send { n: u64 }
 pub type BackupSeq: plain + codec + key + ordered + shareable + send + cross { n: u64 }
 pub type BackupSeal: send { deployment: Bytes, tenant: Bytes, signer: Bytes, recipients: List[Bytes], epoch: KeyEpoch, key: Secret[Bytes], sign: BackupSignFn }
@@ -6641,8 +6647,8 @@ pub type BackupOpen: send { deployment: Bytes, tenant: Bytes, signer: Bytes, ope
 ### 15.3 Backup API and writable restore
 
 ```hirsel signatures store/store
-pub fn begin_backup(mut db: Db, target: Dir, take attempt: Bytes) -> Result[ExportCopy, DeployError] waits
-pub fn export_copy(take job: ExportCopy) -> Result[Exported, DeployError] waits     // unchanged entry; also copies a backup
+pub fn begin_backup(mut db: Db, target: Dir, take attempt: Bytes) -> Result[ExportCopy, DeployError]
+pub fn export_copy(take job: ExportCopy) -> Result[Exported, DeployError]     // unchanged entry; also copies a backup
 pub fn release_export(mut db: Db, attempt: Bytes)                                   // unchanged
 ```
 
@@ -6656,8 +6662,8 @@ pub fn release_export(mut db: Db, attempt: Bytes)                               
 `begin_backup`'s copy writes a capture (§15.1). `seal_backup` makes the backup from it:
 
 ```hirsel unbuilt
-pub fn seal_backup(capture: Dir, target: Dir, seal: BackupSeal, current: Option[BackupAnchor], r: Random) -> Result[SignedBackupManifest, DeployError] waits
-pub fn read_backup_manifest(source: Dir, signer: Bytes, deployment: Bytes, tenant: Bytes) -> Result[BackupManifest, DeployError] waits
+pub fn seal_backup(capture: Dir, target: Dir, seal: BackupSeal, current: Option[BackupAnchor], r: Random) -> Result[SignedBackupManifest, DeployError]
+pub fn read_backup_manifest(source: Dir, signer: Bytes, deployment: Bytes, tenant: Bytes) -> Result[BackupManifest, DeployError]
 pub type RestoreSource = StampedBackup(Dir) | Backup(Dir, BackupOpen, Dir)   // a capture; or a backup, its grant and a staging directory
 pub type BackupRefusal = Unsigned | Stale | Damaged | Recipient | Spent | Moved | Epoch
 ```

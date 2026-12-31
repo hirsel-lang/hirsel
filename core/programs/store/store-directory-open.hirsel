@@ -22,13 +22,32 @@ const OPEN_SEGMENTS: u64 = 4
 
 type DirectoryBinding = UnboundWriter | BindExisting | BindActivation
 
-type DirectoryCheck = scoped fn(catalog.DeclarationBase, pages.Roots, u64) -> Result[(), Error]
+// The schema callback stays non-waiting. Directory recovery owns both the
+// declaration it checks under LOCK and the bindings it installs after open.
+type DirectoryCheck[H] {
+    activated_only: bool,
+    schema: fn(mut Declare) -> Result[H, Error] nowait,
+    checked: Option[(H, OpenBindings)]
+}
 
-fn no_directory_check(
+fn check_directory_schema[H](
+    mut check: Option[DirectoryCheck[H]],
     base: catalog.DeclarationBase,
     roots: pages.Roots,
     value_limit: u64,
 ) -> Result[(), Error] {
+    if let Some(mut pending) = check {
+        if pending.activated_only
+            && option
+                .is_none(pages.get_page_row(
+                roots.catalog,
+                catalog.table_key("hirsel.runner.activation")?,
+            )) {
+            return Ok(())
+        }
+        let declaration = catalog_declaration(Open, base, roots, value_limit)
+        pending.checked = Some(check_open_schema(take declaration, pending.schema)?)
+    }
     Ok(())
 }
 
@@ -68,7 +87,7 @@ fn indexed_directory_base(
     take page_record: manifest.PageManifest,
     take lists: manifest.ListedPages,
     options: OpenPlan,
-) -> Result[DirectoryBase, Error] waits {
+) -> Result[DirectoryBase, Error] {
     let (
         stay_lazy,
         take validated,
@@ -88,7 +107,7 @@ fn replay_directory_base(
     stay_lazy: bool,
     take held: Option[manifest.CheckpointReader],
     take selected: Option[DirectoryJournalPrefix],
-) -> Result[(journal.JournalRecovered, Option[u64]), Error] waits {
+) -> Result[(journal.JournalRecovered, Option[u64]), Error] {
     let id = loaded.store
     let first = loaded.manifest.first_live
     let mut initial = take from
@@ -147,7 +166,7 @@ fn replay_directory_base(
 }
 
 // Directory open, repairing open and operator cleanup (STORE-SPEC §3.4, §15.6).
-fn disk_start_selected(
+fn disk_start_selected[H](
     d: Dir,
     c: Clock,
     r: Random,
@@ -157,8 +176,8 @@ fn disk_start_selected(
     take selected: Result[(StoreId, manifest.PageManifest, Option[manifest.ManifestMirror]), Error],
     evolution: Option[EvolutionOpen],
     allow_lazy: bool,
-    check: DirectoryCheck,
-) -> Result[journal.DiskStartup, Error] waits {
+    mut check: Option[DirectoryCheck[H]],
+) -> Result[journal.DiskStartup, Error] {
     let (id, take page_record, take mirror) = match take selected {
         Ok(take found) => take found,
         Error(take problem) => {
@@ -258,7 +277,7 @@ fn disk_start_selected(
                     BackupOpen,
                     String,
                     u64,
-                ) -> Result[Option[Bytes], manifest.BackupOpError] waits,
+                ) -> Result[Option[Bytes], manifest.BackupOpError],
             ],
         ) = match repair_hooks {
             Some(
@@ -394,7 +413,8 @@ fn disk_start_selected(
     let Some(seq) = format.next_segment_seq(last_seq) else {
         return Error(Limit(Ids))
     }
-    check(
+    check_directory_schema(
+        mut check,
         catalog.DeclarationBase(
             store: loaded.store,
             opened: DiskOpen(seq.n),
@@ -500,7 +520,7 @@ fn disk_start_selected(
 }
 
 /// Checks the opened grant before a Store operation writes to it.
-pub fn require_writable_directory(d: Dir, target: String) -> Result[(), Error] waits {
+pub fn require_writable_directory(d: Dir, target: String) -> Result[(), Error] {
     manifest.require_writable_directory(d, target)
 }
 
@@ -510,7 +530,7 @@ fn selected_directory_lock(
     wait_ms: u64,
     poll_ns: u64,
     require_existing: bool,
-) -> Result[HostFile, Error] waits {
+) -> Result[HostFile, Error] {
     selected_directory_lock_for(d, clock, wait_ms, poll_ns, require_existing, false)
 }
 
@@ -521,7 +541,7 @@ fn selected_directory_lock_for(
     poll_ns: u64,
     require_existing: bool,
     check_activation: bool,
-) -> Result[HostFile, Error] waits {
+) -> Result[HostFile, Error] {
     let present = manifest.check_existing_manifest_headers(d)?
     if !present && require_existing {
         return Error(NotFound)
@@ -540,7 +560,7 @@ fn selected_directory_lock_for(
 /// Opens a Directory writer and creates its journal. A later refusal from
 /// bind_declaration cannot undo that open. Use open_bound to check an existing
 /// Store's schema before recovery cleanup and journal creation.
-pub fn open(tasks: Tasks, d: Dir, c: Clock, r: Random, input: Opening) -> Result[Db, Error] waits {
+pub fn open(tasks: Tasks, d: Dir, c: Clock, r: Random, input: Opening) -> Result[Db, Error] {
     open_directory_settings(tasks, d, c, r, input, list.new(), None, None, true)
 }
 
@@ -552,15 +572,15 @@ pub fn open_bound[H](
     c: Clock,
     r: Random,
     input: Opening,
-    schema: fn(mut Declare) -> Result[H, Error],
-) -> Result[(Db, H), Error] waits {
+    schema: fn(mut Declare) -> Result[H, Error] nowait,
+) -> Result[(Db, H), Error] {
     let (
         take db,
         take handles,
     ) = bind_directory_open(
         schema,
         false,
-        scoped fn(check: DirectoryCheck) -> Result[Db, Error] waits {
+        scoped fn(mut check: Option[DirectoryCheck[H]]) -> Result[Db, Error] {
             open_directory_check(
                 tasks,
                 d,
@@ -572,7 +592,7 @@ pub fn open_bound[H](
                 None,
                 true,
                 BindExisting,
-                check,
+                mut check,
             )
         },
     )?
@@ -588,13 +608,13 @@ pub fn open_activated[H](
     r: Random,
     input: Opening,
     take trace: Option[journal.WaitOutput],
-    schema: fn(mut Declare) -> Result[H, Error],
-) -> Result[(Db, Option[H]), Error] waits {
+    schema: fn(mut Declare) -> Result[H, Error] nowait,
+) -> Result[(Db, Option[H]), Error] {
     let mut output = take trace
     bind_directory_open(
         schema,
         true,
-        scoped fn(check: DirectoryCheck) -> Result[Db, Error] waits {
+        scoped fn(mut check: Option[DirectoryCheck[H]]) -> Result[Db, Error] {
             open_directory_check(
                 tasks,
                 d,
@@ -606,38 +626,20 @@ pub fn open_activated[H](
                 replace(mut output, None),
                 true,
                 BindActivation,
-                check,
+                mut check,
             )
         },
     )
 }
 
 fn bind_directory_open[H](
-    schema: fn(mut Declare) -> Result[H, Error],
+    schema: fn(mut Declare) -> Result[H, Error] nowait,
     activated_only: bool,
-    opener: scoped fn(DirectoryCheck) -> Result[Db, Error] waits,
-) -> Result[(Db, Option[H]), Error] waits {
-    let mut checked: Option[(H, OpenBindings)] = None
-    let mut db = opener(
-        scoped fn(
-            base: catalog.DeclarationBase,
-            roots: pages.Roots,
-            limit: u64,
-        ) -> Result[(), Error] {
-            if activated_only
-                && option
-                    .is_none(pages.get_page_row(
-                    roots.catalog,
-                    catalog.table_key("hirsel.runner.activation")?,
-                )) {
-                return Ok(())
-            }
-            let declaration = catalog_declaration(Open, base, roots, limit)
-            checked = Some(check_open_schema(take declaration, schema)?)
-            Ok(())
-        },
-    )?
-    if let Some((take handles, take bindings)) = take checked {
+    opener: scoped fn(mut Option[DirectoryCheck[H]]) -> Result[Db, Error],
+) -> Result[(Db, Option[H]), Error] {
+    let mut check = Some(DirectoryCheck(activated_only, schema, checked: None))
+    let mut db = opener(mut check)?
+    if let Some(DirectoryCheck(checked: Some((take handles, take bindings)), ..)) = take check {
         install_open_bindings(mut db, take bindings)
         return Ok((take db, Some(take handles)))
     }
@@ -652,7 +654,7 @@ pub fn open_wait_trace(
     r: Random,
     input: Opening,
     take output: journal.WaitOutput,
-) -> Result[Db, Error] waits {
+) -> Result[Db, Error] {
     open_directory_settings(tasks, d, c, r, input, list.new(), None, Some(take output), true)
 }
 
@@ -668,7 +670,7 @@ pub fn repair_open(
     take grant: BackupOpen,
     c: Clock,
     r: Random,
-) -> Result[RepairStatus, Error] waits {
+) -> Result[RepairStatus, Error] {
     require_writable_directory(d, "Store directory")?
     let (_, page_record, _) = manifest.select_page_manifest_file(d)?
     let tiered = page_record.account_tiered != 0 || page_record.deferred_frees.stamp != 0
@@ -696,7 +698,7 @@ fn repair_writer(
     r: Random,
     limits: StoreLimits,
     tiered: bool,
-) -> Result[Db, Error] waits {
+) -> Result[Db, Error] {
     let mut settings = default_settings()
     settings.limits = Some(limits)
     if tiered {
@@ -712,8 +714,8 @@ fn repair_writer(
 
 fn finish_repair_open(
     take db: Db,
-    inspect: fn(mut Db) -> Result[RepairStatus, Error] waits,
-) -> Result[RepairStatus, Error] waits {
+    inspect: fn(mut Db) -> Result[RepairStatus, Error],
+) -> Result[RepairStatus, Error] {
     let mut writer = take db
     let inspected = inspect(mut writer)
     let closed = close(take writer)
@@ -722,7 +724,7 @@ fn finish_repair_open(
     Ok(status)
 }
 
-fn scrub_repair_open(mut db: Db) -> Result[RepairStatus, Error] waits {
+fn scrub_repair_open(mut db: Db) -> Result[RepairStatus, Error] {
     // A repairing open must inspect Tiered bodies as well as the checkpoint
     // graph. Run the paced device scrub to completion, then issue the repair
     // cuts it found before reporting the final status.
@@ -749,7 +751,8 @@ fn open_directory_settings(
     repair_hooks: Option[RepairHooks],
     take trace: Option[journal.WaitOutput],
     allow_lazy: bool,
-) -> Result[Db, Error] waits {
+) -> Result[Db, Error] {
+    let mut check: Option[DirectoryCheck[()]] = None
     open_directory_check(
         tasks,
         d,
@@ -761,11 +764,11 @@ fn open_directory_settings(
         take trace,
         allow_lazy,
         UnboundWriter,
-        no_directory_check,
+        mut check,
     )
 }
 
-fn open_directory_check(
+fn open_directory_check[H](
     tasks: Tasks,
     d: Dir,
     c: Clock,
@@ -776,8 +779,8 @@ fn open_directory_check(
     take trace: Option[journal.WaitOutput],
     allow_lazy: bool,
     binding: DirectoryBinding,
-    check: DirectoryCheck,
-) -> Result[Db, Error] waits {
+    mut check: Option[DirectoryCheck[H]],
+) -> Result[Db, Error] {
     if let Directory = input.kind {} else {
         return Error(Unsupported(1))
     }
@@ -843,7 +846,7 @@ fn open_directory_check(
         repair_hooks,
         take trace,
         allow_lazy,
-        check,
+        mut check,
     )
     if prof.enabled() {
         prof.mark(
@@ -863,7 +866,7 @@ fn open_directory_check(
     opened
 }
 
-fn open_directory_selected(
+fn open_directory_selected[H](
     tasks: Tasks,
     d: Dir,
     c: Clock,
@@ -877,8 +880,8 @@ fn open_directory_selected(
     repair_hooks: Option[RepairHooks],
     take trace: Option[journal.WaitOutput],
     allow_lazy: bool,
-    check: DirectoryCheck,
-) -> Result[Db, Error] waits {
+    mut check: Option[DirectoryCheck[H]],
+) -> Result[Db, Error] {
     let limits = selected_directory_limits(supplied, expected, selected)?
     let options = bind_selected_directory_writer(input, limits)?
     let startup = disk_start_selected(
@@ -891,7 +894,7 @@ fn open_directory_selected(
         take selected,
         input.evolution,
         allow_lazy,
-        check,
+        mut check,
     )?
     let session = journal.DiskSession(lock: take lock, startup: take startup)
     open_started(
@@ -949,7 +952,7 @@ pub fn cleanup_directory(
     c: Clock,
     supplied: Settings,
     expected: Option[StoreId],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     if let Some(key) = invalid_store_setting(Directory, supplied) {
         return Error(Missing(take key))
     }
@@ -979,7 +982,7 @@ pub fn cleanup_directory(
     Ok(())
 }
 
-fn disk_session(
+fn disk_session[H](
     d: Dir,
     clock: Clock,
     r: Random,
@@ -988,8 +991,8 @@ fn disk_session(
     repair_hooks: Option[RepairHooks],
     allow_lazy: bool,
     existing: bool,
-    check: DirectoryCheck,
-) -> Result[journal.DiskSession, Error] waits {
+    mut check: Option[DirectoryCheck[H]],
+) -> Result[journal.DiskSession, Error] {
     require_writable_directory(d, "Store directory")?
     let lock = selected_directory_lock(
         d,
@@ -1008,7 +1011,7 @@ fn disk_session(
         select_page_manifest_file(d),
         None,
         allow_lazy,
-        check,
+        mut check,
     )?
     Ok(journal.DiskSession(lock: take lock, startup: take startup))
 }
@@ -1112,7 +1115,7 @@ fn open_started(
     repair_hooks: Option[RepairHooks],
     take trace: Option[journal.WaitOutput],
     launch: journal.SpawnLog,
-) -> Result[Db, Error] waits {
+) -> Result[Db, Error] {
     let journal.DiskSession(lock: take lock, startup: take startup) = take session
     let journal.DiskStartup(
         streams_max,
@@ -1227,7 +1230,7 @@ fn open_started(
         None
     }
     if let Some(take worker) = take pager_task {
-        pager.set_worker(mut reader_state, take worker)
+        let _ = pager.replace_worker(mut reader_state, take worker)
     }
     catalog.restore_fence(mut db.schema, fence)
     db.limits = limits
@@ -1300,16 +1303,21 @@ fn open_started(
         }
         if let Some(root_index) = index {
             if root_index.pack.n != 0 {
-                let mut spawned = manifest.try_spawn_pack_pool(tasks, d, id, root_index)
-                edit_disk(
+                let unused = write_disk(
                     mut db.mode,
-                    scoped fn(mut state: DiskState) {
+                    manifest.try_spawn_pack_pool(tasks, d, id, root_index),
+                    scoped fn(
+                        mut state: DiskState,
+                        take spawned: Option[manifest.CheckpointPackPoolActor],
+                    ) -> Option[manifest.CheckpointPackPoolActor] {
                         if let Some(mut lazy_state) = state.lazy {
-                            lazy_state.reader_pool = replace(mut spawned, None)
+                            replace(mut lazy_state.reader_pool, take spawned)
+                        } else {
+                            take spawned
                         }
                     },
                 )
-                if let Some(take leftover) = take spawned {
+                if let Some(take leftover) = take unused {
                     let _ = manifest.close_pack_pool_actor(take leftover)
                 }
             }
@@ -1319,7 +1327,7 @@ fn open_started(
 }
 
 // A crash may leave the origin-named reservation before the EXPORT rename.
-fn restore_pending_origin(d: Dir) -> Result[Option[manifest.RestoreOrigin], Error] waits {
+fn restore_pending_origin(d: Dir) -> Result[Option[manifest.RestoreOrigin], Error] {
     let mut listing = manifest.disk_io(host.entries(d, None))?
     let mut raw: Bytes = list.with_capacity(4096)
     loop forever {
@@ -1348,7 +1356,7 @@ fn restore_pending_origin(d: Dir) -> Result[Option[manifest.RestoreOrigin], Erro
 // The packs the open loaded from an image are in the damage set: one cut,
 // outside the round budget, relocates them before the open returns. The
 // account is left as it was, empty until a tour sets it.
-fn repair_on_open(mut db: Db) -> Result[(), Error] waits {
+fn repair_on_open(mut db: Db) -> Result[(), Error] {
     if map.len(manifest.pack_damaged(disk_state(db).packs)) == 0 {
         return Ok(())
     }

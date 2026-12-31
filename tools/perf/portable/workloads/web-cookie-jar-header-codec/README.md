@@ -1,7 +1,7 @@
 # HTTP cookie headers and cookie jar
 
 Measures the cookie API of `hirsel.ai/web` at
-`93734e448042c54737a25e23224de59e009bba79` against two Rust crates:
+`3ee96544cfd0e315479e54a6d4a9faf78230e21f` against two Rust crates:
 
 - `cookie` (cookie-rs) 0.18.4 at `583059dead6d14ccbc31ce4941047a7bb8c7601e`,
   for the header rows;

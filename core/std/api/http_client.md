@@ -266,25 +266,25 @@ pub type ContentCoding: key + send = Gzip | Deflate | Zstd
 pub type CodingError: send = Unsupported | Flate(flate.FlateError) | Zstd(zstd.ZstdError)
 pub type FetchError: send = Http(Error) | Uncertain(Error) | Url(uri.Error) | Scheme | UserInfo | Resolve(NetError) | NoAddress | Location | TooManyRedirects | CrossOriginSecret | CrossOrigin | Coding(CodingError) | Busy | Gone | Proxy(ProxyError) | RedirectDenied
 pub opaque type Response: send
-pub fn fetch(cl: Client, req: Fetch, deadline_ns: u64) -> Result[Response, FetchError] waits
-pub fn fetch_timed(cl: Client, req: Fetch, timing: Timing) -> Result[Response, FetchError] waits
-pub fn fetch_checked(cl: Client, req: Fetch, timing: Timing, https_only: bool, allow_redirect: scoped[view] fn(RedirectHop) -> bool) -> Result[Response, FetchError] waits
-pub fn fetch_guarded[G](cl: Client, req: Fetch, deadline_ns: u64, acquire: scoped[view] fn() -> Option[G] waits) -> Result[Response, FetchError] waits
-pub fn call(e: Endpoint, req: Call, deadline_ns: u64) -> Result[Response, FetchError] waits
-pub fn fetch_all(cl: Client, mut out: Bytes, req: Fetch, deadline_ns: u64) -> Result[ResponseHead, FetchError] waits
-pub fn get(cl: Client, mut out: Bytes, url: String, deadline_ns: u64) -> Result[u16, FetchError] waits
+pub fn fetch(cl: Client, req: Fetch, deadline_ns: u64) -> Result[Response, FetchError]
+pub fn fetch_timed(cl: Client, req: Fetch, timing: Timing) -> Result[Response, FetchError]
+pub fn fetch_checked(cl: Client, req: Fetch, timing: Timing, https_only: bool, allow_redirect: scoped[view] fn(RedirectHop) -> bool) -> Result[Response, FetchError]
+pub fn fetch_guarded[G](cl: Client, req: Fetch, deadline_ns: u64, acquire: scoped[view] fn() -> Option[G]) -> Result[Response, FetchError]
+pub fn call(e: Endpoint, req: Call, deadline_ns: u64) -> Result[Response, FetchError]
+pub fn fetch_all(cl: Client, mut out: Bytes, req: Fetch, deadline_ns: u64) -> Result[ResponseHead, FetchError]
+pub fn get(cl: Client, mut out: Bytes, url: String, deadline_ns: u64) -> Result[u16, FetchError]
 pub fn fetch_head(r: Response) -> View[ResponseHead] in r noalloc
 pub fn fetch_url(r: Response) -> View[String] in r noalloc
 pub fn fetch_coding(r: Response) -> Option[ContentCoding] noalloc
-pub fn fetch_read(mut r: Response, mut into: Bytes) -> Result[u64, FetchError] waits
+pub fn fetch_read(mut r: Response, mut into: Bytes) -> Result[u64, FetchError]
 pub opaque type Upload: send
-pub fn upload(cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64) -> Result[Upload, FetchError] waits
-pub fn upload_guarded[G](cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64, acquire: scoped[view] fn() -> Option[G] waits) -> Result[Upload, FetchError] waits
+pub fn upload(cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64) -> Result[Upload, FetchError]
+pub fn upload_guarded[G](cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64, acquire: scoped[view] fn() -> Option[G]) -> Result[Upload, FetchError]
 pub type Expected: send = Proceed(Upload) | Answered(Response)
-pub fn upload_continue(cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64) -> Result[Expected, FetchError] waits
-pub fn upload_continue_guarded[G](cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64, acquire: scoped[view] fn() -> Option[G] waits) -> Result[Expected, FetchError] waits
-pub fn upload_write(mut u: Upload, data: Bytes) -> Result[(), FetchError] waits
-pub fn upload_finish(take u: Upload) -> Result[Response, FetchError] waits
+pub fn upload_continue(cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64) -> Result[Expected, FetchError]
+pub fn upload_continue_guarded[G](cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64, acquire: scoped[view] fn() -> Option[G]) -> Result[Expected, FetchError]
+pub fn upload_write(mut u: Upload, data: Bytes) -> Result[(), FetchError]
+pub fn upload_finish(take u: Upload) -> Result[Response, FetchError]
 ```
 
 ```hirsel
@@ -402,7 +402,7 @@ from `data`, so a body of any size needs only the storage the caller reads it in
 any other and parked at its end.
 
 ```hirsel
-fn put_file(cl: std.http_client.Client, url: String, mut source: HostFile, size: u64, deadline_ns: u64) -> Result[std.http_client.Response, std.http_client.FetchError] waits {
+fn put_file(cl: std.http_client.Client, url: String, mut source: HostFile, size: u64, deadline_ns: u64) -> Result[std.http_client.Response, std.http_client.FetchError] {
     let mut u = std.http_client.upload(cl, "PUT", url, list.new(), Some(size), deadline_ns)?
     let mut piece: Bytes = list.with_capacity(65536)
     while result.unwrap(host.read(mut source, mut piece)) != 0 {
@@ -441,7 +441,7 @@ body elsewhere or not at all. A 417 is handled inside: the head goes again witho
 expectation and the result is `Proceed`.
 
 ```hirsel
-fn put_asking(cl: std.http_client.Client, url: String, mut source: HostFile, size: u64, deadline_ns: u64) -> Result[std.http_client.Response, std.http_client.FetchError] waits {
+fn put_asking(cl: std.http_client.Client, url: String, mut source: HostFile, size: u64, deadline_ns: u64) -> Result[std.http_client.Response, std.http_client.FetchError] {
     match std.http_client.upload_continue(cl, "PUT", url, list.new(), Some(size), deadline_ns)? {
         Proceed(take u) => {
             let mut streaming = take u

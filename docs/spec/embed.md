@@ -163,7 +163,7 @@ The runtime runs within the host process and observes these boundaries:
 The generation starts its Unit pool before entering the program. A startup refusal releases
 any workers and pollers already created. On stop, the runtime drains admitted host calls,
 joins its workers and helpers, and releases their pollers and cached stack mappings before
-a subsequent generation starts. An issued foreign `waits` call still has to return.
+a subsequent generation starts. An issued waiting foreign call still has to return.
 
 **Exec in an embedded launch.** Not built. The runtime archive has no helper client and no child
 operations, so today `start` refuses every `Exec` grant with
@@ -339,7 +339,7 @@ differs is how it ends:
    wait is bounded by its deadline or by the runtime's cancellation of host waits at a
    generation end, as at a standalone run's end (and `SecTrust` runs on an independently
    owned job, EMB-7, so teardown never blocks on it). Audited native foreign code is the
-   one liveness boundary: an issued foreign `waits` call or an unbounded synchronous
+   one liveness boundary: an issued waiting foreign call or an unbounded synchronous
    foreign call runs audited native code (FFI-1, FFI-7), Hirsel cannot preempt it, and
    teardown and `stop` wait until it returns.
 4. **Teardown.** Once every worker has left Hirsel code **and** every already-admitted host

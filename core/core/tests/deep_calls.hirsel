@@ -404,17 +404,12 @@ fn refused(take run: Result[Result[u64, Causes], Capacity]) -> u64 {
     }
 }
 
-// Runs `law` as a task, which ends with its causes or gives how many it caught, and counts
-// what it wrote: "r" where a finalizer started and "c" where it ended.
-fn tally(tasks: Tasks, law: fn(take Stdout) -> u64 waits) -> (u64, u64, u64) waits {
-    let (out, take port) = provide.stdout(bytes 4096, None)
-    let mut served = take port
-    let child = task.spawn(tasks, bytes 16777216, out, law)
-    let mut text: Bytes = list.with_capacity(4096)
-    while let Some(take call) = provide.next(mut served) {
-        provide.payload(call, 0, mut text)
-        let _ = provide.reply(mut served, take call, provide.stream_reply(Done))
-    }
+type Cleanup: send = Started | Completed
+
+// Isolated finalizers must be able to report both events without waiting for a reader.
+fn tally(tasks: Tasks, law: fn(take Sender[Cleanup]) -> u64) -> (u64, u64, u64) {
+    let (out, log): (Sender[Cleanup], Receiver[Cleanup]) = channel.new(4096)
+    let child = task.spawn(tasks, bytes 16777216, take out, law)
     let causes = match task.join(take child) {
         Ok(n) => n,
         Error(Failed(take causes)) => stacks(take causes),
@@ -422,11 +417,16 @@ fn tally(tasks: Tasks, law: fn(take Stdout) -> u64 waits) -> (u64, u64, u64) wai
     }
     let mut ran = 0u64
     let mut counted = 0u64
-    for b in text {
-        if b == 114 {
-            ran += 1
-        } else {
-            counted += 1
+    while let Ok(event) = channel.try_receive(log) {
+        match event {
+            Started => {
+                assert(ran == counted)
+                ran += 1
+            }
+            Completed => {
+                assert(ran == counted + 1)
+                counted += 1
+            }
         }
     }
     (causes, ran, counted)
@@ -440,30 +440,30 @@ fn wide_frame(n: u64) -> u64 {
 
 // Its finalizer catches a failure and then calls a function that takes most of the margin.
 resource type Catcher: send grant bytes 1024 {
-    out: Stdout
+    out: Sender[Cleanup]
 } drop(c) {
-    let _ = stdout.write(c.out, "r")
+    assert(result.is_ok(channel.try_send(c.out, Started)))
     let caught = isolate(
         fn() -> u64 {
             fail("in the finalizer")
         },
     )
     if let Ok(Error(_)) = caught && wide_frame(5) == 1 {
-        let _ = stdout.write(c.out, "c")
+        assert(result.is_ok(channel.try_send(c.out, Completed)))
     }
 }
 
 // Every call that runs ends one and holds another, up to the edge of the allowance.
-fn catching(out: Stdout, n: u64) -> u64 {
-    let ended = result.unwrap(Catcher(out: out))
+fn catching(out: Sender[Cleanup], n: u64) -> u64 {
+    let ended = result.unwrap(Catcher(out: channel.sender(out)))
     let _ = take ended
-    let _held = result.unwrap(Catcher(out: out))
+    let _held = result.unwrap(Catcher(out: channel.sender(out)))
     let mut wide: Inline[u64, 8192] = [n; 8192]
     wide[n % 8192] = 1
     catching(out, n + 1) + wide[n % 8192]
 }
 
-fn catches_in_cleanup(take out: Stdout) -> u64 waits {
+fn catches_in_cleanup(take out: Sender[Cleanup]) -> u64 {
     refused(isolate(
         fn() -> u64 {
             catching(out, 0)
@@ -472,19 +472,19 @@ fn catches_in_cleanup(take out: Stdout) -> u64 waits {
 }
 
 @test
-fn a_finalizer_runs_to_its_end_at_any_depth(tasks: Tasks) waits {
+fn a_finalizer_runs_to_its_end_at_any_depth(tasks: Tasks) {
     let (causes, ran, counted) = tally(tasks, catches_in_cleanup)
     assert(causes == 1)
     assert(ran > 2 && counted == ran)
 }
 
 resource type Tagged: send {
-    out: Stdout,
+    out: Sender[Cleanup],
     tag: Arc[u64]
 } drop(t) {
-    let _ = stdout.write(t.out, "r")
+    assert(result.is_ok(channel.try_send(t.out, Started)))
     if wide_frame(5) == 1 {
-        let _ = stdout.write(t.out, "c")
+        assert(result.is_ok(channel.try_send(t.out, Completed)))
     }
 }
 
@@ -512,13 +512,13 @@ fn lower(take held: Tagged, steps: u64) -> u64 {
     below + wide[(steps * 7) % 8192]
 }
 
-fn wide_frames(take out: Stdout) -> u64 waits {
+fn wide_frames(take out: Sender[Cleanup]) -> u64 {
     let mut causes = 0u64
     for steps in 0u64 .. 16 {
         let tag = arc.new(steps)
         causes += refused(isolate(
             fn() -> u64 {
-                lower(result.unwrap(Tagged(out: out, tag: clone(tag))), steps)
+                lower(result.unwrap(Tagged(out: channel.sender(out), tag: clone(tag))), steps)
             },
         ))
         assert(result.is_ok(arc.try_unwrap(take tag)))
@@ -527,7 +527,7 @@ fn wide_frames(take out: Stdout) -> u64 waits {
 }
 
 @test
-fn a_finalizer_runs_below_a_refused_frame_of_any_size(tasks: Tasks) waits {
+fn a_finalizer_runs_below_a_refused_frame_of_any_size(tasks: Tasks) {
     assert(tally(tasks, wide_frames) == (16, 16, 16))
 }
 
@@ -537,23 +537,28 @@ type Desk: send = Handed(Pass) | Ended(Note)
 type Note: send = Plain | Tagging(tag: Arc[u64], n: u64)
 
 resource type Pass: send grant bytes 1024 {
-    out: Stdout,
+    out: Sender[Cleanup],
     desk: Sender[Desk],
     far: Client[Option[String]],
     tag: Arc[u64]
 } drop(p) {
-    let _ = stdout.write(p.out, "r")
+    assert(result.is_ok(channel.try_send(p.out, Started)))
     let _ = channel.try_send(p.desk, Ended(Tagging(n: 5, tag: arc.share(p.tag))))
     let _ = channel.try_send(p.desk, Ended(Plain))
     let _ = conn.try_send(p.far, Some(string.from("ended")))
     if wide_frame(5) == 1 {
-        let _ = stdout.write(p.out, "c")
+        assert(result.is_ok(channel.try_send(p.out, Completed)))
     }
 }
 
-fn admitted(out: Stdout, desk: Sender[Desk], far: Client[Option[String]], tag: Arc[u64]) -> Pass {
+fn admitted(
+    out: Sender[Cleanup],
+    desk: Sender[Desk],
+    far: Client[Option[String]],
+    tag: Arc[u64],
+) -> Pass {
     let made = Pass(
-        out: out,
+        out: channel.sender(out),
         desk: channel.sender(desk),
         far: conn.client(far),
         tag: arc.share(tag),
@@ -562,7 +567,7 @@ fn admitted(out: Stdout, desk: Sender[Desk], far: Client[Option[String]], tag: A
 }
 
 fn passing(
-    out: Stdout,
+    out: Sender[Cleanup],
     desk: Sender[Desk],
     far: Client[Option[String]],
     tag: Arc[u64],
@@ -576,7 +581,7 @@ fn passing(
     passing(out, desk, far, tag, n + 1) + wide[n % 8192]
 }
 
-fn passes(take out: Stdout) -> u64 waits {
+fn passes(take out: Sender[Cleanup]) -> u64 {
     let (desk, inbox): (Sender[Desk], Receiver[Desk]) = channel.new(1)
     let _ = take inbox
     let (
@@ -597,7 +602,7 @@ fn passes(take out: Stdout) -> u64 waits {
 /// oracle: FAIL-17. A send that nobody reads the result of releases only the case it writes, once.
 /// bug: the whole message type is released, so the build refuses the finalizer as recursive.
 @test
-fn a_finalizer_may_send_to_a_channel_that_carries_its_own_resource(tasks: Tasks) waits {
+fn a_finalizer_may_send_to_a_channel_that_carries_its_own_resource(tasks: Tasks) {
     let (causes, ran, counted) = tally(tasks, passes)
     assert(causes == 1)
     assert(ran > 2 && counted == ran)

@@ -15,7 +15,7 @@ pub type Credentials: send {
     session_token: String,
     expires_ns: u64,
 }
-pub fn credentials(c: Cred, until: Until) -> Result[Credentials, CredError] waits
+pub fn credentials(c: Cred, until: Until) -> Result[Credentials, CredError]
 pub fn from_secret(take access_key_id: String, take secret: Secret[Bytes], take session_token: String) -> Credentials noalloc
 ```
 

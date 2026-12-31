@@ -18,32 +18,32 @@ Core declares `host.connect`, `host.connect_with`, `host.listen`, `host.listen_w
 `host.tcp_set_option`, `host.tcp_quick_ack`, `host.accept`, `host.recv_bounded`,
 `host.recv_stamped`, `host.recv_ready`, `host.send_pair`, `host.send_pair_progress` and `host.send_file`, alongside `net.tcp_defaults`,
 `net.tcp_options`, `net.listener_options`, `net.udp_options`, `net.info`, `net.read_info` and `net.write_info`. Each I/O and query
-operation is `waits`. Run `hirsel inspect --core --interface` for their full signatures.
+operation may wait. Run `hirsel inspect --core --interface` for their full signatures.
 
 ```hirsel signatures core/host
-pub fn connect(n: Net, a: Addr, until: Until) -> Result[Socket, NetError] waits
-pub fn connect_with(n: Net, a: Addr, opts: TcpOptions, until: Until) -> Result[Socket, NetError] waits
-pub fn listen(n: Net, a: Addr, backlog: u16) -> Result[(Listener, Addr), NetError] waits
-pub fn listen_with(n: Net, a: Addr, backlog: u16, opts: TcpOptions) -> Result[(Listener, Addr), NetError] waits
-pub fn tcp_set_option(mut s: Socket, opt: TcpOptionUpdate) -> Result[(), NetError] waits
-pub fn tcp_quick_ack(mut r: ReadHalf) -> Result[(), NetError] waits
-pub fn accept(mut l: Listener, until: Until) -> Result[(Socket, Addr), NetError] waits
-pub fn recv_bounded(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Until) -> Result[u64, NetError] waits
-pub fn recv_stamped(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Until) -> Result[(u64, Option[RxStamp]), NetError] waits
-pub fn recv_ready(mut r: ReadHalf, until: Until) -> Result[(), NetError] waits
-pub fn send_pair(mut w: WriteHalf, prefix: Bytes, tail: Bytes, until: Until) -> Result[u64, NetError] waits
-pub fn send_pair_progress(mut w: WriteHalf, prefix: Bytes, tail: Bytes, until: Until) -> Result[(u64, bool), NetError] waits
-pub fn send_file(mut w: WriteHalf, head: Bytes, mut source: HostFile, at: u64, length: u64, until: Until) -> Result[u64, NetError] waits
+pub fn connect(n: Net, a: Addr, until: Until) -> Result[Socket, NetError]
+pub fn connect_with(n: Net, a: Addr, opts: TcpOptions, until: Until) -> Result[Socket, NetError]
+pub fn listen(n: Net, a: Addr, backlog: u16) -> Result[(Listener, Addr), NetError]
+pub fn listen_with(n: Net, a: Addr, backlog: u16, opts: TcpOptions) -> Result[(Listener, Addr), NetError]
+pub fn tcp_set_option(mut s: Socket, opt: TcpOptionUpdate) -> Result[(), NetError]
+pub fn tcp_quick_ack(mut r: ReadHalf) -> Result[(), NetError]
+pub fn accept(mut l: Listener, until: Until) -> Result[(Socket, Addr), NetError]
+pub fn recv_bounded(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Until) -> Result[u64, NetError]
+pub fn recv_stamped(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Until) -> Result[(u64, Option[RxStamp]), NetError]
+pub fn recv_ready(mut r: ReadHalf, until: Until) -> Result[(), NetError]
+pub fn send_pair(mut w: WriteHalf, prefix: Bytes, tail: Bytes, until: Until) -> Result[u64, NetError]
+pub fn send_pair_progress(mut w: WriteHalf, prefix: Bytes, tail: Bytes, until: Until) -> Result[(u64, bool), NetError]
+pub fn send_file(mut w: WriteHalf, head: Bytes, mut source: HostFile, at: u64, length: u64, until: Until) -> Result[u64, NetError]
 ```
 
 ```hirsel signatures core/net
 pub fn tcp_defaults() -> TcpOptions noalloc
-pub fn tcp_options(s: Socket) -> Result[TcpEffectiveOptions, NetError] waits noalloc
-pub fn listener_options(l: Listener) -> Result[TcpEffectiveOptions, NetError] waits noalloc
-pub fn udp_options(s: UdpSocket) -> Result[UdpEffectiveOptions, NetError] waits noalloc
-pub fn info(s: Socket) -> Result[TcpInfo, NetError] waits noalloc
-pub fn read_info(r: ReadHalf) -> Result[TcpInfo, NetError] waits noalloc
-pub fn write_info(w: WriteHalf) -> Result[TcpInfo, NetError] waits noalloc
+pub fn tcp_options(s: Socket) -> Result[TcpEffectiveOptions, NetError] noalloc
+pub fn listener_options(l: Listener) -> Result[TcpEffectiveOptions, NetError] noalloc
+pub fn udp_options(s: UdpSocket) -> Result[UdpEffectiveOptions, NetError] noalloc
+pub fn info(s: Socket) -> Result[TcpInfo, NetError] noalloc
+pub fn read_info(r: ReadHalf) -> Result[TcpInfo, NetError] noalloc
+pub fn write_info(w: WriteHalf) -> Result[TcpInfo, NetError] noalloc
 ```
 
 `send_pair_progress` has the same behavior as `send_pair` and also returns whether
@@ -127,7 +127,7 @@ last one with its ordinary meaning, and the next call tries the queue again befo
 `net.local_addr(s: Socket)` and `net.peer_addr(s: Socket)` return the local and
 remote TCP endpoints. `net.listener_addr(l: Listener)` returns the bound TCP
 endpoint. The queries borrow the resource and return `Result[Addr, NetError]`.
-They `waits` because a served Net can supply the answer. A native TCP query
+They may wait because a served Net can supply the answer. A native TCP query
 reads the socket's address without waiting for network I/O.
 
 ### NET-1a: Socket option, allowance, timestamp and info contract
@@ -447,7 +447,7 @@ server answers `S` to proceed with TLS or `N` to refuse it:
 ```hirsel
 pub type StartTls = Secured(ReadHalf, WriteHalf, Handshake) | Declined(ReadHalf, WriteHalf, u8) | Ended() | NotClient()
 
-fn pg_starttls(n: Net, take s: Socket, name: String, trust: Trust, until: Until) -> Result[StartTls, NetError] waits {
+fn pg_starttls(n: Net, take s: Socket, name: String, trust: Trust, until: Until) -> Result[StartTls, NetError] {
   let (r, w) = net.split(take s)
   let mut read = take r
   let mut write = take w
@@ -594,7 +594,7 @@ poll registration are specified by NET-1 and NET-7 and implemented after W1a.
 
 ### NET-11: Name resolution
 
-`host.resolve(n: Net, name: String, mut out: List[Ip], until: Until) -> Result[u64, NetError] waits`
+`host.resolve(n: Net, name: String, mut out: List[Ip], until: Until) -> Result[u64, NetError]`
 is the one way a program turns a DNS name into addresses, and it needs a `Resolve` rule
 of `n` that covers `name`. A query name is itself a message to the resolver and to every
 nameserver it reaches, so resolution is gated by name as a handshake is
@@ -850,9 +850,9 @@ were made with. The host, a replay and a served Net make the same checks.
 pub opaque resource type UnixListener
 pub type NetError = Denied | Refused | Unreachable | InUse | Reset | TimedOut | Aborted | Other(u32) | Tls(TlsFailure) | BoundNotListening(u32)
 
-pub fn connect_unix(n: Net, root: String, path: String, until: Until) -> Result[Socket, NetError] waits
-pub fn listen_unix(n: Net, root: String, path: String, backlog: u16) -> Result[UnixListener, NetError] waits
-pub fn accept_unix(mut l: UnixListener, until: Until) -> Result[Socket, NetError] waits
+pub fn connect_unix(n: Net, root: String, path: String, until: Until) -> Result[Socket, NetError]
+pub fn listen_unix(n: Net, root: String, path: String, backlog: u16) -> Result[UnixListener, NetError]
+pub fn accept_unix(mut l: UnixListener, until: Until) -> Result[Socket, NetError]
 ```
 
 An endpoint that the rules do not permit, or a root label of no `UnixRoot`, gives `Denied`
@@ -950,12 +950,12 @@ Laws:
 pub opaque resource type UnixDatagram
 pub type Received = Received(len: u64, truncated: bool)
 
-pub fn open_datagram(n: Net) -> Result[UnixDatagram, NetError] waits
-pub fn bind_datagram(n: Net, root: String, path: String) -> Result[UnixDatagram, NetError] waits
-pub fn connect_datagram(mut d: UnixDatagram, root: String, path: String) -> Result[(), NetError] waits
-pub fn send_datagram(mut d: UnixDatagram, b: Bytes, until: Until) -> Result[(), NetError] waits
-pub fn send_to(mut d: UnixDatagram, root: String, path: String, b: Bytes, until: Until) -> Result[(), NetError] waits
-pub fn recv_datagram(mut d: UnixDatagram, mut buf: Bytes, until: Until) -> Result[Received, NetError] waits
+pub fn open_datagram(n: Net) -> Result[UnixDatagram, NetError]
+pub fn bind_datagram(n: Net, root: String, path: String) -> Result[UnixDatagram, NetError]
+pub fn connect_datagram(mut d: UnixDatagram, root: String, path: String) -> Result[(), NetError]
+pub fn send_datagram(mut d: UnixDatagram, b: Bytes, until: Until) -> Result[(), NetError]
+pub fn send_to(mut d: UnixDatagram, root: String, path: String, b: Bytes, until: Until) -> Result[(), NetError]
+pub fn recv_datagram(mut d: UnixDatagram, mut buf: Bytes, until: Until) -> Result[Received, NetError]
 ```
 
 `UnixDatagram` is a mechanical resource of logical size 8, `send`, move-only and never
@@ -1122,13 +1122,13 @@ pub type UdpTx = UdpTx(to: Addr, at: u64, len: u64, ecn: u8, dscp: u8)
 
 pub fn udp_defaults() -> UdpOptions noalloc
 
-pub fn udp_open(n: Net, v6: bool, opts: UdpOptions) -> Result[UdpSocket, NetError] waits
-pub fn udp_bind(n: Net, a: Addr, opts: UdpOptions) -> Result[(UdpSocket, Addr), NetError] waits
-pub fn udp_bind_group(n: Net, a: Addr, opts: UdpOptions, members: u16, steer: Steer, mut out: List[UdpSocket]) -> Result[Addr, NetError] waits
-pub fn udp_recv(mut s: UdpSocket, mut buf: Bytes, mut out: List[UdpPacket], until: Until) -> Result[u64, NetError] waits
-pub fn udp_try_recv(mut s: UdpSocket, mut buf: Bytes, mut out: List[UdpPacket]) -> Result[u64, NetError] waits
-pub fn udp_send(mut s: UdpSocket, data: Bytes, pkts: List[UdpTx], until: Until) -> Result[u64, NetError] waits
-pub fn udp_local_addr(s: UdpSocket) -> Result[Addr, NetError] waits
+pub fn udp_open(n: Net, v6: bool, opts: UdpOptions) -> Result[UdpSocket, NetError]
+pub fn udp_bind(n: Net, a: Addr, opts: UdpOptions) -> Result[(UdpSocket, Addr), NetError]
+pub fn udp_bind_group(n: Net, a: Addr, opts: UdpOptions, members: u16, steer: Steer, mut out: List[UdpSocket]) -> Result[Addr, NetError]
+pub fn udp_recv(mut s: UdpSocket, mut buf: Bytes, mut out: List[UdpPacket], until: Until) -> Result[u64, NetError]
+pub fn udp_try_recv(mut s: UdpSocket, mut buf: Bytes, mut out: List[UdpPacket]) -> Result[u64, NetError]
+pub fn udp_send(mut s: UdpSocket, data: Bytes, pkts: List[UdpTx], until: Until) -> Result[u64, NetError]
+pub fn udp_local_addr(s: UdpSocket) -> Result[Addr, NetError]
 ```
 
 `NetError` has two further variants used by UDP:
@@ -1999,28 +1999,28 @@ of `core`, neither `send` nor crossable, and its operations are in `host`. Only
 `shared_info` and `shared_detach_reader` wait.
 
 ```hirsel signatures core/host
-pub fn shared_receive(tx: Sender[u64], note: u64) -> Result[SharedReceive, NetError]
-pub fn shared_add(mut s: SharedReceive, take r: ReadHalf, key: u64) -> Result[(), NetError]
-pub fn shared_remove(mut s: SharedReceive, key: u64) -> Result[(), NetError]
-pub fn shared_detach_reader(mut s: SharedReceive, key: u64, mut residual: Bytes) -> Result[ReadHalf, NetError] waits
-pub fn shared_take(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64), NetError]
-pub fn shared_take_stamped(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64, Option[RxStamp]), NetError]
-pub fn shared_hints(mut s: SharedReceive, mut keys: List[u64]) -> Result[(u64, bool), NetError] noalloc
-pub fn shared_take_selected(mut s: SharedReceive, key: u64, mut buf: Bytes) -> Result[u64, NetError] noalloc
-pub fn shared_add_writer(mut s: SharedReceive, take w: WriteHalf, key: u64) -> Result[(), NetError]
-pub fn shared_remove_writer(mut s: SharedReceive, key: u64) -> Result[(), NetError]
-pub fn shared_abort_writer(mut s: SharedReceive, key: u64) -> Result[(), NetError]
-pub fn shared_detach_writer(mut s: SharedReceive, key: u64) -> Result[WriteHalf, NetError]
-pub fn shared_send(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[u64, NetError]
-pub fn shared_send_stamped(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[(u64, u32), NetError]
-pub fn shared_tx_stamp(mut s: SharedReceive) -> Result[TxStamp, NetError]
-pub fn shared_tx_stamps_dropped(s: SharedReceive) -> u64 noalloc
-pub fn shared_info(s: SharedReceive, key: u64) -> Result[TcpInfo, NetError] waits noalloc
-pub fn shared_commit(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[(), NetError]
-pub fn shared_writable(mut s: SharedReceive) -> Result[(u64, u64), NetError]
-pub fn shared_watch[T: cross](mut s: SharedReceive, i: Inbox[T], key: u64) -> Result[(), NetError]
-pub fn shared_reserve[T: cross](mut s: SharedReceive, c: Client[T], room: u64, key: u64) -> Result[(), NetError]
-pub fn shared_forget(mut s: SharedReceive, key: u64) -> Result[(), NetError]
+pub fn shared_receive(tx: Sender[u64], note: u64) -> Result[SharedReceive, NetError] nowait
+pub fn shared_add(mut s: SharedReceive, take r: ReadHalf, key: u64) -> Result[(), NetError] nowait
+pub fn shared_remove(mut s: SharedReceive, key: u64) -> Result[(), NetError] nowait
+pub fn shared_detach_reader(mut s: SharedReceive, key: u64, mut residual: Bytes) -> Result[ReadHalf, NetError]
+pub fn shared_take(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64), NetError] nowait
+pub fn shared_take_stamped(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64, Option[RxStamp]), NetError] nowait
+pub fn shared_hints(mut s: SharedReceive, mut keys: List[u64]) -> Result[(u64, bool), NetError] nowait noalloc
+pub fn shared_take_selected(mut s: SharedReceive, key: u64, mut buf: Bytes) -> Result[u64, NetError] nowait noalloc
+pub fn shared_add_writer(mut s: SharedReceive, take w: WriteHalf, key: u64) -> Result[(), NetError] nowait
+pub fn shared_remove_writer(mut s: SharedReceive, key: u64) -> Result[(), NetError] nowait
+pub fn shared_abort_writer(mut s: SharedReceive, key: u64) -> Result[(), NetError] nowait
+pub fn shared_detach_writer(mut s: SharedReceive, key: u64) -> Result[WriteHalf, NetError] nowait
+pub fn shared_send(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[u64, NetError] nowait
+pub fn shared_send_stamped(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[(u64, u32), NetError] nowait
+pub fn shared_tx_stamp(mut s: SharedReceive) -> Result[TxStamp, NetError] nowait
+pub fn shared_tx_stamps_dropped(s: SharedReceive) -> u64 nowait noalloc
+pub fn shared_info(s: SharedReceive, key: u64) -> Result[TcpInfo, NetError] noalloc
+pub fn shared_commit(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[(), NetError] nowait
+pub fn shared_writable(mut s: SharedReceive) -> Result[(u64, u64), NetError] nowait
+pub fn shared_watch[T: cross](mut s: SharedReceive, i: Inbox[T], key: u64) -> Result[(), NetError] nowait
+pub fn shared_reserve[T: cross](mut s: SharedReceive, c: Client[T], room: u64, key: u64) -> Result[(), NetError] nowait
+pub fn shared_forget(mut s: SharedReceive, key: u64) -> Result[(), NetError] nowait
 ```
 
 `shared_receive` makes an empty shared receive that keeps its own sender of `tx`'s channel
@@ -2276,13 +2276,13 @@ For a shared receive, detach both halves, retain the reader's residual bytes
 in order and join the live halves before staging.
 
 ```hirsel signatures core/handover
-pub fn claim(h: Handover, n: Net, clock: Option[Clock], until: Until) -> Result[HandoverClaim, HandoverError] waits
-pub fn wait_request(h: Handover, until: Until) -> Result[HandoverRequest, HandoverError] waits
+pub fn claim(h: Handover, n: Net, clock: Option[Clock], until: Until) -> Result[HandoverClaim, HandoverError]
+pub fn wait_request(h: Handover, until: Until) -> Result[HandoverRequest, HandoverError]
 pub fn begin(h: Handover, req: HandoverRequest) -> Result[HandoverBatch, HandoverError]
 pub fn stage_socket(mut batch: HandoverBatch, take s: Socket, take state: Bytes) -> Result[(), (HandoverError, Socket, Bytes)]
 pub fn stage_listener(mut batch: HandoverBatch, take l: Listener, take state: Bytes) -> Result[(), (HandoverError, Listener, Bytes)]
-pub fn commit(h: Handover, take batch: HandoverBatch, until: Until) -> Result[HandoverCommit, HandoverError] waits
-pub fn decline(h: Handover, id: u64, reason: String) -> Result[(), HandoverError] waits
+pub fn commit(h: Handover, take batch: HandoverBatch, until: Until) -> Result[HandoverCommit, HandoverError]
+pub fn decline(h: Handover, id: u64, reason: String) -> Result[(), HandoverError]
 ```
 
 The first claim returns `Empty` on a cold or recorded run. A second claim

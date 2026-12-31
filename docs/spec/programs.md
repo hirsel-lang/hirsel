@@ -63,7 +63,7 @@ executable name is excluded. Each `get` returns `None` past the last argument.
 | `a: Args` | `args.len(a) -> u64 noalloc` | `args.get(a, i) -> Option[View[String]] in a noalloc` |
 | `a: RawArgs` | `raw_args.len(a) -> u64 noalloc` | `raw_args.get(a, i) -> Option[View[Bytes]] in a noalloc` |
 
-`args.executable(a: Args) -> Result[Option[Bytes], IoError] waits` needs only
+`args.executable(a: Args) -> Result[Option[Bytes], IoError]` needs only
 `Args`. It returns `Ok(Some(path))` with the running image's absolute path as
 owned bytes, without a trailing NUL. The path follows symbolic links and need
 not be UTF-8. A missing name, an unlinked file or a replacement at that name
@@ -221,10 +221,10 @@ The run then exits with status 1, and `Error(Serve(Configuration))` writes
 `error: Serve(Configuration)`.
 
 ```hirsel
-pub fn main(out: Stdout, argv: Args) -> Result[(), WriteError] waits { stdout.write(out, "hello\n") }
+pub fn main(out: Stdout, argv: Args) -> Result[(), WriteError] { stdout.write(out, "hello\n") }
 ```
 ```hirsel
-pub fn main(out: Stdout) -> Result[(), Exit] waits {
+pub fn main(out: Stdout) -> Result[(), Exit] {
   match stdout.write(out, "hello\n") { Ok(()) => Ok(()), Error(_) => Error(Exit(status: 2)) }
 }
 ```
@@ -239,7 +239,7 @@ pub fn main() -> u8 { 3 }                                     // refused: PROG-3
 
 A function marked `@test` takes no type parameters and no parameters other than
 capabilities, unmarked as `main`'s are (PROG-3), so never `Args` or `RawArgs`; it returns `()` or `Result[(), E]`
-for any `E`, and may be `waits`. Returning `()` passes the test. A raised failure fails it. Each test runs as its own run with its own root limit: the
+for any `E`, and may wait. Returning `()` passes the test. A raised failure fails it. Each test runs as its own run with its own root limit: the
 test run's configuration grants its parameters and supplies its root limit as a run's
 configuration does for `main` ([CAP-4](capabilities.md#cap-4-entry-grants),
 [MEM-19](budgets.md#mem-19-limits)), and a test whose run does not start fails. The package
@@ -408,7 +408,7 @@ package's own sources must be accepted first. A refused package runs no case.
 @test
 fn adds() -> Result[(), ()] { if 1u64 + 1 == 2 { Ok(()) } else { fail("arithmetic") } }
 @test
-fn greets(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, "hi\n") }
+fn greets(out: Stdout) -> Result[(), WriteError] { stdout.write(out, "hi\n") }
 fn invoke(f: fn() -> Result[(), ()]) -> Result[(), ()] { f() }
 @test
 fn leaf() -> Result[(), ()] { Ok(()) }
@@ -534,8 +534,12 @@ this encoding and nothing else, followed by the UTF-8 text `D A S`:
   type path is replaced by the definition identity of the type it names, aliases expanded
   first, and keeps its type arguments; the builtin type names of
   [LANG-10](language.md#lang-10-built-in-types) are written as themselves; a missing result
-  is written `->()`. A callable header is `"(" parameters ")" ["waits"] "->" type`,
-  including each nested callable type. An anchor on a callable encloses the entire callable
+  is written `->()`. Every callable header, including a nested one, is written
+  `"(" parameters ")" ["waits"] ["noalloc" | "nofail"] "->" type`.
+  In this encoding `waits` records the checked suspension effect. A bare source
+  callback admits suspension and a `nowait` callback excludes it. The stronger
+  `nofail` bound replaces `noalloc` when both guarantees hold.
+  An anchor on a callable encloses the entire callable
   in square brackets before its `in` root. For example, `[scoped fn()->T]in #0` anchors
   the callable and `scoped fn()->T in #0` anchors its result. The outer header writes
   outlives clauses as `where x:y`
@@ -548,7 +552,7 @@ this encoding and nothing else, followed by the UTF-8 text `D A S`:
 - `D`'s escape writes every `[`, `{`, `(` and `$` in a component as `%XX`, so `D` ends at
   the first `[` or `(`; a type and a dictionary text each close every bracket they open, so
   `A` ends at the `]` or `}` that closes it. At each callable the matching `)` and the
-  following arrow enclose exactly that callable's optional `waits`. Decoding then consumes
+  following arrow enclose exactly that callable's effects. Decoding then consumes
   one result type recursively. A bracket around an anchored callable ends before its root.
   The text therefore decodes to one
   `(D, arguments, dictionaries, header)`, and two descriptors have equal bytes exactly
@@ -567,9 +571,10 @@ And `fn edges[in b, in a](s: Region, r: Region, t: Text in a, u: Text in b) -> u
 a: r, r: s` there, or the same header with `[in a, in b]`, has `0x03` followed by
 `local%2Fapp@1/main/edges(core@1/core/Region,core@1/core/Region,core@1/core/Text in ^0,core@1/core/Text in ^1)->u64 where ^0:#0,^0:#1,#1:#0`.
 A change to a function's package, version, module path, name, parameter modes or types,
-result, anchors, `waits` or outlives clauses changes its identity; a change to its
-parameter names, to the order of its region generics or to its body does not. A rename or a move to another module is a new
-identity, and no alias connects the two.
+result, anchors, effects or outlives clauses changes its identity. Changing
+parameter names, the order of region generics or a body while preserving those facts
+leaves the identity unchanged. A rename or a move to another module is a new identity,
+and no alias connects the two.
 
 For an instance, a change to its type arguments, to the bounds `f` declares or to the
 definition identity of a type an argument names changes its identity; a change to a type
@@ -631,7 +636,7 @@ code revision: a store keys stored data on its codecs' storage fingerprints
 keeps exact revisions only for the arbitrary code that decides what is stored.
 
 ```hirsel
-type Handler = fn(Bytes) -> Bytes
+type Handler = fn(Bytes) -> Bytes nowait
 type Entry { code: StaticFn[Handler] }
 fn double(b: Bytes) -> Bytes { let mut out: Bytes = list.new(); list.append(mut out, b); list.append(mut out, b); out }
 fn register() -> Entry { Entry(code: code.describe(double)) }
@@ -649,17 +654,17 @@ fn d() -> u64 { let _ = code.describe(same); 0 }                             // 
 ```
 ```hirsel
 fn same[T: key](a: T, b: T) -> bool { a == b }
-fn d() -> StaticFn[fn(u64, u64) -> bool] { code.describe(same) }            // same at u64
-fn e[T: key]() -> StaticFn[fn(T, T) -> bool] { code.describe(same) }         // same at each e's T
+fn d() -> StaticFn[fn(u64, u64) -> bool nowait] { code.describe(same) }            // same at u64
+fn e[T: key]() -> StaticFn[fn(T, T) -> bool nowait] { code.describe(same) }         // same at each e's T
 fn f() -> bool { d() == e() }                                                // e at u64: true
 ```
 ```hirsel
 fn same[T: key](a: T, b: T) -> bool { a == b }
-fn d() -> StaticFn[fn(f64, f64) -> bool] { code.describe(same) }            // refused: LANG-12, f64 is not key
+fn d() -> StaticFn[fn(f64, f64) -> bool nowait] { code.describe(same) }            // refused: LANG-12, f64 is not key
 ```
 ```hirsel
 fn left[A: plain, B](a: A) -> A { a }
-fn d() -> StaticFn[fn(u64) -> u64] { code.describe(left) }                  // refused: PROG-9, B of left is open
+fn d() -> StaticFn[fn(u64) -> u64 nowait] { code.describe(left) }                  // refused: PROG-9, B of left is open
 ```
 ```hirsel
 fn same[T: key](a: T, b: T) -> bool { a == b }

@@ -236,30 +236,32 @@ the pinned seed has it. A seed built since the list exists reads it, and that st
 
 ## Git library
 
-The CLI binds `hirsel.ai/git@1` from [hirsel-lang/git](https://github.com/hirsel-lang/git).
-To refresh all bindings and locks from a local checkout, run this from the source root
-with `HIRSEL` set to the absolute path of a current kit. `REV` must have a workspace
-lock at its root. The pinned revision, `c0c44b2f06e923b7929ccaa5d9936e5453f06efd` on
-the `toolchain` branch, has none.
+The launcher and Hirsel CI use the 37 sources of
+[Git 1.0.3](https://github.com/hirsel-lang/git/tree/c0c44b2f06e923b7929ccaa5d9936e5453f06efd/git).
+The launcher has no task runtime. Its Git package needs only `Dir` authority and
+`std@1`. The portable Git workloads pin the full Git library independently.
+
+Run the following command at the source root with `HIRSEL` set to the absolute
+path of a current kit. The refresh recipe takes Git from the pinned checkout,
+removes the positive suspension annotations and sets the minimum to Hirsel 0.7.0.
+It runs `hirsel fix` to make the match arms explicit, then packs the sources
+offline. This yields the content root
+`3491c8fd6b98897da9a5257373bb3db424ebd5a7d2a006be1424fff8a9ce72e8`.
 
 ```sh
-make -f tools/self-hosting/git.mk GIT_REPO=../git REV=5b61f8da3932bd159248c57f26f4975452e34447
+make -f tools/self-hosting/git.mk GIT_REPO=../git
 ```
 
-The command fetches what the lock of that revision names and packs the library. It
-installs the verified content of the library and its dependencies under their package
-roots in `core/vendor`, allows the library `Dir` and `Tasks`, relocks the three
-workspaces offline and removes the entries nothing names any more. Regenerate
-the vendored table with `tools/ci/cli self-hosting-tables toolchain-lock` using
-the Hirsel exec profile described in [the runner guide](../ci/cli/hirsel_test/README.md).
-Commit the generated table, store entries, manifests and locks together. Use
-`--package-store core/vendor --frozen` for builds and tests from the checkout root.
+The recipe updates the store under `core/vendor` and the compiler and Hirsel CI
+bindings and locks. Regenerate the vendored table with
+`tools/ci/cli self-hosting-tables toolchain-lock` using the Hirsel exec profile
+described in [the runner guide](../ci/cli/hirsel_test/README.md). Commit the
+generated table, store entries, manifests and locks together.
 
-Bootstrap reads only the checked-in store. The pinned seed needs source files,
-so its private reader verifies the compiler lock and expands the entry into a
-temporary directory. The reader stages the full checkout directly from the
-published binding, checking the content root, identity, Dir ceiling and sole
-dependency on std. Neither step needs the library repository or network access.
+Bootstrap verifies the package identity, version, root, dependency and
+`Dir` authority against the manifest and `compiler/hirsel.lock`. Staging uses
+the checked-in store and needs no Git checkout or network. Use
+`--package-store core/vendor --frozen` for builds and tests from the checkout root.
 
 ## Prepared HTTPS launcher
 

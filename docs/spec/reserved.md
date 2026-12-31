@@ -125,10 +125,10 @@ dictionary and generator dependencies, never backend addresses or clone numbers.
 is made by library code at registration, never declared: module `runner` of package
 `store` registers a top-level function `f`, or an instance of a generic one at closed type
 arguments, by its `StaticFn` with `compute`
-(`fn(take A) -> R`), `transact` (`fn(mut Tx, H, take A) -> Result[R, E]`), `query`
-(`fn(Tx, H, take A) -> Cover`) or `granted` (`fn(G, take A) -> R waits`), each with `A`, `R` and `E` bounded `codec`, where `H:
+(`fn(take A) -> R nowait`), `transact` (`fn(mut Tx, H, take A) -> Result[R, E] nowait`), `query`
+(`fn(Tx, H, take A) -> Cover nowait`) or `granted` (`fn(G, take A) -> R`), each with `A`, `R` and `E` bounded `codec`, where `H:
 send` is the place's handles (its Tables and Indexes), passed by view and built at open by
-the place's `handles(mut db: Db) -> Result[H, store.Error] waits`. The key is `f`'s
+the place's `handles(mut db: Db) -> Result[H, store.Error]`. The key is `f`'s
 identity bytes with the schema fingerprints of `A` and `R`, so a changed codec schema
 changes the key; a key already registered is refused and the registry is unchanged. Each
 kind has one generic adapter that decodes an `A`, calls `f` and encodes the result, all

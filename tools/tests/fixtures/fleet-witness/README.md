@@ -8,12 +8,11 @@ pinned QUIC package and its dependencies offline in the checkout's `core/vendor`
 
 ```bash
 set -euo pipefail
-pin=006705ddb6efe15ac2cc350ede3d5ed668de6b5a
+pin=82a0ad6f1e2e9d3fc8f4367636a9645d83d8908c
 mkdir -m 700 .hirsel-ci-inputs .hirsel-ci-inputs/iroh@"$pin"
 git -C "$IROH" archive "$pin" -- iroh tests/network_lab libs/paths libs/nat_traversal libs/path_driver \
   libs/relay_wire libs/relay libs/blake3 libs/relay_transport |
   tar -x -C ".hirsel-ci-inputs/iroh@$pin"
-git apply --directory=".hirsel-ci-inputs/iroh@$pin" tools/tests/fixtures/iroh-quic.patch
 hirsel_ci stage --package tools/tests/fixtures/fleet-witness
 "$HIRSEL" test .hirsel-ci-work/fleet-witness/fleet-witness --all --rerun --no-cache-write \
     --frozen --package-store core/vendor --grant Random --grant Stdout -j 2 --test-timeout 300

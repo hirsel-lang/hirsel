@@ -7,7 +7,7 @@ builds both drivers and verifies the full corpus before any row runs.
 The Hirsel driver calls `media_container.ogg` (`read`, `header`, `next`,
 `open_stream`, `demux`, `write_page`) from
 [hirsel-lang/realtime](https://github.com/hirsel-lang/realtime) at
-`0230aed48ec072d87e9a51a63ba1120048038291`, held in [vendor](vendor/).
+`8eceef0da2aad58bd56ef5cdf511970174caa93c`, held in [vendor](vendor/).
 [The peer](peer.c) calls `ogg_sync_pageseek`, `ogg_sync_pageout`,
 `ogg_stream_pagein`, `ogg_stream_packetout`, `ogg_stream_packetin`,
 `ogg_stream_pageout`, `ogg_stream_flush` and `ogg_page_*` from

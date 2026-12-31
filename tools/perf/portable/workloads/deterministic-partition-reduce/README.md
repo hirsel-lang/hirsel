@@ -36,7 +36,7 @@ every bin count and sum below 2^42, so wrapping u64 additions are exact.
 ## Reproduction and checks
 
 The nested workspace pins `hirsel.ai/collections` 1.2.0 at
-`3e1c85d7814f7c1f79d91cf1c7e6816832912dde`. The portable bundle carries its
+`cb04a16d936caae9db034bbdc1e82bd9f0956cbb`. The portable bundle carries its
 verified content from `core/vendor`. Setup builds with the frozen lock and
 uses the bundle's package store. The Makefile builds
 oneTBB at `5a6bcec8168f94b8b7974398bc3cd4776ed94e31` in Release. The driver

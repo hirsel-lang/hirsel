@@ -26,8 +26,8 @@ pub fn pause_at(mut c: Clocks, index: u64, start_ns: u64, end_ns: u64)
 pub fn reach(c: Clocks, index: u64, deadline: u64) -> Option[u64] noalloc
 pub fn repro(c: Clocks, mut out: String)
 pub fn driven(w: World) -> bool noalloc
-pub fn drive(take c: Clocks, tasks: Tasks) waits
-pub fn drive_observed(take c: Clocks, tasks: Tasks, turn: scoped fn() -> ()) waits
+pub fn drive(take c: Clocks, tasks: Tasks)
+pub fn drive_observed(take c: Clocks, tasks: Tasks, turn: scoped fn() -> ())
 ```
 
 `reach` projects a monotonic deadline onto the base timeline. It returns the

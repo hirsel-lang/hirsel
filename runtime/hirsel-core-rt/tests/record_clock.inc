@@ -1,6 +1,6 @@
 struct Outcome { value: u64, error: u64, written: u64, status: u8, kind: u8 }
 extern fn hirsel_core_host_clock(ctx: u64, op: u8, id: u64, operand: u64, mode: u8, site: u64) -> Outcome noalloc
-extern fn hirsel_core_os_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc
+extern fn hirsel_core_os_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8 nowait) -> u8 noalloc
 
 @private_kernel
 fn sample_time(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {

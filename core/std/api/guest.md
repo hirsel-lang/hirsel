@@ -12,7 +12,7 @@ settings. `compiler.evaluate` has a separate contract and rejects a zero step or
 limit, so a caller that invokes the compiler directly must provide a positive bound.
 
 `guest.evaluate(k, guest, abi, input, step_limit, byte_limit)` runs one call of
-a guest export `fn(I) -> O` through `compiler.evaluate`
+a guest export `fn(I) -> O nowait` through `compiler.evaluate`
 ([PACK-3](../../../docs/spec/packing.md#guest-source)). `I` and `O` are `codec`
 types: the caller's `input` is encoded with `codec.of[I]()` and the reply decoded
 with `codec.of[O]()`. The worker runs `guest.adapt` over the export on the

@@ -26,7 +26,7 @@ even at the deadline, the result is `Finished(outcome)`. On expiry the caller
 requests cancellation, joins, and receives `Expired(outcome)`. Both carry the
 child's actual `Result[R, JoinError]`, including a late success. Cleanup may
 outlast the deadline. Either join can observe cancellation of the caller.
-The helper is `waits noalloc` and requires `R: send + noalloc_drop`.
+The helper is `noalloc` and requires `R: send + noalloc_drop`.
 Use `task.join_until` to retain the handle on expiry.
 
 `task.causes_text(causes)` renders a cause chain's primary cause as one line, for a
@@ -43,18 +43,18 @@ or was cancelled, the caller raises the child's entire cause chain, including
 the original sites and any cleanup failures. Use `task.join` when you need
 to inspect the outcome yourself.
 
-```hirsel
-pub fn task.value[R: send](take h: Task[R]) -> R waits
-pub fn task.map[X, R: send](
+```hirsel signatures std/task
+pub fn value[R: send](take h: Task[R]) -> R
+pub fn map[X, R: send](
     width: u64,
     take inputs: List[X],
-    start: scoped fn(take X) -> Task[R] waits,
-) -> List[R] waits
-pub fn task.all[X, T: send, E: send](
+    start: scoped fn(take X) -> Task[R],
+) -> List[R]
+pub fn all[X, T: send, E: send](
     width: u64,
     take inputs: List[X],
-    start: scoped fn(take X) -> Task[Result[T, E]] waits,
-) -> Result[List[T], E] waits
+    start: scoped fn(take X) -> Task[Result[T, E]],
+) -> Result[List[T], E]
 ```
 
 Both functions call `start` in input order. It runs in the caller, so it can
@@ -80,7 +80,7 @@ Width zero raises `Fail`. With a positive width, empty inputs return `[]` or
 ```hirsel
 fn square(take x: u64) -> u64 { x * x }
 
-fn squares(tasks: Tasks, take xs: List[u64]) -> List[u64] waits {
+fn squares(tasks: Tasks, take xs: List[u64]) -> List[u64] {
     task.map(4, take xs, fn(take x) {
         task.spawn_unit(tasks, bytes 65536, x, square)
     })

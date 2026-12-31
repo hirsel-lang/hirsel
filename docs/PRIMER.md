@@ -9,7 +9,7 @@ the `hirsel` blocks below; `// refused: RULE, why` marks a rejected line. Run
 ## 1. A first program
 
 ```hirsel run
-pub fn main(out: Stdout) -> Result[(), WriteError] waits {
+pub fn main(out: Stdout) -> Result[(), WriteError] {
   let names: List[String] = ["ada", "grace"]
   let mut line = string.new()
   for n in names {
@@ -29,8 +29,8 @@ Outcome: success.
 
 `List[String]` reserves two slots; without an expected type, the literal builds `Inline[String, 2]`.
 
-Every effect enters as a parameter (`main` writes via `Stdout`). `main` may wait with or
-without `waits`. It returns `Result[(), E]`: `Ok(())` exits 0, `Error(Exit(status: n))`
+`main` can write via `Stdout` and may wait at `stdout.write`.
+It returns `Result[(), E]`: `Ok(())` exits 0, `Error(Exit(status: n))`
 exits `n` silently (`0` and `101..103` map to 1), and other `Error(e)` values print
 `error: ` and `e` on stderr and exit 1.
 
@@ -280,7 +280,7 @@ Fixed-size values and deterministic budgets avoid heap traffic on hot paths:
 
 [Budget and layout rules](spec/budgets.md) · [SIMD recipes](COOKBOOK.md#7-high-throughput-loops-inlinet-n-simdt-n-bytest-and-bound-steps)
 
-## 8. Capabilities, `waits`, and units
+## 8. Capabilities, suspension, and units
 
 Files, directories, network, clocks, randomness, standard streams, environment variables,
 secrets, credentials, foreign interfaces, child processes (`Exec`), and tasks are reached
@@ -292,14 +292,14 @@ parameters are granted at launch with `--grant` and `--dir`, or listed in
 `Args` comes from arguments after `--` and needs no grant flag.
 
 ```hirsel
-fn stamp(c: Clock) -> u64 { host.mono_ns(c) }
+fn stamp(c: Clock) -> u64 nowait { host.mono_ns(c) }
 ```
 ```hirsel
 fn stamp() -> u64 { host.mono_ns() }                      // refused: CAP-1, missing Clock argument
 ```
 
-A function that calls a `waits` function declares `waits`. A waiting operation may
-observe cancellation. Tasks share nothing. `task.spawn` runs a worker with `send`
+The compiler infers suspension. `nowait` forbids waiting in a function or callback.
+Waits may observe cancellation. Tasks share nothing. `task.spawn` runs a worker with `send`
 inputs, and `task.cancel_join` cancels and joins it. Use `task.spawn_unit` with
 `cross` payloads for isolated work, and `Shared[T]` (`T: shareable + cross`) for
 immutable values between units:
@@ -337,7 +337,7 @@ fn twice(n: u64) -> u64 { n + n }
 @test
 fn doubles() -> Result[(), ()] { assert(twice(21) == 42); Ok(()) }
 @test
-fn greets(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, "hi\n") }
+fn greets(out: Stdout) -> Result[(), WriteError] { stdout.write(out, "hi\n") }
 ```
 
 `assert(cond)` fails with `Fail("assert")`. Return a callee's error with `?`

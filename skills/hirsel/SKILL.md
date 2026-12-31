@@ -54,7 +54,8 @@ command's options and contract.
   can borrow for the call. Use `scoped[view] fn` for callbacks that admit
   only view captures from a scoped closure.
 - Handle a `Result` with a binding, match, or `?`. Use `let _ = e` for
-  deliberate discard. Pass capabilities as parameters. Mark ordinary
-  functions that call waiting operations `waits`.
+  deliberate discard. Pass capabilities as parameters. The compiler infers
+  suspension through calls. A plain callback may wait. Require `nowait` after its
+  result when it must never wait.
 
 For worked examples, read `hirsel explain cookbook`.

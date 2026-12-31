@@ -297,6 +297,72 @@ fn replay_visit(
     Ok(None)
 }
 
+// A callback may initially look quiet and select a narrower copy. Keep the
+// proof of that visit until we know whether the final body used another type.
+// Its reads and requested copies have to be checked just like the final ones.
+fn keep_callback_visits(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    mut work: LookupWork,
+    settled: List[bool],
+    captures: List[PendingCapture],
+) {
+    let mut declared: List[u64] = []
+    for cap in view captures {
+        let at = cap.fn_index
+        if !settled[at] {
+            continue
+        }
+        let (_, start, end) = cap.result.waits
+        for k in start .. end {
+            let (target, caller) = c.waits.uses[k]
+            if caller != NONE || int.widen(target) >= list.len(m.functions) {
+                continue
+            }
+            if list.is_empty(declared) {
+                declared = declaration_order(m)
+            }
+            let visits = if at < list.len(work.visits) {
+                ir.dup(work.visits[at])
+            } else {
+                []
+            }
+            if let Some(
+                take body,
+            ) = capture_body(m, c, mut idx, cap, Some(m.functions[at].unit), declared, visits) {
+                ir.map_insert(mut work.preliminary, ir.dup(cap.key.name), take body)
+            }
+            break
+        }
+    }
+}
+
+fn remember_callback_visit(mut s: Session, mut work: LookupWork, entry: CachedBody) {
+    let name = view entry.key.name
+    if let Some(prior) = view map.get(s.preliminary, name) {
+        if first_body_key_input(prior.key, entry.key) != BODY_KEY_REPLAY {
+            let _ = map.remove(mut s.preliminary, name)
+        }
+    }
+    if !needs_inferred_wait(entry.waits) {
+        return
+    }
+    if let Some(take early) = map.remove(mut work.preliminary, name) {
+        ir.map_insert(mut s.preliminary, ir.dup(name), take early)
+    } else if map.contains(s.preliminary, name) {
+        return
+    } else if let Some(slot) = name_index(s.index, name) {
+        // An edit to the callee can turn the previous final visit into the
+        // preliminary one, without rechecking the caller in discovery.
+        let old = view s.entries[slot]
+        if !needs_inferred_wait(old.waits)
+            && first_body_key_input(old.key, entry.key) == BODY_KEY_REPLAY {
+            ir.map_insert(mut s.preliminary, ir.dup(name), ir.dup(old))
+        }
+    }
+}
+
 // Replay body `i` as a visit of its own, so any copy it requests names it as the parent.
 fn replay_visited(
     m: source.syntax.Module,
@@ -304,6 +370,7 @@ fn replay_visited(
     mut idx: RevIndex,
     nodes: BodyNodes,
     cached: CachedBody,
+    preliminary: Map[String, CachedBody],
     base: u64,
     i: u64,
     mut work: LookupWork,
@@ -314,7 +381,42 @@ fn replay_visited(
     }
     enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
     c.item.tracing = true
-    let reused = replay_body(m, mut c, mut idx, i, nodes, cached, base, false, mut asked)?
+    let ready = !list.is_empty(c.waits.known)
+    let reused = if ready && !fits_known_waits(c.waits, idx, cached.waits) {
+        // Never ask for a stale copy, even while other bodies await instances.
+        false
+    } else if let Some(
+        early,
+    ) = view map.get(
+        preliminary,
+        cached.key.name,
+    ) && needs_inferred_wait(cached.waits)
+        && first_body_key_input(early.key, cached.key) == BODY_KEY_REPLAY {
+        if !ready {
+            let replayed = replay_body(
+                m,
+                mut c,
+                mut idx,
+                i,
+                nodes,
+                early,
+                0,
+                base,
+                false,
+                mut asked,
+            )?
+            c.waits.preliminary = c.waits.preliminary || replayed
+            replayed
+        } else {
+            // Skip the earlier requests. A final visit identical to its
+            // predecessor was folded into it, so always retain the last one.
+            let n = list.len(cached.visits)
+            let first = order.min(list.len(early.visits), int.saturating_sub(n, 1))
+            replay_body(m, mut c, mut idx, i, nodes, cached, first, base, false, mut asked)?
+        }
+    } else {
+        replay_body(m, mut c, mut idx, i, nodes, cached, 0, base, false, mut asked)?
+    }
     c.item.tracing = false
     leave_items(mut c)
     ir.clear(mut c.item.trace)
@@ -334,7 +436,6 @@ fn asks_again(
     mut c: Ctx,
     mut work: LookupWork,
     i: u64,
-    entry: Option[u32],
 ) -> Result[bool, Refusal] {
     let n = list.len(c.generic.instances.rows)
     let own: u32 = ir.narrow(i + 1)
@@ -380,7 +481,7 @@ fn asks_again(
         for k in from .. n {
             c.generic.instances.rows[k].index = NONE
         }
-        let asked = visit_body(m, mut c, mut work, i, entry)
+        let asked = visit_body(m, mut c, mut work, i)
         for k in from .. n {
             c.generic.instances.rows[k].index = made[k]
         }
@@ -402,7 +503,7 @@ fn asks_again(
         from = end
     }
     if waits {
-        let _ = visit_body(m, mut c, mut work, i, entry)?
+        let _ = visit_body(m, mut c, mut work, i)?
         waits = c.generic.pending
     }
     Ok(!waits && !requested(c))
@@ -414,14 +515,13 @@ fn visit_body(
     mut c: Ctx,
     mut work: LookupWork,
     i: u64,
-    entry: Option[u32],
 ) -> Result[List[u32], Refusal] {
     c.generic.pending = false
     c.session.unit = m.functions[i].unit
     c.generic.maker = ir.narrow(i + 1)
     leave_items(mut c)
     c.item.tracing = true
-    let outcome = inspect_alone(m, mut c, i, entry)
+    let outcome = inspect_alone(m, mut c, i)
     c.item.tracing = false
     ir.clear(mut c.item.trace)
     let _ = outcome?

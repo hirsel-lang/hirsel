@@ -49,7 +49,7 @@ This program counts the files below the current directory and their bytes on dis
 // Counts the files below the current directory and their bytes on disk.
 const FAILED: Exit = Exit(status: 1u8)
 
-pub fn main(out: Stdout, here: Dir) -> Result[(), Exit] waits {
+pub fn main(out: Stdout, here: Dir) -> Result[(), Exit] {
     let mut walk = std.dir.walk(here, None)
     let mut files = 0u64
     let mut size = 0u64
@@ -103,7 +103,7 @@ A deterministic test that saves a note, survives a simulated power cut, and watc
 
 ```hirsel
 @test
-fn a_note_survives_a_power_cut_then_expires(tasks: Tasks) -> Result[(), store.Error] waits {
+fn a_note_survives_a_power_cut_then_expires(tasks: Tasks) -> Result[(), store.Error] {
     let (time, take control) = provide.clock(0u64, 1000u64)
     let mut hand = take control
     let (d, disk) = mount(tasks, time, std.sim.fs.new())
@@ -135,7 +135,7 @@ pub fn schema(mut d: store.Declare) -> Result[Notes, store.Error] {
 }
 
 fn open(tasks: Tasks, d: Dir, time: Clock, mode: store.Mode) -> Result[(store.Db, Notes),
-    store.Error] waits {
+    store.Error] {
     let options = store.writer_opening(Directory, 67108864u64, store.default_settings())
     let mut db = store.open(tasks, d, time, provide.random(7u64), options)?
     let notes = store.bind_declaration(mut db, mode, schema)?
@@ -144,7 +144,7 @@ fn open(tasks: Tasks, d: Dir, time: Clock, mode: store.Mode) -> Result[(store.Db
 
 // Saves a note as note 1 and waits until the commit is on disk.
 fn save_and_sync(tasks: Tasks, d: Dir, time: Clock, take note: Note) -> Result[(),
-    store.Error] waits {
+    store.Error] {
     let (take opened, notes) = open(tasks, d, time, Migrate)?
     let mut db = take opened
     let saved = store.run(mut db, None, (notes, take note), fn(mut tx, env) -> Result[(),
@@ -160,7 +160,7 @@ fn save_and_sync(tasks: Tasks, d: Dir, time: Clock, take note: Note) -> Result[(
     Ok(())
 }
 
-fn text(db: store.Db, notes: Notes) -> Result[Option[String], store.Error] waits {
+fn text(db: store.Db, notes: Notes) -> Result[Option[String], store.Error] {
     match store.get(store.reader(db)?, store.snapshot(db), notes, 1u32)? {
         Some(note) => Ok(Some(clone(note.text))),
         None => Ok(None),
@@ -173,7 +173,7 @@ type Mount: send {
     ready: Sender[Dir],
 }
 
-fn serve(take served: Mount) -> std.sim.fs.Fs waits {
+fn serve(take served: Mount) -> std.sim.fs.Fs {
     let Mount(image: take saved, clock, ready: take ready) = take served
     let (d, port) = provide.dir(bytes 131072u64)
     let _ = channel.try_send(ready, d)
@@ -185,7 +185,7 @@ fn serve(take served: Mount) -> std.sim.fs.Fs waits {
 }
 
 fn mount(tasks: Tasks, clock: Clock, take image: std.sim.fs.Fs) -> (Dir, Task[
-    std.sim.fs.Fs]) waits {
+    std.sim.fs.Fs]) {
     let (ready, wait_ready): (Sender[Dir], Receiver[Dir]) = channel.new(1u64)
     let server = task.spawn(tasks, bytes 16777216u64,
         Mount(image: take image, clock: clock, ready: take ready), serve)
@@ -194,7 +194,7 @@ fn mount(tasks: Tasks, clock: Clock, take image: std.sim.fs.Fs) -> (Dir, Task[
 
 // Unmounts the disk and cuts its power: only synced writes, and a seeded
 // prefix of the rest, survive.
-fn power_cut(take d: Dir, take server: Task[std.sim.fs.Fs], seed: u64) -> std.sim.fs.Fs waits {
+fn power_cut(take d: Dir, take server: Task[std.sim.fs.Fs], seed: u64) -> std.sim.fs.Fs {
     drop(take d)
     let mut image = result.unwrap(task.join(take server))
     let mut plan = std.sim.world.plan(seed)

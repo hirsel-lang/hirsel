@@ -23,11 +23,11 @@ bound scope, and `isolate` returns its causes.
 type AppError = Io(WriteError) | Mem(Capacity)
 type Word[in r] { text: Text in r, len: u64 }
 
-fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
+fn put(out: Stdout, s: String) -> Result[(), AppError] {
   match stdout.write(out, s) { Ok(()) => Ok(()), Error(e) => Error(Io(e)) }
 }
 
-fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
+fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] {
   let mut buf = string.new()
   string.push(mut buf, label)
   string.push(mut buf, "\(n)")
@@ -53,7 +53,7 @@ fn measure(s: String, limit: u64) -> Result[u64, Capacity] {
   }
 }
 
-pub fn main(out: Stdout) -> Result[(), AppError] waits {
+pub fn main(out: Stdout) -> Result[(), AppError] {
   match measure("hello", 64) { Ok(n) => say(out, "fits, length ", n)?, Error(c) => return Error(Mem(c)) }
   match isolate(fn() -> Result[u64, Capacity] { measure("hello", 8) }) {
     Ok(Ok(Ok(n))) => say(out, "fits, length ", n),
@@ -94,11 +94,11 @@ needs 45 bytes. In 32 bytes the fourth put (27 + 9 > 32) writes nothing and retu
 type AppError = Io(WriteError)
 @compact(u32) type Expr = Num(u64) | Add(Link[Expr], Link[Expr])
 
-fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
+fn put(out: Stdout, s: String) -> Result[(), AppError] {
   match stdout.write(out, s) { Ok(()) => Ok(()), Error(e) => Error(Io(e)) }
 }
 
-fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
+fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] {
   let mut buf = string.new()
   string.push(mut buf, label)
   string.push(mut buf, "\(n)")
@@ -125,7 +125,7 @@ fn run(n: u64) -> Result[u64, BuildError] {
   }
 }
 
-pub fn main(out: Stdout) -> Result[(), AppError] waits {
+pub fn main(out: Stdout) -> Result[(), AppError] {
   let v = match run(64) { Ok(w) => w, Error(_) => 0 }
   say(out, "value ", v)?
   match run(32) {
@@ -166,11 +166,11 @@ and `isolate` returns it as a value. `tally` bumps a word already present with
 ```hirsel run
 type AppError = Io(WriteError)
 
-fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
+fn put(out: Stdout, s: String) -> Result[(), AppError] {
   match stdout.write(out, s) { Ok(()) => Ok(()), Error(e) => Error(Io(e)) }
 }
 
-fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
+fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] {
   let mut buf = string.new()
   string.push(mut buf, label)
   string.push(mut buf, "\(n)")
@@ -209,7 +209,7 @@ fn first_refused(limit: u64) -> u64 {
   }
 }
 
-pub fn main(out: Stdout) -> Result[(), AppError] waits {
+pub fn main(out: Stdout) -> Result[(), AppError] {
   let mut ws: List[String] = list.new()
   list.push(mut ws, "a")
   list.push(mut ws, "b")
@@ -251,11 +251,11 @@ and returns the handle.
 type AppError = Io(WriteError)
 type Piece: shareable { text: String }
 
-fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
+fn put(out: Stdout, s: String) -> Result[(), AppError] {
   match stdout.write(out, s) { Ok(()) => Ok(()), Error(e) => Error(Io(e)) }
 }
 
-fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
+fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] {
   let mut buf = string.new()
   string.push(mut buf, label)
   string.push(mut buf, "\(n)")
@@ -273,7 +273,7 @@ fn bytes_of(ps: List[Rc[Piece]]) -> u64 {
   n
 }
 
-pub fn main(out: Stdout) -> Result[(), AppError] waits {
+pub fn main(out: Stdout) -> Result[(), AppError] {
   let mut doc: List[Rc[Piece]] = list.new()
   list.push(mut doc, piece("hello"))
   let mut undo: List[Rc[Piece]] = list.new()
@@ -322,7 +322,7 @@ type AppError = Io(WriteError) | Mem(Capacity)
 resource type Step { name: String, out: Stdout }
   drop(s) { let _ = stdout.write(s.out, "drop "); let _ = stdout.write(s.out, s.name) }
 
-fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
+fn put(out: Stdout, s: String) -> Result[(), AppError] {
   match stdout.write(out, s) { Ok(()) => Ok(()), Error(e) => Error(Io(e)) }
 }
 
@@ -330,13 +330,13 @@ fn step(out: Stdout, take name: String) -> Result[Step, AppError] {
   match Step(name: take name, out: out) { Ok(take s) => Ok(take s), Error((c, _)) => Error(Mem(c)) }
 }
 
-fn close(take s: Step) -> Result[(), AppError] waits {
+fn close(take s: Step) -> Result[(), AppError] {
   let Step(name: n, out: o) = take s
   put(o, "close ")?
   put(o, n)
 }
 
-fn steps(out: Stdout, fail_at: u64) -> Result[(), AppError] waits {
+fn steps(out: Stdout, fail_at: u64) -> Result[(), AppError] {
   let a = step(out, "a\n")?
   let b = step(out, "b\n")?
   if fail_at == 2 { fail("stop") }
@@ -345,7 +345,7 @@ fn steps(out: Stdout, fail_at: u64) -> Result[(), AppError] waits {
   Ok(())
 }
 
-pub fn main(out: Stdout) -> Result[(), AppError] waits {
+pub fn main(out: Stdout) -> Result[(), AppError] {
   steps(out, 0)?
   steps(out, 2)
 }
@@ -384,11 +384,11 @@ output does not depend on the schedule.
 type AppError = Io(WriteError) | Join(JoinError)
 type Ends: send { input: Receiver[u64], output: Sender[u64] }
 
-fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
+fn put(out: Stdout, s: String) -> Result[(), AppError] {
   match stdout.write(out, s) { Ok(()) => Ok(()), Error(e) => Error(Io(e)) }
 }
 
-fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
+fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] {
   let mut buf = string.new()
   string.push(mut buf, label)
   string.push(mut buf, "\(n)")
@@ -396,11 +396,11 @@ fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
   put(out, buf)
 }
 
-fn joined(take h: Task[u64]) -> Result[u64, AppError] waits {
+fn joined(take h: Task[u64]) -> Result[u64, AppError] {
   match task.join(take h) { Ok(r) => Ok(r), Error(take e) => Error(Join(take e)) }
 }
 
-fn source(take tx: Sender[u64]) -> u64 waits {
+fn source(take tx: Sender[u64]) -> u64 {
   let mut i: u64 = 1
   while i <= 5 {
     match channel.send(tx, i) { Ok(()) => { i += 1 }, Error(_) => break }
@@ -408,7 +408,7 @@ fn source(take tx: Sender[u64]) -> u64 waits {
   i - 1
 }
 
-fn square(take e: Ends) -> u64 waits {
+fn square(take e: Ends) -> u64 {
   let mut n: u64 = 0
   while let Ok(x) = channel.receive(e.input) {
     match channel.send(e.output, x * x) { Ok(()) => { n += 1 }, Error(_) => break }
@@ -416,7 +416,7 @@ fn square(take e: Ends) -> u64 waits {
   n
 }
 
-pub fn main(out: Stdout, tasks: Tasks) -> Result[(), AppError] waits {
+pub fn main(out: Stdout, tasks: Tasks) -> Result[(), AppError] {
   let (tx1, rx1): (Sender[u64], Receiver[u64]) = channel.new(2)
   let (tx2, rx2): (Sender[u64], Receiver[u64]) = channel.new(2)
   let src = task.spawn(tasks, bytes 4096, take tx1, source)
@@ -463,11 +463,11 @@ fn sum(take xs: List[u8]) -> u8 {
   t
 }
 
-fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
+fn put(out: Stdout, s: String) -> Result[(), AppError] {
   match stdout.write(out, s) { Ok(()) => Ok(()), Error(e) => Error(Io(e)) }
 }
 
-pub fn main(out: Stdout, tasks: Tasks) -> Result[(), AppError] waits {
+pub fn main(out: Stdout, tasks: Tasks) -> Result[(), AppError] {
   let mut xs: List[u8] = list.new()
   list.fill(mut xs, 2, 200)
   let h = task.spawn(tasks, bytes 4096, take xs, sum)
@@ -531,11 +531,11 @@ would refund 4016 at publication and keep 80.
 type AppError = Io(WriteError) | Build(BuildError) | Syntax(u64)
 @compact(u32) type Json = Null | False | True | Num(u64) | Str(Text) | Arr(IndexedSpan[Json])
 
-fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
+fn put(out: Stdout, s: String) -> Result[(), AppError] {
   match stdout.write(out, s) { Ok(()) => Ok(()), Error(e) => Error(Io(e)) }
 }
 
-fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
+fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] {
   let mut buf = string.new()
   string.push(mut buf, label)
   string.push(mut buf, "\(n)")
@@ -647,7 +647,7 @@ fn needs(s: String, limit: u64) -> u64 {
   }
 }
 
-pub fn main(out: Stdout) -> Result[(), AppError] waits {
+pub fn main(out: Stdout) -> Result[(), AppError] {
   let input = "[12,\"ab\",[true,30],[]]"
   region r {
     let doc = parse(r, input)?

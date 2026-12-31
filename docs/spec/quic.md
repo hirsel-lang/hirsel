@@ -774,7 +774,7 @@ A charge follows the piece or datagram through staging and requeue. It settles o
 ## QUIC-10: The driver
 
 ```hirsel signatures quic/quic
-pub fn drive(mut e: Endpoint, clock: Clock, mut sock: UdpSocket, mut events: List[Event], until: u64) -> Result[(), NetError] waits
+pub fn drive(mut e: Endpoint, clock: Clock, mut sock: UdpSocket, mut events: List[Event], until: u64) -> Result[(), NetError]
 ```
 
 `drive` runs due timers, polls, then hands the batch of `UdpTx(to, at, len, ecn, dscp: 0)`

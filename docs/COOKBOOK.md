@@ -41,7 +41,7 @@ fn load_settings(e: Env, argv: Args) -> Result[Settings, String] {
   Ok(Settings(host: take host, port, inputs: take inputs))
 }
 
-pub fn main(e: Env, argv: Args, out: Stdout) -> Result[(), String] waits {
+pub fn main(e: Env, argv: Args, out: Stdout) -> Result[(), String] {
   let cfg = load_settings(e, argv)?
   let line = "\(cfg.host):\(cfg.port)\n"
   let _ = stdout.write(out, line)
@@ -67,7 +67,7 @@ was. `isolate` wraps non-waiting pure work such as `bound bytes` transforms:
 ```hirsel
 type FilesError = Setup(IoError) | Read(std.file.BoundedReadError)
 
-fn write_and_read(root: Dir, data: Bytes, max_bytes: u64) -> Result[String, FilesError] waits {
+fn write_and_read(root: Dir, data: Bytes, max_bytes: u64) -> Result[String, FilesError] {
   let _ = std.dir.create_dir(root, "data")
   let sub = std.dir.narrow(root, "data") ?=> Setup
   std.file.write(sub, "input.txt", data) ?=> Setup
@@ -86,7 +86,7 @@ fn bounded_copy(input: String, limit: u64) -> bool {
 }
 
 @test
-fn directory_round_trip(files: Dir) -> Result[(), ()] waits {
+fn directory_round_trip(files: Dir) -> Result[(), ()] {
   let greeting = b"hello from hirsel\n"
   let text = result.unwrap(write_and_read(files, greeting, 18))
   if text != "hello from hirsel\n" {
@@ -128,12 +128,12 @@ resource type LockedFile { handle: HostFile } drop(guard) {
 
 type SyncError = Io(IoError) | Busy | GuardCapacity(Capacity)
 
-fn close(take guard: LockedFile) -> Result[(), IoError] waits {
+fn close(take guard: LockedFile) -> Result[(), IoError] {
   let LockedFile(handle: take handle) = take guard
   host.close(take handle)
 }
 
-fn sync_exclusive(dir: Dir, path: String) -> Result[(), SyncError] waits {
+fn sync_exclusive(dir: Dir, path: String) -> Result[(), SyncError] {
   let mut handle = std.file.open(dir, path, ReadWrite) ?=> Io
   if !(host.try_lock(mut handle) ?=> Io) {
     return Error(Busy)
@@ -209,7 +209,7 @@ fn user_by_id(
   Ok(Reply(std.http.response(200, string.into_bytes(take json_text), true)?))
 }
 
-fn serve_api(take listener: Listener, c: Clock, tasks: Tasks, errors: Stderr) waits {
+fn serve_api(take listener: Listener, c: Clock, tasks: Tasks, errors: Stderr) {
   let listeners: List[Listener] = [take listener]
   let mut builder: std.router.Builder[()] = std.router.builder()
   result.unwrap(std.router.add(mut builder, "GET", "/health", std.router.raw(health)))
@@ -220,7 +220,7 @@ fn serve_api(take listener: Listener, c: Clock, tasks: Tasks, errors: Stderr) wa
 }
 
 @test
-fn routes_user_json(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), ()] waits {
+fn routes_user_json(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), ()] {
   let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
   let server = task.spawn(tasks, bytes 16777216, take listener, c, tasks, errors, serve_api)
   let deadline = clock.deadline_after_ms(host.mono_ns(c), 5000)
@@ -268,7 +268,7 @@ fn hello(req: std.http.Request, scratch: Region, mut out: std.http.Responder, st
     Ok(Reply(std.http.response(200, b"hello", true)?))
 }
 
-fn serve(take listener: Listener, c: Clock, tasks: Tasks, errors: Stderr) waits {
+fn serve(take listener: Listener, c: Clock, tasks: Tasks, errors: Stderr) {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut builder: std.router.Builder[()] = std.router.builder()
@@ -278,14 +278,14 @@ fn serve(take listener: Listener, c: Clock, tasks: Tasks, errors: Stderr) waits 
     result.unwrap(std.http.serve(Listeners(take listeners, None), c, tasks, errors, take cfg, take routes, ()))
 }
 
-pub fn main(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), Exit] waits {
+pub fn main(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), Exit] {
     let (take listener, _) = result.unwrap(host.listen(n, std.net.localhost(8080), 8))
     serve(take listener, c, tasks, errors)
     Ok(())
 }
 
 @test
-fn get_hello(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), ()] waits {
+fn get_hello(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), ()] {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let server = task.spawn(tasks, bytes 16777216, take listener, c, tasks, errors, serve)
     let deadline = clock.deadline_after_ms(host.mono_ns(c), 5000)
@@ -351,7 +351,7 @@ fn respond_site(
     dir: Dir,
     path: String,
     report: Stderr,
-) -> Result[std.http.Response, std.http.HandlerError] waits {
+) -> Result[std.http.Response, std.http.HandlerError] {
     assets.respond_site_request(
         req,
         assets.Site(dir, path: string.from(path), find: asset, sdk: true),
@@ -427,7 +427,7 @@ fn next_store_event(
     mut cursor: StoreCursor,
     db: store.Db,
     reader: store.Reader,
-) -> Result[Option[Bytes], LiveError] waits {
+) -> Result[Option[Bytes], LiveError] {
   let after = store.snapshot(db)
   let changed = store.changes(reader, cursor.before, after) ?=> Store
   cursor.before = take after
@@ -460,7 +460,7 @@ fn update_account(
     _scratch: Region,
     mut _out: std.http.Responder,
     _state: (),
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
   if !std.http.origin_matches(req, "https://app.example") {
     return std.http.empty_reply(403, true)
   }
@@ -529,7 +529,7 @@ fn account_tiers(key: u64, a: Account) -> Result[List[u64], Capacity] {
 }
 
 @test
-fn store_table_and_index(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+fn store_table_and_index(clock: Clock, random: Random) -> Result[(), store.Error] {
   let opts = store.writer_opening(Memory, 67108864u64, store.default_settings())
   let mut db = store.memory(clock, random, opts)?
 
@@ -576,7 +576,7 @@ Missing rows give `None`. Repeated keys get repeated slots.
 
 ```hirsel
 fn read_quotas(r: store.Reader, snap: store.Snapshot, quotas: store.Table[u64, u64], steps: u64) ->
-    Result[store.Looked[Result[List[Option[u64]], store.Error]], store.Error] waits {
+    Result[store.Looked[Result[List[Option[u64]], store.Error]], store.Error] {
   store.look(r, snap, Some(steps), store.copy_env(quotas), fn(tx, table) -> Result[List[Option[u64]], store.Error] {
     let ids: List[u64] = [41u64, 7u64, 41u64]
     store.fetch_many(tx, table, ids)
@@ -717,7 +717,7 @@ fn square(take x: u64) -> Result[u64, String] {
 }
 
 @test
-fn fan_out_and_unit(tasks: Tasks) -> Result[(), String] waits {
+fn fan_out_and_unit(tasks: Tasks) -> Result[(), String] {
   let squares = task.all(2, [1u64, 2, 3, 4], fn(take x) {
     task.spawn(tasks, bytes 8192, x, square)
   })?
@@ -752,7 +752,7 @@ Values sent through `conn.send` or moved into `task.spawn_unit` follow one trans
 Accept connections in one unit and forward each whole plain TCP `Socket` over a `conn` to a worker unit. An `Inbox` stays in the unit that creates it while `Client` is `cross`, so the worker creates its `Inbox[Socket]` and sends its `Client[Socket]` back to the transport owner:
 
 ```hirsel
-fn socket_worker(take reply: Client[Client[Socket]]) -> u64 waits {
+fn socket_worker(take reply: Client[Client[Socket]]) -> u64 {
   let (tx, inbox): (Client[Socket], Inbox[Socket]) = result.unwrap(conn.new(8, bytes 0))
   let _ = conn.send(reply, take tx)
   drop(take reply)
@@ -771,7 +771,7 @@ fn accept_and_hand_off(
   tasks: Tasks,
   mut listener: Listener,
   count: u64,
-) -> Result[u64, NetError] waits {
+) -> Result[u64, NetError] {
   let (boot_tx, boot_rx): (Client[Client[Socket]], Inbox[Client[Socket]]) =
     result.unwrap(conn.new(1, bytes 0))
   let worker = task.spawn_unit(tasks, bytes 65536, take boot_tx, socket_worker)
@@ -794,7 +794,7 @@ fn byte_len_unit(take buf: Shared[Bytes]) -> u64 {
   list.len(buf)
 }
 
-fn fan_out_bytes(tasks: Tasks, take payload: Bytes, workers: u64) -> u64 waits {
+fn fan_out_bytes(tasks: Tasks, take payload: Bytes, workers: u64) -> u64 {
   let shared_buf: Shared[Bytes] = shared.new(take payload)
   let mut inputs: List[()] = []
   for _ in 0u64 .. workers { list.push(mut inputs, ()) }
@@ -807,24 +807,32 @@ fn fan_out_bytes(tasks: Tasks, take payload: Bytes, workers: u64) -> u64 waits {
 }
 ```
 
-### Pass a synchronous function to a waiting callback
+### Let the callback decide whether a call may wait
 
-Declare `waits` on the callback type if implementations may wait. A synchronous
-function fits that type with its own declaration left unmarked. A call through the
-callback type still requires a waiting caller.
+A plain callback type accepts both kinds of function. Here `read_count` calls its
+argument. Passing `initial_count` keeps `starting_count` non-waiting. Passing
+`after_tick` lets the caller wait for the deadline.
 
 ```hirsel
-fn initial_count() -> u64 {
-  7
+fn initial_count(_c: Clock) -> u64 { 7 }
+
+fn after_tick(c: Clock) -> u64 {
+  host.sleep_until(c, int.saturating_add(host.mono_ns(c), 1000))
+  host.mono_ns(c)
 }
 
-fn read_count(read: fn() -> u64 waits) -> u64 waits {
-  read()
-}
+fn read_count(c: Clock, read: fn(Clock) -> u64) -> u64 { read(c) }
 
-fn starting_count() -> u64 waits {
-  read_count(initial_count)
-}
+fn starting_count(c: Clock) -> u64 nowait { read_count(c, initial_count) }
+fn delayed_count(c: Clock) -> u64 { read_count(c, after_tick) }
+```
+
+To require every implementation to return without waiting, put `nowait` on the
+callback type. The compiler checks that bound when the callback is passed.
+
+```hirsel
+fn sample(c: Clock, read: fn(Clock) -> u64 nowait) -> u64 nowait { read(c) }
+fn current(c: Clock) -> u64 { sample(c, fn(q: Clock) -> u64 { host.mono_ns(q) }) }
 ```
 
 ## 6. Deterministic `sim` clock/network testing and property laws
@@ -836,19 +844,19 @@ determinism. Read the active campaign seed with `std.sim.world.test_seed(env)` s
 fuzz and shrink counterexamples.
 
 ```hirsel
-fn drive_clock(take w: std.sim.world.World) waits {
+fn drive_clock(take w: std.sim.world.World) {
   let mut world = take w
   std.sim.world.run(mut world)
 }
 
-fn serve_net(take port: Served[NetOp], c: Clock, take initial: std.sim.world.Plan, tasks: Tasks, network: Net) waits {
+fn serve_net(take port: Served[NetOp], c: Clock, take initial: std.sim.world.Plan, tasks: Tasks, network: Net) {
   let mut plan = take initial
   let cfg = std.sim.net.Config(queue_bytes: 64, fragment_bytes: 4, latency_ns: 1_000_000)
   let net_sim = std.sim.net.new(cfg)
   let _ = std.sim.net.serve(tasks, network, net_sim, mut plan, c, take port)
 }
 
-fn send_all(mut wr: WriteHalf, data: Bytes) waits {
+fn send_all(mut wr: WriteHalf, data: Bytes) {
   let end = list.len(data)
   let mut at: u64 = 0
   while at < end {
@@ -860,7 +868,7 @@ fn send_all(mut wr: WriteHalf, data: Bytes) waits {
   }
 }
 
-fn recv_exact(mut rd: ReadHalf, count: u64) -> Bytes waits {
+fn recv_exact(mut rd: ReadHalf, count: u64) -> Bytes {
   let mut buf: Bytes = list.with_capacity(count)
   while list.len(buf) < count {
     let need = count - list.len(buf)
@@ -871,7 +879,7 @@ fn recv_exact(mut rd: ReadHalf, count: u64) -> Bytes waits {
   take buf
 }
 
-fn echo_once(take l_in: Listener) waits {
+fn echo_once(take l_in: Listener) {
   let mut listener = take l_in
   let (stream, _) = result.unwrap(host.accept(mut listener, Never))
   let (rd_in, wr_in) = net.split(take stream)
@@ -882,7 +890,7 @@ fn echo_once(take l_in: Listener) waits {
 }
 
 @test
-fn simulated_network_round_trip(tasks: Tasks, env: Env) -> Result[(), ()] waits {
+fn simulated_network_round_trip(tasks: Tasks, env: Env) -> Result[(), ()] {
   let seed = match std.sim.world.test_seed(env) {
     Some(n) => n,
     None => 42,
@@ -937,13 +945,13 @@ monotonic reading in nanoseconds and a duration in milliseconds.
 the next pending deadline without sleeping on the host.
 
 ```hirsel
-fn wait(take c: Clock) -> u64 waits {
+fn wait(take c: Clock) -> u64 {
     host.sleep_until(c, clock.deadline_after_ms(host.mono_ns(c), 5))
     host.mono_ns(c)
 }
 
 @test
-fn wakes_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
+fn wakes_at_the_deadline(tasks: Tasks) -> Result[(), ()] {
     let (c, take control) = provide.clock(2_000_000, 0)
     let mut hand = take control
     let child = task.spawn(tasks, bytes 4096, c, wait)
@@ -1112,7 +1120,7 @@ fn work(n: u64) -> u64 {
     x
 }
 
-pub fn main(out: Stdout) -> Result[(), WriteError] waits {
+pub fn main(out: Stdout) -> Result[(), WriteError] {
     let mut line = string.new()
     string.push(mut line, "\(work(5_000_000))")
     string.push(mut line, "\n")
@@ -1505,7 +1513,7 @@ fn reactor_step(
   mut bulk: SharedReceive,
   inbox: Inbox[Bytes],
   until: Until,
-) -> Result[u64, NetError] waits {
+) -> Result[u64, NetError] {
   let Ok(_) = channel.receive_until(rx, until) else { return Ok(0) }
   let mut processed: u64 = 0
   let mut buf: Bytes = list.with_capacity(4096)

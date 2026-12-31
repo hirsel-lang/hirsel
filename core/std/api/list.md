@@ -109,8 +109,8 @@ callbacks in list order and append the results to `out`, reserving room for
 `len(xs)` more elements first, so an `out` sized for them does not grow. A refused reservation raises `Capacity` before the
 callback runs. `map` cannot collect views. `try_map` stops at the first
 `Error` and returns it, with `out` truncated back to its entry length. A `?` within the callback exits only that
-callback. Scoped callbacks cannot wait. Use a `for` loop for waiting
-calls.
+callback. Both operations accept scoped callbacks that may wait. With a known
+non-waiting callback, mapping does not introduce a wait.
 
 `list.filter_map(mut out, xs, f)` calls `f` once per input in order and
 appends the values inside `Some`, skipping `None`. It keeps the prefix of

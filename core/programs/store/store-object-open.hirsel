@@ -2,7 +2,7 @@ fn history_load_admitted(
     mut read_source: history.ObjectPackRead,
     head: history.HistoryHead,
     ceiling: Option[u64],
-) -> Result[pager.JournalReplay, Error] waits {
+) -> Result[pager.JournalReplay, Error] {
     let (
         take replay,
         take checkpoint_state,
@@ -176,7 +176,7 @@ fn refused_genesis[T](
     witness: Bytes,
     deadline: u64,
     options: BucketChoice,
-) -> Result[T, Error] waits {
+) -> Result[T, Error] {
     history.history_require_serving_head(witness, client)?
     if let (None, None) = (options.limits, options.streams_max) {
         return Error(Lost)
@@ -229,6 +229,28 @@ fn check_genesis_authority(
     Ok(())
 }
 
+// Preparation runs before the claim can be published. Return any partial owners
+// with the original refusal so the caller can release them outside the callback.
+type WriterRefusal = WriterRefused(Error)
+    | DiscardPager(Error, pager.DiskPagerState)
+    | DiscardWriter(Error, Db, pager.DiskPagerState)
+
+type PrepareWriter[T] = scoped fn(
+    StoreId,
+    ClaimEpoch,
+    bool,
+    take pager.PackOpeners,
+    pager.JournalReplay,
+) -> Result[T, WriterRefusal] nowait
+
+fn writer_error(take refusal: WriterRefusal) -> Error {
+    match take refusal {
+        WriterRefused(take problem) => take problem,
+        DiscardPager(take problem, _) => take problem,
+        DiscardWriter(take problem, _, _) => take problem,
+    }
+}
+
 fn history_open_genesis[T](
     mut client: s3.Client,
     home: pager.PackHome,
@@ -240,15 +262,9 @@ fn history_open_genesis[T](
     mut workspace: history.HistoryBuffers,
     deadline: u64,
     mut link: Option[host_stream.SlotLink],
-    fund: scoped fn(StoreLimits) -> Result[OpenPlan, Error],
-    prepare_writer: scoped fn(
-        StoreId,
-        ClaimEpoch,
-        bool,
-        take pager.PackOpeners,
-        pager.JournalReplay,
-    ) -> Result[T, Error],
-) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] waits {
+    fund: scoped fn(StoreLimits) -> Result[OpenPlan, Error] nowait,
+    prepare_writer: PrepareWriter[T],
+) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] {
     check_genesis_authority(client, options, link)?
     let limits = types.named_limits(options.limits)
     if let Some(selected) = view options.selection {
@@ -276,7 +292,8 @@ fn history_open_genesis[T](
         None => types.capacity(types.store_identity(r))?,
     }
     let openers = pager.pack_openers(mut client, clone(home))
-    let admitted = prepare_writer(id, ClaimEpoch(n: 1), false, take openers, initial)?
+    let admitted = prepare_writer(id, ClaimEpoch(n: 1), false, take openers, initial)
+        ?=> writer_error
     let created = if let Some(mut attaching) = link {
         if option.is_some(options.selection) {
             // Nothing may have occupied the prefix while the writer was prepared.
@@ -340,7 +357,7 @@ fn history_open_genesis[T](
     Ok((take register, take initial, take admitted, take authority))
 }
 
-// Recover and prepare_writer the state while the incumbent still holds the claim.
+// Recover and prepare the state while the incumbent still holds the claim.
 // The returned register has already advanced its CLAIM entry.
 fn history_open_existing[T](
     mut read_source: history.ObjectPackRead,
@@ -352,14 +369,8 @@ fn history_open_existing[T](
     requested_levels: List[String],
     authority_kind: u8,
     mut workspace: history.HistoryBuffers,
-    prepare_writer: scoped fn(
-        StoreId,
-        ClaimEpoch,
-        bool,
-        take pager.PackOpeners,
-        pager.JournalReplay,
-    ) -> Result[T, Error],
-) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] waits {
+    prepare_writer: PrepareWriter[T],
+) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] {
     let pair = first.head.pair
     let mut selected = take first
     let mut admitted: Option[(history.HistoryHead, pager.JournalReplay)] = None
@@ -454,7 +465,7 @@ fn history_open_existing[T](
             history.has_deferred_pages(read_source.admitted_base),
             take openers,
             replay,
-        )?
+        ) ?=> writer_error
         let head = selected.head
         let authority_end = history.history_authority_end(workspace.witness)?
         let authority = clone(list.slice(workspace.witness, 240, authority_end))
@@ -524,7 +535,7 @@ fn history_rebase_suffix(
     from: pages.HistoryRef,
     take initial: pager.JournalReplay,
     ceiling: Option[u64],
-) -> Result[pager.JournalReplay, Error] waits {
+) -> Result[pager.JournalReplay, Error] {
     let suffix = history.history_suffix(mut read_source.client, head, from, read_source.deadline)?
     let mut replay = take initial
     history_apply_suffix(
@@ -548,7 +559,7 @@ fn history_open_register(
     requested_level: String,
     mut workspace: history.HistoryBuffers,
     op_ms: u64,
-) -> Result[(history.HistoryRegister, pager.JournalReplay), Error] waits {
+) -> Result[(history.HistoryRegister, pager.JournalReplay), Error] {
     let config = history.object_history_config(
         s3.bucket_config(read_source.client),
         clone(read_source.home),
@@ -597,14 +608,14 @@ fn history_open_register(
             _deferred: bool,
             take _openers: pager.PackOpeners,
             _initial: pager.JournalReplay,
-        ) -> Result[(), Error] {
+        ) -> Result[(), WriterRefusal] {
             Ok(())
         },
     )?
     Ok((take register, take replay))
 }
 
-fn stream_pin_claim_lane(mut client: s3.Client, deadline: u64) -> Result[bool, Error] waits {
+fn stream_pin_claim_lane(mut client: s3.Client, deadline: u64) -> Result[bool, Error] {
     if !s3.linked(client) {
         return Ok(false)
     }
@@ -631,7 +642,7 @@ fn history_open_select(
 ) -> Result[
     (HolderId, Option[(history.HistoryCapture, Option[format.Attach], s3.ETag)]),
     Error,
-] waits {
+] {
     read_source.deadline = deadline
     if authority_kind == 1 {
         history.history_check_endpoint(mut read_source.client, read_source.deadline)?
@@ -765,15 +776,9 @@ fn history_open_selected[T](
     mut link: Option[host_stream.SlotLink],
     holder: HolderId,
     take selected: Option[history.HistoryCapture],
-    fund: scoped fn(StoreLimits) -> Result[OpenPlan, Error],
-    prepare_writer: scoped fn(
-        StoreId,
-        ClaimEpoch,
-        bool,
-        take pager.PackOpeners,
-        pager.JournalReplay,
-    ) -> Result[T, Error],
-) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] waits {
+    fund: scoped fn(StoreLimits) -> Result[OpenPlan, Error] nowait,
+    prepare_writer: PrepareWriter[T],
+) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] {
     match take selected {
         Some(
             take capture,
@@ -817,15 +822,9 @@ fn history_open_with[T](
     mut workspace: history.HistoryBuffers,
     op_ms: u64,
     mut link: Option[host_stream.SlotLink],
-    fund: scoped fn(StoreLimits) -> Result[OpenPlan, Error],
-    prepare_writer: scoped fn(
-        StoreId,
-        ClaimEpoch,
-        bool,
-        take pager.PackOpeners,
-        pager.JournalReplay,
-    ) -> Result[T, Error],
-) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] waits {
+    fund: scoped fn(StoreLimits) -> Result[OpenPlan, Error] nowait,
+    prepare_writer: PrepareWriter[T],
+) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] {
     let mut lane_pinned = false
     let outcome = history_open_body(
         mut opening,
@@ -862,15 +861,9 @@ fn history_open_body[T](
     op_ms: u64,
     mut link: Option[host_stream.SlotLink],
     mut lane_pinned: bool,
-    fund: scoped fn(StoreLimits) -> Result[OpenPlan, Error],
-    prepare_writer: scoped fn(
-        StoreId,
-        ClaimEpoch,
-        bool,
-        take pager.PackOpeners,
-        pager.JournalReplay,
-    ) -> Result[T, Error],
-) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] waits {
+    fund: scoped fn(StoreLimits) -> Result[OpenPlan, Error] nowait,
+    prepare_writer: PrepareWriter[T],
+) -> Result[(history.HistoryRegister, pager.JournalReplay, T, Bytes), Error] {
     let has_slot = option.is_some(link)
     let is_janitor = match link {
         Some(attaching) => host_stream.slot_is_janitor(attaching),
@@ -1038,7 +1031,7 @@ fn read_stream_selection(
     authority_kind: u8,
     options: BucketChoice,
     deadline: u64,
-) -> Result[StreamWitness, Error] waits {
+) -> Result[StreamWitness, Error] {
     if authority_kind == 1 {
         history.history_check_endpoint(mut client, deadline)?
     }
@@ -1117,7 +1110,7 @@ fn read_stream_selection(
 pub fn select_stream(
     take authority: Authority,
     input: Opening,
-) -> Result[(SelectedStream, Option[s3.Workers]), Error] waits {
+) -> Result[(SelectedStream, Option[s3.Workers]), Error] {
     let (take source, kind) = match take authority {
         ObjectAuthority(take config) => (take config, 1u8),
         SimAuthority(take config) => (take config, 2u8),
@@ -1174,7 +1167,7 @@ pub fn open_selected_stream(
     c: Clock,
     r: Random,
     input: Opening,
-) -> Result[Db, Refusal] waits {
+) -> Result[Db, Refusal] {
     let SelectedStream(
         requests: take requests,
         slot: take slot,

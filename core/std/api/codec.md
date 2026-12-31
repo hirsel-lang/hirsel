@@ -154,7 +154,7 @@ unchanged. See
 [the twin measurement](../../twins/codec/MEASURE.md) for the before/after results.
 
 **Writing a codec by hand.** `make(code.describe(e), code.describe(d), code.describe(w), n)` supplies the parts of a hand-written codec, and `key_make(code.describe(e), code.describe(d), code.describe(w))` those of a key codec. The value encoder has type
-`fn(T, codec.Sink) -> Result[(), codec.EncodeError]`. Pass the sink to
+`fn(T, codec.Sink) -> Result[(), codec.EncodeError] nowait`. Pass the sink to
 `codec_sink.write_u64`, `codec_sink.write_string`, and the other fragment writers.
 Use `codec.emit_with` with a component codec, or `emit_list`, `emit_map`, `emit_option`
 and `emit_result` with their element codecs. Decode with `take_X`, `take_with` and

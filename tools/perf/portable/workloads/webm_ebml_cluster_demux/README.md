@@ -6,7 +6,7 @@ and checks the full valid, remuxed and malformed corpus before any row runs.
 
 The Hirsel driver calls `media_container.webm` and `media_container.webm_probe`
 from [hirsel-lang/realtime](https://github.com/hirsel-lang/realtime) at
-`cc76b879cd2bd6204defca5709f6ea6e74fa9c63`, held in [vendor](vendor/).
+`8eceef0da2aad58bd56ef5cdf511970174caa93c`, held in [vendor](vendor/).
 [The peer](peer.cc) calls `mkvparser::Segment` and `mkvmuxer::Segment` from
 [webmproject/libwebm 1.0.0.32](https://github.com/webmproject/libwebm/tree/f2a982d748b80586ae53b89a2e6ebbc305848b8c),
 built with `clang++ -std=c++17 -O3 -DNDEBUG -march=x86-64-v3 -flto` against the

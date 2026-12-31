@@ -614,7 +614,7 @@ process and its syscall allowlist has no `clone`, `clone3`, `fork`, `vfork` or `
 supervisor sets its stack limit before `exec`, and the worker evaluates constants on that
 stack. A cap or isolation failure yields a typed refusal and no registry writes.
 
-`compiler.check_app(c: Compiler, archive: Bytes) -> Result[CheckedApp, Refusal] waits`
+`compiler.check_app(c: Compiler, archive: Bytes) -> Result[CheckedApp, Refusal]`
 reopens a complete unsigned App archive in a confined worker under the same grant.
 It returns `root` and `declarations` as lowercase hexadecimal digests, the canonical
 `requirements` bytes and `libraries` as sorted, distinct lowercase hexadecimal roots.
@@ -626,7 +626,7 @@ also fit the check limits. Embedded signatures are refused. The registry authent
 the release and archive separately, compares the three content fields and checks
 publication and status for every returned library before committing a new mapping.
 
-`compiler.prepare_app(c: Compiler, sources: AppSources) -> Result[PreparedApp, Refusal] waits`
+`compiler.prepare_app(c: Compiler, sources: AppSources) -> Result[PreparedApp, Refusal]`
 captures an unsigned App from `sources` alone in the same confined worker. `files` are
 workspace-relative paths and exact bytes: the App's `app.hirsel`, manifests, member sources and
 asset trees. `libraries` holds canonical library content by root. The worker stages only these
@@ -644,7 +644,7 @@ above the raw content limit, or a request above 512 MiB or the total byte limit 
 publishes and signs nothing.
 
 The same grant offers `compiler.read_source(c, content, path, limit) -> Result[String,
-SourceReadError] waits`. It decodes one expanded C archive with the package-content decoder,
+SourceReadError]`. It decodes one expanded C archive with the package-content decoder,
 validates a canonical relative `.hirsel` path, and returns the member's UTF-8 text.
 `InvalidPath` covers paths outside the canonical syntax, `MissingPath` covers absent
 members, and `MalformedArchive` covers undecodable archives and non-UTF-8 members.

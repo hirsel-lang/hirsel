@@ -2029,40 +2029,36 @@ def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
 
 
 def _stage_from_seed(dest: Path, *, root: Path, seed: Path, compiler_kit: bool = False, **pins) -> dict:
-    project = (seed.parent / "core-packages/git_core-1.hpkg").is_file()
-    first_error: Refused | None = None
     stage_kw = {"compiler_kit": True} if compiler_kit else {}
-    if not project:
-        try:
-            return stage_hirsel(dest, root=root, seed=seed, **stage_kw, **pins)
-        except Refused as err:
-            if compiler_kit and re.search(r"unknown option [`'\"]?--compiler-kit[`'\"]?", str(err)):
-                print(
-                    "compiler-cycle: seed predates --compiler-kit; staging bootstrap kit first",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return stage_hirsel(dest, root=root, seed=seed, **pins)
-            # A seed can read the store but still carry earlier toolchain pins.
-            published = (seed.parent / "revision").is_file()
-            refusal = "invalid --" if published else "(unknown option |invalid --)"
-            if pins and re.search(f"hirsel self-host: {refusal}", str(err)):
-                print(
-                    f"compiler-cycle: direct stage with pins refused ({err}); "
-                    "retrying bare kit before applying pins",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                # It may not take every pin. The bare kit it stages does.
-                stage_hirsel(dest, root=root, seed=seed, **stage_kw)
-                receipt = stage_hirsel(dest, root=root, seed=dest / "hirsel", **stage_kw, **pins)
-                return {**receipt, "_seed_refused": True}
-            if not published or not isinstance(err, _SeedBuildFailed):
-                raise
-            first_error = err
-    reason = f"after direct stage refused ({first_error})" if first_error is not None else "for project seed"
+    try:
+        return stage_hirsel(dest, root=root, seed=seed, **stage_kw, **pins)
+    except Refused as err:
+        if compiler_kit and re.search(r"unknown option [`'\"]?--compiler-kit[`'\"]?", str(err)):
+            print(
+                "compiler-cycle: seed predates --compiler-kit; staging bootstrap kit first",
+                file=sys.stderr,
+                flush=True,
+            )
+            return stage_hirsel(dest, root=root, seed=seed, **pins)
+        # A seed can read the store but still carry earlier toolchain pins.
+        published = (seed.parent / "revision").is_file()
+        refusal = "invalid --" if published else "(unknown option |invalid --)"
+        if pins and re.search(f"hirsel self-host: {refusal}", str(err)):
+            print(
+                f"compiler-cycle: direct stage with pins refused ({err}); "
+                "retrying bare kit before applying pins",
+                file=sys.stderr,
+                flush=True,
+            )
+            # It may not take every pin. The bare kit it stages does.
+            stage_hirsel(dest, root=root, seed=seed, **stage_kw)
+            receipt = stage_hirsel(dest, root=root, seed=dest / "hirsel", **stage_kw, **pins)
+            return {**receipt, "_seed_refused": True}
+        if not published or not isinstance(err, _SeedBuildFailed):
+            raise
+        first_error = str(err)
     print(
-        f"compiler-cycle: switching to bootstrap_zero_rust.sh --reader {reason}",
+        f"compiler-cycle: switching to bootstrap_zero_rust.sh --reader after direct stage refused ({first_error})",
         file=sys.stderr,
         flush=True,
     )
@@ -2072,12 +2068,12 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, compiler_kit: bool =
         t_reader = time.monotonic()
         _log_phase("reader_bootstrap", "start")
         proc = subprocess.run(["bash", "tools/self-hosting/bootstrap_zero_rust.sh", "--reader",
-                               str(seed.resolve()), str(reader.resolve()), *(["--project"] if project else [])],
+                               str(seed.resolve()), str(reader.resolve())],
                               cwd=root, capture_output=True, text=True)
         if proc.returncode:
             _log_phase("reader_bootstrap", "failed", wall_s=time.monotonic() - t_reader, detail=f"rc={proc.returncode}")
             detail = proc.stderr.strip() or proc.stdout.strip()
-            prefix = f"direct stage refused ({first_error}); " if first_error is not None else ""
+            prefix = f"direct stage refused ({first_error}); "
             raise Refused(f"{prefix}bootstrap reader failed ({proc.returncode}): {detail}")
         _log_phase("reader_bootstrap", "done", wall_s=time.monotonic() - t_reader)
         print(

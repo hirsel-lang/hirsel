@@ -7,8 +7,8 @@ entire corpus before any timed row runs.
 
 [The Hirsel driver](hirsel/main.hirsel) imports the pinned `hirsel.ai/image_core`
 archive (`package/image_core.hpkg`, from `hirsel-lang/codecs` rev
-`20c1b4af2c50d3ef3e04def52df8f36cbf0c2bbb`, root
-`sha256:7cd1ddf5569f20b1267278bff95d01419d574eefad48f2fcbd750dd8fe358bb9`) and
+`068324d6845dcf31b04a9799deed078fb2c68a28`, root
+`sha256:f208cb67ea6e090f7a4aece3ec5f29e5a366d894321164a1c87eb8c40fd8f212`) and
 exercises `thumbhash` (`image_core/thumbhash.hirsel`: `thumb_row`, `thumb_add`,
 `thumb_band`, `thumb_pack`) and `decode_thumbhash`
 (`image_core/thumbhash_decode.hirsel`: `thumb_unpack`, `thumb_waves`,

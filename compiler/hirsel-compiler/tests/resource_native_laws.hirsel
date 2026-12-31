@@ -1041,11 +1041,14 @@ fn rn_prof(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[Lis
     }
     for (name, n) in [("point", 3u64), ("cache", 5u64)] {
         if ir.spelled(b, r, "memory_\(name)") || ir.spelled(b, r, "task_memory_\(name)") {
-            list.append(mut vm.out, string.as_bytes("\(name) "))
-            for i in 0u64 .. rn_load(vm, args[0] + 8) {
-                let byte = rn_byte(vm, rn_load(vm, args[0]) + i)
-                list.push(mut vm.out, ir.narrow::[u64, u8](byte))
+            let label = rn_bytes_from(vm, rn_load(vm, args[0]), rn_load(vm, args[0] + 8))
+            // The isolated cleanup fixtures send each byte synchronously in the count field.
+            if name == "point" && label == b"owner.byte" {
+                list.push(mut vm.out, ir.narrow::[u64, u8](rn_load(vm, args[0] + 16)))
+                return Some([])
             }
+            list.append(mut vm.out, string.as_bytes("\(name) "))
+            list.append(mut vm.out, label)
             for i in 2u64 .. n {
                 let word = " \(rn_load(vm, args[0] + 8 * i))"
                 list.append(mut vm.out, string.as_bytes(word))
@@ -1212,11 +1215,30 @@ fn rn_gave(text: String, value: u64, out: String) -> bool {
         && ran.leaked == 0
 }
 
-fn rn_note() -> String {
-    #|resource type Note { out: Stdout, tag: String } drop(n) { let _ = stdout.write(n.out, n.tag) }
-    #|fn note(out: Stdout, tag: String) -> Note { match Note(out: out, tag: clone(tag)) { Ok(n) => n, Error(_) => core.fail("note") } }
-    #|fn mark(out: Stdout, tag: String) waits { let _ = stdout.write(out, tag) }
+// Isolate excludes writes that can wait. The graph evaluator observes this literal
+// memory point in place, before any subsequent drop or failure in the same finalizer.
+const RN_ISOLATED_MARK: String =
+    #|fn mark(_out: Stdout, tag: String) nowait {
+    #|    for b in string.as_bytes(tag) { prof.memory_point("owner.byte", int.widen(b)) }
+    #|}
     #|
+
+fn rn_note_fixture(release: String, marks: String) -> String {
+    let make =
+        #|fn note(out: Stdout, tag: String) -> Note { match Note(out: out, tag: clone(tag)) { Ok(n) => n, Error(_) => core.fail("note") } }
+        #|
+    "resource type Note { out: Stdout, tag: String } drop(n) { \(release) }\n\(make)\(marks)"
+}
+
+fn rn_note() -> String {
+    rn_note_fixture(
+        "let _ = stdout.write(n.out, n.tag)",
+        "fn mark(out: Stdout, tag: String) { let _ = stdout.write(out, tag) }\n",
+    )
+}
+
+fn rn_isolated_note() -> String {
+    rn_note_fixture("mark(n.out, n.tag)", RN_ISOLATED_MARK)
 }
 
 @test
@@ -1228,7 +1250,7 @@ fn step_refusals_in_the_same_core_body_keep_distinct_caller_sites() -> Result[()
         #|}
         #|
     let caller =
-        #|pub fn main(_: Tasks) -> u64 waits {
+        #|pub fn main(_: Tasks) -> u64 {
         #|    let first = bound steps 20 { core.helper.count(100) }
         #|    let second = bound steps 20 { core.helper.count(100) }
         #|    let Error(a) = first else { return 1 }
@@ -1248,7 +1270,7 @@ fn step_refusals_in_the_same_core_body_keep_distinct_caller_sites() -> Result[()
 @test
 fn native_finalizers_run_once_on_every_exit_edge_in_reverse_declaration_order() -> Result[(), ()] {
     let scope =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let a = note(out, "a")
         #|    let b = note(out, "b")
         #|    {
@@ -1267,7 +1289,7 @@ fn native_finalizers_run_once_on_every_exit_edge_in_reverse_declaration_order() 
     )
     assert(rn_gave("\(rn_note())\(discard)", 7, "1cab2"))
     let early =
-        #|fn early(out: Stdout, k: u64) -> u64 waits {
+        #|fn early(out: Stdout, k: u64) -> u64 {
         #|    let a = note(out, "a")
         #|    if k == 1 {
         #|        let b = note(out, "b")
@@ -1276,7 +1298,7 @@ fn native_finalizers_run_once_on_every_exit_edge_in_reverse_declaration_order() 
         #|    let d = note(out, "d")
         #|    5
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let x = early(out, 1)
         #|    mark(out, "|")
         #|    x * 10u64 + early(out, 0u64)
@@ -1291,13 +1313,13 @@ fn native_finalizers_run_once_on_every_exit_edge_in_reverse_declaration_order() 
         #|        None
         #|    }
         #|}
-        #|fn tried(out: Stdout, k: u64) -> Option[u64] waits {
+        #|fn tried(out: Stdout, k: u64) -> Option[u64] {
         #|    let a = note(out, "a")
         #|    let v = some(k)?
         #|    let b = note(out, "b")
         #|    Some(v)
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let none = match tried(out, 0) {
         #|        Some(_) => 1u64,
         #|        None => 0u64,
@@ -1312,7 +1334,7 @@ fn native_finalizers_run_once_on_every_exit_edge_in_reverse_declaration_order() 
         #|
     assert(rn_gave("\(rn_note())\(tried)", 4, "a|ba"))
     let looped =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let mut n = 0u64
         #|    for i in 0u64 .. 5 {
         #|        let x = note(out, "x")
@@ -1333,7 +1355,7 @@ fn native_finalizers_run_once_on_every_exit_edge_in_reverse_declaration_order() 
         #|
     assert(rn_gave("\(rn_note())\(looped)", 3, "-xcxkx|"))
     let replaced =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let mut a = note(out, "1")
         #|    a = note(out, "2")
         #|    mark(out, "|")
@@ -1352,13 +1374,13 @@ fn a_moved_resource_is_finalized_by_its_new_owner_and_a_destructure_skips_the_fi
     (),
 ] {
     let moved =
-        #|fn sink(take n: Note) waits {
+        #|fn sink(take n: Note) {
         #|    mark(n.out, "<")
         #|}
         #|fn pass(take n: Note) -> Note {
         #|    take n
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let a = note(out, "a")
         #|    let b = note(out, "b")
         #|    sink(take a)
@@ -1372,12 +1394,12 @@ fn a_moved_resource_is_finalized_by_its_new_owner_and_a_destructure_skips_the_fi
         #|
     assert(rn_gave("\(rn_note())\(moved)", 1, "<a|d|b"))
     let ended =
-        #|fn close(take n: Note) -> u64 waits {
+        #|fn close(take n: Note) -> u64 {
         #|    let Note(out: o, tag: t) = take n
         #|    mark(o, "!")
         #|    string.byte_len(t)
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let a = note(out, "a")
         #|    let b = note(out, "bb")
         #|    let n = close(take b)
@@ -1393,36 +1415,36 @@ fn a_moved_resource_is_finalized_by_its_new_owner_and_a_destructure_skips_the_fi
         #|fn pair(out: Stdout, a: String, b: String) -> Pair {
         #|    match Pair(out: out, a: note(out, a), b: note(out, b)) { Ok(p) => p, Error(_) => core.fail("pair") }
         #|}
-        #|fn sink(take n: Note) waits { mark(n.out, "<") }
-        #|fn named(out: Stdout) waits { match note(out, "a") { n => mark(out, n.tag) } }
-        #|fn unnamed(out: Stdout) waits { match note(out, "a") { _ => mark(out, "-") } }
-        #|fn taken(out: Stdout) waits {
+        #|fn sink(take n: Note) { mark(n.out, "<") }
+        #|fn named(out: Stdout) { match note(out, "a") { n => mark(out, n.tag) } }
+        #|fn unnamed(out: Stdout) { match note(out, "a") { _ => mark(out, "-") } }
+        #|fn taken(out: Stdout) {
         #|    let n = note(out, "a")
         #|    match n { take k => sink(take k) }
         #|    mark(out, "-")
         #|}
-        #|fn viewed(out: Stdout) waits {
+        #|fn viewed(out: Stdout) {
         #|    let n = note(out, "a")
         #|    match n { k => mark(out, k.tag) }
         #|    mark(out, "-")
         #|}
-        #|fn guarded(out: Stdout) waits {
+        #|fn guarded(out: Stdout) {
         #|    match note(out, "a") { take n if n.tag == "b" => mark(out, "b"), n => mark(out, "-") }
         #|}
-        #|fn refuted(out: Stdout) waits {
+        #|fn refuted(out: Stdout) {
         #|    match note(out, "a") { Note(tag: "b", ..) => mark(out, "b"), _ => mark(out, "-") }
         #|}
-        #|fn inside(out: Stdout) waits {
+        #|fn inside(out: Stdout) {
         #|    match Some(note(out, "a")) { Some(Note(tag: t, ..)) => mark(out, t), None => {} }
         #|    match (note(out, "b"), 1u64) { (Note(tag: t, ..), _) => mark(out, t) }
         #|}
-        #|fn parted(out: Stdout) waits {
+        #|fn parted(out: Stdout) {
         #|    match Some(pair(out, "a", "b")) { Some(Pair(a: take x, ..)) => sink(take x), None => {} }
         #|    let p = pair(out, "c", "d")
         #|    match p { Pair(b: take x, ..) => sink(take x) }
         #|    mark(out, "-")
         #|}
-        #|fn whole(out: Stdout) waits {
+        #|fn whole(out: Stdout) {
         #|    match Some(pair(out, "a", "b")) { Some(Pair(a: x, ..)) => mark(out, x.tag), None => {} }
         #|    {
         #|        let p = pair(out, "c", "d")
@@ -1433,18 +1455,18 @@ fn a_moved_resource_is_finalized_by_its_new_owner_and_a_destructure_skips_the_fi
         #|        _ => mark(out, "+"),
         #|    }
         #|}
-        #|fn element(out: Stdout) waits {
+        #|fn element(out: Stdout) {
         #|    let l: List[Note] = [note(out, "a")]
         #|    match l[0] { n => mark(out, n.tag) }
         #|    mark(out, "-")
         #|}
-        #|fn chosen(out: Stdout) waits {
+        #|fn chosen(out: Stdout) {
         #|    if let n = note(out, "a") { mark(out, n.tag) }
         #|    let Note(tag: "c", ..) = note(out, "b") else { mark(out, "-")
         #|        return }
         #|    mark(out, "c")
         #|}
-        #|fn repeated(out: Stdout) waits {
+        #|fn repeated(out: Stdout) {
         #|    let mut k = 0u64
         #|    while let take n = note(out, "a") {
         #|        k += 1
@@ -1452,7 +1474,7 @@ fn a_moved_resource_is_finalized_by_its_new_owner_and_a_destructure_skips_the_fi
         #|        mark(out, "-")
         #|    }
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    named(out)
         #|    unnamed(out)
         #|    mark(out, "|")
@@ -1482,7 +1504,7 @@ fn a_failing_finalizer_fails_the_edge_that_drops_it() -> Result[(), ()] {
     let failing =
         #|resource type Bad { out: Stdout, d: u64 } drop(b) { let _ = stdout.write(b.out, "f")
         #| let _ = 1u64 / b.d }
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let a = note(out, "a")
         #|    let b = match Bad(out: out, d: 0) { Ok(b) => b, Error(_) => core.fail("bad") }
         #|    mark(out, "|")
@@ -1544,7 +1566,7 @@ fn an_assignment_whose_old_value_fails_to_finalize_releases_every_owner_once() {
         ),
         ("let mut p = \(old)", "p = \(new)", "1|2z"),
     ] {
-        let program = "\(rn_note())\(types)fn main(out: Stdout) -> u64 waits {\n    let z = note(out, \"z\")\n    \(held)\n    \(assigned)\n    mark(out, \"|\")\n    9\n}\n"
+        let program = "\(rn_note())\(types)fn main(out: Stdout) -> u64 {\n    let z = note(out, \"z\")\n    \(held)\n    \(assigned)\n    mark(out, \"|\")\n    9\n}\n"
         let kept = rn_run(swap(program, "\"1\", D", "\"1\", 1"))
         if kept.result != Some([9]) || kept.out != out || kept.leaked != 0 {
             fail("\(assigned): \(kept.out), \(kept.leaked) left")
@@ -1560,13 +1582,13 @@ fn an_assignment_whose_old_value_fails_to_finalize_releases_every_owner_once() {
 fn resource_misuse_is_refused_before_lowering() -> Result[(), ()] {
     let base = rn_note()
     let once =
-        "fn main(out: Stdout) -> u64 waits { let a = note(out, \"a\")\n let b = take a\n 0 }\n"
+        "fn main(out: Stdout) -> u64 { let a = note(out, \"a\")\n let b = take a\n 0 }\n"
     assert(twins(
-        "\(base)fn main(out: Stdout) -> u64 waits { let a = note(out, \"a\")\n let b = take a\n let c = take a\n 0 }\n", "\(base)\(once)",
+        "\(base)fn main(out: Stdout) -> u64 { let a = note(out, \"a\")\n let b = take a\n let c = take a\n 0 }\n", "\(base)\(once)",
         "`a` was moved",
     ))
     assert(twins(
-        "\(base)fn main(out: Stdout) -> u64 waits { let a = note(out, \"a\")\n let b = clone(a)\n 0 }\n", "\(base)\(once)",
+        "\(base)fn main(out: Stdout) -> u64 { let a = note(out, \"a\")\n let b = clone(a)\n 0 }\n", "\(base)\(once)",
         "cannot clone a resource or scoped value",
     ))
     assert(twins(
@@ -1602,23 +1624,23 @@ fn isolate_releases_moved_owners_and_caught_causes() -> Result[(), ()] {
         #|    match r { Ok(Ok(v)) => v, Ok(Error(take cause)) => { drop(take cause)
         #|        1u64 }, Error(_) => 0u64, }
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let outer = note(out, "z")
         #|    let x = attempt(out, 0)
         #|    mark(out, "|")
         #|    x + attempt(out, 1)
         #|}
         #|
-    assert(rn_gave("\(rn_note())\(source)", 43, "ba|baz"))
+    assert(rn_gave("\(rn_isolated_note())\(source)", 43, "ba|baz"))
     let asserted = swap(source, "42u64 / d", "assert(d != 0)\n    42u64")
-    assert(rn_gave("\(rn_note())\(asserted)", 43, "ba|baz"))
+    assert(rn_gave("\(rn_isolated_note())\(asserted)", 43, "ba|baz"))
     let told = swap(source, "42u64 / d", "assert(d != 0, \"d=\\(d) has no quotient\")\n    42u64")
-    assert(rn_gave("\(rn_note())\(told)", 43, "ba|baz"))
+    assert(rn_gave("\(rn_isolated_note())\(told)", 43, "ba|baz"))
     let raise = "if d == 0 { fail(\"d=\\(d) \\\"q\\\"\\n\\u{7}é\") }\n    42u64"
-    assert(rn_gave("\(rn_note())\(swap(source, "42u64 / d", raise))", 43, "ba|baz"))
+    assert(rn_gave("\(rn_isolated_note())\(swap(source, "42u64 / d", raise))", 43, "ba|baz"))
     let last = swap(source, "x + attempt(out, 1)", "fail(\"x=\\(x) \\\"q\\\"\\n\\u{7}é\")")
     let uncaught = swap(last, "42u64 / d", raise)
-    let ran = rn_run("\(rn_note())\(uncaught)")
+    let ran = rn_run("\(rn_isolated_note())\(uncaught)")
     assert(ran.result == None && ran.leaked == 0 && ran.out == "ba|z")
     assert(ran.label == "Fail(\"x=1 \\\"q\\\"\\n\\u{7}é\")")
     Ok(())
@@ -1699,8 +1721,8 @@ fn an_isolate_tracks_the_bodies_it_can_run_however_it_names_them() {
         #|fn same(d: u64) -> u64 { assert(d == 1u64); d }
         #|fn direct() -> u64 { middle(0) }
         #|fn other() -> u64 { 1u64 }
-        #|fn pick(n: u64) -> fn() -> u64 { if n == 0 { other } else { direct } }
-        #|fn guard(take f: fn() -> u64) -> Result[Result[u64, Causes], Capacity] { isolate(take f) }
+        #|fn pick(n: u64) -> fn() -> u64 nowait { if n == 0 { other } else { direct } }
+        #|fn guard(take f: fn() -> u64 nowait) -> Result[Result[u64, Causes], Capacity] { isolate(take f) }
         #|fn poly[T: shareable](x: T, d: u64) -> u64 { middle(d) }
         #|fn told(r: Result[Result[u64, Causes], Capacity]) -> u64 {
         #|    match r {
@@ -1725,7 +1747,7 @@ fn an_isolate_tracks_the_bodies_it_can_run_however_it_names_them() {
             "let f = fn() -> u64 { middle(0) }; told(isolate(fn() -> u64 { f() }))",
             "told(isolate(pick(1)))",
             "told(guard(direct))",
-            "let mut fs: List[fn() -> u64] = [other, direct]; told(isolate(option.unwrap(list.pop(mut fs))))",
+            "let mut fs: List[fn() -> u64 nowait] = [other, direct]; told(isolate(option.unwrap(list.pop(mut fs))))",
             "told(isolate(fn() -> u64 { poly(true, 0) }))",
         ] {
             let text = "\(decls)fn middle(d: u64) -> u64 { \(middle) }\nfn main() -> u64 { let n = { \(body) }; n + hot(7) + cold(1) }\nfn cold(n: u64) -> u64 { if n == 0 { fail(\"none\") }; n }\n"
@@ -2052,7 +2074,7 @@ fn native_byte_search_checks_ranges_and_prefixes_at_offsets() -> Result[(), ()] 
     let guarded = swap(
         source,
         "fn main() -> u64 {",
-        "fn main(out: Stdout) -> u64 waits {\n    let guard = note(out, \"x\")",
+        "fn main(out: Stdout) -> u64 {\n    let guard = note(out, \"x\")",
     )
     for range in ["3, 2", "0, 6"] {
         let bad = swap(guarded, "1, 3, b'a'", "\(range), b'a'")
@@ -2185,7 +2207,7 @@ fn native_set_word_le_checks_the_entire_range_and_preserves_length() -> Result[(
         #|fn patch(mut b: Bytes, at: u64) noalloc {
         #|    list.set_word_le(mut b, at, -2i16)
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let guard = note(out, "x")
         #|    let mut b: Bytes = [0xaa, 0, 0, 0, 0, 0, 0, 0, 0]
         #|    list.set_word_le(mut b, 1, 0x0807060504030201u64)
@@ -2214,7 +2236,7 @@ fn native_view_utf8_keeps_temporary_bytes_alive_across_allocations() -> Result[(
         #|fn make(a: u8, b: u8, c: u8, d: u8) -> Bytes {
         #|    [a, b, c, d]
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let saved = string.view_utf8(make(0xf0, 0x9f, 0x98, 0x80))
         #|    let boxed = { string.view_utf8(make(0xc3, 0xa9, 0x61, 0x62)) }
         #|    let bad = string.view_utf8(make(0xff, 0xfe, 0x61, 0x62))
@@ -2275,7 +2297,7 @@ fn utf8_view_borrows_the_bytes_through_a_slice() -> Result[(), ()] {
 @test
 fn result_unwrap_releases_the_error_on_failure() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let a = note(out, "a")
         #|    let r: Result[u64, Note] = Error(note(out, "b"))
         #|    result.unwrap(take r)
@@ -2291,7 +2313,7 @@ fn result_unwrap_releases_the_error_on_failure() -> Result[(), ()] {
 fn native_into_bytes_moves_owned_text_and_detaches_static_storage() -> Result[(), ()] {
     let source =
         #|fn convert(take s: String) -> Bytes { string.into_bytes(take s) }
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let s = "Aé"
         #|    let mut a = convert(take s)
         #|    a[0] = b'Z'
@@ -2838,7 +2860,7 @@ fn into_bytes_requires_an_owned_string_and_allocation_permission() -> Result[(),
 @test
 fn native_guest_text_moves_literals_and_owned_strings_once() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let s = "aé猫😀"
         #|    if string.scalar_count(s) != 4 || string.scalar_count("") != 0 { return 1 }
         #|    let mut b = string.into_bytes(take s)
@@ -2878,14 +2900,14 @@ fn packed_integer_fields_preserve_sign_padding_and_adjacent_bytes() {
     let b = lowered_first_body(field)
     assert(calls_runtime(b, "move_bytes"))
     let source =
-        #|fn write(out: Stdout, x: i64, y: u64) waits {
+        #|fn write(out: Stdout, x: i64, y: u64) {
         #|    let s = "[\(x)|\(x:05d)|\(y)|\(y:04X)]"
         #|    let mut b = b"!"
         #|    bytebuf.write(mut b, "[\(x)|\(x:05d)|\(y)|\(y:04X)]?")
         #|    let _ = stdout.write(out, s)
         #|    let _ = stdout.write_bytes(out, b)
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    write(out, 0, 0)
         #|    write(out, -7, 255)
         #|    write(out, int.I64_MIN, int.U64_MAX)
@@ -2938,7 +2960,7 @@ fn string_push_interpolation_writes_directly_and_fast_paths_unsigned_decimals() 
 
     let source =
         #|type Wrap { text: String }
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let mut s = "s:"
         #|    for n in [
         #|        0u64,
@@ -2993,7 +3015,7 @@ fn string_push_interpolation_writes_directly_and_fast_paths_unsigned_decimals() 
 @test
 fn native_hex_fields_pad_to_their_width_and_refuse_other_specifications() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let seed = 42u64
         #|    let big = 74565u32
         #|    let top = 18446744073709551615u64
@@ -3051,7 +3073,7 @@ fn native_scalar_count_does_not_borrow_and_coexists_with_unwrapped_views() -> Re
         #|    let text = string.view_utf8(b)?
         #|    Some(string.scalar_count(text))
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let mut s = clone("aé猫😀")
         #|    let before = string.scalar_count(s)
         #|    string.push(mut s, "!")
@@ -3097,7 +3119,7 @@ fn native_scalar_count_does_not_borrow_and_coexists_with_unwrapped_views() -> Re
 @test
 fn native_guest_lines_trim_only_crlf_and_advance_in_bytes() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let mut at = 0u64
         #|    while let Some((line, next)) = string.next_line("é\r\n\nx\r", at) {
         #|        let _ = stdout.write(out, line)
@@ -3113,7 +3135,7 @@ fn native_guest_lines_trim_only_crlf_and_advance_in_bytes() -> Result[(), ()] {
 @test
 fn native_guest_order_swap_and_rotation_preserve_width() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    if order.compare(-1i8, 1i8) != Less || order.compare("ab", "a") != Greater { return 1 }
         #|    if int.rotate_left(-128i8, 9) != 1i8 || int.rotate_right(1u16, 17) != 32768u16 { return 2 }
         #|    let mut names: List[String] = [clone("b"), clone("a")]
@@ -3130,7 +3152,7 @@ fn native_guest_order_swap_and_rotation_preserve_width() -> Result[(), ()] {
 @test
 fn native_guest_big_endian_words_and_reversals() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let mut b: Bytes = [0]
         #|    list.put_word_be(mut b, 0x11223344u32)
         #|    list.set_word_be(mut b, 2, -2i16)
@@ -3147,7 +3169,7 @@ fn native_guest_big_endian_words_and_reversals() -> Result[(), ()] {
 @test
 fn native_guest_match_payload_borrows_a_stable_local() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let item = Some(clone("yes"))
         #|    let text = match item {
         #|        None => return 1,
@@ -3174,7 +3196,7 @@ fn native_guest_match_payload_borrows_a_stable_local() -> Result[(), ()] {
 fn native_guest_inline_inference_keeps_the_declared_extent() -> Result[(), ()] {
     let source =
         #|fn first[T: integer](mut xs: Inline[T, 2]) -> T { xs[0] }
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let mut xs: Inline[u64, 2] = [42, 0]
         #|    first(mut xs)
         #|}
@@ -3345,7 +3367,7 @@ fn generic_inline_words_require_an_integer_bound_and_supported_width() {
 @test
 fn native_inline_words_check_the_entire_range_before_access() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let guard = note(out, "x")
         #|    let mut b: Inline[u8, 9] = [0; 9]
         #|    inline.set_word_le(mut b, 1, 0x0807060504030201u64)
@@ -3510,7 +3532,7 @@ fn native_noalloc_lists_escape_their_frame_and_drop_on_failure() -> Result[(), (
     let source =
         #|type Pair { a: Bytes, b: Bytes }
         #|fn empty() -> Pair noalloc { Pair(a: list.new(), b: list.new()) }
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let guard = note(out, "x")
         #|    let mut p = empty()
         #|    let q = empty()
@@ -3699,7 +3721,7 @@ fn native_inline_copy_checks_both_ranges_and_moves_whole_elements() -> Result[()
         #|    inline.copy_within(mut r.items, 0, 1, 3)
         #|    inline.copy_within(mut r.items, 1, 0, 3)
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let guard = note(out, "x")
         #|    let mut r = Row(pad: 9, items: [(1, 2), (3, 4), (5, 6), (7, 8)])
         #|    shift(mut r)
@@ -4134,7 +4156,7 @@ fn a_write_to_a_bound_part_of_a_temporary_releases_every_owner_once() {
         ("let mut m = two(out).b", "m = note(out, \"3\")", "2|31z"),
         ("let mut m = notes(out)[0]", "m = note(out, \"3\")", "1|32z"),
     ] {
-        let program = "\(rn_note())\(parts)fn main(out: Stdout) -> u64 waits {\n    let z = note(out, \"z\")\n    \(held)\n    \(does)\n    mark(out, \"|\")\n    9\n}\n"
+        let program = "\(rn_note())\(parts)fn main(out: Stdout) -> u64 {\n    let z = note(out, \"z\")\n    \(held)\n    \(does)\n    mark(out, \"|\")\n    9\n}\n"
         let ran = rn_run(program)
         if ran.result != Some([9]) || ran.out != out || ran.leaked != 0 {
             fail("\(held), \(does): \(ran.out), \(ran.leaked) left")
@@ -4456,7 +4478,7 @@ fn projected_resource_match_runs_finalizer_and_whole_temporary_opens() -> Result
         ),
     ]
     for (name, body, want, out) in cases {
-        let code = "\(header)fn main(out: Stdout) -> u64 waits {\n    \(body)\n}\n"
+        let code = "\(header)fn main(out: Stdout) -> u64 {\n    \(body)\n}\n"
         if !rn_gave(code, want, out) {
             fail("projected_resource_match case failed: \(name)")
         }
@@ -4474,7 +4496,7 @@ fn view_call_unanchored_temporaries_drop_before_body_and_anchored_after() -> Res
         #|        Error(_) => core.fail("item"),
         #|    }
         #|}
-        #|fn mark(out: Stdout, tag: String) waits { let _ = stdout.write(out, tag) }
+        #|fn mark(out: Stdout, tag: String) { let _ = stdout.write(out, tag) }
         #|fn itself(a: Item) -> View[Item] in a { view a }
         #|fn first(a: Item, b: Item, hit: bool) -> Option[View[Item]] in a {
         #|    if hit { Some(view a) } else { None }
@@ -4485,13 +4507,13 @@ fn view_call_unanchored_temporaries_drop_before_body_and_anchored_after() -> Res
         #|fn lent_beside(a: Item, b: Item, hit: bool) -> (View[Item], u64) in a {
         #|    (view a, if hit { 1 } else { 0 })
         #|}
-        #|fn told_lent(out: Stdout, by: Option[View[Item]]) waits {
+        #|fn told_lent(out: Stdout, by: Option[View[Item]]) {
         #|    match by {
         #|        Some(_) => mark(out, "3"),
         #|        None => mark(out, "2"),
         #|    }
         #|}
-        #|fn sought(out: Stdout, hit: bool) -> Option[u64] waits {
+        #|fn sought(out: Stdout, hit: bool) -> Option[u64] {
         #|    let k = first(itself(item(out, "1", 1)), item(out, "4", 4), hit)?
         #|    mark(out, "3")
         #|    Some(k.id)
@@ -4499,7 +4521,7 @@ fn view_call_unanchored_temporaries_drop_before_body_and_anchored_after() -> Res
         #|fn titled_item(out: Stdout, hit: bool) -> Result[Item, Item] {
         #|    if hit { Ok(item(out, "1", 1)) } else { Error(item(out, "1", 1)) }
         #|}
-        #|fn told_text(out: Stdout, text: String) -> u64 waits {
+        #|fn told_text(out: Stdout, text: String) -> u64 {
         #|    if text == "1" {
         #|        mark(out, "3")
         #|        1
@@ -4508,7 +4530,7 @@ fn view_call_unanchored_temporaries_drop_before_body_and_anchored_after() -> Res
         #|        2
         #|    }
         #|}
-        #|fn told_u64(out: Stdout, n: u64) -> u64 waits {
+        #|fn told_u64(out: Stdout, n: u64) -> u64 {
         #|    if n == 3 {
         #|        mark(out, "3")
         #|    } else {
@@ -4617,7 +4639,7 @@ fn view_call_unanchored_temporaries_drop_before_body_and_anchored_after() -> Res
         ),
     ]
     for (name, body, want, out) in cases {
-        let code = "\(header)fn main(out: Stdout) -> u64 waits {\n    \(body)\n}\n"
+        let code = "\(header)fn main(out: Stdout) -> u64 {\n    \(body)\n}\n"
         if !rn_gave(code, want, out) {
             fail("view_call_temp_order case failed: \(name)")
         }
@@ -4662,7 +4684,7 @@ fn match_on_split_result_subject_preserves_conditional_error_guard() -> Result[(
         #|fn peek_at(all: List[Item], out: Stdout, n: u64, tag: String, id: u64) -> Result[View[Item], Item] in all {
         #|    if n < list.len(all) { Ok(view all[n]) } else { Error(item(out, tag, id)) }
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let all: List[Item] = [item(out, "a", 1), item(out, "b", 10)]
         #|    let mut sum = 0u64
         #|    for n in 0u64 .. 3 {
@@ -4693,7 +4715,7 @@ fn rn_cut_everywhere(declarations: String, n: u64, size: u64) {
         c,
         bodies,
     ) = rn_lowered(
-        "fn cut(n: u64) -> u64 { string.byte_len(run(n)) }\n\(declarations)fn main(tasks: Tasks) -> u64 waits { 0 }\n",
+        "fn cut(n: u64) -> u64 { string.byte_len(run(n)) }\n\(declarations)fn main(tasks: Tasks) -> u64 { 0 }\n",
     )
     let mut bodies = take bodies
     for optimised in [false, true] {

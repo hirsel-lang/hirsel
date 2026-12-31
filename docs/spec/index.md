@@ -146,10 +146,10 @@ The [RTP and RTCP specification](rtp.md) defines the sans-IO `rtp` package: head
 extensions, RTCP, retransmission, congestion control, pacing and stream rewriting (built; `rtp@1`).
 The [HTTP specification](http.md) defines std `http` and the Runner's HTTP bindings,
 including keyed operations.
-The [WebRTC specification](webrtc.md) defines the `webrtc_sfu` package (`webrtc_sfu@2`, RTC-1 to RTC-9 built; RTC-10 `PoolLimits` and `signal.serve_pool` declared in `webrtc_sfu` source, end-to-end rollout separate):
+The [WebRTC specification](webrtc.md) defines the `webrtc_sfu` package (`webrtc_sfu@3`, RTC-1 to RTC-9 built; RTC-10 `PoolLimits` and `signal.serve_pool` declared in `webrtc_sfu` source, end-to-end rollout separate):
 JSEP SDP, the sans-IO PeerSession, the room router with dynacast, active speakers,
 the revocation fence, `media_record`, and one service serving many rooms from one unit pool.
-The [QUIC specification](quic.md) defines the sans-IO QUIC v1 endpoint written in Hirsel: RFC 9000, 9001, 9002 and 9221, a QUIC-only TLS 1.3 handshake with pinned peers, and NET-16 steered connection IDs (built; `quic@3`).
+The [QUIC specification](quic.md) defines the sans-IO QUIC v1 endpoint written in Hirsel: RFC 9000, 9001, 9002 and 9221, a QUIC-only TLS 1.3 handshake with pinned peers, and NET-16 steered connection IDs (built; `quic@4`).
 The [WebTransport specification](webtransport.md) defines WebTransport over HTTP/3 (draft-ietf-webtrans-http3-17) with static-only QPACK and browser certificate hashes.
 The [MoQ specification](moq.md) defines the Media over QUIC endpoint and relay on draft-ietf-moq-transport-23 (built; `moq@2`).
 The [SFU cascade specification](sfu_cascade.md) defines rooms that span SFU nodes over QUIC links, with a cross-node revocation fence that fails closed under partition (specified, not built; its room directory is a contract with an in-memory fake, and the Store adapter comes later).
@@ -159,7 +159,7 @@ The [Tenants specification](tenants.md) defines how a program keeps track of the
 The [Embedding specification](embed.md) defines static libraries, the embedded C ABI, Swift bindings, Apple target records and iOS target availability.
 The [in-process code loading specification](packing.md) defines how a pack host installs compiled Hirsel code while it runs: the `.hirsel-mod` artifact, the out-of-process capped `Compiler` service, the write-xor-execute code slab, the counted `Code[F]` handle with `activate`, the closed import mask, the PC table, the hot context line and fused scope rows (PACK-1 to PACK-19).
 The [Compute specification](compute.md) defines the `compute@1` worker, credit desk and dispatcher reducers for Archetype C.
-The [TURN specification](turn.md) defines the sans-IO TURN client and relay, long-term credentials and the TCP fallback (built; `turn@1`).
+The [TURN specification](turn.md) defines the sans-IO TURN client and relay, long-term credentials and the TCP fallback (built; `turn@2`).
 The [SFrame specification](sframe.md) defines the `sframe` package: RFC 9605 end-to-end media encryption with AES-128-GCM, the sender-key ratchet, a replay window, and a ranged framing that keeps codec headers clear and authenticated (built; `sframe@1`, v4; core `schedule.import_sframe` and law fixtures exist in-tree for v5/TLS-8 schedules, full rollout separate).
 The [packages specification](packages.md) defines `hirsel.lock`, local workspaces,
 library roots and package archives. The [App specification](app.md) defines single-file

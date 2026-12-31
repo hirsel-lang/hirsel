@@ -2,7 +2,7 @@
 
 Run `bash hirsel-perf/run --rows tar_pax_archive_codec` in a Linux x86-64-v3
 bundle. The [driver](hirsel/hirsel.hdata) uses [archive 1.1.0 at
-613c03d5302](https://github.com/hirsel-lang/archive/tree/613c03d5302367c638b4b4dc5d2b1d24f4e3887c)
+c43abb9f3bb](https://github.com/hirsel-lang/archive/tree/c43abb9f3bba8a4a949866ff6e70e436d50b559f)
 from the included package. [tar-rs 0.4.47](https://github.com/alexcrichton/tar-rs/tree/345f692523563e3c57f204b936aa97c75320b610)
 is built offline from the four checksum-pinned crates using rustc 2021 edition,
 optimization level 3, fat LTO and one codegen unit. Its optional xattr
@@ -59,7 +59,7 @@ that failed. No pathname policy or extra validation runs on that path.
   fail during Rust iteration. Bad mode or mtime fails in its field accessor.
   Invalid PAX lengths and separators fail in its extension iterator.
 * Rust lists one member for 45 cases. Sixteen parent paths (eight via PAX)
-  violate the [archive path policy](https://github.com/hirsel-lang/archive/blob/613c03d5302367c638b4b4dc5d2b1d24f4e3887c/README.md).
+  violate the [archive path policy](https://github.com/hirsel-lang/archive/blob/c43abb9f3bba8a4a949866ff6e70e436d50b559f/README.md).
   The remaining 29 cover nonzero body padding, second end block or trailer
   and five cuts at a clean header boundary or after one end block.
   Rust listing skips padding and stops at EOF or the first zero header.

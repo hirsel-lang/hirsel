@@ -8,8 +8,8 @@ row runs.
 
 [The Hirsel driver](hirsel/main.hirsel) imports the pinned `hirsel.ai/image_core`
 archive (`package/image_core.hpkg`, from `hirsel-lang/codecs` rev
-`1b385057f2f1ff1ee8bec66bfeec8cb00c7c0b4d`, root
-`sha256:807b7d22a9f65274861a4bf8791f05f80560a1915ba3fb09727133356da122e7`) and
+`068324d6845dcf31b04a9799deed078fb2c68a28`, root
+`sha256:f208cb67ea6e090f7a4aece3ec5f29e5a366d894321164a1c87eb8c40fd8f212`) and
 exercises `encode_qoi` and `decode_qoi` (`image_core/qoi.hirsel`, SWAR 64-entry
 pixel hash `qoi_hash`, SIMD run scan, 32-byte run fill, and delta/luma op
 dispatch).

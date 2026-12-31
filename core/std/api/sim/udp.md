@@ -44,8 +44,8 @@ no clock has a timer.
 ```hirsel
 pub type Impairment: send { loss: u64, delay_ns: u64, jitter_ns: u64, reorder: u64, reorder_ns: u64, duplicate: u64 }
 pub type Link: send = Cut | Impaired(Impairment)
-pub fn link(n: Net, from: Ip, to: Ip, l: Link) -> Result[(), NetError] waits
-pub fn restore(n: Net, from: Ip, to: Ip) -> Result[(), NetError] waits
+pub fn link(n: Net, from: Ip, to: Ip, l: Link) -> Result[(), NetError]
+pub fn restore(n: Net, from: Ip, to: Ip) -> Result[(), NetError]
 ```
 
 `link` sets the directed link from `from` to `to` on the provider serving

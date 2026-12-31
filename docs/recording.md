@@ -749,7 +749,7 @@ fn failed() -> Exit {
     Exit(status: 1u8)
 }
 
-pub fn main(out: Stdout, inputs: Dir) -> Result[(), Exit] waits {
+pub fn main(out: Stdout, inputs: Dir) -> Result[(), Exit] {
     let mut walk = std.dir.walk(inputs, None)
     let mut size = 0u64
     while let Some(entry) = std.dir.next(mut walk) ?=> |_| failed() {

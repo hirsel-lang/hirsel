@@ -115,7 +115,7 @@ bounds or policies.
 ### HTTP-1: The server, its task group and its limits
 
 `http.serve[S: shareable + send](take ingress: Ingress, c: Clock, tasks: Tasks,
-err: Stderr, take cfg: Config, take routes: router.Router[S], take state: S) -> Result[(), ServeError] waits`
+err: Stderr, take cfg: Config, take routes: router.Router[S], take state: S) -> Result[(), ServeError]`
 owns the ingress and shares S with handlers. `Ingress` accepts plain listeners,
 TLS listeners with an `https.Terminator`, or a channel of single-request exchanges.
 Each variant takes an optional per-head source policy. Runner converts its
@@ -638,7 +638,7 @@ transfers both halves and the read buffer with the exact bytes after `head.end`,
 encoded 101 head. An encoded target carries the route's bounded codec argument. For a
 contextual target the supervisor calls the session factory with the route's chosen key and
 the originating connection's retirement value after finding a slot. The factory may refuse
-or return an owned `S: send` and a plain `fn(take Taken, take S) waits`. The supervisor
+or return an owned `S: send` and a plain `fn(take Taken, take S)`. The supervisor
 moves them into the protocol task with CONC-3. Refusal returns the socket for a 503.
 The protocol task must fit its declared `bytes n` before the
 first 101 byte. `upgrade.start` writes the whole 101 under one unit deadline, then yields
@@ -694,7 +694,7 @@ their cookie sessions, cross-origin policy and request forgery checks.
 ### HTTP-11: Router and raw handlers
 
 A raw handler receives the scoped request, `scratch: Region`, a mutable `Responder` and
-state S, and returns `Result[Outcome, HandlerError] waits`. HTTP-2 states what a direct
+state S, and returns `Result[Outcome, HandlerError]`. HTTP-2 states what a direct
 handler takes and returns. Its authority is its arguments
 and S (CAP-3). Shareable state may contain immutable data and grants such as `Dir`.
 Move-only listeners and `Latest` remain with their owner. Sending a channel sender does not

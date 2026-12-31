@@ -458,7 +458,7 @@ pub type Launch {
 pub type Spawned = Spawned(Proc, Option[WriteHalf], Option[ReadHalf], Option[ReadHalf])
 pub type ExecError = Denied | TimedOut | Aborted | Other(u32)
 
-pub fn spawn(e: Exec, l: Launch) -> Result[Spawned, ExecError] waits
+pub fn spawn(e: Exec, l: Launch) -> Result[Spawned, ExecError]
 ```
 
 The standard library exposes this operation as `std.process.spawn(e, launch)`.
@@ -573,7 +573,7 @@ issue ([CONC-7](tasks.md#conc-7-cancellation-points)). `TimedOut` and `Aborted` 
 from a served Exec (EXEC-8).
 
 ```hirsel
-fn status(e: Exec, out: Stdout, until: Until) -> Result[u64, ExecError] waits {
+fn status(e: Exec, out: Stdout, until: Until) -> Result[u64, ExecError] {
   let l = Launch(program: "git", args: list.new(), env: list.new(), dir: "work", path: "", io: Streams(stdin: Discard, stdout: Piped, stderr: Discard))
   let Spawned(p, _, o, _) = exec.spawn(e, l)?
   let mut buf: Bytes = list.with_capacity(4096)
@@ -680,10 +680,10 @@ Laws:
 pub type Termination = Exited(u8) | Signalled(u8)
 pub type Signal = SigInt | SigTerm | SigKill
 
-pub fn wait(mut p: Proc, until: Until) -> Result[Termination, ExecError] waits nofail
-pub fn release(take p: Proc) -> u64 waits
-pub fn signal(mut p: Proc, s: Signal) -> Result[(), ExecError] waits nofail
-pub fn resize(mut p: Proc, size: TermSize) -> Result[(), ExecError] waits
+pub fn wait(mut p: Proc, until: Until) -> Result[Termination, ExecError] nofail
+pub fn release(take p: Proc) -> u64
+pub fn signal(mut p: Proc, s: Signal) -> Result[(), ExecError] nofail
+pub fn resize(mut p: Proc, size: TermSize) -> Result[(), ExecError]
 ```
 
 `std.process.wait_with_usage(take p, until)` waits and releases the group. It returns
@@ -1125,9 +1125,9 @@ pub type HostCommand {
     foreground: bool
 }
 
-pub fn host_path(h: HostExec, program: String, c: HostCommand) -> Result[Spawned, ExecError] waits
-pub fn host_search(h: HostExec, program: String, c: HostCommand) -> Result[Spawned, ExecError] waits
-pub fn host_shell(h: HostExec, script: String, c: HostCommand) -> Result[Spawned, ExecError] waits
+pub fn host_path(h: HostExec, program: String, c: HostCommand) -> Result[Spawned, ExecError]
+pub fn host_search(h: HostExec, program: String, c: HostCommand) -> Result[Spawned, ExecError]
+pub fn host_shell(h: HostExec, script: String, c: HostCommand) -> Result[Spawned, ExecError]
 ```
 
 `args` leaves out `argv[0]`, and an empty `cwd` is the directory bound at startup. A failure the

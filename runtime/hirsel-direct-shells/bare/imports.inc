@@ -1,8 +1,8 @@
 extern fn hirsel_core_write_memory_report(path: u64) -> u8 noalloc
-extern fn hirsel_core_run_with_foreign(config: u64, entry: fn(u64, u64, u64) -> u8, waits: bool) -> u8 noalloc
-extern fn hirsel_core_run_counted(config: u64, entry: fn(u64, u64, u64) -> u8, counter: u64) -> u8 noalloc
-extern fn hirsel_core_run(config: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc
-extern fn hirsel_core_run_unthreaded(config: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc
+extern fn hirsel_core_run_with_foreign(config: u64, entry: fn(u64, u64, u64) -> u8 nowait, waits: bool) -> u8 noalloc
+extern fn hirsel_core_run_counted(config: u64, entry: fn(u64, u64, u64) -> u8 nowait, counter: u64) -> u8 noalloc
+extern fn hirsel_core_run(config: u64, entry: fn(u64, u64, u64) -> u8 nowait) -> u8 noalloc
+extern fn hirsel_core_run_unthreaded(config: u64, entry: fn(u64, u64, u64) -> u8 nowait) -> u8 noalloc
 extern fn hirsel_core_poll_cancel(ctx: u64, site: u64) -> u8 noalloc
 extern fn hirsel_core_cancel_visible(ctx: u64) -> u8 noalloc
 extern fn hirsel_core_io_wait(ctx: u64, fd: u64, action: u64, clock: u64, deadline: u64, group: u64, outside: bool) -> u64 noalloc
@@ -33,7 +33,7 @@ extern fn hirsel_core_net_scopes(ctx: u64) -> u64 noalloc
 extern fn hirsel_core_raise_capacity(ctx: u64, site: u64, requested: u64, available: u64) noalloc
 
 // A sync returns zero or a negative errno. Positive one is cancellation before issue.
-extern fn hirsel_core_sync_wait(ctx: u64, invoke: fn(u64) -> u64, arg: u64, site: u64) -> u64 noalloc
+extern fn hirsel_core_sync_wait(ctx: u64, invoke: fn(u64) -> u64 nowait, arg: u64, site: u64) -> u64 noalloc
 extern fn hirsel_core_mutex_lock(p: u64) noalloc
 extern fn hirsel_core_mutex_unlock(p: u64) noalloc
 extern fn hirsel_core_memory_controls() -> bool noalloc

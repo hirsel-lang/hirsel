@@ -131,7 +131,7 @@ type TaskLayout {
 }
 
 type UnitEntry {
-    bridge: fn(u64, u64, u64) -> u8,
+    bridge: fn(u64, u64, u64) -> u8 nowait,
     adapter: u64,
     layout: TaskLayout
 }
@@ -153,7 +153,7 @@ type NetDenials {
 }
 
 type PlacesEntry {
-    run: fn(u64, u64, u64) -> u8
+    run: fn(u64, u64, u64) -> u8 nowait
 }
 
 type Agreements {
@@ -237,8 +237,8 @@ type PromptLine {
 // the helper on disconnect. The Proc alone owns the connected endpoint.
 type ExecLoader {
     version: u64,
-    prepare: fn(u64, u64, u64, u64) -> u64,
-    finish: fn(u64)
+    prepare: fn(u64, u64, u64, u64) -> u64 nowait,
+    finish: fn(u64) nowait
 }
 
 // One borrowed `{pointer, length}` span for each word of `policy_order`.

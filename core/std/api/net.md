@@ -56,7 +56,7 @@ UDP options and single-socket group ownership are specified separately in
 
 ## Name lookup
 
-`std.net.lookup(n: Net, mut out: List[Ip], name: String, until: Until) -> Result[(), LookupError] waits`
+`std.net.lookup(n: Net, mut out: List[Ip], name: String, until: Until) -> Result[(), LookupError]`
 reserves room in `out` for 16 more addresses under the current limit, calls `host.resolve`
 ([name resolution](../../../docs/spec/net.md#net-11-name-resolution)) and appends the addresses
 in resolver order, up to `out`'s spare capacity. `LookupError = Network(NetError) | NoAddress`.

@@ -7,7 +7,7 @@ builds both drivers and checks every unit before any row runs. It needs
 
 The Hirsel driver calls `media_bits.h264` from
 [hirsel-lang/realtime](https://github.com/hirsel-lang/realtime) at
-`5c142701772aadfc8df38a77581ccf483b361be0`, held in [vendor](vendor/).
+`8eceef0da2aad58bd56ef5cdf511970174caa93c`, held in [vendor](vendor/).
 [The peer](peer.rs) calls
 [h264-reader 0.10.0](https://github.com/dholroyd/h264-reader/tree/b2c5715d20ea40d47756129c86bbaf2ed0d39e90),
 built with fat LTO, one codegen unit and `-C target-cpu=x86-64-v3` from the

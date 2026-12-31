@@ -1,7 +1,7 @@
 struct Outcome { value: u64, error: u64, written: u64, status: u8, kind: u8 }
 extern fn hirsel_core_host_io(ctx: u64, op: u8, id: u64, carrier: u64, mode: u8, site: u64) -> Outcome noalloc
-extern fn hirsel_core_os_run_recording(input: u64, names: u64, sources: u64, entry: fn(u64, u64, u64) -> u8, identity: u64, revision: u64, build: u64) -> u8 noalloc
-extern fn hirsel_core_os_replay(input: u64, names: u64, sources: u64, entry: fn(u64, u64, u64) -> u8, path: u64, mode: u64, identity: u64, revision: u64, build: u64, descriptors: u64, spawns: u64) -> u8 noalloc
+extern fn hirsel_core_os_run_recording(input: u64, names: u64, sources: u64, entry: fn(u64, u64, u64) -> u8 nowait, identity: u64, revision: u64, build: u64) -> u8 noalloc
+extern fn hirsel_core_os_replay(input: u64, names: u64, sources: u64, entry: fn(u64, u64, u64) -> u8 nowait, path: u64, mode: u64, identity: u64, revision: u64, build: u64, descriptors: u64, spawns: u64) -> u8 noalloc
 
 @private_kernel
 fn write_output(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {

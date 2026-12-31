@@ -67,7 +67,7 @@ crosses to another unit as a handle ([CONC-15](tasks.md#conc-15-units)).
 ### TLS-1: Client handshake
 
 ```hirsel core
-pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
+pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError]
 ```
 
 `tls.connect` consumes `s` and performs a TLS 1.2 or 1.3 client handshake on it.
@@ -205,7 +205,7 @@ Failure, refusal or cancellation closes the socket exactly once and releases its
 **Client handshake through TLS.**
 
 ```hirsel core
-pub fn connect_over(n: Net, take r: ReadHalf, take w: WriteHalf, name: String, trust: Trust, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
+pub fn connect_over(n: Net, take r: ReadHalf, take w: WriteHalf, name: String, trust: Trust, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError]
 ```
 
 After a successful CONNECT exchange over a verified HTTPS proxy session, pass its
@@ -257,7 +257,7 @@ No handshake wire bytes, tickets, keys or secret material enter a tape.
 **Client certificates.**
 
 ```hirsel core
-pub fn connect_presenting(n: Net, take s: Socket, name: String, trust: Trust, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
+pub fn connect_presenting(n: Net, take s: Socket, name: String, trust: Trust, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError]
 ```
 
 `TlsFailure` gains `Unrequested` (Types), and the `Secret[Bytes]` use is
@@ -273,7 +273,7 @@ client has, as `accept_verified` stands beside `accept`
 ([TLS-9](#tls-9-server-handshake)).
 
 ```hirsel core
-pub fn connect_over_presenting(n: Net, take r: ReadHalf, take w: WriteHalf, name: String, trust: Trust, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
+pub fn connect_over_presenting(n: Net, take r: ReadHalf, take w: WriteHalf, name: String, trust: Trust, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError]
 ```
 
 `tls.connect_over_presenting` is `tls.connect_over` with the same requirement, for the
@@ -580,24 +580,24 @@ digest, the plaintext to receive and the plaintext it expects to be sent.
 ### TLS-5: Secrets
 
 ```hirsel signatures core/secret
-pub fn seal(take b: Bytes, uses: String) -> Result[Secret[Bytes], (SecretError, Bytes)]
-pub fn narrow[T](s: Secret[T], uses: String) -> Result[Secret[T], SecretError]
-pub fn share[T](s: Secret[T]) -> Secret[T] noalloc
-pub fn render[T](s: Secret[T]) -> View[String] in s noalloc
-pub fn ticket_key(r: Random) -> Result[Secret[Bytes], KeyError]
-pub fn ticket_seal(key: Secret[Bytes], psk: Secret[Bytes], scope: Bytes, metadata: Bytes, mut out: Bytes) -> Result[u64, KeyError]
-pub fn ticket_open(key: Secret[Bytes], ticket: Bytes, scope: Bytes, mut metadata: Bytes) -> Result[Secret[Bytes], KeyError]
-pub fn wrap(kek: Secret[Bytes], s: Secret[Bytes], mut out: Bytes) -> Result[u64, KeyError]
-pub fn unwrap(kek: Secret[Bytes], blob: Bytes, uses: String) -> Result[Secret[Bytes], KeyError]
-pub fn sign(key: Secret[Bytes], alg: SignAlg, r: Random, msg: Bytes, mut out: Bytes) -> Result[u64, KeyError]
-pub fn sign_key(alg: SignAlg, r: Random, uses: String, mut public: Bytes) -> Result[Secret[Bytes], KeyError]
-pub fn sign_key_from_seed(alg: SignAlg, seed: Secret[Bytes], uses: String, mut public: Bytes) -> Result[Secret[Bytes], KeyError]
-pub fn public_key(key: Secret[Bytes], alg: SignAlg, mut out: Bytes) -> Result[u64, KeyError]
+pub fn seal(take b: Bytes, uses: String) -> Result[Secret[Bytes], (SecretError, Bytes)] nowait
+pub fn narrow[T](s: Secret[T], uses: String) -> Result[Secret[T], SecretError] nowait
+pub fn share[T](s: Secret[T]) -> Secret[T] nowait noalloc
+pub fn render[T](s: Secret[T]) -> View[String] in s nowait noalloc
+pub fn ticket_key(r: Random) -> Result[Secret[Bytes], KeyError] nowait
+pub fn ticket_seal(key: Secret[Bytes], psk: Secret[Bytes], scope: Bytes, metadata: Bytes, mut out: Bytes) -> Result[u64, KeyError] nowait
+pub fn ticket_open(key: Secret[Bytes], ticket: Bytes, scope: Bytes, mut metadata: Bytes) -> Result[Secret[Bytes], KeyError] nowait
+pub fn wrap(kek: Secret[Bytes], s: Secret[Bytes], mut out: Bytes) -> Result[u64, KeyError] nowait
+pub fn unwrap(kek: Secret[Bytes], blob: Bytes, uses: String) -> Result[Secret[Bytes], KeyError] nowait
+pub fn sign(key: Secret[Bytes], alg: SignAlg, r: Random, msg: Bytes, mut out: Bytes) -> Result[u64, KeyError] nowait
+pub fn sign_key(alg: SignAlg, r: Random, uses: String, mut public: Bytes) -> Result[Secret[Bytes], KeyError] nowait
+pub fn sign_key_from_seed(alg: SignAlg, seed: Secret[Bytes], uses: String, mut public: Bytes) -> Result[Secret[Bytes], KeyError] nowait
+pub fn public_key(key: Secret[Bytes], alg: SignAlg, mut out: Bytes) -> Result[u64, KeyError] nowait
 ```
 
 ```hirsel signatures core/tls
 pub type SendFailure { cause: NetError, spent: bool }
-pub fn send_secret(mut w: WriteHalf, wire: Bytes, secrets: List[Secret[Bytes]], marks: List[u64], until: Until) -> Result[(), SendFailure] waits
+pub fn send_secret(mut w: WriteHalf, wire: Bytes, secrets: List[Secret[Bytes]], marks: List[u64], until: Until) -> Result[(), SendFailure]
 ```
 
 ```hirsel signatures core/core
@@ -1560,7 +1560,7 @@ pub opaque resource type Scram
 pub type ScramError = Denied | Transcript | Iterations | Binding | Net(NetError)
 pub type ScramIterations { floor: u64, ceiling: u64 }
 pub fn scram_defaults() -> ScramIterations noalloc
-pub fn scram_sha256(mut w: WriteHalf, s: Secret[Bytes], client_first: Bytes, server_first: Bytes, before: Bytes, after: Bytes, iterations: ScramIterations, until: Until) -> Result[Scram, ScramError] waits
+pub fn scram_sha256(mut w: WriteHalf, s: Secret[Bytes], client_first: Bytes, server_first: Bytes, before: Bytes, after: Bytes, iterations: ScramIterations, until: Until) -> Result[Scram, ScramError]
 pub fn scram_final_len(w: WriteHalf, client_first: Bytes, server_first: Bytes, iterations: ScramIterations) -> Result[u64, ScramError]
 pub fn scram_verify(take c: Scram, server_final: Bytes) -> bool
 ```
@@ -1687,7 +1687,7 @@ transcript it permits offline password guesses. The [credential recording rules]
 
 ```hirsel core
 pub type CredError = Room(key_id: u64, token: u64) | Net(NetError) | Token(IoError) | Status(u16) | Malformed | Invalid
-pub fn fetch(c: Cred, mut key_id: String, mut token: String, until: Until) -> Result[(Secret[Bytes], u64), CredError] waits
+pub fn fetch(c: Cred, mut key_id: String, mut token: String, until: Until) -> Result[(Secret[Bytes], u64), CredError]
 ```
 
 A `Cred` is a plain capability designating one host source of short-lived
@@ -1839,7 +1839,7 @@ designation with no bytes behind it, as a replayed grant has
 
 ```hirsel core
 pub type Credentials: send { access_key_id: String, secret: Secret[Bytes], session_token: String, expires_ns: u64 }
-pub fn credentials(c: Cred, until: Until) -> Result[Credentials, CredError] waits
+pub fn credentials(c: Cred, until: Until) -> Result[Credentials, CredError]
 pub fn from_secret(take access_key_id: String, take secret: Secret[Bytes], take session_token: String) -> Credentials
 ```
 
@@ -2794,14 +2794,14 @@ pub opaque resource type Hello
 pub type TlsFailure = Certificate(CertFailure) | Name | Alpn | Roots | Protocol(u8) | Closed | Truncated | Chain | Key | Settings(TlsSetting) | Unrequested
 pub type TlsSetting = Document | AlpnCount | TicketCache | CommittedCiphertext
 pub type CertFailure = UnknownIssuer | NameMismatch | Expired | NotYetValid | Invalid | Absent
-pub fn hello(take s: Socket, until: Until) -> Result[Hello, NetError] waits
+pub fn hello(take s: Socket, until: Until) -> Result[Hello, NetError]
 pub fn server_name(h: Hello) -> View[String] in h
 pub fn alpn_offers(h: Hello) -> View[List[Bytes]] in h
-pub fn accept(take h: Hello, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError] waits
+pub fn accept(take h: Hello, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError]
 pub type TicketKey: send { key: Secret[Bytes], issued_at: u64 }
-pub fn accept_with_tickets(take h: Hello, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], keys: List[TicketKey], until: Until) -> Result[(ReadHalf, WriteHalf, PeerEvidence), NetError] waits
+pub fn accept_with_tickets(take h: Hello, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], keys: List[TicketKey], until: Until) -> Result[(ReadHalf, WriteHalf, PeerEvidence), NetError]
 pub type ClientIdentity: send = SingleSan | Expected(String)
-pub fn accept_verified(n: Net, take h: Hello, chain: List[Bytes], key: Secret[Bytes], roots: Bytes, identity: ClientIdentity, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
+pub fn accept_verified(n: Net, take h: Hello, chain: List[Bytes], key: Secret[Bytes], roots: Bytes, identity: ClientIdentity, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError]
 pub fn verified_name(w: WriteHalf) -> View[String] in w
 ```
 
@@ -3240,9 +3240,9 @@ set, a key set.
 // package std, module rotate
 pub type ProofError: send = Refused(String) | TimedOut
 pub type Kept: send = Unproven(ProofError) | Expired
-pub type Proof[M] = scoped fn(M) -> Result[(), ProofError] waits
+pub type Proof[M] = scoped fn(M) -> Result[(), ProofError]
 
-pub fn admit[M: send](take next: M, proof: Proof[M], expires_ns: u64, now_ns: u64) -> Result[M, Kept] waits
+pub fn admit[M: send](take next: M, proof: Proof[M], expires_ns: u64, now_ns: u64) -> Result[M, Kept]
 ```
 
 `admit` decides whether `next` may replace its owner's material, and the owner installs

@@ -2,7 +2,7 @@
 
 Run `bash hirsel-perf/run --rows archive_ar_member_index` in a Linux x86-64-v3
 bundle. The [driver](hirsel/hirsel.hdata) uses [archive 1.1.0 at
-9a0f7028f6d](https://github.com/hirsel-lang/archive/tree/9a0f7028f6d187d2f05172f998960c75ef3d147e)
+c43abb9f3bb](https://github.com/hirsel-lang/archive/tree/c43abb9f3bba8a4a949866ff6e70e436d50b559f)
 from the included package.
 [libarchive 3.8.12](https://github.com/libarchive/libarchive/tree/68acf70c1fb6e490e45bbd0c29590945c29a069d)
 is built offline from the 34 checksum-pinned upstream ar-only C sources in

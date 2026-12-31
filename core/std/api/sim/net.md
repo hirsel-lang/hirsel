@@ -39,8 +39,8 @@ scripts as `serve`. It replies Denied to other operations.
 ## Changing partitions during a run
 
 ```hirsel
-pub fn cut(n: Net, from: Ip, to: Ip, action: Partition) -> Result[(), NetError] waits
-pub fn restore(n: Net, from: Ip, to: Ip) -> Result[(), NetError] waits
+pub fn cut(n: Net, from: Ip, to: Ip, action: Partition) -> Result[(), NetError]
+pub fn restore(n: Net, from: Ip, to: Ip) -> Result[(), NetError]
 pub fn restore_at(tasks: Tasks, clock: Clock, n: Net, a: Ip, b: Ip, at: u64) -> Task[Result[(), NetError]]
 ```
 
@@ -70,7 +70,7 @@ Both calls return `Denied` if the ordered addresses do not identify a unique
 connection in the simulator.
 
 ```hirsel
-fn lose_requests(n: Net, server: Socket) -> Result[(), NetError] waits {
+fn lose_requests(n: Net, server: Socket) -> Result[(), NetError] {
     std.sim.net.black_hole(n, net.peer_addr(server)?, net.local_addr(server)?)
 }
 ```

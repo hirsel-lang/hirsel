@@ -83,7 +83,7 @@ cleaned and no finalizer runs: a resource literal hands its fields back in its e
 
 ```hirsel
 type Pair { a: HostFile, b: HostFile }
-fn pair(d: Dir) -> Result[Pair, IoError] waits {
+fn pair(d: Dir) -> Result[Pair, IoError] {
   Ok(Pair(a: host.open(d, "a", Read)?, b: host.open(d, "b", Read)?))   // if b fails, a is dropped once
 }
 ```
@@ -136,7 +136,7 @@ rows and their nested fields to be finalizer-free. Cleanup visits rows in ascend
 order and cleans each row's owning columns in field order.
 
 ```hirsel
-fn two(d: Dir) -> Result[(), IoError] waits {
+fn two(d: Dir) -> Result[(), IoError] {
   let a = host.open(d, "a", Read)?
   let mut b = host.open(d, "b", Append)?
   host.try_lock(mut b)?                // on error: b dropped, then a
@@ -200,7 +200,7 @@ are transferred the destructure frees and refunds the resource's whole block (it
 storage, unused cause cell and unused grant), and the blocks its fields own stay charged
 with them. There is no `forget`. A finalizer has a unit result and no `?` of its own; the
 functions it calls may use `?` inside them. It is a shield: it observes no cancellation
-([CONC-7](tasks.md#conc-7-cancellation-points)), though it may call `waits` operations, and
+([CONC-7](tasks.md#conc-7-cancellation-points)), though it may perform waiting operations, and
 it may spawn from its grant. A [forced end of a packed Place](launch.md#the-launcher) is the
 exception: its last step also cancels the waits of cleanup. It uses only the capabilities stored in the resource and its grant
 ([MEM-27](budgets.md#mem-27-finalizer-grants)); it cannot move, copy or return the
@@ -211,7 +211,7 @@ resource. The grants it reaches belong to the function whose literal makes the r
 resource type File { handle: HostFile }
   drop(f) { let _ = host.unlock(mut f.handle) }
 pub fn open(take h: HostFile) -> Result[File, (Capacity, HostFile)] { File(handle: take h) }
-pub fn close(take f: File) -> Result[(), IoError] waits {
+pub fn close(take f: File) -> Result[(), IoError] {
   let File(handle: h) = take f          // f ends without its finalizer
   host.close(take h)
 }
@@ -274,7 +274,7 @@ ends its runtime generation, and the stop's name is reported to the embedder:
 
 | stop | name |
 |---|---|
-| every task waits on another task (a join, a channel send or receive, an abandon, or an operation on a virtual provider whose call its server has not answered), no timer is pending and no provider operation or issued foreign `waits` call ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)) is outstanding | `Deadlock` |
+| every task waits on another task (a join, a channel send or receive, an abandon, or an operation on a virtual provider whose call its server has not answered), no timer is pending and no provider operation or issued waiting foreign call ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)) is outstanding | `Deadlock` |
 | a counted value's holders would pass `2^64 − 1` | `CountOverflow` |
 | a channel's senders would pass `2^64 − 1` | `ChannelSenders` |
 | a `Latest` root's handles would pass `2^64 − 1` | `LatestHandles` |
@@ -318,7 +318,7 @@ fails with `OutOfTime` after at most `n` levels, which the bound's scope catches
 
 ### FAIL-16: Isolation
 
-`isolate(body)`, with `body: scoped fn() -> R`, runs `body` once and returns a failure in
+`isolate(body)`, with `body: scoped fn() -> R nowait`, runs `body` once and returns a failure in
 it as a value, `Result[Result[R, Causes], Capacity]`, instead of ending the task. It is a
 recovery boundary and undoes nothing:
 
@@ -361,7 +361,7 @@ entry. Its entry admits nothing and so is `noalloc`. When the reserve is spent t
 returns `Spent` without calling its body. An unused reserve stays with its owner instead
 of being refunded at exit. Every other rule above applies unchanged.
 
-`body`'s type is not `waits`, so nothing in it waits ([LANG-8](language.md#lang-8-signatures)),
+`body`'s type requires `nowait`, so it cannot make a waiting call ([LANG-8](language.md#lang-8-signatures)),
 and it takes no parameter, so it has no `mut` or `take` parameter; a callable that does
 not fit that type is refused by [LANG-13](language.md#lang-13-callables). `R` is a type
 parameter and therefore never scoped ([OWN-19](ownership.md#own-19-scoped-values)).
@@ -389,7 +389,7 @@ state in owned values made inside `body`, returns them on success and installs t
 and back are reserved ([reserved](reserved.md), F).
 
 ```hirsel
-fn run(db: Map[u64, u64], step: own fn(Map[u64, u64], mut Map[u64, u64])) -> Result[Result[Map[u64, u64], Causes], Capacity] {
+fn run(db: Map[u64, u64], step: own fn(Map[u64, u64], mut Map[u64, u64]) nowait) -> Result[Result[Map[u64, u64], Causes], Capacity] {
   isolate(fn() -> Map[u64, u64] {
     let mut writes: Map[u64, u64] = map.new()
     step(db, mut writes)                          // a failure here cleans writes; db is unchanged
@@ -432,7 +432,7 @@ fn count(xs: List[u64]) -> u64 {
 }
 ```
 ```hirsel
-fn guard(f: scoped fn() -> u64) -> u64 {
+fn guard(f: scoped fn() -> u64 nowait) -> u64 {
   match isolate(fn() -> u64 { f() }) {            // refused: FAIL-16, f's descriptor is not known here
     Ok(Ok(v)) => v,
     Ok(Error(_)) | Error(_) => 0,

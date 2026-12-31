@@ -30,7 +30,7 @@ pub fn dir(bytes n: u64) -> (Dir, Served[DirOp])
 pub fn net(bytes n: u64) -> (Net, Served[NetOp])
 pub fn stdout(bytes n: u64, terminal: Option[TermSize]) -> (Stdout, Served[StreamOp])
 pub fn stderr(bytes n: u64, terminal: Option[TermSize]) -> (Stderr, Served[StreamOp])
-pub fn next[Op](mut s: Served[Op]) -> Option[Call[Op]] waits
+pub fn next[Op](mut s: Served[Op]) -> Option[Call[Op]]
 pub fn dir_op(c: Call[DirOp]) -> DirOp
 pub fn net_op(c: Call[NetOp]) -> NetOp
 pub fn stream_op(c: Call[StreamOp]) -> StreamOp
@@ -48,8 +48,8 @@ pub fn process() -> (Process, StopTrigger)
 pub fn advance_to(mut h: ClockHand, mono_ns: u64)
 pub fn advance_to_with_boot(mut h: ClockHand, mono_ns: u64, boot_ns: u64)
 pub fn set_wall(mut h: ClockHand, wall_ms: u64)
-pub fn idle(mut h: ClockHand) -> Option[u64] waits
-pub fn idle_armed(mut h: ClockHand) -> Option[u64] waits
+pub fn idle(mut h: ClockHand) -> Option[u64]
+pub fn idle_armed(mut h: ClockHand) -> Option[u64]
 pub fn trigger(mut t: StopTrigger)
 ```
 

@@ -51,6 +51,7 @@ type Flow {
     plain_access: ArgumentAccess,
     names: List[u32],
     slots: Track[u64],
+    cleanup_start: u64,
     sites: Track[Option[source.lex.Span]],
     state_stack: Delta,
     // How many open branches may roll back what they change.
@@ -90,6 +91,8 @@ type Flow {
 type Head {
     outer: u64,
     floor: u64,
+    // The remaining container a consuming iteration releases on an early exit.
+    remaining: u32,
     held: u64,
     entry_mark: Mark,
     head_mark: Mark,
@@ -510,6 +513,7 @@ fn move_flow(
         plain_access: WholeArgument,
         names: ir.empty_list(),
         slots: track(),
+        cleanup_start: 0,
         sites: track(),
         state_stack: no_delta(),
         branches: 0,
@@ -602,6 +606,7 @@ fn reset_flow(
     w.plain_access = WholeArgument
     ir.clear(mut w.names)
     clear_track(mut w.slots)
+    w.cleanup_start = 0
     clear_track(mut w.sites)
     ir.clear(mut w.state_stack.slots)
     ir.clear(mut w.state_stack.sites)
@@ -626,6 +631,326 @@ fn reset_flow(
     ir.clear(mut w.broken)
     w.sealed = NONE
     fill_slots(mut w, end - base)
+}
+
+// Cleanup is an effect of an ownership edge. A type only says which finalizers
+// its owner could run. The move walk decides whether this body releases it.
+// The graph reserves one row after the functions for each concrete record,
+// followed by the shielded wait for an abandoned task or task set.
+type CleanupWaits {
+    temporary: bool,
+    checked: List[u32],
+    // 0 unknown, 1 no suspension source, 2 sources cached in targets.
+    state: List[u8],
+    targets: Map[u32, List[u32]],
+    literal: u32,
+    literals: List[(u32, u32)],
+    task: bool
+}
+
+fn no_cleanup_waits() -> CleanupWaits {
+    CleanupWaits(
+        temporary: false,
+        checked: [],
+        state: [],
+        targets: map.new(),
+        literal: NONE,
+        literals: [],
+        task: false,
+    )
+}
+
+fn task_cleanup(m: source.syntax.Module) -> u32 {
+    ir.narrow(list.len(m.functions) + list.len(m.records))
+}
+
+fn cleanup_fields(
+    m: source.syntax.Module,
+    c: Ctx,
+    fields: source.syntax.Range,
+    is_scoped: bool,
+    mut todo: List[u32],
+) {
+    for k in low(fields) .. high(fields) {
+        if !is_scoped || !lends_view(m, m.fields[k].ty) {
+            ir.push(mut todo, c.field_ty[k])
+        }
+    }
+}
+
+// Use the resolved fields of the instance, not the type arguments in its
+// spelling. A recursive container can lead back to a record under inspection.
+fn cleanup_sources(m: source.syntax.Module, c: Ctx, t: u32) -> List[u32] {
+    let mut todo: List[u32] = [t]
+    let mut seen: List[u32] = []
+    let mut sources: List[u32] = []
+    while let Some(ty) = ir.pop(mut todo) {
+        let i: u64 = int.widen(ty)
+        if i < types.FIRST_COMPOSITE || i >= list.len(c.tys) || list.contains(seen, ty) {
+            continue
+        }
+        ir.push(mut seen, ty)
+        match c.tys[i] {
+            types.TaskOf(_) | types.TaskSetOf(_) => ir.push(mut sources, task_cleanup(m)),
+            types.RecordOf(r) => {
+                let def = m.records[int.widen(r)]
+                if def.finalizer != None {
+                    ir.push(mut sources, ir.narrow(list.len(m.functions)) + r)
+                }
+                cleanup_fields(m, c, def.fields, def.is_scoped, mut todo)
+            }
+            types.SumOf(s) => {
+                let def = m.sums[int.widen(s)]
+                for v in low(def.variants) .. high(def.variants) {
+                    cleanup_fields(m, c, m.variants[v].fields, def.is_scoped, mut todo)
+                }
+            }
+            types.MapOf(k: k, v: v) => {
+                ir.push(mut todo, k)
+                ir.push(mut todo, v)
+            }
+            types.ReceiverOf(el) | types.CellOf(el) | types.ColumnsOf(el) => ir.push(mut todo, el),
+            types.ListOf(..)
+                | types.BoxOf(..)
+                | types.ArcOf(..)
+                | types.RcOf(..)
+                | types.SharedOf(..)
+                | types.InlineOf(..)
+                | types.OptionOf(..)
+                | types.ResultOf(..)
+                | types.TupleOf(..) => types.key_children(m, c.tys, c.field_ty, ty, mut todo),
+            types.Fixed
+                | types.Formal(..)
+                | types.Applied(..)
+                | types.SecretOf(..)
+                | types.ServedOf(..)
+                | types.CallOf(..)
+                | types.StaticFnOf(..)
+                | types.CodeOf(..)
+                | types.ViewParamOf(..)
+                | types.SenderOf(..)
+                | types.RegionParam
+                | types.Stream(..)
+                | types.CompactRef(..)
+                | types.ClientOf(..)
+                | types.InboxOf(..)
+                | types.LatestOf(..)
+                | types.PublisherOf(..)
+                | types.ReaderOf(..)
+                | types.FrozenBuffer
+                | types.SimdOf(..)
+                | types.OptionViewOf(..)
+                | types.CallableOf(..) => {}
+        }
+    }
+    take sources
+}
+
+fn cleanup_candidate(m: source.syntax.Module, mut c: Ctx, t: u32) -> bool {
+    let i: u64 = int.widen(t)
+    if i < types.FIRST_COMPOSITE || i >= list.len(c.tys) {
+        return false
+    }
+    if i >= list.len(c.waits.cleanup.state) {
+        ir.fill(mut c.waits.cleanup.state, list.len(c.tys) - list.len(c.waits.cleanup.state), 0u8)
+    }
+    if c.waits.cleanup.state[i] == 0u8 {
+        let sources = cleanup_sources(m, c, t)
+        if list.is_empty(sources) {
+            c.waits.cleanup.state[i] = 1u8
+        } else {
+            c.waits.cleanup.state[i] = 2u8
+            ir.map_insert(mut c.waits.cleanup.targets, t, take sources)
+        }
+    }
+    c.waits.cleanup.state[i] == 2u8
+}
+
+fn wait_cleanup(m: source.syntax.Module, mut c: Ctx, t: u32) {
+    if c.waits.caller == NONE || !cleanup_candidate(m, mut c, t) {
+        return
+    }
+    let Some(sources) = view map.get(c.waits.cleanup.targets, t) else {
+        return
+    }
+    for target in sources {
+        if target == task_cleanup(m) {
+            c.waits.cleanup.task = true
+        }
+        if c.waits.cleanup.literal != NONE {
+            ir.push(mut c.waits.cleanup.literals, (target, c.waits.cleanup.literal))
+            ir.push(mut c.waits.uses, (target, NONE))
+        } else {
+            ir.push(mut c.waits.uses, (target, c.waits.caller))
+        }
+    }
+}
+
+// Check each body exactly once. Only bodies that can own a task or a resource
+// with a finalizer need their ownership results before sealing their wait proof.
+fn cleanup_moves(m: source.syntax.Module, mut c: Ctx, i: u64, base: u64) -> Result[(), Refusal] {
+    if !c.waits.collect || c.waits.discovery || c.generic.pending || requested(c) {
+        return Ok(())
+    }
+    let end = list.len(c.item.local_ty)
+    let mut needed = c.waits.cleanup.temporary
+    for j in base .. end {
+        let t = c.item.local_ty[j]
+        if needed || cleanup_candidate(m, mut c, t) {
+            needed = true
+            break
+        }
+    }
+    if needed {
+        c.waits.caller = ir.narrow(i)
+        let result = moves(m, mut c, i, base, end)
+        c.waits.caller = NONE
+        result?
+        ir.push(mut c.waits.cleanup.checked, ir.narrow(i))
+    }
+    Ok(())
+}
+
+fn skip_cleanup_moves(m: source.syntax.Module, c: Ctx, mut skip: List[bool]) {
+    if list.is_empty(c.waits.cleanup.checked) {
+        return
+    }
+    if list.is_empty(skip) {
+        ir.fill(mut skip, list.len(m.functions), false)
+    }
+    for row in c.waits.cleanup.checked {
+        skip[int.widen(row)] = true
+    }
+}
+
+fn wait_exit(m: source.syntax.Module, mut c: Ctx, w: Flow, loops: u64, floor: u64) {
+    if c.waits.caller == NONE {
+        return
+    }
+    wait_leaving(m, mut c, w, 0, floor)
+    for i in loops .. list.len(w.heads) {
+        let remaining = w.heads[i].remaining
+        if remaining != types.NO_TYPE {
+            wait_cleanup(m, mut c, remaining)
+        }
+    }
+}
+
+fn staged_list_cleanup(m: source.syntax.Module, row: u32) -> bool {
+    let f = m.functions[int.widen(row)]
+    list_cleanup(m, f.unit, f.name)
+}
+
+// A pattern on an owned subject releases the payloads it does not bind.
+// Bound owners are handled at their own exits, after their last possible move.
+fn wait_pattern(m: source.syntax.Module, mut c: Ctx, p: source.syntax.PatId) {
+    if c.waits.caller == NONE {
+        return
+    }
+    let at: u64 = int.widen(p.index)
+    let t = c.item.pat_ty[at]
+    match source.syntax.pattern_of(m, p) {
+        Wild(..) => wait_cleanup(m, mut c, t),
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) => {
+            for j in low(r) .. high(r) {
+                wait_pattern(m, mut c, m.pat_fields[j].pattern)
+            }
+            if c.item.pat_kind[at] == patterns.P_RECORD {
+                let fields = types.payload(m, c.tys, c.field_ty, t, 0)
+                if int.widen(r.len) < list.len(fields) {
+                    for k in 0u64 .. list.len(fields) {
+                        let mut found = false
+                        for j in low(r) .. high(r) {
+                            found = found || int.widen(c.item.pat_field[j]) == k
+                        }
+                        if !found {
+                            wait_cleanup(m, mut c, fields[k])
+                        }
+                    }
+                }
+            }
+        }
+        Alt(items: r) => for j in low(r) .. high(r) {
+            wait_pattern(m, mut c, m.pat_fields[j].pattern)
+        },
+        source.syntax.Bind(..) | source.syntax.Scalar(..) | source.syntax.ScalarRange(..) => {}
+    }
+}
+
+// A trailing wildcard of `if let Some(take x)` can only be None. Only
+// discard a covered tag when every one of its payload patterns is total.
+fn empty_variant(m: source.syntax.Module, mut c: Ctx, first: u64, arm: u64) -> bool {
+    let at: u64 = int.widen(m.arms[arm].pattern.index)
+    let t = c.item.pat_ty[at]
+    if !cleanup_candidate(m, mut c, t) {
+        return false
+    }
+    let tags = types.tags(m, c.tys, t)
+    let mut tag = c.item.pat_target[at]
+    if c.item.pat_kind[at] == patterns.P_WILD && tags == 2 && arm == first + 1 {
+        let prev = m.arms[first]
+        let earlier: u64 = int.widen(prev.pattern.index)
+        if prev.guard != None || c.item.pat_kind[earlier] != patterns.P_TAG {
+            return false
+        }
+        if let Ctor(fields: r, ..) = source.syntax.pattern_of(m, prev.pattern) {
+            for j in low(r) .. high(r) {
+                let kind = c.item.pat_kind[int.widen(m.pat_fields[j].pattern.index)]
+                if kind != patterns.P_BIND && kind != patterns.P_WILD {
+                    return false
+                }
+            }
+        }
+        tag = 1 - c.item.pat_target[earlier]
+    } else if c.item.pat_kind[at] != patterns.P_TAG {
+        return false
+    }
+    if tag >= tags {
+        return false
+    }
+    let payload = types.payload(m, c.tys, c.field_ty, t, tag)
+    for field in payload {
+        if cleanup_candidate(m, mut c, field) {
+            return false
+        }
+    }
+    true
+}
+
+fn empty_owner(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    if let Moved(operand: x, ..) | Ascribe(value: x, ..) = source.syntax.expr(m, e) {
+        return empty_owner(m, c, w, x)
+    }
+    if c.item.kind[at] == LOCAL {
+        return !cleanup_live(w, int.widen(c.item.target[at]) - w.base)
+    }
+    if let Elements(items: r, ..) = source.syntax.expr(m, e) {
+        return r.len == 0
+    }
+    if c.item.kind[at] == VARIANT {
+        if let Call(args: r, ..) = source.syntax.expr(m, e) {
+            return r.len == 0
+        }
+        return true
+    }
+    false
+}
+
+// An owner that is live along even one of the reaching paths must be
+// released. Taken and uninitialized slots have no live bit.
+fn wait_leaving(m: source.syntax.Module, mut c: Ctx, w: Flow, active: u64, floor: u64) {
+    if c.waits.caller == NONE {
+        return
+    }
+    for j in active .. list.len(w.active) {
+        let local: u64 = int.widen(w.active[j])
+        let k = local - w.base
+        if k >= w.first && k >= floor && slot_flag(w, k, SLOT_OWNS) && cleanup_live(w, k) {
+            let t = c.item.local_ty[local]
+            wait_cleanup(m, mut c, t)
+        }
+    }
 }
 
 // Refuse a use of a moved slot in the body of function `f`, whose first local is `base`, and
@@ -788,6 +1113,9 @@ fn move_body(
     root: Option[u64],
 ) -> Result[(), Refusal] {
     prepare_parameters(mut w, m, c, f, base, end)?
+    if c.waits.caller != NONE {
+        start_cleanup_slots(mut w)
+    }
     let def = m.functions[f]
     if let Some(k) = root {
         let mut v = ViewReturn(source_param: None, region_name: region_name, parts: map.new())
@@ -993,6 +1321,7 @@ fn walk(
                 let mark = begin_branch(mut w)
                 let a = arg(m, r, 1)
                 let _ = walk(m, mut c, mut w, a.value, a.mode == source.syntax.TAKE)?
+                wait_exit(m, mut c, w, 0, 0)
                 rollback_branch(mut w, mark)
                 true
             } else {
@@ -1042,6 +1371,7 @@ fn walk(
                     Head(
                         outer: w.next,
                         floor: floor,
+                        remaining: types.NO_TYPE,
                         held: from,
                         entry_mark: block_mark,
                         head_mark: block_mark,
@@ -1080,6 +1410,9 @@ fn walk(
                     yielded(m, mut c, mut w, tail, floor, own, e, moving)?
                 }
             }
+            if through {
+                wait_leaving(m, mut c, w, active, 0)
+            }
             if through && option.is_some(view c.session.ownership) {
                 ownership_step(m, mut c, w, e, "scope")
             }
@@ -1108,6 +1441,8 @@ fn walk(
                 if returned(m, mut c, mut w, x)? && has_view_return(w) {
                     carried_out(m, c, w, x)?
                 }
+            } else {
+                wait_exit(m, mut c, w, 0, 0)
             }
             false
         }
@@ -1163,11 +1498,13 @@ fn walk(
                 ) = (w.heads[top].floor, w.heads[top].body, w.heads[top].moving)
                 yielded(m, mut c, mut w, x, floor, int.widen(NONE), body, moving)?
             }
+            wait_exit(m, mut c, w, top, w.heads[top].floor)
             merge_exit_delta(mut w, top)
             false
         }
         Continue(label: lbl, token: t) => {
             let top = head_index(m, w, lbl)
+            wait_exit(m, mut c, w, top + 1, w.heads[top].floor)
             repeats_at(m, c, mut w, top, t)?
             false
         }
@@ -1191,6 +1528,9 @@ fn walk(
                 && owning_type(m, c, c.item.types[int.widen(x.index)])
             let names = bound_by_let(w, e)
             let reaches = walk(m, mut c, mut w, x, consumes)?
+            if reaches {
+                wait_exit(m, mut c, w, 0, 0)
+            }
             // The `?` of a `??` counts once.
             let n = list.len(w.tried)
             if n > 0 && w.tried[n - 1].at == x && !w.tried[n - 1].raised {
@@ -1236,6 +1576,7 @@ fn walk(
                 && !mapper_path(m, f, c.item.kind[int.widen(f.index)]) {
                 let _ = walk(m, mut c, mut w, f, true)?
             }
+            wait_exit(m, mut c, w, 0, 0)
             rollback_branch(mut w, mark)
             true
         }
@@ -1404,6 +1745,15 @@ fn walk(
                     }
                     None => true,
                 }
+                if c.waits.caller != NONE
+                    && subject == None
+                    && (
+                        taking_expr(m, c, x) || root_local(m, c, x) == None && !borrowed(m, c, w, x)
+                    ) {
+                    if !empty_variant(m, mut c, low(r), i) {
+                        wait_pattern(m, mut c, a.pattern)
+                    }
+                }
                 if let Some(local) = subject {
                     let k = int.widen(local) - w.base
                     let owner = slot_flag(w, k, SLOT_OWNS) || w.names[k] == source.syntax.NO_TOKEN
@@ -1431,6 +1781,7 @@ fn walk(
                         }
                         touch(m, mut c, w, x)?
                         take_slot(mut w, k, source.syntax.expr_span(m, x))
+                        wait_pattern(m, mut c, a.pattern)
                         // A part the arm owns no longer reads the slot it came from.
                         let first = oldest_held(w.by_local, k)
                         if first != NONE {
@@ -1442,8 +1793,16 @@ fn walk(
                                 }
                             }
                         }
-                    } else if view_bound(m, c, w, a.pattern) {
-                        let _ = freeze(m, mut c, x)
+                    } else {
+                        if view_bound(m, c, w, a.pattern) {
+                            let _ = freeze(m, mut c, x)
+                        }
+                        if c.waits.caller != NONE
+                            && owner
+                            && c.item.kind[at] == LOCAL
+                            && empty_variant(m, mut c, low(r), i) {
+                            set_cleanup_live(mut w, k, false)
+                        }
                     }
                 }
                 for i in active .. list.len(w.active) {
@@ -1467,6 +1826,9 @@ fn walk(
                     && walk(m, mut c, mut w, a.body, moves_into(m, c, e, a.body, moving))?
                 ir.truncate(mut w.call_holds, held)
                 arm_yielded(m, mut c, mut w, a, through)?
+                if through {
+                    wait_leaving(m, mut c, w, active, 0)
+                }
                 ir.truncate(mut c.session.frozen, frozen)
                 ir.truncate(mut w.active, active)
                 if through {
@@ -1597,6 +1959,9 @@ fn walk(
     if option.is_some(view c.session.ownership) {
         ownership_after(m, mut c, w, e)
     }
+    if alive && (c.item.types[at] == types.NEVER || c.item.kind[at] == ASSERT) {
+        wait_exit(m, mut c, w, 0, 0)
+    }
     Ok(alive && c.item.types[at] != types.NEVER)
 }
 
@@ -1634,6 +1999,7 @@ fn repeated(
     let top = list.len(w.heads) - 1
     let head_mark = w.heads[top].head_mark
     if walk(m, mut c, mut w, b, false)? {
+        wait_leaving(m, mut c, w, 0, w.heads[top].floor)
         repeats_at(m, c, mut w, top, source.syntax.NO_TOKEN)?
     }
     let Some(h) = ir.pop(mut w.heads) else {
@@ -1671,6 +2037,7 @@ fn enter_loop(
         Head(
             outer: w.next,
             floor: floor,
+            remaining: types.NO_TYPE,
             held: list.len(w.held),
             entry_mark: mark,
             head_mark: mark,
@@ -2284,6 +2651,30 @@ fn moving_call_args(
             if !walk_place_base(m, mut c, mut w, a.value)? {
                 return Ok(false)
             }
+            if c.waits.caller != NONE {
+                let cleans = i == 0
+                    && (
+                        kind == LIST_CLEAR
+                            || kind == LIST_TRUNCATE
+                            || kind == MAP_INSERT
+                                && (
+                                    c.item.types[at] == types.UNIT
+                                        || c.item.target[at] == MAP_OP_UPDATE_OR_INSERT
+                                )
+                            || kind == FUNCTION && staged_list_cleanup(m, c.item.target[at])
+                    )
+                if cleans {
+                    wait_cleanup(m, mut c, actual)
+                }
+                if let Some(root) = root_local(m, c, a.value) {
+                    let k = int.widen(root) - w.base
+                    set_cleanup_live(
+                        mut w,
+                        k,
+                        kind != LIST_CLEAR || c.item.kind[int.widen(a.value.index)] != LOCAL,
+                    )
+                }
+            }
             let access = argument_access(m, c, at, i, true)
             call_check_siblings(m, mut c, w, e.index, a.value, access)?
             step_access(m, mut c, w, a.value, access)?
@@ -2573,6 +2964,22 @@ fn moving_call_args(
             return Ok(false)
         }
         explicit_mode(m, mut c, mut w, a.value, a.mode)?
+        if c.waits.caller != NONE && i == 0 && (kind == UNWRAP || kind == UNWRAP_OR) {
+            if let Some((_, err)) = types.result_parts(c.tys, actual) {
+                wait_cleanup(m, mut c, err)
+            }
+        }
+        if c.waits.caller != NONE
+            && (
+                kind == DROP
+                    || i == 1 && kind == UNWRAP_OR
+                    || !moving
+                        && a.mode == source.syntax.PLAIN
+                        && root_local(m, c, a.value) == None
+                        && !borrowed(m, c, w, a.value)
+            ) {
+            wait_cleanup(m, mut c, actual)
+        }
         if a.mode == source.syntax.VIEW
             || !moving
                 && (
@@ -2927,6 +3334,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             let prev_lb = w.let_bind
             w.let_value = v.index;
             w.let_bind = local
+            let empty = c.waits.caller != NONE && empty_owner(m, c, w, v)
             let walked = walk(m, mut c, mut w, v, !by_view && !copies_payload)
             w.let_value = prev_lv;
             w.let_bind = prev_lb
@@ -2945,6 +3353,10 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 freeze_callback(m, mut c, v)
             }
             if local == NONE {
+                if !by_view && !empty {
+                    let t = c.item.types[at]
+                    wait_cleanup(m, mut c, t)
+                }
                 return Ok(true)
             }
             let k = int.widen(local) - w.base
@@ -3153,12 +3565,25 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             w.names[k] = n
             ir.push(mut w.active, local)
             set_slot(mut w, k, Live)
+            if empty {
+                set_cleanup_live(mut w, k, false)
+            }
             if k + 1 > w.next {
                 w.next = k + 1
             }
             Ok(true)
         }
-        Eval(x) => walk(m, mut c, mut w, x, false),
+        Eval(x) => {
+            let reaches = walk(m, mut c, mut w, x, false)?
+            if reaches
+                && c.waits.caller != NONE
+                && root_local(m, c, x) == None
+                && !borrowed(m, c, w, x) {
+                let t = c.item.types[int.widen(x.index)]
+                wait_cleanup(m, mut c, t)
+            }
+            Ok(reaches)
+        }
         Assign(op: op, target: x, value: v, ..) => {
             let target = c.item.types[int.widen(x.index)]
             if op == source.syntax.SET
@@ -3264,6 +3689,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 return Ok(false)
             }
             let mark = reserve_target(m, c, mut w, op, x)
+            let empty = c.waits.caller != NONE && whole && empty_owner(m, c, w, v)
             let alive = slot_value(m, mut c, mut w, op, x, v)?
             ir.truncate(mut w.call_holds, mark)
             if !alive {
@@ -3279,10 +3705,18 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             }
             step_write(m, mut c, w, x)?
             if op == source.syntax.SET {
+                if !whole
+                    || cleanup_live(w, int.widen(c.item.target[int.widen(x.index)]) - w.base) {
+                    wait_cleanup(m, mut c, target)
+                }
                 install_view(m, mut c, mut w, x, v, whole)?
             }
             if whole {
-                set_slot(mut w, int.widen(c.item.target[int.widen(x.index)]) - w.base, Live)
+                let k = int.widen(c.item.target[int.widen(x.index)]) - w.base
+                set_slot(mut w, k, Live)
+                if empty {
+                    set_cleanup_live(mut w, k, false)
+                }
             }
             Ok(true)
         }
@@ -3504,6 +3938,9 @@ fn returned(
         e,
         !view_result && !held_value(m, c, c.item.types[int.widen(e.index)], w.returns.result_ty),
     )?
+    if alive {
+        wait_exit(m, mut c, w, 0, 0)
+    }
     if let Some(
         v,
     ) = view w

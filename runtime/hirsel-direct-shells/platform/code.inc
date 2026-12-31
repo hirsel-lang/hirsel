@@ -15,7 +15,7 @@ extern fn hirsel_core_code_revision(code: u64, out: u64) -> u8 noalloc
 
 // PACK-15 passes only machine words. Both Linux ABIs ignore the unused
 // trailing words. Keep register-only calls off the outgoing stack path.
-struct CodeEntry { run: fn(u64, u64, u64, u64, u64, u64) -> u8 }
+struct CodeEntry { run: fn(u64, u64, u64, u64, u64, u64) -> u8 nowait }
 struct WideCodeEntry {
     run: fn(
         u64, u64, u64, u64, u64, u64, u64, u64,
@@ -26,7 +26,7 @@ struct WideCodeEntry {
         u64, u64, u64, u64, u64, u64, u64, u64,
         u64, u64, u64, u64, u64, u64, u64, u64,
         u64, u64, u64, u64, u64, u64, u64, u64
-    ) -> u8
+    ) -> u8 nowait
 }
 
 @private_kernel

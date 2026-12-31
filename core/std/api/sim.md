@@ -5,7 +5,7 @@
 ```hirsel
 pub opaque type Seed: plain + key + send
 pub fn value(seed: Seed) -> u64 nofail
-pub fn run_until(c: Clock, deadline: u64, step: scoped fn(u64) -> () waits) waits
+pub fn run_until(c: Clock, deadline: u64, step: scoped fn(u64) -> ())
 ```
 
 `Seed` is the deterministic simulation seed supplied by `hirsel sim` to a `@sim`

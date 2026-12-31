@@ -6,7 +6,7 @@
 pub type Budget { call: u64, limit: u64 }
 pub type Refusal[E] { end: E, calls: u64, next: Option[u64] }
 pub type Swept { runs: u64, failed: u64 }
-pub fn sweep[C, E: key](subject: C, run: fn(C, u64, Option[Budget]) -> Refusal[E], take show_fn: own fn(E, mut String)) -> Result[Swept, String]
+pub fn sweep[C, E: key](subject: C, run: fn(C, u64, Option[Budget]) -> Refusal[E] nowait, take show_fn: own fn(E, mut String)) -> Result[Swept, String]
 pub fn past(budget: u64, c: Capacity) -> u64 noalloc
 pub fn bounded(b: Option[Budget], call: u64) -> Option[u64] noalloc
 ```

@@ -76,7 +76,7 @@ whose state comes from `http.serve_with_promotion_context`. Its `PromotionConfig
 receives the originating connection's supervisor state after a slot is
 available. It can return `None` to refuse promotion. Pass the typed result to
 `drive_contextual(take work, take state, producer)` in that server's driver.
-The producer `fn(take Seed, Clock, take P) waits` can call `produce_owned`
+The producer `fn(take Seed, Clock, take P)` can call `produce_owned`
 with a `send` state that holds capabilities or resources. The normal stream
 credit, byte, step, lease and cancellation rules apply. Use `needs_context`
 to detect offers that require a supervisor factory, including managed streams.

@@ -1,6 +1,6 @@
 # Byte trie updates and prefix walks
 
-The subject is `hirsel.ai/collections` at `3e1c85d7814f7c1f79d91cf1c7e6816832912dde`.
+The subject is `hirsel.ai/collections` at `cb04a16d936caae9db034bbdc1e82bd9f0956cbb`.
 This workload has its own workspace and lock so other consumers can keep their
 collections revision. Its only transitive dependency is the toolchain's std.
 

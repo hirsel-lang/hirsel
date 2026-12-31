@@ -37,7 +37,7 @@ You should see `Hello, Hirsel!`. Edit `src/main.hirsel` and run the same checks 
 Replace `src/main.hirsel` with the program below, remove the `program:` line from `hirsel.hdata` so capabilities are granted on the command line, and update `tests:` as shown (`tests/tests.hirsel` is no longer listed in `tests.sources` and can be deleted). `Args` starts with the first argument after `--`, and `Dir` confines access to paths under the directory passed to `--dir`.
 
 ```hirsel
-pub fn main(argv: Args, files: Dir, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(argv: Args, files: Dir, out: Stdout) -> Result[(), Exit] {
     let Some(path) = args.get(argv, 0) else {
         fail("give a file name after --")
     }
@@ -48,7 +48,7 @@ pub fn main(argv: Args, files: Dir, out: Stdout) -> Result[(), Exit] waits {
 }
 
 @test
-fn reads_utf8(files: Dir, out: Stdout) -> Result[(), ()] waits {
+fn reads_utf8(files: Dir, out: Stdout) -> Result[(), ()] {
     result.unwrap(std.file.write(files, "note.txt", b"hello\n"))
     let mut text = string.new()
     result.unwrap(std.file.read_string(files, mut text, "note.txt"))

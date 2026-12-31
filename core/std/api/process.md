@@ -67,14 +67,14 @@ through cleanup to survive further signals, or drop it before cleanup to
 let another Ctrl-C interrupt the cleanup.
 
 ```hirsel
-fn wait_for_stop(p: Process) -> StopSignal waits {
+fn wait_for_stop(p: Process) -> StopSignal {
     let mut stops = host.stops(p)
     host.next_stop(mut stops)
 }
 ```
 
-`host.stops(p: Process) -> Stops waits noalloc` starts listening immediately.
-`host.next_stop(mut s: Stops) -> StopSignal waits noalloc` waits for and
+`host.stops(p: Process) -> Stops noalloc` starts listening immediately.
+`host.next_stop(mut s: Stops) -> StopSignal noalloc` waits for and
 removes one signal. The wait observes cancellation. The same subscription
 can wait again. Issue and delivery pass [the replay point](../../../docs/spec/capabilities.md#cap-8-the-replay-point).
 

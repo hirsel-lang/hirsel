@@ -127,7 +127,7 @@ module.exports = (name, entry, data = false) => grammar({
     ),
     _function_header: $ => seq(
       optional($.generic_parameters), field('parameters', $.parameters),
-      optional(choice($._return_type, $._origin_return_type)), optional('waits'), optional(choice('noalloc', 'nofail')), optional($.where_clause),
+      optional(choice($._return_type, $._origin_return_type)), optional('nowait'), optional(choice('noalloc', 'nofail')), optional($.where_clause),
     ),
     _return_type: $ => seq('->', field('return_type', $.type)),
     _origin_return_type: $ => seq('->', field('return_type', alias($._origin_type, $.type))),
@@ -208,7 +208,7 @@ module.exports = (name, entry, data = false) => grammar({
     anchor: $ => seq('in', $.type_path),
     callable_type: $ => prec.right(seq(
       optional(seq(choice('scoped', 'own'), optional(seq('[', $.callable_bounds, ']')))),
-      'fn', '(', commaList($.callable_parameter), ')', optional($._return_type), optional('waits'), optional(choice('noalloc', 'nofail')),
+      'fn', '(', commaList($.callable_parameter), ')', optional($._return_type), optional('nowait'), optional(choice('noalloc', 'nofail')),
     )),
     callable_bounds: $ => seq(choice('view', $._bound), repeat(seq('+', choice('view', $._bound)))),
     callable_parameter: $ => seq(
@@ -317,7 +317,7 @@ module.exports = (name, entry, data = false) => grammar({
     ),
     closure: $ => seq(
       optional('scoped'), 'fn', field('parameters', $.closure_parameters),
-      optional($._return_type), optional('waits'), optional(choice('noalloc', 'nofail')), field('body', $.block),
+      optional($._return_type), optional('nowait'), optional(choice('noalloc', 'nofail')), field('body', $.block),
     ),
     closure_parameters: $ => seq('(', commaList($.closure_parameter), ')'),
     closure_parameter: $ => seq(

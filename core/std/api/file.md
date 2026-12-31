@@ -53,8 +53,8 @@ Clear the buffer before reading the next chunk, or reserve space to keep the pre
 
 ```
 pub type BoundedReadError = ReadError(Error) | TooLarge(u64)
-pub fn file.read_bounded(d: Dir, mut out: Bytes, p: String, max_bytes: u64) -> Result[(), BoundedReadError] waits
-pub fn file.read_string_bounded(d: Dir, mut out: String, p: String, max_bytes: u64) -> Result[(), BoundedReadError] waits
+pub fn file.read_bounded(d: Dir, mut out: Bytes, p: String, max_bytes: u64) -> Result[(), BoundedReadError]
+pub fn file.read_string_bounded(d: Dir, mut out: String, p: String, max_bytes: u64) -> Result[(), BoundedReadError]
 ```
 
 The readers append to `out` and reserve the open regular file’s reported size first when it
@@ -78,10 +78,10 @@ created. A cancellation at delivery closes the handle and may leave the file cre
 ## Positioned I/O
 
 ```
-pub fn host.read_at(mut f: HostFile, at: u64, mut buf: Bytes) -> Result[u64, IoError] waits
-pub fn host.write_at(mut f: HostFile, at: u64, b: Bytes) -> Result[(), WriteError] waits
-pub fn file.read_at(mut f: HostFile, at: u64, mut buf: Bytes) -> Result[u64, IoError] waits
-pub fn file.write_at(mut f: HostFile, at: u64, data: Bytes) -> Result[(), WriteError] waits
+pub fn host.read_at(mut f: HostFile, at: u64, mut buf: Bytes) -> Result[u64, IoError]
+pub fn host.write_at(mut f: HostFile, at: u64, b: Bytes) -> Result[(), WriteError]
+pub fn file.read_at(mut f: HostFile, at: u64, mut buf: Bytes) -> Result[u64, IoError]
+pub fn file.write_at(mut f: HostFile, at: u64, data: Bytes) -> Result[(), WriteError]
 ```
 
 `read_at` reads from offset `at` and `write_at` writes at offset `at` (`pread` and
@@ -115,8 +115,8 @@ Neither moves the file's position.
 ```
 pub opaque resource type Lock: send
 pub type LockError = Held(HostFile) | Io(IoError, HostFile) | Capacity(Capacity, HostFile)
-pub fn file.try_lock(take f: HostFile) -> Result[Lock, LockError] waits
-pub fn file.unlock(take l: Lock) -> Result[HostFile, (IoError, HostFile)] waits
+pub fn file.try_lock(take f: HostFile) -> Result[Lock, LockError]
+pub fn file.unlock(take l: Lock) -> Result[HostFile, (IoError, HostFile)]
 ```
 
 `file.try_lock(take f)` acquires an exclusive non-blocking lock (`host.try_lock`) and
@@ -129,8 +129,8 @@ returns `f` still open (or `Error((e, f))` on an unlock failure), ending `l` onc
 ## Replace
 
 ```
-pub fn host.mkstemp(d: Dir, mut name: String) -> Result[HostFile, IoError] waits
-pub fn file.create_temp(d: Dir, mut name: String) -> Result[HostFile, IoError] waits
+pub fn host.mkstemp(d: Dir, mut name: String) -> Result[HostFile, IoError]
+pub fn file.create_temp(d: Dir, mut name: String) -> Result[HostFile, IoError]
 pub type ReplaceError = NotReplaced(IoError) | Unsynced(IoError)
 pub type ReplaceSync = NoSync | FileOnly | FileAndDir
 pub fn file.replace_with(
@@ -138,8 +138,8 @@ pub fn file.replace_with(
     name: String,
     data: Bytes,
     sync: ReplaceSync,
-) -> Result[(), failure.Failure[ReplaceError]] waits
-pub fn file.replace(d: Dir, name: String, data: Bytes) -> Result[(), failure.Failure[ReplaceError]] waits
+) -> Result[(), failure.Failure[ReplaceError]]
+pub fn file.replace(d: Dir, name: String, data: Bytes) -> Result[(), failure.Failure[ReplaceError]]
 ```
 
 `file.replace_with` makes the replacement atomic to readers in every mode. `NoSync` writes the
@@ -261,12 +261,12 @@ sync, and crash one image both ways.
 
 ## Deferred opens
 
-```hirsel
+```hirsel signatures std/file
 pub opaque resource type PendingOpen: send
 pub type PendingOpenError = Invalid(host.NameError) | Capacity(Capacity, Dir, host.RawPath, OpenMode)
-pub fn file.pending_open(d: Dir, p: String, mode: OpenMode) -> Result[PendingOpen, PendingOpenError]
-pub fn file.pending_open_raw(d: Dir, take p: host.RawPath, mode: OpenMode) -> Result[PendingOpen, PendingOpenError]
-pub fn file.open_pending(take p: PendingOpen) -> Result[HostFile, IoError] waits
+pub fn pending_open(d: Dir, p: String, mode: OpenMode) -> Result[PendingOpen, PendingOpenError]
+pub fn pending_open_raw(d: Dir, take path: host.RawPath, mode: OpenMode) -> Result[PendingOpen, PendingOpenError]
+pub fn open_pending(take p: PendingOpen) -> Result[HostFile, IoError]
 ```
 
 `pending_open` validates `p` with `host.raw_path` before it allocates anything or

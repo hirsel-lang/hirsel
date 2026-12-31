@@ -39,7 +39,7 @@ and at least one acceptance flip per rule:
 
 - `match_exhaustiveness_skip` (`patterns.hirsel`, `match_expr`): skips match exhaustiveness refusal.
 - `noalloc_allocation_bypass` (`check.hirsel`, `no_alloc`): skips `LANG-8` allocation refusal inside `noalloc`.
-- `waits_effect_bypass` (`check_call.hirsel`, `call_with`): skips `waits` effect propagation check on calls.
+- `waits_effect_bypass` (`check_call.hirsel`, `call_with`): skips the suspension check on calls.
 - `region_outlives_bypass` (`check_region.hirsel`, `check_outlives`): skips `MEM-6` region outlives checks.
 - `mut_anchor_escape_bypass` (`check_block.hirsel`, `install_view`): skips `OWN-11` unanchored mutable-parameter view escape check.
 - `authority_grant_bypass` (`check_authority.hirsel`, `judge_authority`): skips `CAP-1`/`CAP-10` ungranted capability refusal.

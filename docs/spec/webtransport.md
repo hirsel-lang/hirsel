@@ -105,8 +105,8 @@ pub fn dropped_datagrams(w: Endpoint) -> u64 noalloc
 pub opaque type BrowserIdentity: send
 pub type CertificateError = Lifetime | Rotation | Key(KeyError) | Certificate(std.x509_build.BuildError) | State | Quic(quic.QuicError) | Kept(std.rotate.Kept)
 pub fn browser_identity(w: Endpoint, r: Random, serial: u64, name: String, not_before: std.time.Timestamp, not_after: std.time.Timestamp) -> Result[BrowserIdentity, CertificateError]
-pub fn browser_server(mut w: Endpoint, r: Random, now: std.time.Timestamp, take config: quic.EndpointConfig, take current: BrowserIdentity, take next: BrowserIdentity) -> Result[quic.Endpoint, CertificateError] waits
-pub fn rotate(mut w: Endpoint, mut e: quic.Endpoint, r: Random, now: std.time.Timestamp, take next: BrowserIdentity) -> Result[(), CertificateError] waits
+pub fn browser_server(mut w: Endpoint, r: Random, now: std.time.Timestamp, take config: quic.EndpointConfig, take current: BrowserIdentity, take next: BrowserIdentity) -> Result[quic.Endpoint, CertificateError]
+pub fn rotate(mut w: Endpoint, mut e: quic.Endpoint, r: Random, now: std.time.Timestamp, take next: BrowserIdentity) -> Result[(), CertificateError]
 pub fn certificate_rotation_at(w: Endpoint) -> Option[i64]
 pub fn certificate_hashes(w: Endpoint) -> List[quic.handshake.Pin]
 ```

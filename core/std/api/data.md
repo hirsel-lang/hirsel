@@ -10,7 +10,7 @@ Unknown labels within a record appear in key order. Other field checks follow de
 
 Task byte and step bounds apply to decoding. A failed admission raises `Capacity`. A step refusal reaches the current step bound. Both release the decoder's scratch space and any partially constructed result.
 
-A type declares one validator with `@validate(function)`. The function is in the declaring module and has the signature `fn(value: T, mut check: data.Check[T])`, with no result and no `waits`. `data.Check[T]` is the scoped issue sink of one invocation. Only the reader makes one.
+A type declares one validator with `@validate(function)`. The function is in the declaring module and has the signature `fn(value: T, mut check: data.Check[T]) nowait`. The checker infers the effect from its body. `data.Check[T]` is the scoped issue sink of one invocation. Only the reader makes one.
 
 `data.path(value, "field.inner")` names a place below the value under validation: dot-separated field names, a case name followed by a payload field name or slot, or a tuple slot. An option is entered without a step and the empty selector names the value itself. `data.path_at(value, "hosts.[].low", i)` fills the one `[]` step with the ordinal of a list element or map entry, in document order. The compiler checks each literal selector against `T`, so a renamed field fails the schema. A `data.Place[T]` borrows the value, so it lives no longer than the invocation, and only a place of `T` files an issue in a `data.Check[T]`.
 

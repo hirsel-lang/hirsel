@@ -700,7 +700,7 @@ fn pose_at(n: u64) -> Pose {
     Pose(tick: n)
 }
 
-fn publish(mut room: runner.room_client.Membership[Pose, Note], origin_ns: u64, period_ns: u64) -> Result[(), runner.room_client.RoomError] waits {
+fn publish(mut room: runner.room_client.Membership[Pose, Note], origin_ns: u64, period_ns: u64) -> Result[(), runner.room_client.RoomError] {
     runner.room_client.tick_at(mut room, origin_ns, period_ns)
     loop {
         let n = runner.room_client.wait_tick(mut room)

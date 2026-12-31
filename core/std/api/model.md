@@ -20,17 +20,17 @@ Drop and duplicate can be modeled as additional actions. `grounded` and every
 pub type Model[S: key, A] {
     init: List[S],
     start: A,
-    actions: own fn(S, mut List[A]),
-    step: own fn(S, A) -> S,
-    done: own fn(S) -> bool,
+    actions: own fn(S, mut List[A]) nowait,
+    step: own fn(S, A) -> S nowait,
+    done: own fn(S) -> bool nowait,
     always: List[Always[S, A]],
     sometimes: List[Sometimes[S]],
     sometimes_step: List[SometimesStep[S, A]],
-    show: own fn(A, mut String)
+    show: own fn(A, mut String) nowait
 }
-pub type Always[S: key, A] { label: String, holds: own fn(S, A, S) -> bool }
-pub type Sometimes[S: key] { label: String, holds: own fn(S) -> bool }
-pub type SometimesStep[S: key, A] { label: String, holds: own fn(S, A, S) -> bool }
+pub type Always[S: key, A] { label: String, holds: own fn(S, A, S) -> bool nowait }
+pub type Sometimes[S: key] { label: String, holds: own fn(S) -> bool nowait }
+pub type SometimesStep[S: key, A] { label: String, holds: own fn(S, A, S) -> bool nowait }
 pub type Bounds { depth: u64, states: u64, step_steps: u64, step_bytes: u64 }
 ```
 
@@ -283,9 +283,9 @@ one hit, including repeated traversals of an edge. Compare the returned labels w
 
 ```hirsel
 pub type LeadsTo[S: key, A, C: key] {
-    premise: own fn(S) -> bool,
-    goal: own fn(S) -> bool,
-    fair_class: own fn(A) -> Option[C]
+    premise: own fn(S) -> bool nowait,
+    goal: own fn(S) -> bool nowait,
+    fair_class: own fn(A) -> Option[C] nowait
 }
 pub type LivenessTrace[A] { initial: u64, prefix: List[A], trigger: u64, cycle: List[A] }
 pub type Liveness[A] = Satisfied | Inconclusive(Limit) | LivenessViolated(LivenessTrace[A]) | LivenessHandler(String, String)
@@ -393,9 +393,9 @@ the model, and the bag does not imply it.
 
 ```hirsel
 pub type Boundary[S: key, A, L: key, O: key] {
-    label: own fn(A) -> L,
-    observe: own fn(S, A, S) -> Option[O],
-    show: own fn(L, O, mut String)
+    label: own fn(A) -> L nowait,
+    observe: own fn(S, A, S) -> Option[O] nowait,
+    show: own fn(L, O, mut String) nowait
 }
 pub type Seen[L: key, O: key] { hint: L, seen: O }
 pub type Reason[L: key] = NoTransition | HintMismatch(L)
@@ -478,16 +478,16 @@ pub bound DriveValue = key + inert + send
 pub type StepResult[O: DriveValue]: key + send = Applied(O) | Refused
 pub type DriveSut[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue] {
     tasks: Tasks,
-    reset: fn(mut C, S) waits,
-    apply: fn(mut C, I) -> StepResult[O] waits,
-    project: fn(C) -> S,
-    inputs: fn(S, mut List[I]),
-    input_of: fn(A) -> I,
-    observe: fn(S, A, S) -> Option[O]
+    reset: fn(mut C, S),
+    apply: fn(mut C, I) -> StepResult[O],
+    project: fn(C) -> S nowait,
+    inputs: fn(S, mut List[I]) nowait,
+    input_of: fn(A) -> I nowait,
+    observe: fn(S, A, S) -> Option[O] nowait
 }
 pub type DriveSnapshot[C: send, K: DriveValue] {
-    save: fn(C) -> K,
-    restore: fn(mut C, K)
+    save: fn(C) -> K nowait,
+    restore: fn(mut C, K) nowait
 }
 pub type DriveBounds {
     model: Bounds,
@@ -655,9 +655,9 @@ Closure covers the modeled schedules and request domain only.
 ```hirsel
 pub type Monitor[S: key, A, M: key + plain] {
     label: String,
-    start: own fn(S) -> M,
-    step: own fn(M, S, A, S) -> M,
-    bad: own fn(M) -> bool
+    start: own fn(S) -> M nowait,
+    step: own fn(M, S, A, S) -> M nowait,
+    bad: own fn(M) -> bool nowait
 }
 pub type Cut: key = LastSeen | Settled
 pub type Explained: key { path: Path, broke: Option[u64] }

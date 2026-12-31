@@ -21,6 +21,8 @@ pub type Session {
     recording: Recording,
     captured: CapturedRuns,
     entries: List[CachedBody],
+    // Only a body whose inferred callback changed needs its earlier proof.
+    preliminary: Map[String, CachedBody],
     index: Map[String, u64],
     revision: u64,
     lookup_context: Option[Digest],
@@ -130,6 +132,7 @@ pub fn session() -> Session {
         recording: no_recording(),
         captured: no_capture(),
         entries: ir.empty_list(),
+        preliminary: map.new(),
         index: map.new(),
         revision: 0,
         lookup_context: None,
@@ -227,6 +230,7 @@ pub fn withhold_body(mut s: Session, at: u64) -> bool {
     }
     let old = replace(mut s.entries, ir.empty_list())
     let name = ir.dup(old[at].key.name)
+    let _ = map.remove(mut s.preliminary, name)
     s.index = map.new()
     for i in 0u64 .. list.len(old) {
         if i == at {
@@ -302,7 +306,6 @@ pub type SavedPat: codec {
 // Within one read, instantiation appends syntax and interned types. Existing
 // function rows keep their source, owner, anchors and type ID meanings.
 type RoundKey {
-    lent: bool,
     standard_codec: bool,
     signature: Signature,
     external: Digest,
@@ -317,14 +320,12 @@ fn compute_body_key(
     c: Ctx,
     mut idx: RevIndex,
     i: u64,
-    entry: Option[u32],
     mut work: LookupWork,
     same_bindings: bool,
     mut prior: Option[BodyNodes],
 ) -> BodyKey {
     let f = m.functions[i]
     let name = ir.dup(idx.fn_names[i])
-    let lent = waits_as_entry(m, c, i, entry)
     let sig = view c.signatures[i]
     let external = ext_fn_sig_hash(m, c, mut idx, ir.narrow(i))
     let mut scratch: Bytes = list.with_capacity(128)
@@ -332,8 +333,7 @@ fn compute_body_key(
     hash_contract(mut scratch, m, f, function_scope(m, c, i), true)
     let self_sig_hash = digest_bytes(scratch)
     if let Some(old) = view work.keys[i] {
-        if old.lent == lent
-            && old.standard_codec == c.standard_codec
+        if old.standard_codec == c.standard_codec
             && old.external == external
             && old.local_signature == self_sig_hash
             && old.signature.result == sig.result
@@ -352,7 +352,7 @@ fn compute_body_key(
         }
     }
     work.built += 1
-    let env_hash = body_environment(m, c, mut idx, i, lent)
+    let env_hash = unit_environment(m, c, mut idx, f.unit)
 
     let body_hash = if let Some(old) = view work.keys[i] {
         old.structure
@@ -373,7 +373,6 @@ fn compute_body_key(
     put_digest(mut scratch, self_sig_hash)
     put_digest(mut scratch, body_hash)
     put_u32(mut scratch, f.unit)
-    put_bool(mut scratch, lent)
     put_bool(mut scratch, c.standard_codec)
     let keep = same_bindings && option.is_none(view prior)
     let mut nodes = if keep {
@@ -400,7 +399,6 @@ fn compute_body_key(
     work.keys[
         i
     ] = Some(RoundKey(
-        lent: lent,
         standard_codec: c.standard_codec,
         signature: ir.dup(sig),
         external: external,
@@ -845,7 +843,6 @@ fn collect_body(
     m: source.syntax.Module,
     mut c: Ctx,
     i: u64,
-    entry: Option[u32],
     keep: bool,
 ) -> Result[(bool, ItemResult), Refusal] {
     let start = cursor_of(c.item)
@@ -861,7 +858,7 @@ fn collect_body(
     }
     let seeds = list.len(c.waits.seeds)
     let uses = list.len(c.waits.uses)
-    let out = inspect_alone(m, mut c, i, entry)
+    let out = inspect_alone(m, mut c, i)
     c.item.collecting = false
     c.item.tracing = false
     let (good, facts) = out?
@@ -1503,6 +1500,7 @@ fn save_waits(
             }
             if next >= end
                 || graph.uses[next].1 == NONE
+                || int.widen(graph.uses[next].0) >= list.len(idx.fn_names)
                 || idx.fn_names[int.widen(graph.uses[next].0)] != name {
                 matches = false
                 break
@@ -1513,7 +1511,7 @@ fn save_waits(
             return OrdinaryCalls
         }
     }
-    let mut uses: List[(String, Option[bool])] = list.with_capacity(end - start)
+    let mut uses: List[(WaitTarget, Option[bool])] = list.with_capacity(end - start)
     for k in start .. end {
         let (target, caller) = graph.uses[k]
         let observed = if caller == NONE {
@@ -1521,7 +1519,16 @@ fn save_waits(
         } else {
             None
         }
-        ir.push(mut uses, (ir.dup(idx.fn_names[int.widen(target)]), observed))
+        let row: u64 = int.widen(target)
+        let functions = list.len(idx.fn_names)
+        let name = if row < functions {
+            CalledName(ir.dup(idx.fn_names[row]))
+        } else if row - functions < list.len(idx.rec_names) {
+            FinalizedName(ir.dup(idx.rec_names[row - functions]))
+        } else {
+            TaskCleanup
+        }
+        ir.push(mut uses, (take name, observed))
     }
     WaitInputs(seed: seed, uses: take uses)
 }
@@ -1531,23 +1538,72 @@ fn restore_waits(mut graph: WaitGraph, i: u64, idx: RevIndex, saved: SavedWaits)
         return true
     }
     let start = list.len(graph.uses)
+    let watched = list.len(graph.watchers)
+    let functions = ir.narrow::[u64, u32](list.len(idx.fn_names))
+    let tasks = functions + ir.narrow::[u64, u32](list.len(idx.rec_names))
     for (name, check_type) in view uses {
-        let Some(target) = name_index(idx.fn_by_name, name) else {
+        let row = match view name {
+            CalledName(f) => name_index(idx.fn_by_name, f),
+            FinalizedName(r) => match name_index(idx.rec_by_name, r) {
+                Some(index) => Some(functions + index),
+                None => None,
+            },
+            TaskCleanup => Some(tasks),
+        }
+        let Some(target) = row else {
+            ir.truncate(mut graph.watchers, watched)
             ir.truncate(mut graph.uses, start)
             return false
         }
+        if target == tasks {
+            graph.cleanup.task = true
+        }
         if let Some(expected) = check_type {
             if inferred_wait(graph, target) != expected {
+                ir.truncate(mut graph.watchers, watched)
                 ir.truncate(mut graph.uses, start)
                 return false
             }
             ir.push(mut graph.uses, (target, NONE))
+            if target < functions {
+                ir.push(mut graph.watchers, (target, ir.narrow(i)))
+            }
         } else {
             ir.push(mut graph.uses, (target, ir.narrow(i)))
         }
     }
     if seed {
         ir.push(mut graph.seeds, ir.narrow(i))
+    }
+    true
+}
+
+fn needs_inferred_wait(saved: SavedWaits) -> bool {
+    if let WaitInputs(uses: uses, ..) = view saved {
+        for (name, expected) in view uses {
+            if let CalledName(..) = view name && expected == Some(true) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn fits_known_waits(graph: WaitGraph, idx: RevIndex, saved: SavedWaits) -> bool {
+    if let WaitInputs(uses: uses, ..) = view saved {
+        for (name, check_type) in view uses {
+            if let Some(expected) = check_type {
+                let CalledName(f) = view name else {
+                    continue
+                }
+                let Some(target) = name_index(idx.fn_by_name, f) else {
+                    return false
+                }
+                if inferred_wait(graph, target) != expected {
+                    return false
+                }
+            }
+        }
     }
     true
 }
@@ -1559,6 +1615,7 @@ fn replay_body(
     i: u64,
     nodes: BodyNodes,
     cached: CachedBody,
+    first_visit: u64,
     local_base: u64,
     named: bool,
     mut asked: u64,
@@ -1580,7 +1637,7 @@ fn replay_body(
         nodes.first_token,
         remapped,
         cached.generic_reqs,
-        cached.visits,
+        ir.slice_list(cached.visits, first_visit, list.len(cached.visits)),
     )? else {
         return Ok(false)
     }
@@ -1604,6 +1661,21 @@ fn replay_body(
         return Ok(false)
     }
     if requested(c) && list.is_empty(nodes.formats) {
+        // A settled body need not restore its columns in a discovery round.
+        // Its calls still participate in the first inference.
+        if c.waits.collect && list.is_empty(c.waits.known) {
+            if let OrdinaryCalls = view cached.waits {
+                for e in view cached.exprs {
+                    if let FunctionTarget(name) = view e.target && e.kind == FUNCTION {
+                        if let Some(target) = name_index(idx.fn_by_name, name) {
+                            ir.push(mut c.waits.uses, (target, ir.narrow(i)))
+                        }
+                    }
+                }
+            } else {
+                let _ = restore_waits(mut c.waits, i, idx, cached.waits)
+            }
+        }
         return Ok(true)
     }
     let encoded = list.len(c.statics) + list.len(cached.statics)
@@ -1830,7 +1902,7 @@ fn commit_session(
     refreshed: List[(u64, BodyKey)],
     inspect: bool,
     promoted: List[(String, u64, BodyKey)],
-    visits: List[List[List[(u32, u32)]]],
+    mut work: LookupWork,
     withheld: Map[String, bool],
 ) {
     let renewed = s.lookup_context != Some(bindings)
@@ -1848,14 +1920,15 @@ fn commit_session(
             continue
         }
         let at = captures[i].fn_index
-        let asked: List[List[(u32, u32)]] = if at < list.len(visits) {
-            ir.dup(visits[at])
+        let asked: List[List[(u32, u32)]] = if at < list.len(work.visits) {
+            ir.dup(work.visits[at])
         } else {
             ir.empty_list()
         }
         if let Some(
             take entry,
         ) = capture_body(m, c, mut idx, captures[i], Some(m.functions[at].unit), declared, asked) {
+            remember_callback_visit(mut s, mut work, entry)
             index_name(mut captured_map, ir.dup(entry.key.name), list.len(built))
             ir.push(mut built, Some(take entry))
         }
@@ -1995,6 +2068,15 @@ fn commit_session(
     }
     s.entries = take kept
     s.index = take next_index
+    let mut gone: List[String] = []
+    for (name, _) in view s.preliminary {
+        if !map.contains(s.index, name) {
+            ir.push(mut gone, ir.dup(name))
+        }
+    }
+    for name in gone {
+        let _ = map.remove(mut s.preliminary, name)
+    }
     if renewed {
         forget_lookups(mut s, withheld)
     }
@@ -2224,6 +2306,7 @@ fn unwind_body(mut c: Ctx, frozen: u64) {
         c.alias_state[i] = 0
     }
     c.body.arg = NONE
+    c.body.callback_arm = NONE
     c.body.operators = 0
     c.body.view_initializer = NONE
     c.body.equality = (NONE, NONE)
@@ -2418,8 +2501,10 @@ type LookupWork {
     // What each function asked `instance_of` in each visit, as instance rows.
     visits: List[List[List[(u32, u32)]]],
     revisited: List[bool],
+    // Candidate proofs from this revision, before callback effects were inferred.
+    preliminary: Map[String, CachedBody],
     // Whether an earlier round accepted the open body of each generic function.
-    opened: List[bool]
+    opened: OpenBodies
 }
 
 // A resident watch needs every independent finding and reusable bodies.
@@ -2606,6 +2691,7 @@ fn round_with_session(
     purpose: CheckPurpose,
     mut settled: List[bool],
     mut rev_idx: RevIndex,
+    mut single: Option[source.syntax.Bases],
 ) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
     let inspect = inspects_written(purpose) || purpose == InspectAside || purpose == RefusalCase
     let one_shot = purpose == RefusalCase || purpose == OneShotFailFast
@@ -2731,7 +2817,9 @@ fn round_with_session(
                 }
                 if !settled {
                     compile_stats.enter(mut s.stats.sections)
-                    s.recording.bound = bound_headers(m, c, headers, s.recording, rev_idx)
+                    s.recording.bound = bound_headers(
+                        m, c, work.opened, headers, s.recording, rev_idx,
+                    )
                     compile_stats.leave(mut s.stats.sections, "header_bind")
                 }
             }
@@ -2791,8 +2879,22 @@ fn round_with_session(
     }
     if stable {
         open_bodies(m, mut c, mut work.opened)?
-        c.waits.collect = complete
+        if !complete && option.is_some(single) {
+            finish_discovery(m, mut c, mut headers, false, None)
+            return Ok((entry, [], unread_round(s, work)))
+        }
+        c.waits.collect = complete || !one_shot
+        c.waits.discovery = !complete
     }
+    // More cached bodies than the original functions and one copy suggest
+    // a larger batch. This hint never decides which copies to make.
+    let tentative = s.recording.mode == Resident
+        && work.rounds == 1
+        && list.len(s.entries) <= list.len(m.functions) + 1
+        && !s.recording.templates.spent
+        && !requested(c)
+        && list.is_empty(c.item.inspection.refusals)
+        && !declares_generics(m, c)
     let numbered = reused_count > 0 && !list.is_empty(s.recording.deferred)
     if one_shot && stable && !numbered {
         if let Some(
@@ -2801,7 +2903,6 @@ fn round_with_session(
             mut s.recording,
             m,
             mut c,
-            entry,
             complete,
             inspect,
             rev_idx,
@@ -2827,6 +2928,12 @@ fn round_with_session(
                 list.len(m.functions)
             }
         ) {
+        if i > 0 && c.generic.pending && pause_discovery(m, c, tentative, mut single) {
+            break
+        }
+        if i == c.generic.functions && finish_callback_batch(m, mut c, mut single) {
+            break
+        }
         let f = m.functions[i]
         if !one_shot && i == list.len(bodies) {
             ir.push(mut bodies, None);
@@ -2871,7 +2978,6 @@ fn round_with_session(
                 mut c,
                 mut rev_idx,
                 i,
-                entry,
                 complete,
                 s.recording,
                 work,
@@ -2902,7 +3008,6 @@ fn round_with_session(
             c,
             mut rev_idx,
             i,
-            entry,
             mut work,
             same_bindings,
             mut prior,
@@ -2951,6 +3056,7 @@ fn round_with_session(
                     mut rev_idx,
                     nodes,
                     s.history[hi],
+                    s.preliminary,
                     base,
                     i,
                     mut work,
@@ -2985,6 +3091,7 @@ fn round_with_session(
                     mut rev_idx,
                     nodes,
                     s.entries[slot],
+                    s.preliminary,
                     base,
                     i,
                     mut work,
@@ -3037,7 +3144,7 @@ fn round_with_session(
             continue
         }
         checked_count += 1
-        let outcome = collect_body(m, mut c, i, entry, true)
+        let outcome = collect_body(m, mut c, i, true)
         compile_stats.spent(mut s.stats, compile_stats.BODY_CHECK, 1, 0)
         let (good, take result) = outcome?
         end_visit(mut c, mut work, i)
@@ -3064,9 +3171,25 @@ fn round_with_session(
     if !par_done {
         compile_stats.lap_alone(mut s.stats, compile_stats.BODIES, checked_count + reused_count)
     }
-    if c.waits.collect && !requested(c) {
+    if option.is_some(single) && retry_batch(c, false) {
+        return Ok((entry, [], unread_round(s, work)))
+    }
+    if !one_shot
+        && option.is_none(single)
+        && c.waits.collect
+        && list.is_empty(c.waits.known)
+        && !list.is_empty(c.waits.watchers) {
+        keep_callback_visits(m, c, mut rev_idx, mut work, settled, captures)
+    }
+    if complete && c.waits.collect && !requested(c) {
+        single = None
+        let inferred = infer_waits(mut m, mut c, work.opened, inspect, mut s.stats)
         c.waits.collect = false
-        let inferred = infer_waits(mut m, mut c.waits, inspect, mut s.stats)
+        // The provisional proof predates move checking. It can supply effects
+        // and requests here, but can never replace the final checked body.
+        let retry = c.waits.preliminary && !c.waits.again && result.is_ok(inferred) && !requested(c)
+        c.waits.preliminary = retry
+        c.waits.again = c.waits.again || retry
         if c.waits.again {
             return Ok((entry, [], unread_round(s, work)))
         }
@@ -3077,7 +3200,7 @@ fn round_with_session(
             }
             for i in 0u64 .. list.len(c.waits.refused) {
                 if c.waits.refused[i] {
-                    let r = user_site_refusal(m, c, i, nowait_refusal(m, i))
+                    let r = user_site_refusal(m, c, i, nowait_refusal(m, c, i, NoWaitSite))
                     ir.push(mut c.item.inspection.refusals, (FunctionItem(i), take r))
                     ir.push(mut c.item.inspection.partial, i)
                     skip_moves[i] = true
@@ -3122,6 +3245,7 @@ fn round_with_session(
     // The solver's stage holds nothing but the solver.
     compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
     if complete && !requested(c) && s.recording.reads != StartOver {
+        skip_cleanup_moves(m, c, mut skip_moves)
         let mut moved = 0u64
         let solved = if s.stats.enabled && !par_moves_done {
             compile_stats.stage_count(s.stats, compile_stats.OWNERSHIP)
@@ -3137,7 +3261,7 @@ fn round_with_session(
                     && !skip_moves[i] {
                     moved += 1
                     let end: u64 = if i + 1 == list.len(local_base) {
-                        list.len(c.item.local_ty)
+                        locals_end(c, 0)
                     } else {
                         int.widen(local_base[i + 1])
                     }
@@ -3370,7 +3494,7 @@ fn round_with_session(
                             refreshed,
                             inspect,
                             promoted,
-                            work.visits,
+                            mut work,
                             withheld,
                         )
                     }
@@ -3433,7 +3557,7 @@ fn round_with_session(
                         refreshed,
                         inspect,
                         promoted,
-                        work.visits,
+                        mut work,
                         withheld,
                     )
                 }
@@ -3659,13 +3783,14 @@ fn check_session_product(
     if selected != None || purpose != FailFast && purpose != OneShotFailFast {
         check_declarations(m)?
     }
+    let tasks = sim_task_rows(m, selected, s.recipe, mut s.stats)?
     payload_anchors(mut m, mut s.rewritten.moved)
     source.syntax.place_ascriptions(mut m)
     env_types(mut m)?
     s.rewritten.named.1 = list.len(m.sums)
     schema_variants(mut m, mut s.rewritten.schemas)?
     prepare_structures(mut m)?
-    let selected = prepare_rule_wrappers(mut m, selected)
+    let selected = prepare_rule_wrappers(mut m, selected, tasks)
     let schemas = ir.dup(s.rewritten.schemas)
     schema_paths(m, schemas)?
     compile_stats.lap(
@@ -3676,6 +3801,7 @@ fn check_session_product(
     let own = (list.len(m.functions), list.len(m.records), list.len(m.sums))
     let mut r = first_round()
     let mut known_waits: List[bool] = []
+    let mut pending_waits = no_waits()
     // Instantiation only appends syntax. Node IDs survive these rounds,
     // but never another read, even when every body replays.
     let mut bodies: List[Option[BodyNodes]] = ir.empty_list()
@@ -3702,13 +3828,22 @@ fn check_session_product(
     let discover_copies = records_proofs(s.recording)
         && s.recording.previous.checked_pages.count > list.len(m.functions)
         && outline_differs(s.recording.next, s.recording.previous) == None
+    let mut single: Option[source.syntax.Bases] = None
+    let mut retry = false
     loop {
-        if replace(mut s.recording.templates.over, false) {
-            compile_stats.read_again(mut s.stats.sections, "templates")
+        if replace(mut s.recording.templates.over, false) || retry {
+            let why = if replace(mut retry, false) {
+                "callback_batch"
+            } else {
+                "templates"
+            }
+            compile_stats.read_again(mut s.stats.sections, why)
+            single = None
             source.syntax.cut(mut m, written)
             ir.truncate(mut m.source, written_bytes)
             r = first_round()
             ir.clear(mut known_waits)
+            pending_waits = no_waits()
             ir.clear(mut bodies)
             s.recording.names = Unnamed
             s.recording.templates = no_templates()
@@ -3747,13 +3882,30 @@ fn check_session_product(
             purpose,
             mut r.settled,
             mut r.idx,
+            mut single,
         )
+        if option.is_some(single) && retry_batch(c, result.is_err(outcome)) {
+            retry = true
+            continue
+        }
         known_waits = replace(mut c.waits.known, [])
+        let explore = result.is_ok(outcome)
+            && option.is_none(single)
+            && !s.recording.templates.over
+            && collect_discovered(
+                mut m,
+                c,
+                r.work.opened,
+                mut pending_waits,
+                mut r.settled,
+                complete,
+                mut known_waits,
+            )
         if c.waits.again
             || s.recording.templates.over
             || s.recording.reads == StartOver
             || requested(c) {
-            if c.waits.again {
+            if c.waits.again && list.len(known_waits) < list.len(m.functions) {
                 ir.fill(mut known_waits, list.len(m.functions) - list.len(known_waits), false)
             }
             for i in c.waits.raised {
@@ -3773,6 +3925,15 @@ fn check_session_product(
             return Ok((take none, unread_round(s, r.work)))
         }
         rechecked = entered_count(c.entered)
+        if c.waits.preliminary && c.waits.again && r.work.rounds == 1 {
+            // With no new copies and no inferred change, a fresh check would
+            // keep the original header type numbers. Start from those same
+            // headers now that we know the callback became quiet.
+            r = first_round()
+            r.entered = replace(mut c.entered, [])
+            ir.clear(mut bodies)
+            continue
+        }
         // The checks of one command are told apart by these names. A build has one check.
         let named = s.stats.enabled || purpose == RefusalCase || inspects_written(purpose)
         // The bodies left unread did not suffice, so the next round reads every one.
@@ -3785,10 +3946,10 @@ fn check_session_product(
         let refused = discover_copies && purpose == OneShotFailFast && result.is_err(outcome)
         let settle = again
             || c.waits.again && result.is_ok(outcome)
-            || !requested(c) && !complete && !refused
+            || !requested(c) && !complete && !refused && !explore
         if settle {
             ir.clear(mut r.settled)
-        } else if !requested(c) {
+        } else if !requested(c) && !explore {
             if named {
                 name_bodies(m, c, r.idx.fn_names, mut s.stats)
             }
@@ -3921,7 +4082,7 @@ fn check_session_product(
             compile_stats.lap(mut s.stats, compile_stats.FINISH, list.len(m.functions))
             checked.stats = replace(mut s.stats, compile_stats.no_check_stats())
             return Ok((Accepted(take checked), diag))
-        } else {
+        } else if requested(c) {
             let made = instantiate(mut m, mut c.generic.instances, c.tys)
             if result.is_err(made) && !list.is_empty(s.recording.templates.waiting) {
                 s.recording.templates.over = true

@@ -144,13 +144,13 @@ channel operations, it is unavailable on freestanding Compute, including wasm32.
 
 ### CONC-5: send and receive
 
-`channel.send(tx, take x) -> Result[(), Closed[T]] waits` waits while the queue is full, then
+`channel.send(tx, take x) -> Result[(), Closed[T]]` waits while the queue is full, then
 publishes `x`; after publication the queue owns `x`. If the channel is closed the error
 owns `x`. `send` is a cancellation point: cancellation observed before publication is a
 failure, and the sender's cleanup drops `x` ([T7.2, T7.3](ownership.md#own-26-the-transition-table)).
 `channel.try_send(tx, take x) -> Result[(), SendError[T]]` never waits and returns
 `Full(x)` or `Closed(x)`; its decision is an event (CONC-10).
-`channel.receive(rx) -> Result[T, Closed[()]] waits` waits for an item and is a cancellation
+`channel.receive(rx) -> Result[T, Closed[()]]` waits for an item and is a cancellation
 point; it returns `Closed` once the channel is closed and empty.
 `channel.try_receive(rx) -> Result[T, ReceiveError]`, where `type ReceiveError = Empty |
 Closed`, never waits and is not a cancellation point: it delivers the front item as
@@ -159,7 +159,7 @@ and `Empty` while a sender remains. Its decision is an event (CONC-10), so it fi
 exactly when one was published before it in the event order and not yet taken, and a
 replay decides as recorded.
 
-`channel.receive_until(rx: Receiver[T], until: Until) -> Result[T, ReceiveError] waits`
+`channel.receive_until(rx: Receiver[T], until: Until) -> Result[T, ReceiveError]`
 checks, in order, unshielded cancellation, the front item, closure, then the
 deadline. A queued item wins even when the deadline has passed. An open empty
 queue returns `Empty` if the deadline has passed. A closed empty queue returns
@@ -181,7 +181,7 @@ is its choice ([SEM-8](semantics.md#sem-8-determinism)). The blocks of a sent va
 
 ```hirsel
 type Job: send { id: u64, name: String }
-fn pump(tx: Sender[Job], take jobs: List[Job]) -> Result[(), Closed[Job]] waits {
+fn pump(tx: Sender[Job], take jobs: List[Job]) -> Result[(), Closed[Job]] {
   for take j in jobs { channel.send(tx, take j)? }
   Ok(())
 }
@@ -189,7 +189,7 @@ fn pump(tx: Sender[Job], take jobs: List[Job]) -> Result[(), Closed[Job]] waits 
 
 ### CONC-6: join
 
-`task.join(take h: Task[R]) -> Result[R, JoinError] waits` waits for the child to end, where
+`task.join(take h: Task[R]) -> Result[R, JoinError]` waits for the child to end, where
 `type JoinError = Failed(Causes) | Cancelled(Causes)`, a `Causes` being read by `for`
 ([core](core.md)). The child
 cleans its own state before it ends. `Ok(r)` moves the result to the joiner; `Failed(causes)`
@@ -271,7 +271,7 @@ starting children, cancel the rest and raise the original cause chain.
 remaining children under shield (CONC-8) before control returns to the caller.
 
 ```hirsel
-fn total(tasks: Tasks, take a: List[String]) -> Result[u64, JoinError] waits {
+fn total(tasks: Tasks, take a: List[String]) -> Result[u64, JoinError] {
   let h = match task.try_spawn(tasks, bytes 4096, take a, fn(take w: List[String]) -> u64 { list.len(w) }) {
     Ok(take h) => h, Error((_, take back)) => return Ok(list.len(back)),
   }
@@ -282,9 +282,9 @@ fn total(tasks: Tasks, take a: List[String]) -> Result[u64, JoinError] waits {
 ### CONC-7: Cancellation points
 
 `task.cancel(mut h)` requests cancellation of a child and returns at once. A task observes
-a pending request only at a **cancellation point**: the entry of every core `waits`
+a pending request only at a **cancellation point**: the entry of every waiting core
 operation (`send`, `receive`, `join` and the waiting provider operations of
-[CAP-5](capabilities.md#cap-5-provider-operations)), the entry of every foreign `waits`
+[CAP-5](capabilities.md#cap-5-provider-operations)), the entry of every waiting foreign
 call ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)), each moment such an operation or call
 would wait before its issue, the Wasm checkpoints below and `task.check_cancel()`.
 A foreign release
@@ -312,7 +312,7 @@ only after `reply` returns `Ok(())`.
 Spawn admission, including refused admission and helper starts, leaves cancellation
 pending. So do `set`, `len`, `add`, `try_add`, `remove`, `try_next` and `cancel_all`. Both `next` and
 `join_until` are cancellation points, including with an expired deadline.
-A user function declared `waits` is not itself a cancellation point. A flow operation ends at its closure within the stages' step bounds and observes no cancellation. A task looping over flow operations observes cancellation only where it reaches an explicit cancellation point. Observing a request normally raises the cause `Cancelled`
+Entering a user function adds no cancellation point, even when its body may wait. A flow operation ends at its closure within the stages' step bounds and observes no cancellation. A task looping over flow operations observes cancellation only where it reaches an explicit cancellation point. Observing a request normally raises the cause `Cancelled`
 ([FAIL-2](failure.md#fail-2-causes)), which runs the task's cleanup. `host.wait_until`,
 `exec.wait` and `exec.signal` observe the request by returning a typed `Aborted` error.
 Pure code outside a Wasm callback never observes cancellation. A step bound may
@@ -432,7 +432,7 @@ request, a `try_join` that finds the child running, a `try_unwrap` that returns 
 any later operation of that kind is a poll too. Every event is a point where the scheduler
 may run another task, and every scheduler provider is fair: no task performs unboundedly
 many polls while another runnable task performs no event. A task is waiting only
-inside a `waits` operation at a moment it would wait (CONC-7). A polling task is
+inside a waiting operation at a moment it would wait (CONC-7). A polling task is
 runnable, so the tasks it polls for reach their events. Fairness limits which orders
 the scheduler may choose. A replay follows the recorded order.
 
@@ -555,7 +555,7 @@ was charged to when the flow is cleaned ([MEM-20](budgets.md#mem-20-limit-record
 total above the largest `u64` is refused as a request of that largest value.
 
 **Bodies.** `body` is a `StaticFn` in the **transform fragment**. Its **reach** is the instance set that
-its revision covers ([PROG-9](programs.md#prog-9-code-descriptors)). No instance in the reach is `waits`, no
+its revision covers ([PROG-9](programs.md#prog-9-code-descriptors)). No instance in the reach may wait, no
 expression in it has a type that holds a resource or a capability, and no call in it goes through a
 callable value (`code.callable`, or a parameter, field or local of callable type) other than a closure
 written inside the reach. `flow.stage` refuses any other body, and a body whose reach PROG-9 cannot
@@ -613,7 +613,7 @@ An owner that loops over flow operations checks for cancellation at an explicit 
 fn double(take seen: u64, key: u64, x: u64) -> (u64, Option[u64]) {
   (seen + 1, Some(x * 2))
 }
-fn run() -> Result[u64, Wire] waits {
+fn run() -> Result[u64, Wire] {
   let mut f = flow.new();
   let (s, out): (Sink[u64], Into[u64]) = flow.sink(mut f)?;
   let into = flow.stage(mut f, out, 4, bytes 256, steps 1000, 0, code.describe(double))?;
@@ -796,7 +796,7 @@ standalone executable has one unit and runs it on the initial thread.
 **Lanes and the initial thread.** A pinned foreign interface has a lane
 ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)): one OS thread that carries out every call
 and release of that interface for the whole run. A lane is not a worker and runs no Hirsel
-code. A task that calls a pinned interface parks as it does for any `waits` call, so its
+code. A task that calls a pinned interface parks as it does for any waiting foreign call, so its
 worker runs other tasks and other units while the lane is inside C. A lane with no call
 sleeps until the next call or the end of the run.
 
@@ -879,7 +879,7 @@ as `requested` and 0 as `available`. The connection holds at most `cap` items, a
 ([CONC-15](#conc-15-units)). `conn.client(c)` returns another client of the same connection
 and admits nothing.
 
-`conn.send(c, take x) -> Result[(), Closed[T]] waits` fails with cause `Bounds` when `x`'s
+`conn.send(c, take x) -> Result[(), Closed[T]]` fails with cause `Bounds` when `x`'s
 content charge exceeds `b`. It answers `Closed(x)` once the inbox has been cleaned. The
 connection accepts `x` only while fewer than `cap` items are queued and the room's free bytes
 hold `x`'s content charge; acceptance moves `x` into the connection and refunds its old
@@ -898,7 +898,7 @@ where `send` would fail with `Bounds`. An item returned as `TooLarge` fits no la
 that connection, so sending it again cannot succeed. A refused item keeps its charge where
 it was charged and leaves nothing charged to the connection.
 
-`conn.receive(i) -> Result[T, InboxError] waits`, where `InboxError = Closed |
+`conn.receive(i) -> Result[T, InboxError]`, where `InboxError = Closed |
 Capacity(Capacity)`, takes the item at the front of the queue. It admits the item's content
 charge into the current limit and refunds it to the room; when the limit cannot admit the
 charge, it returns `Capacity` with the requested and available bytes and leaves the item at
@@ -914,7 +914,7 @@ is seen by the inbox's unit. Under `hirsel test --all --sim`, cross-unit connect
 crossing-point scheduler, preserving this clause's per-connection FIFO order while exploring
 arbitrary legal arrival delays across independent connections and senders.
 
-`conn.receive_until(i: Inbox[T], until: Until) -> Result[T, InboxPoll] waits`
+`conn.receive_until(i: Inbox[T], until: Until) -> Result[T, InboxPoll]`
 checks unshielded cancellation, the front item, closure, then the deadline.
 Receiving or refusing the front item uses the same admission and room refund
 rules as `receive`, even after the deadline passes. Only success removes the
@@ -956,7 +956,7 @@ A request that wants a reply carries a client of the asker's own inbox:
 
 ```hirsel
 type Ask: cross { n: u64, reply: Client[u64] }
-fn serve(i: Inbox[Ask]) -> u64 waits {
+fn serve(i: Inbox[Ask]) -> u64 {
   let mut total: u64 = 0
   loop {
     match conn.receive(i) {
@@ -970,7 +970,7 @@ fn serve(i: Inbox[Ask]) -> u64 waits {
   }
   total
 }
-fn ask(c: Client[Ask], n: u64) -> Option[u64] waits {
+fn ask(c: Client[Ask], n: u64) -> Option[u64] {
   let made: Result[(Client[u64], Inbox[u64]), Capacity] = conn.new(1, bytes 0)
   match made {
     Ok((take reply, take back)) => match conn.send(c, Ask(n: n, reply: take reply)) {

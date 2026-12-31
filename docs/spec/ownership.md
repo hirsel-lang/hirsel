@@ -26,8 +26,8 @@ this state; every rule of this specification that refuses a body is decided from
   ([LANG-11](language.md#lang-11-typing-is-local)), and at each open call the type and
   region arguments found so far and its unsuffixed literal arguments, pending until all
   the call's arguments are seen;
-- the **accumulators**: for the definition and each open closure body, whether it has made a
-  `waits` call ([LANG-8](language.md#lang-8-signatures)), and for each open closure its
+- the **accumulators**: for the definition and each open closure body, whether it can make a
+  waiting call ([LANG-8](language.md#lang-8-signatures)), and for each open closure its
   captures in first-naming order ([LANG-14](language.md#lang-14-captures));
 - distinct ownership slots for distinct binders, even when they have the same spelling. A new
   binding ends no loan and schedules no cleanup of the hidden owner. `let x = take x` takes

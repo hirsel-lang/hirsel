@@ -189,7 +189,7 @@ After mounting a single-Unit `std.sim.fs` disk, use a helper like this to apply 
 ```hirsel
 // Unmounts the simulated disk and cuts power: only synced writes, and a
 // seeded prefix of unsynced writes, survive.
-fn power_cut(take d: Dir, take server: Task[std.sim.fs.Fs], seed: u64) -> std.sim.fs.Fs waits {
+fn power_cut(take d: Dir, take server: Task[std.sim.fs.Fs], seed: u64) -> std.sim.fs.Fs {
     drop(take d)
     let mut image = result.unwrap(task.join(take server))
     let mut plan = std.sim.world.plan(seed)

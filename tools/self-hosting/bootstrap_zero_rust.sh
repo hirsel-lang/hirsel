@@ -38,22 +38,6 @@ if [[ ${1:-} == --reader ]]; then
     # checkout's std. Restore the complete source package for the reader.
     source_manifest=compiler/hirsel-source/hirsel.hdata
     edit "$scratch/$source_manifest" '/("app_archive\.hirsel", "app_archive"),/d'
-    if [[ ${4:-} == --project ]]; then
-        mkdir -p "$scratch/compiler/hirsel-git" "$scratch/project/seed-store"
-        cp -R "$scratch/compiler/hirsel-source" "$scratch/project/"
-        cp tools/self-hosting/seed_store.hirsel "$scratch/project/seed-store/"
-        echo 'pkg_v1.Workspace(members: ["hirsel-source", "seed-store"])' >"$scratch/project/hirsel.hdata"
-        cat >"$scratch/project/seed-store/hirsel.hdata" <<'HDATA'
-pkg_v1.Package(
-    name: "local/seed_store", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-    sources: [("seed_store.hirsel", "main")],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), ("source", Path(package: "hirsel.ai/source", major: 1, path: "../hirsel-source", authority: []))],
-    program: Some(Program(module: Some("main"))),
-)
-HDATA
-        (cd "$scratch" && "$seed" lock project --offline &&
-            "$seed" run project/seed-store --frozen --dir . --dir compiler/hirsel-git --grant Stderr)
-    fi
     linux=
     tools() { (cd "$scratch" && make -sf runtime/tests/Makefile OUT=target/rt HIRSEL="$seed"); }
     link() { (cd "$scratch" && HIRSEL=$seed target/rt/host target/rt/driver launcher runtime target/rt/rt-build linux-x86_64 "$1"); }

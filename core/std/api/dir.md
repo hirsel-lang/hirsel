@@ -44,9 +44,9 @@ effective rights. `host.read_only(d)` removes both create rights, `host.SetMode`
 `Denied` for repeated choices or a request that exceeds the parent. Two views of
 one directory keep separate rights, even across a rename.
 
-```hirsel
+```hirsel signatures std/dir
 pub type DirRight = host.DirRight
-pub fn dir.restrict(d: Dir, rights: List[DirRight]) -> Result[Dir, IoError] waits
+pub fn restrict(d: Dir, rights: List[DirRight]) -> Result[Dir, IoError]
 ```
 
 | Operation | Required extra right | Result |
@@ -132,13 +132,13 @@ when a copyable, run-owned `Dir` is needed.
 
 ```
 pub type ScopedDir = HostDir
-pub fn dir.open_dir(d: Dir, p: String) -> Result[HostDir, IoError] waits
-pub fn dir.open_dir_raw(d: Dir, name: RawPath) -> Result[HostDir, IoError] waits
-pub fn dir.open_child(d: HostDir, p: String) -> Result[HostDir, IoError] waits
-pub fn dir.open_child_raw(d: HostDir, name: RawPath) -> Result[HostDir, IoError] waits
-pub fn dir.open_regular_in(d: HostDir, name: RawPath) -> Result[HostFile, IoError] waits
-pub fn dir.entries_in(d: HostDir, at: Option[String]) -> Result[HostEntries, IoError] waits
-pub fn dir.entries_in_raw(d: HostDir, at: Option[RawPath]) -> Result[HostEntries, IoError] waits
+pub fn dir.open_dir(d: Dir, p: String) -> Result[HostDir, IoError]
+pub fn dir.open_dir_raw(d: Dir, name: RawPath) -> Result[HostDir, IoError]
+pub fn dir.open_child(d: HostDir, p: String) -> Result[HostDir, IoError]
+pub fn dir.open_child_raw(d: HostDir, name: RawPath) -> Result[HostDir, IoError]
+pub fn dir.open_regular_in(d: HostDir, name: RawPath) -> Result[HostFile, IoError]
+pub fn dir.entries_in(d: HostDir, at: Option[String]) -> Result[HostEntries, IoError]
+pub fn dir.entries_in_raw(d: HostDir, at: Option[RawPath]) -> Result[HostEntries, IoError]
 pub fn dir.close(take d: HostDir)
 ```
 
@@ -158,8 +158,8 @@ not support these operations.
 ## Narrowing
 
 ```
-pub fn host.open_dir(d: Dir, p: String) -> Result[Dir, IoError] waits
-pub fn dir.narrow(d: Dir, p: String) -> Result[Dir, IoError] waits
+pub fn host.open_dir(d: Dir, p: String) -> Result[Dir, IoError]
+pub fn dir.narrow(d: Dir, p: String) -> Result[Dir, IoError]
 ```
 
 `dir.narrow(d, p)` returns a `Dir` rooted at the existing directory `p` below `d`
@@ -185,11 +185,11 @@ a caller-narrowed Dir). It matches Rust cap-std's `Dir::open_dir` and WASI's
 
 ### Creating one directory with exact permissions
 
-```hirsel
-pub fn host.mkdir_mode(d: Dir, name: RawPath, mode: u16) -> Result[(), IoError] waits
+```hirsel signatures core/host
+pub fn mkdir_mode(d: Dir, name: RawPath, mode: u16) -> Result[(), IoError]
 ```
 
-With a writable `Dir` holding `host.SetMode`, this creates the last component
+With a writable `Dir` holding `host.SetMode`, `host.mkdir_mode` creates the last component
 of `name` with exactly `mode`, independent of the umask. The parents must
 exist. Use `0o2775` for group writes and setgid or `0o700` for a private
 directory. Directory search bits need no `CreateExecutable` right.
@@ -203,7 +203,7 @@ prevents removal and leaves the original error intact.
 ### Creating parents
 
 ```
-pub fn dir.create_dir_all(d: Dir, p: String) -> Result[Dir, IoError] waits
+pub fn dir.create_dir_all(d: Dir, p: String) -> Result[Dir, IoError]
 ```
 
 `dir.create_dir_all(d, p)` creates `p` and every missing directory above it below `d`,
@@ -239,15 +239,15 @@ with the host's confinement, so no component ever leaves `d`.
 
 ```
 pub type Kind = File | Directory | Symlink | Other
-pub fn host.entries(d: Dir, at: Option[String]) -> Result[HostEntries, IoError] waits
-pub fn host.next_entries(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
+pub fn host.entries(d: Dir, at: Option[String]) -> Result[HostEntries, IoError]
+pub fn host.next_entries(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError]
 pub type Entry: send { name: String, kind: Kind }
 pub type ByteEntry: send { name: RawPath, kind: Kind }
-pub fn dir.entries(d: Dir, at: Option[String]) -> Result[HostEntries, IoError] waits
-pub fn dir.entries_raw(d: Dir, at: Option[RawPath]) -> Result[HostEntries, IoError] waits
-pub fn dir.next_entries(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
-pub fn dir.list(d: Dir, mut out: List[Entry], at: Option[String]) -> Result[(), file.Error] waits
-pub fn dir.list_raw(d: Dir, mut out: List[ByteEntry], at: Option[RawPath]) -> Result[(), file.Error] waits
+pub fn dir.entries(d: Dir, at: Option[String]) -> Result[HostEntries, IoError]
+pub fn dir.entries_raw(d: Dir, at: Option[RawPath]) -> Result[HostEntries, IoError]
+pub fn dir.next_entries(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError]
+pub fn dir.list(d: Dir, mut out: List[Entry], at: Option[String]) -> Result[(), file.Error]
+pub fn dir.list_raw(d: Dir, mut out: List[ByteEntry], at: Option[RawPath]) -> Result[(), file.Error]
 ```
 
 A listing reads the selected directory. `None` lists the root of `d` and `Some(p)`
@@ -296,11 +296,11 @@ None of these operations waits after issue
 
 ```
 pub type EntryMetadata { kind: Kind, size: u64, blocks: u64, inode: u64, dev: u64, modified_ns: i64 }
-pub fn dir.stat_meta(d: Dir, p: String) -> Result[EntryMetadata, IoError] waits
-pub fn dir.stat_meta_raw(d: Dir, name: RawPath) -> Result[EntryMetadata, IoError] waits
-pub fn dir.stat_in(d: HostDir, p: String) -> Result[EntryMetadata, IoError] waits
-pub fn dir.stat_in_raw(d: HostDir, name: RawPath) -> Result[EntryMetadata, IoError] waits
-pub fn dir.next_entries_meta(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
+pub fn dir.stat_meta(d: Dir, p: String) -> Result[EntryMetadata, IoError]
+pub fn dir.stat_meta_raw(d: Dir, name: RawPath) -> Result[EntryMetadata, IoError]
+pub fn dir.stat_in(d: HostDir, p: String) -> Result[EntryMetadata, IoError]
+pub fn dir.stat_in_raw(d: HostDir, name: RawPath) -> Result[EntryMetadata, IoError]
+pub fn dir.next_entries_meta(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError]
 pub fn dir.entry_meta(buf: Bytes, at: u64) -> EntryMetadata noalloc
 ```
 
@@ -331,8 +331,8 @@ may have advanced, for instance if a name vanished during the batch.
 ## POSIX entry metadata
 
 ```
-pub fn dir.posix_metadata_in(d: HostDir, name: RawPath) -> Result[PosixMetadata, IoError] waits
-pub fn dir.next_entries_posix_meta(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
+pub fn dir.posix_metadata_in(d: HostDir, name: RawPath) -> Result[PosixMetadata, IoError]
+pub fn dir.next_entries_posix_meta(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError]
 pub fn dir.entry_posix_meta(buf: Bytes, at: u64) -> PosixMetadata noalloc
 ```
 
@@ -364,10 +364,10 @@ Advance by 53 plus the name length.
 
 ```
 pub type Stat { kind: Kind, size: u64, modified_ns: i64, inode: u64 }
-pub fn host.stat(d: Dir, p: String) -> Result[Stat, IoError] waits
-pub fn host.stat_file(mut f: HostFile) -> Result[Stat, IoError] waits
-pub fn dir.stat(d: Dir, p: String) -> Result[Stat, IoError] waits
-pub fn file.stat(mut f: HostFile) -> Result[Stat, IoError] waits
+pub fn host.stat(d: Dir, p: String) -> Result[Stat, IoError]
+pub fn host.stat_file(mut f: HostFile) -> Result[Stat, IoError]
+pub fn dir.stat(d: Dir, p: String) -> Result[Stat, IoError]
+pub fn file.stat(mut f: HostFile) -> Result[Stat, IoError]
 ```
 
 `stat` reports the kind, size in bytes, modification time in nanoseconds since 1970, and
@@ -402,14 +402,14 @@ pub opaque type Walker: send
 pub type WalkError { path: String, error: file.Error }
 pub type RawWalkError { path: Option[RawPath], error: file.Error }
 pub fn dir.walk(d: Dir, at: Option[String]) -> Walker
-pub fn dir.next(mut w: Walker) -> Result[Option[Entry], WalkError] waits
+pub fn dir.next(mut w: Walker) -> Result[Option[Entry], WalkError]
 pub fn dir.walk_raw(d: Dir, at: Option[RawPath]) -> Walker
-pub fn dir.next_raw(mut w: Walker) -> Result[Option[ByteEntry], RawWalkError] waits
+pub fn dir.next_raw(mut w: Walker) -> Result[Option[ByteEntry], RawWalkError]
 pub fn dir.skip(mut w: Walker) noalloc
 ```
 
 ```hirsel
-fn visit_sources(d: Dir) waits {
+fn visit_sources(d: Dir) {
     let mut w = std.dir.walk(d, Some("src"))
     loop {
         match std.dir.next(mut w) {
@@ -479,11 +479,11 @@ pub type LinkPolicy: key = Error | Skip | CopyLink | Follow
 pub type CopyLimits { entries: u64, bytes: u64, links: LinkPolicy }
 pub type Copied { entries: u64, bytes: u64 }
 pub type CopyTreeError = Walk(WalkError) | Link(String) | Special(String) | TooManyEntries(u64) | TooManyBytes(u64) | Source(String, IoError) | Target(String, IoError) | Copy(String, io.CopyError)
-pub fn dir.copy_tree(from: Dir, to: Dir, limits: CopyLimits, mut scratch: Bytes) -> Result[Copied, CopyTreeError] waits
+pub fn dir.copy_tree(from: Dir, to: Dir, limits: CopyLimits, mut scratch: Bytes) -> Result[Copied, CopyTreeError]
 ```
 
 ```hirsel
-fn replicate(snapshot: Dir, replica: Dir) -> Result[std.dir.Copied, std.dir.CopyTreeError] waits {
+fn replicate(snapshot: Dir, replica: Dir) -> Result[std.dir.Copied, std.dir.CopyTreeError] {
     let mut scratch: Bytes = list.with_capacity(1048576)
     let limits = std.dir.CopyLimits(entries: 100000, bytes: 1 << 34, links: Error)
     std.dir.copy_tree(snapshot, replica, limits, mut scratch)
@@ -522,7 +522,7 @@ A second-pass error leaves the created prefix, possibly including a partial file
 
 ```
 pub type GlobError = Pattern(path.PatternError) | Walk(WalkError)
-pub fn dir.glob(d: Dir, mut out: List[String], pattern: String) -> Result[(), GlobError] waits
+pub fn dir.glob(d: Dir, mut out: List[String], pattern: String) -> Result[(), GlobError]
 ```
 
 `dir.glob(d, mut out, pattern)` appends the paths below `d` that `path.matches(pattern, p)` accepts

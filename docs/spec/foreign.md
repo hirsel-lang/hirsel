@@ -7,8 +7,8 @@ other package can name it. The package's ordinary modules wrap those signatures 
 API, and that API is what other packages use. A call into native code takes a `Foreign[I]`
 capability that only an entry grant makes. Arguments and results are fixed-width scalars,
 call-scoped loans of scalar lists and opaque handles that the run checks before every call.
-A call either runs on the host stack or, when declared `waits`, on a helper thread while its
-task is parked, except that a root task alone in its run makes the call itself. An interface may pin its calls to one OS thread. An archive imports only
+A `nowait` call runs on the host stack. By default a call runs on a helper thread while its
+task is parked, except that a root task alone in its run may make the call itself (FFI-7). An interface may pin its calls to one OS thread. An archive imports only
 the audited symbols of the system libraries its manifest row declares. A unit whose static
 closure reaches native code is never recorded or replayed (FFI-8): a native-reaching root
 has no recording build, while a recordable root may spawn native-reaching helper units that
@@ -40,7 +40,7 @@ root refuses recording builds, native-reaching helpers run as opaque units outsi
 and a test that reaches native code in any unit is never given a reused test pass (FFI-8). The **native contract** is the callee's side of FFI-5 to FFI-7:
 it does not keep a loaned pointer after it returns, it reads and writes only inside the
 ranges it is lent, it does not unwind, `longjmp` or otherwise transfer control across the
-call boundary, it is bounded and does not block when it is not `waits`, an issued `waits`
+call boundary, a `nowait` call is bounded and does not block, an issued waiting
 call finishes without waiting for any foreign call that has not yet been issued (FFI-7), a
 pointer it returns as a new handle is a new owner that the kind's release ends exactly once
 and is neither a pointer into an argument nor an object that another handle owns (FFI-6), it
@@ -221,9 +221,20 @@ its archive table with each row's system and bundle libraries and the archives' 
 exactly the audited archives. The pin covers every byte the linker reads, because FFI-3 admits
 only self-contained archives whose members are inside those bytes.
 
-A foreign function's `waits` is as written ([LANG-8](language.md#lang-8-signatures)). A call
-of one takes one step, as a core function's call does, whatever the native code does
+A foreign function has no body to check. Its declaration permits suspension unless
+it promises `nowait` ([LANG-8](language.md#lang-8-signatures)). This promise changes
+how the run issues a native call (FFI-7) and which imports a Wasm module can bind
+(FFI-12). A foreign call takes one step, as a core call does, whatever the native code does
 ([MEM-30](budgets.md#mem-30-step-bounds)).
+
+These [foreign law declarations](../../core/programs/ffi_laws/native.hirsel) lend
+the same buffer. On an `Any` interface `mark` runs on the caller's stack. `mark_w`
+can park the caller and must keep the buffer live through delivery.
+
+```hirsel signatures ffi_laws/native
+pub fn mark(f: Foreign[laws.Laws], mut b: Bytes) -> u64 nowait
+pub fn mark_w(f: Foreign[laws.Laws], mut b: Bytes) -> u64
+```
 
 ### FFI-3: Archives are admitted by their pin, before linking
 
@@ -733,7 +744,7 @@ rules already hold a call's arguments: a view argument's place is frozen
 ([OWN-10](ownership.md#own-10-freezes)), a `mut` argument's place is lent, and overlapping
 arguments are refused ([OWN-11](ownership.md#own-11-call-arguments)). So the callee never sees
 an exclusive range that overlaps another range of the same call. Handles in use stay in flight
-(FFI-6), and the `Foreign` argument's designation stays live. For a `waits` call this holds
+(FFI-6), and the `Foreign` argument's designation stays live. For a waiting call this holds
 until the C call returns, and the issuing task does not run until then (FFI-7). The
 loans are passed without copying. Copying into worker-owned buffers, which the report
 proposed, is not needed. The only other code that can reach the lent storage while the task
@@ -861,26 +872,26 @@ to the run's end. A run stop and termination by the host run no release: the pro
 is the only one then. Hirsel guarantees that a handle reaches a release at most once and is
 never used after one.
 
-### FFI-7: Host stack and `waits`
+### FFI-7: Host stack and waits
 
-A potentially blocking System plan requires `waits` even on `Any`. A bounded copy
-on `Any` may use the host stack. On `Own` or `Initial` every header, including every
-release, must say `waits`. Both native providers share the single reached `Initial`
-claim and the same solitary-root eligibility rules.
+A potentially blocking System plan cannot promise `nowait`, even on `Any`. A
+bounded copy on `Any` may use the host stack. On `Own` or `Initial` every call,
+including every release, must allow suspension. Both native providers share the
+single reached `Initial` claim and the same solitary-root eligibility rules.
 
-A foreign function not declared `waits` runs on the native stack of the thread that runs the
+A foreign function declared `nowait` runs on the native stack of the thread that runs the
 calling task, with at least `native_call_stack_min` bytes free at entry. It holds that thread until it
 returns, so the native contract requires it to be bounded and not to block. It is not a
 cancellation point.
 
-A foreign function declared `waits` runs on a **helper**, a thread of the run's helper pool,
+An unmarked foreign function runs on a **helper**, a thread of the run's helper pool,
 with at least `native_call_stack_min` bytes of native stack while the issuing task is parked.
 The one exception is a call of a solitary root, defined below. The host binds [`host.foreign.helper_width`](../operator-settings.md#host-foreign-helper-width) and
 [`host.foreign.helper_stack`](../operator-settings.md#host-foreign-helper-stack) before starting the pool. The thread count and all
 page-rounded stacks, including a guard page each, must fit the host's thread and byte limits.
-The pool starts before `main` when the program's reach holds a `waits` foreign
+The pool starts before `main` when the program's reach holds a waiting foreign
 function. When the host refuses one, the run does not start, and it reports
-`foreign helpers: R` ([PROG-3](programs.md#prog-3-entry)). A `waits` call goes through these
+`foreign helpers: R` ([PROG-3](programs.md#prog-3-entry)). A waiting call goes through these
 steps in order:
 
 1. **Entry.** It is a cancellation point, as a provider operation's entry is
@@ -906,7 +917,7 @@ steps in order:
 A call on the host stack takes steps 2, 4 and 5 on its own thread, with the same preflight and
 the same reserved slot, and it has no entry cancellation point and no queue.
 
-**Solitary root.** A `waits` call runs on the issuing thread instead of a helper when nothing
+**Solitary root.** A waiting call runs on the issuing thread instead of a helper when nothing
 else in the run could progress while C blocks. The run decides this at step 3, in the same
 atomic moment as the issue, and only when all of these hold:
 
@@ -921,7 +932,7 @@ atomic moment as the issue, and only when all of these hold:
 - `host.foreign.helper_stack` has its default value of 8 MiB. Any other value is honoured by a
   helper of that size.
 
-The call then runs on a guarded 8 MiB stack that the run keeps for reuse. It is still a `waits`
+The call then runs on a guarded 8 MiB stack that the run keeps for reuse. It is still a waiting
 call: steps 1, 2, 4 and 5 are unchanged, including the entry cancellation point and the
 uncancelled release, and step 3 finds no queue to join. The run holds no lock while C runs. No
 task can start before C returns, so no other task is ever delayed by the call. In every other
@@ -941,7 +952,7 @@ SQLite meets it: two calls on one connection wait only for each other's issued C
 connection's mutex, it has no busy handler, its only sleep is the finite WAL read retry on
 the Directory VFS, and its file locks never block.
 While a helper runs, the other tasks keep running. **Shutdown with a call in flight**: a run
-ends only after its tasks end, and a task parked in a `waits` call ends only after delivery.
+ends only after its tasks end, and a task parked in a waiting call ends only after delivery.
 Its own cancellation and cleanup wait for C as well
 ([CONC-8](tasks.md#conc-8-abandoned-handles)), so an orderly end never abandons an issued
 call, and it waits as long as the host takes to return it, without bound. A run stop, a second
@@ -955,9 +966,9 @@ one OS thread, its **lane**. A lane is a helper outside the pool that serves one
 The lane of an `Own` interface is a thread the run creates for it. The lane of an `Initial`
 interface is the process's initial thread.
 
-- Every function of a pinned interface is declared `waits`. Any other is refused here, at
-  its header: `FFI-7: a function of the pinned interface I is waits`. So no pinned function
-  runs on its caller's thread.
+- Every function of a pinned interface must allow suspension. The checker reports
+  `FFI-7: a function of the pinned interface I cannot be nowait` at a header that
+  promises `nowait`. The pinned function runs on its lane.
 - A call takes the five steps above, with the lane in place of the pool. At admission the
   task joins the lane's own queue, which is first in, first out, and the lane issues one
   call at a time, in the order of admission, whichever tasks and units the calls come from.
@@ -990,7 +1001,7 @@ staticlib` whose reach holds a function `G` of an `Initial` module is refused: `
 embedded image cannot claim the initial thread: E reaches G`.
 
 **Windows.** A program for `x86_64-pc-windows-msvc` has one lane, which a program with foreign code
-starts before `main`. Every call declared `waits` and every release runs on it, whichever module
+starts before `main`. Every waiting call and every release runs on it, whichever module
 declares the function, so the lane is the thread of an `Own` or `Initial` module and stands in
 for the pool. The root runs on the process's initial thread, since Windows ties a window to the
 thread that made it and not to the initial one. Any other call runs on its caller's thread. The
@@ -1291,8 +1302,8 @@ pointer is a 32-bit address in the instance's linear memory.
 | result `Option[foreign.Ptr[K]]` | `i32` | `void *` | 0 is `None` |
 
 `Dir` is refused in a Wasm module, at the parameter: `FFI-12: a Wasm function takes
-no Dir`. Each header declares its own `waits`. A waiting import requires
-`waits` on each callable that binds it. The static namespace table binds every
+no Dir`. Each header may promise `nowait`. A waiting import requires
+every callable that binds it to allow suspension. The static namespace table binds every
 import to every callable, including a non-waiting sibling. A matching declaration
 allows checking. Executable builds still refuse a waiting target before entry.
 Ordinary guest computation yields at turn points (FFI-13).
@@ -1470,7 +1481,7 @@ and a transfer costs an additional ⌈`n` / 16,384⌉ work steps per direction.
 
 ### FFI-13: Instances, bounds and steps
 
-**Owned.** A bodyless `instantiate(f: Foreign[I]) -> Result[foreign.Instance[I], foreign.GuestStop]`
+**Owned.** A bodyless `instantiate(f: Foreign[I]) -> Result[foreign.Instance[I], foreign.GuestStop] nowait`
 creates a fresh instance. This host operation has no Wasm export. Every guest
 header takes `mut d: foreign.Instance[I]` immediately after `Foreign[I]`.
 The opaque resource belongs to one task and has no `send`, sharing or codec.

@@ -47,10 +47,10 @@ failure's repro.
 ```hirsel
 pub opaque type Faults: send
 pub fn faults(take s: Schedule, take ips: List[Ip], udp: Option[Net], tcp: Option[Net]) -> Faults
-pub fn step(mut f: Faults, at_ns: u64) -> Result[(), NetError] waits
+pub fn step(mut f: Faults, at_ns: u64) -> Result[(), NetError]
 pub fn partitioned(f: Faults, at_ns: u64) -> bool noalloc
 pub fn cuts(f: Faults) -> u64 noalloc
-pub fn restore_all(mut f: Faults) -> Result[(), NetError] waits
+pub fn restore_all(mut f: Faults) -> Result[(), NetError]
 ```
 
 Node `i` is address `ips[i]`, on the `sim.udp` provider serving `udp` and

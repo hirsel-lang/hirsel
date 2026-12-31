@@ -48,8 +48,7 @@ issue sink and returns unit. A hook can neither replace the candidate nor
 retain its occurrence handles. A change to reachable code or constants, the
 report ABI or the cost schedule changes the validation artifact's identity.
 
-**Attachment.** The hook is `fn(value: T, mut check: data.Check[T])` with no
-result and no `waits`, where `T` is the annotated declaration: a transparent,
+**Attachment.** The hook has type `fn(value: T, mut check: data.Check[T]) nowait`, where `T` is the annotated declaration: a transparent,
 non-generic `type`. A second `@validate` on one declaration is a duplicate
 attribute (LANG-7). `data.Check[T]` and `data.Place[T]` are opaque scoped types of
 `std.data`, so a program can neither construct a sink nor keep a place past the
@@ -446,7 +445,7 @@ a driver in `dependencies` is refused, with the driver and its client slot named
 Each `Export` requires `role: Role` and `function: String`. Its
 `module: Option[String]` defaults to `main`. `Role` has four cases: `Replay`
 names a public zero-parameter function returning `runner.ReplayEntry[G, H]`;
-`Publish` names a public function without `waits` or capability parameters whose
+`Publish` names a non-waiting public function with no capability parameters whose
 parameter and result types need a [PACK-15 adapter](packing.md#pack-15-the-typed-export-adapter);
 `Public` names a published callable under the public-call restrictions; and `Host`
 names a driver's private entry invoked only by the selected admitted host.

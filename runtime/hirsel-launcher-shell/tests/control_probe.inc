@@ -1,4 +1,4 @@
-extern fn hirsel_core_os_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc
+extern fn hirsel_core_os_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8 nowait) -> u8 noalloc
 extern fn mkstemp(path: u64) -> i32 noalloc
 extern fn rename(src: u64, dst: u64) -> i32 noalloc
 extern fn getenv(key: u64) -> u64 noalloc

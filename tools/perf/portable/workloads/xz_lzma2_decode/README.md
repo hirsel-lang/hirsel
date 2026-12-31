@@ -1,6 +1,6 @@
 # XZ decoding with LZMA2
 
-Compare [archive.xz.decode](https://github.com/hirsel-lang/archive/blob/f1caab73d114709d186c75e4e416dff65ecfebfe/xz.hirsel)
+Compare [archive.xz.decode](https://github.com/hirsel-lang/archive/blob/c43abb9f3bba8a4a949866ff6e70e436d50b559f/xz.hirsel)
 with [liblzma 5.8.5](https://github.com/tukaani-project/xz/tree/4ff438ec456af147cd881dc2e168c7d555ef5b51).
 The workload has its own lock and vendor directory because its archive revision
 adds a per-block dictionary cap. Both engines target x86-64-v3. The static

@@ -1,6 +1,104 @@
 // Scoped callables in records, sums and calls: each keeps its callable kind, a
 // view callback captures only views, and a borrowed callable never moves.
 
+// An omitted local annotation must preserve the closure's inferred effect. Creating
+// it is quiet, invoking it can suspend, and relaxing the caller makes that legal.
+fn scoped_wait_pair(quiet: String, waiting: String) {
+    assert(twins(waiting, quiet, "a `nowait` function reaches a waiting operation"), waiting)
+    let allowed = swap(waiting, " nowait {", " {")
+    let mut m = inc_read_units([("main", clone(allowed))])
+    let Ok(_) = check.check(mut m) else {
+        fail(allowed)
+    }
+    assert(check.api_function(m, wf_fn_index(m, "guard")).waits, allowed)
+    replay_wait_edits([clone(quiet), clone(waiting), allowed, clone(quiet)], false)
+}
+
+@test
+fn scoped_locals_keep_waits_through_aliases_and_edits() {
+    let run = "fn run(c: Clock, f: scoped fn(Clock)) { f(c) }\n"
+    let guard = "\(run)fn guard(c: Clock) nowait { let mut n = 0u64; let f"
+    for annotated in [false, true] {
+        let typ = if annotated {
+            ": scoped fn(Clock)"
+        } else {
+            ""
+        }
+        let start = "\(guard)\(typ) = scoped fn(q: Clock)"
+        for (
+            capture,
+            call,
+        ) in [
+            ("n += 1; ", "f(c)"),
+            ("n += 1; ", "let a = f; a(c)"),
+            ("n += 1; ", "run(c, f)"),
+            ("n += 1; ", "let a: scoped fn(Clock) = f; run(c, a)"),
+            ("let _ = n; ", "run(c, f)"),
+            ("", "f(c)"),
+        ] {
+            let quiet = "\(start) { \(capture)let _ = q }; \(call) }\n"
+            let waiting = swap(quiet, "let _ = q", "host.sleep_until(q, 0)")
+            scoped_wait_pair(quiet, waiting)
+            assert(checked(swap(waiting, "; \(call) }", " }")) == Ok(()), waiting)
+        }
+        let indirect = "fn later(c: Clock) { let _ = c }\n\(start) { n += 1; later(q) }; run(c, f) }\n"
+        scoped_wait_pair(indirect, swap(indirect, "let _ = c", "host.sleep_until(c, 0)"))
+        let strict = swap(start, "fn(Clock))", "fn(Clock) nowait)")
+        let yes = "\(strict) { n += 1; let _ = q }; run(c, f) }\n"
+        let no = swap(yes, "let _ = q", "host.sleep_until(q, 0)")
+        assert(twins(
+            no,
+            yes,
+            "expected scoped fn(core@1/core/Clock) -> () nowait, found scoped fn(core@1/core/Clock) -> ()",
+        ))
+        replay_wait_edits([clone(yes), no, yes], false)
+        let cb = if annotated {
+            ": scoped fn(Clock, scoped fn(Clock))"
+        } else {
+            ""
+        }
+        let received = "fn guard(c: Clock, g: scoped fn(Clock)) nowait { let f\(cb) = scoped fn(q: Clock, h: scoped fn(Clock)) { h(q) }; f(c, g) }\n"
+        scoped_wait_pair(swap(received, "h(q)", "let _ = q"), received)
+        let drop = if annotated {
+            ": scoped fn(take Task[u64])"
+        } else {
+            ""
+        }
+        let task = "fn guard(take h: Task[u64]) -> Option[Task[u64]] nowait { let mut n = 0u64; let f\(drop) = scoped fn(take t: Task[u64]) { n += 1 }; Some(take h) }\n"
+        scoped_wait_pair(task, swap(task, "Some(take h)", "f(take h); None"))
+    }
+}
+
+@test
+fn generic_spawn_keeps_worker_waits_out_of_the_parent() {
+    let worker =
+        "fn child[T: cross](take c: Clock, take x: T) -> T { host.sleep_until(c, 0); take x }\n"
+    let guard = "\(worker)fn guard(t: Tasks, k: Cores, c: Clock)"
+    for (name, args) in [("spawn", "t"), ("spawn_unit", "t"), ("spawn_unit_on", "t, k")] {
+        let attempt = "Result[Task[u64], (Capacity, (Clock, u64))]"
+        for (prefix, result) in [("", "Task[u64]"), ("try_", attempt)] {
+            let call = "task.\(prefix)\(name)(\(args), bytes 4096, c, 7u64, child)"
+            let direct = "\(guard) -> \(result) nowait { \(call) }\n"
+            scoped_wait_pair(direct, swap(direct, "7u64", "child(c, 7u64)"))
+            let alias = "let start = scoped fn() -> \(result) nowait { \(call) }; let launch = start; launch()"
+            let scoped_launch = swap(direct, call, alias)
+            let waiting = swap(scoped_launch, "7u64", "child(c, 7u64)")
+            assert(
+                twins(waiting, scoped_launch, "a `nowait` literal reaches a waiting operation"),
+                scoped_launch,
+            )
+            replay_wait_edits([clone(scoped_launch), waiting, scoped_launch], false)
+        }
+    }
+    let ordinary = "\(guard) -> u64 nowait { child(c, 7u64) }\n"
+    scoped_wait_pair(swap(ordinary, "host.sleep_until(c, 0); ", ""), ordinary)
+    let quiet = swap(guard, "host.sleep_until(c, 0); ", "")
+    let keep = "\(quiet) -> Option[Task[u64]] nowait { let h = task.spawn(t, bytes 4096, c, 7u64, child); Some(take h) }\n"
+    for action in ["let _ = task.join(take h); None", "None"] {
+        scoped_wait_pair(keep, swap(keep, "Some(take h)", action))
+    }
+}
+
 @test
 fn scoped_records_keep_each_callable_kind_through_instantiation() -> Result[(), ()] {
     let source =
@@ -16,7 +114,7 @@ fn scoped_records_keep_each_callable_kind_through_instantiation() -> Result[(), 
     assert(rn_gave(source, 42, ""))
     assert(checked(swap(source, "first: inc", "first: fn(x: i64) -> i64 { x + 1 }")) == Ok(()))
     assert(twins(swap(source, ")(40)", ")(true)"), source, "expected i64, found bool"))
-    assert(checked(swap(source, "T) -> T, next", "T) -> T waits, next")) == Ok(()))
+    assert(checked(swap(source, "T) -> T, next", "T) -> T nowait, next")) == Ok(()))
     assert(twins(
         "\(source)type Saved { value: Steps[i64] }\n",
         source,
@@ -264,7 +362,7 @@ fn unanchored_at(source: String, at: u64) -> bool {
 fn isolate_dispatches_forwarded_callbacks_and_catches_the_selected_failure() -> Result[(), ()] {
     let source =
         #|type Pair { left: u64, right: u64 }
-        #|fn run[T](operation: scoped[view] fn() -> Result[T, u64]) -> Result[T, u64] {
+        #|fn run[T](operation: scoped[view] fn() -> Result[T, u64] nowait) -> Result[T, u64] {
         #|    match isolate(operation) {
         #|        Ok(Ok(take output)) => take output,
         #|        Ok(Error(_)) => Error(3),
@@ -381,7 +479,7 @@ fn bound_entries_keep_their_target_and_modes_in_scoped_calls() -> Result[(), ()]
         #|fn run(f: scoped fn(mut i64), mut n: i64) { f(mut n) }
         #|fn main() -> i64 {
         #|    let a = code.bind(add)
-        #|    let b: Code[fn(mut i64)] = code.bind(double)
+        #|    let b: Code[fn(mut i64) nowait] = code.bind(double)
         #|    let mut n = 19i64
         #|    run(scoped fn(mut x: i64) { a(mut x) }, mut n)
         #|    b(mut n)
@@ -417,7 +515,7 @@ fn bound_entries_keep_their_target_and_modes_in_scoped_calls() -> Result[(), ()]
 @test
 fn a_failed_local_finalizer_drops_the_pending_result_in_direct_and_bound_calls() {
     let source =
-        #|resource type Bad { out: Stdout, tag: String, d: u64 } drop(b) { let _ = stdout.write(b.out, b.tag)
+        #|resource type Bad { out: Stdout, tag: String, d: u64 } drop(b) { mark(b.out, b.tag)
         #| let _ = 1u64 / b.d }
         #|type Kept { held: Bad, n: u64 }
         #|fn bad(out: Stdout, tag: String, d: u64) -> Bad {
@@ -441,7 +539,7 @@ fn a_failed_local_finalizer_drops_the_pending_result_in_direct_and_bound_calls()
         #|        Error(_) => 9,
         #|    }
         #|}
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let run = code.bind(keep)
         #|    let mut n = 0u64
         #|    for (d, e) in [(1u64, 1u64), (0u64, 1u64), (0u64, 0u64)] {
@@ -453,7 +551,7 @@ fn a_failed_local_finalizer_drops_the_pending_result_in_direct_and_bound_calls()
         #|    n
         #|}
         #|
-    assert(rn_gave("\(rn_note())\(source)", 771122, "ifor|ifor|ifro|ifro|ifro|ifro|"))
+    assert(rn_gave("\(rn_isolated_note())\(source)", 771122, "ifor|ifor|ifro|ifro|ifro|ifro|"))
 }
 
 @test
@@ -707,7 +805,7 @@ fn direct_payload_task_roots_use_local_rc_and_runtime_identities() -> Result[(),
         #|type Chunk: shareable { text: String }
         #|fn fresh() -> Unique { unique.new() }
         #|@test
-        #|fn run(t: Tasks) waits {
+        #|fn run(t: Tasks) {
         #|    let a = fresh()
         #|    let b = fresh()
         #|    assert(a != b && a == a)
@@ -831,7 +929,7 @@ fn a_pipeline_pulls_only_up_to_its_cutoff_and_its_callbacks_keep_no_view() -> Re
         #|
         #|fn o(id: u64, cents: u64, paid: bool) -> Slot { Rec(Order(id: id, cents: cents, paid: paid, customer: "c")) }
         #|
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let _ = stdout.write(out, report())
         #|    0
         #|}
@@ -962,14 +1060,14 @@ fn scoped_optional_callbacks_activate_captures_at_the_call() -> Result[(), ()] {
 @test
 fn view_callback_can_forward_an_immutable_local_literal_with_known_reads() {
     let source =
-        #|scoped type Tx { run: scoped[view] fn(take Bytes) -> bool waits }
-        #|fn dispatch(outer: scoped fn() -> bool waits, take ask: Bytes) -> bool waits {
+        #|scoped type Tx { run: scoped[view] fn(take Bytes) -> bool }
+        #|fn dispatch(outer: scoped fn() -> bool, take ask: Bytes) -> bool {
         #|    outer() && list.len(ask) > 0
         #|}
-        #|fn work(tx: Tx) -> bool waits { (tx.run)([1u8]) }
-        #|fn worker(mut stop: bool) -> bool waits {
-        #|    let outer: scoped fn() -> bool waits = scoped fn() -> bool { !stop }
-        #|    let run: scoped[view] fn(take Bytes) -> bool waits = fn(take ask: Bytes) -> bool waits {
+        #|fn work(tx: Tx) -> bool { (tx.run)([1u8]) }
+        #|fn worker(mut stop: bool) -> bool {
+        #|    let outer: scoped fn() -> bool = scoped fn() -> bool { !stop }
+        #|    let run: scoped[view] fn(take Bytes) -> bool = fn(take ask: Bytes) -> bool {
         #|        dispatch(outer, take ask)
         #|    }
         #|    let tx = Tx(run)
@@ -979,8 +1077,8 @@ fn view_callback_can_forward_an_immutable_local_literal_with_known_reads() {
     assert(twins(swap(source, "!stop", "stop = true; !stop"), source, why))
     assert(twins(swap(source, "let outer:", "let mut outer:"), source, why))
     let incoming = swap(
-        swap(source, "mut stop: bool", "outer: scoped fn() -> bool waits"),
-        "let outer: scoped fn() -> bool waits = scoped fn() -> bool { !stop }",
+        swap(source, "mut stop: bool", "outer: scoped fn() -> bool"),
+        "let outer: scoped fn() -> bool = scoped fn() -> bool { !stop }",
         "",
     )
     assert(checked(incoming) == Error(why))
@@ -1189,10 +1287,10 @@ fn scoped_reply_variants_join_captures_in_their_destructured_slot() {
 @test
 fn scoped_context_shorthand_keeps_the_named_callbacks_live() {
     let source =
-        #|scoped type Ctx { caller: View[Bytes], invoke: scoped[view] fn(take Bytes) -> u64 waits }
-        #|fn handler(ctx: Ctx) -> u64 waits { (ctx.invoke)([]) }
-        #|fn run(caller: Bytes, take data: Bytes) -> u64 waits {
-        #|    let invoke: scoped[view] fn(take Bytes) -> u64 waits = fn(take a: Bytes) -> u64 waits {
+        #|scoped type Ctx { caller: View[Bytes], invoke: scoped[view] fn(take Bytes) -> u64 }
+        #|fn handler(ctx: Ctx) -> u64 { (ctx.invoke)([]) }
+        #|fn run(caller: Bytes, take data: Bytes) -> u64 {
+        #|    let invoke: scoped[view] fn(take Bytes) -> u64 = fn(take a: Bytes) -> u64 {
         #|        list.len(a) + list.len(data)
         #|    }
         #|    let access = Ctx(caller: view caller, invoke)
@@ -1284,12 +1382,12 @@ fn direct_slots_dispatch_only_the_published_generation() {
         #|fn add(mut n: i64) { n += 1 }
         #|fn double(mut n: i64) { n *= 2 }
         #|fn main(loader: Loader) -> u64 {
-        #|    let mut s: CodeSlot[fn(mut i64)] = code.slot(loader)
+        #|    let mut s: CodeSlot[fn(mut i64) nowait] = code.slot(loader)
         #|    let mut n = 20i64
         #|    let Error(Empty()) = code.dispatch(s, mut n) else { return 1 }
         #|    let a = code.bind(add)
         #|    let Ok(1) = code.activate(mut s, 0, code.share(a)) else { return 2 }
-        #|    let Error(NotAdmitted) = code.load::[fn(mut i64)](loader, [0; 32], [1; 32]) else { return 8 }
+        #|    let Error(NotAdmitted) = code.load::[fn(mut i64) nowait](loader, [0; 32], [1; 32]) else { return 8 }
         #|    let b = code.bind(double)
         #|    let Error(Stale(1)) = code.activate(mut s, 0, b) else { return 3 }
         #|    let Ok(_) = code.dispatch(s, mut n) else { return 4 }
@@ -1499,7 +1597,7 @@ fn callback_sites(text: String, expected: List[String], indirect: List[String]) 
 @test
 fn singleton_callback_sort_and_heap_helpers_call_the_actual_comparator(
     d: Dir,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let text =
         #|fn main() -> u64 {
         #|    let mut xs: List[u64] = [9, 2, 1, 7, 5, 6, 8, 3, 0, 4, 17, 18, 19, 16, 15, 14, 13, 12, 11, 10]
@@ -1563,7 +1661,7 @@ fn singleton_callback_keeps_result_propagation_and_drop_order() {
         #|    Ok(run()? + 1)
         #|}
         #|fn reject() -> Result[u64, u64] { Error(42) }
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let guard = note(out, "a")
         #|    let r = attempt(out, scoped fn() -> Result[u64, u64] {
         #|        let inner = note(out, "c")
@@ -1964,12 +2062,12 @@ fn singleton_callback_keeps_merged_targets_dynamic() {
 @test
 fn singleton_callback_preserves_native_worker_dispatch() {
     let hooks =
-        #|fn par_worker_invoke(w: u64, work: scoped fn(u64) -> Bytes) -> Bytes { work(w) }
-        #|fn parallel_dispatch(mut out: List[Bytes], n: u64, work: scoped fn(u64) -> Bytes) -> u64 {
+        #|fn par_worker_invoke(w: u64, work: scoped fn(u64) -> Bytes nowait) -> Bytes { work(w) }
+        #|fn parallel_dispatch(mut out: List[Bytes], n: u64, work: scoped fn(u64) -> Bytes nowait) -> u64 {
         #|    list.push(mut out, par_worker_invoke(n, work))
         #|    0
         #|}
-        #|pub fn run(work: scoped fn(u64) -> Bytes) -> u64 {
+        #|pub fn run(work: scoped fn(u64) -> Bytes nowait) -> u64 {
         #|    let mut out: List[Bytes] = []
         #|    parallel_dispatch(mut out, 1, work)
         #|}
@@ -2017,14 +2115,23 @@ fn singleton_callback_caps_variants_without_losing_a_target() {
         string.push(mut text, "    total += apply(0, fn() -> u64 { \(i) })\n")
     }
     string.push(mut text, "    total\n}\n")
-    callback_matches(text, Some([count * (count - 1) / 2]), "")
-    callback_sites(text, [], ["apply"])
-    let mut m = read_single(text)
-    let Ok(c) = check.check(mut m) else {
-        fail("callback cap check")
+    let fixed = swap(text, "scoped fn() -> u64)", "scoped fn() -> u64 nowait)")
+    for (program, declared) in [(text, false), (fixed, true)] {
+        callback_matches(program, Some([count * (count - 1) / 2]), "")
+        callback_sites(program, [], ["apply"])
+        let mut m = read_single(program)
+        let Ok(c) = check.check(mut m) else {
+            fail("callback cap check")
+        }
+        let p = lower.program(m, c)
+        assert(map.len(p.callbacks) == 1)
+        for (target, variants) in p.callbacks {
+            let f = view m.functions[int.widen(target)]
+            assert(check.spelled(m, f.name, "apply") && !f.waits)
+            assert((target == 0) == declared)
+            assert(list.len(variants) == check.CALLBACK_LIMIT)
+        }
     }
-    let p = lower.program(m, c)
-    assert(list.len(option.unwrap(map.get(p.callbacks, 0))) == check.CALLBACK_LIMIT)
 }
 
 const CALLBACK_WINDOWS: String =
@@ -2281,7 +2388,7 @@ fn prepared_step_contract() -> Result[(), ()] {
             input,
             output,
         ) in [(clone(ty), "u64", "u64"), ("u64", clone(ty), "u64"), ("u64", "u64", clone(ty))] {
-            let trial = "fn admit(take entry: Code[fn(\(memory), \(input)) -> (\(memory), \(output)) noalloc]) { let _ = code.prepare(take entry, 10) }\n"
+            let trial = "fn admit(take entry: Code[fn(\(memory), \(input)) -> (\(memory), \(output)) nowait noalloc]) { let _ = code.prepare(take entry, 10) }\n"
             let Error(reason) = checked(trial) else {
                 fail(trial)
             }
@@ -2291,12 +2398,16 @@ fn prepared_step_contract() -> Result[(), ()] {
         }
     }
     let trial =
-        "fn admit(take entry: Code[fn(u64, u64) -> (u64, u64) noalloc]) { let _ = code.prepare(take entry, 10) }\n"
+        "fn admit(take entry: Code[fn(u64, u64) -> (u64, u64) nowait noalloc]) { let _ = code.prepare(take entry, 10) }\n"
     assert(checked(trial) == Ok(()))
     let Error(reason) = checked(swap(trial, " noalloc", "")) else {
         fail("allocating entry")
     }
     assert(string.contains(reason, "noalloc"))
+    let Error(reason) = checked(swap(trial, " nowait", "")) else {
+        fail("waiting entry")
+    }
+    assert(string.contains(reason, "nowait"))
     let adapter =
         #|pub fn adapter(input: Bytes, max: u64, mut output: Bytes, mut detail: u64) -> u32 {
         #|    run_prepared()
@@ -2436,7 +2547,7 @@ fn an_inlined_callback_reads_the_owners_it_captures() {
         #|    drop(take row)
         #|    got * 100 + seen
         #|}
-        #|fn main(_: Tasks) -> u64 waits { probe(1) }
+        #|fn main(_: Tasks) -> u64 { probe(1) }
         #|
     let mut counts: List[u64] = []
     for keep in ["", "let _none: List[u64] = []\n"] {
@@ -2493,7 +2604,7 @@ fn an_inlined_body_stops_where_its_call_would() {
         for (turns, end) in [(1u64, 3u64), (3u64, 3u64), (1u64, 4u64)] {
             let mut said: List[String] = []
             for back in ["", "return "] {
-                let text = "type Node: shareable + send { raw: List[u64], kids: List[Arc[Node]] }\ntype Spot: plain { left: u64, end: u64, turns: u64 }\nfn walk(top: Arc[Node], turns: u64, end: u64) -> \(result) in top {\n    let mut node = view top\n    let mut left = turns\n    while left != 0 limit 2 {\n        if let Some(kid) = list.get(node.kids, 0) { node = kid }\n        left -= 1\n    }\n    \(back)\(value)\n}\n\(rn_note())fn main(out: Stdout) -> u64 waits {\n    let guard = note(out, \"x\")\n    let kid = arc.new(Node(raw: [0, 3, 4], kids: []))\n    let top = arc.new(Node(raw: [0, 1, 2], kids: [take kid]))\n    match walk(top, \(turns), \(end)) { \(arms) }\n}\n"
+                let text = "type Node: shareable + send { raw: List[u64], kids: List[Arc[Node]] }\ntype Spot: plain { left: u64, end: u64, turns: u64 }\nfn walk(top: Arc[Node], turns: u64, end: u64) -> \(result) in top {\n    let mut node = view top\n    let mut left = turns\n    while left != 0 limit 2 {\n        if let Some(kid) = list.get(node.kids, 0) { node = kid }\n        left -= 1\n    }\n    \(back)\(value)\n}\n\(rn_note())fn main(out: Stdout) -> u64 {\n    let guard = note(out, \"x\")\n    let kid = arc.new(Node(raw: [0, 3, 4], kids: []))\n    let top = arc.new(Node(raw: [0, 1, 2], kids: [take kid]))\n    match walk(top, \(turns), \(end)) { \(arms) }\n}\n"
                 let ran = rn_run(text)
                 assert(ran.leaked == 0, "\(back)\(turns), \(end): \(ran.leaked) left")
                 assert(

@@ -45,14 +45,14 @@ pub opaque type Declare {
 // are the schemas of its value types. `step` runs it on a value encoded at
 // `input`. `entry` returns the hop's reader of a stored table when its input
 // type resolves every stored number of that table, and None otherwise.
-type HopStep = own[send] fn(mut RowPass, Bytes) -> Result[Bytes, Error]
+type HopStep = own[send] fn(mut RowPass, Bytes) -> Result[Bytes, Error] nowait
 
 type DeclaredHop {
     table: String,
     input: Bytes,
     output: Bytes,
     step: HopStep,
-    entry: own[send] fn(indexes.Catalog) -> Option[HopStep]
+    entry: own[send] fn(indexes.Catalog) -> Option[HopStep] nowait
 }
 
 pub opaque type TableDecl[K, V] {
@@ -211,7 +211,7 @@ pub fn declare(db: Db, mode: Mode) -> Result[Declare, Error] {
 
 /// Starts a `Migrate` declaration after hydrating any lazily opened Directory checkpoint,
 /// so evolutions, index builds, and staged rewrites see resident collection trees.
-pub fn declare_migrate(mut db: Db) -> Result[Declare, Error] waits {
+pub fn declare_migrate(mut db: Db) -> Result[Declare, Error] {
     hydrate_checkpoint_holders(mut db)?
     declare(db, Migrate)
 }
@@ -219,8 +219,8 @@ pub fn declare_migrate(mut db: Db) -> Result[Declare, Error] waits {
 pub fn bind_declaration[H](
     mut db: Db,
     mode: Mode,
-    schema: fn(mut Declare) -> Result[H, Error],
-) -> Result[H, Error] waits {
+    schema: fn(mut Declare) -> Result[H, Error] nowait,
+) -> Result[H, Error] {
     let mut declaration = declare(db, mode)?
     if let Open = mode {
         let (take handles, take bindings) = check_open_schema(take declaration, schema)?
@@ -251,8 +251,8 @@ pub fn bind_declaration[H](
 fn snapshot_catalog_row[T](
     snap: Snapshot,
     key: Bytes,
-    read_row: scoped[view] fn(Option[View[Bytes]]) -> Result[T, Error],
-) -> Result[T, Error] waits {
+    read_row: scoped[view] fn(Option[View[Bytes]]) -> Result[T, Error] nowait,
+) -> Result[T, Error] {
     if let Some(shared) = snapshot_shared(snap) {
         return read_row(capture.handle_catalog_lookup(shared, key))
     }
@@ -269,7 +269,7 @@ fn snapshot_catalog_row[T](
 fn snapshot_catalog_kind(
     snap: Snapshot,
     key: Bytes,
-) -> Result[Option[catalog.CatalogKind], Error] waits {
+) -> Result[Option[catalog.CatalogKind], Error] {
     snapshot_catalog_row(
         snap,
         key,
@@ -282,7 +282,7 @@ fn snapshot_catalog_kind(
     )
 }
 
-pub fn has_table(snap: Snapshot, name: String) -> Result[bool, Error] waits {
+pub fn has_table(snap: Snapshot, name: String) -> Result[bool, Error] {
     let key = catalog.table_key(name)?
     if let Some(kind) = snapshot_catalog_kind(snap, key)? {
         return Ok(kind == TableKind)
@@ -356,7 +356,7 @@ fn catalog_declaration(
 /// cannot publish a new catalog or install any writer-side bindings.
 pub fn bind_timeline[H](
     source: ReadOnly,
-    schema: fn(mut Declare) -> Result[H, Error],
+    schema: fn(mut Declare) -> Result[H, Error] nowait,
 ) -> Result[H, Error] {
     let (take handles, _) = check_open_schema(declare_read_only_mode(source, Open), schema)?
     Ok(take handles)
@@ -370,7 +370,7 @@ type OpenBindings {
 
 fn check_open_schema[H](
     take start: Declare,
-    schema: fn(mut Declare) -> Result[H, Error],
+    schema: fn(mut Declare) -> Result[H, Error] nowait,
 ) -> Result[(H, OpenBindings), Error] {
     let base = catalog.declaration_base_of(start.inner)
     let mut declaration = take start
@@ -421,7 +421,7 @@ pub fn seal_read_only(source: ReadOnly, take d: Declare) -> Result[(), Error] {
 
 pub fn bind_read_only[H](
     source: ReadOnly,
-    schema: fn(mut Declare) -> Result[H, Error],
+    schema: fn(mut Declare) -> Result[H, Error] nowait,
 ) -> Result[H, Error] {
     let mut declaration = declare_read_only(source)
     let handles = schema(mut declaration)?
@@ -456,7 +456,7 @@ pub fn seal_snapshot(snap: Snapshot, take d: Declare) -> Result[(), Error] {
 
 pub fn bind_snapshot[H](
     snap: Snapshot,
-    schema: fn(mut Declare) -> Result[H, Error],
+    schema: fn(mut Declare) -> Result[H, Error] nowait,
 ) -> Result[H, Error] {
     let mut declaration = declare_snapshot(snap)
     let handles = schema(mut declaration)?
@@ -475,11 +475,50 @@ pub type DeclaredCollection: codec + send {
 // lists what it declared. It holds no grant: describe and preview run it
 // before any is opened.
 pub fn describe_declarations[H](
-    schema: StaticFn[fn(mut Declare) -> Result[H, Error]],
+    schema: StaticFn[fn(mut Declare) -> Result[H, Error] nowait],
 ) -> Result[List[DeclaredCollection], Error] {
+    let mut scope = description_scope()
+    describe_declarations_in(mut scope, schema)
+}
+
+// A registered projector can own a Follower with transport tasks. A caller
+// describing inside isolate returns this scope and releases it after the turn.
+// Local projectors need no deferred cleanup.
+pub opaque type DescriptionScope {
+    followers: List[Follower]
+}
+
+pub fn description_scope() -> DescriptionScope {
+    DescriptionScope(followers: list.new())
+}
+
+fn finish_description(mut scope: DescriptionScope, take d: Declare) nowait {
+    let Declare(projectors: take registered, ..) = take d
+    for take projector in take registered {
+        let DeclaredProjector(state: ProjectorState(from: take from, ..), ..) = take projector
+        match take from {
+            Local => (),
+            Follower(take owner) => list.push(mut scope.followers, take owner),
+        }
+    }
+}
+
+pub fn describe_declarations_in[H](
+    mut scope: DescriptionScope,
+    schema: StaticFn[fn(mut Declare) -> Result[H, Error] nowait],
+) -> Result[List[DeclaredCollection], Error] nowait {
     let empty = scratch()
     let mut declared = new_declaration(Migrate, scratch_base(empty), scratch_plan(empty), false)
     declared.describing = true
+    let result = declared_collections(mut declared, schema)
+    finish_description(mut scope, take declared)
+    take result
+}
+
+fn declared_collections[H](
+    mut declared: Declare,
+    schema: StaticFn[fn(mut Declare) -> Result[H, Error] nowait],
+) -> Result[List[DeclaredCollection], Error] {
     let _ = (code.callable(schema))(mut declared)?
     complete_declaration(declared)?
     catalog_descriptions(declared.plan.schema.roots.catalog)
@@ -559,7 +598,7 @@ pub fn finish_export_declaration(
     source: Preparation,
     take d: Declare,
     image: Bytes,
-) -> Result[StagedMigration, Error] waits {
+) -> Result[StagedMigration, Error] {
     let mut staged = finish_migration(source.db, take d)?
     if !builds_rows(staged) {
         return Ok(take staged)
@@ -763,7 +802,7 @@ pub fn index[J, K, V](
     mut t: TableDecl[K, V],
     name: String,
     kind: IndexKind,
-    by: StaticFn[fn(K, V) -> Result[List[J], Capacity]],
+    by: StaticFn[fn(K, V) -> Result[List[J], Capacity] nowait],
     take key: std.codec.Key[J],
 ) -> Result[Index[J, K, V, ()], Error] {
     define_index(mut d, t, name, kind, by, key, None, std.codec.of_unit(), None, false)
@@ -775,7 +814,7 @@ pub fn index_one[J, K, V](
     mut t: TableDecl[K, V],
     name: String,
     kind: IndexKind,
-    by: StaticFn[fn(K, V) -> Result[J, Capacity]],
+    by: StaticFn[fn(K, V) -> Result[J, Capacity] nowait],
     take key: std.codec.Key[J],
 ) -> Result[Index[J, K, V, ()], Error] {
     define_index_with(
@@ -803,9 +842,9 @@ pub fn covering[J, K, V, P](
     mut t: TableDecl[K, V],
     name: String,
     kind: IndexKind,
-    by: StaticFn[fn(K, V) -> Result[List[J], Capacity]],
+    by: StaticFn[fn(K, V) -> Result[List[J], Capacity] nowait],
     take key: std.codec.Key[J],
-    project: StaticFn[fn(K, V) -> Result[P, Capacity]],
+    project: StaticFn[fn(K, V) -> Result[P, Capacity] nowait],
     take payload: std.codec.Codec[P],
 ) -> Result[Index[J, K, V, P], Error] {
     define_index(mut d, t, name, kind, by, key, Some(project), payload, None, false)
@@ -816,7 +855,7 @@ pub fn covering_row[J, K, V](
     mut t: TableDecl[K, V],
     name: String,
     kind: IndexKind,
-    by: StaticFn[fn(K, V) -> Result[List[J], Capacity]],
+    by: StaticFn[fn(K, V) -> Result[List[J], Capacity] nowait],
     take key: std.codec.Key[J],
 ) -> Result[Index[J, K, V, V], Error] {
     define_index(
@@ -838,9 +877,9 @@ fn define_index[J, K, V, P](
     t: TableDecl[K, V],
     name: String,
     kind: IndexKind,
-    by: StaticFn[fn(K, V) -> Result[List[J], Capacity]],
+    by: StaticFn[fn(K, V) -> Result[List[J], Capacity] nowait],
     take key: std.codec.Key[J],
-    project: Option[StaticFn[fn(K, V) -> Result[P, Capacity]]],
+    project: Option[StaticFn[fn(K, V) -> Result[P, Capacity] nowait]],
     codec: std.codec.Codec[P],
     take row_readers: Option[Arc[Readers[P]]],
     cover_row: bool,
@@ -872,14 +911,14 @@ fn define_index_with[F, J, K, V, P](
     kind: IndexKind,
     by: StaticFn[F],
     take key: std.codec.Key[J],
-    project: Option[StaticFn[fn(K, V) -> Result[P, Capacity]]],
+    project: Option[StaticFn[fn(K, V) -> Result[P, Capacity] nowait]],
     codec: std.codec.Codec[P],
     take row_readers: Option[Arc[Readers[P]]],
     cover_row: bool,
     bind: scoped fn(
         indexes.Catalog,
         take Option[catalog.IndexProjection[K, V, P]],
-    ) -> indexes.IndexRegistration,
+    ) -> indexes.IndexRegistration nowait,
 ) -> Result[Index[J, K, V, P], Error] {
     active_table(d, t)?
     d.status = DeclFailed(None)
@@ -1250,7 +1289,7 @@ pub fn refuse_undeclared(mut d: Declare) -> Result[(), Error] {
     Ok(())
 }
 
-pub fn seal(mut db: Db, take d: Declare) -> Result[Ticket, Error] waits {
+pub fn seal(mut db: Db, take d: Declare) -> Result[Ticket, Error] {
     healthy(db)?
     if let Follower = d.mode {
         return Error(Foreign)
@@ -1501,7 +1540,7 @@ pub fn evolve[O: codec, N: codec, E: inert + send, A](
     name: String,
     reads: ReadList,
     env: E,
-    hop: StaticFn[fn(mut Lookup, E, take O) -> Result[N, A]],
+    hop: StaticFn[fn(mut Lookup, E, take O) -> Result[N, A] nowait],
 ) -> Result[(), Error] {
     catalog.declaration_name(name)?
     if declare_failed(d) {
@@ -1533,7 +1572,7 @@ pub fn evolve[O: codec, N: codec, E: inert + send, A](
     let entering: E = copy_env(env)
     let entry: own[send] fn(
         indexes.Catalog,
-    ) -> Option[HopStep] = fn(c: indexes.Catalog) -> Option[HopStep] {
+    ) -> Option[HopStep] nowait = fn(c: indexes.Catalog) -> Option[HopStep] {
         let mut quiet = no_evolution()
         let Ok(take resolved) = readers(input_codec, c, c.next, mut quiet, owner, 0) else {
             return None
@@ -1599,7 +1638,7 @@ fn stated_early(mut d: Declare, name: String, take reason: RefusalReason) -> Res
 // row is `Changed("")`, which the converter names with the row's key.
 fn hop_value[O, N, E, A](
     mut pass: RowPass,
-    hop: StaticFn[fn(mut Lookup, E, take O) -> Result[N, A]],
+    hop: StaticFn[fn(mut Lookup, E, take O) -> Result[N, A] nowait],
     scope: Arc[LookupScope],
     env: E,
     output: std.codec.Codec[N],

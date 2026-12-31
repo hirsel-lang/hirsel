@@ -16,21 +16,21 @@ make -C "$out" -f "$w/Makefile" check
 
 ## Source pins
 
-[image_core 2.0.0](https://github.com/hirsel-lang/codecs/tree/f3adeb926c26971ba6e715e1cd649b4f74569c76/image_core)
+[image_core 2.0.0](https://github.com/hirsel-lang/codecs/tree/068324d6845dcf31b04a9799deed078fb2c68a28/image_core)
 provides the PNG parser, reconstruction, adaptive scoring and encoder.
 The nested [workspace](hirsel.hdata) pins a different image_core root from
 the JPEG workload. The unmodified package root at this revision is
-`87c48dcbb8dbe50cf49e583df48a86cfe6d7c213d6162ddfbf9e386c421b8f60`.
+`f208cb67ea6e090f7a4aece3ec5f29e5a366d894321164a1c87eb8c40fd8f212`.
 To reproduce the [archive](package/image_core.hpkg), start with that full
 codecs tree and its lock. Copy [rows.hirsel](package/rows.hirsel) to
 `image_core/` and insert `("rows.hirsel", "image"),` immediately after
 the png_simd source in `image_core/hirsel.hdata`. Run
 `hirsel pack image_core --frozen -o image_core.hpkg` from the codecs root.
 The resulting root is
-`f111d9a6b4ab6ac70a4a645c23cd8deb82521e68d5a86dcdab2b741534a8a9c0`.
+`b0687f23bce83f31774c557c9339939ae04d66b02f4897d9cfb68a1add7fd04c`.
 Those two public wrappers call the private production row routines directly.
 The codec files are unchanged. See the [license](package/LICENSE) and
-[upstream notices](https://github.com/hirsel-lang/codecs/blob/f3adeb926c26971ba6e715e1cd649b4f74569c76/NOTICES.md).
+[upstream notices](https://github.com/hirsel-lang/codecs/blob/068324d6845dcf31b04a9799deed078fb2c68a28/NOTICES.md).
 
 The [peer](peer.c) builds offline from source subsets of
 [libpng 1.6.59](https://github.com/pnggroup/libpng/tree/cd952f49f95bb27154ae77dbb103032d95f6e580)

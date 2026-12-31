@@ -79,11 +79,10 @@ copies the client entry into the fixture and locks the workspace offline.
 
 ```bash
 set -euo pipefail
-pin=006705ddb6efe15ac2cc350ede3d5ed668de6b5a
+pin=82a0ad6f1e2e9d3fc8f4367636a9645d83d8908c
 mkdir -m 700 .hirsel-ci-inputs .hirsel-ci-inputs/iroh@"$pin"
 git -C "$IROH" archive "$pin" -- iroh libs/paths libs/nat_traversal libs/path_driver libs/relay_transport tests/network_lab |
   tar -x -C ".hirsel-ci-inputs/iroh@$pin"
-git apply --directory=".hirsel-ci-inputs/iroh@$pin" tools/tests/fixtures/iroh-quic.patch
 "$HIRSEL" sdk hirsel "$HOLDER" -o place_sdk
 mv place_sdk .hirsel-ci-inputs/place_sdk
 hirsel_ci stage --package tools/tests/fixtures/fleet-client/native

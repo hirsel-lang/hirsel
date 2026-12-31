@@ -1,6 +1,6 @@
 # ZIP reading and writing
 
-Compare [archive.zip](https://github.com/hirsel-lang/archive/blob/d20cd88e62e1f81e8764299e5c0a80ce2dbcd671/zip.hirsel)
+Compare [archive.zip](https://github.com/hirsel-lang/archive/blob/c43abb9f3bba8a4a949866ff6e70e436d50b559f/zip.hirsel)
 with [zip2 9.10.1](https://github.com/zip-rs/zip2/tree/2751e6df15df32d56d545951ce9a8333bbe2510c)
 on whole archives held in memory. zip2 uses `zlib-rs` for Deflate and the
 bundled `libzstd` for Zstandard. Both engines target x86-64-v3.
@@ -156,7 +156,7 @@ all of libc. The callers of `move_bytes` on the streaming row were:
 - 2.0 %: `forward_read` cloned each fresh chunk out of its window.
 
 The last one is repaired in
-[the pinned revision](https://github.com/hirsel-lang/archive/commit/d20cd88e62e1f81e8764299e5c0a80ce2dbcd671).
+[the measured revision](https://github.com/hirsel-lang/archive/commit/d20cd88e62e1f81e8764299e5c0a80ce2dbcd671).
 Over 90 alternating triples, the streaming row took 1.1 % fewer cycles by
 paired median, and fewer in 69 of the 90. The first two need a different read
 interface, so they remain.

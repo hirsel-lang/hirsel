@@ -8,14 +8,14 @@ Core module `stdin` holds these
 
 ```
 pub type StdinError = Aborted | TimedOut | Other(u32) | NoSpace
-pub fn read(i: Stdin, mut buf: Bytes, until: Until) -> Result[u64, StdinError] waits
-pub fn try_read(i: Stdin, mut buf: Bytes) -> Result[Option[u64], StdinError] waits
+pub fn read(i: Stdin, mut buf: Bytes, until: Until) -> Result[u64, StdinError]
+pub fn try_read(i: Stdin, mut buf: Bytes) -> Result[Option[u64], StdinError]
 pub fn is_terminal(i: Stdin) -> bool
 pub type KeyBytes { len: u64, bytes: Inline[u8, 32] }
 pub type KeyReadError = NotTerminal | Busy | Eof | Aborted | TimedOut | Other(u32)
-pub fn read_key(i: Stdin, until: Until) -> Result[KeyBytes, KeyReadError] waits
+pub fn read_key(i: Stdin, until: Until) -> Result[KeyBytes, KeyReadError]
 pub type SecretReadError = NotTerminal | Busy | Empty | TooLong | Eof | Aborted | TimedOut | Policy(SecretError) | Other(u32)
-pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError] waits
+pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError]
 ```
 
 `read_secret` reads a line with echo off into a `Secret[Bytes]` ([Secret[Bytes] input](#secret-input)).
@@ -182,7 +182,7 @@ the pending read resumes on continue. `SIGKILL` cannot be caught to restore term
 
 ```
 pub type SecretReadError = NotTerminal | Busy | Empty | TooLong | Eof | Aborted | TimedOut | Policy(SecretError) | Other(u32)
-pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError] waits
+pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError]
 ```
 
 `stdin.read_secret(i, uses, until)` reads one line from the terminal on the run's standard

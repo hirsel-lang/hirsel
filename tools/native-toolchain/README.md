@@ -78,7 +78,7 @@ On both Linux targets, add `("registry_enumerate", "pipewire-0.3.registry.enumer
 to the `pipewire-0.3` System row. The `miniaudio/pipewire@1` header is
 
 ```hirsel
-pub fn registry_enumerate(f: Foreign[pipewire.StreamService], mut out: Bytes) -> i32 waits
+pub fn registry_enumerate(f: Foreign[pipewire.StreamService], mut out: Bytes) -> i32
 ```
 
 The root package uses `Foreign[miniaudio.Audio]` for the same service.
@@ -116,7 +116,7 @@ the libraries `ole32` and `avrt`. The root package uses `Foreign[miniaudio.Audio
 headers are
 
 ```hirsel
-pub fn endpoints(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32 waits
+pub fn endpoints(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32
 
 pub fn endpoint_open(
     f: Foreign[miniaudio.Audio],
@@ -124,7 +124,7 @@ pub fn endpoint_open(
     capacity: u64,
     endpoint: Bytes,
     mut status: List[i32],
-) -> Option[foreign.Ptr[miniaudio.DeviceHandle]] waits
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
 ```
 
 `endpoints` writes a little-endian u32 count and then each active endpoint: the u32 values flow

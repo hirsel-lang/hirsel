@@ -62,7 +62,7 @@ Instead of sharing a locked counter across threads, keep the state in one unit t
 ```hirsel
 type Cmd: cross = Add(u64) | Read(Client[u64])
 
-fn counter_unit(take boot: Client[Client[Cmd]]) -> u64 waits {
+fn counter_unit(take boot: Client[Client[Cmd]]) -> u64 {
     let (tx, inbox): (Client[Cmd], Inbox[Cmd]) = result.unwrap(conn.new(8, bytes 0))
     let _ = conn.send(boot, take tx)
     drop(take boot)

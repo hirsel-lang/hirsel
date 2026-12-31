@@ -14,7 +14,7 @@ optional filename, and an optional Content-Type. It rejects invalid
 metadata before calling the sink. `write_body` passes each byte chunk
 through as supplied. `write_end` emits the final delimiter. Each
 operation takes a sink such as
-`scoped fn(chunk: Bytes) -> Result[(), http_client.Error] waits { http_client.write(mut c, chunk) }`.
+`scoped fn(chunk: Bytes) -> Result[(), http_client.Error] { http_client.write(mut c, chunk) }`.
 Finish the HTTP upload with `http_client.finish_request` after
 `write_end`. A sink error can leave a committed prefix and closes the
 multipart writer to further writes.

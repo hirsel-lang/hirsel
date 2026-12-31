@@ -26,7 +26,7 @@
   "removed"
   "steps"
   "via"
-  "waits"
+  "nowait"
   "was"
   (steps_mode)
 ] @keyword

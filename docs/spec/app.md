@@ -704,8 +704,8 @@ fn call_hosted(
     seed: places.Seed,
     operation: Bytes,
     args: Bytes,
-) -> Result[runner.Frame, platform.hosted.Error] waits {
-    let exchange = scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+) -> Result[runner.Frame, platform.hosted.Error] {
+    let exchange = scoped fn(take frame: Bytes) -> Option[Bytes] {
         places.seed_hosted_exchange(seed, frame)
     }
     let seen = platform.hosted.observe(exchange)?

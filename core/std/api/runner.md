@@ -64,7 +64,7 @@ without calling `provide` or requiring serving arguments.
   in `main` and serves in its factory with
   `runner.serve_checked(entry, args, base, code.describe(provide), inputs, telemetry)`.
 - In both forms, `provide(plan: runner.Closed, take inputs: P) -> Result[runner.StartupLive[G, H,
-  S, A], Exit]` is non-waits and constructs only the live serving values (`wire`, `http`, trigger
+  S, A], Exit]` cannot wait and constructs only the live serving values (`wire`, `http`, trigger
   `author`, `members`, and `LiveMint` entries for `attempt`, `bind`, `claim`, `call`) matching the
   selected `Closed` plan; `runner.empty_startup(n_place, max_sessions, publisher_bytes)` and
   `runner.empty_live` cover an empty serving plan. A place with declared trigger entries in
@@ -108,7 +108,7 @@ fields are named `mint_bytes` and `mint_steps`), and `call` is an
 optional `CallMint(mint, entries)`. Every seed has the same type `S`. Each present mint has its own
 task, which owns its seed, and its own allowance `mint_bytes`: every live `G` it made stays
 charged there, so one use cannot exhaust another's. A mint is
-`fn(S, H, I) -> Result[G, Capacity]`, with `I` by view. It never waits, and it runs as
+`fn(S, H, I) -> Result[G, Capacity] nowait`, with `I` by view. It never waits, and it runs as
 `isolate` around `bound steps mint_steps`, so its error, fault or step overrun fails only its
 own request (`Failed(OutOfBytes)`, `Failed(Raised)`, `Failed(OutOfTime)`) and the
 task keeps serving. A granted trigger attempt gets `attempt`'s `G`. A body registered with
@@ -200,7 +200,7 @@ outcomes are:
 - `Failed(Raised)`: the body faults.
 
 A granted entry has type
-`fn(G, store.Reader, store.Snapshot, Caller, take A) -> Result[R, Capacity] waits`.
+`fn(G, store.Reader, store.Snapshot, Caller, take A) -> Result[R, Capacity]`.
 It borrows an application Reader and the latest durable main branch Snapshot from
 the Place's Store. The Snapshot includes commits acknowledged before the caller
 sent the call and stays fixed even while the body waits. The task takes it from
@@ -218,7 +218,7 @@ granted entry is `Refused(NotAllowed)`, whatever the place's `Wire`. A spawn the
 that task, and a task that fails or is cancelled gives `Failed(Raised)`. A key that
 names no entry of the kind being asked for gives `NoEntry`.
 
-`transact_recovered(mut r, f, n, s)` registers a body `fn(mut store.Tx, H, Caller, take A) -> Result[R, E]`.
+`transact_recovered(mut r, f, n, s)` registers a body `fn(mut store.Tx, H, Caller, take A) -> Result[R, E] nowait`.
 Only the head runs it, in a store run under the entry's n: `Ok` commits and its
 reply is written with the effects; `Error` aborts the effects and the store keeps the
 reply alone in the aborted run's frame.
@@ -226,10 +226,10 @@ reply alone in the aborted run's frame.
 `transact_unrecovered(mut r, f, n, s)` registers the same body without a stream position.
 The caller sends the call once and gets `LocallyUnknown` when the reply is lost after the
 send. `transact_participating(mut r, f, n, s)` registers
-`fn(mut store.Tx, H, Caller, u64, S, take A) -> Result[R, E]`. The `u64` is the head's
+`fn(mut store.Tx, H, Caller, u64, S, take A) -> Result[R, E] nowait`. The `u64` is the head's
 `std.clock.boot_ns` reading for this call, taken once before the body first runs, and `S`
 is the session of this writer open. `takeover(mut r, hook)` registers the one hook
-`fn(mut store.Tx, H, u64) -> Result[S, E]` that the head runs on every exclusive writer
+`fn(mut store.Tx, H, u64) -> Result[S, E] nowait` that the head runs on every exclusive writer
 open, after recovery and before it admits a call. Its `Ok` commits and becomes the session.
 An `Error` refuses the open
 ([RUNNER-SPEC §3.2](../../programs/runner/RUNNER-SPEC.md#32-participating-head-stamp-and-takeover)).
@@ -324,8 +324,8 @@ group. The session hands its client a `Down`: `Batched(KeyedBatch)`, where a
 or `Ended(sub, outcome)`, or `KeyedReset(version, outcomes)`.
 
 `query(mut r, f, slots, n, s)` and `query_as(mut r, f, slots, n, s)` register a live
-query. A `query` body is `fn(Tx, H, take A)` and never sees the
-Caller; a `query_as` body is `fn(Tx, H, Caller, take A)` and gets the subscribing
+query. A `query` body is `fn(Tx, H, take A) nowait` and never sees the
+Caller; a `query_as` body is `fn(Tx, H, Caller, take A) nowait` and gets the subscribing
 session's Caller at every run. Both return `Answer[R] { value: R, covers: CoverSet }`:
 a computed value of any codec type R, and the rows the client should hold, as up to
 16 spans over named **slots**. Register the slots with `slot(mut s, "name", table)`;
@@ -340,7 +340,7 @@ covers() }`; a list query returns `Answer { value: (), covers }`, whose value co
 
 `query_as_via(mut r, definition, descriptor, run, slots, n, s)` is `query_as` in the
 `transact_via_recovered` shape: `definition` names the view, and `run` is
-`fn(Tx, H, Caller, take A, Env) -> Result[Answer[R], Capacity]` and gets the subscribing
+`fn(Tx, H, Caller, take A, Env) -> Result[Answer[R], Capacity] nowait` and gets the subscribing
 Caller and `descriptor` at every run. An application's access module uses it so query
 bodies take a `Principal` it mints from the Caller, never a raw Caller.
 
@@ -623,7 +623,7 @@ do not declare trigger tables omit `runner.use_trigger_tables` and pay no
 trigger startup or runtime cost. The `TriggerConfig` supplies the entry list and the
 Caller for triggered transactions. A granted entry's `G` for each attempt comes from
 `PlaceConfig.grants.attempt`, a `Mint` whose function
-`fn(S, H, TriggerContext) -> Result[G, Capacity]` runs in its own task under
+`fn(S, H, TriggerContext) -> Result[G, Capacity] nowait` runs in its own task under
 the mint's `mint_bytes` and `mint_steps`. Listing a granted entry without an `attempt` mint
 refuses the open with `TriggerNoGrant`; a list of transact entries alone needs no mint and
 its triggers run.
@@ -641,7 +641,7 @@ A transaction uses `triggers.write(mut tx, tables, entries, target, arg, when)`
 with a typed entry reference from `triggers.transact`, `triggers.transact_via` or
 `triggers.granted` or `triggers.granted_attempt`. The latter names a body registered with
 `runner.granted_attempt`. Its signature is
-`fn(G, store.Reader, store.Snapshot, TriggerContext, Caller, take A) -> Result[R, Capacity] waits`, and it can run only
+`fn(G, store.Reader, store.Snapshot, TriggerContext, Caller, take A) -> Result[R, Capacity]`, and it can run only
 as a trigger attempt. `triggers.transact_via(definition, run)` names an entry registered with
 `transact_via_recovered` or `transact_via_unrecovered`, so a trigger body behind an access
 module takes a `Principal` instead of a raw Caller.

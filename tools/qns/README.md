@@ -2,7 +2,7 @@
 
 `tools/qns/gate` is a native Hirsel program that exercises two QUIC Interop Runner (QNS) endpoints.
 
-- `tools/qns/endpoint.hirsel` provides HQ and the HTTP/3 client on the `h3@6`, `quic@3` and `bitpack@1` roots in `core/vendor`.
+- `tools/qns/endpoint.hirsel` provides HQ and the HTTP/3 client on the `h3@6`, `quic@4` and `bitpack@1` roots in `core/vendor`.
 - `core/programs/wire/qns_h3.hirsel` serves HTTP/3 through the live Edge Front.
 
 The gate has six modes.

@@ -1,6 +1,6 @@
 # Read-only SQLite queries
 
-This workload runs [the pure Hirsel engine](https://github.com/hirsel-lang/sqlite/tree/fb37297d97e4cbcbdbc307fc92f1cf90edd4f51b/engine)
+This workload runs [the pure Hirsel engine](https://github.com/hirsel-lang/sqlite/tree/a2c1b15725409e19fc154cec00f8a4237b253944/engine)
 against [SQLite 3.54.1](https://github.com/sqlite/sqlite/tree/57520227c95396ce39ba6ecaac8d475b78dd3964).
 The driver imports only `hirsel.ai/sqlite_engine@0` and `std@1`. The Makefile checks the
 release amalgamation by SHA-256. Its source ID matches the Git revision's

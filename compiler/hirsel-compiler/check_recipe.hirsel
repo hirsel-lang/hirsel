@@ -305,7 +305,7 @@ fn replay_source(edges: List[MemberEdge], factory: String) -> Result[String, Str
         }
         if is_runner {
             return Ok(
-                "pub fn \(REPLAY_FUNCTION)(source: Dir, argv: Args, out: Stdout, err: Stderr) -> Result[(), Exit] waits {\n    \(e.alias).replay_offline(code.describe(\(factory)), source, argv, out, err)\n}\n",
+                "pub fn \(REPLAY_FUNCTION)(source: Dir, argv: Args, out: Stdout, err: Stderr) -> Result[(), Exit] {\n    \(e.alias).replay_offline(code.describe(\(factory)), source, argv, out, err)\n}\n",
             )
         }
     }
@@ -453,6 +453,7 @@ fn resolve_member_selected(
 ) -> Result[(Ctx, Option[u32], List[u32]), Refusal] {
     rechecked = 0
     check_declarations(m)?
+    let tasks = sim_task_rows(m, selected, recipe, mut stats)?
     let mut moved: List[u64] = ir.empty_list()
     payload_anchors(mut m, mut moved)
     source.syntax.place_ascriptions(mut m)
@@ -460,7 +461,7 @@ fn resolve_member_selected(
     let mut schemas: List[source.syntax.Range] = ir.empty_list()
     schema_variants(mut m, mut schemas)?
     prepare_structures(mut m)?
-    selected = prepare_rule_wrappers(mut m, ir.dup(selected))
+    selected = prepare_rule_wrappers(mut m, ir.dup(selected), tasks)
     schema_paths(m, schemas)?
     compile_stats.lap(mut stats, compile_stats.IMPORTS, list.len(m.packages) + list.len(m.aliases))
     let own = (list.len(m.functions), list.len(m.records), list.len(m.sums))
@@ -470,8 +471,12 @@ fn resolve_member_selected(
     let mut headers = no_headers()
     let mut templates = no_templates()
     let mut settled: List[bool] = ir.empty_list()
-    let mut opened: List[bool] = ir.empty_list()
+    let mut opened = no_open_bodies()
     let mut entered: List[bool] = ir.empty_list()
+    let mut known_waits: List[bool] = []
+    let mut first = true
+    let mut single: Option[source.syntax.Bases] = None
+    let mut pending = no_waits()
     loop {
         let mut c = context(
             m,
@@ -481,6 +486,7 @@ fn resolve_member_selected(
             mut headers,
         )
         c.entered = replace(mut entered, ir.empty_list())
+        c.waits.known = replace(mut known_waits, [])
         if let Some(row) = view selected {
             launch_rows(m, mut c, row)
         }
@@ -494,12 +500,42 @@ fn resolve_member_selected(
             mut templates,
             mut settled,
             mut opened,
+            replace(mut first, false),
+            mut single,
             recipe,
             declarations_only,
             mut stats,
         )
         rechecked = entered_count(c.entered)
-        let settle = !requested(c)
+        known_waits = replace(mut c.waits.known, [])
+        // A second request can belong to the same batch as the first. Restore
+        // ordinary discovery before publishing any numbering or diagnostic.
+        if let Some(written) = single && retry_batch(c, result.is_err(outcome)) {
+            source.syntax.cut(mut m, written)
+            single = None
+            tys = ir.empty_list()
+            ir.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
+            generic = no_instances()
+            headers = no_headers()
+            templates = no_templates()
+            ir.clear(mut settled)
+            opened = no_open_bodies()
+            ir.clear(mut known_waits)
+            pending = no_waits()
+            continue
+        }
+        let explore = result.is_ok(outcome)
+            && option.is_none(single)
+            && collect_discovered(
+                mut m,
+                c,
+                opened,
+                mut pending,
+                mut settled,
+                complete,
+                mut known_waits,
+            )
+        let settle = !requested(c) && !explore
         if settle && complete && !c.waits.again {
             if stats.enabled {
                 name_bodies(m, c, [], mut stats)
@@ -509,7 +545,7 @@ fn resolve_member_selected(
         }
         if settle {
             ir.clear(mut settled)
-        } else {
+        } else if requested(c) {
             let made = instantiate(mut m, mut c.generic.instances, c.tys)
             if result.is_err(made) && stats.enabled {
                 name_bodies(m, c, [], mut stats)
@@ -539,7 +575,9 @@ fn round(
     mut headers: HeaderPass,
     mut templates: Templates,
     mut settled: List[bool],
-    mut opened: List[bool],
+    mut opened: OpenBodies,
+    first: bool,
+    mut single: Option[source.syntax.Bases],
     recipe: bool,
     declarations_only: bool,
     mut stats: compile_stats.CheckStats,
@@ -556,7 +594,14 @@ fn round(
         return Ok((entry, local_base))
     }
     open_bodies(m, mut c, mut opened)?
-    c.waits.collect = complete
+    if !complete && option.is_some(single) {
+        // Settle the appended header and instance arguments in their usual
+        // order. The complete pass will visit every body, including the copy.
+        finish_discovery(m, mut c, mut headers, false, None)
+        return Ok((entry, local_base))
+    }
+    c.waits.collect = true
+    c.waits.discovery = !complete
     let dirty = start_discovery(m, mut settled)
     let mut skip_moves: List[bool] = ir.empty_list()
     let mut entered = 0u64
@@ -568,7 +613,6 @@ fn round(
     let parallel = check_bodies_parallel(
         m,
         mut c,
-        entry,
         complete,
         false,
         mut settled,
@@ -578,7 +622,11 @@ fn round(
         mut stats,
     )?
     if option.is_none(parallel) {
+        let tentative = first && !requested(c) && !declares_generics(m, c)
         for i in 0u64 .. functions {
+            if i == c.generic.functions && finish_callback_batch(m, mut c, mut single) {
+                break
+            }
             if settled[i] {
                 continue
             }
@@ -587,12 +635,15 @@ fn round(
             if (f.generics.len == 0 || f.codec_value) && !signature_only(f) {
                 c.generic.pending = false
                 compile_stats.start(mut stats)
-                let good = inspect_body(m, mut c, i, entry)
+                let good = inspect_body(m, mut c, i)
                 compile_stats.spent(mut stats, compile_stats.BODY_CHECK, 1, 0)
                 note_recheck(m, i, compile_stats.UNRECORDED, ir.empty_list(), mut stats)
                 let _ = good?
                 entered += 1
                 settled[i] = !c.generic.pending
+                if c.generic.pending && pause_discovery(m, c, tentative, mut single) {
+                    break
+                }
             }
         }
         compile_stats.lap_alone(mut stats, compile_stats.BODIES, entered)
@@ -601,7 +652,8 @@ fn round(
         compile_stats.body_round(mut stats, before, entered, 0)
     }
     if complete && !requested(c) {
-        infer_waits(mut m, mut c.waits, false, mut stats)?
+        single = None
+        infer_waits(mut m, mut c, opened, false, mut stats)?
         if c.waits.again {
             return Ok((entry, local_base))
         }
@@ -609,6 +661,7 @@ fn round(
     finish_discovery(m, mut c, mut headers, complete, dirty)
     // Move checking reads callee parameter modes, which a call awaiting its instance lacks.
     if complete && !requested(c) {
+        skip_cleanup_moves(m, c, mut skip_moves)
         round_moves(m, mut c, local_base, skip_moves, mut stats)?
         kernel_bodies(m, c, local_base, false, [])?
         let _ = round_tail(
@@ -643,15 +696,92 @@ fn round(
     Ok((entry, local_base))
 }
 
+// Generic discovery has already checked each settled body once. Solve its
+// direct calls before the final pass, then revisit just the callers whose
+// callback type changed. Cleanup nodes are numbered after the functions
+// and can move as copies are appended, so only the full pass considers them.
+fn collect_discovered(
+    mut m: source.syntax.Module,
+    c: Ctx,
+    opened: OpenBodies,
+    mut pending: WaitGraph,
+    mut settled: List[bool],
+    complete: bool,
+    mut known: List[bool],
+) -> bool {
+    if !list.is_empty(known) || complete && !requested(c) || list.is_empty(settled) {
+        return false
+    }
+    for i in c.waits.seeds {
+        if int.widen(i) < list.len(settled) && settled[int.widen(i)] {
+            ir.push(mut pending.seeds, i)
+        }
+    }
+    for (target, caller) in c.waits.uses {
+        if int.widen(target) < list.len(m.functions)
+            && int.widen(caller) < list.len(settled)
+            && settled[int.widen(caller)] {
+            ir.push(mut pending.uses, (target, caller))
+        }
+    }
+    for (target, caller) in c.waits.watchers {
+        if int.widen(caller) < list.len(settled) && settled[int.widen(caller)] {
+            ir.push(mut pending.watchers, (target, caller))
+        }
+    }
+    if requested(c) {
+        return false
+    }
+    // A named callback inside an open body can itself name an open
+    // declaration. Its effect has to reach the final pass with the others.
+    let mut watched = !list.is_empty(pending.watchers)
+    for proof in view opened.effects {
+        watched = watched || !list.is_empty(proof.watches)
+        if proof.variant == NONE {
+            attach_open_calls(proof, proof.row, mut pending)
+        }
+    }
+    if !watched {
+        pending = no_waits()
+        return false
+    }
+    let _ = propagate_waits(mut m, mut pending, true)
+    ir.fill(mut known, list.len(m.functions), false)
+    for i in pending.raised {
+        known[int.widen(i)] = true
+        m.functions[int.widen(i)].waits = false
+    }
+    if !list.is_empty(pending.refused) {
+        ir.clear(mut known);
+        pending = no_waits();
+        return false
+    }
+    let mut repeat = false
+    for (target, caller) in pending.watchers {
+        if known[int.widen(target)] {
+            settled[int.widen(caller)] = false
+            repeat = true
+        }
+    }
+    pending = no_waits()
+    repeat
+}
+
 // A direct use propagates a wait to the caller. A use in a callback type,
 // a literal or a profiling guard needs the ordinary typing rules instead.
 type WaitGraph {
+    open: OpenCallbacks,
+    cleanup: CleanupWaits,
+    discovery: bool,
+    preliminary: bool,
+    // The target and body of each call whose effect can change a type.
+    watchers: List[(u32, u32)],
     collect: bool,
+    explaining: Option[u64],
     caller: u32,
     guarded: bool,
     seeds: List[u32],
     uses: List[(u32, u32)],
-    admits: bool,
     known: List[bool],
     raised: List[u32],
     refused: List[bool],
@@ -660,12 +790,17 @@ type WaitGraph {
 
 fn no_waits() -> WaitGraph {
     WaitGraph(
+        open: no_open_callbacks(),
+        cleanup: no_cleanup_waits(),
         collect: false,
+        explaining: None,
+        discovery: false,
+        preliminary: false,
+        watchers: [],
         caller: NONE,
         guarded: false,
         seeds: [],
         uses: [],
-        admits: false,
         known: [],
         raised: [],
         refused: [],
@@ -680,37 +815,101 @@ fn inferred_wait(graph: WaitGraph, target: u32) -> bool {
 
 fn wait_type(mut c: Ctx, target: u32) -> bool {
     if c.waits.caller == NONE {
-        return false
+        return c.waits.explaining != None && inferred_wait(c.waits, target)
     }
     ir.push(mut c.waits.uses, (target, NONE))
+    ir.push(mut c.waits.watchers, (target, c.waits.caller))
     inferred_wait(c.waits, target)
 }
 
-fn wait_call(mut c: Ctx, target: u32, waits: bool) {
-    if waits {
-        c.body.waits = true
-    } else if c.waits.caller != NONE && !c.body.waits {
-        if c.waits.guarded || !list.is_empty(c.body.closures) {
-            if (c.waits.guarded || !c.waits.admits) && wait_type(mut c, target) {
-                c.body.waits = true
-            }
-        } else {
-            ir.push(mut c.waits.uses, (target, c.waits.caller))
+type WaitSite: plain = NoWaitSite | WaitOperation(u32) | WaitCallback(u32) | WaitTask | WaitCleanup
+
+fn wait_here(mut c: Ctx, site: WaitSite) {
+    if let NoWaitSite = c.body.wait_site {
+        c.body.wait_site = site
+    }
+    c.body.waits = true
+}
+
+pkg fn wait_operation(mut c: Ctx, at: u32) {
+    wait_here(mut c, WaitOperation(at))
+}
+
+fn wait_call(m: source.syntax.Module, mut c: Ctx, target: u32, at: u32) {
+    let def = view m.functions[int.widen(target)]
+    if def.waits {
+        if signature_only(def) {
+            wait_operation(mut c, at)
+            return
         }
+        c.body.waits = true
+    } else if c.waits.caller != NONE {
+        if !c.body.waits {
+            if c.waits.guarded || c.waits.open.active != NONE || !list.is_empty(c.body.closures) {
+                if wait_type(mut c, target) {
+                    c.body.waits = true
+                }
+            } else {
+                ir.push(mut c.waits.uses, (target, c.waits.caller))
+            }
+        }
+        return
+    }
+    if c.waits.explaining == Some(list.len(c.body.closures))
+        && !c.waits.guarded && !signature_only(def) && !def.nowait {
+        ir.push(mut c.waits.uses, (target, at))
     }
 }
 
 fn infer_waits(
     mut m: source.syntax.Module,
-    mut graph: WaitGraph,
+    mut c: Ctx,
+    opened: OpenBodies,
     inspect: bool,
     mut stats: compile_stats.CheckStats,
 ) -> Result[(), Refusal] {
+    // A finalizer can call another function or release another owner. Type
+    // concrete finalizers before solving both kinds of edge together.
+    if !inspect || list.is_empty(c.item.inspection.refusals) {
+        c.generic.maker = AFTER_BODIES
+        leave_items(mut c)
+        finalizers(m, mut c)?
+        if requested(c) {
+            return Ok(())
+        }
+    }
     let span = compile_stats.open(mut stats.sections)
-    let result = propagate_waits(mut m, mut graph, inspect)
-    compile_stats.close(mut stats.sections, span, "wait_inference", list.len(graph.uses))
+    attach_open_waits(m, opened, mut c.waits)
+    let solved = propagate_waits(mut m, mut c.waits, inspect)
+    compile_stats.close(mut stats.sections, span, "wait_inference", list.len(c.waits.uses))
     compile_stats.lap(mut stats, compile_stats.BODIES, 0)
-    take result
+    if !inspect && !c.waits.again && !list.is_empty(c.item.inspection.refusals) {
+        return Error(ir.dup(c.item.inspection.refusals[0].1))
+    }
+    if result.is_err(solved) || !list.is_empty(c.waits.refused) {
+        c.waits.open.rows = ir.dup(opened.variants)
+    }
+    if let Error(row) = solved {
+        return Error(nowait_refusal(m, c, int.widen(row), NoWaitSite))
+    }
+    // Headers see the effect of opaque imports immediately. A body can acquire the
+    // same effect through a call, after the header pass and before kernel checks.
+    if !list.is_empty(c.waits.raised) && list.is_empty(c.item.inspection.refusals) {
+        for row in c.waits.raised {
+            let i: u64 = int.widen(row)
+            let f = m.functions[i]
+            if f.secret_fn {
+                secret_declaration(m, f)?
+            }
+            if f.codec_value {
+                codec_signature(m, f, c.signatures[i].params, c.signatures[i].result)?
+            }
+        }
+        validation_hooks(m, c.generic.records)?
+        let mut doubt: Option[Doubt] = None
+        check_rule_signatures(m, mut c, mut doubt)?
+    }
+    Ok(())
 }
 
 // Propagate each newly inferred effect once over the reverse call graph.
@@ -719,12 +918,18 @@ fn propagate_waits(
     mut m: source.syntax.Module,
     mut graph: WaitGraph,
     inspect: bool,
-) -> Result[(), Refusal] {
+) -> Result[(), u32] {
+    if graph.cleanup.task {
+        ir.push(mut graph.seeds, task_cleanup(m))
+    }
     if list.is_empty(graph.seeds) {
         return Ok(())
     }
+    let functions = list.len(m.functions)
+    let mut cleanup: List[bool] = []
+    ir.fill(mut cleanup, list.len(m.records) + 1, false)
     let mut first: List[u32] = []
-    ir.fill(mut first, list.len(m.functions), NONE)
+    ir.fill(mut first, functions + list.len(cleanup), NONE)
     let mut links: List[u32] = list.with_capacity(list.len(graph.uses))
     for (callee, _) in graph.uses {
         let i: u64 = int.widen(callee)
@@ -741,10 +946,13 @@ fn propagate_waits(
             let callee = graph.seeds[at]
             at += 1
             let i: u64 = int.widen(callee)
-            if m.functions[i].waits {
+            if i >= functions {
+                if replace(mut cleanup[i - functions], true) {
+                    continue
+                }
+            } else if m.functions[i].waits {
                 continue
-            }
-            if m.functions[i].nowait {
+            } else if m.functions[i].nowait {
                 if inspect {
                     if list.is_empty(graph.refused) {
                         ir.fill(mut graph.refused, list.len(m.functions), false)
@@ -755,8 +963,10 @@ fn propagate_waits(
                 }
                 continue
             }
-            m.functions[i].waits = true
-            ir.push(mut graph.raised, callee)
+            if i < functions {
+                m.functions[i].waits = true
+                ir.push(mut graph.raised, callee)
+            }
             let mut edge = first[i]
             while edge != NONE {
                 let slot: u64 = int.widen(edge)
@@ -772,18 +982,50 @@ fn propagate_waits(
             }
         }
         if refused != NONE {
-            return Error(nowait_refusal(m, int.widen(refused)))
+            // A proven violation cannot be removed by refining another
+            // callable. Let the caller return this refusal immediately.
+            graph.again = false
+            return Error(refused)
         }
         ir.clear(mut graph.seeds)
         trade(mut graph.seeds, mut next)
     }
+    learn_cleanup(m, mut graph, cleanup)
     Ok(())
+}
+
+// A literal is checked before ownership is known. A cleanup inside that
+// literal changes its callable type, never the act of constructing it.
+fn cleanup_literal(m: source.syntax.Module, expr: u32) -> u32 {
+    task_cleanup(m) + 1 + expr
+}
+
+fn learn_cleanup(m: source.syntax.Module, mut graph: WaitGraph, cleanup: List[bool]) {
+    let n = list.len(m.functions)
+    for (target, expr) in graph.cleanup.literals {
+        if cleanup[int.widen(target) - n] {
+            let at: u64 = int.widen(cleanup_literal(m, expr))
+            if at >= list.len(graph.known) {
+                ir.fill(mut graph.known, at + 1 - list.len(graph.known), false)
+            }
+            if !replace(mut graph.known[at], true) {
+                graph.again = true
+            }
+        }
+    }
+    if graph.again {
+        if n + list.len(cleanup) > list.len(graph.known) {
+            ir.fill(mut graph.known, n + list.len(cleanup) - list.len(graph.known), false)
+        }
+        for k in 0u64 .. list.len(cleanup) {
+            graph.known[n + k] = cleanup[k]
+        }
+    }
 }
 
 fn check_bodies_parallel(
     m: source.syntax.Module,
     mut c: Ctx,
-    entry: Option[u32],
     complete: bool,
     inspect: bool,
     mut settled: List[bool],
@@ -799,7 +1041,6 @@ fn check_bodies_parallel(
         mut r,
         m,
         mut c,
-        entry,
         complete,
         inspect,
         empty_rev_index(),
@@ -829,9 +1070,11 @@ fn round_moves(
     let mut moved = 0u64
     for i in 0u64 .. functions {
         let f = m.functions[i]
-        if (f.generics.len == 0 || f.codec_value) && !signature_only(f) {
+        if (f.generics.len == 0 || f.codec_value)
+            && !signature_only(f)
+            && (list.is_empty(skip_moves) || !skip_moves[i]) {
             let end: u64 = if i + 1 == list.len(local_base) {
-                list.len(c.item.local_ty)
+                locals_end(c, 0)
             } else {
                 int.widen(local_base[i + 1])
             }
@@ -882,7 +1125,7 @@ pkg fn recipe_exports(
             return Error("\(at): main is reserved for the Serve export")
         }
         if f.waits {
-            return Error("\(at): export must not be waits")
+            return Error("\(at): export must not wait")
         }
         let sig = view c.signatures[i]
         match row.role {

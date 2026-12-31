@@ -1,6 +1,6 @@
 struct Reply { value: u64, error: u64, written: u64, status: u8, kind: u8 }
 struct AddrReply { value: u64, error: u64, written: u64, status: u8, family: u8, high: u64, low: u64, port: u16 }
-extern fn hirsel_core_os_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc
+extern fn hirsel_core_os_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8 nowait) -> u8 noalloc
 extern fn hirsel_core_live_sockets(cfg: u64) -> u64 noalloc
 extern fn hirsel_core_host_clock(ctx: u64, op: u8, id: u64, carrier: u64, mode: u8, site: u64) -> Reply noalloc
 extern fn hirsel_core_host_io(ctx: u64, op: u8, id: u64, carrier: u64, mode: u8, site: u64) -> Reply noalloc
@@ -27,7 +27,7 @@ struct Value { size: u64, align: u64, logical: u64, clean: u64 }
 struct Layout { input: Value, result: Value }
 struct Spawn { task: u64, available: u64, status: u8 }
 struct Join { kind: u8, causes: u64, status: u8 }
-extern fn hirsel_core_spawn(ctx: u64, tasks: u64, budget: u64, input: u64, body: fn(u64, u64, u64) -> u8, layout: Layout, site: u64) -> Spawn noalloc
+extern fn hirsel_core_spawn(ctx: u64, tasks: u64, budget: u64, input: u64, body: fn(u64, u64, u64) -> u8 nowait, layout: Layout, site: u64) -> Spawn noalloc
 extern fn hirsel_core_join(ctx: u64, task: u64, dest: u64, site: u64) -> Join noalloc
 extern fn hirsel_core_provide_dir(ctx: u64, n: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_port_next(ctx: u64, served: u64, site: u64) -> Reply noalloc

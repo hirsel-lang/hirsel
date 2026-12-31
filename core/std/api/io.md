@@ -18,7 +18,7 @@ If buffer allocation raises `Capacity`, cleanup closes the source. A `File` sour
 through `host.read`. A `Stdin` source reads through `stdin.read` with deadline `Never`, so it
 is a cancellation point while it waits. `io.Error` is
 `Io(IoError) | Stdin(StdinError) | Capacity(Capacity) | NotUtf8`, and each arm comes
-from the source that produced it. `read_all(i: Stdin, mut output: Bytes) -> Result[(), Error] waits`
+from the source that produced it. `read_all(i: Stdin, mut output: Bytes) -> Result[(), Error]`
 appends to end of input. It grows `output` from 4096 bytes, doubling what it has read, as
 `file.read` does, and an error leaves `output` at its entry length.
 

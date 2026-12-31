@@ -449,8 +449,9 @@ fn describe_registered[G: send, H: shareable + inert + send](
 }
 
 fn preview_schema[H](
+    mut scope: store.DescriptionScope,
     raw: Bytes,
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
 ) -> Result[Option[String], store.Error] {
     let snapshot = match store.decode_catalog_snapshot(raw, describe_version()) {
         Ok(take captured) => take captured,
@@ -462,7 +463,7 @@ fn preview_schema[H](
             }
         },
     }
-    let plan = store.describe_snapshot(snapshot, describe_version(), schema)?
+    let plan = store.describe_snapshot_in(mut scope, snapshot, describe_version(), schema)?
     let mut refusal = string.new()
     for item in plan.refusals {
         if list.len(string.as_bytes(refusal)) != 0u64 {
@@ -485,8 +486,8 @@ type DescribeSource = FromLaunch(LaunchEnv, Option[bool]) | FromImage(ReleaseIma
 pub fn describe_release[G: send, H: shareable + inert + send](
     take image: ReleaseImage,
     n_place: u64,
-    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError] nowait],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
 ) -> Result[Bytes, DescribeError] {
     describe_error(describe_place(FromImage(take image, None), n_place, place, schema))
 }
@@ -495,8 +496,8 @@ pub fn preview_release[G: send, H: shareable + inert + send](
     take image: ReleaseImage,
     take previous: Bytes,
     n_place: u64,
-    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError] nowait],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
 ) -> Result[Bytes, DescribeError] {
     describe_error(describe_place(
         FromImage(take image, Some(take previous)),
@@ -509,96 +510,100 @@ pub fn preview_release[G: send, H: shareable + inert + send](
 fn describe_response[G: send, H: shareable + inert + send](
     input: DescribeSource,
     n_place: u64,
-    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError] nowait],
     _clock: Clock,
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
 ) -> Result[Result[Bytes, RegisterError], store.Error] {
     describe_place(input, n_place, place, schema)
+}
+
+fn describe_contents[G: send, H: shareable + inert + send](
+    mut scope: store.DescriptionScope,
+    input: DescribeSource,
+    n_place: u64,
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError] nowait],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
+) -> Result[Result[Bytes, RegisterError], store.Error] nowait {
+    let mut r: Registry[G, H] = registry()
+    let payload: Option[Bytes] = match input {
+        FromLaunch(launch, _) => if let LaunchDescribe(Some(span)) = launch.mode {
+            Some(launch_bytes(span))
+        } else {
+            None
+        },
+        FromImage(_, preview) => clone(preview),
+    }
+    let sdk = payload == Some(b"hirsel.sdk.entries")
+    let preview = if sdk {
+        None
+    } else if let Some(raw) = payload {
+        let codec: std.codec.Codec[(Bytes, Bytes)] = std.codec.of()
+        let Ok((take entries, take snapshot)) = std.codec.decode(codec, raw) else {
+            return Ok(Error(Bounds))
+        }
+        if let Some(take why) = preview_schema(mut scope, snapshot, schema)? {
+            return Ok(encode_preview_refusal(why))
+        }
+        Some(take entries)
+    } else {
+        None
+    }
+    if let Error(take problem) = (code.callable(place))(mut r) {
+        return Ok(Error(take problem))
+    }
+    let tables = store.describe_declarations_in(mut scope, schema)?
+    check_declared_trigger_selectors(
+        option.is_some(registry_trigger_binding(r)),
+        registry_has_schedule_selector(r),
+        tables,
+    )?
+    let answers = match preview {
+        Some(entries) => match preview_answers(r, entries) {
+            Ok(take made) => Some(take made),
+            Error(take problem) => return Ok(Error(take problem)),
+        },
+        None => None,
+    }
+    let image: ReleaseImage = match input {
+        FromLaunch(words, _) => installed_release_image(words),
+        FromImage(identity, _) => clone(identity),
+    }
+    let serves_http = match input {
+        FromLaunch(_, known) => known,
+        FromImage(..) => None,
+    }
+    Ok(describe_registered(
+        take image,
+        n_place,
+        take r,
+        take tables,
+        take answers,
+        sdk,
+        serves_http,
+    ))
 }
 
 fn describe_place[G: send, H: shareable + inert + send](
     input: DescribeSource,
     n_place: u64,
-    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError] nowait],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
 ) -> Result[Result[Bytes, RegisterError], store.Error] {
-    let run = code.callable(place)
     // The isolate's cause cell belongs to the parent, outside n_place.
     let ran = isolate(
-        scoped fn() -> Result[Result[Result[Bytes, RegisterError], store.Error], Capacity] {
+        scoped fn() -> Result[
+            (Result[Result[Bytes, RegisterError], store.Error], store.DescriptionScope),
+            Capacity,
+        ] {
             bound bytes n_place {
-                let mut r: Registry[G, H] = registry()
-                let payload: Option[Bytes] = match input {
-                    FromLaunch(launch, _) => if let LaunchDescribe(Some(span)) = launch.mode {
-                        Some(launch_bytes(span))
-                    } else {
-                        None
-                    },
-                    FromImage(_, preview) => clone(preview),
-                }
-                let sdk = payload == Some(b"hirsel.sdk.entries")
-                let preview = if sdk {
-                    None
-                } else if let Some(raw) = payload {
-                    let codec: std.codec.Codec[(Bytes, Bytes)] = std.codec.of()
-                    let Ok((take entries, take snapshot)) = std.codec.decode(codec, raw) else {
-                        return Ok(Ok(Error(Bounds)))
-                    }
-                    match preview_schema(snapshot, schema) {
-                        Ok(Some(take why)) => return Ok(Ok(encode_preview_refusal(why))),
-                        Ok(None) => (),
-                        Error(take problem) => return Ok(Error(take problem)),
-                    }
-                    Some(take entries)
-                } else {
-                    None
-                }
-                match run(mut r) {
-                    Ok(()) => match store.describe_declarations(schema) {
-                        Ok(take tables) => {
-                            if let Error(
-                                take problem,
-                            ) = check_declared_trigger_selectors(
-                                option.is_some(registry_trigger_binding(r)),
-                                registry_has_schedule_selector(r),
-                                tables,
-                            ) {
-                                return Ok(Error(take problem))
-                            }
-                            let answers = match preview {
-                                Some(entries) => match preview_answers(r, entries) {
-                                    Ok(take made) => Some(take made),
-                                    Error(take problem) => return Ok(Ok(Error(take problem))),
-                                },
-                                None => None,
-                            }
-                            let image: ReleaseImage = match input {
-                                FromLaunch(words, _) => installed_release_image(words),
-                                FromImage(identity, _) => clone(identity),
-                            }
-                            let serves_http = match input {
-                                FromLaunch(_, known) => known,
-                                FromImage(..) => None,
-                            }
-                            Ok(describe_registered(
-                                take image,
-                                n_place,
-                                take r,
-                                take tables,
-                                take answers,
-                                sdk,
-                                serves_http,
-                            ))
-                        },
-                        Error(take problem) => Error(take problem),
-                    },
-                    Error(take e) => Ok(Error(take e)),
-                }
+                let mut scope = store.description_scope()
+                let result = describe_contents(mut scope, input, n_place, place, schema)
+                (take result, take scope)
             }
         },
     )
     match take ran {
-        Ok(Ok(Ok(take answer))) => if let Ok(Error(Full(c))) = view answer {
+        Ok(Ok(Ok((take answer, _)))) => if let Ok(Error(Full(c))) = view answer {
             Ok(Error(GrantFull(grant_shortage(PlaceRegistration, n_place, c))))
         } else {
             take answer
@@ -619,9 +624,9 @@ fn describe_place[G: send, H: shareable + inert + send](
 
 pub fn launch_factory[G: send, H: shareable + inert + send, F](
     clock: Clock,
-    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
-    configure: StaticFn[fn() -> FrozenBytes],
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError] nowait],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
+    configure: StaticFn[fn() -> FrozenBytes nowait],
     factory: StaticFn[F],
 ) -> Result[Option[StaticFn[F]], Exit] {
     if prepare_projection() {
@@ -641,8 +646,8 @@ pub fn launch_factory[G: send, H: shareable + inert + send, F](
 
 fn describe_launch[G: send, H: shareable + inert + send](
     launch: LaunchEnv,
-    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError] nowait],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
     serves_http: Option[bool],
 ) -> Result[(), Exit] {
     let n_place = launch_word(0u64, 0u64)
@@ -699,7 +704,7 @@ fn describe_error(
     }
 }
 
-fn wait_for_host_stop(process: Process, take to: Sender[()]) -> () waits {
+fn wait_for_host_stop(process: Process, take to: Sender[()]) -> () {
     let mut stops = host.stops(process)
     let _ = host.next_stop(mut stops)
     // HangUp also starts shutdown. Restore the default action before draining.
@@ -711,8 +716,8 @@ pub fn serve_main(
     process: Process,
     errors: Stderr,
     tasks: Tasks,
-    start_server: scoped fn(take Receiver[()]) -> Result[Ended, MainError] waits,
-) -> Result[(), Exit] waits {
+    start_server: scoped fn(take Receiver[()]) -> Result[Ended, MainError],
+) -> Result[(), Exit] {
     let (take waiting, take stop) = host_stop(process, tasks)
     let ended = start_server(take stop)
     finish_hosted(take waiting, take ended, errors)
@@ -720,8 +725,8 @@ pub fn serve_main(
 
 pub fn release_manifest[G: send, H: shareable + inert + send](
     take image: ReleaseImage,
-    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError] nowait],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
     n_place: u64,
 ) -> Result[String, OpenError] {
     let registry = placed(place, n_place) ?=> Place

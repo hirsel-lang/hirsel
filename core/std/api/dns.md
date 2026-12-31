@@ -60,15 +60,15 @@ pub fn wire_name(answer: WireAnswer, i: u64, relative: u32) -> Result[(Name, u32
 pub type Config: send { servers: List[Addr], attempts: u8, attempt_ns: u64, udp_payload: u16, cname_chain_max: u64 }
 pub fn defaults(take servers: List[Addr]) -> Config noalloc
 pub fn parse_resolv_conf(b: Bytes) -> Result[Config, Error]
-pub fn exchange_udp(n: Net, server: Addr, body: Bytes, mut reply: Bytes, until: Until) -> Result[u64, Error] waits
-pub fn exchange_tcp(n: Net, server: Addr, body: Bytes, mut reply: Bytes, until: Until) -> Result[u64, Error] waits
-pub fn query(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, kind: RrType, deadline_ns: u64) -> Result[Answer, Error] waits
-pub fn query_wire(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, kind: RrType, limits: WireLimits, deadline_ns: u64) -> Result[WireAnswer, Error] waits
-pub fn a(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64) -> Result[List[u32], Error] waits
-pub fn aaaa(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64) -> Result[List[(u64, u64)], Error] waits
-pub fn mx(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64) -> Result[List[(u16, Name)], Error] waits
-pub fn txt(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64) -> Result[List[Bytes], Error] waits
-pub fn srv(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64, mut rng: rand.Pcg) -> Result[List[(u16, u16, u16, Name)], Error] waits
+pub fn exchange_udp(n: Net, server: Addr, body: Bytes, mut reply: Bytes, until: Until) -> Result[u64, Error]
+pub fn exchange_tcp(n: Net, server: Addr, body: Bytes, mut reply: Bytes, until: Until) -> Result[u64, Error]
+pub fn query(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, kind: RrType, deadline_ns: u64) -> Result[Answer, Error]
+pub fn query_wire(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, kind: RrType, limits: WireLimits, deadline_ns: u64) -> Result[WireAnswer, Error]
+pub fn a(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64) -> Result[List[u32], Error]
+pub fn aaaa(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64) -> Result[List[(u64, u64)], Error]
+pub fn mx(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64) -> Result[List[(u16, Name)], Error]
+pub fn txt(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64) -> Result[List[Bytes], Error]
+pub fn srv(n: Net, r: Random, clock: Clock, cfg: Config, qname: Name, deadline_ns: u64, mut rng: rand.Pcg) -> Result[List[(u16, u16, u16, Name)], Error]
 ```
 
 `Error` is the module's one error type.

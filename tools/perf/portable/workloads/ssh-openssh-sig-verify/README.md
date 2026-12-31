@@ -21,7 +21,7 @@ startup are outside every window.
 ## Sources
 
 [The package](package/ssh.hpkg) is `hirsel.ai/ssh` 1.0.5 from
-[hirsel-lang/ssh at cc0f7b7a625](https://github.com/hirsel-lang/ssh/tree/cc0f7b7a6250278112920d9207fa034adf303c8c).
+[hirsel-lang/ssh at 168d585ab83](https://github.com/hirsel-lang/ssh/tree/168d585ab838e09d9cae14ee3e3e0a7945c8fdd4).
 Its [licence](package/LICENSE) and that of the
 [vectors it uses](package/LICENSE-RUSTCRYPTO-SSH) are beside it.
 

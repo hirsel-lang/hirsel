@@ -9,7 +9,7 @@ startup, oracle hashing, and result disposal are outside each perf window.
 
 The pinned package archives are in [package](package), and `hirsel.lock` pins
 the workbook and XLSX package roots. The archives were packed from
-`hirsel-lang/documents` commit `c9d00216649d5639988ea4c56e04c2d5321251a2`,
+`hirsel-lang/documents` commit `84fa1d354a7db731d384d213ddea64991d9abd3d`,
 `packages/xlsx/xlsx.hirsel`, `stream.hirsel`, and `sheet.hirsel`. The Rust
 peer is built directly from the codeload archive of calamine commit
 `9022e357094bf006bb6f66ea040ba362c52c95ce`.

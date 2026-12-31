@@ -439,11 +439,11 @@ pub type Report { rows: List[Diagnostic], dropped: u64 }
 pub type CompileError = Diagnostics(Report) | Refused(compiler.Refusal)
 pub type EvaluateError = Diagnostics(Report) | Compute(OutOfTime) | Memory(u64) | Failed(List[String]) | Refused(compiler.Refusal)
 
-pub fn closure(c: Compiler, archive: Bytes) -> Result[Closure, CompileError] waits
-pub fn evaluate[F](k: Closure, guest: Guest, abi: compiler.ExportAbi[F], input: Bytes, step_limit: u64, byte_limit: u64) -> Result[Bytes, EvaluateError] waits
-pub fn compile_module[F](k: Closure, guest: Guest, abi: compiler.ExportAbi[F]) -> Result[compiler.ExportRef[F], CompileError] waits
+pub fn closure(c: Compiler, archive: Bytes) -> Result[Closure, CompileError]
+pub fn evaluate[F](k: Closure, guest: Guest, abi: compiler.ExportAbi[F], input: Bytes, step_limit: u64, byte_limit: u64) -> Result[Bytes, EvaluateError]
+pub fn compile_module[F](k: Closure, guest: Guest, abi: compiler.ExportAbi[F]) -> Result[compiler.ExportRef[F], CompileError]
 pub type ComputeModule { wasm: Bytes, digest: Inline[u8, 32], interface: Inline[u8, 32] }
-pub fn compile_compute[F](k: Closure, guest: Guest, abi: ExportAbi[F]) -> Result[ComputeModule, CompileError] waits
+pub fn compile_compute[F](k: Closure, guest: Guest, abi: ExportAbi[F]) -> Result[ComputeModule, CompileError]
 ```
 
 These declarations belong to the `compiler` module beside `ExportAbi`, `ExportRef`,
@@ -453,8 +453,8 @@ The typed form is declared in the `std.guest` module, because a type's canonical
 encoding is the std codec's:
 
 ```hirsel signatures std/guest
-pub fn evaluate[I: codec, O: codec](k: compiler.Closure, guest: compiler.Guest, abi: compiler.ExportAbi[fn(I) -> O], input: I, step_limit: u64, byte_limit: u64) -> Result[O, compiler.EvaluateError] waits
-pub fn adapt[I: codec, O: codec](export: fn(I) -> O, input: Bytes) -> Bytes
+pub fn evaluate[I: codec, O: codec](k: compiler.Closure, guest: compiler.Guest, abi: compiler.ExportAbi[fn(I) -> O nowait], input: I, step_limit: u64, byte_limit: u64) -> Result[O, compiler.EvaluateError]
+pub fn adapt[I: codec, O: codec](export: fn(I) -> O nowait, input: Bytes) -> Bytes
 ```
 
 It encodes `input` with `codec.of[I]()` and decodes the reply with `codec.of[O]()`.
@@ -542,7 +542,7 @@ rest. A report with rejections always has at least one row or a positive
 
 **`evaluate`.** The request is the pinned signature, the guest, the canonical
 encoding of `input` and the two limits. `I` and `O` are `codec` data and the
-export is `fn(I) -> O` with no `waits`. An export that has the pinned signature but is
+export has type `fn(I) -> O nowait`. An export that has the pinned signature but is
 not such a function is refused at its declaration under the checker's rule. The worker adds a source member
 `hirsel_evaluate.hirsel` to the head package whose `run(input: Bytes) -> Bytes`
 calls `std.guest.adapt` with the export; a guest that submits that path is refused
@@ -1412,7 +1412,7 @@ escape its image's lifetime, including inside another value.
 
 **Prepared steps.**
 `code.prepare[M, I, O](take entry, step_limit)`, with
-`entry: Code[fn(M, I) -> (M, O) noalloc]` and `M`, `I`, `O` plain and inert, returns
+`entry: Code[fn(M, I) -> (M, O) nowait noalloc]` and `M`, `I`, `O` plain and inert, returns
 `Result[Prepared[M, I, O], Capacity]`. It pays everything a step can need before any step
 runs: the owner value and one isolation reserve, charged as ordinary memory
 ([MEM-24](budgets.md#mem-24-logical-charges)) at the size of a cause cell and admitted from
@@ -1459,8 +1459,8 @@ publication. Activation waits for none of them.
 
 Call, Dispatch and Unit use one generated adapter per closed entry. Both native engines
 lower the same CoreIR contract. A synchronous Call takes its caller's task, fiber and
-PACK-11 context. Dispatch binds the selected Place's execution to worker stock. A
-`waits` entry runs only where waiting is allowed, with Unit custody for a parked Place.
+PACK-11 context. Dispatch binds the selected Place's execution to worker stock. An
+entry that may wait runs only where waiting is allowed, with Unit custody for a parked Place.
 
 1. The adapter takes the current context, a caller-owned, aligned uninitialized
    result place, then the lowered arguments of `F` in order. Its status reports normal

@@ -109,8 +109,8 @@ fn names(r: Region) -> FixedSpan[String] in r {  // refused: MEM-12, String is n
 
 ```text
 fn build_in[T](r: Region, bytes n: u64,
-               w: scoped fn(mut Dest[T]) -> Result[Child[T], BuildError])
-    -> Result[Builder[T, in r], BuildError]
+               w: scoped fn(mut Dest[T]) -> Result[Child[T], BuildError] nowait)
+    -> Result[Builder[T, in r], BuildError] nowait
 type BuildError = Overflow()
 ```
 
@@ -153,8 +153,8 @@ its final offset:
 
 ```text
 fn build_stream_in[T: streamable](r: Region, bytes n: u64,
-                   w: scoped fn(take Writer[T, in r]) -> Result[Child[T], BuildError])
-    -> Result[Builder[T, in r], BuildError]
+                   w: scoped fn(take Writer[T, in r]) -> Result[Child[T], BuildError] nowait)
+    -> Result[Builder[T, in r], BuildError] nowait
 ```
 
 Its root `T` is a streamable region type: a compact type, which supplies its `W`, or `Text`
@@ -224,7 +224,7 @@ moves nothing and cannot fail.
 
 ```hirsel
 fn doc[T: streamable](r: Region, bytes n: u64,
-    f: scoped fn(take Writer[T, in r]) -> Result[Child[T], BuildError])
+    f: scoped fn(take Writer[T, in r]) -> Result[Child[T], BuildError] nowait)
     -> Result[T in r, BuildError] {
   let b = build_stream_in(r, bytes n, f)?          // refused: MEM-4, T is not a root
   Ok(finish_trim(take b))
@@ -472,7 +472,7 @@ fn cons(take l: String, take tail: Option[Rc[Node]]) -> Rc[Node] {
 fn wrap(take f: HostFile) { let _ = rc.new(take f) }       // refused: LANG-12, at take f: not shareable
 ```
 
-`rc.with_unique[T: shareable, R](mut h: Rc[T], f: scoped fn(mut T) -> R) -> Option[R]`
+`rc.with_unique[T: shareable, R](mut h: Rc[T], f: scoped fn(mut T) -> R nowait) -> Option[R] nowait`
 has the same contract as `arc.with_unique` below, with a non-atomic task-local count
 test and no CONC event because `Rc` is not `send`.
 
@@ -485,8 +485,8 @@ is an event in its unit's event order ([CONC-10](tasks.md#conc-10-event-order));
 never leaves its unit ([CONC-15](tasks.md#conc-15-units)), so the
 count each operation observes is the count that order gives.
 
-`arc.with_unique[T: shareable + send, R](mut h: Arc[T], f: scoped fn(mut T) -> R) ->
-Option[R]` tests whether `h` is the payload's only holder. When the count is 1 it lends
+`arc.with_unique[T: shareable + send, R](mut h: Arc[T], f: scoped fn(mut T) -> R nowait) ->
+Option[R] nowait` tests whether `h` is the payload's only holder. When the count is 1 it lends
 the payload to `f` as `f`'s `mut` parameter, runs `f` once in place and returns `Some(r)`;
 when the count is greater than 1 it returns `None` and `f` does not run. The operation
 itself copies nothing, admits nothing and leaves the count unchanged; `f` may admit as any
@@ -534,7 +534,7 @@ reaches the payload (CONC-10's rule), and every earlier read by another task is 
 before the release that dropped the count to 1.
 
 Copy-on-write is std, not core: `arc.update[T: shareable + send, R](mut h: Arc[T], f:
-scoped fn(mut T) -> R) -> R` runs `f` through `with_unique`, and when
+scoped fn(mut T) -> R nowait) -> R` runs `f` through `with_unique`, and when
 `h` is shared first replaces `h` with a new `Arc` holding `clone(h)`
 ([MEM-17](#mem-17-clone)), releasing the old share. `T: shareable` is the whole clone bound:
 a shareable type holds no resource, scoped value or opaque owner
@@ -704,7 +704,7 @@ opaque owner such as `Causes`.
 - `cell.replace(c: Cell[T], take v: T) -> T` moves the payload out and installs `v`. It
   admits nothing and cannot fail. `cell.set(c, take v)` is `replace` with the old payload
   dropped.
-- `cell.with(c: Cell[T], take a: A, f: fn(mut T, take A) -> R) -> R` lends the payload in
+- `cell.with(c: Cell[T], take a: A, f: fn(mut T, take A) -> R nowait) -> R nowait` lends the payload in
   place to `f` as its `mut` parameter ([OWN-12](ownership.md#own-12-assignment)), moves
   `a` into `f`, and returns `f`'s result. It copies and admits nothing itself; `f` admits
   as any code does, charged to the limit current where it runs

@@ -21,8 +21,8 @@ so its pass may be reused as any other [test's](../../../docs/spec/programs.md#p
 
 ```hirsel
 pub opaque type Source
-pub type Gen[T] { draw: own fn(mut Source) -> T, show: own fn(T, mut String) }
-pub fn make[T](take draw_fn: own fn(mut Source) -> T, take show_fn: own fn(T, mut String)) -> Gen[T] noalloc
+pub type Gen[T] { draw: own fn(mut Source) -> T nowait, show: own fn(T, mut String) nowait }
+pub fn make[T](take draw_fn: own fn(mut Source) -> T nowait, take show_fn: own fn(T, mut String) nowait) -> Gen[T] noalloc
 pub fn draw[T](mut s: Source, g: Gen[T]) -> T
 ```
 
@@ -44,7 +44,7 @@ These are the only operations that record choices.
   means 2^64.
 - `weighted(mut s, k, n) -> bool` records one choice with bound 2. The value 1 is
   true. Fails: Bounds unless `0 < n` and `k <= n`.
-- `span(mut s, label: u64, body: scoped fn(mut Source) -> T) -> T` marks the choices
+- `span(mut s, label: u64, body: scoped fn(mut Source) -> T nowait) -> T` marks the choices
   `body` draws as one span.
 - `reject(mut s)` marks the case invalid. Later draws return 0 and record nothing.
 
@@ -84,10 +84,10 @@ pub fn one_of[T](take gs: List[Gen[T]]) -> Gen[T]
 pub fn pair[A, B](take a: Gen[A], take b: Gen[B]) -> Gen[(A, B)]
 pub fn triple[A, B, C](take a: Gen[A], take b: Gen[B], take c: Gen[C]) -> Gen[(A, B, C)]
 pub fn just[T: plain + inert](value: T) -> Gen[T]
-pub fn map[A, B](take g: Gen[A], take transform: own fn(A) -> B) -> Gen[B]
-pub fn map_shown[A, B](take g: Gen[A], take transform: own fn(A) -> B, take show_fn: own fn(B, mut String)) -> Gen[B]
-pub fn bind[A, B](take g: Gen[A], take next_gen: own fn(A) -> Gen[B]) -> Gen[B]
-pub fn filter[T](take g: Gen[T], take pred: own fn(T) -> bool) -> Gen[T]
+pub fn map[A, B](take g: Gen[A], take transform: own fn(A) -> B nowait) -> Gen[B]
+pub fn map_shown[A, B](take g: Gen[A], take transform: own fn(A) -> B nowait, take show_fn: own fn(B, mut String) nowait) -> Gen[B]
+pub fn bind[A, B](take g: Gen[A], take next_gen: own fn(A) -> Gen[B] nowait) -> Gen[B]
+pub fn filter[T](take g: Gen[T], take pred: own fn(T) -> bool nowait) -> Gen[T]
 pub fn any[T: readable + buildable]() -> Gen[T] noalloc
 ```
 
@@ -146,18 +146,19 @@ counterexample. Its standalone `Gen.show` prints `<generated>`.
 pub type Config {
     seed: u64, cases: u64, max_choices: u64, max_rejects: u64, max_shrinks: u64,
     gen_steps: u64, case_steps: u64, case_bytes: u64, edge_cases: u64,
-    sim_seed: Option[u64], replay: Option[String], observe_shrinks: bool
+    sim_seed: Option[u64], replay: Option[String], observe_shrinks: bool,
+    task_coverage: Option[String]
 }
 pub fn config() -> Config noalloc
 pub fn replay(take c: Config, text: String) -> Config
 pub type Outcome = Passed(u64) | GaveUp(u64, u64) | Falsified(Found)
 pub opaque type Found
-pub fn search[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> Outcome
-pub fn check[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> Result[(), ()]
-pub fn check_coverage[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String], label: String) -> Result[(), ()]
+pub fn search[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String] nowait) -> Outcome
+pub fn check[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String] nowait) -> Result[(), ()]
+pub fn check_coverage[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String] nowait, label: String) -> Result[(), ()]
 pub fn given(cond: bool) noalloc
-pub fn check_rule[T: readable, R: readable](prove: bool, c: Config, take g: Gen[T], take names: List[String], take rule: own fn(T) -> R)
-pub fn check_rule_tasks[T: readable + send, C: send + plain, R: readable](tasks: Tasks, context: C, c: Config, take g: Gen[T], take names: List[String], law: fn(take Case[T, C]) -> R waits) waits
+pub fn check_rule[T: readable, R: readable](prove: bool, c: Config, take g: Gen[T], take names: List[String], take rule: own fn(T) -> R nowait)
+pub fn check_rule_tasks[T: readable + send, C: send + plain, R: readable](tasks: Tasks, context: C, c: Config, take g: Gen[T], take names: List[String], law: fn(take Case[T, C]) -> R)
 pub fn report(f: Found, mut out: String)
 pub fn token(f: Found, mut out: String)
 ```
@@ -193,10 +194,12 @@ never inside a closure or a helper function it calls (`PROG-4`).
 can report how many passing fresh random cases at that call site had at least
 one true `sometimes(label, ...)` call during generation or evaluation. Edge
 attempts, discards, shrinking and replay do not count toward either total.
+For the same observation on `check_tasks`, set `c.task_coverage = Some(label)`
+and use that label in `sometimes`. This leaves the case and shrink budgets unchanged.
 
 ```hirsel
 pub type Case[T: send, C: send + plain]: send { value: T, index: u64, world_seed: u64, tasks: Tasks, context: C }
-pub fn check_tasks[T: send, C: send + plain](tasks: Tasks, context: C, c: Config, g: Gen[T], law: fn(take Case[T, C]) -> Result[(), String] waits) -> Result[(), ()] waits
+pub fn check_tasks[T: send, C: send + plain](tasks: Tasks, context: C, c: Config, g: Gen[T], law: fn(take Case[T, C]) -> Result[(), String]) -> Result[(), ()]
 pub fn world_seed(sim: u64, index: u64) -> u64 noalloc
 ```
 
@@ -216,6 +219,7 @@ pub fn world_seed(sim: u64, index: u64) -> u64 noalloc
 | `sim_seed` | None |
 | `replay` | None |
 | `observe_shrinks` | false |
+| `task_coverage` | None |
 
 Case i draws from `std.rand.new(seed, i)`, so any case can be run alone. A first
 `word` in case 2 of seed 1 returns 0xc4f5a58656eef510.
@@ -271,7 +275,7 @@ Two things these bounds do not cover:
 
 ```hirsel
 pub type AllOutcome = Held(u64, u64) | Truncated(u64, u64) | Unbounded(u64) | Falsified(Found)
-pub fn all[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> AllOutcome
+pub fn all[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String] nowait) -> AllOutcome
 ```
 
 `all` visits choice tapes in lexicographic order, starting with all zeros. After
@@ -320,7 +324,7 @@ alone. While a case shrinks its index stays the same, so its world stays the sam
 
 ```hirsel
 @test
-fn world_matches_plan(e: Env, tasks: Tasks) -> Result[(), ()] waits {
+fn world_matches_plan(e: Env, tasks: Tasks) -> Result[(), ()] {
     let mut c = std.prop.config()
     c.sim_seed = std.sim.world.test_seed(e)
     std.prop.check_tasks(tasks, (), c, std.prop.u64_in(1, 99), fn(take k: std.prop.Case[u64, ()]) -> Result[(), String] {
@@ -374,7 +378,7 @@ pub type CausalityConfig {
     trials: u64,
     max_rejects_per_cut: u64,
     max_refinements: u64,
-    label: Option[fn(String) -> u64]
+    label: Option[fn(String) -> u64 nowait]
 }
 pub fn causality_config(seed: u64) -> CausalityConfig noalloc
 pub type CutSample { cut: u64, hits: u64, completed: u64, requested: u64, rejected: u64 }
@@ -405,8 +409,8 @@ pub type CausalShrink {
 pub fn tape_values(f: Found) -> List[u64]
 pub fn replay_values(text: String, max_choices: u64) -> (u64, List[u64])
 pub fn draw_resumed[T](cfg: Config, g: Gen[T], prefix: List[u64], tail_seed: u64, trial: u64) -> Option[(T, List[u64])]
-pub fn causality_tasks[T: send, C: send + plain](tasks: Tasks, context: C, cfg: Config, g: Gen[T], law: fn(take Case[T, C]) -> Result[(), String] waits, index: u64, values: List[u64], analysis: CausalityConfig) -> CausalityReport waits
-pub fn shrink_causal_tasks[T: send, C: send + plain](tasks: Tasks, context: C, cfg: Config, g: Gen[T], law: fn(take Case[T, C]) -> Result[(), String] waits, index: u64, values: List[u64], analysis: CausalityConfig, summary: CausalityReport) -> CausalShrink waits
+pub fn causality_tasks[T: send, C: send + plain](tasks: Tasks, context: C, cfg: Config, g: Gen[T], law: fn(take Case[T, C]) -> Result[(), String], index: u64, values: List[u64], analysis: CausalityConfig) -> CausalityReport
+pub fn shrink_causal_tasks[T: send, C: send + plain](tasks: Tasks, context: C, cfg: Config, g: Gen[T], law: fn(take Case[T, C]) -> Result[(), String], index: u64, values: List[u64], analysis: CausalityConfig, summary: CausalityReport) -> CausalShrink
 pub fn format_causality(summary: CausalityReport, mut out: String)
 ```
 
@@ -586,8 +590,8 @@ pub fn regression[T](cfg: Config, g: Gen[T], saved: Regression) -> Option[T]
 pub fn retain(mut pool: List[Witness], capacity: u64, saved: Regression, outcome: String)
 pub fn neighbour[T](cfg: Config, g: Gen[T], pool: List[Witness], step: u64) -> Option[(T, Regression)]
 pub fn minimize[T](cfg: Config, g: Gen[T], witness: Witness,
-    observe: scoped fn(T, u64) -> Result[Option[String], String] waits,
-) -> Result[Witness, String] waits
+    observe: scoped fn(T, u64) -> Result[Option[String], String],
+) -> Result[Witness, String]
 ```
 
 1. Check in small `Regression` literals next to their tests. Require
@@ -651,10 +655,10 @@ take an `Env` parameter and call `check_corpus` or `check_tasks_corpus`.
 ```hirsel
 pub type Corpus {
     generator: u64,
-    label: Option[fn(String) -> u64]
+    label: Option[fn(String) -> u64 nowait]
 }
-pub fn check_corpus[T](e: Env, key: Corpus, c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> Result[(), ()]
-pub fn check_tasks_corpus[T: send, C: send + plain](e: Env, tasks: Tasks, context: C, key: Corpus, c: Config, g: Gen[T], law: fn(take Case[T, C]) -> Result[(), String] waits) -> Result[(), ()] waits
+pub fn check_corpus[T](e: Env, key: Corpus, c: Config, g: Gen[T], law: own fn(T) -> Result[(), String] nowait) -> Result[(), ()]
+pub fn check_tasks_corpus[T: send, C: send + plain](e: Env, tasks: Tasks, context: C, key: Corpus, c: Config, g: Gen[T], law: fn(take Case[T, C]) -> Result[(), String]) -> Result[(), ()]
 ```
 
 Use one corpus-backed property per test and one directory per project. Keep

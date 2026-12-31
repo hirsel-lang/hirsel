@@ -411,7 +411,7 @@ and exits. Start the executable again to serve.
 A Place names its startup function once in its entry, with
 `runner.launch_factory(clock, code.describe(place), code.describe(schema), code.describe(startup), code.describe(serve))`.
 The compiler binds the Runner Store and serving entries to that same named
-`fn() -> FrozenBytes`. PACK-17 refuses a program that reaches this binding
+`fn() -> FrozenBytes nowait`. PACK-17 refuses a program that reaches this binding
 without exactly one direct launch, a launch that forwards an unnamed descriptor,
 a reference to the private binding as a function value, or a test image with
 conflicting startup functions. A packed Place must call the startup member named
@@ -612,8 +612,8 @@ implement is `Unsupported`. There are three roles:
 | Role | Exports | Required signature | Grants | Invoked by |
 |---|---|---|---|---|
 | `Serve` | exactly one, named `main` | PROG-3's entry | the grant bindings, approved by the operator for each deploy or by the caller of `hirsel run` | a launch of the assembled executable: `hirsel run`, the host's describe, preview, prepare and serving children, a standalone install |
-| `Replay` | zero or more, one per Place pairing the package offers for replay | `pub fn NAME() -> runner.ReplayEntry[G, H]`, no parameters and not `waits` | none, ever | `hirsel replay` on a standalone stamped backup (below, "Replay of a historical query") |
-| `Publish` | zero or more, each a function the package publishes for invocation by name | a `pub fn`, not `waits`, whose parameter and result types have a PACK-15 adapter and that takes no capability parameter | none: no grant binding names it | [CAC-5](#restore-and-invoke) |
+| `Replay` | zero or more, one per Place pairing the package offers for replay | `pub fn NAME() -> runner.ReplayEntry[G, H]`, with a non-waiting body | none, ever | `hirsel replay` on a standalone stamped backup (below, "Replay of a historical query") |
+| `Publish` | zero or more, each a function the package publishes for invocation by name | a non-waiting `pub fn` whose parameter and result types have a PACK-15 adapter and that takes no capability parameter | none: no grant binding names it | [CAC-5](#restore-and-invoke) |
 
 Roles are compared exactly, also between exports of equal signature. A `Replay` export is
 never launched as a program. Replay of a served call never invokes `main`, even when it
@@ -954,9 +954,9 @@ objects it lacks.
    match the parameter type. For `Foreign[D]` the binding must also name the same
    interface definition identity D. The interface of each listed foreign function is one a
    `Foreign` binding names. A mismatch is `Binding`. For `Replay`: the signature is
-   exactly `fn() -> runner.ReplayEntry[G, H]` for the toolchain's `runner@1` (no parameter,
-   no `waits`), the export has no grant binding, and a recipe with a foreign leaf has no
-   `Replay` export (FFI-8). For `Publish`: the member is `pub`, not `waits`, takes no
+   exactly `fn() -> runner.ReplayEntry[G, H] nowait` for the toolchain's `runner@1`,
+   the export has no grant binding, and a recipe with a foreign leaf has no
+   `Replay` export (FFI-8). For `Publish`: the member is `pub`, cannot wait, takes no
    capability parameter, its parameter and result types have a PACK-15 adapter, and no grant
    binding names it. A grant binding always belongs to `main`. No two leaves have one prefix
    (`Conflict(identity)`, the second leaf's). Before anything is linked, each foreign archive
@@ -1333,7 +1333,7 @@ each keep their own record, bytes and allowance through a host restart and a col
 reported move with it. The deferred PACK-17 law `serving_image_has_no_replay_code` checks that the serving executable's symbols
 and data hold no object reached only from a `Replay` export and its dormant Places hold no
 per-Place replay state (PACK-17); `replay_export_roles`, where a `Replay` export with a
-parameter, a `waits` factory, a recipe with a foreign leaf and a `Replay` export, and two
+parameter, a factory that may wait, a recipe with a foreign leaf and a `Replay` export, and two
 exports with one name are each refused, a `place`-bit program with no `Replay` export builds,
 a zero-parameter `main` listed as `Replay` is refused as a role mismatch, and a `Publish`
 export with a capability parameter or a grant binding is refused;
@@ -4324,16 +4324,16 @@ pub type PublishRefused: codec + send = Uncompiled(String) | BuildUnavailable(St
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt | Waited(String)
 
-pub fn begin_assets(p: Places, generation: u64, manifest: AssetManifest) -> Result[Upload, PublishRefused] waits
+pub fn begin_assets(p: Places, generation: u64, manifest: AssetManifest) -> Result[Upload, PublishRefused]
 pub type PackageRoot: codec + send { root: Inline[u8, 32], len: u64 }
-pub fn begin_packages(p: Places, generation: u64, roots: List[PackageRoot]) -> Result[Upload, PublishRefused] waits
-pub fn finish_packages(p: Places, upload: Upload) -> Result[(), PublishRefused] waits
-pub fn need(p: Places, upload: Upload, cursor: u64) -> Result[AssetPage, PublishRefused] waits
-pub fn put(p: Places, upload: Upload, digest: Inline[u8, 32], offset: u64, chunk: Bytes) -> Result[(), PublishRefused] waits
-pub fn finish_assets(p: Places, upload: Upload) -> Result[AssetSet, PublishRefused] waits
-pub fn publish(p: Places, tree: Tree, guard: PublicationGuard, intent: Intent) -> Result[Published, PublishRefused] waits
-pub fn publication(p: Places, intent: Intent) -> Result[Published, PublishRefused] waits
-pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, template: Template, activation: u64, fates: Fates, intent: Intent) -> Result[Moved, MoveRefused] waits
+pub fn begin_packages(p: Places, generation: u64, roots: List[PackageRoot]) -> Result[Upload, PublishRefused]
+pub fn finish_packages(p: Places, upload: Upload) -> Result[(), PublishRefused]
+pub fn need(p: Places, upload: Upload, cursor: u64) -> Result[AssetPage, PublishRefused]
+pub fn put(p: Places, upload: Upload, digest: Inline[u8, 32], offset: u64, chunk: Bytes) -> Result[(), PublishRefused]
+pub fn finish_assets(p: Places, upload: Upload) -> Result[AssetSet, PublishRefused]
+pub fn publish(p: Places, tree: Tree, guard: PublicationGuard, intent: Intent) -> Result[Published, PublishRefused]
+pub fn publication(p: Places, intent: Intent) -> Result[Published, PublishRefused]
+pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, template: Template, activation: u64, fates: Fates, intent: Intent) -> Result[Moved, MoveRefused]
 ```
 
 **The guard.** `None` expects nothing about the installation, for an installed release as for a
@@ -6808,7 +6808,7 @@ pub type Config: shareable + send { trusted: List[net.Prefix], header_max: u64, 
 
 pub fn config(trusted: List[net.Prefix], header_max: u64, header_ms: u64) -> Result[Config, ()]
 pub fn step(b: Bytes, header_max: u64) -> Result[Step, Refusal] noalloc
-pub fn accept(take s: Socket, peer: Addr, c: Config, time: Clock, accepted_ns: u64) -> Result[(Socket, Header), Refusal] waits
+pub fn accept(take s: Socket, peer: Addr, c: Config, time: Clock, accepted_ns: u64) -> Result[(Socket, Header), Refusal]
 ```
 
 `config` refuses an empty `trusted` list, since such a listener could accept nothing. It also

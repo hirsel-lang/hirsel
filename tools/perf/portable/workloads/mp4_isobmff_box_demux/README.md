@@ -2,7 +2,7 @@
 
 Compares `hirsel.ai/media_container@1` (`mp4.hirsel`, `mp4_init.hirsel`, `mp4_vod.hirsel`,
 `mp4_tables.hirsel`, `mp4_sidx.hirsel`, `mp4_faststart.hirsel`, pinned at
-`hirsel-lang/realtime` commit `95266d1efeef2225556932c1f76eb533d7cdffd9`) against
+`hirsel-lang/realtime` commit `8eceef0da2aad58bd56ef5cdf511970174caa93c`) against
 `axiomatic-systems/Bento4` v1.6.0-641 (`dc264854d1f76c370b65b18d9f303a95f7f21ab1`,
 `AP4_File`, `AP4_AtomSampleTable`, `AP4_MovieFragment`, `AP4_TrunAtom`, `AP4_SidxAtom`,
 and `AP4_SegmentBuilder`), built with

@@ -28,6 +28,21 @@ fn callback_alias_named(
     id: source.syntax.TypeId,
     named: Option[SignatureName],
 ) -> Option[(u32, u32, source.syntax.Range)] {
+    let (first, s, _) = callback_alias_bound(m, unit, id, named)?
+    if s == source.syntax.SCOPED || s == source.syntax.VIEW {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+// Both the slot and the call site read the terminal declaration of an alias chain.
+fn callback_alias_bound(
+    m: source.syntax.Module,
+    unit: u32,
+    id: source.syntax.TypeId,
+    named: Option[SignatureName],
+) -> Option[((u32, u32, source.syntax.Range), u8, bool)] {
     let mut first: Option[(u32, u32, source.syntax.Range)] = None
     let mut from = unit
     let mut ty = id
@@ -51,11 +66,8 @@ fn callback_alias_named(
         if first == None {
             first = Some((a, name.token, name.args))
         }
-        if let FnType(scope: s, ..) = source.syntax.type_expr_of(m, def.ty) {
-            if s == source.syntax.SCOPED || s == source.syntax.VIEW {
-                return first
-            }
-            return None
+        if let FnType(scope: s, waits: waits, ..) = source.syntax.type_expr_of(m, def.ty) {
+            return Some((first?, s, waits))
         }
         from = u
         ty = def.ty
@@ -538,6 +550,53 @@ fn bounded_call_arg(
 
 const EMPTY_HOLDS: String = "empty holds set"
 
+fn callback_bound(mut c: Ctx, ty: u32, waits: bool) -> u32 {
+    let types.CallableOf(
+        scope: scope, params: params, muts: ms, takes: ts, result: result,
+        waits: prior, noalloc: na,
+    ) = c.tys[int.widen(ty)] else {
+        return ty
+    }
+    if prior == waits {
+        return ty
+    }
+    intern(
+        mut c,
+        types.CallableOf(
+            scope: scope, params: params, muts: ms, takes: ts, result: result,
+            waits: waits, noalloc: na,
+        ),
+    )
+}
+
+fn nonwaiting_callable(mut c: Ctx, ty: u32) -> u32 {
+    callback_bound(mut c, ty, false)
+}
+
+// A sibling gives the callable's shape. Its own inferred nowait does
+// not impose that bound on another arm without a written requirement.
+pub fn inferred_arm_hint(mut c: Ctx, ty: u32) -> u32 {
+    if int.widen(ty) < types.FIRST_COMPOSITE {
+        ty
+    } else {
+        callback_bound(mut c, ty, true)
+    }
+}
+
+fn callback_join(mut c: Ctx, a: u32, b: u32) -> Option[u32] {
+    if types.callable_waits(c.tys, a) && nonwaiting_callable(mut c, a) == b {
+        return Some(a)
+    }
+    if types.callable_waits(c.tys, b) && nonwaiting_callable(mut c, b) == a {
+        return Some(b)
+    }
+    None
+}
+
+fn keeps_callback_effect(c: Ctx, e: source.syntax.ExprId) -> bool {
+    c.body.arg == e.index || c.body.callback_arm == e.index
+}
+
 fn closure(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -548,7 +607,7 @@ fn closure(
         scope: sc,
         params: ps,
         result: r,
-        waits: declared_waits,
+        nowait: nowait,
         noalloc: na,
         nofail: nf,
         body: b,
@@ -557,9 +616,6 @@ fn closure(
         return Error(refuse(m, token_of(m, e), "LANG-13", "a function literal"))
     }
     let expected = types.callable_scope(c.tys, want)
-    if declared_waits && expected != None && !types.callable_waits(c.tys, want) {
-        return Error(refuse(m, t, "LANG-8", "a waiting literal needs a `waits` callable"))
-    }
     if na && !nf && expected != None && types.callable_nofail(c.tys, want) {
         return Error(refuse(m, t, "LANG-8", "a `noalloc` literal does not fit a `nofail` callable"))
     }
@@ -594,7 +650,7 @@ fn closure(
             items,
             modes,
             result,
-            declared_waits,
+            false,
             na,
             nf,
         )?
@@ -710,7 +766,8 @@ fn closure(
     }
     let outer_breaks = replace(mut c.body.breaks, ir.empty_list())
     let outer_waits = c.body.waits
-    c.body.waits = declared_waits
+    let outer_site = replace(mut c.body.wait_site, NoWaitSite)
+    c.body.waits = inferred_wait(c.waits, cleanup_literal(m, e.index))
     let outer_noalloc = c.body.noalloc
     let outer_nofail = c.body.nofail
     let exits = if result == types.NO_TYPE {
@@ -733,11 +790,9 @@ fn closure(
         let p = m.params[int.widen(ps.start) + k]
         let _ = bind(m, mut c, p.name, params[k], writable_mode(modes[k]))
     }
-    let fixed = expected_result != types.NO_TYPE && types.callable_waits(c.tys, want)
-    let admits = replace(mut c.waits.admits, fixed)
     let body = expr(m, mut c, b, result)
-    c.waits.admits = admits
-    let inferred_waits = c.body.waits
+    let closure_waits = c.body.waits
+    let site = replace(mut c.body.wait_site, outer_site)
     for k in 0u64 .. mark {
         c.item.local_binding[int.widen(outer[k])] = held[k]
     }
@@ -752,9 +807,18 @@ fn closure(
         return Error(refuse(m, t, "LANG-13", "function literal nesting"))
     }
     let got = body?
-    let closure_waits = declared_waits || inferred_waits
+    if closure_waits && nowait && c.waits.explaining == None {
+        let mut r = refuse(m, t, "LANG-8", "a `nowait` literal reaches a waiting operation")
+        let reason = if let NoWaitSite = site && inferred_wait(c.waits, cleanup_literal(m, e.index)) {
+            WaitCleanup
+        } else {
+            site
+        }
+        explain_wait(m, c, mut r, NONE, reason, Some((e, want)))
+        return Error(take r)
+    }
     if closure_waits && expected != None && !types.callable_waits(c.tys, want) {
-        return Error(refuse(m, t, "LANG-8", "a waiting literal needs a `waits` callable"))
+        return Error(refuse(m, t, "LANG-8", "a waiting literal does not fit a `nowait` callable"))
     }
     if expected_result == types.NO_TYPE {
         if result == types.NO_TYPE {
@@ -764,6 +828,10 @@ fn closure(
                     let rt = c.item.types[int.widen(v.index)]
                     if result == types.NEVER {
                         result = rt
+                    } else if result != rt {
+                        if let Some(bound) = callback_join(mut c, result, rt) {
+                            result = bound
+                        }
                     }
                     expect(m, c, v, rt, result)?
                 }
@@ -778,7 +846,6 @@ fn closure(
             params: slots,
             muts: ms,
             takes: ts,
-            waits: w,
             noalloc: noalloc,
             ..,
         ) = c.tys[int.widen(ty)] else {
@@ -792,7 +859,7 @@ fn closure(
                 muts: ms,
                 takes: ts,
                 result: result,
-                waits: closure_waits || w,
+                waits: closure_waits,
                 noalloc: noalloc,
             ),
         )
@@ -895,6 +962,11 @@ fn closure(
     }
     if !owning && list.len(caps) > 0 && c.body.arg != e.index {
         return Error(refuse(m, t, "OWN-21", "a scoped literal cannot escape its captures"))
+    }
+    // An inferred scoped literal may keep its provisional scope when it
+    // writes a capture or calls a scoped parameter. Its effect is still inferred.
+    if expected == None || nowait || keeps_callback_effect(c, e) {
+        ty = callback_bound(mut c, ty, closure_waits)
     }
     let at: u64 = int.widen(e.index)
     c.item.kind[at] = CLOSURE
@@ -1243,8 +1315,9 @@ fn describe(
         let Some((params, result)) = types.callable_parts(c.tys, hint) else {
             return Error(refuse(m, t, "LANG-12", "a generic function is only called"))
         }
-        let f = callable_instance(m, mut c, named, t, params, result)?
+        let (f, variant) = callable_instance(m, mut c, named, t, params, result)?
         if m.functions[int.widen(f)].generics.len != 0 {
+            let _ = open_named_effect(m, mut c, f, variant, t, hint, false)?
             let _ = set(mut c, a.value, hint)
             c.item.kind[int.widen(e.index)] = LIBRARY_CALL
             return Ok(intern(
@@ -1605,14 +1678,20 @@ fn callable_instance(
     at: u32,
     params: List[u32],
     result: u32,
-) -> Result[u32, Refusal] {
+) -> Result[(u32, u32), Refusal] {
     let def = m.functions[int.widen(f)]
     let g = def.generics
     if g.len == 0 {
         if c.item.inspection.enabled {
             require_header(mut c, int.widen(f))?
         }
-        return Ok(f)
+        let mut key: List[u32] = []
+        if int.widen(def.params.len) == list.len(params)
+            && specialize_callbacks(m, c, def, def.params, params, mut key) {
+            let target = option.unwrap_or(instance_of(m, mut c, GENERIC_FUNCTION, f, key, at)?, f)
+            return Ok((target, NONE))
+        }
+        return Ok((f, NONE))
     }
     if int.widen(def.params.len) != list.len(params) {
         return Error(refuse(
@@ -1642,7 +1721,44 @@ fn callable_instance(
         }
         bounded(m, mut c, low(g) + k, bound[k], at)?
     }
-    call_instance(m, mut c, f, bound, at, result)
+    let narrowed = specialize_callbacks(m, c, def, def.params, params, mut bound)
+    let target = call_instance(m, mut c, f, bound, at, result)?
+    let variant = if c.generic.open && narrowed && target == f && open_body(m, c, def) {
+        open_callback_variant(m, mut c, f, bound, at)?
+    } else {
+        NONE
+    }
+    Ok((target, variant))
+}
+
+// A template has no concrete signature while the enclosing type is open.
+// Its inferred suspension still determines whether the value fits.
+fn open_named_effect(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    target: u32,
+    variant: u32,
+    at: u32,
+    want: u32,
+    narrow: bool,
+) -> Result[u32, Refusal] {
+    if !c.generic.open {
+        return Ok(want)
+    }
+    let waits = if variant != NONE {
+        c.waits.open.rows[int.widen(variant)].waits
+    } else {
+        m.functions[int.widen(target)].waits || wait_type(mut c, target)
+    }
+    if waits && !types.callable_waits(c.tys, want) {
+        return Error(refuse(
+            m, at, "LANG-13", ir.cat2("the function does not fit ", text(m, c, want)),
+        ))
+    }
+    if !waits && narrow {
+        return Ok(nonwaiting_callable(mut c, want))
+    }
+    Ok(want)
 }
 
 fn function_value(
@@ -1686,10 +1802,11 @@ fn named_fits(
     params: List[u32],
     result: u32,
 ) -> Result[u32, Refusal] {
-    let target = callable_instance(m, mut c, f, t, params, result)?
+    let (target, variant) = callable_instance(m, mut c, f, t, params, result)?
     let index: u64 = int.widen(target)
     if m.functions[index].generics.len != 0 {
-        return Ok(want)
+        let narrow = keeps_callback_effect(c, e)
+        return open_named_effect(m, mut c, target, variant, t, want, narrow)
     }
     trace_callee(mut c, index)
     let sig_params = ir.dup(c.signatures[index].params)
@@ -1715,7 +1832,8 @@ fn named_fits(
         fits = fits && k < list.len(params) && sig_params[k] == params[k] && mode == modes[k]
     }
     let allows_waits = types.callable_waits(c.tys, want)
-    if !fits || !allows_waits && (m.functions[index].waits || wait_type(mut c, target)) {
+    let actual_waits = m.functions[index].waits || wait_type(mut c, target)
+    if !fits || !allows_waits && actual_waits {
         return Error(refuse(
             m,
             t,
@@ -1762,8 +1880,13 @@ fn named_fits(
     let at: u64 = int.widen(e.index)
     c.item.kind[at] = FUNCTION_VALUE
     c.item.target[at] = target
-    note_target(mut c, target, want)
-    Ok(want)
+    let actual = if allows_waits && !actual_waits && keeps_callback_effect(c, e) {
+        nonwaiting_callable(mut c, want)
+    } else {
+        want
+    }
+    note_target(mut c, target, actual)
+    Ok(actual)
 }
 
 // Every body records its own targets, so that a saved body still has them once
@@ -1794,7 +1917,7 @@ fn isolated_body(
     x: source.syntax.ExprId,
     want: u32,
 ) -> Result[u32, Refusal] {
-    let Closure(result: None, waits: false, token: t, ..) = source.syntax.expr(m, x) else {
+    let Closure(result: None, token: t, ..) = source.syntax.expr(m, x) else {
         return Ok(types.NO_TYPE)
     }
     let Some((outcome, _)) = types.result_parts(c.tys, want) else {
@@ -1864,7 +1987,7 @@ fn passed(
                             "a generic function is only called",
                         ))
                     }
-                    let f = callable_instance(
+                    let (f, variant) = callable_instance(
                         m,
                         mut c,
                         named,
@@ -1873,6 +1996,9 @@ fn passed(
                         result,
                     )?
                     if m.functions[int.widen(f)].generics.len != 0 {
+                        let _ = open_named_effect(
+                            m, mut c, f, variant, token_of(m, a.value), hint, false,
+                        )?
                         return Ok(set(mut c, a.value, want))
                     }
                     f
@@ -1985,7 +2111,7 @@ fn disjoint(m: source.syntax.Module, c: Ctx, args: source.syntax.Range) -> Resul
 
 fn callable_effects(m: source.syntax.Module, mut c: Ctx, n: u32, ft: u32) -> Result[(), Refusal] {
     if types.callable_waits(c.tys, ft) {
-        c.body.waits = true
+        wait_here(mut c, WaitCallback(n))
     }
     if c.body.nofail && !types.callable_nofail(c.tys, ft) {
         return Error(refuse(m, n, "LANG-8", "a `nofail` function calls one that may fail"))
@@ -2215,14 +2341,17 @@ fn closure_moves(
             copied_tuple(m, c, p.ty, c.item.local_ty[w.base + j]),
         )
     }
-    with_moves(
+    let outer_literal = replace(mut c.waits.cleanup.literal, ir.narrow(at))
+    let walked = with_moves(
         mut c,
         ClosureMoves,
         fn(mut ctx) {
             let _ = returned(m, mut ctx, mut inner, body)?
             Ok(())
         },
-    )?
+    )
+    c.waits.cleanup.literal = outer_literal
+    walked?
     let noalloc = na || types.callable_noalloc(c.tys, c.item.lifted[k].ty)
     if noalloc {
         cleanup_slots(m, mut c, inner)?
@@ -2962,7 +3091,7 @@ fn named_mapper(
     if named.private_kernel || named.secret_fn {
         return Error(refuse(m, at, "PROG-2", PRIVATE_CALLABLE))
     }
-    let target = callable_instance(m, mut c, item, at, [err], ferr)?
+    let (target, variant) = callable_instance(m, mut c, item, at, [err], ferr)?
     let def = m.functions[int.widen(target)]
     trace_callee(mut c, int.widen(target))
     if def.params.len != 1
@@ -2970,7 +3099,11 @@ fn named_mapper(
         || def.generics.len == 0 && c.signatures[int.widen(target)].params[0] != err {
         return Error(refuse(m, at, "LANG-13", "a mapper must accept the error by take"))
     }
-    wait_call(mut c, target, def.waits)
+    if variant != NONE {
+        open_callback_call(mut c, variant, at)
+    } else {
+        wait_call(m, mut c, target, at)
+    }
     if c.body.nofail && !def.nofail {
         return Error(refuse(m, at, "LANG-8", "a `nofail` function calls one that may fail"))
     }

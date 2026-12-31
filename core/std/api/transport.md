@@ -8,10 +8,10 @@ with thin adapters for WebTransport, WebSocket (reusing [`std.websocket`](websoc
 and length-prefixed TCP/native streams (reusing [`std.wire`](wire.md) and
 [`std.cursor`](cursor.md)).
 
-All pure state-machine operations in `transport.hirsel` require no `waits` and
-no host capabilities, and all public data types derive `codec` so a freestanding
+The pure state-machine operations in `transport.hirsel` never wait and need
+no host capabilities. All public data types derive `codec` so a freestanding
 Wasm32 Compute Machine can expose transport state and steps directly to a browser
-or Node host bridge. Thin native `waits` socket helpers (`flush_tcp`, `recv_tcp`,
+or Node host bridge. Native socket helpers that may wait (`flush_tcp`, `recv_tcp`,
 `flush_ws`, `recv_ws`) in `transport_native.hirsel` drive the same `Session` over
 `ReadHalf` and `WriteHalf`.
 

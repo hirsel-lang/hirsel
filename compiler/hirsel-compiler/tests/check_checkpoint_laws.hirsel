@@ -110,9 +110,9 @@ fn direct_checkpoint_recomputes_constants_layout_and_effects() {
         #|type CellValue { value: i64 }
         #|fn compute() -> i64 { 4 }
         #|const K: i64 = compute()
-        #|fn read() -> CellValue { CellValue(value: K) }
-        #|fn caller() -> i64 nowait { read().value }
-        #|fn main() -> i64 { caller() }
+        #|fn read(pause: fn()) -> CellValue { CellValue(value: K) }
+        #|fn caller(pause: fn()) -> i64 nowait { read(pause).value }
+        #|fn main() -> i64 { caller(fn() {}) }
         #|
     let mut saved = check.no_checkpoint()
     let cold = checkpoint_image(mut saved, base)
@@ -124,7 +124,7 @@ fn direct_checkpoint_recomputes_constants_layout_and_effects() {
         "CellValue(value: K)",
         "CellValue(tag: 9, value: K)",
     )
-    let bad = swap(changed, "-> CellValue {", "-> CellValue waits {")
+    let bad = swap(changed, "-> CellValue {", "-> CellValue { pause();")
     let inferred = swap(bad, " nowait", "")
     let mut fresh = read_single(bad)
     let Error(r) = check.check(mut fresh) else {
@@ -853,7 +853,7 @@ fn reused_bodies_resolve_every_saved_target_kind_after_renumbering() {
         #|}
         #|type Item: codec { x: u64 }
         #|fn step(take s: u64, key: u64, v: Item) -> (u64, Option[Item]) { (s + key, Some(v)) }
-        #|fn flows() waits {
+        #|fn flows() {
         #|    let mut f = flow.new()
         #|    let (sink, out): (Sink[Item], Into[Item]) = result.unwrap(flow.sink(mut f))
         #|    let input = result.unwrap(flow.stage(mut f, out, 2, bytes 0, steps 1000, 0, step))
@@ -4054,5 +4054,173 @@ fn private_additions_reject_short_bound_tables_with_and_without_a_remap() {
         barrier_parity(warm, cold)
         assert(barrier_count(warm, "bound_headers") == 0)
         assert(prior.facts.schedule == empty.facts.schedule)
+    }
+}
+
+@test
+fn saved_generic_waits_follow_an_edit_to_a_concrete_callee() {
+    let app =
+        #|fn id[T: plain](take x: T) -> T { take x }
+        #|pub fn main() -> Result[(), Exit] { let _ = id(4u64); Ok(()) }
+        #|
+    let clean =
+        #|fn leaf(c: Clock) { let _ = c }
+        #|fn bridge[T](x: T, c: Clock) { leaf(c) }
+        #|fn guard[T](x: T, c: Clock) nowait { bridge(x, c) }
+        #|
+    let files: List[String] = [clone(clean), clone(app)]
+    let first = header_turn(check.no_checkpoint(), files, "initial generic calls")
+    let Some(saved) = view first.saved else {
+        fail("missing open body proof")
+    }
+    let repeat = header_turn(saved, files, "replayed generic calls")
+    assert(repeat.bound && list.is_empty(repeat.refusals))
+    let changed = swap(clean, "let _ = c", "host.sleep_until(c, 0)")
+    let edited = header_turn(saved, [take changed, clone(app)], "a waiting callee in a generic")
+    assert(edited.refusals == ["a `nowait` function reaches a waiting operation"])
+    let watched = swap(clean, "bridge(x, c)", "let f = fn(q: Clock) nowait { leaf(q) }")
+    let first_closure = header_turn(check.no_checkpoint(), [clone(watched), clone(app)], "literal")
+    let Some(before) = view first_closure.saved else {
+        fail("missing open literal proof")
+    }
+    let closure = swap(watched, "let _ = c", "host.sleep_until(c, 0)")
+    let bad = header_turn(before, [take closure, take app], "a waiting callee in a literal")
+    assert(bad.refusals == ["a `nowait` literal reaches a waiting operation"])
+}
+
+@test
+fn nowait_reports_a_shortest_checked_suspension_path_after_edits() {
+    let cycle =
+        #|fn long_way(c: Clock) { cycle(c) }
+        #|fn cycle(c: Clock) { if true { long_way(c) } else { host.sleep_until(c, 1) } }
+        #|fn short_way(c: Clock) { host.sleep_until(c, 0) }
+        #|
+    let choose =
+        #|fn invoke[T](x: T, c: Clock, f: scoped fn(T, Clock)) { f(x, c) }
+        #|fn choose[T](x: T, c: Clock, a: scoped fn(T, Clock), b: scoped fn(T, Clock)) {
+        #|    invoke(x, c, a); b(x, c)
+        #|}
+        #|fn guard[T](x: T, c: Clock) nowait {
+        #|
+    let rotated = swap(choose, "invoke(x, c, a); b(x, c)", "if false { choose(x, c, b, a) } else { a(x, c) }")
+    let quiet = "fn(t: T, q: Clock) {}"
+    let slow = "fn(t: T, q: Clock) { host.sleep_until(q, 0) }"
+    let left = "choose(x, c, \(slow), \(quiet))"
+    let right = "choose(x, c, \(quiet), \(slow))"
+    let cases: List[(String, String)] = [
+        ("\(choose)\(left); \(right) }\n", "guard -> choose -> callback b"),
+        ("\(choose)\(right); \(left) }\n", "guard -> choose -> callback b"),
+        ("\(rotated)\(right) }\n", "guard -> choose -> choose -> callback a"),
+        ("\(rotated)\(right); \(left) }\n", "guard -> choose -> callback a"),
+        (
+            "fn guard(c: Clock) nowait { host.sleep_until(c, 0) }\n",
+            "guard -> host.sleep_until",
+        ),
+        (
+            "fn guard(out: Stdout) nowait { let _ = stdout.write(out, \"\") }\n",
+            "guard -> stdout.write",
+        ),
+        (
+            "fn guard(a: Args) nowait { let _ = args.executable(a) }\n",
+            "guard -> args.executable",
+        ),
+        (
+            "\(cycle)fn guard(c: Clock) nowait { long_way(c); short_way(c) }\n",
+            "guard -> short_way -> host.sleep_until",
+        ),
+        (
+            "fn guard(c: Clock) nowait { long_way(c) }\n\(cycle)",
+            "guard -> long_way -> cycle -> host.sleep_until",
+        ),
+        (
+            "fn guard(c: Clock) nowait { long_way(c); host.sleep_until(c, 0) }\n\(cycle)",
+            "guard -> host.sleep_until",
+        ),
+        (
+            "fn guard(c: Clock, f: scoped fn(Clock)) nowait { f(c) }\n",
+            "guard -> callback f",
+        ),
+        (
+            "fn apply(c: Clock, f: scoped fn(Clock)) { f(c) }\nfn guard(c: Clock) nowait { apply(c, fn(q: Clock) { host.sleep_until(q, 0) }) }\n",
+            "guard -> apply -> callback f",
+        ),
+        (
+            "fn ignore(f: scoped fn(Clock)) {}\nfn guard(c: Clock) nowait { ignore(fn(q: Clock) { host.sleep_until(q, 0) }); short_way(c) }\n\(cycle)",
+            "guard -> short_way -> host.sleep_until",
+        ),
+        (
+            "resource type Timer { c: Clock } drop(r) { short_way(r.c) }\nfn guard(c: Clock) nowait { let r = Timer(c: c) }\n\(cycle)",
+            "guard -> drop Timer -> short_way -> host.sleep_until",
+        ),
+        (
+            "fn guard(take h: Task[u64]) nowait {}\n",
+            "guard -> drop Task",
+        ),
+        (
+            "fn guard(c: Clock) nowait { later(c); earlier(c) }\nfn earlier(c: Clock) { host.sleep_until(c, 0) }\nfn later(c: Clock) { host.sleep_until(c, 1) }\n",
+            "guard -> later -> host.sleep_until",
+        ),
+        (
+            "\(cycle)fn relay[T](x: T, c: Clock) { short_way(c) }\nfn guard[T](x: T, c: Clock) nowait { relay(x, c) }\n",
+            "guard -> relay -> short_way -> host.sleep_until",
+        ),
+        (
+            "\(cycle)fn relay[T](x: T, c: Clock, f: scoped fn(T)) { f(x); short_way(c) }\nfn guard[T](x: T, c: Clock) nowait { relay(x, c, fn(t: T) {}) }\n",
+            "guard -> relay -> short_way -> host.sleep_until",
+        ),
+        (
+            "fn choose[T](x: T, c: Clock, a: scoped fn(T, Clock), b: scoped fn(T, Clock)) { a(x, c) }\nfn guard[T](x: T, c: Clock) nowait { choose(x, c, fn(t: T, q: Clock) {}, fn(t: T, q: Clock) { host.sleep_until(q, 0) }); choose(x, c, fn(t: T, q: Clock) { host.sleep_until(q, 0) }, fn(t: T, q: Clock) {}) }\n",
+            "guard -> choose -> callback a",
+        ),
+        (
+            "fn apply[T](x: T, take h: Task[u64], f: scoped fn(T)) { f(x) }\nfn guard[T](x: T, take h: Task[u64]) nowait { apply(x, take h, fn(t: T) {}) }\n",
+            "guard -> apply -> drop Task",
+        ),
+        (
+            "fn guard[T](x: T, take h: Task[u64]) nowait {}\n",
+            "guard -> drop Task",
+        ),
+        (
+            "fn identity[T](c: Clock, x: T) { host.sleep_until(c, 0) }\nfn guard(c: Clock) nowait { identity(c, 1u64) }\n",
+            "guard -> identity -> host.sleep_until",
+        ),
+        (
+            "\(cycle)fn use_cb(f: scoped fn(Clock)) {}\nfn build() { use_cb(fn(q: Clock) nowait { short_way(q); long_way(q) }) }\n",
+            "literal -> short_way -> host.sleep_until",
+        ),
+        (
+            "fn build() { let f = fn(q: Clock) nowait { host.sleep_until(q, 0) } }\n",
+            "literal -> host.sleep_until",
+        ),
+        (
+            "resource type Timer { c: Clock } drop(r) { host.sleep_until(r.c, 0) }\nfn build() { let f = fn(take x: Timer) nowait {} }\n",
+            "literal -> cleanup",
+        ),
+    ]
+    let mut session = check.session()
+    for (text, path) in view cases {
+        let control = swap(text, " nowait {", " {")
+        let mut accepted = inc_read_units([("main", clone(control))])
+        assert(result.is_ok(check.check_session(mut session, mut accepted)))
+        let mut fresh = inc_read_units([("main", clone(text))])
+        let Error(refused) = check.check(mut fresh) else {
+            fail("fresh check accepted \(path)")
+        }
+        let Some(f) = check.finding(refused) else {
+            fail("missing suspension finding")
+        }
+        assert(f.rule == "LANG-8" && f.at == refused.span)
+        if !string.starts_with(path, "literal -> ") {
+            assert(f.declared == Some("nowait") && f.required == Some("may wait"))
+        }
+        assert(f.message == "\(refused.message). Suspension path: \(path)", f.message)
+        for _ in 0u64 .. 2 {
+            let mut warm = inc_read_units([("main", clone(text))])
+            let Error(replayed) = check.check_session(mut session, mut warm) else {
+                fail("resident check accepted \(path)")
+            }
+            assert(replayed.span == refused.span && replayed.message == refused.message)
+            assert(check.finding(replayed) == Some(clone(f)))
+        }
     }
 }

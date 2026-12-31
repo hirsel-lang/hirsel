@@ -1499,7 +1499,7 @@ names in a codec descriptor, the initialiser of every constant it reads, and the
 clone function of every type its layouts use. A generic function is reached once per instance. The
 set is the same at any job count.
 
-A reached instance is refused when it is declared `waits`, when it is a foreign function, when its
+A reached instance is refused when it may wait, when it is a foreign function, when its
 retained code reaches `target.unsupported`, or when its retained code holds a
 [runtime operation compute does not provide](core.md), a dynamic pack export call, a host file
 buffer allocation, or an indirect call whose targets are not all reached functions.
@@ -1822,7 +1822,7 @@ build evidence. Omit `--emit`, `--recipe`, `--remote`, workspace selectors,
 | `compiler_revision`, `target_cpu`, `runtime_abi_revision` | The compiler, the processor level and the runtime that the row holds for. |
 | `function`, `body_digest` | The function's name, and the SHA-256 digest of its machine code before the link. |
 | `grants` | The capability types among its parameters. |
-| `noalloc`, `waits` | Whether it is declared `noalloc`, and 1 when it is declared `waits` or else 0. |
+| `noalloc`, `waits` | Whether it is declared `noalloc`, and 1 when the instance may wait or else 0. |
 | `body_steps` | The places in its body that charge work. |
 | `free_call`, `small_task_leaf` | Whether a call to it charges nothing, and whether it runs without a stack check. |
 | `ir_counts` | The `calls`, `drops`, `ticks`, `places`, `reads`, `stores` and `branches` in its body. |

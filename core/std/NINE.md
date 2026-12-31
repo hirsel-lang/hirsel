@@ -183,7 +183,7 @@ Batches are owned and moved from task to task. Transform allocates the uppercase
 
 - `channel.new` (3 channels: q1, q2 and a 1-slot gate the transform waits on),
   `channel.sender`, `channel.send`, `channel.try_send`, `channel.receive`
-- `task.spawn` with a plain `fn(take X) -> R waits` per stage (it captures nothing, so it holds
+- `task.spawn` with a plain `fn(take X) -> R` per stage (it captures nothing, so it holds
   no resource, LANG-14) and its endpoints as `x`; `task.join`, `task.cancel`,
   `task.check_cancel`
 - `string.from` for the new uppercase row (site `batch2.output`), then `string.make_ascii_upper`

@@ -19,7 +19,7 @@ make -C "$out" -f "$PWD/Makefile" check
 ## Sources
 
 The [lock](hirsel.lock) pins the archives produced by `hirsel pack .` at
-[H2 6.0.0](https://github.com/hirsel-lang/h2/tree/379aa3657360ddeb8c4bb0aaf9474c66644cb611)
+[H2 6.0.0](https://github.com/hirsel-lang/h2/tree/3c0d3b2d8af606c1dbbbe85fd3cbb9f3866bf9c5)
 and [http_wire 1.0.6](https://github.com/hirsel-lang/http_wire/tree/b0bf291f084ab43df9cb9dbdf85d5b8134ee6d66).
 See the [package notices](package/README.md).
 The [Makefile](Makefile) checks the source archive digest, generates the

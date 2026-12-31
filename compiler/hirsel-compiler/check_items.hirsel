@@ -345,7 +345,6 @@ fn bare_context(
         has_foreign: reads_foreign(m),
         wasm_kinds: ir.empty_list(),
         program_units: program_units(m),
-        program: None,
         declarations: if settled {
             replace(mut headers.declarations, map.new())
         } else {
@@ -407,8 +406,7 @@ fn bare_context(
 
 pub const REGION_VALUE: String = "compact values require region operations outside the subset"
 
-// The program entry of a package whose tests are selected. It may wait
-// undeclared here as it may when it is the entry.
+// The native program root remains a build input when its tests are selected.
 fn tested_program(m: source.syntax.Module, selected: MemberEntry) -> Option[u32] {
     let (module, function) = view selected.bindings.program?
     for i in 0u64 .. list.len(m.functions) {
@@ -422,14 +420,6 @@ fn tested_program(m: source.syntax.Module, selected: MemberEntry) -> Option[u32]
         }
     }
     None
-}
-
-// Whether body `i` may wait only because it is the entry. A function that declares `waits` and a
-// test may wait in any role. This is all a body can tell of the entry, so it is what its keys hold.
-fn waits_as_entry(m: source.syntax.Module, c: Ctx, i: u64, entry: Option[u32]) -> bool {
-    let f = view m.functions[i]
-    let row: Option[u32] = Some(ir.narrow(i))
-    !f.waits && !is_any_test(f) && (entry == row || c.program == row)
 }
 
 // Check the declaration of record `i`.
@@ -755,6 +745,56 @@ fn concrete_header(
     got
 }
 
+// A take parameter starts with the caller's value but can be replaced.
+// Check only specialized take slots, including writes through a mutable loan.
+fn callback_replaced(m: source.syntax.Module, c: Ctx, f: source.syntax.Function, name: u32) -> bool {
+    let nodes = written_nodes(m, f.body)
+    let mut writes: List[u32] = []
+    for s in nodes.stmts {
+        if let Assign(target: target, ..) = m.stmts[int.widen(s)] {
+            if let Some(n) = assigned(m, target) && same_name(m, n, name) {
+                ir.push(mut writes, n)
+            }
+        }
+    }
+    for i in nodes.args {
+        let a = m.args[int.widen(i)]
+        if a.mode == source.syntax.MUT {
+            if let Some(n) = assigned(m, a.value) && same_name(m, n, name) {
+                ir.push(mut writes, n)
+            }
+        }
+    }
+    if list.is_empty(writes) {
+        return false
+    }
+    // Start just inside the parameter list. A write to the parameter is
+    // free in that scope. A shadowing local, pattern or closure binds it.
+    let mut idx = empty_rev_index()
+    let mut body = bare_nodes(0)
+    let sites = expr_sites(m, c, mut idx, f.unit, no_scope(), f.body, mut body)
+    for site in view sites {
+        if site.how == Read && list.contains(writes, site.name) {
+            return true
+        }
+    }
+    false
+}
+
+fn callback_input(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: source.syntax.Function,
+    p: source.syntax.Param,
+    t: u32,
+    quiet: bool,
+) -> u32 {
+    if quiet && (p.mode != source.syntax.TAKE || !callback_replaced(m, c, f, p.name)) {
+        return nonwaiting_callable(mut c, t)
+    }
+    t
+}
+
 fn concrete_header_body(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -765,6 +805,13 @@ fn concrete_header_body(
     let mut params: List[u32] = list.with_capacity(int.widen(f.params.len))
     let mut modes: List[u8] = list.with_capacity(int.widen(f.params.len))
     enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
+    let mut callback = 0u64
+    let mut end = 0u64
+    if c.generic.current != NONE {
+        let x = c.generic.instances.rows[int.widen(c.generic.current)]
+        callback = int.widen(x.start) + list.len(c.generic.types)
+        end = int.widen(x.start + x.len)
+    }
     let mut seen: Map[Bytes, bool] = map.new()
     for k in 0u64 .. int.widen(f.params.len) {
         let p = m.params[int.widen(f.params.start) + k]
@@ -792,7 +839,14 @@ fn concrete_header_body(
             t
         }
         count_type(m, p, pt)?
-        ir.push(mut params, pt)
+        let mut input = pt
+        if callback < end && specializes_callback(m, c.tys, f.unit, p, pt) {
+            let actual = c.generic.instances.args[callback]
+            let quiet = !types.callable_waits(c.tys, actual)
+            input = callback_input(m, mut c, f, p, pt, quiet)
+            callback += 1
+        }
+        ir.push(mut params, input)
         ir.push(mut modes, passing_mode(m, p))
     }
     let anchor = declared_anchor(m, f)?
@@ -854,7 +908,6 @@ fn check_function_body(
     m: source.syntax.Module,
     mut c: Ctx,
     i: u64,
-    _: Option[u32],
 ) -> Result[(), Refusal] {
     let f = m.functions[i]
     while list.len(c.entered) <= i {
@@ -888,7 +941,7 @@ fn check_function_body(
         let p = m.params[int.widen(f.params.start) + k]
         let _ = bind(m, mut c, p.name, inputs[k], writable_mode(passing_mode(m, p)))
     }
-    c.body.waits = f.waits
+    c.body.waits = f.waits && c.waits.open.active == NONE
     c.waits.caller = if c.waits.collect {
         ir.narrow(i)
     } else {
@@ -918,11 +971,11 @@ fn check_function_body(
         c.signatures[i].result = got
         c.body.kind = FnBody(result: got, view_result: false, views: None)
     }
-    if caller != NONE && !f.waits && c.body.waits {
+    if caller != NONE && (!f.waits || c.waits.open.active != NONE) && c.body.waits {
         ir.push(mut c.waits.seeds, caller)
     }
-    if f.nowait && c.body.waits {
-        return Error(nowait_refusal(m, i))
+    if f.nowait && c.body.waits && c.waits.explaining == None {
+        return Error(nowait_refusal(m, c, i, c.body.wait_site))
     }
     if f.codec_value {
         codec_arithmetic(m, c, f.body)?
@@ -945,8 +998,232 @@ fn check_function_body(
     Ok(())
 }
 
-fn nowait_refusal(m: source.syntax.Module, i: u64) -> Refusal {
-    refuse(m, m.functions[i].name, "LANG-8", "a `nowait` function reaches a waiting operation")
+fn nowait_refusal(m: source.syntax.Module, c: Ctx, i: u64, site: WaitSite) -> Refusal {
+    let mut r = refuse(
+        m, m.functions[i].name, "LANG-8", "a `nowait` function reaches a waiting operation",
+    )
+    r.detail.rows[0].finding.declared = Some("nowait")
+    r.detail.rows[0].finding.required = Some("may wait")
+    explain_wait(m, c, mut r, ir.narrow(i), site, None)
+    take r
+}
+
+type WaitStep: plain { row: u32, previous: u32, token: u32, variant: u32 }
+
+fn wait_spelling(m: source.syntax.Module, at: u32) -> String {
+    let mut start = at
+    while start >= 2 && spelled(m, start - 1, ".")
+        && source.lex.kind_of(source.syntax.token(m, start - 2)) == source.lex.IDENT {
+        start -= 2
+    }
+    let mut name = token_text(m, start)
+    while start < at {
+        start += 2
+        ir.put_text2(mut name, ".", token_text(m, start))
+    }
+    take name
+}
+
+fn show_wait_path(
+    m: source.syntax.Module,
+    mut r: Refusal,
+    steps: List[WaitStep],
+    end: u32,
+    site: WaitSite,
+) {
+    let mut path: List[u32] = []
+    let mut at = end
+    while at != NONE {
+        ir.push(mut path, at)
+        at = steps[int.widen(at)].previous
+    }
+    let mut text = ir.dup(r.message)
+    while let Some(k) = ir.pop(mut path) {
+        let step = steps[int.widen(k)]
+        ir.put_text(mut text, if step.previous == NONE { ". Suspension path: " } else { " -> " })
+        if step.row == NONE {
+            ir.put_text(mut text, "literal")
+        } else if int.widen(step.row) < list.len(m.functions) {
+            let item = m.functions[int.widen(step.row)]
+            ir.put_text(mut text, token_text(m, item.name))
+        } else {
+            let record = m.records[int.widen(step.row) - list.len(m.functions)]
+            ir.put_text2(mut text, "drop ", token_text(m, record.name))
+        }
+        if step.token != NONE {
+            let span = source.lex.span_of(source.syntax.token(m, step.token))
+            ir.push(mut r.detail.rows[0].finding.related, (CallSite(1), span))
+        }
+    }
+    ir.put_text(mut text, " -> ")
+    match site {
+        WaitOperation(t) | WaitCallback(t) => {
+            if let WaitCallback(_) = site {
+                ir.put_text(mut text, "callback ")
+            }
+            ir.put_text(mut text, wait_spelling(m, t))
+            let span = source.lex.span_of(source.syntax.token(m, t))
+            ir.push(mut r.detail.rows[0].finding.related, (CallSite(1), span))
+        }
+        WaitTask => ir.put_text(mut text, "drop Task"),
+        WaitCleanup => ir.put_text(mut text, "cleanup"),
+        NoWaitSite => return,
+    }
+    r.detail.rows[0].finding.message = take text
+}
+
+fn wait_body(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    row: u32,
+    variant: u32,
+    literal: Option[(source.syntax.ExprId, u32)],
+) -> Result[(), Refusal] {
+    ir.clear(mut c.waits.uses)
+    c.waits.open.paths = map.new()
+    c.waits.open.active = variant
+    c.generic.pending = false
+    if row == NONE {
+        let (e, want) = option.unwrap(literal)
+        c.waits.explaining = Some(list.len(c.body.closures) + 1)
+        let _ = closure(m, mut c, e, want)?
+        c.body.wait_site = NoWaitSite
+        return Ok(())
+    }
+    c.waits.explaining = Some(0)
+    let i: u64 = int.widen(row)
+    if i < list.len(m.functions) {
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value {
+            if !open_body(m, c, f) {
+                return Ok(())
+            }
+            let mut names = no_header_names()
+            c.session.unit = f.unit
+            let sig = concrete_header(m, mut c, i, mut names)?
+            c.signatures[i] = take sig
+            open_callback_inputs(m, mut c, i)
+        }
+        let base = list.len(c.item.local_ty)
+        check_function_body(m, mut c, i)?
+        if c.waits.open.active != NONE {
+            // An open specialization has no lowered body or saved owner
+            // edges. Recover its actual drops, excluding nested literals.
+            let mark = list.len(c.waits.uses)
+            c.waits.caller = row
+            let moved = moves(m, mut c, i, base, list.len(c.item.local_ty))
+            c.waits.caller = NONE
+            moved?
+            let mut end = mark
+            for k in mark .. list.len(c.waits.uses) {
+                let (target, owner) = c.waits.uses[k]
+                if owner != row {
+                    continue
+                }
+                if target == task_cleanup(m) {
+                    wait_here(mut c, WaitTask)
+                } else {
+                    c.waits.uses[end] = (target, NONE)
+                    end += 1
+                }
+            }
+            ir.truncate(mut c.waits.uses, end)
+        }
+        return Ok(())
+    }
+    let record = i - list.len(m.functions)
+    let Some(dropper) = m.records[record].finalizer else {
+        return Ok(())
+    }
+    enter_item(m, mut c, GENERIC_RECORD, ir.narrow(record))
+    finalizer_body(m, mut c, record, dropper)
+}
+
+// The propagation graph can stop recording calls at the first wait. Replay only on refusal
+// to recover source sites and competing calls, with the same headers and resolved instances.
+fn explain_wait(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut r: Refusal,
+    root: u32,
+    site: WaitSite,
+    literal: Option[(source.syntax.ExprId, u32)],
+) {
+    let mut steps: List[WaitStep] = [
+        WaitStep(row: root, previous: NONE, token: NONE, variant: NONE),
+    ]
+    if let WaitOperation(_) | WaitCallback(_) | WaitCleanup = site {
+        show_wait_path(m, mut r, steps, 0, site)
+        return
+    }
+    let mut pos = 0u64
+    let functions = list.len(m.functions)
+    let task = functions + list.len(m.records)
+    let mut cleanup: Map[u32, List[u32]] = map.new()
+    for (target, caller) in c.waits.uses {
+        if caller != NONE && int.widen(target) >= functions {
+            map.update_or_insert(
+                mut cleanup,
+                caller,
+                [],
+                scoped fn(mut drops: List[u32]) { ir.push(mut drops, target) },
+            )
+        }
+    }
+    let mut seen: List[bool] = []
+    // Distinct callback combinations of the same template can reach different
+    // waits, including by recursively swapping two parameters.
+    ir.fill(mut seen, task + list.len(c.waits.open.rows), false)
+    if root != NONE {
+        seen[int.widen(root)] = true
+    }
+    let mut scratch = ir.dup(c)
+    scratch.waits = no_waits()
+    scratch.waits.known = ir.dup(c.waits.known)
+    scratch.waits.open.rows = ir.dup(c.waits.open.rows)
+    scratch.item.collecting = false
+    scratch.item.tracing = false
+    while pos < list.len(steps) {
+        let row = steps[pos].row
+        let previous: u32 = ir.narrow(pos)
+        pos += 1
+        let variant = steps[int.widen(previous)].variant
+        if let Error(_) = wait_body(m, mut scratch, row, variant, literal) {
+            continue
+        }
+        let direct = scratch.body.wait_site
+        if let WaitOperation(_) | WaitCallback(_) | WaitTask = direct {
+            show_wait_path(m, mut r, steps, previous, direct)
+            return
+        }
+        if let Some(drops) = map.get(cleanup, row) && scratch.waits.open.active == NONE {
+            for target in drops {
+                if int.widen(target) == task {
+                    show_wait_path(m, mut r, steps, previous, WaitTask)
+                    return
+                }
+                ir.push(mut scratch.waits.uses, (target, NONE))
+            }
+        }
+        // The worker launcher replaces a checked fallback with an opaque import.
+        // Its caller names the operation even though the fallback has no wait.
+        if list.is_empty(scratch.waits.uses) && steps[int.widen(previous)].token != NONE
+            && int.widen(row) < functions && m.functions[int.widen(row)].waits {
+            let step = steps[int.widen(previous)]
+            show_wait_path(m, mut r, steps, step.previous, WaitOperation(step.token))
+            return
+        }
+        for (target, token) in scratch.waits.uses {
+            let next = option.unwrap_or(ir.map_get(scratch.waits.open.paths, token), NONE)
+            let key: u64 = if next == NONE { int.widen(target) } else { task + int.widen(next) }
+            if !seen[key] {
+                seen[key] = true
+                ir.push(mut steps, WaitStep(
+                    row: target, previous: previous, token: token, variant: next,
+                ))
+            }
+        }
+    }
 }
 
 // The type whose graph instance `row` returns, when it is one of `core.description.graph`.
@@ -1110,10 +1387,8 @@ fn round_tail(
     compile_stats.enter(mut timed)
     let mut kept = take kept
     leave_items(mut c)
-    // A finalizer never runs against a partial body.
     if list.is_empty(c.item.inspection.refusals) {
         nofail_acyclic(m, c)?
-        finalizers(m, mut c)?
     }
     compile_stats.advance(mut timed, "constant_checks", 0)
     if !requested(c) {
@@ -1654,14 +1929,7 @@ fn finalizers(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] {
         }
         enter_item(m, mut c, GENERIC_RECORD, ir.narrow(i))
         let base = list.len(c.item.local_ty)
-        start_body(mut c, FinalizerBody, r.unit)
-        c.body.waits = true
-        c.body.noalloc = dropper.noalloc
-        let ty = intern(mut c, types.RecordOf(ir.narrow(i)))
-        let receiver = bind(m, mut c, dropper.name, ty, true)
-        c.finalizer_self[i] = receiver
-        let got = expr(m, mut c, dropper.body, types.UNIT)?
-        expect(m, c, dropper.body, got, types.UNIT)?
+        finalizer_body(m, mut c, i, dropper)?
         if !requested(c) {
             with_moves(
                 mut c,
@@ -1671,9 +1939,34 @@ fn finalizers(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] {
                 },
             )?
         }
+        let caller = replace(mut c.waits.caller, NONE)
+        if caller != NONE && c.body.waits {
+            ir.push(mut c.waits.seeds, caller)
+        }
     }
     leave_items(mut c)
     Ok(())
+}
+
+fn finalizer_body(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    i: u64,
+    dropper: source.syntax.Finalizer,
+) -> Result[(), Refusal] {
+    start_body(mut c, FinalizerBody, m.records[i].unit)
+    c.waits.caller = if c.waits.collect {
+        ir.narrow(list.len(m.functions) + i)
+    } else {
+        NONE
+    }
+    c.body.waits = false
+    c.body.noalloc = dropper.noalloc
+    let ty = intern(mut c, types.RecordOf(ir.narrow(i)))
+    let receiver = bind(m, mut c, dropper.name, ty, true)
+    c.finalizer_self[i] = receiver
+    let got = expr(m, mut c, dropper.body, types.UNIT)?
+    expect(m, c, dropper.body, got, types.UNIT)
 }
 
 fn finalizer_moves(
@@ -1689,6 +1982,9 @@ fn finalizer_moves(
         false,
         return_flow(types.UNIT, None),
     )
+    if c.waits.caller != NONE {
+        start_cleanup_slots(mut w)
+    }
     w.first = 1
     w.next = 1
     w.names[0] = dropper.name
@@ -2686,7 +2982,7 @@ fn signature_type(
 }
 
 // HDATA-VALIDATE-1: a hook is `fn(value: T, mut check: data.Check[T])` in the module that
-// declares the transparent, non-generic record T, with no result and no `waits`.
+// declares the transparent, non-generic record T, with no result and no waiting operations.
 fn validation_hooks(m: source.syntax.Module, records: u64) -> Result[(), Refusal] {
     for i in 0u64 .. records {
         let r = m.records[i]
@@ -2733,7 +3029,7 @@ fn validation_hooks(m: source.syntax.Module, records: u64) -> Result[(), Refusal
                     ir.cat3(
                         ", mut check: data.Check[",
                         shown,
-                        "])` in the declaring module, with no result and no `waits`",
+                        "])` in the declaring module, with no result and no waiting operations",
                     ),
                 ),
             ))

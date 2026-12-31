@@ -135,14 +135,14 @@ plan, and `connection` is the connection's own `C: send`. The supervisor calls
 `make_connection` once per admitted connection, within `connection_bytes`, so `C` can
 hold a `channel.sender` to an owning task, a lease slot or any other resource.
 `C` stays with the connection across heads and plan publications; between heads the
-connection holds only `C`, never a plan. `request_done: Option[fn(C, RequestEnd) waits]`,
+connection holds only `C`, never a plan. `request_done: Option[fn(C, RequestEnd)]`,
 when set, runs once per head, after its reply is written or abandoned and after the head
 has dropped its plan and router, and sees the connection's `C`, so it can release what
 the handler parked there. A hook that waits never holds a replaced generation. `C` lives
 as long as the socket: when a head becomes a stream or an upgrade, `request_done` sees
 `Transferred` before the promoted owner takes `C` and the head's plan, which it holds
 until it ends. `make_stream` and `make_session` borrow that `C` mutably, beside the plan,
-before the owner starts. `retire_connection: Option[fn(take C) waits]`, when set, takes
+before the owner starts. `retire_connection: Option[fn(take C)]`, when set, takes
 `C` once the connection and any promoted owner have ended, however they end: return,
 trap, or cancel at the stop deadline. It runs in the supervisor's retirement task under
 the same deadline and budget as other connection retirement, and the HTTP or promoted

@@ -1069,7 +1069,7 @@ fn core_s_own_types_stay_what_the_language_means_where_a_module_declares_their_n
 @test
 fn native_decimal_fields_pad_after_the_sign_without_clipping() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let s = "T\(9u8:02d):\(0u32:02d)|\(-7i32:05d)|\(123u16:02d)|\(-9223372036854775808i64:d)"
         #|    let _ = stdout.write(out, s)
         #|    7
@@ -1083,7 +1083,7 @@ fn native_decimal_fields_pad_after_the_sign_without_clipping() -> Result[(), ()]
 @test
 fn native_text_fields_align_unicode_scalars() -> Result[(), ()] {
     let source =
-        #|fn main(out: Stdout) -> u64 waits {
+        #|fn main(out: Stdout) -> u64 {
         #|    let v = "猫é"
         #|    let _ = stdout.write(out, "[\(v:<4)][\(v:>3)][\(v:^5)][\(v:^1)]")
         #|    7
@@ -1203,7 +1203,18 @@ fn may_wait_is_inferred_and_nowait_is_checked() -> Result[(), ()] {
     let inferred = "fn f(c: Clock) { host.sleep_until(c, 0) }\n"
     assert(checked(inferred) == Ok(()))
     let refused = "fn f(c: Clock) nowait { host.sleep_until(c, 0) }\n"
-    assert(checked(refused) == Error("a `nowait` function reaches a waiting operation"))
+    let reason = "a `nowait` function reaches a waiting operation"
+    assert(checked(refused) == Error(clone(reason)))
+    assert(checked("pub fn main() -> Result[(), Exit] nowait { Ok(()) }\n") == Ok(()))
+    assert(checked(swap(refused, "fn f", "fn main")) == Error(clone(reason)))
+    assert(checked("\(inferred)fn main(c: Clock) nowait { f(c) }\n") == Error(clone(reason)))
+    for old in [
+        "fn f() waits {}\n",
+        "fn f(g: scoped fn() waits) {}\n",
+        "fn f() { let g = fn() waits {} }\n",
+    ] {
+        assert(checked(old) == Error("unread"))
+    }
     Ok(())
 }
 
@@ -1215,12 +1226,106 @@ fn may_wait_is_transitive_and_closure_polymorphic() -> Result[(), ()] {
         #|
     assert(checked(transitive) == Ok(()))
     let callback =
-        #|fn apply(c: Clock, f: scoped fn(Clock) waits) { f(c) }
+        #|fn apply(c: Clock, f: scoped fn(Clock)) { f(c) }
         #|fn main(c: Clock) { apply(c, fn(x: Clock) { host.sleep_until(x, 0) }) }
         #|
     assert(checked(callback) == Ok(()))
     let refused = swap(callback, "fn main(c: Clock)", "fn main(c: Clock) nowait")
     assert(checked(refused) == Error("a `nowait` function reaches a waiting operation"))
+    let mixed =
+        #|fn slow(c: Clock) { host.sleep_until(c, 0) }
+        #|fn quiet(c: Clock) {}
+        #|fn apply[T](x: T, f: scoped fn(T)) { f(x) }
+        #|fn pass(c: Clock, f: scoped fn(Clock)) { apply(c, f) }
+        #|fn nonblocking(c: Clock) nowait {
+        #|    pass(c, quiet)
+        #|    pass(c, fn(q: Clock) {})
+        #|    apply(c, fn(q: Clock) nowait {})
+        #|}
+        #|fn blocking(c: Clock) {
+        #|    pass(c, slow)
+        #|    apply(c, fn(q: Clock) { slow(q) })
+        #|}
+        #|
+    assert(checked(mixed) == Ok(()))
+    let aliases =
+        #|type Callback[T] = scoped fn(T)
+        #|type Step[T] = Callback[T]
+        #|fn apply(c: Clock, f: Step[Clock]) { f(c) }
+        #|fn caller(c: Clock) nowait { apply(c, fn(q: Clock) {}) }
+        #|
+    assert(checked(aliases) == Ok(()))
+    let locals =
+        #|fn quiet(q: Clock) {}
+        #|fn relay(q: Clock, f: scoped fn(Clock)) { f(q) }
+        #|fn caller(c: Clock) nowait {
+        #|    let named: fn(Clock) = quiet
+        #|    let literal: fn(Clock) = fn(q: Clock) {}
+        #|    let bound: scoped fn(Clock) = named
+        #|    named(c)
+        #|    relay(c, literal)
+        #|    relay(c, bound)
+        #|}
+        #|
+    assert(checked(locals) == Ok(()))
+    for edited in [
+        swap(locals, "fn quiet(q: Clock) {}", "fn quiet(q: Clock) { host.sleep_until(q, 0) }"),
+        swap(locals, "let named:", "let mut named:"),
+        swap(locals, "fn(q: Clock) {}", "fn(q: Clock) { host.sleep_until(q, 0) }"),
+    ] {
+        assert(checked(edited) == Error("a `nowait` function reaches a waiting operation"))
+    }
+    let taken =
+        #|fn slow(q: Clock) { host.sleep_until(q, 0) }
+        #|fn quiet(q: Clock) {}
+        #|fn replace_it(mut f: fn(Clock)) { f = slow }
+        #|fn apply(c: Clock, take f: fn(Clock)) { f(c) }
+        #|fn caller(c: Clock) nowait { apply(c, quiet) }
+        #|
+    assert(checked(taken) == Ok(()))
+    for write in ["f = slow", "replace_it(mut f)"] {
+        let local = "{ let mut f: fn(Clock) = quiet; \(write) }"
+        let literal = "let _ = fn(take f: fn(Clock)) { \(write) }"
+        let option = "let mut alt: Option[fn(Clock)] = Some(quiet)"
+        let pattern = "\(option); match alt { Some(mut f) => { \(write) }, None => {} }"
+        let other = "\(option); match alt { Some(mut f) => { f = slow }, None => { \(write) } }"
+        for shadow in [local, literal, clone(pattern)] {
+            let text = swap(taken, "{ f(c) }", "{ \(shadow); f(c) }")
+            assert(checked(text) == Ok(()), text)
+        }
+        let changed = swap(taken, "{ f(c) }", "{ \(other); f(c) }")
+        assert(checked(changed) == Error("a `nowait` function reaches a waiting operation"))
+        let safe = swap(taken, "{ f(c) }", "{ \(pattern); f(c) }")
+        replay_wait_edits([clone(safe), changed, safe], true)
+    }
+    for body in ["f = slow; f(c)", "replace_it(mut f); f(c)"] {
+        let changed = swap(taken, "{ f(c) }", "{ \(body) }")
+        assert(checked(swap(changed, " nowait", "")) == Ok(()))
+        assert(checked(changed) == Error("a `nowait` function reaches a waiting operation"))
+    }
+    let loan =
+        #|fn slow(q: Clock) { host.sleep_until(q, 0) }
+        #|fn replace_it(mut f: fn(Clock)) { f = slow }
+        #|fn caller(c: Clock, mut f: fn(Clock) nowait) nowait { replace_it(mut f); f(c) }
+        #|
+    assert(checked(loan) == Error("a mutable callback must preserve the slot's guarantees"))
+    let sleeping = swap(aliases, "fn(q: Clock) {}", "fn(q: Clock) { host.sleep_until(q, 0) }")
+    assert(checked(sleeping) == Error("a `nowait` function reaches a waiting operation"))
+    for change in ["pass(c, slow)", "pass(c, fn(q: Clock) { slow(c) })"] {
+        let changed = swap(mixed, "pass(c, quiet)", change)
+        assert(checked(changed) == Error("a `nowait` function reaches a waiting operation"))
+    }
+    let promised = swap(mixed, "nowait {}", "nowait { slow(q) }")
+    assert(checked(promised) == Error("a `nowait` literal reaches a waiting operation"))
+    let spawn =
+        #|fn retire[R: send](take x: R, run: fn(take R)) { run(take x) }
+        #|fn start[R: send](t: Tasks, take x: R, run: fn(take R)) -> Task[()] {
+        #|    task.spawn(t, bytes 4096, take x, run, retire)
+        #|}
+        #|fn noop(take x: u64) {}
+        #|pub fn main(t: Tasks) { let _ = task.join(start(t, 42u64, noop)) }
+        #|
+    assert(checked(spawn) == Ok(()))
     let listen =
         "fn f(n: Net, a: Addr, o: TcpOptions) -> Result[(Listener, Addr), NetError] nowait { host.listen(n, a, 128u16) }\n"
     assert(checked(listen) == Error("a `nowait` function reaches a waiting operation"))
@@ -1235,7 +1340,7 @@ fn inferred_waits_follow_calls_in_both_orders_and_stop_at_literal_boundaries() {
     let rest =
         #|fn ping(c: Clock) { pong(c) }
         #|fn pong(c: Clock) { ping(c) }
-        #|fn consume(f: scoped fn(Clock) waits) {}
+        #|fn consume(f: scoped fn(Clock)) {}
         #|fn quiet() nowait { consume(fn(q: Clock) { sleep(q) }) }
         #|fn main(c: Clock) { sleep(c) }
         #|@test
@@ -1252,18 +1357,18 @@ fn inferred_waits_follow_calls_in_both_orders_and_stop_at_literal_boundaries() {
             fail(r.message)
         }
         for i in 0u64 .. list.len(m.functions) {
-            assert(m.functions[i].waits == (i < 3))
+            assert(m.functions[i].waits == (i < 3 || i == 7 || i == 8))
         }
         let refused = swap(text, "fn outer(c: Clock)", "fn outer(c: Clock) nowait")
         assert(checked(refused) == Error("a `nowait` function reaches a waiting operation"))
     }
-    let apply = "fn apply(c: Clock, f: scoped fn(Clock)) { f(c) }\n"
+    let apply = "fn apply(c: Clock, f: scoped fn(Clock) nowait) { f(c) }\n"
     let literal = "fn caller(c: Clock) { apply(c, fn(q: Clock) { sleep(q) }) }\n"
-    assert(checked("\(apply)\(literal)\(d)") == Error("a waiting literal needs a `waits` callable"))
+    assert(checked("\(apply)\(literal)\(d)") == Error("a waiting literal does not fit a `nowait` callable"))
     let named = "fn caller(c: Clock) { apply(c, sleep) }\n"
     assert(
         checked("\(apply)\(named)\(d)")
-            == Error("the function does not fit scoped fn(core@1/core/Clock) -> ()"),
+            == Error("the function does not fit scoped fn(core@1/core/Clock) -> () nowait"),
     )
     let competing =
         #|fn first(c: Clock) nowait { inner(c) }
@@ -1279,6 +1384,116 @@ fn inferred_waits_follow_calls_in_both_orders_and_stop_at_literal_boundaries() {
     }
     assert(r.message == "a `nowait` function reaches a waiting operation")
     assert(r.span == source.lex.span_of(source.syntax.token(m, m.functions[2].name)))
+}
+
+@test
+fn callback_joins_use_every_completing_arm_in_either_order() {
+    let head =
+        #|fn quiet(c: Clock) {}
+        #|fn slow(c: Clock) { host.sleep_until(c, 0) }
+        #|fn apply(c: Clock, f: scoped fn(Clock)) { f(c) }
+        #|
+    let guard = "\(head)fn guard(c: Clock, x: bool) nowait"
+    let failure: Result[(), String] = Error("a `nowait` function reaches a waiting operation")
+    for (arm, waits) in [
+        ("{ let _ = x; quiet }", false),
+        ("if x { quiet } else { quiet }", false),
+        ("if x { fn(g: Clock) {} } else { quiet }", false),
+        ("if x { quiet } else { slow }", true),
+        ("if x { slow } else { quiet }", true),
+        ("match x { true => quiet, false => quiet }", false),
+        ("match x { true => quiet, false => slow }", true),
+        ("match x { true => slow, false => quiet }", true),
+        ("if x { return } else { quiet }", false),
+        ("loop { if x { break quiet }; break quiet }", false),
+        ("loop { if x { break quiet }; break slow }", true),
+        ("loop { if x { break slow }; break quiet }", true),
+        ("'a: { if x { break 'a quiet }; quiet }", false),
+        ("'a: { if x { break 'a quiet }; slow }", true),
+        ("'a: { if x { break 'a slow }; quiet }", true),
+    ] {
+        for body in [
+            "let f = \(arm); f(c)",
+            "let f: fn(Clock) = \(arm); f(c)",
+            "apply(c, \(arm))",
+        ] {
+            let text = "\(guard) { \(body) }\n"
+            assert(checked(swap(text, " nowait", "")) == Ok(()), text)
+            assert(checked(text) == (if waits { clone(failure) } else { Ok(()) }), text)
+        }
+    }
+    let strict = "\(guard) { let f: fn(Clock) nowait = if x { quiet } else { slow }; f(c) }\n"
+    assert(checked(strict) == Error("the function does not fit fn(core@1/core/Clock) -> () nowait"))
+    let captures = "\(guard) { apply(c, if x { fn(q: Clock) { let _ = x } } else { quiet }) }\n"
+    assert(checked(captures) == Error("a scoped literal cannot escape its captures"))
+    let yes = "\(guard) { let f = if x { quiet } else { quiet }; f(c) }\n"
+    let no = swap(yes, "else { quiet }", "else { slow }")
+    replay_wait_edits([clone(yes), no, yes], true)
+}
+
+@test
+fn nested_callable_results_preserve_which_header_owns_each_bound() {
+    for mark in ["nowait", "nowait noalloc", "nowait nofail", "noalloc", "nofail"] {
+        for prefix in ["", "own ", "own[send] "] {
+            let outer = "\(prefix)fn() -> (fn()) \(mark)"
+            let inner = "\(prefix)fn() -> fn() \(mark)"
+            let a = "\(prefix)fn() -> (fn() -> ()) \(mark)"
+            let b = "\(prefix)fn() -> (fn() -> () \(mark))"
+            for (given, wanted, found, expected) in [
+                (clone(outer), clone(inner), clone(a), clone(b)),
+                (clone(inner), clone(outer), clone(b), clone(a)),
+            ] {
+                let text = "fn consume(w: \(wanted)) {}\nfn show(g: \(given)) { consume(g) }"
+                assert(checked(text) == Error("expected \(expected), found \(found)"), text)
+            }
+            for (written, shown, description) in [
+                (outer, a, "\(prefix)function() -> (function() -> ()) \(mark)"),
+                (inner, b, "\(prefix)function() -> (function() -> () \(mark))"),
+            ] {
+                let (m, c) = wf_check("pub fn consume(w: \(written)) {}\n")
+                let i = wf_fn_index(m, "consume")
+                let ty = c.signatures[i].params[0]
+                assert(check.checked_text(m, c, ty) == shown, written)
+                assert(types.type_text(m, c.tys, ty) == shown, written)
+                let api = check.api_function(m, i)
+                assert(api.params[0].1 == description, api.params[0].1)
+                let (round, _) = wf_check("pub fn consume(w: \(shown)) {}\n")
+                assert(check.api_function(round, wf_fn_index(round, "consume")) == api, shown)
+            }
+        }
+    }
+}
+
+@test
+fn inferred_closure_results_join_callback_suspension_at_every_return() {
+    let head =
+        #|fn choose[T](f: scoped fn(bool, bool) -> T, x: bool, y: bool) -> T { f(x, y) }
+        #|fn quiet(c: Clock) {}
+        #|fn slow(c: Clock) { host.sleep_until(c, 0) }
+        #|fn guard(x: bool, y: bool, c: Clock) nowait {
+        #|    let f = choose(scoped fn(a: bool, b: bool) {
+        #|
+    let tail =
+        #|    }, x, y)
+        #|    f(c)
+        #|}
+        #|
+    let failure: Result[(), String] = Error("a `nowait` function reaches a waiting operation")
+    for (first, last, waits) in [
+        ("quiet", "quiet", false),
+        ("quiet", "slow", true),
+        ("slow", "quiet", true),
+        ("slow", "slow", true),
+    ] {
+        for rest in [clone(last), "return \(last)", "if b { return \(last) }; quiet"] {
+            let text = "\(head)if a { return \(first) }; \(rest)\n\(tail)"
+            assert(checked(swap(text, " nowait", "")) == Ok(()), text)
+            assert(checked(text) == (if waits { clone(failure) } else { Ok(()) }), text)
+        }
+    }
+    let yes = "\(head)if a { return quiet }; quiet\n\(tail)"
+    let no = swap(yes, "return quiet", "return slow")
+    replay_wait_edits([clone(yes), no, yes], true)
 }
 
 @test
@@ -1359,6 +1574,157 @@ fn replay_wait_edits(programs: List[String], all: bool) {
 }
 
 @test
+fn stored_descriptors_follow_inferred_waits_without_widening() {
+    let indirect = "fn relay(c: Clock) { leaf(c) }\n"
+    let slow = "fn leaf(c: Clock) { host.sleep_until(c, 0) }\n"
+    let quiet = "fn leaf(c: Clock) {}\n"
+    for keep in ["fn keep[T](s: StaticFn[fn(T)]) {}\n", "fn keep(s: StaticFn[fn(Clock)]) {}\n"] {
+        let use = "\(keep)fn use_it() { let s = code.describe(relay); keep(s) }\n"
+        let strict = swap(use, ")])", ") nowait])")
+        for first in [true, false] {
+            let mut programs: List[String] = []
+            for (caller, target, fits) in [
+                (clone(use), clone(slow), true),
+                (clone(strict), clone(slow), false),
+                (clone(strict), clone(quiet), true),
+                (clone(use), clone(quiet), false),
+                (clone(use), clone(slow), true),
+            ] {
+                let program = if first {
+                    "\(caller)\(indirect)\(target)"
+                } else {
+                    "\(target)\(indirect)\(caller)"
+                }
+                assert(result.is_ok(checked(program)) == fits, program)
+                list.push(mut programs, take program)
+            }
+            replay_wait_edits(programs, true)
+            replay_wait_edits(programs, false)
+        }
+    }
+}
+
+@test
+fn uncalled_generics_check_indirect_waits_and_callback_promises() {
+    let source =
+        #|fn leaf(c: Clock) { host.sleep_until(c, 0) }
+        #|fn forward[T](x: T, c: Clock) { leaf(c) }
+        #|fn guard[T](x: T, c: Clock) nowait { forward(x, c) }
+        #|
+    let refusal: Result[(), String] = Error("a `nowait` function reaches a waiting operation")
+    let pure = swap(source, "host.sleep_until(c, 0)", "let _ = c")
+    assert(checked(source) == refusal)
+    assert(checked(pure) == Ok(()))
+    let used = swap(source, "forward(x, c)", "let f = fn(q: Clock) { leaf(q) }; f(c)")
+    let saved = swap(used, "; f(c)", "")
+    assert(checked(used) == refusal)
+    assert(checked(saved) == Ok(()))
+    let strict = swap(saved, "fn(q: Clock) {", "fn(q: Clock) nowait {")
+    assert(checked(strict) == Error("a `nowait` literal reaches a waiting operation"))
+    let typed = swap(source, "forward(x, c)", "let f: fn(Clock) nowait = leaf")
+    assert(checked(typed) == Error("the function does not fit fn(core@1/core/Clock) -> () nowait"))
+    let call =
+        #|fn apply(c: Clock, f: fn(Clock)) { f(c) }
+        #|fn guard[T](x: T, c: Clock) nowait { apply(c, quiet) }
+        #|fn quiet(c: Clock) {}
+        #|
+    let mixed = swap(call, "f(c) }", "f(c); host.sleep_until(c, 0) }")
+    let active = "\(call)fn caller(c: Clock) nowait { guard(1u64, c) }\n"
+    assert(checked(call) == Ok(()))
+    assert(checked(active) == Ok(()))
+    assert(checked(mixed) == refusal)
+    let task = "fn guard[T](x: T, take h: Task[u64]) nowait {}\n"
+    assert(checked(task) == refusal)
+    let programs: List[String] = [
+        clone(pure), clone(source), pure, saved, used, strict, typed, call, mixed, active, task,
+    ]
+    replay_wait_edits(programs, false)
+    replay_wait_edits(programs, true)
+}
+
+@test
+fn open_callback_specializations_preserve_waits_in_the_helper_itself() {
+    let source =
+        #|fn slow(c: Clock) { host.sleep_until(c, 0) }
+        #|fn forward[T](c: Clock, x: T, f: scoped fn(T)) { slow(c); f(x) }
+        #|fn apply[T](c: Clock, x: T, f: scoped fn(T)) { forward(c, x, f) }
+        #|fn guard[T](c: Clock, x: T) nowait { apply(c, x, fn(t: T) {}) }
+        #|
+    let refusal: Result[(), String] = Error("a `nowait` function reaches a waiting operation")
+    let pure = swap(source, "host.sleep_until(c, 0)", "let _ = c")
+    let used = "fn call(c: Clock) { guard(c, 4u64) }\n"
+    let direct = swap(source, "forward(c, x, f)", "f(x); host.sleep_until(c, 0)")
+    let recursive = swap(pure, "slow(c); f(x)", "if false { apply(c, x, f) } else { f(x) }")
+    let cycle = swap(recursive, "else { f(x) }", "else { f(x); host.sleep_until(c, 0) }")
+    assert(checked(source) == refusal)
+    assert(checked("\(source)\(used)") == refusal)
+    assert(checked(direct) == refusal)
+    assert(checked(pure) == Ok(()))
+    assert(checked("\(pure)\(used)") == Ok(()))
+    assert(checked(recursive) == Ok(()))
+    assert(checked(cycle) == refusal)
+    let named =
+        #|fn apply[T](x: T, c: Clock, f: fn(T)) { f(x) }
+        #|fn guard[T](x: T, c: Clock) nowait {
+        #|    let run: fn(T, Clock, fn(T) nowait) = apply
+        #|    run(x, c, fn(t: T) {})
+        #|}
+        #|
+    let guarded = swap(named, "nowait) = apply", "nowait) nowait = apply")
+    let waiting = swap(named, "f(x) }", "f(x); host.sleep_until(c, 0) }")
+    let strict = swap(guarded, "f(x) }", "f(x); host.sleep_until(c, 0) }")
+    let wider = swap(guarded, "fn(T) nowait)", "fn(T))")
+    assert(checked(named) == Ok(()))
+    assert(checked(guarded) == Ok(()))
+    assert(checked(waiting) == refusal)
+    for text in [clone(strict), clone(wider)] {
+        let Error(why) = checked(text) else {
+            fail("a waiting generic fit a strict function slot")
+        }
+        assert(string.starts_with(why, "the function does not fit fn("), why)
+    }
+    // The callback variant changes before the open Pair has a copy. The
+    // pending body must still see its own wait once the header can be built.
+    let broad = swap(direct, ") nowait { apply", ") { apply")
+    let pending =
+        #|type Pair[P]: plain { a: P, b: P }
+        #|fn held[P: plain](x: Inline[Pair[P], 2], c: Clock) nowait { slow(c) }
+        #|
+    let deferred = "\(broad)\(pending)"
+    let done = swap(deferred, "nowait { slow(c) }", "nowait { let _ = c }")
+    assert(checked(deferred) == refusal)
+    assert(checked(done) == Ok(()))
+    let programs: List[String] = [
+        clone(pure), source, direct, recursive, cycle, pure, named, guarded, waiting, strict, wider,
+        clone(done), deferred, done,
+    ]
+    replay_wait_edits(programs, false)
+    replay_wait_edits(programs, true)
+}
+
+@test
+fn open_callback_proofs_survive_a_refusal_with_pending_copies() {
+    let callbacks =
+        #|fn apply[T](x: T, f: scoped fn(T)) { f(x) }
+        #|fn guard[T](x: T) nowait { apply(x, fn(t: T) {}) }
+        #|
+    let pending =
+        #|type Pair[P]: plain { a: P, b: P }
+        #|fn held[P](x: P) { let p = Pair(a: 0u64, b: 4u64) }
+        #|
+    let bad = "fn bad[T](x: T, c: Clock) nowait { host.sleep_until(c, 0) }\n"
+    for prefix in ["\(callbacks)\(pending)", "\(pending)\(callbacks)"] {
+        let refused = "\(prefix)\(bad)"
+        let accepted = swap(refused, "host.sleep_until(c, 0)", "let _ = c")
+        assert(checked(accepted) == Ok(()))
+        assert(checked(refused) == Error("a `nowait` function reaches a waiting operation"))
+        let edits: List[String] = [clone(accepted), refused, accepted]
+        replay_wait_edits(edits, false)
+        replay_wait_edits(edits, true)
+    }
+}
+
+@test
 fn collecting_wait_refusals_keeps_each_independent_caller_once() {
     let text =
         #|fn one(c: Clock) nowait { leaf(c); leaf(c) }
@@ -1390,19 +1756,25 @@ fn wait_effects_replay_after_edits_and_reordering() {
     let plain = "fn leaf(c: Clock) { let _ = c }\n"
     let calls = "fn outer(c: Clock) { inner(c) }\nfn inner(c: Clock) { leaf(c) }\n"
     let guarded = swap(calls, "fn outer(c: Clock)", "fn outer(c: Clock) nowait")
-    let apply = "fn apply(c: Clock, f: scoped fn(Clock)) { f(c) }\n"
+    let apply = "fn apply(c: Clock, f: scoped fn(Clock) nowait) { f(c) }\n"
     let literal = "fn main(c: Clock) { apply(c, fn(q: Clock) { leaf(q) }) }\n"
     let named = "fn caller(c: Clock) { apply(c, leaf) }\n"
     let retained =
-        "fn keep(f: scoped fn(Clock) waits) {}\nfn caller() nowait { keep(fn(c: Clock) { leaf(c) }) }\n"
+        "fn keep(f: scoped fn(Clock)) {}\nfn caller() nowait { keep(fn(c: Clock) { leaf(c) }) }\n"
     let invoked = "fn caller(c: Clock) { let f = fn(q: Clock) { leaf(q) }; f(c) }\n"
     let generic =
         "fn path[T](c: Clock, x: T) { leaf(c) }\nfn caller(c: Clock) nowait { path(c, 7u64) }\n"
     assert(
         checked("\(apply)\(literal)\(waiting)")
-            == Error("a waiting literal needs a `waits` callable"),
+            == Error("a waiting literal does not fit a `nowait` callable"),
     )
+    let forwarded =
+        #|fn apply[T](x: T, f: scoped fn(T)) { f(x) }
+        #|fn quiet(c: Clock) nowait { apply(c, fn(q: Clock) {}) }
+        #|fn invoke(c: Clock) { apply(c, leaf) }
+        #|
     let callers = [
+        forwarded,
         calls,
         guarded, "\(apply)\(literal)", "\(apply)\(named)",
         retained,
@@ -1590,18 +1962,18 @@ fn a_spawned_result_fixes_both_parameters_before_try() {
         #|type Region: plain + send = East | Eu | West | Asia
         #|type Page: send { region: Region }
         #|type FetchError: send = Down | Slow
-        #|fn fetch(web: Tasks, take r: Region) -> Result[Page, FetchError] waits { Ok(Page(region: r)) }
-        #|fn all[X, T: send, E: send](width: u64, take inputs: List[X], start: scoped fn(take X) -> Task[Result[T, E]] waits) -> Result[List[T], E] waits {
+        #|fn fetch(web: Tasks, take r: Region) -> Result[Page, FetchError] { Ok(Page(region: r)) }
+        #|fn all[X, T: send, E: send](width: u64, take inputs: List[X], start: scoped fn(take X) -> Task[Result[T, E]]) -> Result[List[T], E] {
         #|    let mut out: List[T] = list.new()
         #|    for take x in take inputs {
         #|        list.push(mut out, result.unwrap(task.join(start(take x)))?)
         #|    }
         #|    Ok(take out)
         #|}
-        #|fn tail(tasks: Tasks, web: Tasks) -> Result[List[Page], FetchError] waits {
+        #|fn tail(tasks: Tasks, web: Tasks) -> Result[List[Page], FetchError] {
         #|    all(2, [East, Eu, West, Asia], fn(take r) { task.spawn(tasks, bytes 65536, web, r, fetch) })
         #|}
-        #|fn bound(tasks: Tasks, web: Tasks) -> Result[List[Page], FetchError] waits {
+        #|fn bound(tasks: Tasks, web: Tasks) -> Result[List[Page], FetchError] {
         #|    let pages = all(2, [East, Eu, West, Asia], fn(take r) {
         #|        task.spawn(tasks, bytes 65536, web, r, fetch)
         #|    })?
@@ -1614,8 +1986,8 @@ fn a_spawned_result_fixes_both_parameters_before_try() {
     assert(
         checked(swap(
             source,
-            "FetchError] waits {\n    let pages",
-            "String] waits {\n    let pages",
+            "FetchError] {\n    let pages",
+            "String] {\n    let pages",
         ))
             == Error("`?` error types differ: use `?=>`"),
     )
@@ -1625,17 +1997,17 @@ fn a_spawned_result_fixes_both_parameters_before_try() {
 fn a_spawned_value_fixes_the_map_result_without_a_hint() {
     let source =
         #|fn square(take x: u64) -> u64 { x * x }
-        #|fn map[X, R: send](width: u64, take inputs: List[X], start: scoped fn(take X) -> Task[R] waits) -> List[R] waits {
+        #|fn map[X, R: send](width: u64, take inputs: List[X], start: scoped fn(take X) -> Task[R]) -> List[R] {
         #|    let mut out: List[R] = list.new()
         #|    for take x in take inputs {
         #|        list.push(mut out, result.unwrap(task.join(start(take x))))
         #|    }
         #|    take out
         #|}
-        #|fn tail(tasks: Tasks) -> List[u64] waits {
+        #|fn tail(tasks: Tasks) -> List[u64] {
         #|    map(2, [1u64, 2], fn(take x) { task.spawn(tasks, bytes 65536, x, square) })
         #|}
-        #|fn bound(tasks: Tasks) -> List[u64] waits {
+        #|fn bound(tasks: Tasks) -> List[u64] {
         #|    let vals = map(2, [1u64, 2], fn(take r) { task.spawn(tasks, bytes 65536, r, square) })
         #|    vals
         #|}
@@ -2584,9 +2956,9 @@ fn repair_sites_follow_parsed_arguments_declarations_and_signatures() -> Result[
     checked_edit(opened, swap(opened, "take t.0", "copy t.0"), "OWN-14", check.SafeEdit)
     let fresh = "fn f() -> String { take string.new() }\n"
     checked_edit(fresh, swap(fresh, "take ", ""), "OWN-6", check.SafeEdit)
-    let waits = "fn slow() waits {}\nfn caller() { slow() }\n"
+    let waits = "fn slow(c: Clock) { host.sleep_until(c, 0) }\nfn caller(c: Clock) { slow(c) }\n"
     assert(checked(waits) == Ok(()))
-    let nowait = swap(waits, "caller() {", "caller() nowait {")
+    let nowait = swap(waits, "caller(c: Clock) {", "caller(c: Clock) nowait {")
     assert(checked(nowait) == Error("a `nowait` function reaches a waiting operation"))
     let number = "fn f() { let n = 1 }\n"
     checked_edit(number, swap(number, "n =", "n: u64 ="), "LANG-11", check.SuggestedEdit)
@@ -2608,16 +2980,24 @@ fn repair_sites_follow_parsed_arguments_declarations_and_signatures() -> Result[
 @test
 fn a_described_function_fits_the_callable_its_generic_record_field_wants() -> Result[(), ()] {
     // PROG-9: a function that does not wait fits a callable type that may wait, never the reverse.
-    let decl = "type Holder[G: send]: send { f: StaticFn[fn(G) -> u64 waits], n: u64 }\n"
+    let decl = "type Holder[G: send]: send { f: StaticFn[fn(G) -> u64], n: u64 }\n"
     let make = "fn make() -> u64 { let h = Holder(f: code.describe(plain), n: 1); h.n }\n"
     let Ok(()) = checked("\(decl)fn plain(x: u64) -> u64 { x + 1 }\n\(make)") else {
         fail("a non-waiting function must fit a waiting field")
     }
-    let narrow = swap(decl, " waits]", "]")
-    let Error(why) = checked("\(narrow)fn plain(x: u64) -> u64 waits { x + 1 }\n\(make)") else {
+    let narrow = swap(decl, "u64]", "u64 nowait]")
+    let blocking =
+        #|fn plain(x: u64) -> u64 {
+        #|    let (tx, rx) = channel.new::[u64](1)
+        #|    let _ = channel.send(tx, x)
+        #|    x + 1
+        #|}
+        #|
+    let Error(why) = checked("\(narrow)\(blocking)\(make)") else {
         fail("a waiting function must not fit a non-waiting field")
     }
-    assert(string.contains(why, "StaticFn[fn(u64) -> u64 waits]"))
+    assert(string.contains(why, "StaticFn[fn(u64) -> u64 nowait]"))
+    assert(string.contains(why, "StaticFn[fn(u64) -> u64]"))
     Ok(())
 }
 

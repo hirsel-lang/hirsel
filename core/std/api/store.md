@@ -97,12 +97,12 @@ previous handle valid. An old handle reads an older snapshot normally and return
 `Stale(id)` against a recreated table; the new handle is stale against the older
 snapshot.
 
-**Indexes.** An extractor is `StaticFn[fn(K, V) -> Result[List[J], Capacity]]`.
+**Indexes.** An extractor is `StaticFn[fn(K, V) -> Result[List[J], Capacity] nowait]`.
 An empty list puts the row in no entry (a partial index), one key gives a standard
 index, and several give a multi-index. The store sorts the encoded keys and removes
 duplicates, all inside the write's bounds. The kind is `Many` (entry
 `ix ‖ J ‖ K => payload`) or `Unique` (entry `ix ‖ J => u32 len(K) ‖ K ‖ payload`). The payload is
-`()` for `index`, a projection `fn(K, V) -> Result[P, Capacity]` with its own codec for
+`()` for `index`, a projection `fn(K, V) -> Result[P, Capacity] nowait` with its own codec for
 `covering`, and the row itself for `covering_row`, the identity shorthand. The catalog
 stores each index's kind, key schema, payload schema list (append-only numbers, like a
 table's) and the `code.identity` and `code.revision` of the extractor and the
@@ -165,7 +165,7 @@ terminal gap. So a write past the last row a top-k query took does not invalidat
 records only index gaps. The checker refuses an escaping IndexRows or a write through
 its Tx while it lives; bodies collect results before writing. Snapshot reads use a
 per-task `Reader`: `get(mut r, s, t, k)`, `scan`, `find`,
-`count`, `scan_page` and `find_page` all take `mut r: Reader` and `waits`, and return
+`count`, `scan_page` and `find_page` all take `mut r: Reader`, may wait, and return
 owned values. `follow` returns a Latest root; publication follows the admitted head
 swap. A refused snapshot-record allocation leaves the follower behind until a later
 publication. Closing the writer leaves readers' last snapshots usable.
@@ -249,8 +249,8 @@ admission bound it is `Refused` and keeps nothing.
 The store does no authorization: a Tx may read and write
 every key of its store. A program decides access itself, from the Caller it is
 given. A live query is registered as caller-independent (`runner.query`, body
-`fn(Tx, H, take A)`) or caller-dependent (`runner.query_as`, body
-`fn(Tx, H, Caller, take A)`). The publisher evaluates one
+`fn(Tx, H, take A) nowait`) or caller-dependent (`runner.query_as`, body
+`fn(Tx, H, Caller, take A) nowait`). The publisher evaluates one
 **shared view** per `(entry, argument bytes, None)` for `query` and per
 `(entry, argument bytes, Some(the Caller's full codec bytes))` for `query_as`. So
 subscriptions share a result only when the body ran on the same inputs. A
@@ -459,24 +459,26 @@ pub type Source = Local | Follower(Follower)
 pub opaque type ProjectionDecl: shareable + inert + send
 pub type Delta[K, V] { generation: u32, at: u64, key: K, value: Option[V] }
 pub type Fold[E: inert + send, K, V, A]: send { env: E,
-        apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A]],
-        merge: StaticFn[fn(mut Tx, E, Merge, Limits) -> Result[Option[Bytes], A]],
-        drop: StaticFn[fn(mut Tx, E, u32, Limits) -> Result[bool, A]] }
+        apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A] nowait],
+        merge: StaticFn[fn(mut Tx, E, Merge, Limits) -> Result[Option[Bytes], A] nowait],
+        drop: StaticFn[fn(mut Tx, E, u32, Limits) -> Result[bool, A] nowait] }
 pub opaque type FoldPage[K, V]
 pub fn next_change[K, V](mut page: FoldPage[K, V], written: u64) -> Result[Option[Delta[K, V]], Error]
 pub type Stepped = Folded(u64) | Paged(u64) | Published(u64) | Merging | Merged(u32) | Dropped(u32) | Reloaded | Idle
 pub type ProjectError[A] = Store(Error) | Apply(A) | Stopped(OutOfTime) | Raised(Causes)
 pub fn projection(mut d: Declare, name: String) -> Result[ProjectionDecl, Error]
-pub fn projector[K, V, E: inert + send](mut d: Declare, decl: ProjectionDecl, source: Table[K, V], from: Source,
+pub fn projector[K, V, E: inert + send](mut d: Declare, decl: ProjectionDecl, source: Table[K, V], take from: Source,
         fold: Fold[E, K, V, Error], c: Cadence, steps: u64) -> Result[(), Error]
+pub fn local_projector[K, V, E: inert + send](mut d: Declare, decl: ProjectionDecl, source: Table[K, V],
+        fold: Fold[E, K, V, Error], c: Cadence, steps: u64) -> Result[(), Error] nowait
 pub fn projector_names(db: Db) -> List[String]
 pub type CutStage = Pin | Participants | Staging | Account | Lineage | Closure | Frames | Layout | Lists
         | Emit | Retire | Publish | Install | Remove
 pub type Tended = Cut(CutStage) | Removed(u64) | Projected(String, Stepped) | Idle
 pub type Debt { did: Tended, cut: Option[CutStage], journal: u64, tail: u64, merges: u64, retiring: u64, removals: u64 }
-pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]] waits
+pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]]
 pub fn idle(d: Debt) -> bool
-pub fn rebuild(mut db: Db, name: String) -> Result[Ticket, Error] waits
+pub fn rebuild(mut db: Db, name: String) -> Result[Ticket, Error]
 pub type Tail[K, V] { rows: List[(K, Option[V])], next: Option[Bytes] }
 pub fn read_tail[K, V](tx: Tx, decl: ProjectionDecl, source: Table[K, V], resume: Option[Bytes], l: Limits) -> Result[Option[Tail[K, V]], Error]
 pub fn binding[K, V](source: Table[K, V], b: Branch) -> Binding
@@ -489,6 +491,10 @@ pub fn live(row: Projection, b: Binding) -> Option[Live]
   same `Declare`: the source Table (in `db` for `Local`, read through a follower for
   `Follower`), the fold (`code.describe` of each callback), a cadence (`cadence()`) and
   the step bound of every fold commit. `seal` hands it to the Db.
+- **Local schemas.** Use `local_projector(mut d, decl, source, fold, c, steps)`
+  in a `nowait` schema. It registers a local source under the same checks as
+  `projector`. The latter takes ownership of a `Source` and may have to wait
+  for a follower's tasks to stop if registration fails.
 - **`tend` steps it.** `tend(mut db, limits)` runs one quantum of Store maintenance: a
   stage of a due cut, a removal, or a step of a registered projector, in rotation
   (STORE-SPEC TEND-1, TEND-9). A runner's head calls it on its idle turns, so a place

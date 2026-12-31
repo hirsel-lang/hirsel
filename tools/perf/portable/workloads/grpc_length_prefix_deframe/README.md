@@ -1,9 +1,9 @@
 # gRPC HTTP/2 framing and metadata codecs
 
 This workload measures `hirsel.ai/grpc@3` from source commit
-`6058ae9cd7fd437a26b8e70038d71497624941d2`. The pinned package archive is
+`1b5e14b231906bf9118c0446ab55f9ddad70c280`. The pinned package archive is
 `package/grpc.hpkg` with lock root
-`sha256:e572876ba95fe216135f8c11387069e6e51ea11617ba612adf111e8fa2cfe0f8`.
+`sha256:c6807c1d019babc511bd130fd1299b56faa7284ca2a7734cfb1eaac2a4abefb3`.
 The tonic peer is 0.14.5 at commit
 `3f7caf3171393734ef19e12d010bd9c945c9e242`.
 
