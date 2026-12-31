@@ -111,7 +111,7 @@ fn named_refusal(
 
 pub type NativeBuild {
     plan: compiler_flags_core.NativePlan,
-    shell: ShellInput,
+    shell: Rc[HeldShell],
     code_store: Option[self_host.BuildCache],
     visits: Option[u64]
 }
@@ -245,13 +245,13 @@ pub fn build_target(
         build_shell(cwd, tools, triple, clone(plan.runtime), live_shell, true)?
     }
     compiler_flags_core.validate_workers(plan)?
-    selected_shell(plan, input.bytes)?
+    let selected = selected_input(plan, take input)?
     Ok(BuildMember(
         workspace: cwd,
         sources: sources,
         build: NativeBuild(
             plan: take plan,
-            shell: take input,
+            shell: take selected,
             code_store: take code_store,
             visits: visits,
         ),
@@ -277,25 +277,23 @@ fn foreign_specs(specs: List[String]) -> List[String] {
     take out
 }
 
-fn selected_shell(plan: compiler_flags_core.NativePlan, shell: Bytes) -> Result[(), String] {
-    let digest = std.sha256.hex(shell)
-    let mut named = false
-    for (name, value) in plan.tools {
-        if name == "selected-shell" || name == "selected-tasks-shell" {
-            if value == digest {
-                return Ok(())
-            }
-            named = true
-        }
-    }
-    if named {
-        return Error("target shell changed after native resolution")
-    }
-    Ok(())
+fn selected_input(
+    plan: compiler_flags_core.NativePlan,
+    take input: ShellInput,
+) -> Result[Rc[HeldShell], String] {
+    let ShellInput(bytes: take data, descriptor: take descriptor, fault_runtime: fault) = take input
+    let held = hold_shell(take data, take descriptor, fault)
+    selected_shell(plan.tools, held.digest)?
+    Ok(take held)
+}
+
+fn target_input(take held: Rc[HeldShell]) -> ShellInput {
+    let (take data, take descriptor, fault) = open_shell(take held)
+    ShellInput(bytes: take data, descriptor: take descriptor, fault_runtime: fault)
 }
 
 // A shell without the live Tasks runtime. A native build reads it from its pin.
-fn small_shell(shell: ShellInput) -> bool {
+fn small_shell(shell: HeldShell) -> bool {
     if shell.descriptor == descriptor_pin() {
         return true
     }
@@ -329,7 +327,7 @@ pub fn target_shell(
         live,
         false,
     )?
-    selected_shell(plan, shell)?
+    selected_shell(plan.tools, std.sha256.hash(shell))?
     Ok((take shell, take descriptor))
 }
 
@@ -786,8 +784,8 @@ pub fn remotes(
 
 pub opaque type ResidentCompiler {
     standard: Option[Bytes],
-    shell: Option[ShellInput],
-    live: Option[ShellInput],
+    shell: Option[Rc[HeldShell]],
+    live: Option[Rc[HeldShell]],
     member: Option[ResidentMember],
     program: ResidentClosure,
     tests: ResidentClosure,
@@ -891,14 +889,18 @@ fn rotate(mut hot: ResidentCompiler) {
     hot.edits += 1
 }
 
-fn resident_live(hot: Option[ResidentCompiler]) -> Option[View[ShellInput]] in hot {
-    let Some(held) = view hot else {
-        return None
+fn share_shell(slot: Option[Rc[HeldShell]]) -> Option[Rc[HeldShell]] {
+    match view slot {
+        Some(shell) => Some(rc.share(shell)),
+        None => None,
     }
-    let Some(live) = view held.live else {
-        return None
+}
+
+fn resident_live(hot: Option[ResidentCompiler], needed: bool) -> Option[Rc[HeldShell]] {
+    match view hot {
+        Some(held) if needed => share_shell(held.live),
+        Some(_) | None => None,
     }
-    Some(view live)
 }
 
 pub fn retain_image(mut hot: ResidentCompiler, take image: Bytes) {
@@ -1216,12 +1218,12 @@ pub fn resident_target(
         live,
     ) = prepared_run.spec_grants(cwd, specs, compiler_flags_core.native_triple(plan), None, None)?
     let cached = if live {
-        view hot.live
+        share_shell(hot.live)
     } else {
-        view hot.shell
+        share_shell(hot.shell)
     }
-    let input = if let Some(shell) = cached {
-        clone(shell)
+    let input = if let Some(take shell) = take cached {
+        take shell
     } else {
         let shell = build_shell(
             cwd,
@@ -1231,13 +1233,13 @@ pub fn resident_target(
             live,
             true,
         )?
-        selected_shell(plan, shell.bytes)?
+        let held = selected_input(plan, take shell)?
         if live {
-            hot.live = Some(clone(shell))
+            hot.live = Some(rc.share(held))
         } else {
-            hot.shell = Some(clone(shell))
+            hot.shell = Some(rc.share(held))
         }
-        take shell
+        take held
     }
     Ok(BuildMember(
         workspace: cwd,
@@ -2030,21 +2032,13 @@ fn compile_with(
         (None, Some(from)) => prepared_run.owned_reads(from),
         (None, None) => false,
     }
-    let shell_digest = match view shell {
-        Some(image) if trusted => standalone.sha256_bytes(image.bytes),
-        None | Some(..) => [],
-    }
-    let shell_hex = if list.is_empty(shell_digest) {
-        string.new()
-    } else {
-        std.hex.encode(shell_digest)
+    let shell_hex = match view shell {
+        Some(image) => std.sha256.hex_of(image.digest),
+        None => string.new(),
     }
     let source_digest = self_host.content_digest(source_content)
     let revision = match (view shell, view native_plan) {
-        (
-            Some(image),
-            Some(plan),
-        ) if trusted => revision_key(pin, plan, member, input, image, shell_digest),
+        (Some(image), Some(plan)) if trusted => revision_key(pin, plan, member, input, image),
         (None | Some(..), None | Some(..)) => None,
     }
     let mut remote: Option[(self_host.Depot, depot_cache.Program)] = None
@@ -2053,7 +2047,7 @@ fn compile_with(
         Some((take scope, take identity)) => {
             if !tests && !required && option.is_some(view storage) {
                 if let (Some(plan), Some(image)) = (view native_plan, view shell) {
-                    remote = remote_program(cache, plan, image, shell_digest, input, source_content)
+                    remote = remote_program(cache, plan, image, input, source_content)
                     remote_open = option.is_some(view remote)
                 }
             }
@@ -3485,7 +3479,7 @@ fn compile_with(
         if selected.fault_runtime
             || standalone.shell_triple(selected.bytes) != "aarch64-apple-darwin"
                 && selected.descriptor != descriptor_pin()
-                && standalone.sha256_bytes(selected.bytes) != tasks_shell_pin()
+                && bytebuf.view_inline(selected.digest, 0, 32) != tasks_shell_pin()
                 && selected.bytes != live {
             if let Some(plan) = view native_plan && plan.runtime == compiler_flags_core.ProfTasks {
                 return Failed(65, "--tasks cannot record a program that takes Exec")
@@ -3512,11 +3506,12 @@ fn compile_with(
             return Failed(64, "package capture exceeds request limit")
         }
         Some(ShellInput(fault_runtime: false, bytes: take live, descriptor: take descriptor))
-    } else if let Some(live) = resident_live(hot) && use_runtime {
+    } else if let Some(take live) = resident_live(hot, use_runtime) {
         if list.len(live.bytes) > library.room {
             return Failed(64, "package capture exceeds request limit")
         }
-        Some(clone(live))
+        verified_hex = std.sha256.hex_of(live.digest)
+        Some(target_input(take live))
     } else if use_runtime {
         let pin = tasks_shell_pin()
         if list.is_empty(pin) {
@@ -3529,7 +3524,8 @@ fn compile_with(
         if list.len(live) > library.room {
             return Failed(64, "package capture exceeds request limit")
         }
-        if standalone.sha256_bytes(live) != pin {
+        let live_digest = std.sha256.hash(live)
+        if bytebuf.view_inline(live_digest, 0, 32) != pin {
             return Failed(65, "untrusted Tasks shell")
         }
         verified_hex = std.hex.encode(pin)
@@ -3547,12 +3543,20 @@ fn compile_with(
             descriptor: clone(parsed.descriptor_digest),
         )
         if let Some(mut held) = hot {
-            held.live = Some(clone(selected))
+            let saved = HeldShell(
+                bytes: clone(selected.bytes),
+                descriptor: clone(selected.descriptor),
+                fault_runtime: false,
+                digest: live_digest,
+            )
+            held.live = Some(rc.new(take saved))
         }
         Some(take selected)
-    } else {
+    } else if let Some(take selected) = take shell {
         verified_hex = take shell_hex
-        take shell
+        Some(target_input(take selected))
+    } else {
+        None
     }
     let Some(take plan) = take native_plan else {
         return Failed(65, "missing native plan")
