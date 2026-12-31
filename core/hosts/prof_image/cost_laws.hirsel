@@ -271,6 +271,36 @@ fn a_report_of_many_decisions_is_sent_in_small_parts() waits {
     }
 }
 
+fn cost_heap(mut p: hprof_format.Hprof, site: u64, cut: u64) {
+    list.push(
+        mut p.mem_alloc_agg,
+        hprof_format.MemAllocAggRow(
+            callsite_id: site,
+            allocation_kind: "heap",
+            observed_count: 2,
+            observed_bytes: 48,
+            estimated_count_x1000: 2000,
+            estimated_bytes_x1000: 48000,
+            freed_count: 0,
+            lifetime_ns: 0,
+        ),
+    )
+    for (
+        key,
+        value,
+    ) in [
+        ("memory_enabled", 1u64),
+        ("mem_state_lost", 0u64),
+        ("mem_unmatched", 0u64),
+        ("mem_callsites_exact", 1u64),
+        ("mem_stacks_truncated", cut),
+        ("mem_unwind_failed", cut / 3 * 2),
+    ] {
+        hprof_format.meta_set(mut p.meta, key, "\(value)", true)
+    }
+    hprof_format.meta_set(mut p.meta, "mem_mode", "exact", false)
+}
+
 @test
 fn costs_observe_an_expression_at_its_own_instructions() {
     let mut raw: Bytes = []
@@ -289,33 +319,8 @@ fn costs_observe_an_expression_at_its_own_instructions() {
     // With memory, line 7 made the 2 allocations below it. Of others, 5 have incomplete stacks.
     for cut in [0u64, 3u64] {
         let mut p = cost_capture(None)
-        list.push(
-            mut p.mem_alloc_agg,
-            hprof_format.MemAllocAggRow(
-                callsite_id: p.cpu_samples[1].callsite_id,
-                allocation_kind: "heap",
-                observed_count: 2,
-                observed_bytes: 48,
-                estimated_count_x1000: 2000,
-                estimated_bytes_x1000: 48000,
-                freed_count: 0,
-                lifetime_ns: 0,
-            ),
-        )
-        for (
-            key,
-            value,
-        ) in [
-            ("memory_enabled", 1u64),
-            ("mem_state_lost", 0u64),
-            ("mem_unmatched", 0u64),
-            ("mem_callsites_exact", 1u64),
-            ("mem_stacks_truncated", cut),
-            ("mem_unwind_failed", cut / 3 * 2),
-        ] {
-            hprof_format.meta_set(mut p.meta, key, "\(value)", true)
-        }
-        hprof_format.meta_set(mut p.meta, "mem_mode", "exact", false)
+        let site = p.cpu_samples[1].callsite_id
+        cost_heap(mut p, site, cut)
         let r = result.unwrap(prof_query.query_costs(p, 10))
         assert(option.unwrap(clone(cost_row(r, 7).observed)).allocations == Some((2, 48)))
         assert(
@@ -353,6 +358,86 @@ fn costs_observe_an_expression_at_its_own_instructions() {
     assert(eight.executions == Some(3) && option.is_none(eight.copied_bytes))
     assert(option.is_none(cost_row(r, 9).observed))
     assert(list.contains(r.warnings, "execution_counting_slowed_this_run"))
+}
+
+@test
+fn observed_costs_are_a_projection_after_attribution_and_before_limit() {
+    let mut p = cost_capture(Some(count_bytes([(0x401140u64, 0u64)])))
+    let sample = option.unwrap(list.pop(mut p.cpu_samples))
+    cost_heap(mut p, sample.callsite_id, 0)
+    for (
+        line,
+        range,
+    ) in [
+        (10u32, "[4198704,4198720]"),
+        (11u32, "[4198720,4198736]"),
+        (12u32, "null"),
+        (12u32, "[4198736,4198752]"),
+        (13u32, "[4198671,4198672]"),
+        (14u32, "[4198928,4198944]"),
+    ] {
+        let mut row = clone(p.codegen_remarks[0])
+        row.line = line
+        let r = cost_remark(line, "avoidable", "\"emitted\":\(range),\(copy_of("64", "8"))")
+        row.details = clone(r.details)
+        list.push(mut p.codegen_remarks, take row)
+    }
+    let all = result.unwrap(prof_query.query_costs(p, 100))
+    let seen = result.unwrap(prof_query.filtered_costs(p, 100, "*", true))
+    assert(option.is_none(all.selection))
+    assert(all.rows.total == 8 && seen.rows.total == 7 && !prof_export.truncated(seen.rows))
+    assert(option.unwrap(clone(seen.selection)).omitted_cost_rows == 1)
+    assert(option.is_none(cost_row(seen, 9).observed))
+    assert(option.unwrap(clone(cost_row(seen, 11).observed)).executions == Some(0))
+    assert(option.unwrap(clone(cost_row(seen, 12).observed)).unmapped_sites == 1)
+    let caller = option.unwrap(clone(cost_row(seen, 13).observed))
+    assert(caller.own.samples == 0 && caller.with_callees.samples == 1)
+    let heap = option.unwrap(clone(cost_row(seen, 14).observed))
+    assert(heap.with_callees.samples == 0 && heap.allocations == Some((2, 48)))
+    let mut index = 0u64
+    let mut total = 0u64
+    for src in all.rows.rows {
+        if src.line == 10 {
+            continue
+        }
+        let dst = view seen.rows.rows[index]
+        assert(dst.line == src.line && dst.outcome == src.outcome && dst.reason == src.reason)
+        if let Some(a) = view src.observed {
+            let Some(b) = view dst.observed else {
+                fail("missing observation")
+            }
+            assert(
+                a.exclusive.period == b.exclusive.period
+                    && a.exclusive.samples == b.exclusive.samples,
+            )
+            total += b.exclusive.period
+        }
+        index += 1
+    }
+    assert(total == 85 && index == seen.rows.total)
+    for limit in 1u64 .. 9 {
+        let cut = result.unwrap(prof_query.filtered_costs(p, limit, "app/*", true))
+        assert(prof_export.truncated(cut.rows) == (limit < index))
+        assert(cut.rows.total == index && list.len(cut.rows.rows) == std.order.min(limit, index))
+        for i in 0u64 .. list.len(cut.rows.rows) {
+            assert(cut.rows.rows[i].line == seen.rows.rows[i].line)
+        }
+    }
+    p.code.bases = []
+    let unknown = result.unwrap(prof_query.filtered_costs(p, 100, "*", true))
+    assert(unknown.rows.total == all.rows.total)
+    let decisions = decision_capture()
+    let measured = result.unwrap(prof_query.filtered_costs(decisions, 100, "*", true))
+    let unfiltered = result.unwrap(prof_query.query_costs(decisions, 100))
+    assert(unfiltered.misses.rows.total == 3 && measured.misses.rows.total == 2)
+    for i in 0u64 .. 2 {
+        let a = view unfiltered.misses.rows.rows[i]
+        let b = view measured.misses.rows.rows[i]
+        assert(
+            a.samples == b.samples && a.period == b.period && a.details.reason == b.details.reason,
+        )
+    }
+    assert(option.unwrap(clone(measured.selection)).omitted_missed_optimizations == 1)
 }
 
 @test
@@ -408,11 +493,11 @@ fn each_sample_belongs_to_the_nearest_cost() {
         assert(o.exclusive.samples == samples && o.exclusive.period == period)
         assert(o.with_callees.period == through)
     }
-    let check = result.unwrap(prof_query.filtered_costs(p, 1, "direct_ch*"))
+    let check = result.unwrap(prof_query.filtered_costs(p, 1, "direct_ch*", false))
     assert(check.rows.total == 1 && check.rows.rows[0].line == 13)
     let measured = option.unwrap(clone(check.rows.rows[0].observed))
     assert(measured.exclusive.samples == 0 && measured.with_callees.period == 5)
-    let all = result.unwrap(prof_query.filtered_costs(p, 1, "app/*"))
+    let all = result.unwrap(prof_query.filtered_costs(p, 1, "app/*", false))
     assert(all.rows.total == r.rows.total && all.rows.rows[0].line == r.rows.rows[0].line)
     let built = result.unwrap(prof_query.filtered_static_costs(cost_remarks(), 1, "*release"))
     assert(built.rows.total == 0 && option.is_none(built.dynamic_context))

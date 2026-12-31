@@ -66,7 +66,13 @@ pub type UnclaimedFunction {
     period: u64,
 }
 
+pub type ObservedSelection {
+    omitted_cost_rows: u64,
+    omitted_missed_optimizations: u64,
+}
+
 pub type CostsResult {
+    selection: Option[ObservedSelection],
     misses: Misses,
     // None when the file carries no compiler remarks, so nothing is known about its costs.
     outcomes: Option[List[CostOutcome]],
@@ -721,6 +727,7 @@ fn materialize_hprof_costs(
     memory_recorded: bool,
     sampled: CostHits,
     allocated: CostHits,
+    counted: Map[u64, Option[u64]],
     context: RemarksDynamicContext,
     copy_only: bool,
 ) -> Result[List[CostRow], String] {
@@ -825,17 +832,6 @@ fn materialize_hprof_costs(
         }
     }
     if has_bases && !list.is_empty(rows) {
-        let mut counted: Map[u64, Option[u64]] = map.new()
-        for c in p.runtime_counters {
-            if c.entity_kind == "code_address" && c.counter == "executions" {
-                let value = if map.contains(counted, c.entity_id) {
-                    None
-                } else {
-                    Some(c.value)
-                }
-                map.insert(mut counted, c.entity_id, value)
-            }
-        }
         for w in 0u64 .. list.len(winners) {
             let orig = winners[w]
             let mut unmapped = 0u64
@@ -1004,24 +1000,35 @@ fn is_copy_remark_kind(kind: String) -> bool noalloc {
 
 /// The source costs a capture carries, with what it observed at each one's instructions.
 pub fn query_costs(p: hprof_format.Hprof, limit: u64) -> Result[CostsResult, String] {
-    filtered_costs(p, limit, "*")
+    filtered_costs(p, limit, "*", false)
+}
+
+type CostView: key = EveryCost | ObservedCosts | CopyCosts
+
+fn cost_view(observed: bool) -> CostView {
+    if observed {
+        ObservedCosts
+    } else {
+        EveryCost
+    }
 }
 
 pub fn filtered_costs(
     p: hprof_format.Hprof,
     limit: u64,
     filter: String,
+    observed: bool,
 ) -> Result[CostsResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
     let mut ctx = query_context(p)?
-    costs_for_with(p, limit, mut ctx, true, filter, false)
+    costs_for(p, limit, mut ctx, true, filter, cost_view(observed))
 }
 
 pub fn costs_for_budget(p: hprof_format.Hprof) -> Result[CostsResult, String] {
     let mut ctx = query_context(p)?
-    costs_for_with(p, int.U64_MAX, mut ctx, false, "*", true)
+    costs_for(p, int.U64_MAX, mut ctx, false, "*", CopyCosts)
 }
 
 fn costs_for(
@@ -1030,23 +1037,14 @@ fn costs_for(
     mut ctx: QueryContext,
     include_misses: bool,
     filter: String,
+    mode: CostView,
 ) -> Result[CostsResult, String] {
-    costs_for_with(p, limit, mut ctx, include_misses, filter, false)
-}
-
-fn costs_for_with(
-    p: hprof_format.Hprof,
-    limit: u64,
-    mut ctx: QueryContext,
-    include_misses: bool,
-    filter: String,
-    copy_only: bool,
-) -> Result[CostsResult, String] {
+    let copy_only = mode == CopyCosts
     let context = context_for(p, ctx.quality)?
-    let misses = if include_misses {
-        missed(p, mut ctx.remarks, context.primary_event, limit)?
+    let (misses, omitted_misses) = if include_misses {
+        missed(p, mut ctx.remarks, context.primary_event, limit, mode == ObservedCosts)?
     } else {
-        empty_misses(false, limit)
+        (empty_misses(false, limit), 0u64)
     }
     let memory_recorded = meta_get(ctx.joins.meta, "memory_enabled") == Some("1")
     let has_bases = !list.is_empty(p.code.bases)
@@ -1080,6 +1078,18 @@ fn costs_for_with(
         sort_unique_u64(mut active_pcs)
     }
     let mut t = CostTable(index: map.new(), rows: list.new())
+    let mut counted: Map[u64, Option[u64]] = map.new()
+    for c in p.runtime_counters {
+        if c.entity_kind == "code_address" && c.counter == "executions" {
+            let value = if map.contains(counted, c.entity_id) {
+                None
+            } else {
+                Some(c.value)
+            }
+            map.insert(mut counted, c.entity_id, value)
+        }
+    }
+    let mut counted_rows: Map[u64, ()] = map.new()
     let mut spans: List[CostSpan] = list.new()
     for idx in 0u64 .. list.len(p.codegen_remarks) {
         let r = view p.codegen_remarks[idx]
@@ -1160,6 +1170,11 @@ fn costs_for_with(
                 )
                 at
             },
+        }
+        if mode == ObservedCosts && !map.is_empty(counted) {
+            if let Some(ranges) = view parsed.emitted && map.contains(counted, ranges[0].0) {
+                map.insert(mut counted_rows, at, ())
+            }
         }
         add_active_emitted_spans(
             mut spans,
@@ -1249,6 +1264,25 @@ fn costs_for_with(
             )
         },
     )
+    let selection = if mode == ObservedCosts {
+        let before = list.len(matched_ids)
+        std.list.retain(
+            mut matched_ids,
+            scoped fn(i: u64) -> bool {
+                !has_bases
+                    || t.rows[i].unmapped_sites != 0
+                    || map.contains(sampled.with_callees, i)
+                    || map.contains(allocated.with_callees, i)
+                    || map.contains(counted_rows, i)
+            },
+        )
+        Some(ObservedSelection(
+            omitted_cost_rows: before - list.len(matched_ids),
+            omitted_missed_optimizations: omitted_misses,
+        ))
+    } else {
+        None
+    }
     let total_rows = list.len(matched_ids)
     if limit < total_rows {
         list.truncate(mut matched_ids, limit)
@@ -1262,10 +1296,12 @@ fn costs_for_with(
         memory_recorded,
         sampled,
         allocated,
+        counted,
         context,
         copy_only,
     )?
     Ok(CostsResult(
+        selection: take selection,
         misses: take misses,
         outcomes: take outcomes,
         dynamic_context: Some(take context),
@@ -1427,6 +1463,7 @@ fn static_costs_with(
     }
     let rows = materialize_static_costs(remarks, t, matched_ids, copy_only)?
     Ok(CostsResult(
+        selection: None,
         misses: take misses,
         outcomes: take outcomes,
         dynamic_context: None,
@@ -1637,6 +1674,17 @@ fn write_unclaimed(mut doc: std.json.Builder, row: UnclaimedFunction) {
 
 fn write_cost_report(mut doc: std.json.Builder, r: CostsResult, standalone: bool, mut gaps: Gaps) {
     std.json.begin_object(mut doc)
+    if let Some(s) = view r.selection {
+        std.json.builder_field_object(mut doc, "selection")
+        std.json.builder_field_str(mut doc, "mode", "observed")
+        std.json.builder_field_u64(mut doc, "omitted_cost_rows", s.omitted_cost_rows)
+        std.json.builder_field_u64(
+            mut doc,
+            "omitted_missed_optimizations",
+            s.omitted_missed_optimizations,
+        )
+        std.json.end_object(mut doc)
+    }
     if standalone {
         write_misses(mut doc, r.misses, "", mut gaps)
     }
@@ -1908,6 +1956,11 @@ pub fn costs_text(r: CostsResult) -> String {
         return "Missed optimizations unavailable. This file carries no compiler remarks, so its source costs are unknown.\nCapture with `hirsel prof run`, or build with `hirsel build --report-frames`.\n"
     }
     let mut out = "Estimates count sites in the compiled code, not executions.\n"
+    if let Some(s) = view r.selection {
+        string.push(
+            mut out, "Observed costs and unmapped sites. Omitted \(s.omitted_cost_rows) cost rows and \(s.omitted_missed_optimizations) unsampled missed decisions before the row limit. Static totals include all matching rows.\n",
+        )
+    }
     misses_text(mut out, r.misses, "")
     for o in outcomes {
         let kind = spoken_kind(o.kind)
@@ -2881,10 +2934,21 @@ fn missed(
     mut cache: RemarkCache,
     event: String,
     limit: u64,
-) -> Result[Misses, String] {
+    observed: bool,
+) -> Result[(Misses, u64), String] {
     let mut table = decisions(mut cache, p, event, false)?
     table.index = map.new()
-    rank_hprof_decisions(p, mut cache, table, false, cache.available, limit)
+    let before = list.len(table.rows)
+    if observed {
+        std.list.retain(
+            mut table.rows,
+            scoped fn(d: DecisionEntry) -> bool {
+                d.samples != 0
+            },
+        )
+    }
+    let report = rank_hprof_decisions(p, mut cache, table, false, cache.available, limit)?
+    Ok((take report, before - list.len(table.rows)))
 }
 
 fn remark_selected(r: hprof_format.CodegenRemarkRow, selected: Selection) -> bool {

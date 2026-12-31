@@ -1585,7 +1585,24 @@ instructions. `FILE` is a capture, an executable with its debug file, or a remar
 The report is text. `--json` gives the same rows as data.
 Use `--filter GLOB` to match a cost kind such as `direct_release` or a
 definition path. The filter applies after sample attribution and before
-the row limit. The separate missed-optimization table covers the whole input.
+the row limit. The glob does not restrict the separate missed-optimization table.
+
+Use `hirsel prof costs app.hprof --observed --limit 100000 --json` to mine a large
+capture. Attribution still runs over all costs. The cost table keeps a row if
+the primary event sampled the expression or a callee, an observed allocation
+crossed it, or a counter recorded an execution count at any site, including zero.
+It also keeps rows with any unmapped site. Without the image load addresses,
+all matching rows remain. Missing attribution cannot establish a cold site.
+The missed-optimization table keeps decisions with exclusive samples.
+Static outcome totals, capture denominators and unclaimed weights retain their
+usual scope. Executables and static remarks files reject `--observed`.
+
+In this view the result contains `selection.mode = "observed"`.
+`selection.omitted_cost_rows` and `selection.omitted_missed_optimizations`
+count rows excluded before each table's display limit. The table counts and
+`truncated` flags refer to the selected rows. Check both the cost table and
+`unclaimed_by_function_truncated` before using the result for accounting.
+Only exclusive periods are additive. A row without samples may still be costly.
 
 ```console
 $ hirsel prof run app --out app.hprof
