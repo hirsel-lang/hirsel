@@ -259,6 +259,42 @@ sync, and crash one image both ways.
   TAKEN: Goose copies the old file's permission bits (`fchmod`). `replace` needs no right for
   permission bits, so a replaced file has the temp file's mode, 0600.
 
+## Deferred opens
+
+```hirsel
+pub opaque resource type PendingOpen: send
+pub type PendingOpenError = Invalid(host.NameError) | Capacity(Capacity, Dir, host.RawPath, OpenMode)
+pub fn file.pending_open(d: Dir, p: String, mode: OpenMode) -> Result[PendingOpen, PendingOpenError]
+pub fn file.pending_open_raw(d: Dir, take p: host.RawPath, mode: OpenMode) -> Result[PendingOpen, PendingOpenError]
+pub fn file.open_pending(take p: PendingOpen) -> Result[HostFile, IoError] waits
+```
+
+`pending_open` validates `p` with `host.raw_path` before it allocates anything or
+packages an operation. The accepted path is one valid relative path below `d`, including
+nested components. `pending_open_raw` takes the equivalent already-validated byte path.
+Both constructors package exactly `d`, that path and `mode` in one opaque, sendable,
+one-shot resource. They perform no host open and create no file. An invalid path gives
+`Invalid` with no host effect. A refused resource allocation gives `Capacity` and returns
+the original directory, path and mode so the caller can retry or choose another action.
+
+`open_pending` consumes the resource and invokes the same host open operation as
+`file.open_raw`. It preserves every `OpenMode` effect and the directory's rights at the
+moment of execution. A read-only directory therefore still refuses `Write`, `CreateNew`
+and other writes, while `Read` remains allowed. Missing paths, `Exists`, cancellation,
+creation and truncation follow the ordinary `open_raw` contract. The pending value cannot
+be copied or used a second time because it is an owning resource, and moving it to another
+task moves only this exact operation. It grants no directory listing, narrowing or other
+file operation.
+
+This is a standard-library operation pattern for handing a preselected action to a worker.
+It adds no language syntax, compiler rule or generic authorization type. Hirsel has no
+generic `credits` concept. A provider may expose an explicit `max_in_flight` or `max_uses`
+field when that provider needs one. `PendingOpen` is one-shot because its resource is
+consumed, while `Places.Ref.credits` remains the Places provider's limit on unanswered
+concurrent calls. Names ending in `_via`, including Runner's `transact_via` and
+`query_as_via`, are adapter APIs in libraries. `_via` is not a language feature and has no
+special compiler meaning.
+
 ### Open
 
 - **Permissions are not kept.** A replaced file gets a new file's permissions, because

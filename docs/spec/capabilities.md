@@ -649,6 +649,30 @@ pub fn within(p: Places, prefix: Bytes) -> Places
 pub fn generation(p: Places) -> u64
 ```
 
+### CAP-7a: Scoped operation values
+
+Libraries may package one already-authorized operation in an opaque resource and hand it
+to another task. The resource is the proof that its constructor checked the operation's
+shape. Its fields remain private, and its consuming operation reuses the original
+capability and provider checks at execution. A resource can therefore move a narrowly
+selected action without becoming a new authority or an ambient token.
+
+The standard file library exposes this pattern as `file.PendingOpen`. Its constructor
+checks a relative path, then stores that path, an `OpenMode` and the supplied `Dir` in a
+sendable one-shot resource. `file.open_pending(take p)` consumes it and calls the same
+host open primitive as `file.open_raw`. A refusal to allocate the resource returns all
+three original fields. The value carries no permission to list, narrow or reopen the
+directory, and dropping it performs no host operation. Since it is an owning resource,
+the type system prevents a second use after the `take`.
+
+This is a library pattern, not a language feature. Hirsel has no generic authorization
+helper and no language-wide `credits` field. Providers that need quotas define their own
+named state, such as `max_in_flight` or `max_uses`, and specify when it is charged and
+refunded. `Places.Ref.credits` remains a Places-specific bound on unanswered concurrent
+calls. Likewise, `_via` names adapter functions in libraries. `transact_via` and
+`query_as_via` receive an app-owned adapter and keep the raw runner caller behind that
+adapter. `_via` has no compiler or type-system meaning.
+
 ### CAP-8: The replay point
 
 Every input the run did not compute passes one **replay point**: each provider operation's
