@@ -1282,6 +1282,152 @@ fn inferred_waits_follow_calls_in_both_orders_and_stop_at_literal_boundaries() {
 }
 
 @test
+fn concrete_generic_calls_inherit_waits_only_from_their_instance() {
+    let source =
+        #|fn leaf[T](c: Clock, x: T) { host.sleep_until(c, 0) }
+        #|fn path[U](c: Clock, x: U) { leaf(c, x) }
+        #|fn outer(c: Clock) nowait { path(c, 42u64) }
+        #|
+    let refusal: Result[(), String] = Error("a `nowait` function reaches a waiting operation")
+    assert(checked(source) == refusal)
+    assert(checked(swap(source, "path(c, 42u64)", "path::[u64](c, 42u64)")) == refusal)
+    assert(checked(swap(source, "host.sleep_until(c, 0)", "let _ = c")) == Ok(()))
+    assert(checked(swap(source, " nowait", "")) == Ok(()))
+}
+
+fn wait_effects(m: source.syntax.Module) -> List[bool] {
+    let mut waits: List[bool] = []
+    for f in view m.functions {
+        list.push(mut waits, f.waits)
+    }
+    take waits
+}
+
+fn replay_wait_edits(programs: List[String], all: bool) {
+    let mut session = check.session()
+    let mut prior = check.no_checkpoint()
+    for text in programs {
+        let mut fresh = inc_read_units([("main", clone(text))])
+        let mut resident = clone(fresh)
+        let mut saved = clone(fresh)
+        let expected = check.check(mut fresh)
+        let current = check.check_session(mut session, mut resident)
+        let next = check.checkpoint_input(saved, None)
+        let mut made = check.no_checkpoint()
+        let mut stats = compile_stats.no_check_stats()
+        let mut count = 0u64
+        let replayed = check.check_checkpoint_observed(
+            mut prior,
+            mut made,
+            take next,
+            mut saved,
+            None,
+            all,
+            mut count,
+            mut stats,
+        )
+        match view expected {
+            Ok(_) => {
+                if let Error(r) = view current {
+                    fail("session refused \(r.message) in \(text)")
+                }
+                if let Error(rs) = view replayed {
+                    fail("checkpoint refused \(rs[0].message) in \(text)")
+                }
+                if wait_effects(resident) != wait_effects(fresh) {
+                    fail("resident effects for \(text)")
+                }
+                if wait_effects(saved) != wait_effects(fresh) {
+                    fail("checkpoint effects for \(text)")
+                }
+                prior = take made
+            }
+            Error(want) => {
+                let Error(r) = view current else {
+                    fail("session lost \(want.message) in \(text)")
+                }
+                let Error(rs) = view replayed else {
+                    fail("checkpoint lost \(want.message) in \(text)")
+                }
+                assert(r.message == want.message && r.span == want.span)
+                assert(rs[0].message == want.message && rs[0].span == want.span)
+            }
+        }
+        check.undo(mut session, mut resident)
+        assert(wait_effects(resident) == wait_effects(inc_read_units([("main", clone(text))])))
+    }
+}
+
+@test
+fn collecting_wait_refusals_keeps_each_independent_caller_once() {
+    let text =
+        #|fn one(c: Clock) nowait { leaf(c); leaf(c) }
+        #|fn two(c: Clock) nowait { middle(c) }
+        #|fn three(c: Clock) nowait { host.sleep_until(c, 0) }
+        #|fn middle(c: Clock) { leaf(c) }
+        #|fn leaf(c: Clock) { host.sleep_until(c, 0) }
+        #|
+    let mut m = inc_read_units([("main", clone(text))])
+    let mut count = 0u64
+    let Error(refusals) = check.check_refusals_counted(mut m, None, true, mut count) else {
+        fail("expected independent wait refusals")
+    }
+    assert(list.len(refusals) == 3)
+    for i in 0u64 .. 3 {
+        let span = source.lex.span_of(source.syntax.token(m, m.functions[i].name))
+        let mut found = false
+        for r in view refusals {
+            found = found
+                || r.span == span && r.message == "a `nowait` function reaches a waiting operation"
+        }
+        assert(found)
+    }
+}
+
+@test
+fn wait_effects_replay_after_edits_and_reordering() {
+    let waiting = "fn leaf(c: Clock) { host.sleep_until(c, 0) }\n"
+    let plain = "fn leaf(c: Clock) { let _ = c }\n"
+    let calls = "fn outer(c: Clock) { inner(c) }\nfn inner(c: Clock) { leaf(c) }\n"
+    let guarded = swap(calls, "fn outer(c: Clock)", "fn outer(c: Clock) nowait")
+    let apply = "fn apply(c: Clock, f: scoped fn(Clock)) { f(c) }\n"
+    let literal = "fn main(c: Clock) { apply(c, fn(q: Clock) { leaf(q) }) }\n"
+    let named = "fn caller(c: Clock) { apply(c, leaf) }\n"
+    let retained =
+        "fn keep(f: scoped fn(Clock) waits) {}\nfn caller() nowait { keep(fn(c: Clock) { leaf(c) }) }\n"
+    let invoked = "fn caller(c: Clock) { let f = fn(q: Clock) { leaf(q) }; f(c) }\n"
+    let generic =
+        "fn path[T](c: Clock, x: T) { leaf(c) }\nfn caller(c: Clock) nowait { path(c, 7u64) }\n"
+    assert(
+        checked("\(apply)\(literal)\(waiting)")
+            == Error("a waiting literal needs a `waits` callable"),
+    )
+    let callers = [
+        calls,
+        guarded, "\(apply)\(literal)", "\(apply)\(named)",
+        retained,
+        invoked,
+        generic,
+    ]
+    for caller in callers {
+        let before = "\(caller)\(plain)"
+        let after = "\(caller)\(waiting)"
+        let edits: List[
+            String,
+        ] = [
+            clone(before),
+            clone(before),
+            clone(after),
+            clone(after), "\(waiting)\(caller)", "\(plain)\(caller)",
+            after,
+            before,
+        ]
+        replay_wait_edits(edits, false)
+        replay_wait_edits(edits, true)
+    }
+}
+
+@test
 fn region_arguments_and_result_places_keep_their_names() -> Result[(), ()] {
     let head = "fn batch[T: streamable](r: Region, f: scoped fn(take Writer[SeqSpan[T], in "
     let tail =

@@ -33,6 +33,7 @@ type Rewritten {
     named: (u64, u64),
     // The functions whose anchor moved from the payload of the result to the result.
     moved: List[u64],
+    inferred: List[u32],
     // The variants of each sum as written.
     schemas: List[source.syntax.Range],
 }
@@ -41,6 +42,9 @@ type Rewritten {
 pub fn undo(mut s: Session, mut m: source.syntax.Module) {
     let Some((size, text)) = replace(mut s.rewritten.before, None) else {
         return
+    }
+    for i in s.rewritten.inferred {
+        m.functions[int.widen(i)].waits = false
     }
     for i in s.rewritten.moved {
         let Some(t) = m.functions[i].result else {
@@ -87,6 +91,9 @@ pub fn note_changes(s: Session, m: source.syntax.Module, mut reads: SourceReads)
     for (f, _) in m.templates {
         note_changed(mut reads, source.syntax.function_file(m, int.widen(f)))
     }
+    for i in s.rewritten.inferred {
+        note_changed(mut reads, source.syntax.function_file(m, int.widen(i)))
+    }
     for i in s.rewritten.moved {
         note_changed(mut reads, source.syntax.function_file(m, i))
     }
@@ -120,6 +127,7 @@ pub fn session() -> Session {
             before: None,
             named: (0, 0),
             moved: ir.empty_list(),
+            inferred: [],
             schemas: ir.empty_list(),
         ),
         opt_facts: empty_opt_fact_store(),
@@ -818,6 +826,8 @@ fn collect_body(
         }
         read_type(mut c.item.outside, c.signatures[i].result)
     }
+    let seeds = list.len(c.waits.seeds)
+    let uses = list.len(c.waits.uses)
     let out = inspect_alone(m, mut c, i, entry)
     c.item.collecting = false
     c.item.tracing = false
@@ -829,6 +839,7 @@ fn collect_body(
             end: cursor_of(c.item),
             outside: replace(mut c.item.outside, []),
             traced: replace(mut c.item.trace, []),
+            waits: (list.len(c.waits.seeds) != seeds, uses, list.len(c.waits.uses)),
             prelude_resource: facts.prelude_resource,
             program_box: facts.program_box,
         ),
@@ -1407,6 +1418,7 @@ fn capture_body(
         concrete,
     ) = saved_declarations(m, c, mut idx, cap.fn_index, visible_from, take outside)
     let TypeSaver(pool: take type_pool, ..) = take ts
+    let waits = save_waits(c.waits, cap.result.waits, idx, exprs)
     Some(CachedBody(
         key: ir.dup(cap.key),
         type_pool: take type_pool,
@@ -1419,6 +1431,7 @@ fn capture_body(
         local_flags: take local_flags,
         lifted: take lifted,
         called: take called,
+        waits: take waits,
         signatures: signatures,
         concrete: concrete,
         declarations: take declarations,
@@ -1429,6 +1442,81 @@ fn capture_body(
         generic_reqs: take generic_reqs,
         visits: take saved_visits,
     ))
+}
+
+// Plain calls already have their targets in both forms of the body proof.
+// For the rest, keep direct effects and the wait assumed at each typed use.
+fn save_waits(
+    graph: WaitGraph,
+    span: (bool, u64, u64),
+    idx: RevIndex,
+    exprs: List[SavedExpr],
+) -> SavedWaits {
+    let (seed, start, end) = span
+    if !seed {
+        let mut next = start
+        let mut matches = true
+        for e in view exprs {
+            if e.kind == FUNCTION_VALUE {
+                matches = false
+                break
+            }
+            if e.kind != FUNCTION {
+                continue
+            }
+            let FunctionTarget(name) = view e.target else {
+                matches = false
+                break
+            }
+            if next >= end
+                || graph.uses[next].1 == NONE
+                || idx.fn_names[int.widen(graph.uses[next].0)] != name {
+                matches = false
+                break
+            }
+            next += 1
+        }
+        if matches && next == end {
+            return OrdinaryCalls
+        }
+    }
+    let mut uses: List[(String, Option[bool])] = list.with_capacity(end - start)
+    for k in start .. end {
+        let (target, caller) = graph.uses[k]
+        let observed = if caller == NONE {
+            Some(inferred_wait(graph, target))
+        } else {
+            None
+        }
+        ir.push(mut uses, (ir.dup(idx.fn_names[int.widen(target)]), observed))
+    }
+    WaitInputs(seed: seed, uses: take uses)
+}
+
+fn restore_waits(mut graph: WaitGraph, i: u64, idx: RevIndex, saved: SavedWaits) -> bool {
+    let WaitInputs(seed: seed, uses: uses) = view saved else {
+        return true
+    }
+    let start = list.len(graph.uses)
+    for (name, check_type) in view uses {
+        let Some(target) = name_index(idx.fn_by_name, name) else {
+            ir.truncate(mut graph.uses, start)
+            return false
+        }
+        if let Some(expected) = check_type {
+            if inferred_wait(graph, target) != expected {
+                ir.truncate(mut graph.uses, start)
+                return false
+            }
+            ir.push(mut graph.uses, (target, NONE))
+        } else {
+            ir.push(mut graph.uses, (target, ir.narrow(i)))
+        }
+    }
+    if seed {
+        ir.push(mut graph.seeds, ir.narrow(i))
+    }
+    true
 }
 
 fn replay_body(
@@ -1555,6 +1643,9 @@ fn replay_body(
         }
         ir.push(mut called_ids, (fn_id, remap_saved_type(remapped, cached.called[j].1)))
     }
+    if c.waits.collect && !restore_waits(mut c.waits, i, idx, cached.waits) {
+        return Ok(false)
+    }
     let cursors = match map.remove(mut c.unread.literals, i) {
         Some(take placed) => take placed,
         None => replay_literals(m, mut c, nodes.first_token, cached.statics)?,
@@ -1580,6 +1671,11 @@ fn replay_body(
         c.item.types[at] = remap_saved_type(remapped, se.ty)
         c.item.kind[at] = se.kind
         c.item.target[at] = expr_targets[j]
+        if c.waits.collect && se.kind == FUNCTION {
+            if let OrdinaryCalls = view cached.waits {
+                ir.push(mut c.waits.uses, (expr_targets[j], ir.narrow(i)))
+            }
+        }
         c.item.constant[at] = se.constant
         c.item.bits[at] = if se.is_static_bits {
             cursors[se.bits]
@@ -2662,6 +2758,7 @@ fn round_with_session(
     }
     if stable {
         open_bodies(m, mut c, mut work.opened)?
+        c.waits.collect = complete
     }
     let numbered = reused_count > 0 && !list.is_empty(s.recording.deferred)
     if one_shot && stable && !numbered {
@@ -2928,6 +3025,27 @@ fn round_with_session(
     }
     if !par_done {
         compile_stats.lap_alone(mut s.stats, compile_stats.BODIES, checked_count + reused_count)
+    }
+    if c.waits.collect && !requested(c) {
+        c.waits.collect = false
+        let inferred = infer_waits(mut m, mut c.waits, inspect, mut s.stats)
+        if c.waits.again {
+            return Ok((entry, [], unread_round(s, work)))
+        }
+        inferred?
+        if !list.is_empty(c.waits.refused) {
+            for i in c.item.inspection.partial {
+                c.waits.refused[i] = false
+            }
+            for i in 0u64 .. list.len(c.waits.refused) {
+                if c.waits.refused[i] {
+                    let r = user_site_refusal(m, c, i, nowait_refusal(m, i))
+                    ir.push(mut c.item.inspection.refusals, (FunctionItem(i), take r))
+                    ir.push(mut c.item.inspection.partial, i)
+                    skip_moves[i] = true
+                }
+            }
+        }
     }
     let demanding = compile_stats.open(mut s.stats.sections)
     finish_discovery(m, mut c, mut headers, complete, dirty)
@@ -3460,6 +3578,7 @@ fn check_session_product(
         before: Some((source.syntax.extent(m), list.len(m.source))),
         named: (sums, sums),
         moved: ir.empty_list(),
+        inferred: [],
         schemas: ir.empty_list(),
     )
     if purpose != InspectAside {
@@ -3484,6 +3603,7 @@ fn check_session_product(
     )
     let own = (list.len(m.functions), list.len(m.records), list.len(m.sums))
     let mut r = first_round()
+    let mut known_waits: List[bool] = []
     // Instantiation only appends syntax. Node IDs survive these rounds,
     // but never another read, even when every body replays.
     let mut bodies: List[Option[BodyNodes]] = ir.empty_list()
@@ -3516,6 +3636,7 @@ fn check_session_product(
             source.syntax.cut(mut m, written)
             ir.truncate(mut m.source, written_bytes)
             r = first_round()
+            ir.clear(mut known_waits)
             ir.clear(mut bodies)
             s.recording.names = Unnamed
             s.recording.templates = no_templates()
@@ -3531,6 +3652,7 @@ fn check_session_product(
             mut r.headers,
         )
         c.entered = replace(mut r.entered, ir.empty_list())
+        c.waits.known = replace(mut known_waits, [])
         if let Some(row) = view selected {
             c.stated_loops = ir.dup(row.stated_loops)
             c.wasm_kinds = wasm_kinds(m, row.foreign)
@@ -3554,6 +3676,23 @@ fn check_session_product(
             mut r.settled,
             mut r.idx,
         )
+        known_waits = replace(mut c.waits.known, [])
+        if c.waits.again
+            || s.recording.templates.over
+            || s.recording.reads == StartOver
+            || requested(c) {
+            if c.waits.again {
+                ir.fill(mut known_waits, list.len(m.functions) - list.len(known_waits), false)
+            }
+            for i in c.waits.raised {
+                if c.waits.again {
+                    known_waits[int.widen(i)] = true
+                }
+                m.functions[int.widen(i)].waits = false
+            }
+        } else {
+            s.rewritten.inferred = replace(mut c.waits.raised, [])
+        }
         if s.recording.templates.over {
             continue
         }
@@ -3572,7 +3711,9 @@ fn check_session_product(
         // A refusal truncates discovery before later requests. Once pending copies
         // are resolved, report it without treating the prefix as a new copy order.
         let refused = discover_copies && purpose == OneShotFailFast && result.is_err(outcome)
-        let settle = again || !requested(c) && !complete && !refused
+        let settle = again
+            || c.waits.again && result.is_ok(outcome)
+            || !requested(c) && !complete && !refused
         if settle {
             ir.clear(mut r.settled)
         } else if !requested(c) {
