@@ -1008,55 +1008,71 @@ fn clock_deadline(
         && (Some(sum.unit) == prelude(m) || Some(sum.unit) == staged_prelude(m))
 }
 
-// The scheduler, key registry and cancellation needs of one library call. `net` is a provided Net.
-fn library_requirements(m: source.syntax.Module, expr: u32, net: bool) -> (bool, bool, bool) {
-    let Some((q, op)) = handle_call_target(m, expr) else {
-        return (false, false, false)
-    }
-    (
-        spelled(m, q, "host") && spelled(m, op, "sleep_until"),
-        spelled(m, q, "hse1")
-            || spelled(m, q, "cred")
-            || delivery_function(token_text(m, q), token_text(m, op)) != None
-            || spelled(m, q, "argon2") && spelled(m, op, "id")
-            || spelled(m, q, "mldsa65") && spelled(m, op, "verify")
-            || spelled(m, q, "schedule")
-            || spelled(m, q, "packet")
-            || spelled(m, q, "secret")
-                && !listed(" seal share render sign_key_from_seed ", token_text(m, op))
-            // A program that only provides Net still lowers connect_profiled and send_secret.
-            || spelled(m, q, "tls")
-                && !listed(
-                    " validation credential_algorithms profile_code send_secret ",
-                    token_text(m, op),
-                )
-                && !(net && spelled(m, op, "connect_profiled")),
-        spelled(m, q, "task") && spelled(m, op, "check_cancel")
-            || spelled(m, q, "places")
+type LibraryNeeds: plain {
+    sleep: bool,
+    key_ops: bool,
+    profiled: bool,
+    cancel: bool,
+    delivery: bool,
+    stdin: bool,
+    seal: bool,
+    unit_spawn: bool,
+}
+
+fn library_operation(module: String, name: String) -> LibraryNeeds {
+    let delivery = delivery_function(module, name) != None
+    let tls = module == "tls"
+        && !listed(" validation credential_algorithms profile_code send_secret ", name)
+    // A program that only provides Net still lowers connect_profiled and send_secret.
+    let profiled = tls && name == "connect_profiled"
+    LibraryNeeds(
+        sleep: module == "host" && name == "sleep_until",
+        key_ops: module == "hse1"
+            || module == "cred"
+            || delivery
+            || module == "argon2" && name == "id"
+            || module == "mldsa65" && name == "verify"
+            || module == "schedule"
+            || module == "packet"
+            || module == "secret" && !listed(" seal share render sign_key_from_seed ", name)
+            || tls && !profiled,
+        profiled: profiled,
+        cancel: module == "task" && name == "check_cancel"
+            || module == "places"
                 && (
-                    spelled(m, op, "within")
-                        || spelled(m, op, "wire")
-                        || spelled(m, op, "accept")
-                        || spelled(m, op, "split")
-                        || spelled(m, op, "send")
-                        || spelled(m, op, "recv")
-                        || spelled(m, op, "send_out")
-                        || spelled(m, op, "recv_in")
-                )
+                    name == "within"
+                        || name == "wire"
+                        || name == "accept"
+                        || name == "split"
+                        || name == "send"
+                        || name == "recv"
+                        || name == "send_out"
+                        || name == "recv_in"
+                ),
+        delivery: delivery,
+        stdin: delivery && module == "stdin",
+        seal: module == "secret" && name == "seal",
+        unit_spawn: module == "task"
+            && listed(" spawn_unit spawn_unit_on try_spawn_unit try_spawn_unit_on ", name),
     )
+}
+
+fn library_needs(m: source.syntax.Module, expr: u32) -> LibraryNeeds {
+    if let Some((q, op)) = handle_call_target(m, expr) {
+        if let Some(module) = string.view_utf8(source.syntax.spelling(m, q)) {
+            return match string.view_utf8(source.syntax.spelling(m, op)) {
+                Some(name) => library_operation(module, name),
+                None => library_operation(module, "type"),
+            }
+        }
+    }
+    library_operation("", "")
 }
 
 // provide.random(seed) is a library call. provide.random_tape consumes
 // its buffer, so its target is the moved argument index instead.
 fn random_constructor(kind: u8, target: u32, result: u32) -> bool {
     kind == LIBRARY_CALL && target == types.RANDOM || kind == HANDLE_TAKE && result == types.RANDOM
-}
-
-fn seals_secret(m: source.syntax.Module, expr: u32) -> bool {
-    let Some((q, op)) = handle_call_target(m, expr) else {
-        return false
-    }
-    spelled(m, q, "secret") && spelled(m, op, "seal")
 }
 
 // The local policy mask cannot carry peer names, TCP grants or HSE1 labels.
@@ -1078,14 +1094,6 @@ fn scoped_seal(m: source.syntax.Module, c: Checked, expr: u32) -> bool {
         || ir.starts_with(text, "hse1.")
         || string.contains(text, "tls_send(")
         || string.contains(text, "mtls_client_id(")
-}
-
-fn unit_spawn(m: source.syntax.Module, expr: u32) -> bool {
-    let Some((q, op)) = handle_call_target(m, expr) else {
-        return false
-    }
-    spelled(m, q, "task")
-        && listed(" spawn_unit spawn_unit_on try_spawn_unit try_spawn_unit_on ", token_text(m, op))
 }
 
 fn needs_directory_registry(op: u32) -> bool {
@@ -1113,48 +1121,54 @@ fn needs_call_selection(m: source.syntax.Module, c: Ctx, i: u64) -> bool {
                     || runner_item(m, c.item.target[i], "bound_startup")
             )
     }
-    if c.item.kind[i] == HOST_CALL
-        && (
-            c.item.target[i] == WAIT_UNTIL
-                || c.item.target[i] == STOPS
-                || c.item.target[i] == PROCESS_ID
-                || needs_directory_registry(c.item.target[i])
-        )
-        || clock_deadline(m, c.tys, c.item.kind[i], c.item.target[i], c.item.types[i]) {
+    selects_service(m, c, ir.narrow(i), false)
+}
+
+// Body summaries also retain service operands for a later entry walk.
+fn selects_service(m: source.syntax.Module, c: Ctx, e: u32, summary: bool) -> bool {
+    let i: u64 = int.widen(e)
+    let kind = c.item.kind[i]
+    let target = c.item.target[i]
+    if kind == HOST_CALL {
+        return target == WAIT_UNTIL
+            || target == STOPS
+            || target == PROCESS_ID
+            || needs_directory_registry(target)
+    }
+    if kind == VARIANT {
+        return clock_deadline(m, c.tys, kind, target, c.item.types[i])
+    }
+    if kind == STEP_BOUND || kind == STDIN_READ || scheduler_handle_call(m, kind, target, e) {
         return true
     }
-    if c.item.kind[i] == STEP_BOUND
-        || scheduler_handle_call(m, c.item.kind[i], c.item.target[i], ir.narrow(i))
-        || scheduled_operation(m, c.item.kind[i], ir.narrow(i)) {
+    if (kind == HANDLE_CALL || kind == HANDLE_TAKE) && scheduled_operation(m, kind, e) {
         return true
     }
-    if c.item.kind[i] == STDIN_READ
-        || random_constructor(c.item.kind[i], c.item.target[i], c.item.types[i]) {
-        return true
-    }
-    if (c.item.kind[i] == HANDLE_CALL || c.item.kind[i] == HANDLE_TAKE)
-        && provides_net(m, ir.narrow(i)) {
-        return true
-    }
-    if (c.item.kind[i] == LIBRARY_CALL || c.item.kind[i] == HANDLE_TAKE)
-        && calls_mlkem(m, ir.narrow(i)) {
-        return true
-    }
-    if c.item.kind[i] == HANDLE_TAKE {
-        let (_, key_ops, _) = library_requirements(m, ir.narrow(i), false)
-        return key_ops || seals_secret(m, ir.narrow(i)) || unit_spawn(m, ir.narrow(i))
-    }
-    if c.item.kind[i] == HANDLE_CALL {
-        return c.item.target[i] == types.DIR
-            || c.item.target[i] == types.PROCESS
-            || c.item.target[i] == types.EXEC
-            || reads_remaining_steps(m, ir.narrow(i))
-    }
-    if c.item.kind[i] != LIBRARY_CALL {
+    if kind == HANDLE_CALL {
+        if target == types.DIR
+            || target == types.PROCESS
+            || target == types.EXEC
+            || reads_remaining_steps(m, e) {
+            return true
+        }
+        if !summary {
+            return false
+        }
+    } else if kind == LIBRARY_CALL || kind == HANDLE_TAKE {
+        if kind == LIBRARY_CALL && target == types.CLOCK
+            || random_constructor(kind, target, c.item.types[i])
+            || calls_mlkem(m, e) {
+            return true
+        }
+    } else {
         return false
     }
-    let (sleep, key_ops, cancel) = library_requirements(m, ir.narrow(i), false)
-    sleep || key_ops || cancel || c.item.target[i] == types.CLOCK
+    let need = library_needs(m, e)
+    need.key_ops
+        || kind != HANDLE_CALL && need.profiled
+        || (summary || kind == LIBRARY_CALL) && (need.sleep || need.cancel)
+        || kind == HANDLE_TAKE && (need.seal || need.unit_spawn)
+        || summary && compiler_worker_call(m, e)
 }
 
 // Only reachable calls to the private Runner hooks select os_run's Place mode.
@@ -1370,12 +1384,68 @@ fn selected_calls(
         }
         for expr in nodes.exprs {
             let at: u64 = int.widen(expr)
-            if linking {
-                if dead[at] {
+            if linking && dead[at] {
+                continue
+            }
+            let kind = c.kind[at]
+            if kind == 0 || kind == LOCAL || kind == FIELD {
+                continue
+            }
+            let target = c.target[at]
+            if kind == FUNCTION || kind == FUNCTION_VALUE {
+                let i: u64 = int.widen(target)
+                if i >= list.len(m.functions) {
                     continue
                 }
-                let index: u64 = int.widen(c.target[at])
-                if c.kind[at] == RECORD
+                let unit = m.functions[i].unit
+                if foreign_unit(m, unit) {
+                    if list.is_empty(foreign) {
+                        ir.fill(mut foreign, list.len(m.units), false)
+                    }
+                    if !foreign[int.widen(unit)] {
+                        for binding in c.foreign {
+                            if binding.unit == unit {
+                                for (_, _, callback) in binding.callbacks {
+                                    enqueue_callback_body(
+                                        m,
+                                        mut pending,
+                                        mut seen,
+                                        int.widen(callback),
+                                    )
+                                }
+                            }
+                        }
+                        foreign[int.widen(unit)] = true
+                    }
+                }
+                if runner_item(m, target, "bound_startup") {
+                    ir.push(mut startup.hooks, expr)
+                }
+                if kind == FUNCTION
+                    && runner_item(m, target, "launch_factory")
+                    && !list.contains(startup.launches, (body.index, expr)) {
+                    ir.push(mut startup.launches, (body.index, expr))
+                }
+                if !launch && runner_hook(m, i) != None {
+                    launch = true
+                }
+                if kind == FUNCTION_VALUE {
+                    enabled[i] = true
+                }
+                if m.functions[i].secret_fn {
+                    served_add(mut served, ServedKeyOps)
+                }
+                enqueue_callback_body(m, mut pending, mut seen, i)
+                if !list.is_empty(decoder) && data_operation(m, i, "decode") {
+                    for glue in decoder {
+                        enqueue_callback_body(m, mut pending, mut seen, glue)
+                    }
+                }
+                continue
+            }
+            if kind == RECORD {
+                let index: u64 = int.widen(target)
+                if linking
                     && index < list.len(constructed)
                     && !constructed[index]
                     && c.finalizer_self[index] != NONE {
@@ -1384,167 +1454,122 @@ fn selected_calls(
                         ir.push(mut pending, dropper.body)
                     }
                 }
-                if c.kind[at] == CONSTANT && !found.constants[index] {
-                    found.constants[index] = true
-                    ir.push(mut found.initializers, c.target[at])
+                // Building a `Db` owes its check, which no source expression calls.
+                if let Some(check) = c.chosen.store_check && target == check.db {
+                    checked = true
+                    enqueue_callback_body(m, mut pending, mut seen, int.widen(check.hook))
+                    enqueue_callback_body(m, mut pending, mut seen, int.widen(check.verifier))
+                }
+                if c.test_entry && map.get(c.resource_grants, target) != None {
+                    served_add(mut served, ServedScheduler)
+                }
+                continue
+            }
+            if kind == CONSTANT {
+                if linking && !found.constants[int.widen(target)] {
+                    found.constants[int.widen(target)] = true
+                    ir.push(mut found.initializers, target)
+                }
+                continue
+            }
+            if kind == CLOSURE {
+                enabled[list.len(m.functions) + int.widen(target)] = true
+                continue
+            }
+            if kind == HANDLE_TAKE || kind == HANDLE_CALL {
+                if provides_net(m, expr) {
+                    served_add(mut served, ServedNet)
+                }
+                if entry_reach && scheduled == NONE && scheduled_operation(m, kind, expr) {
+                    scheduled = expr
                 }
             }
-            if c.kind[at] == HANDLE_TAKE && unit_spawn(m, expr) {
-                pool = true
-            }
-            if (c.kind[at] == HANDLE_CALL || c.kind[at] == HANDLE_TAKE) && provides_net(m, expr) {
-                served_add(mut served, ServedNet)
-            }
-            if c.kind[at] == HANDLE_TAKE && seals_secret(m, expr) {
-                needs_registry = true
-                if scoped_seal(m, c, expr) {
-                    served_add(mut served, ServedKeyOps)
+            if kind == LIBRARY_CALL || kind == HANDLE_TAKE {
+                let need = library_needs(m, expr)
+                if kind == HANDLE_TAKE {
+                    pool = pool || need.unit_spawn
+                    if need.seal {
+                        needs_registry = true
+                        if scoped_seal(m, c, expr) {
+                            served_add(mut served, ServedKeyOps)
+                        }
+                    }
+                } else {
+                    if need.delivery {
+                        served_add(mut served, ServedDelivery)
+                    }
+                    if need.stdin {
+                        served_add(mut served, ServedTerminal)
+                    }
+                    if target == types.CLOCK {
+                        served_add(mut served, ServedClock)
+                    }
                 }
-            }
-            if c.kind[at] == STDIN_READ || c.kind[at] == STDIN_KEY {
-                served_add(mut served, ServedStdin)
-            }
-            // A terminal secret lives in the shell's key registry.
-            if c.kind[at] == STDIN_SECRET {
-                served_add(mut served, ServedKeyOps)
-                served_add(mut served, ServedTerminal)
-            }
-            if delivery_call(m, c.kind[at], expr, "") {
-                served_add(mut served, ServedDelivery)
-            }
-            if c.kind[at] == STDIN_KEY || delivery_call(m, c.kind[at], expr, "stdin") {
-                served_add(mut served, ServedTerminal)
-            }
-            if c.kind[at] == LIBRARY_CALL || c.kind[at] == HANDLE_TAKE {
                 if c.test_entry {
                     for f in library_callees(m, expr) {
                         enqueue_callback_body(m, mut pending, mut seen, int.widen(f))
                     }
                 }
-                let (sleep, key_ops, cancel) = library_requirements(m, expr, true)
-                let (_, live_key_ops, _) = library_requirements(m, expr, false)
-                profiled = profiled || live_key_ops && !key_ops
-                if cancel {
+                profiled = profiled || need.profiled
+                if need.cancel {
                     served_add(mut served, ServedScheduler)
                 }
-                if sleep {
+                if need.sleep {
                     served_add(mut served, ServedSleep)
                 }
-                if key_ops {
+                if need.key_ops {
                     served_add(mut served, ServedKeyOps)
                 }
                 if compiler_worker_call(m, expr) {
                     served_add(mut served, ServedCompiler)
                 }
-                let kem = calls_mlkem(m, expr)
-                if kem {
+                if calls_mlkem(m, expr) {
                     served_add(mut served, ServedMlkem)
+                    needs_registry = true
                 }
-                needs_registry = needs_registry || kem
-            }
-            dir_registry = dir_registry
-                || c.kind[at] == HOST_CALL && needs_directory_registry(c.target[at])
-            if c.kind[at] == HOST_CALL && c.target[at] == WAIT_UNTIL
-                || clock_deadline(m, c.tys, c.kind[at], c.target[at], c.types[at]) {
-                waits_clock = true
-            }
-            if c.kind[at] == STEP_BOUND && launchable
-                || scheduler_handle_call(m, c.kind[at], c.target[at], expr) {
-                served_add(mut served, ServedScheduler)
-            }
-            if entry_reach && scheduled == NONE && scheduled_operation(m, c.kind[at], expr) {
-                scheduled = expr
-            }
-            if c.test_entry && c.kind[at] == STREAM_PROVIDER {
+                if random_constructor(kind, target, c.types[at]) {
+                    served_add(mut served, ServedRandom)
+                }
+            } else if kind == HANDLE_CALL {
+                if target == types.DIR {
+                    served_add(mut served, ServedDir)
+                }
+                if target == types.EXEC {
+                    served_add(mut served, ServedExec)
+                }
+                if target == types.TASKS {
+                    served_add(mut served, ServedTasks)
+                }
+                if target == types.PROCESS {
+                    served_add(mut served, ServedProcess)
+                }
+                if reads_remaining_steps(m, expr) {
+                    served_add(mut served, ServedSteps)
+                }
+            } else if kind == HOST_CALL {
+                dir_registry = dir_registry || needs_directory_registry(target)
+                waits_clock = waits_clock || target == WAIT_UNTIL
+                if target == STOPS || target == PROCESS_ID {
+                    served_add(mut served, ServedProcess)
+                }
+            } else if kind == VARIANT {
+                waits_clock = waits_clock || clock_deadline(m, c.tys, kind, target, c.types[at])
+            } else if kind == STDIN_READ || kind == STDIN_KEY {
+                served_add(mut served, ServedStdin)
+                if kind == STDIN_KEY {
+                    served_add(mut served, ServedTerminal)
+                }
+            } else if kind == STDIN_SECRET {
+                // A terminal secret lives in the shell's key registry.
+                served_add(mut served, ServedKeyOps)
+                served_add(mut served, ServedTerminal)
+            } else if c.test_entry && kind == STREAM_PROVIDER {
                 served_add(mut served, ServedStreams)
             }
-            if c.kind[at] == HANDLE_CALL && c.target[at] == types.DIR {
-                served_add(mut served, ServedDir)
-            }
-            if c.kind[at] == HANDLE_CALL && c.target[at] == types.EXEC {
-                served_add(mut served, ServedExec)
-            }
-            if c.kind[at] == HANDLE_CALL && c.target[at] == types.TASKS {
-                served_add(mut served, ServedTasks)
-            }
-            if c.kind[at] == HANDLE_CALL && reads_remaining_steps(m, expr) {
-                served_add(mut served, ServedSteps)
-            }
-            if c.kind[at] == HANDLE_CALL && c.target[at] == types.PROCESS
-                || c.kind[at] == HOST_CALL
-                    && (c.target[at] == STOPS || c.target[at] == PROCESS_ID) {
-                served_add(mut served, ServedProcess)
-            }
-            if c.kind[at] == LIBRARY_CALL && c.target[at] == types.CLOCK {
-                served_add(mut served, ServedClock)
-            }
-            if random_constructor(c.kind[at], c.target[at], c.types[at]) {
-                served_add(mut served, ServedRandom)
-            }
-            // Building a `Db` owes its check, which no source expression calls.
-            if let Some(
-                check,
-            ) = c.chosen.store_check && c.kind[at] == RECORD && c.target[at] == check.db {
-                checked = true
-                enqueue_callback_body(m, mut pending, mut seen, int.widen(check.hook))
-                enqueue_callback_body(m, mut pending, mut seen, int.widen(check.verifier))
-            }
-            if c.test_entry
-                && (
-                    c.kind[at] == CONNECTION_NEW
-                        || c.kind[at] == RECORD && map.get(c.resource_grants, c.target[at]) != None
-                ) {
+            if kind == STEP_BOUND && launchable
+                || scheduler_handle_call(m, kind, target, expr)
+                || c.test_entry && kind == CONNECTION_NEW {
                 served_add(mut served, ServedScheduler)
-            }
-            if c.kind[at] == CLOSURE {
-                enabled[list.len(m.functions) + int.widen(c.target[at])] = true
-                continue
-            }
-            if c.kind[at] != FUNCTION && c.kind[at] != FUNCTION_VALUE {
-                continue
-            }
-            let i: u64 = int.widen(c.target[at])
-            if i >= list.len(m.functions) {
-                continue
-            }
-            let unit = m.functions[i].unit
-            if foreign_unit(m, unit) {
-                if list.is_empty(foreign) {
-                    ir.fill(mut foreign, list.len(m.units), false)
-                }
-                if !foreign[int.widen(unit)] {
-                    for binding in c.foreign {
-                        if binding.unit == unit {
-                            for (_, _, target) in binding.callbacks {
-                                enqueue_callback_body(m, mut pending, mut seen, int.widen(target))
-                            }
-                        }
-                    }
-                    foreign[int.widen(unit)] = true
-                }
-            }
-            if runner_item(m, c.target[at], "bound_startup") {
-                ir.push(mut startup.hooks, expr)
-            }
-            if c.kind[at] == FUNCTION
-                && runner_item(m, c.target[at], "launch_factory")
-                && !list.contains(startup.launches, (body.index, expr)) {
-                ir.push(mut startup.launches, (body.index, expr))
-            }
-            if !launch && runner_hook(m, i) != None {
-                launch = true
-            }
-            if c.kind[at] == FUNCTION_VALUE {
-                enabled[i] = true
-            }
-            if m.functions[i].secret_fn {
-                served_add(mut served, ServedKeyOps)
-            }
-            enqueue_callback_body(m, mut pending, mut seen, i)
-            if !list.is_empty(decoder) && data_operation(m, i, "decode") {
-                for glue in decoder {
-                    enqueue_callback_body(m, mut pending, mut seen, glue)
-                }
             }
         }
     }
