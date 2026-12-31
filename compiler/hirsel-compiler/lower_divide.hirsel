@@ -422,46 +422,14 @@ pkg fn reduce_ring_sums(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let nvals: u64 = int.widen(b.values)
     let mut sums: Map[u64, (ir.Int, u64, u64)] = map.new()
     let mut any = false
-    for inst in b.insts {
-        match inst {
-            ir.Binary(op: ir.Add, ty: ty, result: r, left: l, right: x, ..) => {
-                ir.map_insert(mut sums, ir.value_name(r), (ty, ir.value_name(l), ir.value_name(x)))
-            }
-            ir.Binary(op: ir.Rem | ir.Div, ..) => {
-                any = true
-            }
-            ir.Const(..)
-                | ir.Literal(..)
-                | ir.Binary(
-                    op: ir.Add
-                        | ir.Sub
-                        | ir.Mul
-                        | ir.Div
-                        | ir.Rem
-                        | ir.Shl
-                        | ir.Shr
-                        | ir.BitAnd
-                        | ir.BitOr
-                        | ir.BitXor
-                        | ir.Min
-                        | ir.Max,
-                    ty: _,
-                    result: _,
-                    left: _,
-                    right: _,
-                    fail: _,
-                )
-                | ir.Compare(..)
-                | ir.Place(..)
-                | ir.Read(..)
-                | ir.Locate(..)
-                | ir.Store(..)
-                | ir.Drop(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
+    for inst in view b.insts {
+        if let ir.Binary(op: ir.Add, ty: ty, result: r, left: l, right: x, ..) = inst {
+            ir.map_insert(mut sums, ir.value_name(r), (ty, ir.value_name(l), ir.value_name(x)))
+        } else if let ir.Binary(op: ir.Rem | ir.Div, ..) = inst {
+            any = true
         }
     }
-    if !any || map.is_empty(sums) || !pr_single(b, word_defs(b)) || !know_flow(b, mut known) {
+    if !any || map.is_empty(sums) || !single_words(b) || !know_flow(b, mut known) {
         return None
     }
     let Some(f) = view known.flow else {
@@ -871,17 +839,7 @@ fn div_emit_quot_witness(
 // matching branch arm.
 fn div_fold_rem_cmp(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let n = list.len(b.insts)
-    if n == 0 || !single_words(b) {
-        return None
-    }
-    let mut has_candidate = false
-    for inst in view b.insts {
-        if let ir.Binary(op: ir.Rem | ir.Div, ..) = inst {
-            has_candidate = true
-            break
-        }
-    }
-    if !has_candidate {
+    if !single_words(b) {
         return None
     }
     let nvals: u64 = int.widen(b.values)
@@ -1634,16 +1592,27 @@ fn div_fold_rem_cmp(b: ir.Body, mut known: Known) -> Option[ir.Body] {
 
 fn expand_const_div(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut done = fold_order_tests(b, mut known)
-    for pass in [reduce_ring_sums, div_fold_rem_cmp, expand_divisors] {
+    let mut ops = match view done {
+        Some(w) => division_ops(w),
+        None => division_ops(b),
+    }
+    for pass in [reduce_ring_sums, div_fold_rem_cmp] {
+        if !ops.scalar {
+            break
+        }
         let next = match view done {
             Some(w) => pass(w, mut known),
             None => pass(b, mut known),
         }
-        if option.is_some(next) {
-            done = take next
+        if let Some(take w) = take next {
+            ops = division_ops(w)
+            done = Some(take w)
         }
     }
-    done
+    match take done {
+        Some(take w) => Some(option.unwrap_or(expand_divisors(w, ops, mut known), w)),
+        None => expand_divisors(b, ops, mut known),
+    }
 }
 
 // Extracts a signed/unsigned interval from a range-folded unsigned compare
@@ -2405,18 +2374,25 @@ fn div_operand(b: ir.Body, i: u64) -> Option[u64] {
     None
 }
 
-fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+type DivisionOps: plain {
+    divisions: u64,
+    scalar: bool,
+    quotient: bool,
+    round: bool,
+}
+
+fn division_ops(b: ir.Body) -> DivisionOps {
     let mut divisions = 0u64
-    let mut has_signed = false
+    let mut scalar = false
     let mut has_low = false
     let mut has_sub = false
     let mut has_quotient = false
     let mut has_shift = false
     let mut has_scale = false
     for i in 0u64 .. list.len(b.insts) {
-        if let ir.Binary(op: op, ty: ty, ..) = b.insts[i] && (op == ir.Div || op == ir.Rem) {
+        if let ir.Binary(op: op, ..) = b.insts[i] && (op == ir.Div || op == ir.Rem) {
             has_quotient = has_quotient || op == ir.Div
-            has_signed = has_signed || rw_signed(ty)
+            scalar = true
             divisions += 1
         } else if let ir.Binary(op: ir.Sub, ..) = b.insts[i] {
             has_sub = true
@@ -2433,6 +2409,13 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
     }
     let can_round = has_shift && has_scale || has_quotient && has_scale || has_sub && has_low
+    DivisionOps(divisions: divisions, scalar: scalar, quotient: has_quotient, round: can_round)
+}
+
+fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.Body] {
+    let divisions = ops.divisions
+    let can_round = ops.round
+    let has_quotient = ops.quotient
     if divisions == 0 && !can_round {
         return None
     }
