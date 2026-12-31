@@ -140,9 +140,12 @@ axis scores and counts and omits the previews and per-workload lists.
 
 `executed_arm64` is covered when the ARM64 build of a mirrored workload ran under
 `qemu-aarch64` on its box and gave the x86-64 answer. The run is no timing.
-`external_compile_time_peer` is covered by clean builds of the portable `speedtest`
-program by Hirsel, `rustc` and `cc`. Each builds it five times, one job at a time on one
-core, and Hirsel starts each build from an empty cache of its own.
+`external_compile_time_peer` is covered by clean builds of the portable
+programs listed in [compile_peer.hirsel](mine/compile_peer.hirsel). Each comparison
+pairs Hirsel with `rustc`, Clang or GCC on a supported native target. Each compiler
+builds the program five times on one pinned core and the resulting programs must
+agree on their answers. Hirsel reads the shared cache with `--no-cache-write`.
+Every Hirsel build must compile at least one function and reuse none.
 
 For an absolute `--out`, grant its first path component as the first `--dir`.
 For example, `/data/hirsel-perf-snapshots/mine` requires `/data`.
@@ -259,8 +262,9 @@ share, or its instruction share when no cycles were counted. The leverage sums, 
 apps a vein is in, its cycle share there times `max(0, 1 - 1 / ratio)`, where `ratio` is how
 far Hirsel is behind that app's external peer. A run against the base kit is a regression
 check and never counts as a peer. A sweep compares two kits only when `--kit`<!-- doc-ref: external --> and `--base` name
-different paths. Otherwise each classic row runs beside its external peer. The peer of `compiler`
-is the `rustc` or `cc` build of `speedtest` that Hirsel is furthest behind.
+different paths. Otherwise each classic row runs beside its external peer. For `compiler`,
+the board names the portable program and external compiler with the highest ratio of
+Hirsel to external median clean build time.
 
 The live portfolio lists paired cycle ratios by clean portable row. Its workload bench
 names the worst clean row. A function's gap and leverage use only the row that supplied
