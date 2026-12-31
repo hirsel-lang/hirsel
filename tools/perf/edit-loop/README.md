@@ -19,7 +19,7 @@ done
 On that Linux host, start at the Hirsel repository root with the same `RUN` and an allowed CPU list in `CPUS`. The shared kit needs its sibling `revision` file. Use the existing package store and shared cache. The runner uses Git, GNU tar, grep and coreutils under `/usr/bin`.
 
 ```bash
-export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel"
+export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
 "$HIRSEL" build tools/perf/edit-loop --release --locked --grant Exec=host -o "$RUN/edit-loop"
 cd "$RUN"
@@ -30,7 +30,9 @@ With the staged archives in `RUN`, invoke `./edit-loop --json "$HIRSEL" hjq hirs
 
 ## Read the receipt
 
-One warm build and execution precede five pairs per target. Codebase initializes its private data directory once, outside measurement. Each pair starts by rebuilding and executing the current source unchanged. The first control checks the original answer. Subsequent controls check the preceding edit. Five different replacements at the same site avoid repeatedly requesting the same two images. The final inverse edit must reproduce the archived source exactly.
+Before the warm build, the runner appends a fixed-width comment derived from the fresh scratch directory name to the measured file. This gives each run distinct source bytes while keeping the shared cache enabled. The comment stays unchanged for the warm build and all five pairs. To reproduce a sample's file digest, append the row's exact `source_suffix` to the archived file, then apply the replacements through that sample in order.
+
+Codebase initializes its data directory once, outside measurement. Each pair starts by rebuilding and executing the current source unchanged. The first control checks the original answer. Subsequent controls check the preceding edit. Each edit changes just the selected expression at the same site. The runner reverses the last replacement, removes the exact comment and checks the archived source and lock bytes before returning.
 
 The `hirsel-perf-live/v1` rows compare the median edited wall time in ms with the median no-op wall time. Each row carries the commit and lock digest, the exact source fragments and oracles in execution order, the warm sample, and separate `noop` and `edit` distributions and samples. File and stdout digests are SHA-256. A changed kit, failed command or wrong answer aborts the batch.
 
@@ -38,4 +40,4 @@ The `hirsel-perf-live/v1` rows compare the median edited wall time in ms with th
 - Monotonic `total_ns` adds build and start through stdout drain and process exit. Patch writes, JSON decoding and verification are outside timing. The median and nearest-rank p95 use paired totals. With five samples the p95 is the largest observation.
 - `check_ns`, `lower_ns`, `emit_ns` and `link_ns` use the reported phases, with `codegen` mapped to emit. `unattributed_ns` is computed for every sample as `build_ns - sum(ns for every phase reported by the compiler)`. It therefore includes report overhead and any phase the JSON did not name, while `total_ns = build_ns + start_ns` still reconciles exactly. The per-sample value is computed before either median or p95 is taken. An absent named phase stays absent and is never fabricated as zero. Never derive unattributed time by subtracting independent phase medians.
 - Body checks use `result.reused` and `rechecked`. Native units use `native.reused` and `compiled`. `lowering_hits` counts reused lowerings and `counters.relinked` counts rewritten link members. The CLI reports a whole executable hit separately and supplies no count of retained link members. A cached executable can skip all four phases.
-- Repeating the same edits on a shared kit can reuse complete images. Inspect `edit.executable_hits` and the per-sample `report.native.artifact_hit` before comparing runs. Keep image restores separate from incremental compilation results. The receipt is diagnostic and leaves `qualified` false.
+- The `edit-loop/v2` workload requires each edit to recheck a changed body. See `report.invalidation.reasons.body_changed`. A complete executable hit, missing saved revision, signature change or instance change aborts the pair and the run. Reuse of native units remains valid, including when all units are reused. Unchanged controls can still hit complete images. The receipt is diagnostic and leaves `qualified` false.
