@@ -1309,7 +1309,7 @@ fn reuse_led_core(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
     }
     if let NoReads = view plan {
-        return finish_reuse_led(b, take cur, mut known)
+        return finish_loops(b, take cur, mut known, AfterReuse)
     }
     let retained = match view cur {
         Some(w) => retain_list_headers(w, mut known, take plan),
@@ -1327,47 +1327,141 @@ fn reuse_led_core(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                 after = option.unwrap_or(reuse_words(after, mut known), after)
             }
         }
-        return finish_reuse_led(b, Some(take after), mut known)
+        return finish_loops(b, Some(take after), mut known, AfterReuse)
     }
-    finish_reuse_led(b, take cur, mut known)
+    finish_loops(b, take cur, mut known, AfterReuse)
 }
 
-fn finish_reuse_led(b: ir.Body, take cur: Option[ir.Body], mut known: Known) -> Option[ir.Body] {
-    let clamped = match view cur {
-        Some(w) => clamp_loops(w, mut known),
-        None => clamp_loops(b, mut known),
+type LoopPass: key = AfterReuse | AfterCounts | ClampOnly
+
+type LoopRounds {
+    clamp: u64,
+    multiply: u64,
+    promote: u64,
+    bias: bool,
+    stride: u64,
+    fold: u64
+}
+
+// Search each unmodified body once. A successful edit consumes one round of
+// its pass and invalidates the analysis before the next search.
+fn finish_loops(
+    b: ir.Body,
+    take cur: Option[ir.Body],
+    mut known: Known,
+    pass: LoopPass,
+) -> Option[ir.Body] {
+    let mut rounds = LoopRounds(
+        clamp: if pass == AfterCounts {
+            0
+        } else {
+            CLAMP_ROUNDS
+        },
+        multiply: if pass == AfterReuse {
+            MUL_BOUND_ROUNDS
+        } else {
+            0
+        },
+        promote: DISJOINT_PROMOTE_ROUNDS,
+        bias: true,
+        stride: STRIDE_IV_ROUNDS,
+        fold: if pass == ClampOnly {
+            0
+        } else {
+            STRIDE_IV_ROUNDS
+        },
+    )
+    let mut cur = take cur
+    loop {
+        let next = match view cur {
+            Some(w) => next_loop_edit(w, mut known, mut rounds),
+            None => next_loop_edit(b, mut known, mut rounds),
+        }
+        let Some(take w) = take next else {
+            break
+        }
+        cur = Some(option.unwrap_or(reuse_words(w, mut known), w))
     }
-    let base = if option.is_some(view clamped) {
-        take clamped
-    } else {
-        take cur
+    take cur
+}
+
+fn next_loop_edit(b: ir.Body, mut known: Known, mut rounds: LoopRounds) -> Option[ir.Body] {
+    if b.packed.len != 0 {
+        rounds.clamp = 0
+        rounds.multiply = 0
     }
-    let mul_bound = match view base {
-        Some(w) => hoist_mul_bound_loops(w, mut known),
-        None => hoist_mul_bound_loops(b, mut known),
+    if rounds.clamp == 0 && (b.task_base != 0 || rounds.fold == 0) {
+        return None
     }
-    let after_mul = if option.is_some(view mul_bound) {
-        take mul_bound
-    } else {
-        take base
+    if !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
     }
-    let promoted = match view after_mul {
-        Some(w) => promote_disjoint_loop_fields(w, mut known),
-        None => promote_disjoint_loop_fields(b, mut known),
+    let Some(f) = view known.flow else {
+        return None
     }
-    let after_prom = if option.is_some(view promoted) {
-        take promoted
-    } else {
-        take after_mul
+    let groups = loop_groups(b, f, false, None)
+    if list.is_empty(groups) {
+        return None
     }
-    let strided = match view after_prom {
-        Some(w) => strength_reduce_strided_iv(w, mut known),
-        None => strength_reduce_strided_iv(b, mut known),
+    let defs = all_value_defs(b)
+    if rounds.clamp != 0 {
+        for q in view groups {
+            if let Some(p) = loop_clamp(b, f, defs, q) {
+                rounds.clamp -= 1
+                return Some(apply_clamp(b, p))
+            }
+        }
+        rounds.clamp = 0
     }
-    if option.is_some(view strided) {
-        return take strided
+    if b.task_base != 0 || rounds.fold == 0 {
+        return None
     }
-    take after_prom
+    let mut names: List[u64] = []
+    let uses = pr_counts_core(b, mut names, false, true, false)
+    if rounds.multiply != 0 {
+        for q in view groups {
+            if holds_no_loop(f, q.head, q.blocks) {
+                if let Some(take p) = mul_bound_plan(b, f, defs, uses, q) {
+                    rounds.multiply -= 1
+                    return Some(apply_mul_bound_loop(b, p))
+                }
+            }
+        }
+        rounds.multiply = 0
+    }
+    if rounds.bias {
+        let (iv_map, iv_head) = build_strided_iv_map(b, f, defs, groups)
+        if rounds.promote != 0 {
+            let mut used: Option[NameUses] = None
+            for q in view groups {
+                if holds_no_loop(f, q.head, q.blocks) {
+                    if let Some(take p) = disjoint_promote_plan(b, f, defs, iv_map, mut used, q) {
+                        rounds.promote -= 1
+                        return Some(apply_disjoint_promote(b, p))
+                    }
+                }
+            }
+            rounds.promote = 0
+        }
+        rounds.bias = false
+        if let Some(take w) = rewrite_biased_strided_muls(b, f, defs, iv_map, iv_head) {
+            return Some(take w)
+        }
+    }
+    if rounds.stride != 0 {
+        for q in view groups {
+            if let Some(take p) = strided_iv_plan(b, f, defs, uses, q) {
+                rounds.stride -= 1
+                return Some(apply_strided_iv(b, defs, p))
+            }
+        }
+        rounds.stride = 0
+    }
+    if let Some(take p) = find_fold_iv_base_plan(b, f, defs, uses, groups) {
+        rounds.fold -= 1
+        return Some(apply_fold_iv_base(b, p))
+    }
+    None
 }
 
 const MUL_BOUND_ROUNDS: u64 = 4
@@ -1399,50 +1493,6 @@ type MulBoundPlan {
     lhs_origin: ir.Origin,
     add_origin: ir.Origin,
     x_step_inst: u64
-}
-
-fn hoist_mul_bound_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    if b.packed.len != 0
-        || b.task_base != 0
-        || !know_flow(b, mut known)
-        || !looping(known)
-        || !single_words(b) {
-        return None
-    }
-    let mut cur: Option[ir.Body] = None
-    for _ in 0u64 .. MUL_BOUND_ROUNDS {
-        let plan = match view cur {
-            Some(w) => find_mul_bound_loop(w, mut known),
-            None => find_mul_bound_loop(b, mut known),
-        }
-        let Some(take p) = take plan else {
-            break
-        }
-        let next = match view cur {
-            Some(w) => apply_mul_bound_loop(w, p),
-            None => apply_mul_bound_loop(b, p),
-        }
-        cur = Some(option.unwrap_or(reuse_words(next, mut known), next))
-    }
-    cur
-}
-
-fn find_mul_bound_loop(b: ir.Body, mut known: Known) -> Option[MulBoundPlan] {
-    if b.packed.len != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
-        return None
-    }
-    let Some(f) = view known.flow else {
-        return None
-    }
-    let defs = clamp_defs(b)
-    let mut names: List[u64] = ir.empty_list()
-    let uses = word_uses(b, mut names)
-    for q in loop_groups(b, f, true, None) {
-        if let Some(take plan) = mul_bound_plan(b, f, defs, uses, q) {
-            return Some(take plan)
-        }
-    }
-    None
 }
 
 fn mul_bound_is_zero(b: ir.Body, defs: List[u64], v: ir.ValueId) -> bool {
@@ -1961,13 +2011,17 @@ fn init_matches_scaled(
 
 // Maps each already-strength-reduced strided loop induction parameter `sv` (`sv == idx * stride`)
 // to `(idx, stride)`.
-fn build_strided_iv_map(b: ir.Body, f: PrFlow, defs: List[u64]) -> (List[(u64, u64)], List[u64]) {
+fn build_strided_iv_map(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    loops: List[Turning],
+) -> (List[(u64, u64)], List[u64]) {
     let n: u64 = int.widen(b.values)
     let mut iv_map: List[(u64, u64)] = ir.empty_list()
     let mut iv_head: List[u64] = ir.empty_list()
     ir.fill(mut iv_map, n, (PR_NONE, 0u64))
     ir.fill(mut iv_head, n, PR_NONE)
-    let loops = loop_groups(b, f, false, None)
     for _ in 0u64 .. 2u64 {
         for q in loops {
             if !natural_loop(f, q)
@@ -2475,28 +2529,6 @@ fn disjoint_loop_escapes_ssa(b: ir.Body, n: NameUses, q: Turning, leave_e: u64) 
     false
 }
 
-fn promote_disjoint_loop_fields(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    if b.task_base != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
-        return None
-    }
-    let mut cur: Option[ir.Body] = None
-    for _ in 0u64 .. DISJOINT_PROMOTE_ROUNDS {
-        let plan = match view cur {
-            Some(w) => find_disjoint_promote_plan(w, mut known),
-            None => find_disjoint_promote_plan(b, mut known),
-        }
-        let Some(take p) = take plan else {
-            break
-        }
-        let next = match view cur {
-            Some(w) => apply_disjoint_promote(w, p),
-            None => apply_disjoint_promote(b, p),
-        }
-        cur = Some(option.unwrap_or(reuse_words(next, mut known), next))
-    }
-    cur
-}
-
 fn all_value_defs(b: ir.Body) -> List[u64] {
     let mut defs: List[u64] = ir.empty_list()
     ir.fill(mut defs, ir.names(b), PR_NONE)
@@ -2514,24 +2546,6 @@ fn all_value_defs(b: ir.Body) -> List[u64] {
         }
     }
     take defs
-}
-
-fn find_disjoint_promote_plan(b: ir.Body, mut known: Known) -> Option[DisjointPromotePlan] {
-    if !know_flow(b, mut known) || !looping(known) || !single_words(b) {
-        return None
-    }
-    let Some(f) = view known.flow else {
-        return None
-    }
-    let defs = all_value_defs(b)
-    let (iv_map, _) = build_strided_iv_map(b, f, defs)
-    let mut uses: Option[NameUses] = None
-    for q in loop_groups(b, f, true, None) {
-        if let Some(take plan) = disjoint_promote_plan(b, f, defs, iv_map, mut uses, q) {
-            return Some(take plan)
-        }
-    }
-    None
 }
 
 fn disjoint_promote_plan(
@@ -3191,15 +3205,13 @@ type StrideIvPlan {
 
 // Rewrites unchecked `ir.I64` multiplies `pv * stride` and `(pv + c) * stride` using an
 // already-strength-reduced dominating strided induction parameter `sv == pv * stride`.
-fn rewrite_biased_strided_muls(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    if b.task_base != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
-        return None
-    }
-    let Some(f) = view known.flow else {
-        return None
-    }
-    let defs = all_value_defs(b)
-    let (iv_map, iv_head) = build_strided_iv_map(b, f, defs)
+fn rewrite_biased_strided_muls(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    iv_map: List[(u64, u64)],
+    iv_head: List[u64],
+) -> Option[ir.Body] {
     let mut strided: List[u64] = ir.empty_list()
     for sv in 0u64 .. list.len(iv_map) {
         if iv_head[sv] != PR_NONE {
@@ -3329,8 +3341,7 @@ fn rewrite_biased_strided_muls(b: ir.Body, mut known: Known) -> Option[ir.Body] 
     }
     pr_grow(mut to, int.widen(w.values))
     pr_apply(mut w, to, gone)
-    let kept = keep_reached(w, reached_blocks(w))
-    Some(option.unwrap_or(reuse_words(kept, mut known), kept))
+    Some(keep_reached(w, reached_blocks(w)))
 }
 
 type FoldIvBasePlan {
@@ -3345,18 +3356,15 @@ type FoldIvBasePlan {
     origin: ir.Origin
 }
 
-fn find_fold_iv_base_plan(b: ir.Body, mut known: Known) -> Option[FoldIvBasePlan] {
-    if !know_flow(b, mut known) || !looping(known) || !single_words(b) {
-        return None
-    }
-    let Some(f) = view known.flow else {
-        return None
-    }
-    let defs = all_value_defs(b)
-    let mut names: List[u64] = ir.empty_list()
-    let uses = word_uses(b, mut names)
+fn find_fold_iv_base_plan(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    uses: List[u64],
+    groups: List[Turning],
+) -> Option[FoldIvBasePlan] {
     let keep_origins = list.len(b.origins) == list.len(b.insts)
-    for q in loop_groups(b, f, false, None) {
+    for q in view groups {
         if !natural_loop(f, q) || q.head == 0 || list.is_empty(q.into) || list.len(q.back) != 1 {
             continue
         }
@@ -3620,64 +3628,6 @@ fn apply_fold_iv_base(b: ir.Body, plan: FoldIvBasePlan) -> ir.Body {
     cleaned
 }
 
-// Strength-reduces unchecked non-power-of-two struct-stride multiplies `idx * stride`
-// (and single-use `base + idx * stride` element pointers, including local-slot bases)
-// inside counted loops into a single additive induction variable stepping by `step * stride`
-// with unchecked `ir.I64` `ir.Add`.
-fn strength_reduce_strided_iv(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    if b.task_base != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
-        return None
-    }
-    let mut cur = rewrite_biased_strided_muls(b, mut known)
-    for _ in 0u64 .. STRIDE_IV_ROUNDS {
-        let plan = match view cur {
-            Some(w) => find_strided_iv_plan(w, mut known),
-            None => find_strided_iv_plan(b, mut known),
-        }
-        let Some(take p) = take plan else {
-            break
-        }
-        let next = match view cur {
-            Some(w) => apply_strided_iv(w, p),
-            None => apply_strided_iv(b, p),
-        }
-        cur = Some(option.unwrap_or(reuse_words(next, mut known), next))
-    }
-    for _ in 0u64 .. STRIDE_IV_ROUNDS {
-        let plan = match view cur {
-            Some(w) => find_fold_iv_base_plan(w, mut known),
-            None => find_fold_iv_base_plan(b, mut known),
-        }
-        let Some(take p) = take plan else {
-            break
-        }
-        let next = match view cur {
-            Some(w) => apply_fold_iv_base(w, p),
-            None => apply_fold_iv_base(b, p),
-        }
-        cur = Some(option.unwrap_or(reuse_words(next, mut known), next))
-    }
-    cur
-}
-
-fn find_strided_iv_plan(b: ir.Body, mut known: Known) -> Option[StrideIvPlan] {
-    if !know_flow(b, mut known) || !looping(known) || !single_words(b) {
-        return None
-    }
-    let Some(f) = view known.flow else {
-        return None
-    }
-    let defs = all_value_defs(b)
-    let mut names: List[u64] = ir.empty_list()
-    let uses = word_uses(b, mut names)
-    for q in loop_groups(b, f, false, None) {
-        if let Some(take plan) = strided_iv_plan(b, f, defs, uses, q) {
-            return Some(take plan)
-        }
-    }
-    None
-}
-
 fn single_use_base_add(
     b: ir.Body,
     defs: List[u64],
@@ -3720,6 +3670,10 @@ fn single_use_base_add(
     None
 }
 
+// Strength-reduces unchecked non-power-of-two struct-stride multiplies `idx * stride`
+// (and single-use `base + idx * stride` element pointers, including local-slot bases)
+// inside counted loops into a single additive induction variable stepping by `step * stride`
+// with unchecked `ir.I64` `ir.Add`.
 fn strided_iv_plan(
     b: ir.Body,
     f: PrFlow,
@@ -3941,9 +3895,8 @@ fn peel_add_const(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[(ir.Valu
     None
 }
 
-fn apply_strided_iv(b: ir.Body, plan: StrideIvPlan) -> ir.Body {
+fn apply_strided_iv(b: ir.Body, defs: List[u64], plan: StrideIvPlan) -> ir.Body {
     let keep_origins = list.len(b.origins) == list.len(b.insts)
-    let defs = all_value_defs(b)
     let mut w = ir.dup(b)
     let old_hp = w.blocks[plan.head].params
     let ph_id = list.len(w.blocks)
@@ -4245,23 +4198,7 @@ pkg fn tested_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     } else {
         take out
     }
-    let promoted = match view after_count {
-        Some(w) => promote_disjoint_loop_fields(w, mut known),
-        None => promote_disjoint_loop_fields(b, mut known),
-    }
-    let after_prom = if option.is_some(view promoted) {
-        take promoted
-    } else {
-        take after_count
-    }
-    let strided = match view after_prom {
-        Some(w) => strength_reduce_strided_iv(w, mut known),
-        None => strength_reduce_strided_iv(b, mut known),
-    }
-    if option.is_some(view strided) {
-        return take strided
-    }
-    take after_prom
+    finish_loops(b, take after_count, mut known, AfterCounts)
 }
 
 // A block that several ways out of loops over vectors reach takes the count of each beside its
@@ -4729,7 +4666,7 @@ fn kept_word(b: ir.Body, u: Turned, a: ir.AddressId) -> bool {
 }
 
 fn tested_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    let clamped = clamp_loops(b, mut known)
+    let clamped = finish_loops(b, None, mut known, ClampOnly)
     let mut out = match view clamped {
         Some(w) => pick_loops(w, mut known),
         None => pick_loops(b, mut known),
@@ -4784,69 +4721,6 @@ type ClampPlan {
 }
 
 const CLAMP_ROUNDS: u64 = 8
-
-// Combines a loop header's ordering test with an immediate pure early-exit guard on the same
-// value against another loop-invariant bound when both leave to the same exit with the same
-// arguments, e.g. `for i in 0 .. n { if i >= cap { break } ... }` -> `i < min(n, cap)`.
-fn clamp_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    if b.packed.len != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
-        return None
-    }
-    let mut cur: Option[ir.Body] = None
-    for _ in 0u64 .. CLAMP_ROUNDS {
-        let plan = match view cur {
-            Some(w) => find_clamp(w, mut known),
-            None => find_clamp(b, mut known),
-        }
-        let Some(p) = plan else {
-            break
-        }
-        let next = match view cur {
-            Some(w) => apply_clamp(w, p),
-            None => apply_clamp(b, p),
-        }
-        cur = Some(option.unwrap_or(reuse_words(next, mut known), next))
-    }
-    cur
-}
-
-fn clamp_defs(b: ir.Body) -> List[u64] {
-    let mut defs: List[u64] = ir.empty_list()
-    ir.fill(mut defs, ir.names(b), PR_NONE)
-    for i in 0u64 .. list.len(b.insts) {
-        match b.insts[i] {
-            ir.Const(result: r, ..) | ir.Compare(result: r, ..) => {
-                defs[ir.value_name(r)] = i
-            }
-            ir.Literal(..)
-                | ir.Binary(..)
-                | ir.Place(..)
-                | ir.Read(..)
-                | ir.Locate(..)
-                | ir.Store(..)
-                | ir.Drop(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
-        }
-    }
-    take defs
-}
-
-fn find_clamp(b: ir.Body, mut known: Known) -> Option[ClampPlan] {
-    if b.packed.len != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
-        return None
-    }
-    let Some(f) = view known.flow else {
-        return None
-    }
-    let defs = clamp_defs(b)
-    for q in loop_groups(b, f, false, None) {
-        if let Some(plan) = loop_clamp(b, f, defs, q) {
-            return Some(plan)
-        }
-    }
-    None
-}
 
 fn clamp_follow_exit(b: ir.Body, f: PrFlow, start: ir.EdgeId) -> Option[ir.EdgeId] {
     let mut cur = start
@@ -4999,6 +4873,9 @@ fn clamp_combine(
     }
 }
 
+// Combines a loop header's ordering test with an immediate pure early-exit guard on the same
+// value against another loop-invariant bound when both leave to the same exit with the same
+// arguments, e.g. `for i in 0 .. n { if i >= cap { break } ... }` -> `i < min(n, cap)`.
 fn loop_clamp(b: ir.Body, f: PrFlow, defs: List[u64], q: Turning) -> Option[ClampPlan] {
     if !natural_loop(f, q) || q.head == 0 || list.is_empty(q.into) {
         return None

@@ -26,7 +26,8 @@ type PrFlow: key {
     exc: List[bool],
     // The blocks only one block reaches, and that one others too: a test may hold at their entry.
     tested: List[bool],
-    idom: List[u64]
+    idom: List[u64],
+    split: List[u64]
 }
 
 // Closed-world per-callee effect summary derived solely from `SIGNATURE`-covered metadata
@@ -458,12 +459,13 @@ fn rebuild_flow(exits: List[u64], take prior: Option[PrFlow]) -> Option[PrFlow] 
         list.swap(mut order, i, size - 1 - i)
     }
     let mut headers: List[bool] = ir.empty_list()
-    let mut seen: List[bool] = list.with_capacity(n)
-    ir.fill(mut seen, n, false)
-    for t in order {
-        seen[t] = true
+    let mut rank: List[u64] = []
+    list.fill(mut rank, n, PR_NONE)
+    for i in 0u64 .. size {
+        let t = order[i]
+        rank[t] = i
         for s in succs[t] {
-            if seen[s] {
+            if rank[s] != PR_NONE {
                 if list.is_empty(headers) {
                     ir.fill(mut headers, n, false)
                 }
@@ -472,23 +474,32 @@ fn rebuild_flow(exits: List[u64], take prior: Option[PrFlow]) -> Option[PrFlow] 
             list.push(mut preds[s], t)
         }
     }
-    for e in 0u64 .. list.len(src) {
-        if src[e] != PR_NONE && !reach[src[e]] {
-            src[e] = PR_NONE
+    if size != n {
+        for e in 0u64 .. list.len(src) {
+            if src[e] != PR_NONE && !reach[src[e]] {
+                src[e] = PR_NONE
+            }
         }
     }
-    let mut tested = take seen
-    for t in order {
+    let links = pr_dominator_links(order, rank, preds, exc, headers)
+    let mut idom: List[u64] = []
+    let mut split: List[u64] = []
+    let mut tested: List[bool] = []
+    list.fill(mut idom, n, PR_NONE)
+    list.fill(mut split, n * 2, PR_NONE)
+    list.fill(mut tested, n, false)
+    for i in 0u64 .. size {
+        let t = order[i]
+        let link = links[i * 2]
+        let parent = order[link >> 1]
+        idom[t] = parent
+        split[t * 2] = parent * 2 + (link & 1)
+        split[t * 2 + 1] = t * 2
         tested[t] = !exc[t] && list.len(preds[t]) == 1 && list.len(succs[preds[t][0]]) > 1
     }
-    let mut rank: List[u64] = ir.empty_list()
-    ir.fill(mut rank, n, PR_NONE)
-    for i in 0u64 .. list.len(order) {
-        rank[order[i]] = i
-    }
-    let idom = pr_idoms_of(order, preds, n, [], !list.is_empty(headers))
     Some(PrFlow(
         idom: take idom,
+        split: take split,
         rank: take rank,
         order: take order,
         reach: take reach,
@@ -2895,115 +2906,108 @@ fn pr_dominates(idom: List[u64], d: u64, t: u64) -> bool {
 }
 
 fn pr_idoms(f: PrFlow, n: u64) -> List[u64] {
-    if n == list.len(f.idom) {
-        clone(f.idom)
-    } else {
-        pr_idoms_of(f.order, f.preds, n, [], !list.is_empty(f.headers))
-    }
+    pr_idom_span(f.idom, n)
 }
 
-// For split dominance, every block end has the block start as its only
-// predecessor. Compute those links directly without building a second CFG.
-fn pr_idoms_of(
+fn split_idoms(f: PrFlow, n: u64) -> List[u64] {
+    pr_idom_span(f.split, n * 2)
+}
+
+fn pr_idom_span(links: List[u64], size: u64) -> List[u64] {
+    let mut out = clone(links)
+    let count = list.len(out)
+    if count < size {
+        list.fill(mut out, size - count, PR_NONE)
+    } else if count > size {
+        list.truncate(mut out, size)
+    }
+    take out
+}
+
+// In reverse postorder each block has a start (even) and an end (odd), with
+// failures leaving from the start. Contracting each pair gives block dominance.
+fn pr_dominator_links(
     order: List[u64],
+    rank: List[u64],
     preds: List[List[u64]],
-    n: u64,
     exc: List[bool],
-    loops: bool,
+    headers: List[bool],
 ) -> List[u64] {
-    let split = !list.is_empty(exc)
-    let size = if split {
-        n * 2
-    } else {
-        n
-    }
-    let mut at: List[u64] = []
-    list.fill(mut at, size, PR_NONE)
-    let mut idom: List[u64] = []
-    list.fill(mut idom, size, PR_NONE)
-    for i in 0u64 .. list.len(order) {
-        let t = order[i]
-        if split {
-            at[t * 2] = i * 2
-            at[t * 2 + 1] = i * 2 + 1
-            idom[t * 2 + 1] = t * 2
-        } else {
-            at[t] = i
-        }
-    }
-    idom[0] = 0
-    // The nodes climbed from for the join at hand. What `best` was is always above them.
+    let n = list.len(order)
+    let mut links: List[u64] = []
+    list.fill(mut links, n * 2, 0)
     let mut climbed: List[u64] = []
     let mut join = 0u64
-    let mut moved = true
-    while moved {
-        moved = false
-        for t in order {
-            if t == 0 {
+    let mut first = true
+    loop {
+        let mut moved = false
+        for i in 1u64 .. n {
+            let t = order[i]
+            let incoming = view preds[t]
+            let count = list.len(incoming)
+            if first {
+                links[i * 2 + 1] = i * 2
+            } else if count == 1 || !moved && !headers[t] {
                 continue
             }
-            let mut best = PR_NONE
-            let node = if split {
-                t * 2
+            // Predecessors are in rank order. The first is a forward edge.
+            let side = if exc[t] {
+                0u64
             } else {
-                t
+                1u64
             }
-            let end = split && !exc[t]
-            let wide = list.len(preds[t]) > 2
-            if wide {
+            let mut best = rank[incoming[0]] * 2 + side
+            if count == 1 || best == 0 {
+                links[i * 2] = best
+                continue
+            }
+            if count > 2 {
                 if list.is_empty(climbed) {
-                    list.fill(mut climbed, size, 0)
+                    list.fill(mut climbed, n * 2, 0)
                 }
                 join += 1
             }
-            for from in view preds[t] {
-                let p = if end {
-                    from * 2 + 1
-                } else if split {
-                    from * 2
-                } else {
-                    from
+            for j in 1u64 .. count {
+                let mut a = rank[incoming[j]] * 2 + side
+                if best == 0 || first && a >= i * 2 {
+                    break
                 }
-                if idom[p] == PR_NONE || split && idom[from * 2] == PR_NONE {
-                    continue
-                }
-                if best == PR_NONE {
-                    best = p
-                    continue
-                }
-                let mut a = p
-                if wide {
+                if count > 2 {
                     while a != best {
-                        while at[a] > at[best] && climbed[a] != join {
+                        while a > best && climbed[a] != join {
                             climbed[a] = join
-                            a = idom[a]
+                            a = links[a]
                         }
                         if climbed[a] == join {
                             break
                         }
-                        while at[best] > at[a] {
+                        while best > a {
                             climbed[best] = join
-                            best = idom[best]
+                            best = links[best]
                         }
                     }
-                    continue
-                }
-                while a != best {
-                    while at[a] > at[best] {
-                        a = idom[a]
-                    }
-                    while at[best] > at[a] {
-                        best = idom[best]
+                } else {
+                    while a != best {
+                        while a > best {
+                            a = links[a]
+                        }
+                        while best > a {
+                            best = links[best]
+                        }
                     }
                 }
             }
-            if best != idom[node] {
-                idom[node] = best
-                moved = loops
+            if links[i * 2] != best {
+                links[i * 2] = best
+                moved = true
             }
         }
+        if list.is_empty(headers) || !first && !moved {
+            break
+        }
+        first = false
     }
-    idom
+    take links
 }
 
 fn pr_first(seen: (u64, u64, bool)) -> u64 {
