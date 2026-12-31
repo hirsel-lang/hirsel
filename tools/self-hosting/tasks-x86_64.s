@@ -956,33 +956,30 @@
     xor edx, edx
     ret
 .Ltlr_frame_grow:
-    xor r11d, r11d
+    mov r11, [rsp]
 .Ltlr_frame:
+    # The observer's caller PC and the machine return address occupy separate slots.
     sub rsp, 120
     mov [rsp+48], rdi
     mov [rsp+56], rsi
-    mov [rsp+64], r11
+    mov [rsp+104], r11
     mov [rsp+72], rcx
     mov [rsp+80], r9
     mov [rsp+88], rax
     jmp .Ltlr_grow
 .Ltlr_initial:
     # A null list passes a fresh header in r8 and the caller PC in r11.
-    # The task observer reads the word above the reserve frame. Give it
-    # the caller PC, keeping the real return address and stack alignment.
-    sub rsp, 8
-    push r11
-    mov r11d, 16
     mov rdi, r8
     xor r8d, r8d
     mov rax, rdx
     xor r10d, r10d
     jmp .Ltlr_frame
 .Ltlr_frame_ovf:
+    mov r11, [rsp]
     sub rsp, 120
     mov [rsp+48], rdi
     mov [rsp+56], rsi
-    mov QWORD PTR [rsp+64], 0
+    mov [rsp+104], r11
     mov [rsp+72], rcx
     mov [rsp+80], r9
     jmp .Ltlr_ovf
@@ -1022,7 +1019,7 @@
     and rax, -8
     cmp QWORD PTR [rsp+80], 32
     ja .Ltlr_chg_done
-    mov [rsp+104], r10
+    mov [rsp+64], r10
     mov [rsp+112], rax
     mov rdi, r14
     mov rsi, r10
@@ -1032,7 +1029,7 @@
     mov rdi, rax
     test rax, rax
     jne .Ltlr_got
-    mov r10, [rsp+104]
+    mov r10, [rsp+64]
     mov rax, [rsp+112]
     jmp .Ltlr_chg_done
 .Ltlr_ovf:
@@ -1101,7 +1098,6 @@
     mov rcx, [rsp+112]
     mov [r8+24], rcx
     add rax, rdi
-    add rsp, [rsp+64]
     add rsp, 120
     xor edx, edx
     ret
@@ -1120,8 +1116,11 @@
     mov rdx, [rsp+24]
     mov rcx, [rsp+32]
     IMPORT
-    add rsp, [rsp+64]
-    add rsp, 120
+    # Discard both stack arguments first. helper_frame reads the final add
+    # to locate the observer's caller PC in the allocation frame.
+    pop r10
+    pop r11
+    add rsp, 104
     mov edx, 255
     ret
 .Ltlr_cleared:

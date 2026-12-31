@@ -13,8 +13,10 @@ pub type UnitParseCache: codec {
     units: Map[Digest, UnitParseRef],
     // Each file's std modules, with the place of its row in the saved list.
     std_refs: Map[Digest, (u64, List[String])],
-    // The saved name and row count of each loaded page, which come first in `pages`.
-    loaded: List[(Inline[u8, 32], u64)],
+    // The saved name, row count and directory slot of each loaded page.
+    loaded: List[(Inline[u8, 32], u64, u64)],
+    // A sparse read can replace only the groups it finished loading.
+    complete: List[bool],
     // What this command read, which a full bucket keeps before anything else.
     used: Map[Digest, bool]
 }
@@ -31,6 +33,12 @@ pub type ParseRow = (Bytes, List[ParseFile])
 
 pkg const PARSE_CACHE_BUCKETS: u64 = 128
 
+// Four digest buckets share one page for the last edit and three for older units.
+// Each digest bucket keeps its own eviction limit.
+pkg const PARSE_PAGES_PER_GROUP: u64 = 4
+
+pkg const PARSE_CACHE_GROUPS: u64 = PARSE_CACHE_BUCKETS / PARSE_PAGES_PER_GROUP
+
 /// Puts `row` first in place of its compiler's last one, then drops the oldest rows until the
 /// files of the rest fit in `most` bytes. Returns the files that no row left names.
 pub fn replace_parse_row(
@@ -39,14 +47,24 @@ pub fn replace_parse_row(
     most: u64,
 ) -> List[Inline[u8, 32]] {
     let mut row = take row
-    // Merge under the writer lock. An unread bucket belongs to the newest save,
-    // even if another command replaced it since the reader saw the index.
+    // Carry a whole group from the newest save under the writer lock. An empty
+    // slot in a changed group retires that page.
     if list.len(row.1) == PARSE_CACHE_BUCKETS + 1 {
         for (owner, files) in view rows {
             if owner == row.0 && list.len(files) == list.len(row.1) {
-                for i in 0u64 .. PARSE_CACHE_BUCKETS {
-                    if row.1[i].1 == 0 {
-                        row.1[i] = files[i]
+                for i in 0u64 .. PARSE_CACHE_GROUPS {
+                    let mut carry = true
+                    for slot in 0u64 .. PARSE_PAGES_PER_GROUP {
+                        if row.1[i + slot * PARSE_CACHE_GROUPS].1 != 0 {
+                            carry = false
+                            break
+                        }
+                    }
+                    if carry {
+                        for slot in 0u64 .. PARSE_PAGES_PER_GROUP {
+                            let b = i + slot * PARSE_CACHE_GROUPS
+                            row.1[b] = files[b]
+                        }
                     }
                 }
                 break
@@ -92,7 +110,8 @@ pub fn replace_parse_row(
     take dropped
 }
 
-// An edited file is saved with the rest of its bucket, so there are many small ones.
+// An edited file is saved with its group. Keep at most this many rows per digest
+// bucket unless a single request itself needs more.
 const PARSE_CACHE_BUCKET_MAX: u64 = 16
 
 const PARSE_CACHE_STD_MAX: u64 = 2048
@@ -105,6 +124,7 @@ pub fn empty_parse_cache() -> UnitParseCache {
         units: map.new(),
         std_refs: map.new(),
         loaded: ir.empty_list(),
+        complete: ir.empty_list(),
         used: map.new(),
     )
 }
@@ -143,6 +163,11 @@ pkg fn parse_bucket(d: Digest) -> u64 {
     int.widen::[u32, u64](d[0]) % PARSE_CACHE_BUCKETS
 }
 
+// Keep each bucket's older rows together in saved order, independent of read order.
+pkg fn older_parse_slot(d: Digest) -> u64 {
+    PARSE_CACHE_GROUPS + parse_bucket(d) % (PARSE_CACHE_BUCKETS - PARSE_CACHE_GROUPS)
+}
+
 pkg fn unit_parse_key(staged: bool, body: bool, piece: Digest) -> Digest {
     let mut buf: Bytes = list.with_capacity(36)
     ir.push(mut buf, 73u8)
@@ -176,6 +201,8 @@ pkg fn read_parse_buckets(
 ) waits {
     let mut staged: List[bool] = []
     let mut seen: List[bool] = []
+    let mut complete: List[bool] = []
+    ir.fill(mut complete, PARSE_CACHE_GROUPS, false)
     let mut remaining = PARSE_CACHE_BUCKETS
     ir.fill(mut staged, list.len(input.units), false)
     ir.fill(mut seen, PARSE_CACHE_BUCKETS, false)
@@ -193,17 +220,40 @@ pkg fn read_parse_buckets(
             unit.name,
             ir.slice_list(input.text, start, end),
         )
-        let bucket = parse_bucket(unit_parse_key(staged[i], unit.package == CORE_PACKAGE, hash))
-        if !seen[bucket] {
-            read(mut next.parse_cache, bucket)
-            seen[bucket] = true
+        let key = unit_parse_key(staged[i], unit.package == CORE_PACKAGE, hash)
+        let first = parse_bucket(key) % PARSE_CACHE_GROUPS
+        if !seen[first] {
+            read(mut next.parse_cache, first)
+            seen[first] = true
             remaining -= 1
+        }
+        if !complete[first] && !map.contains(next.parse_cache.units, key) {
+            let older = older_parse_slot(key)
+            if !seen[older] {
+                read(mut next.parse_cache, older)
+                seen[older] = true
+                remaining -= 1
+            }
+            // Only an insertion needs the whole group to evict by digest bucket.
+            if !map.contains(next.parse_cache.units, key) {
+                for j in 1u64 .. PARSE_PAGES_PER_GROUP {
+                    let slot = first + j * PARSE_CACHE_GROUPS
+                    if !seen[slot] {
+                        read(mut next.parse_cache, slot)
+                        seen[slot] = true
+                        remaining -= 1
+                    }
+                }
+                complete[first] = true
+            }
             if remaining == 0 {
-                break
+                next.parse_cache.complete = []
+                return
             }
         }
         start = end
     }
+    next.parse_cache.complete = take complete
 }
 
 fn std_inventory_key(modules: Map[String, List[u64]]) -> Digest {
@@ -264,14 +314,14 @@ fn std_refs_key(prefix: Bytes, data: Digest) -> Digest {
 /// Adds the page saved as `name`. Every page is merged before the cache serves a read.
 pub fn merge_parse_page(mut cache: UnitParseCache, name: Inline[u8, 32], take raw: Bytes) -> bool {
     let n = list.len(raw)
-    if n < 12 || raw[0] != 72u8 || raw[1] != 80u8 || raw[2] != 67u8 || raw[3] != 80u8 {
+    if n < 12 || raw[0] != 72u8 || raw[1] != 80u8 || raw[2] != 67u8 || raw[3] != 50u8 {
         return false
     }
     let mut pos = 4u64
     let mut ok = true
-    let ver = par_rd_u32(raw, mut pos, mut ok)
+    let slot: u64 = int.widen(par_rd_u32(raw, mut pos, mut ok))
     let count: u64 = int.widen(par_rd_u32(raw, mut pos, mut ok))
-    if !ok || ver != 1u32 {
+    if !ok || slot >= PARSE_CACHE_BUCKETS || count == 0 || count > (n - 12) / 52 {
         return false
     }
     let page: u32 = ir.narrow(list.len(cache.pages))
@@ -285,7 +335,9 @@ pub fn merge_parse_page(mut cache: UnitParseCache, name: Inline[u8, 32], take ra
         let named = par_rd_u64(raw, mut pos, mut ok)
         let wlen = par_rd_u32(raw, mut pos, mut ok)
         let wlen_u: u64 = int.widen(wlen)
-        if !ok || pos + wlen_u > n {
+        if !ok
+            || pos + wlen_u > n
+            || slot != parse_bucket(d) % PARSE_CACHE_GROUPS && slot != older_parse_slot(d) {
             return false
         }
         ir.push(
@@ -307,7 +359,7 @@ pub fn merge_parse_page(mut cache: UnitParseCache, name: Inline[u8, 32], take ra
         return false
     }
     ir.push(mut cache.pages, take raw)
-    ir.push(mut cache.loaded, (name, count))
+    ir.push(mut cache.loaded, (name, count, slot))
     for (d, r) in parsed {
         ir.map_insert(mut cache.units, d, r)
     }
@@ -354,13 +406,52 @@ fn keep_latest[T](mut rows: List[(Digest, u64, T)], used: Map[Digest, bool], mos
     }
 }
 
+fn saved_parse_page(
+    cache: UnitParseCache,
+    rows: List[(Digest, u64, UnitParseRef)],
+    slot: u64,
+) -> ParsePage {
+    if list.is_empty(rows) {
+        return EmptyBucket
+    }
+    if let Some(p) = unchanged_page(cache, rows) && cache.loaded[p].2 == slot {
+        return LoadedPage(cache.loaded[p].0, p)
+    }
+    let mut total = 12u64
+    for (_, _, r) in rows {
+        total += 52u64 + int.widen::[u32, u64](r.len)
+    }
+    let mut page: Bytes = list.with_capacity(total)
+    ir.push(mut page, 72u8)
+    ir.push(mut page, 80u8)
+    ir.push(mut page, 67u8)
+    ir.push(mut page, 50u8)
+    put_u32(mut page, ir.narrow(slot))
+    put_u32(mut page, ir.narrow(list.len(rows)))
+    for (d, _, r) in rows {
+        let p: u64 = int.widen(r.page)
+        let off: u64 = int.widen(r.offset)
+        let len: u64 = int.widen(r.len)
+        parse_put_digest(mut page, d)
+        put_u64(mut page, r.ubits)
+        put_u64(mut page, r.named)
+        put_u32(mut page, r.len)
+        ir.extend(mut page, ir.slice_list(cache.pages[p], off, off + len))
+    }
+    ChangedPage(take page)
+}
+
 pub fn parse_cache_pages(cache: UnitParseCache) -> List[ParsePage] {
     let mut buckets: List[
         List[(Digest, u64, UnitParseRef)],
     ] = list.with_capacity(PARSE_CACHE_BUCKETS)
+    let mut out: List[ParsePage] = list.with_capacity(PARSE_CACHE_BUCKETS)
     for _ in 0u64 .. PARSE_CACHE_BUCKETS {
         ir.push(mut buckets, ir.empty_list())
+        ir.push(mut out, EmptyBucket)
     }
+    let mut touched: List[bool] = []
+    ir.fill(mut touched, PARSE_CACHE_GROUPS, false)
     for (d, r) in cache.units {
         let p: u64 = int.widen(r.page)
         let off: u64 = int.widen(r.offset)
@@ -369,44 +460,42 @@ pub fn parse_cache_pages(cache: UnitParseCache) -> List[ParsePage] {
             continue
         }
         let b = parse_bucket(d)
+        let first = b % PARSE_CACHE_GROUPS
+        if !list.is_empty(cache.complete) && !cache.complete[first] {
+            continue
+        }
+        if p >= list.len(cache.loaded) {
+            touched[first] = true
+        } else {
+            let (name, _, slot) = cache.loaded[p]
+            out[slot] = LoadedPage(name, p)
+        }
         ir.push(mut buckets[b], (d, (p << 32) | off, r))
     }
-    let mut out: List[ParsePage] = list.with_capacity(PARSE_CACHE_BUCKETS)
-    for b in 0u64 .. PARSE_CACHE_BUCKETS {
-        let mut rows = replace(mut buckets[b], ir.empty_list())
-        if list.is_empty(rows) {
-            ir.push(mut out, EmptyBucket)
+    for i in 0u64 .. PARSE_CACHE_GROUPS {
+        if !touched[i] {
             continue
         }
-        if let Some(p) = unchanged_page(cache, rows) {
-            ir.push(mut out, LoadedPage(cache.loaded[p].0, p))
-            continue
+        let mut pages: List[List[(Digest, u64, UnitParseRef)]] = []
+        for _ in 0u64 .. PARSE_PAGES_PER_GROUP {
+            ir.push(mut pages, ir.empty_list())
         }
-        keep_latest(mut rows, cache.used, PARSE_CACHE_BUCKET_MAX)
-        let keep = list.len(rows)
-        let mut total = 12u64
-        for i in 0u64 .. keep {
-            total += 52u64 + int.widen::[u32, u64](rows[i].2.len)
+        for j in 0u64 .. PARSE_PAGES_PER_GROUP {
+            let mut rows = replace(mut buckets[i + j * PARSE_CACHE_GROUPS], ir.empty_list())
+            keep_latest(mut rows, cache.used, PARSE_CACHE_BUCKET_MAX)
+            for row in rows {
+                let tier = if map.contains(cache.used, row.0) {
+                    0u64
+                } else {
+                    older_parse_slot(row.0) / PARSE_CACHE_GROUPS
+                }
+                ir.push(mut pages[tier], row)
+            }
         }
-        let mut page: Bytes = list.with_capacity(total)
-        ir.push(mut page, 72u8)
-        ir.push(mut page, 80u8)
-        ir.push(mut page, 67u8)
-        ir.push(mut page, 80u8)
-        put_u32(mut page, 1u32)
-        put_u32(mut page, ir.narrow(keep))
-        for i in 0u64 .. keep {
-            let (d, _, r) = rows[i]
-            let p: u64 = int.widen(r.page)
-            let off: u64 = int.widen(r.offset)
-            let len: u64 = int.widen(r.len)
-            parse_put_digest(mut page, d)
-            put_u64(mut page, r.ubits)
-            put_u64(mut page, r.named)
-            put_u32(mut page, r.len)
-            ir.extend(mut page, ir.slice_list(cache.pages[p], off, off + len))
+        for j in 0u64 .. PARSE_PAGES_PER_GROUP {
+            let slot = i + j * PARSE_CACHE_GROUPS
+            out[slot] = saved_parse_page(cache, pages[j], slot)
         }
-        ir.push(mut out, ChangedPage(take page))
     }
     take out
 }

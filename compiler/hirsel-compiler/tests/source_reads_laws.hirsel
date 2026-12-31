@@ -872,17 +872,168 @@ fn selecting_every_parse_bucket_keeps_the_order_of_first_use() waits {
     for unit in input.units {
         let end = unit.start + unit.len
         let hash = check.digest_bytes(list.slice(input.text, start, end))
-        let bucket = check
-            .parse_bucket(check.unit_parse_key(false, unit.package == check.CORE_PACKAGE, hash))
-        if !map.contains(seen, bucket) {
-            map.insert(mut seen, bucket, true)
-            list.push(mut expected, bucket)
+        let key = check.unit_parse_key(false, unit.package == check.CORE_PACKAGE, hash)
+        let first = check.parse_bucket(key) % check.PARSE_CACHE_GROUPS
+        if !map.contains(seen, first) {
+            map.insert(mut seen, first, true)
+            list.push(mut expected, first)
+            let older = check.older_parse_slot(key)
+            list.push(mut expected, older)
+            for i in 1u64 .. check.PARSE_PAGES_PER_GROUP {
+                let slot = first + i * check.PARSE_CACHE_GROUPS
+                if slot != older {
+                    list.push(mut expected, slot)
+                }
+            }
             last_new = end
         }
         start = end
     }
     assert(list.len(expected) == n && last_new < start)
     assert(member_buckets(mut reads, input) == expected)
+}
+
+fn selected_parses(
+    saved: SavedParses,
+    srcs: List[(String, String)],
+) -> (check.UnitParseCache, List[bool]) waits {
+    let input = result
+        .unwrap(check.member_check_input(std_member_capture(srcs), "app", std_closure_capture()))
+    let files = view saved.rows[0].1
+    let n = check.PARSE_CACHE_BUCKETS
+    assert(list.len(files) == n + 1)
+    let mut cache = check.empty_parse_cache()
+    assert(check.merge_std_refs(mut cache, option.unwrap(map.get(saved.files, files[n].0))))
+    let mut reads = check.source_reads_cached(false, take cache)
+    let mut seen: List[bool] = []
+    list.fill(mut seen, n, false)
+    check.read_parse_buckets(
+        mut reads,
+        input,
+        scoped fn(mut page: check.UnitParseCache, bucket: u64) waits {
+            assert(!seen[bucket])
+            seen[bucket] = true
+            let (name, size) = files[bucket]
+            if size > 0 {
+                let raw = option.unwrap(map.get(saved.files, name))
+                assert(check.merge_parse_page(mut page, name, clone(raw)))
+            }
+        },
+    )
+    let (take loaded, _) = check.take_parse_cache(mut reads)
+    (take loaded, take seen)
+}
+
+fn older_visits(seen: List[bool]) -> u64 {
+    let mut total = 0u64
+    for i in check.PARSE_CACHE_GROUPS .. check.PARSE_CACHE_BUCKETS {
+        if seen[i] {
+            total += 1
+        }
+    }
+    total
+}
+
+@test
+fn a_parse_miss_rewrites_only_its_group_and_reverts_read_one_older_page() waits {
+    let mut saved = no_saved_parses(1 << 30)
+    let prior = versions(128, 0)
+    let current = versions(128, 1)
+    assert(saved_request(mut saved, prior) == 131)
+    assert(saved_request(mut saved, current) == 128)
+    let (take recent, take first) = selected_parses(saved, current)
+    assert(older_visits(first) == 0 && check.parse_cache_units_len(recent) == 131)
+    let (misses, _) = cached_request(take recent, current)
+    assert(misses == 0)
+    let mut edited = clone(current)
+    for i in [1u64, 37u64, 128u64] {
+        edited[i] = clone(prior[i])
+        let (take old, take seen) = selected_parses(saved, edited)
+        assert(older_visits(seen) == 1)
+        let (lexed, take reused) = cached_request(take old, edited)
+        assert(lexed == 0)
+        for page in check.parse_cache_pages(reused) {
+            if let check.ChangedPage(_) = view page {
+                fail("an older page hit rewrote the group")
+            }
+        }
+        edited[i] = clone(current[i])
+    }
+    edited[37].1 = swap(edited[37].1, "{ 1 }", "{ 2 }")
+    let (take loaded, take tried) = selected_parses(saved, edited)
+    assert(older_visits(tried) == check.PARSE_PAGES_PER_GROUP - 1)
+    let (lexed, take changed) = cached_request(take loaded, edited)
+    assert(lexed == 1)
+    let mut written = 0u64
+    for page in check.parse_cache_pages(changed) {
+        if let check.ChangedPage(_) = view page {
+            written += 1
+        }
+    }
+    assert(written > 0 && written <= check.PARSE_PAGES_PER_GROUP)
+    save_parses(mut saved, b"one", changed)
+    for set in [edited, current, prior] {
+        let (take cached, _) = selected_parses(saved, set)
+        let (misses, _) = cached_request(take cached, set)
+        assert(misses == 0)
+    }
+}
+
+@test
+fn saved_parse_groups_keep_current_collisions_then_the_last_sixteen_versions() waits {
+    let mut saved = no_saved_parses(1 << 30)
+    let main = versions(0, 0)
+    assert(saved_request(mut saved, main) == 3)
+    let base = load_parses(saved, b"one")
+    let mut taken: Map[u64, bool] = map.new()
+    for (key, _) in base.units {
+        map.insert(mut taken, check.parse_bucket(key), true)
+    }
+    let mut bucket = 0u64
+    while map.contains(taken, bucket) {
+        bucket += 1
+    }
+    let mut colliding: List[(String, String)] = []
+    for i in 0u64 .. 8192 {
+        let body = "pub fn g() -> u64 { \(i) }\n"
+        let key = check.unit_parse_key(false, false, check.digest_bytes(string.as_bytes(body)))
+        if check.parse_bucket(key) == bucket {
+            list.push(mut colliding, ("m\(i)", take body))
+            if list.len(colliding) == 20 {
+                break
+            }
+        }
+    }
+    assert(list.len(colliding) == 20)
+    for row in colliding {
+        let srcs: List[(String, String)] = [clone(main[0]), clone(row)]
+        let (take loaded, _) = selected_parses(saved, srcs)
+        let (misses, take changed) = cached_request(take loaded, srcs)
+        assert(misses == 1)
+        save_parses(mut saved, b"one", changed)
+    }
+    for i in 0u64 .. list.len(colliding) {
+        let srcs: List[(String, String)] = [clone(main[0]), clone(colliding[i])]
+        let (take loaded, _) = selected_parses(saved, srcs)
+        let (misses, _) = cached_request(take loaded, srcs)
+        assert(
+            misses
+                == if i < 4 {
+                    1u64
+                } else {
+                    0u64
+                },
+        )
+    }
+    let mut together = clone(main)
+    for take row in colliding {
+        list.push(mut together, take row)
+    }
+    assert(saved_request(mut saved, together) == 4)
+    let (take loaded, take seen) = selected_parses(saved, together)
+    assert(older_visits(seen) == 0)
+    let (misses, _) = cached_request(take loaded, together)
+    assert(misses == 0)
 }
 
 // A second writer can change an unrelated bucket between a sparse read and
@@ -895,34 +1046,9 @@ fn a_sparse_parse_save_preserves_the_latest_unread_buckets() waits {
     let mut carried = 0u64
     for edit in 1u64 .. 5 {
         let srcs = versions(1, edit)
-        let input = result
-            .unwrap(check.member_check_input(
-            std_member_capture(srcs),
-            "app",
-            std_closure_capture(),
-        ))
         let files = clone(saved.rows[0].1)
         let n = check.PARSE_CACHE_BUCKETS
-        assert(list.len(files) == n + 1)
-        let mut cache = check.empty_parse_cache()
-        assert(check.merge_std_refs(mut cache, option.unwrap(map.get(saved.files, files[n].0))))
-        let mut reads = check.source_reads_cached(false, take cache)
-        let mut seen: List[bool] = []
-        list.fill(mut seen, n, false)
-        check.read_parse_buckets(
-            mut reads,
-            input,
-            scoped fn(mut page: check.UnitParseCache, bucket: u64) waits {
-                assert(!seen[bucket])
-                seen[bucket] = true
-                let (name, size) = files[bucket]
-                if size > 0 {
-                    let raw = option.unwrap(map.get(saved.files, name))
-                    assert(check.merge_parse_page(mut page, name, clone(raw)))
-                }
-            },
-        )
-        let (take loaded, _) = check.take_parse_cache(mut reads)
+        let (take loaded, take seen) = selected_parses(saved, srcs)
         let (lexed, take changed) = cached_request(take loaded, srcs)
         assert(lexed == 1)
         assert(saved_request(mut saved, versions(2, edit + 100)) == 2)
