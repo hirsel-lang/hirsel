@@ -2443,7 +2443,14 @@ The profile holds the replay's [task observations](#task-host-stack-and-io-obser
 and one I/O row for each recorded clock operation. A row's length is the time the tape took
 to answer, and it has no pending or callback time. All times are the replay's own, not the
 recorded run's: a replayed sleep does not wait. The output says so, and the profile records
-`timing_source` as `sealed_replay`. Replay takes no CPU samples and observes no memory.
+`timing_source` as `sealed_replay`. Replay observes no memory.
+
+On Linux, replay samples user CPU time in the retained image with `cpu-clock` at the
+normal default rate subject to the kernel ceiling. Run `hirsel prof top FILE.hprof` to
+find the functions that spent CPU during replay and `hirsel prof annotate FILE.hprof DEF_PATH`
+to see which lines ran. Sample periods are in nanoseconds. A short replay can end before
+the first sample. If Linux refuses the event, the profile still holds the task and clock
+observations and reports `cpu_status` as `unavailable`.
 
 Only a `Sealed` replay writes `FILE`. Any other verdict, and a tape that is refused, leaves
 no profile. Neither the output nor the profile holds a recorded answer.

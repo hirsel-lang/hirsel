@@ -1849,7 +1849,8 @@ act as [budget gates](profiling.md#budget-gates) returning `0` on pass, `1` on
 guest failure, `2` on invalid rule or inexact capture, and `3` on budget breach.
 The native profiler refuses `--record` as an unknown option and any other `--set` key (exit 2 with
 `unsupported profiling setting KEY=VALUE`). `prof replay` profiles one
-[sealed replay](profiling.md#tape-replay) of a recorded run and captures its tasks.
+[sealed replay](profiling.md#tape-replay) of a recorded run. It captures the replay's tasks,
+clock operations and, when available, user CPU samples.
 `prof run --tasks` captures the tasks of a live run on x86-64 Linux; see
 [task observations](profiling.md#task-host-stack-and-io-observations). With
 `--set host.prof.recorder_bytes=N` as well, `prof run` and `prof exec` make a
