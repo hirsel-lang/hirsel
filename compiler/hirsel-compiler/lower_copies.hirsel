@@ -89,7 +89,9 @@ fn copied_address(b: ir.Body, mut k: Copied, a: ir.AddressId, mut w: ir.Body) {
     ir.push(mut w.addresses, ir.AddressRow(base: base, steps: pk_range(start, list.len(w.steps))))
 }
 
-type AdvanceWord: plain = RemainderStep(step: ir.ValueId, cut: ir.ValueId) | StoredWord(ir.ValueId)
+type AdvanceWord: plain =
+    RemainderStep(step: ir.ValueId, cut: ir.ValueId)
+    | StoredWord(ir.ValueId, Option[ir.Int])
 
 type CarriedWord: plain {
     word: u64,
@@ -97,8 +99,14 @@ type CarriedWord: plain {
     advance: AdvanceWord
 }
 
-fn indexed_word(b: ir.Body, s: Sums, u: Turned, g: Front, a: ir.AddressId) -> Option[(u64, u64)] {
-    let (ptr, 0, 8, _) = addr_access_step(b, a)? else {
+fn indexed_word(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    g: Front,
+    a: ir.AddressId,
+) -> Option[(u64, u64, ir.Int)] {
+    let (ptr, 0, size_bytes, signed) = addr_access_step(b, a)? else {
         return None
     }
     let ir.Binary(
@@ -111,6 +119,15 @@ fn indexed_word(b: ir.Body, s: Sums, u: Turned, g: Front, a: ir.AddressId) -> Op
     ) = lane_def(b, u, ptr)? else {
         return None
     }
+    let width: u64 = int.widen(size_bytes)
+    let data = ir.value_name(base)
+    if !steady(b, s, u, g, data, LOOP_DEPTH) {
+        return None
+    }
+    let ty = fold_kind(width, signed)
+    if width == 1 {
+        return Some((data, ir.value_name(off), ty))
+    }
     let ir.Binary(
         op: ir.Mul,
         ty: ir.I64 | ir.U64,
@@ -121,11 +138,10 @@ fn indexed_word(b: ir.Body, s: Sums, u: Turned, g: Front, a: ir.AddressId) -> Op
     ) = lane_def(b, u, ir.value_name(off))? else {
         return None
     }
-    let data = ir.value_name(base)
-    if !word_is(words_of(s), ir.value_name(size), 8) || !steady(b, s, u, g, data, LOOP_DEPTH) {
+    if !word_is(words_of(s), ir.value_name(size), width) {
         return None
     }
-    Some((data, ir.value_name(idx)))
+    Some((data, ir.value_name(idx), ty))
 }
 
 fn previous_element(
@@ -174,7 +190,7 @@ fn carry_neighbor(
     if b.task_base != 0 || c.lead != 1 || list.len(u.stores) != 1 {
         return None
     }
-    let mut store: Option[(u64, u64, ir.ValueId)] = None
+    let mut store: Option[(u64, u64, ir.ValueId, ir.Int)] = None
     let mut reads: List[(u64, ir.AddressId)] = []
     let mut t = q.head
     for _ in q.blocks {
@@ -190,8 +206,8 @@ fn carry_neighbor(
                     if store != None || t == q.head {
                         return None
                     }
-                    let (data, index) = indexed_word(b, s, u, g, a)?
-                    store = Some((data, index, v))
+                    let (data, index, ty) = indexed_word(b, s, u, g, a)?
+                    store = Some((data, index, v, ty))
                 }
                 ir.Call(..) if machine.inline_float(b, i) != None => {}
                 ir.Call(..) | ir.Drop(..) | ir.Tick(..) => return None,
@@ -214,21 +230,40 @@ fn carry_neighbor(
             break
         }
     }
-    let (base, index, value) = store?
+    let (base, index, value, ty) = store?
     for (word, a) in reads {
         if let Some(
-            (data, at),
+            (data, at, read_ty),
         ) = indexed_word(
             b,
             s,
             u,
             g,
             a,
-        ) && data == base && previous_element(b, s, u, c, g, at, index) {
+        ) && data == base
+            && rw_width(ty) == rw_width(read_ty)
+            && previous_element(b, s, u, c, g, at, index) {
             let from = first_place(b, s, q, u, settled, a, LOOP_DEPTH, mut g, mut w)?
             let initial = fresh_value(mut w)
             ir.push(mut g.insts, ir.Read(result: initial, address: from))
-            return Some(CarriedWord(word: word, initial: initial, advance: StoredWord(value)))
+            let k = def_in(u, ir.value_name(value))
+            let mut narrow = if rw_width(read_ty) == 64 {
+                None
+            } else {
+                Some(read_ty)
+            }
+            if k != PR_NONE && read_ty == ir.U32 {
+                if let Some(
+                    (machine.FAdd | machine.FSub | machine.FMul | machine.FDiv, false),
+                ) = machine.inline_float(b, k) {
+                    narrow = None
+                }
+            }
+            return Some(CarriedWord(
+                word: word,
+                initial: initial,
+                advance: StoredWord(value, narrow),
+            ))
         }
     }
     None
@@ -300,7 +335,22 @@ fn carry_residue(
 
 fn advance_word(mut w: ir.Body, row: CarriedWord, k: Copied, origin: ir.Origin) -> u64 {
     let (step, cut) = match row.advance {
-        StoredWord(v) => return ir.value_name(copied(k, v)),
+        StoredWord(v, narrow) => {
+            let word = copied(k, v)
+            let Some(ty) = narrow else {
+                return ir.value_name(word)
+            }
+            let zero = fresh_value(mut w)
+            let result = fresh_value(mut w)
+            ir.push(mut w.insts, ir.Const(result: zero, bits: 0))
+            ir.push(
+                mut w.insts,
+                ir.Binary(op: ir.Shl, ty: ty, left: word, right: zero, result: result, fail: None),
+            )
+            ir.push(mut w.origins, origin)
+            ir.push(mut w.origins, origin)
+            return ir.value_name(result)
+        }
         RemainderStep(step: step, cut: cut) => (step, cut),
     }
     let param = value_of(k.value[row.word])
