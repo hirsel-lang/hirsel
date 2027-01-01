@@ -2,6 +2,8 @@ const UNROLL_GENERAL_TRIP: u64 = 8
 
 const UNROLL_MAX_TRIP: u64 = 16
 
+const UNROLL_SCAN_TRIP: u64 = 32
+
 const UNROLL_MAX_INSTS: u64 = 192
 
 const UNROLL_MAX_RAW_INSTS: u64 = 1152
@@ -561,7 +563,75 @@ fn unroll_plan(
     u: Turned,
     mut notes: Option[Asker],
 ) -> Option[UnrollPlan] {
-    plan_turns(b, s, q, u, false, mut notes)
+    plan_turns(b, s, q, u, false, false, mut notes)
+}
+
+fn conditional_scan(b: ir.Body, q: Turning, u: Turned, after_lanes: bool) -> bool {
+    if b.task_base != 0
+        || list.len(q.into) != 1
+        || list.len(q.back) != 1
+        || list.len(q.blocks) > 16 {
+        return false
+    }
+    let mut found = false
+    for t in q.blocks {
+        if t == q.head {
+            continue
+        }
+        let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+            continue
+        }
+        for e in [y, n] {
+            let target = lane_target(b, e)
+            if after_lanes && !q.inside[target] && stopped_by(b, target) == Some(ir.Bounds) {
+                return false
+            }
+        }
+        let Some(ir.Compare(left: l, right: r, ..)) = lane_def(b, u, ir.value_name(v)) else {
+            continue
+        }
+        for x in [l, r] {
+            if let Some(ir.Read(..)) = lane_def(b, u, ir.value_name(x)) {
+                found = true
+            }
+        }
+    }
+    found
+}
+
+fn scan_address(b: ir.Body, s: Sums, u: Turned, count: u64, a: ir.AddressId) -> Option[u64] {
+    let addr = b.addresses[int.widen(a.id)]
+    let ir.ValueBase(v) = addr.base else {
+        return None
+    }
+    if addr.steps.len != 1 {
+        return None
+    }
+    let ir.Byte(off) = b.steps[int.widen(addr.steps.start)] else {
+        return None
+    }
+    if !word_is(words_of(s), ir.value_name(off), 0) {
+        return None
+    }
+    let at = def_in(u, ir.value_name(v))
+    let Some(
+        ir.Binary(op: ir.Add, right: index, fail: None, ..),
+    ) = lane_def(b, u, ir.value_name(v)) else {
+        return None
+    }
+    if ir.value_name(index) == count {
+        return Some(at)
+    }
+    let Some(
+        ir.Binary(op: ir.Add, left: base, right: i, fail: None, ..),
+    ) = lane_def(b, u, ir.value_name(index)) else {
+        return None
+    }
+    if !made_in(u, ir.value_name(base)) && ir.value_name(i) == count {
+        Some(at)
+    } else {
+        None
+    }
 }
 
 fn plan_turns(
@@ -570,6 +640,7 @@ fn plan_turns(
     q: Turning,
     u: Turned,
     scalar: bool,
+    after_lanes: bool,
     mut notes: Option[Asker],
 ) -> Option[UnrollPlan] {
     if q.head == 0 || list.is_empty(q.into) || list.is_empty(q.back) {
@@ -721,10 +792,17 @@ fn plan_turns(
         return None
     }
     let lim = s.offset[large]
+    let mut forwarded = false
     let mut start_set = false
     let mut start = 0u64
     for e in q.into {
-        let init_v = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + at])
+        let arg = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + at])
+        let init_v = if after_lanes && s.root[arg] != PR_NONE && s.offset[arg] == 0 {
+            forwarded = true
+            s.root[arg]
+        } else {
+            arg
+        }
         if s.root[init_v] != PR_NONE {
             return None
         }
@@ -766,13 +844,24 @@ fn plan_turns(
     } else {
         0u64
     }
-    let cap = if trip > UNROLL_MAX_TRIP
+    let cap = if scalar
+        && width == 0
+        && step == 1
+        && start == 0
+        && trip > UNROLL_GENERAL_TRIP
+        && trip <= UNROLL_SCAN_TRIP
+        && conditional_scan(b, q, u, after_lanes) {
+        UNROLL_SCAN_TRIP
+    } else if trip > UNROLL_MAX_TRIP
         || width == trip
         || folded_adds.0 != PR_NONE
         || trip > UNROLL_GENERAL_TRIP && tiny_unroll(b, q, trip) {
         UNROLL_MAX_TRIP
     } else {
         UNROLL_GENERAL_TRIP
+    }
+    if forwarded && cap != UNROLL_SCAN_TRIP {
+        return None
     }
     if trip > cap && width == 0 {
         if option.is_some(view notes) {
@@ -1094,6 +1183,27 @@ fn unroll_body_cost(
     }
     for x in leaf_exits {
         ir.push(mut all_blocks, x)
+    }
+    if plan.cap == UNROLL_SCAN_TRIP {
+        for t in q.blocks {
+            let span = b.blocks[t].insts
+            for i in int.widen(span.start) .. ir.end(span) {
+                let ir.Place(address: a, ..) = b.insts[i] else {
+                    continue
+                }
+                let Some(at) = scan_address(b, s, u, plan.count, a) else {
+                    continue
+                }
+                if at == plan.folded_adds.0 {
+                    continue
+                }
+                if plan.folded_adds.0 == PR_NONE {
+                    plan.folded_adds.0 = at
+                } else {
+                    plan.folded_adds.1 = at
+                }
+            }
+        }
     }
     let mut known_const: List[bool] = ir.empty_list()
     ir.fill(mut known_const, int.widen(b.values), false)
@@ -2139,9 +2249,9 @@ fn unroll_loops(
         scan_turn(b, q, None, mut u)
         let mut quiet: Option[Asker] = None
         let candidate = if after_lanes {
-            plan_turns(b, s, q, u, true, mut quiet)
+            plan_turns(b, s, q, u, true, true, mut quiet)
         } else {
-            plan_turns(b, s, q, u, true, mut notes)
+            plan_turns(b, s, q, u, true, false, mut notes)
         }
         let Some(p) = candidate else {
             if !after_lanes && list.is_empty(selected) {
@@ -2162,6 +2272,7 @@ fn unroll_loops(
             continue
         }
         let defer = p.mode == GroupTurns
+            || p.cap == UNROLL_SCAN_TRIP
             || p.mode == FixedTurns
                 && b.task_base == 0
                 && (
