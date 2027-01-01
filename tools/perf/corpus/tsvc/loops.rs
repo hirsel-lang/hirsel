@@ -932,20 +932,20 @@ fn last_negative(x: &mut [F], y: &[F], n: usize) {
             found = i
         }
     }
-    x[0] = (found) as F
+    x[0] = if found == n { -1.0 } else { (found) as F }
 }
 
 fn first_above(x: &mut [F], y: &[F], n: usize) {
     let mut found = n;
     let mut value: F = -1.0;
     for i in 0..n {
-        if y[i] > 0.24999 {
+        if y[i] > 1.0 {
             found = i;
             value = y[i];
             break;
         }
     }
-    x[0] = (found) as F;
+    x[0] = if found == n { -2.0 } else { (found) as F };
     x[1] = value
 }
 
@@ -1275,6 +1275,8 @@ fn triple_symmetric(x: &mut [F], y: &[F], z: &[F], u: &[F], v: &[F], w: &[F], q:
     }
 }
 
+include!("matrices.rs");
+
 #[derive(Clone)]
 struct Data {
     x: Vec<F>,
@@ -1453,11 +1455,45 @@ fn apply(id: usize, buf: &mut Data, n: usize, m: usize, step: usize, idx: &[usiz
         143 => triple_symmetric(
             &mut buf.x, &buf.y, &buf.z, &buf.u, &buf.v, &buf.w, &buf.q, n,
         ),
+        144 => chained_product(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, m),
+        145 => balanced_product(
+            &mut buf.x, &mut buf.y, &mut buf.z, &buf.u, &buf.v, &buf.w, &buf.q, m,
+        ),
+        146 => scaled_matrix_product(&mut buf.x, &buf.y, &buf.z, m),
+        147 => rank_updates_and_products(
+            &mut buf.x, &mut buf.y, &mut buf.z, &buf.u, &buf.v, &buf.w, &buf.q, &buf.g, &buf.h, m,
+        ),
+        148 => weighted_matrix_vectors(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, m),
+        149 => symmetric_product(&mut buf.x, &buf.y, &buf.z, m),
+        150 => symmetric_rank(&mut buf.x, &buf.y, m),
+        151 => symmetric_rank_pair(&mut buf.x, &buf.y, &buf.z, m),
+        152 => triangular_product(&mut buf.x, &buf.y, m),
+        153 => normal_product(&mut buf.x, &mut buf.y, &buf.z, &buf.u, m),
+        154 => dual_projection(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, m),
+        155 => transpose_projection(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, m),
+        156 => tensor_contraction(&mut buf.x, &mut buf.y, &buf.z, m),
+        157 => square_root_factor(&mut buf.x, m),
+        158 => toeplitz_recursion(&mut buf.x, &mut buf.y, &buf.z, m),
+        159 => orthogonalize_columns(&mut buf.x, &mut buf.y, &mut buf.z, m),
+        160 => triangular_factor(&mut buf.x, m),
+        161 => factor_and_solve(&mut buf.x, &mut buf.y, &mut buf.z, &buf.u, m),
+        162 => lower_solve(&mut buf.x, &buf.y, &buf.z, m),
+        163 => sample_covariance(&mut buf.x, &mut buf.y, &mut buf.z, m),
+        164 => column_correlation(&mut buf.x, &mut buf.y, &mut buf.z, &mut buf.u, m),
+        165 => three_point(&mut buf.x, &mut buf.y, n),
+        166 => five_point(&mut buf.x, &mut buf.y, m),
+        167 => heat_diffusion(&mut buf.x, &mut buf.y, m),
+        168 => in_place_average(&mut buf.x, m),
+        169 => field_evolution(&mut buf.x, &mut buf.y, &mut buf.z, &buf.u, m),
+        170 => implicit_sweeps(&mut buf.x, &mut buf.y, &mut buf.z, &mut buf.u, m),
+        171 => recursive_blur(&mut buf.x, &buf.y, &mut buf.z, &mut buf.u, m),
         _ => unreachable!(),
     }
 }
 pub fn bench(name: &str, id: usize, dim: usize, rounds: usize, mask: usize) -> (u64, u64) {
-    let n = if dim <= 128 && dim != 32 {
+    let n = if dim == 16 {
+        dim * dim * dim
+    } else if dim == 64 {
         dim * dim
     } else {
         dim
@@ -1494,17 +1530,38 @@ pub fn bench(name: &str, id: usize, dim: usize, rounds: usize, mask: usize) -> (
             *z -= 0.5;
         }
     }
+    let factor = name.starts_with("square_root_factor_")
+        || name.starts_with("triangular_factor_")
+        || name.starts_with("factor_and_solve_");
+    if factor || name.starts_with("lower_solve_") {
+        for i in 0..dim {
+            base.x[i * dim + i] += 32.0;
+            base.y[i * dim + i] += 32.0;
+            for j in 0..i {
+                base.x[i * dim + j] = base.x[j * dim + i];
+            }
+        }
+    }
+    if name.starts_with("toeplitz_recursion_") {
+        for a in &mut base.z[..dim] {
+            *a *= 0.01;
+        }
+    }
     let mut buf = base.clone();
     let mut ns = 0;
     let mut digest = 14695981039346656037u64;
     for round in 0..rounds {
         let k = round % n;
-        base.x.swap(k, (k + 1) % n);
-        base.y.swap(k, (k + 1) % n);
+        if !factor {
+            base.x.swap(k, (k + 1) % n);
+        }
+        if !name.starts_with("lower_solve_") {
+            base.y.swap(k, (k + 1) % n);
+        }
         if mask & 1 == 0 {
             buf.x.swap(k, (k + 1) % n);
         }
-        if mask & 2 == 0 {
+        if mask & 2 == 0 && !name.starts_with("lower_solve_") {
             buf.y.swap(k, (k + 1) % n);
         }
         if mask & 1 != 0 {

@@ -1,0 +1,7 @@
+# Loop and matrix corpus
+
+The ledger covers all 151 timed functions called by the TSVC driver in each precision, plus the 30 PolyBench programs. A repeated loop shape maps to the same executable kernel only within a precision. The two utilities under PolyBench are a support library and a template. The strict and ordinary entry points implement one program per directory.
+
+The two programs use the same generator, buffer sizes and input permutations. Each case lists a kernel, dispatch index, dimension, work units per call, rounds and output mask. Bit zero denotes x, bit one denotes y, and the remaining bits follow the buffer declarations. Size 64 denotes a square, 16 denotes a cube, and other dimensions count scalar elements. The matrix programs use square extents, four steps for time-dependent stencils and the upstream default precision. The two integer programs use nonnegative, bounded tables. A work unit normally counts an inner iteration, with dominant products or stencil sites counted for multi-stage algorithms.
+
+Both sides restore mutated buffers before the clock starts. The timed interval includes the dispatch and one kernel call. Every declared output buffer contributes all its bits to a rolling digest after each call. The round counts are estimates for the pair and can vary with CPU load. No floating-point reduction uses reassociation. Transcendentals use each language's standard library. The sine and cosine sum can differ in the last bit, so retain the digest failure and omit its ratio.
