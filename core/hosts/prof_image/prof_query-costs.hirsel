@@ -36,6 +36,7 @@ pub type CostObservation {
     with_callees: CostSamples,
     // The samples no nearer row has. Each sample is in at most one row.
     exclusive: CostSamples,
+    split: Option[ExclusiveSplit],
     // None when the capture did not record memory.
     allocations: Option[(u64, u64)],
     // How often the expression's first instruction ran. None unless this run counted it at
@@ -45,6 +46,11 @@ pub type CostObservation {
     copied_bytes: Option[u64],
     // Sites whose instructions are unknown. What they cost is not in the numbers above.
     unmapped_sites: u64,
+}
+
+pub type ExclusiveSplit {
+    here: CostSamples,
+    callees: CostSamples,
 }
 
 pub type CostSamples {
@@ -72,6 +78,7 @@ pub type ObservedSelection {
 }
 
 pub type CostsResult {
+    by: supervisor.QueryOrder,
     selection: Option[ObservedSelection],
     misses: Misses,
     // None when the file carries no compiler remarks, so nothing is known about its costs.
@@ -109,7 +116,7 @@ type CompactCost {
     matched: bool,
     required: bool,
     direct_result: bool,
-    has_observed: bool,
+    measured: bool,
     caller: bool,
     tier: u8,
     rank_tier: u8,
@@ -519,12 +526,19 @@ fn rows_at(spans: List[CostSpan], address: u64, mut found: List[u64]) {
 type CostHits {
     own: Map[u64, (u64, u64)],
     with_callees: Map[u64, (u64, u64)],
-    exclusive: Map[u64, (u64, u64)],
+    exclusive_self: Map[u64, (u64, u64)],
+    exclusive_callees: Map[u64, (u64, u64)],
     unclaimed: Map[String, (u64, u64)],
 }
 
 fn empty_cost_hits() -> CostHits {
-    CostHits(own: map.new(), with_callees: map.new(), exclusive: map.new(), unclaimed: map.new())
+    CostHits(
+        own: map.new(),
+        with_callees: map.new(),
+        exclusive_self: map.new(),
+        exclusive_callees: map.new(),
+        unclaimed: map.new(),
+    )
 }
 
 fn hit_get(hits: Map[u64, (u64, u64)], row: u64) -> (u64, u64) {
@@ -661,7 +675,11 @@ fn join_stacks(
                     if option.is_none(owner) {
                         if let Some(row) = claimant(spans, found, leaf) {
                             owner = Some(row)
-                            add_hit(mut hits.exclusive, row, count, weight)
+                            if leaf {
+                                add_hit(mut hits.exclusive_self, row, count, weight)
+                            } else {
+                                add_hit(mut hits.exclusive_callees, row, count, weight)
+                            }
                         }
                     }
                     for i in found {
@@ -707,6 +725,10 @@ fn add_weight(
     Ok(())
 }
 
+fn exclusive_total(here: (u64, u64), callees: (u64, u64)) -> (u64, u64) {
+    (here.0 + callees.0, here.1 + callees.1)
+}
+
 fn cost_samples(hit: (u64, u64), total: u64) -> CostSamples {
     let (samples, period) = hit
     CostSamples(
@@ -721,6 +743,7 @@ fn emit_hprof_costs(
     mut cache: RemarkCache,
     table: CostTable,
     winners: List[u64],
+    split: bool,
     has_bases: bool,
     memory_recorded: bool,
     sampled: CostHits,
@@ -822,6 +845,8 @@ fn emit_hprof_costs(
             } else {
                 None
             }
+            let here = hit_get(sampled.exclusive_self, orig)
+            let callees = hit_get(sampled.exclusive_callees, orig)
             row
                 .observed = Some(CostObservation(
                 own: cost_samples(hit_get(sampled.own, orig), context.total_period),
@@ -829,7 +854,15 @@ fn emit_hprof_costs(
                     hit_get(sampled.with_callees, orig),
                     context.total_period,
                 ),
-                exclusive: cost_samples(hit_get(sampled.exclusive, orig), context.total_period),
+                exclusive: cost_samples(exclusive_total(here, callees), context.total_period),
+                split: if split {
+                    Some(ExclusiveSplit(
+                        here: cost_samples(here, context.total_period),
+                        callees: cost_samples(callees, context.total_period),
+                    ))
+                } else {
+                    None
+                },
                 allocations: if memory_recorded {
                     Some(hit_get(allocated.with_callees, orig))
                 } else {
@@ -854,14 +887,10 @@ pub fn query_costs(p: hprof_format.Hprof, limit: u64) -> Result[CostsResult, Str
     filtered_costs(p, limit, "*", false)
 }
 
-type CostView: key = EveryCost | ObservedCosts | CopyCosts
+type CostView: key = ReportCosts(observed: bool, by: supervisor.QueryOrder) | CopyCosts
 
-fn cost_view(observed: bool) -> CostView {
-    if observed {
-        ObservedCosts
-    } else {
-        EveryCost
-    }
+fn cost_view(spec: supervisor.QuerySpec) -> CostView {
+    ReportCosts(observed: spec.observed, by: spec.order)
 }
 
 pub fn filtered_costs(
@@ -874,7 +903,14 @@ pub fn filtered_costs(
         return Error("--limit must be positive")
     }
     let mut ctx = query_context(p)?
-    costs_for(p, limit, mut ctx, true, filter, cost_view(observed))
+    costs_for(
+        p,
+        limit,
+        mut ctx,
+        true,
+        filter,
+        ReportCosts(observed: observed, by: supervisor.DefaultOrder),
+    )
 }
 
 pub fn visit_budget_costs(
@@ -923,9 +959,14 @@ fn visit_costs(
     emit: scoped fn(take CostRow),
 ) -> Result[CostsResult, String] {
     let copy_only = mode == CopyCosts
+    let (observed, by) = match mode {
+        ReportCosts(observed: selected, by: order) => (selected, order),
+        CopyCosts => (false, supervisor.DefaultOrder),
+    }
+    let split = by == supervisor.BySelf || by == supervisor.ByExclusive
     let context = context_for(p, ctx.quality)?
     let (misses, omitted_misses) = if include_misses {
-        missed(p, mut ctx.remarks, context.primary_event, limit, mode == ObservedCosts)?
+        missed(p, mut ctx.remarks, context.primary_event, limit, observed)?
     } else {
         (empty_misses(false, limit), 0u64)
     }
@@ -975,7 +1016,6 @@ fn visit_costs(
             map.insert(mut counted, c.entity_id, value)
         }
     }
-    let mut counted_rows: Map[u64, ()] = map.new()
     let mut spans: List[CostSpan] = list.new()
     for idx in 0u64 .. profile_remark_count(p, ctx.remarks) {
         let r = profile_remark(p, mut ctx.remarks, idx)?
@@ -1059,7 +1099,7 @@ fn visit_costs(
                         matched: matched,
                         required: r.outcome == "required",
                         direct_result: r.kind == "direct_result",
-                        has_observed: false,
+                        measured: false,
                         caller: caller,
                         tier: tier,
                         rank_tier: rank_tier,
@@ -1068,9 +1108,9 @@ fn visit_costs(
                 at
             },
         }
-        if mode == ObservedCosts && !map.is_empty(counted) {
+        if has_bases && !map.is_empty(counted) {
             if let Some(ranges) = view parsed.emitted && map.contains(counted, ranges[0].0) {
-                map.insert(mut counted_rows, at, ())
+                t.rows[at].measured = true
             }
         }
         add_active_emitted_spans(
@@ -1109,28 +1149,44 @@ fn visit_costs(
     } else {
         empty_cost_hits()
     }
-    if has_bases {
-        for i in 0u64 .. list.len(t.rows) {
-            if t.rows[i].unmapped_sites < t.rows[i].site_count {
-                t.rows[i].has_observed = true
-                let hit = if t.rows[i].direct_result {
-                    hit_get(sampled.own, i)
-                } else {
-                    hit_get(sampled.with_callees, i)
-                }
-                t.rows[i].obs_period = hit.1
-            }
+    for (i, (_, period)) in sampled.with_callees {
+        t.rows[i].measured = true
+        let weight = if by == supervisor.BySelf {
+            hit_get(sampled.exclusive_self, i).1
+        } else if by == supervisor.ByExclusive {
+            exclusive_total(
+                hit_get(sampled.exclusive_self, i),
+                hit_get(sampled.exclusive_callees, i),
+            )
+                .1
+        } else if t.rows[i].direct_result {
+            hit_get(sampled.own, i).1
+        } else {
+            period
         }
+        t.rows[i].obs_period = weight
+    }
+    for (i, _) in allocated.with_callees {
+        t.rows[i].measured = true
     }
     let mut matched_ids: List[u64] = list.new()
     let mut outcome_rows: List[CostOutcome] = list.new()
+    let mut omitted = 0u64
+    let mut measured = 0u64
     for i in 0u64 .. list.len(t.rows) {
-        if !t.rows[i].matched {
+        let row = view t.rows[i]
+        if !row.matched {
+            continue
+        }
+        let label = option.unwrap(map.key_at(labels, row.label))
+        push_cost_outcome(mut outcome_rows, label.kind, label.outcome, row.static_count)
+        if row.measured {
+            measured += 1
+        } else if observed && has_bases && row.unmapped_sites == 0 {
+            omitted += 1
             continue
         }
         list.push(mut matched_ids, i)
-        let label = option.unwrap(map.key_at(labels, t.rows[i].label))
-        push_cost_outcome(mut outcome_rows, label.kind, label.outcome, t.rows[i].static_count)
     }
     let outcomes = if profile_remark_count(p, ctx.remarks) == 0 {
         None
@@ -1138,15 +1194,39 @@ fn visit_costs(
         sort_cost_outcomes(mut outcome_rows)
         Some(take outcome_rows)
     }
+    let selection = if observed {
+        Some(ObservedSelection(
+            omitted_cost_rows: omitted,
+            omitted_missed_optimizations: omitted_misses,
+        ))
+    } else {
+        None
+    }
+    let total_rows = list.len(matched_ids)
+    // When measurements fill the page, the other rows count but cannot win a place.
+    if measured >= limit && measured < total_rows {
+        std.list.retain(
+            mut matched_ids,
+            scoped fn(i: u64) -> bool {
+                t.rows[i].measured
+            },
+        )
+    }
     std.list.sort_stable(
         mut matched_ids,
         scoped fn(ia: u64, ib: u64) -> Order {
             let a = view t.rows[ia]
             let b = view t.rows[ib]
-            let observed = if a.has_observed && b.has_observed {
-                order.compare(b.obs_period, a.obs_period)
-            } else {
-                Equal
+            if a.measured != b.measured {
+                return if a.measured {
+                    Less
+                } else {
+                    Greater
+                }
+            }
+            let by_period = order.compare(b.obs_period, a.obs_period)
+            if split && by_period != Equal {
+                return by_period
             }
             let aw = cost_weight(a.copied_excess, a.static_count)
             let bw = cost_weight(b.copied_excess, b.static_count)
@@ -1155,7 +1235,7 @@ fn visit_costs(
             compare_costs(
                 a.rank_tier,
                 b.rank_tier,
-                observed,
+                by_period,
                 aw,
                 bw,
                 ra.file,
@@ -1171,26 +1251,6 @@ fn visit_costs(
             )
         },
     )
-    let selection = if mode == ObservedCosts {
-        let before = list.len(matched_ids)
-        std.list.retain(
-            mut matched_ids,
-            scoped fn(i: u64) -> bool {
-                !has_bases
-                    || t.rows[i].unmapped_sites != 0
-                    || map.contains(sampled.with_callees, i)
-                    || map.contains(allocated.with_callees, i)
-                    || map.contains(counted_rows, i)
-            },
-        )
-        Some(ObservedSelection(
-            omitted_cost_rows: before - list.len(matched_ids),
-            omitted_missed_optimizations: omitted_misses,
-        ))
-    } else {
-        None
-    }
-    let total_rows = list.len(matched_ids)
     if limit < total_rows {
         list.truncate(mut matched_ids, limit)
     }
@@ -1206,6 +1266,7 @@ fn visit_costs(
         mut ctx.remarks,
         t,
         matched_ids,
+        split,
         has_bases,
         memory_recorded,
         sampled,
@@ -1216,6 +1277,7 @@ fn visit_costs(
         emit,
     )?
     Ok(CostsResult(
+        by: by,
         selection: take selection,
         misses: take misses,
         outcomes: take outcomes,
@@ -1639,6 +1701,7 @@ fn static_costs_with(
         None
     }
     Ok(CostsResult(
+        by: supervisor.DefaultOrder,
         selection: None,
         misses: take misses,
         outcomes: take outcomes,
@@ -1789,6 +1852,10 @@ fn write_observation(mut doc: std.json.Builder, o: CostObservation) {
     write_samples(mut doc, "own", o.own)
     write_samples(mut doc, "with_callees", o.with_callees)
     write_samples(mut doc, "exclusive", o.exclusive)
+    if let Some(s) = view o.split {
+        write_samples(mut doc, "exclusive_self", s.here)
+        write_samples(mut doc, "exclusive_callees", s.callees)
+    }
     std.json.builder_key(mut doc, "allocations")
     match o.allocations {
         Some((count, size)) => {
@@ -1850,6 +1917,11 @@ fn write_unclaimed(mut doc: std.json.Builder, row: UnclaimedFunction) {
 
 fn write_cost_report(mut doc: std.json.Builder, r: CostsResult, standalone: bool, mut gaps: Gaps) {
     std.json.begin_object(mut doc)
+    if r.by == supervisor.BySelf {
+        std.json.builder_field_str(mut doc, "by", "self")
+    } else if r.by == supervisor.ByExclusive {
+        std.json.builder_field_str(mut doc, "by", "exclusive")
+    }
     if let Some(s) = view r.selection {
         std.json.builder_field_object(mut doc, "selection")
         std.json.builder_field_str(mut doc, "mode", "observed")
@@ -2064,11 +2136,20 @@ fn cost_row_text(mut out: String, r: CostRow, context: Option[RemarksDynamicCont
         string.push(mut out, "    observed: unknown, the capture cannot place its instructions\n")
         return
     }
+    if let Some(s) = view o.split {
+        string.push(mut out, "    exclusive: ")
+        samples_text(mut out, o.exclusive, c.primary_event)
+        string.push(mut out, ", period \(o.exclusive.period)\n      here: ")
+        samples_text(mut out, s.here, c.primary_event)
+        string.push(mut out, ", period \(s.here.period)\n      in callees: ")
+        samples_text(mut out, s.callees, c.primary_event)
+        string.push(mut out, ", period \(s.callees.period)\n")
+    }
     string.push(mut out, "    observed: ")
     samples_text(mut out, o.with_callees, c.primary_event)
     if o.with_callees.samples != 0 {
         string.push(mut out, ", \(o.own.samples) of them in its own instructions")
-        if o.exclusive.samples != o.with_callees.samples {
+        if option.is_none(o.split) && o.exclusive.samples != o.with_callees.samples {
             string.push(mut out, " and \(o.exclusive.samples) in no nearer row")
         }
     }
@@ -2137,7 +2218,10 @@ pub fn costs_text(r: CostsResult) -> String {
             mut out, "Observed costs and unmapped sites. Omitted \(s.omitted_cost_rows) cost rows and \(s.omitted_missed_optimizations) unsampled missed decisions before the row limit. Static totals include all matching rows.\n",
         )
     }
-    misses_text(mut out, r.misses, "")
+    let split = r.by == supervisor.BySelf || r.by == supervisor.ByExclusive
+    if !split {
+        misses_text(mut out, r.misses, "")
+    }
     for o in outcomes {
         let kind = spoken_kind(o.kind)
         string.push(mut out, "  \(kind), \(o.outcome): \(plural(o.expressions, "expression"))\n")
@@ -2150,9 +2234,20 @@ pub fn costs_text(r: CostsResult) -> String {
                 ", memory not recorded"
             }
             let samples = plural(c.total_samples, "sample")
-            string.push(
-                mut out, "Observations are for the expression's own instructions: \(samples) of \(c.primary_event)\(memory).\n",
-            )
+            if split {
+                let basis = if r.by == supervisor.BySelf {
+                    "exclusive period here"
+                } else {
+                    "exclusive period"
+                }
+                string.push(
+                    mut out, "Costs by \(basis) across all outcomes. Each sample counts at most once. Here and in callees add up to the exclusive total. Capture: \(samples) of \(c.primary_event)\(memory).\n",
+                )
+            } else {
+                string.push(
+                    mut out, "Observations are for the expression's own instructions: \(samples) of \(c.primary_event)\(memory).\n",
+                )
+            }
             if c.incomplete.samples != 0 {
                 string.push(
                     mut out, "  Samples with callees are minimums: \(incomplete_text(c.incomplete, c.total_period))\n",
@@ -2170,22 +2265,22 @@ pub fn costs_text(r: CostsResult) -> String {
         None => string.push(mut out, "Nothing was observed: this file is not a capture.\n"),
     }
     let headings = ["Could be avoided", "Could not be decided", "Required by the program"]
-    for tier in 0u64 .. 3 {
-        let mut opened = false
-        for row in r.rows.rows {
-            if cost_tier(row.outcome) == tier {
-                if !opened {
-                    string.push(mut out, "\n\(headings[tier])\n")
-                    opened = true
-                }
-                cost_row_text(mut out, row, r.dynamic_context)
-            }
+    let mut previous: Option[u64] = None
+    for row in r.rows.rows {
+        let tier = cost_tier(row.outcome)
+        if previous != Some(tier) {
+            string.push(mut out, "\n\(headings[tier])\n")
+            previous = Some(tier)
         }
+        cost_row_text(mut out, row, r.dynamic_context)
     }
     if prof_export.truncated(r.rows) {
         string.push(
             mut out, "\n\(list.len(r.rows.rows)) of \(r.rows.total) rows shown. Raise --limit for the rest.\n",
         )
+    }
+    if split {
+        misses_text(mut out, r.misses, "")
     }
     take out
 }

@@ -442,7 +442,8 @@ Two kinds of stack stay truncated if the copy ends too early:
 - A stack of the program's own start if the function missing from the callchain is `enter_root`, the
   last one. Nothing is listed after it.
 
-A larger `host.prof.stack_bytes` completes both.
+A larger `host.prof.stack_bytes` can help when the stack copy runs out. Truncation alone does
+not tell how many bytes the profiler copied or whether a larger copy would reach the root.
 
 Each `cpu_sample` row has a `class` and the `evidence` that decided it. The
 processor mode perf recorded decides first (`perf_mode`). Without a recorded mode,
@@ -1340,9 +1341,10 @@ removed, and the code that replaces it has a cost.
 
 A cause may also have time in stacks that are [incomplete](#top-callers-and-callees) and do not show
 it. The text then adds that time to the saving, and says above each list that its times are
-minimums. In the data, `incomplete_stacks_ns` is the time of all incomplete stacks,
-`callers_elsewhere_ns` and `unwind_failed_ns` are its parts by reason, and
-`largest_may_add_ns` the part that may belong to the headline. In `causes` and `operations`,
+minimums. In the data, `incomplete_stacks_ns` is the time of all incomplete stacks.
+`callers_elsewhere_ns` covers missing callers on another stack. The remaining estimate,
+`unwind_failed_ns`, includes both truncated and failed walks. `largest_may_add_ns`
+is the part that may belong to the headline. In `causes` and `operations`,
 `may_add_ns` is the time of the incomplete stacks that no line is charged for, which may be the
 row's too. It is absent when there is none. `ns_is_minimum` is true for each function that some
 incomplete stack does not show. Every `saving_at_most_ns_per_window` includes this time.
@@ -1378,15 +1380,16 @@ and `prof callees` follow sampled stacks up to the depth selected with
 `--depth`, which defaults to 5. A selector that names no function in the capture
 is an error. A function without samples has no rows.
 
-**Totals that are minimums.** A stack is incomplete for one of two reasons:
+**Totals that are minimums.** A stack is incomplete for one of three reasons.
 
-- The unwind failed: its `unwind_status` is neither `ok` nor `fiber_root`, or its sample is
-  contradictory. Any function may have been running above the place where the unwind stopped.
-- Its callers are elsewhere: it was unwound to its end, and the runtime runs that code on another
+- The stack was truncated. The walk recorded `truncated_stack` before it reached the root.
+- The unwind failed or could not be attempted. This includes contradictory samples regardless
+  of their recorded status. In both of these cases any function may be missing above the last frame.
+- Its callers are elsewhere. The runtime runs that code on another
   stack than its caller's. This is so for guest code (`enter_guest`), for a C function that the
   runtime calls on a helper thread (`invoke_foreign`), and for one on the thread of the task
-  (`enter_foreign`) where the sample does not hold a [copy of its callers](#sampling-and-unwinding). The
-  Hirsel functions that made the call are not on the stack. A helper
+  (`enter_foreign`) where the sample lacks some or all of the [copied callers](#sampling-and-unwinding).
+  A partial copy of those callers counts here even with status `truncated_stack`. A helper
   thread's own work, such as waiting for a call, has no caller elsewhere, so its stack is complete.
 
 The time of a function in such a stack may be missing from its inclusive total.
@@ -1394,14 +1397,23 @@ The time of a function in such a stack may be missing from its inclusive total.
 is `total_is_minimum` in `prof callers` and `prof callees`. A function, or a pair of functions, that
 is in every incomplete stack of the event is missing from none, so its total is exact. A function
 seen running in a C call cannot be a caller that is elsewhere, because C code does not call back
-into the program. Only a failed unwind makes its total a minimum.
+into the program. A truncated or failed walk can still make its total a minimum.
 
 `incomplete_stacks` gives the `samples` and `period` of these stacks and their `fraction` of the
-event. Its `callers_elsewhere` and `unwind_failed` give the samples and period of each reason. Only
-failed unwinds count towards the `unwind_failures` warning. A true total is at most the listed one
-plus that period. The object is in the `coverage` of `prof top` and `prof summary`, and at the top
+event's sampled period. Its `truncated`, `unwind_failed` and `callers_elsewhere` give disjoint sample
+counts and periods. A true total is at most the listed one plus the incomplete period.
+The object is in the `coverage` of `prof top` and `prof summary`, and at the top
 of the result of `prof callers`, `prof callees` and `prof costs`, whose `with_callees` figures are
 minimums in the same way. It is absent when every stack is complete.
+
+`truncated.fraction` also uses the event's entire sampled period and is null when that period
+is zero. When `truncated.samples` is positive, `truncated.advice` and the text summary suggest
+a larger stack copy. For example,
+try `--set host.prof.stack_bytes=32768` if that increases the setting. Larger copies put more
+pressure on the sample buffers. If the profiler loses samples or the kernel throttles sampling,
+try a lower `host.prof.cpu_hz`. The capture-wide `truncated_stacks` and `unwind_failures` warnings
+still use the recorded root counts. In a function row, `incomplete.truncated` counts truncated
+stacks containing that function and is absent when zero.
 
 The `allocations` of `prof costs` also include those of callees. `incomplete_allocation_stacks`, beside
 `incomplete_stacks`, is how many allocations may be missing from them. The capture does not record
@@ -1637,16 +1649,42 @@ the primary event sampled the expression or a callee, an observed allocation
 crossed it, or a counter recorded an execution count at any site, including zero.
 It also keeps rows with any unmapped site. Without the image load addresses,
 all matching rows remain. Missing attribution cannot establish a cold site.
+In both the full and observed views, rows with samples, allocations or recorded
+counts come first. By default, avoidable, oversized and missed costs in each group
+precede unknown outcomes, then required work. Within a tier, larger sample
+periods come first (including callees except for direct results), then larger
+static weights. Rows without measurements retain their static order.
 The missed-optimization table keeps decisions with exclusive samples.
 Static outcome totals, capture denominators and unclaimed weights retain their
 usual scope. Executables and static remarks files reject `--observed`.
 
-In this view the result contains `selection.mode = "observed"`.
+With `--observed` the result contains `selection.mode = "observed"`.
 `selection.omitted_cost_rows` and `selection.omitted_missed_optimizations`
 count rows excluded before each table's display limit. The table counts and
 `truncated` flags refer to the selected rows. Check both the cost table and
 `unclaimed_by_function_truncated` before using the result for accounting.
 Only exclusive periods are additive. A row without samples may still be costly.
+
+Use `hirsel prof costs app.hprof --by self --limit 20` to find expressions
+charged for samples that stopped in their own instructions. Several expressions
+can cover the same instruction, so their `own` counts overlap. Only the
+expression that wins the exclusive sample gets credit in this order.
+
+Use `--by exclusive` to include work charged to a caller while a callee ran.
+For example, a call that receives a large result can have hundreds of samples
+charged to it without a single one stopping at the call itself. Neither figure
+estimates how much time a change would save.
+
+Both orders rank measured costs by descending period across all outcomes,
+using the outcome tier, static weight and source position to break ties.
+The text shows the exclusive total and its two parts. JSON adds `by` with
+the requested order and two fields under each measured row's `dynamic`.
+`exclusive_self` counts samples claimed at the leaf. `exclusive_callees`
+counts samples claimed farther up the stack. Their samples and periods add
+up to `exclusive`, and all three shares use the capture's primary event total.
+Missing mappings stay unknown. Both orders require a capture and work with
+or without `--observed`. Neither the filter nor the order reassigns samples
+or changes the separate missed decisions.
 
 ```console
 $ hirsel prof run app --out app.hprof

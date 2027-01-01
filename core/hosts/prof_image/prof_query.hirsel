@@ -266,8 +266,9 @@ pub type ClassWeight {
 pub type Incomplete {
     samples: u64,
     period: u64,
-    // The part whose stacks are whole but not their callers'. The unwind failed for the rest.
+    // Missing callers on another stack and truncated walks are disjoint.
     apart: ClassWeight,
+    truncated: ClassWeight,
 }
 
 // One event's samples split two ways, by class and by what decided the class.
@@ -382,15 +383,19 @@ fn stacks_apart(p: hprof_format.Hprof) -> StacksApart {
     take out
 }
 
-type StackEnd: key = Whole | Apart | Failed
+type StackEnd: key = Whole | Apart | Truncated | Failed
 
 // Whether every function that was running is on the sample's stack, and if not, why. The profiler
 // can't place a contradictory sample, so its stack says nothing.
 fn stack_end(t: StacksApart, s: hprof_format.CpuSampleRow) -> StackEnd noalloc {
     if s.class == hprof_format.ContradictoryClass {
         Failed
-    } else if s.unwind_status == "truncated_stack" && map.contains(t.cut, s.callsite_id) {
-        Apart
+    } else if s.unwind_status == "truncated_stack" {
+        if map.contains(t.cut, s.callsite_id) {
+            Apart
+        } else {
+            Truncated
+        }
     } else if s.unwind_status != "ok" && s.unwind_status != "fiber_root" {
         Failed
     } else if map.contains(t.sites, s.callsite_id) {
@@ -401,7 +406,8 @@ fn stack_end(t: StacksApart, s: hprof_format.CpuSampleRow) -> StackEnd noalloc {
 }
 
 fn new_incomplete() -> Incomplete {
-    Incomplete(samples: 0, period: 0, apart: ClassWeight(samples: 0, period: 0))
+    let zero = ClassWeight(samples: 0, period: 0)
+    Incomplete(samples: 0, period: 0, apart: clone(zero), truncated: take zero)
 }
 
 fn add_incomplete(mut w: Incomplete, end: StackEnd, period: u64) -> Result[(), String] {
@@ -415,6 +421,8 @@ fn add_incomplete(mut w: Incomplete, end: StackEnd, period: u64) -> Result[(), S
     w.period = sum
     if end == Apart {
         add_class(mut w.apart, period)?
+    } else if end == Truncated {
+        add_class(mut w.truncated, period)?
     }
     Ok(())
 }
@@ -422,28 +430,30 @@ fn add_incomplete(mut w: Incomplete, end: StackEnd, period: u64) -> Result[(), S
 // How many incomplete stacks a function or a pair of them is in, by why they are incomplete.
 type Seen {
     apart: u64,
+    truncated: u64,
     failed: u64,
 }
 
 fn seen_in(end: StackEnd) -> Seen noalloc {
-    Seen(
-        apart: if end == Apart {
-            1
-        } else {
-            0
-        },
-        failed: if end == Failed {
-            1
-        } else {
-            0
-        },
-    )
+    match end {
+        Whole => Seen(apart: 0, truncated: 0, failed: 0),
+        Apart => Seen(apart: 1, truncated: 0, failed: 0),
+        Truncated => Seen(apart: 0, truncated: 1, failed: 0),
+        Failed => Seen(apart: 0, truncated: 0, failed: 1),
+    }
+}
+
+fn add_seen(mut seen: Seen, other: Seen) noalloc {
+    seen.apart += other.apart
+    seen.truncated += other.truncated
+    seen.failed += other.failed
 }
 
 // Whether an incomplete stack may lack a function that is in `seen` of them. `inside` says that it
 // runs in C calls.
 fn may_miss(all: Incomplete, seen: Seen, inside: bool) -> bool noalloc {
-    seen.failed < all.samples - all.apart.samples || !inside && seen.apart < all.apart.samples
+    seen.failed + seen.truncated < all.samples - all.apart.samples
+        || !inside && seen.apart < all.apart.samples
 }
 
 fn leaf_named(p: hprof_format.Hprof, callsite: u64) -> bool {
@@ -552,30 +562,47 @@ fn write_weight(mut b: std.json.Builder, key: String, w: ClassWeight) {
     std.json.end_object(mut b)
 }
 
+const TRUNCATION_ADVICE: String =
+    "A larger stack copy may recover callers. Try --set host.prof.stack_bytes=32768 if that increases your setting. Lower host.prof.cpu_hz if sampling is throttled or samples are lost."
+
+fn failed_weight(w: Incomplete) -> ClassWeight {
+    ClassWeight(
+        samples: w.samples - w.apart.samples - w.truncated.samples,
+        period: w.period - w.apart.period - w.truncated.period,
+    )
+}
+
+fn write_stack_share(mut b: std.json.Builder, samples: u64, period: u64, total: u64) {
+    write_count_field(mut b, "samples", samples)
+    write_count_field(mut b, "period", period)
+    std.json.builder_key(mut b, "fraction")
+    prof_export.write_ratio(mut b, period, total, 1.0)
+}
+
 // The weight that an inclusive total can be too low by, or nothing when every stack is whole.
 fn write_incomplete(mut b: std.json.Builder, key: String, w: Incomplete, total: u64) {
     if w.samples == 0 {
         return
     }
     std.json.builder_field_object(mut b, key)
-    std.json.builder_key(mut b, "samples")
-    prof_export.write_count(mut b, w.samples)
-    std.json.builder_key(mut b, "period")
-    prof_export.write_count(mut b, w.period)
-    std.json.builder_key(mut b, "fraction")
-    prof_export.write_ratio(mut b, w.period, total, 1.0)
+    write_stack_share(mut b, w.samples, w.period, total)
     write_weight(mut b, "callers_elsewhere", w.apart)
-    let failed = ClassWeight(
-        samples: w.samples - w.apart.samples,
-        period: w.period - w.apart.period,
-    )
-    write_weight(mut b, "unwind_failed", failed)
+    write_weight(mut b, "unwind_failed", failed_weight(w))
+    std.json.builder_field_object(mut b, "truncated")
+    write_stack_share(mut b, w.truncated.samples, w.truncated.period, total)
+    if w.truncated.samples > 0 {
+        std.json.builder_field_str(mut b, "advice", TRUNCATION_ADVICE)
+    }
+    std.json.end_object(mut b)
     std.json.end_object(mut b)
 }
 
 fn some_share(part: u64, total: u64) -> String {
+    if total == 0 {
+        return "an unknown share"
+    }
     let text = share_text(part, total)
-    if text == "0.0%" {
+    if part != 0 && text == "0.0%" {
         "less than 0.1%"
     } else {
         text
@@ -585,12 +612,25 @@ fn some_share(part: u64, total: u64) -> String {
 // How much is in incomplete stacks and why they are.
 pub fn incomplete_text(w: Incomplete, total: u64) -> String {
     let share = some_share(w.period, total)
-    let why = if w.apart.samples == 0 {
-        "the unwind failed"
-    } else if w.apart.samples == w.samples {
-        CALLERS_ELSEWHERE
-    } else {
-        "\(some_share(w.apart.period, total)): \(CALLERS_ELSEWHERE); \(some_share(w.period - w.apart.period, total)): the unwind failed"
+    let mut why = ""
+    for (
+        weight,
+        reason,
+    ) in [
+        (w.apart, CALLERS_ELSEWHERE),
+        (w.truncated, "the stack was truncated"),
+        (failed_weight(w), "the unwind failed"),
+    ] {
+        if weight.samples == 0 {
+            continue
+        }
+        if !string.is_empty(why) {
+            string.push(mut why, ", ")
+        }
+        string.push(mut why, reason)
+        if weight.samples != w.samples {
+            string.push(mut why, " for \(some_share(weight.period, total))")
+        }
     }
     "\(share) is in incomplete stacks (\(why))"
 }
@@ -992,7 +1032,7 @@ pub fn query_mapped(
 ) -> Result[Answer, String] {
     let mut ctx = context_with_rows(p, Some(take rows))?
     if spec.sub != "inline" && spec.format == supervisor.TextReport {
-        let costs = costs_for(p, spec.limit, mut ctx, true, spec.filter, cost_view(spec.observed))?
+        let costs = costs_for(p, spec.limit, mut ctx, true, spec.filter, cost_view(spec))?
         return Ok(answer(costs_text(costs)))
     }
     query_json_with(p, spec, mut ctx)
@@ -1012,7 +1052,7 @@ fn query_json_with(
         return profile_inline(take out, p, mut ctx.remarks, spec)
     }
     if spec.sub == "costs" {
-        let costs = costs_for(p, spec.limit, mut ctx, true, spec.filter, cost_view(spec.observed))?
+        let costs = costs_for(p, spec.limit, mut ctx, true, spec.filter, cost_view(spec))?
         return Ok(costs_answer(take out, take costs))
     }
     if spec.sub == "remarks" {
@@ -1038,7 +1078,7 @@ fn write_query_result(
         let top = query_top_with(
             p,
             spec.event,
-            spec.by_inclusive,
+            spec.order == supervisor.ByInclusive,
             spec.by_instance,
             spec.filter,
             limit,
@@ -1752,8 +1792,7 @@ fn totals_for(
                                 rows[ri].self_total = own
                                 rows[ri].inclusive_total = all
                                 rows[ri].sample_count += 1
-                                rows[ri].incomplete.apart += cut.apart
-                                rows[ri].incomplete.failed += cut.failed
+                                add_seen(mut rows[ri].incomplete, cut)
                                 if is_leaf {
                                     rows[ri].self_count += 1
                                 }
@@ -1843,6 +1882,9 @@ fn write_total_rows(mut b: std.json.Builder, rows: List[TotalRow]) {
         std.json.builder_field_bool(mut b, "inclusive_total_is_minimum", r.is_minimum)
         std.json.builder_field_object(mut b, "incomplete")
         write_count_field(mut b, "apart", r.incomplete.apart)
+        if r.incomplete.truncated != 0 {
+            write_count_field(mut b, "truncated", r.incomplete.truncated)
+        }
         write_count_field(mut b, "failed", r.incomplete.failed)
         std.json.end_object(mut b)
         std.json.builder_key(mut b, "sample_count")
@@ -3604,6 +3646,19 @@ fn quality_text(mut out: String, p: hprof_format.Hprof, q: QualityReport, c: Cau
             mut out, "\(t.event) retained \(t.sampled) · drained \(display_number(number_value(t.drained))) · counted \(display_number(number_value(t.counted)))\n",
         )
     }
+    let mut truncated = false
+    for event in q.classes {
+        let cut = view event.incomplete.truncated
+        if cut.samples > 0 {
+            truncated = true
+            string.push(
+                mut out, "\(event.event) · truncated stacks in \(cut.samples)/\(event.total.samples) samples · \(some_share(cut.period, event.total.period)) of sampled period · inclusive totals may be low\n",
+            )
+        }
+    }
+    if truncated {
+        string.push(mut out, "\(TRUNCATION_ADVICE)\n")
+    }
 }
 
 fn action_text(mut out: String, path: String, name: String) {
@@ -3664,7 +3719,14 @@ pub fn report_with_rows(
     let s = summary_for(p, limit, causes, mut ctx)?
     let c = view s.causes
     let lim = std.order.min(5u64, limit)
-    let costs = costs_for(p, lim, mut ctx, true, "*", EveryCost)?
+    let costs = costs_for(
+        p,
+        lim,
+        mut ctx,
+        true,
+        "*",
+        ReportCosts(observed: false, by: supervisor.DefaultOrder),
+    )?
     let q = view ctx.quality
     let io = io_sites(p)?
     let figures = metrics(p, ctx.joins.meta, c, io)?

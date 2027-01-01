@@ -4693,6 +4693,313 @@ fn durable_reports_reopen_and_compare_equal_shares(tasks: Tasks) {
     result.unwrap(task.join(take server))
 }
 
+fn ranked_cost_lines(report: prof_query.CostsResult) -> List[u32] {
+    let mut lines: List[u32] = []
+    for row in report.rows.rows {
+        list.push(mut lines, row.line)
+    }
+    take lines
+}
+
+@test
+fn cost_ranking_puts_measurements_before_unresolved_sites() {
+    let mut p = cost_capture(Some(count_bytes([(0x401140u64, 0u64)])))
+    let allocation = option.unwrap(list.pop(mut p.cpu_samples))
+    cost_heap(mut p, allocation.callsite_id, 0)
+    let mut records: List[hprof_format.CodegenRemarkRow] = []
+    for (
+        line,
+        count,
+        outcome,
+        range,
+    ) in [
+        (40u32, 1u64, "avoidable", "[4198656,4198672]"),
+        (41u32, 2u64, "missed", "null"),
+        (42u32, 3u64, "avoidable", "[4198672,4198688]"),
+        (43u32, 10u64, "avoidable", "[4198704,4198720]"),
+        (44u32, 1u64, "required", "[4198720,4198736]"),
+        (45u32, 1u64, "avoidable", "[4198928,4198944]"),
+        (46u32, 1u64, "required", "[4198912,4198928]"),
+        (47u32, 1u64, "avoidable", "null"),
+        (47u32, 1u64, "avoidable", "[4198736,4198752]"),
+        (48u32, 4u64, "avoidable", "[4198671,4198672]"),
+    ] {
+        let r = cost_remark(line, outcome, "\"emitted\":\(range),\(copy_of("64", "8"))")
+        let mut row = clone(p.codegen_remarks[0])
+        row.line = line
+        row.count = count
+        row.outcome = clone(outcome)
+        row.details = clone(r.details)
+        if line == 48 {
+            row.kind = "direct_result"
+        }
+        list.push(mut records, take row)
+    }
+    // The sample periods are 70, unknown, 5 and static weights increase.
+    // Switching between the two measures for each pair would create a cycle.
+    for (
+        a,
+        b,
+        c,
+    ) in [
+        (0u64, 1u64, 2u64),
+        (0u64, 2u64, 1u64),
+        (1u64, 0u64, 2u64),
+        (1u64, 2u64, 0u64),
+        (2u64, 0u64, 1u64),
+        (2u64, 1u64, 0u64),
+    ] {
+        p.codegen_remarks = [clone(records[a]), clone(records[b]), clone(records[c])]
+        for observed in [false, true] {
+            let r = result.unwrap(prof_query.filtered_costs(p, 3, "*", observed))
+            assert(ranked_cost_lines(r) == [40, 42, 41])
+            assert(option.unwrap(clone(r.rows.rows[0].observed)).with_callees.period == 70)
+            assert(option.unwrap(clone(r.rows.rows[1].observed)).with_callees.period == 5)
+            assert(option.is_none(r.rows.rows[2].observed))
+        }
+    }
+    p.codegen_remarks = take records
+    let full = result.unwrap(prof_query.query_costs(p, 20))
+    let selected = result.unwrap(prof_query.filtered_costs(p, 20, "*", true))
+    assert(ranked_cost_lines(full) == [40, 42, 48, 45, 46, 44, 43, 41, 47])
+    assert(ranked_cost_lines(selected) == [40, 42, 48, 45, 46, 44, 41, 47])
+    assert(full.misses.rows.total == 1 && selected.misses.rows.total == 0)
+    assert(option.is_none(full.selection))
+    let zero = option.unwrap(clone(cost_row(selected, 44).observed))
+    assert(zero.executions == Some(0) && zero.copied_bytes == Some(0))
+    let heap = option.unwrap(clone(cost_row(selected, 45).observed))
+    assert(heap.allocations == Some((2, 48)) && heap.with_callees.samples == 0)
+    let partial = option.unwrap(clone(cost_row(selected, 47).observed))
+    assert(partial.unmapped_sites == 1 && partial.executions == None)
+    let text = prof_query.costs_text(selected)
+    let required = option.unwrap(string.find(text, 0, "src/app.hirsel:44:9"))
+    assert(option.is_some(string.find(text, required, "src/app.hirsel:41:9")), text)
+    for limit in 1u64 .. 10 {
+        let page = result.unwrap(prof_query.filtered_costs(p, limit, "app/*", true))
+        let counts = option.unwrap(clone(page.selection))
+        assert(counts.omitted_cost_rows == 1 && counts.omitted_missed_optimizations == 1)
+        assert(page.rows.total == 8 && prof_export.truncated(page.rows) == (limit < 8))
+        assert(
+            ranked_cost_lines(page)
+                == list.slice(ranked_cost_lines(selected), 0, std.order.min(8u64, limit)),
+        )
+    }
+    let filtered = result.unwrap(prof_query.filtered_costs(p, 1, "direct_result", true))
+    let call = option.unwrap(clone(filtered.rows.rows[0].observed))
+    assert(call.own.period == 0 && call.with_callees.period == 40)
+    assert(
+        filtered.rows.total == 1 && option.unwrap(clone(filtered.selection)).omitted_cost_rows == 0,
+    )
+    assert(option.unwrap(clone(filtered.dynamic_context)).total_period == 85)
+    p.code.bases = []
+    let unknown = result.unwrap(prof_query.filtered_costs(p, 20, "*", true))
+    assert(ranked_cost_lines(unknown) == [43, 48, 42, 41, 47, 40, 45, 44, 46])
+    assert(option.unwrap(clone(unknown.selection)).omitted_cost_rows == 0)
+    for row in unknown.rows.rows {
+        assert(option.is_none(row.observed))
+    }
+}
+
+@test
+fn exclusive_costs_find_the_nearest_charge_across_outcomes(tasks: Tasks) {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 4194304)
+    let server = task.spawn(tasks, bytes 25165824, Disk(port: take port, clock: clock), serve_disk)
+    let mut p = cost_capture(Some(count_bytes([(0x401140u64, 0u64)])))
+    let allocation = p.cpu_samples[4].callsite_id
+    p.cpu_samples[4].callsite_id = p.cpu_samples[3].callsite_id
+    cost_heap(mut p, allocation, 0)
+    // The compile_once wrapper sees the leaf's 40 cycles. Only the leaf claims them.
+    let mut wrapper = clone(p.codegen_remarks[0])
+    wrapper.file = "hirsel-compiler/main.hirsel"
+    wrapper.line = 2494
+    wrapper.col = 22
+    wrapper.kind = "direct_const_mat"
+    wrapper.outcome = "missed"
+    wrapper
+        .details =
+        "{\"scope\":\"static\",\"emitted\":[4198671,4198672],\"reason\":\"reg_remake_non_rhs_use\",\"cost\":{\"mechanism\":\"remake_constants\",\"expression\":\"compile_once(mode, extra, take raw)\"}}"
+    let mut fold = clone(wrapper)
+    fold.file = "hirsel-source/syntax_wire.hirsel"
+    fold.line = 2716
+    fold.col = 13
+    fold.kind = "direct_address_fold"
+    fold
+        .details =
+        "{\"scope\":\"static\",\"emitted\":[4198672,4198688],\"reason\":\"addr_base_live_after\",\"cost\":{\"mechanism\":\"sum_access\",\"expression\":\"t.rows[i]\"}}"
+    for (
+        line,
+        range,
+    ) in [(10u32, "4198720,4198736"), (11u32, "4198704,4198720"), (12u32, "4198928,4198944")] {
+        let mut row = clone(p.codegen_remarks[0])
+        row.line = line
+        row.details = "{\"scope\":\"static\",\"emitted\":[\(range)],\(copy_of("64","8"))}"
+        list.push(mut p.codegen_remarks, take row)
+    }
+    p.codegen_remarks[0] = take wrapper
+    p.codegen_remarks[1]
+        .details = "{\"scope\":\"static\",\"emitted\":[4200704,4200708],\(copy_of("64","64"))}"
+    list.push(mut p.codegen_remarks, take fold)
+    result.unwrap(std.file.write(d, "p", hprof_format.encode(p)))
+    let usual = answered(d, ["query", "costs", "p", "--observed", "--limit", "1", "--json"])
+    assert(
+        !json_present(usual, "/result/by") && json_number_at(usual, "/result/rows/0/line", 2494.0),
+        usual,
+    )
+    assert(json_number_at(usual, "/result/rows/0/dynamic/with_callees/period", 40.0), usual)
+    assert(json_number_at(usual, "/result/rows/0/dynamic/exclusive/period", 0.0), usual)
+    let args: List[
+        String,
+    ] = ["costs", "p", "--by", "exclusive", "--observed", "--limit", "2", "--json"]
+    let Query(spec) = result.unwrap(supervisor.parse(args)) else {
+        fail("expected costs query")
+    }
+    let page = answer_text(result.unwrap(main.offline_query(d, d, false, spec, "")))
+    assert(json_text_at(page, "/result/result/by", "exclusive"), page)
+    assert(json_bool_at(page, "/result/result/truncated", true), page)
+    assert(json_array_len_at(page, "/result/result/rows", 2), page)
+    assert(json_text_at(page, "/result/result/rows/0/outcome", "required"), page)
+    assert(json_number_at(page, "/result/result/rows/0/dynamic/exclusive/period", 40.0), page)
+    assert(json_number_at(page, "/result/result/rows/1/line", 2716.0), page)
+    assert(json_number_at(page, "/result/result/rows/1/dynamic/exclusive/period", 5.0), page)
+    assert(json_number_at(page, "/result/result/selection/omitted_cost_rows", 1.0), page)
+    assert(json_number_at(page, "/result/result/missed_optimizations/rows/0/line", 2716.0), page)
+    let all = answered(d, ["query", "costs", "p", "--observed", "--by", "exclusive", "--json"])
+    assert(
+        json_bool_at(all, "/result/truncated", false) && json_array_len_at(all, "/result/rows", 6),
+        all,
+    )
+    assert(json_number_at(all, "/result/rows/2/dynamic/executions", 0.0), all)
+    assert(json_number_at(all, "/result/rows/3/dynamic/allocations/bytes", 48.0), all)
+    assert(
+        json_number_at(all, "/result/rows/4/line", 2494.0)
+            && json_null_at(all, "/result/rows/5/dynamic"),
+        all,
+    )
+    let only = answered(
+        d,
+        ["query", "costs", "p", "--by", "exclusive", "--filter", "direct_const_mat", "--json"],
+    )
+    assert(json_number_at(only, "/result/rows/0/dynamic/exclusive/period", 0.0), only)
+    assert(json_number_at(only, "/result/missed_optimizations/rows/0/line", 2716.0), only)
+    let text = answered(d, ["query", "costs", "p", "--by", "exclusive", "--limit", "1", "--text"])
+    assert(string.contains(text, "Costs by exclusive period"), text)
+    assert(string.contains(text, "exclusive: 1 sample (40.0% of cycles), period 40"), text)
+    assert(string.contains(text, "1 of 7 rows shown"), text)
+    result.unwrap(std.file.write(d, "static", b"[]"))
+    assert(
+        refusal(main.run_query(d, ["query", "costs", "static", "--by", "exclusive"]))
+            == "--by exclusive requires a .hprof capture",
+    )
+    assert(refusal(supervisor.parse(["costs", "p", "--by"])) == "missing value for --by")
+    for value in ["inclusive", "typo"] {
+        assert(
+            refusal(supervisor.parse(["costs", "p", "--by", clone(value)]))
+                == "invalid --by value for costs, expected self or exclusive",
+        )
+    }
+    assert(
+        refusal(supervisor.parse(["top", "p", "--by", "exclusive"]))
+            == "invalid --by value, expected self or inclusive",
+    )
+    assert(
+        refusal(main.run_query(d, ["query", "costs", "static", "--by", "self"]))
+            == "--by self requires a .hprof capture",
+    )
+    assert(!json_present(usual, "/result/rows/0/dynamic/exclusive_self"))
+    split_costs_at_the_claiming_frame(d)
+    let _ = take d
+    result.unwrap(task.join(take server))
+}
+
+fn split_costs_at_the_claiming_frame(d: Dir) {
+    let mut p = cost_capture(None)
+    let mut call = clone(p.codegen_remarks[1])
+    call.file = "hirsel-compiler/lower_function.hirsel"
+    call.line = 419
+    call.col = 5
+    call.kind = "direct_result"
+    let cost =
+        "\"cost\":{\"mechanism\":\"call_result\",\"callee\":\"local/hirsel_compiler@0/lower/lower_one\",\"copied_bytes\":192,\"needed_bytes\":null}"
+    call.details = "{\"scope\":\"static\",\"emitted\":[4198671,4198672],\(cost)}"
+    let mut leaf = clone(p.codegen_remarks[0])
+    leaf.details = "{\"scope\":\"static\",\"emitted\":[4198660,4198664],\(copy_of("64","8"))}"
+    let mut same_pc = clone(leaf)
+    same_pc.kind = "direct_value"
+    same_pc.outcome = "required"
+    let unknown = clone(p.codegen_remarks[2])
+    // Two linked sites for the call, and two expressions covering the same leaf.
+    p.codegen_remarks = [clone(call), take call, take leaf, take same_pc, take unknown]
+    result.unwrap(std.file.write(d, "split", hprof_format.encode(p)))
+    let total = answered(
+        d,
+        ["query", "costs", "split", "--by", "exclusive", "--observed", "--json"],
+    )
+    assert(json_array_len_at(total, "/result/rows", 4), total)
+    assert(json_number_at(total, "/result/rows/0/line", 419.0), total)
+    assert(json_number_at(total, "/result/rows/0/total_sites", 2.0), total)
+    assert(json_number_at(total, "/result/rows/0/dynamic/own/samples", 0.0), total)
+    assert(json_number_at(total, "/result/rows/0/dynamic/exclusive/samples", 1.0), total)
+    assert(json_number_at(total, "/result/rows/0/dynamic/exclusive_self/period", 0.0), total)
+    assert(json_number_at(total, "/result/rows/0/dynamic/exclusive_callees/period", 40.0), total)
+    let Query(
+        spec,
+    ) = result
+        .unwrap(supervisor
+        .parse(["costs", "split", "--by", "self", "--observed", "--limit", "1", "--json"])) else {
+        fail("expected costs query")
+    }
+    let here = answer_text(result.unwrap(main.offline_query(d, d, false, spec, "")))
+    assert(json_text_at(here, "/result/result/by", "self"), here)
+    assert(json_bool_at(here, "/result/result/truncated", true), here)
+    assert(json_text_at(here, "/result/result/rows/0/kind", "direct_copy"), here)
+    assert(json_number_at(here, "/result/result/rows/0/dynamic/exclusive_self/period", 30.0), here)
+    assert(
+        json_number_at(here, "/result/result/rows/0/dynamic/exclusive_callees/period", 0.0),
+        here,
+    )
+    let other = answered(
+        d,
+        ["query", "costs", "split", "--filter", "direct_value", "--by", "self", "--json"],
+    )
+    assert(json_number_at(other, "/result/rows/0/dynamic/own/period", 30.0), other)
+    assert(json_number_at(other, "/result/rows/0/dynamic/exclusive_self/period", 0.0), other)
+    let text = answered(d, ["query", "costs", "split", "--by", "self", "--text"])
+    assert(string.contains(text, "Costs by exclusive period here"), text)
+    assert(string.contains(text, "here: 1 sample (30.0% of cycles), period 30"), text)
+    assert(string.contains(text, "in callees: 1 sample (40.0% of cycles), period 40"), text)
+    // Add a third linked site, this time with a leaf hit at the call's own code.
+    let mut third = clone(p.codegen_remarks[0])
+    third.details = "{\"scope\":\"static\",\"emitted\":[4198912,4198928],\(cost)}"
+    list.push(mut p.codegen_remarks, take third)
+    result.unwrap(std.file.write(d, "mixed", hprof_format.encode(p)))
+    let mixed = answered(d, ["query", "costs", "mixed", "--by", "self", "--json"])
+    assert(json_number_at(mixed, "/result/rows/1/line", 419.0), mixed)
+    for (
+        field,
+        n,
+        period,
+    ) in [
+        ("exclusive", 2.0f64, 50.0f64),
+        ("exclusive_self", 1.0f64, 10.0f64),
+        ("exclusive_callees", 1.0f64, 40.0f64),
+    ] {
+        assert(json_number_at(mixed, "/result/rows/1/dynamic/\(field)/samples", n), mixed)
+        assert(json_number_at(mixed, "/result/rows/1/dynamic/\(field)/period", period), mixed)
+    }
+    assert(json_null_at(mixed, "/result/rows/3/dynamic"), mixed)
+    p.code.bases = []
+    result.unwrap(std.file.write(d, "unknown", hprof_format.encode(p)))
+    let unmapped = answered(
+        d,
+        ["query", "costs", "unknown", "--by", "self", "--observed", "--json"],
+    )
+    assert(json_array_len_at(unmapped, "/result/rows", 4), unmapped)
+    for i in 0u64 .. 4 {
+        assert(json_null_at(unmapped, "/result/rows/\(i)/dynamic"), unmapped)
+    }
+}
+
 @test
 fn durable_reports_keep_copy_counts_and_open_stage_bounds() {
     let p = cost_capture(Some(count_bytes([(0x401100u64, 25u64), (0x401110u64, 3u64)])))
