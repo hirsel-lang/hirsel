@@ -1,4 +1,4 @@
-// Navigation of a recording for `hirsel debug show|step|find` (docs/recording.md, "Debugging a
+// Navigation of a recording for `hirsel debug show|step|find|diff` (docs/recording.md, "Debugging a
 // tape"). A moment `UNIT@N` is the unit's state once it has consumed frame N, folded from its
 // own frames, so any path to a moment gives the same state. Recorded bytes are shown as their
 // length and xxh3-64 digest unless `full`.
@@ -47,6 +47,7 @@ type Line {
     stream: u32,
     name: String,
     frames: List[Frame],
+    deliveries: Map[u64, u64],
     // The position of its first frame. The root's entry is position 0 and is not a frame.
     base: u64,
     // The names of the helpers it spawned, in spawn order, and the helper each end's ordinal is.
@@ -194,23 +195,22 @@ fn arrival_name(tag: u8) -> String {
 
 type Navigation {
     id: String,
+    consistent: bool,
+    pair_issues: bool,
     units: List[Named],
     names: Map[u32, String],
     blocks: Map[u32, List[Block]],
     producers: Producers,
 }
 
-fn navigation(data: Bytes, ask: Debug) -> Result[Navigation, String] {
+fn navigation(data: Bytes, take retention: Retained) -> Result[Navigation, String] {
     let index = read_index(data) ?=> fault_text
-    let mut retained = match ask {
-        Find(..) => Discard,
-        Show(..) | Step(..) | FindStates(..) => KeepProducers(map.new()),
-    }
+    let mut retained = take retention
     let report = intact_index(data, index, mut retained)?
     check_index(index) ?=> fault_text
-    let producers = match take retained {
-        KeepProducers(take rows) if verdict(report) == Consistent => take rows,
-        Discard | KeepFrames(..) | KeepRefs(..) | KeepProducers(..) => map.new(),
+    let (producers, pair_issues) = match take retained {
+        KeepProducers(take rows) if verdict(report) == Consistent => (take rows, true),
+        Discard | KeepFrames(..) | KeepRefs(..) | KeepProducers(..) => (map.new(), false),
     }
     let units = named_units(index)
     let mut names: Map[u32, String] = map.new()
@@ -219,6 +219,8 @@ fn navigation(data: Bytes, ask: Debug) -> Result[Navigation, String] {
     }
     Ok(Navigation(
         id: std.hex.encode(index.header.id),
+        consistent: verdict(report) == Consistent,
+        pair_issues,
         units: take units,
         names: take names,
         blocks: block_groups(index),
@@ -229,21 +231,39 @@ fn navigation(data: Bytes, ask: Debug) -> Result[Navigation, String] {
 fn line(data: Bytes, nav: Navigation, stream: u32, name: String) -> Result[Line, Fault] {
     let mut refs: List[Bytes] = []
     let frames = grouped_frames(data, nav.blocks, stream, mut refs)?
+    let base = if stream == 0 {
+        1u64
+    } else {
+        0u64
+    }
     let mut children: List[String] = []
     let mut ordinals: List[u64] = []
-    for f in frames {
-        if f.tag == 3 && f.request[0] == 164 {
+    let mut pending: Map[u64, u64] = map.new()
+    let mut deliveries: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(frames) {
+        let f = frames[i]
+        let kind = f.tag & 15
+        if nav.pair_issues && kind == 1 && f.request[0] != 165 {
+            map.insert(mut pending, f.task, base + i)
+        } else if nav.pair_issues && kind == 2 {
+            let Some(issued) = map.remove(mut pending, f.task) else {
+                return Error(Corrupt)
+            }
+            map.insert(mut deliveries, issued, base + i)
+        } else if f.tag == 3 && f.request[0] == 164 {
             let mut at = 1u64
             let child: u32 = int.narrow(varint(f.answer, mut at)?)
             let Some(name) = map.get(nav.names, child) else {
                 return Error(Corrupt)
             }
             list.push(mut children, clone(name))
-        } else if f.tag & 15 == 14 {
+        } else if kind == 14 {
             let body = join_body(f.answer, 0)?
+            let mut at = 1u64
             if body[0] == 4 {
-                let mut at = 1u64
                 list.push(mut ordinals, varint(body, mut at)?)
+            } else if nav.pair_issues && body[0] == 3 {
+                map.insert(mut deliveries, varint(body, mut at)?, base + i)
             }
         }
     }
@@ -257,11 +277,8 @@ fn line(data: Bytes, nav: Navigation, stream: u32, name: String) -> Result[Line,
         stream,
         name: clone(name),
         frames,
-        base: if stream == 0 {
-            1u64
-        } else {
-            0u64
-        },
+        deliveries: take deliveries,
+        base,
         children: take children,
         ends: take ends,
     ))
@@ -508,6 +525,13 @@ fn shown_frame(l: Line, i: u64, e: Event, full: bool) -> (String, String) {
         let from = place(l, at)
         string.push(mut text, " issued at \(from)")
         issued = Some(take from)
+    }
+    if f.tag & 15 == 1 {
+        if let Some(at) = option.copied(map.get(l.deliveries, l.base + i)) {
+            let to = place(l, at)
+            string.push(mut text, " delivered at \(to)")
+            string.push(mut json, ",\"delivery\":\(quoted(to))")
+        }
     }
     let mut helper: Option[String] = None
     if let Some(at) = e.helper {
@@ -881,7 +905,11 @@ fn find(
 
 // Answers one navigation of an undamaged tape. None means no moment answers it.
 pub fn offline_debug(data: Bytes, ask: Debug, full: bool) -> Result[Option[Shown], String] {
-    let nav = navigation(data, ask)?
+    let retained = match ask {
+        Find(..) => Discard,
+        Show(..) | Step(..) | FindStates(..) => KeepProducers(map.new()),
+    }
+    let nav = navigation(data, take retained)?
     match ask {
         Show(moment) => {
             let mut unit = "root"
@@ -921,4 +949,189 @@ pub fn offline_debug(data: Bytes, ask: Debug, full: bool) -> Result[Option[Shown
             find(data, nav, question, from, to, full, mode)
         },
     }
+}
+
+fn changed_fields(a: Frame, b: Frame) -> List[String] {
+    let mut fields: List[String] = []
+    let kind = a.tag & 15
+    if kind != b.tag & 15 {
+        list.push(mut fields, "kind")
+    } else if (kind == 1 || kind == 3) && a.request[0] != b.request[0] {
+        list.push(mut fields, "operation")
+    }
+    if a.tag & 240 != b.tag & 240 {
+        list.push(mut fields, "flags")
+    }
+    if a.task != b.task {
+        list.push(mut fields, "task")
+    }
+    if a.gap != b.gap {
+        list.push(mut fields, "gap")
+    }
+    if a.request != b.request {
+        list.push(mut fields, "request")
+    }
+    if a.answer != b.answer {
+        list.push(mut fields, "answer")
+    }
+    take fields
+}
+
+fn diff_side(id: String, unit: Option[Line], index: u64) -> Result[Shown, String] {
+    let Some(l) = view unit else {
+        return Ok(Shown(text: "absent", json: "null"))
+    }
+    let last = "\(id):\(place(l, last_position(l)))"
+    if index == list.len(l.frames) {
+        return Ok(Shown(
+            text: "through \(last)",
+            json: "{\"last\":\"\(last)\",\"moment\":null,\"frame\":null}",
+        ))
+    }
+    let mut walk = start()
+    for i in 0u64 .. index {
+        let _ = advance(l, i, mut walk) ?=> fault_text
+    }
+    let event = advance(l, index, mut walk) ?=> fault_text
+    let (text, json) = shown_frame(l, index, event, false)
+    let moment = "\(id):\(place(l, l.base + index))"
+    let gap = l.frames[index].gap
+    let flags = l.frames[index].tag & 240
+    Ok(Shown(
+        text: "\(moment) \(text) gap \(gap) flags \(flags) (last \(last))",
+        json: "{\"last\":\"\(last)\",\"moment\":\"\(moment)\",\"gap\":\(gap),\"flags\":\(flags),\"frame\":\(json)}",
+    ))
+}
+
+fn diff_unit(
+    left_id: String,
+    left: Option[Line],
+    right_id: String,
+    right: Option[Line],
+) -> Result[(bool, Shown), String] {
+    let mut prefix = 0u64
+    let mut fields: List[String] = []
+    let (unit, kind, count) = match (view left, view right) {
+        (Some(a), Some(b)) => {
+            let n = order.min(list.len(a.frames), list.len(b.frames))
+            while prefix < n && a.frames[prefix] == b.frames[prefix] {
+                prefix += 1
+            }
+            if prefix < n {
+                fields = changed_fields(a.frames[prefix], b.frames[prefix])
+            } else if list.len(a.frames) != list.len(b.frames) {
+                list.push(mut fields, "length")
+            }
+            let label = if list.is_empty(fields) {
+                "equal"
+            } else {
+                "changed"
+            }
+            (clone(a.name), label, "\(prefix)")
+        },
+        (Some(a), None) => (clone(a.name), "left_only", "null"),
+        (None, Some(b)) => (clone(b.name), "right_only", "null"),
+        (None, None) => return Error("missing comparison unit"),
+    }
+    let a = diff_side(left_id, left, prefix)?
+    let b = diff_side(right_id, right, prefix)?
+    let mut detail = ""
+    string.join(mut detail, fields, ", ")
+    let mut changed = ""
+    for field in fields {
+        if changed != "" {
+            string.push(mut changed, ",")
+        }
+        string.push(mut changed, quoted(field))
+    }
+    let summary = match kind {
+        "left_only" => "only on the left",
+        "right_only" => "only on the right",
+        "equal" => "\(count) matching frames",
+        _ => "first difference after \(count) matching frames (\(detail))",
+    }
+    Ok((
+        kind != "equal",
+        Shown(
+            text: "\(unit)  \(summary)\n  left  \(a.text)\n  right \(b.text)\n",
+            json: "{\"unit\":\"\(unit)\",\"kind\":\"\(kind)\",\"equal_prefix\":\(count),\"fields\":[\(changed)],\"left\":\(a.json),\"right\":\(b.json)}",
+        ),
+    ))
+}
+
+fn next_diff_line(data: Bytes, nav: Navigation, mut i: u64) -> Result[Line, String] {
+    let row = view nav.units[i]
+    i += 1
+    Ok(line(data, nav, row.unit.stream, row.name) ?=> fault_text)
+}
+
+/// Compares decoded frames in spawn-path order. The launcher must seal both replays first.
+pub fn offline_diff(left: Bytes, right: Bytes) -> Result[(bool, Shown), String] {
+    let a = navigation(left, Discard)?
+    if left == right {
+        return compare_units(left, a, right, a)
+    }
+    let b = navigation(right, Discard)?
+    if a.id == b.id {
+        return Error("different recordings share a tape id")
+    }
+    compare_units(left, a, right, b)
+}
+
+fn compare_units(
+    left: Bytes,
+    a: Navigation,
+    right: Bytes,
+    b: Navigation,
+) -> Result[(bool, Shown), String] {
+    if !a.consistent || !b.consistent {
+        return Error("debug diff requires two complete, consistent recordings")
+    }
+    let mut out = Shown(
+        text: "",
+        json: "{\"exact\":true,\"bound\":null,\"left_id\":\"\(a.id)\",\"right_id\":\"\(b.id)\",\"units\":[",
+    )
+    let mut i = 0u64
+    let mut j = 0u64
+    let mut different = false
+    while i < list.len(a.units) || j < list.len(b.units) {
+        let side = if i == list.len(a.units) {
+            Greater
+        } else if j == list.len(b.units) {
+            Less
+        } else {
+            path_order(a.units[i], b.units[j])
+        }
+        let first = if side == Greater {
+            None
+        } else {
+            Some(next_diff_line(left, a, mut i)?)
+        }
+        let (changed, row) = if a.id == b.id {
+            j += 1
+            diff_unit(a.id, first, b.id, first)?
+        } else {
+            let second = if side == Less {
+                None
+            } else {
+                Some(next_diff_line(right, b, mut j)?)
+            }
+            diff_unit(a.id, first, b.id, second)?
+        }
+        different = different || changed
+        if string.byte_len(out.text)
+            + string.byte_len(out.json)
+            + string.byte_len(row.text)
+            + string.byte_len(row.json)
+            + 1
+            > MAX_DETAIL_BYTES {
+            return Error("the frame comparison exceeds 64 MiB")
+        }
+        append_match(mut out, row)
+    }
+    string.push(mut out.json, "],\"different\":\(different)}")
+    if string.byte_len(out.text) + string.byte_len(out.json) > MAX_DETAIL_BYTES {
+        return Error("the frame comparison exceeds 64 MiB")
+    }
+    Ok((different, take out))
 }

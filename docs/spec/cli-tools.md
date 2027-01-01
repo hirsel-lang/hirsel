@@ -420,7 +420,7 @@ the directory with `..`, is refused with exit 2 before any file is written.
 
 `hirsel debug show`, `step` and `find` move through a recorded run one recorded event at a time
 ([Debugging a tape](../recording.md#debugging-a-tape)). `TAPE` is an unsealed `hirsel run --record`
-tape. Each call first replays it as `hirsel tape replay` does, with its retained image and no
+or `hirsel test --record` tape. Each call first replays it as `hirsel tape replay` does, with its retained image and no
 program grants, and answers only when that replay is `Sealed`. `--state DIR` and `--entry` mean what
 they mean there. No form attaches to a process, assigns a value or issues a provider operation.
 
@@ -433,6 +433,13 @@ they mean there. No form attaches to a process, assigns a value or issues a prov
 `find --show` gives the full `show` answer at each match in one replay. With `--json` each
 entry of `matches` is the corresponding `show` object. `--back` with `--show` lists those
 answers last to first within each unit. Unit order and the meaning of the bounds stay the same.
+
+On a consistent recording, `show`, `step` and `find --show` give an `ISSUE` frame a
+`frame.delivery` moment. It names the `DONE` for the same task's outstanding operation,
+including an error or abort, or the `TAKE` settlement that names a waiting send's issue.
+The delivery's `frame.issued` points back. Both moments belong to the same unit and the
+other end can lie outside the search bounds. An immediate `OP` has no separate delivery.
+`WAKE` and `CANCEL` do not complete an issue.
 
 `show`, `step` and `find --show` also name the producer of a frame when the verifier
 matched one in a consistent recording. In JSON, the optional `producer` object has
@@ -463,10 +470,29 @@ recorded bytes in hexadecimal instead. With `--json`, `show` and `step` print on
 `find` prints
 `exact`, `bound` and `matches`. `exact` is true and `bound` null, because the replay was sealed.
 
+`hirsel debug diff TAPE-A TAPE-B [--state DIR] [--entry DEFINITION] [--json]` compares two
+sealed replays. The optional state and entry apply to both. The command always redacts bytes
+and refuses `--include-credentials`. For a candidate package use `hirsel tape replay TAPE --candidate DIR`.
+
+The comparison pairs units by spawn path and frames by position within each path. It
+compares the complete decoded fields, including request and answer bytes. The JSON object
+has `exact: true`, `bound: null`, `left_id`, `right_id`, `different` and `units`. Each unit has
+a `kind` of `equal`, `changed`, `left_only` or `right_only`. For paired units `equal_prefix`
+counts equal frames before the first difference, or all frames on equality. The first
+helper frame is its entry at position zero. The root entry is outside the frame count.
+The `fields` array names the differences at that position, including changes in operation,
+flags or event gap. Each present side gives its `last` moment and, when there is a
+difference, a tape-qualified `moment` and redacted `frame` for `debug show`. An unpaired
+unit has a null prefix and a null absent side. Its present side points to its first frame.
+
+Different files claiming the same tape ID are refused. Partial or unverified histories
+give no comparison. Equal frames establish only equality of recorded events. This says
+nothing about changes of source, internal values or relative timing across units.
+
 | Exit status | Meaning |
 |---|---|
 | 0 | Done. |
-| 1 | No moment answers, a step would leave the unit, or the replay was not sealed. The last prints the verdict `hirsel tape replay` prints and nothing else. |
+| 1 | Two recordings differ, no moment answers, a step would leave the unit, or a replay was not sealed. An unsealed replay prints only the verdict `hirsel tape replay` prints. |
 | 2 | Usage, a refused tape, or a moment the tape does not have. |
 
 ### Source-level debugging
@@ -482,7 +508,7 @@ tape needs `--key-file`. `MOMENT` is `UNIT@N+K`.
 | `show TAPE [MOMENT] --json`, not built | Adds the stack, the bindings in scope and the Store head as `version:BRANCH,V`. |
 | `step TAPE MOMENT in|over|out|continue [--back] [--break LOC]... --json`, not built | Steps by statement and adds `out`. `continue` also stops at a `--break`<!-- doc-ref: planned --> location `FILE:LINE`, the exactness bound or the verdict position. |
 | `find TAPE QUESTION [--probe EXPR] --json`, not built | Adds the source questions below. `--probe EXPR`<!-- doc-ref: planned --> adds the value of a pure expression at each moment. |
-| `hirsel debug diff TAPE (--candidate DIR|BUNDLE | TAPE-B) [--json]`<!-- doc-ref: planned --> | Replays the tape on a candidate revision beside the recorded one, or aligns two tapes frame by frame. Prints the first moment either run enters changed code and the diverging frame of each. The kind and position agree with `hirsel tape replay --candidate`. `--candidate IMAGE` is refused and names that command. |
+| `hirsel debug diff TAPE (--candidate DIR\|BUNDLE \| TAPE-B) [--json]`<!-- doc-ref: planned --> | Extends frame comparison to source moments and candidate revisions. Prints the first moment either run enters changed code and the diverging frame of each. The candidate kind and position agree with `hirsel tape replay --candidate`. `--candidate IMAGE` is refused and names that command. |
 | `hirsel debug note TAPE MOMENT TEXT`<!-- doc-ref: planned --> | Appends the moment and one line of text to the tape's notes file. |
 | `hirsel debug anchors TAPE [--unit NAME] [--out DIR]`<!-- doc-ref: planned --> | Replays the unit on a capture build and writes its [anchors](../recording.md#native-fast-forward) to `DIR`. |
 
