@@ -29,7 +29,7 @@ taskset -c "${CPU:?choose one allowed CPU}" ./edit-loop compare "$HIRSEL" full \
 ```
 
 ```bash
-# One pass through all generated programs, without other repositories.
+# One pass through the seven generated peer workloads.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" generated --rounds 1
 
 # Change the tariff used by eight route modules and the entry point.
@@ -37,6 +37,9 @@ taskset -c "$CPU" ./edit-loop compare "$HIRSEL" tariff --workload producer --car
 
 # Change one generic reduction used by 16 sensor layouts.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" windows --workload generic --cargo
+
+# Compare two ways to split 256 arithmetic steps in Hirsel.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" split-report --workload split --mode release
 
 # Five release rounds for one of the paired workloads.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" heap-release \
@@ -64,11 +67,11 @@ HIRSEL_RESIDENT_MAX=0 HIRSEL_RESIDENT_IDLE_MS=100 \
   --compiler "$REPO" --workload compiler --rounds 1
 ```
 
-The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `release`, `dev` or `check`. `--workload` selects a single name from the rows below. Omitting both repository arguments runs the generated programs. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
+The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `release`, `dev` or `check`. `--workload` selects a single name from the rows below. With no workload or repository arguments the runner selects the seven generated peer workloads. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
 
-**Generated programs use fresh inputs by default.** Each workload, mode and round gets its own trial ID, module names, helper names and eight-digit literal. All compilers in that trial share the ID, literal, argument lists and expected answers. The six commands keep the same names. The edit increments the literal by one, and undo restores the original file. This keeps repeated runs from submitting identical source modules and identical edits to a shared compiler cache. Public data structures and the compiler keep their pinned inputs.
+**Generated peer programs use fresh inputs.** Each workload, mode and round gets its own trial ID, module names, helper names and eight-digit literal. All compilers in that trial share the ID, literal, argument lists and expected answers. The six commands keep the same names. The edit increments the literal by one, and undo restores the original file. This keeps repeated runs from submitting identical source modules and identical edits to a shared compiler cache. Public data structures and the compiler keep their pinned inputs.
 
-Each generated trial records `arm.id`, `generated.rate`, the template hashes in `generated.templates_sha256` and the actual file hashes in `inputs_sha256`. The generator replaces each `$` in template paths and source with the trial ID. It derives the initial literal from the first twelve hex digits of the ID as `10000000 + 2 * (value % 45000000)`. A collision within a run gets a new identity. The two values stay eight digits long, and no pair of edits in the run shares a value.
+Each generated peer trial records `arm.id`, `generated.rate`, the template hashes in `generated.templates_sha256` and the actual file hashes in `inputs_sha256`. The generator replaces each `$` in template paths and source with the trial ID. It derives the initial literal from the first twelve hex digits of the ID as `10000000 + 2 * (value % 45000000)`. A collision within a run gets a new identity. The two values stay eight digits long, and no pair of edits in the run shares a value.
 
 With `--cargo`, every paired workload includes a project build. Each trial wraps the same Rust files in a dependency-free 2024 edition crate with its own target directory. An offline lockfile is prepared before timing. The timed commands use one job and Cargo's normal profiles with `cargo build --release`, `cargo build` or `cargo check`. The Hirsel compiler workspace has no peer implementation.
 
@@ -83,6 +86,7 @@ With `--silk`, put [Silk](https://github.com/silk-lang/silk) on `PATH` and keep 
 | `producer` | A shared parcel tariff called directly by eight delivery routes and the entry point. The edit raises the price by one cent per unit |
 | `generic` | A four-sample window, a generic map and a weighted reduction over 16 distinct sensor records. The edit changes one weight in the shared reducer |
 | `heap`, `hashmap`, `btree`, `unionfind`, `dlist`, `radix`, `rbtree`, `rtree`, `skiplist` | All nine data structures in the pinned repository, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
+| `split` | Hirsel only. Run the same 256 steps in eight and sixteen helpers. Requires explicit selection |
 | `compiler` | Hirsel's production compiler and two local dependencies. Add `--compiler PATH` |
 
 The repository paths supply Git objects. They need the public benchmarks commit `49c4c9606b81f23d52507e10edcbda78b29d22c6` and the Hirsel commit `3ee359bca18610de052950159d6cc17b50f50893` respectively. The runner reads committed inputs without editing the checkouts. It creates a three-package workspace for the compiler with its test-only dependencies removed. Setup, locking, Go standard library preparation, result checks and hashing happen outside the timer.
@@ -91,11 +95,17 @@ The `producer` program prices one parcel of size `x`, the argument count. Each r
 
 The `generic` program computes a weighted energy total from 136 channels. Record `FrameN` contains N unsigned 64-bit readings for each N from 1 to 16. Its four ticks start at `x + 4 * (N - 1)`, where `x` is the argument count. At tick `t`, channel `i` from 1 through N reads `(t * (2 * i + 1) + N) % 1024`. Each frame contributes the sum of its squared readings. The four weights are 5, 9, 13 and the trial literal. The edit raises the last weight by one.
 
-For 0, 1, 17 and 129 arguments, the generator pins reference answers at literal values 17 and 18. Both the tariff and the weighted sum vary linearly with that value. Given a reference pair `a, b`, the answer at `r` is `a + (r - 17) * (b - a)`. The other generated programs apply XOR with `r` to a fixed intermediate result. The trial's `probes` contain the exact expected stdout before and after the edit.
+For 0, 1, 17 and 129 arguments, the generator pins reference answers at literal values 17 and 18. Both the tariff and the weighted sum vary linearly with that value. Given a reference pair `a, b`, the answer at `r` is `a + (r - 17) * (b - a)`. The other generated peer programs apply XOR with `r` to a fixed intermediate result. The trial's `probes` contain the exact expected stdout before and after the edit.
 
 Choose **Generic windows · 16 sensor layouts** in the viewer. In each trial's entry file, `forecast` explicitly calls `map_window` and `weighted` for every record type. These names and the record types carry the trial ID as a suffix. All 16 results contribute to stdout. The probe law checks totals independently by advancing one channel at a time.
 
 The 16 source instantiations keep the edit within Hirsel's 32-row limit for named rechecks. The comparison requires all 32 rows to name this trial's `main/weighted$` with reason `body_changed` and cause `OwnInputChanged`. An omitted row fails the edit. The metrics give the same name for multiple instances and omit type arguments. Use the calls in `forecast` to identify the layouts. Native member counts can differ because optimizers may inline or combine calls.
+
+### Split diagnostic
+
+Use `--workload split` to run `split-8` and `split-16` together. The programs use fresh package and helper names. Both start with the argument count XOR 17. The edit changes 17 to 18 in the first helper. Each step computes `((y * 131) ^ salt) % 1000000007` with consecutive salts from 10000 through 10255. Eight helpers each run 32 steps and sixteen each run 16. The runner checks identical answers on 0, 1, 17, 129 and 257 arguments, including after undo. Check mode emits no executable.
+
+The two trials keep `generated.rate` at 17 and record separate template hashes. They stay outside the peer comparisons and reject `--cargo` and `--silk`. In the viewer, choose **256 steps · Both splits** and open **Hirsel stage costs → Inspect individual commands → Back-end work** on a body edit. Compare each command’s IR before and after inlining alongside its back-end CPU. The January 1 budget uses the count before inlining. Shorter helpers may expose more work during inlining even when the incoming count falls.
 
 ## Read the comparison
 
@@ -146,6 +156,25 @@ The wait row can also report **Resident planning** (`resident_plan_ns`) and **In
 **Wait overlap** shows how much of that same wait coincided with the previous request on this resident, which can belong to another package. **Prior service** runs from classification through disconnect. **Flush** follows disconnect. **Settlement** covers observed settlement steps. These intervals can include pauses or a flush with nothing to save. They cannot establish why the client waited. Never add them to the wait or to command cost.
 
 The `client_wait_for_compile` row reports `previous_service_overlap_ns`, `previous_flush_overlap_ns` and `previous_settle_overlap_ns` together when measured. The three disjoint overlaps must fit within the wait. Zero means no observed overlap. Without the triple the overlap is unknown and the line stays hidden, both here and in **Compare runs**.
+
+Expand **Wall breakdown** to see where a single resident command spent its time. The heading identifies the largest part and its share of command wall. The parts add up exactly in nanoseconds, regardless of the stage ranking clock.
+
+- **Wait for offer** measures the whole client wait. Resident planning and work on a previous request can overlap it. Count the wait once.
+- Inside the resident call, **Back end** uses the outer `lowering_codegen` interval or the two outer intervals `lowering_passes` and `codegen`. Other stages also use their outer elapsed times. **Other call time** is the part of the call left after those intervals.
+- **Image write** runs after the call. The viewer subtracts `image_write` from its parent `save` before assigning **Save** to the call. **Other command time** is what remains after dispatch, wait, setup, the entire call and image writing. Neither remainder identifies a cause.
+
+A measured zero stays visible. Checks omit image writing. Artifact hits omit the stages skipped by reuse. Direct commands and reports without a recorded route have no breakdown. A resident command needs all four clocks, intact metrics and one complete set of recognized outer stages. Missing, duplicated or inconsistent intervals leave the breakdown unavailable. The original stage rows remain available independently.
+
+For a matching **first release build** or **body edit**, the January 1 forecast compares that command with the estimate for its own program. The four signed differences add up to measured wall minus forecast.
+
+| Difference | Calculation |
+| --- | --- |
+| Volume vs forecast | Back-end budget for the observed IR and member counts minus the forecast back-end cost |
+| Back-end CPU − budget | Measured back-end CPU minus that observed-volume budget |
+| Back-end wall − CPU | Elapsed back-end time minus its CPU time. This can be negative. |
+| Other wall vs forecast | Wall outside the back end minus the forecast for everything outside the back end |
+
+The viewer stores the January 1 estimates for the nine data structures rounded to the nearest nanosecond. It matches the single-job release run against fixture revision `49c4c9606b81f23d52507e10edcbda78b29d22c6`, both source-file hashes, the original and edited driver hashes, the exact edit and the measured source byte counts. Missing evidence, a different source or inconsistent emitted-member counts leave the forecast hidden. **Back-end CPU** still uses the measured work whenever its own inputs are available.
 
 Read the work counts alongside elapsed wall time to see what ran even when **All members reused** appears.
 
