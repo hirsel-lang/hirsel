@@ -32,6 +32,7 @@ type LaneInput: plain =
 
 type LaneMap: plain + key =
     IntegerMap(op: ir.BinaryOp, ty: ir.Int)
+    | LookupMap(header: u64, high: bool)
     | FloatMap(op: machine.FloatOp, reverse: bool)
     | LimitMap(maximum: bool)
     | ByteOrder(ir.CompareOp)
@@ -2122,7 +2123,19 @@ fn lane_tree(
         if let ir.Read(address: a, ..) = inst {
             let at = held_at(b, s, a)?
             let Ok(found) = map_access(b, s, u, c, g, at) else {
-                return None
+                if float || width != 1 {
+                    return None
+                }
+                let (header, data, x, high) = nibble_lookup(b, s, u, at)?
+                let key = lane_tree(b, s, u, c, g, width, false, x, depth - 1, mut nodes)?
+                let table = lane_tree(b, s, u, c, g, width, false, data, depth - 1, mut nodes)?
+                if list.len(nodes) >= TREE_GROUP_NODES {
+                    return None
+                }
+                let op = LookupMap(header: header, high: high)
+                let read = LaneMath(math: op, left: key, right: table, checked: false)
+                ir.push(mut nodes, LaneNode(value: v, made: read))
+                return Some(list.len(nodes) - 1)
             }
             let mut stream = found
             if stream.width != width && float || stream.offset < 0 {
@@ -3164,6 +3177,77 @@ fn lane_name(op: ir.BinaryOp, ty: ir.Int) -> String {
     }
 }
 
+fn nibble_lookup(b: ir.Body, s: Sums, u: Turned, at: HeldWord) -> Option[(u64, u64, u64, bool)] {
+    if at.root >= SLOT_ROOTS || at.width != 1 || at.signed || at.offset != 0 {
+        return None
+    }
+    let (data, index) = if at.index != PR_NONE {
+        (at.root, at.index)
+    } else {
+        let ir.Binary(
+            op: ir.Add,
+            ty: ir.I64 | ir.U64,
+            left: x,
+            right: y,
+            fail: None,
+            ..,
+        ) = lane_def(b, u, at.root)? else {
+            return None
+        }
+        if made_in(u, ir.value_name(x)) {
+            (ir.value_name(y), ir.value_name(x))
+        } else {
+            (ir.value_name(x), ir.value_name(y))
+        }
+    }
+    if made_in(u, data) {
+        return None
+    }
+    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: None, ..) = lane_def(b, u, index)? else {
+        return None
+    }
+    let x = ir.value_name(l)
+    let y = ir.value_name(r)
+    let source = if op == ir.BitAnd && word_is(words_of(s), y, 15) {
+        x
+    } else if op == ir.BitAnd && word_is(words_of(s), x, 15) {
+        y
+    } else if op == ir.Shr && ty != ir.I8 && word_is(words_of(s), y, 4) {
+        let ir.Read(address: a, ..) = lane_def(b, u, x)? else {
+            return None
+        }
+        let input = held_at(b, s, a)?
+        if input.width != 1 || input.signed {
+            return None
+        }
+        x
+    } else {
+        return None
+    }
+    let mut defs = all_value_defs(b)
+    if defs[data] == PR_NONE {
+        return None
+    }
+    let ir.Read(address: a, ..) = b.insts[defs[data]] else {
+        return None
+    }
+    let table = immutable_literal_ref(b, mut defs, a)?
+    Some((table.literal_root, data, source, op == ir.Shr))
+}
+
+fn lookup_header(nodes: List[LaneNode], data: u64) -> Option[u64] {
+    for node in nodes {
+        if let LaneMath(
+            math: LookupMap(header: header, ..),
+            right: r,
+            ..,
+        ) = node.made && nodes[r].value == data {
+            return Some(header)
+        }
+    }
+    None
+}
+
 fn lane_apply(
     mut w: ir.Body,
     mut g: Front,
@@ -3178,6 +3262,16 @@ fn lane_apply(
         "_f32"
     }
     let name = match math {
+        LookupMap(high: high, ..) => {
+            let mut input = x
+            if high {
+                let four = value_of(front_constant(mut w, mut g, 4))
+                input = lane_op2(mut w, mut g, "shr_i16", [x.lo, x.hi, four])
+            }
+            let mask = lane_table(mut w, mut g, 0x0f0f0f0f0f0f0f0f, 0x0f0f0f0f0f0f0f0f)
+            let key = lane_binary(mut w, mut g, "and", input, mask)
+            return lane_binary(mut w, mut g, "pick_i8", factor, key)
+        }
         IntegerMap(op: op, ty: ty) => {
             if op == ir.Min || op == ir.Max {
                 return fold_binary(mut w, mut g, op, ty, x, factor)
@@ -4387,6 +4481,15 @@ fn vector_prefix(
         for node in nodes {
             let mut pair = factor
             if let HeldLane = node.made {
+                if let Some(header) = lookup_header(nodes, node.value) {
+                    let size = fresh_read(mut w, header, 8, mut g.insts)
+                    let needed = front_constant(mut w, mut g, 16)
+                    front_require(mut w, mut g, needed, size)
+                    pair = lane_pair(mut w)
+                    lane_memory(mut w, mut g, node.value, 0, pair, false)
+                    ir.fill(mut lanes, pairs, pair)
+                    continue
+                }
                 let word = carry(b, s, u, mut g, mut w, node.value)
                 pair = lane_broadcast(mut w, mut g, word, stream.width)
             }
@@ -4397,6 +4500,7 @@ fn vector_prefix(
     }
     match work {
         FoldLanes(..) | CountLanes(..) | MaskLanes(..) | WidthLanes(..) | TreeLanes(..) => {}
+        MapLanes(math: LookupMap(..), ..) => fail("missing literal table input"),
         CountBytePair(first: a, second: d) => {
             let initial = ir.value_name(g.params[1 - c.at])
             let room = front_word(mut w, mut g, ir.Sub, last, count)
@@ -4651,6 +4755,7 @@ fn vector_prefix(
         }
         match work {
             FoldLanes(..) | CountLanes(..) => {}
+            MapLanes(math: LookupMap(..), ..) => fail("missing literal table input"),
             CountBytePair(..) => {
                 let hit = byte_hits(mut w, mut g, x, factor, extra)
                 running[i] = lane_binary(mut w, mut g, "sub_i8", running[i], hit)
