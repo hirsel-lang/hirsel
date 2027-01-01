@@ -13,6 +13,7 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `hirsel-core-toolchain.json` | the installation record | Hirsel |
 | `core-packages/*` | the core and std package images and the Store source archive | Hirsel |
 | `libexec/hirsel/hirsel-read-source` | the bounded Hirsel source archive reader | Hirsel |
+| `libexec/hirsel/hirsel-gpu` | the Hirsel device compiler and shader emitters | Hirsel |
 | `libexec/hirsel/hirsel-read-source.*.pin` | the source reader digest for the program target | Hirsel |
 | `libexec/hirsel/hirsel-check-library` | the confined Hirsel library checker, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/hirsel-check-library.toolchain` | the std and toolchain package sources the library checker and the guest evaluator read | Hirsel |
@@ -136,6 +137,10 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
   {
    "contents": "the bounded Hirsel source archive reader",
    "path": "libexec/hirsel/hirsel-read-source"
+  },
+  {
+   "contents": "the Hirsel device compiler and shader emitters",
+   "path": "libexec/hirsel/hirsel-gpu"
   },
   {
    "contents": "the source reader digest for the program target",

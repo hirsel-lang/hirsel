@@ -375,6 +375,9 @@ def notices(action, bundle=None, target=''):
         return result
 
 
+STALE_NOTICES = 'Stale distribution notices. Run python3 tools/toolchain-dist/hdata.py notices --write'
+
+
 def notice_command(args):
     import difflib
 
@@ -395,7 +398,7 @@ def notice_command(args):
             sys.stdout.writelines(difflib.unified_diff(path.read_text().splitlines(True), markdown.splitlines(True),
                                                        fromfile='committed ' + name, tofile='rendered ' + name))
     if changes and args.action != 'write':
-        print('Stale distribution notices. Run python3 tools/toolchain-dist/hdata.py notices --write', file=sys.stderr)
+        print(STALE_NOTICES, file=sys.stderr)
         return 2
 
 

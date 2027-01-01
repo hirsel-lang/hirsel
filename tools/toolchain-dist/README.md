@@ -227,7 +227,10 @@ A canary checks notices and both exact clean install-and-run results.
 A prerelease or canary builds one native compiler and uses it to assemble
 both Linux prefixes. To offload compilation, run
 `tools/toolchain-dist/build --prepare-linux /absolute/new-directory` in a
-clean checkout of the exact commit on a trusted Linux x86-64 builder. Copy
+clean checkout of the exact commit on a trusted Linux x86-64 builder.
+The builder checks both distribution notices before compiling either host.
+If the tool inventory changed, regenerate the notices with
+`python3 tools/toolchain-dist/hdata.py notices --write` and commit them first. Copy
 the resulting directory with permissions intact. Set
 `HIRSEL_RELEASE_LINUX` to that directory on the signing host. The controller
 checks the commit, target, every file digest and mode before reuse. These
