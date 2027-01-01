@@ -156,10 +156,10 @@ static void early_signal(W dir, Result exe, int sig) {
     close(in[0]);
     close(out[1]);
     assert(waitpid(launcher,&status,0) == launcher && WIFSTOPPED(status));
-    assert(!ptrace(PTRACE_SETOPTIONS,launcher,0,PTRACE_O_TRACEFORK|PTRACE_O_EXITKILL));
+    assert(!ptrace(PTRACE_SETOPTIONS,launcher,0,PTRACE_O_TRACEVFORK|PTRACE_O_EXITKILL));
     assert(!ptrace(PTRACE_CONT,launcher,0,0));
     assert(waitpid(launcher,&status,0) == launcher);
-    assert(status >> 8 == (SIGTRAP | PTRACE_EVENT_FORK << 8));
+    assert(status >> 8 == (SIGTRAP | PTRACE_EVENT_VFORK << 8));
     unsigned long program;
     assert(!ptrace(PTRACE_GETEVENTMSG,launcher,0,&program));
     assert(waitpid(program,&status,__WALL) == (pid_t)program && WIFSTOPPED(status));
