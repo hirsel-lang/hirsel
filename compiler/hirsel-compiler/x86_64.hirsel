@@ -3587,7 +3587,14 @@ fn probe_rsp(mut a: Asm) -> Result[(), EncodeFault] {
     le32(mut a, 0)
 }
 
-type BmiInput = Count | LowBit | AndNot | AndNotSlot(u64) | Factor(u8) | ConstantFactor(u64)
+type BmiInput =
+    Count
+    | LowBit
+    | PermuteBits
+    | AndNot
+    | AndNotSlot(u64)
+    | Factor(u8)
+    | ConstantFactor(u64)
 
 type Bmi {
     start: u64,
@@ -3606,6 +3613,7 @@ fn bmi_opcode(mut a: Asm, input: BmiInput) -> Result[u8, EncodeFault] {
     match input {
         Count => Ok(0xf7),
         LowBit => Ok(0xf3),
+        PermuteBits => Ok(0xf5),
         AndNot | AndNotSlot(_) => Ok(0xf2),
         Factor(r) => {
             if r != machine.RDX {
@@ -3940,8 +3948,179 @@ fn bmi_product(ops: List[machine.Op], j: u64) -> Option[Bmi] {
     ))
 }
 
+fn mask_permutation(
+    p: machine.Plan,
+    ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    limit: u64,
+) -> Option[(Bmi, u8)] {
+    let ops = view p.blocks[i].ops
+    let (low, mut width) = low_bit_sequence(ops, j)?
+    let (mask, bit) = (low.src, low.other)
+    if low.dst != 3 || mask == bit {
+        return None
+    }
+    let mut at = low.end
+    let mut k = next_op(ops, mut at)?
+    let (extract, src, place, test, merged, dst) = if let Some((check, value)) = word_move(ops, k) {
+        let machine.Arith(op: machine.And, dst: r, src: cursor) = ops[next_op(ops, mut at)?] else {
+            return None
+        }
+        let machine.Arith(op: machine.Or, dst: sum, src: old) = ops[next_op(ops, mut at)?] else {
+            return None
+        }
+        if r != check || sum != bit {
+            return None
+        }
+        (false, value, cursor, check, bit, old)
+    } else {
+        let machine.Arith(op: machine.And, dst: check, src: value) = ops[k] else {
+            return None
+        }
+        let (sum, old) = word_move(ops, next_op(ops, mut at)?)?
+        let machine.Arith(op: machine.Or, dst: r, src: cursor) = ops[next_op(ops, mut at)?] else {
+            return None
+        }
+        if check != bit || r != sum {
+            return None
+        }
+        (true, value, cursor, bit, sum, old)
+    }
+    let mut seen = 0u64
+    for r in [mask, src, place, test, merged, dst] {
+        if r >= 16 || seen & reg_bit(r) != 0 {
+            return None
+        }
+        seen = seen | reg_bit(r)
+    }
+    let scratch_regs = reg_bit(test) | reg_bit(merged)
+    if low.dead & ~scratch_regs != 0 {
+        return None
+    }
+    let machine.Test(asked) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let machine.Select(
+        cond: machine.NonZero,
+        dst: out,
+        src: pick,
+    ) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let machine.ShiftImm(
+        op: machine.ShiftLeft,
+        dst: advance,
+        count: 1,
+    ) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if asked != test || out != dst || pick != merged || advance != place {
+        return None
+    }
+    k = next_op(ops, mut at)?
+    if let machine.Extend(dst: d, src: s, width: w, signed: false) = ops[k] {
+        if d != place || s != place {
+            return None
+        }
+        if w < width {
+            width = w
+        }
+        k = next_op(ops, mut at)?
+    }
+    let rest = bmi_low_bit(ops, k)?
+    if rest.dst != 1
+        || rest.src != mask
+        || rest.other != mask
+        || !rest.wide
+        || rest.dead & ~scratch_regs != 0
+        || rest.end > limit {
+        return None
+    }
+    at = rest.end
+    if let Some(last) = next_op(ops, mut at) {
+        let machine.Jump(to: to) = ops[last] else {
+            return None
+        }
+        if to != i + 1 || next_op(ops, mut at) != None {
+            return None
+        }
+    }
+    let last = i + 1
+    if last >= list.len(p.blocks) || only_predecessor(p, scratch, i) != Some(last) {
+        return None
+    }
+    let (pre, target) = loop_predecessor(scratch, i, last, false)?
+    let entry = view p.blocks[pre].ops
+    let init = preceding_op(entry, list.len(entry))?
+    let machine.Jump(to: to) = entry[init] else {
+        return None
+    }
+    if target != last || to != last {
+        return None
+    }
+    let (seed, r) = word_source(p, entry, init, place)?
+    let machine.Imm(dst: start, bits: 1) = entry[seed] else {
+        return None
+    }
+    if start != r {
+        return None
+    }
+    let latch = view p.blocks[last].ops
+    at = 0
+    let machine.Test(held) = latch[next_op(latch, mut at)?] else {
+        return None
+    }
+    let machine.Branch(cond: machine.NonZero, to: body) = latch[next_op(latch, mut at)?] else {
+        return None
+    }
+    if held != mask
+        || body != i
+        || live_at(p, ins, mut scratch.tail, last, at) & (reg_bit(place) | scratch_regs) != 0 {
+        return None
+    }
+    if width != 8 {
+        if width != 1 && width != 2 && width != 4 {
+            return None
+        }
+        let mut entries: List[u64] = []
+        let high = int.U64_MAX << (int.widen(width) * 8)
+        if !clear_before(p, mut entries, pre, init, mask, high) {
+            return None
+        }
+    }
+    Some((
+        Bmi(
+            start: j,
+            end: rest.end,
+            dead: 0,
+            pp: if extract {
+                2
+            } else {
+                3
+            },
+            dst: bit,
+            src: mask,
+            other: src,
+            wide: width == 8,
+            input: PermuteBits,
+        ),
+        dst,
+    ))
+}
+
 // BLSR and BLSI put the result in VEX.vvvv and the opcode extension in ModRM.reg.
 fn bmi_low_bit(ops: List[machine.Op], j: u64) -> Option[Bmi] {
+    let (bits, width) = low_bit_sequence(ops, j)?
+    if width >= 4 {
+        Some(bits)
+    } else {
+        None
+    }
+}
+
+fn low_bit_sequence(ops: List[machine.Op], j: u64) -> Option[(Bmi, u8)] {
     let mut at = past(ops, j + 1)
     if at >= list.len(ops) {
         return None
@@ -4035,14 +4214,15 @@ fn bmi_low_bit(ops: List[machine.Op], j: u64) -> Option[Bmi] {
     if tmp == x || tmp >= 16 || x >= 16 || at >= list.len(ops) {
         return None
     }
-    let mut wide = true
-    if let machine.Extend(dst: d, src: s, width: 4, signed: false) = ops[at] {
-        if d != tmp || s != tmp {
+    let mut width = 8u8
+    if let machine.Extend(dst: d, src: s, width: w, signed: false) = ops[at] {
+        if d != tmp || s != tmp || (w != 4 && (ext != 3 || w != 1 && w != 2)) {
             return None
         }
-        wide = false
+        width = w
         at = past(ops, at + 1)
     }
+    let wide = width == 8
     let mut original = x
     if let Some((d, s)) = word_move(ops, at) && s == x && d != tmp {
         original = d
@@ -4078,7 +4258,7 @@ fn bmi_low_bit(ops: List[machine.Op], j: u64) -> Option[Bmi] {
     } else {
         reg_bit(original)
     }
-    Some(Bmi(
+    let bits = Bmi(
         start: at,
         end: at + 1,
         dead: (reg_bit(tmp) | copied) & ~reg_bit(d),
@@ -4088,7 +4268,8 @@ fn bmi_low_bit(ops: List[machine.Op], j: u64) -> Option[Bmi] {
         other: d,
         wide: wide,
         input: LowBit,
-    ))
+    )
+    Some((bits, width))
 }
 
 // The word that `t` takes the lowest set bit of, without that bit.
@@ -8110,6 +8291,33 @@ fn encode_entry_with(
                                 zero_regs = 0
                                 continue
                             }
+                        }
+                    }
+                    if let machine.Imm(
+                        bits: 0,
+                        ..,
+                    ) = original && heads[i] && j == past(blk.ops, 0) {
+                        if list.is_empty(ins) {
+                            find_live_ins(p, mut ins, mut scratch)
+                        }
+                        let limit = if run_index < list.len(runs) {
+                            order.min(last, int.saturating_sub(runs[run_index].first, first))
+                        } else {
+                            last
+                        }
+                        if let Some(
+                            (bits, dst),
+                        ) = mask_permutation(p, ins, mut scratch, i, j, limit) {
+                            bmi_op(mut a, bits)?
+                            reg_op(mut a, 0x09, bits.dst, dst)?
+                            reg_op(mut a, 0x31, bits.src, bits.src)?
+                            held = None
+                            copied = None
+                            stored = None
+                            resume = bits.end
+                            zero = None
+                            zero_regs = 0
+                            continue
                         }
                     }
                     if let Some(t) = low_bits(p, blk.ops, j) && t.end <= table_at {
