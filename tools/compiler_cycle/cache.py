@@ -389,11 +389,11 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
     if proc.returncode != 0:
         detail = proc.stderr.strip()
         message = f"hirsel self-host stage failed ({proc.returncode}): {detail}"
-        # Only the seed builds C1. From C2 on the checkout's compiler is
-        # running, so bootstrapping a new reader repeats the same failure.
+        # The seed checks the captured decoder in-process even after building C1.
+        # C2 and C3 failures already come from the checkout compiler.
         why = detail.removeprefix("hirsel self-host: ").lower()
         if (proc.returncode in (1, 2)
-                and re.match(r"c[01]\b.*\bfailed\b|failed to parse compiler/", why)
+                and re.match(r"c[01]\b.*\bfailed\b|failed to parse compiler/|std@1 decoder capture:", why)
                 and not re.search(r"reference check refused|undecodable instruction|timed out|out of memory", why)):
             raise _SeedBuildFailed(message)
         raise Refused(message)

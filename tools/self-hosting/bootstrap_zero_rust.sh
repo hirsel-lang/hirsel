@@ -33,6 +33,46 @@ if [[ ${1:-} == --reader ]]; then
             edit "$scratch/compiler/hirsel-compiler/check_core.hirsel" "s/\"$module\" => pinned_digest(/\"$module\" => $pin || pinned_digest(/"
         done
     fi
+    # The seed checks the entire decoder with its own lexer and core before
+    # compiling the reader. Keep its std for that check. Only this disposable
+    # reader needs to recognise both sets of pinned codec and JSON sources.
+    std=${verifiers%/*}
+    if [[ -f $std/variants.hirsel ]] && ! grep -q 'F16 =>' "$std/variants.hirsel"; then
+        cp "$std"/*.hirsel "$std/hirsel.hdata" "$scratch/core/std/"
+        cp -R "$std/json" "$scratch/core/std/"
+        edit "$scratch/core/std/json_schema.hirsel" '/Leaf(Bool) => Atom(1),/,/Leaf(U16 .* => Atom(4),/c\
+        FrozenOctets => Atom(2),\
+        Leaf(s) => if s == description.Bool { Atom(1) } else if s == description.Char || s == description.Octets { Atom(2) } else if s == description.Str { Atom(13) } else if s == description.U8 { Atom(3) } else { Atom(4) },'
+        edit "$scratch/core/std/variants.hirsel" '/Leaf(s) => match s {/,/^        },/c\
+        Leaf(s) => if s == description.Bool { "bool scalar" } else { "scalar" },'
+        # Old std cannot read a half. Refuse such data in the reader.
+        guest=$scratch/compiler/hirsel-guest-eval
+        edit "$guest/validate_core.hirsel" '/let Ok(x) = float.parse16(text)/,/Some(int.widen(float.to_bits16(v)))/c\
+            None'
+        edit "$guest/plan.hirsel" '/(Leaf(F16), Spelled(s)) => {/,/Bits(int.widen(float.to_bits16(x)))/c\
+        (Leaf(F16), Spelled(_)) => { return Error(bad(r))'
+        compiler=$scratch/compiler/hirsel-compiler
+        {
+            echo 'fn reader_std(text: Bytes, spans: List[(u64, u64)], name: String) -> bool {'
+            for module in codec json; do
+                i=0
+                echo "    if name == \"$module\" {"
+                while read -r file; do
+                    src=$std/$file
+                    words=$(shasum -a 256 "$src" | cut -d' ' -f1 | sed -E 's/([0-9a-f]{8})/0x\1,/g')
+                    echo "        if list.len(spans) <= $i || !pinned_digest(text, spans[$i].0, spans[$i].1, $(wc -c <"$src"), [$words]) { return false }"
+                    i=$((i + 1))
+                done < <(sed -n "s/^ *(\"\([^\"]*\)\", \"$module\"),.*/\1/p" "$std/hirsel.hdata")
+                ((i > 0)) || exit 1
+                echo "        return list.len(spans) == $i"
+                echo '    }'
+            done
+            echo '    false'
+            echo '}'
+        } >>"$compiler/check_wire.hirsel"
+        edit "$compiler/check_derive.hirsel" '/^fn standard_module(/a\
+    if !carried && reader_std(source, spans, name) { return true }'
+    fi
     # The seed builds these helpers against its own std.app.Fact. They do
     # not use the App archive codec, whose record layout belongs to the
     # checkout's std. Restore the complete source package for the reader.
