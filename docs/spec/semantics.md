@@ -93,6 +93,11 @@ the numeric operand when exactly one operand is NaN and the canonical NaN when b
 
 #### Rounding narrow results
 
+The Apple Silicon target can use FEAT_FP16 for binary16 arithmetic and
+comparisons. Baseline AArch64 Linux uses half conversions and wider
+arithmetic. The x86-64-v3 target can use F16C conversions. The same
+rounding points and canonical NaN apply to all three paths.
+
 The following explains why the wider intermediates used by the native
 implementation give one rounding. Let p count the leading bit as well as the
 fraction. For `f16` and OFP8 the working precision is 24, and for `bf16` it
