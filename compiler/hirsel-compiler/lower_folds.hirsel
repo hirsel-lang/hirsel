@@ -216,24 +216,14 @@ fn fold_read(
     fold_load(mut tree, stream, at.signed)
 }
 
-fn fold_magnitude_input(
+fn fold_absolute(
     b: ir.Body,
     s: Sums,
     u: Turned,
-    c: Counted,
-    g: Front,
-    output: WidthResult,
-    ty: ir.Int,
-    mut tree: FoldTree,
-) -> Option[u64] {
-    if ty != ir.I8 && ty != ir.I16 || output.low > 0 || output.high != rw_si(greatest(ty)) {
-        return None
-    }
-    let k = def_in(u, output.root)
-    if k == PR_NONE || !machine.inline_select(b, k) {
-        return None
-    }
-    let (test, neg, raw, _) = select_picked(b, k)
+    test: ir.ValueId,
+    neg: ir.ValueId,
+    raw: ir.ValueId,
+) -> Option[ir.ValueId] {
     let ir.Compare(
         op: ir.Lt,
         ty: ir.I32,
@@ -259,6 +249,129 @@ fn fold_magnitude_input(
         || !word_is(words_of(s), ir.value_name(zero), 0) {
         return None
     }
+    Some(x)
+}
+
+fn fold_field(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    v: ir.ValueId,
+    want: ir.BinaryOp,
+    n: u64,
+) -> Option[ir.ValueId] {
+    let ir.Binary(
+        op: op,
+        left: x,
+        right: y,
+        ty: ty,
+        fail: None,
+        ..,
+    ) = lane_def(b, u, ir.value_name(v))? else {
+        return None
+    }
+    if op != want || rw_width(ty) < 32 || !word_is(words_of(s), ir.value_name(y), n) {
+        return None
+    }
+    Some(x)
+}
+
+fn fold_half_swap(b: ir.Body, s: Sums, u: Turned, v: u64) -> Option[ir.AddressId] {
+    let ir.Binary(
+        op: ir.BitOr,
+        ty: ty,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = lane_def(b, u, v)? else {
+        return None
+    }
+    if rw_width(ty) < 32 {
+        return None
+    }
+    for (a, d) in [(l, r), (r, l)] {
+        if let (
+            Some(x),
+            Some(y),
+        ) = (
+            fold_field(b, s, u, a, ir.Shr, 8),
+            fold_field(b, s, u, d, ir.Shl, 8),
+        ) && fold_field(b, s, u, y, ir.BitAnd, 255) == Some(x) {
+            let ir.Read(address: address, ..) = lane_def(b, u, ir.value_name(x))? else {
+                return None
+            }
+            let at = held_at(b, s, address)?
+            if at.width == 2 && !at.signed {
+                return Some(address)
+            }
+        }
+    }
+    None
+}
+
+fn fold_distance(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    raw: ir.ValueId,
+    mut tree: FoldTree,
+) -> Option[u64] {
+    let ir.Binary(
+        op: ir.Sub,
+        left: l,
+        right: r,
+        ty: ir.I32 | ir.U64 | ir.I64,
+        fail: None,
+        ..,
+    ) = lane_def(b, u, ir.value_name(raw))? else {
+        return None
+    }
+    let mut ids: List[u64] = []
+    for value in [ir.value_name(l), ir.value_name(r)] {
+        let id = if let ir.Read(address: a, ..) = lane_def(b, u, value)? {
+            fold_read(b, s, u, c, g, a, mut tree)?
+        } else {
+            let a = fold_half_swap(b, s, u, value)?
+            let input = fold_read(b, s, u, c, g, a, mut tree)?
+            if tree.nodes[input].ty != ir.U16 {
+                return None
+            }
+            fold_node(mut tree, ir.U16, FoldSwap(input))
+        }
+        ir.push(mut ids, id)
+    }
+    let ty = tree.nodes[ids[0]].ty
+    if tree.nodes[ids[1]].ty != ty || rw_width(ty) > 16 {
+        return None
+    }
+    let lo = fold_node(mut tree, ty, FoldOp(ir.Min, ids[0], ids[1]))
+    let hi = fold_node(mut tree, ty, FoldOp(ir.Max, ids[0], ids[1]))
+    let result = fold_kind(rw_width(ty) / 8, false)
+    Some(fold_node(mut tree, result, FoldOp(ir.Sub, hi, lo)))
+}
+
+fn fold_magnitude_input(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    output: WidthResult,
+    ty: ir.Int,
+    mut tree: FoldTree,
+) -> Option[u64] {
+    if ty != ir.I8 && ty != ir.I16 || output.low > 0 || output.high != rw_si(greatest(ty)) {
+        return None
+    }
+    let k = def_in(u, output.root)
+    if k == PR_NONE || !machine.inline_select(b, k) {
+        return None
+    }
+    let (test, neg, raw, _) = select_picked(b, k)
+    let x = fold_absolute(b, s, u, test, neg, raw)?
     let ir.Read(address: address, ..) = lane_def(b, u, ir.value_name(x))? else {
         return None
     }
@@ -420,14 +533,29 @@ fn fold_expr(
         return Some(fold_node(mut tree, ty, FoldWord(v)))
     }
     let inst = lane_def(b, u, v)?
-    if let ir.Call(
-        ..,
-    ) = inst && !list.is_empty(tree.picks) && machine.inline_select(b, def_in(u, v)) {
+    if let ir.Call(..) = inst && machine.inline_select(b, def_in(u, v)) {
         let (cond, yes, no, _) = select_picked(b, def_in(u, v))
-        let mask = fold_condition(b, s, u, c, g, ir.value_name(cond), true, depth - 1, mut tree)?
-        let x = fold_expr(b, s, u, c, g, ir.value_name(yes), ty, depth - 1, mut tree)?
-        let y = fold_expr(b, s, u, c, g, ir.value_name(no), ty, depth - 1, mut tree)?
-        return Some(fold_pick(mut tree, ty, mask, x, y))
+        if let Some(raw) = fold_absolute(b, s, u, cond, yes, no) {
+            if let Some(distance) = fold_distance(b, s, u, c, g, raw, mut tree) {
+                return Some(fold_resize(mut tree, distance, ty))
+            }
+        }
+        if !list.is_empty(tree.picks) {
+            let mask = fold_condition(
+                b,
+                s,
+                u,
+                c,
+                g,
+                ir.value_name(cond),
+                true,
+                depth - 1,
+                mut tree,
+            )?
+            let x = fold_expr(b, s, u, c, g, ir.value_name(yes), ty, depth - 1, mut tree)?
+            let y = fold_expr(b, s, u, c, g, ir.value_name(no), ty, depth - 1, mut tree)?
+            return Some(fold_pick(mut tree, ty, mask, x, y))
+        }
     }
     if let ir.Read(address: a, ..) = inst {
         let node = fold_read(b, s, u, c, g, a, mut tree)?
@@ -723,7 +851,7 @@ fn fold_choices(
         }
         left -= 1
         let mut miss = no
-        let mask = if let Some((x, lo, span, bit, _, mid, rest)) = paired_intervals(b, t) {
+        let mut mask = if let Some((x, lo, span, bit, _, mid, rest)) = paired_intervals(b, t) {
             if left == 0
                 || !q.inside[lane_target(b, mid)]
                 || sure_edge(b, u, settled, lane_target(b, mid)) != None {
@@ -739,7 +867,7 @@ fn fold_choices(
             let shifted = fold_node(mut tree, ir.U64, FoldOp(ir.Sub, folded, base))
             fold_node(mut tree, ir.I64, FoldCompare(ir.Lt, false, shifted, last))
         } else {
-            fold_condition(b, s, u, c, g, ir.value_name(v), true, TREE_DEPTH, mut tree)?
+            PR_NONE
         }
         let (join, a) = fold_arm(b, q, u, settled, yes, PR_NONE)?
         let (other, d) = fold_arm(b, q, u, settled, miss, PR_NONE)?
@@ -747,6 +875,15 @@ fn fold_choices(
             return None
         }
         let name = ir.value_name(ir.param(b, join, 0))
+        if mask == PR_NONE {
+            if let Some(raw) = fold_absolute(b, s, u, v, value_of(a), value_of(d)) {
+                let result = fold_distance(b, s, u, c, g, raw, mut tree)?
+                ir.push(mut tree.picks, (name, result))
+                t = join
+                continue
+            }
+            mask = fold_condition(b, s, u, c, g, ir.value_name(v), true, TREE_DEPTH, mut tree)?
+        }
         if miss == no && branches > 1 {
             let mut update = false
             for pos in 0u64 .. list.len(g.params) {
