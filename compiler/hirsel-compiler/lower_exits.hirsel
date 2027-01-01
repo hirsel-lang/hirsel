@@ -891,3 +891,189 @@ fn guard_product(
     )
     ir.push(mut w.raises, 0)
 }
+
+fn search_arithmetic(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    v: u64,
+    ty: ir.Int,
+    bits: u64,
+    depth: u64,
+    mut tree: FoldTree,
+) -> Option[(u64, u64, u64)] {
+    if depth == 0 || bits == 0 || list.len(tree.nodes) > TREE_GROUP_NODES {
+        return None
+    }
+    let inst = lane_def(b, u, v)?
+    if let ir.Read(address: a, ..) = inst {
+        let x = fold_read(b, s, u, c, g, a, mut tree)?
+        if tree.nodes[x].ty != ty {
+            return None
+        }
+        return Some((x, x, bits))
+    }
+    let ir.Binary(op: op, ty: kind, left: l, right: r, ..) = inst else {
+        return None
+    }
+    if kind != ty || op != ir.Mul && op != ir.Add {
+        return None
+    }
+    let room = if op == ir.Add {
+        bits - 1
+    } else {
+        bits / 2
+    }
+    let (
+        a,
+        x,
+        m,
+    ) = search_arithmetic(b, s, u, c, g, ir.value_name(l), ty, room, depth - 1, mut tree)?
+    let (
+        d,
+        y,
+        n,
+    ) = search_arithmetic(b, s, u, c, g, ir.value_name(r), ty, room, depth - 1, mut tree)?
+    ir.push(mut tree.proofs, v)
+    let result = fold_node(mut tree, ty, FoldOp(op, a, d))
+    let inputs = fold_node(mut tree, ty, FoldOp(ir.BitOr, x, y))
+    Some((result, inputs, order.min(m, n)))
+}
+
+fn search_condition(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    test: u64,
+    hit: bool,
+    checks: List[u64],
+    mut tree: FoldTree,
+) -> Option[u64] {
+    if list.is_empty(checks) {
+        return fold_condition(b, s, u, c, g, test, hit, TREE_DEPTH, mut tree)
+    }
+    let mut trial = clone(tree)
+    if let Some(mask) = fold_condition(b, s, u, c, g, test, hit, TREE_DEPTH, mut trial) {
+        let mut complete = true
+        for check in checks {
+            complete = complete && listed_in(trial.proofs, check)
+        }
+        if complete {
+            tree = take trial
+            return Some(mask)
+        }
+    }
+    let (op, ty, l, r, float) = lane_comparison(b, s, u, test)?
+    if float || rw_signed(ty) {
+        return None
+    }
+    let (value, limit) = if steady(b, s, u, g, r, LOOP_DEPTH) {
+        (l, r)
+    } else if steady(b, s, u, g, l, LOOP_DEPTH) && (op == ir.Eq || op == ir.Ne) {
+        (r, l)
+    } else {
+        return None
+    }
+    let (
+        root,
+        inputs,
+        bits,
+    ) = search_arithmetic(b, s, u, c, g, value, ty, rw_width(ty), TREE_DEPTH, mut tree)?
+    if bits == rw_width(ty) {
+        return None
+    }
+    let threshold = fold_node(mut tree, ty, FoldWord(limit))
+    let (
+        mask,
+        taken,
+    ) = if let FoldOp(
+        ir.Mul,
+        x,
+        y,
+    ) = tree.nodes[root].atom && (op == ir.Eq || op == ir.Ne) && word_is(words_of(s), limit, 1) {
+        let a = fold_node(mut tree, ty, FoldCompare(ir.Eq, false, x, threshold))
+        let d = fold_node(mut tree, ty, FoldCompare(ir.Eq, false, y, threshold))
+        (fold_node(mut tree, ty, FoldOp(ir.BitAnd, a, d)), hit == (op == ir.Eq))
+    } else {
+        (fold_node(mut tree, ty, FoldCompare(op, false, root, threshold)), hit)
+    }
+    let high = fold_node(mut tree, ty, FoldBits(PK_ONES << bits))
+    let excess = fold_node(mut tree, ty, FoldOp(ir.BitAnd, inputs, high))
+    let zero = fold_node(mut tree, ty, FoldBits(0))
+    let risk = fold_node(mut tree, ty, FoldCompare(ir.Ne, false, excess, zero))
+    let matched = if taken {
+        mask
+    } else {
+        let ones = fold_node(mut tree, ty, FoldBits(PK_ONES))
+        fold_node(mut tree, ty, FoldOp(ir.BitXor, mask, ones))
+    }
+    Some(fold_node(mut tree, ty, FoldOp(ir.BitOr, risk, matched)))
+}
+
+fn search_checked(b: ir.Body, t: u64, settled: List[Option[bool]]) -> bool {
+    for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        if let ir.Binary(
+            op: ir.Add | ir.Mul,
+            ty: ty,
+            fail: Some(_),
+            ..,
+        ) = b.insts[k] && !rw_signed(ty) && settled[k] == None {
+            return true
+        }
+    }
+    false
+}
+
+fn search_past_checks(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    walked: List[bool],
+    settled: List[Option[bool]],
+    stopped: u64,
+) -> Option[(u64, List[bool])] {
+    let mut path = clone(walked)
+    let mut at = stopped
+    for _ in q.blocks {
+        if let Some(edge) = sure_edge(b, u, settled, at) {
+            at = int.widen(b.edges[edge].target.id)
+        } else if let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[at].term {
+            if let Some(
+                ir.Compare(op: ir.Lt, ty: ir.U64, left: index, ..),
+            ) = lane_def(
+                b,
+                u,
+                ir.value_name(v),
+            ) && ir.value_name(index) == c.count && !q.inside[lane_target(b, no)] {
+                at = lane_target(b, yes)
+            } else {
+                break
+            }
+        } else {
+            return None
+        }
+        if !q.inside[at] || path[at] {
+            return None
+        }
+        path[at] = true
+    }
+    Some((at, take path))
+}
+
+fn search_bytes(nodes: List[FoldNode]) -> bool {
+    for node in nodes {
+        if node.ty != ir.U8 {
+            return false
+        }
+        if let FoldLoad(_) | FoldBits(_) | FoldWord(_) | FoldCompare(..) | FoldOp(..) = node.atom {
+            continue
+        }
+        return false
+    }
+    true
+}
