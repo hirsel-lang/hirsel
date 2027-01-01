@@ -3130,6 +3130,75 @@ fn read_body(
     )
 }
 
+type NumberedName: plain = Unnumbered | RecordType(u32) | SumType(u32) | CalledFunction(u32)
+
+type ProofNumbers {
+    names: List[NumberedName],
+    pool: List[u32],
+    uses: List[(u32, Option[bool])]
+}
+
+// Only names resolved against this round's declarations are shared. Composite
+// types can refer to earlier rows of this body or to positions in its source.
+fn number_pool(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    idx: RevIndex,
+    i: u64,
+    strings: List[(u64, String)],
+    names: ProofNames,
+    data: Bytes,
+    mut pos: u64,
+    mut numbers: ProofNumbers,
+) -> bool {
+    let mut ok = true
+    let n = rd_count(data, mut pos, mut ok)
+    ir.clear(mut numbers.pool)
+    list.reserve(mut numbers.pool, n)
+    for _ in 0u64 .. n {
+        let tag = par_rd_u8(data, mut pos, mut ok)
+        if tag == PACKED_RECORD || tag == PACKED_SUM {
+            let slot: u64 = int.widen(front_id(strings, names, data, mut pos, mut ok))
+            if !ok {
+                return false
+            }
+            let record = tag == PACKED_RECORD
+            let id = match numbers.names[slot] {
+                RecordType(t) if record && !c.item.tracing => t,
+                SumType(t) if !record && !c.item.tracing => t,
+                Unnumbered | RecordType(..) | SumType(..) | CalledFunction(..) => {
+                    if record {
+                        let Some(r) = name_index(idx.rec_by_name, strings[slot].1) else {
+                            return false
+                        }
+                        let t = intern(mut c, types.RecordOf(r))
+                        numbers.names[slot] = RecordType(t)
+                        t
+                    } else {
+                        let Some(s) = name_index(idx.sum_by_name, strings[slot].1) else {
+                            return false
+                        }
+                        let t = intern(mut c, types.SumOf(s))
+                        numbers.names[slot] = SumType(t)
+                        t
+                    }
+                },
+            }
+            ir.push(mut numbers.pool, id)
+        } else {
+            let saved = unpack_structural_type(tag, strings, names, data, mut pos, mut ok)
+            if !ok {
+                return false
+            }
+            let Some(take row) = restore_type(m, idx, i, numbers.pool, saved) else {
+                return false
+            }
+            ir.push(mut numbers.pool, intern(mut c, row))
+        }
+    }
+    ok
+}
+
 // Copies, types and literals must be numbered at the original point in body
 // order. Leave expressions, patterns, locals and argument columns packed.
 fn number_unread_inputs(
@@ -3138,6 +3207,7 @@ fn number_unread_inputs(
     idx: RevIndex,
     r: Recording,
     i: u64,
+    mut numbers: ProofNumbers,
 ) -> bool {
     let cp = view r.previous
     let row = view cp.proofs[int.widen(r.rows[i])]
@@ -3162,7 +3232,8 @@ fn number_unread_inputs(
     let mut pos = 0u64
     let mut ok = true
     let front = read_front(cp.strings, data, mut pos, mut ok, true, false)
-    if !ok || pos >= list.len(data) {
+    if !ok || pos >= list.len(data)
+        || !number_pool(m, mut c, idx, i, cp.strings, front.names, data, mut pos, mut numbers) {
         return false
     }
     // The ordered schedule includes the template, arguments and parent
@@ -3170,16 +3241,15 @@ fn number_unread_inputs(
     // request here. Its types and literals still take their original places.
     let visit = row.asks && !(r.names == Ordered && certified(r, i))
     if visit || row.quiet[2] != 0 || external && row.asks {
-        let asks = unpack_asks(cp.strings, front.names, data, mut pos, mut ok)
+        let (take reqs, take visits) = unpack_requests(cp.strings, front.names, data, mut pos, mut ok)
         let ends = external && row.quiet[2] == 0
         if !ok || ends != (pos == list.len(data)) || pos > list.len(data) {
             return false
         }
-        let (take remapped, missing) = intern_pool(m, mut c, idx, i, asks.type_pool)
         let first = token_of(m, m.functions[i].body)
         if visit {
             enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
-            let ready = replay_visit(m, mut c, idx, first, remapped, asks.generic_reqs, asks.visits)
+            let ready = replay_visit(m, mut c, idx, first, numbers.pool, reqs, visits)
             leave_items(mut c)
             let Ok(Some(true)) = ready else {
                 return false
@@ -3211,33 +3281,86 @@ fn number_unread_inputs(
             c.unread.encoded -= list.len(statics)
             c.unread.count -= count
         }
-        return !missing
-            && number_callables(
-                m,
-                mut c,
-                idx,
-                i,
-                row.quiet,
-                cp.strings,
-                front.names,
-                data,
-                remapped,
-            )
-    }
-    let pool = unpack_pool(cp.strings, front.names, data, mut pos, mut ok)
-    if !ok
-        || (
-            if external {
-                pos != list.len(data)
-            } else {
-                pos >= list.len(data)
-            }
-        ) {
+    } else if (pos == list.len(data)) != external || pos > list.len(data) {
         return false
     }
-    let (take remapped, missing) = intern_pool(m, mut c, idx, i, pool)
-    !missing
-        && number_callables(m, mut c, idx, i, row.quiet, cp.strings, front.names, data, remapped)
+    number_callables(m, mut c, idx, i, row.quiet, cp.strings, front.names, data, mut numbers)
+}
+
+fn numbered_function(
+    idx: RevIndex,
+    strings: List[(u64, String)],
+    mut names: List[NumberedName],
+    id: u32,
+) -> Option[u32] {
+    let slot: u64 = int.widen(id)
+    if let CalledFunction(f) = names[slot] {
+        return Some(f)
+    }
+    let f = name_index(idx.fn_by_name, strings[slot].1)?
+    names[slot] = CalledFunction(f)
+    Some(f)
+}
+
+fn number_waits(
+    mut c: Ctx,
+    idx: RevIndex,
+    i: u64,
+    root: source.syntax.ExprId,
+    strings: List[(u64, String)],
+    names: ProofNames,
+    data: Bytes,
+    start: u64,
+    mut numbers: ProofNumbers,
+) -> bool {
+    let mut pos = start
+    let mut ok = true
+    let n = rd_count(data, mut pos, mut ok)
+    if n == 0 {
+        if !ok || pos != list.len(data) {
+            return false
+        }
+        if c.waits.collect {
+            unread_waits(mut c.waits, c.unread, root, i)
+        }
+        return true
+    }
+    let functions = ir.narrow::[u64, u32](list.len(idx.fn_names))
+    let tasks = functions + ir.narrow::[u64, u32](list.len(idx.rec_names))
+    let seed = par_rd_bool(data, mut pos, mut ok)
+    ir.clear(mut numbers.uses)
+    for _ in 1u64 .. n {
+        let (slot, observed) = read_wait_use(strings, names, data, mut pos, mut ok)
+        if !ok {
+            return false
+        }
+        if !c.waits.collect {
+            continue
+        }
+        let target = match slot {
+            CalledSlot(id) => numbered_function(idx, strings, mut numbers.names, id),
+            FinalizedSlot(id) => match name_index(idx.rec_by_name, strings[int.widen(id)].1) {
+                Some(r) => Some(functions + r),
+                None => None,
+            },
+            CleanupSlot => Some(tasks),
+        }
+        let Some(row) = target else {
+            return false
+        }
+        ir.push(mut numbers.uses, (row, observed))
+    }
+    ok && pos == list.len(data)
+        && (!c.waits.collect || restore_wait_rows(
+            mut c.waits,
+            i,
+            functions,
+            tasks,
+            true,
+            seed,
+            numbers.uses,
+            scoped fn(t: u32) -> Option[u32] { Some(t) },
+        ))
 }
 
 // The numbering and reachability passes see every callable. Read their sites,
@@ -3251,7 +3374,7 @@ fn number_callables(
     strings: List[(u64, String)],
     names: ProofNames,
     data: Bytes,
-    remapped: List[u32],
+    mut numbers: ProofNumbers,
 ) -> bool {
     if quiet[4] & CALLABLE_SITES == 0 {
         return true
@@ -3282,7 +3405,7 @@ fn number_callables(
     }
     let base = list.len(c.item.local_ty) - list.len(locals)
     for j in 0u64 .. list.len(locals) {
-        c.item.local_ty[base + j] = remap_saved_type(remapped, locals[j])
+        c.item.local_ty[base + j] = remap_saved_type(numbers.pool, locals[j])
         c.item.local_binding[base + j] = flagged_binding(flags[j])
         c.item.local_view[base + j] = flags[j] & LOCAL_VIEW != 0
         if flags[j] & LOCAL_VIEW_LITERAL != 0 {
@@ -3327,31 +3450,23 @@ fn number_callables(
             || nodes.exprs[int.widen(sl.body_ord)] == NONE {
             return false
         }
-        restore_lifted(mut c, sl, remapped, nodes, base)
+        restore_lifted(mut c, sl, numbers.pool, nodes, base)
     }
     for _ in 0u64 .. rd_count(data, mut pos, mut ok) {
-        let name = rd_name(strings, names, data, mut pos, mut ok)
+        let slot = front_id(strings, names, data, mut pos, mut ok)
         let ty = rd_row(data, mut pos, mut ok)
-        let Some(id) = name_index(idx.fn_by_name, name) else {
-            return false
-        }
         if !ok {
             return false
         }
-        ir.push(mut c.item.called, (id, remap_saved_type(remapped, ty)))
+        let Some(id) = numbered_function(idx, strings, mut numbers.names, slot) else {
+            return false
+        }
+        ir.push(mut c.item.called, (id, remap_saved_type(numbers.pool, ty)))
     }
     let first_use = rd_row(data, mut pos, mut ok)
     let boxed = par_rd_bool(data, mut pos, mut ok)
-    let waits = unpack_waits(strings, names, data, mut pos, mut ok)
-    if !ok || pos != list.len(data) {
+    if !ok || !number_waits(mut c, idx, i, root, strings, names, data, pos, mut numbers) {
         return false
-    }
-    if c.waits.collect {
-        if let OrdinaryCalls = view waits {
-            unread_waits(mut c.waits, c.unread, root, i)
-        } else if !restore_waits(mut c.waits, i, idx, waits, true) {
-            return false
-        }
     }
     if first_use != NONE && c.item.prelude_resource == NONE {
         if int.widen::[u32, u64](nodes.first_token) + int.widen(first_use) >= list.len(m.tokens) {
@@ -3397,7 +3512,7 @@ fn number_callables(
                 ir.narrow(k)
             },
             RawTarget(raw) if selection => raw,
-            TypeTarget(t) if selection => remap_saved_type(remapped, t),
+            TypeTarget(t) if selection => remap_saved_type(numbers.pool, t),
             LocalTarget(off) if selection => ir.narrow(base + int.widen(off)),
             ConstantTarget(name) if selection => {
                 let Some(id) = name_index(idx.const_by_name, name) else {
@@ -3420,7 +3535,7 @@ fn number_callables(
                 | check.RecordTarget(..) => return false,
         }
         c.item.kind[at] = e.kind
-        c.item.types[at] = remap_saved_type(remapped, e.ty)
+        c.item.types[at] = remap_saved_type(numbers.pool, e.ty)
         c.item.target[at] = id
         c.item.constant[at] = e.constant
         c.item.bits[at] = if e.is_static_bits {
