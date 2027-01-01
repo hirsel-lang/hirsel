@@ -227,6 +227,7 @@ fn retain_one_each(
     let mut blk_insts: List[List[ir.Inst]] = []
     let mut blk_origins: List[List[ir.Origin]] = []
     let mut any = false
+    let mut defs = HdrValueDefs(count: [], blk: [], inst: [])
     for q in loops {
         if !natural_loop(f, q) || !innermost_loop(f, q.head, q.blocks) {
             continue
@@ -282,7 +283,7 @@ fn retain_one_each(
                 again = again || pair == (q.head, x)
             }
             if !again {
-                if let Some(grows) = retain_fits(b, s, q, x) {
+                if let Some(grows) = retain_fits(b, f, s, q, x, mut defs) {
                     if list.is_empty(makers) {
                         makers = made_at(b)
                     }
@@ -450,9 +451,42 @@ fn retain_candidates(b: ir.Body, f: PrFlow, s: Sums, q: Turning, u: Turned) -> O
     Some(out)
 }
 
+// A list handle that already existed when a fresh header was allocated cannot
+// name that header, even if a join lost the handle's original home.
+fn earlier_list_read(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    ptr: u64,
+    a: ir.AddressId,
+    mut defs: HdrValueDefs,
+) -> bool {
+    let Some(at) = held_at(b, s, a) else {
+        return false
+    }
+    if at.root == ptr || !own_word(s, at) || at.width != 8 || at.offset % 8 != 0 {
+        return false
+    }
+    if list.is_empty(defs.count) {
+        defs = hdr_value_defs(b)
+    }
+    let k = defs.inst[ptr]
+    defs.count[ptr] == 1
+        && k < list.len(b.insts)
+        && made_header(b, k)
+        && hdr_val_dominates_inst(f.split, f, defs, value_of(at.root), defs.blk[ptr], k)
+}
+
 // Whether every access a loop makes to the list at `ptr` can use its retained words, and
 // whether the loop grows it.
-fn retain_fits(b: ir.Body, s: Sums, q: Turning, ptr: u64) -> Option[bool] {
+fn retain_fits(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    q: Turning,
+    ptr: u64,
+    mut defs: HdrValueDefs,
+) -> Option[bool] {
     let mut has_reserve = false
     let mut has_store = false
     let mut has_read = false
@@ -469,7 +503,8 @@ fn retain_fits(b: ir.Body, s: Sums, q: Turning, ptr: u64) -> Option[bool] {
                 ir.Read(result: r, address: a) => {
                     if retain_header_field(b, s, ptr, a) != None {
                         has_read = true
-                    } else if meets_header(b, s, ptr, a, ir.value_name(r)) {
+                    } else if meets_header(b, s, ptr, a, ir.value_name(r))
+                        && !earlier_list_read(b, f, s, ptr, a, mut defs) {
                         return None
                     }
                 }
@@ -1234,6 +1269,28 @@ fn without_two(mut w: ir.Body, r: ir.Range, i: u64, j: u64) -> ir.Range {
     pk_pool(mut w, kept)
 }
 
+// An immediate store of the appended value can use the old length directly as
+// an index. Advance the length after that store unless it supplies the value.
+fn first_slot_store(w: ir.Body, t: u64, slot: u64, next: ir.ValueId) -> u64 {
+    let span = w.blocks[t].insts
+    let start: u64 = int.widen(span.start)
+    let mut i = start
+    if i < ir.end(span) {
+        if let ir.Place(address: a, fail: None) = w.insts[i] && bare_word(w, slot, a) == Some(0) {
+            i += 1
+        }
+    }
+    if i < ir.end(span) {
+        if let ir.Store(
+            address: a,
+            value: v,
+        ) = w.insts[i] && v != next && bare_word(w, slot, a) == Some(0) {
+            return i - start + 1
+        }
+    }
+    0
+}
+
 // Where a list with room and one just grown meet, both have the same slot and new length past
 // the same old length. Each is made once there, so the access can compute its own address and
 // the way with room does nothing.
@@ -1248,9 +1305,9 @@ fn join_growth(mut w: ir.Body, mut to: List[u64]) {
             def[ir.value_name(r)] = i
         }
     }
-    let mut heads: List[List[ir.Inst]] = ir.empty_list()
+    let mut heads: List[(List[ir.Inst], u64)] = ir.empty_list()
     for _ in w.blocks {
-        ir.push(mut heads, ir.empty_list())
+        ir.push(mut heads, (ir.empty_list(), 0))
     }
     let mut any = false
     for t in f.order {
@@ -1259,7 +1316,7 @@ fn join_growth(mut w: ir.Body, mut to: List[u64]) {
         }
         let grown: u64 = int.widen(e.id)
         let j: u64 = int.widen(w.edges[grown].target.id)
-        if list.len(f.preds[j]) != 2 || f.exc[j] || !list.is_empty(heads[j]) {
+        if list.len(f.preds[j]) != 2 || f.exc[j] || !list.is_empty(heads[j].0) {
             continue
         }
         let Some(g) = grown_in(w, def, t) else {
@@ -1307,7 +1364,8 @@ fn join_growth(mut w: ir.Body, mut to: List[u64]) {
             let passed = without_two(mut w, args, at, next)
             w.edges[x].args = passed
         }
-        heads[j] = take is
+        let prefix = first_slot_store(w, j, ir.value_name(w.pool[first + at]), w.pool[first + next])
+        heads[j] = (take is, prefix)
         any = true
     }
     if !any {
@@ -1317,11 +1375,19 @@ fn join_growth(mut w: ir.Body, mut to: List[u64]) {
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts) + 8)
     for t in 0u64 .. list.len(w.blocks) {
         let start = list.len(insts)
-        for inst in heads[t] {
-            ir.push(mut insts, inst)
+        let first: u64 = int.widen(w.blocks[t].insts.start)
+        let (head, prefix) = view heads[t]
+        for k in 0u64 .. list.len(head) {
+            if k + 1 == list.len(head) {
+                for i in first .. first + prefix {
+                    ir.push(mut insts, w.insts[i])
+                    ir.push(mut origins, w.origins[i])
+                }
+            }
+            ir.push(mut insts, head[k])
             ir.push(mut origins, ir.origin(0, false, 0))
         }
-        for i in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+        for i in first + prefix .. ir.end(w.blocks[t].insts) {
             ir.push(mut insts, w.insts[i])
             ir.push(mut origins, w.origins[i])
         }
