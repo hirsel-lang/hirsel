@@ -1,0 +1,283 @@
+fn reader_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir.Body] {
+    if b.task_base != 0 || b.packed.len != 0 || list.is_empty(b.addresses) {
+        return None
+    }
+    inspect_loops(b, mut known, mut input)
+    let WithLoops(loops, _) = view input else {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut owned: Option[ir.Body] = None
+    for q in loops {
+        let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[q.head].term else {
+            continue
+        }
+        let span = b.blocks[q.head].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            let ir.Compare(op: op, ty: ir.U64, result: test, ..) = b.insts[k] else {
+                continue
+            }
+            if test != v || op != ir.Eq && op != ir.Ne {
+                continue
+            }
+            let (done, more) = if op == ir.Eq {
+                (yes, no)
+            } else {
+                (no, yes)
+            }
+            if !q.inside[lane_target(b, more)]
+                || !natural_loop(f, q)
+                || !holds_no_loop(f, q.head, q.blocks) {
+                continue
+            }
+            if option.is_none(view owned) {
+                owned = Some(ir.dup(b))
+            }
+            if let Some(mut w) = owned && q.inside[lane_target(b, done)] {
+                reader_return(b, f, lane_target(b, done), mut w)
+            }
+        }
+    }
+    let Some(take mut w) = take owned else {
+        return None
+    }
+    let mut fresh = nothing_known()
+    let _ = know_flow(w, mut fresh)
+    let Some(flow) = view fresh.flow else {
+        return None
+    }
+    let _ = pr_same_params(mut w, flow, PR_NONE)
+    let s = body_sums(follow_word_sums(w, flow), call_memory(w))
+    let mut changed = false
+    for q in turning_loops(w, flow, s, true, true) {
+        if !natural_loop(flow, q) {
+            continue
+        }
+        let u = turned(w, s, q)
+        let Some((k, at)) = reader_end(w, s, q, u) else {
+            continue
+        }
+        if let ir.Compare(op: mut op, ..) = w.insts[k] {
+            op = if op == ir.Eq {
+                ir.Ge
+            } else {
+                ir.Lt
+            }
+        }
+        changed = true
+        if list.len(q.back) == 2
+            && w.blocks[q.head].params.len == 2
+            && block_arg(w, q.back[0], at) == block_arg(w, q.back[1], at) {
+            let next = value_of(block_arg(w, q.back[0], at))
+            let total = fresh_value(mut w)
+            let mut args: List[ir.ValueId] = [total, total]
+            args[at] = next
+            let join = list.len(w.blocks)
+            let out = fresh_edge(mut w, q.head, args)
+            let mut g = fresh_front(w, q)
+            g.opening = pk_pool(mut w, [total])
+            close_block(mut w, mut g, ir.Jump(out))
+            for e in q.back {
+                w.edges[e].target = ir.BlockId(id: ir.narrow(join))
+                w.edges[e].args.start += ir.narrow(1 - at)
+                w.edges[e].args.len = 1
+            }
+        }
+    }
+    if changed {
+        Some(take w)
+    } else {
+        None
+    }
+}
+
+fn reader_end(b: ir.Body, s: Sums, q: Turning, u: Turned) -> Option[(u64, u64)] {
+    let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[q.head].term else {
+        return None
+    }
+    let k = def_in(u, ir.value_name(v))
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ir.U64, left: i, right: end, ..) = b.insts[k] else {
+        return None
+    }
+    if op != ir.Eq && op != ir.Ne || made_in(u, ir.value_name(end)) {
+        return None
+    }
+    let (done, stay) = if op == ir.Eq {
+        (yes, no)
+    } else {
+        (no, yes)
+    }
+    if q.inside[lane_target(b, done)] || !q.inside[lane_target(b, stay)] {
+        return None
+    }
+    let at = pr_param_index(b, q.head, i)
+    if at == PR_NONE {
+        return None
+    }
+    for e in q.into {
+        if !word_is(words_of(s), block_arg(b, e, at), 0) {
+            return None
+        }
+    }
+    for e in q.back {
+        let step = lane_def(b, u, block_arg(b, e, at))?
+        let ir.Binary(ty: ir.I64 | ir.U64, ..) = step else {
+            return None
+        }
+        if !adds_one(s, step, ir.value_name(i)) {
+            return None
+        }
+    }
+    Some((k, at))
+}
+
+fn reader_return(b: ir.Body, f: PrFlow, empty: u64, mut w: ir.Body) {
+    let ir.Jump(from) = b.blocks[empty].term else {
+        return
+    }
+    let join = lane_target(b, from)
+    let ir.Branch(condition: tag, yes: yes, no: no) = b.blocks[join].term else {
+        return
+    }
+    if b.blocks[join].insts.len != 0 || f.exc[join] || list.len(f.preds[join]) != 2 {
+        return
+    }
+    let at = pr_param_index(b, join, tag)
+    if at == PR_NONE {
+        return
+    }
+    let exit = lane_target(b, no)
+    let ir.Return(out) = b.blocks[exit].term else {
+        return
+    }
+    if b.blocks[exit].insts.len != 0 {
+        return
+    }
+    for t in f.preds[join] {
+        let ir.Jump(e) = b.blocks[t].term else {
+            return
+        }
+        let arg = block_arg(b, int.widen(e.id), at)
+        let mut found = false
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            if let ir.Const(result: v, bits: n) = b.insts[k] && ir.value_name(v) == arg {
+                found = (n == 0) == (t == empty)
+            }
+        }
+        if !found {
+            return
+        }
+    }
+    let mut result: List[ir.ValueId] = []
+    for k in int.widen(out.start) .. ir.end(out) {
+        let mut v = b.pool[k]
+        for e in [no, from] {
+            let i = pr_param_index(b, lane_target(b, e), v)
+            if i != PR_NONE {
+                v = value_of(block_arg(b, int.widen(e.id), i))
+            }
+        }
+        ir.push(mut result, v)
+    }
+    let returned = pk_pool(mut w, result)
+    w.blocks[empty].term = ir.Return(returned)
+    w.blocks[join].term = ir.Jump(yes)
+}
+
+fn search_mask(b: ir.Body, s: Sums, u: Turned, x: u64, read: u64) -> Option[u64] {
+    let ir.Binary(
+        op: ir.BitAnd,
+        ty: ir.U8,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = lane_def(b, u, x)? else {
+        return None
+    }
+    let mask = ir.value_name(r)
+    if ir.value_name(l) != read || s.root[mask] != PR_NONE || s.offset[mask] > 255 {
+        return None
+    }
+    Some(s.offset[mask])
+}
+
+fn search_resume(mut w: ir.Body, mut g: Front, at: u64, next: u64) -> ir.EdgeId {
+    let mut args = clone(g.params)
+    let count = ir.value_name(args[at])
+    args[at] = value_of(next)
+    if !list.is_empty(g.rising) {
+        advance_rising(mut w, mut g, mut args, count, next)
+    }
+    fresh_edge(mut w, g.home, args)
+}
+
+fn search_word(mut w: ir.Body, mut g: Front, address: u64) -> u64 {
+    let a = word_place(mut w, address, 0)
+    let x = fresh_value(mut w)
+    ir.push(mut g.insts, ir.Place(address: a, fail: None))
+    ir.push(mut g.insts, ir.Read(result: x, address: a))
+    ir.value_name(x)
+}
+
+type LaneConversion: plain {
+    call: u64,
+    input: u64,
+    output: u64,
+    success: u64
+}
+
+fn conversion_exit(b: ir.Body, s: Sums, q: Turning, u: Turned, t: u64) -> Option[LaneConversion] {
+    if t == q.head || b.task_base != 0 || b.blocks[q.head].params.len != 1 {
+        return None
+    }
+    let ir.Branch(condition: failed, yes: yes, no: no) = b.blocks[t].term else {
+        return None
+    }
+    if q.inside[lane_target(b, yes)] || !q.inside[lane_target(b, no)] {
+        return None
+    }
+    let k = def_in(u, ir.value_name(failed))
+    if k == PR_NONE || machine.fixed_words(b, k) != Some(machine.F32ToInt) {
+        return None
+    }
+    let ir.Call(call: id) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    let start: u64 = int.widen(row.results.start)
+    let (lo, hi) = float_int_bounds(types.I32)
+    if b.pool[start + 1] != failed
+        || !word_is(words_of(s), pk_arg(b, row, 1), lo)
+        || !word_is(words_of(s), pk_arg(b, row, 2), hi) {
+        return None
+    }
+    Some(LaneConversion(
+        call: k,
+        input: pk_arg(b, row, 0),
+        output: ir.value_name(b.pool[start]),
+        success: int.widen(no.id),
+    ))
+}
+
+fn merge_lane_checks(
+    mut w: ir.Body,
+    mut g: Front,
+    mut bad: Inline[Option[LanePair], 2],
+    i: u64,
+    v: LanePair,
+) {
+    let half = i % 2
+    let any = if let Some(prev) = bad[half] {
+        lane_binary(mut w, mut g, "or", prev, v)
+    } else {
+        v
+    }
+    bad[half] = Some(any)
+}
