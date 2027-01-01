@@ -11921,6 +11921,1182 @@ fn narrow_u32_radix36(reps: usize) -> (u128, usize, u64) {
     (elapsed, reps * 1024, digest)
 }
 
+fn search_any(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut v = xs.len() as u64;
+        for j in 0..xs.len() {
+            let i = j;
+            let x = xs[i];
+            if x == 44 || x == 46 || x == 59 {
+                v = i as u64;
+                break;
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn search_last_any(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut v = xs.len() as u64;
+        for j in 0..xs.len() {
+            let i = xs.len() - 1 - j;
+            let x = xs[i];
+            if x == 44 || x == 46 || x == 59 {
+                v = i as u64;
+                break;
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn search_unicode(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut v = xs.len() as u64;
+        for j in 0..xs.len() {
+            let i = j;
+            let x = xs[i];
+            if x == 208 && (xs[i + 1] == 150 || xs[i + 1] == 153) {
+                v = i as u64;
+                break;
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn search_last_unicode(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut v = xs.len() as u64;
+        for j in 0..xs.len() {
+            let i = xs.len() - 1 - j;
+            let x = xs[i];
+            if x == 208 && (xs[i + 1] == 150 || xs[i + 1] == 153) {
+                v = i as u64;
+                break;
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn trim_left(reps: usize) -> (u128, usize, u64) {
+    let s = format!(
+        "{}{}{}",
+        " ".repeat(1024),
+        sample_text(1, 2048),
+        " ".repeat(1024)
+    );
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut left = 0;
+        let right = xs.len();
+        while left < right && xs[left] == 32 {
+            left += 1;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(left as u64 ^ ((right as u64) << 32)));
+    }
+    (elapsed, reps * 2048, digest)
+}
+
+fn trim_right(reps: usize) -> (u128, usize, u64) {
+    let s = format!(
+        "{}{}{}",
+        " ".repeat(1024),
+        sample_text(1, 2048),
+        " ".repeat(1024)
+    );
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let left = 0;
+        let mut right = xs.len();
+        while right > left && xs[right - 1] == 32 {
+            right -= 1;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(left as u64 ^ ((right as u64) << 32)));
+    }
+    (elapsed, reps * 2048, digest)
+}
+
+fn trim_edges(reps: usize) -> (u128, usize, u64) {
+    let s = format!(
+        "{}{}{}",
+        " ".repeat(1024),
+        sample_text(1, 2048),
+        " ".repeat(1024)
+    );
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut left = 0;
+        let mut right = xs.len();
+        while left < right && xs[left] == 32 {
+            left += 1;
+        }
+        while right > left && xs[right - 1] == 32 {
+            right -= 1;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(left as u64 ^ ((right as u64) << 32)));
+    }
+    (elapsed, reps * 2048, digest)
+}
+
+fn split_scalars(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut v = 0u64;
+        for c in black_box(&s).chars() {
+            v = v.rotate_left(7) ^ c.len_utf8() as u64;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn split_inclusive(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut v = 0u64;
+        let mut prev = 0;
+        for j in 0..xs.len() {
+            let i = j;
+            if xs[i] == 32 {
+                v = v.rotate_left(7) ^ (j - prev + 1) as u64;
+                prev = j + 1;
+            }
+        }
+        if prev < xs.len() {
+            v = v.rotate_left(7) ^ (xs.len() - prev) as u64;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn split_limit(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut v = 0u64;
+        let mut prev = 0;
+        let mut parts = 0;
+        for j in 0..xs.len() {
+            let i = j;
+            if xs[i] == 32 {
+                v = v.rotate_left(7) ^ (j - prev) as u64;
+                prev = j + 1;
+                parts += 1;
+                if parts == 31 {
+                    break;
+                }
+            }
+        }
+        if prev < xs.len() {
+            v = v.rotate_left(7) ^ (xs.len() - prev) as u64;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn split_back_limit(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut v = 0u64;
+        let mut prev = 0;
+        let mut parts = 0;
+        for j in 0..xs.len() {
+            let i = xs.len() - 1 - j;
+            if xs[i] == 32 {
+                v = v.rotate_left(7) ^ (j - prev) as u64;
+                prev = j + 1;
+                parts += 1;
+                if parts == 31 {
+                    break;
+                }
+            }
+        }
+        if prev < xs.len() {
+            v = v.rotate_left(7) ^ (xs.len() - prev) as u64;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn split_if(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut v = 0u64;
+        let mut prev = 0;
+        for j in 0..xs.len() {
+            let i = j;
+            if xs[i] == 32 || xs[i] == 66 {
+                v = v.rotate_left(7) ^ (j - prev) as u64;
+                prev = j + 1;
+            }
+        }
+        if prev < xs.len() {
+            v = v.rotate_left(7) ^ (xs.len() - prev) as u64;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn split_term(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut v = 0u64;
+        let mut prev = 0;
+        for j in 0..xs.len() {
+            let i = j;
+            if xs[i] == 32 {
+                v = v.rotate_left(7) ^ (j - prev) as u64;
+                prev = j + 1;
+            }
+        }
+        if prev < xs.len() {
+            v = v.rotate_left(7) ^ (xs.len() - prev) as u64;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn reverse_scalars(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut v = 0u64;
+        for (_, c) in black_box(&s).char_indices().rev() {
+            v = v.rotate_left(7) ^ c as u64;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn reverse_indices(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut v = 0u64;
+        for (i, c) in black_box(&s).char_indices().rev() {
+            v = v.rotate_left(7) ^ c as u64 ^ i as u64;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn advance_scalars(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 1000);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut v = 0u64;
+        for c in black_box(&s).chars().take(1000) {
+            v += c.len_utf8() as u64;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 1000, digest)
+}
+
+fn translate_bytes(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(s.as_bytes());
+        let start = Instant::now();
+        let mut out = Vec::<u8>::with_capacity(4096);
+        for &x in xs {
+            out.push(match x {
+                65 => 97,
+                66 => 98,
+                _ => x,
+            });
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn translate_text(reps: usize) -> (u128, usize, u64) {
+    let alphabet = [
+        65, 66, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+        86, 87, 88, 89, 90,
+    ];
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .map(|x| alphabet[x as usize % alphabet.len()])
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::<u8>::new();
+        for &x in xs {
+            match x {
+                65 => out.extend_from_slice(&[97, 97]),
+                66 => out.extend_from_slice(&[98, 98]),
+                _ => out.push(x),
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn map_scalars(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(0, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for c in black_box(&s).chars() {
+            out.push(if c == 'A' { 'a' } else { c });
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(text_hash(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn escape_html(reps: usize) -> (u128, usize, u64) {
+    let alphabet = [
+        60, 62, 38, 34, 39, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82,
+        83, 84, 85, 86, 87, 88, 89, 90,
+    ];
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .map(|x| alphabet[x as usize % alphabet.len()])
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::<u8>::new();
+        for &x in xs {
+            match x {
+                60 => out.extend_from_slice(&[38, 108, 116, 59]),
+                62 => out.extend_from_slice(&[38, 103, 116, 59]),
+                38 => out.extend_from_slice(&[38, 97, 109, 112, 59]),
+                34 => out.extend_from_slice(&[38, 35, 51, 52, 59]),
+                39 => out.extend_from_slice(&[38, 35, 51, 57, 59]),
+                _ => out.push(x),
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn escape_quotes(reps: usize) -> (u128, usize, u64) {
+    let alphabet = [
+        34, 92, 10, 9, 13, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82,
+        83, 84, 85, 86, 87, 88, 89, 90,
+    ];
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .map(|x| alphabet[x as usize % alphabet.len()])
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::<u8>::new();
+        for &x in xs {
+            match x {
+                34 => out.extend_from_slice(&[92, 34]),
+                92 => out.extend_from_slice(&[92, 92]),
+                10 => out.extend_from_slice(&[92, 110]),
+                9 => out.extend_from_slice(&[92, 116]),
+                13 => out.extend_from_slice(&[92, 114]),
+                _ => out.push(x),
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn escape_regex(reps: usize) -> (u128, usize, u64) {
+    let alphabet = [
+        46, 42, 43, 63, 40, 41, 91, 93, 123, 125, 124, 94, 36, 92, 65, 66, 67, 68, 69, 70, 71, 72,
+        73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90,
+    ];
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .map(|x| alphabet[x as usize % alphabet.len()])
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::<u8>::new();
+        for &x in xs {
+            match x {
+                46 => out.extend_from_slice(&[92, 46]),
+                42 => out.extend_from_slice(&[92, 42]),
+                43 => out.extend_from_slice(&[92, 43]),
+                63 => out.extend_from_slice(&[92, 63]),
+                40 => out.extend_from_slice(&[92, 40]),
+                41 => out.extend_from_slice(&[92, 41]),
+                91 => out.extend_from_slice(&[92, 91]),
+                93 => out.extend_from_slice(&[92, 93]),
+                123 => out.extend_from_slice(&[92, 123]),
+                125 => out.extend_from_slice(&[92, 125]),
+                124 => out.extend_from_slice(&[92, 124]),
+                94 => out.extend_from_slice(&[92, 94]),
+                36 => out.extend_from_slice(&[92, 36]),
+                92 => out.extend_from_slice(&[92, 92]),
+                _ => out.push(x),
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn escape_css(reps: usize) -> (u128, usize, u64) {
+    let alphabet = [
+        60, 62, 34, 39, 38, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82,
+        83, 84, 85, 86, 87, 88, 89, 90,
+    ];
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .map(|x| alphabet[x as usize % alphabet.len()])
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::<u8>::new();
+        for &x in xs {
+            match x {
+                60 => out.extend_from_slice(&[92, 51, 99, 32]),
+                62 => out.extend_from_slice(&[92, 51, 101, 32]),
+                34 => out.extend_from_slice(&[92, 50, 50, 32]),
+                39 => out.extend_from_slice(&[92, 50, 55, 32]),
+                38 => out.extend_from_slice(&[92, 50, 54, 32]),
+                _ => out.push(x),
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn escape_js(reps: usize) -> (u128, usize, u64) {
+    let alphabet = [
+        60, 62, 34, 92, 38, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82,
+        83, 84, 85, 86, 87, 88, 89, 90,
+    ];
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .map(|x| alphabet[x as usize % alphabet.len()])
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::<u8>::new();
+        for &x in xs {
+            match x {
+                60 => out.extend_from_slice(&[92, 117, 48, 48, 51, 99]),
+                62 => out.extend_from_slice(&[92, 117, 48, 48, 51, 101]),
+                34 => out.extend_from_slice(&[92, 34]),
+                92 => out.extend_from_slice(&[92, 92]),
+                38 => out.extend_from_slice(&[92, 117, 48, 48, 50, 54]),
+                _ => out.push(x),
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn escape_url(reps: usize) -> (u128, usize, u64) {
+    let alphabet = [
+        32, 35, 37, 38, 60, 62, 34, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+        81, 82, 83, 84, 85, 86, 87, 88, 89, 90,
+    ];
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .map(|x| alphabet[x as usize % alphabet.len()])
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::<u8>::new();
+        for &x in xs {
+            match x {
+                32 => out.extend_from_slice(&[37, 50, 48]),
+                35 => out.extend_from_slice(&[37, 50, 51]),
+                37 => out.extend_from_slice(&[37, 50, 53]),
+                38 => out.extend_from_slice(&[37, 50, 54]),
+                60 => out.extend_from_slice(&[37, 51, 67]),
+                62 => out.extend_from_slice(&[37, 51, 69]),
+                34 => out.extend_from_slice(&[37, 50, 50]),
+                _ => out.push(x),
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn escape_space(reps: usize) -> (u128, usize, u64) {
+    let alphabet = [
+        32, 34, 39, 60, 62, 38, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+        82, 83, 84, 85, 86, 87, 88, 89, 90,
+    ];
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .map(|x| alphabet[x as usize % alphabet.len()])
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::<u8>::new();
+        for &x in xs {
+            match x {
+                32 => out.extend_from_slice(&[38, 35, 51, 50, 59]),
+                34 => out.extend_from_slice(&[38, 35, 51, 52, 59]),
+                39 => out.extend_from_slice(&[38, 35, 51, 57, 59]),
+                60 => out.extend_from_slice(&[38, 108, 116, 59]),
+                62 => out.extend_from_slice(&[38, 103, 116, 59]),
+                38 => out.extend_from_slice(&[38, 97, 109, 112, 59]),
+                _ => out.push(x),
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn replace_sequence(reps: usize) -> (u128, usize, u64) {
+    let mut s = String::new();
+    for x in words(512) {
+        s.push_str(if x & 1 == 0 { "abcdefg" } else { "ABabcdef" });
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&s).replace("AB", "xyz");
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(text_hash(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn unescape_html(reps: usize) -> (u128, usize, u64) {
+    let mut s = String::new();
+    for x in words(512) {
+        s.push_str(if x & 1 == 0 { "abcdefg" } else { "&amp;abcdef" });
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&s).replace("&amp;", "&");
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(text_hash(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn unquote_text(reps: usize) -> (u128, usize, u64) {
+    let mut s = String::new();
+    for x in words(512) {
+        s.push_str(if x & 1 == 0 { "abcdefg" } else { "\\nabcdef" });
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&s).replace("\\n", "\n");
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(text_hash(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn decode_css(reps: usize) -> (u128, usize, u64) {
+    let mut s = String::new();
+    for x in words(512) {
+        s.push_str(if x & 1 == 0 { "abcdefg" } else { "\\20 abcdef" });
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&s).replace("\\20 ", " ");
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(text_hash(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn insert_middle(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(1, 4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        let s = black_box(&s);
+        out.push_str(&s[..2048]);
+        out.push_str("X");
+        out.push_str(&s[2048..]);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(text_hash(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn insert_middle_short(reps: usize) -> (u128, usize, u64) {
+    let s = sample_text(1, 32);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        let s = black_box(&s);
+        out.push_str(&s[..16]);
+        out.push_str("X");
+        out.push_str(&s[16..]);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(text_hash(&out)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn permutation_build(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut xs = vec![0u64; 30];
+        for i in 0..30 {
+            let j = rng.below(i + 1) as usize;
+            xs[i as usize] = xs[j];
+            xs[j] = i;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&xs)));
+    }
+    (elapsed, reps * 30, digest)
+}
+
+fn draw_bounded_31(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut v = 0u64;
+        for _ in 0..4096 {
+            let mut x = rng.draw() >> 33;
+            while x >= 2147483000 {
+                x = rng.draw() >> 33;
+            }
+            v += x % 1000;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn draw_bounded_63(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut v = 0u64;
+        for _ in 0..4096 {
+            let mut x = rng.draw() >> 1;
+            while x >= 9223372036854775000 {
+                x = rng.draw() >> 1;
+            }
+            v += x % 1000;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn draw_bounded_32(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut v = 0u64;
+        for _ in 0..4096 {
+            let mut p = (rng.draw() >> 32) * 1000000000;
+            while p & 0xffffffff < 294967296 {
+                p = (rng.draw() >> 32) * 1000000000;
+            }
+            v += p >> 32;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn draw_bounded_64(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut v = 0u64;
+        for _ in 0..4096 {
+            v += rng.below(2000000000);
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn clock_hour(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &seed in xs {
+            let x = 1609459200 + seed % 315360000;
+            v += (x / 3600) % 24;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn clock_second(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &seed in xs {
+            let x = 1609459200 + seed % 315360000;
+            v += x % 60;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn calendar_fields(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &seed in xs {
+            let x = 1609459200 + seed % 315360000;
+            let days = x / 86400 + 719468;
+            let era = days / 146097;
+            let d = days % 146097;
+            let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
+            let march_day = d - (365 * y + y / 4 - y / 100);
+            let m = (5 * march_day + 2) / 153;
+            let year = era * 400 + y + u64::from(m >= 10);
+            let month = if m < 10 { m + 3 } else { m - 9 };
+            let day = march_day + 1 - (153 * m + 2) / 5;
+            v += year * 10000 + month * 100 + day;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn calendar_make(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &seed in xs {
+            let x = 1609459200 + seed % 315360000;
+            let days = x / 86400 + 719468;
+            let era = days / 146097;
+            let d = days % 146097;
+            let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
+            let march_day = d - (365 * y + y / 4 - y / 100);
+            let m = (5 * march_day + 2) / 153;
+            let year = era * 400 + y + u64::from(m >= 10);
+            let jan_days = if year % 4 == 0 { 60u64 } else { 59u64 };
+            let ordinal = if m >= 10 {
+                march_day - 305
+            } else {
+                march_day + jan_days + 1
+            };
+            let prior = year - 1;
+            v += (prior * 365 + prior / 4 - prior / 100 + prior / 400 + ordinal - 1) * 86400;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn ordinal_day(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &seed in xs {
+            let x = 1609459200 + seed % 315360000;
+            let days = x / 86400 + 719468;
+            let era = days / 146097;
+            let d = days % 146097;
+            let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
+            let march_day = d - (365 * y + y / 4 - y / 100);
+            let m = (5 * march_day + 2) / 153;
+            let year = era * 400 + y + u64::from(m >= 10);
+            let jan_days = if year % 4 == 0 { 60u64 } else { 59u64 };
+            let ordinal = if m >= 10 {
+                march_day - 305
+            } else {
+                march_day + jan_days + 1
+            };
+            v += ordinal;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn week_number(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &seed in xs {
+            let x = 1609459200 + seed % 315360000;
+            let days = x / 86400 + 719471 - (x / 86400 + 3) % 7;
+            let era = days / 146097;
+            let d = days % 146097;
+            let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
+            let march_day = d - (365 * y + y / 4 - y / 100);
+            let m = (5 * march_day + 2) / 153;
+            let year = era * 400 + y + u64::from(m >= 10);
+            let jan_days = if year % 4 == 0 { 60u64 } else { 59u64 };
+            let ordinal = if m >= 10 {
+                march_day - 305
+            } else {
+                march_day + jan_days + 1
+            };
+            v += (ordinal - 1) / 7 + 1;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn duration_millis(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<_> = words(512)
+        .into_iter()
+        .map(|x| format!("{}ms", x % 1000000))
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for s in xs {
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            let mut a = 0u64;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                a = a * 10 + (bytes[i] - 48) as u64;
+                i += 1;
+            }
+            if &bytes[i..] == b"ms" {
+                v += a * 1000000;
+            } else {
+                v += a + 1;
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 512, digest)
+}
+
+fn duration_invalid(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<_> = words(512)
+        .into_iter()
+        .map(|x| format!("{}ms!", x % 1000000))
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for s in xs {
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            let mut a = 0u64;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                a = a * 10 + (bytes[i] - 48) as u64;
+                i += 1;
+            }
+            if &bytes[i..] == b"ms" {
+                v += a * 1000000;
+            } else {
+                v += a + 1;
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 512, digest)
+}
+
+fn stamp_format(reps: usize) -> (u128, usize, u64) {
+    let src = words(512);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        use std::fmt::Write;
+        let mut out = String::new();
+        for &x in xs {
+            write!(
+                out,
+                "2024-06-{:02}T{:02}:{:02}:{:02}Z",
+                1 + x % 28,
+                (x / 3600) % 24,
+                (x / 60) % 60,
+                x % 60
+            )
+            .unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(text_hash(&out)));
+    }
+    (elapsed, reps * 512, digest)
+}
+
+fn stamp_parse(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<_> = words(512)
+        .into_iter()
+        .map(|x| format!("2024-06-{}T13:42:25Z", 10 + x % 19))
+        .collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for s in xs {
+            let day = s[8..10].parse::<u64>().unwrap();
+            let hour = s[11..13].parse::<u64>().unwrap();
+            let minute = s[14..16].parse::<u64>().unwrap();
+            let sec = s[17..19].parse::<u64>().unwrap();
+            v += 1717200000 + (day - 1) * 86400 + hour * 3600 + minute * 60 + sec;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 512, digest)
+}
+
+fn stamp_binary(reps: usize) -> (u128, usize, u64) {
+    let src = words(512);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::new();
+        for &x in xs {
+            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&((x % 1000000000) as u32).to_be_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 512, digest)
+}
+
 const KERNELS: &[(&str, usize)] = &[
     ("unstable_even_u32", 442),
     ("unstable_none_u32", 501),
@@ -12164,6 +13340,54 @@ const KERNELS: &[(&str, usize)] = &[
     ("narrow_u32_radix2", 86),
     ("narrow_u32_radix16", 119),
     ("narrow_u32_radix36", 144),
+    ("search_any", 650),
+    ("search_last_any", 533),
+    ("search_unicode", 796),
+    ("search_last_unicode", 857),
+    ("trim_left", 8612),
+    ("trim_right", 6946),
+    ("trim_edges", 1957),
+    ("split_scalars", 567),
+    ("split_inclusive", 687),
+    ("split_limit", 9213),
+    ("split_back_limit", 12520),
+    ("split_if", 508),
+    ("split_term", 683),
+    ("reverse_scalars", 384),
+    ("reverse_indices", 383),
+    ("advance_scalars", 2082),
+    ("translate_bytes", 546),
+    ("translate_text", 308),
+    ("map_scalars", 225),
+    ("escape_html", 247),
+    ("escape_quotes", 234),
+    ("escape_regex", 108),
+    ("escape_css", 230),
+    ("escape_js", 141),
+    ("escape_url", 212),
+    ("escape_space", 198),
+    ("replace_sequence", 444),
+    ("unescape_html", 402),
+    ("unquote_text", 409),
+    ("decode_css", 403),
+    ("insert_middle", 9805),
+    ("insert_middle_short", 25805),
+    ("permutation_build", 9448),
+    ("draw_bounded_31", 208),
+    ("draw_bounded_63", 173),
+    ("draw_bounded_32", 181),
+    ("draw_bounded_64", 154),
+    ("clock_hour", 369),
+    ("clock_second", 466),
+    ("calendar_fields", 75),
+    ("calendar_make", 58),
+    ("ordinal_day", 77),
+    ("week_number", 61),
+    ("duration_millis", 660),
+    ("duration_invalid", 716),
+    ("stamp_format", 57),
+    ("stamp_parse", 226),
+    ("stamp_binary", 2146),
     ("leading_zeros_u8", 1350),
     ("leading_zeros_u16", 1338),
     ("leading_zeros_u32", 1489),
@@ -13100,6 +14324,54 @@ fn main() {
         "narrow_u32_radix2" => narrow_u32_radix2(reps),
         "narrow_u32_radix16" => narrow_u32_radix16(reps),
         "narrow_u32_radix36" => narrow_u32_radix36(reps),
+        "search_any" => search_any(reps),
+        "search_last_any" => search_last_any(reps),
+        "search_unicode" => search_unicode(reps),
+        "search_last_unicode" => search_last_unicode(reps),
+        "trim_left" => trim_left(reps),
+        "trim_right" => trim_right(reps),
+        "trim_edges" => trim_edges(reps),
+        "split_scalars" => split_scalars(reps),
+        "split_inclusive" => split_inclusive(reps),
+        "split_limit" => split_limit(reps),
+        "split_back_limit" => split_back_limit(reps),
+        "split_if" => split_if(reps),
+        "split_term" => split_term(reps),
+        "reverse_scalars" => reverse_scalars(reps),
+        "reverse_indices" => reverse_indices(reps),
+        "advance_scalars" => advance_scalars(reps),
+        "translate_bytes" => translate_bytes(reps),
+        "translate_text" => translate_text(reps),
+        "map_scalars" => map_scalars(reps),
+        "escape_html" => escape_html(reps),
+        "escape_quotes" => escape_quotes(reps),
+        "escape_regex" => escape_regex(reps),
+        "escape_css" => escape_css(reps),
+        "escape_js" => escape_js(reps),
+        "escape_url" => escape_url(reps),
+        "escape_space" => escape_space(reps),
+        "replace_sequence" => replace_sequence(reps),
+        "unescape_html" => unescape_html(reps),
+        "unquote_text" => unquote_text(reps),
+        "decode_css" => decode_css(reps),
+        "insert_middle" => insert_middle(reps),
+        "insert_middle_short" => insert_middle_short(reps),
+        "permutation_build" => permutation_build(reps),
+        "draw_bounded_31" => draw_bounded_31(reps),
+        "draw_bounded_63" => draw_bounded_63(reps),
+        "draw_bounded_32" => draw_bounded_32(reps),
+        "draw_bounded_64" => draw_bounded_64(reps),
+        "clock_hour" => clock_hour(reps),
+        "clock_second" => clock_second(reps),
+        "calendar_fields" => calendar_fields(reps),
+        "calendar_make" => calendar_make(reps),
+        "ordinal_day" => ordinal_day(reps),
+        "week_number" => week_number(reps),
+        "duration_millis" => duration_millis(reps),
+        "duration_invalid" => duration_invalid(reps),
+        "stamp_format" => stamp_format(reps),
+        "stamp_parse" => stamp_parse(reps),
+        "stamp_binary" => stamp_binary(reps),
         _ => std::process::exit(2),
     };
     println!("{name}\t{}\t{digest:016x}", ns * 1000 / units as u128);
