@@ -23,10 +23,11 @@ fn finish_sync(root: u64) noalloc {
 
 // Whether only a task of the run can end this task's wait. A wait that host time can
 // end is not published or has a deadline, and one for work outside the run has
-// predicate 2. A task that is ready, cancelled or polling holds no such wait either.
+// predicate 2. A ready or cancelled task holds no such wait. The caller checks
+// the shared poll state for the whole unit after scanning the waits.
 @private_kernel
 fn waits_on_run(ctx: u64) -> bool noalloc {
-    let word = waiting_word(ctx)
+    let word = word_holds(ctx)
     let kind = rt.borrow(IdleTask, idle_task(ctx)).predicate
     word != 0
         && (
@@ -65,7 +66,9 @@ fn siblings_wait(ctx: u64) -> bool noalloc {
         }
         at = t.next
     }
-    held
+    // A closed run has only the root's unit. Read its pending work and poll
+    // counter after checking the last sibling's wait.
+    held && !shared_pending(root) && (rt.atomic_load64(unit_polls(root), Acquire) & 1) == 0
 }
 
 // Only dequeue commits the operation. Cancellation unlinks an unissued job
@@ -75,73 +78,89 @@ pub fn hirsel_core_sync_wait(ctx: u64, invoke: fn(u64) -> u64 nowait, arg: u64, 
     let cx = rt.borrow(DirectContext, ctx)
     let root = cx.root
     let mutex = foreign_pool(ctx)
-    let pool = root_state(root) + rt.offset_of(DirectRootState, sync_pool)
-    let p = rt.borrow_mut(SyncPool, pool)
-    let job = rt.stack_alloc(bytes[ForeignJob], 8)
-    let wait = rt.stack_alloc(bytes[ForeignWait], 8)
-    let j = rt.borrow_mut(ForeignJob, job)
-    rt.zero(wait, bytes[ForeignWait])
-    rt.store64(wait + rt.offset_of(ForeignWait, ctx), ctx)
-    j.call.invoke = invoke
-    j.call.args = arg
-    j.call.tag = 0
-    j.wait = wait
-    j.queue = pool
-    j.cancel_slot = if cx.finalizer_state == 0 {
-        foreign_state(ctx)
-    } else {
-        0
-    }
-    j.next = 0
+    let cancellable = cx.finalizer_state == 0
     lock(mutex)
-    if j.cancel_slot != 0 && hirsel_core_cancel_visible(ctx) != 0u8 {
+    if cancellable && hirsel_core_cancel_visible(ctx) != 0u8 {
         unlock(mutex)
         rt.u64(hirsel_core_poll_cancel(ctx, site))
     } else if !threaded()
-        || solitary_root(ctx, mutex)
-        || (!turns_taped(ctx) && closed_run(root, mutex) && siblings_wait(ctx)) {
+        || (closed_run(root, mutex)
+            && ((ctx == root && rt.load64(queue(root)) == 0)
+                || (!turns_taped(ctx) && siblings_wait(ctx)))) {
         unlock(mutex)
         invoke(arg)
     } else {
-        if p.started == 0 {
-            p.queue.pool = mutex
+        queue_sync(ctx, invoke, arg, site, mutex, cancellable)
+    }
+}
+
+// Consumes the pool lock. Only an operation that needs a worker owns a queue entry.
+@private_kernel
+fn queue_sync(
+    ctx: u64,
+    invoke: fn(u64) -> u64 nowait,
+    arg: u64,
+    site: u64,
+    mutex: u64,
+    cancellable: bool,
+) -> u64 noalloc {
+    let root = rt.borrow(DirectContext, ctx).root
+    let pool = root_state(root) + rt.offset_of(DirectRootState, sync_pool)
+    let p = rt.borrow_mut(SyncPool, pool)
+    if p.started == 0 {
+        p.queue.pool = mutex
+    }
+    let mut failure = 0
+    if p.started <= p.pending && p.started < 8 {
+        let thread = pool + rt.offset_of(SyncPool, threads) + 8 * p.started
+        let rc = hirsel_core_thread_start(thread, 262144, foreign_helper, pool)
+        if rc == 0 {
+            p.started = p.started + 1
+        } else if p.started == 0 {
+            failure = rc
         }
-        let mut failure = 0
-        if p.started <= p.pending && p.started < 8 {
-            let thread = pool + rt.offset_of(SyncPool, threads) + 8 * p.started
-            let rc = hirsel_core_thread_start(thread, 262144, foreign_helper, pool)
-            if rc == 0 {
-                p.started = p.started + 1
-            } else if p.started == 0 {
-                failure = rc
-            }
-        }
-        if failure != 0 {
-            unlock(mutex)
-            0 - failure
+    }
+    if failure != 0 {
+        unlock(mutex)
+        0 - failure
+    } else {
+        let job = rt.stack_alloc(bytes[ForeignJob], 8)
+        let wait = rt.stack_alloc(bytes[ForeignWait], 8)
+        let j = rt.borrow_mut(ForeignJob, job)
+        rt.zero(wait, bytes[ForeignWait])
+        rt.store64(wait + rt.offset_of(ForeignWait, ctx), ctx)
+        j.call.invoke = invoke
+        j.call.args = arg
+        j.call.tag = 0
+        j.wait = wait
+        j.queue = pool
+        j.cancel_slot = if cancellable {
+            foreign_state(ctx)
         } else {
-            p.pending = p.pending + 1
-            j.prev = p.queue.last
-            if j.prev == 0 {
-                p.queue.first = job
-            } else {
-                rt.store64(j.prev + rt.offset_of(ForeignJob, next), job)
-            }
-            p.queue.last = job
-            if j.cancel_slot != 0 {
-                rt.store64(j.cancel_slot, job)
-            }
-            unlock(mutex)
-            notify_helper(pool + rt.offset_of(ForeignQueue, ticket))
-            park_foreign(ctx, wait)
-            lock(mutex)
-            p.pending = p.pending - 1
-            unlock(mutex)
-            if rt.load64(wait) == 2 {
-                rt.u64(hirsel_core_poll_cancel(ctx, site))
-            } else {
-                j.call.value
-            }
+            0
+        }
+        j.next = 0
+        p.pending = p.pending + 1
+        j.prev = p.queue.last
+        if j.prev == 0 {
+            p.queue.first = job
+        } else {
+            rt.store64(j.prev + rt.offset_of(ForeignJob, next), job)
+        }
+        p.queue.last = job
+        if j.cancel_slot != 0 {
+            rt.store64(j.cancel_slot, job)
+        }
+        unlock(mutex)
+        notify_helper(pool + rt.offset_of(ForeignQueue, ticket))
+        park_foreign(ctx, wait)
+        lock(mutex)
+        p.pending = p.pending - 1
+        unlock(mutex)
+        if rt.load64(wait) == 2 {
+            rt.u64(hirsel_core_poll_cancel(ctx, site))
+        } else {
+            j.call.value
         }
     }
 }
