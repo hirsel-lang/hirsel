@@ -454,3 +454,166 @@ fn summed_series(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     Some(option.unwrap_or(reuse_words(body, mut known), body))
 }
+
+fn checked_carried_product(b: ir.Body, q: Turning, counter: u64) -> bool {
+    if b.blocks[q.head].params.len < 2 {
+        return false
+    }
+    let mut stores = false
+    let mut product = false
+    for t in q.blocks {
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            if let ir.Store(..) = b.insts[i] {
+                stores = true
+            } else if let ir.Binary(op: ir.Mul, ty: ir.U64 | ir.I64, left: x, right: y, fail: Some(_), ..) =
+                b.insts[i] {
+                let l = pr_param_index(b, q.head, x)
+                let r = pr_param_index(b, q.head, y)
+                product = product || l != PR_NONE && l != counter || r != PR_NONE && r != counter
+            }
+        }
+    }
+    stores && product
+}
+
+fn initialized_words(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    head: u64,
+    latch: u64,
+    counter: u64,
+) -> Option[(u64, u64)] {
+    let mut t = latch
+    let mut write: Option[(u64, u64)] = None
+    for _ in 0u64 .. TURN_CLIMB {
+        if t != head && (list.len(f.preds[t]) != 1 || f.exc[t]) {
+            return None
+        }
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            if let ir.Store(address: a, value: v) = b.insts[i] {
+                if t == head || write != None || machine.is_wide(b, v) {
+                    return None
+                }
+                let ptr = mask_field(b, a, 0)?
+                let (base, offset) = cursor_add(b, to, k, ptr)?
+                let ir.Binary(op: ir.Mul, ty: ir.I64, left: index, right: scale, fail: None, ..) =
+                    mask_inst(b, k.cursor_at, value_of(offset))? else {
+                    return None
+                }
+                if pr_resolve(to, ir.value_name(index)) != counter
+                    || turn_constant(b, s, k, ir.value_name(scale)) != Some(8)
+                    || !outside_loop(idom, s, k, base, head) {
+                    return None
+                }
+                let x = pr_resolve(to, ir.value_name(v))
+                let top = if k.top[x] < int.U64_MAX {
+                    k.top[x]
+                } else {
+                    let ir.Binary(op: ir.BitAnd, ty: ir.U64 | ir.I64, right: mask, ..) =
+                        mask_inst(b, k.cursor_at, value_of(x))? else {
+                        return None
+                    }
+                    turn_constant(b, s, k, ir.value_name(mask))?
+                }
+                write = Some((base, filled(top)))
+            } else if let ir.Call(..) | ir.Drop(..) | ir.Tick(..) = b.insts[i] {
+                return None
+            }
+        }
+        if t == head {
+            return write
+        }
+        t = f.preds[t][0]
+    }
+    None
+}
+
+fn initialized_address(b: ir.Body, a: ir.AddressId, base: u64, count: u64) -> bool {
+    let Some(word) = address_word(b, None, a) else {
+        return false
+    }
+    word.root == base && whole_word(word)
+        && word.offset % 8 == 0 && word.offset / 8 < count
+}
+
+fn learn_initialized(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    mut k: Facts,
+    t: u64,
+    base: u64,
+    count: u64,
+    top: u64,
+) {
+    let mut reads: List[u64] = []
+    let mut pending: List[u64] = []
+    for d in view f.order {
+        if f.rank[d] < f.rank[t] {
+            continue
+        }
+        let r = b.blocks[d].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            if let ir.Read(address: a, result: v) = b.insts[i]
+                && initialized_address(b, a, base, count) && !machine.is_wide(b, v)
+                && pr_dominates(idom, t * 2, d * 2) {
+                list.push(mut reads, ir.value_name(v))
+                list.push(mut pending, d)
+            }
+        }
+    }
+    if list.is_empty(reads) {
+        return
+    }
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, list.len(b.blocks), false)
+    let mut stores: List[u64] = []
+    while let Some(d) = list.pop(mut pending) {
+        if seen[d] {
+            continue
+        }
+        seen[d] = true
+        let r = b.blocks[d].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            if let ir.Store(address: a, value: v) = b.insts[i] {
+                if !initialized_address(b, a, base, count) || machine.is_wide(b, v) {
+                    return
+                }
+                list.push(mut stores, ir.value_name(v))
+            } else if let ir.Call(call: c) = b.insts[i] {
+                let row = b.calls[int.widen(c.id)]
+                if !quiet_call(b, row) && !readonly_call(b, row) {
+                    return
+                }
+            } else if let ir.Drop(..) | ir.Tick(..) = b.insts[i] {
+                return
+            }
+        }
+        if d != t {
+            for p in view f.preds[d] {
+                list.push(mut pending, p)
+            }
+        }
+    }
+    let mut turn = Turn(head: t, before: [], left: TURN_FOLLOWS)
+    for x in reads {
+        list.push(mut turn.before, known_of(k, x))
+        refine(mut k, x, 0, top, ~top, 0)
+    }
+    for x in stores {
+        follow_step(b, f, idom, s, to, mut k, mut turn, x)
+        if k.top[x] > top {
+            forget_to(mut k, mut turn, 0)
+            return
+        }
+    }
+    forget_to(mut k, mut turn, list.len(reads))
+}
