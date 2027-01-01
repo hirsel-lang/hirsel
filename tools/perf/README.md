@@ -1,5 +1,7 @@
 # Hirsel performance mining
 
+For the [pass checklist and corpus join](discovery/README.md#optimization-checklist-and-port-coverage) and the [two-kit score](variants/README.md#two-kit-score), use the existing discovery and variants tools.
+
 For an on-demand [compilation speed comparison](edit-loop/README.md), use
 `edit-loop compare`. It runs release, dev and check workloads on one CPU and
 keeps per-invocation results for Hirsel, rustc, Go and GCC. It works independently

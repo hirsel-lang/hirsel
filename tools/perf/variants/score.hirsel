@@ -1,0 +1,281 @@
+type Scores {
+    rows: List[mine.kit_score.ComparisonRow],
+    wrong: List[String]
+}
+
+fn portable_command(arm: portable.workload.Arm) -> Result[(String, List[String]), String] {
+    let words = portable.workload.fill(arm.argv, [("setup", ".")])
+    let Some((image, args)) = portable.main.profile_target(words) else {
+        return Error("missing portable command")
+    }
+    if !list.contains(["./hirsel", "./peer", "./rust", "./c"], image) {
+        return Error("unexpected workload executable")
+    }
+    let mut argv: List[String] = []
+    for word in args {
+        if word != "--perf-fifo"
+            && !string.starts_with(word, "{sample_dir}")
+            && !string.starts_with(word, "{work}") {
+            list.push(mut argv, clone(word))
+        }
+    }
+    Ok((clone(image), take argv))
+}
+
+fn counted(
+    h: PeerHost,
+    dir: String,
+    image: String,
+    args: List[String],
+) -> Result[(String, mine.kit_score.PerfCounts), String] {
+    let mut words: List[
+        String,
+    ] = [
+        "stat",
+        "--no-big-num",
+        "-x",
+        ";",
+        "-o",
+        "counts",
+        "-e",
+        mine.kit_score.pmu_events(false),
+        "--",
+        clone(image),
+    ]
+    for arg in args {
+        list.push(mut words, clone(arg))
+    }
+    let run = command(h, dir, "/usr/bin/perf", words)?
+    let counts = mine.kit_score.parse_perf_stat_csv(read_text(h.root, "\(dir)/counts")?)?
+    Ok((clone(run.text), take counts))
+}
+
+fn score_case(
+    h: PeerHost,
+    mut scores: Scores,
+    dir: String,
+    suite: String,
+    name: String,
+    row: Option[portable.workload.Row],
+    index: u64,
+    rounds: String,
+) -> Result[(), String] {
+    let mut best: Inline[f64, 3] = [0.0, 0.0, 0.0]
+    let mut samples: List[List[mine.kit_score.ArmSample]] = [[], [], []]
+    let mut expected: List[List[String]] = [[], [], []]
+    let mut peer = "rustc"
+    let mut image = "./peer"
+    let mut arguments: List[String] = [clone(rounds), clone(name)]
+    let mut peer_arguments = clone(arguments)
+    if let Some(r) = row {
+        peer = clone(r.arms[index].engine)
+        let (source, subject) = portable_command(r.arms[0])?
+        let (cmd, params) = portable_command(r.arms[index])?
+        if source != "./hirsel" || cmd == source {
+            return Error("expected Hirsel followed by an external peer")
+        }
+        arguments = take subject
+        image = take cmd
+        peer_arguments = take params
+    }
+    let exe = ["./prev", "./curr", clone(image)]
+    for (rep, arm) in mine.kit_score.interleaved_schedule(3) {
+        let i = match arm {
+            Prev => 0u64,
+            Curr => 1u64,
+            Peer => 2u64
+        }
+        let (text, counts) = if i == 2 {
+            counted(h, dir, exe[i], peer_arguments)?
+        } else {
+            counted(h, dir, exe[i], arguments)?
+        }
+        let (elapsed, result_fields) = if let Some(r) = row {
+            let a = view r.arms[
+                if i == 2 {
+                    index
+                } else {
+                    0u64
+                }
+            ]
+            let checked = portable.judge.read(
+                r,
+                a,
+                portable.judge.Sample(around: [], artifact: None, stdout: clone(text)),
+            )
+            let Ok(v) = checked else {
+                list.push(mut scores.wrong, "\(dir)/\(name) \(exe[i])")
+                return Ok(())
+            }
+            (v.values[0], clone(v.same))
+        } else {
+            let f = model.coverage.fields(string.trim(text))
+            if list.len(f) != 3 || f[0] != name || f[2] == "" || string.contains(f[2], "\n") {
+                list.push(mut scores.wrong, "\(dir)/\(name) \(exe[i])")
+                return Ok(())
+            }
+            let ps: u64 = int.parse(f[1]) ?=> |_| "invalid ps for \(dir)/\(name)"
+            ((float.from_int(ps) : f64), ([clone(f[2])] : List[String]))
+        }
+        if elapsed <= 0.0 || !std.float.is_finite(elapsed) || list.is_empty(result_fields) {
+            return Error("no time or answer for \(dir)/\(name)")
+        }
+        if list.is_empty(expected[i]) {
+            expected[i] = clone(result_fields)
+        }
+        if result_fields != expected[i] {
+            list.push(mut scores.wrong, "\(dir)/\(name) \(exe[i])")
+            return Ok(())
+        }
+        list.push(
+            mut samples[i],
+            mine.kit_score.ArmSample(rep, cycles: counts.cycles, instructions: counts.instructions),
+        )
+        if float.eq(best[i], 0.0) || elapsed < best[i] {
+            best[i] = elapsed
+        }
+    }
+    let mut wrong = false
+    for i in 0u64 .. 2 {
+        if expected[i] != expected[2] {
+            list.push(mut scores.wrong, "\(dir)/\(name) \(exe[i]) vs \(peer)")
+            wrong = true
+        }
+    }
+    if wrong {
+        return Ok(())
+    }
+    let mut stats: List[mine.kit_score.ArmStats] = []
+    for arm in samples {
+        list.push(mut stats, option.unwrap(mine.kit_score.summarize_arm(arm)))
+    }
+    list.push(
+        mut scores.rows,
+        mine.kit_score.comparison_row(suite, peer, "\(dir)/\(name)", stats, best),
+    )
+    Ok(())
+}
+
+fn catalog(text: String) -> Result[Map[String, u64], String] {
+    let mut rounds: Map[String, u64] = map.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let Some((name, n)) = string.split_once(line, "\t") else {
+            return Error("invalid list")
+        }
+        let count: u64 = int.parse(n) ?=> |_| "invalid rounds"
+        if count == 0 || name == "" || map.contains(rounds, name) {
+            return Error("invalid or duplicate kernel")
+        }
+        map.insert(mut rounds, string.from(name), count)
+    }
+    if map.len(rounds) == 0 {
+        return Error("empty list")
+    }
+    Ok(take rounds)
+}
+
+fn score_kernels(
+    h: PeerHost,
+    mut scores: Scores,
+    shard: String,
+    divisor: u64,
+) -> Result[(), String] {
+    let dir = "corpus/\(shard)"
+    let mut raw = ""
+    std.file.read_string(h.root, mut raw, "\(dir)/ledger.tsv") ?=> |_| "missing ledger for \(dir)"
+    let mut held: Map[String, bool] = map.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if line == model.coverage.LEDGER_HEADER {
+            continue
+        }
+        let f = model.coverage.fields(line)
+        if list.len(f) != 8 {
+            return Error("invalid ledger for \(dir)")
+        }
+        if model.coverage.held_item(f) {
+            map.insert(mut held, clone(f[5]), true)
+        }
+    }
+    if shard == "programs" && map.len(held) == 0 {
+        return Error("missing program holdout markers")
+    }
+    let targets = catalog(command(h, dir, "./peer", ["list"])?.text)?
+    let mut names: List[String] = []
+    for (name, _) in targets {
+        list.push(mut names, clone(name))
+    }
+    list.sort_ordered(mut names)
+    for exe in ["./prev", "./curr"] {
+        let own = catalog(command(h, dir, exe, ["list"])?.text)?
+        if map.len(own) != map.len(targets) {
+            return Error("kernel list mismatch for \(dir)")
+        }
+        for name in names {
+            if map.get(own, name) != map.get(targets, name) {
+                return Error("kernel list mismatch for \(dir)")
+            }
+        }
+    }
+    for name in names {
+        let rounds = order.max(1u64, option.unwrap(map.get(targets, name)) / divisor)
+        let suite = if map.remove(mut held, name) != None || model.coverage.held_out(shard, name) {
+            "held-out/\(shard)"
+        } else {
+            "open/\(shard)"
+        }
+        score_case(h, mut scores, dir, suite, name, None, 0, "\(rounds)")?
+    }
+    if map.len(held) != 0 {
+        return Error("missing holdout in \(shard)")
+    }
+    Ok(())
+}
+
+fn score_kits(h: PeerHost, curr: String, divisor: u64) -> Result[(), String] {
+    let other = PeerHost(root: h.root, exec: h.exec, clock: h.clock, hirsel: clone(curr))
+    let rev = kit_revision(h)?
+    let next_rev = kit_revision(other)?
+    if string.trim(read_text(h.root, "prev-revision")?) != rev
+        || string.trim(read_text(h.root, "curr-revision")?) != next_rev {
+        return Error("kit changed during preparation")
+    }
+    let mut text = "prev \(rev)\ncurr \(next_rev)\ncorpus rounds divisor \(divisor)\n"
+    let mut scores = Scores(rows: [], wrong: [])
+    let ids = read_text(h.root, "portfolio")?
+    let mut at = 0u64
+    while let Some((dir, next)) = string.next_line(ids, at) {
+        at = next
+        let w = portable.workload.parse(read_text(h.root, "\(dir)/workload.json")?)?
+        let mut row = clone(w.rows[0])
+        std.list.retain(
+            mut row.metrics,
+            fn(m: portable.workload.Metric) -> bool {
+                m.source == portable.workload.Field("/kernel_ns")
+                    || m.source == portable.workload.Field("/ns")
+            },
+        )
+        if list.is_empty(row.metrics) || list.len(row.arms) < 2 {
+            return Error("no timing or peer for \(dir)")
+        }
+        for i in 1u64 .. list.len(row.arms) {
+            score_case(h, mut scores, dir, "portfolio", row.id, Some(clone(row)), i, "")
+                ?=> |why| "\(dir): \(why)"
+        }
+    }
+    let dirs = read_text(h.root, "shards")?
+    at = 0
+    while let Some((dir, next)) = string.next_line(dirs, at) {
+        at = next
+        score_kernels(h, mut scores, dir, divisor) ?=> |why| "\(dir): \(why)"
+    }
+    if kit_revision(h)? != rev || kit_revision(other)? != next_rev {
+        return Error("shared kit changed")
+    }
+    string.push(mut text, mine.kit_score.comparison(scores.rows, scores.wrong))
+    std.file.replace(h.root, "score.txt", string.as_bytes(text)) ?=> |_| "cannot write score"
+    Ok(())
+}

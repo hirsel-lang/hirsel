@@ -141,3 +141,143 @@ line. Case deltas and peer effects stay separate. Mechanism counts deduplicate
 by tag within each state. `activity` reports inventory refreshes this pass,
 current case runs and ablation attempts, and saved reductions present.
 These counts do not enter the ranking or savings totals.
+
+## Optimization checklist and port coverage
+
+Run from the checkout root. `RUN` is a new scratch directory. `RANKED`
+contains one directory per shard, each with a `ranked.tsv`. The Make target
+copies inputs into the ordinary discovery state layout. Set `SHARDS` to a
+space-separated list of shard directories to use unmerged ports. Otherwise
+it finds the ledgers under `tools/perf/corpus/*`. Omit `TRIALS` or `SNAPSHOT`
+to run without [peer trials](../variants/README.md#pass-screen) or a pinned
+test inventory.
+
+```sh
+make -f tools/perf/variants/Makefile coverage RUN="$(mktemp -d)" RANKED="$RANKED" SNAPSHOT="$SNAPSHOT" TRIALS="$TRIALS"
+```
+
+Discovery joins each port ledger by repository, full commit and path in
+`coverage.paths`. Each entry gives the associated family mechanisms, unique
+shard/kernel names and item counts. A path can have both a port and blocked
+items. An unchecked item, a directory hint and a row without a kernel provide
+no executable coverage. Family witnesses require the matching blob when a
+snapshot is supplied. Different revisions stay separate. Omitted paths have
+no recorded evidence. A port establishes a workload, never a successful
+optimization.
+
+Grouped ledger rows may start their notes with `items=N` and a breakdown
+such as `ported=1 same=2`. Counts must add up. Scalar's `known`, `refused`
+and `llvm_crash` count as blocked. Its scratch-only `screened` work counts
+as inapplicable to the portable suite. A 16-digit revision requires a
+matching full `revision=` pin in the first note for that repository and
+prefix. Ambiguous pins invalidate the shard.
+
+For each kernel above 1.3×, discovery recomputes the quotient from the two
+columns and requires positive digest confirmation. The unit stays attached
+to the evidence. It matches explicit vein or pass names first, then maps
+descriptions and compiler refusals to likely owners. These suggestions can
+be wrong. A library diagnosis can name the library directly. Unrecognized
+causes stay unclassified. Each match enters the same producer path as
+`mine programs`, with upstream items as hits and no invented frequency,
+live consumer or measured savings. Missing ports and failed comparisons go
+to quarantine. Alias rows share the same holdout decision. Both the program
+ledger marker and the GCC split are enforced before matching causes. The
+existing history and live-input notices are normal in an isolated run.
+
+### Sources and evidence
+
+[passes.tsv](passes.tsv) indexes distinct transformations, coalescing
+repeat visits, legacy wrappers and pass-manager adaptors. The baseline
+is per-module `-O3` on x86-64 Linux ELF with SelectionDAG, without LTO,
+PGO, sanitizers or extra target features beyond v3. Source registrations
+include conditional passes that can do nothing on particular inputs.
+Analyses, instrumenters and target setup appear only where they explain
+a decision or exclusion. `llvm-optional` and `audit` are supplemental.
+GCC rows cover distinct tree, IPA, RTL and i386 work including conditional
+and separately enabled optimizations. Common equivalents share a row,
+including `sched2` with `PostRAScheduler`, `loop_jam` with `LoopUnrollAndJam`,
+and `linterchange` with `LoopInterchange`.
+
+* [LLVM cdefaf46](https://github.com/llvm/llvm-project/tree/cdefaf466d8e446586b06649b952d281c71a66f4/llvm)
+  (Apache-2.0 WITH LLVM-exception). Follow `buildPerModuleDefaultPipeline`
+  and its simplification, inlining, optimization and vector pipelines in
+  `lib/Passes/PassBuilderPipelines.cpp`, the defaults in `PassesOptions.td`,
+  the loop adaptor in `include/llvm/Transforms/Scalar/LoopPassManager.h`,
+  `lib/CodeGen/TargetPassConfig.cpp`, `lib/Passes/CodeGenPassBuilder.cpp`
+  and `lib/Target/X86/{X86TargetMachine.cpp,X86Options.td}`. Cross-check
+  against `test/Other/new-pm-defaults.ll` and
+  `test/CodeGen/X86/opt-pipeline.ll` at that revision.
+* [GCC eb3a5bc5](https://github.com/gcc-mirror/gcc/tree/eb3a5bc50cff199934305bdd8ae0c0c19c5990c5/gcc)
+  (GPL-3.0-or-later). Follow `passes.def` with `config/i386/i386-passes.def`,
+  `opts.cc` and `common.opt`. The checklist contains independent summaries.
+
+Owners are relative to [the compiler](../../../compiler/hirsel-compiler/).
+For missing work the owner is the nearest implementation site. Missing
+and not-needed judgments are source assessments. Have and partial name
+a transformation law as `tests/file#function`, scoped to the behavior
+in the row. The checklist alone makes no claim that these laws ran on a
+particular kit. To execute the distinct witnesses from the checkout root
+use the selectors below.
+
+```sh
+awk -F '\t' 'NR>1 && $5!="-" {split($5,a,"#"); print "--exact local/hirsel_compiler@0/laws/" a[2]}' tools/perf/discovery/passes.tsv |
+  sort -u | xargs "$HOME/.cache/hirsel/live/hirsel" test compiler/hirsel-compiler --compile-timeout 12m
+```
+
+Four broader checks failed on compiler source `2593c7111e1`. The finite
+dispatch witness leaves the indirect prefix case in `inline_helper_laws`
+unresolved. Omitting dead helpers in a native image leaves transitive test
+callbacks in `check_build_policy_laws` unresolved. Removing constant result
+words and forwarding tagged results do not establish the full convention
+in `return_laws.known_result_words_stay_with_the_caller_on_every_path`.
+The sparse byte mask in `reuse_wave2_laws` also failed. Even a successful
+mask on a single byte would leave `MergeICmps` on adjacent loads open.
+
+### Reading the December findings on this tree
+
+Start in `lower_rewrite` for promotion, simplification, reuse, loops,
+packing and reachability. Consult the corresponding pass row for the
+witness and residual restriction. Use these consumers to check a change.
+
+| Consumer | Where to check |
+| --- | --- |
+| Radix restoration, decimal formatters, HTTP dates and time | `DivRemPairs` delays expansion until quotient and remainder facts are available. `Bounds`, `InstCombine` and `CorrelatedValuePropagation` retain intervals and known bits. Check the first failing edge as well as the reduced divide. |
+| Random words, float conversion and repeated reciprocal factors | `ConstantHoisting`, `Rematerialization`, `GreedyRA` and `MachineLICM` cover wide constants, the register pool, spill cost and cold edges. |
+| List indexing, byte writers and read-modify-write loops | `AddressFolding`, `X86OptimizeLEAs`, `SlotAlias`, `SROA`, `EarlyCSE`, `GVN` and `DSE` distinguish liveness, partial overlaps, cleanup, join intersections and separate header/word caches. |
+| Short helpers, callback calls and cleanup paths | `Inliner`, `IPSCCP`, `ipa_modref`, `InlineARC`, `TailCallElim` and `SiblingCalls` cover simplified cost, specialization, call effects, ownership and frame restoration. |
+| Count, sum, line scanning and byte comparisons | `PackedElements`, `LoopFullUnroll`, `LICM`, `LoopVectorize`, `SLPVectorizer`, `MemCpyOpt`, `ExpandMemCmp` and `convert_switch` separate physical stride, arithmetic, bulk operations and table selection. |
+| Math, bit operations and hot loops | `NativeFloat`, `TargetFeatures`, `MachineBlockPlacement`, `align_tight_loops` and `PostRAScheduler` distinguish native lowering, feature guards and layout from scheduling. |
+
+For a refusal, follow `lower_notes` to `evidence_checks` and
+`evidence_remarks`, then `standalone_debug` and the profile image reader.
+The existing static tuple records definition, instance, location, kind,
+outcome, count and details. Inspect `direct_cse`, `direct_licm`,
+`direct_address_fold`, `direct_const_mat`, `direct_unroll` and
+`direct_vectorize`. Use the pass, reason kind, decision evidence, decision
+ID, estimated upside and next step when present. Static estimates remain
+separate from dynamic measurements. The `Remarks` witness checks the
+opt-in sidecar and the ordinary build.
+
+Inspect the intervening IR and final instructions to check whether a
+refusal survived later passes.
+
+* For `v % 1000` followed by a subscript, compare `lower_bounds` and
+  `lower_facts` before `expand_const_div` in `lower_rewrite`. Check
+  `bounds.rem_no_proof` and `bounds.rem_no_match`. A quotient bound alone
+  cannot justify removing a remainder check.
+* For the reciprocal factor, `direct_registers.remake_constants`
+  distinguishes a sign-extended immediate from a value it can rebuild
+  after a spill. Inspect `reg.remake_too_wide` and `reg.remake_task_home`
+  separately. A value live across a hot loop can still win a register.
+* For a scaled address shared by a load and store, inspect
+  `encode.addr_base_live`, `encode.addr_base_stored` and
+  `encode.addr_intervening` in `x86_64_address`. A later write, a live
+  flag or a fault between uses can prevent folding the whole chain.
+* For helper size and aliasing, distinguish `inline.growth_cap` and
+  `inline.callback_unpriced` from `reuse.impure_call`, `reuse.after_fail`,
+  `dse.untracked_read` and `dse.failing_inst`. The first pair concerns
+  expansion costs. The last four protect observations and fault order.
+* For loops, start with `loops.licm_preheader`, `loops.unroll_trip_cap`,
+  `loops.unroll_size_cap`, `loops.wide_move_shape`, `loops.lane_work` and
+  `loops.vector_prefix`. The size limits on full unrolling differ from the
+  limits for loop versioning. Check scalar tails and partially filled outputs.

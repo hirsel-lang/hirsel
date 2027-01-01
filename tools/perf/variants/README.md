@@ -72,6 +72,87 @@ ratio differing from unity by more than both 1% and four times the largest
 relative MAD across both arms and their paired ratios. Hirsel build time is
 a single observation, so only C comparisons have paired compile deltas.
 
+## Pass screen
+
+The [checklist](../discovery/passes.tsv) also drives the broader C twin
+screen. Use the same Linux CPU and scratch directory rules as above, with
+the published live kit, GCC and Clang installed under `/usr/bin`.
+
+```sh
+run=$(mktemp -d)
+taskset -c "$CPU" make -f tools/perf/variants/Makefile passes CPU="$CPU" RUN="$run"
+```
+
+By default this runs nine veins. Override `VEINS` with comma-separated
+vein directory names. Each of the 52 switches changes one option on
+`-O3 -march=x86-64-v3 -ffp-contract=off`. A leading `--` goes through
+Clang's `-mllvm`. A GCC switch beside an LLVM name measures the closest
+GCC analogue. A dash means no independent switch was used for this
+toolchain, including mandatory lowering and passes coupled to other
+optimizations. Switching off a phase can change decisions downstream.
+
+First check each compiler against the vein's largest recorded answer.
+Scale its iteration count toward 8 ms and require the enabled result on
+every replay. Equal binary hashes leave both sample lists empty. Changed
+binaries get a warmup and nine alternating pairs, timed from launch to
+exit. The output `pass-trials.json` records compiler versions, geometry,
+checksums and raw nanoseconds. Pass it as `TRIALS` to the
+[coverage join](../discovery/README.md#optimization-checklist-and-port-coverage).
+Discovery checks the switch and source digest, reuses the paired test
+above and shows the largest resolved ratio of minimum disabled time to
+minimum enabled time. This screens for sensitivity on the measured twins.
+Only the separate matched-peer test checks attribution in the hot code.
+Neither establishes how much Hirsel would gain.
+
+## Two-kit score
+
+From the repository root on Linux x86-64-v3, set `PREV` and `CURR` to
+absolute kit executable paths ending in `/hirsel` with sibling `revision`
+files. Use a single logical `CPU` with access to user performance counters.
+Install Rust, GCC, perf and the native portable peers in
+`$HOME/.cache/hirsel-bench-peers` as for the portable benchmarks. Use a
+scratch directory outside the checkout.
+
+```sh
+run=$(mktemp -d)
+taskset -c "$CPU" make -f tools/perf/variants/Makefile score-kit CPU="$CPU" RUN="$run" PREV="$PREV" CURR="$CURR" SHARDS="tools/perf/corpus/programs tools/perf/corpus/gccvect"
+```
+
+Omitting `SHARDS` includes every directory under `tools/perf/corpus` with
+a ledger. Keep the same shards, sources and divisor when comparing runs.
+Reuse `RUN` for repeated builds of the same suite to reuse unchanged Rust
+peers. The runner compares the three `list` catalogs and uses the same
+suggested rounds for all arms. The first run with 160 programs and 776
+GCC probes took 13m19s to sample on one core. For a shorter comparison
+between kits, `ROUNDS_DIVISOR=8` reduces each corpus round count by a
+factor of eight, rounded down to at least one. This took 8m46s to sample
+and 12m16s including builds. Fixed process costs then account for more of
+the counter totals. On the same kit, the held-out GCC cycle ratio fell
+from 1.971× to 1.570×. Use full rounds to compare with the baseline.
+
+The [Makefile](Makefile) pins a pool of 20 portable workloads with
+reproducible local inputs and native peers. Within each portfolio axis,
+sort by SHA-256 of `20270101/<entry directory name>` without a newline.
+Take at most two per axis and one per family, recording the 16 selected
+entries in `portfolio`. Use the first manifest row with all its peers.
+The portable judge checks the row's expected fields and equality fields.
+Corpus rows must return the same digest on every run. Failed comparisons
+appear under `wrong answer` and contribute no ratios.
+
+`score.txt` uses the miner's three-arm rotation and independent minima
+over three repetitions per arm. `perf stat` counts user cycles and
+instructions over the process lifetime including setup. Time comes from
+the workload's kernel timer or ps per element. Each triple gives previous
+kit / peer, current kit / peer and current / previous. Lower is better.
+Group ratios are geometric means. The combined portfolio gives each
+workload equal weight by first averaging its peer ratios geometrically.
+The three worst open and portfolio rows use current cycles relative to
+the peer. A change in wall time alone never labels a kernel slower.
+Only aggregate ratios and wrong answers are shown for held-out rows.
+One ledger note beginning with `held-out` covers every alias. In
+`gccvect`, an even last hex digit of the kernel name's SHA-256 also
+selects a holdout. Discovery applies the same rules before ranking.
+
 ## Equivalent source forms
 
 Set `source` to the final path of this run's raw JSONL.

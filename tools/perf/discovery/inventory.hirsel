@@ -425,3 +425,517 @@ fn discover_coverage(root: Dir, mut r: Report, previous: Option[CoverageCache]) 
     rank_coverage(mut c)
     r.coverage = take c
 }
+
+fn origin(source: String, revision: String, path: String) -> String {
+    let repo = match source {
+        "llvm-project" | "llvm" => "llvm/llvm-project",
+        "gcc" => "gcc-mirror/gcc",
+        _ => clone(source),
+    }
+    "\(repo)@\(revision):\(path)"
+}
+
+fn blank_path() -> PathCoverage {
+    PathCoverage(
+        mechanisms: [],
+        kernels: [],
+        ported: 0,
+        same: 0,
+        blocked: 0,
+        inapplicable: 0,
+        unchecked: 0,
+    )
+}
+
+type Kernel {
+    held: bool,
+    items: u64
+}
+
+fn count_item(mut path: PathCoverage, outcome: String, n: u64) -> Result[(), String] {
+    match outcome {
+        "ported" | "held-out" => {
+            path.ported += n
+        },
+        "same" => {
+            path.same += n
+        },
+        "unchecked" => {
+            path.unchecked += n
+        },
+        "blocked" | "known" | "refused" | "llvm_crash" => {
+            path.blocked += n
+        },
+        "inapplicable" | "screened" => {
+            path.inapplicable += n
+        },
+        _ => return Error("unknown outcome \(outcome)")
+    }
+    Ok(())
+}
+
+fn count_items(mut path: PathCoverage, outcome: String, note: String) -> Result[u64, String] {
+    let before = path.ported + path.same
+    let mut total = 1u64
+    let mut counted = 0u64
+    if string.starts_with(note, "items=") {
+        let mut at = 0u64
+        while let Some((word, next)) = string.next_split(note, at, " ") {
+            let Some((kind, value)) = string.split_once(word, "=") else {
+                break
+            }
+            if kind == "revision" {
+                break
+            }
+            let n: u32 = int.parse(value) ?=> |_| "invalid item count"
+            if at == 0 {
+                total = int.widen(n)
+            } else {
+                count_item(mut path, kind, int.widen(n))?
+                counted += int.widen(n)
+            }
+            at = next
+        }
+    }
+    if total == 0 || (counted != 0 && counted != total) {
+        return Error("inconsistent item count")
+    }
+    count_item(mut path, outcome, total - counted)?
+    Ok(path.ported + path.same - before)
+}
+
+fn ports(
+    raw: String,
+    shard: String,
+    mut paths: Map[String, PathCoverage],
+) -> Result[Map[String, Kernel], String] {
+    let mut at = 0u64
+    let mut seen: Map[String, bool] = map.new()
+    let mut kernels: Map[String, Kernel] = map.new()
+    let mut pins: Map[(String, String), String] = map.new()
+    while let Some((line, next)) = string.next_line(raw, at) {
+        if at == 0 && line == model.coverage.LEDGER_HEADER {
+            at = next
+            continue
+        }
+        at = next
+        let f = model.coverage.fields(line)
+        if list.len(f) != 8 || f[0] == "" || f[2] == "" || f[3] == "" {
+            return Error("invalid item at byte \(at)")
+        }
+        let mut revision = clone(f[1])
+        if !model.wire.is_commit(revision) {
+            let prefix = (clone(f[0]), clone(revision))
+            if let Some((_, rest)) = string.split_once(f[7], "revision=") {
+                let full = match string.split_once(rest, " ") {
+                    Some((word, _)) => string.from(word),
+                    None => string.from(rest),
+                }
+                if !model.wire.is_hex(revision, 16)
+                    || !model.wire.is_commit(full)
+                    || !string.starts_with(full, revision)
+                    || (map.contains(pins, prefix) && map.get(pins, prefix) != Some(view full)) {
+                    return Error("ambiguous revision at byte \(at)")
+                }
+                map.insert(mut pins, clone(prefix), take full)
+            }
+            let Some(pin) = map.get(pins, prefix) else {
+                return Error("unresolved revision at byte \(at)")
+            }
+            revision = clone(pin)
+        }
+        let key = origin(f[0], revision, f[2])
+        let item = "\(key)\t\(f[3])"
+        if map.contains(seen, item) {
+            return Error("duplicate \(item)")
+        }
+        map.insert(mut seen, take item, true)
+        let mut path = option.unwrap_or(map.remove(mut paths, key), blank_path())
+        let items = count_items(mut path, f[4], f[7])?
+        if items != 0 {
+            if f[5] == "" || f[5] == "-" {
+                return Error("missing kernel at byte \(at)")
+            }
+            let name = "\(shard)/\(f[5])"
+            if !list.contains(path.kernels, name) {
+                list.push(mut path.kernels, take name)
+            }
+            let mut k = option.unwrap_or(
+                map.remove(mut kernels, f[5]),
+                Kernel(held: false, items: 0),
+            )
+            k.held = k.held || model.coverage.held_item(f)
+            k.items += items
+            map.insert(mut kernels, clone(f[5]), take k)
+        }
+        map.insert(mut paths, take key, take path)
+    }
+    Ok(take kernels)
+}
+
+fn cause_owner(
+    reason: String,
+    cause: String,
+    passes: List[model.ablation.Pass],
+    veins: List[String],
+) -> (String, String) {
+    let mut words = "\(cause) \(reason)"
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_word(
+        words,
+        at,
+        fn(c: char) -> bool {
+            !char.is_ascii_digit(c) && !char.is_ascii_alpha(c) && c != '_' && c != '-'
+        },
+    ) {
+        at = next
+        if list.contains(veins, word) {
+            return (string.from(word), "tools/perf/mine/veins/\(word)")
+        }
+        for p in passes {
+            if p.name == word && p.owner != "-" {
+                return (clone(p.name), "compiler/hirsel-compiler/\(p.owner)")
+            }
+        }
+    }
+    string.make_ascii_lower(mut words)
+    if string.contains(words, "ordered cursor") {
+        return ("std.omap", "core/std/omap.hirsel")
+    }
+    let mut matched = ""
+    for (
+        needle,
+        name,
+    ) in [
+        ("sched2", "PostRAScheduler"),
+        ("rtl_avoid_store_forwarding", "X86AvoidStoreForwardingBlocks"),
+        ("loop_jam", "LoopUnrollAndJam"),
+        ("linterchange", "LoopInterchange"),
+        ("fp-pair -", "InstCombine"),
+        ("float -", "NativeFloat"),
+        ("quotient -", "DivRemPairs"),
+        ("predicate -", "AggressiveInstCombine"),
+        ("flags -", "X86FixupSetCC"),
+        ("leaf -", "MachineCopyPropagation"),
+        ("word -", "ext_dce"),
+        ("powers -", "InstSimplify"),
+        ("store -", "EarlyCSE"),
+        ("dispatch -", "CalledValuePropagation"),
+        ("list -", "Bounds"),
+        ("saturation", "VectorCombine"),
+        ("branch -", "EarlyIfConverter"),
+        ("stable and record sort", "x64-list-sort-scoped-less-call"),
+        ("radix formatting", "x64-decimal-radix-div-loop"),
+        ("string construction", "reserve-with-room-calls"),
+        ("sign extension", "ext_dce"),
+        ("wide counting", "BDCE"),
+        ("status register", "MachineCopyPropagation"),
+        ("fold -", "InstCombine"),
+        ("permutation -", "BDCE"),
+        ("nan checks", "NativeFloat"),
+        ("exceptional divisors", "CorrelatedValuePropagation"),
+        ("reciprocal product", "DivRemPairs"),
+        ("floating builtins", "InjectTLIMappings"),
+        ("numeric conversion", "LoopVectorize"),
+        ("bit operations", "InstCombine"),
+        ("saturating", "VectorCombine"),
+        ("lagged values", "LoopLoadElimination"),
+        ("ordered recurrence", "LoopVectorize"),
+        ("self_recursion", "TailCallElim"),
+        ("fixed number of multiplies", "IndVarSimplify"),
+        ("straight line product", "IndVarSimplify"),
+        ("closed form", "IndVarSimplify"),
+        ("adjacent statements", "SLPVectorizer"),
+        ("straight-line", "SLPVectorizer"),
+        ("alias", "LoopVersioningLICM"),
+        ("overlap", "LoopVersioningLICM"),
+        ("adjacent loads", "LoopLoadElimination"),
+        ("interleav", "InterleavedAccess"),
+        ("stride", "InterleavedAccess"),
+        ("unroll", "LoopUnroll"),
+        ("early_exit", "short-loop-early-exit"),
+        ("first-element exit", "short-loop-early-exit"),
+        ("byte equality", "MergeICmps"),
+        ("block comparison", "ExpandMemCmp"),
+        ("spill", "GreedyRA"),
+        ("register pressure", "GreedyRA"),
+        ("live lane", "GreedyRA"),
+        ("library math", "InjectTLIMappings"),
+        ("math call", "InjectTLIMappings"),
+        ("inline", "Inliner"),
+        ("invariant", "LICM"),
+        ("guard", "CorrelatedValuePropagation"),
+        ("unproven_failure", "CorrelatedValuePropagation"),
+        ("bounds", "CorrelatedValuePropagation"),
+        ("overflow", "CorrelatedValuePropagation"),
+        ("division", "DivRemPairs"),
+        ("branch", "SimplifyCFG"),
+        ("address", "X86OptimizeLEAs"),
+        ("store forward", "X86AvoidStoreForwardingBlocks"),
+        ("copy", "MemCpyOpt"),
+        ("nested", "LoopInterchange"),
+        ("loop", "LoopVectorize"),
+        ("lane", "LoopVectorize"),
+        ("vector", "LoopVectorize"),
+        ("reduc", "LoopVectorize"),
+        ("map", "LoopVectorize"),
+        ("width", "LoopVectorize"),
+        ("stream", "LoopVectorize"),
+        ("element", "LoopVectorize"),
+        ("memory_access", "LoopVectorize"),
+        ("predicat", "LoopVectorize"),
+        ("dot product", "LoopVectorize"),
+        ("induction", "IndVarSimplify"),
+        ("integer idiom", "InstCombine"),
+        ("scalar", "InstCombine"),
+        ("direct_inlining", "Inliner"),
+        ("store_target_not_read", "LoopVectorize"),
+    ] {
+        if string.contains(words, needle) {
+            matched = clone(name)
+            break
+        }
+    }
+    if list.contains(veins, matched) {
+        return (clone(matched), "tools/perf/mine/veins/\(matched)")
+    }
+    for p in passes {
+        if p.name == matched {
+            return (clone(p.name), "compiler/hirsel-compiler/\(p.owner)")
+        }
+    }
+    ("unclassified", "compiler/hirsel-compiler")
+}
+
+fn ranked(
+    raw: String,
+    path: String,
+    shard: String,
+    kernels: Map[String, Kernel],
+    revision: String,
+    veins: List[String],
+    mut r: Report,
+    mut leads: List[Lead],
+) -> Result[(), String] {
+    let mut at = 0u64
+    let mut line_no = 0u64
+    let mut unit = ""
+    let mut seen: Map[String, bool] = map.new()
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        line_no += 1
+        if string.starts_with(line, "#") {
+            continue
+        }
+        if unit == "" {
+            unit = match line {
+                "kernel\thirsel_ps\trust_ps\tratio\tdigest_ok\treason\tcause" => "ps/element",
+                "kernel\thirsel_ins\trust_ins\tratio\tdigest_ok\treason\tcause" =>
+                    "instructions/call",
+                _ => return Error("expected ranked digest_ok and cause columns"),
+            }
+            continue
+        }
+        let f = model.coverage.fields(line)
+        if list.len(f) != 7 {
+            return Error("invalid row \(line_no)")
+        }
+        if model.coverage.held_out(shard, f[0]) {
+            continue
+        }
+        let Some(k) = map.get(kernels, f[0]) else {
+            note(mut r.quarantine, path, f[0], "no matching port")
+            continue
+        }
+        if k.held || f[5] == "held-out" || f[6] == "held-out" {
+            continue
+        }
+        if map.contains(seen, f[0]) {
+            return Error("duplicate kernel \(f[0])")
+        }
+        map.insert(mut seen, clone(f[0]), true)
+        if !list.contains(["yes", "true", "1", "ok"], f[4]) {
+            note(mut r.quarantine, path, f[0], "digest mismatch or not confirmed")
+            continue
+        }
+        let h = std.float.parse64(f[1]) ?=> |_| "invalid Hirsel time"
+        let p = std.float.parse64(f[2]) ?=> |_| "invalid Rust time"
+        if p <= 0.0 || h <= 0.0 || !std.float.is_finite(p) || !std.float.is_finite(h / p) {
+            return Error("invalid times")
+        }
+        if h / p <= 1.3 {
+            continue
+        }
+        let (family, owner) = cause_owner(f[5], f[6], r.coverage.passes, veins)
+        let row = programs.Row(
+            id: "corpus.\(shard).\(f[0])",
+            kind: "kernel_gap",
+            family: take family,
+            consumer: "\(shard)/\(f[0])",
+            owner: take owner,
+            evidence: "\(number(h / p))× (\(f[1]) vs \(f[2]) \(unit)), \(k.items) upstream items. \(f[5]) / \(f[6])",
+            source: "corpus",
+            revision: clone(revision),
+            next: "Replay the kernel and check the matching transformation.",
+            status: "lead",
+            evidence_path: clone(path),
+            hits: k.items,
+            seen_in_real_code: false,
+        )
+        if let Some(take x) = parse_lead(mut r, path, line_no, programs.encode(row)?)? {
+            list.push(mut leads, take x)
+        }
+    }
+    Ok(())
+}
+
+fn pass_evidence(root: Dir, mut c: CoverageLedger) -> Result[(), String] {
+    let Some(raw) = read_optional(root, "passes.tsv")? else {
+        return Ok(())
+    }
+    c.passes = model.ablation.checklist(raw)?
+    let Some(data) = read_optional(root, "pass-trials.json")? else {
+        return Ok(())
+    }
+    let fmt: std.json.Format[
+        List[model.ablation.PassTrial],
+    ] = result.unwrap(std.json.interop(RejectUnknown))
+    let trials = std.json.from_string_in_scope(fmt, data) ?=> |_| "invalid pass trials"
+    let mut switches: Map[String, String] = map.new()
+    for p in c.passes {
+        if p.disable != "-" {
+            map.insert(mut switches, clone(p.name), clone(p.disable))
+        }
+    }
+    let mut geometries: Map[String, String] = map.new()
+    let mut seen: Map[(String, String), bool] = map.new()
+    for t in trials {
+        let key = (clone(t.pass), clone(t.vein))
+        if map.get(switches, t.pass) != Some(view t.disable)
+            || map.contains(seen, key)
+            || t.compiler == ""
+            || t.checksum == ""
+            || t.iterations == 0
+            || string.contains(t.vein, "/")
+            || t.vein == "."
+            || t.vein == ".." {
+            return Error("unmatched pass trial \(t.pass)")
+        }
+        map.insert(mut seen, take key, true)
+        if !map.contains(geometries, t.vein) {
+            let source = read_optional(root, "veins/\(t.vein)/main.hirsel")?
+            let twin = read_optional(root, "veins/\(t.vein)/twin.c")?
+            let (Some(a), Some(b)) = (source, twin) else {
+                return Error("missing vein \(t.vein)")
+            }
+            map.insert(
+                mut geometries,
+                clone(t.vein),
+                std.sha256.hex(string.as_bytes("\(a)\x00\(b)")),
+            )
+        }
+        if map.get(geometries, t.vein) != Some(view t.geometry_sha256) {
+            return Error("changed vein \(t.vein)")
+        }
+        let mut group = option.unwrap_or(map.remove(mut c.effects, t.pass), [])
+        if list.is_empty(t.enabled) && list.is_empty(t.disabled) {
+            map.insert(mut c.effects, clone(t.pass), take group)
+            continue
+        }
+        let mut minima: List[u64] = []
+        for times in [clone(t.enabled), clone(t.disabled)] {
+            if list.len(times) != model.ablation.PAIRS {
+                return Error("incomplete trial")
+            }
+            let mut best = times[0]
+            for ns in times {
+                if ns == 0 || ns > 300000000000 {
+                    return Error("invalid trial time")
+                }
+                best = order.min(best, ns)
+            }
+            list.push(mut minima, best)
+        }
+        let paired = model.ablation.paired_delta(t.enabled, t.disabled)
+        list.push(
+            mut group,
+            PeerEffect(
+                vein: clone(t.vein),
+                compiler: clone(t.compiler),
+                off_over_on: float.from_int(minima[1]) / float.from_int(minima[0]),
+                paired: take paired,
+            ),
+        )
+        map.insert(mut c.effects, clone(t.pass), take group)
+    }
+    Ok(())
+}
+
+fn corpus_inputs(root: Dir, mut r: Report, mut leads: List[Lead]) {
+    if let Error(why) = pass_evidence(root, mut r.coverage) {
+        r.coverage.effects = map.new()
+        note(mut r.quarantine, "passes.tsv", "pass evidence", why)
+    }
+    for family in r.coverage.inventory {
+        if !current_family(r.coverage, family.key, family.mechanism) {
+            continue
+        }
+        let path = origin(family.key.upstream_repo, family.key.pinned_rev, family.path)
+        let mut p = option.unwrap_or(map.remove(mut r.coverage.paths, path), blank_path())
+        list.push(mut p.mechanisms, clone(family.mechanism))
+        map.insert(mut r.coverage.paths, take path, take p)
+    }
+    let mut veins = result.unwrap_or(input_names(root, "veins", ""), [])
+    std.list.retain(
+        mut veins,
+        fn(name: String) -> bool {
+            !string.contains(name, ".")
+        },
+    )
+    let shards = result.unwrap_or(input_names(root, "corpus", ""), [])
+    for shard in shards {
+        let dir = "corpus/\(shard)"
+        let path = "\(dir)/ledger.tsv"
+        let Ok(Some(raw)) = read_optional(root, path) else {
+            note(mut r.quarantine, path, shard, "missing or unreadable ledger")
+            continue
+        }
+        let mut paths = clone(r.coverage.paths)
+        let kernels = match ports(raw, shard, mut paths) {
+            Ok(take k) => take k,
+            Error(why) => {
+                note(mut r.quarantine, path, shard, why)
+                continue
+            }
+        }
+        r.coverage.paths = take paths
+        let table = "\(dir)/ranked.tsv"
+        let text = match read_optional(root, table) {
+            Ok(Some(take data)) => take data,
+            Ok(None) => continue,
+            Error(why) => {
+                note(mut r.quarantine, table, shard, why)
+                continue
+            }
+        }
+        let mut batch: List[Lead] = []
+        if let Error(
+            why,
+        ) = ranked(
+            text,
+            table,
+            shard,
+            kernels,
+            std.sha256.hex(string.as_bytes(raw)),
+            veins,
+            mut r,
+            mut batch,
+        ) {
+            note(mut r.quarantine, table, shard, why)
+        } else {
+            for lead in batch {
+                list.push(mut leads, clone(lead))
+            }
+        }
+    }
+}
