@@ -1141,6 +1141,9 @@ A program that gives a task nearly all of a large root limit reports a
 peak says how much of the root limit was taken. For the memory that blocks used,
 read `peak_live_bytes`.
 
+On Linux a block of 8 MiB or more asks for 2 MiB pages, so `resident_bytes` can rise
+2 MiB at a time as such a block fills.
+
 The `free_pages` cache includes freed blocks over 2 MiB. A run keeps no more bytes of
 them than it has freed and then asked for again, and at most 64 blocks or an eighth of
 its root limit, whichever is less. So a block that is used once is not kept. After a
