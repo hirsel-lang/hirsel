@@ -1479,6 +1479,14 @@ fn validate_outside(
     Ok((take out, remapped))
 }
 
+fn same_site_file(cache: FactCache, m: source.syntax.Module, c: check.Checked, i: u64) -> bool {
+    let Some(u) = check.body_unit(m, c, i) else {
+        return false
+    }
+    let file: u64 = int.widen(u)
+    file < list.len(cache.file_same) && cache.file_same[file]
+}
+
 fn site_matches(
     cache: FactCache,
     m: source.syntax.Module,
@@ -1488,30 +1496,29 @@ fn site_matches(
     embedded: List[u64],
     mut marks: check.TypeMarks,
 ) -> bool {
-    let mut unchanged = match check.body_unit(m, c, i) {
-        Some(u) => int.widen(u) < list.len(cache.file_same) && cache.file_same[int.widen(u)],
-        None => false,
-    }
-    if unchanged {
+    if same_site_file(cache, m, c, i) {
+        let mut unchanged = true
         for g in embedded {
-            match check.body_unit(m, c, g) {
-                Some(u) => {
-                    let gu: u64 = int.widen(u)
-                    if gu >= list.len(cache.file_same) || !cache.file_same[gu] {
-                        unchanged = false
-                        break
-                    }
-                }
-                None => {
-                    unchanged = false
-                    break
-                }
+            if !same_site_file(cache, m, c, g) {
+                unchanged = false
+                break
             }
         }
+        if unchanged {
+            return true
+        }
     }
-    if unchanged {
-        return true
-    }
+    same_site_text(m, c, i, expected, embedded, mut marks)
+}
+
+fn same_site_text(
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    expected: Bytes,
+    embedded: List[u64],
+    mut marks: check.TypeMarks,
+) -> bool {
     match check.body_sites_for(m, c, i, embedded, mut marks) {
         Some(actual) => string.as_bytes(actual) == expected,
         None => false,
@@ -3353,8 +3360,17 @@ fn same_stop_locations(
     true
 }
 
+fn observation_limits(facts: SavedFacts) -> List[u64] {
+    let mut limits: List[u64] = []
+    ir.fill(mut limits, int.widen::[u8, u64](lower.NAMED_VALUE) + 1, list.len(facts.names))
+    limits[int.widen(lower.CONSTANT_VALUE)] = list.len(facts.const_ids)
+    limits[int.widen(lower.TARGETS)] = list.len(facts.target_tys)
+    limits[int.widen(lower.HELD_PAYLOADS)] = list.len(facts.held_ids)
+    take limits
+}
+
 fn packed_observation(
-    facts: SavedFacts,
+    limits: List[u64],
     raw: Bytes,
     cache: FactCache,
     m: source.syntax.Module,
@@ -3365,23 +3381,35 @@ fn packed_observation(
     let pool = after_list(raw, after_list(raw, OUTSIDE_AT, READ_WIDTH), 4)
     let site = after_list(raw, pool, 32)
     let has_site = count_at(raw, site) != 0
-    let mut embedded: List[u64] = []
-    for k in 0u64 .. count_at(raw, OUTSIDE_AT) {
+    let mut unchanged = has_site && same_site_file(cache, m, c, i)
+    let reads = count_at(raw, OUTSIDE_AT)
+    for k in 0u64 .. reads {
         let at = OUTSIDE_AT + 4 + k * READ_WIDTH
         let kind = raw[at]
         let slot: u64 = int.widen(ir.word_le::[u32](raw, at + 1))
-        if !packed_observation_slot_valid(facts, kind, slot) {
+        if kind > lower.NAMED_VALUE || slot >= limits[int.widen(kind)] {
             return None
         }
-        if has_site && kind == lower.EMBEDDED {
-            ir.push(mut embedded, slot)
+        if unchanged && kind == lower.EMBEDDED {
+            unchanged = same_site_file(cache, m, c, slot)
         }
     }
     if has_site {
         let expected = ir.slice_list(raw, site + 8, after_list(raw, site + 4, 1))
-        if option.is_none(string.view_utf8(expected))
-            || !site_matches(cache, m, c, i, expected, embedded, mut marks) {
+        if option.is_none(string.view_utf8(expected)) {
             return None
+        }
+        if !unchanged {
+            let mut embedded: List[u64] = []
+            for k in 0u64 .. reads {
+                let at = OUTSIDE_AT + 4 + k * READ_WIDTH
+                if raw[at] == lower.EMBEDDED {
+                    ir.push(mut embedded, int.widen(ir.word_le::[u32](raw, at + 1)))
+                }
+            }
+            if !same_site_text(m, c, i, expected, embedded, mut marks) {
+                return None
+            }
         }
     }
     if count_at(raw, pool) == 1 {
@@ -3389,22 +3417,6 @@ fn packed_observation(
     } else {
         Some(None)
     }
-}
-
-// Delta has already compared every saved fact table with the current check before it reaches
-// observations. The packed row only needs its kind and slot bounds here. Constructing the
-// interned fact name for every read repeated that work for every observed proof.
-fn packed_observation_slot_valid(facts: SavedFacts, kind: u8, slot: u64) -> bool {
-    if kind == lower.CONSTANT_VALUE {
-        return slot < list.len(facts.const_ids)
-    }
-    if kind == lower.TARGETS {
-        return slot < list.len(facts.target_tys)
-    }
-    if kind == lower.HELD_PAYLOADS {
-        return slot < list.len(facts.held_ids)
-    }
-    kind <= lower.NAMED_VALUE && slot < list.len(facts.names)
 }
 
 fn delta_columns(
@@ -3628,6 +3640,7 @@ fn delta_columns(
         return None
     }
     if !list.is_empty(plan.observed) {
+        let limits = observation_limits(facts)
         let mut marks = check.type_marks(c)
         let mut cache = empty_fact_cache()
         if list.len(plan.layout) == list.len(c.around.layout) {
@@ -3664,7 +3677,7 @@ fn delta_columns(
                     }
                     proof.pool_digest
                 } else {
-                    packed_observation(facts, proof_bytes(facts, i)?, cache, m, c, i, mut marks)?
+                    packed_observation(limits, proof_bytes(facts, i)?, cache, m, c, i, mut marks)?
                 }
             } else {
                 if i - n >= list.len(p.helpers) {
@@ -3676,7 +3689,7 @@ fn delta_columns(
                     return None
                 }
                 i = int.widen(helper.1)
-                packed_observation(facts, raw, cache, m, c, i, mut marks)?
+                packed_observation(limits, raw, cache, m, c, i, mut marks)?
             }
             if let Some(expected) = pool {
                 if current_pool != expected {
