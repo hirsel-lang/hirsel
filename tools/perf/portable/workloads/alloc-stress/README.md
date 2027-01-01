@@ -5,7 +5,7 @@ beside the same work in C and Rust. Both peers use glibc's allocator. They are b
 `-O3 -march=x86-64-v3 -pthread` and Rust 1.99.0 `-C opt-level=3 -C target-cpu=x86-64-v3`.
 
 Run `bash hirsel-perf/run --rows alloc-stress` in a Linux x86-64 bundle with GCC, GNU Make, Rust
-1.99.0 and CPUs 0, 2, 8 and 10. A row is named by its workload and its number of threads.
+1.99.0 and four available physical cores. A row is named by its workload and its number of threads.
 
 ## Workloads
 

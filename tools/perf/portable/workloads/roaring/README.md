@@ -2,7 +2,7 @@
 
 Run `bash hirsel-perf/run --rows roaring` in the unpacked x86-64 Linux bundle.
 GCC, GNU Make and coreutils are required. The driver uses
-[collections](https://github.com/hirsel-lang/collections/tree/cb04a16d936caae9db034bbdc1e82bd9f0956cbb)
+[collections](https://github.com/hirsel-lang/collections/tree/e1b65dcb83c1eae3426e0b14dbcc184433f0d539)
 from the bundled `hirsel/collections.hpkg`. Setup pins the archive by root in
 the isolated driver before the frozen build. The shared performance workspace
 keeps its existing collections dependency. To refresh the archive, run
@@ -52,39 +52,42 @@ Hirsel retains bounds and arithmetic checks. C uses upstream release settings.
 The Hirsel driver targets `x86-64-v3`. CRoaring picks its AVX2 code at run time
 on the same processors, and its AVX-512 code where the processor has that.
 
-Medians of five interleaved runs on an idle performance core of a Core i9-13900
-follow, per pair of sets, and per lookup for `contains`. Instructions repeat
-exactly. The cycles of short rows vary by up to a fifth between runs.
+The table reports median user instructions and cycles per pair, or per lookup
+for `contains`. Five interleaved runs after one warmup used a single pinned
+performance core on a Core i9-13900, Hirsel at `90be8c2b983` and GCC 15.2.
+CRoaring selected AVX2. The ratio divides Hirsel cycles by CRoaring cycles
+before rounding.
 
 | Row | Hirsel instructions | CRoaring | Hirsel cycles | CRoaring | Cycle ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `census-income` and | 1,149 | 1,228 | 177 | 354 | 0.50 |
-| `census-income` or | 2,040 | 1,883 | 355 | 396 | 0.90 |
-| `census-income` xor | 2,057 | 2,000 | 360 | 436 | 0.83 |
-| `census-income` diff | 1,939 | 1,722 | 339 | 373 | 0.91 |
-| `census-income_srt` and | 506 | 690 | 85 | 203 | 0.42 |
-| `census-income_srt` or | 1,119 | 1,094 | 218 | 252 | 0.86 |
-| `census-income_srt` xor | 1,134 | 1,092 | 218 | 264 | 0.83 |
-| `census-income_srt` diff | 1,056 | 1,014 | 205 | 241 | 0.85 |
-| `weather_sept_85` and | 2,574 | 3,080 | 457 | 955 | 0.48 |
-| `weather_sept_85` or | 6,510 | 10,551 | 1,434 | 2,264 | 0.63 |
-| `weather_sept_85` xor | 6,537 | 10,679 | 2,345 | 3,357 | 0.70 |
-| `weather_sept_85` diff | 6,150 | 9,874 | 2,424 | 3,684 | 0.66 |
-| `weather_sept_85_srt` and | 4,271 | 4,507 | 1,284 | 1,414 | 0.91 |
-| `weather_sept_85_srt` or | 8,698 | 9,832 | 3,334 | 3,817 | 0.87 |
-| `weather_sept_85_srt` xor | 8,731 | 10,074 | 3,241 | 3,666 | 0.88 |
-| `weather_sept_85_srt` diff | 7,745 | 9,258 | 1,626 | 2,194 | 0.74 |
-| `shapes` or | 3,152 | 2,693 | 1,662 | 1,440 | 1.15 |
-| `shapes` xor | 3,168 | 2,751 | 886 | 1,043 | 0.85 |
-| `arrays` and | 565,758 | 180,408 | 120,767 | 37,053 | 3.26 |
-| `arrays` contains | 293 | 210 | 72 | 82 | 0.88 |
-| `bitmaps` or | 122,977 | 57,691 | 54,819 | 28,414 | 1.93 |
-| `bitmaps` contains | 101 | 73 | 17 | 16 | 1.06 |
-| `gaps` contains | 101 | 60 | 29 | 20 | 1.47 |
-| `spans` and | 369,896 | 243,888 | 116,675 | 56,185 | 2.08 |
-| `spans` or | 363,334 | 270,923 | 117,489 | 63,179 | 1.86 |
-| `spans` contains | 296 | 169 | 74 | 182 | 0.41 |
+| `census-income` and | 1,082 | 1,228 | 170 | 329 | 0.52 |
+| `census-income` or | 1,779 | 1,883 | 348 | 386 | 0.90 |
+| `census-income` xor | 1,798 | 2,000 | 340 | 429 | 0.79 |
+| `census-income` diff | 1,732 | 1,722 | 301 | 364 | 0.83 |
+| `census-income_srt` and | 474 | 690 | 77 | 178 | 0.43 |
+| `census-income_srt` or | 1,011 | 1,094 | 183 | 259 | 0.71 |
+| `census-income_srt` xor | 1,026 | 1,092 | 187 | 248 | 0.76 |
+| `census-income_srt` diff | 971 | 1,014 | 176 | 248 | 0.71 |
+| `weather_sept_85` and | 2,416 | 3,080 | 393 | 899 | 0.44 |
+| `weather_sept_85` or | 5,956 | 10,551 | 1,262 | 2,219 | 0.57 |
+| `weather_sept_85` xor | 5,995 | 10,679 | 1,242 | 2,223 | 0.56 |
+| `weather_sept_85` diff | 5,683 | 9,874 | 1,183 | 2,215 | 0.53 |
+| `weather_sept_85_srt` and | 4,018 | 4,507 | 715 | 1,295 | 0.55 |
+| `weather_sept_85_srt` or | 7,782 | 9,832 | 1,599 | 2,165 | 0.74 |
+| `weather_sept_85_srt` xor | 7,831 | 10,074 | 1,559 | 2,209 | 0.71 |
+| `weather_sept_85_srt` diff | 7,004 | 9,258 | 1,496 | 2,170 | 0.69 |
+| `shapes` or | 2,901 | 2,693 | 814 | 1,039 | 0.78 |
+| `shapes` xor | 2,913 | 2,751 | 809 | 1,042 | 0.78 |
+| `arrays` and | 394,845 | 180,408 | 81,955 | 37,243 | 2.20 |
+| `arrays` contains | 280 | 210 | 70 | 81 | 0.86 |
+| `bitmaps` or | 107,937 | 57,691 | 32,555 | 19,946 | 1.63 |
+| `bitmaps` contains | 96 | 73 | 16 | 16 | 1.02 |
+| `gaps` contains | 96 | 60 | 16 | 12 | 1.39 |
+| `spans` and | 262,918 | 243,888 | 61,319 | 56,032 | 1.09 |
+| `spans` or | 257,522 | 270,923 | 58,736 | 60,763 | 0.97 |
+| `spans` contains | 263 | 169 | 66 | 170 | 0.39 |
 
-Array intersections stay behind because CRoaring compares strings of eight
-values with one `pcmpistrm`, and because the merge loops of a program with tasks
-stay in 128-bit halves (`x64-avx2-held-steps`).
+An array intersection compares two blocks of eight values. When the end of one
+block also covers the first four values of the other, both arrays advance.
+CRoaring can compare whole blocks with `pcmpistrm` once both arrays are past
+zero. This row still takes more than twice as many cycles in Hirsel.

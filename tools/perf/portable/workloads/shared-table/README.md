@@ -5,7 +5,7 @@ does with its configuration, against Rust 1.99.0 built with `-C opt-level=3 -C t
 The total work is the same at every width, so the rows form a strong-scaling curve.
 
 Run `bash hirsel-perf/run --rows shared-table` in a Linux x86-64 bundle with GNU Make, Rust 1.99.0
-and separate physical cores at CPUs 0, 2, 4, 6, 8, 10, 12 and 14.
+and eight distinct physical cores within the runner’s CPU affinity.
 
 ## Work
 

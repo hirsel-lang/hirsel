@@ -11,10 +11,8 @@ Setup needs Rust and Cargo 1.99.x, Go 1.27.5, and access to the locked crates
 through Cargo's cache, a configured vendor directory or the registry. It copies
 the Tokio 1.53.2 project into the bundle's scratch area before building. Missing
 toolchains or fewer than four available CPUs from the mask give `UNMET`.
-For a new host, check that CPUs 0,2,8,10 are distinct physical cores and
-performance cores on a hybrid CPU. If necessary change the mask before packing, in the
-prerequisite and all three commands together. The bundle records the change
-in the workload digest.
+The runner assigns all three engines the same four distinct cores within
+its affinity, using performance cores on a hybrid CPU.
 
 Hirsel uses `spawn_unit` and bounded connections, with the worker pool sized
 from the four-CPU affinity mask. Tokio runs the coordinator and children on

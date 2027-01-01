@@ -6,7 +6,7 @@ AVX2, and at least eight CPUs. The Hirsel driver calls `runner.mpmc_queue` from 
 
 Rows vary producer/consumer counts (`1, 2, 4, 8`), queue capacities (`64, 1,024, 65,536`), and
 fixed inline payload sizes (`0, 8, 64, 256` bytes) across `1,000,000` events per timed run under
-identical pinned CPUs (`0,2` for `1p1c`, `0,2,4,6` for `2p2c`, `0,2,4,6,8,10,12,14` for `4p4c`/`8p8c`). Thread/unit creation, SplitMix64 schedule and payload-pool
+the same pinned physical cores (two for `1p1c`, four for `2p2c`, eight for `4p4c` and `8p8c`). Thread/unit creation, SplitMix64 schedule and payload-pool
 preloading, warmup, oracle verification, and teardown stay outside the timed and perf-counted
 window.
 

@@ -553,9 +553,62 @@ fn launch(
     exit: u64,
     timeout_s: u64,
 ) -> Result[(String, f64), String] {
-    let words = launch_words(dir, side, watch, server, argv)
+    let (
+        take stdout,
+        ns,
+        _,
+    ) = launch_sequence(env, dir, side, watch, server, argv, exit, timeout_s, [])?
+    Ok((take stdout, ns))
+}
+
+/// A Linux resident leaves its process group. Keep one direct child alive across the
+/// edit so Exec collects the detached compiler when the measured launch ends.
+const RESIDENT: String =
+    #|set -u
+    #|steps=$1
+    #|shift
+    #|for ((i = 0; i < steps; i++)); do
+    #|  count=$1
+    #|  shift
+    #|  if ((i == 0)); then export HIRSEL_RESIDENT_TRACE=1; fi
+    #|  bash "${@:1:count}" </dev/null >/dev/null
+    #|  printf -v status '\\%03o' "$?"
+    #|  printf '%b' "$status"
+    #|  unset HIRSEL_RESIDENT_TRACE
+    #|  IFS= read -rn 1 || exit 125
+    #|  shift "$count"
+    #|done
+    #|export HIRSEL_RESIDENT_TRACE=1
+    #|exec bash "$@" </dev/null
+
+fn launch_sequence(
+    env: Env,
+    dir: String,
+    side: String,
+    watch: Watch,
+    server: Option[workload.Server],
+    argv: List[String],
+    exit: u64,
+    timeout_s: u64,
+    before: List[(List[String], u64)],
+) -> Result[(String, f64, Option[u64]), String] {
     let mut args: List[Bytes] = list.new()
-    for a in words {
+    let stdin: Stdio = if list.is_empty(before) {
+        Discard
+    } else {
+        for word in ["-c", RESIDENT, "bash", "\(list.len(before))"] {
+            list.push(mut args, string.into_bytes(clone(word)))
+        }
+        for (command, _) in before {
+            let step = launch_words(dir, side, unwatched(), None, command)
+            list.push(mut args, string.into_bytes("\(list.len(step))"))
+            for word in step {
+                list.push(mut args, string.into_bytes(clone(word)))
+            }
+        }
+        Piped
+    }
+    for a in launch_words(dir, side, watch, server, argv) {
         list.push(mut args, string.into_bytes(clone(a)))
     }
     let spec = host.command.Spec(
@@ -568,21 +621,61 @@ fn launch(
         stderr_max: 0u64,
         timeout_ns: timeout_s * 1000000000u64,
     )
-    let until: Until = At(env.c, core.host.mono_ns(env.c) + spec.timeout_ns)
+    let mut until: Until = At(env.c, core.host.mono_ns(env.c) + spec.timeout_ns)
     let spawned = match std.process.spawn(
         env.e,
-        host.command.launch(spec, Discard, Piped, Discard),
+        host.command.launch(spec, take stdin, Piped, Discard),
     ) {
         Ok(take x) => take x,
         Error(GrantDenied(p)) => return Error("exec grant refused profile \(p)"),
         Error(Failed(_)) => return Error("\(argv[0]): bash did not start"),
     }
-    let Spawned(proc, _, stdout, _) = take spawned
+    let Spawned(proc, input, stdout, _) = take spawned
     let mut child = take proc
     let Some(pipe) = take stdout else {
         return Error(string.from("bash has no stdout pipe"))
     }
     let mut r = take pipe
+    let mut resident: Option[u64] = None
+    if !list.is_empty(before) {
+        let Some(take writer) = take input else {
+            return Error("bash has no stdin pipe")
+        }
+        let mut next = take writer
+        let mut status: Bytes = list.with_capacity(1)
+        for i in 0u64 .. list.len(before) {
+            let (command, expected) = view before[i]
+            until = At(env.c, core.host.mono_ns(env.c) + PREPARE_S * 1000000000u64)
+            list.clear(mut status)
+            let got = core.host.recv_bounded(mut r, mut status, 1, until) ?=> |e| {
+                if let TimedOut = e {
+                    "before: \(command[0]) ran longer than \(PREPARE_S) s"
+                } else {
+                    "before: cannot read the runner's pipe"
+                }
+            }
+            if got == 0 {
+                return Error("before: \(command[0]) ended without an exit code")
+            }
+            if int.widen(status[0]) != expected {
+                return Error(
+                    "before: \(command[0]) exited \(status[0]), not \(expected): \(complaint(env, side))",
+                )
+            }
+            let _ = read(env, "\(side)/out", CAPTURE_MAX) ?=> |why| "before: \(command[0]): \(why)"
+            if i == 0 {
+                resident = Some(
+                    resident_pid(read(env, "\(side)/err", CAPTURE_MAX)?, None)
+                        ?=> |why| "before: \(why)",
+                )
+            }
+            if let Ok(1) = core.host.send_pair(mut next, b".", b"", until) {
+                continue
+            }
+            return Error("before: cannot continue the sample")
+        }
+        until = At(env.c, core.host.mono_ns(env.c) + spec.timeout_ns)
+    }
     let ran = match marked(env, mut r, until) {
         Ok(ns) => ns,
         Error(TimedOut) => return Error("\(argv[0]) ran longer than \(timeout_s) s"),
@@ -612,7 +705,10 @@ fn launch(
         return Error("\(argv[0]) ended without a time")
     }
     let said = read(env, "\(side)/out", CAPTURE_MAX) ?=> |why| "\(argv[0]): \(why)"
-    Ok((said, float.from_int(ns)))
+    if option.is_some(resident) {
+        let _ = resident_pid(read(env, "\(side)/err", CAPTURE_MAX)?, resident)?
+    }
+    Ok((said, float.from_int(ns), resident))
 }
 
 /// The end of what a failed command wrote: its errors, or its output when it kept them there.
@@ -636,7 +732,160 @@ fn side_number(env: Env, side: String, name: String) -> Result[f64, String] {
     }
 }
 
-fn watch_of(env: Env, row: workload.Row) -> Watch {
+/// Keep perf on the performance CPUs available to the runner. On a uniform
+/// machine the scheduler already applies that mask and no taskset is needed.
+pub fn measured_affinity(allowed: String, performance: String) -> Result[(String, List[u64]), String] {
+    let Some(take cpus) = host.machine.parse_cpulist("\(allowed)\n") else {
+        return Error("invalid allowed CPU list")
+    }
+    if string.is_empty(performance) {
+        return Ok(("", take cpus))
+    }
+    let Some(cores) = host.machine.parse_cpulist("\(performance)\n") else {
+        return Error("invalid performance CPU list")
+    }
+    let mut at = 0u64
+    let mut eligible: List[u64] = list.new()
+    for cpu in cpus {
+        while at < list.len(cores) && cores[at] < cpu {
+            at += 1
+        }
+        if at == list.len(cores) {
+            break
+        }
+        if cores[at] == cpu {
+            list.push(mut eligible, cpu)
+        }
+    }
+    if list.is_empty(eligible) {
+        return Error("no performance CPU in the runner's affinity")
+    }
+    Ok((cpu_list(eligible), take eligible))
+}
+
+fn cpu_list(cpus: List[u64]) -> String {
+    let mut mask = string.new()
+    for cpu in cpus {
+        if !string.is_empty(mask) {
+            string.push(mut mask, ",")
+        }
+        string.push(mut mask, "\(cpu)")
+    }
+    take mask
+}
+
+fn affinity(env: Env, performance: bool) -> Result[(String, List[u64]), String] {
+    let Some(allowed) = proc_field(read(env, "/proc/self/status", 65536u64)?, "Cpus_allowed_list") else {
+        return Error("/proc/self/status names no allowed CPUs")
+    }
+    let mask = if performance {
+        kernel_line(env, PERFORMANCE_CPUS, "")
+    } else {
+        ""
+    }
+    measured_affinity(allowed, mask)
+}
+
+/// Each tuple names an allowed logical CPU and the first sibling reported
+/// by Linux. The sibling identifies a core even when it is outside our mask.
+/// A thread request uses additional siblings only after distinct cores.
+pub fn core_mask(topology: List[(u64, u64)], count: u64, threads: bool) -> Result[String, String] {
+    let mut used: List[u64] = list.new()
+    let mut chosen: List[u64] = list.new()
+    for (cpu, core) in topology {
+        if !list.contains(used, core) {
+            list.push(mut used, core)
+            list.push(mut chosen, cpu)
+            if list.len(chosen) == count {
+                return Ok(cpu_list(chosen))
+            }
+        }
+    }
+    if threads {
+        for (cpu, _) in topology {
+            if !list.contains(chosen, cpu) {
+                list.push(mut chosen, cpu)
+                if list.len(chosen) == count {
+                    return Ok(cpu_list(chosen))
+                }
+            }
+        }
+        return Error("need \(count) hardware threads, found \(list.len(chosen))")
+    }
+    Error("need \(count) distinct cores, found \(list.len(used))")
+}
+
+fn cpu_argument(a: String) -> bool {
+    a == "{cpu}" || string.starts_with(a, "{cores:") || string.starts_with(a, "{threads:")
+}
+
+fn bind_cpus(
+    env: Env,
+    cpus: List[u64],
+    argv: List[String],
+    mut vars: List[(String, String)],
+) -> Result[(), String] {
+    for word in argv {
+        if !cpu_argument(word) {
+            continue
+        }
+        let Some(key) = string.strip_suffix(string.slice(word, 1, string.byte_len(word)), "}") else {
+            return Error("invalid CPU argument \(word)")
+        }
+        let mut bound = false
+        for (name, _) in vars {
+            if name == key {
+                bound = true
+                break
+            }
+        }
+        if bound {
+            continue
+        }
+        if key == "cpu" {
+            list.push(mut vars, ("cpu", "\(cpus[0])"))
+            continue
+        }
+        let Some((kind, number)) = string.split_once(key, ":") else {
+            return Error("missing CPU count in \(word)")
+        }
+        let Ok(count) = int.parse_uint(number, 10) else {
+            return Error("invalid CPU count in \(word)")
+        }
+        if count == 0 || count > list.len(cpus) {
+            return Error("\(word) cannot use \(list.len(cpus)) available CPUs")
+        }
+        let mut topology: List[(u64, u64)] = list.new()
+        for cpu in cpus {
+            let path = "/sys/devices/system/cpu/cpu\(cpu)/topology/thread_siblings_list"
+            let Some(siblings) = host.machine.parse_cpulist(read(env, path, 4096u64)?) else {
+                return Error("invalid CPU topology in \(path)")
+            }
+            if !list.contains(siblings, cpu) {
+                return Error("CPU \(cpu) is absent from \(path)")
+            }
+            list.push(mut topology, (cpu, siblings[0]))
+        }
+        let mask = core_mask(topology, count, kind == "threads")?
+        list.push(mut vars, (string.from(key), take mask))
+    }
+    Ok(())
+}
+
+fn row_affinity(
+    env: Env,
+    row: workload.Row,
+    watch: Watch,
+    mut vars: List[(String, String)],
+) -> Result[String, String] {
+    let (take mask, cpus) = affinity(env, !list.is_empty(watch.events))?
+    for arm in row.arms {
+        bind_cpus(env, cpus, arm.argv, mut vars)?
+    }
+    Ok(take mask)
+}
+
+fn watch_of(row: workload.Row) -> Watch {
     let mut w = unwatched()
     for m in row.metrics {
         match m.source {
@@ -662,7 +911,6 @@ fn watch_of(env: Env, row: workload.Row) -> Watch {
                 list.push(mut w.events, clone(e))
             }
         }
-        w.cpus = kernel_line(env, PERFORMANCE_CPUS, "")
         w.fifo = row.perf_window
     }
     w
@@ -732,10 +980,37 @@ fn recorded(
     Ok((out, Some(take found)))
 }
 
+pub fn resident_pid(stderr: String, expected: Option[u64]) -> Result[u64, String] {
+    let mut found: Option[u64] = None
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(stderr, at) {
+        at = next
+        if let Some(raw) = string.strip_prefix(line, "hirsel: resident pid ") {
+            let Ok(pid) = int.parse_uint(raw, 10) else {
+                return Error("invalid resident pid")
+            }
+            if pid == 0 || option.is_some(found) {
+                return Error("expected one positive resident pid")
+            }
+            found = Some(pid)
+        }
+    }
+    let Some(pid) = found else {
+        return Error("missing resident pid")
+    }
+    if let Some(first) = expected {
+        if first != pid {
+            return Error("resident changed from pid \(first) to \(pid)")
+        }
+    }
+    Ok(pid)
+}
+
 fn sample(
     env: Env,
     row: workload.Row,
     arm: workload.Arm,
+    watch: Watch,
     dir: String,
     vars: List[(String, String)],
     mut reports: List[String],
@@ -747,6 +1022,7 @@ fn sample(
         Some(s) => Some(workload.Server(argv: workload.fill(s.argv, vars), ready: clone(s.ready))),
         None => None,
     }
+    let mut pending: List[(List[String], u64)] = list.new()
     for i in 0u64 .. list.len(arm.before) {
         let argv = workload.fill(arm.before[i], vars)
         let expected = if arm.refusal_before == Some(i + 1u64) {
@@ -754,13 +1030,26 @@ fn sample(
         } else {
             0u64
         }
-        let _ = launch(env, dir, side, unwatched(), None, argv, expected, PREPARE_S)
-            ?=> |why| "before: \(why)"
+        if arm.resident_before == Some(i + 1u64) || !list.is_empty(pending) {
+            list.push(mut pending, (take argv, expected))
+        } else {
+            let _ = launch(env, dir, side, unwatched(), None, argv, expected, PREPARE_S)
+                ?=> |why| "before: \(why)"
+        }
     }
-    let watch = watch_of(env, row)
     let argv = workload.fill(arm.argv, vars)
     let before = list.len(reports)
-    let run = launch(env, dir, side, watch, server, argv, arm.exit, row.timeout_s)
+    let run = launch_sequence(
+        env,
+        dir,
+        side,
+        watch,
+        server,
+        argv,
+        arm.exit,
+        row.timeout_s,
+        pending,
+    )
     let suite = workload.fill(["{product}"], vars)[0]
     if model.places.product(suite) {
         if let Ok(raw) = read(env, "\(side)/out", CAPTURE_MAX) {
@@ -780,7 +1069,7 @@ fn sample(
             return Error("missing product evidence")
         }
     }
-    let (stdout, wall_ns) = run?
+    let (stdout, wall_ns, resident) = run?
     let (around, artifact) = recorded(env, row, watch, side, wall_ns, vars)?
     if list.contains(argv, "--report-phases")
         || list.contains(argv, "--self-profile")
@@ -788,7 +1077,7 @@ fn sample(
             list.contains(argv, "--json")
                 && (list.contains(argv, "check") || list.contains(argv, "test"))
         ) {
-        if let Some(report) = judge.compiler_sample(stdout) {
+        if let Some(report) = judge.compiler_sample(stdout, resident) {
             list.push(mut reports, clone(report))
         }
     }
@@ -851,6 +1140,19 @@ fn measure(
         list.push(mut evidence, list.new())
         list.push(mut left, None)
     }
+    let mut watch = watch_of(row)
+    let mut bound = clone(vars)
+    let cpus = match row_affinity(env, row, watch, mut bound) {
+        Ok(take mask) => take mask,
+        Error(why) => {
+            let mut failed: List[Result[List[List[f64]], (judge.Status, String)]] = list.new()
+            for _ in row.arms {
+                list.push(mut failed, Error((Unmet, clone(why))))
+            }
+            return take failed
+        },
+    }
+    watch.cpus = take cpus
     let mut same: Option[List[String]] = None
     for k in 0u64 .. row.warmup + row.samples {
         let round = if k < row.warmup {
@@ -872,29 +1174,11 @@ fn measure(
             let engine = clone(row.arms[i].engine)
             let sample_dir = "\(row.id)-\(engine)-\(k)"
             let dir = "\(work)/\(sample_dir)"
-            let mut here = clone(vars)
+            let mut here = clone(bound)
             list.push(mut here, ("sample", "\(k)"))
             list.push(mut here, ("work", clone(dir)))
             list.push(mut here, ("sample_dir", take sample_dir))
-            if list.contains(row.arms[i].argv, "{cpu}") {
-                if let Ok(status) = read(env, "/proc/self/status", 65536u64) {
-                    if let Some(allowed) = proc_field(status, "Cpus_allowed_list") {
-                        let group = option.unwrap_or(
-                            string.find(allowed, 0, ","),
-                            string.byte_len(allowed),
-                        )
-                        let range = option.unwrap_or(string.find(allowed, 0, "-"), group)
-                        list.push(
-                            mut here,
-                            (
-                                "cpu",
-                                string.from(string.slice(allowed, 0, std.order.min(group, range))),
-                            ),
-                        )
-                    }
-                }
-            }
-            let got = sample(env, row, row.arms[i], dir, here, mut reports[i], mut left[i])
+            let got = sample(env, row, row.arms[i], watch, dir, here, mut reports[i], mut left[i])
             cleared(env, dir)
             let r = match take got {
                 Ok(take r) => take r,
@@ -1796,19 +2080,7 @@ fn profile_run(
         let workload_started = now_s(env)
         for row in rows {
             let mut vars = variables(o, f, work)
-            if let Ok(status) = read(env, "/proc/self/status", 65536u64) {
-                if let Some(allowed) = proc_field(status, "Cpus_allowed_list") {
-                    let group = option.unwrap_or(
-                        string.find(allowed, 0, ","),
-                        string.byte_len(allowed),
-                    )
-                    let range = option.unwrap_or(string.find(allowed, 0, "-"), group)
-                    list.push(
-                        mut vars,
-                        ("cpu", string.from(string.slice(allowed, 0, std.order.min(group, range)))),
-                    )
-                }
-            }
+            let _ = row_affinity(env, row, watch_of(row), mut vars)?
             list.push(mut vars, ("sample_dir", clone(work)))
             let spent = now_s(env) - workload_started
             let remaining = if spent >= PROFILE_WORKLOAD_BUDGET_S {
@@ -1869,10 +2141,10 @@ fn line(parts: List[String]) -> String {
 }
 
 /// The programs the runner itself needs for what the workload's rows record.
-fn outside(env: Env, f: Found) -> List[(String, List[String], String)] {
+fn outside(f: Found) -> List[(String, List[String], String)] {
     let mut all = unwatched()
     for r in f.w.rows {
-        let w = watch_of(env, r)
+        let w = watch_of(r)
         all.rss = all.rss || w.rss
         all.memory = all.memory || w.memory
         for e in w.events {
@@ -2031,7 +2303,7 @@ fn prepare(
 ) -> Result[(), (judge.Status, String)] {
     directory(env, "\(work)/.runner") ?=> |why| judge.failed(why)
     let mut needs = clone(f.w.requires)
-    for (name, argv, expect) in outside(env, f) {
+    for (name, argv, expect) in outside(f) {
         list.push(
             mut needs,
             workload.Need(name: clone(name), argv: clone(argv), expect: clone(expect)),
@@ -2041,7 +2313,15 @@ fn prepare(
     let mut tools: List[String] = list.new()
     for n in needs {
         let mut probe: List[String] = ["bash", "-c", "\"$@\" 2>&1", "bash"]
-        for a in workload.fill(n.argv, vars) {
+        let mut bound = clone(vars)
+        for word in n.argv {
+            if cpu_argument(word) {
+                let (_, cpus) = affinity(env, true) ?=> |why| (Unmet, clone(why))
+                bind_cpus(env, cpus, n.argv, mut bound) ?=> |why| (Unmet, clone(why))
+                break
+            }
+        }
+        for a in workload.fill(n.argv, bound) {
             list.push(mut probe, clone(a))
         }
         match launch(env, work, "\(work)/.runner", unwatched(), None, probe, 0u64, 60u64) {

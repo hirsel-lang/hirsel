@@ -37,7 +37,7 @@ before timing one unkeyed raw derivation. The interval includes working
 memory allocation, block filling and finalization. Process startup, input
 generation, PHC handling and comparison take place outside the interval.
 The runner alternates engines with one warmup and five samples per engine.
-Both use CPU 0 for one lane and CPUs 0, 2, 8 and 10 for four lanes.
+Both use the first available CPU for one lane and four distinct cores for four lanes.
 
 ## Smoke results
 

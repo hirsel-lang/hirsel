@@ -56,9 +56,8 @@ rejected input, byte refusal and restoration of all loaned cores.
 
 ## Measurements
 
-Use a machine with distinct physical cores at logical CPUs 0, 2, 8 and 10.
-Each parallel arm gets the first 1, 2 or 4 of these CPUs. The serial arm
-uses CPU 0. Both engines materialize the columns and run a complete warm
+Give the runner at least four distinct physical cores. Each parallel
+arm gets the first 1, 2 or 4 of these cores. The serial arm uses the first. Both engines materialize the columns and run a complete warm
 call before enabling counters. Each timed call includes range selection,
 task creation or pool dispatch, synchronization, partials and final merge.
 Per-call result consumption adds the same indexed count and sum to a token.

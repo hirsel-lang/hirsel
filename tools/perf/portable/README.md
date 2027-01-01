@@ -471,6 +471,12 @@ workloads packed in it, so share it only with people who may see them.
   samples, in the sample's working directory and outside the measurement.
   Set `refusal_before` to the one-based index of a step that must exit 1 during
   recovery testing. Every other step must succeed.
+  For a Hirsel resident edit, set `resident_before` to the one-based index of the
+  initial build. The runner keeps one shell session open through the measured
+  command. It enables `HIRSEL_RESIDENT_TRACE=1` on both builds and requires the
+  same resident PID for each. The runner records that PID as `resident_pid` in
+  compiler samples. The initial build and its resident stay outside the measured
+  command's cgroup and process counters. Wall time includes the wait for the resident.
 - An engine's command must end with the status `exit`, 0 unless given. A compiler
   that should refuse a broken program is measured this way.
 - `from` names where a metric comes from:
@@ -516,7 +522,12 @@ workloads packed in it, so share it only with people who may see them.
 - `{bundle}`, `{workload}`, `{toolchain}`, `{setup}`, `{work}` and `{sample}` name
   the bundle, the workload's directory, the bundled `hirsel` directory, the
   setup directory, the sample's empty working directory and its number.
-  `{cpu}` names the first CPU the runner may use on Linux.
+  For Linux CPU selection, use a whole argument in an engine or prerequisite.
+  `{cpu}` selects the first allowed CPU. `{cores:4}` selects four allowed CPUs on
+  distinct physical cores. `{threads:8}` selects eight hardware threads, taking
+  one per core before adding siblings. Both counts are configurable. The
+  runner reads Linux thread sibling lists and reports unmet requirements
+  when a mask cannot fit. Counter runs on hybrid hosts use performance cores.
 
 Unknown keys are refused.
 

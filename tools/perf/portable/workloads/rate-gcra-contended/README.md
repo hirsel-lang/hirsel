@@ -15,8 +15,8 @@ make -C "$out" -f "$PWD/Makefile" check
 
 ## Implementations
 
-The published package [hirsel-lang/rate](https://github.com/hirsel-lang/rate/tree/01842ebf0a794393a385306d3d7b99e1c821f664)
-is frozen at root `sha256:f97601dc2ca57f5ddd95aa7fe8f46fc68b0410e66d59f87180cd2ebf7f2047a5`.
+The package [hirsel-lang/rate](https://github.com/hirsel-lang/rate/tree/c7610e457f517d2ea7bf70eb93a7ad19dcc220ca)
+is frozen at root `sha256:bdfc3cae8eaf81863d5859b58204c585430b30a3eb8a1a546f151225bc916520`.
 The [driver](hirsel/main.hirsel) calls public `gcra.check`, `gcra.check_n`,
 `bucket.try_take` and `bucket.reserve`. The library provides mutable single-key
 values. The driver owns the keyed maps and delivers requests to their owners.
@@ -103,9 +103,9 @@ each engine requests a full burst at the final timestamp for every key.
 Its wait must equal the outstanding debt derived from accepted cells, so
 a lost final update remains visible even without another arrival.
 
-One warm-up pair precedes five alternating pairs per row. The Intel masks
-use CPUs 0, 2, 8 and 10 for four workers and add 1, 3, 9 and 11 for eight.
-Serial rows use CPU 0. Wall time spans the first release through the last
+One warm-up pair precedes five alternating pairs per row. Serial rows use the
+first available CPU. Four workers get distinct cores. Eight workers use
+eight hardware threads, preferring separate cores before siblings. Wall time spans the first release through the last
 completion. The FIFO-controlled perf window includes the same wave barriers.
 Input generation, map warmup, thread creation, result canonicalization,
 verification, hashing and process startup are outside the timed interval.
@@ -166,7 +166,7 @@ cost independently of maps, rate arithmetic and contention.
 
 ## Single-worker rows on 30 December 2026
 
-The pinned package was built with shared kit
+Package revision `01842ebf0a794393a385306d3d7b99e1c821f664` was built with shared kit
 `5e502e33816f24c34bfbee00dbdebd36de3d139f`. Instructions are exact. Both
 machines were busy, and a run costs up to 1.6 times the cycles while the
 sibling thread works. The cycle columns are therefore ratios, Hirsel over
