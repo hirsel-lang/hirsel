@@ -5034,6 +5034,108 @@ type TypedInput {
     from: closed.NativeSource
 }
 
+// A delta keeps one module, checked graph, view conventions and step policy
+// until it finishes the replayed members. Hand the unprojected inputs from its
+// result observations to those members, including callees common to several.
+// Neither the full walk nor an attempt that asks for more columns inherits them.
+pub opaque type ReplayInputs {
+    observing: bool,
+    rows: Map[u64, TypedInput]
+}
+
+pkg fn replay_members(mut p: Program, count: u64) {
+    if let Some(mut pending) = p.replay_inputs {
+        pending.observing = false
+    } else if count > 1 {
+        p.replay_inputs = Some(ReplayInputs(observing: false, rows: map.new()))
+    }
+}
+
+// At most 2 MiB of inputs. Both maps in a NativeBody start empty and
+// only grow. Skip populated maps whose backing capacity is unavailable.
+const REPLAY_INPUT_ROWS: u64 = 32
+
+const REPLAY_INPUT_BYTES: u64 = 65536
+
+fn fits_replay_input(input: TypedInput) -> bool {
+    let n = view input.native
+    if !map.is_empty(n.assertions) || !map.is_empty(n.callbacks) {
+        return false
+    }
+    let f = view n.body
+    let mut size = bytes[TypedInput]
+        + list.capacity(input.from.sig.params) * bytes[u32]
+        + list.capacity(input.from.sig.modes) * bytes[u8]
+        + list.capacity(input.from.captures) * bytes[u32]
+        + list.capacity(n.rows) * bytes[u32]
+        + list.capacity(n.functions) * bytes[u32]
+        + list.capacity(n.operations) * bytes[u32]
+        + list.capacity(n.literals) * bytes[u64]
+        + list.capacity(f.values) * bytes[source.closed_ops.ValueType]
+        + list.capacity(f.slots) * bytes[source.closed_ops.SlotType]
+        + list.capacity(f.addresses) * bytes[source.closed_ops.AddrSpec]
+        + list.capacity(f.blocks) * bytes[source.closed_ops.TypedBlock]
+        + list.capacity(f.inst_sites) * bytes[List[u32]]
+        + list.capacity(f.term_sites) * bytes[u32]
+    if size > REPLAY_INPUT_BYTES {
+        return false
+    }
+    for addr in view f.addresses {
+        size += list.capacity(addr.steps) * bytes[source.closed_ops.AddrStep]
+    }
+    for row in view f.inst_sites {
+        size += list.capacity(row) * bytes[u32]
+    }
+    for b in view f.blocks {
+        size += list.capacity(b.params) * bytes[u32]
+            + list.capacity(b.insts) * bytes[source.closed_ops.Inst]
+        if size > REPLAY_INPUT_BYTES {
+            return false
+        }
+        for inst in view b.insts {
+            if let Call(callee, _, args, out, _) = inst {
+                size += list.capacity(args) * bytes[source.closed_ops.CallArg]
+                    + list.capacity(out) * bytes[u32]
+                if let PrimitiveCall(_, data) = callee {
+                    size += list.capacity(data)
+                }
+            } else if let VecShuffle(_, _, _, _, lanes) = inst {
+                size += list.capacity(lanes)
+            } else if let Ended(scope) = inst {
+                size += (list.capacity(scope.kept_values) + list.capacity(scope.kept_addresses))
+                    * bytes[u32]
+            }
+        }
+        match view b.term {
+            Jump(edge) => {
+                size += list.capacity(edge.args) * bytes[u32]
+            }
+            Branch(_, yes, no) => {
+                size += (list.capacity(yes.args) + list.capacity(no.args)) * bytes[u32]
+            }
+            Switch(_, arms, other) => {
+                size += list.capacity(arms) * bytes[source.closed_ops.SwitchArm]
+                    + list.capacity(other.args) * bytes[u32]
+                for arm in arms {
+                    size += list.capacity(arm.edge.args) * bytes[u32]
+                }
+            }
+            Return(values) => {
+                size += list.capacity(values) * bytes[u32]
+            }
+            Unreachable | Raise(..) | Propagate => {}
+        }
+    }
+    size <= REPLAY_INPUT_BYTES
+}
+
+fn keep_replay_input(mut pending: ReplayInputs, take input: TypedInput) {
+    if map.len(pending.rows) < REPLAY_INPUT_ROWS && fits_replay_input(input) {
+        let target = input.target
+        ir.map_insert(mut pending.rows, target, take input)
+    }
+}
+
 // A trial and its embedding may each descend through several of the same callees.
 // One projection tree shares the most recent inputs, up to one full inline chain.
 // Take the input out while projecting it so nested calls can use the rest.
@@ -5061,7 +5163,15 @@ fn typed_function(
     index: u64,
 ) -> Result[(), String] {
     let mut prepared: Option[EmbeddedInput] = None
-    typed_target(m, c, mut l, index, mut prepared)
+    typed_target(m, c, mut l, index, mut prepared)?
+    if let Some(mut pending) = l.program.replay_inputs {
+        if let Some(take rows) = take prepared {
+            for take row in take rows {
+                keep_replay_input(mut pending, take row)
+            }
+        }
+    }
+    Ok(())
 }
 
 fn typed_target(
@@ -5072,10 +5182,19 @@ fn typed_target(
     mut prepared: Option[EmbeddedInput],
 ) -> Result[(), String] {
     let embedded = !list.is_empty(l.exits) && option.is_none(view l.ownership)
-    let prior = if embedded {
+    let mut prior = if embedded {
         prior_input(mut prepared, index)
     } else {
         None
+    }
+    // View returns can rewrite the typed graph during projection. Ownership
+    // tracing, unlike normal projection, also has to regenerate a trace.
+    let share = option.is_some(view l.program.replay_inputs)
+        && (embedded || !l.view_ptr && l.view_out == check.NONE && option.is_none(view l.ownership))
+    if share && option.is_none(view prior) {
+        if let Some(mut pending) = l.program.replay_inputs {
+            prior = ir.map_remove(mut pending.rows, index)
+        }
     }
     let mut trace = if let Some(q) = view l.ownership {
         Some(closed.NativeTrace(point: q.point, names: map.new(), events: []))
@@ -5106,6 +5225,13 @@ fn typed_target(
             ir.push(mut rows, take body)
         } else {
             prepared = Some([take body])
+        }
+    } else if share {
+        if let Some(mut pending) = l.program.replay_inputs && pending.observing {
+            keep_replay_input(
+                mut pending,
+                TypedInput(target: index, native: take native, from: take from),
+            )
         }
     }
     Ok(())
