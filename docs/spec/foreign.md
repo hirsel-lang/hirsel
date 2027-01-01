@@ -1485,6 +1485,7 @@ pointer is a 32-bit address in the instance's linear memory.
 | `u8` `u16` `u32` | `i32` | `uint8_t` .. `uint32_t` | passed zero-extended; a result takes the low bits, as the C ABI does |
 | `i8` `i16` `i32` | `i32` | `int8_t` .. `int32_t` | passed sign-extended; a result takes the low bits |
 | `u64` `i64` | `i64` | `uint64_t`, `int64_t` | by value |
+| `f16` | `f32` | `float` | widened exactly on entry to Wasm, rounded once on return |
 | `f32` `f64` | `f32` `f64` | `float`, `double` | by value; every NaN on either side is SEM-2's one NaN (FFI-14) |
 | declared result `Bytes` | `i64` | `uint64_t` | unsigned offset and length, 32 bits each |
 | result `()` | no result | `void` | |
@@ -1494,9 +1495,11 @@ pointer is a 32-bit address in the instance's linear memory.
 | `take p: foreign.Ptr[K]` | `i32` | `void *p` | a release (FFI-6) |
 | result `Option[foreign.Ptr[K]]` | `i32` | `void *` | 0 is `None` |
 
-WebAssembly has no binary16 value type. A Wasm foreign declaration with an `f16`
-parameter, result or list element is refused with FFI-12. Pass `u16` words using
-`float.to_bits16` and `float.from_bits16` to exchange binary16 data.
+The Wasm signature of an `f16` scalar uses `f32`, including for host imports.
+Conversion from `f32` to `f16` rounds to nearest with ties to even. A NaN becomes
+`0x7e00` in Hirsel and `0x7fc00000` in Wasm. A loan of `List[f16]` uses two
+little-endian bytes per element in linear memory. Its length counts elements.
+On copy-back each NaN becomes `0x7e00`. No Wasm half-precision extension is required.
 
 `Dir` is refused in a Wasm module, at the parameter: `FFI-12: a Wasm function takes
 no Dir`. Each header may promise `nowait`. A waiting import requires
