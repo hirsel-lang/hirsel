@@ -813,12 +813,17 @@ fn bounded_elements(
         list.push(mut k.cursor_at, at)
         list.push(mut k.made_in, if at == PR_NONE { PR_NONE } else { u.block[at] })
     }
+    let mut narrow: List[ir.AddressId] = []
     for a in reads {
         let i = small_only(b, u, ir.address_name(b, a))?
         let ir.Read(result: r, ..) = b.insts[i] else { return None }
         let v = ir.value_name(r)
         record_span(mut k, v, guess.0, guess.1)
         k.at[v] = i
+        if let Some(use_at) = small_only(b, u, v) {
+            if let ir.Compare(..) = b.insts[use_at] { continue }
+        }
+        list.push(mut narrow, a)
     }
     let mut turn = Turn(head: 0, before: [], left: TURN_FOLLOWS)
     for (x, t) in stores {
@@ -828,7 +833,7 @@ fn bounded_elements(
             return None
         }
     }
-    Some(take reads)
+    Some(take narrow)
 }
 
 fn fixed_length_reads(
@@ -1071,4 +1076,110 @@ fn table_lengths(
             }
         }
     }
+}
+
+fn owned_element(b: ir.Body, def: List[u64], ptr: u64) -> bool {
+    if def[ptr] == PR_NONE { return false }
+    let ir.Binary(op: ir.Add, left: base, right: offset, fail: None, ..) =
+        b.insts[def[ptr]] else { return false }
+    let at = def[ir.value_name(base)]
+    if at == PR_NONE { return false }
+    let ir.Read(address: a, ..) = b.insts[at] else { return false }
+    let Some(header) = mask_field(b, a, 0) else { return false }
+    let Some((_, scale)) = peel_scaled_idx_raw(b, def, ir.value_name(offset)) else { return false }
+    if scale != 8 || def[header] == PR_NONE { return false }
+    let ir.Call(call: c) = b.insts[def[header]] else { return false }
+    let ir.Direct(..) = b.calls[int.widen(c.id)].callee else { return false }
+    for row in view b.calls {
+        if row.args.len == 1 && frees_list(b, row) && pk_arg(b, row, 0) == header {
+            return true
+        }
+    }
+    false
+}
+
+type TableUpdate: plain {
+    block: u64,
+    test: u64,
+    before: ir.Range,
+    condition: ir.ValueId,
+    old: ir.ValueId,
+    value: ir.ValueId,
+    resume: ir.EdgeId,
+}
+
+fn table_update(b: ir.Body, f: PrFlow, t: u64, mut def: List[u64]) -> Option[TableUpdate] {
+    let block = b.blocks[t]
+    let ir.Branch(condition: c, yes: y, no: n) = block.term else { return None }
+    let mut i = ir.end(block.insts)
+    while i > int.widen(block.insts.start) && guard_pure_head_inst(b.insts[i - 1]) {
+        i -= 1
+    }
+    if i == int.widen(block.insts.start) || i == ir.end(block.insts) || f.exc[t] {
+        return None
+    }
+    let ir.Read(address: a, result: old) = b.insts[i - 1] else { return None }
+    let target = addr_access_step(b, a)?
+    if target.1 != 0 || target.2 != 8 || target.3 || machine.is_wide(b, old) {
+        return None
+    }
+    let mut work = store_path(b, f, y)?
+    let mut test = PR_NONE
+    let hit = b.blocks[work]
+    if let ir.Branch(condition: other, yes: next, no: exit) = hit.term {
+        if hit.insts.len != 1 || option.is_none(same_way(b, f, exit, n)) { return None }
+        test = int.widen(hit.insts.start)
+        let ir.Compare(result: r, ..) = b.insts[test] else { return None }
+        if other != r { return None }
+        work = store_path(b, f, next)?
+    }
+    let body = b.blocks[work].insts
+    if body.len < 2 { return None }
+    let ir.Store(..) = b.insts[ir.end(body) - 1] else { return None }
+    if list.is_empty(def) {
+        def = bound_defs(b, f)?
+    }
+    let (before, value) = store_arm(b, f, work, n, target, mut def)?
+    if !owned_element(b, def, target.0) || test != PR_NONE && !bool_word(b, def, c, 2) {
+        return None
+    }
+    Some(TableUpdate(block: t, test, before, condition: c, old, value, resume: n))
+}
+
+fn table_updates(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || list.is_empty(b.calls) || !know_flow(b, mut known) { return None }
+    let Some(f) = view known.flow else { return None }
+    if list.is_empty(f.headers) { return None }
+    let mut plans: List[TableUpdate] = []
+    let mut def: List[u64] = []
+    for t in f.order {
+        if let Some(plan) = table_update(b, f, t, mut def) { list.push(mut plans, plan) }
+    }
+    if list.is_empty(plans) { return None }
+    let mut w = ir.dup(b)
+    for x in plans {
+        let start = list.len(w.insts)
+        let range = b.blocks[x.block].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            predicate_push(mut w, b.insts[k], b.origins[k])
+        }
+        let last = ir.end(x.before)
+        let origin = b.origins[last + 1]
+        let mut condition = x.condition
+        if x.test != PR_NONE {
+            let ir.Compare(result: test, ..) = b.insts[x.test] else { return None }
+            predicate_push(mut w, b.insts[x.test], b.origins[x.test])
+            condition = predicate_binary(mut w, ir.BitAnd, condition, test, origin)
+        }
+        for k in int.widen(x.before.start) .. last {
+            predicate_push(mut w, b.insts[k], b.origins[k])
+        }
+        let value = predicate_call(mut w, machine.SELECT_WORD, [condition, x.value, x.old], origin)
+        let ir.Store(address: dst, ..) = b.insts[last + 1] else { return None }
+        predicate_push(mut w, b.insts[last], b.origins[last])
+        predicate_push(mut w, ir.Store(address: dst, value), origin)
+        w.blocks[x.block].insts = pk_range(start, list.len(w.insts))
+        w.blocks[x.block].term = ir.Jump(x.resume)
+    }
+    Some(keep_reached(w, reached_blocks(w)))
 }
