@@ -7,7 +7,16 @@ type Host {
 
 type Run {
     ns: u64,
+    peak_rss_bytes: Option[u64],
     text: String
+}
+
+fn peak_rss(reported: u64) -> Option[u64] {
+    if reported == 0 {
+        None
+    } else {
+        Some(reported)
+    }
 }
 
 fn capture(
@@ -30,6 +39,27 @@ fn capture_stream(
     diagnostics: bool,
     seconds: u64,
 ) -> Result[Run, String] {
+    let (
+        status,
+        take run,
+    ) = command_result(h, cwd, program, argv, input, environment, diagnostics, seconds)?
+    match status {
+        Exited(0) => Ok(take run),
+        Exited(code) => Error("\(program) exited \(code): \(run.text)"),
+        Signalled(sig) => Error("\(program) received signal \(sig)"),
+    }
+}
+
+fn command_result(
+    h: Host,
+    cwd: String,
+    program: String,
+    argv: List[String],
+    input: Bytes,
+    environment: List[(String, String)],
+    diagnostics: bool,
+    seconds: u64,
+) -> Result[(Termination, Run), String] {
     let mut words: List[Bytes] = []
     for arg in argv {
         list.push(mut words, string.into_bytes(clone(arg)))
@@ -107,12 +137,10 @@ fn capture_stream(
     }
     let status = exec.wait(mut child, until) ?=> |_| "\(program) wait failed or timed out"
     let ns = core.host.mono_ns(h.clock) - start
+    // Release the observed child after the exit timestamp, as drop would.
+    let peak = peak_rss(exec.release(take child))
     let text = string.from_utf8(take output) ?=> |_| "\(program) wrote invalid UTF-8"
-    match status {
-        Exited(0) => Ok(Run(ns: ns, text: take text)),
-        Exited(code) => Error("\(program) exited \(code): \(text)"),
-        Signalled(sig) => Error("\(program) received signal \(sig)"),
-    }
+    Ok((take status, Run(ns: ns, peak_rss_bytes: peak, text: take text)))
 }
 
 fn read_text(d: Dir, path: String) -> Result[String, String] {
@@ -175,17 +203,17 @@ fn load1(h: Host) -> Result[f64, String] {
     Ok(std.float.parse64(first) ?=> |_| "cannot parse load")
 }
 
-type SiblingProbe {
-    cpus: List[u64],
+type CpuProbe {
+    pinned: u64,
+    siblings: Result[List[u64], String],
     args: List[String]
 }
 
-fn sibling_probe(mask: String, pinned: u64) -> Result[SiblingProbe, String] {
+fn sibling_cpus(mask: String, pinned: u64) -> Result[List[u64], String] {
     let words = string.split(mask, ",")
     let n = string.piece_count(words)
     let mut found = false
     let mut cpus: List[u64] = []
-    let mut args: List[String] = ["-F"]
     for i in 0u64 .. n {
         let Some(word) = string.piece(words, n - 1 - i) else {
             return Error("Topology unavailable")
@@ -201,8 +229,6 @@ fn sibling_probe(mask: String, pinned: u64) -> Result[SiblingProbe, String] {
                     found = true
                 } else {
                     list.push(mut cpus, cpu)
-                    list.push(mut args, "-e")
-                    list.push(mut args, "cpu\(cpu) ")
                 }
             }
             cpu += 1
@@ -215,37 +241,166 @@ fn sibling_probe(mask: String, pinned: u64) -> Result[SiblingProbe, String] {
     if list.is_empty(cpus) {
         return Error("No SMT sibling")
     }
-    list.push(mut args, "-m\(list.len(cpus))")
-    list.push(mut args, "/proc/stat")
-    Ok(SiblingProbe(cpus: take cpus, args: take args))
+    Ok(take cpus)
 }
 
-fn sibling_snapshot(h: Host, probe: Result[SiblingProbe, String]) -> String {
-    let Ok(p) = probe else {
-        return ""
+fn cpu_probe(mask: String, pinned: u64) -> CpuProbe {
+    let siblings = sibling_cpus(mask, pinned)
+    let mut args: List[String] = ["-HsF", "-e", "version "]
+    // grep's limit is per file. Match the aggregate /proc/stat line so both
+    // files have one header match plus the same set of logical CPUs.
+    if result.is_ok(siblings) {
+        list.push(mut args, "-e")
+        list.push(mut args, "cpu  ")
     }
-    result.unwrap_or(info(h, "grep", p.args), "")
+    list.push(mut args, "-e")
+    list.push(mut args, "cpu\(pinned) ")
+    if let Ok(cpus) = siblings {
+        for cpu in cpus {
+            list.push(mut args, "-e")
+            list.push(mut args, "cpu\(cpu) ")
+        }
+        list.push(mut args, "-m\(list.len(cpus) + 2)")
+        list.push(mut args, "/proc/stat")
+    } else {
+        list.push(mut args, "-m2")
+    }
+    list.push(mut args, "/proc/schedstat")
+    CpuProbe(pinned: pinned, siblings: take siblings, args: take args)
+}
+
+type CpuSnapshot {
+    text: String,
+    probe_ns: Option[u64]
+}
+
+fn cpu_snapshot(h: Host, probe: CpuProbe) -> CpuSnapshot {
+    // grep exits 2 when one input cannot be read. Its labelled output from
+    // the other file is still usable. No second process or retry is needed.
+    match command_result(h, "", "/usr/bin/grep", probe.args, [], [], false, 300) {
+        Ok(
+            (Exited(code), Run(ns: ns, text: take text, ..)),
+        ) if code == 0 || code == 2 => CpuSnapshot(text: take text, probe_ns: Some(ns)),
+        Ok((Exited(..) | Signalled(..), _)) | Error(..) => CpuSnapshot(text: "", probe_ns: None),
+    }
+}
+
+fn cpu_counters(row: String, count: u64, exact: bool) -> Result[List[u64], String] {
+    let mut counters: List[u64] = []
+    let mut pos = 0u64
+    while list.len(counters) < count {
+        let Some((word, end)) = string.next_word(row, pos, char.is_whitespace) else {
+            return Error("Incomplete counters")
+        }
+        pos = end
+        list.push(mut counters, int.parse_uint(word, 10) ?=> |_| "Invalid counters")
+    }
+    if exact && option.is_some(string.next_word(row, pos, char.is_whitespace)) {
+        return Error("Unexpected counter layout")
+    }
+    Ok(take counters)
 }
 
 fn cpu_ticks(stat: String, cpu: u64) -> Result[List[u64], String] {
     let mut at = 0u64
     while let Some((line, next)) = string.next_line(stat, at) {
         at = next
-        let Some(row) = string.strip_prefix(line, "cpu\(cpu) ") else {
+        let Some(row) = string.strip_prefix(line, "/proc/stat:cpu\(cpu) ") else {
             continue
         }
-        let mut ticks: List[u64] = []
-        let mut pos = 0u64
-        while list.len(ticks) < 8 {
-            let Some((word, end)) = string.next_word(row, pos, char.is_whitespace) else {
-                return Error("Incomplete counters")
-            }
-            pos = end
-            list.push(mut ticks, int.parse_uint(word, 10) ?=> |_| "Invalid counters")
-        }
-        return Ok(take ticks)
+        // Guest ticks, if present, are already in user and nice.
+        return cpu_counters(row, 8, false)
     }
     Error("Counters unavailable")
+}
+
+type ScheduleCounters: codec + readable + buildable + key {
+    version: u64,
+    run_ns: u64,
+    wait_ns: u64,
+    timeslices: u64
+}
+
+type ScheduleReading: codec + readable + buildable {
+    cpu: u64,
+    delta: Option[ScheduleCounters],
+    missing: Option[String],
+    before_probe_ns: Option[u64],
+    after_probe_ns: Option[u64]
+}
+
+// Linux Documentation/scheduler/sched-stats.rst, per-CPU fields 7-9.
+// The domain layout changed in versions 16 and 17. Never parse domain rows.
+fn schedule_counters(snapshot: String, cpu: u64) -> Result[ScheduleCounters, String] {
+    let mut version: Option[u64] = None
+    let mut values: Option[List[u64]] = None
+    let key = "/proc/schedstat:cpu\(cpu) "
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(snapshot, at) {
+        at = next
+        if let Some(word) = string.strip_prefix(line, "/proc/schedstat:version ") {
+            if option.is_some(version) {
+                return Error("Repeated schedstat version")
+            }
+            let v = int.parse_uint(string.trim(word), 10) ?=> |_| "Invalid schedstat version"
+            if v < 15 || v > 17 {
+                return Error("Unsupported schedstat version \(v)")
+            }
+            version = Some(v)
+        } else if let Some(row) = string.strip_prefix(line, key) {
+            if option.is_some(values) {
+                return Error("Repeated scheduler counters")
+            }
+            values = Some(cpu_counters(row, 9, true)?)
+        }
+    }
+    let Some(v) = version else {
+        return Error("Schedstat unavailable or missing version")
+    }
+    let Some(fields) = values else {
+        return Error("Pinned CPU counters unavailable")
+    }
+    Ok(ScheduleCounters(version: v, run_ns: fields[6], wait_ns: fields[7], timeslices: fields[8]))
+}
+
+fn schedule_delta(before: String, after: String, cpu: u64) -> Result[ScheduleCounters, String] {
+    let a = schedule_counters(before, cpu)?
+    let b = schedule_counters(after, cpu)?
+    if a.version != b.version {
+        return Error("Schedstat version changed")
+    }
+    if b.run_ns < a.run_ns || b.wait_ns < a.wait_ns || b.timeslices < a.timeslices {
+        return Error("Scheduler counter decreased")
+    }
+    if b.run_ns == a.run_ns && b.timeslices == a.timeslices {
+        return Error("No scheduler progress")
+    }
+    Ok(ScheduleCounters(
+        version: b.version,
+        run_ns: b.run_ns - a.run_ns,
+        wait_ns: b.wait_ns - a.wait_ns,
+        timeslices: b.timeslices - a.timeslices,
+    ))
+}
+
+fn schedule_reading(before: CpuSnapshot, after: CpuSnapshot, cpu: u64) -> ScheduleReading {
+    let (
+        delta,
+        missing,
+    ): (
+        Option[ScheduleCounters],
+        Option[String],
+    ) = match schedule_delta(before.text, after.text, cpu) {
+        Ok(take values) => (Some(take values), None),
+        Error(take why) => (None, Some(take why)),
+    }
+    ScheduleReading(
+        cpu: cpu,
+        delta: take delta,
+        missing: take missing,
+        before_probe_ns: before.probe_ns,
+        after_probe_ns: after.probe_ns,
+    )
 }
 
 type SiblingTicks: codec + readable {
@@ -284,15 +439,15 @@ fn sibling_delta(before: String, after: String, cpu: u64) -> Result[SiblingTicks
 }
 
 fn sibling_readings(
-    probe: Result[SiblingProbe, String],
+    siblings: Result[List[u64], String],
     before: String,
     after: String,
 ) -> List[SiblingReading] {
     let mut rows: List[SiblingReading] = []
-    match probe {
+    match siblings {
         Error(why) => return [SiblingReading(cpu: None, ticks: None, missing: Some(clone(why)))],
-        Ok(p) => {
-            for cpu in p.cpus {
+        Ok(cpus) => {
+            for cpu in cpus {
                 let row = match sibling_delta(before, after, cpu) {
                     Ok(
                         take ticks,

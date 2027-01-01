@@ -8,18 +8,47 @@ type GeneratedWork =
     | GeneratedProducer
     | GeneratedSensors
 
-const PRODUCER_EDIT: String = "tariff/total"
+// A dollar sign in a generated template expands to the same trial identity in
+// paths, package names, definitions and references, including the edit site.
+const PRODUCER_EDIT: String = "tariff$/total$"
 
-const SENSOR_EDIT: String = "main/weighted"
+const SENSOR_EDIT: String = "main/weighted$"
 
 const SENSOR_LAYOUTS: u64 = 16
 
 const SENSOR_RECHECKS: u64 = SENSOR_LAYOUTS * 2
 
+const TRIAL_RATE_COUNT: u64 = 45000000
+
 type GeneratedSpec {
     name: String,
     work: GeneratedWork,
     answers: List[(u64, u64)]
+}
+
+type GeneratedInput: codec + readable {
+    rate: u64,
+    templates_sha256: Map[String, String]
+}
+
+fn trial_names(template: String, id: String) -> String {
+    let mut out = string.with_capacity(string.byte_len(template))
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(template, at, "$") {
+        if at != 0 {
+            string.push(mut out, id)
+        }
+        string.push(mut out, part)
+        at = next
+    }
+    take out
+}
+
+// Two adjacent eight-digit literals. Even starts keep different trials'
+// edits disjoint and every expected answer is exact in the report viewer.
+fn trial_rate(id: String) -> u64 {
+    let seed = result.unwrap(int.parse_uint(string.slice(id, 1, 13), 16))
+    10000000 + 2 * (seed % TRIAL_RATE_COUNT)
 }
 
 fn leaf_spec(name: String, work: GeneratedWork, values: List[u64]) -> GeneratedSpec {
@@ -64,7 +93,10 @@ fn generated_names() -> List[String] {
     names
 }
 
-fn generated_probes(answers: List[(u64, u64)]) -> List[CompileProbe] {
+// The pinned pairs are independent answers for 17 and 18. The route price
+// and the weighted sum are affine in the edited literal. The other programs
+// apply it once, by XOR, to the unchanged result.
+fn generated_probes(spec: GeneratedSpec, rate: u64) -> List[CompileProbe] {
     let mut probes: List[CompileProbe] = []
     let counts: List[u64] = [0u64, 1u64, 17u64, 129u64]
     for i in 0u64 .. list.len(counts) {
@@ -72,20 +104,26 @@ fn generated_probes(answers: List[(u64, u64)]) -> List[CompileProbe] {
         for _ in 0u64 .. counts[i] {
             list.push(mut argv, "abc")
         }
+        let (a, b) = spec.answers[i]
+        let (before, after) = match spec.work {
+            GeneratedProducer | GeneratedSensors => {
+                let delta = b - a
+                let start = a + (rate - 17) * delta
+                (start, start + delta)
+            },
+            GeneratedTiny
+                | GeneratedChain(..)
+                | GeneratedFanout => (a ^ 17 ^ rate, b ^ 18 ^ (rate + 1)),
+        }
         list.push(
             mut probes,
-            CompileProbe(
-                argv: take argv,
-                stdin: "",
-                before: "\(answers[i].0)\n",
-                after: "\(answers[i].1)\n",
-            ),
+            CompileProbe(argv: take argv, stdin: "", before: "\(before)\n", after: "\(after)\n"),
         )
     }
     probes
 }
 
-type GeneratedLang: key = EmitHirsel | EmitRust | EmitGo
+type GeneratedLang: key = EmitHirsel | EmitRust | EmitGo | EmitSilk
 
 fn generated_fn(lang: GeneratedLang, name: String, body: String, value: String) -> String {
     let exported = name == "total"
@@ -96,15 +134,20 @@ fn generated_fn(lang: GeneratedLang, name: String, body: String, value: String) 
             } else {
                 clone(name)
             }
-            "\nfunc \(go_name)(x uint64) uint64 {\n\(body)    return \(value)\n}\n"
+            "\nfunc \(go_name)$(x uint64) uint64 {\n\(body)    return \(value)\n}\n"
         },
-        EmitHirsel | EmitRust => {
+        EmitHirsel | EmitRust | EmitSilk => {
             let visibility = if exported {
                 "pub "
             } else {
                 ""
             }
-            "\n\(visibility)fn \(name)(x: u64) -> u64 {\n\(body)    \(value)\n}\n"
+            let prefix = if lang == EmitSilk {
+                "return "
+            } else {
+                ""
+            }
+            "\n\(visibility)fn \(name)$(x: u64) -> u64 {\n\(body)    \(prefix)\(value)\n}\n"
         },
     }
 }
@@ -114,16 +157,28 @@ fn generated_bind(lang: GeneratedLang, value: String) -> String {
         EmitHirsel => "    let mut s = \(value)\n",
         EmitRust => "    let mut s = \(value);\n",
         EmitGo => "    s := \(value)\n",
+        EmitSilk => "    var s = \(value)\n",
+    }
+}
+
+fn generated_condition(lang: GeneratedLang, expression: String) -> String {
+    if lang == EmitSilk {
+        "(\(expression))"
+    } else {
+        clone(expression)
+    }
+}
+
+fn generated_suffix(lang: GeneratedLang) -> String {
+    match lang {
+        EmitHirsel | EmitRust => "u64",
+        EmitGo | EmitSilk => "",
     }
 }
 
 fn generated_sibling(lang: GeneratedLang, n: u64, live: bool) -> String {
     let mut out = string.new()
-    let suffix = if lang == EmitGo {
-        ""
-    } else {
-        "u64"
-    }
+    let suffix = generated_suffix(lang)
     let end = if lang == EmitRust {
         ";"
     } else {
@@ -135,10 +190,11 @@ fn generated_sibling(lang: GeneratedLang, n: u64, live: bool) -> String {
         ""
     }
     for i in 0u64 .. n {
+        let condition = generated_condition(lang, "x <= \(i + 1u64)\(suffix)")
         string.push(
             mut out,
             generated_fn(
-                lang, "unit\(i)", "    if x <= \(i + 1u64)\(suffix) {\n        return x\(end)\n    }\n", "unit\(i)(x >> 1\(suffix))\(mix) ^ \(i)\(suffix)",
+                lang, "unit\(i)", "    if \(condition) {\n        return x\(end)\n    }\n", "unit\(i)$(x >> 1\(suffix))\(mix) ^ \(i)\(suffix)",
             ),
         )
     }
@@ -147,10 +203,10 @@ fn generated_sibling(lang: GeneratedLang, n: u64, live: bool) -> String {
         let mut body = generated_bind(lang, "x")
         for offset in 0u64 .. 32u64 {
             let i = group * 32u64 + offset
-            string.push(mut body, "    s = unit\(i)(unit\(i)(s))\(end)\n")
+            string.push(mut body, "    s = unit\(i)$(unit\(i)$(s))\(end)\n")
         }
         string.push(mut out, generated_fn(lang, "group\(group)", body, "s"))
-        string.push(mut calls, "    s = group\(group)(s)\(end)\n")
+        string.push(mut calls, "    s = group\(group)$(s)\(end)\n")
     }
     string.push(mut out, generated_fn(lang, "all", calls, "s"))
     let input = if live {
@@ -158,7 +214,7 @@ fn generated_sibling(lang: GeneratedLang, n: u64, live: bool) -> String {
     } else {
         "x"
     }
-    string.push(mut out, generated_fn(lang, "total", "", "all(\(input))"))
+    string.push(mut out, generated_fn(lang, "total", "", "all$(\(input))"))
     out
 }
 
@@ -171,31 +227,35 @@ fn generated_branch(lang: GeneratedLang, module: u64) -> String {
     }
     for step in 0u64 .. 32u64 {
         let k = 1u64 + step + 32u64 * module
+        let condition = generated_condition(lang, "s % \(step + 2u64) == 0")
         string.push(
-            mut body, "    if s % \(step + 2u64) == 0 {\n        s = s + \(k)\(end)\n    } else {\n        s = s ^ \(3u64 * k + 1u64)\(end)\n    }\n",
+            mut body, "    if \(condition) {\n        s = s + \(k)\(end)\n    } else {\n        s = s ^ \(3u64 * k + 1u64)\(end)\n    }\n",
         )
     }
     generated_fn(lang, "total", body, "s")
 }
 
-fn generated_routes(lang: GeneratedLang, id: String) -> List[(String, String)] {
+fn generated_routes(lang: GeneratedLang) -> List[(String, String)] {
     let (import_line, charge, end) = match lang {
-        EmitHirsel => ("", "tariff.total", ""),
-        EmitRust => ("", "crate::tariff::total", ";"),
-        EmitGo => ("import \"\(id)/tariff\"\n", "tariff.Total", ""),
+        EmitHirsel => ("", "tariff$.total$", ""),
+        EmitRust => ("", "crate::tariff$::total$", ";"),
+        EmitGo => ("import \"$/tariff$\"\n", "tariff$.Total$", ""),
+        EmitSilk => ("import tariff$\n", "tariff$.total$", ""),
     }
     let mut price = generated_bind(lang, "x * 17")
-    string.push(mut price, "    if x > 24 {\n        s = s + (x - 24) * 5\(end)\n    }\n")
+    let threshold = generated_condition(lang, "x > 24")
+    string.push(mut price, "    if \(threshold) {\n        s = s + (x - 24) * 5\(end)\n    }\n")
     let mut modules: List[
         (String, String),
-    ] = [("tariff", generated_fn(lang, "total", price, "s + 125"))]
+    ] = [("tariff$", generated_fn(lang, "total", price, "s + 125"))]
     for i in 1u64 .. 9u64 {
         let mut body = generated_bind(lang, "\(charge)(x + \(i))")
+        let condition = generated_condition(lang, "x > \(4u64 * i)")
         string.push(
-            mut body, "    if x > \(4u64 * i) {\n        s = s + \(charge)(x / 2 + \(i))\(end)\n    }\n",
+            mut body, "    if \(condition) {\n        s = s + \(charge)(x / 2 + \(i))\(end)\n    }\n",
         )
         let route = generated_fn(lang, "total", body, "s + \(charge)(x * \(i) + 3)")
-        list.push(mut modules, ("route\(i)", "\(import_line)\(route)"))
+        list.push(mut modules, ("route\(i)$", "\(import_line)\(route)"))
     }
     take modules
 }
@@ -207,9 +267,10 @@ fn sensor_window(lang: GeneratedLang) -> String {
     let total =
         "score(w.oldest) * 5 + score(w.second) * 9 + score(w.third) * 13 + score(w.latest) * 17"
     match lang {
-        EmitHirsel => "type Window[T] { oldest: T, second: T, third: T, latest: T }\n\nfn ticks(x: u64) -> Window[u64] {\n    Window(\(times))\n}\n\nfn map_window[A, B](w: Window[A], read: fn(A) -> B) -> Window[B] {\n    Window(\(mapped))\n}\n\nfn weighted[T](w: Window[T], score: fn(T) -> u64) -> u64 {\n    \(total)\n}\n",
-        EmitRust => "struct Window<T> { oldest: T, second: T, third: T, latest: T }\n\nfn ticks(x: u64) -> Window<u64> {\n    Window { \(times) }\n}\n\nfn map_window<A, B>(w: Window<A>, read: fn(A) -> B) -> Window<B> {\n    Window { \(mapped) }\n}\n\nfn weighted<T>(w: Window<T>, score: fn(T) -> u64) -> u64 {\n    \(total)\n}\n",
-        EmitGo => "type Window[T any] struct { oldest, second, third, latest T }\n\nfunc ticks(x uint64) Window[uint64] {\n    return Window[uint64]{\(times)}\n}\n\nfunc map_window[A, B any](w Window[A], read func(A) B) Window[B] {\n    return Window[B]{\(mapped)}\n}\n\nfunc weighted[T any](w Window[T], score func(T) uint64) uint64 {\n    return \(total)\n}\n",
+        EmitHirsel => "type Window$[T] { oldest: T, second: T, third: T, latest: T }\n\nfn ticks$(x: u64) -> Window$[u64] {\n    Window$(\(times))\n}\n\nfn map_window$[A, B](w: Window$[A], read: fn(A) -> B) -> Window$[B] {\n    Window$(\(mapped))\n}\n\nfn weighted$[T](w: Window$[T], score: fn(T) -> u64) -> u64 {\n    \(total)\n}\n",
+        EmitRust => "struct Window$<T> { oldest: T, second: T, third: T, latest: T }\n\nfn ticks$(x: u64) -> Window$<u64> {\n    Window$ { \(times) }\n}\n\nfn map_window$<A, B>(w: Window$<A>, read: fn(A) -> B) -> Window$<B> {\n    Window$ { \(mapped) }\n}\n\nfn weighted$<T>(w: Window$<T>, score: fn(T) -> u64) -> u64 {\n    \(total)\n}\n",
+        EmitGo => "type Window$[T any] struct { oldest, second, third, latest T }\n\nfunc ticks$(x uint64) Window$[uint64] {\n    return Window$[uint64]{\(times)}\n}\n\nfunc map_window$[A, B any](w Window$[A], read func(A) B) Window$[B] {\n    return Window$[B]{\(mapped)}\n}\n\nfunc weighted$[T any](w Window$[T], score func(T) uint64) uint64 {\n    return \(total)\n}\n",
+        EmitSilk => "struct Window$<T> { oldest: T, second: T, third: T, latest: T }\n\nfn ticks$(x: u64) -> Window$<u64> {\n    return { x, x + 1, x + 2, x + 3 }\n}\n\nfn map_window$<A, B>(w: Window$<A>, read: fn(A) -> B) -> Window$<B> {\n    return { read(w.oldest), read(w.second), read(w.third), read(w.latest) }\n}\n\nfn weighted$<T>(w: Window$<T>, score: fn(T) -> u64) -> u64 {\n    return \(total)\n}\n",
     }
 }
 
@@ -217,7 +278,7 @@ fn generated_sensors(lang: GeneratedLang) -> String {
     let mut out = sensor_window(lang)
     let mut totals: List[String] = []
     for width in 1u64 .. SENSOR_LAYOUTS + 1 {
-        let frame = "Frame\(width)"
+        let frame = "Frame\(width)$"
         let mut fields = string.new()
         let mut samples = string.new()
         let mut energy = string.new()
@@ -231,28 +292,37 @@ fn generated_sensors(lang: GeneratedLang) -> String {
             if lang != EmitGo {
                 string.push(mut fields, ": u64")
             }
-            string.push(mut samples, "c\(i): (t * \(2 * i + 1) + \(width)) % 1024")
+            if lang != EmitSilk {
+                string.push(mut samples, "c\(i): ")
+            }
+            string.push(mut samples, "(t * \(2 * i + 1) + \(width)) % 1024")
             string.push(mut energy, "r.c\(i) * r.c\(i)")
         }
-        let times = "ticks(x + \(4 * (width - 1)))"
+        let times = "ticks$(x + \(4 * (width - 1)))"
         let call = match lang {
             EmitHirsel => {
                 string.push(
-                    mut out, "\ntype \(frame) { \(fields) }\nfn read\(width)(t: u64) -> \(frame) { \(frame)(\(samples)) }\nfn energy\(width)(r: \(frame)) -> u64 { \(energy) }\n",
+                    mut out, "\ntype \(frame) { \(fields) }\nfn read\(width)$(t: u64) -> \(frame) { \(frame)(\(samples)) }\nfn energy\(width)$(r: \(frame)) -> u64 { \(energy) }\n",
                 )
-                "weighted::[\(frame)](map_window::[u64, \(frame)](\(times), read\(width)), energy\(width))"
+                "weighted$::[\(frame)](map_window$::[u64, \(frame)](\(times), read\(width)$), energy\(width)$)"
             },
             EmitRust => {
                 string.push(
-                    mut out, "\nstruct \(frame) { \(fields) }\nfn read\(width)(t: u64) -> \(frame) { \(frame) { \(samples) } }\nfn energy\(width)(r: \(frame)) -> u64 { \(energy) }\n",
+                    mut out, "\nstruct \(frame) { \(fields) }\nfn read\(width)$(t: u64) -> \(frame) { \(frame) { \(samples) } }\nfn energy\(width)$(r: \(frame)) -> u64 { \(energy) }\n",
                 )
-                "weighted::<\(frame)>(map_window::<u64, \(frame)>(\(times), read\(width)), energy\(width))"
+                "weighted$::<\(frame)>(map_window$::<u64, \(frame)>(\(times), read\(width)$), energy\(width)$)"
+            },
+            EmitSilk => {
+                string.push(
+                    mut out, "\nstruct \(frame) { \(fields) }\nfn read\(width)$(t: u64) -> \(frame) { return { \(samples) } }\nfn energy\(width)$(r: \(frame)) -> u64 { return \(energy) }\n",
+                )
+                "weighted$<\(frame)>(map_window$<u64, \(frame)>(\(times), read\(width)$), energy\(width)$)"
             },
             EmitGo => {
                 string.push(
-                    mut out, "\ntype \(frame) struct { \(fields) uint64 }\nfunc read\(width)(t uint64) \(frame) { return \(frame){\(samples)} }\nfunc energy\(width)(r \(frame)) uint64 { return \(energy) }\n",
+                    mut out, "\ntype \(frame) struct { \(fields) uint64 }\nfunc read\(width)$(t uint64) \(frame) { return \(frame){\(samples)} }\nfunc energy\(width)$(r \(frame)) uint64 { return \(energy) }\n",
                 )
-                "weighted[\(frame)](map_window[uint64, \(frame)](\(times), read\(width)), energy\(width))"
+                "weighted$[\(frame)](map_window$[uint64, \(frame)](\(times), read\(width)$), energy\(width)$)"
             },
         }
         list.push(mut totals, take call)
@@ -263,19 +333,15 @@ fn generated_sensors(lang: GeneratedLang) -> String {
     take out
 }
 
-fn generated_modules(
-    work: GeneratedWork,
-    lang: GeneratedLang,
-    id: String,
-) -> List[(String, String)] {
+fn generated_modules(work: GeneratedWork, lang: GeneratedLang) -> List[(String, String)] {
     match work {
         GeneratedTiny | GeneratedSensors => [],
-        GeneratedProducer => generated_routes(lang, id),
-        GeneratedChain(n, live) => [("big", generated_sibling(lang, n, live))],
+        GeneratedProducer => generated_routes(lang),
+        GeneratedChain(n, live) => [("big$", generated_sibling(lang, n, live))],
         GeneratedFanout => {
             let mut modules: List[(String, String)] = []
             for part in 0u64 .. 16u64 {
-                list.push(mut modules, ("part\(part)", generated_branch(lang, part)))
+                list.push(mut modules, ("part\(part)$", generated_branch(lang, part)))
             }
             modules
         },
@@ -287,30 +353,40 @@ fn generated_path(lang: GeneratedLang, name: String) -> String {
         EmitHirsel => "\(name).hirsel",
         EmitRust => "\(name).rs",
         EmitGo => "\(name)/\(name).go",
+        EmitSilk => "src/\(name).silk",
     }
 }
 
-fn generated_program(spec: GeneratedSpec, lang: GeneratedLang, id: String) -> CompileCase {
+fn generated_program(
+    spec: GeneratedSpec,
+    lang: GeneratedLang,
+    id: String,
+) -> Result[(CompileCase, GeneratedInput), String] {
     let mut files: List[(String, String)] = []
     let mut imports = string.new()
     let mut terms: List[String] = []
-    for (name, body) in generated_modules(spec.work, lang, id) {
+    for (name, body) in generated_modules(spec.work, lang) {
         let path = generated_path(lang, name)
         match lang {
             EmitHirsel => {
                 string.push(mut imports, ", (\"\(path)\", \"\(name)\")")
                 list.push(mut files, (take path, clone(body)))
-                list.push(mut terms, "\(name).total(x)")
+                list.push(mut terms, "\(name).total$(x)")
             },
             EmitRust => {
                 string.push(mut imports, "mod \(name);\n")
                 list.push(mut files, (take path, clone(body)))
-                list.push(mut terms, "\(name)::total(x)")
+                list.push(mut terms, "\(name)::total$(x)")
             },
             EmitGo => {
-                string.push(mut imports, "    \"\(id)/\(name)\"\n")
+                string.push(mut imports, "    \"$/\(name)\"\n")
                 list.push(mut files, (take path, "package \(name)\n\(body)"))
-                list.push(mut terms, "\(name).Total(x)")
+                list.push(mut terms, "\(name).Total$(x)")
+            },
+            EmitSilk => {
+                string.push(mut imports, "import \(name)\n")
+                list.push(mut files, (take path, clone(body)))
+                list.push(mut terms, "\(name).total$(x)")
             },
         }
     }
@@ -319,28 +395,24 @@ fn generated_program(spec: GeneratedSpec, lang: GeneratedLang, id: String) -> Co
     }
     let mut expression = string.new()
     std.string.join(mut expression, terms, " + ")
-    let suffix = if lang == EmitGo {
-        ""
-    } else {
-        "u64"
-    }
+    let suffix = generated_suffix(lang)
     let (before, after, helpers, answer) = match spec.work {
         GeneratedProducer => ("x * 17", "x * 18", "", take expression),
         GeneratedSensors => (
             "score(w.latest) * 17",
             "score(w.latest) * 18",
             generated_sensors(lang),
-            "forecast(x)",
+            "forecast$(x)",
         ),
         GeneratedTiny | GeneratedChain(..) | GeneratedFanout => {
             let before = "x ^ 17\(suffix)"
             let near = generated_fn(lang, "near", "", before)
-            (take before, "x ^ 18\(suffix)", take near, "near(\(expression))")
+            (take before, "x ^ 18\(suffix)", take near, "near$(\(expression))")
         },
     }
     let (main_file, text) = match lang {
         EmitHirsel => {
-            let manifest = "pkg_v1.Package(\n    name: \"local/\(id)\",\n    version: \"1.0.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"main.hirsel\", \"main\")\(imports)],\n    dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))],\n    program: Some(Program(module: Some(\"main\"), grants: Some([Stdout]))),\n)\n"
+            let manifest = "pkg_v1.Package(\n    name: \"local/$\",\n    version: \"1.0.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"main.hirsel\", \"main\")\(imports)],\n    dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))],\n    program: Some(Program(module: Some(\"main\"), grants: Some([Stdout]))),\n)\n"
             list.push(mut files, ("hirsel.hdata", take manifest))
             (
                 "main.hirsel", "\(helpers)\npub fn main(a: Args, out: Stdout) -> Result[(), WriteError] {\n    let x = args.len(a)\n    stdout.write(out, \"\\(\(answer))\\n\")\n}\n",
@@ -350,39 +422,68 @@ fn generated_program(spec: GeneratedSpec, lang: GeneratedLang, id: String) -> Co
             "main.rs", "\(imports)\(helpers)\nfn main() {\n    let x = std::env::args_os().skip(1).count() as u64;\n    println!(\"{}\", \(answer));\n}\n",
         ),
         EmitGo => {
-            list.push(mut files, ("go.mod", "module \(id)\n\ngo 1.22\n"))
+            list.push(mut files, ("go.mod", "module $\n\ngo 1.22\n"))
             (
                 "main.go", "package main\nimport (\n    \"fmt\"\n    \"os\"\n\(imports))\n\(helpers)\nfunc main() {\n    x := uint64(len(os.Args)-1)\n    fmt.Println(\(answer))\n}\n",
             )
         },
+        EmitSilk => {
+            list.push(mut files, ("silk.toml", "[package]\nname = \"$\"\nsource = \"src\"\n"))
+            (
+                generated_path(
+                    lang,
+                    "main",
+                ), "\(imports)extern fn printf(fmt: *const char, ...) -> i32\n\(helpers)\nfn main(argc: i32, argv: **u8) -> i32 {\n    const x = @cast<u64>(argc - 1)\n    const answer = \(answer)\n    unsafe { _ = printf(\"%llu\\n\", answer) }\n    return 0\n}\n",
+            )
+        },
     }
     list.push(mut files, (clone(main_file), take text))
-    CompileCase(
-        files: take files,
-        edit_file: match spec.work {
-            GeneratedProducer => generated_path(lang, "tariff"),
-            GeneratedTiny
-                | GeneratedSensors
-                | GeneratedChain(..)
-                | GeneratedFanout => clone(main_file),
-        },
-        main_file: take main_file,
-        before: take before,
-        after: take after,
-        probes: generated_probes(spec.answers),
-    )
+    let edit = match spec.work {
+        GeneratedProducer => generated_path(lang, "tariff$"),
+        GeneratedTiny | GeneratedSensors | GeneratedChain(..) | GeneratedFanout => clone(main_file),
+    }
+    let rate = trial_rate(id)
+    let start = patch(before, "17", "\(rate)")?
+    let finish = patch(after, "18", "\(rate + 1)")?
+    let mut inputs: List[(String, String)] = []
+    let mut templates: Map[String, String] = map.new()
+    for (path, template) in files {
+        map.insert(mut templates, clone(path), std.sha256.hex(string.as_bytes(template)))
+        let text = if path == edit {
+            trial_names(patch(template, before, start)?, id)
+        } else {
+            trial_names(template, id)
+        }
+        list.push(mut inputs, (trial_names(path, id), take text))
+    }
+    Ok((
+        CompileCase(
+            files: take inputs,
+            edit_file: trial_names(edit, id),
+            main_file: take main_file,
+            before: take start,
+            after: take finish,
+            probes: generated_probes(spec, rate),
+        ),
+        GeneratedInput(rate: rate, templates_sha256: take templates),
+    ))
 }
 
-fn generated_case(name: String, language: String, id: String) -> Result[CompileCase, String] {
+fn generated_case(
+    name: String,
+    language: String,
+    id: String,
+) -> Result[(CompileCase, GeneratedInput), String] {
     let lang = match language {
         "hirsel" => EmitHirsel,
         "rust" => EmitRust,
         "go" => EmitGo,
+        "silk" => EmitSilk,
         _ => return Error("unsupported generated language \(language)"),
     }
     for spec in generated_specs() {
         if spec.name == name {
-            return Ok(generated_program(spec, lang, id))
+            return generated_program(spec, lang, id)
         }
     }
     Error("unknown generated workload \(name)")

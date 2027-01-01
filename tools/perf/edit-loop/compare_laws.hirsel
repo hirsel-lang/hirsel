@@ -135,7 +135,9 @@ fn compile_comparison_requires_fresh_work_real_edits_and_replay() {
             CompileSample(
                 step: clone(stage),
                 elapsed_ns: 1,
+                peak_rss_bytes: None,
                 smt: sibling_readings(Error("No SMT sibling"), "", ""),
+                schedstat: None,
                 source_sha256: clone(source),
                 executable_sha256: Some(clone(image)),
                 stdout: [],
@@ -179,12 +181,137 @@ fn compile_comparison_requires_fresh_work_real_edits_and_replay() {
     ] {
         assert(result.is_err(compile_metrics(raw, stage, "release", body)))
     }
-    let go = result.unwrap(generated_case("sibling-1024", "go", "p"))
-    let _ = result.unwrap(go_packages(go, "p", "first", "p/big\np\n"))
-    let _ = result.unwrap(go_packages(go, "p", "edit", "p\n"))
-    assert(result.is_err(go_packages(go, "p", "first", "p\n")))
-    assert(result.is_err(go_packages(go, "p", "edit", "")))
-    assert(result.is_err(go_packages(go, "p", "repeat", "p\n")))
+    let id = "pabcdef1234567890abcd"
+    let (go, _) = result.unwrap(generated_case("sibling-1024", "go", id))
+    let _ = result.unwrap(go_packages(go, id, "first", "\(id)/big\(id)\n\(id)\n"))
+    let _ = result.unwrap(go_packages(go, id, "edit", "\(id)\n"))
+    assert(result.is_err(go_packages(go, id, "first", "\(id)\n")))
+    assert(result.is_err(go_packages(go, id, "edit", "")))
+    assert(result.is_err(go_packages(go, id, "repeat", "\(id)\n")))
+}
+
+@test
+fn comparison_preserves_compiler_route_through_samples_and_work_groups() {
+    let hit =
+        #|{"dropped":0,"phases":[{"name":"artifact_hit","ns":140061}],
+        #|"execution":{"actual_save":"disabled","classification":"hit"},
+        #|"cache":[{"cache":"executable","hits":1,"misses":0}]}
+    let grant =
+        #|"compiler_route":"resident","resident_request":[{"name":"client_dispatch","ns":124617},
+        #|{"name":"client_wait_for_compile","ns":527151},{"name":"resident_setup","ns":49971},
+        #|{"name":"resident_call","ns":124210}],"dropped"
+    let resident = result.unwrap(patch(hit, "\"dropped\"", grant))
+    let body = "local/p@1/main/near"
+    let fmt: std.json.Format[CompileSample] = result.unwrap(std.json.interop(RejectUnknown))
+    let mut groups: List[NativeSeries] = []
+    for (
+        route,
+        ms,
+        peak,
+    ) in [
+        ("direct", 2u64, 0u64),
+        ("resident", 8u64, 4096u64),
+        ("", 5u64, 8192u64),
+        ("direct", 4u64, 4294967296u64),
+    ] {
+        let raw = if route == "" {
+            clone(hit)
+        } else if route == "resident" {
+            clone(resident)
+        } else {
+            result.unwrap(patch(hit, "\"dropped\"", "\"compiler_route\":\"\(route)\",\"dropped\""))
+        }
+        let measured = result.unwrap(compile_metrics(raw, "noop", "release", body))
+        let sample = CompileSample(
+            step: "noop",
+            elapsed_ns: ms * 1000000,
+            peak_rss_bytes: peak_rss(peak),
+            smt: [],
+            schedstat: None,
+            source_sha256: "source",
+            executable_sha256: Some("image"),
+            stdout: [],
+            metrics: Some(take measured),
+            go_packages: None,
+            cargo_fresh: None,
+        )
+        let mut json = string.new()
+        let _ = result.unwrap(std.json.push_typed(mut json, fmt, sample))
+        region r {
+            let doc = result.unwrap(std.json.parse(r, json))
+            let rss = std.json.pointer(doc, "/peak_rss_bytes")
+            if peak == 0 {
+                assert(option.is_none(rss))
+            } else {
+                assert(option.unwrap(std.json.as_u64(option.unwrap(rss))) == peak)
+            }
+            if route == "" {
+                assert(!string.contains(json, "compiler_route"))
+            } else {
+                let field = option.unwrap(std.json.pointer(doc, "/metrics/compiler_route"))
+                assert(string.from(option.unwrap(std.json.as_text(field))) == route)
+            }
+            if route == "resident" {
+                for (
+                    i,
+                    name,
+                    ns,
+                ) in [
+                    (0u64, "client_dispatch", 124617u64),
+                    (1u64, "client_wait_for_compile", 527151u64),
+                    (2u64, "resident_setup", 49971u64),
+                    (3u64, "resident_call", 124210u64),
+                ] {
+                    let path = "/metrics/resident_request/\(i)"
+                    let key = option.unwrap(std.json.pointer(doc, "\(path)/name"))
+                    let value = option.unwrap(std.json.pointer(doc, "\(path)/ns"))
+                    assert(string.from(option.unwrap(std.json.as_text(key))) == name)
+                    assert(option.unwrap(std.json.as_u64(value)) == ns)
+                }
+                assert(option.is_none(std.json.pointer(doc, "/metrics/resident_request/4")))
+                assert(option.is_none(std.json.pointer(doc, "/metrics/phases/1")))
+            } else {
+                assert(option.is_none(std.json.pointer(doc, "/metrics/resident_request")))
+            }
+        }
+        record_native_work(mut groups, "release", sample.elapsed_ns, sample.metrics)
+    }
+    let mut text = string.new()
+    native_rows(mut text, "release", "Repeat", take groups)
+    assert(
+        text
+            ==
+            #|| release | Repeat | Executable hit · direct | 2 | — | — | 3.00 | 4.00 |
+            #|| release | Repeat | Executable hit · resident | 1 | — | — | 8.00 | 8.00 |
+            #|| release | Repeat | Executable hit | 1 | — | — | 5.00 | 5.00 |
+            #|
+        ,
+    )
+    let wrong = result
+        .unwrap(patch(hit, "\"dropped\"", "\"compiler_route\":\"deferred\",\"dropped\""))
+    let Error(why) = compile_metrics(wrong, "noop", "release", body) else {
+        fail("accepted a save mode as a compiler route")
+    }
+    assert(why == "invalid Hirsel compiler_route")
+    let partial = result.unwrap(patch(resident, "{\"name\":\"resident_setup\",\"ns\":49971},", " "))
+    let zero = result.unwrap(patch(partial, "124210", "0"))
+    let parsed = result.unwrap(compile_metrics(zero, "noop", "release", body))
+    let CompileMetrics(resident_request: take request, ..) = take parsed
+    let times = option.unwrap(take request)
+    assert(list.len(times) == 3 && times[2].name == "resident_call" && times[2].ns == 0)
+    for (
+        old,
+        new,
+    ) in [
+        ("\"resident\"", "\"direct\""),
+        ("client_dispatch", "client_wait_for_compile"),
+        ("resident_setup", "resident_call"),
+        ("resident_call", "other"),
+        ("124210", "-1"),
+    ] {
+        let bad = result.unwrap(patch(resident, old, new))
+        assert(result.is_err(compile_metrics(bad, "noop", "release", body)))
+    }
 }
 
 @test
@@ -259,14 +386,14 @@ fn native_work_splits_first_builds_and_distinguishes_hits_from_member_reuse() {
 
 @test
 fn comparison_keeps_smt_ticks_distinct_from_missing_observations() {
-    let probe = sibling_probe("00000002,00000014", 4)
+    let probe = sibling_cpus("00000002,00000014", 4)
     let before =
-        #|cpu20 0 0 0 0 0 0 0 0
-        #|cpu2 100 1 4 200 11 2 3 6 90 1
-        #|cpu33 0 0 0 100 0 0 0 0 0 0
+        #|/proc/stat:cpu20 0 0 0 0 0 0 0 0
+        #|/proc/stat:cpu2 100 1 4 200 11 2 3 6 90 1
+        #|/proc/stat:cpu33 0 0 0 100 0 0 0 0 0 0
     let after =
-        #|cpu33 0 0 0 110 0 0 0 0 0 0
-        #|cpu2  102 2 7 211 15 3 5 9 92 2
+        #|/proc/stat:cpu33 0 0 0 110 0 0 0 0 0 0
+        #|/proc/stat:cpu2  102 2 7 211 15 3 5 9 92 2
     let readings = sibling_readings(probe, before, after)
     assert(list.len(readings) == 2 && readings[0].cpu == Some(2) && readings[1].cpu == Some(33))
     let Some(active) = readings[0].ticks else {
@@ -278,16 +405,16 @@ fn comparison_keeps_smt_ticks_distinct_from_missing_observations() {
     assert(active.busy == 9 && active.total == 27 && idle.busy == 0 && idle.total == 10)
     let short = sibling_readings(probe, before, before)
     assert(option.is_none(short[0].ticks) && short[0].missing == Some("No tick elapsed"))
-    let partial = sibling_readings(probe, before, "cpu2 102 2 7 211 10 3 5 9 92 2")
+    let partial = sibling_readings(probe, before, "/proc/stat:cpu2 102 2 7 211 10 3 5 9 92 2")
     assert(partial[0].missing == Some("Counter decreased"))
     assert(partial[1].cpu == Some(33) && partial[1].missing == Some("Counters unavailable"))
-    assert(result.is_err(sibling_delta(before, "cpu2 102 2", 2)))
-    assert(result.is_err(sibling_delta(before, "cpu2 102 2 7 x 15 3 5 9", 2)))
+    assert(result.is_err(sibling_delta(before, "/proc/stat:cpu2 102 2", 2)))
+    assert(result.is_err(sibling_delta(before, "/proc/stat:cpu2 102 2 7 x 15 3 5 9", 2)))
     for (
         mask,
         why,
     ) in [("10", "No SMT sibling"), ("04", "Topology unavailable"), ("", "Topology unavailable")] {
-        let rows = sibling_readings(sibling_probe(mask, 4), "", "")
+        let rows = sibling_readings(sibling_cpus(mask, 4), "", "")
         assert(option.is_none(rows[0].cpu) && option.is_none(rows[0].ticks))
         assert(rows[0].missing == Some(clone(why)))
     }
@@ -301,6 +428,82 @@ fn comparison_keeps_smt_ticks_distinct_from_missing_observations() {
         string.contains(json, "\"missing\":\"No tick elapsed\"")
             && !string.contains(json, "\"ticks\""),
     )
+    check_pinned_schedule()
+}
+
+fn check_pinned_schedule() {
+    let probe = cpu_probe("6", 1)
+    assert(
+        probe.args
+            == [
+                "-HsF",
+                "-e",
+                "version ",
+                "-e",
+                "cpu  ",
+                "-e",
+                "cpu1 ",
+                "-e",
+                "cpu2 ",
+                "-m3",
+                "/proc/stat",
+                "/proc/schedstat",
+            ],
+    )
+    let solo = cpu_probe("2", 1)
+    assert(
+        result.is_err(solo.siblings)
+            && solo.args == ["-HsF", "-e", "version ", "-e", "cpu1 ", "-m2", "/proc/schedstat"],
+    )
+    assert(cpu_probe("", 1).args == solo.args)
+    let start = "/proc/stat:cpu2 20 1 4 200 11 2 3 6 90 1\n"
+    let end = "/proc/stat:cpu2 20 1 4 210 11 2 3 6 90 1\n"
+    let header = "/proc/schedstat:version 17\n"
+    let neighbors =
+        "/proc/stat:cpu1 20 1 4 210 11 2 3 6 90 1\n/proc/schedstat:cpu10 0 0 0 0 0 0 1 2 3\n/proc/schedstat:cpu2 0 0 0 0 0 0 2 4 6\n"
+    let row = "/proc/schedstat:cpu1 0 0 0 0 0 0 "
+    let a = "\(row)10000000000000001 53 24"
+    let b = "\(row)10000000000000014 92 31"
+    let before = CpuSnapshot(text: "\(start)\(header)\(neighbors)\(a)", probe_ns: Some(50))
+    let after = CpuSnapshot(text: "\(end)\(header)\(neighbors)\(b)", probe_ns: Some(60))
+    let sibling = sibling_readings(probe.siblings, before.text, after.text)
+    let ticks = option.unwrap(sibling[0].ticks)
+    assert(ticks.busy == 0 && ticks.total == 10)
+    let pinned = schedule_reading(before, after, probe.pinned)
+    let expected = ScheduleCounters(version: 17, run_ns: 13, wait_ns: 39, timeslices: 7)
+    assert(pinned.delta == Some(clone(expected)) && option.is_none(pinned.missing))
+    for version in [15u64, 16u64, 17u64] {
+        let line = "/proc/schedstat:version \(version)\n"
+        let sample = result.unwrap(schedule_delta("\(line)\(a)", "\(line)\(b)", solo.pinned))
+        assert(sample.version == version && sample.run_ns == 13 && sample.wait_ns == 39)
+    }
+    let quiet = result
+        .unwrap(schedule_delta(before.text, "\(header)\(row)10000000000000002 53 25", 1))
+    assert(quiet.wait_ns == 0)
+    for invalid in [
+        "",
+        clone(
+            end,
+        ), "\(header)\(neighbors)", "\(header)\(a)", "\(header)\(row)1 2 3", "\(header)\(row)10000000000000014 52 31", "\(header)\(row)10000000000000014 92 23", "\(header)\(row)10000000000000014 92", "\(header)\(b) 55", "\(header)\(row)bad 1 2", "\(header)\(b)\n\(b)", "\(header)\(header)\(b)",
+        clone(
+            b,
+        ), "/proc/schedstat:version 14\n\(b)", "/proc/schedstat:version 18\n\(b)", "/proc/schedstat:version 16\n\(b)", "/proc/schedstat:version ?\n\(b)",
+    ] {
+        assert(result.is_err(schedule_delta(before.text, invalid, 1)))
+    }
+    let only_stat = CpuSnapshot(text: clone(end), probe_ns: Some(45))
+    let absent = schedule_reading(before, only_stat, 1)
+    assert(option.is_none(absent.delta) && option.is_some(absent.missing))
+    assert(option.unwrap(sibling_readings(probe.siblings, before.text, end)[0].ticks).total == 10)
+    let fmt: std.json.Format[ScheduleReading] = result.unwrap(std.json.interop(RejectUnknown))
+    let mut json = string.new()
+    let _ = result.unwrap(std.json.push_typed(mut json, fmt, pinned))
+    let restored = result.unwrap(std.json.from_string_in_scope(fmt, json))
+    assert(restored.delta == pinned.delta && restored.cpu == 1)
+    assert(restored.before_probe_ns == Some(50) && restored.after_probe_ns == Some(60))
+    json = string.new()
+    let _ = result.unwrap(std.json.push_typed(mut json, fmt, absent))
+    assert(string.contains(json, "\"missing\"") && !string.contains(json, "\"delta\""))
 }
 
 @test
@@ -311,8 +514,8 @@ fn comparison_keeps_distinct_history_stages_on_builds_and_hits() {
         #|{"name":"history_open(request)","within":"restore","elapsed_ns":14402513,"self_ns":14402513,
         #|"cpu_ns":14234397,"instructions_u":50643637,"bytes":20910708,"bytes_read":null,"count":1},
         #|{"name":"history_read","within":"restore","elapsed_ns":8808887,"instructions_u":78269849,
-        #|"bytes":8319284,"bytes_read":8319284,"count":397},
-        #|{"name":"history_read","within":"proof_read","elapsed_ns":13387841,"instructions_u":157507975,
+        #|"self_ns":4250017,"cpu_ns":10423478,"bytes":8319284,"bytes_read":8319284,"count":397},
+        #|{"name":"history_read","within":"proof_read","elapsed_ns":13387841,"cpu_ns":0,"instructions_u":157507975,
         #|"bytes":16638568,"bytes_read":16638568,"count":794}],
         #|"invalidation":{"reused":0,"rechecked":1,"unnamed":0,"dropped_body_rows":0,"reasons":{"new_body":1},
         #|"bodies":[{"name":"local/p@1/main/near","reason":"new_body"}]},
@@ -338,6 +541,9 @@ fn comparison_keeps_distinct_history_stages_on_builds_and_hits() {
             assert(rows[0].cpu_ns == Some(14234397) && rows[0].self_ns == Some(14402513))
             assert(rows[1].name == "history_read" && rows[1].within == Some("restore"))
             assert(rows[1].bytes_read == Some(8319284) && rows[1].count == Some(397))
+            assert(rows[1].self_ns == Some(4250017) && rows[1].elapsed_ns == Some(8808887))
+            assert(rows[1].cpu_ns == Some(10423478))
+            assert(option.is_none(rows[2].self_ns) && rows[2].cpu_ns == Some(0))
             assert(rows[2].name == "history_read" && rows[2].within == Some("proof_read"))
             assert(
                 rows[2].elapsed_ns == Some(13387841) && rows[2].instructions_u == Some(157507975),
@@ -345,6 +551,7 @@ fn comparison_keeps_distinct_history_stages_on_builds_and_hits() {
         } else {
             assert(rows[0].name == "history_open(publisher)" && rows[0].count == Some(0))
             assert(rows[0].elapsed_ns == Some(4285) && option.is_none(rows[0].instructions_u))
+            assert(option.is_none(rows[0].self_ns) && option.is_none(rows[0].cpu_ns))
             assert(restored.phases[0].ns == 145322)
         }
     }
@@ -500,14 +707,14 @@ fn comparison_selection_is_explicit_and_never_uses_an_empty_sample() {
     ]))
     assert(one.workloads == ["heap"] && one.modes == ["release"] && one.rounds == 1)
     assert(result.is_err(compile_summary(one, [])))
-    assert(arms("compiler", "release", true) == ["hirsel"])
-    assert(!list.contains(arms("tiny", "release", false), "gcc"))
-    assert(list.contains(arms("heap", "release", false), "gcc"))
+    assert(!list.contains(arms("tiny", "release", simple), "gcc"))
+    assert(list.contains(arms("heap", "release", one), "gcc"))
     assert(!simple.cargo)
     let extra = result.unwrap(selection(["out", "--cargo", "--workload", "tiny"]))
+    assert(arms("compiler", "release", extra) == ["hirsel"])
     for mode in extra.modes {
-        assert(list.contains(arms("tiny", mode, extra.cargo), "cargo"))
-        assert(!list.contains(arms("tiny", mode, simple.cargo), "cargo"))
+        assert(list.contains(arms("tiny", mode, extra), "cargo"))
+        assert(!list.contains(arms("tiny", mode, simple), "cargo"))
     }
     let invalid: List[
         List[String],
