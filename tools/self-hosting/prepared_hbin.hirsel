@@ -130,11 +130,31 @@ fn hbin_slot(index: HbinIndex) -> Bytes {
     take slot
 }
 
+// Count complete buffers and attempts, including those from a rejected slot.
+// Keep the clock outside the read loop, even for a short read.
+fn hbin_read_section(
+    mut file: HostFile,
+    off: u64,
+    size: u64,
+    name: String,
+    mut timed: compile_stats.Sections,
+) -> Option[Bytes] {
+    let data = hbin_read(mut file, off, size)
+    if timed.enabled && size != 0 {
+        if let Some(buffer) = view data {
+            compile_stats.handled(mut timed, 0, list.len(buffer))
+        }
+        compile_stats.advance(mut timed, name, 1)
+    }
+    take data
+}
+
 fn hbin_candidate(
     mut file: HostFile,
     size: u64,
     slot: Bytes,
     which: u64,
+    mut timed: compile_stats.Sections,
 ) -> Option[HbinIndex] {
     if list.slice(slot, 0, 8) != b"HirselHB" || list.word_le(slot, 8) != HBIN_VERSION {
         return None
@@ -163,14 +183,19 @@ fn hbin_candidate(
         || live_bytes > off - HBIN_START - root {
         return None
     }
-    let table = hbin_read(mut file, off, end - off)?
+    let table = hbin_read_section(mut file, off, end - off, "history_table_read", mut timed)?
     let manifest = if root == 0 {
         Empty
     } else {
-        Sealed(hbin_read(mut file, off - root, root)?)
+        Sealed(hbin_read_section(mut file, off - root, root, "history_manifest_read", mut timed)?)
     }
     let digest = hbin_digest(slot, table, manifest)
-    if inline.as_list(digest) != list.slice(slot, HBIN_SLOT - 32, HBIN_SLOT) {
+    let intact = inline.as_list(digest) == list.slice(slot, HBIN_SLOT - 32, HBIN_SLOT)
+    if timed.enabled {
+        compile_stats.handled(mut timed, 0, HBIN_SLOT - 32 + list.len(table) + root)
+        compile_stats.advance(mut timed, "history_slot_digest", 1)
+    }
+    if !intact {
         return None
     }
     Some(HbinIndex(
@@ -186,11 +211,20 @@ fn hbin_candidate(
 }
 
 fn hbin_index(mut file: HostFile, size: u64) -> Option[HbinIndex] {
+    let mut quiet = compile_stats.sections(false)
+    hbin_read_index(mut file, size, mut quiet)
+}
+
+fn hbin_read_index(
+    mut file: HostFile,
+    size: u64,
+    mut timed: compile_stats.Sections,
+) -> Option[HbinIndex] {
     if size < HBIN_START {
         return None
     }
     let slots = hbin_read(mut file, 0, HBIN_START)?
-    hbin_from_slots(mut file, size, slots, hbin_first(slots))
+    hbin_from_slots(mut file, size, slots, hbin_first(slots), mut timed)
 }
 
 fn hbin_first(slots: Bytes) -> u64 {
@@ -208,10 +242,15 @@ fn hbin_from_slots(
     size: u64,
     slots: Bytes,
     first: u64,
+    mut timed: compile_stats.Sections,
 ) -> Option[HbinIndex] {
+    if timed.enabled {
+        compile_stats.handled(mut timed, 0, HBIN_START)
+        compile_stats.advance(mut timed, "history_slot_read", 1)
+    }
     for i in [first, 1 - first] {
         let slot = list.slice(slots, i * HBIN_SLOT, (i + 1) * HBIN_SLOT)
-        let opened = hbin_candidate(mut file, size, slot, i)
+        let opened = hbin_candidate(mut file, size, slot, i, mut timed)
         if let Some(take index) = take opened {
             return Some(take index)
         }
@@ -222,6 +261,11 @@ fn hbin_from_slots(
 // Opens a history that exists, for writing too where that is allowed, so that a save of this command
 // need not open it again.
 fn hbin_open(dir: Dir, path: String) -> Option[Hbin] {
+    let mut quiet = compile_stats.sections(false)
+    hbin_open_file(dir, path, mut quiet)
+}
+
+fn hbin_open_file(dir: Dir, path: String, mut timed: compile_stats.Sections) -> Option[Hbin] {
     // To open for writing would make a missing file.
     let Ok(_) = host.stat(dir, clone(path)) else {
         return None
@@ -242,13 +286,18 @@ fn hbin_open(dir: Dir, path: String) -> Option[Hbin] {
     if let Some(named) = stamp && named.inode != inode {
         return None
     }
-    let index = hbin_index(mut file, size)?
+    let index = hbin_read_index(mut file, size, mut timed)?
     Some(Hbin(stamp: stamp, file: take file, index: take index, writes: writes))
 }
 
 pub fn history_reader(store: self_host.BuildCache) -> Option[Hbin] {
+    let mut quiet = compile_stats.sections(false)
+    hbin_reader(store, mut quiet)
+}
+
+fn hbin_reader(store: self_host.BuildCache, mut timed: compile_stats.Sections) -> Option[Hbin] {
     let dir = result.ok(host.open_dir(store.workspace, history_rel(store)))?
-    hbin_open(dir, HBIN)
+    hbin_open_file(dir, HBIN, mut timed)
 }
 
 /// `history_reader` for the part `site` of a request. Its section counts the open and what it read.
@@ -291,35 +340,46 @@ fn hbin_reopen(
     purpose: HbinUse,
     mut timed: compile_stats.Sections,
 ) -> Option[Hbin] {
-    compile_stats.enter(mut timed)
+    let span = compile_stats.enter_parts(mut timed)
     let mut reader = replace(mut kept, None)
     let reread = if let Some(mut held) = reader {
-        hbin_reread(store, mut held)
+        hbin_reread(store, mut held, mut timed)
     } else {
         None
     }
-    if let Some(read) = reread {
-        compile_stats.handled(mut timed, 0, read)
-    } else {
-        reader = history_reader(store)
-        if let Some(found) = view reader {
+    if option.is_none(reread) {
+        reader = hbin_reader(store, mut timed)
+    }
+    if let Some(mut found) = reader {
+        if purpose == HbinRevisions {
+            hbin_verify_manifest(store, mut found.index, mut timed)
+        }
+        if let Some(read) = reread {
+            compile_stats.handled(mut timed, 0, read)
+        } else {
             compile_stats.handled(mut timed, 1, hbin_index_bytes(found.index))
         }
     }
-    if let Some(mut found) = reader && purpose == HbinRevisions {
-        hbin_verify_manifest(store, mut found.index)
-    }
-    compile_stats.leave(mut timed, "history_open(\(site))")
+    compile_stats.leave_parts(mut timed, span, "history_open(\(site))")
     take reader
 }
 
-fn hbin_reread(store: self_host.BuildCache, mut held: Hbin) -> Option[u64] {
+fn hbin_reread(
+    store: self_host.BuildCache,
+    mut held: Hbin,
+    mut timed: compile_stats.Sections,
+) -> Option[u64] {
     let prior = held.stamp?
     let dir = result.ok(host.open_dir(store.workspace, history_rel(store)))?
-    hbin_current(dir, prior, mut held)
+    hbin_current(dir, prior, mut held, mut timed)
 }
 
-fn hbin_current(dir: Dir, prior: HbinStamp, mut held: Hbin) -> Option[u64] {
+fn hbin_current(
+    dir: Dir,
+    prior: HbinStamp,
+    mut held: Hbin,
+    mut timed: compile_stats.Sections,
+) -> Option[u64] {
     let named = hbin_stamp(dir, HBIN)?
     let here = result.ok(host.stat_file(mut held.file))?
     if prior.device != named.device
@@ -337,7 +397,7 @@ fn hbin_current(dir: Dir, prior: HbinStamp, mut held: Hbin) -> Option[u64] {
         && list.slice(slots, first * HBIN_SLOT, (first + 1) * HBIN_SLOT) == held.index.slot {
         return Some(HBIN_START)
     }
-    held.index = hbin_from_slots(mut held.file, here.size, slots, first)?
+    held.index = hbin_from_slots(mut held.file, here.size, slots, first, mut timed)?
     held.stamp = Some(named)
     Some(hbin_index_bytes(held.index))
 }
@@ -472,7 +532,8 @@ fn hbin_resume(
     let mut file = take file
     if let Some((stamp, take index)) = take prior && opened == 0 {
         let mut held = Hbin(stamp: Some(stamp), file: take file, index: take index, writes: true)
-        if let Some(read) = hbin_current(dir, stamp, mut held) {
+        let mut quiet = compile_stats.sections(false)
+        if let Some(read) = hbin_current(dir, stamp, mut held, mut quiet) {
             return (take held, read)
         }
         let Hbin(file: take retry, ..) = take held
@@ -844,7 +905,11 @@ fn hbin_open_manifest(master: Bytes, scope: Bytes, raw: Bytes) -> Option[Arc[Byt
     Some(arc.new(result.ok(take opened)?))
 }
 
-fn hbin_verify_manifest(store: self_host.BuildCache, mut index: HbinIndex) {
+fn hbin_verify_manifest(
+    store: self_host.BuildCache,
+    mut index: HbinIndex,
+    mut timed: compile_stats.Sections,
+) {
     let Sealed(raw) = view index.manifest else {
         return
     }
@@ -852,7 +917,13 @@ fn hbin_verify_manifest(store: self_host.BuildCache, mut index: HbinIndex) {
         return
     }
     let scope = hbin_manifest_scope(index.generation)
-    let Some(take body) = hbin_open_manifest(store.master, scope, raw) else {
+    compile_stats.enter(mut timed)
+    let opened = hbin_open_manifest(store.master, scope, raw)
+    if timed.enabled {
+        compile_stats.handled(mut timed, 0, list.len(raw))
+        compile_stats.advance(mut timed, "history_manifest_auth", 1)
+    }
+    let Some(take body) = take opened else {
         return
     }
     let Sealed(take sealed) = replace(mut index.manifest, Empty) else {

@@ -3472,6 +3472,175 @@ fn a_power_cut_in_a_save_keeps_a_build_and_its_checks_together(
     stopped_batches(tasks, 12)
 }
 
+fn assert_history_rows(
+    rows: List[compile_stats.StageRow],
+    name: String,
+    elapsed: u64,
+    own: u64,
+    opens: u64,
+    read: u64,
+    parts: List[(String, u64, u64)],
+) {
+    let mut whole = 0u64
+    let mut rest = 0u64
+    let mut seen = 0u64
+    let mut total = 0u64
+    for row in rows {
+        if row.name == name {
+            assert(row.within == Some("restore"))
+            assert(row.elapsed_ns == Some(elapsed) && row.cpu_ns == Some(elapsed))
+            assert(row.self_ns == Some(own))
+            assert(row.count == Some(opens) && row.byte_count == Some(read))
+            whole += 1
+        } else if row.within == Some(clone(name)) {
+            assert(row.cpu_ns == row.elapsed_ns && row.self_ns == row.elapsed_ns)
+            total += option.unwrap(row.elapsed_ns)
+            if row.name == compile_stats.UNACCOUNTED {
+                assert(row.elapsed_ns == Some(own))
+                rest += 1
+            } else {
+                assert(row.name == parts[seen].0)
+                assert(row.count == Some(parts[seen].1) && row.elapsed_ns == row.count)
+                assert(row.byte_count == Some(parts[seen].2))
+                seen += 1
+            }
+        }
+    }
+    assert(whole == 1 && rest == 1 && seen == list.len(parts) && total == elapsed)
+}
+
+@test
+fn history_open_charges_each_probe_and_one_accepted_index(tasks: Tasks) -> Result[(), String] {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = result
+        .unwrap(std.sim.fs.mount_with_rights(
+        tasks,
+        time,
+        std.sim.fs.new(),
+        [host.ReadPosixMetadata, host.ClassifyExecutable],
+        262144,
+        bytes 33554432,
+    ))
+    let store = opened(disk, 3)?
+    save(store, "a1")?
+    let mut early = compile_stats.sections(true)
+    let first = option.unwrap(open_history(store, "request", mut early))
+    let generation = first.index.generation
+    let table = list.len(first.index.table)
+    let sealed = hbin_manifest_len(first.index.manifest)
+    let read = HBIN_START + table + sealed
+    assert(table > 0 && sealed > 0)
+    let mut kept = Some(take first)
+    let again = option.unwrap(reopen_history(store, mut kept, "request", mut early))
+    assert(again.index.generation == generation)
+    assert(list.len(early.clocks) == 10 && list.len(early.parts) == 5)
+    kept = Some(take again)
+    let mut quiet = compile_stats.sections(false)
+    let reused = option.unwrap(reopen_history(store, mut kept, "request", mut quiet))
+    assert(reused.index.generation == generation)
+    assert(list.is_empty(quiet.done) && list.is_empty(quiet.clocks) && list.is_empty(quiet.parts))
+    assert(quiet.count == 0 && quiet.byte_count == HBIN_START)
+    kept = Some(take reused)
+    save_image(store, "b1", built("b1"))?
+    let mut timed = compile_stats.sections(true)
+    timed.clocks = clone(early.clocks)
+    let pages = option.unwrap(reopen_history_pages(store, mut kept, "image", mut timed))
+    assert(pages.index.generation == generation + 1)
+    let next = list.len(pages.index.table)
+    let record = hbin_manifest_len(pages.index.manifest)
+    let changed = HBIN_START + next + record
+    kept = Some(take pages)
+    let mut writer = option.unwrap(reopen_history(store, mut kept, "request", mut timed))
+    let last = writer.index.table[next - 1]
+    hbin_write(mut writer.file, writer.index.end - 1, [last ^ 1])?
+    drop(take writer)
+    let prior = option.unwrap(open_history(store, "request", mut timed))
+    assert(prior.index.generation == generation)
+    let HbinVerified(_) = view prior.index.manifest else {
+        return Error("the fallback manifest was not verified")
+    }
+    compile_stats.append_sections(mut early, timed)
+    early.clocks = clone(timed.clocks)
+    assert(list.len(early.clocks) == 31)
+    // The settlement consumer sees exactly one inclusive interval per call.
+    let intervals: List[
+        (String, u64, u64, u64, u64),
+    ] = [
+        ("history_open(request)", 1, 8, 1, read),
+        ("history_open(request)", 9, 10, 0, HBIN_START),
+        ("history_open(image)", 11, 16, 0, changed),
+        ("history_open(request)", 17, 20, 0, HBIN_START),
+        ("history_open(request)", 21, 31, 1, read),
+    ]
+    assert(list.len(early.done) == list.len(intervals))
+    for i in 0u64 .. list.len(intervals) {
+        let span = view early.done[i]
+        let (name, start, end, count, size) = view intervals[i]
+        assert(span.name == name && span.from == start && span.to == end)
+        assert(span.count == count && span.byte_count == size)
+    }
+    let (rows, held) = compile_stats.report(early, 1, 32)
+    assert(held == 26 && list.len(rows) == 13)
+    assert_history_rows(
+        rows,
+        "history_open(request)",
+        21,
+        7,
+        2,
+        2 * read + 2 * HBIN_START,
+        [
+            ("history_slot_read", 2, 2 * HBIN_START),
+            ("history_table_read", 3, 2 * table + next),
+            ("history_manifest_read", 3, 2 * sealed + record),
+            ("history_slot_digest", 3, 3 * (HBIN_SLOT - 32) + 2 * (table + sealed) + next + record),
+            ("history_manifest_auth", 3, 2 * sealed + record),
+        ],
+    )
+    assert_history_rows(
+        rows,
+        "history_open(image)",
+        5,
+        1,
+        0,
+        changed,
+        [
+            ("history_slot_read", 1, HBIN_START),
+            ("history_table_read", 1, next),
+            ("history_manifest_read", 1, record),
+            ("history_slot_digest", 1, HBIN_SLOT - 32 + next + record),
+        ],
+    )
+    let (fallback, spent) = compile_stats.report(early, 21, 32)
+    assert(spent == 10 && list.len(fallback) == 7)
+    assert_history_rows(
+        fallback,
+        "history_open(request)",
+        10,
+        2,
+        1,
+        read,
+        [
+            ("history_slot_read", 1, HBIN_START),
+            ("history_table_read", 2, table + next),
+            ("history_manifest_read", 2, sealed + record),
+            ("history_slot_digest", 2, 2 * (HBIN_SLOT - 32) + table + next + sealed + record),
+            ("history_manifest_auth", 1, sealed),
+        ],
+    )
+    quiet = compile_stats.sections(false)
+    kept = open_history(store, "request", mut quiet)
+    let same = option.unwrap(reopen_history(store, mut kept, "request", mut quiet))
+    assert(same.index.slot == prior.index.slot)
+    assert(list.is_empty(quiet.done) && list.is_empty(quiet.clocks) && list.is_empty(quiet.parts))
+    assert(quiet.count == 1 && quiet.byte_count == 2 * read)
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
 @test
 fn a_reader_reuses_only_the_current_history_slot(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
@@ -3545,7 +3714,7 @@ fn a_reader_reuses_only_the_current_history_slot(tasks: Tasks) -> Result[(), Str
     let again = option.unwrap(hbin_unseal(store, held.arena.index))
     assert(list.compare_bytes(first, again) == Equal)
     let IdleHistory(arena: take mut reader, ..) = release_history(store, take held, mut timed)
-    assert(hbin_reread(store, mut reader) == Some(HBIN_START))
+    assert(hbin_reread(store, mut reader, mut timed) == Some(HBIN_START))
     let mut writer = option.unwrap(history_reader(store))
     let dir = result.unwrap(host.open_dir(store.workspace, history_rel(store)))
     assert(!copying_history(store))
@@ -3557,16 +3726,16 @@ fn a_reader_reuses_only_the_current_history_slot(tasks: Tasks) -> Result[(), Str
         writer.index.generation += 1
         hbin_flip(mut writer.file, mut writer.index)?
         reader.stamp = hbin_stamp(dir, HBIN)
-        assert(hbin_reread(store, mut reader) == Some(full))
+        assert(hbin_reread(store, mut reader, mut timed) == Some(full))
         assert(reader.index.generation == writer.index.generation)
         assert(option.is_none(hbin_unseal(store, reader.index)))
-        assert(hbin_reread(store, mut reader) == Some(HBIN_START))
+        assert(hbin_reread(store, mut reader, mut timed) == Some(HBIN_START))
     }
     let page = clone(pages("a1")[0])
     let blob = (std.sha256.hash(page), list.len(page))
     hbin_forget(mut reader.index, blob)
     assert(hbin_address(reader.index, blob) == None)
-    assert(hbin_reread(store, mut reader) == Some(full))
+    assert(hbin_reread(store, mut reader, mut timed) == Some(full))
     assert(hbin_get(mut reader, blob) == Some(clone(page)))
     hbin_forget(mut reader.index, blob)
     let idle = IdleHistory(arena: take reader, parses: None)
@@ -3575,7 +3744,7 @@ fn a_reader_reuses_only_the_current_history_slot(tasks: Tasks) -> Result[(), Str
     assert(hbin_get(mut held.arena, blob) == Some(take page))
     let IdleHistory(arena: take mut reader, ..) = release_history(store, take held, mut timed)
     another_history(store)
-    assert(hbin_reread(store, mut reader) == None)
+    assert(hbin_reread(store, mut reader, mut timed) == None)
     drop(take hand)
     let _ = server
     Ok(())

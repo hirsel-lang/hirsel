@@ -2548,6 +2548,20 @@ its kind there:
 | `code_read` | Reading and decoding the compiled functions of an earlier build. | Saved objects |
 | `image_read` | Reading a finished executable. | Executables |
 
+When an open loads a new index, its `history_open(…)` row includes the steps below.
+Use the parent's `elapsed_ns` for the whole open and `self_ns` for time outside those steps.
+The parent counts the accepted index. Its children include attempts that fell back to
+the other slot, so their byte counts can exceed the parent's. A resident that can reuse
+the verified index can report the open alone.
+
+| Within `history_open(…)` | Work | `count` |
+| --- | --- | --- |
+| `history_slot_read` | Opening or checking the file and choosing a slot from its header. | Slot pairs examined |
+| `history_table_read` | Reading the object table. | Read attempts |
+| `history_manifest_read` | Reading the sealed manifest. | Read attempts |
+| `history_slot_digest` | Checking the slot, table and manifest together. | Digests checked |
+| `history_manifest_auth` | Opening and authenticating the manifest for a revision lookup. | Attempts |
+
 Saving for the next compile has rows too. `parse_write` is within `source_read_parse`, and the
 others are within `save`. A test run saves its proofs during the check, so it also has them within
 `proof_write`. A command that leaves the save to a background process has the `generation_` rows,
