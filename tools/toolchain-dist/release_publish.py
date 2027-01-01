@@ -243,18 +243,21 @@ def catalog(directory, *args):
     invoke(TOOLS / "catalog", "--tool", signer(directory), *args, env=catalog_env())
 
 
-def stranger_gate(directory, record):
+def stranger_gate(directory, record, bootstrap_format_cutover=False):
     receipt = directory / "stranger-staged.json"
     target = f"{platform.machine()}-unknown-linux-gnu"
 
     def qualified():
-        return query("stranger", directory=directory, record=record, target=target)
+        return query("stranger", directory=directory, record=record, target=target,
+                     allow_registry_deferral=bootstrap_format_cutover)
 
     if not qualified():
         invoke(TOOLS / "stranger-cold-start", record["tag"], "--candidate", directory / "candidate",
                "--release", directory / "release", "--qualifier",
-               directory / target / "build/fault-worker", "--receipt", receipt)
+               directory / target / "build/fault-worker", "--receipt", receipt,
+               *(["--bootstrap-format-cutover"] if bootstrap_format_cutover else []))
         check(qualified(), f"stranger walkthrough did not qualify the sealed inventory: {receipt}")
+    return read_json(receipt)["result"]
 
 
 def stage_assets(queue, directory, request, ready):
@@ -266,14 +269,15 @@ def stage_assets(queue, directory, request, ready):
 
 
 def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=False, hourly_tool=None):
-    """Sign and publish; the prerelease stranger gate runs first unless a format cutover defers it."""
+    """Sign and publish the inventory whose staged installer walkthrough qualified."""
     tag = request["tag"]
     tool = hourly_tool or signer(directory)
     if hourly_tool:
         check(request["kind"] == "canary", "hourly publication is for canary only")
         release_decision.hourly(ready["candidate"], "canary")
-    if request["kind"] == "pre" and not bootstrap_format_cutover:
-        stranger_gate(directory, ready["candidate"])
+    walkthrough = None
+    if request["kind"] == "pre":
+        walkthrough = stranger_gate(directory, ready["candidate"], bootstrap_format_cutover)
     envelope = directory / "record.json"
     expected = ready["candidate"] if request["kind"] == "canary" else prerelease_inventory(directory, ready)["record"]
     if not envelope.is_file():
@@ -303,6 +307,7 @@ def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=F
     else:
         catalog(directory, "stage", tag, envelope)
         catalog(directory, "promote", tag, "--key", key, "--verify-served-bytes")
+    return walkthrough
 
 
 def sign_into(directory, request, ready, key, into, now):

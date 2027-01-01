@@ -148,7 +148,27 @@ def controller(op, args):
         tool = Path(command).name
         trace(tool, *args)
         if tool == 'stranger-cold-start':
-            raise ValueError('stranger refused')
+            if not settings.get('defer_decimal') or '--bootstrap-format-cutover' not in args:
+                raise ValueError('stranger refused')
+            candidate = queue.read_json(args[args.index('--candidate') + 1] / 'candidate.json')
+            host, = candidate['hosts']
+            routes = {}
+            for route, archive in [('curl', 'curl installed archive'), ('brew', 'Homebrew selected archive')]:
+                steps = {name: dict(result='pass') for name in (
+                    archive, 'hirsel --version', 'hirsel new app --place', 'hirsel test --all -j 2',
+                    'hirsel dev', 'hirsel dev token', 'Chromium sign-in', 'Chromium save',
+                    'Chromium read', 'hirsel check')}
+                steps['hirsel add hirsel.ai/decimal@1.0.3'] = dict(
+                    result='registry-deferred', observed='hirsel: hirsel.ai/decimal@1.0.3: no eligible release of '
+                                                        'hirsel.ai/decimal@1: 1.0.3 is not published')
+                routes[route] = steps
+            if settings.get('dev_refused'):
+                routes['curl']['hirsel dev']['result'] = 'fail'
+            queue.write_json(args[args.index('--receipt') + 1], dict(
+                result='registry-deferred', mode='staged', tag=candidate['tag'], commit=candidate['commit'],
+                sums_sha256=candidate['sums_sha256'], target=host['host'], archive_sha256=host['sha256'],
+                registry='https://pkg.hirsel.ai', routes=routes))
+            return subprocess.CompletedProcess(args, 0)
         if tool == 'sign-release' and args[0] == 'prepare-macos':
             shutil.copytree('mac', args[-1])
             return subprocess.CompletedProcess(args, 0, Path('receipt.json').read_text())

@@ -347,8 +347,9 @@ archives and the Darwin archive, including their split checksum inventories.
 Use `cut pre TAG --commit SHA --all-hosts --key KEY` or
 `cut promote TAG --all-hosts --key KEY` when the all-host release is approved.
 
-For `v0.5.0-pre` and later prereleases (after `v0.4.4-pre`), staging or publishing requires
-`stranger-cold-start` on the signing host. It runs the shell installer and
+Before pushing a prerelease tag, `cut pre` runs `stranger-cold-start` on the
+signing host. Staging and publication reuse its receipt only for the same
+source, sealed inventory, host and archive. It runs the shell installer and
 Homebrew in separate Linux containers. The shell installer uses the existing
 candidate authority. Homebrew uses a local copy of the tap formula whose archive
 URLs and checksums select the sealed candidate. Each install must report the
@@ -357,13 +358,13 @@ the host's Chrome for Testing pair, then add decimal from `https://pkg.hirsel.ai
 and check the same project. The controller retains `stranger-staged.json` with
 the release inventory and observed results.
 
-`cut promote TAG --key KEY --bootstrap-format-cutover` skips only that
-pre-publish gate, for a package-format cutover: when the gate's package (decimal)
-can only be published in the new format once this release's signed record is
-in the catalog, the gate cannot pass before publication. Everything else still
-runs: the GitHub prerelease, the signed catalog stage and promote, and the public
-installer smoke. `promotion.json` records `stranger_gate` as deferred, never as
-passed. Once the package is published, run the post-publish walkthrough below.
+For a package format change where decimal needs the new compiler in the
+signed catalog, pass `--bootstrap-format-cutover` to `cut pre` and any
+resuming `cut promote`. Both installs must still complete the Place walkthrough
+and project check. Only the exact unpublished decimal version can be deferred.
+The controller records `registry-deferred` in the receipt and `promotion.json`.
+A network error, another package error or an incomplete walkthrough fails
+the cut. Run the public walkthrough once the package has been published.
 
 After promoting the `pre` and `latest` channels, `cut promote` dispatches the
 Homebrew tap's refresh workflow. When the workflow has published the formula, run
