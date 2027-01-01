@@ -3893,6 +3893,140 @@ fn steps_before_compare(
     Some((late, past))
 }
 
+fn live_beyond(p: machine.Plan, ins: List[u64], ops: List[machine.Op], out: u64, at: u64) -> u64 {
+    let mut live = out
+    let mut k = list.len(ops)
+    while k > at + 1 {
+        k -= 1
+        live = live_before(p, ins, ops, k, live)
+    }
+    live
+}
+
+fn paired_limits(
+    p: machine.Plan,
+    ins: List[u64],
+    mut ops: List[machine.Op],
+    out: u64,
+    j: u64,
+    d: u8,
+) -> Option[()] {
+    let at = preceding_op(ops, j)?
+    let machine.CmpImm(left: x, imm: lo) = ops[at] else {
+        return None
+    }
+    let machine.Imm(dst: r, bits: 0) = ops[preceding_op(ops, at)?] else {
+        return None
+    }
+    if r != d || d == x || lo < 0 {
+        return None
+    }
+    let mut k = j + 1
+    let mut second = next_op(ops, mut k)?
+    let hi = if let machine.Imm(dst: bound, bits: bits) = ops[second] {
+        second = next_op(ops, mut k)?
+        let machine.Cmp(left: l, right: h) = ops[second] else {
+            return None
+        }
+        if l != x || h != bound || h == d || h == x {
+            return None
+        }
+        bits
+    } else if let machine.CmpImm(left: l, imm: n) = ops[second] && l == x && n >= 0 {
+        int.widen::[u32, u64](int.truncate(n))
+    } else {
+        return None
+    }
+    let low: u64 = int.widen::[u32, u64](int.truncate(lo))
+    if hi <= low || hi - low > 0x80000000 {
+        return None
+    }
+    let machine.Imm(dst: other, bits: 0) = ops[next_op(ops, mut k)?] else {
+        return None
+    }
+    let machine.SetBit(cond: machine.Below, dst: b) = ops[next_op(ops, mut k)?] else {
+        return None
+    }
+    let cmp = next_op(ops, mut k)?
+    let machine.Cmp(left: l, right: h) = ops[cmp] else {
+        return None
+    }
+    if other != b || b == d || !((l == d && h == b) || (l == b && h == d)) {
+        return None
+    }
+    if live_beyond(p, ins, ops, out, cmp) & (reg_bit(d) | reg_bit(b)) != 0
+        || !rewrite_bool_flags(mut ops, cmp, machine.BelowEq) {
+        return None
+    }
+    let mut sum = only(x)
+    sum.offset = -lo
+    ops[at] = machine.Address(dst: d, at: sum)
+    for n in at + 1 .. cmp {
+        if let machine.Imm(dst: bound, ..) = ops[n] && bound != d && bound != b {
+            continue
+        }
+        if !silent(ops[n]) {
+            ops[n] = machine.Term
+        }
+    }
+    ops[cmp] = machine.CmpImm(left: d, imm: int.truncate(hi - low - 1))
+    Some(())
+}
+
+fn keep_compared_word(
+    p: machine.Plan,
+    ins: List[u64],
+    mut ops: List[machine.Op],
+    out: u64,
+    at: u64,
+    made: u64,
+    step: u64,
+    test: u64,
+) -> bool {
+    let machine.SetBit(cond: cond, dst: bit) = ops[made] else {
+        return false
+    }
+    let machine.Arith(dst: d, src: s, ..) = ops[step] else {
+        return false
+    }
+    let Some((l, right, _)) = compared(ops[at]) else {
+        return false
+    }
+    if d == bit || s == bit || l == bit || right == Some(bit) || (l != d && right != Some(d)) {
+        return false
+    }
+    let zero = past(ops, at + 1)
+    if zero != made {
+        let machine.Imm(dst: r, bits: 0) = ops[zero] else {
+            return false
+        }
+        if r != bit || past(ops, zero + 1) != made {
+            return false
+        }
+    }
+    if past(ops, made + 1) != step {
+        return false
+    }
+    let next = past(ops, step + 1)
+    if next != test {
+        let machine.Extend(dst: r, src: x, ..) = ops[next] else {
+            return false
+        }
+        if r != d || x != d || past(ops, next + 1) != test {
+            return false
+        }
+    }
+    if live_beyond(p, ins, ops, out, test) & reg_bit(bit) != 0
+        || !rewrite_bool_flags(mut ops, test, cond) {
+        return false
+    }
+    ops[test] = option.unwrap(in_register(ops[at], d, bit))
+    ops[at] = machine.Move(dst: machine.Reg(bit), src: machine.Reg(d))
+    ops[zero] = machine.Term
+    ops[made] = machine.Term
+    true
+}
+
 // A step using the answer cannot precede its comparison. Delay it past the
 // choices instead, keeping their inputs and every step those inputs depend on.
 fn steps_around_compare(
@@ -4224,6 +4358,11 @@ fn fuse_select_flags(
             if d >= 16 {
                 continue
             }
+            if cond == machine.Below
+                && option.is_some(paired_limits(p, ins, mut ops, entry_live(ins, i + 1), j, d)) {
+                dropped = true
+                continue
+            }
             let mut held = reg_bit(d)
             let mut slot: Option[u64] = None
             let mut made = j
@@ -4324,7 +4463,17 @@ fn fuse_select_flags(
                         if !list.is_empty(saved) {
                             ops = take saved
                         }
-                        if steps_around_compare(p, mut ops, at, made, k, test, held, cond) {
+                        if keep_compared_word(
+                            p,
+                            ins,
+                            mut ops,
+                            entry_live(ins, i + 1),
+                            at,
+                            made,
+                            k,
+                            test,
+                        )
+                            || steps_around_compare(p, mut ops, at, made, k, test, held, cond) {
                             dropped = true
                         }
                         break
