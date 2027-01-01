@@ -42,7 +42,7 @@ type Ymm {
 }
 
 pkg fn doubled_vectors(b: ir.Body) -> Option[ir.Body] {
-    if b.packed.len < 2 || ir.end(b.packed) != int.widen(b.values) {
+    if b.packed.len < 2 || ir.end(b.packed) > int.widen(b.values) || b.doubled.len != 0 {
         return None
     }
     let mut known = nothing_known()
@@ -158,7 +158,19 @@ fn ymm_last(b: ir.Body, t: u64) -> u64 {
 }
 
 fn ymm_doubled(b: ir.Body, flow: PrFlow) -> Option[ir.Body] {
-    let mut y = ymm_facts(b)?
+    let y = ymm_facts(b)?
+    if let Some(take w) = ymm_rounded(b, y) {
+        let after = ymm_facts(w)?
+        if let Some(take wide) = ymm_paired(w, flow, take after) {
+            return Some(take wide)
+        }
+        return Some(take w)
+    }
+    ymm_paired(b, flow, take y)
+}
+
+fn ymm_paired(b: ir.Body, flow: PrFlow, take facts: Ymm) -> Option[ir.Body] {
+    let mut y = take facts
     let words = follow_word_sums(b, flow)
     let quiet = quiet_calls(b)
     let mut done = 0u64
@@ -405,7 +417,8 @@ fn ymm_quiet_between(
             ir.Drop(..) | ir.Tick(..) => false,
             ir.Call(
                 call: c,
-            ) => quiet[int.widen(c.id)] && (machine.inline_pack(b, i) != None || !store),
+            ) => quiet[int.widen(c.id)] && (machine.inline_pack(b, i) != None || !store)
+                || machine.rounded_lanes(b, i) != None && machine.vector_pack(b, i) != None,
         }
         if !clear {
             return false
@@ -522,7 +535,9 @@ fn ymm_alike(b: ir.Body, words: WordSums, quiet: List[bool], y: Ymm, lo: u64, hi
     let (Some((op, l)), Some((other, h))) = (ymm_call(b, i), ymm_call(b, j)) else {
         return false
     }
-    if op != other || !machine.doubles(op) {
+    if op != other || !machine.doubles(op)
+        || (op == machine.PackSqrtF32 || op == machine.PackSqrtF64)
+            && machine.rounded_lanes(b, i) != machine.rounded_lanes(b, j) {
         return false
     }
     let (wides, plain) = machine.pack_inputs(op)
@@ -1085,7 +1100,7 @@ fn ymm_constants(
 
 // The constant that vector `x` repeats, and its name.
 fn ymm_constant(b: ir.Body, y: Ymm, x: u64) -> Option[(machine.PackOp, u64, u64)] {
-    if y.param[x] {
+    if y.param[x] || y.at[x] == PR_NONE {
         return None
     }
     let (op, row) = ymm_call(b, y.at[x])?
@@ -1154,7 +1169,7 @@ fn ymm_joined(b: ir.Body, mut y: Ymm, t: u64) -> List[(u64, u64, u64)] {
     let ps = b.blocks[t].params
     for i in 0u64 .. int.widen(ps.len) {
         let x = ir.value_name(b.pool[int.widen(ps.start) + i])
-        if x < y.base {
+        if x < y.base || x >= ir.end(b.packed) {
             continue
         }
         let p = y.of[x - y.base]
@@ -1330,10 +1345,15 @@ fn ymm_twice(
 
 // Numbers the vectors that are left after the words, and the doubled ones after those.
 fn ymm_number(mut w: ir.Body, base: u64, names: List[u64], doubled: u64) {
-    let halves: u64 = int.widen(w.values)
+    let halves = ir.end(w.packed)
+    let start = if halves == int.widen(w.values) {
+        base
+    } else {
+        int.widen(w.values)
+    }
     let mut to: List[u64] = ir.empty_list()
     ir.fill(mut to, halves, PR_NONE)
-    let mut next = base
+    let mut next = start
     let mut defs: List[u64] = ir.empty_list()
     for t in 0u64 .. list.len(w.blocks) {
         ir.clear(mut defs)
@@ -1373,7 +1393,7 @@ fn ymm_number(mut w: ir.Body, base: u64, names: List[u64], doubled: u64) {
             w.insts[i] = ir.Store(address: a, value: ymm_final(v, base, to, next, names))
         }
     }
-    w.packed = pk_range(base, next + doubled)
+    w.packed = pk_range(start, next + doubled)
     w.doubled = pk_range(next, next + doubled)
     w.values = ir.narrow(next + doubled)
 }
@@ -1390,7 +1410,7 @@ fn ymm_final(
         return pk_value(doubled + names[int.widen::[u32, u64](v.id ^ PK_WIDE)], false)
     }
     let x = ir.value_name(v)
-    if x < base {
+    if x < base || x >= list.len(to) {
         v
     } else if to[x] == PR_NONE {
         ir.ValueId(id: 0)
@@ -1592,4 +1612,136 @@ fn ymm_rebase(mut w: ir.Body, near: YmmNear) {
     }
     w.insts = take insts
     w.origins = take origins
+}
+
+fn ymm_binary(b: ir.Body, y: Ymm, v: u64, op: machine.PackOp) -> Option[(u64, u64)] {
+    if y.param[v] || y.at[v] == PR_NONE {
+        return None
+    }
+    let (actual, row) = ymm_call(b, y.at[v])?
+    if actual != op {
+        return None
+    }
+    Some((pk_arg(b, row, 0), pk_arg(b, row, 1)))
+}
+
+fn ymm_round_lane(b: ir.Body, y: Ymm, v: u64, wide: bool) -> Option[(String, u64)] {
+    let (result, sign) = ymm_binary(b, y, v, machine.PackOr)?
+    let (mask, x) = ymm_binary(b, y, sign, machine.PackAnd)?
+    let (add, sub, lt, signs, threshold, one) = if wide {
+        (
+            machine.PackAddF64,
+            machine.PackSubF64,
+            machine.PackLtF64,
+            0x8000000000000000u64,
+            0x4330000000000000u64,
+            0x3ff0000000000000u64,
+        )
+    } else {
+        (
+            machine.PackAddF32,
+            machine.PackSubF32,
+            machine.PackLtF32,
+            0x8000000080000000u64,
+            0x4b0000004b000000u64,
+            0x3f8000003f800000u64,
+        )
+    }
+    let (machine.PackSplatI64, bits, _) = ymm_constant(b, y, mask)? else {
+        return None
+    }
+    if bits != signs {
+        return None
+    }
+    let mut name = "even"
+    let mut nearest = result
+    let mut compared = PR_NONE
+    let ceil = ymm_binary(b, y, result, add)
+    let (left, right) = if let Some(pair) = ceil {
+        pair
+    } else {
+        ymm_binary(b, y, result, sub)?
+    }
+    if let Some((fix, unit)) = ymm_binary(b, y, right, machine.PackAnd)
+        && ymm_binary(b, y, fix, lt) != None && ymm_constant(b, y, unit)?.1 == one {
+        let (machine.PackSplatI64, _, _) = ymm_constant(b, y, unit)? else {
+            return None
+        }
+        let (a, d) = ymm_binary(b, y, fix, lt)?
+        nearest = left
+        if ceil != None {
+            if a != nearest {
+                return None
+            }
+            name = "ceil"
+            compared = d
+        } else {
+            if d != nearest {
+                return None
+            }
+            name = "floor"
+            compared = a
+        }
+    }
+    let (shifted, bias) = ymm_binary(b, y, nearest, sub)?
+    let (value, again) = ymm_binary(b, y, shifted, add)?
+    if bias != again || compared != PR_NONE && compared != value {
+        return None
+    }
+    let step = if value == x {
+        let (scaled, keep) = ymm_binary(b, y, bias, machine.PackOr)?
+        if keep != sign || name == "even" {
+            return None
+        }
+        scaled
+    } else {
+        if name == "ceil" {
+            return None
+        }
+        if name == "floor" {
+            name = "trunc"
+        }
+        bias
+    }
+    let (small, top) = ymm_binary(b, y, step, machine.PackAnd)?
+    let (mag, bound) = ymm_binary(b, y, small, lt)?
+    let (machine.PackSplatI64, limit, _) = ymm_constant(b, y, top)? else {
+        return None
+    }
+    if top != bound || limit != threshold || value != x && value != mag
+        || ymm_binary(b, y, mag, machine.PackAndNot) != Some((mask, x)) {
+        return None
+    }
+    let suffix = if wide { "f64" } else { "f32" }
+    Some(("x86_\(name)_\(suffix)", x))
+}
+
+fn ymm_rounded(b: ir.Body, y: Ymm) -> Option[ir.Body] {
+    let mut folds: List[(u64, String, u64)] = []
+    for k in 0u64 .. list.len(b.insts) {
+        let Some((op, row)) = ymm_call(b, k) else {
+            continue
+        }
+        if op != machine.PackCanonicalF32 && op != machine.PackCanonicalF64 {
+            continue
+        }
+        let arg = pk_arg(b, row, 0)
+        if y.left[arg] != 1 {
+            continue
+        }
+        if let Some((name, x)) = ymm_round_lane(b, y, arg, op == machine.PackCanonicalF64) {
+            ir.push(mut folds, (arg, name, x))
+        }
+    }
+    if list.is_empty(folds) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    for (arg, name, x) in folds {
+        let callee = intrinsic_name(mut w, name)
+        let call = pk_call(mut w, callee, [value_of(x)], value_of(arg))
+        w.insts[y.at[arg]] = call
+    }
+    pk_unused(mut w)
+    Some(take w)
 }
