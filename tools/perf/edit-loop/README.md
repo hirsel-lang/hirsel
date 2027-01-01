@@ -87,6 +87,18 @@ The 16 source instantiations keep the edit within Hirsel's 32-row limit for name
 
 Open the [local viewer](viewer.html) in a browser and choose `full/report.json`. It reads the file locally and checks each compiler's command times against the reported median and p95 in every mode. Choose a program, build mode, step group and statistic. The data structure and generated groups give each program equal weight by taking the median of its per-program statistics. **Hirsel clocks** shows a dash when any readings for a clock are missing from the selection.
 
+### Compare two runs
+
+Open the earlier report as run A. Choose **Compare runs**, then **Open second report** for run B. Both files stay in the browser. The other tabs continue to show A. Choose a different second file to replace B, or **Open report** to start over.
+
+The comparison starts with Hirsel body edits, preferring release builds. Choose a workload, mode, compiler or step to narrow the rows. **Slower first** and **Faster first** sort by relative change in command median. A positive percentage means B took longer. Expand a row to inspect the source expression and digest, individual round times, p95 and available compiler clocks and phases. Phase times can overlap.
+
+Each row matches a program, mode, tool, command step, recorded source file hashes, edit sequence, probes, options and applicable fixture revision. Older reports use the entry file when the edit path is absent. Fresh package IDs change generated manifests, locks and the rustc crate name, so the comparison ignores those values. Identifiers embedded in Go imports can also change the actual source bytes. Those commands are excluded when their hashes differ. Peer tool versions must match. The Hirsel revisions can differ.
+
+Hirsel samples with different cache outcomes, body rechecks or native compilation counts get separate rows. For example, a new app that compiled every native member cannot share a median with one that reused every member. A fraction such as `n = 1/5` means only one of the five rounds did this work. Missing work evidence, unmatched inputs, different machines, pinned CPUs or run settings withhold the change. The viewer keeps the available observations visible. Rounds are unpaired, and differences in load, cache history and trial order can affect these descriptive comparisons.
+
+### Inspect one run
+
 **Hirsel body checks and native compilation** follows the selection on every tab. Compare rechecked bodies with compiled native members. One body edit can affect multiple members. The viewer separates command wall times for full compilation, partial compilation and reuse of all members within each program, mode and step. Select **Show individual rounds** to match the counts and wall time to a trial. The generated Markdown gives the same breakdown for new apps, edits and undo. The chart and original timing tables keep every round.
 
 The members row in `metrics.cache` counts misses as compilations and hits as reuse. Reusing all members can still require a link. An executable hit restores the whole image. Check mode shows checks and check hits without native counts. Omitted body details leave aggregate counts intact. **Unknown** marks insufficient evidence, **Dropped** indicates lost metrics, and a dash marks an unavailable or inapplicable count. None of these readings measures OS cache state.
