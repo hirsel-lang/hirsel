@@ -1,12 +1,21 @@
 # JavaScript bytecode VM execution
 
-This workload freezes 48 pure ES2023 scripts and 32 rejection cases from SplitMix64 seed `0x4a53564d`. Every source is at most 8 KiB. The valid corpus covers recursive tree walks, closure-heavy array pipelines, dense object and prototype lookup, `Map` and `Set` churn, JSON transforms, BigInt arithmetic, and string/regular-expression tokenization. The negative half contains 16 syntax errors and 16 deterministic step-budget rejections.
+This workload freezes 48 pure ES2023 scripts and 32 rejection cases from SplitMix64 seed `0x4a53564d`. Every source is at most 8 KiB. The valid corpus covers recursive tree walks, closure-heavy array pipelines, dense object and prototype lookup, `Map` and `Set` churn, JSON transforms, BigInt arithmetic, and string/regular-expression tokenization. The 32 negative cases include 16 syntax errors and 16 scripts that explicitly throw `RangeError` after a bounded loop. Those scripts check the exception tag without exhausting the VM step limit.
 
-Hirsel uses the pinned `hirsel-lang/js` package at commit `c0f113f0f08b17c78273f2d3fa908b81b0d4b7ac`. The C peer uses `quickjs-ng/quickjs` v0.19.0 at commit `1be9d97be830a174ac53ff64fa3d819d264c62df` and is compiled, engine and driver, with `-O3 -DNDEBUG -march=x86-64-v3 -flto`. The peer reuses one context for every script, while Hirsel starts a new cell for each.
+Hirsel uses the pinned `hirsel-lang/js` package at commit `5b392d21153b657e77dc785349cda64d7717a6e4`. The C peer uses `quickjs-ng/quickjs` v0.19.0 at commit `1be9d97be830a174ac53ff64fa3d819d264c62df` and is compiled, engine and driver, with `-O3 -DNDEBUG -march=x86-64-v3 -flto=auto -ffat-lto-objects`. The peer reuses one context for every script, while Hirsel starts a new cell for each.
 
-`make check` verifies source digests, exact canonical JSON completion values, and rejection tags for all 80 scripts. The `e2e` row times compile plus execution. The `vm` row compiles an immutable batch before the perf window and times only precompiled VM execution. Both rows exclude corpus construction, oracle hashing, process startup, and host I/O from the measured window.
+`make check` verifies source digests, exact canonical JSON completion values, and rejection tags for all 80 scripts. The `e2e` row times compile plus execution. The `vm` row compiles an immutable batch before the perf window and times only precompiled VM execution. Both rows exclude corpus construction, oracle hashing and process startup. The QuickJS peer reads each script file inside its `e2e` window. Both engines have the source in memory before timing `vm`.
 
 ## Receipts
+
+The current pin keeps literal construction and reads of an object's own data properties in the inner loop. An update or comparison can take the following jump in the same dispatch when both steps fit the poll. The VM also checks the length and final byte of a name before looking it up in the builtins.
+
+On an EPYC 7401P, [12 interleaved runs](measurements-epyc.tsv) on CPU 24 gave the following medians per script. A uses `c0f113f0f08b` and B uses `5b392d21153b657e77dc785349cda64d7717a6e4`. The box was shared. All three programs agreed on both completion digests. At the default poll size both Hirsel versions reported identical step counts and peak charged bytes for all 80 scripts.
+
+| Row | A instructions | B instructions | QuickJS instructions | A cycles | B cycles | QuickJS cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vm` | 457,320 | 428,134 | 183,307 | 267,255 | 250,410 | 87,477 |
+| `e2e` | 931,146 | 901,959 | 520,326 | 577,736 | 562,000 | 338,441 |
 
 Moving the pin from `f87064115649` to `c0f113f0f08b` lets an expression read a local from its own register instead of a copy, keeps small integer operands in the instruction, remembers where a property or method was found on a prototype, steps the built-in iterators without a call, and joins a number to a string without interning its digits first. Twelve interleaved runs of each program, pinned to an i9-13900 P-core, gave these medians per script ([measurements.tsv](measurements.tsv)):
 
