@@ -4920,7 +4920,10 @@ fn reuse_main_inst(
                 let yes = call_word(cur, to, row, 1)
                 let no = call_word(cur, to, row, 2)
                 let out = cur.pool[int.widen(row.results.start)]
-                if let Some(other) = implied_select(cur, facts.at, words_of(s), cond, yes, no) {
+                if yes == no || s.root[yes] == PR_NONE && word_is(words_of(s), no, s.offset[yes]) {
+                    result = ir.value_name(out)
+                    found = yes
+                } else if let Some(other) = implied_select(cur, facts.at, words_of(s), cond, yes, no) {
                     result = ir.value_name(out)
                     found = other
                 } else if (word_is(words_of(s), no, 1) || word_is(words_of(s), yes, 1))
@@ -5297,12 +5300,14 @@ fn reuse_results(
     let mut parts: List[(u64, HeldWord)] = ir.empty_list()
     let mut previous = PR_NONE
     let mut visits = 0u64
+    let mut joined_constant = false
     for t in f.order {
         if t != 0 {
-            match view owned {
-                Some(w) => enter_facts(w, f, k.idom, words_of(s), to, mut facts, t),
-                None => enter_facts(b, f, k.idom, words_of(s), to, mut facts, t),
+            let joined = match view owned {
+                Some(w) => enter_facts(w, f, k.idom, mut s, to, mut facts, t),
+                None => enter_facts(b, f, k.idom, mut s, to, mut facts, t),
             }
+            joined_constant = joined_constant || joined
         }
         if option.is_some(narrow)
             && (
@@ -5628,6 +5633,9 @@ fn reuse_results(
         if !map.is_empty(quotients) {
             share_quotients(mut w, quotients)
             exits_changed = true
+        }
+        if joined_constant && w.packed.len == 0 && list.is_empty(f.headers) {
+            exits_changed = trim_constant_choices(mut w, f) || exits_changed
         }
         owned = Some(take w)
     } else if !exits_changed
@@ -6717,6 +6725,98 @@ fn unused_pure_call(w: ir.Body, i: u64, row: ir.CallRow) -> bool {
         || ir.spelled(w, r, "clmul")
 }
 
+fn unused_range(
+    w: ir.Body,
+    r: ir.Range,
+    mut uses: List[u64],
+    mut defs: List[u64],
+    mut used: List[u64],
+    mut gone: List[bool],
+) {
+    let mut i = ir.end(r)
+    while i > int.widen(r.start) {
+        i -= 1
+        let result = match view w.insts[i] {
+            ir.Const(result: v, ..)
+                | ir.Literal(result: v, ..)
+                | ir.Compare(result: v, ..)
+                | ir.Read(result: v, ..)
+                | ir.Locate(result: v, ..)
+                | ir.Binary(result: v, fail: None, ..) => ir.value_name(v),
+            ir.Place(address: a, fail: None, ..) => ir.address_name(w, a),
+            ir.Call(call: c) if unused_pure_call(w, i, w.calls[int.widen(c.id)]) => {
+                ir.value_name(w.pool[int.widen(w.calls[int.widen(c.id)].results.start)])
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(op: _, ty: _, result: _, left: _, right: _, fail: None | Some(..))
+                | ir.Compare(..)
+                | ir.Place(address: _, fail: None | Some(..))
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => continue,
+        }
+        if uses[result] != 0 {
+            continue
+        }
+        ir.clear(mut used)
+        ir.clear(mut defs)
+        ir.operands(w, w.insts[i], mut used, mut defs)
+        if list.is_empty(gone) {
+            ir.fill(mut gone, list.len(w.insts), false)
+        }
+        gone[i] = true
+        for u in used {
+            uses[u] -= 1
+        }
+    }
+}
+
+fn trim_constant_choices(mut w: ir.Body, f: PrFlow) -> bool {
+    let exits = pr_exits(w)
+    let mut uses: List[u64] = []
+    let (trimmed, _) = pr_trim_into(mut w, mut uses, false, exits)
+    if !trimmed { return false }
+    let mut defs: List[u64] = []
+    uses = pr_counts_core(w, mut defs, false, true, false)
+    let mut used: List[u64] = []
+    let mut gone: List[bool] = []
+    let mut changed = false
+    let mut left = list.len(f.order)
+    while left > 0 {
+        left -= 1
+        let t = f.order[left]
+        if let ir.Branch(condition: v, yes: y, no: n) = w.blocks[t].term {
+            if let Some(e) = same_way(w, f, y, n) {
+                let edge = w.edges[int.widen(e.id)]
+                let to = choice_exit(mut w, edge)
+                let id = ir.EdgeId(id: ir.narrow(list.len(w.edges)))
+                ir.push(mut w.edges, to)
+                w.blocks[t].term = ir.Jump(id)
+                uses[ir.value_name(v)] -= 1
+                changed = true
+            }
+        }
+        let r = w.blocks[t].insts
+        unused_range(w, r, mut uses, mut defs, mut used, mut gone)
+        if !list.is_empty(gone) {
+            let mut empty = true
+            for i in int.widen(r.start) .. ir.end(r) {
+                if !gone[i] {
+                    empty = false
+                    break
+                }
+            }
+            if empty { w.blocks[t].insts.len = 0 }
+        }
+    }
+    if !list.is_empty(gone) { pr_apply(mut w, [], gone) }
+    changed
+}
+
 fn find_unused(w: ir.Body, f: PrFlow) -> Option[List[bool]] {
     if list.is_empty(w.insts) {
         return None
@@ -6729,46 +6829,7 @@ fn find_unused(w: ir.Body, f: PrFlow) -> Option[List[bool]] {
     while left > 0 {
         left -= 1
         let r = w.blocks[f.order[left]].insts
-        let mut i = ir.end(r)
-        while i > int.widen(r.start) {
-            i -= 1
-            let result = match view w.insts[i] {
-                ir.Const(result: v, ..)
-                    | ir.Literal(result: v, ..)
-                    | ir.Compare(result: v, ..)
-                    | ir.Read(result: v, ..)
-                    | ir.Locate(result: v, ..)
-                    | ir.Binary(result: v, fail: None, ..) => ir.value_name(v),
-                ir.Place(address: a, fail: None, ..) => ir.address_name(w, a),
-                ir.Call(call: c) if unused_pure_call(w, i, w.calls[int.widen(c.id)]) => {
-                    ir.value_name(w.pool[int.widen(w.calls[int.widen(c.id)].results.start)])
-                }
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Binary(op: _, ty: _, result: _, left: _, right: _, fail: None | Some(..))
-                    | ir.Compare(..)
-                    | ir.Place(address: _, fail: None | Some(..))
-                    | ir.Read(..)
-                    | ir.Locate(..)
-                    | ir.Store(..)
-                    | ir.Drop(..)
-                    | ir.Tick(..)
-                    | ir.Call(..) => continue,
-            }
-            if uses[result] != 0 {
-                continue
-            }
-            ir.clear(mut used)
-            ir.clear(mut defs)
-            ir.operands(w, w.insts[i], mut used, mut defs)
-            if list.is_empty(gone) {
-                ir.fill(mut gone, list.len(w.insts), false)
-            }
-            gone[i] = true
-            for u in used {
-                uses[u] -= 1
-            }
-        }
+        unused_range(w, r, mut uses, mut defs, mut used, mut gone)
     }
     if !list.is_empty(gone) {
         Some(take gone)
