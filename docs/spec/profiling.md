@@ -313,8 +313,8 @@ the CPU that lost records. A ring may also carry metadata.
 `samples_lost` remains the sum. A window shorter than the run, as `--duration` and
 `--delay` make, counts the losses inside it. It is null if a loss may lie across an edge
 of the window. When there is loss, `perf_loss_advice`
-says what limited the rings and what to change. If nothing did, other work kept
-the profiler off the CPU until a ring filled.
+suggests a lower sampling rate and names any recorded limit on ring size.
+Full-sized rings alone cannot tell why records were lost.
 
 The default event is `cycles`. The profiler uses `cpu-clock` if the PMU lacks
 hardware cycles and records the reason in `fallback_reason`. Each `--pmu`
@@ -1589,11 +1589,12 @@ of the result of `prof callers`, `prof callees` and `prof costs`, whose `with_ca
 minimums in the same way. It is absent when every stack is complete.
 
 `truncated.fraction` also uses the event's entire sampled period and is null when that period
-is zero. When `truncated.samples` is positive, `truncated.advice` and the text summary suggest
-a larger stack copy. For example,
-try `--set host.prof.stack_bytes=32768` if that increases the setting. Larger copies put more
-pressure on the sample buffers. If the profiler loses samples or the kernel throttles sampling,
-try a lower `host.prof.cpu_hz`. The capture-wide `truncated_stacks` and `unwind_failures` warnings
+is zero. When `truncated.samples` is positive, `truncated.advice` and the text summary use
+the capture's loss and throttling counters. If either shows a problem, try a lower
+`host.prof.cpu_hz` first. Keep `host.prof.stack_bytes` unchanged and compare loss,
+throttling and truncation. Otherwise, a larger copy may recover callers if the copy ran
+out and the setting is below 65408 bytes. The profile does not record that setting.
+The capture-wide `truncated_stacks` and `unwind_failures` warnings
 still use the recorded root counts. In a function row, `incomplete.truncated` counts truncated
 stacks containing that function and is absent when zero.
 
@@ -2810,7 +2811,8 @@ to see which lines ran. Sample periods are in nanoseconds. A short replay can en
 the first sample. If Linux refuses the event, the profile still holds the task and clock
 observations and reports `cpu_status` as `unavailable`.
 
-For a replay with truncated stacks, increase the bytes copied per sample. For example,
+For a replay with truncated stacks and no loss or throttling, you can try a larger copy.
+For example, if you used the default stack size, run
 
 ```sh
 hirsel prof replay --tape TAPE --out deep.hprof \

@@ -71,23 +71,21 @@ fn perf_losses_json(rows: List[hprof_format.PerfLossRow]) -> String {
     std.json.finish_builder(take b)
 }
 
-// Why sample buffers overflowed, and what helps. `buffers` is the `perf_buffers` value.
 pub fn perf_loss_advice(buffers: String) -> String {
-    let limit = match hprof_format.parse_perf_buffers(buffers) {
-        Ok(stats) => match stats.limited_by {
+    let mut advice =
+        "Loss counts kernel records, which can include metadata. Try a lower host.prof.cpu_hz and recheck samples_lost."
+    if let Ok(stats) = hprof_format.parse_perf_buffers(buffers) {
+        let detail = match stats.limited_by {
             hprof_format.LockedMemoryLimit =>
-                "The locked-memory allowance kept the buffers smaller than planned: raise RLIMIT_MEMLOCK",
+                " The locked-memory allowance limited buffer size. Raising RLIMIT_MEMLOCK may allow larger buffers.",
             hprof_format.GroupCapLimit =>
-                "The number of buffers kept each smaller than planned: use fewer --pmu events",
+                " The buffers reached the group size limit. Try fewer --pmu events.",
             hprof_format.NoBufferLimit =>
-                "The buffers had their full size, so other work kept the profiler off the CPU until one filled: use a less busy host",
-        },
-        Error(
-            _,
-        ) =>
-            "The buffers had their full size, so other work kept the profiler off the CPU until one filled: use a less busy host",
+                " The buffers had their planned size. The capture does not show why records were lost.",
+        }
+        string.push(mut advice, detail)
     }
-    "Loss counts kernel records, which can include metadata. \(limit), or a lower host.prof.cpu_hz. Smaller host.prof.stack_bytes also helps but can truncate stacks. Check stacks_truncated and unwind_failed."
+    take advice
 }
 
 // --- Shared helpers ---
@@ -269,6 +267,7 @@ pub type Incomplete {
     // Missing callers on another stack and truncated walks are disjoint.
     apart: ClassWeight,
     truncated: ClassWeight,
+    truncation_advice: Option[String],
 }
 
 // One event's samples split two ways, by class and by what decided the class.
@@ -407,7 +406,13 @@ fn stack_end(t: StacksApart, s: hprof_format.CpuSampleRow) -> StackEnd noalloc {
 
 fn new_incomplete() -> Incomplete {
     let zero = ClassWeight(samples: 0, period: 0)
-    Incomplete(samples: 0, period: 0, apart: clone(zero), truncated: take zero)
+    Incomplete(
+        samples: 0,
+        period: 0,
+        apart: clone(zero),
+        truncated: take zero,
+        truncation_advice: None,
+    )
 }
 
 fn add_incomplete(mut w: Incomplete, end: StackEnd, period: u64) -> Result[(), String] {
@@ -563,6 +568,9 @@ fn classes_for(
         let whole: f64 = float.from_int(out.total.period)
         out.evidence = whole * whole / squares
     }
+    if out.incomplete.truncated.samples != 0 {
+        out.incomplete.truncation_advice = Some(truncation_advice(p, meta)?)
+    }
     out.unranked = unranked(out, meta, option.is_some(window))
     Ok(take out)
 }
@@ -581,8 +589,26 @@ fn write_weight(mut b: std.json.Builder, key: String, w: ClassWeight) {
     std.json.end_object(mut b)
 }
 
-const TRUNCATION_ADVICE: String =
-    "A larger stack copy may recover callers. Try --set host.prof.stack_bytes=32768 if that increases your setting. Lower host.prof.cpu_hz if sampling is throttled or samples are lost."
+// Stack copy size is not recorded. Loss and throttling describe the capture as a
+// whole, even when the query selects a single event or a shorter window.
+fn truncation_advice(p: hprof_format.Hprof, meta: Metadata) -> Result[String, String] {
+    let lost = option.unwrap_or(loss_counter(p, meta, "samples_lost")?, 0)
+    let throttled = std.list.any(
+        p.meta,
+        scoped fn(m: hprof_format.MetaEntry) -> bool {
+            hprof_format.is_throttled_key(m.key)
+                && option.unwrap_or(hprof_format.meta_index_req_u64(meta.index, m.key), 0) > 0
+        },
+    )
+    if lost > 0 || throttled {
+        return Ok(
+            "Try a lower host.prof.cpu_hz first. Keep host.prof.stack_bytes unchanged and compare samples_lost, throttling and stacks_truncated.",
+        )
+    }
+    Ok(
+        "If host.prof.stack_bytes is below 65408, a larger copy may recover callers when the stack copy runs out. Recheck stacks_truncated and samples_lost.",
+    )
+}
 
 fn failed_weight(w: Incomplete) -> ClassWeight {
     ClassWeight(
@@ -609,8 +635,8 @@ fn write_incomplete(mut b: std.json.Builder, key: String, w: Incomplete, total: 
     write_weight(mut b, "unwind_failed", failed_weight(w))
     std.json.builder_field_object(mut b, "truncated")
     write_stack_share(mut b, w.truncated.samples, w.truncated.period, total)
-    if w.truncated.samples > 0 {
-        std.json.builder_field_str(mut b, "advice", TRUNCATION_ADVICE)
+    if let Some(advice) = view w.truncation_advice {
+        std.json.builder_field_str(mut b, "advice", advice)
     }
     std.json.end_object(mut b)
     std.json.end_object(mut b)
@@ -4091,18 +4117,18 @@ fn quality_text(mut out: String, p: hprof_format.Hprof, q: QualityReport, c: Cau
             mut out, "\(t.event) retained \(t.sampled) · drained \(display_number(number_value(t.drained))) · counted \(display_number(number_value(t.counted)))\n",
         )
     }
-    let mut truncated = false
+    let mut advice: Option[String] = None
     for event in q.classes {
-        let cut = view event.incomplete.truncated
-        if cut.samples > 0 {
-            truncated = true
+        if let Some(hint) = view event.incomplete.truncation_advice {
+            let cut = view event.incomplete.truncated
+            advice = Some(clone(hint))
             string.push(
                 mut out, "\(event.event) · truncated stacks in \(cut.samples)/\(event.total.samples) samples · \(some_share(cut.period, event.total.period)) of sampled period · inclusive totals may be low\n",
             )
         }
     }
-    if truncated {
-        string.push(mut out, "\(TRUNCATION_ADVICE)\n")
+    if let Some(hint) = view advice {
+        string.push(mut out, "\(hint)\n")
     }
 }
 
