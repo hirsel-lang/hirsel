@@ -3,6 +3,256 @@
 // loops from straddling an extra 64-byte line or splitting compare+branch fusion.
 pkg const LOOP_ALIGN: u64 = 64
 
+// The edge on which x*x <= n also proves x <= 65535 when n fits 32 bits.
+// The multiplication must be checked: a wrapped square gives no such bound.
+fn division_bound(
+    b: ir.Body,
+    made: List[u64],
+    loops: List[List[u64]],
+    head: u64,
+) -> Option[(ir.ValueId, ir.ValueId)] {
+    let ir.Branch(condition: v, yes: y, no: z) = b.blocks[head].term else {
+        return None
+    }
+    let yes = list.contains(loops[int.widen(b.edges[int.widen(y.id)].target.id)], head)
+    let no = list.contains(loops[int.widen(b.edges[int.widen(z.id)].target.id)], head)
+    let test = made[ir.value_name(v)]
+    if yes == no || test == int.U64_MAX {
+        return None
+    }
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[test] else {
+        return None
+    }
+    let (sq, n) = match (
+        if yes {
+            op
+        } else {
+            ir.opposite(op)
+        }
+    ) {
+        ir.Le | ir.Lt => (l, r),
+        ir.Ge | ir.Gt => (r, l),
+        ir.Eq | ir.Ne => return None,
+    }
+    let at = made[ir.value_name(sq)]
+    let row = b.blocks[head].insts
+    if at < int.widen(row.start) || at >= ir.end(row) {
+        return None
+    }
+    let ir.Binary(op: ir.Mul, ty: ir.U64, left: x, right: a, fail: Some(_), ..) = b.insts[at] else {
+        return None
+    }
+    if x == a {
+        Some((x, n))
+    } else {
+        None
+    }
+}
+
+fn bounded_divisor(b: ir.Body, made: List[u64], x: ir.ValueId, d: ir.ValueId) -> bool {
+    if d == x {
+        return true
+    }
+    let at = made[ir.value_name(d)]
+    if at == int.U64_MAX {
+        return false
+    }
+    let ir.Binary(op: ir.Add, ty: ir.U64, left: l, right: r, ..) = b.insts[at] else {
+        return false
+    }
+    if l != x && r != x {
+        return false
+    }
+    let c = made[
+        ir.value_name(
+            if l == x {
+                r
+            } else {
+                l
+            },
+        )
+    ]
+    if c == int.U64_MAX {
+        return false
+    }
+    if let ir.Const(bits: k, ..) = b.insts[c] {
+        k <= 0xffffffff - 65535
+    } else {
+        false
+    }
+}
+
+fn division_copy(
+    b: ir.Body,
+    p: machine.Plan,
+    made: List[u64],
+    loops: List[List[u64]],
+    head: u64,
+) -> Option[(u64, u8, List[machine.MBlock])] {
+    let (x, n) = division_bound(b, made, loops, head)?
+    let entry = p.body[head]
+    let mut body: List[u64] = [entry]
+    for t in 0u64 .. list.len(loops) {
+        if t != head && list.contains(loops[t], head) {
+            if list.len(body) >= 8 || loops[t][list.len(loops[t]) - 1] != head {
+                return None
+            }
+            ir.push(mut body, p.body[t])
+        }
+    }
+    let mut writes = 0u64
+    let mut by: Option[u8] = None
+    let mut hits = 0u64
+    let mut size = 0u64
+    let mut blocks: List[machine.MBlock] = []
+    let mut at = 0u64
+    while at < list.len(body) {
+        let i = body[at]
+        at += 1
+        let mut block = clone(p.blocks[i])
+        size += list.len(block.ops)
+        if size > 192 || leaves_for(block.ops) == None {
+            return None
+        }
+        let mut short = false
+        for j in 0u64 .. list.len(block.ops) {
+            let o = block.ops[j]
+            let (_, changed) = reg_effect(p, block.ops, j)
+            writes |= changed
+            if let machine.TaskGuard(..)
+                | machine.StepOut(..)
+                | machine.Call(..)
+                | machine.Invoke = o {
+                return None
+            }
+            if let machine.Branch(to: to, ..) | machine.Jump(to: to) = o {
+                if let machine.Search(..) = p.blocks[to].kind {
+                    return None
+                }
+                if let machine.Edge(edge: e) = p.blocks[to].kind {
+                    let t = int.widen::[u32, u64](b.edges[e].target.id)
+                    if list.contains(loops[t], head) && !list.contains(body, to) {
+                        ir.push(mut body, to)
+                    }
+                }
+            }
+            if let machine.Origin(inst: k) = o {
+                short = false
+                if let ir.Binary(
+                    op: ir.Div | ir.Rem,
+                    ty: ir.U64,
+                    left: a,
+                    right: d,
+                    ..,
+                ) = b.insts[
+                    k
+                ] && i != entry
+                    && a == n
+                    && bounded_divisor(b, made, x, d)
+                    && j + 1 < list.len(block.ops) {
+                    if let machine.Move(
+                        dst: machine.Reg(dst),
+                        src: machine.Reg(r),
+                    ) = block.ops[
+                        j + 1
+                    ] && dst == machine.RAX && r < 16 && (by == None || by == Some(r)) {
+                        by = Some(r)
+                        short = true
+                    }
+                }
+            }
+            if let machine.Wide(op: machine.UDiv) = o && short {
+                block.ops[j] = machine.Wide(op: machine.UDiv32)
+                hits += 1
+                short = false
+            }
+        }
+        ir.push(mut blocks, take block)
+    }
+    let r = by?
+    if hits < 2 || writes & reg_bit(r) != 0 || live_ins(p)[entry] & reg_bit(machine.RAX) != 0 {
+        return None
+    }
+    let mut before: Option[u64] = None
+    for i in 0u64 .. list.len(p.blocks) {
+        if leaves_for(p.blocks[i].ops) == Some(entry) && !list.contains(body, i) {
+            before = Some(i)
+            break
+        }
+    }
+    let pre = before?
+    let mut targets: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        ir.push(mut targets, i)
+    }
+    for i in 0u64 .. list.len(body) {
+        targets[body[i]] = list.len(p.blocks) + i
+    }
+    for i in 0u64 .. list.len(blocks) {
+        for j in 0u64 .. list.len(blocks[i].ops) {
+            if let machine.Branch(cond: c, to: t) = blocks[i].ops[j] {
+                blocks[i].ops[j] = machine.Branch(cond: c, to: targets[t])
+            } else if let machine.Jump(to: t) = blocks[i].ops[j] {
+                blocks[i].ops[j] = machine.Jump(to: targets[t])
+            }
+        }
+    }
+    Some((pre, r, take blocks))
+}
+
+pkg fn version_division_loop(b: ir.Body, mut p: machine.Plan) {
+    let mut divisions = 0u64
+    let mut square = false
+    for inst in view b.insts {
+        if let ir.Binary(op: ir.Div | ir.Rem, ty: ir.U64, ..) = inst {
+            divisions += 1
+        }
+        if let ir.Binary(
+            op: ir.Mul,
+            ty: ir.U64,
+            left: x,
+            right: y,
+            fail: Some(_),
+            ..,
+        ) = inst && x == y {
+            square = true
+        }
+    }
+    if !square || divisions < 2 {
+        return
+    }
+    let made = arithmetic_defs(b)
+    let loops = direct.loop_headers(b)
+    for h in 0u64 .. list.len(loops) {
+        if list.is_empty(loops[h]) || loops[h][list.len(loops[h]) - 1] != h {
+            continue
+        }
+        let Some((pre, r, take blocks)) = division_copy(b, p, made, loops, h) else {
+            continue
+        }
+        let first = list.len(p.blocks)
+        let mut copies = take blocks
+        for i in 0u64 .. list.len(copies) {
+            let block = replace(mut copies[i], machine.MBlock(kind: machine.Exit, ops: []))
+            ir.push(mut p.blocks, take block)
+        }
+        let last = list.len(p.blocks[pre].ops) - 1
+        let ax = machine.RAX
+        let guard: List[
+            machine.Op,
+        ] = [
+            machine.Move(dst: machine.Reg(ax), src: machine.Reg(r)),
+            machine.ShiftImm(op: machine.ShiftRight, dst: ax, count: 32),
+            machine.Test(ax),
+            machine.Branch(cond: machine.Equal, to: first),
+        ]
+        for j in 0u64 .. list.len(guard) {
+            list.insert(mut p.blocks[pre].ops, last + j, guard[j])
+        }
+        return
+    }
+}
+
 fn read_home(o: machine.Op) -> Option[(u64, u64)] {
     match o {
         machine.Move(dst: machine.Reg(d), src: machine.Slot(s)) if d >= machine.XMM0 => {
