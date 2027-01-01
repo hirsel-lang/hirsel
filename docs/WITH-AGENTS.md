@@ -1,100 +1,76 @@
 # Build with your coding agent
 
-Use this guide with Claude Code, Codex, or Cursor. Start with one Place and give the agent an invariant you can test. Use the installed compiler's docs for language rules and the registry for package discovery.
-
-## Step 1. Bootstrap a Place
-
-Install a toolchain that supports Places, then run the starter and its tests. [Install Hirsel](https://hirsel.ai/docs/install/)
+Give the agent one behavior to change and a way to see it work. Start in an
+existing package or [install Hirsel](FIRST-DAY.md#install) and create one.
 
 ```sh
-hirsel new my-place --place
-cd my-place
-hirsel test --all
+hirsel new hello
+cd hello
+hirsel test --list
+hirsel test --exact local/app@1/tests/test_twice
 ```
 
-Open `my-place` in your coding agent and have it read the scaffolded `AGENTS.md`, which points to the installed reference, the interface inspector, and the edit-and-verify loop. Run `hirsel help`; if it lists `hirsel explain index`, use that for the [task map](index.md). Even without the signed docs bundle, `hirsel explain cookbook` and `hirsel inspect --std --interface` work offline. With the bundle installed, try:
+## Give the agent a small task
 
-```sh
-hirsel docs show guide/primer
-hirsel docs search ownership --json
-```
-
-To give the agent the reference in one step, run `hirsel explain --agent-bundle`. It prints about 80 KB: the task map, the primer, every command, every rule title and every library module, with the command that prints one module's signatures.
-
-Use `hirsel search` and `hirsel info` to query the registry and inspect a package card before adding a dependency. With an older CLI that predates those commands, open the [registry index](https://pkg.hirsel.ai/llms.txt) or the [decimal package card](https://pkg.hirsel.ai/p/hirsel.ai/decimal@1/overview.md) directly.
-
-```sh
-hirsel search decimal --pure --json
-hirsel info hirsel.ai/decimal@1
-```
-
-## Step 2. Connect the registry MCP server and agent index
-
-Add the registry as a remote HTTP MCP server in your agent's configuration. It exposes 12 discovery tools for tasks such as finding packages and symbols, reading interfaces and source, and checking reached authority.
-
-**Claude Code**
-
-```sh
-claude mcp add --transport http hirsel-registry https://pkg.hirsel.ai/mcp
-```
-
-**Codex**
-
-```sh
-codex mcp add hirsel-registry --url https://pkg.hirsel.ai/mcp
-```
-
-**Cursor**
-
-Add the server to `mcpServers` in `.cursor/mcp.json`.
-
-```json
-{
-  "mcpServers": {
-    "hirsel-registry": {
-      "url": "https://pkg.hirsel.ai/mcp"
-    }
-  }
-}
-```
-
-Give the agent the short documentation index (about 5.3 KB) and the registry index with this prompt.
+Paste this into the agent working in `hello/`.
 
 ```text
-Read AGENTS.md and https://hirsel.ai/llms.txt. Use the installed docs for language rules.
-Use https://pkg.hirsel.ai/mcp or https://pkg.hirsel.ai/llms.txt for package discovery.
-Before adding a dependency, show its version, content root, public interface, and reached authority.
+Read AGENTS.md and hirsel.hdata. Add a public append function in main that
+writes bytes to an existing buffer without allocating or waiting. Return
+false and leave the buffer unchanged if the whole input cannot fit.
+Find the existing core operation and show its signature before editing.
+Test an exact fit and a rejected write with space left for only part of it.
+Run the new test by its full name. Report what actually ran and any gaps.
 ```
 
-## Step 3. Give the agent a spec and run the checks
+The test belongs in `tests/tests.hirsel`. It calls `main.append` because
+`hirsel.hdata` assigns the implementation and test to different modules.
+Check the returned boolean **and** the final bytes. A test that checks only
+the boolean would miss a partial write.
 
-Commit the untouched starter in Git and mark that revision with a branch named `starter`. Pick one spec below and ask the agent to keep its changes in that project. Have it cite the package interfaces or examples it used.
+## Look up the installed answer
 
-### Notes with a power-cut test
-
-> Extend the starter Notes Place with a caller-scoped request key. Write the note and its receipt in one Store transaction. Add a seeded `std.sim.fs` test that cuts power during the write and reopens the same Store. After recovery, retry the same request and assert there is one note and one receipt with the same note ID. Cover a durable commit whose reply was lost and a write interrupted before commit. Print the seed if an assertion fails.
-
-Start with the [Place starter](https://hirsel.ai/docs/places/) and the [seeded disk example](https://hirsel.ai/docs/testing-and-simulation/#deterministic-simulation-hirsel-test---all---sim-stdsim).
-
-### Place-first live board
-
-> Build a shared checklist with one Place. Toggle an item through a Store transaction. Subscribe to the board query over the Place's `/hirsel` WebSocket, and serve plain `index.html`, `app.css`, and `app.js` with the generated browser ESM and `.d.ts` SDK from `hirsel sdk ts . -o web/dist/sdk/main --browser-only`, without npm, Vite, React, Svelte, Datastar, or REST polling. Open two browser tabs. Change one item in the first tab and check that the second updates without a reload. Add a test that asserts the subscribed query reflects the committed toggle.
-
-Read [Places](PLACES.md) and [Follow a write into the live view](PLACES.md#follow-a-write-into-the-live-view) before adding the board.
-
-### Rate-limited webhook worker
-
-> Accept a webhook event ID and enqueue work in a Store transaction. Deduplicate deliveries by event ID. Drain the queue at a fixed rate with an explicit clock and a bounded batch size. Test duplicate delivery, exhausted quota, and resumption after time advances. Use simulated time and a fake receiver. If you add outbound delivery, give the receiver an idempotency key and test the lost-reply case.
-
-Read [Testing and simulation](https://hirsel.ai/docs/testing-and-simulation/) for virtual time and the [coordination package](https://pkg.hirsel.ai/p/hirsel.ai/coordination@1/overview.md) for quotas and durable delivery.
-
-Run the checks yourself against the saved starter revision.
+The scaffold writes AGENTS.md. For an existing project, read the same
+toolchain's [skill](../skills/hirsel/SKILL.md) with `hirsel docs show guide/skill`.
+Find one recipe or operation offline.
 
 ```sh
-hirsel check && hirsel audit --since starter && hirsel test --all
+hirsel docs search "append without allocating" --limit 3
+hirsel docs show guide/cookbook --brief
+hirsel docs show guide/cookbook#append-without-allocating
+hirsel inspect --core --module list --interface --filter within
+hirsel inspect core.list.append_within --source
 ```
 
-In CI, fetch the pull request's base and use it in the audit, for example `hirsel audit --since origin/main`. `hirsel check` checks types, capabilities, and dependency authority ceilings. The audit exits `2` if a workspace export gains a capability kind and prints the witness call path. Review launch grants too, since changing an allowed host or directory can keep the same capability kind. Read the assertions and the failure cases covered by `hirsel test`. The seeded fault tests belong in the project and run with its other tests. [Dependency audits](https://hirsel.ai/docs/spec/cli-tools/#auditing-dependencies)
+For a small starting context, use `hirsel docs show traps --outline` for
+common mistakes or `hirsel docs show essentials#lists` for a group of related
+signatures. To check a flag, try `hirsel docs show command/test#exact`.
+With `hirsel docs search --json "read a file"`, feed the first hit's `selector`
+to `hirsel docs show`. Inspect the origin before trusting a dependency's text.
+
+For a skill directory, run `hirsel docs dump ./hirsel --skill` in your agent's
+skills folder. This creates only `hirsel/SKILL.md`. To browse the full reference
+offline, run `hirsel docs dump ./hirsel-docs` and open `hirsel-docs/INDEX.md`.
+For runnable code, use `hirsel docs dump samples --examples` and open
+`samples/INDEX.md`. Choose a program and compare its output and exit with
+the expected result. The cleanup example deliberately fails. Each export
+needs a new directory. The optional `hirsel explain --agent-bundle` prints
+a much larger reference in one call.
+
+For another task, search modules and locked packages with
+`hirsel search json --local`. Read the exact declaration with
+`hirsel inspect --std --module json --interface --filter "fn parse("`.
+If no local implementation fits, try `hirsel search decimal --registry`
+online and inspect a release with `hirsel info hirsel.ai/decimal@1`.
+Review its version, content root, interface and authority before adding it.
+If `hirsel add` reports `needs_allow`, review the witness path before
+allowing a capability. See [Auditing package authority](packages.md#auditing-package-authority).
+
+## Check the edit
+
+Read rule IDs, spans and fixes in the top-level `diagnostics` from
+`hirsel check --json`. Use `hirsel docs search OWN-7` for related examples
+and `hirsel help fix --json` for the installed command contract.
 
 ### Preview a repair
 
@@ -118,13 +94,51 @@ pub fn missing(b: bool) -> u64 { match b { true => 1u64 } } // refused: LANG-17
 
 The editor can suggest a placeholder for the missing arm. The default plan skips it. Tell the agent what `false` should return and test that case.
 
-## Step 4. Try durable agent approvals with Lash
+## Check the result
 
-[Lash](https://github.com/hirsel-lang/lash) keeps agent sessions and tool decisions in a Place. Use its offline Notes example at commit `78164cf3740130c3c4c398edb763053f912e3dee`. Use the toolchain named in that revision's README and follow the Notes build recipe from the repository root. The scripted provider needs no model key and makes zero paid model calls. [Pinned toolchain](https://github.com/hirsel-lang/lash/blob/78164cf3740130c3c4c398edb763053f912e3dee/README.md#the-hirsel-toolchain) and [pinned Notes recipe](https://github.com/hirsel-lang/lash/blob/78164cf3740130c3c4c398edb763053f912e3dee/notes/README.md#build-and-run)
+Run `hirsel fmt --check .` and `hirsel test --list`. Copy the new test's full
+name into `hirsel test --exact NAME --json`. Check the definition, status and
+source in `result.tests`. A cached result records an earlier execution.
+For a simulated failure, keep the printed repro command and seed. See
+[Testing](COOKBOOK.md#9-testing) and [Reading a simulation failure](testing-and-simulation.md#reading-a-simulation-failure).
 
-1. Run the Notes example. The script starts with a Tuesday meeting note and calls `note_add` to save a new Thursday note. It requests `note_delete` for note `0`.
-2. Inspect `held for approval: note_delete {"id":0}`. The program opens the Store after the first run goes idle and reads the pending approval. Lash binds the decision to the run's caller, tool revision, and exact repaired arguments.
-3. The example commits the approval and resumes the Place. Check the `deleted note 0` tool result and the final note list, which contains only the Thursday note.
-4. In a scratch copy of the pinned source, change the demonstration's `lash.Decision` in `notes/main.hirsel` from `allow: true` to `allow: false`. Rebuild and run from a fresh demo directory. Check the tool result and the final notes. The refusal keeps the Tuesday note as well as the new Thursday note. The sample's approval print and scripted final sentence are hard-coded, so use the tool result and rows as evidence.
+For changes to public functions or dependencies, compare against the
+pre-edit Git revision with `hirsel audit --since BASE`. Review the affected
+callers, tests and capability paths. Check the directory and host scopes
+in launch grants too. They can change while the capability kind stays the same.
 
-Read the [approval rules](https://github.com/hirsel-lang/lash/blob/78164cf3740130c3c4c398edb763053f912e3dee/harness/README.md#repair-gates-and-approvals) for expiry, stale keys, and replayed decisions.
+## Try a Place
+
+Create a separate project for one of these tasks.
+
+```sh
+hirsel new notes --place
+cd notes
+hirsel test --all
+hirsel dev
+```
+
+Open the printed public HTTP address. In a second terminal in `notes/`, run
+`hirsel dev token` to sign in. See [Places](PLACES.md) for the starter.
+
+### Notes with a power-cut test
+
+> Extend the starter Notes Place with a caller-scoped request key. Write the note and its receipt in one Store transaction. Add a seeded `std.sim.fs` test that cuts power during the write and reopens the same Store. After recovery, retry the same request and assert there is one note and one receipt with the same note ID. Cover a durable commit whose reply was lost and a write interrupted before commit. Print the seed if an assertion fails.
+
+See [Saving while the disk is full](testing-and-simulation.md#example-saving-while-the-disk-is-full)
+for a simulated filesystem.
+
+### Live board
+
+> Build a shared checklist in one Place. Toggle an item in a Store transaction
+> and subscribe to the board query with the generated browser SDK. Open two
+> tabs. Change one item in the first tab and check the second updates without
+> a reload. Test that the subscribed query reflects the committed toggle.
+
+See [Follow a write into the live view](PLACES.md#follow-a-write-into-the-live-view).
+
+### Rate-limited webhook worker
+
+> Accept a webhook event ID and enqueue work in a Store transaction. Deduplicate deliveries by event ID. Drain the queue at a fixed rate with an explicit clock and a bounded batch size. Test duplicate delivery, exhausted quota, and resumption after time advances. Use simulated time and a fake receiver. If you add outbound delivery, give the receiver an idempotency key and test the lost-reply case.
+
+See [A test with a simulated clock](COOKBOOK.md#a-test-with-a-simulated-clock).

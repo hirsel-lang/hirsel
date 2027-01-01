@@ -256,15 +256,26 @@ The toolchain ships a pinned Global route for the unwitnessed preview registry a
 
 ## For agents
 
-Start with `hirsel help`. If it lists `hirsel explain index`, run it for the [task map](docs/index.md). Use the installed docs for the rules of your version.
+Read the scaffolded AGENTS.md. Use the [task map](docs/index.md) and
+[skill](skills/hirsel/SKILL.md) shipped with your compiler offline.
 
-- On installations with the signed docs bundle, run `hirsel docs search OWN-7` to find the rule and related examples, `hirsel docs show guide/primer` to read the installed primer, or `hirsel docs dump ./hirsel-docs` to export the bundle to a new directory. These commands work offline; pass an ID from `search` to `show` to read a subsection.
-- On releases without the docs bundle, read the primer offline with `hirsel explain primer` or look up a rule with `hirsel explain RULE`.
-- Read signatures and parameter modes with `hirsel inspect --core --interface` or `hirsel inspect --std --interface`.
-- Run `hirsel check --json` for machine-readable diagnostics, `hirsel fix` to apply safe fixes, and `hirsel fmt .` to format code.
-- Run `hirsel audit --json` for dependency authority and witness paths. Use `hirsel audit --since REV` to compare checked public APIs, affected callers and tests, and authority with a Git revision. Add `--json` for old and new facts by symbol.
-- Get the schema of any command with `hirsel help check --json`, substituting its name for `check`.
-- [hirsel.ai/llms.txt](https://hirsel.ai/llms.txt) · [hirsel.ai/llms-full.txt](https://hirsel.ai/llms-full.txt) · [skills/hirsel/SKILL.md](skills/hirsel/SKILL.md)
+```sh
+hirsel explain index
+hirsel docs show guide/skill
+hirsel docs search "read a file" --limit 3
+hirsel docs show essentials#lists
+hirsel docs show traps#nowait
+```
+
+Find existing code with `hirsel search json --local` and read a declaration with
+`hirsel inspect core.list.append_within --source`. Use `hirsel check --json`
+for diagnostics and `hirsel explain OWN-7` for a rule. The [agent guide](docs/WITH-AGENTS.md)
+walks through a repair, a focused test and an authority review.
+
+Use `hirsel docs dump ./hirsel --skill` to create a skill directory or
+`hirsel docs dump ./samples --examples` for runnable programs. For the full
+reference run `hirsel docs dump ./hirsel-docs` and open `hirsel-docs/INDEX.md`.
+Each export creates a new directory.
 
 ## Benchmarks
 

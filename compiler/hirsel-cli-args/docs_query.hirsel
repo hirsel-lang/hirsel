@@ -1,6 +1,14 @@
 pub type Heading = diag.Heading
 
-pub type Record {
+// Each passage owns only the lines before the next heading, including for nested
+// sections. A hit can therefore open the part that actually contains the words.
+pub type Passage: codec {
+    anchor: String,
+    synopsis: String,
+    terms: String,
+}
+
+pub type Record: codec {
     id: String,
     title: String,
     kind: String,
@@ -10,6 +18,7 @@ pub type Record {
     signature: Option[String],
     keywords: Option[List[String]],
     headings: Option[List[Heading]],
+    passages: List[Passage],
 }
 
 pub fn trim(line: String) -> String {
@@ -26,6 +35,7 @@ pub type Hit {
     score: u64,
     id: String,
     anchor: Option[String],
+    excerpt: Option[String],
 }
 
 fn push_lower(mut out: Bytes, s: String) {
@@ -195,6 +205,127 @@ fn rate(r: Record, q: Bytes, terms: List[Bytes], mut text: Bytes) -> Option[(u64
     Some((score + 5, take anchor))
 }
 
+// Search qualified names and natural phrases alike. Retain underscores within
+// identifiers, and give punctuation (including '-' in headings) a word boundary.
+fn lexemes(s: String) -> List[String] {
+    let b = lower(s)
+    let mut out: List[String] = []
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) + 1 {
+        if i < list.len(b) && (std.int.is_ascii_alnum(b[i]) || b[i] == b'_' || b[i] >= 128) {
+            continue
+        }
+        if start < i {
+            list.push(mut out, string.lossy_utf8(list.slice(b, start, i)))
+        }
+        start = i + 1
+    }
+    take out
+}
+
+fn passage(anchor: String, text: String) -> Passage {
+    let mut seen: Map[String, bool] = map.new()
+    let mut terms = " "
+    for word in lexemes(text) {
+        if option.is_none(map.get(seen, word)) {
+            map.insert(mut seen, clone(word), true)
+            string.push(mut terms, word)
+            string.push(mut terms, " ")
+        }
+    }
+    Passage(anchor: clone(anchor), synopsis: summary(text, ""), terms: take terms)
+}
+
+/// Build once when packing the guides, without duplicating whole sections or code blocks.
+pub fn passages(text: String, headings: List[Heading]) -> List[Passage] {
+    let mut out: List[Passage] = []
+    let mut h = 0u64
+    let mut start = 0u64
+    let mut at = 0u64
+    let mut line = 1u64
+    let mut anchor = ""
+    while at < string.byte_len(text) && h < list.len(headings) {
+        if line == headings[h].start_line {
+            if at > start {
+                list.push(mut out, passage(anchor, string.slice(text, start, at)))
+            }
+            start = at
+            anchor = clone(headings[h].anchor)
+            h += 1
+        }
+        let Some((_, next)) = string.next_split(text, at, "\n") else {
+            break
+        }
+        at = next
+        line += 1
+    }
+    if start < string.byte_len(text) {
+        list.push(mut out, passage(anchor, string.slice(text, start, string.byte_len(text))))
+    }
+    take out
+}
+
+type PassageQuery {
+    phrase: String,
+    words: List[String],
+}
+
+fn phrase_words(parts: List[String]) -> String {
+    let mut s = " "
+    string.join(mut s, parts, " ")
+    string.push(mut s, " ")
+    take s
+}
+
+fn passage_query(q: Bytes) -> PassageQuery {
+    let parts = lexemes(string.lossy_utf8(q))
+    let mut terms: List[String] = []
+    for word in parts {
+        if list.len(parts) > 1
+            && list.contains(
+                ["a", "an", "the", "how", "do", "i", "to", "in", "with", "did", "why", "this"],
+                word,
+            ) {
+            continue
+        }
+        list.push(mut terms, " \(word) ")
+    }
+    PassageQuery(phrase: phrase_words(parts), words: take terms)
+}
+
+fn covers(text: String, terms: List[String]) -> bool {
+    for t in terms {
+        if !string.contains(text, t) {
+            return false
+        }
+    }
+    true
+}
+
+fn passage_score(p: Passage, q: PassageQuery) -> u64 {
+    if list.is_empty(q.words) || !covers(p.terms, q.words) {
+        return 0
+    }
+    let title = phrase_words(lexemes(p.anchor))
+    if title == q.phrase {
+        return 1300
+    }
+    if string.contains(title, q.phrase) {
+        return 910
+    }
+    if covers(title, q.words) {
+        return 780
+    }
+    let summary = phrase_words(lexemes(p.synopsis))
+    if string.contains(summary, q.phrase) {
+        return 590
+    }
+    if covers(summary, q.words) {
+        return 500
+    }
+    310
+}
+
 fn by_score(a: Hit, b: Hit) -> Order {
     let c = order.compare(b.score, a.score)
     if c == Equal {
@@ -206,6 +337,11 @@ fn by_score(a: Hit, b: Hit) -> Order {
 
 pub fn rank(records: List[Record], q: Bytes, section: Option[String]) -> List[Hit] {
     let terms = words(q)
+    let query = passage_query(q)
+    let written = string.lossy_utf8(q)
+    let dotted = list.contains(q, b'.')
+    let qualified = ".\(written)"
+    let flag = string.split_once(written, "--")
     let mut hits: List[Hit] = []
     let mut text: Bytes = []
     for i in 0u64 .. list.len(records) {
@@ -214,8 +350,69 @@ pub fn rank(records: List[Record], q: Bytes, section: Option[String]) -> List[Hi
                 continue
             }
         }
-        if let Some((score, take anchor)) = rate(records[i], q, terms, mut text) {
-            list.push(mut hits, Hit(index: i, score, id: clone(records[i].id), anchor: take anchor))
+        let r = view records[i]
+        let (base, take picked) = option.unwrap_or(rate(r, q, terms, mut text), (0u64, None))
+        let mut score = base
+        let mut anchor = take picked
+        let mut excerpt: Option[String] = None
+        // A qualified name or full ID is a lookup. For an ordinary word, a
+        // matching topic beats a field or incidental substring in an API name.
+        if r.kind == "symbol" && score > 0 {
+            if dotted {
+                let name = string.lossy_utf8(lower(r.title))
+                if name == written || string.ends_with(name, qualified) {
+                    score += 1200
+                }
+            } else if !list.contains(q, b'/') {
+                score = if score >= 1000 {
+                    665u64
+                } else {
+                    score / 4 + 1
+                }
+            }
+        }
+        for p in r.passages {
+            let mut weight = passage_score(p, query)
+            if r.kind == "command" {
+                if let Some((prefix, name)) = flag {
+                    if p.anchor == name && name != "" {
+                        let cmd = trim(prefix)
+                        if cmd == "" || r.title == cmd || r.title == "hirsel \(cmd)" {
+                            weight = 1800
+                        }
+                    }
+                }
+            }
+            if weight == 0 {
+                continue
+            }
+            let ranked = weight
+                + (
+                    if r.kind == "guide" {
+                        45u64
+                    } else {
+                        0u64
+                    }
+                )
+            if ranked > score {
+                score = ranked
+                anchor = if string.is_empty(p.anchor) {
+                    None
+                } else {
+                    Some(clone(p.anchor))
+                }
+                excerpt = if string.is_empty(p.synopsis) {
+                    None
+                } else {
+                    Some(clone(p.synopsis))
+                }
+            }
+        }
+        if score > 0 {
+            list.push(
+                mut hits,
+                Hit(index: i, score, id: clone(r.id), anchor: take anchor, excerpt: take excerpt),
+            )
         }
     }
     list.sort_stable(mut hits, by_score)
@@ -278,7 +475,7 @@ fn by_near(a: Near, b: Near) -> Order {
     }
 }
 
-pub fn suggest(records: List[Record], written: String) -> List[String] {
+pub fn suggest(records: List[Record], written: String, section: Option[String]) -> List[String] {
     let mut full = lower(trim(written))
     for i in 0u64 .. list.len(full) {
         if full[i] == b'#' {
@@ -286,8 +483,16 @@ pub fn suggest(records: List[Record], written: String) -> List[String] {
             break
         }
     }
-    let leaf = last_segment(full)
-    if list.is_empty(leaf) {
+    let needle = string.lossy_utf8(full)
+    let mut leaf = last_segment(full)
+    let mut module = ""
+    if !string.contains(needle, "/") {
+        if let Some((prefix, last)) = string.rsplit_once(needle, ".") {
+            module = clone(prefix)
+            leaf = clone(string.as_bytes(last))
+        }
+    }
+    if list.is_empty(leaf) || list.len(leaf) > 128 {
         return []
     }
     let limit = if list.len(leaf) / 3 > 1 {
@@ -297,6 +502,20 @@ pub fn suggest(records: List[Record], written: String) -> List[String] {
     }
     let mut near: List[Near] = []
     for r in records {
+        if let Some(s) = section {
+            if r.section != s {
+                continue
+            }
+        }
+        if module != "" {
+            let Some((owner, _)) = string.rsplit_once(r.title, ".") else {
+                continue
+            }
+            let name = string.lossy_utf8(lower(owner))
+            if name != module && !string.ends_with(name, ".\(module)") {
+                continue
+            }
+        }
         let id = lower(r.id)
         if id == full {
             continue
@@ -322,7 +541,10 @@ pub fn suggest(records: List[Record], written: String) -> List[String] {
             list.push(mut chosen, clone(n.id))
         }
     }
-    for h in rank(records, leaf, None) {
+    if list.len(chosen) == 5 || module != "" {
+        return take chosen
+    }
+    for h in rank(records, leaf, section) {
         if list.len(chosen) < 5 && lower(h.id) != full && !list.contains(chosen, h.id) {
             list.push(mut chosen, clone(h.id))
         }
@@ -332,6 +554,233 @@ pub fn suggest(records: List[Record], written: String) -> List[String] {
 
 pub fn headings(text: String) -> List[Heading] {
     diag.headings(text)
+}
+
+// Only selectors taught as literal code or shell commands are promises.
+// In particular, never interpret a program string or prose as a reference.
+fn reference_word(word: String) -> Option[String] {
+    if let Some(after) = string.strip_prefix(word, "hirsel docs show ") {
+        let (name, _) = string.next_split(after, 0, " ")?
+        return Some(clone(name))
+    }
+    if !string.contains(word, " ") {
+        for prefix in ["guide/", "spec/", "command/", "symbol/", "rule/"] {
+            if string.starts_with(word, prefix) {
+                return Some(clone(word))
+            }
+        }
+    }
+    None
+}
+
+pub fn references(text: String) -> List[String] {
+    let mut refs: List[String] = []
+    let mut fence: Option[(u8, u64)] = None
+    let mut shell = false
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_split(text, at, "\n") {
+        at = next
+        let line = trim(raw)
+        let inside = option.is_some(fence)
+        if diag.fenced_line(mut fence, line) {
+            if !inside {
+                shell = line == "```sh" || line == "```bash"
+            } else if shell {
+                if let Some(take name) = reference_word(line) {
+                    list.push(mut refs, take name)
+                }
+            }
+            continue
+        }
+        let mut pos = 0u64
+        while let Some((_, start)) = string.next_split(line, pos, "`") {
+            let Some((word, end)) = string.next_split(line, start, "`") else {
+                break
+            }
+            if let Some(take name) = reference_word(word) {
+                list.push(mut refs, take name)
+            }
+            pos = end
+        }
+    }
+    take refs
+}
+
+pub type ProgramExample {
+    anchor: String,
+    title: String,
+    code: String,
+    expected: String,
+    outcome: String,
+    tasks: bool,
+}
+
+// The law board checks the same run fences, stdout and outcomes. Only
+// recognize the entry declarations used in this first-party guide. A Tasks
+// parameter in a helper or a comment never grants a program authority.
+fn example_tasks(code: String, id: String) -> Result[bool, String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(code, at, "\n") {
+        if line == "pub fn main(out: Stdout) -> Result[(), AppError] {" {
+            return Ok(false)
+        }
+        if line == "pub fn main(out: Stdout, tasks: Tasks) -> Result[(), AppError] {" {
+            return Ok(true)
+        }
+        at = next
+    }
+    Error("unrecognized example entry in \(id)")
+}
+
+fn program(section: String, h: Heading) -> Result[Option[ProgramExample], String] {
+    let mut code: Option[String] = None
+    let mut output: Option[String] = None
+    let mut outcome = ""
+    let mut fence: Option[(u8, u64)] = None
+    let mut opener = ""
+    let mut start = 0u64
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_split(section, at, "\n") {
+        let line = trim(raw)
+        let inside = option.is_some(fence)
+        if diag.fenced_line(mut fence, line) {
+            if !inside {
+                start = next
+                opener = clone(line)
+            } else if option.is_none(fence) {
+                if opener == "```hirsel run" {
+                    if option.is_some(code) {
+                        return Error("multiple runnable programs in \(h.anchor)")
+                    }
+                    code = Some(clone(string.slice(section, start, at)))
+                } else if opener == "```text" && option.is_some(code) && option.is_none(output) {
+                    output = Some(clone(string.slice(section, start, at)))
+                }
+            }
+        } else if option.is_some(output) && string.starts_with(line, "Outcome: ") {
+            let Some((paragraph, _)) = string.next_split(section, at, "\n\n") else {
+                return Error("missing outcome in \(h.anchor)")
+            }
+            outcome = clone(string
+                .trim(string.slice(
+                paragraph,
+                string.byte_len("Outcome: "),
+                string.byte_len(paragraph),
+            )))
+        }
+        at = next
+    }
+    if option.is_some(fence) {
+        return Error("unclosed fence in \(h.anchor)")
+    }
+    let Some(take source) = code else {
+        return Ok(None)
+    }
+    let Some(take expected) = output else {
+        return Error("missing expected output for \(h.anchor)")
+    }
+    if !string.starts_with(outcome, "success.") && !string.starts_with(outcome, "failure,") {
+        return Error("missing or unknown outcome for \(h.anchor)")
+    }
+    let tasks = example_tasks(source, h.anchor)?
+    Ok(Some(ProgramExample(
+        anchor: clone(h.anchor),
+        title: clone(h.title),
+        code: take source,
+        expected: take expected,
+        outcome: take outcome,
+        tasks,
+    )))
+}
+
+pub fn programs(text: String, heads: List[Heading]) -> Result[List[ProgramExample], String] {
+    let mut out: List[ProgramExample] = []
+    for h in heads {
+        if h.level != 2 {
+            continue
+        }
+        let Some((_, section)) = diag.doc_section(text, heads, h.anchor) else {
+            return Error("missing example section \(h.anchor)")
+        }
+        if let Some(take example) = program(section, h)? {
+            list.push(mut out, take example)
+        }
+    }
+    if list.is_empty(out) {
+        return Error("the examples guide has no runnable programs")
+    }
+    Ok(take out)
+}
+
+/// Keep the original slugs and line numbers. Re-parsing a subsection would
+/// number repeated headings differently and yield IDs pointing outside it.
+pub fn selection(heads: List[Heading], anchor: Option[String]) -> List[Heading] {
+    let Some(written) = anchor else {
+        return clone(heads)
+    }
+    let Some(start) = diag.heading_index(heads, written) else {
+        // An explicit HTML anchor can point at a paragraph rather than a heading.
+        return []
+    }
+    let mut end = start + 1
+    while end < list.len(heads) && heads[end].start_line <= heads[start].end_line {
+        end += 1
+    }
+    clone(list.slice(heads, start, end))
+}
+
+/// Only the next level of navigation. The full outline is always available separately.
+pub fn children(heads: List[Heading]) -> List[Heading] {
+    let mut out: List[Heading] = []
+    let mut after = 0u64
+    let mut cost = 0u64
+    for i in 0u64 .. list.len(heads) {
+        let h = view heads[i]
+        if i == 0 && h.end_line == heads[list.len(heads) - 1].end_line {
+            continue
+        }
+        if h.start_line <= after {
+            continue
+        }
+        cost += string.byte_len(h.anchor) + string.byte_len(h.title)
+        if list.len(out) == 12 || cost > 1200 {
+            break
+        }
+        list.push(mut out, clone(h))
+        after = h.end_line
+    }
+    take out
+}
+
+/// Preview only complete paragraphs and code fences. A signature or code
+/// example too large to include is left for the full selection.
+pub fn preview(text: String) -> String {
+    if string.byte_len(text) <= 1024 {
+        return clone(text)
+    }
+    let mut end = 0u64
+    let mut at = 0u64
+    let mut fence: Option[(u8, u64)] = None
+    while let Some((raw, next)) = string.next_split(text, at, "\n") {
+        if next > 1024 {
+            break
+        }
+        let line = trim(raw)
+        if option.is_none(fence)
+            && (string.starts_with(line, "## ") || string.starts_with(line, "### "))
+            && end > 0 {
+            break
+        }
+        let mark = diag.fenced_line(mut fence, line)
+        if option.is_none(fence) && (mark || line == "" || string.starts_with(line, "#")) {
+            end = next
+        }
+        at = next
+    }
+    if end == 0 {
+        return summary(text, "")
+    }
+    clone(string.slice(text, 0, end))
 }
 
 pub fn clip(text: String, limit: u64) -> String {
@@ -349,27 +798,47 @@ pub fn clip(text: String, limit: u64) -> String {
     clone(text)
 }
 
-// The first prose line outside fenced blocks, headings, tables and comments.
+// Join wrapped prose. Never use installation metadata, a navigation bar,
+// a fenced example or a table row as an answer to a search.
 pub fn summary(text: String, fallback: String) -> String {
-    let mut fenced = false
+    let mut fence: Option[(u8, u64)] = None
+    let mut header = false
+    let mut prose = ""
     let mut at = 0u64
-    while at < string.byte_len(text) {
-        let Some((raw, next)) = string.next_split(text, at, "\n") else {
-            break
+    while let Some((raw, next)) = string.next_split(text, at, "\n") {
+        let line = trim(raw)
+        if at == 0 && line == "---" {
+            header = true
+        } else if header {
+            header = line != "---"
+        } else if diag.fenced_line(mut fence, line)
+            || line == ""
+            || string.starts_with(line, "#")
+            || string.starts_with(line, "|")
+            || string.starts_with(line, "<!--")
+            || string.starts_with(line, "[API overview]") {
+            if prose != "" {
+                break
+            }
+        } else {
+            if prose != "" {
+                if string.starts_with(line, "- ") {
+                    break
+                }
+                string.push(mut prose, " ")
+            }
+            string.push(mut prose, line)
+            if string.byte_len(prose) >= 220 {
+                break
+            }
         }
         at = next
-        let line = trim(raw)
-        if diag.is_fence(line) {
-            fenced = !fenced
-        } else if !fenced
-            && line != ""
-            && !string.starts_with(line, "#")
-            && !string.starts_with(line, "|")
-            && !string.starts_with(line, "<!--") {
-            return clip(line, 220)
-        }
     }
-    clip(fallback, 220)
+    if prose != "" {
+        clip(prose, 220)
+    } else {
+        clip(fallback, 220)
+    }
 }
 
 /// The distinct words of `text` as a search compares them.

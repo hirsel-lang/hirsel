@@ -5,57 +5,56 @@ description: Write, check, test and fix Hirsel programs with the installed hirse
 
 # Hirsel
 
-Start with `hirsel explain index`: the task map names the guide, library and
-command for each common job. Read the primer for your installed version with
-`hirsel explain primer`. Use `hirsel help <command> --json` for the installed
-command's options and contract.
+Read AGENTS.md and hirsel.hdata. Start a project with
+`hirsel new app`, `hirsel new app --lib` or `hirsel new notes --place`.
+Work from the package directory.
 
-## Find existing code
+## Find one answer offline
 
-1. Run `hirsel docs search "<topic>" --json` to find guides, rules, and symbols.
-   Open a result with `hirsel docs show <ID>` or `<ID>#<anchor>`. Without the
-   installed docs bundle, use `hirsel explain` and `hirsel inspect`.
-2. Run `hirsel inspect --core --interface` or
-   `hirsel inspect --std --interface --filter <text>` for actual signatures.
-   Check the libraries for text, collections, codecs, HTTP, cryptography, and
-   simulation before writing helpers.
-3. Find registry packages with `hirsel search <query> --registry` and read one
-   with `hirsel info <package>`. Select a release with
-   `hirsel add <package>@<version>`, review authority with `hirsel audit`, and
-   inspect with `hirsel inspect <alias> --interface`.
+- Start with `hirsel explain index`. Search with `hirsel docs search ownership --json`.
+  Read one hit with `hirsel docs show guide/primer#5-views-mut-and-take`.
+  Use `hirsel docs show guide/cookbook --brief` to choose a recipe.
+  `--outline` lists headings. JSON hits include a `selector`.
+  Try `hirsel docs show list.push` or `hirsel docs show guide/std/list`.
+  See `hirsel docs show traps` for mistakes, `hirsel docs show essentials` for
+  signatures and `hirsel docs dump samples --examples` for runnable packages.
+- Before writing a helper, search installed modules and locked dependencies
+  with `hirsel search json --local`. Read the exact signature with
+  `hirsel inspect --std --module json --interface --filter "fn parse("`.
+  Check modes, errors and limits. Read source with
+  `hirsel inspect core.list.append_within --source`.
+- If a package is missing, try `hirsel search decimal --registry` online and
+  `hirsel info hirsel.ai/decimal@1`. Review the version, interface and authority
+  before `hirsel add PACKAGE@VERSION`. If it reports `needs_allow`, review the
+  capability path before using `--allow`. Check `hirsel audit` and
+  `hirsel inspect ALIAS --interface`. Commit the manifest and lockfile together.
 
-## Edit and verify
+## Follow the signature
 
-1. Start a package with `hirsel new app` or `hirsel new app --lib`. Use
-   `min_hirsel: "0.6.0"` or later for package encoding 7.
-2. Run `hirsel check --json`. Its v2 envelope has top-level `diagnostics` with
-   rule IDs, spans, available line and column details, and applicable `fixes`.
-   Use `hirsel explain OWN-7` for a rule and `hirsel fix` to apply safe fixes
-   and recheck. Review optional edits before using `--maybe` or `--placeholder`.
-3. Run `hirsel fmt .` and `hirsel test --all`. Use `hirsel eval <expr>` for a pure
-   expression, `hirsel run` for a program, `hirsel dev` for a Place or App, or
-   `hirsel inspect app.hirsel --json` to inspect an App composition without
-   launching programs.
-   Supply program grants in `hirsel.hdata` or with `--grant KIND` and `--dir PATH`.
-   Tests receive grants from `tests.grants` and any per-test override.
+- Call `list.len(xs)`, never `xs.len()`. No imports. Core extensions such as
+  `list.sort` use the bare module name. Give a literal or generic an expected
+  type (`let xs: List[u64] = []`) or call a named generic as `f::[T](x)`.
+- An unmarked list parameter reads a view. Finish reading before mutation.
+  Write `list.push(mut xs, 1)` to change the caller's list. Use `take xs` to
+  transfer ownership to a consuming parameter. Pass fresh values bare.
+  Repeat `bytes` and `steps` at calls. Propagate a `Result` with `?` or match it.
+- Waiting is inferred. Require `fn() -> u64 nowait` for a callback that must
+  never wait. `noalloc` separately forbids allocation. Reserve outside the
+  function, then check `list.append_within(mut dst, src)`. On `false`, report
+  full capacity. The destination is unchanged.
+- Pass capabilities explicitly. Narrow a directory with `host.read_only(d)`.
+  Check program grants separately from `tests.grants` and per-test overrides.
+  Trace a grant with `hirsel inspect --why-grant Stdout`.
 
-## Language essentials
+## Verify the change
 
-- Write full top-level signatures. Call modules by path, such as
-  `list.push(mut xs, 1)` or `std.json.parse(...)`. Std extensions of core
-  modules use the bare core name, as in `string.trim(s)`.
-- Give an unsuffixed literal or open generic an expected type
-  (`let n: u64 = 0`, `let xs: List[u64] = list.new()`). Write `f::[T](x)`
-  for explicit type arguments on a named generic function.
-- A local may shadow an earlier binding. Its initializer reads the previous
-  binding. Names within one parameter list or pattern must be distinct.
-- Repeat `mut`, `bytes`, and `steps` where the signature requires them. Use
-  `take` to move from a place to a consuming parameter. An unmarked parameter
-  can borrow for the call. Use `scoped[view] fn` for callbacks that admit
-  only view captures from a scoped closure.
-- Handle a `Result` with a binding, match, or `?`. Use `let _ = e` for
-  deliberate discard. Pass capabilities as parameters. The compiler infers
-  suspension through calls. A plain callback may wait. Require `nowait` after its
-  result when it must never wait.
-
-For worked examples, read `hirsel explain cookbook`.
+1. Run `hirsel check --json`. Read rule IDs, spans and fixes in top-level
+   `diagnostics`. Follow the matching `next` command, including `--shape` for
+   the precise example. Try `hirsel explain OWN-7` and `hirsel fix --dry-run --json`.
+   Review the edits, apply safe fixes with `hirsel fix`, then `hirsel fmt .`.
+2. Run `hirsel test --list` and copy a full name. In a new app, try
+   `hirsel test --exact local/app@1/tests/test_twice`. Check the selected
+   test ran. For simulation add `--sim --seed 7`. Keep the failure's repro line.
+3. Exercise the changed behavior with `hirsel run` or `hirsel dev` for a Place.
+   For CPU costs, use `hirsel docs show guide/cookbook#find-the-hot-spot`.
+   Check installed flags and schemas with `hirsel help test --json`.

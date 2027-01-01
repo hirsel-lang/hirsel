@@ -2025,12 +2025,12 @@ It reads the first of these that applies:
 | --- | --- | --- |
 | Installed | the signed sidecar in `<Installed.root>/share/hirsel/docs/` | `signed_release` |
 | In a kit from `tools/compiler-cycle kit`, with no release stamp | the unsigned sidecar in the kit's `share/hirsel/docs/` | `local_kit` |
-| Any other | the guides `index`, `primer`, `first-day` and `cookbook`, and the rules of each specification, all built into the compiler | `embedded` |
+| Any other | the guides `index`, `primer`, `first-day`, `cookbook` and `skill`, and the rules of each specification, all built into the compiler | `embedded` |
 
 An installation whose sidecar is missing is refused; it does not fall back. A compiler with a
 release stamp never reads an unsigned sidecar. A kit's sidecar must name the running
 compiler's SHA-256, and its blobs are checked as a release's are. If it names another
-compiler, the documents built in answer. `origin.commit` is `null` when the documents come
+compiler, the documents built in answer. `result.commit` is `null` when the documents come
 from an edited checkout or the compiler has no commit. `docs dump` needs a sidecar.
 
 The compiler resolves `<Installed.root>` from its physical executable path, so extracted
@@ -2038,9 +2038,20 @@ release tarballs, managed toolchain generations, and Homebrew keg installations
 (`bin/hirsel -> ../Cellar/hirsel/<ver>/libexec/hirsel`) locate the sidecar identically.
 
 ```sh
-hirsel docs search "OWN-7" --limit 10 --json
-hirsel docs show guide/primer
+hirsel docs search "fan out" --section guides
+hirsel docs search --json -- --offline
+hirsel docs search "test --exact" --section commands
+hirsel docs show command/test#exact
+hirsel docs show traps --outline
+hirsel docs show essentials#lists
+hirsel docs show guide/cookbook --brief
+hirsel docs show guide/cookbook --outline
+hirsel docs show guide/cookbook#append-without-allocating
+hirsel docs show list.push
+hirsel docs show OWN-7 --json
 hirsel docs dump ./hirsel-docs --json
+hirsel docs dump ./hirsel --skill
+hirsel docs dump ./samples --examples
 ```
 
 For a subsection, pass its `ID#anchor` from `hirsel docs search` to `hirsel docs show`. The
@@ -2053,24 +2064,73 @@ Before reading or decompressing any `.zst` bundle of an installation, `hirsel do
 ([signed release statements](release-statements.md#documentation-sidecar-manifest)),
 requires exact agreement with the running compiler's release tag and executable SHA-256,
 opens sidecar files with `O_NOFOLLOW`, and checks each blob's compressed size and SHA-256
-before bounded zstd decompression.
+before bounded zstd decompression. The index and section payloads are typed
+`std.codec` records for that compiler. Use `docs show --json` and `docs dump`
+to consume the documentation independently of its storage format.
 
-- **`hirsel docs search QUERY [--section SECTION] [--limit N] [--package-store DIR] [--json]`**:
-  ranks matches deterministically across `index.zst` (allowlisted guides, language/system
-  specifications, diagnostic rules and examples, launch settings, and checked `core@1`,
-  `std@1`, `store@1`, `runner@1` symbol interfaces) plus the read-only overlays of the
-  current package and its direct locally locked dependencies. `--limit` defaults to `20`
-  (range `1..=100`). `--section` accepts built-in sections (`guides`, `specs`, `rules`, `symbols`)
-  or overlay sections (`local`, `dep`).
-- **`hirsel docs show ID [--package-store DIR] [--json]`**: prints one verified built-in
-  document (`ID`), one heading subsection (`ID#anchor`), one current-package declaration
-  (`local/<module>` or `local/<module>/<name>`), or one overlaid dependency declaration
-  (`dep/<alias>/<module>` or `dep/<alias>/<module>/<name>`). Only the single section bundle
-  holding `ID` is verified and decompressed. A verified built-in ID always takes precedence.
-- **`hirsel docs dump DIR [--json]`**: stages and atomically writes all verified built-in
-  sidecar documents (with validated relative paths and `MANIFEST.json`) into a fresh
-  directory `DIR`. Existing paths are refused with exit `2`. Third-party dependencies are
-  never written into a dump.
+#### Search a section or declaration
+
+`hirsel docs search QUERY [--section SECTION] [--limit N] [--package-store DIR] [--json]`
+returns the best five documents by default. Choose a limit from 1 through 100.
+Quote a multiword query. Place a literal flag after `--` as the last argument.
+Use `guides` for recipes and standard library module contracts, `specs` for language
+and system specifications, `commands` for CLI usage and flags, `rules` for diagnostics,
+or `symbols` for individual declarations.
+The `local` and `dep` sections cover the current package and its locked direct dependencies.
+
+The kit builder reads the guides and specifications, extracts public declarations from
+the source for core, std, Store and Runner with the interface printer, and takes rule
+statements and asserted example names from the compiler's diagnostic catalog. These
+are parsed declarations. Use `hirsel inspect` for the checked interface.
+`guide/essentials` groups selected declarations by task. Each `command/` page
+uses the same command table and option labels as `hirsel help`. Building the
+documentation checks the selectors in the task map, agent skill, generated
+AGENTS.md and introductory guides against the actual pages and headings.
+
+Search ranks
+exact IDs, qualified names, headings and terms in the same section. Punctuation such
+as a hyphen separates words in the section index. A hit includes the section anchor
+when available. In JSON, `result.total_matches` counts matching documents before the
+limit. Pass `hits[i].selector` to `docs show`, or follow the first `next` action
+to preview the top hit.
+
+#### Open only what you need
+
+`hirsel docs show ID [--brief|--outline] [--package-store DIR] [--json]` accepts
+a whole document or an `ID#anchor`. Use a guide such as `guide/std/sim/fs`, a spec,
+a command option such as `command/test#exact`, a declaration such as
+`symbol/core@1/list/push`, or a rule such as `rule/OWN-7`.
+The short names `primer`, `core.list.push`, `list.push` and `OWN-7` also work.
+A name with multiple matches requires a full ID. Built-in IDs take precedence.
+The CLI checks the index and reads the one section bundle holding the document.
+
+Use `--brief` to read up to 1,024 bytes of preview and up to twelve child headings, or
+`--outline` to list all headings without the body. With neither flag the selection
+is complete. An anchored selection keeps the original heading IDs and source line
+numbers. In JSON, `result.truncated` indicates omitted body text,
+`result.heading_count` counts all headings in the selection, and `next` shows how
+to expand the selection. Local selectors are `local/<module>` and
+`local/<module>/<name>`. Dependencies use `dep/<alias>/<module>` and
+`dep/<alias>/<module>/<name>`.
+
+#### Export Markdown
+
+`hirsel docs dump DIR [--skill|--examples] [--json]` writes a new directory atomically.
+Start with `INDEX.md` for the task map and links to each section index.
+Authored guides and specifications retain their source paths. Commands,
+declarations and rules live under `commands/`, `symbols/` and `rules/`.
+The symbol filenames mark uppercase letters
+with a preceding `~` so case-insensitive filesystems keep distinct declarations.
+`MANIFEST.json` records the release, commit, manifest digest, sections and file count.
+Source links to files outside the documentation still require a checkout.
+
+Use `--skill` to write just `DIR/SKILL.md`, the same text as `hirsel docs show guide/skill`.
+Use `--examples` for the runnable programs from `guide/examples`, with a manifest
+and expected stdout per program. Open `DIR/INDEX.md` for the commands and expected
+outcomes. The cleanup example deliberately fails. The full dump includes these
+programs in `examples/`. No export runs code.
+JSON output names the entry file in `result.start`. All modes refuse existing
+destinations with exit 2 and exclude local and dependency overlays.
 
 When invoked inside a package with `hirsel.hdata` and `hirsel.lock`, `search` and `show`
 overlay public Hirsel declarations (`pub fn`, `pub type`, `pub const`) from direct locked
@@ -2097,7 +2157,9 @@ directory, and `trust: parsed_unchecked_local`; human output marks it
 interface, and `dump` writes only the verified built-in corpus.
 
 When `show` cannot find an `ID`, or `search` finds nothing, the command suggests up to five
-document IDs: near spellings of the ID's last segment first, then search matches for it.
+document IDs. Close spellings of the last segment come first. A dotted name
+such as `list.puhs` keeps suggestions within the named module. A section filter
+also limits the suggestions.
 Human output prints them after `did you mean:` on stderr. With `--json`, each is a `next`
 action `{"kind": "argv", "argv": ["hirsel", "docs", "show", ID], "summary": "did you
 mean"}`, so stdout holds only the envelope. A miss on `show` keeps exit `1` and `search`
@@ -2118,7 +2180,7 @@ top-level `diagnostics` with severity `warning`. Distinct offline failures use d
 | Local filesystem I/O failure | `filesystem` | `75` |
 
 Run `hirsel explain index` for the task map (`guide/index`). The compiler embeds
-`index`, `primer`, `first-day` and `cookbook`. All four work offline without the sidecar.
+`index`, `primer`, `first-day`, `cookbook` and `skill`. These guides work offline without the sidecar.
 
 `hirsel explain` also takes the `guide/...` and `spec/...` IDs of `hirsel docs`, with an
 optional `.md` and `#anchor`. It prints a guide that the compiler embeds from there and any
@@ -2127,7 +2189,7 @@ An unknown anchor prints the whole document with a warning. Without a sidecar, a
 specification shows its rules. A document the compiler does not hold at all is refused with
 exit `2`, its URL, and `hirsel explain index`.
 
-`hirsel explain --agent-bundle` prints one text of about 80 KB: the task map, the primer,
+`hirsel explain --agent-bundle` prints a single reference containing the task map, the primer,
 the usage and description of every command, the ID and title of every rule, and the names of
 the `core` and `std` modules that have public declarations. It gives the command that prints
 one module's signatures. It takes no topic, `--list` or `--shape`. With `--json`, `result`

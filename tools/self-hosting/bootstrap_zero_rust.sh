@@ -18,7 +18,7 @@ if [[ ${1:-} == --reader ]]; then
     }
     cd "$root"
     "$seed" lock compiler --frozen --package-store core/vendor
-    cp -R compiler core runtime tools docs config proofs "$scratch/"
+    cp -R compiler core runtime tools docs skills config proofs "$scratch/"
     # Only the temporary reader compiles both the seed's captured helpers and
     # the checkout's. Pin the former by length and digest in its scratch copy.
     verifiers=${seed%/*}/toolchain/lsp/std@1/src/core@1

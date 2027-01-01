@@ -459,6 +459,10 @@ pub fn distribute(
 const DOCS_USAGE: String =
     "usage: hirsel toolchain-docs PREFIX --source-root DIR --tag TAG --commit SHA [--sign-key DER [--trust-root PUB --trust-keys JSON]]"
 
+// The manifest remains signed JSON. The verified zstd payloads belong to
+// this exact compiler binary and share their typed codecs with the reader.
+const DOCS_PAYLOAD_SCHEMA: u64 = 2
+
 const DOCS_ENTRY_LIMIT: u64 = 16777216
 
 const DOCS_TOTAL_LIMIT: u64 = 67108864
@@ -480,6 +484,8 @@ type DocEntry {
     source_path: String,
     dump_path: String,
     summary: String,
+    signature: Option[String],
+    keywords: Option[List[String]],
     text: String,
     headings: List[diag.Heading],
 }
@@ -558,6 +564,8 @@ fn docs_entry(
         source_path: clone(source_path),
         dump_path: clone(dump_path),
         summary: take summary,
+        signature: None,
+        keywords: None,
         text: clone(text),
         headings: take headings,
     )
@@ -580,21 +588,14 @@ fn docs_text(d: Dir, root: String, rel: String) -> Result[String, String] {
 fn docs_guides(d: Dir, root: String) -> Result[List[DocEntry], String] {
     let mut out: List[DocEntry] = []
     for (name, title, rel) in diag.guide_index() {
-        let Ok(text) = docs_text(d, root, clone(rel)) else {
-            continue
+        let text = docs_text(d, root, rel)?
+        let entry = docs_entry("guide/\(name)", Some(clone(title)), "guide", rel, rel, text)
+        if name == "examples" {
+            let _ = docs_query.programs(entry.text, entry.headings)?
         }
-        let entry = docs_entry(
-            "guide/\(name)",
-            Some(clone(title)),
-            "guide",
-            clone(rel), "guides/\(name).md",
-            text,
-        )
         list.push(mut out, take entry)
     }
-    if list.is_empty(out) {
-        return Error("toolchain-docs: no allowlisted guides found under \(root)")
-    }
+    docs_directory(mut out, d, root, "core/std/api", "guide/std", "guide")?
     Ok(take out)
 }
 
@@ -606,40 +607,354 @@ fn docs_open(d: Dir, path: String) -> Result[Dir, String] {
     Ok(host.open_dir(d, path) ?=> |_| "cannot open \(path)")
 }
 
-fn docs_specs(d: Dir, root: String) -> Result[List[DocEntry], String] {
-    let mut out: List[DocEntry] = []
-    let Ok(dir) = docs_open(d, docs_join(root, "docs/spec")) else {
-        return Ok(take out)
+fn docs_directory(
+    mut out: List[DocEntry],
+    d: Dir,
+    root: String,
+    path: String,
+    prefix: String,
+    kind: String,
+) -> Result[(), String] {
+    let dir = docs_open(d, docs_join(root, path))?
+    let mut files: List[String] = []
+    std.dir.glob(dir, mut files, "**/*.md") ?=> |_| "toolchain-docs: cannot list \(path)"
+    if list.is_empty(files) {
+        return Error("toolchain-docs: no Markdown documents under \(path)")
     }
-    let mut entries: List[std.dir.Entry] = []
-    std.dir.list(dir, mut entries, None) ?=> |_| "toolchain-docs: cannot list docs/spec"
-    for entry in entries {
-        if let File = entry.kind {} else {
-            continue
-        }
-        let Some(stem) = string.strip_suffix(entry.name, ".md") else {
-            continue
-        }
+    list.sort_ordered(mut files)
+    for file in files {
+        let stem = option.unwrap(string.strip_suffix(file, ".md"))
         let mut slug = clone(stem)
         string.make_ascii_lower(mut slug)
-        let rel = "docs/spec/\(entry.name)"
+        let rel = "\(path)/\(file)"
         let text = docs_text(d, root, rel)?
-        list.push(mut out, docs_entry("spec/\(slug)", None, "spec", rel, "specs/\(slug).md", text))
+        let title = if kind == "guide" {
+            let mut name = "std."
+            string.join(mut name, dep_edit_core.dep_split_segments(slug), ".")
+            Some(take name)
+        } else {
+            None
+        }
+        list.push(mut out, docs_entry("\(prefix)/\(slug)", title, kind, rel, rel, text))
+    }
+    Ok(())
+}
+
+fn docs_specs(d: Dir, root: String) -> Result[List[DocEntry], String] {
+    let mut out: List[DocEntry] = []
+    docs_directory(mut out, d, root, "docs/spec", "spec", "spec")?
+    Ok(take out)
+}
+
+// Shape and shape are distinct declarations even on a case-insensitive volume.
+// The escape is outside the identifier alphabet.
+fn docs_symbol_dump(def: String) -> String {
+    let mut path = "symbols/"
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(def, at) {
+        at = next
+        if c >= 'A' && c <= 'Z' {
+            string.push_char(mut path, '~')
+        }
+        string.push_char(mut path, c)
+    }
+    string.push(mut path, ".md")
+    take path
+}
+
+// Read one source at a time through the same interface printer as inspect.
+// This captures declaration spelling and documentation without checking bodies.
+fn docs_symbol_source(
+    mut out: List[DocEntry],
+    d: Dir,
+    file: String,
+    package: String,
+    module: List[String],
+) -> Result[(), String] {
+    let mut packages = check.toolchain()
+    let owner = if package == "core@1" {
+        check.CORE_PACKAGE
+    } else if package == "std@1" {
+        check.STD_PACKAGE
+    } else {
+        let n: u32 = int.narrow(list.len(packages))
+        list.push(
+            mut packages,
+            source.syntax.Package(id: clone(package), root: "", aliases: [], pinned: false),
+        )
+        n
+    }
+    packages[int.widen(owner)].id = clone(package)
+    let raw = self_host.read_library_source(d, file)?
+    let size = list.len(raw)
+    let path = "core/\(file)"
+    let printed = compiler_flags_cli.units_interface(
+        take raw,
+        [clone(path)],
+        [source.syntax.Owner(package: owner, module: clone(module))],
+        [size],
+        take packages,
+        [owner == check.CORE_PACKAGE],
+        owner,
+    )?
+    let Some((_, take items)) = docs_overlay.interface_parts(printed) else {
+        return Error("toolchain-docs: invalid interface for \(path)")
+    }
+    let Some((name, _)) = string.rsplit_once(package, "@") else {
+        return Error("toolchain-docs: invalid package \(package)")
+    }
+    let mut stem = ""
+    string.join(mut stem, module, "/")
+    let mut dotted = ""
+    string.join(mut dotted, module, ".")
+    for item in items {
+        let def = "\(package)/\(stem)/\(item.name)"
+        let title = "\(name).\(dotted).\(item.name)"
+        let prose = option.unwrap_or(clone(item.doc), "")
+        let mut text = "# `\(title)` (\(item.kind))\n\n```hirsel\n\(item.signature)\n```\n"
+        if prose != "" {
+            string.push(mut text, "\n\(prose)\n")
+        }
+        string.push(mut text, "\nParsed declaration from `\(path)`.\n")
+        if owner == check.CORE_PACKAGE || owner == check.STD_PACKAGE {
+            string.push(mut text, "\n`hirsel inspect \(title)`\n")
+        }
+        list.push(
+            mut out,
+            DocEntry(
+                id: "symbol/\(def)",
+                title: take title,
+                kind: "symbol",
+                source_path: clone(path),
+                dump_path: docs_symbol_dump(def),
+                summary: docs_query.summary(prose, item.signature),
+                signature: Some(clone(item.signature)),
+                keywords: Some(docs_query.keywords(prose)),
+                text: take text,
+                headings: [],
+            ),
+        )
+    }
+    Ok(())
+}
+
+fn docs_symbols(d: Dir, root: String) -> Result[List[DocEntry], String] {
+    let libraries = docs_open(d, docs_join(root, "core"))?
+    let (core_paths, std_sources) = self_host.library_sources(libraries, true)?
+    let mut out: List[DocEntry] = []
+    for path in core_paths {
+        docs_symbol_source(
+            mut out,
+            libraries, "core/\(path).hirsel",
+            "core@1",
+            dep_edit_core.dep_split_segments(path),
+        )?
+    }
+    for (path, module) in std_sources {
+        let Some(parts) = dep_edit_core.dep_split_dot_module(module) else {
+            return Error("toolchain-docs: invalid std module \(module)")
+        }
+        docs_symbol_source(mut out, libraries, "std/\(path)", "std@1", parts)?
+    }
+    for name in ["store", "runner"] {
+        let dir = "programs/\(name)"
+        let Some((member, _)) = dep_edit_cli.package_at(libraries, dir)? else {
+            return Error("toolchain-docs: missing package \(dir)")
+        }
+        for (path, module) in member.sources {
+            docs_symbol_source(mut out, libraries, "\(dir)/\(path)", member.id, module)?
+        }
     }
     Ok(take out)
 }
 
-fn docs_headings_json(mut out: String, headings: List[diag.Heading]) {
-    if !list.is_empty(headings) {
-        string.push(mut out, ",\"headings\":")
-        string.push(mut out, docs_heading_list(headings))
+// Curate the tasks, derive every signature from the same public declarations
+// as the individual answers. A rename must update the corresponding task.
+fn docs_essentials(symbols: List[DocEntry]) -> Result[DocEntry, String] {
+    let groups: List[
+        (String, String, List[String]),
+    ] = [
+        (
+            "Lists",
+            "Start empty or reserve once. For a fixed budget, handle a false result from a bounded write.",
+            [
+                "core.list.new",
+                "core.list.with_capacity",
+                "core.list.len",
+                "core.list.get",
+                "core.list.push",
+                "core.list.push_within",
+                "core.list.append_within",
+                "core.list.slice",
+            ],
+        ),
+        (
+            "Maps",
+            "Look up a key before changing the map. Finish using any borrowed value first.",
+            ["core.map.new", "core.map.get", "core.map.insert", "core.map.remove"],
+        ),
+        (
+            "Text and bytes",
+            "String slices use UTF-8 byte offsets. A failed conversion returns the owned bytes.",
+            [
+                "core.string.byte_len",
+                "core.string.as_bytes",
+                "core.string.from_utf8",
+                "core.string.slice",
+                "core.string.push",
+                "core.string.push_within",
+            ],
+        ),
+        (
+            "Read a directory",
+            "Start with a directory capability. Restrict its rights before passing it on.",
+            ["core.host.open_dir", "core.host.read_only", "std.dir.list", "std.dir.glob"],
+        ),
+        (
+            "Read or write a file",
+            "Reads append to a buffer. Use a byte limit for input whose size you do not control.",
+            [
+                "std.file.read_string_bounded",
+                "std.file.read_string",
+                "std.file.read_bounded",
+                "std.file.replace",
+            ],
+        ),
+        (
+            "JSON",
+            "Keep the region alive while reading the parsed document.",
+            ["std.json.parse", "std.json.text_field", "std.json.quote"],
+        ),
+        (
+            "Current time and deadlines",
+            "Use wall time for timestamps and monotonic time for durations.",
+            [
+                "core.host.wall_ms",
+                "core.host.mono_ns",
+                "std.clock.deadline_after_ms",
+                "std.clock.sleep_ns",
+            ],
+        ),
+        (
+            "Spawn, cancel or join a task",
+            "Pass the worker last. Join the child to observe its result.",
+            ["core.task.spawn", "core.task.cancel", "core.task.join", "std.task.cancel_join"],
+        ),
+        (
+            "Channels",
+            "Choose a positive capacity and handle closure at both ends.",
+            ["core.channel.new", "core.channel.send", "core.channel.receive"],
+        ),
+        (
+            "Narrow network access",
+            "Give a helper only the endpoints and directions it needs.",
+            ["core.net.narrow", "core.host.connect", "core.host.listen"],
+        ),
+    ]
+    let mut by_name: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(symbols) {
+        map.insert(mut by_name, clone(symbols[i].title), i)
     }
+    let mut text =
+        "# Everyday Hirsel signatures\n\nUse `hirsel docs show essentials --outline` to pick one task. Each group shows the call name and its public declaration. Open one contract with `hirsel docs show list.push`. Core calls omit the `core.` prefix.\n"
+    for (heading, tip, names) in groups {
+        string.push(mut text, "\n## \(heading)\n\n\(tip)\n")
+        for name in names {
+            let Some(i) = map.get(by_name, name) else {
+                return Error("toolchain-docs: missing declaration \(name) in guide/essentials")
+            }
+            let Some(signature) = symbols[i].signature else {
+                return Error("toolchain-docs: missing signature for \(name)")
+            }
+            let call = match string.strip_prefix(name, "core.") {
+                Some(s) => clone(s),
+                None => clone(name),
+            }
+            string.push(mut text, "\n`\(call)`\n\n```hirsel\n\(signature)\n```\n")
+        }
+    }
+    Ok(docs_entry("guide/essentials", None, "guide", "core", "docs/essentials.md", text))
 }
 
-fn docs_common_json(mut out: String, e: DocEntry) {
-    string.push(
-        mut out, "\"id\":\(std.json.quote(e.id)),\"title\":\(std.json.quote(e.title)),\"kind\":\"\(e.kind)\",\"source_path\":\(std.json.quote(e.source_path)),\"dump_path\":\(std.json.quote(e.dump_path))",
-    )
+// The command parser owns names, argument spelling and descriptions. Each
+// flag has its own heading so an agent can ask for one without a schema dump.
+fn docs_commands() -> List[DocEntry] {
+    let commands = table.table()
+    let mut out: List[DocEntry] = []
+    for i in 0u64 .. list.len(commands) {
+        let cmd = view commands[i]
+        let mut path = ""
+        let mut at = 0u64
+        while let Some((part, next)) = string.next_split(cmd.name, at, " ") {
+            if !string.is_empty(path) {
+                string.push(mut path, "/")
+            }
+            string.push(mut path, part)
+            at = next
+        }
+        let title = "hirsel \(cmd.name)"
+        let mut text = "# \(title)\n\n\(cmd.description)\n\n`hirsel \(cmd.usage)`\n"
+        for child in table.children(commands, i) {
+            string.push(
+                mut text, "\n- `hirsel \(commands[child].name)`  \(commands[child].description)\n",
+            )
+        }
+        for arg in table.options(cmd) {
+            let Some(label) = render.label(arg) else {
+                continue
+            }
+            string.push(mut text, "\n## \(arg.names[0])\n\n\(arg.description)\n\n`\(label)`\n")
+        }
+        list.push(
+            mut out,
+            docs_entry(
+                "command/\(path)",
+                Some(clone(title)),
+                "command", "hirsel help \(cmd.name)", "commands/\(path).md",
+                text,
+            ),
+        )
+    }
+    take out
+}
+
+fn docs_rules() -> Result[List[DocEntry], String] {
+    let rules = diag.decode_rules(diag_data.rules_text())
+    let examples = diag.decode_examples(diag_data.examples_text())
+    let mut out: List[DocEntry] = []
+    for rule in rules.rules {
+        let src = "\(rule.spec_file)#\(rule.anchor)"
+        let mut text = "# \(rule.id) \(rule.title)\n\n\(rule.statement)\n\n`\(diag.explain_command(rule.id, None))`\n\nSource: `\(src)`\n"
+        let mut terms = "\(rule.title) \(rule.statement)"
+        for e in examples.entries {
+            if e.id != rule.id {
+                continue
+            }
+            if e.shape == "" {
+                string.push(mut text, "\nAsserted example: `\(e.path)`\n")
+            } else {
+                let cmd = diag.explain_command(rule.id, Some(clone(e.shape)))
+                string.push(mut text, "\n- `\(cmd)` — `\(e.path)`\n")
+                string.push(mut terms, " \(e.shape)")
+            }
+        }
+        list.push(
+            mut out,
+            DocEntry(
+                id: "rule/\(rule.id)",
+                title: clone(rule.id),
+                kind: "rule",
+                source_path: take src,
+                dump_path: "rules/\(rule.id).md",
+                summary: docs_query.clip("\(rule.title) — \(rule.statement)", 220),
+                signature: None,
+                keywords: Some(docs_query.keywords(terms)),
+                text: take text,
+                headings: [],
+            ),
+        )
+    }
+    Ok(take out)
 }
 
 type DocsBlobOut {
@@ -649,10 +964,13 @@ type DocsBlobOut {
     raw_len: u64,
 }
 
-fn docs_blob(path: String, raw: String) -> Result[DocsBlobOut, String] {
-    let n = string.byte_len(raw)
+fn docs_blob[T: codec](path: String, value: T) -> Result[DocsBlobOut, String] {
+    let codec: std.codec.Codec[T] = std.codec.of()
+    let mut raw: Bytes = []
+    std.codec.encode(codec, mut raw, value) ?=> |_| "toolchain-docs: cannot encode \(path)"
+    let n = list.len(raw)
     let mut data: Bytes = []
-    std.zstd.encode(mut data, string.as_bytes(raw), option.unwrap(std.zstd.checked_level(9u8)))
+    std.zstd.encode(mut data, raw, option.unwrap(std.zstd.checked_level(9u8)))
     if n > DOCS_ENTRY_LIMIT || list.len(data) > DOCS_ENTRY_LIMIT {
         return Error("toolchain-docs: \(path) exceeds the entry byte limit")
     }
@@ -761,6 +1079,50 @@ fn docs_prefix(d: Dir, path: String) -> Result[Dir, String] {
     Error("toolchain-docs: PREFIX must be inside the working directory: \(path)")
 }
 
+type DocsGroup = (String, String, List[DocEntry])
+
+// Check the actual destinations before emitting either a kit or a release.
+// The command checks in hirsel-ci also catch misspelled options, but cannot
+// know the headings, names and declarations available in this toolchain.
+fn docs_check_links(sections: List[DocsGroup], from: String, text: String) -> Result[(), String] {
+    for selector in docs_query.references(text) {
+        let (word, anchor) = docs_parts(selector)
+        let qualified = string.contains(word, "/")
+        let guide = "guide/\(word)"
+        let suffix = ".\(word)"
+        let mut found = false
+        for (_, _, entries) in sections {
+            for entry in entries {
+                if entry.id != word
+                    && (
+                        qualified
+                            || (
+                                entry.id != guide
+                                    && !docs_alias(entry.title, entry.kind, word, suffix)
+                            )
+                    ) {
+                    continue
+                }
+                if found {
+                    return Error("toolchain-docs: \(from) refers to ambiguous \(selector)")
+                }
+                if let Some(a) = anchor {
+                    if option.is_none(diag.doc_section(entry.text, entry.headings, a)) {
+                        return Error(
+                            "toolchain-docs: \(from) refers to missing heading \(selector)",
+                        )
+                    }
+                }
+                found = true
+            }
+        }
+        if !found {
+            return Error("toolchain-docs: \(from) refers to missing \(selector)")
+        }
+    }
+    Ok(())
+}
+
 fn docs_produce(d: Dir, words: List[String]) -> Result[String, String] {
     let o = docs_options(words)?
     let Some(parsed) = dist.catalog.parse_canonical_tag(o.tag) else {
@@ -777,42 +1139,92 @@ fn docs_produce(d: Dir, words: List[String]) -> Result[String, String] {
     let compiler = self_host.product_input(d, "\(o.prefix)/hirsel", 1073741824)
         ?=> |_| "toolchain-docs: missing compiler executable at \(o.prefix)/hirsel"
     let compiler_sha256 = std.sha256.hex(compiler)
+    let symbols = docs_symbols(d, o.source)?
+    let mut guides = docs_guides(d, o.source)?
+    list.push(mut guides, docs_essentials(symbols)?)
     let sections: List[
-        (String, String, List[DocEntry]),
+        DocsGroup,
     ] = [
-        ("guides", "Guides & Specifications", docs_guides(d, o.source)?),
+        ("guides", "Guides and module contracts", take guides),
         ("specs", "Language & System Specs", docs_specs(d, o.source)?),
+        ("commands", "CLI commands and flags", docs_commands()),
+        ("symbols", "Library symbols", take symbols),
+        ("rules", "Diagnostic rules", docs_rules()?),
     ]
-    let mut records = "{\"schema\":1,\"release\":\(std.json.quote(o.tag)),\"commit\":\"\(commit)\",\"records\":["
-    let mut count = 0u64
+    docs_check_links(sections, "hirsel new AGENTS.md", new_common.AGENTS_MD)?
+    let mut records: List[docs_query.Record] = []
     let mut blobs: List[DocsBlobOut] = []
     let mut listed = ""
+    let mut ids: Map[String, bool] = map.new()
     for (id, title, docs) in sections {
-        let mut raw = "{\"schema\":1,\"section\":\"\(id)\",\"documents\":["
+        let mut documents: List[DocsWireDoc] = list.with_capacity(list.len(docs))
         for i in 0u64 .. list.len(docs) {
             let e = view docs[i]
-            if count > 0 {
-                string.push(mut records, ",")
+            if e.kind == "guide"
+                && list.contains(
+                    [
+                        "guide/index",
+                        "guide/skill",
+                        "guide/readme",
+                        "guide/with-agents",
+                        "guide/first-day",
+                        "guide/traps",
+                        "guide/essentials",
+                    ],
+                    e.id,
+                ) {
+                docs_check_links(sections, e.source_path, e.text)?
             }
-            if i > 0 {
-                string.push(mut raw, ",")
+            if option.is_some(map.get(ids, e.id)) {
+                return Error("toolchain-docs: duplicate document ID \(e.id) in \(e.source_path)")
             }
-            string.push(mut records, "{")
-            docs_common_json(mut records, e)
-            string.push(
-                mut records, ",\"section\":\"\(id)\",\"summary\":\(std.json.quote(e.summary))",
+            map.insert(mut ids, clone(e.id), true)
+            let headings = if list.is_empty(e.headings) {
+                None
+            } else {
+                Some(clone(e.headings))
+            }
+            let passages = if e.kind == "guide" || e.kind == "spec" || e.kind == "command" {
+                docs_query.passages(e.text, e.headings)
+            } else {
+                []
+            }
+            list.push(
+                mut records,
+                docs_query.Record(
+                    id: clone(e.id),
+                    title: clone(e.title),
+                    kind: clone(e.kind),
+                    source_path: clone(e.source_path),
+                    section: clone(id),
+                    summary: clone(e.summary),
+                    signature: clone(e.signature),
+                    keywords: clone(e.keywords),
+                    headings: clone(headings),
+                    passages: take passages,
+                ),
             )
-            docs_headings_json(mut records, e.headings)
-            string.push(mut records, "}")
-            string.push(mut raw, "{")
-            docs_common_json(mut raw, e)
-            string.push(mut raw, ",\"text\":\(std.json.quote(e.text))")
-            docs_headings_json(mut raw, e.headings)
-            string.push(mut raw, "}")
-            count += 1
+            list.push(
+                mut documents,
+                DocsWireDoc(
+                    id: clone(e.id),
+                    title: clone(e.title),
+                    kind: clone(e.kind),
+                    source_path: clone(e.source_path),
+                    dump_path: clone(e.dump_path),
+                    text: clone(e.text),
+                    headings: take headings,
+                ),
+            )
         }
-        string.push(mut raw, "]}")
-        let blob = docs_blob("sections/\(id).zst", raw)?
+        let blob = docs_blob(
+            "sections/\(id).zst",
+            DocsWireData(
+                schema: DOCS_PAYLOAD_SCHEMA,
+                section: clone(id),
+                documents: take documents,
+            ),
+        )?
         if listed != "" {
             string.push(mut listed, ",")
         }
@@ -821,8 +1233,16 @@ fn docs_produce(d: Dir, words: List[String]) -> Result[String, String] {
         )
         list.push(mut blobs, take blob)
     }
-    string.push(mut records, "]}")
-    let index = docs_blob("index.zst", records)?
+    let count = list.len(records)
+    let index = docs_blob(
+        "index.zst",
+        DocsWireIndex(
+            schema: DOCS_PAYLOAD_SCHEMA,
+            release: clone(o.tag),
+            commit: clone(commit),
+            records: take records,
+        ),
+    )?
     let mut total = index.raw_len
     for b in blobs {
         total += b.raw_len
@@ -910,12 +1330,18 @@ type DocsFail {
     available_anchors: Option[List[String]],
 }
 
+pub type DocsView: key = FullText | Brief | Outline
+
+pub type DocsExportMode: key = Everything | SkillOnly | ExamplesOnly
+
 pub type DocsRequest {
     command: String,
     json: bool,
     operand: String,
     section: Option[String],
     limit: u64,
+    view_mode: DocsView,
+    export_mode: DocsExportMode,
     release: String,
     commit: Option[String],
     compiler: String,
@@ -943,14 +1369,14 @@ type DocsWireManifest {
     sections: List[DocsWireSection],
 }
 
-type DocsWireIndex {
+type DocsWireIndex: codec {
     schema: u64,
     release: String,
     commit: String,
     records: List[docs_query.Record],
 }
 
-type DocsWireDoc {
+type DocsWireDoc: codec {
     id: String,
     title: String,
     kind: String,
@@ -960,33 +1386,13 @@ type DocsWireDoc {
     headings: Option[List[diag.Heading]],
 }
 
-type DocsWireData {
+type DocsWireData: codec {
     schema: u64,
     section: String,
     documents: List[DocsWireDoc],
 }
 
 type JsonField = std.json.FieldError
-
-fn docs_jheadings(x: std.json.Json) -> Result[Option[List[diag.Heading]], JsonField] {
-    let Some(arr) = std.json.field(x, "headings") else {
-        return Ok(None)
-    }
-    let mut out: List[diag.Heading] = []
-    let mut i = 0u64
-    while let Some(h) = std.json.array_get(arr, i) {
-        let heading = diag.Heading(
-            anchor: std.json.text_field(h, "anchor")?,
-            title: std.json.text_field(h, "title")?,
-            level: std.json.u64_field(h, "level")?,
-            start_line: std.json.u64_field(h, "start_line")?,
-            end_line: std.json.u64_field(h, "end_line")?,
-        )
-        list.push(mut out, take heading)
-        i += 1
-    }
-    Ok(Some(take out))
-}
 
 fn docs_jblob(x: std.json.Json) -> Result[DocsWireBlob, JsonField] {
     Ok(DocsWireBlob(
@@ -1017,70 +1423,6 @@ fn docs_jmanifest(x: std.json.Json) -> Result[DocsWireManifest, JsonField] {
         compiler_sha256: std.json.text_field(x, "compiler_sha256")?,
         index: docs_jblob(std.json.object_field(x, "index")?)?,
         sections: take sections,
-    ))
-}
-
-fn docs_jindex(x: std.json.Json) -> Result[DocsWireIndex, JsonField] {
-    let arr = std.json.array_field(x, "records")?
-    let mut records: List[docs_query.Record] = []
-    let mut i = 0u64
-    while let Some(r) = std.json.array_get(arr, i) {
-        let mut keywords: Option[List[String]] = None
-        if let Some(ks) = std.json.field(r, "keywords") {
-            let mut words: List[String] = []
-            let mut j = 0u64
-            while let Some(k) = std.json.array_get(ks, j) {
-                let Some(t) = std.json.as_text(k) else {
-                    return Error(UnexpectedKind)
-                }
-                list.push(mut words, clone(t))
-                j += 1
-            }
-            keywords = Some(take words)
-        }
-        let record = docs_query.Record(
-            id: std.json.text_field(r, "id")?,
-            title: std.json.text_field(r, "title")?,
-            kind: std.json.text_field(r, "kind")?,
-            source_path: std.json.text_field(r, "source_path")?,
-            section: std.json.text_field(r, "section")?,
-            summary: std.json.text_field(r, "summary")?,
-            signature: std.json.opt_text_field(r, "signature")?,
-            keywords: take keywords,
-            headings: docs_jheadings(r)?,
-        )
-        list.push(mut records, take record)
-        i += 1
-    }
-    Ok(DocsWireIndex(
-        schema: std.json.u64_field(x, "schema")?,
-        release: std.json.text_field(x, "release")?,
-        commit: std.json.text_field(x, "commit")?,
-        records: take records,
-    ))
-}
-
-fn docs_jdata(x: std.json.Json) -> Result[DocsWireData, JsonField] {
-    let arr = std.json.array_field(x, "documents")?
-    let mut documents: List[DocsWireDoc] = []
-    let mut i = 0u64
-    while let Some(d) = std.json.array_get(arr, i) {
-        let doc = DocsWireDoc(
-            id: std.json.text_field(d, "id")?,
-            title: std.json.text_field(d, "title")?,
-            kind: std.json.text_field(d, "kind")?,
-            source_path: std.json.text_field(d, "source_path")?,
-            dump_path: std.json.text_field(d, "dump_path")?,
-            text: std.json.text_field(d, "text")?,
-            headings: docs_jheadings(d)?,
-        )
-        list.push(mut documents, take doc)
-        i += 1
-    }
-    Ok(DocsWireData(
-        schema: std.json.u64_field(x, "schema")?,
-        section: std.json.text_field(x, "section")?,
-        documents: take documents,
     ))
 }
 
@@ -1247,6 +1589,7 @@ fn docs_embedded(req: DocsRequest) -> DocsLibrary {
                 signature: None,
                 keywords: None,
                 headings: Some(clone(headings)),
+                passages: docs_query.passages(doc.text, headings),
             ),
         )
         list.push(
@@ -1264,7 +1607,7 @@ fn docs_embedded(req: DocsRequest) -> DocsLibrary {
     }
     DocsLibrary(
         index: DocsWireIndex(
-            schema: 1,
+            schema: DOCS_PAYLOAD_SCHEMA,
             release: "v\(req.release)",
             commit: option.unwrap_or(clone(req.commit), ""),
             records: take records,
@@ -1353,47 +1696,25 @@ fn docs_unpack(docs: Dir, blob: DocsWireBlob) -> Result[Bytes, DocsFail] {
 }
 
 fn docs_index(docs: Dir, m: DocsWireManifest) -> Result[DocsWireIndex, DocsFail] {
-    let text = docs_utf8(docs_unpack(docs, m.index)?, "index.zst")?
-    let mut parsed: Option[DocsWireIndex] = None
-    region r {
-        if let Ok(doc) = std.json.parse(r, text) {
-            if let Ok(take i) = docs_jindex(doc) {
-                parsed = Some(take i)
-            }
-        }
-    }
-    let Some(take index) = take parsed else {
-        return Error(docs_integrity("index.zst is malformed"))
-    }
-    if index.release != m.tag || index.commit != m.commit {
+    let codec: std.codec.Codec[DocsWireIndex] = std.codec.of()
+    let index = std.codec.decode(codec, docs_unpack(docs, m.index)?)
+        ?=> |_| docs_integrity("index.zst is malformed")
+    if index.schema != DOCS_PAYLOAD_SCHEMA || index.release != m.tag || index.commit != m.commit {
         return Error(docs_integrity("index.zst does not match its signed manifest"))
     }
     Ok(take index)
 }
 
-fn docs_section(
-    docs: Dir,
-    m: DocsWireManifest,
-    id: String,
-) -> Result[DocsWireData, DocsFail] {
+fn docs_section(docs: Dir, m: DocsWireManifest, id: String) -> Result[DocsWireData, DocsFail] {
     for s in m.sections {
         if s.id != id {
             continue
         }
-        let text = docs_utf8(docs_unpack(docs, s.blob)?, "section \(id)")?
-        let mut parsed: Option[DocsWireData] = None
-        region r {
-            if let Ok(doc) = std.json.parse(r, text) {
-                if let Ok(take d) = docs_jdata(doc) {
-                    parsed = Some(take d)
-                }
-            }
-        }
-        let Some(take data) = take parsed else {
-            return Error(docs_integrity("section \(id) is malformed"))
-        }
-        if data.section != id {
-            return Error(docs_integrity("section \(id) names another section"))
+        let codec: std.codec.Codec[DocsWireData] = std.codec.of()
+        let data = std.codec.decode(codec, docs_unpack(docs, s.blob)?)
+            ?=> |_| docs_integrity("section \(id) is malformed")
+        if data.schema != DOCS_PAYLOAD_SCHEMA || data.section != id {
+            return Error(docs_integrity("section \(id) has an unexpected schema or name"))
         }
         return Ok(take data)
     }
@@ -1406,8 +1727,69 @@ fn docs_dump_path(path: String) -> bool {
     }
     let wrapped = "/\(path)/"
     !string.contains(wrapped, "//")
+        && !string.contains(wrapped, "\\")
         && !string.contains(wrapped, "/./")
         && !string.contains(wrapped, "/../")
+}
+
+type DocsExport {
+    paths: Map[String, bool],
+    dirs: Map[String, bool],
+    files: u64,
+    bytes: u64,
+}
+
+fn docs_export(
+    stage: Dir,
+    mut written: DocsExport,
+    path: String,
+    text: String,
+) -> Result[(), DocsFail] {
+    if !docs_dump_path(path) || option.is_some(map.get(written.paths, path)) {
+        return Error(docs_integrity("refusing unsafe or duplicate dump path `\(path)`"))
+    }
+    map.insert(mut written.paths, clone(path), true)
+    if let Some((dir, _)) = string.rsplit_once(path, "/") {
+        if option.is_none(map.get(written.dirs, dir)) {
+            std.dir.create_dir_all(stage, clone(dir))
+                ?=> |_| docs_fail("filesystem", Class(Blocked()), "cannot create \(dir)")
+            map.insert(mut written.dirs, clone(dir), true)
+        }
+    }
+    docs_write(stage, path, string.as_bytes(text))
+        ?=> |why| docs_fail("filesystem", Class(Blocked()), why)
+    written.files += 1
+    written.bytes += string.byte_len(text)
+    Ok(())
+}
+
+fn docs_export_programs(
+    stage: Dir,
+    mut written: DocsExport,
+    doc: DocsWireDoc,
+    prefix: String,
+) -> Result[(), DocsFail] {
+    let heads = option.unwrap_or(clone(doc.headings), [])
+    let programs = docs_query.programs(doc.text, heads) ?=> |why| docs_integrity(why)
+    let mut guide =
+        "# Runnable Hirsel examples\n\nFrom this directory, run the command below each heading. Compare stdout with the linked file and check the expected outcome, including intentional failure. Open the guide section for an explanation and refused edits.\n"
+    for i in 0u64 .. list.len(programs) {
+        let p = view programs[i]
+        let dir = "\(prefix)\(p.anchor)"
+        let grants = if p.tasks {
+            "Stdout, Tasks"
+        } else {
+            "Stdout"
+        }
+        let manifest = "pkg_v1.Package(\n    name: \"local/example_\(i + 1)\",\n    version: \"1.0.0\",\n    min_hirsel: \"\(new_common.MIN_HIRSEL)\",\n    sources: [(\"main.hirsel\", \"main\")],\n    dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))],\n    program: Some(Program(grants: Some([\(grants)]))),\n)\n"
+        docs_export(stage, mut written, "\(dir)/main.hirsel", p.code)?
+        docs_export(stage, mut written, "\(dir)/hirsel.hdata", manifest)?
+        docs_export(stage, mut written, "\(dir)/stdout.txt", p.expected)?
+        string.push(
+            mut guide, "\n## \(p.title)\n\n`hirsel run \(p.anchor) --offline`\n\n[Program](\(p.anchor)/main.hirsel) · [Expected output](\(p.anchor)/stdout.txt) · `hirsel docs show guide/examples#\(p.anchor)`\n\nExpected outcome — \(p.outcome)\n",
+        )
+    }
+    docs_export(stage, mut written, "\(prefix)INDEX.md", guide)
 }
 
 fn docs_dump(
@@ -1459,40 +1841,52 @@ fn docs_dump(
             "cannot create a docs staging directory",
         ))
     }
-    let mut files = 0u64
-    let mut written = 0u64
+    let mut written = DocsExport(paths: map.new(), dirs: map.new(), files: 0, bytes: 0)
     let mut sections = "["
     let staged = scoped fn() -> Result[(), DocsFail] {
-        let mut seen: List[String] = []
-        for s in m.sections {
-            let data = docs_section(docs, m, s.id)?
-            if files > 0 || string.byte_len(sections) > 1 {
-                string.push(mut sections, ",")
+        if req.export_mode == SkillOnly {
+            let guides = docs_section(docs, m, "guides")?
+            let Some(skill) = docs_among(guides.documents, "guide/skill") else {
+                return Error(docs_integrity("missing guide/skill in the installed guides"))
             }
-            string.push(mut sections, std.json.quote(s.id))
-            for doc in data.documents {
-                if !docs_dump_path(doc.dump_path) || list.contains(seen, doc.dump_path) {
-                    return Error(docs_integrity(
-                        "refusing unsafe or duplicate dump path `\(doc.dump_path)`",
-                    ))
-                }
-                list.push(mut seen, clone(doc.dump_path))
-                if let Some((dir, _)) = string.rsplit_once(doc.dump_path, "/") {
-                    let _ = std.dir.create_dir_all(stage, clone(dir))
-                        ?=> |_| docs_fail("filesystem", Class(Blocked()), "cannot create \(dir)")
-                }
-                docs_write(stage, doc.dump_path, string.as_bytes(doc.text))
-                    ?=> |why| docs_fail("filesystem", Class(Blocked()), why)
-                files += 1
-                written += string.byte_len(doc.text)
+            docs_export(stage, mut written, "SKILL.md", skill.text)?
+            sections = "[\"guides\"]"
+        } else if req.export_mode == ExamplesOnly {
+            let guides = docs_section(docs, m, "guides")?
+            let Some(examples) = docs_among(guides.documents, "guide/examples") else {
+                return Error(docs_integrity("missing guide/examples in the installed guides"))
             }
+            docs_export_programs(stage, mut written, examples, "")?
+            sections = "[\"guides\"]"
+        } else {
+            let mut index = "# Hirsel \(m.tag)\n\n[Start by task](docs/index.md) · [First day](docs/FIRST-DAY.md) · [Cookbook](docs/COOKBOOK.md) · [Everyday signatures](docs/essentials.md) · [Common mistakes](docs/common-mistakes.md) · [Agent skill](skills/hirsel/SKILL.md)\n\nOpen any ID with `hirsel docs show ID --brief`. Use `hirsel docs search QUERY` to find a section.\n\n"
+            for s in m.sections {
+                let data = docs_section(docs, m, s.id)?
+                if string.byte_len(sections) > 1 {
+                    string.push(mut sections, ",")
+                }
+                string.push(mut sections, std.json.quote(s.id))
+                let name = "index-\(s.id).md"
+                let mut listing = "# \(s.title)\n\n[All documentation](INDEX.md)\n\n"
+                for doc in data.documents {
+                    docs_export(stage, mut written, doc.dump_path, doc.text)?
+                    if doc.id == "guide/examples" {
+                        docs_export_programs(stage, mut written, doc, "examples/")?
+                        string.push(
+                            mut index,
+                            "- [Runnable programs and expected output](examples/INDEX.md)\n",
+                        )
+                    }
+                    string.push(mut listing, "- [`\(doc.id)`](\(doc.dump_path)) \(doc.title)\n")
+                }
+                docs_export(stage, mut written, name, listing)?
+                string.push(mut index, "- [\(s.title)](\(name)) (\(list.len(data.documents)))\n")
+            }
+            string.push(mut sections, "]")
+            docs_export(stage, mut written, "INDEX.md", index)?
+            let summary = "{\"schema\":1,\"release\":\(std.json.quote(m.tag)),\"commit\":\(std.json.quote(m.commit)),\"manifest_sha256\":\"\(digest)\",\"sections\":\(sections),\"files_written\":\(written.files + 1)}\n"
+            docs_export(stage, mut written, "MANIFEST.json", summary)?
         }
-        string.push(mut sections, "]")
-        let summary = "{\"schema\":1,\"release\":\(std.json.quote(m.tag)),\"commit\":\(std.json.quote(m.commit)),\"manifest_sha256\":\"\(digest)\",\"sections\":\(sections),\"files_written\":\(files)}\n"
-        docs_write(stage, "MANIFEST.json", string.as_bytes(summary))
-            ?=> |why| docs_fail("filesystem", Class(Blocked()), why)
-        files += 1
-        written += string.byte_len(summary)
         host.sync_dir(stage)
             ?=> |_| docs_fail("filesystem", Class(Blocked()), "cannot sync the dump")
         if let Ok(_) = host.stat(parent, name) {
@@ -1508,14 +1902,21 @@ fn docs_dump(
         let _ = host.remove_tree(parent, temp)
         return Error(take why)
     }
+    let files = written.files
+    let total = written.bytes
+    let start = if req.export_mode == SkillOnly {
+        "SKILL.md"
+    } else {
+        "INDEX.md"
+    }
     if !req.json {
         return Ok(render.Output(
             status: 0,
-            out: "dumped \(files) files (\(written) bytes) for \(m.tag) to \(dest)\n",
+            out: "Exported \(m.tag) to \(dest)/\(start) (\(total) bytes, \(files) files)\n",
             err: "",
         ))
     }
-    let result = "{\"destination\":\(std.json.quote(dest)),\"release\":\(std.json.quote(m.tag)),\"commit\":\(std.json.quote(m.commit)),\"files_written\":\(files),\"bytes_written\":\(written),\"sections\":\(sections)}"
+    let result = "{\"destination\":\(std.json.quote(dest)),\"start\":\(std.json.quote(start)),\"release\":\(std.json.quote(m.tag)),\"commit\":\(docs_commit(m.commit)),\"files_written\":\(files),\"bytes_written\":\(total),\"sections\":\(sections)}"
     Ok(render.finished(req.command, "execute", "Dumped", "committed", result, [], "[]"))
 }
 
@@ -1546,19 +1947,11 @@ fn docs_anchor_text(anchors: List[String]) -> String {
     take out
 }
 
-type DocsCorpus {
-    records: List[docs_query.Record],
-    builtin: u64,
-    overlay: docs_overlay.Overlay,
-}
-
-// The built-in documents first, then what the current package adds; a built-in ID wins.
-fn docs_corpus(index: DocsWireIndex, take overlay: docs_overlay.Overlay) -> DocsCorpus {
-    let mut records = clone(index.records)
-    for e in overlay.entries {
-        list.push(mut records, clone(e.record))
+fn docs_selector(id: String, anchor: Option[String]) -> String {
+    if let Some(a) = anchor {
+        return "\(id)#\(a)"
     }
-    DocsCorpus(records: take records, builtin: list.len(index.records), overlay: take overlay)
+    clone(id)
 }
 
 fn docs_warnings(overlay: docs_overlay.Overlay) -> List[render.Diagnostic] {
@@ -1582,7 +1975,7 @@ fn docs_notes(diagnostics: List[render.Diagnostic], suggested: List[String]) -> 
         string.push(mut out, "did you mean:\n")
     }
     for id in suggested {
-        string.push(mut out, "  hirsel docs show \(id)\n")
+        string.push(mut out, "  hirsel docs show \(startup_cmds.shell_word(id))\n")
     }
     take out
 }
@@ -1654,69 +2047,103 @@ fn docs_origin(library: DocsLibrary, scope: Option[docs_overlay.Scope]) -> Strin
 }
 
 fn docs_search(
-    library: DocsLibrary,
+    mut library: DocsLibrary,
     req: DocsRequest,
     overlay: scoped fn() -> docs_overlay.Overlay,
 ) -> Result[render.Output, DocsFail] {
-    let index = view library.index
     let trimmed = docs_query.trim(req.operand)
     if string.is_empty(trimmed) {
         return Error(docs_invalid("search query must not be empty"))
     }
-    let corpus = docs_corpus(index, overlay())
-    let hits = docs_query.rank(corpus.records, docs_query.lower(trimmed), req.section)
+    let builtin = list.len(library.index.records)
+    let extra = match req.section {
+        Some(section) => if section == "local" || section == "dep" {
+            overlay()
+        } else {
+            docs_overlay.empty()
+        },
+        None => overlay(),
+    }
+    // Append only the small overlay. The kit index can be several MiB.
+    for e in extra.entries {
+        list.push(mut library.index.records, clone(e.record))
+    }
+    let index = view library.index
+    let hits = docs_query.rank(index.records, docs_query.lower(trimmed), req.section)
     let shown = order.min(req.limit, list.len(hits))
     let mut rows = ""
     let mut human = ""
+    let mut next = "[]"
     for i in 0u64 .. shown {
         let h = view hits[i]
-        let r = view corpus.records[h.index]
-        let scope = if h.index < corpus.builtin {
+        let r = view index.records[h.index]
+        let scope = if h.index < builtin {
             None
         } else {
-            Some(clone(corpus.overlay.entries[h.index - corpus.builtin].scope))
+            Some(clone(extra.entries[h.index - builtin].scope))
         }
-        if i > 0 {
-            string.push(mut rows, ",")
+        let selector = docs_selector(r.id, h.anchor)
+        let summary = option.unwrap_or(clone(h.excerpt), clone(r.summary))
+        if i == 0 {
+            let action = render.argv_action(
+                ["hirsel", "docs", "show", clone(selector), "--brief"],
+                Some("preview the best match"),
+            )
+            next = "[\(action)]"
         }
-        string.push(
-            mut rows, "{\"id\":\(std.json.quote(r.id)),\"section\":\(std.json.quote(r.section)),\"kind\":\(std.json.quote(r.kind)),\"title\":\(std.json.quote(r.title)),\"summary\":\(std.json.quote(r.summary)),\"source_path\":\(std.json.quote(r.source_path))",
-        )
-        string.push(mut human, r.id)
-        if let Some(a) = h.anchor {
-            string.push(mut rows, ",\"matched_anchor\":\(std.json.quote(a))")
-            string.push(mut human, "#\(a)")
+        if req.json {
+            if i > 0 {
+                string.push(mut rows, ",")
+            }
+            string.push(
+                mut rows, "{\"id\":\(std.json.quote(r.id)),\"selector\":\(std.json.quote(selector)),\"section\":\(std.json.quote(r.section)),\"kind\":\(std.json.quote(r.kind)),\"title\":\(std.json.quote(r.title)),\"summary\":\(std.json.quote(summary)),\"source_path\":\(std.json.quote(r.source_path))",
+            )
+            if let Some(a) = h.anchor {
+                string.push(mut rows, ",\"matched_anchor\":\(std.json.quote(a))")
+            }
+            if let Some(from) = scope {
+                string.push(mut rows, ",\"package\":\(std.json.quote(from.package))")
+            }
+            if let Some(signature) = r.signature {
+                string.push(mut rows, ",\"signature\":\(std.json.quote(signature))")
+            }
+            string.push(
+                mut rows, ",\"origin\":\(docs_origin(library, scope)),\"score\":\(h.score)}",
+            )
+        } else {
+            let label = match scope {
+                Some(from) => docs_overlay.label(from),
+                None => "built-in",
+            }
+            let detail = match r.signature {
+                Some(s) => docs_query.clip(s, 220),
+                None => clone(summary),
+            }
+            string.push(
+                mut human, "\(selector)\t\(r.kind)\t\(label)\t\(r.title) \u{2014} \(detail)\n",
+            )
         }
-        let mut label = "built-in"
-        if let Some(from) = scope {
-            string.push(mut rows, ",\"package\":\(std.json.quote(from.package))")
-            label = docs_overlay.label(from)
-        }
-        if let Some(signature) = r.signature {
-            string.push(mut rows, ",\"signature\":\(std.json.quote(signature))")
-        }
-        string.push(mut rows, ",\"origin\":\(docs_origin(library, scope)),\"score\":\(h.score)}")
-        string.push(mut human, "\t\(r.kind)\t\(label)\t\(r.title) \u{2014} \(r.summary)\n")
     }
     let mut suggested: List[String] = []
     if shown == 0 {
         human = "no matches for `\(trimmed)`\n"
-        suggested = docs_query.suggest(corpus.records, trimmed)
+        suggested = docs_query.suggest(index.records, trimmed, req.section)
+        next = docs_next(suggested)
+    } else if !req.json {
+        let first = docs_selector(hits[0].id, hits[0].anchor)
+        if shown < list.len(hits) {
+            string.push(
+                mut human, "\(shown) of \(list.len(hits)) matches. Use --limit N for more.\n",
+            )
+        }
+        string.push(mut human, "hirsel docs show \(startup_cmds.shell_word(first)) --brief\n")
     }
-    let warnings = docs_warnings(corpus.overlay)
+    let warnings = docs_warnings(extra)
     if !req.json {
         return Ok(render.Output(status: 0, out: take human, err: docs_notes(warnings, suggested)))
     }
     let result = "{\"query\":\(std.json.quote(trimmed)),\"release\":\(std.json.quote(index.release)),\"commit\":\(docs_commit(index.commit)),\"total_matches\":\(list.len(hits)),\"hits\":[\(rows)]}"
-    Ok(render.finished(
-        req.command,
-        "read",
-        "Observed",
-        "none",
-        result,
-        warnings,
-        docs_next(suggested),
-    ))
+    Ok(render.finished(req.command, "read", "Observed", "none", result, warnings, next))
 }
 
 type DocsPage {
@@ -1756,9 +2183,9 @@ fn docs_find(
             "document `\(id)` is in index.zst but missing from section \(r.section)",
         ))
     }
-    let corpus = docs_corpus(index, overlay())
-    let warnings = docs_warnings(corpus.overlay)
-    for e in corpus.overlay.entries {
+    let extra = overlay()
+    let warnings = docs_warnings(extra)
+    for e in extra.entries {
         if e.record.id == id {
             let doc = DocsWireDoc(
                 id: clone(id),
@@ -1774,17 +2201,62 @@ fn docs_find(
     }
     let mut fail = docs_fail("invalid_input", Class(Negative()), "unknown documentation ID `\(id)`")
     fail.diagnostics = take warnings
-    fail.suggested = docs_query.suggest(corpus.records, id)
+    fail.suggested = docs_query.suggest(index.records, id, None)
+    if !list.is_empty(extra.entries) {
+        let mut local: List[docs_query.Record] = []
+        for entry in extra.entries {
+            list.push(mut local, clone(entry.record))
+        }
+        for candidate in docs_query.suggest(local, id, None) {
+            if list.len(fail.suggested) < 5 {
+                list.push(mut fail.suggested, clone(candidate))
+            }
+        }
+    }
     Error(take fail)
 }
 
-fn docs_show(
-    library: DocsLibrary,
-    req: DocsRequest,
-    overlay: scoped fn() -> docs_overlay.Overlay,
-) -> Result[render.Output, DocsFail] {
-    let selector = docs_query.trim(req.operand)
-    let (id, anchor) = match diag.doc_selector(selector) {
+fn docs_alias(title: String, kind: String, written: String, suffix: String) -> bool {
+    if kind == "rule" {
+        return title == written
+    }
+    string.contains(written, ".")
+        && (
+            (kind == "symbol" && string.ends_with(title, suffix))
+                || (title == written && (kind == "symbol" || kind == "guide"))
+        )
+}
+
+// Keep short names exact and case sensitive. A bare module.name never
+// silently picks one of two packages exporting the same declaration.
+fn docs_resolve(records: List[docs_query.Record], written: String) -> Result[String, DocsFail] {
+    if string.contains(written, "/") {
+        return Ok(clone(written))
+    }
+    let guide = "guide/\(written)"
+    let suffix = ".\(written)"
+    let mut choices: List[String] = []
+    for r in records {
+        if r.id == written || r.id == guide {
+            return Ok(clone(r.id))
+        }
+        if docs_alias(r.title, r.kind, written, suffix) {
+            list.push(mut choices, clone(r.id))
+        }
+    }
+    if list.len(choices) > 1 {
+        let mut fail = docs_fail(
+            "invalid_input",
+            Class(Negative()), "ambiguous documentation name `\(written)`. Use a full ID.",
+        )
+        fail.suggested = take choices
+        return Error(take fail)
+    }
+    Ok(option.unwrap_or(list.pop(mut choices), clone(written)))
+}
+
+fn docs_parts(selector: String) -> (String, Option[String]) {
+    match diag.doc_selector(selector) {
         Some(take found) => take found,
         None => match string.split_once(selector, "#") {
             Some((i, a)) => (
@@ -1798,52 +2270,116 @@ fn docs_show(
             None => (clone(selector), None),
         },
     }
-    if string.is_empty(id) {
+}
+
+fn docs_show(
+    library: DocsLibrary,
+    req: DocsRequest,
+    overlay: scoped fn() -> docs_overlay.Overlay,
+) -> Result[render.Output, DocsFail] {
+    let (written, anchor) = docs_parts(docs_query.trim(req.operand))
+    if string.is_empty(written) {
         return Error(docs_invalid("document ID must not be empty"))
     }
     let index = view library.index
+    let id = docs_resolve(index.records, written)?
     let page = docs_find(library, id, overlay)?
     let doc = view page.doc
-    let headings = option.unwrap_or(clone(doc.headings), [])
+    let heads = option.unwrap_or(clone(doc.headings), [])
     let mut title = clone(doc.title)
-    let mut text = clone(doc.text)
+    let mut text = ""
     if let Some(a) = anchor {
-        let Some((take heading, take part)) = diag.doc_section(doc.text, headings, a) else {
-            let anchors = diag.doc_anchors(headings)
+        let Some((take heading, take part)) = diag.doc_section(doc.text, heads, a) else {
+            let anchors = diag.doc_anchors(heads)
             let mut message = ir.cat4("unknown anchor `#", a, "` in `", id)
-            string.push(mut message, "`; valid anchors: ")
-            string.push(mut message, docs_anchor_text(clone(anchors)))
+            string.push(
+                mut message, "`. Use hirsel docs show \(startup_cmds.shell_word(id)) --outline",
+            )
+            if !list.is_empty(anchors) {
+                string.push(
+                    mut message, "\nTry \(docs_anchor_text(list.slice(anchors, 0, order.min(list.len(anchors), 5))))",
+                )
+            }
             let mut fail = docs_fail("invalid_input", Class(Negative()), message)
             fail.available_anchors = Some(anchors)
             return Error(take fail)
         }
         title = take heading
         text = take part
+    } else if req.view_mode != Outline {
+        text = clone(doc.text)
     }
+    let target = docs_selector(id, anchor)
+    let all = docs_query.selection(heads, anchor)
+    let headings = if req.view_mode == Brief {
+        docs_query.children(all)
+    } else {
+        clone(all)
+    }
+    let size = string.byte_len(text)
+    if req.view_mode == Outline {
+        text = ""
+    } else if req.view_mode == Brief {
+        text = docs_query.preview(text)
+    }
+    let truncated = req.view_mode == Outline || size > string.byte_len(text)
+    let deeper = req.view_mode == Brief && list.len(all) > list.len(headings) + 1
     if !req.json {
         let head = match page.scope {
             Some(scope) => "\(docs_overlay.banner(scope))\n\n",
             None => "",
         }
-        let tail = if string.ends_with(text, "\n") {
-            ""
-        } else {
-            "\n"
+        let mut out = "\(head)\(text)"
+        if !string.is_empty(out) && !string.ends_with(out, "\n") {
+            string.push(mut out, "\n")
         }
-        return Ok(render.Output(
-            status: 0,
-            out: "\(head)\(text)\(tail)",
-            err: docs_notes(page.warnings, []),
-        ))
+        if req.view_mode == Outline || (req.view_mode == Brief && truncated) {
+            for h in headings {
+                string.push(mut out, "\(id)#\(h.anchor)")
+                if req.view_mode == Outline {
+                    string.push(mut out, "\t\(h.title)")
+                }
+                string.push(mut out, "\n")
+            }
+        }
+        if truncated {
+            let word = startup_cmds.shell_word(target)
+            if deeper {
+                string.push(mut out, "\nAll headings   hirsel docs show \(word) --outline\n")
+            }
+            string.push(mut out, "Full text      hirsel docs show \(word)\n")
+        }
+        return Ok(render.Output(status: 0, out: take out, err: docs_notes(page.warnings, [])))
     }
-    let mut result = "{\"id\":\(std.json.quote(doc.id))"
+    let mut result = "{\"id\":\(std.json.quote(doc.id)),\"selector\":\(std.json.quote(target)),\"commit\":\(docs_commit(index.commit)),\"truncated\":\(truncated),\"heading_count\":\(list.len(all))"
     if let Some(a) = anchor {
         string.push(mut result, ",\"anchor\":\(std.json.quote(a))")
     }
     string.push(
         mut result, ",\"title\":\(std.json.quote(title)),\"kind\":\(std.json.quote(doc.kind)),\"source_path\":\(std.json.quote(doc.source_path)),\"release\":\(std.json.quote(index.release)),\"origin\":\(docs_origin(library, page.scope)),\"headings\":\(docs_heading_list(headings)),\"text\":\(std.json.quote(text))}",
     )
-    Ok(render.finished(req.command, "read", "Observed", "none", result, page.warnings, "[]"))
+    let mut next = "["
+    if truncated {
+        string.push(
+            mut next,
+            render.argv_action(
+                ["hirsel", "docs", "show", clone(target)],
+                Some("read the full selection"),
+            ),
+        )
+        if deeper {
+            string.push(mut next, ",")
+            string.push(
+                mut next,
+                render.argv_action(
+                    ["hirsel", "docs", "show", clone(target), "--outline"],
+                    Some("browse all headings"),
+                ),
+            )
+        }
+    }
+    string.push(mut next, "]")
+    Ok(render.finished(req.command, "read", "Observed", "none", result, page.warnings, next))
 }
 
 /// Answers one `docs` command from `place`. `overlay` reads the current package only for a
@@ -1855,9 +2391,9 @@ pub fn serve_docs(
     overlay: scoped fn() -> docs_overlay.Overlay,
 ) -> render.Output {
     let answer = scoped fn() -> Result[render.Output, DocsFail] {
-        let library = docs_library(place, req)?
+        let mut library = docs_library(place, req)?
         if req.command == "docs search" {
-            return docs_search(library, req, overlay)
+            return docs_search(mut library, req, overlay)
         }
         if req.command == "docs show" {
             return docs_show(library, req, overlay)

@@ -140,7 +140,8 @@ Opaque scoped types can grant [permission for one call](COOKBOOK.md#8-authorizat
 
 ## 5. Views, `mut` and `take`
 
-A parameter's mode states what the callee gets, and the call site repeats it:
+An unmarked list parameter reads a view. An unmarked number is copied.
+Use `mut` for exclusive access during the call and `take` to transfer ownership.
 
 ```hirsel
 fn len(xs: List[u64]) -> u64 { list.len(xs) }             // a view, for the call
@@ -155,9 +156,8 @@ fn add(mut xs: List[u64]) {}
 fn g(mut xs: List[u64]) { add(xs) } // refused: OWN-7, needs mut xs
 ```
 
-Use `take` to move from a place. Pass fresh values bare. A parameter
-`bytes n: u64` takes `bytes e` at the call site; `steps` takes `steps e`. A read-only view prevents
-writes to its place until the last use that can still be reached.
+Pass fresh values bare. Repeat `bytes` and `steps` at calls. A view prevents
+writes through its last reachable use. Here, save the length before clearing.
 
 ```hirsel
 type Inbox { items: List[String] }
@@ -282,11 +282,10 @@ Fixed-size values and deterministic budgets avoid heap traffic on hot paths:
 
 ## 8. Capabilities, suspension, and units
 
-Files, directories, network, clocks, randomness, standard streams, environment variables,
-secrets, credentials, foreign interfaces, child processes (`Exec`), and tasks are reached
-only through capability parameters (full list in [capabilities](spec/capabilities.md)).
-A function holds exactly the authority it is passed, and no constant holds any. `main`'s
-parameters are granted at launch with `--grant` and `--dir`, or listed in
+Access files, clocks, network and other effects through explicit
+[capabilities](spec/capabilities.md). Pass `host.read_only(d)` to give a helper
+read access while keeping your writable `Dir`. Grant `main`'s parameters
+with `--grant` and `--dir` at launch or list them in
 [`Program.grants`](spec/hdata.md#program) in `hirsel.hdata`, for example
 `program: Some(Program(grants: Some([Clock])))`.
 `Args` comes from arguments after `--` and needs no grant flag.
@@ -298,8 +297,11 @@ fn stamp(c: Clock) -> u64 nowait { host.mono_ns(c) }
 fn stamp() -> u64 { host.mono_ns() }                      // refused: CAP-1, missing Clock argument
 ```
 
-The compiler infers suspension. `nowait` forbids waiting in a function or callback.
-Waits may observe cancellation. Tasks share nothing. `task.spawn` runs a worker with `send`
+The compiler infers suspension. A callback of type `fn() -> u64` may wait.
+Require `fn() -> u64 nowait` to forbid it. Allocation is separate. Even a
+`nowait` call can grow a list. For `noalloc`, [reserve first and handle a full list](COOKBOOK.md#append-without-allocating).
+
+Waits may observe cancellation. `task.spawn` runs a worker with `send`
 inputs, and `task.cancel_join` cancels and joins it. Use `task.spawn_unit` with
 `cross` payloads for isolated work, and `Shared[T]` (`T: shareable + cross`) for
 immutable values between units:
@@ -311,14 +313,6 @@ immutable values between units:
 | Whole plain TCP `Socket` / `Listener` and whole `UdpSocket` | Movable across units |
 | `ReadHalf` / `WriteHalf`, TLS, or virtual `Net` (`provide.net`) sockets/listeners | Refused with `UnitSocket` ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
 
-### Web UIs and live updates
-
-Default web UI: a **Place** (`/hirsel` WS) serving plain HTML/CSS/ESM via
-`hirsel.ai/assets` (`sdk: true`) and `hirsel sdk ts . -o web/dist/sdk/main --browser-only`
-(`hirsel dev` refreshes outputs declared with `app.sdk`) — no npm/Vite, React/Svelte, Datastar, or REST polling.
-For non-Place HTTP only: `std.sse` / `std.websocket`, plus `std.http.origin_matches` or
-`std.http_origin` (`SameSite=Lax` is not enough). [Live recipes](COOKBOOK.md#live-updates-from-store).
-
 ```hirsel
 fn unit_len(take xs: List[u64]) -> u64 { list.len(xs) }
 
@@ -329,13 +323,13 @@ fn run_helper(tasks: Tasks, take xs: List[u64]) -> Result[Task[u64], (Capacity, 
 
 ## 9. Tests and packages
 
-A `@test` function takes only capabilities and returns `Result[(), E]`.
-Each test runs in its own process and has its own grants.
+A `@test` function takes only capabilities and returns `()` or `Result[(), E]`.
+Each test has its own grants.
 
 ```hirsel
 fn twice(n: u64) -> u64 { n + n }
 @test
-fn doubles() -> Result[(), ()] { assert(twice(21) == 42); Ok(()) }
+fn doubles() { assert(twice(21) == 42) }
 @test
 fn greets(out: Stdout) -> Result[(), WriteError] { stdout.write(out, "hi\n") }
 ```
@@ -370,7 +364,8 @@ hirsel check --json # diagnostics
 hirsel explain OWN-7 # rule help
 hirsel fix # safe fixes
 hirsel fmt . # format
-hirsel test --all # with the grants tests.grants declares
+hirsel test --list
+hirsel test --exact local/app@1/tests/test_twice
 hirsel run # prints Hello, Hirsel!
 hirsel build --release --set build.root_limit=1048576 -o program # native binary
 ```
@@ -380,14 +375,18 @@ for options and `hirsel eval <expr>` for a pure expression. [CLI reference](spec
 
 ### Find an existing operation
 
-Run `hirsel explain index` for the task map, `hirsel docs search "<topic>"` and
-`hirsel docs show <ID>` for installed guides and rules, `hirsel inspect --std --filter <text>`
-(or `--core`) for signatures, and `hirsel search <query> --registry` / `hirsel info <target>`
-for registry packages. [Capability map](../core/std/CAPABILITIES.md).
+Search locally with `hirsel search json --local` and read the signature with
+`hirsel inspect --std --module json --interface --filter "fn parse("`.
+See `hirsel explain index` for packages and the [capability map](../core/std/CAPABILITIES.md).
 
 ### Places
 
-Default web backend: durable `store` state, typed entries, and live `/hirsel` WS queries,
-feeds, and rooms with plain HTML/CSS/ESM. `hirsel new notes --place` scaffolds one;
-`hirsel dev` serves it and refreshes the SDK declared in `app.hirsel`. Declare deployment there too.
+`hirsel new notes --place` creates a Place with durable Store state and typed
+calls. Run `hirsel dev` in `notes/` to serve it and refresh the browser SDK.
+
+### Web UIs and live updates
+
+Subscribe over `/hirsel` for live queries, feeds and rooms.
+See [live recipes](COOKBOOK.md#live-updates-from-store) for raw HTTP alternatives.
+
 [Places](PLACES.md) · [First day](FIRST-DAY.md) · [Cookbook](COOKBOOK.md)

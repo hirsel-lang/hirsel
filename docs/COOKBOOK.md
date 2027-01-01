@@ -1,8 +1,8 @@
 # Hirsel cookbook
 
 Checked recipes for the programs and libraries introduced in the [Primer](PRIMER.md).
-Read this guide for your installed version with `hirsel docs show guide/cookbook`
-or `hirsel explain cookbook`. Use `hirsel inspect --std --interface` to check signatures.
+Pick a recipe with `hirsel docs show guide/cookbook --brief` and open its ID,
+for example `hirsel docs show guide/cookbook#9-testing`.
 
 ## 1. CLI configuration with `Args` and `Env`
 
@@ -57,8 +57,9 @@ APP_PORT=9000 hirsel run --grant 'Env=APP_HOST,APP_PORT' --grant Stdout -- in.cs
 
 ## 2. Files, confined directories, and bounded reads
 
-Every filesystem operation goes through a `Dir` capability granted with `--dir`. Use
-`std.dir.narrow` to attenuate authority to a subdirectory before handing it to helper code.
+Grant a directory with `--dir PATH` or `--grant ReadOnlyDir=PATH`.
+Use `std.dir.narrow` to restrict access to a subdirectory and `host.read_only(d)`
+to pass a helper read-only access.
 To cap untrusted file sizes before decoding, read with `std.file.read_string_bounded`
 (`std.file.read_string` grows to EOF). It checks the byte limit before decoding, returns
 `TooLarge(limit)` or `ReadError(NotUtf8)`, and on any error leaves the output string as it
@@ -331,11 +332,9 @@ hirsel run --grant Clock --grant Tasks --grant Stderr --grant 'Net=Listen 127.0.
 
 ### Live updates from Store
 
-For web applications, Hirsel's canonical default is a **Place** (`/hirsel` WebSocket) serving
-plain `index.html`, `app.css`, and `app.js` alongside the generated browser ESM + `.d.ts`
-contract (`hirsel.ai/assets` with `sdk: true`). Do **not** reach for ad-hoc REST polling,
-React/Svelte/npm/Vite bundlers, or Datastar: one Place binary serves both the live protocol
-and the static UI with zero npm and zero build step.
+One Place can serve both the `/hirsel` WebSocket and the static UI.
+Serve `index.html`, `app.css` and `app.js` alongside the generated browser
+SDK using `hirsel.ai/assets` with `sdk: true`.
 
 Generate the browser-only ESM + `.d.ts` tree (or declare `app.sdk(place, "ts", "web/dist/sdk/main")` for `hirsel dev`):
 
@@ -825,15 +824,17 @@ fn read_count(c: Clock, read: fn(Clock) -> u64) -> u64 { read(c) }
 
 fn starting_count(c: Clock) -> u64 nowait { read_count(c, initial_count) }
 fn delayed_count(c: Clock) -> u64 { read_count(c, after_tick) }
-```
 
-To require every implementation to return without waiting, put `nowait` on the
-callback type. The compiler checks that bound when the callback is passed.
-
-```hirsel
+// Every callback passed to sample must return without waiting.
 fn sample(c: Clock, read: fn(Clock) -> u64 nowait) -> u64 nowait { read(c) }
 fn current(c: Clock) -> u64 { sample(c, fn(q: Clock) -> u64 { host.mono_ns(q) }) }
 ```
+
+Passing `after_tick` to `sample` would fail the callback's `nowait` bound.
+Compare `hirsel inspect --ownership starting_count` and
+`hirsel inspect --ownership delayed_count`. Only the latter shows a wait.
+Omit `nowait` to allow waiting. Allocation has
+a [separate bound](#append-without-allocating).
 
 ## 6. Deterministic `sim` clock/network testing and property laws
 
@@ -930,10 +931,13 @@ fn addition_commutes(a: u64, b: u64) -> bool {
 }
 ```
 
-For the simulation recipe, include `Tasks` and `Env(["HIRSEL_TEST_SIM_SEED"])` in `tests`'s `grants`, then run `hirsel test --all --sim --seeds 100`.
+Save the recipe as `tests/tests.hirsel` in a new app. Set `tests.grants` to
+`[Tasks, Env(["HIRSEL_TEST_SIM_SEED"])]`. Run one seed, sweep ten, then run
+the property laws separately.
 
 ```sh
-hirsel test --all --sim --seeds 10 --filter simulated_network_round_trip
+hirsel test --exact local/app@1/tests/simulated_network_round_trip --sim --seed 7
+hirsel test --exact local/app@1/tests/simulated_network_round_trip --sim --seeds 10
 hirsel test --all --laws
 ```
 
@@ -968,7 +972,37 @@ fn wakes_at_the_deadline(tasks: Tasks) -> Result[(), ()] {
 
 Save this as `tests/tests.hirsel` in the package from `hirsel new`, add `Tasks` to `tests`'s
 `grants` in `hirsel.hdata`, and run `hirsel test --all`. The test creates its own `Clock` with `provide.clock`.
+
 ## 7. High-throughput loops: `Inline[T, N]`, `Simd[T, N]`, `bytes[T]`, and `bound steps`
+
+### Append without allocating
+
+A call can be `nowait` and still allocate. For example, `list.push` can grow a
+full list. To make allocation a compile-time error inside `append`, declare
+`noalloc` and reserve space in the caller. `list.append_within` copies the whole
+input or returns `false` and leaves the destination unchanged.
+
+```hirsel
+fn append(mut dst: Bytes, src: Bytes) -> bool nowait noalloc {
+    list.append_within(mut dst, src)
+}
+
+@test
+fn bounded_append() {
+    let mut buf: Bytes = list.with_capacity(3)
+    assert(append(mut buf, b"ab"))
+    assert(!append(mut buf, b"cd"))
+    assert(buf == b"ab")
+    assert(append(mut buf, b"c"))
+    assert(buf == b"abc")
+}
+```
+
+Save this as `tests/tests.hirsel` in a new app and run
+`hirsel test --exact local/app@1/tests/bounded_append`. In a writer, propagate
+the full-buffer result or flush before retrying. Reject an input larger than
+the entire buffer to avoid retrying forever. For other bounded operations use
+`hirsel inspect --core --module list --interface --filter within`.
 
 ### Index bytes and iterate up to a typed endpoint
 
@@ -1122,33 +1156,41 @@ fn work(n: u64) -> u64 {
 
 pub fn main(out: Stdout) -> Result[(), WriteError] {
     let mut line = string.new()
-    string.push(mut line, "\(work(5_000_000))")
+    string.push(mut line, "\(work(500_000_000))")
     string.push(mut line, "\n")
     stdout.write(out, line)
 }
 ```
 
-Capture two runs and query them:
+Start with one CPU capture. Use a new output path for each run.
 
 ```sh
-hirsel prof run . --pmu cycles,branch-misses --out run1.hprof
-hirsel prof run . --pmu cycles,branch-misses --out run2.hprof
-hirsel prof top run1.hprof --limit 10
-hirsel prof annotate run1.hprof local/app@1/main/work
-hirsel prof annotate run1.hprof local/app@1/main/work --code
-hirsel prof costs run1.hprof
-hirsel prof callers run1.hprof local/app@1/main/work
-hirsel prof diff run1.hprof run2.hprof
+hirsel prof run . --out cpu.hprof
+hirsel prof top cpu.hprof --limit 10
 ```
 
-`top` names each row by its definition path, or by `file:line` for inlined code, and ranks by
-`self_total`, the sampled event periods. Read `verdict` and `warnings` first: `degraded` means
-samples were lost or stacks failed to unwind, so trust the ranking but not small differences.
+Read `quality.verdict`, `quality.warnings` and `result.coverage.ranking`.
+If the ranking is withheld, read the reason. For too few samples, run more
+iterations. Check the warnings before comparing small differences. When shown,
+rows name a definition or an inlined source location and rank by `self_total`,
+the sampled event periods.
+
+To inspect the loop or compare a second capture of the same workload, run
+
+```sh
+hirsel prof annotate cpu.hprof local/app@1/main/work
+hirsel prof annotate cpu.hprof local/app@1/main/work --code
+hirsel prof costs cpu.hprof
+hirsel prof callers cpu.hprof local/app@1/main/work
+hirsel prof run . --out next.hprof
+hirsel prof diff cpu.hprof next.hprof
+```
+
 `annotate --code` shows the final machine instructions beside their source lines, each with the
 samples taken at its own address.
 `costs` lists the expressions that copy, allocate or call, with the reason for each. It marks
 the ones the program could avoid (see [source costs](spec/profiling.md#source-costs)).
-`--out` refuses an existing file, so give each capture a fresh path.
+For additional hardware counters, see [CPU profiles](spec/cli-tools.md#cpu-profiles).
 
 ## 8. Authorization with proofs
 
@@ -1358,9 +1400,24 @@ type Cache { g: Option[OnDoc] }                        // refused: OWN-19, a pro
 
 ## 9. Testing
 
-A test is a `@test` function that returns `Result[(), E]` ([Primer §9](PRIMER.md#9-tests-and-packages)).
-Check a value with core `assert(cond)`: it returns when `cond` holds and otherwise fails the
-test with `Fail("assert")` at its site. Compare whole values with `==` instead of writing a
+A `@test` function returns `()` or `Result[(), E]`. It can take capabilities.
+Declare them in `tests.grants` or the test's own configuration, independently
+of program grants ([Primer §9](PRIMER.md#9-tests-and-packages)).
+
+Copy the full definition from `hirsel test --list` to run a single test.
+In an unchanged `hirsel new hello` application, run these from `hello/`.
+
+```sh
+hirsel test --list
+hirsel test --exact local/app@1/tests/test_twice --json
+hirsel test --exact local/app@1/tests/test_twice --sim --seed 7
+```
+
+The definition uses the package name in `hirsel.hdata`, the module and the
+function. Check `result.tests` in JSON for the selected name and whether the
+result was executed or cached. A seed alone adds no simulated faults.
+
+Core `assert(cond)` fails the test with `Fail("assert")` when `cond` is false. Compare whole values with `==` instead of writing a
 `check`/`expect` helper or `if a != b { fail("label") }`. `==` is structural on every `key`
 type ([SEM-7](spec/semantics.md#sem-7-equality-and-order)): `String`, `Bytes`, `List`,
 `Inline`, tuples, `Option`, `Result`, and your own types once they declare `key`. Write

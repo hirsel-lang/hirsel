@@ -1,69 +1,74 @@
 # Hirsel task map
 
-Find a guide, library or command. Run `hirsel explain index` for this map. With the docs bundle, use `hirsel docs search "hot reload"` and `hirsel docs show spec/cli#dev-loop`; offline, use `hirsel explain first-day`, `hirsel explain cookbook` and `hirsel inspect`.
+Run `hirsel explain index` for this map. Open any ID below offline, for example
+`hirsel docs show guide/primer#5-views-mut-and-take`. Browse a longer guide with
+`hirsel docs show guide/cookbook --brief` or search with `hirsel docs search "hot reload"`.
 
 ## Getting started
 
-- App or library: `hirsel new app` or `hirsel new app --lib`; in `app/`, run `hirsel check`, `hirsel test --all` and `hirsel run`. `guide/first-day`, `guide/packages#package-layout`
-- Place: `hirsel new notes --place`; run the printed `hirsel test` command and `hirsel dev`, then open the public HTTP address and sign in with `hirsel dev token`. `guide/places`
-- Language and examples: `hirsel docs show guide/primer` (`hirsel explain primer` offline), `guide/cookbook`.
-- Install, toolchains and status: `guide/faq`, `guide/building`, `hirsel help toolchain`, `guide/status`.
-- Coding agents: `guide/with-agents`, `hirsel explain --agent-bundle`.
-- Editor setup and Rust migration: `guide/editors`, `guide/porting-from-rust`.
+- First program? `hirsel new hello`, then in `hello/` run `hirsel check`, `hirsel test --all` and `hirsel run`. See `guide/first-day`, `guide/primer`.
+- Library? `hirsel new app --lib`. See `guide/packages#package-layout`.
+- Coding agent? Read the project's AGENTS.md and `guide/skill`. For worked tasks see `guide/with-agents`.
+- Know another language? Check `guide/traps` for common mistakes. See everyday signatures in `guide/essentials` or run `hirsel docs dump samples --examples` for small programs.
+- Installation, toolchains and editors — `guide/faq`, `hirsel help toolchain`, `guide/editors`, `guide/status`.
 
 ## Find docs, signatures and packages
 
-- Offline docs: `hirsel docs search "TOPIC"`, `hirsel docs show ID` or `ID#anchor`.
-- Flags: `hirsel help run` (`hirsel help run --json` for schema).
-- Signatures and std source: `hirsel inspect --std --module http --interface --filter response`, `hirsel inspect --core --interface --module list`, or by alias (`hirsel inspect store --interface`, `hirsel inspect runner --interface`), plus `toolchain/lsp/std@1/src`. `guide/capabilities`, `guide/std-api`
-- Errors: `hirsel check --json` gives rule IDs; `hirsel explain OWN-7`, `hirsel explain --list`, `hirsel fix`.
-- Registry: `hirsel search decimal --registry`, `hirsel info hirsel.ai/decimal@1`, `hirsel add`, `hirsel audit`. `guide/packages`, `spec/cli-tools#finding-libraries`
+- Does it exist? `hirsel search json --local` covers installed modules and locked packages. Read one declaration with `hirsel inspect --std --module json --interface --filter "fn parse("` or `hirsel inspect core.list.append_within --source`. See `guide/std-api`.
+- Need a dependency? `hirsel search decimal --registry`, `hirsel info hirsel.ai/decimal@1`, then `hirsel add PACKAGE@VERSION`. Inspect by alias with `hirsel inspect ALIAS --interface`. See `spec/cli-tools#finding-libraries`.
+- Which flags and JSON fields? `hirsel help run --json`. For a refusal use `hirsel check --json`, `hirsel explain OWN-7` and `hirsel fix --dry-run --json`.
+- One flag? Try `hirsel docs show command/test#exact` or `hirsel docs search -- "test --exact"`.
+
+## Reading and writing code
+
+- Why did a move or mutation fail? `hirsel inspect --ownership FN` and `guide/primer#5-views-mut-and-take`.
+- Can a callback wait? `guide/cookbook#let-the-callback-decide-whether-a-call-may-wait`.
+- How do I append without allocating? `guide/cookbook#append-without-allocating`.
+- How do I return an error? `guide/primer#6-errors-and-failures`.
 
 ## Capabilities, grants and permissions (abilities)
 
-- Effects are parameters: `--grant Stdout`, `--dir PATH`, or rules like `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. Tests get the grants that `tests.grants` in `hirsel.hdata` declares. `guide/first-day#read-a-file`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
-- Dependency authority: `hirsel audit`. `guide/packages#auditing-package-authority`
+- Why is a grant needed? `hirsel inspect --why-grant Stdout`. Pass capabilities as parameters. Narrow with `host.read_only(d)` or `net.narrow(n, rules)`. See `guide/capabilities`, `spec/capabilities#cap-4-entry-grants`.
+- A test lacks a grant? Check `tests.grants` and per-test overrides separately from program grants. See `guide/first-day#read-a-file`.
+- Dependency authority changed? `hirsel audit --since BASE` and `guide/packages#auditing-package-authority`.
 
 ## HTTP, web UIs, JSON, files and tasks
 
-- CLI args and env: `guide/cookbook#1-cli-configuration-with-args-and-env`
-- Files and dirs (`std.file`, `std.dir`): `guide/cookbook#2-files-confined-directories-and-bounded-reads`
-- Web UIs (default): use a **Place** (`/hirsel` WebSocket) serving plain HTML/CSS/ESM via `hirsel.ai/assets` (`sdk: true`) and `hirsel sdk ts . -o web/dist/sdk/main --browser-only` (refreshed by `hirsel dev` with `app.sdk`) — no npm/Vite/React/Svelte/Datastar or REST polling. `guide/places`, `guide/cookbook#live-updates-from-store`
-- Raw HTTP/JSON (`std.http`, `std.router`, `std.json`, `std.http_client`): `guide/cookbook#3-http-server-parameterized-router-and-json-responses`
-- Non-Place live refresh (`std.sse`, `std.websocket`) with `store.snapshot` + `store.changes` cursor: `guide/cookbook#live-updates-from-store`
-- Cross-origin guard: `std.http.origin_matches` or `std.http_origin` before POST, PUT, PATCH and DELETE: `guide/cookbook#refuse-cross-origin-state-changes`
-- Tasks and channels (`task`, `channel`): `guide/cookbook#5-task-fan-out-over-channels-and-isolated-units`, `spec/tasks`
+- Arguments and environment — `guide/cookbook#1-cli-configuration-with-args-and-env`.
+- Files and directories — `guide/cookbook#2-files-confined-directories-and-bounded-reads`.
+- HTTP and JSON — `guide/cookbook#3-http-server-parameterized-router-and-json-responses`, `guide/cookbook#refuse-cross-origin-state-changes`.
+- Live web UI with a Place or raw HTTP — `guide/cookbook#live-updates-from-store`.
+- Tasks and channels — `guide/cookbook#5-task-fan-out-over-channels-and-isolated-units`, `spec/tasks`.
 
 ## Store, Places and Runner
 
-- Store is the embedded transactional DB (`store.run`, tables, indexes). A Place is Hirsel's default web backend: owns one Store, pushes live queries/feeds/rooms over `/hirsel` WS, and serves HTML/CSS/ESM + browser SDK (`hirsel sdk ts --browser-only`). `guide/places`, `guide/place-store`, `guide/cookbook#4-store-typed-table-secondary-index-and-transactions`
-- Serve, edit and call a Place: `hirsel dev`, `hirsel call`. `guide/places#follow-a-write-into-the-live-view`
-- Specs: `guide/store-spec`, `guide/runner-spec`, `spec/app`
+- Build a Place with one Store, typed calls and live subscriptions. Run `hirsel new notes --place`, then `hirsel dev` in `notes/`. Open the printed public HTTP address and sign in with `hirsel dev token`. See `guide/places#follow-a-write-into-the-live-view`.
+- Add a table, index or transaction — `guide/cookbook#4-store-typed-table-secondary-index-and-transactions`, `guide/place-store`, `guide/store-spec`.
+- Check a single-host App with `hirsel inspect app.hirsel --json`. See `spec/app`, `guide/runner-spec`.
 
 ## Durable workflows and restart-safe work
 
-- Scheduled/retried jobs: `triggers.declare_tables`, `PlaceConfig.triggers`, `triggers.write` in the creating transaction; recurring jobs add `schedule.declare_tables` and `schedule.every`. `guide/places#add-a-room-or-a-scheduled-job`, `guide/runner-spec#12-1-lifecycle`
-- External effects: commit state and an outbox row together, wait for `store.durable`, then send with a stable idempotency key (at-least-once; receiver deduplicates, worker deletes after ack). `guide/place-store#transactions-isolation-and-boundaries`, `guide/fleet-and-scaling#why-hirsel-has-no-cross-place-2pc`
-- Idempotent retries: `guide/place-store#add-a-recovered-transaction`
-- Registry packages: `hirsel.ai/effect@1`, `hirsel.ai/coordination@1`, `hirsel.ai/inbox@1`. Inspect with `hirsel info hirsel.ai/effect@1` before `hirsel add`.
+- Schedule jobs in the creating transaction — `guide/places#add-a-room-or-a-scheduled-job`.
+- Send an external effect after a crash? Commit an outbox row with state, wait for `store.durable`, then send with a stable idempotency key. Deduplicate at the receiver. See `guide/place-store#transactions-isolation-and-boundaries` and `guide/place-store#add-a-recovered-transaction`.
 
 ## Testing and simulation
 
-- `hirsel test`, property tests (`std.prop`), model checking (`std.model`), seeded faults (`std.sim`, `hirsel test --all --sim`). `guide/testing-and-simulation`, `guide/laws`, `guide/cookbook#9-testing`
+- Run one test? Copy a full name from `hirsel test --list` into `hirsel test --exact NAME`. See `guide/cookbook#9-testing`.
+- Reproduce a simulated failure? Copy its repro command or use `hirsel test --exact NAME --sim --seed 7`. For properties, schedules and fault injection see `guide/testing-and-simulation`, `guide/laws`.
 
 ## Hot reload, debugging and profiling
 
-- Hot reload: `hirsel dev` rebuilds on save and keeps the Store; check edits with `hirsel dev wait`. `spec/cli#dev-loop`
-- Debugging: tests `spec/cli-tools#test-debugging`; record/replay `guide/recording`; panics `guide/building#symbolize-a-runtime-panic`; debug bundle `guide/debug-bundle`; coverage `guide/coverage`
-- Profiles: CPU `hirsel prof run . --out cpu.hprof`, `hirsel prof top cpu.hprof` (`guide/cookbook#find-the-hot-spot`, `spec/cli-tools#cpu-profiles`); memory `hirsel prof run . --mem --out mem.hprof`, `hirsel prof peak-mem mem.hprof` (`spec/profiling`).
+- Reload a Place on save with `hirsel dev`. Check the rebuild with `hirsel dev wait`. See `spec/cli#dev-loop`.
+- Debug a test or replay a run — `spec/cli-tools#test-debugging`, `guide/recording`, `guide/debug-bundle`, `guide/coverage`.
+- Find CPU costs with `hirsel prof run . --out cpu.hprof` and `hirsel prof top cpu.hprof`. See `guide/cookbook#find-the-hot-spot`.
+- Find memory peaks with `hirsel prof run . --mem --out mem.hprof` and `hirsel prof peak-mem mem.hprof`. See `spec/profiling`.
 
 ## Deploy and publish
 
-- Deploy a Place: `hirsel deploy` (`guide/deploy`, `guide/first-day#deploy-a-place`). Publish a library: `hirsel publish` (`guide/packages#enrolling-a-scope-and-publishing`). Many hosts: `guide/fleet-and-scaling`.
+- Deploy a Place — `guide/first-day#deploy-a-place`, `guide/deploy`. Multi-host placement, sharding and orchestration belong in userspace. See `guide/fleet-and-scaling`.
+- Publish a library — `guide/packages#enrolling-a-scope-and-publishing`.
 
 ## Reference
 
-- Specs: `spec/index`, CLI `spec/cli`. Design: `guide/why`. Store ops: [recovery runbook](ops/store-recovery-runbook.md).
-- Documentation style: `guide/style`.
-
-For contributors: [Way of working](agents/way-of-working.md) · [Concurrent lanes](hot-files.md).
+- Language and CLI — `spec/index`, `spec/cli`, `guide/why`. Documentation style — `guide/style`.
+- Contributors — [Building](building.md), [Way of working](agents/way-of-working.md), [Concurrent lanes](hot-files.md), [Store recovery](ops/store-recovery-runbook.md).

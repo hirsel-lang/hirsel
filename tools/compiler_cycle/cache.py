@@ -740,7 +740,7 @@ def _link_shells_with_seed(seed: Path, root: Path, *, compiler_kit: bool = False
         return link_shells(seed, root, compiler_kit=True) if compiler_kit else link_shells(seed, root)
     with _linker_work(root, "seed-shells") as work:
         tree = work / "tree"
-        for name in ("compiler", "core", "runtime", "tools", "docs"):
+        for name in ("compiler", "core", "runtime", "tools", "docs", "skills"):
             shutil.copytree(root / name, tree / name, symlinks=True)
         manifest = tree / "compiler/hirsel-source/hirsel.hdata"
         rows = manifest.read_text().splitlines(keepends=True)
