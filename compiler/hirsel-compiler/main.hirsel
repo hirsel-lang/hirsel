@@ -28,9 +28,14 @@ fn package_checks() -> PackageChecks {
     PackageChecks(current: None, production: check.production_checks())
 }
 
+// The first repeat still reads the member. It checks the full selection and
+// commits the read's replay counts and std references. Subsequent identical
+// reads leave that state in place and need only the declaration report.
+type SummaryInput = SelectedMember(check.MemberEntry) | ReplayedMember(String, bool)
+
 pub opaque type CheckSummary {
     digest: Bytes,
-    selected: Option[check.MemberEntry],
+    input: SummaryInput,
     revision: u64,
     diagnosis: check.RevisionDiagnosis
 }
@@ -341,10 +346,11 @@ fn source_request(
     mut parent: PackageChecks,
     mode: String,
     extra: List[String],
+    take verified: Option[VerifiedPackage],
     take raw: Bytes,
 ) -> Result[SourceRequest, (u8, String)] {
-    if !list.is_empty(extra) && extra[0] == "--package" {
-        return package_request(prior, mut next, mut parent, mode, extra, raw)
+    if let Some(take package) = take verified {
+        return package_request(prior, mut next, mut parent, mode, extra[1], raw, take package)
     }
     if mode == "test" {
         return Error((64, "test mode requires --package"))
@@ -652,17 +658,35 @@ fn package_entry(
     )
 }
 
+// Offsets index the original request. The two captures stay in that buffer.
+type VerifiedPackage {
+    after_shell: u64,
+    start: u64,
+    std_pin: Bytes,
+    sources_digest: Bytes,
+    shell: Option[ShellInput],
+    evidence_defs: List[String],
+    evidence_placed: bool,
+    release: bool,
+    x86_v3: bool,
+    allow_idle_return: bool,
+    list_only: bool,
+    filters: List[String],
+    exact: List[String],
+    fixtures: List[String]
+}
+
 // check|standalone --package MEMBER SHA256 [--std N SHA256] [--shell N --descriptor HEX]
 // Optional shell, optional std capture, then workspace capture. Each digest
 // binds a separate sequence of (path, data) pairs with u32 LE field lengths.
-fn package_request(
-    prior: check.SourceReads,
-    mut next: check.SourceReads,
-    mut parent: PackageChecks,
+fn verify_package(
     mode: String,
     extra: List[String],
     raw: Bytes,
-) -> Result[SourceRequest, (u8, String)] {
+) -> Result[Option[VerifiedPackage], (u8, String)] {
+    if list.is_empty(extra) || extra[0] != "--package" {
+        return Ok(None)
+    }
     if list.len(extra) < 3 || list.len(raw) > MAX_REQUEST_BYTES {
         return Error((64, "expected member and capture digest within request limit"))
     }
@@ -751,29 +775,65 @@ fn package_request(
     if standalone.sha256_bytes(capture) != pin {
         return Error((65, "capture digest mismatch"))
     }
-    let std_bytes = ir.slice_list(raw, after_shell, start)
     let sources_digest: Bytes = if mode == "check" || !list.is_empty(evidence_defs) {
         package_sources_digest(extra[1], std_pin, pin)
     } else {
         ir.empty_list()
     }
+    Ok(Some(VerifiedPackage(
+        after_shell: after_shell,
+        start: start,
+        std_pin: take std_pin,
+        sources_digest: take sources_digest,
+        shell: take shell,
+        evidence_defs: take evidence_defs,
+        evidence_placed: evidence_placed,
+        release: release,
+        x86_v3: x86_v3,
+        allow_idle_return: allow_idle_return,
+        list_only: list_only,
+        filters: take filters,
+        exact: take exact,
+        fixtures: take fixtures,
+    )))
+}
+
+fn package_request(
+    prior: check.SourceReads,
+    mut next: check.SourceReads,
+    mut parent: PackageChecks,
+    mode: String,
+    member: String,
+    raw: Bytes,
+    take verified: VerifiedPackage,
+) -> Result[SourceRequest, (u8, String)] {
+    let VerifiedPackage(
+        after_shell: after_shell,
+        start: start,
+        std_pin: take std_pin,
+        sources_digest: take sources_digest,
+        shell: take shell,
+        evidence_defs: take evidence_defs,
+        evidence_placed: evidence_placed,
+        release: release,
+        x86_v3: x86_v3,
+        allow_idle_return: allow_idle_return,
+        list_only: list_only,
+        filters: take filters,
+        exact: take exact,
+        fixtures: take fixtures,
+    ) = take verified
+    let capture = ir.slice_list(raw, start, list.len(raw))
+    let std_bytes = ir.slice_list(raw, after_shell, start)
     let with_tests = mode == "test"
         || mode == "check"
-            && check_parent(
-                prior,
-                mut parent,
-                sources_digest,
-                capture,
-                extra[1],
-                std_bytes,
-                std_pin,
-            )?
+            && check_parent(prior, mut parent, sources_digest, capture, member, std_bytes, std_pin)?
     // Std discovery shares the request's read: it hands the units it lexes to read_member.
     let input = check.member_request_input(
         prior,
         mut next,
         capture,
-        extra[1],
+        member,
         std_bytes,
         with_tests,
         mode == "check" || list_only,
@@ -1198,8 +1258,7 @@ fn source_ok_meta(
     req_id: u64,
     diag: check.RevisionDiagnosis,
     code: native.Session,
-    with_reach: bool,
-    m: source.syntax.Module,
+    reach: Option[View[source.syntax.Module]],
 ) -> String {
     let mut out = ir.empty_text()
     ir.put_text(mut out, "{")
@@ -1255,7 +1314,7 @@ fn source_ok_meta(
     ir.put_text(mut out, "],")
     json_key(mut out, "retained")
     sem_retained_json(mut out, diag.retained)
-    if with_reach {
+    if let Some(m) = reach {
         if let Some(r) = view code.inputs.reach {
             reach_json(mut out, m, r)
         }
@@ -1269,11 +1328,9 @@ fn source_ok_meta_with_evidence(
     req_id: u64,
     diag: check.RevisionDiagnosis,
     code: native.Session,
-    with_reach: bool,
-    m: source.syntax.Module,
     exported: Option[String],
 ) -> String {
-    let mut out = source_ok_meta(mode, req_id, diag, code, with_reach, m)
+    let mut out = source_ok_meta(mode, req_id, diag, code, None)
     if let Some(ev) = view exported {
         let n = string.byte_len(out)
         let mut combined = string.from(ir.slice_text(out, 0, n - 1))
@@ -1777,7 +1834,7 @@ fn compile_scope(
     rs.summary = None
     Reply(
         status: 0,
-        meta: source_ok_meta("native", rs.requests, diag, rs.code, true, m),
+        meta: source_ok_meta("native", rs.requests, diag, rs.code, Some(view m)),
         body: take body,
     )
 }
@@ -1906,6 +1963,78 @@ fn check_source_request(
     check.check_session_refusals_counted(mut s, mut req.module, req.selected, all, mut rechecked)
 }
 
+// A check has no package options beyond the member and the two authenticated
+// captures. They fix the entire selection, including test scope and budgets.
+// The first repeat checks that selection again on the newly read module.
+fn repeat_package(
+    mut rs: ResidentSession,
+    digest: Bytes,
+    read: Option[View[SourceRequest]],
+) -> Option[Reply] {
+    let Some(parent) = view rs.parent.current else {
+        return None
+    }
+    if parent.digest != digest
+        || rs.code.x86_v3
+        || rs.code.omit_frames
+        || !list.is_empty(rs.code.roots) {
+        return None
+    }
+    if let Some(mut last) = rs.summary {
+        if last.digest != digest {
+            return None
+        }
+        let text = match view last.input {
+            SelectedMember(selected) => {
+                let Some(req) = read else {
+                    return None
+                }
+                let Some(current) = view req.selected else {
+                    return None
+                }
+                let Summary(text) = view req.report else {
+                    return None
+                }
+                if current != selected {
+                    return None
+                }
+                ir.dup(text)
+            },
+            ReplayedMember(text, with_tests) => {
+                if option.is_some(read) || parent.with_tests != with_tests {
+                    return None
+                }
+                let work = check.read_work(rs.sources)
+                if work.scanned != 0 || work.parsed != 0 || work.replayed == 0 {
+                    return None
+                }
+                ir.dup(text)
+            },
+        }
+        if !check.repeat_diagnosis(mut rs.sem, last.revision, mut last.diagnosis) {
+            return None
+        }
+        last.revision = rs.sem.revision
+        if option.is_some(read) {
+            last.input = ReplayedMember(ir.dup(text), parent.with_tests)
+        }
+        return Some(Reply(
+            status: 0,
+            meta: source_ok_meta("check", rs.requests, last.diagnosis, rs.code, None),
+            body: string.into_bytes(take text),
+        ))
+    }
+    None
+}
+
+fn request_error(rs: ResidentSession, mode: String, status: u8, why: String) -> Reply {
+    Reply(
+        status: status,
+        meta: source_err_meta(mode, rs.requests, why, check.retained(rs.sem)),
+        body: string.into_bytes(ir.cat2(why, "\n")),
+    )
+}
+
 fn handle_source(
     mut rs: ResidentSession,
     mode: String,
@@ -1913,7 +2042,6 @@ fn handle_source(
     take raw: Bytes,
 ) -> Reply {
     let req_id = rs.requests
-    let mut next = check.next_source_reads(Some(view rs.sources))
     let instances = mode == "check" && !list.is_empty(extra) && extra[0] == "--instances"
     let mut count = 0u64
     let mut first = 0u64
@@ -1928,16 +2056,29 @@ fn handle_source(
         first = 3
     }
     let args = ir.slice_list(extra, first, list.len(extra))
-    let mut parent = ir.dup(rs.parent)
-    let mut req = match source_request(rs.sources, mut next, mut parent, mode, args, take raw) {
-        Ok(take r) => r,
-        Error((status, why)) => {
-            return Reply(
-                status: status,
-                meta: source_err_meta(mode, req_id, why, check.retained(rs.sem)),
-                body: string.into_bytes(ir.cat2(why, "\n")),
-            )
+    let verified = match verify_package(mode, args, raw) {
+        Ok(take input) => take input,
+        Error((status, why)) => return request_error(rs, mode, status, why),
+    }
+    let ordinary = mode == "check" && !instances && option.is_some(view verified)
+    if let Some(package) = view verified && ordinary {
+        if let Some(take reply) = repeat_package(mut rs, package.sources_digest, None) {
+            return take reply
         }
+    }
+    let mut next = check.next_source_reads(Some(view rs.sources))
+    let mut parent = ir.dup(rs.parent)
+    let mut req = match source_request(
+        rs.sources,
+        mut next,
+        mut parent,
+        mode,
+        args,
+        take verified,
+        take raw,
+    ) {
+        Ok(take r) => r,
+        Error((status, why)) => return request_error(rs, mode, status, why),
     }
     let mut root = check.NONE
     if instances {
@@ -1946,36 +2087,15 @@ fn handle_source(
         }
         root = id
     }
-    // Take it before any semantic work. Even a refused revision can commit unrelated bodies.
-    if let Some(
-        mut last,
-    ) = replace(
-        mut rs.summary,
-        None,
-    ) && !instances
-        && mode == "check"
-        && last.digest == req.sources_digest
-        && last.selected == req.selected
-        && !rs.code.x86_v3
-        && !rs.code.omit_frames
-        && list.is_empty(rs.code.roots) {
-        if let Summary(text) = view req.report {
-            if check.repeat_diagnosis(mut rs.sem, last.revision, mut last.diagnosis) {
-                let body = string.into_bytes(ir.dup(text))
-                let CheckSummary(diagnosis: take diag, ..) = take last
-                return finish_source(
-                    mut rs,
-                    mode,
-                    take req,
-                    take parent,
-                    take next,
-                    take diag,
-                    take body,
-                    None,
-                )
-            }
+    if ordinary {
+        if let Some(take reply) = repeat_package(mut rs, req.sources_digest, Some(view req)) {
+            rs.parent = take parent
+            check.commit_reads(mut rs.sources, take next)
+            return take reply
         }
     }
+    // Even a refused semantic revision can commit unrelated bodies.
+    rs.summary = None
     let previous: Option[check.Session] = if mode == "check" {
         None
     } else {
@@ -2004,7 +2124,7 @@ fn handle_source(
         check.commit_reads(mut rs.sources, take next)
         return Reply(
             status: 0,
-            meta: source_ok_meta(mode, req_id, diag, rs.code, false, req.module),
+            meta: source_ok_meta(mode, req_id, diag, rs.code, None),
             body: take report,
         )
     }
@@ -2072,26 +2192,24 @@ fn finish_source(
     take body: Bytes,
     exported: Option[String],
 ) -> Reply {
-    let meta = source_ok_meta_with_evidence(
-        mode,
-        rs.requests,
-        diag,
-        rs.code,
-        false,
-        req.module,
-        exported,
-    )
+    let meta = source_ok_meta_with_evidence(mode, rs.requests, diag, rs.code, exported)
     rs.parent = take parent
     check.commit_reads(mut rs.sources, take next)
     if let Some(p) = view rs.parent.current && mode == "check" && p.digest == req.sources_digest {
-        let SourceRequest(selected: take selected, sources_digest: take digest, ..) = take req
-        rs
-            .summary = Some(CheckSummary(
-            digest: take digest,
-            selected: take selected,
-            revision: rs.sem.revision,
-            diagnosis: take diag,
-        ))
+        if let SourceRequest(
+            selected: Some(take selected),
+            sources_digest: take digest,
+            report: Summary(..),
+            ..,
+        ) = take req {
+            rs
+                .summary = Some(CheckSummary(
+                digest: take digest,
+                input: SelectedMember(take selected),
+                revision: rs.sem.revision,
+                diagnosis: take diag,
+            ))
+        }
     }
     Reply(status: 0, meta: take meta, body: take body)
 }
@@ -2648,12 +2766,14 @@ pub fn compile_once(
     }
     let mut next = check.source_reads(false)
     let mut parent = package_checks()
+    let verified = verify_package(mode, cache_args.rest, payload)?
     let mut req = source_request(
         check.source_reads(false),
         mut next,
         mut parent,
         mode,
         cache_args.rest,
+        take verified,
         take payload,
     )?
     if !list.is_empty(req.evidence_defs) {
