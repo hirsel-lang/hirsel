@@ -2151,10 +2151,13 @@ fn restore_lifted(
 
 }
 
-// The session index stays fixed from body selection through capture. Remember
-// membership there and retain only function indices for a possible rebuild.
+// The session index and lookup context stay fixed from selection through
+// capture. Remember their comparisons once. Each visited function adds its
+// index to live for a possible rebuild and its finding to diagnoses.
 type BodyUpdates {
+    same_bindings: bool,
     live: List[u64],
+    diagnoses: List[BodyDiagnosis],
     all_present: bool,
     refreshed: List[(u64, BodyKey)],
     promoted: List[(u64, BodyKey)],
@@ -2162,19 +2165,30 @@ type BodyUpdates {
     withheld: Map[String, bool],
 }
 
+// Keep independent bodies from a written inspection, but preserve an
+// accepted session across an aside check.
 fn commit_session(
     mut s: Session,
     m: source.syntax.Module,
     c: Ctx,
-    mut idx: RevIndex,
-    outline: (Digest, Digest),
-    updates: BodyUpdates,
-    bindings: Digest,
-    inspect: bool,
-    mut work: LookupWork,
+    mut r: Rounds,
+    bodies: SessionBodies,
+    mut updates: BodyUpdates,
+    purpose: CheckPurpose,
 ) {
-    let (guard, context) = outline
-    let renewed = s.lookup_context != Some(bindings)
+    let Some(bindings) = r.work.bindings else {
+        return
+    }
+    if !list.is_empty(c.item.inspection.refusals) {
+        if !inspects_written(purpose) {
+            return
+        }
+        withhold_refused(m, c, r.idx, bodies.current, updates.captures, mut updates.withheld)
+    } else if purpose == InspectAside && s.revision != 0 {
+        return
+    }
+    let inspect = c.item.inspection.enabled
+    let renewed = !updates.same_bindings
     let same = updates.all_present && list.len(updates.live) == list.len(s.entries)
     let captures = view updates.captures
     let withheld = view updates.withheld
@@ -2192,15 +2206,23 @@ fn commit_session(
             continue
         }
         let at = captures[i].fn_index
-        let asked: List[List[(u32, u32)]] = if at < list.len(work.visits) {
-            ir.dup(work.visits[at])
+        let asked: List[List[(u32, u32)]] = if at < list.len(r.work.visits) {
+            ir.dup(r.work.visits[at])
         } else {
             ir.empty_list()
         }
         if let Some(
             take entry,
-        ) = capture_body(m, c, mut idx, captures[i], Some(m.functions[at].unit), declared, asked) {
-            remember_callback_visit(mut s, mut work, entry)
+        ) = capture_body(
+            m,
+            c,
+            mut r.idx,
+            captures[i],
+            Some(m.functions[at].unit),
+            declared,
+            asked,
+        ) {
+            remember_callback_visit(mut s, mut r.work, entry)
             if !same {
                 index_name(mut captured_map, ir.dup(entry.key.name), list.len(built))
             }
@@ -2251,7 +2273,7 @@ fn commit_session(
             }
         }
     } else {
-        rebuild_entries(mut s, idx, updates, inspect, captured_map, mut built)
+        rebuild_entries(mut s, r.idx, updates, inspect, captured_map, mut built)
     }
     if renewed {
         forget_lookups(mut s, withheld)
@@ -2262,11 +2284,11 @@ fn commit_session(
             mut s.opt_facts,
             m,
             c,
-            mut idx,
+            mut r.idx,
             s.entries,
             s.index,
-            guard,
-            context,
+            bodies.guard,
+            bodies.context,
             touched,
         ) {
         let prev_facts = replace(mut s.opt_facts, empty_opt_fact_store())
@@ -2275,11 +2297,11 @@ fn commit_session(
             prev_facts,
             m,
             c,
-            mut idx,
+            mut r.idx,
             s.entries,
             s.index,
-            guard,
-            context,
+            bodies.guard,
+            bodies.context,
         )
     }
     s.revision += 1
@@ -2950,548 +2972,365 @@ fn walked_headers(m: source.syntax.Module, headers: HeaderPass) -> u64 {
     all - left
 }
 
-fn round_with_session(
-    selected: Option[MemberEntry],
-    mut m: source.syntax.Module,
-    mut c: Ctx,
-    schemas: List[source.syntax.Range],
-    mut s: Session,
-    outline: (Digest, Digest),
+// The read owns its syntax IDs across discovery rounds. Only a matching
+// written key may take a list from the previous package. Restarting discovery
+// clears the current lists without offering a previous list a second time.
+type SessionBodies {
+    guard: Digest,
+    context: Digest,
     texts: List[Digest],
-    mut previous: List[Option[BodyNodes]],
-    mut bodies: List[Option[BodyNodes]],
-    mut work: LookupWork,
-    mut headers: HeaderPass,
-    purpose: CheckPurpose,
-    mut settled: List[bool],
-    mut rev_idx: RevIndex,
-    mut single: Option[source.syntax.Bases],
-    collecting: bool,
-) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
-    let inspect = inspects_written(purpose) || purpose == InspectAside || purpose == RefusalCase
-    let one_shot = purpose == RefusalCase || purpose == OneShotFailFast
-    c.item.inspection.enabled = inspect
-    c.item.inspection.source_only = inspect && prelude(m) == None && staged_prelude(m) == None
-    if one_shot {
-        begin_templates(m, c, mut s.recording)
-    }
+    prefixes: List[String],
+    previous: List[Option[BodyNodes]],
+    current: List[Option[BodyNodes]]
+}
+
+// A header refusal still settles templates. An unfit header pass asks the
+// caller to restart before it can name an entry or check a body.
+fn session_headers(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut s: Session,
+    mut r: Rounds,
+    selected: Option[MemberEntry],
+) -> Result[Option[(Option[u32], u64)], Refusal] {
     let opening = compile_stats.open(mut s.stats.sections)
-    let first_pass = option.is_none(headers.counts)
-    begin_headers(m, c, mut s, mut headers)
+    let first_pass = option.is_none(r.headers.counts)
+    begin_headers(m, c, mut s, mut r.headers)
     if first_pass {
-        rev_idx.lent_bodies = open_program_headers(m, selected, c, mut s, mut headers)
+        r.idx.lent_bodies = open_program_headers(m, selected, c, mut s, mut r.headers)
     }
     compile_stats.close(mut s.stats.sections, opening, "header_open", 0)
-    let replayed = replay_copies(m, mut headers)
+    let replayed = replay_copies(m, mut r.headers)
     if replayed > 0 {
         let copies = compile_stats.open(mut s.stats.sections)
         compile_stats.close(mut s.stats.sections, copies, "header_copies", replayed)
     }
-    let walked = walked_headers(m, headers)
+    let walked = walked_headers(m, r.headers)
     compile_stats.enter(mut s.stats.sections)
-    let ends = round_headers(m, mut c, schemas, selected, mut headers, mut s.recording.templates)
+    let ends = round_headers(
+        m,
+        mut c,
+        s.rewritten.schemas,
+        selected,
+        mut r.headers,
+        mut s.recording.templates,
+    )
     compile_stats.leave(mut s.stats.sections, "header_items")
     let sealing = compile_stats.open(mut s.stats.sections)
-    let unfit_headers = end_headers(m, selected, c, mut s, mut headers, result.is_err(ends))
+    let unfit_headers = end_headers(m, selected, c, mut s, mut r.headers, result.is_err(ends))
     compile_stats.close(mut s.stats.sections, sealing, "header_seal", 0)
     if unfit_headers {
         s.recording.templates.over = true
-        return Ok((None, ir.empty_list(), unread_round(s, work)))
+        return Ok(None)
     }
-    let (entry, constant_end) = match take ends {
-        Ok(ends) => ends,
-        Error(take r) => {
-            settle_templates(m, mut c, mut s.recording, false, mut s.stats)
-            return Error(take r)
-        },
+    if result.is_err(ends) {
+        settle_templates(m, mut c, mut s.recording, false, mut s.stats)
     }
+    let accepted = ends?
     compile_stats.lap(mut s.stats, compile_stats.HEADERS, walked)
-    work.rounds += 1
-    let settled_args = !list.is_empty(work.unsettled) || list.is_empty(c.generic.instances.args)
-    let indexing = compile_stats.open(mut s.stats.sections)
-    settle_keys(mut c, mut work)
-    // As in `round`: while headers still request copies no body is checked, and a
-    // discovery round skips a body that saw no pending instance. Only a complete
-    // round, which checks every body, finishes the check.
-    let complete = list.is_empty(settled)
-    let stable = !requested(c)
-    let dirty = if stable {
-        start_discovery(m, mut settled)
+    r.work.rounds += 1
+    Ok(Some(accepted))
+}
+
+// Compare only after indexing the declarations. A stopped directory read
+// or a failed template replay leaves this round without body columns.
+fn compare_round_proofs(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut s: Session,
+    mut r: Rounds,
+    selected: Option[MemberEntry],
+    complete: bool,
+    stable_names: bool,
+    settled_args: bool,
+) -> bool {
+    let comparing = compile_stats.open(mut s.stats.sections)
+    if s.recording.names == Unnamed {
+        s.recording.tiers = package_tiers(m, selected)
+    }
+    let compared = if !complete
+        && stable_names
+        && r.idx.stable_headers
+        && follows_round(r.idx, s.recording) {
+        follow_proofs(m, c, mut r.idx, mut s.recording)
+    } else {
+        begin_proofs(m, c, mut r.idx, mut s.recording, complete, settled_args, mut s.stats)
+        r.idx.compared = !complete
+        list.len(s.recording.rows) + list.len(s.recording.previous.strings)
+    }
+    compile_stats.close(mut s.stats.sections, comparing, "reuse_compare", compared)
+    if complete && s.recording.paging == MayStop && reads_pages(s.recording) {
+        s.recording.paging = Stopped
+        return false
+    }
+    // Discovery can leave a provisional signature table even if the
+    // final schedule matches the previous build. Compare the stamps
+    // on the table itself before carrying it into this checkpoint.
+    if complete
+        && option.is_some(selected)
+        && saves_proofs(s.recording)
+        && !list.is_empty(s.recording.schedule_rows) {
+        let settled = match view s.recording.bound {
+            Some(
+                bound,
+            ) => bound.context == s.recording.next.context
+                && bound.schedule == s.recording.next.schedule,
+            None => false,
+        }
+        if !settled {
+            compile_stats.enter(mut s.stats.sections)
+            s.recording.bound = bound_headers(m, c, r.work.opened, r.headers, s.recording, r.idx)
+            compile_stats.leave(mut s.stats.sections, "header_bind")
+        }
+    }
+    compile_stats.enter(mut s.stats.sections)
+    settle_templates(m, mut c, mut s.recording, true, mut s.stats)
+    if replace(mut r.idx.lent_bodies, false) && generic_spells(m, c, s.recording.spelled) {
+        s.recording.templates.over = true
+    }
+    compile_stats.leave(mut s.stats.sections, "template_settle")
+    !s.recording.templates.over
+}
+
+// A replay returns its nodes to this read immediately. A newly checked body
+// lends them to its capture until the session decides which results to keep.
+fn visit_resident(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut s: Session,
+    mut r: Rounds,
+    mut bodies: SessionBodies,
+    mut updates: BodyUpdates,
+    i: u64,
+    mut skip_moves: List[bool],
+    counter: Option[native.ThreadCounter],
+) -> Result[bool, Refusal] {
+    let unit = m.functions[i].unit
+    let base = list.len(c.item.local_ty)
+    let mut prior = replace(mut bodies.current[i], None)
+    compile_stats.start(mut s.stats)
+    let mut key = compute_body_key(
+        m,
+        c,
+        mut r.idx,
+        i,
+        mut r.work,
+        updates.same_bindings,
+        bodies.texts,
+        s.written_keys,
+        mut bodies.previous,
+        mut prior,
+    )
+    compile_stats.spent(mut s.stats, compile_stats.BODY_KEYS, 1, 0)
+    ir.push(mut updates.live, i)
+    let slot_opt = name_index(s.index, key.name)
+    let mut cause = if let Some(slot) = slot_opt {
+        diagnose_body(s.entries[slot].key, key)
+    } else {
+        updates.all_present = false
+        NewBody
+    }
+    let hist_opt = if c.item.inspection.enabled && cause != Unchanged {
+        find_history(s, key)
     } else {
         None
     }
-    let mut labels: List[String] = list.new()
-    let mut bindings: Option[Digest] = None
-    let mut same_bindings = false
-    let recorded = records_proofs(s.recording) && stable
-    let unnamed = s.recording.names == Unnamed
-    if !one_shot || recorded {
-        if !one_shot {
-            labels = display_prefixes(m)
-        }
-        let stable_names = rev_idx.stable_headers
-        index_declarations(m, c, mut rev_idx, replace(mut s.recording.copy_names, []))
-        if !one_shot {
-            let d = if let Some(prev) = work.bindings {
-                prev
-            } else {
-                let built = lookup_context(m, c, rev_idx)
-                work.bindings = Some(built)
-                built
-            }
-            bindings = Some(d)
-            same_bindings = s.lookup_context == Some(d)
-        }
-        compile_stats.close(
-            mut s.stats.sections,
-            indexing,
-            "name_index",
-            list.len(rev_idx.fn_names),
-        )
-        if recorded {
-            let comparing = compile_stats.open(mut s.stats.sections)
-            if unnamed {
-                s.recording.tiers = package_tiers(m, selected)
-            }
-            let compared = if !complete
-                && stable_names
-                && rev_idx.stable_headers
-                && follows_round(rev_idx, s.recording) {
-                follow_proofs(m, c, mut rev_idx, mut s.recording)
-            } else {
-                begin_proofs(
-                    m,
-                    c,
-                    mut rev_idx,
-                    mut s.recording,
-                    complete,
-                    settled_args,
-                    mut s.stats,
-                )
-                rev_idx.compared = !complete
-                list.len(s.recording.rows) + list.len(s.recording.previous.strings)
-            }
-            compile_stats.close(mut s.stats.sections, comparing, "reuse_compare", compared)
-            if complete && s.recording.paging == MayStop && reads_pages(s.recording) {
-                s.recording.paging = Stopped
-                return Ok((entry, ir.empty_list(), unread_round(s, work)))
-            }
-            // Discovery can leave a provisional signature table even if the
-            // final schedule matches the previous build. Compare the stamps
-            // on the table itself before carrying it into this checkpoint.
-            if complete
-                && option.is_some(selected)
-                && saves_proofs(s.recording)
-                && !list.is_empty(s.recording.schedule_rows) {
-                let settled = match view s.recording.bound {
-                    Some(
-                        bound,
-                    ) => bound.context == s.recording.next.context
-                        && bound.schedule == s.recording.next.schedule,
-                    None => false,
-                }
-                if !settled {
-                    compile_stats.enter(mut s.stats.sections)
-                    s.recording.bound = bound_headers(
-                        m, c, work.opened, headers, s.recording, rev_idx,
-                    )
-                    compile_stats.leave(mut s.stats.sections, "header_bind")
-                }
-            }
-            compile_stats.enter(mut s.stats.sections)
-            settle_templates(m, mut c, mut s.recording, true, mut s.stats)
-            if replace(mut rev_idx.lent_bodies, false)
-                && generic_spells(m, c, s.recording.spelled) {
-                s.recording.templates.over = true
-            }
-            compile_stats.leave(mut s.stats.sections, "template_settle")
-            if s.recording.templates.over {
-                return Ok((entry, ir.empty_list(), unread_round(s, work)))
-            }
-        }
-    }
-    compile_stats.lap(mut s.stats, compile_stats.KEYS, list.len(rev_idx.fn_names))
-    let mut updates = BodyUpdates(
-        live: [],
-        all_present: true,
-        refreshed: [],
-        promoted: [],
-        captures: [],
-        withheld: map.new(),
-    )
-    let mut local_base: List[u32] = list.with_capacity(list.len(m.functions))
-    let mut skip_moves: List[bool] = list.with_capacity(list.len(m.functions))
-    let mut body_diags: List[BodyDiagnosis] = ir.empty_list()
-    let before = if s.stats.enabled {
-        compile_stats.attempts(s.stats)
+    // A changed active body is still the comparison for miss statistics.
+    // Only a matching body, current or historical, can replay.
+    let cached: Option[View[CachedBody]] = if let Some(hi) = hist_opt {
+        Some(view s.history[hi])
+    } else if let Some(slot) = slot_opt {
+        Some(view s.entries[slot])
     } else {
-        0u64
+        None
     }
-    let mut checked_count = 0u64;
-    let mut reused_count = 0u64;
-    let mut par_done = false;
-    let mut par_moves_done = false
-    if recorded && complete {
-        reused_count = leave_unread(
-            m,
-            mut c,
-            one_shot
-                && !inspect
-                && match selected {
-                    Some(
-                        row,
-                    ) => row.library
-                        || (
-                            int.widen(row.row) < list.len(m.functions)
-                                && !m.functions[int.widen(row.row)].test
-                                && !m.functions[int.widen(row.row)].sim
-                        ),
-                    None => false,
-                },
-            mut rev_idx,
-            mut s.recording,
-            work,
-            mut settled,
-            mut s.stats,
-        )
+    let eligible = cause == Unchanged || option.is_some(hist_opt)
+    let mut changed: Option[u64] = None
+    let mut resolve = true
+    if let Some(
+        old,
+    ) = cached && eligible && updates.same_bindings && old.key.lookup_hash == key.lookup_hash {
+        changed = changed_dependency(m, c, mut r.idx, unit, old.key)
+        resolve = option.is_some(changed)
     }
-    if stable {
-        open_bodies(m, mut c, mut work.opened)?
-        if !complete && option.is_some(single) {
-            finish_discovery(m, mut c, mut headers, false, None)
-            return Ok((entry, [], unread_round(s, work)))
-        }
-        c.waits.collect = complete || !one_shot || collecting
-        c.waits.discovery = !complete
+    c.session.unit = unit
+    let nodes = body_nodes(m, c, mut r.idx, i, mut key, resolve, take prior, true)
+    if resolve {
+        r.work.resolved += 1
     }
-    // More cached bodies than the original functions and one copy suggest
-    // a larger batch. This hint never decides which copies to make.
-    let tentative = s.recording.mode == Resident
-        && work.rounds == 1
-        && list.len(s.entries) <= list.len(m.functions) + 1
-        && !s.recording.templates.spent
-        && !requested(c)
-        && list.is_empty(c.item.inspection.refusals)
-        && !declares_generics(m, c)
-    let numbered = reused_count > 0 && !list.is_empty(s.recording.deferred)
-    if one_shot && stable && !numbered {
-        if let Some(
-            md,
-        ) = check_bodies_recorded(
-            mut s.recording,
-            m,
-            mut c,
-            complete,
-            inspect,
-            rev_idx,
-            mut work,
-            mut settled,
-            mut local_base,
-            mut skip_moves,
-            mut checked_count,
-            mut reused_count,
-            mut s.stats,
-        )? {
-            par_done = true;
-            par_moves_done = md
-        }
-    }
-    let mut proofs: Bytes = ir.empty_list()
-    let counter = native.thread_counter(s.stats.enabled && !par_done)
-    for i in 0u64
-        .. (
-            if par_done {
-                0u64
-            } else {
-                list.len(m.functions)
-            }
-        ) {
-        if i > 0 && c.generic.pending && pause_discovery(m, c, tentative, mut single) {
-            break
-        }
-        if i == c.generic.functions && finish_callback_batch(m, mut c, mut single) {
-            break
-        }
-        let f = m.functions[i]
-        if !one_shot && i == list.len(bodies) {
-            ir.push(mut bodies, None);
-            ir.push(mut work.keys, None)
-        }
-        let base = list.len(c.item.local_ty)
-        ir.push(mut local_base, ir.narrow(base))
-        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
-            ir.push(mut skip_moves, false);
-            continue
-        }
-        if !stable || !complete && settled[i] {
-            ir.push(mut skip_moves, true);
-            continue
-        }
-        if number_unread(m, mut c, s.recording, i) {
-            if numbered && !number_unread_inputs(m, mut c, rev_idx, s.recording, i) {
-                s.recording.reads = StartOver
-                compile_stats.read_again(mut s.stats.sections, "unread_inputs")
-                return Ok((entry, ir.empty_list(), unread_round(s, work)))
-            }
-            ir.push(mut skip_moves, true);
-            continue
-        }
-        c.generic.pending = false
-        let mut prior = if one_shot {
-            None
+    compile_stats.spent(mut s.stats, compile_stats.BODY_VISITS, list.len(key.deps), 0)
+    let before_decode = native.instructions(counter)
+    let (mut did_reuse, mut asked) = (false, 0u64)
+    if let Some(old) = cached && eligible {
+        let dep_cause = if resolve {
+            diagnose_dependencies(unit, old.key, key, m, c, mut r.idx, bodies.prefixes, changed)
         } else {
-            replace(mut bodies[i], None)
+            Unchanged
         }
-        if inspect && option.is_some(ir.map_get(c.item.inspection.unresolved, i)) {
-            ir.push(mut skip_moves, true);
-            continue
-        }
-        if one_shot {
-            c.session.unit = f.unit
-            let (
-                good,
-                reused,
-            ) = inspect_recorded(
+        if dep_cause == Unchanged {
+            did_reuse = replay_visited(
                 m,
                 mut c,
-                mut rev_idx,
+                mut r.idx,
+                nodes,
+                old,
+                s.preliminary,
+                base,
                 i,
-                complete,
-                s.recording,
-                work,
-                mut proofs,
-                mut s.stats,
-                native.counter_handle(counter),
+                mut r.work,
+                mut asked,
             )?
-            settled[i] = !c.generic.pending
-            ir.push(mut skip_moves, reused || !good)
-            if recorded {
-                end_visit(mut c, mut work, i)
-                if reused {
-                    s.recording.kept[i] = true
-                } else {
-                    mark_revisited(mut work, i)
-                }
-            }
-            if reused {
-                reused_count += 1
-            } else {
-                checked_count += 1
-            }
-            continue
-        }
-        compile_stats.start(mut s.stats)
-        let mut key = compute_body_key(
-            m,
-            c,
-            mut rev_idx,
-            i,
-            mut work,
-            same_bindings,
-            texts,
-            s.written_keys,
-            mut previous,
-            mut prior,
-        )
-        compile_stats.spent(mut s.stats, compile_stats.BODY_KEYS, 1, 0)
-        ir.push(mut updates.live, i)
-        let slot_opt = name_index(s.index, key.name)
-        let mut cause = if let Some(slot) = slot_opt {
-            diagnose_body(s.entries[slot].key, key)
-        } else {
-            updates.all_present = false
-            NewBody
-        }
-        let hist_opt = if inspect && cause != Unchanged {
-            find_history(s, key)
-        } else {
-            None
-        }
-        // A changed active body is still the comparison for miss statistics.
-        // Only a matching body, current or historical, can replay.
-        let cached: Option[View[CachedBody]] = if let Some(hi) = hist_opt {
-            Some(view s.history[hi])
-        } else if let Some(slot) = slot_opt {
-            Some(view s.entries[slot])
-        } else {
-            None
-        }
-        let eligible = cause == Unchanged || option.is_some(hist_opt)
-        let mut changed: Option[u64] = None
-        let mut resolve = true
-        if let Some(
-            old,
-        ) = cached && eligible && same_bindings && old.key.lookup_hash == key.lookup_hash {
-            changed = changed_dependency(m, c, mut rev_idx, f.unit, old.key)
-            resolve = option.is_some(changed)
-        }
-        c.session.unit = f.unit
-        let nodes = body_nodes(m, c, mut rev_idx, i, mut key, resolve, take prior, true)
-        if resolve {
-            work.resolved += 1
-        }
-        compile_stats.spent(mut s.stats, compile_stats.BODY_VISITS, list.len(key.deps), 0)
-        let before_decode = native.instructions(counter)
-        let (mut did_reuse, mut asked) = (false, 0u64)
-        if let Some(old) = cached && eligible {
-            let dep_cause = if resolve {
-                diagnose_dependencies(f.unit, old.key, key, m, c, mut rev_idx, labels, changed)
-            } else {
-                Unchanged
-            }
-            if dep_cause == Unchanged {
-                did_reuse = replay_visited(
-                    m,
-                    mut c,
-                    mut rev_idx,
-                    nodes,
-                    old,
-                    s.preliminary,
-                    base,
-                    i,
-                    mut work,
-                    mut asked,
-                )?
-                if did_reuse {
-                    cause = Unchanged
-                    if let Some(hi) = hist_opt {
-                        let updated = if resolve {
-                            ir.dup(key)
-                        } else {
-                            ir.dup(old.key)
-                        }
-                        ir.push(mut updates.promoted, (hi, take updated))
-                    } else if let Some(slot) = slot_opt && resolve {
-                        ir.push(mut updates.refreshed, (slot, ir.dup(key)))
-                    }
-                }
-            } else if hist_opt == None {
-                // Failed history leaves the active body's original cause intact.
-                cause = take dep_cause
-            }
-        }
-        if !did_reuse && !resolve {
-            let _ = body_nodes(m, c, mut rev_idx, i, mut key, true, None, true)
-            work.resolved += 1
-        }
-        if !did_reuse && s.stats.enabled {
-            let input = if let Some(old) = cached {
-                first_body_key_input(old.key, key)
-            } else {
-                BODY_KEY_NEW
-            }
-            compile_stats.body_key_miss(mut s.stats, input)
-        }
-        compile_stats.decoded(
-            mut s.stats,
-            before_decode,
-            native.instructions(counter),
             if did_reuse {
-                1
-            } else {
-                0
-            },
-            0,
-        )
-        compile_stats.spent(mut s.stats, compile_stats.BODY_VISITS, asked, 0)
-        let label = fn_canonical_name(m, c, labels, ir.narrow(i))
-        if did_reuse {
-            compile_stats.replayed(mut s.stats, i)
-        } else if s.stats.enabled && !was_revisited(work, i) {
-            let (why, path) = recheck_cause(cause)
-            note_recheck(m, i, why, take path, mut s.stats)
-        }
-        ir.push(mut body_diags, BodyDiagnosis(name: label, checked: !did_reuse, cause: cause))
-        ir.push(mut skip_moves, did_reuse)
-        if did_reuse {
-            bodies[i] = Some(take nodes)
-            settled[i] = !c.generic.pending
-            reused_count += 1
-            continue
-        }
-        checked_count += 1
-        let outcome = collect_body(m, mut c, i, true)
-        compile_stats.spent(mut s.stats, compile_stats.BODY_CHECK, 1, 0)
-        let (good, take result) = outcome?
-        end_visit(mut c, mut work, i)
-        mark_revisited(mut work, i)
-        settled[i] = !c.generic.pending
-        if !good {
-            ir.map_insert(mut updates.withheld, ir.dup(key.name), true)
-            skip_moves[i] = true
-            continue
-        }
-        ir.push(
-            mut updates.captures,
-            PendingCapture(fn_index: i, key: take key, nodes: take nodes, result: take result),
-        )
-    }
-    if s.stats.enabled {
-        compile_stats.body_round(mut s.stats, before, checked_count, reused_count)
-    }
-    if recorded && !par_done {
-        ir.push(mut s.recording.fresh, take proofs)
-    }
-    if !par_done {
-        compile_stats.lap_alone(mut s.stats, compile_stats.BODIES, checked_count + reused_count)
-    }
-    if option.is_some(single) && retry_batch(c, false) {
-        return Ok((entry, [], unread_round(s, work)))
-    }
-    if !one_shot
-        && option.is_none(single)
-        && c.waits.collect
-        && list.is_empty(c.waits.known)
-        && !list.is_empty(c.waits.watchers) {
-        keep_callback_visits(m, c, mut rev_idx, mut work, settled, updates.captures)
-    }
-    if complete && c.waits.collect && !requested(c) {
-        single = None
-        let inferred = infer_waits(mut m, mut c, work.opened, inspect, mut s.stats)
-        c.waits.collect = false
-        if result.is_ok(inferred) && !requested(c) {
-            for (target, caller) in c.waits.required {
-                if !m.functions[int.widen(target)].waits {
-                    let slot = s.recording.rows[int.widen(caller)]
-                    ir.map_insert(mut s.recording.changed_waits, slot, true)
-                    c.waits.again = true
+                cause = Unchanged
+                if let Some(hi) = hist_opt {
+                    let updated = if resolve {
+                        ir.dup(key)
+                    } else {
+                        ir.dup(old.key)
+                    }
+                    ir.push(mut updates.promoted, (hi, take updated))
+                } else if let Some(slot) = slot_opt && resolve {
+                    ir.push(mut updates.refreshed, (slot, ir.dup(key)))
                 }
             }
+        } else if hist_opt == None {
+            // Failed history leaves the active body's original cause intact.
+            cause = take dep_cause
         }
-        // The provisional proof predates move checking. It can supply effects
-        // and requests here, but can never replace the final checked body.
-        let retry = c.waits.preliminary && !c.waits.again && result.is_ok(inferred) && !requested(c)
-        c.waits.preliminary = retry
-        c.waits.again = c.waits.again || retry
-        if c.waits.again {
-            return Ok((entry, [], unread_round(s, work)))
+    }
+    if !did_reuse && !resolve {
+        let _ = body_nodes(m, c, mut r.idx, i, mut key, true, None, true)
+        r.work.resolved += 1
+    }
+    if !did_reuse && s.stats.enabled {
+        let input = if let Some(old) = cached {
+            first_body_key_input(old.key, key)
+        } else {
+            BODY_KEY_NEW
         }
-        inferred?
-        if !list.is_empty(c.waits.refused) {
-            for i in c.item.inspection.partial {
-                c.waits.refused[i] = false
-            }
-            for i in 0u64 .. list.len(c.waits.refused) {
-                if c.waits.refused[i] {
-                    let r = user_site_refusal(m, c, i, nowait_refusal(m, c, i, NoWaitSite))
-                    ir.push(mut c.item.inspection.refusals, (FunctionItem(i), take r))
-                    ir.push(mut c.item.inspection.partial, i)
-                    skip_moves[i] = true
-                }
+        compile_stats.body_key_miss(mut s.stats, input)
+    }
+    compile_stats.decoded(
+        mut s.stats,
+        before_decode,
+        native.instructions(counter),
+        if did_reuse {
+            1
+        } else {
+            0
+        },
+        0,
+    )
+    compile_stats.spent(mut s.stats, compile_stats.BODY_VISITS, asked, 0)
+    let label = fn_canonical_name(m, c, bodies.prefixes, ir.narrow(i))
+    if did_reuse {
+        compile_stats.replayed(mut s.stats, i)
+    } else if s.stats.enabled && !was_revisited(r.work, i) {
+        let (why, path) = recheck_cause(cause)
+        note_recheck(m, i, why, take path, mut s.stats)
+    }
+    ir.push(
+        mut updates.diagnoses,
+        BodyDiagnosis(name: take label, checked: !did_reuse, cause: take cause),
+    )
+    ir.push(mut skip_moves, did_reuse)
+    if did_reuse {
+        bodies.current[i] = Some(take nodes)
+        r.settled[i] = !c.generic.pending
+        return Ok(true)
+    }
+    let outcome = collect_body(m, mut c, i, true)
+    compile_stats.spent(mut s.stats, compile_stats.BODY_CHECK, 1, 0)
+    let (good, take result) = outcome?
+    end_visit(mut c, mut r.work, i)
+    mark_revisited(mut r.work, i)
+    r.settled[i] = !c.generic.pending
+    if !good {
+        ir.map_insert(mut updates.withheld, ir.dup(key.name), true)
+        skip_moves[i] = true
+        return Ok(false)
+    }
+    ir.push(
+        mut updates.captures,
+        PendingCapture(fn_index: i, key: take key, nodes: take nodes, result: take result),
+    )
+    Ok(false)
+}
+
+// A callback retry takes precedence over a provisional inference refusal.
+fn round_waits(
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut s: Session,
+    opened: OpenBodies,
+    mut skip_moves: List[bool],
+) -> Result[(), Refusal] {
+    let inspect = c.item.inspection.enabled
+    let inferred = infer_waits(mut m, mut c, opened, inspect, mut s.stats)
+    c.waits.collect = false
+    let settled = result.is_ok(inferred) && !requested(c)
+    if settled {
+        for (target, caller) in c.waits.required {
+            if !m.functions[int.widen(target)].waits {
+                let slot = s.recording.rows[int.widen(caller)]
+                ir.map_insert(mut s.recording.changed_waits, slot, true)
+                c.waits.again = true
             }
         }
     }
+    // The provisional proof predates move checking. It can supply effects
+    // and requests here, but can never replace the final checked body.
+    let retry = c.waits.preliminary && !c.waits.again && settled
+    c.waits.preliminary = retry
+    c.waits.again = c.waits.again || retry
+    if c.waits.again {
+        return Ok(())
+    }
+    inferred?
+    if !list.is_empty(c.waits.refused) {
+        for i in c.item.inspection.partial {
+            c.waits.refused[i] = false
+        }
+        for i in 0u64 .. list.len(c.waits.refused) {
+            if c.waits.refused[i] {
+                let r = user_site_refusal(m, c, i, nowait_refusal(m, c, i, NoWaitSite))
+                ir.push(mut c.item.inspection.refusals, (FunctionItem(i), take r))
+                ir.push(mut c.item.inspection.partial, i)
+                skip_moves[i] = true
+            }
+        }
+    }
+    Ok(())
+}
+
+fn retry_read(mut s: Session, reason: String) {
+    s.recording.reads = StartOver
+    compile_stats.read_again(mut s.stats.sections, reason)
+}
+
+// Demand owns the old facts until it knows which initializers still stand.
+// The constant pass consumes the kept runs, authority consumes the facts.
+fn round_demand(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut s: Session,
+    mut r: Rounds,
+    selected: Option[MemberEntry],
+    local_base: List[u32],
+    complete: bool,
+    dirty: Option[List[u64]],
+) -> Result[(KeptValues, Option[SavedFacts]), Refusal] {
     let demanding = compile_stats.open(mut s.stats.sections)
-    finish_discovery(m, mut c, mut headers, complete, dirty)
+    finish_discovery(m, mut c, mut r.headers, complete, dirty)
     // Settle initializer demand before opening any columns. Replaying a verified
     // constant does not execute its old call graph.
     let ready = complete && !requested(c)
     let earlier = if ready && list.is_empty(m.faults) && constants_run(c.item.inspection.refusals) {
-        earlier_facts(m, c, s.recording, rev_idx.fn_names)
+        earlier_facts(m, c, s.recording, r.idx.fn_names)
     } else {
         None
     }
-    let mut kept = kept_values(m, c, mut s.recording, selected, earlier)
+    let kept = kept_values(m, c, mut s.recording, selected, earlier)
     if s.shares {
         s.held.walked.kept = kept_addresses(s.recording, selected, kept.whole, earlier)
     }
@@ -3501,7 +3340,7 @@ fn round_with_session(
         let read = read_reached(
             m,
             mut c,
-            mut rev_idx,
+            mut r.idx,
             s.recording,
             local_base,
             kept.whole,
@@ -3511,312 +3350,601 @@ fn round_with_session(
         )?
         compile_stats.close(mut s.stats.sections, reaching, "reached_bodies", 0)
         if !read {
-            s.recording.reads = StartOver
-            compile_stats.read_again(mut s.stats.sections, "reached_body")
+            retry_read(mut s, "reached_body")
         }
     }
     // The solver's stage holds nothing but the solver.
     compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
-    if complete && !requested(c) && s.recording.reads != StartOver {
-        skip_cleanup_moves(m, c, mut skip_moves)
-        let mut moved = 0u64
-        let solved = if s.stats.enabled && !par_moves_done {
-            compile_stats.stage_count(s.stats, compile_stats.OWNERSHIP)
-                + unsolved_bodies(m, skip_moves)
+    Ok((take kept, take earlier))
+}
+
+fn session_moves(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    local_base: List[u32],
+    take skip_moves: List[bool],
+    par_moves_done: bool,
+    mut stats: compile_stats.CheckStats,
+) -> Result[(), Refusal] {
+    let inspect = c.item.inspection.enabled
+    skip_cleanup_moves(m, c, mut skip_moves)
+    let before = compile_stats.stage_count(stats, compile_stats.OWNERSHIP)
+    if par_moves_done
+        || check_moves_parallel(m, mut c, local_base, skip_moves, inspect, mut stats)? {
+        // A serial check counts its own jobs. Worker results supply time alone.
+        let count = if !par_moves_done
+            && stats.enabled
+            && compile_stats.stage_count(stats, compile_stats.OWNERSHIP) == before {
+            unsolved_bodies(m, skip_moves)
         } else {
             0
         }
-        if !par_moves_done
-            && !check_moves_parallel(m, mut c, local_base, skip_moves, inspect, mut s.stats)? {
-            for i in 0u64 .. list.len(m.functions) {
-                if (m.functions[i].generics.len == 0 || m.functions[i].codec_value)
-                    && !signature_only(m.functions[i])
-                    && !skip_moves[i] {
-                    moved += 1
-                    let end: u64 = if i + 1 == list.len(local_base) {
-                        locals_end(c, 0)
-                    } else {
-                        int.widen(local_base[i + 1])
-                    }
-                    if let Error(take r) = moves(m, mut c, i, int.widen(local_base[i]), end) {
-                        if !inspect {
-                            return Error(take r)
-                        }
-                        ir.push(mut c.item.inspection.refusals, (FunctionItem(i), take r))
-                    }
-                }
-            }
+        compile_stats.lap(mut stats, compile_stats.OWNERSHIP, count)
+        return Ok(())
+    }
+    let mut moved = 0u64
+    for i in 0u64 .. list.len(m.functions) {
+        let f = m.functions[i]
+        if skip_moves[i] || f.generics.len > 0 && !f.codec_value || signature_only(f) {
+            continue
         }
-        if moved > 0 {
-            compile_stats.lap_alone(mut s.stats, compile_stats.OWNERSHIP, moved)
+        moved += 1
+        let end: u64 = if i + 1 == list.len(local_base) {
+            locals_end(c, 0)
         } else {
-            let counted = compile_stats.stage_count(s.stats, compile_stats.OWNERSHIP)
-            compile_stats.lap(
-                mut s.stats,
-                compile_stats.OWNERSHIP,
-                int.saturating_sub(solved, counted),
-            )
+            int.widen(local_base[i + 1])
         }
-        // An initializer that reaches a partial body does not run, nor does any in a module with an unparsed item.
-        if list.is_empty(m.faults) && constants_run(c.item.inspection.refusals) {
-            let mut capture: Option[Digest] = None
-            s.captured.next = None
-            if list.is_empty(c.item.inspection.refusals) {
-                compile_stats.enter(mut s.stats.sections)
-                if !kept.kernels {
-                    kernel_bodies(m, c, local_base, kept.kernel_roots_known, kept.kernel_roots)?
-                }
-                compile_stats.leave(mut s.stats.sections, "kernel_checks")
-                if s.captured.active {
-                    capture = capture_runs(m, c, selected, s.captured, mut kept)
-                } else if s.recording.next.build == None
-                    && option.is_some(s.recording.previous.facts.values) {
-                    compile_stats.enter(mut s.stats.sections)
-                    if let Some(
-                        take runs,
-                    ) = checked_runs(m, c, s.recording, selected, rev_idx.fn_names) {
-                        kept = take runs
-                    }
-                    compile_stats.leave(mut s.stats.sections, "constant_validate")
-                }
+        if let Error(take r) = moves(m, mut c, i, int.widen(local_base[i]), end) {
+            if !inspect {
+                return Error(take r)
             }
-            let values = round_tail(
-                mut m,
-                mut c,
+            ir.push(mut c.item.inspection.refusals, (FunctionItem(i), take r))
+        }
+    }
+    compile_stats.lap_alone(mut stats, compile_stats.OWNERSHIP, moved)
+    Ok(())
+}
+
+fn round_values(
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut s: Session,
+    selected: Option[MemberEntry],
+    names: List[String],
+    local_base: List[u32],
+    constant_end: u64,
+    take kept: KeptValues,
+    purpose: CheckPurpose,
+) -> Result[(), Refusal] {
+    let mut capture: Option[Digest] = None
+    s.captured.next = None
+    if list.is_empty(c.item.inspection.refusals) {
+        compile_stats.enter(mut s.stats.sections)
+        if !kept.kernels {
+            kernel_bodies(m, c, local_base, kept.kernel_roots_known, kept.kernel_roots)?
+        }
+        compile_stats.leave(mut s.stats.sections, "kernel_checks")
+        if s.captured.active {
+            capture = capture_runs(m, c, selected, s.captured, mut kept)
+        } else if s.recording.next.build == None
+            && option.is_some(s.recording.previous.facts.values) {
+            compile_stats.enter(mut s.stats.sections)
+            if let Some(take runs) = checked_runs(m, c, s.recording, selected, names) {
+                kept = take runs
+            }
+            compile_stats.leave(mut s.stats.sections, "constant_validate")
+        }
+    }
+    let values = round_tail(
+        mut m,
+        mut c,
+        local_base,
+        constant_end,
+        selected,
+        take kept,
+        purpose != InspectDeclarations && purpose != InspectAside,
+        mut s.stats.sections,
+    )?
+    if !s.captured.active {
+        s.recording.values = take values
+    } else if let Some(schedule) = capture {
+        // An empty record leaves this exact package out of future recording attempts.
+        let data = if list.is_empty(values) {
+            []
+        } else {
+            pack_values(m, c, values)
+        }
+        s.captured.next = Some(ResidentValues(schedule: schedule, data: take data))
+    }
+    compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, constant_end)
+    Ok(())
+}
+
+fn round_flow(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut s: Session,
+    mut idx: RevIndex,
+    entry: Option[u32],
+    ran_constants: bool,
+    local_base: List[u32],
+) -> Result[(), Refusal] {
+    let inspect = c.item.inspection.enabled
+    let flowing = if ran_constants {
+        Some(compile_stats.open(mut s.stats.sections))
+    } else {
+        None
+    }
+    let flowed = flow_stages(m, mut c, mut idx, s.recording, local_base, inspect, mut s.stats)?
+    if let Some(span) = flowing {
+        compile_stats.close(mut s.stats.sections, span, "flow_checks", 0)
+    }
+    if !flowed {
+        retry_read(mut s, "flow")
+    }
+    if !ran_constants {
+        return Ok(())
+    }
+    // The words of the constants join the literals.
+    // A recipe reads every body, and refuses a revision when it is written.
+    if !s.recipe {
+        let doubting = compile_stats.open(mut s.stats.sections)
+        let certain = unread_fits(m, c)
+            && doubt_revisions(m, mut c, mut idx, s.recording, entry, local_base, mut s.stats)?
+        compile_stats.close(mut s.stats.sections, doubting, "revision_doubt", 0)
+        if !certain {
+            retry_read(mut s, "revision")
+        }
+    }
+    compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
+    Ok(())
+}
+
+// Only a one-shot check saves a proof directory. Judge a selected member's
+// resumed facts before packing, or the completed walk afterwards. An
+// unselected command has no authority walk and packs with an empty one.
+fn write_round(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut s: Session,
+    mut idx: RevIndex,
+    selected: Option[MemberEntry],
+    local_base: List[u32],
+    take earlier: Option[SavedFacts],
+    recorded: bool,
+) -> Result[bool, Refusal] {
+    let inspect = c.item.inspection.enabled
+    let mut cards: Bytes = []
+    if let Some(row) = selected {
+        let empty: List[String] = []
+        let names = if recorded
+            && saves_proofs(s.recording)
+            && (inspect || s.recording.next.build != None)
+            && !c.unread.doubted {
+            view idx.fn_names
+        } else {
+            view empty
+        }
+        compile_stats.enter(mut s.stats.sections)
+        let (
+            take scope,
+            take mut walk,
+        ) = begin_authority(m, c, row, local_base, s.recipe, !list.is_empty(names))?
+        resume_walk(s.recording, row, scope, take earlier, mut walk)
+        if c.unread.needs_facts {
+            // A missing grant row, a new ceiling read or a refusal
+            // needs real expression sites. Restart before committing
+            // any proof, so that pass sees all the columns.
+            if !option.is_some(walk.earlier) || ceilings_touched(m, row.ceilings, walk.read) {
+                retry_read(mut s, "ceilings")
+                return Ok(false)
+            }
+            let mut nodes = bare_nodes(0)
+            facts_before(m, c, list.len(m.functions), mut nodes, mut walk)
+            let Some(
+                take served,
+            ) = judge_resumed(
+                m,
+                c,
+                row,
+                scope,
+                replace(mut walk, no_walk()),
+                names,
+                mut s.recording.own,
+                s.shares,
+                mut s.held.facts,
+            ) else {
+                retry_read(mut s, "authority")
+                return Ok(false)
+            }
+            c.served = take served
+        }
+        compile_stats.leave(mut s.stats.sections, "authority")
+        compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
+        if !pack_proofs(m, c, idx, local_base, mut s, mut walk, !inspect) {
+            return Ok(false)
+        }
+        compile_stats.lap(mut s.stats, compile_stats.PROOF_WRITE, 0)
+        compile_stats.enter(mut s.stats.sections)
+        let prior = view s.recording.previous.facts.card
+        if let Some(
+            card,
+        ) = prior && inspect
+            && same_slots(s.recording)
+            && list.len(s.recording.unchanged) >= c.generic.functions {
+            let changed = changed_bodies(s.recording, c.generic.functions)
+            let replay = replay_cards(m, c, row.ceilings, changed, c.generic.functions, card.data)
+            if let Ok(take found) = take replay {
+                cards = take found
+            }
+        }
+        if !c.unread.needs_facts {
+            let served = judge_walked(
+                m,
+                c,
+                row,
                 local_base,
-                constant_end,
-                selected,
-                take kept,
-                purpose != InspectDeclarations && purpose != InspectAside,
-                mut s.stats.sections,
+                take scope,
+                take walk,
+                [],
+                [],
+                names,
+                mut s.recording.own,
+                s.shares,
+                mut s.held.facts,
+                mut cards,
             )?
-            if !s.captured.active {
-                s.recording.values = take values
-            } else if let Some(schedule) = capture {
-                // An empty record leaves this exact package out of future recording attempts.
-                let data = if list.is_empty(values) {
-                    []
-                } else {
-                    pack_values(m, c, values)
-                }
-                s.captured.next = Some(ResidentValues(schedule: schedule, data: take data))
-            }
-            compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, constant_end)
-            let flowing = compile_stats.open(mut s.stats.sections)
-            let flowed = flow_stages(
+            c.served = take served
+        }
+        compile_stats.leave(mut s.stats.sections, "authority")
+    }
+    compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
+    if selected == None {
+        let mut walk = no_walk()
+        if !pack_proofs(m, c, idx, local_base, mut s, mut walk, !inspect) {
+            return Ok(false)
+        }
+    }
+    if !saves_proofs(s.recording) {
+        return Ok(true)
+    }
+    // Recipe saves have no held directory to carry the declaration
+    // pages that an ordered body edit left on disk.
+    if s.recipe && s.recording.names == Ordered && list.is_empty(s.recording.next.names.rows) {
+        let (take names, _) = name_table(m, c, mut idx)
+        s.recording.next.names = take names
+    }
+    save_contributions(m, c, selected, mut s.recording)
+    if let Some(book) = view s.held.walked.kept {
+        s.recording.next.facts.addresses = seal_fact(pack_addresses(book))
+    }
+    if s.recording.next.schedule != [0; 8] && !list.is_empty(s.recording.copy_inputs) {
+        let inputs = replace(mut s.recording.copy_inputs, [])
+        s.recording.next.facts.copy_inputs = seal_fact(take inputs)
+    }
+    if s.recording.next.facts != no_check_facts() {
+        s.recording.next.facts.card = seal_fact(take cards)
+    }
+    Ok(true)
+}
+
+fn round_with_session(
+    selected: Option[MemberEntry],
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut s: Session,
+    mut bodies: SessionBodies,
+    mut r: Rounds,
+    purpose: CheckPurpose,
+    mut single: Option[source.syntax.Bases],
+    collecting: bool,
+) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
+    let inspect = purpose != FailFast && purpose != OneShotFailFast
+    let one_shot = purpose == RefusalCase || purpose == OneShotFailFast
+    c.item.inspection.enabled = inspect
+    c.item.inspection.source_only = inspect && prelude(m) == None && staged_prelude(m) == None
+    if one_shot {
+        begin_templates(m, c, mut s.recording)
+    }
+    let Some((entry, constant_end)) = session_headers(m, mut c, mut s, mut r, selected)? else {
+        return Ok((None, ir.empty_list(), unread_round(s, r.work)))
+    }
+    let settled_args = !list.is_empty(r.work.unsettled) || list.is_empty(c.generic.instances.args)
+    let indexing = compile_stats.open(mut s.stats.sections)
+    settle_keys(mut c, mut r.work)
+    // As in `round`: while headers still request copies no body is checked, and a
+    // discovery round skips a body that saw no pending instance. Only a complete
+    // round, which checks every body, finishes the check.
+    let complete = list.is_empty(r.settled)
+    let stable = !requested(c)
+    let dirty = if stable {
+        start_discovery(m, mut r.settled)
+    } else {
+        None
+    }
+    let recorded = records_proofs(s.recording) && stable
+    if !one_shot || recorded {
+        if !one_shot && list.is_empty(bodies.prefixes) {
+            bodies.prefixes = display_prefixes(m)
+        }
+        let stable_names = r.idx.stable_headers
+        index_declarations(m, c, mut r.idx, replace(mut s.recording.copy_names, []))
+        if !one_shot && option.is_none(r.work.bindings) {
+            r.work.bindings = Some(lookup_context(m, c, r.idx))
+        }
+        compile_stats.close(mut s.stats.sections, indexing, "name_index", list.len(r.idx.fn_names))
+        if recorded
+            && !compare_round_proofs(
                 m,
                 mut c,
-                mut rev_idx,
-                s.recording,
+                mut s,
+                mut r,
+                selected,
+                complete,
+                stable_names,
+                settled_args,
+            ) {
+            return Ok((entry, [], unread_round(s, r.work)))
+        }
+    }
+    compile_stats.lap(mut s.stats, compile_stats.KEYS, list.len(r.idx.fn_names))
+    let mut updates = BodyUpdates(
+        same_bindings: !one_shot && s.lookup_context == r.work.bindings,
+        live: [],
+        diagnoses: ir.empty_list(),
+        all_present: true,
+        refreshed: [],
+        promoted: [],
+        captures: [],
+        withheld: map.new(),
+    )
+    let mut local_base: List[u32] = list.with_capacity(list.len(m.functions))
+    let mut skip_moves: List[bool] = list.with_capacity(list.len(m.functions))
+    let before = if s.stats.enabled {
+        compile_stats.attempts(s.stats)
+    } else {
+        0u64
+    }
+    let mut checked_count = 0u64
+    let mut reused_count = 0u64
+    if recorded && complete {
+        let can_judge = if let Some(row) = selected && purpose == OneShotFailFast {
+            let i: u64 = int.widen(row.row)
+            row.library
+                || (i < list.len(m.functions) && !m.functions[i].test && !m.functions[i].sim)
+        } else {
+            false
+        }
+        reused_count = leave_unread(
+            m,
+            mut c,
+            can_judge,
+            mut r.idx,
+            mut s.recording,
+            r.work,
+            mut r.settled,
+            mut s.stats,
+        )
+    }
+    if stable {
+        open_bodies(m, mut c, mut r.work.opened)?
+        if !complete && option.is_some(single) {
+            finish_discovery(m, mut c, mut r.headers, false, None)
+            return Ok((entry, [], unread_round(s, r.work)))
+        }
+        c.waits.collect = complete || !one_shot || collecting
+        c.waits.discovery = !complete
+    }
+    // More cached bodies than the original functions and one copy suggest
+    // a larger batch. This hint never decides which copies to make.
+    let tentative = s.recording.mode == Resident
+        && r.work.rounds == 1
+        && list.len(s.entries) <= list.len(m.functions) + 1
+        && !s.recording.templates.spent
+        && !requested(c)
+        && list.is_empty(c.item.inspection.refusals)
+        && !declares_generics(m, c)
+    let numbered = reused_count > 0 && !list.is_empty(s.recording.deferred)
+    let parallel = if one_shot && stable && !numbered {
+        check_bodies_recorded(
+            mut s.recording,
+            m,
+            mut c,
+            complete,
+            inspect,
+            r.idx,
+            mut r.work,
+            mut r.settled,
+            mut local_base,
+            mut skip_moves,
+            mut checked_count,
+            mut reused_count,
+            mut s.stats,
+        )?
+    } else {
+        None
+    }
+    let mut proofs: Bytes = []
+    let serial = option.is_none(parallel)
+    let counter = native.thread_counter(s.stats.enabled && serial)
+    if serial {
+        for i in 0u64 .. list.len(m.functions) {
+            if i > 0 && c.generic.pending && pause_discovery(m, c, tentative, mut single) {
+                break
+            }
+            if i == c.generic.functions && finish_callback_batch(m, mut c, mut single) {
+                break
+            }
+            if !one_shot && i == list.len(bodies.current) {
+                ir.push(mut bodies.current, None);
+                ir.push(mut r.work.keys, None)
+            }
+            ir.push(mut local_base, ir.narrow(list.len(c.item.local_ty)))
+            // Discovery scans every row on each pass. Passing the whole
+            // function to has_body expands even rows we immediately skip.
+            let f = m.functions[i]
+            if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+                ir.push(mut skip_moves, false);
+                continue
+            }
+            if !stable || !complete && r.settled[i] {
+                ir.push(mut skip_moves, true);
+                continue
+            }
+            if number_unread(m, mut c, s.recording, i) {
+                if numbered && !number_unread_inputs(m, mut c, r.idx, s.recording, i) {
+                    retry_read(mut s, "unread_inputs")
+                    return Ok((entry, ir.empty_list(), unread_round(s, r.work)))
+                }
+                ir.push(mut skip_moves, true);
+                continue
+            }
+            c.generic.pending = false
+            if inspect && option.is_some(ir.map_get(c.item.inspection.unresolved, i)) {
+                if !one_shot {
+                    bodies.current[i] = None
+                }
+                ir.push(mut skip_moves, true)
+                continue
+            }
+            let reused = if one_shot {
+                c.session.unit = f.unit
+                let (
+                    good,
+                    reused,
+                ) = inspect_recorded(
+                    m,
+                    mut c,
+                    mut r.idx,
+                    i,
+                    complete,
+                    s.recording,
+                    r.work,
+                    mut proofs,
+                    mut s.stats,
+                    native.counter_handle(counter),
+                )?
+                r.settled[i] = !c.generic.pending
+                ir.push(mut skip_moves, reused || !good)
+                if recorded {
+                    end_visit(mut c, mut r.work, i)
+                    if reused {
+                        s.recording.kept[i] = true
+                    } else {
+                        mark_revisited(mut r.work, i)
+                    }
+                }
+                reused
+            } else {
+                visit_resident(
+                    m,
+                    mut c,
+                    mut s,
+                    mut r,
+                    mut bodies,
+                    mut updates,
+                    i,
+                    mut skip_moves,
+                    counter,
+                )?
+            }
+            if reused {
+                reused_count += 1
+            } else {
+                checked_count += 1
+            }
+        }
+    }
+    if s.stats.enabled {
+        compile_stats.body_round(mut s.stats, before, checked_count, reused_count)
+    }
+    if serial {
+        if recorded {
+            ir.push(mut s.recording.fresh, take proofs)
+        }
+        compile_stats.lap_alone(mut s.stats, compile_stats.BODIES, checked_count + reused_count)
+    }
+    if option.is_some(single) && retry_batch(c, false) {
+        return Ok((entry, [], unread_round(s, r.work)))
+    }
+    if !one_shot
+        && option.is_none(single)
+        && c.waits.collect
+        && list.is_empty(c.waits.known)
+        && !list.is_empty(c.waits.watchers) {
+        keep_callback_visits(m, c, mut r.idx, mut r.work, r.settled, updates.captures)
+    }
+    if complete && c.waits.collect && !requested(c) {
+        single = None
+        round_waits(mut m, mut c, mut s, r.work.opened, mut skip_moves)?
+        if c.waits.again {
+            return Ok((entry, [], unread_round(s, r.work)))
+        }
+    }
+    let (
+        take kept,
+        take earlier,
+    ) = round_demand(m, mut c, mut s, mut r, selected, local_base, complete, dirty)?
+    if complete && !requested(c) && s.recording.reads != StartOver {
+        session_moves(m, mut c, local_base, take skip_moves, parallel == Some(true), mut s.stats)?
+        // Move checking can add refusals after demand was settled.
+        let run = list.is_empty(m.faults) && constants_run(c.item.inspection.refusals)
+        if run {
+            round_values(
+                mut m,
+                mut c,
+                mut s,
+                selected,
+                r.idx.fn_names,
                 local_base,
-                inspect,
-                mut s.stats,
+                constant_end,
+                take kept,
+                purpose,
             )?
-            compile_stats.close(mut s.stats.sections, flowing, "flow_checks", 0)
-            if !flowed {
-                s.recording.reads = StartOver
-                compile_stats.read_again(mut s.stats.sections, "flow")
-            }
-            // The words of the constants join the literals.
-            // A recipe reads every body, and refuses a revision when it is written.
-            if !s.recipe {
-                let doubting = compile_stats.open(mut s.stats.sections)
-                let certain = unread_fits(m, c)
-                    && doubt_revisions(
-                        m,
-                        mut c,
-                        mut rev_idx,
-                        s.recording,
-                        entry,
-                        local_base,
-                        mut s.stats,
-                    )?
-                compile_stats.close(mut s.stats.sections, doubting, "revision_doubt", 0)
-                if !certain {
-                    s.recording.reads = StartOver
-                    compile_stats.read_again(mut s.stats.sections, "revision")
+        } else if selected != None && !inspect {
+            return Error(ir.dup(c.item.inspection.refusals[0u64].1))
+        } else {
+            leave_items(mut c)
+        }
+        round_flow(m, mut c, mut s, mut r.idx, entry, run, local_base)?
+        if run && !requested(c) && s.recording.reads != StartOver {
+            let accepted = list.is_empty(c.item.inspection.refusals)
+            if accepted && one_shot {
+                if !write_round(
+                    m,
+                    mut c,
+                    mut s,
+                    mut r.idx,
+                    selected,
+                    local_base,
+                    take earlier,
+                    recorded,
+                )? {
+                    return Ok((entry, [], unread_round(s, r.work)))
                 }
-            }
-            compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
-            if !requested(c)
-                && list.is_empty(c.item.inspection.refusals)
-                && s.recording.reads != StartOver {
-                // One check of a command, or a build that a later one may go on from, saves what it judged.
-                let name_count = if recorded
-                    && saves_proofs(s.recording)
-                    && (inspect || s.recording.next.build != None)
-                    && selected != None
-                    && !c.unread.doubted {
-                    list.len(rev_idx.fn_names)
-                } else {
-                    0u64
-                }
-                let names = ir.slice_list(rev_idx.fn_names, 0, name_count)
-                let mut cards: Bytes = []
-                if let Some(row) = selected && one_shot {
-                    // Saving the proofs reads each new body, which the judgement asks for as well.
-                    compile_stats.enter(mut s.stats.sections)
-                    let (
-                        take scope,
-                        take w,
-                    ) = begin_authority(m, c, row, local_base, s.recipe, !list.is_empty(names))?
-                    let mut walk = take w
-                    resume_walk(s.recording, row, scope, take earlier, mut walk)
-                    if c.unread.needs_facts {
-                        // A missing grant row, a new ceiling read or a refusal
-                        // needs real expression sites. Restart before committing
-                        // any proof, so that pass sees all the columns.
-                        if !option.is_some(walk.earlier)
-                            || ceilings_touched(m, row.ceilings, walk.read) {
-                            s.recording.reads = StartOver
-                            compile_stats.read_again(mut s.stats.sections, "ceilings")
-                            return Ok((entry, ir.empty_list(), unread_round(s, work)))
-                        }
-                        let mut nodes = bare_nodes(0)
-                        facts_before(m, c, list.len(m.functions), mut nodes, mut walk)
-                        let Some(
-                            take served,
-                        ) = judge_resumed(
-                            m,
-                            c,
-                            row,
-                            scope,
-                            replace(mut walk, no_walk()),
-                            names,
-                            mut s.recording.own,
-                            s.shares,
-                            mut s.held.facts,
-                        ) else {
-                            s.recording.reads = StartOver
-                            compile_stats.read_again(mut s.stats.sections, "authority")
-                            return Ok((entry, ir.empty_list(), unread_round(s, work)))
-                        }
-                        c.served = take served
-                    }
-                    compile_stats.leave(mut s.stats.sections, "authority")
-                    compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
-                    if !pack_proofs(
-                        m,
-                        c,
-                        rev_idx,
-                        local_base,
-                        mut s,
-                        mut walk,
-                        purpose == OneShotFailFast,
-                    ) {
-                        return Ok((entry, ir.empty_list(), unread_round(s, work)))
-                    }
-                    compile_stats.lap(mut s.stats, compile_stats.PROOF_WRITE, 0)
-                    compile_stats.enter(mut s.stats.sections)
-                    if inspect
-                        && same_slots(s.recording)
-                        && list.len(s.recording.unchanged) >= c.generic.functions {
-                        let changed = changed_bodies(s.recording, c.generic.functions)
-                        if let Some(card) = view s.recording.previous.facts.card {
-                            let replay = replay_cards(
-                                m,
-                                c,
-                                row.ceilings,
-                                changed,
-                                c.generic.functions,
-                                card.data,
-                            )
-                            if let Ok(take found) = take replay {
-                                cards = take found
-                            }
-                        }
-                    }
-                    if !c.unread.needs_facts {
-                        match judge_walked(
+            } else if !one_shot {
+                if accepted {
+                    if let Some(row) = selected {
+                        compile_stats.enter(mut s.stats.sections)
+                        let served = member_authority(
                             m,
                             c,
                             row,
                             local_base,
-                            take scope,
-                            take walk,
+                            false,
+                            bodies.current,
+                            updates.captures,
                             [],
-                            [],
-                            names,
                             mut s.recording.own,
-                            s.shares,
-                            mut s.held.facts,
-                            mut cards,
-                        ) {
-                            Ok(take served) => {
-                                c.served = take served
-                            }
-                            Error(take r) => return Error(take r),
-                        }
+                        )?
+                        c.served = take served
+                        compile_stats.leave(mut s.stats.sections, "authority")
                     }
-                    compile_stats.leave(mut s.stats.sections, "authority")
-                } else if let Some(row) = selected {
-                    compile_stats.enter(mut s.stats.sections)
-                    c
-                        .served = member_authority(
-                        m,
-                        c,
-                        row,
-                        local_base,
-                        false,
-                        bodies,
-                        updates.captures,
-                        names,
-                        mut s.recording.own,
-                    )?
-                    compile_stats.leave(mut s.stats.sections, "authority")
+                    compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
                 }
-                compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
-                if !one_shot {
-                    // A session that has accepted nothing yet has no body to lose.
-                    if let Some(b) = bindings && (purpose != InspectAside || s.revision == 0) {
-                        commit_session(
-                            mut s,
-                            m,
-                            c,
-                            mut rev_idx,
-                            outline,
-                            updates,
-                            b,
-                            inspect,
-                            mut work,
-                        )
-                    }
-                } else if selected == None {
-                    let mut walk = no_walk()
-                    if !pack_proofs(
-                        m,
-                        c,
-                        rev_idx,
-                        local_base,
-                        mut s,
-                        mut walk,
-                        purpose == OneShotFailFast,
-                    ) {
-                        return Ok((entry, ir.empty_list(), unread_round(s, work)))
-                    }
-                }
-                // Recipe saves have no held directory to carry the declaration
-                // pages that an ordered body edit left on disk.
-                if s.recipe
-                    && s.recording.names == Ordered
-                    && saves_proofs(s.recording)
-                    && list.is_empty(s.recording.next.names.rows) {
-                    let (take names, _) = name_table(m, c, mut rev_idx)
-                    s.recording.next.names = take names
-                }
-                save_contributions(m, c, selected, mut s.recording)
-                if let Some(book) = view s.held.walked.kept && saves_proofs(s.recording) {
-                    s.recording.next.facts.addresses = seal_fact(pack_addresses(book))
-                }
-                if saves_proofs(s.recording)
-                    && s.recording.next.schedule != [0; 8]
-                    && !list.is_empty(s.recording.copy_inputs) {
-                    let inputs = replace(mut s.recording.copy_inputs, [])
-                    s.recording.next.facts.copy_inputs = seal_fact(take inputs)
-                }
-                if saves_proofs(s.recording) && s.recording.next.facts != no_check_facts() {
-                    s.recording.next.facts.card = seal_fact(replace(mut cards, []))
-                }
+                commit_session(mut s, m, c, mut r, bodies, mut updates, purpose)
+            }
+            if accepted {
                 compile_stats.lap(
                     mut s.stats,
                     compile_stats.PROOF_WRITE,
@@ -3826,37 +3954,25 @@ fn round_with_session(
                         checked_count
                     },
                 )
-            } else if !requested(c) && inspects_written(purpose) && s.recording.reads != StartOver {
-                if let Some(b) = bindings {
-                    withhold_refused(m, c, rev_idx, bodies, updates.captures, mut updates.withheld)
-                    commit_session(mut s, m, c, mut rev_idx, outline, updates, b, inspect, mut work)
-                }
-            }
-        } else if selected != None && !inspect {
-            return Error(ir.dup(c.item.inspection.refusals[0u64].1))
-        } else {
-            leave_items(mut c)
-            if !flow_stages(m, mut c, mut rev_idx, s.recording, local_base, inspect, mut s.stats)? {
-                s.recording.reads = StartOver
-                compile_stats.read_again(mut s.stats.sections, "flow")
             }
         }
     }
     while let Some(take cap) = ir.pop(mut updates.captures) {
         let PendingCapture(fn_index: i, nodes: take nodes, ..) = take cap
-        bodies[i] = Some(take nodes)
+        bodies.current[i] = Some(take nodes)
     }
+    let BodyUpdates(diagnoses: take body_diags, ..) = take updates
     let diag = RevisionDiagnosis(
         checked: checked_count,
-        rounds: work.rounds,
-        bodies_resolved: work.resolved,
-        keys_built: work.built,
-        keys_reused: work.reused,
+        rounds: r.work.rounds,
+        bodies_resolved: r.work.resolved,
+        keys_built: r.work.built,
+        keys_reused: r.work.reused,
         reused: reused_count,
         bodies: take body_diags,
         retained: retained(s),
     )
-    Ok((entry, local_base, diag))
+    Ok((entry, take local_base, take diag))
 }
 
 // The diagnosis of a round that a refused declaration ended before any body.
@@ -4109,8 +4225,7 @@ fn check_session_product(
     if s.shares {
         s.held.wrappers = take mapped
     }
-    let schemas = ir.dup(s.rewritten.schemas)
-    schema_paths(m, schemas)?
+    schema_paths(m, s.rewritten.schemas)?
     compile_stats.lap(
         mut s.stats,
         compile_stats.IMPORTS,
@@ -4121,17 +4236,14 @@ fn check_session_product(
     let mut known_waits: List[bool] = []
     let mut pending_waits = new_discovery()
     let mut partial = records_proofs(s.recording)
-    // Instantiation only appends syntax. Once established for this read, node IDs
-    // survive these rounds.
-    let mut bodies: List[Option[BodyNodes]] = ir.empty_list()
     // Sealing headers can move the input checkpoint before the first body. Keep its identity
     // across all rounds so even the first reconciliation binds its facts to this input.
-    let outline = (s.recording.next.guard, s.recording.next.context)
+    let input_context = s.recording.next.context
     let texts = if s.recording.mode == Resident {
         r.idx.input_context = if list.is_empty(s.recording.next.texts) {
             [0; 8]
         } else {
-            outline.1
+            input_context
         }
         ir.dup(s.recording.next.bodies)
     } else {
@@ -4146,7 +4258,14 @@ fn check_session_product(
     } else {
         []
     }
-    let mut previous = take_package_nodes(m, outline.1, files, texts, take held)
+    let mut bodies = SessionBodies(
+        guard: s.recording.next.guard,
+        context: input_context,
+        previous: take_package_nodes(m, input_context, files, texts, take held),
+        texts: take texts,
+        prefixes: [],
+        current: [],
+    )
     let written = source.syntax.extent(m)
     let written_bytes = list.len(m.source)
     if purpose == InspectAside {
@@ -4164,7 +4283,9 @@ fn check_session_product(
     }
     if (purpose == OneShotFailFast || purpose == RefusalCase && option.is_some(selected))
         && records_proofs(s.recording) {
+        let schemas = replace(mut s.rewritten.schemas, [])
         resume_build(mut s, mut m, selected, schemas, own, mut r)
+        s.rewritten.schemas = take schemas
     }
     let discover_copies = records_proofs(s.recording)
         && s.recording.previous.checked_pages.count > list.len(m.functions)
@@ -4182,7 +4303,7 @@ fn check_session_product(
             ir.clear(mut known_waits)
             pending_waits = new_discovery()
             partial = records_proofs(s.recording)
-            ir.clear(mut bodies)
+            ir.clear(mut bodies.current)
             s.recording.names = Unnamed
             s.recording.templates = no_templates()
             s.recording.templates.spent = true
@@ -4214,17 +4335,10 @@ fn check_session_product(
             selected,
             mut m,
             mut c,
-            schemas,
             mut s,
-            outline,
-            texts,
-            mut previous,
             mut bodies,
-            mut r.work,
-            mut r.headers,
+            mut r,
             purpose,
-            mut r.settled,
-            mut r.idx,
             mut single,
             collecting_waits(pending_waits),
         )
@@ -4292,7 +4406,7 @@ fn check_session_product(
             // headers now that we know the callback became quiet.
             r = first_round()
             r.entered = replace(mut c.entered, [])
-            ir.clear(mut bodies)
+            ir.clear(mut bodies.current)
             continue
         }
         // The checks of one command are told apart by these names. A build has one check.
@@ -4311,6 +4425,8 @@ fn check_session_product(
         if settle {
             ir.clear(mut r.settled)
         } else if !requested(c) && !explore {
+            let SessionBodies(texts: take texts, current: take current, ..) = take bodies
+            let mut bodies = take current
             let departed = if named || !list.is_empty(s.stats.earlier) {
                 name_bodies(m, c, r.idx.fn_names, mut s.stats, mut rechecked)
             } else {
@@ -4445,7 +4561,7 @@ fn check_session_product(
                 if !list.is_empty(files) {
                     s
                         .node_lists = Some(PackageNodes(
-                        context: outline.1,
+                        context: input_context,
                         files: take files,
                         starts: ir.dup(m.starts),
                         bodies: arc.share(checked.body_nodes),
