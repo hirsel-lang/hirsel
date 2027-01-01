@@ -29,6 +29,93 @@ fn index8(x: u8) -> usize {
     x as usize
 }
 
+fn widen8(x: u8) -> u32 {
+    x as u32
+}
+fn signed(x: u32) -> i32 {
+    x as i32
+}
+fn byte(x: i32) -> u8 {
+    x.clamp(0, 255) as u8
+}
+fn ten(x: i32) -> u32 {
+    x.clamp(0, 1023) as u32
+}
+fn half_channel(x: i32) -> u16 {
+    let y = ((x.clamp(0, 16320) * 4112 + 16384) >> 15) as f32;
+    ((y * f32::from_bits(0x02000000)).to_bits() >> 13) as u16
+}
+
+fn real(x: u32) -> f32 {
+    x as f32
+}
+fn as_float(x: i32) -> f32 {
+    x as f32
+}
+fn positive(x: i32) -> u32 {
+    x as u32
+}
+fn index32(x: u32) -> usize {
+    x as usize
+}
+fn from_real(x: f32) -> u8 {
+    x as u8
+}
+
+fn opaque_pixels(a: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        a[i * 4] = 255;
+        a[i * 4 + 3] = 255;
+    }
+    a[n * 4 - 1] = 128;
+}
+
+fn inverse(a: &mut [u8], n: usize) {
+    for i in 0usize..256 {
+        let v = as_word(i);
+        let factor = if i == 0 {
+            0u32
+        } else if i == 1 {
+            65535
+        } else if i == 255 {
+            256
+        } else {
+            65536 / v
+        };
+        a[4 * n + i * 2] = as8(factor);
+        a[4 * n + i * 2 + 1] = as8(factor >> 8);
+    }
+}
+
+fn prefix(a: &mut [u32], n: usize) {
+    for i in 0usize..4 {
+        a[i] = 0;
+        a[n + 4 + i] = 0;
+    }
+    for i in 0usize..n {
+        let j = n + 4 + i;
+        let upper = a[i + 4] & 255;
+        a[i + 4] = a[i] + upper;
+        a[j + 4] = a[j] + upper + (a[j + 4] & 2040);
+    }
+}
+
+fn stats(a: &mut [u32], n: usize) {
+    for i in 0usize..(n + 1) * 2 {
+        let x = i * 4;
+        let p = a[x] & 255;
+        let q = a[x + 1] & 255;
+        a[x] = 16 * p;
+        a[x + 1] = 16 * q;
+        a[x + 2] = 16 * (p * p + q * q);
+        a[x + 3] = 16 * p * q;
+    }
+}
+
+fn as_word(x: usize) -> u32 {
+    x as u32
+}
+
 fn small(x: u8) -> u16 {
     x as u16
 }
@@ -1967,12 +2054,1175 @@ fn expand_chroma(a: &[u8], d: &mut [u8], n: usize) {
     }
 }
 
-fn run<A: Copy, B: Copy + Default + Into<u64>>(
+fn argb_to_y(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b = u32::from(a[i * 4]);
+        let g = u32::from(a[i * 4 + 1]);
+        let r = u32::from(a[i * 4 + 2]);
+        d[i] = as8((25 * b + 129 * g + 66 * r + 4224) >> 8);
+    }
+}
+
+fn argb_to_uv(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b = (u32::from(a[i * 8])
+            + u32::from(a[i * 8 + 4])
+            + u32::from(a[n * 8 + i * 8])
+            + u32::from(a[n * 8 + i * 8 + 4])
+            + 2)
+            >> 2;
+        let g = (u32::from(a[i * 8 + 1])
+            + u32::from(a[i * 8 + 5])
+            + u32::from(a[n * 8 + i * 8 + 1])
+            + u32::from(a[n * 8 + i * 8 + 5])
+            + 2)
+            >> 2;
+        let r = (u32::from(a[i * 8 + 2])
+            + u32::from(a[i * 8 + 6])
+            + u32::from(a[n * 8 + i * 8 + 2])
+            + u32::from(a[n * 8 + i * 8 + 6])
+            + 2)
+            >> 2;
+        d[i] = as8((32768 + 112 * b - 74 * g - 38 * r) >> 8);
+        d[n + i] = as8((32768 + 112 * r - 94 * g - 18 * b) >> 8);
+    }
+}
+
+fn argb_to_uv444(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b = u32::from(a[i * 4]);
+        let g = u32::from(a[i * 4 + 1]);
+        let r = u32::from(a[i * 4 + 2]);
+        d[i] = as8((32768 + 112 * b - 74 * g - 38 * r) >> 8);
+        d[n + i] = as8((32768 + 112 * r - 94 * g - 18 * b) >> 8);
+    }
+}
+
+fn rgb_to_y(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b = u32::from(a[i * 3]);
+        let g = u32::from(a[i * 3 + 1]);
+        let r = u32::from(a[i * 3 + 2]);
+        d[i] = as8((25 * b + 129 * g + 66 * r + 4224) >> 8);
+    }
+}
+
+fn rgb_to_uv(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b = (u32::from(a[i * 6])
+            + u32::from(a[i * 6 + 3])
+            + u32::from(a[n * 6 + i * 6])
+            + u32::from(a[n * 6 + i * 6 + 3])
+            + 2)
+            >> 2;
+        let g = (u32::from(a[i * 6 + 1])
+            + u32::from(a[i * 6 + 4])
+            + u32::from(a[n * 6 + i * 6 + 1])
+            + u32::from(a[n * 6 + i * 6 + 4])
+            + 2)
+            >> 2;
+        let r = (u32::from(a[i * 6 + 2])
+            + u32::from(a[i * 6 + 5])
+            + u32::from(a[n * 6 + i * 6 + 2])
+            + u32::from(a[n * 6 + i * 6 + 5])
+            + 2)
+            >> 2;
+        d[i] = as8((32768 + 112 * b - 74 * g - 38 * r) >> 8);
+        d[n + i] = as8((32768 + 112 * r - 94 * g - 18 * b) >> 8);
+    }
+}
+
+fn rgb_to_uv444(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b = u32::from(a[i * 3]);
+        let g = u32::from(a[i * 3 + 1]);
+        let r = u32::from(a[i * 3 + 2]);
+        d[i] = as8((32768 + 112 * b - 74 * g - 38 * r) >> 8);
+        d[n + i] = as8((32768 + 112 * r - 94 * g - 18 * b) >> 8);
+    }
+}
+
+fn rgb565_to_y(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b00 = (u32::from(a[i]) >> 0) & 31;
+        let b = (b00 << 3) | (b00 >> 2);
+        let g00 = (u32::from(a[i]) >> 5) & 63;
+        let g = (g00 << 2) | (g00 >> 4);
+        let r00 = (u32::from(a[i]) >> 11) & 31;
+        let r = (r00 << 3) | (r00 >> 2);
+        d[i] = as8((25 * b + 129 * g + 66 * r + 4224) >> 8);
+    }
+}
+
+fn rgb565_to_uv(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b00 = (u32::from(a[i * 2]) >> 0) & 31;
+        let b01 = (u32::from(a[i * 2 + 1]) >> 0) & 31;
+        let b10 = (u32::from(a[n * 2 + i * 2]) >> 0) & 31;
+        let b11 = (u32::from(a[n * 2 + i * 2 + 1]) >> 0) & 31;
+        let b = (((b00 << 3) | (b00 >> 2))
+            + ((b01 << 3) | (b01 >> 2))
+            + ((b10 << 3) | (b10 >> 2))
+            + ((b11 << 3) | (b11 >> 2))
+            + 2)
+            >> 2;
+        let g00 = (u32::from(a[i * 2]) >> 5) & 63;
+        let g01 = (u32::from(a[i * 2 + 1]) >> 5) & 63;
+        let g10 = (u32::from(a[n * 2 + i * 2]) >> 5) & 63;
+        let g11 = (u32::from(a[n * 2 + i * 2 + 1]) >> 5) & 63;
+        let g = (((g00 << 2) | (g00 >> 4))
+            + ((g01 << 2) | (g01 >> 4))
+            + ((g10 << 2) | (g10 >> 4))
+            + ((g11 << 2) | (g11 >> 4))
+            + 2)
+            >> 2;
+        let r00 = (u32::from(a[i * 2]) >> 11) & 31;
+        let r01 = (u32::from(a[i * 2 + 1]) >> 11) & 31;
+        let r10 = (u32::from(a[n * 2 + i * 2]) >> 11) & 31;
+        let r11 = (u32::from(a[n * 2 + i * 2 + 1]) >> 11) & 31;
+        let r = (((r00 << 3) | (r00 >> 2))
+            + ((r01 << 3) | (r01 >> 2))
+            + ((r10 << 3) | (r10 >> 2))
+            + ((r11 << 3) | (r11 >> 2))
+            + 2)
+            >> 2;
+        d[i] = as8((32768 + 112 * b - 74 * g - 38 * r) >> 8);
+        d[n + i] = as8((32768 + 112 * r - 94 * g - 18 * b) >> 8);
+    }
+}
+
+fn argb1555_to_y(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b00 = (u32::from(a[i]) >> 0) & 31;
+        let b = (b00 << 3) | (b00 >> 2);
+        let g00 = (u32::from(a[i]) >> 5) & 31;
+        let g = (g00 << 3) | (g00 >> 2);
+        let r00 = (u32::from(a[i]) >> 10) & 31;
+        let r = (r00 << 3) | (r00 >> 2);
+        d[i] = as8((25 * b + 129 * g + 66 * r + 4224) >> 8);
+    }
+}
+
+fn argb1555_to_uv(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b00 = (u32::from(a[i * 2]) >> 0) & 31;
+        let b01 = (u32::from(a[i * 2 + 1]) >> 0) & 31;
+        let b10 = (u32::from(a[n * 2 + i * 2]) >> 0) & 31;
+        let b11 = (u32::from(a[n * 2 + i * 2 + 1]) >> 0) & 31;
+        let b = (((b00 << 3) | (b00 >> 2))
+            + ((b01 << 3) | (b01 >> 2))
+            + ((b10 << 3) | (b10 >> 2))
+            + ((b11 << 3) | (b11 >> 2))
+            + 2)
+            >> 2;
+        let g00 = (u32::from(a[i * 2]) >> 5) & 31;
+        let g01 = (u32::from(a[i * 2 + 1]) >> 5) & 31;
+        let g10 = (u32::from(a[n * 2 + i * 2]) >> 5) & 31;
+        let g11 = (u32::from(a[n * 2 + i * 2 + 1]) >> 5) & 31;
+        let g = (((g00 << 3) | (g00 >> 2))
+            + ((g01 << 3) | (g01 >> 2))
+            + ((g10 << 3) | (g10 >> 2))
+            + ((g11 << 3) | (g11 >> 2))
+            + 2)
+            >> 2;
+        let r00 = (u32::from(a[i * 2]) >> 10) & 31;
+        let r01 = (u32::from(a[i * 2 + 1]) >> 10) & 31;
+        let r10 = (u32::from(a[n * 2 + i * 2]) >> 10) & 31;
+        let r11 = (u32::from(a[n * 2 + i * 2 + 1]) >> 10) & 31;
+        let r = (((r00 << 3) | (r00 >> 2))
+            + ((r01 << 3) | (r01 >> 2))
+            + ((r10 << 3) | (r10 >> 2))
+            + ((r11 << 3) | (r11 >> 2))
+            + 2)
+            >> 2;
+        d[i] = as8((32768 + 112 * b - 74 * g - 38 * r) >> 8);
+        d[n + i] = as8((32768 + 112 * r - 94 * g - 18 * b) >> 8);
+    }
+}
+
+fn argb4444_to_y(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b00 = (u32::from(a[i]) >> 0) & 15;
+        let b = (b00 << 4) | (b00 >> 0);
+        let g00 = (u32::from(a[i]) >> 4) & 15;
+        let g = (g00 << 4) | (g00 >> 0);
+        let r00 = (u32::from(a[i]) >> 8) & 15;
+        let r = (r00 << 4) | (r00 >> 0);
+        d[i] = as8((25 * b + 129 * g + 66 * r + 4224) >> 8);
+    }
+}
+
+fn argb4444_to_uv(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let b00 = (u32::from(a[i * 2]) >> 0) & 15;
+        let b01 = (u32::from(a[i * 2 + 1]) >> 0) & 15;
+        let b10 = (u32::from(a[n * 2 + i * 2]) >> 0) & 15;
+        let b11 = (u32::from(a[n * 2 + i * 2 + 1]) >> 0) & 15;
+        let b = (((b00 << 4) | (b00 >> 0))
+            + ((b01 << 4) | (b01 >> 0))
+            + ((b10 << 4) | (b10 >> 0))
+            + ((b11 << 4) | (b11 >> 0))
+            + 2)
+            >> 2;
+        let g00 = (u32::from(a[i * 2]) >> 4) & 15;
+        let g01 = (u32::from(a[i * 2 + 1]) >> 4) & 15;
+        let g10 = (u32::from(a[n * 2 + i * 2]) >> 4) & 15;
+        let g11 = (u32::from(a[n * 2 + i * 2 + 1]) >> 4) & 15;
+        let g = (((g00 << 4) | (g00 >> 0))
+            + ((g01 << 4) | (g01 >> 0))
+            + ((g10 << 4) | (g10 >> 0))
+            + ((g11 << 4) | (g11 >> 0))
+            + 2)
+            >> 2;
+        let r00 = (u32::from(a[i * 2]) >> 8) & 15;
+        let r01 = (u32::from(a[i * 2 + 1]) >> 8) & 15;
+        let r10 = (u32::from(a[n * 2 + i * 2]) >> 8) & 15;
+        let r11 = (u32::from(a[n * 2 + i * 2 + 1]) >> 8) & 15;
+        let r = (((r00 << 4) | (r00 >> 0))
+            + ((r01 << 4) | (r01 >> 0))
+            + ((r10 << 4) | (r10 >> 0))
+            + ((r11 << 4) | (r11 >> 0))
+            + 2)
+            >> 2;
+        d[i] = as8((32768 + 112 * b - 74 * g - 38 * r) >> 8);
+        d[n + i] = as8((32768 + 112 * r - 94 * g - 18 * b) >> 8);
+    }
+}
+
+fn i444_to_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i])) - 128;
+        let v = signed(u32::from(a[n * 2 + i])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn i444_to_rgb24(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i])) - 128;
+        let v = signed(u32::from(a[n * 2 + i])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 3] = byte(b >> 6);
+        d[i * 3 + 1] = byte(g >> 6);
+        d[i * 3 + 2] = byte(r >> 6);
+    }
+}
+
+fn i422_to_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2])) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn i210_to_argb(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((((luma << 6) | (luma >> 4)) * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2]) >> 2) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2]) >> 2) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn i410_to_argb(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((((luma << 6) | (luma >> 4)) * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i]) >> 2) - 128;
+        let v = signed(u32::from(a[n * 2 + i]) >> 2) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn i210_alpha_to_argb(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((((luma << 6) | (luma >> 4)) * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2]) >> 2) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2]) >> 2) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = as8(u32::from(a[n * 2 + i]) >> 2);
+    }
+}
+
+fn i410_alpha_to_argb(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((((luma << 6) | (luma >> 4)) * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i]) >> 2) - 128;
+        let v = signed(u32::from(a[n * 2 + i]) >> 2) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = as8(u32::from(a[n * 3 + i]) >> 2);
+    }
+}
+
+fn i212_to_argb(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((((luma << 4) | (luma >> 8)) * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2]) >> 4) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2]) >> 4) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn i210_to_ar30(a: &[u16], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((((luma << 6) | (luma >> 4)) * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2]) >> 2) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2]) >> 2) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = ten(b >> 4) | (ten(g >> 4) << 10) | (ten(r >> 4) << 20) | 0xc0000000;
+    }
+}
+
+fn i210_to_ab4h(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((((luma << 6) | (luma >> 4)) * 18997) >> 16) - 1192;
+        let u = signed(u32::from(a[n + i / 2]) >> 2) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2]) >> 2) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = half_channel(r);
+        d[i * 4 + 1] = half_channel(g);
+        d[i * 4 + 2] = half_channel(b);
+        d[i * 4 + 3] = 15360;
+    }
+}
+
+fn i212_to_ar30(a: &[u16], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((((luma << 4) | (luma >> 8)) * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2]) >> 4) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2]) >> 4) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = ten(b >> 4) | (ten(g >> 4) << 10) | (ten(r >> 4) << 20) | 0xc0000000;
+    }
+}
+
+fn i410_to_ar30(a: &[u16], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((((luma << 6) | (luma >> 4)) * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i]) >> 2) - 128;
+        let v = signed(u32::from(a[n * 2 + i]) >> 2) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = ten(b >> 4) | (ten(g >> 4) << 10) | (ten(r >> 4) << 20) | 0xc0000000;
+    }
+}
+
+fn p210_to_argb(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + (i / 2) * 2]) >> 8) - 128;
+        let v = signed(u32::from(a[n + (i / 2) * 2 + 1]) >> 8) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn p410_to_argb(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i * 2]) >> 8) - 128;
+        let v = signed(u32::from(a[n + i * 2 + 1]) >> 8) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn p210_to_ar30(a: &[u16], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + (i / 2) * 2]) >> 8) - 128;
+        let v = signed(u32::from(a[n + (i / 2) * 2 + 1]) >> 8) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = ten(b >> 4) | (ten(g >> 4) << 10) | (ten(r >> 4) << 20) | 0xc0000000;
+    }
+}
+
+fn p410_to_ar30(a: &[u16], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i * 2]) >> 8) - 128;
+        let v = signed(u32::from(a[n + i * 2 + 1]) >> 8) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = ten(b >> 4) | (ten(g >> 4) << 10) | (ten(r >> 4) << 20) | 0xc0000000;
+    }
+}
+
+fn i422_to_ar30(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1184;
+        let u = signed(u32::from(a[n + i / 2])) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = ten(b >> 4) | (ten(g >> 4) << 10) | (ten(r >> 4) << 20) | 0xc0000000;
+    }
+}
+
+fn i444_alpha_to_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i])) - 128;
+        let v = signed(u32::from(a[n * 2 + i])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = as8(u32::from(a[n * 3 + i]) >> 0);
+    }
+}
+
+fn i422_alpha_to_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2])) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = as8(u32::from(a[n * 2 + i]) >> 0);
+    }
+}
+
+fn i422_to_rgb24(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2])) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 3] = byte(b >> 6);
+        d[i * 3 + 1] = byte(g >> 6);
+        d[i * 3 + 2] = byte(r >> 6);
+    }
+}
+
+fn i422_to_argb4444(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2])) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = as16(
+            ((widen8(byte(b >> 6)) >> 4) << 0)
+                | ((widen8(byte(g >> 6)) >> 4) << 4)
+                | ((widen8(byte(r >> 6)) >> 4) << 8)
+                | 0xf000,
+        );
+    }
+}
+
+fn i422_to_argb1555(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2])) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = as16(
+            ((widen8(byte(b >> 6)) >> 3) << 0)
+                | ((widen8(byte(g >> 6)) >> 3) << 5)
+                | ((widen8(byte(r >> 6)) >> 3) << 10)
+                | 0x8000,
+        );
+    }
+}
+
+fn i422_to_rgb565(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2])) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = as16(
+            ((widen8(byte(b >> 6)) >> 3) << 0)
+                | ((widen8(byte(g >> 6)) >> 2) << 5)
+                | ((widen8(byte(r >> 6)) >> 3) << 11),
+        );
+    }
+}
+
+fn nv12_to_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + (i / 2) * 2])) - 128;
+        let v = signed(u32::from(a[n + (i / 2) * 2 + 1])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn nv21_to_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + (i / 2) * 2 + 1])) - 128;
+        let v = signed(u32::from(a[n + (i / 2) * 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn nv12_to_rgb24(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + (i / 2) * 2])) - 128;
+        let v = signed(u32::from(a[n + (i / 2) * 2 + 1])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 3] = byte(b >> 6);
+        d[i * 3 + 1] = byte(g >> 6);
+        d[i * 3 + 2] = byte(r >> 6);
+    }
+}
+
+fn nv21_to_rgb24(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + (i / 2) * 2 + 1])) - 128;
+        let v = signed(u32::from(a[n + (i / 2) * 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 3] = byte(b >> 6);
+        d[i * 3 + 1] = byte(g >> 6);
+        d[i * 3 + 2] = byte(r >> 6);
+    }
+}
+
+fn nv12_to_rgb565(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + (i / 2) * 2])) - 128;
+        let v = signed(u32::from(a[n + (i / 2) * 2 + 1])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i] = as16(
+            ((widen8(byte(b >> 6)) >> 3) << 0)
+                | ((widen8(byte(g >> 6)) >> 2) << 5)
+                | ((widen8(byte(r >> 6)) >> 3) << 11),
+        );
+    }
+}
+
+fn yuy2_to_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[2 * i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[(i / 2) * 4 + 1])) - 128;
+        let v = signed(u32::from(a[(i / 2) * 4 + 3])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn uyvy_to_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[2 * i + 1]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[(i / 2) * 4])) - 128;
+        let v = signed(u32::from(a[(i / 2) * 4 + 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = byte(b >> 6);
+        d[i * 4 + 1] = byte(g >> 6);
+        d[i * 4 + 2] = byte(r >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn i422_to_rgba(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        let u = signed(u32::from(a[n + i / 2])) - 128;
+        let v = signed(u32::from(a[n + n / 2 + i / 2])) - 128;
+        let b = y + u * 128;
+        let g = y - u * 25 - v * 52;
+        let r = y + v * 102;
+        d[i * 4] = 255;
+        d[i * 4 + 1] = byte(b >> 6);
+        d[i * 4 + 2] = byte(g >> 6);
+        d[i * 4 + 3] = byte(r >> 6);
+    }
+}
+
+fn i400_to_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let luma = u32::from(a[i]);
+        let y = signed((luma * 257 * 18997) >> 16) - 1160;
+        d[i * 4] = byte(y >> 6);
+        d[i * 4 + 1] = byte(y >> 6);
+        d[i * 4 + 2] = byte(y >> 6);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn add_channels(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = u8::saturating_add(a[i], a[n + i]);
+    }
+}
+
+fn subtract_channels(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = u8::saturating_sub(a[i], a[n + i]);
+    }
+}
+
+fn multiply_channels(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = as8((u32::from(a[i]) * u32::from(a[n + i]) + 128) >> 8);
+    }
+}
+
+fn edge_x(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let d0 = signed(u32::from(a[i])) - signed(u32::from(a[i + 2]));
+        let d1 = signed(u32::from(a[i + 1 * (n + 2)])) - signed(u32::from(a[i + 1 * (n + 2) + 2]));
+        let d2 = signed(u32::from(a[i + 2 * (n + 2)])) - signed(u32::from(a[i + 2 * (n + 2) + 2]));
+        d[i] = byte(i32::abs(d0 + d1 * 2 + d2));
+    }
+}
+
+fn edge_y(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let d0 = signed(u32::from(a[i])) - signed(u32::from(a[i + 0 + 1 * (n + 2)]));
+        let d1 = signed(u32::from(a[i + 1])) - signed(u32::from(a[i + 1 + 1 * (n + 2)]));
+        let d2 = signed(u32::from(a[i + 2])) - signed(u32::from(a[i + 2 + 1 * (n + 2)]));
+        d[i] = byte(i32::abs(d0 + d1 * 2 + d2));
+    }
+}
+
+fn gradient_gray(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let e = u8::saturating_add(a[i], a[n + i]);
+        d[i * 4] = e;
+        d[i * 4 + 1] = e;
+        d[i * 4 + 2] = e;
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn gradient_xy(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let e = u8::saturating_add(a[i], a[n + i]);
+        d[i * 4] = a[n + i];
+        d[i * 4 + 1] = e;
+        d[i * 4 + 2] = a[i];
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn gradient_plane(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let e = u8::saturating_add(a[i], a[n + i]);
+        d[i] = e;
+    }
+}
+
+fn luminance(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let b = u32::from(a[x]);
+        let g = u32::from(a[x + 1]);
+        let r = u32::from(a[x + 2]);
+        let y: u8 = as8((29 * b + 150 * g + 77 * r + 128) >> 8);
+        d[i * 4] = y;
+        d[i * 4 + 1] = y;
+        d[i * 4 + 2] = y;
+        d[i * 4 + 3] = a[x + 3];
+    }
+}
+
+fn sepia(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let b = u32::from(a[x]);
+        let g = u32::from(a[x + 1]);
+        let r = u32::from(a[x + 2]);
+        d[i * 4] = as8((17 * b + 68 * g + 35 * r) >> 7);
+        d[i * 4 + 1] = clip((22 * b + 88 * g + 45 * r) >> 7);
+        d[i * 4 + 2] = clip((24 * b + 98 * g + 50 * r) >> 7);
+        d[i * 4 + 3] = a[x + 3];
+    }
+}
+
+fn quantize_channels(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let b = u32::from(a[x]);
+        let g = u32::from(a[x + 1]);
+        let r = u32::from(a[x + 2]);
+        d[i * 4] = as8(((b * 4096) >> 16) * 16 + 8);
+        d[i * 4 + 1] = as8(((g * 4096) >> 16) * 16 + 8);
+        d[i * 4 + 2] = as8(((r * 4096) >> 16) * 16 + 8);
+        d[i * 4 + 3] = a[x + 3];
+    }
+}
+
+fn shade(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let b = u32::from(a[x]);
+        let g = u32::from(a[x + 1]);
+        let r = u32::from(a[x + 2]);
+        let opacity = u32::from(a[x + 3]);
+        d[i * 4] = as8((b * 257 * 10023) >> 24);
+        d[i * 4 + 1] = as8((g * 257 * 28013) >> 24);
+        d[i * 4 + 2] = as8((r * 257 * 48059) >> 24);
+        d[i * 4 + 3] = as8((opacity * 257 * 56540) >> 24);
+    }
+}
+
+fn color_matrix(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let b = u32::from(a[x]);
+        let g = u32::from(a[x + 1]);
+        let r = u32::from(a[x + 2]);
+        let opacity = u32::from(a[x + 3]);
+        d[i * 4] = clip((42 * b + 14 * g + 9 * r + 3 * opacity) >> 6);
+        d[i * 4 + 1] = clip((18 * b + 28 * g + 21 * r + 5 * opacity) >> 6);
+        d[i * 4 + 2] = clip((21 * b + 19 * g + 24 * r + 7 * opacity) >> 6);
+        d[i * 4 + 3] = clip((4 * b + 7 * g + 3 * r + 56 * opacity) >> 6);
+    }
+}
+
+fn map_3(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[n * 4 + index8(a[i * 4]) * 4];
+        d[i * 4 + 1] = a[n * 4 + index8(a[i * 4 + 1]) * 4 + 1];
+        d[i * 4 + 2] = a[n * 4 + index8(a[i * 4 + 2]) * 4 + 2];
+        d[i * 4 + 3] = a[i * 4 + 3];
+    }
+}
+
+fn map_4(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[n * 4 + index8(a[i * 4]) * 4];
+        d[i * 4 + 1] = a[n * 4 + index8(a[i * 4 + 1]) * 4 + 1];
+        d[i * 4 + 2] = a[n * 4 + index8(a[i * 4 + 2]) * 4 + 2];
+        d[i * 4 + 3] = a[n * 4 + index8(a[i * 4 + 3]) * 4 + 3];
+    }
+}
+
+fn map_luma(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let b = u32::from(a[x]);
+        let g = u32::from(a[x + 1]);
+        let r = u32::from(a[x + 2]);
+        let base = n * 4 + index32((15 * b + 75 * g + 38 * r) & 32512);
+        d[i * 4] = a[base + index32(b)];
+        d[i * 4 + 1] = a[base + index32(g)];
+        d[i * 4 + 2] = a[base + index32(r)];
+        d[i * 4 + 3] = a[x + 3];
+    }
+}
+
+fn premultiply(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let b = u32::from(a[x]);
+        let g = u32::from(a[x + 1]);
+        let r = u32::from(a[x + 2]);
+        let opacity = u32::from(a[x + 3]);
+        d[i * 4] = as8((b * opacity + 255) >> 8);
+        d[i * 4 + 1] = as8((g * opacity + 255) >> 8);
+        d[i * 4 + 2] = as8((r * opacity + 255) >> 8);
+        d[i * 4 + 3] = a[x + 3];
+    }
+}
+
+fn unpremultiply(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let b = u32::from(a[x]);
+        let g = u32::from(a[x + 1]);
+        let r = u32::from(a[x + 2]);
+        let entry = n * 4 + 2 * index8(a[x + 3]);
+        let factor = u32::from(a[entry]) | (u32::from(a[entry + 1]) << 8);
+        d[i * 4] = clip((b * 257 * factor) >> 16);
+        d[i * 4 + 1] = clip((g * 257 * factor) >> 16);
+        d[i * 4 + 2] = clip((r * 257 * factor) >> 16);
+        d[i * 4 + 3] = a[x + 3];
+    }
+}
+
+fn over_opaque(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let b = u32::from(a[x]);
+        let g = u32::from(a[x + 1]);
+        let r = u32::from(a[x + 2]);
+        let inv = 256 - u32::from(a[x + 3]);
+        d[i * 4] = clip(b + ((inv * u32::from(a[n * 4 + x])) >> 8));
+        d[i * 4 + 1] = clip(g + ((inv * u32::from(a[n * 4 + x + 1])) >> 8));
+        d[i * 4 + 2] = clip(r + ((inv * u32::from(a[n * 4 + x + 2])) >> 8));
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn blend_plane(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let weight = u32::from(a[2 * n + i]);
+        d[i] = as8((weight * u32::from(a[i]) + (255 - weight) * u32::from(a[n + i]) + 255) >> 8);
+    }
+}
+
+fn over_alpha(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 4;
+        let y = n * 4 + x;
+        let front = u32::from(a[x + 3]);
+        let back = u32::from(a[y + 3]);
+        if back == 0 || front == 0 {
+            let source = if back == 0 { x } else { y };
+            for j in 0usize..4 {
+                d[x + j] = a[source + j];
+            }
+        } else {
+            let opacity = front + back - front * back / 255;
+            let ratio = front * 255 / opacity;
+            for j in 0usize..3 {
+                d[x + j] =
+                    as8((u32::from(a[x + j]) * ratio + u32::from(a[y + j]) * (255 - ratio)) / 255);
+            }
+            d[x + 3] = as8(opacity);
+        }
+    }
+}
+
+fn integral_row(a: &[u8], d: &mut [u32], n: usize) {
+    let mut s0 = 0u32;
+    let mut s1 = 0u32;
+    let mut s2 = 0u32;
+    let mut s3 = 0u32;
+    for i in 0usize..n {
+        s0 += u32::from(a[i * 4]);
+        d[i * 4] = u32::wrapping_add(d[i * 4], s0);
+        s1 += u32::from(a[i * 4 + 1]);
+        d[i * 4 + 1] = u32::wrapping_add(d[i * 4 + 1], s1);
+        s2 += u32::from(a[i * 4 + 2]);
+        d[i * 4 + 2] = u32::wrapping_add(d[i * 4 + 2], s2);
+        s3 += u32::from(a[i * 4 + 3]);
+        d[i * 4 + 3] = u32::wrapping_add(d[i * 4 + 3], s3);
+    }
+}
+
+fn integral_average(a: &[u32], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let bottom = n + 4;
+        let lower = a[bottom + i + 4] - a[bottom + i];
+        let upper = a[i + 4] - a[i];
+        d[i] = from_real(real(lower - upper) * 0.125f32);
+    }
+}
+
+fn cubic_channels(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let v = real(u32::from(a[i]));
+        let square = v * v;
+        let cube = square * v;
+        let value = 5.0f32 + 0.75f32 * v + 0.001953125f32 * square - 0.000003814697265625f32 * cube;
+        d[i] = from_real(value);
+    }
+}
+
+fn scale_half(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let value = real(u32::from(a[i])) * (1.0f32 / 65535.0f32);
+        d[i] = as16(f32::to_bits(value * f32::from_bits(0x07800000)) >> 13);
+    }
+}
+
+fn scale_float(a: &[u8], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = real(u32::from(a[i])) * (1.0f32 / 255.0f32);
+    }
+}
+
+fn gauss_vertical_float(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] =
+            a[i] + a[i + n] * 4.0f32 + a[i + n * 2] * 6.0f32 + a[i + n * 3] * 4.0f32 + a[i + n * 4];
+    }
+}
+
+fn gauss_vertical(a: &[u16], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        d[i] = u32::from(a[i])
+            + u32::from(a[i + n]) * 4
+            + u32::from(a[i + n * 2]) * 6
+            + u32::from(a[i + n * 3]) * 4
+            + u32::from(a[i + n * 4]);
+    }
+}
+
+fn gauss_horizontal_float(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = (a[i] + a[i + 1] * 4.0f32 + a[i + 2] * 6.0f32 + a[i + 3] * 4.0f32 + a[i + 4])
+            * 0.00390625f32;
+    }
+}
+
+fn gauss_horizontal(a: &[u32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = as16((a[i] + a[i + 1] * 4 + a[i + 2] * 6 + a[i + 3] * 4 + a[i + 4] + 128) >> 8);
+    }
+}
+
+fn hamming(a: &[u8], d: &mut [u32], n: usize) {
+    let mut total = 0u32;
+    for i in 0usize..n {
+        total += u8::count_ones(a[i] ^ a[n + i]);
+    }
+    d[0] = total;
+}
+
+fn squared_error(a: &[u8], d: &mut [u32], n: usize) {
+    let mut total = 0u32;
+    for i in 0usize..n {
+        let delta = signed(u32::from(a[i])) - signed(u32::from(a[n + i]));
+        total += positive(delta * delta);
+    }
+    d[0] = total;
+}
+
+fn hash_33(a: &[u8], d: &mut [u32], n: usize) {
+    let mut total = 5381u32;
+    for i in 0usize..n {
+        total = u32::wrapping_add(u32::wrapping_mul(total, 33), u32::from(a[i]));
+    }
+    d[0] = total;
+}
+
+fn alpha_position(a: &[u8], d: &mut [u32], n: usize) {
+    d[0] = 0;
+    for i in 0usize..n {
+        if a[i * 4] != 255 {
+            d[0] = 0x41524742;
+            break;
+        }
+        if a[i * 4 + 3] != 255 {
+            d[0] = 0x42475241;
+            break;
+        }
+    }
+}
+
+fn tile_statistics(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let mut left = 0u32;
+        let mut right = 0u32;
+        let mut squares = 0u32;
+        let mut cross = 0u32;
+        for y in 0usize..4 {
+            for x in 0usize..4 {
+                let j = (y * n + i) * 4 + x;
+                let p = u32::from(a[j]);
+                let q = u32::from(a[16 * n + j]);
+                left += p;
+                right += q;
+                squares += p * p + q * q;
+                cross += p * q;
+            }
+        }
+        d[i * 4] = left;
+        d[i * 4 + 1] = right;
+        d[i * 4 + 2] = squares;
+        d[i * 4 + 3] = cross;
+    }
+}
+
+fn window_similarity(a: &[u32], d: &mut [f32], n: usize) {
+    let mut total = 0.0f32;
+    let stride = (n + 1) * 4;
+    let mut prior0 = a[0] + a[stride + 0];
+    let mut prior1 = a[1] + a[stride + 1];
+    let mut prior2 = a[2] + a[stride + 2];
+    let mut prior3 = a[3] + a[stride + 3];
+    for i in 0usize..n {
+        let x = (i + 1) * 4;
+        let next0 = a[x] + a[stride + x];
+        let p = signed(prior0 + next0);
+        prior0 = next0;
+        let next1 = a[x + 1] + a[stride + x + 1];
+        let q = signed(prior1 + next1);
+        prior1 = next1;
+        let next2 = a[x + 2] + a[stride + x + 2];
+        let squares = signed(prior2 + next2);
+        prior2 = next2;
+        let next3 = a[x + 3] + a[stride + x + 3];
+        let cross = signed(prior3 + next3);
+        prior3 = next3;
+        let twice = 2 * p * q;
+        let norms = p * p + q * q;
+        let num = as_float(twice + 26634) * as_float(cross * 128 - twice + 239708);
+        let den = as_float(norms + 26634) * as_float(squares * 64 - norms + 239708);
+        total += num / den;
+    }
+    d[0] = total;
+}
+
+trait Digest {
+    fn digest(self) -> u64;
+}
+
+impl Digest for u8 {
+    fn digest(self) -> u64 {
+        self as u64
+    }
+}
+
+impl Digest for u16 {
+    fn digest(self) -> u64 {
+        self as u64
+    }
+}
+
+impl Digest for u32 {
+    fn digest(self) -> u64 {
+        self as u64
+    }
+}
+
+impl Digest for f32 {
+    fn digest(self) -> u64 {
+        self.to_bits() as u64
+    }
+}
+
+fn run<A: Copy, B: Copy + Default + Digest>(
     rounds: usize,
     n: usize,
     size: usize,
     count: usize,
     limit: u64,
+    prepare: Option<fn(&mut [A], usize)>,
     kernel: fn(&[A], &mut [B], usize),
     cast: fn(u64) -> A,
 ) -> (u128, u64) {
@@ -1983,16 +3233,21 @@ fn run<A: Copy, B: Copy + Default + Into<u64>>(
             cast((seed >> 32) & limit)
         })
         .collect();
+    if let Some(init) = prepare {
+        init(&mut a, n)
+    }
     let mut d = vec![B::default(); count];
     let start = Instant::now();
     for r in 0..rounds {
-        a[r % size] = cast((r as u64) & limit);
+        if prepare.is_none() {
+            a[r % size] = cast((r as u64) & limit);
+        }
         kernel(std::hint::black_box(&a), &mut d, n);
         std::hint::black_box(&d);
     }
     let ns = start.elapsed().as_nanos();
     let digest = d.into_iter().fold(14695981039346656037u64, |h, x| {
-        (h ^ x.into()).wrapping_mul(1099511628211)
+        (h ^ x.digest()).wrapping_mul(1099511628211)
     });
     (ns * 1000 / (rounds * n) as u128, digest)
 }
@@ -2001,35 +3256,75 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let arg = args.next().unwrap();
     if arg == "list" {
-        print!("sample2_u8\t1938\nbox2_u8\t575\nsample4_u8\t2050\nbox4_u8\t188\ncenter_four_u8\t447\nthree_of_4_u8\t965\nthree_of_8_u8\t956\nquarter_three_of_four_u8\t145\nhalf_three_of_four_u8\t139\nbox_three_of_eight_h2_u8\t150\nbox_three_of_eight_h3_u8\t115\npair_u8\t1059\nlinear2_u8\t692\nbilinear2_u8\t160\nrepeat2_u8\t1189\nnearest_u8\t755\nlinear_cols_u8\t397\nsample2_uv_u8\t1154\nbox2_uv_u8\t288\nbox4_uv_u8\t76\nsample6_uv_u8\t1129\nbox6_uv_u8\t258\npair_uv_u8\t697\nlinear2_uv_u8\t311\nbilinear2_uv_u8\t83\nrepeat2_uv_u8\t731\nnearest_uv_u8\t491\nlinear_cols_uv_u8\t240\nsample2_argb_u8\t720\nbox2_argb_u8\t184\nbox4_argb_u8\t40\nsample6_argb_u8\t704\nbox6_argb_u8\t168\nrepeat2_argb_u8\t345\nnearest_argb_u8\t385\nlinear_cols_argb_u8\t159\nvertical_mean_u8\t1252\nvertical_mix_u8\t902\naccumulate_u8\t1770\nsample2_u16\t2143\nbox2_u16\t569\nsample4_u16\t1928\nbox4_u16\t157\ncenter_four_u16\t435\nthree_of_4_u16\t923\nthree_of_8_u16\t935\nquarter_three_of_four_u16\t144\nhalf_three_of_four_u16\t136\nbox_three_of_eight_h2_u16\t154\nbox_three_of_eight_h3_u16\t112\npair_u16\t1196\nlinear2_u16\t634\nbilinear2_u16\t161\nrepeat2_u16\t1436\nnearest_u16\t707\nlinear_cols_u16\t352\nbox2_uv_u16\t318\nbox4_uv_u16\t76\nbox6_uv_u16\t269\npair_uv_u16\t703\nlinear2_uv_u16\t341\nbilinear2_uv_u16\t83\nvertical_mean_u16\t1178\nvertical_mix_u16\t910\naccumulate_u16\t2104\ncolumns_5_u8\t708\ncolumns_varying_u8\t134\ncolumns_3_u8\t879\ncolumns_4_u8\t867\ncolumns_wide_u8\t171\ncolumns_5_u16\t782\ncolumns_varying_u16\t135\ncolumns_wide_u16\t136\ncolumns_varying_uv_u8\t103\ncolumns_3_uv_u8\t383\ncolumns_varying_uv_u16\t100\nsum_tall_rows\t39\ntranspose_8_u8\t781\ntranspose_16_u8\t258\ntranspose_uv_8_u8\t342\ntranspose_uv_16_u8\t124\ntranspose_8_u16\t756\ntranspose_4_u32\t1822\ntranspose_7_u32\t1030\ntranspose_rgb_7_u8\t119\nmean_merge_uv_1\t373\nmean_merge_uv_2\t200\nreduce_depth_1\t836\nreduce_depth_2\t487\nexpand_bgr\t711\nexpand_rgb\t704\nalpha_first\t710\nswap_rgb\t965\ndrop_alpha\t960\nreverse_drop_alpha\t964\ngray_to_bgra\t714\nswap_uv\t1154\ncopy_alpha\t1925\nextract_alpha\t1999\nset_alpha\t1847\nextract_luma\t2031\neven_bytes\t2003\nodd_bytes\t1903\nshuffle_4\t337\nshuffle_8\t198\nunpack_565\t435\npack_565\t854\ndither_565\t254\nunpack_1555\t363\npack_1555\t645\nunpack_4444\t429\npack_4444\t597\nexpand_channels\t557\nreduce_channels\t702\nunpack_1010102\t704\npack_1010102\t447\nexpand_channels_swap\t554\nreduce_channels_swap\t702\nunpack_1010102_swap\t702\npack_1010102_swap\t453\nswap_10bit\t863\nsplit_uv\t676\nmerge_uv\t1093\nsplit_rgb\t510\nmerge_rgb\t892\nsplit_argb\t505\nmerge_argb\t633\nsplit_xrgb\t509\nmerge_xrgb\t714\nsplit_high10\t759\nmerge_high10\t754\nmerge_xr64\t371\nmerge_ar64\t300\nmerge_xrgb16to8\t398\nmerge_argb16to8\t291\nmerge_xr30\t389\ncopy_u8\t27147\ndetile_u8\t186\ncopy_u16\t20360\ndetile_u16\t186\nmirror_1_u8\t1497\nmirror_1_u16\t1475\nmirror_2_u8\t656\nmirror_4_u8\t485\nmirror_3_u8\t543\nreverse_split\t667\ndetile_split\t320\ndetile_interleave\t139\nunpack_tile\t43\nfill_u8\t22834\nfill_u32\t11105\nmultiply_low\t19703\nmultiply_high\t1152\nclamp_depth\t1192\nhigh_byte\t2138\nreplicate_10\t1267\nvideo_range\t1210\nor_pixel\t9695\ninterleave_yuy2\t614\nchroma_yuy2\t611\nchroma_yuy2_mean\t440\nchroma_pairs\t410\ninterleave_uyvy\t633\nchroma_uyvy\t662\nchroma_uyvy_mean\t439\nchroma_box_uv\t280\nchroma_box_vu\t267\nexpand_chroma\t470\n");
+        print!("sample2_u8\t1936\nbox2_u8\t575\nsample4_u8\t1751\nbox4_u8\t193\ncenter_four_u8\t448\nthree_of_4_u8\t951\nthree_of_8_u8\t930\nquarter_three_of_four_u8\t147\nhalf_three_of_four_u8\t138\nbox_three_of_eight_h2_u8\t151\nbox_three_of_eight_h3_u8\t110\npair_u8\t1049\nlinear2_u8\t706\nbilinear2_u8\t165\nrepeat2_u8\t1228\nnearest_u8\t749\nlinear_cols_u8\t391\nsample2_uv_u8\t910\nbox2_uv_u8\t302\nbox4_uv_u8\t75\nsample6_uv_u8\t1152\nbox6_uv_u8\t262\npair_uv_u8\t677\nlinear2_uv_u8\t306\nbilinear2_uv_u8\t81\nrepeat2_uv_u8\t712\nnearest_uv_u8\t469\nlinear_cols_uv_u8\t231\nsample2_argb_u8\t720\nbox2_argb_u8\t182\nbox4_argb_u8\t40\nsample6_argb_u8\t669\nbox6_argb_u8\t168\nrepeat2_argb_u8\t355\nnearest_argb_u8\t385\nlinear_cols_argb_u8\t155\nvertical_mean_u8\t1144\nvertical_mix_u8\t927\naccumulate_u8\t1798\nsample2_u16\t2065\nbox2_u16\t566\nsample4_u16\t1906\nbox4_u16\t154\ncenter_four_u16\t419\nthree_of_4_u16\t940\nthree_of_8_u16\t872\nquarter_three_of_four_u16\t141\nhalf_three_of_four_u16\t134\nbox_three_of_eight_h2_u16\t152\nbox_three_of_eight_h3_u16\t111\npair_u16\t1176\nlinear2_u16\t631\nbilinear2_u16\t161\nrepeat2_u16\t1430\nnearest_u16\t755\nlinear_cols_u16\t358\nbox2_uv_u16\t317\nbox4_uv_u16\t75\nbox6_uv_u16\t262\npair_uv_u16\t706\nlinear2_uv_u16\t336\nbilinear2_uv_u16\t81\nvertical_mean_u16\t1198\nvertical_mix_u16\t917\naccumulate_u16\t1980\ncolumns_5_u8\t705\ncolumns_varying_u8\t136\ncolumns_3_u8\t903\ncolumns_4_u8\t862\ncolumns_wide_u8\t168\ncolumns_5_u16\t678\ncolumns_varying_u16\t135\ncolumns_wide_u16\t134\ncolumns_varying_uv_u8\t102\ncolumns_3_uv_u8\t370\ncolumns_varying_uv_u16\t103\nsum_tall_rows\t39\ntranspose_8_u8\t751\ntranspose_16_u8\t250\ntranspose_uv_8_u8\t339\ntranspose_uv_16_u8\t124\ntranspose_8_u16\t769\ntranspose_4_u32\t1941\ntranspose_7_u32\t926\ntranspose_rgb_7_u8\t119\nmean_merge_uv_1\t375\nmean_merge_uv_2\t197\nreduce_depth_1\t806\nreduce_depth_2\t485\nexpand_bgr\t708\nexpand_rgb\t710\nalpha_first\t712\nswap_rgb\t935\ndrop_alpha\t964\nreverse_drop_alpha\t962\ngray_to_bgra\t710\nswap_uv\t1154\ncopy_alpha\t1924\nextract_alpha\t2045\nset_alpha\t1857\nextract_luma\t2050\neven_bytes\t2079\nodd_bytes\t1900\nshuffle_4\t339\nshuffle_8\t195\nunpack_565\t407\npack_565\t831\ndither_565\t262\nunpack_1555\t380\npack_1555\t627\nunpack_4444\t426\npack_4444\t675\nexpand_channels\t559\nreduce_channels\t700\nunpack_1010102\t650\npack_1010102\t418\nexpand_channels_swap\t522\nreduce_channels_swap\t617\nunpack_1010102_swap\t655\npack_1010102_swap\t454\nswap_10bit\t875\nsplit_uv\t660\nmerge_uv\t1154\nsplit_rgb\t510\nmerge_rgb\t870\nsplit_argb\t498\nmerge_argb\t613\nsplit_xrgb\t512\nmerge_xrgb\t707\nsplit_high10\t773\nmerge_high10\t780\nmerge_xr64\t371\nmerge_ar64\t296\nmerge_xrgb16to8\t375\nmerge_argb16to8\t282\nmerge_xr30\t363\ncopy_u8\t26848\ndetile_u8\t182\ncopy_u16\t16288\ndetile_u16\t181\nmirror_1_u8\t1448\nmirror_1_u16\t1511\nmirror_2_u8\t658\nmirror_4_u8\t485\nmirror_3_u8\t545\nreverse_split\t670\ndetile_split\t337\ndetile_interleave\t136\nunpack_tile\t43\nfill_u8\t23720\nfill_u32\t11055\nmultiply_low\t16288\nmultiply_high\t1435\nclamp_depth\t1151\nhigh_byte\t2064\nreplicate_10\t1300\nvideo_range\t1186\nor_pixel\t9544\ninterleave_yuy2\t623\nchroma_yuy2\t660\nchroma_yuy2_mean\t431\nchroma_pairs\t398\ninterleave_uyvy\t603\nchroma_uyvy\t656\nchroma_uyvy_mean\t400\nchroma_box_uv\t276\nchroma_box_vu\t278\nexpand_chroma\t475\nargb_to_y\t622\nargb_to_uv\t162\nargb_to_uv444\t380\nrgb_to_y\t597\nrgb_to_uv\t149\nrgb_to_uv444\t359\nrgb565_to_y\t316\nrgb565_to_uv\t87\nargb1555_to_y\t322\nargb1555_to_uv\t90\nargb4444_to_y\t342\nargb4444_to_uv\t92\ni444_to_argb\t110\ni444_to_rgb24\t116\ni422_to_argb\t96\ni210_to_argb\t86\ni410_to_argb\t90\ni210_alpha_to_argb\t82\ni410_alpha_to_argb\t82\ni212_to_argb\t86\ni210_to_ar30\t88\ni210_to_ab4h\t72\ni212_to_ar30\t89\ni410_to_ar30\t92\np210_to_argb\t94\np410_to_argb\t107\np210_to_ar30\t101\np410_to_ar30\t98\ni422_to_ar30\t97\ni444_alpha_to_argb\t88\ni422_alpha_to_argb\t90\ni422_to_rgb24\t94\ni422_to_argb4444\t99\ni422_to_argb1555\t97\ni422_to_rgb565\t99\nnv12_to_argb\t98\nnv21_to_argb\t97\nnv12_to_rgb24\t97\nnv21_to_rgb24\t97\nnv12_to_rgb565\t103\nyuy2_to_argb\t95\nuyvy_to_argb\t110\ni422_to_rgba\t97\ni400_to_argb\t286\nadd_channels\t487\nsubtract_channels\t1354\nmultiply_channels\t1050\nedge_x\t254\nedge_y\t330\ngradient_gray\t367\ngradient_xy\t390\ngradient_plane\t423\nluminance\t545\nsepia\t231\nquantize_channels\t464\nshade\t325\ncolor_matrix\t145\nmap_3\t362\nmap_4\t287\nmap_luma\t234\npremultiply\t419\nunpremultiply\t139\nover_opaque\t157\nblend_plane\t545\nover_alpha\t98\nintegral_row\t509\nintegral_average\t221\ncubic_channels\t235\nscale_half\t1024\nscale_float\t1277\ngauss_vertical_float\t400\ngauss_vertical\t334\ngauss_horizontal_float\t517\ngauss_horizontal\t416\nhamming\t1191\nsquared_error\t1034\nhash_33\t952\nalpha_position\t1663\ntile_statistics\t82\nwindow_similarity\t106\n");
         return;
     }
     let rounds: usize = arg.parse().unwrap();
     let name = args.next().unwrap();
     let (ps, digest) = match name.as_str() {
-        "sample2_u8" => run(rounds, 4093, 8186, 4093, 4294967295, sample2_u8, |s| {
+        "sample2_u8" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            sample2_u8,
+            |s| s as u8,
+        ),
+        "box2_u8" => run(rounds, 4093, 16372, 4093, 4294967295, None, box2_u8, |s| {
             s as u8
         }),
-        "box2_u8" => run(rounds, 4093, 16372, 4093, 4294967295, box2_u8, |s| s as u8),
-        "sample4_u8" => run(rounds, 4093, 16372, 4093, 4294967295, sample4_u8, |s| {
+        "sample4_u8" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            None,
+            sample4_u8,
+            |s| s as u8,
+        ),
+        "box4_u8" => run(rounds, 4093, 65488, 4093, 4294967295, None, box4_u8, |s| {
             s as u8
         }),
-        "box4_u8" => run(rounds, 4093, 65488, 4093, 4294967295, box4_u8, |s| s as u8),
-        "center_four_u8" => run(rounds, 4093, 32744, 4093, 4294967295, center_four_u8, |s| {
-            s as u8
-        }),
-        "three_of_4_u8" => run(rounds, 4093, 16372, 12279, 4294967295, three_of_4_u8, |s| {
-            s as u8
-        }),
-        "three_of_8_u8" => run(rounds, 4093, 32744, 12279, 4294967295, three_of_8_u8, |s| {
-            s as u8
-        }),
+        "center_four_u8" => run(
+            rounds,
+            4093,
+            32744,
+            4093,
+            4294967295,
+            None,
+            center_four_u8,
+            |s| s as u8,
+        ),
+        "three_of_4_u8" => run(
+            rounds,
+            4093,
+            16372,
+            12279,
+            4294967295,
+            None,
+            three_of_4_u8,
+            |s| s as u8,
+        ),
+        "three_of_8_u8" => run(
+            rounds,
+            4093,
+            32744,
+            12279,
+            4294967295,
+            None,
+            three_of_8_u8,
+            |s| s as u8,
+        ),
         "quarter_three_of_four_u8" => run(
             rounds,
             4093,
             32744,
             12279,
             4294967295,
+            None,
             quarter_three_of_four_u8,
             |s| s as u8,
         ),
@@ -2039,6 +3334,7 @@ fn main() {
             32744,
             12279,
             4294967295,
+            None,
             half_three_of_four_u8,
             |s| s as u8,
         ),
@@ -2048,6 +3344,7 @@ fn main() {
             65488,
             12279,
             4294967295,
+            None,
             box_three_of_eight_h2_u8,
             |s| s as u8,
         ),
@@ -2057,67 +3354,170 @@ fn main() {
             98232,
             12279,
             4294967295,
+            None,
             box_three_of_eight_h3_u8,
             |s| s as u8,
         ),
-        "pair_u8" => run(rounds, 4093, 8186, 4093, 4294967295, pair_u8, |s| s as u8),
-        "linear2_u8" => run(rounds, 4093, 4094, 8186, 4294967295, linear2_u8, |s| {
+        "pair_u8" => run(rounds, 4093, 8186, 4093, 4294967295, None, pair_u8, |s| {
             s as u8
         }),
-        "bilinear2_u8" => run(rounds, 4093, 8188, 16372, 4294967295, bilinear2_u8, |s| {
-            s as u8
-        }),
-        "repeat2_u8" => run(rounds, 4093, 4093, 8186, 4294967295, repeat2_u8, |s| {
-            s as u8
-        }),
-        "nearest_u8" => run(rounds, 4093, 8186, 4093, 4294967295, nearest_u8, |s| {
-            s as u8
-        }),
-        "linear_cols_u8" => run(rounds, 4093, 8186, 4093, 4294967295, linear_cols_u8, |s| {
-            s as u8
-        }),
-        "sample2_uv_u8" => run(rounds, 4093, 16372, 8186, 4294967295, sample2_uv_u8, |s| {
-            s as u8
-        }),
-        "box2_uv_u8" => run(rounds, 4093, 32744, 8186, 4294967295, box2_uv_u8, |s| {
-            s as u8
-        }),
-        "box4_uv_u8" => run(rounds, 4093, 130976, 8186, 4294967295, box4_uv_u8, |s| {
-            s as u8
-        }),
-        "sample6_uv_u8" => run(rounds, 4093, 49116, 8186, 4294967295, sample6_uv_u8, |s| {
-            s as u8
-        }),
-        "box6_uv_u8" => run(rounds, 4093, 98232, 8186, 4294967295, box6_uv_u8, |s| {
-            s as u8
-        }),
-        "pair_uv_u8" => run(rounds, 4093, 16372, 8186, 4294967295, pair_uv_u8, |s| {
-            s as u8
-        }),
-        "linear2_uv_u8" => run(rounds, 4093, 8188, 16372, 4294967295, linear2_uv_u8, |s| {
-            s as u8
-        }),
+        "linear2_u8" => run(
+            rounds,
+            4093,
+            4094,
+            8186,
+            4294967295,
+            None,
+            linear2_u8,
+            |s| s as u8,
+        ),
+        "bilinear2_u8" => run(
+            rounds,
+            4093,
+            8188,
+            16372,
+            4294967295,
+            None,
+            bilinear2_u8,
+            |s| s as u8,
+        ),
+        "repeat2_u8" => run(
+            rounds,
+            4093,
+            4093,
+            8186,
+            4294967295,
+            None,
+            repeat2_u8,
+            |s| s as u8,
+        ),
+        "nearest_u8" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            nearest_u8,
+            |s| s as u8,
+        ),
+        "linear_cols_u8" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            linear_cols_u8,
+            |s| s as u8,
+        ),
+        "sample2_uv_u8" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            sample2_uv_u8,
+            |s| s as u8,
+        ),
+        "box2_uv_u8" => run(
+            rounds,
+            4093,
+            32744,
+            8186,
+            4294967295,
+            None,
+            box2_uv_u8,
+            |s| s as u8,
+        ),
+        "box4_uv_u8" => run(
+            rounds,
+            4093,
+            130976,
+            8186,
+            4294967295,
+            None,
+            box4_uv_u8,
+            |s| s as u8,
+        ),
+        "sample6_uv_u8" => run(
+            rounds,
+            4093,
+            49116,
+            8186,
+            4294967295,
+            None,
+            sample6_uv_u8,
+            |s| s as u8,
+        ),
+        "box6_uv_u8" => run(
+            rounds,
+            4093,
+            98232,
+            8186,
+            4294967295,
+            None,
+            box6_uv_u8,
+            |s| s as u8,
+        ),
+        "pair_uv_u8" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            pair_uv_u8,
+            |s| s as u8,
+        ),
+        "linear2_uv_u8" => run(
+            rounds,
+            4093,
+            8188,
+            16372,
+            4294967295,
+            None,
+            linear2_uv_u8,
+            |s| s as u8,
+        ),
         "bilinear2_uv_u8" => run(
             rounds,
             4093,
             16376,
             32744,
             4294967295,
+            None,
             bilinear2_uv_u8,
             |s| s as u8,
         ),
-        "repeat2_uv_u8" => run(rounds, 4093, 8186, 16372, 4294967295, repeat2_uv_u8, |s| {
-            s as u8
-        }),
-        "nearest_uv_u8" => run(rounds, 4093, 16372, 8186, 4294967295, nearest_uv_u8, |s| {
-            s as u8
-        }),
+        "repeat2_uv_u8" => run(
+            rounds,
+            4093,
+            8186,
+            16372,
+            4294967295,
+            None,
+            repeat2_uv_u8,
+            |s| s as u8,
+        ),
+        "nearest_uv_u8" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            nearest_uv_u8,
+            |s| s as u8,
+        ),
         "linear_cols_uv_u8" => run(
             rounds,
             4093,
             16372,
             8186,
             4294967295,
+            None,
             linear_cols_uv_u8,
             |s| s as u8,
         ),
@@ -2127,33 +3527,57 @@ fn main() {
             32744,
             16372,
             4294967295,
+            None,
             sample2_argb_u8,
             |s| s as u8,
         ),
-        "box2_argb_u8" => run(rounds, 4093, 65488, 16372, 4294967295, box2_argb_u8, |s| {
-            s as u8
-        }),
-        "box4_argb_u8" => run(rounds, 4093, 261952, 16372, 4294967295, box4_argb_u8, |s| {
-            s as u8
-        }),
+        "box2_argb_u8" => run(
+            rounds,
+            4093,
+            65488,
+            16372,
+            4294967295,
+            None,
+            box2_argb_u8,
+            |s| s as u8,
+        ),
+        "box4_argb_u8" => run(
+            rounds,
+            4093,
+            261952,
+            16372,
+            4294967295,
+            None,
+            box4_argb_u8,
+            |s| s as u8,
+        ),
         "sample6_argb_u8" => run(
             rounds,
             4093,
             98232,
             16372,
             4294967295,
+            None,
             sample6_argb_u8,
             |s| s as u8,
         ),
-        "box6_argb_u8" => run(rounds, 4093, 196464, 16372, 4294967295, box6_argb_u8, |s| {
-            s as u8
-        }),
+        "box6_argb_u8" => run(
+            rounds,
+            4093,
+            196464,
+            16372,
+            4294967295,
+            None,
+            box6_argb_u8,
+            |s| s as u8,
+        ),
         "repeat2_argb_u8" => run(
             rounds,
             4093,
             16372,
             32744,
             4294967295,
+            None,
             repeat2_argb_u8,
             |s| s as u8,
         ),
@@ -2163,6 +3587,7 @@ fn main() {
             32744,
             16372,
             4294967295,
+            None,
             nearest_argb_u8,
             |s| s as u8,
         ),
@@ -2172,6 +3597,7 @@ fn main() {
             32744,
             16372,
             4294967295,
+            None,
             linear_cols_argb_u8,
             |s| s as u8,
         ),
@@ -2181,25 +3607,54 @@ fn main() {
             8186,
             4093,
             4294967295,
+            None,
             vertical_mean_u8,
             |s| s as u8,
         ),
-        "vertical_mix_u8" => run(rounds, 4093, 8186, 4093, 4294967295, vertical_mix_u8, |s| {
-            s as u8
-        }),
-        "accumulate_u8" => run(rounds, 4093, 4093, 4093, 4294967295, accumulate_u8, |s| {
-            s as u8
-        }),
-        "sample2_u16" => run(rounds, 4093, 8186, 4093, 4294967295, sample2_u16, |s| {
+        "vertical_mix_u8" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            vertical_mix_u8,
+            |s| s as u8,
+        ),
+        "accumulate_u8" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            accumulate_u8,
+            |s| s as u8,
+        ),
+        "sample2_u16" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            sample2_u16,
+            |s| s as u16,
+        ),
+        "box2_u16" => run(rounds, 4093, 16372, 4093, 4294967295, None, box2_u16, |s| {
             s as u16
         }),
-        "box2_u16" => run(rounds, 4093, 16372, 4093, 4294967295, box2_u16, |s| {
-            s as u16
-        }),
-        "sample4_u16" => run(rounds, 4093, 16372, 4093, 4294967295, sample4_u16, |s| {
-            s as u16
-        }),
-        "box4_u16" => run(rounds, 4093, 65488, 4093, 4294967295, box4_u16, |s| {
+        "sample4_u16" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            None,
+            sample4_u16,
+            |s| s as u16,
+        ),
+        "box4_u16" => run(rounds, 4093, 65488, 4093, 4294967295, None, box4_u16, |s| {
             s as u16
         }),
         "center_four_u16" => run(
@@ -2208,6 +3663,7 @@ fn main() {
             32744,
             4093,
             4294967295,
+            None,
             center_four_u16,
             |s| s as u16,
         ),
@@ -2217,6 +3673,7 @@ fn main() {
             16372,
             12279,
             4294967295,
+            None,
             three_of_4_u16,
             |s| s as u16,
         ),
@@ -2226,6 +3683,7 @@ fn main() {
             32744,
             12279,
             4294967295,
+            None,
             three_of_8_u16,
             |s| s as u16,
         ),
@@ -2235,6 +3693,7 @@ fn main() {
             32744,
             12279,
             4294967295,
+            None,
             quarter_three_of_four_u16,
             |s| s as u16,
         ),
@@ -2244,6 +3703,7 @@ fn main() {
             32744,
             12279,
             4294967295,
+            None,
             half_three_of_four_u16,
             |s| s as u16,
         ),
@@ -2253,6 +3713,7 @@ fn main() {
             65488,
             12279,
             4294967295,
+            None,
             box_three_of_eight_h2_u16,
             |s| s as u16,
         ),
@@ -2262,46 +3723,120 @@ fn main() {
             98232,
             12279,
             4294967295,
+            None,
             box_three_of_eight_h3_u16,
             |s| s as u16,
         ),
-        "pair_u16" => run(rounds, 4093, 8186, 4093, 4294967295, pair_u16, |s| s as u16),
-        "linear2_u16" => run(rounds, 4093, 4094, 8186, 4294967295, linear2_u16, |s| {
+        "pair_u16" => run(rounds, 4093, 8186, 4093, 4294967295, None, pair_u16, |s| {
             s as u16
         }),
-        "bilinear2_u16" => run(rounds, 4093, 8188, 16372, 4294967295, bilinear2_u16, |s| {
-            s as u16
-        }),
-        "repeat2_u16" => run(rounds, 4093, 4093, 8186, 4294967295, repeat2_u16, |s| {
-            s as u16
-        }),
-        "nearest_u16" => run(rounds, 4093, 8186, 4093, 4294967295, nearest_u16, |s| {
-            s as u16
-        }),
-        "linear_cols_u16" => run(rounds, 4093, 8186, 4093, 4294967295, linear_cols_u16, |s| {
-            s as u16
-        }),
-        "box2_uv_u16" => run(rounds, 4093, 32744, 8186, 4294967295, box2_uv_u16, |s| {
-            s as u16
-        }),
-        "box4_uv_u16" => run(rounds, 4093, 130976, 8186, 4294967295, box4_uv_u16, |s| {
-            s as u16
-        }),
-        "box6_uv_u16" => run(rounds, 4093, 98232, 8186, 4294967295, box6_uv_u16, |s| {
-            s as u16
-        }),
-        "pair_uv_u16" => run(rounds, 4093, 16372, 8186, 4294967295, pair_uv_u16, |s| {
-            s as u16
-        }),
-        "linear2_uv_u16" => run(rounds, 4093, 8188, 16372, 4294967295, linear2_uv_u16, |s| {
-            s as u16
-        }),
+        "linear2_u16" => run(
+            rounds,
+            4093,
+            4094,
+            8186,
+            4294967295,
+            None,
+            linear2_u16,
+            |s| s as u16,
+        ),
+        "bilinear2_u16" => run(
+            rounds,
+            4093,
+            8188,
+            16372,
+            4294967295,
+            None,
+            bilinear2_u16,
+            |s| s as u16,
+        ),
+        "repeat2_u16" => run(
+            rounds,
+            4093,
+            4093,
+            8186,
+            4294967295,
+            None,
+            repeat2_u16,
+            |s| s as u16,
+        ),
+        "nearest_u16" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            nearest_u16,
+            |s| s as u16,
+        ),
+        "linear_cols_u16" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            linear_cols_u16,
+            |s| s as u16,
+        ),
+        "box2_uv_u16" => run(
+            rounds,
+            4093,
+            32744,
+            8186,
+            4294967295,
+            None,
+            box2_uv_u16,
+            |s| s as u16,
+        ),
+        "box4_uv_u16" => run(
+            rounds,
+            4093,
+            130976,
+            8186,
+            4294967295,
+            None,
+            box4_uv_u16,
+            |s| s as u16,
+        ),
+        "box6_uv_u16" => run(
+            rounds,
+            4093,
+            98232,
+            8186,
+            4294967295,
+            None,
+            box6_uv_u16,
+            |s| s as u16,
+        ),
+        "pair_uv_u16" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            pair_uv_u16,
+            |s| s as u16,
+        ),
+        "linear2_uv_u16" => run(
+            rounds,
+            4093,
+            8188,
+            16372,
+            4294967295,
+            None,
+            linear2_uv_u16,
+            |s| s as u16,
+        ),
         "bilinear2_uv_u16" => run(
             rounds,
             4093,
             16376,
             32744,
             4294967295,
+            None,
             bilinear2_uv_u16,
             |s| s as u16,
         ),
@@ -2311,6 +3846,7 @@ fn main() {
             8186,
             4093,
             4294967295,
+            None,
             vertical_mean_u16,
             |s| s as u16,
         ),
@@ -2320,36 +3856,83 @@ fn main() {
             8186,
             4093,
             4294967295,
+            None,
             vertical_mix_u16,
             |s| s as u16,
         ),
-        "accumulate_u16" => run(rounds, 4093, 4093, 4093, 4294967295, accumulate_u16, |s| {
+        "accumulate_u16" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            accumulate_u16,
+            |s| s as u16,
+        ),
+        "columns_5_u8" => run(rounds, 4093, 20465, 4093, 255, None, columns_5_u8, |s| {
             s as u16
         }),
-        "columns_5_u8" => run(rounds, 4093, 20465, 4093, 255, columns_5_u8, |s| s as u16),
-        "columns_varying_u8" => run(rounds, 4093, 12279, 4093, 255, columns_varying_u8, |s| {
+        "columns_varying_u8" => run(
+            rounds,
+            4093,
+            12279,
+            4093,
+            255,
+            None,
+            columns_varying_u8,
+            |s| s as u16,
+        ),
+        "columns_3_u8" => run(rounds, 4093, 12279, 4093, 255, None, columns_3_u8, |s| {
             s as u16
         }),
-        "columns_3_u8" => run(rounds, 4093, 12279, 4093, 255, columns_3_u8, |s| s as u16),
-        "columns_4_u8" => run(rounds, 4093, 16372, 4093, 255, columns_4_u8, |s| s as u16),
-        "columns_wide_u8" => run(rounds, 4093, 12279, 4093, 65535, columns_wide_u8, |s| {
+        "columns_4_u8" => run(rounds, 4093, 16372, 4093, 255, None, columns_4_u8, |s| {
+            s as u16
+        }),
+        "columns_wide_u8" => run(
+            rounds,
+            4093,
+            12279,
+            4093,
+            65535,
+            None,
+            columns_wide_u8,
+            |s| s as u32,
+        ),
+        "columns_5_u16" => run(rounds, 4093, 20465, 4093, 65535, None, columns_5_u16, |s| {
             s as u32
         }),
-        "columns_5_u16" => run(rounds, 4093, 20465, 4093, 65535, columns_5_u16, |s| {
-            s as u32
-        }),
-        "columns_varying_u16" => run(rounds, 4093, 12279, 4093, 65535, columns_varying_u16, |s| {
-            s as u32
-        }),
-        "columns_wide_u16" => run(rounds, 4093, 12279, 4093, 16777215, columns_wide_u16, |s| {
-            s as u32
-        }),
-        "columns_varying_uv_u8" => {
-            run(rounds, 4093, 24558, 8186, 255, columns_varying_uv_u8, |s| {
-                s as u16
-            })
-        }
-        "columns_3_uv_u8" => run(rounds, 4093, 24558, 8186, 255, columns_3_uv_u8, |s| {
+        "columns_varying_u16" => run(
+            rounds,
+            4093,
+            12279,
+            4093,
+            65535,
+            None,
+            columns_varying_u16,
+            |s| s as u32,
+        ),
+        "columns_wide_u16" => run(
+            rounds,
+            4093,
+            12279,
+            4093,
+            16777215,
+            None,
+            columns_wide_u16,
+            |s| s as u32,
+        ),
+        "columns_varying_uv_u8" => run(
+            rounds,
+            4093,
+            24558,
+            8186,
+            255,
+            None,
+            columns_varying_uv_u8,
+            |s| s as u16,
+        ),
+        "columns_3_uv_u8" => run(rounds, 4093, 24558, 8186, 255, None, columns_3_uv_u8, |s| {
             s as u16
         }),
         "columns_varying_uv_u16" => run(
@@ -2358,21 +3941,37 @@ fn main() {
             24558,
             8186,
             65535,
+            None,
             columns_varying_uv_u16,
             |s| s as u32,
         ),
-        "sum_tall_rows" => run(rounds, 251, 64507, 251, 4294967295, sum_tall_rows, |s| {
-            s as u8
-        }),
-        "transpose_8_u8" => run(rounds, 1021, 8168, 8168, 4294967295, transpose_8_u8, |s| {
-            s as u8
-        }),
+        "sum_tall_rows" => run(
+            rounds,
+            251,
+            64507,
+            251,
+            4294967295,
+            None,
+            sum_tall_rows,
+            |s| s as u8,
+        ),
+        "transpose_8_u8" => run(
+            rounds,
+            1021,
+            8168,
+            8168,
+            4294967295,
+            None,
+            transpose_8_u8,
+            |s| s as u8,
+        ),
         "transpose_16_u8" => run(
             rounds,
             1021,
             16336,
             16336,
             4294967295,
+            None,
             transpose_16_u8,
             |s| s as u8,
         ),
@@ -2382,6 +3981,7 @@ fn main() {
             16336,
             16336,
             4294967295,
+            None,
             transpose_uv_8_u8,
             |s| s as u8,
         ),
@@ -2391,24 +3991,47 @@ fn main() {
             32672,
             32672,
             4294967295,
+            None,
             transpose_uv_16_u8,
             |s| s as u8,
         ),
-        "transpose_8_u16" => run(rounds, 1021, 8168, 8168, 4294967295, transpose_8_u16, |s| {
-            s as u16
-        }),
-        "transpose_4_u32" => run(rounds, 1021, 4084, 4084, 4294967295, transpose_4_u32, |s| {
-            s as u32
-        }),
-        "transpose_7_u32" => run(rounds, 1021, 7147, 7147, 4294967295, transpose_7_u32, |s| {
-            s as u32
-        }),
+        "transpose_8_u16" => run(
+            rounds,
+            1021,
+            8168,
+            8168,
+            4294967295,
+            None,
+            transpose_8_u16,
+            |s| s as u16,
+        ),
+        "transpose_4_u32" => run(
+            rounds,
+            1021,
+            4084,
+            4084,
+            4294967295,
+            None,
+            transpose_4_u32,
+            |s| s as u32,
+        ),
+        "transpose_7_u32" => run(
+            rounds,
+            1021,
+            7147,
+            7147,
+            4294967295,
+            None,
+            transpose_7_u32,
+            |s| s as u32,
+        ),
         "transpose_rgb_7_u8" => run(
             rounds,
             1021,
             21441,
             21441,
             4294967295,
+            None,
             transpose_rgb_7_u8,
             |s| s as u8,
         ),
@@ -2418,6 +4041,7 @@ fn main() {
             16372,
             8186,
             4294967295,
+            None,
             mean_merge_uv_1,
             |s| s as u8,
         ),
@@ -2427,90 +4051,246 @@ fn main() {
             32744,
             8186,
             4294967295,
+            None,
             mean_merge_uv_2,
             |s| s as u8,
         ),
-        "reduce_depth_1" => run(rounds, 4093, 8186, 4093, 4294967295, reduce_depth_1, |s| {
-            s as u16
-        }),
-        "reduce_depth_2" => run(rounds, 4093, 16372, 4093, 4294967295, reduce_depth_2, |s| {
-            s as u16
-        }),
-        "expand_bgr" => run(rounds, 4093, 12279, 16372, 4294967295, expand_bgr, |s| {
-            s as u8
-        }),
-        "expand_rgb" => run(rounds, 4093, 12279, 16372, 4294967295, expand_rgb, |s| {
-            s as u8
-        }),
-        "alpha_first" => run(rounds, 4093, 12279, 16372, 4294967295, alpha_first, |s| {
-            s as u8
-        }),
-        "swap_rgb" => run(rounds, 4093, 12279, 12279, 4294967295, swap_rgb, |s| {
-            s as u8
-        }),
-        "drop_alpha" => run(rounds, 4093, 16372, 12279, 4294967295, drop_alpha, |s| {
-            s as u8
-        }),
+        "reduce_depth_1" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            reduce_depth_1,
+            |s| s as u16,
+        ),
+        "reduce_depth_2" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            None,
+            reduce_depth_2,
+            |s| s as u16,
+        ),
+        "expand_bgr" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            None,
+            expand_bgr,
+            |s| s as u8,
+        ),
+        "expand_rgb" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            None,
+            expand_rgb,
+            |s| s as u8,
+        ),
+        "alpha_first" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            None,
+            alpha_first,
+            |s| s as u8,
+        ),
+        "swap_rgb" => run(
+            rounds,
+            4093,
+            12279,
+            12279,
+            4294967295,
+            None,
+            swap_rgb,
+            |s| s as u8,
+        ),
+        "drop_alpha" => run(
+            rounds,
+            4093,
+            16372,
+            12279,
+            4294967295,
+            None,
+            drop_alpha,
+            |s| s as u8,
+        ),
         "reverse_drop_alpha" => run(
             rounds,
             4093,
             16372,
             12279,
             4294967295,
+            None,
             reverse_drop_alpha,
             |s| s as u8,
         ),
-        "gray_to_bgra" => run(rounds, 4093, 4093, 16372, 4294967295, gray_to_bgra, |s| {
+        "gray_to_bgra" => run(
+            rounds,
+            4093,
+            4093,
+            16372,
+            4294967295,
+            None,
+            gray_to_bgra,
+            |s| s as u8,
+        ),
+        "swap_uv" => run(rounds, 4093, 8186, 8186, 4294967295, None, swap_uv, |s| {
             s as u8
         }),
-        "swap_uv" => run(rounds, 4093, 8186, 8186, 4294967295, swap_uv, |s| s as u8),
-        "copy_alpha" => run(rounds, 4093, 16372, 16372, 4294967295, copy_alpha, |s| {
+        "copy_alpha" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            copy_alpha,
+            |s| s as u8,
+        ),
+        "extract_alpha" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            None,
+            extract_alpha,
+            |s| s as u8,
+        ),
+        "set_alpha" => run(
+            rounds,
+            4093,
+            4093,
+            16372,
+            4294967295,
+            None,
+            set_alpha,
+            |s| s as u8,
+        ),
+        "extract_luma" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            None,
+            extract_luma,
+            |s| s as u8,
+        ),
+        "even_bytes" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            even_bytes,
+            |s| s as u8,
+        ),
+        "odd_bytes" => run(rounds, 4093, 8186, 4093, 4294967295, None, odd_bytes, |s| {
             s as u8
         }),
-        "extract_alpha" => run(rounds, 4093, 16372, 4093, 4294967295, extract_alpha, |s| {
+        "shuffle_4" => run(
+            rounds,
+            4093,
+            16376,
+            16372,
+            4294967295,
+            None,
+            shuffle_4,
+            |s| s as u8,
+        ),
+        "shuffle_8" => run(
+            rounds,
+            4093,
+            32752,
+            32744,
+            4294967295,
+            None,
+            shuffle_8,
+            |s| s as u8,
+        ),
+        "unpack_565" => run(
+            rounds,
+            4093,
+            4093,
+            16372,
+            4294967295,
+            None,
+            unpack_565,
+            |s| s as u16,
+        ),
+        "pack_565" => run(rounds, 4093, 16372, 4093, 4294967295, None, pack_565, |s| {
             s as u8
         }),
-        "set_alpha" => run(rounds, 4093, 4093, 16372, 4294967295, set_alpha, |s| {
-            s as u8
-        }),
-        "extract_luma" => run(rounds, 4093, 16372, 4093, 4294967295, extract_luma, |s| {
-            s as u8
-        }),
-        "even_bytes" => run(rounds, 4093, 8186, 4093, 4294967295, even_bytes, |s| {
-            s as u8
-        }),
-        "odd_bytes" => run(rounds, 4093, 8186, 4093, 4294967295, odd_bytes, |s| s as u8),
-        "shuffle_4" => run(rounds, 4093, 16376, 16372, 4294967295, shuffle_4, |s| {
-            s as u8
-        }),
-        "shuffle_8" => run(rounds, 4093, 32752, 32744, 4294967295, shuffle_8, |s| {
-            s as u8
-        }),
-        "unpack_565" => run(rounds, 4093, 4093, 16372, 4294967295, unpack_565, |s| {
-            s as u16
-        }),
-        "pack_565" => run(rounds, 4093, 16372, 4093, 4294967295, pack_565, |s| s as u8),
-        "dither_565" => run(rounds, 4093, 16376, 4093, 4294967295, dither_565, |s| {
-            s as u8
-        }),
-        "unpack_1555" => run(rounds, 4093, 4093, 16372, 4294967295, unpack_1555, |s| {
-            s as u16
-        }),
-        "pack_1555" => run(rounds, 4093, 16372, 4093, 4294967295, pack_1555, |s| {
-            s as u8
-        }),
-        "unpack_4444" => run(rounds, 4093, 4093, 16372, 4294967295, unpack_4444, |s| {
-            s as u16
-        }),
-        "pack_4444" => run(rounds, 4093, 16372, 4093, 4294967295, pack_4444, |s| {
-            s as u8
-        }),
+        "dither_565" => run(
+            rounds,
+            4093,
+            16376,
+            4093,
+            4294967295,
+            None,
+            dither_565,
+            |s| s as u8,
+        ),
+        "unpack_1555" => run(
+            rounds,
+            4093,
+            4093,
+            16372,
+            4294967295,
+            None,
+            unpack_1555,
+            |s| s as u16,
+        ),
+        "pack_1555" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            None,
+            pack_1555,
+            |s| s as u8,
+        ),
+        "unpack_4444" => run(
+            rounds,
+            4093,
+            4093,
+            16372,
+            4294967295,
+            None,
+            unpack_4444,
+            |s| s as u16,
+        ),
+        "pack_4444" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            None,
+            pack_4444,
+            |s| s as u8,
+        ),
         "expand_channels" => run(
             rounds,
             4093,
             16372,
             16372,
             4294967295,
+            None,
             expand_channels,
             |s| s as u8,
         ),
@@ -2520,21 +4300,37 @@ fn main() {
             16372,
             16372,
             4294967295,
+            None,
             reduce_channels,
             |s| s as u16,
         ),
-        "unpack_1010102" => run(rounds, 4093, 4093, 16372, 4294967295, unpack_1010102, |s| {
-            s as u32
-        }),
-        "pack_1010102" => run(rounds, 4093, 16372, 4093, 4294967295, pack_1010102, |s| {
-            s as u8
-        }),
+        "unpack_1010102" => run(
+            rounds,
+            4093,
+            4093,
+            16372,
+            4294967295,
+            None,
+            unpack_1010102,
+            |s| s as u32,
+        ),
+        "pack_1010102" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            None,
+            pack_1010102,
+            |s| s as u8,
+        ),
         "expand_channels_swap" => run(
             rounds,
             4093,
             16372,
             16372,
             4294967295,
+            None,
             expand_channels_swap,
             |s| s as u8,
         ),
@@ -2544,6 +4340,7 @@ fn main() {
             16372,
             16372,
             4294967295,
+            None,
             reduce_channels_swap,
             |s| s as u16,
         ),
@@ -2553,6 +4350,7 @@ fn main() {
             4093,
             16372,
             4294967295,
+            None,
             unpack_1010102_swap,
             |s| s as u32,
         ),
@@ -2562,50 +4360,133 @@ fn main() {
             16372,
             4093,
             4294967295,
+            None,
             pack_1010102_swap,
             |s| s as u8,
         ),
-        "swap_10bit" => run(rounds, 4093, 4093, 4093, 4294967295, swap_10bit, |s| {
-            s as u32
-        }),
-        "split_uv" => run(rounds, 4093, 8186, 8186, 4294967295, split_uv, |s| s as u8),
-        "merge_uv" => run(rounds, 4093, 8186, 8186, 4294967295, merge_uv, |s| s as u8),
-        "split_rgb" => run(rounds, 4093, 12279, 12279, 4294967295, split_rgb, |s| {
+        "swap_10bit" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            swap_10bit,
+            |s| s as u32,
+        ),
+        "split_uv" => run(rounds, 4093, 8186, 8186, 4294967295, None, split_uv, |s| {
             s as u8
         }),
-        "merge_rgb" => run(rounds, 4093, 12279, 12279, 4294967295, merge_rgb, |s| {
+        "merge_uv" => run(rounds, 4093, 8186, 8186, 4294967295, None, merge_uv, |s| {
             s as u8
         }),
-        "split_argb" => run(rounds, 4093, 16372, 16372, 4294967295, split_argb, |s| {
-            s as u8
-        }),
-        "merge_argb" => run(rounds, 4093, 16372, 16372, 4294967295, merge_argb, |s| {
-            s as u8
-        }),
-        "split_xrgb" => run(rounds, 4093, 16372, 12279, 4294967295, split_xrgb, |s| {
-            s as u8
-        }),
-        "merge_xrgb" => run(rounds, 4093, 12279, 16372, 4294967295, merge_xrgb, |s| {
-            s as u8
-        }),
-        "split_high10" => run(rounds, 4093, 8186, 8186, 4294967295, split_high10, |s| {
-            s as u16
-        }),
-        "merge_high10" => run(rounds, 4093, 8186, 8186, 4294967295, merge_high10, |s| {
-            s as u16
-        }),
-        "merge_xr64" => run(rounds, 4093, 12279, 16372, 4294967295, merge_xr64, |s| {
-            s as u16
-        }),
-        "merge_ar64" => run(rounds, 4093, 16372, 16372, 4294967295, merge_ar64, |s| {
-            s as u16
-        }),
+        "split_rgb" => run(
+            rounds,
+            4093,
+            12279,
+            12279,
+            4294967295,
+            None,
+            split_rgb,
+            |s| s as u8,
+        ),
+        "merge_rgb" => run(
+            rounds,
+            4093,
+            12279,
+            12279,
+            4294967295,
+            None,
+            merge_rgb,
+            |s| s as u8,
+        ),
+        "split_argb" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            split_argb,
+            |s| s as u8,
+        ),
+        "merge_argb" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            merge_argb,
+            |s| s as u8,
+        ),
+        "split_xrgb" => run(
+            rounds,
+            4093,
+            16372,
+            12279,
+            4294967295,
+            None,
+            split_xrgb,
+            |s| s as u8,
+        ),
+        "merge_xrgb" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            None,
+            merge_xrgb,
+            |s| s as u8,
+        ),
+        "split_high10" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            4294967295,
+            None,
+            split_high10,
+            |s| s as u16,
+        ),
+        "merge_high10" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            4294967295,
+            None,
+            merge_high10,
+            |s| s as u16,
+        ),
+        "merge_xr64" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            None,
+            merge_xr64,
+            |s| s as u16,
+        ),
+        "merge_ar64" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            merge_ar64,
+            |s| s as u16,
+        ),
         "merge_xrgb16to8" => run(
             rounds,
             4093,
             12279,
             16372,
             4294967295,
+            None,
             merge_xrgb16to8,
             |s| s as u16,
         ),
@@ -2615,128 +4496,986 @@ fn main() {
             16372,
             16372,
             4294967295,
+            None,
             merge_argb16to8,
             |s| s as u16,
         ),
-        "merge_xr30" => run(rounds, 4093, 12279, 4093, 4294967295, merge_xr30, |s| {
+        "merge_xr30" => run(
+            rounds,
+            4093,
+            12279,
+            4093,
+            4294967295,
+            None,
+            merge_xr30,
+            |s| s as u16,
+        ),
+        "copy_u8" => run(rounds, 4093, 4093, 4093, 4294967295, None, copy_u8, |s| {
+            s as u8
+        }),
+        "detile_u8" => run(
+            rounds,
+            1021,
+            65344,
+            16336,
+            4294967295,
+            None,
+            detile_u8,
+            |s| s as u8,
+        ),
+        "copy_u16" => run(rounds, 4093, 4093, 4093, 4294967295, None, copy_u16, |s| {
             s as u16
         }),
-        "copy_u8" => run(rounds, 4093, 4093, 4093, 4294967295, copy_u8, |s| s as u8),
-        "detile_u8" => run(rounds, 1021, 65344, 16336, 4294967295, detile_u8, |s| {
-            s as u8
-        }),
-        "copy_u16" => run(rounds, 4093, 4093, 4093, 4294967295, copy_u16, |s| s as u16),
-        "detile_u16" => run(rounds, 1021, 65344, 16336, 4294967295, detile_u16, |s| {
-            s as u16
-        }),
-        "mirror_1_u8" => run(rounds, 4093, 4093, 4093, 4294967295, mirror_1_u8, |s| {
-            s as u8
-        }),
-        "mirror_1_u16" => run(rounds, 4093, 4093, 4093, 4294967295, mirror_1_u16, |s| {
-            s as u16
-        }),
-        "mirror_2_u8" => run(rounds, 4093, 8186, 8186, 4294967295, mirror_2_u8, |s| {
-            s as u8
-        }),
-        "mirror_4_u8" => run(rounds, 4093, 16372, 16372, 4294967295, mirror_4_u8, |s| {
-            s as u8
-        }),
-        "mirror_3_u8" => run(rounds, 4093, 12279, 12279, 4294967295, mirror_3_u8, |s| {
-            s as u8
-        }),
-        "reverse_split" => run(rounds, 4093, 8186, 8186, 4294967295, reverse_split, |s| {
-            s as u8
-        }),
-        "detile_split" => run(rounds, 1021, 65344, 16336, 4294967295, detile_split, |s| {
-            s as u8
-        }),
+        "detile_u16" => run(
+            rounds,
+            1021,
+            65344,
+            16336,
+            4294967295,
+            None,
+            detile_u16,
+            |s| s as u16,
+        ),
+        "mirror_1_u8" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            mirror_1_u8,
+            |s| s as u8,
+        ),
+        "mirror_1_u16" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            mirror_1_u16,
+            |s| s as u16,
+        ),
+        "mirror_2_u8" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            4294967295,
+            None,
+            mirror_2_u8,
+            |s| s as u8,
+        ),
+        "mirror_4_u8" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            mirror_4_u8,
+            |s| s as u8,
+        ),
+        "mirror_3_u8" => run(
+            rounds,
+            4093,
+            12279,
+            12279,
+            4294967295,
+            None,
+            mirror_3_u8,
+            |s| s as u8,
+        ),
+        "reverse_split" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            4294967295,
+            None,
+            reverse_split,
+            |s| s as u8,
+        ),
+        "detile_split" => run(
+            rounds,
+            1021,
+            65344,
+            16336,
+            4294967295,
+            None,
+            detile_split,
+            |s| s as u8,
+        ),
         "detile_interleave" => run(
             rounds,
             1021,
             130688,
             32672,
             4294967295,
+            None,
             detile_interleave,
             |s| s as u8,
         ),
-        "unpack_tile" => run(rounds, 509, 40720, 32576, 4294967295, unpack_tile, |s| {
+        "unpack_tile" => run(
+            rounds,
+            509,
+            40720,
+            32576,
+            4294967295,
+            None,
+            unpack_tile,
+            |s| s as u8,
+        ),
+        "fill_u8" => run(rounds, 4093, 1, 4093, 4294967295, None, fill_u8, |s| {
             s as u8
         }),
-        "fill_u8" => run(rounds, 4093, 1, 4093, 4294967295, fill_u8, |s| s as u8),
-        "fill_u32" => run(rounds, 4093, 1, 4093, 4294967295, fill_u32, |s| s as u32),
-        "multiply_low" => run(rounds, 4093, 4093, 4093, 4294967295, multiply_low, |s| {
+        "fill_u32" => run(rounds, 4093, 1, 4093, 4294967295, None, fill_u32, |s| {
+            s as u32
+        }),
+        "multiply_low" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            multiply_low,
+            |s| s as u16,
+        ),
+        "multiply_high" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            multiply_high,
+            |s| s as u16,
+        ),
+        "clamp_depth" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            clamp_depth,
+            |s| s as u16,
+        ),
+        "high_byte" => run(rounds, 4093, 4093, 4093, 4294967295, None, high_byte, |s| {
             s as u16
         }),
-        "multiply_high" => run(rounds, 4093, 4093, 4093, 4294967295, multiply_high, |s| {
-            s as u16
+        "replicate_10" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            replicate_10,
+            |s| s as u8,
+        ),
+        "video_range" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            video_range,
+            |s| s as u8,
+        ),
+        "or_pixel" => run(rounds, 4093, 4093, 4093, 4294967295, None, or_pixel, |s| {
+            s as u32
         }),
-        "clamp_depth" => run(rounds, 4093, 4093, 4093, 4294967295, clamp_depth, |s| {
-            s as u16
-        }),
-        "high_byte" => run(rounds, 4093, 4093, 4093, 4294967295, high_byte, |s| {
-            s as u16
-        }),
-        "replicate_10" => run(rounds, 4093, 4093, 4093, 4294967295, replicate_10, |s| {
-            s as u8
-        }),
-        "video_range" => run(rounds, 4093, 4093, 4093, 4294967295, video_range, |s| {
-            s as u8
-        }),
-        "or_pixel" => run(rounds, 4093, 4093, 4093, 4294967295, or_pixel, |s| s as u32),
         "interleave_yuy2" => run(
             rounds,
             4093,
             16372,
             16372,
             4294967295,
+            None,
             interleave_yuy2,
             |s| s as u8,
         ),
-        "chroma_yuy2" => run(rounds, 4093, 16372, 8186, 4294967295, chroma_yuy2, |s| {
-            s as u8
-        }),
+        "chroma_yuy2" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            chroma_yuy2,
+            |s| s as u8,
+        ),
         "chroma_yuy2_mean" => run(
             rounds,
             4093,
             32744,
             8186,
             4294967295,
+            None,
             chroma_yuy2_mean,
             |s| s as u8,
         ),
-        "chroma_pairs" => run(rounds, 4093, 32744, 8186, 4294967295, chroma_pairs, |s| {
-            s as u8
-        }),
+        "chroma_pairs" => run(
+            rounds,
+            4093,
+            32744,
+            8186,
+            4294967295,
+            None,
+            chroma_pairs,
+            |s| s as u8,
+        ),
         "interleave_uyvy" => run(
             rounds,
             4093,
             16372,
             16372,
             4294967295,
+            None,
             interleave_uyvy,
             |s| s as u8,
         ),
-        "chroma_uyvy" => run(rounds, 4093, 16372, 8186, 4294967295, chroma_uyvy, |s| {
-            s as u8
-        }),
+        "chroma_uyvy" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            chroma_uyvy,
+            |s| s as u8,
+        ),
         "chroma_uyvy_mean" => run(
             rounds,
             4093,
             32744,
             8186,
             4294967295,
+            None,
             chroma_uyvy_mean,
             |s| s as u8,
         ),
-        "chroma_box_uv" => run(rounds, 4093, 65488, 8186, 4294967295, chroma_box_uv, |s| {
+        "chroma_box_uv" => run(
+            rounds,
+            4093,
+            65488,
+            8186,
+            4294967295,
+            None,
+            chroma_box_uv,
+            |s| s as u8,
+        ),
+        "chroma_box_vu" => run(
+            rounds,
+            4093,
+            65488,
+            8186,
+            4294967295,
+            None,
+            chroma_box_vu,
+            |s| s as u8,
+        ),
+        "expand_chroma" => run(
+            rounds,
+            4093,
+            16372,
+            24558,
+            4294967295,
+            None,
+            expand_chroma,
+            |s| s as u8,
+        ),
+        "argb_to_y" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            None,
+            argb_to_y,
+            |s| s as u8,
+        ),
+        "argb_to_uv" => run(
+            rounds,
+            4093,
+            65488,
+            8186,
+            4294967295,
+            None,
+            argb_to_uv,
+            |s| s as u8,
+        ),
+        "argb_to_uv444" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            argb_to_uv444,
+            |s| s as u8,
+        ),
+        "rgb_to_y" => run(rounds, 4093, 12279, 4093, 4294967295, None, rgb_to_y, |s| {
             s as u8
         }),
-        "chroma_box_vu" => run(rounds, 4093, 65488, 8186, 4294967295, chroma_box_vu, |s| {
+        "rgb_to_uv" => run(
+            rounds,
+            4093,
+            49116,
+            8186,
+            4294967295,
+            None,
+            rgb_to_uv,
+            |s| s as u8,
+        ),
+        "rgb_to_uv444" => run(
+            rounds,
+            4093,
+            12279,
+            8186,
+            4294967295,
+            None,
+            rgb_to_uv444,
+            |s| s as u8,
+        ),
+        "rgb565_to_y" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            rgb565_to_y,
+            |s| s as u16,
+        ),
+        "rgb565_to_uv" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            rgb565_to_uv,
+            |s| s as u16,
+        ),
+        "argb1555_to_y" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            argb1555_to_y,
+            |s| s as u16,
+        ),
+        "argb1555_to_uv" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            argb1555_to_uv,
+            |s| s as u16,
+        ),
+        "argb4444_to_y" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            argb4444_to_y,
+            |s| s as u16,
+        ),
+        "argb4444_to_uv" => run(
+            rounds,
+            4093,
+            16372,
+            8186,
+            4294967295,
+            None,
+            argb4444_to_uv,
+            |s| s as u16,
+        ),
+        "i444_to_argb" => run(
+            rounds,
+            4096,
+            12288,
+            16384,
+            4294967295,
+            None,
+            i444_to_argb,
+            |s| s as u8,
+        ),
+        "i444_to_rgb24" => run(
+            rounds,
+            4096,
+            12288,
+            12288,
+            4294967295,
+            None,
+            i444_to_rgb24,
+            |s| s as u8,
+        ),
+        "i422_to_argb" => run(
+            rounds,
+            4096,
+            8192,
+            16384,
+            4294967295,
+            None,
+            i422_to_argb,
+            |s| s as u8,
+        ),
+        "i210_to_argb" => run(rounds, 4096, 8192, 16384, 1023, None, i210_to_argb, |s| {
+            s as u16
+        }),
+        "i410_to_argb" => run(rounds, 4096, 12288, 16384, 1023, None, i410_to_argb, |s| {
+            s as u16
+        }),
+        "i210_alpha_to_argb" => run(
+            rounds,
+            4096,
+            12288,
+            16384,
+            1023,
+            None,
+            i210_alpha_to_argb,
+            |s| s as u16,
+        ),
+        "i410_alpha_to_argb" => run(
+            rounds,
+            4096,
+            16384,
+            16384,
+            1023,
+            None,
+            i410_alpha_to_argb,
+            |s| s as u16,
+        ),
+        "i212_to_argb" => run(rounds, 4096, 8192, 16384, 4095, None, i212_to_argb, |s| {
+            s as u16
+        }),
+        "i210_to_ar30" => run(rounds, 4096, 8192, 4096, 1023, None, i210_to_ar30, |s| {
+            s as u16
+        }),
+        "i210_to_ab4h" => run(rounds, 4096, 8192, 16384, 1023, None, i210_to_ab4h, |s| {
+            s as u16
+        }),
+        "i212_to_ar30" => run(rounds, 4096, 8192, 4096, 4095, None, i212_to_ar30, |s| {
+            s as u16
+        }),
+        "i410_to_ar30" => run(rounds, 4096, 12288, 4096, 1023, None, i410_to_ar30, |s| {
+            s as u16
+        }),
+        "p210_to_argb" => run(
+            rounds,
+            4096,
+            8192,
+            16384,
+            4294967295,
+            None,
+            p210_to_argb,
+            |s| s as u16,
+        ),
+        "p410_to_argb" => run(
+            rounds,
+            4096,
+            12288,
+            16384,
+            4294967295,
+            None,
+            p410_to_argb,
+            |s| s as u16,
+        ),
+        "p210_to_ar30" => run(
+            rounds,
+            4096,
+            8192,
+            4096,
+            4294967295,
+            None,
+            p210_to_ar30,
+            |s| s as u16,
+        ),
+        "p410_to_ar30" => run(
+            rounds,
+            4096,
+            12288,
+            4096,
+            4294967295,
+            None,
+            p410_to_ar30,
+            |s| s as u16,
+        ),
+        "i422_to_ar30" => run(
+            rounds,
+            4096,
+            8192,
+            4096,
+            4294967295,
+            None,
+            i422_to_ar30,
+            |s| s as u8,
+        ),
+        "i444_alpha_to_argb" => run(
+            rounds,
+            4096,
+            16384,
+            16384,
+            4294967295,
+            None,
+            i444_alpha_to_argb,
+            |s| s as u8,
+        ),
+        "i422_alpha_to_argb" => run(
+            rounds,
+            4096,
+            12288,
+            16384,
+            4294967295,
+            None,
+            i422_alpha_to_argb,
+            |s| s as u8,
+        ),
+        "i422_to_rgb24" => run(
+            rounds,
+            4096,
+            8192,
+            12288,
+            4294967295,
+            None,
+            i422_to_rgb24,
+            |s| s as u8,
+        ),
+        "i422_to_argb4444" => run(
+            rounds,
+            4096,
+            8192,
+            4096,
+            4294967295,
+            None,
+            i422_to_argb4444,
+            |s| s as u8,
+        ),
+        "i422_to_argb1555" => run(
+            rounds,
+            4096,
+            8192,
+            4096,
+            4294967295,
+            None,
+            i422_to_argb1555,
+            |s| s as u8,
+        ),
+        "i422_to_rgb565" => run(
+            rounds,
+            4096,
+            8192,
+            4096,
+            4294967295,
+            None,
+            i422_to_rgb565,
+            |s| s as u8,
+        ),
+        "nv12_to_argb" => run(
+            rounds,
+            4096,
+            8192,
+            16384,
+            4294967295,
+            None,
+            nv12_to_argb,
+            |s| s as u8,
+        ),
+        "nv21_to_argb" => run(
+            rounds,
+            4096,
+            8192,
+            16384,
+            4294967295,
+            None,
+            nv21_to_argb,
+            |s| s as u8,
+        ),
+        "nv12_to_rgb24" => run(
+            rounds,
+            4096,
+            8192,
+            12288,
+            4294967295,
+            None,
+            nv12_to_rgb24,
+            |s| s as u8,
+        ),
+        "nv21_to_rgb24" => run(
+            rounds,
+            4096,
+            8192,
+            12288,
+            4294967295,
+            None,
+            nv21_to_rgb24,
+            |s| s as u8,
+        ),
+        "nv12_to_rgb565" => run(
+            rounds,
+            4096,
+            8192,
+            4096,
+            4294967295,
+            None,
+            nv12_to_rgb565,
+            |s| s as u8,
+        ),
+        "yuy2_to_argb" => run(
+            rounds,
+            4096,
+            8192,
+            16384,
+            4294967295,
+            None,
+            yuy2_to_argb,
+            |s| s as u8,
+        ),
+        "uyvy_to_argb" => run(
+            rounds,
+            4096,
+            8192,
+            16384,
+            4294967295,
+            None,
+            uyvy_to_argb,
+            |s| s as u8,
+        ),
+        "i422_to_rgba" => run(
+            rounds,
+            4096,
+            8192,
+            16384,
+            4294967295,
+            None,
+            i422_to_rgba,
+            |s| s as u8,
+        ),
+        "i400_to_argb" => run(
+            rounds,
+            4096,
+            4096,
+            16384,
+            4294967295,
+            None,
+            i400_to_argb,
+            |s| s as u8,
+        ),
+        "add_channels" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            add_channels,
+            |s| s as u8,
+        ),
+        "subtract_channels" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            subtract_channels,
+            |s| s as u8,
+        ),
+        "multiply_channels" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            multiply_channels,
+            |s| s as u8,
+        ),
+        "edge_x" => run(rounds, 4093, 12285, 4093, 4294967295, None, edge_x, |s| {
             s as u8
         }),
-        "expand_chroma" => run(rounds, 4093, 16372, 24558, 4294967295, expand_chroma, |s| {
+        "edge_y" => run(rounds, 4093, 8190, 4093, 4294967295, None, edge_y, |s| {
             s as u8
         }),
+        "gradient_gray" => run(
+            rounds,
+            4093,
+            8186,
+            16372,
+            4294967295,
+            None,
+            gradient_gray,
+            |s| s as u8,
+        ),
+        "gradient_xy" => run(
+            rounds,
+            4093,
+            8186,
+            16372,
+            4294967295,
+            None,
+            gradient_xy,
+            |s| s as u8,
+        ),
+        "gradient_plane" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            None,
+            gradient_plane,
+            |s| s as u8,
+        ),
+        "luminance" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            luminance,
+            |s| s as u8,
+        ),
+        "sepia" => run(rounds, 4093, 16372, 16372, 4294967295, None, sepia, |s| {
+            s as u8
+        }),
+        "quantize_channels" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            quantize_channels,
+            |s| s as u8,
+        ),
+        "shade" => run(rounds, 4093, 16372, 16372, 4294967295, None, shade, |s| {
+            s as u8
+        }),
+        "color_matrix" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            color_matrix,
+            |s| s as u8,
+        ),
+        "map_3" => run(rounds, 4093, 17396, 16372, 4294967295, None, map_3, |s| {
+            s as u8
+        }),
+        "map_4" => run(rounds, 4093, 17396, 16372, 4294967295, None, map_4, |s| {
+            s as u8
+        }),
+        "map_luma" => run(
+            rounds,
+            4093,
+            49140,
+            16372,
+            4294967295,
+            None,
+            map_luma,
+            |s| s as u8,
+        ),
+        "premultiply" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            premultiply,
+            |s| s as u8,
+        ),
+        "unpremultiply" => run(
+            rounds,
+            4093,
+            16884,
+            16372,
+            4294967295,
+            Some(inverse),
+            unpremultiply,
+            |s| s as u8,
+        ),
+        "over_opaque" => run(
+            rounds,
+            4093,
+            32744,
+            16372,
+            4294967295,
+            None,
+            over_opaque,
+            |s| s as u8,
+        ),
+        "blend_plane" => run(
+            rounds,
+            4093,
+            12279,
+            4093,
+            4294967295,
+            None,
+            blend_plane,
+            |s| s as u8,
+        ),
+        "over_alpha" => run(
+            rounds,
+            4093,
+            32744,
+            16372,
+            4294967295,
+            None,
+            over_alpha,
+            |s| s as u8,
+        ),
+        "integral_row" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            None,
+            integral_row,
+            |s| s as u8,
+        ),
+        "integral_average" => run(
+            rounds,
+            4093,
+            8194,
+            4093,
+            4294967295,
+            Some(prefix),
+            integral_average,
+            |s| s as u32,
+        ),
+        "cubic_channels" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            cubic_channels,
+            |s| s as u8,
+        ),
+        "scale_half" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            scale_half,
+            |s| s as u16,
+        ),
+        "scale_float" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            None,
+            scale_float,
+            |s| s as u8,
+        ),
+        "gauss_vertical_float" => run(
+            rounds,
+            4093,
+            20465,
+            4093,
+            65535,
+            None,
+            gauss_vertical_float,
+            |s| s as f32,
+        ),
+        "gauss_vertical" => run(
+            rounds,
+            4093,
+            20465,
+            4093,
+            4294967295,
+            None,
+            gauss_vertical,
+            |s| s as u16,
+        ),
+        "gauss_horizontal_float" => run(
+            rounds,
+            4093,
+            4097,
+            4093,
+            65535,
+            None,
+            gauss_horizontal_float,
+            |s| s as f32,
+        ),
+        "gauss_horizontal" => run(
+            rounds,
+            4093,
+            4097,
+            4093,
+            1048575,
+            None,
+            gauss_horizontal,
+            |s| s as u32,
+        ),
+        "hamming" => run(rounds, 4093, 8186, 1, 4294967295, None, hamming, |s| {
+            s as u8
+        }),
+        "squared_error" => run(
+            rounds,
+            4093,
+            8186,
+            1,
+            4294967295,
+            None,
+            squared_error,
+            |s| s as u8,
+        ),
+        "hash_33" => run(rounds, 4093, 4093, 1, 4294967295, None, hash_33, |s| {
+            s as u8
+        }),
+        "alpha_position" => run(
+            rounds,
+            4093,
+            16372,
+            1,
+            4294967295,
+            Some(opaque_pixels),
+            alpha_position,
+            |s| s as u8,
+        ),
+        "tile_statistics" => run(
+            rounds,
+            1021,
+            32672,
+            4084,
+            4294967295,
+            None,
+            tile_statistics,
+            |s| s as u8,
+        ),
+        "window_similarity" => run(
+            rounds,
+            4093,
+            32752,
+            1,
+            4294967295,
+            Some(stats),
+            window_similarity,
+            |s| s as u32,
+        ),
         _ => std::process::exit(2),
     };
     println!("{name}\t{ps}\t{digest:016x}");
