@@ -1420,6 +1420,14 @@ fn inst_place(b: ir.Body, k: u64) -> u32 {
     }
 }
 
+// An empty mask leaves every name live.
+fn omit_live_name(mut kept: List[u64], words: u64, x: u64) {
+    if list.is_empty(kept) {
+        ir.fill(mut kept, words, NEVER)
+    }
+    drop_name(mut kept, x)
+}
+
 // Foldable right operands need no home. Other integer constants compete for registers
 // as usual but can be made directly at each use if they would spill. Edges, calls with
 // parallel arguments and captured task words still need stable homes.
@@ -1429,19 +1437,17 @@ fn remake_constants(
     weight: List[u64],
     consts: Consts,
     mut f: frame.Frame,
-    mut live: liveness.Live,
+    live: liveness.Live,
     mut m: Limits,
     mut notes: Option[List[lower.DecisionNote]],
-) {
+) -> List[u64] {
     let mut remade = replace(mut m.remade, [])
     ir.fill(mut remade, live.names, false)
     ir.fill(mut m.rebuild, live.names, false)
-    let mut def_weight: List[u64] = ir.empty_list()
-    let mut wide_const: List[bool] = ir.empty_list()
-    if !list.is_empty(m.value) {
-        ir.fill(mut def_weight, live.names, 0)
-        ir.fill(mut wide_const, live.names, false)
-    }
+    // A clear bit first names a candidate, then a name that really needs no home.
+    let mut kept: List[u64] = []
+    // Only wide definitions need a weight, indexed by the body's constant table.
+    let mut wide_weight: List[Option[u64]] = []
     let mut const_inst: List[u64] = ir.empty_list()
     if option.is_some(view notes) {
         ir.fill(mut const_inst, live.names, live.names)
@@ -1459,11 +1465,18 @@ fn remake_constants(
                 let x = ir.value_name(r)
                 let home_ok = b.task_base == 0 || f.homes[x] == frame.NO_HOME
                 let s32_ok = int.wrapping_add(bits, 1u64 << 31) >> 32 == 0 || bits == 4294967295
+                omit_live_name(mut kept, live.words, x)
                 m.rebuild[x] = home_ok
                 remade[x] = home_ok && s32_ok
                 if !list.is_empty(m.value) {
-                    def_weight[x] = block_w
-                    wide_const[x] = bits > 4294967295
+                    if bits > 4294967295 {
+                        if list.is_empty(wide_weight) {
+                            ir.fill(mut wide_weight, list.len(consts.bits) + 1, None)
+                        }
+                        wide_weight[int.widen(consts.at[x])] = Some(block_w)
+                    } else if !list.is_empty(wide_weight) {
+                        wide_weight[int.widen(consts.at[x])] = None
+                    }
                 }
                 if option.is_some(view notes) {
                     const_inst[x] = k
@@ -1509,9 +1522,14 @@ fn remake_constants(
                 ..,
             ) = inst && literal >= lower.FUNCTION_NUMBER {
                 let x = ir.value_name(r)
+                omit_live_name(mut kept, live.words, x)
                 remade[x] = b.task_base == 0 || f.homes[x] == frame.NO_HOME
             }
         }
+    }
+    if list.is_empty(kept) {
+        m.remade = take remade
+        return take kept
     }
     let mut uses: List[u64] = ir.empty_list()
     let mut blocks: List[u64] = ir.empty_list()
@@ -1613,55 +1631,62 @@ fn remake_constants(
         remade[x] = false
         m.rebuild[x] = false
     }
-    for x in 0u64 .. live.names {
-        if m.rebuild[x] && stays_home(f, m, x) {
-            remade[x] = true
-        }
-        if remade[x] {
-            f.homes[x] = frame.NO_HOME
-            m
-                .numbered = m.numbered
-                || !list.is_empty(m.arg) && x < int.widen(b.values) && const_of(consts, x) == None
-        } else if m.rebuild[x] && !list.is_empty(m.value) && m.value[x] > 1 {
-            let mut cap = if m.value[x] > 2 * m.entered {
-                2 * m.entered + 1
-            } else {
-                1
+    for w in 0u64 .. list.len(kept) {
+        let mut bits = ~kept[w]
+        while bits != 0 {
+            let x = w * 64 + int.widen(int.trailing_zeros(bits))
+            bits = bits & (bits - 1)
+            if m.rebuild[x] && stays_home(f, m, x) {
+                remade[x] = true
             }
-            if wide_const[x] && m.value[x] > 2 * m.entered {
-                let def_w = def_weight[x]
-                let use_w = int.saturating_sub(m.value[x], def_w)
-                let saved = int.saturating_sub(use_w, def_w)
-                let scaled = saved / 2
-                if scaled > cap {
-                    cap = scaled
+            if remade[x] {
+                f.homes[x] = frame.NO_HOME
+                m
+                    .numbered = m.numbered
+                    || !list.is_empty(m.arg)
+                        && x < int.widen(b.values)
+                        && const_of(consts, x) == None
+                continue
+            }
+            add_name(mut kept, x)
+            if m.rebuild[x] && !list.is_empty(m.value) && m.value[x] > 1 {
+                let mut cap = if m.value[x] > 2 * m.entered {
+                    2 * m.entered + 1
+                } else {
+                    1
                 }
-            }
-            if m.value[x] > cap {
-                let drop = m.value[x] - cap
-                m.value[x] = cap
-                if !list.is_empty(m.worth) {
-                    m.worth[x] = int.saturating_sub(m.worth[x], drop)
+                if m.value[x] > 2 * m.entered && !list.is_empty(wide_weight) {
+                    if let Some(def_w) = wide_weight[int.widen(consts.at[x])] {
+                        let use_w = int.saturating_sub(m.value[x], def_w)
+                        let saved = int.saturating_sub(use_w, def_w)
+                        let scaled = saved / 2
+                        if scaled > cap {
+                            cap = scaled
+                        }
+                    }
+                }
+                if m.value[x] > cap {
+                    let drop = m.value[x] - cap
+                    m.value[x] = cap
+                    if !list.is_empty(m.worth) {
+                        m.worth[x] = int.saturating_sub(m.worth[x], drop)
+                    }
                 }
             }
         }
     }
-    forget_names(mut live, remade)
     m.remade = take remade
+    take kept
 }
 
-// Leave the names `gone` marks live nowhere.
-fn forget_names(mut live: liveness.Live, gone: List[bool]) {
-    let mut kept: List[u64] = ir.empty_list()
-    ir.fill(mut kept, live.words, NEVER)
-    for x in 0u64 .. live.names {
-        if gone[x] {
-            kept[x / 64] = kept[x / 64] & ~(1u64 << ir.narrow(x % 64))
-        }
+// Remove the same names from the operand lifetimes, live rows and block entries.
+fn forget_names(mut live: liveness.Live, kept: List[u64]) {
+    if list.is_empty(kept) {
+        return
     }
     for i in 0u64 .. list.len(live.lasting) {
         let x = live.lasting[i]
-        if x < live.names && gone[x] {
+        if x < live.names && !liveness.has(kept, 0, x) {
             live.lasting[i] = live.names
         }
     }
@@ -3137,7 +3162,13 @@ fn allocate_with_scratch(
     let saves = saves_homes(convention)
     if !list.is_empty(folded) {
         forget_homes(mut f, folded)
-        forget_names(mut live, folded)
+        let mut kept: List[u64] = []
+        for x in 0u64 .. live.names {
+            if folded[x] {
+                omit_live_name(mut kept, live.words, x)
+            }
+        }
+        forget_names(mut live, kept)
     }
     let consts = body_consts(b)
     let (
@@ -3146,25 +3177,24 @@ fn allocate_with_scratch(
         take depths,
     ) = register_limits(b, mut live, mut f, convention, consts, take prepared, mut notes)
     let mut limits = take lim
-    if arm {
+    let mut kept = if arm {
         limits.remade = clone(folded)
+        []
     } else {
-        remake_constants(b, edge_immediates, weight, consts, mut f, mut live, mut limits, mut notes)
+        remake_constants(b, edge_immediates, weight, consts, mut f, live, mut limits, mut notes)
     }
     let branch_conds = if !list.is_empty(regs) {
         branch_compares(b, f, limits)
     } else {
         ir.empty_list()
     }
-    if !list.is_empty(branch_conds) {
-        let mut gone: List[bool] = ir.empty_list()
-        ir.fill(mut gone, live.names, false)
-        for x in view branch_conds {
-            limits.remade[x] = true
-            gone[x] = true
-        }
-        forget_names(mut live, gone)
+    // Comparison selection needs the settled homes but never reads live rows.
+    // Apply both exclusions together before the first liveness consumer.
+    for x in view branch_conds {
+        limits.remade[x] = true
+        omit_live_name(mut kept, live.words, x)
     }
+    forget_names(mut live, kept)
     // A guarded return leaves before anything is saved.
     if let Some(_) = entry_guard(b, live) {
         limits.entered = if list.is_empty(live.layout) {
@@ -3210,17 +3240,15 @@ fn allocate_with_scratch(
         passed_homes(b, limits, f, consts, mut homes)
     }
     if !arm {
-        let mut changed = false
+        let mut remaining: List[u64] = []
         for x in 0u64 .. names {
             if limits.rebuild[x] && !limits.remade[x] && homes.locs[x] == machine.Reg(machine.R10) {
                 f.homes[x] = frame.NO_HOME
                 limits.remade[x] = true
-                changed = true
+                omit_live_name(mut remaining, live.words, x)
             }
         }
-        if changed {
-            forget_names(mut live, limits.remade)
-        }
+        forget_names(mut live, remaining)
     }
     if (saves || convention == ArmNative) && (b.task_base == 0 || arm) {
         drop_homes(b, live, limits, mut f, mut homes)
