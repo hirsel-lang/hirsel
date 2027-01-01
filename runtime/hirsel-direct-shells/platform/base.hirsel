@@ -26,16 +26,17 @@ fn pages(n: u64) -> u64 noalloc {
 const huge_retry_at: u64 = 0
 
 @private_kernel
-fn advise_block(first: u64, end: u64) noalloc {
+fn advise_block(base: u64, extent: u64, old: u64) noalloc {
     let slot = rt.global(huge_retry_at)
     let cooldown = 1000000000
     let start = now()
     let retry = rt.atomic_load64(slot, Relaxed)
     let claim = if retry == 0 { 0 } else { start + cooldown }
     if start >= retry && (retry == 0 || rt.atomic_cas64(slot, retry, claim, Relaxed) == retry) {
-        // Fresh mappings bypass clear_block. Compaction waits for a write fault,
-        // and the block header can fall before the first aligned huge page.
-        let advised = rt.syscall(28, first, end - first, 14) == 0
+        // Advice on just the aligned interior splits the VMA and prevents mremap.
+        // Probe only a whole page of the fresh extension, never the live prefix.
+        let first = aligned(base + old, 2097152)
+        let advised = rt.syscall(28, base, extent, 14) == 0
         if advised { rt.store64(first, 0) }
         let finish = now()
         if !advised || finish - start >= 1000000 {
@@ -44,13 +45,15 @@ fn advise_block(first: u64, end: u64) noalloc {
             while prior < deadline && rt.atomic_cas64(slot, prior, deadline, Relaxed) != prior {
                 prior = rt.atomic_load64(slot, Relaxed)
             }
-            if advised {
-                let rest = first + 2097152
-                let disabled = rt.syscall(28, rest, end - rest, 15)
+            if advised || old != 0 {
+                let disabled = rt.syscall(28, base, extent, 15)
             }
         } else if claim != 0 {
             let prior = rt.atomic_cas64(slot, claim, 0, Relaxed)
         }
+    } else if old >= 8388608 {
+        // A grown mapping inherits its old advice even during the cooldown.
+        let disabled = rt.syscall(28, base, extent, 15)
     }
 }
 
@@ -58,7 +61,7 @@ fn advise_block(first: u64, end: u64) noalloc {
 fn block_pages(n: u64) -> u64 noalloc {
     let p = pages(n)
     if n >= 8388608 {
-        advise_block(aligned(p, 2097152), (p + n) & (0 - 2097152))
+        advise_block(p, n, 0)
     }
     p
 }
@@ -110,6 +113,19 @@ fn unmap(p: u64, n: u64) noalloc {
     let rc = rt.syscall(11, p, n)
     if rc != 0 { stop_memory() }
     let left = hold(0, 0 - aligned(n, guard_size()))
+}
+
+@private_kernel
+fn grow_pages(base: u64, old: u64, extent: u64) -> u64 noalloc {
+    let p = rt.syscall(25, base, old, extent, 1)
+    if rt.sys_errno(p) != 0 {
+        0
+    } else {
+        if extent >= 8388608 && extent - old >= 4194304 {
+            advise_block(p, extent, old)
+        }
+        hold(p, extent - old)
+    }
 }
 
 @private_kernel

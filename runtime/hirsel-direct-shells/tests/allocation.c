@@ -16,6 +16,12 @@
 #include <unistd.h>
 #ifdef __x86_64__
 #include "held.c"
+#ifndef NO_EMITTERS
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 static bool unmapped(const void *p) {
     unsigned char vec;
@@ -1939,10 +1945,10 @@ static void *list_alloc_small(Context *ctx, uint64_t n, uint64_t charge) {
     return no_memory ? NULL : hirsel_core_alloc_small(ctx, n, charge);
 }
 
-static Allocation list_alloc_dirty(Context *ctx, HirselCoreLimitRecord *payer, uint64_t n, uint64_t a,
+static Allocation list_alloc_dirty(Context *ctx, void *reserved, uint64_t n, uint64_t a,
                                    uint64_t charge, bool overflow, uint8_t kind) {
     if (no_memory) return (Allocation){0};
-    return hirsel_core_alloc_dirty(ctx, payer, n, a, charge, overflow, kind);
+    return hirsel_core_alloc_dirty(ctx, reserved, n, a, charge, overflow, kind);
 }
 
 static void list_raise(Context *ctx, uint64_t site, uint64_t requested, uint64_t available) {
@@ -2020,6 +2026,129 @@ static void free_list(Context *ctx, uint64_t *list) {
 static unsigned char growth_pattern(uint64_t i) {
     return (unsigned char)(i * 37 + 11 + (i >> 3));
 }
+
+#ifndef NO_EMITTERS
+static void refuse_remap(void) {
+    struct sock_filter rows[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mremap, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOMEM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    const struct sock_fprog filter = {sizeof rows / sizeof *rows, rows};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
+    assert(!prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter));
+}
+
+// Mark the whole mapping, not a single page which would split it. Only a remap
+// transfers the mark to the new backing, even if its address changes.
+static void mark_mapping(uint64_t data) {
+    const uint64_t *p = (void *)data;
+    assert(!madvise((void *)p[-4], p[-3], MADV_DONTDUMP));
+}
+
+static void large_reserve(uint64_t stride, uint64_t count, uint64_t width, uint64_t align,
+                          bool fallible, bool remaps) {
+    const uint64_t room = 128UL << 20;
+    const uint64_t old = (count * width + 7) & ~7UL, charge = (2 * count * width + 7) & ~7UL;
+    const uint64_t bytes = stride * count;
+    Context *ctx = block_context(room);
+    hirsel_core_task_bind(ctx);
+    assert(hirsel_core_limit_enter(ctx, old).pointer);
+    uint64_t *list = (void *)CALL(ctx, task_list_new, 0).value;
+    Answer made = CALL(ctx, task_list_reserve, (uint64_t)list, stride, count, width, 4, align);
+    assert(!made.status && made.value == list[0] && list[1] == count && list[2] == count);
+    assert(list[3] == old && !(list[0] % align));
+    for (uint64_t j = 0; j < bytes; ++j) ((unsigned char *)list[0])[j] = growth_pattern(j);
+    assert_room(ctx, 0);
+    hirsel_core_limit_exit(ctx);
+    assert_room(ctx, room - old);
+    mark_mapping(list[0]);
+    uint64_t prior[4], refusal[2] = {0};
+    memcpy(prior, list, sizeof prior);
+    Answer overflow = CALL(ctx, task_list_try_reserve, (uint64_t)list, stride, UINT64_MAX,
+                           width, 4, (uint64_t)refusal);
+    assert(!overflow.status && overflow.value == 1 && refusal[0] == UINT64_MAX);
+    assert(refusal[1] == room - old && !memcmp(prior, list, sizeof prior));
+    assert(hirsel_core_limit_enter(ctx, charge - 1).pointer);
+    raised.count = 0;
+    if (fallible) {
+        Answer no = CALL(ctx, task_list_try_reserve, (uint64_t)list, stride, 1, width, 4, (uint64_t)refusal);
+        assert(no.value == 1 && !no.status && !raised.count);
+        assert(refusal[0] == charge && refusal[1] == charge - 1);
+    } else {
+        Answer no = CALL(ctx, task_list_reserve, (uint64_t)list, stride, 1, width, 4, align);
+        assert(no.status == 255 && raised.count == 1);
+        assert(raised.requested == charge && raised.available == charge - 1);
+    }
+    assert(!memcmp(prior, list, sizeof prior) && still_held((void *)prior[0]));
+    assert_room(ctx, charge - 1);
+    hirsel_core_limit_exit(ctx);
+    assert_room(ctx, room - old);
+    if (fallible) {
+        Answer ok = CALL(ctx, task_list_try_reserve, (uint64_t)list, stride, 1, width, 4, (uint64_t)refusal);
+        assert(!ok.value && !ok.status && list[1] == count);
+    }
+    Answer ok = CALL(ctx, task_list_reserve, (uint64_t)list, stride, 1, width, 4, align);
+    assert(!ok.status && ok.value == list[0] + bytes && list[1] == count + 1);
+    assert(list[2] == 2 * count && list[3] == charge && !(list[0] % align));
+    assert(still_held((void *)list[0]) == remaps);
+    if (prior[0] != list[0]) assert(!still_held((void *)prior[0]));
+    assert_room(ctx, room - charge);
+    memset((void *)ok.value, 0xc3, stride);
+    for (uint64_t j = 0; j < bytes; ++j) assert(((unsigned char *)list[0])[j] == growth_pattern(j));
+    for (uint64_t j = 0; j < stride; ++j) assert(((unsigned char *)ok.value)[j] == 0xc3);
+    unsigned char *first = (void *)list[0], *last = first + 2 * bytes - 1;
+    *last = 0x7d;
+    mark_held(first);
+    mark_held(last);
+    free_list(ctx, list);
+    assert_room(ctx, room);
+    hirsel_core_context_free(ctx);
+    assert(!still_held(first) && !still_held(last));
+}
+
+static void large_cleared_growth(bool remaps) {
+    const uint64_t n = (4UL << 20) + 71, moved = n - 8195, room = 4 * n;
+    Context *ctx = block_context(room);
+    hirsel_core_task_bind(ctx);
+    Allocation old = hirsel_core_alloc_dirty(ctx, NULL, n, 8, n, false, 0);
+    assert(old.pointer);
+    memset(old.pointer, 0xa5, n);
+    uint64_t carrier[] = {(uint64_t)old.pointer, moved, n};
+    mark_mapping(carrier[0]);
+    HirselCoreGrowth grown = hirsel_core_grow_cold(ctx, carrier, 2*n, 8, 1, 2*n, 2*n, moved, n, false, 0);
+    unsigned char *data = grown.pointer;
+    assert(data && (uint64_t)data == carrier[0] && carrier[1] == moved && carrier[2] == 2*n);
+    assert(still_held(data) == remaps);
+    for (uint64_t i = 0; i < 2*n; ++i) assert(data[i] == (i < moved ? 0xa5 : 0));
+    assert_room(ctx, room - 2*n);
+    hirsel_core_free(data, 2*n);
+    assert_room(ctx, room);
+    hirsel_core_context_free(ctx);
+}
+
+static void verify_large_growth(void) {
+    for (int deny = 0; deny < 2; ++deny) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            if (deny) refuse_remap();
+            observed = false;
+            large_reserve(32, 262147, 21, 32, false, !deny);
+            large_reserve(1, (4UL << 20) + 17, 1, 8, true, !deny);
+            large_reserve(8, 524289, 5, 4096, false, !deny);
+            large_reserve(8, 524289, 5, 8192, false, false);
+            large_cleared_growth(!deny);
+            observed = true;
+            large_reserve(16, 262145, 8, 16, false, false);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && status == 0);
+    }
+}
+#endif
 
 static void verify_task_list_growth_copies(void) {
     enum { ROOT = 1 << 20 };
@@ -2712,6 +2841,16 @@ static uint8_t batches_share_their_atomics(Context *ctx, const HirselCoreProcess
 #endif
 
 int main(int argc, char **argv) {
+#if defined __x86_64__ && !defined NO_EMITTERS
+    if (argc == 2 && !strcmp(argv[1], "--growth")) {
+        link_list_routines();
+        verify_task_list_growth_copies();
+        verify_growth_zeroes_unwritten_tail();
+        verify_large_growth();
+        puts("list growth, remap, fallback, clearing and refusal passed");
+        return 0;
+    }
+#endif
     bool memory = argc == 2 && !strcmp(argv[1], "--memory");
     if (argc == 2 && !memory) {
         uint64_t count = UINT64_MAX;
@@ -2728,6 +2867,9 @@ int main(int argc, char **argv) {
     link_list_routines();
     verify_one_block_lists();
     verify_task_list_growth_copies();
+#ifndef NO_EMITTERS
+    verify_large_growth();
+#endif
 #endif
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;

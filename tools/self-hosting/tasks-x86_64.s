@@ -5,6 +5,7 @@
 # A list made in one block has its storage this far from its header.
 .equ LIST_STORAGE, 32
 .equ LIST_STORAGE_LIMIT, 480
+.equ LIST_GROW, 2
 .macro IMPORT
     call [rip+0]
 .endm
@@ -1055,6 +1056,9 @@
     # Bits 32 and up of the alignment ask for storage that reads as zero.
     cmp QWORD PTR [rsp+80], 0x7fffffff
     ja .Ltlr_cleared
+    # alloc_dirty can consume the old backing. Pass the (header, stride) pair.
+    lea rdx, [rsp+48]
+    mov QWORD PTR [rsp+8], LIST_GROW
     IMPORT
 .Ltlr_made:
     mov rdi, [rsp+16]
@@ -1064,6 +1068,8 @@
     # Copy old_len * stride bytes. Spare capacity is never read, so it stays as allocated.
     mov r8, [rsp+48]
     mov rsi, [r8]
+    cmp rdi, rsi
+    je .Ltlr_commit
     xor eax, eax
     test rsi, rsi
     je .Ltlr_install
@@ -1390,10 +1396,10 @@
     mov rax, -1
 .Ltltr_alloc:
     mov [rsp+112], rax
-    mov QWORD PTR [rsp+8], 0
+    mov QWORD PTR [rsp+8], LIST_GROW
     lea rdi, [rsp+16]
     mov rsi, r14
-    xor edx, edx
+    lea rdx, [rsp+48]
     mov rcx, r10
     mov r8d, 8
     mov r9, rax
@@ -1403,6 +1409,8 @@
     je .Ltltr_oom
     mov r8, [rsp+48]
     mov rsi, [r8]
+    cmp rdi, rsi
+    je .Ltltr_commit
     mov rax, [r8+8]
     mov r10, [rsp+56]
     mul r10

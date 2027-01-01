@@ -353,7 +353,10 @@ HirselCoreAllocation hirsel_core_frame_admit(const HirselCoreContext *, uint64_t
 /* Return a frame charge to the current limit. No status/admission/allocation. */
 void hirsel_core_frame_refund(const HirselCoreContext *, uint64_t bytes);
 HirselCoreAllocation hirsel_core_admit_lent_frame(const HirselCoreContext *, uint8_t *frame, size_t bytes, uint64_t charge, bool charge_overflow);
-HirselCoreAllocation hirsel_core_alloc_dirty(const HirselCoreContext *, HirselCoreLimitRecord *, size_t bytes,
+/* With kind 2, reserved points to (exclusive list header, stride). If the
+ * returned address is already in the header, growth consumed the old storage
+ * and its charge. Otherwise the caller still owns both on success. */
+HirselCoreAllocation hirsel_core_alloc_dirty(const HirselCoreContext *, void *reserved, size_t bytes,
     size_t alignment, uint64_t charge, bool charge_overflow, uint8_t kind);
 HirselCoreAllocation hirsel_core_alloc_byte_head(const HirselCoreContext *, size_t bytes, uint64_t charge, bool charge_overflow);
 HirselCoreAllocation hirsel_core_alloc_byte_tail(const HirselCoreContext *, uint8_t *head, size_t bytes, uint64_t charge, bool charge_overflow);

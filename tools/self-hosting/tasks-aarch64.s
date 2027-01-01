@@ -791,14 +791,17 @@
 .Ltlr_chg_done:
     add x8, sp, #64
     mov x0, x28
-    mov x1, xzr
+    stp x19, x20, [sp, #96]
+    add x1, sp, #96
     mov x4, x25
-    mov x6, xzr
+    mov x6, #2  // alloc_dirty may consume (header, stride)
     IMPORT
     ldr x11, [sp, #64]
     cbz x11, .Ltlr_oom
 .Ltlr_got:
     ldr x12, [x19]
+    cmp x11, x12
+    b.eq .Ltlr_commit
     ldr x13, [x19, #8]
     mul x13, x13, x20
     mov x9, x11
@@ -903,14 +906,17 @@
 .Ltltr_alloc:
     add x8, sp, #64
     mov x0, x28
-    mov x1, xzr
+    stp x19, x20, [sp, #96]
+    add x1, sp, #96
     mov x3, #8
     mov x4, x25
-    mov x6, xzr
+    mov x6, #2
     IMPORT
     ldr x11, [sp, #64]
     cbz x11, .Ltltr_oom
     ldr x12, [x19]
+    cmp x11, x12
+    b.eq .Ltltr_commit
     ldr x13, [x19, #8]
     mul x13, x13, x20
     mov x9, x11
