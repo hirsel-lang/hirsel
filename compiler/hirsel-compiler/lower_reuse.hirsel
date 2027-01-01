@@ -742,8 +742,7 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) -> AliasInfo {
         // An address inside the elements is no list, whatever is stored there.
         s.list[v] = info.base[v] == v && !s.element[v]
     }
-    let used = word_accesses(b, s.quiet, info.base, def, found)
-    compute_root_maps(b, def, used, joins, take roots, mut s, mut info)
+    let used = compute_root_maps(b, def, found, joins, take roots, mut s, mut info)
     if found {
         if list.is_empty(made) {
             made = clone(s.given)
@@ -1001,7 +1000,8 @@ type Used {
 
 fn uses_of(b: ir.Body, s: Sums, def: List[u64]) -> Used {
     if let Some(info) = view s.aliases {
-        return word_accesses(b, s.quiet, info.base, def, true)
+        let (take used, _) = word_accesses(b, s, info, def, true, [], None)
+        return take used
     }
     let mut escaped: List[bool] = ir.empty_list()
     ir.fill(mut escaped, int.widen(b.values), true)
@@ -1011,90 +1011,6 @@ fn uses_of(b: ir.Body, s: Sums, def: List[u64]) -> Used {
         dropped: clone(escaped),
         stored: take escaped,
     )
-}
-
-fn word_accesses(
-    b: ir.Body,
-    quiet: List[bool],
-    base: List[u64],
-    def: List[u64],
-    passing: bool,
-) -> Used {
-    let n: u64 = int.widen(b.values)
-    let mut u = Used(
-        tested: ir.empty_list(),
-        passed: ir.empty_list(),
-        dropped: ir.empty_list(),
-        stored: ir.empty_list(),
-    )
-    ir.fill(mut u.dropped, n, false)
-    ir.fill(mut u.stored, n, false)
-    ir.fill(mut u.tested, n, false)
-    if passing {
-        ir.fill(mut u.passed, n, false)
-    }
-    for inst in view b.insts {
-        match inst {
-            ir.Binary(result: r, left: l, right: x, ..) => {
-                u.tested[base[ir.value_name(x)]] = true
-                if base[ir.value_name(r)] == ir.value_name(r) {
-                    u.tested[base[ir.value_name(l)]] = true
-                }
-            }
-            // Asking whether a list is the shared empty one tells nothing else about its word.
-            ir.Compare(left: l, right: x, ..) => if !shared_header(b, def, x) {
-                u.tested[base[ir.value_name(l)]] = true
-                u.tested[base[ir.value_name(x)]] = true
-            },
-            ir.Store(value: v, ..) => {
-                u.stored[base[ir.value_name(v)]] = true
-            }
-            ir.Drop(address: a, ..) => reach_into(b, def, mut u.dropped, a),
-            ir.Locate(address: a, ..) if passing => reach_into(b, def, mut u.passed, a),
-            ir.Call(call: c) if !quiet[int.widen(c.id)] => {
-                let row = view b.calls[int.widen(c.id)]
-                let freed = frees_list(b, row)
-                if !passing && !freed {
-                    continue
-                }
-                let grown = reserve_argument(b, row) != PR_NONE
-                for i in int.widen(row.args.start) .. ir.end(row.args) {
-                    match b.args[i] {
-                        ir.ByValue(v) if freed => {
-                            u.dropped[base[ir.value_name(v)]] = true
-                        }
-                        ir.ByValue(v) => if !grown || i > int.widen(row.args.start) {
-                            u.passed[base[ir.value_name(v)]] = true
-                        },
-                        ir.ByAddress(a) => if passing {
-                            reach_into(b, def, mut u.passed, a)
-                        },
-                    }
-                }
-            }
-            ir.Const(..)
-                | ir.Literal(..)
-                | ir.Place(..)
-                | ir.Read(..)
-                | ir.Locate(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
-        }
-    }
-    for e in b.edges {
-        for i in int.widen(e.args.start) .. ir.end(e.args) {
-            u.tested[base[ir.value_name(b.pool[i])]] = true
-        }
-    }
-    for block in b.blocks {
-        if let ir.Switch(value: v, ..) = block.term {
-            u.tested[ir.value_name(v)] = true
-        }
-        if let ir.Branch(condition: v, ..) = block.term {
-            u.tested[ir.value_name(v)] = true
-        }
-    }
-    u
 }
 
 fn frees_list(b: ir.Body, row: ir.CallRow) -> bool {
@@ -1505,12 +1421,12 @@ fn moves_bytes(b: ir.Body, row: ir.CallRow) -> bool {
 fn compute_root_maps(
     b: ir.Body,
     def: List[u64],
-    used: Used,
+    passing: bool,
     joins: List[(u64, u64)],
     take inputs: RootInputs,
     mut s: Sums,
     mut info: AliasInfo,
-) {
+) -> Used {
     let n: u64 = int.widen(b.values)
     let unset = PR_NONE - 1
     let mut roots = take inputs
@@ -1523,7 +1439,6 @@ fn compute_root_maps(
         ..,
     ) = take roots
     ir.fill(mut s.param_root, n, false)
-    ir.fill(mut s.addr_escaped, n, false)
     ir.fill(mut s.local_base, n, PR_NONE)
     let mut bp_param: List[u64] = ir.empty_list()
     ir.fill(mut bp_param, n, PR_NONE)
@@ -1589,8 +1504,6 @@ fn compute_root_maps(
             }
         }
     }
-    let mut raw_escaped: List[bool] = []
-    ir.fill(mut raw_escaped, nslots, !locals)
     info.kept_slots = nslots
     if locals {
         for _ in 0u64 .. LOOP_DEPTH {
@@ -1613,174 +1526,19 @@ fn compute_root_maps(
             }
         }
     }
-    let mut lent_slots = 0u64
-    let mut any_local_sub = false
-    let mut addr_deref: List[bool] = ir.empty_list()
-    ir.fill(mut addr_deref, n, false)
-    for inst in view b.insts {
-        if let ir.Read(address: a, ..) | ir.Store(address: a, ..) = inst {
-            let v = address_value(b, a)
-            if v != PR_NONE {
-                addr_deref[v] = true
-                if info.param_base[v] != PR_NONE {
-                    addr_deref[info.param_base[v]] = true
-                }
-            }
-        }
-        match inst {
-            ir.Store(value: v, ..) => {
-                let x = ir.value_name(v)
-                if info.param_base[x] != PR_NONE {
-                    s.addr_escaped[info.param_base[x]] = true
-                }
-                s.addr_escaped[info.base[x]] = true
-                if locals {
-                    let sl = s.local_base[x]
-                    if sl < nslots {
-                        raw_escaped[sl] = true
-                    }
-                }
-            }
-            ir.Drop(address: a, ..) => if locals {
-                taint_local_addr(b, s.local_base, mut raw_escaped, a)
-            },
-            ir.Binary(op: op, ty: ty, left: l, right: x, fail: fail, ..) => {
-                let lv = ir.value_name(l)
-                let xv = ir.value_name(x)
-                let wrapping = (ty == ir.I64 || ty == ir.U64) && fail == None
-                let sum = wrapping && op == ir.Add
-                if info.param_base[lv] != PR_NONE
-                    && !((sum || wrapping && op == ir.Sub) && non_ptr[xv]) {
-                    s.addr_escaped[info.param_base[lv]] = true
-                }
-                if info.param_base[xv] != PR_NONE && !(sum && non_ptr[lv]) {
-                    s.addr_escaped[info.param_base[xv]] = true
-                }
-                if locals {
-                    // What is added to a local's address is an index, wherever it was read from.
-                    let ok_l = sum && s.local_base[xv] == PR_NONE
-                    let ok_x = sum && s.local_base[lv] == PR_NONE
-                    if s.local_base[lv] != PR_NONE && !ok_l {
-                        if s.local_base[lv] < nslots {
-                            raw_escaped[s.local_base[lv]] = true
-                        }
-                        if op == ir.Sub && !back_in_reach(b, def, lv, xv) {
-                            any_local_sub = true
-                        }
-                    }
-                    if s.local_base[xv] != PR_NONE && !ok_x {
-                        if s.local_base[xv] < nslots {
-                            raw_escaped[s.local_base[xv]] = true
-                        }
-                        if op == ir.Sub {
-                            any_local_sub = true
-                        }
-                    }
-                }
-            }
-            ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
-                let cid: u64 = int.widen(c.id)
-                let row = view b.calls[cid]
-                let captures = !s.readonly[cid]
-                    && !is_direct_nocapture(s, cid)
-                    && reserve_argument(b, row) == PR_NONE
-                    && (row.results.len > 0 || !is_direct_call(row))
-                if !locals && !captures {
-                    continue
-                }
-                if locals {
-                    match row.callee {
-                        ir.Closure(a) => taint_local_addr(b, s.local_base, mut raw_escaped, a),
-                        ir.Indirect(v) => {
-                            let sl = s.local_base[ir.value_name(v)]
-                            if sl != PR_NONE && sl < nslots {
-                                raw_escaped[sl] = true
-                            }
-                        }
-                        ir.Direct(..) | ir.TaskEntry(..) | ir.Runtime(..) | ir.Import(..) => {}
-                    }
-                }
-                for i in int.widen(row.args.start) .. ir.end(row.args) {
-                    match b.args[i] {
-                        ir.ByValue(v) => {
-                            let x = ir.value_name(v)
-                            if captures && info.param_base[x] != PR_NONE {
-                                s.addr_escaped[info.param_base[x]] = true
-                            }
-                            if locals {
-                                let sl = s.local_base[x]
-                                if sl != PR_NONE && sl < nslots {
-                                    if !moves_bytes(b, row) {
-                                        raw_escaped[sl] = true
-                                    } else if sl >= lent_slots {
-                                        lent_slots = sl + 1
-                                    }
-                                }
-                            }
-                        }
-                        ir.ByAddress(a) => {
-                            if captures {
-                                let x = address_value(b, a)
-                                if x != PR_NONE && info.param_base[x] != PR_NONE {
-                                    s.addr_escaped[info.param_base[x]] = true
-                                }
-                            }
-                            if locals {
-                                taint_local_addr(b, s.local_base, mut raw_escaped, a)
-                            }
-                        }
-                    }
-                }
-            }
-            ir.Const(..)
-                | ir.Literal(..)
-                | ir.Compare(..)
-                | ir.Place(..)
-                | ir.Read(..)
-                | ir.Locate(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
-        }
-    }
+    let (
+        take used,
+        take escaped,
+    ) = word_accesses(b, s, info, def, passing, non_ptr, Some((locals, nslots)))
+    let WordEscapes(
+        addresses: take addresses,
+        deref: take addr_deref,
+        slots: take mut raw_escaped,
+        lent_slots,
+        any_local_sub,
+    ) = take escaped
+    s.addr_escaped = take addresses
     if locals {
-        for e in b.edges {
-            for i in int.widen(e.args.start) .. ir.end(e.args) {
-                let sl = s.local_base[ir.value_name(b.pool[i])]
-                if sl != PR_NONE && sl < nslots {
-                    raw_escaped[sl] = true
-                }
-            }
-        }
-        for blk in b.blocks {
-            match blk.term {
-                ir.Return(vals) => {
-                    for i in int.widen(vals.start) .. ir.end(vals) {
-                        let sl = s.local_base[ir.value_name(b.pool[i])]
-                        if sl != PR_NONE && sl < nslots {
-                            raw_escaped[sl] = true
-                        }
-                    }
-                }
-                ir.Raise(cause: cause, ..) => match cause {
-                    ir.Fail(a) | ir.Unwrap(Some(a)) => {
-                        taint_local_addr(b, s.local_base, mut raw_escaped, a)
-                    }
-                    ir.Assert(text: x, left: l, right: r, ..) => {
-                        taint_local_addr(b, s.local_base, mut raw_escaped, x)
-                        taint_local_addr(b, s.local_base, mut raw_escaped, l)
-                        taint_local_addr(b, s.local_base, mut raw_escaped, r)
-                    }
-                    ir.Bounds
-                        | ir.Unwrap(None | Some(..))
-                        | ir.Fail(..)
-                        | ir.Assert(..)
-                        | ir.Capacity(..)
-                        | ir.Recorded
-                        | ir.Stack => {}
-                },
-                ir.Jump(..) | ir.Branch(..) | ir.Switch(..) | ir.Propagate | ir.Unreachable => {}
-            }
-        }
         info.climbs = !any_local_sub
         info.kept_slots = if any_local_sub {
             nslots
@@ -1814,6 +1572,245 @@ fn compute_root_maps(
             info.given_ptr[v] = prefix_ok || entry_deref[v]
         }
     }
+    take used
+}
+
+// The bounds pass supplies its own definitions, including calls and edge
+// reachability. It needs uses alone. Root analysis visits the same operands
+// once for both uses and escapes, after the root transfers have settled.
+type WordEscapes {
+    addresses: List[bool],
+    deref: List[bool],
+    slots: List[bool],
+    lent_slots: u64,
+    any_local_sub: bool
+}
+
+fn taint_slot(mut escaped: List[bool], slot: u64) {
+    if slot != PR_NONE && slot < list.len(escaped) {
+        escaped[slot] = true
+    }
+}
+
+fn word_accesses(
+    b: ir.Body,
+    s: Sums,
+    info: AliasInfo,
+    def: List[u64],
+    passing: bool,
+    non_ptr: List[bool],
+    frame: Option[(bool, u64)],
+) -> (Used, WordEscapes) {
+    let roots = option.is_some(view frame)
+    let (locals, nslots) = option.unwrap_or(frame, (false, 0u64))
+    let base = view info.base
+    let n: u64 = int.widen(b.values)
+    let mut u = Used(tested: [], passed: [], dropped: [], stored: [])
+    ir.fill(mut u.dropped, n, false)
+    ir.fill(mut u.stored, n, false)
+    ir.fill(mut u.tested, n, false)
+    if passing {
+        ir.fill(mut u.passed, n, false)
+    }
+    let mut escapes = WordEscapes(
+        addresses: [],
+        deref: [],
+        slots: [],
+        lent_slots: 0,
+        any_local_sub: false,
+    )
+    if roots {
+        ir.fill(mut escapes.slots, nslots, !locals)
+        ir.fill(mut escapes.addresses, n, false)
+        ir.fill(mut escapes.deref, n, false)
+    }
+    for inst in view b.insts {
+        match inst {
+            ir.Read(address: a, ..) | ir.Store(address: a, ..) => {
+                if let ir.Store(value: v, ..) = inst {
+                    let x = ir.value_name(v)
+                    let owner = base[x]
+                    u.stored[owner] = true
+                    if roots {
+                        if info.param_base[x] != PR_NONE {
+                            escapes.addresses[info.param_base[x]] = true
+                        }
+                        escapes.addresses[owner] = true
+                    }
+                    if locals {
+                        taint_slot(mut escapes.slots, s.local_base[x])
+                    }
+                }
+                if roots {
+                    let v = address_value(b, a)
+                    if v != PR_NONE {
+                        escapes.deref[v] = true
+                        if info.param_base[v] != PR_NONE {
+                            escapes.deref[info.param_base[v]] = true
+                        }
+                    }
+                }
+            }
+            ir.Drop(address: a, ..) => {
+                reach_into(b, def, mut u.dropped, a)
+                if locals {
+                    taint_local_addr(b, s.local_base, mut escapes.slots, a)
+                }
+            }
+            ir.Locate(address: a, ..) if passing => reach_into(b, def, mut u.passed, a),
+            // Asking whether a list is the shared empty one tells nothing else about its word.
+            ir.Compare(left: l, right: x, ..) => if !shared_header(b, def, x) {
+                u.tested[base[ir.value_name(l)]] = true
+                u.tested[base[ir.value_name(x)]] = true
+            },
+            ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: fail) => {
+                let lv = ir.value_name(l)
+                let xv = ir.value_name(x)
+                u.tested[base[xv]] = true
+                let rv = ir.value_name(r)
+                if base[rv] == rv {
+                    u.tested[base[lv]] = true
+                }
+                if !roots {
+                    continue
+                }
+                let wrapping = (ty == ir.I64 || ty == ir.U64) && fail == None
+                let sum = wrapping && op == ir.Add
+                if info.param_base[lv] != PR_NONE
+                    && !((sum || wrapping && op == ir.Sub) && non_ptr[xv]) {
+                    escapes.addresses[info.param_base[lv]] = true
+                }
+                if info.param_base[xv] != PR_NONE && !(sum && non_ptr[lv]) {
+                    escapes.addresses[info.param_base[xv]] = true
+                }
+                if locals {
+                    // What is added to a local's address is an index, wherever it was read from.
+                    let ok_l = sum && s.local_base[xv] == PR_NONE
+                    let ok_x = sum && s.local_base[lv] == PR_NONE
+                    if s.local_base[lv] != PR_NONE && !ok_l {
+                        taint_slot(mut escapes.slots, s.local_base[lv])
+                        if op == ir.Sub && !back_in_reach(b, def, lv, xv) {
+                            escapes.any_local_sub = true
+                        }
+                    }
+                    if s.local_base[xv] != PR_NONE && !ok_x {
+                        taint_slot(mut escapes.slots, s.local_base[xv])
+                        if op == ir.Sub {
+                            escapes.any_local_sub = true
+                        }
+                    }
+                }
+            }
+            ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
+                let cid: u64 = int.widen(c.id)
+                let row = view b.calls[cid]
+                let freed = frees_list(b, row)
+                let check_capture = roots && !s.readonly[cid] && !is_direct_nocapture(s, cid)
+                let grown = (passing || freed || check_capture)
+                    && reserve_argument(b, row) != PR_NONE
+                let captures = check_capture
+                    && !grown
+                    && (row.results.len > 0 || !is_direct_call(row))
+                if !passing && !freed && !locals && !captures {
+                    continue
+                }
+                if locals {
+                    match row.callee {
+                        ir.Closure(a) => taint_local_addr(b, s.local_base, mut escapes.slots, a),
+                        ir.Indirect(v) => {
+                            taint_slot(mut escapes.slots, s.local_base[ir.value_name(v)])
+                        }
+                        ir.Direct(..) | ir.TaskEntry(..) | ir.Runtime(..) | ir.Import(..) => {}
+                    }
+                }
+                for i in int.widen(row.args.start) .. ir.end(row.args) {
+                    match b.args[i] {
+                        ir.ByValue(v) => {
+                            let x = ir.value_name(v)
+                            if freed {
+                                u.dropped[base[x]] = true
+                            } else if passing && (!grown || i > int.widen(row.args.start)) {
+                                u.passed[base[x]] = true
+                            }
+                            if captures && info.param_base[x] != PR_NONE {
+                                escapes.addresses[info.param_base[x]] = true
+                            }
+                            if locals {
+                                let sl = s.local_base[x]
+                                if sl != PR_NONE && sl < nslots {
+                                    if !moves_bytes(b, row) {
+                                        escapes.slots[sl] = true
+                                    } else if sl >= escapes.lent_slots {
+                                        escapes.lent_slots = sl + 1
+                                    }
+                                }
+                            }
+                        }
+                        ir.ByAddress(a) => {
+                            if passing {
+                                reach_into(b, def, mut u.passed, a)
+                            }
+                            if captures {
+                                let x = address_value(b, a)
+                                if x != PR_NONE && info.param_base[x] != PR_NONE {
+                                    escapes.addresses[info.param_base[x]] = true
+                                }
+                            }
+                            if locals {
+                                taint_local_addr(b, s.local_base, mut escapes.slots, a)
+                            }
+                        }
+                    }
+                }
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Place(..)
+                | ir.Locate(..)
+                | ir.Tick(..)
+                | ir.Call(..) => {}
+        }
+    }
+    for e in b.edges {
+        for i in int.widen(e.args.start) .. ir.end(e.args) {
+            let v = ir.value_name(b.pool[i])
+            u.tested[base[v]] = true
+            if locals {
+                taint_slot(mut escapes.slots, s.local_base[v])
+            }
+        }
+    }
+    for blk in b.blocks {
+        match blk.term {
+            ir.Switch(value: v, ..) | ir.Branch(condition: v, ..) => {
+                u.tested[ir.value_name(v)] = true
+            }
+            ir.Return(vals) if locals => {
+                for i in int.widen(vals.start) .. ir.end(vals) {
+                    taint_slot(mut escapes.slots, s.local_base[ir.value_name(b.pool[i])])
+                }
+            }
+            ir.Raise(cause: cause, ..) if locals => match cause {
+                ir.Fail(a) | ir.Unwrap(Some(a)) => {
+                    taint_local_addr(b, s.local_base, mut escapes.slots, a)
+                }
+                ir.Assert(text: x, left: l, right: r, ..) => {
+                    taint_local_addr(b, s.local_base, mut escapes.slots, x)
+                    taint_local_addr(b, s.local_base, mut escapes.slots, l)
+                    taint_local_addr(b, s.local_base, mut escapes.slots, r)
+                }
+                ir.Bounds
+                    | ir.Unwrap(None | Some(..))
+                    | ir.Fail(..)
+                    | ir.Assert(..)
+                    | ir.Capacity(..)
+                    | ir.Recorded
+                    | ir.Stack => {}
+            },
+            ir.Jump(..) | ir.Return(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {}
+        }
+    }
+    (take u, take escapes)
 }
 
 fn entry_dereferences(b: ir.Body, def: List[u64], quiet: List[bool]) -> List[bool] {
