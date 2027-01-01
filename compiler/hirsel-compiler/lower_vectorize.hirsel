@@ -1692,6 +1692,188 @@ fn masked_update(
     Some((dst, MaskLanes(mask: flags, needle: needle, call: call, rhs: rhs, reverse: reverse)))
 }
 
+fn byte_rank(s: Sums, v: u64, x: u64, y: u64, a: u64, d: u64) -> Option[u64] {
+    if v == x {
+        Some(a)
+    } else if v == y {
+        Some(d)
+    } else if word_is(words_of(s), v, 255) {
+        Some(255)
+    } else {
+        None
+    }
+}
+
+fn byte_extremum(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    walked: List[bool],
+    settled: List[Option[bool]],
+    stopped: u64,
+) -> Option[(LaneStream, LaneWork)] {
+    let mut input: Option[(u64, LaneStream)] = None
+    let mut output: Option[(u64, LaneStream)] = None
+    let mut store: Option[(u64, u64, LaneStream)] = None
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = b.insts[i]
+            if ir.fail_of(b, inst) != None && settled[i] == None {
+                return None
+            }
+            match inst {
+                ir.Read(result: r, address: a) => {
+                    let v = ir.value_name(r)
+                    if g.moved[v] != PR_NONE {
+                        continue
+                    }
+                    let src = lane_stream(b, s, u, c, g, a)?
+                    if src.width != 1 || t == q.head {
+                        return None
+                    }
+                    if walked[t] && input == None {
+                        input = Some((v, src))
+                    } else if !walked[t] && output == None {
+                        output = Some((v, src))
+                    } else {
+                        return None
+                    }
+                }
+                ir.Store(address: a, value: v) if store == None && !walked[t] => {
+                    store = Some((t, ir.value_name(v), lane_stream(b, s, u, c, g, a)?))
+                }
+                ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
+                ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
+                ir.Literal(..)
+                    | ir.Locate(..)
+                    | ir.Call(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => return None,
+            }
+        }
+    }
+    let (x, src) = input?
+    let (y, dst) = output?
+    let (write, v, target) = store?
+    if v != x || dst != target || src.base == dst.base {
+        return None
+    }
+    let mut covered = false
+    for h in g.held {
+        if h.value == front_name(u, g, dst.base)
+            && own_word(s, h)
+            && h.offset == 0
+            && h.width == 8 {
+            let mut length = h
+            length.offset = 8
+            covered = word_held(g.held, length) == front_name(u, g, c.limit)
+            if covered {
+                break
+            }
+        }
+    }
+    if !covered {
+        return None
+    }
+    let mut minimum = true
+    let mut maximum = true
+    let mut missing = true
+    let mut high = PR_NONE
+    for a in [1u64, 2u64, 255u64] {
+        for d in [1u64, 2u64, 255u64] {
+            let mut t = stopped
+            let mut result = d
+            for _ in q.blocks {
+                if t == q.head {
+                    break
+                }
+                if !q.inside[t] {
+                    return None
+                }
+                if t == write {
+                    result = a
+                }
+                if let Some(e) = sure_edge(b, u, settled, t) {
+                    t = int.widen(b.edges[e].target.id)
+                    continue
+                }
+                let ir.Branch(condition: cond, yes: yes, no: no) = b.blocks[t].term else {
+                    return None
+                }
+                let ir.Compare(
+                    op: op,
+                    ty: ir.U8,
+                    left: l,
+                    right: r,
+                    ..,
+                ) = lane_def(b, u, ir.value_name(cond))? else {
+                    return None
+                }
+                let left = byte_rank(s, ir.value_name(l), x, y, a, d)?
+                let right = byte_rank(s, ir.value_name(r), x, y, a, d)?
+                if word_is(words_of(s), ir.value_name(l), 255) {
+                    high = ir.value_name(l)
+                } else if word_is(words_of(s), ir.value_name(r), 255) {
+                    high = ir.value_name(r)
+                }
+                t = lane_target(
+                    b,
+                    if rw_order(op, left < right, left == right) {
+                        yes
+                    } else {
+                        no
+                    },
+                )
+            }
+            if t != q.head {
+                return None
+            }
+            minimum = minimum && result == order.min(a, d)
+            maximum = maximum && result == order.max(a, d)
+            let best = if a == 255 {
+                d
+            } else if d == 255 {
+                a
+            } else {
+                order.max(a, d)
+            }
+            missing = missing && result == best
+        }
+    }
+    if minimum || maximum {
+        let op = if minimum {
+            ir.Min
+        } else {
+            ir.Max
+        }
+        return Some((dst, MapLanes(math: IntegerMap(op: op, ty: ir.U8), input: ReadLanes(src))))
+    }
+    if !missing || high == PR_NONE {
+        return None
+    }
+    let mut nodes: List[
+        LaneNode,
+    ] = [
+        LaneNode(value: x, made: LoadedLane(src)),
+        LaneNode(value: y, made: LoadedLane(dst)),
+        LaneNode(value: high, made: HeldLane),
+    ]
+    for (
+        op,
+        l,
+        r,
+    ) in [(ir.Sub, 0u64, 2u64), (ir.Sub, 1u64, 2u64), (ir.Max, 3u64, 4u64), (ir.Add, 5u64, 2u64)] {
+        let math = IntegerMap(op: op, ty: ir.U8)
+        let made = LaneMath(math: math, left: l, right: r, checked: false)
+        ir.push(mut nodes, LaneNode(value: PR_NONE, made: made))
+    }
+    Some((dst, TreeLanes(nodes: take nodes, stores: [(dst, 6)])))
+}
+
 fn branch_plan(
     b: ir.Body,
     s: Sums,
@@ -1707,6 +1889,9 @@ fn branch_plan(
     if b.task_base == 0 && list.len(g.params) == 1 {
         if let Some(found) = masked_update(b, s, q, u, c, g, walked, settled, stopped) {
             return Ok(found)
+        }
+        if let Some(take found) = byte_extremum(b, s, q, u, c, g, walked, settled, stopped) {
+            return Ok(take found)
         }
         if let Some(found) = prefix_count(b, s, q, u, c, g, walked, settled, stopped) {
             return Ok(found)
@@ -2978,6 +3163,8 @@ fn lane_name(op: ir.BinaryOp, ty: ir.Int) -> String {
             ir.U32 | ir.I32 => "sub_i32",
             ir.I64 | ir.U64 | ir.I8 => "sub_i64",
         },
+        ir.Min if ty == ir.U8 => "min_u8",
+        ir.Max if ty == ir.U8 => "max_u8",
         ir.Add | ir.Div | ir.Rem | ir.Min | ir.Max => match ty {
             ir.U8 => "add_i8",
             ir.U16 | ir.I16 => "add_i16",
