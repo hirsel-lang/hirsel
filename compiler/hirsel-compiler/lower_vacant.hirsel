@@ -465,7 +465,8 @@ fn vc_is_plain_tag(m: source.syntax.Module, c: check.Checked, t: u32, tag: u64) 
     true
 }
 
-fn vc_slot_escaped(b: ir.Body, ns: u64) -> List[bool] {
+// Further escapes from instructions are marked while collecting constants.
+fn vc_indirect_slots(b: ir.Body, ns: u64) -> List[bool] {
     let mut escaped: List[bool] = ir.empty_list()
     ir.fill(mut escaped, ns, false)
     for s in 0u64 .. least(ns, list.len(b.slot_words)) {
@@ -481,41 +482,16 @@ fn vc_slot_escaped(b: ir.Body, ns: u64) -> List[bool] {
             }
         }
     }
-    for inst in view b.insts {
-        match inst {
-            ir.Locate(address: a, ..) => {
-                if let ir.SlotBase(sid) = b.addresses[int.widen(a.id)].base {
-                    let s: u64 = int.widen(sid.id)
-                    if s < ns {
-                        escaped[s] = true
-                    }
-                }
-            }
-            ir.Call(call: cid) => {
-                let row = b.calls[int.widen(cid.id)]
-                for j in int.widen(row.args.start) .. ir.end(row.args) {
-                    if let ir.ByAddress(a) = b.args[j] {
-                        if let ir.SlotBase(sid) = b.addresses[int.widen(a.id)].base {
-                            let s: u64 = int.widen(sid.id)
-                            if s < ns {
-                                escaped[s] = true
-                            }
-                        }
-                    }
-                }
-            }
-            ir.Const(..)
-                | ir.Literal(..)
-                | ir.Binary(..)
-                | ir.Compare(..)
-                | ir.Place(..)
-                | ir.Read(..)
-                | ir.Store(..)
-                | ir.Drop(..)
-                | ir.Tick(..) => {}
+    escaped
+}
+
+fn vc_address_taken(b: ir.Body, a: ir.AddressId, mut escaped: List[bool]) {
+    if let ir.SlotBase(sid) = b.addresses[int.widen(a.id)].base {
+        let s: u64 = int.widen(sid.id)
+        if s < list.len(escaped) {
+            escaped[s] = true
         }
     }
-    escaped
 }
 
 fn vc_slot_forward_inert(
@@ -589,9 +565,72 @@ fn vc_slot_forward_inert(
     }
 }
 
+// One version of a body, from retiring its slots until forwarding. A rewrite
+// discards both the call shapes and the derived facts. Forwarding starts a
+// new version even if it leaves the number of blocks and instructions alone.
+type VacantFacts {
+    release: bool,
+    list_clone: bool,
+    incoming: List[u64],
+    pred: List[u64],
+    bits: List[u64],
+    inert: List[u8],
+}
+
+// All inferred releases, guarded or direct, are non-failing calls without
+// results. The SSA clone also needs a list allocation and a one-word release.
+// Explicit slot releases, clears and fills are independent of these tests.
+fn vacant_facts(c: check.Checked, p: Program, b: ir.Body) -> VacantFacts {
+    let mut release = false
+    let mut list_release = false
+    let mut allocates = false
+    for row in view b.calls {
+        if let ir.Runtime(r) = row.callee {
+            if ir.end(r) > string.byte_len(b.spelling) {
+                // Leave malformed rows to the ordinary validation path.
+                release = true
+                list_release = true
+                allocates = true
+                break
+            }
+            if row.results.len == 0
+                && row.fail == None
+                && row.args.len == 1
+                && ir.spelled(b, r, "free_list") {
+                release = true
+                list_release = true
+            } else if row.results.len == 1
+                && (ir.spelled(b, r, "list_one_block") || ir.spelled(b, r, "list_new")) {
+                allocates = true
+            }
+        } else if row.results.len == 0 && row.fail == None {
+            if let Some((kind, ty)) = vc_helper_of(c, p, row.callee) && kind == RELEASE {
+                release = true
+                if ty == types.STRING && row.args.len == 1 {
+                    list_release = true
+                }
+            }
+        }
+        if list_release && allocates {
+            break
+        }
+    }
+    VacantFacts(
+        release: release,
+        list_clone: list_release && allocates,
+        incoming: ir.empty_list(),
+        pred: ir.empty_list(),
+        bits: ir.empty_list(),
+        inert: ir.empty_list(),
+    )
+}
+
 // Per-SSA-value constant bits and 4-bit release-inertness capability mask, propagated
 // through intrablock direct slots and reachable block parameters to fixpoint.
-fn vc_value_inertness(p: Program, b: ir.Body) -> (List[u64], List[u8]) {
+fn vc_value_inertness(p: Program, b: ir.Body, mut facts: VacantFacts) {
+    if !list.is_empty(facts.bits) {
+        return
+    }
     let nv: u64 = int.widen(b.values)
     let nb = list.len(b.blocks)
     let mut bits: List[u64] = ir.empty_list()
@@ -612,6 +651,7 @@ fn vc_value_inertness(p: Program, b: ir.Body) -> (List[u64], List[u8]) {
     }
     let empty_list_off = native.EMPTY_LIST - check.STATIC
     let empty_map_off = native.EMPTY_MAP - check.STATIC
+    let mut slot_escaped = vc_indirect_slots(b, slot_bound(b))
     for k in 0u64 .. list.len(b.insts) {
         match b.insts[k] {
             ir.Const(result: r, bits: x) => {
@@ -634,8 +674,14 @@ fn vc_value_inertness(p: Program, b: ir.Body) -> (List[u64], List[u8]) {
                     inert[rn] = VC_INERT_BUF
                 }
             }
+            ir.Locate(address: a, ..) => vc_address_taken(b, a, mut slot_escaped),
             ir.Call(call: cid) => {
                 let row = b.calls[int.widen(cid.id)]
+                for j in int.widen(row.args.start) .. ir.end(row.args) {
+                    if let ir.ByAddress(a) = b.args[j] {
+                        vc_address_taken(b, a, mut slot_escaped)
+                    }
+                }
                 if row.fail == None && row.results.len == 1 {
                     let rn = ir.value_name(b.pool[int.widen(row.results.start)])
                     if row.args.len == 0 && runtime_named(b, k, "static_base") {
@@ -683,13 +729,11 @@ fn vc_value_inertness(p: Program, b: ir.Body) -> (List[u64], List[u8]) {
                 | ir.Compare(..)
                 | ir.Place(..)
                 | ir.Read(..)
-                | ir.Locate(..)
                 | ir.Store(..)
                 | ir.Drop(..)
                 | ir.Tick(..) => {}
         }
     }
-    let slot_escaped = vc_slot_escaped(b, slot_bound(b))
     vc_slot_forward_inert(b, slot_escaped, mut bits, mut inert)
     // Propagate inertness and uniform constants across reachable block parameters.
     let mut has_params = false
@@ -727,6 +771,8 @@ fn vc_value_inertness(p: Program, b: ir.Body) -> (List[u64], List[u8]) {
             }
         }
         let mut edges_by_blk: List[u64] = ir.empty_list()
+        // Keep the reachable parameter edges in the solver's original order.
+        let mut transfers: List[u64] = ir.empty_list()
         let mut has_in: List[bool] = ir.empty_list()
         ir.fill(mut has_in, nb, false)
         for u in 0u64 .. nb {
@@ -736,7 +782,12 @@ fn vc_value_inertness(p: Program, b: ir.Body) -> (List[u64], List[u8]) {
             ir.clear(mut edges_by_blk)
             rw_term_edges(b, u, mut edges_by_blk)
             for e in edges_by_blk {
-                has_in[int.widen(b.edges[e].target.id)] = true
+                let edge = b.edges[e]
+                let t: u64 = int.widen(edge.target.id)
+                has_in[t] = true
+                if edge.args.len != 0 && edge.args.len == b.blocks[t].params.len {
+                    ir.push(mut transfers, e)
+                }
             }
         }
         let mut cstate: List[u8] = ir.empty_list()
@@ -763,42 +814,32 @@ fn vc_value_inertness(p: Program, b: ir.Body) -> (List[u64], List[u8]) {
         let mut changed = true
         while changed {
             changed = false
-            for u in 0u64 .. nb {
-                if !reach[u] {
-                    continue
-                }
-                ir.clear(mut edges_by_blk)
-                rw_term_edges(b, u, mut edges_by_blk)
-                for e in edges_by_blk {
-                    let edge = b.edges[e]
-                    let t: u64 = int.widen(edge.target.id)
-                    let ps = b.blocks[t].params
-                    if ps.len == 0 || edge.args.len != ps.len {
-                        continue
+            for e in transfers {
+                let edge = b.edges[e]
+                let t: u64 = int.widen(edge.target.id)
+                let ps = b.blocks[t].params
+                for i in 0u64 .. int.widen(ps.len) {
+                    let pv = ir.value_name(b.pool[int.widen(ps.start) + i])
+                    let av = ir.value_name(b.pool[int.widen(edge.args.start) + i])
+                    let next_inert = inert[pv] & inert[av]
+                    if next_inert != inert[pv] {
+                        inert[pv] = next_inert
+                        changed = true
                     }
-                    for i in 0u64 .. int.widen(ps.len) {
-                        let pv = ir.value_name(b.pool[int.widen(ps.start) + i])
-                        let av = ir.value_name(b.pool[int.widen(edge.args.start) + i])
-                        let next_inert = inert[pv] & inert[av]
-                        if next_inert != inert[pv] {
-                            inert[pv] = next_inert
+                    if cstate[pv] != 2 {
+                        if cstate[av] == 2 {
+                            cstate[pv] = 2
+                            bits[pv] = VC_NONE
                             changed = true
-                        }
-                        if cstate[pv] != 2 {
-                            if cstate[av] == 2 {
+                        } else if cstate[av] == 1 {
+                            if cstate[pv] == 0 {
+                                cstate[pv] = 1
+                                bits[pv] = bits[av]
+                                changed = true
+                            } else if bits[pv] != bits[av] {
                                 cstate[pv] = 2
                                 bits[pv] = VC_NONE
                                 changed = true
-                            } else if cstate[av] == 1 {
-                                if cstate[pv] == 0 {
-                                    cstate[pv] = 1
-                                    bits[pv] = bits[av]
-                                    changed = true
-                                } else if bits[pv] != bits[av] {
-                                    cstate[pv] = 2
-                                    bits[pv] = VC_NONE
-                                    changed = true
-                                }
                             }
                         }
                     }
@@ -812,7 +853,8 @@ fn vc_value_inertness(p: Program, b: ir.Body) -> (List[u64], List[u8]) {
         }
         vc_slot_forward_inert(b, slot_escaped, mut bits, mut inert)
     }
-    (take bits, take inert)
+    facts.bits = take bits
+    facts.inert = take inert
 }
 
 fn vc_all(v: VacantBits, mut effects: List[VacantEffect], kind: u8, g: u64, inst: u64) {
@@ -935,33 +977,45 @@ fn drop_vacant(
     mut b: ir.Body,
     mut u: SlotUse,
 ) {
-    drop_vacant_slots(m, c, mut p, mut b, mut u)
     if list.len(b.blocks) <= VC_MAX_BLOCKS {
-        elide_inert_ssa_releases(m, c, mut p, mut b, mut u)
-    }
-    if !p.tasks
-        && b.task_base == 0
-        && p.component_headers == None
-        && list.len(b.blocks) <= VC_MAX_BLOCKS {
-        let allow_alloc = p.addressing != NamedRoom && !has_resource_budget_region(p, b)
-        let mut e2_changed = false
-        let mut arc_changed = false
-        if !list.is_empty(u.groups) {
-            let (ec, ac) = elide_dead_source_clones(m, c, mut p, mut b, mut u, allow_alloc)
-            e2_changed = ec
-            arc_changed = ac
+        let mut facts = vacant_facts(c, p, b)
+        if drop_vacant_slots(m, c, mut p, mut b, mut u, mut facts) {
+            facts = vacant_facts(c, p, b)
         }
-        if arc_changed {
-            drop_vacant_slots(m, c, mut p, mut b, mut u)
-        }
-        if allow_alloc && elide_dead_ssa_clones(c, p, mut b) {
-            e2_changed = true
-        }
-        if e2_changed {
-            let to = compact_calls(mut b)
-            renumber_results(mut u.results, to)
-            vc_renumber_releases(mut u.releases, to)
-            elide_inert_ssa_releases(m, c, mut p, mut b, mut u)
+        let removed = elide_inert_ssa_releases(m, c, mut p, mut b, mut u, mut facts)
+        if !p.tasks && b.task_base == 0 && p.component_headers == None {
+            if removed {
+                facts = vacant_facts(c, p, b)
+            } else {
+                // The clone analyses need call shapes and predecessors alone.
+                facts.bits = ir.empty_list()
+                facts.inert = ir.empty_list()
+            }
+            let allow_alloc = p.addressing != NamedRoom && !has_resource_budget_region(p, b)
+            let mut changed = false
+            if !list.is_empty(u.groups) {
+                let (
+                    ec,
+                    ac,
+                ) = elide_dead_source_clones(m, c, mut p, mut b, mut u, allow_alloc, mut facts)
+                if ec {
+                    changed = true
+                    facts = vacant_facts(c, p, b)
+                }
+                if ac && drop_vacant_slots(m, c, mut p, mut b, mut u, mut facts) {
+                    facts = vacant_facts(c, p, b)
+                }
+            }
+            if allow_alloc && elide_dead_ssa_clones(c, p, mut b, mut facts) {
+                changed = true
+            }
+            if changed {
+                let to = compact_calls(mut b)
+                renumber_results(mut u.results, to)
+                vc_renumber_releases(mut u.releases, to)
+                facts = vacant_facts(c, p, b)
+                let _ = elide_inert_ssa_releases(m, c, mut p, mut b, mut u, mut facts)
+            }
         }
     }
     if !p.tasks
@@ -1002,7 +1056,8 @@ pub fn drop_vacant_slots_for_test(
         clears: [],
         fills: [],
     )
-    drop_vacant_slots(m, c, mut p, mut b, mut u)
+    let mut facts = vacant_facts(c, p, b)
+    let _ = drop_vacant_slots(m, c, mut p, mut b, mut u, mut facts)
 }
 
 fn vc_counted_release(c: check.Checked, p: Program, row: ir.CallRow) -> bool {
@@ -1190,20 +1245,21 @@ fn elide_inert_ssa_releases(
     mut p: Program,
     mut b: ir.Body,
     mut u: SlotUse,
-) {
-    if list.is_empty(b.calls) {
-        return
+    mut facts: VacantFacts,
+) -> bool {
+    if !facts.release {
+        return false
     }
-    let (take bits, take inert) = vc_value_inertness(p, b)
+    vc_value_inertness(p, b, mut facts)
     let mut any_inert = false
-    for x in inert {
+    for x in facts.inert {
         if x != 0 {
             any_inert = true
             break
         }
     }
     if !any_inert {
-        for x in bits {
+        for x in facts.bits {
             if x != VC_NONE {
                 any_inert = true
                 break
@@ -1211,7 +1267,7 @@ fn elide_inert_ssa_releases(
         }
     }
     if !any_inert {
-        return
+        return false
     }
     let nb = list.len(b.blocks)
     let mut gone: List[bool] = ir.empty_list()
@@ -1219,7 +1275,11 @@ fn elide_inert_ssa_releases(
     let mut changed = false
     let mut skip_blk: List[bool] = ir.empty_list()
     ir.fill(mut skip_blk, nb, false)
-    let (take incoming, take pred) = vc_incoming(b)
+    vc_incoming(b, mut facts)
+    let incoming = view facts.incoming
+    let pred = view facts.pred
+    let bits = view facts.bits
+    let inert = view facts.inert
     // First collapse guarded single-call release diamonds (including Option[Box] and release_buffer).
     for head in 0u64 .. nb {
         let ir.Branch(condition: cond, yes: e_yes, no: e_no) = b.blocks[head].term else {
@@ -1311,6 +1371,7 @@ fn elide_inert_ssa_releases(
         renumber_results(mut u.results, to)
         vc_renumber_releases(mut u.releases, to)
     }
+    changed
 }
 
 fn vc_propagate_held(b: ir.Body, mut held: List[u64]) {
@@ -1443,13 +1504,17 @@ fn drop_vacant_slots(
     mut p: Program,
     mut b: ir.Body,
     mut u: SlotUse,
-) {
+    mut facts: VacantFacts,
+) -> bool {
     let nb = list.len(b.blocks)
     if list.is_empty(u.groups) || nb > VC_MAX_BLOCKS {
-        return
+        return false
     }
-    if list.is_empty(u.clears) && list.is_empty(u.fills) && list.is_empty(b.calls) {
-        return
+    if list.is_empty(u.clears)
+        && list.is_empty(u.fills)
+        && !facts.release
+        && (list.is_empty(b.calls) || list.is_empty(u.releases)) {
+        return false
     }
     let na = list.len(b.addresses)
     let nv: u64 = int.widen(b.values)
@@ -1490,9 +1555,10 @@ fn drop_vacant_slots(
         }
     }
     vc_propagate_held(b, mut v.held)
-    let mut uses: List[u64] = ir.empty_list()
-    let mut incoming: List[u64] = ir.empty_list()
-    let mut pred: List[u64] = ir.empty_list()
+    let uses = pr_uses(b)
+    if facts.release || !list.is_empty(u.releases) {
+        vc_incoming(b, mut facts)
+    }
     let mut guarded: List[E2GuardedRel] = list.new()
     let mut rels: List[SlotRelease] = ir.empty_list()
     let mut rel_is_free_list: List[bool] = ir.empty_list()
@@ -1502,13 +1568,9 @@ fn drop_vacant_slots(
         ir.push(mut rel_is_free_list, false)
         ir.push(mut guarded_of, VC_NONE)
     }
-    if !list.is_empty(b.calls) {
+    if facts.release {
         let mut all_groups: List[bool] = ir.empty_list()
         ir.fill(mut all_groups, ng, true)
-        uses = pr_uses(b)
-        let (take c_in, take c_pred) = vc_incoming(b)
-        incoming = take c_in
-        pred = take c_pred
         guarded = vc_find_guarded_releases(
             m,
             c,
@@ -1517,8 +1579,8 @@ fn drop_vacant_slots(
             v,
             all_groups,
             uses,
-            incoming,
-            pred,
+            facts.incoming,
+            facts.pred,
             false,
         )
         let mut rel_by_call: List[u64] = ir.empty_list()
@@ -1576,9 +1638,11 @@ fn drop_vacant_slots(
         }
     }
     if list.is_empty(u.clears) && list.is_empty(u.fills) && list.is_empty(rels) {
-        return
+        return false
     }
-    let (take bits, take inert) = vc_value_inertness(p, b)
+    vc_value_inertness(p, b, mut facts)
+    let bits = view facts.bits
+    let inert = view facts.inert
     let mut clears: List[bool] = ir.empty_list()
     ir.fill(mut clears, na, false)
     let mut chosen: List[bool] = ir.empty_list()
@@ -1862,9 +1926,6 @@ fn drop_vacant_slots(
     ir.fill(mut read_clock, nv, 0)
     ir.fill(mut store_clock, v.count, 0)
     let mut term_edges: List[u64] = ir.empty_list()
-    if list.is_empty(uses) {
-        uses = pr_uses(b)
-    }
     let mut clock = 0u64
     let mut last_call = 0u64
     for t in 0u64 .. nb {
@@ -2039,7 +2100,7 @@ fn drop_vacant_slots(
                         k,
                         mut effects,
                     ) {
-                        return
+                        return false
                     }
                     continue
                 }
@@ -2174,17 +2235,20 @@ fn drop_vacant_slots(
                 continue
             }
             if r.inline_option {
-                if list.is_empty(uses) {
-                    uses = pr_uses(b)
-                }
-                if list.is_empty(incoming) {
-                    let (take c_in, take c_pred) = vc_incoming(b)
-                    incoming = take c_in
-                    pred = take c_pred
-                }
                 let Some(
                     (head, no_edge),
-                ) = vc_inline_option(b, uses, incoming, pred, effects, starts, t, i, r, id) else {
+                ) = vc_inline_option(
+                    b,
+                    uses,
+                    facts.incoming,
+                    facts.pred,
+                    effects,
+                    starts,
+                    t,
+                    i,
+                    r,
+                    id,
+                ) else {
                     continue
                 }
                 let h_end = ir.end(b.blocks[head].insts)
@@ -2200,9 +2264,6 @@ fn drop_vacant_slots(
                 }
                 b.blocks[head].term = ir.Jump(no_edge)
             } else if r.words <= 2 {
-                if list.is_empty(uses) {
-                    uses = pr_uses(b)
-                }
                 if !vc_small_loads(b, uses, effects, block_start, eff_start, i, r, id) {
                     continue
                 }
@@ -2251,7 +2312,7 @@ fn drop_vacant_slots(
         }
     }
     if !changed {
-        return
+        return false
     }
     for k in 0u64 .. list.len(b.insts) {
         if let ir.Place(address: a, ..) = b.insts[k] && unplaced[int.widen(a.id)] {
@@ -2262,11 +2323,15 @@ fn drop_vacant_slots(
     let to = compact_calls(mut b)
     renumber_results(mut u.results, to)
     vc_renumber_releases(mut u.releases, to)
+    true
 }
 
 // Count incoming control edges (entry, terminators, and failing instructions) for each block,
 // recording the last seen predecessor block.
-fn vc_incoming(b: ir.Body) -> (List[u64], List[u64]) {
+fn vc_incoming(b: ir.Body, mut facts: VacantFacts) {
+    if !list.is_empty(facts.incoming) {
+        return
+    }
     let nb = list.len(b.blocks)
     let mut count: List[u64] = ir.empty_list()
     let mut pred: List[u64] = ir.empty_list()
@@ -2292,7 +2357,8 @@ fn vc_incoming(b: ir.Body) -> (List[u64], List[u64]) {
             }
         }
     }
-    (take count, take pred)
+    facts.incoming = take count
+    facts.pred = take pred
 }
 
 // Whether an emptied inline `Option[Box]` release in block `some` at `effects[i]` has the exact
@@ -7461,6 +7527,7 @@ fn elide_dead_source_clones(
     mut b: ir.Body,
     mut u: SlotUse,
     allow_alloc: bool,
+    mut facts: VacantFacts,
 ) -> (bool, bool) {
     let nb = list.len(b.blocks)
     let ni = list.len(b.insts)
@@ -7564,32 +7631,38 @@ fn elide_dead_source_clones(
         }
     }
     let uses = e2_uses(b)
-    let (incoming, pred) = vc_incoming(b)
-    let mut all_groups: List[bool] = ir.empty_list()
-    ir.fill(mut all_groups, ng, true)
-    let guarded = vc_find_guarded_releases(
-        m,
-        c,
-        mut p,
-        b,
-        v,
-        all_groups,
-        uses,
-        incoming,
-        pred,
-        true,
-    )
-    let extra_rels = vc_collect_typed_releases(
-        m,
-        c,
-        mut p,
-        b,
-        v,
-        all_groups,
-        uses,
-        view guarded,
-        u.releases,
-    )
+    vc_incoming(b, mut facts)
+    let incoming = view facts.incoming
+    let pred = view facts.pred
+    let mut guarded: List[E2GuardedRel] = []
+    let mut extra_rels: List[SlotRelease] = []
+    if facts.release {
+        let mut all_groups: List[bool] = ir.empty_list()
+        ir.fill(mut all_groups, ng, true)
+        guarded = vc_find_guarded_releases(
+            m,
+            c,
+            mut p,
+            b,
+            v,
+            all_groups,
+            uses,
+            incoming,
+            pred,
+            true,
+        )
+        extra_rels = vc_collect_typed_releases(
+            m,
+            c,
+            mut p,
+            b,
+            v,
+            all_groups,
+            uses,
+            view guarded,
+            u.releases,
+        )
+    }
     let mut own_kind: List[u8] = ir.empty_list()
     ir.fill(mut own_kind, ng, E2_OWN_NONE)
     let mut own_ty: List[u32] = ir.empty_list()
@@ -8329,7 +8402,15 @@ fn e2_is_entry_param(b: ir.Body, vn: u64) -> bool {
 // list header stays in an SSA register. Adds a second parameter `v_rel` to `b_done`
 // (`EMPTY_LIST` on the unbounded fast path, `v_src` on the slow/empty paths) and routes
 // `b_done`-dominated releases through `v_rel`.
-fn elide_dead_ssa_clones(c: check.Checked, p: Program, mut b: ir.Body) -> bool {
+fn elide_dead_ssa_clones(
+    c: check.Checked,
+    p: Program,
+    mut b: ir.Body,
+    mut facts: VacantFacts,
+) -> bool {
+    if !facts.list_clone {
+        return false
+    }
     let Some(empty_const) = e2_empty_list_const(p) else {
         return false
     }
@@ -8383,7 +8464,9 @@ fn elide_dead_ssa_clones(c: check.Checked, p: Program, mut b: ir.Body) -> bool {
             }
         }
     }
-    let (incoming, pred) = vc_incoming(b)
+    vc_incoming(b, mut facts)
+    let incoming = view facts.incoming
+    let pred = view facts.pred
     // Index all guarded `free_list(v)` / `RELEASE(String)(v)` diamonds that skip on `EMPTY_LIST`.
     let mut rel_head_of: List[u64] = ir.empty_list()
     ir.fill(mut rel_head_of, nb, VC_NONE)

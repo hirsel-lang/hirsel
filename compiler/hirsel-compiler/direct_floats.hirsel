@@ -6,11 +6,12 @@
 type Bank {
     // The names the allocator colours from the bank alone.
     held: List[bool],
+    canon: List[u8],
     // The held names whose bits are always the value's own: a parameter math shares with a
     // loaded word, and what a vector takes. What math sends one is made canonical on the edge,
     // or where the operation that defines it ends.
     exact: List[bool],
-    // The constants a free register of the bank may hold from entry.
+    // The constants held from entry, ordered by decreasing loop depth then increasing name.
     lifted: List[u64],
     // Its registers, from `first` up to `end`.
     first: u8,
@@ -20,6 +21,7 @@ type Bank {
 fn no_bank() -> Bank {
     Bank(
         held: ir.empty_list(),
+        canon: [],
         exact: ir.empty_list(),
         lifted: ir.empty_list(),
         first: 255,
@@ -488,7 +490,7 @@ fn call_result(b: ir.Body, k: u64) -> Option[u64] {
 // words read from a slot whose stores wait, a vector's lanes and integer words may hold
 // another. Because every transfer function and meet is monotone, each update can only move
 // downward in the finite boolean lattice, guaranteeing termination.
-fn float_facts(b: ir.Body, loose: List[u64], own: bool) -> FloatFacts {
+fn float_facts(b: ir.Body, loose: List[u64], own: bool, rev_copies: BankCopies) -> FloatFacts {
     let n = ir.names(b)
     let mut facts = unknown_float_facts(n)
     let top = top_float_class()
@@ -534,7 +536,6 @@ fn float_facts(b: ir.Body, loose: List[u64], own: bool) -> FloatFacts {
         facts.f64[x] = unknown_float_class()
         facts.f32[x] = unknown_float_class()
     }
-    let rev_copies = bank_copies(b, true)
     for t in 0u64 .. list.len(b.blocks) {
         for p in 0u64 .. int.widen(b.blocks[t].params.len) {
             let x = ir.value_name(ir.param(b, t, p))
@@ -648,7 +649,7 @@ fn merge_slot_kind(cur: u8, want: u8, s: u64, mut escaped: List[bool]) -> u8 {
 // float-math results into these slots need not canonicalize NaN payloads on every store,
 // because no bit-observing operation can ever see those bits until a subsequent float
 // operation produces a value that actually exits to a non-float consumer.
-fn deferred_float_stores(b: ir.Body) -> DeferredFloatInfo {
+fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInfo {
     let n_addrs = list.len(b.addresses)
     let mut n_slots = list.len(b.slot_words)
     for ai in 0u64 .. n_addrs {
@@ -1040,7 +1041,6 @@ fn deferred_float_stores(b: ir.Body) -> DeferredFloatInfo {
     // Phase 3: Propagate consumer observation masks backward across SSA copies, disqualify
     // any slot whose read reaches a raw or wrong-precision consumer, and propagate escapes
     // symmetrically across sibling slots reachable by pointer arithmetic (`other < s`).
-    let rev_copies = bank_copies(b, true)
     let mut work: List[u64] = ir.empty_list()
     let mut round = true
     while round {
@@ -1193,7 +1193,7 @@ fn deferred_float_stores(b: ir.Body) -> DeferredFloatInfo {
 // CANON_F32/CANON_F64 if every reaching definition is either a single-precision-safe
 // constant/from-int or float math of that exact precision, else CANON_UNSAFE (must stay in GPR).
 pkg fn bank_canon(b: ir.Body, c: Convention) -> List[u8] {
-    let BankNans(tags: take tags, ..) = bank_nans(b, own_nan(c))
+    let BankNans(tags: take tags, ..) = bank_nans(b, own_nan(c), bank_copies(b, true))
     tags
 }
 
@@ -1205,12 +1205,25 @@ type BankNans {
     math: List[bool],
 }
 
-fn bank_nans(b: ir.Body, own: bool) -> BankNans {
+fn bank_nans(b: ir.Body, own: bool, rev_copies: BankCopies) -> BankNans {
     let n = ir.names(b)
-    let deferred = deferred_float_stores(b)
-    let facts = float_facts(b, deferred.loose_reads, own)
     let mut math: List[bool] = ir.empty_list()
     ir.fill(mut math, n, false)
+    let mut scalar = false
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Call(..) = b.insts[k] && float_output(b, k) != None {
+            scalar = true
+            break
+        }
+    }
+    // Only scalar results seed dirty NaNs or let a store keep a value in the bank.
+    if !scalar {
+        let mut tags: List[u8] = []
+        ir.fill(mut tags, n, CANON_NONE)
+        return BankNans(tags: take tags, deferred_stores: [], deferred_float: [], math: take math)
+    }
+    let deferred = deferred_float_stores(b, rev_copies)
+    let facts = float_facts(b, deferred.loose_reads, own, rev_copies)
     let mut dirty64: List[bool] = ir.empty_list()
     let mut dirty32: List[bool] = ir.empty_list()
     let mut safe64: List[bool] = ir.empty_list()
@@ -1471,6 +1484,7 @@ fn float_bank(
     convention: Convention,
     operands: Operands,
     weight: List[u64],
+    take known_depths: List[u64],
 ) -> Bank {
     let arm = is_arm(convention)
     let runtime = convention == Runtime
@@ -1499,13 +1513,18 @@ fn float_bank(
         return no_bank()
     }
     let n = live.names
+    let copies = bank_copies(b, true)
     let BankNans(
         tags: take canon,
         deferred_stores: take deferred_stores,
         deferred_float: take deferred_float,
         math: take math,
-    ) = bank_nans(b, own_nan(convention))
-    let depths = loop_depths(b)
+    ) = bank_nans(b, own_nan(convention), copies)
+    let depths = if list.is_empty(known_depths) {
+        loop_depths(b)
+    } else {
+        take known_depths
+    }
     let mut must_word: List[bool] = ir.empty_list()
     let mut direct_read: List[bool] = ir.empty_list()
     let mut direct_float_w: List[u64] = ir.empty_list()
@@ -1515,14 +1534,14 @@ fn float_bank(
     ir.fill(mut exact, n, false)
     // How often each float operation runs.
     let mut made_w: List[u64] = ir.empty_list()
-    let mut constant: List[bool] = ir.empty_list()
+    let mut lift_rank: List[u8] = ir.empty_list()
     let mut edge_w: List[u64] = ir.empty_list()
     ir.fill(mut must_word, n, false)
     ir.fill(mut direct_read, n, false)
     ir.fill(mut direct_float_w, n, 0)
     ir.fill(mut direct_word_w, n, 0)
     ir.fill(mut made_w, n, 0)
-    ir.fill(mut constant, n, false)
+    ir.fill(mut lift_rank, n, 0)
     ir.fill(mut edge_w, list.len(b.edges), 1)
     let mut term_uses: List[u64] = []
     let whole = whole_words(b)
@@ -1666,7 +1685,7 @@ fn float_bank(
             }
             match view b.insts[k] {
                 ir.Const(..) => {
-                    constant[defs[0]] = true
+                    lift_rank[defs[0]] = int.narrow(64 - depths[t])
                     if reload {
                         levels[defs[0]].definition = depths[t]
                     }
@@ -1699,9 +1718,10 @@ fn float_bank(
                 }
                 let grows = machine.grows_list(b, k)
                 if let Some(row) = liveness.row_of(live, k) {
+                    let saved_wides = grows || !list.is_empty(spilled) && holds_wides(b, k)
                     for word_i in 0u64 .. live.words {
                         let mut bits = live.rows[row + word_i]
-                        if grows || !list.is_empty(spilled) && holds_wides(b, k) {
+                        if saved_wides {
                             bits = bits & ~wides[word_i]
                         }
                         while bits != 0 {
@@ -1775,7 +1795,6 @@ fn float_bank(
     for x in 0u64 .. list.len(spilled) {
         must_word[x] = must_word[x] || spilled[x]
     }
-    let copies = bank_copies(b, true)
     let mut word = take must_word
     // Initially charge every edge to the bank. Transfer its weight to words
     // exactly once when its destination loses its last bank use or is forced
@@ -1786,7 +1805,7 @@ fn float_bank(
             let (from, ei, next) = copies.links[link - 1]
             link = next
             direct_float_w[from] += edge_w[ei]
-            if entry_lift && constant[from] && !direct_read[from] && !wide_name(b, from) {
+            if entry_lift && lift_rank[from] != 0 && !direct_read[from] && !wide_name(b, from) {
                 word[from] = true
             }
         }
@@ -1890,13 +1909,16 @@ fn float_bank(
     let mut lifted: List[u64] = ir.empty_list()
     let mut held: List[bool] = ir.empty_list()
     for x in 0u64 .. n {
-        if !word[x] && entry_lift && constant[x] {
-            ir.push(mut lifted, x)
+        let lift = entry_lift && lift_rank[x] != 0
+        if !word[x] && lift {
+            ir.push(mut lifted, int.widen::[u8, u64](lift_rank[x]) * MAX_NAMES + x)
         }
-        ir.push(mut held, !word[x] && !(entry_lift && constant[x]))
+        ir.push(mut held, !word[x] && !lift)
     }
+    list.sort_ordered(mut lifted)
     Bank(
         held: take held,
+        canon: take canon,
         exact: take exact,
         lifted: take lifted,
         first: if arm {
@@ -1914,19 +1936,9 @@ fn float_bank(
 
 // A constant only float operations read takes a register of the bank no other value uses,
 // set once on entry, while one is free, innermost loops first.
-fn lift(b: ir.Body, bank: Bank, mut h: Homes) {
+fn lift(bank: Bank, mut h: Homes) {
     if list.is_empty(bank.lifted) {
         return
-    }
-    let depths = loop_depths(b)
-    let mut deep: List[u64] = ir.empty_list()
-    ir.fill(mut deep, list.len(h.locs), 0)
-    for t in 0u64 .. list.len(b.blocks) {
-        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if let ir.Const(result: r, ..) = b.insts[k] {
-                deep[ir.value_name(r)] = depths[t]
-            }
-        }
     }
     let low = bank.first
     let high = bank.end
@@ -1937,19 +1949,14 @@ fn lift(b: ir.Body, bank: Bank, mut h: Homes) {
         }
     }
     let mut next = high
-    for d in 0u64 .. 64 {
-        for i in bank.lifted {
-            if deep[i] != 63 - d {
-                continue
-            }
-            while next > low && used[int.widen(next - 1)] {
-                next -= 1
-            }
-            if next == low {
-                return
-            }
+    for key in bank.lifted {
+        while next > low && used[int.widen(next - 1)] {
             next -= 1
-            h.locs[i] = machine.Reg(next)
         }
+        if next == low {
+            return
+        }
+        next -= 1
+        h.locs[key % MAX_NAMES] = machine.Reg(next)
     }
 }
