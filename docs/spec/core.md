@@ -312,6 +312,24 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   When `f` returns `Error(e)`, the operation returns `Error(Refused(e))` even if a
   write was refused. The original bytes, length and capacity survive either error.
   All tail operations are `noalloc`.
+- **Byte write window.** `bytebuf.write_within(mut out, room, f)` returns
+  `None` without mutation or a callback if `room` exceeds the spare capacity.
+  Otherwise it lends an opaque scoped `bytebuf.Window` to the `noalloc`
+  callback. The window owns the backing during the call. Its offsets start
+  at the entry length of `out`. Its `limit` is `room` and its `written` view
+  starts empty. No operation initializes spare bytes on entry.
+  For a written length `k`, a write of `n` bytes at `at` requires
+  `at <= k` and `n <= room - at`. `set_byte` writes one byte, `set_lanes`
+  writes a `Simd[u8, 16]`, and `copy_from_slice` writes the entire source.
+  `copy_within(mut w, src, at, n)` also requires `src <= k` and
+  `n <= k - src` and copies as if through a temporary. Invalid writes
+  return false with no effect. Successful writes return true and set
+  `k = max(k, at + n)`. `truncate(mut w, n)` sets `k = min(k, n)`.
+  Only the first `k` bytes are readable, with ordinary list bounds and
+  view loans. Every callback return, including an error value, restores
+  the original list with those `k` bytes appended and returns `Some(result)`.
+  An unwind while the window owns the backing cleans it and leaves `out`
+  empty. All operations are `noalloc`.
 - **Strings.** A String's length is `string.byte_len(s)`, its UTF-8 byte count, and
   `string.is_empty(s)` is `string.byte_len(s) == 0`; there is no `len`, since a String
   is not a sequence of its scalars. `string.into_bytes(take s)` transfers `s`'s owned storage unchanged, with its

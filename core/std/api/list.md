@@ -13,6 +13,48 @@ A refused growth raises `Capacity`; the element passed to `list.push`
 is cleaned with the unwound frame. `list.try_reserve` returns the refusal as a
 value for inline recovery. Plain elements may be passed as `x` without `take`.
 
+## Writing into spare bytes
+
+Use [`bytebuf.write_within`](../../core/bytebuf.hirsel) for a decoder that
+needs to read its own output or overwrite the end of a previous vector.
+Call `list.reserve(mut out, room)` before entering a `noalloc` kernel if the
+buffer might need to grow. The window itself never grows or fills the buffer.
+
+```hirsel
+fn repeat_block(mut out: Bytes, block: Simd[u8, 16]) -> bool noalloc {
+    let result = bytebuf.write_within(
+        mut out,
+        32,
+        scoped fn(mut w: bytebuf.Window) noalloc {
+            assert(bytebuf.set_lanes(mut w, 0, block))
+            let back: Simd[u8, 16] = list.lanes(bytebuf.written(w), 0)
+            assert(bytebuf.set_lanes(mut w, 16, back))
+            bytebuf.truncate(mut w, 29)
+        },
+    )
+    result == Some(())
+}
+```
+
+All offsets start at zero after the original list. `bytebuf.limit(w)` is
+the requested room. `bytebuf.written(w)` borrows only the contiguous bytes
+written so far. Index it or use `list.lanes` on it. If fewer than 16 bytes
+are available for a back-reference, copy a shorter range with
+`bytebuf.copy_within` and repeat from the enlarged prefix.
+
+`bytebuf.set_byte`, `set_lanes` (16 bytes), `copy_from_slice` and
+`copy_within` take `mut w` and return false without changing anything for
+a gap, an overrun or a source outside the written prefix. Write lanes in
+increasing order when extending. Rewrites keep the longer prefix.
+`bytebuf.truncate` discards speculative bytes and cannot extend the prefix.
+
+Insufficient spare capacity returns `None` without calling the kernel.
+Every normal return appends just the written prefix and returns `Some(result)`,
+including `Some(Error(e))`. For rollback on a decoder error, truncate the
+window to zero before returning it. For append-only transactions that roll
+back automatically on error, use `bytebuf.within`. An unwinding failure
+during the window drops the backing and leaves the destination empty.
+
 ## Byte ranges
 
 ```hirsel
