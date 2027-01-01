@@ -1,7 +1,7 @@
 # Bit packing, deltas and varints
 
 Ten single-threaded rows encode or decode 16,384 packets with 32 records each.
-The Hirsel library is [bitpack](https://github.com/hirsel-lang/bitpack/tree/4b858f7e516a58a64594ba68a963a85dbf99d882)
+The Hirsel library is [bitpack](https://github.com/hirsel-lang/bitpack/tree/bdf215e41e292151f91030524d5361df154caa1f)
 1.1.3, packaged with `hirsel pack . --frozen` at that revision. The archive
 and MIT license are in [package](package/). The lock pins the archive root.
 
