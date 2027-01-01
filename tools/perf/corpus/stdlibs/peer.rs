@@ -18320,6 +18320,854 @@ fn hilbert_product(reps: usize) -> (u128, usize, u64) {
     (elapsed, reps * 512, digest)
 }
 
+fn sha256_digest(input: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let constants: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0xfc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x6ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut data = input.to_vec();
+    data.push(128);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&((input.len() as u64) * 8).to_be_bytes());
+    for block in data.chunks_exact(64) {
+        let mut words = [0u32; 64];
+        for (i, p) in block.chunks_exact(4).enumerate() {
+            words[i] = u32::from_be_bytes(p.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let x = words[i - 15];
+            let y = words[i - 2];
+            let u = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let v = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            words[i] = words[i - 16]
+                .wrapping_add(u)
+                .wrapping_add(words[i - 7])
+                .wrapping_add(v);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let t = h
+                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(constants[i])
+                .wrapping_add(words[i]);
+            let u = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
+                .wrapping_add((a & b) ^ (b & c) ^ (c & a));
+            [a, b, c, d, e, f, g, h] = [t.wrapping_add(u), a, b, c, d.wrapping_add(t), e, f, g];
+        }
+        for (s, x) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(x);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (p, s) in out.chunks_exact_mut(4).zip(state) {
+        p.copy_from_slice(&s.to_be_bytes());
+    }
+    out
+}
+
+fn sha512_digest(input: &[u8]) -> [u8; 64] {
+    let mut state: [u64; 8] = [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+        0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,
+        0x1f83d9abfb41bd6b,
+        0x5be0cd19137e2179,
+    ];
+    let constants: [u64; 80] = [
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0xfc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x6ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x6f067aa72176fba,
+        0xa637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
+    ];
+    let mut data = input.to_vec();
+    data.push(128);
+    while data.len() % 128 != 112 {
+        data.push(0);
+    }
+    data.extend_from_slice(&((input.len() as u128) * 8).to_be_bytes());
+    for block in data.chunks_exact(128) {
+        let mut words = [0u64; 80];
+        for (i, p) in block.chunks_exact(8).enumerate() {
+            words[i] = u64::from_be_bytes(p.try_into().unwrap());
+        }
+        for i in 16..80 {
+            let x = words[i - 15];
+            let y = words[i - 2];
+            let u = x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
+            let v = y.rotate_right(19) ^ y.rotate_right(61) ^ (y >> 6);
+            words[i] = words[i - 16]
+                .wrapping_add(u)
+                .wrapping_add(words[i - 7])
+                .wrapping_add(v);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..80 {
+            let t = h
+                .wrapping_add(e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41))
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(constants[i])
+                .wrapping_add(words[i]);
+            let u = (a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39))
+                .wrapping_add((a & b) ^ (b & c) ^ (c & a));
+            [a, b, c, d, e, f, g, h] = [t.wrapping_add(u), a, b, c, d.wrapping_add(t), e, f, g];
+        }
+        for (s, x) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(x);
+        }
+    }
+    let mut out = [0u8; 64];
+    for (p, s) in out.chunks_exact_mut(8).zip(state) {
+        p.copy_from_slice(&s.to_be_bytes());
+    }
+    out
+}
+
+fn md5_digest(input: &[u8]) -> Vec<u8> {
+    let mut data = input.to_vec();
+    data.push(128);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&(input.len() as u64 * 8).to_le_bytes());
+    md5_blocks(&data)
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+fn mac_md5(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    let mut outer = Vec::new();
+    for i in 0..64 {
+        let v = key.get(i).copied().unwrap_or(0);
+        inner.push(v ^ 54);
+        outer.push(v ^ 92);
+    }
+    inner.extend_from_slice(data);
+    outer.extend_from_slice(&md5_digest(&inner));
+    md5_digest(&outer).to_vec()
+}
+
+fn derive_md5(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(25).into_iter().map(|x| (x) as u8).collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let key = mac_md5(&xs[..8], &xs[8..16]);
+        let mut info = xs[16..24].to_vec();
+        info.push(1);
+        let out = mac_md5(&key, &info);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 16, digest)
+}
+
+fn mac_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    let mut outer = Vec::new();
+    for i in 0..64 {
+        let v = key.get(i).copied().unwrap_or(0);
+        inner.push(v ^ 54);
+        outer.push(v ^ 92);
+    }
+    inner.extend_from_slice(data);
+    outer.extend_from_slice(&sha1_digest(&inner));
+    sha1_digest(&outer).to_vec()
+}
+
+fn derive_sha1(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(25).into_iter().map(|x| (x) as u8).collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let key = mac_sha1(&xs[..8], &xs[8..16]);
+        let mut info = xs[16..24].to_vec();
+        info.push(1);
+        let out = mac_sha1(&key, &info);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 20, digest)
+}
+
+fn derive_iterated_sha1(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(28).into_iter().map(|x| (x) as u8).collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let key = &xs[..20];
+        let mut salt = xs[20..].to_vec();
+        salt.extend_from_slice(&1u32.to_be_bytes());
+        let mut u = mac_sha1(key, &salt);
+        let mut out = u.clone();
+        for _ in 1..4096 {
+            u = mac_sha1(key, &u);
+            for i in 0..20 {
+                out[i] ^= u[i];
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn mac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    let mut outer = Vec::new();
+    for i in 0..64 {
+        let v = key.get(i).copied().unwrap_or(0);
+        inner.push(v ^ 54);
+        outer.push(v ^ 92);
+    }
+    inner.extend_from_slice(data);
+    outer.extend_from_slice(&sha256_digest(&inner));
+    sha256_digest(&outer).to_vec()
+}
+
+fn derive_sha256(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(25).into_iter().map(|x| (x) as u8).collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let key = mac_sha256(&xs[..8], &xs[8..16]);
+        let mut info = xs[16..24].to_vec();
+        info.push(1);
+        let out = mac_sha256(&key, &info);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn derive_iterated_sha256(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(40).into_iter().map(|x| (x) as u8).collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let key = &xs[..32];
+        let mut salt = xs[32..].to_vec();
+        salt.extend_from_slice(&1u32.to_be_bytes());
+        let mut u = mac_sha256(key, &salt);
+        let mut out = u.clone();
+        for _ in 1..4096 {
+            u = mac_sha256(key, &u);
+            for i in 0..32 {
+                out[i] ^= u[i];
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn mac_sha512(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    let mut outer = Vec::new();
+    for i in 0..128 {
+        let v = key.get(i).copied().unwrap_or(0);
+        inner.push(v ^ 54);
+        outer.push(v ^ 92);
+    }
+    inner.extend_from_slice(data);
+    outer.extend_from_slice(&sha512_digest(&inner));
+    sha512_digest(&outer).to_vec()
+}
+
+fn derive_sha512(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(25).into_iter().map(|x| (x) as u8).collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let key = mac_sha512(&xs[..8], &xs[8..16]);
+        let mut info = xs[16..24].to_vec();
+        info.push(1);
+        let out = mac_sha512(&key, &info);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 64, digest)
+}
+
+fn xtime(x: u8) -> u8 {
+    x << 1 ^ if x >= 128 { 27 } else { 0 }
+}
+fn expand_key(key: &[u8], table: &[u8]) -> Vec<u8> {
+    let mut keys = key.to_vec();
+    let mut rc = 1;
+    for i in 4..44 {
+        let start = 4 * (i - 1);
+        for j in 0..4 {
+            let mut x = keys[start + j];
+            if i % 4 == 0 {
+                x = table[keys[start + (j + 1) % 4] as usize];
+                if j == 0 {
+                    x ^= rc;
+                }
+            }
+            keys.push(x ^ keys[4 * (i - 4) + j]);
+        }
+        if i % 4 == 0 {
+            rc = xtime(rc);
+        }
+    }
+    keys
+}
+
+fn forward_rounds(state: &mut [u8; 16], keys: &[u8], table: &[u8]) {
+    for i in 0..16 {
+        state[i] ^= keys[0 + i];
+    }
+    for step in 1..11 {
+        let round = step;
+        let old = *state;
+        for i in 0..16 {
+            let j = (i + 1 * 4 * (i % 4)) % 16;
+            state[i] = table[old[j] as usize];
+        }
+        if step != 10 {
+            for column in 0..4 {
+                let at = column * 4;
+                let x0 = state[at + 0];
+                let x1 = state[at + 1];
+                let x2 = state[at + 2];
+                let x3 = state[at + 3];
+                let y0 = x0;
+                let y1 = x1;
+                let y2 = x2;
+                let y3 = x3;
+                state[at + 0] = y1 ^ y2 ^ y3 ^ xtime(y0 ^ y1);
+                state[at + 1] = y2 ^ y3 ^ y0 ^ xtime(y1 ^ y2);
+                state[at + 2] = y3 ^ y0 ^ y1 ^ xtime(y2 ^ y3);
+                state[at + 3] = y0 ^ y1 ^ y2 ^ xtime(y3 ^ y0);
+            }
+        }
+        for i in 0..16 {
+            state[i] ^= keys[16 * round + i];
+        }
+    }
+}
+
+fn inverse_rounds(state: &mut [u8; 16], keys: &[u8], table: &[u8]) {
+    for i in 0..16 {
+        state[i] ^= keys[160 + i];
+    }
+    for step in 1..11 {
+        let round = 10 - step;
+        let old = *state;
+        for i in 0..16 {
+            let j = (i + 3 * 4 * (i % 4)) % 16;
+            state[i] = table[old[j] as usize];
+        }
+        for i in 0..16 {
+            state[i] ^= keys[16 * round + i];
+        }
+        if step != 10 {
+            for column in 0..4 {
+                let at = column * 4;
+                let x0 = state[at + 0];
+                let x1 = state[at + 1];
+                let x2 = state[at + 2];
+                let x3 = state[at + 3];
+                let u = xtime(xtime(x0 ^ x2));
+                let v = xtime(xtime(x1 ^ x3));
+                let y0 = x0 ^ u;
+                let y1 = x1 ^ v;
+                let y2 = x2 ^ u;
+                let y3 = x3 ^ v;
+                state[at + 0] = y1 ^ y2 ^ y3 ^ xtime(y0 ^ y1);
+                state[at + 1] = y2 ^ y3 ^ y0 ^ xtime(y1 ^ y2);
+                state[at + 2] = y3 ^ y0 ^ y1 ^ xtime(y2 ^ y3);
+                state[at + 3] = y0 ^ y1 ^ y2 ^ xtime(y3 ^ y0);
+            }
+        }
+    }
+}
+
+fn substitution() -> Vec<u8> {
+    vec![
+        99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118, 202, 130, 201,
+        125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192, 183, 253, 147, 38, 54, 63,
+        247, 204, 52, 165, 229, 241, 113, 216, 49, 21, 4, 199, 35, 195, 24, 150, 5, 154, 7, 18,
+        128, 226, 235, 39, 178, 117, 9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227,
+        47, 132, 83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207, 208, 239,
+        170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168, 81, 163, 64, 143, 146, 157,
+        56, 245, 188, 182, 218, 33, 16, 255, 243, 210, 205, 12, 19, 236, 95, 151, 68, 23, 196, 167,
+        126, 61, 100, 93, 25, 115, 96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94,
+        11, 219, 224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121, 231, 200,
+        55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8, 186, 120, 37, 46, 28, 166,
+        180, 198, 232, 221, 116, 31, 75, 189, 139, 138, 112, 62, 181, 102, 72, 3, 246, 14, 97, 53,
+        87, 185, 134, 193, 29, 158, 225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206,
+        85, 40, 223, 140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22,
+    ]
+}
+
+fn inverse_substitution() -> Vec<u8> {
+    vec![
+        82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251, 124, 227, 57, 130,
+        155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203, 84, 123, 148, 50, 166, 194, 35, 61,
+        238, 76, 149, 11, 66, 250, 195, 78, 8, 46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73,
+        109, 139, 209, 37, 114, 248, 246, 100, 134, 104, 152, 22, 212, 164, 92, 204, 93, 101, 182,
+        146, 108, 112, 72, 80, 253, 237, 185, 218, 94, 21, 70, 87, 167, 141, 157, 132, 144, 216,
+        171, 0, 140, 188, 211, 10, 247, 228, 88, 5, 184, 179, 69, 6, 208, 44, 30, 143, 202, 63, 15,
+        2, 193, 175, 189, 3, 1, 19, 138, 107, 58, 145, 17, 65, 79, 103, 220, 234, 151, 242, 207,
+        206, 240, 180, 230, 115, 150, 172, 116, 34, 231, 173, 53, 133, 226, 249, 55, 232, 28, 117,
+        223, 110, 71, 241, 26, 113, 29, 41, 197, 137, 111, 183, 98, 14, 170, 24, 190, 27, 252, 86,
+        62, 75, 198, 210, 121, 32, 154, 219, 192, 254, 120, 205, 90, 244, 31, 221, 168, 51, 136, 7,
+        199, 49, 177, 18, 16, 89, 39, 128, 236, 95, 96, 81, 127, 169, 25, 181, 74, 13, 45, 229,
+        122, 159, 147, 201, 156, 239, 160, 224, 59, 77, 174, 42, 245, 176, 200, 235, 187, 60, 131,
+        83, 153, 97, 23, 43, 4, 126, 186, 119, 214, 38, 225, 105, 20, 99, 85, 33, 12, 125,
+    ]
+}
+
+fn expand_block_key(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(1040).into_iter().map(|x| (x) as u8).collect();
+    let table = substitution();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let keys = expand_key(&xs[..16], &table);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&keys)));
+    }
+    (elapsed, reps * 16, digest)
+}
+
+fn block_forward(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(1040).into_iter().map(|x| (x) as u8).collect();
+    let keys = expand_key(&src[..16], &substitution());
+    let table = substitution();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::with_capacity(1024);
+        for block in 0..64 {
+            let mut state = [0u8; 16];
+            for i in 0..16 {
+                state[i] = xs[16 + block * 16 + i];
+            }
+            forward_rounds(&mut state, &keys, &table);
+            for i in 0..16 {
+                out.push(state[i]);
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn block_inverse(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(1040).into_iter().map(|x| (x) as u8).collect();
+    let keys = expand_key(&src[..16], &substitution());
+    let table = inverse_substitution();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::with_capacity(1024);
+        for block in 0..64 {
+            let mut state = [0u8; 16];
+            for i in 0..16 {
+                state[i] = xs[16 + block * 16 + i];
+            }
+            inverse_rounds(&mut state, &keys, &table);
+            for i in 0..16 {
+                out.push(state[i]);
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn chain_forward(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(1040).into_iter().map(|x| (x) as u8).collect();
+    let keys = expand_key(&src[..16], &substitution());
+    let table = substitution();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::with_capacity(1024);
+        let mut chain = [0u8; 16];
+        for block in 0..64 {
+            let mut state = [0u8; 16];
+            for i in 0..16 {
+                state[i] = xs[16 + block * 16 + i] ^ chain[i];
+            }
+            forward_rounds(&mut state, &keys, &table);
+            for i in 0..16 {
+                out.push(state[i]);
+                chain[i] = state[i];
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn chain_inverse(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(1040).into_iter().map(|x| (x) as u8).collect();
+    let keys = expand_key(&src[..16], &substitution());
+    let table = inverse_substitution();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::with_capacity(1024);
+        let mut chain = [0u8; 16];
+        for block in 0..64 {
+            let mut state = [0u8; 16];
+            for i in 0..16 {
+                state[i] = xs[16 + block * 16 + i];
+            }
+            inverse_rounds(&mut state, &keys, &table);
+            for i in 0..16 {
+                out.push(state[i] ^ chain[i]);
+                chain[i] = xs[16 + block * 16 + i];
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn counter_stream(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(1040).into_iter().map(|x| (x) as u8).collect();
+    let keys = expand_key(&src[..16], &substitution());
+    let table = substitution();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::with_capacity(1024);
+        for block in 0..64 {
+            let mut state = [0u8; 16];
+            state[15] = block as u8;
+            forward_rounds(&mut state, &keys, &table);
+            for i in 0..16 {
+                out.push(state[i] ^ xs[16 + block * 16 + i]);
+            }
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn auto_close_breaks(reps: usize) -> (u128, usize, u64) {
+    let mut src = String::new();
+    for x in words(1024) {
+        src.push_str(if x & 1 == 0 { "<BR/>" } else { "<br>" });
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let data = xs.as_bytes();
+        let mut i = 0;
+        let mut v = 0u64;
+        let mut pending = false;
+        while i + 3 < data.len() {
+            if pending {
+                v = v.rotate_left(5) ^ 2;
+            }
+            if data[i] != 60 || data[i + 1] | 32 != 98 || data[i + 2] | 32 != 114 {
+                break;
+            }
+            i += 3;
+            v = v.rotate_left(5) ^ 1;
+            pending = data[i] != 47;
+            if !pending {
+                v = v.rotate_left(5) ^ 2;
+                i += 1;
+            }
+            if data[i] != 62 {
+                break;
+            }
+            i += 1;
+        }
+        if pending {
+            v = v.rotate_left(5) ^ 2;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn stored_runs(reps: usize) -> (u128, usize, u64) {
+    let mut src = Vec::new();
+    for x in words(8) {
+        src.extend(std::iter::repeat_n(x as u8, 1024));
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < xs.len() {
+            let b = xs[pos];
+            let start_pos = pos;
+            while pos < xs.len() && xs[pos] == b {
+                pos += 1;
+            }
+            out.push(b);
+            out.extend_from_slice(&((pos - start_pos) as u64).to_le_bytes());
+        }
+        let mut restored = Vec::with_capacity(8192);
+        let mut p = 0;
+        while p < out.len() {
+            let n = u64::from_le_bytes(out[p + 1..p + 9].try_into().unwrap());
+            for _ in 0..n {
+                restored.push(out[p]);
+            }
+            p += 9;
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&restored)));
+    }
+    (elapsed, reps * 8192, digest)
+}
+
+fn decode_sort_block(reps: usize) -> (u128, usize, u64) {
+    let src = vec![
+        126, 220, 51, 136, 13, 138, 5, 46, 85, 56, 53, 137, 129, 181, 104, 236, 113, 146, 40, 13,
+        32, 116, 233, 115, 119, 205, 129, 182, 110, 61, 114, 132, 12, 149, 19, 112, 169, 131, 1,
+        110, 220, 131, 48, 48, 99, 39, 239, 83, 185, 10, 45, 209, 194, 165, 210, 174, 82, 108, 123,
+        21, 77, 200, 134, 62, 84, 74, 101, 38, 7, 178, 118, 65, 185, 215, 38, 148, 172, 80, 41,
+        233, 102, 128, 29, 0, 42, 165, 234, 245, 136, 30, 159, 76, 220, 228, 2, 173, 82, 55, 24,
+        20, 203, 183, 40, 95, 28, 88, 65, 152, 83, 5, 213, 152, 116, 189, 201, 164, 44, 146, 143,
+        64, 234, 2, 242, 198, 199, 144, 90, 140, 195, 22, 199, 214, 43, 60, 213, 1, 22, 9, 8, 135,
+        38, 96, 144, 34, 204, 219, 2, 116, 213, 16, 208, 78, 142, 141, 34, 100, 25, 243, 107, 154,
+        36, 98, 201, 67, 163, 43, 201, 176, 94, 100, 147, 162, 8, 140, 131, 100, 85, 192, 113, 226,
+        203, 54, 128, 17, 8, 39, 67, 216, 188, 82, 97, 56, 3, 207, 140, 157, 102, 109, 8, 38, 203,
+        157, 39, 20, 25, 41, 23, 163, 20, 34, 4, 25, 176, 69, 69, 14, 38, 102, 132, 163, 67, 137,
+        148, 145, 48, 164, 192, 212, 1, 219, 61, 32, 73, 50, 4, 42, 216, 185, 86, 9, 112, 52, 41,
+        204, 6, 102, 232, 123, 147, 9, 207, 178, 22, 76, 51, 245, 170, 9, 40, 102, 53, 104, 246,
+        165, 15, 8, 100, 168, 80, 166, 203, 152, 33, 16, 225, 10, 179, 72, 32, 21, 110, 188, 136,
+        54, 34, 218, 153, 88, 153, 153, 211, 44, 132, 192, 118, 17, 1, 132, 235, 28, 154, 114, 189,
+        59, 101, 36, 197, 60, 112, 149, 104, 117, 7, 135, 4, 26, 85, 234, 69, 175, 160, 3, 38, 96,
+        208, 242, 201, 132, 175, 36, 57, 50, 194, 46, 153, 38, 8, 181, 27, 54, 45, 193, 157, 44,
+        104, 73, 102, 195, 14, 171, 80, 41, 211, 183, 236, 22, 46, 104, 216, 242, 247, 47, 207,
+        132, 14, 145, 19, 132, 169, 80, 184, 124, 37, 232, 5, 47, 80, 183, 92, 252, 208, 68, 2, 69,
+        137, 42, 184, 59, 21, 195, 25, 135, 58, 229, 216, 240, 204, 7, 138, 72, 225, 155, 163, 76,
+        74, 33, 58, 44, 171, 86, 200, 85, 52, 108, 224, 128, 55, 196, 23, 22, 78, 228, 250, 16,
+        199, 149, 181, 116, 128, 235, 133, 75, 207, 135, 46, 73, 34, 118, 12, 200, 140, 44, 85,
+        168, 3, 6, 139, 41, 130,
+    ];
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut symbols: Vec<u8> = (32..96).collect();
+        let mut last = Vec::new();
+        let mut data = 0u64;
+        let mut bits = 0;
+        let mut step = 1;
+        for &byte in xs {
+            data = data << 8 | byte as u64;
+            bits += 8;
+            while bits >= 7 {
+                bits -= 7;
+                let code = ((data >> bits) & 127) as usize;
+                if code == 65 {
+                    break;
+                }
+                if code < 2 {
+                    for _ in 0..step * (code + 1) {
+                        last.push(symbols[0]);
+                    }
+                    step *= 2;
+                } else {
+                    step = 1;
+                    let x = symbols[code - 1];
+                    let mut j = code - 1;
+                    while j > 0 {
+                        symbols[j] = symbols[j - 1];
+                        j -= 1;
+                    }
+                    symbols[0] = x;
+                    last.push(x);
+                }
+            }
+        }
+        let mut starts = vec![0usize; 257];
+        for &b in &last {
+            starts[b as usize + 1] += 1;
+        }
+        for i in 1..257 {
+            starts[i] += starts[i - 1];
+        }
+        let mut next = vec![0; last.len()];
+        for (i, &b) in last.iter().enumerate() {
+            next[starts[b as usize]] = i;
+            starts[b as usize] += 1;
+        }
+        let mut cursor = 419;
+        let mut out = Vec::new();
+        for _ in 0..last.len() {
+            cursor = next[cursor];
+            out.push(last[cursor]);
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(black_box(fingerprint(&out)));
+    }
+    (elapsed, reps * 512, digest)
+}
+
 const KERNELS: &[(&str, usize)] = &[
     ("unstable_even_u32", 442),
     ("unstable_none_u32", 501),
@@ -18809,6 +19657,21 @@ const KERNELS: &[(&str, usize)] = &[
     ("residue_5mod8", 20),
     ("probable_prime", 11),
     ("hilbert_product", 5155),
+    ("derive_md5", 607),
+    ("derive_sha1", 623),
+    ("derive_iterated_sha1", 1),
+    ("derive_sha256", 596),
+    ("derive_iterated_sha256", 1),
+    ("derive_sha512", 413),
+    ("expand_block_key", 4077),
+    ("block_forward", 61),
+    ("block_inverse", 53),
+    ("chain_forward", 67),
+    ("chain_inverse", 48),
+    ("counter_stream", 68),
+    ("auto_close_breaks", 645),
+    ("stored_runs", 126),
+    ("decode_sort_block", 300),
     ("leading_zeros_u8", 1350),
     ("leading_zeros_u16", 1338),
     ("leading_zeros_u32", 1489),
@@ -19991,6 +20854,21 @@ fn main() {
         "residue_5mod8" => residue_5mod8(reps),
         "probable_prime" => probable_prime(reps),
         "hilbert_product" => hilbert_product(reps),
+        "derive_md5" => derive_md5(reps),
+        "derive_sha1" => derive_sha1(reps),
+        "derive_iterated_sha1" => derive_iterated_sha1(reps),
+        "derive_sha256" => derive_sha256(reps),
+        "derive_iterated_sha256" => derive_iterated_sha256(reps),
+        "derive_sha512" => derive_sha512(reps),
+        "expand_block_key" => expand_block_key(reps),
+        "block_forward" => block_forward(reps),
+        "block_inverse" => block_inverse(reps),
+        "chain_forward" => chain_forward(reps),
+        "chain_inverse" => chain_inverse(reps),
+        "counter_stream" => counter_stream(reps),
+        "auto_close_breaks" => auto_close_breaks(reps),
+        "stored_runs" => stored_runs(reps),
+        "decode_sort_block" => decode_sort_block(reps),
         _ => std::process::exit(2),
     };
     println!("{name}\t{}\t{digest:016x}", ns * 1000 / units as u128);
