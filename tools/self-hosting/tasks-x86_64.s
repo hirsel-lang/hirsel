@@ -957,7 +957,6 @@
     ret
 .Ltlr_frame_grow:
     mov r11, [rsp]
-.Ltlr_frame:
     # The observer's caller PC and the machine return address occupy separate slots.
     sub rsp, 120
     mov [rsp+48], rdi
@@ -969,11 +968,15 @@
     jmp .Ltlr_grow
 .Ltlr_initial:
     # A null list passes a fresh header in r8 and the caller PC in r11.
-    mov rdi, r8
-    xor r8d, r8d
-    mov rax, rdx
-    xor r10d, r10d
-    jmp .Ltlr_frame
+    sub rsp, 120
+    mov [rsp+48], r8
+    mov [rsp+56], rsi
+    mov [rsp+104], r11
+    mov [rsp+72], rcx
+    mov [rsp+80], r9
+    mov [rsp+88], rdx
+    mov r11, rdx
+    jmp .Ltlr_c2
 .Ltlr_frame_ovf:
     mov r11, [rsp]
     sub rsp, 120
@@ -1017,6 +1020,8 @@
     add rax, 7
     jb .Ltlr_chg_ovf
     and rax, -8
+    cmp r10, 512
+    ja .Ltlr_chg_done
     cmp QWORD PTR [rsp+80], 32
     ja .Ltlr_chg_done
     mov [rsp+64], r10
@@ -1059,6 +1064,9 @@
     # Copy old_len * stride bytes. Spare capacity is never read, so it stays as allocated.
     mov r8, [rsp+48]
     mov rsi, [r8]
+    xor eax, eax
+    test rsi, rsi
+    je .Ltlr_install
     mov rax, [r8+8]
     mov r10, [rsp+56]
     mul r10
@@ -1068,8 +1076,6 @@
 .Ltlr_free_old:
     mov r8, [rsp+48]
     mov rsi, [r8]
-    test rsi, rsi
-    je .Ltlr_commit
     mov rdx, [r8+24]
     lea rax, [r8+LIST_STORAGE]
     cmp rsi, rax
@@ -1090,6 +1096,7 @@
     mov r10, [rsp+56]
     mul r10
     mov rdi, [rsp+16]
+.Ltlr_install:
     mov [r8], rdi
     mov rcx, [rsp+88]
     mov [r8+8], rcx
