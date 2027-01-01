@@ -2364,6 +2364,19 @@ For a build, the trace ends before the executable is written. The final `--metri
 and `--json` reports include that write under `save/image_write`. When the compiler
 restores the executable, `artifact_hit` can be the only recorded phase.
 
+For an observed package check or build, `compiler_route` identifies the entry
+point that handled the request. Look in the metrics file, `result` of the JSON
+phase report or `otherData` of the trace. A `resident` request can use state kept
+between commands. A `direct` request can still load results from disk. Compare
+times for the same route. Adding `--generate-trace` or `--self-profile` can move a
+request from the resident to the direct compiler.
+
+On a `check` pass within the `bodies` stage, look for `args.reason`, `args.cause`
+and `args.path` to see why the compiler checked that body again. The trace adds
+these fields only when it can match the full declaration path to a measured
+attempt. It omits them when records were dropped, the account is incomplete
+or the attempt is ambiguous. A missing explanation says nothing about reuse.
+
 `args.instructions_u` and `args.bytes` of a `phase`, `unit` or `pass` are the instructions the work took
 and the change in the bytes its thread holds. A `unit` or `pass` is recorded directly for the
 first 512 events of a compile (so short warm edits emit unit events without needing to cross a

@@ -32,7 +32,7 @@ fn a_compile_trace_gives_each_phase_its_own_counters_and_times_from_the_start() 
         assert(row.instructions == None && row.heap == None)
     }
     assert(string.contains(
-        build_trace.document(partial, 2000, incomplete, [], ""),
+        build_trace.document(partial, 2000, incomplete, [], "", build_trace.rechecks(0, 0)),
         "\"dropped\":2",
     ))
     let read = option.unwrap(build_trace.read(log, 0))
@@ -61,7 +61,7 @@ fn a_compile_trace_gives_each_phase_its_own_counters_and_times_from_the_start() 
     string.push(
         mut want, "{\"name\":\"thread_name\",\"ph\":\"M\",\(heads):11,\"args\":{\"name\":\"worker 1\"}}\n]}\n",
     )
-    assert(build_trace.document(read, 2000, rows, [], "") == want)
+    assert(build_trace.document(read, 2000, rows, [], "", build_trace.rechecks(0, 0)) == want)
     // Missing or duplicated boundary samples must produce null counters, never 0.
     let mut sparse: Bytes = []
     trace_record(mut sparse, [1, 10, 2000, 2000, 100, 500], "", "")
@@ -120,6 +120,7 @@ fn a_compile_trace_places_each_stage_lap_inside_its_phase() {
         build_trace.profile(log, 2000, phases),
         hcompiler.compile_stats.trace_laps(stages),
         hcompiler.compile_stats.report_json(stages, None),
+        build_trace.rechecks(0, 0),
     )
     let want: List[
         (String, String, f64, f64),
@@ -154,6 +155,132 @@ fn a_compile_trace_places_each_stage_lap_inside_its_phase() {
         }
         assert(next == list.len(want))
     }
+}
+
+@test
+fn only_the_measured_body_check_carries_its_invalidation() {
+    let name = "local/obsrevisions8c34@1/main/make"
+    let mut raw: Bytes = []
+    trace_record(mut raw, [1, 17, 0, 0, 0, 0], "", "")
+    trace_record(mut raw, [3, 17, 73116886, 73130479, 8864, 96], "check", name)
+    trace_record(mut raw, [3, 17, 73404498, 73413573, 19118, 4568], "check", name)
+    trace_record(mut raw, [3, 18, 73404499, 73413573, 42, 0], "check", "other@1/main/make")
+    trace_record(mut raw, [3, 17, 73413573, 73413574, 3, 0], "select", name)
+    trace_record(mut raw, [4, 17, 73413574, 73413574, 0, 0], "check", name)
+    trace_record(mut raw, [3, 17, 73506706, 73506708, 4, 0], "check", name)
+    let mut clipped = ""
+    for _ in 0u64 .. 384 {
+        string.push(mut clipped, "x")
+    }
+    trace_record(mut raw, [3, 18, 73413575, 73413600, 5, 0], "check", clipped)
+    let log = option.unwrap(build_trace.read(raw, 0))
+    let phases: List[(String, u64)] = [("check", 74000000)]
+    let rows = build_trace.profile(log, 0, phases)
+    let mut s = hcompiler.compile_stats.check_stats(true)
+    s
+        .laps = [
+        hcompiler.compile_stats.Lap(
+            stage: hcompiler.compile_stats.BODIES,
+            from: 73506707,
+            to: 73525125,
+        ),
+        hcompiler.compile_stats.Lap(
+            stage: hcompiler.compile_stats.BODIES,
+            from: 73320956,
+            to: 73506707,
+        ),
+    ]
+    let stages = hcompiler.compile_stats.stage_rows(0, phases, s, [])
+    let laps = hcompiler.compile_stats.trace_laps(stages)
+    let target = "{\"name\":\"check\",\"cat\":\"pass\",\"pid\":17,\"tid\":17,\"ph\":\"X\",\"ts\":73404.498,\"dur\":9.075,\"args\":{\"instructions_u\":19118,\"bytes\":4568,\"unit\":\"\(name)\""
+    for reason in hcompiler.compile_stats.UNRECORDED
+        .. hcompiler.compile_stats.COMPILER_CHANGED + 1 {
+        let mut stats = hcompiler.compile_stats.check_stats(true)
+        hcompiler.compile_stats.invalidated(mut stats, 0, reason)
+        hcompiler.compile_stats.spent(mut stats, hcompiler.compile_stats.BODY_CHECK, 1, 0)
+        let why = hcompiler.compile_stats.done_with(stats, 0)
+        list.push(
+            mut stats.known,
+            hcompiler.compile_stats.Known(body: 0, name: clone(name), why: why),
+        )
+        let path: List[String] = if reason == hcompiler.compile_stats.DEPENDENCY {
+            ["lib/dep\"end", "lib/root\\name"]
+        } else {
+            []
+        }
+        hcompiler.compile_stats.add_path(
+            mut stats,
+            hcompiler.compile_stats.Path(
+                body: 0,
+                name: clone(name),
+                reason: reason,
+                path: clone(path),
+            ),
+        )
+        let inv = hcompiler.compile_stats.invalidation_of(stats)
+        let mut checks = build_trace.rechecks(inv.total.rechecked, inv.total.attempts)
+        for p in inv.paths {
+            build_trace.record_recheck(
+                mut checks,
+                p.name,
+                hcompiler.compile_stats.reason_name(p.reason),
+                hcompiler.compile_stats.check_cause(p.reason),
+                p.path,
+            )
+        }
+        let details = hcompiler.compile_stats.report_json(stages, Some(take inv))
+        let text = build_trace.document(log, 0, rows, laps, details, checks)
+        region r {
+            let doc = result.unwrap(std.json.parse(r, text))
+            let data = option.unwrap(std.json.field(doc, "otherData"))
+            let reported = option.unwrap(std.json.field(data, "invalidation"))
+            let bodies = option.unwrap(std.json.field(reported, "bodies"))
+            let body = option.unwrap(std.json.array_get(bodies, 0))
+            let label = result.unwrap(std.json.text_field(body, "reason"))
+            let cause = result.unwrap(std.json.text_field(body, "cause"))
+            let via = if list.is_empty(path) {
+                "[]"
+            } else {
+                "[\"lib/dep\\\"end\",\"lib/root\\\\name\"]"
+            }
+            let added = ",\"reason\":\"\(label)\",\"cause\":\"\(cause)\",\"path\":\(via)"
+            let bare = build_trace.document(log, 0, rows, laps, details, build_trace.rechecks(0, 0))
+            let (before, after) = option.unwrap(std.string.split_once(bare, target))
+            assert(text == "\(before)\(target)\(added)\(after)")
+        }
+    }
+    let mut full = build_trace.rechecks(1, 1)
+    build_trace.record_recheck(mut full, clipped, "new_body", "New", [])
+    assert(
+        build_trace.document(log, 0, rows, laps, "", full)
+            == build_trace.document(log, 0, rows, laps, "", build_trace.rechecks(0, 0)),
+    )
+    let incomplete: List[
+        (u64, u64, u64, u64),
+    ] = [(2, 2, 1, 0), (2, 2, 2, 0), (1, 2, 1, 0), (1, 1, 1, 1)]
+    for (total, attempts, named, dropped) in incomplete {
+        let mut checks = build_trace.rechecks(total, attempts)
+        for i in 0u64 .. named {
+            if i == 0 {
+                build_trace.record_recheck(mut checks, name, "body_changed", "OwnInputChanged", [])
+            } else {
+                build_trace.record_recheck(mut checks, name, "new_body", "New", [])
+            }
+        }
+        let partial = option.unwrap(build_trace.read(raw, dropped))
+        assert(
+            build_trace.document(partial, 0, rows, laps, "", checks)
+                == build_trace.document(partial, 0, rows, laps, "", build_trace.rechecks(0, 0)),
+        )
+    }
+    trace_record(mut raw, [3, 18, 73413600, 73413650, 7, 0], "check", name)
+    let ambiguous = option.unwrap(build_trace.read(raw, 0))
+    let mut checks = build_trace.rechecks(1, 1)
+    build_trace.record_recheck(mut checks, name, "body_changed", "OwnInputChanged", [])
+    assert(
+        build_trace.document(ambiguous, 0, rows, laps, "", checks)
+            == build_trace.document(ambiguous, 0, rows, laps, "", build_trace.rechecks(0, 0)),
+    )
 }
 
 @test

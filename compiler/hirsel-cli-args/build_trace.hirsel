@@ -340,6 +340,78 @@ fn thread_name(process: u64, thread: u64, name: String) -> String {
     "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":\(process),\"tid\":\(thread),\"args\":{\"name\":\"\(name)\"}}"
 }
 
+pub type Rechecks {
+    total: u64,
+    attempts: u64,
+    by_name: Map[String, String],
+}
+
+pub fn rechecks(total: u64, attempts: u64) -> Rechecks {
+    Rechecks(total: total, attempts: attempts, by_name: map.new())
+}
+
+/// Both the work log and the invalidation paths use the full declaration path.
+/// A label that fills the launcher's 384 bytes may be a clipped longer name.
+pub fn record_recheck(
+    mut rows: Rechecks,
+    name: String,
+    reason: String,
+    cause: String,
+    path: List[String],
+) {
+    if rows.attempts != rows.total || string.is_empty(name) || string.byte_len(name) >= 384 {
+        return
+    }
+    let mut args = ",\"reason\":"
+    std.json.push_quoted(mut args, reason)
+    string.push(mut args, ",\"cause\":")
+    std.json.push_quoted(mut args, cause)
+    string.push(mut args, ",\"path\":[")
+    for i in 0u64 .. list.len(path) {
+        if i != 0 {
+            string.push(mut args, ",")
+        }
+        std.json.push_quoted(mut args, path[i])
+    }
+    string.push(mut args, "]")
+    map.insert(mut rows.by_name, clone(name), take args)
+}
+
+fn during_bodies(laps: List[(u64, u64)], r: Record) -> bool {
+    let i = std.list.partition_point(
+        laps,
+        r.start,
+        fn(lap: (u64, u64), at: u64) -> bool noalloc {
+            lap.0 <= at
+        },
+    )
+    i != 0 && r.start < r.end && r.end <= laps[i - 1].1
+}
+
+// A preliminary check can have the same unit label as the measured attempt.
+// If even the bodies laps leave two candidates, neither identifies the attempt.
+fn check_spans(log: Log, laps: List[(u64, u64)], checks: Rechecks) -> Map[u64, String] {
+    let mut found: Map[u64, String] = map.new()
+    if list.is_empty(laps) {
+        return take found
+    }
+    let mut seen: Map[String, bool] = map.new()
+    for i in 0u64 .. list.len(log.records) {
+        let r = view log.records[i]
+        if r.kind != PASS || r.name != "check" {
+            continue
+        }
+        if let Some(why) = map.get(checks.by_name, r.function) && during_bodies(laps, r) {
+            if map.contains(seen, r.function) {
+                return map.new()
+            }
+            map.insert(mut seen, clone(r.function), true)
+            map.insert(mut found, i, clone(why))
+        }
+    }
+    take found
+}
+
 /// The compile as one Trace Event document. Times count from the trace's start.
 pub fn document(
     log: Log,
@@ -347,6 +419,7 @@ pub fn document(
     phases: List[Phase],
     stages: List[(String, String, List[(u64, u64)])],
     details: String,
+    checks: Rechecks,
 ) -> String {
     let mut main = 0u64
     let mut zero = started
@@ -376,16 +449,25 @@ pub fn document(
         )
         at += row.ns
     }
+    // Missing rows and shared declaration paths cannot identify one check attempt.
+    let complete = log.dropped == 0 && checks.total != 0 && checks.total == map.len(checks.by_name)
+    let mut bodies: List[(u64, u64)] = []
     for (name, parent, laps) in stages {
         let mut args = "\"within\":"
         std.json.push_quoted(mut args, parent)
         for (from, to) in laps {
             if started <= from && from < to && to <= at {
                 event(mut out, name, "stage", main, main, span(from - zero, to - zero), args)
+                if complete && name == "bodies" {
+                    list.push(mut bodies, (from, to))
+                }
             }
         }
     }
-    for r in log.records {
+    list.sort_ordered(mut bodies)
+    let spans = check_spans(log, bodies, checks)
+    for i in 0u64 .. list.len(log.records) {
+        let r = view log.records[i]
         let start = int.saturating_sub(r.start, zero)
         let end = int.saturating_sub(r.end, zero)
         if r.kind == FUNCTION {
@@ -407,6 +489,9 @@ pub fn document(
             string.push(mut args, "\"unit\":")
             std.json.push_quoted(mut args, r.function)
             if r.kind == PASS {
+                if let Some(why) = map.get(spans, i) {
+                    string.push(mut args, why)
+                }
                 event(mut out, r.name, "pass", main, r.thread, span(start, end), args)
             } else {
                 let times = "\"ph\":\"i\",\"s\":\"t\",\"ts\":\(micros(start))"
