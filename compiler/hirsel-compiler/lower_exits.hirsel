@@ -54,14 +54,19 @@ fn reader_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
         return None
     }
     let shared = pr_same_params(mut w, flow, PR_NONE)
-    let s = body_sums(follow_word_sums(w, flow), call_memory(w))
+    let mut s = body_sums(follow_word_sums(w, flow), call_memory(w))
+    let grows = string.contains(w.spelling, "list_reserve")
+    if grows {
+        let mut none: Option[Asker] = None
+        analyze_words(w, mut s, mut none)
+    }
     let mut joined = false
-    for q in turning_loops(w, flow, s, true, true) {
+    for q in turning_loops(w, flow, s, true, !grows) {
         if !natural_loop(flow, q) {
             continue
         }
         let u = turned(w, s, q)
-        let Some((k, at)) = reader_end(w, s, q, u) else {
+        let Some((k, at)) = reader_end(w, flow, s, q, u) else {
             continue
         }
         if let ir.Compare(op: mut op, ..) = w.insts[k] {
@@ -97,7 +102,7 @@ fn reader_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
             return Some(take merged)
         }
     }
-    if shared && !changed {
+    if shared && (!changed || grows) {
         return Some(option.unwrap_or(reuse_words(w, mut known), w))
     }
     if changed {
@@ -107,7 +112,43 @@ fn reader_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
     }
 }
 
-fn reader_end(b: ir.Body, s: Sums, q: Turning, u: Turned) -> Option[(u64, u64)] {
+fn reader_buffer(b: ir.Body, f: PrFlow, s: Sums, q: Turning, input: u64) -> u64 {
+    if list.len(q.into) != 1 {
+        return PR_NONE
+    }
+    let span = b.blocks[f.src[q.into[0]]].insts
+    let mut buffer = PR_NONE
+    let mut given = s.given[input]
+    for k in int.widen(span.start) .. ir.end(span) {
+        let inst = b.insts[k]
+        if let ir.Call(call: c) = inst {
+            let row = b.calls[int.widen(c.id)]
+            if let ir.Runtime(r) = row.callee && makes_list(b, r) && row.results.len == 1 {
+                buffer = ir.value_name(b.pool[int.widen(row.results.start)])
+            } else {
+                buffer = PR_NONE
+            }
+        } else if let ir.Read(result: v, address: a) = inst && ir.value_name(v) == input {
+            if let Some(at) = address_word(b, None, a) {
+                given = whole_word(at) && at.root < list.len(s.given) && s.given[at.root]
+            }
+        } else if let ir.Store(address: a, ..) = inst {
+            if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
+                continue
+            }
+            buffer = PR_NONE
+        } else if !still_inst(b, s, inst) {
+            buffer = PR_NONE
+        }
+    }
+    if given {
+        buffer
+    } else {
+        PR_NONE
+    }
+}
+
+fn reader_end(b: ir.Body, f: PrFlow, s: Sums, q: Turning, u: Turned) -> Option[(u64, u64)] {
     let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[q.head].term else {
         return None
     }
@@ -118,7 +159,7 @@ fn reader_end(b: ir.Body, s: Sums, q: Turning, u: Turned) -> Option[(u64, u64)] 
     let ir.Compare(op: op, ty: ir.U64, left: i, right: end, ..) = b.insts[k] else {
         return None
     }
-    if op != ir.Eq && op != ir.Ne || made_in(u, ir.value_name(end)) {
+    if op != ir.Eq && op != ir.Ne {
         return None
     }
     let (done, stay) = if op == ir.Eq {
@@ -145,6 +186,41 @@ fn reader_end(b: ir.Body, s: Sums, q: Turning, u: Turned) -> Option[(u64, u64)] 
         }
         if !adds_one(s, step, ir.value_name(i)) {
             return None
+        }
+    }
+    if made_in(u, ir.value_name(end)) {
+        let ir.Read(address: a, ..) = lane_def(b, u, ir.value_name(end))? else {
+            return None
+        }
+        let root = mask_field(b, a, 1)?
+        let mut length = held_at(b, s, a)?
+        if made_in(u, root) || length.root != root || !own_word(s, length) {
+            return None
+        }
+        length.value = ir.value_name(end)
+        let buffer = reader_buffer(b, f, s, q, root)
+        let mut held: List[HeldWord] = [length]
+        for t in q.blocks {
+            for j in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                let inst = b.insts[j]
+                if buffer != PR_NONE {
+                    if let ir.Store(
+                        address: dst,
+                        ..,
+                    ) = inst && mask_field(b, dst, 1) == Some(buffer) {
+                        continue
+                    }
+                    if let ir.Call(
+                        call: c,
+                    ) = inst && reserve_argument(b, b.calls[int.widen(c.id)]) == buffer {
+                        continue
+                    }
+                }
+                disturb(b, s, inst, mut held)
+                if list.is_empty(held) {
+                    return None
+                }
+            }
         }
     }
     Some((k, at))
@@ -649,6 +725,9 @@ fn merge_lane_checks(
 }
 
 fn guard_products(b: ir.Body, f: PrFlow, loops: List[Turning], mut owned: Option[ir.Body]) -> bool {
+    if list.len(b.origins) != list.len(b.insts) || list.len(b.raises) != list.len(b.blocks) {
+        return false
+    }
     let mut defs: List[u64] = []
     let mut uses: List[u64] = []
     let mut changed = false
@@ -658,7 +737,7 @@ fn guard_products(b: ir.Body, f: PrFlow, loops: List[Turning], mut owned: Option
         }
         let t = f.src[q.back[0]]
         let span = b.blocks[t].insts
-        if t == q.head || f.exc[t] || span.len < 2 || !list.is_empty(b.raises) && b.raises[t] != 0 {
+        if t == q.head || f.exc[t] || span.len < 2 || b.raises[t] != 0 {
             continue
         }
         for k in int.widen(span.start) .. ir.end(span) - 1 {
