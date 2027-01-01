@@ -193,12 +193,13 @@ fn call_check_siblings(
     w: Flow,
     call: u32,
     x: source.syntax.ExprId,
+    root: Option[u32],
     access: source.borrow_contract.ParamAccess,
 ) -> Result[(), Refusal] {
     if list.is_empty(w.held) || list.is_empty(access.writes) {
         return Ok(())
     }
-    let Some(local) = root_local(m, c, x) else {
+    let Some(local) = root else {
         return Ok(())
     }
     let mut next = oldest_of(w, w.by_local, local)
@@ -369,7 +370,7 @@ fn push_hold(
     let access = if use_as == Assigned || use_as == Indexed {
         empty_access()
     } else {
-        projected_access(m, c, place, whole_access(use_as == Lent))
+        projected_whole(m, c, place, use_as == Lent)
     }
     ir.push(
         mut holds,
@@ -426,7 +427,7 @@ fn lend_arm(
     ir.push(
         mut w.call_holds,
         CallHold(
-            access: projected_access(m, c, x, whole_access(true)),
+            access: projected_whole(m, c, x, true),
             call: NONE,
             local: local,
             place: x,
@@ -502,19 +503,41 @@ fn lends_under(
 
 fn call_push_mut(
     m: source.syntax.Module,
-    c: Ctx,
+    mut c: Ctx,
     mut w: Flow,
     call: u32,
     e: source.syntax.ExprId,
-    access: source.borrow_contract.ParamAccess,
-) {
-    let Some(local) = root_local(m, c, e) else {
-        return
+    root: Option[u32],
+    i: u64,
+) -> Result[(), Refusal] {
+    let at: u64 = int.widen(call)
+    let contract = argument_source(m, c, at, i)
+    // Only an existing loan or hold needs the relative access during checking.
+    // The step bound still applies before installing the new hold.
+    if list.is_empty(w.held) && list.is_empty(w.call_holds) && list.is_empty(c.session.frozen) {
+        step_write(m, mut c, w, e)?
+    } else {
+        let access = match contract {
+            ContractParam(target, param) => clone(c.borrow_contracts[target].params[param]),
+            WholeArgument => whole_access(true),
+        }
+        call_check_siblings(m, mut c, w, call, e, root, access)?
+        step_access(m, mut c, w, e, access)?
+    }
+    let Some(local) = root else {
+        return Ok(())
+    }
+    let held = if c.item.kind[at] == FUNCTION
+        && m.functions[int.widen(c.item.target[at])].source_result
+        && scoped_reader(m, c, c.item.types[int.widen(e.index)]) {
+        WholeArgument
+    } else {
+        contract
     }
     ir.push(
         mut w.call_holds,
         CallHold(
-            access: projected_access(m, c, e, access),
+            access: projected_argument(m, c, e, held, true),
             call: call,
             local: local,
             place: e,
@@ -522,6 +545,7 @@ fn call_push_mut(
             use_as: Lent,
         ),
     )
+    Ok(())
 }
 
 fn call_push_view(
@@ -531,26 +555,53 @@ fn call_push_view(
     call: u32,
     e: source.syntax.ExprId,
 ) {
+    hold_call_view(m, c, mut w, call, e, None)
+}
+
+fn hold_call_view(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: Flow,
+    call: u32,
+    e: source.syntax.ExprId,
+    param: Option[ArgumentAccess],
+) {
     let Some(place) = anchor(m, c, e) else {
-        return hold_lifted(m, c, mut w, call, e)
+        let before = list.len(w.call_holds)
+        hold_lifted(m, c, mut w, call, e)
+        if let Some(
+            contract,
+        ) = param && before < list.len(w.call_holds) && w.call_holds[before].place == e {
+            w.call_holds[before].access = projected_argument(m, c, e, contract, false)
+        }
+        return
     }
     let Some(local) = root_local(m, c, place) else {
         return
     }
-    let at: u64 = int.widen(e.index)
-    let mut access = empty_access()
-    if c.item.kind[at] == FUNCTION && int.widen(c.item.target[at]) < list.len(c.borrow_contracts) {
-        for origin in c.borrow_contracts[int.widen(c.item.target[at])].results {
-            list.push(mut access.reads, clone(origin.path))
+    // A direct argument uses the parameter contract. A returned view holds
+    // its anchor through the result paths of the producing function.
+    let access = if let Some(contract) = param && place == e {
+        projected_argument(m, c, e, contract, false)
+    } else {
+        let at: u64 = int.widen(e.index)
+        let mut result = empty_access()
+        if c.item.kind[at] == FUNCTION
+            && int.widen(c.item.target[at]) < list.len(c.borrow_contracts) {
+            for origin in c.borrow_contracts[int.widen(c.item.target[at])].results {
+                list.push(mut result.reads, clone(origin.path))
+            }
         }
-    }
-    if list.is_empty(access.reads) {
-        access = whole_access(false)
+        if list.is_empty(result.reads) {
+            projected_whole(m, c, place, false)
+        } else {
+            projected_access(m, c, place, result)
+        }
     }
     ir.push(
         mut w.call_holds,
         CallHold(
-            access: projected_access(m, c, place, access),
+            access: take access,
             call: call,
             local: local,
             place: place,
@@ -900,6 +951,30 @@ fn field_steps(
     }
 }
 
+// An access to the entire place has a single path, even if an index or
+// a view field cut off the remaining steps.
+fn path_access(
+    take path: source.borrow_contract.FieldPath,
+    write: bool,
+) -> source.borrow_contract.ParamAccess {
+    if write {
+        source.borrow_contract.ParamAccess(reads: [], writes: [take path])
+    } else {
+        source.borrow_contract.ParamAccess(reads: [take path], writes: [])
+    }
+}
+
+fn projected_whole(
+    m: source.syntax.Module,
+    c: Ctx,
+    x: source.syntax.ExprId,
+    write: bool,
+) -> source.borrow_contract.ParamAccess {
+    let mut path: source.borrow_contract.FieldPath = []
+    let _ = field_steps(m, c, x, mut path)
+    path_access(take path, write)
+}
+
 fn projected_access(
     m: source.syntax.Module,
     c: Ctx,
@@ -908,13 +983,7 @@ fn projected_access(
 ) -> source.borrow_contract.ParamAccess {
     let mut path: source.borrow_contract.FieldPath = []
     if !field_steps(m, c, x, mut path) || !expr_is_inline_record(m, c, x) {
-        if list.is_empty(path) {
-            return whole_access(!list.is_empty(access.writes))
-        }
-        return source.borrow_contract.access_extend(
-            path,
-            whole_access(!list.is_empty(access.writes)),
-        )
+        return path_access(take path, !list.is_empty(access.writes))
     }
     if list.is_empty(path) {
         return clone(access)
@@ -937,17 +1006,17 @@ fn argument_source(m: source.syntax.Module, c: Ctx, call: u64, i: u64) -> Argume
     WholeArgument
 }
 
-fn argument_access(
+fn projected_argument(
     m: source.syntax.Module,
     c: Ctx,
-    call: u64,
-    i: u64,
+    x: source.syntax.ExprId,
+    contract: ArgumentAccess,
     write: bool,
 ) -> source.borrow_contract.ParamAccess {
-    if let ContractParam(target, param) = argument_source(m, c, call, i) {
-        return clone(c.borrow_contracts[target].params[param])
+    if let ContractParam(target, param) = contract {
+        return projected_access(m, c, x, c.borrow_contracts[target].params[param])
     }
-    whole_access(write)
+    projected_whole(m, c, x, write)
 }
 
 fn loan_access(
@@ -959,7 +1028,7 @@ fn loan_access(
     if let Some(p) = view path {
         return source.borrow_contract.ParamAccess(reads: [clone(p)], writes: [])
     }
-    projected_access(m, c, place, whole_access(false))
+    projected_whole(m, c, place, false)
 }
 
 fn loan_conflicts(
