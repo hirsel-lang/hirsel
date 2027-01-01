@@ -146,12 +146,9 @@ source](codec_source.md) have their own modules.
 Option and Result twins) over `of()` of its arguments, which is the code a derived field
 of that type runs. So `of[List[E]]` and a derived `List[E]` field have equal bytes, schema,
 fingerprint and LEAST (law `structural_of`), and `type T: codec via List[E]` derives
-(law `structural_via`). On `core/twins/codec` (100,000 rows `{u64, String, i64}`, LLVM
-release, CPU 16), `of[List[Account]]` and a derived one-field record cost the same:
-14.90M instructions an encode pass (Rust 5.80M, 2.57x, medians of five). The initial
-u32 decode sample was 66.74M (Rust 55.74M, 1.20x); this encode-only fix leaves decode
-unchanged. See
-[the twin measurement](../../twins/codec/MEASURE.md) for the before/after results.
+(law `structural_via`). The [structural codec tests](../tests/codec_keys.hirsel)
+compare the derived encoding with field-by-field encoding and check malformed
+inputs, including truncated lists and duplicate map keys.
 
 **Writing a codec by hand.** `make(code.describe(e), code.describe(d), code.describe(w), n)` supplies the parts of a hand-written codec, and `key_make(code.describe(e), code.describe(d), code.describe(w))` those of a key codec. The value encoder has type
 `fn(T, codec.Sink) -> Result[(), codec.EncodeError] nowait`. Pass the sink to

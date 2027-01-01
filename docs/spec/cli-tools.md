@@ -2162,8 +2162,8 @@ directory, and `trust: parsed_unchecked_local`; human output marks it
 interface, and `dump` writes only the verified built-in corpus.
 
 When `show` cannot find an `ID`, or `search` finds nothing, the command suggests up to five
-document IDs. Close spellings of the last segment come first. A dotted name
-such as `list.puhs` keeps suggestions within the named module. A section filter
+document IDs. Close spellings of the last segment come first. For a typo in
+the last part of `list.push`, suggestions stay in the `list` module. A section filter
 also limits the suggestions.
 Human output prints them after `did you mean:` on stderr. With `--json`, each is a `next`
 action `{"kind": "argv", "argv": ["hirsel", "docs", "show", ID], "summary": "did you

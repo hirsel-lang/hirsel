@@ -308,18 +308,22 @@ immutable values between units:
 
 | Crossing type | Behavior across units |
 | --- | --- |
-| `Bytes`, `String`, `List[T: plain + cross]` | Copied and charged to the receiving unit |
+| `Bytes`, `String`, `List[T]` with `T: cross` | The receiving unit pays for live contents recursively, including strings inside a list |
 | `Shared[Bytes]` / `Shared[T]` (`T: shareable + cross`) | Zero-copy holder charged to its home unit |
 | Whole plain TCP `Socket` / `Listener` and whole `UdpSocket` | Movable across units |
 | `ReadHalf` / `WriteHalf`, TLS, or virtual `Net` (`provide.net`) sockets/listeners | Refused with `UnitSocket` ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
 
 ```hirsel
-fn unit_len(take xs: List[u64]) -> u64 { list.len(xs) }
+fn unit_len(take xs: List[String]) -> u64 { list.len(xs) }
 
-fn run_helper(tasks: Tasks, take xs: List[u64]) -> Result[Task[u64], (Capacity, List[u64])] {
+fn run_helper(tasks: Tasks, take xs: List[String]) -> Result[Task[u64], (Capacity, List[String])] {
   task.try_spawn_unit(tasks, bytes 4096, take xs, unit_len)
 }
 ```
+
+On a capacity refusal `try_spawn_unit` returns the original list with the
+error. On success each transferred list and string arrives with capacity
+equal to its length. See `spec/tasks#conc-15-units`.
 
 ## 9. Tests and packages
 

@@ -72,4 +72,5 @@ Run `hirsel explain index` for this map. Open any ID below offline, for example
 ## Reference
 
 - Language and CLI — `spec/index`, `spec/cli`, `guide/why`. Documentation style — `guide/style`.
-- Contributors — [Building](building.md), [Way of working](agents/way-of-working.md), [Concurrent lanes](hot-files.md), [Store recovery](ops/store-recovery-runbook.md).
+- Build from source — `guide/building`. For contributor conventions in a checkout, see [Way of working](agents/way-of-working.md) and [Concurrent lanes](hot-files.md).
+- Recover a local Store — `guide/store-recovery`. Check the on-disk layout in `guide/store-format`.

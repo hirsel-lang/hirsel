@@ -18,21 +18,33 @@ literal a target type at its binding. For example, `let xs: List[u64] = [1]`
 builds the list right away. An unannotated fixed-size literal can infer
 `Inline`. Check the expected and found types before changing the helper.
 
-## Borrow, view, mut and take
-
-To avoid copying a list, pass `xs` to a read parameter, `mut xs` to a
-mutating one and `take xs` to a consuming one. Pass a fresh value directly.
-An unmarked number is copied. A binding such as `let ys = xs` can move a
-list. Use `let ys = view xs` to borrow it instead.
+## Borrow checker
 
 If the borrow checker refuses a write, finish reading the view first.
-Often you only need a length or an index. See `guide/primer#5-views-mut-and-take`
-and `hirsel explain OWN-10`.
+Often you only need a length or an index. See `hirsel explain OWN-10`
+and `guide/primer#5-views-mut-and-take`.
+
+## view
+
+To avoid copying a list, pass `xs` to a read parameter. A binding such as
+`let ys = xs` can move the list. Write `let ys = view xs` to borrow it.
+A view prevents writes through its last reachable use.
+
+## mut and take
+
+Pass `mut xs` to a mutating parameter and `take xs` to a consuming one.
+After `take xs` the caller no longer owns the list. Pass a fresh value
+directly. See `hirsel explain OWN-7` for a call with a missing marker.
+
+## waits
+
+Hirsel infers whether a function may wait. If you see `waits` in an old
+example, remove the annotation. Neither `waits` nor `may_wait` belongs
+in a function signature. Use `nowait` to require the opposite.
 
 ## nowait
 
-Hirsel infers whether a call may wait. There is no `waits` annotation to
-propagate. A `nowait` function promises that calls, callbacks and cleanup
+A `nowait` function promises that calls, callbacks and cleanup
 cannot suspend. Dropping a task handle can wait. Read the path in `LANG-8`
 to find the first call you control.
 
@@ -53,13 +65,19 @@ Cleanup counts too. When generic code drops a value inside `noalloc`,
 `[T: noalloc_drop]` requires cleanup that cannot allocate. This is a
 computed bound. See `spec/ownership#own-4-bounds` and `spec/language#lang-8-signatures`.
 
-## Send and cross
+## send
 
 To pass a list to another task, move the owned list to the worker. A local
-task requires `send` inputs and result. An isolated unit requires `cross`.
-`List[T]` is `cross` when `T` is `cross`. A borrowed slice cannot cross the
-boundary. Within a unit consider `Arc[T]` for shared data. Between units
-see `Shared[T]` and `spec/tasks#conc-15-units`.
+task requires `send` inputs and result. A borrowed slice cannot cross the
+boundary. Within a unit consider `Arc[T]` for shared data. See
+`spec/tasks#conc-2-the-send-bound`.
+
+## cross
+
+An isolated unit requires `cross` inputs and result. A `List[T]` qualifies
+when `T` is `cross`. For a `List[String]`, budget for the list and every
+string. To share immutable data across units, see `Shared[T]` and
+`guide/cookbook#what-crosses-between-units`.
 
 ## Grant a capability
 

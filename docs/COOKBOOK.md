@@ -705,8 +705,9 @@ about whether the host attached a sink.
 
 ## 5. Task fan-out over channels and isolated units
 
-Use `task.map` to collect every answer in input order. For workers returning
-`Result`, use `task.all` when one error makes the other answers useless.
+For a fork/join task group, use `task.map` to collect every answer in input order.
+For workers returning `Result`, use `task.all` when one error makes the other
+answers useless.
 The first error observed cancels the remaining children and waits for their
 cleanup. A later input can finish first. Either way, any completion frees a
 slot, so a slow first child doesn't hold up the rest.
@@ -715,6 +716,12 @@ slot, so a slow first child doesn't hold up the rest.
 fn square(take x: u64) -> Result[u64, String] {
   if x > 4294967295 { return Error("square too large") }
   Ok(x * x)
+}
+
+fn label_bytes(take labels: List[String]) -> u64 {
+  let mut total = 0u64
+  for label in labels { total += string.byte_len(label) }
+  total
 }
 
 @test
@@ -728,6 +735,10 @@ fn fan_out_and_unit(tasks: Tasks) -> Result[(), String] {
     task.spawn_unit(tasks, bytes 8192, x, square)
   })
   assert(answers == [Ok(4u64), Error("square too large"), Ok(9u64)])
+
+  let labels: List[String] = ["Ada", "Grace"]
+  let child = task.spawn_unit(tasks, bytes 8192, take labels, label_bytes)
+  assert(task.value(take child) == 8)
   Ok(())
 }
 ```
@@ -743,7 +754,7 @@ Values sent through `conn.send` or moved into `task.spawn_unit` follow one trans
 
 | Type | Transfer across units | Notes |
 | --- | --- | --- |
-| `Bytes`, `String`, `List[T: plain + cross]` | Copied, charged to the receiving unit's limit | Independent storage in each unit ([CONC-15](spec/tasks.md#conc-15-units)) |
+| `Bytes`, `String`, `List[T]` with `T: cross` | The receiving unit pays for each sequence's live contents | A `List[String]` counts the list storage and each string. Each sequence rounds up to eight bytes separately ([CONC-15](spec/tasks.md#conc-15-units)) |
 | `Shared[Bytes]` / `Shared[T]` (`T: shareable + cross`) | Live zero-copy holder; payload stays charged to its home unit | Replays: foreign `Shared[Bytes]` and nested-owner `Shared[T]` payloads unpack from `BLOB_STREAM` into per-unit stand-in nodes ([recording](recording.md#replay-of-a-run-with-helpers)) |
 | Whole plain TCP `Socket` / `Listener` and whole `UdpSocket` | Movable across units | Split TCP sockets after transfer inside the receiving unit; world-simulated `UdpSocket` crosses too |
 | `ReadHalf` / `WriteHalf`, TLS sockets, or virtual `Net` (`provide.net`) sockets/listeners | Refused with `UnitSocket` | Run stop ([FAIL-15](spec/failure.md#fail-15-run-stops)) |

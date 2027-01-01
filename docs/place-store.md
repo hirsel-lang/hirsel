@@ -276,6 +276,11 @@ Step 5 is safe even if the store now holds more than the normal limit. A store a
 
 ## Add a recovered transaction
 
+Handle a lost reply with an idempotent retry. Send the same request at the
+same caller stream position. Runner checks its digest and can return the
+committed reply without applying the edit twice. A new position starts
+a new request. Keep external effects out of the transaction.
+
 From a Place created with `hirsel new notes --place`, inspect the toolchain packages by their aliases in `hirsel.hdata`:
 
 ```sh

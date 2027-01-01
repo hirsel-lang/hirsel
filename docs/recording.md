@@ -1915,10 +1915,11 @@ validation and cross-unit references.
 ### Unit-recording verification properties
 
 On a recording-capable runtime, whole programs run under `hirsel test --all --replay`. The runtime's
-[format](../runtime/hirsel-core-rt/tests/format.hirsel), [schedule](../runtime/hirsel-core-rt/tests/schedule.hirsel)
-and [tape tool](../runtime/hirsel-core-rt/tests/tape_tools.hirsel) tests check frames, and the installed command's
-[tape laws](../tools/tests/installed-cli/tape-laws.hirsel) record and replay a program with two helpers. No unit
-ledger trace checks take order.
+[format](../runtime/hirsel-core-rt/tests/format.hirsel) and
+[tape tool](../runtime/hirsel-core-rt/tests/tape_tools.hirsel) tests check frames.
+The [verifier tests](../runtime/hirsel-core-rt/tests/verify.hirsel) check helper history,
+messages and join ordering. The installed command's
+[tape laws](../tools/tests/installed-cli/tape-laws.hirsel) record and replay a program with two helpers.
 
 | property | bug caught | verification setup |
 |---|---|---|
