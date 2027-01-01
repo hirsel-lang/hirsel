@@ -59,6 +59,10 @@ fn half_scalar(mut l: Lower, op: String, args: List[ir.ValueId]) -> ir.ValueId {
         let single = scalar_float(mut l, types.F32, op, [args[0]])
         return round_half(mut l, single)
     }
+    // A product has at most 22 bits. Up to the overflow midpoint, a
+    // product that can move an addend by half an ulp fits with it in
+    // binary64. Conversely the smallest nonzero addend is 2^-24, far
+    // above a binary64 ulp even at 65520, so it breaks product ties.
     if op == "mul_add" {
         let a = resize_float(mut l, types.F16, types.F64, args[0])
         let b = resize_float(mut l, types.F16, types.F64, args[1])
@@ -109,7 +113,11 @@ fn half_packet(
     }
     if op == "widen_low" || op == "widen_high" {
         let n = list.len(xs) / 2
-        let first = if op == "widen_low" { 0u64 } else { n }
+        let first = if op == "widen_low" {
+            0u64
+        } else {
+            n
+        }
         return half_expand_words(mut l, slice(xs, first, n))
     }
     if op == "narrow" || op == "narrow_pair" {
@@ -118,6 +126,18 @@ fn half_packet(
             ir.extend(mut out, half_round_words(mut l, args[1]))
         }
         return out
+    }
+    if op == "abs" || op == "is_nan" || op == "is_finite" {
+        let mask = vector_each(mut l, shape, 0x7fff)
+        let size = vector2(mut l, "and", xs, mask)
+        if op == "abs" {
+            return size
+        }
+        let bound = vector_each(mut l, shape, 0x7c00)
+        if op == "is_nan" {
+            return vector2(mut l, "gt_i16", size, bound)
+        }
+        return vector2(mut l, "gt_i16", bound, size)
     }
     if op == "from_bits" || op == "neg" {
         let mask = vector_each(mut l, shape, 0x7fff)
@@ -161,7 +181,17 @@ fn half_packet(
                 lanes[i] = if op == "sum" || op == "dot" {
                     half_scalar(mut l, "add", [left, right])
                 } else {
-                    float_extreme(mut l, types.F16, if op == "reduce_min" { 12u8 } else { 13u8 }, left, right)
+                    float_extreme(
+                        mut l,
+                        types.F16,
+                        if op == "reduce_min" {
+                            12u8
+                        } else {
+                            13u8
+                        },
+                        left,
+                        right,
+                    )
                 }
             }
         }
@@ -173,8 +203,7 @@ fn half_packet(
     }
     let wide = types.vector_layout(types.F32, shape.count)
     let result = vector_operation(mut l, op, types.F32, wide, expanded)
-    if op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" || op == "ge"
-        || op == "is_nan" || op == "is_finite" {
+    if op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" || op == "ge" {
         let mut out: List[ir.ValueId] = ir.empty_list()
         for i in 0u64 .. list.len(result) / 4 {
             ir.extend(mut out, vector_call(mut l, "packss_i32", slice(result, i * 4, 4), 2))
@@ -182,4 +211,182 @@ fn half_packet(
         return out
     }
     half_round_words(mut l, result)
+}
+
+fn half_conversion(b: ir.Body, k: u64) -> bool {
+    if let Some(machine.PackExpandF16 | machine.PackRoundF16) = machine.inline_pack(b, k) {
+        return true
+    }
+    false
+}
+
+fn half_input(
+    b: ir.Body,
+    v: u64,
+    op: machine.PackOp,
+    definition: scoped fn(u64) -> u64,
+    mask: scoped fn(u64, u64) -> bool,
+) -> Option[u64] {
+    let mut word = v
+    let mut k = definition(word)
+    if k == PR_NONE {
+        return None
+    }
+    if let ir.Binary(op: ir.BitAnd, left: x, right: y, fail: None, ..) = b.insts[k] {
+        let bits = if op == machine.PackExpandF16 {
+            0xffffffffu64
+        } else {
+            0xffffu64
+        }
+        if !mask(ir.value_name(y), bits) {
+            return None
+        }
+        word = ir.value_name(x)
+        k = definition(word)
+    }
+    if k == PR_NONE || machine.inline_pack(b, k) != Some(op) {
+        return None
+    }
+    let ir.Call(call: call) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(call.id)]
+    if ir.value_name(b.pool[int.widen(row.results.start)]) != word {
+        return None
+    }
+    Some(pk_arg(b, row, 0))
+}
+
+fn half_math(
+    b: ir.Body,
+    v: u64,
+    width: u64,
+    definition: scoped fn(u64) -> u64,
+    mask: scoped fn(u64, u64) -> bool,
+) -> Option[(machine.FloatOp, u64, u64)] {
+    if width != 2 {
+        return None
+    }
+    let value = half_input(b, v, machine.PackRoundF16, definition, mask)?
+    let k = definition(value)
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Call(call: call) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(call.id)]
+    let (op, wide) = machine.inline_float(b, k)?
+    if wide
+        || op != machine.FAdd
+            && op != machine.FSub
+            && op != machine.FMul
+            && op != machine.FDiv
+            && op != machine.FSqrt {
+        return None
+    }
+    let x = half_input(b, pk_arg(b, row, 0), machine.PackExpandF16, definition, mask)?
+    if op == machine.FSqrt {
+        return Some((op, x, PR_NONE))
+    }
+    let y = half_input(b, pk_arg(b, row, 1), machine.PackExpandF16, definition, mask)?
+    Some((op, x, y))
+}
+
+fn half_loop_math(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    v: u64,
+    width: u64,
+) -> Option[(machine.FloatOp, u64, u64)] {
+    half_math(
+        b,
+        v,
+        width,
+        scoped fn(x: u64) -> u64 {
+            def_in(u, x)
+        },
+        scoped fn(x: u64, bits: u64) -> bool {
+            word_is(words_of(s), x, bits)
+        },
+    )
+}
+
+fn half_comparison(b: ir.Body, s: Sums, u: Turned, row: ir.CallRow) -> Option[(u64, u64)] {
+    let mut pair = (0u64, 0u64)
+    for i in 0u64 .. 2 {
+        let x = half_input(
+            b,
+            pk_arg(b, row, i),
+            machine.PackExpandF16,
+            scoped fn(w: u64) -> u64 {
+                def_in(u, w)
+            },
+            scoped fn(w: u64, bits: u64) -> bool {
+                word_is(words_of(s), w, bits)
+            },
+        )?
+        if i == 0 {
+            pair.0 = x
+        } else {
+            pair.1 = x
+        }
+    }
+    Some(pair)
+}
+
+fn half_group(
+    mut w: ir.Body,
+    mut g: Front,
+    op: machine.FloatOp,
+    a: LanePair,
+    b: LanePair,
+) -> LanePair {
+    let zero = value_of(front_constant(mut w, mut g, 0))
+    let mut results: List[LanePair] = []
+    let test = op == machine.FEq || op == machine.FLt || op == machine.FLe
+    for (x, y) in [(a.lo, b.lo), (a.hi, b.hi)] {
+        let l = lane_op2(mut w, mut g, "expand_f16", [x, zero])
+        let z = if op == machine.FSqrt {
+            lane_op2(mut w, mut g, "sqrt_f32", [l.lo, l.hi])
+        } else {
+            let r = lane_op2(mut w, mut g, "expand_f16", [y, zero])
+            let name = match op {
+                machine.FEq => "eq_f32",
+                machine.FLt => "lt_f32",
+                machine.FLe => "le_f32",
+                machine.FAdd => "add_f32",
+                machine.FSub => "sub_f32",
+                machine.FMul => "mul_f32",
+                machine.FDiv => "div_f32",
+                machine.FSqrt
+                    | machine.FLesser
+                    | machine.FGreater
+                    | machine.FCanonical
+                    | machine.FFromI64
+                    | machine.FFromU64
+                    | machine.FWiden
+                    | machine.FNarrow
+                    | machine.FFloor
+                    | machine.FCeil
+                    | machine.FTrunc
+                    | machine.FRound
+                    | machine.FRoundEven => fail("unsupported binary16 arithmetic"),
+            }
+            lane_binary(mut w, mut g, name, l, r)
+        }
+        ir.push(
+            mut results,
+            if test {
+                z
+            } else {
+                lane_op2(mut w, mut g, "round_f16", [z.lo, z.hi])
+            },
+        )
+    }
+    if test {
+        return lane_binary(mut w, mut g, "packss_i32", results[0], results[1])
+    }
+    LanePair(lo: results[0].lo, hi: results[1].lo)
 }
