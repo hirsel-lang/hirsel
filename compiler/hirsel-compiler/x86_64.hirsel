@@ -2839,6 +2839,88 @@ fn stored_condition(ops: List[machine.Op], j: u64, d: u8) -> Option[(machine.Sum
     Some((at, dead, end))
 }
 
+type SignedFloatStore: plain {
+    src: machine.Sum,
+    dst: machine.Sum,
+    wide: bool,
+    pair: bool,
+    dead: u64,
+    end: u64
+}
+
+fn signed_float_load(ops: List[machine.Op], j: u64) -> Option[(machine.Sum, bool, u8, u64, u64)] {
+    let WordAccess(reg: r, at: Memory(src), end: after, width: 8, ..) = word_access(ops, j, true)? else {
+        return None
+    }
+    let k = past(ops, after)
+    if k >= list.len(ops) { return None }
+    let machine.Float(op: machine.FFromI64, wide: wide, dst: d, left: input, ..) = ops[k] else {
+        return None
+    }
+    if r != input || d >= 16 || !valid_scalar_sum(src) { return None }
+    let mut dead = reg_bit(r) | reg_bit(d) | reg_bit(machine.XMM0)
+    if after > j + 1 { dead |= reg_bit(machine.R10) }
+    Some((src, wide, d, dead, past(ops, k + 1)))
+}
+
+fn signed_float_store(ops: List[machine.Op], j: u64) -> Option[SignedFloatStore] {
+    let (src, wide, d, used, next) = signed_float_load(ops, j)?
+    let mut dead = used
+    let mut store = next
+    let mut other = machine.NO_REG
+    if let Some((x, size, e, writes, at)) = signed_float_load(ops, next) {
+        if wide != size || shifted(src, 8) != Some(x) || sum_regs(x) & used != 0
+            || writes & reg_bit(d) != 0 {
+            return None
+        }
+        dead |= writes | reg_bit(machine.XMM1)
+        store = at
+        other = e
+    }
+    let WordAccess(reg: v, at: Memory(dst), end: end, width: width, ..) = word_access(ops, store, false)? else {
+        return None
+    }
+    if end > store + 1 {
+        if v == machine.R10 || other == machine.R10 { return None }
+        dead |= reg_bit(machine.R10)
+    }
+    let mut last = end
+    let pair = other != machine.NO_REG
+    if pair {
+        let start = past(ops, end)
+        let WordAccess(reg: e, at: Memory(x), end: finish, width: size, ..) = word_access(ops, start, false)? else {
+            return None
+        }
+        if e != other || size != width || shifted(dst, int.widen(width)) != Some(x) {
+            return None
+        }
+        if finish > start + 1 {
+            if e == machine.R10 { return None }
+            dead |= reg_bit(machine.R10)
+        }
+        last = finish
+    }
+    if v != d || width != (if wide { 8 } else { 4 }) || !valid_scalar_sum(dst) || sum_regs(dst) & dead != 0 {
+        return None
+    }
+    Some(SignedFloatStore(src: src, dst: dst, wide: wide, pair: pair, dead: dead, end: last))
+}
+
+fn emit_signed_float_store(mut a: Asm, t: SignedFloatStore) -> Result[(), EncodeFault] {
+    let prefix: u8 = if t.wide { 0x83 } else { 0x82 }
+    ymm_memory(mut a, 1, 0x2a, 0, prefix, t.src)?
+    if !t.pair {
+        return ymm_part(mut a, t.dst, if t.wide { 8 } else { 4 }, 0, 0)
+    }
+    let Some(next) = shifted(t.src, 8) else { return Error(Full) }
+    ymm_memory(mut a, 1, 0x2a, 1, prefix, next)?
+    vex_rr(mut a, 1, 1, false, if t.wide { 0x6C } else { 0x62 }, 0, 0, 1, None)?
+    if t.wide {
+        return ymm_memory(mut a, 1, 0x7F, 0, 0x7A, t.dst)
+    }
+    ymm_part(mut a, t.dst, 8, 0, 0)
+}
+
 // How far past a tested store another may lie and share its test.
 const STORE_PAIR_REACH: u64 = 32
 
@@ -7329,7 +7411,15 @@ fn encode_entry_with(
                         limit = order.min(limit, runs[run_index].first - first)
                     }
                     if j < limit {
-                        if let Some(
+                        if let Some(t) = signed_float_store(blk.ops, j) && a.v3 && t.end <= limit {
+                            if list.is_empty(ins) {
+                                find_live_ins(p, mut ins, mut scratch)
+                            }
+                            if live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0 {
+                                emit_signed_float_store(mut a, t)?
+                                resume = t.end
+                            }
+                        } else if let Some(
                             end,
                         ) = memory_update(mut a, p, mut ins, mut scratch, i, j, limit)? {
                             resume = end
