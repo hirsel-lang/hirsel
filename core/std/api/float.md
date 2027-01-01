@@ -124,8 +124,9 @@ Cube root scales the argument to [1/2,4). Its first Newton estimate is
 that error to at most its square. After six steps a fused cubic residual supplies the last
 correction at working precision, including for perfect cubes. On this
 scaled interval its two fused products retain both rounding residuals of
-r³. The error in the correction is of order 2^−106 relative to r. Hypotenuse
-scales the larger magnitude into [1/2,1) before forming squares, then
+r³. The error in the correction is of order 2^−106 relative to r. For binary32 hypotenuse both squares are exact in binary64, even at
+the extremes. Only the sum, square root and final conversion need rounding.
+Binary64 hypotenuse scales the larger magnitude into [1/2,1) before forming squares, then
 corrects the square root with the residual of the sum of squares. The
 subtraction of the rounded major square from the rounded root square
 is exact by Sterbenz when their ratio is at most two. Just above two
@@ -209,6 +210,16 @@ preserve signed infinities. `tanh` maps the infinities to signed one.
 is +0, `acosh(+∞)` is +∞, and arguments below one give canonical NaN.
 `atanh` returns signed infinity at ±1 and canonical NaN outside [−1,1].
 NaN inputs produce canonical NaN under the power precedence above.
+
+For binary32, every positive finite input widens to a normal binary64
+number. The logarithms use the shorter table reduction with an exact
+case for one. The closest other input is 2⁻²⁴ away from one. The inverse
+hyperbolic functions form the radicands in binary64, where even the square
+of the largest input fits. Below magnitude 2⁻¹³, the cubic corrections to
+`asinh` and `tanh` are smaller than half a binary32 ulp. In this interval
+`expm1` uses its cubic expansion to avoid cancellation and preserve −0.
+Outside it, subtracting one from a binary64 exponential leaves enough
+precision for the binary32 result.
 
 The corpus publishes row counts and worst measured inputs at each width.
 [Float contract vectors](../tests/vectors/float/README.md#exponentials-logarithms-and-hyperbolic-functions)

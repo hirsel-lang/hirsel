@@ -8,7 +8,7 @@ Parsing rejects signs where disallowed, prefixes, separators and out-of-range
 digits. The std parsers report the first invalid or overflowing digit. Core
 `int.parse` checks the whole grammar before reporting OutOfRange.
 The parsers take O(input length) time and skip per-digit overflow checks when
-the decimal digit count guarantees that the value fits. They and the ASCII
+the digit count guarantees that all prefixes fit. They and the ASCII
 helpers declare `noalloc`.
 
 The byte helpers follow Rust's `u8` ASCII methods. `int.is_ascii_digit`,
@@ -104,13 +104,17 @@ caller. It allocates nothing.
 `ilog10(x: u64)` and `ilog(x: u64, base: u64)` return the floor of the
 logarithm as `Some(u32)`. Both return `None` for zero. `ilog` also
 returns `None` for a base below 2. `ilog10` is O(1), using `leading_zeros`
-and one comparison with `POW10`, with no division. `ilog` takes at most 63
-integer divisions.
+and one comparison with `POW10`, with no division. For a power-of-two base,
+`ilog` uses the bit length.
+For other bases it squares the base until the next power would exceed the
+argument, then combines the smaller powers in descending order.
 
 `isqrt(x: u64)` returns the largest integer whose square is at most x.
-It estimates the root with `float.sqrt` on an `f64` and checks the
-neighboring integer squares to correct rounding. This takes O(1) time
-without division. `gcd` returns the greatest common
+It looks up the result for inputs below 256. For larger inputs it rounds a binary64
+square root to the nearest integer and subtracts one if its square exceeds x.
+Conversion and square root each contribute less than 2⁻¹⁹ absolute
+error to the estimate, so the rounded root is either the floor or its successor.
+This takes O(1) time without division. `gcd` returns the greatest common
 divisor of two u64 magnitudes, including `gcd(0, n) = n`. `lcm` and
 `checked_lcm` return zero if either magnitude is zero. For nonzero
 arguments they divide by the gcd before multiplying. LCM overflow gives
