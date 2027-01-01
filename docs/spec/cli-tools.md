@@ -2125,10 +2125,15 @@ with a preceding `~` so case-insensitive filesystems keep distinct declarations.
 Source links to files outside the documentation still require a checkout.
 
 Use `--skill` to write just `DIR/SKILL.md`, the same text as `hirsel docs show guide/skill`.
-Use `--examples` for the runnable programs from `guide/examples`, with a manifest
-and expected stdout per program. Open `DIR/INDEX.md` for the commands and expected
-outcomes. The cleanup example deliberately fails. The full dump includes these
-programs in `examples/`. No export runs code.
+Use `--examples` for the runnable programs in the primer and `guide/examples`,
+with a manifest and expected stdout per program. The `recipes` project also
+contains the test examples from the primer, first day and cookbook. Each test
+has its own grants. Directory tests get an empty temporary directory and
+network grants are limited to IPv4 loopback. The builder derives grants from
+the entry and test parameters and refuses unsupported grants.
+Open `DIR/INDEX.md` or `guide/runnable` for the commands and expected outcomes.
+The cleanup example deliberately fails. The full dump includes the collection
+in `examples/`. No export runs code.
 JSON output names the entry file in `result.start`. All modes refuse existing
 destinations with exit 2 and exclude local and dependency overlays.
 

@@ -51,11 +51,16 @@ to `hirsel docs show`. Inspect the origin before trusting a dependency's text.
 For a skill directory, run `hirsel docs dump ./hirsel --skill` in your agent's
 skills folder. This creates only `hirsel/SKILL.md`. To browse the full reference
 offline, run `hirsel docs dump ./hirsel-docs` and open `hirsel-docs/INDEX.md`.
-For runnable code, use `hirsel docs dump samples --examples` and open
-`samples/INDEX.md`. Choose a program and compare its output and exit with
-the expected result. The cleanup example deliberately fails. Each export
-needs a new directory. The optional `hirsel explain --agent-bundle` prints
-a much larger reference in one call.
+Preview the runnable recipes with `hirsel docs show runnable --outline`.
+For a working project, run `hirsel docs dump samples --examples`. Open
+`samples/INDEX.md`, change into `samples/` and copy one exact command.
+Start with `hirsel run recipes --offline`. To exercise a bounded write,
+open `guide/runnable#bounded-append`. Change the test and repeat its
+command. For a program, compare stdout and exit with the expected result.
+The cleanup example deliberately fails.
+
+Each export needs a new directory. The optional `hirsel explain --agent-bundle`
+prints a much larger reference in one call.
 
 For another task, search modules and locked packages with
 `hirsel search json --local`. Read the exact declaration with

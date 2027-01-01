@@ -3,6 +3,8 @@
 Checked recipes for the programs and libraries introduced in the [Primer](PRIMER.md).
 Pick a recipe with `hirsel docs show guide/cookbook --brief` and open its ID,
 for example `hirsel docs show guide/cookbook#9-testing`.
+To run the tests below, use `hirsel docs dump samples --examples` and open
+`samples/INDEX.md`. Each test links back to its recipe.
 
 ## 1. CLI configuration with `Args` and `Env`
 

@@ -9,7 +9,8 @@ Run `hirsel explain index` for this map. Open any ID below offline, for example
 - First program? `hirsel new hello`, then in `hello/` run `hirsel check`, `hirsel test --all` and `hirsel run`. See `guide/first-day`, `guide/primer`.
 - Library? `hirsel new app --lib`. See `guide/packages#package-layout`.
 - Coding agent? Read the project's AGENTS.md and `guide/skill`. For worked tasks see `guide/with-agents`.
-- Know another language? Check `guide/traps` for common mistakes. See everyday signatures in `guide/essentials` or run `hirsel docs dump samples --examples` for small programs.
+- Know another language? Check `guide/traps` for common mistakes. See everyday signatures in `guide/essentials`.
+- Want runnable code? Browse `guide/runnable` or use `hirsel docs dump samples --examples` to get programs, expected outputs and focused tests.
 - Installation, toolchains and editors — `guide/faq`, `hirsel help toolchain`, `guide/editors`, `guide/status`.
 
 ## Find docs, signatures and packages
