@@ -357,7 +357,7 @@ def _check_compared(receipt: dict) -> None:
 
 def bootstrap_driver(work: Path, *, fresh: bool = False) -> Driver:
     """Let the native bootstrap own the compiler snapshot, cache and convergence check."""
-    seed = find_hirsel_seed().resolve()
+    seed = find_hirsel_seed()
     tools = seed.parent / "toolchain"
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
@@ -389,7 +389,7 @@ def bootstrap_driver(work: Path, *, fresh: bool = False) -> Driver:
 
 
 def tasks_kit(compiler: Path) -> tuple[bytes, str]:
-    shell = _native_tasks_shell(ROOT, find_hirsel_seed().resolve().parent)
+    shell = _native_tasks_shell(ROOT, find_hirsel_seed().parent)
     if shell is None:
         raise Refused("package requires Tasks but no staged Tasks shell was found")
     return shell, _descriptor(compiler, shell)

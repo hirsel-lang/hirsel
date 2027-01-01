@@ -246,12 +246,17 @@ def staged_hirsel(root: Path = ROOT) -> Path:
     return staged_hirsel_dir(root) / "hirsel"
 
 
-def _has_self_host_seed(binary: Path) -> bool:
-    return (
-        binary.is_file()
-        and os.access(binary, os.X_OK)
-        and (binary.parent / "toolchain/launcher-shell").is_file()
-    )
+def _self_host_seed(path: Path, *, allow_directory: bool = False) -> Path | None:
+    """Pin the selected kit before checking its executable and adjacent toolchain."""
+    try:
+        binary = path.resolve(strict=True)
+        if allow_directory and binary.is_dir():
+            binary = (binary / "hirsel").resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if binary.is_file() and os.access(binary, os.X_OK) and (binary.parent / "toolchain/launcher-shell").is_file():
+        return binary
+    return None
 
 
 def native_cli_dir(root: Path = ROOT) -> Path:
@@ -261,31 +266,32 @@ def native_cli_dir(root: Path = ROOT) -> Path:
 def find_hirsel_seed(root: Path = ROOT) -> Path:
     env_bin = os.environ.get("HIRSEL_BIN")
     if env_bin:
-        cand = Path(env_bin).absolute()
-        if not _has_self_host_seed(cand):
-            raise Refused(f"HIRSEL_BIN names {cand}, which is not an executable hirsel with its toolchain/ beside it")
+        cand = _self_host_seed(Path(env_bin))
+        if cand is None:
+            raise Refused(f"HIRSEL_BIN names {Path(env_bin).absolute()}, "
+                          "which is not an executable hirsel with its toolchain/ beside it")
         return cand
     env_kit = os.environ.get("HIRSEL_COMPILER_KIT")
     if env_kit:
-        cand = Path(env_kit).absolute() / "hirsel"
-        if not _has_self_host_seed(cand):
+        cand = _self_host_seed(Path(env_kit) / "hirsel")
+        if cand is None:
             raise Refused(
                 f"HIRSEL_COMPILER_KIT names {env_kit}, which does not contain an executable hirsel with its toolchain/ beside it"
             )
         return cand
     # The checkout's own native CLI runs this source's `self-host` verbs; an older seed may stage fewer tools.
-    # Day-to-day seeding always uses compiler-kit, never self-host.
-    for cand in (native_cli_dir(root) / "hirsel", staged_hirsel(root=root), cache_root() / "compiler-kit/hirsel"):
-        if _has_self_host_seed(cand):
+    for path in (native_cli_dir(root) / "hirsel", staged_hirsel(root=root)):
+        if cand := _self_host_seed(path):
             return cand
+    shared = cache_root()
+    if cand := _self_host_seed(shared / "live/hirsel"):
+        return cand
     on_path = shutil.which("hirsel")
-    if on_path:
-        resolved = Path(on_path).resolve()
-        self_host_root = (cache_root() / "self-host").resolve()
-        if resolved.parent != self_host_root and _has_self_host_seed(resolved):
-            return resolved
+    if on_path and (cand := _self_host_seed(Path(on_path))) and not cand.is_relative_to(shared.resolve()):
+        return cand
     raise Refused(
-        "no standalone self-hosting hirsel seed found (set HIRSEL_BIN, HIRSEL_COMPILER_KIT, or install ~/.cache/hirsel/compiler-kit/hirsel)"
+        f"no standalone self-hosting hirsel seed found at {shared}/live/hirsel or outside the cache on PATH "
+        "(set HIRSEL_BIN or HIRSEL_COMPILER_KIT)"
     )
 
 
@@ -1357,8 +1363,8 @@ def _derive_core_packages(live: Path, kit: Path, inputs: bytes, remote: bytes | 
 def _resolve_seed(seed: Path | None, root: Path) -> Path:
     if seed is None:
         return find_hirsel_seed(root)
-    cand = seed / "hirsel" if seed.is_dir() else seed
-    if not _has_self_host_seed(cand):
+    cand = _self_host_seed(seed, allow_directory=True)
+    if cand is None:
         raise Refused(f"--seed names {seed}, which is not an executable hirsel with its toolchain/ beside it")
     return cand
 
