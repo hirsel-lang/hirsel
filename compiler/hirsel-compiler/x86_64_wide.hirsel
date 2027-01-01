@@ -75,6 +75,7 @@ type WideOp =
     | WideBest(bool, bool)
     // 64-bit lane picks whose low and high 128-bit halves differ (`vshufpd imm8`).
     | WideShuf64(u8)
+    | WideStride(bool, bool)
     // Fused multiply-add `left * right + mask`: whether the lanes are f64, and its signs.
     | WideFma(bool, u64)
 
@@ -1774,6 +1775,13 @@ fn wide_float_half(h: WideHalf, wide: bool) -> bool {
     false
 }
 
+fn wide_neighbors(w: WideLoop, l: u64, h: u64) -> bool {
+    let (MemHalf(x, s), MemHalf(z, t)) = (w.halves[l], w.halves[h]) else {
+        return false
+    }
+    s == t && adjacent_halves(x, z)
+}
+
 fn wide_parts(w: WideLoop, lo: u64, hi: u64) -> Option[(WideOp, Inline[(u64, u64), 3])] {
     let none = (NO_YMM, NO_YMM)
     if let OpHalf(
@@ -1819,6 +1827,15 @@ fn wide_parts(w: WideLoop, lo: u64, hi: u64) -> Option[(WideOp, Inline[(u64, u64
             return None
         }
         if op == other && n == m {
+            if (op == machine.PackEvenI32 || op == machine.PackOddI32)
+                && n == None
+                && wide_neighbors(w, a, b)
+                && wide_neighbors(w, c, d) {
+                return Some((
+                    WideStride(op == machine.PackOddI32, a == c && b == d),
+                    [(a, b), (c, d), none],
+                ))
+            }
             return Some((WidePack(op, n), [(a, c), (b, d), none]))
         }
         if n == None && m == None && !w.single {
@@ -3271,7 +3288,10 @@ fn wide_direction(w: WideLoop, lo: u64, hi: u64) -> i64 {
             }
             continue
         }
-        if let Some((_, parts)) = wide_parts(w, l, h) {
+        if let Some((op, parts)) = wide_parts(w, l, h) {
+            if let WideStride(..) = op {
+                continue
+            }
             for part in parts {
                 if part.0 != NO_YMM {
                     list.push(mut left, part)
@@ -3458,7 +3478,7 @@ fn wide_meet(w: WideLoop, lo: u64, hi: u64, mut left: List[(u64, u64)]) -> Optio
             list.push(mut left, part)
         }
     }
-    if let WideShuf64(_) = op {
+    if let WideShuf64(_) | WideStride(..) = op {
         return Some(1)
     }
     Some(0)
@@ -4064,6 +4084,7 @@ fn wide_items(w: WideLoop) -> (List[WideItem], List[u64]) {
                     | WidePermute(..)
                     | WidePick
                     | WideBest(..)
+                    | WideStride(..)
                     | WideShuf64(..)
                     | WideFma(..) => 2 * step.at + 1,
             },
@@ -4120,6 +4141,15 @@ fn wide_size(w: WideLoop) -> u8 {
 // The constant of a shuffle that takes two instructions without a table of bytes: it orders the
 // words of both the low and the high eight bytes.
 fn wide_table(op: WideOp) -> Option[u64] {
+    if let WideStride(odd, true) = op {
+        return Some(
+            if odd {
+                1
+            } else {
+                0
+            },
+        )
+    }
     if let WidePermute(n) = op {
         return Some(n)
     }
@@ -5002,7 +5032,11 @@ fn wide_tables(mut a: Asm, w: WideLoop) -> Result[(), EncodeFault] {
         byte(mut a, 0x6F)?
         byte(mut a, modrm(2, r, 0))?
         le32(mut a, ir.narrow(from))?
-        if n < direct.PICK_HALVES {
+        if n <= 1 {
+            for lane in 0u64 .. 8 {
+                ir.put_word_le(mut a.data, ir.narrow::[u64, u32](2 * (lane & 3) + n))
+            }
+        } else if n < direct.PICK_HALVES {
             for lane in 0u64 .. 8 {
                 let pick = (n >> (2 * (lane & 3))) & 3
                 ir.put_word_le(mut a.data, ir.narrow::[u64, u32](pick | ((lane ^ 4) & 4)))
@@ -5303,6 +5337,27 @@ fn wide_make(
                 0x5D
             }
             vex_rr(mut a, size | pp, 1, false, opcode, d, l, r, None)
+        }
+        WideStride(odd, same) => {
+            if let Some(key) = wide_table(step.op) {
+                for (n, t) in view w.tables {
+                    if n == key && t != machine.NO_REG {
+                        return vex_rr(mut a, 5, 2, false, 0x36, d, t, l, None)
+                    }
+                }
+            }
+            let pick: u8 = if odd {
+                0xDD
+            } else {
+                0x88
+            }
+            let order: u8 = if same {
+                0x88
+            } else {
+                0xD8
+            }
+            vex_rr(mut a, 4, 1, false, 0xC6, d, l, r, Some(pick))?
+            vex_rr(mut a, 5, 3, true, 0x00, d, 0, d, Some(order))
         }
         WideShuf64(imm) => vex_rr(mut a, 1 | size, 1, false, 0xC6, d, l, r, Some(imm)),
         WideFma(wide, signs) => {
@@ -6114,6 +6169,34 @@ fn wide_batch(
     Ok(true)
 }
 
+fn wide_ahead(w: WideLoop) -> bool {
+    if w.single || list.len(w.sinks) < 2 {
+        return false
+    }
+    for step in view w.steps {
+        if let WideStride(..) = step.op {
+            return true
+        }
+    }
+    false
+}
+
+fn wide_stream(mut a: Asm, x: machine.Sum, ahead: bool, mut seen: u64) -> Result[(), EncodeFault] {
+    if ahead
+        && x.base < 16
+        && x.base != machine.RBP
+        && x.base != machine.RSP
+        && x.index < 16
+        && x.offset <= int.I32_MAX - 128
+        && seen & reg_bit(x.base) == 0 {
+        let mut y = x
+        y.offset += 128
+        sum_op(mut a, (false, false, b"\x0f\x18"), 1, y)?
+        seen = seen | reg_bit(x.base)
+    }
+    Ok(())
+}
+
 // The whole loop from its head pairs to its exits, or None when registers run out.
 fn wide_body(
     mut a: Asm,
@@ -6170,6 +6253,8 @@ fn wide_body(
     let mut spent: Option[(u64, u64)] = None
     let mut waits: List[u64] = []
     let mut end: Option[u64] = None
+    let ahead = wide_ahead(w)
+    let mut seen = 0u64
     for step in 0u64 .. n {
         let e = (turn + step) % n
         if e == 0 {
@@ -6227,7 +6312,10 @@ fn wide_body(
                     let (step, side) = w.drains[i]
                     let r = w.steps[step].reg
                     match w.sinks[i].1 {
-                        WideStore(x, _, _) => ymm_memory(mut a, 1, 0x7F, r, 0x7E, x)?,
+                        WideStore(x, _, _) => {
+                            wide_stream(mut a, x, ahead, mut seen)?
+                            ymm_memory(mut a, 1, 0x7F, r, 0x7E, x)?
+                        }
                         WideSave(x, _) => save_half(mut a, x, r, side)?,
                         WideKeep(t, _) => if wide_kept(w, i, t + 16, 0) {
                             // The other half's store writes this one too.
@@ -6718,6 +6806,7 @@ fn wide_dead_addrs(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                     | WidePermute(..)
                     | WidePick
                     | WideBest(..)
+                    | WideStride(..)
                     | WideShuf64(..) => {}
             }
         }
@@ -6927,6 +7016,7 @@ fn wide_fold_adds(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                         | WidePermute(..)
                         | WidePick
                         | WideBest(..)
+                        | WideStride(..)
                         | WideShuf64(..)
                         | WideFma(..) => {}
                 }
@@ -7064,6 +7154,7 @@ fn wide_fold_adds(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                     | WidePermute(..)
                     | WidePick
                     | WideBest(..)
+                    | WideStride(..)
                     | WideShuf64(..)
                     | WideFma(..) => {}
             }
