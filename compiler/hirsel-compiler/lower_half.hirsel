@@ -85,18 +85,30 @@ fn half_scalar(mut l: Lower, op: String, args: List[ir.ValueId]) -> ir.ValueId {
 
 fn half_expand_words(mut l: Lower, words: List[ir.ValueId]) -> List[ir.ValueId] {
     let mut out: List[ir.ValueId] = ir.empty_list()
-    let zero = constant(mut l, 0)
-    for word in words {
-        ir.extend(mut out, vector_call(mut l, "expand_f16", [word, zero], 2))
+    if list.len(words) == 1 {
+        let zero = constant(mut l, 0)
+        return vector_call(mut l, "expand_f16", [words[0], zero], 2)
+    }
+    for i in 0u64 .. list.len(words) / 2 {
+        let x = words[2 * i]
+        let y = words[2 * i + 1]
+        let high = vector_call(mut l, "high_high", [x, y, x, y], 2)
+        ir.extend(mut out, vector_call(mut l, "expand_f16", [x, y], 2))
+        ir.extend(mut out, vector_call(mut l, "expand_f16", take high, 2))
     }
     out
 }
 
 fn half_round_words(mut l: Lower, words: List[ir.ValueId]) -> List[ir.ValueId] {
     let mut out: List[ir.ValueId] = ir.empty_list()
-    for i in 0u64 .. list.len(words) / 2 {
-        let pair = vector_call(mut l, "round_f16", [words[2 * i], words[2 * i + 1]], 2)
-        ir.push(mut out, pair[0])
+    for i in 0u64 .. list.len(words) / 4 {
+        let lo = vector_call(mut l, "round_f16", slice(words, 4 * i, 2), 2)
+        let hi = vector_call(mut l, "round_f16", slice(words, 4 * i + 2, 2), 2)
+        ir.extend(mut out, vector_call(mut l, "low_low", [lo[0], lo[1], hi[0], hi[1]], 2))
+    }
+    if list.len(words) % 4 == 2 {
+        let lo = vector_call(mut l, "round_f16", slice(words, list.len(words) - 2, 2), 2)
+        ir.push(mut out, lo[0])
     }
     out
 }
@@ -214,7 +226,7 @@ fn half_packet(
 }
 
 fn half_conversion(b: ir.Body, k: u64) -> bool {
-    if let Some(machine.PackExpandF16 | machine.PackRoundF16) = machine.inline_pack(b, k) {
+    if let Some(machine.PackExpandF16 | machine.PackRoundF16) = machine.pack_call(b, k) {
         return true
     }
     false
@@ -244,7 +256,7 @@ fn half_input(
         word = ir.value_name(x)
         k = definition(word)
     }
-    if k == PR_NONE || machine.inline_pack(b, k) != Some(op) {
+    if k == PR_NONE || machine.pack_call(b, k) != Some(op) {
         return None
     }
     let ir.Call(call: call) = b.insts[k] else {
@@ -343,15 +355,16 @@ fn half_group(
     a: LanePair,
     b: LanePair,
 ) -> LanePair {
-    let zero = value_of(front_constant(mut w, mut g, 0))
+    let high_a = lane_binary(mut w, mut g, "high_high", a, a)
+    let high_b = lane_binary(mut w, mut g, "high_high", b, b)
     let mut results: List[LanePair] = []
     let test = op == machine.FEq || op == machine.FLt || op == machine.FLe
-    for (x, y) in [(a.lo, b.lo), (a.hi, b.hi)] {
-        let l = lane_op2(mut w, mut g, "expand_f16", [x, zero])
+    for (x, y) in [(a, b), (high_a, high_b)] {
+        let l = lane_op2(mut w, mut g, "expand_f16", [x.lo, x.hi])
         let z = if op == machine.FSqrt {
             lane_op2(mut w, mut g, "sqrt_f32", [l.lo, l.hi])
         } else {
-            let r = lane_op2(mut w, mut g, "expand_f16", [y, zero])
+            let r = lane_op2(mut w, mut g, "expand_f16", [y.lo, y.hi])
             let name = match op {
                 machine.FEq => "eq_f32",
                 machine.FLt => "lt_f32",
@@ -388,5 +401,105 @@ fn half_group(
     if test {
         return lane_binary(mut w, mut g, "packss_i32", results[0], results[1])
     }
-    LanePair(lo: results[0].lo, hi: results[1].lo)
+    lane_binary(mut w, mut g, "low_low", results[0], results[1])
+}
+
+fn half_packed_row(b: ir.Body, def: List[u64], x: u64, op: machine.PackOp) -> Option[ir.CallRow] {
+    let k = def[x]
+    if k == PR_NONE || machine.vector_pack(b, k) != Some(op) {
+        return None
+    }
+    let ir.Call(call: call) = b.insts[k] else {
+        return None
+    }
+    Some(b.calls[int.widen(call.id)])
+}
+
+fn half_rounded(b: ir.Body, def: List[u64], v: u64) -> Option[(String, List[u64])] {
+    let round = half_packed_row(b, def, v, machine.PackRoundF16)?
+    let mut x = pk_arg(b, round, 0)
+    if let Some(row) = half_packed_row(b, def, x, machine.PackCanonicalF32) {
+        x = pk_arg(b, row, 0)
+    }
+    let k = def[x]
+    if k == PR_NONE {
+        return None
+    }
+    let op = machine.vector_pack(b, k)?
+    let name = if op == machine.PackAddF32 {
+        "add_f16"
+    } else if op == machine.PackSubF32 {
+        "sub_f16"
+    } else if op == machine.PackMulF32 {
+        "mul_f16"
+    } else if op == machine.PackDivF32 {
+        "div_f16"
+    } else if op == machine.PackSqrtF32 {
+        "sqrt_f16"
+    } else {
+        return None
+    }
+    let ir.Call(call: call) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(call.id)]
+    let mut args: List[u64] = []
+    for i in 0u64 .. int.widen(row.args.len) {
+        let expand = half_packed_row(b, def, pk_arg(b, row, i), machine.PackExpandF16)?
+        ir.push(mut args, pk_arg(b, expand, 0))
+    }
+    Some((name, take args))
+}
+
+fn half_matched(b: ir.Body, def: List[u64], row: ir.CallRow) -> Option[(String, List[ir.ValueId])] {
+    let (a, lo) = half_rounded(b, def, pk_arg(b, row, 0))?
+    let (d, hi) = half_rounded(b, def, pk_arg(b, row, 1))?
+    if a != d {
+        return None
+    }
+    let mut args: List[ir.ValueId] = []
+    for i in 0u64 .. list.len(lo) {
+        let high = half_packed_row(b, def, hi[i], machine.PackHighHigh)?
+        if pk_arg(b, high, 0) != lo[i] {
+            return None
+        }
+        ir.push(mut args, value_of(lo[i]))
+    }
+    Some((a, take args))
+}
+
+fn half_eight_lanes(b: ir.Body) -> Option[ir.Body] {
+    if !string.contains(b.spelling, "v128_round_f16") {
+        return None
+    }
+    let def = room_defs(b)
+    let mut edits: List[(u64, String, List[ir.ValueId])] = []
+    for k in 0u64 .. list.len(b.insts) {
+        if machine.vector_pack(b, k) != Some(machine.PackLowLow) {
+            continue
+        }
+        let ir.Call(call: call) = b.insts[k] else {
+            continue
+        }
+        let row = b.calls[int.widen(call.id)]
+        if let Some((take name, take args)) = half_matched(b, def, row) {
+            ir.push(mut edits, (k, take name, take args))
+        }
+    }
+    if list.is_empty(edits) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    for (k, name, args) in edits {
+        let ir.Call(call: call) = b.insts[k] else {
+            continue
+        }
+        let row = b.calls[int.widen(call.id)]
+        let result = b.pool[int.widen(row.results.start)]
+        let callee = intrinsic_name(mut w, ir.cat2(machine.PACK_PREFIX, name))
+        let replacement = pk_call(mut w, callee, args, result)
+        w.insts[k] = replacement
+    }
+    pk_unused(mut w)
+    Some(take w)
 }
