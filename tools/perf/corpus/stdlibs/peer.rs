@@ -20,6 +20,20 @@ fn rounded(x: f64) -> u64 {
     (x * 1073741824.0).round() as i64 as u64
 }
 
+fn fingerprint<T: Copy + Into<u64>>(xs: &[T]) -> u64 {
+    xs.iter()
+        .fold(xs.len() as u64, |h, &x| h.rotate_left(9) ^ x.into())
+}
+
+fn text_hash(s: &str) -> u64 {
+    fingerprint(s.as_bytes())
+}
+
+fn strings_hash(xs: &[String]) -> u64 {
+    xs.iter()
+        .fold(xs.len() as u64, |h, x| h.rotate_left(9) ^ text_hash(x))
+}
+
 fn leading_zeros_u8(reps: usize) -> (u128, usize, u64) {
     let xs: Vec<_> = words(4128).into_iter().map(|x| x as u8).collect();
     let mut sum = 17u64;
@@ -1610,111 +1624,1988 @@ fn sub_borrow_chain(reps: usize) -> (u128, usize, u64) {
     (start.elapsed().as_nanos(), reps * 4096, sum)
 }
 
+fn reverse_u8(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed as u8
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.reverse();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_random_u8(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u8> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 127) as u8
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_none_u8(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i & 1) as u8
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_all_u8(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0) as u8
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_whole_u8(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0 | 82) as u8
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x == 82);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_whole_u8_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(32)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0 | 82) as u8
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x == 82);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn retain_even_u8(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i as u64 + (seed & 0)) as u8
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x & 1 == 0);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_even_u8_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(32)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i as u64 + (seed & 0)) as u8
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x & 1 == 0);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn reverse_u16(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u16> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed as u16
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.reverse();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_random_u16(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u16> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 127) as u16
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_none_u16(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u16> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i & 1) as u16
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_all_u16(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u16> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0) as u16
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_whole_u16(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u16> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0 | 82) as u16
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x == 82);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_whole_u16_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u16> = words(32)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0 | 82) as u16
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x == 82);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn retain_even_u16(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u16> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i as u64 + (seed & 0)) as u16
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x & 1 == 0);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_even_u16_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u16> = words(32)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i as u64 + (seed & 0)) as u16
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x & 1 == 0);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn reverse_u32(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u32> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed as u32
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.reverse();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_random_u32(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u32> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 127) as u32
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_none_u32(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u32> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i & 1) as u32
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_all_u32(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u32> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0) as u32
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_whole_u32(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u32> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0 | 82) as u32
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x == 82);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_whole_u32_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u32> = words(32)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0 | 82) as u32
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x == 82);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn retain_even_u32(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u32> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i as u64 + (seed & 0)) as u32
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x & 1 == 0);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_even_u32_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u32> = words(32)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i as u64 + (seed & 0)) as u32
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x & 1 == 0);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn retain_none_u32(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u32> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0 | 82) as u32
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x != 82);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_quarter_u32(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u32> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i as u64 + (seed & 0)) as u32
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x >= 1024);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn reverse_u64(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed as u64
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.reverse();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_random_u64(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 127) as u64
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_none_u64(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i & 1) as u64
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn dedup_all_u64(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0) as u64
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_whole_u64(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0 | 82) as u64
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x == 82);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_whole_u64_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(32)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (seed & 0 | 82) as u64
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x == 82);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn retain_even_u64(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i as u64 + (seed & 0)) as u64
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x & 1 == 0);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn retain_even_u64_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(32)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            (i as u64 + (seed & 0)) as u64
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.retain(|&x| x & 1 == 0);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn dedup_random_str_short(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<String> = words(1024)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{:010x}", seed & 31)
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn dedup_none_str_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<String> = words(1024)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{:010x}", i & 1)
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn dedup_all_str_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<String> = words(1024)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{:010x}", seed & 0)
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn dedup_random_str_medium(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<String> = words(1024)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{:064x}", seed & 31)
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn dedup_none_str_medium(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<String> = words(1024)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{:064x}", i & 1)
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn dedup_all_str_medium(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<String> = words(1024)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{:064x}", seed & 0)
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn dedup_random_str_long(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<String> = words(256)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{:01024x}", seed & 31)
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 256, digest)
+}
+
+fn dedup_none_str_long(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<String> = words(256)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{:01024x}", i & 1)
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 256, digest)
+}
+
+fn dedup_all_str_long(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<String> = words(256)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{:01024x}", seed & 0)
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.dedup();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 256, digest)
+}
+
+fn stable_sort_ascending(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn stable_sort_ascending_short(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(24)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 24, digest)
+}
+
+fn stable_sort_descending(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    src.reverse();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn stable_sort_descending_short(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(24)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    src.reverse();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 24, digest)
+}
+
+fn stable_sort_mostly_ascending(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    for j in 0..32 {
+        src.swap(j * 97, 4095 - j * 31);
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn stable_sort_mostly_descending(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    src.reverse();
+    for j in 0..32 {
+        src.swap(j * 97, 4095 - j * 31);
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn stable_sort_random(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn stable_sort_random_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(24)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 24, digest)
+}
+
+fn stable_sort_strings(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<String> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{seed:016x}")
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn sort_ascending(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn sort_ascending_short(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(24)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 24, digest)
+}
+
+fn sort_descending(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    src.reverse();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn sort_descending_short(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(24)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    src.reverse();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 24, digest)
+}
+
+fn sort_mostly_ascending(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    for j in 0..32 {
+        src.swap(j * 97, 4095 - j * 31);
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn sort_mostly_descending(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+    src.sort_unstable();
+    src.reverse();
+    for j in 0..32 {
+        src.swap(j * 97, 4095 - j * 31);
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn sort_random(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn sort_random_short(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(24)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 24, digest)
+}
+
+fn sort_strings(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<String> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{seed:016x}")
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn sort_mod8(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed & 7
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn sort_strings_ordered(reps: usize) -> (u128, usize, u64) {
+    let mut src: Vec<String> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            format!("{seed:016x}")
+        })
+        .collect();
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.sort_unstable();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(strings_hash(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn copy_words(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let xs = black_box(&src).clone();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn fill_words(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let xs = vec![black_box(src[0]); 4096];
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_words(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut xs = src.clone();
+        xs.extend_from_slice(black_box(&src));
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn range_words(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let at = black_box(src[0] & 15);
+        let xs: Vec<_> = (at..at + 4096).collect();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn copy_into_words(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u64> = words(4096)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = vec![0u64; 4096];
+        let start = Instant::now();
+        xs.copy_from_slice(black_box(&src));
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn fill_bytes(reps: usize) -> (u128, usize, u64) {
+    let src: Vec<u8> = words(1024)
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let _ = (i, seed);
+            seed as u8
+        })
+        .collect();
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut xs = black_box(src.clone());
+        let start = Instant::now();
+        xs.fill(0);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn sorted_words(reps: usize) -> (u128, usize, u64) {
+    let mut src = words(4096);
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let yes = black_box(&src).is_sorted();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(yes)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn contains_tail(reps: usize) -> (u128, usize, u64) {
+    let mut src = words(4096);
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let yes = black_box(&src).contains(&src[4095]);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(yes)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn starts_words(reps: usize) -> (u128, usize, u64) {
+    let mut src = words(4096);
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let pat = src.clone();
+        let start = Instant::now();
+        let yes = black_box(&src).starts_with(&pat);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(yes)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn ends_words(reps: usize) -> (u128, usize, u64) {
+    let mut src = words(4096);
+    src.sort_unstable();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let pat = src.clone();
+        let start = Instant::now();
+        let yes = black_box(&src).ends_with(&pat);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(yes)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn binary_search_random(reps: usize) -> (u128, usize, u64) {
+    let mut xs = words(8192);
+    xs.sort_unstable();
+    let queries = words(4128);
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&queries[at..at + 4096]) {
+            sum = sum.wrapping_add(match xs.binary_search(&x) {
+                Ok(_) => 1,
+                Err(i) => i as u64 + 2,
+            });
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn binary_search_dups(reps: usize) -> (u128, usize, u64) {
+    let mut xs = words(8192);
+    for v in &mut xs {
+        *v &= 1023;
+    }
+    xs.sort_unstable();
+    let mut queries = words(4128);
+    for v in &mut queries {
+        *v = xs[*v as usize & 8191];
+    }
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&queries[at..at + 4096]) {
+            sum = sum.wrapping_add(match xs.binary_search(&x) {
+                Ok(_) => 1,
+                Err(i) => i as u64 + 2,
+            });
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn binary_search_worst(reps: usize) -> (u128, usize, u64) {
+    let mut xs = words(8192);
+    xs.sort_unstable();
+    let mut queries = words(4128);
+    for v in &mut queries {
+        *v = xs[8191];
+    }
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&queries[at..at + 4096]) {
+            sum = sum.wrapping_add(match xs.binary_search(&x) {
+                Ok(_) => 1,
+                Err(i) => i as u64 + 2,
+            });
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
 const KERNELS: &[(&str, usize)] = &[
-    ("leading_zeros_u8", 1341),
-    ("leading_zeros_u16", 1356),
-    ("leading_zeros_u32", 1589),
-    ("leading_zeros_u64", 2114),
-    ("trailing_zeros_u8", 1327),
-    ("trailing_zeros_u16", 1314),
+    ("leading_zeros_u8", 1350),
+    ("leading_zeros_u16", 1338),
+    ("leading_zeros_u32", 1489),
+    ("leading_zeros_u64", 2166),
+    ("trailing_zeros_u8", 1324),
+    ("trailing_zeros_u16", 1307),
     ("trailing_zeros_u32", 1313),
-    ("trailing_zeros_u64", 1429),
-    ("count_ones_u8", 2096),
-    ("count_ones_u16", 1865),
-    ("count_ones_u32", 2099),
-    ("count_ones_u64", 2121),
-    ("reverse_bits_u8", 495),
+    ("trailing_zeros_u64", 1443),
+    ("count_ones_u8", 1938),
+    ("count_ones_u16", 1746),
+    ("count_ones_u32", 1955),
+    ("count_ones_u64", 2096),
+    ("reverse_bits_u8", 487),
     ("reverse_bits_u16", 406),
-    ("reverse_bits_u32", 432),
-    ("reverse_bits_u64", 426),
-    ("swap_bytes_u16", 2110),
-    ("swap_bytes_u32", 2142),
-    ("swap_bytes_u64", 2142),
-    ("rotate_left_u8", 1177),
-    ("rotate_left_u16", 1177),
-    ("rotate_left_u32", 2121),
-    ("rotate_left_u64", 1440),
-    ("add_carry_u64", 646),
+    ("reverse_bits_u32", 425),
+    ("reverse_bits_u64", 429),
+    ("swap_bytes_u16", 2180),
+    ("swap_bytes_u32", 2184),
+    ("swap_bytes_u64", 2176),
+    ("rotate_left_u8", 1191),
+    ("rotate_left_u16", 1191),
+    ("rotate_left_u32", 2170),
+    ("rotate_left_u64", 1432),
+    ("add_carry_u64", 629),
     ("sub_borrow_u64", 643),
-    ("mul_wide", 1064),
+    ("mul_wide", 1068),
     ("div_wide", 4),
-    ("abs_f64", 852),
-    ("abs_f32", 760),
-    ("acos_f64", 57),
-    ("acosh_f64", 32),
-    ("asin_f64", 68),
-    ("asinh_f64", 32),
-    ("atan_f64", 59),
-    ("atan2_f64", 22),
-    ("atanh_f64", 36),
-    ("cbrt_f64", 36),
-    ("ceil_f64", 1325),
-    ("ceil_f32", 908),
-    ("copysign_f64", 723),
-    ("cos_f64", 81),
-    ("cosh_f64", 52),
-    ("expm1_f64", 43),
-    ("mul_add_f64", 1465),
-    ("mul_add_f32", 1133),
-    ("floor_f64", 1295),
-    ("floor_f32", 906),
-    ("hypot_f64", 29),
-    ("log10_f64", 63),
-    ("log1p_f64", 59),
-    ("max_f64", 374),
-    ("min_f64", 192),
-    ("nextafter_f64", 347),
-    ("round_f64", 946),
-    ("round_f32", 732),
-    ("round_even_f64", 1305),
-    ("round_even_f32", 904),
-    ("sin_f64", 75),
-    ("sin_cos_f64", 49),
-    ("sinh_f64", 42),
-    ("tan_f64", 32),
-    ("tanh_f64", 32),
-    ("trunc_f64", 1299),
-    ("trunc_f32", 904),
-    ("is_sign_negative_f64", 1268),
-    ("to_bits64", 8627),
-    ("to_bits32", 2009),
-    ("from_bits64", 1077),
-    ("from_bits32", 995),
-    ("sqrt_f64", 360),
-    ("isqrt_u8", 174),
-    ("ilog10_u8", 652),
-    ("ilog_u8", 171),
-    ("isqrt_u16", 154),
-    ("ilog10_u16", 642),
-    ("ilog_u16", 58),
-    ("isqrt_u32", 87),
-    ("ilog10_u32", 646),
-    ("ilog_u32", 21),
-    ("isqrt_u64", 44),
-    ("ilog10_u64", 313),
-    ("ilog_u64", 7),
+    ("abs_f64", 710),
+    ("abs_f32", 635),
+    ("acos_f64", 43),
+    ("acosh_f64", 27),
+    ("asin_f64", 69),
+    ("asinh_f64", 26),
+    ("atan_f64", 46),
+    ("atan2_f64", 18),
+    ("atanh_f64", 29),
+    ("cbrt_f64", 25),
+    ("ceil_f64", 1060),
+    ("ceil_f32", 792),
+    ("copysign_f64", 614),
+    ("cos_f64", 59),
+    ("cosh_f64", 41),
+    ("expm1_f64", 36),
+    ("mul_add_f64", 1203),
+    ("mul_add_f32", 962),
+    ("floor_f64", 1021),
+    ("floor_f32", 797),
+    ("hypot_f64", 21),
+    ("log10_f64", 42),
+    ("log1p_f64", 47),
+    ("max_f64", 371),
+    ("min_f64", 402),
+    ("nextafter_f64", 291),
+    ("round_f64", 656),
+    ("round_f32", 560),
+    ("round_even_f64", 1033),
+    ("round_even_f32", 789),
+    ("sin_f64", 55),
+    ("sin_cos_f64", 38),
+    ("sinh_f64", 32),
+    ("tan_f64", 23),
+    ("tanh_f64", 27),
+    ("trunc_f64", 1051),
+    ("trunc_f32", 784),
+    ("is_sign_negative_f64", 1023),
+    ("to_bits64", 7582),
+    ("to_bits32", 2280),
+    ("from_bits64", 1079),
+    ("from_bits32", 1019),
+    ("sqrt_f64", 359),
+    ("isqrt_u8", 155),
+    ("ilog10_u8", 615),
+    ("ilog_u8", 173),
+    ("isqrt_u16", 153),
+    ("ilog10_u16", 611),
+    ("ilog_u16", 52),
+    ("isqrt_u32", 83),
+    ("ilog10_u32", 605),
+    ("ilog_u32", 13),
+    ("isqrt_u64", 42),
+    ("ilog10_u64", 286),
+    ("ilog_u64", 3),
     ("parse_u64_base2", 10),
     ("parse_u64_base16", 12),
-    ("parse_u64_base36", 15),
+    ("parse_u64_base36", 16),
     ("parse_i64_base2", 7),
     ("parse_i64_base16", 9),
     ("parse_i64_base36", 13),
-    ("nextafter_f32", 800),
+    ("nextafter_f32", 353),
     ("fmod", 70),
-    ("modf", 70),
-    ("ilogb", 70),
-    ("ldexp", 70),
-    ("frexp", 70),
-    ("sqrt_chain_f32", 300),
-    ("sqrt_chain_f64", 300),
-    ("parse_u8", 20),
-    ("parse_i8", 20),
-    ("parse_u16", 20),
-    ("parse_i16", 20),
-    ("parse_u32", 20),
-    ("parse_i32", 20),
-    ("add_carry_chain", 800),
-    ("sub_borrow_chain", 800),
+    ("modf", 223),
+    ("ilogb", 948),
+    ("ldexp", 325),
+    ("frexp", 367),
+    ("sqrt_chain_f32", 167),
+    ("sqrt_chain_f64", 125),
+    ("parse_u8", 94),
+    ("parse_i8", 64),
+    ("parse_u16", 81),
+    ("parse_i16", 61),
+    ("parse_u32", 98),
+    ("parse_i32", 63),
+    ("add_carry_chain", 618),
+    ("sub_borrow_chain", 607),
+    ("reverse_u8", 100),
+    ("dedup_random_u8", 100),
+    ("dedup_none_u8", 100),
+    ("dedup_all_u8", 100),
+    ("retain_whole_u8", 100),
+    ("retain_whole_u8_short", 1000),
+    ("retain_even_u8", 100),
+    ("retain_even_u8_short", 1000),
+    ("reverse_u16", 100),
+    ("dedup_random_u16", 100),
+    ("dedup_none_u16", 100),
+    ("dedup_all_u16", 100),
+    ("retain_whole_u16", 100),
+    ("retain_whole_u16_short", 1000),
+    ("retain_even_u16", 100),
+    ("retain_even_u16_short", 1000),
+    ("reverse_u32", 100),
+    ("dedup_random_u32", 100),
+    ("dedup_none_u32", 100),
+    ("dedup_all_u32", 100),
+    ("retain_whole_u32", 100),
+    ("retain_whole_u32_short", 1000),
+    ("retain_even_u32", 100),
+    ("retain_even_u32_short", 1000),
+    ("retain_none_u32", 100),
+    ("retain_quarter_u32", 100),
+    ("reverse_u64", 100),
+    ("dedup_random_u64", 100),
+    ("dedup_none_u64", 100),
+    ("dedup_all_u64", 100),
+    ("retain_whole_u64", 100),
+    ("retain_whole_u64_short", 1000),
+    ("retain_even_u64", 100),
+    ("retain_even_u64_short", 1000),
+    ("dedup_random_str_short", 100),
+    ("dedup_none_str_short", 100),
+    ("dedup_all_str_short", 100),
+    ("dedup_random_str_medium", 100),
+    ("dedup_none_str_medium", 100),
+    ("dedup_all_str_medium", 100),
+    ("dedup_random_str_long", 100),
+    ("dedup_none_str_long", 100),
+    ("dedup_all_str_long", 100),
+    ("stable_sort_ascending", 100),
+    ("stable_sort_ascending_short", 1000),
+    ("stable_sort_descending", 100),
+    ("stable_sort_descending_short", 1000),
+    ("stable_sort_mostly_ascending", 100),
+    ("stable_sort_mostly_descending", 100),
+    ("stable_sort_random", 100),
+    ("stable_sort_random_short", 1000),
+    ("stable_sort_strings", 100),
+    ("sort_ascending", 100),
+    ("sort_ascending_short", 1000),
+    ("sort_descending", 100),
+    ("sort_descending_short", 1000),
+    ("sort_mostly_ascending", 100),
+    ("sort_mostly_descending", 100),
+    ("sort_random", 100),
+    ("sort_random_short", 1000),
+    ("sort_strings", 100),
+    ("sort_mod8", 100),
+    ("sort_strings_ordered", 100),
+    ("copy_words", 100),
+    ("fill_words", 100),
+    ("append_words", 100),
+    ("range_words", 100),
+    ("copy_into_words", 100),
+    ("fill_bytes", 100),
+    ("sorted_words", 30),
+    ("contains_tail", 30),
+    ("starts_words", 30),
+    ("ends_words", 30),
+    ("binary_search_random", 20),
+    ("binary_search_dups", 20),
+    ("binary_search_worst", 20),
 ];
 
 fn main() {
@@ -1837,6 +3728,82 @@ fn main() {
         "parse_i32" => parse_i32(reps),
         "add_carry_chain" => add_carry_chain(reps),
         "sub_borrow_chain" => sub_borrow_chain(reps),
+        "reverse_u8" => reverse_u8(reps),
+        "dedup_random_u8" => dedup_random_u8(reps),
+        "dedup_none_u8" => dedup_none_u8(reps),
+        "dedup_all_u8" => dedup_all_u8(reps),
+        "retain_whole_u8" => retain_whole_u8(reps),
+        "retain_whole_u8_short" => retain_whole_u8_short(reps),
+        "retain_even_u8" => retain_even_u8(reps),
+        "retain_even_u8_short" => retain_even_u8_short(reps),
+        "reverse_u16" => reverse_u16(reps),
+        "dedup_random_u16" => dedup_random_u16(reps),
+        "dedup_none_u16" => dedup_none_u16(reps),
+        "dedup_all_u16" => dedup_all_u16(reps),
+        "retain_whole_u16" => retain_whole_u16(reps),
+        "retain_whole_u16_short" => retain_whole_u16_short(reps),
+        "retain_even_u16" => retain_even_u16(reps),
+        "retain_even_u16_short" => retain_even_u16_short(reps),
+        "reverse_u32" => reverse_u32(reps),
+        "dedup_random_u32" => dedup_random_u32(reps),
+        "dedup_none_u32" => dedup_none_u32(reps),
+        "dedup_all_u32" => dedup_all_u32(reps),
+        "retain_whole_u32" => retain_whole_u32(reps),
+        "retain_whole_u32_short" => retain_whole_u32_short(reps),
+        "retain_even_u32" => retain_even_u32(reps),
+        "retain_even_u32_short" => retain_even_u32_short(reps),
+        "retain_none_u32" => retain_none_u32(reps),
+        "retain_quarter_u32" => retain_quarter_u32(reps),
+        "reverse_u64" => reverse_u64(reps),
+        "dedup_random_u64" => dedup_random_u64(reps),
+        "dedup_none_u64" => dedup_none_u64(reps),
+        "dedup_all_u64" => dedup_all_u64(reps),
+        "retain_whole_u64" => retain_whole_u64(reps),
+        "retain_whole_u64_short" => retain_whole_u64_short(reps),
+        "retain_even_u64" => retain_even_u64(reps),
+        "retain_even_u64_short" => retain_even_u64_short(reps),
+        "dedup_random_str_short" => dedup_random_str_short(reps),
+        "dedup_none_str_short" => dedup_none_str_short(reps),
+        "dedup_all_str_short" => dedup_all_str_short(reps),
+        "dedup_random_str_medium" => dedup_random_str_medium(reps),
+        "dedup_none_str_medium" => dedup_none_str_medium(reps),
+        "dedup_all_str_medium" => dedup_all_str_medium(reps),
+        "dedup_random_str_long" => dedup_random_str_long(reps),
+        "dedup_none_str_long" => dedup_none_str_long(reps),
+        "dedup_all_str_long" => dedup_all_str_long(reps),
+        "stable_sort_ascending" => stable_sort_ascending(reps),
+        "stable_sort_ascending_short" => stable_sort_ascending_short(reps),
+        "stable_sort_descending" => stable_sort_descending(reps),
+        "stable_sort_descending_short" => stable_sort_descending_short(reps),
+        "stable_sort_mostly_ascending" => stable_sort_mostly_ascending(reps),
+        "stable_sort_mostly_descending" => stable_sort_mostly_descending(reps),
+        "stable_sort_random" => stable_sort_random(reps),
+        "stable_sort_random_short" => stable_sort_random_short(reps),
+        "stable_sort_strings" => stable_sort_strings(reps),
+        "sort_ascending" => sort_ascending(reps),
+        "sort_ascending_short" => sort_ascending_short(reps),
+        "sort_descending" => sort_descending(reps),
+        "sort_descending_short" => sort_descending_short(reps),
+        "sort_mostly_ascending" => sort_mostly_ascending(reps),
+        "sort_mostly_descending" => sort_mostly_descending(reps),
+        "sort_random" => sort_random(reps),
+        "sort_random_short" => sort_random_short(reps),
+        "sort_strings" => sort_strings(reps),
+        "sort_mod8" => sort_mod8(reps),
+        "sort_strings_ordered" => sort_strings_ordered(reps),
+        "copy_words" => copy_words(reps),
+        "fill_words" => fill_words(reps),
+        "append_words" => append_words(reps),
+        "range_words" => range_words(reps),
+        "copy_into_words" => copy_into_words(reps),
+        "fill_bytes" => fill_bytes(reps),
+        "sorted_words" => sorted_words(reps),
+        "contains_tail" => contains_tail(reps),
+        "starts_words" => starts_words(reps),
+        "ends_words" => ends_words(reps),
+        "binary_search_random" => binary_search_random(reps),
+        "binary_search_dups" => binary_search_dups(reps),
+        "binary_search_worst" => binary_search_worst(reps),
         _ => std::process::exit(2),
     };
     println!("{name}\t{}\t{digest:016x}", ns * 1000 / units as u128);
