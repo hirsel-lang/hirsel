@@ -34,6 +34,31 @@ fn strings_hash(xs: &[String]) -> u64 {
         .fold(xs.len() as u64, |h, x| h.rotate_left(9) ^ text_hash(x))
 }
 
+fn sample_text(width: usize, n: usize) -> String {
+    words(n)
+        .into_iter()
+        .map(|x| {
+            let v = (x & 15) as u32;
+            let code = match width {
+                1 => 65 + v,
+                2 => 1040 + v,
+                3 => 12354 + v,
+                4 => 128512 + v,
+                _ if x & 7 == 0 => 32,
+                _ if x & 15 == 3 => 1040 + v,
+                _ => 65 + v,
+            };
+            char::from_u32(code).unwrap()
+        })
+        .collect()
+}
+
+fn parts_hash(parts: &[&str]) -> u64 {
+    parts
+        .iter()
+        .fold(parts.len() as u64, |h, x| h.rotate_left(9) ^ text_hash(x))
+}
+
 fn leading_zeros_u8(reps: usize) -> (u128, usize, u64) {
     let xs: Vec<_> = words(4128).into_iter().map(|x| x as u8).collect();
     let mut sum = 17u64;
@@ -3425,6 +3450,996 @@ fn binary_search_worst(reps: usize) -> (u128, usize, u64) {
     (start.elapsed().as_nanos(), reps * 4096, sum)
 }
 
+fn count_ascii_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 16);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 16, digest)
+}
+
+fn validate_ascii_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 16);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = std::str::from_utf8(black_box(src.as_bytes())).is_ok();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 16, digest)
+}
+
+fn count_ascii(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn validate_ascii(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = std::str::from_utf8(black_box(src.as_bytes())).is_ok();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn count_cyrillic_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(2, 16);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 16, digest)
+}
+
+fn count_cyrillic(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(2, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn count_kana_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(3, 16);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 16, digest)
+}
+
+fn validate_kana_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(3, 16);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = std::str::from_utf8(black_box(src.as_bytes())).is_ok();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 16, digest)
+}
+
+fn count_kana(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(3, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn validate_kana(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(3, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = std::str::from_utf8(black_box(src.as_bytes())).is_ok();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn count_emoji_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(4, 16);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 16, digest)
+}
+
+fn count_emoji(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(4, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn validate_emoji(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(4, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = std::str::from_utf8(black_box(src.as_bytes())).is_ok();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn count_mixed_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 16);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 16, digest)
+}
+
+fn count_mixed(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).chars().count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn validate_mixed(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = std::str::from_utf8(black_box(src.as_bytes())).is_ok();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn ascii_upper(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = src.clone();
+        let start = Instant::now();
+        out.make_ascii_uppercase();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn unicode_upper(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(2, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).to_uppercase();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn char_ascii_upper(reps: usize) -> (u128, usize, u64) {
+    let xs: Vec<_> = words(4128)
+        .into_iter()
+        .map(|x| (x as u8 & 127) as char)
+        .collect();
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(x.to_ascii_uppercase() as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn ascii_lower(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = src.clone();
+        let start = Instant::now();
+        out.make_ascii_lowercase();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn unicode_lower(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).to_lowercase();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn char_ascii_lower(reps: usize) -> (u128, usize, u64) {
+    let xs: Vec<_> = words(4128)
+        .into_iter()
+        .map(|x| (x as u8 & 127) as char)
+        .collect();
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(x.to_ascii_lowercase() as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn digit_2(reps: usize) -> (u128, usize, u64) {
+    let xs: Vec<_> = words(4128)
+        .into_iter()
+        .map(|x| (48 + (x as u8 & 63)) as char)
+        .collect();
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(x.to_digit(2).unwrap_or(99) as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn digit_10(reps: usize) -> (u128, usize, u64) {
+    let xs: Vec<_> = words(4128)
+        .into_iter()
+        .map(|x| (48 + (x as u8 & 63)) as char)
+        .collect();
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(x.to_digit(10).unwrap_or(99) as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn digit_16(reps: usize) -> (u128, usize, u64) {
+    let xs: Vec<_> = words(4128)
+        .into_iter()
+        .map(|x| (48 + (x as u8 & 63)) as char)
+        .collect();
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(x.to_digit(16).unwrap_or(99) as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn digit_36(reps: usize) -> (u128, usize, u64) {
+    let xs: Vec<_> = words(4128)
+        .into_iter()
+        .map(|x| (48 + (x as u8 & 63)) as char)
+        .collect();
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(x.to_digit(36).unwrap_or(99) as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn digit_variable(reps: usize) -> (u128, usize, u64) {
+    let xs: Vec<_> = words(4128)
+        .into_iter()
+        .map(|x| (48 + (x as u8 & 63)) as char)
+        .collect();
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(x.to_digit(2 + (r % 35) as u32).unwrap_or(99) as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn is_ascii_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 32);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src.as_bytes()[0..]).is_ascii();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn starts_with_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 32);
+    let pat = &src[..src.floor_char_boundary(3)];
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).starts_with(pat);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 1, digest)
+}
+
+fn ends_with_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 32);
+    let pat = &src[..src.floor_char_boundary(3)];
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).ends_with(pat);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 1, digest)
+}
+
+fn split_space_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 32);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out: Vec<_> = black_box(&src).split(" ").collect();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(parts_hash(black_box(&out)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn split_pair_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 32);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out: Vec<_> = black_box(&src).split("AB").collect();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(parts_hash(black_box(&out)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn fields_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 32);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out: Vec<_> = black_box(&src).split_whitespace().collect();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(parts_hash(black_box(&out)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn eq_ascii_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 32);
+    let other = src.to_ascii_lowercase();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).eq_ignore_ascii_case(&other);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn lower_text_short(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 32);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).to_lowercase();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn is_ascii(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src.as_bytes()[0..]).is_ascii();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn is_ascii_offset(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src.as_bytes()[1..]).is_ascii();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn starts_with(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+    let pat = &src[..src.floor_char_boundary(3)];
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).starts_with(pat);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 1, digest)
+}
+
+fn ends_with(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+    let pat = &src[..src.floor_char_boundary(3)];
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).ends_with(pat);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 1, digest)
+}
+
+fn split_space(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out: Vec<_> = black_box(&src).split(" ").collect();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(parts_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn split_pair(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out: Vec<_> = black_box(&src).split("AB").collect();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(parts_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn fields(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out: Vec<_> = black_box(&src).split_whitespace().collect();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(parts_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn eq_ascii(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+    let other = src.to_ascii_lowercase();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).eq_ignore_ascii_case(&other);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn trim_space(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+    let s = format!("    {src}    ");
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&s).trim();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1, digest)
+}
+
+fn repeat_text(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 32);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).repeat(128);
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn replace_text(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).replace("A", "xyz");
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn clone_text(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&src).clone();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn join_text(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 32);
+    let parts = vec![src; 128];
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(&parts).join(",");
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn repair_invalid(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+    let mut raw = src.into_bytes();
+    for i in 0..128 {
+        raw[i * 31] = 255;
+    }
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = String::from_utf8_lossy(black_box(&raw)).into_owned();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn repair_ascii(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+    let raw = src.as_bytes();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = String::from_utf8_lossy(black_box(&raw)).into_owned();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn repair_mixed(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(3, 4096);
+    let raw = src.as_bytes();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = String::from_utf8_lossy(black_box(&raw)).into_owned();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_ascii(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+    let chars: Vec<_> = src.chars().collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for &c in black_box(&chars) {
+            out.push(c);
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn decode_ascii(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out: u64 = black_box(&src).chars().map(u64::from).sum();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_latin(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(2, 4096);
+    let chars: Vec<_> = src.chars().collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for &c in black_box(&chars) {
+            out.push(c);
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_kana(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(3, 4096);
+    let chars: Vec<_> = src.chars().collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for &c in black_box(&chars) {
+            out.push(c);
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn decode_kana(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(3, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out: u64 = black_box(&src).chars().map(u64::from).sum();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_max(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(4, 4096);
+    let chars: Vec<_> = src.chars().collect();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for &c in black_box(&chars) {
+            out.push(c);
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn count_byte(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(0, 4096);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(src.as_bytes())
+            .iter()
+            .filter(|&&b| b == b'A')
+            .count();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(out) as u64);
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn compare_offset(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+    let a = &src.as_bytes()[1..];
+    let b = a.to_vec();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(a).cmp(&b).is_eq();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn equal_offset(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+    let a = &src.as_bytes()[1..];
+    let b = a.to_vec();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(a) == b;
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn compare_bytes(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+    let a = &src.as_bytes()[0..];
+    let b = a.to_vec();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(a).cmp(&b).is_eq();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn equal_bytes(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 4096);
+    let a = &src.as_bytes()[0..];
+    let b = a.to_vec();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = black_box(a) == b;
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(u64::from(black_box(out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
 const KERNELS: &[(&str, usize)] = &[
     ("leading_zeros_u8", 1350),
     ("leading_zeros_u16", 1338),
@@ -3606,6 +4621,68 @@ const KERNELS: &[(&str, usize)] = &[
     ("binary_search_random", 20),
     ("binary_search_dups", 20),
     ("binary_search_worst", 20),
+    ("count_ascii_short", 5000),
+    ("validate_ascii_short", 5000),
+    ("count_ascii", 400),
+    ("validate_ascii", 400),
+    ("count_cyrillic_short", 5000),
+    ("count_cyrillic", 400),
+    ("count_kana_short", 5000),
+    ("validate_kana_short", 5000),
+    ("count_kana", 400),
+    ("validate_kana", 400),
+    ("count_emoji_short", 5000),
+    ("count_emoji", 400),
+    ("validate_emoji", 400),
+    ("count_mixed_short", 5000),
+    ("count_mixed", 400),
+    ("validate_mixed", 400),
+    ("ascii_upper", 400),
+    ("unicode_upper", 400),
+    ("char_ascii_upper", 800),
+    ("ascii_lower", 400),
+    ("unicode_lower", 400),
+    ("char_ascii_lower", 800),
+    ("digit_2", 800),
+    ("digit_10", 800),
+    ("digit_16", 800),
+    ("digit_36", 800),
+    ("digit_variable", 800),
+    ("is_ascii_short", 5000),
+    ("starts_with_short", 5000),
+    ("ends_with_short", 5000),
+    ("split_space_short", 5000),
+    ("split_pair_short", 5000),
+    ("fields_short", 5000),
+    ("eq_ascii_short", 5000),
+    ("lower_text_short", 5000),
+    ("is_ascii", 400),
+    ("is_ascii_offset", 400),
+    ("starts_with", 400),
+    ("ends_with", 400),
+    ("split_space", 400),
+    ("split_pair", 400),
+    ("fields", 400),
+    ("eq_ascii", 400),
+    ("trim_space", 400),
+    ("repeat_text", 5000),
+    ("replace_text", 400),
+    ("clone_text", 400),
+    ("join_text", 5000),
+    ("repair_invalid", 400),
+    ("repair_ascii", 400),
+    ("repair_mixed", 400),
+    ("append_ascii", 400),
+    ("decode_ascii", 400),
+    ("append_latin", 400),
+    ("append_kana", 400),
+    ("decode_kana", 400),
+    ("append_max", 400),
+    ("count_byte", 400),
+    ("compare_offset", 400),
+    ("equal_offset", 400),
+    ("compare_bytes", 400),
+    ("equal_bytes", 400),
 ];
 
 fn main() {
@@ -3804,6 +4881,68 @@ fn main() {
         "binary_search_random" => binary_search_random(reps),
         "binary_search_dups" => binary_search_dups(reps),
         "binary_search_worst" => binary_search_worst(reps),
+        "count_ascii_short" => count_ascii_short(reps),
+        "validate_ascii_short" => validate_ascii_short(reps),
+        "count_ascii" => count_ascii(reps),
+        "validate_ascii" => validate_ascii(reps),
+        "count_cyrillic_short" => count_cyrillic_short(reps),
+        "count_cyrillic" => count_cyrillic(reps),
+        "count_kana_short" => count_kana_short(reps),
+        "validate_kana_short" => validate_kana_short(reps),
+        "count_kana" => count_kana(reps),
+        "validate_kana" => validate_kana(reps),
+        "count_emoji_short" => count_emoji_short(reps),
+        "count_emoji" => count_emoji(reps),
+        "validate_emoji" => validate_emoji(reps),
+        "count_mixed_short" => count_mixed_short(reps),
+        "count_mixed" => count_mixed(reps),
+        "validate_mixed" => validate_mixed(reps),
+        "ascii_upper" => ascii_upper(reps),
+        "unicode_upper" => unicode_upper(reps),
+        "char_ascii_upper" => char_ascii_upper(reps),
+        "ascii_lower" => ascii_lower(reps),
+        "unicode_lower" => unicode_lower(reps),
+        "char_ascii_lower" => char_ascii_lower(reps),
+        "digit_2" => digit_2(reps),
+        "digit_10" => digit_10(reps),
+        "digit_16" => digit_16(reps),
+        "digit_36" => digit_36(reps),
+        "digit_variable" => digit_variable(reps),
+        "is_ascii_short" => is_ascii_short(reps),
+        "starts_with_short" => starts_with_short(reps),
+        "ends_with_short" => ends_with_short(reps),
+        "split_space_short" => split_space_short(reps),
+        "split_pair_short" => split_pair_short(reps),
+        "fields_short" => fields_short(reps),
+        "eq_ascii_short" => eq_ascii_short(reps),
+        "lower_text_short" => lower_text_short(reps),
+        "is_ascii" => is_ascii(reps),
+        "is_ascii_offset" => is_ascii_offset(reps),
+        "starts_with" => starts_with(reps),
+        "ends_with" => ends_with(reps),
+        "split_space" => split_space(reps),
+        "split_pair" => split_pair(reps),
+        "fields" => fields(reps),
+        "eq_ascii" => eq_ascii(reps),
+        "trim_space" => trim_space(reps),
+        "repeat_text" => repeat_text(reps),
+        "replace_text" => replace_text(reps),
+        "clone_text" => clone_text(reps),
+        "join_text" => join_text(reps),
+        "repair_invalid" => repair_invalid(reps),
+        "repair_ascii" => repair_ascii(reps),
+        "repair_mixed" => repair_mixed(reps),
+        "append_ascii" => append_ascii(reps),
+        "decode_ascii" => decode_ascii(reps),
+        "append_latin" => append_latin(reps),
+        "append_kana" => append_kana(reps),
+        "decode_kana" => decode_kana(reps),
+        "append_max" => append_max(reps),
+        "count_byte" => count_byte(reps),
+        "compare_offset" => compare_offset(reps),
+        "equal_offset" => equal_offset(reps),
+        "compare_bytes" => compare_bytes(reps),
+        "equal_bytes" => equal_bytes(reps),
         _ => std::process::exit(2),
     };
     println!("{name}\t{}\t{digest:016x}", ns * 1000 / units as u128);
