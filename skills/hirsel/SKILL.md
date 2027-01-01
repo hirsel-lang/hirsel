@@ -11,13 +11,12 @@ Work from the package directory.
 
 ## Find one answer offline
 
-- Start with `hirsel explain index`. Search with `hirsel docs search ownership --json`.
-  Read one hit with `hirsel docs show guide/primer#5-views-mut-and-take`.
-  Use `hirsel docs show guide/cookbook --brief` to choose a recipe.
-  `--outline` lists headings. JSON hits include a `selector`.
-  Try `hirsel docs show list.push` or `hirsel docs show guide/std/list`.
-  See `hirsel docs show traps` for mistakes, `hirsel docs show essentials` for
-  signatures and `hirsel docs dump samples --examples` for runnable packages.
+- Start with `hirsel docs show index --brief` or `hirsel docs search borrow --limit 1`.
+  Add `--json` to search for a `selector` to pass to `hirsel docs show`.
+  Open one section with `hirsel docs show guide/primer#5-views-mut-and-take`.
+  Browse `hirsel docs show traps --outline` or `hirsel docs show cookbook --brief`.
+  Try `hirsel docs show list.push` for one signature, `hirsel docs show essentials#lists`
+  for related calls or `hirsel docs dump samples --examples` for runnable packages.
 - Before writing a helper, search installed modules and locked dependencies
   with `hirsel search json --local`. Read the exact signature with
   `hirsel inspect --std --module json --interface --filter "fn parse("`.
@@ -57,4 +56,4 @@ Work from the package directory.
    test ran. For simulation add `--sim --seed 7`. Keep the failure's repro line.
 3. Exercise the changed behavior with `hirsel run` or `hirsel dev` for a Place.
    For CPU costs, use `hirsel docs show guide/cookbook#find-the-hot-spot`.
-   Check installed flags and schemas with `hirsel help test --json`.
+   Look up one flag with `hirsel docs show command/test#exact`.
