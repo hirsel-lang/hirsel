@@ -1,0 +1,103 @@
+fn emitted_metal(e: Entry) -> Result[String, String] {
+    let c = shader.compile(e.program) ?=> |d| shader.reason_text(d.reason)
+    Ok(clone(c.metal))
+}
+
+@test
+fn lower_uses_checked_helper_identity_and_source_order() -> Result[(), String] {
+    let text =
+        #|fn sin(x: f32, gain: f32) -> f32 { x * gain }
+        #|fn host_only() -> List[u32] { [1u32] }
+        #|pub fn grade(uv: gpu.F2, gain: f32, offset: i32, mask: u32) -> gpu.F4 {
+        #|    let mut red = sin(uv.x, gain)
+        #|    if mask != 0u32 && offset < 0i32 {
+        #|        red = red + uv.y
+        #|    }
+        #|    gpu.vec4(red, uv.x, uv.y, 1.0f32)
+        #|}
+    let e = lower(text, "grade", shader.Fragment)?
+    assert(list.len(e.bindings) == 3)
+    assert(e.bindings[0].name == "gain" && e.bindings[0].kind == Real)
+    assert(e.bindings[1].name == "offset" && e.bindings[1].kind == Signed)
+    assert(e.bindings[2].name == "mask" && e.bindings[2].kind == Word)
+    let code = emitted_metal(e)?
+    assert(string.contains(code, "#pragma STDC FP_CONTRACT OFF"))
+    assert(string.contains(code, " * ") && string.contains(code, " + "))
+    assert(!string.contains(code, "sin("))
+    Ok(())
+}
+
+@test
+fn lower_keeps_lazy_reads_inside_their_guard_and_returns_inside_the_helper() -> Result[(), String] {
+    let text =
+        #|fn present(i: u32, n: u32, words: gpu.Read) -> bool {
+        #|    if i == 0u32 || gpu.local_index() == 0u32 { return false }
+        #|    i < n && gpu.load(words, i) != 0u32
+        #|}
+        #|pub fn scan(index: u32, words: gpu.Read, n: u32) {
+        #|    let kept = present(index, n, words)
+        #|    if kept && gpu.local_index() < n {
+        #|        let _ = gpu.load(words, gpu.local_index())
+        #|    }
+        #|}
+    let e = lower(text, "scan", shader.Compute(x: 8, y: 1, z: 1))?
+    let code = emitted_metal(e)?
+    let mut start = 0u64
+    for part in [
+        "while (true)",
+        "break;",
+        " < ",
+        "if (",
+        "heap.buffers[",
+        "}",
+        "break;",
+        "}",
+        "if (",
+        "heap.buffers[",
+    ] {
+        let Some(at) = string.find(code, start, part) else {
+            return Error("missing or reordered \(part) in \(code)")
+        }
+        start = at + list.len(string.as_bytes(part))
+    }
+    Ok(())
+}
+
+fn refuses_scene(text: String, path: String, why: String) -> Result[(), String] {
+    let Error(message) = lower(text, "run", shader.Compute(x: 8, y: 1, z: 1)) else {
+        return Error("unexpectedly admitted \(text)")
+    }
+    if !string.contains(message, path) || !string.contains(message, why) {
+        return Error("missing \(path) or \(why) in \(message)")
+    }
+    Ok(())
+}
+
+@test
+fn lower_refuses_unsafe_or_host_only_paths_at_their_source() -> Result[(), String] {
+    for (
+        statement,
+        why,
+    ) in [
+        ("let _ = v + 1u32", "may trap"),
+        ("let _ = v / v", "may trap"),
+        ("child(v)", "recursive call"),
+        ("let _: List[u32] = [v]", "allocation"),
+        ("fail(\"host only\")", "unsupported device call"),
+    ] {
+        let body = "fn child(v: u32) { \(statement) }\n"
+        let text = "\(body)pub fn run(i: u32) { child(i) }"
+        refuses_scene(text, "run -> child at scene byte", why)?
+    }
+    refuses_scene(
+        "pub fn run(i: u32, too_wide: u64) {}",
+        "run at scene byte",
+        "unsupported push parameter",
+    )?
+    refuses_scene(
+        "pub fn run(i: u32) { gpu.uv_out(gpu.vec2(0.0f32, 0.0f32)) }",
+        "run at scene byte",
+        "stage port",
+    )?
+    Ok(())
+}

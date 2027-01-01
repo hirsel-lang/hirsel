@@ -1,0 +1,813 @@
+//! Specialize a checked scene function into a structured shader in source evaluation order.
+
+type Scene {
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    start: u64
+}
+
+type ExprId = source.syntax.ExprId
+
+type Slot = Direct(shader.Value) | Variable(shader.Local)
+
+type Frame {
+    locals: Map[u32, Slot],
+    returning: bool,
+    destination: Option[shader.Local]
+}
+
+type Origin {
+    end: u64,
+    calls: List[u64],
+    site: ExprId
+}
+
+type Emitter {
+    p: shader.Program,
+    calls: List[u64],
+    site: ExprId,
+    origins: List[Origin],
+    early: Map[u64, bool],
+    local_index: Option[shader.Value]
+}
+
+fn location(start: u64, span: source.lex.Span) -> String {
+    let pos: u64 = int.widen(span.start)
+    if pos < start {
+        "gpu byte \(pos)"
+    } else {
+        "scene byte \(pos - start)"
+    }
+}
+
+fn read_scene(text: String) -> Result[Scene, String] {
+    let mut raw = clone(string.as_bytes(device_source()))
+    let start = list.len(raw)
+    list.append(mut raw, string.as_bytes(text))
+    let ends: List[u64] = [start, list.len(raw)]
+    let mut m = hcompiler.check.read_units(take raw, ["gpu", "scene"], ends, source.lex.MAX_SOURCE)
+        ?=> |fault| match fault {
+            source.syntax.Lexical(
+                e,
+            ) => "\(location(start, e.span)) \(source.lex.refusal_text(e.code))",
+            source.syntax.Syntax(
+                code,
+                span,
+            ) => "\(location(start, span)) \(source.syntax.fault_text(code))",
+        }
+    let c = hcompiler.check.check(mut m) ?=> |e| "\(location(start, e.span)) \(e.message)"
+    Ok(Scene(m: take m, c: take c, start))
+}
+
+fn scene_diagnostic(s: Scene, calls: List[u64], site: ExprId, why: String) -> String {
+    let mut path = string.new()
+    for f in calls {
+        if path != "" {
+            string.push(mut path, " -> ")
+        }
+        string.push(mut path, hcompiler.check.token_text(s.m, s.m.functions[f].name))
+    }
+    let at = location(s.start, source.syntax.expr_span(s.m, site))
+    "\(path) at \(at) \(why)"
+}
+
+fn mark(mut w: Emitter) {
+    let end = shader.instruction_count(w.p)
+    let n = list.len(w.origins)
+    if end > 0 && (n == 0 || w.origins[n - 1].end < end) {
+        list.push(mut w.origins, Origin(end, calls: clone(w.calls), site: w.site))
+    }
+}
+
+fn device_record(s: Scene, ty: u32) -> String {
+    if let hcompiler.types.RecordOf(r) = s.c.tys[int.widen(ty)] {
+        let record = view s.m.records[int.widen(r)]
+        if record.unit == 0 {
+            return hcompiler.check.token_text(s.m, record.name)
+        }
+    }
+    ""
+}
+
+fn value_type(s: Scene, ty: u32) -> Result[shader.Ty, String] {
+    if ty == hcompiler.types.U32 {
+        return Ok(shader.U)
+    }
+    if ty == hcompiler.types.I32 {
+        return Ok(shader.I)
+    }
+    if ty == hcompiler.types.F32 {
+        return Ok(shader.F)
+    }
+    if ty == hcompiler.types.BOOL {
+        return Ok(shader.B)
+    }
+    if let Some(t) = device_ty(device_record(s, ty)) {
+        return Ok(t)
+    }
+    let name = hcompiler.types.type_text(s.m, s.c.tys, ty)
+    Error("unsupported device value of type \(name)")
+}
+
+fn binding_kind(s: Scene, ty: u32) -> Result[BindingKind, String] {
+    if ty == hcompiler.types.U32 {
+        return Ok(Word)
+    }
+    if ty == hcompiler.types.I32 {
+        return Ok(Signed)
+    }
+    if ty == hcompiler.types.F32 {
+        return Ok(Real)
+    }
+    match device_record(s, ty) {
+        "Read" => Ok(Read),
+        "Write" => Ok(Write),
+        "Atomic" => Ok(Atomic),
+        "Texture" => Ok(Texture),
+        "Sampler" => Ok(Sampler),
+        _ => Error("unsupported push parameter \(hcompiler.types.type_text(s.m, s.c.tys, ty))"),
+    }
+}
+
+fn stage_input(
+    s: Scene,
+    f: u64,
+    stage: shader.Stage,
+    mapped: bool,
+    mut p: shader.Program,
+) -> Result[shader.Value, String] {
+    let sig = view s.c.signatures[f]
+    let first = sig.params[0]
+    match stage {
+        shader.Vertex | shader.Fragment => {
+            if device_record(s, sig.result) != "F4" {
+                return Error("graphics entries must return gpu.F4")
+            }
+            if stage == shader.Fragment {
+                if device_record(s, first) != "F2" {
+                    return Error("fragment input must be uv: gpu.F2")
+                }
+                return Ok(shader.input(Smooth(0), shader.F2, mut p))
+            }
+            if first != hcompiler.types.U32 {
+                return Error("vertex input must be vertex_id: u32")
+            }
+            Ok(shader.input(VertexId, shader.U, mut p))
+        },
+        shader.Compute(..) => {
+            if mapped && sig.result != hcompiler.types.U32 {
+                return Error("a mapped helper must return u32")
+            }
+            if first != hcompiler.types.U32 || (!mapped && sig.result != hcompiler.types.UNIT) {
+                return Error("compute entries take index: u32 and return ()")
+            }
+            let grid = shader.input(GridId, shader.U3, mut p)
+            Ok(shader.lane(grid, 0, mut p))
+        },
+    }
+}
+
+fn specialize(
+    s: Scene,
+    f: u64,
+    stage: shader.Stage,
+    mapped: bool,
+    mut w: Emitter,
+) -> Result[List[Binding], String] {
+    let mut args: List[shader.Value] = [stage_input(s, f, stage, mapped, mut w.p)?]
+    let mut bindings: List[Binding] = list.new()
+    let params = s.m.functions[f].params
+    for i in 1u32 .. params.len {
+        let param = s.m.params[int.widen(params.start + i)]
+        let name = hcompiler.check.token_text(s.m, param.name)
+        let kind = binding_kind(s, s.c.signatures[f].params[int.widen(i)]) ?=> |e| "\(name) \(e)"
+        if mapped
+            && (kind == Write || kind == Atomic || name == "map_output" || name == "map_count") {
+            return Error("a map owns map_output and map_count and accepts only read-only inputs")
+        }
+        let push = shader.push(i - 1, mut w.p)
+        let value = match kind {
+            Real => shader.bits(Float, push, mut w.p),
+            Signed => shader.bits(Sint, push, mut w.p),
+            Word | Read | Write | Atomic | Texture | Sampler => push,
+        }
+        list.push(mut args, value)
+        list.push(mut bindings, Binding(name: take name, kind))
+    }
+    prepare_functions(s, f, stage, mut w)?
+    if mapped {
+        let dst = shader.push(params.len - 1, mut w.p)
+        let count = shader.push(params.len, mut w.p)
+        let active = shader.binary(Lt, args[0], count, mut w.p)
+        shader.begin_if(active, mut w.p)
+        let Some(value) = inline_function(s, f, args, mut w)? else {
+            return Error("mapped helper did not produce a value")
+        }
+        shader.store(dst, args[0], value, mut w.p)
+        shader.end(mut w.p)
+        list.push(mut bindings, Binding(name: "map_output", kind: Write))
+        list.push(mut bindings, Binding(name: "map_count", kind: Word))
+        return Ok(take bindings)
+    }
+    let output = inline_function(s, f, args, mut w)?
+    match (stage, output) {
+        (shader.Vertex, Some(color)) => shader.output(Position, color, mut w.p),
+        (shader.Fragment, Some(color)) => shader.output(Color, color, mut w.p),
+        (shader.Compute(..), None) => {},
+        (shader.Vertex | shader.Fragment, None) | (shader.Compute(..), Some(_)) => {
+            return Error("wrong stage result")
+        },
+    }
+    Ok(take bindings)
+}
+
+pub fn lower(text: String, name: String, stage: shader.Stage) -> Result[Entry, String] {
+    lower_scene(read_scene(text)?, name, stage, false)
+}
+
+fn lower_scene(s: Scene, name: String, stage: shader.Stage, mapped: bool) -> Result[Entry, String] {
+    if mapped {
+        let shader.Compute(y: 1, z: 1, ..) = stage else {
+            return Error("map requires a one-dimensional workgroup")
+        }
+    }
+    for f in 0u64 .. list.len(s.m.functions) {
+        let root = view s.m.functions[f]
+        if root.unit != 1 || !hcompiler.check.spelled(s.m, root.name, name) {
+            continue
+        }
+        if root.generics.len != 0 || root.params.len == 0 {
+            return Error("\(name) must be a concrete function with a stage input")
+        }
+        let words = if mapped {
+            root.params.len + 1
+        } else {
+            root.params.len - 1
+        }
+        let mut w = Emitter(
+            p: shader.strict(shader.program(name, stage, words)),
+            calls: list.new(),
+            site: root.body,
+            origins: list.new(),
+            early: map.new(),
+            local_index: None,
+        )
+        let bindings = match specialize(s, f, stage, mapped, mut w) {
+            Ok(take bindings) => take bindings,
+            Error(why) => {
+                if list.is_empty(w.calls) {
+                    list.push(mut w.calls, f)
+                }
+                return Error(scene_diagnostic(s, w.calls, w.site, why))
+            },
+        }
+        if let Error(d) = shader.validate(w.p) {
+            let why = "\(shader.reason_text(d.reason)) at instruction \(d.instruction)"
+            for origin in w.origins {
+                if d.instruction <= origin.end {
+                    return Error(scene_diagnostic(s, origin.calls, origin.site, why))
+                }
+            }
+            return Error(scene_diagnostic(s, [f], root.body, why))
+        }
+        let Emitter(p: take program, ..) = take w
+        return Ok(Entry(program: take program, bindings: take bindings, mapped))
+    }
+    Error("no scene function named \(name)")
+}
+
+fn initial(ty: shader.Ty, mut p: shader.Program) -> shader.Value {
+    let zero = match ty.kind {
+        shader.Uint => shader.uint(0, mut p),
+        shader.Sint => shader.sint(0, mut p),
+        shader.Float => shader.real(0.0, mut p),
+        shader.Truth => shader.cast(Truth, shader.uint(0, mut p), mut p),
+    }
+    if ty.lanes == 1 {
+        zero
+    } else {
+        shader.splat(zero, ty.lanes, mut p)
+    }
+}
+
+fn result_slot(s: Scene, ty: u32, mut p: shader.Program) -> Result[Option[shader.Local], String] {
+    if ty == hcompiler.types.UNIT || ty == hcompiler.types.NEVER {
+        return Ok(None)
+    }
+    let seed = initial(value_type(s, ty)?, mut p)
+    Ok(Some(shader.local(seed, mut p)))
+}
+
+fn write_result(slot: Option[shader.Local], value: Option[shader.Value], mut p: shader.Program) {
+    if let (Some(local), Some(v)) = (slot, value) {
+        shader.set(local, v, mut p)
+    }
+}
+
+fn read_result(slot: Option[shader.Local], mut p: shader.Program) -> Option[shader.Value] {
+    if let Some(local) = slot {
+        return Some(shader.get(local, mut p))
+    }
+    None
+}
+
+// A stage port is declared once, outside the branches and inlined bodies that use it.
+fn prepare_functions(
+    s: Scene,
+    root: u64,
+    stage: shader.Stage,
+    mut w: Emitter,
+) -> Result[(), String] {
+    let mut pending: List[u64] = [root]
+    while let Some(f) = list.pop(mut pending) {
+        if map.get(w.early, f) != None {
+            continue
+        }
+        let body = s.m.functions[f].body
+        let source.syntax.Block(tail: tail, ..) = source.syntax.expr(s.m, body) else {
+            return Error("device function requires a body")
+        }
+        let mut early = false
+        for i in hcompiler.check.expressions(s.m, body) {
+            let at: u64 = int.widen(i)
+            if s.c.kind[at] == hcompiler.check.FUNCTION {
+                let target: u64 = int.widen(s.c.target[at])
+                let callee = view s.m.functions[target]
+                if callee.unit == 1 {
+                    list.push(mut pending, target)
+                } else if callee.unit == 0
+                    && option.is_none(w.local_index)
+                    && hcompiler.check.spelled(s.m, callee.name, "local_index") {
+                    if let shader.Compute(..) = stage {
+                        w.local_index = intrinsic("local_index", [], mut w.p)?
+                    }
+                }
+            }
+            let e = source.syntax.ExprId(index: i)
+            if Some(e) != tail {
+                if let source.syntax.Return(..) = source.syntax.expr(s.m, e) {
+                    early = true
+                }
+            }
+        }
+        map.insert(mut w.early, f, early)
+    }
+    Ok(())
+}
+
+fn inline_function(
+    s: Scene,
+    f: u64,
+    args: List[shader.Value],
+    mut w: Emitter,
+) -> Result[Option[shader.Value], String] {
+    let function = view s.m.functions[f]
+    for caller in w.calls {
+        if caller == f {
+            return Error("recursive call to \(hcompiler.check.token_text(s.m, function.name))")
+        }
+    }
+    list.push(mut w.calls, f)
+    if function.unit != 1 || function.body.index == source.syntax.NO_BODY {
+        return Error("host function cannot execute on the device")
+    }
+    let sig = view s.c.signatures[f]
+    let mut locals: Map[u32, Slot] = map.new()
+    for i in 0u64 .. list.len(args) {
+        if sig.modes[i] != source.syntax.PLAIN {
+            return Error("device parameters must be ordinary values")
+        }
+        let expected = value_type(s, sig.params[i])?
+        if shader.type_of(args[i]) != expected {
+            return Error("wrong device argument type")
+        }
+        map.insert(mut locals, s.c.local_base[f] + int.narrow(i), Direct(args[i]))
+    }
+    let returning = option.unwrap_or(option.copied(map.get(w.early, f)), false)
+    let destination = if returning {
+        result_slot(s, sig.result, mut w.p)?
+    } else {
+        None
+    }
+    let mut frame = Frame(locals: take locals, returning, destination)
+    if returning {
+        shader.begin_loop(mut w.p)
+    }
+    let tail = emit_expr(s, function.body, mut frame, mut w)?
+    if function.waits {
+        return Error("waiting functions cannot execute on the device")
+    }
+    let result_value = if returning {
+        write_result(destination, tail, mut w.p)
+        shader.break_if(shader.cast(Truth, shader.uint(1, mut w.p), mut w.p), mut w.p)
+        shader.end(mut w.p)
+        read_result(destination, mut w.p)
+    } else {
+        tail
+    }
+    if let Some(value) = result_value {
+        if shader.type_of(value) != value_type(s, sig.result)? {
+            return Error("wrong device return type")
+        }
+    } else if sig.result != hcompiler.types.UNIT {
+        return Error("missing device return value")
+    }
+    mark(mut w)
+    let _ = list.pop(mut w.calls)
+    Ok(result_value)
+}
+
+fn load_slot(slot: Slot, mut p: shader.Program) -> shader.Value {
+    match slot {
+        Direct(v) => v,
+        Variable(x) => shader.get(x, mut p),
+    }
+}
+
+fn emit_statement(s: Scene, i: u64, mut frame: Frame, mut w: Emitter) -> Result[(), String] {
+    match s.m.stmts[i] {
+        source.syntax.Eval(x) => {
+            let _ = emit_expr(s, x, mut frame, mut w)?
+        },
+        source.syntax.Let(mutable: mutable, value: x, ..) => {
+            let value = emit_expr(s, x, mut frame, mut w)?
+            if let Some(v) = value {
+                let slot = if mutable {
+                    Variable(shader.local(v, mut w.p))
+                } else {
+                    Direct(v)
+                }
+                map.insert(mut frame.locals, s.c.binds[i], slot)
+            }
+        },
+        source.syntax.Assign(op: op, target: target, value: x, ..) => {
+            let at: u64 = int.widen(target.index)
+            if s.c.kind[at] != hcompiler.check.LOCAL {
+                return Error("device assignment requires a local variable")
+            }
+            let Some(Variable(local)) = option.copied(map.get(frame.locals, s.c.target[at])) else {
+                return Error("device assignment requires a mutable local")
+            }
+            let value = if op == source.syntax.SET {
+                emit_value(s, x, mut frame, mut w)?
+            } else {
+                let left = shader.get(local, mut w.p)
+                let right = emit_value(s, x, mut frame, mut w)?
+                binary_value(op, left, right, mut w.p)?
+            }
+            shader.set(local, value, mut w.p)
+        },
+    }
+    Ok(())
+}
+
+fn emit_branch(
+    s: Scene,
+    ty: u32,
+    condition: ExprId,
+    yes: ExprId,
+    no: Option[ExprId],
+    mut frame: Frame,
+    mut w: Emitter,
+) -> Result[Option[shader.Value], String] {
+    let condition_value = emit_value(s, condition, mut frame, mut w)?
+    let slot = result_slot(s, ty, mut w.p)?
+    shader.begin_if(condition_value, mut w.p)
+    let a = emit_expr(s, yes, mut frame, mut w)?
+    write_result(slot, a, mut w.p)
+    if let Some(otherwise) = no {
+        shader.otherwise(mut w.p)
+        let b = emit_expr(s, otherwise, mut frame, mut w)?
+        write_result(slot, b, mut w.p)
+    }
+    shader.end(mut w.p)
+    Ok(read_result(slot, mut w.p))
+}
+
+fn emit_value(
+    s: Scene,
+    x: ExprId,
+    mut frame: Frame,
+    mut w: Emitter,
+) -> Result[shader.Value, String] {
+    let Some(value) = emit_expr(s, x, mut frame, mut w)? else {
+        return Error("expected a device value")
+    }
+    Ok(value)
+}
+
+fn emit_expr(
+    s: Scene,
+    x: ExprId,
+    mut frame: Frame,
+    mut w: Emitter,
+) -> Result[Option[shader.Value], String] {
+    mark(mut w)
+    let prior = replace(mut w.site, x)
+    let value = emit_node(s, x, mut frame, mut w)?
+    mark(mut w)
+    w.site = prior
+    Ok(value)
+}
+
+fn constant_value(ty: u32, bits: u64, mut p: shader.Program) -> Result[shader.Value, String] {
+    let word: u32 = int.truncate(bits)
+    if ty == hcompiler.types.F32 {
+        return Ok(shader.real(float.from_bits32(word), mut p))
+    }
+    if ty == hcompiler.types.U32 {
+        return Ok(shader.uint(word, mut p))
+    }
+    if ty == hcompiler.types.I32 {
+        return Ok(shader.bits(Sint, shader.uint(word, mut p), mut p))
+    }
+    if ty == hcompiler.types.BOOL {
+        return Ok(shader.cast(Truth, shader.uint(word, mut p), mut p))
+    }
+    Error("unsupported device constant")
+}
+
+fn binary_value(
+    op: u8,
+    a: shader.Value,
+    b: shader.Value,
+    mut p: shader.Program,
+) -> Result[shader.Value, String] {
+    let ty = shader.type_of(a)
+    if op <= source.syntax.SHR && ty != shader.F {
+        return Error("integer operation may trap on device, use explicit wrapping arithmetic")
+    }
+    let operator: shader.Binary = if op == source.syntax.ADD {
+        shader.Add
+    } else if op == source.syntax.SUB {
+        shader.Sub
+    } else if op == source.syntax.MUL {
+        shader.Mul
+    } else if op == source.syntax.DIV {
+        shader.Div
+    } else if op == source.syntax.EQ {
+        shader.Eq
+    } else if op == source.syntax.NE {
+        shader.Ne
+    } else if op == source.syntax.LT {
+        shader.Lt
+    } else if op == source.syntax.LE {
+        shader.Le
+    } else if op == source.syntax.GT {
+        shader.Gt
+    } else if op == source.syntax.GE {
+        shader.Ge
+    } else if op == source.syntax.BIT_AND {
+        shader.BitAnd
+    } else if op == source.syntax.BIT_OR {
+        shader.BitOr
+    } else if op == source.syntax.BIT_XOR {
+        shader.Xor
+    } else {
+        return Error("unsupported binary operation")
+    }
+    Ok(shader.binary(operator, a, b, mut p))
+}
+
+fn emit_binary(
+    s: Scene,
+    op: u8,
+    left: ExprId,
+    right: ExprId,
+    mut frame: Frame,
+    mut w: Emitter,
+) -> Result[shader.Value, String] {
+    let a = emit_value(s, left, mut frame, mut w)?
+    if op == source.syntax.AND || op == source.syntax.OR {
+        let local = shader.local(a, mut w.p)
+        let test = if op == source.syntax.AND {
+            a
+        } else {
+            shader.unary(Not, a, mut w.p)
+        }
+        shader.begin_if(test, mut w.p)
+        let b = emit_value(s, right, mut frame, mut w)?
+        shader.set(local, b, mut w.p)
+        shader.end(mut w.p)
+        return Ok(shader.get(local, mut w.p))
+    }
+    let b = emit_value(s, right, mut frame, mut w)?
+    binary_value(op, a, b, mut w.p)
+}
+
+fn float_call(
+    target: u32,
+    args: List[shader.Value],
+    mut p: shader.Program,
+) -> Result[shader.Value, String] {
+    let ops = hcompiler.check.float_ops()
+    let op = view ops[int.widen(target / 256)]
+    let a = args[0]
+    let value = match op {
+        "eq" => shader.binary(Eq, a, args[1], mut p),
+        "lt" => shader.binary(Lt, a, args[1], mut p),
+        "le" => shader.binary(Le, a, args[1], mut p),
+        "gt" => shader.binary(Gt, a, args[1], mut p),
+        "ge" => shader.binary(Ge, a, args[1], mut p),
+        "sqrt" => shader.unary(Sqrt, a, mut p),
+        "abs" => shader.unary(Abs, a, mut p),
+        "floor" => shader.unary(Floor, a, mut p),
+        "ceil" => shader.unary(Ceil, a, mut p),
+        "round_even" => shader.unary(RoundEven, a, mut p),
+        "to_bits32" => shader.bits(Uint, a, mut p),
+        "from_bits32" => shader.bits(Float, a, mut p),
+        _ => return Error("unsupported float.\(op) on device"),
+    }
+    Ok(value)
+}
+
+fn wrapping_call(
+    target: u32,
+    args: List[shader.Value],
+    mut p: shader.Program,
+) -> Result[shader.Value, String] {
+    let signed = shader.type_of(args[0]) == shader.I
+    let a = if signed {
+        shader.bits(Uint, args[0], mut p)
+    } else {
+        args[0]
+    }
+    let b = if signed {
+        shader.bits(Uint, args[1], mut p)
+    } else {
+        args[1]
+    }
+    let value = if target == int.widen(source.syntax.ADD) {
+        shader.binary(Add, a, b, mut p)
+    } else if target == int.widen(source.syntax.SUB) {
+        shader.binary(Sub, a, b, mut p)
+    } else if target == int.widen(source.syntax.MUL) {
+        shader.binary(Mul, a, b, mut p)
+    } else {
+        return Error("unsupported wrapping operation")
+    }
+    Ok(
+        if signed {
+            shader.bits(Sint, value, mut p)
+        } else {
+            value
+        },
+    )
+}
+
+fn emit_call(
+    s: Scene,
+    i: u64,
+    callee: ExprId,
+    args: source.syntax.Range,
+    mut frame: Frame,
+    mut w: Emitter,
+) -> Result[Option[shader.Value], String] {
+    let kind = s.c.kind[i]
+    let target = s.c.target[i]
+    if kind != hcompiler.check.FUNCTION
+        && kind != hcompiler.check.FLOAT_CALL
+        && kind != hcompiler.check.WRAPPING
+        && kind != hcompiler.check.FLOAT_FROM_INT {
+        let name = hcompiler.check.token_text(s.m, hcompiler.check.token_of(s.m, callee))
+        return Error("unsupported device call to \(name)")
+    }
+    let mut values: List[shader.Value] = list.new()
+    for k in 0u64 .. int.widen(args.len) {
+        let arg = hcompiler.check.arg(s.m, args, k)
+        if arg.mode != source.syntax.PLAIN {
+            return Error("device arguments must be ordinary values")
+        }
+        let v = emit_value(s, arg.value, mut frame, mut w)?
+        list.push(mut values, v)
+    }
+    if kind == hcompiler.check.FUNCTION {
+        let f: u64 = int.widen(target)
+        if s.m.functions[f].unit == 0 {
+            let name = hcompiler.check.token_text(s.m, s.m.functions[f].name)
+            if name == "local_index" && option.is_some(w.local_index) {
+                return Ok(w.local_index)
+            }
+            return intrinsic(name, values, mut w.p)
+        }
+        return inline_function(s, f, values, mut w)
+    }
+    if kind == hcompiler.check.WRAPPING {
+        return Ok(Some(wrapping_call(target, values, mut w.p)?))
+    }
+    if kind == hcompiler.check.FLOAT_FROM_INT {
+        if s.c.types[i] != hcompiler.types.F32 {
+            return Error("only conversion to f32 is supported")
+        }
+        return Ok(Some(shader.cast(Float, values[0], mut w.p)))
+    }
+    Ok(Some(float_call(target, values, mut w.p)?))
+}
+
+fn emit_node(
+    s: Scene,
+    x: ExprId,
+    mut frame: Frame,
+    mut w: Emitter,
+) -> Result[Option[shader.Value], String] {
+    let i: u64 = int.widen(x.index)
+    let kind = s.c.kind[i]
+    let ty = s.c.types[i]
+    if kind == hcompiler.check.LOCAL {
+        let Some(slot) = map.get(frame.locals, s.c.target[i]) else {
+            return Error("unbound device local")
+        }
+        return Ok(Some(load_slot(slot, mut w.p)))
+    }
+    if s.c.constant[i] && kind != hcompiler.check.NARROW {
+        return Ok(Some(constant_value(ty, s.c.bits[i], mut w.p)?))
+    }
+    match source.syntax.expr(s.m, x) {
+        Unit(..) => Ok(None),
+        source.syntax.Ascribe(value: child, ..) | source.syntax.Moved(operand: child, ..) => {
+            emit_expr(s, child, mut frame, mut w)
+        },
+        source.syntax.Block(stmts: stmts, tail: tail, ..) => {
+            for j in stmts.start .. stmts.start + stmts.len {
+                emit_statement(s, int.widen(j), mut frame, mut w)?
+            }
+            if let Some(last) = tail {
+                return emit_expr(s, last, mut frame, mut w)
+            }
+            Ok(None)
+        },
+        source.syntax.Return(value: value, ..) => {
+            let result_value = if let Some(child) = value {
+                emit_expr(s, child, mut frame, mut w)?
+            } else {
+                None
+            }
+            if !frame.returning {
+                return Ok(result_value)
+            }
+            write_result(frame.destination, result_value, mut w.p)
+            shader.break_if(shader.cast(Truth, shader.uint(1, mut w.p), mut w.p), mut w.p)
+            Ok(None)
+        },
+        source.syntax.If(condition: test, yes: yes, no: no, ..) => {
+            emit_branch(s, ty, test, yes, no, mut frame, mut w)
+        },
+        source.syntax.Unary(op: op, operand: operand, ..) => {
+            let a = emit_value(s, operand, mut frame, mut w)?
+            let v = if op == source.syntax.NOT {
+                shader.unary(Not, a, mut w.p)
+            } else if op == source.syntax.INVERT {
+                shader.unary(Complement, a, mut w.p)
+            } else if op == source.syntax.NEG && ty == hcompiler.types.F32 {
+                shader.unary(Neg, a, mut w.p)
+            } else {
+                return Error("integer negation may trap on device")
+            }
+            Ok(Some(v))
+        },
+        source.syntax.Binary(op: op, left: a, right: b, ..) => {
+            Ok(Some(emit_binary(s, op, a, b, mut frame, mut w)?))
+        },
+        source.syntax.Call(callee: callee, args: args, ..) => {
+            emit_call(s, i, callee, args, mut frame, mut w)
+        },
+        source.syntax.Field(base: base, ..) => {
+            if kind != hcompiler.check.FIELD {
+                return Error("unsupported device field")
+            }
+            let v = emit_value(s, base, mut frame, mut w)?
+            let index = s.c.target[i]
+            if shader.type_of(v).lanes <= 1 || index >= shader.type_of(v).lanes {
+                return Error("device field must be a vector component")
+            }
+            Ok(Some(shader.lane(v, index, mut w.p)))
+        },
+        source.syntax.Index(..) => Error("unchecked indexing is unsupported on device"),
+        source.syntax.Elements(..) | source.syntax.Repeat(..) | source.syntax.Format(..) => {
+            Error("allocation is unsupported on device")
+        },
+        source.syntax.Literal(..)
+            | source.syntax.Name(..)
+            | source.syntax.Loop(..)
+            | source.syntax.While(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Match(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..) => {
+            Error("unsupported device expression")
+        },
+    }
+}

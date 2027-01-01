@@ -1,0 +1,159 @@
+//! Build device entries with an explicit compiler invocation. Nothing here is loaded by hirsel.
+const USAGE: String =
+    "usage: hirsel-gpu (assets|bindings|msl|spirv|wgsl|wgsl-immediate) (graphics VS FS|vertex VS|fragment FS|compute CS X Y Z|map FN X) SOURCE..."
+
+fn diagnostic(name: String, d: shader.Diagnostic) -> String {
+    "\(name): shader instruction \(d.instruction) rejected (\(shader.reason_text(d.reason)))"
+}
+
+fn emit(e: Entry, product: String, mut out: Bytes) -> Result[(), String] {
+    let a = shader.artifact(e.program) ?=> |d| diagnostic("entry", d)
+    let layout = shader.layout(a)
+    validate_access(e, layout)?
+    let name = view layout.entry
+    if product == "spirv" {
+        list.append(mut out, shader.spirv_bytes(a))
+        return Ok(())
+    }
+    let code = match product {
+        "assets" => shader.hirsel_source(e.program, name) ?=> |d| diagnostic(name, d),
+        "bindings" => {
+            let mut s = packer(e, name)
+            if let Compute(x, y, z) = layout.stage {
+                string.push(
+                    mut s, "pub fn local_size_\(name)() -> Inline[u32, 3] noalloc { [\(x)u32, \(y)u32, \(z)u32] }\n\n",
+                )
+                if e.mapped {
+                    string.push(mut s, map_guard(name, x))
+                } else {
+                    string.push(mut s, shader.compact_guard(e.program, name))
+                }
+            }
+            take s
+        },
+        "msl" => shader.msl(a),
+        "wgsl"
+            | "wgsl-immediate" => shader.wgsl(e.program, product == "wgsl-immediate")
+            ?=> |d| diagnostic(name, d),
+        _ => return Error(USAGE),
+    }
+    list.append(mut out, string.as_bytes(code))
+    list.push(mut out, b'\n')
+    Ok(())
+}
+
+pub fn graphics(
+    text: String,
+    vertex: String,
+    fragment: String,
+    product: String,
+) -> Result[Bytes, String] {
+    if product == "spirv" || product == "wgsl" || product == "wgsl-immediate" {
+        return Error("select a single vertex or fragment entry for this output")
+    }
+    if vertex == fragment {
+        return Error("vertex and fragment must be distinct entries")
+    }
+    let scene = read_scene(text)?
+    let vs = lower_scene(scene, vertex, shader.Vertex, false)?
+    let fs = lower_scene(scene, fragment, shader.Fragment, false)?
+    shader.link(vs.program, fs.program) ?=> |d| diagnostic("\(vertex) -> \(fragment)", d)
+    // Each binding is a word in the same push block on a graphics pipeline.
+    for i in 0u64 .. std.order.min(list.len(vs.bindings), list.len(fs.bindings)) {
+        if vs.bindings[i] != fs.bindings[i] {
+            return Error("\(vertex) and \(fragment) disagree on push field \(i)")
+        }
+    }
+    let mut out: Bytes = []
+    emit(vs, product, mut out)?
+    emit(fs, product, mut out)?
+    Ok(take out)
+}
+
+pub fn single(
+    text: String,
+    name: String,
+    stage: shader.Stage,
+    product: String,
+) -> Result[Bytes, String] {
+    let e = lower(text, name, stage)?
+    let mut out: Bytes = []
+    emit(e, product, mut out)?
+    Ok(take out)
+}
+
+fn sources(root: Dir, argv: Args, first: u64) -> Result[String, String] {
+    if first >= args.len(argv) {
+        return Error(USAGE)
+    }
+    let mut text = string.new()
+    for i in first .. args.len(argv) {
+        let path = option.unwrap(args.get(argv, i))
+        let mut data: Bytes = []
+        std.file.read(root, mut data, path) ?=> |_| "cannot read \(path)"
+        let Some(s) = string.view_utf8(data) else {
+            return Error("\(path): expected UTF-8 Hirsel source")
+        }
+        string.push(mut text, s)
+        string.push(mut text, "\n")
+    }
+    Ok(take text)
+}
+
+fn axis(argv: Args, n: u64) -> Result[u32, String] {
+    let Some(s) = args.get(argv, n) else {
+        return Error(USAGE)
+    }
+    let x: u32 = int.parse(s) ?=> |_| "invalid workgroup dimension \(s)"
+    if x == 0 {
+        return Error("workgroup dimensions must be positive")
+    }
+    Ok(x)
+}
+
+fn run(argv: Args, root: Dir) -> Result[Bytes, String] {
+    let Some(product) = args.get(argv, 0) else {
+        return Error(USAGE)
+    }
+    let Some(kind) = args.get(argv, 1) else {
+        return Error(USAGE)
+    }
+    let Some(name) = args.get(argv, 2) else {
+        return Error(USAGE)
+    }
+    match kind {
+        "graphics" => {
+            let Some(fs) = args.get(argv, 3) else {
+                return Error(USAGE)
+            }
+            graphics(sources(root, argv, 4)?, name, fs, product)
+        },
+        "map" => {
+            let stage = shader.Compute(x: axis(argv, 3)?, y: 1, z: 1)
+            let e = lower_scene(read_scene(sources(root, argv, 4)?)?, name, stage, true)?
+            let mut out: Bytes = []
+            emit(e, product, mut out)?
+            Ok(take out)
+        },
+        "compute" => {
+            let stage = shader.Compute(x: axis(argv, 3)?, y: axis(argv, 4)?, z: axis(argv, 5)?)
+            single(sources(root, argv, 6)?, name, stage, product)
+        },
+        "vertex" => single(sources(root, argv, 3)?, name, shader.Vertex, product),
+        "fragment" => single(sources(root, argv, 3)?, name, shader.Fragment, product),
+        _ => Error(USAGE),
+    }
+}
+
+pub fn main(argv: Args, root: Dir, out: Stdout, err: Stderr) -> Result[(), Exit] {
+    match run(argv, root) {
+        Ok(data) => {
+            stdout.write_bytes(out, data) ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "hirsel-gpu: \(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}
