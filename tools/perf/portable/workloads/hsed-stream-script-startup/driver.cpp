@@ -201,6 +201,7 @@ static void oracle() {
         for (size_t ii = 0; ii < 64; ++ii) {
             auto input = small_path(ii); auto h = spawn_capture(cli_args(false, scripts()[si], input)); auto p = spawn_capture(cli_args(true, scripts()[si], input));
             require(h.status == 0 && p.status == 0, "valid small script failed script" + std::to_string(si) + " input" + std::to_string(ii)); require(h.output == p.output, "small stdout mismatch script" + std::to_string(si) + " input" + std::to_string(ii));
+            if (si == 0) write_file(fs::path("expected") / input.filename(), p.output);
             answers += "script" + std::to_string(si) + " input" + std::to_string(ii) + " status=0 stdout_sha256=" + hex_digest(p.output) + "\n";
         }
         for (const char *name : {"structured-log.txt", "source-code.txt"}) {
@@ -218,11 +219,14 @@ static void oracle() {
     std::cout << answers;
 }
 
-static std::vector<uint64_t> startup(bool peer, size_t reps) {
-    std::vector<uint64_t> times; times.reserve(reps * 64);
-    for (size_t r = 0; r < reps; ++r) for (size_t i = 0; i < 64; ++i) {
+static std::vector<uint64_t> startup(bool peer, const std::vector<std::string> &expected) {
+    std::vector<uint64_t> times;
+    times.reserve(501 * expected.size());
+    for (size_t r = 0; r < 501; ++r) for (size_t i = 0; i < expected.size(); ++i) {
         auto result = spawn_capture(cli_args(peer, scripts()[0], small_path(i)));
-        require(result.status == 0, "startup command failed"); times.push_back(result.ns);
+        require(result.status == 0, "startup command failed");
+        require(result.output == expected[i], "startup stdout mismatch");
+        times.push_back(result.ns);
     }
     return times;
 }
@@ -231,24 +235,30 @@ static void print_timing(std::string_view row, bool peer, const std::vector<uint
     auto p95 = ordered[(ordered.size() * 95 + 99) / 100 - 1];
     std::cout << "{\"case\":\"" << row << "\",\"engine\":\"" << (peer ? "uutils-sed" : "hirsel") << "\",\"units\":" << units << ",\"bytes\":" << bytes << ",\"digest\":\"" << digest << "\",\"median_ns\":" << ordered[ordered.size()/2] << ",\"p95_ns\":" << p95 << ",\"kernel_ns\":" << ordered[ordered.size()/2] << "}\n";
 }
-static std::string warm_digest(bool peer) {
-    std::string combined;
-    for (size_t si = 0; si < scripts().size(); ++si) for (const char *name : {"structured-log.txt", "source-code.txt"}) {
-        auto result = spawn_capture(cli_args(peer, scripts()[si], fs::path("inputs/warm") / name)); require(result.status == 0, "warm peer failed"); combined += result.output;
+static void warm_peer(const std::string &row, int ctl, int ack) {
+    std::string bytes;
+    const auto &cases = scripts();
+    toggle(ctl, ack, "enable\n");
+    auto start = Clock::now();
+    if (row == "warm-compile") {
+        for (const auto &script : cases) {
+            auto result = spawn_capture(cli_args(true, script, "/dev/null"));
+            require(result.status == 0, "peer compile failed");
+        }
+    } else {
+        for (const auto &script : cases) for (const char *name : {"structured-log.txt", "source-code.txt"}) {
+            auto result = spawn_capture(cli_args(true, script, fs::path("inputs/warm") / name));
+            require(result.status == 0, "warm peer failed");
+            bytes += result.output;
+        }
     }
-    return hex_digest(combined);
+    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    toggle(ctl, ack, "disable\n");
+    if (row == "warm-compile") for (const auto &script : cases) bytes += script.text + "\n";
+    std::cout << "{\"case\":\"" << row << "\",\"engine\":\"uutils-sed\",\"units\":" << cases.size()
+              << ",\"bytes\":" << bytes.size() << ",\"digest\":\"" << hex_digest(bytes)
+              << "\",\"kernel_ns\":" << ns << "}\n";
 }
-static uint64_t warm_bytes(bool peer) {
-    uint64_t bytes = 0;
-    for (size_t si = 0; si < scripts().size(); ++si) for (const char *name : {"structured-log.txt", "source-code.txt"}) {
-        auto result = spawn_capture(cli_args(peer, scripts()[si], fs::path("inputs/warm") / name)); require(result.status == 0, "warm peer failed"); bytes += result.output.size();
-    }
-    return bytes;
-}
-static Result run_hirsel_bench(const std::string &op) {
-    return spawn_capture({"./bench", op, "inputs/scripts/all.sed", "inputs/warm/structured-log.txt", "inputs/warm/source-code.txt"});
-}
-static std::string all_script_text() { std::string s; for (const auto &row : scripts()) s += row.text + "\n"; return s; }
 
 int main(int argc, char **argv) try {
     require(argc >= 2, "expected generate, oracle or bench");
@@ -260,19 +270,15 @@ int main(int argc, char **argv) try {
     if (argc == 8) { require(std::string(argv[5]) == "--perf-fifo", "bad perf arguments"); ctl = ::open(argv[6], O_WRONLY | O_CLOEXEC); ack = ::open(argv[7], O_RDONLY | O_CLOEXEC); require(ctl >= 0 && ack >= 0, "cannot open perf fifos"); }
     require(::chdir(setup.c_str()) == 0, "cannot enter setup"); bool peer = engine == "uutils-sed"; require(engine == "hirsel" || peer, "unknown engine");
     if (row == "startup") {
-        size_t reps = 501; if (const char *value = std::getenv("HSED_STARTUP_REPS")) reps = std::stoull(value);
-        auto digest = hex_digest(spawn_capture(cli_args(peer, scripts()[0], small_path(0))).output);
-        toggle(ctl, ack, "enable\n"); auto times = startup(peer, reps); toggle(ctl, ack, "disable\n");
-        print_timing(row, peer, times, reps * 64, read_file(small_path(0)).size(), digest); return 0;
+        std::vector<std::string> expected;
+        for (size_t i = 0; i < 64; ++i) expected.push_back(read_file(fs::path("expected") / small_path(i).filename()));
+        toggle(ctl, ack, "enable\n");
+        auto times = startup(peer, expected);
+        toggle(ctl, ack, "disable\n");
+        print_timing(row, peer, times, times.size(), read_file(small_path(0)).size(), hex_digest(expected[0]));
+        return 0;
     }
-    require(row == "warm-compile" || row == "warm-execute", "unknown row");
-    if (!peer) {
-        auto result = run_hirsel_bench(row == "warm-compile" ? "compile" : "execute"); require(result.status == 0, "Hirsel bench failed"); std::cout << result.output; return 0;
-    }
-    if (row == "warm-compile") {
-        std::vector<uint64_t> times; times.reserve(16); for (size_t i = 0; i < 16; ++i) { auto start = Clock::now(); auto result = spawn_capture(cli_args(true, scripts()[i], "/dev/null")); require(result.status == 0, "peer compile failed"); times.push_back(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count())); }
-        print_timing(row, true, times, 16, all_script_text().size(), hex_digest(all_script_text())); return 0;
-    }
-    toggle(ctl, ack, "enable\n"); auto start = Clock::now(); auto digest = warm_digest(true); auto bytes = warm_bytes(true); auto ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count()); toggle(ctl, ack, "disable\n");
-    std::cout << "{\"case\":\"warm-execute\",\"engine\":\"uutils-sed\",\"units\":16,\"bytes\":" << bytes << ",\"digest\":\"" << digest << "\",\"kernel_ns\":" << ns << ",\"median_ns\":" << ns << "}\n"; return 0;
+    require(peer && (row == "warm-compile" || row == "warm-execute"), "unknown row");
+    warm_peer(row, ctl, ack);
+    return 0;
 } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }

@@ -11,14 +11,17 @@ rev := 3b464d115afddedf2271ff7b3d9564aa2103d752
 uutils_url := https://codeload.github.com/uutils/sed/tar.gz/$(rev)
 cache := $(HOME)/.cache/hirsel-bench-peers/hsed-stream-script-startup
 flags := -std=c++17 -O3 -march=x86-64-v3 -Wall -Wextra -Werror -pthread
-HIRSEL ?= $(HOME)/.cache/hirsel/compiler-kit/hirsel
+HIRSEL ?= $(HOME)/.cache/hirsel/live/hirsel
 build_flags := --release --frozen --package-store vendor --target-cpu x86-64-v3
 
-.PHONY: all subject peer driver check
-all: subject peer check
+.PHONY: all subject bench peer driver check
+all: check
 
 subject: $(root)hirsel/tools/hsed/main.hirsel
 	cd "$(root)" && "$(HIRSEL)" build hirsel/tools/hsed $(build_flags) -o "$(CURDIR)/hsed"
+
+bench: $(root)hirsel/bench/main.hirsel
+	cd "$(root)" && "$(HIRSEL)" build hirsel/bench $(build_flags) --dir "$(CURDIR)" --grant Args --grant Clock --grant Stdout -o "$(CURDIR)/bench"
 
 peer: driver sed
 	cp sed peer
@@ -38,7 +41,7 @@ sed: sed.tar.gz
 driver: $(root)driver.cpp
 	$(CXX) $(flags) $< -o $@ -lcrypto
 
-check: driver peer subject
+check: driver peer subject bench
 	./driver generate inputs
 	sha256sum --quiet -c "$(root)corpus.sha256"
 	./driver oracle | cmp - "$(root)answers.txt"
