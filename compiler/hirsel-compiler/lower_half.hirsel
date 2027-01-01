@@ -26,60 +26,198 @@ fn half_from_double(mut l: Lower, x: ir.ValueId) -> ir.ValueId {
     round_half(mut l, single)
 }
 
-fn resize_float(mut l: Lower, from: u32, to: u32, x: ir.ValueId) -> ir.ValueId {
-    if from == types.F16 {
-        let single = expand_half(mut l, x)
-        if to == types.F32 {
-            return single
-        }
-        return scalar_float(mut l, types.F32, "widen", [single])
+fn bit_step(mut l: Lower, op: ir.BinaryOp, x: ir.ValueId, n: u64) -> ir.ValueId {
+    let c = constant(mut l, n)
+    if op == ir.Shr || op == ir.Shl {
+        return binary_op(mut l, op, types.U64, x, c)
     }
-    if to == types.F16 {
-        if from == types.F64 {
-            return half_from_double(mut l, x)
-        }
-        return round_half(mut l, x)
-    }
-    if from == types.F32 {
-        scalar_float(mut l, from, "widen", [x])
-    } else {
-        scalar_float(mut l, from, "narrow", [x])
-    }
+    wrap(mut l, op, x, c)
 }
 
-fn half_scalar(mut l: Lower, op: String, args: List[ir.ValueId]) -> ir.ValueId {
+fn expand_narrow(mut l: Lower, ty: u32, x: ir.ValueId) -> ir.ValueId {
+    if ty == types.F16 {
+        return expand_half(mut l, x)
+    }
+    let f = types.format(ty)
+    if f.exponent == 8 {
+        return bit_step(mut l, ir.Shl, x, 23 - f.fraction)
+    }
+    let mag = unsigned_part(mut l, ty, x)
+    let up = bit_step(mut l, ir.Shl, mag, 23 - f.fraction)
+    let scale = constant(mut l, (254 - f.bias) << 23)
+    let scaled = scalar_float(mut l, types.F32, "mul", [up, scale])
+    let sign = bit_step(mut l, ir.BitAnd, x, sign_mask(ty))
+    let high = bit_step(mut l, ir.Shl, sign, 32 - f.width)
+    let value = wrap(mut l, ir.BitOr, high, scaled)
+    let max = constant(mut l, source.number.float_max(f))
+    let special = compare(mut l, ir.Gt, types.U64, mag, max)
+    let nan = constant(mut l, 0x7fc00000)
+    if !f.infinity {
+        return select(mut l, special, nan, value)
+    }
+    let inf = bit_step(mut l, ir.BitOr, high, 0x7f800000)
+    let limit = constant(mut l, infinity_bits(ty))
+    let infinite = compare(mut l, ir.Eq, types.U64, mag, limit)
+    let other = select(mut l, infinite, inf, nan)
+    select(mut l, special, other, value)
+}
+
+// For a subnormal destination, adding a power of two puts the last retained
+// bit at the source adder's rounding position. Normal values round by adding
+// half an ulp less one, plus the retained parity bit, before the shift.
+fn round_narrow(mut l: Lower, from: u32, to: u32, x: ir.ValueId) -> ir.ValueId {
+    if to == types.F16 {
+        return if from == types.F32 {
+            round_half(mut l, x)
+        } else {
+            half_from_double(mut l, x)
+        }
+    }
+    let a = types.format(from)
+    let b = types.format(to)
+    let drop = a.fraction - b.fraction
+    let shift = a.width - b.width
+    let mag = unsigned_part(mut l, from, x)
+    let max = constant(mut l, infinity_bits(from))
+    let nan = compare(mut l, ir.Gt, types.U64, mag, max)
+    let canonical = constant(mut l, b.nan)
+    if a.exponent == b.exponent {
+        let high = bit_step(mut l, ir.Shr, x, drop)
+        let odd = bit_step(mut l, ir.BitAnd, high, 1)
+        let step = bit_step(mut l, ir.Add, x, (1u64 << (drop - 1)) - 1)
+        let rounded = wrap(mut l, ir.Add, step, odd)
+        let bits = bit_step(mut l, ir.Shr, rounded, drop)
+        return select(mut l, nan, canonical, bits)
+    }
+    let sign = bit_step(mut l, ir.Shr, x, shift)
+    let high = bit_step(mut l, ir.BitAnd, sign, sign_mask(to))
+    let bias = (a.bias - b.bias) << a.fraction
+    let least = constant(mut l, bias + (1u64 << a.fraction))
+    let sub = compare(mut l, ir.Lt, types.U64, mag, least)
+    let magic = constant(mut l, (a.bias - b.bias + 1 + drop) << a.fraction)
+    let adjusted = scalar_float(mut l, from, "add", [mag, magic])
+    let small = wrap(mut l, ir.Sub, adjusted, magic)
+    let main = bit_step(mut l, ir.Shr, mag, drop)
+    let odd = bit_step(mut l, ir.BitAnd, main, 1)
+    let step = bit_step(mut l, ir.Sub, mag, bias - ((1u64 << (drop - 1)) - 1))
+    let rounded = wrap(mut l, ir.Add, step, odd)
+    let normal = bit_step(mut l, ir.Shr, rounded, drop)
+    let value = select(mut l, sub, small, normal)
+    let top = constant(mut l, source.number.float_max(b))
+    let large = compare(mut l, ir.Gt, types.U64, value, top)
+    let signed = wrap(mut l, ir.BitOr, high, value)
+    if !b.infinity {
+        return select(mut l, large, canonical, signed)
+    }
+    let inf = bit_step(mut l, ir.BitOr, high, infinity_bits(to))
+    let result = select(mut l, large, inf, signed)
+    select(mut l, nan, canonical, result)
+}
+
+fn resize_float(mut l: Lower, from: u32, to: u32, x: ir.ValueId) -> ir.ValueId {
+    if from == to {
+        return x
+    }
+    if from != types.F32 && from != types.F64 {
+        let single = expand_narrow(mut l, from, x)
+        return resize_float(mut l, types.F32, to, single)
+    }
+    if to != types.F32 && to != types.F64 {
+        return round_narrow(mut l, from, to, x)
+    }
+    scalar_float(
+        mut l,
+        from,
+        if from == types.F32 {
+            "widen"
+        } else {
+            "narrow"
+        },
+        [x],
+    )
+}
+
+fn sticky_sum(mut l: Lower, a: ir.ValueId, b: ir.ValueId, s: ir.ValueId) -> ir.ValueId {
+    let t = scalar_float(mut l, types.F64, "sub", [s, a])
+    let p = scalar_float(mut l, types.F64, "sub", [s, t])
+    let q = scalar_float(mut l, types.F64, "sub", [a, p])
+    let r = scalar_float(mut l, types.F64, "sub", [b, t])
+    let rest = scalar_float(mut l, types.F64, "add", [q, r])
+    let zero = constant(mut l, 0)
+    let pos = scalar_float(mut l, types.F64, "lt", [zero, rest])
+    let neg = scalar_float(mut l, types.F64, "lt", [rest, zero])
+    let live = wrap(mut l, ir.BitOr, pos, neg)
+    let sign = bit_step(mut l, ir.Shr, s, 63)
+    let away = wrap(mut l, ir.BitXor, sign, pos)
+    let next = bit_step(mut l, ir.Add, s, 1)
+    let prev = bit_step(mut l, ir.Sub, s, 1)
+    let toward = select(mut l, away, next, prev)
+    let odd = bit_step(mut l, ir.BitAnd, s, 1)
+    let keep = wrap(mut l, ir.BitOr, odd, live)
+    let change = wrap(mut l, ir.BitXor, keep, odd)
+    select(mut l, change, toward, s)
+}
+
+fn narrow_scalar(mut l: Lower, ty: u32, op: String, args: List[ir.ValueId]) -> ir.ValueId {
+    let x = args[0]
     if op == "canonical" {
-        let magnitude = unsigned_part(mut l, types.F16, args[0])
-        let infinity = constant(mut l, 0x7c00)
-        let nan = constant(mut l, 0x7e00)
-        let test = compare(mut l, ir.Gt, types.U64, magnitude, infinity)
-        return select(mut l, test, nan, args[0])
+        let magnitude = unsigned_part(mut l, ty, x)
+        let last = constant(mut l, nan_threshold(ty))
+        let nan = constant(mut l, types.format(ty).nan)
+        let test = compare(mut l, ir.Gt, types.U64, magnitude, last)
+        return select(mut l, test, nan, x)
     }
     if op == "from_i64" || op == "from_u64" {
-        let single = scalar_float(mut l, types.F32, op, [args[0]])
-        return round_half(mut l, single)
+        if ty != types.BF16 {
+            let single = scalar_float(mut l, types.F32, op, [x])
+            return round_narrow(mut l, types.F32, ty, single)
+        }
+        let zero = constant(mut l, 0)
+        let neg = if op == "from_i64" {
+            compare(mut l, ir.Lt, types.I64, x, zero)
+        } else {
+            zero
+        }
+        let minus = wrap(mut l, ir.Sub, zero, x)
+        let mag = select(mut l, neg, minus, x)
+        let tail = bit_step(mut l, ir.BitAnd, mag, 4095)
+        let sticky = compare(mut l, ir.Ne, types.U64, tail, zero)
+        let limit = constant(mut l, 9007199254740992)
+        let large = compare(mut l, ir.Gt, types.U64, mag, limit)
+        let adjust = wrap(mut l, ir.BitAnd, sticky, large)
+        let truncated = bit_step(mut l, ir.BitAnd, mag, 0xfffffffffffff000)
+        let jam = bit_step(mut l, ir.BitOr, truncated, 4096)
+        let input = select(mut l, adjust, jam, mag)
+        let wide = scalar_float(mut l, types.F64, "from_u64", [input])
+        let word = round_narrow(mut l, types.F64, ty, wide)
+        let signed = bit_step(mut l, ir.BitOr, word, sign_mask(ty))
+        return select(mut l, neg, signed, word)
     }
-    // A product has at most 22 bits. Up to the overflow midpoint, a
-    // product that can move an addend by half an ulp fits with it in
-    // binary64. Conversely the smallest nonzero addend is 2^-24, far
-    // above a binary64 ulp even at 65520, so it breaks product ties.
-    if op == "mul_add" {
-        let a = resize_float(mut l, types.F16, types.F64, args[0])
-        let b = resize_float(mut l, types.F16, types.F64, args[1])
-        let c = resize_float(mut l, types.F16, types.F64, args[2])
-        let product = scalar_float(mut l, types.F64, "mul", [a, b])
-        let sum = scalar_float(mut l, types.F64, "add", [product, c])
-        return half_from_double(mut l, sum)
+    let test = op == "eq" || op == "lt" || op == "le"
+    let wide = if op == "mul_add" || ty == types.BF16 && !test {
+        types.F64
+    } else {
+        types.F32
     }
     let mut operands: List[ir.ValueId] = ir.empty_list()
-    for x in args {
-        ir.push(mut operands, expand_half(mut l, x))
+    for arg in args {
+        ir.push(mut operands, resize_float(mut l, ty, wide, arg))
     }
-    let value = scalar_float(mut l, types.F32, op, take operands)
-    if op == "eq" || op == "lt" || op == "le" {
-        value
+    let result = if op == "mul_add" {
+        let product = scalar_float(mut l, wide, "mul", [operands[0], operands[1]])
+        let sum = scalar_float(mut l, wide, "add", [product, operands[2]])
+        if ty == types.BF16 {
+            sticky_sum(mut l, product, operands[2], sum)
+        } else {
+            sum
+        }
     } else {
-        round_half(mut l, value)
+        scalar_float(mut l, wide, op, take operands)
+    }
+    if test {
+        result
+    } else {
+        round_narrow(mut l, wide, ty, result)
     }
 }
 
@@ -173,41 +311,12 @@ fn half_packet(
             let a = extract_lane(mut l, shape, xs, i)
             let b = extract_lane(mut l, shape, args[1], i)
             let c = extract_lane(mut l, shape, args[2], i)
-            ir.push(mut result, half_scalar(mut l, op, [a, b, c]))
+            ir.push(mut result, narrow_scalar(mut l, shape.lane, op, [a, b, c]))
         }
         return pack_lanes(mut l, shape, result)
     }
     if op == "sum" || op == "dot" || op == "reduce_min" || op == "reduce_max" {
-        let v = if op == "dot" {
-            half_packet(mut l, "mul", shape, args)
-        } else {
-            ir.dup(xs)
-        }
-        let mut lanes = unpack_lanes(mut l, shape, v)
-        let mut n = shape.count
-        while n > 1 {
-            n /= 2
-            for i in 0u64 .. n {
-                let left = lanes[i * 2]
-                let right = lanes[i * 2 + 1]
-                lanes[i] = if op == "sum" || op == "dot" {
-                    half_scalar(mut l, "add", [left, right])
-                } else {
-                    float_extreme(
-                        mut l,
-                        types.F16,
-                        if op == "reduce_min" {
-                            12u8
-                        } else {
-                            13u8
-                        },
-                        left,
-                        right,
-                    )
-                }
-            }
-        }
-        return [lanes[0]]
+        return narrow_reduce(mut l, op, shape, args)
     }
     let mut expanded: List[List[ir.ValueId]] = ir.empty_list()
     for packet in args {
@@ -575,8 +684,7 @@ fn half_eight_lanes(b: ir.Body) -> Option[ir.Body] {
 }
 
 fn half_count(nodes: List[FoldNode], f: FoldTotal) -> bool {
-    if f.count && f.ty == ir.U64 && f.check == FoldSafe
-        && nodes[f.mask].ty == ir.U16 {
+    if f.count && f.ty == ir.U64 && f.check == FoldSafe && nodes[f.mask].ty == ir.U16 {
         if let FoldCompare(_, true, _, _) = nodes[f.mask].atom {
             return true
         }
@@ -584,13 +692,7 @@ fn half_count(nodes: List[FoldNode], f: FoldTotal) -> bool {
     false
 }
 
-fn half_above(
-    mut w: ir.Body,
-    mut g: Front,
-    x: LanePair,
-    bits: u64,
-    equal: bool,
-) -> LanePair {
+fn half_above(mut w: ir.Body, mut g: Front, x: LanePair, bits: u64, equal: bool) -> LanePair {
     let first = if equal {
         bits
     } else {
@@ -631,7 +733,9 @@ fn half_nan_uses(mut w: ir.Body) {
         let mut raw: Option[String] = None
         if let Some(op) = machine.vector_pack(w, k) {
             raw = half_raw(op)
-            if raw == None && op != machine.PackEqF16 && op != machine.PackLtF16
+            if raw == None
+                && op != machine.PackEqF16
+                && op != machine.PackLtF16
                 && op != machine.PackLeF16 {
                 continue
             }
@@ -693,4 +797,48 @@ fn half_nan_uses(mut w: ir.Body) {
             w.calls[id].callee = callee
         }
     }
+}
+
+fn narrow_reduce(
+    mut l: Lower,
+    op: String,
+    shape: types.VectorLayout,
+    args: List[List[ir.ValueId]],
+) -> List[ir.ValueId] {
+    let v = if op == "dot" && shape.lane == types.F16 {
+        half_packet(mut l, "mul", shape, args)
+    } else {
+        ir.dup(args[0])
+    }
+    let mut lanes = unpack_lanes(mut l, shape, v)
+    if op == "dot" && shape.lane != types.F16 {
+        for i in 0u64 .. shape.count {
+            let b = extract_lane(mut l, shape, args[1], i)
+            lanes[i] = narrow_scalar(mut l, shape.lane, "mul", [lanes[i], b])
+        }
+    }
+    let mut n = shape.count
+    while n > 1 {
+        n /= 2
+        for i in 0u64 .. n {
+            let left = lanes[i * 2]
+            let right = lanes[i * 2 + 1]
+            lanes[i] = if op == "sum" || op == "dot" {
+                narrow_scalar(mut l, shape.lane, "add", [left, right])
+            } else {
+                float_extreme(
+                    mut l,
+                    shape.lane,
+                    if op == "reduce_min" {
+                        12u8
+                    } else {
+                        13u8
+                    },
+                    left,
+                    right,
+                )
+            }
+        }
+    }
+    return [lanes[0]]
 }

@@ -7,6 +7,8 @@ const LIMB: u64 = 4294967295
 
 pub const MUL_ADD: u32 = 30
 
+pub const FLOAT_SATURATING: u32 = 31
+
 /// The `float` operations of `FLOAT_CALL`, by index: the first seven map a float to its
 /// type, the next five compare two, the next six convert, followed by the IEEE members
 /// of std `float` and the ternary fused multiply-add.
@@ -43,10 +45,9 @@ pub fn float_ops() -> List[String] {
         "copysign",
         "copysign_f32",
         "mul_add",
-        "widen16",
-        "widen16_to64",
-        "narrow16",
-        "narrow64_to16",
+        "narrow_saturating",
+        "to_bits8",
+        "from_bits8",
         "to_bits16",
         "from_bits16",
     ]
@@ -54,13 +55,7 @@ pub fn float_ops() -> List[String] {
 
 /// The width in bits of float type `t`.
 pub fn float_width(t: u32) -> u64 {
-    if t == types.F16 {
-        16
-    } else if t == types.F32 {
-        32
-    } else {
-        64
-    }
+    types.format(t).width
 }
 
 fn big(v: u64) -> List[u32] {
@@ -243,56 +238,32 @@ fn quotient(num: List[u32], den: List[u32], top: u64) -> (u64, bool) {
 }
 
 fn precision(w: u64) -> i64 {
-    if w == 16 {
-        11
-    } else if w == 32 {
-        24
-    } else {
-        53
-    }
+    ir.narrow(source.number.float_format(w).fraction + 1)
 }
 
-fn exponent_max(w: u64) -> i64 {
-    if w == 16 {
-        15
-    } else if w == 32 {
-        127
-    } else {
-        1023
-    }
+fn bias(w: u64) -> i64 {
+    ir.narrow(source.number.float_format(w).bias)
 }
 
 fn sign_bit(w: u64) -> u64 {
-    1u64 << (w - 1)
+    1u64 << (source.number.float_format(w).width - 1)
 }
 
-fn infinity(w: u64) -> u64 {
-    if w == 16 {
-        0x7c00
-    } else if w == 32 {
-        2139095040
-    } else {
-        9218868437227405312
-    }
+fn overflow(w: u64) -> u64 {
+    source.number.float_max(source.number.float_format(w)) + 1
 }
 
-/// The canonical NaN of a float of width `w`.
 pub fn canonical_nan(w: u64) -> u64 {
-    if w == 16 {
-        0x7e00
-    } else if w == 32 {
-        2143289344
-    } else {
-        9221120237041090560
-    }
+    source.number.float_format(w).nan
 }
 
 // The bits of the float of width `w` nearest `num / den * 2^e2`, ties to even, negated
-// when `neg`; past the largest finite value it is infinity.
+// when `neg`; past the largest finite value it is infinity or the sole NaN.
 fn nearest(neg: bool, num: List[u32], den: List[u32], e2: i64, w: u64) -> u64 {
     let p = precision(w)
-    let emax = exponent_max(w)
-    let emin = 1 - emax
+    let f = source.number.float_format(w)
+    let emax = int.narrow::[u64, i64](source.number.float_max(f) >> f.fraction) - bias(w)
+    let emin = 1 - bias(w)
     let sign = if neg {
         sign_bit(w)
     } else {
@@ -314,7 +285,7 @@ fn nearest(neg: bool, num: List[u32], den: List[u32], e2: i64, w: u64) -> u64 {
     let qbits: i64 = ir.narrow(big_bits(big(q)))
     let lead = x + qbits - 1
     if lead > emax {
-        return sign | infinity(w)
+        return signed_infinity(neg, w)
     }
     let lsb = if lead < emin {
         emin - (p - 1)
@@ -344,26 +315,25 @@ fn nearest(neg: bool, num: List[u32], den: List[u32], e2: i64, w: u64) -> u64 {
     }
     let e = l + (p - 1)
     if e > emax {
-        return sign | infinity(w)
+        return signed_infinity(neg, w)
     }
-    let biased: u64 = ir.narrow(e + emax)
-    sign | (biased << (pu - 1)) | (mant - normal)
+    let biased: u64 = ir.narrow(e + bias(w))
+    float_from_bits(w, sign | (biased << (pu - 1)) | (mant - normal))
 }
 
 // A float of width `w` as its sign, class (0 finite, 1 infinite, 2 NaN) and, when finite,
 // `m * 2^e`.
 fn parts(bits: u64, w: u64) -> (bool, u8, u64, i64) {
     let p = precision(w)
-    let emax = exponent_max(w)
+    let emax = bias(w)
     let pu: u64 = ir.narrow(p)
     let neg = (bits & sign_bit(w)) != 0
     let frac = bits & ((1u64 << (pu - 1)) - 1)
     let ebits = (bits & (sign_bit(w) - 1)) >> (pu - 1)
-    let all: u64 = ir.narrow(2 * emax + 1)
-    if ebits == all {
+    if (bits & (sign_bit(w) - 1)) >= overflow(w) {
         return (
             neg,
-            if frac == 0 {
+            if frac == 0 && source.number.float_format(w).infinity {
                 1
             } else {
                 2
@@ -388,7 +358,11 @@ fn signed_zero(neg: bool, w: u64) -> u64 {
 }
 
 fn signed_infinity(neg: bool, w: u64) -> u64 {
-    signed_zero(neg, w) | infinity(w)
+    if source.number.float_format(w).infinity {
+        signed_zero(neg, w) | overflow(w)
+    } else {
+        canonical_nan(w)
+    }
 }
 
 // `x * 2^ex + y * 2^ey`, each negated by its sign, rounded once.
@@ -474,7 +448,16 @@ pub fn float_operation(op: u8, w: u64, a: u64, b: u64) -> u64 {
 
 /// A bit conversion preserves every encoding except a noncanonical NaN.
 pub fn float_from_bits(w: u64, bits: u64) -> u64 {
-    if (bits & (sign_bit(w) - 1)) > infinity(w) {
+    let f = source.number.float_format(w)
+    let limit = source.number.float_max(f)
+        + (
+            if f.infinity {
+                1u64
+            } else {
+                0u64
+            }
+        )
+    if (bits & (sign_bit(w) - 1)) > limit {
         canonical_nan(w)
     } else {
         bits
@@ -520,12 +503,25 @@ fn order_key(bits: u64, w: u64) -> i64 {
     }
 }
 
-// Whether float literal token `t` ends in `f32` or `f64`.
+fn literal_suffix(m: source.syntax.Module, t: u32) -> (u64, u64) {
+    let span = source.lex.span_of(source.syntax.token(m, t))
+    let start: u64 = int.widen(span.start)
+    let stop = source.lex.end(span)
+    let mut i = stop
+    while i > start && stop - i < 6 {
+        i -= 1
+        if m.source[i] == b'f' {
+            if i > start && m.source[i - 1] == b'b' {
+                i -= 1
+            }
+            return (source.number.float_named(m.source, source.lex.span(i, stop)), i)
+        }
+    }
+    (0, stop)
+}
+
 pub fn float_suffixed(m: source.syntax.Module, t: u32) -> bool {
-    let k = source.syntax.token(m, t)
-    let start: u64 = int.widen(source.lex.span_of(k).start)
-    let stop = source.lex.end(source.lex.span_of(k))
-    stop - start > 3 && m.source[stop - 3] == b'f'
+    literal_suffix(m, t).0 != 0
 }
 
 // The type and bits of float literal token `t`: its suffix's type, or else `want`.
@@ -550,20 +546,20 @@ fn float_bits(m: source.syntax.Module, c: Ctx, t: u32, want: u32) -> Result[(u32
             ir.cat2("a float literal is never a ", text(m, c, want)),
         ))
     }
-    Ok((ty, literal_bits(m, t, float_width(ty))))
+    if !types.is_float(ty) {
+        return Ok((ty, 0))
+    }
+    let code = types.float_code(ty)
+    let bits = literal_bits(m, t, code)
+    if float_width(ty) < 32 && bits >= overflow(code) {
+        return Error(refuse(m, t, "LANG-3", "float literal outside the finite range of its type"))
+    }
+    Ok((ty, bits))
 }
 
 // The type float literal token `t`'s suffix names.
 fn suffix_type(m: source.syntax.Module, t: u32) -> u32 {
-    let k = source.syntax.token(m, t)
-    let lead = m.source[source.lex.end(source.lex.span_of(k)) - 2]
-    if lead == b'1' {
-        types.F16
-    } else if lead == b'3' {
-        types.F32
-    } else {
-        types.F64
-    }
+    types.float_type(literal_suffix(m, t).0)
 }
 
 // The bits at width `w` of float literal token `t` without its suffix, correctly
@@ -572,10 +568,7 @@ fn literal_bits(m: source.syntax.Module, t: u32, w: u64) -> u64 {
     let k = source.syntax.token(m, t)
     let src = view m.source
     let start: u64 = int.widen(source.lex.span_of(k).start)
-    let mut stop = source.lex.end(source.lex.span_of(k))
-    if float_suffixed(m, t) {
-        stop -= 3
-    }
+    let stop = literal_suffix(m, t).1
     let mut digits = big(0)
     let mut significant = 0i64
     let mut fraction = 0i64
@@ -624,7 +617,7 @@ fn literal_bits(m: source.syntax.Module, t: u32, w: u64) -> u64 {
     }
     let scale = exponent - fraction
     if significant + scale > 400 {
-        return infinity(w)
+        return overflow(w)
     }
     if significant + scale < -400 {
         return 0
@@ -643,11 +636,11 @@ pub fn float_default(m: source.syntax.Module, t: u32, negative: bool, w: u64) ->
     if source.lex.kind_of(source.syntax.token(m, t)) != source.lex.FLOAT {
         return None
     }
-    if float_suffixed(m, t) && float_width(suffix_type(m, t)) != w {
+    if float_suffixed(m, t) && types.float_code(suffix_type(m, t)) != w {
         return None
     }
     let bits = literal_bits(m, t, w)
-    if bits == infinity(w) {
+    if bits == overflow(w) {
         return None
     }
     Some(

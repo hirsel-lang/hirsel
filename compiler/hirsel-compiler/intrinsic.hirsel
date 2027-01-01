@@ -10,7 +10,10 @@ pub fn staged_intrinsic(m: source.syntax.Module, q: u32, n: u32) -> bool {
         || check.spelled(m, q, "string")
             && check.listed(" as_bytes byte_len push ", check.token_text(m, n))
         || check.spelled(m, q, "float")
-            && check.listed(" from_bits16 from_bits32 from_bits64 ", check.token_text(m, n))
+            && check.listed(
+                " from_bits8 from_bits16 from_bits32 from_bits64 to_bits8 to_bits16 widen narrow narrow_saturating ",
+                check.token_text(m, n),
+            )
 }
 
 /// Whether core module `q` has the member `n` the subset computes.
@@ -47,7 +50,7 @@ fn core_member(m: source.syntax.Module, q: u32, n: u32) -> bool {
     }
     if check.spelled(m, q, "float") {
         return check.listed(
-            " mul_add sqrt abs floor ceil trunc round round_even eq lt le gt ge widen narrow widen16 widen16_to64 narrow16 narrow64_to16 to_bits16 from_bits16 to_bits32 to_bits64 from_bits32 from_bits64 to_int from_int ",
+            " mul_add sqrt abs floor ceil trunc round round_even eq lt le gt ge widen narrow narrow_saturating to_bits8 from_bits8 to_bits16 from_bits16 to_bits32 to_bits64 from_bits32 from_bits64 to_int from_int ",
             check.token_text(m, n),
         )
     }
@@ -712,7 +715,7 @@ pub fn call(
         return Ok(to)
     }
     if check.spelled(m, q, "float") {
-        return float_call(m, mut c, at, n, args, want, ok_hint)
+        return float_call(m, mut c, at, n, args, want, ok_hint, input)
     }
     if check.spelled(m, q, "int")
         && (
@@ -1756,6 +1759,7 @@ fn float_call(
     args: source.syntax.Range,
     want: u32,
     ok_hint: u32,
+    input: u32,
 ) -> Result[u32, check.Refusal] {
     let name = check.token_text(m, n)
     let hint = if check.floating(m, c, want) {
@@ -1846,42 +1850,97 @@ fn float_call(
         c.item.target[at] = code * 256 + ty
         return Ok(types.BOOL)
     }
-    let (from, to) = if name == "widen16" {
-        (types.F16, types.F32)
-    } else if name == "widen16_to64" {
-        (types.F16, types.F64)
-    } else if name == "narrow16" {
-        (types.F32, types.F16)
-    } else if name == "narrow64_to16" {
-        (types.F64, types.F16)
-    } else if name == "to_bits16" {
-        (types.F16, types.U16)
-    } else if name == "from_bits16" {
-        (types.U16, types.F16)
-    } else if name == "widen" {
-        (types.F32, types.F64)
-    } else if name == "narrow" {
-        (types.F64, types.F32)
-    } else if name == "to_bits32" {
-        (types.F32, types.U32)
-    } else if name == "to_bits64" {
-        (types.F64, types.U64)
-    } else if name == "from_bits32" {
-        (types.U32, types.F32)
-    } else {
-        (types.U64, types.F64)
-    }
     check.arity(m, n, args, 1)?
-    let _ = check.plain_arg(m, mut c, args, 0, from)?
+    let x = check.arg(m, args, 0).value
+    let resize = code == 12 || code == 13 || code == check.FLOAT_SATURATING
+    let (from, to) = if resize {
+        let a = check.plain_arg(m, mut c, args, 0, input)?
+        let b = if hint == types.NO_TYPE {
+            types.float_destination(a, code == 12)
+        } else {
+            hint
+        }
+        if !check.floating(m, c, a) || !check.floating(m, c, b) {
+            return Error(check.refuse(
+                m,
+                n,
+                "LANG-11",
+                "float conversion needs source and destination types",
+            ))
+        }
+        if types.is_float(a)
+            && types.is_float(b)
+            && a != b
+            && types.float_widens(a, b) != (code == 12) {
+            return Error(check.refuse(
+                m,
+                n,
+                "LANG-11",
+                ir.cat4(
+                    "invalid float conversion from ",
+                    check.text(m, c, a),
+                    " to ",
+                    check.text(m, c, b),
+                ),
+            ))
+        }
+        (a, b)
+    } else {
+        let (word, fixed) = match code {
+            14 | 16 => (types.U32, types.F32),
+            15 | 17 => (types.U64, types.F64),
+            32 | 33 => (types.U8, types.NO_TYPE),
+            _ => (types.U16, types.NO_TYPE),
+        }
+        let read = code == 16 || code == 17 || code == 33 || code == 35
+        let actual = if read {
+            let _ = check.plain_arg(m, mut c, args, 0, word)?
+            if fixed != types.NO_TYPE {
+                fixed
+            } else {
+                hint
+            }
+        } else {
+            check.plain_arg(
+                m,
+                mut c,
+                args,
+                0,
+                if fixed != types.NO_TYPE {
+                    fixed
+                } else {
+                    input
+                },
+            )?
+        }
+        if !check.floating(m, c, actual)
+            || types.is_float(actual) && types.float_word(actual) != word {
+            return Error(check.refuse(
+                m,
+                n,
+                "LANG-11",
+                "float and bit word must have the same size",
+            ))
+        }
+        if read {
+            (word, actual)
+        } else {
+            (actual, word)
+        }
+    }
     c.item.kind[at] = check.FLOAT_CALL
     c.item.target[at] = code * 256 + from
-    let x = check.arg(m, args, 0).value
-    if check.is_constant(c, x) {
+    if check.is_constant(c, x) && !c.generic.open {
         let bits = check.bits_of(c, x)
-        let value = if types.is_float(from) && types.is_float(to) {
-            check.float_resized(bits, check.float_width(from), check.float_width(to))
+        let value = if resize {
+            check.float_converted(
+                bits,
+                types.float_code(from),
+                types.float_code(to),
+                code == check.FLOAT_SATURATING,
+            )
         } else if types.is_float(to) {
-            check.float_from_bits(check.float_width(to), bits)
+            check.float_from_bits(types.float_code(to), bits)
         } else {
             bits
         }
@@ -2052,23 +2111,7 @@ pub fn signature(
             return Ok(None)
         }
     } else if check.spelled(m, q, "float") {
-        if check.spelled(m, n, "widen16") {
-            check.callable(m, mut c, n, plain, [types.F16], [plain], types.F32, false, true)?
-        } else if check.spelled(m, n, "widen16_to64") {
-            check.callable(m, mut c, n, plain, [types.F16], [plain], types.F64, false, true)?
-        } else if check.spelled(m, n, "narrow16") {
-            check.callable(m, mut c, n, plain, [types.F32], [plain], types.F16, false, true)?
-        } else if check.spelled(m, n, "narrow64_to16") {
-            check.callable(m, mut c, n, plain, [types.F64], [plain], types.F16, false, true)?
-        } else if check.spelled(m, n, "to_bits16") {
-            check.callable(m, mut c, n, plain, [types.F16], [plain], types.U16, false, true)?
-        } else if check.spelled(m, n, "from_bits16") {
-            check.callable(m, mut c, n, plain, [types.U16], [plain], types.F16, false, true)?
-        } else if check.spelled(m, n, "widen") {
-            check.callable(m, mut c, n, plain, [types.F32], [plain], types.F64, false, true)?
-        } else if check.spelled(m, n, "narrow") {
-            check.callable(m, mut c, n, plain, [types.F64], [plain], types.F32, false, true)?
-        } else if check.spelled(m, n, "to_bits32") {
+        if check.spelled(m, n, "to_bits32") {
             check.callable(m, mut c, n, plain, [types.F32], [plain], types.U32, false, true)?
         } else if check.spelled(m, n, "to_bits64") {
             check.callable(m, mut c, n, plain, [types.F64], [plain], types.U64, false, true)?

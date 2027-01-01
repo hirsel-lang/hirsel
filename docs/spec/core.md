@@ -434,7 +434,7 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   `noalloc`. They check spare capacity once, store the whole word at the current end
   (at any alignment) and return `true`. If it does not fit they return `false` before
   writing any byte. Neither grows the buffer. For the bit pattern of a float, pass
-  `float.to_bits16(x)`, `float.to_bits32(x)` or `float.to_bits64(x)` as the word.
+  `float.to_bits8(x)`, `float.to_bits16(x)`, `float.to_bits32(x)` or `float.to_bits64(x)` as the word.
   `list.set_word_le(mut b, at, x)` and `list.set_word_be(mut b, at, x)` overwrite the two,
   four or eight bytes of `b` from the byte offset `at` with `x` in that order, at any
   alignment; the type of `x`, which must be `u16`, `u32` or `u64`, fixes the width. Unless `at` plus the width is at most `len`,
@@ -801,12 +801,27 @@ Outcome: success.
   give 1 at exponent zero. The loops square only when another exponent bit
   remains, with at most 32 product multiplications and 31 squarings.
   These generic operations allocate nothing.
-- **Floats.** `float.widen16` converts binary16 to binary32, `float.widen16_to64`
-  converts binary16 to binary64 and `float.widen` converts binary32 to binary64.
-  Widening is exact. The inverse operations `float.narrow16`, `float.narrow64_to16`
-  and `float.narrow` round once to nearest, ties to even, as does `float.from_int`.
-  `float.to_int` rounds
-  toward zero and returns `NaN` or `OutOfRange`. `float.from_bits16`, `from_bits32` and `from_bits64` return
+- **Floats.** `float.widen[A: float, B: float](x: A) -> B` requires B to
+  represent every A value exactly, including subnormals and infinities.
+  `float.narrow[A: float, B: float](x: A) -> B` converts in the other cases
+  with one nearest-even rounding. Both accept identical types. Neither
+  `bf16` nor `f16` contains the other, so both directions use `narrow`.
+  The same holds for the two 8-bit formats. Supply the destination by context
+  or write both types, as in `float.narrow::[f64, bf16](x)`. An unsuffixed
+  float literal needs an expected float type. When a conversion has no
+  destination context, `f32` widens to `f64` and `f64` narrows to `f32`.
+  There is no default for any other source. These defaults also apply to
+  the corresponding `simd` operations, subject to the packet shape rules.
+  An expected destination always takes precedence.
+  `float.narrow_saturating` uses the same types and rounding as `narrow`,
+  replacing overflow and infinity by the largest finite magnitude with the
+  source sign. NaNs stay NaNs. `float.from_int` rounds once and `float.to_int`
+  truncates toward zero, returning `NaN` or `OutOfRange` on error.
+  `float.to_bits8` and `float.from_bits8` take the one-byte float types,
+  and `to_bits16` and `from_bits16` take the two-byte types. The unsigned
+  word width must match the float. Choose the float type by context or
+  explicitly, as in `float.from_bits16::[bf16](0x3f80)`. All four constructors
+  `from_bits8`, `from_bits16`, `from_bits32` and `from_bits64` return
   the canonical NaN of [SEM-2](semantics.md#sem-2-floats) for every NaN pattern and the
   exact value for every other pattern, so a round trip through the bits is exact except that
   every NaN becomes canonical. These, with `char.from_u32` and `char.to_u32`, are all the

@@ -3,8 +3,8 @@
 // float occupies one word with its bits zero-extended.
 
 fn scalar_float(mut l: Lower, ty: u32, op: String, take args: List[ir.ValueId]) -> ir.ValueId {
-    if ty == types.F16 {
-        return half_scalar(mut l, op, args)
+    if ty != types.F32 && ty != types.F64 {
+        return narrow_scalar(mut l, ty, op, args)
     }
     let name = if ty == types.F32 {
         ir.cat2("f32_", op)
@@ -21,7 +21,7 @@ fn sign_mask(ty: u32) -> u64 {
 fn negate(mut l: Lower, ty: u32, x: ir.ValueId) -> ir.ValueId {
     if types.is_float(ty) {
         if let Some(bits) = const_value(l, x) {
-            return constant(mut l, check.float_negate(check.float_width(ty), bits))
+            return constant(mut l, check.float_negate(types.float_code(ty), bits))
         }
         // `-0.0 - x` is `-x` for every number, zeros included, and the canonical NaN for a NaN.
         let zero = constant(mut l, sign_mask(ty))
@@ -37,13 +37,11 @@ fn exact_reciprocal(l: Lower, ty: u32, divisor: ir.ValueId) -> Option[u64] {
     let bits = const_value(l, divisor)?
     let sign = sign_mask(ty)
     let magnitude = bits & (sign - 1)
-    let normal = if ty == types.F16 {
-        1u64 << 10
-    } else if ty == types.F32 {
-        1u64 << 23
-    } else {
-        1u64 << 52
+    let f = types.format(ty)
+    if !f.infinity {
+        return None
     }
+    let normal = 1u64 << f.fraction
     let largest = infinity_bits(ty) - normal
     let inverse = if magnitude == normal >> 1 {
         largest
@@ -69,13 +67,8 @@ fn arithmetic(mut l: Lower, op: u8, ty: u32, x: ir.ValueId, y: ir.ValueId) -> ir
         }
     }
     if op == source.syntax.MUL {
-        let two = if ty == types.F16 {
-            0x4000u64
-        } else if ty == types.F32 {
-            0x40000000u64
-        } else {
-            0x4000000000000000u64
-        }
+        let f = types.format(ty)
+        let two = (f.bias + 1) << f.fraction
         if const_value(l, y) == Some(two) {
             return scalar_float(mut l, ty, "add", [x, x])
         }
@@ -138,7 +131,9 @@ fn scalar_order_fields(
 // In particular an intervening argument evaluation may have changed a slot.
 fn order_sources(l: Lower, span: u64) -> Map[u32, ir.AddressId] {
     let mut reads: Map[u32, ir.AddressId] = map.new()
-    let Some(b) = l.cur else { return reads }
+    let Some(b) = l.cur else {
+        return reads
+    }
     let insts = view l.drafts[int.widen(b)].insts
     let mut i = list.len(insts)
     let stop = int.saturating_sub(i, span * 8)
@@ -487,15 +482,21 @@ fn compare_inst(op: u8) -> ir.CompareOp {
     }
 }
 
-// The bits of the positive infinity of float type `ty`.
+// First nonfinite magnitude. E4M3 reserves only its last magnitude.
 fn infinity_bits(ty: u32) -> u64 {
-    if ty == types.F16 {
-        0x7c00
-    } else if ty == types.F32 {
-        0x7f800000
-    } else {
-        0x7ff0000000000000
-    }
+    source.number.float_max(types.format(ty)) + 1
+}
+
+fn nan_threshold(ty: u32) -> u64 {
+    let f = types.format(ty)
+    source.number.float_max(f)
+        + (
+            if f.infinity {
+                1u64
+            } else {
+                0u64
+            }
+        )
 }
 
 // The magnitude bits of `x`, its bits without the sign of float type `ty`.
@@ -506,7 +507,7 @@ fn unsigned_part(mut l: Lower, ty: u32, x: ir.ValueId) -> ir.ValueId {
 
 fn float_extreme(mut l: Lower, ty: u32, kind: u8, x: ir.ValueId, y: ir.ValueId) -> ir.ValueId {
     let least = kind == 10 || kind == 12
-    let inf = constant(mut l, infinity_bits(ty))
+    let inf = constant(mut l, nan_threshold(ty))
     let y_size = unsigned_part(mut l, ty, y)
     let y_nan = compare(mut l, ir.Gt, types.U64, y_size, inf)
     let op = if least {
@@ -533,16 +534,7 @@ fn float_extreme(mut l: Lower, ty: u32, kind: u8, x: ir.ValueId, y: ir.ValueId) 
     let size = unsigned_part(mut l, ty, x)
     let x_nan = compare(mut l, ir.Gt, types.U64, size, inf)
     let either_nan = wrap(mut l, ir.BitOr, x_nan, y_nan)
-    let nan = constant(
-        mut l,
-        if ty == types.F16 {
-            0x7e00
-        } else if ty == types.F32 {
-            0x7fc00000
-        } else {
-            0x7ff8000000000000
-        },
-    )
+    let nan = constant(mut l, types.format(ty).nan)
     select(mut l, either_nan, nan, numeric)
 }
 
@@ -579,8 +571,8 @@ pkg fn narrow_float_target(lo: u64, hi: u64) -> Option[ir.Int] {
 // NaN and `OutOfRange` when the truncation is not a value of `to`. The runtime operation
 // takes the `f64` bounds and returns the integer or the error's tag, then whether it failed.
 fn float_to_int(mut l: Lower, to: u32, ty: u32, x: ir.ValueId) -> List[ir.ValueId] {
-    if ty == types.F16 {
-        let single = expand_half(mut l, x)
+    if ty != types.F32 && ty != types.F64 {
+        let single = expand_narrow(mut l, ty, x)
         return float_to_int(mut l, to, types.F32, single)
     }
     let (lo, hi) = float_int_bounds(to)
@@ -635,16 +627,7 @@ fn float_from_int(mut l: Lower, from: u32, ty: u32, x: ir.ValueId) -> ir.ValueId
 
 fn float_key(mut l: Lower, t: u32, bits: ir.ValueId) -> ir.ValueId {
     let sign = constant(mut l, sign_mask(t))
-    let mask = constant(
-        mut l,
-        if t == types.F16 {
-            65535u64
-        } else if t == types.F32 {
-            4294967295u64
-        } else {
-            int.U64_MAX
-        },
-    )
+    let mask = constant(mut l, int.U64_MAX >> (64 - types.format(t).width))
     let raw = wrap(mut l, ir.BitAnd, bits, mask)
     let negative = wrap(mut l, ir.BitAnd, raw, sign)
     let flip = select(mut l, negative, mask, sign)
@@ -666,7 +649,14 @@ fn log2_small(n: u64) -> u64 {
 fn ieee_value(mut l: Lower, code: u32, ty: u32, v: List[ir.ValueId]) -> ir.ValueId {
     if code == 23 || code == 24 {
         let size = unsigned_part(mut l, ty, v[0])
-        let inf = constant(mut l, infinity_bits(ty))
+        let inf = constant(
+            mut l,
+            if code == 23 {
+                infinity_bits(ty)
+            } else {
+                nan_threshold(ty)
+            },
+        )
         return compare(
             mut l,
             if code == 23 {

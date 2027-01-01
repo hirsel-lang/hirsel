@@ -448,7 +448,7 @@ fn twice(x: i64) -> Point { Point(x, x: 0) }             // refused: LANG-9, x i
 
 ### LANG-10: Built-in types
 
-The builtin type names are `bool`, `char`, `i8` to `i64`, `u8` to `u64`, `f16`, `f32`, `f64`,
+The builtin type names are `bool`, `char`, `i8` to `i64`, `u8` to `u64`, `f8e4m3`, `f8e5m2`, `bf16`, `f16`, `f32`, `f64`,
 `Inline` ([SEM-9](semantics.md#sem-9-inline-arrays)) and `Simd` ([SEM-11](semantics.md#sem-11-vectors)); unit `()` and tuples `(A, B, ..)` are
 written by syntax. Every other type a program names
 without declaring it is declared in the prelude ([core](core.md)), `Option`, `Result`,

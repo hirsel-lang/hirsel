@@ -41,13 +41,35 @@ fn byte() -> u8 { int.narrow(300u64) }                   // refused: LANG-13, 30
 
 ### SEM-2: Floats
 
-`f16`, `f32` and `f64` are IEEE 754 binary16, binary32 and binary64 with round-to-nearest-even and no mode
-state. A binary16 value has size and alignment two bytes. A literal such as `1.5f16`
-rounds directly from its decimal value. Expressions are evaluated as written: no contraction, reassociation or wider
-intermediates; `float.mul_add` fuses explicitly. Subnormals are kept and zero is signed, as
-IEEE 754 says. Every NaN an operation produces, `float.from_bits16`, `from_bits32` and `from_bits64`
-included, has one bit pattern: `0x7e00` for `f16`, `0x7fc00000` for `f32`,
-`0x7ff8000000000000` for `f64`. `float.to_int` truncates toward zero and returns `NaN` or
+The six binary floating-point types use these formats. Size and alignment are in bytes.
+The fraction excludes the implicit leading bit. The NaN column gives the sole representation
+produced by any operation, including a conversion from bits.
+
+| Type | Format | Size and alignment | Exponent | Fraction | Bias | Canonical NaN |
+|---|---|---:|---:|---:|---:|---|
+| `f8e4m3` | OCP E4M3 | 1 | 4 | 3 | 7 | `0x7f` |
+| `f8e5m2` | OCP E5M2 | 1 | 5 | 2 | 15 | `0x7e` |
+| `f16` | IEEE binary16 | 2 | 5 | 10 | 15 | `0x7e00` |
+| `bf16` | bfloat16 | 2 | 8 | 7 | 127 | `0x7fc0` |
+| `f32` | IEEE binary32 | 4 | 8 | 23 | 127 | `0x7fc00000` |
+| `f64` | IEEE binary64 | 8 | 11 | 52 | 1023 | `0x7ff8000000000000` |
+
+Every operation rounds the exact result once to nearest, breaking ties toward even.
+Expressions are evaluated as written. Only `float.mul_add` fuses a multiply and add.
+There is no mode state. Subnormals are kept and zero is signed.
+Literals such as `1.5bf16`, `1.5f16`, `1.5f8e4m3` and `1.5f8e5m2` round
+directly from decimal. A literal of these four narrow types that rounds outside the
+finite range is a LANG-3 error.
+
+The two 8-bit formats follow OCP OFP8 1.1 §5. In E4M3, exponent 15 still
+encodes finite values through 448, and only the two words of magnitude
+`0x7f` represent NaNs on input. There is no infinity. Overflow, division by zero
+and conversion from infinity produce the canonical NaN. At the upper boundary
+464 rounds to 448. E5M2 has infinities, its largest finite value is 57344,
+and 61440 rounds to positive infinity. These rules apply symmetrically to negative
+values. Other formats use IEEE nonfinite encodings.
+
+`float.to_int` truncates toward zero and returns `NaN` or
 `OutOfRange` as its error; integer-to-float conversions and narrowing float conversions
 round once to nearest even at the destination width. [core](core.md) lists every numeric conversion. `%` is integer-only.
 Floats are neither `key` nor `ordered`; `float.total_order` orders them by IEEE 754
@@ -67,6 +89,64 @@ Freestanding wasm32 evaluates a separate multiply and add with a rounding at eac
 operation. An explicit fused multiply-add rounds once at its result width. Minimum
 and maximum preserve the IEEE ordering of signed zeros. Their number forms return
 the numeric operand when exactly one operand is NaN and the canonical NaN when both are NaN.
+
+#### Rounding narrow results
+
+The following explains why the wider intermediates used by the native
+implementation give one rounding. Let p count the leading bit as well as the
+fraction. For `f16` and OFP8 the working precision is 24, and for `bf16` it
+is 53. In both cases the working exponent range includes every nonzero
+sum, difference, product, quotient and square root of finite operands as a
+normal number. For example, the least positive `bf16` product is 2⁻²⁶⁶.
+Using binary32 for that product could discard a bit needed for rounding.
+
+- A product uses at most 2p significant bits. For a sum or difference, if
+  the exponents of the leading bits differ by at most p + 2, alignment and
+  addition need at most 2p + 3 bits. At the top precision p = 11, a gap of
+  p + 2 already puts the smaller operand strictly below half of even the
+  narrower spacing at a power of two. Thus only gaps through p + 1 need
+  exact alignment, and 2p + 2 bits suffice. Larger gaps leave the larger
+  operand nearest. Subnormal sums and differences are exact multiples of
+  the smallest subnormal.
+- Scale a quotient to the binade [1, 2). Its denominator can be chosen
+  below 2ᵖ by normalizing the input significands and doubling the numerator
+  when needed. A rounding midpoint is a multiple of 2⁻ᵖ. Unless equal, the
+  distance from the quotient to that midpoint exceeds 2⁻²ᵖ. The working
+  error is at most 2⁻⁽²ᵖ⁺²⁾. For subnormal destinations the midpoint grid
+  in this binade only gets coarser. This also covers the zero boundary.
+  For square root, scale the radicand into [1, 4). Its distance from a
+  distinct squared midpoint is at least 2⁻²ᵖ. Dividing by the sum of the
+  two roots, less than four, gives the required separation.
+- For fused multiply-add, binary64 holds the exact product. For `f16` and
+  OFP8 every term is an integer multiple of 2⁻⁴⁸. A product and addend
+  close enough to cancel are aligned exactly. If the addend dominates,
+  a product below half the smaller adjacent spacing cannot move the
+  result across a midpoint. If the product dominates, the smallest addend
+  is 2⁻²⁴. For a finite narrow result, the span from the leading bit to
+  that bit is at most 41 positions. More generally, an addend large
+  enough to move a representable operand to a midpoint requires at most
+  p + 2 positions before its own significant bits. For `bf16`, TwoSum
+  recovers the exact residual of the binary64 addition. An inexact even
+  sum moves one binary64 step toward the residual. This leaves an odd
+  intermediate on the correct side of every destination midpoint.
+- Narrowing binary64 uses the retained bit, guard bit and discarded tail
+  directly. For binary16 hardware conversion, first discard the low 29
+  significand bits and set the last retained bit when the tail was nonzero.
+  Every half midpoint, including the zero boundary, is exactly representable
+  with an even last bit in binary32. This intermediate preserves equality
+  or the side of the midpoint. For a subnormal destination, adding a power
+  of two whose working spacing equals one destination subnormal performs
+  the one required rounding. Equal exponent ranges use a single bit shift
+  with parity and the discarded half interval.
+
+The decimal reader rounds from decimal digits with an exact remainder test.
+`std.float.parse8` and `parse16` take the result type by context or by one
+explicit type argument. Nonfinite spellings are outside the decimal grammar.
+`std.float.shortest8` and `shortest16` return the coefficient and decimal
+exponent of the magnitude. For each decimal scale, the two binary midpoints
+bound the permitted coefficients. Endpoints are included only for an even
+word. The first nonempty integer interval gives the shortest length. The
+nearest coefficient in that interval wins, with ties to even.
 
 ### SEM-3: Text
 
@@ -584,7 +664,7 @@ newer major declares.
 
 | family | inputs after the family and version |
 |---|---|
-| `unit`, `never`, `bool`, `char`, `u8` … `u64`, `i8` … `i64`, `f16`, `f32`, `f64`, `string` | none |
+| `unit`, `never`, `bool`, `char`, `u8` … `u64`, `i8` … `i64`, `f8e4m3`, `f8e5m2`, `f16`, `bf16`, `f32`, `f64`, `string` | none |
 | `list` (`Bytes` is `list` over `u8`), `option`, `desc` | the element's reference |
 | `map` | the key's reference, then the value's |
 | `result` | the `Ok` type's reference, then the `Error` type's |
@@ -921,7 +1001,7 @@ pub type Age: codec { age: u32, removed age_raw: String was age }   // refused: 
 
 ### SEM-11: Vectors
 
-`Simd[T, n]`, where `T` is an integer type, `f16`, `f32` or `f64`, `n` is an integer literal and n × size(`T`) is
+`Simd[T, n]`, where `T` is an integer or float type, `n` is an integer literal and n × size(`T`) is
 16 or 32, is a **vector** of `n` **lanes** of type `T`, numbered from 0. It is plain and
 copyable, and its size is n × size(`T`). It has the bounds every plain type that holds
 nothing has ([OWN-4](ownership.md#own-4-bounds)), `shareable`, `send`, `cross` and `inert`
@@ -1052,7 +1132,7 @@ The float operation table gives the comparison result types.
   A slice uses its own base and length. A named record column uses its row count,
   field visibility and borrow. Only the length-preserving overwrite may borrow the
   column mutably. `inline.lanes` and `inline.set_lanes` apply the same rules to an
-  `Inline[T, N]` of length N. For `Columns[f16]`, `Columns[f32]` and `Columns[f64]`, `columns.lanes`
+  `Inline[T, N]` of length N. For `Columns[F]` with a float F, `columns.lanes`
   and `columns.set_lanes` apply them to the sole column.
   `list.put_lanes(mut xs, v, k)` appends the first k lanes in order. It checks
   `k ≤ n` before reserve or raises `Bounds`. Growth follows
@@ -1073,8 +1153,9 @@ AddRoundKey. `simd.clmul` multiplies one explicitly selected 64-bit lane from
 each operand as polynomials over GF(2). Result lane zero holds coefficients
 0 through 63 and lane one holds coefficients 64 through 127.
 
-The float shapes are `Simd[f16, 8]`, `Simd[f16, 16]`, `Simd[f32, 4]`, `Simd[f32, 8]`, `Simd[f64, 2]` and
-`Simd[f64, 4]`. In the table, V is one shape, F is its lane type, n its lane
+Each float type supports both 16-byte and 32-byte packets. The 8-bit types
+have 16 or 32 lanes, the 16-bit types 8 or 16, `f32` 4 or 8, and `f64` 2 or 4.
+In the table, V is one shape, F is its lane type, n its lane
 count, and U its unsigned integer shape with the same lane count and width.
 Repeated letters require identical types. Each operation belongs to `simd`.
 SEM-2 applies to all float observations, including bit conversion, extraction,
@@ -1094,11 +1175,16 @@ memory and returned values.
 | `sum`, `reduce_min`, `reduce_max` | V → F | Reduce adjacent pairs using add, min or max as defined below. |
 | `dot` | V, V → F | Round each product to F, then reduce the products with the sum tree. |
 | `to_bits`, `from_bits` | V → U, U → V | Read or construct each SEM-2 word. Every NaN word denotes the canonical NaN. |
-| `widen`, `narrow` | f16×8 ↔ f32×8, f32×4 ↔ f64×4 | Convert all lanes in order. Widen numbers exactly. Narrow with one SEM-2 rounding. NaNs take the destination's canonical word. |
-| `widen_low`, `widen_high` | f16×n → f32×(n/2), f32×n → f64×(n/2) | Widen the contiguous low or high half in order. |
-| `narrow_pair` | f32×m, f32×m → f16×(2m) or f64×m, f64×m → f32×(2m) | Narrow the lanes of the first packet followed by those of the second. |
+| `widen`, `narrow` | A×n → B×n | Convert each lane by the corresponding scalar operation. |
+| `widen_low`, `widen_high` | A×n → B×(n/2) | Widen the contiguous low or high half in order. |
+| `narrow_pair` | A×m, A×m → B×(2m) | Narrow the lanes of the first packet followed by those of the second. |
 | `from_int` | `Simd[I, n]` or `Inline[I, n]` → V | Convert each integer directly to the expected float lane type with one nearest-even rounding. |
 | `to_int` | V → `Result[Inline[I, n], FloatError]` | The expected result supplies the integer type I. Return the whole array on success or the error from the lowest-index invalid lane. |
+
+A and B are float lane types subject to the same containment check as
+`float.widen` and `float.narrow`. Both shapes must exist. The half-packet and
+pair operations require distinct lane types. The result context selects B,
+or both types can be specified, as in `simd.widen_low::[f8e5m2, f32](v)`.
 
 I is any signed or unsigned 8-, 16-, 32- or 64-bit integer. Each lane of
 `to_int` truncates toward zero. NaN gives `NaN`; infinity or a truncated integer

@@ -67,7 +67,7 @@ float        = digits(digit), ".", digits(digit), [ exponent ], [ float-suffix ]
              | digits(digit), exponent, [ float-suffix ]
              | digits(digit), float-suffix ;
 exponent     = ( "e" | "E" ), [ "+" | "-" ], digits(digit) ;
-float-suffix = "f16" | "f32" | "f64" ;
+float-suffix = "bf16" | "f8e4m3" | "f8e5m2" | "f16" | "f32" | "f64" ;
 escape       = "\\", ( "\\" | '"' | "'" | "n" | "r" | "t" | "0" )
              | "\\x", hex-digit, hex-digit
              | "\\u{", hex-digit, { hex-digit }, "}" ;
