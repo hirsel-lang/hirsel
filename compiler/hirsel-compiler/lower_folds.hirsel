@@ -613,6 +613,18 @@ fn fold_expr(
         let bits = fold_resize(mut tree, mask, ty)
         return Some(fold_node(mut tree, ty, FoldOp(ir.BitAnd, bits, one)))
     }
+    if let ir.Binary(
+        op: ir.Shr,
+        ty: ir.I32,
+        left: a,
+        right: n,
+        fail: None,
+        ..,
+    ) = inst && s.root[ir.value_name(n)] == PR_NONE && s.offset[ir.value_name(n)] < 32 {
+        let input = fold_expr(b, s, u, c, g, ir.value_name(a), ir.I32, depth - 1, mut tree)?
+        let shifted = fold_node(mut tree, ir.I32, FoldShift(input, s.offset[ir.value_name(n)]))
+        return Some(fold_resize(mut tree, shifted, ty))
+    }
     if let Some(inner) = lane_narrowing(b, s, u, v, width) {
         return fold_expr(b, s, u, c, g, inner, ty, depth - 1, mut tree)
     }
@@ -952,6 +964,9 @@ fn fold_magnitude(nodes: List[FoldNode], at: u64, signed: bool) -> Option[u64] {
     let bits = rw_width(nodes[x].ty)
     if bits >= rw_width(nodes[at].ty) || sign && !signed {
         return None
+    }
+    if let FoldShift(_, n) = nodes[x].atom && nodes[x].ty == ir.I32 && sign && n < 32 {
+        return Some(1u64 << (31 - n))
     }
     if sign {
         Some(1u64 << (bits - 1))
@@ -2952,7 +2967,7 @@ type FoldInput: plain =
     | ByteSum(u64)
     | MaskBits(u64)
     | PairProducts(u64, u64)
-    | WordProducts(u64, u64)
+    | WordProducts(u64, u64, bool)
 
 fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
     let mut plain = EachTerm(f.term)
@@ -3002,8 +3017,13 @@ fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
     }
     let a = rw_width(nodes[x].ty)
     let d = rw_width(nodes[y].ty)
-    if a == 32 && d == 32 && !sx && !sy && rw_width(nodes[at].ty) == 64 && at == f.term {
-        return WordProducts(x, y)
+    if a == 32
+        && d == 32
+        && sx == sy
+        && (!sx || nodes[x].ty == ir.I32 && nodes[y].ty == ir.I32)
+        && rw_width(nodes[at].ty) == 64
+        && at == f.term {
+        return WordProducts(x, y, sx)
     }
     if a > 16
         || d > 16
@@ -3104,7 +3124,7 @@ fn fold_pieces(
     let input = rule.input
     let mut pieces: List[LanePair] = []
     let root = match input {
-        EachTerm(x) | ByteSum(x) | MaskBits(x) | PairProducts(x, _) | WordProducts(x, _) => x
+        EachTerm(x) | ByteSum(x) | MaskBits(x) | PairProducts(x, _) | WordProducts(x, _, _) => x
     }
     let width = rw_width(plan.nodes[root].ty) / 8
     for i in 0u64 .. list.len(data[root]) {
@@ -3131,12 +3151,26 @@ fn fold_pieces(
             x = lane_binary(mut w, mut g, "mul_i16", x, high)
         } else if let ByteSum(_) = input {
             x = lane_binary(mut w, mut g, "sad_i8", x, identity)
-        } else if let WordProducts(_, r) = input {
+        } else if let WordProducts(_, r, signed) = input {
+            let y = data[r][i]
             for name in ["low_i32", "high_i32"] {
                 let a = lane_binary(mut w, mut g, name, x, identity)
-                let d = lane_binary(mut w, mut g, name, data[r][i], identity)
+                let d = lane_binary(mut w, mut g, name, y, identity)
                 let product = fold_binary(mut w, mut g, ir.Mul, ir.U64, a, d)
                 ir.push(mut pieces, product)
+            }
+            if signed {
+                let sx = width_shifted(mut w, mut g, "sar_i32", x, 31)
+                let sy = width_shifted(mut w, mut g, "sar_i32", y, 31)
+                let a = lane_binary(mut w, mut g, "and", sx, y)
+                let b = lane_binary(mut w, mut g, "and", sy, x)
+                let adjust = lane_binary(mut w, mut g, "add_i32", a, b)
+                let lo = width_shifted(mut w, mut g, "shl_i64", adjust, 32)
+                let mask = fold_splat(mut w, mut g, 0xffffffff00000000, 8)
+                let hi = lane_binary(mut w, mut g, "and", adjust, mask)
+                let delta = lane_binary(mut w, mut g, "add_i64", lo, hi)
+                let last = list.len(pieces) - 1
+                pieces[last] = lane_binary(mut w, mut g, "sub_i64", pieces[last], delta)
             }
             continue
         } else if let PairProducts(l, r) = input {
@@ -3455,7 +3489,7 @@ fn fold_prefix(
         let ty = rule.ty
         match rule.input {
             EachTerm(x) | ByteSum(x) | MaskBits(x) => fold_uses(plan.nodes, x, mut used),
-            PairProducts(l, r) | WordProducts(l, r) => {
+            PairProducts(l, r) | WordProducts(l, r, _) => {
                 fold_uses(plan.nodes, l, mut used)
                 fold_uses(plan.nodes, r, mut used)
             }
