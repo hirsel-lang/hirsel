@@ -95,23 +95,6 @@ pkg fn placed_source(
     )
 }
 
-pkg fn placed_source_with_instance(
-    m: source.syntax.Module,
-    mut lines: List[check.FileLines],
-    def_path: String,
-    instance: String,
-    at: u32,
-) -> ForwardSource {
-    let (take file, line, col) = check.written_position(m, mut lines, at)
-    ForwardSource(
-        instance: ir.dup(instance),
-        def_path: ir.dup(def_path),
-        file: take file,
-        line: ir.narrow(line),
-        col: ir.narrow(col),
-    )
-}
-
 pkg fn analysis_used(a: Analysis) -> u64 {
     400000000 - a.budget
 }
@@ -478,28 +461,27 @@ fn push_cost_place(mut out: String, open: String, place: Option[(ForwardSource, 
     }
 }
 
-/// One expression's cost row up to its count, and the rest. Equal sites share both. A size
-/// that belongs to the kind of row but is not known is null, never zero, and one that does
-/// not belong is absent.
-pkg fn cost_row(
-    src: ForwardSource,
-    site: CostSite,
-    text: CostText,
-    target: String,
-) -> (String, String) {
-    let mut head = string.with_capacity(128)
-    push_kv_str(mut head, "[", src.def_path)
-    push_kv_str(mut head, ",", src.instance)
-    push_kv_str(mut head, ",", src.file)
-    fast_push_kv_u32(mut head, ",", src.line)
-    fast_push_kv_u32(mut head, ",", src.col)
-    push_kv_str(mut head, ",", cost_kind(site.kind))
-    push_kv_str(mut head, ",", site.outcome)
-    ir.put_text(mut head, ",")
-    let mut out = string.with_capacity(384)
+fn push_cost_definition(mut out: String, src: ForwardSource) {
+    push_kv_str(mut out, "[", src.def_path)
+    push_kv_str(mut out, ",", src.instance)
+}
+
+fn push_cost_site(mut out: String, file: String, line: u32, col: u32, site: CostSite) {
+    push_kv_str(mut out, ",", file)
+    fast_push_kv_u32(mut out, ",", line)
+    fast_push_kv_u32(mut out, ",", col)
+    push_kv_str(mut out, ",", cost_kind(site.kind))
+    push_kv_str(mut out, ",", site.outcome)
+    ir.put_text(mut out, ",")
+}
+
+fn push_cost_scope(mut out: String, src: ForwardSource, target: String) {
     ir.put_text(mut out, ",{\"evidence\":\"static\",\"scope\":\"static\"")
     push_kv_str(mut out, ",\"symbol\":", src.def_path)
     push_kv_str(mut out, ",\"target\":", target)
+}
+
+fn push_cost_details(mut out: String, site: CostSite, text: CostText) {
     push_kv_str(mut out, ",\"reason\":", site.reason)
     if let Some(d) = view site.decision {
         push_kv_str(mut out, ",\"pass\":", d.pass)
@@ -591,7 +573,74 @@ pkg fn cost_row(
     push_cost_place(mut out, ",\"refused_at\":{\"file\":", text.refused_at)
     push_cost_place(mut out, ",\"known_until\":{\"file\":", text.known_until)
     ir.put_text(mut out, "}}]")
+}
+
+/// One expression's cost row up to its count, and the rest. Equal sites share both. A size
+/// that belongs to the kind of row but is not known is null, never zero, and one that does
+/// not belong is absent.
+pkg fn cost_row(
+    src: ForwardSource,
+    site: CostSite,
+    text: CostText,
+    target: String,
+) -> (String, String) {
+    let mut head = string.with_capacity(128)
+    push_cost_definition(mut head, src)
+    push_cost_site(mut head, src.file, src.line, src.col, site)
+    let mut out = string.with_capacity(384)
+    push_cost_scope(mut out, src, target)
+    push_cost_details(mut out, site, text)
     (take head, take out)
+}
+
+pkg type BodyCosts {
+    definition: String,
+    scope: String,
+    rows: Map[String, (u64, u64)],
+}
+
+pkg fn body_costs(src: ForwardSource, target: String) -> BodyCosts {
+    let mut definition = string.with_capacity(128)
+    push_cost_definition(mut definition, src)
+    let mut scope = string.with_capacity(128)
+    push_cost_scope(mut scope, src, target)
+    BodyCosts(definition: take definition, scope: take scope, rows: map.new())
+}
+
+pkg fn count_cost(
+    mut costs: BodyCosts,
+    m: source.syntax.Module,
+    mut lines: List[check.FileLines],
+    src: ForwardSource,
+    offset: Option[u32],
+    site: CostSite,
+    text: CostText,
+    count: u64,
+) {
+    let mut room = string.byte_len(costs.definition) + string.byte_len(costs.scope) + 384
+    if let Some(d) = view site.decision {
+        room += string.byte_len(d.decision_evidence) + string.byte_len(d.next_step) + 192
+    }
+    let mut key = string.with_capacity(room)
+    ir.put_text(mut key, costs.definition)
+    if let Some(at) = offset {
+        let (file, line, col) = check.written_position(m, mut lines, at)
+        push_cost_site(mut key, file, ir.narrow(line), ir.narrow(col), site)
+    } else {
+        push_cost_site(mut key, src.file, src.line, src.col, site)
+    }
+    let split = string.byte_len(key)
+    ir.put_text(mut key, "\n")
+    ir.put_text(mut key, costs.scope)
+    push_cost_details(mut key, site, text)
+    map.update_or_insert(
+        mut costs.rows,
+        take key,
+        (split, 0u64),
+        scoped fn(mut row: (u64, u64)) {
+            row.1 += count
+        },
+    )
 }
 
 /// One definition's rows: each traced forwarding decision at its call, its
@@ -1105,50 +1154,49 @@ pkg fn detached_debug(image: Bytes, take remarks: List[String]) -> Result[(Strin
     Ok(detached_debug_finish(take state))
 }
 
+pkg fn span_bytes(spans: List[(u64, u64, u64)]) -> u64 {
+    let mut total = 0u64
+    for (_, start, end) in spans {
+        total += end - start
+    }
+    total
+}
+
+fn remarks_size(definitions: List[(u64, u64, u64)], costs: List[(u64, u64, u64)]) -> u64 {
+    let commas = int.saturating_sub(list.len(definitions) + list.len(costs), 1)
+    2 + commas + span_bytes(definitions) + span_bytes(costs)
+}
+
+fn append_rows(mut out: Bytes, parts: List[Bytes], spans: List[(u64, u64, u64)], first: bool) {
+    for i in 0u64 .. list.len(spans) {
+        if !first || i != 0 {
+            ir.push(mut out, b',')
+        }
+        let (w, start, end) = spans[i]
+        list.append(mut out, ir.slice_list(parts[w], start, end))
+    }
+}
+
+fn append_remarks(
+    mut out: Bytes,
+    parts: List[Bytes],
+    definitions: List[(u64, u64, u64)],
+    costs: List[(u64, u64, u64)],
+) {
+    ir.push(mut out, b'[')
+    append_rows(mut out, parts, definitions, true)
+    append_rows(mut out, parts, costs, list.is_empty(definitions))
+    ir.push(mut out, b']')
+}
+
 pkg fn remarks_json_slices(
     parts: List[Bytes],
     def_spans: List[(u64, u64, u64)],
     cost_spans: List[(u64, u64, u64)],
 ) -> Bytes {
-    let n_def = list.len(def_spans)
-    let n_cost = list.len(cost_spans)
-    let mut total = 2u64
-    for (_, start, end) in view def_spans {
-        total += end - start
-    }
-    if n_def > 1 {
-        total += n_def - 1
-    }
-    if n_def > 0 && n_cost > 0 {
-        total += 1
-    }
-    for (_, start, end) in view cost_spans {
-        total += end - start
-    }
-    if n_cost > 1 {
-        total += n_cost - 1
-    }
-    let mut out: Bytes = list.with_capacity(total)
-    ir.push(mut out, b'[')
-    for i in 0u64 .. n_def {
-        if i > 0 {
-            ir.push(mut out, b',')
-        }
-        let (w, start, end) = def_spans[i]
-        list.append(mut out, ir.slice_list(parts[w], start, end))
-    }
-    if n_def > 0 && n_cost > 0 {
-        ir.push(mut out, b',')
-    }
-    for i in 0u64 .. n_cost {
-        if i > 0 {
-            ir.push(mut out, b',')
-        }
-        let (w, start, end) = cost_spans[i]
-        list.append(mut out, ir.slice_list(parts[w], start, end))
-    }
-    ir.push(mut out, b']')
-    out
+    let mut out: Bytes = list.with_capacity(remarks_size(def_spans, cost_spans))
+    append_remarks(mut out, parts, def_spans, cost_spans)
+    take out
 }
 
 pkg fn detached_debug_slices(
@@ -1157,44 +1205,8 @@ pkg fn detached_debug_slices(
     def_spans: List[(u64, u64, u64)],
     cost_spans: List[(u64, u64, u64)],
 ) -> Result[(String, Bytes), String] {
-    let n_def = list.len(def_spans)
-    let n_cost = list.len(cost_spans)
-    let mut total = 2u64
-    for (_, start, end) in view def_spans {
-        total += end - start
-    }
-    if n_def > 1 {
-        total += n_def - 1
-    }
-    if n_def > 0 && n_cost > 0 {
-        total += 1
-    }
-    for (_, start, end) in view cost_spans {
-        total += end - start
-    }
-    if n_cost > 1 {
-        total += n_cost - 1
-    }
-    let mut state = detached_debug_begin(image, total)?
-    ir.push(mut state.out, b'[')
-    for i in 0u64 .. n_def {
-        if i > 0 {
-            ir.push(mut state.out, b',')
-        }
-        let (w, start, end) = def_spans[i]
-        list.append(mut state.out, ir.slice_list(parts[w], start, end))
-    }
-    if n_def > 0 && n_cost > 0 {
-        ir.push(mut state.out, b',')
-    }
-    for i in 0u64 .. n_cost {
-        if i > 0 {
-            ir.push(mut state.out, b',')
-        }
-        let (w, start, end) = cost_spans[i]
-        list.append(mut state.out, ir.slice_list(parts[w], start, end))
-    }
-    ir.push(mut state.out, b']')
+    let mut state = detached_debug_begin(image, remarks_size(def_spans, cost_spans))?
+    append_remarks(mut state.out, parts, def_spans, cost_spans)
     Ok(detached_debug_finish(take state))
 }
 
