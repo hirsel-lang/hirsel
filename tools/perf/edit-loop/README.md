@@ -44,6 +44,10 @@ taskset -c "$CPU" ./edit-loop compare "$HIRSEL" split-report --workload split --
 # Measure extra work in one helper with alternating program order.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" slope-report --workload slope --mode release --rounds 6
 
+# Compare three edits independently on each of the nine data structures.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" edits \
+  --benchmarks "$BENCHMARKS" --workload editkind --rounds 1
+
 # Five release rounds for one of the paired workloads.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" heap-release \
   --benchmarks "$BENCHMARKS" --workload heap --mode release
@@ -91,6 +95,7 @@ With `--silk`, put [Silk](https://github.com/silk-lang/silk) on `PATH` and keep 
 | `heap`, `hashmap`, `btree`, `unionfind`, `dlist`, `radix`, `rbtree`, `rtree`, `skiplist` | All nine data structures in the pinned repository, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
 | `split` | Hirsel only. Run the same 256 steps in eight and sixteen helpers. Requires explicit selection |
 | `slope` | Hirsel only. Run 32 and 512 steps in one helper. Requires explicit selection |
+| `editkind` | Hirsel only. Compare a comment, a local checksum seed and the usual shared constant on all nine drivers. Requires `--benchmarks PATH` and explicit selection |
 | `compiler` | Hirsel's production compiler and two local dependencies. Add `--compiler PATH` |
 
 The repository paths supply Git objects. They need the public benchmarks commit `49c4c9606b81f23d52507e10edcbda78b29d22c6` and the Hirsel commit `3ee359bca18610de052950159d6cc17b50f50893` respectively. The runner reads committed inputs without editing the checkouts. It creates a three-package workspace for the compiler with its test-only dependencies removed. Setup, locking, Go standard library preparation, result checks and hashing happen outside the timer.
@@ -120,6 +125,22 @@ Choose **One helper · Both sizes** in release or dev mode. The viewer pairs fir
 Each rate is `(reading at 512 steps − reading at 32 steps) / 4800`. The difference in measured IR operations before inlining must be exactly 4,800. User instructions and CPU ns each cover the outer back-end stages once. The viewer keeps signed differences and marks missing readings independently with a dash. The median and p95 controls leave these per-round rates unchanged. Inspect individual commands for actual clocks, including any front-end work that varied across first builds.
 
 The January 1 service budget uses measured incoming operations `I` and emissions `M`. It gives `max((1845 I + 4200 M) / 5, 1200 I / 20)` CPU ns. At equal emissions the difference works out to 369 CPU ns per added operation. This reference depends on the observed volume and covers only back-end service.
+
+### Compare changes to the same drivers
+
+Use `--workload editkind` to measure how much work a small source change triggers. It uses the same pinned Hirsel drivers and implementations as the data structure comparison. The default is release. Use `--mode dev` for a separate dev run. This diagnostic needs executable output and rejects `--mode check`, `--cargo` and `--silk`. The edits have only been verified for Hirsel.
+
+Each round runs 27 trials. Each driver gets three separate package IDs and directories. Reusing an executable after undo can leave the previous edit in saved body history, so every trial starts from the original files in a new package. Shared caches stay available. Compare **Repeat 2** with **Edit** inside each trial. The six commands build the original, repeat it twice, edit, repeat the edited build and undo. Timing covers each command through exit. An earlier save can still be settling.
+
+| Change | Edit in `driver.hirsel` | Expected work and output |
+|---|---|---|
+| Comment (`-trivia`) | Lowercase one letter in the opening comment | All checked bodies and native members reused. Zero rechecks, zero emissions and identical answers |
+| Local seed (`-local`) | Start one case’s checksum at 1 instead of 0 | Only that case function rechecked. Only its checksum changes, by one in the low word for R-tree |
+| Shared constant (`-shared`) | Change the usual `mix64` constant from `0x9E3779B97F4A7C15` to `0x9E3779B97F4A5003` | Only `mix64` rechecked. Its callers can cause several member emissions. Cases use the ordinary edited reference answers |
+
+Every edit must miss the executable cache, link a changed image and report a `direct_encode` count equal to native member misses. The two semantic edits must emit code and identify the edited body with `body_changed` and `OwnInputChanged`. The runner checks source and executable digests on repeats and undo. It runs `all 128 1 0` after every command, checking all ten case records against a pinned digest after sorting and removing only the measured `ns` field. The local references use the original C results with the chosen checksum incremented. One round checks 1,620 records.
+
+Open `viewer.html` locally or over HTTPS so the browser can verify output digests with Web Crypto. Load `edits/report.json` and choose **All structures · By edit**. Each row gives the median of the nine per-structure medians or p95 values for that change. Choose one structure’s **By edit** entry to compare its three trials, or choose a single change to inspect its commands. The clocks view pools the selected workloads. Use **Hirsel stage costs → Edit → Inspect individual commands** for individual measurements.
 
 ## Read the comparison
 

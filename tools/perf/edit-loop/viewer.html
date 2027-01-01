@@ -1002,8 +1002,26 @@
         split: ["split-8", "split-16"],
         slope: ["slope-32", "slope-512"],
       };
+      const editLabels = { trivia: "Comment", local: "Local seed", shared: "Shared constant" };
+      const editKinds = new Map();
+      groups.editkind = [];
+      labels.editkind = "All structures · By edit";
+      for (const name of structures) {
+        const group = "edits-" + name;
+        labels[group] = labels[name] + " · By edit";
+        groups[group] = [];
+        for (const [kind, label] of Object.entries(editLabels)) {
+          const workload = name + "-" + kind;
+          editKinds.set(workload, { name, kind });
+          labels[workload] = labels[name] + " · " + label;
+          groups[group].push(workload);
+          groups.editkind.push(workload);
+        }
+      }
+      const isStructure = (w) => structures.includes(w) || editKinds.has(w);
+      const isEditChoice = (w) => editKinds.has(w) || editKinds.has(groups[w]?.[0]);
       const arithmetic = (w) => groups.split.includes(w) ? "split" : groups.slope.includes(w) ? "slope" : null;
-      const hirselOnly = (w) => w === "compiler" || !!arithmetic(w);
+      const hirselOnly = (w) => w === "compiler" || !!arithmetic(w) || editKinds.has(w);
       const texts = (o, k) => (Object.hasOwn(o, k) ? o[k] : k);
       function median(xs) {
         xs.sort((a, b) => a - b);
@@ -1205,6 +1223,102 @@
         }
         return paired;
       }
+      function verifyEditKinds(v) {
+        if (!v.workloads.some((w) => editKinds.has(w))) return;
+        if (v.workloads.length !== editKinds.size || !v.workloads.every((w) => editKinds.has(w)) ||
+            v.structures_revision !== structureRevision || v.modes.length !== 1 || v.modes.includes("check") ||
+            v.settings?.HIRSEL_MAX_JOBS !== "1" || !/^[0-9a-f]{64}$/.test(v.hirsel_sha256) ||
+            Object.keys(v.versions ?? {}).join() !== "hirsel" || !v.versions.hirsel?.trim())
+          throw Error("Use all three edits of the nine pinned drivers with one Hirsel build tool.");
+        const ids = new Set(), programs = new Set();
+        const flags = ["build", ".", "--frozen", "--offline", "--metrics", "metrics.json", "-o", "program"];
+        if (v.modes[0] === "release") flags.push("--release");
+        for (const t of v.trials) {
+          const { id, workload, compiler, mode } = t.arm, { name, kind } = editKinds.get(workload);
+          const fixture = structureFixtures.get(name), comment = kind === "trivia";
+          const source = t.inputs_sha256, checked = recordedInput(v, t);
+          const invalid = (why) => { throw Error(workload + " · " + why); };
+          if (checked.issue) invalid(checked.issue);
+          if (!/^p[0-9a-f]{20}$/.test(id) || ids.has(id) || compiler !== "hirsel" || !t.program ||
+              t.generated != null || t.resume_edit != null || JSON.stringify(t.flags) !== JSON.stringify(flags) ||
+              t.arm.directory !== [workload, mode, compiler, t.arm.round].join("-"))
+            invalid("Unexpected or reused trial identity");
+          ids.add(id);
+          programs.add(t.program);
+          const sample = Object.fromEntries(t.samples.map((s) => [s.step, s]));
+          if (Object.keys(source).length !== 4 || !source["hirsel.lock"] || !source["hirsel.hdata"] ||
+              t.main_file !== "driver.hirsel" || t.edit_file !== t.main_file ||
+              source[t.main_file] !== fixture.driver || source[name + ".hirsel"] !== fixture.body ||
+              sample.edit.source_sha256 !== fixture[kind === "shared" ? "edited" : kind])
+            invalid("Unexpected driver, implementation or edit digest");
+          const probe = t.probes[0], hash = (x) => /^[0-9a-f]{64}$/.test(x);
+          if (t.probes.length !== 1 || probe.stdin !== "" || JSON.stringify(probe.argv) !== '["all","128","1","0"]' ||
+              probe.before !== fixture.answers.trivia || probe.after !== fixture.answers[kind])
+            invalid("Inconsistent structure probes");
+          const body = kind === "local" ? "case_" + fixture.seed : "mix64";
+          if (comment ? !t.before.startsWith("// ") || t.after !== "// " + t.before[3].toLowerCase() + t.before.slice(4)
+              : kind === "local" ? !t.before.startsWith("fn " + body + "(") || !t.before.endsWith("0") ||
+                t.after !== t.before.slice(0, -1) + "1"
+              : t.before !== "0x9E3779B97F4A7C15" || t.after !== "0x9E3779B97F4A5003")
+            invalid("Unexpected source change");
+          if (t.samples.map((s) => s.step).join() !== peerSteps.join()) invalid("Unexpected command order");
+          for (const s of t.samples) {
+            const m = s.metrics, image = cacheTally(m?.cache, "executable");
+            const phases = readings(m?.phases, false);
+            const hit = phases.has("artifact_hit");
+            if (m?.dropped !== 0 || !phases.size || !image || image.hits !== Number(hit) || image.misses !== Number(!hit) ||
+                (s.step !== "undo" && hit !== !["first", "edit"].includes(s.step)) ||
+                (!hit && !phases.has("check"))) invalid("Inconsistent executable cache evidence");
+            if (s.step === "first") {
+              const members = cacheTally(m.cache, "members");
+              if (members?.hits !== 0 || !members.misses) invalid("Expected fresh members on the first build");
+            }
+            const original = s.source_sha256 === sample.first.source_sha256;
+            if (!hash(s.executable_sha256) || s.executable_sha256 !== sample[original ? "first" : "edit"].executable_sha256 ||
+                sample.first.executable_sha256 === sample.edit.executable_sha256) invalid("Inconsistent executable digests");
+          }
+          const m = sample.edit.metrics, inv = m.invalidation;
+          const members = cacheTally(m.cache, "members");
+          const encodes = intactStages(m).filter((s) => s?.name === "direct_encode");
+          if (!m.phases.some((p) => p.name === "link") || !members || encodes.length !== 1 ||
+              encodes[0].count !== members.misses || (comment ? !members.hits || members.misses : !members.misses))
+            invalid("Inconsistent member emissions");
+          const expected = comment ? 0 : 1;
+          if (inv?.rechecked !== expected || inv.unnamed !== 0 || inv.dropped_body_rows !== 0 ||
+              !validCount(inv.reused) || !Array.isArray(inv.bodies) || inv.bodies.length !== expected ||
+              !inv.reasons || Array.isArray(inv.reasons) || Object.keys(inv.reasons).length !== expected ||
+              (comment ? !inv.reused : inv.reasons.body_changed !== 1 ||
+                inv.bodies[0].name !== "local/" + id + "@1/main/" + body ||
+                inv.bodies[0].reason !== "body_changed" || inv.bodies[0].cause !== "OwnInputChanged"))
+            invalid("Unexpected rechecked bodies");
+        }
+        if (programs.size !== 1) throw Error("Different Hirsel commands in one report.");
+      }
+      // Match structure_answer's canonical ten rows, excluding only the measured runtime.
+      async function verifyEditAnswers(v) {
+        if (!v.workloads.some((w) => editKinds.has(w))) return;
+        if (!crypto.subtle) throw Error("Open the viewer from a local file or HTTPS to check output digests.");
+        const digests = new Map(), encoder = new TextEncoder();
+        for (const t of v.trials) for (const s of t.samples) {
+          const invalid = () => { throw Error("Unexpected output for " + t.arm.workload + " · " + s.step); };
+          if (s.stdout?.length !== 1 || typeof s.stdout[0] !== "string") invalid();
+          const rows = s.stdout[0].replace(/\n$/, "").split("\n").map((line) => {
+            const r = JSON.parse(line);
+            if (Object.keys(r).sort().join() !== "case,checksum,n,ns,ops,rep,verify,warmup" ||
+                !validCount(r.ns) || !validCount(r.ops) || !r.ops || r.n !== 128 || r.rep !== 0 || r.warmup !== false ||
+                ![r.case, r.checksum, r.verify].every((x) => typeof x === "string" && x)) invalid();
+            return "{" + Object.keys(r).sort().filter((key) => key !== "ns")
+              .map((key) => JSON.stringify(key) + ": " + JSON.stringify(r[key])).join(", ") + "}";
+          });
+          if (rows.length !== 10) invalid();
+          const text = "[" + rows.sort().join(", ") + "]";
+          if (!digests.has(text)) {
+            const bytes = await crypto.subtle.digest("SHA-256", encoder.encode(text));
+            digests.set(text, Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join(""));
+          }
+          if (digests.get(text) !== t.probes[0][["edit", "repeat"].includes(s.step) ? "after" : "before"]) invalid();
+        }
+      }
       function validateReport(v) {
         if (!hasSmt(v) && v?.schema !== "hirsel-compile-comparison/v1")
           throw Error("Use viewer.html from the benchmark revision that wrote this report.");
@@ -1299,18 +1413,18 @@
           }
         if (totals !== ids.size) throw Error("Unexpected measurement count.");
         const paired = validateTrials(v, ids);
+        verifyEditKinds(v);
         const pairedProfiles = pairProfiles(v);
         return { paired, pairedProfiles };
       }
-      function setData(v) {
-        const { paired, pairedProfiles } = validateReport(v);
+      function setData(v, { paired, pairedProfiles } = validateReport(v)) {
         const ws = v.workloads.slice();
         const choices = { ...labels };
         for (const group of Object.keys(groups).reverse()) {
           const n = groups[group].filter((w) => ws.includes(w)).length;
           if (n >= 2) {
             ws.unshift(group);
-            if (!arithmetic(groups[group][0])) choices[group] += " (" + n + ")";
+            if (!arithmetic(groups[group][0]) && !isEditChoice(group)) choices[group] += " (" + n + ")";
           }
         }
         $("gopair").hidden = !paired.size;
@@ -1417,7 +1531,7 @@
             if (!selected.every((x) => x[field]?.n === data.rounds)) return null;
             return median(selected.map((x) => x[field][stat] / 1e6));
           });
-          plot.push({ name: large ? stepLabel("compiler", step) : label, val });
+          plot.push({ name: large || isEditChoice($("work").value) ? stepLabel($("work").value, step) : label, val });
         }
         table(["Step", "Command", "Process", "CPU"], plot, ms);
         $("legend").textContent = "Each column has its own scale";
@@ -1430,6 +1544,7 @@
       const count = (n) => (validCount(n) ? n.toLocaleString("en-US") : "—");
       function stepLabel(workload, step) {
         if (step === "first" && workload === "compiler") return "First";
+        if (step === "edit" && isEditChoice(workload)) return editKinds.get(workload)?.kind === "trivia" ? "Comment" : "Edit";
         if (step === "edit" && workload === "compiler") return "Next edit";
         if (step === "edit" && workload === "producer") return "Tariff edit";
         if (step === "edit" && workload === "generic") return "Weight edit";
@@ -2220,67 +2335,141 @@
       }
       // January 1 forecast in ns, rounded once. Each fixture pins the two source
       // files and the changed driver to the same revision as the size model.
-      const forecasts = new Map([
+      // Each answer hashes ten sorted case records, with only runtime removed.
+      const structureRevision = "49c4c9606b81f23d52507e10edcbda78b29d22c6";
+      const structureFixtures = new Map([
         ["heap", {
           bytes: 29593, first: [3436981, 1410648], edit: [1778278, 290112],
           body: "5649cacb68b50a7a9d734eda5532888ad1ff6763350d5bebc5c61c4775e3794c",
           driver: "042af436fc806dd0912fb0395654f8a364e93e68802162aabd25c287892eb7fb",
           edited: "3968fead4ba7da129dd3a8bcc3051881252d9d74da12b2574eeaf040d226c1ce",
+          seed: "build",
+          trivia: "fe0c1ab876eec648c9e8ea43850350ac65da8afa8fbc4273b9680dc6892e70f0",
+          local: "4aceea0a4336644f31a99bc03736af3718fac9a460027d0ba977695e75ee3941",
+          answers: {
+            trivia: "59c2add9649295b1acb611abb0d805a2d2313ab35d762c3a697c850b9a12eea6",
+            local: "5db928ae9c09ec5797a9e8597f91e9c501f6cb7d4024fad8743645ad6e63a82f",
+            shared: "dec58424eaa0c7bbd3104ac605f0984bcaadc73e1388c76a1e1d6617c5916aba",
+          },
         }],
         ["hashmap", {
           bytes: 27280, first: [3344193, 1341781], edit: [1773487, 290112],
           body: "0a76399f5cdc324c3dc58b8f359ad00bb500137bc698bd01a81a8cde9a0a98d5",
           driver: "7cc641895066451acaa3b3dfa651f0c269fcbc4f530be0a8ab30281a9d25dc29",
           edited: "85e39464f959311cf22808e180a8aac3ccf0a0d683d3609048cf91787d142311",
+          seed: "update",
+          trivia: "6531e7e8355f7d591f5cea195319c1bb7c85c832657208d45599cfa6ba4661b7",
+          local: "2573e2195f9246d3b03db39d10ed3b22b98fbd60ae3660c77ff5b0b5a1854b18",
+          answers: {
+            trivia: "894dcea58238991f8a4e70129f53a14029758d3e9eb4bf3716042d2a37cf0bd3",
+            local: "84875de6f70dab0d5e88355839ab5fea81761e5a3b4183f09afb4dd54ca44608",
+            shared: "811056e3b907028e1d7f38ee23f069dc619c6260bf204ffbc779f523b8e4f4f1",
+          },
         }],
         ["btree", {
           bytes: 56998, first: [4552840, 2239460], edit: [1788826, 290112],
           body: "bb34bea91bf0ab06860d1c3d4d6d547dd7ac8c2315b0a7758ae7fa9e57b87f83",
           driver: "75af59ba7280a5af034d6889dfa1caab2418bba0e2794225816cb8c09bd8600d",
           edited: "b0c3162ad57b35382e57d839ad63d0f1e362ecf1c746eb50f6686578fea61ca3",
+          seed: "delete_random",
+          trivia: "4daa9d4b6397986d395fb7f598c674c03a054b69cd1fa5af9b998ae4ef2768d7",
+          local: "6bedb4ec37b0c873adad755190dc78481d42a7ef410493935c1318a9cdf1e697",
+          answers: {
+            trivia: "a6acdf332d62e41ed90e0ea1d6300bdd75b515171ad49d763261c8a193de5b2f",
+            local: "66db2ee51e4dc6de8a3e3afc3acb8709fcd7b4fb40e0e01a8bad4abfdbaa36e9",
+            shared: "7dfb1257e2e86324ac81df0dabfe03e3239b7961ffc395b8d97f0aec943b7a79",
+          },
         }],
         ["unionfind", {
           bytes: 33640, first: [3603073, 1534084], edit: [1797821, 290112],
           body: "4ce9f365fa2fae7ea853a551d88e09a81d0bcd0db69cc418a885ba1ee3cd7e85",
           driver: "81fd4aa0c4b4e4d9da7645a0e7dee2435edac9922d95dbbe6e4fecd328dea3da",
           edited: "57d926d2c9190e02520fe192d1aea66f91faa73cedb9ea98bd872dafca5d8bc5",
+          seed: "set_size",
+          trivia: "c96e540e5c00a9aa7487b28964dfb7b9002257378be1ee0f9df542d49a3d1dfc",
+          local: "04b60a403fb165c8bfd5d24751ac844a9ebe8e492819f44d70790daafdb82b87",
+          answers: {
+            trivia: "8010419e0012d7aaaaa8baa7d5682d2a048234a0c121c505ce2972ca579a7e7f",
+            local: "a4c36ff25ce72b5f630656928b4aef98a56ef866ee15304e8176b68a36d58405",
+            shared: "59c36ddb5ec4825a6cf5cca08f1b210bb0145458649036f21d632ff47f5aaf88",
+          },
         }],
         ["dlist", {
           bytes: 27530, first: [3353971, 1349043], edit: [1785303, 290112],
           body: "7142a58a120f9fe842b7e4eb69d7e5b61459447cb2f89f70ff36433a31870de1",
           driver: "824354c810bd59faba8f46f4062b6ccf89b7529fdbba577720ab018ef45c52ad",
           edited: "28bf80169d2506c2ea089962165e08accf6a2d9e444c779a042a466f5ae91cad",
+          seed: "push_back",
+          trivia: "9920cf92f52fb917796646ce5f9caa75686541cd0194709edb7196ba4769e119",
+          local: "6679b9b1732b4c82f14ba526203b20fe9a08d210549042a3b1d018ae83778db3",
+          answers: {
+            trivia: "7731c05af48dbb7021600dd79078a9a18fd44fef6ff8e64c54599e31b758ea89",
+            local: "0f111cfad205c91c9343881637ee3190432add0d9a686e3be1eead58f563779e",
+            shared: "dd87b91ac628e2f121a57060286ada07fcc1bc01a4d61f6e7b168f76122b48e4",
+          },
         }],
         ["radix", {
           bytes: 128336, first: [7454740, 4394823], edit: [1860040, 290112],
           body: "a5f6e39183d808b83f03d7948ccd8fc67c18116a7c1d6229c5bf49d47502b733",
           driver: "2c463749b1035135f0daa80474975907d7f1fb7b5a80c4b1754bad35ba1c9111",
           edited: "085e8f10c0f621a6ddde49c2e40525d2bd69706ebded8ca65f1ce9fc08498cde",
+          seed: "remove",
+          trivia: "afe17c92feb4062a6397210fa8587105d7293a6b3fdd893f312db1ca1440d1e2",
+          local: "10845d62b8fa8cf890abbac098d864ea2c5f8ea11dd8655e5d4a5f490df436a8",
+          answers: {
+            trivia: "014b5e3296b306f632911bf087cff82fcb9412b4a717e4cae3d54ae513ac3c4f",
+            local: "cdaae0e58797c6510b5adc01602794bf76edd6cfb45683f89060f25a7242ad7a",
+            shared: "e072332a8156883308dc01c41b7ffc4a97f1fb4b043a7487b2890d83f8f76f15",
+          },
         }],
         ["rbtree", {
           bytes: 39978, first: [3859932, 1724908], edit: [1785122, 290112],
           body: "c8f348f0dd6da08ed95172899d133bbfb87d320c55f67f373b24c8c73e9e0698",
           driver: "a6c87c6958b17aae99ca5ef0ef48620fa648b0bda01ac53351bcd2c3d8f91872",
           edited: "92ad6fa043b7fee26db2e11978b0ab708195cdd8df379f40ae370a5add09b741",
+          seed: "delete_random",
+          trivia: "b281060c1f6498ec245b93c8557d77f80da7badc55d393d210546c34400556d3",
+          local: "5419f6d823e6383c19394d7656023d899dc39c2ebb61b8a3c02e3e83e36123b6",
+          answers: {
+            trivia: "f0d6a100f33f7cfa95e2f7fdabaa04fbc274fee97b9572a71a6811cac56f015c",
+            local: "f374db501043f38b91233af53ba74c51e14ca812564f117b3ea9adcf40cbed7b",
+            shared: "ef3c393900a64b4c43ef0b49dc4fbadac5b292d4d3d7c65c9ca0924da25f0b45",
+          },
         }],
         ["rtree", {
           bytes: 101846, first: [6376990, 3594270], edit: [1834030, 290112],
           body: "ba1960c564337bf80ab2a3218464f7d881607333eab189e366c79214ae48b730",
           driver: "01b573f8c6774f35dc406d74b090237101fb8ba61dac733f74ef42de72370a5e",
           edited: "e0e5d01ad0cde4b08d13c0a68fc6eb8bd0e91095af55f2c0e8e1f08253108146",
+          seed: "remove",
+          trivia: "ea36978092f87786af23244d156e31c1638390692ecc3e4de8af92367ac514e7",
+          local: "b32ca649986903f6f7a375601e5f253551e6686d06f5f54616816b8f4c9260f6",
+          answers: {
+            trivia: "bee594a2868356e129db050abcf9ecf3f1ebfc3a314f895607bce745f831ac6e",
+            local: "392503566ff0d112bd2d792930d04f28fa92d534965363f0a92454360f2041a8",
+            shared: "dd6a12cf7d978d92a4b64c1a28dd58c31891b97f4e226d10ab00453d3dbb2315",
+          },
         }],
         ["skiplist", {
           bytes: 52112, first: [4354772, 2092493], edit: [1788919, 290112],
           body: "0acc2511e4232c66acbc8aa360f8d498a2cbfec9fda5f206944d89007d5c346b",
           driver: "5d355e56aa800ceaba2beb2291c1c8537a11d53acdd89bf6055e5d420184016f",
           edited: "825f64e62761e65ded5dc52ff84993c50efa23bc61a0fc7aaf15add3a688de31",
+          seed: "delete_random",
+          trivia: "298df09b6a93e1d61965db4f2ed50150766fabdc1fbbf9e2e54310fe898a82cd",
+          local: "885c4d3f6d4c2d8b8636779176c90840f13755808a779344beb370cd7e971352",
+          answers: {
+            trivia: "aabeeaeb6cc4aef0c16822f0ede03fb59ac021065cbc89125e36aa3b68aaed35",
+            local: "cad73e89c30f34e94ad7a260942649ab0b58fcf27f7965f243d94edafcbfde92",
+            shared: "108698fbf88c19305fbd286c8dce9702303ddc27502164ecc513a0a889000971",
+          },
         }],
       ]);
       function showForecast(detail, trial, sample, parts, work) {
         const { workload, mode } = trial.arm, { step, metrics } = sample;
-        const entry = forecasts.get(workload);
+        const entry = structureFixtures.get(workload);
         if (!entry || !work || trial.arm.compiler !== "hirsel" || mode !== "release" || !["first", "edit"].includes(step) ||
-            data.structures_revision !== "49c4c9606b81f23d52507e10edcbda78b29d22c6" ||
+            data.structures_revision !== structureRevision ||
             data.settings?.HIRSEL_MAX_JOBS !== "1" || trial.generated != null || trial.resume_edit != null ||
             trial.main_file !== "driver.hirsel" || trial.edit_file !== trial.main_file ||
             trial.before !== "0x9E3779B97F4A7C15" || trial.after !== "0x9E3779B97F4A5003" ||
@@ -2404,7 +2593,8 @@
         }
         for (const [key, commands] of groups) {
           const { trial: { arm }, sample } = commands[0];
-          const step = sample.step === "edit" && arm.workload !== "compiler" ? "Body edit" : stepLabel(arm.workload, sample.step);
+          const step = sample.step === "edit" && arm.workload !== "compiler"
+            ? (editKinds.has(arm.workload) ? "Edit" : "Body edit") : stepLabel(arm.workload, sample.step);
           const prefix = step + " · " + modes[arm.mode] + " · ";
           const route = sample.metrics?.compiler_route;
           const time = durationMs(commands.reduce((max, r) => Math.max(max, r.sample.elapsed_ns), 0)) + " ms";
@@ -2653,7 +2843,8 @@
         const choice = Object.hasOwn(groups, w) ? groups[w].filter((k) => data.workloads.includes(k)) : [w];
         const rows = data.summary.filter((a) => choice.includes(a.workload) && a.mode === m);
         const large = w === "compiler";
-        const diagnostic = arithmetic(choice[0]);
+        const edits = editKinds.has(choice[0]);
+        const diagnostic = edits ? "editkind" : arithmetic(choice[0]);
         compilerEdits(large ? [m] : []);
         $("meta").textContent = runLabel();
         $("heading").textContent = (s === "median" ? "Median" : "p95") + " time (ms)";
@@ -2681,16 +2872,16 @@
                 ? ["first", "noop", "settled", "resume_edit", "edit", "repeat", "undo"]
                 : ["first", "noop", "settled", "edit"];
         observations((a) => choice.includes(a.workload) && a.mode === m, keys, s);
-        const names = diagnostic ? choice : ["hirsel", "go", "cargo", "silk", "rustc-incremental", "rustc", "gcc"].filter((p) =>
+        const series = (x) => edits ? editKinds.get(x.workload).kind : diagnostic ? x.workload : x.compiler;
+        const names = edits ? [...new Set(choice.map((id) => editKinds.get(id).kind))] : diagnostic ? choice : ["hirsel", "go", "cargo", "silk", "rustc-incremental", "rustc", "gcc"].filter((p) =>
           rows.some((r) => r.compiler === p),
         );
-        const series = diagnostic ? "workload" : "compiler";
         const plot = names.map((p) => ({
-          name: diagnostic ? labels[p] : compilers[p],
+          name: edits ? editLabels[p] : diagnostic ? labels[p] : compilers[p],
           sub: p === "rustc-incremental" ? "incremental" : p === "rustc" ? "direct" : "",
           cls: p === "hirsel" ? "chosen" : "",
           val: keys.map((k) =>
-            median(rows.filter((x) => x[series] === p && x.step === k).map((x) => x.wall_ns[s] / 1e6)),
+            median(rows.filter((x) => series(x) === p && x.step === k).map((x) => x.wall_ns[s] / 1e6)),
           ),
         }));
         if (large) {
@@ -2703,7 +2894,7 @@
             })),
             ms,
           );
-        } else table([diagnostic ? "Hirsel" : "Compiler", ...keys.map((k) => stepLabel(w, k))], plot, ms);
+        } else table([edits ? "Change" : diagnostic ? "Hirsel" : "Compiler", ...keys.map((k) => stepLabel(w, k))], plot, ms);
         $("legend").textContent = large ? "Shorter is faster" : "Each column has its own scale";
         explain +=
           how === "edit"
@@ -2715,7 +2906,11 @@
           explain += " Both programs run 256 arithmetic steps. The first helper changes its initial XOR from 17 to 18.";
         else if (diagnostic === "slope")
           explain += " One helper runs 32 or 512 arithmetic steps. Its initial XOR changes from 17 to 18.";
-        else if (data.trials.some((t) => t.generated && choice.includes(t.arm.workload)))
+        else if (edits) {
+          explain += " Each change starts in a separate package. Comment changes one letter, local seed changes one case and shared constant changes mix64.";
+          if (w === "editkind")
+            explain += " Each row shows the median of nine structure " + (s === "median" ? "medians." : "p95 values.");
+        } else if (data.trials.some((t) => t.generated && choice.includes(t.arm.workload)))
           explain += " Each generated trial uses fresh names and an eight-digit literal shared by all its compilers.";
         $("method").textContent = explain;
         if (diagnostic) {
@@ -3150,7 +3345,7 @@
         const w = $("program").value;
         const steps = profileSteps(w);
         const saved = $("op").value;
-        options($("op"), steps, { first: stepLabel(w, "first"), edit: w === "compiler" ? "Next edit" : "Body edit" });
+        options($("op"), steps, { first: stepLabel(w, "first"), edit: w === "compiler" || isEditChoice(w) ? stepLabel(w, "edit") : "Body edit" });
         if (steps.includes(saved)) $("op").value = saved;
         selectProfileStep();
       }
@@ -3234,8 +3429,8 @@
           return { issue: "Inconsistent source hashes" };
         const resume = t.resume_edit;
         const revision = workload === "compiler" ? run.compiler_revision
-          : structures.includes(workload) ? run.structures_revision : null;
-        if ((workload === "compiler" || structures.includes(workload)) && !text(revision))
+          : isStructure(workload) ? run.structures_revision : null;
+        if ((workload === "compiler" || isStructure(workload)) && !text(revision))
           return { issue: "Missing fixture revision" };
         if (!text(t.before) || !text(t.after) || t.before === t.after ||
             (workload === "compiler" && (!text(resume?.source) || !text(resume.expected) ||
@@ -3397,6 +3592,11 @@
         const from = step === "edit" ? t.resume_edit?.source ?? t.before : step === "undo" ? t.after : t.before;
         const to = step === "resume_edit" ? t.resume_edit?.source : step === "edit" ? t.after
           : step === "undo" ? t.before : null;
+        const edit = editKinds.get(t.arm.workload);
+        if (edit?.kind === "local") {
+          const seed = to ? from.at(-1) + " → " + to.at(-1) : (step === "repeat" ? t.after : from).at(-1);
+          return t.edit_file + " · case_" + structureFixtures.get(edit.name).seed + " · checksum seed " + seed;
+        }
         const change = to ? from + " → " + to : step === "repeat" ? t.after : from;
         const id = t.arm.workload === "compiler" ? " · Trial ID " + (compilerTrialID(t) || "unavailable") : "";
         return (t.edit_file || t.main_file || "Unknown file") + " · " + (change || "Unknown input") + id;
@@ -3634,7 +3834,6 @@
         $("diffLoss").selectedIndex = 0;
       }
       function setComparison(v) {
-        validateReport(v);
         comparison = compareRuns(data, v);
         $("runB").textContent = "B · " + runLabel(v) + " · " + (v.started_utc || "Time unknown");
         const notes = [];
@@ -3658,7 +3857,9 @@
           || edits.find((r) => r.mode === "release") || edits[0];
         for (const [id, field, title, names] of diffFilters) {
           const known = new Set(rows.map((r) => r[field]));
-          options($(id), ["*", ...Object.keys(names).filter((k) => known.has(k))], { ...names, "*": title });
+          const choices = { ...names, "*": title };
+          if (field === "step" && rows.some((r) => editKinds.has(r.workload))) choices.edit = "Edit";
+          options($(id), ["*", ...Object.keys(names).filter((k) => known.has(k))], choices);
           $(id).value = field === "workload" ? "*" : start[field];
         }
         $("diffSort").value = "slower";
@@ -3704,8 +3905,10 @@
         $("filebutton").disabled = $("secondButton").disabled = true;
         try {
           const run = JSON.parse(await f.text());
+          const validated = validateReport(run);
+          await verifyEditAnswers(run);
           if (e.target.id === "secondUpload") setComparison(run);
-          else setData(run);
+          else setData(run, validated);
         } catch (err) {
           $("err").textContent = "Report not loaded. " + err.message;
         } finally {
