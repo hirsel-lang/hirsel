@@ -440,10 +440,10 @@ Linux x86-64 and arm64 use glibc 2.28 and the system
 The x86-64 loader is `/lib64/ld-linux-x86-64.so.2`. The arm64 loader is
 `/lib/ld-linux-aarch64.so.1`. These paths and SONAMEs are part of the signed inventory.
 
-Every packaged build renames the prefix and uses the compiler there to create
-a project, compile a std-using program, and check
-both executables' stdout. It restores the prefix after both runs pass and
-removes the bundle on failure.
+Each native build moves the prefix, compiles a program against the standard
+library with the relocated compiler, and checks that the program prints
+`42` followed by a newline. A successful run restores the prefix. A failed
+run removes the bundle.
 
 Run `tools/toolchain-dist/build --check-fresh PREFIX` on a host with `readelf`
 and `bwrap`. The gate checks bundled ELF symbol versions, loaders, and shared
