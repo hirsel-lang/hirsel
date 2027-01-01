@@ -334,7 +334,7 @@ fn straight_node(
             if let Some(op) = machine.inline_bit_count(b, at) {
                 if op == machine.SwapBytes && (shift + bits != 64 || width == 1)
                     || op == machine.Clz && width > 2
-                    || op == machine.Ctz && width > 2 {
+                    || op == machine.Ctz && width > 4 {
                     return None
                 }
                 let arg = straight_count_arg(b, f, op, pk_arg(b, row, 0), bits)?
@@ -367,8 +367,7 @@ fn straight_node(
                 let x = pk_arg(b, row, 0)
                 if let machine.FFromI64 | machine.FFromU64 = op {
                     let input = straight_read(b, f, first, x, mut tree)?
-                    if input.width > width
-                        || input.width < 8 && input.signed && op != machine.FFromI64 {
+                    if input.width < 8 && input.signed && op != machine.FFromI64 {
                         return None
                     }
                     StraightFloat(op, list.len(tree.ops) - 1)
@@ -675,7 +674,9 @@ fn straight_fit(
             }
         }
         p.count += 1
-        if p.count % lanes == 0 || f.call != None && p.count <= 2 {
+        let halves = p.count == 2 && dst.width == 4 && list.len(p.tree.reads) == 1
+            && p.tree.reads[0].width == 8
+        if p.count % lanes == 0 || f.call != None && p.count <= 2 || halves {
             end = i + 1
             count = p.count
             p.tail = t
@@ -955,6 +956,17 @@ fn straight_bit(
         let mask = swap_table(mut w, mut g, width)
         return lane_binary(mut w, mut g, "pick_i8", x, mask)
     }
+    if width == 4 && op == machine.Ctz {
+        let zero = straight_const(mut w, mut g, 0)
+        let neg = lane_binary(mut w, mut g, "sub_i32", zero, x)
+        let bit = lane_binary(mut w, mut g, "and", x, neg)
+        let value = lane_op2(mut w, mut g, "from_i32_f32", [bit.lo, bit.hi])
+        let field = width_shifted(mut w, mut g, "shr_i32", value, 23)
+        let bias = straight_const(mut w, mut g, 127 * 0x100000001)
+        let exponent = lane_binary(mut w, mut g, "sub_i32", field, bias)
+        let max = straight_const(mut w, mut g, 32 * 0x100000001)
+        return lane_binary(mut w, mut g, "min_u8", exponent, max)
+    }
     let table = if op == machine.Popcnt {
         lane_table(mut w, mut g, 0x0302020102010100, 0x0403030203020201)
     } else if op == machine.Clz {
@@ -1084,16 +1096,64 @@ fn straight_round(
     lane_op2(mut w, mut g, name, [signed.lo, signed.hi])
 }
 
+fn straight_odd(
+    mut w: ir.Body,
+    mut g: Front,
+    input: StraightAccess,
+    signed: bool,
+    index: u64,
+) -> LanePair {
+    let x = straight_input(mut w, mut g, input, 8, index)
+    let biased = if signed {
+        let offset = straight_const(mut w, mut g, 1u64 << 48)
+        lane_binary(mut w, mut g, "add_i64", x, offset)
+    } else {
+        x
+    }
+    let top = width_shifted(mut w, mut g, "shr_i64", biased, 49)
+    let zero = straight_const(mut w, mut g, 0)
+    let small = lane_binary(mut w, mut g, "eq_i64", top, zero)
+    let mask = straight_const(mut w, mut g, 2047)
+    let low = lane_binary(mut w, mut g, "and", x, mask)
+    let discarded = lane_binary(mut w, mut g, "andnot", small, low)
+    let high = lane_binary(mut w, mut g, "xor", x, discarded)
+    let nonzero = lane_binary(mut w, mut g, "add_i64", discarded, mask)
+    let bit = straight_const(mut w, mut g, 2048)
+    let sticky = lane_binary(mut w, mut g, "and", nonzero, bit)
+    let odd = lane_binary(mut w, mut g, "or", high, sticky)
+    straight_cast(mut w, mut g, odd, input, 8, signed)
+}
+
 fn straight_vectors(mut w: ir.Body, mut g: Front, p: StraightGroup, pair: bool) {
     let width = p.out.width
     let base = straight_base(mut w, mut g, p.out)
+    if width == 4 && list.len(p.tree.ops) == 2 && p.tree.ops[1] == StraightFloat(machine.FFromI64, 0)
+        && p.tree.reads[0].width == 8 {
+        let src = p.tree.reads[0]
+        let callee = intrinsic_name(mut w, "f32_from_i64")
+        for i in 0u64 .. p.count {
+            let input = straight_load(mut w, mut g, src.base, src.offset + i * 8, 8)
+            let value = fresh_value(mut w)
+            let cast = intrinsic_call(mut w, callee, [input], [value])
+            list.push(mut g.insts, cast)
+            let a = lane_place(mut w, base, ir.narrow(i * 4), 4)
+            list.push(mut g.insts, ir.Place(address: a, fail: None))
+            list.push(mut g.insts, ir.Store(address: a, value: value))
+        }
+        return
+    }
     let mut pending = LanePair(lo: value_of(0), hi: value_of(0))
-    let packets = p.count * width / 16
+    let partial = p.count * width == 8
+    let packets = int.div_ceil(p.count * width, 16)
     for i in 0u64 .. packets {
         let mut data: List[LanePair] = []
         for op in p.tree.ops {
             let pair = match op {
-                StraightRead(j) => straight_input(mut w, mut g, p.tree.reads[j], width, i),
+                StraightRead(j) => if p.tree.reads[j].width > width {
+                    LanePair(lo: value_of(0), hi: value_of(0))
+                } else {
+                    straight_input(mut w, mut g, p.tree.reads[j], width, i)
+                },
                 StraightPick(n, lo, hi) => {
                     straight_pick(mut w, mut g, p.tree.reads[0], 16 * i, n, lo, hi)
                 }
@@ -1124,14 +1184,19 @@ fn straight_vectors(mut w: ir.Body, mut g: Front, p: StraightGroup, pair: bool) 
                     if let StraightRead(
                         at,
                     ) = p.tree.ops[j] && (k == machine.FFromI64 || k == machine.FFromU64) {
-                        straight_cast(
-                            mut w,
-                            mut g,
-                            x,
-                            p.tree.reads[at],
-                            width,
-                            k == machine.FFromI64,
-                        )
+                        let input = p.tree.reads[at]
+                        let signed = k == machine.FFromI64
+                        if input.width > width {
+                            let lo = straight_odd(mut w, mut g, input, signed, 2 * i)
+                            let hi = if partial {
+                                lo
+                            } else {
+                                straight_odd(mut w, mut g, input, signed, 2 * i + 1)
+                            }
+                            lane_binary(mut w, mut g, "narrow_f64", lo, hi)
+                        } else {
+                            straight_cast(mut w, mut g, x, input, width, signed)
+                        }
                     } else if k != machine.FSqrt && k != machine.FCanonical {
                         straight_round(mut w, mut g, x, width, k)
                     } else {
@@ -1155,7 +1220,11 @@ fn straight_vectors(mut w: ir.Body, mut g: Front, p: StraightGroup, pair: bool) 
             list.push(mut data, pair)
         }
         let value = data[list.len(data) - 1]
-        if pair && i % 2 == 0 && i + 1 < packets {
+        if partial {
+            let a = lane_place(mut w, base, 0, 8)
+            list.push(mut g.insts, ir.Place(address: a, fail: None))
+            list.push(mut g.insts, ir.Store(address: a, value: value.lo))
+        } else if pair && i % 2 == 0 && i + 1 < packets {
             pending = value
         } else {
             if pair && i % 2 != 0 {
@@ -1420,7 +1489,11 @@ fn straight_batch(
     let size = front_constant(mut w, mut g, batch)
     let stride = front_constant(mut w, mut g, group.count)
     let length = front_word(mut w, mut g, ir.Mul, axis.limit, stride)
-    let most = front_constant(mut w, mut g, int.U64_MAX / (group.count * width))
+    let mut widest = width
+    for src in p.tree.reads {
+        widest = order.max(widest, src.width)
+    }
+    let most = front_constant(mut w, mut g, int.U64_MAX / (group.count * widest))
     let mut safe = PR_NONE
     front_less(mut w, mut g, size, axis.limit, mut safe)
     front_less(mut w, mut g, axis.limit, most, mut safe)
