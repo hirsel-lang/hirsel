@@ -1,0 +1,296 @@
+// A report is a commit point. Progress files contain only evidence that has
+// already been observed. No one needs to rewrite all prior samples to add one.
+type ComparisonStart: codec + readable {
+    schema: String,
+    status: String,
+    started_utc: String,
+    host: String,
+    os: String,
+    cpu: String,
+    logical_cpu: u64,
+    hirsel: String,
+    hirsel_revision: String,
+    hirsel_sha256: String,
+    versions: Map[String, String],
+    settings: Map[String, String],
+    workloads: List[String],
+    modes: List[String],
+    rounds: u64
+}
+
+type ComparisonFailure: codec + readable {
+    schema: String,
+    status: String,
+    reason: String
+}
+
+type CommandRecord: codec + readable {
+    program: String,
+    argv: List[String],
+    stdin_sha256: String,
+    stream: String,
+    timeout_seconds: u64,
+    exit_code: Option[u8],
+    signal: Option[u8],
+    elapsed_ns: Option[u64],
+    peak_rss_bytes: Option[u64],
+    captured_bytes: Option[u64]
+}
+
+type TrialProgress: codec + readable {
+    arm: Arm,
+    cwd: String,
+    step: String,
+    phase: String,
+    edit_file: Option[String],
+    source_sha256: Option[String],
+    executable_sha256: Option[String],
+    measured: Option[CommandRecord],
+    command: Option[CommandRecord]
+}
+
+fn short_reason(why: String) -> String {
+    if string.byte_len(why) <= 1024 {
+        return clone(why)
+    }
+    let mut text = clone(why)
+    std.string.truncate_fit(mut text, 1021)
+    string.push(mut text, "...")
+    take text
+}
+
+fn evidence_json[T: codec + readable](value: T) -> Result[String, String] {
+    let fmt: std.json.Format[
+        T,
+    ] = std.json.interop(RejectUnknown) ?=> |_| "cannot prepare progress format"
+    let mut text = string.new()
+    std.json.push_typed(mut text, fmt, value) ?=> |_| "cannot encode progress"
+    Ok(take text)
+}
+
+fn save_record[T: codec + readable](root: Dir, path: String, value: T) -> Result[(), String] {
+    let tmp = "\(path).next"
+    let text = evidence_json(value)?
+    std.file.write(root, tmp, string.as_bytes(text)) ?=> |_| "cannot stage \(path)"
+    core.host.rename(root, tmp, path) ?=> |_| "cannot publish \(path)"
+    Ok(())
+}
+
+fn begin_run(
+    h: Host,
+    plan: Selection,
+    cpu: u64,
+    kit_start: Kit,
+    versions: Map[String, String],
+    started: String,
+) -> Result[(), String] {
+    let path = "\(plan.output)/progress"
+    std.dir.create_dir(h.root, path) ?=> |_| "cannot create \(path)"
+    let mut settings: Map[String, String] = map.new()
+    for (name, value) in compile_environment() {
+        map.insert(mut settings, clone(name), clone(value))
+    }
+    save_record(
+        h.root, "\(path)/run.json",
+        ComparisonStart(
+            schema: "hirsel-compile-progress/v1",
+            status: "incomplete",
+            started_utc: clone(started),
+            host: info(h, "uname", ["-n"])?,
+            os: info(h, "uname", ["-srm"])?,
+            cpu: field(h, "/proc/cpuinfo", "model name")?,
+            logical_cpu: cpu,
+            hirsel: clone(h.hirsel),
+            hirsel_revision: clone(kit_start.revision),
+            hirsel_sha256: clone(kit_start.sha256),
+            versions: clone(versions),
+            settings: take settings,
+            workloads: clone(plan.workloads),
+            modes: clone(plan.modes),
+            rounds: plan.rounds,
+        ),
+    )
+}
+
+// This rename commits a single run. Paired reports stay in a staging
+// directory until their parent directory is published as a unit.
+fn publish_report(root: Dir, output: String, json: String) -> Result[(), String] {
+    let dir = core.host.open_dir(root, output) ?=> |_| "cannot open \(output)"
+    std.file.replace_with(dir, "report.json", string.as_bytes(json), std.file.NoSync)
+        ?=> |_| "cannot publish \(output)/report.json"
+    Ok(())
+}
+
+fn finish_run(
+    h: Host,
+    output: String,
+    take outcome: Result[String, String],
+) -> Result[String, String] {
+    let Error(why) = view outcome else {
+        return take outcome
+    }
+    let reason = short_reason(why)
+    let failure = ComparisonFailure(
+        schema: "hirsel-compile-progress/v1",
+        status: "failed",
+        reason: clone(reason),
+    )
+    if result.is_err(save_record(h.root, "\(output)/failure.json", failure)) {
+        return Error("\(reason) (cannot save failure record in \(output))")
+    }
+    Error("\(reason) (incomplete comparison in \(output))")
+}
+
+// Always attempt cleanup but preserve the earlier failure if both operations fail.
+fn clean_build[T](h: Host, path: String, take outcome: Result[T, String]) -> Result[T, String] {
+    let cleanup = std.dir.remove_all(h.root, path)
+    if result.is_err(cleanup) && result.is_ok(outcome) {
+        return Error("cannot remove \(path)")
+    }
+    take outcome
+}
+
+fn start_command(
+    program: String,
+    argv: List[String],
+    input: Bytes,
+    diagnostics: bool,
+    seconds: u64,
+) -> CommandRecord {
+    CommandRecord(
+        program: clone(program),
+        argv: clone(argv),
+        stdin_sha256: std.sha256.hex(input),
+        stream: if diagnostics {
+            "stderr"
+        } else {
+            "stdout"
+        },
+        timeout_seconds: seconds,
+        exit_code: None,
+        signal: None,
+        elapsed_ns: None,
+        peak_rss_bytes: None,
+        captured_bytes: None,
+    )
+}
+
+fn exit_record(
+    mut command: CommandRecord,
+    answer: Result[(Termination, u64, Option[u64]), String],
+    count: u64,
+) -> Result[(), String] {
+    command.captured_bytes = Some(count)
+    let (status, ns, peak) = answer?
+    command.elapsed_ns = Some(ns)
+    command.peak_rss_bytes = peak
+    match status {
+        Exited(code) => {
+            command.exit_code = Some(code)
+            if code != 0 {
+                return Error("\(command.program) exited \(code)")
+            }
+        }
+        Signalled(sig) => {
+            command.signal = Some(sig)
+            return Error("\(command.program) received signal \(sig)")
+        }
+    }
+    Ok(())
+}
+
+fn save_failed_log(root: Dir, output: String, raw: Bytes) -> Result[(), String] {
+    let n = order.min(list.len(raw), 65536u64)
+    std.file.write(root, "\(output)/progress/failed.log", list.slice(raw, 0, n))
+        ?=> |_| "cannot write failed command log"
+    Ok(())
+}
+
+fn snapshot_if(h: Host, probe: Option[CpuProbe]) -> CpuSnapshot {
+    if let Some(selected) = view probe {
+        cpu_snapshot(h, selected)
+    } else {
+        CpuSnapshot(text: "", probe_ns: None)
+    }
+}
+
+// Snapshot command identity before launch. The child clock and both scheduler
+// snapshots exclude writing records, logs and metrics, even on an error path.
+fn recorded(
+    h: Host,
+    output: String,
+    mut p: TrialProgress,
+    phase: String,
+    program: String,
+    args: List[String],
+    input: Bytes,
+    environment: List[(String, String)],
+    diagnostics: bool,
+    seconds: u64,
+    probe: Option[CpuProbe],
+) -> Result[(Run, CpuSnapshot, CpuSnapshot), String] {
+    let active = "\(output)/progress/active.json"
+    p.phase = clone(phase)
+    let mut command = start_command(program, args, input, diagnostics, seconds)
+    p.command = Some(clone(command))
+    save_record(h.root, active, p)?
+    let mut raw: Bytes = []
+    let before = snapshot_if(h, probe)
+    let observation = command_bytes(
+        h,
+        p.cwd,
+        program,
+        args,
+        input,
+        environment,
+        diagnostics,
+        seconds,
+        mut raw,
+    )
+    let after = snapshot_if(h, probe)
+    let verdict = exit_record(mut command, observation, list.len(raw))
+    p.command = Some(take command)
+    let saved = save_record(h.root, active, p)
+    let build = phase == "build"
+    let file = "\(output)/\(p.arm.directory)/\(p.step)"
+    let metrics = if build && p.arm.compiler == "hirsel" {
+        core.host.rename_new(h.root, "\(p.cwd)/metrics.json", "\(file).metrics.json")
+    } else {
+        Ok(())
+    }
+    let log = if build {
+        // Successful build logs keep their existing 16 MiB admission limit.
+        // On refusal retain one bounded prefix, including binary diagnostics.
+        let n = if result.is_err(verdict) {
+            order.min(list.len(raw), 65536u64)
+        } else {
+            list.len(raw)
+        }
+        std.file.write(h.root, "\(file).log", list.slice(raw, 0, n))
+    } else {
+        Ok(())
+    }
+    if let Error(why) = view verdict {
+        if !build {
+            let _ = save_failed_log(h.root, output, raw)
+        }
+        if result.is_err(saved) || result.is_err(log) {
+            return Error("\(why) (failed to archive complete command evidence)")
+        }
+        return Error(clone(why))
+    }
+    saved?
+    log ?=> |_| "cannot write \(file).log"
+    metrics ?=> |_| "missing or repeated \(file).metrics.json"
+    let (_, ns, peak) = observation?
+    let text = match string.from_utf8(take raw) {
+        Ok(take text) => take text,
+        Error(raw) => {
+            if !build {
+                let _ = save_failed_log(h.root, output, raw)
+            }
+            return Error("\(program) wrote invalid UTF-8")
+        }
+    }
+    Ok((Run(ns, peak_rss_bytes: peak, text: take text), take before, take after))
+}

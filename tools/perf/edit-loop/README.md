@@ -2,6 +2,8 @@
 
 Use `edit-loop compare` to measure the time between launching a compiler and getting its result. It covers new applications, two unchanged invocations, a one-body edit, the next unchanged invocation and undo. The optional compiler workload also separates the first edit after the unchanged builds from a subsequent edit. [Edit to running result](#edit-to-running-result) measures the full build and application run for archived Hirsel projects.
 
+If the runner fails or stops, [inspect the validated steps and failed command](FAILED.md) in the output directory.
+
 ## Run a comparison
 
 Start in the Hirsel checkout on a quiet Linux x86-64 host. Choose one idle logical CPU from `taskset -pc $$`, preferably a performance core with an idle sibling. Set `CPU` to its number. Use an installed Hirsel kit with a sibling `revision` file, the normal shared cache, Git, GNU tar and coreutils. For external comparisons put rustc with edition 2024 support, Go and GCC on `PATH`. The data structures use Go 1.27. The compiler-only selection needs no peer toolchains.
@@ -142,11 +144,34 @@ Every edit must miss the executable cache, link a changed image and report a `di
 
 Open `viewer.html` locally or over HTTPS so the browser can verify output digests with Web Crypto. Load `edits/report.json` and choose **All structures · By edit**. Each row gives the median of the nine per-structure medians or p95 values for that change. Choose one structure’s **By edit** entry to compare its three trials, or choose a single change to inspect its commands. The clocks view pools the selected workloads. Use **Hirsel stage costs → Edit → Inspect individual commands** for individual measurements.
 
+## Interleave two installed Hirsel compilers
+
+Use `--against` to compare two installed compilers on the same inputs. Set `OTHER` to the absolute path of the second `hirsel` executable. Pass `"$HIRSEL"` on both sides for an A/A control. For example, after building the runner above, run a small control and a whole-compiler experiment.
+
+```bash
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" control \
+  --against "$HIRSEL" --workload slope --mode release --rounds 4
+
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" paired \
+  --against "${OTHER:?set the second installed hirsel path}" \
+  --compiler "$REPO" --workload compiler --mode release --rounds 2
+```
+
+A is the first path and B is the path after `--against`. The runner resolves both paths once, records each version, revision and executable SHA-256, then checks them again after measurement. It invokes only Hirsel. All workload selectors remain available, including `--benchmarks "$BENCHMARKS" --workload editkind`. Omit `--cargo` and `--silk`.
+
+For each workload, mode and round, the first side runs every command through undo, then the other side runs the same sequence. Order alternates each round within a workload and mode. An even number of rounds gives equal A-first and B-first counts. Both sides use their normal shared caches with separate working directories and package names. For a common `arm.id` the two `arm.package_id` values have prefixes `a_` and `b_`. Package manifests and locks are recorded separately. Source files, edits, flags and output probes must agree. Each command must still pass its ordinary checks, including undo and executable output where applicable.
+
+The output directory contains a paired `README.md` and a standard comparison report under each of `A/` and `B/`. Keep both `report.json` files. Each records its side, a common `pairing.run_id`, the other executable’s identity and the starting side of each trial pair in `pairing.first`, aligned with `trials`. Raw logs and compiler metrics sit under each side’s trial directories. For a run named `paired`, the runner collects evidence in `paired.incomplete/` and renames it to `paired/` only when both reports and the summary are ready. If the run stops, inspect [progress and failure records](FAILED.md) in `paired.incomplete/`.
+
+Open `A/report.json` in the [viewer](viewer.html), choose **Compare runs**, then open `B/report.json`. The viewer checks the shared run ID, side identities, order, source digests and probes. A and B keep their labels even if you open B first. Expand a row and select a round to see both commands together.
+
+Each step reports the number of pairs, order counts and B’s faster, tied and slower observations. The change in milliseconds is the median of `B − A` within each round. The percent change is the median of `100 × (B − A) / A` over those same pairs. Positive changes mean B took longer. The range covers the smallest through largest paired percentage. Every pair counts, even when work or compiler routes differ. Check the reported body, member and cache differences before attributing a change to execution speed. A/A controls help show how much results vary with scheduling and cache history.
+
 ## Read the comparison
 
 Open the [local viewer](viewer.html) in a browser and choose `full/report.json`. It reads the file locally and checks each compiler's command times against the reported median and p95 in every mode. Choose a program, build mode, step group and statistic. The data structure and generated groups give each program equal weight by taking the median of its per-program statistics. **Hirsel clocks** shows a dash when any readings for a clock are missing from the selection.
 
-### Compare two runs
+### Compare two independent runs
 
 Open the earlier report as run A. Choose **Compare runs**, then **Open second report** for run B. Both files stay in the browser. The other tabs continue to show A. Choose a different second file to replace B, or **Open report** to start over.
 
@@ -177,6 +202,10 @@ Choose a workload group and mode, then open **Hirsel stage costs**. Start with *
 - **Self wall** uses `self_ns`, the stage's wall time excluding child stages.
 - **Elapsed wall** uses `elapsed_ns`, the wall interval including child stages.
 - **Process CPU** uses `cpu_ns`, CPU time spent by the process during the stage, including child intervals. It can exceed elapsed wall time. Never add CPU to wall or sum nested stages.
+
+Open **Stage resources** for the largest RSS increase across the selected commands. Choose a round or rank by heap change, end RSS, worker or queue time, items, bytes or user instructions. Activate the value heading to see decreases first. Select a stage for the exact readings and original command. A dash means unavailable or outside the viewer’s exact integer range. Older reports can omit readings that their original metrics files kept.
+
+Heap change measures bytes held by the main thread. RSS change sums the process changes over the stage’s intervals. End RSS and the process lifetime peak are snapshots at the end of its last interval. The child peak comes from the runner at command exit and excludes a separate resident server. Never add nested readings or peaks. Worker time sums elapsed time across threads. Queue time measures elapsed time beyond the busiest thread. Each stage counts its own items and bytes. Reads cover local sources and caches, writes cover local caches.
 
 To investigate one slow invocation, choose the sequence containing the step. For example, choose **Edits and undo**, then **Undo** in **Hirsel stage costs**. The step menu shows the maximum command wall time for each mode and route. Open **Inspect individual commands** and select a workload and round. The list starts with the slowest command, even when none of its stages recur.
 

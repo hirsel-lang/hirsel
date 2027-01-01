@@ -1,0 +1,481 @@
+// Both files are ordinary comparison reports. The positions in first follow
+// the trials arrays, which have the same ordering on A and B.
+type Pairing: codec + readable {
+    run_id: String,
+    side: String,
+    first: List[String],
+    partner: InstalledCompiler
+}
+
+type InstalledCompiler: codec + readable + key {
+    program: String,
+    revision: String,
+    sha256: String,
+    version: String
+}
+
+type ScheduledTrials {
+    a: List[Trial],
+    b: List[Trial],
+    first: List[String]
+}
+
+fn first_side(round_index: u64, workload: u64, mode: u64, modes: u64) -> String {
+    // Use the stable workload index. The execution order rotates every round.
+    if (round_index + workload * modes + mode) % 2 == 0 {
+        "A"
+    } else {
+        "B"
+    }
+}
+
+fn other_side(side: String) -> String {
+    if side == "A" {
+        "B"
+    } else {
+        "A"
+    }
+}
+
+fn side_plan(plan: Selection, side: String) -> Selection {
+    let mut selected = clone(plan)
+    selected.output = "\(plan.output)/\(side)"
+    take selected
+}
+
+fn compiler_host(h: Host, program: String) -> Host {
+    Host(root: h.root, exec: h.exec, clock: h.clock, hirsel: clone(program))
+}
+
+// Keep the same generated identifiers in every source file. Only package
+// metadata and locks may differ, so A/A cannot reuse the other side's image.
+fn pair_package(side: String, id: String) -> String {
+    if side == "A" {
+        "a_\(id)"
+    } else {
+        "b_\(id)"
+    }
+}
+
+fn fixture_id(package: String) -> String {
+    for prefix in ["a_", "b_"] {
+        if let Some(id) = std.string.strip_prefix(package, prefix) {
+            return clone(id)
+        }
+    }
+    clone(package)
+}
+
+fn trial_package(a: Arm) -> String {
+    match a.package_id {
+        Some(id) => clone(id),
+        None => clone(a.id),
+    }
+}
+
+fn pair_manifest(mut c: CompileCase, id: String, package: String) -> Result[(), String] {
+    for i in 0u64 .. list.len(c.files) {
+        if c.files[i].0 == "hirsel.hdata" {
+            c.files[i].1 = patch(c.files[i].1, "local/\(id)", "local/\(package)")?
+            return Ok(())
+        }
+    }
+    Error("missing generated package manifest")
+}
+
+fn installed(h: Host, identity: Kit, versions: Map[String, String]) -> InstalledCompiler {
+    InstalledCompiler(
+        program: clone(h.hirsel),
+        revision: clone(identity.revision),
+        sha256: clone(identity.sha256),
+        version: clone(option.unwrap(map.get(versions, "hirsel"))),
+    )
+}
+
+fn matched_sources(a: Trial, b: Trial) -> Result[(), String] {
+    let name = view a.arm.workload
+    let manifest = if name == "compiler" {
+        "compiler/hirsel-compiler/hirsel.hdata"
+    } else {
+        "hirsel.hdata"
+    }
+    let lock = compile_lock(a.arm)
+    if a.arm.id != b.arm.id
+        || a.arm.workload != b.arm.workload
+        || a.arm.mode != b.arm.mode
+        || a.arm.round != b.arm.round
+        || a.arm.directory != b.arm.directory
+        || a.arm.package_id != Some(pair_package("A", a.arm.id))
+        || b.arm.package_id != Some(pair_package("B", b.arm.id)) {
+        return Error("different pair identities or reused package")
+    }
+    if a.flags != b.flags
+        || a.before != b.before
+        || a.after != b.after
+        || a.probes != b.probes
+        || a.edit_file != b.edit_file
+        || a.main_file != b.main_file {
+        return Error("different arguments, edits or probes")
+    }
+    if map.len(a.inputs_sha256) != map.len(b.inputs_sha256)
+        || !std.map.contains(a.inputs_sha256, manifest)
+        || !std.map.contains(a.inputs_sha256, lock)
+        || map.get(a.inputs_sha256, manifest) == map.get(b.inputs_sha256, manifest) {
+        return Error("missing inputs or shared package manifest")
+    }
+    for (path, sha) in a.inputs_sha256 {
+        let Some(other) = map.get(b.inputs_sha256, path) else {
+            return Error("missing paired input \(path)")
+        }
+        if path != manifest && path != lock && sha != other {
+            return Error("different input \(path)")
+        }
+    }
+    let expected = steps(name)
+    if list.len(a.samples) != list.len(expected) || list.len(b.samples) != list.len(expected) {
+        return Error("incomplete trial")
+    }
+    for j in 0u64 .. list.len(expected) {
+        let x = view a.samples[j]
+        let y = view b.samples[j]
+        if x.step != expected[j]
+            || y.step != expected[j]
+            || x.source_sha256 != y.source_sha256
+            || x.elapsed_ns == 0
+            || y.elapsed_ns == 0 {
+            return Error("different source, order or invalid clock at \(expected[j])")
+        }
+        // Structure stdout has independent ns readings. Both were already
+        // checked against the same oracle with only that field removed.
+        if !data_case(name) && x.stdout != y.stdout {
+            return Error("different output at \(expected[j])")
+        }
+    }
+    Ok(())
+}
+
+type PairStats {
+    a_first: u64,
+    b_first: u64,
+    faster: u64,
+    ties: u64,
+    slower: u64,
+    median_ns: f64,
+    median_pct: f64,
+    low_pct: f64,
+    high_pct: f64
+}
+
+fn sorted_middle(mut values: List[f64]) -> f64 {
+    list.sort(
+        mut values,
+        fn(a: f64, b: f64) -> Order {
+            if a < b {
+                Less
+            } else if b < a {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    let n = list.len(values)
+    (values[(n - 1) / 2] + values[n / 2]) / 2.0
+}
+
+fn paired_stats(pairs: List[(u64, u64, String)]) -> Result[PairStats, String] {
+    if list.is_empty(pairs) {
+        return Error("no paired commands")
+    }
+    let mut first = 0u64
+    let mut faster = 0u64
+    let mut ties = 0u64
+    let mut deltas: List[f64] = []
+    let mut change: List[f64] = []
+    for (a, b, order) in pairs {
+        if a == 0 || b == 0 || (order != "A" && order != "B") {
+            return Error("expected positive paired times and recorded order")
+        }
+        if order == "A" {
+            first += 1
+        }
+        if b < a {
+            faster += 1
+        } else if a == b {
+            ties += 1
+        }
+        let delta: f64 = if b < a {
+            0.0 - float.from_int(a - b)
+        } else {
+            float.from_int(b - a)
+        }
+        list.push(mut deltas, delta)
+        list.push(mut change, 100.0 * delta / float.from_int(a))
+    }
+    let n = list.len(pairs)
+    let middle = sorted_middle(mut change)
+    Ok(PairStats(
+        a_first: first,
+        b_first: n - first,
+        faster: faster,
+        ties: ties,
+        slower: n - faster - ties,
+        median_ns: sorted_middle(mut deltas),
+        median_pct: middle,
+        low_pct: change[0],
+        high_pct: change[n - 1],
+    ))
+}
+
+fn paired_work(mode: String, sample: CompileSample) -> (String, String) {
+    let Some(m) = sample.metrics else {
+        return ("Missing metrics", "unreported")
+    }
+    let (kind, members) = native_outcome(mode, m)
+    let checks = if let Some(inv) = m.invalidation && inv.reused <= int.U64_MAX - inv.rechecked {
+        "\(inv.rechecked)/\(inv.rechecked + inv.reused)"
+    } else {
+        "—"
+    }
+    (
+        "\(kind) · checks \(checks) · members \(members)",
+        option.unwrap_or(clone(m.compiler_route), "unreported"),
+    )
+}
+
+fn signed_cell(value: f64, digits: u64) -> String {
+    let mut text = if value > 0.0 {
+        "+"
+    } else {
+        ""
+    }
+    std.float.push_fixed64(mut text, value, digits)
+    take text
+}
+
+fn pair_table(
+    mut text: String,
+    a: Comparison,
+    b: Comparison,
+    order: List[String],
+    indices: List[u64],
+) -> Result[(), String] {
+    let first = view a.trials[indices[0]].arm
+    let mode = view first.mode
+    let name = view first.workload
+    string.push(mut text, "\n## \(name) · \(mode)\n\n")
+    string.push(
+        mut text,
+        "| Step | Pairs (AB / BA) | B faster / tied / slower | Median B − A (ms) | Median change | Range | Work or route differs |\n|---|---:|---:|---:|---:|---:|---:|\n",
+    )
+    let mut notes = string.new()
+    let commands = steps(name)
+    for j in 0u64 .. list.len(commands) {
+        let step = view commands[j]
+        let mut pairs: List[(u64, u64, String)] = []
+        let mut changed = 0u64
+        for i in indices {
+            let arm = view a.trials[i].arm
+            let x = view a.trials[i].samples[j]
+            let y = view b.trials[i].samples[j]
+            list.push(mut pairs, (x.elapsed_ns, y.elapsed_ns, clone(order[i])))
+            let left = paired_work(mode, x)
+            let right = paired_work(mode, y)
+            if left != right || left.1 == "unreported" || left.0 == "Missing metrics" {
+                changed += 1
+                let path = "\(arm.directory)/\(step).metrics.json"
+                string.push(
+                    mut notes, "- \(step) · round \(arm.round) · \(order[i]) first · [A](A/\(path)) \(left.1) · \(left.0) → [B](B/\(path)) \(right.1) · \(right.0)\n",
+                )
+            }
+        }
+        let stats = paired_stats(pairs)?
+        let delta = signed_cell(stats.median_ns / 1000000.0, 4)
+        let pct = signed_cell(stats.median_pct, 2)
+        let low = signed_cell(stats.low_pct, 2)
+        let high = signed_cell(stats.high_pct, 2)
+        string.push(
+            mut text, "| \(step) | \(list.len(pairs)) (\(stats.a_first) / \(stats.b_first)) | \(stats.faster) / \(stats.ties) / \(stats.slower) | \(delta) | \(pct)% | \(low)% to \(high)% | \(changed) |\n",
+        )
+    }
+    if notes != "" {
+        string.push(mut text, "\n\(notes)")
+    }
+    Ok(())
+}
+
+fn pair_header(mut text: String, label: String, compiler: InstalledCompiler) {
+    string.push(
+        mut text, "\n**[\(label)](\(label)/report.json)** · [command medians](\(label)/README.md)\n\n",
+    )
+    string.push(
+        mut text, "```text\n\(compiler.program)\n\(compiler.version)\nRevision \(compiler.revision)\nSHA-256 \(compiler.sha256)\n```\n",
+    )
+}
+
+fn pair_markdown(
+    a: Comparison,
+    b: Comparison,
+    left: InstalledCompiler,
+    right: InstalledCompiler,
+    order: List[String],
+) -> Result[String, String] {
+    let n = list.len(order)
+    if list.len(a.trials) != n
+        || list.len(b.trials) != n
+        || n != list.len(a.workloads) * list.len(a.modes) * a.rounds {
+        return Error("incomplete paired comparison")
+    }
+    let mut seen: std.set.Set[String] = std.set.new()
+    for i in 0u64 .. n {
+        let x = view a.trials[i]
+        let y = view b.trials[i]
+        if x.program != left.program
+            || y.program != right.program
+            || !std.set.insert(mut seen, clone(x.arm.id)) {
+            return Error("unexpected command or reused source ID at pair \(i + 1)")
+        }
+        matched_sources(x, y) ?=> |why| "\(x.arm.directory): \(why)"
+    }
+    let mut text = "# Interleaved Hirsel comparison\n\n\(a.host) · CPU \(a.logical_cpu) · \(a.started_utc) · \(n) complete trial pairs.\n"
+    pair_header(mut text, "A", left)
+    pair_header(mut text, "B", right)
+    if left.sha256 == right.sha256 {
+        string.push(mut text, "\n**A/A control.** The two executables have the same digest.\n")
+    }
+    string.push(
+        mut text,
+        "\nPositive changes mean B took longer. Each command is paired within its round. Percent change is 100 × (B − A) / A. The range spans all paired percentages. Work or route differences and unknown routes are listed and included. Open A/report.json then B/report.json in the viewer for individual pairs.\n",
+    )
+    for name in a.workloads {
+        for mode in a.modes {
+            let mut indices: List[u64] = []
+            for i in 0u64 .. n {
+                let arm = view a.trials[i].arm
+                if arm.workload == name && arm.mode == mode {
+                    list.push(mut indices, i)
+                }
+            }
+            if list.len(indices) != a.rounds {
+                return Error("missing pairs for \(name) \(mode)")
+            }
+            pair_table(mut text, a, b, order, indices)?
+        }
+    }
+    Ok(take text)
+}
+
+fn compare_pair(h: Host, plan: Selection, cpu: u64, output: String) -> Result[String, String] {
+    // Resolve live symlinks before pinning identities. A later kit promotion
+    // must not redirect either arm of an in-progress round.
+    let h_a = compiler_host(h, info(h, "realpath", ["-e", "--", clone(h.hirsel)])?)
+    let h_b = compiler_host(h, info(h, "realpath", ["-e", "--", clone(plan.against)])?)
+    let mut resolved = clone(plan)
+    resolved.against = clone(h_b.hirsel)
+    let side_a = side_plan(resolved, "A")
+    let side_b = side_plan(resolved, "B")
+    let kit_a = kit(h_a)?
+    let kit_b = kit(h_b)?
+    let versions_a = tool_versions(h_a, side_a)?
+    let versions_b = tool_versions(h_b, side_b)?
+    let left = installed(h_a, kit_a, versions_a)
+    let right = installed(h_b, kit_b, versions_b)
+    for dir in [clone(side_a.output), clone(side_b.output)] {
+        std.dir.create_dir(h.root, dir) ?=> |_| "cannot create \(dir)"
+    }
+    let started = info(h, "date", ["-u", "+%FT%TZ"])?
+    begin_run(h_a, side_a, cpu, kit_a, versions_a, started)?
+    begin_run(h_b, side_b, cpu, kit_b, versions_b, started)?
+    let load = load1(h)?
+    let mut tmp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+    string.push(mut tmp, "compile-")
+    let _ = std.dir.create_temp(h.root, mut tmp) ?=> |_| "cannot create build directory"
+    for side in ["A", "B"] {
+        std.dir.create_dir(h.root, "\(tmp)/\(side)") ?=> |_| "cannot create \(side) build root"
+    }
+    let run_id = std.sha256.hex(string.as_bytes("\(tmp)/\(started)/\(left.sha256)/\(right.sha256)"))
+    let path = "/sys/devices/system/cpu/cpu\(cpu)/topology/thread_siblings"
+    let mask = result.unwrap_or(info(h, "head", ["-1", take path]), "")
+    let outcome = trials(h_a, resolved, tmp, [], cpu_probe(mask, cpu))
+    let ScheduledTrials(
+        a: take runs_a,
+        b: take runs_b,
+        first: take order,
+    ) = clean_build(h, tmp, take outcome)?
+    if installed(h_a, kit(h_a)?, tool_versions(h_a, side_a)?) != left {
+        return Error("compiler A changed during measurement")
+    }
+    if installed(h_b, kit(h_b)?, tool_versions(h_b, side_b)?) != right {
+        return Error("compiler B changed during measurement")
+    }
+    let a = comparison_report(
+        h_a,
+        side_a,
+        cpu,
+        clone(started),
+        load,
+        kit_a,
+        take versions_a,
+        [],
+        take runs_a,
+        Some(Pairing(run_id: clone(run_id), side: "A", first: clone(order), partner: clone(right))),
+    )?
+    let b = comparison_report(
+        h_b,
+        side_b,
+        cpu,
+        take started,
+        load,
+        kit_b,
+        take versions_b,
+        [],
+        take runs_b,
+        Some(Pairing(run_id: take run_id, side: "B", first: clone(order), partner: clone(left))),
+    )?
+    let summary = pair_markdown(a, b, left, right, order)?
+    save_comparison(h_a, side_a.output, a)?
+    let second = save_comparison(h_b, side_b.output, b)
+    finish_pair(h.root, plan.output, output, summary, take second)
+}
+
+// Keep both progress trees until a single no-replace rename publishes everything.
+// On refusal discard only staged reports we wrote. Even an interrupted cleanup
+// leaves the evidence and any partial result under the .incomplete name.
+fn finish_pair(
+    root: Dir,
+    stage: String,
+    output: String,
+    summary: String,
+    take second: Result[(), String],
+) -> Result[String, String] {
+    if let Error(why) = view second {
+        let _ = std.file.remove(root, "\(stage)/A/report.json")
+        return Error(clone(why))
+    }
+    let published = publish_pair(root, stage, output, summary)
+    if result.is_err(published) {
+        for side in ["A", "B"] {
+            let _ = std.file.remove(root, "\(stage)/\(side)/report.json")
+        }
+    }
+    take published
+}
+
+fn publish_pair(
+    root: Dir,
+    stage: String,
+    output: String,
+    summary: String,
+) -> Result[String, String] {
+    let dir = core.host.open_dir(root, stage) ?=> |_| "cannot open \(stage)"
+    std.file.replace_with(dir, "README.md", string.as_bytes(summary), std.file.NoSync)
+        ?=> |_| "cannot publish \(stage)/README.md"
+    if result.is_err(core.host.rename_dir(root, stage, output)) {
+        let _ = std.file.remove(root, "\(stage)/README.md")
+        return Error("cannot publish paired comparison in \(output)")
+    }
+    for side in ["A", "B"] {
+        let _ = std.dir.remove_all(root, "\(output)/\(side)/progress")
+    }
+    Ok("\(output)/README.md")
+}

@@ -4,6 +4,7 @@ type Arm: codec + readable {
     compiler: String,
     round: u64,
     id: String,
+    package_id: Option[String],
     directory: String
 }
 
@@ -49,6 +50,7 @@ type CompileSummary: codec + readable {
 type Comparison: codec + readable {
     schema: String,
     status: String,
+    pairing: Option[Pairing],
     started_utc: String,
     ended_utc: String,
     host: String,
@@ -375,6 +377,11 @@ fn markdown(c: Comparison) -> String {
         "\(c.rounds) rounds"
     }
     let mut text = "# Compile comparison\n\n\(c.host) · \(c.cpu) · CPU \(c.logical_cpu) · \(c.started_utc) · \(rounds)\n\n"
+    if let Some(pair) = c.pairing {
+        string.push(
+            mut text, "**Side \(pair.side) only.** The comparison is incomplete until both reports and the [paired summary](../README.md) appear in the requested output directory.\n\n",
+        )
+    }
     for tool in ["hirsel", "rustc", "cargo", "go", "gcc", "silk"] {
         if let Some(version) = map.get(c.versions, tool) {
             let Some((line, _)) = string.next_split(version, 0, "\n") else {
@@ -554,11 +561,79 @@ fn tool_versions(h: Host, plan: Selection) -> Result[Map[String, String], String
 }
 
 fn compare(h: Host, plan: Selection) -> Result[String, String] {
+    let mut run = clone(plan)
+    if plan.against != "" {
+        let Error(NotFound) = std.dir.stat(h.root, plan.output) else {
+            return Error("expected a new output directory \(plan.output)")
+        }
+        run.output = "\(plan.output).incomplete"
+    }
+    std.dir.create_dir(h.root, run.output) ?=> |_| "expected a new output directory \(run.output)"
+    finish_run(h, run.output, compare_into(h, run, plan.output))
+}
+
+fn compare_into(h: Host, plan: Selection, output: String) -> Result[String, String] {
     let cpus = field(h, "/proc/self/status", "Cpus_allowed_list")?
     let cpu = int.parse_uint(cpus, 10)
         ?=> |_| "use taskset -c CPU to select one logical CPU, got \(cpus)"
+    if plan.against != "" {
+        return compare_pair(h, plan, cpu, output)
+    }
     let kit_start = kit(h)?
     let versions = tool_versions(h, plan)?
+    let started = info(h, "date", ["-u", "+%FT%TZ"])?
+    begin_run(h, plan, cpu, kit_start, versions, started)?
+    let load = load1(h)?
+    let mut tmp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+    string.push(mut tmp, "compile-")
+    let _ = std.dir.create_temp(h.root, mut tmp) ?=> |_| "cannot create build directory"
+    let go_setup: List[String] = if std.map.contains(versions, "go") {
+        ["build", "fmt", "math", "os", "runtime", "slices", "strconv", "time"]
+    } else {
+        []
+    }
+    let path = "/sys/devices/system/cpu/cpu\(cpu)/topology/thread_siblings"
+    let mask = result.unwrap_or(info(h, "head", ["-1", take path]), "")
+    let outcome = trials(h, plan, tmp, go_setup, cpu_probe(mask, cpu))
+    let ScheduledTrials(a: take runs, ..) = clean_build(h, tmp, take outcome)?
+    if kit(h)? != kit_start {
+        return Error("toolchain changed during measurement")
+    }
+    let current = tool_versions(h, plan)?
+    for tool in ["hirsel", "rustc", "cargo", "go", "gcc", "silk"] {
+        if map.get(versions, tool) != map.get(current, tool) {
+            return Error("\(tool) changed during measurement")
+        }
+    }
+    let report = comparison_report(
+        h,
+        plan,
+        cpu,
+        take started,
+        load,
+        kit_start,
+        take versions,
+        take go_setup,
+        take runs,
+        None,
+    )?
+    save_comparison(h, plan.output, report)?
+    let _ = std.dir.remove_all(h.root, "\(plan.output)/progress")
+    Ok("\(plan.output)/README.md")
+}
+
+fn comparison_report(
+    h: Host,
+    plan: Selection,
+    cpu: u64,
+    take started: String,
+    load: f64,
+    kit_start: Kit,
+    take versions: Map[String, String],
+    take go_setup: List[String],
+    take runs: List[Trial],
+    take pairing: Option[Pairing],
+) -> Result[Comparison, String] {
     let mut settings: Map[String, String] = map.new()
     for (name, value) in compile_environment() {
         map.insert(mut settings, clone(name), clone(value))
@@ -572,33 +647,9 @@ fn compare(h: Host, plan: Selection) -> Result[String, String] {
             compiler = Some(COMPILER_REVISION)
         }
     }
-    std.dir.create_dir(h.root, plan.output) ?=> |_| "expected a new output directory \(plan.output)"
-    let started = info(h, "date", ["-u", "+%FT%TZ"])?
-    let load = load1(h)?
-    let mut tmp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
-    string.push(mut tmp, "compile-")
-    let _ = std.dir.create_temp(h.root, mut tmp) ?=> |_| "cannot create build directory"
-    let go_setup: List[String] = if std.map.contains(versions, "go") {
-        ["build", "fmt", "math", "os", "runtime", "slices", "strconv", "time"]
-    } else {
-        []
-    }
-    let path = "/sys/devices/system/cpu/cpu\(cpu)/topology/thread_siblings"
-    let mask = result.unwrap_or(info(h, "head", ["-1", take path]), "")
-    let outcome = trials(h, plan, tmp, go_setup, cpu_probe(mask, cpu))
-    std.dir.remove_all(h.root, tmp) ?=> |_| "cannot remove \(tmp)"
-    let runs = outcome?
-    if kit(h)? != kit_start {
-        return Error("toolchain changed during measurement")
-    }
-    let current = tool_versions(h, plan)?
-    for tool in ["hirsel", "rustc", "cargo", "go", "gcc", "silk"] {
-        if map.get(versions, tool) != map.get(current, tool) {
-            return Error("\(tool) changed during measurement")
-        }
-    }
     let summary = compile_summary(plan, runs)?
-    let report = Comparison(
+    Ok(Comparison(
+        pairing: take pairing,
         schema: "hirsel-compile-comparison/v2",
         status: "ok",
         started_utc: take started,
@@ -621,13 +672,15 @@ fn compare(h: Host, plan: Selection) -> Result[String, String] {
         modes: clone(plan.modes),
         summary: take summary,
         trials: take runs,
-    )
+    ))
+}
+
+fn save_comparison(h: Host, output: String, report: Comparison) -> Result[(), String] {
     let fmt: std.json.Format[
         Comparison,
     ] = std.json.interop(RejectUnknown) ?=> |_| "cannot prepare comparison report"
     let mut json = string.new()
     std.json.push_typed(mut json, fmt, report) ?=> |_| "cannot encode comparison"
-    write_text(h, "\(plan.output)/report.json", json)?
-    write_text(h, "\(plan.output)/README.md", markdown(report))?
-    Ok("\(plan.output)/README.md")
+    write_text(h, "\(output)/README.md", markdown(report))?
+    publish_report(h.root, output, json)
 }
