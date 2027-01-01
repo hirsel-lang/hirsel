@@ -7,9 +7,9 @@ pure-Hirsel TOML 1.0 CLI (`htoml`, backed by `hirsel.ai/toml_ops` and
 ## Pinned Sources
 
 - **Hirsel subject:** [`hirsel-lang/htools`](https://github.com/hirsel-lang/htools/tree/78df9dd3cb5a00d5d79f29f4d7dde977092fb2be) at commit `78df9dd3cb5a00d5d79f29f4d7dde977092fb2be`
-  - `hirsel/tools/htoml/main.hirsel` (`sha256: f1968d37e000b34beb6704d42c65c008d07cebb3cd19d385363da78bbd020505`)
+  - `hirsel/tools/htoml/main.hirsel` (`sha256: dd2667dd70b53d4c08613d9d5eb7baf1705847d5fdb13ee37685ea1f2450d440`) with three obsolete `waits` markers removed
   - `hirsel/packages/toml_ops/toml_ops.hirsel` (`sha256: 03fd52b65afd11da2b53cd30d194af334f0679ddef530cd76d14a5ab4241af80`)
-  - Offline dependency [`hirsel.ai/toml@1`](https://github.com/hirsel-lang/formats/tree/b4138fc0cf2c674a8b91a1791d9234d8eda2376b/packages/toml) (`sha256:e3fc6d443993e892ebae34fa644e7b5beddacf4c1bfb92063daeb07095b707f6`) vendored under `vendor/`
+  - Offline dependency [`hirsel.ai/toml@1`](https://github.com/hirsel-lang/formats/tree/6eb7a7ac4bce872d8a8dc7cb4d141d1346287374/packages/toml) (`sha256:aab6c4f99fe9058ad41258bc8dd9509ddf3c4e43048591ce690c27905fdeac9d`) vendored under `vendor/`
   - Built with `--release --frozen --package-store vendor --target-cpu x86-64-v3`
 - **Upstream peer:** [`tamasfe/taplo`](https://github.com/tamasfe/taplo/tree/ab68333d17afab9319d0516b311a71bde828f900) `0.9.3` (`release-taplo-cli-0.9.3`, rev `ab68333d17afab9319d0516b311a71bde828f900`)
   - Tarball `taplo.tar.gz` SHA-256 (`sources.sha256`): `31d410c68f160dcc7f4fd6a4bd070c5be5320b0ad22051ee41b0fd46f011f871`

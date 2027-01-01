@@ -7,8 +7,9 @@ rows compare complete walks and filtered output on the same larger tree.
 ## Sources
 
 - [htools at dd997275](https://github.com/hirsel-lang/htools/tree/dd9972757ac2381f8862655c838b092a93cb63f9)
-  supplies `tools/hfd/main.hirsel` and `packages/fswalk`. The walker and its
-  laws are unchanged. The packaged CLI grants one core and distinguishes
+  supplies `tools/hfd/main.hirsel` and `packages/fswalk`. The walker passes raw path bytes to
+  scan_files and validates the UTF-8 of each returned name before filtering.
+  The packaged CLI grants one core and distinguishes
   argument errors (exit 2) from I/O errors (exit 1). Upstream returns 1 for both.
   The local workspace pins glob, regex, unicode, scan_files, scan and lz4 in
   `vendor/`. Its regex 2.8.5 differs from the shared perf workspace's 2.7.0.

@@ -11,8 +11,8 @@ process. Each scan builds fresh counts.
   extension dispatch, 2 KiB SIMD mask-block scanning, and single-buffer streaming
   for `-j 1`. The CLI adds `--no-ignore` and a request loop around the original
   scan for `--repeat`. It grants one core. The walker comes from the
-  [hfd workload](../hfd-walk-startup/README.md) with the current
-  `std.dir.path_text` API. A separate lock and store pin the same regex and
+  [hfd workload](../hfd-walk-startup/README.md) and validates individual
+  names from the raw scan_files listing. A separate lock and store pin the same regex and
   scan_files dependencies as hfd, plus term for hloc.
 - [tokei 15.0.0](https://github.com/XAMPPRocky/tokei/tree/c14f744716272fadeb27a74443cdffa0af35f82f)
   builds with its Cargo.lock and default features. The Makefile builds

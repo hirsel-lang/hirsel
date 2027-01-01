@@ -1,8 +1,9 @@
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 const SEED: u64 = 0x4843_5356;
 const SMALL_FILES: usize = 64;
@@ -121,10 +122,6 @@ fn run(bin: &Path, args: &[String], cwd: &Path) -> io::Result<(i32, Vec<u8>, Vec
     Ok((out.status.code().unwrap_or(128), out.stdout, out.stderr))
 }
 
-fn under(root: &Path, name: &str) -> PathBuf {
-    if root == Path::new(".") { PathBuf::from(name) } else { root.join(name) }
-}
-
 fn hcsv_args(command: &str, file: &Path) -> Vec<String> {
     match command {
         "count" | "headers" => vec![command.to_owned(), file.display().to_string()],
@@ -172,11 +169,11 @@ fn stats_match(hirsel: &[u8], xan: &[u8]) -> bool {
 }
 
 fn verify(root: &Path, hcsv: &Path, xan: &Path) -> io::Result<()> {
-    let warm = under(root, "fixtures/warm.csv");
+    let warm = PathBuf::from("fixtures/warm.csv");
     let mut h_answers = File::create(root.join("answers.hcsv.txt"))?;
     let mut x_answers = File::create(root.join("answers.xan.txt"))?;
     for file_no in 0..SMALL_FILES {
-        let file = under(root, &format!("fixtures/small/fixture-{file_no:02}.csv"));
+        let file = PathBuf::from(format!("fixtures/small/fixture-{file_no:02}.csv"));
         for command in ["count", "headers", "select", "slice", "filter-num", "filter-str"] {
             let ha = hcsv_args(command, &file);
             let xa = xan_args(command, &file);
@@ -218,7 +215,7 @@ fn verify(root: &Path, hcsv: &Path, xan: &Path) -> io::Result<()> {
     }
     let mut negative_passes = 0;
     for i in 0..32 {
-        let file = under(root, &format!("fixtures/negative/negative-{i:02}.csv"));
+        let file = PathBuf::from(format!("fixtures/negative/negative-{i:02}.csv"));
         let (ha, xa) = if i < 8 {
             (vec!["select".into(), format!("missing-{i}"), file.display().to_string()], vec!["select".into(), format!("missing-{i}"), file.display().to_string()])
         } else if i < 16 {
@@ -226,7 +223,7 @@ fn verify(root: &Path, hcsv: &Path, xan: &Path) -> io::Result<()> {
         } else if i < 24 {
             (vec!["select".into(), format!("missing-{i}"), file.display().to_string()], vec!["select".into(), format!("missing-{i}"), file.display().to_string()])
         } else {
-            let missing = under(root, &format!("fixtures/does-not-exist-{i}"));
+            let missing = PathBuf::from(format!("fixtures/does-not-exist-{i}"));
             (vec!["count".into(), missing.display().to_string()], vec!["count".into(), missing.display().to_string()])
         };
         let (hs, _, _) = run(hcsv, &ha, root)?;
@@ -238,33 +235,59 @@ fn verify(root: &Path, hcsv: &Path, xan: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn bench(engine: &str, row_name: &str, hcsv: &Path, xan: &Path, root: &Path) -> io::Result<()> {
-    let bin = if engine == "hcsv" { hcsv } else { xan };
-    let mut sink = io::sink();
-    let command = match row_name {
-        "cold-select" => "select",
+fn toggle(ctl: &mut File, ack: &mut File, command: &[u8]) -> io::Result<()> {
+    ctl.write_all(command)?;
+    let mut reply = [0; 5];
+    ack.read_exact(&mut reply)?;
+    if &reply != b"ack\n\0" {
+        return Err(io::Error::other("unexpected perf acknowledgement"));
+    }
+    Ok(())
+}
+
+fn bench(root: &Path, args: &[String]) -> io::Result<()> {
+    let [engine, row, hcsv, xan, flag, ctl, ack] = args else {
+        return Err(io::Error::other("expected ENGINE ROW HCSV XAN --perf-fifo CTL ACK"));
+    };
+    if flag != "--perf-fifo" {
+        return Err(io::Error::other("expected --perf-fifo"));
+    }
+    let bin = match engine.as_str() {
+        "hirsel" => hcsv,
+        "xan" => xan,
+        _ => return Err(io::Error::other("unknown benchmark engine")),
+    };
+    let command = match row.as_str() {
+        "cold-select" | "warm-select" => "select",
         "cold-count" => "count",
-        "warm-select" => "select",
         "warm-filter" => "filter-num",
         "warm-stats" => "stats",
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown benchmark row")),
+        _ => return Err(io::Error::other("unknown benchmark row")),
     };
-    if row_name.starts_with("cold") {
-        for i in 0..501 {
-            let file = under(root, &format!("fixtures/small/fixture-{:02}.csv", i % SMALL_FILES));
-            let args = if engine == "hcsv" { hcsv_args(command, &file) } else { xan_args(command, &file) };
-            let (status, out, err) = run(bin, &args, root)?;
-            if status != 0 { return Err(io::Error::new(io::ErrorKind::Other, format!("benchmark child failed {status}: {}", String::from_utf8_lossy(&err)))); }
-            sink.write_all(&out)?;
+    let cold = row.starts_with("cold");
+    let warm = Path::new("fixtures/warm.csv");
+    let bytes = if cold { 0 } else { root.join(warm).metadata()?.len() };
+    let mut ctl = File::options().write(true).open(ctl)?;
+    let mut ack = File::open(ack)?;
+    let mut launches = 0;
+    toggle(&mut ctl, &mut ack, b"enable\n")?;
+    let start = Instant::now();
+    for i in 0..if cold { 501 } else { 1 } {
+        let file = if cold {
+            PathBuf::from(format!("fixtures/small/fixture-{:02}.csv", i % SMALL_FILES))
+        } else {
+            warm.to_owned()
+        };
+        let argv = if engine == "hirsel" { hcsv_args(command, &file) } else { xan_args(command, &file) };
+        let (status, out, err) = run(Path::new(bin), &argv, root)?;
+        if status != 0 || out.is_empty() {
+            return Err(io::Error::other(format!("benchmark child failed {status}: {}", String::from_utf8_lossy(&err))));
         }
-    } else {
-        let file = under(root, "fixtures/warm.csv");
-        let args = if engine == "hcsv" { hcsv_args(command, &file) } else { xan_args(command, &file) };
-        let (status, out, err) = run(bin, &args, root)?;
-        if status != 0 { return Err(io::Error::new(io::ErrorKind::Other, String::from_utf8_lossy(&err).to_string())); }
-        sink.write_all(&out)?;
+        launches += 1;
     }
-    println!("{{\"engine\":\"{engine}\",\"row\":\"{row_name}\",\"launches\":{}}}", if row_name.starts_with("cold") { 501 } else { 1 });
+    let wall_ns = start.elapsed().as_nanos();
+    toggle(&mut ctl, &mut ack, b"disable\n")?;
+    println!("{{\"engine\":\"{engine}\",\"row\":\"{row}\",\"launches\":{launches},\"bytes\":{bytes},\"wall_ns\":{wall_ns}}}");
     Ok(())
 }
 
@@ -275,7 +298,7 @@ fn main() -> io::Result<()> {
     match args[2].as_str() {
         "generate" => generate(&root),
         "verify" => verify(&root, &PathBuf::from(&args[3]), &PathBuf::from(&args[4])),
-        "bench" => bench(&args[3], &args[4], &PathBuf::from(&args[5]), &PathBuf::from(&args[6]), &root),
+        "bench" => bench(&root, &args[3..]),
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown mode")),
     }
 }

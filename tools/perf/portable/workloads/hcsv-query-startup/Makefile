@@ -33,6 +33,7 @@ xan: xan.tar.gz
 	sha256sum "$(CURDIR)/$@" > "$(CURDIR)/xan.sha256"
 
 check: peer xan
+	(cd "$(root)" && grep -v '  xan.tar.gz$$' sources.sha256 | sha256sum --quiet -c - && cmp source/tools/hcsv/main.hirsel hirsel/main.hirsel)
 	./peer . generate
 	sha256sum --quiet -c "$(root)corpus.sha256"
 	./peer . verify "$(CURDIR)/hcsv" "$(CURDIR)/xan"
