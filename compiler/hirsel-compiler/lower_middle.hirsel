@@ -1338,3 +1338,164 @@ fn checked_linear(
     w.blocks[join].params = params
     w.blocks[join].insts = pk_range(end, ir.end(block.insts))
 }
+
+fn bounded_rounds(b: ir.Body, f: PrFlow, def: List[u64], q: Turning) -> Option[u64] {
+    if list.len(q.into) != 1 || list.len(q.back) != 1 || !natural_loop(f, q) { return None }
+    let ir.Branch(condition: c, yes: yes, no: no) = b.blocks[q.head].term else { return None }
+    if !q.inside[lane_target(b, yes)] || q.inside[lane_target(b, no)] { return None }
+    let at = def[ir.value_name(c)]
+    if at == PR_NONE { return None }
+    let ir.Compare(op: ir.Lt, ty: ir.U64, left: index, right: cap, ..) = b.insts[at] else {
+        return None
+    }
+    let pos = pr_param_index(b, q.head, index)
+    if pos == PR_NONE { return None }
+    let back = value_of(block_arg(b, q.back[0], pos))
+    let (x, 1) = constant_side(b, def, word_binary(b, def, back, ir.Add)?)? else { return None }
+    let count = word_const(b, def, cap)?
+    if x != index || count == int.U64_MAX { return None }
+    Some(count + 1)
+}
+
+fn bounded_steps(
+    b: ir.Body,
+    sites: BoundSites,
+    incoming: List[List[u64]],
+    inner: Turning,
+    pos: u64,
+    budget: u64,
+) -> Option[List[u64]] {
+    let root = ir.value_name(ir.param(b, inner.head, pos))
+    let mut room = budget
+    let mut pending: List[u64] = [block_arg(b, inner.back[0], pos)]
+    let mut checked: List[u64] = []
+    let mut left = 64u64
+    while let Some(x) = list.pop(mut pending) {
+        if x == root { continue }
+        if left == 0 { return None }
+        left -= 1
+        let t = sites.home[x]
+        if t == PR_NONE || !inner.inside[t] || t == inner.head { return None }
+        let i = sites.defs[x]
+        if i == PR_NONE {
+            let at = pr_param_index(b, t, value_of(x))
+            if at == PR_NONE || list.is_empty(incoming[t]) || list.len(incoming[t]) > left {
+                return None
+            }
+            for e in incoming[t] {
+                list.push(mut pending, block_arg(b, e, at))
+            }
+        } else {
+            let ir.Binary(op: ir.Add, ty: ty, left: l, right: r, fail: fault, ..) = b.insts[i]
+                else { return None }
+            if ty != ir.U64 && (ty != ir.I64 || fault != None) { return None }
+            let (prior, n) = beside_const(b, sites.defs, l, r)?
+            if n > room { return None }
+            room -= n
+            if fault != None { list.push(mut checked, i) }
+            list.push(mut pending, ir.value_name(prior))
+        }
+    }
+    Some(take checked)
+}
+
+fn counted_increment(
+    b: ir.Body,
+    f: PrFlow,
+    sites: BoundSites,
+    inner: Turning,
+    slot: u64,
+    back: u64,
+    mut uses: List[u64],
+) -> Option[u64] {
+    let v = ir.param(b, inner.head, slot)
+    let next = block_arg(b, inner.back[0], slot)
+    let (prior, 1) = constant_side(b, sites.defs, word_binary(b, sites.defs, value_of(next), ir.Add)?)?
+        else { return None }
+    if prior != v { return None }
+    let ir.Branch(condition: c, no: exit, ..) = b.blocks[inner.head].term else { return None }
+    let ir.Compare(left: index, right: cap, ..) = b.insts[sites.defs[ir.value_name(c)]]
+        else { return None }
+    let pos = pr_param_index(b, inner.head, index)
+    let start = value_of(block_arg(b, inner.into[0], pos))
+    if word_const(b, sites.defs, start) != Some(0) { return None }
+    if list.is_empty(uses) { uses = pr_uses(b) }
+    if uses[next] != 1 || uses[ir.value_name(v)] != 2 { return None }
+    let mut t = back
+    for _ in 0u64 .. 8 {
+        if t == 0 || f.exc[t] || list.len(f.preds[t]) != 1 { return None }
+        if t == lane_target(b, exit) { return Some(ir.value_name(cap)) }
+        t = f.preds[t][0]
+    }
+    None
+}
+
+fn nested_counters(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || !know_flow(b, mut known) { return None }
+    let Some(f) = view known.flow else { return None }
+    if list.is_empty(f.headers) { return None }
+    let mut candidates = 0u64
+    for t in f.order {
+        if !f.headers[t] || b.blocks[t].params.len < 2 { continue }
+        let r = b.blocks[t].insts
+        if r.len == 0 { continue }
+        if let ir.Compare(op: ir.Lt, ty: ir.U64, ..) = b.insts[ir.end(r) - 1] {
+            candidates += 1
+        }
+    }
+    if candidates < 2 { return None }
+    let sites = bound_sites(b, f)?
+    let loops = loop_groups(b, f, false, None)
+    let mut uses: List[u64] = []
+    let mut by_head: List[u64] = []
+    ir.fill(mut by_head, list.len(b.blocks), PR_NONE)
+    let mut incoming: List[List[u64]] = []
+    let mut owned: Option[ir.Body] = None
+    for i in 0u64 .. list.len(loops) {
+        let inner = view loops[i]
+        let Some(columns) = bounded_rounds(b, f, sites.defs, inner) else { continue }
+        for k in 0u64 .. int.widen(b.blocks[inner.head].params.len) {
+            let from = block_arg(b, inner.into[0], k)
+            let home = sites.home[from]
+            if home == PR_NONE || by_head[home] == PR_NONE { continue }
+            let outer = view loops[by_head[home]]
+            if !outer.inside[inner.head] { continue }
+            let x = value_of(from)
+            let p = pr_param_index(b, home, x)
+            if p == PR_NONE
+                || block_arg(b, outer.back[0], p) != ir.value_name(ir.param(b, inner.head, k)) {
+                continue
+            }
+            let seed = value_of(block_arg(b, outer.into[0], p))
+            let Some(initial) = word_const(b, sites.defs, seed) else { continue }
+            let Some(rows) = bounded_rounds(b, f, sites.defs, outer) else { continue }
+            if list.is_empty(incoming) { incoming = pk_incoming_edges(b, f) }
+            let room = (int.U64_MAX - initial) / rows / columns
+            let Some(items) = bounded_steps(b, sites, incoming, inner, k, room) else { continue }
+            if list.len(items) != 1 {
+                for at in items { set_inst(b, mut owned, at, unchecked(b.insts[at])) }
+                continue
+            }
+            let back = f.src[outer.back[0]]
+            let Some(limit) = counted_increment(b, f, sites, inner, k, back, mut uses)
+                else { continue }
+            set_inst(b, mut owned, items[0], unchecked(b.insts[items[0]]))
+            if let Some(mut w) = owned {
+                let sum = fresh_value(mut w)
+                let step = word_op(ir.Add, sum, x, value_of(limit))
+                crc_append(mut w, back, [step], b.origins[items[0]])
+                w.pool[int.widen(b.edges[outer.back[0]].args.start) + p] = sum
+                w.pool[int.widen(b.edges[inner.back[0]].args.start) + k] = x
+            }
+        }
+        by_head[inner.head] = i
+    }
+    let Some(take mut w) = take owned else { return None }
+    w = keep_reached(w, reached_blocks(w))
+    if !list.is_empty(uses) {
+        let flow = pr_flow(pr_exits(w))?
+        let _ = pr_same_params(mut w, flow, PR_NONE)
+        let _ = drop_unused(mut w, flow)
+    }
+    Some(take w)
+}
