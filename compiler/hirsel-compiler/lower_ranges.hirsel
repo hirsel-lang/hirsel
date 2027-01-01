@@ -1,0 +1,160 @@
+fn range_arm(
+    b: ir.Body,
+    q: Turning,
+    first: ir.EdgeId,
+    latch: u64,
+    mut path: List[u64],
+) -> Option[u64] {
+    let mut edge = first
+    loop {
+        let t = lane_target(b, edge)
+        if t == latch {
+            return Some(int.widen(edge.id))
+        }
+        if !q.inside[t] || t == q.head || list.contains(path, t) {
+            return None
+        }
+        ir.push(mut path, t)
+        match b.blocks[t].term {
+            ir.Jump(e) => {
+                edge = e
+            },
+            ir.Branch(yes: y, no: n, ..) => {
+                let left = q.inside[lane_target(b, y)]
+                let right = q.inside[lane_target(b, n)]
+                if left == right {
+                    return None
+                }
+                edge = if left {
+                    y
+                } else {
+                    n
+                }
+            },
+            ir.Switch(..)
+                | ir.Raise(..)
+                | ir.Return(..)
+                | ir.Unreachable
+                | ir.Propagate => return None,
+        }
+    }
+}
+
+// Once the first range is exhausted, every back edge on the second arm
+// passes the same index to the same test. Split at that transition.
+fn split_ranges(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> Option[ir.Body] {
+    let head = b.blocks[q.head]
+    if head.insts.len != 1
+        || list.len(q.into) != 1
+        || list.len(q.back) != 1
+        || list.len(q.blocks) > 16
+        || b.task_base != 0 {
+        return None
+    }
+    let ir.Branch(condition: v, yes: first, no: second) = head.term else {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        result: r,
+        left: index,
+        right: end,
+    ) = b.insts[int.widen(head.insts.start)] else {
+        return None
+    }
+    let pos = pr_param_index(b, q.head, index)
+    if r != v || pos == PR_NONE || made_in(u, ir.value_name(end)) || !natural_loop(f, q) {
+        return None
+    }
+    let after = lane_target(b, second)
+    if list.len(f.preds[after]) != 1
+        || b.blocks[after].params.len != 0
+        || b.blocks[after].insts.len != 1
+        || b.raises[after] != b.raises[q.head] {
+        return None
+    }
+    let ir.Branch(..) = b.blocks[after].term else {
+        return None
+    }
+    let latch = f.src[q.back[0]]
+    let ir.Jump(back) = b.blocks[latch].term else {
+        return None
+    }
+    if int.widen::[u32, u64](back.id) != q.back[0] || list.len(f.preds[latch]) != 2 {
+        return None
+    }
+    let next = value_of(arg_of(b, q.back[0], pos))
+    let pass = pr_param_index(b, latch, next)
+    if pass == PR_NONE {
+        return None
+    }
+    let mut prefix: List[u64] = [q.head]
+    let a = range_arm(b, q, first, latch, mut prefix)?
+    let mut suffix: List[u64] = []
+    let z = range_arm(b, q, second, latch, mut suffix)?
+    if a == z
+        || arg_of(b, z, pass) != ir.value_name(index)
+        || arg_of(b, a, pass) == ir.value_name(index)
+        || list.len(prefix) + list.len(suffix) + 1 != list.len(q.blocks) {
+        return None
+    }
+    for t in suffix {
+        if list.contains(prefix, t) {
+            return None
+        }
+    }
+    ir.push(mut prefix, latch)
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    let mut size = 0u64
+    for t in prefix {
+        let blk = b.blocks[t]
+        size += int.widen::[u32, u64](blk.insts.len)
+        if size > LOOP_INSTS || f.exc[t] {
+            return None
+        }
+        for i in int.widen(blk.params.start) .. ir.end(blk.params) {
+            ir.push(mut defs, ir.value_name(b.pool[i]))
+        }
+        for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let ir.Drop(..) | ir.Tick(..) | ir.Call(..) = b.insts[i] {
+                return None
+            }
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+        }
+    }
+    let mut w = ir.dup(b)
+    let mut k = Copied(value: [], address: [], block: [], out: [], flushes: PR_NONE)
+    pr_grow(mut k.value, int.widen(b.values))
+    pr_grow(mut k.address, list.len(b.addresses))
+    pr_grow(mut k.block, list.len(b.blocks))
+    for v in defs {
+        if v < int.widen(b.values) {
+            k.value[v] = ir.value_name(fresh_value(mut w))
+        }
+    }
+    for j in 0u64 .. list.len(prefix) {
+        k.block[prefix[j]] = list.len(b.blocks) + j
+    }
+    for t in prefix {
+        unroll_block(b, t, b.blocks[t].term, mut k, mut w)
+    }
+    let start = k.block[q.head]
+    let ir.Branch(condition: test, yes: enter, ..) = w.blocks[start].term else {
+        return None
+    }
+    let mut args: List[ir.ValueId] = []
+    for j in int.widen(head.params.start) .. ir.end(head.params) {
+        ir.push(mut args, copied(k, b.pool[j]))
+    }
+    let leave = fresh_edge(mut w, q.head, args)
+    w.blocks[start].term = ir.Branch(condition: test, yes: enter, no: leave)
+    w.edges[q.into[0]].target = ir.BlockId(id: ir.narrow(start))
+    w.blocks[q.head].insts = b.blocks[after].insts
+    w.blocks[q.head].term = b.blocks[after].term
+    let out = keep_reached(w, reached_blocks(w))
+    let flow = pr_flow(pr_exits(out))?
+    let _ = bound_defs(out, flow)?
+    Some(out)
+}
