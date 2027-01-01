@@ -59,6 +59,31 @@ fn parts_hash(parts: &[&str]) -> u64 {
         .fold(parts.len() as u64, |h, x| h.rotate_left(9) ^ text_hash(x))
 }
 
+struct Pcg(u128);
+impl Pcg {
+    fn draw(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(0x2360ed051fc65da44385df649fccf645)
+            .wrapping_add(0x5851f42d4c957f2d14057b7ef767814f);
+        let hi = (self.0 >> 64) as u64;
+        let mix = (hi ^ (hi >> 32)).wrapping_mul(0xda942042e4dd58b5);
+        (mix ^ (mix >> 48)).wrapping_mul((self.0 as u64) | 1)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        if n.is_power_of_two() {
+            return self.draw() & (n - 1);
+        }
+        let limit = n.wrapping_neg() % n;
+        loop {
+            let wide = self.draw() as u128 * n as u128;
+            if wide as u64 >= limit {
+                return (wide >> 64) as u64;
+            }
+        }
+    }
+}
+
 fn leading_zeros_u8(reps: usize) -> (u128, usize, u64) {
     let xs: Vec<_> = words(4128).into_iter().map(|x| x as u8).collect();
     let mut sum = 17u64;
@@ -4440,6 +4465,879 @@ fn equal_bytes(reps: usize) -> (u128, usize, u64) {
     (elapsed, reps * 4096, digest)
 }
 
+fn append_u16_be(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = Vec::with_capacity(8192);
+        let start = Instant::now();
+        for &x in black_box(&src) {
+            out.extend_from_slice(&(x as u16).to_be_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn put_u16_be(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = vec![0u8; 8192];
+        let start = Instant::now();
+        for (dst, &x) in out.chunks_exact_mut(2).zip(black_box(&src)) {
+            dst.copy_from_slice(&(x as u16).to_be_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_u16_le(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = Vec::with_capacity(8192);
+        let start = Instant::now();
+        for &x in black_box(&src) {
+            out.extend_from_slice(&(x as u16).to_le_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn put_u16_le(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = vec![0u8; 8192];
+        let start = Instant::now();
+        for (dst, &x) in out.chunks_exact_mut(2).zip(black_box(&src)) {
+            dst.copy_from_slice(&(x as u16).to_le_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_u32_be(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = Vec::with_capacity(16384);
+        let start = Instant::now();
+        for &x in black_box(&src) {
+            out.extend_from_slice(&(x as u32).to_be_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn put_u32_be(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = vec![0u8; 16384];
+        let start = Instant::now();
+        for (dst, &x) in out.chunks_exact_mut(4).zip(black_box(&src)) {
+            dst.copy_from_slice(&(x as u32).to_be_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_u32_le(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = Vec::with_capacity(16384);
+        let start = Instant::now();
+        for &x in black_box(&src) {
+            out.extend_from_slice(&(x as u32).to_le_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn put_u32_le(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = vec![0u8; 16384];
+        let start = Instant::now();
+        for (dst, &x) in out.chunks_exact_mut(4).zip(black_box(&src)) {
+            dst.copy_from_slice(&(x as u32).to_le_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_u64_be(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = Vec::with_capacity(32768);
+        let start = Instant::now();
+        for &x in black_box(&src) {
+            out.extend_from_slice(&(x as u64).to_be_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn put_u64_be(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = vec![0u8; 32768];
+        let start = Instant::now();
+        for (dst, &x) in out.chunks_exact_mut(8).zip(black_box(&src)) {
+            dst.copy_from_slice(&(x as u64).to_be_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn append_u64_le(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = Vec::with_capacity(32768);
+        let start = Instant::now();
+        for &x in black_box(&src) {
+            out.extend_from_slice(&(x as u64).to_le_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn put_u64_le(reps: usize) -> (u128, usize, u64) {
+    let src = words(4096);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = vec![0u8; 32768];
+        let start = Instant::now();
+        for (dst, &x) in out.chunks_exact_mut(8).zip(black_box(&src)) {
+            dst.copy_from_slice(&(x as u64).to_le_bytes());
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn read_float32s(reps: usize) -> (u128, usize, u64) {
+    let data = sample_text(1, 16384);
+    let src = data.as_bytes();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let sum: u64 = black_box(src)
+            .chunks_exact(4)
+            .map(|p| {
+                let v = u32::from_be_bytes(p.try_into().unwrap());
+                u64::from(f32::from_bits(v).to_bits())
+            })
+            .sum();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(sum));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn read_int32s(reps: usize) -> (u128, usize, u64) {
+    let data = sample_text(1, 16384);
+    let src = data.as_bytes();
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let sum: u64 = black_box(src)
+            .chunks_exact(4)
+            .map(|p| {
+                let v = u32::from_be_bytes(p.try_into().unwrap());
+                u64::from(v)
+            })
+            .sum();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(sum));
+    }
+    (elapsed, reps * 4096, digest)
+}
+
+fn copy_bytes(reps: usize) -> (u128, usize, u64) {
+    let data = sample_text(1, 16384);
+    let src = data.as_bytes();
+    let mut out = vec![0u8; 16384];
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        out.copy_from_slice(black_box(src));
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&out)));
+    }
+    (elapsed, reps * 16384, digest)
+}
+
+fn format_i8_bin(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:b}", x as i8).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i8_oct(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:o}", x as i8).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i8_hex(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:x}", x as i8).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i16_bin(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:b}", x as i16).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i16_oct(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:o}", x as i16).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i16_hex(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:x}", x as i16).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i32_bin(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:b}", x as i32).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i32_oct(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:o}", x as i32).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i32_hex(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:x}", x as i32).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i64_bin(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:b}", x as i64).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i64_oct(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:o}", x as i64).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_i64_hex(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let mut out = String::with_capacity(65536);
+        let start = Instant::now();
+        for &x in black_box(&xs) {
+            write!(out, "{:x}", x as i64).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn push_text(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 7);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for _ in 0..1024 {
+            out.push_str(black_box(&src));
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_text(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let src = sample_text(1, 7);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for _ in 0..1024 {
+            write!(out, "{}", black_box(&src)).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_pair(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let src = sample_text(1, 7);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for _ in 0..1024 {
+            write!(out, "{}{}", black_box(&src), black_box(&src)).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_integer_pair(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for &x in black_box(&xs) {
+            write!(out, "{x} {x}").unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_integer_padding(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for &x in black_box(&xs) {
+            write!(out, "{x:020}").unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_integer_prefix(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for &x in black_box(&xs) {
+            write!(out, "0x{x:x}").unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn format_integer_boolean(reps: usize) -> (u128, usize, u64) {
+    use std::fmt::Write;
+    let xs = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for &x in black_box(&xs) {
+            write!(out, "{}", x & 1 == 0).unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
+fn truncate_text(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 32);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out: String = black_box(&src).chars().take(14).collect();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 32, digest)
+}
+
+fn pcg_word(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut sum = 0u64;
+    let start = Instant::now();
+    for _ in 0..reps * 4096 {
+        sum = sum.wrapping_add(rng.draw());
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn pcg_real(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut sum = 0u64;
+    let start = Instant::now();
+    for _ in 0..reps * 4096 {
+        sum = sum
+            .wrapping_add((((rng.draw() & ((1 << 53) - 1)) as f64) / 9007199254740992.0).to_bits());
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn pcg_below(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut sum = 0u64;
+    let start = Instant::now();
+    for _ in 0..reps * 4096 {
+        sum = sum.wrapping_add(rng.below(1000));
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn pcg_large(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut sum = 0u64;
+    let start = Instant::now();
+    for _ in 0..reps * 4096 {
+        sum = sum.wrapping_add(rng.below(4000000000000000000));
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn shuffle(reps: usize) -> (u128, usize, u64) {
+    let mut rng = Pcg((7193 << 64) | 4281);
+    let mut xs = words(30);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        for i in (1..xs.len()).rev() {
+            xs.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(fingerprint(black_box(&xs)));
+    }
+    (elapsed, reps * 30, digest)
+}
+
+fn path_join(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 16);
+
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = std::path::Path::new("base").join(black_box(&src));
+        let out = out.to_str().unwrap();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1, digest)
+}
+
+fn file_name(reps: usize) -> (u128, usize, u64) {
+    let src = sample_text(1, 16);
+    let s = format!("base/{src}");
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let out = std::path::Path::new(black_box(&s))
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1, digest)
+}
+
+fn ip_v4(reps: usize) -> (u128, usize, u64) {
+    let xs = words(4128);
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(u32::from(std::net::Ipv4Addr::from(x as u32)) as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn ip_v6(reps: usize) -> (u128, usize, u64) {
+    let xs = words(4128);
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            let ip = std::net::Ipv6Addr::from(((x as u128) << 64) | x.rotate_left(7) as u128);
+            let v = u128::from(ip);
+            sum = sum.wrapping_add((v >> 64) as u64 ^ v as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn ip_equal(reps: usize) -> (u128, usize, u64) {
+    let xs = words(4128);
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(u64::from(
+                std::net::Ipv4Addr::from(x as u32) == std::net::Ipv4Addr::from(x as u32 | 1),
+            ));
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn contains_v4(reps: usize) -> (u128, usize, u64) {
+    let xs = words(4128);
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(u64::from(x as u32 & (1u32 << 31) == 0));
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn contains_v6(reps: usize) -> (u128, usize, u64) {
+    let xs = words(4128);
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for &x in black_box(&xs[at..at + 4096]) {
+            sum = sum.wrapping_add(u64::from(x & (1u64 << 63) == 0));
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn parse_socket_v4(reps: usize) -> (u128, usize, u64) {
+    let xs: Vec<_> = words(4128)
+        .into_iter()
+        .map(|x| format!("127.0.0.1:{}", x & 65535))
+        .collect();
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for x in black_box(&xs[at..at + 4096]) {
+            let addr = x.parse::<std::net::SocketAddrV4>().unwrap();
+            sum = sum.wrapping_add(u32::from(*addr.ip()) as u64 ^ addr.port() as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn parse_socket_v6(reps: usize) -> (u128, usize, u64) {
+    let xs: Vec<_> = words(4128)
+        .into_iter()
+        .map(|x| format!("[2001:db8::1]:{}", x & 65535))
+        .collect();
+    let mut sum = 17u64;
+    let start = Instant::now();
+    for r in 0..reps {
+        let at = r & 31;
+        for x in black_box(&xs[at..at + 4096]) {
+            let addr = x.parse::<std::net::SocketAddrV6>().unwrap();
+            let ip = u128::from(*addr.ip());
+            sum = sum.wrapping_add((ip >> 64) as u64 ^ ip as u64 ^ addr.port() as u64);
+        }
+    }
+    (start.elapsed().as_nanos(), reps * 4096, sum)
+}
+
+fn format_socket(reps: usize) -> (u128, usize, u64) {
+    let xs = words(1024);
+    use std::fmt::Write;
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut out = String::new();
+        for &x in black_box(&xs) {
+            write!(
+                out,
+                "{}",
+                std::net::SocketAddrV4::new(std::net::Ipv4Addr::from(x as u32), (x >> 32) as u16)
+            )
+            .unwrap();
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest
+            .rotate_left(11)
+            .wrapping_add(text_hash(black_box(&out)));
+    }
+    (elapsed, reps * 1024, digest)
+}
+
 const KERNELS: &[(&str, usize)] = &[
     ("leading_zeros_u8", 1350),
     ("leading_zeros_u16", 1338),
@@ -4683,6 +5581,56 @@ const KERNELS: &[(&str, usize)] = &[
     ("equal_offset", 400),
     ("compare_bytes", 400),
     ("equal_bytes", 400),
+    ("append_u16_be", 30),
+    ("put_u16_be", 30),
+    ("append_u16_le", 30),
+    ("put_u16_le", 30),
+    ("append_u32_be", 30),
+    ("put_u32_be", 30),
+    ("append_u32_le", 30),
+    ("put_u32_le", 30),
+    ("append_u64_be", 30),
+    ("put_u64_be", 30),
+    ("append_u64_le", 30),
+    ("put_u64_le", 30),
+    ("read_float32s", 30),
+    ("read_int32s", 30),
+    ("copy_bytes", 30),
+    ("format_i8_bin", 30),
+    ("format_i8_oct", 30),
+    ("format_i8_hex", 30),
+    ("format_i16_bin", 30),
+    ("format_i16_oct", 30),
+    ("format_i16_hex", 30),
+    ("format_i32_bin", 30),
+    ("format_i32_oct", 30),
+    ("format_i32_hex", 30),
+    ("format_i64_bin", 30),
+    ("format_i64_oct", 30),
+    ("format_i64_hex", 30),
+    ("push_text", 30),
+    ("format_text", 30),
+    ("format_pair", 30),
+    ("format_integer_pair", 30),
+    ("format_integer_padding", 30),
+    ("format_integer_prefix", 30),
+    ("format_integer_boolean", 30),
+    ("truncate_text", 5000),
+    ("pcg_word", 200),
+    ("pcg_real", 200),
+    ("pcg_below", 200),
+    ("pcg_large", 200),
+    ("shuffle", 5000),
+    ("path_join", 5000),
+    ("file_name", 5000),
+    ("ip_v4", 800),
+    ("ip_v6", 800),
+    ("ip_equal", 800),
+    ("contains_v4", 800),
+    ("contains_v6", 800),
+    ("parse_socket_v4", 15),
+    ("parse_socket_v6", 15),
+    ("format_socket", 30),
 ];
 
 fn main() {
@@ -4943,6 +5891,56 @@ fn main() {
         "equal_offset" => equal_offset(reps),
         "compare_bytes" => compare_bytes(reps),
         "equal_bytes" => equal_bytes(reps),
+        "append_u16_be" => append_u16_be(reps),
+        "put_u16_be" => put_u16_be(reps),
+        "append_u16_le" => append_u16_le(reps),
+        "put_u16_le" => put_u16_le(reps),
+        "append_u32_be" => append_u32_be(reps),
+        "put_u32_be" => put_u32_be(reps),
+        "append_u32_le" => append_u32_le(reps),
+        "put_u32_le" => put_u32_le(reps),
+        "append_u64_be" => append_u64_be(reps),
+        "put_u64_be" => put_u64_be(reps),
+        "append_u64_le" => append_u64_le(reps),
+        "put_u64_le" => put_u64_le(reps),
+        "read_float32s" => read_float32s(reps),
+        "read_int32s" => read_int32s(reps),
+        "copy_bytes" => copy_bytes(reps),
+        "format_i8_bin" => format_i8_bin(reps),
+        "format_i8_oct" => format_i8_oct(reps),
+        "format_i8_hex" => format_i8_hex(reps),
+        "format_i16_bin" => format_i16_bin(reps),
+        "format_i16_oct" => format_i16_oct(reps),
+        "format_i16_hex" => format_i16_hex(reps),
+        "format_i32_bin" => format_i32_bin(reps),
+        "format_i32_oct" => format_i32_oct(reps),
+        "format_i32_hex" => format_i32_hex(reps),
+        "format_i64_bin" => format_i64_bin(reps),
+        "format_i64_oct" => format_i64_oct(reps),
+        "format_i64_hex" => format_i64_hex(reps),
+        "push_text" => push_text(reps),
+        "format_text" => format_text(reps),
+        "format_pair" => format_pair(reps),
+        "format_integer_pair" => format_integer_pair(reps),
+        "format_integer_padding" => format_integer_padding(reps),
+        "format_integer_prefix" => format_integer_prefix(reps),
+        "format_integer_boolean" => format_integer_boolean(reps),
+        "truncate_text" => truncate_text(reps),
+        "pcg_word" => pcg_word(reps),
+        "pcg_real" => pcg_real(reps),
+        "pcg_below" => pcg_below(reps),
+        "pcg_large" => pcg_large(reps),
+        "shuffle" => shuffle(reps),
+        "path_join" => path_join(reps),
+        "file_name" => file_name(reps),
+        "ip_v4" => ip_v4(reps),
+        "ip_v6" => ip_v6(reps),
+        "ip_equal" => ip_equal(reps),
+        "contains_v4" => contains_v4(reps),
+        "contains_v6" => contains_v6(reps),
+        "parse_socket_v4" => parse_socket_v4(reps),
+        "parse_socket_v6" => parse_socket_v6(reps),
+        "format_socket" => format_socket(reps),
         _ => std::process::exit(2),
     };
     println!("{name}\t{}\t{digest:016x}", ns * 1000 / units as u128);
