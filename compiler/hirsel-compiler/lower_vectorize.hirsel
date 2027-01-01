@@ -81,6 +81,8 @@ type LaneMade: plain + key =
     | SaturatedLane(ir.BinaryOp, u64, u64)
     | UnaryLane(machine.FloatOp, u64)
     | SwappedLane(u64)
+    | ShiftedLane(ir.BinaryOp, ir.Int, u64, u64)
+    | FusedLane(u64, u64, u64)
     | CheckedI32(u64, ir.Int, bool)
     | ComparedLane(test: ir.CompareOp, ty: ir.Int, float: bool, left: u64, right: u64)
     | ChosenLane(u64, u64, u64)
@@ -96,6 +98,10 @@ const TREE_GROUP_NODES: u64 = 2 * TREE_STORES + 1
 const TREE_DEPTH: u64 = 6
 
 const TREE_LOADS: u64 = 4
+
+const POLY_NODES: u64 = 56
+
+const POLY_DEPTH: u64 = 32
 
 // Why a loop keeps its scalar body. Every way out of the lane planner has its own.
 type LaneMiss: plain =
@@ -2086,6 +2092,7 @@ fn lane_call(b: ir.Body, k: u64) -> bool {
     machine.inline_select(b, k)
         || machine.inline_float(b, k) != None
         || map_unary(b, k) != None
+        || machine.lone_pack(b, k) != None
         || machine.inline_bit_count(b, k) == Some(machine.SwapBytes)
 }
 
@@ -2183,6 +2190,28 @@ fn lane_tree(
                 }
             }
             LoadedLane(stream)
+        } else if let Some(op) = machine.lone_pack(b, def_in(u, v)) {
+            let ir.Call(call: id) = inst else {
+                return None
+            }
+            if width != (if machine.fma_wide(op) { 8u64 } else { 4u64 }) {
+                return None
+            }
+            let row = b.calls[int.widen(id.id)]
+            let x = lane_tree(b, s, u, c, g, width, true, pk_arg(b, row, 0), depth - 1, mut nodes)?
+            let y = lane_tree(b, s, u, c, g, width, true, pk_arg(b, row, 1), depth - 1, mut nodes)?
+            let z = lane_tree(b, s, u, c, g, width, true, pk_arg(b, row, 2), depth - 1, mut nodes)?
+            FusedLane(x, y, z)
+        } else if let ir.Binary(
+            op: op, ty: ty, left: x, right: by, fail: None, ..
+        ) = inst && (op == ir.Shl || op == ir.Shr) {
+            let n = ir.value_name(by)
+            if width < 4 || rw_width(ty) != width * 8 || ty == ir.I64 && op == ir.Shr
+                || s.root[n] != PR_NONE || s.offset[n] >= width * 8 {
+                return None
+            }
+            let arg = lane_tree(b, s, u, c, g, width, false, ir.value_name(x), depth - 1, mut nodes)?
+            ShiftedLane(op, ty, arg, s.offset[n])
         } else if let Some((op, wide)) = map_unary(b, def_in(u, v)) {
             if width
                 != (
@@ -2225,14 +2254,14 @@ fn lane_tree(
         } else if let Some(inner) = lane_swap(b, s, u, v, width) && !float {
             SwappedLane(lane_tree(b, s, u, c, g, width, false, inner, depth - 1, mut nodes)?)
         } else {
-            let floating = float || machine.inline_float(b, def_in(u, v)) != None
-            let (math, l, r) = lane_node_math(b, u, inst, def_in(u, v), width, floating)?
-            let left = lane_tree(b, s, u, c, g, width, floating, l, depth - 1, mut nodes)?
-            let right = lane_tree(b, s, u, c, g, width, floating, r, depth - 1, mut nodes)?
+            let arithmetic = machine.inline_float(b, def_in(u, v)) != None
+            let (math, l, r) = lane_node_math(b, u, inst, def_in(u, v), width, arithmetic)?
+            let left = lane_tree(b, s, u, c, g, width, arithmetic, l, depth - 1, mut nodes)?
+            let right = lane_tree(b, s, u, c, g, width, arithmetic, r, depth - 1, mut nodes)?
             LaneMath(math: math, left: left, right: right, checked: ir.fail_of(b, inst) != None)
         }
     }
-    if list.len(nodes) >= TREE_GROUP_NODES {
+    if list.len(nodes) >= POLY_NODES {
         return None
     }
     ir.push(mut nodes, LaneNode(value: v, made: made))
@@ -2292,27 +2321,29 @@ fn lane_node_math(
 // A load from another output may depend on the preceding store in the same turn.
 // Unknown aliases between different streams use the ordinary runtime range tests.
 fn uses_output(nodes: List[LaneNode], i: u64, other: LaneStream) -> bool {
-    match nodes[i].made {
-        LoadedLane(source) => source == other,
-        HeldLane | IndexLane => false,
-        UnaryLane(_, source)
-            | SwappedLane(source)
-            | CheckedI32(source, _, _) => uses_output(nodes, source, other),
-        ChosenLane(
-            test,
-            l,
-            r,
-        ) => uses_output(nodes, test, other)
-            || uses_output(nodes, l, other)
-            || uses_output(nodes, r, other),
-        SaturatedLane(_, l, r)
-            | ComparedLane(left: l, right: r, ..)
-            | LaneMath(
-                left: l,
-                right: r,
-                ..,
-            ) => uses_output(nodes, l, other) || uses_output(nodes, r, other),
+    let mut pending = 1u64 << i
+    for step in 0u64 .. i + 1 {
+        let at = i - step
+        if pending & (1u64 << at) == 0 {
+            continue
+        }
+        match nodes[at].made {
+            LoadedLane(source) => if source == other { return true },
+            HeldLane | IndexLane => {}
+            UnaryLane(_, x) | SwappedLane(x) | CheckedI32(x, _, _) | ShiftedLane(_, _, x, _) => {
+                pending = pending | (1u64 << x)
+            }
+            ChosenLane(a, l, r) | FusedLane(a, l, r) => {
+                pending = pending | (1u64 << a) | (1u64 << l) | (1u64 << r)
+            }
+            SaturatedLane(_, l, r)
+                | ComparedLane(left: l, right: r, ..)
+                | LaneMath(left: l, right: r, ..) => {
+                pending = pending | (1u64 << l) | (1u64 << r)
+            }
+        }
     }
+    false
 }
 
 // Keep a fixed-width loop intact for split_loops when every position updates
@@ -2525,7 +2556,7 @@ fn tree_plan(
                                 found.width,
                                 floats,
                                 arms,
-                                TREE_DEPTH,
+                                if floats { POLY_DEPTH } else { TREE_DEPTH },
                                 mut nodes,
                             )?
                             ir.push(mut nodes, LaneNode(value: value, made: made))
@@ -2547,6 +2578,7 @@ fn tree_plan(
                     let value = ir.value_name(x)
                     let floating = if let Some(ir.Call(..)) = lane_def(b, u, value) {
                         machine.inline_float(b, def_in(u, value)) != None
+                            || machine.lone_pack(b, def_in(u, value)) != None
                     } else {
                         false
                     }
@@ -2590,7 +2622,7 @@ fn tree_plan(
                         found.width,
                         floating,
                         value,
-                        TREE_DEPTH,
+                        if floating { POLY_DEPTH } else { TREE_DEPTH },
                         mut nodes,
                     )?
                     if test != PR_NONE && !list.is_empty(stores) {
@@ -2683,12 +2715,18 @@ fn tree_plan(
     }
     let mut loads = 0u64
     let mut maths = 0u64
+    let mut polynomial = false
     for node in nodes {
         match node.made {
             LoadedLane(_) => {
                 loads += 1
             }
+            FusedLane(..) | LaneMath(math: FloatMap(..), checked: false, ..) => {
+                polynomial = true
+                maths += 1
+            }
             IndexLane
+                | ShiftedLane(..)
                 | SaturatedLane(..)
                 | UnaryLane(..)
                 | SwappedLane(_)
@@ -2747,10 +2785,10 @@ fn tree_plan(
         if !simple && (maths < outputs || maths < loads || !shared_lane_math(nodes, stores)) {
             return None
         }
-    } else if maths + loads > TREE_NODES {
-        return None
     }
-    if list.len(nodes) > TREE_GROUP_NODES
+    let long = polynomial && outputs == 1 && loads <= 2 && guarded == 0 && batch == 1
+    if !long && outputs <= 3 && maths + loads > TREE_NODES
+        || list.len(nodes) > (if long { POLY_NODES } else { TREE_GROUP_NODES })
         || guarded != list.len(checks)
         || loads > std.order.max(TREE_LOADS, 2 * list.len(stores))
         || outputs > 1 && (loads == 0 || maths == 0 && !channels) {
@@ -3092,6 +3130,18 @@ fn lane_op2(mut w: ir.Body, mut g: Front, name: String, args: List[ir.ValueId]) 
     let inst = intrinsic_call(mut w, callee, args, [pair.lo, pair.hi])
     ir.push(mut g.insts, inst)
     pair
+}
+
+fn lane_fused(
+    mut w: ir.Body,
+    mut g: Front,
+    width: u64,
+    a: LanePair,
+    b: LanePair,
+    c: LanePair,
+) -> LanePair {
+    let name = if width == 8 { "mul_add_f64" } else { "mul_add_f32" }
+    lane_op2(mut w, mut g, name, [a.lo, a.hi, b.lo, b.hi, c.lo, c.hi])
 }
 
 fn lane_binary(mut w: ir.Body, mut g: Front, name: String, a: LanePair, d: LanePair) -> LanePair {
@@ -4783,6 +4833,15 @@ fn vector_prefix(
                 }
                 IndexLane => {
                     lanes[at] = map_ramp(mut w, mut g, width, index, i)
+                }
+                FusedLane(l, r, d) => {
+                    lanes[at] = lane_fused(
+                        mut w, mut g, width, lanes[l * pairs + i],
+                        lanes[r * pairs + i], lanes[d * pairs + i],
+                    )
+                }
+                ShiftedLane(op, ty, x, n) => {
+                    lanes[at] = width_shifted(mut w, mut g, lane_name(op, ty), lanes[x * pairs + i], n)
                 }
                 UnaryLane(op, arg) => {
                     lanes[at] = map_transform(mut w, mut g, op, width, lanes[arg * pairs + i])
