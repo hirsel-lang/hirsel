@@ -1,0 +1,223 @@
+//! Time fresh compiler processes. Compare complete emitted artifacts after each exit.
+
+const USAGE: String =
+    "usage: gpu-bench emit ROUNDS PROGRAM ARGS... | gpu-bench cpu ROUNDS HIRSEL BEFORE AFTER PACKAGE [FLAGS...]"
+
+type Host {
+    root: Dir,
+    clock: Clock,
+    exec: HostExec
+}
+
+type Run {
+    ns: u64,
+    peak_bytes: u64,
+    output: Bytes
+}
+
+type Series: codec + readable {
+    cwd: String,
+    warmup_ns: u64,
+    times_ns: List[u64],
+    median_ns: u64,
+    p90_ns: u64,
+    peak_rss_bytes: u64,
+}
+
+type Receipt: codec + readable {
+    program: String,
+    arguments: List[String],
+    output_bytes: u64,
+    output_sha256: String,
+    runs: List[Series],
+}
+
+fn invoke(
+    h: Host,
+    program: String,
+    arguments: List[String],
+    cwd: String,
+    executable: String,
+) -> Result[Run, String] {
+    let mut words: List[Bytes] = []
+    for arg in arguments {
+        list.push(mut words, string.into_bytes(clone(arg)))
+    }
+    let command = HostCommand(
+        args: take words,
+        inherit_env: true,
+        set: [("LC_ALL", b"C")],
+        remove: [],
+        cwd: clone(cwd),
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let start = core.host.mono_ns(h.clock)
+    let until: Until = At(h.clock, start + 120000000000)
+    let Spawned(
+        take child,
+        _,
+        take out,
+        _,
+    ) = exec.host_path(h.exec, program, command) ?=> |_| "cannot start \(program) in \(cwd)"
+    let mut child = take child
+    let Some(take pipe) = take out else {
+        return Error("missing stdout pipe")
+    }
+    let mut pipe = take pipe
+    let mut output: Bytes = []
+    loop {
+        list.reserve(mut output, 65536)
+        let n = core.host.recv_bounded(mut pipe, mut output, 65536, until)
+            ?=> |_| "\(program) read failed or timed out"
+        if n == 0 {
+            break
+        }
+        if list.len(output) > 67108864 {
+            return Error("stdout exceeds 64 MiB")
+        }
+    }
+    let status = exec.wait(mut child, until) ?=> |_| "\(program) wait failed or timed out"
+    let ns = core.host.mono_ns(h.clock) - start
+    let peak_bytes = exec.release(take child)
+    match status {
+        Exited(0) => (),
+        Exited(code) => return Error("\(program) exited \(code)"),
+        Signalled(sig) => return Error("\(program) received signal \(sig)"),
+    }
+    if executable != "" {
+        output = []
+        std.file.read(h.root, mut output, executable) ?=> |_| "missing build product"
+        std.file.remove(h.root, executable) ?=> |_| "cannot remove build product"
+    }
+    if list.is_empty(output) {
+        return Error("\(program) produced no bytes")
+    }
+    Ok(Run(ns, peak_bytes, output: take output))
+}
+
+fn verify(reference: Bytes, output: Bytes) -> Result[(), String] {
+    if list.is_empty(reference) || reference != output {
+        return Error("expected \(std.sha256.hex(reference)), got \(std.sha256.hex(output))")
+    }
+    Ok(())
+}
+
+fn summarize(mut series: Series) {
+    let mut ordered = clone(series.times_ns)
+    list.sort_ordered(mut ordered)
+    let n = list.len(ordered)
+    series.median_ns = ordered[n / 2]
+    series.p90_ns = ordered[(9 * n - 1) / 10]
+}
+
+fn measure(
+    h: Host,
+    program: String,
+    arguments: List[String],
+    roots: List[String],
+    executable: String,
+    rounds: u64,
+) -> Result[Receipt, String] {
+    let mut reference: Bytes = []
+    let mut runs: List[Series] = []
+    for cwd in roots {
+        let warm = invoke(h, program, arguments, cwd, executable)?
+        if list.is_empty(runs) {
+            reference = clone(warm.output)
+        } else {
+            verify(reference, warm.output) ?=> |why| "\(cwd) warmup: \(why)"
+        }
+        list.push(
+            mut runs,
+            Series(
+                cwd: clone(cwd),
+                warmup_ns: warm.ns,
+                times_ns: [],
+                median_ns: 0,
+                p90_ns: 0,
+                peak_rss_bytes: 0,
+            ),
+        )
+    }
+    for round in 0u64 .. rounds {
+        for slot in 0u64 .. list.len(roots) {
+            let i = (round + slot) % list.len(roots)
+            let sample = invoke(h, program, arguments, roots[i], executable)?
+            verify(reference, sample.output) ?=> |why| "\(roots[i]) round \(round): \(why)"
+            list.push(mut runs[i].times_ns, sample.ns)
+            runs[i].peak_rss_bytes = order.max(runs[i].peak_rss_bytes, sample.peak_bytes)
+        }
+    }
+    for i in 0u64 .. list.len(runs) {
+        summarize(mut runs[i])
+    }
+    Ok(Receipt(
+        program: clone(program),
+        arguments: clone(arguments),
+        output_bytes: list.len(reference),
+        output_sha256: std.sha256.hex(reference),
+        runs: take runs,
+    ))
+}
+
+fn run(h: Host, argv: Args) -> Result[Receipt, String] {
+    let (
+        Some(mode),
+        Some(number),
+        Some(path),
+    ) = (args.get(argv, 0), args.get(argv, 1), args.get(argv, 2)) else {
+        return Error(USAGE)
+    }
+    let rounds: u64 = int.parse(number) ?=> |_| USAGE
+    if rounds < 3 || rounds % 2 == 0 || rounds > 10001 {
+        return Error("choose an odd sample count from 3 to 10001")
+    }
+    let mut arguments: List[String] = []
+    if mode == "emit" && args.len(argv) >= 4 {
+        for i in 3u64 .. args.len(argv) {
+            list.push(mut arguments, clone(option.unwrap(args.get(argv, i))))
+        }
+        return measure(h, path, arguments, [""], "", rounds)
+    }
+    if mode != "cpu" || args.len(argv) < 6 {
+        return Error(USAGE)
+    }
+    let before = option.unwrap(args.get(argv, 3))
+    let after = option.unwrap(args.get(argv, 4))
+    if before == after || string.contains(before, "/") || string.contains(after, "/") {
+        return Error("CPU inputs must be distinct sibling directories")
+    }
+    let mut scratch = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+    string.push(mut scratch, "build-")
+    let _ = std.dir.create_temp(h.root, mut scratch) ?=> |_| "cannot create build directory"
+    let executable = "\(scratch)/program"
+    list.push(mut arguments, "build")
+    for i in 5u64 .. args.len(argv) {
+        list.push(mut arguments, clone(option.unwrap(args.get(argv, i))))
+    }
+    list.push(mut arguments, "-o")
+    list.push(mut arguments, "../\(executable)")
+    let measured = measure(h, path, arguments, [clone(before), clone(after)], executable, rounds)
+    std.dir.remove_all(h.root, scratch) ?=> |_| "cannot remove build directory"
+    measured
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    exec: HostExec,
+    out: Stdout,
+) -> Result[(), String] {
+    let receipt = run(Host(root, clock, exec), argv)?
+    let format: std.json.Format[
+        Receipt,
+    ] = std.json.interop(RejectUnknown) ?=> |_| "cannot prepare receipt schema"
+    let mut raw = string.new()
+    std.json.push_typed(mut raw, format, receipt) ?=> |_| "cannot encode receipt"
+    stdout.write_line(out, raw) ?=> |_| "cannot write receipt"
+    Ok(())
+}

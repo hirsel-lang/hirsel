@@ -13,6 +13,7 @@ type Slot = Direct(shader.Value) | Variable(shader.Local)
 type Frame {
     locals: Map[u32, Slot],
     returning: bool,
+    loop_depth: u32,
     destination: Option[shader.Local]
 }
 
@@ -28,6 +29,7 @@ type Emitter {
     site: ExprId,
     origins: List[Origin],
     early: Map[u64, bool],
+    position: Option[shader.Value],
     local_index: Option[shader.Value]
 }
 
@@ -251,6 +253,7 @@ fn lower_scene(s: Scene, name: String, stage: shader.Stage, mapped: bool) -> Res
             origins: list.new(),
             early: map.new(),
             local_index: None,
+            position: None,
         )
         let bindings = match specialize(s, f, stage, mapped, mut w) {
             Ok(take bindings) => take bindings,
@@ -336,6 +339,11 @@ fn prepare_functions(
                 if callee.unit == 1 {
                     list.push(mut pending, target)
                 } else if callee.unit == 0
+                    && stage == shader.Fragment
+                    && option.is_none(w.position)
+                    && hcompiler.check.spelled(s.m, callee.name, "position") {
+                    w.position = intrinsic("position", [], mut w.p)?
+                } else if callee.unit == 0
                     && option.is_none(w.local_index)
                     && hcompiler.check.spelled(s.m, callee.name, "local_index") {
                     if let shader.Compute(..) = stage {
@@ -389,7 +397,7 @@ fn inline_function(
     } else {
         None
     }
-    let mut frame = Frame(locals: take locals, returning, destination)
+    let mut frame = Frame(locals: take locals, returning, loop_depth: 0, destination)
     if returning {
         shader.begin_loop(mut w.p)
     }
@@ -688,6 +696,9 @@ fn emit_call(
             if name == "local_index" && option.is_some(w.local_index) {
                 return Ok(w.local_index)
             }
+            if name == "position" && option.is_some(w.position) {
+                return Ok(w.position)
+            }
             return intrinsic(name, values, mut w.p)
         }
         return inline_function(s, f, values, mut w)
@@ -736,7 +747,37 @@ fn emit_node(
             }
             Ok(None)
         },
+        source.syntax.While(condition: condition, body: body, limit: limit, label: label, ..) => {
+            if label != source.syntax.NO_TOKEN || option.is_some(limit) {
+                return Error("device while does not support labels or trapping limits")
+            }
+            shader.begin_loop(mut w.p)
+            frame.loop_depth = frame.loop_depth + 1
+            let test = emit_value(s, condition, mut frame, mut w)?
+            shader.break_if(shader.unary(Not, test, mut w.p), mut w.p)
+            let _ = emit_expr(s, body, mut frame, mut w)?
+            frame.loop_depth = frame.loop_depth - 1
+            shader.end(mut w.p)
+            Ok(None)
+        },
+        source.syntax.Break(label: label, value: result, ..) => {
+            if frame.loop_depth == 0 || label != source.syntax.NO_TOKEN || option.is_some(result) {
+                return Error("device break requires an unlabeled while without a result")
+            }
+            shader.break_if(shader.cast(Truth, shader.uint(1, mut w.p), mut w.p), mut w.p)
+            Ok(None)
+        },
+        source.syntax.Continue(label: label, ..) => {
+            if frame.loop_depth == 0 || label != source.syntax.NO_TOKEN {
+                return Error("device continue requires an unlabeled while")
+            }
+            shader.continue_if(shader.cast(Truth, shader.uint(1, mut w.p), mut w.p), mut w.p)
+            Ok(None)
+        },
         source.syntax.Return(value: value, ..) => {
+            if frame.loop_depth != 0 {
+                return Error("device return inside while is unsupported")
+            }
             let result_value = if let Some(child) = value {
                 emit_expr(s, child, mut frame, mut w)?
             } else {
@@ -789,11 +830,8 @@ fn emit_node(
         source.syntax.Literal(..)
             | source.syntax.Name(..)
             | source.syntax.Loop(..)
-            | source.syntax.While(..)
             | source.syntax.For(..)
             | source.syntax.Interval(..)
-            | source.syntax.Break(..)
-            | source.syntax.Continue(..)
             | source.syntax.Try(..)
             | source.syntax.TryMap(..)
             | source.syntax.Match(..)

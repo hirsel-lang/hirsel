@@ -4,9 +4,9 @@ Language and host contract · 1 January 2027
 
 ## Contract
 
-A pure value helper can have one Hirsel definition, called normally by the CPU and specialized into vertex, fragment or compute code. Submission is explicit and host-authorized. Only device entry builds provide the GPU operation declarations. GPU-assisted compilation remains a future consumer, subject to end-to-end profiling including transfers, ordered diagnostics and full result equivalence.
+A pure value helper can have one Hirsel definition, called normally by the CPU and specialized into vertex, fragment or compute code. Submission is explicit and host-authorized. Only device entry builds provide the GPU operation declarations. A line-index experiment below exercises one compiler workload. The installed compiler runs on the CPU.
 
-The separately built `compiler/hirsel-gpu` consumes `source.syntax.Module` and `hcompiler.check.Checked` before host lowering, and pins the independent std-only `hirsel.ai/gfx/shader`. Ordinary CPU builds keep their grammar, checker tables, native layouts, optimizations, target list and dependency closure. They never scan shader roots, probe a driver, load emitters or link GPU libraries. Compare identical CPU inputs with the same kit and flags. Investigate any artifact change, added CPU work or measurable regression.
+The separately built `tools/hirsel-gpu` consumes `source.syntax.Module` and `hcompiler.check.Checked` before host lowering, and pins the independent std-only `hirsel.ai/gfx/shader`. Ordinary CPU builds keep their grammar, checker tables, native layouts, optimizations, target list and dependency closure. They never scan shader roots, probe a driver, load emitters or link GPU libraries. Compare identical CPU inputs with the same kit and flags. Investigate any artifact change, added CPU work or measurable regression.
 
 ## Authoring
 
@@ -27,8 +27,12 @@ Replace displaced builders, duplicate decoding, raw offsets and target rewrites 
 Build the optional tool from the source checkout. Inputs must be readable under the directory where the binary runs. The tool concatenates the files in command order, inserting a newline after each one. The diagnostic byte offset is relative to that combined source.
 
 ```sh
-hirsel build compiler/hirsel-gpu --frozen --package-store core/vendor --release -o hirsel-gpu
+make -sf tools/hirsel-gpu/Makefile build
+make -sf tools/hirsel-gpu/Makefile test
+export PATH="$PWD/target/hirsel-gpu:$PATH"
 ```
+
+This stages a separate workspace under `target/hirsel-gpu` using the checkout’s compiler sources, tracked locks and the vendored shader archive. Pass `HIRSEL=/path/to/hirsel` to choose a kit and `FLAGS=--remote` for a remote build. Keep the tool outside the compiler workspace. Resolving a workspace reads even an unused member’s manifest. The [process benchmark](../../tools/hirsel-gpu/bench/README.md) compares both ordinary CPU builds and explicit shader requests.
 
 A map takes an ordinary function with a leading unsigned index and a single u32 result. For example, save this in `triple.hirsel`. A CPU program can also call this definition directly.
 
@@ -39,14 +43,14 @@ pub fn triple(i: u32) -> u32 {
 ```
 
 ```sh
-./hirsel-gpu spirv map triple 8 triple.hirsel > triple.spv
-./hirsel-gpu bindings map triple 8 triple.hirsel > arguments.hirsel
-./hirsel-gpu wgsl map triple 8 triple.hirsel > triple.wgsl
+hirsel-gpu spirv map triple 8 triple.hirsel > triple.spv
+hirsel-gpu bindings map triple 8 triple.hirsel > arguments.hirsel
+hirsel-gpu wgsl map triple 8 triple.hirsel > triple.wgsl
 ```
 
 The map adds `map_output` and `map_count` after the ordinary parameters. Each invocation with global x less than the count evaluates the body and stores exactly one word at x. The tail does no reads. Dispatch in x only. Pass the output capacity in bytes to `groups_triple(args, capacity)`, reject `None` and skip a zero result. Validate the returned group count against the device before dispatch. One group has eight invocations in this example. Additional parameters can supply read-only buffers and scalar values. A map cannot supply extra writable buffers or atomic targets.
 
-The remaining entry forms are `vertex NAME`, `fragment NAME`, `graphics VERTEX FRAGMENT` and `compute NAME X Y Z`. Vertex takes a u32 vertex ID and returns a `gpu.F4` position. Use `gpu.uv_out` for smooth location zero. Fragment takes a `gpu.F2` at that location and returns a `gpu.F4` color. Compute takes global x as a u32 and returns unit. The compiler checks both graphics entries in the same scene and links them before writing the combined product. Only concrete, supported callees reachable from the selected root enter the shader. The source of the available vector, sampling, buffer and collective declarations is [intrinsics.hirsel](../../compiler/hirsel-gpu/intrinsics.hirsel).
+The remaining entry forms are `vertex NAME`, `fragment NAME`, `graphics VERTEX FRAGMENT` and `compute NAME X Y Z`. Vertex takes a u32 vertex ID and returns a `gpu.F4` position. Use `gpu.uv_out` for smooth location zero. Fragment takes a `gpu.F2` at that location and returns a `gpu.F4` color. Compute takes global x as a u32 and returns unit. The compiler checks both graphics entries in the same scene and links them before writing the combined product. Only concrete, supported callees reachable from the selected root enter the shader. The source of the available vector, sampling, buffer and collective declarations is [intrinsics.hirsel](../../tools/hirsel-gpu/program/intrinsics.hirsel).
 
 | Product | Result |
 | --- | --- |
@@ -59,8 +63,52 @@ The remaining entry forms are `vertex NAME`, `fragment NAME`, `graphics VERTEX F
 
 Push fields follow declaration order after the stage input. Each uses one 32-bit word. Scalar types are u32, i32 and f32. Texture, sampler, read, write and atomic resources have distinct argument types. Packers reject insufficient spare space and overlapping writable buffer slots before appending. Callers must still establish buffer sizes, resource ownership, usage and texture compatibility. In particular `gpu.load`, `load3` and `load4` use explicit word offsets. The tool does not prove arbitrary offset expressions safe. General source indexing is refused. In WGSL resource bindings use their push word index in group zero. Storage-backed parameters use group one, binding zero. The host chooses the immediate profile only when supported. WGSL has no explicit guarantee equivalent to SPIR-V NoContraction.
 
-The native graphics library accepts a validated artifact for dynamic compute and a precompiled module plus generated geometry for offline compute. Frame graphs can derive accesses from the artifact and command words. Retirement needs the actual completion token. The Metal backend currently uses conservative limits. Live replacement, general source-level tiled writes, a browser runtime adapter and accelerating the compiler itself remain future work.
+Use `gpu.position()` for fragment position. The compiler declares this input once, including calls inside branches and helpers. Declare other varying inputs once at entry scope and pass the values to helpers. The paired `smooth4`, `flat4`, `flat2`, `flat_u` and `flat_f` operations use `_in` and `_out` suffixes. Locations must be compile-time u32 values from 0 to 15. Location zero already carries the fragment UV. Match producer and consumer types and interpolation exactly. Use `gpu.sample_lod` for explicit level sampling inside divergent control flow.
 
-## Criteria for a compiler experiment
+The source profile accepts unlabeled `while`, `break` and `continue`. Ensure progress and bound actual work in the source. It rejects trapping loop limits, result-bearing breaks and direct returns from a loop body. An inlined helper may return within its own invocation. Uniformity rules still apply across loop exits.
+
+The native graphics library accepts a validated artifact for dynamic compute and a precompiled module plus generated geometry for offline compute. Frame graphs can derive accesses from the artifact and command words. Retirement needs the actual completion token. The Metal backend currently uses conservative limits. Native compute replacement checks layout compatibility and returns the previous pipeline for retirement. Failed compilation or incompatible bindings preserve the active pipeline. The WebGPU adapter’s `createDirectPipeline` takes separate modules and an explicit binding layout. Select storage or immediate data before compilation. A linked graphics request produces `assets`, `bindings` or `msl`. Request binary SPIR-V or WGSL per stage. General source-level tiled writes and automatic compiler offload are outside this profile.
+
+## Example of GPU-assisted source indexing
+
+Save the following as `line_masks.hirsel`. Each work item processes eight little-endian words and sets bit k exactly when byte k is LF. The host checks input length, pads the last block with zeros and allocates one output word per block. Pass the block count as `map_count`. Skip empty input. Dispatch with the generated group helper, wait for completion and visit set bits in increasing block and bit order. Offset zero and the byte following each LF are candidate line starts. UTF-8 scalar columns, diagnostics and the interpretation of a final empty line remain host decisions.
+
+```hirsel
+// One bit per source byte. Pad the final 32-byte block with zeros before upload.
+fn newline(byte: u32, bit: u32) -> u32 {
+    if byte == 10u32 {
+        bit
+    } else {
+        0u32
+    }
+}
+
+pub fn line_masks(block: u32, source_words: gpu.Read) -> u32 {
+    let base = int.wrapping_mul(block, 8u32)
+    let mut mask = 0u32
+    let mut bit = 1u32
+    let mut i = 0u32
+    while i < 8u32 {
+        let word = gpu.load(source_words, int.wrapping_add(base, i))
+        let nibble = newline(gpu.field(word, 0u32, 8u32), 1u32)
+            | newline(gpu.field(word, 8u32, 8u32), 2u32)
+            | newline(gpu.field(word, 16u32, 8u32), 4u32)
+            | newline(gpu.field(word, 24u32, 8u32), 8u32)
+        mask = mask | int.wrapping_mul(nibble, bit)
+        bit = int.wrapping_mul(bit, 16u32)
+        i = int.wrapping_add(i, 1u32)
+    }
+    mask
+}
+```
+
+```sh
+hirsel-gpu bindings map line_masks 64 line_masks.hirsel > line_arguments.hirsel
+hirsel-gpu spirv map line_masks 64 line_masks.hirsel > lines.spv
+```
+
+Compare ordered offsets against a byte scan, including CRLF, embedded zeros, malformed UTF-8, block boundaries, partial workgroups and an untouched output canary. This produces a line index only. It does not tokenize source or change compilation.
+
+## Criteria for integrating a compiler experiment
 
 Start with a large independent batch such as classifying input bytes into candidate token boundaries. Return indices and flags. Keep the CPU responsible for boundary reconciliation, exact spans, UTF-8 diagnostics and stable ordering. Compare every result against the existing compiler on valid and malformed input. Measure cold setup, upload, synchronization, readback and reconciliation alongside device time. A faster kernel alone cannot justify enabling a compiler path. Keep the experiment in an explicitly selected tool until there is an end-to-end benefit.
