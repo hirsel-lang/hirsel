@@ -235,6 +235,233 @@ fn weighted_frees(p: hprof_format.Hprof) -> Result[List[f64], String] {
     Ok(take values)
 }
 
+pub type CopyPath: key {
+    helpers: List[String],
+    caller: Option[String],
+    file: Option[String],
+    line: Option[u32],
+}
+
+pub type CopyTraffic {
+    path: CopyPath,
+    callsites: u64,
+    observed_count: u64,
+    observed_bytes: u64,
+    figures: AllocFigures,
+    live_at_peak: Option[u64],
+    largest_callsite: u64,
+    largest_kind: String,
+    largest_bytes: u64,
+}
+
+pub type CopyTrails {
+    inexact: List[String],
+    withheld: Option[String],
+    peak_id: Option[u64],
+    estimated_bytes: f64,
+    allocated_bytes: f64,
+    groups: prof_export.Table[CopyTraffic],
+}
+
+fn copy_path(p: hprof_format.Hprof, leaf: u64) -> Option[CopyPath] {
+    let mut path = CopyPath(helpers: [], caller: None, file: None, line: None)
+    let mut current = Some(leaf)
+    for _ in 0u64 .. 64 {
+        let Some(id) = current else {
+            break
+        }
+        let site = prof_export.callsite_row(p, id)?
+        current = site.parent_id
+        let frame = prof_export.frame_row(p, site.frame_id)?
+        let Some(fid) = frame.function_id else {
+            continue
+        }
+        let f = prof_export.function_row(p, fid)?
+        if f.module_kind != "hirsel" {
+            continue
+        }
+        if let Some(name) = f.def_path {
+            if let Some(tail) = std.string.strip_prefix(name, "{copy:") {
+                if let Some(label) = std.string.strip_suffix(tail, "}") {
+                    if !string.is_empty(label) {
+                        list.push(mut path.helpers, clone(name))
+                        continue
+                    }
+                }
+            }
+        }
+        if !list.is_empty(path.helpers) && option.is_some(frame.line) {
+            path.caller = clone(f.def_path)
+            path.file = clone(frame.file)
+            path.line = frame.line
+            break
+        }
+    }
+    if list.is_empty(path.helpers) {
+        return None
+    }
+    std.list.reverse(mut path.helpers)
+    Some(take path)
+}
+
+fn copy_trails(p: hprof_format.Hprof, freed: List[f64], limit: u64) -> Result[CopyTrails, String] {
+    let (take why, gaps) = inexact_memory(p)?
+    let mut out = CopyTrails(
+        inexact: take why,
+        withheld: None,
+        peak_id: peak_snapshot(p),
+        estimated_bytes: 0.0,
+        allocated_bytes: 0.0,
+        groups: prof_export.capped([], limit),
+    )
+    if !list.is_empty(gaps) {
+        let mut reason = string.new()
+        string.join(mut reason, gaps, ", and ")
+        out.withheld = Some(take reason)
+        return Ok(take out)
+    }
+    let mut groups: List[CopyTraffic] = []
+    let mut paths: Map[CopyPath, u64] = map.new()
+    let mut sites: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(p.mem_alloc_agg) {
+        let a = view p.mem_alloc_agg[i]
+        let estimated = real(a.estimated_bytes_x1000) / 1000.0
+        out.allocated_bytes += estimated
+        let at = if let Some(index) = option.copied(map.get(sites, a.callsite_id)) {
+            index
+        } else {
+            let Some(take path) = copy_path(p, a.callsite_id) else {
+                continue
+            }
+            let index = match option.copied(map.get(paths, path)) {
+                Some(n) => n,
+                None => {
+                    let n = list.len(groups)
+                    map.insert(mut paths, clone(path), n)
+                    list.push(
+                        mut groups,
+                        CopyTraffic(
+                            path: take path,
+                            callsites: 0,
+                            observed_count: 0,
+                            observed_bytes: 0,
+                            figures: AllocFigures(
+                                bytes: 0.0,
+                                count: 0.0,
+                                freed: 0.0,
+                                lifetime_ns: 0.0,
+                            ),
+                            live_at_peak: None,
+                            largest_callsite: a.callsite_id,
+                            largest_kind: clone(a.allocation_kind),
+                            largest_bytes: a.estimated_bytes_x1000,
+                        ),
+                    )
+                    n
+                },
+            }
+            map.insert(mut sites, a.callsite_id, index)
+            groups[index].callsites += 1
+            index
+        }
+        out.estimated_bytes += estimated
+        groups[at].observed_count = profile_sum(groups[at].observed_count, a.observed_count)?
+        groups[at].observed_bytes = profile_sum(groups[at].observed_bytes, a.observed_bytes)?
+        groups[at].figures.bytes += estimated
+        groups[at].figures.count += real(a.estimated_count_x1000) / 1000.0
+        groups[at].figures.freed += freed[i]
+        groups[at].figures.lifetime_ns += real(a.lifetime_ns)
+        if a.estimated_bytes_x1000 > groups[at].largest_bytes {
+            groups[at].largest_callsite = a.callsite_id
+            groups[at].largest_kind = clone(a.allocation_kind)
+            groups[at].largest_bytes = a.estimated_bytes_x1000
+        }
+    }
+    for c in p.peak_callsites {
+        if Some(c.snapshot_id) == out.peak_id {
+            if let Some(at) = map.get(sites, c.callsite_id) {
+                let prev = option.unwrap_or(groups[at].live_at_peak, 0)
+                groups[at].live_at_peak = Some(profile_sum(prev, c.live_bytes)?)
+            }
+        }
+    }
+    std.list.sort_stable(
+        mut groups,
+        scoped fn(a: CopyTraffic, b: CopyTraffic) -> Order {
+            if float.gt(a.figures.bytes, b.figures.bytes) {
+                return Less
+            }
+            if float.lt(a.figures.bytes, b.figures.bytes) {
+                return Greater
+            }
+            order.compare(a.largest_callsite, b.largest_callsite)
+        },
+    )
+    out.groups = prof_export.capped(take groups, limit)
+    Ok(take out)
+}
+
+fn write_copy_trails(mut b: std.json.Builder, trails: CopyTrails) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "basis", "backing allocations under visible copy helpers")
+    std.json.builder_field_array(mut b, "inexact_because")
+    for why in trails.inexact {
+        std.json.builder_string(mut b, why)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_opt_str(mut b, "withheld", trails.withheld)
+    if option.is_none(trails.withheld) {
+        std.json.builder_key(mut b, "peak_snapshot_id")
+        prof_export.write_optional_count(mut b, trails.peak_id)
+        std.json.builder_field_f64(mut b, "estimated_helper_bytes", trails.estimated_bytes)
+        std.json.builder_field_f64(mut b, "estimated_all_bytes", trails.allocated_bytes)
+    }
+    std.json.builder_key(mut b, "groups")
+    prof_export.write_table(
+        mut b,
+        [
+            "helpers",
+            "caller",
+            "file",
+            "line",
+            "callsites",
+            "observed_count",
+            "observed_bytes",
+            "estimated_count",
+            "estimated_bytes",
+            "freed_count",
+            "mean_lifetime_ns",
+            "live_at_peak_bytes",
+            "largest_callsite_id",
+            "largest_kind",
+            "largest_estimated_bytes",
+        ],
+        trails.groups,
+        scoped fn(mut out: std.json.Builder, g: CopyTraffic) {
+            std.json.begin_array(mut out)
+            for helper in g.path.helpers {
+                std.json.builder_string(mut out, helper)
+            }
+            std.json.end_array(mut out)
+            std.json.builder_opt_str(mut out, g.path.caller)
+            std.json.builder_opt_str(mut out, g.path.file)
+            prof_export.write_optional_line(mut out, g.path.line)
+            prof_export.write_count(mut out, g.callsites)
+            prof_export.write_count(mut out, g.observed_count)
+            prof_export.write_count(mut out, g.observed_bytes)
+            prof_export.write_count_or_real(mut out, g.figures.count)
+            prof_export.write_count_or_real(mut out, g.figures.bytes)
+            prof_export.write_count_or_real(mut out, g.figures.freed)
+            write_mean_lifetime(mut out, g.figures)
+            prof_export.write_optional_count(mut out, g.live_at_peak)
+            prof_export.write_count(mut out, g.largest_callsite)
+            std.json.builder_string(mut out, g.largest_kind)
+            prof_export.write_count_or_real(mut out, real(g.largest_bytes) / 1000.0)
+        },
+    )
+    std.json.end_object(mut b)
+}
+
 fn site_traffic(p: hprof_format.Hprof) -> Result[SiteFigures, String] {
     let mut out = SiteFigures(sites: [], index: map.new())
     let freed = weighted_frees(p)?

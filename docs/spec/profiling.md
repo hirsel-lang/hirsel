@@ -847,6 +847,28 @@ the program's first instruction, except when an emulator runs the program or the
 system refuses. If no allocated byte has a function,
 `warnings` has `unnamed_allocation_sites`. Stack truncations and unavailable walks are separate counters.
 
+In `prof peak-mem FILE.hprof --json`, `copy_trails` ranks backing allocations
+made under compiler-generated copy helpers. It examines up to 64 recorded
+frames from each allocation site toward its callers. Its `groups` table combines allocation
+kinds and callsites with the same visible chain of `{copy:TYPE}` labels and the
+same nearest enclosing Hirsel source line. Labels run from outermost to innermost.
+Each allocation contributes once, including when one helper calls another.
+Grouping and totals precede `--limit`. The largest contributing allocation row
+gives a callsite ID, kind and estimated bytes to look up in `allocations`.
+
+`estimated_helper_bytes` includes every group and `estimated_all_bytes` covers
+every allocation row. Sampling weights apply to estimates, frees and the mean
+lifetime of freed blocks. The mean is null if no free was recorded.
+`live_at_peak_bytes` adds matching rows of the process's retained peak once per
+callsite across all kinds. Null means no matching row. Missing callers stay
+null. Lost or unmatched records withhold the ranking. An empty table on a
+complete capture means no copy helper was visible in the frames examined.
+
+The same helper label can name distinct types. No allocation stack establishes
+payload identity, bytes copied or which copies were avoidable. For a caller
+lead, pass a label to `hirsel prof callers CPU.hprof '{copy:Body}'` on a CPU
+capture of the same image. Caller samples cannot apportion the allocated bytes.
+
 The observer reads the runtime's root charge high water, records region
 tail changes and tracks explicit bounds. Budget rows give the observed
 limit, peak and refusal status. `budget_refusals` counts failed admissions,
