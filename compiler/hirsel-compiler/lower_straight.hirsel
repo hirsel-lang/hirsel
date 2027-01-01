@@ -1,0 +1,1527 @@
+type StraightAccess: plain {
+    base: u64,
+    offset: u64,
+    width: u64,
+    signed: bool
+}
+
+type StraightOp: plain + key =
+    StraightRead(u64)
+    | StraightBits(u64)
+    | StraightMath(LaneMap, u64, u64)
+    | StraightBit(machine.BitOp, u64)
+    | StraightReverse(u64)
+    | StraightFloat(machine.FloatOp, u64)
+
+type StraightTree {
+    ops: List[StraightOp],
+    reads: List[StraightAccess]
+}
+
+type StraightFacts {
+    def: List[u64],
+    order: List[u64],
+    cursor: u64,
+    uses: List[u64]
+}
+
+type StraightTest: plain {
+    index: u64,
+    limit: u64,
+    add: u64
+}
+
+type StraightGroup {
+    first: u64,
+    store: u64,
+    head: u64,
+    last: u64,
+    tail: u64,
+    count: u64,
+    out: StraightAccess,
+    tree: StraightTree,
+    tests: List[StraightTest],
+    headers: List[(u64, u64)]
+}
+
+fn straight_access(b: ir.Body, a: ir.AddressId) -> Option[StraightAccess] {
+    let (ptr, offset, width, signed) = addr_access_step(b, a)?
+    if offset > 32768 || width != 1 && width != 2 && width != 4 && width != 8 {
+        return None
+    }
+    Some(StraightAccess(base: ptr, offset: offset, width: int.widen(width), signed: signed))
+}
+
+fn straight_before(f: StraightFacts, p: StraightGroup, k: u64) -> bool {
+    k != PR_NONE && f.order[k] >= p.first && f.order[k] < f.order[p.store]
+}
+
+fn straight_delta(
+    b: ir.Body,
+    f: StraightFacts,
+    x: u64,
+    y: u64,
+    depth: u64,
+    mut p: StraightGroup,
+) -> Option[u64] {
+    if x == y {
+        return Some(0)
+    }
+    if depth == 0 {
+        return None
+    }
+    let right = room_inst(b, f.def, value_of(y))?
+    if let ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: a, right: d, fail: None, ..) = right {
+        if let Some(n) = word_const(b, f.def, d) && ir.value_name(a) == x {
+            return Some(n)
+        }
+    }
+    let left = room_inst(b, f.def, value_of(x))?
+    if let (ir.Const(bits: a, ..), ir.Const(bits: d, ..)) = (left, right) {
+        return Some(int.wrapping_sub(d, a))
+    }
+    if let (ir.Read(address: a, ..), ir.Read(address: d, ..)) = (left, right) {
+        let l = straight_access(b, a)?
+        let r = straight_access(b, d)?
+        if l.width != 8
+            || r.width != 8
+            || l.offset != r.offset
+            || l.offset > 8
+            || !straight_before(f, p, f.def[x])
+            || f.order[f.def[y]] < p.first
+            || straight_delta(b, f, l.base, r.base, depth - 1, mut p)? != 0 {
+            return None
+        }
+        let mut found = false
+        for i in 0u64 .. list.len(p.headers) {
+            if p.headers[i].0 == l.base {
+                p.headers[i].1 = order.max(p.headers[i].1, l.offset + 8)
+                found = true
+            }
+        }
+        if !found {
+            list.push(mut p.headers, (l.base, l.offset + 8))
+        }
+        return Some(0)
+    }
+    let ir.Binary(op: op, ty: ir.I64 | ir.U64, left: a, right: d, fail: None, ..) = left else {
+        return None
+    }
+    let ir.Binary(op: next, ty: ir.I64 | ir.U64, left: u, right: v, fail: None, ..) = right else {
+        return None
+    }
+    if op != next || op != ir.Mul && op != ir.Add {
+        return None
+    }
+    let l = straight_delta(b, f, ir.value_name(a), ir.value_name(u), depth - 1, mut p)?
+    if op == ir.Mul {
+        let stride = word_const(b, f.def, d)?
+        if word_const(b, f.def, v) != Some(stride) {
+            return None
+        }
+        return Some(int.wrapping_mul(l, stride))
+    }
+    let r = straight_delta(b, f, ir.value_name(d), ir.value_name(v), depth - 1, mut p)?
+    Some(int.wrapping_add(l, r))
+}
+
+fn straight_next(
+    b: ir.Body,
+    f: StraightFacts,
+    a: StraightAccess,
+    d: StraightAccess,
+    mut p: StraightGroup,
+) -> bool {
+    if a.width != d.width || a.signed != d.signed {
+        return false
+    }
+    let Some(delta) = straight_delta(b, f, a.base, d.base, 8, mut p) else {
+        return false
+    }
+    int.wrapping_add(delta, d.offset) == a.offset + p.count * a.width
+}
+
+fn straight_read(
+    b: ir.Body,
+    f: StraightFacts,
+    first: u64,
+    v: u64,
+    mut tree: StraightTree,
+) -> Option[StraightAccess] {
+    let ir.Read(address: a, ..) = room_inst(b, f.def, value_of(v))? else {
+        return None
+    }
+    if f.order[f.def[v]] < first || list.len(tree.reads) >= TREE_LOADS {
+        return None
+    }
+    let input = straight_access(b, a)?
+    list.push(mut tree.ops, StraightRead(list.len(tree.reads)))
+    list.push(mut tree.reads, input)
+    Some(input)
+}
+
+fn straight_count_arg(
+    b: ir.Body,
+    f: StraightFacts,
+    op: machine.BitOp,
+    v: u64,
+    bits: u64,
+) -> Option[u64] {
+    if bits == 64 || op == machine.SwapBytes || op == machine.Popcnt {
+        return Some(v)
+    }
+    let ir.Binary(
+        op: ir.BitOr,
+        ty: ir.U64,
+        left: x,
+        right: y,
+        fail: None,
+        ..,
+    ) = room_inst(b, f.def, value_of(v))? else {
+        return None
+    }
+    let stop = word_const(b, f.def, y)?
+    if op == machine.Ctz && stop == 1u64 << bits {
+        return Some(ir.value_name(x))
+    }
+    if op != machine.Clz || stop != 1u64 << (63 - bits) {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Shl,
+        ty: ir.U64,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = room_inst(b, f.def, x)? else {
+        return None
+    }
+    if word_const(b, f.def, r) != Some(64 - bits) {
+        return None
+    }
+    Some(ir.value_name(l))
+}
+
+fn straight_reverse(b: ir.Body, def: List[u64], v: u64, bits: u64) -> Option[u64] {
+    let full = int.U64_MAX >> (64 - bits)
+    let mut x = value_of(v)
+    for step in [4u64, 2u64, 1u64] {
+        let join = word_binary(b, def, x, ir.BitOr)?
+        let hi = word_binary(b, def, join.left, ir.Shl)?
+        let lo = word_binary(b, def, join.right, ir.BitAnd)?
+        let bottom = word_binary(b, def, hi.left, ir.BitAnd)?
+        let top = word_binary(b, def, lo.left, ir.Shr)?
+        let mask = full / ((1u64 << step) + 1)
+        if top.left != bottom.left
+            || word_const(b, def, top.right) != Some(step)
+            || word_const(b, def, hi.right) != Some(step)
+            || word_const(b, def, bottom.right) != Some(mask)
+            || word_const(b, def, lo.right) != Some(mask) {
+            return None
+        }
+        x = top.left
+    }
+    if let Some(masked) = word_binary(b, def, x, ir.BitAnd) {
+        if word_const(b, def, masked.right) == Some(full) {
+            x = masked.left
+        }
+    }
+    Some(ir.value_name(x))
+}
+
+fn straight_float(b: ir.Body, k: u64) -> Option[(machine.FloatOp, bool)] {
+    if let Some(pair) = machine.inline_float(b, k) {
+        return Some(pair)
+    }
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    let ir.Runtime(r) = row.callee else {
+        return None
+    }
+    if row.fail != None
+        || row.args.len != 1
+        || row.results.len != 1
+        || pk_arg(b, row, 0) == PR_NONE
+        || r.len < 8
+        || !rounds_float(b, r) {
+        return None
+    }
+    let op = if r.len == 14 {
+        machine.FRoundEven
+    } else if r.len == 8 {
+        machine.FCeil
+    } else if ir.spelled(b, r, "f32_floor") || ir.spelled(b, r, "f64_floor") {
+        machine.FFloor
+    } else if ir.spelled(b, r, "f32_trunc") || ir.spelled(b, r, "f64_trunc") {
+        machine.FTrunc
+    } else {
+        return None
+    }
+    Some((op, string.as_bytes(b.spelling)[int.widen::[u32, u64](r.start) + 1] == b'6'))
+}
+
+fn straight_node(
+    b: ir.Body,
+    f: StraightFacts,
+    first: u64,
+    v: u64,
+    width: u64,
+    depth: u64,
+    mut tree: StraightTree,
+) -> Option[u64] {
+    if depth == 0 || list.len(tree.ops) >= TREE_NODES {
+        return None
+    }
+    let bits = width * 8
+    let inst = room_inst(b, f.def, value_of(v))?
+    let mut at = f.def[v]
+    let mut shift = 0u64
+    if let ir.Binary(op: ir.Shr, ty: ir.U64, left: x, right: y, fail: None, ..) = inst {
+        shift = word_const(b, f.def, y)?
+        if shift != 64 - bits {
+            return None
+        }
+        at = f.def[ir.value_name(x)]
+        if at == PR_NONE || machine.inline_bit_count(b, at) != Some(machine.SwapBytes) {
+            return None
+        }
+    }
+    let made = match b.insts[at] {
+        ir.Read(..) => {
+            if straight_read(b, f, first, v, mut tree)?.width != width {
+                return None
+            }
+            return Some(list.len(tree.ops) - 1)
+        }
+        ir.Const(bits: k, ..) => StraightBits(k),
+        ir.Binary(op: op, ty: ty, left: x, right: y, fail: None, ..) => {
+            if rw_width(ty) < bits
+                || op != ir.BitOr
+                    && op != ir.BitXor
+                    && op != ir.BitAnd
+                    && !(
+                        rw_width(ty) == bits
+                            && ty != ir.I8
+                            && (op == ir.Add || op == ir.Sub || op == ir.Mul && width < 8)
+                    ) {
+                return None
+            }
+            let l = straight_node(b, f, first, ir.value_name(x), width, depth - 1, mut tree)?
+            let r = straight_node(b, f, first, ir.value_name(y), width, depth - 1, mut tree)?
+            StraightMath(IntegerMap(op: op, ty: ty), l, r)
+        }
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            if let Some(op) = machine.inline_bit_count(b, at) {
+                if op == machine.SwapBytes && (shift + bits != 64 || width == 1)
+                    || op == machine.Clz && width > 2
+                    || op == machine.Ctz && width > 2 {
+                    return None
+                }
+                let arg = straight_count_arg(b, f, op, pk_arg(b, row, 0), bits)?
+                let reverse = if op == machine.SwapBytes {
+                    straight_reverse(b, f.def, arg, bits)
+                } else {
+                    None
+                }
+                let input = straight_read(b, f, first, option.unwrap_or(reverse, arg), mut tree)?
+                if input.width != width || input.signed && op == machine.Popcnt {
+                    return None
+                }
+                if reverse != None {
+                    StraightReverse(list.len(tree.ops) - 1)
+                } else {
+                    StraightBit(op, list.len(tree.ops) - 1)
+                }
+            } else {
+                let (op, wide) = straight_float(b, at)?
+                if width
+                    != (
+                        if wide {
+                            8
+                        } else {
+                            4
+                        }
+                    ) {
+                    return None
+                }
+                let x = pk_arg(b, row, 0)
+                if let machine.FFromI64 | machine.FFromU64 = op {
+                    let input = straight_read(b, f, first, x, mut tree)?
+                    if input.width > width
+                        || input.width < 8 && input.signed && op != machine.FFromI64 {
+                        return None
+                    }
+                    StraightFloat(op, list.len(tree.ops) - 1)
+                } else if let machine.FSqrt
+                    | machine.FCanonical
+                    | machine.FRoundEven
+                    | machine.FFloor
+                    | machine.FCeil
+                    | machine.FTrunc = op {
+                    let l = straight_node(b, f, first, x, width, depth - 1, mut tree)?
+                    StraightFloat(op, l)
+                } else if let machine.FAdd | machine.FSub | machine.FMul | machine.FDiv = op {
+                    let l = straight_node(b, f, first, x, width, depth - 1, mut tree)?
+                    let r = straight_node(
+                        b,
+                        f,
+                        first,
+                        pk_arg(b, row, 1),
+                        width,
+                        depth - 1,
+                        mut tree,
+                    )?
+                    StraightMath(FloatMap(op: op, reverse: false), l, r)
+                } else {
+                    return None
+                }
+            }
+        }
+        ir.Place(..)
+            | ir.Binary(..)
+            | ir.Literal(..)
+            | ir.Compare(..)
+            | ir.Store(..)
+            | ir.Locate(..)
+            | ir.Tick(..)
+            | ir.Drop(..) => return None,
+    }
+    list.push(mut tree.ops, made)
+    Some(list.len(tree.ops) - 1)
+}
+
+fn straight_test(b: ir.Body, f: StraightFacts, t: u64) -> Option[(u64, u64)] {
+    let ir.Branch(condition: v, no: no, ..) = b.blocks[t].term else {
+        return None
+    }
+    let ir.Raise(cause: ir.Bounds, ..) = b.blocks[lane_target(b, no)].term else {
+        return None
+    }
+    let ir.Compare(op: ir.Lt, ty: ir.U64, left: x, right: y, ..) = room_inst(b, f.def, v)? else {
+        return None
+    }
+    Some((ir.value_name(x), ir.value_name(y)))
+}
+
+fn straight_guard(b: ir.Body, f: StraightFacts, t: u64, mut p: StraightGroup) -> bool {
+    let Some((x, y)) = straight_test(b, f, t) else {
+        return false
+    }
+    for i in 0u64 .. list.len(p.tests) {
+        let a = p.tests[i]
+        let Some(n) = straight_delta(b, f, a.index, x, 4, mut p) else {
+            continue
+        }
+        if n <= 256 && straight_delta(b, f, a.limit, y, 4, mut p) == Some(0) {
+            p.tests[i].add = order.max(a.add, n)
+            return true
+        }
+    }
+    false
+}
+
+fn straight_closed(
+    b: ir.Body,
+    path: List[(u64, u64)],
+    start: u64,
+    end: u64,
+    mut f: StraightFacts,
+) -> bool {
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    for i in start .. end {
+        let (t, k) = path[i]
+        if k == PR_NONE {
+            ir.terminator_uses(b, t, mut uses)
+        } else {
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+        }
+    }
+    for x in uses {
+        f.uses[x] -= 1
+    }
+    let mut ok = true
+    for v in defs {
+        if f.uses[v] != 0 {
+            ok = false
+        }
+    }
+    for x in uses {
+        f.uses[x] += 1
+    }
+    ok
+}
+
+fn straight_worthwhile(p: StraightGroup) -> bool {
+    if list.is_empty(p.tests) {
+        return true
+    }
+    let mut minimum = 4u64
+    for op in p.tree.ops {
+        if let StraightReverse(_)
+            | StraightFloat(machine.FSqrt, _)
+            | StraightMath(FloatMap(op: machine.FDiv, ..), _, _) = op {
+            return true
+        }
+        if let StraightFloat(machine.FFromU64, j) = op {
+            if let StraightRead(i) = p.tree.ops[j] && p.tree.reads[i].width == 8 {
+                return true
+            }
+        }
+        if let StraightFloat(
+            machine.FFloor | machine.FTrunc | machine.FCeil | machine.FRoundEven,
+            _,
+        ) = op {
+            minimum = if p.out.width == 8 {
+                16
+            } else {
+                8
+            }
+        }
+    }
+    p.count >= minimum
+}
+
+fn straight_fit(
+    b: ir.Body,
+    path: List[(u64, u64)],
+    first: u64,
+    start: u64,
+    mut f: StraightFacts,
+) -> Option[StraightGroup] {
+    let (head, k) = path[start]
+    let ir.Store(address: a, ..) = b.insts[k] else {
+        return None
+    }
+    let dst = straight_access(b, a)?
+    let lanes = 16 / dst.width
+    let mut p = StraightGroup(
+        first: first,
+        store: k,
+        head: head,
+        last: k,
+        tail: head,
+        count: 0,
+        out: dst,
+        tree: StraightTree(ops: [], reads: []),
+        tests: [],
+        headers: [],
+    )
+    for i in 0u64 .. start {
+        if path[i].1 == PR_NONE {
+            if let Some((x, y)) = straight_test(b, f, path[i].0) {
+                list.push(mut p.tests, StraightTest(index: x, limit: y, add: 0))
+            }
+        }
+    }
+    let mut end = start
+    let mut count = 0u64
+    for i in start .. list.len(path) {
+        let (t, at) = path[i]
+        if at == PR_NONE {
+            if !straight_guard(b, f, t, mut p) {
+                break
+            }
+            continue
+        }
+        let ir.Store(address: address, value: v) = b.insts[at] else {
+            continue
+        }
+        let Some(access) = straight_access(b, address) else {
+            break
+        }
+        if !straight_next(b, f, dst, access, mut p) {
+            break
+        }
+        let mut tree = StraightTree(ops: [], reads: [])
+        if straight_node(b, f, first, ir.value_name(v), dst.width, TREE_DEPTH, mut tree) == None
+            || list.is_empty(tree.reads)
+            || list.len(tree.ops) < 2 {
+            break
+        }
+        if p.count == 0 {
+            p.tree = take tree
+        } else {
+            if p.tree.ops != tree.ops {
+                break
+            }
+            let mut good = true
+            for j in 0u64 .. list.len(tree.reads) {
+                let left = p.tree.reads[j]
+                if !straight_next(b, f, left, tree.reads[j], mut p) {
+                    good = false
+                    break
+                }
+            }
+            if !good {
+                break
+            }
+        }
+        p.count += 1
+        if p.count % lanes == 0 {
+            end = i + 1
+            count = p.count
+            p.tail = t
+            p.last = at
+            if count == 64 {
+                break
+            }
+        }
+    }
+    if count == 0 || !straight_closed(b, path, start, end, mut f) {
+        return None
+    }
+    p.count = count
+    if !straight_worthwhile(p) {
+        return None
+    }
+    for src in p.tree.reads {
+        if src.base == dst.base
+            && src.width == dst.width
+            && dst.offset > src.offset
+            && dst.offset - src.offset < count * dst.width {
+            return None
+        }
+    }
+    let mut needed: List[u64] = [p.out.base]
+    for src in p.tree.reads {
+        list.push(mut needed, src.base)
+    }
+    for (base, _) in p.headers {
+        list.push(mut needed, base)
+    }
+    for test in p.tests {
+        list.push(mut needed, test.limit)
+        list.push(mut needed, test.index)
+    }
+    let mut cut = start
+    while cut > 0 && path[cut - 1].0 == head {
+        let prior = path[cut - 1].1
+        let mut stop = false
+        for v in needed {
+            if f.def[v] == prior {
+                stop = true
+            }
+        }
+        if stop {
+            break
+        }
+        cut -= 1
+    }
+    if cut < start && straight_closed(b, path, cut, end, mut f) {
+        p.store = path[cut].1
+    }
+    Some(take p)
+}
+
+fn straight_pure(b: ir.Body, k: u64) -> bool {
+    match b.insts[k] {
+        ir.Place(fail: None, ..)
+            | ir.Const(..)
+            | ir.Compare(..)
+            | ir.Read(..)
+            | ir.Store(..) => true,
+        ir.Binary(op: op, fail: None, ..) => op != ir.Div && op != ir.Rem,
+        ir.Call(..) => straight_float(b, k) != None || machine.inline_bit_count(b, k) != None,
+        ir.Place(..)
+            | ir.Locate(..)
+            | ir.Binary(..)
+            | ir.Literal(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => false,
+    }
+}
+
+fn straight_path(
+    b: ir.Body,
+    flow: PrFlow,
+    head: u64,
+    mut seen: List[bool],
+    mut f: StraightFacts,
+) -> Option[StraightGroup] {
+    let mut path: List[(u64, u64)] = []
+    let mut t = head
+    let mut first = f.cursor + 1
+    let mut start = PR_NONE
+    let mut stores = 0u64
+    loop {
+        seen[t] = true
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            f.cursor += 1
+            if !straight_pure(b, k) {
+                if stores >= 2 {
+                    if let Some(take p) = straight_fit(b, path, first, start, mut f) {
+                        return Some(take p)
+                    }
+                }
+                ir.clear(mut path)
+                first = f.cursor + 1
+                stores = 0
+                continue
+            }
+            if let ir.Store(..) = b.insts[k] {
+                if stores == 0 {
+                    start = list.len(path)
+                }
+                stores += 1
+            }
+            f.order[k] = f.cursor
+            list.push(mut path, (t, k))
+        }
+        let next = match b.blocks[t].term {
+            ir.Jump(e) => lane_target(b, e),
+            ir.Branch(yes: y, ..) if straight_test(b, f, t) != None => {
+                list.push(mut path, (t, PR_NONE))
+                lane_target(b, y)
+            }
+            ir.Branch(..)
+                | ir.Return(..)
+                | ir.Propagate
+                | ir.Unreachable
+                | ir.Raise(..)
+                | ir.Switch(..) => break,
+        }
+        if seen[next]
+            || flow.exc[next]
+            || list.len(flow.preds[next]) != 1
+            || b.blocks[next].params.len != 0
+            || list.len(path) >= 2048 {
+            break
+        }
+        t = next
+    }
+    if stores >= 2 {
+        return straight_fit(b, path, first, start, mut f)
+    }
+    None
+}
+
+fn straight_load(mut w: ir.Body, mut g: Front, base: u64, offset: u64, width: u64) -> ir.ValueId {
+    let a = if offset % width == 0 {
+        lane_place(mut w, base, ir.narrow(offset), ir.narrow(width))
+    } else {
+        let n = front_constant(mut w, mut g, offset)
+        let at = front_word(mut w, mut g, ir.Add, base, n)
+        lane_place(mut w, at, 0, ir.narrow(width))
+    }
+    let r = fresh_value(mut w)
+    ir.push(mut g.insts, ir.Place(address: a, fail: None))
+    ir.push(mut g.insts, ir.Read(result: r, address: a))
+    r
+}
+
+fn straight_input(
+    mut w: ir.Body,
+    mut g: Front,
+    input: StraightAccess,
+    width: u64,
+    index: u64,
+) -> LanePair {
+    let n = 16 / width * input.width
+    let offset = input.offset + n * index
+    if n == 16 {
+        let x = lane_pair(mut w)
+        let base = straight_base(mut w, mut g, input)
+        lane_memory(mut w, mut g, base, ir.narrow(n * index), x, false)
+        return x
+    }
+    let lo = straight_load(mut w, mut g, input.base, offset, n)
+    let pair = LanePair(lo: lo, hi: lo)
+    if input.width == 4 {
+        return pair
+    }
+    let src = WidthAccess(base: input.base, width: input.width, step: 1, offset: 0)
+    let pick = width_pick(mut w, mut g, src, input.signed, 0)
+    let lanes = lane_binary(mut w, mut g, "pick_i8", pair, pick)
+    if input.signed {
+        return width_shifted(mut w, mut g, "sar_i32", lanes, 32 - input.width * 8)
+    }
+    lanes
+}
+
+fn straight_const(mut w: ir.Body, mut g: Front, n: u64) -> LanePair {
+    let x = value_of(front_constant(mut w, mut g, n))
+    LanePair(lo: x, hi: x)
+}
+
+fn straight_cast(
+    mut w: ir.Body,
+    mut g: Front,
+    x: LanePair,
+    src: StraightAccess,
+    width: u64,
+    signed: bool,
+) -> LanePair {
+    if src.width == 8 {
+        let mask = straight_const(mut w, mut g, 0xffffffff)
+        let base = straight_const(mut w, mut g, 0x4330000000000000)
+        let top = straight_const(
+            mut w,
+            mut g,
+            if signed {
+                0x4530000080000000
+            } else {
+                0x4530000000000000
+            },
+        )
+        let bias = straight_const(
+            mut w,
+            mut g,
+            if signed {
+                0x4530000080100000
+            } else {
+                0x4530000000100000
+            },
+        )
+        let lo = lane_binary(mut w, mut g, "and", x, mask)
+        let hi = width_shifted(mut w, mut g, "shr_i64", x, 32)
+        let lower = lane_binary(mut w, mut g, "or", lo, base)
+        let upper = lane_binary(mut w, mut g, "xor", hi, top)
+        let scaled = lane_binary(mut w, mut g, "sub_f64", upper, bias)
+        return lane_binary(mut w, mut g, "add_f64", scaled, lower)
+    }
+    let unsigned = src.width == 4 && !src.signed
+    if !unsigned {
+        let name = if width == 8 {
+            "from_i32_f64"
+        } else {
+            "from_i32_f32"
+        }
+        return lane_op2(mut w, mut g, name, [x.lo, x.hi])
+    }
+    if width == 8 {
+        let sign = straight_const(mut w, mut g, 0x8000000080000000)
+        let biased = lane_binary(mut w, mut g, "xor", x, sign)
+        let floats = lane_op2(mut w, mut g, "from_i32_f64", [biased.lo, biased.hi])
+        let offset = straight_const(mut w, mut g, 0x41e0000000000000)
+        return lane_binary(mut w, mut g, "add_f64", floats, offset)
+    }
+    let mask = straight_const(mut w, mut g, 0x0000ffff0000ffff)
+    let hi = width_shifted(mut w, mut g, "shr_i32", x, 16)
+    let lo = lane_binary(mut w, mut g, "and", x, mask)
+    let upper = lane_op2(mut w, mut g, "from_i32_f32", [hi.lo, hi.hi])
+    let lower = lane_op2(mut w, mut g, "from_i32_f32", [lo.lo, lo.hi])
+    let scale = straight_const(mut w, mut g, 0x4780000047800000)
+    let scaled = lane_binary(mut w, mut g, "mul_f32", upper, scale)
+    lane_binary(mut w, mut g, "add_f32", scaled, lower)
+}
+
+fn straight_bit(
+    mut w: ir.Body,
+    mut g: Front,
+    x: LanePair,
+    width: u64,
+    op: machine.BitOp,
+) -> LanePair {
+    if op == machine.SwapBytes {
+        let mask = swap_table(mut w, mut g, width)
+        return lane_binary(mut w, mut g, "pick_i8", x, mask)
+    }
+    let table = if op == machine.Popcnt {
+        lane_table(mut w, mut g, 0x0302020102010100, 0x0403030203020201)
+    } else if op == machine.Clz {
+        lane_table(mut w, mut g, 0x0101010102020304, 0)
+    } else {
+        lane_table(mut w, mut g, 0x0001000200010004, 0x0001000200010003)
+    }
+    let mask = straight_const(mut w, mut g, 0x0f0f0f0f0f0f0f0f)
+    let top = width_shifted(mut w, mut g, "shr_i16", x, 4)
+    let low = lane_binary(mut w, mut g, "and", x, mask)
+    let high = lane_binary(mut w, mut g, "and", top, mask)
+    let a = lane_binary(mut w, mut g, "pick_i8", table, low)
+    let d = lane_binary(mut w, mut g, "pick_i8", table, high)
+    if op == machine.Popcnt {
+        let octets = lane_binary(mut w, mut g, "add_i8", a, d)
+        if width == 1 {
+            return octets
+        }
+        if width == 8 {
+            let zero = lane_op2(mut w, mut g, "zero", [])
+            return lane_binary(mut w, mut g, "sad_i8", octets, zero)
+        }
+        let ones = straight_const(mut w, mut g, 0x0101010101010101)
+        let halves = lane_binary(mut w, mut g, "madd_i8", octets, ones)
+        if width == 2 {
+            return halves
+        }
+        let unit = straight_const(mut w, mut g, 0x0001000100010001)
+        return lane_binary(mut w, mut g, "madd_i16", halves, unit)
+    }
+    let (near, far) = if op == machine.Clz {
+        (d, a)
+    } else {
+        (a, d)
+    }
+    let four = straight_const(mut w, mut g, 0x0404040404040404)
+    let extra = lane_binary(mut w, mut g, "add_i8", far, four)
+    let done = lane_binary(mut w, mut g, "eq_i8", near, four)
+    let rest = lane_binary(mut w, mut g, "and", done, extra)
+    let head = lane_binary(mut w, mut g, "andnot", done, near)
+    let octets = lane_binary(mut w, mut g, "or", head, rest)
+    if width == 1 {
+        return octets
+    }
+    let hi = width_shifted(mut w, mut g, "shr_i16", octets, 8)
+    let mask = straight_const(mut w, mut g, 0x00ff00ff00ff00ff)
+    let lo = lane_binary(mut w, mut g, "and", octets, mask)
+    let (near, far) = if op == machine.Clz {
+        (hi, lo)
+    } else {
+        (lo, hi)
+    }
+    let eight = straight_const(mut w, mut g, 0x0008000800080008)
+    let done = lane_binary(mut w, mut g, "eq_i16", near, eight)
+    let rest = lane_binary(mut w, mut g, "and", done, far)
+    lane_binary(mut w, mut g, "add_i16", near, rest)
+}
+
+fn straight_round(
+    mut w: ir.Body,
+    mut g: Front,
+    x: LanePair,
+    width: u64,
+    op: machine.FloatOp,
+) -> LanePair {
+    let (signs, limit, one, add, sub, lt) = if width == 4 {
+        (
+            0x8000000080000000u64,
+            0x4b0000004b000000u64,
+            0x3f8000003f800000u64,
+            "add_f32",
+            "sub_f32",
+            "lt_f32",
+        )
+    } else {
+        (
+            0x8000000000000000u64,
+            0x4330000000000000u64,
+            0x3ff0000000000000u64,
+            "add_f64",
+            "sub_f64",
+            "lt_f64",
+        )
+    }
+    let mask = straight_const(mut w, mut g, signs)
+    let top = straight_const(mut w, mut g, limit)
+    let sign = lane_binary(mut w, mut g, "and", mask, x)
+    let mag = lane_binary(mut w, mut g, "andnot", mask, x)
+    let small = lane_binary(mut w, mut g, lt, mag, top)
+    let step = lane_binary(mut w, mut g, "and", small, top)
+    let (value, bias) = if op == machine.FFloor || op == machine.FCeil {
+        (x, lane_binary(mut w, mut g, "or", step, sign))
+    } else {
+        (mag, step)
+    }
+    let shifted = lane_binary(mut w, mut g, add, value, bias)
+    let nearest = lane_binary(mut w, mut g, sub, shifted, bias)
+    let result = if op == machine.FRoundEven {
+        nearest
+    } else {
+        let ceil = op == machine.FCeil
+        let fix = if ceil {
+            lane_binary(mut w, mut g, lt, nearest, value)
+        } else {
+            lane_binary(mut w, mut g, lt, value, nearest)
+        }
+        let unit = straight_const(mut w, mut g, one)
+        let delta = lane_binary(mut w, mut g, "and", fix, unit)
+        lane_binary(
+            mut w,
+            mut g,
+            if ceil {
+                add
+            } else {
+                sub
+            },
+            nearest,
+            delta,
+        )
+    }
+    let signed = lane_binary(mut w, mut g, "or", result, sign)
+    let name = if width == 4 {
+        "canonical_f32"
+    } else {
+        "canonical_f64"
+    }
+    lane_op2(mut w, mut g, name, [signed.lo, signed.hi])
+}
+
+fn straight_vectors(mut w: ir.Body, mut g: Front, p: StraightGroup) {
+    let width = p.out.width
+    for i in 0u64 .. p.count * width / 16 {
+        let mut data: List[LanePair] = []
+        for op in p.tree.ops {
+            let pair = match op {
+                StraightRead(j) => straight_input(mut w, mut g, p.tree.reads[j], width, i),
+                StraightBits(x) => {
+                    let bits = if width == 8 {
+                        x
+                    } else {
+                        x & ((1u64 << (width * 8)) - 1)
+                    }
+                    straight_const(mut w, mut g, bits * lane_repeat(width * 8))
+                }
+                StraightMath(math, l, r) => lane_apply(mut w, mut g, math, width, data[l], data[r]),
+                StraightReverse(j) => {
+                    let x = straight_bit(mut w, mut g, data[j], width, machine.SwapBytes)
+                    let table = lane_table(mut w, mut g, 0x0e060a020c040800, 0x0f070b030d050901)
+                    let mask = straight_const(mut w, mut g, 0x0f0f0f0f0f0f0f0f)
+                    let top = width_shifted(mut w, mut g, "shr_i16", x, 4)
+                    let low = lane_binary(mut w, mut g, "and", x, mask)
+                    let high = lane_binary(mut w, mut g, "and", top, mask)
+                    let a = lane_binary(mut w, mut g, "pick_i8", table, low)
+                    let d = lane_binary(mut w, mut g, "pick_i8", table, high)
+                    let hi = width_shifted(mut w, mut g, "shl_i16", a, 4)
+                    lane_binary(mut w, mut g, "or", hi, d)
+                }
+                StraightBit(k, j) => straight_bit(mut w, mut g, data[j], width, k),
+                StraightFloat(k, j) => {
+                    let x = data[j]
+                    if let StraightRead(
+                        at,
+                    ) = p.tree.ops[j] && (k == machine.FFromI64 || k == machine.FFromU64) {
+                        straight_cast(
+                            mut w,
+                            mut g,
+                            x,
+                            p.tree.reads[at],
+                            width,
+                            k == machine.FFromI64,
+                        )
+                    } else if k != machine.FSqrt && k != machine.FCanonical {
+                        straight_round(mut w, mut g, x, width, k)
+                    } else {
+                        let name = if k == machine.FSqrt {
+                            if width == 4 {
+                                "sqrt_f32"
+                            } else {
+                                "sqrt_f64"
+                            }
+                        } else {
+                            if width == 4 {
+                                "canonical_f32"
+                            } else {
+                                "canonical_f64"
+                            }
+                        }
+                        lane_op2(mut w, mut g, name, [x.lo, x.hi])
+                    }
+                }
+            }
+            list.push(mut data, pair)
+        }
+        let base = straight_base(mut w, mut g, p.out)
+        lane_memory(mut w, mut g, base, ir.narrow(16 * i), data[list.len(data) - 1], true)
+    }
+}
+
+fn straight_base(mut w: ir.Body, mut g: Front, a: StraightAccess) -> u64 {
+    if a.offset == 0 {
+        return a.base
+    }
+    let k = front_constant(mut w, mut g, a.offset)
+    front_word(mut w, mut g, ir.Add, a.base, k)
+}
+
+fn fixed_apart(mut w: ir.Body, mut g: Front, dst: u64, size: u64, src: u64, n: u64, mut safe: u64) {
+    let last = front_constant(mut w, mut g, size - 1)
+    let reach = front_constant(mut w, mut g, size - 1 + n)
+    let end = front_word(mut w, mut g, ir.Add, dst, last)
+    let delta = front_word(mut w, mut g, ir.Sub, end, src)
+    front_less(mut w, mut g, reach, delta, mut safe)
+}
+
+fn straight_has_room(b: ir.Body, def: List[u64], test: StraightTest) -> bool {
+    let v = value_of(test.index)
+    if let Some(k) = word_const(b, def, v) {
+        return k <= int.U64_MAX - test.add
+    }
+    if let Some(product) = word_binary(b, def, v, ir.Mul) {
+        for term in [product.left, product.right] {
+            if let Some(scale) = word_const(b, def, term) {
+                let align = scale & int.wrapping_sub(0u64, scale)
+                if test.add < align {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn straight_distance(
+    b: ir.Body,
+    def: List[u64],
+    a: StraightAccess,
+    d: StraightAccess,
+) -> Option[(u64, u64)] {
+    if a.offset != d.offset {
+        return None
+    }
+    let l = word_binary(b, def, value_of(a.base), ir.Add)?
+    let r = word_binary(b, def, value_of(d.base), ir.Add)?
+    if l.right == r.right {
+        return Some((ir.value_name(l.left), ir.value_name(r.left)))
+    }
+    if l.left == r.left {
+        return Some((ir.value_name(l.right), ir.value_name(r.right)))
+    }
+    None
+}
+
+fn straight_check(
+    b: ir.Body,
+    def: List[u64],
+    mut w: ir.Body,
+    mut g: Front,
+    p: StraightGroup,
+) -> u64 {
+    let mut safe = PR_NONE
+    let mut ends: List[(u64, u64, u64)] = []
+    for test in p.tests {
+        if test.add == 0 {
+            continue
+        }
+        let mut last = PR_NONE
+        for (index, n, end) in ends {
+            if index == test.index && n == test.add {
+                last = end
+            }
+        }
+        if last == PR_NONE {
+            let n = front_constant(mut w, mut g, test.add)
+            last = front_word(mut w, mut g, ir.Add, test.index, n)
+            if !straight_has_room(b, def, test) {
+                front_less(mut w, mut g, test.index, last, mut safe)
+            }
+            list.push(mut ends, (test.index, test.add, last))
+        }
+        front_below(mut w, mut g, last, test.limit, mut safe)
+    }
+    let dst = straight_base(mut w, mut g, p.out)
+    let size = p.count * p.out.width
+    for src in p.tree.reads {
+        if src.base == p.out.base && src.width == p.out.width {
+            continue
+        }
+        let base = straight_base(mut w, mut g, src)
+        if src.width == p.out.width {
+            let n = front_constant(mut w, mut g, size)
+            let (left, right) = option.unwrap_or(straight_distance(b, def, p.out, src), (dst, base))
+            let forward = front_word(mut w, mut g, ir.Sub, left, right)
+            front_less(mut w, mut g, n, forward, mut safe)
+        } else {
+            fixed_apart(mut w, mut g, dst, size, base, p.count * src.width, mut safe)
+        }
+    }
+    for (base, n) in p.headers {
+        fixed_apart(mut w, mut g, dst, size, base, n, mut safe)
+    }
+    safe
+}
+
+fn straight_emit(b: ir.Body, def: List[u64], mut w: ir.Body, p: StraightGroup) {
+    let entry = Turning(head: p.head, blocks: [], inside: [], into: [], back: [])
+    let mut g = fresh_front(b, entry)
+    g.origin = b.origins[p.store]
+    let start = list.len(w.blocks)
+    let head = b.blocks[p.head]
+    let tail = b.blocks[p.tail]
+    let empty = ir.Range(start: 0, len: 0)
+    let suffix = pk_range(p.last + 1, ir.end(tail.insts))
+    ir.push(mut w.blocks, ir.Block(params: empty, insts: suffix, term: tail.term))
+    ir.push(mut w.raises, b.raises[p.tail])
+    let done = fresh_edge(mut w, start, [])
+    let scalar_end = if p.head == p.tail {
+        p.last + 1
+    } else {
+        ir.end(head.insts)
+    }
+    let scalar_exit = if p.head == p.tail {
+        ir.Jump(done)
+    } else {
+        head.term
+    }
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: empty, insts: pk_range(p.store, scalar_end), term: scalar_exit),
+    )
+    ir.push(mut w.raises, 0)
+    if p.head != p.tail {
+        w.blocks[p.tail].insts = pk_range(int.widen(tail.insts.start), p.last + 1)
+        w.blocks[p.tail].term = ir.Jump(done)
+        w.raises[p.tail] = 0
+    }
+    w.blocks[p.head].insts = pk_range(int.widen(head.insts.start), p.store)
+    let guard = fresh_edge(mut w, start + 2, [])
+    w.blocks[p.head].term = ir.Jump(guard)
+    let safe = straight_check(b, def, mut w, mut g, p)
+    if safe != PR_NONE {
+        let yes = fresh_edge(mut w, start + 3, [])
+        let no = fresh_edge(mut w, start + 1, [])
+        close_block(mut w, mut g, ir.Branch(condition: value_of(safe), yes: yes, no: no))
+    }
+    straight_vectors(mut w, mut g, p)
+    let join = fresh_edge(mut w, start, [])
+    close_block(mut w, mut g, ir.Jump(join))
+}
+
+fn straight_equal(mut w: ir.Body, mut g: Front, left: u64, right: u64, n: u64, result: ir.ValueId) {
+    if n == 0 {
+        ir.push(mut g.insts, ir.Const(result: result, bits: 1))
+        return
+    }
+    if n >= 16 {
+        let mut at = 0u64
+        let mut same: Option[LanePair] = None
+        loop {
+            let a = lane_pair(mut w)
+            let d = lane_pair(mut w)
+            if at % 8 == 0 {
+                lane_memory(mut w, mut g, left, ir.narrow(at), a, false)
+                lane_memory(mut w, mut g, right, ir.narrow(at), d, false)
+            } else {
+                let offset = front_constant(mut w, mut g, at)
+                let l = front_word(mut w, mut g, ir.Add, left, offset)
+                let r = front_word(mut w, mut g, ir.Add, right, offset)
+                lane_memory(mut w, mut g, l, 0, a, false)
+                lane_memory(mut w, mut g, r, 0, d, false)
+            }
+            let pair = lane_binary(mut w, mut g, "eq_i8", a, d)
+            let eq = if let Some(prior) = same {
+                lane_binary(mut w, mut g, "and", prior, pair)
+            } else {
+                pair
+            }
+            if at == n - 16 {
+                let mask = fresh_value(mut w)
+                let name = intrinsic_name(mut w, ir.cat2(machine.PACK_PREFIX, "mask_i8"))
+                let call = pk_call(mut w, name, [eq.lo, eq.hi], mask)
+                ir.push(mut g.insts, call)
+                let full = value_of(front_constant(mut w, mut g, 65535))
+                ir.push(
+                    mut g.insts,
+                    ir.Compare(op: ir.Eq, ty: ir.U64, result: result, left: mask, right: full),
+                )
+                return
+            }
+            same = Some(eq)
+            at = order.min(at + 16, n - 16)
+        }
+    }
+    let span = if n >= 8 {
+        8u64
+    } else if n >= 4 {
+        4u64
+    } else if n >= 2 {
+        2u64
+    } else {
+        1u64
+    }
+    let mut at = 0u64
+    let mut diff = PR_NONE
+    loop {
+        let a = straight_load(mut w, mut g, left, at, span)
+        let d = straight_load(mut w, mut g, right, at, span)
+        if n == span {
+            ir.push(
+                mut g.insts,
+                ir.Compare(op: ir.Eq, ty: ir.U64, result: result, left: a, right: d),
+            )
+            return
+        }
+        let x = front_word(mut w, mut g, ir.BitXor, ir.value_name(a), ir.value_name(d))
+        diff = if diff == PR_NONE {
+            x
+        } else {
+            front_word(mut w, mut g, ir.BitOr, diff, x)
+        }
+        if at == n - span {
+            break
+        }
+        at = order.min(at + span, n - span)
+    }
+    let zero = value_of(front_constant(mut w, mut g, 0))
+    ir.push(
+        mut g.insts,
+        ir.Compare(op: ir.Eq, ty: ir.U64, result: result, left: value_of(diff), right: zero),
+    )
+}
+
+fn straight_equal_call(b: ir.Body, def: List[u64], k: u64) -> Option[(u64, u64, u64, ir.ValueId)] {
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    let ir.Runtime(r) = row.callee else {
+        return None
+    }
+    if row.fail != None
+        || row.args.len != 3
+        || row.results.len != 1
+        || !ir.spelled(b, r, "equal_bytes") {
+        return None
+    }
+    let ir.ByValue(v) = b.args[int.widen::[u32, u64](row.args.start) + 2] else {
+        return None
+    }
+    let n = if let Some(size) = word_const(b, def, v) {
+        size
+    } else {
+        let ir.Binary(
+            op: ir.Sub,
+            ty: ir.I64 | ir.U64,
+            left: end,
+            right: start,
+            ..,
+        ) = room_inst(b, def, v)? else {
+            return None
+        }
+        if end == start {
+            0u64
+        } else {
+            let ir.Binary(
+                op: ir.Add,
+                ty: ir.I64 | ir.U64,
+                left: root,
+                right: size,
+                ..,
+            ) = room_inst(b, def, end)? else {
+                return None
+            }
+            if root != start {
+                return None
+            }
+            word_const(b, def, size)?
+        }
+    }
+    let a = pk_arg(b, row, 0)
+    let d = pk_arg(b, row, 1)
+    if n > 64 || a == PR_NONE || d == PR_NONE {
+        return None
+    }
+    Some((a, d, n, b.pool[int.widen(row.results.start)]))
+}
+
+fn straight_groups(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || b.task_base != 0 {
+        return None
+    }
+    let mut equality = false
+    for row in b.calls {
+        if let ir.Runtime(r) = row.callee && ir.spelled(b, r, "equal_bytes") {
+            equality = true
+            break
+        }
+    }
+    let mut stores = 0u64
+    for inst in view b.insts {
+        if let ir.Store(..) = inst {
+            stores += 1
+            if stores == 2 {
+                break
+            }
+        }
+    }
+    if !equality && stores < 2 || !single_words(b) || !know_flow(b, mut known) {
+        return None
+    }
+    let mut facts = StraightFacts(def: made_at(b), order: [], cursor: 0, uses: [])
+    let mut groups: List[StraightGroup] = []
+    if stores >= 2 && !list.is_empty(b.blocks) {
+        let mut defs: List[u64] = []
+        facts.uses = word_uses(b, mut defs)
+        ir.fill(mut facts.order, list.len(b.insts), 0)
+        let mut seen: List[bool] = []
+        ir.fill(mut seen, list.len(b.blocks), false)
+        if let Some(flow) = view known.flow {
+            for t in flow.order {
+                if seen[t] {
+                    continue
+                }
+                if let Some(take p) = straight_path(b, flow, t, mut seen, mut facts) {
+                    list.push(mut groups, take p)
+                }
+            }
+        }
+    }
+    let mut calls: List[u64] = []
+    if equality {
+        for k in 0u64 .. list.len(b.insts) {
+            if straight_equal_call(b, facts.def, k) != None {
+                list.push(mut calls, k)
+            }
+        }
+    }
+    if list.is_empty(groups) && list.is_empty(calls) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    for p in groups {
+        straight_emit(b, facts.def, mut w, p)
+    }
+    if !list.is_empty(calls) {
+        let entry = Turning(head: 0, blocks: [], inside: [], into: [], back: [])
+        let mut g = fresh_front(b, entry)
+        for t in 0u64 .. list.len(w.blocks) {
+            let r = w.blocks[t].insts
+            let first: u64 = int.widen(r.start)
+            if first >= list.len(b.insts) {
+                continue
+            }
+            let mut k = first
+            while k < ir.end(r) && !list.contains(calls, k) {
+                k += 1
+            }
+            if k == ir.end(r) {
+                continue
+            }
+            let begin = list.len(w.insts)
+            for i in first .. ir.end(r) {
+                if let Some((a, d, n, v)) = straight_equal_call(b, facts.def, i) {
+                    straight_equal(mut w, mut g, a, d, n, v)
+                    for inst in g.insts {
+                        ir.push(mut w.insts, inst)
+                        ir.push(mut w.origins, b.origins[i])
+                    }
+                    ir.clear(mut g.insts)
+                } else {
+                    ir.push(mut w.insts, b.insts[i])
+                    ir.push(mut w.origins, b.origins[i])
+                }
+            }
+            w.blocks[t].insts = pk_range(begin, list.len(w.insts))
+        }
+    }
+    Some(keep_reached(w, reached_blocks(w)))
+}
+
+type StraightOrder: plain {
+    x: u64,
+    y: u64,
+    order: u64
+}
+
+fn straight_tag(
+    b: ir.Body,
+    s: Sums,
+    bounds: SplitBounds,
+    q: Turning,
+    u: Turned,
+    v: u64,
+    p: StraightOrder,
+    depth: u64,
+) -> Option[u64] {
+    if depth == 0 {
+        return None
+    }
+    if s.root[v] == PR_NONE {
+        return Some(s.offset[v])
+    }
+    let at = def_in(u, v)
+    if at == PR_NONE {
+        for t in q.blocks {
+            let from = lane_stored(b, bounds, t, value_of(v))
+            if from != v {
+                return straight_tag(b, s, bounds, q, u, from, p, depth - 1)
+            }
+        }
+        return None
+    }
+    if let ir.Compare(op: op, ty: ty, left: a, right: d, ..) = b.insts[at] {
+        let x = ir.value_name(a)
+        let y = ir.value_name(d)
+        let test = if x == p.x && y == p.y && ty != ir.I8 {
+            rw_order(op, p.order == 0, p.order == 1)
+        } else if x == p.y && y == p.x && ty != ir.I8 {
+            rw_order(op, p.order == 2, p.order == 1)
+        } else {
+            let left = straight_tag(b, s, bounds, q, u, x, p, depth - 1)?
+            let right = straight_tag(b, s, bounds, q, u, y, p, depth - 1)?
+            let Ok(result) = rw_compare(op, ty, left, right) else {
+                return None
+            }
+            result
+        }
+        return Some(
+            if test {
+                1
+            } else {
+                0
+            },
+        )
+    }
+    let (cond, yes, no) = rw_select(b, at)?
+    let tag = straight_tag(b, s, bounds, q, u, ir.value_name(cond), p, depth - 1)?
+    if tag > 1 {
+        return None
+    }
+    let arm = if tag == 1 {
+        yes
+    } else {
+        no
+    }
+    straight_tag(b, s, bounds, q, u, ir.value_name(arm), p, depth - 1)
+}
+
+fn straight_predicate(
+    b: ir.Body,
+    s: Sums,
+    bounds: SplitBounds,
+    q: Turning,
+    u: Turned,
+    store: u64,
+    x: u64,
+    y: u64,
+) -> Option[ir.CompareOp] {
+    let mut mask = 0u64
+    for i in 0u64 .. 3 {
+        let p = StraightOrder(x: x, y: y, order: i)
+        let bit = straight_tag(b, s, bounds, q, u, store, p, 8)?
+        if bit > 1 {
+            return None
+        }
+        mask |= bit << i
+    }
+    match mask {
+        1 => Some(ir.Lt),
+        2 => Some(ir.Eq),
+        3 => Some(ir.Le),
+        4 => Some(ir.Gt),
+        5 => Some(ir.Ne),
+        6 => Some(ir.Ge),
+        _ => None,
+    }
+}
+
+fn straight_compare(
+    mut w: ir.Body,
+    mut g: Front,
+    op: ir.CompareOp,
+    x: LanePair,
+    y: LanePair,
+) -> LanePair {
+    let mask = if op == ir.Eq || op == ir.Ne {
+        lane_binary(mut w, mut g, "eq_i8", x, y)
+    } else {
+        let flip = straight_const(mut w, mut g, 0x8080808080808080)
+        let a = lane_binary(mut w, mut g, "xor", x, flip)
+        let d = lane_binary(mut w, mut g, "xor", y, flip)
+        if op == ir.Lt || op == ir.Ge {
+            lane_binary(mut w, mut g, "gt_i8", d, a)
+        } else {
+            lane_binary(mut w, mut g, "gt_i8", a, d)
+        }
+    }
+    let ones = straight_const(mut w, mut g, 0x0101010101010101)
+    if op == ir.Ne || op == ir.Ge || op == ir.Le {
+        lane_binary(mut w, mut g, "andnot", mask, ones)
+    } else {
+        lane_binary(mut w, mut g, "and", mask, ones)
+    }
+}
