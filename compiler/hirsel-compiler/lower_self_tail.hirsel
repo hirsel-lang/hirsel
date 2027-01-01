@@ -177,7 +177,7 @@ fn inline_tail_loop(
     let g = lower_one(m, c, f, false, [], mut p, true, true, mut looped)?
     if looped
         && tail_fits(g, growth, list.len(b.inlined))
-        && splice_body(mut b, t, k, g, 0, 0, true) != None {
+        && splice_body(mut b, t, k, g, 0, 0, TailSplice) != None {
         order_leaf(mut b, true) ?=> ir.diagnostic
         return Ok(true)
     }
@@ -532,6 +532,118 @@ fn combine_returns(mut b: ir.Body, op: ir.BinaryOp, total: ir.ValueId, origin: i
     let answer = fresh_value(mut b)
     let given = pk_pool(mut b, [answer])
     push_block(mut b, [word], word_op(op, answer, total, word), origin, ir.Return(given))
+}
+
+fn one_tail_transfer(b: ir.Body, target: u64) -> Option[TailSite] {
+    let sites = tail_sites(b, ir.narrow(target), 0)?
+    if list.len(sites) == 1 && option.is_none(sites[0].combine) {
+        Some(sites[0])
+    } else {
+        None
+    }
+}
+
+fn sibling_frame(b: ir.Body, target: Option[u32]) -> Option[u64] {
+    let mut work = no_passes()
+    let Ok(take trial) = compiled_body(b, mut work, no_clock) else {
+        return None
+    }
+    if let Some(take body) = take trial {
+        return x86_64.sibling_frame(body, target)
+    }
+    x86_64.sibling_frame(b, target)
+}
+
+fn loop_tail_pair(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    owner: u64,
+    mut b: ir.Body,
+    growth: u64,
+) -> Result[bool, String] {
+    let mut peer = owner
+    for row in view b.calls {
+        if let ir.Direct(f) = row.callee {
+            peer = int.widen(f)
+            break
+        }
+    }
+    if peer == owner
+        || peer >= list.len(m.functions)
+        || !check.tail_partner(m, c, owner, peer)
+        || declared(m, mut p, peer).unit != m.functions[owner].unit
+        || !on_cycle(mut p, peer)
+        || is_view_ptr(mut p, peer) {
+        return Ok(false)
+    }
+    let Some(outward) = one_tail_transfer(b, peer) else {
+        return Ok(false)
+    }
+    let limit: u32 = ir.narrow(1u64 << ir.INLINE_SITE)
+    if source.syntax.expr_span(m, m.functions[owner].body).len >= limit
+        || source.syntax.expr_span(m, embedded_body(m, mut p, peer)).len >= limit
+        || !check.tail_partner(m, c, peer, owner) {
+        return Ok(false)
+    }
+    let mut looped = false
+    let g = lower_one(m, c, peer, false, [], mut p, true, true, mut looped)?
+    let Some(back) = one_tail_transfer(g, owner) else {
+        return Ok(false)
+    }
+    if !tail_fits(g, growth, list.len(b.inlined)) {
+        return Ok(false)
+    }
+    let Some(frame) = sibling_frame(b, Some(ir.narrow(peer))) else {
+        return Ok(false)
+    }
+    if sibling_frame(g, Some(ir.narrow(owner))) != Some(frame) {
+        return Ok(false)
+    }
+    let mut pair = ir.dup(b)
+    let entry = list.len(pair.blocks)
+    if splice_body(mut pair, outward.block, outward.call, g, 0, 0, SiblingSplice) == None {
+        return Ok(false)
+    }
+    let block = entry + back.block
+    let offset = back.call - int.widen::[u32, u64](g.blocks[back.block].insts.start)
+    close_sibling_loop(mut pair, block, offset) ?=> ir.diagnostic
+    if sibling_frame(pair, None) != Some(frame) {
+        return Ok(false)
+    }
+    b = take pair
+    Ok(true)
+}
+
+// A sibling restores the caller's stack before entering its peer. Keep each guard
+// and fault site, using the same physical frame on every edge.
+fn close_sibling_loop(mut b: ir.Body, block: u64, offset: u64) -> Result[(), ir.Invalid] {
+    let index = int.widen::[u32, u64](b.blocks[block].insts.start) + offset
+    let ir.Call(call: c) = b.insts[index] else {
+        fail("missing sibling transfer")
+    }
+    let args = b.calls[int.widen(c.id)].args
+    let mut initial: List[ir.ValueId] = []
+    let mut again: List[ir.ValueId] = []
+    for j in int.widen(args.start) .. ir.end(args) {
+        let ir.ByValue(v) = b.args[j] else {
+            fail("sibling argument by address")
+        }
+        let first = fresh_value(mut b)
+        ir.push(mut initial, first)
+        ir.push(mut again, v)
+    }
+    let head = list.len(b.blocks)
+    let start = fresh_edge(mut b, head, initial)
+    let next = fresh_edge(mut b, head, again)
+    let entry = b.blocks[0]
+    let params = pk_pool(mut b, initial)
+    ir.push(mut b.blocks, entry)
+    ir.push(mut b.raises, 0u32)
+    b.blocks[0] = ir.Block(params: params, insts: pk_range(0, 0), term: ir.Jump(start))
+    b.blocks[block].insts.len = ir.narrow(offset)
+    b.blocks[block].term = ir.Jump(next)
+    order_leaf(mut b, true)
 }
 
 fn loop_self_calls(

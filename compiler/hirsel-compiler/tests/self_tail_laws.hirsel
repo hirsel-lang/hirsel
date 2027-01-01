@@ -1341,3 +1341,142 @@ fn combining_self_calls_give_what_each_level_would() {
         }
     }
 }
+
+@test
+fn mutual_tail_loops_reuse_the_sibling_frame_and_keep_each_entry_failure() {
+    let source =
+        #|fn up(n: u64, x: u64) -> u64 {
+        #|    if n == 0 { return x }
+        #|    down(n - 1, x + 3)
+        #|}
+        #|fn down(n: u64, x: u64) -> u64 {
+        #|    if n == 0 { return x + 1 }
+        #|    up(n - 1, x + 5)
+        #|}
+        #|fn close(n: u64) -> u64 { if n == 0 { 0 } else { open(n - 1) + 1 } }
+        #|fn open(n: u64) -> u64 { if n == 0 { 1 } else { close(n - 1) } }
+        #|pub fn main() -> u64 { up(4, 7) + down(2, 1) + open(3) }
+        #|
+    let (m, c, raw, done) = verify_full_native_selection(source)
+    let other = result.unwrap(native.bodies(m, c, member.Aarch64Linux))
+    let up = wf_fn_index(m, "up")
+    let down = wf_fn_index(m, "down")
+    let open = wf_fn_index(m, "open")
+    let close = wf_fn_index(m, "close")
+    assert(lower.calls_self(done[open], int.narrow(close)))
+    assert(lower.calls_self(done[close], int.narrow(open)))
+    assert(lower.calls_self(other[up], int.narrow(down)))
+    assert(lower.calls_self(other[down], int.narrow(up)))
+    let stack: u64 = int.widen(direct.cause_code(ir.Stack))
+    for f in [up, down] {
+        assert(!lower.calls_self(raw[f], int.narrow(up)), graph.print(raw[f]))
+        assert(!lower.calls_self(raw[f], int.narrow(down)), graph.print(raw[f]))
+        assert(count_calls(raw[f], "stack_pointer") == 2, graph.print(raw[f]))
+        for steps in 0u64 .. 10 {
+            let extra = if steps % 2 == 0 {
+                if f == up {
+                    0u64
+                } else {
+                    1u64
+                }
+            } else if f == up {
+                4u64
+            } else {
+                5u64
+            }
+            for frames in 0u64 .. 3 {
+                let mut vm = rn_vm()
+                let floor = vm.sp - frames * 16
+                rn_store(mut vm, native.STACK_FLOOR, floor)
+                rn_store(mut vm, native.STACK_FLOOR + 8, floor - 4096)
+                let got = do_ir_exec(mut vm, done, f, [steps, 7])
+                if frames == 0 {
+                    assert(got == None && vm.status == stack)
+                    assert(rn_load(vm, native.STACK_FLOOR) == floor - 4096)
+                } else {
+                    assert(got == Some([7 + steps / 2 * 8 + extra]) && vm.status == 0)
+                    assert(rn_load(vm, native.STACK_FLOOR) == floor)
+                }
+            }
+        }
+        let mut limit = rn_vm()
+        let x = int.U64_MAX -
+            if f == up {
+                8
+            } else {
+                9
+            }
+        assert(do_ir_exec(mut limit, done, f, [2, x]) == Some([int.U64_MAX]) && limit.status == 0)
+        for start in [int.U64_MAX, int.U64_MAX - 5] {
+            let mut bad = rn_vm()
+            assert(do_ir_exec(mut bad, done, f, [2, start]) == None && bad.status == 1)
+        }
+    }
+}
+
+@test
+fn mutual_tail_loop_rebuilds_after_a_partner_edit() {
+    let source =
+        #|fn first(n: u64) -> bool {
+        #|    if n == 0 { return true }
+        #|    second(n - 1)
+        #|}
+        #|fn second(n: u64) -> bool {
+        #|    if n == 0 { return false }
+        #|    first(n - 1)
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    if first(15) { return Error(Exit(status: 7)) }
+        #|    Ok(())
+        #|}
+        #|
+    let first = reuse_build(
+        source,
+        true,
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    let changed = swap(source, "return false", "return true")
+    let next = reuse_build(
+        changed,
+        true,
+        clone(first.checkpoint),
+        clone(first.members),
+        clone(first.lowering),
+    )
+    assert_reused_state("partner edit", next.reused_by_name, "first", false)
+    inc_assert_parity(next.link, reuse_clean_link(changed, true))
+    let same = reuse_build(
+        changed,
+        true,
+        clone(next.checkpoint),
+        clone(next.members),
+        clone(next.lowering),
+    )
+    assert_reused_state("same partner", same.reused_by_name, "first", true)
+    inc_assert_parity(same.link, next.link)
+}
+
+@test
+fn mutual_tail_loops_keep_calls_when_the_arguments_exceed_the_sibling_abi() {
+    let source =
+        #|fn ping(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+        #|    if n == 0 { return a + b + c + d + e + f }
+        #|    pong(n - 1, b, c, d, e, f, a)
+        #|}
+        #|fn pong(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+        #|    if n == 0 { return a + b + c + d + e + f + 1 }
+        #|    ping(n - 1, f, a, b, c, d, e)
+        #|}
+        #|pub fn main() -> u64 { ping(3, 10, 20, 30, 40, 50, 60) }
+        #|
+    let (m, _, raw, done) = verify_full_native_selection(source)
+    let ping = wf_fn_index(m, "ping")
+    let pong = wf_fn_index(m, "pong")
+    for (f, peer) in [(ping, pong), (pong, ping)] {
+        assert(lower.calls_self(raw[f], int.narrow(peer)))
+        assert(lower.calls_self(done[f], int.narrow(peer)))
+        assert(x86_64.sibling_frame(done[f], Some(int.narrow(peer))) == None)
+    }
+}
