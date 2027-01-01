@@ -877,70 +877,77 @@ fn map_channels(
     Some((take inputs, take taps))
 }
 
-fn map_zip_table(mut w: ir.Body, mut g: Front, dst: LaneStream) -> LanePair {
-    let chunk = 16 / dst.step
+fn map_zip_table(mut w: ir.Body, mut g: Front, width: u64, columns: u64) -> LanePair {
+    let chunk = 16 / columns
     let mut mask = [0u64, 0u64]
     for j in 0u64 .. 16 {
-        let lane = j / dst.width
-        let src = lane % dst.step * chunk + lane / dst.step * dst.width + j % dst.width
+        let lane = j / width
+        let src = lane % columns * chunk + lane / columns * width + j % width
         mask[j / 8] |= src << (j % 8 * 8)
     }
     lane_table(mut w, mut g, mask[0], mask[1])
+}
+
+fn map_zipped(
+    mut w: ir.Body,
+    mut g: Front,
+    width: u64,
+    values: List[LanePair],
+) -> List[LanePair] {
+    let count = list.len(values)
+    let columns = order.min(4u64, count)
+    let chunk = 16 / columns
+    let table = map_zip_table(mut w, mut g, width, columns)
+    let mut group = clone(values)
+    let mut rows = 1u64
+    while rows < count && rows * width < 16 {
+        let span = rows * if rows < columns { chunk } else { width }
+        let ops = if span == 4 {
+            ["low_i32", "high_i32"]
+        } else {
+            ["low_low", "high_high"]
+        }
+        let mut next: List[LanePair] = []
+        for j in 0u64 .. count / (2 * rows) {
+            for k in 0u64 .. rows {
+                let at = j * 2 * rows + k
+                for op in view ops {
+                    let x = lane_binary(mut w, mut g, op, group[at], group[at + rows])
+                    let value = if rows * 2 == columns && chunk > width {
+                        lane_binary(mut w, mut g, "pick_i8", x, table)
+                    } else {
+                        x
+                    }
+                    ir.push(mut next, value)
+                }
+            }
+        }
+        group = take next
+        rows *= 2
+    }
+    let parts = count / rows
+    if parts == 1 {
+        return take group
+    }
+    let mut out: List[LanePair] = []
+    for j in 0u64 .. count {
+        ir.push(mut out, group[j % parts * rows + j / parts])
+    }
+    take out
 }
 
 fn map_zip(
     mut w: ir.Body,
     mut g: Front,
     base: u64,
-    dst: LaneStream,
-    results: List[LanePair],
-    pairs: u64,
-    transpose: bool,
+    width: u64,
+    values: List[LanePair],
+    start: u64,
+    stride: u64,
 ) {
-    let chunk = 16 / dst.step
-    let table = map_zip_table(mut w, mut g, dst)
-    let mut ordered: List[LanePair] = []
-    if transpose {
-        ir.fill(mut ordered, list.len(results), results[0])
-    }
-    for i in 0u64 .. pairs {
-        let start = i * dst.step
-        let mut group = clone(list.slice(results, start, start + dst.step))
-        let mut span = chunk
-        while span < 16 {
-            let (low, high) = if span == 4 {
-                ("low_i32", "high_i32")
-            } else {
-                ("low_low", "high_high")
-            }
-            let mut next: List[LanePair] = []
-            for j in 0u64 .. list.len(group) / 2 {
-                let x = group[2 * j]
-                let y = group[2 * j + 1]
-                ir.push(mut next, lane_binary(mut w, mut g, low, x, y))
-                ir.push(mut next, lane_binary(mut w, mut g, high, x, y))
-            }
-            if span == 4 {
-                list.swap(mut next, 1, 2)
-            }
-            group = take next
-            span *= 2
-        }
-        for j in 0u64 .. dst.step {
-            let value = if chunk == dst.width {
-                group[j]
-            } else {
-                lane_binary(mut w, mut g, "pick_i8", group[j], table)
-            }
-            if transpose {
-                ordered[j * pairs + i] = value
-            } else {
-                lane_memory(mut w, mut g, base, ir.narrow((start + j) * 16), value, true)
-            }
-        }
-    }
-    for i in 0u64 .. list.len(ordered) {
-        lane_memory(mut w, mut g, base, ir.narrow(i * 16), ordered[i], true)
+    let zipped = map_zipped(mut w, mut g, width, values)
+    for j in 0u64 .. list.len(zipped) {
+        lane_memory(mut w, mut g, base, ir.narrow((start + j * stride) * 16), zipped[j], true)
     }
 }
 
@@ -954,9 +961,13 @@ fn map_interleave(
     pairs: u64,
 ) {
     let blocks = list.len(results) / pairs
-    if (blocks == 2 || blocks == 4)
-        && dst.width * blocks <= 16 && list.len(taps) == blocks {
-        map_zip(mut w, mut g, base, dst, results, pairs, false)
+    if (blocks == 2 || blocks == 4 || blocks == 8 || blocks == 16)
+        && dst.width * order.min(4u64, blocks) <= 16 && list.len(taps) == blocks {
+        for i in 0u64 .. pairs {
+            let start = i * blocks
+            let part = list.slice(results, start, start + blocks)
+            map_zip(mut w, mut g, base, dst.width, part, start, 1)
+        }
         return
     }
     for i in 0u64 .. pairs {

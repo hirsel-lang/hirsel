@@ -3,8 +3,11 @@ type FixedBlock {
     tests: List[(u64, u64, u64)],
     headers: List[(u64, u64)],
     inputs: List[LaneStream],
+    input_rows: List[u64],
     values: List[u64],
     stores: List[(LaneStream, u64)],
+    output_rows: List[u64],
+    floats: List[u64],
     checks: List[u64],
     equal: u64,
     nodes: List[WidthNode],
@@ -14,51 +17,66 @@ type FixedBlock {
     guards: List[(u64, List[u64])]
 }
 
-fn fixed_line(b: ir.Body, s: Sums, u: Turned, axis: u64, v: u64, depth: u64) -> Option[(u64, u64)] {
-    if v == axis {
-        return Some((1, 0))
+type FixedKind: plain + key = FixedEqual | FixedRows | FixedPlanes(u64)
+
+fn fixed_line(
+    b: ir.Body,
+    s: Sums,
+    f: StraightFacts,
+    axis: BlockAxis,
+    v: u64,
+    depth: u64,
+) -> Option[(u64, u64, u64)] {
+    if v == axis.count {
+        return Some((1, 0, 0))
+    }
+    if v == axis.limit && axis.trip == PR_NONE {
+        return Some((0, 1, 0))
     }
     if s.root[v] == PR_NONE && s.offset[v] <= 1048576 {
         if let Some(
             ir.Binary(op: op, ty: ty, left: l, right: r, fail: Some(_), ..),
-        ) = lane_def(b, u, v) {
+        ) = room_inst(b, f.def, value_of(v)) {
             let _ = known_word(words_of(s), op, ty, true, l, r)?
         }
-        return Some((0, s.offset[v]))
+        return Some((0, 0, s.offset[v]))
     }
     if depth == 0 {
         return None
     }
-    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: fail, ..) = lane_def(b, u, v)? else {
+    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: fail, ..) = room_inst(
+        b, f.def, value_of(v),
+    )? else {
         return None
     }
     if ty != ir.U64 && (ty != ir.I64 || fail != None) || op != ir.Mul && op != ir.Add {
         return None
     }
-    let (a, x) = fixed_line(b, s, u, axis, ir.value_name(l), depth - 1)?
-    let (d, y) = fixed_line(b, s, u, axis, ir.value_name(r), depth - 1)?
-    let (step, offset) = if op == ir.Add {
-        (a + d, x + y)
-    } else if a == 0 || d == 0 {
-        (a * y + d * x, x * y)
+    let (a, m, x) = fixed_line(b, s, f, axis, ir.value_name(l), depth - 1)?
+    let (d, n, y) = fixed_line(b, s, f, axis, ir.value_name(r), depth - 1)?
+    let (step, row, offset) = if op == ir.Add {
+        (a + d, m + n, x + y)
+    } else if a == 0 && m == 0 || d == 0 && n == 0 {
+        (a * y + d * x, m * y + n * x, x * y)
     } else {
         return None
     }
-    if step > 256 || offset > 1048576 {
+    if step + row > 256 || offset > 1048576 {
         return None
     }
-    Some((step, offset))
+    Some((step, row, offset))
 }
 
 fn fixed_pointer(
     b: ir.Body,
     s: Sums,
     u: Turned,
-    axis: u64,
+    f: StraightFacts,
+    axis: BlockAxis,
     root: u64,
     width: u64,
     g: Front,
-) -> Option[LaneStream] {
+) -> Option[(LaneStream, u64)] {
     let ir.Binary(
         op: ir.Add,
         ty: ir.I64 | ir.U64,
@@ -74,14 +92,14 @@ fn fixed_pointer(
         if made_in(u, base) && g.moved[base] == PR_NONE {
             continue
         }
-        let (step, bias) = fixed_line(b, s, u, axis, ir.value_name(index), 8)?
-        if step == 0 || step % width != 0 || bias % width != 0 {
+        let (step, row, bias) = fixed_line(b, s, f, axis, ir.value_name(index), 8)?
+        if step == 0 || step % width != 0 || row % width != 0 || bias % width != 0 {
             return None
         }
         let mut src = unit_stream(front_name(u, g, base), PR_NONE, width)
         src.step = step / width
         src.offset = rw_si(bias / width)
-        return Some(src)
+        return Some((src, row / width))
     }
     None
 }
@@ -90,21 +108,22 @@ fn fixed_access(
     b: ir.Body,
     s: Sums,
     u: Turned,
-    axis: u64,
+    f: StraightFacts,
+    axis: BlockAxis,
     a: ir.AddressId,
     g: Front,
-) -> Option[LaneStream] {
+) -> Option[(LaneStream, u64)] {
     let at = address_word(b, None, a)?
     if at.root >= SLOT_ROOTS
         || !at.packed
         || at.offset != 0
         || at.index != PR_NONE && !word_is(words_of(s), at.index, 0)
-        || at.width != 1 && at.width != 2 {
+        || at.width != 1 && at.width != 2 && at.width != 4 {
         return None
     }
-    let mut src = fixed_pointer(b, s, u, axis, at.root, at.width, g)?
+    let (mut src, row) = fixed_pointer(b, s, u, f, axis, at.root, at.width, g)?
     src.signed = at.signed
-    Some(src)
+    Some((src, row))
 }
 
 fn fixed_scan(
@@ -117,9 +136,9 @@ fn fixed_scan(
     mut w: ir.Body,
     mut g: Front,
     mut safe: u64,
-) -> Option[bool] {
+) -> Option[FixedKind] {
     let mut t = q.head
-    let index = p.axis.count
+    let axis = p.axis
     let mut join = PR_NONE
     let mut gates: List[u64] = []
     for _ in q.blocks {
@@ -143,6 +162,7 @@ fn fixed_scan(
                     if at.root < SLOT_ROOTS
                         && at.width == 8
                         && !at.packed
+                        && at.index == PR_NONE
                         && at.offset <= 8
                         && !made_in(u, at.root)
                         && list.is_empty(p.stores) {
@@ -159,26 +179,30 @@ fn fixed_scan(
                         list.push(mut p.headers, (at.root, end))
                         continue
                     }
-                    let src = fixed_access(b, s, u, index, a, g)?
+                    let (src, row) = fixed_access(b, s, u, f, axis, a, g)?
                     list.push(mut p.inputs, src)
+                    list.push(mut p.input_rows, row)
                     list.push(mut p.values, ir.value_name(x))
                 }
                 ir.Store(address: a, value: v) => {
                     if join != PR_NONE {
                         return None
                     }
-                    let dst = fixed_access(b, s, u, index, a, g)?
-                    if dst.offset != rw_si(list.len(p.stores)) || dst.step > 16 {
-                        return None
-                    }
-                    if !list.is_empty(p.stores)
-                        && !next_stream(p.stores[0].0, dst, list.len(p.stores)) {
+                    let (dst, row) = fixed_access(b, s, u, f, axis, a, g)?
+                    if list.len(p.stores) >= 16 || dst.step > 16 {
                         return None
                     }
                     list.push(mut p.stores, (dst, ir.value_name(v)))
+                    list.push(mut p.output_rows, row)
                 }
                 ir.Call(..) => {
                     if machine.inline_select(b, k) {
+                        continue
+                    }
+                    if let Some(
+                        (machine.FMul | machine.FAdd | machine.FSub | machine.FDiv, false),
+                    ) = machine.inline_float(b, k) {
+                        list.push(mut p.floats, k)
                         continue
                     }
                     let (a, d, n, v) = straight_equal_call(b, f.def, k)?
@@ -186,16 +210,17 @@ fn fixed_scan(
                         return None
                     }
                     for base in [a, d] {
-                        let src = fixed_pointer(b, s, u, index, base, n, g)?
-                        if src.step != 1 || src.offset != 0 {
+                        let (src, row) = fixed_pointer(b, s, u, f, axis, base, n, g)?
+                        if src.step != 1 || src.offset != 0 || row != 0 {
                             return None
                         }
                         list.push(mut p.inputs, src)
+                        list.push(mut p.input_rows, row)
                     }
                     p.equal = ir.value_name(v)
                 }
                 ir.Binary(op: ir.Mul | ir.Add, ty: ir.U64, fail: Some(_), result: v, ..) => {
-                    let _ = fixed_line(b, s, u, index, ir.value_name(v), 8)?
+                    let _ = fixed_line(b, s, f, axis, ir.value_name(v), 8)?
                 }
                 ir.Binary(
                     op: ir.Add | ir.Mul | ir.Sub,
@@ -264,8 +289,9 @@ fn fixed_scan(
                         || made_in(u, ir.value_name(r)) && g.moved[ir.value_name(r)] == PR_NONE {
                         return None
                     }
-                    let (step, bias) = fixed_line(b, s, u, index, ir.value_name(l), 8)?
-                    let end = bias
+                    let (stride, row, bias) = fixed_line(b, s, f, axis, ir.value_name(l), 8)?
+                    let step = stride + row
+                    let end = bias + row
                         + if op == ir.Lt {
                             1u64
                         } else {
@@ -317,11 +343,32 @@ fn fixed_scan(
             }
         }
     }
-    if t != q.head
-        || list.is_empty(p.inputs)
-        || list.is_empty(p.stores)
-        || list.len(p.stores) != p.stores[0].0.step {
+    if t != q.head || list.is_empty(p.inputs) || list.is_empty(p.stores) {
         return None
+    }
+    let dst = p.stores[0].0
+    let mut planes = !list.is_empty(p.floats) || dst.width == 4
+    for row in p.input_rows {
+        planes = planes || row != 0
+    }
+    for row in p.output_rows {
+        planes = planes || row != 0
+    }
+    if planes {
+        return fixed_planes(mut p)
+    }
+    if list.len(p.stores) != dst.step || dst.offset != 0 {
+        return None
+    }
+    for j in 0u64 .. list.len(p.stores) {
+        if !next_stream(dst, p.stores[j].0, j) {
+            return None
+        }
+    }
+    for src in p.inputs {
+        if p.equal == PR_NONE && src.width > 2 {
+            return None
+        }
     }
     if p.equal != PR_NONE {
         if !list.is_empty(p.values)
@@ -344,9 +391,250 @@ fn fixed_scan(
                 return None
             }
         }
+        return Some(FixedEqual)
+    }
+    Some(FixedRows)
+}
+
+fn fixed_planes(mut p: FixedBlock) -> Option[FixedKind] {
+    let n = list.len(p.stores)
+    let dst = p.stores[0].0
+    if n < 2 || n % dst.step != 0 || p.equal != PR_NONE
+        || !list.is_empty(p.aliases) || !list.is_empty(p.checks)
+        || !list.is_empty(p.floats) && dst.width != 4 {
+        return None
+    }
+    list.fill(mut p.results, n, PR_NONE)
+    for j in 0u64 .. n {
+        let (out, v) = p.stores[j]
+        if out.base != dst.base || out.width != dst.width || out.step != dst.step {
+            return None
+        }
+        let mut row = p.output_rows[j]
+        let mut offset: u64 = int.truncate(out.offset)
+        if offset >= out.step && p.axis.trip != PR_NONE && p.axis.trip > 0 {
+            row = offset / p.axis.trip
+            offset %= p.axis.trip
+        }
+        if row % out.step != 0 || offset >= out.step || row + offset >= n
+            || p.results[row + offset] != PR_NONE {
+            return None
+        }
+        p.results[row + offset] = v
+    }
+    let mut unit = true
+    for src in p.inputs {
+        if src.width != dst.width || src.step > 16 || src.signed
+            || src.step > 1
+                && (src.width != 4 || src.step % 2 != 0 || src.offset >= rw_si(src.step)) {
+            return None
+        }
+        unit = unit && src.step == 1
+    }
+    if unit && list.len(p.floats) <= n && n <= 4 {
+        return None
+    }
+    Some(FixedPlanes(if unit && dst.step == 1 { 2u64 } else { 1u64 }))
+}
+
+fn fixed_halves(mut w: ir.Body, mut g: Front, data: List[LanePair], a: u64, b: u64) -> LanePair {
+    if a % 2 == 0 && b == a + 1 {
+        return data[a / 2]
+    }
+    let op = if a % 2 == 0 {
+        if b % 2 == 0 { "low_low" } else { "low_high" }
+    } else {
+        if b % 2 == 0 { "high_low" } else { "high_high" }
+    }
+    lane_binary(mut w, mut g, op, data[a / 2], data[b / 2])
+}
+
+fn fixed_unzip(
+    mut w: ir.Body,
+    mut g: Front,
+    ptr: u64,
+    step: u64,
+) -> List[LanePair] {
+    let mut loads: List[LanePair] = []
+    for i in 0u64 .. step {
+        let x = lane_pair(mut w)
+        lane_memory(mut w, mut g, ptr, ir.narrow(i * 16), x, false)
+        list.push(mut loads, x)
+    }
+    let mut out: List[LanePair] = []
+    let half = step / 2
+    for i in 0u64 .. half {
+        let a = fixed_halves(mut w, mut g, loads, i, i + half)
+        let d = fixed_halves(mut w, mut g, loads, i + step, i + step + half)
+        list.push(mut out, lane_binary(mut w, mut g, "even_i32", a, d))
+        list.push(mut out, lane_binary(mut w, mut g, "odd_i32", a, d))
+    }
+    take out
+}
+
+fn fixed_plane_base(mut w: ir.Body, mut g: Front, base: u64, n: u64, row: u64, width: u64) -> u64 {
+    if row == 0 {
+        return base
+    }
+    let step = front_constant(mut w, mut g, row * width)
+    let bias = front_word(mut w, mut g, ir.Mul, step, n)
+    front_word(mut w, mut g, ir.Add, base, bias)
+}
+
+fn fixed_plane_value(
+    b: ir.Body,
+    facts: StraightFacts,
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    count: u64,
+    pairs: u64,
+    v: u64,
+    depth: u64,
+    mut data: List[Option[LanePair]],
+) -> Option[bool] {
+    if let Some(_) = data[v * pairs] {
         return Some(true)
     }
-    Some(false)
+    let k = facts.def[v]
+    if list.contains(p.floats, k) {
+        let ir.Call(call: id) = b.insts[k] else {
+            return None
+        }
+        let row = b.calls[int.widen(id.id)]
+        let (op, _) = machine.inline_float(b, k)?
+        let a = pk_arg(b, row, 0)
+        let d = pk_arg(b, row, 1)
+        if depth == 0 {
+            return None
+        }
+        for arg in [a, d] {
+            let _ = fixed_plane_value(b, facts, mut w, mut g, p, count, pairs, arg, depth - 1, mut data)?
+        }
+        let math = FloatMap(op: op, reverse: false)
+        for part in 0u64 .. pairs {
+            let left = data[a * pairs + part]?
+            let right = data[d * pairs + part]?
+            let x = lane_apply(mut w, mut g, math, 4, left, right)
+            data[v * pairs + part] = Some(x)
+        }
+        return Some(true)
+    }
+    if let Some(bits) = word_const(b, facts.def, value_of(v)) {
+        let x = front_constant(mut w, mut g, bits)
+        let lanes = lane_broadcast(mut w, mut g, x, p.stores[0].0.width)
+        for part in 0u64 .. pairs {
+            data[v * pairs + part] = Some(lanes)
+        }
+        return Some(true)
+    }
+    let mut i = 0u64
+    while i < list.len(p.values) && p.values[i] != v {
+        i += 1
+    }
+    if i == list.len(p.values) {
+        return None
+    }
+    let mut first = p.inputs[i]
+    if first.step > 1 {
+        first.offset = 0
+    }
+    let row = p.input_rows[i]
+    let mut seen = 0u64
+    let mut uses: List[(u64, u64)] = []
+    for j in 0u64 .. list.len(p.inputs) {
+        let src = p.inputs[j]
+        if p.input_rows[j] == row && src.base == first.base && src.step == first.step
+            && (src.step > 1 || src.offset == first.offset) {
+            let at: u64 = int.truncate(src.offset - first.offset)
+            seen |= 1u64 << at
+            list.push(mut uses, (p.values[j], at))
+        }
+    }
+    if seen != (1u64 << first.step) - 1 {
+        return None
+    }
+    let start = fixed_plane_base(mut w, mut g, first.base, p.axis.limit, row, first.width)
+    let mut ptr = map_pointer(mut w, mut g, start, count, first)
+    if first.offset != 0 {
+        let distance = int.truncate::[i64, u64](first.offset) * first.width
+        let offset = front_constant(mut w, mut g, distance)
+        ptr = front_word(mut w, mut g, ir.Add, ptr, offset)
+    }
+    if first.step == 1 {
+        for part in 0u64 .. pairs {
+            let x = lane_pair(mut w)
+            lane_memory(mut w, mut g, ptr, ir.narrow(part * 16), x, false)
+            for (name, _) in uses {
+                data[name * pairs + part] = Some(x)
+            }
+        }
+    } else {
+        let inputs = fixed_unzip(mut w, mut g, ptr, first.step)
+        for (name, at) in uses {
+            data[name] = Some(inputs[at])
+        }
+    }
+    Some(true)
+}
+
+fn fixed_plane_lanes(
+    b: ir.Body,
+    facts: StraightFacts,
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    count: u64,
+    base: u64,
+    pairs: u64,
+) -> Option[bool] {
+    let mut data: List[Option[LanePair]] = []
+    list.fill(mut data, ir.names(b) * pairs, None)
+    let dst = p.stores[0].0
+    let group = if dst.width == 4 && dst.step % 4 == 0 { 4u64 } else { dst.step }
+    for i in 0u64 .. list.len(p.results) / group {
+        let start = i * group
+        let row = start - start % dst.step
+        let ptr = fixed_plane_base(mut w, mut g, base, p.axis.limit, row, dst.width)
+        let mut part: List[LanePair] = []
+        for j in start .. start + group {
+            let v = p.results[j]
+            let _ = fixed_plane_value(b, facts, mut w, mut g, p, count, pairs, v, 32, mut data)?
+            for k in 0u64 .. pairs {
+                list.push(mut part, data[v * pairs + k]?)
+            }
+        }
+        if dst.step == 1 {
+            for j in 0u64 .. pairs {
+                lane_memory(mut w, mut g, ptr, ir.narrow(j * 16), part[j], true)
+            }
+        } else if group < dst.step {
+            map_zip(mut w, mut g, ptr, dst.width, part, (start - row) / group, dst.step / group)
+        } else if dst.width == 4 && dst.step > 4 && dst.step % 4 == 2 {
+            let mut chunks: List[LanePair] = []
+            for j in 0u64 .. dst.step / 2 {
+                for op in ["low_i32", "high_i32"] {
+                    list.push(mut chunks, lane_binary(mut w, mut g, op, part[2 * j], part[2 * j + 1]))
+                }
+            }
+            let half = dst.step / 2
+            for j in 0u64 .. dst.step {
+                let left = j * 2
+                let right = left + 1
+                let a = left % half * 4 + left / half
+                let d = right % half * 4 + right / half
+                let x = fixed_halves(mut w, mut g, chunks, a, d)
+                lane_memory(mut w, mut g, ptr, ir.narrow(16 * j), x, true)
+            }
+        } else {
+            let mut taps: List[u64] = []
+            for j in 0u64 .. dst.step {
+                list.push(mut taps, j)
+            }
+            map_interleave(mut w, mut g, ptr, dst, part, taps, 1)
+        }
+    }
+    Some(true)
 }
 
 fn fixed_math(
@@ -500,8 +788,11 @@ fn fixed_prefix(
         tests: [],
         headers: [],
         inputs: [],
+        input_rows: [],
         values: [],
         stores: [],
+        output_rows: [],
+        floats: [],
         checks: [],
         equal: PR_NONE,
         nodes: [],
@@ -522,8 +813,11 @@ fn fixed_prefix(
     front_less(mut w, mut g, axis.limit, upper, mut safe)
     let last = front_word(mut w, mut g, ir.Sub, axis.limit, one)
     g.last = last
-    let equal = fixed_scan(b, s, u, q, facts, mut p, mut w, mut g, mut safe)?
-    let turns = if equal {
+    let kind = fixed_scan(b, s, u, q, facts, mut p, mut w, mut g, mut safe)?
+    let dst = p.stores[0].0
+    let turns = if let FixedPlanes(pairs) = kind {
+        16 * pairs / dst.width
+    } else if kind == FixedEqual {
         if p.inputs[0].width == 16 {
             8u64
         } else {
@@ -541,13 +835,16 @@ fn fixed_prefix(
         front_less(mut w, mut g, size, axis.limit, mut safe)
     }
     fixed_bounds(mut w, mut g, p.tests, mut safe)
-    let dst = p.stores[0].0
-    let end = map_pointer(mut w, mut g, dst.base, axis.limit, dst)
+    let mut extent = dst
+    extent.step = list.len(p.stores)
+    let end = map_pointer(mut w, mut g, dst.base, axis.limit, extent)
     front_less(mut w, mut g, dst.base, end, mut safe)
     let mut spans: List[(u64, u64, u64)] = []
-    for src in p.inputs {
-        let step = src.step * src.width
-        let bias = (int.truncate::[i64, u64](src.offset) + 1) * src.width
+    for i in 0u64 .. list.len(p.inputs) {
+        let src = p.inputs[i]
+        let row = p.input_rows[i]
+        let step = (src.step + row) * src.width
+        let bias = (int.truncate::[i64, u64](src.offset) + row + 1) * src.width
         let mut found = false
         for j in 0u64 .. list.len(spans) {
             let (a, x, y) = spans[j]
@@ -583,8 +880,10 @@ fn fixed_prefix(
     g.opening = pk_pool(mut w, [index])
     let count = ir.value_name(index)
     let base = map_pointer(mut w, mut g, dst.base, count, dst)
-    if equal {
+    if kind == FixedEqual {
         fixed_equal_lanes(mut w, mut g, p, count, base, turns)
+    } else if let FixedPlanes(pairs) = kind {
+        let _ = fixed_plane_lanes(b, facts, mut w, mut g, p, count, base, pairs)?
     } else {
         let _ = fixed_rows(mut w, mut g, p, count, base, turns)?
     }
@@ -1135,7 +1434,7 @@ fn fixed_candidate(b: ir.Body, calls: List[u64]) -> bool {
         let ir.Store(address: a, ..) = inst else {
             continue
         }
-        if let Some(at) = address_word(b, None, a) && at.width <= 2 {
+        if let Some(at) = address_word(b, None, a) && at.width <= 4 {
             if seen {
                 return true
             }

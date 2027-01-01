@@ -540,6 +540,18 @@ fn straight_run(
     readable: u64,
     at: u64,
 ) -> MapRun {
+    straight_window(link, input, offset, room, readable, at, 32)
+}
+
+fn straight_window(
+    link: layout.Link,
+    input: String,
+    offset: u64,
+    room: u64,
+    readable: u64,
+    at: u64,
+    span: u64,
+) -> MapRun {
     let base = STACK_TOP - 8192
     let headers: List[u64] = [HEAP + 8, base + offset, room, base, readable]
     let mut c = cpu(link.image, headers, [], link.starts[0], [HEAP, HEAP + 24, at], 1000, 2048)
@@ -569,7 +581,7 @@ fn straight_run(
         0x4000004000000001,
         0xbfffffbfffffffff,
     ]
-    for i in 0u64 .. 32 {
+    for i in 0u64 .. span {
         let word = words[i % list.len(words)]
         let bits = if input == "f64" {
             host_canonical64(float.from_bits64(word))
@@ -580,7 +592,116 @@ fn straight_run(
         }
         store_at(mut c, base + 8 * i, 8, bits)
     }
-    block_memory(link, mut c, 1088)
+    block_memory(link, mut c, 1024 + 2 * span)
+}
+
+fn check_plane_blocks(src: String, kind: String, rows: u64, width: u64) {
+    let raw = placed_loops(src)
+    let slow = lane_image(raw[0])
+    let fast = lane_target_image(auto_body(raw[0]), true)
+    let lanes = 16 / width
+    for n in [0u64, 1u64, lanes - 1, lanes, lanes + 1, 2 * lanes - 1, 2 * lanes, 2 * lanes + 1] {
+        let size = n * rows
+        let short = size / 2
+        for (
+            gap,
+            room,
+            readable,
+        ) in [
+            (1024u64, size, size),
+            (1024u64, short, size),
+            (1024u64, size, short),
+            (0u64, size, size),
+            (width, size, size),
+        ] {
+            let want = straight_window(slow, kind, gap, room, readable, n, 128)
+            let got = straight_window(fast, kind, gap, room, readable, n, 128)
+            compare_block_run(
+                want,
+                got, "\(src) n \(n) gap \(gap) room \(room) data \(readable)",
+                room == size && readable == size,
+            )
+        }
+    }
+}
+
+@test
+fn plane_blocks_keep_shared_float_results_and_partial_writes() {
+    for rows in [2u64, 4u64, 6u64, 8u64, 10u64, 12u64, 16u64] {
+        for (planar, split) in [(false, true), (true, false), (true, true)] {
+            let mut src = "fn mix(a: List[f32], mut d: List[f32], n: u64) {\nfor i in 0u64 .. n {\n"
+            for j in 0u64 .. rows {
+                let at = if planar { "\(j) * n + i" } else { "i * \(rows) + \(j)" }
+                string.push(mut src, "let x\(j) = a[\(at)]\n")
+            }
+            string.push(mut src, "let scale = 1.0f32 / (x0 - x1)\n")
+            for j in 0u64 .. rows {
+                let k = rows - 1 - j
+                let at = if split { "\(j) * n + i" } else { "i * \(rows) + \(j)" }
+                string.push(mut src, "d[\(at)] = (x\(k) + x\(j) * 0.25f32) * scale\n")
+            }
+            string.push(mut src, "}\n}\n")
+            check_plane_blocks(src, "f32", rows, 4)
+        }
+    }
+    let split =
+        #|fn split(a: List[f32], mut d: List[f32], n: u64) {
+        #|    for i in 0u64 .. n {
+        #|        let v = a[4 * i] * a[4 * i + 1]
+        #|        let w = a[4 * i + 2] * a[4 * i + 3]
+        #|        d[2 * i] = v + w
+        #|        d[2 * i + 1] = v - w
+        #|        d[2 * n + 2 * i] = w - v
+        #|        d[2 * n + 2 * i + 1] = w * v
+        #|    }
+        #|}
+    check_plane_blocks(split, "f32", 4, 4)
+    check_plane_blocks(swap(split, "2 * n + 2 * i]", "2 * i]"), "f32", 4, 4)
+    let raw = placed_loops(split)
+    let slow = lane_image(raw[0])
+    let fast = lane_target_image(auto_body(raw[0]), true)
+    for n in [0x8000000000000000u64, 0xffffffffffffffffu64] {
+        let want = straight_window(slow, "f32", 1024, 132, 132, n, 128)
+        let got = straight_window(fast, "f32", 1024, 132, 132, n, 128)
+        compare_block_run(want, got, "overflowing split at \(n)", false)
+    }
+    let constant = swap(swap(swap(split, ".. n", ".. 33"), "2 * n", "66"), "2 * n", "66")
+    let raw = placed_loops(constant)
+    let slow = lane_image(raw[0])
+    let fast = lane_target_image(auto_body(raw[0]), true)
+    for (gap, room) in [(0u64, 132u64), (1024u64, 132u64), (1024u64, 99u64)] {
+        let want = straight_window(slow, "f32", gap, room, 132, 0, 128)
+        let got = straight_window(fast, "f32", gap, room, 132, 0, 128)
+        compare_block_run(want, got, "fixed split gap \(gap) room \(room)", room == 132)
+    }
+}
+
+@test
+fn transposed_rows_keep_each_element_and_the_first_bounds_fault() {
+    for (kind, width) in [("u8", 1u64), ("u16", 2u64), ("u32", 4u64)] {
+        for rows in [4u64, 5u64, 7u64, 8u64, 9u64, 15u64, 16u64] {
+            let mut src = "fn move_rows(a: List[\(kind)], mut d: List[\(kind)], n: u64) {\n"
+            string.push(mut src, "for i in 0u64 .. n {\nfor r in 0u64 .. \(rows) {\n")
+            string.push(mut src, "d[i * \(rows) + r] = a[r * n + i]\n}\n}\n}\n")
+            check_plane_blocks(src, kind, rows, width)
+        }
+    }
+    for (
+        rows,
+        channels,
+    ) in [(3u64, 2u64), (4u64, 3u64), (7u64, 3u64), (8u64, 2u64), (8u64, 4u64)] {
+        let mut src = "fn move_rows(a: Bytes, mut d: Bytes, n: u64) {\n"
+        string.push(mut src, "for i in 0u64 .. n {\nfor r in 0u64 .. \(rows) {\n")
+        string.push(mut src, "let x = (r * n + i) * \(channels)\n")
+        string.push(mut src, "let y = (i * \(rows) + r) * \(channels)\n")
+        for j in 0u64 .. channels {
+            string.push(mut src, "d[y + \(j)] = a[x + \(j)]\n")
+        }
+        string.push(mut src, "}\n}\n}\n")
+        check_plane_blocks(src, "u8", rows * channels, channels)
+        let reversed = swap(swap(src, "a[x + 1]", "a[x]"), "a[x + 0]", "a[x + 1]")
+        check_plane_blocks(reversed, "u8", rows * channels, channels)
+    }
 }
 
 @test

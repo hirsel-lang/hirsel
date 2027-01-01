@@ -336,7 +336,8 @@ fn block_scan(
                         front_less(mut w, mut g, base, end, mut p.safe)
                         list.push(mut p.headers, (base, end))
                     } else {
-                        if !col.inside[t] || list.len(p.reads) >= 16 || !list.is_empty(p.writes) {
+                        if !col.inside[t] || list.len(p.reads) >= 16
+                            || row.head != col.head && !list.is_empty(p.writes) {
                             return None
                         }
                         let read = block_access(b, s, u, at, v, mut p, mut w, mut g)?
@@ -344,7 +345,8 @@ fn block_scan(
                     }
                 }
                 ir.Store(value: x, address: a) => {
-                    if list.len(p.writes) >= 2 || row.inside[t] != !tile || col.inside[t] != !tile {
+                    if list.len(p.writes) >= (if row.head == col.head { 4u64 } else { 2u64 })
+                        || row.inside[t] != !tile || col.inside[t] != !tile {
                         return None
                     }
                     let at = address_word(b, None, a)?
@@ -803,6 +805,92 @@ fn block_tile_lanes(
     }
 }
 
+fn block_transpose(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    loops: List[Turning],
+    row: Turning,
+    u: Turned,
+) -> Option[ir.Body] {
+    if b.blocks[row.head].params.len != 1 {
+        return None
+    }
+    let y = block_axis(b, f, s, row, u)?
+    if y.trip < 2 || y.trip > 16 {
+        return None
+    }
+    let i = block_parent(loops, row.head)?
+    let mut w = ir.dup(b)
+    let _ = block_prefix(b, f, s, loops[i], row, row, mut w)?
+    Some(take w)
+}
+
+fn block_channels(mut w: ir.Body, mut g: Front, mut p: BlockRange, rows: u64) -> Option[u64] {
+    let channels = list.len(p.reads)
+    if channels == 0 || channels != list.len(p.writes) {
+        return None
+    }
+    let src = p.reads[0]
+    let dst = p.writes[0]
+    let width = dst.width * channels
+    if width == 0 || width > 4 || channels == 1 && rows <= 4 {
+        return None
+    }
+    for j in 0u64 .. channels {
+        let a = p.reads[j]
+        let d = p.writes[j]
+        if a.value != d.value || a.width != dst.width || d.width != dst.width
+            || a.step != width || d.step != rows * width || d.row != width || d.by != PR_NONE {
+            return None
+        }
+        if j != 0 {
+            let at = front_constant(mut w, mut g, j * dst.width)
+            let x = front_word(mut w, mut g, ir.Add, src.start, at)
+            let y = front_word(mut w, mut g, ir.Add, dst.start, at)
+            front_ordered(mut w, mut g, ir.Eq, x, a.start, mut p.safe)
+            front_ordered(mut w, mut g, ir.Eq, y, d.start, mut p.safe)
+            let first = block_stride(mut w, mut g, src)
+            let other = block_stride(mut w, mut g, a)
+            front_ordered(mut w, mut g, ir.Eq, first, other, mut p.safe)
+        }
+    }
+    Some(if width == 3 { 1u64 } else { 16 / width })
+}
+
+fn block_transpose_lanes(mut w: ir.Body, mut g: Front, p: BlockRange, rows: u64, count: u64) {
+    let src = p.reads[0]
+    let dst = p.writes[0]
+    let mut ptr = block_base(mut w, mut g, src, count)
+    let step = block_stride(mut w, mut g, src)
+    let mut inputs: List[LanePair] = []
+    for i in 0u64 .. rows {
+        if i != 0 {
+            ptr = front_word(mut w, mut g, ir.Add, ptr, step)
+        }
+        let x = lane_pair(mut w)
+        lane_memory(mut w, mut g, ptr, 0, x, false)
+        list.push(mut inputs, x)
+    }
+    let base = block_base(mut w, mut g, dst, count)
+    if rows & (rows - 1) == 0 {
+        map_zip(mut w, mut g, base, dst.row, inputs, 0, 1)
+        return
+    }
+    while list.len(inputs) & (list.len(inputs) - 1) != 0 {
+        let pad = inputs[0]
+        list.push(mut inputs, pad)
+    }
+    let zipped = map_zipped(mut w, mut g, dst.row, inputs)
+    let mut out = unit_stream(base, PR_NONE, dst.row)
+    out.step = rows
+    let mut taps: List[MapTap] = []
+    for j in 0u64 .. rows {
+        list.push(mut taps, ChannelByte(j * dst.row, list.len(inputs) * dst.row))
+    }
+    map_permute(mut w, mut g, base, out, zipped, taps, 1)
+}
+
 fn block_prefix(
     b: ir.Body,
     f: PrFlow,
@@ -818,6 +906,10 @@ fn block_prefix(
         return None
     }
     let tile = b.blocks[col.head].params.len == 3
+    let transpose = row.head == col.head
+    if transpose && tile {
+        return None
+    }
     if !tile && b.blocks[col.head].params.len != 1
         || b.blocks[row.head].params.len != b.blocks[col.head].params.len {
         return None
@@ -831,13 +923,15 @@ fn block_prefix(
     scan_turn(b, group, None, mut u)
     let z = block_axis(b, f, s, group, u)?
     let y = block_axis(b, f, s, row, u)?
-    let x = block_axis(b, f, s, col, u)?
-    if made_in(u, z.limit)
-        || x.trip < 2
-        || x.trip > 8
-        || y.trip < 2
-        || y.trip > 8
-        || !group.inside[f.src[row.into[0]]]
+    let x = if transpose { y } else { block_axis(b, f, s, col, u)? }
+    if made_in(u, z.limit) || !group.inside[f.src[row.into[0]]] {
+        return None
+    }
+    if transpose {
+        if y.trip < 2 || y.trip > 16 {
+            return None
+        }
+    } else if x.trip < 2 || x.trip > 8 || y.trip < 2 || y.trip > 8
         || !row.inside[f.src[col.into[0]]] {
         return None
     }
@@ -851,7 +945,7 @@ fn block_prefix(
     let start = fresh_value(mut w)
     g.params = [start]
     g.opening = pk_pool(mut w, g.params)
-    let size = front_constant(mut w, mut g, batch)
+    let mut size = front_constant(mut w, mut g, batch)
     front_require(mut w, mut g, size, z.limit)
     let zero = front_constant(mut w, mut g, 0)
     let one = front_constant(mut w, mut g, 1)
@@ -861,21 +955,31 @@ fn block_prefix(
     let mut d = block_constant(zero, 0)
     d.row = 1
     d.last = front_constant(mut w, mut g, y.trip - 1)
-    let mut h = block_constant(zero, 0)
-    h.column = 1
-    h.last = front_constant(mut w, mut g, x.trip - 1)
     let mut p = BlockRange(
-        lines: [(z.count, a), (y.count, d), (x.count, h)],
+        lines: [(z.count, a), (y.count, d)],
         reads: [],
         writes: [],
         headers: [],
         safe: PR_NONE,
     )
+    if !transpose {
+        let mut h = block_constant(zero, 0)
+        h.column = 1
+        h.last = front_constant(mut w, mut g, x.trip - 1)
+        list.push(mut p.lines, (x.count, h))
+    }
     let math = block_scan(b, s, u, group, row, col, tile, mut p, mut w, mut g)?
     let mut min_first = false
     let mut ops: List[BlockOp] = []
-    let copying = !tile && list.is_empty(math) && block_copy(p, y.trip, x.trip)
-    if tile {
+    let copying = !transpose && !tile && list.is_empty(math) && block_copy(p, y.trip, x.trip)
+    if transpose {
+        if !list.is_empty(math) {
+            return None
+        }
+        let turns = block_channels(mut w, mut g, mut p, y.trip)?
+        size = front_constant(mut w, mut g, turns)
+        front_less(mut w, mut g, size, z.limit, mut p.safe)
+    } else if tile {
         min_first = block_tile(b, s, u, row, col, x.trip, math, p)?
     } else if !copying {
         ops = block_floats(b, y.trip, x.trip, math, p)?
@@ -889,6 +993,9 @@ fn block_prefix(
         for (lo, hi) in p.headers {
             block_apart(mut w, mut g, dest, lo, hi, mut safe)
         }
+        if transpose {
+            continue
+        }
         for j in 0u64 .. i {
             block_apart(mut w, mut g, dest, p.writes[j].start, p.writes[j].end, mut safe)
         }
@@ -901,7 +1008,14 @@ fn block_prefix(
     let index = fresh_value(mut w)
     g.opening = pk_pool(mut w, [index])
     let count = ir.value_name(index)
-    let reason = if tile {
+    let reason = if transpose {
+        if p.writes[0].row == 3 {
+            block_copy_lanes(mut w, mut g, p, y.trip, list.len(p.writes), count)
+        } else {
+            block_transpose_lanes(mut w, mut g, p, y.trip, count)
+        }
+        "block_transpose"
+    } else if tile {
         block_tile_lanes(mut w, mut g, p, min_first, y.trip, x.trip, count)
         "block_extrema"
     } else if copying {
