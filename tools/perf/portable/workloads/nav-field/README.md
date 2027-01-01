@@ -1,7 +1,7 @@
 # nav-field
 
 `nav-field` measures a real weighted directed navigation graph through
-`hirsel.ai/graph@1` at revision `2c4608b9c496d406ce1aa42564c79126d104a44e`.
+`hirsel.ai/graph@1` at revision `cfa21b2a27161dde7c452dd9edfaf33088be107b`.
 Both arms start with `graph.field.from_edges`.
 The incremental arm applies each edit with `graph.field.repair_one`. The rebuild arm calls
 `graph.field.build` on the independently edited graph after every batch.
