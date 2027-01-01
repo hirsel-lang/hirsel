@@ -2350,6 +2350,145 @@ fn br_stage_row(
 }
 
 @test
+fn machine_hits_count_lowering_calls_and_placed_members_separately() {
+    let source =
+        #|fn a(n: u64) -> u64 { if n < 2 { return n }; a(n - 1) + a(n - 2) }
+        #|fn b(n: u64) -> u64 { if n < 2 { return n + 4 }; b(n - 1) + b(n - 2) }
+        #|pub fn main() -> Result[(), Exit] { assert(a(6) + b(5) > 0); Ok(()) }
+    let mut members = native.empty_members()
+    let mut facts = native.no_lowering()
+    let mut original: Bytes = []
+
+    // Three functions, one helper and an entry wrapper. With just a machine
+    // index each of the four bodies still has to produce its canonical digest.
+    // An index entry without its page forces a second preparation and a real encode.
+    for (
+        which,
+        calls,
+        encoded,
+        after,
+        before,
+    ) in [
+        ("cold", 4u64, 5u64, 0u64, 0u64),
+        ("members", 4u64, 0u64, 4u64, 0u64),
+        ("edited", 4u64, 1u64, 3u64, 0u64),
+        ("unreadable", 8u64, 5u64, 0u64, 0u64),
+        ("serial", 4u64, 0u64, 4u64, 0u64),
+        ("proofs", 0u64, 0u64, 0u64, 4u64),
+        ("delta_edit", 1u64, 1u64, 0u64, 3u64),
+    ] {
+        let edited = which == "edited" || which == "delta_edit"
+        let mut m = read_single(
+            if edited {
+                swap(source, "a(6)", "a(7)")
+            } else {
+                clone(source)
+            },
+        )
+        m.visits = Some(1)
+        let mut cp = check.no_checkpoint()
+        let mut checked = 0u64
+        let Ok(c) = check.check_checkpoint_counted(mut cp, mut m, None, mut checked) else {
+            fail("check")
+        }
+        let mut prior = clone(members)
+        if which == "unreadable" {
+            prior.pages[0] = []
+        }
+        let mut s = native.incremental(code.describe(revision_fingerprint), take prior)
+        native.configure_reports(mut s, which == "serial", false)
+        s.marks = native.fresh_marks(true)
+        native.resume_lowering(
+            mut s,
+            c,
+            if which == "proofs" || which == "delta_edit" {
+                clone(facts)
+            } else {
+                native.no_lowering()
+            },
+        )
+        let start = native.boundary()
+        if let Error(why) = native.standalone_link(mut s, m, c, []) {
+            fail(why)
+        }
+        let mut stats = compile_stats.check_stats(true)
+        compile_stats.attach_native_marks(mut stats, native.fresh_marks(false))
+        assert(option.is_none(stats.lower_stages))
+        compile_stats.attach_native_marks(mut stats, s.marks)
+        let mut ends: List[(String, u64)] = []
+        native.walk_ends(mut ends, s.marks)
+        let phases: List[(String, u64)] = if start == 0 {
+            [("lower_codegen", 0u64)]
+        } else {
+            native.phase_spans(start, ends)
+        }
+        let rows = compile_stats.stage_rows(start, phases, stats, [])
+        let st = s.marks.stages
+        if st.lower_calls != calls
+            || st.compiled_bodies != encoded
+            || st.hits_after_lower != after
+            || st.hits_without_lower != before {
+            fail(
+                "\(which) calls=\(st.lower_calls) encoded=\(st.compiled_bodies) after=\(st.hits_after_lower) before=\(st.hits_without_lower) entry=\(st.entry_hits)",
+            )
+        }
+        let entry = if which == "cold" || which == "unreadable" {
+            0u64
+        } else {
+            1u64
+        }
+        assert(st.entry_hits == entry && s.inputs.reused == before + after + entry)
+        assert(native.input_definition(s.inputs.rows[0]) == native.EntryWrapper)
+        assert(native.input_reused(s.inputs.rows[0]) == (entry == 1))
+        let mut found = 0u64
+        for row in rows {
+            if string.starts_with(row.name, "member_hit_") {
+                assert(row.elapsed_ns == None && row.worker_work_ns == None)
+            }
+            if row.name == "hir_lower" {
+                assert(row.count == Some(st.lower_calls))
+                assert(option.is_some(row.worker_work_ns) == st.waves)
+                assert(option.is_some(row.elapsed_ns) != st.waves)
+            } else if row.name == "direct_encode" {
+                assert(row.count == Some(st.compiled_bodies))
+            } else if row.name == "member_hit_entry" {
+                assert(row.count == Some(entry))
+            } else if row.name == "member_hit_after_lower" {
+                assert(row.count == Some(st.hits_after_lower))
+            } else if row.name == "member_hit_without_lower" {
+                assert(row.count == Some(st.hits_without_lower))
+            } else {
+                continue
+            }
+            found += 1
+        }
+        assert(found == 5)
+        if st.waves {
+            let discovery = br_stage_row(rows, Some("lowering_codegen"), "lower_discover")
+            assert(option.unwrap(discovery).count == Some(before))
+        }
+        let ahead = br_stage_row(rows, Some("member_hit_after_lower"), "member_hit_prepared_ahead")
+        assert(option.is_some(ahead) == st.waves)
+        if which == "members" {
+            assert(
+                st.waves
+                    && st.hits_prepared_ahead > 0
+                    && st.hits_prepared_ahead < st.hits_after_lower,
+            )
+            assert(option.unwrap(ahead).count == Some(st.hits_prepared_ahead))
+        }
+        let image = option.unwrap(native.checked_link(s)).image
+        if which == "cold" {
+            original = clone(image)
+            members = native.checkpoint(s)
+            facts = native.take_lowering(mut s)
+        } else {
+            assert((image != original) == edited)
+        }
+    }
+}
+
+@test
 fn lowering_codegen_substages_cover_serial_and_wave_walks_without_double_counting() -> Result[
     (),
     (),
@@ -2542,7 +2681,7 @@ fn lowering_codegen_substages_cover_serial_and_wave_walks_without_double_countin
     delta_marks.stages.facts_ns = 25
     delta_marks.stages.assemble_ns = 15
     delta_marks.stages.compiled_bodies = 3
-    delta_marks.stages.replayed_bodies = 9
+    delta_marks.stages.hits_without_lower = 9
     delta_marks.stages.encoded_bytes = 512
     let mut delta_stats = compile_stats.check_stats(true)
     compile_stats.attach_native_marks(mut delta_stats, delta_marks)
