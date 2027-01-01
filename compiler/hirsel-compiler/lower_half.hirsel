@@ -38,6 +38,10 @@ fn expand_narrow(mut l: Lower, ty: u32, x: ir.ValueId) -> ir.ValueId {
     if ty == types.F16 {
         return expand_half(mut l, x)
     }
+    if ty == types.F8E5M2 {
+        let shifted = bit_step(mut l, ir.Shl, x, 8)
+        return expand_half(mut l, shifted)
+    }
     let f = types.format(ty)
     if f.exponent == 8 {
         return bit_step(mut l, ir.Shl, x, 23 - f.fraction)
@@ -77,18 +81,18 @@ fn round_narrow(mut l: Lower, from: u32, to: u32, x: ir.ValueId) -> ir.ValueId {
     let b = types.format(to)
     let drop = a.fraction - b.fraction
     let shift = a.width - b.width
-    let mag = unsigned_part(mut l, from, x)
-    let max = constant(mut l, infinity_bits(from))
-    let nan = compare(mut l, ir.Gt, types.U64, mag, max)
-    let canonical = constant(mut l, b.nan)
     if a.exponent == b.exponent {
         let high = bit_step(mut l, ir.Shr, x, drop)
         let odd = bit_step(mut l, ir.BitAnd, high, 1)
         let step = bit_step(mut l, ir.Add, x, (1u64 << (drop - 1)) - 1)
         let rounded = wrap(mut l, ir.Add, step, odd)
         let bits = bit_step(mut l, ir.Shr, rounded, drop)
-        return select(mut l, nan, canonical, bits)
+        return bits
     }
+    let mag = unsigned_part(mut l, from, x)
+    let max = constant(mut l, infinity_bits(from))
+    let nan = compare(mut l, ir.Gt, types.U64, mag, max)
+    let canonical = constant(mut l, b.nan)
     let sign = bit_step(mut l, ir.Shr, x, shift)
     let high = bit_step(mut l, ir.BitAnd, sign, sign_mask(to))
     let bias = (a.bias - b.bias) << a.fraction
@@ -192,6 +196,11 @@ fn narrow_scalar(mut l: Lower, ty: u32, op: String, args: List[ir.ValueId]) -> i
         let word = round_narrow(mut l, types.F64, ty, wide)
         let signed = bit_step(mut l, ir.BitOr, word, sign_mask(ty))
         return select(mut l, neg, signed, word)
+    }
+    if ty != types.F16 {
+        if let Some(result) = narrow_threshold(mut l, ty, op, args) {
+            return result
+        }
     }
     let test = op == "eq" || op == "lt" || op == "le"
     let wide = if op == "mul_add" || ty == types.BF16 && (op == "mul" || op == "div") {
@@ -1156,4 +1165,136 @@ fn relaxed_packet(
         }
     }
     vector1(mut l, "canonical_f32", acc)
+}
+
+fn narrow_threshold(
+    mut l: Lower,
+    ty: u32,
+    op: String,
+    args: List[ir.ValueId],
+) -> Option[ir.ValueId] {
+    if op != "lt" && op != "le" {
+        return None
+    }
+    let bits = const_value(l, args[0])?
+    let high = nan_threshold(ty)
+    if bits > high || bits == 0 && op == "le" {
+        return None
+    }
+    let start = if op == "lt" {
+        bits + 1
+    } else {
+        bits
+    }
+    let width = if types.width(ty) == 16 {
+        types.U16
+    } else {
+        types.U8
+    }
+    let offset = constant(mut l, start)
+    let span = constant(mut l, high + 1 - start)
+    let diff = wrap(mut l, ir.Sub, args[1], offset)
+    let shifted = truncate(mut l, diff, width)
+    Some(compare(mut l, ir.Lt, width, shifted, span))
+}
+
+fn bfloat_math(
+    b: ir.Body,
+    v: u64,
+    width: u64,
+    definition: scoped fn(u64) -> u64,
+    mask: scoped fn(u64, u64) -> bool,
+) -> Option[(machine.FloatOp, u64, u64)] {
+    if width != 2 {
+        return None
+    }
+    let extract = scoped fn(word: u64, op: ir.BinaryOp, n: u64) -> Option[u64] {
+        let k = definition(word)
+        if k == PR_NONE {
+            return None
+        }
+        let ir.Binary(op: step, ty: ty, left: x, right: y, fail: None, ..) = b.insts[k] else {
+            return None
+        }
+        if step != op
+            || !mask(ir.value_name(y), n)
+            || (ty != ir.U64 && ty != ir.I64)
+            || op == ir.Shr && ty != ir.U64 {
+            return None
+        }
+        Some(ir.value_name(x))
+    }
+    let adj = extract(v, ir.Shr, 16)?
+    let sum = definition(adj)
+    if sum == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Add, ty: ir.I64, left: a, right: t, fail: None, ..) = b.insts[sum] else {
+        return None
+    }
+    let value = extract(ir.value_name(a), ir.Add, 32767)?
+    let parity = extract(ir.value_name(t), ir.BitAnd, 1)?
+    if extract(parity, ir.Shr, 16)? != value {
+        return None
+    }
+    let k = definition(value)
+    if k == PR_NONE {
+        return None
+    }
+    let (op, wide) = machine.inline_float(b, k)?
+    if wide || op != machine.FAdd && op != machine.FSub {
+        return None
+    }
+    let ir.Call(call: call) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(call.id)]
+    let x = extract(pk_arg(b, row, 0), ir.Shl, 16)?
+    let y = extract(pk_arg(b, row, 1), ir.Shl, 16)?
+    Some((op, x, y))
+}
+
+fn bfloat_group(
+    mut w: ir.Body,
+    mut g: Front,
+    op: machine.FloatOp,
+    a: LanePair,
+    b: LanePair,
+) -> LanePair {
+    let high = fold_splat(mut w, mut g, 0xffff0000, 4)
+    let bias = fold_splat(mut w, mut g, 32767, 4)
+    let one = fold_splat(mut w, mut g, 1, 4)
+    let name = if op == machine.FAdd {
+        "add_f32"
+    } else {
+        "sub_f32"
+    }
+    let mut parts: List[LanePair] = []
+    for odd in [false, true] {
+        let x = if odd {
+            lane_binary(mut w, mut g, "and", a, high)
+        } else {
+            width_shifted(mut w, mut g, "shl_i32", a, 16)
+        }
+        let y = if odd {
+            lane_binary(mut w, mut g, "and", b, high)
+        } else {
+            width_shifted(mut w, mut g, "shl_i32", b, 16)
+        }
+        let z = lane_binary(mut w, mut g, name, x, y)
+        let raw = lane_op2(mut w, mut g, "canonical_f32", [z.lo, z.hi])
+        let top = width_shifted(mut w, mut g, "shr_i32", raw, 16)
+        let parity = lane_binary(mut w, mut g, "and", top, one)
+        let add = lane_binary(mut w, mut g, "add_i32", raw, bias)
+        let result = lane_binary(mut w, mut g, "add_i32", add, parity)
+        ir.push(
+            mut parts,
+            if odd {
+                lane_binary(mut w, mut g, "and", result, high)
+            } else {
+                width_shifted(mut w, mut g, "shr_i32", result, 16)
+            },
+        )
+    }
+    lane_binary(mut w, mut g, "or", parts[0], parts[1])
 }
