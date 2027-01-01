@@ -14551,6 +14551,142 @@ fn complex_sqrt(reps: usize) -> (u128, usize, u64) {
     }
     (elapsed, reps * 1024, digest)
 }
+fn complex_asin(reps: usize) -> (u128, usize, u64) {
+    let src = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &x in xs {
+            let a = real(x);
+            let b = real(x.rotate_left(23));
+            let p = f64::hypot(a + 1.0, b);
+            let q = f64::hypot(a - 1.0, b);
+            let u = 0.5 * (p + q);
+            let z = 0.5 * (p - q);
+            let real_part = f64::atan2(z, f64::sqrt(1.0 - z * z));
+            let imag_part = f64::ln(u + f64::sqrt(u * u - 1.0));
+            v = v.wrapping_add(rounded(real_part) ^ rounded(imag_part).rotate_left(17));
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 1024, digest)
+}
+fn complex_acos(reps: usize) -> (u128, usize, u64) {
+    let src = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &x in xs {
+            let a = real(x);
+            let b = real(x.rotate_left(23));
+            let p = f64::hypot(a + 1.0, b);
+            let q = f64::hypot(a - 1.0, b);
+            let u = 0.5 * (p + q);
+            let z = 0.5 * (p - q);
+            let real_part = 1.5707963267948966 - f64::atan2(z, f64::sqrt(1.0 - z * z));
+            let imag_part = -f64::ln(u + f64::sqrt(u * u - 1.0));
+            v = v.wrapping_add(rounded(real_part) ^ rounded(imag_part).rotate_left(17));
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 1024, digest)
+}
+fn complex_atan(reps: usize) -> (u128, usize, u64) {
+    let src = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &x in xs {
+            let a = real(x);
+            let b = real(x.rotate_left(23));
+            let real_part = 0.5 * f64::atan2(2.0 * a, 1.0 - a * a - b * b);
+            let imag_part = 0.5 * f64::ln(f64::hypot(a, b + 1.0) / f64::hypot(a, b - 1.0));
+            v = v.wrapping_add(rounded(real_part) ^ rounded(imag_part).rotate_left(17));
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 1024, digest)
+}
+fn complex_asinh(reps: usize) -> (u128, usize, u64) {
+    let src = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &x in xs {
+            let a = real(x);
+            let b = real(x.rotate_left(23));
+            let p = f64::hypot(b + 1.0, a);
+            let q = f64::hypot(b - 1.0, a);
+            let u = 0.5 * (p + q);
+            let z = 0.5 * (p - q);
+            let real_part = f64::ln(u + f64::sqrt(u * u - 1.0));
+            let imag_part = f64::atan2(z, f64::sqrt(1.0 - z * z));
+            v = v.wrapping_add(rounded(real_part) ^ rounded(imag_part).rotate_left(17));
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 1024, digest)
+}
+fn complex_acosh(reps: usize) -> (u128, usize, u64) {
+    let src = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &x in xs {
+            let a = real(x);
+            let b = real(x.rotate_left(23));
+            let p = f64::hypot(a + 1.0, b);
+            let q = f64::hypot(a - 1.0, b);
+            let u = 0.5 * (p + q);
+            let z = 0.5 * (p - q);
+            let real_part = f64::ln(u + f64::sqrt(u * u - 1.0));
+            let imag_part = 1.5707963267948966 - f64::atan2(z, f64::sqrt(1.0 - z * z));
+            v = v.wrapping_add(rounded(real_part) ^ rounded(imag_part).rotate_left(17));
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 1024, digest)
+}
+fn complex_atanh(reps: usize) -> (u128, usize, u64) {
+    let src = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &x in xs {
+            let a = real(x);
+            let b = real(x.rotate_left(23));
+            let real_part = 0.5 * f64::ln(f64::hypot(a + 1.0, b) / f64::hypot(a - 1.0, b));
+            let imag_part = 0.5 * f64::atan2(2.0 * b, 1.0 - a * a - b * b);
+            v = v.wrapping_add(rounded(real_part) ^ rounded(imag_part).rotate_left(17));
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 1024, digest)
+}
 
 fn positive_difference(reps: usize) -> (u128, usize, u64) {
     let src = words(1024);
@@ -16467,6 +16603,24 @@ fn special_gamma(reps: usize) -> (u128, usize, u64) {
         for &x in xs {
             let a = real(x);
             let real_part = f64::exp(log_gamma_positive(a));
+            v = v.wrapping_add(rounded(real_part));
+        }
+        elapsed += start.elapsed().as_nanos();
+        digest = digest.rotate_left(11).wrapping_add(black_box(v));
+    }
+    (elapsed, reps * 1024, digest)
+}
+fn special_lgamma(reps: usize) -> (u128, usize, u64) {
+    let src = words(1024);
+    let mut elapsed = 0u128;
+    let mut digest = 17u64;
+    for _ in 0..reps {
+        let xs = black_box(&src);
+        let start = Instant::now();
+        let mut v = 0u64;
+        for &x in xs {
+            let a = real(x);
+            let real_part = log_gamma_positive(a);
             v = v.wrapping_add(rounded(real_part));
         }
         elapsed += start.elapsed().as_nanos();
@@ -19520,6 +19674,12 @@ const KERNELS: &[(&str, usize)] = &[
     ("complex_exp", 56),
     ("complex_pow", 13),
     ("complex_sqrt", 28),
+    ("complex_asin", 15),
+    ("complex_acos", 15),
+    ("complex_atan", 15),
+    ("complex_asinh", 15),
+    ("complex_acosh", 15),
+    ("complex_atanh", 15),
     ("positive_difference", 165),
     ("nearest_remainder", 250),
     ("decimal_power_neg", 100),
@@ -19600,6 +19760,7 @@ const KERNELS: &[(&str, usize)] = &[
     ("special_erfinv", 1),
     ("special_erfcinv", 1),
     ("special_gamma", 47),
+    ("special_lgamma", 47),
     ("sample_float32", 3068),
     ("sample_normfloat64", 91),
     ("sample_expfloat64", 230),
@@ -20717,6 +20878,12 @@ fn main() {
         "complex_exp" => complex_exp(reps),
         "complex_pow" => complex_pow(reps),
         "complex_sqrt" => complex_sqrt(reps),
+        "complex_asin" => complex_asin(reps),
+        "complex_acos" => complex_acos(reps),
+        "complex_atan" => complex_atan(reps),
+        "complex_asinh" => complex_asinh(reps),
+        "complex_acosh" => complex_acosh(reps),
+        "complex_atanh" => complex_atanh(reps),
         "positive_difference" => positive_difference(reps),
         "nearest_remainder" => nearest_remainder(reps),
         "decimal_power_neg" => decimal_power_neg(reps),
@@ -20797,6 +20964,7 @@ fn main() {
         "special_erfinv" => special_erfinv(reps),
         "special_erfcinv" => special_erfcinv(reps),
         "special_gamma" => special_gamma(reps),
+        "special_lgamma" => special_lgamma(reps),
         "sample_float32" => sample_float32(reps),
         "sample_normfloat64" => sample_normfloat64(reps),
         "sample_expfloat64" => sample_expfloat64(reps),
