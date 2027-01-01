@@ -156,6 +156,22 @@ fn float_input(b: ir.Body, k: u64) -> Option[bool] {
     Some(machine.fma_wide(machine.lone_pack(b, k)?))
 }
 
+// Whether packed instruction `k` reads every operand as `f64` lanes, when it reads them only as
+// floats, and whether its result can hold a NaN's bits from them. Earlier passes leave some
+// arithmetic without a normalization because what it loads is canonical.
+fn packed_float_input(b: ir.Body, k: u64) -> Option[(bool, bool)] {
+    let op = machine.vector_pack(b, k)?
+    let wide = machine.pack_reads(op)?
+    match machine.pack_math(op) {
+        None => Some((wide, false)),
+        Some(made) => if made == wide {
+            Some((wide, true))
+        } else {
+            None
+        },
+    }
+}
+
 // Whether instruction `k` makes an `f64`, when it makes a float.
 pkg fn float_output(b: ir.Body, k: u64) -> Option[bool] {
     if let Some((op, wide)) = machine.inline_float(b, k) {
@@ -857,6 +873,10 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
     ir.fill(mut val_obs, n_vals, 0)
     let mut slot_reads: List[(u64, u64)] = ir.empty_list()
     let mut store_links: List[(u64, u64, u64)] = ir.empty_list()
+    // From each packed result to the operands whose NaN bits it may still hold.
+    let mut carried_heads: List[u64] = ir.empty_list()
+    ir.fill(mut carried_heads, n_vals, 0)
+    let mut carried: List[(u64, u64)] = ir.empty_list()
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
 
@@ -887,9 +907,8 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
                     let s = tag - 2
                     let (width, signed) = access(b, a)
                     if machine.is_wide(b, r) {
-                        escaped[s] = true
                         if s > 0 {
-                            escaped[s - 1] = true
+                            ir.push(mut slot_reads, (ir.value_name(r), s - 1))
                         }
                     } else if width == 8 {
                         slot_kind[s] = merge_slot_kind(slot_kind[s], SLOT_KIND_F64, s, mut escaped)
@@ -960,6 +979,21 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
                     }
                     for x in uses {
                         val_obs[x] = val_obs[x] | bit
+                    }
+                } else if let Some((wide, carries)) = packed_float_input(b, k) {
+                    let bit = if wide {
+                        OBS_F64
+                    } else {
+                        OBS_F32
+                    }
+                    for x in uses {
+                        val_obs[x] = val_obs[x] | bit
+                        if carries {
+                            for made in defs {
+                                ir.push(mut carried, (x, carried_heads[made]))
+                                carried_heads[made] = list.len(carried)
+                            }
+                        }
                     }
                 } else {
                     for x in uses {
@@ -1046,12 +1080,24 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
     while round {
         round = false
         for x in 0u64 .. n_vals {
-            if val_obs[x] != 0 && rev_copies.heads[x] != 0 {
+            if val_obs[x] != 0 && (rev_copies.heads[x] != 0 || carried_heads[x] != 0) {
                 ir.push(mut work, x)
             }
         }
         while let Some(to) = ir.pop(mut work) {
             let bits = val_obs[to]
+            let mut operand = carried_heads[to]
+            while operand != 0 {
+                let (from, next) = carried[operand - 1]
+                operand = next
+                let merged = val_obs[from] | bits
+                if merged != val_obs[from] {
+                    val_obs[from] = merged
+                    if rev_copies.heads[from] != 0 || carried_heads[from] != 0 {
+                        ir.push(mut work, from)
+                    }
+                }
+            }
             let mut link = rev_copies.heads[to]
             while link != 0 {
                 let (from, _, next) = rev_copies.links[link - 1]
@@ -1059,7 +1105,7 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
                 let merged = val_obs[from] | bits
                 if merged != val_obs[from] {
                     val_obs[from] = merged
-                    if rev_copies.heads[from] != 0 {
+                    if rev_copies.heads[from] != 0 || carried_heads[from] != 0 {
                         ir.push(mut work, from)
                     }
                 }
@@ -1069,13 +1115,25 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
             if escaped[s] {
                 continue
             }
-            let bad = if slot_kind[s] == SLOT_KIND_F64 {
-                (val_obs[r] & (OBS_RAW | OBS_F32)) != 0
-            } else if slot_kind[s] == SLOT_KIND_F32 {
-                (val_obs[r] & (OBS_RAW | OBS_F64)) != 0
-            } else {
-                true
+            // A packed read settles the kind of a word that only pointers into the slots reach.
+            if slot_kind[s] == SLOT_KIND_NONE && val_obs[r] != 0 {
+                slot_kind[s] = if val_obs[r] == OBS_F64 {
+                    SLOT_KIND_F64
+                } else if val_obs[r] == OBS_F32 {
+                    SLOT_KIND_F32
+                } else {
+                    SLOT_KIND_BAD
+                }
+                round = true
             }
+            let bad = slot_kind[s] != SLOT_KIND_NONE
+                && if slot_kind[s] == SLOT_KIND_F64 {
+                    (val_obs[r] & (OBS_RAW | OBS_F32)) != 0
+                } else if slot_kind[s] == SLOT_KIND_F32 {
+                    (val_obs[r] & (OBS_RAW | OBS_F64)) != 0
+                } else {
+                    true
+                }
             if bad {
                 escaped[s] = true
                 round = true
