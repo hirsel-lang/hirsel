@@ -79,10 +79,48 @@ pub fn bound_grant(tx: Tx) -> Option[GrantOrigin] {
     }
 }
 
+pub opaque scoped type WriteIndexes {
+    rows: View[indexes.IndexRows]
+}
+
+/// Internal transaction mode. A look carries only its cold-fault count, while
+/// both write modes carry the index service they are allowed to mutate.
+/// Keeping this as one tagged state prevents a malformed option pair such as
+/// `faults = Some(_)` with `indexes = Some(_)` from reaching a body.
+pkg scoped type TxMode = Look(u64) | Write(View[indexes.IndexRows]) | Overlay(View[indexes.IndexRows])
+
+pkg fn tx_mode_is_overlay(mode: TxMode) -> bool noalloc {
+    match view mode {
+        Overlay(_) => true,
+        Look(_) | Write(_) => false,
+    }
+}
+
+pkg fn tx_mode_faults(mode: TxMode) -> Option[u64] noalloc {
+    match view mode {
+        Look(faults) => Some(faults),
+        Write(_) | Overlay(_) => None,
+    }
+}
+
+pkg fn tx_mode_rows(mode: TxMode) -> View[indexes.IndexRows] in mode {
+    match view mode {
+        Write(rows) | Overlay(rows) => rows,
+        Look(_) => fail("store: a look has no write indexes"),
+    }
+}
+
+pkg fn tx_mode_from_draft(mode: DraftMode, indexes: WriteIndexes) -> TxMode in indexes {
+    match mode {
+        WriteDraft => Write(indexes.rows),
+        OverlayDraft => Overlay(indexes.rows),
+    }
+}
+
 pub opaque scoped type Tx {
     grant: Option[Box[GrantBinding]],
     inner: txn.TxState[Read],
-    indexes: Option[WriteIndexes],
+    mode: TxMode,
     info: View[CallInfo],
     reply_room: Option[u64],
     sent_by: Option[CallId],
@@ -90,11 +128,7 @@ pub opaque scoped type Tx {
     clock: Option[u64],
     // The call's telemetry sink, for `tx_scope`.
     sink: Option[Telemetry],
-    // A `look`'s Cold faults so far, for `tiered_faults`; None in a writer
-    // call.
-    faults: Option[u64],
     app: bool,
-    overlay: bool,
 }
 
 /// Lends `tx` to an application write callback (an entry, a fenced attempt, a session
@@ -112,7 +146,7 @@ pub fn app_tx[A, R](mut tx: Tx, take arg: A, body: scoped[view] fn(mut Tx, take 
 /// Label this main-branch commit in an application table. The label commits or
 /// rolls back with the other edits. Readers get its Position from the committed row.
 pub fn mark_version[K](mut tx: Tx, labels: Table[K, Position], key: K) -> Result[(), Error] {
-    if tx.overlay {
+    if tx_mode_is_overlay(tx.mode) {
         return Error(Unsupported(OVERLAY_REFUSED))
     }
     let id = tx.info.id
@@ -153,11 +187,7 @@ pub fn bound_sent_by(tx: Tx) -> Option[CallId] {
 /// cache misses, over every attempt (§13.8 "Cold faults"). On the attempt
 /// that decides the look it is the look's total. None in a writer call.
 pub fn tiered_faults(tx: Tx) -> Option[u64] noalloc {
-    tx.faults
-}
-
-pub opaque scoped type WriteIndexes {
-    rows: View[indexes.IndexRows]
+    tx_mode_faults(tx.mode)
 }
 
 /// The rows behind a `WriteIndexes`, for a caller that lends them inside a record.
@@ -181,7 +211,16 @@ pub opaque scoped type BodyDraft {
     info: View[CallInfo],
     sink: Option[Telemetry],
     has_bank: bool,
-    overlay: bool,
+    mode: DraftMode,
+}
+
+pkg type DraftMode = WriteDraft | OverlayDraft
+
+fn draft_is_overlay(mode: DraftMode) -> bool noalloc {
+    match mode {
+        WriteDraft => false,
+        OverlayDraft => true,
+    }
 }
 
 fn with_draft_tx[R](mut draft: BodyDraft, body: scoped[view] fn(mut txn.TxState[Read]) -> R nowait) -> R {
@@ -212,7 +251,7 @@ pub fn apply_body[R](
     }
     let mut tx = Tx(
         inner: txn.bind_tx_owned(draft.scope, draft.store_id, draft.has_bank, take owned),
-        indexes: Some(writes),
+        mode: tx_mode_from_draft(draft.mode, writes),
         info: draft.info,
         reply_room: None,
         sent_by: None,
@@ -223,9 +262,7 @@ pub fn apply_body[R](
         },
         clock: Some(draft.info.at),
         sink: draft.sink,
-        faults: None,
-        app: draft.overlay,
-        overlay: draft.overlay,
+        app: draft_is_overlay(draft.mode),
     )
     let result = body(mut tx)
     let Tx(inner: take completed, ..) = take tx
@@ -305,8 +342,7 @@ fn declared_indexes(
     id: u32,
     schema: u16,
 ) -> Result[Option[List[(u64, indexes.Catalog)]], Error] {
-    let ops = option.unwrap(tx.indexes)
-    txn.bound_indexes(tx.inner, ops.rows, id, schema)
+    txn.bound_indexes(tx.inner, tx_mode_rows(tx.mode), id, schema)
 }
 
 fn remove_indexed(
@@ -316,8 +352,7 @@ fn remove_indexed(
     declarations: Option[List[(u64, indexes.Catalog)]],
     key: Bytes,
 ) -> Result[bool, Error] {
-    let ops = option.unwrap(tx.indexes)
-    remove_registered(mut tx.inner, ops.rows, id, schema, declarations, key)
+    remove_registered(mut tx.inner, tx_mode_rows(tx.mode), id, schema, declarations, key)
 }
 
 fn put_indexed[V](
@@ -331,8 +366,7 @@ fn put_indexed[V](
     tail: bool,
 ) -> Result[(), Error] {
     let raw = txn.encoded_row(schema, codec, value)?
-    let ops = option.unwrap(tx.indexes)
-    put_registered(mut tx.inner, ops.rows, id, schema, catalog, take key, take raw, tail)
+    put_registered(mut tx.inner, tx_mode_rows(tx.mode), id, schema, catalog, take key, take raw, tail)
 }
 
 // The issued-id log and read set survive a typed error.
@@ -344,16 +378,14 @@ pub fn rollback_writes_on_error[R, E](
     let staged = {
         let mut draft = Tx(
             inner: txn.fork_tx(tx.inner),
-            indexes: tx.indexes,
+            mode: tx.mode,
             info: tx.info,
             reply_room: tx.reply_room,
             sent_by: tx.sent_by,
             grant: clone(tx.grant),
             clock: tx.clock,
             sink: tx.sink,
-            faults: tx.faults,
             app: tx.app,
-            overlay: tx.overlay,
         )
         let result = body(mut draft)
         let Tx(inner: take ready, ..) = take draft
@@ -372,16 +404,14 @@ pub fn rollback_writes_on_overrun[R, E](
     let ran: Result[txn.Drafted[R, E], OutOfTime] = {
         let work = Tx(
             inner: txn.fork_tx(tx.inner),
-            indexes: tx.indexes,
+            mode: tx.mode,
             info: tx.info,
             reply_room: tx.reply_room,
             sent_by: tx.sent_by,
             grant: clone(tx.grant),
             clock: tx.clock,
             sink: tx.sink,
-            faults: tx.faults,
             app: tx.app,
-            overlay: tx.overlay,
         )
         match (
             bound steps steps {
@@ -506,16 +536,14 @@ pub fn attempt_output[K, O, R, E](
     let staged = run_output_draft(
         Tx(
             inner: txn.fork_tx(tx.inner),
-            indexes: tx.indexes,
+            mode: tx.mode,
             info: tx.info,
             reply_room: tx.reply_room,
             sent_by: tx.sent_by,
             grant: clone(tx.grant),
             clock: tx.clock,
             sink: tx.sink,
-            faults: tx.faults,
             app: tx.app,
-            overlay: tx.overlay,
         ),
         take key,
         take initial,
@@ -544,16 +572,14 @@ pub fn timed_child_output[K, O, R, E](
     let ran = {
         let child = Tx(
             inner: txn.fork_tx(draft.rows.inner),
-            indexes: draft.rows.indexes,
+            mode: draft.rows.mode,
             info: draft.rows.info,
             reply_room: draft.rows.reply_room,
             sent_by: draft.rows.sent_by,
             grant: clone(draft.rows.grant),
             clock: draft.rows.clock,
             sink: draft.rows.sink,
-            faults: draft.rows.faults,
             app: draft.rows.app,
-            overlay: draft.rows.overlay,
         )
         bound steps steps {
             run_output_draft(take child, take key, take initial, body)
