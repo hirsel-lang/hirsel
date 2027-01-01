@@ -47,8 +47,44 @@ fn unsigned_max(t: u32) -> u64 {
     }
 }
 
+fn integer_result(
+    mut l: Lower,
+    op: u8,
+    t: u32,
+    a: ir.ValueId,
+    b: ir.ValueId,
+) -> (ir.ValueId, ir.ValueId) {
+    if t == types.U64 && op == source.syntax.MUL {
+        let prod = mul_wide(mut l, a, b)
+        let zero = constant(mut l, 0)
+        return (prod[1], compare(mut l, ir.Eq, types.U64, prod[0], zero))
+    }
+    let r = if t == types.U32 && op == source.syntax.ADD {
+        let x = truncate(mut l, a, t)
+        let y = truncate(mut l, b, t)
+        wrapping(mut l, ir.Add, x, y)
+    } else {
+        wrapping(mut l, arith(op), a, b)
+    }
+    let ok = if !types.is_signed(t) && op == source.syntax.SUB {
+        compare(mut l, ir.Ge, types.U64, a, b)
+    } else if t == types.U64 {
+        compare(mut l, ir.Ge, types.U64, r, a)
+    } else {
+        let cut = truncate(mut l, r, t)
+        compare(mut l, ir.Eq, types.I64, r, cut)
+    }
+    (r, ok)
+}
+
 // `Some(a op b)`, or `None` when the exact result is outside `t` or the divisor is zero.
 fn checked(mut l: Lower, op: u8, t: u32, a: ir.ValueId, b: ir.ValueId) -> List[ir.ValueId] {
+    if t != types.I64 && op != source.syntax.DIV && op != source.syntax.REM {
+        let (r, ok) = integer_result(mut l, op, t, a, b)
+        let zero = constant(mut l, 0)
+        let mask = wrap(mut l, ir.Sub, zero, ok)
+        return [ok, wrap(mut l, ir.BitAnd, r, mask)]
+    }
     let none = block(mut l, 0)
     let some = block(mut l, 0)
     let join = block(mut l, 2)
@@ -68,30 +104,8 @@ fn checked(mut l: Lower, op: u8, t: u32, a: ir.ValueId, b: ir.ValueId) -> List[i
         } else {
             branch(mut l, nil, none, some)
         }
-    } else if types.is_signed(t) {
-        signed_fits(mut l, op, t, a, b, zero, none, some)
     } else {
-        let max = constant(mut l, unsigned_max(t))
-        if op == source.syntax.ADD {
-            let room = binary_op(mut l, ir.Sub, t, max, a)
-            let over = compare(mut l, ir.Gt, t, b, room)
-            branch(mut l, over, none, some)
-        } else if op == source.syntax.SUB {
-            let over = compare(mut l, ir.Lt, t, a, b)
-            branch(mut l, over, none, some)
-        } else if types.width(t) < 64 {
-            let prod = wrap(mut l, ir.Mul, a, b)
-            let over = compare(mut l, ir.Gt, types.U64, prod, max)
-            branch(mut l, over, none, some)
-        } else {
-            let prod = mul_wide(mut l, a, b)
-            let ok = compare(mut l, ir.Eq, types.U64, prod[0], zero)
-            let mask = wrap(mut l, ir.Sub, zero, ok)
-            let val = wrap(mut l, ir.BitAnd, prod[1], mask)
-            jump2(mut l, join, ok, val)
-            l.cur = Some(join)
-            return params_of(l, join)
-        }
+        signed_fits(mut l, op, a, b, zero, none, some)
     }
     l.cur = Some(none)
     let n0 = constant(mut l, 0)
@@ -112,19 +126,11 @@ fn checked(mut l: Lower, op: u8, t: u32, a: ir.ValueId, b: ir.ValueId) -> List[i
 // `a op b` (`+ - *`) of integer type `t`, or the bound of `t` the exact result passes:
 // the sign of `b` gives it for a signed `+` or `-`, the operands' signs for a signed `*`.
 fn saturating(mut l: Lower, op: u8, t: u32, a: ir.ValueId, b: ir.ValueId) -> ir.ValueId {
-    if t == types.U64 && (op == source.syntax.MUL || op == source.syntax.ADD) {
-        let (word, over) = if op == source.syntax.MUL {
-            let prod = mul_wide(mut l, a, b)
-            let zero = constant(mut l, 0)
-            (prod[1], compare(mut l, ir.Ne, t, prod[0], zero))
-        } else {
-            let sum = wrap(mut l, ir.Add, a, b)
-            (sum, compare(mut l, ir.Lt, t, sum, a))
-        }
-        let max = constant(mut l, int.U64_MAX)
-        return select(mut l, over, max, word)
+    let exact = if t == types.I64 {
+        checked(mut l, op, t, a, b)
+    } else {
+        []
     }
-    let exact = checked(mut l, op, t, a, b)
     let (least, most) = if types.is_signed(t) {
         (signed_min(t), unsigned_max(t) >> 1)
     } else {
@@ -151,7 +157,12 @@ fn saturating(mut l: Lower, op: u8, t: u32, a: ir.ValueId, b: ir.ValueId) -> ir.
             select(mut l, differ, low, high)
         }
     }
-    select(mut l, exact[0], exact[1], bound)
+    let (r, ok) = if t == types.I64 {
+        (exact[1], exact[0])
+    } else {
+        integer_result(mut l, op, t, a, b)
+    }
+    select(mut l, ok, r, bound)
 }
 
 fn arith(op: u8) -> ir.BinaryOp {
@@ -180,29 +191,15 @@ fn wrapping(mut l: Lower, op: ir.BinaryOp, a: ir.ValueId, b: ir.ValueId) -> ir.V
     r
 }
 
-// Branch to `some` when the exact `a op b` (`+ - *`) of signed type `t` fits, else to
-// `none`. A narrower type's exact result always fits a word and is range-checked; a
-// word's is checked by its sign bits, or for `*` by the magnitudes.
 fn signed_fits(
     mut l: Lower,
     op: u8,
-    t: u32,
     a: ir.ValueId,
     b: ir.ValueId,
     zero: ir.ValueId,
     none: u32,
     some: u32,
 ) {
-    if types.width(t) < 64 {
-        let r = wrapping(mut l, arith(op), a, b)
-        let low = constant(mut l, signed_min(t))
-        let high = constant(mut l, unsigned_max(t) >> 1)
-        let under = compare(mut l, ir.Lt, types.I64, r, low)
-        let over = compare(mut l, ir.Gt, types.I64, r, high)
-        let out = binary_op(mut l, ir.BitOr, types.U64, under, over)
-        branch(mut l, out, none, some)
-        return
-    }
     if op != source.syntax.MUL {
         let r = wrapping(mut l, arith(op), a, b)
         let ar = binary_op(mut l, ir.BitXor, types.U64, a, r)

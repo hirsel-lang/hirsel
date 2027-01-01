@@ -4073,7 +4073,7 @@ fn choose_clamped(
         let machine.Branch(cond: c, to: zero) = ops[branch] else {
             continue
         }
-        if c != machine.Below && c != machine.NotNegative && c != machine.Negative {
+        if c == machine.Overflow {
             continue
         }
         if list.is_empty(count) {
@@ -4096,14 +4096,27 @@ fn choose_clamped(
         }
         let a = past(clear, 0)
         let b = past(keep, 0)
-        let machine.Imm(dst: d, bits: 0) = clear[a] else {
+        let machine.Imm(dst: d, bits: value) = clear[a] else {
             continue
         }
-        if d >= 16 || past(keep, b + 1) + 1 != list.len(keep) {
+        if d >= 16 || value > 1 || past(keep, b + 1) + 1 != list.len(keep) {
             continue
         }
         let next = past(clear, a + 1)
-        if let machine.Arith(op: machine.Sub, dst: x, src: y) = keep[b] {
+        if let machine.Imm(
+            dst: r,
+            bits: bit,
+        ) = keep[b] && r == d && bit == 1 - value && next + 1 == list.len(clear) {
+            let when = if value == 1 {
+                c
+            } else {
+                opposite(c)
+            }
+            p.blocks[i].ops[branch] = machine.Imm(dst: d, bits: 0)
+            p.blocks[i].ops[last] = machine.SetBit(cond: when, dst: d)
+        } else if value != 0 {
+            continue
+        } else if let machine.Arith(op: machine.Sub, dst: x, src: y) = keep[b] {
             // Unsigned max(x - y, 0). SUB leaves the same borrow as CMP.
             let Some(cmp) = preceding_op(ops, branch) else {
                 continue
@@ -7400,6 +7413,141 @@ fn low_accumulator(
         return None
     }
     Some((at, machine.Arith(op: kind, dst: s, src: d)))
+}
+
+fn extended32(p: machine.Plan, ops: List[machine.Op], j: u64, r: u8, signed: bool) -> bool {
+    let Some((k, src)) = word_source(p, ops, j, r) else {
+        return false
+    }
+    if let machine.Extend(dst: d, width: 4, signed: s, ..)
+        | machine.LoadAt(dst: d, width: 4, signed: s, ..)
+        | machine.LoadNarrow(dst: d, width: 4, signed: s) = ops[k] {
+        return d == src && s == signed
+    }
+    false
+}
+
+type Fit32 {
+    end: u64,
+    left: u8,
+    right: u8,
+    code: u8,
+    test: u8,
+    dst: u8,
+    other: u8,
+    signed: bool,
+    dead: u64,
+}
+
+fn fits32(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Fit32] {
+    let mut at = j
+    let mut skipped = 0u64
+    for _ in 0u64 .. 2 {
+        let machine.Extend(dst: d, src: s, width: 4, ..) = ops[at] else {
+            break
+        }
+        if d != s || d >= 16 {
+            return None
+        }
+        skipped = skipped | reg_bit(d)
+        at = past(ops, at + 1)
+        if at >= list.len(ops) {
+            return None
+        }
+    }
+    let machine.Arith(op: ao, dst: x, src: y) = ops[at] else {
+        return None
+    }
+    if x >= 16 || y >= 16 || (ao != machine.Add && ao != machine.Sub && ao != machine.Mul) {
+        return None
+    }
+    let mut end = at + 1
+    let ext = next_op(ops, mut end)?
+    let machine.Extend(dst: tmp, src: from, width: 4, signed: signed) = ops[ext] else {
+        return None
+    }
+    if from != x || tmp == x || tmp >= 16 || ao == machine.Mul && !signed {
+        return None
+    }
+    let cmp = next_op(ops, mut end)?
+    let machine.Cmp(left: l, right: r) = ops[cmp] else {
+        return None
+    }
+    if !((l == tmp && r == x) || (r == tmp && l == x))
+        || !extended32(p, ops, at, x, signed)
+        || !extended32(p, ops, at, y, signed) {
+        return None
+    }
+    let first = next_op(ops, mut end)?
+    let mut dead = skipped | reg_bit(tmp) | reg_bit(x)
+    let (dst, other, cond) = if let machine.Imm(dst: d, bits: 0) = ops[first] {
+        let bit = next_op(ops, mut end)?
+        let machine.SetBit(dst: to, cond: c) = ops[bit] else {
+            return None
+        }
+        if to != d {
+            return None
+        }
+        (d, machine.NO_REG, c)
+    } else if let machine.Select(dst: d, src: s, cond: c) = ops[first] {
+        if (d == x && c == machine.NonZero && s < 16 && dead & reg_bit(s) == 0)
+            || (s == x && c == machine.Equal && d < 16 && dead & reg_bit(d) == 0) {
+            (d, s, c)
+        } else {
+            return None
+        }
+    } else {
+        return None
+    }
+    if dst >= 16
+        || (cond != machine.NonZero && cond != machine.Equal)
+        || !flags_dead(ops, end - 1) {
+        return None
+    }
+    let flag = if signed {
+        0u8
+    } else {
+        2u8
+    }
+    dead = dead & ~reg_bit(dst)
+    Some(Fit32(
+        end: end,
+        left: x,
+        right: y,
+        code: if ao == machine.Add {
+            0x01
+        } else if ao == machine.Mul {
+            0xAF
+        } else {
+            0x29
+        },
+        test: if cond == machine.Equal {
+            flag + 1
+        } else {
+            flag
+        },
+        dst: dst,
+        other: other,
+        signed: signed,
+        dead: dead,
+    ))
+}
+
+fn emit_fit32(mut a: Asm, at: At, f: Fit32) -> Result[(), EncodeFault] {
+    if f.code == 0xAF {
+        low_op(mut a, [0x0F, 0xAF], f.left, f.right, false, false)?
+    } else {
+        low_op(mut a, [f.code], f.right, f.left, false, false)?
+    }
+    if f.other == machine.NO_REG {
+        low_op(mut a, [0x0F, 0x90 + f.test], 0, f.dst, false, true)?
+        extend_op(mut a, at, f.dst, f.dst, 1, false)
+    } else {
+        if f.signed {
+            extend_op(mut a, at, f.left, f.left, 4, true)?
+        }
+        low_op(mut a, [0x0F, 0x40 + f.test], f.dst, f.other, true, false)
+    }
 }
 
 type Checked32Form =
