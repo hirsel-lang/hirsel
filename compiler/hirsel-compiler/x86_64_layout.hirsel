@@ -904,6 +904,138 @@ fn sibling_calls(b: ir.Body, p: machine.Plan, enabled: bool, id: u32) -> NativeE
     )
 }
 
+fn dispatch_registers(ops: List[machine.Op], start: u64, end: u64) -> Option[u64] {
+    let mut used = 0u64
+    for j in start .. end {
+        let o = ops[j]
+        if silent(o) {
+            continue
+        }
+        if let machine.Imm(dst: d, ..)
+            | machine.Literal(dst: d, ..)
+            | machine.ArithImm(dst: d, ..) = o {
+            used = used | reg_bit(d)
+        } else if let machine.Arith(dst: d, src: s, ..)
+            | machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = o {
+            used = used | reg_bit(d) | reg_bit(s)
+        } else {
+            return None
+        }
+    }
+    if used & (reg_bit(machine.RSP) | reg_bit(machine.RBP)) != 0 {
+        return None
+    }
+    Some(used)
+}
+
+fn dispatch_frame(p: machine.Plan, exits: NativeExits) -> Option[(List[bool], Option[u64])] {
+    let Some(table) = view exits.tables[1] else {
+        return None
+    }
+    let Jumps(other: other, to: ways, ..) = view table.table else {
+        return None
+    }
+    if option.is_some(table.input) || other <= 1 {
+        return None
+    }
+    let trap = view p.blocks[other].ops
+    let at = past(trap, 0)
+    if at + 1 != list.len(trap) {
+        return None
+    }
+    let machine.Trap = trap[at] else {
+        return None
+    }
+    let entry = view p.blocks[0].ops
+    let n = list.len(entry)
+    if n < 2 {
+        return None
+    }
+    let machine.Jump(to: 1) = entry[n - 1] else {
+        return None
+    }
+    let machine.Enter(..) = entry[0] else {
+        return None
+    }
+    let _ = dispatch_registers(entry, 1, n - 1)?
+    let used = dispatch_registers(p.blocks[1].ops, 0, table.at)?
+        | reg_bit(machine.RAX)
+        | reg_bit(machine.R10)
+        | reg_bit(table.src)
+    let k = past(entry, 1)
+    let mut saved = word_move(entry, k)
+    if let Some((d, s)) = saved {
+        if past(entry, k + 1) != n - 1
+            || HELD_REGS & reg_bit(d) != 0
+            || used & (reg_bit(d) | reg_bit(s)) != 0 {
+            saved = None
+        }
+    }
+    let mut omitted: List[bool] = []
+    ir.fill(mut omitted, list.len(p.blocks), true)
+    omitted[0] = false
+    omitted[1] = false
+    omitted[other] = false
+    for i in ways {
+        if i <= 1 {
+            return None
+        }
+        if !omitted[i] {
+            continue
+        }
+        let Some(
+            TailExit(call: call, action: ForwardCall(restore: r, end: e, ..)),
+        ) = view exits.siblings[i] else {
+            return None
+        }
+        let ops = view p.blocks[i].ops
+        if r != e || option.is_some(view exits.tables[i]) {
+            return None
+        }
+        let _ = dispatch_registers(ops, 0, call)?
+        if let Some((d, s)) = saved {
+            let at = past(ops, 0)
+            let machine.Call(_, passed) = ops[call] else {
+                return None
+            }
+            if word_move(ops, at) != Some((s, d))
+                || past(ops, at + 1) != call
+                || passed & reg_bit(d) != 0 {
+                saved = None
+            }
+        }
+        omitted[i] = false
+    }
+    Some((
+        take omitted,
+        if option.is_some(saved) {
+            Some(k)
+        } else {
+            None
+        },
+    ))
+}
+
+fn trim_dispatch(mut p: machine.Plan, mut exits: NativeExits) {
+    if list.len(exits.tables) < 2 || list.is_empty(exits.siblings) {
+        return
+    }
+    let Some((take omitted, saved)) = dispatch_frame(p, exits) else {
+        return
+    }
+    direct.omit_frame(mut p)
+    exits.omitted = take omitted
+    if let Some(k) = saved {
+        p.blocks[0].ops[k] = machine.Term
+        for i in 2u64 .. list.len(p.blocks) {
+            if !exits.omitted[i] && option.is_some(view exits.siblings[i]) {
+                let j = past(p.blocks[i].ops, 0)
+                p.blocks[i].ops[j] = machine.Term
+            }
+        }
+    }
+}
+
 fn put_tail(mut tails: List[Option[TailExit]], count: u64, i: u64, take tail: TailExit) {
     if list.is_empty(tails) {
         for _ in 0u64 .. count {
