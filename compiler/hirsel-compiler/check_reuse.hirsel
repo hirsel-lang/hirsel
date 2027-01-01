@@ -253,15 +253,9 @@ pub fn withhold_body(mut s: Session, at: u64) -> bool {
 }
 
 fn remember_history(mut s: Session, take entry: CachedBody) {
-    for i in 0u64 .. list.len(s.history) {
-        let same = s.history[i].key.name == entry.key.name
-            && s.history[i].key.env_hash == entry.key.env_hash
-            && s.history[i].key.self_sig_hash == entry.key.self_sig_hash
-            && s.history[i].key.body_hash == entry.key.body_hash
-        if same {
-            s.history[i] = take entry
-            return
-        }
+    if let Some(i) = find_history(s, entry.key) {
+        s.history[i] = take entry
+        return
     }
     if list.len(s.history) < HISTORY_LIMIT {
         ir.push(mut s.history, take entry)
@@ -275,10 +269,7 @@ fn remember_history(mut s: Session, take entry: CachedBody) {
 fn find_history(s: Session, key: BodyKey) -> Option[u64] {
     for i in 0u64 .. list.len(s.history) {
         let prev = view s.history[i].key
-        if prev.name == key.name
-            && prev.env_hash == key.env_hash
-            && prev.self_sig_hash == key.self_sig_hash
-            && prev.body_hash == key.body_hash {
+        if prev.name == key.name && diagnose_body(prev, key) == Unchanged {
             return Some(i)
         }
     }
@@ -681,21 +672,17 @@ fn recheck_cause(cause: BodyCause) -> (u64, List[String]) {
     }
 }
 
-fn diagnose_body(s: Session, key: BodyKey) -> (Option[u64], BodyCause) {
-    let Some(slot) = name_index(s.index, key.name) else {
-        return (None, NewBody)
-    }
-    let prev = view s.entries[slot].key
+fn diagnose_body(prev: BodyKey, key: BodyKey) -> BodyCause {
     if prev.env_hash != key.env_hash {
-        return (Some(slot), EnvironmentChanged)
+        return EnvironmentChanged
     }
     if prev.self_sig_hash != key.self_sig_hash {
-        return (Some(slot), SignatureChanged)
+        return SignatureChanged
     }
     if prev.body_hash != key.body_hash {
-        return (Some(slot), BodyChanged)
+        return BodyChanged
     }
-    (Some(slot), Unchanged)
+    Unchanged
 }
 
 fn diagnose_dependencies(
@@ -706,11 +693,19 @@ fn diagnose_dependencies(
     c: Ctx,
     mut idx: RevIndex,
     labels: List[String],
+    changed: Option[u64],
 ) -> BodyCause {
     if let Some(name) = changed_lookup(prev.lookups, key.lookups) {
         return LookupChanged(name: name)
     }
-    if let Some(i) = changed_dependency(m, c, mut idx, from, prev) {
+    // Resolution preserves the declaration index. Reuse the first mismatch
+    // that forced the walk, after giving changed lookups their usual priority.
+    let first = if option.is_some(changed) {
+        changed
+    } else {
+        changed_dependency(m, c, mut idx, from, prev)
+    }
+    if let Some(i) = first {
         return dependency_cause(m, c, idx, labels, prev.deps[i].fact)
     }
     Unchanged
@@ -2133,16 +2128,15 @@ fn restore_lifted(
 
 }
 
-fn same_body_set(s: Session, live_names: List[String]) -> bool {
-    if list.len(live_names) != list.len(s.entries) {
-        return false
-    }
-    for i in 0u64 .. list.len(live_names) {
-        if name_index(s.index, live_names[i]) == None {
-            return false
-        }
-    }
-    true
+// The session index stays fixed from body selection through capture. Remember
+// membership there and retain only function indices for a possible rebuild.
+type BodyUpdates {
+    live: List[u64],
+    all_present: bool,
+    refreshed: List[(u64, BodyKey)],
+    promoted: List[(u64, BodyKey)],
+    captures: List[PendingCapture],
+    withheld: Map[String, bool],
 }
 
 fn commit_session(
@@ -2151,17 +2145,16 @@ fn commit_session(
     c: Ctx,
     mut idx: RevIndex,
     outline: (Digest, Digest),
-    live_names: List[String],
-    captures: List[PendingCapture],
+    updates: BodyUpdates,
     bindings: Digest,
-    refreshed: List[(u64, BodyKey)],
     inspect: bool,
-    promoted: List[(String, u64, BodyKey)],
     mut work: LookupWork,
-    withheld: Map[String, bool],
 ) {
     let (guard, context) = outline
     let renewed = s.lookup_context != Some(bindings)
+    let same = updates.all_present && list.len(updates.live) == list.len(s.entries)
+    let captures = view updates.captures
+    let withheld = view updates.withheld
     let mut left = 0u64
     let mut captured_map: Map[String, u64] = map.new()
     let mut built: List[Option[CachedBody]] = ir.empty_list()
@@ -2185,7 +2178,9 @@ fn commit_session(
             take entry,
         ) = capture_body(m, c, mut idx, captures[i], Some(m.functions[at].unit), declared, asked) {
             remember_callback_visit(mut s, mut work, entry)
-            index_name(mut captured_map, ir.dup(entry.key.name), list.len(built))
+            if !same {
+                index_name(mut captured_map, ir.dup(entry.key.name), list.len(built))
+            }
             ir.push(mut built, Some(take entry))
         }
     }
@@ -2196,17 +2191,17 @@ fn commit_session(
     } else {
         None
     }
-    for i in 0u64 .. list.len(refreshed) {
-        let slot = refreshed[i].0
+    for (slot, updated) in view updates.refreshed {
         if ir.map_contains(withheld, s.entries[slot].key.name) {
             continue
         }
-        s.entries[slot].key = ir.dup(refreshed[i].1)
+        s.entries[slot].key = ir.dup(updated)
     }
-    if same_body_set(s, live_names) {
-        let mut touched: List[String] = ir.empty_list()
+    let mut touched: List[String] = ir.empty_list()
+    if same {
         if inspect {
-            for (name, hi, updated) in view promoted {
+            for (hi, updated) in view updates.promoted {
+                let name = view updated.name
                 if ir.map_contains(withheld, name) {
                     continue
                 }
@@ -2232,43 +2227,55 @@ fn commit_session(
                 }
             }
         }
-        if renewed {
-            forget_lookups(mut s, withheld)
-        }
-        if renewed
-            || !try_reconcile_opt_facts_delta(
-                mut s.opt_facts,
-                m,
-                c,
-                mut idx,
-                s.entries,
-                s.index,
-                guard,
-                context,
-                touched,
-            ) {
-            let prev_facts = replace(mut s.opt_facts, empty_opt_fact_store())
-            s
-                .opt_facts = reconcile_opt_facts(
-                prev_facts,
-                m,
-                c,
-                mut idx,
-                s.entries,
-                s.index,
-                guard,
-                context,
-            )
-        }
-        s.revision += 1
-        return
+    } else {
+        rebuild_entries(mut s, idx, updates, inspect, captured_map, mut built)
     }
-    let mut promoted_map: Map[String, (u64, u64)] = map.new()
+    if renewed {
+        forget_lookups(mut s, withheld)
+    }
+    if !same
+        || renewed
+        || !try_reconcile_opt_facts_delta(
+            mut s.opt_facts,
+            m,
+            c,
+            mut idx,
+            s.entries,
+            s.index,
+            guard,
+            context,
+            touched,
+        ) {
+        let prev_facts = replace(mut s.opt_facts, empty_opt_fact_store())
+        s
+            .opt_facts = reconcile_opt_facts(
+            prev_facts,
+            m,
+            c,
+            mut idx,
+            s.entries,
+            s.index,
+            guard,
+            context,
+        )
+    }
+    s.revision += 1
+}
+
+fn rebuild_entries(
+    mut s: Session,
+    idx: RevIndex,
+    updates: BodyUpdates,
+    inspect: bool,
+    captured_map: Map[String, u64],
+    mut built: List[Option[CachedBody]],
+) {
+    let mut promoted_map: Map[String, u64] = map.new()
     if inspect {
-        for j in 0u64 .. list.len(promoted) {
-            let p = view promoted[j]
-            if !ir.map_contains(withheld, p.0) {
-                ir.map_insert(mut promoted_map, ir.dup(p.0), (p.1, j))
+        for j in 0u64 .. list.len(updates.promoted) {
+            let name = view updates.promoted[j].1.name
+            if !ir.map_contains(updates.withheld, name) {
+                index_name(mut promoted_map, ir.dup(name), j)
             }
         }
     }
@@ -2281,10 +2288,10 @@ fn commit_session(
     while let Some(take e) = list.pop(mut old_raw) {
         old_entries[list.len(old_raw)] = Some(take e)
     }
-    let mut kept: List[CachedBody] = list.with_capacity(list.len(live_names))
+    let mut kept: List[CachedBody] = list.with_capacity(list.len(updates.live))
     let mut next_index: Map[String, u64] = map.new()
-    for i in 0u64 .. list.len(live_names) {
-        let name = view live_names[i]
+    for i in view updates.live {
+        let name = view idx.fn_names[i]
         if name_index(next_index, name) != None {
             continue
         }
@@ -2300,9 +2307,10 @@ fn commit_session(
                 index_name(mut next_index, ir.dup(name), list.len(kept))
                 ir.push(mut kept, take entry)
             }
-        } else if let Some((hi, j)) = ir.map_get(promoted_map, name) {
+        } else if let Some(j) = name_index(promoted_map, name) {
+            let (hi, updated) = view updates.promoted[j]
             if hi < list.len(s.history) {
-                s.history[hi].key = ir.dup(promoted[j].2)
+                s.history[hi].key = ir.dup(updated)
                 let take_entry = if let Some(old_slot) = name_index(old_index, name) {
                     if let Some(take prev) = replace(mut old_entries[old_slot], None) {
                         replace(mut s.history[hi], take prev)
@@ -2333,12 +2341,6 @@ fn commit_session(
     for name in gone {
         let _ = map.remove(mut s.preliminary, name)
     }
-    if renewed {
-        forget_lookups(mut s, withheld)
-    }
-    let prev_facts = replace(mut s.opt_facts, empty_opt_fact_store())
-    s.opt_facts = reconcile_opt_facts(prev_facts, m, c, mut idx, s.entries, s.index, guard, context)
-    s.revision += 1
 }
 
 // The names of a body kept from an earlier search space resolve again before it is reused.
@@ -3086,14 +3088,17 @@ fn round_with_session(
         }
     }
     compile_stats.lap(mut s.stats, compile_stats.KEYS, list.len(rev_idx.fn_names))
-    let mut refreshed: List[(u64, BodyKey)] = ir.empty_list()
-    let mut promoted: List[(String, u64, BodyKey)] = ir.empty_list()
+    let mut updates = BodyUpdates(
+        live: [],
+        all_present: true,
+        refreshed: [],
+        promoted: [],
+        captures: [],
+        withheld: map.new(),
+    )
     let mut local_base: List[u32] = list.with_capacity(list.len(m.functions))
     let mut skip_moves: List[bool] = list.with_capacity(list.len(m.functions))
     let mut body_diags: List[BodyDiagnosis] = ir.empty_list()
-    let mut live_names: List[String] = ir.empty_list()
-    let mut captures: List[PendingCapture] = ir.empty_list()
-    let mut withheld: Map[String, bool] = map.new()
     let before = if s.stats.enabled {
         compile_stats.attempts(s.stats)
     } else {
@@ -3266,27 +3271,36 @@ fn round_with_session(
             mut prior,
         )
         compile_stats.spent(mut s.stats, compile_stats.BODY_KEYS, 1, 0)
-        ir.push(mut live_names, ir.dup(key.name))
-        let (slot_opt, initial) = diagnose_body(s, key)
-        let mut cause = initial
+        ir.push(mut updates.live, i)
+        let slot_opt = name_index(s.index, key.name)
+        let mut cause = if let Some(slot) = slot_opt {
+            diagnose_body(s.entries[slot].key, key)
+        } else {
+            updates.all_present = false
+            NewBody
+        }
         let hist_opt = if inspect && cause != Unchanged {
             find_history(s, key)
         } else {
             None
         }
-        let resolve = if let Some(hi) = hist_opt {
-            let prev = view s.history[hi].key
-            !same_bindings
-                || prev.lookup_hash != key.lookup_hash
-                || changed_dependency(m, c, mut rev_idx, f.unit, prev) != None
+        // A changed active body is still the comparison for miss statistics.
+        // Only a matching body, current or historical, can replay.
+        let cached: Option[View[CachedBody]] = if let Some(hi) = hist_opt {
+            Some(view s.history[hi])
         } else if let Some(slot) = slot_opt {
-            let prev = view s.entries[slot].key
-            !same_bindings
-                || cause != Unchanged
-                || prev.lookup_hash != key.lookup_hash
-                || changed_dependency(m, c, mut rev_idx, f.unit, prev) != None
+            Some(view s.entries[slot])
         } else {
-            true
+            None
+        }
+        let eligible = cause == Unchanged || option.is_some(hist_opt)
+        let mut changed: Option[u64] = None
+        let mut resolve = true
+        if let Some(
+            old,
+        ) = cached && eligible && same_bindings && old.key.lookup_hash == key.lookup_hash {
+            changed = changed_dependency(m, c, mut rev_idx, f.unit, old.key)
+            resolve = option.is_some(changed)
         }
         c.session.unit = f.unit
         let nodes = body_nodes(m, c, mut rev_idx, i, mut key, resolve, take prior, true)
@@ -3296,9 +3310,9 @@ fn round_with_session(
         compile_stats.spent(mut s.stats, compile_stats.BODY_VISITS, list.len(key.deps), 0)
         let before_decode = native.instructions(counter)
         let (mut did_reuse, mut asked) = (false, 0u64)
-        if let Some(hi) = hist_opt {
+        if let Some(old) = cached && eligible {
             let dep_cause = if resolve {
-                diagnose_dependencies(f.unit, s.history[hi].key, key, m, c, mut rev_idx, labels)
+                diagnose_dependencies(f.unit, old.key, key, m, c, mut rev_idx, labels, changed)
             } else {
                 Unchanged
             }
@@ -3308,7 +3322,7 @@ fn round_with_session(
                     mut c,
                     mut rev_idx,
                     nodes,
-                    s.history[hi],
+                    old,
                     s.preliminary,
                     base,
                     i,
@@ -3317,42 +3331,20 @@ fn round_with_session(
                 )?
                 if did_reuse {
                     cause = Unchanged
-                    let updated = if resolve {
-                        ir.dup(key)
-                    } else {
-                        ir.dup(s.history[hi].key)
+                    if let Some(hi) = hist_opt {
+                        let updated = if resolve {
+                            ir.dup(key)
+                        } else {
+                            ir.dup(old.key)
+                        }
+                        ir.push(mut updates.promoted, (hi, take updated))
+                    } else if let Some(slot) = slot_opt && resolve {
+                        ir.push(mut updates.refreshed, (slot, ir.dup(key)))
                     }
-                    ir.push(mut promoted, (ir.dup(key.name), hi, take updated))
                 }
-            }
-        } else if let Some(slot) = slot_opt {
-            if cause == Unchanged && resolve {
-                cause = diagnose_dependencies(
-                    f.unit,
-                    s.entries[slot].key,
-                    key,
-                    m,
-                    c,
-                    mut rev_idx,
-                    labels,
-                )
-            }
-            if cause == Unchanged {
-                did_reuse = replay_visited(
-                    m,
-                    mut c,
-                    mut rev_idx,
-                    nodes,
-                    s.entries[slot],
-                    s.preliminary,
-                    base,
-                    i,
-                    mut work,
-                    mut asked,
-                )?
-                if did_reuse && resolve {
-                    ir.push(mut refreshed, (slot, ir.dup(key)))
-                }
+            } else if hist_opt == None {
+                // Failed history leaves the active body's original cause intact.
+                cause = take dep_cause
             }
         }
         if !did_reuse && !resolve {
@@ -3360,10 +3352,8 @@ fn round_with_session(
             work.resolved += 1
         }
         if !did_reuse && s.stats.enabled {
-            let input = if let Some(hi) = hist_opt {
-                first_body_key_input(s.history[hi].key, key)
-            } else if let Some(slot) = slot_opt {
-                first_body_key_input(s.entries[slot].key, key)
+            let input = if let Some(old) = cached {
+                first_body_key_input(old.key, key)
             } else {
                 BODY_KEY_NEW
             }
@@ -3404,14 +3394,12 @@ fn round_with_session(
         mark_revisited(mut work, i)
         settled[i] = !c.generic.pending
         if !good {
-            ir.map_insert(mut withheld, ir.dup(key.name), true)
-        }
-        if !good {
+            ir.map_insert(mut updates.withheld, ir.dup(key.name), true)
             skip_moves[i] = true
             continue
         }
         ir.push(
-            mut captures,
+            mut updates.captures,
             PendingCapture(fn_index: i, key: take key, nodes: take nodes, result: take result),
         )
     }
@@ -3432,7 +3420,7 @@ fn round_with_session(
         && c.waits.collect
         && list.is_empty(c.waits.known)
         && !list.is_empty(c.waits.watchers) {
-        keep_callback_visits(m, c, mut rev_idx, mut work, settled, captures)
+        keep_callback_visits(m, c, mut rev_idx, mut work, settled, updates.captures)
     }
     if complete && c.waits.collect && !requested(c) {
         single = None
@@ -3748,7 +3736,7 @@ fn round_with_session(
                         local_base,
                         false,
                         bodies,
-                        captures,
+                        updates.captures,
                         names,
                         mut s.recording.own,
                     )?
@@ -3764,14 +3752,10 @@ fn round_with_session(
                             c,
                             mut rev_idx,
                             outline,
-                            live_names,
-                            captures,
+                            updates,
                             b,
-                            refreshed,
                             inspect,
-                            promoted,
                             mut work,
-                            withheld,
                         )
                     }
                 } else if selected == None {
@@ -3821,22 +3805,8 @@ fn round_with_session(
                 )
             } else if !requested(c) && inspects_written(purpose) && s.recording.reads != StartOver {
                 if let Some(b) = bindings {
-                    withhold_refused(m, c, rev_idx, bodies, captures, mut withheld)
-                    commit_session(
-                        mut s,
-                        m,
-                        c,
-                        mut rev_idx,
-                        outline,
-                        live_names,
-                        captures,
-                        b,
-                        refreshed,
-                        inspect,
-                        promoted,
-                        mut work,
-                        withheld,
-                    )
+                    withhold_refused(m, c, rev_idx, bodies, updates.captures, mut updates.withheld)
+                    commit_session(mut s, m, c, mut rev_idx, outline, updates, b, inspect, mut work)
                 }
             }
         } else if selected != None && !inspect {
@@ -3849,7 +3819,7 @@ fn round_with_session(
             }
         }
     }
-    while let Some(take cap) = ir.pop(mut captures) {
+    while let Some(take cap) = ir.pop(mut updates.captures) {
         let PendingCapture(fn_index: i, nodes: take nodes, ..) = take cap
         bodies[i] = Some(take nodes)
     }
