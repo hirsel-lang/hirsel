@@ -341,7 +341,7 @@ fn inline_function(m: source.syntax.Module, c: Checked, mut budget: InlineBudget
         || id < list.len(m.functions)
             && !signature_only(m.functions[id])
             && ends_in_return(m, m.functions[id].body)
-        || !inline_ordinary(m, c, id) {
+        || !inline_allowed(m, c, id, budget.lent) {
         return false
     }
     let nf = list.len(m.functions)
@@ -363,6 +363,7 @@ fn inline_function(m: source.syntax.Module, c: Checked, mut budget: InlineBudget
                 && (
                     inline_seen(m, c, t, budget.lent, mut words)
                         || inline_param_nowait(m, c, id, k, mut words)
+                        || budget.lent && !lifted && window_packet(m, c, id, t)
                 )
                 || budget.lent && sig.modes[k] == source.syntax.TAKE && inline_list(m, c, t)
         }
@@ -485,7 +486,7 @@ pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, 
     if waits_for_call {
         return ("callee_waits", None)
     }
-    if !inline_ordinary(m, c, id) {
+    if !inline_allowed(m, c, id, true) {
         return ("reserved_callee", None)
     }
     if !lifted && ends_in_return(m, m.functions[id].body) {
@@ -508,7 +509,9 @@ pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, 
             if !whole && width == 0 {
                 return ("parameters_too_wide", None)
             }
-            whole || inline_lent(m, c, sig.params[k])
+            whole
+                || inline_lent(m, c, sig.params[k])
+                || !lifted && window_packet(m, c, id, sig.params[k])
         } else if inline_list(m, c, sig.params[k]) {
             true
         } else {
@@ -703,6 +706,10 @@ fn ends_in_return(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
 }
 
 fn inline_ordinary(m: source.syntax.Module, c: Checked, id: u64) -> bool {
+    inline_allowed(m, c, id, false)
+}
+
+fn inline_allowed(m: source.syntax.Module, c: Checked, id: u64, lent: bool) -> bool {
     let nf = list.len(m.functions)
     if id >= nf {
         if id - nf >= list.len(c.lifted) {
@@ -737,7 +744,7 @@ fn inline_ordinary(m: source.syntax.Module, c: Checked, id: u64) -> bool {
         && !f.codec_value
         && f.generics.len == 0
         && (f.visibility == source.syntax.PUBLIC || !native_unit(m, f.unit))
-        && (!charged_apart(m, f.unit) || verifier_word(m, c, id))
+        && (!charged_apart(m, f.unit) || verifier_word(m, c, id) || lent && window_method(m, f))
         && !free_turns(m, f)
 }
 
@@ -797,7 +804,30 @@ fn verifier_word(m: source.syntax.Module, c: Checked, id: u64) -> bool {
 
 // Whether calls in `f` can be lowered as their callees' bodies.
 pkg fn embeds_calls(m: source.syntax.Module, f: source.syntax.Function) -> bool {
-    !f.secret_fn && !f.private_kernel && (!charged_apart(m, f.unit) || verifier_arithmetic(m, f))
+    !f.secret_fn
+        && !f.private_kernel
+        && (!charged_apart(m, f.unit) || verifier_arithmetic(m, f) || window_method(m, f))
+}
+
+// Byte windows use ordinary entry charges. Let lowering move them with their checks, but
+// never use this exception to make a call free. Tail publication and formatting stay apart.
+fn window_method(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    let unit = view m.units[int.widen(f.unit)]
+    if unit.package != CORE_PACKAGE
+        || unit.name != "core.bytebuf"
+        || !f.noalloc
+        || f.params.len == 0 {
+        return false
+    }
+    let receiver = m.params[low(f.params)]
+    let source.syntax.Named(name: n, args: args) = m.types[int.widen(receiver.ty.index)] else {
+        return false
+    }
+    args.len == 0 && spelled(m, n, "Window")
+}
+
+fn window_packet(m: source.syntax.Module, c: Checked, id: u64, t: u32) -> bool {
+    types.simd_parts(c.tys, t) != None && window_method(m, m.functions[id])
 }
 
 // The library units whose functions the target replaces, or counts the work of, by name.
@@ -2007,6 +2037,21 @@ fn path_root_scoped(m: source.syntax.Module, c: Checked, e: source.syntax.ExprId
     }
 }
 
+// A window owns its bytes. Only the contents may change here. Never lend its
+// handle or a view field as the destination of a list operation.
+fn window_bytes(m: source.syntax.Module, c: Checked, id: u64, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    let Field(base: b, ..) = source.syntax.expr(m, e) else {
+        return false
+    }
+    c.kind[at] == FIELD
+        && types.element(c.tys, c.types[at]) == Some(types.U8)
+        && c.kind[int.widen(b.index)] == LOCAL
+        && id < list.len(m.functions)
+        && c.target[int.widen(b.index)] == c.local_base[id]
+        && window_method(m, m.functions[id])
+}
+
 // A written path rooted at a scoped record: either a plain field/element reached through non-view
 // fields, or (when `allow_record` is true, for an inlined callee) the scoped record itself.
 fn inline_scoped_target(
@@ -2042,7 +2087,9 @@ fn inline_scoped_chain(
             if c.kind[at] != FIELD {
                 return false
             }
-            if !types.plain(m, c.tys, c.field_ty, ty) && !inline_scoped_place(m, c, ty) {
+            if !types.plain(m, c.tys, c.field_ty, ty)
+                && !inline_scoped_place(m, c, ty)
+                && !window_bytes(m, c, budget.current, e) {
                 return false
             }
             if budget.left == 0 {
@@ -2054,7 +2101,8 @@ fn inline_scoped_chain(
         }
         Index(base: b, index: i, ..) => {
             let bt = c.types[int.widen(b.index)]
-            if !is_inline(c, bt) || !types.plain(m, c.tys, c.field_ty, bt) {
+            if !(is_inline(c, bt) && types.plain(m, c.tys, c.field_ty, bt))
+                && !window_bytes(m, c, budget.current, b) {
                 return false
             }
             if budget.left == 0 {
@@ -2281,6 +2329,9 @@ fn inline_list_input(
     id: u64,
     x: source.syntax.ExprId,
 ) -> bool {
+    if window_bytes(m, c, id, x) {
+        return c.signatures[id].modes[0] == source.syntax.PLAIN
+    }
     is_list(c, c.types[int.widen(x.index)]) && inline_plain_input(m, c, id, x)
 }
 
@@ -2470,9 +2521,14 @@ fn inline_call(
         || kind == ORDER
         || kind == RECORD
         || kind == VARIANT
+    let writes_bytes = budget.lent
+        && (kind == COPY_WITHIN || kind == COPY_FROM_SLICE || kind == LANES_CALL)
+        && arg(m, args, 0).mode == source.syntax.MUT
+        && window_bytes(m, c, budget.current, arg(m, args, 0).value)
     let checked = !budget.steps
         && (
-            kind == DIV_FLOOR
+            writes_bytes
+                || kind == DIV_FLOOR
                 || kind == INT_ABS
                 || kind == LIST_SWAP
                 || kind == LIST_SET
@@ -2568,7 +2624,9 @@ fn inline_call(
         let a = arg(m, args, i)
         budget.at = a.value.index
         let ok = if a.mode == source.syntax.MUT {
-            if path_root_scoped(m, c, a.value) {
+            if i == 0 && writes_bytes {
+                inline_scoped_chain(m, c, a.value, mut budget)
+            } else if path_root_scoped(m, c, a.value) {
                 if is_scoped_record(m, c, c.types[int.widen(a.value.index)]) {
                     mut_scoped = true
                 }
@@ -2769,7 +2827,7 @@ fn expand_callee(
         budget.left -= 4
     }
     budget.fails = true
-    inline_ordinary(m, c, id) || body.lent && cell_operation(m, id)
+    inline_allowed(m, c, id, body.lent) || body.lent && cell_operation(m, id)
 }
 
 // A cell operation has no written body. Its call stands wherever its cell can be read.
