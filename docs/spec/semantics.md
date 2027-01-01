@@ -148,6 +148,21 @@ bound the permitted coefficients. Endpoints are included only for an even
 word. The first nonempty integer interval gives the shortest length. The
 nearest coefficient in that interval wins, with ties to even.
 
+The narrow `std.float` classification, neighbors, math functions and
+reductions use the suffixes `_f16`, `_bf16`, `_f8e4m3` and `_f8e5m2`.
+There is no infinity constant for E4M3. Its `is_infinite_f8e4m3` always
+returns false and stepping outward from either finite endpoint gives
+canonical NaN. Transcendental functions apply the standard library's
+binary64 approximation to the exact input and round to the result type.
+They do not promise correct rounding of an exact transcendental result.
+
+`sum` and `dot` with these suffixes use four packets of eight lanes for
+two-byte values or sixteen lanes for byte values. Each packet accumulates
+its corresponding positions across complete blocks. The packets combine
+as (0 + 1) + (2 + 3), then adjacent lanes combine in a binary tree.
+The remaining elements follow in index order. Each multiply and each
+addition rounds separately in the input format.
+
 ### SEM-3: Text
 
 `char` is a Unicode scalar value; `char.to_u32` and `char.from_u32` (an `Option`, `None` for

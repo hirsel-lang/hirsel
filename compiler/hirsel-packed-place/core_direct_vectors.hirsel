@@ -1,30 +1,24 @@
 fn vector_lane(lane: u8) -> bool {
-    lane >= 13 && lane <= 34
+    source.number.packet_lane(lane)
 }
 
 fn packet_size(lane: u8) -> Result[u64, String] {
     if !vector_lane(lane) {
         return Error("vector lane \(lane)")
     }
-    Ok(
-        if (lane >= 21 && lane <= 28) || lane == 30 || lane == 32 || lane == 34 {
-            32
-        } else {
-            16
-        },
-    )
+    Ok(source.number.packet_bytes(lane))
 }
 
 fn packet_width(lane: u8) -> u64 {
-    if lane >= 33 {
-        2
-    } else if lane >= 31 {
-        8
-    } else if lane >= 29 {
-        4
-    } else {
-        1u64 << int.widen::[u8, u64]((lane - 13) % 4)
+    source.number.scalar_bytes(source.number.packet_element(lane))
+}
+
+fn scalar_packet(lane: u8) -> bool {
+    if !source.number.float_packet(lane) {
+        return false
     }
+    let element = source.number.packet_element(lane)
+    narrow_lane(element) && element != 35
 }
 
 fn lane_at(
@@ -78,13 +72,19 @@ type Packets {
 // Whether whole values hold the result of vector operation `op`, by the lanes of the result and
 // of the first operand.
 fn makes_whole(op: u8, lane: u8, first: u8) -> bool {
+    if op == 32 && scalar_packet(lane) {
+        return false
+    }
     if op == 6 || op == 7 || op == 18 || op == 32 || op >= 52 {
         return true
     }
-    if first >= 29 {
+    if scalar_packet(first) {
+        return false
+    }
+    if source.number.float_packet(first) {
         return op == 4 || op == 5 || (op >= 23 && op <= 27) || (op >= 38 && op <= 47)
     }
-    if lane >= 29 || first < 13 {
+    if source.number.float_packet(lane) || !vector_lane(first) {
         return false
     }
     let width = packet_width(first)
@@ -151,7 +151,7 @@ fn packets(raw: Bytes, lb: Admission) -> Result[Packets, String] {
         let form = if inst.opcode == 41 && (raw[refs[0].end] == 9 || raw[refs[0].end] == 31) {
             Same(refs[1].id)
         } else if inst.opcode == 12
-            || (inst.opcode == 51 && raw[refs[0].end] == 1)
+            || (inst.opcode == 51 && raw[refs[0].end] == 1 && packet_width(lane) > 1)
             || (inst.opcode == 41 && makes_whole(raw[refs[0].end], lane, lane_of(lb, refs[1]))) {
             let first = WHOLE | p.made
             if packet_size(lane)? == 16 || (inst.opcode == 41 && raw[refs[0].end] == 6) {
@@ -661,7 +661,7 @@ fn whole_packet(
         }
         return Ok(())
     }
-    if lane_of(lb, refs[1]) >= 29 {
+    if source.number.float_packet(lane_of(lb, refs[1])) {
         let ys = if op >= 23 && op <= 27 {
             []
         } else {
@@ -962,15 +962,10 @@ fn reduce_float_vector(
     } else {
         "f32"
     }
-    let scalar_lane: u8 = if stride == 2 {
-        35
-    } else if stride == 8 {
-        11u8
-    } else {
-        10u8
-    }
+    let scalar_lane = source.number.packet_element(src_lane)
     let mut xs = halves(lb, refs[1], mut b, mut out)?
-    if op == 48 {
+    let products = op == 48 && scalar_packet(src_lane)
+    if op == 48 && !products {
         let ys = halves(lb, refs[2], mut b, mut out)?
         let mut prods: List[hcompiler.ir.ValueId] = []
         if stride == 2 {
@@ -986,24 +981,27 @@ fn reduce_float_vector(
         }
         xs = take prods
     }
+    let right = if products {
+        halves(lb, refs[2], mut b, mut out)?
+    } else {
+        []
+    }
+    let Some(ty) = int_lane(storage_lane(scalar_lane)) else {
+        return Error("float lane")
+    }
     let mut items: List[hcompiler.ir.ValueId] = []
     for i in 0u64 .. count {
         let v = fresh(mut out.raw)
-        extract_lane(
-            xs,
-            if stride == 2 {
-                hcompiler.ir.U16
-            } else if stride == 8 {
-                hcompiler.ir.U64
-            } else {
-                hcompiler.ir.U32
-            },
-            i,
-            v,
-            mut b,
-            mut out,
-        )
-        list.push(mut items, v)
+        extract_lane(xs, ty, i, v, mut b, mut out)
+        if products {
+            let other = fresh(mut out.raw)
+            extract_lane(right, ty, i, other, mut b, mut out)
+            let product = fresh(mut out.raw)
+            packed_float_binary(mut b, mut out, scalar_lane, "mul", v, other, product)
+            list.push(mut items, product)
+        } else {
+            list.push(mut items, v)
+        }
     }
     let fail = if op == 29 || op == 30 {
         propagate(b, mut out)
@@ -1063,28 +1061,12 @@ fn convert_float_vector(
     let n = packet_size(dst_lane)?
     let stride = packet_width(dst_lane)
     let lanes = n / stride
-    let dst_scalar: u8 = if stride == 2 {
-        35
-    } else if stride == 8 {
-        11u8
-    } else {
-        10u8
-    }
+    let dst_scalar = source.number.packet_element(dst_lane)
     let src_lane = lane_of(lb, refs[1])
     let src_stride = packet_width(src_lane)
     let src_count = packet_size(src_lane)? / src_stride
-    let src_scalar: u8 = if src_lane >= 33 {
-        35
-    } else if src_lane >= 29 {
-        if src_stride == 8 {
-            11u8
-        } else {
-            10u8
-        }
-    } else {
-        2 + (src_lane - 13) % 8
-    }
-    let src_signed = src_lane < 29 && (src_lane - 13) % 8 < 4
+    let src_scalar = source.number.packet_element(src_lane)
+    let src_signed = source.number.integer_packet(src_lane) && src_scalar < 6
     let first = addressed(lb, refs[1], mut b, mut out)?
     let second = if op == 49 {
         addressed(lb, refs[2], mut b, mut out)?
@@ -1132,6 +1114,9 @@ fn ternary_float_vector(
     let lane = lane_of(lb, refs[0])
     let n = packet_size(lane)?
     let stride = packet_width(lane)
+    if sub == 1 && stride == 1 {
+        return scalar_packet_op(lb, 57, refs, dst, mut b, mut out)
+    }
     if sub == 1 {
         let Whole(lo, hi) = packet_form(out.packets, refs[0].id).1 else {
             return Error("select without whole form")
@@ -1175,13 +1160,7 @@ fn ternary_float_vector(
     let c_ptr = addressed(lb, refs[3], mut b, mut out)?
     let slot = temporary(mut b, list.len(lb.slots), n)?
     symbol(mut b, hcompiler.ir.SlotBase(slot), dst)
-    let scalar_lane: u8 = if stride == 2 {
-        35
-    } else if stride == 8 {
-        11u8
-    } else {
-        10u8
-    }
+    let scalar_lane = source.number.packet_element(lane)
     let lanes = n / stride
     let fail = propagate(b, mut out)
     for i in 0u64 .. lanes {
@@ -1215,16 +1194,8 @@ fn vector(
     }
     let dst = value(refs[0])
     if inst.opcode == 53 {
-        let ty = match lane_of(lb, refs[0]) {
-            35 => hcompiler.ir.U16,
-            10 => hcompiler.ir.U32,
-            11 => hcompiler.ir.U64,
-            lane => {
-                let Some(t) = int_lane(lane) else {
-                    return Error("invalid extraction type")
-                }
-                t
-            },
+        let Some(ty) = int_lane(storage_lane(lane_of(lb, refs[0]))) else {
+            return Error("invalid extraction type")
         }
         let idx: u64 = int.widen(raw[refs[1].end])
         let xs = halves(lb, refs[1], mut b, mut out)?
@@ -1272,7 +1243,10 @@ fn vector(
             return convert_float_vector(lb, op, refs, dst, mut b, mut out)
         }
     }
-    if !shuffle && lane_of(lb, refs[1]) >= 29 {
+    if !shuffle && (op == 32 && scalar_packet(lane) || scalar_packet(lane_of(lb, refs[1]))) {
+        return scalar_packet_op(lb, op, refs, dst, mut b, mut out)
+    }
+    if !shuffle && source.number.float_packet(lane_of(lb, refs[1])) {
         return Error("floating vector operation \(op)")
     }
     if list.len(refs) < 3 || is_block(refs[2]) {
@@ -1591,6 +1565,124 @@ fn half_packet(
             let d = packed(mut b, mut out, "round_f16", [hi])
             pack(mut b, mut out, "low_low", [a, d], to[i])
         }
+    }
+    Ok(())
+}
+
+fn scalar_packet_op(
+    lb: Admission,
+    op: u8,
+    refs: List[Reference],
+    dst: WordId,
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+) -> Result[(), String] {
+    let output = lane_of(lb, refs[0])
+    let n = packet_size(output)?
+    let stride = packet_width(output)
+    let input = if op == 32 || op == 57 {
+        output
+    } else {
+        lane_of(lb, refs[1])
+    }
+    let lane = source.number.packet_element(input)
+    let first = addressed(lb, refs[1], mut b, mut out)?
+    let unary = op == 32 || op >= 23 && op <= 27
+    let second = if unary {
+        first
+    } else {
+        addressed(lb, refs[2], mut b, mut out)?
+    }
+    let third = if op == 57 {
+        addressed(lb, refs[3], mut b, mut out)?
+    } else {
+        first
+    }
+    let slot = temporary(mut b, list.len(lb.slots), n)?
+    symbol(mut b, hcompiler.ir.SlotBase(slot), dst)
+    let f = lane_spec(lane)
+    let sign = 1u64 << (f.width - 1)
+    let zero = constant(mut b, mut out.raw, 0)
+    for i in 0u64 .. n / stride {
+        let pos = i * stride
+        let a = lane_at(mut b, mut out.raw, first, pos, stride, false)
+        let y = if unary {
+            a
+        } else {
+            lane_at(mut b, mut out.raw, second, pos, stride, false)
+        }
+        let v = fresh(mut out.raw)
+        let result = if op == 57 {
+            let z = lane_at(mut b, mut out.raw, third, pos, stride, false)
+            let mask = constant(mut b, mut out.raw, sign)
+            let test = compare_words(mut b, mut out.raw, hcompiler.ir.Ge, a, mask)
+            picked(mut b, mut out.raw, test, y, z)
+        } else if op == 32 || op == 23 || op == 24 {
+            let raw = if op == 23 {
+                let s = constant(mut b, mut out.raw, sign)
+                wrapping(mut b, mut out.raw, hcompiler.ir.BitXor, a, s)
+            } else if op == 24 {
+                let m = constant(mut b, mut out.raw, sign - 1)
+                wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, a, m)
+            } else {
+                a
+            }
+            let (ops, next) = reinterpret(lane, raw, v, out.raw.fresh)
+            list.append(mut b.insts, ops)
+            out.raw.fresh = next
+            v
+        } else if op == 25 {
+            float_unary(mut b, mut out, false, 0, lane, a, v)?
+            v
+        } else if op == 26 || op == 27 {
+            let m = constant(mut b, mut out.raw, sign - 1)
+            let mag = wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, a, m)
+            let limit = constant(
+                mut b,
+                mut out.raw,
+                if op == 26 {
+                    last_numeric(lane)
+                } else {
+                    source.number.float_max(f)
+                },
+            )
+            let relation = if op == 26 {
+                hcompiler.ir.Gt
+            } else {
+                hcompiler.ir.Le
+            }
+            let flag = compare_words(mut b, mut out.raw, relation, mag, limit)
+            wrapping(mut b, mut out.raw, hcompiler.ir.Sub, zero, flag)
+        } else if op >= 38 && op <= 41 {
+            let name = match op {
+                38 => "add",
+                39 => "sub",
+                40 => "mul",
+                _ => "div",
+            }
+            packed_float_binary(mut b, mut out, lane, name, a, y, v)
+            v
+        } else if op == 42 || op == 43 {
+            let fail = propagate(b, mut out)
+            let (ops, next) = float_minmax(op == 42, lane, a, y, v, out.raw.fresh, fail)
+            list.append(mut b.insts, ops)
+            out.raw.fresh = next
+            v
+        } else {
+            let order = match op {
+                4 => hcompiler.ir.Eq,
+                5 => hcompiler.ir.Lt,
+                44 => hcompiler.ir.Ne,
+                45 => hcompiler.ir.Le,
+                46 => hcompiler.ir.Gt,
+                47 => hcompiler.ir.Ge,
+                _ => return Error("invalid narrow packet operation"),
+            }
+            float_compare(mut b, mut out, order, lane, a, y, v)
+            wrapping(mut b, mut out.raw, hcompiler.ir.Sub, zero, v)
+        }
+        let at = memory_at(mut b, dst, count(pos), int.narrow(stride))
+        list.push(mut b.insts, hcompiler.ir.Store(address: at, value: result))
     }
     Ok(())
 }

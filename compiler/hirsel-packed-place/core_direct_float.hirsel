@@ -48,17 +48,40 @@ fn normalize(mut e: Emit, x: WordId, power: WordId) -> (WordId, WordId) {
 }
 
 fn float_lane(lane: u8) -> bool {
-    lane == 10 || lane == 11 || lane == 35
+    source.number.float_lane(lane)
+}
+
+fn narrow_lane(lane: u8) -> bool {
+    source.number.narrow_lane(lane)
+}
+
+fn storage_lane(lane: u8) -> u8 {
+    if float_lane(lane) {
+        source.number.float_storage(lane)
+    } else {
+        lane
+    }
+}
+
+fn lane_spec(lane: u8) -> source.number.FloatFormat {
+    source.number.float_format(source.number.lane_format(lane))
 }
 
 fn float_format(lane: u8) -> (u64, u64, u64) {
-    if lane == 35 {
-        (10, 15, 15)
-    } else if lane == 10 {
-        (23, 127, 31)
-    } else {
-        (52, 1023, 63)
-    }
+    let f = lane_spec(lane)
+    (f.fraction, f.bias, f.width - 1)
+}
+
+fn last_numeric(lane: u8) -> u64 {
+    let f = lane_spec(lane)
+    source.number.float_max(f)
+        + (
+            if f.infinity {
+                1u64
+            } else {
+                0u64
+            }
+        )
 }
 
 fn unpack_float(mut e: Emit, x: WordId, lane: u8) -> FloatParts {
@@ -67,7 +90,7 @@ fn unpack_float(mut e: Emit, x: WordId, lane: u8) -> FloatParts {
     let sign = shift_right(mut e, x, top)
     let mask = word(mut e, (1u64 << top) - 1)
     let abs = both(mut e, x, mask)
-    let inf = word(mut e, (2 * bias + 1) << p)
+    let inf = word(mut e, last_numeric(lane))
     let field = shift_right(mut e, abs, p)
     let normal = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, field, zero, None)
     let hidden = scale_up(mut e, normal, p)
@@ -83,7 +106,11 @@ fn unpack_float(mut e: Emit, x: WordId, lane: u8) -> FloatParts {
         fraction: fraction,
         exponent: exponent,
         zero: cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, abs, zero, None),
-        infinite: cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, abs, inf, None),
+        infinite: if lane_spec(lane).infinity {
+            cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, abs, inf, None)
+        } else {
+            zero
+        },
         nan: cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, abs, inf, None),
     )
 }
@@ -128,16 +155,23 @@ fn pack_float(mut e: Emit, f: FloatParts, lane: u8, dst: WordId) {
     let rounded = rounded_fraction(mut e, f.fraction, shift)
     let base = scale_up(mut e, field, p)
     let raw = plus(mut e, base, rounded)
-    let max = word(mut e, bias)
-    let large = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.I64, f.exponent, max, None)
-    let inf = word(mut e, (2 * bias + 1) << p)
-    let overflow = either(mut e, large, f.infinite)
+    let max = word(mut e, source.number.float_max(lane_spec(lane)) >> p)
+    let large = cmp(mut e, hcompiler.ir.Ge, hcompiler.ir.I64, exp, max, None)
+    let inf = word(mut e, last_numeric(lane))
+    let beyond = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, raw, inf, None)
+    let exceeded = either(mut e, large, beyond)
+    let overflow = either(mut e, exceeded, f.infinite)
     let finite = choose(mut e, overflow, inf, raw, None)
     let magnitude = choose(mut e, f.zero, zero, finite, None)
     let sign = scale_up(mut e, f.sign, top)
     let result = either(mut e, magnitude, sign)
-    let quiet = word(mut e, ((2 * bias + 1) << p) | (1u64 << (p - 1)))
-    let _ = choose(mut e, f.nan, quiet, result, Some(dst))
+    let quiet = word(mut e, lane_spec(lane).nan)
+    let invalid = if lane_spec(lane).infinity {
+        f.nan
+    } else {
+        either(mut e, f.nan, overflow)
+    }
+    let _ = choose(mut e, invalid, quiet, result, Some(dst))
 }
 
 fn truncate_float(mut e: Emit, f: FloatParts, ty: hcompiler.ir.Int, dst: WordId, status: WordId) {
@@ -245,19 +279,37 @@ fn float_resize(
     src: WordId,
     dst: WordId,
 ) -> Result[(), String] {
-    if target == 35 || source == 35 {
-        if float_lane(source) && float_lane(target) {
-            let fail = propagate(b, mut out)
-            let mut e = Emit(insts: [], next: out.raw.fresh, fail: fail)
-            let parts = unpack_float(mut e, src, source)
-            pack_float(mut e, parts, target, dst)
-            out.raw.fresh = e.next
-            list.append(mut b.insts, e.insts)
-            return Ok(())
+    if narrow_lane(target) || narrow_lane(source) {
+        let fail = propagate(b, mut out)
+        let mut e = Emit(insts: [], next: out.raw.fresh, fail: fail)
+        let parts = if float_lane(source) {
+            unpack_float(mut e, src, source)
+        } else {
+            let Some(ty) = int_lane(source) else {
+                return Error("integer conversion source")
+            }
+            let zero = word(mut e, 0)
+            let sign = if signed(ty) {
+                shift_right(mut e, src, 63)
+            } else {
+                zero
+            }
+            let neg = minus(mut e, zero, src)
+            let mag = choose(mut e, sign, neg, src, None)
+            let top = word(mut e, 63)
+            let (fraction, exponent) = normalize(mut e, mag, top)
+            FloatParts(
+                sign: sign,
+                fraction: fraction,
+                exponent: exponent,
+                zero: cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, mag, zero, None),
+                infinite: zero,
+                nan: zero,
+            )
         }
-        let intermediate = fresh(mut out.raw)
-        float_resize(mut b, mut out, source, 10, src, intermediate)?
-        half_result(mut b, mut out, intermediate, dst)
+        pack_float(mut e, parts, target, dst)
+        out.raw.fresh = e.next
+        list.append(mut b.insts, e.insts)
         return Ok(())
     }
     if target != 10 && target != 11 {
@@ -293,10 +345,10 @@ fn float_compare(
     right: WordId,
     dst: WordId,
 ) {
-    if lane == 35 {
-        let x = half_argument(mut b, mut out, left)
-        let y = half_argument(mut b, mut out, right)
-        return float_compare(mut b, mut out, order, 10, x, y, dst)
+    if narrow_lane(lane) {
+        let x = expanded_input(mut b, mut out, lane, left)
+        let y = expanded_input(mut b, mut out, lane, right)
+        return float_compare(mut b, mut out, order, compute_lane(lane), x, y, dst)
     }
     let ty = float_type(lane)
     match order {
@@ -323,10 +375,10 @@ fn float_compare(
 }
 
 fn total_order_key(mut e: Emit, x: WordId, lane: u8) -> (WordId, WordId) {
-    let (p, bias, top) = float_format(lane)
+    let (_, _, top) = float_format(lane)
     let mask = word(mut e, (1u64 << top) - 1)
     let magnitude = both(mut e, x, mask)
-    let inf = word(mut e, (2 * bias + 1) << p)
+    let inf = word(mut e, last_numeric(lane))
     let nan = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, magnitude, inf, None)
     let sign = shift_right(mut e, x, top)
     let flip = spread(mut e, sign)
@@ -344,7 +396,6 @@ pkg fn float_minmax(
     fail: Option[hcompiler.ir.BlockId],
 ) -> (List[hcompiler.ir.Inst], u32) {
     let mut e = Emit(insts: [], next: next, fail: fail)
-    let (p, bias, _) = float_format(lane)
     let (a, a_nan) = total_order_key(mut e, left, lane)
     let (b, b_nan) = total_order_key(mut e, right, lane)
     let relation = if min {
@@ -357,7 +408,7 @@ pkg fn float_minmax(
     let not_a = choose(mut e, a_nan, right, ordered, None)
     let not_b = choose(mut e, b_nan, left, not_a, None)
     let both_nan = both(mut e, a_nan, b_nan)
-    let quiet = word(mut e, ((2 * bias + 1) << p) | (1u64 << (p - 1)))
+    let quiet = word(mut e, lane_spec(lane).nan)
     let _ = choose(mut e, both_nan, quiet, not_b, Some(dst))
     let Emit(insts, next, ..) = take e
     (take insts, next)
@@ -422,7 +473,7 @@ pkg fn float_mul_add(
         return Error("float mul_add lane \(lane)")
     }
     let mut e = Emit(insts: [], next: next, fail: fail)
-    let (p, bias, top) = float_format(lane)
+    let (_, _, top) = float_format(lane)
     let zero = word(mut e, 0)
     let one = word(mut e, 1)
     let two = word(mut e, 2)
@@ -535,8 +586,8 @@ pkg fn float_mul_add(
     let inf_opp = both(mut e, all_inf, opp_sign)
     let nan_or_iz = either(mut e, any_nan, inf_times_zero)
     let make_nan = either(mut e, nan_or_iz, inf_opp)
-    let inf = word(mut e, (2 * bias + 1) << p)
-    let quiet = word(mut e, ((2 * bias + 1) << p) | (1u64 << (p - 1)))
+    let inf = word(mut e, last_numeric(lane))
+    let quiet = word(mut e, lane_spec(lane).nan)
     let p_sign_top = scale_up(mut e, p_sign, top)
     let inf_val = either(mut e, p_sign_top, inf)
     let zero_sign = both(mut e, p_sign, fc.sign)
@@ -619,11 +670,11 @@ fn float_unary(
         )
         return Ok(())
     }
-    if lane == 35 {
-        let input = half_argument(mut b, mut out, x)
+    if narrow_lane(lane) {
+        let input = expanded_input(mut b, mut out, lane, x)
         let result = fresh(mut out.raw)
-        float_unary(mut b, mut out, arm, kind, 10, input, result)?
-        half_result(mut b, mut out, result, dst)
+        float_unary(mut b, mut out, arm, kind, compute_lane(lane), input, result)?
+        rounded_output(mut b, mut out, lane, result, dst)
         return Ok(())
     }
     let ty = float_type(lane)
@@ -728,14 +779,46 @@ fn half_conversion(
     )
 }
 
-fn half_argument(mut b: hcompiler.ir.Body, mut out: BodyOut, x: WordId) -> WordId {
+fn compute_lane(lane: u8) -> u8 {
+    if lane == 35 {
+        10
+    } else {
+        11
+    }
+}
+
+fn packed_resize(
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+    from: u8,
+    to: u8,
+    x: WordId,
+    dst: WordId,
+) {
+    let fail = propagate(b, mut out)
+    let mut e = Emit(insts: [], next: out.raw.fresh, fail: fail)
+    let parts = unpack_float(mut e, x, from)
+    pack_float(mut e, parts, to, dst)
+    out.raw.fresh = e.next
+    list.append(mut b.insts, e.insts)
+}
+
+fn expanded_input(mut b: hcompiler.ir.Body, mut out: BodyOut, lane: u8, x: WordId) -> WordId {
     let result = fresh(mut out.raw)
-    half_conversion(mut b, mut out, "expand_f16", x, result, 0xffffffff)
+    if lane == 35 {
+        half_conversion(mut b, mut out, "expand_f16", x, result, 0xffffffff)
+    } else {
+        packed_resize(mut b, mut out, lane, compute_lane(lane), x, result)
+    }
     result
 }
 
-fn half_result(mut b: hcompiler.ir.Body, mut out: BodyOut, x: WordId, dst: WordId) {
-    half_conversion(mut b, mut out, "round_f16", x, dst, 0xffff)
+fn rounded_output(mut b: hcompiler.ir.Body, mut out: BodyOut, lane: u8, x: WordId, dst: WordId) {
+    if lane == 35 {
+        half_conversion(mut b, mut out, "round_f16", x, dst, 0xffff)
+    } else {
+        packed_resize(mut b, mut out, compute_lane(lane), lane, x, dst)
+    }
 }
 
 fn packed_float_binary(
@@ -747,11 +830,12 @@ fn packed_float_binary(
     y: WordId,
     dst: WordId,
 ) {
-    if lane == 35 {
-        let left = half_argument(mut b, mut out, x)
-        let right = half_argument(mut b, mut out, y)
-        let result = float_step(mut b, mut out, "f32_\(name)", left, right)
-        half_result(mut b, mut out, result, dst)
+    if narrow_lane(lane) {
+        let left = expanded_input(mut b, mut out, lane, x)
+        let right = expanded_input(mut b, mut out, lane, y)
+        let ty = float_type(compute_lane(lane))
+        let result = float_step(mut b, mut out, "\(ty)_\(name)", left, right)
+        rounded_output(mut b, mut out, lane, result, dst)
     } else {
         machine_call(mut b, mut out, "\(float_type(lane))_\(name)", [x, y], dst)
     }
