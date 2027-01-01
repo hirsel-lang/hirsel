@@ -194,10 +194,13 @@ A file opened from such a view keeps `ReadPosixMetadata`, and `file.posix_metada
 then describes that open file, whatever its name says by then. Narrowing the directory
 afterwards doesn't change a file that is already open. Any other file answers `Denied`.
 
-A view with `ReadEffectiveUid` lets `dir.effective_uid` read the process's effective user ID,
-which a program compares with an entry's `uid`. No other directory grant has the right. It
-passes to directories opened below the view, `dir.restrict` keeps it only when listed, and a
-served directory or a directory in a test answers `Denied`.
+On a local directory with `ReadEffectiveUid`, `dir.effective_uid` returns the process's
+effective user ID for comparison with an entry's `uid`. On a served directory granted
+`ReadEffectiveUid` through `provide.dir_with_rights`, the provider supplies the ID.
+For example, `std.sim.fs.mount_with_rights` uses the simulated file system's effective
+user ID, configurable with `std.sim.fs.set_effective_uid`. The right passes to directories
+opened below the view, and `dir.restrict` keeps it only when listed. Without the right,
+including on an ordinary test directory, `dir.effective_uid` returns `Denied`.
 
 A view with `ReadVolume` lets `dir.volume` query the filesystem holding the directory for
 its total bytes, bytes available to the caller, and whether the mount is `read_only` or
