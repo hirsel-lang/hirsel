@@ -1958,6 +1958,40 @@ absent. The five `by_reason_kind` totals include `unclassified` for omitted
 classifications. They cover all decisions before the per-group display limit.
 If either profile lacks compiler remarks the comparison is unavailable.
 
+### Comparing two builds
+
+`hirsel prof remarks HEAD --since BASE` compares compiler decisions without
+running either program. On Linux, save each build in its own output directory.
+
+```sh
+mkdir -p before after
+hirsel build . --release --report-frames -o before/app
+# Edit the program, then rebuild with the same options.
+hirsel build . --release --report-frames -o after/app
+hirsel prof remarks after/.build-id/*/*.debug --since before/.build-id/*/*.debug
+```
+
+Give one detached debug file or one JSON array of native remarks per side.
+Use `prof diff` for two sampled captures. The comparison rejects captures and
+conflicting target architectures. An empty set means missing evidence. With
+`--json` this gives `status: "unavailable"` and null counts. Two nonempty sets
+with no changes give `status: "compared"` and `count: 0`.
+
+The comparison matches a definition, source position, inline path, kind and
+decision ID (or pass and reason when the ID is absent). Copies with the
+same outcome count once. A loop can go from `loops.lane_work` to
+`loops.vector_prefix` at the same position. That pair describes one
+vectorization decision. A transition from missed to applied is a gain and
+the reverse is a loss. Other changes include the size of a static copy,
+the compiler's reason and its pass facts. A site with conflicting outcomes
+can only match an equal outcome. Unmatched sites appear or disappear.
+Moving a loop to another line can cause both. A disappearance alone cannot
+prove that a check or copy went away.
+
+`--limit` caps displayed changes, with gains and losses first. The JSON
+counts and `by_kind` cover all changes. Each row has a `base` and a `head`,
+with null for an absent side. `actual_measured_cost` stays null throughout.
+
 ### Inlining by callee
 
 `hirsel prof inline FILE '*/mix'` shows where the compiler embedded `mix` and

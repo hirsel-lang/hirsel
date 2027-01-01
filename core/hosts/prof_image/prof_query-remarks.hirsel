@@ -1,0 +1,463 @@
+fn loop_vectorization(r: image.SourceRemark, d: image.RemarkDetails) -> bool {
+    r.line > 0
+        && r.col > 0
+        && r.kind == "direct_vectorize"
+        && d.pass == Some("loops")
+        && (
+            d.decision_id == Some("loops.lane_work") || d.decision_id == Some("loops.vector_prefix")
+        )
+}
+
+fn same_build_decision(
+    a: image.SourceRemark,
+    da: image.RemarkDetails,
+    b: image.SourceRemark,
+    db: image.RemarkDetails,
+) -> bool {
+    if a.line != b.line
+        || a.col != b.col
+        || a.kind != b.kind
+        || a.file != b.file
+        || a.def_path != b.def_path
+        || (string.is_empty(a.def_path) && a.instance != b.instance)
+        || da.inlined_at != db.inlined_at {
+        return false
+    }
+    if loop_vectorization(a, da) && loop_vectorization(b, db) {
+        return true
+    }
+    same_decision_key_details(da, db) && (a.kind != "direct_cost" || da.selected == db.selected)
+}
+
+fn comparison_sites(
+    mut source: Option[image.RemarkInput],
+    mut target: Option[String],
+    limit: u64,
+) -> Result[List[StaticSite], String] {
+    let mut index: List[StaticSite] = []
+    let mut incompatible: Option[String] = None
+    let _ = visit_static(
+        [],
+        mut source,
+        limit,
+        ComparisonQuery,
+        scoped fn(r: image.SourceRemark, d: image.RemarkDetails, span: std.json.Span) {
+            if let Some(t) = d.target {
+                if let Some(known) = target {
+                    if t != known && option.is_none(incompatible) {
+                        incompatible = Some(
+                            "incompatible compiler remark targets \(known) and \(t)",
+                        )
+                    }
+                } else {
+                    target = Some(clone(t))
+                }
+            }
+            let mut sum = 0u32
+            if string.is_empty(r.def_path) {
+                add_field_text(mut sum, r.instance)
+            } else {
+                add_field_text(mut sum, r.def_path)
+            }
+            if loop_vectorization(r, d) {
+                add_field_text(mut sum, r.kind)
+                add_field_text(mut sum, r.file)
+            } else {
+                sum = decision_sum_parts(sum, r.kind, r.file, d)
+            }
+            index_static_row(mut index, span, r, sum, true)
+        },
+    )?
+    if let Some(reason) = incompatible {
+        return Error("\(reason). Compare builds for the same architecture.")
+    }
+    sort_static_sites(mut index)
+    Ok(take index)
+}
+
+fn comparison_bucket(
+    mut source: Option[image.RemarkInput],
+    index: List[StaticSite],
+    mut at: u64,
+    key: (u32, u32, u32),
+) -> Result[List[StaticGroup], String] {
+    let start = at
+    while at < list.len(index) && index[at].key == key {
+        at += 1
+    }
+    if at == start {
+        return Ok([])
+    }
+    let grouped = group_static(
+        [],
+        mut source,
+        clone(list.slice(index, start, at)),
+        ComparisonQuery,
+        int.U64_MAX,
+    )?
+    let StaticResult(groups: take groups, ..) = take grouped
+    Ok(take groups)
+}
+
+fn same_build_key(a: StaticGroup, z: StaticGroup) -> bool {
+    same_build_decision(a.first, a.details, z.first, z.details)
+}
+
+fn matching_group(
+    a: StaticGroup,
+    before: List[StaticGroup],
+    after: List[StaticGroup],
+) -> Option[u64] {
+    let mut found: Option[u64] = None
+    let mut mixed = false
+    for i in 0u64 .. list.len(after) {
+        if same_build_key(a, after[i]) {
+            if a.first.outcome == after[i].first.outcome {
+                return Some(i)
+            }
+            mixed = option.is_some(found)
+            found = Some(i)
+        }
+    }
+    if mixed || option.is_none(found) {
+        return None
+    }
+    for other in before {
+        if a.first.outcome != other.first.outcome && same_build_key(a, other) {
+            return None
+        }
+    }
+    found
+}
+
+fn static_cost_changed(a: Option[image.CostDetails], z: Option[image.CostDetails]) -> bool {
+    match (a, z) {
+        (
+            Some(x),
+            Some(y),
+        ) => x.mechanism != y.mechanism
+            || x.opportunity != y.opportunity
+            || x.in_loop != y.in_loop
+            || x.copied_bytes != y.copied_bytes
+            || x.needed_bytes != y.needed_bytes
+            || x.requested_bytes != y.requested_bytes
+            || x.targets != y.targets
+            || x.callee != y.callee
+            || x.body != y.body,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+fn build_change(a: StaticGroup, z: StaticGroup) -> String {
+    if a.first.outcome == "missed" && z.first.outcome == "applied" {
+        return "gained"
+    }
+    if a.first.outcome == "applied" && z.first.outcome == "missed" {
+        return "lost"
+    }
+    if a.first.outcome != z.first.outcome
+        || a.details.decision_id != z.details.decision_id
+        || a.count != z.count
+        || a.details.selected != z.details.selected
+        || a.details.features != z.details.features
+        || decision_facts_changed(a.details, z.details)
+        || static_cost_changed(a.details.cost, z.details.cost) {
+        return "changed"
+    }
+    "unchanged"
+}
+
+type BuildChanges {
+    counts: Map[String, u64],
+    kinds: List[CostOutcome],
+    table: prof_export.Table[(String, DecisionChange)],
+}
+
+fn change_priority(label: String) -> u64 {
+    match label {
+        "gained" | "lost" => 0,
+        "changed" => 1,
+        _ => 2,
+    }
+}
+
+fn rank_build_changes(mut table: prof_export.Table[(String, DecisionChange)]) {
+    std.list.sort_stable(
+        mut table.rows,
+        fn(a: (String, DecisionChange), z: (String, DecisionChange)) -> Order {
+            std.order.then(
+                order.compare(change_priority(a.0), change_priority(z.0)),
+                order.compare(z.1.weight, a.1.weight),
+            )
+        },
+    )
+    list.truncate(mut table.rows, table.limit)
+}
+
+fn record_build_change(
+    mut changes: BuildChanges,
+    label: String,
+    take base: Option[Decision],
+    take head: Option[Decision],
+) {
+    let count = option.unwrap_or(option.copied(map.get(changes.counts, label)), 0u64)
+    map.insert(mut changes.counts, clone(label), count + 1)
+    if label == "unchanged" {
+        return
+    }
+    let mut weight = 0u64
+    if let Some(r) = view base {
+        weight = r.count
+    }
+    if let Some(r) = view head {
+        weight = std.order.max(weight, r.count)
+        push_cost_outcome(mut changes.kinds, r.kind, label, 0)
+    } else if let Some(r) = view base {
+        push_cost_outcome(mut changes.kinds, r.kind, label, 0)
+    }
+    let row = DecisionChange(base: take base, head: take head, weight: weight)
+    changes.table.total += 1
+    list.push(mut changes.table.rows, (clone(label), take row))
+    if list.len(changes.table.rows) >= int.saturating_mul(changes.table.limit, 2) {
+        rank_build_changes(mut changes.table)
+    }
+}
+
+pub fn compare_remarks(
+    take out: std.json.Builder,
+    take base: image.RemarkInput,
+    take head: image.RemarkInput,
+    spec: supervisor.QuerySpec,
+) -> Result[Answer, String] {
+    let mut left = Some(take base)
+    let mut right = Some(take head)
+    let mut target: Option[String] = None
+    let x = comparison_sites(mut left, mut target, spec.limit)?
+    let y = comparison_sites(mut right, mut target, spec.limit)?
+    let mut changes = BuildChanges(
+        counts: map.new(),
+        kinds: [],
+        table: prof_export.Table(rows: [], limit: spec.limit, total: 0),
+    )
+    let missing = if list.is_empty(x) && list.is_empty(y) {
+        "base and head"
+    } else if list.is_empty(x) {
+        "base"
+    } else if list.is_empty(y) {
+        "head"
+    } else {
+        ""
+    }
+    let mut i = 0u64
+    let mut j = 0u64
+    while string.is_empty(missing) && (i < list.len(x) || j < list.len(y)) {
+        let key = if j >= list.len(y)
+            || (i < list.len(x) && compare_site_key(x[i].key, y[j].key) == Less) {
+            x[i].key
+        } else {
+            y[j].key
+        }
+        let before = comparison_bucket(mut left, x, mut i, key)?
+        let after = comparison_bucket(mut right, y, mut j, key)?
+        let mut paired = list.filled(list.len(after), false)
+        for a in before {
+            if let Some(at) = matching_group(a, before, after) {
+                paired[at] = true
+                let z = view after[at]
+                let label = build_change(a, z)
+                if label == "unchanged" {
+                    record_build_change(mut changes, label, None, None)
+                } else {
+                    record_build_change(
+                        mut changes,
+                        label,
+                        Some(static_decision([], mut left, a)?),
+                        Some(static_decision([], mut right, z)?),
+                    )
+                }
+            } else {
+                record_build_change(
+                    mut changes,
+                    "disappeared",
+                    Some(static_decision([], mut left, a)?),
+                    None,
+                )
+            }
+        }
+        for at in 0u64 .. list.len(after) {
+            if !paired[at] {
+                record_build_change(
+                    mut changes,
+                    "appeared",
+                    None,
+                    Some(static_decision([], mut right, after[at])?),
+                )
+            }
+        }
+    }
+    rank_build_changes(mut changes.table)
+    sort_cost_outcomes(mut changes.kinds)
+    Ok(build_changes_answer(
+        take out,
+        take changes,
+        target,
+        missing,
+        spec.format == supervisor.TextReport,
+    ))
+}
+
+fn write_static_side(mut b: std.json.Builder, name: String, side: Option[Decision]) {
+    let Some(r) = view side else {
+        std.json.builder_field_null(mut b, name)
+        return
+    }
+    std.json.builder_field_object(mut b, name)
+    write_decision_fields(mut b, r)
+    std.json.builder_field_opt_str(mut b, "selected", r.details.selected)
+    std.json.builder_field_array(mut b, "features")
+    for feature in r.details.features {
+        std.json.builder_string(mut b, feature)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+}
+
+fn write_static_change(mut b: std.json.Builder, label: String, row: DecisionChange) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "change", label)
+    write_static_side(mut b, "base", row.base)
+    write_static_side(mut b, "head", row.head)
+    std.json.end_object(mut b)
+}
+
+fn build_side_text(side: Option[Decision]) -> String {
+    let Some(r) = view side else {
+        return "absent"
+    }
+    let mut text = clone(r.outcome)
+    if let Some(reason) = r.details.reason {
+        string.push(mut text, " \(reason)")
+    } else if let Some(choice) = r.details.selected && choice != r.outcome {
+        string.push(mut text, " \(choice)")
+    }
+    if r.count != 1 {
+        string.push(mut text, " ×\(r.count)")
+    }
+    if let Some(c) = r.details.cost {
+        if c.copied_bytes != image.NotReported {
+            string.push(mut text, " \(amount_text(c.copied_bytes, "unknown bytes")) copied")
+        }
+        if c.needed_bytes != image.NotReported {
+            string.push(mut text, " \(amount_text(c.needed_bytes, "unknown bytes")) needed")
+        }
+    }
+    take text
+}
+
+fn build_change_text(mut out: String, label: String, row: DecisionChange) {
+    let Some(r) = view row.head else {
+        if let Some(a) = view row.base {
+            string.push(
+                mut out, "  \(label)  \(position_text(a.file, a.line, a.col))  \(a.def_path)  \(a.kind)  \(build_side_text(row.base))\n",
+            )
+        }
+        return
+    }
+    let old = build_side_text(row.base)
+    let new = build_side_text(row.head)
+    string.push(
+        mut out, "  \(label)  \(position_text(r.file, r.line, r.col))  \(r.def_path)  \(r.kind)  ",
+    )
+    if old == new {
+        if let Some(a) = view row.base {
+            if let (
+                Some(x),
+                Some(y),
+            ) = (
+                a.details.decision_evidence,
+                r.details.decision_evidence,
+            ) && x != y && string.byte_len(x) + string.byte_len(y) <= 144 {
+                string.push(mut out, "\(new)  \(x) → \(y)\n")
+                return
+            }
+        }
+        string.push(mut out, "\(new) (evidence changed, see --json)\n")
+    } else {
+        string.push(mut out, "\(old) → \(new)\n")
+    }
+}
+
+fn build_changes_answer(
+    take out: std.json.Builder,
+    take changes: BuildChanges,
+    target: Option[String],
+    missing: String,
+    text: bool,
+) -> Answer {
+    let BuildChanges(counts: take counts, kinds: take kinds, table: take table) = take changes
+    let labels = ["gained", "lost", "changed", "appeared", "disappeared", "unchanged"]
+    let available = string.is_empty(missing)
+    let reason = "Missing compiler remarks in \(missing). Build both inputs with --report-frames."
+    if text {
+        if !available {
+            return answer("\(reason)\n")
+        }
+        let mut report = "Static compiler decisions"
+        for label in labels {
+            let n = option.unwrap_or(option.copied(map.get(counts, label)), 0u64)
+            string.push(mut report, " · \(n) \(label)")
+        }
+        string.push_char(mut report, '\n')
+        for (label, row) in table.rows {
+            build_change_text(mut report, label, row)
+        }
+        if prof_export.truncated(table) {
+            string.push(
+                mut report, "\(table.limit) of \(table.total) changes shown. Raise --limit for the rest.\n",
+            )
+        }
+        return answer(take report)
+    }
+    let mut b = take out
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "scope", "static")
+    std.json.builder_field_opt_str(mut b, "target", target)
+    if available {
+        std.json.builder_field_str(mut b, "status", "compared")
+        std.json.builder_key(mut b, "count")
+        prof_export.write_count(mut b, table.total)
+    } else {
+        std.json.builder_field_str(mut b, "status", "unavailable")
+        std.json.builder_field_str(mut b, "reason", reason)
+        std.json.builder_field_null(mut b, "count")
+    }
+    for label in labels {
+        std.json.builder_key(mut b, label)
+        if available {
+            prof_export.write_count(
+                mut b,
+                option.unwrap_or(option.copied(map.get(counts, label)), 0u64),
+            )
+        } else {
+            std.json.builder_null(mut b)
+        }
+    }
+    std.json.builder_field_array(mut b, "by_kind")
+    for group in kinds {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "kind", group.kind)
+        std.json.builder_field_str(mut b, "change", group.outcome)
+        std.json.builder_key(mut b, "count")
+        prof_export.write_count(mut b, group.expressions)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    prof_export.write_table_cap(mut b, table)
+    std.json.builder_field_array(mut b, "rows")
+    let mut gaps = Gaps(apart: true, at: [])
+    let _ = leave_gap(mut gaps, b)
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    answer_apart(take b, take gaps, [DecisionChanges(take table)])
+}

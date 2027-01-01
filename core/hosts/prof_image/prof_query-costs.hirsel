@@ -1300,7 +1300,7 @@ pub fn query_costs_static(
     filtered_static_costs(remarks, limit, "*")
 }
 
-type StaticQuery: key = CostQuery | CopyQuery | RemarkQuery
+type StaticQuery: key = CostQuery | CopyQuery | RemarkQuery | ComparisonQuery
 
 type StaticSite: plain {
     span: std.json.Span,
@@ -1445,29 +1445,37 @@ fn rank_static(mut groups: List[StaticGroup], costs: bool, limit: u64) {
     list.truncate(mut groups, limit)
 }
 
-fn group_static(
-    remarks: List[image.SourceRemark],
-    mut source: Option[image.RemarkInput],
-    take index: List[StaticSite],
-    costs: bool,
-    limit: u64,
-) -> Result[StaticResult, String] {
-    let mut sites = take index
+fn compare_site_key(a: (u32, u32, u32), b: (u32, u32, u32)) -> Order {
+    std.order.then(
+        order.compare(a.0, b.0),
+        std.order.then(order.compare(a.1, b.1), order.compare(a.2, b.2)),
+    )
+}
+
+fn sort_static_sites(mut sites: List[StaticSite]) {
     std.list.sort_stable(
         mut sites,
         fn(a: StaticSite, b: StaticSite) -> Order {
             std.order.then(
-                order.compare(a.key.0, b.key.0),
-                std.order.then(
-                    order.compare(a.key.1, b.key.1),
-                    std.order.then(
-                        order.compare(a.key.2, b.key.2),
-                        order.compare(a.span.start, b.span.start),
-                    ),
-                ),
+                compare_site_key(a.key, b.key),
+                order.compare(a.span.start, b.span.start),
             )
         },
     )
+}
+
+fn group_static(
+    remarks: List[image.SourceRemark],
+    mut source: Option[image.RemarkInput],
+    take index: List[StaticSite],
+    mode: StaticQuery,
+    limit: u64,
+) -> Result[StaticResult, String] {
+    let mut sites = take index
+    let costs = mode == CostQuery || mode == CopyQuery
+    if mode != ComparisonQuery {
+        sort_static_sites(mut sites)
+    }
     let mut result = StaticResult(groups: [], total: 0, duplicates: 0, outcomes: [])
     let mut begin = 0u64
     while begin < list.len(sites) {
@@ -1496,6 +1504,9 @@ fn group_static(
                     let other = image.validate_direct_remark(next)?
                     let same = if costs {
                         same_cost_in_static(first, details, next, other)
+                    } else if mode == ComparisonQuery {
+                        first.outcome == next.outcome
+                            && same_build_decision(first, details, next, other)
                     } else {
                         same_decision_static(first, details, next, other)
                     }
@@ -1543,7 +1554,9 @@ fn group_static(
         }
         begin = end
     }
-    rank_static(mut result.groups, costs, limit)
+    if mode != ComparisonQuery {
+        rank_static(mut result.groups, costs, limit)
+    }
     Ok(take result)
 }
 
@@ -1667,7 +1680,7 @@ fn static_costs_with(
             return Error(clone(e))
         }
     }
-    let result = group_static(remarks, mut source, take costs, true, limit)?
+    let result = group_static(remarks, mut source, take costs, mode, limit)?
     let mut rows: List[CostRow] = list.with_capacity(list.len(result.groups))
     for group in result.groups {
         let r = view group.first
@@ -2646,6 +2659,30 @@ fn rank_hprof_decisions(
     ))
 }
 
+fn static_decision(
+    remarks: List[image.SourceRemark],
+    mut source: Option[image.RemarkInput],
+    group: StaticGroup,
+) -> Result[Decision, String] {
+    let r = view group.first
+    let sites = static_sites(remarks, mut source, group)?
+    Ok(Decision(
+        def_path: clone(r.def_path),
+        instance: clone(r.instance),
+        owner: 0,
+        file: clone(r.file),
+        line: r.line,
+        col: r.col,
+        kind: clone(r.kind),
+        outcome: clone(r.outcome),
+        count: r.count,
+        details: clone(group.details),
+        sites: take sites,
+        samples: 0,
+        period: 0,
+    ))
+}
+
 fn static_misses(
     remarks: List[image.SourceRemark],
     mut source: Option[image.RemarkInput],
@@ -2653,29 +2690,10 @@ fn static_misses(
     available: bool,
     limit: u64,
 ) -> Result[Misses, String] {
-    let result = group_static(remarks, mut source, take index, false, limit)?
+    let result = group_static(remarks, mut source, take index, RemarkQuery, limit)?
     let mut rows: List[Decision] = list.with_capacity(list.len(result.groups))
     for group in result.groups {
-        let r = view group.first
-        let sites = static_sites(remarks, mut source, group)?
-        list.push(
-            mut rows,
-            Decision(
-                def_path: clone(r.def_path),
-                instance: clone(r.instance),
-                owner: 0,
-                file: clone(r.file),
-                line: r.line,
-                col: r.col,
-                kind: clone(r.kind),
-                outcome: clone(r.outcome),
-                count: r.count,
-                details: clone(group.details),
-                sites: take sites,
-                samples: 0,
-                period: 0,
-            ),
-        )
+        list.push(mut rows, static_decision(remarks, mut source, group)?)
     }
     Ok(Misses(
         available: available,
@@ -3432,9 +3450,8 @@ fn write_estimate(mut b: std.json.Builder, key: String, value: Option[image.Resi
     }
 }
 
-fn write_decision(mut b: std.json.Builder, r: Decision, path: String) {
+fn write_decision_fields(mut b: std.json.Builder, r: Decision) {
     let d = view r.details
-    std.json.begin_object(mut b)
     std.json.builder_field_str(mut b, "def_path", r.def_path)
     std.json.builder_field_str(mut b, "instance", r.instance)
     std.json.builder_field_str(mut b, "file", r.file)
@@ -3476,6 +3493,11 @@ fn write_decision(mut b: std.json.Builder, r: Decision, path: String) {
     }
     write_estimate(mut b, "estimated_upside", d.estimated_upside)
     std.json.builder_field_opt_str(mut b, "next_step", d.next_step)
+}
+
+fn write_decision(mut b: std.json.Builder, r: Decision, path: String) {
+    std.json.begin_object(mut b)
+    write_decision_fields(mut b, r)
     std.json.builder_field_str(mut b, "annotate_command", decision_command(path, r))
     std.json.builder_field_str(mut b, "description", decision_text(r))
     std.json.end_object(mut b)
