@@ -89,7 +89,7 @@ Run the CI laws in a fresh relative workspace from the checkout root.
 export HIRSEL="$kit/hirsel"
 mkdir -p target
 tools/hirsel-ci/build.sh workspace target/ci-laws
-"$HIRSEL" test target/ci-laws/ci --package-store core/vendor --all --grant Fs --frozen --rerun --no-cache-write -j 2 --test-timeout 300
+"$HIRSEL" test target/ci-laws/ci --package-store core/vendor --grant Fs --frozen -j 2 --test-timeout 300
 ```
 
 * Native commands and gates skip the retired trees that `verify-clean`

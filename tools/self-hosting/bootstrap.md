@@ -1,10 +1,11 @@
 # Compiler bootstrap
 
-`tools/compiler-bootstrap` runs `hirsel self-host bootstrap-driver` on the
-self-hosting seed that `find_hirsel_seed` selects, `HIRSEL_BIN` first.
+`hirsel self-host bootstrap-driver` runs the C1 -> C2 -> C3 compiler bootstrap on the
+self-hosting seed selected by `HIRSEL_BIN`.
 
 ```sh
-tools/compiler-bootstrap [--fresh] [--cache <path> [--key-file <path>]] \
+export HIRSEL_BIN=/path/to/seed
+"$HIRSEL_BIN" self-host bootstrap-driver [--cache <path> [--key-file <path>]] \
     [--compiler compiler] [--out <path>]
 ```
 
@@ -18,8 +19,8 @@ The bootstrap first links the x86-64 program shell from source. The seed and its
 registered shell build the compiler, which builds `hirsel-runtime-build`, and that
 builder emits the shell. The driver and every x86-64 program in a staged kit use
 this shell, so no byte of the seed's shell reaches the kit. The build cache holds
-the shell under the seed, its shell and the builder's sources. `--fresh` links it
-again and requires the same bytes.
+the shell under the seed, its shell and the builder's sources. The resulting image is
+bound to those inputs.
 
 C1 is built in process from the `--compiler` sources. The compiler that builds the
 shell's builder is C1 when the cache holds no fixed point for the seed's shell, whatever
@@ -37,19 +38,14 @@ established:
 | `reused` | The cache held the image. No comparison ran. | `digest`, `bytes`, `pack`, `elapsed_ms` |
 | `compared` | C1 -> C2 -> C3 ran now and C2 == C3. | `c2_eq_c3: true`, `cache`, `digest`, `c1_digest`, `c2_digest`, `c3_digest`, `bytes`, `pack`, `c1_ms`, `c2_ms`, `c3_ms`, `elapsed_ms` |
 
-Only `compared` is fresh fixed-point evidence. A `reused` receipt has no
-`c2_eq_c3` field. A run without `--fresh` reuses on a hit to stay fast.
-`--fresh` always compares. If the cache already held the key, the cached image
-must equal the fresh C3: `cache` is then `confirmed`, otherwise `stored`. A
-mismatch fails the run.
-
-`hirsel self-host stage` also accepts `--fresh`. Its receipt, like those of
-`stage-toolchain` and `stage-config-export`, reports `driver_fixpoint` as
+Only `compared` is fixed-point comparison evidence. A `reused` receipt has no
+`c2_eq_c3` field. The cache key binds the image to the seed, compiler and source inputs.
+`stage`, `stage-toolchain` and `stage-config-export` report `driver_fixpoint` as
 `reused` or `compared`.
 
-A stage run by the compiler it stages links the launcher in its own process. With
-`--fresh`, and when the compiler moved, a sealed builder made by the new fixed point
-links it instead. Both must produce the same bytes. The cache holds the launcher's object under
+A stage run by the compiler it stages links the launcher in its own process. When the
+compiler moved, a sealed builder made by the new fixed point links it instead. Both
+must produce the same bytes. The cache holds the launcher's object under
 the fixed point, the code that links it and its units, so a CLI built from these sources reuses
 what its builder linked and only binds it to the shell.
 
@@ -61,14 +57,13 @@ to any of these starts afresh. The object is the one a clean link writes, and a 
 missing or damaged only costs its bodies a compile. A sealed builder gets the pages on its
 standard input after the sources, announced by `--bodies=BYTES`, and returns the new ones behind
 the object. The kit being staged from says nothing about this: a stage looks for `--bodies=` in
-the checkout's `launcher_builder.hirsel` before it sends any. `--fresh` compiles every body and
-keeps the pages it makes. `--debug-info` neither reads nor keeps any.
+the checkout's `launcher_builder.hirsel` before it sends any. `--debug-info` neither reads nor keeps any.
 
 C2 builds the helpers, the workers and that builder at once, while C3 is still being
 built. `HIRSEL_MAX_JOBS` bounds how many run at a time. A stage reports nothing and
 stores no launcher or fixed point until C2 and C3 are the same bytes. Each image is cached under
-its compiler, its shell and its sources. With `--fresh` a stage builds every image, and one that
-differs from the cached image fails it.
+its compiler, its shell and its sources. A changed image is compared with the cached
+identity and the stage refuses a mismatch.
 
 ## Self-rebuild checks
 
@@ -79,9 +74,9 @@ starts from its own empty cache, and each command prints one JSON object.
   requires a `compared` bootstrap with C2 == C3, then a `reused` one on the unchanged
   sources. `c1_bytes` is the size of the compiler the seed built. A compiler that
   reads one of its own literals as one more must be refused, because its C3 differs.
-- `tools/compiler-cycle check-prefix KIT` stages `HEAD` with `--fresh` in a sandbox
-  that holds only the committed sources, an empty cache, the host's C library and
-  `KIT`. The rebuilt compiler must be the one in the `record.json` of `KIT`, and no
+- `tools/compiler-cycle check-prefix KIT` stages `HEAD` in a sandbox that holds only
+  the committed sources, the host's C library and `KIT`. The rebuilt compiler must be
+  the one in the `record.json` of `KIT`, and no
   committed source may change. A kit whose `hirsel` is a link to a path outside it
   must be refused.
 
@@ -108,8 +103,8 @@ requires the device receipt and its image digest. A QEMU receipt is execution ev
 the emulated target and is not a physical-device receipt.
 
 The first four scopes all use the existing `native-build-cache` key space. Do not add a
-second cache for target evidence or fixed points. A cache hit can make an ordinary build
-fast, while `--fresh` remains the explicit path when a new comparison is required.
+second cache for target evidence or fixed points. Cache hits remain scoped to their
+source and compiler identities.
 
 ## Kit of a commit
 
@@ -160,9 +155,6 @@ compiler links other shells once more, the stage is refused.
 The launcher shell and `hirsel` link glibc dynamically against the symbol versions of
 glibc 2.28 that the runtime builder carries, so the C library of the machine that stages
 them reaches neither. They run on glibc 2.28 or later.
-
-`tools/compiler-bootstrap --fresh` and `hirsel self-host stage --fresh` use none of
-these results and stay the evidence for a cold build.
 
 ## Programs of a kit
 
@@ -369,7 +361,7 @@ use Node with OpenSSL 3.5 and ML-DSA support. The last fixture also uses
 the system OpenSSL stateless TLS server for a cookie retry.
 
 ```sh
-target/kit/hirsel test --all tools/self-hosting
+target/kit/hirsel test tools/self-hosting
 for group in X25519MLKEM768 X25519; do
     HIRSEL_TEST_GROUP=$group node tools/self-hosting/dist-install.test.mjs target/kit/hirsel --https
 done
