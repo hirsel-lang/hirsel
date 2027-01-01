@@ -500,6 +500,50 @@ fn bilateral_float_input(a: &mut [f32], n: usize) {
     }
 }
 
+fn finite_half(a: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        if (a[i] & 32767) > 31743 {
+            a[i] = 0;
+        }
+    }
+}
+
+fn finite_bfloat(a: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        if (a[i] & 32767) > 32639 {
+            a[i] = 0;
+        }
+    }
+}
+
+fn finite_tiny(a: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        if (a[i] & 127) > 126 {
+            a[i] = 0;
+        }
+    }
+}
+
+fn finite_tiny_unsigned_zero(a: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        if a[i] == 128 {
+            a[i] = 0;
+        }
+    }
+}
+
+fn signed_reals(a: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        a[i] = (a[i] - 32768.0f32) / 1.0f32;
+    }
+}
+
+fn small_reals(a: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        a[i] = (a[i] - 32768.0f32) / 128.0f32;
+    }
+}
+
 fn nearly_disjoint(a: &mut [u16], n: usize) {
     for i in 0usize..n {
         let x = (4 * i) as u16;
@@ -11361,6 +11405,692 @@ fn distance_float(a: &[u32], d: &mut [f32], n: usize) {
     }
 }
 
+fn transpose_wide_pixels(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        for j in 0usize..8 {
+            for c in 0usize..3 {
+                d[(i * 8 + j) * 3 + c] = a[(j * n + i) * 3 + c];
+            }
+        }
+    }
+}
+
+fn reverse_rows(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        for col in 0usize..64 {
+            d[i * 64 + col] = a[(n - 1 - i) * 64 + col];
+        }
+    }
+}
+
+fn locations(a: &[u8], d: &mut [u32], n: usize) {
+    let mut used = 0usize;
+    for i in 0usize..n {
+        if a[i] != 0 {
+            d[used * 2] = as_word(i % 64);
+            d[used * 2 + 1] = as_word(i / 64);
+            used += 1;
+        }
+    }
+    d[n * 2] = as_word(used);
+}
+
+fn occupied_1(a: &[u8], d: &mut [u32], n: usize) {
+    let mut total = 0u32;
+    for i in 0usize..n {
+        let x = a[i];
+        total += u8::count_ones(x);
+    }
+    d[0] = total;
+}
+
+fn occupied_2(a: &[u8], d: &mut [u32], n: usize) {
+    let mut total = 0u32;
+    for i in 0usize..n {
+        let x = a[i];
+        let pairs = x | (x >> 1);
+        total += u8::count_ones(pairs & 85);
+    }
+    d[0] = total;
+}
+
+fn occupied_4(a: &[u8], d: &mut [u32], n: usize) {
+    let mut total = 0u32;
+    for i in 0usize..n {
+        let x = a[i];
+        let pairs = x | (x >> 1);
+        total += u8::count_ones((pairs | (pairs >> 2)) & 17);
+    }
+    d[0] = total;
+}
+
+fn different_2(a: &[u8], d: &mut [u32], n: usize) {
+    let mut total = 0u32;
+    for i in 0usize..n {
+        let x = a[i] ^ a[n + i];
+        let pairs = x | (x >> 1);
+        total += u8::count_ones(pairs & 85);
+    }
+    d[0] = total;
+}
+
+fn different_4(a: &[u8], d: &mut [u32], n: usize) {
+    let mut total = 0u32;
+    for i in 0usize..n {
+        let x = a[i] ^ a[n + i];
+        let pairs = x | (x >> 1);
+        total += u8::count_ones((pairs | (pairs >> 2)) & 17);
+    }
+    d[0] = total;
+}
+
+fn byte_cube(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = u32::from(a[i]);
+        d[i] = clip(x * x * x);
+    }
+}
+
+fn positive_part(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let v = a[i] - 32768.0f32;
+        d[i] = if v < 0.0f32 { 0.0f32 } else { v };
+    }
+}
+
+fn math_exp(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = f64::from(a[i]) / 8192.0f64 - 4.0f64;
+        d[i] = to_single(f64::exp(x));
+    }
+}
+
+fn math_ln(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = f64::from(a[i]) / 8192.0f64 + 1.0f64;
+        d[i] = to_single(f64::ln(x));
+    }
+}
+
+fn math_sin(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = f64::from(a[i]) / 8192.0f64 - 4.0f64;
+        d[i] = to_single(f64::sin(x));
+    }
+}
+
+fn math_cos(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = f64::from(a[i]) / 8192.0f64 - 4.0f64;
+        d[i] = to_single(f64::cos(x));
+    }
+}
+
+fn math_tanh(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = f64::from(a[i]) / 8192.0f64 - 4.0f64;
+        d[i] = to_single(f64::tanh(x));
+    }
+}
+
+fn rotate_pair(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = a[i] * 0.8f32 + a[n + i] * 0.6f32;
+        let y = a[n + i] * 0.8f32 - a[i] * 0.6f32;
+        d[i] = x;
+        d[n + i] = y;
+    }
+}
+
+fn rotate_norms(a: &[f32], d: &mut [f32], n: usize) {
+    let mut xx = 0.0f64;
+    let mut yy = 0.0f64;
+    for i in 0usize..n {
+        let x = a[i] * 0.8f32 + a[n + i] * 0.6f32;
+        let y = a[n + i] * 0.8f32 - a[i] * 0.6f32;
+        d[i] = x;
+        d[n + i] = y;
+        xx += f64::from(x) * f64::from(x);
+        yy += f64::from(y) * f64::from(y);
+    }
+    d[2 * n] = to_single(xx);
+    d[2 * n + 1] = to_single(yy);
+}
+
+fn dot_double(a: &[f32], d: &mut [f32], n: usize) {
+    let mut sum = 0.0f64;
+    for i in 0usize..n {
+        sum += f64::from(a[i]) * f64::from(a[n + i]);
+    }
+    d[0] = to_single(sum);
+}
+
+fn matrix_inverse_two(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = a[i * 4] + 65536.0f32;
+        let y = a[i * 4 + 1];
+        let z = a[i * 4 + 2];
+        let w = a[i * 4 + 3] + 65536.0f32;
+        let determinant = f64::from(x) * f64::from(w) - f64::from(y) * f64::from(z);
+        let scale = to_single(1.0f64 / determinant);
+        d[i * 4] = scale * w;
+        d[i * 4 + 1] = -scale * y;
+        d[i * 4 + 2] = -scale * z;
+        d[i * 4 + 3] = scale * x;
+    }
+}
+
+fn widen_real_8(a: &[u8], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = real(u32::from(a[i]));
+    }
+}
+
+fn rounded_8(a: &[f32], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = rounded(a[i] / 128.0f32);
+    }
+}
+
+fn widen_real_16(a: &[u16], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = real(u32::from(a[i]));
+    }
+}
+
+fn rounded_16(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = word16(integer(f32::round_ties_even(a[i] * 0.75f32)));
+    }
+}
+
+fn add_bias(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i] + a[n + i % 3];
+    }
+}
+
+fn encode_half(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let bits = f32::to_bits(a[i]);
+        let sign = (bits >> 16) & 32768;
+        let mag = bits & 0x7fffffff;
+        let mut result_bits: u32;
+        if mag < 947912704 {
+            let unit = f32::from_bits(mag) * 16777216.0f32;
+            result_bits = positive(integer(f32::round_ties_even(unit)));
+        } else {
+            result_bits = ((mag + 4095 + ((mag >> 13) & 1)) >> 13) - 114688;
+            if result_bits > 31743 {
+                result_bits = 31743;
+            }
+        }
+        d[i] = as16(sign | result_bits);
+    }
+}
+
+fn decode_half(a: &[u16], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let bits = u32::from(a[i]);
+        let mag = bits & 32767;
+        let sign = (bits & 32768) << 16;
+        let value: u32;
+        if mag < 1024 {
+            value = f32::to_bits(real(mag) / 16777216.0f32);
+        } else {
+            value = (mag << 13) + 939524096;
+        }
+        d[i] = f32::from_bits(sign | value);
+    }
+}
+
+fn encode_bfloat(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let bits = f32::to_bits(a[i]);
+        d[i] = as16((bits + 32767 + ((bits >> 16) & 1)) >> 16);
+    }
+}
+
+fn decode_bfloat(a: &[u16], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = bf(a[i]);
+    }
+}
+
+fn encode_tiny(a: &[f32], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let bits = f32::to_bits(a[i]);
+        let sign = (bits >> 24) & 128;
+        let mag = bits & 0x7fffffff;
+        let mut result_bits: u32;
+        if mag < 1015021568 {
+            let unit = f32::from_bits(mag) * 512.0f32;
+            result_bits = positive(integer(f32::round_ties_even(unit)));
+        } else {
+            result_bits = ((mag + 524287 + ((mag >> 20) & 1)) >> 20) - 960;
+            if result_bits > 126 {
+                result_bits = 126;
+            }
+        }
+        d[i] = as8(sign | result_bits);
+    }
+}
+
+fn decode_tiny(a: &[u8], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let bits = u32::from(a[i]);
+        let mag = bits & 127;
+        let sign = (bits & 128) << 24;
+        let value: u32;
+        if mag < 8 {
+            value = f32::to_bits(real(mag) / 512.0f32);
+        } else {
+            value = (mag << 20) + 1006632960;
+        }
+        d[i] = f32::from_bits(sign | value);
+    }
+}
+
+fn encode_tiny_unsigned_zero(a: &[f32], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let bits = f32::to_bits(a[i]);
+        let sign = (bits >> 24) & 128;
+        let mag = bits & 0x7fffffff;
+        let mut result_bits: u32;
+        if mag < 1006632960 {
+            let unit = f32::from_bits(mag) * 1024.0f32;
+            result_bits = positive(integer(f32::round_ties_even(unit)));
+        } else {
+            result_bits = ((mag + 524287 + ((mag >> 20) & 1)) >> 20) - 952;
+            if result_bits > 127 {
+                result_bits = 127;
+            }
+        }
+        d[i] = if result_bits == 0 {
+            0
+        } else {
+            as8(sign | result_bits)
+        };
+    }
+}
+
+fn decode_tiny_unsigned_zero(a: &[u8], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let bits = u32::from(a[i]);
+        let mag = bits & 127;
+        let sign = (bits & 128) << 24;
+        let value: u32;
+        if mag < 8 {
+            value = f32::to_bits(real(mag) / 1024.0f32);
+        } else {
+            value = (mag << 20) + 998244352;
+        }
+        d[i] = f32::from_bits(sign | value);
+    }
+}
+
+fn dot_u8(a: &[u8], d: &mut [u64], n: usize) {
+    let mut sum = 0u64;
+    for i in 0usize..n {
+        sum += long32(u32::from(a[i]) * u32::from(a[n + i]));
+    }
+    d[0] = sum;
+}
+
+fn dot_u16(a: &[u16], d: &mut [u64], n: usize) {
+    let mut sum = 0u64;
+    for i in 0usize..n {
+        sum += long32(u32::from(a[i]) * u32::from(a[n + i]));
+    }
+    d[0] = sum;
+}
+
+fn points_diag(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = a[2 * i];
+        let y = a[2 * i + 1];
+        d[2 * i] = x * 0.75f32 + 2.0f32;
+        d[2 * i + 1] = y * 0.625f32 + 3.0f32;
+    }
+}
+
+fn points_full(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = a[2 * i];
+        let y = a[2 * i + 1];
+        d[2 * i] = x * 0.75f32 + y * 0.25f32 + 2.0f32;
+        d[2 * i + 1] = y * 0.625f32 + x * 0.125f32 + 3.0f32;
+    }
+}
+
+fn points_perspective(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = a[2 * i];
+        let y = a[2 * i + 1];
+        let inv = 1.0f32 / (x * 0.001f32 + y * 0.002f32 + 1.0f32);
+        d[2 * i] = (x * 0.75f32 + y * 0.25f32 + 2.0f32) * inv;
+        d[2 * i + 1] = (y * 0.625f32 + x * 0.125f32 + 3.0f32) * inv;
+    }
+}
+
+fn matrix_real(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        for col in 0usize..16 {
+            let mut total = 0.0f64;
+            for j in 0usize..31 {
+                let x = 31 * i + j;
+                let y = 31 * n + 16 * j + col;
+                let left = f64::from(a[x]);
+                let right = f64::from(a[y]);
+                total += left * right;
+            }
+            d[i * 16 + col] = to_single(total);
+        }
+    }
+}
+
+fn matrix_complex(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        for col in 0usize..16 {
+            let mut total = 0.0f64;
+            let mut imag = 0.0f64;
+            for j in 0usize..31 {
+                let x = (31 * i + j) * 2;
+                let y = (31 * n + 16 * j + col) * 2;
+                let left = f64::from(a[x]);
+                let right = f64::from(a[y]);
+                let li = f64::from(a[x + 1]);
+                let ri = f64::from(a[y + 1]);
+                total += left * right - li * ri;
+                imag += left * ri + li * right;
+            }
+            d[i * 32 + col * 2] = to_single(total);
+            d[i * 32 + col * 2 + 1] = to_single(imag);
+        }
+    }
+}
+
+fn gram_rows(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        for col in i..n {
+            let mut total = 0.0f64;
+            for j in 0usize..n {
+                total += f64::from(a[i * 32 + j]) * f64::from(a[col * 32 + j]);
+            }
+            let result_value = to_single(total);
+            d[i * n + col] = result_value;
+            d[col * n + i] = result_value;
+        }
+    }
+}
+
+fn gram_columns(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        for col in i..n {
+            let mut total = 0.0f64;
+            for j in 0usize..n {
+                total += f64::from(a[j * 32 + i]) * f64::from(a[j * 32 + col]);
+            }
+            let result_value = to_single(total);
+            d[i * n + col] = result_value;
+            d[col * n + i] = result_value;
+        }
+    }
+}
+
+fn quadratic_distance(a: &[f32], d: &mut [f32], n: usize) {
+    let mut total = 0.0f64;
+    for i in 0usize..n {
+        let mut product = 0.0f64;
+        for j in 0usize..n {
+            let delta = f64::from(a[j] - a[n + j]);
+            product += delta * f64::from(a[2 * n + i * n + j]);
+        }
+        total += product * f64::from(a[i] - a[n + i]);
+    }
+    d[0] = to_single(total);
+}
+
+fn map_planes_rounded(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let x = positive(integer(f32::round_ties_even(a[i] * 0.015625f32)));
+        let y = positive(integer(f32::round_ties_even(a[n + i] * 0.015625f32)));
+        d[2 * i] = as16(x);
+        d[2 * i + 1] = as16(y);
+    }
+}
+
+fn map_planes_fixed(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let x = positive(integer(f32::round_ties_even(a[i] * 0.5f32)));
+        let y = positive(integer(f32::round_ties_even(a[n + i] * 0.5f32)));
+        d[2 * i] = as16(x >> 5);
+        d[2 * i + 1] = as16(y >> 5);
+        d[2 * n + i] = as16((x & 31) | ((y & 31) << 5));
+    }
+}
+
+fn map_pairs_rounded(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let x = positive(integer(f32::round_ties_even(a[2 * i] * 0.015625f32)));
+        let y = positive(integer(f32::round_ties_even(a[2 * i + 1] * 0.015625f32)));
+        d[2 * i] = as16(x);
+        d[2 * i + 1] = as16(y);
+    }
+}
+
+fn map_pairs_fixed(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let x = positive(integer(f32::round_ties_even(a[2 * i] * 0.5f32)));
+        let y = positive(integer(f32::round_ties_even(a[2 * i + 1] * 0.5f32)));
+        d[2 * i] = as16(x >> 5);
+        d[2 * i + 1] = as16(y >> 5);
+        d[2 * n + i] = as16((x & 31) | ((y & 31) << 5));
+    }
+}
+
+fn restore_map_planes(a: &[u16], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let alpha = u32::from(a[2 * n + i]);
+        d[i] = real(u32::from(a[2 * i])) + real(alpha & 31) * 0.03125f32;
+        d[n + i] = real(u32::from(a[2 * i + 1])) + real((alpha >> 5) & 31) * 0.03125f32;
+    }
+}
+
+fn restore_map_pairs(a: &[u16], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let alpha = u32::from(a[2 * n + i]);
+        d[2 * i] = real(u32::from(a[2 * i])) + real(alpha & 31) * 0.03125f32;
+        d[2 * i + 1] = real(u32::from(a[2 * i + 1])) + real((alpha >> 5) & 31) * 0.03125f32;
+    }
+}
+
+fn project_affine_round(a: &[u32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let x = (a[i] + 50368) >> 10;
+        let y = (a[n + i] + 10336) >> 10;
+        d[i * 2] = as16(x);
+        d[i * 2 + 1] = as16(y);
+    }
+}
+
+fn project_affine_grid(a: &[u32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let x = (a[i] + 50368) >> 5;
+        let y = (a[n + i] + 10336) >> 5;
+        d[i * 2] = as16(x >> 5);
+        d[i * 2 + 1] = as16(y >> 5);
+        d[2 * n + i] = as16((x & 31) | ((y & 31) << 5));
+    }
+}
+
+fn project_rational_round(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let column = f64::from(real(as_word(i)));
+        let w = 1.0f64 / (1.0f64 + 0.0009765625f64 * column);
+        let x = positive(integer(to_single(f64::round_ties_even(
+            (f64::from(a[0]) + 0.5f64 * column) * w,
+        ))));
+        let y = positive(integer(to_single(f64::round_ties_even(
+            (f64::from(a[1]) + 0.75f64 * column) * w,
+        ))));
+        d[i * 2] = as16(x);
+        d[i * 2 + 1] = as16(y);
+    }
+}
+
+fn project_rational_grid(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let column = f64::from(real(as_word(i)));
+        let w = 32.0f64 / (1.0f64 + 0.0009765625f64 * column);
+        let x = positive(integer(to_single(f64::round_ties_even(
+            (f64::from(a[0]) + 0.5f64 * column) * w,
+        ))));
+        let y = positive(integer(to_single(f64::round_ties_even(
+            (f64::from(a[1]) + 0.75f64 * column) * w,
+        ))));
+        d[i * 2] = as16(x >> 5);
+        d[i * 2 + 1] = as16(y >> 5);
+        d[2 * n + i] = as16((x & 31) | ((y & 31) << 5));
+    }
+}
+
+fn distortion(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let x = f64::from(a[i]) / 32768.0f64 - 1.0f64;
+        let y = f64::from(a[n + i]) / 32768.0f64 - 1.0f64;
+        let r = x * x + y * y;
+        let radial =
+            (1.0f64 + r * (0.25f64 + r * (0.125f64 + r * 0.0625f64))) / (1.0f64 + r * 0.03125f64);
+        let u = x * radial + x * y * 0.02f64 + (r + 2.0f64 * x * x) * 0.005f64;
+        let v = y * radial + x * y * 0.01f64 + (r + 2.0f64 * y * y) * 0.01f64;
+        d[i * 2] = to_single(320.0f64 + 200.0f64 * u);
+        d[i * 2 + 1] = to_single(240.0f64 + 200.0f64 * v);
+    }
+}
+
+fn sample_column_2(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i] * (0.75f32) + a[1 * n + i] * (0.25f32);
+    }
+}
+
+fn sample_grid_2(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let base = index32(positive(integer(a[4096 + i]))) % 3584;
+        d[i] = a[base] * (0.5625f32)
+            + a[base + 1] * (0.1875f32)
+            + a[base + 64] * (0.1875f32)
+            + a[base + 65] * (0.0625f32);
+    }
+}
+
+fn sample_column_4(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i] * (-0.09375f32)
+            + a[1 * n + i] * (0.59375f32)
+            + a[2 * n + i] * (0.59375f32)
+            + a[3 * n + i] * (-0.09375f32);
+    }
+}
+
+fn sample_column_8(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i] * (-0.012630151512143304f32)
+            + a[1 * n + i] * (0.059764090827869085f32)
+            + a[2 * n + i] * (-0.16601136341074746f32)
+            + a[3 * n + i] * (0.6188774240950218f32)
+            + a[4 * n + i] * (0.6188774240950218f32)
+            + a[5 * n + i] * (-0.16601136341074746f32)
+            + a[6 * n + i] * (0.059764090827869085f32)
+            + a[7 * n + i] * (-0.012630151512143304f32);
+    }
+}
+
+fn sample_grid_8(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let base = index32(positive(integer(a[4096 + i]))) % 3584;
+        d[i] = a[base] * (0.0001595207272196958f32)
+            + a[base + 1] * (-0.0007548295221414805f32)
+            + a[base + 2] * (0.0020967486726152238f32)
+            + a[base + 3] * (-0.007816515633765092f32)
+            + a[base + 4] * (-0.007816515633765092f32)
+            + a[base + 5] * (0.0020967486726152238f32)
+            + a[base + 6] * (-0.0007548295221414805f32)
+            + a[base + 7] * (0.0001595207272196958f32)
+            + a[base + 64] * (-0.0007548295221414805f32)
+            + a[base + 65] * (0.003571746552481786f32)
+            + a[base + 66] * (-0.009921518201338294f32)
+            + a[base + 67] * (0.03698664658493254f32)
+            + a[base + 68] * (0.03698664658493254f32)
+            + a[base + 69] * (-0.009921518201338294f32)
+            + a[base + 70] * (0.003571746552481786f32)
+            + a[base + 71] * (-0.0007548295221414805f32)
+            + a[base + 128] * (0.0020967486726152238f32)
+            + a[base + 129] * (-0.009921518201338294f32)
+            + a[base + 130] * (0.02755977278149526f32)
+            + a[base + 131] * (-0.10274068495814594f32)
+            + a[base + 132] * (-0.10274068495814594f32)
+            + a[base + 133] * (0.02755977278149526f32)
+            + a[base + 134] * (-0.009921518201338294f32)
+            + a[base + 135] * (0.0020967486726152238f32)
+            + a[base + 192] * (-0.007816515633765092f32)
+            + a[base + 193] * (0.03698664658493254f32)
+            + a[base + 194] * (-0.10274068495814594f32)
+            + a[base + 195] * (0.38300926605448943f32)
+            + a[base + 196] * (0.38300926605448943f32)
+            + a[base + 197] * (-0.10274068495814594f32)
+            + a[base + 198] * (0.03698664658493254f32)
+            + a[base + 199] * (-0.007816515633765092f32)
+            + a[base + 256] * (-0.007816515633765092f32)
+            + a[base + 257] * (0.03698664658493254f32)
+            + a[base + 258] * (-0.10274068495814594f32)
+            + a[base + 259] * (0.38300926605448943f32)
+            + a[base + 260] * (0.38300926605448943f32)
+            + a[base + 261] * (-0.10274068495814594f32)
+            + a[base + 262] * (0.03698664658493254f32)
+            + a[base + 263] * (-0.007816515633765092f32)
+            + a[base + 320] * (0.0020967486726152238f32)
+            + a[base + 321] * (-0.009921518201338294f32)
+            + a[base + 322] * (0.02755977278149526f32)
+            + a[base + 323] * (-0.10274068495814594f32)
+            + a[base + 324] * (-0.10274068495814594f32)
+            + a[base + 325] * (0.02755977278149526f32)
+            + a[base + 326] * (-0.009921518201338294f32)
+            + a[base + 327] * (0.0020967486726152238f32)
+            + a[base + 384] * (-0.0007548295221414805f32)
+            + a[base + 385] * (0.003571746552481786f32)
+            + a[base + 386] * (-0.009921518201338294f32)
+            + a[base + 387] * (0.03698664658493254f32)
+            + a[base + 388] * (0.03698664658493254f32)
+            + a[base + 389] * (-0.009921518201338294f32)
+            + a[base + 390] * (0.003571746552481786f32)
+            + a[base + 391] * (-0.0007548295221414805f32)
+            + a[base + 448] * (0.0001595207272196958f32)
+            + a[base + 449] * (-0.0007548295221414805f32)
+            + a[base + 450] * (0.0020967486726152238f32)
+            + a[base + 451] * (-0.007816515633765092f32)
+            + a[base + 452] * (-0.007816515633765092f32)
+            + a[base + 453] * (0.0020967486726152238f32)
+            + a[base + 454] * (-0.0007548295221414805f32)
+            + a[base + 455] * (0.0001595207272196958f32);
+    }
+}
+
+fn sample_row_float(a: &[f32], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        let base = index32(positive(integer(a[256 + i]))) % 255;
+        d[i] = a[base] * 0.75f32 + a[base + 1] * 0.25f32;
+    }
+}
+
+fn sample_row_byte(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let base = index8(a[256 + i]) % 255;
+        d[i] = u32::from(a[base]) * 1536 + u32::from(a[base + 1]) * 512;
+    }
+}
+
 trait Digest {
     fn digest(self) -> u64;
     fn value(x: u64) -> Self;
@@ -11460,7 +12190,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let arg = args.next().unwrap();
     if arg == "list" {
-        print!("sample2_u8\t1260\nbox2_u8\t348\nsample4_u8\t1285\nbox4_u8\t60\ncenter_four_u8\t322\nthree_of_4_u8\t537\nthree_of_8_u8\t567\nquarter_three_of_four_u8\t112\nhalf_three_of_four_u8\t109\nbox_three_of_eight_h2_u8\t118\nbox_three_of_eight_h3_u8\t82\npair_u8\t711\nlinear2_u8\t450\nbilinear2_u8\t106\nrepeat2_u8\t813\nnearest_u8\t779\nlinear_cols_u8\t301\nsample2_uv_u8\t77\nbox2_uv_u8\t220\nbox4_uv_u8\t44\nsample6_uv_u8\t723\nbox6_uv_u8\t219\npair_uv_u8\t437\nlinear2_uv_u8\t222\nbilinear2_uv_u8\t54\nrepeat2_uv_u8\t434\nnearest_uv_u8\t389\nlinear_cols_uv_u8\t159\nsample2_argb_u8\t433\nbox2_argb_u8\t118\nbox4_argb_u8\t24\nsample6_argb_u8\t425\nbox6_argb_u8\t120\nrepeat2_argb_u8\t224\nnearest_argb_u8\t281\nlinear_cols_argb_u8\t106\nvertical_mean_u8\t742\nvertical_mix_u8\t587\naccumulate_u8\t1107\nsample2_u16\t1327\nbox2_u16\t383\nsample4_u16\t1301\nbox4_u16\t89\ncenter_four_u16\t323\nthree_of_4_u16\t552\nthree_of_8_u16\t525\nquarter_three_of_four_u16\t122\nhalf_three_of_four_u16\t85\nbox_three_of_eight_h2_u16\t118\nbox_three_of_eight_h3_u16\t87\npair_u16\t1215\nlinear2_u16\t631\nbilinear2_u16\t153\nrepeat2_u16\t1431\nnearest_u16\t1038\nlinear_cols_u16\t413\nbox2_uv_u16\t382\nbox4_uv_u16\t76\nbox6_uv_u16\t408\npair_uv_u16\t715\nlinear2_uv_u16\t341\nbilinear2_uv_u16\t82\nvertical_mean_u16\t1183\nvertical_mix_u16\t911\naccumulate_u16\t1918\ncolumns_5_u8\t699\ncolumns_varying_u8\t138\ncolumns_3_u8\t780\ncolumns_4_u8\t854\ncolumns_wide_u8\t170\ncolumns_5_u16\t698\ncolumns_varying_u16\t137\ncolumns_wide_u16\t137\ncolumns_varying_uv_u8\t103\ncolumns_3_uv_u8\t381\ncolumns_varying_uv_u16\t103\nsum_tall_rows\t69\ntranspose_8_u8\t382\ntranspose_16_u8\t167\ntranspose_uv_8_u8\t329\ntranspose_uv_16_u8\t137\ntranspose_8_u16\t389\ntranspose_4_u32\t1539\ntranspose_7_u32\t983\ntranspose_rgb_7_u8\t121\nmean_merge_uv_1\t490\nmean_merge_uv_2\t307\nreduce_depth_1\t856\nreduce_depth_2\t627\nexpand_bgr\t709\nexpand_rgb\t666\nalpha_first\t714\nswap_rgb\t933\ndrop_alpha\t960\nreverse_drop_alpha\t934\ngray_to_bgra\t708\nswap_uv\t1107\ncopy_alpha\t2048\nextract_alpha\t1915\nset_alpha\t1947\nextract_luma\t1930\neven_bytes\t1983\nodd_bytes\t1897\nshuffle_4\t435\nshuffle_8\t219\nunpack_565\t415\npack_565\t826\ndither_565\t313\nunpack_1555\t386\npack_1555\t647\nunpack_4444\t435\npack_4444\t674\nexpand_channels\t555\nreduce_channels\t696\nunpack_1010102\t716\npack_1010102\t448\nexpand_channels_swap\t518\nreduce_channels_swap\t698\nunpack_1010102_swap\t715\npack_1010102_swap\t448\nswap_10bit\t854\nsplit_uv\t672\nmerge_uv\t1100\nsplit_rgb\t478\nmerge_rgb\t264\nsplit_argb\t299\nmerge_argb\t165\nsplit_xrgb\t470\nmerge_xrgb\t214\nsplit_high10\t759\nmerge_high10\t761\nmerge_xr64\t392\nmerge_ar64\t323\nmerge_xrgb16to8\t379\nmerge_argb16to8\t287\nmerge_xr30\t429\ncopy_u8\t25188\ndetile_u8\t1370\ncopy_u16\t16734\ndetile_u16\t1368\nmirror_1_u8\t1503\nmirror_1_u16\t1441\nmirror_2_u8\t656\nmirror_4_u8\t484\nmirror_3_u8\t506\nreverse_split\t672\ndetile_split\t336\ndetile_interleave\t126\nunpack_tile\t54\nfill_u8\t24931\nfill_u32\t9773\nmultiply_low\t16288\nmultiply_high\t1426\nclamp_depth\t940\nhigh_byte\t2053\nreplicate_10\t1247\nvideo_range\t1160\nor_pixel\t6533\ninterleave_yuy2\t197\nchroma_yuy2\t670\nchroma_yuy2_mean\t477\nchroma_pairs\t497\ninterleave_uyvy\t219\nchroma_uyvy\t668\nchroma_uyvy_mean\t499\nchroma_box_uv\t355\nchroma_box_vu\t349\nexpand_chroma\t338\nargb_to_y\t677\nargb_to_uv\t162\nargb_to_uv444\t373\nrgb_to_y\t556\nrgb_to_uv\t147\nrgb_to_uv444\t359\nrgb565_to_y\t335\nrgb565_to_uv\t88\nargb1555_to_y\t323\nargb1555_to_uv\t87\nargb4444_to_y\t355\nargb4444_to_uv\t96\ni444_to_argb\t111\ni444_to_rgb24\t110\ni422_to_argb\t97\ni210_to_argb\t86\ni410_to_argb\t100\ni210_alpha_to_argb\t86\ni410_alpha_to_argb\t89\ni212_to_argb\t85\ni210_to_ar30\t89\ni210_to_ab4h\t74\ni212_to_ar30\t89\ni410_to_ar30\t91\np210_to_argb\t98\np410_to_argb\t108\np210_to_ar30\t102\np410_to_ar30\t99\ni422_to_ar30\t102\ni444_alpha_to_argb\t98\ni422_alpha_to_argb\t90\ni422_to_rgb24\t94\ni422_to_argb4444\t100\ni422_to_argb1555\t98\ni422_to_rgb565\t99\nnv12_to_argb\t98\nnv21_to_argb\t98\nnv12_to_rgb24\t100\nnv21_to_rgb24\t95\nnv12_to_rgb565\t104\nyuy2_to_argb\t94\nuyvy_to_argb\t104\ni422_to_rgba\t97\ni400_to_argb\t285\nadd_channels\t469\nsubtract_channels\t1303\nmultiply_channels\t1051\nedge_x\t266\nedge_y\t350\ngradient_gray\t388\ngradient_xy\t381\ngradient_plane\t415\nluminance\t548\nsepia\t225\nquantize_channels\t467\nshade\t321\ncolor_matrix\t145\nmap_3\t386\nmap_4\t350\nmap_luma\t310\npremultiply\t408\nunpremultiply\t166\nover_opaque\t193\nblend_plane\t546\nover_alpha\t103\nintegral_row\t505\nintegral_average\t241\ncubic_channels\t240\nscale_half\t1045\nscale_float\t1322\ngauss_vertical_float\t529\ngauss_vertical\t457\ngauss_horizontal_float\t702\ngauss_horizontal\t422\nhamming\t936\nsquared_error\t1059\nhash_33\t966\nalpha_position\t1434\ntile_statistics\t82\nwindow_similarity\t109\nbitmap_or_count\t4296\nbitmap_or_size\t4679\nbitmap_or\t7000\nbitmap_and_count\t4250\nbitmap_and_size\t4648\nbitmap_and\t14468\nbitmap_xor_count\t4263\nbitmap_xor_size\t4641\nbitmap_xor\t12601\nbitmap_andnot_count\t3941\nbitmap_andnot_size\t4580\nbitmap_andnot\t14298\nbitmap_size\t6134\nbitmap_runs_until\t4718\nbitmap_runs\t3894\nbitmap_equal\t10467\nbytes_equal\t866\npositions_u16\t45\npositions_u32\t71\npositions_intersection\t148\nscatter_set\t1369\nscatter_set_count\t491\nscatter_clear_count\t506\nscatter_flip\t1422\nscatter_flip_count\t490\nsum_runs\t1238\nexpand_runs\t95\nadd_base\t2053\narray_runs_until\t859\narray_runs\t870\nsorted_and\t239\nsorted_or\t145\nsorted_xor\t123\nsorted_subtract\t133\nsorted_size\t251\nsorted_inplace\t226\nsorted_any\t462\nfirst\t6550\nlast\t1317\nfirst_if\t1868\nlast_if\t1419\nany_high\t1866\nall_low\t1894\nno_high\t1869\ndistinct_adjacent\t1111\nequal_ranges\t886\nfirst_difference\t6233\nunrolled_search\t2586\ncompact_neighbors\t425\nadler\t1025\nadler_copy\t910\nslide_window\t31\ncommon_prefix_256\t836\nalternating_mean_1\t938\nalternating_mean_2\t490\nreplicate_square\t521\ntriangle_horizontal\t497\ntriangle_vertical\t536\ntriangle_square\t125\nrgb_to_gray\t635\nrgb_to_ycc\t240\nycc_to_rgb\t109\nmerged_1_to_rgb\t54\nmerged_2_to_rgb\t30\nrgbx_to_gray\t768\nrgbx_to_ycc\t263\nycc_to_rgbx\t109\nmerged_1_to_rgbx\t53\nmerged_2_to_rgbx\t30\nbgr_to_gray\t625\nbgr_to_ycc\t242\nycc_to_bgr\t114\nmerged_1_to_bgr\t53\nmerged_2_to_bgr\t31\nbgrx_to_gray\t778\nbgrx_to_ycc\t273\nycc_to_bgrx\t107\nmerged_1_to_bgrx\t52\nmerged_2_to_bgrx\t30\nxbgr_to_gray\t780\nxbgr_to_ycc\t273\nycc_to_xbgr\t108\nmerged_1_to_xbgr\t54\nmerged_2_to_xbgr\t31\nxrgb_to_gray\t780\nxrgb_to_ycc\t271\nycc_to_xrgb\t113\nmerged_1_to_xrgb\t54\nmerged_2_to_xrgb\t30\ncenter_samples\t2006\ncenter_float\t1373\nquantize_signed\t177\nquantize_float\t254\nforward_q13\t49\nforward_scaled_q8\t116\nforward_scaled_float\t173\ninverse_q13\t55\ninverse_scaled_q8\t88\ninverse_scaled_float\t69\ninverse_four\t165\ninverse_two\t487\nbyte_and\t17965\nbyte_or\t17704\nbyte_xor\t17965\ncomplement\t23049\nsaturate_product\t995\nbyte_min\t1289\nbyte_max\t953\nabsolute_difference\t840\nweighted_bytes\t227\ndivide_bytes\t224\nmask_eq\t1165\nmask_ne\t1328\nmask_gt\t1119\nmask_ge\t1382\nmask_lt\t1383\nmask_le\t1124\ninclusive_range\t391\nclamp_band\t512\nselect_mask\t422\nbyte_lookup\t1751\nword_lookup\t1459\nabsolute_scale\t229\nscale_add\t4347\nsquare_root\t551\ninverse_root\t299\nmagnitude\t573\npower_three\t5038\nreplace_nan_bits\t1205\nfinite_bits\t1231\ncount_nonzero\t1551\nany_nonzero\t1895\nsum_bytes\t1796\nmoments\t1054\nmasked_sum_bytes\t473\nmasked_moments\t430\ndistance_l1\t818\ndistance_inf\t738\nnorm_l1\t1841\nnorm_l2_squared\t1419\nnorm_inf\t942\nmin_max_indices\t409\ncolumns_sum\t183\ncolumns_sum_squares\t165\ncolumns_min\t167\ncolumns_max\t123\nrows_sum\t1509\nrows_sum_squares\t140\nrows_min\t134\nrows_max\t123\nrow_arg_min\t56\nrow_arg_max\t49\ntranspose_square\t362\nthreshold_binary\t1316\nthreshold_binary_inv\t1311\nthreshold_trunc\t1324\nthreshold_tozero\t1280\nthreshold_tozero_inv\t1290\naccumulate_float\t1250\naccumulate_float_masked\t437\naccumulate_square\t1052\naccumulate_square_masked\t392\naccumulate_product\t819\naccumulate_product_masked\t427\naccumulate_weighted\t932\naccumulate_weighted_masked\t370\nlinear_two_pass\t241\ngather_pixels\t1299\ngray_q15\t729\nblend_linear\t511\ncomposite_over\t140\ncomposite_dest_over\t143\ncomposite_in\t268\ncomposite_dest_in\t271\ncomposite_out\t267\ncomposite_dest_out\t265\ncomposite_atop\t91\ncomposite_dest_atop\t87\ncomposite_xor\t87\ncomposite_plus\t270\narea_round_even\t101\nclear_pixels\t24432\npack_1_in_8\t832\nunpack_1_from_8\t868\npack_2_in_8\t719\nunpack_2_from_8\t849\npack_3_in_8\t700\nunpack_3_from_8\t491\npack_4_in_8\t824\nunpack_4_from_8\t809\npack_5_in_8\t457\nunpack_5_from_8\t602\npack_6_in_8\t541\nunpack_6_from_8\t541\npack_7_in_8\t564\nunpack_7_from_8\t292\npack_8_in_8\t769\nunpack_8_from_8\t714\npack_1_in_16\t206\nunpack_1_from_16\t259\npack_2_in_16\t263\nunpack_2_from_16\t97\npack_3_in_16\t281\nunpack_3_from_16\t260\npack_4_in_16\t298\nunpack_4_from_16\t275\npack_5_in_16\t263\nunpack_5_from_16\t266\npack_6_in_16\t281\nunpack_6_from_16\t306\npack_7_in_16\t238\nunpack_7_from_16\t267\npack_8_in_16\t240\nunpack_8_from_16\t306\npack_9_in_16\t252\nunpack_9_from_16\t238\npack_10_in_16\t248\nunpack_10_from_16\t233\npack_11_in_16\t182\nunpack_11_from_16\t190\npack_12_in_16\t246\nunpack_12_from_16\t238\npack_13_in_16\t178\nunpack_13_from_16\t149\npack_14_in_16\t181\nunpack_14_from_16\t197\npack_15_in_16\t274\nunpack_15_from_16\t184\npack_16_in_16\t199\nunpack_16_from_16\t195\npack_stream_32\t326\nunpack_stream_32\t239\npack_stream_32_base\t290\nunpack_stream_32_base\t227\npack_stream_64\t150\nunpack_stream_64\t109\npack_stream_64_base\t147\nunpack_stream_64_base\t106\nmatvec_float\t297\nmatvec_float_bias\t290\nmatvec_mixed\t205\nmatvec_mixed_bias\t211\nmatvec_bfloat\t216\nmatvec_bfloat_bias\t219\nkey_sort\t35\nkey_partial\t80\nkey_select\t213\nindex_sort\t33\nindex_partial\t72\nindex_select\t190\nstable_index_sort\t23\nstable_index_partial\t56\nstable_index_select\t198\nsparse_probe_values\t692\nsparse_probe_cardinality\t1264\nsparse_probe_nonempty\t1313\nchecksum\t321\nchecksum_copy\t318\nrepeat_previous\t1934\ninflate_fixed\t139\nhash_chain\t41\nhash_chain_slow_roll\t19\nhash_chain_slow_knuth\t104\ntoken_masks\t47\nascii_block\t2551\ncontinuation\t258\nparity_mask\t520\ncompact_block\t65\nescape_pairs\t441\nstring_spans\t253\ntoken_starts\t109\nremove_spaces\t275\nstructural_offsets\t144\nstrip_annotations\t327\nvalid_encoding\t1610\nencoding_pairs\t266\nencoding_lengths\t377\nunfinished_sequence\t8951\ndecimal_four\t1462\ndigits_only_four\t1248\ndecimal_eight\t764\ndigits_only_eight\t638\nnon_digit_bits\t461\ncopy_and_mark\t342\nunescape_short\t896\nencode_scalar\t4131\nencode_surrogate\t4123\nliteral_tape\t328\nerode_row\t752\nerode_column\t312\nerode_cross\t446\ndilate_row\t541\ndilate_column\t274\ndilate_cross\t359\nbox_3\t383\nrow_sum_3\t1208\nrow_square_3\t889\ncolumn_sum_3\t755\nbox_5\t145\nrow_sum_5\t891\nrow_square_5\t570\ncolumn_sum_5\t365\nrolling_sum\t1093\nrolling_squares\t785\nintegral_gray\t765\nintegral_moments\t453\nmedian_3\t89\nmedian_5\t21\nmultiply_alpha\t388\nstraight_color\t54\nexpand_565_gray\t491\nexpand_565_rgb\t711\ngray_565\t860\nfull_uv\t207\nfrom_full_uv\t94\nfull_red_blue\t196\nfrom_full_red_blue\t96\ndecode_packed\t206\nencode_packed\t417\ndecode_semi\t104\nencode_semi\t367\ndecode_planar\t101\nencode_planar\t270\nto_xyz\t245\nfrom_xyz\t89\nhue_value\t66\nhue_lightness\t64\nfrom_value\t60\nfrom_lightness\t52\naffine_nearest_u8_1\t474\naffine_nearest_u8_3\t337\naffine_nearest_u8_4\t319\naffine_nearest_u16_1\t427\naffine_nearest_u16_3\t343\naffine_nearest_u16_4\t314\naffine_nearest_f32_1\t489\naffine_nearest_f32_3\t343\naffine_nearest_f32_4\t304\naffine_linear_u8_1\t202\naffine_linear_u8_3\t93\naffine_linear_u8_4\t71\naffine_linear_u16_1\t212\naffine_linear_u16_3\t104\naffine_linear_u16_4\t77\naffine_linear_f32_1\t275\naffine_linear_f32_3\t149\naffine_linear_f32_4\t138\nperspective_nearest_u8_1\t369\nperspective_nearest_u8_3\t279\nperspective_nearest_u8_4\t256\nperspective_nearest_u16_1\t363\nperspective_nearest_u16_3\t278\nperspective_nearest_u16_4\t257\nperspective_nearest_f32_1\t364\nperspective_nearest_f32_3\t285\nperspective_nearest_f32_4\t251\nperspective_linear_u8_1\t174\nperspective_linear_u8_3\t79\nperspective_linear_u8_4\t65\nperspective_linear_u16_1\t187\nperspective_linear_u16_3\t93\nperspective_linear_u16_4\t70\nperspective_linear_f32_1\t226\nperspective_linear_f32_3\t133\nperspective_linear_f32_4\t120\nmapped_nearest_u8_1\t399\nmapped_nearest_u8_3\t307\nmapped_nearest_u8_4\t294\nmapped_nearest_u16_1\t389\nmapped_nearest_u16_3\t305\nmapped_nearest_u16_4\t291\nmapped_nearest_f32_1\t462\nmapped_nearest_f32_3\t333\nmapped_nearest_f32_4\t319\nmapped_linear_u8_1\t190\nmapped_linear_u8_3\t93\nmapped_linear_u8_4\t68\nmapped_linear_u16_1\t207\nmapped_linear_u16_3\t101\nmapped_linear_u16_4\t73\nmapped_linear_f32_1\t293\nmapped_linear_f32_3\t152\nmapped_linear_f32_4\t141\nfirst_nonzero\t1897\nfirst_zero\t17704\nradii_points\t263\nradii_grid\t317\nedge_strength\t548\nedge_energy\t610\nedge_mask\t1255\nsobel_pair\t245\ngradient_tensor\t716\ncorner_min\t402\ncorner_harris\t697\ncorner_curvature\t479\nmosaic_gray\t162\nmosaic_rgb\t137\nmosaic_rgba\t143\nmosaic_rgb_ea\t111\nhorizontal_3n121\t1009\nhorizontal_3naba\t901\nhorizontal_5n14641\t690\nhorizontal_5nabcba\t560\nhorizontal_ona_yzy_a\t503\nvertical_3n121\t525\nvertical_3n\t536\nvertical_5n14641\t492\nvertical_5n\t396\nvertical_ona_yzy_a\t358\nkernel_row\t627\nkernel_row_symmetric\t697\nkernel_column\t288\nkernel_column_symmetric\t341\nkernel_full\t292\ndecimate_1\t775\ndecimate_2\t662\ndecimate_3\t347\ndecimate_4\t351\ndecimate_vertical\t434\ninsert_horizontal\t794\ninsert_vertical\t379\ninsert_vertical_single\t520\nsample_patch\t391\ntriangle_row\t1191\ntriangle_column\t665\nhistogram_bins\t1234\nbins_chi\t475\nbins_chi_alt\t419\nbins_correlation\t628\nbins_intersection\t838\nbins_bhattacharyya\t360\nrange_weights\t1698\nbilateral_bytes\t23\nbilateral_float\t25\nhann_outer\t52\nchamfer_3\t371\nchamfer_5\t217\ndistance_float\t1161\n");
+        print!("sample2_u8\t1901\nbox2_u8\t622\nsample4_u8\t1598\nbox4_u8\t96\ncenter_four_u8\t531\nthree_of_4_u8\t940\nthree_of_8_u8\t941\nquarter_three_of_four_u8\t170\nhalf_three_of_four_u8\t169\nbox_three_of_eight_h2_u8\t186\nbox_three_of_eight_h3_u8\t130\npair_u8\t1046\nlinear2_u8\t696\nbilinear2_u8\t152\nrepeat2_u8\t1175\nnearest_u8\t1034\nlinear_cols_u8\t408\nsample2_uv_u8\t1153\nbox2_uv_u8\t355\nbox4_uv_u8\t76\nsample6_uv_u8\t1124\nbox6_uv_u8\t371\npair_uv_u8\t694\nlinear2_uv_u8\t310\nbilinear2_uv_u8\t82\nrepeat2_uv_u8\t709\nnearest_uv_u8\t576\nlinear_cols_uv_u8\t233\nsample2_argb_u8\t715\nbox2_argb_u8\t180\nbox4_argb_u8\t40\nsample6_argb_u8\t695\nbox6_argb_u8\t186\nrepeat2_argb_u8\t360\nnearest_argb_u8\t432\nlinear_cols_argb_u8\t156\nvertical_mean_u8\t1247\nvertical_mix_u8\t916\naccumulate_u8\t1755\nsample2_u16\t2119\nbox2_u16\t570\nsample4_u16\t2029\nbox4_u16\t156\ncenter_four_u16\t506\nthree_of_4_u16\t916\nthree_of_8_u16\t914\nquarter_three_of_four_u16\t189\nhalf_three_of_four_u16\t135\nbox_three_of_eight_h2_u16\t192\nbox_three_of_eight_h3_u16\t142\npair_u16\t1211\nlinear2_u16\t596\nbilinear2_u16\t153\nrepeat2_u16\t1430\nnearest_u16\t1045\nlinear_cols_u16\t415\nbox2_uv_u16\t379\nbox4_uv_u16\t77\nbox6_uv_u16\t406\npair_uv_u16\t704\nlinear2_uv_u16\t323\nbilinear2_uv_u16\t82\nvertical_mean_u16\t1175\nvertical_mix_u16\t884\naccumulate_u16\t2076\ncolumns_5_u8\t699\ncolumns_varying_u8\t138\ncolumns_3_u8\t871\ncolumns_4_u8\t882\ncolumns_wide_u8\t170\ncolumns_5_u16\t699\ncolumns_varying_u16\t138\ncolumns_wide_u16\t138\ncolumns_varying_uv_u8\t104\ncolumns_3_uv_u8\t392\ncolumns_varying_uv_u16\t104\nsum_tall_rows\t70\ntranspose_8_u8\t387\ntranspose_16_u8\t168\ntranspose_uv_8_u8\t332\ntranspose_uv_16_u8\t135\ntranspose_8_u16\t453\ntranspose_4_u32\t1627\ntranspose_7_u32\t1025\ntranspose_rgb_7_u8\t120\nmean_merge_uv_1\t499\nmean_merge_uv_2\t299\nreduce_depth_1\t836\nreduce_depth_2\t624\nexpand_bgr\t710\nexpand_rgb\t710\nalpha_first\t724\nswap_rgb\t941\ndrop_alpha\t962\nreverse_drop_alpha\t830\ngray_to_bgra\t706\nswap_uv\t1116\ncopy_alpha\t2038\nextract_alpha\t1939\nset_alpha\t1956\nextract_luma\t2033\neven_bytes\t1962\nodd_bytes\t1898\nshuffle_4\t439\nshuffle_8\t229\nunpack_565\t434\npack_565\t829\ndither_565\t317\nunpack_1555\t366\npack_1555\t596\nunpack_4444\t431\npack_4444\t614\nexpand_channels\t558\nreduce_channels\t697\nunpack_1010102\t715\npack_1010102\t445\nexpand_channels_swap\t544\nreduce_channels_swap\t698\nunpack_1010102_swap\t712\npack_1010102_swap\t454\nswap_10bit\t783\nsplit_uv\t668\nmerge_uv\t1116\nsplit_rgb\t478\nmerge_rgb\t275\nsplit_argb\t299\nmerge_argb\t166\nsplit_xrgb\t446\nmerge_xrgb\t221\nsplit_high10\t778\nmerge_high10\t761\nmerge_xr64\t391\nmerge_ar64\t323\nmerge_xrgb16to8\t390\nmerge_argb16to8\t288\nmerge_xr30\t428\ncopy_u8\t25450\ndetile_u8\t1389\ncopy_u16\t16967\ndetile_u16\t1382\nmirror_1_u8\t1512\nmirror_1_u16\t1497\nmirror_2_u8\t657\nmirror_4_u8\t458\nmirror_3_u8\t543\nreverse_split\t684\ndetile_split\t338\ndetile_interleave\t130\nunpack_tile\t54\nfill_u8\t23953\nfill_u32\t9972\nmultiply_low\t15865\nmultiply_high\t1095\nclamp_depth\t1181\nhigh_byte\t1945\nreplicate_10\t1290\nvideo_range\t1192\nor_pixel\t6768\ninterleave_yuy2\t198\nchroma_yuy2\t675\nchroma_yuy2_mean\t506\nchroma_pairs\t499\ninterleave_uyvy\t222\nchroma_uyvy\t672\nchroma_uyvy_mean\t542\nchroma_box_uv\t358\nchroma_box_vu\t349\nexpand_chroma\t321\nargb_to_y\t678\nargb_to_uv\t173\nargb_to_uv444\t359\nrgb_to_y\t599\nrgb_to_uv\t166\nrgb_to_uv444\t343\nrgb565_to_y\t335\nrgb565_to_uv\t88\nargb1555_to_y\t326\nargb1555_to_uv\t87\nargb4444_to_y\t359\nargb4444_to_uv\t97\ni444_to_argb\t111\ni444_to_rgb24\t109\ni422_to_argb\t97\ni210_to_argb\t86\ni410_to_argb\t99\ni210_alpha_to_argb\t86\ni410_alpha_to_argb\t89\ni212_to_argb\t86\ni210_to_ar30\t89\ni210_to_ab4h\t74\ni212_to_ar30\t89\ni410_to_ar30\t90\np210_to_argb\t99\np410_to_argb\t108\np210_to_ar30\t101\np410_to_ar30\t99\ni422_to_ar30\t102\ni444_alpha_to_argb\t98\ni422_alpha_to_argb\t94\ni422_to_rgb24\t95\ni422_to_argb4444\t98\ni422_to_argb1555\t99\ni422_to_rgb565\t97\nnv12_to_argb\t96\nnv21_to_argb\t99\nnv12_to_rgb24\t99\nnv21_to_rgb24\t95\nnv12_to_rgb565\t104\nyuy2_to_argb\t96\nuyvy_to_argb\t111\ni422_to_rgba\t95\ni400_to_argb\t288\nadd_channels\t445\nsubtract_channels\t1307\nmultiply_channels\t1011\nedge_x\t267\nedge_y\t353\ngradient_gray\t391\ngradient_xy\t386\ngradient_plane\t407\nluminance\t552\nsepia\t227\nquantize_channels\t466\nshade\t333\ncolor_matrix\t146\nmap_3\t404\nmap_4\t340\nmap_luma\t329\npremultiply\t420\nunpremultiply\t167\nover_opaque\t195\nblend_plane\t525\nover_alpha\t104\nintegral_row\t507\nintegral_average\t244\ncubic_channels\t239\nscale_half\t1021\nscale_float\t1326\ngauss_vertical_float\t560\ngauss_vertical\t457\ngauss_horizontal_float\t698\ngauss_horizontal\t424\nhamming\t1161\nsquared_error\t1025\nhash_33\t959\nalpha_position\t1636\ntile_statistics\t80\nwindow_similarity\t109\nbitmap_or_count\t3810\nbitmap_or_size\t4722\nbitmap_or\t14446\nbitmap_and_count\t3812\nbitmap_and_size\t4467\nbitmap_and\t14404\nbitmap_xor_count\t4268\nbitmap_xor_size\t4606\nbitmap_xor\t14446\nbitmap_andnot_count\t4074\nbitmap_andnot_size\t3121\nbitmap_andnot\t14532\nbitmap_size\t6216\nbitmap_runs_until\t4738\nbitmap_runs\t3909\nbitmap_equal\t10467\nbytes_equal\t930\npositions_u16\t44\npositions_u32\t72\npositions_intersection\t147\nscatter_set\t1417\nscatter_set_count\t490\nscatter_clear_count\t510\nscatter_flip\t1420\nscatter_flip_count\t490\nsum_runs\t1201\nexpand_runs\t94\nadd_base\t2053\narray_runs_until\t892\narray_runs\t820\nsorted_and\t229\nsorted_or\t139\nsorted_xor\t130\nsorted_subtract\t136\nsorted_size\t251\nsorted_inplace\t228\nsorted_any\t481\nfirst\t5656\nlast\t1391\nfirst_if\t1787\nlast_if\t1430\nany_high\t1901\nall_low\t1876\nno_high\t1871\ndistinct_adjacent\t1435\nequal_ranges\t947\nfirst_difference\t6217\nunrolled_search\t2554\ncompact_neighbors\t443\nadler\t1026\nadler_copy\t910\nslide_window\t31\ncommon_prefix_256\t823\nalternating_mean_1\t965\nalternating_mean_2\t446\nreplicate_square\t517\ntriangle_horizontal\t501\ntriangle_vertical\t547\ntriangle_square\t125\nrgb_to_gray\t630\nrgb_to_ycc\t244\nycc_to_rgb\t109\nmerged_1_to_rgb\t54\nmerged_2_to_rgb\t30\nrgbx_to_gray\t780\nrgbx_to_ycc\t271\nycc_to_rgbx\t110\nmerged_1_to_rgbx\t54\nmerged_2_to_rgbx\t30\nbgr_to_gray\t626\nbgr_to_ycc\t239\nycc_to_bgr\t115\nmerged_1_to_bgr\t53\nmerged_2_to_bgr\t31\nbgrx_to_gray\t781\nbgrx_to_ycc\t272\nycc_to_bgrx\t108\nmerged_1_to_bgrx\t53\nmerged_2_to_bgrx\t30\nxbgr_to_gray\t778\nxbgr_to_ycc\t273\nycc_to_xbgr\t108\nmerged_1_to_xbgr\t54\nmerged_2_to_xbgr\t31\nxrgb_to_gray\t783\nxrgb_to_ycc\t271\nycc_to_xrgb\t115\nmerged_1_to_xrgb\t54\nmerged_2_to_xrgb\t30\ncenter_samples\t2034\ncenter_float\t1373\nquantize_signed\t182\nquantize_float\t268\nforward_q13\t49\nforward_scaled_q8\t114\nforward_scaled_float\t173\ninverse_q13\t55\ninverse_scaled_q8\t88\ninverse_scaled_float\t69\ninverse_four\t165\ninverse_two\t456\nbyte_and\t17834\nbyte_or\t15763\nbyte_xor\t17704\ncomplement\t23049\nsaturate_product\t996\nbyte_min\t1237\nbyte_max\t1066\nabsolute_difference\t863\nweighted_bytes\t222\ndivide_bytes\t226\nmask_eq\t1319\nmask_ne\t1388\nmask_gt\t1157\nmask_ge\t1065\nmask_lt\t1391\nmask_le\t1114\ninclusive_range\t424\nclamp_band\t565\nselect_mask\t424\nbyte_lookup\t1698\nword_lookup\t1455\nabsolute_scale\t248\nscale_add\t4198\nsquare_root\t574\ninverse_root\t297\nmagnitude\t575\npower_three\t5209\nreplace_nan_bits\t1157\nfinite_bits\t1289\ncount_nonzero\t1553\nany_nonzero\t1460\nsum_bytes\t1744\nmoments\t1046\nmasked_sum_bytes\t471\nmasked_moments\t432\ndistance_l1\t835\ndistance_inf\t679\nnorm_l1\t1753\nnorm_l2_squared\t1407\nnorm_inf\t943\nmin_max_indices\t408\ncolumns_sum\t182\ncolumns_sum_squares\t163\ncolumns_min\t169\ncolumns_max\t124\nrows_sum\t1530\nrows_sum_squares\t153\nrows_min\t134\nrows_max\t123\nrow_arg_min\t57\nrow_arg_max\t49\ntranspose_square\t369\nthreshold_binary\t1293\nthreshold_binary_inv\t78\nthreshold_trunc\t1277\nthreshold_tozero\t1334\nthreshold_tozero_inv\t1323\naccumulate_float\t1291\naccumulate_float_masked\t438\naccumulate_square\t1024\naccumulate_square_masked\t389\naccumulate_product\t803\naccumulate_product_masked\t423\naccumulate_weighted\t930\naccumulate_weighted_masked\t383\nlinear_two_pass\t240\ngather_pixels\t1309\ngray_q15\t729\nblend_linear\t474\ncomposite_over\t133\ncomposite_dest_over\t143\ncomposite_in\t265\ncomposite_dest_in\t276\ncomposite_out\t267\ncomposite_dest_out\t266\ncomposite_atop\t91\ncomposite_dest_atop\t88\ncomposite_xor\t86\ncomposite_plus\t272\narea_round_even\t102\nclear_pixels\t23953\npack_1_in_8\t961\nunpack_1_from_8\t867\npack_2_in_8\t768\nunpack_2_from_8\t862\npack_3_in_8\t703\nunpack_3_from_8\t492\npack_4_in_8\t807\nunpack_4_from_8\t816\npack_5_in_8\t460\nunpack_5_from_8\t602\npack_6_in_8\t575\nunpack_6_from_8\t546\npack_7_in_8\t575\nunpack_7_from_8\t299\npack_8_in_8\t773\nunpack_8_from_8\t777\npack_1_in_16\t211\nunpack_1_from_16\t263\npack_2_in_16\t264\nunpack_2_from_16\t275\npack_3_in_16\t282\nunpack_3_from_16\t271\npack_4_in_16\t300\nunpack_4_from_16\t276\npack_5_in_16\t260\nunpack_5_from_16\t268\npack_6_in_16\t283\nunpack_6_from_16\t304\npack_7_in_16\t243\nunpack_7_from_16\t268\npack_8_in_16\t264\nunpack_8_from_16\t299\npack_9_in_16\t256\nunpack_9_from_16\t242\npack_10_in_16\t251\nunpack_10_from_16\t234\npack_11_in_16\t187\nunpack_11_from_16\t190\npack_12_in_16\t248\nunpack_12_from_16\t237\npack_13_in_16\t179\nunpack_13_from_16\t152\npack_14_in_16\t177\nunpack_14_from_16\t197\npack_15_in_16\t285\nunpack_15_from_16\t184\npack_16_in_16\t197\nunpack_16_from_16\t194\npack_stream_32\t331\nunpack_stream_32\t239\npack_stream_32_base\t298\nunpack_stream_32_base\t233\npack_stream_64\t143\nunpack_stream_64\t108\npack_stream_64_base\t142\nunpack_stream_64_base\t104\nmatvec_float\t289\nmatvec_float_bias\t289\nmatvec_mixed\t207\nmatvec_mixed_bias\t204\nmatvec_bfloat\t219\nmatvec_bfloat_bias\t213\nkey_sort\t35\nkey_partial\t82\nkey_select\t215\nindex_sort\t33\nindex_partial\t72\nindex_select\t192\nstable_index_sort\t23\nstable_index_partial\t55\nstable_index_select\t196\nsparse_probe_values\t1221\nsparse_probe_cardinality\t1241\nsparse_probe_nonempty\t1292\nchecksum\t321\nchecksum_copy\t319\nrepeat_previous\t1933\ninflate_fixed\t135\nhash_chain\t41\nhash_chain_slow_roll\t19\nhash_chain_slow_knuth\t102\ntoken_masks\t47\nascii_block\t2492\ncontinuation\t264\nparity_mask\t521\ncompact_block\t66\nescape_pairs\t445\nstring_spans\t261\ntoken_starts\t106\nremove_spaces\t280\nstructural_offsets\t146\nstrip_annotations\t331\nvalid_encoding\t1459\nencoding_pairs\t269\nencoding_lengths\t385\nunfinished_sequence\t8797\ndecimal_four\t1280\ndigits_only_four\t1255\ndecimal_eight\t761\ndigits_only_eight\t605\nnon_digit_bits\t460\ncopy_and_mark\t357\nunescape_short\t831\nencode_scalar\t4143\nencode_surrogate\t4135\nliteral_tape\t338\nerode_row\t775\nerode_column\t319\nerode_cross\t448\ndilate_row\t545\ndilate_column\t266\ndilate_cross\t348\nbox_3\t390\nrow_sum_3\t1431\nrow_square_3\t881\ncolumn_sum_3\t869\nbox_5\t143\nrow_sum_5\t938\nrow_square_5\t562\ncolumn_sum_5\t365\nrolling_sum\t1109\nrolling_squares\t765\nintegral_gray\t764\nintegral_moments\t458\nmedian_3\t87\nmedian_5\t20\nmultiply_alpha\t367\nstraight_color\t54\nexpand_565_gray\t476\nexpand_565_rgb\t678\ngray_565\t859\nfull_uv\t212\nfrom_full_uv\t94\nfull_red_blue\t196\nfrom_full_red_blue\t97\ndecode_packed\t202\nencode_packed\t421\ndecode_semi\t105\nencode_semi\t363\ndecode_planar\t102\nencode_planar\t272\nto_xyz\t245\nfrom_xyz\t89\nhue_value\t66\nhue_lightness\t65\nfrom_value\t61\nfrom_lightness\t52\naffine_nearest_u8_1\t487\naffine_nearest_u8_3\t337\naffine_nearest_u8_4\t319\naffine_nearest_u16_1\t461\naffine_nearest_u16_3\t330\naffine_nearest_u16_4\t314\naffine_nearest_f32_1\t488\naffine_nearest_f32_3\t345\naffine_nearest_f32_4\t310\naffine_linear_u8_1\t192\naffine_linear_u8_3\t93\naffine_linear_u8_4\t71\naffine_linear_u16_1\t214\naffine_linear_u16_3\t104\naffine_linear_u16_4\t78\naffine_linear_f32_1\t280\naffine_linear_f32_3\t150\naffine_linear_f32_4\t138\nperspective_nearest_u8_1\t369\nperspective_nearest_u8_3\t272\nperspective_nearest_u8_4\t249\nperspective_nearest_u16_1\t366\nperspective_nearest_u16_3\t275\nperspective_nearest_u16_4\t257\nperspective_nearest_f32_1\t363\nperspective_nearest_f32_3\t273\nperspective_nearest_f32_4\t257\nperspective_linear_u8_1\t171\nperspective_linear_u8_3\t79\nperspective_linear_u8_4\t65\nperspective_linear_u16_1\t189\nperspective_linear_u16_3\t94\nperspective_linear_u16_4\t70\nperspective_linear_f32_1\t222\nperspective_linear_f32_3\t132\nperspective_linear_f32_4\t121\nmapped_nearest_u8_1\t385\nmapped_nearest_u8_3\t310\nmapped_nearest_u8_4\t301\nmapped_nearest_u16_1\t388\nmapped_nearest_u16_3\t312\nmapped_nearest_u16_4\t290\nmapped_nearest_f32_1\t444\nmapped_nearest_f32_3\t329\nmapped_nearest_f32_4\t317\nmapped_linear_u8_1\t190\nmapped_linear_u8_3\t92\nmapped_linear_u8_4\t68\nmapped_linear_u16_1\t207\nmapped_linear_u16_3\t102\nmapped_linear_u16_4\t73\nmapped_linear_f32_1\t298\nmapped_linear_f32_3\t157\nmapped_linear_f32_4\t142\nfirst_nonzero\t1420\nfirst_zero\t17834\nradii_points\t274\nradii_grid\t308\nedge_strength\t546\nedge_energy\t619\nedge_mask\t1401\nsobel_pair\t245\ngradient_tensor\t724\ncorner_min\t422\ncorner_harris\t707\ncorner_curvature\t468\nmosaic_gray\t163\nmosaic_rgb\t140\nmosaic_rgba\t144\nmosaic_rgb_ea\t111\nhorizontal_3n121\t1035\nhorizontal_3naba\t907\nhorizontal_5n14641\t687\nhorizontal_5nabcba\t568\nhorizontal_ona_yzy_a\t509\nvertical_3n121\t517\nvertical_3n\t535\nvertical_5n14641\t475\nvertical_5n\t386\nvertical_ona_yzy_a\t355\nkernel_row\t650\nkernel_row_symmetric\t684\nkernel_column\t288\nkernel_column_symmetric\t339\nkernel_full\t281\ndecimate_1\t795\ndecimate_2\t658\ndecimate_3\t360\ndecimate_4\t356\ndecimate_vertical\t428\ninsert_horizontal\t794\ninsert_vertical\t368\ninsert_vertical_single\t526\nsample_patch\t405\ntriangle_row\t1137\ntriangle_column\t672\nhistogram_bins\t1197\nbins_chi\t477\nbins_chi_alt\t440\nbins_correlation\t630\nbins_intersection\t739\nbins_bhattacharyya\t359\nrange_weights\t1579\nbilateral_bytes\t23\nbilateral_float\t25\nhann_outer\t52\nchamfer_3\t373\nchamfer_5\t216\ndistance_float\t1125\ntranspose_wide_pixels\t301\nreverse_rows\t3550\nlocations\t346\noccupied_1\t1513\noccupied_2\t998\noccupied_4\t840\ndifferent_2\t862\ndifferent_4\t719\nbyte_cube\t1028\npositive_part\t1885\nmath_exp\t128\nmath_ln\t62\nmath_sin\t45\nmath_cos\t45\nmath_tanh\t32\nrotate_pair\t2700\nrotate_norms\t442\ndot_double\t826\nmatrix_inverse_two\t151\nwiden_real_8\t1208\nrounded_8\t134\nwiden_real_16\t1248\nrounded_16\t520\nadd_bias\t632\nencode_half\t458\ndecode_half\t488\nencode_bfloat\t861\ndecode_bfloat\t1070\nencode_tiny\t448\ndecode_tiny\t477\nencode_tiny_unsigned_zero\t356\ndecode_tiny_unsigned_zero\t497\ndot_u8\t1151\ndot_u16\t1150\npoints_diag\t836\npoints_full\t497\npoints_perspective\t285\nmatrix_real\t110\nmatrix_complex\t44\ngram_rows\t185\ngram_columns\t172\nquadratic_distance\t747\nmap_planes_rounded\t134\nmap_planes_fixed\t155\nmap_pairs_rounded\t210\nmap_pairs_fixed\t146\nrestore_map_planes\t368\nrestore_map_pairs\t374\nproject_affine_round\t636\nproject_affine_grid\t388\nproject_rational_round\t75\nproject_rational_grid\t65\ndistortion\t81\nsample_column_2\t4018\nsample_grid_2\t873\nsample_column_4\t702\nsample_column_8\t290\nsample_grid_8\t85\nsample_row_float\t340\nsample_row_byte\t822\n");
         return;
     }
     let rounds: usize = arg.parse().unwrap();
@@ -18923,6 +19653,634 @@ fn main() {
             None,
             distance_float,
             |s| s as u32,
+        ),
+        "transpose_wide_pixels" => run(
+            rounds,
+            509,
+            12216,
+            12216,
+            4294967295,
+            false,
+            None,
+            transpose_wide_pixels,
+            |s| s as u16,
+        ),
+        "reverse_rows" => run(
+            rounds,
+            251,
+            16064,
+            16064,
+            4294967295,
+            false,
+            None,
+            reverse_rows,
+            |s| s as u8,
+        ),
+        "locations" => run(rounds, 4093, 4093, 8187, 1, false, None, locations, |s| {
+            s as u8
+        }),
+        "occupied_1" => run(
+            rounds,
+            4093,
+            4093,
+            1,
+            4294967295,
+            false,
+            None,
+            occupied_1,
+            |s| s as u8,
+        ),
+        "occupied_2" => run(
+            rounds,
+            4093,
+            4093,
+            1,
+            4294967295,
+            false,
+            None,
+            occupied_2,
+            |s| s as u8,
+        ),
+        "occupied_4" => run(
+            rounds,
+            4093,
+            4093,
+            1,
+            4294967295,
+            false,
+            None,
+            occupied_4,
+            |s| s as u8,
+        ),
+        "different_2" => run(
+            rounds,
+            4093,
+            8186,
+            1,
+            4294967295,
+            false,
+            None,
+            different_2,
+            |s| s as u8,
+        ),
+        "different_4" => run(
+            rounds,
+            4093,
+            8186,
+            1,
+            4294967295,
+            false,
+            None,
+            different_4,
+            |s| s as u8,
+        ),
+        "byte_cube" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            None,
+            byte_cube,
+            |s| s as u8,
+        ),
+        "positive_part" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            None,
+            positive_part,
+            |s| s as f32,
+        ),
+        "math_exp" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            None,
+            math_exp,
+            |s| s as f32,
+        ),
+        "math_ln" => run(rounds, 4093, 4093, 4093, 65535, false, None, math_ln, |s| {
+            s as f32
+        }),
+        "math_sin" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            None,
+            math_sin,
+            |s| s as f32,
+        ),
+        "math_cos" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            None,
+            math_cos,
+            |s| s as f32,
+        ),
+        "math_tanh" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            None,
+            math_tanh,
+            |s| s as f32,
+        ),
+        "rotate_pair" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            65535,
+            false,
+            None,
+            rotate_pair,
+            |s| s as f32,
+        ),
+        "rotate_norms" => run(
+            rounds,
+            4093,
+            8186,
+            8188,
+            65535,
+            false,
+            None,
+            rotate_norms,
+            |s| s as f32,
+        ),
+        "dot_double" => run(rounds, 4093, 8186, 1, 65535, false, None, dot_double, |s| {
+            s as f32
+        }),
+        "matrix_inverse_two" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            65535,
+            false,
+            None,
+            matrix_inverse_two,
+            |s| s as f32,
+        ),
+        "widen_real_8" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            None,
+            widen_real_8,
+            |s| s as u8,
+        ),
+        "rounded_8" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            None,
+            rounded_8,
+            |s| s as f32,
+        ),
+        "widen_real_16" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            None,
+            widen_real_16,
+            |s| s as u16,
+        ),
+        "rounded_16" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            None,
+            rounded_16,
+            |s| s as f32,
+        ),
+        "add_bias" => run(
+            rounds,
+            4093,
+            4096,
+            4093,
+            65535,
+            false,
+            None,
+            add_bias,
+            |s| s as f32,
+        ),
+        "encode_half" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            Some(signed_reals),
+            encode_half,
+            |s| s as f32,
+        ),
+        "decode_half" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            Some(finite_half),
+            decode_half,
+            |s| s as u16,
+        ),
+        "encode_bfloat" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            Some(signed_reals),
+            encode_bfloat,
+            |s| s as f32,
+        ),
+        "decode_bfloat" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            Some(finite_bfloat),
+            decode_bfloat,
+            |s| s as u16,
+        ),
+        "encode_tiny" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            Some(small_reals),
+            encode_tiny,
+            |s| s as f32,
+        ),
+        "decode_tiny" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            Some(finite_tiny),
+            decode_tiny,
+            |s| s as u8,
+        ),
+        "encode_tiny_unsigned_zero" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            65535,
+            false,
+            Some(small_reals),
+            encode_tiny_unsigned_zero,
+            |s| s as f32,
+        ),
+        "decode_tiny_unsigned_zero" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            Some(finite_tiny_unsigned_zero),
+            decode_tiny_unsigned_zero,
+            |s| s as u8,
+        ),
+        "dot_u8" => run(
+            rounds,
+            4093,
+            8186,
+            1,
+            4294967295,
+            false,
+            None,
+            dot_u8,
+            |s| s as u8,
+        ),
+        "dot_u16" => run(
+            rounds,
+            4093,
+            8186,
+            1,
+            4294967295,
+            false,
+            None,
+            dot_u16,
+            |s| s as u16,
+        ),
+        "points_diag" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            65535,
+            false,
+            None,
+            points_diag,
+            |s| s as f32,
+        ),
+        "points_full" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            65535,
+            false,
+            None,
+            points_full,
+            |s| s as f32,
+        ),
+        "points_perspective" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            65535,
+            false,
+            None,
+            points_perspective,
+            |s| s as f32,
+        ),
+        "matrix_real" => run(
+            rounds,
+            63,
+            2449,
+            1008,
+            65535,
+            false,
+            None,
+            matrix_real,
+            |s| s as f32,
+        ),
+        "matrix_complex" => run(
+            rounds,
+            63,
+            4898,
+            2016,
+            65535,
+            false,
+            None,
+            matrix_complex,
+            |s| s as f32,
+        ),
+        "gram_rows" => run(rounds, 32, 1024, 1024, 65535, false, None, gram_rows, |s| {
+            s as f32
+        }),
+        "gram_columns" => run(
+            rounds,
+            32,
+            1024,
+            1024,
+            65535,
+            false,
+            None,
+            gram_columns,
+            |s| s as f32,
+        ),
+        "quadratic_distance" => run(
+            rounds,
+            63,
+            4095,
+            1,
+            65535,
+            false,
+            None,
+            quadratic_distance,
+            |s| s as f32,
+        ),
+        "map_planes_rounded" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            65535,
+            false,
+            None,
+            map_planes_rounded,
+            |s| s as f32,
+        ),
+        "map_planes_fixed" => run(
+            rounds,
+            4093,
+            8186,
+            12279,
+            65535,
+            false,
+            None,
+            map_planes_fixed,
+            |s| s as f32,
+        ),
+        "map_pairs_rounded" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            65535,
+            false,
+            None,
+            map_pairs_rounded,
+            |s| s as f32,
+        ),
+        "map_pairs_fixed" => run(
+            rounds,
+            4093,
+            8186,
+            12279,
+            65535,
+            false,
+            None,
+            map_pairs_fixed,
+            |s| s as f32,
+        ),
+        "restore_map_planes" => run(
+            rounds,
+            4093,
+            12279,
+            8186,
+            1023,
+            false,
+            None,
+            restore_map_planes,
+            |s| s as u16,
+        ),
+        "restore_map_pairs" => run(
+            rounds,
+            4093,
+            12279,
+            8186,
+            1023,
+            false,
+            None,
+            restore_map_pairs,
+            |s| s as u16,
+        ),
+        "project_affine_round" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            1048575,
+            false,
+            None,
+            project_affine_round,
+            |s| s as u32,
+        ),
+        "project_affine_grid" => run(
+            rounds,
+            4093,
+            8186,
+            12279,
+            1048575,
+            false,
+            None,
+            project_affine_grid,
+            |s| s as u32,
+        ),
+        "project_rational_round" => run(
+            rounds,
+            4093,
+            2,
+            8186,
+            255,
+            false,
+            None,
+            project_rational_round,
+            |s| s as f32,
+        ),
+        "project_rational_grid" => run(
+            rounds,
+            4093,
+            2,
+            12279,
+            255,
+            false,
+            None,
+            project_rational_grid,
+            |s| s as f32,
+        ),
+        "distortion" => run(
+            rounds,
+            4093,
+            8186,
+            8186,
+            65535,
+            false,
+            None,
+            distortion,
+            |s| s as f32,
+        ),
+        "sample_column_2" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            65535,
+            false,
+            None,
+            sample_column_2,
+            |s| s as f32,
+        ),
+        "sample_grid_2" => run(
+            rounds,
+            1021,
+            5117,
+            1021,
+            65535,
+            false,
+            None,
+            sample_grid_2,
+            |s| s as f32,
+        ),
+        "sample_column_4" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            65535,
+            false,
+            None,
+            sample_column_4,
+            |s| s as f32,
+        ),
+        "sample_column_8" => run(
+            rounds,
+            4093,
+            32744,
+            4093,
+            65535,
+            false,
+            None,
+            sample_column_8,
+            |s| s as f32,
+        ),
+        "sample_grid_8" => run(
+            rounds,
+            1021,
+            5117,
+            1021,
+            65535,
+            false,
+            None,
+            sample_grid_8,
+            |s| s as f32,
+        ),
+        "sample_row_float" => run(
+            rounds,
+            4093,
+            4349,
+            4093,
+            65535,
+            false,
+            None,
+            sample_row_float,
+            |s| s as f32,
+        ),
+        "sample_row_byte" => run(
+            rounds,
+            4093,
+            4349,
+            4093,
+            4294967295,
+            false,
+            None,
+            sample_row_byte,
+            |s| s as u8,
         ),
         _ => std::process::exit(2),
     };
