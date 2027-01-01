@@ -22,13 +22,15 @@ type FoldTree {
     aliases: List[(u64, u64)]
 }
 
+type FoldCheck: plain + key = FoldSafe | CheckTerms | CheckSpan(u64) | CheckCarry(u64) | CheckHigh
+
 type FoldTotal: plain {
     at: u64,
     op: ir.BinaryOp,
     ty: ir.Int,
     term: u64,
     mask: u64,
-    checked: bool,
+    check: FoldCheck,
     scale: u64,
     count: bool,
     bias: u64,
@@ -57,7 +59,7 @@ fn fold_reason(plan: FoldPlan) -> String {
     if f.count {
         return "comparison_count"
     }
-    if f.checked {
+    if f.check != FoldSafe {
         if rw_signed(f.ty) {
             return "checked_signed_reduction"
         }
@@ -461,12 +463,65 @@ fn fold_initial(pos: u64) -> FoldTotal {
         ty: ir.U64,
         term: PR_NONE,
         mask: PR_NONE,
-        checked: false,
+        check: FoldSafe,
         scale: 1,
         count: false,
         bias: PR_NONE,
         search: None,
     )
+}
+
+fn fold_carry(check: FoldCheck) -> bool {
+    if let CheckCarry(_) = check {
+        true
+    } else {
+        false
+    }
+}
+
+fn fold_magnitude(nodes: List[FoldNode], at: u64, signed: bool) -> Option[u64] {
+    let FoldCast(x, sign) = nodes[at].atom else {
+        return None
+    }
+    let bits = rw_width(nodes[x].ty)
+    if bits >= rw_width(nodes[at].ty) || sign && !signed {
+        return None
+    }
+    if sign {
+        Some(1u64 << (bits - 1))
+    } else {
+        Some((1u64 << bits) - 1)
+    }
+}
+
+fn fold_check(nodes: List[FoldNode], f: FoldTotal, single: bool) -> FoldCheck {
+    if f.check == FoldSafe || f.op != ir.Add && f.op != ir.Sub {
+        return f.check
+    }
+    let signed = rw_signed(f.ty)
+    let top = if f.count {
+        1u64
+    } else if let Some(n) = fold_magnitude(nodes, f.term, signed) {
+        n
+    } else if let FoldOp(ir.Mul, a, d) = nodes[f.term].atom {
+        let x = option.unwrap_or(fold_magnitude(nodes, a, signed), PR_NONE)
+        let y = option.unwrap_or(fold_magnitude(nodes, d, signed), PR_NONE)
+        multiplied(x, y)
+    } else {
+        PR_NONE
+    }
+    let bound = multiplied(top, f.scale)
+    if bound > 0 && bound <= greatest(f.ty) / 32 {
+        return if signed {
+            CheckSpan(bound)
+        } else {
+            CheckCarry(greatest(f.ty) / bound)
+        }
+    }
+    if single && f.ty == ir.U64 && f.scale <= 1u64 << 32 {
+        return CheckHigh
+    }
+    CheckTerms
 }
 
 fn fold_step(
@@ -572,7 +627,7 @@ fn fold_step(
     ) = if let Some(
         ir.Binary(op: op, ty: kind, left: x, right: y, fail: Some(_), ..),
     ) = lane_def(b, u, out) {
-        f.checked = true
+        f.check = CheckTerms
         ir.push(mut tree.proofs, out)
         (op, kind, ir.value_name(x), ir.value_name(y))
     } else if let Some(step) = lane_math(b, s, u, out) {
@@ -625,14 +680,14 @@ fn fold_step(
     }
     f.op = op
     f.ty = ty
-    f.count = f.mask != PR_NONE && op == ir.Add && word_is(words_of(s), term, 1)
-    if f.checked && f.count && !rw_signed(ty) {
+    f.count = f.mask != PR_NONE && (op == ir.Add || op == ir.Sub) && word_is(words_of(s), term, 1)
+    if f.check != FoldSafe && f.count && op == ir.Add && !rw_signed(ty) {
         let most = most_initial(b, bounds, q, pos)
         if most <= greatest(ty) && bounds.top[c.limit] <= greatest(ty) - most {
-            f.checked = false
+            f.check = FoldSafe
         }
     }
-    if f.checked && (op == ir.Add || op == ir.Sub) {
+    if f.check != FoldSafe && (op == ir.Add || op == ir.Sub) {
         if let Some(
             ir.Binary(op: ir.Mul, ty: kind, left: l, right: r, fail: Some(_), ..),
         ) = lane_def(b, u, term) && kind == ty && s.root[ir.value_name(r)] == PR_NONE {
@@ -645,7 +700,7 @@ fn fold_step(
             term = ir.value_name(l)
         }
     }
-    f.term = if f.count && !f.checked && rw_width(ty) > 8 && rw_width(tree.nodes[f.mask].ty) == 8 {
+    f.term = if f.count && f.check == FoldSafe && rw_width(ty) > 8 && rw_width(tree.nodes[f.mask].ty) == 8 {
         let one = fold_node(mut tree, ir.U8, FoldBits(1))
         fold_resize(mut tree, one, ty)
     } else {
@@ -656,7 +711,7 @@ fn fold_step(
         x,
         y,
     ) = tree.nodes[f.term]
-        .atom && (op == ir.Add || op == ir.Sub) && !f.checked && f.mask == PR_NONE {
+        .atom && (op == ir.Add || op == ir.Sub) && f.check == FoldSafe && f.mask == PR_NONE {
         for (fixed, input) in [(x, y), (y, x)] {
             if let FoldWord(v) = tree.nodes[fixed].atom {
                 f.bias = v
@@ -871,7 +926,8 @@ fn fold_plan(
         if pos == c.at || g.moved[v] != PR_NONE || rises_with(g, v) != None {
             continue
         }
-        let f = fold_step(b, s, u, c, g, bounds, q, pos, branch, settled, mut tree)?
+        let mut f = fold_step(b, s, u, c, g, bounds, q, pos, branch, settled, mut tree)?
+        f.check = fold_check(tree.nodes, f, list.len(g.params) == fixed + 1)
         if f.search != None && (fixed != 1 || list.len(g.params) != 2 || b.task_base != 0) {
             return None
         }
@@ -905,7 +961,7 @@ fn fold_plan(
         for f in totals {
             if f.search != None
                 || f.mask != PR_NONE
-                || f.checked
+                || f.check != FoldSafe
                 || f.bias != PR_NONE
                 || f.op != ir.Add && f.op != ir.Sub {
                 return None
@@ -921,13 +977,15 @@ fn fold_plan(
     }
     let f = totals[0]
     let input = fold_input(tree.nodes, f)
-    let pairs = if let PairProducts(
+    let pairs = if f.check == CheckHigh && width == 8 {
+        8u64
+    } else if let PairProducts(
         l,
         r,
     ) = input && list.len(totals) == 1 && rw_width(tree.nodes[l].ty) == rw_width(tree.nodes[r].ty) {
         4u64
     } else if f.count
-        || f.checked
+        || f.check != FoldSafe
         || list.len(totals) > 1
         || list.len(tree.nodes) > 4
         || width == 1 && rw_width(f.ty) > 8 {
@@ -1241,7 +1299,7 @@ fn fold_rule(nodes: List[FoldNode], f: FoldTotal) -> FoldRule {
     }
     let lane = if let ByteSum(_) = input {
         horizontal
-    } else if f.count && !f.checked {
+    } else if f.count && f.check != CheckTerms && f.check != CheckHigh {
         ir.Sub
     } else {
         horizontal
@@ -1354,6 +1412,12 @@ fn fold_limit(mut w: ir.Body, mut g: Front, f: FoldTotal, span: u64) -> LanePair
     } else {
         up
     }
+    if let CheckSpan(n) = f.check {
+        let max = front_constant(mut w, mut g, n)
+        let trips = front_word(mut w, mut g, ir.Div, room, max)
+        front_require(mut w, mut g, span, trips)
+        return lane_op2(mut w, mut g, "zero", [])
+    }
     let mut limit = front_word(mut w, mut g, ir.Div, room, span)
     if f.scale != 1 {
         let scale = front_constant(mut w, mut g, f.scale)
@@ -1448,7 +1512,11 @@ type FoldInput: plain = EachTerm(u64) | ByteSum(u64) | PairProducts(u64, u64)
 
 fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
     let plain = EachTerm(f.term)
-    if f.search != None || f.checked || f.op != ir.Add && f.op != ir.Sub || rw_width(f.ty) <= 8 {
+    if f.search != None
+        || f.check == CheckTerms
+        || f.check == CheckHigh
+        || f.op != ir.Add && f.op != ir.Sub
+        || rw_width(f.ty) <= 8 {
         return plain
     }
     let mut at = f.term
@@ -1663,7 +1731,8 @@ fn fold_prefix(
     let mut rules: List[FoldRule] = []
     let mut used: List[bool] = []
     ir.fill(mut used, list.len(plan.nodes), false)
-    let mut guarded = false
+    let high = plan.totals[0].check == CheckHigh
+    let mut guards = 0u64
     let mut biases: List[u64] = []
     for f in plan.totals {
         let rule = fold_rule(plan.nodes, f)
@@ -1694,15 +1763,24 @@ fn fold_prefix(
             fold_splat(mut w, mut g, identity, rw_width(ty) / 8)
         }
         let mut limit = id
-        if f.checked {
-            guarded = true
+        if high {
+            let max = front_constant(mut w, mut g, (1u64 << 32) / f.scale)
+            front_require(mut w, mut g, span, max)
+            guards = 4
+        } else if let CheckCarry(trips) = f.check {
+            let max = front_constant(mut w, mut g, trips)
+            front_require(mut w, mut g, span, max)
+        } else if f.check != FoldSafe {
+            if f.check == CheckTerms {
+                guards = 1
+            }
             limit = fold_limit(mut w, mut g, f, span)
         }
         ir.push(mut identities, id)
         ir.push(mut limits, limit)
         let n = if list.len(plan.totals) == 1
             && plan.turns * rw_width(ty) >= 512
-            && !f.checked
+            && f.check != CheckTerms
             && !(f.count && rw_width(plan.nodes[f.mask].ty) == 8) {
             4u64
         } else {
@@ -1716,9 +1794,9 @@ fn fold_prefix(
         }
     }
     let slots = (list.len(params) - 1) / 2 / list.len(plan.totals)
-    if guarded {
+    if guards > 0 {
         let zero = front_constant(mut w, mut g, 0)
-        for _ in 0u64 .. 2 {
+        for _ in 0u64 .. guards * 2 {
             ir.push(mut start, value_of(zero))
             ir.push(mut params, fresh_value(mut w))
         }
@@ -1752,7 +1830,11 @@ fn fold_prefix(
     g.opening = pk_pool(mut w, params)
     let k = ir.value_name(params[0])
     let data = fold_values(mut w, mut g, plan, bases, inputs, used, k)
-    let mut bad = LanePair(lo: params[list.len(params) - 2], hi: params[list.len(params) - 1])
+    let mut bad: List[LanePair] = []
+    for i in 0u64 .. guards {
+        let at = list.len(params) - (guards - i) * 2
+        ir.push(mut bad, LanePair(lo: params[at], hi: params[at + 1]))
+    }
     let mut results: List[List[LanePair]] = []
     let next = front_word(mut w, mut g, ir.Add, k, size)
     let mut args: List[ir.ValueId] = [value_of(next)]
@@ -1766,14 +1848,17 @@ fn fold_prefix(
         let pieces = fold_pieces(mut w, mut g, plan, data, f, rules[j], identities[j])
         for i in 0u64 .. list.len(pieces) {
             let part = pieces[i]
-            if f.checked {
+            if high {
+                let slot = i % guards
+                bad[slot] = lane_binary(mut w, mut g, "or", bad[slot], data[f.term][i])
+            } else if f.check == CheckTerms {
                 let raw = if f.scale == 1 {
                     part
                 } else {
                     data[f.term][i]
                 }
                 let excess = fold_exceeds(mut w, mut g, f, raw, limits[j])
-                bad = lane_binary(mut w, mut g, "or", bad, excess)
+                bad[0] = lane_binary(mut w, mut g, "or", bad[0], excess)
             }
             let op = rules[j].lane
             let lane = i % slots
@@ -1785,17 +1870,30 @@ fn fold_prefix(
         }
         ir.push(mut results, take running)
     }
-    if guarded {
-        ir.push(mut args, bad.lo)
-        ir.push(mut args, bad.hi)
+    for pair in bad {
+        ir.push(mut args, pair.lo)
+        ir.push(mut args, pair.hi)
     }
     let mut more = PR_NONE
     front_less(mut w, mut g, next, stop, mut more)
     let again = fresh_edge(mut w, turn, args)
     let done = fresh_edge(mut w, turn + 1, [])
     close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: done))
-    if guarded {
-        let failures = fold_mask_word(mut w, mut g, bad)
+    if high {
+        let a = lane_binary(mut w, mut g, "or", bad[0], bad[2])
+        let d = lane_binary(mut w, mut g, "or", bad[1], bad[3])
+        let pair = lane_binary(mut w, mut g, "or", a, d)
+        let bits = front_word(
+            mut w,
+            mut g,
+            ir.BitOr,
+            ir.value_name(pair.lo),
+            ir.value_name(pair.hi),
+        )
+        let max = front_constant(mut w, mut g, 0xffffffff)
+        front_require(mut w, mut g, bits, max)
+    } else if guards != 0 {
+        let failures = fold_mask_word(mut w, mut g, bad[0])
         let zero = front_constant(mut w, mut g, 0)
         front_require(mut w, mut g, failures, zero)
     }
@@ -1825,7 +1923,15 @@ fn fold_prefix(
                 adjust,
             )
         }
-        left[f.at] = value_of(fold_finish(mut w, mut g, f, rules[j], seed, results[j]))
+        let total = fold_finish(mut w, mut g, f, rules[j], seed, results[j])
+        if high || fold_carry(f.check) {
+            if f.op == ir.Add {
+                front_require(mut w, mut g, seed, total)
+            } else {
+                front_require(mut w, mut g, total, seed)
+            }
+        }
+        left[f.at] = value_of(total)
     }
     fold_resume(mut w, mut g, take left, count, next)
 }
