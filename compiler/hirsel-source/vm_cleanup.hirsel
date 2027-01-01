@@ -13,6 +13,30 @@ fn field_drop(src: Bytes, r: Rule, at: u64, drops: Bytes) -> Result[bool, Refusa
     }
 }
 
+fn range_item(src: Bytes, r: Rule, base: u64) -> Result[u64, Refusal] {
+    let mut c = rest(src, base + 33)
+    if list.word_le::[u64](src, base) != 40
+        || flag(src, mut c)?
+        || small(src, mut c)? != 1
+        || small(src, mut c)? != 3
+        || word(src, mut c)? != 0
+        || byte(src, mut c)? != 2 {
+        return Error(Malformed(base))
+    }
+    let storage = r.layouts[index(src, mut c, list.len(r.layouts))?]
+    for off in [24u64, 32u64] {
+        if word(src, mut c)? != off || byte(src, mut c)? != 0 || byte(src, mut c)? != 9 {
+            return Error(Malformed(base))
+        }
+    }
+    let field_at = one_field(src, storage)?
+    if list.word_le::[u64](src, storage) != 24 || src[field_at] != 4 {
+        return Error(Malformed(storage))
+    }
+    let mut item = rest(src, field_at + 1)
+    index(src, mut item, list.len(r.layouts))
+}
+
 // Inline and array children must form a DAG. A sequence edge breaks the
 // inline chain. Use a postorder walk so the children determine drop needs.
 fn drop_rows(src: Bytes, r: Rule) -> Result[Bytes, Refusal] {
@@ -44,12 +68,16 @@ fn drop_rows(src: Bytes, r: Rule) -> Result[Bytes, Refusal] {
             let size: u64 = list.word_le(src, at)
             let _ = tag(src, mut c, size)?
             let cases = count(src, mut c, 4)?
+            let ranges = repr == closed_ops.TWO_RANGES
+            if ranges {
+                let _ = range_item(src, r, at)?
+            }
             if repr >= 7 && (src[at + 33] != 0 || cases != 1) {
                 return Error(Malformed(at))
             }
             for _ in 0u64 .. cases {
                 let fields = count(src, mut c, 9)?
-                if repr >= 7 && fields != 1 {
+                if repr >= 7 && !ranges && fields != 1 {
                     return Error(Malformed(at))
                 }
                 for _ in 0u64 .. fields {
@@ -59,7 +87,7 @@ fn drop_rows(src: Bytes, r: Rule) -> Result[Bytes, Refusal] {
                     if off > size || field_width(src, r, field_at)? > size - off {
                         return Error(Malformed(field_at))
                     }
-                    if repr >= 7 {
+                    if repr >= 7 && !ranges {
                         if off != 0 || field_width(src, r, field_at)? != size {
                             return Error(Malformed(field_at))
                         }
@@ -170,6 +198,46 @@ fn cleanup_room(mut a: Account, mut held: u64, n: u64) -> Result[(), Refusal] {
     Ok(())
 }
 
+fn release_ranges(
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    mut jobs: List[Job],
+    at: Cell,
+    base: u64,
+) -> Result[(), Refusal] {
+    let child = range_item(src, r, base)?
+    let width = stride(src, r, child)
+    let cap = load(h, plus(at, 16)?, 8, false)?.bits
+    if width == 0 || cap == 0 {
+        return Ok(())
+    }
+    let data = load(h, at, 8, true)?
+    let extent_at = load(h, plus(at, 8)?, 8, false)?.bits
+    let head = load(h, plus(at, 24)?, 8, false)?.bits
+    let n = load(h, plus(at, 32)?, 8, false)?.bits
+    if extent_at > cap || n > extent_at || head >= extent_at {
+        return Error(Malformed(base))
+    }
+    let _ = access(h, data, extent(cap, width)?, 1, true)?
+    release_once(mut h, mut jobs, data)?
+    if r.drops[child] == 2 {
+        let room = extent_at - head
+        let first = if n < room {
+            n
+        } else {
+            room
+        }
+        if first != 0 {
+            list.push(mut jobs, Rows(plus(data, extent(head, width)?)?, child, first))
+        }
+        if n != first {
+            list.push(mut jobs, Rows(data, child, n - first))
+        }
+    }
+    Ok(())
+}
+
 fn release_work(
     src: Bytes,
     r: Rule,
@@ -186,6 +254,11 @@ fn release_work(
                     continue
                 }
                 let base = r.layouts[id]
+                if src[base + 32] == closed_ops.TWO_RANGES {
+                    release_ranges(src, r, mut h, mut jobs, at, base)?
+                    cleanup_room(mut a, mut held, list.len(jobs))?
+                    continue
+                }
                 let mut c = rest(src, base + 33)
                 let arm: u64 = if src[c.at] == 0 {
                     0

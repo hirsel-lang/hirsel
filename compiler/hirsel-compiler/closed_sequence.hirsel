@@ -637,6 +637,7 @@ fn grows(kind: u8) -> bool {
         || kind == check.LIST_FILL
         || kind == check.LIST_APPEND
         || kind == check.LIST_RESERVE
+        || kind == check.SLOT_EXTEND
 }
 
 // COPY has quantum 4096 and zero fixed work. In a guest the existing
@@ -1620,6 +1621,8 @@ fn clone_list_value(
         ir.dup(s)
     } else if let Some(s) = ir.map_get(ids.sequence_items, t) {
         ir.dup(s)
+    } else if octets(c, t) {
+        octet_item()
     } else {
         return Error(Expression(at.index))
     }
@@ -1684,8 +1687,8 @@ fn clone_list_value(
             push_row(mut w, dst_base, home)?
         }
     } else if plain {
-        let src_el = sequence_place(c, ids, mut w, from_base, at_slot, item)?
-        let dst_el = sequence_place(c, ids, mut w, dst_base, idx, item)?
+        let src_el = list_elem_place(c, ids, mut w, t, item, from_base, at_slot)?
+        let dst_el = list_elem_place(c, ids, mut w, t, item, dst_base, idx)?
         if option.is_some(declared(c, ids, item)) {
             transfer(mut w, dst_el, src_el)
         } else {
@@ -1697,8 +1700,8 @@ fn clone_list_value(
             ir.truncate(mut w.owned_text, mark)
             return Error(Expression(at.index))
         }
-        let src_el = sequence_place(c, ids, mut w, from_base, at_slot, item)?
-        let dst_el = sequence_place(c, ids, mut w, dst_base, idx, item)?
+        let src_el = list_elem_place(c, ids, mut w, t, item, from_base, at_slot)?
+        let dst_el = list_elem_place(c, ids, mut w, t, item, dst_base, idx)?
         let sv = address_of(mut w, src_el, child.row)
         let _ = clone_value(m, c, ids, mut w, item, sv, dst_el, at)?
     }
@@ -1952,6 +1955,79 @@ fn list_reserve_call(
     Ok(address_of(mut w, dst, out_layout.row))
 }
 
+fn extend_slots_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let t = edited_type(c, first)
+    let (Some(layout), Some(item)) = (declared(c, ids, t), types.element(c.tys, t)) else {
+        return Error(Layout(t))
+    }
+    let ptr = edited(m, c, ids, mut w, first)?
+    let extent = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    let wrapped = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+    if zero_sized(c, ids, item) {
+        set_length(mut w, ptr, layout.row, extent)?
+        return Ok(check.NONE)
+    }
+    let storage = if let Some(el) = ir.map_get(ids.owned_items, t) {
+        ir.dup(el)
+    } else if octets(c, t) {
+        octet_item()
+    } else {
+        sequence_item(ids, t)
+    }
+    let zero = literal(mut w, types.U64, 0)?
+    let root = declared_place(mut w, 1, ptr, layout.row)
+    let old = header_word(mut w, root, 1)?
+    let empty = binary(mut w, source.syntax.EQ, types.U64, old, zero)?
+    let fresh = block(mut w)
+    let again = block(mut w)
+    let ready = block(mut w)
+    split(mut w, empty, fresh, again)
+    start(mut w, fresh, 0)
+    let _ = with_sequence_capacity(mut w, ids, extent, root, layout.row, storage, 8)?
+    jump(mut w, ready)
+    start(mut w, again, 0)
+    let (extra, _) = arithmetic(mut w, 1, extent, old, false)?
+    reserve_sequence(mut w, ids, ptr, extra, layout.row, storage)?
+    jump_to(mut w, ready)
+    let grown = declared_place(mut w, 1, ptr, layout.row)
+    let cap = header_word(mut w, grown, 2)?
+    let held = range_end(mut w, zero, extent, cap, false)?
+    set_length(mut w, ptr, layout.row, held)?
+    let _ = range_end(mut w, old, wrapped, held, true)?
+    let _ = range_end(mut w, zero, wrapped, held, true)?
+    let (_, done) = nonempty(mut w, wrapped)?
+    if types.plain(m, c.tys, c.field_ty, item) {
+        let base = declared_place(mut w, 1, ptr, layout.row)
+        let from = list_elem_place(c, ids, mut w, t, item, base, zero)?
+        let to = list_elem_place(c, ids, mut w, t, item, base, old)?
+        copy_sequence(mut w, to, from, wrapped, octets(c, t))
+        jump(mut w, done)
+    } else {
+        let one = literal(mut w, types.U64, 1)?
+        let mut step = range_head(mut w, zero, wrapped, done)?
+        let (dst, _) = arithmetic(mut w, 0, old, step.index, false)?
+        let base = declared_place(mut w, 1, ptr, layout.row)
+        let n = header_word(mut w, base, 1)?
+        for at in [step.index, dst] {
+            let valid = binary(mut w, source.syntax.LT, types.U64, at, n)?
+            require_in_bounds(mut w, valid)
+        }
+        let from = sequence_place(c, ids, mut w, base, step.index, item)?
+        let to = sequence_place(c, ids, mut w, base, dst, item)?
+        transfer(mut w, to, from)
+        advance(mut w, mut step, one)?
+    }
+    start(mut w, done, 0)
+    Ok(check.NONE)
+}
+
 fn list_set_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1959,10 +2035,15 @@ fn list_set_call(
     mut w: Writer,
     args: source.syntax.Range,
     output: u32,
+    kind: u8,
 ) -> Result[u32, Issue] {
     let first = check.arg(m, args, 0).value
     let second = check.arg(m, args, 1).value
-    let third = check.arg(m, args, 2).value
+    let third = if kind == check.SLOT_TAKE {
+        first
+    } else {
+        check.arg(m, args, 2).value
+    }
     let t = edited_type(c, first)
     let owned = option.is_some(ir.map_get(ids.owned_items, t))
     if !scalar_list(c, ids, t) && !owned {
@@ -1977,7 +2058,9 @@ fn list_set_call(
     let mark = list.len(w.owned_text)
     let ptr = edited(m, c, ids, mut w, first)?
     let at_idx = index_u64(m, c, ids, mut w, second)?
-    let src = if empty_type(item) {
+    let src = if kind == check.SLOT_TAKE {
+        check.NONE
+    } else if empty_type(item) {
         let _ = expression(m, c, ids, mut w, third)?
         check.NONE
     } else if option.is_some(declared(c, ids, item)) {
@@ -1998,6 +2081,10 @@ fn list_set_call(
         release_text(mut w, mark)
         return Ok(check.NONE)
     }
+    if kind == check.SLOT_PUT && zero_sized(c, ids, item) {
+        element_moved(m, c, mut w, third, mark)
+        return Ok(check.NONE)
+    }
     if zero_sized(c, ids, item) {
         let Some(il) = declared(c, ids, item) else {
             return Error(Layout(item))
@@ -2007,7 +2094,9 @@ fn list_set_call(
         } else {
             output
         }
-        element_moved(m, c, mut w, third, mark)
+        if kind != check.SLOT_TAKE {
+            element_moved(m, c, mut w, third, mark)
+        }
         return Ok(address_of(mut w, dst, il.row))
     }
     let root = declared_place(mut w, 1, ptr, layout.row)
@@ -2016,6 +2105,11 @@ fn list_set_call(
     } else {
         sequence_place(c, ids, mut w, root, at_idx, item)?
     }
+    if kind == check.SLOT_PUT {
+        settle(c, ids, mut w, item, place_at, src)
+        element_moved(m, c, mut w, third, mark)
+        return Ok(check.NONE)
+    }
     if let Some(il) = declared(c, ids, item) {
         let dst = if output == check.NONE {
             declared_slot(mut w, il.row, il.size)
@@ -2023,12 +2117,16 @@ fn list_set_call(
             output
         }
         transfer(mut w, dst, place_at)
-        transfer(mut w, place_at, src)
-        element_moved(m, c, mut w, third, mark)
+        if kind == check.LIST_SET {
+            transfer(mut w, place_at, src)
+            element_moved(m, c, mut w, third, mark)
+        }
         return Ok(address_of(mut w, dst, il.row))
     }
     let old = read(mut w, place_at, item)?
-    write(mut w, place_at, src)
+    if kind == check.LIST_SET {
+        write(mut w, place_at, src)
+    }
     release_text(mut w, mark)
     Ok(old)
 }

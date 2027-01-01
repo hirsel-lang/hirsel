@@ -161,7 +161,7 @@ computes, with `Option` and `Result` taking bounds as tuples do. `Task[R]` and `
 result stored by a handle or set. `Cell[T]` is a handle to a separately admitted node that owns a
 cell's payload, and `Log[E: inert]` is the `log` module's opaque library type over a
 `Cell[List[E]]` ([MEM-29](memory.md#mem-29-append-only-logs-and-task-local-cells)), as
-`Deque[T]` (over a `List[Option[T]]` ring) and `Heap[T]` are library types over `List`; and `StaticFn[F]` designates static
+`Deque[T]` owns dense ring storage and `Heap[T]` uses a `List`. `StaticFn[F]` designates static
 identity bytes, a revision and a function ([PROG-9](programs.md#prog-9-code-descriptors)).
 
 ## Contracts the signatures do not state
@@ -642,8 +642,10 @@ Outcome: success.
   and one add or subtract at every capacity. Each deque call is one
   [MEM-30](budgets.md#mem-30-step-bounds) step at every capacity, as any core call is;
   `remove` adds the work steps of the elements it shifts (MEM-30's work table), and growth,
-  `reserve` and `clone` move each element once. A `Deque` is cleaned as its ring `List` is,
-  from slot 0 up, so in front-to-back order only when the live interval does not wrap; a
+  `reserve` and `clone` move each element once. The initialized ranges are
+  `h .. h + k` and `0 .. len − k`, where `k = min(len, c − h)`. The cursor borrows
+  these ranges as contiguous slices. Cleanup visits only these ranges, in increasing
+  physical slot order, even after a failing destructor. A
   `Heap` is cleaned in an unspecified order. A heap compares with `<` on an `ordered` type,
   which never fails, so only `sort_stable` calls a caller's comparator. Both are core Hirsel
   code over `List`, checked as any other CoreIR is; no library module provides a deque or a

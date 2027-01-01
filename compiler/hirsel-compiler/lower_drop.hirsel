@@ -394,6 +394,7 @@ pub fn classify(
             || kind == check.STATIC_TEXT
             || kind == check.CLONE
             || kind == check.LIST_SET
+            || kind == check.SLOT_TAKE
             || kind == check.LIST_POP
             || kind == check.SWAP_REMOVE
             || kind == check.LIST_REMOVE
@@ -457,7 +458,7 @@ fn arg_level(kind: u8, i: u64) -> u8 {
     if kind == check.LIST_PUSH && i == 1 {
         return OWN
     }
-    if (kind == check.LIST_INSERT || kind == check.LIST_SET) && i == 2 {
+    if (kind == check.LIST_INSERT || kind == check.LIST_SET || kind == check.SLOT_PUT) && i == 2 {
         return OWN
     }
     VIEW
@@ -2257,6 +2258,41 @@ fn release_payload(
     drop_value(m, c, mut l, t, data)
 }
 
+fn pack_live_slots(
+    mut l: Lower,
+    ptr: ir.ValueId,
+    head: ir.ValueId,
+    count: ir.ValueId,
+    stride: u64,
+) {
+    let cap = read_word(mut l, ptr, 1)
+    let partial = compare(mut l, ir.Lt, types.U64, cap, count)
+    let n = select(mut l, partial, cap, count)
+    store_word(mut l, ptr, 1, n)
+    if stride == 0 {
+        return
+    }
+    let room = wrap(mut l, ir.Sub, cap, head)
+    let fits = compare(mut l, ir.Le, types.U64, n, room)
+    let high = select(mut l, fits, n, room)
+    let low = wrap(mut l, ir.Sub, n, high)
+    let hole = compare(mut l, ir.Ne, types.U64, low, head)
+    let zero = constant(mut l, 0)
+    let some = compare(mut l, ir.Ne, types.U64, high, zero)
+    let shift = wrap(mut l, ir.BitAnd, hole, some)
+    let relocate = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, shift, relocate, done)
+    l.cur = Some(relocate)
+    let src = element_address(mut l, ptr, head, stride)
+    let dst = element_address(mut l, ptr, low, stride)
+    let width = constant(mut l, stride)
+    let span = wrap(mut l, ir.Mul, width, high)
+    let _ = runtime3(mut l, "move_bytes", dst, src, span, 0, false)
+    jump0(mut l, done)
+    l.cur = Some(done)
+}
+
 // Release the parts of a value `v` of type `t` that is not itself a string or a list.
 fn drop_parts(
     m: source.syntax.Module,
@@ -2434,6 +2470,23 @@ fn drop_parts(
         for i in 0u64 .. n {
             drop_value(m, c, mut l, el, slice(v, i * w, w))
         }
+        return
+    }
+    if let Some(el) = deque_element(m, c, t) {
+        if !needs_drop(m, c, mut l, el) {
+            free_owned_list(mut l, v[0])
+            return
+        }
+        let none = list_moved(mut l, v[0])
+        let live = block(mut l, 0)
+        let done = block(mut l, 0)
+        branch(mut l, none, done, live)
+        l.cur = Some(live)
+        pack_live_slots(mut l, v[0], v[1], v[2], element_size(m, c, el))
+        let storage = types.payload(m, c.tys, c.field_ty, t, 0)[0]
+        drop_words(m, c, mut l, storage, [v[0]], false)
+        jump0(mut l, done)
+        l.cur = Some(done)
         return
     }
     if types.is_product(c.tys, t) {
@@ -2638,6 +2691,9 @@ fn drop_from_ptr(
             drop_parts_from_ptr(m, c, mut l, ptr, parts, None)
         }
         return true
+    }
+    if deque_element(m, c, t) != None {
+        return false
     }
     if types.is_product(c.tys, t) && resource_of(m, c, t) == None {
         if let Some(fields) = reader_fields(m, c, t, 0) {
