@@ -267,6 +267,42 @@ fn owner_binding(name: String, take header: String) -> Result[OwnerBinding, Arch
             WaylandCallback,
             VulkanTable,
         ),
+        "com.open" => (
+            100,
+            [
+                "GetCurrentThreadId",
+                "VirtualAlloc",
+                "GetProcessHeap",
+                "HeapAlloc",
+                "HeapFree",
+                "ExitProcess",
+                "LoadLibraryExW",
+                "GetProcAddress",
+                "VirtualFree",
+                "AddVectoredExceptionHandler",
+                "RemoveVectoredExceptionHandler",
+                "CoInitializeEx",
+                "CoUninitialize",
+                "CoCreateInstance",
+                "GetModuleHandleW",
+                "RegisterClassExW",
+                "CreateWindowExW",
+                "GetWindowLongPtrW",
+                "SetWindowLongPtrW",
+                "DefWindowProcW",
+                "DestroyWindow",
+                "PeekMessageW",
+                "TranslateMessage",
+                "DispatchMessageW",
+                "ShowWindow",
+            ],
+            WindowsThread,
+            NoProjection,
+        ),
+        "com.publish" => (101, [], NoCallbacks, NoProjection),
+        "com.receive" => (102, [], NoCallbacks, NoProjection),
+        "com.pump" => (103, [], NoCallbacks, NoProjection),
+        "com.release" => (104, [], NoCallbacks, NoProjection),
         "win32.session.open" => (1, win32_cells(), WindowCallback, VulkanTable),
         "win32.packet" => (80, [], NoCallbacks, WindowPacket),
         "win32.next" => (81, [], NoCallbacks, NoProjection),
@@ -1476,6 +1512,7 @@ fn system_thunk(
     link: SystemLink,
     packets: RetainedPackets,
     slots: Map[String, u64],
+    decision: Option[u64],
     mut d: Ledger,
 ) -> Result[u64, ArchiveError] {
     let apple = p.machine == AppleArm
@@ -1575,6 +1612,13 @@ fn system_thunk(
     if owner.callbacks == WindowCallback || owner.callbacks == WindowsThread {
         window_bridges(mut p, base, mut d)?
     }
+    if owner.operation == 100 {
+        let Some(descriptor) = decision else {
+            return Error(Refusal("missing native decision"))
+        }
+        data_word(mut p, base + 48, Some(InData(descriptor)), 0, mut d)?
+        com_interfaces(mut p, base, binding, mut d)?
+    }
     for i in 0u64 .. leaves {
         let slot = 8 * (i + 1)
         let code = callback_code(p.machine, slot, owner.callbacks == AudioCallback)
@@ -1608,4 +1652,245 @@ fn system_thunk(
         list.push(mut p.functions, (clone(string.as_bytes(binding)), at, size))
     }
     Ok(at)
+}
+
+fn com_parts(s: String, sep: String) -> List[String] {
+    let mut parts: List[String] = []
+    let mut start = 0u64
+    while let Some((part, next)) = string.next_split(s, start, sep) {
+        list.push(mut parts, clone(part))
+        start = next
+    }
+    take parts
+}
+
+fn com_number(s: String, limit: u64) -> Result[u64, ArchiveError] {
+    let Ok(n) = int.parse::[u64](s) else {
+        return Error(Refusal("expected a COM index, got \(s)"))
+    }
+    if n > limit { return Error(Refusal("COM index out of range: \(s)")) }
+    Ok(n)
+}
+
+fn com_guid(mut data: Bytes, at: u64, id: String) -> Result[(), ArchiveError] {
+    let raw = std.hex.decode_string(id) ?=> |_| Refusal("invalid COM interface id")
+    if list.len(raw) != 16 { return Error(Refusal("expected a 16-byte COM interface id")) }
+    for i in 0u64 .. 16 {
+        let j = if i < 4 { 3 - i } else if i < 8 { i ^ 1 } else { i }
+        data[at + i] = raw[j]
+    }
+    Ok(())
+}
+
+fn com_status(mut data: Bytes, at: u64, value: String) -> Result[(), ArchiveError] {
+    let n = std.int.parse_uint(value, 16) ?=> |_| Refusal("invalid COM HRESULT")
+    if n < 0x80000000 || n > 0xffffffff { return Error(Refusal("expected a failing HRESULT")) }
+    list.set_word_le(mut data, at, n)
+    Ok(())
+}
+
+fn com_argument(s: String, count: u64) -> Result[u64, ArchiveError] {
+    let parts = com_parts(s, ":")
+    let (kind, fields) = match parts[0] {
+        "skip" => (0u64, 0u64),
+        "in" => (1, 1),
+        "record" => (2, 3),
+        "utf16" => (3, 1),
+        "out" => (4, 2),
+        "text" => (5, 2),
+        "array" => (6, 4),
+        "unless" => (7, 4),
+        "variant" => (8, 0),
+        "object" => (9, 0),
+        "bstr" => (10, 0),
+        "ids" => (11, 0),
+        "double" => (12, 1),
+        "guid" => (13, 1),
+        "rect" => (14, 0),
+        _ => return Error(Refusal("unknown COM argument \(s)")),
+    }
+    if list.len(parts) != fields + 1 { return Error(Refusal("invalid COM argument \(s)")) }
+    let mut v = [0u64; 4]
+    let mut bits = kind
+    for i in 0u64 .. fields {
+        v[i] = com_number(parts[i + 1], 255)?
+        bits |= v[i] << (8 + 8 * i)
+    }
+    if kind == 1 && v[0] > 7 || kind == 12 && v[0] > 6 || kind == 13 && v[0] > 4
+        || kind == 3 && v[0] >= count || kind == 5 && (v[0] >= count || v[1] > 7)
+        || (kind == 2 || kind == 4 || kind == 6 || kind == 7)
+            && (v[1] == 0 || v[0] + v[1] > 8 || kind != 4 && v[2] >= count)
+        || kind == 6 && v[3] > 7 {
+        return Error(Refusal("COM argument refers outside the packet: \(s)"))
+    }
+    Ok(bits)
+}
+
+fn com_entry(mut p: Placement, base: u64, cell: u64, method: u64, mut d: Ledger)
+    -> Result[(), ArchiveError] {
+    let bridge = window_entry()
+    let mut code: Bytes = []
+    for i in 0u64 .. 3 {
+        let arg: u64 = list.word_le(p.data, method + 40 + i * 8)
+        if arg & 255 == 12 {
+            list.append(mut code, b"\x66\x0f\xd6")
+            list.push(mut code, int.narrow(0x4c + i * 8))
+            list.push(mut code, 0x24)
+        } else if i == 0 {
+            list.append(mut code, b"\x48\x89\x54\x24")
+        } else if i == 1 {
+            list.append(mut code, b"\x4c\x89\x44\x24")
+        } else {
+            list.append(mut code, b"\x4c\x89\x4c\x24")
+        }
+        list.push(mut code, int.narrow(16 + i * 8))
+    }
+    list.append(mut code, list.slice(bridge, 0, WINDOW_ENTRY_CALL - 11))
+    list.append(mut code, b"\x0f\xae\x9c\x24\xa0\x00\x00\x00\xd9\xbc\x24\xa4\x00\x00\x00")
+    list.append(mut code, b"\x48\x8d\xb4\x24\xc8\x00\x00\x00\x48\x8d\x15")
+    let offset = list.len(code)
+    list.append(mut code, b"\x00\x00\x00\x00\xff\x15\x00\x00\x00\x00")
+    list.append(mut code, b"\x0f\xae\x94\x24\xa0\x00\x00\x00\xd9\xac\x24\xa4\x00\x00\x00")
+    list.append(mut code, list.slice(bridge, WINDOW_ENTRY_CALL + 4, list.len(bridge)))
+    charge(mut d, list.len(code) + 15)?
+    let at = grow(mut p.text, mut p.text_align, 16)
+    list.append(mut p.text, code)
+    for (site, to) in [(at + offset, method), (at + offset + 6, base + 32)] {
+        row(mut d, list.len(p.fixups), 40)?
+        list.push(mut p.fixups, Pc32(site: site, target: InData(to), addend: -4))
+    }
+    data_word(mut p, cell, Some(InText(at)), 0, mut d)
+}
+
+fn com_method(mut p: Placement, base: u64, cell: u64, slot: u64, line: String, reader: bool,
+    mut d: Ledger) -> Result[(), ArchiveError] {
+    let method = descriptor_space(mut p, 128, mut d)?
+    let fields = com_parts(line, " ")
+    let n = list.len(fields)
+    if slot < 3 {
+        list.set_word_le(mut p.data, method, slot)
+    } else if !reader && n == 1 && (line == "advise" || line == "unadvise") {
+        list.set_word_le(mut p.data, method, if line == "advise" { 3u64 } else { 4u64 })
+    } else if n == 2 && fields[0] == "refuse" {
+        list.set_word_le(mut p.data, method, 6u64)
+        com_status(mut p.data, method + 8, fields[1])?
+    } else {
+        if n < 3 || n > 13 { return Error(Refusal("invalid COM method \(line)")) }
+        let allowed = match fields[0] {
+            "answer" => 2u64,
+            "install" if !reader => 6,
+            "call" if !reader => 26,
+            "post" if reader => 32,
+            _ => return Error(Refusal("invalid callback operation \(line)")),
+        }
+        list.set_word_le(mut p.data, method, 5u64)
+        list.set_word_le(mut p.data, method + 8, com_number(fields[1], 0xffffffff)?)
+        list.set_word_le(mut p.data, method + 16, com_number(fields[2], 255)?)
+        list.set_word_le(mut p.data, method + 24, allowed)
+        list.set_word_le(mut p.data, method + 32, n - 3)
+        for i in 3u64 .. n {
+            list.set_word_le(mut p.data, method + 40 + 8 * (i - 3), com_argument(fields[i], n - 3)?)
+        }
+    }
+    let allowed: u64 = list.word_le(p.data, method + 24)
+    if allowed == 26 && (n != 5 || fields[3] != "in:0" || fields[4] != "out:0:1") {
+        return Error(Refusal("a call takes a scalar and returns a status"))
+    }
+    com_entry(mut p, base, cell, method, mut d)
+}
+
+fn com_interfaces(mut p: Placement, base: u64, binding: String, mut d: Ledger)
+    -> Result[(), ArchiveError] {
+    let lines = com_parts(binding, "|")
+    let n = list.len(lines)
+    if n < 5 || n > 257 { return Error(Refusal("missing COM contract")) }
+    let mode = com_parts(lines[2], " ")
+    if list.len(mode) != 2 || mode[0] != "reader" && mode[0] != "owner" {
+        return Error(Refusal("expected the COM thread model and detached HRESULT"))
+    }
+    let reader = mode[0] == "reader"
+    let contract = descriptor_space(mut p, 160, mut d)?
+    data_word(mut p, base + 40, Some(InData(contract)), 0, mut d)?
+    list.set_word_le(mut p.data, contract, if reader { 1u64 } else { 0u64 })
+    com_status(mut p.data, contract + 8, mode[1])?
+    let mut k = 3u64
+    if string.starts_with(lines[k], "sink ") {
+        let sink = com_parts(lines[k], " ")
+        if reader || list.len(sink) != 6 { return Error(Refusal("invalid COM sink contract")) }
+        com_guid(mut p.data, contract + 16, sink[1])?
+        list.set_word_le(mut p.data, contract + 32, com_number(sink[2], 255)?)
+        com_status(mut p.data, contract + 40, sink[3])?
+        list.set_word_le(mut p.data, contract + 48, com_number(sink[4], 255)?)
+        list.set_word_le(mut p.data, contract + 56, com_number(sink[5], 255)?)
+        k += 1
+    }
+    if k < n && string.starts_with(lines[k], "connect ") {
+        let client = com_parts(lines[k], " ")
+        if list.len(client) != 4 { return Error(Refusal("invalid COM client contract")) }
+        com_guid(mut p.data, contract + 88, client[1])?
+        com_guid(mut p.data, contract + 104, client[2])?
+        let slot = com_number(client[3], 255)?
+        if slot < 3 { return Error(Refusal("invalid client slot")) }
+        list.set_word_le(mut p.data, contract + 120, slot)
+        k += 1
+    }
+    if k < n && string.starts_with(lines[k], "window ") {
+        let w = com_parts(lines[k], " ")
+        if list.len(w) != 6 { return Error(Refusal("invalid COM window contract")) }
+        list.set_word_le(mut p.data, contract + 80, com_number(w[1], 65535)?)
+        list.set_word_le(mut p.data, contract + 128, com_number(w[2], 0xffffffff)?)
+        let path = descriptor_space(mut p, 2 * (string.byte_len(w[3]) + 1), mut d)?
+        for i in 0u64 .. string.byte_len(w[3]) {
+            let b = string.as_bytes(w[3])[i]
+            if !(b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z'
+                || b >= b'0' && b <= b'9' || b == b'.' || b == b'_') {
+                return Error(Refusal("expected a System32 library name"))
+            }
+            p.data[path + i * 2] = b
+        }
+        data_word(mut p, contract + 136, Some(InData(path)), 0, mut d)?
+        system_literal(mut p, contract + 144, w[4], mut d)?
+        system_literal(mut p, contract + 152, w[5], mut d)?
+        k += 1
+    }
+    let bridge = window_entry()
+    let mut handler = clone(list.slice(bridge, 0, WINDOW_ENTRY_CALL - 11))
+    list.append(mut handler, b"\x48\x8d\x35")
+    let offset = list.len(handler)
+    list.append(mut handler, b"\x00\x00\x00\x00\xff\x15\x00\x00\x00\x00")
+    list.append(mut handler, list.slice(bridge, WINDOW_ENTRY_CALL + 4, list.len(bridge)))
+    charge(mut d, list.len(handler) + 15)?
+    let hook = grow(mut p.text, mut p.text_align, 16)
+    list.append(mut p.text, handler)
+    for (site, to) in [(hook + offset, base), (hook + offset + 6, base + 320)] {
+        row(mut d, list.len(p.fixups), 40)?
+        list.push(mut p.fixups, Pc32(site: site, target: InData(to), addend: -4))
+    }
+    data_word(mut p, base + 56, Some(InText(hook)), 0, mut d)?
+    let table = descriptor_space(mut p, 32 * 32, mut d)?
+    data_word(mut p, contract + 72, Some(InData(table)), 0, mut d)?
+    let mut count = 0u64
+    while k < n {
+        let head = com_parts(lines[k], " ")
+        if list.len(head) != 3 || head[0] != "interface" || count >= 32 {
+            return Error(Refusal("invalid interface row \(lines[k])"))
+        }
+        let at = table + 32 * count
+        list.set_word_le(mut p.data, at, com_number(head[1], 255)?)
+        com_guid(mut p.data, at + 8, head[2])?
+        k += 1
+        let first = k
+        while k < n && !string.starts_with(lines[k], "interface ") { k += 1 }
+        let slots = 3 + k - first
+        let vtable = descriptor_space(mut p, slots * 8, mut d)?
+        data_word(mut p, at + 24, Some(InData(vtable)), 0, mut d)?
+        for slot in 0u64 .. slots {
+            let rule = if slot < 3 { "unknown" } else { clone(lines[first + slot - 3]) }
+            com_method(mut p, base, vtable + slot * 8, slot, rule, reader, mut d)?
+        }
+        count += 1
+    }
+    if count == 0 { return Error(Refusal("empty COM table")) }
+    list.set_word_le(mut p.data, contract + 64, count)
+    Ok(())
 }

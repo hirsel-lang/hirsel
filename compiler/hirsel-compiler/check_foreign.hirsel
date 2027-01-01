@@ -624,7 +624,7 @@ fn system_rows(
         if !cfg_is(doc, row, source.hdata.CALL, "SystemTarget") {
             return Error("expected SystemTarget")
         }
-        cfg_fields(doc, row, ["target", "system", "bundle", "bindings"])?
+        cfg_fields(doc, row, ["target", "system", "bundle", "bindings", "callbacks"])?
         let target = cfg_text(doc, cfg_get(doc, row, "target")?)?
         if !foreign_target(target) {
             return Error("invalid System target \(target)")
@@ -638,10 +638,34 @@ fn system_rows(
         for j in 0u32 .. libraries.count {
             ir.push(mut system, cfg_text(doc, source.hdata.child(doc, names, j))?)
         }
+        let mut contract = ir.empty_text()
+        if let Some(items) = cfg_option(doc, row, "callbacks")? {
+            let count = source.hdata.node(doc, items)
+            if count.kind != source.hdata.LIST || count.count < 3 || count.count > 256 {
+                return Error("expected a callback contract of 3 to 256 rows")
+            }
+            for j in 0u32 .. count.count {
+                let line = cfg_text(doc, source.hdata.child(doc, items, j))?
+                if string.is_empty(line) || string.byte_len(line) > 1024
+                    || string.contains(line, "|") || string.contains(line, "\n") {
+                    return Error("invalid callback contract line")
+                }
+                ir.put_text(mut contract, "|")
+                ir.put_text(mut contract, line)
+            }
+        }
         let mut bindings: List[(String, String)] = []
         for (name, value) in cfg_pairs_of(doc, cfg_get(doc, row, "bindings")?, "bindings")? {
-            ir.push(mut bindings, (clone(name), cfg_text(doc, value)?))
+            let mut id = cfg_text(doc, value)?
+            if string.contains(id, "|") { return Error("invalid System binding") }
+            if id == "com.open" {
+                if string.is_empty(contract) { return Error("com.open needs one callback contract") }
+                ir.put_text(mut id, contract)
+                contract = ir.empty_text()
+            }
+            ir.push(mut bindings, (clone(name), take id))
         }
+        if !string.is_empty(contract) { return Error("unused callback contract") }
         let bundle = bundle_rows(doc, row, target)?
         ir.push(
             mut out,
@@ -2510,10 +2534,55 @@ pub type ForeignUnit: key {
     callbacks: List[(String, String, u32)]
 }
 
+fn decision_pin(input: MemberInput) -> String {
+    let mut tag = b"hirsel.callback-sources.v1"
+    for package in input.packages {
+        push_u64_le_store(mut tag, string.byte_len(package.id))
+        ir.extend(mut tag, string.as_bytes(package.id))
+        push_u64_le_store(mut tag, list.len(package.aliases))
+        for alias in package.aliases {
+            push_u64_le_store(mut tag, string.byte_len(alias.alias))
+            ir.extend(mut tag, string.as_bytes(alias.alias))
+            push_u64_le_store(mut tag, int.widen(alias.package))
+        }
+    }
+    for unit in input.units {
+        push_u64_le_store(mut tag, int.widen(unit.package))
+        push_u64_le_store(mut tag, list.len(unit.module))
+        for part in unit.module {
+            push_u64_le_store(mut tag, string.byte_len(part))
+            ir.extend(mut tag, string.as_bytes(part))
+        }
+        push_u64_le_store(mut tag, unit.len)
+        ir.extend(mut tag, list.slice(input.text, unit.start, unit.start + unit.len))
+    }
+    store_hex_inline(sha256.hash(tag))
+}
+
 pub fn foreign_units(input: MemberInput) -> List[ForeignUnit] {
     let mut out: List[ForeignUnit] = ir.empty_list()
     for (u, code) in input.foreign {
-        ir.push(mut out, foreign_row(ir.narrow(u), code))
+        let mut row = foreign_row(ir.narrow(u), code)
+        if let SystemCode(system) = view code {
+            for target in system.targets {
+                for (_, id) in target.bindings {
+                    if string.starts_with(id, "com.open|") {
+                        let mut targets = clone(system.targets)
+                        let pin = decision_pin(input)
+                        for i in 0u64 .. list.len(targets) {
+                            for j in 0u64 .. list.len(targets[i].bindings) {
+                                if targets[i].bindings[j].1 == id {
+                                    ir.put_text(mut targets[i].bindings[j].1, "|sha256 ")
+                                    ir.put_text(mut targets[i].bindings[j].1, pin)
+                                }
+                            }
+                        }
+                        row.code = Some(source.system_plan.table(thread_byte(system.thread), targets))
+                    }
+                }
+            }
+        }
+        ir.push(mut out, take row)
     }
     out
 }
@@ -2788,6 +2857,51 @@ pub fn resolve_guest(
 }
 
 pub fn guest_body(m: source.syntax.Module, c: Checked, root: u32) -> Result[(), String] {
+    callback_body(m, c, root, false)
+}
+
+pkg fn decision_body(m: source.syntax.Module, c: Checked, root: u32) -> Result[(), String] {
+    let f = view m.functions[int.widen(root)]
+    if f.visibility != source.syntax.PUBLIC || f.generics.len != 0 || f.secret_fn
+        || is_any_test(f) || signature_only(f) {
+        return Error("FFI-3: expected a public, monomorphic decision")
+    }
+    callback_body(m, c, root, true)
+}
+
+fn acyclic_decision(graph: CardGraph) -> Result[(), String] {
+    let mut incoming: List[u64] = ir.empty_list()
+    ir.fill(mut incoming, list.len(graph.nodes), 0u64)
+    for node in graph.nodes {
+        for child in node.children {
+            incoming[int.widen(graph.slot[int.widen(child)])] += 1
+        }
+    }
+    let mut ready: List[u64] = []
+    for k in 0u64 .. list.len(incoming) {
+        if incoming[k] == 0 { list.push(mut ready, k) }
+    }
+    let mut count = 0u64
+    while let Some(k) = ir.pop(mut ready) {
+        count += 1
+        for child in graph.nodes[k].children {
+            let at: u64 = int.widen(graph.slot[int.widen(child)])
+            incoming[at] -= 1
+            if incoming[at] == 0 { list.push(mut ready, at) }
+        }
+    }
+    if count != list.len(graph.nodes) {
+        return Error("FFI-3: a callback decision reaches recursion")
+    }
+    Ok(())
+}
+
+fn callback_body(
+    m: source.syntax.Module,
+    c: Checked,
+    root: u32,
+    decision: bool,
+) -> Result[(), String] {
     let graph = card_graph(
         m,
         c.kind,
@@ -2798,6 +2912,7 @@ pub fn guest_body(m: source.syntax.Module, c: Checked, root: u32) -> Result[(), 
         card_table(),
         [root],
     )
+    if decision { acyclic_decision(graph)? }
     let mut spare = bare_nodes(0)
     for k in 0u64 .. list.len(graph.rows) {
         let i: u64 = int.widen(graph.rows[k])
@@ -2813,6 +2928,9 @@ pub fn guest_body(m: source.syntax.Module, c: Checked, root: u32) -> Result[(), 
             || f.private_kernel
             || foreign_unit(m, f.unit) {
             return Error("forbidden import dependency \(def_path(m,i))")
+        }
+        if decision && !signature_only(f) && left_unread(m, c, i) {
+            return Error("FFI-3: missing checked callback body \(def_path(m,i))")
         }
         if signature_only(f) || left_unread(m, c, i) {
             continue
