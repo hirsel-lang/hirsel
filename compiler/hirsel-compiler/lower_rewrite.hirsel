@@ -101,7 +101,7 @@ pub fn rewrite_diagnostic(take fault: ir.Invalid) -> String {
 pub fn simplify(b: ir.Body) -> Result[Simplified, ir.Invalid] {
     let mut work = no_passes()
     let mut known = nothing_known()
-    simplify_counted(b, 0, mut work, no_clock, mut known, false)
+    simplify_counted(b, 0, mut work, no_clock, mut known, ReportedBody)
 }
 
 /// Settle an already checked recipe body, including redundant range checks
@@ -181,79 +181,75 @@ fn no_clock() -> u64 {
     0
 }
 
+// Only the first native round rewrites small lists. All rounds check
+// applications, and simplify also returns the history of proposals.
+type SimplifyRound: key = ReportedBody | InitialBody | UnrolledBody
+
 fn simplify_counted(
     b: ir.Body,
     off: u64,
     mut work: Passes,
     clock: fn() -> u64 nowait,
     mut known: Known,
-    native_lists: bool,
+    round: SimplifyRound,
 ) -> Result[Simplified, ir.Invalid] {
     let mut at = clock()
     pass_inlined(mut work, b)
     rw_validate(b, ir.Before, mut work, mut at, clock)?
-    let promoted = if skips(off, PASS_PROMOTE) {
-        None
-    } else {
-        let lists = if native_lists {
-            small_lists(b, mut known)
-        } else {
-            None
+    let mut body: Option[ir.Body] = None
+    if !skips(off, PASS_PROMOTE) {
+        if round == InitialBody {
+            body = small_lists(b, mut known)
         }
-        let promoted = if let Some(take w) = take lists {
-            match promote(w, mut known) {
-                Some(take p) => Some(take p),
-                None => Some(take w),
-            }
-        } else {
-            promote(b, mut known)
+        let source = match view body {
+            Some(w) => w,
+            None => view b,
         }
-        pass_ran(mut work, PASS_PROMOTE, b, promoted)
+        if let Some(take w) = promote(source, mut known) {
+            body = Some(take w)
+        }
+        pass_ran(mut work, PASS_PROMOTE, b, body)
         pass_time(mut work, PASS_PROMOTE, mut at, clock)
-        take promoted
-    }
-    let mut done = if let Some(take base) = take promoted {
-        rw_validate(base, ir.After, mut work, mut at, clock)?
-        let mut done = rw_unless(off, base, mut work)?
-        if done.body == None {
-            done.body = Some(take base)
+        if let Some(w) = view body {
+            rw_validate(w, ir.After, mut work, mut at, clock)?
         }
-        take done
+    }
+    let report = if skips(off, PASS_REWRITE) {
+        rw_empty_report()
     } else {
-        rw_unless(off, b, mut work)?
+        let source = match view body {
+            Some(w) => w,
+            None => view b,
+        }
+        let (
+            Simplified(body: take changed, report: take report),
+            cuts,
+        ) = rw_propose(source, round == ReportedBody)?
+        pass_ran(mut work, PASS_REWRITE, source, changed)
+        if cuts != 0 {
+            pass_add(mut work, PASS_REWRITE, PASS_CUT, cuts)
+            worklog.alarm("rewrite.exploration")
+        }
+        if option.is_some(view changed) {
+            body = take changed
+        }
+        take report
     }
     pass_time(mut work, PASS_REWRITE, mut at, clock)
-    if skips(off, PASS_REUSE) {
-        return Ok(take done)
-    }
-    let reused = match view done.body {
-        Some(w) => {
-            let reused = reuse_led(w, mut known)
-            pass_ran(mut work, PASS_REUSE, w, reused)
-            take reused
+    if !skips(off, PASS_REUSE) {
+        let source = match view body {
+            Some(w) => w,
+            None => view b,
         }
-        None => {
-            let reused = reuse_led(b, mut known)
-            pass_ran(mut work, PASS_REUSE, b, reused)
-            take reused
+        let reused = reuse_led(source, mut known)
+        pass_ran(mut work, PASS_REUSE, source, reused)
+        pass_time(mut work, PASS_REUSE, mut at, clock)
+        if let Some(take w) = take reused {
+            rw_validate(w, ir.After, mut work, mut at, clock)?
+            body = Some(take w)
         }
     }
-    pass_time(mut work, PASS_REUSE, mut at, clock)
-    if let Some(take w) = take reused {
-        rw_validate(w, ir.After, mut work, mut at, clock)?
-        done.body = Some(take w)
-    }
-    Ok(take done)
-}
-
-fn rw_unless(off: u64, b: ir.Body, mut work: Passes) -> Result[Simplified, ir.Invalid] {
-    if skips(off, PASS_REWRITE) {
-        let report = Report(judged: ir.empty_list(), samples: ir.empty_list())
-        return Ok(Simplified(body: None, report: take report))
-    }
-    let done = rw_simplify(b)?
-    rw_count(mut work, b, done)
-    Ok(take done)
+    Ok(Simplified(body: take body, report: take report))
 }
 
 fn rw_validate(
@@ -267,20 +263,6 @@ fn rw_validate(
     pass_add(mut work, PASS_VALIDATE, PASS_BODIES, 1)
     pass_time(mut work, PASS_VALIDATE, mut at, clock)
     Ok(())
-}
-
-fn rw_count(mut work: Passes, b: ir.Body, done: Simplified) {
-    pass_ran(mut work, PASS_REWRITE, b, done.body)
-    let mut cut = false
-    for j in done.report.judged {
-        if j.verdict == Unproved(ExplorationCut) {
-            pass_add(mut work, PASS_REWRITE, PASS_CUT, 1)
-            cut = true
-        }
-    }
-    if cut {
-        worklog.alarm("rewrite.exploration")
-    }
 }
 
 /// The body native code is selected from: `b` after its validated rewrites, with
@@ -364,62 +346,126 @@ fn passed_body(
     clock: fn() -> u64 nowait,
     mut known: Known,
 ) -> Result[Option[ir.Body], ir.Invalid] {
-    if !skips(off, PASS_REWRITE) {
-        if let Some(take w) = counted_room(b, mut known) {
-            ir.validate(w, ir.After)?
-            let done = every_pass(w, off, mut work, clock, mut known)?
-            return Ok(Some(
-                match take done {
-                    Some(take x) => x,
-                    None => take w,
-                },
-            ))
-        }
+    let rewrite = !skips(off, PASS_REWRITE)
+    let loops = !skips(off, PASS_LOOPS)
+    let vectors = !skips(off, PASS_VECTORS)
+    // Counted-room rewrites establish a new input. The two checkpoints
+    // below validate changes since that input.
+    let room = if rewrite {
+        counted_room(b, mut known)
+    } else {
+        None
     }
-    every_pass(b, off, mut work, clock, mut known)
+    if let Some(w) = view room {
+        ir.validate(w, ir.After)?
+    }
+    let base = match view room {
+        Some(w) => w,
+        None => view b,
+    }
+    let Simplified(
+        body: take first,
+        ..,
+    ) = simplify_counted(base, off, mut work, clock, mut known, InitialBody)?
+    let mut body = take first
+    if loops {
+        rw_step(base, mut body, wide_divisions, PASS_LOOPS, mut work, clock, mut known)
+    }
+    rw_loop_round(base, mut body, off, mut work, clock, mut known)?
+    if loops {
+        rw_step(base, mut body, selected_choices, PASS_LOOPS, mut work, clock, mut known)
+    }
+    if let Some(w) = view body {
+        let mut at = clock()
+        rw_validate(w, ir.After, mut work, mut at, clock)?
+    }
+    if loops {
+        rw_step(base, mut body, float_extremes, PASS_LOOPS, mut work, clock, mut known)
+    }
+    // Selection takes a vector only whole, so no set leaves this out.
+    rw_step(base, mut body, whole_vectors, PASS_VECTORS, mut work, clock, mut known)
+    if vectors {
+        rw_step(base, mut body, expand_const_div, PASS_VECTORS, mut work, clock, mut known)
+    }
+    if loops {
+        rw_step(base, mut body, short_circuits, PASS_LOOPS, mut work, clock, mut known)
+        rw_step(base, mut body, rw_repeat_tests, PASS_LOOPS, mut work, clock, mut known)
+    }
+    if rewrite {
+        rw_step(base, mut body, rw_scalar_words, PASS_REWRITE, mut work, clock, mut known)
+        rw_step(base, mut body, rw_turns, PASS_REWRITE, mut work, clock, mut known)
+        rw_step(base, mut body, unread_extensions, PASS_REWRITE, mut work, clock, mut known)
+    }
+    if vectors {
+        rw_step(base, mut body, without_unreached, PASS_VECTORS, mut work, clock, mut known)
+        rw_step(base, mut body, joined_blocks, PASS_VECTORS, mut work, clock, mut known)
+    }
+    if let Some(w) = view body {
+        let mut at = clock()
+        rw_validate(w, ir.After, mut work, mut at, clock)?
+        return Ok(take body)
+    }
+    Ok(take room)
 }
 
-fn every_pass(
-    b: ir.Body,
+// A pass observes the current body once. Retain the previous body when it
+// finds no change, and keep borrowing the input until the first change.
+fn rw_step(
+    base: ir.Body,
+    mut body: Option[ir.Body],
+    pass: fn(ir.Body, mut Known) -> Option[ir.Body] nowait,
+    row: u64,
+    mut work: Passes,
+    clock: fn() -> u64 nowait,
+    mut known: Known,
+) {
+    let mut at = clock()
+    let source = match view body {
+        Some(w) => w,
+        None => view base,
+    }
+    let changed = pass(source, mut known)
+    pass_ran(mut work, row, source, changed)
+    pass_time(mut work, row, mut at, clock)
+    if option.is_some(view changed) {
+        body = take changed
+    }
+}
+
+// Choices, unrolling and loop tests have independent switches. Their
+// common input can carry flow facts forward until a rewrite changes it.
+fn rw_loop_round(
+    base: ir.Body,
+    mut body: Option[ir.Body],
     off: u64,
     mut work: Passes,
     clock: fn() -> u64 nowait,
     mut known: Known,
-) -> Result[Option[ir.Body], ir.Invalid] {
-    let Simplified(
-        body: take body,
-        ..,
-    ) = simplify_counted(b, off, mut work, clock, mut known, true)?
-    let wide = rw_replaced(
-        b,
-        off,
-        take body,
-        wide_divisions,
-        PASS_LOOPS,
-        mut work,
-        clock,
-        mut known,
-    )
+) -> Result[(), ir.Invalid] {
     let mut at = clock()
-    let (take picked, ready) = if skips(off, PASS_LOOPS) {
-        let kept: Option[ir.Body] = None
-        (take kept, false)
+    let ready = if skips(off, PASS_LOOPS) {
+        false
     } else {
-        match view wide {
-            Some(w) => rw_choices(w, mut known, mut work),
-            None => rw_choices(b, mut known, mut work),
+        let source = match view body {
+            Some(w) => w,
+            None => view base,
         }
+        let pick = choices(source, mut known)
+        pass_ran(mut work, PASS_LOOPS, source, pick)
+        // Only unchanged, unpacked choices certify the current flow.
+        let ready = source.packed.len == 0
+            && option.is_none(view pick)
+            && option.is_some(view known.flow)
+        if option.is_some(view pick) {
+            body = take pick
+        }
+        ready
     }
     let acyclic = ready && !looping(known)
     let mut input = if ready {
         CheckedFlow
     } else {
         NeedFlow
-    }
-    let chosen = if option.is_some(view picked) {
-        take picked
-    } else {
-        take wide
     }
     pass_time(mut work, PASS_LOOPS, mut at, clock)
     let detail = !list.is_empty(work.detail)
@@ -431,9 +477,9 @@ fn every_pass(
     let unrolled = if skips(off, PASS_UNROLL) {
         None
     } else {
-        let source = match view chosen {
+        let source = match view body {
             Some(w) => w,
-            None => view b,
+            None => view base,
         }
         let u = if acyclic {
             None
@@ -444,231 +490,104 @@ fn every_pass(
         take u
     }
     pass_time(mut work, unroll, mut at, clock)
-    let settled_unroll = if let Some(take u) = take unrolled {
+    if let Some(take u) = take unrolled {
         input = NeedFlow
         rw_validate(u, ir.After, mut work, mut at, clock)?
-        let Simplified(
-            body: take s1,
-            ..,
-        ) = simplify_counted(u, off, mut work, clock, mut known, false)?
-        let post = match take s1 {
-            Some(take w1) if skips(off, PASS_PROMOTE) => take w1,
-            Some(take w1) => match promote(w1, mut known) {
-                Some(take w2) if skips(off, PASS_REUSE_AFTER_UNROLL) => take w2,
-                Some(take w2) => {
-                    let mut start = if detail {
-                        clock()
-                    } else {
-                        0u64
-                    }
-                    let reused = reuse_led(w2, mut known)
-                    if detail {
-                        pass_ran(mut work, PASS_REUSE_AFTER_UNROLL, w2, reused)
-                        pass_time(mut work, PASS_REUSE_AFTER_UNROLL, mut start, clock)
-                    }
-                    match take reused {
-                        Some(take w3) => take w3,
-                        None => take w2,
-                    }
-                },
-                None => take w1,
-            },
-            None => take u,
+        body = Some(rw_after_unroll(take u, off, mut work, clock, mut known)?)
+    }
+    if !skips(off, PASS_TESTS) {
+        let tests = if detail {
+            PASS_TESTS
+        } else {
+            PASS_LOOPS
         }
-        Some(take post)
-    } else {
-        take chosen
-    }
-    let tests = if detail {
-        PASS_TESTS
-    } else {
-        PASS_LOOPS
-    }
-    let split = if skips(off, PASS_TESTS) {
-        take settled_unroll
-    } else if acyclic {
-        rw_replaced(b, 0, take settled_unroll, straight_ticks, tests, mut work, clock, mut known)
-    } else {
         let mut start = clock()
-        let source = match view settled_unroll {
+        let source = match view body {
             Some(w) => w,
-            None => view b,
+            None => view base,
         }
-        let tested = tested_input(source, mut known, take input)
+        let tested = if acyclic {
+            straight_ticks(source, mut known)
+        } else {
+            tested_input(source, mut known, take input)
+        }
         pass_ran(mut work, tests, source, tested)
         pass_time(mut work, tests, mut start, clock)
         if option.is_some(view tested) {
-            take tested
-        } else {
-            take settled_unroll
+            body = take tested
         }
+        rw_step(base, mut body, repeated_tests, tests, mut work, clock, mut known)
     }
-    let split = if skips(off, PASS_TESTS) {
-        take split
-    } else {
-        rw_replaced(b, 0, take split, repeated_tests, tests, mut work, clock, mut known)
-    }
-    let split = rw_replaced(
-        b,
-        off,
-        take split,
-        selected_choices,
-        PASS_LOOPS,
-        mut work,
-        clock,
-        mut known,
-    )
-    if let Some(w) = view split {
-        let mut at = clock()
-        rw_validate(w, ir.After, mut work, mut at, clock)?
-    }
-    let split = rw_replaced(
-        b,
-        off,
-        take split,
-        float_extremes,
-        PASS_LOOPS,
-        mut work,
-        clock,
-        mut known,
-    )
-    // Selection takes a vector only whole, so no set leaves this out.
-    let joined = rw_replaced(
-        b,
-        0,
-        take split,
-        whole_vectors,
-        PASS_VECTORS,
-        mut work,
-        clock,
-        mut known,
-    )
-    let divided = rw_replaced(
-        b,
-        off,
-        take joined,
-        expand_const_div,
-        PASS_VECTORS,
-        mut work,
-        clock,
-        mut known,
-    )
-    let forked = rw_replaced(
-        b,
-        off,
-        take divided,
-        short_circuits,
-        PASS_LOOPS,
-        mut work,
-        clock,
-        mut known,
-    )
-    let threaded = rw_replaced(
-        b,
-        off,
-        take forked,
-        rw_repeat_tests,
-        PASS_LOOPS,
-        mut work,
-        clock,
-        mut known,
-    )
-    let words = rw_replaced(
-        b,
-        off,
-        take threaded,
-        rw_scalar_words,
-        PASS_REWRITE,
-        mut work,
-        clock,
-        mut known,
-    )
-    let turned = rw_replaced(b, off, take words, rw_turns, PASS_REWRITE, mut work, clock, mut known)
-    let cut = rw_replaced(
-        b,
-        off,
-        take turned,
-        unread_extensions,
-        PASS_REWRITE,
-        mut work,
-        clock,
-        mut known,
-    )
-    let entered = rw_replaced(
-        b,
-        off,
-        take cut,
-        without_unreached,
-        PASS_VECTORS,
-        mut work,
-        clock,
-        mut known,
-    )
-    let pruned = rw_replaced(
-        b,
-        off,
-        take entered,
-        joined_blocks,
-        PASS_VECTORS,
-        mut work,
-        clock,
-        mut known,
-    )
-    if let Some(w) = view pruned {
-        let mut at = clock()
-        rw_validate(w, ir.After, mut work, mut at, clock)?
-    }
-    Ok(take pruned)
+    Ok(())
 }
 
-// Choices computes flow for every unpacked input. Only its unchanged
-// result can certify that unrolling and loop splitting have no work.
-fn rw_choices(b: ir.Body, mut known: Known, mut work: Passes) -> (Option[ir.Body], bool) {
-    let pick = choices(b, mut known)
-    pass_ran(mut work, PASS_LOOPS, b, pick)
-    let ready = b.packed.len == 0 && option.is_none(view pick) && option.is_some(view known.flow)
-    (take pick, ready)
-}
-
-// `done`, or `b` when no earlier pass changed it, after `pass`. `done` itself when `off` has `row`.
-fn rw_replaced(
-    b: ir.Body,
+// The second round can expose another promotion. Only a successful
+// promotion gets the extra reuse pass, recorded separately in detail.
+fn rw_after_unroll(
+    take u: ir.Body,
     off: u64,
-    take done: Option[ir.Body],
-    pass: fn(ir.Body, mut Known) -> Option[ir.Body] nowait,
-    row: u64,
     mut work: Passes,
     clock: fn() -> u64 nowait,
     mut known: Known,
-) -> Option[ir.Body] {
-    if skips(off, row) {
-        return done
+) -> Result[ir.Body, ir.Invalid] {
+    let Simplified(
+        body: take simple,
+        ..,
+    ) = simplify_counted(u, off, mut work, clock, mut known, UnrolledBody)?
+    let Some(take first) = take simple else {
+        return Ok(take u)
     }
-    let mut at = clock()
-    let changed = match view done {
-        Some(w) => {
-            let changed = pass(w, mut known)
-            pass_ran(mut work, row, w, changed)
-            take changed
-        }
-        None => {
-            let changed = pass(b, mut known)
-            pass_ran(mut work, row, b, changed)
-            take changed
-        }
+    if skips(off, PASS_PROMOTE) {
+        return Ok(take first)
     }
-    pass_time(mut work, row, mut at, clock)
-    if changed == None {
-        return done
+    let Some(take promoted) = promote(first, mut known) else {
+        return Ok(take first)
     }
-    changed
+    if skips(off, PASS_REUSE_AFTER_UNROLL) {
+        return Ok(take promoted)
+    }
+    let detail = !list.is_empty(work.detail)
+    let mut start = if detail {
+        clock()
+    } else {
+        0u64
+    }
+    let reused = reuse_led(promoted, mut known)
+    if detail {
+        pass_ran(mut work, PASS_REUSE_AFTER_UNROLL, promoted, reused)
+        pass_time(mut work, PASS_REUSE_AFTER_UNROLL, mut start, clock)
+    }
+    match take reused {
+        Some(take w) => Ok(take w),
+        None => Ok(take promoted),
+    }
+}
+
+// Applied rewrites are the mandatory claims for check_rewrites. Native
+// rounds only need a count of exploration cuts from the verdicts.
+type RwLog {
+    applied: List[Rewrite],
+    cuts: u64,
+    detailed: bool,
+    report: Report
+}
+
+fn rw_empty_report() -> Report {
+    Report(judged: ir.empty_list(), samples: ir.empty_list())
+}
+
+fn rw_log(detailed: bool) -> RwLog {
+    RwLog(applied: ir.empty_list(), cuts: 0, detailed, report: rw_empty_report())
 }
 
 pkg fn rw_simplify(base: ir.Body) -> Result[Simplified, ir.Invalid] {
+    let (take done, _) = rw_propose(base, true)?
+    Ok(take done)
+}
+
+fn rw_propose(base: ir.Body, detailed: bool) -> Result[(Simplified, u64), ir.Invalid] {
     let mut owned: Option[ir.Body] = None
-    let mut applied: Option[List[Rewrite]] = None
-    let mut judged: Option[List[Judged]] = None
-    let mut samples: Option[List[Sample]] = None
+    let mut log = rw_log(detailed)
     let mut set: List[u64] = ir.empty_list()
     let mut bits: List[u64] = ir.empty_list()
     let values: u64 = int.widen(base.values)
@@ -830,7 +749,7 @@ pkg fn rw_simplify(base: ir.Body) -> Result[Simplified, ir.Invalid] {
             let Some(rewrite) = proposal else {
                 continue
             }
-            if rw_consider_at(base, t, mut owned, rewrite, mut applied, mut judged, mut samples) {
+            if rw_consider(base, Some(t), mut owned, rewrite, mut log) {
                 if let Some(w) = view owned {
                     if let ir.Const(result: r, bits: val) = w.insts[k] {
                         if !has_set {
@@ -853,20 +772,18 @@ pkg fn rw_simplify(base: ir.Body) -> Result[Simplified, ir.Invalid] {
             if let ir.Branch(condition: c, ..) = blk.term {
                 let idx = ir.value_name(c)
                 if set[idx] == known_tag {
-                    let _ = rw_consider_at(
+                    let _ = rw_consider(
                         base,
-                        t,
+                        Some(t),
                         mut owned,
                         Decide(block: t, taken: bits[idx] != 0),
-                        mut applied,
-                        mut judged,
-                        mut samples,
+                        mut log,
                     )
                 }
             }
         }
     }
-    rw_finish(base, take owned, take applied, take judged, take samples)
+    rw_finish(base, take owned, take log)
 }
 
 // Judge and apply `proposals` in order, each against the body the earlier
@@ -874,162 +791,74 @@ pkg fn rw_simplify(base: ir.Body) -> Result[Simplified, ir.Invalid] {
 pkg fn rewrite_with(b: ir.Body, proposals: List[Rewrite]) -> Result[Simplified, ir.Invalid] {
     ir.validate(b, ir.Before)?
     let mut owned: Option[ir.Body] = None
-    let mut applied: Option[List[Rewrite]] = None
-    let mut judged: Option[List[Judged]] = None
-    let mut samples: Option[List[Sample]] = None
+    let mut log = rw_log(true)
     for rewrite in proposals {
-        let _ = rw_consider(b, mut owned, rewrite, mut applied, mut judged, mut samples)
+        // Rewriting never moves a block boundary. An explicit proposal
+        // can name a missing instruction, unlike the scan above.
+        let block = match rewrite {
+            Fold(inst: k, ..) | Unchecked(inst: k) => rw_block_of(b, k),
+            Decide(..) | Exchange(..) => None,
+        }
+        let _ = rw_consider(b, block, mut owned, rewrite, mut log)
     }
-    rw_finish(b, take owned, take applied, take judged, take samples)
+    let (take done, _) = rw_finish(b, take owned, take log)?
+    Ok(take done)
 }
 
-fn rw_record_verdict(
+fn rw_consider(
     base: ir.Body,
+    block: Option[u64],
     mut owned: Option[ir.Body],
     rewrite: Rewrite,
-    take verdict: Verdict,
-    mut applied: Option[List[Rewrite]],
-    mut judged: Option[List[Judged]],
+    mut log: RwLog,
 ) -> bool {
-    let proved = if let Proved(_) = verdict {
-        true
-    } else {
-        false
+    let source = match view owned {
+        Some(w) => w,
+        None => view base,
     }
-    if proved {
+    let verdict = match rewrite {
+        Fold(inst: k, bits: bits) => match block {
+            Some(t) => rw_judge_fold(source, t, k, bits),
+            None => Unproved(NotSupported),
+        },
+        Unchecked(inst: k) => match block {
+            Some(t) => rw_judge_unchecked(source, t, k, mut log),
+            None => Unproved(NotSupported),
+        },
+        Decide(block: t, taken: taken) => rw_judge_decide(source, t, taken),
+        Exchange(inst: k) => rw_judge_exchange(source, k),
+    }
+    let proved = if let Proved(_) = verdict {
         if option.is_none(view owned) {
             owned = Some(ir.dup(base))
         }
         if let Some(mut w) = owned {
             rw_apply(mut w, rewrite)
         }
-        if option.is_none(view applied) {
-            applied = Some(ir.empty_list())
+        ir.push(mut log.applied, rewrite)
+        true
+    } else {
+        if verdict == Unproved(ExplorationCut) {
+            log.cuts += 1
         }
-        if let Some(mut xs) = applied {
-            ir.push(mut xs, rewrite)
-        }
+        false
     }
-    if option.is_none(view judged) {
-        judged = Some(ir.empty_list())
-    }
-    if let Some(mut js) = judged {
-        ir.push(mut js, Judged(rewrite: rewrite, verdict: take verdict))
+    if log.detailed {
+        ir.push(mut log.report.judged, Judged(rewrite, verdict: take verdict))
     }
     proved
-}
-
-fn rw_judged_len(judged: Option[List[Judged]]) -> u64 {
-    match view judged {
-        Some(js) => list.len(js),
-        None => 0,
-    }
-}
-
-fn rw_consider(
-    base: ir.Body,
-    mut owned: Option[ir.Body],
-    rewrite: Rewrite,
-    mut applied: Option[List[Rewrite]],
-    mut judged: Option[List[Judged]],
-    mut samples: Option[List[Sample]],
-) -> bool {
-    let ordinal = rw_judged_len(judged)
-    let verdict = if let Unchecked(inst: _) = rewrite {
-        if option.is_none(view samples) {
-            samples = Some(ir.empty_list())
-        }
-        if let Some(mut ss) = samples {
-            match view owned {
-                Some(w) => judge(w, rewrite, ordinal, mut ss),
-                None => judge(base, rewrite, ordinal, mut ss),
-            }
-        } else {
-            Unproved(NotSupported)
-        }
-    } else {
-        match view owned {
-            Some(w) => rw_judge_no_samples(w, rewrite),
-            None => rw_judge_no_samples(base, rewrite),
-        }
-    }
-    rw_record_verdict(base, mut owned, rewrite, take verdict, mut applied, mut judged)
-}
-
-fn rw_consider_at(
-    base: ir.Body,
-    t: u64,
-    mut owned: Option[ir.Body],
-    rewrite: Rewrite,
-    mut applied: Option[List[Rewrite]],
-    mut judged: Option[List[Judged]],
-    mut samples: Option[List[Sample]],
-) -> bool {
-    let ordinal = rw_judged_len(judged)
-    let verdict = if let Unchecked(inst: k) = rewrite {
-        if option.is_none(view samples) {
-            samples = Some(ir.empty_list())
-        }
-        if let Some(mut ss) = samples {
-            match view owned {
-                Some(w) => rw_judge_unchecked_at(w, t, k, ordinal, mut ss),
-                None => rw_judge_unchecked_at(base, t, k, ordinal, mut ss),
-            }
-        } else {
-            Unproved(NotSupported)
-        }
-    } else {
-        match view owned {
-            Some(w) => rw_judge_at_no_samples(w, t, rewrite),
-            None => rw_judge_at_no_samples(base, t, rewrite),
-        }
-    }
-    rw_record_verdict(base, mut owned, rewrite, take verdict, mut applied, mut judged)
-}
-
-fn rw_judge_no_samples(b: ir.Body, rewrite: Rewrite) -> Verdict {
-    match rewrite {
-        Fold(inst: k, bits: bits) => rw_judge_fold(b, k, bits),
-        Decide(block: blk, taken: taken) => rw_judge_decide(b, blk, taken),
-        Exchange(inst: k) => rw_judge_exchange(b, k),
-        Unchecked(inst: _) => Unproved(NotSupported),
-    }
-}
-
-fn rw_judge_at_no_samples(b: ir.Body, t: u64, rewrite: Rewrite) -> Verdict {
-    match rewrite {
-        Fold(inst: k, bits: bits) => rw_judge_fold_at(b, t, k, bits),
-        Decide(block: blk, taken: taken) => rw_judge_decide(b, blk, taken),
-        Exchange(inst: k) => rw_judge_exchange(b, k),
-        Unchecked(inst: _) => Unproved(NotSupported),
-    }
 }
 
 fn rw_finish(
     b: ir.Body,
     take owned: Option[ir.Body],
-    take applied: Option[List[Rewrite]],
-    take judged: Option[List[Judged]],
-    take samples: Option[List[Sample]],
-) -> Result[Simplified, ir.Invalid] {
-    let report = Report(
-        judged: match take judged {
-            Some(take js) => take js,
-            None => ir.empty_list(),
-        },
-        samples: match take samples {
-            Some(take ss) => take ss,
-            None => ir.empty_list(),
-        },
-    )
+    take log: RwLog,
+) -> Result[(Simplified, u64), ir.Invalid] {
     if let Some(w) = view owned {
-        if let Some(xs) = view applied {
-            check_rewrites(b, w, xs)?
-        } else {
-            check_rewrites(b, w, ir.empty_list())?
-        }
+        check_rewrites(b, w, log.applied)?
     }
-    Ok(Simplified(body: take owned, report: take report))
+    let RwLog(report: take report, cuts: cuts, ..) = take log
+    Ok((Simplified(body: take owned, report: take report), cuts))
 }
 
 fn rw_propose_binary_loaded(
@@ -1142,16 +971,6 @@ fn rw_order(op: ir.CompareOp, less: bool, equal: bool) -> bool {
         ir.Le => less || equal,
         ir.Gt => !less && !equal,
         ir.Ge => !less,
-    }
-}
-
-// Judge one rewrite against `b`, the body it would change.
-pkg fn judge(b: ir.Body, rewrite: Rewrite, ordinal: u64, mut samples: List[Sample]) -> Verdict {
-    match rewrite {
-        Fold(inst: k, bits: bits) => rw_judge_fold(b, k, bits),
-        Unchecked(inst: k) => rw_judge_unchecked(b, k, ordinal, mut samples),
-        Decide(block: t, taken: taken) => rw_judge_decide(b, t, taken),
-        Exchange(inst: k) => rw_judge_exchange(b, k),
     }
 }
 
@@ -1713,14 +1532,7 @@ fn rw_divergence(
     Refuted(Divergence(dimension, site, inputs: take inputs, original, rewritten))
 }
 
-fn rw_judge_fold(b: ir.Body, k: u64, claimed: u64) -> Verdict {
-    let Some(t) = rw_block_of(b, k) else {
-        return Unproved(NotSupported)
-    }
-    rw_judge_fold_at(b, t, k, claimed)
-}
-
-fn rw_judge_fold_at(b: ir.Body, t: u64, k: u64, claimed: u64) -> Verdict {
+fn rw_judge_fold(b: ir.Body, t: u64, k: u64, claimed: u64) -> Verdict {
     match b.insts[k] {
         ir.Binary(op: op, ty: ty, left: l, right: x, fail: f, ..) => {
             let mut steps = RW_RESOLVE_STEPS
@@ -1974,19 +1786,22 @@ fn rw_wrapped(op: ir.BinaryOp, x: i64, y: i64) -> i64 {
 fn rw_check_corner(
     op: ir.BinaryOp,
     k: u64,
-    ordinal: u64,
     u: i64,
     w: i64,
     mut first: Option[Divergence],
-    mut samples: List[Sample],
+    mut log: RwLog,
 ) {
-    let inputs: List[u64] = [int.truncate(u), int.truncate(w)]
     let rewritten = Produces(int.truncate(rw_wrapped(op, u, w)))
     let original = match rw_word_op(op, u, w) {
         Some(v) => Produces(int.truncate(v)),
         None => Traps,
     }
-    if original != rewritten && option.is_none(first) {
+    let refutes = original != rewritten && option.is_none(first)
+    if !refutes && !log.detailed {
+        return
+    }
+    let inputs: List[u64] = [int.truncate(u), int.truncate(w)]
+    if refutes {
         first = Some(Divergence(
             dimension: FailureDiverges,
             site: k,
@@ -1995,28 +1810,20 @@ fn rw_check_corner(
             rewritten,
         ))
     }
-    ir.push(mut samples, Sample(rewrite: ordinal, inputs: take inputs, original, rewritten))
+    if log.detailed {
+        let ordinal = list.len(log.report.judged)
+        ir.push(
+            mut log.report.samples,
+            Sample(rewrite: ordinal, inputs: take inputs, original, rewritten),
+        )
+    }
 }
 
 // Dropping the overflow continuation is sound exactly when no operand pair
 // in the bounds overflows. `+ - *` are bilinear, so their extremes over a
-// box of operands are at its corners, and the corners decide it. Each
-// corner run is recorded as a sample; the first one the original traps on
-// refutes the rewrite.
-fn rw_judge_unchecked(b: ir.Body, k: u64, ordinal: u64, mut samples: List[Sample]) -> Verdict {
-    let Some(t) = rw_block_of(b, k) else {
-        return Unproved(NotSupported)
-    }
-    rw_judge_unchecked_at(b, t, k, ordinal, mut samples)
-}
-
-fn rw_judge_unchecked_at(
-    b: ir.Body,
-    t: u64,
-    k: u64,
-    ordinal: u64,
-    mut samples: List[Sample],
-) -> Verdict {
+// box of operands are at its corners. Evaluate all four for every caller.
+// A report records each run, and the first trap refutes the rewrite.
+fn rw_judge_unchecked(b: ir.Body, t: u64, k: u64, mut log: RwLog) -> Verdict {
     let ir.Binary(op: op, ty: ir.I64, left: l, right: x, fail: Some(_), ..) = b.insts[k] else {
         return Unproved(NotSupported)
     }
@@ -2035,10 +1842,10 @@ fn rw_judge_unchecked_at(
         return Unproved(ExplorationCut)
     }
     let mut first: Option[Divergence] = None
-    rw_check_corner(op, k, ordinal, a, p, mut first, mut samples)
-    rw_check_corner(op, k, ordinal, a, q, mut first, mut samples)
-    rw_check_corner(op, k, ordinal, c, p, mut first, mut samples)
-    rw_check_corner(op, k, ordinal, c, q, mut first, mut samples)
+    rw_check_corner(op, k, a, p, mut first, mut log)
+    rw_check_corner(op, k, a, q, mut first, mut log)
+    rw_check_corner(op, k, c, p, mut first, mut log)
+    rw_check_corner(op, k, c, q, mut first, mut log)
     match take first {
         Some(take d) => Refuted(take d),
         None => Proved(NoOverflowInRange),
