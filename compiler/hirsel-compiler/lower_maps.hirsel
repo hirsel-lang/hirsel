@@ -265,7 +265,7 @@ fn map_worthwhile(
             3 * lanes
         }
     } else if dst.step > 1 {
-        let cost = if maths == 0 && option.is_some(map_channels(nodes, stores)) {
+        let cost = if maths == 0 && option.is_some(map_channels(s, nodes, stores)) {
             packed = 2 + list.len(nodes)
             1u64
         } else if shuffled && active > 1 && dst.width < 4 && maths > 0 {
@@ -772,43 +772,81 @@ fn map_pick(
     lane_table(mut w, mut g, words[0], words[1])
 }
 
+fn map_output_groups(stores: List[(LaneStream, u64)]) -> bool {
+    let count = list.len(stores)
+    let mut i = 0u64
+    while i < count {
+        let start = stores[i].0
+        if start.step == 0 || start.step > count - i || start.by != PR_NONE || start.reverse {
+            return false
+        }
+        for j in 1u64 .. start.step {
+            if !next_stream(start, stores[i + j].0, j) {
+                return false
+            }
+        }
+        i += start.step
+    }
+    true
+}
+
+type MapTap: plain = ChannelByte(u64, u64) | ChannelFill(u64)
+
 fn map_channels(
+    s: Sums,
     nodes: List[LaneNode],
     stores: List[(LaneStream, u64)],
-) -> Option[(u64, u64, List[u64])] {
+) -> Option[(List[(u64, u64)], List[MapTap])] {
     let dst = stores[0].0
-    if dst.step <= 1 || dst.step != list.len(stores) {
+    if dst.step <= 1 {
         return None
     }
-    let mut first = PR_NONE
-    let mut offset = int.I64_MAX
+    let mut inputs: List[(u64, u64)] = []
+    let mut taps: List[MapTap] = []
     for (_, root) in stores {
-        let LoadedLane(src) = nodes[root].made else {
+        let node = nodes[root]
+        if node.made == HeldLane && s.root[node.value] == PR_NONE {
+            ir.push(mut taps, ChannelFill(s.offset[node.value]))
+            continue
+        }
+        let LoadedLane(src) = node.made else {
             return None
         }
-        if src.offset < offset {
-            first = root
-            offset = src.offset
-        }
-    }
-    let LoadedLane(origin) = nodes[first].made else {
-        return None
-    }
-    if origin.width != dst.width || origin.step > 4 || origin.by != PR_NONE || origin.reverse {
-        return None
-    }
-    let mut taps: List[u64] = []
-    for (_, root) in stores {
-        let LoadedLane(src) = nodes[root].made else {
+        if src.width != dst.width || src.step > 4 || src.by != PR_NONE || src.reverse {
             return None
+        }
+        let mut first = root
+        let mut offset = src.offset
+        if src.step > 1 {
+            for (_, other) in stores {
+                if let LoadedLane(at) = nodes[other].made && at.offset < offset {
+                    let distance: u64 = int.truncate(src.offset - at.offset)
+                    if distance < src.step && next_stream(at, src, distance) {
+                        first = other
+                        offset = at.offset
+                    }
+                }
+            }
+        }
+        let mut block = 0u64
+        let mut found = false
+        for (input, step) in inputs {
+            if input == first {
+                found = true
+                break
+            }
+            block += step
+        }
+        if !found {
+            ir.push(mut inputs, (first, src.step))
         }
         let tap: u64 = int.truncate(src.offset - offset)
-        if tap >= origin.step || !next_stream(origin, src, tap) {
-            return None
-        }
-        ir.push(mut taps, tap * dst.width)
+        ir.push(mut taps, ChannelByte(16 * block + tap * src.width, src.step * src.width))
     }
-    Some((first, origin.step, take taps))
+    if list.is_empty(inputs) || list.len(inputs) > 1 && dst.step == list.len(stores) {
+        return None
+    }
+    Some((take inputs, take taps))
 }
 
 fn map_zip(
@@ -868,42 +906,57 @@ fn map_interleave(
     dst: LaneStream,
     results: List[LanePair],
     taps: List[u64],
-    step: u64,
     pairs: u64,
-    planar: bool,
 ) {
     let blocks = list.len(results) / pairs
-    if step == 1 && blocks == dst.step {
-        if (planar || dst.width >= 4) && (blocks == 2 || blocks == 4)
-            && dst.width * blocks <= 16 && list.len(taps) == blocks {
-            map_zip(mut w, mut g, base, dst, results, pairs)
-            return
-        }
-        for i in 0u64 .. pairs {
-            for block in 0u64 .. blocks {
-                let mut merged = results[i * blocks]
-                for tap in taps {
-                    let x = results[i * blocks + tap]
-                    let table = map_pick(mut w, mut g, dst, dst.width, 0, block, tap, 0, true)
-                    let picked = lane_binary(mut w, mut g, "pick_i8", x, table)
-                    merged = if tap == taps[0] {
-                        picked
-                    } else {
-                        lane_binary(mut w, mut g, "or", merged, picked)
-                    }
-                }
-                lane_memory(mut w, mut g, base, ir.narrow((i * blocks + block) * 16), merged, true)
-            }
-        }
+    if (blocks == 2 || blocks == 4)
+        && dst.width * blocks <= 16 && list.len(taps) == blocks {
+        map_zip(mut w, mut g, base, dst, results, pairs)
         return
     }
+    for i in 0u64 .. pairs {
+        for block in 0u64 .. blocks {
+            let mut merged = results[i * blocks]
+            for tap in taps {
+                let x = results[i * blocks + tap]
+                let table = map_pick(mut w, mut g, dst, dst.width, 0, block, tap, 0, true)
+                let picked = lane_binary(mut w, mut g, "pick_i8", x, table)
+                merged = if tap == taps[0] {
+                    picked
+                } else {
+                    lane_binary(mut w, mut g, "or", merged, picked)
+                }
+            }
+            lane_memory(mut w, mut g, base, ir.narrow((i * blocks + block) * 16), merged, true)
+        }
+    }
+}
+
+fn map_permute(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    dst: LaneStream,
+    results: List[LanePair],
+    taps: List[MapTap],
+    pairs: u64,
+) {
+    let blocks = list.len(results) / pairs
     for block in 0u64 .. dst.step {
         let mut masks: List[(u64, u64)] = []
         ir.fill(mut masks, blocks, (0x8080808080808080, 0x8080808080808080))
+        let mut fill = [0u64, 0u64]
         for j in 0u64 .. 16 {
             let at = (block * 16 + j) / dst.width
             let tap = taps[at % dst.step]
-            let byte = tap + at / dst.step * step * dst.width + j % dst.width
+            let byte = match tap {
+                ChannelByte(start, stride) => start + at / dst.step * stride + j % dst.width,
+                ChannelFill(bits) => {
+                    let value = (bits >> (j % dst.width * 8)) & 255
+                    fill[j / 8] |= value << (j % 8 * 8)
+                    continue
+                }
+            }
             let change = (128 ^ (byte % 16)) << (8 * (j % 8))
             let (lo, hi) = masks[byte / 16]
             masks[byte / 16] = if j < 8 {
@@ -913,6 +966,9 @@ fn map_interleave(
             }
         }
         let mut merged: List[LanePair] = []
+        if fill[0] != 0 || fill[1] != 0 {
+            ir.fill(mut merged, pairs, lane_table(mut w, mut g, fill[0], fill[1]))
+        }
         for k in 0u64 .. blocks {
             let (lo, hi) = masks[k]
             if lo == 0x8080808080808080 && hi == lo {
