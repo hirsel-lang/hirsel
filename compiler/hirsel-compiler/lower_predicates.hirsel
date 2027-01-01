@@ -1081,6 +1081,193 @@ fn emit_mask_series(b: ir.Body, mut w: ir.Body, plan: MaskSeries) {
     w.blocks[plan.head].term = ir.Jump(plan.done)
 }
 
+type FinalTurn: plain {
+    entry: u64,
+    head: u64,
+    done: ir.EdgeId,
+    rule: FinalRule
+}
+
+type FinalRule: plain = OddStride(ir.ValueId, u64, u64) | ClearBits(ir.ValueId, ir.ValueId, u64)
+
+fn final_turn(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[FinalTurn] {
+    let h = b.blocks[head]
+    if head == 0
+        || f.exc[head]
+        || (h.params.len != 1 && h.params.len != 2)
+        || list.len(f.preds[head]) != 2
+        || !pure_choice_work(b, h) {
+        return None
+    }
+    let ir.Branch(condition: c, yes: yes, no: no) = h.term else {
+        return None
+    }
+    let at = view sites.defs
+    let ir.Compare(op: test, ty: kind, left: l, right: r, ..) = room_inst(b, at, c)? else {
+        return None
+    }
+    if rw_signed(kind) || (test != ir.Eq && test != ir.Ne) {
+        return None
+    }
+    let (again, done) = if test == ir.Eq {
+        (no, yes)
+    } else {
+        (yes, no)
+    }
+    let last = lane_target(b, again)
+    if last == 0
+        || last == head
+        || f.exc[last]
+        || list.len(f.preds[last]) != 1
+        || b.blocks[last].params.len != 0 {
+        return None
+    }
+    let ir.Jump(back) = b.blocks[last].term else {
+        return None
+    }
+    let entry = if f.preds[head][0] == last {
+        f.preds[head][1]
+    } else {
+        f.preds[head][0]
+    }
+    let ir.Jump(first) = b.blocks[entry].term else {
+        return None
+    }
+    if lane_target(b, back) != head || lane_target(b, first) != head || entry == last {
+        return None
+    }
+    let enter: u64 = int.widen(b.edges[int.widen(first.id)].args.start)
+    let step: u64 = int.widen(b.edges[int.widen(back.id)].args.start)
+    let cursor = ir.param(b, head, 0)
+    let next = b.pool[step]
+    let rule = if h.params.len == 1 {
+        if !pure_choice_work(b, b.blocks[last]) || (l != next && r != next) {
+            return None
+        }
+        let limit = if l == next {
+            r
+        } else {
+            l
+        }
+        let (add, mask) = series_mask(b, at, next)
+        if sites.home[ir.value_name(limit)] == head
+            || mask != int.U64_MAX >> (64 - rw_width(kind)) {
+            return None
+        }
+        if mask != int.U64_MAX {
+            let begin = word_const(b, at, b.pool[enter])?
+            if begin > mask {
+                return None
+            }
+        }
+        let ir.Binary(op: op, ..) = low_made(b, at, add)? else {
+            return None
+        }
+        if op != ir.Add && op != ir.Sub {
+            return None
+        }
+        let amount = word_const(b, at, series_operand(b, at, add, op, ir.I64, cursor)?)?
+        if amount & 1 == 0 {
+            return None
+        }
+        OddStride(
+            limit,
+            if op == ir.Add {
+                amount
+            } else {
+                int.wrapping_neg(amount)
+            },
+            mask,
+        )
+    } else {
+        if kind != ir.U64 || l != cursor || word_const(b, at, r) != Some(0) {
+            return None
+        }
+        let down = series_operand(b, at, next, ir.BitAnd, ir.U64, cursor)?
+        let one = series_operand(b, at, down, ir.Sub, ir.I64, cursor)?
+        if word_const(b, at, one) != Some(1) {
+            return None
+        }
+        let advance = at[ir.value_name(b.pool[step + 1])]
+        let range = b.blocks[last].insts
+        if advance < int.widen(range.start) || advance >= ir.end(range) {
+            return None
+        }
+        let ir.Binary(
+            op: ir.Add,
+            ty: ty,
+            left: sum,
+            right: delta,
+            fail: fail,
+            ..,
+        ) = b.insts[advance] else {
+            return None
+        }
+        if sum != ir.param(b, head, 1)
+            || word_const(b, at, delta) != Some(1)
+            || (ty != ir.U64 && (ty != ir.I64 || fail != None)) {
+            return None
+        }
+        if let Some(target) = fail {
+            let cleanup = b.blocks[int.widen(target.id)]
+            let ir.Propagate = cleanup.term else {
+                return None
+            }
+            if cleanup.insts.len != 0 {
+                return None
+            }
+        }
+        for k in int.widen(range.start) .. ir.end(range) {
+            if k != advance {
+                let ir.Const(..)
+                    | ir.Binary(op: ir.Sub | ir.BitAnd, fail: None, ..) = b.insts[k] else {
+                    return None
+                }
+            }
+        }
+        ClearBits(b.pool[enter], b.pool[enter + 1], advance)
+    }
+    Some(FinalTurn(entry, head, done, rule))
+}
+
+fn emit_final_turn(b: ir.Body, mut w: ir.Body, plan: FinalTurn) {
+    let range = b.blocks[plan.entry].insts
+    let start = list.len(w.insts)
+    for k in int.widen(range.start) .. ir.end(range) {
+        predicate_push(mut w, b.insts[k], b.origins[k])
+    }
+    let origin = ir.origin(0, false, 0)
+    let args: List[ir.ValueId] = match plan.rule {
+        OddStride(limit, stride, mask) => {
+            let delta = predicate_const(mut w, stride, origin)
+            let mut last = predicate_binary(mut w, ir.Sub, limit, delta, origin)
+            if mask != int.U64_MAX {
+                let bits = predicate_const(mut w, mask, origin)
+                last = predicate_binary(mut w, ir.BitAnd, last, bits, origin)
+            }
+            [last]
+        }
+        ClearBits(word, seed, k) => {
+            let ir.Binary(ty: ty, fail: fail, ..) = b.insts[k] else {
+                return
+            }
+            let zero = predicate_const(mut w, 0, origin)
+            let count = predicate_call(mut w, "u64_count_ones", [word], origin)
+            let sum = fresh_value(mut w)
+            predicate_push(
+                mut w,
+                ir.Binary(op: ir.Add, ty, result: sum, left: seed, right: count, fail),
+                b.origins[k],
+            )
+            [zero, sum]
+        }
+    }
+    let go = fresh_edge(mut w, plan.head, args)
+    w.blocks[plan.entry].term = ir.Jump(go)
+    w.blocks[plan.entry].insts = pk_range(start, list.len(w.insts))
+    w.blocks[plan.head].term = ir.Jump(plan.done)
+}
+
 fn scalar_predicates(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.packed.len != 0 {
         return None
