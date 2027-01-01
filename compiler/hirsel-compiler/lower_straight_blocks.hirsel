@@ -434,7 +434,8 @@ fn fixed_planes(mut p: FixedBlock) -> Option[FixedKind] {
     if unit && list.len(p.floats) <= n && n <= 4 {
         return None
     }
-    Some(FixedPlanes(if unit && dst.step == 1 { 2u64 } else { 1u64 }))
+    // Interleaved planes wider than this hold more halves than there are registers.
+    Some(FixedPlanes(if n >= 16 && !(unit && dst.step == 1) { 1 } else { 2 }))
 }
 
 fn fixed_halves(mut w: ir.Body, mut g: Front, data: List[LanePair], a: u64, b: u64) -> LanePair {
@@ -472,67 +473,565 @@ fn fixed_unzip(
     take out
 }
 
-fn fixed_plane_base(mut w: ir.Body, mut g: Front, base: u64, n: u64, row: u64, width: u64) -> u64 {
-    if row == 0 {
-        return base
-    }
-    let step = front_constant(mut w, mut g, row * width)
-    let bias = front_word(mut w, mut g, ir.Mul, step, n)
-    front_word(mut w, mut g, ir.Add, base, bias)
+// A start outside the loop, or with `stride` the last row that the loop has reached.
+type PlaneBase: plain {
+    base: u64,
+    row: u64,
+    ptr: u64,
+    every: u64,
+    stride: u64
 }
 
-fn fixed_plane_value(
-    b: ir.Body,
-    facts: StraightFacts,
+const PLANE_STARTS: u64 = 12
+
+fn plane_bases(mut w: ir.Body, mut g: Front, p: FixedBlock) -> List[PlaneBase] {
+    let dst = p.stores[0].0
+    let mut rows: List[(u64, u64, LaneStream)] = []
+    for i in 0u64 .. list.len(p.inputs) {
+        list.push(mut rows, (p.inputs[i].base, p.input_rows[i], p.inputs[i]))
+    }
+    for i in 0u64 .. list.len(p.results) / dst.step {
+        list.push(mut rows, (dst.base, i * dst.step, dst))
+    }
+    let mut starts: List[(u64, u64)] = []
+    for (base, row, _) in rows {
+        if row != 0 && !list.contains(starts, (base, row)) {
+            list.push(mut starts, (base, row))
+        }
+    }
+    let walk = list.is_empty(p.floats) && list.len(starts) > PLANE_STARTS
+    let mut out: List[PlaneBase] = []
+    for (base, row, src) in rows {
+        if walk {
+            let mut found = false
+            for x in out {
+                found = found || x.base == base
+            }
+            if !found {
+                let step = front_constant(mut w, mut g, src.step * src.width)
+                let stride = front_word(mut w, mut g, ir.Mul, step, p.axis.limit)
+                list.push(
+                    mut out,
+                    PlaneBase(base: base, row: 0, ptr: PR_NONE, every: src.step, stride: stride),
+                )
+            }
+            continue
+        }
+        let mut found = row == 0
+        for x in out {
+            found = found || x.base == base && x.row == row
+        }
+        if found {
+            continue
+        }
+        let step = front_constant(mut w, mut g, row * src.width)
+        let bias = front_word(mut w, mut g, ir.Mul, step, p.axis.limit)
+        let ptr = front_word(mut w, mut g, ir.Add, base, bias)
+        list.push(
+            mut out,
+            PlaneBase(base: base, row: row, ptr: ptr, every: src.step, stride: PR_NONE),
+        )
+    }
+    take out
+}
+
+fn plane_pointer(
     mut w: ir.Body,
     mut g: Front,
-    p: FixedBlock,
+    mut rows: List[PlaneBase],
+    row: u64,
     count: u64,
-    pairs: u64,
+    src: LaneStream,
+) -> u64 {
+    for i in 0u64 .. list.len(rows) {
+        let x = rows[i]
+        if x.base != src.base || x.stride == PR_NONE && x.row != row {
+            continue
+        }
+        if x.stride == PR_NONE {
+            return map_pointer(mut w, mut g, x.ptr, count, src)
+        }
+        if x.ptr != PR_NONE && x.row == row {
+            return x.ptr
+        }
+        let ptr = if x.ptr != PR_NONE && x.row + x.every == row {
+            front_word(mut w, mut g, ir.Add, x.ptr, x.stride)
+        } else {
+            let times = front_constant(mut w, mut g, row / x.every)
+            let bias = front_word(mut w, mut g, ir.Mul, times, x.stride)
+            let start = front_word(mut w, mut g, ir.Add, src.base, bias)
+            map_pointer(mut w, mut g, start, count, src)
+        }
+        rows[i].row = row
+        rows[i].ptr = ptr
+        return ptr
+    }
+    map_pointer(mut w, mut g, src.base, count, src)
+}
+
+type PlaneNode: plain + key = PlaneWord(u64) | PlaneInput(u64) | PlaneMath(machine.FloatOp, u64, u64)
+
+type PlaneGraph {
+    nodes: List[PlaneNode],
+    names: List[u64],
+    roots: List[u64],
+    uses: List[u64]
+}
+
+const PLANE_SIGN: u64 = 0x80000000
+
+fn plane_add(mut t: PlaneGraph, node: PlaneNode) -> u64 {
+    for i in 0u64 .. list.len(t.nodes) {
+        if t.nodes[i] == node {
+            return i
+        }
+    }
+    list.push(mut t.nodes, node)
+    list.len(t.nodes) - 1
+}
+
+fn plane_positive(mut t: PlaneGraph, id: u64) -> Option[u64] {
+    if let PlaneMath(machine.FSub, zero, x) = t.nodes[id] {
+        return if t.nodes[zero] == PlaneWord(PLANE_SIGN) { Some(x) } else { None }
+    }
+    let PlaneMath(machine.FMul, l, r) = t.nodes[id] else {
+        return None
+    }
+    let PlaneWord(bits) = t.nodes[r] else {
+        return None
+    }
+    let magnitude = bits & (PLANE_SIGN - 1)
+    if bits & PLANE_SIGN == 0 || magnitude > 0x7f800000 {
+        return None
+    }
+    let factor = plane_add(mut t, PlaneWord(magnitude))
+    Some(plane_add(mut t, PlaneMath(machine.FMul, l, factor)))
+}
+
+fn plane_math(mut t: PlaneGraph, op: machine.FloatOp, l: u64, r: u64) -> u64 {
+    if op == machine.FMul {
+        if let PlaneWord(_) = t.nodes[l] {
+            return plane_add(mut t, PlaneMath(op, r, l))
+        }
+        if let PlaneWord(_) = t.nodes[r] {
+            return plane_add(mut t, PlaneMath(op, l, r))
+        }
+    }
+    if op == machine.FAdd || op == machine.FSub {
+        if let Some(x) = plane_positive(mut t, r) {
+            let inverse = if op == machine.FAdd { machine.FSub } else { machine.FAdd }
+            return plane_math(mut t, inverse, l, x)
+        }
+    }
+    if op == machine.FAdd {
+        if let Some(x) = plane_positive(mut t, l) {
+            return plane_add(mut t, PlaneMath(machine.FSub, r, x))
+        }
+    }
+    if (op == machine.FAdd || op == machine.FMul) && l > r {
+        return plane_add(mut t, PlaneMath(op, r, l))
+    }
+    plane_add(mut t, PlaneMath(op, l, r))
+}
+
+fn plane_matches(p: FixedBlock, i: u64, j: u64) -> bool {
+    let a = p.inputs[i]
+    let d = p.inputs[j]
+    p.input_rows[i] == p.input_rows[j]
+        && a.base == d.base
+        && a.step == d.step
+        && (a.step > 1 || a.offset == d.offset)
+}
+
+fn plane_value(
+    b: ir.Body,
+    facts: StraightFacts,
+    p: FixedBlock,
     v: u64,
     depth: u64,
-    mut data: List[Option[LanePair]],
-) -> Option[bool] {
-    if let Some(_) = data[v * pairs] {
-        return Some(true)
+    mut t: PlaneGraph,
+) -> Option[u64] {
+    if t.names[v] != PR_NONE {
+        return Some(t.names[v])
     }
     let k = facts.def[v]
-    if list.contains(p.floats, k) {
+    let id = if list.contains(p.floats, k) {
         let ir.Call(call: id) = b.insts[k] else {
             return None
         }
         let row = b.calls[int.widen(id.id)]
         let (op, _) = machine.inline_float(b, k)?
-        let a = pk_arg(b, row, 0)
-        let d = pk_arg(b, row, 1)
         if depth == 0 {
             return None
         }
-        for arg in [a, d] {
-            let _ = fixed_plane_value(b, facts, mut w, mut g, p, count, pairs, arg, depth - 1, mut data)?
+        let l = plane_value(b, facts, p, pk_arg(b, row, 0), depth - 1, mut t)?
+        let r = plane_value(b, facts, p, pk_arg(b, row, 1), depth - 1, mut t)?
+        plane_math(mut t, op, l, r)
+    } else if let Some(bits) = word_const(b, facts.def, value_of(v)) {
+        plane_add(mut t, PlaneWord(bits))
+    } else {
+        let mut i = 0u64
+        while i < list.len(p.values) && p.values[i] != v {
+            i += 1
         }
-        let math = FloatMap(op: op, reverse: false)
-        for part in 0u64 .. pairs {
-            let left = data[a * pairs + part]?
-            let right = data[d * pairs + part]?
-            let x = lane_apply(mut w, mut g, math, 4, left, right)
-            data[v * pairs + part] = Some(x)
+        if i == list.len(p.values) {
+            return None
         }
+        let mut first = 0u64
+        while !plane_matches(p, i, first) || p.inputs[i].offset != p.inputs[first].offset {
+            first += 1
+        }
+        plane_add(mut t, PlaneInput(first))
+    }
+    t.names[v] = id
+    Some(id)
+}
+
+fn plane_count(mut t: PlaneGraph) {
+    list.fill(mut t.uses, list.len(t.nodes), 0)
+    let mut work = clone(t.roots)
+    while let Some(id) = list.pop(mut work) {
+        t.uses[id] += 1
+        if let PlaneMath(_, l, r) = t.nodes[id] && t.uses[id] == 1 {
+            list.push(mut work, l)
+            list.push(mut work, r)
+        }
+    }
+}
+
+type PlaneStep: plain + key = PlaneDo(u64) | PlanePut(u64)
+
+type PlaneOrder: plain + key = PlaneFree | PlaneNear | PlaneGroup | PlaneSource
+
+const PLANE_REGISTERS: u64 = 14
+
+fn plane_ready(t: PlaneGraph, done: List[bool], id: u64) -> bool {
+    if let PlaneMath(..) = t.nodes[id] {
+        return done[id]
+    }
+    true
+}
+
+fn plane_change(t: PlaneGraph, left: List[u64], loaded: List[bool], l: u64, r: u64) -> i64 {
+    let mut change = 1i64
+    for x in [l, r] {
+        let taken = if l == r { 2u64 } else { 1u64 }
+        if let PlaneWord(_) = t.nodes[x] {
+            continue
+        }
+        if !loaded[x] {
+            change += 1
+        }
+        if left[x] == taken {
+            change -= 1
+        }
+        if l == r {
+            break
+        }
+    }
+    change
+}
+
+fn plane_cone(t: PlaneGraph, done: List[bool], start: u64, group: u64, mut cone: List[bool]) -> u64 {
+    list.clear(mut cone)
+    list.fill(mut cone, list.len(t.nodes), false)
+    let mut work: List[u64] = []
+    for j in start .. start + group {
+        list.push(mut work, t.roots[j])
+    }
+    let mut size = 0u64
+    while let Some(id) = list.pop(mut work) {
+        if let PlaneMath(_, l, r) = t.nodes[id] && !done[id] && !cone[id] {
+            cone[id] = true
+            size += 1
+            list.push(mut work, l)
+            list.push(mut work, r)
+        }
+    }
+    size
+}
+
+fn plane_steps(t: PlaneGraph, group: u64, kind: PlaneOrder) -> List[PlaneStep] {
+    let n = list.len(t.nodes)
+    let groups = list.len(t.roots) / group
+    let mut left = clone(t.uses)
+    let mut done: List[bool] = []
+    let mut loaded: List[bool] = []
+    let mut stored: List[bool] = []
+    let mut cone: List[bool] = []
+    list.fill(mut done, n, false)
+    list.fill(mut loaded, n, false)
+    list.fill(mut stored, groups, false)
+    let mut steps: List[PlaneStep] = []
+    let mut current = PR_NONE
+    let mut waiting = groups
+    while waiting != 0 {
+        for i in 0u64 .. groups {
+            let mut full = !stored[i]
+            for j in i * group .. (i + 1) * group {
+                full = full && plane_ready(t, done, t.roots[j])
+            }
+            if full {
+                for j in i * group .. (i + 1) * group {
+                    left[t.roots[j]] -= 1
+                }
+                list.push(mut steps, PlanePut(i))
+                stored[i] = true
+                waiting -= 1
+            }
+        }
+        if waiting == 0 {
+            break
+        }
+        if kind != PlaneFree && (current == PR_NONE || stored[current]) {
+            let mut least = int.U64_MAX
+            for i in 0u64 .. groups {
+                if stored[i] {
+                    continue
+                }
+                let size = plane_cone(t, done, i * group, group, mut cone)
+                if size < least {
+                    least = size
+                    current = i
+                }
+                if kind == PlaneSource {
+                    break
+                }
+            }
+            let _ = plane_cone(t, done, current * group, group, mut cone)
+        }
+        let mut best = PR_NONE
+        let mut cost = 0i64
+        for id in 0u64 .. n {
+            let PlaneMath(_, l, r) = t.nodes[id] else {
+                continue
+            }
+            if t.uses[id] == 0 || done[id] || !plane_ready(t, done, l) || !plane_ready(t, done, r) {
+                continue
+            }
+            let change = plane_change(t, left, loaded, l, r)
+            if kind != PlaneFree && !cone[id] && (kind != PlaneNear || change > 0) {
+                continue
+            }
+            if best == PR_NONE || change < cost {
+                best = id
+                cost = change
+            }
+        }
+        let PlaneMath(_, l, r) = t.nodes[best] else {
+            fail("expected a ready plane operation")
+        }
+        for x in [l, r] {
+            loaded[x] = true
+            left[x] -= 1
+        }
+        done[best] = true
+        loaded[best] = true
+        list.push(mut steps, PlaneDo(best))
+    }
+    take steps
+}
+
+type PlaneSpan: plain {
+    start: u64,
+    end: u64,
+    worth: u64
+}
+
+type PlanePlan {
+    steps: List[PlaneStep],
+    cost: u64
+}
+
+// Counts the stores and loads of the values that get no register. The allocator gives a value
+// one register from its definition to its last use, or a stack slot that each use reads.
+fn plane_plan(
+    t: PlaneGraph,
+    p: FixedBlock,
+    group: u64,
+    take steps: List[PlaneStep],
+) -> PlanePlan {
+    let n = list.len(t.nodes)
+    let mut spans: List[PlaneSpan] = []
+    list.fill(mut spans, n, PlaneSpan(start: PR_NONE, end: 0, worth: 0))
+    for k in 0u64 .. list.len(steps) {
+        let mut reads: List[u64] = []
+        match steps[k] {
+            PlaneDo(id) => if let PlaneMath(_, l, r) = t.nodes[id] {
+                spans[id].start = k
+                spans[id].worth = 1
+                list.push(mut reads, l)
+                list.push(mut reads, r)
+            },
+            PlanePut(i) => for j in i * group .. (i + 1) * group {
+                list.push(mut reads, t.roots[j])
+            },
+        }
+        for x in reads {
+            if spans[x].start == PR_NONE {
+                spans[x].start = int.saturating_sub(k, 1)
+                spans[x].worth = 1
+            }
+            spans[x].end = k
+            spans[x].worth += 1
+        }
+    }
+    for id in 0u64 .. n {
+        if let PlaneWord(_) = t.nodes[id] && spans[id].worth != 0 {
+            spans[id] = PlaneSpan(
+                start: 0,
+                end: list.len(steps),
+                worth: spans[id].worth - 1,
+            )
+        }
+    }
+    for i in 0u64 .. n {
+        let PlaneInput(a) = t.nodes[i] else {
+            continue
+        }
+        if p.inputs[a].step == 1 {
+            continue
+        }
+        for j in 0u64 .. n {
+            if let PlaneInput(d) = t.nodes[j]
+                && plane_matches(p, a, d)
+                && spans[j].start < spans[i].start {
+                spans[i].start = spans[j].start
+            }
+        }
+    }
+    let mut best = int.U64_MAX
+    for crowded in [false, true] {
+        let mut order: List[(u64, u64)] = []
+        for x in 0u64 .. n {
+            let mut neighbors = 1u64
+            if crowded {
+                for y in 0u64 .. n {
+                    if spans[y].worth != 0
+                        && spans[y].start < spans[x].end
+                        && spans[x].start < spans[y].end {
+                        neighbors += 1
+                    }
+                }
+            }
+            if spans[x].worth != 0 {
+                list.push(mut order, (int.U64_MAX - spans[x].worth * 1024 / neighbors, x))
+            }
+        }
+        list.sort_ordered(mut order)
+        let mut held: List[u64] = []
+        list.fill(mut held, list.len(steps), 0)
+        let mut lost = 0u64
+        for (_, x) in order {
+            let mut room = true
+            for k in spans[x].start .. spans[x].end {
+                room = room && held[k] < PLANE_REGISTERS
+            }
+            if room {
+                for k in spans[x].start .. spans[x].end {
+                    held[k] += 1
+                }
+            } else {
+                lost += spans[x].worth
+            }
+        }
+        if lost < best {
+            best = lost
+        }
+    }
+    PlanePlan(steps: take steps, cost: best)
+}
+
+fn plane_puts(step: PlaneStep) -> bool {
+    match step {
+        PlanePut(_) => true,
+        PlaneDo(_) => false,
+    }
+}
+
+// Moves stores down to the next one while that costs no register, so that one test can look for
+// NaN lanes in all the results that are stored together.
+fn plane_gather(t: PlaneGraph, p: FixedBlock, group: u64, take plan: PlanePlan) -> PlanePlan {
+    let mut best = take plan
+    let mut from = 0u64
+    while from < list.len(best.steps) {
+        if !plane_puts(best.steps[from]) {
+            from += 1
+            continue
+        }
+        let mut end = from
+        while end < list.len(best.steps) && plane_puts(best.steps[end]) {
+            end += 1
+        }
+        let mut to = end
+        while to < list.len(best.steps) && !plane_puts(best.steps[to]) {
+            to += 1
+        }
+        if to == list.len(best.steps) {
+            break
+        }
+        let mut steps: List[PlaneStep] = []
+        for (start, stop) in [(0u64, from), (end, to), (from, end), (to, list.len(best.steps))] {
+            for k in start .. stop {
+                list.push(mut steps, best.steps[k])
+            }
+        }
+        let mut other = plane_plan(t, p, group, take steps)
+        if other.cost <= best.cost {
+            from += to - end
+            best = take other
+        } else {
+            from = to
+        }
+    }
+    take best
+}
+
+fn plane_order(t: PlaneGraph, p: FixedBlock, group: u64) -> PlanePlan {
+    let mut best = plane_plan(t, p, group, plane_steps(t, group, PlaneSource))
+    for kind in [PlaneGroup, PlaneNear, PlaneFree] {
+        if best.cost == 0 || group != 1 && list.len(p.stores) >= 16 {
+            break
+        }
+        let mut other = plane_plan(t, p, group, plane_steps(t, group, kind))
+        if other.cost < best.cost {
+            best = take other
+        }
+    }
+    if best.cost != 0 || group != 1 {
+        return take best
+    }
+    for src in p.inputs {
+        if src.step != 1 {
+            return take best
+        }
+    }
+    plane_gather(t, p, group, take best)
+}
+
+fn plane_leaf(
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    mut rows: List[PlaneBase],
+    t: PlaneGraph,
+    count: u64,
+    pairs: u64,
+    id: u64,
+    mut data: List[Option[LanePair]],
+) -> Option[bool] {
+    if option.is_some(data[id * pairs]) {
         return Some(true)
     }
-    if let Some(bits) = word_const(b, facts.def, value_of(v)) {
+    if let PlaneWord(bits) = t.nodes[id] {
         let x = front_constant(mut w, mut g, bits)
         let lanes = lane_broadcast(mut w, mut g, x, p.stores[0].0.width)
         for part in 0u64 .. pairs {
-            data[v * pairs + part] = Some(lanes)
+            data[id * pairs + part] = Some(lanes)
         }
         return Some(true)
     }
-    let mut i = 0u64
-    while i < list.len(p.values) && p.values[i] != v {
-        i += 1
-    }
-    if i == list.len(p.values) {
+    let PlaneInput(i) = t.nodes[id] else {
         return None
     }
     let mut first = p.inputs[i]
@@ -541,21 +1040,16 @@ fn fixed_plane_value(
     }
     let row = p.input_rows[i]
     let mut seen = 0u64
-    let mut uses: List[(u64, u64)] = []
     for j in 0u64 .. list.len(p.inputs) {
-        let src = p.inputs[j]
-        if p.input_rows[j] == row && src.base == first.base && src.step == first.step
-            && (src.step > 1 || src.offset == first.offset) {
-            let at: u64 = int.truncate(src.offset - first.offset)
+        if plane_matches(p, i, j) {
+            let at: u64 = int.truncate(p.inputs[j].offset - first.offset)
             seen |= 1u64 << at
-            list.push(mut uses, (p.values[j], at))
         }
     }
     if seen != (1u64 << first.step) - 1 {
         return None
     }
-    let start = fixed_plane_base(mut w, mut g, first.base, p.axis.limit, row, first.width)
-    let mut ptr = map_pointer(mut w, mut g, start, count, first)
+    let mut ptr = plane_pointer(mut w, mut g, mut rows, row, count, first)
     if first.offset != 0 {
         let distance = int.truncate::[i64, u64](first.offset) * first.width
         let offset = front_constant(mut w, mut g, distance)
@@ -565,17 +1059,107 @@ fn fixed_plane_value(
         for part in 0u64 .. pairs {
             let x = lane_pair(mut w)
             lane_memory(mut w, mut g, ptr, ir.narrow(part * 16), x, false)
-            for (name, _) in uses {
-                data[name * pairs + part] = Some(x)
-            }
+            data[id * pairs + part] = Some(x)
         }
-    } else {
-        let inputs = fixed_unzip(mut w, mut g, ptr, first.step)
-        for (name, at) in uses {
-            data[name] = Some(inputs[at])
+        return Some(true)
+    }
+    for part in 0u64 .. pairs {
+        let from = plane_part(mut w, mut g, ptr, part, first.step)
+        let inputs = fixed_unzip(mut w, mut g, from, first.step)
+        for other in 0u64 .. list.len(t.nodes) {
+            if let PlaneInput(j) = t.nodes[other] && plane_matches(p, i, j) {
+                let at: u64 = int.truncate(p.inputs[j].offset)
+                data[other * pairs + part] = Some(inputs[at])
+            }
         }
     }
     Some(true)
+}
+
+fn plane_part(mut w: ir.Body, mut g: Front, ptr: u64, part: u64, step: u64) -> u64 {
+    if part == 0 {
+        return ptr
+    }
+    let offset = front_constant(mut w, mut g, part * 16 * step)
+    front_word(mut w, mut g, ir.Add, ptr, offset)
+}
+
+fn plane_store(
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    mut rows: List[PlaneBase],
+    count: u64,
+    start: u64,
+    group: u64,
+    pairs: u64,
+    data: List[LanePair],
+) {
+    let dst = p.stores[0].0
+    let row = start - start % dst.step
+    let first = plane_pointer(mut w, mut g, mut rows, row, count, dst)
+    if dst.step == 1 {
+        for j in 0u64 .. pairs {
+            lane_memory(mut w, mut g, first, ir.narrow(j * 16), data[j], true)
+        }
+        return
+    }
+    let mut woven: List[List[LanePair]] = []
+    for half in 0u64 .. pairs {
+        let mut part: List[LanePair] = []
+        for j in 0u64 .. group {
+            list.push(mut part, data[j * pairs + half])
+        }
+        if let Some(take chunks) = plane_weave(mut w, mut g, dst, part) {
+            list.push(mut woven, take chunks)
+            continue
+        }
+        let mut taps: List[u64] = []
+        for j in 0u64 .. dst.step {
+            list.push(mut taps, j)
+        }
+        let ptr = plane_part(mut w, mut g, first, half, dst.step)
+        map_interleave(mut w, mut g, ptr, dst, part, taps, 1)
+    }
+    // Storing the same chunk of each half in turn lets one wide register hold both.
+    let from = (start - row) / group
+    for j in 0u64 .. group {
+        for half in 0u64 .. list.len(woven) {
+            let at = half * dst.step + from + j * (dst.step / group)
+            lane_memory(mut w, mut g, first, ir.narrow(at * 16), woven[half][j], true)
+        }
+    }
+}
+
+fn plane_weave(
+    mut w: ir.Body,
+    mut g: Front,
+    dst: LaneStream,
+    part: List[LanePair],
+) -> Option[List[LanePair]] {
+    let group = list.len(part)
+    if group == 2 || group == 4 || group == 8 || group == 16 {
+        return Some(map_zipped(mut w, mut g, dst.width, part))
+    }
+    if dst.width != 4 || group % 4 != 2 {
+        return None
+    }
+    let mut chunks: List[LanePair] = []
+    for j in 0u64 .. group / 2 {
+        for op in ["low_i32", "high_i32"] {
+            list.push(mut chunks, lane_binary(mut w, mut g, op, part[2 * j], part[2 * j + 1]))
+        }
+    }
+    let half = group / 2
+    let mut out: List[LanePair] = []
+    for j in 0u64 .. group {
+        let left = j * 2
+        let right = left + 1
+        let a = left % half * 4 + left / half
+        let d = right % half * 4 + right / half
+        list.push(mut out, fixed_halves(mut w, mut g, chunks, a, d))
+    }
+    Some(take out)
 }
 
 fn fixed_plane_lanes(
@@ -584,54 +1168,49 @@ fn fixed_plane_lanes(
     mut w: ir.Body,
     mut g: Front,
     p: FixedBlock,
+    mut rows: List[PlaneBase],
     count: u64,
-    base: u64,
     pairs: u64,
 ) -> Option[bool] {
+    let mut t = PlaneGraph(nodes: [], names: [], roots: [], uses: [])
+    list.fill(mut t.names, ir.names(b), PR_NONE)
+    for v in p.results {
+        let id = plane_value(b, facts, p, v, 32, mut t)?
+        list.push(mut t.roots, id)
+    }
+    plane_count(mut t)
     let mut data: List[Option[LanePair]] = []
-    list.fill(mut data, ir.names(b) * pairs, None)
+    list.fill(mut data, list.len(t.nodes) * pairs, None)
     let dst = p.stores[0].0
     let group = if dst.width == 4 && dst.step % 4 == 0 { 4u64 } else { dst.step }
-    for i in 0u64 .. list.len(p.results) / group {
-        let start = i * group
-        let row = start - start % dst.step
-        let ptr = fixed_plane_base(mut w, mut g, base, p.axis.limit, row, dst.width)
-        let mut part: List[LanePair] = []
-        for j in start .. start + group {
-            let v = p.results[j]
-            let _ = fixed_plane_value(b, facts, mut w, mut g, p, count, pairs, v, 32, mut data)?
-            for k in 0u64 .. pairs {
-                list.push(mut part, data[v * pairs + k]?)
+    let order = plane_order(t, p, group)
+    for step in order.steps {
+        match step {
+            PlanePut(i) => {
+                let mut part: List[LanePair] = []
+                for j in i * group .. (i + 1) * group {
+                    let id = t.roots[j]
+                    let _ = plane_leaf(mut w, mut g, p, mut rows, t, count, pairs, id, mut data)?
+                    for k in 0u64 .. pairs {
+                        list.push(mut part, data[id * pairs + k]?)
+                    }
+                }
+                plane_store(mut w, mut g, p, mut rows, count, i * group, group, pairs, part)
             }
-        }
-        if dst.step == 1 {
-            for j in 0u64 .. pairs {
-                lane_memory(mut w, mut g, ptr, ir.narrow(j * 16), part[j], true)
-            }
-        } else if group < dst.step {
-            map_zip(mut w, mut g, ptr, dst.width, part, (start - row) / group, dst.step / group)
-        } else if dst.width == 4 && dst.step > 4 && dst.step % 4 == 2 {
-            let mut chunks: List[LanePair] = []
-            for j in 0u64 .. dst.step / 2 {
-                for op in ["low_i32", "high_i32"] {
-                    list.push(mut chunks, lane_binary(mut w, mut g, op, part[2 * j], part[2 * j + 1]))
+            PlaneDo(id) => {
+                let PlaneMath(op, l, r) = t.nodes[id] else {
+                    return None
+                }
+                for x in [l, r] {
+                    let _ = plane_leaf(mut w, mut g, p, mut rows, t, count, pairs, x, mut data)?
+                }
+                let math = FloatMap(op: op, reverse: false)
+                for part in 0u64 .. pairs {
+                    let x = data[l * pairs + part]?
+                    let y = data[r * pairs + part]?
+                    data[id * pairs + part] = Some(lane_apply(mut w, mut g, math, 4, x, y))
                 }
             }
-            let half = dst.step / 2
-            for j in 0u64 .. dst.step {
-                let left = j * 2
-                let right = left + 1
-                let a = left % half * 4 + left / half
-                let d = right % half * 4 + right / half
-                let x = fixed_halves(mut w, mut g, chunks, a, d)
-                lane_memory(mut w, mut g, ptr, ir.narrow(16 * j), x, true)
-            }
-        } else {
-            let mut taps: List[u64] = []
-            for j in 0u64 .. dst.step {
-                list.push(mut taps, j)
-            }
-            map_interleave(mut w, mut g, ptr, dst, part, taps, 1)
         }
     }
     Some(true)
@@ -873,18 +1452,23 @@ fn fixed_prefix(
         map_independent(mut w, mut g, (dst.base, end), src)
     }
     let stop = front_word(mut w, mut g, ir.Sub, axis.limit, size)
+    let mut rows: List[PlaneBase] = []
+    if let FixedPlanes(_) = kind {
+        rows = plane_bases(mut w, mut g, p)
+    }
     let body = list.len(w.blocks) + 1
     let begin = fresh_edge(mut w, body, [start])
     close_block(mut w, mut g, ir.Jump(begin))
     let index = fresh_value(mut w)
     g.opening = pk_pool(mut w, [index])
     let count = ir.value_name(index)
-    let base = map_pointer(mut w, mut g, dst.base, count, dst)
     if kind == FixedEqual {
+        let base = map_pointer(mut w, mut g, dst.base, count, dst)
         fixed_equal_lanes(mut w, mut g, p, count, base, turns)
     } else if let FixedPlanes(pairs) = kind {
-        let _ = fixed_plane_lanes(b, facts, mut w, mut g, p, count, base, pairs)?
+        let _ = fixed_plane_lanes(b, facts, mut w, mut g, p, mut rows, count, pairs)?
     } else {
+        let base = map_pointer(mut w, mut g, dst.base, count, dst)
         let _ = fixed_rows(mut w, mut g, p, count, base, turns)?
     }
     let next = front_word(mut w, mut g, ir.Add, count, size)
