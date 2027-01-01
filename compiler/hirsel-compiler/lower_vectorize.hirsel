@@ -84,6 +84,7 @@ type LaneMade: plain + key =
     | ShiftedLane(ir.BinaryOp, ir.Int, u64, u64)
     | FusedLane(u64, u64, u64)
     | CheckedI32(u64, ir.Int, bool)
+    | PriorLane(u64, u64)
     | ComparedLane(test: ir.CompareOp, ty: ir.Int, float: bool, left: u64, right: u64, bit: bool)
     | ChosenLane(u64, u64, u64)
     | LaneMath(math: LaneMap, left: u64, right: u64, checked: bool)
@@ -2384,34 +2385,6 @@ fn lane_node_math(
     Some((IntegerMap(op: op, ty: lane), ir.value_name(l), ir.value_name(r)))
 }
 
-// A load from another output may depend on the preceding store in the same turn.
-// Unknown aliases between different streams use the ordinary runtime range tests.
-fn uses_output(nodes: List[LaneNode], i: u64, other: LaneStream) -> bool {
-    let mut pending = 1u64 << i
-    for step in 0u64 .. i + 1 {
-        let at = i - step
-        if pending & (1u64 << at) == 0 {
-            continue
-        }
-        match nodes[at].made {
-            LoadedLane(source) => if source == other { return true },
-            HeldLane | IndexLane => {}
-            UnaryLane(_, x) | SwappedLane(x) | CheckedI32(x, _, _) | ShiftedLane(_, _, x, _) => {
-                pending = pending | (1u64 << x)
-            }
-            ChosenLane(a, l, r) | FusedLane(a, l, r) => {
-                pending = pending | (1u64 << a) | (1u64 << l) | (1u64 << r)
-            }
-            SaturatedLane(_, l, r)
-                | ComparedLane(left: l, right: r, ..)
-                | LaneMath(left: l, right: r, ..) => {
-                pending = pending | (1u64 << l) | (1u64 << r)
-            }
-        }
-    }
-    false
-}
-
 // Keep a fixed-width loop intact for split_loops when every position updates
 // its own floating-point accumulator. The vectorizer still proves the reads and tests
 // the input ranges before replacing any turns.
@@ -2448,10 +2421,15 @@ fn prefer_lane_accumulator(b: ir.Body, s: Sums, q: Turning, u: Turned) -> bool {
         return false
     }
     let mut nodes: List[LaneNode] = []
-    let Some(root) = lane_tree(b, s, u, c, g, dst.width, true, v, TREE_DEPTH, mut nodes) else {
+    let Some(_) = lane_tree(b, s, u, c, g, dst.width, true, v, TREE_DEPTH, mut nodes) else {
         return false
     }
-    uses_output(nodes, root, dst)
+    for node in nodes {
+        if let LoadedLane(src) = node.made && src == dst {
+            return true
+        }
+    }
+    false
 }
 
 // Distinct stored expressions can reuse a computed value. Track only arithmetic
@@ -2490,7 +2468,8 @@ fn tree_plan(
     settled: List[Option[bool]],
     stopped: u64,
 ) -> Option[(LaneStream, LaneWork)] {
-    if list.len(g.params) != list.len(g.rising) + g.unchanged + 1
+    let history = list.len(g.params) != list.len(g.rising) + g.unchanged + 1
+    if history && (b.task_base != 0 || !list.is_empty(g.rising) || g.unchanged != 0)
         || !option.is_none(turns_miss(b, q, u, c, stopped)) {
         return None
     }
@@ -2543,18 +2522,36 @@ fn tree_plan(
                 let ir.Binary(op: ir.Add | ir.Sub, result: x, ..) = inst else {
                     return None
                 }
-                if b.task_base != 0 || list.len(g.params) != 1 || t == q.head {
+                if b.task_base != 0 || !history && list.len(g.params) != 1 || t == q.head {
                     return None
                 }
                 ir.push(mut checks, ir.value_name(x))
             }
             match inst {
-                ir.Read(result: x, ..) => {
+                ir.Read(result: x, address: a) => {
                     if g.moved[ir.value_name(x)] == PR_NONE {
                         if t == q.head {
                             return None
                         }
-                        trailing_read = true
+                        if !list.is_empty(stores) && test == PR_NONE {
+                            let Ok(src) = map_access(b, s, u, c, g, held_at(b, s, a)?) else {
+                                return None
+                            }
+                            for (dst, root) in stores {
+                                if src == dst {
+                                    if history || batch != 1 {
+                                        return None
+                                    }
+                                    ir.push(
+                                        mut nodes,
+                                        LaneNode(value: ir.value_name(x), made: PriorLane(root, 0)),
+                                    )
+                                }
+                            }
+                        }
+                        trailing_read = !history
+                            || list.is_empty(nodes)
+                            || ir.value_name(x) != nodes[0].value
                     }
                 }
                 ir.Store(address: a, value: x) => {
@@ -2563,6 +2560,12 @@ fn tree_plan(
                     }
                     if t == q.head || found.offset < 0 {
                         return None
+                    }
+                    if history {
+                        if test != PR_NONE || option.is_some(conversion) || !list.is_empty(stores) {
+                            return None
+                        }
+                        map_history(b, s, q, u, c, g, found, mut nodes)?
                     }
                     if let Some(cast) = conversion {
                         let value = ir.value_name(x)
@@ -2696,10 +2699,8 @@ fn tree_plan(
                         trailing_read = false
                         continue
                     }
-                    for (dst, prior) in stores {
-                        if dst == found
-                            || uses_output(nodes, prior, found)
-                            || uses_output(nodes, root, dst) {
+                    for (dst, _) in stores {
+                        if dst == found {
                             return None
                         }
                     }
@@ -2804,6 +2805,7 @@ fn tree_plan(
             }
             IndexLane
                 | ShiftedLane(..)
+                | PriorLane(..)
                 | SaturatedLane(..)
                 | UnaryLane(..)
                 | SwappedLane(_)
@@ -3291,7 +3293,7 @@ fn lane_expression(
             let pick = swap_table(mut w, mut g, width)
             lane_binary(mut w, mut g, "pick_i8", x, pick)
         }
-        HeldLane | LoadedLane(..) | IndexLane => fail("expected a lane expression"),
+        HeldLane | LoadedLane(..) | IndexLane | PriorLane(..) => fail("expected a lane expression"),
     }
 }
 
@@ -4112,6 +4114,8 @@ fn guard_lane_checks(
     pairs: u64,
     width: u64,
     cursor: u64,
+    at: u64,
+    history: Option[LanePair],
 ) {
     let (_, gt, name) = lane_tests(width)
     // Keep corresponding low and high halves independent until the final zero test.
@@ -4204,6 +4208,17 @@ fn guard_lane_checks(
     let overflow = fresh_value(mut w)
     let call = pk_call(mut w, signs, [mask.lo, mask.hi], overflow)
     ir.push(mut g.insts, call)
+    if let Some(prior) = history {
+        let scalar = fresh_edge(mut w, list.len(w.blocks) + 1, [])
+        let commit = fresh_edge(mut w, list.len(w.blocks) + 2, [])
+        close_block(mut w, mut g, ir.Branch(condition: overflow, yes: scalar, no: commit))
+        let mut args = clone(g.params)
+        args[at] = value_of(cursor)
+        map_resume(mut w, mut g, nodes, width, prior, mut args)
+        let retry = fresh_edge(mut w, g.home, args)
+        close_block(mut w, mut g, ir.Jump(retry))
+        return
+    }
     let scalar = fresh_edge(mut w, g.home, [value_of(cursor)])
     let commit = fresh_edge(mut w, list.len(w.blocks) + 1, [])
     close_block(mut w, mut g, ir.Branch(condition: overflow, yes: scalar, no: commit))
@@ -4253,6 +4268,11 @@ fn float_streams(
         if off != 0 || bases[a].1 != 0 || bases[b].1 != 0 {
             return []
         }
+        for earlier in maps {
+            if earlier.dst == bases[a].0 || earlier.dst == bases[b].0 {
+                return []
+            }
+        }
         ir.push(mut maps, FloatStream(dst: dst, left: bases[a].0, right: bases[b].0, math: math))
     }
     take maps
@@ -4266,8 +4286,6 @@ fn float_group(
     pairs: u64,
     offset: u64,
 ) {
-    // A tree can store a result here because tree_plan rejects reads of
-    // other outputs. Holding all streams until the last store spills them.
     // A fan-out can keep one four-register input hot across all writes.
     let mut shared = list.len(maps) >= 4
     for m in maps {
@@ -4500,6 +4518,7 @@ fn vector_prefix(
     // branch. Keep larger trees short so their operands fit in registers.
     let mut narrow = false
     let mut saturate = false
+    let mut previous = false
     let mut group_checks = false
     let mut swap_copy = false
     if let TreeLanes(nodes: nodes, stores: stores, ..) = work && list.len(stores) == 1 {
@@ -4556,6 +4575,11 @@ fn vector_prefix(
     let mut unit = PR_NONE
     if let TreeLanes(nodes: plan, batch: batch, ..) = work {
         columns = batch
+        if list.len(plan) > 1 {
+            if let PriorLane(_, distance) = plan[1].made && distance > 0 {
+                previous = true
+            }
+        }
         if stream.by != PR_NONE && stream.shift == PR_NONE {
             unit = stream.by
             let factor = carry(b, s, u, mut g, mut w, unit)
@@ -4609,6 +4633,7 @@ fn vector_prefix(
     let output = map_stride(b, s, u, unit_stride(stream, unit), mut g, mut w)
     let mut start: List[ir.ValueId] = [value_of(count)]
     let mut params: List[ir.ValueId] = [fresh_value(mut w)]
+    let mut history: Option[LanePair] = None
     let mut running: List[LanePair] = ir.empty_list()
     let mut factor = LanePair(lo: value_of(count), hi: value_of(count))
     let mut extra = factor
@@ -4679,6 +4704,15 @@ fn vector_prefix(
         predicate = mask
         positive = hit
         nodes = clone(plan)
+        if previous {
+            let seed = map_seed(mut w, mut g, nodes, stream.width)
+            let pair = lane_pair(mut w)
+            history = Some(pair)
+            ir.push(mut start, seed.lo)
+            ir.push(mut start, seed.hi)
+            ir.push(mut params, pair.lo)
+            ir.push(mut params, pair.hi)
+        }
         for (dst, root) in stores {
             let at = if dst == stream {
                 base
@@ -4725,7 +4759,9 @@ fn vector_prefix(
         }
         // Each write must be apart from all external inputs and every earlier write.
         let columns = lane_columns(s, g, stores, pairs)
-        if list.len(outputs) == 1 || stream.step > 1 {
+        if previous && !irregular {
+            lanes_apart(mut w, mut g, count, stride, stream.width, base, sources, 1, None)
+        } else if list.len(outputs) == 1 || stream.step > 1 {
             if !irregular {
                 map_forward(mut w, mut g, base, sources, pairs * 16)
             }
@@ -4881,6 +4917,7 @@ fn vector_prefix(
         }
     }
     if writes
+        && !previous
         && !irregular
         && columns == 1
         && g.bound == PR_NONE
@@ -4967,6 +5004,20 @@ fn vector_prefix(
                 LoadedLane(src) => {
                     lanes[at] = map_load(mut w, mut g, bases[k].0, bases[k].1, src, width, i, pairs)
                 }
+                PriorLane(source, distance) => {
+                    if distance == 0 {
+                        lanes[at] = lanes[source * pairs + i]
+                    } else if let Some(seed) = history {
+                        let older = if i == 0 {
+                            seed
+                        } else {
+                            lanes[i - 1]
+                        }
+                        lanes[
+                            at
+                        ] = map_slide(mut w, mut g, stream.width * distance, older, lanes[i])
+                    }
+                }
                 IndexLane => {
                     lanes[at] = map_ramp(mut w, mut g, width, index, i)
                 }
@@ -4979,7 +5030,7 @@ fn vector_prefix(
             }
         }
     }
-    guard_lane_checks(s, mut w, mut g, nodes, lanes, pairs, width, k)
+    guard_lane_checks(s, mut w, mut g, nodes, lanes, pairs, width, k, c.at, history)
     for i in 0u64 .. pairs {
         let off: u32 = ir.narrow(i * 16)
         if !list.is_empty(nodes) {
@@ -5111,11 +5162,17 @@ fn vector_prefix(
         ir.push(mut args, pair.lo)
         ir.push(mut args, pair.hi)
     }
+    if previous {
+        ir.push(mut args, lanes[pairs - 1].lo)
+        ir.push(mut args, lanes[pairs - 1].hi)
+    }
     let again = fresh_edge(mut w, turn, args)
     let mut left = clone(g.params)
     left[c.at] = value_of(next)
     let metered = g.bound != PR_NONE
-    let done = if list.is_empty(running) && !metered && !beside {
+    let done = if previous {
+        fresh_edge(mut w, list.len(w.blocks) + 1, [])
+    } else if list.is_empty(running) && !metered && !beside {
         fresh_edge(mut w, g.home, left)
     } else {
         fresh_edge(mut w, turn + 1, ir.empty_list())
@@ -5138,6 +5195,12 @@ fn vector_prefix(
         let rest = front_constant(mut w, mut g, group - 16)
         let tail_stop = front_word(mut w, mut g, ir.Add, stop, rest)
         byte_tail(mut w, mut g, c.at, base, factor, extra, tail_stop)
+        return
+    }
+    if previous {
+        map_resume(mut w, mut g, nodes, stream.width, lanes[pairs - 1], mut left)
+        let tail = fresh_edge(mut w, g.home, left)
+        close_block(mut w, mut g, ir.Jump(tail))
         return
     }
     if beside {
