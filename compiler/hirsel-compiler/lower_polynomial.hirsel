@@ -46,9 +46,6 @@ fn poly_step(
     let uint = if width == 8 { ir.U64 } else { ir.U32 }
     let mut dst = 0u64
     let made = match b.insts[k] {
-        ir.Const(result: v, bits: bits) => {
-            return Some((ir.value_name(v), LaneNode(value: bits, made: HeldLane)))
-        }
         ir.Binary(op: op, result: v, ty: ty, left: x, right: y, fail: None) => {
             dst = ir.value_name(v)
             let l = poly_data(nodes, names, ir.value_name(x))?
@@ -125,7 +122,7 @@ fn poly_step(
                 }
             }
         }
-        ir.Binary(..) | ir.Read(..) | ir.Place(..) | ir.Store(..) | ir.Locate(..)
+        ir.Const(..) | ir.Binary(..) | ir.Read(..) | ir.Place(..) | ir.Store(..) | ir.Locate(..)
             | ir.Literal(..) | ir.Drop(..) | ir.Tick(..) => return None,
     }
     Some((dst, LaneNode(value: 0, made: made)))
@@ -156,74 +153,206 @@ fn poly_arm(nodes: List[LaneNode], at: u64, width: u64) -> Option[bool] {
     Some(((n > middle && n < (1u64 << (width * 8 - 1))) != reverse) == less)
 }
 
-fn poly_trace(b: ir.Body, call: PolyCall) -> Option[Polynomial] {
-    if list.is_empty(b.blocks) || b.blocks[0].params.len != 1 || b.task_base != 0 {
+type PolyTrace {
+    plan: Polynomial,
+    ops: u64,
+    calls: u64,
+    steps: u64
+}
+
+fn poly_constant(mut trace: PolyTrace, bits: u64) -> u64 {
+    for j in 0u64 .. list.len(trace.plan.nodes) {
+        let n = trace.plan.nodes[j]
+        if n.made == HeldLane && n.value == bits {
+            return j
+        }
+    }
+    ir.push(mut trace.plan.nodes, LaneNode(value: bits, made: HeldLane))
+    list.len(trace.plan.nodes) - 1
+}
+
+fn poly_known(trace: PolyTrace, i: u64) -> Option[u64] {
+    if i == PR_NONE || trace.plan.nodes[i].made != HeldLane {
+        return None
+    }
+    Some(trace.plan.nodes[i].value)
+}
+
+fn poly_nested(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    f: u64,
+    args: List[u64],
+    mut trace: PolyTrace,
+) -> Option[u64] {
+    if trace.calls >= 4 || f >= list.len(m.functions) || !ordinary_helper(m, f)
+        || check.inline_unread(m, c, f) || check.runs_check(c, f)
+        || on_cycle(mut p, f) || !declared(m, mut p, f).noalloc || declared(m, mut p, f).secret_fn
+        || source.syntax.expr_span(m, embedded_body(m, mut p, f)).len > 4096 {
+        return None
+    }
+    let sig = signature_of(c, mut p, f)
+    let ty = if trace.plan.call.width == 8 { types.F64 } else { types.F32 }
+    if sig.result != ty || list.len(sig.params) != list.len(args) {
+        return None
+    }
+    for j in 0u64 .. list.len(args) {
+        if sig.modes[j] != source.syntax.PLAIN || sig.params[j] != ty
+            && !(sig.params[j] == types.BOOL && poly_known(trace, args[j]) != None) {
+            return None
+        }
+    }
+    trace.calls += 1
+    let Ok(Some(take raw)) = poly_body(m, c, mut p, f, true) else {
+        return None
+    }
+    let simple = poly_simple(raw)
+    match view simple {
+        Some(w) => poly_walk(m, c, mut p, w, args, false, mut trace),
+        None => poly_walk(m, c, mut p, raw, args, false, mut trace),
+    }
+}
+
+fn poly_walk(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    b: ir.Body,
+    inputs: List[u64],
+    root: bool,
+    mut trace: PolyTrace,
+) -> Option[u64] {
+    if list.is_empty(b.blocks) || int.widen(b.blocks[0].params.len) != list.len(inputs) || b.task_base != 0 {
         return None
     }
     let mut names: List[u64] = []
     ir.fill(mut names, int.widen(b.values), PR_NONE)
-    names[ir.value_name(ir.param(b, 0, 0))] = 0
-    let mut nodes: List[LaneNode] = [LaneNode(value: 0, made: IndexLane)]
-    let mut guards: List[(u64, bool)] = []
-    let mut seen: List[u64] = []
+    for i in 0u64 .. list.len(inputs) {
+        names[ir.value_name(ir.param(b, 0, i))] = inputs[i]
+    }
+    let mut tables: List[(u64, u64)] = []
     let mut t = 0u64
-    let mut ops = 0u64
-    let mut inner = call
     let mut narrowed = PR_NONE
-    for _ in 0u64 .. 24 {
-        if list.contains(seen, t) {
-            return None
-        }
-        list.push(mut seen, t)
+    while trace.steps < 160 {
+        trace.steps += 1
         let block = b.blocks[t]
         for k in int.widen(block.insts.start) .. ir.end(block.insts) {
-            if narrowed != PR_NONE {
+            if narrowed != PR_NONE || list.len(trace.plan.nodes) >= 192 {
                 return None
+            }
+            if let ir.Const(result: v, bits: bits) = b.insts[k] {
+                names[ir.value_name(v)] = poly_constant(mut trace, bits)
+                continue
+            }
+            if let ir.Literal(result: v, literal: id, ..) = b.insts[k] {
+                if !fixed_room(p) { return None }
+                if list.is_empty(tables) {
+                    ir.fill(mut tables, list.len(names), (PR_NONE, PR_NONE))
+                }
+                tables[ir.value_name(v)] = (static_byte_offset(c, id)?, PR_NONE)
+                continue
+            }
+            if let ir.Place(fail: None, ..) = b.insts[k] {
+                continue
+            }
+            if let ir.Read(result: v, address: a) = b.insts[k] {
+                if list.is_empty(tables) { return None }
+                let (base, offset, width, signed) = addr_access_step(b, a)?
+                let (at, pos) = tables[base]
+                if at == PR_NONE || width != 8 || signed { return None }
+                if pos == PR_NONE {
+                    if offset != 0 { return None }
+                    tables[ir.value_name(v)] = (at, 0)
+                } else {
+                    let data = check.pooled(c, at)
+                    if pos > list.len(data) || offset > list.len(data) - pos || list.len(data) - pos - offset < 8 {
+                        return None
+                    }
+                    let word = literal_word_bits(data, pos + offset, 8)
+                    names[ir.value_name(v)] = poly_constant(mut trace, word)
+                }
+                continue
+            }
+            if let ir.Binary(op: op, result: v, ty: ty, left: x, right: y, fail: fail) = b.insts[k] {
+                let l = ir.value_name(x)
+                if let Some(r) = poly_known(trace, names[ir.value_name(y)]) {
+                    if let Some(a) = poly_known(trace, names[l]) {
+                        let Ok(Some(bits)) = rw_binary(op, ty, fail != None, a, r) else {
+                            return None
+                        }
+                        names[ir.value_name(v)] = poly_constant(mut trace, bits)
+                        continue
+                    }
+                    if !list.is_empty(tables) && tables[l].1 != PR_NONE
+                        && op == ir.Add && fail == None && (ty == ir.I64 || ty == ir.U64) {
+                        let (at, pos) = tables[l]
+                        if r > list.len(check.pooled(c, at)) - pos { return None }
+                        tables[ir.value_name(v)] = (at, pos + r)
+                        continue
+                    }
+                }
+            }
+            if let ir.Compare(op: op, result: v, ty: ty, left: x, right: y) = b.insts[k] {
+                let left = poly_known(trace, names[ir.value_name(x)])
+                let right = poly_known(trace, names[ir.value_name(y)])
+                if let (Some(l), Some(r)) = (left, right) {
+                    let Ok(yes) = rw_compare(op, ty, l, r) else { return None }
+                    names[ir.value_name(v)] = poly_constant(mut trace, if yes { 1 } else { 0 })
+                    continue
+                }
             }
             if let ir.Call(call: id) = b.insts[k] {
                 let row = b.calls[int.widen(id.id)]
-                if machine.inline_float(b, k) == Some((machine.FWiden, false))
-                    && inner.width == 4 && list.len(nodes) == 1 && names[pk_arg(b, row, 0)] == 0 {
-                    names[pk_arg(b, row, 0)] = PR_NONE
-                    names[ir.value_name(b.pool[int.widen(row.results.start)])] = 0
-                    inner = PolyCall(target: call.target, width: 8, wrapped: true)
+                if let ir.Direct(f) = row.callee {
+                    if row.results.len != 1 || row.args.len > 4 { return None }
+                    let mut args: List[u64] = []
+                    for j in 0u64 .. int.widen(row.args.len) {
+                        ir.push(mut args, poly_data(trace.plan.nodes, names, pk_arg(b, row, j))?)
+                    }
+                    let result = poly_nested(m, c, mut p, int.widen(f), args, mut trace)?
+                    names[ir.value_name(b.pool[int.widen(row.results.start)])] = result
                     continue
                 }
-                if inner.wrapped && machine.inline_float(b, k) == Some((machine.FNarrow, true)) {
-                    narrowed = poly_data(nodes, names, pk_arg(b, row, 0))?
+                if root && machine.inline_float(b, k) == Some((machine.FWiden, false))
+                    && trace.plan.call.width == 4 && list.len(trace.plan.nodes) == 1 && names[pk_arg(b, row, 0)] == 0 {
+                    names[pk_arg(b, row, 0)] = PR_NONE
+                    names[ir.value_name(b.pool[int.widen(row.results.start)])] = 0
+                    trace.plan.call.width = 8
+                    trace.plan.call.wrapped = true
+                    continue
+                }
+                if root && trace.plan.call.wrapped && machine.inline_float(b, k) == Some((machine.FNarrow, true)) {
+                    narrowed = poly_data(trace.plan.nodes, names, pk_arg(b, row, 0))?
                     names[ir.value_name(b.pool[int.widen(row.results.start)])] = narrowed
                     continue
                 }
             }
-            let (dst, node) = poly_step(b, k, inner.width, names, nodes)?
-            if list.len(nodes) >= 96 {
-                return None
-            }
+            let (dst, node) = poly_step(b, k, trace.plan.call.width, names, trace.plan.nodes)?
             if let LaneMath(math: FloatMap(..), ..) | FusedLane(..) = node.made {
-                ops += 1
+                trace.ops += 1
             }
-            names[dst] = list.len(nodes)
-            list.push(mut nodes, node)
+            names[dst] = list.len(trace.plan.nodes)
+            list.push(mut trace.plan.nodes, node)
         }
         let edge = match block.term {
             ir.Return(r) if r.len == 1 => {
-                let result = poly_data(nodes, names, ir.value_name(b.pool[int.widen(r.start)]))?
-                if ops < 3 || inner.wrapped && result != narrowed {
+                let result = poly_data(trace.plan.nodes, names, ir.value_name(b.pool[int.widen(r.start)]))?
+                if root && trace.plan.call.wrapped && result != narrowed {
                     return None
                 }
-                return Some(Polynomial(call: inner, nodes: take nodes, guards: take guards, result: result))
+                return Some(result)
             }
             ir.Jump(e) => e,
             ir.Branch(condition: v, yes: a, no: d) => {
                 let at = names[ir.value_name(v)]
-                if at == PR_NONE || list.len(guards) >= 6 {
-                    return None
-                }
-                if nodes[at].made == HeldLane {
-                    if nodes[at].value != 0 { a } else { d }
+                if at == PR_NONE { return None }
+                if let Some(bits) = poly_known(trace, at) {
+                    if bits != 0 { a } else { d }
                 } else {
-                    let yes = poly_arm(nodes, at, inner.width)?
-                    list.push(mut guards, (at, yes))
+                    if list.len(trace.plan.guards) >= 6 { return None }
+                    let yes = poly_arm(trace.plan.nodes, at, trace.plan.call.width)?
+                    list.push(mut trace.plan.guards, (at, yes))
                     if yes { a } else { d }
                 }
             }
@@ -231,11 +360,35 @@ fn poly_trace(b: ir.Body, call: PolyCall) -> Option[Polynomial] {
         }
         t = lane_target(b, edge)
         let args = b.edges[int.widen(edge.id)].args
+        let mut next: List[u64] = []
         for j in 0u64 .. int.widen(args.len) {
-            names[ir.value_name(ir.param(b, t, j))] = names[ir.value_name(b.pool[int.widen(args.start) + j])]
+            let at = names[ir.value_name(b.pool[int.widen(args.start) + j])]
+            if at == PR_NONE { return None }
+            ir.push(mut next, at)
+        }
+        for j in 0u64 .. list.len(next) {
+            names[ir.value_name(ir.param(b, t, j))] = next[j]
         }
     }
     None
+}
+
+fn poly_trace(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    b: ir.Body,
+    call: PolyCall,
+) -> Option[Polynomial] {
+    let mut trace = PolyTrace(
+        plan: Polynomial(call: call, nodes: [LaneNode(value: 0, made: IndexLane)], guards: [], result: 0),
+        ops: 0, calls: 0, steps: 0,
+    )
+    let result = poly_walk(m, c, mut p, b, [0u64], true, mut trace)?
+    if trace.ops < 3 { return None }
+    let PolyTrace(plan: take mut plan, ..) = take trace
+    plan.result = result
+    Some(take plan)
 }
 
 fn poly_input(
@@ -276,11 +429,63 @@ fn poly_input(
     Some(at)
 }
 
+fn poly_magnitude_bound(high: u64) -> Option[u64] {
+    if high > 0x7ff00000 { return None }
+    let bits = high << 32
+    let x = float.narrow(float.from_bits64(bits))
+    if float.to_bits64(float.widen(x)) != bits { return None }
+    Some(int.widen(float.to_bits32(x)))
+}
+
+fn poly_magnitude_range(poly: Polynomial) -> Option[(u64, u64)] {
+    if poly.call.width != 8 || list.is_empty(poly.guards) { return None }
+    let mut lo = 0u64
+    let mut hi = 0x80000000u64
+    for (guard, yes) in poly.guards {
+        let ComparedLane(test: test, float: false, ty: ir.U64, left: x, right: y, bit: false) = poly.nodes[guard].made else {
+            return None
+        }
+        let LaneMath(math: IntegerMap(op: ir.BitAnd, ..), left: a, right: mask, ..) = poly.nodes[x].made else {
+            return None
+        }
+        if poly.nodes[mask].made != HeldLane || poly.nodes[mask].value != 0x7fffffff
+            || poly.nodes[a].made != ShiftedLane(ir.Shr, ir.U64, 0, 32)
+            || poly.nodes[y].made != HeldLane || poly.nodes[y].value > 0x7fffffff
+            || test == ir.Eq || test == ir.Ne {
+            return None
+        }
+        let bump = if test == ir.Le || test == ir.Gt { 1u64 } else { 0u64 }
+        let bound = poly_magnitude_bound(poly.nodes[y].value + bump)?
+        if (test == ir.Lt || test == ir.Le) == yes {
+            hi = order.min(hi, bound)
+        } else {
+            lo = order.max(lo, bound)
+        }
+    }
+    if lo < hi { Some((lo, hi)) } else { None }
+}
+
+fn poly_magnitude_test(
+    mut w: ir.Body,
+    mut g: Front,
+    x: LanePair,
+    lo: u64,
+    hi: u64,
+) -> LanePair {
+    let sign = fold_splat(mut w, mut g, 0x7fffffff, 4)
+    let mag = lane_binary(mut w, mut g, "and", x, sign)
+    let bias = fold_splat(mut w, mut g, 0x80000000 - lo, 4)
+    let delta = lane_binary(mut w, mut g, "add_i32", mag, bias)
+    let end = fold_splat(mut w, mut g, (0x80000000 + hi - lo) & 0xffffffff, 4)
+    lane_binary(mut w, mut g, "gt_i32", end, delta)
+}
+
 fn poly_eval(
     mut w: ir.Body,
     mut g: Front,
     poly: Polynomial,
     args: List[LanePair],
+    guarded: bool,
     fallback: u64,
     resume: List[ir.ValueId],
 ) -> List[LanePair] {
@@ -304,7 +509,7 @@ fn poly_eval(
             let x = lane_expression(mut w, mut g, node.made, width, data, pairs, i)
             list.push(mut data, x)
         }
-        if k == last {
+        if !guarded && k == last {
             let mut fits = straight_const(mut w, mut g, int.U64_MAX)
             for (guard, yes) in poly.guards {
                 for j in 0u64 .. pairs {
@@ -326,15 +531,21 @@ fn poly_vectors(mut w: ir.Body, mut g: Front, p: StraightGroup, poly: Polynomial
     let width = p.out.width
     let x = straight_input(mut w, mut g, p.tree.reads[0], 16 / p.count, 0)
     let mut args: List[LanePair] = []
+    let mut guarded = false
     if width == poly.call.width {
         list.push(mut args, x)
     } else {
+        if let Some((lo, hi)) = poly_magnitude_range(poly) {
+            let fits = poly_magnitude_test(mut w, mut g, x, lo, hi)
+            straight_require(mut w, mut g, fits, fallback, resume)
+            guarded = true
+        }
         list.push(mut args, lane_op2(mut w, mut g, "widen_low_f32", [x.lo, x.hi]))
         if p.count == 4 {
             list.push(mut args, lane_op2(mut w, mut g, "widen_high_f32", [x.lo, x.hi]))
         }
     }
-    let data = poly_eval(mut w, mut g, poly, args, fallback, resume)
+    let data = poly_eval(mut w, mut g, poly, args, guarded, fallback, resume)
     let result = if width == poly.call.width {
         data[0]
     } else {
@@ -375,6 +586,26 @@ fn poly_body(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64, 
     Ok(Some(take raw))
 }
 
+fn poly_group_call(m: source.syntax.Module, c: check.Checked, mut p: Program, row: ir.CallRow) -> bool {
+    let ir.Direct(id) = row.callee else { return false }
+    let f: u64 = int.widen(id)
+    if f >= list.len(m.functions) || row.results.len != 0 || row.args.len < 2 || !ordinary_helper(m, f)
+        || !list.contains(c.signatures[f].modes, source.syntax.MUT) {
+        return false
+    }
+    let body = embedded_body(m, mut p, f)
+    let Block(stmts: stmts, tail: None, ..) = source.syntax.expr(m, body) else { return false }
+    if stmts.len < 2 || stmts.len > 16 { return false }
+    for i in check.low(stmts) .. check.high(stmts) {
+        let Assign(value: v, ..) = m.stmts[i] else { return false }
+        let k: u64 = int.widen(v.index)
+        if c.kind[k] != check.FUNCTION || !types.is_float(type_at(c, v)) {
+            return false
+        }
+    }
+    true
+}
+
 fn polynomial_calls(
     m: source.syntax.Module,
     c: check.Checked,
@@ -385,7 +616,7 @@ fn polynomial_calls(
     if let Some(take fast) = poly_pack(m, c, mut p, owner, b)? {
         return Ok(Some(take fast))
     }
-    if list.is_empty(b.inlined) || list.len(b.blocks) < 6 || !ordinary_helper(m, owner)
+    if list.len(b.blocks) < 4 || !ordinary_helper(m, owner)
         || on_cycle(mut p, owner) || !map.is_empty(c.coverage) {
         return Ok(None)
     }
@@ -401,8 +632,15 @@ fn polynomial_calls(
             narrow = narrow || op == machine.FNarrow
         }
     }
-    if !writes || !widen || !narrow {
-        return Ok(None)
+    if !writes || !widen || !narrow || list.is_empty(b.inlined) {
+        let mut group = false
+        for row in b.calls {
+            if poly_group_call(m, c, mut p, row) {
+                group = true
+                break
+            }
+        }
+        if !group { return Ok(None) }
     }
     let Some(take draft) = poly_body(m, c, mut p, owner, false)? else {
         return Ok(None)
@@ -456,8 +694,8 @@ fn poly_pack(
     }
     let small = poly_simple(raw)
     let trace = match view small {
-        Some(w) => poly_trace(w, call),
-        None => poly_trace(raw, call),
+        Some(w) => poly_trace(m, c, mut p, w, call),
+        None => poly_trace(m, c, mut p, raw, call),
     }
     let Some(take plan) = trace else {
         return Ok(None)
