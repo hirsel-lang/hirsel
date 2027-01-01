@@ -1176,11 +1176,9 @@ A program that gives a task nearly all of a large root limit reports a
 peak says how much of the root limit was taken. For the memory that blocks used,
 read `peak_live_bytes`.
 
-On Linux a fresh block of 8 MiB or more requests 2 MiB pages and touches the first
-whole one, so `resident_bytes` can rise by 2 MiB even before the caller writes.
-If Linux refuses the request or the request and first write take at least 1 ms,
-the runtime skips huge pages for the rest of the block and pauses requests for
-one second. One worker then tries again. A slow retry starts another pause.
+On Linux a block of 8 MiB or more asks for 2 MiB pages while `/proc/buddyinfo` shows at
+least four times as many free as it needs, so `resident_bytes` can rise 2 MiB at a time
+as such a block fills. A program that can't read that file never asks.
 
 The `free_pages` cache includes freed blocks over 128 KiB. A run keeps no more bytes of
 them than it has freed and then asked for again. It keeps at most 64 of them, and at most
