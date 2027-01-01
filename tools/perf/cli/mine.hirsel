@@ -1229,6 +1229,26 @@ fn snapshot_kit(rows: List[MineReceipt]) -> String {
     coverage_kit(kits)
 }
 
+/// The attempt index matches shard-attempts.json, including retries. Keep
+/// rejected replies separate from verified receipts so failures can be replayed.
+pub fn save_portable_reply(replies: Dir, attempt: u64, id: String, raw: String) -> Result[(), Fail] {
+    if let Some(result_text) = mine_portable_result_json(raw) {
+        put(replies, "\(attempt).\(id).result.json", result_text)?
+    }
+    if let Some(profile) = mine_portable_profile_json(raw) {
+        put(replies, "\(attempt).\(id).profile.json", profile)?
+    }
+    Ok(())
+}
+
+pub fn retain_attempt_replies(root: Dir, stage: String, out: String) -> Result[(), Fail] {
+    let target = "\(out)/last-replies"
+    let _ = subdir(root, target)?
+    core.host.exchange_dir(root, "\(stage)/last-replies", target)
+        ?=> |e| Unavailable("cannot retain portable replies: \(host.durable.io_text(e))")
+    Ok(())
+}
+
 /// Copy the verified rows from a withheld staging tree into the retry cache.
 /// The prior cache is deliberately left in place so an empty or partial sweep
 /// cannot erase receipts that remain valid for the pinned kit.
@@ -1442,6 +1462,7 @@ fn publish_mine(
         put(prior, SWEEP_STATUS_FILE, need_text(d, SWEEP_STATUS_FILE, 1048576)?)?
         put(prior, "last_shard_attempt.json", need_text(d, "shards.json", 16777216)?)?
         put(prior, "last_shard_costs.json", need_text(d, "shard-attempts.json", 16777216)?)?
+        retain_attempt_replies(env.data, pub_data.stage, pub_data.out)?
         // Preserve verified clean receipts from a withheld sweep in a private cache
         // subdir so the next retry sweep reuses them without altering published files.
         merge_reusable_cache(prior, d, pub_data.snapshot)?
@@ -1669,6 +1690,8 @@ fn portable_workload(w: mine.manifest.Workload) -> bool {
         || option.is_some(mine.manifest.sibling_suite(w))
 }
 
+/// A comparison key for matching historical portfolio names. Only the staged
+/// definition can tell whether a runner actually expects '_' or '-'.
 pub fn portable_row_id(id: String) -> String {
     if model.places.product(model.places.suite_of(id)) {
         return model.places.selection(id)
@@ -1678,11 +1701,29 @@ pub fn portable_row_id(id: String) -> String {
     take out
 }
 
+pub fn portable_selector(id: String, raw: String) -> Option[String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, raw) else { return None }
+        let Ok(name) = std.json.text_field(doc, "id") else { return None }
+        if !model.wire.is_name(name) || string.starts_with(name, ".") {
+            return None
+        }
+        let suite = model.places.suite_of(id)
+        if model.places.product(suite) {
+            return if name == suite { Some(model.places.selection(id)) } else { None }
+        }
+        if !same_workload(name, id) {
+            return None
+        }
+        Some(clone(name))
+    }
+}
+
 /// Keep the broad portfolio name for receipt parsing, but measure a bounded representative
 /// selection of the two largest suites. Each row runs five paired samples, so selecting every
 /// row can spend the whole portable budget before any receipt is published.
-pub fn portable_row_args(id: String) -> String {
-    let rows: List[String] = match portable_row_id(id) {
+pub fn portable_row_args(selector: String) -> String {
+    let rows: List[String] = match selector {
         "sparse" => [
             "sparse/small-uniform-spmv",
             "sparse/small-uniform-pagerank",
@@ -1962,15 +2003,8 @@ fn ensure_source_revision(env: RuntimeEnv, revision: String) -> Result[(), Fail]
     Ok(())
 }
 
-// Suites with their own Python and peer sources. Their committed `main` is measured.
-const SUITE_REPO_NAME: String = "hirsel-benchmarks"
-
 pub fn suite_repo_dir(root_prefix: String) -> String {
-    if string.is_empty(root_prefix) {
-        "code/\(SUITE_REPO_NAME)"
-    } else {
-        archive_absolute_path(root_prefix, "code/\(SUITE_REPO_NAME)")
-    }
+    archive_absolute_path(root_prefix, "code/\(mine.manifest.SUITE_REPO_NAME)")
 }
 
 pub fn archive_absolute_path(root: String, relative: String) -> String {
@@ -2025,7 +2059,8 @@ type PortableStage {
     archive: String,
     // Why the benchmark suites are not in it.
     unstaged: Option[String],
-    digests: Map[String, (String, String)]
+    digests: Map[String, (String, String)],
+    selectors: Map[String, String],
 }
 
 fn portable_archive(
@@ -2271,7 +2306,16 @@ fn stage_archive(
         Ok(_) => None,
         Error(e) => Some("benchmark suites not staged: \(fail_text(e))"),
     }
-    let files = host.bundle.scan(subdir(env.data, stage)?)
+    let held = subdir(env.data, stage)?
+    let mut selectors: Map[String, String] = map.new()
+    for w in workloads {
+        let Some(root) = portable_root(w) else { continue }
+        let Ok(raw) = need_text(held, "\(root)/workload.json", 1048576) else { continue }
+        if let Some(name) = portable_selector(w.id, raw) {
+            map.put(mut selectors, clone(w.id), take name)
+        }
+    }
+    let files = host.bundle.scan(held)
         ?=> |_| Unavailable("cannot read the portable stage")
     let commit = option.unwrap_or(clone(env.head), clone(rev))
     put(
@@ -2283,6 +2327,7 @@ fn stage_archive(
         archive: archive,
         unstaged: unstaged,
         digests: portable_digests(files, workloads),
+        selectors: take selectors,
     ))
 }
 
@@ -2778,7 +2823,7 @@ fn portable_stream(
         portable_path_prefix(), "$HOME/.cache/hirsel-scratch/\(scratch)",
         kit_word(remote_home_path(j.kit)),
         j.full,
-        portable_row_id(j.id),
+        j.selector,
         j.budget,
         j.key,
     )
@@ -3700,6 +3745,7 @@ type MineJob: send {
     builder: String,
     key: Option[SweepInputs],
     id: String,
+    selector: String,
     cpu: u64,
     cpu_model: String,
     load: u64,
@@ -5163,14 +5209,26 @@ pub fn portable_profiles(raw: String) -> Result[(PortableIndex, Option[PortableP
         if std.json.text_field(doc, "schema") != Ok("hirsel.perf.profiles/1") {
             return Error("unknown portable profile schema")
         }
-        let rows = std.json.array_field(doc, "rows") ?=> |_| "portable profile has no rows"
+        let Some(Arr(rows)) = std.json.field(doc, "rows") else {
+            return Error("portable profile has no rows")
+        }
         let primary = std.json.opt_text_field(doc, "primary") ?=> |_| "invalid primary profile"
         let mut selected: Option[PortableProfile] = None
         let mut coverage: List[PortableCoverage] = []
         let mut names: Map[String, bool] = map.new()
-        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
-            let value = std.json.array_get(rows, i) ?=> |_| "missing portable profile row"
-            let row = std.json.text_field(value, "row") ?=> |_| "portable profile names no row"
+        for value in rows {
+            let row = std.json.text_field(value, "row") ?=> |problem| {
+                let at = "portable profile rows[\(list.len(coverage))]"
+                let why = match problem {
+                    NotObject => "\(at) is not an object",
+                    MissingField => "\(at) has no row",
+                    UnexpectedKind | NumberRange => "\(at).row is not a string",
+                }
+                match std.json.text_field(value, "error") {
+                    Ok(reason) => "\(why) · \(reason)",
+                    Error(_) => why,
+                }
+            }
             if row == "" || map.contains(names, row) {
                 return Error("empty or repeated portable profile row \(row)")
             }
@@ -5442,8 +5500,8 @@ fn shared_table_scaling(
 fn mine_portable_metrics(
     raw: String,
     id: String,
+    row_id: String,
 ) -> Result[(String, List[PortableMetric]), String] {
-    let row_id = portable_row_id(id)
     let Some(kit) = mine_portable_kit(raw) else {
         return Error("portable result omitted KIT_SHA")
     }
@@ -5524,6 +5582,7 @@ fn mine_portable_metrics(
 
 pub fn portable_receipt(
     w: mine.manifest.Workload,
+    selector: String,
     raw: String,
     box: String,
     cpu_model: String,
@@ -5531,7 +5590,7 @@ pub fn portable_receipt(
     load: u64,
     now: u64,
 ) -> Result[MineReceipt, String] {
-    let (kit, mut rows) = mine_portable_metrics(raw, w.id)?
+    let (kit, mut rows) = mine_portable_metrics(raw, w.id, selector)?
     // An older runner archived from a pinned kit only measured the whole row.
     // Its instruction and oracle observations still count, never its pooled timing.
     if !mine.pcore.native_host(box) || !string.contains(raw, PORTABLE_PAIR_PEAK) {
@@ -6482,7 +6541,7 @@ fn finish_mine(
             }
         }
     } else if remote.portable_raw != "" {
-        match portable_receipt(w, remote.portable_raw, j.box, j.cpu_model, j.cpu, j.load, env.now) {
+        match portable_receipt(w, j.selector, remote.portable_raw, j.box, j.cpu_model, j.cpu, j.load, env.now) {
             Ok(take portable) => {
                 r = take portable
             },

@@ -115,6 +115,9 @@ With explicit `--hosts`, `mine --dry-run` probes unreserved machines and prints 
 initial split. A live sweep keeps the full requested native pool. It chooses one
 CPU model, signature, core type, governor, cache line and set of resolved kit
 revisions for the entire sweep. Up to three matching hosts can run at once.
+A pinned row uses a quiet physical core without reserving the host. A row
+that needs an idle machine requests its own lease for at most 30 minutes
+and releases it when the row ends.
 A busy or reserved peer can join later. The miner rechecks reservations at worker
 completions and every 20 seconds during a long row. It probes only open hosts and
 checks the fingerprint, current load and physical core again before admission.
@@ -129,11 +132,19 @@ wait, timing and profiling, plus transport and cleanup. Controller collection is
 reported separately. A failed measurement is `Unknown` even when the previous
 healthy receipt remains on disk. A withheld publication records the attempt in
 `last_shard_attempt.json` and `last_shard_costs.json` beside the sweep status.
+The `last-replies/` directory keeps the portable result and profile documents
+returned by the latest sweep, including rejected attempts. For example,
+`2.branch_search.profile.json` is the profile from attempt index 2 in the
+costs array. Use these files to reproduce missing profiles and failed checks.
+They never supply cached measurements or rankings.
 When published shard timings are absent, the scheduler may use the last attempt's
 durations. Only published receipts can be reused.
 
 The miner loads one `mine_v1.Workload(...)` record from each
 `tools/perf/mine/portfolio/<slug>.hdata`. The slug is the workload's exact `id`.
+For portable entries the miner reads the runner's ID from the staged
+`workload.json`. It preserves underscores and hyphens through preparation,
+measurement, profiling and result matching.
 The command mirrors the live report to
 `/path/to/hirsel-perf-snapshots/VEINS.md`. The machine-readable report is
 `/path/to/hirsel-perf-snapshots/mine/coverage.json` with schema
