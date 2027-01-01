@@ -159,7 +159,7 @@ fn record_request_inputs(
                     inputs.compile_budget = true
                 }
                 if resolved && has_manifest && !whole && list.len(members) == 1 && m == member {
-                    inputs.selected = Some(Selection(member: clone(m), planned: take p))
+                    inputs.selected = Some(selection(m, take p))
                 }
             },
             Error(_) => {
@@ -220,7 +220,29 @@ fn moved_here(d: Dir, mut watched: Watched, now: u64) -> bool {
 
 type Selection {
     member: String,
-    planned: driver.Planned,
+    hashes: check.SourceHashes,
+    capture: driver_call.ResidentCapture,
+    standard: bool,
+    rounds: List[(u64, check.CapturePlan)],
+    acquired_ns: u64,
+}
+
+fn selection(member: String, take planned: driver.Planned) -> Selection {
+    let driver.Planned(
+        hashes: take hashes,
+        capture: take data,
+        standard: standard,
+        rounds: take rounds,
+        acquired_ns: acquired_ns,
+    ) = take planned
+    Selection(
+        member: clone(member),
+        hashes: take hashes,
+        capture: driver_call.resident_capture(take data),
+        standard: standard,
+        rounds: take rounds,
+        acquired_ns: acquired_ns,
+    )
 }
 
 type SourceStamp {
@@ -231,12 +253,14 @@ type SourceStamp {
     changed: bool,
 }
 
+type CaptureFrame = (String, Option[u64], u64, u64)
+
 type Cycle {
     inputs: Inputs,
     watched: Watched,
     directories: List[((u64, u64), Dir)],
     stamps: List[SourceStamp],
-    frames: List[(String, Option[u64], u64, u64)],
+    frames: List[CaptureFrame],
     generated: List[String],
     store: Option[String],
     pins: List[(String, Option[check.SourceStamp])],
@@ -314,7 +338,7 @@ fn store_matches(cycle: Cycle) -> bool {
     let Some(item) = view cycle.inputs.selected else {
         return false
     }
-    for (_, plan) in view item.planned.rounds {
+    for (_, plan) in view item.rounds {
         for (loc, pin) in view plan.git {
             if result.is_err(pkg_git.require_record(Some(store), loc, pin)) {
                 return false
@@ -354,7 +378,7 @@ fn index_files(mut cycle: Cycle) -> bool {
             Some((_, name)) => clone(name),
             None => clone(f.path),
         }
-        let digest = match map.get(selected.planned.hashes, f.path) {
+        let digest = match map.get(selected.hashes, f.path) {
             Some((raw, hash)) if raw == f.stamp.raw => hash,
             None | Some(..) => check.digest_bytes(f.stamp.raw),
         }
@@ -374,7 +398,7 @@ fn index_files(mut cycle: Cycle) -> bool {
         let Ok((store, _, _)) = driver_call.open_readonly_dir(path) else {
             return false
         }
-        for (_, plan) in view selected.planned.rounds {
+        for (_, plan) in view selected.rounds {
             for path in plan.paths {
                 let name = if let Some(
                     hex,
@@ -390,7 +414,7 @@ fn index_files(mut cycle: Cycle) -> bool {
             }
         }
     }
-    let raw = view selected.planned.capture
+    let raw = driver_call.resident_bytes(selected.capture)
     let mut at = 0u64
     while at < list.len(raw) {
         let Some((take path, start, next)) = driver.captured_header(raw, at) else {
@@ -421,7 +445,7 @@ fn generated_match(cycle: Cycle) -> bool {
             let Some(data) = map.get(units, path) else {
                 return false
             }
-            if list.slice(item.planned.capture, start, end) != data {
+            if list.slice(driver_call.resident_bytes(item.capture), start, end) != data {
                 return false
             }
         }
@@ -502,6 +526,54 @@ fn changed(d: Dir, mut cycle: Cycle, now: u64) -> bool {
     cycle.dirty
 }
 
+fn revise_frames(
+    mut capture: driver_call.ResidentCapture,
+    mut hashes: check.SourceHashes,
+    mut frames: List[CaptureFrame],
+    stamps: List[SourceStamp],
+    files: List[FileStamp],
+) -> bool {
+    driver_call.edit_capture(
+        mut capture,
+        scoped fn(mut raw: Bytes) -> bool {
+            let mut rebuilt: Bytes = []
+            let mut from = 0u64
+            for j in 0u64 .. list.len(frames) {
+                let (path, slot, start, next) = view frames[j]
+                let mut offset = start - from
+                let mut end = next - from
+                if let Some(i) = slot && stamps[i].changed {
+                    let f = view files[i]
+                    if !f.present || !f.is_source {
+                        return false
+                    }
+                    map.insert(mut hashes, clone(path), (clone(f.stamp.raw), stamps[i].digest))
+                    if list.len(f.stamp.raw) == next - start {
+                        list.copy_from_slice(mut raw, start, f.stamp.raw)
+                    } else {
+                        list.append(mut rebuilt, list.slice(raw, from, start - 4))
+                        list.put_word_le(mut rebuilt, int.narrow::[u64, u32](list.len(f.stamp.raw)))
+                        offset = list.len(rebuilt)
+                        list.append(mut rebuilt, f.stamp.raw)
+                        end = list.len(rebuilt)
+                        from = next
+                        frames[j].2 = offset
+                        frames[j].3 = end
+                        continue
+                    }
+                }
+                frames[j].2 = list.len(rebuilt) + offset
+                frames[j].3 = list.len(rebuilt) + end
+            }
+            if from > 0 {
+                list.append(mut rebuilt, list.slice(raw, from, list.len(raw)))
+                raw = take rebuilt
+            }
+            true
+        },
+    )
+}
+
 fn replay(d: Dir, operand: String, mut cycle: Cycle, now: u64) -> bool {
     if cycle.replan || !store_matches(cycle) || !refresh(d, mut cycle, now) {
         return false
@@ -515,60 +587,33 @@ fn replay(d: Dir, operand: String, mut cycle: Cycle, now: u64) -> bool {
             return false
         }
         if cycle.dirty {
-            let mut rebuilt: Bytes = []
-            let mut from = 0u64
-            for j in 0u64 .. list.len(cycle.frames) {
-                let (path, slot, start, next) = view cycle.frames[j]
-                let mut offset = start - from
-                let mut end = next - from
-                if let Some(i) = slot && cycle.stamps[i].changed {
-                    let f = view cycle.watched.inputs.files[i]
-                    if !f.present || !f.is_source {
-                        return false
-                    }
-                    map.insert(
-                        mut item.planned.hashes,
-                        clone(path),
-                        (clone(f.stamp.raw), cycle.stamps[i].digest),
-                    )
-                    if list.len(f.stamp.raw) == next - start {
-                        list.copy_from_slice(mut item.planned.capture, start, f.stamp.raw)
-                    } else {
-                        list.append(mut rebuilt, list.slice(item.planned.capture, from, start - 4))
-                        list.put_word_le(mut rebuilt, int.narrow::[u64, u32](list.len(f.stamp.raw)))
-                        offset = list.len(rebuilt)
-                        list.append(mut rebuilt, f.stamp.raw)
-                        end = list.len(rebuilt)
-                        from = next
-                        cycle.frames[j].2 = offset
-                        cycle.frames[j].3 = end
-                        continue
-                    }
-                }
-                cycle.frames[j].2 = list.len(rebuilt) + offset
-                cycle.frames[j].3 = list.len(rebuilt) + end
-            }
-            if from > 0 {
-                list.append(
-                    mut rebuilt,
-                    list.slice(item.planned.capture, from, list.len(item.planned.capture)),
-                )
-                item.planned.capture = take rebuilt
+            if !revise_frames(
+                mut item.capture,
+                mut item.hashes,
+                mut cycle.frames,
+                cycle.stamps,
+                cycle.watched.inputs.files,
+            ) {
+                return false
             }
             for i in 0u64 .. list.len(cycle.stamps) {
                 cycle.stamps[i].changed = false
             }
-            if result.is_err(driver.admit(item.planned.capture, 0, generation_platform.release())) {
+            if result
+                .is_err(driver.admit(
+                driver_call.resident_bytes(item.capture),
+                0,
+                generation_platform.release(),
+            )) {
                 return false
             }
-            let n = list.len(item.planned.rounds)
+            let n = list.len(item.rounds)
             if n == 0 {
                 return false
             }
             item
-                .planned
-                .standard = item.planned.rounds[n - 1].1.standard
-                || check.needs_std_source(item.planned.capture)
+                .standard = item.rounds[n - 1].1.standard
+                || check.needs_std_source(driver_call.resident_bytes(item.capture))
             cycle.dirty = false
         }
         return true
@@ -590,8 +635,8 @@ fn same_selection(before: Cycle, after: Cycle) -> bool {
         return false
     }
     old.member == now.member
-        && old.planned.standard == now.planned.standard
-        && old.planned.capture == now.planned.capture
+        && old.standard == now.standard
+        && driver_call.resident_bytes(old.capture) == driver_call.resident_bytes(now.capture)
 }
 
 fn next_cycle(
@@ -788,6 +833,7 @@ fn compile_item(
     why = "the request needs a separate compile"
     let path = driver.member(request)?
     let name = view item.member
+    let capture = driver_call.resident_bytes(item.capture)
     let named = named_launcher(d, launcher, root, path, name)?
     let goal = driver.goal(
         d,
@@ -800,7 +846,7 @@ fn compile_item(
         },
     )?
     // The plan outlives this request, and what it fetched belongs to this one alone.
-    let planned_ns = replace(mut item.planned.acquired_ns, 0)
+    let planned_ns = replace(mut item.acquired_ns, 0)
     let goal = driver.acquired(take goal, acquired_ns + planned_ns)
     let observe = driver.goal_observes(goal)
     let json = parse.has_option(commands, request, "--json")
@@ -808,14 +854,12 @@ fn compile_item(
         Check(_, _, _) => driver_call.CheckMember(None, None, None, []),
         Build(_, _, opts) => {
             let mut plan = clone(opts.native)
-            plan
-                .workers = result
-                .ok(check.captured_workers(item.planned.capture, name, plan.workers))?
+            plan.workers = result.ok(check.captured_workers(capture, name, plan.workers))?
             if let Some(
                 reviewed,
             ) = compiler_flags_core.native_app_reviewed(
                 plan,
-            ) && driver.changed_since(reviewed, item.planned.capture, name) != None {
+            ) && driver.changed_since(reviewed, capture, name) != None {
                 return None
             }
             if opts.inputs != None
@@ -838,9 +882,7 @@ fn compile_item(
                 json,
             ))?
         },
-        Tested(
-            asked,
-        ) => return local_tests(d, launcher, root, path, name, item.planned.capture, asked),
+        Tested(asked) => return local_tests(d, launcher, root, path, name, capture, asked),
         InvalidGoal(..) | Main(..) => return None,
     }
     let wanted = if let Build(_, _, opts) = view goal && !opts.native.write_cache {
@@ -857,7 +899,7 @@ fn compile_item(
     let request_key = if let Check(_, _, report) = view goal {
         driver_call.check_request_key(
             store,
-            item.planned.standard,
+            item.standard,
             name,
             report.request,
             report.entry,
@@ -870,7 +912,7 @@ fn compile_item(
     let key = if observe {
         None
     } else {
-        prepared_run.check_key(named, item.planned.capture, request_key)
+        prepared_run.check_key(named, capture, request_key)
     }
     if let Some(key) = view key && !refreshed {
         if let Some((status, take out, take err)) = prepared_run.check_answer(named, key) {
@@ -879,7 +921,7 @@ fn compile_item(
     }
     if let Error(
         take refused,
-    ) = prepared_run.start_recorded(named, name, item.planned.capture, driver.recorded(goal)) {
+    ) = prepared_run.start_recorded(named, name, capture, driver.recorded(goal)) {
         why = take refused
         return None
     }
@@ -889,9 +931,9 @@ fn compile_item(
         t,
         mut store,
         name,
-        item.planned.capture,
-        mut item.planned.hashes,
-        item.planned.standard,
+        mut item.capture,
+        mut item.hashes,
+        item.standard,
         driver_call.with_observe(take target, observe),
         request.native,
         if observe {
@@ -1586,7 +1628,7 @@ fn peer_answer(
             let Some(item) = view cycle.inputs.selected else {
                 return None
             }
-            Tests(clone(item.planned.capture))
+            Tests(clone(driver_call.resident_bytes(item.capture)))
         },
         Some(driver.Shown(take shown)) => {
             if kind >= 3 && shown.status == 0 {
