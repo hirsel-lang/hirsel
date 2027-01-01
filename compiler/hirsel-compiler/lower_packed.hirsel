@@ -99,17 +99,26 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     let mut any = false
     let mut any_canon = false
+    let mut multiplies = 0u64
     for row in b.calls {
         if let ir.Runtime(r) = row.callee {
             if machine.pack_spelled(b, r) != None {
                 any = true
             } else if ir.spelled(b, r, "f32_canonical") || ir.spelled(b, r, "f64_canonical") {
                 any_canon = true
+            } else if r.len == 7 && ir.spelled(b, r, "f64_mul") {
+                multiplies += 1
             }
         }
     }
     if !any {
         if let Some(take lanes) = stopped_prefixes(b, mut known) {
+            let mut fresh = nothing_known()
+            return pk_whole(lanes, mut fresh, true, any_canon, mut known.notes)
+        }
+    }
+    if !any && multiplies >= 4 {
+        if let Some(take lanes) = paired_scales(b) {
             let mut fresh = nothing_known()
             return pk_whole(lanes, mut fresh, true, any_canon, mut known.notes)
         }
@@ -124,6 +133,271 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let out = pk_whole(b, mut known, any, any_canon, mut notes)
     known.notes = take notes
     out
+}
+
+// Pair repeated component-wise updates (a +/- x*s, b +/- y*s) in the same block.
+// Keep the multiplication and addition separately rounded. Only arithmetic
+// moves. The existing whole-vector pass decides where to join and split.
+type DoubleStep: plain {
+    at: u64,
+    op: machine.FloatOp,
+    left: u64,
+    right: u64,
+    out: u64
+}
+
+fn double_step(b: ir.Body, k: u64) -> Option[DoubleStep] {
+    let (op, wide) = machine.inline_float(b, k)?
+    if !wide || op != machine.FMul && op != machine.FAdd && op != machine.FSub {
+        return None
+    }
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    Some(DoubleStep(
+        at: k,
+        op: op,
+        left: pk_arg(b, row, 0),
+        right: pk_arg(b, row, 1),
+        out: ir.value_name(b.pool[int.widen(row.results.start)]),
+    ))
+}
+
+fn double_next(b: ir.Body, k: u64, end: u64) -> u64 {
+    for j in k + 1 .. end {
+        if let ir.Place(fail: None, ..) | ir.Read(..) | ir.Store(..) = b.insts[j] {
+            continue
+        }
+        return j
+    }
+    end
+}
+
+fn double_available(b: ir.Body, x: u64, from: u64, to: u64) -> bool {
+    for k in from .. to {
+        if rw_defs_name(b, b.insts[k], x) {
+            return false
+        }
+    }
+    true
+}
+
+fn double_later(b: ir.Body, x: u64, from: u64, to: u64) -> bool {
+    for k in from + 1 .. to + 1 {
+        if rw_uses_name(b, b.insts[k], x) {
+            return false
+        }
+    }
+    true
+}
+
+type ScaleMate: plain {
+    other: u64,
+    block: u64
+}
+
+fn double_fits(mate: List[ScaleMate], x: u64, y: u64) -> bool {
+    (mate[x].other == PR_NONE || mate[x].other == y)
+        && (mate[y].other == PR_NONE || mate[y].other == x)
+}
+
+fn double_link(mut mate: List[ScaleMate], x: u64, y: u64, start: u64) {
+    mate[x] = ScaleMate(other: y, block: start)
+    mate[y] = ScaleMate(other: x, block: start)
+}
+
+type DoublePair: plain {
+    lo: DoubleStep,
+    hi: DoubleStep,
+    late: bool
+}
+
+fn double_products(
+    b: ir.Body,
+    a: DoubleStep,
+    end: u64,
+    mate: List[ScaleMate],
+) -> Option[(DoublePair, DoublePair, u64, u64)] {
+    let k = a.at
+    if a.op != machine.FMul {
+        return None
+    }
+    let x = double_step(b, k + 1)?
+    if x.op == machine.FMul || x.right != a.out {
+        return None
+    }
+    let j = double_next(b, k + 1, end)
+    if j + 1 >= end {
+        return None
+    }
+    let d = double_step(b, j)?
+    let y = double_step(b, j + 1)?
+    if d.op != machine.FMul || x.op != y.op || y.right != d.out {
+        return None
+    }
+    let (l, r) = if a.left == d.left {
+        (a.right, d.right)
+    } else if a.right == d.right {
+        (a.left, d.left)
+    } else {
+        return None
+    }
+    if l == r
+        || !double_fits(mate, l, r)
+        || !double_fits(mate, x.left, y.left)
+        || !double_available(b, r, k, j) {
+        return None
+    }
+    // The second base may be loaded after the first update. In that case
+    // delay the first result only if no intervening instruction observes it.
+    let late = !double_available(b, y.left, k + 1, j + 1)
+    if late && !double_later(b, x.out, k + 1, j + 1) {
+        return None
+    }
+    Some((DoublePair(lo: a, hi: d, late: false), DoublePair(lo: x, hi: y, late: late), l, r))
+}
+
+// Include a matching pair that produced the scaled inputs, and their
+// adjacent squares if present. Leave the reduction of squares in source order.
+fn double_inputs(
+    b: ir.Body,
+    l: u64,
+    r: u64,
+    start: u64,
+    k: u64,
+    def: List[u64],
+    first: List[u64],
+    mut pairs: List[DoublePair],
+) {
+    let a = def[l]
+    let d = def[r]
+    if a < start || a >= d || d >= k || double_next(b, a, d + 1) != d || !double_later(b, l, a, d) {
+        return
+    }
+    let Some(x) = double_step(b, a) else {
+        return
+    }
+    let Some(y) = double_step(b, d) else {
+        return
+    }
+    if x.op != y.op || x.op == machine.FMul {
+        return
+    }
+    ir.push(mut pairs, DoublePair(lo: x, hi: y, late: true))
+    let j = first[l]
+    if j >= k || j <= d || j + 1 != first[r] || j + 1 >= k {
+        return
+    }
+    let Some(p) = double_step(b, j) else {
+        return
+    }
+    let Some(q) = double_step(b, j + 1) else {
+        return
+    }
+    if p.op == machine.FMul
+        && p.left == l
+        && p.right == l
+        && q.op == machine.FMul
+        && q.left == r
+        && q.right == r {
+        ir.push(mut pairs, DoublePair(lo: p, hi: q, late: false))
+    }
+}
+
+fn double_pair(mut w: ir.Body, pair: DoublePair, mut gone: List[bool]) {
+    let (x, y) = (pair.lo, pair.hi)
+    let name = if x.op == machine.FAdd {
+        "add_f64"
+    } else if x.op == machine.FSub {
+        "sub_f64"
+    } else {
+        "mul_f64"
+    }
+    let callee = intrinsic_name(mut w, ir.cat2(machine.PACK_PREFIX, name))
+    let inst = intrinsic_call(
+        mut w,
+        callee,
+        [value_of(x.left), value_of(y.left), value_of(x.right), value_of(y.right)],
+        [value_of(x.out), value_of(y.out)],
+    )
+    let first = if pair.late {
+        y.at
+    } else {
+        x.at
+    }
+    w.insts[first] = inst
+    gone[first] = false
+}
+
+fn paired_scales(b: ir.Body) -> Option[ir.Body] {
+    if b.task_base != 0 || !single_words(b) {
+        return None
+    }
+    let mut def: List[u64] = []
+    ir.fill(mut def, int.widen(b.values), PR_NONE)
+    let mut first = clone(def)
+    let mut mate: List[ScaleMate] = []
+    ir.fill(mut mate, int.widen(b.values), ScaleMate(other: PR_NONE, block: PR_NONE))
+    let mut pairs: List[DoublePair] = []
+    for block in b.blocks {
+        let start = int.widen::[u32, u64](block.insts.start)
+        let end = ir.end(block.insts)
+        let mut k = start
+        let mut joined = false
+        let mut part: List[DoublePair] = []
+        while k + 3 < end {
+            let Some(step) = double_step(b, k) else {
+                k += 1
+                continue
+            }
+            def[step.out] = k
+            if first[step.left] == PR_NONE {
+                first[step.left] = k
+            }
+            if first[step.right] == PR_NONE {
+                first[step.right] = k
+            }
+            let Some((product, sum, l, r)) = double_products(b, step, end, mate) else {
+                k += 1
+                continue
+            }
+            let (x, y) = (sum.lo, sum.hi)
+            if mate[l].other == PR_NONE {
+                double_inputs(b, l, r, start, k, def, first, mut part)
+            }
+            joined = joined || mate[l].block == start || mate[x.left].block == start
+            double_link(mut mate, l, r, start)
+            if x.left != y.left && double_fits(mate, x.left, y.left) {
+                double_link(mut mate, x.left, y.left, start)
+            }
+            double_link(mut mate, x.out, y.out, start)
+            ir.push(mut part, product)
+            ir.push(mut part, sum)
+            k = y.at + 1
+        }
+        if joined {
+            list.append(mut pairs, part)
+        }
+    }
+    if list.is_empty(pairs) {
+        return None
+    }
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(b.insts), false)
+    for pair in pairs {
+        if gone[pair.lo.at] || gone[pair.hi.at] {
+            return None
+        }
+        gone[pair.lo.at] = true
+        gone[pair.hi.at] = true
+    }
+    let mut w = ir.dup(b)
+    for pair in pairs {
+        double_pair(mut w, pair, mut gone)
+    }
+    pr_remove(mut w, [], gone)
+    Some(take w)
 }
 
 fn pk_whole(
