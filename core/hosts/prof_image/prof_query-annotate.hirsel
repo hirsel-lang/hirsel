@@ -289,30 +289,30 @@ pub fn query_annotate(
     let meta = metadata(p)
     let mut cache = remark_cache(p, meta, None)
     let selected = select(p, target, mut cache)?
-    query_annotate_with(p, target, selected, limit, meta, mut cache)
+    query_annotate_with(p, target, selected, limit, meta, mut cache, p.line_cpu_summary, None)
 }
 
-fn query_annotate_with(
+fn line_selected(r: hprof_format.LineCpuSummaryRow, selected: Selection) -> bool {
+    match selected.line {
+        Some(ln) => r.file == selected.file && r.line == ln,
+        None => map.contains(selected.functions, r.function_id),
+    }
+}
+
+// Target resolution and the sorted row domain stay capture-wide. Only measured
+// rows contribute indices into the event totals below.
+fn place_lines(
     p: hprof_format.Hprof,
-    target: String,
     selected: Selection,
-    limit: u64,
-    meta: Metadata,
-    mut cache: RemarkCache,
-) -> Result[Annotation, String] {
-    let file_target = view selected.file
-    let line_target = selected.line
-    let match_fns = view selected.functions
-    let mut keys: List[AnnotatePlace] = []
-    let mut positions: Map[AnnotatePlace, u64] = map.new()
-    let mut places: List[PlaceRows] = []
-    for i in 0u64 .. list.len(p.line_cpu_summary) {
-        let r = p.line_cpu_summary[i]
-        let hit = match line_target {
-            Some(ln) => r.file == file_target && r.line == ln,
-            None => map.contains(match_fns, r.function_id),
-        }
-        if hit {
+    source: List[hprof_format.LineCpuSummaryRow],
+    measured: bool,
+    mut positions: Map[AnnotatePlace, u64],
+    mut keys: List[AnnotatePlace],
+    mut places: List[PlaceRows],
+) {
+    for i in 0u64 .. list.len(source) {
+        let r = view source[i]
+        if line_selected(r, selected) {
             let at = place_index(
                 p,
                 mut positions,
@@ -322,9 +322,33 @@ fn query_annotate_with(
                 r.line,
                 Some(r.function_id),
             )
-            list.push(mut places[at].cpu, i)
+            if measured {
+                list.push(mut places[at].cpu, i)
+            }
         }
     }
+}
+
+fn query_annotate_with(
+    p: hprof_format.Hprof,
+    target: String,
+    selected: Selection,
+    limit: u64,
+    meta: Metadata,
+    mut cache: RemarkCache,
+    cpu: List[hprof_format.LineCpuSummaryRow],
+    window: Option[prof_export.TimeWindow],
+) -> Result[Annotation, String] {
+    let file_target = view selected.file
+    let line_target = selected.line
+    let match_fns = view selected.functions
+    let mut keys: List[AnnotatePlace] = []
+    let mut positions: Map[AnnotatePlace, u64] = map.new()
+    let mut places: List[PlaceRows] = []
+    if option.is_some(window) {
+        place_lines(p, selected, p.line_cpu_summary, false, mut positions, mut keys, mut places)
+    }
+    place_lines(p, selected, cpu, true, mut positions, mut keys, mut places)
     for i in 0u64 .. profile_remark_count(p, cache) {
         let r = profile_remark(p, mut cache, i)?
         let hit = match line_target {
@@ -367,7 +391,10 @@ fn query_annotate_with(
                                 fln,
                                 fr.function_id,
                             )
-                            list.push(mut places[at].allocations, i)
+                            // The archive stores only allocation aggregates at these sites.
+                            if option.is_none(window) {
+                                list.push(mut places[at].allocations, i)
+                            }
                         }
                     }
                 }
@@ -403,7 +430,7 @@ fn query_annotate_with(
         let mut cpu_g: List[AnnotateCpuGroup] = list.new()
         let mut events: Map[String, u64] = map.new()
         for ci in rows.cpu {
-            let r = view p.line_cpu_summary[ci]
+            let r = view cpu[ci]
             if let Some(gi) = option.copied(map.get(events, r.event)) {
                 cpu_g[gi].self_total = profile_sum(cpu_g[gi].self_total, r.self_total)?
                 cpu_g[gi].sample_count = profile_sum(cpu_g[gi].sample_count, r.sample_count)?
@@ -624,7 +651,7 @@ fn query_annotate_with(
         )
     }
     let event = option.unwrap_or(meta_get(meta, "primary_event"), "")
-    let misses = selected_misses(p, mut cache, event, selected, limit)?
+    let misses = selected_misses(p, mut cache, event, selected, limit, window)?
     Ok(Annotation(rows: take lines, limit: limit, total: kn, misses: take misses))
 }
 
@@ -639,12 +666,92 @@ fn write_residual_cost(mut doc: std.json.Builder, rc: image.ResidualCost) {
     std.json.end_object(mut doc)
 }
 
+// A source-order listing can show even a single recorded leaf. Keep the
+// ranking warning, and reconcile every retained period before any row cap.
+fn write_line_selection(
+    mut doc: std.json.Builder,
+    p: hprof_format.Hprof,
+    ctx: QueryContext,
+    window: Option[prof_export.TimeWindow],
+    selected: Selection,
+    cpu: List[hprof_format.LineCpuSummaryRow],
+    lines: Annotation,
+) -> Result[(), String] {
+    let Some(event) = meta_get(ctx.joins.meta, "primary_event") else {
+        return Error("profile primary event is missing")
+    }
+    let primary = selected_coverage(p, event, window, ctx)?
+    write_selection(mut doc, window, primary)
+    std.json.builder_field_object(mut doc, "scope")
+    std.json.builder_field_str(mut doc, "cpu", "retained_samples_in_window")
+    std.json.builder_field_str(mut doc, "measured_misses", "primary_event_in_window")
+    std.json.builder_field_str(mut doc, "source_and_remarks", "capture")
+    std.json.builder_field_str(mut doc, "quality_and_losses", "capture")
+    std.json.builder_field_str(mut doc, "allocations", "unavailable_in_window")
+    std.json.end_object(mut doc)
+    std.json.builder_field_array(mut doc, "line_coverage")
+    for capture in ctx.quality.classes {
+        let c = if capture.event == event {
+            clone(primary)
+        } else {
+            selected_coverage(p, capture.event, window, ctx)?
+        }
+        let mut unplaced = clone(c.total)
+        let mut outside = ClassWeight(samples: 0, period: 0)
+        let mut omitted = ClassWeight(samples: 0, period: 0)
+        for r in cpu {
+            if r.event != c.event {
+                continue
+            }
+            unplaced.samples -= r.sample_count
+            unplaced.period -= r.self_total
+            if line_selected(r, selected) {
+                omitted.samples = profile_sum(omitted.samples, r.sample_count)?
+                omitted.period = profile_sum(omitted.period, r.self_total)?
+            } else {
+                outside.samples = profile_sum(outside.samples, r.sample_count)?
+                outside.period = profile_sum(outside.period, r.self_total)?
+            }
+        }
+        for row in lines.rows {
+            for group in row.cpu {
+                if group.event == c.event {
+                    omitted.samples -= group.sample_count
+                    omitted.period -= group.self_total
+                }
+            }
+        }
+        std.json.begin_object(mut doc)
+        std.json.builder_field_str(mut doc, "event", c.event)
+        if c.event != event {
+            std.json.builder_key(mut doc, "coverage")
+            write_coverage(mut doc, c)
+        }
+        write_weight(mut doc, "unplaced", unplaced)
+        write_weight(mut doc, "outside_target", outside)
+        write_weight(mut doc, "omitted_by_limit", omitted)
+        std.json.end_object(mut doc)
+    }
+    std.json.end_array(mut doc)
+    Ok(())
+}
+
 pub fn write_annotate(
     mut doc: std.json.Builder,
     t: Annotation,
     code: Option[CodeView],
 ) -> Result[(), String] {
     std.json.begin_object(mut doc)
+    write_annotate_fields(mut doc, t, code)?
+    std.json.end_object(mut doc)
+    Ok(())
+}
+
+fn write_annotate_fields(
+    mut doc: std.json.Builder,
+    t: Annotation,
+    code: Option[CodeView],
+) -> Result[(), String] {
     std.json.builder_field_str(
         mut doc,
         "measurement_separation",
@@ -741,7 +848,6 @@ pub fn write_annotate(
     if let Some(v) = code {
         write_code(mut doc, v)
     }
-    std.json.end_object(mut doc)
     Ok(())
 }
 
@@ -766,11 +872,173 @@ pub type RelatedRow {
     line: Option[u32],
 }
 
+// An inline target shares the physical PC of its caller. The caller's reported
+// coordinates can still identify a source location, but no separate instruction.
+pub type DirectSite: key + ordered {
+    function_id: Option[u64],
+    mapping_id: Option[u64],
+    rel_pc: Option[u64],
+    source_only: Option[(String, u32, Option[u32])],
+    target_inlined: bool,
+}
+
+pub type DirectRow {
+    site: DirectSite,
+    instance_label: Option[String],
+    def_path: Option[String],
+    reported: Option[(String, u32, Option[u32])],
+    weight: ClassWeight,
+    nearest: ClassWeight,
+    last_sample: u64,
+}
+
+pub type DirectSites {
+    matched: ClassWeight,
+    unresolved: ClassWeight,
+    complete: bool,
+    table: prof_export.Table[DirectRow],
+}
+
+fn direct_pc(p: hprof_format.Hprof, fr: hprof_format.FrameRow) -> Option[(u64, u64)] {
+    let m = prof_export.mapping_row(p, fr.mapping_id?)?
+    let pc = fr.rel_pc?
+    if m.end_addr <= m.start_addr || pc >= m.end_addr - m.start_addr {
+        return None
+    }
+    // The recorder already subtracted one from the return address.
+    Some((m.id, pc))
+}
+
+fn record_direct(
+    p: hprof_format.Hprof,
+    parent: Option[u64],
+    inlined: bool,
+    sample: u64,
+    nearest: bool,
+    period: u64,
+    mut positions: Map[DirectSite, u64],
+    mut rows: List[DirectRow],
+) -> Result[u64, String] {
+    let mut site = DirectSite(
+        function_id: None,
+        mapping_id: None,
+        rel_pc: None,
+        source_only: None,
+        target_inlined: inlined,
+    )
+    let mut reported: Option[(String, u32, Option[u32])] = None
+    if let Some(cid) = parent {
+        let Some(cs) = prof_export.callsite_row(p, cid) else {
+            return Error("missing callsite in profile")
+        }
+        if let Some(fr) = prof_export.frame_row(p, cs.frame_id) {
+            site.function_id = fr.function_id
+            if !inlined {
+                if let Some((mid, pc)) = direct_pc(p, fr) {
+                    site.mapping_id = Some(mid)
+                    site.rel_pc = Some(pc)
+                }
+            }
+            if let Some(loc) = frame_location(fr) {
+                if let Some(line) = loc.line {
+                    reported = Some((clone(loc.file), line, fr.col))
+                }
+            }
+        }
+    }
+    if option.is_none(site.rel_pc) {
+        site.source_only = clone(reported)
+    }
+    let i = map.get_or(positions, site, list.len(rows))
+    if i == list.len(rows) {
+        let mut label: Option[String] = None
+        let mut path: Option[String] = None
+        if let Some(fid) = site.function_id {
+            if let Some(f) = prof_export.function_row(p, fid) {
+                label = Some(clone(f.instance_label))
+                path = clone(f.def_path)
+            }
+        }
+        map.insert(mut positions, clone(site), i)
+        let zero = ClassWeight(samples: 0, period: 0)
+        list.push(
+            mut rows,
+            DirectRow(
+                site: take site,
+                instance_label: take label,
+                def_path: take path,
+                reported: take reported,
+                weight: clone(zero),
+                nearest: take zero,
+                last_sample: 0,
+            ),
+        )
+    } else if rows[i].reported != reported {
+        // Conflicting symbolization cannot split a recorded instruction or pick a line.
+        rows[i].reported = None
+    }
+    if rows[i].last_sample != sample {
+        rows[i].last_sample = sample
+        add_class(mut rows[i].weight, period)?
+        if nearest {
+            add_class(mut rows[i].nearest, period)?
+        }
+    }
+    Ok(i)
+}
+
+fn write_direct(mut out: std.json.Builder, d: DirectSites) {
+    std.json.builder_field_object(mut out, "direct_sites")
+    write_weight(mut out, "matched", d.matched)
+    write_weight(mut out, "unresolved", d.unresolved)
+    std.json.builder_field_bool(mut out, "complete", d.complete)
+    let mut other = clone(d.matched)
+    std.json.builder_field_array(mut out, "rows")
+    for r in d.table.rows {
+        std.json.begin_object(mut out)
+        std.json.builder_field_opt_str(mut out, "def_path", r.def_path)
+        std.json.builder_field_opt_str(mut out, "instance_label", r.instance_label)
+        std.json.builder_key(mut out, "function_id")
+        prof_export.write_optional_count(mut out, r.site.function_id)
+        let evidence = if option.is_some(r.site.rel_pc) {
+            "caller_pc"
+        } else if option.is_some(r.reported) {
+            "frame_source"
+        } else {
+            "unresolved"
+        }
+        std.json.builder_field_str(mut out, "evidence", evidence)
+        std.json.builder_field_bool(mut out, "target_inlined", r.site.target_inlined)
+        std.json.builder_key(mut out, "mapping_id")
+        prof_export.write_optional_count(mut out, r.site.mapping_id)
+        std.json.builder_key(mut out, "rel_pc")
+        prof_export.write_optional_count(mut out, r.site.rel_pc)
+        let (file, line, col) = match r.reported {
+            Some((f, l, c)) => (Some(clone(f)), Some(l), c),
+            None => (None, None, None),
+        }
+        std.json.builder_field_opt_str(mut out, "frame_file", file)
+        std.json.builder_key(mut out, "frame_line")
+        write_optional_line(mut out, line)
+        std.json.builder_key(mut out, "frame_col")
+        write_optional_line(mut out, col)
+        write_weight(mut out, "inclusive", r.weight)
+        write_weight(mut out, "nearest", r.nearest)
+        other.samples -= r.nearest.samples
+        other.period -= r.nearest.period
+        std.json.end_object(mut out)
+    }
+    std.json.end_array(mut out)
+    write_weight(mut out, "other_nearest", other)
+    prof_export.write_table_cap(mut out, d.table)
+    std.json.end_object(mut out)
+}
+
 pub type RelatedResult {
-    // The weights of the event's samples and of those with incomplete stacks.
-    total: ClassWeight,
-    incomplete: Incomplete,
+    window: Option[prof_export.TimeWindow],
+    coverage: EventClasses,
     table: prof_export.Table[RelatedRow],
+    direct_sites: Option[DirectSites],
 }
 
 type ChainNode {
@@ -785,7 +1053,7 @@ pub fn query_related(
     callers: bool,
     limit: u64,
 ) -> Result[RelatedResult, String] {
-    query_related_with(p, target, max_depth, callers, limit, query_context(p)?)
+    query_related_with(p, target, max_depth, callers, limit, None, query_context(p)?)
 }
 
 fn query_related_with(
@@ -794,6 +1062,7 @@ fn query_related_with(
     max_depth: u32,
     callers: bool,
     limit: u64,
+    take window: Option[prof_export.TimeWindow],
     ctx: QueryContext,
 ) -> Result[RelatedResult, String] {
     if limit == 0 {
@@ -808,9 +1077,16 @@ fn query_related_with(
     if map.is_empty(targets) {
         return Error("the capture has no function \"\(target)\"")
     }
-    let q = view ctx.quality
+    let classes = selected_coverage(p, ctx.quality.primary_event, window, ctx)?
+    if option.is_some(window) && option.is_some(classes.unranked) {
+        return Ok(RelatedResult(
+            window: take window,
+            coverage: take classes,
+            table: prof_export.capped([], limit),
+            direct_sites: None,
+        ))
+    }
     let gaps = has_gaps(p)
-    let classes = coverage_for(q, q.primary_event)?
     let apart = view ctx.apart
     let mut target_inside = true
     for f in p.functions {
@@ -819,16 +1095,23 @@ fn query_related_with(
     }
     let mut positions: Map[(u32, u64), u64] = map.new()
     let mut rows: List[RelatedRow] = list.new()
+    let direct = callers && max_depth > 0
+    let mut site_positions: Map[DirectSite, u64] = map.new()
+    let mut site_rows: List[DirectRow] = []
+    let mut matched = ClassWeight(samples: 0, period: 0)
+    let mut unresolved = clone(matched)
+    let mut complete = !gaps
+        && classes.incomplete.samples == 0
+        && classes.contradictory.samples == 0
     let fn_locs = function_locations(p)
-    for si in 0u64 .. list.len(p.cpu_samples) {
-        let s = p.cpu_samples[si]
-        if s.event != q.primary_event {
+    for s in p.cpu_samples {
+        if !selected_sample(s, classes.event, window) {
             continue
         }
         let cut = seen_in(stack_end(apart, s))
         // Build chain of (depth, function_id)
         let mut chain: List[ChainNode] = list.new()
-        let mut anchors: List[u32] = list.new()
+        let mut anchors: List[(u32, Option[u64], bool)] = list.new()
         let mut cur: Option[u64] = Some(s.callsite_id)
         while let Some(cid) = cur {
             let Some(cs) = prof_export.callsite_row(p, cid) else {
@@ -844,20 +1127,45 @@ fn query_related_with(
                 fn_id_opt = fr.function_id
                 if let Some(fid) = fr.function_id {
                     if map.contains(targets, fid) {
-                        list.push(mut anchors, cs.depth)
+                        list.push(mut anchors, (cs.depth, cs.parent_id, fr.inlined))
                     }
                 }
             }
             list.push(mut chain, ChainNode(depth: cs.depth, function_id: fn_id_opt))
             cur = cs.parent_id
         }
-        if list.len(anchors) == 0 {
+        if list.is_empty(anchors) || s.class == hprof_format.ContradictoryClass {
             continue
+        }
+        // The first target is the innermost. Its direct caller partitions the
+        // samples even when distinct recursive sites have overlapping weights.
+        if direct {
+            add_class(mut matched, s.period)?
+            let mut missing = false
+            for ai in 0u64 .. list.len(anchors) {
+                let i = record_direct(
+                    p,
+                    anchors[ai].1,
+                    anchors[ai].2,
+                    matched.samples,
+                    ai == 0,
+                    s.period,
+                    mut site_positions,
+                    mut site_rows,
+                )?
+                if option.is_none(site_rows[i].site.rel_pc) {
+                    complete = false
+                    missing = missing || option.is_none(site_rows[i].reported)
+                }
+            }
+            if missing {
+                add_class(mut unresolved, s.period)?
+            }
         }
         // Distinct (distance, function_id) per sample
         let mut seen: Map[(u32, u64), ()] = map.new()
         for ai in 0u64 .. list.len(anchors) {
-            let od = anchors[ai]
+            let od = anchors[ai].0
             for ci in 0u64 .. list.len(chain) {
                 let Some(fid) = chain[ci].function_id else {
                     continue
@@ -948,16 +1256,40 @@ fn query_related_with(
             )
         },
     )
+    let sites = if direct {
+        std.list.sort_stable(
+            mut site_rows,
+            scoped fn(a: DirectRow, b: DirectRow) -> Order {
+                std.order.then(
+                    order.compare(b.weight.period, a.weight.period),
+                    order.compare(a.site, b.site),
+                )
+            },
+        )
+        let table = prof_export.capped(take site_rows, limit)
+        Some(DirectSites(
+            complete: complete && matched.samples > 0 && !prof_export.truncated(table),
+            matched: take matched,
+            unresolved: take unresolved,
+            table: take table,
+        ))
+    } else {
+        None
+    }
     Ok(RelatedResult(
-        total: clone(classes.total),
-        incomplete: clone(classes.incomplete),
+        direct_sites: take sites,
+        window: take window,
+        coverage: take classes,
         table: prof_export.capped(take rows, limit),
     ))
 }
 
 pub fn write_related(mut out: std.json.Builder, r: RelatedResult) {
     std.json.begin_object(mut out)
-    write_incomplete(mut out, "incomplete_stacks", r.incomplete, r.total.period)
+    if option.is_some(r.window) {
+        write_selection(mut out, r.window, r.coverage)
+    }
+    write_incomplete(mut out, "incomplete_stacks", r.coverage.incomplete, r.coverage.total.period)
     prof_export.write_table_fields(
         mut out,
         [
@@ -984,6 +1316,9 @@ pub fn write_related(mut out: std.json.Builder, r: RelatedResult) {
             write_optional_line(mut b, r.line)
         },
     )
+    if let Some(sites) = r.direct_sites {
+        write_direct(mut out, sites)
+    }
     std.json.end_object(mut out)
 }
 
@@ -1017,8 +1352,11 @@ pub type DiffResult {
     withheld: Option[String],
     statistical_noise: bool,
     comparison_warnings: List[String],
-    // For inclusive costs, the event in the base and in the head.
-    inclusive: Option[(EventClasses, EventClasses)],
+    inclusive: bool,
+    base_window: Option[prof_export.TimeWindow],
+    head_window: Option[prof_export.TimeWindow],
+    base_coverage: EventClasses,
+    head_coverage: EventClasses,
     rows: prof_export.Table[DiffEntry],
     absolute: List[DiffEntry],
     per_unit: List[DiffEntry],
@@ -1120,16 +1458,6 @@ fn holm(p_values: List[f64]) -> List[bool] {
     flags
 }
 
-fn event_samples(p: hprof_format.Hprof, event: String) -> u64 noalloc {
-    let mut n = 0u64
-    for i in 0u64 .. list.len(p.cpu_samples) {
-        if p.cpu_samples[i].event == event {
-            n += 1
-        }
-    }
-    n
-}
-
 pub fn query_diff(
     base: hprof_format.Hprof,
     head: hprof_format.Hprof,
@@ -1153,6 +1481,7 @@ pub fn query_diff(
         limit,
         bw,
         hw,
+        None,
     )
 }
 
@@ -1184,6 +1513,7 @@ fn compare(
     limit: u64,
     bw: Work,
     hw: Work,
+    bounds: Option[supervisor.DiffBounds],
 ) -> Result[DiffResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
@@ -1238,8 +1568,28 @@ fn compare(
         list.push(mut comp_warnings, "capture_quality")
     }
     let ev = clone(bq.primary_event)
-    let b_classes = coverage_for(bq, ev)?
-    let h_classes = coverage_for(hq, ev)?
+    let mut base_window: Option[prof_export.TimeWindow] = None
+    let mut head_window: Option[prof_export.TimeWindow] = None
+    if let Some(w) = bounds {
+        base_window = Some(
+            prof_export.time_window(
+                before.joins.meta,
+                "diff base",
+                Some(w.base_start_ns),
+                Some(w.base_end_ns),
+            )?,
+        )
+        head_window = Some(
+            prof_export.time_window(
+                after.joins.meta,
+                "diff head",
+                Some(w.head_start_ns),
+                Some(w.head_end_ns),
+            )?,
+        )
+    }
+    let b_classes = selected_coverage(base, ev, base_window, before)?
+    let h_classes = selected_coverage(head, ev, head_window, after)?
     if by_inclusive
         && (
             has_gaps(base)
@@ -1250,8 +1600,8 @@ fn compare(
         list.push(mut comp_warnings, "inclusive_minimums")
     }
 
-    let b_rows = totals_for(base, ev, by_inclusive, by_instance, "*", before.apart)?
-    let h_rows = totals_for(head, ev, by_inclusive, by_instance, "*", after.apart)?
+    let b_rows = totals_for(base, ev, by_inclusive, by_instance, "*", before.apart, base_window)?
+    let h_rows = totals_for(head, ev, by_inclusive, by_instance, "*", after.apart, head_window)?
     let mut keys: List[String] = []
     let mut left: Map[String, u64] = map.new()
     let mut right: Map[String, u64] = map.new()
@@ -1267,8 +1617,8 @@ fn compare(
     }
     std.list.sort_ordered(mut keys)
 
-    let nb = event_samples(base, ev)
-    let nh = event_samples(head, ev)
+    let nb = b_classes.total.samples
+    let nh = h_classes.total.samples
     let mut tested: List[DiffEntry] = list.new()
     let mut p_values: List[f64] = list.new()
     for i in 0u64 .. list.len(keys) {
@@ -1350,7 +1700,12 @@ fn compare(
     let mut withheld: Option[String] = None
     for (side, classes) in [("base", clone(b_classes)), ("head", clone(h_classes))] {
         if let (None, Some(why)) = (view withheld, view classes.unranked) {
-            withheld = Some("the \(side) capture cannot be compared. \(why)")
+            let scope = if option.is_some(bounds) {
+                "window"
+            } else {
+                "capture"
+            }
+            withheld = Some("the \(side) \(scope) cannot be compared. \(why)")
         }
     }
     if option.is_some(withheld) {
@@ -1384,7 +1739,11 @@ fn compare(
     )
     list.truncate(mut per_unit, limit)
     Ok(DiffResult(
-        misses: compare_misses(mut before.remarks, mut after.remarks, base, head, ev, limit)?,
+        misses: if option.is_none(bounds) {
+            compare_misses(mut before.remarks, mut after.remarks, base, head, ev, limit)?
+        } else {
+            None
+        },
         base_quality: clone(bq),
         absolute: take absolute,
         per_unit: take per_unit,
@@ -1393,13 +1752,17 @@ fn compare(
         withheld: take withheld,
         statistical_noise: !any_significant,
         comparison_warnings: take comp_warnings,
-        inclusive: if by_inclusive {
-            Some((take b_classes, take h_classes))
+        inclusive: by_inclusive,
+        base_window: take base_window,
+        head_window: take head_window,
+        base_coverage: take b_classes,
+        head_coverage: take h_classes,
+        rows: prof_export.capped(take diffs, limit),
+        allocations: if option.is_none(bounds) {
+            alloc_diff(base, head, min_delta_pct_x100, limit)?
         } else {
             None
         },
-        rows: prof_export.capped(take diffs, limit),
-        allocations: alloc_diff(base, head, min_delta_pct_x100, limit)?,
     ))
 }
 
@@ -1424,7 +1787,16 @@ fn diff_fields(
     base_path: String,
     path: String,
 ) -> Result[(), String] {
-    write_miss_diff(mut doc, r.misses, base_path, path)
+    if option.is_some(r.base_window) {
+        std.json.builder_field_object(mut doc, "base_selection")
+        write_selection(mut doc, r.base_window, r.base_coverage)
+        std.json.end_object(mut doc)
+        std.json.builder_field_object(mut doc, "head_selection")
+        write_selection(mut doc, r.head_window, r.head_coverage)
+        std.json.end_object(mut doc)
+    } else {
+        write_miss_diff(mut doc, r.misses, base_path, path)
+    }
     std.json.builder_key(mut doc, "head_quality")
     write_quality(mut doc, r.head_quality)?
     std.json.builder_field_str(mut doc, "event", r.event)
@@ -1441,20 +1813,35 @@ fn diff_fields(
         std.json.builder_string(mut doc, item)
     }
     std.json.end_array(mut doc)
-    if let Some((base, head)) = view r.inclusive {
+    if r.inclusive {
+        let base = view r.base_coverage
+        let head = view r.head_coverage
         write_incomplete(mut doc, "base_incomplete_stacks", base.incomplete, base.total.period)
         write_incomplete(mut doc, "head_incomplete_stacks", head.incomplete, head.total.period)
     }
-    diff_rows(mut doc, "rows", r.rows.rows, path)
-    diff_rows(mut doc, "absolute_regressions", r.absolute, path)
-    diff_rows(mut doc, "per_work_unit_regressions", r.per_unit, path)
+    diff_rows(mut doc, "rows", r.rows.rows, base_path, path, r)
+    diff_rows(mut doc, "absolute_regressions", r.absolute, base_path, path, r)
+    diff_rows(mut doc, "per_work_unit_regressions", r.per_unit, base_path, path, r)
     std.json.builder_field_bool(mut doc, "truncated", prof_export.truncated(r.rows))
-    std.json.builder_key(mut doc, "allocations")
-    write_alloc_diff(mut doc, r.allocations)
+    if option.is_none(r.base_window) {
+        std.json.builder_key(mut doc, "allocations")
+        write_alloc_diff(mut doc, r.allocations)
+    }
     Ok(())
 }
 
-fn diff_rows(mut doc: std.json.Builder, key: String, rows: List[DiffEntry], path: String) {
+fn window_callers(path: String, name: String, w: prof_export.TimeWindow) -> String {
+    "\(drill("callers", path, name)) --start-ns \(w.start_ns) --end-ns \(w.end_ns)"
+}
+
+fn diff_rows(
+    mut doc: std.json.Builder,
+    key: String,
+    rows: List[DiffEntry],
+    base_path: String,
+    path: String,
+    r: DiffResult,
+) {
     std.json.builder_field_array(mut doc, key)
     for d in rows {
         std.json.begin_object(mut doc)
@@ -1498,7 +1885,16 @@ fn diff_rows(mut doc: std.json.Builder, key: String, rows: List[DiffEntry], path
         write_value(mut doc, "share_delta_pp", difference(d.base_share_pct, d.head_share_pct))
         write_delta(mut doc, "per_work_unit", d.normalized)
         if !string.is_empty(path) {
-            write_drill(mut doc, path, d.function)
+            if let (Some(a), Some(z)) = (view r.base_window, view r.head_window) {
+                let cmd = if d.match_kind == BaseOnly {
+                    window_callers(base_path, d.function, a)
+                } else {
+                    window_callers(path, d.function, z)
+                }
+                std.json.builder_field_str(mut doc, "callers_command", cmd)
+            } else {
+                write_drill(mut doc, path, d.function)
+            }
         }
         std.json.end_object(mut doc)
     }
@@ -2386,7 +2782,35 @@ fn signed_value(n: Option[f64]) -> String {
     display_number(n)
 }
 
-fn regression_text(mut out: String, rows: List[DiffEntry], path: String, normalized: bool) {
+fn work_text(mut out: String, bw: Work, hw: Work) {
+    if option.is_some(bw.count) || option.is_some(hw.count) {
+        string.push(
+            mut out, "Work · \(display_number(number_value(bw.count))) \(option.unwrap_or(clone(bw.unit), "units")) → \(display_number(number_value(hw.count))) \(option.unwrap_or(clone(hw.unit), "units"))\n",
+        )
+    }
+}
+
+fn diff_selection_text(mut out: String, side: String, w: prof_export.TimeWindow, c: EventClasses) {
+    string.push(
+        mut out, "\(side) window · \(w.clock) [\(w.start_ns), \(w.end_ns)) ns · \(c.event) · attributable \(c.attributable.samples)/\(c.total.samples) samples · \(c.attributable.period)/\(c.total.period) period\n",
+    )
+    if c.incomplete.samples != 0 {
+        string.push(
+            mut out, "Incomplete stacks · \(c.incomplete.samples) samples · \(c.incomplete.period) period\n",
+        )
+    }
+    if let Some(reason) = c.unranked {
+        string.push(mut out, "\(side) ranking withheld · \(reason)\n")
+    }
+}
+
+fn regression_text(
+    mut out: String,
+    rows: List[DiffEntry],
+    path: String,
+    normalized: bool,
+    window: Option[prof_export.TimeWindow],
+) {
     let label = if normalized {
         "Per work unit"
     } else {
@@ -2405,10 +2829,19 @@ fn regression_text(mut out: String, rows: List[DiffEntry], path: String, normali
             change(number_value(row.base), number_value(row.head)).delta_pct
         }
         let share = difference(row.base_share_pct, row.head_share_pct)
+        let display = if !normalized && option.is_some(window) {
+            "+\(row.abs_delta)"
+        } else {
+            signed_value(delta)
+        }
         string.push(
-            mut out, "\(row.function) \(signed_value(delta)) (\(signed_value(pct))%) · share \(signed_value(share)) pp · significant \(row.significant)\n",
+            mut out, "\(row.function) \(display) (\(signed_value(pct))%) · share \(signed_value(share)) pp · significant \(row.significant)\n",
         )
-        action_text(mut out, path, row.function)
+        if let Some(w) = window {
+            string.push(mut out, "  \(window_callers(path, row.function, w))\n")
+        } else {
+            action_text(mut out, path, row.function)
+        }
     }
 }
 
@@ -2434,12 +2867,21 @@ pub fn comparison(
         head_path,
         base_flag,
         head_flag,
+        None,
         inclusive,
         instance,
         min_pct,
         limit,
         text,
     )
+}
+
+// Archive counts describe the entire workload, never a pair of selected intervals.
+fn diff_work(meta: Metadata, flag: Option[String], bounded: bool) -> Result[Work, String] {
+    if bounded && option.is_none(flag) {
+        return Ok(Work(count: None, unit: None, source: "none"))
+    }
+    indexed_work(meta, flag)
 }
 
 pub fn comparison_with_rows(
@@ -2451,6 +2893,7 @@ pub fn comparison_with_rows(
     head_path: String,
     base_flag: Option[String],
     head_flag: Option[String],
+    bounds: Option[supervisor.DiffBounds],
     inclusive: bool,
     instance: bool,
     min_pct: u64,
@@ -2459,15 +2902,34 @@ pub fn comparison_with_rows(
 ) -> Result[String, String] {
     let mut before = context_with_rows(base, take left)?
     let mut after = context_with_rows(head, take right)?
-    let bw = indexed_work(before.joins.meta, base_flag)?
-    let hw = indexed_work(after.joins.meta, head_flag)?
+    let bounded = option.is_some(bounds)
+    let bw = diff_work(before.joins.meta, base_flag, bounded)?
+    let hw = diff_work(after.joins.meta, head_flag, bounded)?
     let why = incomparable(bw, hw)
-    let r = compare(mut before, mut after, base, head, inclusive, instance, min_pct, limit, bw, hw)?
+    let r = compare(
+        mut before,
+        mut after,
+        base,
+        head,
+        inclusive,
+        instance,
+        min_pct,
+        limit,
+        bw,
+        hw,
+        bounds,
+    )?
     let bq = view r.base_quality
-    let mut costs = ComparedCosts(positions: map.new(), rows: [], text: text, limit: limit)
-    let a = breakdown(base, limit, mut before, mut costs, false)?
-    let z = breakdown(head, limit, mut after, mut costs, true)?
-    let (a_costs, z_costs) = cost_figures(take costs, bw, hw)
+    // Stage, wait, allocation and compiler decision records have no sample window.
+    let full: Option[(Breakdown, Breakdown, Figures, Figures)] = if bounded {
+        None
+    } else {
+        let mut costs = ComparedCosts(positions: map.new(), rows: [], text: text, limit: limit)
+        let a = breakdown(base, limit, mut before, mut costs, false)?
+        let z = breakdown(head, limit, mut after, mut costs, true)?
+        let (a_costs, z_costs) = cost_figures(take costs, bw, hw)
+        Some((take a, take z, take a_costs, take z_costs))
+    }
     let mut command = "hirsel prof diff \(shell_word(base_path)) \(shell_word(head_path)) --text"
     let mut args: List[
         String,
@@ -2480,6 +2942,21 @@ pub fn comparison_with_rows(
             string.push(mut command, " \(flag) \(shell_word(v))")
             list.push(mut args, clone(flag))
             list.push(mut args, clone(v))
+        }
+    }
+    if let Some(w) = bounds {
+        for (
+            flag,
+            n,
+        ) in [
+            ("--base-start-ns", w.base_start_ns),
+            ("--base-end-ns", w.base_end_ns),
+            ("--head-start-ns", w.head_start_ns),
+            ("--head-end-ns", w.head_end_ns),
+        ] {
+            string.push(mut command, " \(flag) \(n)")
+            list.push(mut args, clone(flag))
+            list.push(mut args, "\(n)")
         }
     }
     if inclusive {
@@ -2506,37 +2983,46 @@ pub fn comparison_with_rows(
     }
     if text {
         let mut out = "Reopen: \(command)\nBase · "
-        quality_text(mut out, base, bq, a.causes)
-        string.push(mut out, "Head · ")
-        quality_text(mut out, head, r.head_quality, z.causes)
-        if option.is_some(bw.count) || option.is_some(hw.count) {
-            string.push(
-                mut out, "Work · \(display_number(number_value(bw.count))) \(option.unwrap_or(clone(bw.unit), "units")) → \(display_number(number_value(hw.count))) \(option.unwrap_or(clone(hw.unit), "units"))\n",
+        if let Some((a, z, a_costs, z_costs)) = view full {
+            quality_text(mut out, base, bq, a.causes)
+            string.push(mut out, "Head · ")
+            quality_text(mut out, head, r.head_quality, z.causes)
+            work_text(mut out, bw, hw)
+            for i in 0u64 .. list.len(a.metrics.totals) {
+                let (name, before) = a.metrics.totals[i]
+                let (_, after) = z.metrics.totals[i]
+                if option.is_some(before) || option.is_some(after) {
+                    let per_unit = normalized_change(before, after, bw, hw)
+                    string.push(
+                        mut out, "\(name) \(signed_value(difference(before, after))) · per unit \(signed_value(per_unit.delta))\n",
+                    )
+                }
+            }
+            miss_diff_text(mut out, r.misses, base_path, head_path)
+            changed_text(mut out, "Stage", a.stages, z.stages, bw, hw)
+            changed_text(mut out, "Wait", a.waits, z.waits, bw, hw)
+            changed_text(mut out, "I/O", a.io, z.io, bw, hw)
+            changed_text(mut out, "Cost", a_costs, z_costs, bw, hw)
+            changed_text(
+                mut out,
+                "Residual",
+                figures(a.metrics.residuals),
+                figures(z.metrics.residuals),
+                bw,
+                hw,
             )
-        }
-        for i in 0u64 .. list.len(a.metrics.totals) {
-            let (name, before) = a.metrics.totals[i]
-            let (_, after) = z.metrics.totals[i]
-            if option.is_some(before) || option.is_some(after) {
-                let per_unit = normalized_change(before, after, bw, hw)
-                string.push(
-                    mut out, "\(name) \(signed_value(difference(before, after))) · per unit \(signed_value(per_unit.delta))\n",
-                )
+        } else if let (Some(a), Some(z)) = (view r.base_window, view r.head_window) {
+            string.push(mut out, "Whole capture · ")
+            quality_text(mut out, base, bq, causes_for(base, limit, mut before, false)?)
+            string.push(mut out, "Head · Whole capture · ")
+            quality_text(mut out, head, r.head_quality, causes_for(head, limit, mut after, false)?)
+            diff_selection_text(mut out, "Base", a, r.base_coverage)
+            diff_selection_text(mut out, "Head", z, r.head_coverage)
+            work_text(mut out, bw, hw)
+            for warning in r.comparison_warnings {
+                string.push(mut out, "Comparison warning · \(warning)\n")
             }
         }
-        miss_diff_text(mut out, r.misses, base_path, head_path)
-        changed_text(mut out, "Stage", a.stages, z.stages, bw, hw)
-        changed_text(mut out, "Wait", a.waits, z.waits, bw, hw)
-        changed_text(mut out, "I/O", a.io, z.io, bw, hw)
-        changed_text(mut out, "Cost", a_costs, z_costs, bw, hw)
-        changed_text(
-            mut out,
-            "Residual",
-            figures(a.metrics.residuals),
-            figures(z.metrics.residuals),
-            bw,
-            hw,
-        )
         if let Some(msg) = why {
             string.push(mut out, "Per work unit incomparable · \(msg)\n")
         }
@@ -2553,9 +3039,9 @@ pub fn comparison_with_rows(
                     )
                 }
             }
-            regression_text(mut out, r.absolute, head_path, false)
+            regression_text(mut out, r.absolute, head_path, false, r.head_window)
             if option.is_none(why) {
-                regression_text(mut out, r.per_unit, head_path, true)
+                regression_text(mut out, r.per_unit, head_path, true, r.head_window)
             }
         }
         return Ok(take out)
@@ -2588,30 +3074,32 @@ pub fn comparison_with_rows(
     std.json.builder_opt_str(mut b, why)
     std.json.end_object(mut b)
     write_uncertainty(mut b, "Holm-corrected tests of sample shares only")
-    std.json.builder_field_object(mut b, "deltas")
-    changes(
-        mut b,
-        "totals",
-        figures(a.metrics.totals),
-        figures(z.metrics.totals),
-        bw,
-        hw,
-        int.U64_MAX,
-    )
-    changes(
-        mut b,
-        "residuals",
-        figures(a.metrics.residuals),
-        figures(z.metrics.residuals),
-        bw,
-        hw,
-        int.U64_MAX,
-    )
-    changes(mut b, "stages", a.stages, z.stages, bw, hw, limit)
-    changes(mut b, "waits", a.waits, z.waits, bw, hw, limit)
-    changes(mut b, "io", a.io, z.io, bw, hw, limit)
-    changes(mut b, "costs", a_costs, z_costs, bw, hw, limit)
-    std.json.end_object(mut b)
+    if let Some((a, z, a_costs, z_costs)) = view full {
+        std.json.builder_field_object(mut b, "deltas")
+        changes(
+            mut b,
+            "totals",
+            figures(a.metrics.totals),
+            figures(z.metrics.totals),
+            bw,
+            hw,
+            int.U64_MAX,
+        )
+        changes(
+            mut b,
+            "residuals",
+            figures(a.metrics.residuals),
+            figures(z.metrics.residuals),
+            bw,
+            hw,
+            int.U64_MAX,
+        )
+        changes(mut b, "stages", a.stages, z.stages, bw, hw, limit)
+        changes(mut b, "waits", a.waits, z.waits, bw, hw, limit)
+        changes(mut b, "io", a.io, z.io, bw, hw, limit)
+        changes(mut b, "costs", a_costs, z_costs, bw, hw, limit)
+        std.json.end_object(mut b)
+    }
     std.json.end_object(mut b)
     std.json.end_object(mut b)
     Ok("\(std.json.finish_builder(take b))\n")

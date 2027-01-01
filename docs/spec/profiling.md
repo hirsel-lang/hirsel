@@ -503,7 +503,8 @@ then and the command succeeds. On macOS a program that ends before its first sam
 leaves no capture, and the command says so and exits 2.
 
 On macOS the commands that read a profile open only files under the folder that they run
-in, named by a relative path without `..`. They refuse any other path and say why.
+in, named by a relative path without `..`. The same restriction applies when running the
+standalone reader directly, including on Linux.
 
 Compiler remarks are only in the detached debug file, so a `full_dwarf` program can
 lack them. Without `--debug`, a Linux attach looks for that file beside the running
@@ -703,8 +704,8 @@ hirsel prof view FILE.hprof.1 -o slow-event.html
 
 `hirsel prof timeline FILE.hprof` emits the plain version-3 timeline JSON
 object (`{"version":3,...}`). Passing `--json` wraps that same object in an
-`{"exit_class":"ok","result":...}` envelope. `hirsel prof view` embeds the
-plain version-3 timeline object directly in the self-contained offline HTML
+`{"exit_class":"ok","result":...}` envelope. `hirsel prof view` embeds a
+version-3 timeline with caller selectors in the self-contained offline HTML
 report. Open the local HTML directly, or drag either the plain timeline
 object or the `--json` envelope onto
 [hirsel.ai/profiler/](https://hirsel.ai/profiler/); the viewer handles both
@@ -714,9 +715,63 @@ The [Linux profiler gate](../../tools/tests/prof-gate/README.md) checks
 timeline output and HTML generation, and its Mac check runs every command there. To inspect a slow event in a browser,
 open the HTML and compare it with the JSON from the same selection.
 
+Drag across the ruler or Shift-drag a track to select a range. The drawer
+shows the absolute `[start, end)` in nanoseconds on the capture clock.
+Copy the self or inclusive `prof top` command and replace `capture.hprof`
+with the matching profile. The commands use the primary event by default.
+When the selection names sampled events, choose one to add `--event`.
+A `#range=9007199254740993..9007199254740995` link on an offline report
+selects those exact bounds, including the first nanosecond and excluding the last.
+
+Open **Find direct callers or annotate** in the range drawer. Filter the
+displayed primary-event frames by function or package, then select a function.
+A linked name under **Leaf observations** opens the same two commands. Both use
+the exact function and half-open range. Replace `capture.hprof` with the matching
+profile. The event picker for `prof top` leaves both commands unchanged.
+
+- `prof callers` uses the primary event and `--depth 1`. Inspect
+  [`direct_sites`](#top-callers-and-callees) for the sampled positions.
+- [`prof annotate`](#annotate) groups leaf samples by source line and event.
+  A function seen only as a caller can have no leaf samples. The range excludes
+  allocation totals and machine code.
+
+The HTML report can include qualified package and function names for these
+frames. It checks each selector against every recorded function name, instance
+label and definition path, including those outside the displayed window.
+Only the organization in a qualified selector can contain dots, as in
+`hirsel.ai/source@1/syntax/expr_row`. Each part of the organization starts with
+an ASCII letter, digit or underscore. Later characters can also be hyphens.
+Leading, trailing and repeated dots are invalid. The selector limit is 192
+ASCII bytes. Ambiguous selectors, missing names and unsupported spellings have
+no action. Two functions with the same short label can still be
+chosen by their distinct qualified paths. The inline and physical labels describe
+the displayed frames. The plain timeline JSON omits these selector checks and
+paths, so opening a JSON file cannot enable these two commands.
+
+To [compare two ranges](#diff), select a range in the base report and
+expand **Compare two ranges**. Copy the base range. In the head report,
+select the corresponding work, expand the same section and paste the
+base range into the field. Copy the self or inclusive command. Replace
+`base.hprof` with the file behind the pasted range and `head.hprof` with
+the file behind the current selection. Each interval keeps its own absolute
+timestamps. The two captures must use the same clock kind.
+
+The event choice for `prof top` applies only to that command. `prof diff`
+uses the primary event and checks capture compatibility and coverage on
+both sides. A copied command can still produce a refusal or a withheld
+ranking. Changing the selection clears the pasted range.
+
+The drawer counts each displayed observation once across all events. The
+most frequent leaf may differ from the one with the greatest cost.
+`prof top` weights retained samples of one event by their recorded periods
+and can withhold a ranking when the evidence is insufficient. Omission
+and clipping totals describe the exported window. They cannot tell you
+how many omitted samples fell inside a smaller range.
+
 Each task's `start_line` is the program line that started it, or null when it is not known.
 
-Both `prof timeline` and `prof view` accept the same half-open range.
+`prof timeline`, `prof view`, [`prof top`, `prof callers` and `prof callees`](#top-callers-and-callees)
+and [`prof annotate`](#annotate) accept the same half-open range.
 An alarm's snapshot holds the slow event like any other.
 An interval is selected when any of it lies in the range: it starts before
 the range ends and ends after the range starts. One that ends exactly where
@@ -733,7 +788,38 @@ Intervals crossing an edge retain their original bounds. All
 integers except the version are decimal strings, missing values are null
 and `clipped` lists out-of-range fields plus `producer` when reported.
 The default cap is 1024 rows per track, configurable from 1 to 4096.
-Stacks are leaf first, up to 64 frames. The selection reports truncation.
+Stacks are leaf first, up to 64 frames. Either limit can set `coverage.truncated`
+and add `selection_truncated` to `coverage.warnings`.
+
+- `coverage.omitted_rows` counts matching rows left out of each track.
+  When `omitted_rows.samples` is `"0"`, every recorded sample in the window
+  is present, even if another track reached its limit. Narrow the window or
+  increase `--limit` to see more rows.
+- `coverage.display_clipped_stacks` counts the returned samples whose
+  `stack_clipped` is true. Each has more recorded callers beyond the
+  `stack_frame_limit` of 64. A stack of exactly 64 frames is complete for
+  display. Increasing the row limit leaves this depth unchanged.
+- `sample.event` names one of `cycles`, `instructions`, `cache-references`,
+  `cache-misses`, `branches`, `branch-misses`, `bus-cycles`, `ref-cycles` or
+  `cpu-clock`. Other names become null. `sample.period` gives the raw recorded
+  period as a decimal string. Older version-3 reports may omit both fields.
+- `sample.leaf_attributable` is true when the sample is classified as user
+  or kernel execution and the timeline can name `stack[0]` after redaction.
+  A partial stack can still identify its leaf. Check `status` and the
+  capture-wide `coverage.stacks_truncated` for truncation during unwinding.
+
+For example, count the named leaves in the returned samples alongside the
+two limits, then inspect the same window in the offline viewer.
+
+```sh
+hirsel prof timeline FILE.hprof --limit 1024 | jq '{
+  shown: (.samples | length),
+  omitted: .coverage.omitted_rows.samples,
+  clipped: .coverage.display_clipped_stacks,
+  named: ([.samples[] | select(.leaf_attributable)] | length)
+}'
+hirsel prof view FILE.hprof --limit 1024 -o timeline.html
+```
 
 Compare the per-worker retained bounds and `coverage` before drawing
 conclusions. A runtime writer's registration
@@ -1177,7 +1263,7 @@ be trusted. The rows are then empty, `reason` says why, and the summary warns
 with `low_cpu_coverage`. At half and above, the coverage figure shows how much
 can still be hidden.
 
-For each event of a Linux capture, `coverage` and `quality.cpu_classes` also have a
+For each event of a Linux capture, whole-capture `coverage` and `quality.cpu_classes` also have a
 `sampling` object: `sampled_period`, `counted_period`, `uncounted`, `estimated`,
 `sampled_fraction`, `required_fraction`, `throttled` and `note`. The text of `prof summary`
 gives the same totals for each event. When the samples stand for less than 99% of
@@ -1207,7 +1293,8 @@ with `uncounted_cpu_total`. The share is then the samples kept out of those kept
 null when none was lost. Every other event is sampled at the same rate into the same buffers, so one
 without a count is held to the primary event's share.
 
-The folded, pprof and timeline exports keep every sample at any coverage. The timeline lists every
+The folded, pprof and timeline exports accept samples at any coverage. The timeline applies its
+[window and row limits](#offline-timeline) even when a ranking is withheld. It lists every
 warning of `quality` in `coverage.warnings`, with those of the selection after them. The pprof
 export carries each as a comment, `hirsel warning: NAME`, which `go tool pprof -comments` prints. One
 more comment gives the share of each event that is in [incomplete stacks](#top-callers-and-callees),
@@ -1380,6 +1467,98 @@ and `prof callees` follow sampled stacks up to the depth selected with
 `--depth`, which defaults to 5. A selector that names no function in the capture
 is an error. A function without samples has no rows.
 
+**Which functions ran during one part of the capture?** Use the absolute nanosecond
+timestamps from the [timeline](#offline-timeline) on the same profile.
+
+```sh
+hirsel prof top FILE.hprof --start-ns LO --end-ns HI --by inclusive --json
+hirsel prof callers FILE.hprof FUNCTION --start-ns LO --end-ns HI --depth 2 --json
+hirsel prof callees FILE.hprof FUNCTION --start-ns LO --end-ns HI --depth 2 --json
+```
+
+Either bound selects a window. `result.window` gives the capture clock and the resolved
+`start_ns` and `end_ns` as decimal strings. The start defaults to the capture start.
+The end defaults to one nanosecond after the capture finish, capped at the largest
+unsigned 64-bit timestamp. The start must precede the end. With neither flag, the
+query uses every recorded sample of the event and omits `window`.
+
+A sample at the start counts. One at the end does not. Each selected sample carries
+its entire recorded period. The event's `coverage`, incomplete stacks, task split
+and function rows all use those samples. The query checks task membership against
+the original slices, including ones crossing a bound. Timeline display limits do
+not limit this query. The filter and row cap affect the function and unwind
+tables independently. They leave the event totals and task split unchanged.
+
+`quality` still describes the whole capture. Its `cpu_classes` keeps the event's
+sampling counters when available. They cannot be divided by time, so a window
+omits `coverage.sampling`. The ranking must qualify both for the capture and for
+the selected samples. A capture-wide refusal remains in `coverage.reason`. A valid
+window with no retained sample of the event reports `ranking: "empty"` and no rows.
+That tells you what was recorded. Work may have gone unsampled or been lost.
+
+`prof callers` and `prof callees` use the primary event. With either time bound they
+give the same `event`, `window` and `coverage` as `prof top` for that event. A withheld
+or empty ranking gives no rows. A known function can also have no matching stack
+in a window whose ranking is shown. The selector still has to name a function in
+the capture. Without time bounds the commands list the recorded relationships
+even when the event has too little evidence for a ranking.
+
+Depth 1 is the direct caller or callee. Each row counts the sample and its period
+once for a given distance and function identity, even when recursion repeats
+the pair. Distinct instances of one definition can have their own rows. A sample
+can contribute at several distances, so adding the rows can overcount the event.
+`total_is_minimum` and `incomplete_stacks` use the selected samples before row limits.
+
+**Where did the direct caller call this function?** In `prof callers`, inspect
+`result.direct_sites` for depth 1 even when asking for deeper callers. A withheld or
+empty window omits this table. The usual function rows keep their representative
+locations. Each site instead uses the frame immediately outside a matching target.
+
+| `evidence` | What the capture identifies |
+|---|---|
+| `caller_pc` | The caller's `mapping_id` and `rel_pc`. The CPU recorder already subtracted one from ordinary return addresses. The result can lie inside a multi-byte instruction. |
+| `frame_source` | Only a reported file and line. An inlined target shares its caller's physical PC, so `target_inlined` excludes a separate call instruction. |
+| `unresolved` | No usable location or no recorded parent. The caller identity remains when available. |
+
+`frame_file`, `frame_line` and `frame_col` are symbolizer reports. They can come
+from a declaration fallback. The capture does not distinguish it from a line
+record. A mapped PC groups by caller identity, mapping and offset. Conflicting
+reports for that PC leave the coordinates null. Without a PC the key uses the
+reported coordinates and inline status. No source file is opened.
+
+`matched` counts selected noncontradictory samples containing the target. Each
+site's `inclusive` counts a sample once, even if recursion repeats that site.
+Different sites can overlap. Only the innermost matching target contributes to
+`nearest`. The displayed `nearest` weights plus `other_nearest` equal `matched`
+for both samples and period. `unresolved` counts samples with any unlocated
+occurrence, including hidden rows. Sites rank by descending inclusive period,
+then by caller ID, mapping, offset, source coordinates and inline status. The
+same `--limit` caps the two tables independently. `complete` requires a match,
+a mapped caller PC for every occurrence, no incomplete or contradictory stacks
+in the selection, no runtime gap marker and no omitted sites. It describes the
+recorded stacks only.
+
+**Which work ran in a task?** Run `hirsel prof top FILE.hprof --by self --json`.
+Each of the three groups in `result.task_scope` reports `samples` and `period`.
+Their sums equal `coverage.total` for the event, including unnamed and contradictory
+samples, even when the ranking is withheld or a filter or limit hides rows.
+
+| Group | Evidence at the sample timestamp |
+|---|---|
+| `in_task` | The sample's task ID agrees with a closed, unclipped running slice on its live OS thread. The start counts and the end does not. |
+| `outside_task` | No running slice covers the sample on that thread and it has no task ID. This requires complete task and worker records with observed running slices. |
+| `unknown` | The records cannot establish either case. Examples include an expired thread, overlapping or unordered slices on the thread, and a host call with no matching running slice. |
+
+An open or clipped running slice, a gap in task records or an incomplete stream makes
+unassigned samples unknown. Other closed slices can still identify work in a task.
+A stack root alone cannot establish task membership.
+
+Each row's `self_task_scope` uses the same groups for samples that stopped in that
+function. A truncated stack can still identify its leaf. The periods add up to
+`self_total` even with `--by inclusive`. The row's `sample_count` also includes samples
+where this function appears only as a caller. Periods use the sampled event's unit
+and do not measure task duration.
+
 **Totals that are minimums.** A stack is incomplete for one of three reasons.
 
 - The stack was truncated. The walk recorded `truncated_stack` before it reached the root.
@@ -1415,6 +1594,37 @@ try a lower `host.prof.cpu_hz`. The capture-wide `truncated_stacks` and `unwind_
 still use the recorded root counts. In a function row, `incomplete.truncated` counts truncated
 stacks containing that function and is absent when zero.
 
+**Where were samples taken when callers were missing?** Run
+`hirsel prof top FILE.hprof --event instructions --json` for an instruction
+capture. Omit `--event` for the primary event. The optional time bounds above
+also apply. The standalone reader gives `result.unwind.rows`. The CLI adds
+an outer `result`, so look under `result.result.unwind.rows`. A row looks like this.
+
+```json
+{"unwind_status":"missing_cfi","sampled_leaf":"app/reserve","reason":"unwind_failed","samples":20,"period":"60000000000000000","fraction":0.25}
+```
+
+Each incomplete sample contributes once, even with `--by inclusive`.
+`sampled_leaf` identifies where the sample landed. An unwind can fail higher
+up the stack. The row cannot identify a failing caller or instruction.
+An unnamed leaf, an unavailable frame marker or a sample whose execution class
+is unknown or contradictory gives a null leaf. No caller replaces it.
+
+`unwind_status` is the recorded status, including `not_attempted` when no
+walk was made. `reason` gives the corresponding coverage group above. For
+example, a walk with status `ok` can still have `callers_elsewhere`.
+The table is absent when all selected stacks are complete or the ranking is
+empty or withheld. Check `coverage.ranking` and `coverage.incomplete_stacks`.
+
+`--group` and `--filter` apply to sampled leaf labels. Only the unrestricted
+filter includes null leaves. Rows are ordered by descending period, then status,
+leaf and reason. At most 20 rows appear, or fewer with a smaller `--limit`.
+`unwind.truncated` means the row limit hid matching groups. A recorded
+`truncated_stack` describes a walk that stopped early.
+The rows and `unwind.other` add up to `coverage.incomplete_stacks` in both
+samples and periods. `other` includes filtered and omitted groups. Each
+`fraction` uses the selected event's entire sampled period, as in coverage.
+
 The `allocations` of `prof costs` also include those of callees. `incomplete_allocation_stacks`, beside
 `incomplete_stacks`, is how many allocations may be missing from them. The capture does not record
 how many bytes those had. It is absent when there are none.
@@ -1436,6 +1646,35 @@ capture and its `cpu-clock` fallback have different primary events.
 with another without one. Captures whose `cpu_scope_achieved` differs compare
 with a warning.
 
+To compare the same work at different times, read each pair of bounds from
+its own [timeline](#offline-timeline).
+
+```sh
+hirsel prof diff BASE.hprof HEAD.hprof \
+  --base-start-ns BASE_LO --base-end-ns BASE_HI \
+  --head-start-ns HEAD_LO --head-end-ns HEAD_HI --by inclusive --json
+```
+
+Supply all four bounds once or omit them all. Each pair selects `[start, end)`
+in absolute nanoseconds on that capture's clock. The start must precede the end.
+The two windows can have different origins and lengths. Each sample contributes
+its full recorded period. The single-profile flags `--start-ns` and `--end-ns`
+do not apply to a diff.
+
+With bounds, `result.base_selection` and `result.head_selection` each give the
+primary `event`, `window` and `coverage` that [top](#top-callers-and-callees)
+would show for that side. The two quality reports still describe whole captures.
+Both captures and both windows must qualify for ranking. An empty or withheld
+side leaves the CPU rows and both regression lists empty, with a reason in
+`withheld` and null `statistical_noise`. The two selections retain their own reasons.
+
+Windowed comparisons cover CPU samples only. They omit the capture-wide
+`deltas`, `missed_optimizations` and `allocations`. To normalize by work in
+the selected windows, pass both `--work-units-base` and `--work-units-head`.
+Whole-capture work counts cannot describe the windows. The reopen command
+retains both intervals. A row links to callers in the head window, or the
+base window for a function found only there.
+
 Each row reports base and head sums of raw sample periods and their
 difference, head minus base. The result identifies functions found in only
 one capture. `--min-delta-pct` defaults to 1.0 and filters matched functions
@@ -1443,8 +1682,10 @@ by absolute percent change. Each row also reports `p_value` and
 `significant`. The p-value comes from a two-sided pooled two-proportion
 z-test. The test compares the function's share of the event's samples in
 each capture, counting leaf samples for self cost and samples anywhere in
-the stack for inclusive cost. A Holm correction over every compared function
-holds the family-wise error rate at 0.05. A row is `significant` when it
+the stack for inclusive cost. With bounds, the sample counts and shares
+come from each side's selected samples. Before the percentage filter and row
+cap, a Holm correction over every compared function holds the family-wise
+error rate at 0.05. A row is `significant` when it
 survives that correction. `statistical_noise` is true when no function
 does, so a self-diff or a difference within sampling noise reports it for
 every event, including `instructions`. The result includes
@@ -1454,15 +1695,16 @@ sampling frequency, duration, enabled collections and memory mode. It includes `
 if either verdict differs from `healthy`, and `inclusive_minimums` if inclusive costs are compared
 and either capture has [incomplete stacks or a missing runtime frame](#top-callers-and-callees).
 `base_incomplete_stacks` and `head_incomplete_stacks` then give the weight of the incomplete stacks
-of each capture that has any. An empty list cannot establish
+on each side, restricted to the selected samples when bounds are given.
+An empty warning list cannot establish
 that the workload or the environment matched.
 
 Both captures must pass the [coverage](#coverage) rules that `prof top` applies to one. If
 either doesn't, `rows` is empty, `statistical_noise` is null and `withheld` names the capture and
-the reason. `withheld` is null otherwise. `allocations` doesn't depend on CPU samples and is
-still given.
+the reason. `withheld` is null otherwise. For a full diff, `allocations` is
+still given because it does not depend on CPU samples.
 
-When both captures recorded memory, `allocations` compares them by definition, file and line,
+In a full diff of two captures that recorded memory, `allocations` compares them by definition, file and line,
 because callsite IDs are local to a capture. It is null when either has no memory data.
 
 - `exact` is true when both captures counted every allocation, so that every difference was
@@ -1504,6 +1746,37 @@ The join reports each CPU sample period once even when the line has several
 remarks or kinds of allocation. Lines with no CPU observations have an empty
 `cpu` array. A selector that names no function, source line or captured code
 in the file is an error.
+
+To inspect one request, use absolute timestamps from the same capture.
+
+```sh
+hirsel prof annotate FILE.hprof FUNCTION --start-ns LO --end-ns HI --json
+hirsel prof annotate FILE.hprof src/app.hirsel:30 --start-ns LO --end-ns HI --json
+```
+
+Either bound selects the [same window as top](#top-callers-and-callees).
+The start counts and the end does not. The source paths, matched functions,
+saved lines, compiler remarks and row order still come from the whole capture.
+A row can have an empty `cpu` array even when samples hit that line at other times.
+
+Each retained sample in the window credits its full period once to its leaf
+frame, including an inline leaf. The events stay separate. For each event,
+`line_coverage` accounts for samples and periods missing from the displayed
+rows. `unplaced` includes contradictory samples and leaves missing a function,
+file or line. `outside_target` belongs to other lines or functions, and
+`omitted_by_limit` belongs to matching rows beyond the cap. These three weights
+and the displayed CPU weights sum to the event's selected total.
+
+`event`, `window` and `coverage` describe the primary event as in `prof top`.
+Other events have their own `coverage` in `line_coverage`. Source order lets
+you inspect sparse observations even when coverage rules withhold a function
+ranking. Measured costs of missed optimizations use only selected samples of
+the primary event. They can describe the same samples as the source rows.
+
+`scope` marks `quality` and loss counters as capture-wide. The capture cannot
+locate unsampled work or divide allocation totals by time. Windowed rows have
+empty `allocations` arrays and `scope.allocations` is `unavailable_in_window`.
+Omit both bounds to see allocation totals or use `--code`.
 
 `--code` adds a `code` object with the machine code of the named functions, as
 the sampled image holds it. A function is named when it holds code inlined from
@@ -2533,6 +2806,19 @@ find the functions that spent CPU during replay and `hirsel prof annotate FILE.h
 to see which lines ran. Sample periods are in nanoseconds. A short replay can end before
 the first sample. If Linux refuses the event, the profile still holds the task and clock
 observations and reports `cpu_status` as `unavailable`.
+
+For a replay with truncated stacks, increase the bytes copied per sample. For example,
+
+```sh
+hirsel prof replay --tape TAPE --out deep.hprof \
+    --set host.prof.stack_bytes=32768 --set host.prof.cpu_hz=99
+```
+
+These are the only two replay settings. Stack size defaults to 8192 bytes and must be a
+multiple of eight from 8 through 65408. An explicit frequency must be positive and within
+the kernel sampling ceiling. A larger stack copy puts more pressure on the perf buffers.
+Check `samples_lost`, `stacks_truncated` and `unwind_failed` in the new profile. Neither
+setting changes the arguments or grants of the replayed program.
 
 Only a `Sealed` replay writes `FILE`. Any other verdict, and a tape that is refused, leaves
 no profile. Neither the output nor the profile holds a recorded answer.

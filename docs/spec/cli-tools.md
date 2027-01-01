@@ -1860,7 +1860,7 @@ hirsel prof run PACKAGE [--package-store DIR] [--frozen] [--release] [--entry DE
 hirsel prof exec BINARY [--library-path DIR]... [--vulkan-icd FILE]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--json] [-- args...]
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--out FILE.hprof]
 hirsel prof budget <FILE.hprof|BINARY> [--budget RULE]... [--budget-file FILE] [--json]
-hirsel prof replay --tape TAPE [--state DIR] [--entry DEFINITION] [--out FILE.hprof] [--json]
+hirsel prof replay --tape TAPE [--state DIR] [--entry DEFINITION] [--out FILE.hprof] [--set KEY=VALUE]... [--json]
 hirsel prof snapshot <FILE.hprof>
 hirsel prof timeline <FILE.hprof> [--start-ns NS] [--end-ns NS] [--limit N] [--json]
 hirsel prof view <FILE.hprof> -o FILE.html [--start-ns NS] [--end-ns NS] [--limit N]
@@ -1870,7 +1870,7 @@ hirsel prof summary <FILE.hprof> [--limit N] [--json]
 hirsel prof tail <FILE.hprof> [--limit N] [--json]
 hirsel prof schema <FILE.hprof> [--json]
 hirsel prof top <FILE.hprof> [--by self|inclusive] [--event NAME] [--group def_path|instance] [--filter GLOB] [--limit N] [--json]
-hirsel prof annotate <FILE.hprof> <DEF_PATH|FILE:LINE> [--code [--debug PATH]] [--limit N] [--json]
+hirsel prof annotate <FILE.hprof> <DEF_PATH|FILE:LINE> [--start-ns NS] [--end-ns NS] [--code [--debug PATH]] [--limit N] [--json]
 hirsel prof peak-mem <FILE.hprof> [--limit N] [--json]
 hirsel prof memory <FILE>
 hirsel prof stages <FILE.hprof> [--limit N] [--json]
@@ -1878,9 +1878,13 @@ hirsel prof units <FILE.hprof> [--limit N] [--json]
 hirsel prof losses <FILE.hprof> [--limit N] [--json]
 hirsel prof callers <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof callees <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
-hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_path|instance] [--min-delta-pct PCT] [--json]
+hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_path|instance] [--min-delta-pct PCT] [--limit N] [--base-start-ns NS --base-end-ns NS --head-start-ns NS --head-end-ns NS] [--work-units-base N[:UNIT]] [--work-units-head N[:UNIT]] [--text|--json]
 hirsel prof export <FILE.hprof> --format pprof|folded [--mem] --out <PATH>
 ```
+
+[`prof annotate`](profiling.md#annotate) takes absolute timestamps in nanoseconds.
+Either bound selects a window for CPU samples. Machine code (`--code` and `--debug`)
+and allocation totals require the whole capture.
 
 `prof run` passes `--release`, `--entry DEFINITION`, `--package-store DIR`,
 `--frozen` and each `--grant KIND` to `hirsel build`. It applies capture options
@@ -1896,7 +1900,8 @@ guest failure, `2` on invalid rule or inexact capture, and `3` on budget breach.
 The native profiler refuses `--record` as an unknown option and any other `--set` key (exit 2 with
 `unsupported profiling setting KEY=VALUE`). `prof replay` profiles one
 [sealed replay](profiling.md#tape-replay) of a recorded run. It captures the replay's tasks,
-clock operations and, when available, user CPU samples.
+clock operations and, when available, user CPU samples. Replay accepts `--set` only for
+`host.prof.cpu_hz` and `host.prof.stack_bytes`. Repeat the option to set both.
 `prof run --tasks` captures the tasks of a live run on x86-64 Linux; see
 [task observations](profiling.md#task-host-stack-and-io-observations). With
 `--set host.prof.recorder_bytes=N` as well, `prof run` and `prof exec` make a

@@ -102,16 +102,142 @@ fn format_event_id(source: u64, window: u64, sequence: u64) -> String {
     s
 }
 
+fn timeline_event(event: String) -> Option[String] {
+    match event {
+        "cycles"
+            | "instructions"
+            | "cache-references"
+            | "cache-misses"
+            | "branches"
+            | "branch-misses"
+            | "bus-cycles"
+            | "ref-cycles"
+            | "cpu-clock" => Some(clone(event)),
+        _ => None,
+    }
+}
+
+// HTML only. The query accepts an exact name, definition path or instance
+// label anywhere in the capture, including functions outside the displayed rows.
+type CallerTargets {
+    primary: Option[String],
+    matches: Map[String, u64],
+    positions: Map[(u64, bool), u64],
+    frames: List[(u64, String, bool)],
+}
+
+fn caller_word(s: String) -> bool noalloc {
+    let b = string.as_bytes(s)
+    for i in 0u64 .. list.len(b) {
+        if !std.int.is_ascii_alnum(b[i]) && b[i] != b'_' && !(i > 0 && b[i] == b'-') {
+            return false
+        }
+    }
+    !list.is_empty(b)
+}
+
+fn caller_org(s: String) -> bool noalloc {
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(s, at, ".") {
+        if !caller_word(part) {
+            return false
+        }
+        at = next
+    }
+    true
+}
+
+fn caller_name(s: String) -> bool {
+    if string.byte_len(s) > 192 {
+        return false
+    }
+    let Some((package, rest)) = string.split_once(s, "@") else {
+        return caller_word(s)
+    }
+    let Some((major, body)) = string.split_once(rest, "/") else {
+        return false
+    }
+    let Some((module, name)) = string.split_once(body, "/") else {
+        return false
+    }
+    let Ok(n) = int.parse_uint(major, 10) else {
+        return false
+    }
+    let safe_package = match string.split_once(package, "/") {
+        Some((org, pkg)) => caller_org(org) && caller_word(pkg),
+        None => caller_word(package),
+    }
+    safe_package && major == "\(n)" && caller_word(module) && caller_word(name)
+}
+
+fn note_alias(mut matches: Map[String, u64], alias: String) {
+    if let Some(n) = option.copied(map.get(matches, alias)) {
+        map.insert(mut matches, clone(alias), n + 1)
+    }
+}
+
+fn caller_targets(p: hprof_format.Hprof, take primary: Option[String]) -> CallerTargets {
+    let mut matches: Map[String, u64] = map.new()
+    if option.is_some(primary) {
+        for f in p.functions {
+            if caller_name(f.name) {
+                map.insert(mut matches, clone(f.name), 0)
+            }
+        }
+        // Count each function once even if all three spellings coincide.
+        for f in p.functions {
+            note_alias(mut matches, f.name)
+            if f.instance_label != f.name {
+                note_alias(mut matches, f.instance_label)
+            }
+            if let Some(path) = f.def_path {
+                if path != f.name && path != f.instance_label {
+                    note_alias(mut matches, path)
+                }
+            }
+        }
+    }
+    CallerTargets(primary: take primary, matches: take matches, positions: map.new(), frames: [])
+}
+
+fn caller_ref(mut t: CallerTargets, f: hprof_format.FunctionRow, inlined: bool) -> Option[u64] {
+    if map.get_or(t.matches, f.name, 0) != 1 {
+        return None
+    }
+    let key = (f.id, inlined)
+    let i = map.get_or(t.positions, key, list.len(t.frames))
+    if i == list.len(t.frames) {
+        map.insert(mut t.positions, key, i)
+        list.push(mut t.frames, (f.id, clone(f.name), inlined))
+    }
+    Some(i)
+}
+
+type TimelineStack {
+    caller_refs: List[Option[u64]],
+    frames: List[String],
+    clipped: bool,
+    leaf_attributable: bool,
+}
+
 fn timeline_stack(
     p: hprof_format.Hprof,
-    leaf: u64,
-    mut truncated: bool,
-) -> Result[List[String], String] {
-    let mut stack: List[String] = list.new()
-    let mut cur: Option[u64] = Some(leaf)
-    while let Some(node) = cur {
-        if list.len(stack) == TIMELINE_MAX_DEPTH {
-            truncated = true
+    sample: hprof_format.CpuSampleRow,
+    mut targets: CallerTargets,
+) -> Result[TimelineStack, String] {
+    let eligible = match targets.primary {
+        Some(
+            event,
+        ) => event == sample.event
+            && (sample.class == hprof_format.UserClass || sample.class == hprof_format.KernelClass),
+        None => false,
+    }
+    let mut refs: List[Option[u64]] = []
+    let mut stack: List[String] = []
+    let mut leaf_attributable = false
+    let mut cur = Some(sample.callsite_id)
+    while list.len(stack) < TIMELINE_MAX_DEPTH {
+        let Some(node) = cur else {
             break
         }
         let Some(cs) = callsite_row(p, node) else {
@@ -125,11 +251,25 @@ fn timeline_stack(
         let Some(fr) = frame_row(p, cs.frame_id) else {
             return Error("missing frame in timeline")
         }
+        let mut target: Option[u64] = None
         let mut sym: Option[String] = None
         if let Some(fn_id) = fr.function_id {
             if let Some(f) = function_row(p, fn_id) {
                 sym = timeline_symbol(f)
+                if eligible && option.is_some(sym) {
+                    target = caller_ref(mut targets, f, fr.inlined)
+                }
             }
+        }
+        if eligible {
+            list.push(mut refs, target)
+        }
+        if list.is_empty(stack) {
+            leaf_attributable = option.is_some(sym)
+                && (
+                    sample.class == hprof_format.UserClass
+                        || sample.class == hprof_format.KernelClass
+                )
         }
         match sym {
             Some(name) => list.push(mut stack, clone(name)),
@@ -141,10 +281,15 @@ fn timeline_stack(
         }
         cur = cs.parent_id
     }
-    Ok(take stack)
+    Ok(TimelineStack(
+        caller_refs: take refs,
+        frames: take stack,
+        clipped: option.is_some(cur),
+        leaf_attributable,
+    ))
 }
 
-fn in_range(v: u64, lo: u64, hi: u64) -> bool noalloc {
+pub fn in_range(v: u64, lo: u64, hi: u64) -> bool noalloc {
     v >= lo && v < hi
 }
 
@@ -411,17 +556,84 @@ fn series_id(what: String, n: u64) -> Result[u64, String] {
     Ok(id)
 }
 
-pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String, String] {
-    if sel.limit == 0 || sel.limit > TIMELINE_MAX_ROWS {
-        return Error("timeline limit must be 1..4096")
+pub type TimeWindow {
+    clock: String,
+    capture_start_ns: u64,
+    capture_end_ns: u64,
+    start_ns: u64,
+    end_ns: u64,
+}
+
+pub fn check_window(op: String, start_ns: Option[u64], end_ns: Option[u64]) -> Result[(), String] {
+    if let (Some(start), Some(end)) = (start_ns, end_ns) {
+        if start >= end {
+            return Error("empty or inverted \(op) window")
+        }
     }
-    let meta = prof_query.metadata(p)
+    Ok(())
+}
+
+fn capture_clock(meta: prof_query.Metadata) -> Result[String, String] {
     let Some(clock) = prof_query.meta_get(meta, "clock") else {
         return Error("missing profile clock")
     }
     if clock != "CLOCK_MONOTONIC" && clock != "CLOCK_UPTIME_RAW" {
         return Error("unsupported capture clock")
     }
+    Ok(take clock)
+}
+
+pub fn time_window(
+    meta: prof_query.Metadata,
+    op: String,
+    start_ns: Option[u64],
+    end_ns: Option[u64],
+) -> Result[TimeWindow, String] {
+    window_on_clock(meta, op, start_ns, end_ns, capture_clock(meta)?)
+}
+
+fn window_on_clock(
+    meta: prof_query.Metadata,
+    op: String,
+    start_ns: Option[u64],
+    end_ns: Option[u64],
+    take clock: String,
+) -> Result[TimeWindow, String] {
+    let Some(origin) = prof_query.meta_u64(meta, "start_ns")? else {
+        return Error("missing start_ns")
+    }
+    let Some(dur) = prof_query.meta_u64(meta, "duration_ns")? else {
+        return Error("missing duration_ns")
+    }
+    let Some(finish) = int.checked_add(origin, dur) else {
+        return Error("capture clock overflow")
+    }
+    let lo = option.unwrap_or(start_ns, origin)
+    let hi = option.unwrap_or(end_ns, int.saturating_add(finish, 1))
+    check_window(op, Some(lo), Some(hi))?
+    Ok(TimeWindow(
+        clock: take clock,
+        capture_start_ns: origin,
+        capture_end_ns: finish,
+        start_ns: lo,
+        end_ns: hi,
+    ))
+}
+
+pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String, String] {
+    timeline_document(p, sel, false)
+}
+
+pub fn timeline_document(
+    p: hprof_format.Hprof,
+    sel: TimelineSelection,
+    for_view: bool,
+) -> Result[String, String] {
+    if sel.limit == 0 || sel.limit > TIMELINE_MAX_ROWS {
+        return Error("timeline limit must be 1..4096")
+    }
+    let meta = prof_query.metadata(p)
+    let clock = capture_clock(meta)?
     let mode = prof_query.meta_get(meta, "capture_mode")
     let session = prof_query.meta_get(meta, "producer_session")
     let prod_pid = prof_query.meta_u64(meta, "producer_pid")?
@@ -433,32 +645,10 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
             return Error("invalid producer identity")
         }
     }
-    let Some(origin) = prof_query.meta_u64(meta, "start_ns")? else {
-        return Error("missing start_ns")
-    }
-    let Some(dur) = prof_query.meta_u64(meta, "duration_ns")? else {
-        return Error("missing duration_ns")
-    }
-    let Some(finish) = int.checked_add(origin, dur) else {
-        return Error("capture clock overflow")
-    }
-    let win_start = match sel.start_ns {
-        Some(v) => v,
-        None => origin,
-    }
-    let win_end = match sel.end_ns {
-        Some(v) => v,
-        None => if finish == int.U64_MAX {
-            int.U64_MAX
-        } else {
-            finish + 1
-        },
-    }
-    let mut truncated = false
-    if win_start >= win_end {
-        return Error("empty or inverted timeline window")
-    }
 
+    let window = window_on_clock(meta, "timeline", sel.start_ns, sel.end_ns, take clock)?
+    let win_start = window.start_ns
+    let win_end = window.end_ns
     // Producer events sorted by (start_ns ASC, source ASC, window ASC, sequence ASC)
     let prod_obs_ns = prof_query.meta_u64(meta, "producer_observed_ns")?
     let mut ev_items: List[TimelineEventItem] = list.new()
@@ -516,17 +706,12 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
     std.json.builder_field_u64(mut doc, "version", 3)
     std.json.builder_field_opt_str(mut doc, "session", session)
     std.json.builder_field_opt_str(mut doc, "pid", decimal_id(prod_pid))
-    std.json.builder_field_str(mut doc, "clock", clock)
+    std.json.builder_field_str(mut doc, "clock", window.clock)
     std.json.builder_field_opt_str(mut doc, "mode", mode)
     std.json.builder_field_str(mut doc, "start_ns", "\(win_start)")
     std.json.builder_field_str(mut doc, "end_ns", "\(win_end)")
     std.json.builder_field_array(mut doc, "events")
-    let mut ev_count = 0u64
-    for idx in 0u64 .. ev_tot {
-        if ev_count == sel.limit {
-            truncated = true
-            break
-        }
+    for idx in 0u64 .. std.order.min(ev_tot, sel.limit) {
         let item = ev_items[idx]
         let e = clone(item.row)
         let kind_v = check_vocab(e.kind)?
@@ -628,7 +813,6 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
         }
         std.json.end_array(mut doc)
         std.json.end_object(mut doc)
-        ev_count += 1
     }
     std.json.end_array(mut doc)
 
@@ -649,12 +833,7 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
         },
     )
     std.json.builder_field_array(mut doc, "tasks")
-    let mut t_count = 0u64
-    for i in 0u64 .. t_tot {
-        if t_count == sel.limit {
-            truncated = true
-            break
-        }
+    for i in 0u64 .. std.order.min(t_tot, sel.limit) {
         let t = tasks_matched[i]
         std.json.begin_object(mut doc)
         std.json.builder_field_str(mut doc, "id", "\(t.id)")
@@ -665,7 +844,6 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
         std.json.builder_field_opt_str(mut doc, "end_ns", decimal_id(t.end_ns))
         std.json.builder_field_opt_str(mut doc, "start_line", prof_query.start_line(p, t.id))
         std.json.end_object(mut doc)
-        t_count += 1
     }
     std.json.end_array(mut doc)
 
@@ -726,12 +904,7 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
         },
     )
     std.json.builder_field_array(mut doc, "workers")
-    let mut w_count = 0u64
-    for i in 0u64 .. w_tot {
-        if w_count == sel.limit {
-            truncated = true
-            break
-        }
+    for i in 0u64 .. std.order.min(w_tot, sel.limit) {
         let w = worker_items[i]
         std.json.begin_object(mut doc)
         std.json.builder_field_str(mut doc, "id", "\(w.id)")
@@ -742,7 +915,6 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
         std.json.builder_field_opt_str(mut doc, "retained_last_ns", decimal_id(w.retained_last_ns))
         std.json.builder_field_str(mut doc, "origin", w.origin)
         std.json.end_object(mut doc)
-        w_count += 1
     }
     std.json.end_array(mut doc)
 
@@ -784,8 +956,6 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
             std.json.builder_field_opt_str(mut doc, "boundary", sl.boundary)
             std.json.end_object(mut doc)
             sl_count += 1
-        } else {
-            truncated = true
         }
         if st_v == "waiting" || st_v == "provider" {
             if wt_count < sel.limit {
@@ -812,10 +982,8 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
                 std.json.builder_field_opt_str(mut wait_rows, "wake_id", decimal_id(wake_id))
                 std.json.builder_field_opt_str(mut wait_rows, "on_task_id", decimal_id(on_task_id))
                 std.json.end_object(mut wait_rows)
-                wt_count += 1
-            } else {
-                truncated = true
             }
+            wt_count += 1
         }
     }
     std.json.end_array(mut doc)
@@ -840,12 +1008,10 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
             std.order.then(order.compare(a.start_ns, b.start_ns), order.compare(a.id, b.id))
         },
     )
-    if list.len(io_matched) > sel.limit {
-        truncated = true
-        list.truncate(mut io_matched, sel.limit)
-    }
+    let io_tot = list.len(io_matched)
     std.json.builder_field_array(mut doc, "io")
-    for io in io_matched {
+    for i in 0u64 .. std.order.min(io_tot, sel.limit) {
+        let io = view io_matched[i]
         if let Some(bd) = io.boundary {
             let _ = check_vocab(bd)?
         }
@@ -883,12 +1049,10 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
             std.order.then(order.compare(a.start_ns, b.start_ns), order.compare(a.id, b.id))
         },
     )
-    if list.len(host_matched) > sel.limit {
-        truncated = true
-        list.truncate(mut host_matched, sel.limit)
-    }
+    let host_tot = list.len(host_matched)
     std.json.builder_field_array(mut doc, "host_stacks")
-    for h in host_matched {
+    for i in 0u64 .. std.order.min(host_tot, sel.limit) {
+        let h = view host_matched[i]
         if let Some(bd) = h.boundary {
             let _ = check_vocab(bd)?
         }
@@ -920,12 +1084,7 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
         },
     )
     std.json.builder_field_array(mut doc, "gaps")
-    let mut g_count = 0u64
-    for i in 0u64 .. g_tot {
-        if g_count == sel.limit {
-            truncated = true
-            break
-        }
+    for i in 0u64 .. std.order.min(g_tot, sel.limit) {
         let g = gaps_matched[i]
         let cause_v = check_vocab(g.cause)?
         let cat_v = check_vocab(g.category)?
@@ -943,7 +1102,6 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
         std.json.builder_field_str(mut doc, "category", cat_v)
         std.json.builder_field_str(mut doc, "count", "\(g.count)")
         std.json.end_object(mut doc)
-        g_count += 1
     }
     std.json.end_array(mut doc)
 
@@ -951,7 +1109,7 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
     let mut samples_matched: List[hprof_format.CpuSampleRow] = list.new()
     for i in 0u64 .. list.len(p.cpu_samples) {
         let s = p.cpu_samples[i]
-        if s.ts_ns >= win_start && s.ts_ns < win_end {
+        if in_range(s.ts_ns, win_start, win_end) {
             list.push(mut samples_matched, clone(s))
         }
     }
@@ -962,35 +1120,91 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
             std.order.then(order.compare(a.ts_ns, b.ts_ns), order.compare(a.id, b.id))
         },
     )
-    std.json.builder_field_array(mut doc, "samples")
-    let mut s_count = 0u64
-    for i in 0u64 .. s_tot {
-        if s_count == sel.limit {
-            truncated = true
-            break
+    let primary = if for_view {
+        match prof_query.meta_get(meta, "primary_event") {
+            Some(event) => timeline_event(event),
+            None => None,
         }
+    } else {
+        None
+    }
+    let mut targets = caller_targets(p, take primary)
+    std.json.builder_field_array(mut doc, "samples")
+    let mut display_clipped = 0u64
+    for i in 0u64 .. std.order.min(s_tot, sel.limit) {
         let s = samples_matched[i]
         let st_v = check_vocab(s.unwind_status)?
-        let stack = timeline_stack(p, s.callsite_id, mut truncated)?
+        let stack = timeline_stack(p, s, mut targets)?
+        if stack.clipped {
+            display_clipped += 1
+        }
         std.json.begin_object(mut doc)
         std.json.builder_field_str(mut doc, "id", "\(s.id)")
         std.json.builder_field_str(mut doc, "ts_ns", "\(s.ts_ns)")
+        // Export only names from supervisor.event_list, never a free-form profile string.
+        let event = timeline_event(s.event)
+        std.json.builder_field_opt_str(mut doc, "event", event)
+        std.json.builder_field_str(mut doc, "period", "\(s.period)")
         std.json.builder_field_opt_str(mut doc, "task_id", decimal_id(s.task_id))
         std.json.builder_field_str(mut doc, "worker_id", "\(2 * s.thread_id + 1)")
         std.json.builder_field_str(mut doc, "status", st_v)
         std.json.builder_field_str(mut doc, "callsite_id", "\(s.callsite_id)")
+        std.json.builder_field_bool(mut doc, "stack_clipped", stack.clipped)
+        std.json.builder_field_bool(mut doc, "leaf_attributable", stack.leaf_attributable)
+        if !list.is_empty(stack.caller_refs) {
+            std.json.builder_field_array(mut doc, "caller_refs")
+            for idx in stack.caller_refs {
+                std.json.builder_opt_str(mut doc, decimal_id(idx))
+            }
+            std.json.end_array(mut doc)
+        }
         std.json.builder_field_array(mut doc, "stack")
-        for item in stack {
+        for item in stack.frames {
             std.json.builder_string(mut doc, item)
         }
         std.json.end_array(mut doc)
         std.json.end_object(mut doc)
-        s_count += 1
     }
     std.json.end_array(mut doc)
 
+    if for_view {
+        std.json.builder_field_opt_str(mut doc, "caller_event", targets.primary)
+        std.json.builder_field_array(mut doc, "caller_targets")
+        for (id, name, inlined) in targets.frames {
+            std.json.begin_object(mut doc)
+            std.json.builder_field_str(mut doc, "function_id", "\(id)")
+            std.json.builder_field_str(mut doc, "selector", name)
+            std.json.builder_field_bool(mut doc, "inlined", inlined)
+            std.json.end_object(mut doc)
+        }
+        std.json.end_array(mut doc)
+    }
+
     let mut warnings = clone(prof_query.indexed_quality(p, clone(meta))?.warnings)
     std.json.builder_field_object(mut doc, "coverage")
+    let mut truncated = display_clipped > 0
+    std.json.builder_field_object(mut doc, "omitted_rows")
+    for (
+        track,
+        matched,
+    ) in [
+        ("events", ev_tot),
+        ("tasks", t_tot),
+        ("workers", w_tot),
+        ("slices", list.len(slices)),
+        ("waits", wt_count),
+        ("io", io_tot),
+        ("host_stacks", host_tot),
+        ("gaps", g_tot),
+        ("samples", s_tot),
+    ] {
+        let omitted = int.saturating_sub(matched, sel.limit)
+        truncated = truncated || omitted > 0
+        std.json.builder_field_str(mut doc, track, "\(omitted)")
+    }
+    std.json.end_object(mut doc)
+    std.json.builder_field_str(mut doc, "stack_frame_limit", "\(TIMELINE_MAX_DEPTH)")
+    std.json.builder_field_str(mut doc, "display_clipped_stacks", "\(display_clipped)")
     std.json.builder_field_bool(mut doc, "truncated", truncated)
     std.json.builder_field_str(mut doc, "limit", "\(sel.limit)")
     let tasks_en = prof_query.meta_u64(meta, "tasks_enabled")? == Some(1)
@@ -1000,8 +1214,8 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
     std.json.builder_field_bool(mut doc, "tasks", tasks_en)
     std.json.builder_field_bool(mut doc, "samples", cpu_en)
     std.json.end_object(mut doc)
-    std.json.builder_field_str(mut doc, "capture_start_ns", "\(origin)")
-    std.json.builder_field_str(mut doc, "capture_end_ns", "\(finish)")
+    std.json.builder_field_str(mut doc, "capture_start_ns", "\(window.capture_start_ns)")
+    std.json.builder_field_str(mut doc, "capture_end_ns", "\(window.capture_end_ns)")
     let count_keys: List[
         String,
     ] = [
@@ -1053,7 +1267,7 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
     if truncated {
         push_warning_unique(mut warnings, "selection_truncated")
     }
-    if s_count == 0 {
+    if s_tot == 0 {
         push_warning_unique(mut warnings, "no_samples_in_selection")
     }
     std.json.builder_field_array(mut doc, "warnings")

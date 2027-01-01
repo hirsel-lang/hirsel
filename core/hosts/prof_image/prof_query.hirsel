@@ -468,7 +468,19 @@ fn leaf_named(p: hprof_format.Hprof, callsite: u64) -> bool {
 }
 
 pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasses, String] {
-    classes_for(p, event, metadata(p), stacks_apart(p))
+    classes_for(p, event, metadata(p), stacks_apart(p), None)
+}
+
+fn selected_sample(
+    s: hprof_format.CpuSampleRow,
+    event: String,
+    window: Option[prof_export.TimeWindow],
+) -> bool noalloc {
+    s.event == event
+        && match window {
+            Some(w) => prof_export.in_range(s.ts_ns, w.start_ns, w.end_ns),
+            None => true,
+        }
 }
 
 fn classes_for(
@@ -476,6 +488,7 @@ fn classes_for(
     event: String,
     meta: Metadata,
     apart: StacksApart,
+    window: Option[prof_export.TimeWindow],
 ) -> Result[EventClasses, String] {
     let none = ClassWeight(samples: 0, period: 0)
     let mut out = EventClasses(
@@ -491,17 +504,23 @@ fn classes_for(
         attributable: clone(none),
         incomplete: new_incomplete(),
         evidence: 0.0,
-        totals: recorded_totals(p, meta, event)?,
-        primary: match meta_get(meta, "primary_event") {
-            Some(first) if first != event => recorded_totals(p, meta, first)?,
-            None | Some(..) => None,
-        },
+        totals: None,
+        primary: None,
         unranked: None,
     )
+    // Counts, losses and throttling have no per-window breakdown.
+    if option.is_none(window) {
+        out.totals = recorded_totals(p, meta, event)?
+        if let Some(first) = meta_get(meta, "primary_event") {
+            if first != event {
+                out.primary = recorded_totals(p, meta, first)?
+            }
+        }
+    }
     let mut named: Map[u64, bool] = map.new()
     let mut squares: f64 = 0.0
     for s in p.cpu_samples {
-        if s.event != event {
+        if !selected_sample(s, event, window) {
             continue
         }
         add_class(mut out.total, s.period)?
@@ -544,7 +563,7 @@ fn classes_for(
         let whole: f64 = float.from_int(out.total.period)
         out.evidence = whole * whole / squares
     }
-    out.unranked = unranked(out, meta)
+    out.unranked = unranked(out, meta, option.is_some(window))
     Ok(take out)
 }
 
@@ -1074,6 +1093,11 @@ fn write_query_result(
 ) -> Result[(), String] {
     let sub = view spec.sub
     let limit = spec.limit
+    let window = if option.is_some(spec.start_ns) || option.is_some(spec.end_ns) {
+        Some(prof_export.time_window(ctx.joins.meta, sub, spec.start_ns, spec.end_ns)?)
+    } else {
+        None
+    }
     if sub == "top" {
         let top = query_top_with(
             p,
@@ -1082,6 +1106,7 @@ fn write_query_result(
             spec.by_instance,
             spec.filter,
             limit,
+            take window,
             ctx,
         )?
         write_top(mut out, top)
@@ -1106,7 +1131,37 @@ fn write_query_result(
             return Error("--limit must be positive")
         }
         let selected = select(p, t, mut ctx.remarks)?
-        let lines = query_annotate_with(p, t, selected, limit, ctx.joins.meta, mut ctx.remarks)?
+        if let Some(w) = window {
+            if spec.code {
+                return Error("--code is not available for a selected annotate window")
+            }
+            let cpu = prof_import.lines_in(p, w)?
+            let lines = query_annotate_with(
+                p,
+                t,
+                selected,
+                limit,
+                ctx.joins.meta,
+                mut ctx.remarks,
+                cpu,
+                window,
+            )?
+            std.json.begin_object(mut out)
+            write_line_selection(mut out, p, ctx, window, selected, cpu, lines)?
+            write_annotate_fields(mut out, lines, None)?
+            std.json.end_object(mut out)
+            return Ok(())
+        }
+        let lines = query_annotate_with(
+            p,
+            t,
+            selected,
+            limit,
+            ctx.joins.meta,
+            mut ctx.remarks,
+            p.line_cpu_summary,
+            None,
+        )?
         let machine = if spec.code {
             Some(code_for(p, selected, limit)?)
         } else {
@@ -1115,7 +1170,7 @@ fn write_query_result(
         write_annotate(mut out, lines, machine)?
     } else if sub == "callers" || sub == "callees" {
         let t = option.unwrap(clone(spec.target))
-        let rows = query_related_with(p, t, spec.depth, sub == "callers", limit, ctx)?
+        let rows = query_related_with(p, t, spec.depth, sub == "callers", limit, take window, ctx)?
         write_related(mut out, rows)
     } else {
         return Error("unknown query subcommand")
@@ -1142,6 +1197,23 @@ fn coverage_for(q: QualityReport, event: String) -> Result[EventClasses, String]
         }
     }
     Error("event \"\(event)\" is not in this profile")
+}
+
+fn selected_coverage(
+    p: hprof_format.Hprof,
+    event: String,
+    window: Option[prof_export.TimeWindow],
+    ctx: QueryContext,
+) -> Result[EventClasses, String] {
+    let capture = coverage_for(ctx.quality, event)?
+    if option.is_none(window) {
+        return Ok(take capture)
+    }
+    let mut selected = classes_for(p, event, ctx.joins.meta, ctx.apart, window)?
+    if let Some(reason) = capture.unranked {
+        selected.unranked = Some("The capture cannot rank this event. \(reason)")
+    }
+    Ok(take selected)
 }
 
 fn quality_for(
@@ -1214,7 +1286,7 @@ fn quality_for(
     }
     let mut classes: List[EventClasses] = list.new()
     for event in collect_events(p, primary) {
-        let c = classes_for(p, event, meta, apart)?
+        let c = classes_for(p, event, meta, apart, None)?
         if c.attributable.period < c.total.period - c.attributable.period {
             push_unique_str(mut warnings, "low_cpu_coverage")
         }
@@ -1718,7 +1790,24 @@ pub fn compute_totals(
     by_instance: bool,
     filter: String,
 ) -> Result[List[TotalRow], String] {
-    totals_for(p, event, by_inclusive, by_instance, filter, stacks_apart(p))
+    totals_for(p, event, by_inclusive, by_instance, filter, stacks_apart(p), None)
+}
+
+fn matches_total(
+    filter: String,
+    label: String,
+    name: Option[String],
+    path: Option[String],
+) -> bool noalloc {
+    glob_match(filter, label)
+        || match name {
+            Some(n) => glob_match(filter, n),
+            None => false,
+        }
+        || match path {
+            Some(d) => glob_match(filter, d),
+            None => false,
+        }
 }
 
 fn totals_for(
@@ -1728,26 +1817,125 @@ fn totals_for(
     by_instance: bool,
     filter: String,
     apart: StacksApart,
+    window: Option[prof_export.TimeWindow],
+) -> Result[List[TotalRow], String] {
+    let mut index = totals_index(false)
+    indexed_totals(p, event, by_inclusive, by_instance, filter, apart, window, mut index)
+}
+
+// Row numbers precede sorting. Only a ranked top with running slices records one
+// per event sample. U64_MAX leaves contradictory, unnamed and filtered samples
+// in the event split without assigning their periods to a row.
+type TotalsIndex {
+    positions: Map[String, u64],
+    leaves: List[u64],
+    keep_unwind: bool,
+    sites: Map[UnwindSite, u64],
+    unwind: List[UnwindRow],
+}
+
+fn totals_index(keep_unwind: bool) -> TotalsIndex {
+    TotalsIndex(
+        positions: map.new(),
+        leaves: [],
+        keep_unwind: keep_unwind,
+        sites: map.new(),
+        unwind: [],
+    )
+}
+
+pub type UnwindSite: key + ordered {
+    status: String,
+    leaf: Option[String],
+    reason: String,
+}
+
+pub type UnwindRow {
+    site: UnwindSite,
+    weight: ClassWeight,
+}
+
+fn leaf_marker(f: hprof_format.FunctionRow) -> bool noalloc {
+    f.module_kind == "unknown"
+        || f.name == hprof_format.MISSING_RUNTIME_FRAME
+        || f.name == "[kernel]"
+}
+
+fn sampled_leaf(
+    p: hprof_format.Hprof,
+    s: hprof_format.CpuSampleRow,
+    fr: hprof_format.FrameRow,
+    label: String,
+) -> Option[String] {
+    if s.class != hprof_format.UserClass && s.class != hprof_format.KernelClass {
+        return None
+    }
+    if let Some(id) = fr.function_id {
+        let f = prof_export.function_row(p, id)?
+        if leaf_marker(f) {
+            return None
+        }
+    }
+    Some(clone(label))
+}
+
+fn note_unwind(
+    mut index: TotalsIndex,
+    s: hprof_format.CpuSampleRow,
+    end: StackEnd,
+    take leaf: Option[String],
+) -> Result[(), String] {
+    let reason = match end {
+        Whole => return Ok(()),
+        Apart => "callers_elsewhere",
+        Truncated => "truncated",
+        Failed => "unwind_failed",
+    }
+    let site = UnwindSite(status: clone(s.unwind_status), leaf: take leaf, reason: take reason)
+    let i = map.get_or(index.sites, site, list.len(index.unwind))
+    if i == list.len(index.unwind) {
+        map.insert(mut index.sites, clone(site), i)
+        list.push(
+            mut index.unwind,
+            UnwindRow(site: take site, weight: ClassWeight(samples: 0, period: 0)),
+        )
+    }
+    add_class(mut index.unwind[i].weight, s.period)
+}
+
+fn indexed_totals(
+    p: hprof_format.Hprof,
+    event: String,
+    by_inclusive: bool,
+    by_instance: bool,
+    filter: String,
+    apart: StacksApart,
+    window: Option[prof_export.TimeWindow],
+    mut index: TotalsIndex,
 ) -> Result[List[TotalRow], String] {
     let mut rows: List[TotalRow] = []
     let mut row_locs: List[Option[SourceLocation]] = []
-    let mut positions: Map[String, u64] = map.new()
     let fn_locs = function_locations(p)
     let gaps = has_gaps(p)
     let mut incomplete = new_incomplete()
-    for si in 0u64 .. list.len(p.cpu_samples) {
-        let s = p.cpu_samples[si]
-        if s.event != event {
+    let mut selected = 0u64
+    for s in p.cpu_samples {
+        if !selected_sample(s, event, window) {
             continue
         }
+        let sample = selected
+        selected += 1
         let end = stack_end(apart, s)
         add_incomplete(mut incomplete, end, s.period)?
         let cut = seen_in(end)
-        if s.class == hprof_format.ContradictoryClass {
-            continue
+        let record = index.keep_unwind && end != Whole
+        let mut leaf: Option[String] = None
+        let mut seen_rows: std.set.Set[u64] = std.set.new()
+        let mut cur: Option[u64] = if s.class == hprof_format.ContradictoryClass {
+            None
+        } else {
+            Some(s.callsite_id)
         }
-        let mut seen_labels: Map[String, ()] = map.new()
-        let mut cur: Option[u64] = Some(s.callsite_id)
         let mut is_leaf = true
         while let Some(cid) = cur {
             let Some(cs) = prof_export.callsite_row(p, cid) else {
@@ -1761,24 +1949,21 @@ fn totals_for(
             if let Some(fr) = prof_export.frame_row(p, cs.frame_id) {
                 let (lbl_opt, nm_opt, dp_opt) = prof_export.frame_label(p, fr, by_instance)
                 if let Some(lbl) = lbl_opt {
-                    let matched = glob_match(filter, lbl)
-                        || match nm_opt {
-                            Some(nm) => glob_match(filter, nm),
-                            None => false,
+                    if matches_total(filter, lbl, nm_opt, dp_opt) {
+                        if is_leaf && record {
+                            leaf = sampled_leaf(p, s, fr, lbl)
                         }
-                        || match dp_opt {
-                            Some(dp) => glob_match(filter, dp),
-                            None => false,
+                        let ri = map.get_or(index.positions, lbl, list.len(rows))
+                        if is_leaf && !list.is_empty(index.leaves) {
+                            index.leaves[sample] = ri
                         }
-                    if matched {
-                        if !map.contains(seen_labels, lbl) {
-                            map.insert(mut seen_labels, clone(lbl), ())
+                        if std.set.insert(mut seen_rows, ri) {
                             let self_add = if is_leaf {
                                 s.period
                             } else {
                                 0u64
                             }
-                            if let Some(ri) = option.copied(map.get(positions, lbl)) {
+                            if ri < list.len(rows) {
                                 let Some(
                                     own,
                                 ) = int.checked_add(rows[ri].self_total, self_add) else {
@@ -1797,7 +1982,7 @@ fn totals_for(
                                     rows[ri].self_count += 1
                                 }
                             } else {
-                                map.insert(mut positions, clone(lbl), list.len(rows))
+                                map.insert(mut index.positions, clone(lbl), ri)
                                 list.push(
                                     mut rows,
                                     TotalRow(
@@ -1827,12 +2012,10 @@ fn totals_for(
                                 list.push(mut row_locs, None)
                             }
                         }
-                        if let Some(ri) = option.copied(map.get(positions, lbl)) {
-                            update_location(mut row_locs[ri], frame_location(fr))
-                            if let Some(fid) = fr.function_id {
-                                if let Some(floc) = map.get(fn_locs, fid) {
-                                    update_location(mut row_locs[ri], Some(clone(floc)))
-                                }
+                        update_location(mut row_locs[ri], frame_location(fr))
+                        if let Some(fid) = fr.function_id {
+                            if let Some(floc) = map.get(fn_locs, fid) {
+                                update_location(mut row_locs[ri], Some(clone(floc)))
                             }
                         }
                     }
@@ -1840,6 +2023,9 @@ fn totals_for(
             }
             is_leaf = false
             cur = cs.parent_id
+        }
+        if record && (option.is_some(leaf) || filter == "*") {
+            note_unwind(mut index, s, end, take leaf)?
         }
     }
     // Only a function in every incomplete stack can't be missing from one.
@@ -1866,9 +2052,179 @@ fn totals_for(
     Ok(take rows)
 }
 
-fn write_total_rows(mut b: std.json.Builder, rows: List[TotalRow]) {
-    std.json.begin_array(mut b)
+pub type TaskScope {
+    in_task: ClassWeight,
+    outside_task: ClassWeight,
+    unknown: ClassWeight,
+}
+
+fn empty_scope() -> TaskScope {
+    let zero = ClassWeight(samples: 0, period: 0)
+    TaskScope(in_task: clone(zero), outside_task: clone(zero), unknown: take zero)
+}
+
+type SampleScope = InTask | OutsideTask | UnknownScope
+
+fn add_scope(mut w: TaskScope, scope: SampleScope, period: u64) -> Result[(), String] {
+    match scope {
+        InTask => add_class(mut w.in_task, period),
+        OutsideTask => add_class(mut w.outside_task, period),
+        UnknownScope => add_class(mut w.unknown, period),
+    }
+}
+
+fn tasks_observed(p: hprof_format.Hprof, joins: prof_query_joins.JoinContext) -> bool {
+    let meta = view joins.meta
+    if meta_get(meta, "tasks_enabled") != Some("1")
+        || meta_get(meta, "runtime_trace_complete") != Some("1")
+        || meta_get(meta, "runtime_tasks_lost") != Some("0")
+        || meta_get(meta, "runtime_unpaired_events") != Some("0")
+        || option.is_none(meta_get(meta, "runtime_workers_expected"))
+        || meta_get(meta, "runtime_workers_expected") != meta_get(meta, "runtime_workers_observed")
+        || list.is_empty(p.tasks)
+        || list.is_empty(joins.workers) {
+        return false
+    }
+    for loss in joins.ledger {
+        if loss.source == "stream" || loss.source == "footer" {
+            return false
+        }
+    }
+    for gap in p.runtime_gaps {
+        if hprof_format.gap_covers(gap.category, "tasks")
+            || hprof_format.counts_as_task(gap.category) {
+            return false
+        }
+    }
+    true
+}
+
+type TaskWindows {
+    running: Map[u32, List[u64]],
+    ambiguous: Map[u32, ()],
+    complete: bool,
+}
+
+fn task_windows(p: hprof_format.Hprof, joins: prof_query_joins.JoinContext) -> TaskWindows {
+    let running = running_by_thread(p)
+    let mut complete = !map.is_empty(running) && tasks_observed(p, joins)
+    let mut ambiguous: Map[u32, ()] = map.new()
+    for (tid, rows) in running {
+        let mut last = 0u64
+        for i in rows {
+            let r = view p.task_slices[i]
+            if r.start_ns < last {
+                map.insert(mut ambiguous, tid, ())
+                break
+            }
+            if option.is_some(r.boundary) || option.is_none(r.end_ns) {
+                complete = false
+            }
+            last = option.unwrap_or(r.end_ns, int.U64_MAX)
+        }
+    }
+    TaskWindows(running: take running, ambiguous: take ambiguous, complete)
+}
+
+// A mark can close a slice at its end. A CPU sample there belongs to the next slice.
+fn sample_scope(
+    p: hprof_format.Hprof,
+    windows: TaskWindows,
+    s: hprof_format.CpuSampleRow,
+) -> SampleScope {
+    let Some(i) = hprof_format.thread_index(p, s.thread_id) else {
+        return UnknownScope
+    }
+    let thread = view p.threads[i]
+    let ts = s.ts_ns
+    if ts < thread.start_ns
+        || option.unwrap_or(thread.end_ns, ts) < ts
+        || map.contains(windows.ambiguous, thread.tid) {
+        return UnknownScope
+    }
+    if let Some(rows) = map.get(windows.running, thread.tid) {
+        let after = sorted_before(
+            list.len(rows),
+            scoped fn(k: u64) -> bool {
+                p.task_slices[rows[k]].start_ns <= ts
+            },
+        )
+        if after > 0 {
+            let r = view p.task_slices[rows[after - 1]]
+            if let Some(end) = r.end_ns {
+                if ts < end {
+                    if option.is_none(r.boundary) && s.task_id == Some(r.task_id) {
+                        return InTask
+                    }
+                    return UnknownScope
+                }
+            }
+        }
+    }
+    if windows.complete && option.is_none(s.task_id) {
+        OutsideTask
+    } else {
+        UnknownScope
+    }
+}
+
+fn top_scopes(
+    p: hprof_format.Hprof,
+    windows: TaskWindows,
+    window: Option[prof_export.TimeWindow],
+    coverage: EventClasses,
+    rows: List[TotalRow],
+    index: TotalsIndex,
+) -> Result[(TaskScope, List[TaskScope]), String] {
+    let mut all = empty_scope()
+    let mut own: List[TaskScope] = list.with_capacity(list.len(rows))
+    // With no running slices there is neither an in-task match nor complete
+    // evidence for outside. The checked totals already count every unknown.
+    if map.is_empty(windows.running) {
+        all.unknown = clone(coverage.total)
+        for r in rows {
+            let mut w = empty_scope()
+            w.unknown = ClassWeight(samples: r.self_count, period: r.self_total)
+            list.push(mut own, take w)
+        }
+        return Ok((take all, take own))
+    }
+    // Allocate scope buckets only for the retained rows, in rank order.
+    let mut ranks: Map[u64, u64] = map.new()
     for r in rows {
+        let ri = option.unwrap(option.copied(map.get(index.positions, r.key)))
+        map.insert(mut ranks, ri, list.len(own))
+        list.push(mut own, empty_scope())
+    }
+    let mut selected = 0u64
+    for s in p.cpu_samples {
+        if !selected_sample(s, coverage.event, window) {
+            continue
+        }
+        let scope = sample_scope(p, windows, s)
+        add_scope(mut all, scope, s.period)?
+        if !list.is_empty(rows) {
+            if let Some(i) = map.get(ranks, index.leaves[selected]) {
+                add_scope(mut own[i], scope, s.period)?
+            }
+        }
+        selected += 1
+    }
+    Ok((take all, take own))
+}
+
+fn write_scope(mut b: std.json.Builder, key: String, w: TaskScope) {
+    std.json.builder_field_object(mut b, key)
+    write_weight(mut b, "in_task", w.in_task)
+    write_weight(mut b, "outside_task", w.outside_task)
+    write_weight(mut b, "unknown", w.unknown)
+    std.json.end_object(mut b)
+}
+
+fn write_total_rows(mut b: std.json.Builder, rows: List[TotalRow], scopes: List[TaskScope]) {
+    std.json.begin_array(mut b)
+    for i in 0u64 .. list.len(rows) {
+        let r = view rows[i]
         std.json.begin_object(mut b)
         std.json.builder_field_str(mut b, "function", r.key)
         std.json.builder_key(mut b, "file")
@@ -1877,6 +2233,9 @@ fn write_total_rows(mut b: std.json.Builder, rows: List[TotalRow]) {
         write_optional_line(mut b, r.line)
         std.json.builder_key(mut b, "self_total")
         prof_export.write_count(mut b, r.self_total)
+        if !list.is_empty(scopes) {
+            write_scope(mut b, "self_task_scope", scopes[i])
+        }
         std.json.builder_key(mut b, "inclusive_total")
         prof_export.write_count(mut b, r.inclusive_total)
         std.json.builder_field_bool(mut b, "inclusive_total_is_minimum", r.is_minimum)
@@ -1899,8 +2258,12 @@ fn write_total_rows(mut b: std.json.Builder, rows: List[TotalRow]) {
 // event is attributable to rank.
 pub type TopResult {
     event: String,
+    window: Option[prof_export.TimeWindow],
     coverage: EventClasses,
+    task_scope: TaskScope,
+    unwind: prof_export.Table[UnwindRow],
     rows: List[TotalRow],
+    self_task_scope: List[TaskScope],
     truncated: bool,
 }
 
@@ -1912,7 +2275,7 @@ pub fn query_top(
     filter: String,
     limit: u64,
 ) -> Result[TopResult, String] {
-    query_top_with(p, event_opt, by_inclusive, by_instance, filter, limit, query_context(p)?)
+    query_top_with(p, event_opt, by_inclusive, by_instance, filter, limit, None, query_context(p)?)
 }
 
 fn query_top_with(
@@ -1922,6 +2285,7 @@ fn query_top_with(
     by_instance: bool,
     filter: String,
     limit: u64,
+    take window: Option[prof_export.TimeWindow],
     ctx: QueryContext,
 ) -> Result[TopResult, String] {
     if limit == 0 {
@@ -1932,24 +2296,105 @@ fn query_top_with(
         Some(e) => clone(e),
         None => clone(q.primary_event),
     }
-    let coverage = coverage_for(q, ev)?
+    let coverage = selected_coverage(p, ev, window, ctx)?
+    let windows = task_windows(p, ctx.joins)
+    let mut index = totals_index(coverage.incomplete.samples != 0)
     let mut rows: List[TotalRow] = list.new()
     if option.is_none(coverage.unranked) {
-        rows = totals_for(p, ev, by_inclusive, by_instance, filter, ctx.apart)?
+        if !map.is_empty(windows.running) {
+            index.leaves = std.list.filled(coverage.total.samples, int.U64_MAX)
+        }
+        rows = indexed_totals(
+            p,
+            ev,
+            by_inclusive,
+            by_instance,
+            filter,
+            ctx.apart,
+            window,
+            mut index,
+        )?
     }
     let truncated = list.len(rows) > limit
     list.truncate(mut rows, limit)
-    Ok(TopResult(event: take ev, coverage: take coverage, rows: take rows, truncated: truncated))
+    let (all, own) = top_scopes(p, windows, window, coverage, rows, index)?
+    let TotalsIndex(unwind: take mut unwind, ..) = take index
+    std.list.sort_stable(
+        mut unwind,
+        scoped fn(a: UnwindRow, b: UnwindRow) -> Order {
+            std.order.then(
+                order.compare(b.weight.period, a.weight.period),
+                order.compare(a.site, b.site),
+            )
+        },
+    )
+    Ok(TopResult(
+        event: take ev,
+        window: take window,
+        coverage: take coverage,
+        task_scope: take all,
+        unwind: prof_export.capped(take unwind, std.order.min(20u64, limit)),
+        rows: take rows,
+        self_task_scope: take own,
+        truncated,
+    ))
+}
+
+fn write_selection(
+    mut b: std.json.Builder,
+    window: Option[prof_export.TimeWindow],
+    coverage: EventClasses,
+) {
+    std.json.builder_field_str(mut b, "event", coverage.event)
+    if let Some(w) = window {
+        std.json.builder_field_object(mut b, "window")
+        std.json.builder_field_str(mut b, "clock", w.clock)
+        std.json.builder_field_str(mut b, "start_ns", "\(w.start_ns)")
+        std.json.builder_field_str(mut b, "end_ns", "\(w.end_ns)")
+        std.json.end_object(mut b)
+    }
+    std.json.builder_key(mut b, "coverage")
+    write_coverage(mut b, coverage)
+}
+
+fn write_unwind(
+    mut b: std.json.Builder,
+    table: prof_export.Table[UnwindRow],
+    coverage: EventClasses,
+) {
+    if coverage.incomplete.samples == 0 || option.is_some(coverage.unranked) {
+        return
+    }
+    std.json.builder_field_object(mut b, "unwind")
+    std.json.builder_field_array(mut b, "rows")
+    let mut other_samples = coverage.incomplete.samples
+    let mut other_period = coverage.incomplete.period
+    for row in table.rows {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "unwind_status", row.site.status)
+        std.json.builder_field_opt_str(mut b, "sampled_leaf", row.site.leaf)
+        std.json.builder_field_str(mut b, "reason", row.site.reason)
+        write_stack_share(mut b, row.weight.samples, row.weight.period, coverage.total.period)
+        std.json.end_object(mut b)
+        other_samples -= row.weight.samples
+        other_period -= row.weight.period
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_object(mut b, "other")
+    write_stack_share(mut b, other_samples, other_period, coverage.total.period)
+    std.json.end_object(mut b)
+    prof_export.write_table_cap(mut b, table)
+    std.json.end_object(mut b)
 }
 
 // The machine view of a top result.
 pub fn write_top(mut b: std.json.Builder, t: TopResult) {
     std.json.begin_object(mut b)
-    std.json.builder_field_str(mut b, "event", t.event)
-    std.json.builder_key(mut b, "coverage")
-    write_coverage(mut b, t.coverage)
+    write_selection(mut b, t.window, t.coverage)
+    write_scope(mut b, "task_scope", t.task_scope)
+    write_unwind(mut b, t.unwind, t.coverage)
     std.json.builder_key(mut b, "rows")
-    write_total_rows(mut b, t.rows)
+    write_total_rows(mut b, t.rows, t.self_task_scope)
     std.json.builder_field_bool(mut b, "truncated", t.truncated)
     std.json.end_object(mut b)
 }
@@ -3163,7 +3608,7 @@ fn summary_for(
     for c in q.classes {
         let mut rows: List[TotalRow] = list.new()
         if option.is_none(c.unranked) {
-            rows = totals_for(p, c.event, false, false, "*", ctx.apart)?
+            rows = totals_for(p, c.event, false, false, "*", ctx.apart, None)?
         }
         list.truncate(mut rows, lim)
         list.push(mut hotspots, Hotspot(event: clone(c.event), coverage: clone(c), rows: take rows))
@@ -3210,7 +3655,7 @@ fn summary_fields(mut b: std.json.Builder, s: SummaryResult, path: String) {
     std.json.builder_field_object(mut b, "hotspots")
     for h in s.hotspots {
         std.json.builder_key(mut b, h.event)
-        write_total_rows(mut b, h.rows)
+        write_total_rows(mut b, h.rows, [])
     }
     std.json.end_object(mut b)
     std.json.builder_field_object(mut b, "coverage")
