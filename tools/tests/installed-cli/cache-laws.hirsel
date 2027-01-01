@@ -732,6 +732,86 @@ fn traced_ns(doc: std.json.Json, phase: Option[String]) -> u64 {
     total
 }
 
+fn gpu_product(s: cli.Site, name: String, flags: String, origin: String) -> Bytes {
+    let line = "build scene --gpu map.json --store products --json --report-phases -o \(name).spv \(flags)"
+    let ran = cli.run_as(s, "hirsel", line)
+    if ran.status != 0 {
+        fail("\(line) exited \(ran.status)\n\(ran.out)\(ran.err)")
+    }
+    let image = cli.get_bytes(s, "\(name).spv")
+    assert(list.len(image) >= 20 && list.word_le::[u32](image, 0) == 0x07230203)
+    region r {
+        let report = result.unwrap(std.json.parse(r, ran.out))
+        assert(cli.text_at(report, "/result/gpu/origin") == Some(clone(origin)))
+        assert(cli.text_at(report, "/result/sha256") == Some(std.sha256.hex(image)))
+        assert(cli.u64_at(report, "/result/bytes") == Some(list.len(image)))
+        if origin == "cache" {
+            assert(tier(ran.out, "gpu", "disk") == disk(1, 0, None))
+            assert(!string.contains(ran.out, "gpu_backend"))
+        } else if cli.exists(s, "products") {
+            assert(tier(ran.out, "gpu", "disk") == disk(0, 1, Some("absent")))
+        }
+        if origin == "cache" || string.contains(flags, "--no-cache-write") {
+            assert(!string.contains(ran.out, "gpu_publish"))
+        }
+        if string.contains(flags, "--metrics") {
+            let _ = cli.phases_of(s, line, ran.out, "metrics.json")
+            let traced = cli.get(s, "trace.json")
+            let trace = result.unwrap(std.json.parse(r, traced))
+            for phase in ["gpu_capture", "gpu_cache", "gpu_backend", "gpu_publish", "gpu_output"] {
+                if (phase == "gpu_backend" || phase == "gpu_publish") && origin == "cache" {
+                    assert(traced_ns(trace, Some(clone(phase))) == 0)
+                    continue
+                }
+                let row = row_of(report, "/result/phases", phase)
+                let ns = option.unwrap(cli.u64_at(report, "\(row)/ns"))
+                assert(traced_ns(trace, Some(clone(phase))) == ns)
+                let stage = row_of(report, "/result/stages", phase)
+                assert(cli.u64_at(report, "\(stage)/elapsed_ns") == Some(ns))
+            }
+        }
+    }
+    take image
+}
+
+@test
+fn gpu_products_reuse_only_intact_matching_jobs_and_report_the_work(root: Dir, x: Exec) {
+    let s = cli.site(root, x, "gpu-cache")
+    let source = "fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }"
+    let plan =
+        #|{"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["triple.hirsel"]}
+    cli.put(s, "scene/triple.hirsel", source)
+    cli.put(s, "scene/map.json", plan)
+    let read = "--no-cache-write"
+    let measured = "--metrics metrics.json --generate-trace trace.json"
+    let image = gpu_product(s, "readonly", read, "local")
+    cli.absent(s, "products")
+    cli.absent(s, "products.key")
+    cli.absent(s, "products.lock")
+    assert(gpu_product(s, "built", measured, "local") == image)
+    assert(gpu_product(s, "restored", "\(read) \(measured)", "cache") == image)
+
+    let mut packs: List[String] = []
+    result.unwrap(std.dir.glob(s.home, mut packs, "products/packs/g1/*/*.hpack"))
+    assert(list.len(packs) == 1)
+    let mut damaged = cli.get_bytes(s, packs[0])
+    let middle = list.len(damaged) / 2
+    damaged[middle] ^= 1
+    cli.put_bytes(s, packs[0], damaged)
+    assert(gpu_product(s, "ignored", read, "local") == image)
+    assert(cli.get_bytes(s, packs[0]) == damaged)
+    assert(gpu_product(s, "repaired", "", "local") == image)
+    assert(gpu_product(s, "reused", "", "cache") == image)
+
+    cli.put(s, "scene/map.json", cli.replace_all(plan, "[8,", "[16,"))
+    assert(gpu_product(s, "wider", read, "local") != image)
+    cli.put(s, "scene/map.json", plan)
+    cli.put(s, "scene/triple.hirsel", cli.replace_all(source, "3u32", "5u32"))
+    assert(gpu_product(s, "edited", read, "local") != image)
+    cli.put(s, "scene/triple.hirsel", source)
+    assert(gpu_product(s, "original", "", "cache") == image)
+}
+
 @test
 fn a_compile_trace_names_a_reached_limit_and_leaves_the_executable_alone(root: Dir, x: Exec) {
     let s = cli.site(root, x, "traced")

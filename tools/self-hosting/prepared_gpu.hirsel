@@ -1,0 +1,286 @@
+//! Native shader builds share source acquisition, cache, reporting and publication with the
+//! compiler. Only a GPU request reaches the separately pinned shader executable.
+const GPU_MAX_INPUT: u64 = 67108864
+
+fn gpu_paths(member: String, paths: List[String]) -> List[String] {
+    let mut names: List[String] = []
+    for path in paths {
+        list.push(
+            mut names,
+            if member == "." {
+                clone(path)
+            } else {
+                "\(member)/\(path)"
+            },
+        )
+    }
+    take names
+}
+
+fn gpu_sources(
+    d: Dir,
+    mut opened: Option[source_tree.Tree],
+    paths: List[String],
+    pipes: source_tree.Pipes,
+    mut receipt: TreeReceipt,
+) -> Result[List[Bytes], String] {
+    if let Some(mut tree) = opened {
+        let read = source_tree.gather_from(mut tree, paths, pipes)
+        receipt.work = tree.work
+        read?
+    }
+    let mut files: List[Bytes] = []
+    let mut left = GPU_MAX_INPUT
+    for path in paths {
+        let data = match view opened {
+            Some(tree) => {
+                let Some(data) = source_tree.held_file(tree, path)? else {
+                    return Error("missing GPU input: \(path)")
+                }
+                if list.len(data) > left {
+                    return Error("GPU source inputs exceed \(GPU_MAX_INPUT) bytes")
+                }
+                clone(data)
+            },
+            None => self_host.read_regular_bounded(d, path, left)?,
+        }
+        left -= list.len(data)
+        list.push(mut files, take data)
+    }
+    Ok(take files)
+}
+
+fn gpu_capture(
+    d: Dir,
+    member: String,
+    path: String,
+    asked: Option[compiler_flags_core.TreeSource],
+    pipes: source_tree.Pipes,
+    outputs: List[String],
+    mut receipt: TreeReceipt,
+) -> Result[(GpuPlan, Bytes), String] {
+    if !std.path.is_valid(path) || string.starts_with(path, "-") {
+        return Error("--gpu expects a member-relative plan path")
+    }
+    let mut opened: Option[source_tree.Tree] = None
+    if let Some(source) = view asked {
+        let place = tree_place(d, source.code_store)?
+        let limits = source_tree.default_limits()
+        if let Some(id) = source_tree.base_root(place.store, source.base, member, limits) {
+            receipt.base = Some(std.digest.to_hex(id))
+        }
+        opened = Some(source_tree.open(source.root, clone(place.store), limits))
+    }
+    let plans = gpu_paths(member, [clone(path)])
+    let data = gpu_sources(d, mut opened, plans, pipes, mut receipt)?
+    let plan = gpu_plan(data[0])?
+    let names = gpu_paths(member, plan.sources)
+    if option.is_none(view asked) {
+        for dest in outputs {
+            if dest == plans[0] || list.contains(names, dest) {
+                return Error("GPU output would overwrite an input: \(dest)")
+            }
+        }
+    }
+    let files = gpu_sources(d, mut opened, names, pipes, mut receipt)?
+    if let Some(mut tree) = opened {
+        source_tree.settle(mut tree, member)?
+    }
+    Ok((clone(plan), gpu_job(plan, files)?))
+}
+
+fn gpu_request(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    asked: Option[compiler_flags_core.TreeSource],
+    pipes: source_tree.Pipes,
+    path: String,
+    mut receipt: TreeReceipt,
+) -> Result[render.Output, String] {
+    for opt in request.options {
+        let flag = table.option_name(commands[request.command], opt.option)
+        match flag {
+            "--gpu"
+                | "-o"
+                | "--json"
+                | "--release"
+                | "--remote"
+                | "--frozen"
+                | "--locked"
+                | "--store"
+                | "--no-cache-write"
+                | "--local"
+                | "--offline"
+                | "--no-remote-cache"
+                | "--no-cache"
+                | "--source-tree"
+                | "--source-tree-stdio"
+                | "--source-base"
+                | "--report-phases"
+                | "--self-profile"
+                | "--generate-trace"
+                | "--metrics" => {},
+            "--code-store" if option.is_some(view asked) => {},
+            _ => return Error("--gpu cannot be combined with \(flag)"),
+        }
+    }
+    let has = scoped fn(flag: String) -> bool {
+        parse.has_option(commands, request, flag)
+    }
+    let value = scoped fn(flag: String) -> Option[String] {
+        compiler_flags_core.option_value(commands, request, flag)
+    }
+    let remote = has("--remote")
+    if remote && (has("--local") || has("--no-remote-cache")) {
+        return Error("remote GPU builds require the remote build store and cannot run locally")
+    }
+    if remote && (has("--offline") || prepared_run.offline(launcher)) {
+        return Error("remote GPU builds require an online compiler")
+    }
+    if remote && !has("--release") {
+        return Error("build --remote requires --release")
+    }
+    let member = option.unwrap_or(clone(request.positional), ".")
+    if member != "." && !std.path.is_valid(member) {
+        return Error("--gpu requires a relative member directory")
+    }
+    let Some(output) = value("-o") else {
+        return Error("build --gpu requires -o PATH")
+    }
+    let trace = value("--generate-trace")
+    let metrics = value("--metrics")
+    let detailed = option.is_some(view trace) || option.is_some(view metrics)
+    if detailed || has("--report-phases") || has("--self-profile") {
+        let _ = generation_platform.start_trace(detailed)
+    }
+    let start = native.boundary()
+    let mut destinations: List[String] = []
+    for dest in [Some(clone(output)), clone(trace), clone(metrics)] {
+        if let Some(name) = view dest {
+            let rel = self_host.product_output(d, name)?
+            let Some(clean) = compiler_flags_core.normalize_rel(rel) else {
+                return Error("invalid GPU build destination \(name)")
+            }
+            if clean == "." || list.contains(destinations, clean) {
+                return Error("expected distinct GPU build destinations, got \(name)")
+            }
+            list.push(mut destinations, clone(clean))
+        }
+    }
+    let pin = prepared_run.serving_pin("hirsel-gpu")?
+    receipt.toolchain = std.hex.encode(pin)
+    let (plan, take job) = gpu_capture(d, member, path, asked, pipes, destinations, mut receipt)?
+    let captured = native.boundary()
+    let (cache, take hit) = gpu_lookup(d, launcher, commands, request, pin, job)?
+    let looked = native.boundary()
+    let (origin, take image) = match take hit {
+        Some(take data) => ("cache", take data),
+        None => {
+            let data = if remote {
+                remote_gpu(launcher, option.unwrap_or(value("--remote"), ""), job)?
+            } else {
+                prepared_run.run_gpu(launcher, pin, job)?
+            }
+            if list.is_empty(data) {
+                return Error("GPU compilation returned an empty artifact")
+            }
+            (
+                if remote {
+                    "remote"
+                } else {
+                    "local"
+                },
+                take data,
+            )
+        },
+    }
+    let compiled = native.boundary()
+    if origin != "cache" {
+        gpu_store(cache, image)?
+    }
+    let published = native.boundary()
+    let digest = std.sha256.hex(image)
+    self_host.atomic_write_rel(d, destinations[0], image)?
+    let report = compiler_flags_core.Report(
+        phases: has("--report-phases") || has("--self-profile"),
+        profile: has("--self-profile"),
+        frames: false,
+    )
+    let (
+        extra,
+        take notes,
+    ) = gpu_report(
+        d,
+        report,
+        trace,
+        metrics,
+        cache,
+        [start, captured, looked, compiled, published, native.boundary()],
+    )?
+    receipt.output = Some(clone(digest))
+    let mut out = string.new()
+    if has("--json") {
+        let gpu = "{\"stage\":\(std.json.quote(plan.stage)),\"product\":\(std.json.quote(plan.product)),\"entry\":\(std.json.quote(plan.entry)),\"origin\":\"\(origin)\"}"
+        let result = "{\"artifact\":\(std.json.quote(output)),\"sha256\":\"\(digest)\",\"bytes\":\(list.len(image)),\"gpu\":\(gpu)\(extra)}"
+        out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+    }
+    Ok(render.Output(status: 0, out: take out, err: take notes))
+}
+
+pub fn serve_gpu(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    path: String,
+    pipes: source_tree.Pipes,
+) -> render.Output {
+    let json = parse.has_option(commands, request, "--json")
+    let asked = match compiler_flags_core.tree_source(commands, request) {
+        Ok(take tree) => take tree,
+        Error(
+            why,
+        ) => return compiler_flags_core.invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            why,
+        ),
+    }
+    let mut receipt = TreeReceipt(
+        root: match view asked {
+            Some(tree) => std.digest.to_hex(tree.root),
+            None => "",
+        },
+        base: None,
+        work: source_tree.Work(dirs: 0, files: 0, bytes: 0),
+        lock: None,
+        toolchain: std.hex.encode(prepared_run.compiler_digest(launcher)),
+        profile: if parse.has_option(commands, request, "--release") {
+            "release"
+        } else {
+            "dev"
+        },
+        output: None,
+    )
+    let output = match gpu_request(
+        d,
+        launcher,
+        commands,
+        request,
+        asked,
+        pipes,
+        path,
+        mut receipt,
+    ) {
+        Ok(take built) => take built,
+        Error(why) => package_error("build", "execute", 65, why, json),
+    }
+    if json && option.is_some(view asked) {
+        return tree_answer(take output, receipt, Some(clone(path)))
+    }
+    take output
+}

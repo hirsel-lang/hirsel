@@ -24,15 +24,7 @@ Replace displaced builders, duplicate decoding, raw offsets and target rewrites 
 
 ## Implemented command and source profile
 
-Build the optional tool from the source checkout. Inputs must be readable under the directory where the binary runs. The tool concatenates the files in command order, inserting a newline after each one. The diagnostic byte offset is relative to that combined source.
-
-```sh
-make -sf tools/hirsel-gpu/Makefile build
-make -sf tools/hirsel-gpu/Makefile test
-export PATH="$PWD/target/hirsel-gpu:$PATH"
-```
-
-This stages a separate workspace under `target/hirsel-gpu` using the checkout’s compiler sources, tracked locks and the vendored shader archive. Pass `HIRSEL=/path/to/hirsel` to choose a kit and `FLAGS=--remote` for a remote build. Keep the tool outside the compiler workspace. Resolving a workspace reads even an unused member’s manifest. The [process benchmark](../../tools/hirsel-gpu/bench/README.md) compares both ordinary CPU builds and explicit shader requests.
+Use `hirsel build MEMBER --gpu PLAN -o OUTPUT`. The member is a directory relative to the invocation, defaulting to the current directory. The plan and its ordered source paths are relative to the member. Outputs are relative to the invocation. This request compiles only the declared sources and requires no package, lock, host grants, graphics driver or device. A shader file can also belong to a host package. The compiler joins the files in order with a newline after each. Keep declarations in one module and use source-relative diagnostics to locate errors.
 
 A map takes an ordinary function with a leading unsigned index and a single u32 result. For example, save this in `triple.hirsel`. A CPU program can also call this definition directly.
 
@@ -42,15 +34,39 @@ pub fn triple(i: u32) -> u32 {
 }
 ```
 
-```sh
-hirsel-gpu spirv map triple 8 triple.hirsel > triple.spv
-hirsel-gpu bindings map triple 8 triple.hirsel > arguments.hirsel
-hirsel-gpu wgsl map triple 8 triple.hirsel > triple.wgsl
+Save the plan as `triple.gpu.json` next to the function.
+
+```json
+{"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["triple.hirsel"]}
 ```
+
+```sh
+hirsel build . --gpu triple.gpu.json -o triple.spv --json --report-phases --metrics first.json
+hirsel build . --gpu triple.gpu.json -o copy.spv --metrics second.json
+hirsel prof builds first.json second.json
+```
+
+Change `product` to `bindings` for the host argument records or `wgsl` for WebGPU. A graphics pair uses a fragment entry instead of a workgroup.
+
+```json
+{"product":"web","stage":"graphics","entry":"vs_main","fragment":"fs_main","sources":["post.hirsel"]}
+```
+
+### Source, cache and profiling
+
+A Codebase client passes the member and plan to the same build command. For example, `codebase build data demo --member shaders --gpu triple.gpu.json -o triple.spv --json` reads the plan and all named files from one pinned edition. It never consults a local file to supply a missing source. The compiler reports the plan in `source_tree.gpu`, the shader compiler identity, the source root, file demand, a null lock and the output digest. A missing file or invalid job cannot produce a successful receipt.
+
+The disk tier named `gpu` uses the ordinary build store. Its key covers the pinned GPU program, typed plan, source paths in order and exact bytes. JSON spacing, checkout location, profiling options and output paths do not change the result. The host profile does not select different shader math. Use `--store DIR` to select a store and `--no-cache-write` for read-only reuse. An intact hit skips both the shader program and any remote call. Cache entries hold emitted bytes. Runtime pipelines stay with their device.
+
+Use `--release --remote` with a matching client and build pool. A miss sends the captured job with both compiler identities. The driver validates the reply against the request digest. A missing client, incompatible pool or invalid reply fails the request. There is no implicit local retry. Compiling a shader on a remote CPU does not execute it on a GPU.
+
+The build response includes `result.artifact`, `sha256`, `bytes` and `result.gpu` with stage, product, entry and origin (`local`, `remote` or `cache`). `--report-phases`, `--self-profile`, `--metrics` and `--generate-trace` use the [build profiling tools](profiling.md). Read `gpu_capture`, `gpu_cache`, `gpu_backend`, `gpu_publish` and `gpu_output` as elapsed compiler work. Backend time includes transport on a remote miss. Skipped backend and publication phases are absent. Time dispatch, completion and readback separately on the device.
+
+### Entry points and resources
 
 The map adds `map_output` and `map_count` after the ordinary parameters. Each invocation with global x less than the count evaluates the body and stores exactly one word at x. The tail does no reads. Dispatch in x only. Pass the output capacity in bytes to `groups_triple(args, capacity)`, reject `None` and skip a zero result. Validate the returned group count against the device before dispatch. One group has eight invocations in this example. Additional parameters can supply read-only buffers and scalar values. A map cannot supply extra writable buffers or atomic targets.
 
-The remaining entry forms are `vertex NAME`, `fragment NAME`, `graphics VERTEX FRAGMENT` and `compute NAME X Y Z`. Vertex takes a u32 vertex ID and returns a `gpu.F4` position. Use `gpu.uv_out` for smooth location zero. Fragment takes a `gpu.F2` at that location and returns a `gpu.F4` color. Compute takes global x as a u32 and returns unit. The compiler checks both graphics entries in the same scene and links them before writing the combined product. Only concrete, supported callees reachable from the selected root enter the shader. The source of the available vector, sampling, buffer and collective declarations is [intrinsics.hirsel](../../tools/hirsel-gpu/program/intrinsics.hirsel).
+The other stages are `vertex`, `fragment`, `graphics` and `compute`. Only `graphics` takes the extra `fragment` name. Only `compute` and `map` require `workgroup`, an array of three positive u32 dimensions. Map fixes y and z at one. Vertex takes a u32 vertex ID and returns a `gpu.F4` position. Use `gpu.uv_out` for smooth location zero. Fragment takes a `gpu.F2` at that location and returns a `gpu.F4` color. Compute takes global x as a u32 and returns unit. The compiler checks both graphics entries in the same scene and links them before writing the combined product. Only concrete, supported callees reachable from the selected root enter the shader. The source of the available vector, sampling, buffer and collective declarations is [intrinsics.hirsel](../../tools/hirsel-gpu/program/intrinsics.hirsel).
 
 | Product | Result |
 | --- | --- |
@@ -70,7 +86,7 @@ The source profile accepts unlabeled `while`, `break` and `continue`. Ensure pro
 
 The native graphics library accepts a validated artifact for dynamic compute and a precompiled module plus generated geometry for offline compute. Frame graphs can derive accesses from the artifact and command words. Retirement needs the actual completion token. The Metal backend currently uses conservative limits. Native compute replacement checks layout compatibility and returns the previous pipeline for retirement. Failed compilation or incompatible bindings preserve the active pipeline. The WebGPU adapter’s `createDirectPipeline` takes separate modules and an explicit binding layout. Select storage or immediate data before compilation. A linked graphics request produces `assets`, `bindings` or `msl`. Request raw SPIR-V or WGSL per stage. Bindings use the checked layout without emitting native code. A single-target request only generates the requested target.
 
-For a browser build, `hirsel-gpu web graphics vs_main fs_main post.hirsel` reads and checks the scene once. The result has `vertex` and `fragment` objects. Each contains the `entry` name, WGSL `source` and a `fields` array of `[name, type]` pairs in word order. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules when the stages declare overlapping globals. Check the field types and order against the host before packaging an asset. General source-level tiled writes and automatic compiler offload are outside this profile.
+For a browser build, the graphics plan above reads and checks the scene once. The result has `vertex` and `fragment` objects. Each contains the `entry` name, WGSL `source` and a `fields` array of `[name, type]` pairs in word order. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules when the stages declare overlapping globals. Check the field types and order against the host before packaging an asset. General source-level tiled writes and automatic compiler offload are outside this profile.
 
 ## Example of GPU-assisted source indexing
 
@@ -106,8 +122,11 @@ pub fn line_masks(block: u32, source_words: gpu.Read) -> u32 {
 ```
 
 ```sh
-hirsel-gpu bindings map line_masks 64 line_masks.hirsel > line_arguments.hirsel
-hirsel-gpu spirv map line_masks 64 line_masks.hirsel > lines.spv
+for product in bindings spirv; do
+  printf '{"product":"%s","stage":"map","entry":"line_masks","workgroup":[64,1,1],"sources":["line_masks.hirsel"]}\n' "$product" > "$product.gpu.json"
+done
+hirsel build --gpu bindings.gpu.json -o line_arguments.hirsel
+hirsel build --gpu spirv.gpu.json -o lines.spv
 ```
 
 Compare ordered offsets against a byte scan, including CRLF, embedded zeros, malformed UTF-8, block boundaries, partial workgroups and an untouched output canary. This produces a line index only. It does not tokenize source or change compilation.

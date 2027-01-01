@@ -2174,6 +2174,13 @@ with the build's `result.native.plan` ([native selection](programs.md#prog-10-co
 
 ## Native build options
 
+`hirsel build MEMBER --gpu PLAN -o FILE` compiles the ordered Hirsel sources in a
+[GPU plan](gpu.md#implemented-command-and-source-profile). The plan selects a
+stage, entry and product such as SPIR-V, MSL, WGSL or host bindings. The same
+request works with a Codebase source tree, the build store, phase reports,
+metrics, tracing and a matching remote builder. With `--json`, read
+`result.gpu.origin` for the source of the bytes and `result.sha256` for their digest.
+
 There is no option
 to choose a code generator, C compiler, sysroot, emulator or embedded line table.
 Cross-build with `build`. Local `run` requires the host target.

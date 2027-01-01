@@ -1,0 +1,190 @@
+//! The driver captures each member-relative source once. Both ends validate the same plan.
+
+pub type GpuPlan: codec + key {
+    product: String,
+    stage: String,
+    entry: String,
+    fragment: String,
+    workgroup: Inline[u32, 3],
+    sources: List[String]
+}
+
+const GPU_JOB_HEADER: String = "hirsel.gpu.job.v1\n"
+
+fn gpu_validate_plan(plan: GpuPlan) -> Result[(), String] {
+    let pair = plan.stage == "graphics"
+    let compute = plan.stage == "compute" || plan.stage == "map"
+    if !pair && !compute && plan.stage != "vertex" && plan.stage != "fragment" {
+        return Error("unsupported GPU stage `\(plan.stage)`")
+    }
+    if string.trim(plan.entry) == "" {
+        return Error("GPU entry must be nonempty")
+    }
+    if pair {
+        if string.trim(plan.fragment) == "" || plan.entry == plan.fragment {
+            return Error("graphics requires distinct nonempty vertex and fragment entries")
+        }
+    } else if plan.fragment != "" {
+        return Error("only graphics accepts a fragment entry")
+    }
+    match plan.product {
+        "assets" | "bindings" | "msl" => {},
+        "spirv" | "wgsl" | "wgsl-immediate" => if pair {
+            return Error("\(plan.product) requires a single shader stage")
+        },
+        "web" | "web-immediate" => if !pair {
+            return Error("\(plan.product) requires a graphics pair")
+        },
+        _ => return Error("unsupported GPU product \(plan.product)"),
+    }
+    let size = plan.workgroup
+    if compute {
+        if size[0] == 0 || size[1] == 0 || size[2] == 0 {
+            return Error("workgroup dimensions must be positive")
+        }
+        if size[0] > 0xffffffffu32 / size[1] / size[2] {
+            return Error("workgroup size exceeds u32")
+        }
+        if plan.stage == "map" && (size[1] != 1 || size[2] != 1) {
+            return Error("map requires a one-dimensional workgroup [x, 1, 1]")
+        }
+    } else if size != [0, 0, 0] {
+        return Error("only compute and map accept a workgroup")
+    }
+    if list.is_empty(plan.sources) {
+        return Error("GPU sources must be a nonempty array")
+    }
+    let mut seen: Map[String, bool] = map.new()
+    for path in plan.sources {
+        if !std.path.is_valid(path) || string.contains(path, "\\") || string.contains(path, ":") {
+            return Error("expected a member-relative GPU source path, found \(path)")
+        }
+        if map.contains(seen, path) {
+            return Error("duplicate GPU source \(path)")
+        }
+        map.insert(mut seen, clone(path), true)
+    }
+    Ok(())
+}
+
+fn gpu_workgroup(doc: std.json.Json) -> Result[Inline[u32, 3], String] {
+    let shape = "GPU workgroup must be an array of three positive u32 dimensions"
+    let Ok(std.json.Arr(items)) = std.json.array_field(doc, "workgroup") else {
+        return Error(take shape)
+    }
+    if seq.len(items) != 3 {
+        return Error(take shape)
+    }
+    let mut size: Inline[u32, 3] = [0, 0, 0]
+    let mut i = 0u64
+    for item in items {
+        let Some(n) = std.json.as_u64(item) else {
+            return Error(take shape)
+        }
+        let Some(axis) = int.try_narrow::[u64, u32](n) else {
+            return Error(take shape)
+        }
+        size[i] = axis
+        i += 1
+    }
+    Ok(size)
+}
+
+pub fn gpu_plan(data: Bytes) -> Result[GpuPlan, String] {
+    let Some(raw) = string.view_utf8(data) else {
+        return Error("GPU plan must be UTF-8")
+    }
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid GPU plan JSON"
+        let std.json.Obj(fields) = doc else {
+            return Error("GPU plan must be a JSON object")
+        }
+        let stage = std.json.text_field(doc, "stage") ?=> |_| "GPU plan requires a stage string"
+        let mut seen: Map[String, bool] = map.new()
+        for field in fields {
+            let key = text.as_string(field.key)
+            let known = match key {
+                "entry" | "stage" | "product" | "sources" => true,
+                "fragment" => stage == "graphics",
+                "workgroup" => stage == "map" || stage == "compute",
+                _ => false,
+            }
+            if !known {
+                return Error("unexpected GPU plan field \(key) for stage \(stage)")
+            }
+            if map.contains(seen, key) {
+                return Error("duplicate GPU plan field \(key)")
+            }
+            map.insert(mut seen, clone(key), true)
+        }
+        let product = std.json.text_field(doc, "product")
+            ?=> |_| "GPU plan requires a product string"
+        let entry = std.json.text_field(doc, "entry") ?=> |_| "GPU plan requires an entry string"
+        let fragment = if stage == "graphics" {
+            std.json.text_field(doc, "fragment") ?=> |_| "graphics requires a fragment string"
+        } else {
+            ""
+        }
+        let workgroup = if stage == "compute" || stage == "map" {
+            gpu_workgroup(doc)?
+        } else {
+            [0u32, 0u32, 0u32]
+        }
+        let Ok(std.json.Arr(paths)) = std.json.array_field(doc, "sources") else {
+            return Error("GPU plan requires a sources array")
+        }
+        let mut sources: List[String] = []
+        for path in paths {
+            let Some(name) = std.json.as_text(path) else {
+                return Error("GPU sources must be strings")
+            }
+            list.push(mut sources, clone(name))
+        }
+        let plan = GpuPlan(
+            product: take product,
+            stage: take stage,
+            entry: take entry,
+            fragment: take fragment,
+            workgroup,
+            sources: take sources,
+        )
+        gpu_validate_plan(plan)?
+        Ok(take plan)
+    }
+}
+
+fn gpu_validate_files(plan: GpuPlan, files: List[Bytes]) -> Result[(), String] {
+    gpu_validate_plan(plan)?
+    if list.len(plan.sources) != list.len(files) {
+        return Error("GPU source names and files must have the same length")
+    }
+    for i in 0u64 .. list.len(files) {
+        if option.is_none(string.view_utf8(files[i])) {
+            return Error("\(plan.sources[i]): expected UTF-8 Hirsel source")
+        }
+    }
+    Ok(())
+}
+
+pub fn gpu_job(plan: GpuPlan, files: List[Bytes]) -> Result[Bytes, String] {
+    gpu_validate_files(plan, files)?
+    let header: std.codec.Codec[GpuPlan] = std.codec.of()
+    let contents: std.codec.Codec[List[Bytes]] = std.codec.of()
+    let mut data = clone(string.as_bytes(GPU_JOB_HEADER))
+    std.codec.encode(header, mut data, plan) ?=> |_| "GPU plan is too large to encode"
+    std.codec.encode(contents, mut data, files) ?=> |_| "GPU sources are too large to encode"
+    Ok(take data)
+}
+
+pub fn read_gpu_job(data: Bytes) -> Result[(GpuPlan, List[Bytes]), String] {
+    if !list.starts_with(data, string.as_bytes(GPU_JOB_HEADER)) {
+        return Error("invalid GPU job header")
+    }
+    let header: std.codec.Codec[GpuPlan] = std.codec.of()
+    let contents: std.codec.Codec[List[Bytes]] = std.codec.of()
+    let mut pos = string.byte_len(GPU_JOB_HEADER)
+    let plan = std.codec.take_with(data, mut pos, header) ?=> |_| "invalid GPU job plan"
+    let files = std.codec.decode_at(contents, data, pos) ?=> |_| "invalid GPU job sources"
+    gpu_validate_files(plan, files)?
+    Ok((take plan, take files))
+}

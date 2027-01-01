@@ -1,5 +1,11 @@
 # Compiler process benchmark
 
+For application builds, use [hirsel build --gpu](../../../docs/spec/gpu.md) and
+compare saved `--metrics` files with `hirsel prof builds`. The process benchmark
+below deliberately measures the isolated backend, including startup, without
+the launcher's cache lookup. Run `make -sf tools/hirsel-gpu/Makefile build` at
+the repository root to obtain `target/hirsel-gpu/hirsel-gpu` for this benchmark.
+
 Build from this standalone directory with a release kit. The runner needs `HostExec` to invoke the two compilers. Use trusted executable paths and source trees.
 
 ```sh

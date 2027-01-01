@@ -12,6 +12,7 @@ build: stage
 stage:
 	mkdir -p $(OUT)
 	cp -R $(GPU)/hirsel.hdata $(wildcard $(GPU)/hirsel*.lock) $(GPU)/program $(addprefix compiler/,$(COMPILER_MEMBERS)) $(OUT)/
+	cp tools/self-hosting/prepared_gpu_plan.hirsel $(OUT)/program/
 
 test: stage
 	$(HIRSEL) test $(OUT)/program --frozen --package-store $(STORE) $(FLAGS)

@@ -13,6 +13,32 @@ dedicated to that domain. Anyone allowed to read its main namespace can read
 the compiled code and debug information. A token distinguishes attempts within
 the domain and provides no isolation between readers of the same Depot.
 
+## Shader jobs on a Compute pool
+
+Run a [shader plan](spec/gpu.md) with the same build principal and pool
+selection as a native batch.
+
+```sh
+hirsel build shaders --gpu triple.gpu.json --release --remote -o triple.spv --json
+```
+
+An intact local GPU cache hit skips transport. On a miss the driver sends the
+captured plan and files, driver identity and exact installed shader program
+digest. The worker profile in `tools/hirsel-gpu/worker` links the same pure
+job compiler used by `hirsel-gpu --job`. It uses the build worker’s existing
+grants. Compiling a shader requires no GPU device.
+
+Use one generation with a GPU-aware remote client, Build worker, Compute
+worker and build publisher. The publisher signs the result in
+`gpu-build-cache/v1` under the hash of the entire request. A compiler
+diagnostic is distinguishable from an artifact. The driver checks the
+request hash and exact output length before writing anything.
+
+The pool binds the x86-64 Linux shader image. A different host image, even
+from the same source revision, has a different pin. A foreign pin or an
+older pool that accepts only native partitions fails the remote request.
+To build locally in that case, omit `--remote`.
+
 ## Install
 
 The build runner reuses the test runner's installer, HTTPS supervisor, tokens,

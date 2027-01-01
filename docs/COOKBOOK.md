@@ -1149,6 +1149,21 @@ fn simd_and_step_budget() -> Result[(), ()] {
 }
 ```
 
+### Compile the same function for a GPU
+
+A CPU helper such as `fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }`
+can also implement one element of a compute map. Save it in `triple.hirsel`
+and put this plan beside it in `map.json`.
+
+```json
+{"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["triple.hirsel"]}
+```
+
+Run `hirsel build . --gpu map.json -o triple.spv --report-phases`.
+The generated shader skips lanes outside the requested count. Select
+`bindings` to generate the [host packer and dispatch guard](spec/gpu.md).
+A normal CPU build needs no GPU configuration.
+
 ### Find the hot spot
 
 `prof run` builds the package and samples it into a `.hprof` file. Put grants

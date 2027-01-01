@@ -1,0 +1,159 @@
+type GpuPublication {
+    store: self_host.BuildCache,
+    named: bool,
+    scope: Bytes,
+    key: Bytes,
+}
+
+type GpuCache {
+    publish: Option[GpuPublication],
+    tier: build_report.Tier,
+}
+
+fn gpu_unasked(reason: String) -> (GpuCache, Option[Bytes]) {
+    let tier = build_report.unasked("gpu", "disk", reason)
+    (GpuCache(publish: None, tier: take tier), None)
+}
+
+fn gpu_lookup(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    pin: Bytes,
+    job: Bytes,
+) -> Result[(GpuCache, Option[Bytes]), String] {
+    if parse.has_option(commands, request, "--no-cache") {
+        return Ok(gpu_unasked("disabled"))
+    }
+    let write = !parse.has_option(commands, request, "--no-cache-write")
+    let path = compiler_flags_core.request_store(commands, request)?
+    let named = path != None
+    let opened = if let Some(given) = view path {
+        if write {
+            Some(prepared_run.request_store(launcher, given)?)
+        } else {
+            prepared_run.discovery_store(launcher, given, false)?
+        }
+    } else {
+        let wanted = if write {
+            prepared_run.SaveResults
+        } else {
+            prepared_run.ReadSaved
+        }
+        match prepared_run.build_store(d, launcher, wanted) {
+            StoreOpened(take store) => Some(take store),
+            StoreForeign(take why) => return Error(take why),
+            StoreAbsent | StoreUnavailable(_) => None,
+        }
+    }
+    let Some(take store) = take opened else {
+        return Ok(gpu_unasked("unavailable"))
+    }
+    let Some(digest) = prepared_run.gpu_job_digest(pin, job) else {
+        return Error("missing GPU compiler digest")
+    }
+    let scope = self_host.content_scope("gpu.product.v1")
+    let key = self_host.content_item_key(scope, digest)
+    let found = if write {
+        self_host.cache_lookup(store, scope, key)
+    } else {
+        self_host.cache_lookup_quiet(store, scope, key)
+    }
+    match take found {
+        Ok(Some((take image, _))) => {
+            if !list.is_empty(image) {
+                let tier = build_report.disk("gpu", 1, 0, "")
+                return Ok((GpuCache(publish: None, tier: take tier), Some(take image)))
+            }
+        },
+        Ok(None) => (),
+        Error(take why) => {
+            if named {
+                return Error(take why)
+            }
+            return Ok(gpu_unasked("unavailable"))
+        },
+    }
+    let publish = if write {
+        Some(GpuPublication(store: take store, named, scope: take scope, key: take key))
+    } else {
+        None
+    }
+    let tier = build_report.disk("gpu", 0, 1, "absent")
+    Ok((GpuCache(publish: take publish, tier: take tier), None))
+}
+
+fn gpu_store(cache: GpuCache, product: Bytes) -> Result[(), String] {
+    let Some(slot) = view cache.publish else {
+        return Ok(())
+    }
+    if list.is_empty(product) {
+        return Error("empty GPU product")
+    }
+    if let Error(
+        take why,
+    ) = self_host.cache_store(slot.store, slot.scope, slot.key, product) && slot.named {
+        return Error(take why)
+    }
+    Ok(())
+}
+
+fn gpu_report(
+    d: Dir,
+    report: compiler_flags_core.Report,
+    trace: Option[String],
+    metrics: Option[String],
+    cache: GpuCache,
+    times: Inline[u64, 6],
+) -> Result[(String, String), String] {
+    if !report.phases && !report.profile && trace == None && metrics == None {
+        return Ok(("", ""))
+    }
+    let mut counts = driver_call.unit_counts([], "gpu")
+    counts.started = times[0]
+    list.push(mut counts.cache, clone(cache.tier))
+    let mut at = times[0]
+    for (
+        name,
+        end,
+    ) in [
+        ("gpu_capture", times[1]),
+        ("gpu_cache", times[2]),
+        ("gpu_backend", times[3]),
+        ("gpu_publish", times[4]),
+        ("gpu_output", times[5]),
+    ] {
+        if name == "gpu_backend" && cache.tier.hits == Some(1) {
+            continue
+        }
+        if name == "gpu_publish" && option.is_none(view cache.publish) {
+            continue
+        }
+        if end < at {
+            return Error("GPU build clock went backwards")
+        }
+        list.push(mut counts.phases, (clone(name), end - at))
+        at = end
+    }
+    counts
+        .stages = compile_stats.stage_rows(
+        counts.started,
+        counts.phases,
+        compile_stats.no_check_stats(),
+        [],
+    )
+    let made = driver_call.reported(
+        d,
+        report,
+        trace,
+        metrics,
+        0,
+        driver_call.Accepted(take counts, []),
+    )?
+    let driver_call.Accepted(measured, _) = view made else {
+        return Error("missing GPU build report")
+    }
+    let (_, phases, work) = driver_call.report_json(measured, report)
+    Ok(("\(phases)\(work)", driver_call.report_text(measured, report)))
+}
