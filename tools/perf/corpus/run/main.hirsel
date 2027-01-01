@@ -1,0 +1,306 @@
+type Job {
+    root: Dir,
+    shell: HostExec,
+    dir: String,
+    out: String,
+    core: String
+}
+
+fn path(s: String) -> Result[String, String] {
+    let Some(rest) = string.strip_prefix(s, "/") else {
+        return Error("use an absolute path for \(s)")
+    }
+    Ok(string.from(rest))
+}
+
+fn read(d: Dir, file: String) -> Result[String, String] {
+    let mut s = ""
+    std.file.read_string(d, mut s, path(file)?) ?=> |_| "cannot read \(file)"
+    Ok(take s)
+}
+
+fn write(j: Job, name: String, data: String) -> Result[(), String] {
+    std.file.write(j.root, path("\(j.out)/\(name)")?, string.as_bytes(data))
+        ?=> |_| "cannot write \(name)"
+    Ok(())
+}
+
+fn execute(j: Job, log: String, words: List[String]) -> Result[String, String] {
+    let file = "\(j.out)/\(log)"
+    let mut argv: List[Bytes] = [clone(string.as_bytes(file))]
+    for word in words {
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let cmd = HostCommand(
+        args: take argv,
+        inherit_env: true,
+        set: [("LC_ALL", b"C")],
+        remove: [],
+        cwd: clone(j.dir),
+        stdin: Null,
+        stdout: Null,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let Spawned(
+        take child,
+        _,
+        _,
+        _,
+    ) = exec.host_shell(j.shell, "exec \"$@\" >\"$0\"", cmd) ?=> |_| "cannot launch \(words[0])"
+    let mut p = take child
+    match exec.wait(mut p, Never) {
+        Ok(Exited(0)) => read(j.root, file),
+        Ok(Exited(n)) => Error("\(words[0]) exited \(n) (\(file))"),
+        Ok(Signalled(n)) => Error("\(words[0]) received signal \(n) (\(file))"),
+        Error(_) => Error("cannot wait for \(words[0])"),
+    }
+}
+
+fn fields(line: String) -> List[String] {
+    let mut cells: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(line, at, "\t") {
+        at = next
+        list.push(mut cells, string.from(part))
+    }
+    take cells
+}
+
+fn number(s: String) -> Result[u64, String] {
+    let n: u64 = int.parse(s) ?=> |_| "invalid number: \(s)"
+    Ok(n)
+}
+
+fn catalog(s: String) -> Result[Map[String, String], String] {
+    let mut names: Map[String, String] = map.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(s, at) {
+        at = next
+        let f = fields(line)
+        if list.len(f) != 2 || f[0] == "" || number(f[1])? == 0 || map.contains(names, f[0]) {
+            return Error("invalid or duplicate list row: \(line)")
+        }
+        map.put(mut names, clone(f[0]), clone(f[1]))
+    }
+    if map.len(names) == 0 {
+        return Error("empty list")
+    }
+    Ok(take names)
+}
+
+fn ledger(s: String, names: Map[String, String]) -> Result[(), String] {
+    let mut seen: Map[String, bool] = map.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(s, at) {
+        let first = at == 0
+        at = next
+        if first && line == "source\trevision\tpath\titem\toutcome\tkernel\tshape\tnote" {
+            continue
+        }
+        let f = fields(line)
+        if list.len(f) != 8 || f[3] == "" {
+            return Error("bad ledger row: \(line)")
+        }
+        let key = "\(f[0])\t\(f[1])\t\(f[2])\t\(f[3])"
+        if map.contains(seen, key) {
+            return Error("duplicate item: \(key)")
+        }
+        map.put(mut seen, take key, true)
+        let required = f[4] == "ported" || f[4] == "same"
+        if !required && f[4] != "inapplicable" && f[4] != "blocked" {
+            return Error("unknown outcome: \(f[4])")
+        }
+        if (required || (f[5] != "-" && f[5] != "")) && !map.contains(names, f[5]) {
+            return Error("unknown kernel for \(f[3]): \(f[5])")
+        }
+    }
+    if map.len(seen) == 0 {
+        return Error("empty ledger")
+    }
+    Ok(())
+}
+
+type Row {
+    ratio: f64,
+    line: String,
+    valid: bool
+}
+
+fn measure(
+    j: Job,
+    name: String,
+    rounds: String,
+    why: String,
+    mut raw: String,
+) -> Result[Row, String] {
+    let mut best = [0u64, 0u64]
+    let mut digest = ""
+    let mut valid = true
+    let bins = ["hi", "peer"]
+    for _ in 0u64 .. 3 {
+        for i in 0u64 .. 2 {
+            let text = execute(
+                j,
+                "sample",
+                ["taskset", "-c", clone(j.core), "\(j.out)/\(bins[i])", clone(rounds), clone(name)],
+            )?
+            let f = fields(string.trim(text))
+            if list.len(f) != 3 || f[0] != name || f[2] == "" || string.contains(f[2], "\n") {
+                return Error("invalid sample for \(name): \(text)")
+            }
+            let ps = number(f[1])?
+            if ps == 0 {
+                return Error("zero time for \(name)")
+            }
+            if best[i] == 0 || ps < best[i] {
+                best[i] = ps
+            }
+            if digest == "" {
+                digest = clone(f[2])
+            }
+            if f[2] != digest {
+                valid = false
+            }
+            string.push(mut raw, "\(bins[i])\t\(name)\t\(ps)\t\(f[2])\n")
+        }
+    }
+    let ratio: f64 = float.from_int(best[0]) / float.from_int(best[1])
+    let mut shown = ""
+    if valid {
+        std.float.push_fixed64(mut shown, ratio, 4)
+    } else {
+        shown = "-"
+    }
+    Ok(Row(
+        ratio: if valid {
+            ratio
+        } else {
+            -1.0
+        },
+        valid: valid,
+        line: "\(name)\t\(best[0])\t\(best[1])\t\(shown)\t\(valid)\t\(why)\t-\n",
+    ))
+}
+
+fn faster_last(a: Row, b: Row) -> Order {
+    order.compare(order.key_f64(b.ratio), order.key_f64(a.ratio))
+}
+
+fn shard(j: Job, kit: String, rustc: String) -> Result[bool, String] {
+    let _ = std.dir.create_dir_all(j.root, path(j.out)?) ?=> |_| "cannot create \(j.out)"
+    let _ = execute(
+        j,
+        "build.log",
+        [
+            clone(kit),
+            "build",
+            ".",
+            "--release",
+            "--target-cpu",
+            "x86-64-v3",
+            "--report-frames",
+            "-o", "\(j.out)/hi",
+        ],
+    )?
+    let _ = execute(
+        j,
+        "rust.log",
+        [
+            clone(rustc),
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "lto=fat",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "target-cpu=x86-64-v3",
+            "peer.rs",
+            "-o", "\(j.out)/peer",
+        ],
+    )?
+    let names = catalog(execute(j, "hi.list", ["\(j.out)/hi", "list"])?)?
+    let peer = catalog(execute(j, "peer.list", ["\(j.out)/peer", "list"])?)?
+    if map.len(names) != map.len(peer) {
+        return Error("different list sizes")
+    }
+    for (name, rounds) in names {
+        if map.get(peer, name) != Some(rounds) {
+            return Error("list mismatch for \(name)")
+        }
+    }
+    ledger(read(j.root, "\(j.dir)/ledger.tsv")?, names)?
+    let reasons = remarks(j)?
+    let mut rows: List[Row] = []
+    let mut raw = ""
+    for (name, rounds) in names {
+        let why = match map.get(reasons, name) {
+            Some(s) => clone(s),
+            None => "-"
+        }
+        list.push(mut rows, measure(j, name, rounds, why, mut raw)?)
+    }
+    write(j, "raw.tsv", raw)?
+    list.sort_stable(mut rows, faster_last)
+    let mut table = "kernel\thirsel_ps\trust_ps\tratio\tdigest_ok\treason\tcause\n"
+    let mut ok = true
+    for row in rows {
+        if !row.valid {
+            ok = false
+        }
+        string.push(mut table, row.line)
+    }
+    write(j, "ranked.tsv", table)?
+    Ok(ok)
+}
+
+fn run(root: Dir, shell: HostExec, out: Stdout, a: List[String]) -> Result[(), String] {
+    if list.len(a) < 5 {
+        return Error("usage: run HIRSEL RUSTC CORE OUT SHARD... (absolute paths)")
+    }
+    let _ = number(a[2])?
+    let mut ok = true
+    for i in 4u64 .. list.len(a) {
+        let _ = path(a[i])?
+        let mut name = ""
+        let mut at = 0u64
+        while let Some((piece, next)) = string.next_split(a[i], at, "/") {
+            at = next
+            if piece != "" {
+                name = string.from(piece)
+            }
+        }
+        let j = Job(
+            root: root,
+            shell: shell,
+            dir: clone(a[i]),
+            out: "\(a[3])/\(name)",
+            core: clone(a[2]),
+        )
+        if !shard(j, a[0], a[1])? {
+            ok = false
+        }
+        stdout.write(out, "\(j.out)/ranked.tsv\n") ?=> |_| "stdout failed"
+    }
+    if !ok {
+        return Error("digests differ, see raw.tsv")
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, root: Dir, shell: HostExec, out: Stdout, err: Stderr) -> Result[(), Exit] {
+    let mut a: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut a, string.from(option.unwrap(args.get(argv, i))))
+    }
+    match run(root, shell, out, a) {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            let _ = stderr.write(err, "corpus: \(e)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}
