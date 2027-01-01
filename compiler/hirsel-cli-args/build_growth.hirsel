@@ -23,6 +23,13 @@ pub type Stage {
 
 pub type Hit: key = NoHit | Executable | SavedCheck | UnknownHit
 
+// The resident call includes compiler stages. Planning overlaps the client's wait.
+pub type RequestTimes {
+    intervals: List[(String, u64)],
+    // Time on the resident and whether it recorded fresh inputs.
+    plan: Option[(u64, bool)],
+}
+
 /// `None` is a number the build did not report, never 0.
 pub type Build {
     // The program of an App, by its key, and `None` when the response is of one executable.
@@ -41,6 +48,9 @@ pub type Build {
     passes: List[(String, Option[u64], Option[u64])],
     // Phases, then the work summed over workers inside them as `work NAME`.
     phases: List[(String, u64)],
+    request: RequestTimes,
+    // Disk lookups for the lowering inputs, independent of the member cache.
+    reads: List[(String, String)],
     stages: Map[(String, String), Stage],
     losses: List[(String, u64)],
     metrics: bool,
@@ -60,27 +70,57 @@ fn count(doc: std.json.Json, path: String) -> Result[Option[u64], String] {
     Ok(Some(n))
 }
 
+fn timed(row: std.json.Json, kind: String) -> Result[(String, u64), String] {
+    let name = std.json.text_field(row, "name") ?=> |_| "\(kind) has no name"
+    let Some(ns) = count(row, "/ns")? else {
+        return Error("\(name) has no time")
+    }
+    Ok((take name, ns))
+}
+
 fn push_timed(
     mut out: List[(String, u64)],
     rows: std.json.Json,
     prefix: String,
 ) -> Result[(), String] {
     for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0) {
-        let Some(item) = std.json.array_get(rows, i) else {
-            break
-        }
-        let Some(label) = std.json.field(item, "name") else {
-            return Error("a phase has no name")
-        }
-        let Some(name) = std.json.as_text(label) else {
-            return Error("a phase has no name")
-        }
-        let Some(ns) = count(item, "/ns")? else {
-            return Error("\(name) has no time")
-        }
+        let row = option.unwrap(std.json.array_get(rows, i))
+        let (take name, ns) = timed(row, "a phase")?
         list.push(mut out, ("\(prefix)\(name)", ns))
     }
     Ok(())
+}
+
+fn read_request(doc: std.json.Json) -> Result[RequestTimes, String] {
+    let mut out = RequestTimes(intervals: [], plan: None)
+    let Some(rows) = std.json.field(doc, "resident_request") else {
+        return Ok(take out)
+    }
+    let Some(n) = std.json.array_len(rows) else {
+        return Error("resident_request must be an array")
+    }
+    for i in 0u64 .. n {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        let (take name, ns) = timed(row, "a request interval")?
+        for (prev, _) in out.intervals {
+            if prev == name {
+                return Error("repeated request interval \(name)")
+            }
+        }
+        if option.is_some(std.json.field(row, "resident_plan_ns"))
+            || option.is_some(std.json.field(row, "inputs_reacquired")) {
+            if name != "client_wait_for_compile" {
+                return Error("resident planning belongs on client_wait_for_compile")
+            }
+            let plan = std.json.u64_field(row, "resident_plan_ns")
+                ?=> |_| "invalid resident_plan_ns"
+            let fresh = std.json.bool_field(row, "inputs_reacquired")
+                ?=> |_| "invalid inputs_reacquired"
+            out.plan = Some((plan, fresh))
+        }
+        list.push(mut out.intervals, (take name, ns))
+    }
+    Ok(take out)
 }
 
 fn read_stages(doc: std.json.Json, metrics: bool) -> Result[Map[(String, String), Stage], String] {
@@ -216,6 +256,38 @@ fn artifact(
     Ok(UnknownHit)
 }
 
+// Each of these disk tiers records one lookup. A skipped read has no row.
+fn lowering_reads(doc: std.json.Json) -> Result[List[(String, String)], String] {
+    let mut out: List[(String, String)] = []
+    let Some(rows) = std.json.field(doc, "cache") else {
+        return Ok(take out)
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0) {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        if std.json.text_field(row, "tier") != Ok("disk") {
+            continue
+        }
+        let name = match std.json.text_field(row, "cache") {
+            Ok("deferred_index") => "deferred index",
+            Ok("lowering") => "lowering",
+            Ok(..) | Error(..) => continue,
+        }
+        let status = match (count(row, "/hits")?, count(row, "/misses")?) {
+            (Some(1), Some(0)) => "hit",
+            (Some(0), Some(1)) => {
+                let reason = std.json.opt_text_field(row, "reason") ?=> |_| "invalid \(name) reason"
+                match take reason {
+                    Some(why) if !string.is_empty(why) => "miss (\(why))",
+                    Some(..) | None => "miss",
+                }
+            },
+            (Some(..) | None, Some(..) | None) => "unreported",
+        }
+        list.push(mut out, (take name, take status))
+    }
+    Ok(take out)
+}
+
 fn passes(doc: std.json.Json) -> Result[List[(String, Option[u64], Option[u64])], String] {
     let mut out: List[(String, Option[u64], Option[u64])] = []
     let Some(rows) = std.json.pointer(doc, "/passes") else {
@@ -292,6 +364,8 @@ fn program(
         )?,
         passes: passes(result)?,
         phases: take phases,
+        request: read_request(result)?,
+        reads: lowering_reads(result)?,
         stages: take stages,
         losses: take losses,
         metrics: metrics,
@@ -432,6 +506,66 @@ fn share(part: u64, rest: u64) -> String {
     "\(part)/\(whole) (\(percent(part, whole)))"
 }
 
+// The same counter has different parents in a wave, a serial walk and a split build.
+// Only a single matching row identifies its value.
+fn stage_count(b: Build, name: String, parents: List[String]) -> Option[u64] {
+    let mut found: Option[u64] = None
+    let mut seen = false
+    for parent in parents {
+        if let Some(row) = map.get(b.stages, (clone(parent), clone(name))) {
+            if seen {
+                return None
+            }
+            seen = true
+            found = row.count
+        }
+    }
+    found
+}
+
+fn native_work(mut out: String, b: Build) {
+    if !list.is_empty(b.reads) {
+        string.push(mut out, "  disk reads: ")
+        for i in 0u64 .. list.len(b.reads) {
+            if i > 0 {
+                string.push(mut out, ", ")
+            }
+            let (name, status) = view b.reads[i]
+            string.push(mut out, "\(name) \(status)")
+        }
+        string.push(mut out, "\n")
+    }
+    let entry = stage_count(b, "member_hit_entry", ["lower_setup"])
+    let skipped = stage_count(b, "member_hit_without_lower", ["lower_discover", "lower_replay"])
+    let after = stage_count(b, "member_hit_after_lower", ["lower_compile", "lower_replay"])
+    let encoded = stage_count(b, "direct_encode", ["lower_compile", "lowering_codegen", "codegen"])
+    let mut calls: Option[u64] = None
+    if entry != None || skipped != None || after != None {
+        string.push(
+            mut out, "  member hits: entry \(shown(entry)), without lowering \(shown(skipped)), after lowering \(shown(after))",
+        )
+        if let Some(
+            ahead,
+        ) = stage_count(b, "member_hit_prepared_ahead", ["member_hit_after_lower"]) {
+            string.push(mut out, " (\(ahead) prepared ahead)")
+        }
+        string.push(mut out, "\n")
+        // Before the member-hit rows, hir_lower.count could be the number of encodes.
+        if entry != None && skipped != None && after != None {
+            calls = stage_count(
+                b,
+                "hir_lower",
+                ["lower_compile", "lowering_codegen", "lowering_passes"],
+            )
+        }
+    } else if encoded == None {
+        return
+    }
+    string.push(
+        mut out, "  native work: lowering calls \(shown(calls)), direct encodes \(shown(encoded))\n",
+    )
+}
+
 // One line for each layer that reuses work. No two layers count the same things.
 fn layers(mut out: String, b: Build) {
     match view b.check {
@@ -451,6 +585,7 @@ fn layers(mut out: String, b: Build) {
         },
         None => string.push(mut out, "  check: reused bodies and reasons unreported\n"),
     }
+    native_work(mut out, b)
     if b.metrics && b.compiled == None && b.reused == None && list.is_empty(b.passes) {
         return
     }
@@ -561,6 +696,39 @@ fn highlights(mut out: String, stages: Map[(String, String), Stage]) {
             None => "unreported",
         }
         string.push(mut out, "  top-level unaccounted \(time)\n")
+    }
+}
+
+fn request_times(mut out: String, request: RequestTimes) {
+    let rows = view request.intervals
+    if list.is_empty(rows) {
+        return
+    }
+    string.push(mut out, "  request: ")
+    for i in 0u64 .. list.len(rows) {
+        if i > 0 {
+            string.push(mut out, ", ")
+        }
+        let (name, ns) = view rows[i]
+        let label = match name {
+            "client_dispatch" => "dispatch",
+            "client_wait_for_compile" => "wait for compile",
+            "resident_setup" => "resident setup",
+            "resident_call" => "resident call (inclusive)",
+            _ => clone(name),
+        }
+        string.push(mut out, "\(label) \(milliseconds(ns)) ms")
+    }
+    string.push(mut out, "\n")
+    if let Some((ns, fresh)) = request.plan {
+        let action = if fresh {
+            "recorded fresh inputs"
+        } else {
+            "replayed retained plan"
+        }
+        string.push(
+            mut out, "  resident planning: \(milliseconds(ns)) ms (overlaps wait), \(action)\n",
+        )
     }
 }
 
@@ -692,6 +860,7 @@ pub fn table(builds: List[Build]) -> String {
             },
         }
         highlights(mut out, b.stages)
+        request_times(mut out, b.request)
         if b.hit != Executable {
             layers(mut out, b)
         }

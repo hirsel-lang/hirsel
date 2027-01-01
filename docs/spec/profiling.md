@@ -2896,6 +2896,22 @@ To compare checks before and after an edit, run
 `hirsel check --self-profile --metrics after.json` and
 `hirsel prof builds before.json after.json`.
 
+For a resident build, the request line shows dispatch, the wait for the
+compile offer, setup and the inclusive resident call, even on an executable
+restore. A separate planning line shows how long the resident spent preparing
+the offer and whether it recorded fresh inputs or replayed a retained plan.
+Replay can refresh edited files. Older reports omit this line. Planning
+overlaps the wait, and the call includes compiler stages. Keep these times
+separate. Subtracting planning from the wait cannot identify a queue or save.
+
+Disk reads show the deferred index and saved lowering separately. A guard
+change can prevent either read even when the member cache has the machine
+code. Member hits split into the entry, hits without lowering and hits after
+lowering. The last group includes members prepared ahead. Lowering calls and
+direct encodes can occur even when every member was reused. Older reports
+could put an encode count in `hir_lower`. Without the member-hit rows, the
+command leaves the lowering call count unreported.
+
 The stage tables show up to eight stages per measure, ranked by the largest
 reading across the reports. Each column follows the argument order. The
 parent and stage name together identify a row. Elapsed time, time summed
