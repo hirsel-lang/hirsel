@@ -1450,7 +1450,7 @@ The functions, by module:
 - `columns`: `new`, `with_capacity`;
 - `compiler`: `export_abi`;
 - `core_decimal`: `add_digit`, `shift_right`, `shift_left`, `push_fixed64`, `push_zeros`;
-- `core_ryu`: `shortest64`, `shortest32`, `shortest16`, `decimal_quotient`, `parse_factor`, `decimal_power`;
+- `core_ryu`: `shortest64`, `shortest32`, `shortest_narrow`, `decimal_quotient`, `parse_factor`, `decimal_power`;
 - `hashbank`: `draft`, `seal`, `prepare`, `prepare_one`;
 - `inline`: `lanes`;
 - `log`: `new`;

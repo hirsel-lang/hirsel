@@ -39,7 +39,10 @@ description.
 
 The schema describes parsed JSON values. Integer schemas carry the type's
 range. An f32 schema excludes magnitudes from 2^128 - 2^103 up, the first
-value that rounds past the largest finite f32 under ties to even. Numeric
+value that rounds past the largest finite f32 under ties to even. The
+corresponding exclusive limits are 65520 for f16, 2^128 − 2^119 for bf16
+and 61440 for f8e5m2. The f8e4m3 limit is inclusive at 464, which rounds
+to 448. Its strict profile accepts "NaN" as the sole nonfinite spelling. Numeric
 keywords see values, not spellings, so the schema cannot refuse `1.0`, `1e0`
 or `-0` for an integer. The decoder also checks the input's number
 spellings, finite float conversion, duplicate members and map keys, nesting
