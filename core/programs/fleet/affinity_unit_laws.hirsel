@@ -200,10 +200,15 @@ fn created_places_join_the_unit_of_their_own_app(
     Ok(())
 }
 
-fn unit_control_and_deliveries(
+fn unit_control_and_deliveries(clock: Clock, random: Random) -> (store.Db, Control, Deliveries) {
+    let (take db, take c, take d, _) = unit_controller(clock, random)
+    (take db, take c, take d)
+}
+
+fn unit_controller(
     clock: Clock,
     random: Random,
-) -> (store.Db, Control, Deliveries) {
+) -> (store.Db, Control, Deliveries, store.Cell[fleet_kernel.roster.Roster]) {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -213,6 +218,7 @@ fn unit_control_and_deliveries(
     let mut decl = result.unwrap(store.declare(db, Migrate))
     let c_tables = result.unwrap(control_declare(mut decl))
     let d_tables = result.unwrap(delivery_declare(mut decl, store.snapshot(db)))
+    let cell = result.unwrap(host_links.declare(mut decl))
     let _ = result.unwrap(store.seal(mut db, take decl))
     let c = result
         .unwrap(control_open(
@@ -234,7 +240,7 @@ fn unit_control_and_deliveries(
     let public = result.unwrap(std.hex.decode_string(pub_hex))
     let signs = option.unwrap(signer(take key, take public, random))
     let d = result.unwrap(delivery_open(db, c.tables.removals, take d_tables, take signs))
-    (take db, take c, take d)
+    (take db, take c, take d, take cell)
 }
 
 fn unit_row(place: u64, node: u64, incarnation: u64, generation: u64, with_head: bool) -> PlaceRow {
@@ -294,24 +300,145 @@ fn unit_delivery(
     )
 }
 
-fn delivery_result_tag(result: DeliveryResult) -> u8 {
-    match result {
-        DeliveryStorage(_) => 0u8,
-        DeliveryPending => 1u8,
-        DeliveryRemoved => 2u8,
-        DeliveryAbsent => 3u8,
-        DeliveryPresent(_) => 4u8,
-    }
+fn unit_delivery_hub(clock: Clock, random: Random) -> host_links.HostLinks {
+    let mut point: Bytes = list.with_capacity(65)
+    let id_key = result.unwrap(secret.sign_key(P256, random, "tls_serve sign(p256)", mut point))
+    let start = option.unwrap(std.time.from_unix(1704067200, 0))
+    let end = option.unwrap(std.time.from_unix(2524608000, 0))
+    let mut cert: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.self_signed_p256(
+        mut cert,
+        id_key,
+        random,
+        point,
+        1,
+        "fleet",
+        start,
+        end,
+    ))
+    let mut chain: List[Bytes] = list.new()
+    list.push(mut chain, take cert)
+    let key_pair = quic.handshake.Identity(chain: take chain, key: take id_key, alg: P256)
+    let mut roster = fleet_kernel.roster.empty()
+    let id_pin = result.unwrap(host_links.identity_pin(key_pair))
+    result
+        .unwrap(fleet_kernel.roster.apply(
+        mut roster,
+        fleet_kernel.roster.Member(
+            node: 0u64,
+            incarnation: 2u64,
+            pin: id_pin,
+            listen: fleet_kernel.roster.listen_addr(std.net.localhost(9000)),
+            revision: 1u64,
+            status: Serving,
+            compute_egress_bps: None,
+            compute_ingress_bps: None,
+            failure_domain: None,
+        ),
+    ))
+    result
+        .unwrap(host_links.open_links(
+        clock,
+        random,
+        0u64,
+        2u64,
+        0u64,
+        take key_pair,
+        take roster,
+        host_links.transport_defaults(),
+        host_links.compute_transport_defaults(),
+    ))
 }
 
 @test
-fn delivery_lookup_preserves_each_state() -> Result[(), ()] {
-    assert(delivery_result_tag(DeliveryStorage(store.NotFound)) == 0u8)
-    assert(delivery_result_tag(DeliveryPending) == 1u8)
-    assert(delivery_result_tag(DeliveryRemoved) == 2u8)
-    assert(delivery_result_tag(DeliveryAbsent) == 3u8)
-    let row = unit_delivery(77u64, 1u64, 1u64, 1u64, None)
-    assert(delivery_result_tag(DeliveryPresent(take row)) == 4u8)
+fn delivery_lookup_preserves_each_state(clock: Clock, random: Random) -> Result[(), ()] {
+    let (take db0, take c0, take d0, cell) = unit_controller(clock, random)
+    let mut db = take db0
+    let mut c = take c0
+    let mut d = take d0
+    let mut hub = unit_delivery_hub(clock, random)
+    let place = 77u64
+    let DeliveryAbsent = delivery(c, d, db, place) else {
+        fail("a missing order did not read as absent")
+    }
+    let NoDeploy(
+        missing,
+    ) = operator(mut c, mut d, mut db, mut hub, cell, DeployRecord(place)) else {
+        fail("a missing order was reported as deployed or refused")
+    }
+    assert(missing == place)
+
+    let row = unit_delivery(place, 1, 1, 3, Some(Taken))
+    result.unwrap(save_delivery(mut c, d, mut db, place, clone(row)))
+    map.insert(mut c.places, place, Staging)
+    let DeliveryPending = delivery(c, d, db, place) else {
+        fail("a staged order escaped its publication boundary")
+    }
+    let NoDeploy(staged) = operator(mut c, mut d, mut db, mut hub, cell, DeployRecord(place)) else {
+        fail("the operator exposed a staged order")
+    }
+    assert(staged == place)
+    let _ = map.remove(mut c.places, place)
+    let DeliveryPresent(found) = delivery(c, d, db, place) else {
+        fail("the stored order was invisible")
+    }
+    assert(found == row)
+    let DeployRecorded(
+        order,
+        outcome,
+    ) = operator(mut c, mut d, mut db, mut hub, cell, DeployRecord(place)) else {
+        fail("the operator lost the stored order")
+    }
+    assert(order == row.order && outcome == row.outcome)
+
+    let (take other, _, foreign) = unit_control_and_deliveries(clock, random)
+    for check_removals in [true, false] {
+        if check_removals {
+            d.removals = clone(foreign.removals)
+        } else {
+            d.removals = clone(c.tables.removals)
+            d.tables.orders = clone(foreign.tables.orders)
+        }
+        let DeliveryStorage(store.Foreign) = delivery(c, d, db, place) else {
+            fail("a foreign table did not preserve the Store read failure")
+        }
+        let DeployRefused(
+            Storage,
+        ) = operator(mut c, mut d, mut db, mut hub, cell, DeployRecord(place)) else {
+            fail("the operator hid a failed Store read")
+        }
+    }
+
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(c.tables.removals), place),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(
+                mut tx,
+                e.0,
+                e.1,
+                Removal(generation: 4, state: StateRemoved(None, None), pool: None),
+            )
+        },
+    ))
+    let Committed(done) = take ran else {
+        fail("could not commit the removal")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    let DeliveryRemoved = delivery(c, d, db, place) else {
+        fail("a removal must take precedence over reading the order")
+    }
+    let NoDeploy(
+        removed,
+    ) = operator(mut c, mut d, mut db, mut hub, cell, DeployRecord(place)) else {
+        fail("the operator exposed a removed order")
+    }
+    assert(removed == place)
+    result.unwrap(store.close(take other))
+    result.unwrap(store.close(take db))
     Ok(())
 }
 
@@ -477,54 +604,7 @@ fn stale_generation_local_delivery_result_does_not_clear_newer_inflight(
             outcome: LocalDeliveryTaken,
         ),
     )
-    let mut point: Bytes = list.with_capacity(65)
-    let id_key = result.unwrap(secret.sign_key(P256, random, "tls_serve sign(p256)", mut point))
-    let start = option.unwrap(std.time.from_unix(1704067200, 0))
-    let end = option.unwrap(std.time.from_unix(2524608000, 0))
-    let mut cert: Bytes = list.new()
-    result
-        .unwrap(std.x509_build.self_signed_p256(
-        mut cert,
-        id_key,
-        random,
-        point,
-        1,
-        "fleet",
-        start,
-        end,
-    ))
-    let mut chain: List[Bytes] = list.new()
-    list.push(mut chain, take cert)
-    let key_pair = quic.handshake.Identity(chain: take chain, key: take id_key, alg: P256)
-    let mut roster = fleet_kernel.roster.empty()
-    let id_pin = result.unwrap(host_links.identity_pin(key_pair))
-    result
-        .unwrap(fleet_kernel.roster.apply(
-        mut roster,
-        fleet_kernel.roster.Member(
-            node: 0u64,
-            incarnation: 2u64,
-            pin: id_pin,
-            listen: fleet_kernel.roster.listen_addr(std.net.localhost(9000)),
-            revision: 1u64,
-            status: Serving,
-            compute_egress_bps: None,
-            compute_ingress_bps: None,
-            failure_domain: None,
-        ),
-    ))
-    let mut hub = result
-        .unwrap(host_links.open_links(
-        clock,
-        random,
-        0u64,
-        2u64,
-        0u64,
-        take key_pair,
-        take roster,
-        host_links.transport_defaults(),
-        host_links.compute_transport_defaults(),
-    ))
+    let mut hub = unit_delivery_hub(clock, random)
     result.unwrap(delivery_pump(mut d, mut c, mut db, mut hub, clock))
     let Some(Hot(HotPlace(delivery: Some(after_pump), ..))) = map.get(c.places, place) else {
         fail("place missing after stale pump")
