@@ -1589,3 +1589,156 @@ fn unused_scalar_inputs(
         }
     }
 }
+
+fn count_byte_source(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    v: u64,
+) -> Option[LaneStream] {
+    let ir.Read(address: a, ..) = lane_def(b, u, v)? else { return None }
+    let h = held_at(b, s, a)?
+    if h.width != 1 || h.signed || h.root >= SLOT_ROOTS || h.offset != 0 { return None }
+    if let Ok(stream) = map_access(b, s, u, c, g, h) {
+        if stream.step == 1 && stream.by == PR_NONE && !stream.reverse && stream.offset <= 0 {
+            return Some(stream)
+        }
+    }
+    if h.index != PR_NONE { return None }
+    let ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: base, right: index, ..) =
+        lane_def(b, u, h.root)? else { return None }
+    let from = ir.value_name(base)
+    let i = ir.value_name(index)
+    let delta = rw_si(s.offset[i])
+    if delta >= 0 || s.root[i] == PR_NONE || !steady(b, s, u, g, from, LOOP_DEPTH) {
+        return None
+    }
+    let Ok(mut stream) = lane_index(b, s, u, c, g, s.root[i], from, 1) else { return None }
+    if stream.step != 1 || stream.by != PR_NONE || stream.reverse || stream.offset != 0 {
+        return None
+    }
+    stream.offset = delta
+    Some(stream)
+}
+
+fn byte_count_chain(
+    b: ir.Body,
+    flow: PrFlow,
+    s: Sums,
+    bounds: SplitBounds,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    walked: List[bool],
+    settled: List[Option[bool]],
+    stopped: u64,
+) -> Option[(LaneStream, LaneWork)] {
+    let ir.Branch(condition: first, ..) = b.blocks[stopped].term else { return None }
+    let ir.Compare(ty: ir.U8, ..) = lane_def(b, u, ir.value_name(first))? else { return None }
+    if bounds.top[c.limit] < 16 || short_range(b, s, q, c, 16) { return None }
+    let pos = 1 - c.at
+    let mut acc = ir.value_name(ir.param(b, q.head, pos))
+    let mut tests = 0u64
+    for t in q.blocks {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let ins = b.insts[k]
+            if ir.fail_of(b, ins) != None && settled[k] == None { return None }
+            match ins {
+                ir.Read(..) => {
+                    if t == q.head || !walked[t] && !pr_dominates(flow.idom, t, flow.src[q.back[0]]) {
+                        return None
+                    }
+                }
+                ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
+                ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
+                ir.Literal(..) | ir.Locate(..) | ir.Store(..) | ir.Drop(..) | ir.Tick(..) | ir.Call(..) => return None,
+            }
+        }
+        if t != q.head {
+            if let Some(e) = sure_edge(b, u, settled, t) {
+                if !q.inside[int.widen(b.edges[e].target.id)] { return None }
+            } else {
+                tests += 1
+            }
+        }
+    }
+    if tests == 0 || tests > 4 { return None }
+    let mut tree = FoldTree(nodes: [], proofs: [], bound: None, aliases: [], picks: [], updates: [])
+    let mut total = fold_node(mut tree, ir.U8, FoldBits(0))
+    let mut source = unit_stream(PR_NONE, PR_NONE, 1)
+    let mut t = stopped
+    for _ in q.blocks {
+        if t == q.head { break }
+        if let Some(e) = sure_edge(b, u, settled, t) {
+            t = int.widen(b.edges[e].target.id)
+            continue
+        }
+        if tests == 0 { return None }
+        tests -= 1
+        let ir.Branch(condition: cond, yes: yes, no: no) = b.blocks[t].term else { return None }
+        let ir.Compare(op: op, ty: ir.U8, left: l, right: r, ..) =
+            lane_def(b, u, ir.value_name(cond))? else { return None }
+        let (join, a) = fold_arm(b, q, u, settled, yes, PR_NONE)?
+        let (other, d) = fold_arm(b, q, u, settled, no, PR_NONE)?
+        if join != other || a != acc && d != acc { return None }
+        let step = lane_def(b, u, if d == acc { a } else { d })?
+        let ir.Binary(ty: ir.I64 | ir.U64, ..) = step else { return None }
+        if !adds_one(s, step, acc) { return None }
+        source = count_byte_source(b, s, u, c, g, ir.value_name(l))?
+        let rhs = count_byte_source(b, s, u, c, g, ir.value_name(r))?
+        let left = fold_node(mut tree, ir.U8, FoldLoad(source))
+        let right = fold_node(mut tree, ir.U8, FoldLoad(rhs))
+        let test = if d == acc { op } else { ir.opposite(op) }
+        let mask = fold_node(mut tree, ir.U8, FoldCompare(test, false, left, right))
+        total = fold_node(mut tree, ir.U8, FoldOp(ir.Sub, total, mask))
+        acc = ir.value_name(ir.param(b, join, 0))
+        t = join
+    }
+    if tests != 0 || t != q.head { return None }
+    let next = block_arg(b, q.back[0], pos)
+    if next != acc && word_before(lane_aliases(b, q, bounds.way), next) != acc { return None }
+    let mut f = fold_initial(pos)
+    f.term = fold_resize(mut tree, total, ir.U64)
+    let FoldTree(nodes: take nodes, ..) = take tree
+    let plan = FoldPlan(
+        nodes: take nodes, totals: [f], turns: 16, lengths: [], headers: [], position: None,
+    )
+    Some((source, FoldLanes(take plan)))
+}
+
+fn one_byte_group(
+    s: Sums,
+    c: Counted,
+    plan: FoldPlan,
+    rule: FoldRule,
+    identity: LanePair,
+    bases: List[u64],
+    inputs: List[LanePair],
+    used: List[bool],
+    count: u64,
+    size: u64,
+    mut g: Front,
+    mut w: ir.Body,
+) -> bool {
+    if plan.turns != 16 || list.len(plan.totals) != 1 || plan.position != None
+        || s.root[c.limit] != PR_NONE || s.offset[c.limit] >= 32 {
+        return false
+    }
+    let ByteSum(_) = rule.input else { return false }
+    let f = plan.totals[0]
+    if f.check != FoldSafe || f.op != ir.Add || f.ty != ir.U64 || f.scale != 1 || f.bias != PR_NONE {
+        return false
+    }
+    let data = fold_values(mut w, mut g, plan, bases, inputs, used, count)
+    let pair = fold_pieces(mut w, mut g, plan, data, f, rule, identity)[0]
+    let hits = front_word(mut w, mut g, ir.Add, ir.value_name(pair.lo), ir.value_name(pair.hi))
+    let next = front_word(mut w, mut g, ir.Add, count, size)
+    let mut left = clone(g.params)
+    left[c.at] = value_of(next)
+    left[f.at] = value_of(front_word(mut w, mut g, ir.Add, ir.value_name(left[f.at]), hits))
+    fold_resume(mut w, mut g, take left, count, next)
+    true
+}
