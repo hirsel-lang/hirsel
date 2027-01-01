@@ -2875,16 +2875,1226 @@ fn column_rounds(a: &[usize], s: usize) -> usize {
     h
 }
 
+fn signed_word(x: usize) -> i64 {
+    x as i64
+}
+fn word_bits(x: i64) -> usize {
+    x as usize
+}
+fn magnitude(x: i64) -> i64 {
+    if x < 0 {
+        -x
+    } else {
+        x
+    }
+}
+fn sign(x: i64) -> i64 {
+    if x < 0 {
+        -1
+    } else if x > 0 {
+        1
+    } else {
+        0
+    }
+}
+fn wrap_sample(x: i64) -> i64 {
+    ((x + 32768) & 65535) - 32768
+}
+fn adaptive_block(a: &[usize], s: usize, decode: bool) -> usize {
+    let mut taps = vec![0i64; 4];
+    taps[0] = 256;
+    taps[1] = -64;
+    taps[2] = 32;
+    let mut history = vec![0i64; 8];
+    let mut h = 0usize;
+    for i in 0..4096 {
+        let sample = signed_word(a[s + i] & 65535) - 32768;
+        let base = history[(i + 3) & 7];
+        let mut estimate = 128i64;
+        for j in 0..4 {
+            estimate += taps[j] * (history[(i + 7 - j) & 7] - base);
+        }
+        let prediction = if i == 0 {
+            0i64
+        } else if i <= 4 {
+            history[i - 1]
+        } else {
+            base + (estimate >> 8)
+        };
+        let delta = if decode {
+            sample
+        } else {
+            wrap_sample(sample - prediction)
+        };
+        let value = if decode {
+            wrap_sample(prediction + delta)
+        } else {
+            sample
+        };
+        if i > 4 && delta != 0 {
+            let mut budget = magnitude(delta);
+            for k in 0..4 {
+                let diff = history[(i + 4 + k) & 7] - base;
+                taps[3 - k] += sign(diff) * sign(delta);
+                budget -= signed_word(k + 1) * (magnitude(diff) >> 8);
+                if budget <= 0 {
+                    break;
+                }
+            }
+        }
+        history[i & 7] = value;
+        h = mix(h, word_bits(if decode { value } else { delta }));
+    }
+    h
+}
+fn block_transform(src: &[i64], dst: &mut [i64], inverse: bool) {
+    for i in 0..4 {
+        let x = src[4 * i];
+        let y = src[4 * i + 1];
+        let z = src[4 * i + 2];
+        let w = src[4 * i + 3];
+        if inverse {
+            let even = x + z;
+            let odd = x - z;
+            let outer = y + (w >> 1);
+            let inner = (y >> 1) - w;
+            dst[i] = even + outer;
+            dst[4 + i] = odd + inner;
+            dst[8 + i] = odd - inner;
+            dst[12 + i] = even - outer;
+        } else {
+            let outside = x + w;
+            let inside = y + z;
+            let outer = x - w;
+            let inner = y - z;
+            dst[i] = outside + inside;
+            dst[4 + i] = 2 * outer + inner;
+            dst[8 + i] = outside - inside;
+            dst[12 + i] = outer - 2 * inner;
+        }
+    }
+}
+fn pixel(x: i64) -> i64 {
+    if x < 0 {
+        0
+    } else if x > 255 {
+        255
+    } else {
+        x
+    }
+}
+fn filter_boundary(frame: &mut [i64], q: usize, stride: usize) {
+    let p = q - stride;
+    let left = frame[p];
+    let right = frame[q];
+    let outer_l = frame[p - stride];
+    let outer_r = frame[q + stride];
+    if magnitude(left - right) < 32
+        && magnitude(left - outer_l) < 12
+        && magnitude(right - outer_r) < 12
+    {
+        let change = (4 * (right - left) + outer_l - outer_r + 4) >> 3;
+        let clipped = if change < -4 {
+            -4i64
+        } else if change > 4 {
+            4i64
+        } else {
+            change
+        };
+        frame[p] = pixel(left + clipped);
+        frame[q] = pixel(right - clipped);
+    }
+}
+fn motion_candidate(a: &[usize], source: usize, reference: usize) -> usize {
+    let mut best = 16321i64;
+    let mut pick = 0usize;
+    for dy in 0..5 {
+        for dx in 0..5 {
+            let offset = dy * 68 + dx;
+            let mut distance = 0i64;
+            for y in 0..8 {
+                for x in 0..8 {
+                    distance += magnitude(
+                        signed_word(a[source + 64 * y + x] & 255)
+                            - signed_word(a[reference + offset + 68 * y + x] & 255),
+                    );
+                }
+                if distance >= best {
+                    break;
+                }
+            }
+            if distance < best {
+                best = distance;
+                pick = offset;
+            }
+        }
+    }
+    pick
+}
+fn put_code(buffer: &mut [usize], start: usize, value: usize) -> usize {
+    let code = value + 1;
+    let mut prefix = 0usize;
+    let mut v = code;
+    while v > 1 {
+        v /= 2;
+        prefix += 1;
+    }
+    let mut pos = start + prefix;
+    for j in 0..prefix + 1 {
+        let bit = shr(code, prefix - j) & 1;
+        buffer[pos / 8] = buffer[pos / 8] | shl(bit, 7 - pos % 8);
+        pos += 1;
+    }
+    pos
+}
+fn cosine_phase(i: usize) -> f64 {
+    let t = i % 256;
+    let phase = if t > 128 { 256 - t } else { t };
+    if phase <= 64 {
+        cosine_poly(real(phase) * 0.02454369260617026)
+    } else {
+        -cosine_poly(real(128 - phase) * 0.02454369260617026)
+    }
+}
+fn reconstruct_audio(a: &[usize], s: usize) -> usize {
+    adaptive_block(a, s, true)
+}
+
+fn predict_audio(a: &[usize], s: usize) -> usize {
+    adaptive_block(a, s, false)
+}
+
+fn reconstruct_video(a: &[usize], s: usize) -> usize {
+    let mut frame = vec![0i64; 4096];
+    let mut coeff = vec![0i64; 16];
+    let mut tmp = vec![0i64; 16];
+    for by in 0..16 {
+        for bx in 0..16 {
+            let pos = by * 256 + bx * 4;
+            let shift = a[s + pos] % 5;
+            let reference = s + 8192 + by * 272 + bx * 4 + shift;
+            for k in 0..16 {
+                let raw = a[s + pos + k % 4 + (k / 4) * 64];
+                coeff[k] = (signed_word(raw & 15) - 8) * 16;
+            }
+            block_transform(&coeff, &mut tmp, true);
+            block_transform(&tmp, &mut coeff, true);
+            for y in 0..4 {
+                for x in 0..4 {
+                    let predicted = signed_word(a[reference + 68 * y + x] & 255);
+                    frame[pos + 64 * y + x] = pixel(predicted + ((coeff[4 * y + x] + 32) >> 6));
+                }
+            }
+        }
+    }
+    for i in 0..64 {
+        for b in 1..16 {
+            filter_boundary(&mut frame, i * 64 + b * 4, 1);
+        }
+    }
+    for i in 0..64 {
+        for b in 1..16 {
+            filter_boundary(&mut frame, b * 256 + i, 64);
+        }
+    }
+    let mut h = 0usize;
+    for i in 0..4096 {
+        h = mix(h, word_bits(frame[i]));
+    }
+    h
+}
+
+fn encode_video(a: &[usize], s: usize) -> usize {
+    let mut packet = vec![0usize; 16384];
+    let mut cursor = 0usize;
+    let mut residual = vec![0i64; 16];
+    let mut tmp = vec![0i64; 16];
+    for by in 0..8 {
+        for bx in 0..8 {
+            let source = s + by * 512 + bx * 8;
+            let reference = s + 8192 + by * 544 + bx * 8;
+            let shift = motion_candidate(a, source, reference);
+            cursor = put_code(&mut packet, cursor, shift % 68);
+            cursor = put_code(&mut packet, cursor, shift / 68);
+            for part in 0..4 {
+                let row = 4 * (part / 2);
+                let col = 4 * (part % 2);
+                for k in 0..16 {
+                    let y = row + k / 4;
+                    let x = col + k % 4;
+                    residual[k] = signed_word(a[source + 64 * y + x] & 255)
+                        - signed_word(a[reference + shift + 68 * y + x] & 255);
+                }
+                block_transform(&residual, &mut tmp, false);
+                block_transform(&tmp, &mut residual, false);
+                let mut zeros = 0usize;
+                for k in 0..16 {
+                    let c = residual[k];
+                    let level = word_bits((magnitude(c) + 16) / 32);
+                    if level == 0 {
+                        zeros += 1;
+                    } else {
+                        cursor = put_code(&mut packet, cursor, zeros + 1);
+                        let signed_level = if c < 0 { level * 2 } else { level * 2 - 1 };
+                        cursor = put_code(&mut packet, cursor, signed_level);
+                        zeros = 0;
+                    }
+                }
+                cursor = put_code(&mut packet, cursor, 0);
+            }
+        }
+    }
+    let mut h = cursor;
+    for i in 0..(cursor + 7) / 8 {
+        h = mix(h, packet[i]);
+    }
+    h
+}
+
+fn windowed_spectrum(a: &[usize], s: usize) -> usize {
+    let mut basis = vec![0.0f64; 2048];
+    let mut window = vec![0.0f64; 64];
+    for j in 0..64 {
+        window[j] = cosine_phase(2 * j + 193);
+        for k in 0..32 {
+            basis[k * 64 + j] = cosine_phase((2 * j + 33) * (2 * k + 1));
+        }
+    }
+    let mut samples = vec![0.0f64; 64];
+    let mut h = 0usize;
+    for block in 0..128 {
+        for j in 0..64 {
+            samples[j] = (real(a[s + block * 32 + j] & 65535) - 32768.0) * window[j];
+        }
+        let mut energy = 0.0f64;
+        for k in 0..32 {
+            let mut sum = 0.0f64;
+            for j in 0..64 {
+                sum += basis[64 * k + j] * samples[j];
+            }
+            energy += sum * sum;
+            h = mix(h, bits(sum));
+            if k % 4 == 3 {
+                h = mix(h, bits(energy));
+                energy = 0.0;
+            }
+        }
+    }
+    h
+}
+
+fn instruction(op: usize, dst: usize, left: usize, right: usize) -> usize {
+    op + dst * 256 + left * 65536 + right * 16777216
+}
+fn intern_token(text: &[usize], start: usize, heads: &mut [usize], links: &mut [usize]) -> usize {
+    let len = 3 + (text[start] & 3);
+    let mut hash = len;
+    for i in 0..len {
+        hash = (hash ^ ((hash << 5) + (hash >> 2) + (text[start + len - i] & 255))) & 4294967295;
+    }
+    let bucket = hash & 255;
+    let mut id = heads[bucket];
+    while id != 0 {
+        let other = id - 1;
+        if (text[start] & 3) == (text[other] & 3) {
+            let mut j = 0usize;
+            while j < len && (text[start + j + 1] & 255) == (text[other + j + 1] & 255) {
+                j += 1;
+            }
+            if j == len {
+                return id;
+            }
+        }
+        id = links[id];
+    }
+    let fresh = start + 1;
+    links[fresh] = heads[bucket];
+    heads[bucket] = fresh;
+    fresh
+}
+fn table_index(keys: &[usize], key: usize) -> usize {
+    let mut slot = ((key ^ (key >> 5)) * 37) & 1023;
+    while keys[slot] != 0 && keys[slot] != key {
+        slot = (slot + 1) & 1023;
+    }
+    slot
+}
+fn run_registers(code: &[usize], input: &[usize], s: usize) -> usize {
+    let mut regs = vec![0usize; 8];
+    let mut heads = vec![0usize; 256];
+    let mut links = vec![0usize; 4097];
+    let mut keys = vec![0usize; 1024];
+    let mut values = vec![0usize; 1024];
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let word = code[pc];
+        pc += 1;
+        let dst = (word >> 8) & 255;
+        let left = (word >> 16) & 255;
+        let right = word >> 24;
+        match word & 255 {
+            0 => {
+                regs[dst] = left;
+            }
+            1 => {
+                regs[dst] = input[s + 4096 + regs[left]] & 511;
+            }
+            2 => {
+                regs[dst] = intern_token(input, regs[left] * 8, &mut heads, &mut links);
+            }
+            3 => {
+                regs[dst] = values[table_index(&keys, regs[left])];
+            }
+            4 => {
+                let slot = table_index(&keys, regs[left]);
+                keys[slot] = regs[left];
+                values[slot] = regs[dst];
+            }
+            5 => {
+                regs[dst] = regs[left] + regs[right];
+            }
+            6 => {
+                regs[dst] = regs[left] * regs[right];
+            }
+            7 => {
+                if regs[dst] < 4096 {
+                    pc = left;
+                }
+            }
+            _ => {
+                return mix(regs[dst], mix(fold(&keys), fold(&values)));
+            }
+        }
+    }
+    0
+}
+fn describe_expression(tags: &[usize], lhs: &[usize], rhs: &[usize], id: usize) -> usize {
+    let kind = tags[id];
+    if kind < 2 {
+        return mix(kind, lhs[id]);
+    }
+    let left = describe_expression(tags, lhs, rhs, lhs[id]);
+    let right = describe_expression(tags, lhs, rhs, rhs[id]);
+    mix(kind, mix(left, right))
+}
+fn substitute_term(nodes: &[usize], i: usize, depth: usize, free: usize, out: &mut Vec<usize>) {
+    let tag = nodes[i];
+    if tag < 16 {
+        if tag == depth {
+            out.push(free + depth);
+        } else if tag > depth {
+            out.push(tag - 1);
+        } else {
+            out.push(tag);
+        }
+    } else if tag == 16 {
+        out.push(16);
+        substitute_term(nodes, 2 * i, depth + 1, free, out);
+    } else {
+        out.push(17);
+        substitute_term(nodes, 2 * i, depth, free, out);
+        substitute_term(nodes, 2 * i + 1, depth, free, out);
+    }
+}
+fn lookup_binding(
+    name: usize,
+    env: usize,
+    frames: &[usize],
+    symbols: &[usize],
+    values: &[usize],
+) -> usize {
+    let mut frame = env;
+    while frame != 0 {
+        let mut cell = frames[2 * frame];
+        while cell != 0 {
+            if symbols[2 * cell] == name {
+                return values[cell];
+            }
+            cell = symbols[2 * cell + 1];
+        }
+        frame = frames[2 * frame + 1];
+    }
+    0
+}
+fn eval_form(
+    a: &[usize],
+    base: usize,
+    i: usize,
+    env: usize,
+    frames: &[usize],
+    symbols: &[usize],
+    values: &[usize],
+) -> usize {
+    let word = a[base + i];
+    if i >= 8 {
+        return lookup_binding(word & 63, env, frames, symbols, values);
+    }
+    let left = eval_form(a, base, 2 * i, env, frames, symbols, values);
+    if word & 3 == 0 && left == 0 {
+        return 0;
+    }
+    let right = eval_form(a, base, 2 * i + 1, env, frames, symbols, values);
+    if word & 1 == 0 {
+        left + right
+    } else {
+        left ^ right
+    }
+}
+fn register_histogram(a: &[usize], s: usize) -> usize {
+    let load = 0usize;
+    let read = 1usize;
+    let intern = 2usize;
+    let get = 3usize;
+    let set = 4usize;
+    let add = 5usize;
+    let multiply = 6usize;
+    let branch = 7usize;
+    let halt = 8usize;
+    let code = vec![
+        instruction(load, 0, 0, 0),
+        instruction(load, 1, 1, 0),
+        instruction(load, 2, 0, 0),
+        instruction(load, 3, 2, 0),
+        instruction(read, 4, 0, 0),
+        instruction(intern, 4, 4, 0),
+        instruction(get, 5, 4, 0),
+        instruction(add, 6, 5, 1),
+        instruction(set, 6, 4, 0),
+        instruction(multiply, 7, 5, 3),
+        instruction(add, 7, 7, 1),
+        instruction(add, 2, 2, 7),
+        instruction(add, 0, 0, 1),
+        instruction(branch, 0, 4, 0),
+        instruction(halt, 2, 0, 0),
+    ];
+    run_registers(&code, a, s)
+}
+
+fn stack_expressions(a: &[usize], s: usize) -> usize {
+    let mut tags = vec![0usize; 64];
+    let mut lhs = vec![0usize; 64];
+    let mut rhs = vec![0usize; 64];
+    let mut stack = vec![0usize; 32];
+    let mut h = 0usize;
+    for block in 0..512 {
+        let mut depth = 0usize;
+        for pc in 0..31 {
+            let word = a[s + 32 * block + pc];
+            let op = word & 7;
+            if depth < 2 || (depth < 31 - pc && op < 4) {
+                if depth > 0 && op == 3 {
+                    stack[depth] = stack[depth - 1];
+                } else {
+                    tags[pc] = op & 1;
+                    lhs[pc] = (word >> 8) & 255;
+                    stack[depth] = pc;
+                }
+                depth += 1;
+            } else {
+                depth -= 1;
+                tags[pc] = 2 + (op & 3);
+                lhs[pc] = stack[depth - 1];
+                rhs[pc] = stack[depth];
+                stack[depth - 1] = pc;
+            }
+        }
+        h = mix(h, describe_expression(&tags, &lhs, &rhs, stack[0]));
+    }
+    h
+}
+
+fn beta_reduce(a: &[usize], s: usize) -> usize {
+    let mut nodes = vec![0usize; 128];
+    let mut output = Vec::new();
+    for term in 0..128 {
+        let base = s + 128 * term;
+        for j in 1..128 {
+            let v = a[base + j];
+            nodes[j] = if j >= 64 || v & 15 == 0 {
+                v % 8
+            } else if v & 3 == 1 {
+                16usize
+            } else {
+                17usize
+            };
+        }
+        substitute_term(&nodes, 1, 0, a[base] % 6, &mut output);
+    }
+    fold(&output)
+}
+
+fn lexical_eval(a: &[usize], s: usize) -> usize {
+    let mut frames = vec![0usize; 130];
+    let mut symbols = vec![0usize; 514];
+    let mut values = vec![0usize; 257];
+    for frame in 1..65 {
+        frames[2 * frame] = 4 * frame;
+        frames[2 * frame + 1] = frame / 2;
+        for j in 0..4 {
+            let cell = 4 * frame - j;
+            symbols[2 * cell] = a[s + cell] & 63;
+            symbols[2 * cell + 1] = if j == 3 { 0usize } else { cell - 1 };
+            values[cell] = a[cell];
+        }
+    }
+    let mut h = 0usize;
+    for i in 0..512 {
+        h = mix(
+            h,
+            eval_form(
+                a,
+                s + 16 * i,
+                1,
+                32 + (a[i] & 31),
+                &frames,
+                &symbols,
+                &values,
+            ),
+        );
+    }
+    h
+}
+
+fn close_items(initial: usize, lhs: &[usize], length: &[usize], body: &[usize]) -> usize {
+    let mut items = initial;
+    let mut pending = initial;
+    while pending != 0 {
+        let mut next = 0usize;
+        for rule in 0..lhs.len() {
+            for dot in 0..length[rule] {
+                if pending & shl(1, 4 * rule + dot) == 0 {
+                    continue;
+                }
+                let symbol = body[3 * rule + dot];
+                if symbol < 4 {
+                    for j in 0..lhs.len() {
+                        if lhs[j] == symbol {
+                            next = next | shl(1, 4 * j);
+                        }
+                    }
+                }
+            }
+        }
+        pending = next ^ (next & items);
+        items = items | next;
+    }
+    items
+}
+fn item_graph(
+    lhs: &[usize],
+    length: &[usize],
+    body: &[usize],
+    states: &mut [usize],
+    edges: &mut [usize],
+) -> usize {
+    states[0] = close_items(1, lhs, length, body);
+    let mut n = 1usize;
+    let mut i = 0usize;
+    let mut moves = vec![0usize; 16];
+    while i < n {
+        for symbol in 0..16 {
+            moves[symbol] = 0;
+        }
+        for rule in 0..lhs.len() {
+            for dot in 0..length[rule] {
+                let item = 4 * rule + dot;
+                if states[i] & shl(1, item) != 0 {
+                    let symbol = body[3 * rule + dot];
+                    moves[symbol] = moves[symbol] | shl(1, item + 1);
+                }
+            }
+        }
+        for symbol in 0..16 {
+            if moves[symbol] == 0 {
+                continue;
+            }
+            let target = close_items(moves[symbol], lhs, length, body);
+            let mut j = 0usize;
+            while j < n && states[j] != target {
+                j += 1;
+            }
+            if j == n {
+                states[n] = target;
+                n += 1;
+            }
+            edges[16 * i + symbol] = 1 + j;
+        }
+        i += 1;
+    }
+    n
+}
+fn assign_actions(
+    lhs: &[usize],
+    length: &[usize],
+    body: &[usize],
+    states: &[usize],
+    edges: &mut [usize],
+    n: usize,
+) {
+    let mut first = vec![0usize; 16];
+    for t in 4usize..16 {
+        first[t] = shl(1, t);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for j in 0..lhs.len() {
+            let symbol = lhs[j];
+            let old = first[symbol];
+            let next = old | first[body[3 * j]];
+            if next != old {
+                first[symbol] = next;
+                changed = true;
+            }
+        }
+    }
+    let mut look = vec![0usize; 64 * n];
+    look[0] = first[4];
+    changed = true;
+    while changed {
+        changed = false;
+        for state in 0..n {
+            for rule in 0..lhs.len() {
+                for dot in 0..length[rule] {
+                    let item = 4 * rule + dot;
+                    if states[state] & shl(1, item) == 0 {
+                        continue;
+                    }
+                    let symbol = body[3 * rule + dot];
+                    let follow = look[64 * state + item];
+                    let target = edges[state * 16 + symbol] - 1;
+                    let at = target * 64 + item + 1;
+                    let old = look[at];
+                    if old | follow != old {
+                        look[at] = old | follow;
+                        changed = true;
+                    }
+                    if symbol < 4 {
+                        let tail = if dot + 1 < length[rule] {
+                            first[body[3 * rule + dot + 1]]
+                        } else {
+                            follow
+                        };
+                        for j in 0..lhs.len() {
+                            if lhs[j] == symbol {
+                                let index = state * 64 + 4 * j;
+                                let previous = look[index];
+                                if previous | tail != previous {
+                                    look[index] = previous | tail;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        for rule in 0..lhs.len() {
+            let item = 4 * rule + length[rule];
+            let follow = look[64 * i + item];
+            for terminal in 4usize..16 {
+                if follow & shl(1, terminal) != 0 {
+                    edges[16 * i + terminal] = 64 + rule;
+                }
+            }
+        }
+    }
+}
+fn parse_tokens(tokens: &[usize], lhs: &[usize], length: &[usize], actions: &[usize]) -> usize {
+    let mut stack = vec![0usize; 64];
+    let mut top = 0usize;
+    let mut pos = 0usize;
+    let mut trace = 0usize;
+    while pos < tokens.len() {
+        let action = actions[16 * stack[top] + tokens[pos]];
+        if action == 0 {
+            return 0;
+        }
+        trace = mix(trace, action);
+        if action == 64 {
+            return trace;
+        }
+        if action < 64 {
+            top += 1;
+            stack[top] = action - 1;
+            pos += 1;
+        } else {
+            let rule = action - 64;
+            top -= length[rule];
+            let target = actions[16 * stack[top] + lhs[rule]];
+            top += 1;
+            stack[top] = target - 1;
+        }
+    }
+    0
+}
+fn item_closure(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for pass in 0..16 {
+        let word = a[s + pass];
+        let separator = 7 + word % 4;
+        let token = 11 + ((word >> 4) % 4);
+        let lhs = vec![0usize, 1, 1, 2, 2, 3, 3, 3];
+        let length = vec![1usize, 2, 0, 2, 0, 1, 1, 3];
+        let body = vec![
+            1usize, 0, 0, 3, 2, 0, 0, 0, 0, separator, 1, 0, 0, 0, 0, token, 0, 0, 6, 0, 0, 4, 1, 5,
+        ];
+        let mut states = vec![0usize; 64];
+        let mut edges = vec![0usize; 1024];
+        let n = item_graph(&lhs, &length, &body, &mut states, &mut edges);
+        for i in 0..n {
+            let mut reductions = 0usize;
+            for j in 0..lhs.len() {
+                if states[i] & shl(1, 4 * j + length[j]) != 0 {
+                    reductions = reductions | shl(1, j);
+                }
+            }
+            h = mix(h, mix(states[i], reductions));
+            for t in 0..16 {
+                h = mix(h, edges[16 * i + t]);
+            }
+        }
+    }
+    h
+}
+
+fn parser_tables(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for pass in 0..8 {
+        let w = a[s + pass];
+        let add = 6 + w % 2;
+        let product = 8 + ((w >> 4) % 2);
+        let atom = 12 + ((w >> 8) % 4);
+        let lhs = vec![0usize, 1, 1, 2, 2, 3, 3, 3];
+        let length = vec![1usize, 3, 1, 3, 1, 3, 1, 1];
+        let body = vec![
+            1usize, 0, 0, 1, add, 2, 2, 0, 0, 2, product, 3, 3, 0, 0, 10, 1, 11, 5, 0, 0, atom, 0,
+            0,
+        ];
+        let mut states = vec![0usize; 64];
+        let mut actions = vec![0usize; 1024];
+        let n = item_graph(&lhs, &length, &body, &mut states, &mut actions);
+        assign_actions(&lhs, &length, &body, &states, &mut actions, n);
+        let input = vec![10usize, atom, add, 5, 11, product, 5, add, atom, 4];
+        let trace = parse_tokens(&input, &lhs, &length, &actions);
+        h = mix(h, trace);
+        for i in 0..n * 16 {
+            h = mix(h, actions[i]);
+        }
+    }
+    h
+}
+
+fn tree_cover(a: &[usize], s: usize) -> usize {
+    let mut costs = vec![1000000usize; 8192];
+    let mut choice = vec![0usize; 8192];
+    for step in 1..2048 {
+        let node = 2048 - step;
+        let row = 4 * node;
+        let opcode = a[s + node] & 3;
+        if node >= 1024 {
+            costs[row + opcode] = 1;
+            choice[row + opcode] = 1 + opcode;
+        } else {
+            for rule in 0..8 {
+                let spec = a[8 * opcode + rule];
+                let left = spec & 3;
+                let right = (spec >> 2) & 3;
+                let target = row + ((spec >> 4) & 3);
+                let c = costs[row * 2 + left] + costs[row * 2 + 4 + right] + 1 + ((spec >> 6) & 3);
+                if c < costs[target] {
+                    choice[target] = rule + 5;
+                    costs[target] = c;
+                }
+            }
+        }
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for k in 0..4 {
+                let dst = row + (k + 1) % 4;
+                let cost = costs[row + k] + 1 + (a[32 + k] & 3);
+                if cost < costs[dst] {
+                    choice[dst] = 13 + k;
+                    costs[dst] = cost;
+                    progress = true;
+                }
+            }
+        }
+    }
+    mix(fold(&costs), fold(&choice))
+}
+
+fn dispatch_coverage(a: &[usize], s: usize) -> usize {
+    let mut dispatch = vec![0usize; 4096];
+    let mut coverage = vec![0usize; 96];
+    for k in 0..96 {
+        let left = a[s + k] & 31;
+        let right = a[s + 128 + k] & 31;
+        for i in 0..64 {
+            let mut parent = i;
+            while parent > left {
+                parent = (parent - 1) / 2;
+            }
+            if parent != left {
+                continue;
+            }
+            for j in 0..64 {
+                let mut ancestor = j;
+                while ancestor > right {
+                    ancestor = (ancestor - 1) / 2;
+                }
+                let pos = 64 * i + j;
+                if ancestor == right && dispatch[pos] == 0 {
+                    dispatch[pos] = 1 + k;
+                    coverage[k] += 1;
+                }
+            }
+        }
+    }
+    let mut holes = 0usize;
+    for i in 0..4096 {
+        if dispatch[i] == 0 {
+            holes += 1;
+        }
+    }
+    mix(holes, mix(fold(&dispatch), fold(&coverage)))
+}
+
+fn dereference(term: usize, tags: &[usize], bindings: &[usize]) -> usize {
+    let mut t = term;
+    while tags[t] < 8 && bindings[tags[t]] != 0 {
+        t = bindings[tags[t]];
+    }
+    t
+}
+fn has_variable(id: usize, term: usize, tags: &[usize], bindings: &[usize]) -> bool {
+    let t = dereference(term, tags, bindings);
+    if tags[t] < 16 {
+        return tags[t] == id;
+    }
+    has_variable(id, t * 2, tags, bindings) || has_variable(id, t * 2 + 1, tags, bindings)
+}
+fn unify_pair(a: usize, b: usize, tags: &[usize], bindings: &mut [usize]) -> bool {
+    let x = dereference(a, tags, bindings);
+    let y = dereference(b, tags, bindings);
+    let u = tags[x];
+    let v = tags[y];
+    if x == y || (u == v && u < 16) {
+        return true;
+    }
+    if u < 8 {
+        if has_variable(u, y, tags, bindings) {
+            return false;
+        }
+        bindings[u] = y;
+        return true;
+    }
+    if v < 8 {
+        if has_variable(v, x, tags, bindings) {
+            return false;
+        }
+        bindings[v] = x;
+        return true;
+    }
+    if u != v {
+        return false;
+    }
+    unify_pair(x * 2, y * 2, tags, bindings) && unify_pair(x * 2 + 1, y * 2 + 1, tags, bindings)
+}
+fn token_equal(x: usize, y: usize) -> bool {
+    if x == y {
+        return true;
+    }
+    if x < 256 || y < 256 {
+        return false;
+    }
+    let diff = if x > y { x - y } else { y - x };
+    diff <= 2 || diff * 1000 <= x
+}
+fn frontier(left: &[usize], right: &[usize]) -> usize {
+    let n = left.len();
+    let center = 2 * n + 1;
+    let mut best = vec![0usize; 4 * n + 3];
+    for edits in 0..2 * n + 1 {
+        for j in 0..edits + 1 {
+            let diag = center - edits + 2 * j;
+            let mut x = if j == 0 || (j < edits && best[diag - 1] < best[diag + 1]) {
+                best[diag + 1]
+            } else {
+                best[diag - 1] + 1
+            };
+            let mut y = x + center - diag;
+            while x < n && y < n && token_equal(left[x], right[y]) {
+                x += 1;
+                y += 1;
+            }
+            best[diag] = x;
+            if x == n && y == n {
+                return edits;
+            }
+        }
+    }
+    2 * n
+}
+fn extend_text(a: &[usize], left: usize, right: usize, limit: usize, back: bool) -> usize {
+    let mut score = 0i64;
+    let mut high = 0i64;
+    let mut best = 0usize;
+    for step in 0..limit {
+        let x = if back { left - step - 1 } else { left + step };
+        let y = if back { right - step - 1 } else { right + step };
+        if a[x] & 7 == a[y] & 7 {
+            score += 2;
+        } else {
+            score -= 3;
+        }
+        if score > high {
+            high = score;
+            best = step + 1;
+        }
+        if high - score > 9 {
+            break;
+        }
+    }
+    best * 256 + word_bits(high)
+}
+fn pattern_scan(a: &[usize], s: usize) -> usize {
+    let mut edges = vec![0usize; 16384];
+    let mut failures = vec![0usize; 1024];
+    let mut hits = vec![0usize; 1024];
+    let mut next = 1usize;
+    for id in 0..128 {
+        let mut node = 0usize;
+        let start = a[s + id] % 16000;
+        for j in 0..3 + id % 5 {
+            let index = node * 16 + (a[start + j] & 15);
+            if edges[index] == 0 {
+                edges[index] = next;
+                next += 1;
+            }
+            node = edges[index];
+        }
+        hits[node] += 1;
+    }
+    let mut queue = vec![0usize; 1024];
+    let mut front = 0usize;
+    let mut end = 1usize;
+    while front < end {
+        let parent = queue[front];
+        front += 1;
+        for c in 0..16 {
+            let child = edges[parent * 16 + c];
+            if child == 0 {
+                continue;
+            }
+            if parent != 0 {
+                let mut fallback = failures[parent];
+                while fallback != 0 && edges[fallback * 16 + c] == 0 {
+                    fallback = failures[fallback];
+                }
+                let suffix = edges[fallback * 16 + c];
+                failures[child] = suffix;
+                let inherited = hits[suffix];
+                hits[child] += inherited;
+            }
+            queue[end] = child;
+            end += 1;
+        }
+    }
+    let mut state = 0usize;
+    let mut h = 0usize;
+    for i in 0..16384 {
+        let c = a[i] & 15;
+        while state != 0 && edges[16 * state + c] == 0 {
+            state = failures[state];
+        }
+        state = edges[16 * state + c];
+        if hits[state] > 0 {
+            h = mix(h, mix(i, hits[state]));
+        }
+    }
+    h
+}
+
+fn text_extensions(a: &[usize], s: usize) -> usize {
+    let mut heads = vec![0usize; 4096];
+    let mut links = vec![0usize; 4097];
+    let mut h = 0usize;
+    for pass in 0..2 {
+        let start = s + pass * 8192;
+        let mut word = 0usize;
+        for i in 0..4096 {
+            word = ((word << 3) | (a[start + i] & 7)) & 4095;
+            if i < 3 {
+                continue;
+            }
+            if pass == 0 {
+                links[i + 1] = heads[word];
+                heads[word] = i + 1;
+            } else {
+                let mut j = heads[word];
+                while j != 0 {
+                    let smaller = if j < i + 1 { j } else { i + 1 };
+                    let larger = if j > i + 1 { j } else { i + 1 };
+                    let left = extend_text(a, s + j - 4, start + i - 3, smaller - 4, true);
+                    let right = extend_text(a, s + j, start + i + 1, 4096 - larger, false);
+                    h = mix(h, mix(left, right));
+                    j = links[j];
+                }
+            }
+        }
+    }
+    h
+}
+
+fn term_queries(a: &[usize], s: usize) -> usize {
+    let mut tags = vec![0usize; 8192];
+    let mut heads = vec![0usize; 16];
+    let mut links = vec![0usize; 768];
+    for i in 0..768 {
+        let pos = 1024 + i;
+        let symbol = a[s + pos] & 15;
+        tags[pos] = 16 + symbol;
+        for branch in 0..2 {
+            let child = pos * 2 + branch;
+            let v = a[s + child];
+            tags[child] = if v & 3 == 0 {
+                16 + ((v >> 8) & 3)
+            } else {
+                (v >> 8) & 15
+            };
+            tags[child * 2] = a[s + child * 2] & 15;
+            tags[child * 2 + 1] = a[s + child * 2 + 1] & 15;
+        }
+        if i < 512 {
+            links[i] = heads[symbol];
+            heads[symbol] = i + 1;
+        }
+    }
+    let mut bindings = vec![0usize; 8];
+    let mut h = 0usize;
+    for q in 512..768 {
+        let query = 1024 + q;
+        let mut candidate = heads[tags[query] - 16];
+        while candidate != 0 {
+            let id = candidate - 1;
+            for j in 0..8 {
+                bindings[j] = 0;
+            }
+            if unify_pair(query, 1024 + id, &tags, &mut bindings) {
+                h = mix(h, mix(query, id));
+            }
+            candidate = links[id];
+        }
+    }
+    h
+}
+
+fn rewrite_predicates(a: &[usize], s: usize) -> usize {
+    let mut path = vec![0usize; 256];
+    let mut tests = vec![0usize; 256];
+    for rule in 0..64 {
+        let mut node = 1usize;
+        for j in 0..4 {
+            let i = 4 * rule + j;
+            path[i] = node;
+            tests[i] = a[s + i] & 15;
+            node = node * 2 + ((a[s + i] >> 4) & 1);
+        }
+    }
+    let mut h = 0usize;
+    let mut captured = vec![0usize; 4];
+    for tree in 0..1024 {
+        let base = s + 16 * tree;
+        for rule in 0..64 {
+            for j in 0..4 {
+                captured[j] = 0;
+            }
+            let mut match_ok = true;
+            for k in 0..4 {
+                let i = 4 * rule + k;
+                let op = tests[i];
+                let value = 1 + (a[base + path[i]] & 7);
+                if op < 8 {
+                    if value != op + 1 {
+                        match_ok = false;
+                        break;
+                    }
+                } else if op < 12 {
+                    let slot = op - 8;
+                    if captured[slot] != 0 && captured[slot] != value {
+                        match_ok = false;
+                        break;
+                    }
+                    captured[slot] = value;
+                }
+            }
+            if match_ok {
+                h = mix(h, mix(rule, fold(&captured)));
+                break;
+            }
+        }
+    }
+    h
+}
+
+fn tolerant_diff(a: &[usize], s: usize) -> usize {
+    let mut left = vec![0usize; 512];
+    let mut right = vec![0usize; 512];
+    let mut h = 0usize;
+    for block in 0..8 {
+        for i in 0..512 {
+            let token = a[s + 512 * block + i];
+            let v = if token & 1 == 0 {
+                token & 255
+            } else {
+                256 + (token & 65535)
+            };
+            left[i] = v;
+            right[i] = if token % 13 == 0 {
+                token & 31
+            } else if v >= 256 {
+                v + token % 4
+            } else {
+                v
+            };
+        }
+        h = mix(h, frontier(&left, &right));
+    }
+    h
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args[0] == "list" {
-        print!("binary_sum\t76\ntree_sort\t20\nquick_sort\t26\nbitonic_sort\t20\ngravity_walk\t32\npath_match\t15\nackermann\t28\nfibonacci\t51\ntakeuchi\t15\nprefix_flips\t14\ntilings\t76\nexpressions\t45\nheap_sort\t20\nbubble_sort\t21\nconnect_four\t17\ndomino_game\t684\nmove_search\t23\nanagram_count\t8\nblock_sort\t14\nquad_edges\t62\ninsertion_tour\t12\nspanning_tree\t11\nfield_gather\t74\npatient_queues\t18\nepoch_stalls\t27\nassociative_recall\t98\ntrellis\t29\npair_force\t10\npole_sum\t59\nenergy_grid\t20\nsturm_roots\t11\npolynomial_roots\t54\nlimb_fibonacci\t90\nlist_reverse\t195\nlist_filter\t207\nhash_probe\t67\nhash_merge\t92\nword_frequency\t33\ntoggle_calls\t51\ntoggle_alloc\t93\ncongruential\t111\nsix_loops\t60\nreverse_copy\t120\nreverse_accumulate\t347\nconcatenate\t210\nreversed_lines\t192\ncolumn_sum\t97\nword_count\t122\ndictionary\t127\nmoments\t328\nskip_search\t419\napprox_match\t312\nlowercase\t165\nduplicate_xor\t646\ncount_bits\t49\nbit_reverse\t111\nfeedback_register\t371\nreflected_crc\t84\npivot_lu\t244\nstencil_product\t48\nneighbor_average\t167\nred_black\t138\npressure_step\t124\nflux_sweep\t124\nhomogeneous_points\t111\nedge_gradient\t197\nsimilar_area\t4\ninteger_root\t13\nsphere_hits\t44\ncircumcenter\t125\nconstrained_load\t15\nblocked_product\t75\ninteger_product\t85\nsingle_product\t70\nmatrix_four\t159\nspectral_power\t28\nrepeated_divide\t126\nwidened_dot\t347\ngradient_noise\t26\ncircle_fraction\t305\npartial_series\t54\norbit_anomaly\t31\nlens_trace\t35\nrational_integral\t362\nalternating_integral\t454\nsine_integral\t157\ncosine_integral\t87\ntangent_integral\t47\nsine_cosine\t74\nreciprocal_integral\t165\nweighted_sine\t66\ninstruction_search\t37\njump_moves\t20\nstream_stats\t46\nplacement_cost\t31\nsymbol_addresses\t37\ngrammar_closure\t386\ndeclarators\t24\nlexical_tokens\t37\ntoken_classes\t84\ncommon_opponents\t31\ngroup_liberties\t48\nrelocations\t217\nplot_transform\t347\nregister_machine\t39\nalias_expand\t31\ncolumn_widths\t177\ndecimal_multiply\t38\nsparse_prim\t15\npartition_gains\t105\nmaze_wave\t44\nfloat_sort\t19\nunrolled_hash\t151\nconstant_sum\t340\ninvariant_sum\t233\nfloat_sum\t416\nweighted_bases\t34\nprefix_code\t14\nrecord_update\t132\nfloating_records\t112\npoisoned_board\t153\nmaximum\t467\nsort_unique\t21\nopcode_dispatch\t109\nparameter_update\t32\naudio_transform\t20\nline_breaks\t57\ncomplex_fft\t96\nadaptive_decode\t37\nadaptive_encode\t33\npredictor_taps\t13\npitch_lag\t10\nbeam_sum\t59\ninverse_blocks\t40\ndisparity_codes\t73\nstream_permutation\t126\nword_feedback\t33\nfeistel_boxes\t47\nfeistel_words\t106\nmessage_schedule\t25\nrotating_add\t97\ncolumn_rounds\t54\n");
+        print!("reconstruct_audio\t28\npredict_audio\t27\nreconstruct_video\t95\nencode_video\t11\nwindowed_spectrum\t16\nregister_histogram\t11\nstack_expressions\t13\nbeta_reduce\t43\nlexical_eval\t22\nitem_closure\t94\nparser_tables\t51\ntree_cover\t29\ndispatch_coverage\t21\npattern_scan\t20\ntext_extensions\t15\nterm_queries\t11\nrewrite_predicates\t35\ntolerant_diff\t8\nbinary_sum\t76\ntree_sort\t20\nquick_sort\t26\nbitonic_sort\t20\ngravity_walk\t32\npath_match\t15\nackermann\t28\nfibonacci\t51\ntakeuchi\t15\nprefix_flips\t14\ntilings\t76\nexpressions\t45\nheap_sort\t20\nbubble_sort\t21\nconnect_four\t17\ndomino_game\t684\nmove_search\t23\nanagram_count\t8\nblock_sort\t14\nquad_edges\t62\ninsertion_tour\t12\nspanning_tree\t11\nfield_gather\t74\npatient_queues\t18\nepoch_stalls\t27\nassociative_recall\t98\ntrellis\t29\npair_force\t10\npole_sum\t59\nenergy_grid\t20\nsturm_roots\t11\npolynomial_roots\t54\nlimb_fibonacci\t90\nlist_reverse\t195\nlist_filter\t207\nhash_probe\t67\nhash_merge\t92\nword_frequency\t33\ntoggle_calls\t51\ntoggle_alloc\t93\ncongruential\t111\nsix_loops\t60\nreverse_copy\t120\nreverse_accumulate\t347\nconcatenate\t210\nreversed_lines\t192\ncolumn_sum\t97\nword_count\t122\ndictionary\t127\nmoments\t328\nskip_search\t419\napprox_match\t312\nlowercase\t165\nduplicate_xor\t646\ncount_bits\t49\nbit_reverse\t111\nfeedback_register\t371\nreflected_crc\t84\npivot_lu\t244\nstencil_product\t48\nneighbor_average\t167\nred_black\t138\npressure_step\t124\nflux_sweep\t124\nhomogeneous_points\t111\nedge_gradient\t197\nsimilar_area\t4\ninteger_root\t13\nsphere_hits\t44\ncircumcenter\t125\nconstrained_load\t15\nblocked_product\t75\ninteger_product\t85\nsingle_product\t70\nmatrix_four\t159\nspectral_power\t28\nrepeated_divide\t126\nwidened_dot\t347\ngradient_noise\t26\ncircle_fraction\t305\npartial_series\t54\norbit_anomaly\t31\nlens_trace\t35\nrational_integral\t362\nalternating_integral\t454\nsine_integral\t157\ncosine_integral\t87\ntangent_integral\t47\nsine_cosine\t74\nreciprocal_integral\t165\nweighted_sine\t66\ninstruction_search\t37\njump_moves\t20\nstream_stats\t46\nplacement_cost\t31\nsymbol_addresses\t37\ngrammar_closure\t386\ndeclarators\t24\nlexical_tokens\t37\ntoken_classes\t84\ncommon_opponents\t31\ngroup_liberties\t48\nrelocations\t217\nplot_transform\t347\nregister_machine\t39\nalias_expand\t31\ncolumn_widths\t177\ndecimal_multiply\t38\nsparse_prim\t15\npartition_gains\t105\nmaze_wave\t44\nfloat_sort\t19\nunrolled_hash\t151\nconstant_sum\t340\ninvariant_sum\t233\nfloat_sum\t416\nweighted_bases\t34\nprefix_code\t14\nrecord_update\t132\nfloating_records\t112\npoisoned_board\t153\nmaximum\t467\nsort_unique\t21\nopcode_dispatch\t109\nparameter_update\t32\naudio_transform\t20\nline_breaks\t57\ncomplex_fft\t96\nadaptive_decode\t37\nadaptive_encode\t33\npredictor_taps\t13\npitch_lag\t10\nbeam_sum\t59\ninverse_blocks\t40\ndisparity_codes\t73\nstream_permutation\t126\nword_feedback\t33\nfeistel_boxes\t47\nfeistel_words\t106\nmessage_schedule\t25\nrotating_add\t97\ncolumn_rounds\t54\n");
         return;
     }
     let reps: usize = args[0].parse().unwrap();
     assert!(reps > 0);
     let name = &args[1];
     let (n, program): (usize, fn(&[usize], usize) -> usize) = match name.as_str() {
+        "reconstruct_audio" => (4096, reconstruct_audio),
+        "predict_audio" => (4096, predict_audio),
+        "reconstruct_video" => (4096, reconstruct_video),
+        "encode_video" => (4096, encode_video),
+        "windowed_spectrum" => (128, windowed_spectrum),
+        "register_histogram" => (4096, register_histogram),
+        "stack_expressions" => (512, stack_expressions),
+        "beta_reduce" => (128, beta_reduce),
+        "lexical_eval" => (512, lexical_eval),
+        "item_closure" => (16, item_closure),
+        "parser_tables" => (8, parser_tables),
+        "tree_cover" => (2047, tree_cover),
+        "dispatch_coverage" => (4096, dispatch_coverage),
+        "pattern_scan" => (16384, pattern_scan),
+        "text_extensions" => (4096, text_extensions),
+        "term_queries" => (256, term_queries),
+        "rewrite_predicates" => (1024, rewrite_predicates),
+        "tolerant_diff" => (4096, tolerant_diff),
         "binary_sum" => (8191, binary_sum),
         "tree_sort" => (2048, tree_sort),
         "quick_sort" => (2048, quick_sort),
