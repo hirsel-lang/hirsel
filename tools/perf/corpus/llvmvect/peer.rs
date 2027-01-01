@@ -2246,10 +2246,612 @@ fn compare_blocks(
     (ns * 1000 / (rounds * size) as u128, hash)
 }
 
+fn find_zero_u8(a: &[u8]) -> usize {
+    for i in 0..a.len() {
+        if a[i] == 0 {
+            return i;
+        }
+    }
+    0
+}
+fn scan1_u8(rounds: usize, n: usize, stop: usize, find: fn(&[u8]) -> usize) -> (u128, u64) {
+    let mut a = vec![1u8; n];
+
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn first_mismatch_u8(a: &[u8], b: &[u8]) -> usize {
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return i;
+        }
+    }
+    0
+}
+fn scan2_u8(rounds: usize, n: usize, stop: usize, find: fn(&[u8], &[u8]) -> usize) -> (u128, u64) {
+    let mut a = vec![1u8; n];
+    let b = vec![1u8; n];
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a), black_box(&b)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn first_unit_product_u8(a: &[u8], b: &[u8], c: &[u8]) -> usize {
+    for i in 0..a.len() {
+        if (a[i] + b[i]) * c[i] == 1 {
+            return i;
+        }
+    }
+    0
+}
+fn scan3_u8(
+    rounds: usize,
+    n: usize,
+    stop: usize,
+    find: fn(&[u8], &[u8], &[u8]) -> usize,
+) -> (u128, u64) {
+    let mut a = vec![1u8; n];
+    let b = vec![1u8; n];
+    let c = vec![1u8; n];
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a), black_box(&b), black_box(&c)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn find_zero_u16(a: &[u16]) -> usize {
+    for i in 0..a.len() {
+        if a[i] == 0 {
+            return i;
+        }
+    }
+    0
+}
+fn scan1_u16(rounds: usize, n: usize, stop: usize, find: fn(&[u16]) -> usize) -> (u128, u64) {
+    let mut a = vec![1u16; n];
+
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn first_mismatch_u16(a: &[u16], b: &[u16]) -> usize {
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return i;
+        }
+    }
+    0
+}
+fn scan2_u16(
+    rounds: usize,
+    n: usize,
+    stop: usize,
+    find: fn(&[u16], &[u16]) -> usize,
+) -> (u128, u64) {
+    let mut a = vec![1u16; n];
+    let b = vec![1u16; n];
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a), black_box(&b)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn first_unit_product_u16(a: &[u16], b: &[u16], c: &[u16]) -> usize {
+    for i in 0..a.len() {
+        if (a[i] + b[i]) * c[i] == 1 {
+            return i;
+        }
+    }
+    0
+}
+fn scan3_u16(
+    rounds: usize,
+    n: usize,
+    stop: usize,
+    find: fn(&[u16], &[u16], &[u16]) -> usize,
+) -> (u128, u64) {
+    let mut a = vec![1u16; n];
+    let b = vec![1u16; n];
+    let c = vec![1u16; n];
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a), black_box(&b), black_box(&c)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn find_zero_u32(a: &[u32]) -> usize {
+    for i in 0..a.len() {
+        if a[i] == 0 {
+            return i;
+        }
+    }
+    0
+}
+fn scan1_u32(rounds: usize, n: usize, stop: usize, find: fn(&[u32]) -> usize) -> (u128, u64) {
+    let mut a = vec![1u32; n];
+
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn first_mismatch_u32(a: &[u32], b: &[u32]) -> usize {
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return i;
+        }
+    }
+    0
+}
+fn scan2_u32(
+    rounds: usize,
+    n: usize,
+    stop: usize,
+    find: fn(&[u32], &[u32]) -> usize,
+) -> (u128, u64) {
+    let mut a = vec![1u32; n];
+    let b = vec![1u32; n];
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a), black_box(&b)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn first_unit_product_u32(a: &[u32], b: &[u32], c: &[u32]) -> usize {
+    for i in 0..a.len() {
+        if (a[i] + b[i]) * c[i] == 1 {
+            return i;
+        }
+    }
+    0
+}
+fn scan3_u32(
+    rounds: usize,
+    n: usize,
+    stop: usize,
+    find: fn(&[u32], &[u32], &[u32]) -> usize,
+) -> (u128, u64) {
+    let mut a = vec![1u32; n];
+    let b = vec![1u32; n];
+    let c = vec![1u32; n];
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a), black_box(&b), black_box(&c)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn find_zero_u64(a: &[u64]) -> usize {
+    for i in 0..a.len() {
+        if a[i] == 0 {
+            return i;
+        }
+    }
+    0
+}
+fn scan1_u64(rounds: usize, n: usize, stop: usize, find: fn(&[u64]) -> usize) -> (u128, u64) {
+    let mut a = vec![1u64; n];
+
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn first_mismatch_u64(a: &[u64], b: &[u64]) -> usize {
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return i;
+        }
+    }
+    0
+}
+fn scan2_u64(
+    rounds: usize,
+    n: usize,
+    stop: usize,
+    find: fn(&[u64], &[u64]) -> usize,
+) -> (u128, u64) {
+    let mut a = vec![1u64; n];
+    let b = vec![1u64; n];
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a), black_box(&b)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn first_unit_product_u64(a: &[u64], b: &[u64], c: &[u64]) -> usize {
+    for i in 0..a.len() {
+        if (a[i] + b[i]) * c[i] == 1 {
+            return i;
+        }
+    }
+    0
+}
+fn scan3_u64(
+    rounds: usize,
+    n: usize,
+    stop: usize,
+    find: fn(&[u64], &[u64], &[u64]) -> usize,
+) -> (u128, u64) {
+    let mut a = vec![1u64; n];
+    let b = vec![1u64; n];
+    let c = vec![1u64; n];
+    if stop < n {
+        a[stop] = 0;
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        total = total.wrapping_add(find(black_box(&a), black_box(&b), black_box(&c)) as u64);
+    }
+    let ns = start.elapsed().as_nanos();
+    let visited = n.min(stop + 1);
+    (ns * 1000 / (rounds * visited) as u128, total)
+}
+
+fn xor_disjoint_4(a: &mut [i32], b: &[i32]) {
+    for i in 0..4 {
+        a[i] = a[i] ^ b[i];
+    }
+}
+fn time_xor_disjoint_4(rounds: usize) -> (u128, u64) {
+    let mut a = samples_i32(4, 17);
+    let b = samples_i32(4, 18);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_disjoint_4(black_box(&mut a), black_box(&b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4) as u128,
+        hash_i32(&a, 14695981039346656037),
+    )
+}
+
+fn xor_overlap_4(a: &mut [i32]) {
+    for i in 0..4 {
+        a[i] = a[i] ^ a[i + 3];
+    }
+}
+fn time_xor_overlap_4(rounds: usize) -> (u128, u64) {
+    let mut a = samples_i32(8, 17);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_overlap_4(black_box(&mut a));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4) as u128,
+        hash_i32(&a, 14695981039346656037),
+    )
+}
+
+fn xor_disjoint_16(a: &mut [i32], b: &[i32]) {
+    for i in 0..16 {
+        a[i] = a[i] ^ b[i];
+    }
+}
+fn time_xor_disjoint_16(rounds: usize) -> (u128, u64) {
+    let mut a = samples_i32(16, 17);
+    let b = samples_i32(16, 18);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_disjoint_16(black_box(&mut a), black_box(&b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 16) as u128,
+        hash_i32(&a, 14695981039346656037),
+    )
+}
+
+fn xor_overlap_16(a: &mut [i32]) {
+    for i in 0..16 {
+        a[i] = a[i] ^ a[i + 3];
+    }
+}
+fn time_xor_overlap_16(rounds: usize) -> (u128, u64) {
+    let mut a = samples_i32(32, 17);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_overlap_16(black_box(&mut a));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 16) as u128,
+        hash_i32(&a, 14695981039346656037),
+    )
+}
+
+fn xor_sum_disjoint_4(a: &mut [i32], b: &[i32], c: &[i32]) {
+    for i in 0..4 {
+        a[i] = a[i] ^ (b[i] + c[i]);
+    }
+}
+fn time_xor_sum_disjoint_4(rounds: usize) -> (u128, u64) {
+    let mut a = samples_i32(4, 17);
+    let b = samples_i32(4, 18);
+    let c = samples_i32(4, 19);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_sum_disjoint_4(black_box(&mut a), black_box(&b), black_box(&c));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4) as u128,
+        hash_i32(&a, 14695981039346656037),
+    )
+}
+
+fn xor_sum_overlap_4(a: &mut [i32], c: &[i32]) {
+    for i in 0..4 {
+        a[i] = a[i] ^ (a[i + 3] + c[i]);
+    }
+}
+fn time_xor_sum_overlap_4(rounds: usize) -> (u128, u64) {
+    let mut a = samples_i32(8, 17);
+    let c = samples_i32(4, 18);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_sum_overlap_4(black_box(&mut a), black_box(&c));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4) as u128,
+        hash_i32(&a, 14695981039346656037),
+    )
+}
+
+fn xor_sum_disjoint_16(a: &mut [i32], b: &[i32], c: &[i32]) {
+    for i in 0..16 {
+        a[i] = a[i] ^ (b[i] + c[i]);
+    }
+}
+fn time_xor_sum_disjoint_16(rounds: usize) -> (u128, u64) {
+    let mut a = samples_i32(16, 17);
+    let b = samples_i32(16, 18);
+    let c = samples_i32(16, 19);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_sum_disjoint_16(black_box(&mut a), black_box(&b), black_box(&c));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 16) as u128,
+        hash_i32(&a, 14695981039346656037),
+    )
+}
+
+fn xor_sum_overlap_16(a: &mut [i32], c: &[i32]) {
+    for i in 0..16 {
+        a[i] = a[i] ^ (a[i + 3] + c[i]);
+    }
+}
+fn time_xor_sum_overlap_16(rounds: usize) -> (u128, u64) {
+    let mut a = samples_i32(32, 17);
+    let c = samples_i32(16, 18);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_sum_overlap_16(black_box(&mut a), black_box(&c));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 16) as u128,
+        hash_i32(&a, 14695981039346656037),
+    )
+}
+
+fn scaled_add_disjoint_2(a: &mut [f64], b: &[f64]) {
+    let gain = b[0];
+    for i in 0..2 {
+        a[i] = a[i] + gain * b[i];
+    }
+}
+fn time_scaled_add_disjoint_2(rounds: usize) -> (u128, u64) {
+    let mut a = samples_f64(2, 17, 0);
+    let b = samples_f64(2, 18, 0);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        scaled_add_disjoint_2(black_box(&mut a), black_box(&b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 2) as u128,
+        hash_f64(&a, 14695981039346656037),
+    )
+}
+
+fn self_scaled_add_disjoint_2(a: &mut [f64], b: &[f64]) {
+    let gain = a[0];
+    for i in 0..2 {
+        a[i] = a[i] + gain * b[i];
+    }
+}
+fn time_self_scaled_add_disjoint_2(rounds: usize) -> (u128, u64) {
+    let mut a = samples_f64(2, 17, 0);
+    let mut b = samples_f64(2, 18, 0);
+    b[0] = -2.0;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        self_scaled_add_disjoint_2(black_box(&mut a), black_box(&b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 2) as u128,
+        hash_f64(&a, 14695981039346656037),
+    )
+}
+
+fn scaled_add_disjoint_3(a: &mut [f64], b: &[f64]) {
+    let gain = b[0];
+    for i in 0..3 {
+        a[i] = a[i] + gain * b[i];
+    }
+}
+fn time_scaled_add_disjoint_3(rounds: usize) -> (u128, u64) {
+    let mut a = samples_f64(3, 17, 0);
+    let b = samples_f64(3, 18, 0);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        scaled_add_disjoint_3(black_box(&mut a), black_box(&b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_f64(&a, 14695981039346656037),
+    )
+}
+
+fn self_scaled_add_disjoint_3(a: &mut [f64], b: &[f64]) {
+    let gain = a[0];
+    for i in 0..3 {
+        a[i] = a[i] + gain * b[i];
+    }
+}
+fn time_self_scaled_add_disjoint_3(rounds: usize) -> (u128, u64) {
+    let mut a = samples_f64(3, 17, 0);
+    let mut b = samples_f64(3, 18, 0);
+    b[0] = -2.0;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        self_scaled_add_disjoint_3(black_box(&mut a), black_box(&b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_f64(&a, 14695981039346656037),
+    )
+}
+
+fn scaled_add_disjoint_4(a: &mut [f64], b: &[f64]) {
+    let gain = b[0];
+    for i in 0..4 {
+        a[i] = a[i] + gain * b[i];
+    }
+}
+fn time_scaled_add_disjoint_4(rounds: usize) -> (u128, u64) {
+    let mut a = samples_f64(4, 17, 0);
+    let b = samples_f64(4, 18, 0);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        scaled_add_disjoint_4(black_box(&mut a), black_box(&b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4) as u128,
+        hash_f64(&a, 14695981039346656037),
+    )
+}
+
+fn self_scaled_add_disjoint_4(a: &mut [f64], b: &[f64]) {
+    let gain = a[0];
+    for i in 0..4 {
+        a[i] = a[i] + gain * b[i];
+    }
+}
+fn time_self_scaled_add_disjoint_4(rounds: usize) -> (u128, u64) {
+    let mut a = samples_f64(4, 17, 0);
+    let mut b = samples_f64(4, 18, 0);
+    b[0] = -2.0;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        self_scaled_add_disjoint_4(black_box(&mut a), black_box(&b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4) as u128,
+        hash_f64(&a, 14695981039346656037),
+    )
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args[1] == "list" {
-        print!("angle_atan2_f64\t117\nblock2_cos_f32\t93\nblock2_sin_f32\t55\nblock4_abs_f32\t570\nblock4_acos_f32\t37\nblock4_acosh_f32\t17\nblock4_asin_f32\t41\nblock4_asinh_f32\t16\nblock4_atan2_f32\t10\nblock4_atan_f32\t45\nblock4_atanh_f32\t17\nblock4_ceil_f32\t650\nblock4_cos_f32\t54\nblock4_cosh_f32\t31\nblock4_exp_f32\t84\nblock4_exp_m1_f32\t31\nblock4_floor_f32\t652\nblock4_ln_1p_f32\t26\nblock4_ln_f32\t33\nblock4_logb_f32\t117\nblock4_sin_f32\t63\nblock4_sinh_f32\t36\nblock4_sqrt_f32\t291\nblock4_tan_f32\t16\nblock4_tanh_f32\t15\ncopy_two_i64\t1165\nfixed_abs_f32\t4189\nfixed_abs_f64\t4257\nfixed_acos_f32\t305\nfixed_acos_f64\t368\nfixed_acosh_f32\t85\nfixed_acosh_f64\t149\nfixed_asin_f32\t479\nfixed_asin_f64\t292\nfixed_asinh_f32\t139\nfixed_asinh_f64\t147\nfixed_atan2_f32\t122\nfixed_atan2_f64\t134\nfixed_atan_f32\t364\nfixed_atan_f64\t355\nfixed_atanh_f32\t163\nfixed_atanh_f64\t181\nfixed_cbrt_f32\t209\nfixed_cbrt_f64\t152\nfixed_ceil_f32\t5244\nfixed_ceil_f64\t9251\nfixed_copysign_f32\t3545\nfixed_copysign_f64\t3759\nfixed_cos_f32\t759\nfixed_cos_f64\t394\nfixed_cosh_f32\t83\nfixed_cosh_f64\t266\nfixed_exp10_f32\t132\nfixed_exp10_f64\t137\nfixed_exp2_f32\t825\nfixed_exp2_f64\t950\nfixed_exp_f32\t676\nfixed_exp_f64\t585\nfixed_exp_m1_f32\t251\nfixed_exp_m1_f64\t251\nfixed_fdim_f32\t1935\nfixed_fdim_f64\t1661\nfixed_floor_f32\t5051\nfixed_floor_f64\t9302\nfixed_fma_f32\t3405\nfixed_fma_f64\t5634\nfixed_fmod_f32\t485\nfixed_fmod_f64\t631\nfixed_hypot_f32\t115\nfixed_hypot_f64\t136\nfixed_ilogb_f32\t564\nfixed_ilogb_f64\t409\nfixed_ldexp_f32\t425\nfixed_ldexp_f64\t415\nfixed_ln_1p_f32\t270\nfixed_ln_1p_f64\t297\nfixed_ln_f32\t254\nfixed_ln_f64\t366\nfixed_log10_f32\t316\nfixed_log10_f64\t301\nfixed_log2_f32\t355\nfixed_log2_f64\t203\nfixed_max_f32\t2933\nfixed_max_f64\t2938\nfixed_min_f32\t2938\nfixed_min_f64\t3141\nfixed_modf_f32\t1273\nfixed_modf_f64\t1199\nfixed_nextafter_f32\t3319\nfixed_nextafter_f64\t4011\nfixed_powf_f32\t126\nfixed_powf_f64\t135\nfixed_round_even_f32\t5391\nfixed_round_even_f64\t9434\nfixed_round_f32\t5750\nfixed_round_f64\t5698\nfixed_sin_cos_f32\t490\nfixed_sin_cos_f64\t247\nfixed_sin_f32\t961\nfixed_sin_f64\t341\nfixed_sinh_f32\t293\nfixed_sinh_f64\t217\nfixed_sqrt_f32\t2355\nfixed_sqrt_f64\t1482\nfixed_tan_f32\t132\nfixed_tan_f64\t150\nfixed_tanh_f32\t110\nfixed_tanh_f64\t147\nfixed_trunc_f32\t5074\nfixed_trunc_f64\t9001\nindex_acos_f32\t685\nindex_acos_f64\t336\nindex_acosh_f32\t128\nindex_acosh_f64\t145\nindex_asin_f32\t983\nindex_asin_f64\t357\nindex_asinh_f32\t139\nindex_asinh_f64\t121\nindex_atan2_f32\t89\nindex_atan2_f64\t130\nindex_atan_f32\t216\nindex_atan_f64\t250\nindex_atanh_f32\t766\nindex_atanh_f64\t632\nindex_cbrt_f32\t215\nindex_cbrt_f64\t164\nindex_cos_f32\t248\nindex_cos_f64\t248\nindex_cosh_f32\t385\nindex_cosh_f64\t438\nindex_exp10_f32\t163\nindex_exp10_f64\t171\nindex_exp2_f32\t713\nindex_exp2_f64\t721\nindex_exp_f32\t522\nindex_exp_f64\t292\nindex_exp_m1_f32\t227\nindex_exp_m1_f64\t337\nindex_ln_1p_f32\t254\nindex_ln_1p_f64\t285\nindex_ln_f32\t367\nindex_ln_f64\t545\nindex_log10_f32\t293\nindex_log10_f64\t313\nindex_log2_f32\t291\nindex_log2_f64\t432\nindex_round_f32\t3415\nindex_round_f64\t3517\nindex_sin_f32\t243\nindex_sin_f64\t246\nindex_sinh_f32\t339\nindex_sinh_f64\t377\nindex_sqrt_f32\t2317\nindex_sqrt_f64\t1460\nindex_tan_f32\t97\nindex_tan_f64\t107\nindex_tanh_f32\t981\nindex_tanh_f64\t1284\nmap_abs_f32\t504\nmap_acos_f32\t36\nmap_acos_f64\t43\nmap_acosh_f32\t17\nmap_acosh_f64\t19\nmap_asin_f32\t58\nmap_asin_f64\t45\nmap_asinh_f32\t17\nmap_asinh_f64\t18\nmap_atan2_f32\t15\nmap_atan2_f64\t14\nmap_atan_f32\t44\nmap_atan_f64\t44\nmap_atanh_f32\t19\nmap_atanh_f64\t23\nmap_cbrt_f32\t27\nmap_cbrt_f64\t19\nmap_ceil_f32\t687\nmap_cos_f32\t94\nmap_cos_f64\t49\nmap_cosh_f32\t36\nmap_cosh_f64\t35\nmap_exp10_f32\t16\nmap_exp10_f64\t17\nmap_exp2_f32\t102\nmap_exp2_f64\t88\nmap_exp_f32\t81\nmap_exp_f64\t71\nmap_exp_m1_f32\t31\nmap_exp_m1_f64\t32\nmap_floor_f32\t695\nmap_hypot_f32\t14\nmap_hypot_f64\t17\nmap_ln_1p_f32\t34\nmap_ln_1p_f64\t36\nmap_ln_f32\t33\nmap_ln_f64\t45\nmap_log10_f32\t38\nmap_log10_f64\t37\nmap_log2_f32\t44\nmap_log2_f64\t62\nmap_logb_f32\t111\nmap_nextafter_f32\t472\nmap_nextafter_f64\t461\nmap_powf_f32\t15\nmap_powf_f64\t17\nmap_remainder_f32\t207\nmap_remainder_f64\t205\nmap_sin_f32\t118\nmap_sin_f64\t31\nmap_sinh_f32\t29\nmap_sinh_f64\t26\nmap_sqrt_f32\t290\nmap_tan_f32\t16\nmap_tan_f64\t18\nmap_tanh_f32\t15\nmap_tanh_f64\t17\npair_acos_f32\t14\npair_acos_f64\t16\npair_asin_f32\t25\npair_asin_f64\t19\npair_atan_f32\t17\npair_atan_f64\t19\npair_cbrt_f32\t11\npair_cbrt_f64\t8\npair_cos_f32\t34\npair_cos_f64\t20\npair_exp_f32\t33\npair_exp_f64\t15\npair_sin_f32\t41\npair_sin_f64\t17\npair_sinh_f32\t15\npair_sinh_f64\t11\npower_powf_f32\t113\npower_powf_f64\t135\nbytes_equal15_first\t2817\nbytes_equal15_last\t2813\nbytes_equal15_mid\t1699\nbytes_equal15_none\t2993\nbytes_equal16_first\t4942\nbytes_equal16_last\t4677\nbytes_equal16_mid\t4952\nbytes_equal16_none\t4668\nbytes_equal1_first\t288\nbytes_equal1_none\t266\nbytes_equal2_first\t611\nbytes_equal2_mid\t616\nbytes_equal2_none\t631\nbytes_equal31_first\t5764\nbytes_equal31_last\t4849\nbytes_equal31_mid\t4559\nbytes_equal31_none\t5431\nbytes_equal32_first\t6358\nbytes_equal32_last\t6916\nbytes_equal32_mid\t6325\nbytes_equal32_none\t6358\nbytes_equal3_first\t568\nbytes_equal3_last\t545\nbytes_equal3_mid\t563\nbytes_equal3_none\t604\nbytes_equal4_first\t1318\nbytes_equal4_last\t738\nbytes_equal4_mid\t649\nbytes_equal4_none\t682\nbytes_equal5_first\t534\nbytes_equal5_last\t536\nbytes_equal5_mid\t574\nbytes_equal5_none\t538\nbytes_equal63_first\t6898\nbytes_equal63_last\t4473\nbytes_equal63_mid\t7078\nbytes_equal63_none\t5842\nbytes_equal64_first\t6744\nbytes_equal64_last\t4731\nbytes_equal64_mid\t5086\nbytes_equal64_none\t5827\nbytes_equal6_first\t563\nbytes_equal6_last\t702\nbytes_equal6_mid\t632\nbytes_equal6_none\t717\nbytes_equal7_first\t729\nbytes_equal7_last\t819\nbytes_equal7_mid\t815\nbytes_equal7_none\t913\nbytes_equal8_first\t1237\nbytes_equal8_last\t1097\nbytes_equal8_mid\t1379\nbytes_equal8_none\t1297\nbytes_greater15_first\t1510\nbytes_greater15_last\t1648\nbytes_greater15_mid\t1653\nbytes_greater15_none\t2982\nbytes_greater16_first\t2645\nbytes_greater16_last\t2974\nbytes_greater16_mid\t2974\nbytes_greater16_none\t3003\nbytes_greater1_first\t353\nbytes_greater1_none\t333\nbytes_greater2_first\t385\nbytes_greater2_mid\t322\nbytes_greater2_none\t411\nbytes_greater31_first\t5267\nbytes_greater31_last\t5723\nbytes_greater31_mid\t5764\nbytes_greater31_none\t5644\nbytes_greater32_first\t5841\nbytes_greater32_last\t6510\nbytes_greater32_mid\t5827\nbytes_greater32_none\t5955\nbytes_greater3_first\t569\nbytes_greater3_last\t583\nbytes_greater3_mid\t475\nbytes_greater3_none\t620\nbytes_greater4_first\t776\nbytes_greater4_last\t775\nbytes_greater4_mid\t775\nbytes_greater4_none\t830\nbytes_greater5_first\t959\nbytes_greater5_last\t958\nbytes_greater5_mid\t156\nbytes_greater5_none\t1030\nbytes_greater63_first\t10175\nbytes_greater63_last\t9539\nbytes_greater63_mid\t11971\nbytes_greater63_none\t10008\nbytes_greater64_first\t12716\nbytes_greater64_last\t10661\nbytes_greater64_mid\t11909\nbytes_greater64_none\t11968\nbytes_greater6_first\t1143\nbytes_greater6_last\t1146\nbytes_greater6_mid\t1141\nbytes_greater6_none\t1164\nbytes_greater7_first\t1329\nbytes_greater7_last\t914\nbytes_greater7_mid\t777\nbytes_greater7_none\t826\nbytes_greater8_first\t589\nbytes_greater8_last\t1434\nbytes_greater8_mid\t1074\nbytes_greater8_none\t1631\nbytes_less15_first\t2479\nbytes_less15_last\t2487\nbytes_less15_mid\t2502\nbytes_less15_none\t2873\nbytes_less16_first\t1739\nbytes_less16_last\t1848\nbytes_less16_mid\t2062\nbytes_less16_none\t3154\nbytes_less1_first\t321\nbytes_less1_none\t355\nbytes_less2_first\t384\nbytes_less2_mid\t385\nbytes_less2_none\t417\nbytes_less31_first\t5750\nbytes_less31_last\t5764\nbytes_less31_mid\t5764\nbytes_less31_none\t6171\nbytes_less32_first\t6510\nbytes_less32_last\t5183\nbytes_less32_mid\t5217\nbytes_less32_none\t6510\nbytes_less3_first\t580\nbytes_less3_last\t568\nbytes_less3_mid\t545\nbytes_less3_none\t604\nbytes_less4_first\t753\nbytes_less4_last\t775\nbytes_less4_mid\t500\nbytes_less4_none\t517\nbytes_less5_first\t844\nbytes_less5_last\t806\nbytes_less5_mid\t759\nbytes_less5_none\t669\nbytes_less63_first\t7703\nbytes_less63_last\t7204\nbytes_less63_mid\t8363\nbytes_less63_none\t11684\nbytes_less64_first\t12585\nbytes_less64_last\t10948\nbytes_less64_mid\t11681\nbytes_less64_none\t12716\nbytes_less6_first\t1082\nbytes_less6_last\t1138\nbytes_less6_mid\t1092\nbytes_less6_none\t1212\nbytes_less7_first\t1257\nbytes_less7_last\t120\nbytes_less7_mid\t790\nbytes_less7_none\t869\nbytes_less8_first\t963\nbytes_less8_last\t982\nbytes_less8_mid\t1317\nbytes_less8_none\t1628\n");
+        print!("angle_atan2_f64\t117\nblock2_cos_f32\t93\nblock2_sin_f32\t55\nblock4_abs_f32\t570\nblock4_acos_f32\t37\nblock4_acosh_f32\t17\nblock4_asin_f32\t41\nblock4_asinh_f32\t16\nblock4_atan2_f32\t10\nblock4_atan_f32\t45\nblock4_atanh_f32\t17\nblock4_ceil_f32\t650\nblock4_cos_f32\t54\nblock4_cosh_f32\t31\nblock4_exp_f32\t84\nblock4_exp_m1_f32\t31\nblock4_floor_f32\t652\nblock4_ln_1p_f32\t26\nblock4_ln_f32\t33\nblock4_logb_f32\t117\nblock4_sin_f32\t63\nblock4_sinh_f32\t36\nblock4_sqrt_f32\t291\nblock4_tan_f32\t16\nblock4_tanh_f32\t15\ncopy_two_i64\t1165\nfixed_abs_f32\t4189\nfixed_abs_f64\t4257\nfixed_acos_f32\t305\nfixed_acos_f64\t368\nfixed_acosh_f32\t85\nfixed_acosh_f64\t149\nfixed_asin_f32\t479\nfixed_asin_f64\t292\nfixed_asinh_f32\t139\nfixed_asinh_f64\t147\nfixed_atan2_f32\t122\nfixed_atan2_f64\t134\nfixed_atan_f32\t364\nfixed_atan_f64\t355\nfixed_atanh_f32\t163\nfixed_atanh_f64\t181\nfixed_cbrt_f32\t209\nfixed_cbrt_f64\t152\nfixed_ceil_f32\t5244\nfixed_ceil_f64\t9251\nfixed_copysign_f32\t3545\nfixed_copysign_f64\t3759\nfixed_cos_f32\t759\nfixed_cos_f64\t394\nfixed_cosh_f32\t83\nfixed_cosh_f64\t266\nfixed_exp10_f32\t132\nfixed_exp10_f64\t137\nfixed_exp2_f32\t825\nfixed_exp2_f64\t950\nfixed_exp_f32\t676\nfixed_exp_f64\t585\nfixed_exp_m1_f32\t251\nfixed_exp_m1_f64\t251\nfixed_fdim_f32\t1935\nfixed_fdim_f64\t1661\nfixed_floor_f32\t5051\nfixed_floor_f64\t9302\nfixed_fma_f32\t3405\nfixed_fma_f64\t5634\nfixed_fmod_f32\t485\nfixed_fmod_f64\t631\nfixed_hypot_f32\t115\nfixed_hypot_f64\t136\nfixed_ilogb_f32\t564\nfixed_ilogb_f64\t409\nfixed_ldexp_f32\t425\nfixed_ldexp_f64\t415\nfixed_ln_1p_f32\t270\nfixed_ln_1p_f64\t297\nfixed_ln_f32\t254\nfixed_ln_f64\t366\nfixed_log10_f32\t316\nfixed_log10_f64\t301\nfixed_log2_f32\t355\nfixed_log2_f64\t203\nfixed_max_f32\t2933\nfixed_max_f64\t2938\nfixed_min_f32\t2938\nfixed_min_f64\t3141\nfixed_modf_f32\t1273\nfixed_modf_f64\t1199\nfixed_nextafter_f32\t3319\nfixed_nextafter_f64\t4011\nfixed_powf_f32\t126\nfixed_powf_f64\t135\nfixed_round_even_f32\t5391\nfixed_round_even_f64\t9434\nfixed_round_f32\t5750\nfixed_round_f64\t5698\nfixed_sin_cos_f32\t490\nfixed_sin_cos_f64\t247\nfixed_sin_f32\t961\nfixed_sin_f64\t341\nfixed_sinh_f32\t293\nfixed_sinh_f64\t217\nfixed_sqrt_f32\t2355\nfixed_sqrt_f64\t1482\nfixed_tan_f32\t132\nfixed_tan_f64\t150\nfixed_tanh_f32\t110\nfixed_tanh_f64\t147\nfixed_trunc_f32\t5074\nfixed_trunc_f64\t9001\nindex_acos_f32\t685\nindex_acos_f64\t336\nindex_acosh_f32\t128\nindex_acosh_f64\t145\nindex_asin_f32\t983\nindex_asin_f64\t357\nindex_asinh_f32\t139\nindex_asinh_f64\t121\nindex_atan2_f32\t89\nindex_atan2_f64\t130\nindex_atan_f32\t216\nindex_atan_f64\t250\nindex_atanh_f32\t766\nindex_atanh_f64\t632\nindex_cbrt_f32\t215\nindex_cbrt_f64\t164\nindex_cos_f32\t248\nindex_cos_f64\t248\nindex_cosh_f32\t385\nindex_cosh_f64\t438\nindex_exp10_f32\t163\nindex_exp10_f64\t171\nindex_exp2_f32\t713\nindex_exp2_f64\t721\nindex_exp_f32\t522\nindex_exp_f64\t292\nindex_exp_m1_f32\t227\nindex_exp_m1_f64\t337\nindex_ln_1p_f32\t254\nindex_ln_1p_f64\t285\nindex_ln_f32\t367\nindex_ln_f64\t545\nindex_log10_f32\t293\nindex_log10_f64\t313\nindex_log2_f32\t291\nindex_log2_f64\t432\nindex_round_f32\t3415\nindex_round_f64\t3517\nindex_sin_f32\t243\nindex_sin_f64\t246\nindex_sinh_f32\t339\nindex_sinh_f64\t377\nindex_sqrt_f32\t2317\nindex_sqrt_f64\t1460\nindex_tan_f32\t97\nindex_tan_f64\t107\nindex_tanh_f32\t981\nindex_tanh_f64\t1284\nmap_abs_f32\t504\nmap_acos_f32\t36\nmap_acos_f64\t43\nmap_acosh_f32\t17\nmap_acosh_f64\t19\nmap_asin_f32\t58\nmap_asin_f64\t45\nmap_asinh_f32\t17\nmap_asinh_f64\t18\nmap_atan2_f32\t15\nmap_atan2_f64\t14\nmap_atan_f32\t44\nmap_atan_f64\t44\nmap_atanh_f32\t19\nmap_atanh_f64\t23\nmap_cbrt_f32\t27\nmap_cbrt_f64\t19\nmap_ceil_f32\t687\nmap_cos_f32\t94\nmap_cos_f64\t49\nmap_cosh_f32\t36\nmap_cosh_f64\t35\nmap_exp10_f32\t16\nmap_exp10_f64\t17\nmap_exp2_f32\t102\nmap_exp2_f64\t88\nmap_exp_f32\t81\nmap_exp_f64\t71\nmap_exp_m1_f32\t31\nmap_exp_m1_f64\t32\nmap_floor_f32\t695\nmap_hypot_f32\t14\nmap_hypot_f64\t17\nmap_ln_1p_f32\t34\nmap_ln_1p_f64\t36\nmap_ln_f32\t33\nmap_ln_f64\t45\nmap_log10_f32\t38\nmap_log10_f64\t37\nmap_log2_f32\t44\nmap_log2_f64\t62\nmap_logb_f32\t111\nmap_nextafter_f32\t472\nmap_nextafter_f64\t461\nmap_powf_f32\t15\nmap_powf_f64\t17\nmap_remainder_f32\t207\nmap_remainder_f64\t205\nmap_sin_f32\t118\nmap_sin_f64\t31\nmap_sinh_f32\t29\nmap_sinh_f64\t26\nmap_sqrt_f32\t290\nmap_tan_f32\t16\nmap_tan_f64\t18\nmap_tanh_f32\t15\nmap_tanh_f64\t17\npair_acos_f32\t14\npair_acos_f64\t16\npair_asin_f32\t25\npair_asin_f64\t19\npair_atan_f32\t17\npair_atan_f64\t19\npair_cbrt_f32\t11\npair_cbrt_f64\t8\npair_cos_f32\t34\npair_cos_f64\t20\npair_exp_f32\t33\npair_exp_f64\t15\npair_sin_f32\t41\npair_sin_f64\t17\npair_sinh_f32\t15\npair_sinh_f64\t11\npower_powf_f32\t113\npower_powf_f64\t135\nbytes_equal15_first\t2817\nbytes_equal15_last\t2813\nbytes_equal15_mid\t1699\nbytes_equal15_none\t2993\nbytes_equal16_first\t4942\nbytes_equal16_last\t4677\nbytes_equal16_mid\t4952\nbytes_equal16_none\t4668\nbytes_equal1_first\t288\nbytes_equal1_none\t266\nbytes_equal2_first\t611\nbytes_equal2_mid\t616\nbytes_equal2_none\t631\nbytes_equal31_first\t5764\nbytes_equal31_last\t4849\nbytes_equal31_mid\t4559\nbytes_equal31_none\t5431\nbytes_equal32_first\t6358\nbytes_equal32_last\t6916\nbytes_equal32_mid\t6325\nbytes_equal32_none\t6358\nbytes_equal3_first\t568\nbytes_equal3_last\t545\nbytes_equal3_mid\t563\nbytes_equal3_none\t604\nbytes_equal4_first\t1318\nbytes_equal4_last\t738\nbytes_equal4_mid\t649\nbytes_equal4_none\t682\nbytes_equal5_first\t534\nbytes_equal5_last\t536\nbytes_equal5_mid\t574\nbytes_equal5_none\t538\nbytes_equal63_first\t6898\nbytes_equal63_last\t4473\nbytes_equal63_mid\t7078\nbytes_equal63_none\t5842\nbytes_equal64_first\t6744\nbytes_equal64_last\t4731\nbytes_equal64_mid\t5086\nbytes_equal64_none\t5827\nbytes_equal6_first\t563\nbytes_equal6_last\t702\nbytes_equal6_mid\t632\nbytes_equal6_none\t717\nbytes_equal7_first\t729\nbytes_equal7_last\t819\nbytes_equal7_mid\t815\nbytes_equal7_none\t913\nbytes_equal8_first\t1237\nbytes_equal8_last\t1097\nbytes_equal8_mid\t1379\nbytes_equal8_none\t1297\nbytes_greater15_first\t1510\nbytes_greater15_last\t1648\nbytes_greater15_mid\t1653\nbytes_greater15_none\t2982\nbytes_greater16_first\t2645\nbytes_greater16_last\t2974\nbytes_greater16_mid\t2974\nbytes_greater16_none\t3003\nbytes_greater1_first\t353\nbytes_greater1_none\t333\nbytes_greater2_first\t385\nbytes_greater2_mid\t322\nbytes_greater2_none\t411\nbytes_greater31_first\t5267\nbytes_greater31_last\t5723\nbytes_greater31_mid\t5764\nbytes_greater31_none\t5644\nbytes_greater32_first\t5841\nbytes_greater32_last\t6510\nbytes_greater32_mid\t5827\nbytes_greater32_none\t5955\nbytes_greater3_first\t569\nbytes_greater3_last\t583\nbytes_greater3_mid\t475\nbytes_greater3_none\t620\nbytes_greater4_first\t776\nbytes_greater4_last\t775\nbytes_greater4_mid\t775\nbytes_greater4_none\t830\nbytes_greater5_first\t959\nbytes_greater5_last\t958\nbytes_greater5_mid\t156\nbytes_greater5_none\t1030\nbytes_greater63_first\t10175\nbytes_greater63_last\t9539\nbytes_greater63_mid\t11971\nbytes_greater63_none\t10008\nbytes_greater64_first\t12716\nbytes_greater64_last\t10661\nbytes_greater64_mid\t11909\nbytes_greater64_none\t11968\nbytes_greater6_first\t1143\nbytes_greater6_last\t1146\nbytes_greater6_mid\t1141\nbytes_greater6_none\t1164\nbytes_greater7_first\t1329\nbytes_greater7_last\t914\nbytes_greater7_mid\t777\nbytes_greater7_none\t826\nbytes_greater8_first\t589\nbytes_greater8_last\t1434\nbytes_greater8_mid\t1074\nbytes_greater8_none\t1631\nbytes_less15_first\t2479\nbytes_less15_last\t2487\nbytes_less15_mid\t2502\nbytes_less15_none\t2873\nbytes_less16_first\t1739\nbytes_less16_last\t1848\nbytes_less16_mid\t2062\nbytes_less16_none\t3154\nbytes_less1_first\t321\nbytes_less1_none\t355\nbytes_less2_first\t384\nbytes_less2_mid\t385\nbytes_less2_none\t417\nbytes_less31_first\t5750\nbytes_less31_last\t5764\nbytes_less31_mid\t5764\nbytes_less31_none\t6171\nbytes_less32_first\t6510\nbytes_less32_last\t5183\nbytes_less32_mid\t5217\nbytes_less32_none\t6510\nbytes_less3_first\t580\nbytes_less3_last\t568\nbytes_less3_mid\t545\nbytes_less3_none\t604\nbytes_less4_first\t753\nbytes_less4_last\t775\nbytes_less4_mid\t500\nbytes_less4_none\t517\nbytes_less5_first\t844\nbytes_less5_last\t806\nbytes_less5_mid\t759\nbytes_less5_none\t669\nbytes_less63_first\t7703\nbytes_less63_last\t7204\nbytes_less63_mid\t8363\nbytes_less63_none\t11684\nbytes_less64_first\t12585\nbytes_less64_last\t10948\nbytes_less64_mid\t11681\nbytes_less64_none\t12716\nbytes_less6_first\t1082\nbytes_less6_last\t1138\nbytes_less6_mid\t1092\nbytes_less6_none\t1212\nbytes_less7_first\t1257\nbytes_less7_last\t120\nbytes_less7_mid\t790\nbytes_less7_none\t869\nbytes_less8_first\t963\nbytes_less8_last\t982\nbytes_less8_mid\t1317\nbytes_less8_none\t1628\nfind_zero_u16_first_10\t2795639\nfind_zero_u16_first_16\t2754062\nfind_zero_u16_first_256\t2835271\nfind_zero_u16_first_28\t2801905\nfind_zero_u16_first_51\t2822467\nfind_zero_u16_first_999\t2815315\nfind_zero_u16_middle_10\t863558\nfind_zero_u16_middle_16\t609496\nfind_zero_u16_middle_256\t38471\nfind_zero_u16_middle_28\t420080\nfind_zero_u16_middle_51\t253036\nfind_zero_u16_middle_999\t13080\nfind_zero_u16_none_10\t569801\nfind_zero_u16_none_16\t392095\nfind_zero_u16_none_256\t24928\nfind_zero_u16_none_28\t160948\nfind_zero_u16_none_51\t104687\nfind_zero_u16_none_999\t6126\nfind_zero_u32_first_10\t2876043\nfind_zero_u32_first_16\t2915452\nfind_zero_u32_first_256\t2919708\nfind_zero_u32_first_28\t2847380\nfind_zero_u32_first_51\t2917153\nfind_zero_u32_first_999\t2843332\nfind_zero_u32_middle_10\t876271\nfind_zero_u32_middle_16\t641890\nfind_zero_u32_middle_256\t49313\nfind_zero_u32_middle_28\t300300\nfind_zero_u32_middle_51\t252704\nfind_zero_u32_middle_999\t13149\nfind_zero_u32_none_10\t568505\nfind_zero_u32_none_16\t369822\nfind_zero_u32_none_256\t25955\nfind_zero_u32_none_28\t170068\nfind_zero_u32_none_51\t112495\nfind_zero_u32_none_999\t4381\nfind_zero_u64_first_10\t2919708\nfind_zero_u64_first_16\t2842524\nfind_zero_u64_first_256\t2919708\nfind_zero_u64_first_28\t2840909\nfind_zero_u64_first_51\t2844950\nfind_zero_u64_first_999\t2842524\nfind_zero_u64_middle_10\t761383\nfind_zero_u64_middle_16\t607497\nfind_zero_u64_middle_256\t49125\nfind_zero_u64_middle_28\t298418\nfind_zero_u64_middle_51\t237710\nfind_zero_u64_middle_999\t11031\nfind_zero_u64_none_10\t542005\nfind_zero_u64_none_16\t352311\nfind_zero_u64_none_256\t25938\nfind_zero_u64_none_28\t150820\nfind_zero_u64_none_51\t93773\nfind_zero_u64_none_999\t6687\nfind_zero_u8_first_10\t1678697\nfind_zero_u8_first_16\t1937234\nfind_zero_u8_first_256\t1999200\nfind_zero_u8_first_28\t1965409\nfind_zero_u8_first_51\t1961938\nfind_zero_u8_first_999\t1951600\nfind_zero_u8_middle_10\t719632\nfind_zero_u8_middle_16\t499151\nfind_zero_u8_middle_256\t36791\nfind_zero_u8_middle_28\t356697\nfind_zero_u8_middle_51\t168987\nfind_zero_u8_middle_999\t11696\nfind_zero_u8_none_10\t374672\nfind_zero_u8_none_16\t239739\nfind_zero_u8_none_256\t21195\nfind_zero_u8_none_28\t121065\nfind_zero_u8_none_51\t85326\nfind_zero_u8_none_999\t5847\nfirst_mismatch_u16_first_10\t694637\nfirst_mismatch_u16_first_16\t926441\nfirst_mismatch_u16_first_256\t991867\nfirst_mismatch_u16_first_28\t983768\nfirst_mismatch_u16_first_51\t933445\nfirst_mismatch_u16_first_999\t990884\nfirst_mismatch_u16_middle_10\t580720\nfirst_mismatch_u16_middle_16\t435730\nfirst_mismatch_u16_middle_256\t31718\nfirst_mismatch_u16_middle_28\t273112\nfirst_mismatch_u16_middle_51\t166934\nfirst_mismatch_u16_middle_999\t9723\nfirst_mismatch_u16_none_10\t421408\nfirst_mismatch_u16_none_16\t242154\nfirst_mismatch_u16_none_256\t20613\nfirst_mismatch_u16_none_28\t107089\nfirst_mismatch_u16_none_51\t88125\nfirst_mismatch_u16_none_999\t4119\nfirst_mismatch_u32_first_10\t952018\nfirst_mismatch_u32_first_16\t921574\nfirst_mismatch_u32_first_256\t980681\nfirst_mismatch_u32_first_28\t926698\nfirst_mismatch_u32_first_51\t981162\nfirst_mismatch_u32_first_999\t980200\nfirst_mismatch_u32_middle_10\t635647\nfirst_mismatch_u32_middle_16\t468823\nfirst_mismatch_u32_middle_256\t30749\nfirst_mismatch_u32_middle_28\t244918\nfirst_mismatch_u32_middle_51\t138550\nfirst_mismatch_u32_middle_999\t8558\nfirst_mismatch_u32_none_10\t352609\nfirst_mismatch_u32_none_16\t210155\nfirst_mismatch_u32_none_256\t16229\nfirst_mismatch_u32_none_28\t116943\nfirst_mismatch_u32_none_51\t66310\nfirst_mismatch_u32_none_999\t4053\nfirst_mismatch_u64_first_10\t1176332\nfirst_mismatch_u64_first_16\t1292491\nfirst_mismatch_u64_first_256\t1202212\nfirst_mismatch_u64_first_28\t1303611\nfirst_mismatch_u64_first_51\t1299376\nfirst_mismatch_u64_first_999\t455063\nfirst_mismatch_u64_middle_10\t444089\nfirst_mismatch_u64_middle_16\t414748\nfirst_mismatch_u64_middle_256\t39713\nfirst_mismatch_u64_middle_28\t302069\nfirst_mismatch_u64_middle_51\t185625\nfirst_mismatch_u64_middle_999\t11608\nfirst_mismatch_u64_none_10\t392311\nfirst_mismatch_u64_none_16\t282422\nfirst_mismatch_u64_none_256\t22082\nfirst_mismatch_u64_none_28\t16789\nfirst_mismatch_u64_none_51\t80790\nfirst_mismatch_u64_none_999\t5431\nfirst_mismatch_u8_first_10\t1824152\nfirst_mismatch_u8_first_16\t986680\nfirst_mismatch_u8_first_256\t979144\nfirst_mismatch_u8_first_28\t963948\nfirst_mismatch_u8_first_51\t978091\nfirst_mismatch_u8_first_999\t921404\nfirst_mismatch_u8_middle_10\t623752\nfirst_mismatch_u8_middle_16\t466266\nfirst_mismatch_u8_middle_256\t32945\nfirst_mismatch_u8_middle_28\t310945\nfirst_mismatch_u8_middle_51\t181765\nfirst_mismatch_u8_middle_999\t10840\nfirst_mismatch_u8_none_10\t366703\nfirst_mismatch_u8_none_16\t245290\nfirst_mismatch_u8_none_256\t19453\nfirst_mismatch_u8_none_28\t116637\nfirst_mismatch_u8_none_51\t69928\nfirst_mismatch_u8_none_999\t4733\nfirst_unit_product_u16_first_10\t972763\nfirst_unit_product_u16_first_16\t950751\nfirst_unit_product_u16_first_256\t1186240\nfirst_unit_product_u16_first_28\t1182872\nfirst_unit_product_u16_first_51\t1146789\nfirst_unit_product_u16_first_999\t1186099\nfirst_unit_product_u16_middle_10\t433576\nfirst_unit_product_u16_middle_16\t320297\nfirst_unit_product_u16_middle_256\t23161\nfirst_unit_product_u16_middle_28\t167884\nfirst_unit_product_u16_middle_51\t116798\nfirst_unit_product_u16_middle_999\t6441\nfirst_unit_product_u16_none_10\t266454\nfirst_unit_product_u16_none_16\t168509\nfirst_unit_product_u16_none_256\t10752\nfirst_unit_product_u16_none_28\t88599\nfirst_unit_product_u16_none_51\t54330\nfirst_unit_product_u16_none_999\t3230\nfirst_unit_product_u32_first_10\t1193745\nfirst_unit_product_u32_first_16\t905879\nfirst_unit_product_u32_first_256\t969838\nfirst_unit_product_u32_first_28\t980873\nfirst_unit_product_u32_first_51\t896539\nfirst_unit_product_u32_first_999\t964320\nfirst_unit_product_u32_middle_10\t411015\nfirst_unit_product_u32_middle_16\t282510\nfirst_unit_product_u32_middle_256\t21800\nfirst_unit_product_u32_middle_28\t186585\nfirst_unit_product_u32_middle_51\t118526\nfirst_unit_product_u32_middle_999\t6146\nfirst_unit_product_u32_none_10\t266028\nfirst_unit_product_u32_none_16\t163143\nfirst_unit_product_u32_none_256\t10526\nfirst_unit_product_u32_none_28\t86350\nfirst_unit_product_u32_none_51\t47871\nfirst_unit_product_u32_none_999\t2350\nfirst_unit_product_u64_first_10\t964878\nfirst_unit_product_u64_first_16\t979144\nfirst_unit_product_u64_first_256\t957946\nfirst_unit_product_u64_first_28\t970591\nfirst_unit_product_u64_first_51\t963577\nfirst_unit_product_u64_first_999\t960154\nfirst_unit_product_u64_middle_10\t408998\nfirst_unit_product_u64_middle_16\t287927\nfirst_unit_product_u64_middle_256\t18724\nfirst_unit_product_u64_middle_28\t187688\nfirst_unit_product_u64_middle_51\t110904\nfirst_unit_product_u64_middle_999\t6133\nfirst_unit_product_u64_none_10\t260688\nfirst_unit_product_u64_none_16\t165782\nfirst_unit_product_u64_none_256\t11469\nfirst_unit_product_u64_none_28\t85196\nfirst_unit_product_u64_none_51\t52596\nfirst_unit_product_u64_none_999\t3047\nfirst_unit_product_u8_first_10\t879662\nfirst_unit_product_u8_first_16\t979048\nfirst_unit_product_u8_first_256\t958681\nfirst_unit_product_u8_first_28\t979624\nfirst_unit_product_u8_first_51\t909174\nfirst_unit_product_u8_first_999\t980584\nfirst_unit_product_u8_middle_10\t394758\nfirst_unit_product_u8_middle_16\t306007\nfirst_unit_product_u8_middle_256\t22048\nfirst_unit_product_u8_middle_28\t187371\nfirst_unit_product_u8_middle_51\t108312\nfirst_unit_product_u8_middle_999\t6050\nfirst_unit_product_u8_none_10\t243191\nfirst_unit_product_u8_none_16\t157272\nfirst_unit_product_u8_none_256\t11418\nfirst_unit_product_u8_none_28\t84671\nfirst_unit_product_u8_none_51\t50406\nfirst_unit_product_u8_none_999\t2984\nscaled_add_disjoint_2\t954381\nscaled_add_disjoint_3\t843028\nscaled_add_disjoint_4\t665247\nself_scaled_add_disjoint_2\t717257\nself_scaled_add_disjoint_3\t786535\nself_scaled_add_disjoint_4\t564079\nxor_disjoint_16\t395319\nxor_disjoint_4\t841751\nxor_overlap_16\t237012\nxor_overlap_4\t1206564\nxor_sum_disjoint_16\t197597\nxor_sum_disjoint_4\t661376\nxor_sum_overlap_16\t161374\nxor_sum_overlap_4\t711035\n");
         return;
     }
     let rounds: usize = args[1].parse().unwrap();
@@ -2648,6 +3250,236 @@ fn main() {
         "bytes_less8_last" => compare_blocks(rounds, 8, 7, bytes_less8),
         "bytes_less8_mid" => compare_blocks(rounds, 8, 4, bytes_less8),
         "bytes_less8_none" => compare_blocks(rounds, 8, 8, bytes_less8),
+        "find_zero_u16_first_10" => scan1_u16(rounds, 10, 0, find_zero_u16),
+        "find_zero_u16_first_16" => scan1_u16(rounds, 16, 0, find_zero_u16),
+        "find_zero_u16_first_256" => scan1_u16(rounds, 256, 0, find_zero_u16),
+        "find_zero_u16_first_28" => scan1_u16(rounds, 28, 0, find_zero_u16),
+        "find_zero_u16_first_51" => scan1_u16(rounds, 51, 0, find_zero_u16),
+        "find_zero_u16_first_999" => scan1_u16(rounds, 999, 0, find_zero_u16),
+        "find_zero_u16_middle_10" => scan1_u16(rounds, 10, 5, find_zero_u16),
+        "find_zero_u16_middle_16" => scan1_u16(rounds, 16, 8, find_zero_u16),
+        "find_zero_u16_middle_256" => scan1_u16(rounds, 256, 128, find_zero_u16),
+        "find_zero_u16_middle_28" => scan1_u16(rounds, 28, 14, find_zero_u16),
+        "find_zero_u16_middle_51" => scan1_u16(rounds, 51, 25, find_zero_u16),
+        "find_zero_u16_middle_999" => scan1_u16(rounds, 999, 499, find_zero_u16),
+        "find_zero_u16_none_10" => scan1_u16(rounds, 10, 10, find_zero_u16),
+        "find_zero_u16_none_16" => scan1_u16(rounds, 16, 16, find_zero_u16),
+        "find_zero_u16_none_256" => scan1_u16(rounds, 256, 256, find_zero_u16),
+        "find_zero_u16_none_28" => scan1_u16(rounds, 28, 28, find_zero_u16),
+        "find_zero_u16_none_51" => scan1_u16(rounds, 51, 51, find_zero_u16),
+        "find_zero_u16_none_999" => scan1_u16(rounds, 999, 999, find_zero_u16),
+        "find_zero_u32_first_10" => scan1_u32(rounds, 10, 0, find_zero_u32),
+        "find_zero_u32_first_16" => scan1_u32(rounds, 16, 0, find_zero_u32),
+        "find_zero_u32_first_256" => scan1_u32(rounds, 256, 0, find_zero_u32),
+        "find_zero_u32_first_28" => scan1_u32(rounds, 28, 0, find_zero_u32),
+        "find_zero_u32_first_51" => scan1_u32(rounds, 51, 0, find_zero_u32),
+        "find_zero_u32_first_999" => scan1_u32(rounds, 999, 0, find_zero_u32),
+        "find_zero_u32_middle_10" => scan1_u32(rounds, 10, 5, find_zero_u32),
+        "find_zero_u32_middle_16" => scan1_u32(rounds, 16, 8, find_zero_u32),
+        "find_zero_u32_middle_256" => scan1_u32(rounds, 256, 128, find_zero_u32),
+        "find_zero_u32_middle_28" => scan1_u32(rounds, 28, 14, find_zero_u32),
+        "find_zero_u32_middle_51" => scan1_u32(rounds, 51, 25, find_zero_u32),
+        "find_zero_u32_middle_999" => scan1_u32(rounds, 999, 499, find_zero_u32),
+        "find_zero_u32_none_10" => scan1_u32(rounds, 10, 10, find_zero_u32),
+        "find_zero_u32_none_16" => scan1_u32(rounds, 16, 16, find_zero_u32),
+        "find_zero_u32_none_256" => scan1_u32(rounds, 256, 256, find_zero_u32),
+        "find_zero_u32_none_28" => scan1_u32(rounds, 28, 28, find_zero_u32),
+        "find_zero_u32_none_51" => scan1_u32(rounds, 51, 51, find_zero_u32),
+        "find_zero_u32_none_999" => scan1_u32(rounds, 999, 999, find_zero_u32),
+        "find_zero_u64_first_10" => scan1_u64(rounds, 10, 0, find_zero_u64),
+        "find_zero_u64_first_16" => scan1_u64(rounds, 16, 0, find_zero_u64),
+        "find_zero_u64_first_256" => scan1_u64(rounds, 256, 0, find_zero_u64),
+        "find_zero_u64_first_28" => scan1_u64(rounds, 28, 0, find_zero_u64),
+        "find_zero_u64_first_51" => scan1_u64(rounds, 51, 0, find_zero_u64),
+        "find_zero_u64_first_999" => scan1_u64(rounds, 999, 0, find_zero_u64),
+        "find_zero_u64_middle_10" => scan1_u64(rounds, 10, 5, find_zero_u64),
+        "find_zero_u64_middle_16" => scan1_u64(rounds, 16, 8, find_zero_u64),
+        "find_zero_u64_middle_256" => scan1_u64(rounds, 256, 128, find_zero_u64),
+        "find_zero_u64_middle_28" => scan1_u64(rounds, 28, 14, find_zero_u64),
+        "find_zero_u64_middle_51" => scan1_u64(rounds, 51, 25, find_zero_u64),
+        "find_zero_u64_middle_999" => scan1_u64(rounds, 999, 499, find_zero_u64),
+        "find_zero_u64_none_10" => scan1_u64(rounds, 10, 10, find_zero_u64),
+        "find_zero_u64_none_16" => scan1_u64(rounds, 16, 16, find_zero_u64),
+        "find_zero_u64_none_256" => scan1_u64(rounds, 256, 256, find_zero_u64),
+        "find_zero_u64_none_28" => scan1_u64(rounds, 28, 28, find_zero_u64),
+        "find_zero_u64_none_51" => scan1_u64(rounds, 51, 51, find_zero_u64),
+        "find_zero_u64_none_999" => scan1_u64(rounds, 999, 999, find_zero_u64),
+        "find_zero_u8_first_10" => scan1_u8(rounds, 10, 0, find_zero_u8),
+        "find_zero_u8_first_16" => scan1_u8(rounds, 16, 0, find_zero_u8),
+        "find_zero_u8_first_256" => scan1_u8(rounds, 256, 0, find_zero_u8),
+        "find_zero_u8_first_28" => scan1_u8(rounds, 28, 0, find_zero_u8),
+        "find_zero_u8_first_51" => scan1_u8(rounds, 51, 0, find_zero_u8),
+        "find_zero_u8_first_999" => scan1_u8(rounds, 999, 0, find_zero_u8),
+        "find_zero_u8_middle_10" => scan1_u8(rounds, 10, 5, find_zero_u8),
+        "find_zero_u8_middle_16" => scan1_u8(rounds, 16, 8, find_zero_u8),
+        "find_zero_u8_middle_256" => scan1_u8(rounds, 256, 128, find_zero_u8),
+        "find_zero_u8_middle_28" => scan1_u8(rounds, 28, 14, find_zero_u8),
+        "find_zero_u8_middle_51" => scan1_u8(rounds, 51, 25, find_zero_u8),
+        "find_zero_u8_middle_999" => scan1_u8(rounds, 999, 499, find_zero_u8),
+        "find_zero_u8_none_10" => scan1_u8(rounds, 10, 10, find_zero_u8),
+        "find_zero_u8_none_16" => scan1_u8(rounds, 16, 16, find_zero_u8),
+        "find_zero_u8_none_256" => scan1_u8(rounds, 256, 256, find_zero_u8),
+        "find_zero_u8_none_28" => scan1_u8(rounds, 28, 28, find_zero_u8),
+        "find_zero_u8_none_51" => scan1_u8(rounds, 51, 51, find_zero_u8),
+        "find_zero_u8_none_999" => scan1_u8(rounds, 999, 999, find_zero_u8),
+        "first_mismatch_u16_first_10" => scan2_u16(rounds, 10, 0, first_mismatch_u16),
+        "first_mismatch_u16_first_16" => scan2_u16(rounds, 16, 0, first_mismatch_u16),
+        "first_mismatch_u16_first_256" => scan2_u16(rounds, 256, 0, first_mismatch_u16),
+        "first_mismatch_u16_first_28" => scan2_u16(rounds, 28, 0, first_mismatch_u16),
+        "first_mismatch_u16_first_51" => scan2_u16(rounds, 51, 0, first_mismatch_u16),
+        "first_mismatch_u16_first_999" => scan2_u16(rounds, 999, 0, first_mismatch_u16),
+        "first_mismatch_u16_middle_10" => scan2_u16(rounds, 10, 5, first_mismatch_u16),
+        "first_mismatch_u16_middle_16" => scan2_u16(rounds, 16, 8, first_mismatch_u16),
+        "first_mismatch_u16_middle_256" => scan2_u16(rounds, 256, 128, first_mismatch_u16),
+        "first_mismatch_u16_middle_28" => scan2_u16(rounds, 28, 14, first_mismatch_u16),
+        "first_mismatch_u16_middle_51" => scan2_u16(rounds, 51, 25, first_mismatch_u16),
+        "first_mismatch_u16_middle_999" => scan2_u16(rounds, 999, 499, first_mismatch_u16),
+        "first_mismatch_u16_none_10" => scan2_u16(rounds, 10, 10, first_mismatch_u16),
+        "first_mismatch_u16_none_16" => scan2_u16(rounds, 16, 16, first_mismatch_u16),
+        "first_mismatch_u16_none_256" => scan2_u16(rounds, 256, 256, first_mismatch_u16),
+        "first_mismatch_u16_none_28" => scan2_u16(rounds, 28, 28, first_mismatch_u16),
+        "first_mismatch_u16_none_51" => scan2_u16(rounds, 51, 51, first_mismatch_u16),
+        "first_mismatch_u16_none_999" => scan2_u16(rounds, 999, 999, first_mismatch_u16),
+        "first_mismatch_u32_first_10" => scan2_u32(rounds, 10, 0, first_mismatch_u32),
+        "first_mismatch_u32_first_16" => scan2_u32(rounds, 16, 0, first_mismatch_u32),
+        "first_mismatch_u32_first_256" => scan2_u32(rounds, 256, 0, first_mismatch_u32),
+        "first_mismatch_u32_first_28" => scan2_u32(rounds, 28, 0, first_mismatch_u32),
+        "first_mismatch_u32_first_51" => scan2_u32(rounds, 51, 0, first_mismatch_u32),
+        "first_mismatch_u32_first_999" => scan2_u32(rounds, 999, 0, first_mismatch_u32),
+        "first_mismatch_u32_middle_10" => scan2_u32(rounds, 10, 5, first_mismatch_u32),
+        "first_mismatch_u32_middle_16" => scan2_u32(rounds, 16, 8, first_mismatch_u32),
+        "first_mismatch_u32_middle_256" => scan2_u32(rounds, 256, 128, first_mismatch_u32),
+        "first_mismatch_u32_middle_28" => scan2_u32(rounds, 28, 14, first_mismatch_u32),
+        "first_mismatch_u32_middle_51" => scan2_u32(rounds, 51, 25, first_mismatch_u32),
+        "first_mismatch_u32_middle_999" => scan2_u32(rounds, 999, 499, first_mismatch_u32),
+        "first_mismatch_u32_none_10" => scan2_u32(rounds, 10, 10, first_mismatch_u32),
+        "first_mismatch_u32_none_16" => scan2_u32(rounds, 16, 16, first_mismatch_u32),
+        "first_mismatch_u32_none_256" => scan2_u32(rounds, 256, 256, first_mismatch_u32),
+        "first_mismatch_u32_none_28" => scan2_u32(rounds, 28, 28, first_mismatch_u32),
+        "first_mismatch_u32_none_51" => scan2_u32(rounds, 51, 51, first_mismatch_u32),
+        "first_mismatch_u32_none_999" => scan2_u32(rounds, 999, 999, first_mismatch_u32),
+        "first_mismatch_u64_first_10" => scan2_u64(rounds, 10, 0, first_mismatch_u64),
+        "first_mismatch_u64_first_16" => scan2_u64(rounds, 16, 0, first_mismatch_u64),
+        "first_mismatch_u64_first_256" => scan2_u64(rounds, 256, 0, first_mismatch_u64),
+        "first_mismatch_u64_first_28" => scan2_u64(rounds, 28, 0, first_mismatch_u64),
+        "first_mismatch_u64_first_51" => scan2_u64(rounds, 51, 0, first_mismatch_u64),
+        "first_mismatch_u64_first_999" => scan2_u64(rounds, 999, 0, first_mismatch_u64),
+        "first_mismatch_u64_middle_10" => scan2_u64(rounds, 10, 5, first_mismatch_u64),
+        "first_mismatch_u64_middle_16" => scan2_u64(rounds, 16, 8, first_mismatch_u64),
+        "first_mismatch_u64_middle_256" => scan2_u64(rounds, 256, 128, first_mismatch_u64),
+        "first_mismatch_u64_middle_28" => scan2_u64(rounds, 28, 14, first_mismatch_u64),
+        "first_mismatch_u64_middle_51" => scan2_u64(rounds, 51, 25, first_mismatch_u64),
+        "first_mismatch_u64_middle_999" => scan2_u64(rounds, 999, 499, first_mismatch_u64),
+        "first_mismatch_u64_none_10" => scan2_u64(rounds, 10, 10, first_mismatch_u64),
+        "first_mismatch_u64_none_16" => scan2_u64(rounds, 16, 16, first_mismatch_u64),
+        "first_mismatch_u64_none_256" => scan2_u64(rounds, 256, 256, first_mismatch_u64),
+        "first_mismatch_u64_none_28" => scan2_u64(rounds, 28, 28, first_mismatch_u64),
+        "first_mismatch_u64_none_51" => scan2_u64(rounds, 51, 51, first_mismatch_u64),
+        "first_mismatch_u64_none_999" => scan2_u64(rounds, 999, 999, first_mismatch_u64),
+        "first_mismatch_u8_first_10" => scan2_u8(rounds, 10, 0, first_mismatch_u8),
+        "first_mismatch_u8_first_16" => scan2_u8(rounds, 16, 0, first_mismatch_u8),
+        "first_mismatch_u8_first_256" => scan2_u8(rounds, 256, 0, first_mismatch_u8),
+        "first_mismatch_u8_first_28" => scan2_u8(rounds, 28, 0, first_mismatch_u8),
+        "first_mismatch_u8_first_51" => scan2_u8(rounds, 51, 0, first_mismatch_u8),
+        "first_mismatch_u8_first_999" => scan2_u8(rounds, 999, 0, first_mismatch_u8),
+        "first_mismatch_u8_middle_10" => scan2_u8(rounds, 10, 5, first_mismatch_u8),
+        "first_mismatch_u8_middle_16" => scan2_u8(rounds, 16, 8, first_mismatch_u8),
+        "first_mismatch_u8_middle_256" => scan2_u8(rounds, 256, 128, first_mismatch_u8),
+        "first_mismatch_u8_middle_28" => scan2_u8(rounds, 28, 14, first_mismatch_u8),
+        "first_mismatch_u8_middle_51" => scan2_u8(rounds, 51, 25, first_mismatch_u8),
+        "first_mismatch_u8_middle_999" => scan2_u8(rounds, 999, 499, first_mismatch_u8),
+        "first_mismatch_u8_none_10" => scan2_u8(rounds, 10, 10, first_mismatch_u8),
+        "first_mismatch_u8_none_16" => scan2_u8(rounds, 16, 16, first_mismatch_u8),
+        "first_mismatch_u8_none_256" => scan2_u8(rounds, 256, 256, first_mismatch_u8),
+        "first_mismatch_u8_none_28" => scan2_u8(rounds, 28, 28, first_mismatch_u8),
+        "first_mismatch_u8_none_51" => scan2_u8(rounds, 51, 51, first_mismatch_u8),
+        "first_mismatch_u8_none_999" => scan2_u8(rounds, 999, 999, first_mismatch_u8),
+        "first_unit_product_u16_first_10" => scan3_u16(rounds, 10, 0, first_unit_product_u16),
+        "first_unit_product_u16_first_16" => scan3_u16(rounds, 16, 0, first_unit_product_u16),
+        "first_unit_product_u16_first_256" => scan3_u16(rounds, 256, 0, first_unit_product_u16),
+        "first_unit_product_u16_first_28" => scan3_u16(rounds, 28, 0, first_unit_product_u16),
+        "first_unit_product_u16_first_51" => scan3_u16(rounds, 51, 0, first_unit_product_u16),
+        "first_unit_product_u16_first_999" => scan3_u16(rounds, 999, 0, first_unit_product_u16),
+        "first_unit_product_u16_middle_10" => scan3_u16(rounds, 10, 5, first_unit_product_u16),
+        "first_unit_product_u16_middle_16" => scan3_u16(rounds, 16, 8, first_unit_product_u16),
+        "first_unit_product_u16_middle_256" => scan3_u16(rounds, 256, 128, first_unit_product_u16),
+        "first_unit_product_u16_middle_28" => scan3_u16(rounds, 28, 14, first_unit_product_u16),
+        "first_unit_product_u16_middle_51" => scan3_u16(rounds, 51, 25, first_unit_product_u16),
+        "first_unit_product_u16_middle_999" => scan3_u16(rounds, 999, 499, first_unit_product_u16),
+        "first_unit_product_u16_none_10" => scan3_u16(rounds, 10, 10, first_unit_product_u16),
+        "first_unit_product_u16_none_16" => scan3_u16(rounds, 16, 16, first_unit_product_u16),
+        "first_unit_product_u16_none_256" => scan3_u16(rounds, 256, 256, first_unit_product_u16),
+        "first_unit_product_u16_none_28" => scan3_u16(rounds, 28, 28, first_unit_product_u16),
+        "first_unit_product_u16_none_51" => scan3_u16(rounds, 51, 51, first_unit_product_u16),
+        "first_unit_product_u16_none_999" => scan3_u16(rounds, 999, 999, first_unit_product_u16),
+        "first_unit_product_u32_first_10" => scan3_u32(rounds, 10, 0, first_unit_product_u32),
+        "first_unit_product_u32_first_16" => scan3_u32(rounds, 16, 0, first_unit_product_u32),
+        "first_unit_product_u32_first_256" => scan3_u32(rounds, 256, 0, first_unit_product_u32),
+        "first_unit_product_u32_first_28" => scan3_u32(rounds, 28, 0, first_unit_product_u32),
+        "first_unit_product_u32_first_51" => scan3_u32(rounds, 51, 0, first_unit_product_u32),
+        "first_unit_product_u32_first_999" => scan3_u32(rounds, 999, 0, first_unit_product_u32),
+        "first_unit_product_u32_middle_10" => scan3_u32(rounds, 10, 5, first_unit_product_u32),
+        "first_unit_product_u32_middle_16" => scan3_u32(rounds, 16, 8, first_unit_product_u32),
+        "first_unit_product_u32_middle_256" => scan3_u32(rounds, 256, 128, first_unit_product_u32),
+        "first_unit_product_u32_middle_28" => scan3_u32(rounds, 28, 14, first_unit_product_u32),
+        "first_unit_product_u32_middle_51" => scan3_u32(rounds, 51, 25, first_unit_product_u32),
+        "first_unit_product_u32_middle_999" => scan3_u32(rounds, 999, 499, first_unit_product_u32),
+        "first_unit_product_u32_none_10" => scan3_u32(rounds, 10, 10, first_unit_product_u32),
+        "first_unit_product_u32_none_16" => scan3_u32(rounds, 16, 16, first_unit_product_u32),
+        "first_unit_product_u32_none_256" => scan3_u32(rounds, 256, 256, first_unit_product_u32),
+        "first_unit_product_u32_none_28" => scan3_u32(rounds, 28, 28, first_unit_product_u32),
+        "first_unit_product_u32_none_51" => scan3_u32(rounds, 51, 51, first_unit_product_u32),
+        "first_unit_product_u32_none_999" => scan3_u32(rounds, 999, 999, first_unit_product_u32),
+        "first_unit_product_u64_first_10" => scan3_u64(rounds, 10, 0, first_unit_product_u64),
+        "first_unit_product_u64_first_16" => scan3_u64(rounds, 16, 0, first_unit_product_u64),
+        "first_unit_product_u64_first_256" => scan3_u64(rounds, 256, 0, first_unit_product_u64),
+        "first_unit_product_u64_first_28" => scan3_u64(rounds, 28, 0, first_unit_product_u64),
+        "first_unit_product_u64_first_51" => scan3_u64(rounds, 51, 0, first_unit_product_u64),
+        "first_unit_product_u64_first_999" => scan3_u64(rounds, 999, 0, first_unit_product_u64),
+        "first_unit_product_u64_middle_10" => scan3_u64(rounds, 10, 5, first_unit_product_u64),
+        "first_unit_product_u64_middle_16" => scan3_u64(rounds, 16, 8, first_unit_product_u64),
+        "first_unit_product_u64_middle_256" => scan3_u64(rounds, 256, 128, first_unit_product_u64),
+        "first_unit_product_u64_middle_28" => scan3_u64(rounds, 28, 14, first_unit_product_u64),
+        "first_unit_product_u64_middle_51" => scan3_u64(rounds, 51, 25, first_unit_product_u64),
+        "first_unit_product_u64_middle_999" => scan3_u64(rounds, 999, 499, first_unit_product_u64),
+        "first_unit_product_u64_none_10" => scan3_u64(rounds, 10, 10, first_unit_product_u64),
+        "first_unit_product_u64_none_16" => scan3_u64(rounds, 16, 16, first_unit_product_u64),
+        "first_unit_product_u64_none_256" => scan3_u64(rounds, 256, 256, first_unit_product_u64),
+        "first_unit_product_u64_none_28" => scan3_u64(rounds, 28, 28, first_unit_product_u64),
+        "first_unit_product_u64_none_51" => scan3_u64(rounds, 51, 51, first_unit_product_u64),
+        "first_unit_product_u64_none_999" => scan3_u64(rounds, 999, 999, first_unit_product_u64),
+        "first_unit_product_u8_first_10" => scan3_u8(rounds, 10, 0, first_unit_product_u8),
+        "first_unit_product_u8_first_16" => scan3_u8(rounds, 16, 0, first_unit_product_u8),
+        "first_unit_product_u8_first_256" => scan3_u8(rounds, 256, 0, first_unit_product_u8),
+        "first_unit_product_u8_first_28" => scan3_u8(rounds, 28, 0, first_unit_product_u8),
+        "first_unit_product_u8_first_51" => scan3_u8(rounds, 51, 0, first_unit_product_u8),
+        "first_unit_product_u8_first_999" => scan3_u8(rounds, 999, 0, first_unit_product_u8),
+        "first_unit_product_u8_middle_10" => scan3_u8(rounds, 10, 5, first_unit_product_u8),
+        "first_unit_product_u8_middle_16" => scan3_u8(rounds, 16, 8, first_unit_product_u8),
+        "first_unit_product_u8_middle_256" => scan3_u8(rounds, 256, 128, first_unit_product_u8),
+        "first_unit_product_u8_middle_28" => scan3_u8(rounds, 28, 14, first_unit_product_u8),
+        "first_unit_product_u8_middle_51" => scan3_u8(rounds, 51, 25, first_unit_product_u8),
+        "first_unit_product_u8_middle_999" => scan3_u8(rounds, 999, 499, first_unit_product_u8),
+        "first_unit_product_u8_none_10" => scan3_u8(rounds, 10, 10, first_unit_product_u8),
+        "first_unit_product_u8_none_16" => scan3_u8(rounds, 16, 16, first_unit_product_u8),
+        "first_unit_product_u8_none_256" => scan3_u8(rounds, 256, 256, first_unit_product_u8),
+        "first_unit_product_u8_none_28" => scan3_u8(rounds, 28, 28, first_unit_product_u8),
+        "first_unit_product_u8_none_51" => scan3_u8(rounds, 51, 51, first_unit_product_u8),
+        "first_unit_product_u8_none_999" => scan3_u8(rounds, 999, 999, first_unit_product_u8),
+        "scaled_add_disjoint_2" => time_scaled_add_disjoint_2(rounds),
+        "scaled_add_disjoint_3" => time_scaled_add_disjoint_3(rounds),
+        "scaled_add_disjoint_4" => time_scaled_add_disjoint_4(rounds),
+        "self_scaled_add_disjoint_2" => time_self_scaled_add_disjoint_2(rounds),
+        "self_scaled_add_disjoint_3" => time_self_scaled_add_disjoint_3(rounds),
+        "self_scaled_add_disjoint_4" => time_self_scaled_add_disjoint_4(rounds),
+        "xor_disjoint_16" => time_xor_disjoint_16(rounds),
+        "xor_disjoint_4" => time_xor_disjoint_4(rounds),
+        "xor_overlap_16" => time_xor_overlap_16(rounds),
+        "xor_overlap_4" => time_xor_overlap_4(rounds),
+        "xor_sum_disjoint_16" => time_xor_sum_disjoint_16(rounds),
+        "xor_sum_disjoint_4" => time_xor_sum_disjoint_4(rounds),
+        "xor_sum_overlap_16" => time_xor_sum_overlap_16(rounds),
+        "xor_sum_overlap_4" => time_xor_sum_overlap_4(rounds),
         _ => std::process::exit(2),
     };
     println!("{name}\t{ps}\t{digest:016x}");
