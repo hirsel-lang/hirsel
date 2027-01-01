@@ -120,6 +120,32 @@ fn compact_add(mut l: Lower, pos: ir.ValueId, n: u64) -> ir.ValueId {
     binary_op(mut l, ir.Add, types.U64, pos, count)
 }
 
+fn known_blob_width(mut l: Lower) -> u64 {
+    if l.program.component_headers != None {
+        return 0
+    }
+    note_outside_flag(mut l.program, OUTSIDE_READS_LAUNCH)
+    l.program.blob_width
+}
+
+fn view_width(mut l: Lower, encoded: ir.ValueId) -> ir.ValueId {
+    let size = known_blob_width(mut l)
+    if size != 0 {
+        constant(mut l, size)
+    } else {
+        encoded
+    }
+}
+
+fn stream_word_width(mut l: Lower, root: ir.ValueId) -> ir.ValueId {
+    let size = known_blob_width(mut l)
+    if size != 0 {
+        constant(mut l, size)
+    } else {
+        read_word(mut l, root, 3)
+    }
+}
+
 fn compact_word(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, width: ir.ValueId) -> ir.ValueId {
     range_within(mut l, data, pos, width)
     let base = read_word(mut l, data, 0)
@@ -147,6 +173,14 @@ fn compact_load_le(mut l: Lower, ptr: ir.ValueId, offset: u64, width: u64) -> ir
 // The third view word is the blob width, or the byte length for Text. Decode
 // the two words of a span header in the same arm after checking their range.
 fn compact_words(mut l: Lower, ptr: ir.ValueId, width: ir.ValueId, pair: bool) -> List[ir.ValueId] {
+    let size = known_blob_width(mut l)
+    if size != 0 {
+        let first = compact_load_le(mut l, ptr, 0, size)
+        if pair {
+            return [first, compact_load_le(mut l, ptr, size, size)]
+        }
+        return [first]
+    }
     let done = block(
         mut l,
         if pair {
@@ -452,7 +486,7 @@ fn compact_field(
     start: ir.ValueId,
     k: u64,
 ) -> Result[List[ir.ValueId], String] {
-    let width = v[2]
+    let width = view_width(mut l, v[2])
     let mut pos = start
     for j in 0u64 .. k + 1 {
         let field = m.fields[check.low(fields) + j].ty
@@ -464,7 +498,7 @@ fn compact_field(
         } else if check.link_target(m, unit, field, unit) != None {
             if j == k {
                 let back = compact_word(mut l, v[0], pos, width)
-                return Ok([v[0], binary_op(mut l, ir.Sub, types.U64, pos, back), v[2]])
+                return Ok([v[0], binary_op(mut l, ir.Sub, types.U64, pos, back), width])
             }
             pos = binary_op(mut l, ir.Add, types.U64, pos, width)
         } else if check.compact_projection(m, unit, field, unit)
@@ -476,7 +510,7 @@ fn compact_field(
             }
             pos = binary_op(mut l, ir.Add, types.U64, body, len)
         } else if j == k {
-            return Ok([v[0], pos, v[2]])
+            return Ok([v[0], pos, width])
         } else if check.seq_compact_field(m, unit, field, unit) != None {
             pos = seq_end(mut l, v[0], pos, width)
         } else {
@@ -526,6 +560,24 @@ fn stream_store_le(mut l: Lower, root: ir.ValueId, at: ir.ValueId, value: ir.Val
     }
 }
 
+fn stream_store_sized(
+    mut l: Lower,
+    root: ir.ValueId,
+    pos: ir.ValueId,
+    value: ir.ValueId,
+    size: u64,
+    overflow: u32,
+) {
+    if size < 8 {
+        let max = constant(mut l, check.stream_max(size))
+        let fits = compare(mut l, ir.Le, types.U64, value, max)
+        let ok = block(mut l, 0)
+        branch(mut l, fits, ok, overflow)
+        l.cur = Some(ok)
+    }
+    stream_store_le(mut l, root, pos, value, size)
+}
+
 fn stream_store_word(
     mut l: Lower,
     root: ir.ValueId,
@@ -534,6 +586,11 @@ fn stream_store_word(
     width: ir.ValueId,
     overflow: u32,
 ) {
+    let size = known_blob_width(mut l)
+    if size != 0 {
+        stream_store_sized(mut l, root, pos, value, size, overflow)
+        return
+    }
     let done = block(mut l, 0)
     for size in [4u64, 2u64, 8u64] {
         let w = constant(mut l, size)
@@ -542,14 +599,7 @@ fn stream_store_word(
         let next = block(mut l, 0)
         branch(mut l, same, write, next)
         l.cur = Some(write)
-        if size < 8 {
-            let max = constant(mut l, check.stream_max(size))
-            let fits = compare(mut l, ir.Le, types.U64, value, max)
-            let ok = block(mut l, 0)
-            branch(mut l, fits, ok, overflow)
-            l.cur = Some(ok)
-        }
-        stream_store_le(mut l, root, pos, value, size)
+        stream_store_sized(mut l, root, pos, value, size, overflow)
         jump0(mut l, done)
         l.cur = Some(next)
     }
@@ -627,11 +677,11 @@ fn stream_open_frame(
     store_word(mut l, frame, 0, root)
     store_word(mut l, frame, 2, zero)
     if item == types.STRING {
-        let prefix = read_word(mut l, root, 3)
+        let prefix = stream_word_width(mut l, root)
         let start = stream_reserve(mut l, root, prefix, overflow)
         store_word(mut l, frame, 1, start)
     } else if check.stream_is_indexed(c, item) || check.stream_is_seq(c, item) {
-        let width = read_word(mut l, root, 3)
+        let width = stream_word_width(mut l, root)
         let head = wrap(mut l, ir.Add, width, width)
         let start = stream_reserve(mut l, root, head, overflow)
         store_word(mut l, frame, 1, start)
@@ -693,7 +743,7 @@ fn stream_index(
 fn stream_write_text(mut l: Lower, root: ir.ValueId, text: ir.ValueId, overflow: u32) {
     let src = read_word(mut l, text, 0)
     let slen = read_word(mut l, text, 1)
-    let prefix = read_word(mut l, root, 3)
+    let prefix = stream_word_width(mut l, root)
     let most = constant(mut l, check.stream_max(8))
     let max = wrap(mut l, ir.Sub, most, prefix)
     let small = compare(mut l, ir.Le, types.U64, slen, max)
@@ -932,7 +982,7 @@ fn trim_stream(mut l: Lower, buf: ir.ValueId) {
 
 fn stream_close_text(mut l: Lower, frame: ir.ValueId, root: ir.ValueId, overflow: u32) {
     let pos = read_word(mut l, frame, 1)
-    let width = read_word(mut l, root, 3)
+    let width = stream_word_width(mut l, root)
     let used = read_word(mut l, root, 2)
     let start = wrap(mut l, ir.Add, pos, width)
     let len = wrap(mut l, ir.Sub, used, start)
@@ -1060,7 +1110,8 @@ fn clone_in_region(
     let zero = constant(mut l, 0)
     if let types.Stream(role: k, item: item, ..) = c.tys[int.widen(t)] {
         if k == types.SEQ_SPAN {
-            let end = seq_end(mut l, v[1], v[2], v[3])
+            let width = view_width(mut l, v[3])
+            let end = seq_end(mut l, v[1], v[2], width)
             let n = wrap(mut l, ir.Sub, end, v[2])
             return Ok([
                 copy_in_region(mut l, v[0], v[1], v[2], n, packed_list(1), false),
@@ -1086,10 +1137,11 @@ fn clone_in_region(
             v[3],
         ])
     }
+    let width = view_width(mut l, v[3])
     let end = if indexed {
-        indexed_end(mut l, v[1], v[2], v[3])
+        indexed_end(mut l, v[1], v[2], width)
     } else {
-        compact_end(m, mut l, name, v[1], v[2], v[3])?
+        compact_end(m, mut l, name, v[1], v[2], width)?
     }
     let n = wrap(mut l, ir.Sub, end, v[2])
     Ok([copy_in_region(mut l, v[0], v[1], v[2], n, packed_list(1), false), zero, v[3]])
@@ -1104,9 +1156,14 @@ fn seq_end(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, width: ir.ValueId) -
 
 // MEM-12: a count, the byte length of the elements, the elements and one offset for each.
 fn indexed_end(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, width: ir.ValueId) -> ir.ValueId {
-    let count = compact_word(mut l, data, pos, width)
-    let table = seq_end(mut l, data, pos, width)
-    let offsets = binary_op(mut l, ir.Mul, types.U64, count, width)
+    let header_bytes = wrap(mut l, ir.Add, width, width)
+    range_within(mut l, data, pos, header_bytes)
+    let base = read_word(mut l, data, 0)
+    let ptr = wrap(mut l, ir.Add, base, pos)
+    let header = compact_words(mut l, ptr, width, true)
+    let start = wrap(mut l, ir.Add, pos, header_bytes)
+    let table = binary_op(mut l, ir.Add, types.U64, start, header[1])
+    let offsets = binary_op(mut l, ir.Mul, types.U64, header[0], width)
     binary_op(mut l, ir.Add, types.U64, table, offsets)
 }
 

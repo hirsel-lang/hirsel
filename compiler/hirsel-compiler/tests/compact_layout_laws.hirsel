@@ -331,7 +331,15 @@ fn indexed_children_skip_nested_sequences_using_the_blob_width() -> Result[(), (
             cl_le(0, w),
             cl_le(6 + 2 * w, w),
         ])
-        let (_, c, bodies) = wf_lower(code)
+        let (m, c, bodies) = wf_lower(code)
+        assert(
+            check.single_blob_width(m, c)
+                == if w == 8 {
+                    8
+                } else {
+                    0
+                },
+        )
         let blobs = cl_blobs(c, bodies)
         let bare = cl_cat([cl_le(2, 8), cl_le(4, 8), [0u8, 2u8, 0u8, 7u8]])
         assert(list.contains(blobs, bare), "standalone under \(holder)")
@@ -1185,6 +1193,131 @@ fn compact_walk_handles_empty_single_multi_nested_and_control_exits() -> Result[
     cl_verify_closed(standalone)
     let _ = verify_full_native_selection(standalone)
     Ok(())
+}
+
+@test
+fn adding_a_standalone_text_builder_invalidates_cached_widths() {
+    let shared =
+        #|@compact(u16) type Doc = Label(Text)
+        #|fn write_label[in r](take w: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+        #|    writer.push(mut w, "xy")?
+        #|    writer.close(take w)
+        #|}
+        #|fn probe() -> u64 {
+        #|    region r {
+        #|        let Ok(take doc) = build_stream_in(r, bytes 5, fn(take w: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|            emit(take w, Label(emit(fn(take t: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+        #|                write_label(take t)
+        #|            })))
+        #|        }) else { return 1 }
+        #|        let Label(x) = finish(take doc) else { return 2 }
+        #|        if text.as_string(x) != "xy" { return 3 }
+        #|        EXTRA
+        #|        42
+        #|    }
+        #|}
+        #|
+    let standalone =
+        #|let Ok(take raw) = build_stream_in(r, bytes 10, fn(take w: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+        #|            write_label(take w)
+        #|        }) else { return 4 }
+        #|        if text.as_string(finish(take raw)) != "xy" { return 5 }
+        #|
+    let single = swap(shared, "EXTRA", "")
+    let mixed = swap(shared, "EXTRA", standalone)
+    for (code, w) in [(clone(single), 2u64), (clone(mixed), 0u64)] {
+        let (m, c, bodies) = wf_lower("\(code)fn main() -> u64 { probe() }\n")
+        let blobs = cl_blobs(c, bodies)
+        assert(check.single_blob_width(m, c) == w)
+        assert(list.contains(blobs, [0u8, 2u8, 0u8, 120u8, 121u8]))
+        let bare = cl_cat([cl_le(2, 8), [120u8, 121u8]])
+        assert(list.contains(blobs, bare) == (w == 0))
+    }
+    let run =
+        "pub fn main() -> Result[(), Exit] { if probe() == 42 { Ok(()) } else { Error(Exit(status: 1)) } }\n"
+    let mut pages: List[Bytes] = []
+    let mut prior = reuse_build(
+        "\(single)\(run)",
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    for code in [mixed, single] {
+        let ReuseOutcome(
+            checkpoint: take cp,
+            members: take members,
+            lowering: take saved,
+            ..,
+        ) = take prior
+        let text = "\(code)\(run)"
+        prior = reuse_build(
+            text,
+            take cp,
+            take members,
+            restart_pages(take saved, 0, mut pages),
+        )
+        assert_replayed_state("writer width", prior.replayed_by_name, "write_label", false)
+        assert_clean_parity(mut prior.link, text)
+    }
+}
+
+@test
+fn compact_reader_width_respects_the_image_boundary() {
+    let template =
+        #|@compact(u16) type Item { v: u8 }
+        #|@compact(WIDTH) type Doc = Rows(IndexedSpan[Item])
+        #|pub fn walk(xs: IndexedSpan[Item]) -> u64 {
+        #|    let mut total = 0u64
+        #|    for x in xs { total += int.widen(x.v) }
+        #|    total
+        #|}
+        #|fn build(r: Region) -> Result[Doc in r, BuildError] {
+        #|    let b = build_stream_in(r, bytes 64, fn(take w: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|        emit(take w, Rows(emit(fn(take xs: Writer[IndexedSpan[Item], in r]) -> Result[Child[IndexedSpan[Item]], BuildError] {
+        #|            writer.append(mut xs, fn(take row: Writer[Item, in r]) -> Result[Child[Item], BuildError] {
+        #|                emit(take row, Item(v: 42))
+        #|            })?
+        #|            writer.close(take xs)
+        #|        })))
+        #|    })?
+        #|    Ok(finish(take b))
+        #|}
+        #|pub fn main() -> u64 {
+        #|    region r {
+        #|        let Ok(Rows(xs)) = build(r) else { return 0 }
+        #|        walk(xs)
+        #|    }
+        #|}
+        #|
+    let mut keys: List[Inline[u32, 8]] = []
+    for (name, width) in [("u16", 2u64), ("u32", 4u64), ("u64", 8u64)] {
+        let (m, take checked, bodies) = wf_lower(swap(template, "WIDTH", name))
+        let mut c = take checked
+        assert(check.single_blob_width(m, c) == width)
+        let want = cl_cat([[0u8], cl_le(1, width), cl_le(1, width), [42u8], cl_le(0, width)])
+        assert(list.contains(cl_blobs(c, bodies), want))
+        let p = lower.program(m, c)
+        let flags = lower.program_flags(p, false, 0, false, false, None)
+        let mut idx = check.lowering_index(m, c, [], true, false)
+        let key = check.lowering_base(m, c, mut idx, flags).image
+        assert(!list.contains(keys, key))
+        list.push(mut keys, key)
+        let producer = m.functions[wf_fn_index(m, "build")].body.index
+        map.insert(mut c.unread.rows, producer, 0)
+        assert(check.single_blob_width(m, c) == 0)
+        let _ = map.remove(mut c.unread.rows, producer)
+        // A separate caller can pass a span at a width this module never builds.
+        c.entry = None
+        assert(check.single_blob_width(m, c) == 0)
+        let Ok(take library) = native.bodies(m, c, member.X86_64Linux) else {
+            fail("cannot lower the compact reader without its entry")
+        }
+        let walk = wf_fn_index(m, "walk")
+        for w in [2u64, 4u64, 8u64] {
+            let data = cl_cat([cl_le(2, w), cl_le(2, w), [33u8, 9u8], cl_le(0, w), cl_le(1, w)])
+            assert(cl_forged_walk(library, c, walk, w, data, 0) == (Some([42]), 0))
+        }
+    }
 }
 
 @test
