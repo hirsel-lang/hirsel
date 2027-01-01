@@ -189,9 +189,10 @@ LANG-14), so a later declared facade restricts only what v1 already passes expli
 CAP-7.
 
 **R20 (amended).** Every allocation, collection growth included, is charged to the current limit (MEM-26,
-MEM-27): growth admits the full new charge from the current limit while the old storage
-stays charged, then refunds the old charge to its payer, and refusal preserves the
-collection and its old charge; a bound scope covers
+MEM-27). Ordinary growth admits the full new charge while the old storage stays charged,
+then refunds the old charge to its payer. Explicit exact list growth carries the existing
+charge forward when its payer is the current limit. Explicit shrinking refunds only
+the unused part to its payer. Refusal preserves the collection and its old charge. In all cases a bound scope covers
 own, counted, region and task storage; its reservation debits the parent and all of its
 cleanup precedes its refund. *Amended clause:* values a scope funded may leave it; at exit
 the scope's limit record is handed over to its parent, which already holds those bytes,

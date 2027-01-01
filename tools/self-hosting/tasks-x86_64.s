@@ -1330,14 +1330,23 @@
     # Never raises or touches context.primary; writes (requested, available) to out_cap on refusal.
     mov r11, [rdi+8]
     mov r10, [rdi+16]
+    # Policy 1 requests exact growth, 2 trims to a minimum. 4 is ordinary reserve.
     mov rax, r11
+    cmp r8, 2
+    je .Ltltr_trim
     add rax, rdx
     jb .Ltltr_frame_ovf
     cmp rax, r10
     ja .Ltltr_frame_grow
+.Ltltr_ok:
     xor eax, eax
     xor edx, edx
     ret
+.Ltltr_trim:
+    cmp rax, rdx
+    cmovb rax, rdx
+    cmp rax, r10
+    jae .Ltltr_ok
 .Ltltr_frame_grow:
     sub rsp, 120
     mov [rsp+48], rdi
@@ -1357,6 +1366,9 @@
     mov [rsp+88], r9
     jmp .Ltltr_ovf
 .Ltltr_grow:
+    mov r11, rax
+    cmp r8, 2
+    jbe .Ltltr_c2
     mov r11, r10
     add r11, r10
     jnc .Ltltr_doubled
@@ -1370,6 +1382,7 @@
     jae .Ltltr_c2
     mov r11, r8
 .Ltltr_c2:
+    mov [rsp+64], r11
     mov [rsp+96], r11
     mov rax, r11
     mul rsi
@@ -1397,6 +1410,10 @@
 .Ltltr_alloc:
     mov [rsp+112], rax
     mov QWORD PTR [rsp+8], LIST_GROW
+    cmp QWORD PTR [rsp+80], 2
+    ja .Ltltr_issue
+    mov QWORD PTR [rsp+8], 3
+.Ltltr_issue:
     lea rdi, [rsp+16]
     mov rsi, r14
     lea rdx, [rsp+48]
@@ -1407,6 +1424,8 @@
     mov rdi, [rsp+16]
     test rdi, rdi
     je .Ltltr_oom
+    cmp QWORD PTR [rsp+80], 2
+    jbe .Ltltr_done
     mov r8, [rsp+48]
     mov rsi, [r8]
     cmp rdi, rsi
@@ -1436,6 +1455,7 @@
     mov [r8+16], rcx
     mov rcx, [rsp+112]
     mov [r8+24], rcx
+.Ltltr_done:
     add rsp, 120
     xor eax, eax
     xor edx, edx

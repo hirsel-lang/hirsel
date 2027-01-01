@@ -123,7 +123,9 @@ typedef struct { void *pointer; uint64_t available; } HirselCoreGrowth;
  * shared reuse threshold is tested here. Success installs data/capacity before
  * refund and returns pointer/0. Capacity returns NULL/room without mutation.
  * The length word is unused and may be uninitialized. HostMemory is stop102
- * with no cleanup. kind is PLAIN/GRAPH, capacity was nonzero. */
+ * with no cleanup. kind is PLAIN/GRAPH, capacity was nonzero.
+ * Kind 3 instead resizes a live exclusive list. A changed capacity commits.
+ * On refusal the old pointer signals a delta charge, NULL a full charge. */
 HirselCoreGrowth hirsel_core_grow_cold(const HirselCoreContext *, void *carrier,
     size_t bytes, size_t align, uint64_t stride, uint64_t charge, uint64_t capacity,
     size_t moved, uint64_t refund, bool overflow, uint8_t kind);
@@ -355,7 +357,9 @@ void hirsel_core_frame_refund(const HirselCoreContext *, uint64_t bytes);
 HirselCoreAllocation hirsel_core_admit_lent_frame(const HirselCoreContext *, uint8_t *frame, size_t bytes, uint64_t charge, bool charge_overflow);
 /* With kind 2, reserved points to (exclusive list header, stride). If the
  * returned address is already in the header, growth consumed the old storage
- * and its charge. Otherwise the caller still owns both on success. */
+ * and its charge. Otherwise the caller still owns both on success.
+ * Kind 3 takes (exclusive header, stride, target capacity) and returns that
+ * header on success. It updates the backing, capacity and charge together. */
 HirselCoreAllocation hirsel_core_alloc_dirty(const HirselCoreContext *, void *reserved, size_t bytes,
     size_t alignment, uint64_t charge, bool charge_overflow, uint8_t kind);
 HirselCoreAllocation hirsel_core_alloc_byte_head(const HirselCoreContext *, size_t bytes, uint64_t charge, bool charge_overflow);

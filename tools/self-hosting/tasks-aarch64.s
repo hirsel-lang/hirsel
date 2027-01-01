@@ -860,7 +860,7 @@
 
 .section .text.task_list_try_reserve
     # Native (l=x0, stride=x1, count=x2, logical=x3, minimum=x4, out_cap=x5) -> 0 ok, 1 refused.
-    stp x30, x19, [sp, #-112]!
+    stp x30, x19, [sp, #-128]!
     stp x20, x21, [sp, #16]
     stp x22, x23, [sp, #32]
     stp x24, x25, [sp, #48]
@@ -870,19 +870,33 @@
     mov x22, x5
     ldr x9, [x19, #8]
     ldr x10, [x19, #16]
+    # Policies 1 and 2 use the exclusive resize. The ordinary floor is 4.
+    str x4, [sp, #120]
+    cmp x4, #2
+    b.eq .Ltltr_trim
     adds x11, x9, x2
     b.cs .Ltltr_ovf
     cmp x11, x10
     b.hi .Ltltr_grow
+.Ltltr_ok:
     mov x0, xzr
     b .Ltltr_ret
+.Ltltr_trim:
+    cmp x9, x2
+    csel x11, x9, x2, hs
+    cmp x11, x10
+    b.hs .Ltltr_ok
 .Ltltr_grow:
+    mov x23, x11
+    cmp x4, #2
+    b.ls .Ltltr_size
     adds x23, x10, x10
     csinv x23, x23, xzr, cc
     cmp x23, x11
     csel x23, x23, x11, hs
     cmp x23, x4
     csel x23, x23, x4, hs
+.Ltltr_size:
     mul x24, x23, x20
     umulh x9, x23, x20
     cbnz x9, .Ltltr_ovf
@@ -910,10 +924,19 @@
     add x1, sp, #96
     mov x3, #8
     mov x4, x25
+    str x23, [sp, #112]
+    ldr x9, [sp, #120]
+    cmp x9, #2
     mov x6, #2
+    b.hi .Ltltr_issue
+    mov x6, #3
+.Ltltr_issue:
     IMPORT
     ldr x11, [sp, #64]
     cbz x11, .Ltltr_oom
+    ldr x9, [sp, #120]
+    cmp x9, #2
+    b.ls .Ltltr_ok
     ldr x12, [x19]
     cmp x11, x12
     b.eq .Ltltr_commit
@@ -950,7 +973,7 @@
     ldp x24, x25, [sp, #48]
     ldp x22, x23, [sp, #32]
     ldp x20, x21, [sp, #16]
-    ldp x30, x19, [sp], #112
+    ldp x30, x19, [sp], #128
     RETURN
 .Ltltr_oom:
     ldr x9, [sp, #72]

@@ -139,6 +139,118 @@ fn grow_mapping(old: u64, n: u64, a: u64, moved: u64, refund: u64, dirty: u64) -
     }
 }
 
+// An outstanding charge pins the whole hand-over chain. Looking up its live
+// payer must not consume any of those pins before an admission succeeds.
+@private_kernel
+fn charged_here(first: u64, current: u64) -> bool noalloc {
+    let mut p = first
+    while p != 0 && p != current && rt.atomic_load64(p + rt.offset_of(DirectPayer, unit), Acquire) == 2 {
+        p = rt.load64(p + rt.offset_of(DirectPayer, parent))
+    }
+    p == current
+}
+
+@private_kernel
+fn resize_mapping(old: u64, n: u64, moved: u64, refund: u64, dirty: u64) -> u64 noalloc {
+    let header = rt.borrow(ExtendedBlockHeader, old - bytes[ExtendedBlockHeader])
+    let base = header.block.base
+    let size = header.block.flags
+    let extent = page_extent(n + 8 + bytes[ExtendedBlockHeader])
+    if size < extent {
+        grow_mapping(old, n, 8, moved, refund, dirty)
+    } else {
+        if size > extent {
+            unmap(base + extent, size - extent)
+        }
+        if dirty < n {
+            clear_block(old + dirty, old + n)
+        }
+        describe_block(base, old, n, extent, 0)
+        old
+    }
+}
+
+// A consuming resize owns one backing throughout. Whether the host moves pages
+// or copies the prefix is decided only after the logical charge is settled.
+@private_kernel
+fn resize_backing(
+    ctx: u64,
+    carrier: u64,
+    n: u64,
+    charge: u64,
+    capacity: u64,
+    moved: u64,
+    refund: u64,
+    overflow: bool,
+    fp: u64,
+    dirty: u64,
+) -> Allocation noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let payer = cx.payer
+    let old = rt.load64(carrier)
+    let shrink = !overflow && capacity < rt.load64(carrier + 16)
+    let mut frame = cx.lent_frames
+    while frame != 0 && rt.load64(frame) != old {
+        frame = rt.load64(frame + 8)
+    }
+    let inside = old == carrier + 32
+    let storage = if frame != 0 { frame } else if inside { carrier } else { old }
+    let prior = if storage == 0 || refund == 0 { 0 } else { hirsel_core_block_payer(storage) }
+    if !overflow && (moved > n || capacity < rt.load64(carrier + 8)
+        || (shrink && charge > refund) || (!shrink && charge < refund)
+        || (refund != 0 && (storage == 0 || rt.load64(storage - 16) != refund))) {
+        stop(102)
+    }
+    let exchange = !overflow && !shrink && refund != 0 && charged_here(prior, payer)
+    let cost = if exchange { charge - refund } else { charge }
+    if !shrink && (overflow || cost != 0) && !admit_charge(ctx, payer, cost, overflow, 0) {
+        allocation_refused(ctx, payer, cost, overflow)
+    } else {
+        let owner = if shrink { prior } else { payer }
+        let direct = old != 0 && storage == old && unwatched(ctx)
+            && trace_current() == 0 && alloc_trace_state() == 0
+            && n <= 0x7fffffffffffffc7 && rt.load64(old - 24) > page_bin_size(5)
+            && rt.load64(old - 24) < 0x8000000000000000
+            && rt.load64(old - 48) == 0 && old == rt.load64(old - 32) + bytes[ExtendedBlockHeader]
+        let kept = if direct && capacity != 0 {
+            resize_mapping(old, n, moved, refund, dirty)
+        } else {
+            0
+        }
+        let p = if kept != 0 {
+            let header = rt.borrow_mut(BlockHeader, kept - bytes[BlockHeader])
+            header.charge = charge
+            header.payer = owner
+            kept
+        } else {
+            let fresh = if capacity == 0 { 0 } else { block_fp(ctx, owner, n, 8, charge, fp, dirty) }
+            if moved != 0 { rt.copy(fresh, old, moved) }
+            if frame != 0 {
+                let dropped = unlink_frame(ctx, old)
+                discard(dropped)
+            } else if inside {
+                let header = rt.borrow_mut(BlockHeader, carrier - bytes[BlockHeader])
+                header.charge = 0
+                header.payer = 0
+            } else if old != 0 {
+                discard(old)
+            }
+            fresh
+        }
+        rt.store64(carrier, p)
+        rt.store64(carrier + 16, capacity)
+        if shrink {
+            hirsel_core_refund(prior, refund - charge)
+        } else if exchange {
+            let settled = open_payer(prior, refund)
+            if settled != payer { stop(102) }
+        } else {
+            hirsel_core_refund(prior, refund)
+        }
+        Allocation(ptr: carrier, requested: 0, available: 0)
+    }
+}
+
 @private_kernel
 fn list_backing(
     ctx: u64,
@@ -238,7 +350,13 @@ pub fn hirsel_core_grow_cold(
     overflow: bool,
     kind: u8,
 ) -> Growth noalloc {
-    grow_cold_fp(ctx, carrier, n, a, charge, capacity, moved, refund, overflow, rt.frame_pointer())
+    if kind == 3u8 {
+        let r = resize_backing(ctx, carrier, n, charge, capacity, moved, refund, overflow, rt.frame_pointer(), moved)
+        let data = if r.ptr != 0 || r.requested < charge { rt.load64(carrier) } else { 0 }
+        Growth(ptr: data, available: r.available)
+    } else {
+        grow_cold_fp(ctx, carrier, n, a, charge, capacity, moved, refund, overflow, rt.frame_pointer())
+    }
 }
 
 @private_kernel

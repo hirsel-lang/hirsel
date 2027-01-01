@@ -138,7 +138,9 @@ fail with `Bounds`, or return `None`, when `i` is out of range. `list.push` and 
 growing operations grow as [MEM-24](budgets.md#mem-24-logical-charges) says, and a refused
 growth raises `Capacity` ([MEM-21](budgets.md#mem-21-admission)); `list.capacity` reads the
 capacity and `list.reserve(mut xs, n)` grows it to at least `len + n`, as
-`list.try_reserve` does with the refusal as a value. Removing elements never
+`list.try_reserve` does with the refusal as a value. `list.try_reserve_exact` grows only
+to the requested length plus spare count. `list.shrink_to` gives back unused capacity
+down to the larger of the current length and its minimum. Removing elements never
 allocates or shrinks. An own `List`'s length is never more than its capacity: growing
 operations admit capacity before they add elements, removing elements only shortens it,
 and a host read fills only spare capacity ([core](core.md#contracts-the-signatures-do-not-state)). A view of a

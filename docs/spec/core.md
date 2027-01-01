@@ -176,7 +176,7 @@ operations it names; nothing else about them may be inferred from an implementat
   refusal instead: its error is `(Capacity, X)`, `X` the one argument it would have taken
   or the tuple of them in parameter order, as a resource literal's error holds its fields,
   and bare `Capacity` when it takes none; it changes nothing else. The `try_` operations
-  that admit are `list.try_reserve`, `map.try_reserve` and `task.try_spawn`. Only the
+  that admit include `list.try_reserve`, `list.try_reserve_exact`, `map.try_reserve` and `task.try_spawn`. Only the
   failures named here or by a rule occur: `Bounds`, `Overflow`, `Division`, `Unwrap` and
   `Capacity` are failures ([FAIL-2](failure.md#fail-2-causes)), every other error is a
   `Result`. `fail(take msg) noalloc` takes custody of a message the program already holds,
@@ -248,19 +248,28 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   used bytes, rounded up to 8; `finish` admits nothing and refunds nothing.
   `list.reserve(mut xs, n)` and `list.try_reserve(mut xs, n)` leave capacity at least
   `len + n`, `try_reserve` returning `Error(c)` and leaving `xs` unchanged where `reserve`
-  raises; every other allocating operation grows by
+  raises. Both use the ordinary growth rule in
   [MEM-24](budgets.md#mem-24-logical-charges). `string.from` copies a literal or a view.
   `list.capacity` is a function of the program's calls alone: exactly `n` after
   `list.with_capacity(n)` or `string.with_capacity(n)`, unchanged by `reserve` when it
   already holds `len + n`, and otherwise the MEM-24 growth capacity, the same on every build
   ([PROG-6](programs.md#prog-6-one-meaning)). Whether a non-growing sink fits is therefore
   the same on every build too.
+- **Explicit list capacity.** `list.try_reserve_exact(mut xs, n)` returns `Ok(())` when
+  `len + n` fits, keeping the capacity. Otherwise it grows to exactly `len + n` or
+  returns `Error(c)` with the list unchanged. `list.shrink_to(mut xs, n)` reduces capacity
+  to `max(len, n)` if smaller. A minimum of 0 releases all spare capacity. Neither operation
+  changes length or elements. Both need an exclusive lend, even when the call changes
+  nothing. With the current limit as payer, exact growth admits the increase in rounded
+  charge. Shrinking refunds the original payer
+  ([MEM-26](budgets.md#mem-26-growth-charges-the-current-limit)). Lists of zero-sized
+  elements keep capacity `2^64 − 1` ([SEM-4](semantics.md#sem-4-lists)).
 - **Aligned initial backing.** `list.with_capacity_aligned(n, A)` is `list.with_capacity(n)`
   whose initial backing starts at a multiple of `A`, a constant power of two (anything else
-  is refused at compile time). The alignment applies to that backing only: growth and
+  is refused at compile time). The alignment applies to that backing only. Growth, shrinking and
   `clone` use the ordinary contract, so the storage of a list grown past `n`, or of a clone,
   need not be `A`-aligned. A caller that needs the alignment, such as a buffer for `Direct`
-  writes, never grows the list past `n`. The alignment never enters a charge
+  writes, keeps the initial backing. The alignment never enters a charge
   ([MEM-24](budgets.md#mem-24-logical-charges)): the charge is that of `with_capacity(n)`.
 - **Literals.** A string literal has type `String`, is static, allocates nothing and is never
   charged; it has capacity 0, so the first push onto it grows it into new storage. This is

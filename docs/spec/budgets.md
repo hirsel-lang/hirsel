@@ -241,10 +241,12 @@ charged. A logical charge is computed from the type by these rules and is the sa
 and under every layout choice; the bytes a value occupies may be fewer: `Option[Box[T]]`
 charges 8 + 8 while an engine may hold it in 8 bytes.
 
-A collection grows to capacity `max(needed, 4, 2 × old capacity)`; the new storage is
+Ordinary growth takes capacity `max(needed, 4, 2 × old capacity)`. The new storage is
 admitted before the old is refunded, so growth briefly holds both. A push within capacity
-admits nothing. Nothing shrinks
-storage automatically; `with_capacity(n)` admits exactly `n` elements. No allocator
+admits nothing. Nothing shrinks storage automatically. `with_capacity(n)` admits exactly
+`n` elements. For a list with stored elements, `list.try_reserve_exact(mut xs, n)` takes
+capacity `max(old capacity, len + n)` and `list.shrink_to(mut xs, n)` takes capacity
+`min(old capacity, max(len, n))`. MEM-26 prices these explicit changes. No allocator
 constant, alignment or chunk size of an engine enters a charge. A later policy has a new
 name; a package states the policy it was written for
 ([PROG-1](programs.md#prog-1-packages)).
@@ -299,9 +301,27 @@ fn f() -> Result[u64, Capacity] { bound bytes { 1 } }       // refused: LANG-5, 
 
 ### MEM-26: Growth charges the current limit
 
-Growing a collection admits its new storage from the current limit and refunds the old storage to the
-limit its record leads to. The new storage refers to the current limit's record. Growth briefly holds
-both (MEM-24). A refusal leaves the collection and its old charge unchanged.
+Ordinary growth admits the full new storage from the current limit, then refunds the old
+storage to the limit its record leads to. The new storage refers to the current limit's
+record. Growth briefly holds both (MEM-24).
+
+An explicit resize of a list requires exclusive access to its backing. An unchanged
+capacity admits and refunds nothing. Let `old` and `new` be the two storage charges,
+each rounded separately under MEM-24.
+
+- When `list.try_reserve_exact` grows the list and the old record leads to the current
+  limit, the list keeps its charge and admits only `new − old`. This includes hand-over
+  from a closed limit. If a different live limit paid, the current limit must admit
+  `new` in full before the old payer receives `old`. The current limit funds the result.
+- `list.shrink_to` refunds `old − new` to the record that funded the backing and keeps
+  the rest there. It admits nothing and cannot be refused.
+
+The exclusive resize consumes one logical backing. A host may move its pages or relocate
+the live elements by copying. Those choices do not affect admission, refusal, or refund.
+The old and new storage are never independently usable. A refusal, including overflow
+of the count or the full new charge, preserves every element, length, capacity, payer
+and charge. MEM-22 reports the amount the current limit had to admit, saturating on
+overflow before subtracting any credit.
 
 ### MEM-27: Finalizer grants
 
@@ -331,7 +351,9 @@ resource type Log grant bytes 256 { sink: Sender[String] }
 ### MEM-28: Charges are an upper bound
 
 A build charges each allocation at most its logical charge (MEM-24) and at least the logical
-charge of the block it really makes. An allocation a build does not make charges 0: a copy the build
+charge of the block it really makes. During an exclusive resize (MEM-26), the elements in
+transit still belong to that single allocation. Temporary physical copies can increase
+host memory use without increasing the number of logical elements or reserved slots. An allocation a build does not make charges 0: a copy the build
 elides, such as the clone of a static `FrozenBytes` ([core](core.md)), or a scratch block it
 does without. Charges are deterministic per build: every run of
 one build admits at the same operations, charges the same amounts, sees the same refunds and
@@ -343,7 +365,8 @@ admit what the logical charges would refuse.
 One case holds memory that no limit is charged for. A build may put a list's first storage in the block of
 the list's own header. When such a list grows, its first storage is refunded as MEM-26 says, but its bytes
 stay held until the list is freed. They are at most 480 bytes, and never more than the storage the
-list is then charged for: no operation moves a list to smaller storage. Where a list is packed for
+list is then charged for. An explicit resize that would leave less charged must release
+the oversized header as well. Where a list is packed for
 another task or raised as a failure, its storage first moves to a block of the same capacity and the
 same charge, and its header, with those bytes, is freed at once. A refused send or spawn leaves the
 sender a list in that state.

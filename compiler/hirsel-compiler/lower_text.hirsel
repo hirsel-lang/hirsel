@@ -321,14 +321,33 @@ fn try_reserve(
     layout: ListLayout,
     count: ir.ValueId,
 ) -> List[ir.ValueId] {
+    try_reserve_as(mut l, home, ptr, layout, count, LIST_MIN)
+}
+
+fn try_reserve_as(
+    mut l: Lower,
+    home: Option[TypedPlace],
+    ptr: ir.ValueId,
+    layout: ListLayout,
+    count: ir.ValueId,
+    policy: u64,
+) -> List[ir.ValueId] {
     let zero = constant(mut l, 0)
-    if const_value(l, count) == Some(0) {
+    let shrink = policy == int.widen(check.LIST_SHRINK_TO)
+    if shrink && layout.stride == 0 || !shrink && const_value(l, count) == Some(0) {
         return [zero, zero, zero]
     }
-    if l.program.tasks {
+    if l.program.tasks || policy != LIST_MIN {
         let len = read_word(mut l, ptr, 1)
-        let room = spare_capacity(mut l, ptr, len)
-        let fit = compare(mut l, ir.Le, types.U64, count, room)
+        let fit = if shrink {
+            let cap = read_word(mut l, ptr, 2)
+            let full = compare(mut l, ir.Ge, types.U64, len, cap)
+            let keep = compare(mut l, ir.Ge, types.U64, count, cap)
+            wrap(mut l, ir.BitOr, full, keep)
+        } else {
+            let room = spare_capacity(mut l, ptr, len)
+            compare(mut l, ir.Le, types.U64, count, room)
+        }
         let fits = block(mut l, 0)
         let grow = block(mut l, 0)
         let done = block(mut l, 3)
@@ -336,14 +355,18 @@ fn try_reserve(
         l.cur = Some(fits)
         jump(mut l, done, [zero, zero, zero])
         l.cur = Some(grow)
-        let own = own_header(mut l, home, ptr)
+        let own = if shrink {
+            ptr
+        } else {
+            own_header(mut l, home, ptr)
+        }
         let stride = constant(mut l, layout.stride)
         let logical = if layout.logical == layout.stride {
             stride
         } else {
             constant(mut l, layout.logical)
         }
-        let floor = constant(mut l, LIST_MIN)
+        let floor = constant(mut l, policy)
         let out = scratch_words(mut l, 2)
         let err = one(runtime(
             mut l,
@@ -352,6 +375,17 @@ fn try_reserve(
             1,
             false,
         ))
+        if policy != LIST_MIN && layout.logical != 0 && one_block_lists(l) {
+            if let Some(place) = home {
+                let refused = block(mut l, 0)
+                let ok = block(mut l, 0)
+                branch(mut l, err, refused, ok)
+                l.cur = Some(ok)
+                compact_list_header(mut l, place, own)
+                jump(mut l, done, [zero, zero, zero])
+                l.cur = Some(refused)
+            }
+        }
         let req = read_word(mut l, out, 0)
         let avail = read_word(mut l, out, 1)
         jump(mut l, done, [err, req, avail])
@@ -398,6 +432,29 @@ fn try_reserve(
     jump(mut l, done, [error, requested, room])
     l.cur = Some(done)
     params_of(l, done)
+}
+
+// Exact growth and trimming can leave less charged than the first inline
+// storage. Drop that header too, even if a previous growth already detached it.
+fn compact_list_header(mut l: Lower, home: TypedPlace, ptr: ir.ValueId) {
+    let charge = read_word(mut l, ptr, 3)
+    let limit = constant(mut l, native.LIST_STORAGE_LIMIT)
+    let small = compare(mut l, ir.Lt, types.U64, charge, limit)
+    let replace = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, small, replace, done)
+    l.cur = Some(replace)
+    let own = one(runtime0(mut l, "list_new", 1, true))
+    for j in 0u32 .. 4u32 {
+        let v = read_word(mut l, ptr, j)
+        store_word(mut l, own, j, v)
+    }
+    rehome(mut l, home, own)
+    let zero = constant(mut l, 0)
+    store_word(mut l, ptr, 0, zero)
+    let _ = runtime1(mut l, "free_list", ptr, 0, false)
+    jump0(mut l, done)
+    l.cur = Some(done)
 }
 
 fn reserve_one(mut l: Lower, ptr: ir.ValueId, layout: ListLayout) -> ir.ValueId {
