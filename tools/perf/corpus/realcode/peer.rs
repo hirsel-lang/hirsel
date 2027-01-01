@@ -2748,80 +2748,1465 @@ fn spaced_grid(c: &Sample) -> (usize, String) {
     }
     (n, out)
 }
+#[inline(never)]
+fn jump_state(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut power = c.target + 1;
+    let mut factor = c.rows[0].size + 1;
+    let mut value = c.rows[1].size;
+    while power != 0 {
+        n += 1;
+        if power & 1 != 0 {
+            value = value.wrapping_mul(factor)
+        };
+        factor = factor.wrapping_mul(factor);
+        power = power >> 1
+    }
+    (n, value)
+}
+#[inline(never)]
+fn guess_bounds(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let secret = c.target % 128;
+    let mut low = 0usize;
+    let mut high = 255usize;
+    for &x in &c.bytes {
+        n += 1;
+        let guess = word(x);
+        if guess == secret {
+            break;
+        };
+        if guess < secret {
+            low = std::cmp::max(low, guess + 1)
+        } else {
+            high = std::cmp::min(high, guess - 1)
+        }
+    }
+    (n, mix(low, high))
+}
+#[inline(never)]
+fn select_rank(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut data = c.bytes.to_owned();
+    let mut lo = 0usize;
+    let mut hi = data.len();
+    let rank = c.target % hi;
+    while lo < hi {
+        n += 1;
+        let pivot = data[hi - 1];
+        let mut split = lo;
+        for i in lo..hi - 1 {
+            if data[i] < pivot {
+                data.swap(split, i);
+                split += 1
+            }
+        }
+        data.swap(split, hi - 1);
+        if rank == split {
+            break;
+        };
+        if rank < split {
+            hi = split
+        } else {
+            lo = split + 1
+        }
+    }
+    (n, word(data[rank]))
+}
+#[inline(never)]
+fn power_index(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let target = c.target * 32 + 2;
+    let base = c.rows[0].size % 4 + 2;
+    let mut value = 1usize;
+    while value < target {
+        n += 1;
+        value *= base
+    }
+    (n, value)
+}
+#[inline(never)]
+fn edit_choice(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut removed = 0usize;
+    for &x in &c.bytes {
+        n += 1;
+        if x == 255 {
+            break;
+        };
+        if x == 8 || x == 127 {
+            if let Some(ch) = buf.pop() {
+                removed += word(ch)
+            }
+        } else if x >= 32 {
+            buf.push(x)
+        }
+    }
+    (n, mix(removed, hash_bytes(&buf)))
+}
+#[inline(never)]
+fn menu_choice(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for &x in &c.bytes {
+        n += 1;
+        if x == 49 || x == 50 || x == 113 || x == 255 {
+            h = word(x);
+            break;
+        }
+    }
+    (n, h)
+}
+fn properties(c: &Sample) -> Vec<usize> {
+    c.rows.iter().map(|row| row.flags).collect()
+}
+#[inline(never)]
+fn session_touch(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut values = properties(c);
+    for i in 0usize..c.rows.len() {
+        n += 1;
+        if c.rows[i].key == 4096 {
+            values[i] = 9000 + c.target;
+            break;
+        }
+    }
+    (n, sum_keys(values))
+}
+#[inline(never)]
+fn configure_ports(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut keys: Vec<usize> = Vec::new();
+    let template = c.rows[0].size;
+    for i in 0usize..c.rows.len() {
+        n += 1;
+        let row = &c.rows[i];
+        let mut config = template | 512;
+        if row.flags & 1 != 0 {
+            config = (config & 512) | row.size
+        };
+        if row.flags == 255 {
+            break;
+        };
+        keys.push(config)
+    }
+    (n, sum_keys(keys))
+}
+#[inline(never)]
+fn two_groups(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut found = 0usize;
+    for i in 0usize..2 {
+        n += 1;
+        let slot = c.rows[i].size;
+        if c.bytes[slot] & 1 != 0 {
+            found = i + 1;
+            break;
+        }
+    }
+    (n, found)
+}
+#[inline(never)]
+fn connect_pairs(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for j in 0usize..c.rows.len() / 2 {
+        n += 1;
+        let a = &c.rows[j * 2];
+        let b = &c.rows[j * 2 + 1];
+        if a.flags == 255 || b.flags == 255 {
+            break;
+        };
+        if a.name == b.name {
+            continue;
+        };
+        h = mix(mix(h, a.key), b.key)
+    }
+    (n, h)
+}
+#[inline(never)]
+fn enable_flags(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut values = properties(c);
+    for i in 0usize..c.rows.len() {
+        n += 1;
+        if c.rows[i].size > 32 && values[i] & 1 == 0 {
+            values[i] |= 1
+        }
+    }
+    (n, sum_keys(values))
+}
+#[inline(never)]
+fn numeric_entries(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for i in 0usize..c.args.len() {
+        n += 1;
+        let data = c.args[i].as_bytes();
+        if c.bytes[i % c.bytes.len()] & 1 == 0 {
+            continue;
+        };
+        let mut pos = 0usize;
+        if let Some(value) = decimal(data, &mut pos) {
+            if pos == data.len() {
+                h += c.rows[value].size
+            }
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn accepted_ranges(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut keys: Vec<usize> = Vec::new();
+    let mut inside = false;
+    for i in 0usize..c.bytes.len() {
+        n += 1;
+        let accepted = !(c.test)(c.bytes[i]) && c.bytes[i] >= 32;
+        if accepted != inside {
+            keys.push(i);
+            inside = accepted
+        }
+    }
+    if inside {
+        keys.push(c.bytes.len())
+    };
+    (n, sum_keys(keys))
+}
+#[inline(never)]
+fn set_named(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut values = properties(c);
+    let mut found = false;
+    for i in 0usize..c.rows.len() {
+        n += 1;
+        if c.rows[i].name == "item-4096" {
+            values[i] = 900;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        values.push(900)
+    };
+    (n, sum_keys(values))
+}
+#[inline(never)]
+fn resolve_paths(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for line in &c.lines {
+        n += 1;
+        if line == "END" {
+            break;
+        };
+        let base = if line.starts_with("db/") {
+            1usize
+        } else {
+            2usize
+        };
+        h = mix(h, c.rows[base].key + line.len())
+    }
+    (n, h)
+}
+#[inline(never)]
+fn level_sweep(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let mut level = 0usize;
+    let mut up = true;
+    for &x in &c.bytes {
+        n += 1;
+        if x == 255 {
+            break;
+        };
+        if level == 0 {
+            up = true
+        } else if level == 31 {
+            up = false
+        };
+        if up {
+            level += 1
+        } else {
+            level -= 1
+        };
+        h += level * word(x)
+    }
+    (n, h)
+}
+#[inline(never)]
+fn queue_room(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let needed = c.rows[0].size;
+    for &x in &c.busy {
+        n += 1;
+        if word(x) + needed > 128 {
+            continue;
+        };
+        buf.extend_from_slice(&c.bytes[0..needed]);
+        break;
+    }
+    (n, hash_bytes(&buf))
+}
+#[inline(never)]
+fn send_retry(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for &x in &c.bytes {
+        n += 1;
+        if x == 255 {
+            break;
+        };
+        if x & 7 == 0 {
+            h += 1;
+            continue;
+        };
+        if x == 17 {
+            return (n, 0);
+        };
+        h += word(x)
+    }
+    (n, h)
+}
+#[inline(never)]
+fn exchange(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for i in 0usize..c.bytes.len() / 3 {
+        n += 1;
+        let pos = i * 3;
+        if c.bytes[pos] == 255 {
+            break;
+        };
+        if c.bytes[pos + 1] == 255 {
+            continue;
+        };
+        if c.bytes[pos + 2] == 255 {
+            return (n, 1);
+        };
+        h += 1
+    }
+    (n, h)
+}
+#[inline(never)]
+fn tone_codes(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let low = [697usize, 770usize, 852usize, 941usize];
+    let high = [1209usize, 1336usize, 1477usize, 1633usize];
+    for &x in &c.bytes {
+        n += 1;
+        let mut key = 16usize;
+        if x >= 48 && x <= 57 {
+            key = word(x - 48)
+        } else if x >= 65 && x <= 68 {
+            key = word(x - 65) + 10
+        };
+        if key < 16 {
+            h = mix(h, low[key / 4] * 2000 + high[key % 4])
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn check_state(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for row in &c.rows {
+        n += 1;
+        if row.flags == 255 || row.size == 64 {
+            h = row.key;
+            break;
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn small_entries(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for row in &c.rows {
+        n += 1;
+        if row.flags == 255 {
+            break;
+        };
+        if row.flags & 7 != 2 || row.size >= 24 {
+            continue;
+        };
+        h += row.size
+    }
+    (n, h)
+}
+#[inline(never)]
+fn page_cleanup(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for row in &c.rows {
+        n += 1;
+        if row.flags & 1 == 0 {
+            continue;
+        };
+        if row.size < 8 {
+            h += 1;
+            continue;
+        };
+        if row.flags & 2 != 0 {
+            h += row.size
+        }
+    }
+    (n, h)
+}
+fn walk_directory_visit(c: &Sample, i: usize) -> (usize, usize) {
+    if i >= c.rows.len() {
+        return (0, 0);
+    };
+    let mut n = 1usize;
+    let mut h = c.rows[i].size;
+    for child in i * 2 + 1..i * 2 + 3 {
+        if child >= c.rows.len() {
+            break;
+        };
+        if c.rows[child].flags & 7 == 0 {
+            continue;
+        };
+        let (count, size) = walk_directory_visit(c, child);
+        n += count;
+        h += size
+    }
+    (n, h)
+}
+#[inline(never)]
+fn walk_directory(c: &Sample) -> (usize, usize) {
+    walk_directory_visit(c, 0)
+}
+fn shared_walk_visit(c: &Sample, i: usize, seen: &mut [u8]) -> (usize, usize) {
+    if i >= c.rows.len() {
+        return (0, 0);
+    };
+    let mut n = 1usize;
+    if seen[i] != 0 {
+        return (1, 0);
+    };
+    seen[i] = 1;
+    let mut h = c.rows[i].key;
+    for child in i * 2 + 1..i * 2 + 3 {
+        let (count, value) = shared_walk_visit(c, child, seen);
+        n += count;
+        h += value
+    }
+    (n, h)
+}
+#[inline(never)]
+fn shared_walk(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut seen = vec![0u8; c.rows.len()];
+    let mut h = 0usize;
+    for i in 0usize..8 {
+        let (count, value) = shared_walk_visit(c, 7 - i, &mut seen);
+        n += count;
+        h += value
+    }
+    (n, h)
+}
+fn clear_tree_visit(c: &Sample, i: usize) -> (usize, usize) {
+    if i >= c.rows.len() {
+        return (0, 0);
+    };
+    let mut n = 1usize;
+    let mut h = 1usize;
+    for child in i * 2 + 1..i * 2 + 3 {
+        if child >= c.rows.len() {
+            break;
+        };
+        let (count, status) = clear_tree_visit(c, child);
+        n += count;
+        if status == 0 {
+            return (n, 0);
+        };
+        h = mix(h, status)
+    }
+    if c.rows[i].flags == 255 {
+        return (n, 0);
+    };
+    (n, mix(h, c.rows[i].key))
+}
+#[inline(never)]
+fn clear_tree(c: &Sample) -> (usize, usize) {
+    clear_tree_visit(c, 0)
+}
+fn release_node(slots: &mut [Slot], i: usize) -> (usize, usize) {
+    if i >= slots.len() {
+        return (0, 0);
+    }
+    let mut n = 1;
+    let mut h = 0;
+    for child in i * 2 + 1..i * 2 + 3 {
+        let (count, value) = release_node(slots, child);
+        n += count;
+        h = mix(h, value);
+    }
+    if let Some(data) = &slots[i].data {
+        h = mix(h, word(data[0]));
+        slots[i].data = None;
+    }
+    (n, h)
+}
+#[inline(never)]
+fn drop_tree(slots: &mut [Slot]) -> (usize, usize) {
+    release_node(slots, 0)
+}
+fn next_links(size: usize) -> Vec<usize> {
+    (1..=size).collect()
+}
+#[inline(never)]
+fn unlink_key(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let size = c.rows.len();
+    let mut links = next_links(size);
+    let mut i = 0usize;
+    let mut prev = size;
+    let mut head = 0usize;
+    while i < size {
+        n += 1;
+        if c.rows[i].key == 4096 {
+            if prev == size {
+                head = links[i]
+            } else {
+                links[prev] = links[i]
+            };
+            break;
+        };
+        prev = i;
+        i = links[i]
+    }
+    (n, mix(head, sum_keys(links)))
+}
+#[inline(never)]
+fn inspect_chain(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if node.flags == 255 {
+            break;
+        };
+        if node.flags & 7 == 0 {
+            cur = &node.next;
+            continue;
+        };
+        h += node.size;
+        cur = &node.next
+    }
+    (n, h)
+}
+#[inline(never)]
+fn face_links(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    let mut h = 0usize;
+    while i < c.rows.len() {
+        n += 1;
+        let row = &c.rows[i];
+        if row.flags == 255 {
+            break;
+        };
+        let step = if row.flags & 1 == 0 { 1usize } else { 2usize };
+        i += step;
+        if row.flags & 4 == 0 {
+            continue;
+        };
+        h = mix(h, row.key)
+    }
+    (n, h)
+}
+#[inline(never)]
+fn named_group(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if node.flags & 7 != 7 {
+            cur = &node.next;
+            continue;
+        };
+        if node.name == "item-4096" {
+            h = node.size;
+            break;
+        };
+        cur = &node.next
+    }
+    (n, h)
+}
+#[inline(never)]
+fn other_owner(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let owner = c.rows[0].key / 128;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if node.key / 128 != owner {
+            h = node.key;
+            break;
+        };
+        cur = &node.next
+    }
+    (n, h)
+}
+#[inline(never)]
+fn bounded_parent(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if node.flags == 255 || n == 32 {
+            h = node.key;
+            break;
+        };
+        cur = &node.next
+    }
+    (n, h)
+}
+#[inline(never)]
+fn composite_key(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if node.size > 8 && node.key == 4096 && node.name == "item-4096" {
+            h = node.flags;
+            break;
+        };
+        cur = &node.next
+    }
+    (n, h)
+}
+#[inline(never)]
+fn drain_chain(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut left = c.target * 32;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if left < node.size {
+            return (n, mix(node.key, left));
+        };
+        left -= node.size;
+        cur = &node.next
+    }
+    (n, left)
+}
+#[inline(never)]
+fn circular_find(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let size = c.rows.len();
+    let mut links = next_links(size);
+    let mut i = 0usize;
+    links[size - 1] = 0;
+    let mut h = 0usize;
+    loop {
+        n += 1;
+        i = links[i];
+        if c.rows[i].flags == 255 {
+            h = c.rows[i].key;
+            break;
+        };
+        if i == 0 {
+            break;
+        }
+    }
+    (n, h)
+}
+fn verify_tree_visit(c: &Sample, i: usize) -> (usize, usize) {
+    if i >= c.rows.len() {
+        return (0, 0);
+    };
+    let mut n = 1usize;
+    let mut pos = i;
+    loop {
+        if c.rows[pos].flags == 255 {
+            return (n, 0);
+        };
+        let left = pos * 2 + 1;
+        if left >= c.rows.len() {
+            break;
+        };
+        let (count, good) = verify_tree_visit(c, left);
+        n += count;
+        if good == 0 {
+            return (n, 0);
+        };
+        pos = left + 1;
+        if pos >= c.rows.len() {
+            break;
+        };
+        n += 1
+    }
+    (n, 1)
+}
+#[inline(never)]
+fn verify_tree(c: &Sample) -> (usize, usize) {
+    verify_tree_visit(c, 0)
+}
+#[inline(never)]
+fn filter_path(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if c.bytes[node.size] & 3 == 0 && node.name.starts_with("db/") {
+            h = node.key;
+            break;
+        };
+        cur = &node.next
+    }
+    (n, h)
+}
+#[inline(never)]
+fn append_chain(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let size = c.rows.len();
+    let mut links = next_links(size);
+    let mut i = 0usize;
+    let mut values = properties(c);
+    while i < size {
+        n += 1;
+        if c.rows[i].key == 4096 {
+            values[i] = 1;
+            break;
+        };
+        if links[i] == size {
+            values.push(1);
+            links.push(size + 1);
+            break;
+        };
+        i = links[i]
+    }
+    (n, mix(sum_keys(links), sum_keys(values)))
+}
+#[inline(never)]
+fn probe_chain(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if node.flags == 255 {
+            break;
+        };
+        h = mix(h, c.rows[node.size].key);
+        cur = &node.next
+    }
+    (n, h)
+}
+#[inline(never)]
+fn backward_path(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf = vec![0u8; 512];
+    let mut start = 512usize;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        let data = node.name.as_bytes();
+        if data.len() + 1 > start {
+            break;
+        };
+        start -= data.len() + 1;
+        buf[start] = 47;
+        for j in 0usize..data.len() {
+            buf[start + 1 + j] = data[j]
+        }
+        cur = &node.next
+    }
+    (n, hash_bytes(&buf[start..512]))
+}
+#[inline(never)]
+fn tree_lookup(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut lo = 0usize;
+    let mut hi = c.rows.len();
+    let key = c.target * 8 + 1;
+    let mut h = 0usize;
+    while lo < hi {
+        n += 1;
+        let mid = (lo + hi) / 2;
+        let row = &c.rows[mid];
+        let order_key = if row.key == 4096 {
+            mid * 8 + 1
+        } else {
+            row.key
+        };
+        if order_key < key {
+            lo = mid + 1
+        } else if order_key > key {
+            hi = mid
+        } else {
+            if row.name == "item-4096" {
+                h = row.size
+            };
+            break;
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn mark_operands(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut live = c.status.to_owned();
+    live[254] = 3;
+    for j in 0usize..c.rows.len() {
+        n += 1;
+        let i = c.rows.len() - j - 1;
+        if live[i] == 1 {
+            live[i] = 0;
+            continue;
+        };
+        if i > 0 {
+            let dep = c.rows[i].size % i;
+            live[dep] = 3;
+            if c.rows[i].flags & 1 != 0 {
+                live[i - 1] = 3
+            }
+        }
+    }
+    (n, hash_bytes(&live))
+}
+#[inline(never)]
+fn copy_addresses(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if node.flags & 1 == 0 {
+            cur = &node.next;
+            continue;
+        };
+        buf.extend_from_slice(node.name.as_bytes());
+        buf.push(0);
+        cur = &node.next
+    }
+    (n, hash_bytes(&buf))
+}
+fn validate_rules_visit(c: &Sample, i: usize) -> (usize, usize) {
+    if i >= c.rows.len() {
+        return (0, 0);
+    };
+    let mut n = 1usize;
+    let mut h = 1usize;
+    for child in i * 2 + 1..i * 2 + 3 {
+        if child >= c.rows.len() {
+            break;
+        };
+        let row = &c.rows[child];
+        if row.name == "." {
+            continue;
+        };
+        if row.flags == 255 {
+            return (n, 0);
+        };
+        let (count, good) = validate_rules_visit(c, child);
+        n += count;
+        if good == 0 {
+            return (n, 0);
+        };
+        h += good
+    }
+    (n, h)
+}
+#[inline(never)]
+fn validate_rules(c: &Sample) -> (usize, usize) {
+    validate_rules_visit(c, 0)
+}
+fn patch_tree_visit(c: &Sample, i: usize, values: &mut [usize]) -> (usize, usize) {
+    if i >= c.rows.len() {
+        return (0, 0);
+    };
+    let mut n = 1usize;
+    let kind = c.rows[i].flags & 3;
+    if kind == 1 {
+        values[i] += 16
+    } else if kind == 2 {
+        values[i] = c.rows[i].key
+    };
+    let mut h = values[i];
+    for child in i * 2 + 1..i * 2 + 3 {
+        let (count, value) = patch_tree_visit(c, child, values);
+        n += count;
+        h = mix(h, value)
+    }
+    (n, h)
+}
+#[inline(never)]
+fn patch_tree(c: &Sample) -> (usize, usize) {
+    let mut values = properties(c);
+    let (n, value) = patch_tree_visit(c, 0, &mut values);
+    (n, mix(value, sum_keys(values)))
+}
+fn flood_region_visit(c: &Sample, i: usize, seen: &mut [u8]) -> (usize, usize) {
+    if i >= c.rows.len() {
+        return (0, 0);
+    };
+    let mut n = 1usize;
+    if seen[i] != 0 || c.bytes[i] >= 100 {
+        return (1, 0);
+    };
+    seen[i] = 1;
+    let mut h = 1usize;
+    for dir in 0usize..4 {
+        let mut next_pos = i;
+        if dir == 0 && i % 17 != 0 {
+            next_pos -= 1
+        } else if dir == 1 && i % 17 != 16 {
+            next_pos += 1
+        } else if dir == 2 && i >= 17 {
+            next_pos -= 17
+        } else if dir == 3 && i + 17 < seen.len() {
+            next_pos += 17
+        } else {
+            continue;
+        };
+        let (count, value) = flood_region_visit(c, next_pos, seen);
+        n += count;
+        h += value
+    }
+    (n, h)
+}
+#[inline(never)]
+fn flood_region(c: &Sample) -> (usize, usize) {
+    let mut seen = vec![0; c.bytes.len()];
+    flood_region_visit(c, 0, &mut seen)
+}
+#[inline(never)]
+fn detach_active(slots: &mut [Slot]) -> (usize, usize) {
+    let mut h = 0usize;
+    for i in 0usize..slots.len() {
+        if let Some(data) = &slots[i].data {
+            if data[0] & 1 != 0 {
+                h = mix(h, slots[i].tag)
+            }
+        };
+        slots[i].data = None;
+        slots[i].other = None
+    }
+    (slots.len(), h)
+}
+#[inline(never)]
+fn release_except(slots: &mut [Slot]) -> (usize, usize) {
+    let mut h = 0usize;
+    let Some(data) = &slots[0].data else {
+        return (1, 0);
+    };
+    let pending = word(data[0]) % slots.len();
+    for i in 0usize..slots.len() {
+        if i == pending {
+            continue;
+        };
+        h = mix(h, slots[i].tag);
+        slots[i].data = None
+    }
+    (slots.len(), h)
+}
+#[inline(never)]
+fn close_slots(slots: &mut [Slot]) -> (usize, usize) {
+    let mut failed = 0usize;
+    for i in 0usize..slots.len() {
+        let Some(data) = &slots[i].data else {
+            continue;
+        };
+        if data[0] & 7 == 1 {
+            failed += 1
+        };
+        slots[i].data = None
+    }
+    (slots.len(), failed)
+}
+#[inline(never)]
+fn unique_names(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut names = c.args.to_owned();
+    let mut end = 0usize;
+    for i in 0usize..names.len() {
+        n += 1;
+        if end != 0 && names[i] == names[end - 1] {
+            names[i] = String::new();
+            continue;
+        };
+        if i != end {
+            names.swap(i, end)
+        };
+        end += 1
+    }
+    let mut h = 0usize;
+    for i in 0usize..end {
+        h = mix(h, hash_bytes(names[i].as_bytes()))
+    }
+    (n, h)
+}
+#[inline(never)]
+fn merge_unique(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut heap: Vec<usize> = Vec::new();
+    for row in &c.rows {
+        let mut pos = heap.len();
+        heap.push(row.size);
+        while pos > 0 {
+            let parent = (pos - 1) / 2;
+            if heap[parent] <= heap[pos] {
+                break;
+            };
+            heap.swap(pos, parent);
+            pos = parent
+        }
+    }
+    let mut keys: Vec<usize> = Vec::new();
+    while let Some(last) = heap.pop() {
+        n += 1;
+        let key = if heap.len() == 0 { last } else { heap[0] };
+        if keys.len() == 0 || keys[keys.len() - 1] != key {
+            keys.push(key)
+        };
+        if heap.len() == 0 {
+            break;
+        };
+        heap[0] = last;
+        let mut pos = 0usize;
+        while pos * 2 + 1 < heap.len() {
+            let mut small = pos * 2 + 1;
+            if small + 1 < heap.len() && heap[small + 1] < heap[small] {
+                small += 1
+            };
+            if heap[pos] <= heap[small] {
+                break;
+            };
+            heap.swap(pos, small);
+            pos = small
+        }
+    }
+    (n, sum_keys(keys))
+}
+#[inline(never)]
+fn merge_bins(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut bins = vec![0u8; 16];
+    for row in &c.rows {
+        n += 1;
+        if row.flags == 255 {
+            break;
+        };
+        if row.flags & 1 == 0 {
+            continue;
+        };
+        for i in 0usize..16 {
+            let value = c.bytes[row.size + i];
+            if value > bins[i] {
+                bins[i] = value
+            }
+        }
+    }
+    (n, hash_bytes(&bins))
+}
+#[inline(never)]
+fn channel_error(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut sums = vec![0usize; 4];
+    for y in 0usize..60 {
+        for x in 0usize..4 {
+            n += 1;
+            let a = word(c.bytes[y * 4 + x]);
+            let b = word(c.bytes[y * 4 + x + 4]);
+            let d = if a > b { a - b } else { b - a };
+            sums[x] += d * d
+        }
+    }
+    (n, sum_keys(sums))
+}
+#[inline(never)]
+fn diagonal_sum(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for y in 0usize..15 {
+        for x in 0usize..15 {
+            n += 1;
+            if x == y || x + y == 14 {
+                h += word(c.bytes[y * 15 + x])
+            }
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn project_rows(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut sums = vec![0usize; 15];
+    let mut buf = vec![0u8; 255];
+    for y in 0usize..15 {
+        for x in 0usize..17 {
+            n += 1;
+            let at = y * 17 + x;
+            let value = c.bytes[at];
+            if value < 32 {
+                continue;
+            };
+            sums[y] += word(value);
+            buf[at] = value
+        }
+    }
+    (n, mix(sum_keys(sums), hash_bytes(&buf)))
+}
+#[inline(never)]
+fn bit_runs(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut bins = vec![0usize; 32];
+    let mut prev = word(c.bytes[0] & 1);
+    let mut run = 0usize;
+    for &x in &c.bytes {
+        for bit in 0usize..8 {
+            n += 1;
+            let value = (word(x) >> bit) & 1;
+            if value != prev {
+                bins[prev * 16 + run] += 1;
+                prev = value;
+                run = 0
+            };
+            run = std::cmp::min(15, run + 1)
+        }
+    }
+    bins[prev * 16 + run] += 1;
+    (n, sum_keys(bins))
+}
+#[inline(never)]
+fn neighbors(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for y in 0usize..15 {
+        for x in 0usize..17 {
+            n += 1;
+            let i = y * 17 + x;
+            if x > 0 && c.bytes[i] > c.bytes[i - 1] {
+                h += 1
+            };
+            if y > 0 && c.bytes[i] == c.bytes[i - 17] {
+                h += 1
+            }
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn close_pitch(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for y in 0usize..15 {
+        for x in 0usize..15 {
+            n += 1;
+            let a: f64 = (c.rows[x].size) as f64;
+            let b: f64 = (c.rows[15 + y].size) as f64;
+            if (a / b - 1.0).abs() < 0.05 {
+                h += 1
+            }
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn place_square(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let side = 15usize;
+    let mut cells = vec![0usize; side * side];
+    let mut x = c.target % side;
+    let mut y = 0usize;
+    for value in 1usize..side * side + 1 {
+        n += 1;
+        cells[y * side + x] = value;
+        let nx = (x + 1) % side;
+        let ny = (y + side - 1) % side;
+        if cells[ny * side + nx] == 0 {
+            x = nx;
+            y = ny
+        } else {
+            y = (y + 1) % side
+        }
+    }
+    (n, sum_keys(cells))
+}
+#[inline(never)]
+fn diagonal_product(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for y in 0usize..15 {
+        for x in 0usize..17 {
+            n += 1;
+            if x + 3 >= 17 || y + 3 >= 15 {
+                continue;
+            };
+            let mut product = 1usize;
+            for j in 0usize..4 {
+                product *= word(c.bytes[(y + j) * 17 + x + j])
+            }
+            h = std::cmp::max(h, product)
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn cosine_grid(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut keys: Vec<usize> = Vec::new();
+    let scale: f64 = (c.rows[0].size) as f64;
+    for y in 0usize..8 {
+        for x in 0usize..8 {
+            n += 1;
+            let phase: f64 = ((x * 2 + 1) * y) as f64;
+            let value = (phase * 0.19634954084936207).cos() * scale;
+            let rounded: usize = ((value).abs()).round() as usize;
+            if value < 0.0 {
+                keys.push(rounded + 128)
+            } else {
+                keys.push(rounded)
+            }
+        }
+    }
+    (n, sum_keys(keys))
+}
+#[inline(never)]
+fn pixel_unpack(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let stride = if c.target & 1 == 0 { 3usize } else { 4usize };
+    for y in 0usize..4 {
+        for x in 0usize..15 {
+            n += 1;
+            let pos = y * 15 + x;
+            let i = pos * stride;
+            buf.push(c.bytes[i]);
+            buf.push(c.bytes[i + 1]);
+            buf.push(c.bytes[i + 2]);
+            if stride == 4 {
+                buf.push(c.bytes[i + 3])
+            } else {
+                buf.push(255)
+            }
+        }
+    }
+    (n, hash_bytes(&buf))
+}
+#[inline(never)]
+fn expand_pairs(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut left: Vec<u8> = Vec::new();
+    let mut right: Vec<u8> = Vec::new();
+    for i in 0usize..128 {
+        let limit = if i < 96 { 64u8 } else { 96u8 };
+        left.push(c.bytes[i] % limit);
+        right.push(c.bytes[i + 64] % limit)
+    }
+    for &code in &c.bytes {
+        if code == 255 {
+            n += 1;
+            break;
+        };
+        stack.push(code);
+        while let Some(x) = stack.pop() {
+            n += 1;
+            if x < 64 {
+                buf.push(x)
+            } else {
+                let i = word(x);
+                stack.push(right[i]);
+                stack.push(left[i])
+            }
+        }
+    }
+    (n, hash_bytes(&buf))
+}
 fn main() {
     let mut args = env::args().skip(1);
     let arg = args.next().unwrap();
     if arg == "list" {
         for row in [
-            "copy_to_marker\t928",
-            "grow_read\t6880",
-            "clean_lines\t704",
-            "reverse_line\t31424",
-            "grow_line\t10080",
-            "retry_format\t9600",
-            "bounded_line\t10336",
-            "path_prefixes\t768",
-            "argument_bytes\t8512",
-            "chunk_digest\t9696",
-            "duplicate_stream\t2944",
-            "replay_pages\t10272",
+            "copy_to_marker\t480",
+            "grow_read\t800",
+            "clean_lines\t960",
+            "reverse_line\t48992",
+            "grow_line\t12320",
+            "retry_format\t11680",
+            "bounded_line\t13216",
+            "path_prefixes\t1088",
+            "argument_bytes\t10848",
+            "chunk_digest\t13376",
+            "duplicate_stream\t3424",
+            "replay_pages\t10688",
             "inflate_runs\t1120",
             "accept_headers\t832",
-            "aligned_blocks\t9056",
-            "block_update\t7168",
-            "number_tokens\t4544",
+            "aligned_blocks\t9248",
+            "block_update\t7744",
+            "number_tokens\t4160",
             "escape_quotes\t1152",
             "quoted_fields\t544",
-            "unquoted_word\t33248",
+            "unquoted_word\t33824",
             "glob_syntax\t736",
-            "octal_options\t7296",
-            "column_offset\t6496",
+            "octal_options\t7744",
+            "column_offset\t6144",
             "split_pairs\t640",
-            "tagged_spans\t4064",
+            "tagged_spans\t4352",
             "skip_comments\t256",
             "replacement_offsets\t416",
-            "pattern_positions\t1056",
+            "pattern_positions\t1120",
             "prefix_search\t416",
-            "end_tag\t4128",
-            "scan_quoted\t35712",
-            "decimal_scan\t2976",
-            "first_number\t93696",
-            "parse_descriptor\t1504",
-            "encode_sections\t1216",
-            "palette_values\t4416",
-            "validate_switches\t6720",
-            "option_values\t6880",
-            "nullable_fields\t3456",
-            "delegated_options\t2112",
-            "read_metadata\t1344",
-            "read_records\t61952",
-            "attribute_pairs\t4256",
+            "end_tag\t7424",
+            "scan_quoted\t34816",
+            "decimal_scan\t2912",
+            "first_number\t57760",
+            "parse_descriptor\t1408",
+            "encode_sections\t1184",
+            "palette_values\t4064",
+            "validate_switches\t7072",
+            "option_values\t5952",
+            "nullable_fields\t3488",
+            "delegated_options\t2048",
+            "read_metadata\t1280",
+            "read_records\t80064",
+            "attribute_pairs\t4416",
             "consume_pair\t416",
-            "countdown\t12128",
+            "countdown\t12480",
             "hex_lines\t608",
-            "mode_names\t2016",
+            "mode_names\t1888",
             "span_rows\t608",
-            "prefix_lines\t1312",
-            "entry_types\t544",
+            "prefix_lines\t1216",
+            "entry_types\t512",
             "message_rows\t224",
-            "wrap_bytes\t3296",
+            "wrap_bytes\t3552",
             "sized_lines\t512",
             "signal_rows\t416",
-            "constant_label\t416",
-            "error_names\t1312",
-            "bracket_trace\t18848",
+            "constant_label\t480",
+            "error_names\t1344",
+            "bracket_trace\t18240",
             "nonzero_values\t288",
-            "suggest_rows\t1824",
-            "opcode_rows\t352",
+            "suggest_rows\t1728",
+            "opcode_rows\t384",
             "coordinate_labels\t128",
-            "geometry_rows\t1088",
-            "four_digits\t37856",
-            "report_files\t288",
-            "named_registers\t960",
-            "print_ancestors\t288",
-            "numbered_messages\t960",
-            "visible_columns\t1760",
-            "spaced_grid\t2240",
+            "geometry_rows\t1056",
+            "four_digits\t32320",
+            "report_files\t256",
+            "named_registers\t928",
+            "print_ancestors\t320",
+            "numbered_messages\t928",
+            "visible_columns\t1728",
+            "spaced_grid\t2176",
+            "jump_state\t77568",
+            "guess_bounds\t16352",
+            "select_rank\t2080",
+            "power_index\t71840",
+            "edit_choice\t4544",
+            "menu_choice\t61152",
+            "session_touch\t3232",
+            "configure_ports\t4736",
+            "two_groups\t149696",
+            "connect_pairs\t6528",
+            "enable_flags\t1696",
+            "numeric_entries\t1696",
+            "accepted_ranges\t1600",
+            "set_named\t2816",
+            "resolve_paths\t6272",
+            "level_sweep\t12896",
+            "queue_room\t20352",
+            "send_retry\t21920",
+            "exchange\t28224",
+            "tone_codes\t6016",
+            "check_state\t32224",
+            "small_entries\t11648",
+            "page_cleanup\t5728",
+            "walk_directory\t3744",
+            "shared_walk\t1536",
+            "clear_tree\t3552",
+            "drop_tree\t864",
+            "unlink_key\t5024",
+            "inspect_chain\t7200",
+            "face_links\t7136",
+            "named_group\t6720",
+            "other_owner\t44064",
+            "bounded_parent\t28512",
+            "composite_key\t6816",
+            "drain_chain\t8160",
+            "circular_find\t9344",
+            "verify_tree\t8224",
+            "filter_path\t8640",
+            "append_chain\t2048",
+            "probe_chain\t5824",
+            "backward_path\t2912",
+            "tree_lookup\t53696",
+            "mark_operands\t4160",
+            "copy_addresses\t1216",
+            "validate_rules\t4064",
+            "patch_tree\t832",
+            "flood_region\t672",
+            "detach_active\t64576",
+            "release_except\t2240",
+            "close_slots\t2880",
+            "unique_names\t384",
+            "merge_unique\t384",
+            "merge_bins\t1792",
+            "channel_error\t7200",
+            "diagonal_sum\t14368",
+            "project_rows\t2976",
+            "bit_runs\t448",
+            "neighbors\t9856",
+            "close_pitch\t4576",
+            "place_square\t3104",
+            "diagonal_product\t5664",
+            "cosine_grid\t2624",
+            "pixel_unpack\t3456",
+            "expand_pairs\t928",
             "skip_blanks\t51168",
             "callback_find\t11840",
             "copy_ascii\t10080",
@@ -2981,6 +4366,70 @@ fn main() {
         "numbered_messages" => format_run(&cases, rounds, numbered_messages),
         "visible_columns" => format_run(&cases, rounds, visible_columns),
         "spaced_grid" => format_run(&cases, rounds, spaced_grid),
+        "jump_state" => run(&cases, rounds, jump_state),
+        "guess_bounds" => run(&cases, rounds, guess_bounds),
+        "select_rank" => run(&cases, rounds, select_rank),
+        "power_index" => run(&cases, rounds, power_index),
+        "edit_choice" => run(&cases, rounds, edit_choice),
+        "menu_choice" => run(&cases, rounds, menu_choice),
+        "session_touch" => run(&cases, rounds, session_touch),
+        "configure_ports" => run(&cases, rounds, configure_ports),
+        "two_groups" => run(&cases, rounds, two_groups),
+        "connect_pairs" => run(&cases, rounds, connect_pairs),
+        "enable_flags" => run(&cases, rounds, enable_flags),
+        "numeric_entries" => run(&cases, rounds, numeric_entries),
+        "accepted_ranges" => run(&cases, rounds, accepted_ranges),
+        "set_named" => run(&cases, rounds, set_named),
+        "resolve_paths" => run(&cases, rounds, resolve_paths),
+        "level_sweep" => run(&cases, rounds, level_sweep),
+        "queue_room" => run(&cases, rounds, queue_room),
+        "send_retry" => run(&cases, rounds, send_retry),
+        "exchange" => run(&cases, rounds, exchange),
+        "tone_codes" => run(&cases, rounds, tone_codes),
+        "check_state" => run(&cases, rounds, check_state),
+        "small_entries" => run(&cases, rounds, small_entries),
+        "page_cleanup" => run(&cases, rounds, page_cleanup),
+        "walk_directory" => run(&cases, rounds, walk_directory),
+        "shared_walk" => run(&cases, rounds, shared_walk),
+        "clear_tree" => run(&cases, rounds, clear_tree),
+        "drop_tree" => release_run(&cases, rounds, drop_tree, 255, true, false, false),
+        "unlink_key" => run(&cases, rounds, unlink_key),
+        "inspect_chain" => run(&cases, rounds, inspect_chain),
+        "face_links" => run(&cases, rounds, face_links),
+        "named_group" => run(&cases, rounds, named_group),
+        "other_owner" => run(&cases, rounds, other_owner),
+        "bounded_parent" => run(&cases, rounds, bounded_parent),
+        "composite_key" => run(&cases, rounds, composite_key),
+        "drain_chain" => run(&cases, rounds, drain_chain),
+        "circular_find" => run(&cases, rounds, circular_find),
+        "verify_tree" => run(&cases, rounds, verify_tree),
+        "filter_path" => run(&cases, rounds, filter_path),
+        "append_chain" => run(&cases, rounds, append_chain),
+        "probe_chain" => run(&cases, rounds, probe_chain),
+        "backward_path" => run(&cases, rounds, backward_path),
+        "tree_lookup" => run(&cases, rounds, tree_lookup),
+        "mark_operands" => run(&cases, rounds, mark_operands),
+        "copy_addresses" => run(&cases, rounds, copy_addresses),
+        "validate_rules" => run(&cases, rounds, validate_rules),
+        "patch_tree" => run(&cases, rounds, patch_tree),
+        "flood_region" => run(&cases, rounds, flood_region),
+        "detach_active" => release_run(&cases, rounds, detach_active, 2, true, true, false),
+        "release_except" => release_run(&cases, rounds, release_except, 255, false, false, false),
+        "close_slots" => release_run(&cases, rounds, close_slots, 255, true, false, false),
+        "unique_names" => run(&cases, rounds, unique_names),
+        "merge_unique" => run(&cases, rounds, merge_unique),
+        "merge_bins" => run(&cases, rounds, merge_bins),
+        "channel_error" => run(&cases, rounds, channel_error),
+        "diagonal_sum" => run(&cases, rounds, diagonal_sum),
+        "project_rows" => run(&cases, rounds, project_rows),
+        "bit_runs" => run(&cases, rounds, bit_runs),
+        "neighbors" => run(&cases, rounds, neighbors),
+        "close_pitch" => run(&cases, rounds, close_pitch),
+        "place_square" => run(&cases, rounds, place_square),
+        "diagonal_product" => run(&cases, rounds, diagonal_product),
+        "cosine_grid" => run(&cases, rounds, cosine_grid),
+        "pixel_unpack" => run(&cases, rounds, pixel_unpack),
+        "expand_pairs" => run(&cases, rounds, expand_pairs),
         "skip_blanks" => run(&cases, rounds, skip_blanks),
         "callback_find" => run(&cases, rounds, callback_find),
         "copy_ascii" => run(&cases, rounds, copy_ascii),
