@@ -1277,13 +1277,23 @@ fn fold_body(
     }
     let f = totals[0]
     let input = fold_input(tree.nodes, f)
+    if let MaskBits(x) = input && list.len(totals) == 1 {
+        width = 8
+        for i in 0u64 .. x + 1 {
+            width = order.min(width, rw_width(tree.nodes[i].ty) / 8)
+        }
+    }
     let pairs = if f.check == CheckHigh && width == 8 {
         8u64
     } else if let PairProducts(
         l,
         r,
     ) = input && list.len(totals) == 1
-        && (r == PR_NONE || rw_width(tree.nodes[l].ty) == rw_width(tree.nodes[r].ty)) {
+        && f.check != CheckFactors
+        && (
+            r == PR_NONE && width == 2
+                || r != PR_NONE && rw_width(tree.nodes[l].ty) == rw_width(tree.nodes[r].ty)
+        ) {
         4u64
     } else if f.count
         || f.check != FoldSafe
@@ -1600,7 +1610,9 @@ type FoldRule: plain {
 
 fn fold_rule(nodes: List[FoldNode], f: FoldTotal) -> FoldRule {
     let input = fold_input(nodes, f)
-    let ty = if let ByteSum(_) = input {
+    let ty = if let MaskBits(x) = input {
+        nodes[x].ty
+    } else if let ByteSum(_) = input {
         ir.U64
     } else {
         f.ty
@@ -1769,6 +1781,10 @@ fn fold_finish(
             gap /= 2
         }
     }
+    if let MaskBits(_) = rule.input {
+        let one = front_constant(mut w, mut g, 1)
+        total = front_word(mut w, mut g, ir.BitAnd, total, one)
+    }
     if f.scale != 1 {
         let scale = front_constant(mut w, mut g, f.scale)
         total = front_word(mut w, mut g, ir.Mul, total, scale)
@@ -1910,11 +1926,20 @@ fn fold_search(
 type FoldInput: plain =
     EachTerm(u64)
     | ByteSum(u64)
+    | MaskBits(u64)
     | PairProducts(u64, u64)
     | WordProducts(u64, u64)
 
 fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
     let mut plain = EachTerm(f.term)
+    if f.mask == PR_NONE && (f.op == ir.BitAnd || f.op == ir.BitOr || f.op == ir.BitXor) {
+        if let FoldOp(ir.BitAnd, mask, bit) = nodes[f.term].atom && nodes[bit].atom == FoldBits(1) {
+            if let FoldCast(x, _) = nodes[mask].atom {
+                return MaskBits(x)
+            }
+            return MaskBits(mask)
+        }
+    }
     if f.search != None
         || f.check == CheckTerms
         || f.check == CheckHigh
@@ -2008,17 +2033,43 @@ fn product_bias(mut w: ir.Body, mut g: Front, count: u64, width: u64) -> u64 {
     front_word(mut w, mut g, ir.Mul, lanes, bias)
 }
 
-fn fold_bytes(mut w: ir.Body, mut g: Front, x: LanePair, signed: bool) -> (LanePair, LanePair) {
-    if signed {
-        let upper = width_shifted(mut w, mut g, "shl_i16", x, 8)
-        let lo = width_shifted(mut w, mut g, "sar_i16", upper, 8)
-        let hi = width_shifted(mut w, mut g, "sar_i16", x, 8)
-        return (lo, hi)
+fn fold_byte_products(
+    mut w: ir.Body,
+    mut g: Front,
+    x: LanePair,
+    y: LanePair,
+    sx: bool,
+    sy: bool,
+) -> LanePair {
+    if sx || sy {
+        let (a, b) = if sy {
+            (x, y)
+        } else {
+            (y, x)
+        }
+        let sign = fold_splat(mut w, mut g, 128, 1)
+        let one = fold_splat(mut w, mut g, 1, 2)
+        let low = lane_binary(mut w, mut g, "andnot", sign, a)
+        let high = lane_binary(mut w, mut g, "and", sign, a)
+        let lo = lane_binary(mut w, mut g, "madds_i8", low, b)
+        let hi = lane_binary(mut w, mut g, "madds_i8", high, b)
+        let first = lane_binary(mut w, mut g, "madd_i16", lo, one)
+        let second = lane_binary(mut w, mut g, "madd_i16", hi, one)
+        let op = if sx && sy {
+            "sub_i32"
+        } else {
+            "add_i32"
+        }
+        return lane_binary(mut w, mut g, op, first, second)
     }
     let mask = fold_splat(mut w, mut g, 255, 2)
-    let lo = lane_binary(mut w, mut g, "and", x, mask)
-    let hi = width_shifted(mut w, mut g, "shr_i16", x, 8)
-    (lo, hi)
+    let a = lane_binary(mut w, mut g, "and", x, mask)
+    let d = lane_binary(mut w, mut g, "and", y, mask)
+    let lo = lane_binary(mut w, mut g, "madd_i16", a, d)
+    let b = width_shifted(mut w, mut g, "shr_i16", x, 8)
+    let e = width_shifted(mut w, mut g, "shr_i16", y, 8)
+    let hi = lane_binary(mut w, mut g, "madd_i16", b, e)
+    lane_binary(mut w, mut g, "add_i32", lo, hi)
 }
 
 fn fold_pieces(
@@ -2033,7 +2084,7 @@ fn fold_pieces(
     let input = rule.input
     let mut pieces: List[LanePair] = []
     let root = match input {
-        EachTerm(x) | ByteSum(x) | PairProducts(x, _) | WordProducts(x, _) => x
+        EachTerm(x) | ByteSum(x) | MaskBits(x) | PairProducts(x, _) | WordProducts(x, _) => x
     }
     let width = rw_width(plan.nodes[root].ty) / 8
     for i in 0u64 .. list.len(data[root]) {
@@ -2069,11 +2120,7 @@ fn fold_pieces(
                 fold_convert(mut w, mut g, data[r], right, width, sy, i)
             }
             if width == 1 {
-                let (lo, hi) = fold_bytes(mut w, mut g, x, sx)
-                let (a, d) = fold_bytes(mut w, mut g, y, sy)
-                let low = lane_binary(mut w, mut g, "madd_i16", lo, a)
-                let high = lane_binary(mut w, mut g, "madd_i16", hi, d)
-                x = lane_binary(mut w, mut g, "add_i32", low, high)
+                x = fold_byte_products(mut w, mut g, x, y, sx, sy)
             } else if !sx {
                 let sign = fold_splat(mut w, mut g, 32768, 2)
                 let signed = lane_binary(mut w, mut g, "xor", x, sign)
@@ -2259,7 +2306,7 @@ fn fold_prefix(
         ir.push(mut biases, offset)
         let ty = rule.ty
         match rule.input {
-            EachTerm(x) | ByteSum(x) => fold_uses(plan.nodes, x, mut used),
+            EachTerm(x) | ByteSum(x) | MaskBits(x) => fold_uses(plan.nodes, x, mut used),
             PairProducts(l, r) | WordProducts(l, r) => {
                 fold_uses(plan.nodes, l, mut used)
                 fold_uses(plan.nodes, r, mut used)
@@ -2281,7 +2328,7 @@ fn fold_prefix(
             front_require(mut w, mut g, span, max)
             guards = 4
         } else if factors {
-            guards = 4
+            guards = 2
         } else if let CheckCarry(trips) = f.check {
             let max = front_constant(mut w, mut g, trips)
             front_require(mut w, mut g, span, max)
@@ -2296,6 +2343,7 @@ fn fold_prefix(
         let n = if list.len(plan.totals) == 1
             && plan.turns * rw_width(ty) >= 512
             && f.check != CheckTerms
+            && !factors
             && !(f.count && rw_width(plan.nodes[f.mask].ty) == 8) {
             4u64
         } else {
@@ -2411,8 +2459,12 @@ fn fold_prefix(
         } else {
             "max_u16"
         }
-        let a = lane_binary(mut w, mut g, op, bad[0], bad[2])
-        let d = lane_binary(mut w, mut g, op, bad[1], bad[3])
+        let mut a = bad[0]
+        let mut d = bad[1]
+        if guards == 4 {
+            a = lane_binary(mut w, mut g, op, a, bad[2])
+            d = lane_binary(mut w, mut g, op, d, bad[3])
+        }
         let pair = lane_binary(mut w, mut g, op, a, d)
         if high {
             let bits = front_word(
