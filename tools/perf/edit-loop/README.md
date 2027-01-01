@@ -35,6 +35,9 @@ taskset -c "$CPU" ./edit-loop compare "$HIRSEL" generated --rounds 1
 # Change the tariff used by eight route modules and the entry point.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" tariff --workload producer --cargo
 
+# Change one generic reduction used by 16 sensor layouts.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" windows --workload generic --cargo
+
 # Five release rounds for one of the paired workloads.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" heap-release \
   --benchmarks "$BENCHMARKS" --workload heap --mode release
@@ -66,6 +69,7 @@ With `--cargo`, every paired workload includes a project build. Each trial wraps
 | `collapse-4096` | Deliberately collapsible control for optimizers that can eliminate the chain |
 | `fanout` | Sixteen imported modules with branch-heavy functions |
 | `producer` | A shared parcel tariff called directly by eight delivery routes and the entry point. The edit changes the price per unit from 17 to 18 cents |
+| `generic` | A four-sample window, a generic map and a weighted reduction over 16 distinct sensor records. The edit changes one weight in the shared reducer |
 | `heap`, `hashmap`, `btree`, `unionfind`, `dlist`, `radix`, `rbtree`, `rtree`, `skiplist` | All nine data structures in the pinned repository, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
 | `compiler` | Hirsel's production compiler and two local dependencies. Add `--compiler PATH` |
 
@@ -73,9 +77,19 @@ The repository paths supply Git objects. They need the public benchmarks commit 
 
 The `producer` program prices one parcel of size `x`, the argument count. Each route `i` from 1 to 8 prices two more of sizes `x + i` and `x * i + 3`. If `x > 4 * i`, the route adds a parcel of size `floor(x / 2) + i`. The tariff charges 125 cents per parcel plus the unit price and a five-cent surcharge for each unit over 24. Only the unit price changes. For 0, 1, 17 and 129 arguments the fixed totals in cents are 3145, 3910, 19609 and 141211 before the edit and 3205, 4015, 20476 and 147624 after it.
 
+The `generic` program computes a weighted energy total from 136 channels. Record `FrameN` contains N unsigned 64-bit readings for each N from 1 to 16. Its four ticks start at `x + 4 * (N - 1)`, where `x` is the argument count. At tick `t`, channel `i` from 1 through N reads `(t * (2 * i + 1) + N) % 1024`. Each frame contributes the sum of its squared readings. The four weights are 5, 9, 13 and 17. The edit raises the last weight to 18 in `main/weighted`.
+
+Choose **Generic windows · 16 sensor layouts** in the viewer. In each trial's entry file, `forecast` explicitly calls `map_window` and `weighted` for every record type. All 16 results contribute to stdout. The probe law checks fixed totals independently by advancing one channel at a time.
+
+The 16 source instantiations keep the edit within Hirsel's 32-row limit for named rechecks. The comparison requires all 32 rows to name this trial's `main/weighted` with reason `body_changed` and cause `OwnInputChanged`. An omitted row fails the edit. The metrics give the same name for multiple instances and omit type arguments. Use the calls in `forecast` to identify the layouts. Native member counts can differ because optimizers may inline or combine calls.
+
 ## Read the comparison
 
 Open the [local viewer](viewer.html) in a browser and choose `full/report.json`. It reads the file locally and checks each compiler's command times against the reported median and p95 in every mode. Choose a program, build mode, step group and statistic. The data structure and generated groups give each program equal weight by taking the median of its per-program statistics. **Hirsel clocks** shows a dash when any readings for a clock are missing from the selection.
+
+**Hirsel body checks and native compilation** follows the selection on every tab. Compare rechecked bodies with compiled native members. One body edit can affect multiple members. The viewer separates command wall times for full compilation, partial compilation and reuse of all members within each program, mode and step. Select **Show individual rounds** to match the counts and wall time to a trial. The generated Markdown gives the same breakdown for new apps, edits and undo. The chart and original timing tables keep every round.
+
+The members row in `metrics.cache` counts misses as compilations and hits as reuse. Reusing all members can still require a link. An executable hit restores the whole image. Check mode shows checks and check hits without native counts. Omitted body details leave aggregate counts intact. **Unknown** marks insufficient evidence, **Dropped** indicates lost metrics, and a dash marks an unavailable or inapplicable count. None of these readings measures OS cache state.
 
 Choose **Shared tariff · 8 routes** and include the edit to see the reported work. Hirsel must recheck exactly `tariff/total`. Go must build all ten packages on the first invocation and the edit, then reuse them on the unchanged commands and undo. Body and package counts measure different units. Each trial records the entry point in `main_file` and the file patched and hashed for each sample in `edit_file`. Earlier reports edited the entry point directly.
 
@@ -109,10 +123,10 @@ Each row shows the percentage difference from Go. The overall ratio is the geome
 
 Open `full/README.md` for milliseconds by workload and `full/report.json` for the raw nanoseconds, command arguments, identities, input hashes, expected answers, stdout and counters. Use identical machines, CPU affinity, workload selections and flags when comparing kits. The median uses the middle sample or the midpoint of the two middle samples. The nearest-rank p95 is the maximum below 20 samples.
 
-- **New app** gives each trial a distinct application identity. Toolchains, dependencies, OS pages and shared caches stay warm. Generated and data-structure builds require zero initial Hirsel native hits. The full compiler can reuse shared members and relink. Its results include the actual counts.
+- **New app** gives each trial a distinct application identity. Trials share toolchains and caches. Generated and data-structure builds require zero initial Hirsel native hits. The full compiler can reuse shared members and relink. Its results include the actual counts.
 - **First check** requires evidence of new bodies or an unavailable saved revision. When a different compiler saved the previous state, Hirsel reports `compiler_changed` in place of `no_saved_revision`. Both require actual rechecking. The raw metrics retain that distinction so you can identify the first run after changing toolchains.
 - **Unchanged 1 and 2** keep the exact argument vector and output paths. The first call may wait for cache publication. Either can encounter work from the previous request, so keep both. Direct `rustc -O` and GCC compile again even when the file has not changed.
-- **One body** changes an expression with an observable result. A normal Hirsel edit must recheck the named body alone. For the compiler workspace the first edit after exact hits can restore less state. It has its own measurement before the steady edit. **Changed repeat** checks the new result again. **Undo** must recover the original source and, in executable modes, the original binary digest.
+- **One body** changes an expression with an observable result. A normal Hirsel edit must recheck the named body alone. The generic weight edit rechecks several instances of one function. For the compiler workspace the first edit after exact hits can restore less state. It has its own measurement before the steady edit. **Changed repeat** checks the new result again. **Undo** must recover the original source and, in executable modes, the original binary digest.
 - **Release** runs Hirsel with `--release`, Go with `go build -v`, rustc with `-O` both directly and with a per-trial incremental directory, and GCC with `-O3` on the data structures. **Dev** pairs Hirsel's default build with incremental rustc and `-Cdebuginfo=2`. **Check** pairs `hirsel check` with incremental `rustc --emit=metadata`. These check modes have different semantics.
 - **Cargo** times the whole project command, including its decision to reuse an unchanged crate. Each `cargo_fresh` value in the sample records Cargo's JSON artifact flag. The runner requires reuse on both unchanged builds and the changed repeat, and new work on the first build, edit and undo. The Cargo row appears in **All compilers** when selected. Both rustc rows always invoke rustc directly.
 - **Validation** checks the program at every executable step. Generated programs use four argument counts. Data structures compare the ten unique rows with pinned answers after removing only the variable execution time. The compiler checks a one-function source and verifies its edited response. Go's verbose package list distinguishes new builds, hits and edits. Invalid runs exit with an error. Use only a complete `report.json` with `status` equal to `ok`.

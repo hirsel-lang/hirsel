@@ -209,6 +209,152 @@ fn compiler_counts(mut text: String, runs: List[Trial]) {
     }
 }
 
+type NativeSeries {
+    outcome: String,
+    checks: List[String],
+    compiled: List[String],
+    times: List[u64]
+}
+
+fn native_outcome(mode: String, m: CompileMetrics) -> (String, String) {
+    let mut restored = false
+    for phase in m.phases {
+        if phase.name == "artifact_hit" {
+            restored = true
+        }
+    }
+    if mode == "check" {
+        if !restored {
+            return ("Check only", "—")
+        }
+        if let Some(inv) = m.invalidation && inv.rechecked == 0 && inv.reused > 0 {
+            return ("Check hit", "—")
+        }
+        return ("Unknown", "—")
+    }
+    let executable = cache_tally(m, "executable")
+    if restored && executable == Ok((1, 0)) {
+        return ("Executable hit", "—")
+    }
+    let Ok((reused, compiled)) = cache_tally(m, "members") else {
+        return ("Unknown", "—")
+    }
+    if restored
+        || executable != Ok((0, 1))
+        || reused > int.U64_MAX - compiled
+        || reused + compiled == 0 {
+        return ("Unknown", "—")
+    }
+    let outcome = if reused == 0 {
+        "Full compile"
+    } else if compiled == 0 {
+        "All members reused"
+    } else {
+        "Partial compile"
+    }
+    (take outcome, "\(compiled)/\(compiled + reused)")
+}
+
+fn record_native_work(
+    mut groups: List[NativeSeries],
+    mode: String,
+    elapsed_ns: u64,
+    metrics: Option[CompileMetrics],
+) {
+    let mut bodies = "—"
+    let (outcome, compiled) = match metrics {
+        None => ("Unknown", "—"),
+        Some(m) if m.dropped > 0 => ("Dropped", "—"),
+        Some(m) => {
+            if let Some(inv) = m.invalidation && inv.reused <= int.U64_MAX - inv.rechecked {
+                bodies = "\(inv.rechecked)/\(inv.rechecked + inv.reused)"
+                if inv.dropped_body_rows > 0 {
+                    string.push(mut bodies, " (\(inv.dropped_body_rows) omitted)")
+                }
+            }
+            native_outcome(mode, m)
+        },
+    }
+    for i in 0u64 .. list.len(groups) {
+        if groups[i].outcome == outcome {
+            list.push(mut groups[i].times, elapsed_ns)
+            if !list.contains(groups[i].checks, bodies) {
+                list.push(mut groups[i].checks, take bodies)
+            }
+            if !list.contains(groups[i].compiled, compiled) {
+                list.push(mut groups[i].compiled, take compiled)
+            }
+            return
+        }
+    }
+    list.push(
+        mut groups,
+        NativeSeries(
+            outcome: take outcome,
+            checks: [take bodies],
+            compiled: [take compiled],
+            times: [elapsed_ns],
+        ),
+    )
+}
+
+fn native_rows(mut text: String, mode: String, step: String, take groups: List[NativeSeries]) {
+    for take group in groups {
+        let NativeSeries(
+            outcome: take name,
+            checks: take checks,
+            compiled: take members,
+            times: take times,
+        ) = take group
+        let d = option.unwrap(percentiles(take times))
+        string.push(mut text, "| \(mode) | \(step) | \(name) | \(d.n) | ")
+        string.join(mut text, checks, ", ")
+        string.push(mut text, " | ")
+        string.join(mut text, members, ", ")
+        string.push(mut text, " | ")
+        std.float.push_fixed64(mut text, float.from_int(d.median) / 1000000.0, 2)
+        string.push(mut text, " | ")
+        std.float.push_fixed64(mut text, float.from_int(d.p95) / 1000000.0, 2)
+        string.push(mut text, " |\n")
+    }
+}
+
+fn native_work(mut text: String, workload: String, modes: List[String], runs: List[Trial]) {
+    string.push(
+        mut text,
+        "\n**Hirsel work by outcome**\n\n| Mode | Step | Outcome | Rounds | Rechecked / bodies | Compiled / members | Median (ms) | p95 (ms) |\n|---|---|---|---:|---:|---:|---:|---:|\n",
+    )
+    for mode in modes {
+        for step in steps(workload) {
+            let label = match step {
+                "first" => "New app",
+                "resume_edit" => "First edit",
+                "edit" => if workload == "compiler" {
+                    "Next edit"
+                } else {
+                    "One body"
+                },
+                "undo" => "Undo",
+                _ => continue,
+            }
+            let mut groups: List[NativeSeries] = []
+            for run in runs {
+                if run.arm.compiler != "hirsel"
+                    || run.arm.mode != mode
+                    || run.arm.workload != workload {
+                    continue
+                }
+                for s in run.samples {
+                    if s.step == step {
+                        record_native_work(mut groups, mode, s.elapsed_ns, s.metrics)
+                    }
+                }
+            }
+            native_rows(mut text, mode, label, take groups)
+        }
+    }
+}
+
 fn markdown(c: Comparison) -> String {
     let rounds = if c.rounds == 1 {
         "1 round"
@@ -252,7 +398,7 @@ fn markdown(c: Comparison) -> String {
     }
     string.push(
         mut text,
-        "See [report.json](report.json) for exact arguments, counters, samples and input digests.\n",
+        "See [report.json](report.json) for exact arguments, counters, samples and input digests.\n\nHirsel work tables split command wall times by observed native member compilation. The original timing tables include every round. A member miss means compilation and a hit means reuse. Reusing all members can still require linking. An executable hit restores the whole image. Omitted counts refer to individual body rows, with totals retained. A dash means unavailable or inapplicable. These counts do not measure OS cache state.\n",
     )
     for name in c.workloads {
         string.push(mut text, "\n## \(name)\n\n")
@@ -265,6 +411,10 @@ fn markdown(c: Comparison) -> String {
             string.push(
                 mut text,
                 "One shared tariff changes from 17 to 18 cents per unit. The entry point and eight delivery routes call it directly. Four inputs check the before and after totals.\n\n",
+            )
+        } else if name == "generic" {
+            string.push(
+                mut text, "The edit raises the newest sample's weight from 17 to 18 in one generic reducer. Its \(SENSOR_LAYOUTS) explicit type instantiations produce \(SENSOR_RECHECKS) rechecked bodies under the same name. The metrics omit type arguments.\n\n",
             )
         } else if name == "compiler" {
             string.push(mut text, "Hirsel compiler only, source revision \(COMPILER_REVISION).\n\n")
@@ -302,6 +452,7 @@ fn markdown(c: Comparison) -> String {
                 string.push(mut text, "\n")
             }
         }
+        native_work(mut text, name, c.modes, c.trials)
         if name == "compiler" {
             compiler_counts(mut text, c.trials)
         }
