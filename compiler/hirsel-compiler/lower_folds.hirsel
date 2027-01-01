@@ -51,7 +51,8 @@ type FoldPlan {
     totals: List[FoldTotal],
     turns: u64,
     lengths: List[u64],
-    headers: List[HeldWord]
+    headers: List[HeldWord],
+    position: Option[(u64, ir.Int)]
 }
 
 fn fold_reason(plan: FoldPlan) -> String {
@@ -516,6 +517,7 @@ fn fold_arm(
     u: Turned,
     settled: List[Option[bool]],
     arm: ir.EdgeId,
+    out: u64,
 ) -> Option[(u64, u64)] {
     let mut edge: u64 = int.widen(arm.id)
     for _ in q.blocks {
@@ -524,8 +526,10 @@ fn fold_arm(
         if t == q.head || !q.inside[t] {
             return None
         }
-        if next.args.len == 1 {
-            return Some((t, ir.value_name(b.pool[int.widen(next.args.start)])))
+        for i in 0u64 .. int.widen(next.args.len) {
+            if out == ir.value_name(ir.param(b, t, i)) {
+                return Some((t, ir.value_name(b.pool[int.widen(next.args.start) + i])))
+            }
         }
         if next.args.len != 0 {
             return None
@@ -628,6 +632,74 @@ fn fold_check(nodes: List[FoldNode], f: FoldTotal, single: bool) -> FoldCheck {
     CheckTerms
 }
 
+fn fold_choice(
+    b: ir.Body,
+    u: Turned,
+    q: Turning,
+    pos: u64,
+    branch: u64,
+    settled: List[Option[bool]],
+    aliases: List[(u64, u64)],
+) -> Option[(u64, bool, u64)] {
+    let acc = ir.value_name(ir.param(b, q.head, pos))
+    let back = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + pos])
+    let mut out = word_before(aliases, back)
+    let mut test = PR_NONE
+    let mut taken = true
+    if branch != PR_NONE {
+        let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[branch].term else {
+            return None
+        }
+        let (join, a) = fold_arm(b, q, u, settled, yes, out)?
+        let (other, d) = fold_arm(b, q, u, settled, no, out)?
+        if join != other || (a == acc) == (d == acc) {
+            return None
+        }
+        test = ir.value_name(v)
+        taken = d == acc
+        out = word_before(
+            aliases,
+            if taken {
+                a
+            } else {
+                d
+            },
+        )
+    }
+    Some((test, taken, out))
+}
+
+fn fold_position_type(b: ir.Body, s: Sums, u: Turned, c: Counted, out: u64) -> Option[ir.Int] {
+    if out == c.count {
+        return Some(ir.U64)
+    }
+    let ir.Binary(
+        op: op,
+        left: index,
+        right: bits,
+        ty: ty,
+        fail: None,
+        ..,
+    ) = lane_def(b, u, out)? else {
+        return None
+    }
+    if ir.value_name(index) != c.count {
+        return None
+    }
+    let size = ir.value_name(bits)
+    if op == ir.Shl && rw_signed(ty) && word_is(words_of(s), size, 0) {
+        return Some(ty)
+    }
+    if op == ir.BitAnd {
+        for kind in [ir.U8, ir.U16, ir.U32] {
+            if word_is(words_of(s), size, greatest(kind)) {
+                return Some(kind)
+            }
+        }
+    }
+    None
+}
+
 fn fold_step(
     b: ir.Body,
     s: Sums,
@@ -637,35 +709,13 @@ fn fold_step(
     bounds: SplitBounds,
     q: Turning,
     pos: u64,
-    branch: u64,
-    settled: List[Option[bool]],
+    choice: (u64, bool, u64),
     mut tree: FoldTree,
 ) -> Option[FoldTotal] {
     let acc = ir.value_name(ir.param(b, q.head, pos))
-    let back = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + pos])
-    let mut out = word_before(tree.aliases, back)
-    let mut test = PR_NONE
-    let mut taken = true
-    if branch != PR_NONE {
-        let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[branch].term else {
-            return None
-        }
-        let (join, a) = fold_arm(b, q, u, settled, yes)?
-        let (other, d) = fold_arm(b, q, u, settled, no)?
-        if join != other || out != ir.value_name(ir.param(b, join, 0)) || (a == acc) == (d == acc) {
-            return None
-        }
-        test = ir.value_name(v)
-        taken = d == acc
-        out = word_before(
-            tree.aliases,
-            if taken {
-                a
-            } else {
-                d
-            },
-        )
-    }
+    let mut test = choice.0
+    let mut taken = choice.1
+    let mut out = choice.2
     let mut f = fold_initial(pos)
     for _ in 0u64 .. 2 {
         if test == PR_NONE {
@@ -1084,6 +1134,8 @@ fn fold_body(
     }
     let mut tree = FoldTree(nodes: [], proofs: [], aliases: lane_aliases(b, q, bounds.way))
     let mut totals: List[FoldTotal] = []
+    let mut position: Option[(u64, ir.Int)] = None
+    let mut same_arm = true
     if first {
         if branch == PR_NONE || !list.is_empty(conditional) {
             return None
@@ -1133,17 +1185,42 @@ fn fold_body(
         if pos == c.at || g.moved[v] != PR_NONE || rises_with(g, v) != None {
             continue
         }
-        let mut f = fold_step(b, s, u, c, g, bounds, q, pos, branch, settled, mut tree)?
+        let choice = fold_choice(b, u, q, pos, branch, settled, tree.aliases)?
+        if branch != PR_NONE && list.len(g.params) == fixed + 2 {
+            if let Some(ty) = fold_position_type(b, s, u, c, choice.2) {
+                if position != None || !choice.1 {
+                    return None
+                }
+                position = Some((pos, ty))
+                continue
+            }
+            same_arm = choice.1
+        }
+        let mut f = fold_step(b, s, u, c, g, bounds, q, pos, choice, mut tree)?
         f.check = fold_check(tree.nodes, f, list.len(g.params) == fixed + 1)
         if f.search != None && (fixed != 1 || list.len(g.params) != 2 || b.task_base != 0) {
             return None
         }
         ir.push(mut totals, f)
     }
+    let carried = if position == None {
+        0u64
+    } else {
+        1u64
+    }
     if list.is_empty(totals)
-        || !first && list.len(totals) + fixed != list.len(g.params)
+        || !first && list.len(totals) + fixed + carried != list.len(g.params)
         || list.len(tree.nodes) > TREE_GROUP_NODES {
         return None
+    }
+    if position != None {
+        let f = totals[0]
+        if !same_arm
+            || f.mask != PR_NONE
+            || f.op != ir.Min && f.op != ir.Max
+            || list.len(totals) != 1 {
+            return None
+        }
     }
     for check in checks {
         if !listed_in(tree.proofs, check) {
@@ -1185,6 +1262,7 @@ fn fold_body(
             turns: 0,
             lengths: take lengths,
             headers: take headers,
+            position: position,
         )
         return Some((stream, FoldLanes(take plan)))
     }
@@ -1227,6 +1305,9 @@ fn fold_body(
             return None
         }
     }
+    if position != None && turns * rw_width(f.ty) > 512 {
+        return None
+    }
     if fold_packed_tail(b, flow, s, q, c, width) {
         return None
     }
@@ -1237,6 +1318,7 @@ fn fold_body(
         turns: turns,
         lengths: take lengths,
         headers: take headers,
+        position: position,
     )
     Some((reads[0], FoldLanes(take plan)))
 }
@@ -2014,6 +2096,89 @@ fn fold_pieces(
     take pieces
 }
 
+fn fold_position(
+    mut w: ir.Body,
+    mut g: Front,
+    plan: FoldPlan,
+    bases: List[u64],
+    inputs: List[LanePair],
+    used: List[bool],
+    count: u64,
+    end: u64,
+    size: u64,
+    seed: u64,
+    winner: u64,
+    old: ir.ValueId,
+    ty: ir.Int,
+) -> ir.ValueId {
+    let f = plan.totals[0]
+    let width = rw_width(f.ty) / 8
+    let target = lane_broadcast(mut w, mut g, winner, width)
+    let top = front_word(mut w, mut g, ir.Sub, end, size)
+    let (begin, stop) = if f.last {
+        (top, count)
+    } else {
+        (count, top)
+    }
+    let turn = list.len(w.blocks) + 1
+    let into = fresh_edge(mut w, turn, [value_of(begin)])
+    close_block(mut w, mut g, ir.Jump(into))
+    let at = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [at])
+    let k = ir.value_name(at)
+    let data = fold_values(mut w, mut g, plan, bases, inputs, used, k)
+    let mut hits = front_constant(mut w, mut g, 0)
+    for i in 0u64 .. list.len(data[f.term]) {
+        let mask = fold_test(mut w, mut g, ir.Eq, f.ty, f.float, data[f.term][i], target)
+        let bits = fold_mask_word(mut w, mut g, mask)
+        let shift = front_constant(mut w, mut g, i * 16)
+        let part = front_word(mut w, mut g, ir.Shl, bits, shift)
+        hits = front_word(mut w, mut g, ir.BitOr, hits, part)
+    }
+    let zero = front_constant(mut w, mut g, 0)
+    let mut more = PR_NONE
+    front_ordered(mut w, mut g, ir.Eq, hits, zero, mut more)
+    front_ordered(mut w, mut g, ir.Ne, k, stop, mut more)
+    let step = if f.last {
+        ir.Sub
+    } else {
+        ir.Add
+    }
+    let next = front_word(mut w, mut g, step, k, size)
+    let back = fresh_edge(mut w, turn, [value_of(next)])
+    let done = fresh_edge(mut w, turn + 1, [])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: back, no: done))
+    let which = if f.last {
+        "u64_leading_zeros"
+    } else {
+        "u64_trailing_zeros"
+    }
+    let name = intrinsic_name(mut w, which)
+    let n = fresh_value(mut w)
+    let call = pk_call(mut w, name, [value_of(hits)], n)
+    ir.push(mut g.insts, call)
+    let bit = if f.last {
+        let last = front_constant(mut w, mut g, 63)
+        front_word(mut w, mut g, ir.Sub, last, ir.value_name(n))
+    } else {
+        ir.value_name(n)
+    }
+    let stride = front_constant(mut w, mut g, width)
+    let offset = front_word(mut w, mut g, ir.Div, bit, stride)
+    let index = front_word(mut w, mut g, ir.Add, k, offset)
+    let result = fold_scalar(mut w, mut g, ir.Shl, ty, index, zero)
+    let mut update = PR_NONE
+    front_ordered(mut w, mut g, ir.Ne, hits, zero, mut update)
+    if !f.last {
+        front_ordered(mut w, mut g, ir.Ne, seed, winner, mut update)
+    }
+    let select = intrinsic_name(mut w, machine.SELECT_WORD)
+    let chosen = fresh_value(mut w)
+    let pick = pk_call(mut w, select, [value_of(update), value_of(result), old], chosen)
+    ir.push(mut g.insts, pick)
+    chosen
+}
+
 fn fold_prefix(
     b: ir.Body,
     s: Sums,
@@ -2305,6 +2470,25 @@ fn fold_prefix(
             } else {
                 front_require(mut w, mut g, total, seed)
             }
+        }
+        if let Some((pos, ty)) = plan.position {
+            left[
+                pos
+            ] = fold_position(
+                mut w,
+                mut g,
+                plan,
+                bases,
+                inputs,
+                used,
+                count,
+                next,
+                size,
+                seed,
+                total,
+                left[pos],
+                ty,
+            )
         }
         left[f.at] = value_of(total)
     }
