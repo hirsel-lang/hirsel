@@ -1327,7 +1327,8 @@ An upgraded toolchain can change bundled dependency roots and edges. Review the 
 then run `hirsel lock .` from the workspace root with the upgraded toolchain before retrying the
 locked command.
 
-**`--offline`.** Use the toolchain and verified store entries first. When the store
+**`--offline`.** Setting `HIRSEL_OFFLINE=1` has the same effect on package resolution.
+Use the toolchain and verified store entries first. When the store
 lacks an archive head or any entry it binds, read the declared `Archive` relative to its
 manifest, confined to the workspace. Verify the bundle and its pinned head as in §7.
 `hirsel lock` admits the verified entries even with an empty store. A complete stored

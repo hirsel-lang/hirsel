@@ -636,13 +636,18 @@ fn commit_inputs(
     store: Option[String],
     acquired: pkg_archive.Acquisition,
     locks: List[(String, Bytes)],
-    locked: bool,
-    frozen: bool,
+    policy: PackagePolicy,
 ) -> Result[(), String] {
     let mut edits: List[pkg_resolve.Edit] = []
     for (path, data) in locks {
         let prior = dep_read_optional(site.root, map.new(), path, dep_hdata_limits().bytes)?
-        if pkg_resolve.reconcile_lock(path, prior, data, locked, frozen)? {
+        if pkg_resolve.reconcile_lock(
+            path,
+            prior,
+            data,
+            option.is_some(policy.locked),
+            option.is_some(policy.offline),
+        )? {
             list.push(mut edits, (clone(path), take prior, clone(data)))
         }
     }
@@ -846,6 +851,39 @@ fn supplied_packages(
     Ok(take supplied)
 }
 
+/// The spelling each restriction names in a refusal. Freezing packages alone leaves
+/// the Depot and worker pool available.
+pub type PackagePolicy {
+    locked: Option[String],
+    offline: Option[String],
+}
+
+pub fn package_policy(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> PackagePolicy {
+    let locked = parse.has_option(commands, request, "--locked")
+        || parse.has_option(commands, request, "--frozen")
+    let offline = compiler_flags_core.packages_offline(commands, request)
+        || prepared_run.workspace_offline(d)
+    if locked && offline {
+        return PackagePolicy(locked: Some("--frozen"), offline: Some("--frozen"))
+    }
+    PackagePolicy(
+        locked: if locked {
+            Some("--locked")
+        } else {
+            None
+        },
+        offline: if offline {
+            Some("--offline")
+        } else {
+            None
+        },
+    )
+}
+
 fn ops_run_lock_or_fetch(
     d: Dir,
     network: Option[prepared_run.Network],
@@ -856,9 +894,7 @@ fn ops_run_lock_or_fetch(
 ) -> render.Output {
     let cmd = view commands[request.command]
     let mut store_opt: Option[String] = None
-    let mut offline = false
-    let mut locked = false
-    let mut frozen = false
+    let policy = package_policy(d, commands, request)
     let mut libraries: Option[String] = None
     let command = if is_fetch {
         "fetch"
@@ -870,19 +906,9 @@ fn ops_run_lock_or_fetch(
         let names = table.option_names(cmd, opt.option)
         if dep_opt_has(names, "--package-store") {
             store_opt = clone(opt.value)
-        } else if dep_opt_has(names, "--offline") {
-            offline = true
-        } else if dep_opt_has(names, "--locked") {
-            locked = true
-        } else if dep_opt_has(names, "--frozen") {
-            frozen = true
         } else if dep_opt_has(names, "--libraries") {
             libraries = clone(opt.value)
         }
-    }
-    if frozen {
-        offline = true
-        locked = true
     }
 
     let given = match request.positional {
@@ -936,18 +962,13 @@ fn ops_run_lock_or_fetch(
         Error(take msg) => return render.Output(status: 2u8, out: "", err: "hirsel: \(msg)\n"),
     }
 
-    let no_fetch = if offline {
-        compiler_flags_core.offline_flag(commands, request)
-    } else {
-        None
-    }
     let mut acquired = pkg_archive.acquisition(true, network, tools)
     let resolved_main = match resolve_inputs(
         site.root,
         ws,
         store_dir_opt,
         false,
-        no_fetch,
+        policy.offline,
         libraries,
         mut acquired,
     ) {
@@ -979,7 +1000,7 @@ fn ops_run_lock_or_fetch(
             ws,
             store_dir_opt,
             true,
-            no_fetch,
+            policy.offline,
             libraries,
             mut acquired,
         ) {
@@ -1004,7 +1025,7 @@ fn ops_run_lock_or_fetch(
         list.push(mut locks, (take tlock_rel, take tlock_bytes))
     }
 
-    if let Error(take msg) = commit_inputs(site, store_opt, acquired, locks, locked, frozen) {
+    if let Error(take msg) = commit_inputs(site, store_opt, acquired, locks, policy) {
         return render.Output(status: 2u8, out: "", err: "hirsel: \(msg)\n")
     }
 
@@ -1855,12 +1876,7 @@ fn update(
     opts: EditOptions,
 ) -> Result[render.Output, dep_edit_core.Refusal] {
     check_update_flags(commands, request)?
-    if opts.locked || opts.frozen {
-        let flag = if opts.frozen {
-            "--frozen"
-        } else {
-            "--locked"
-        }
+    if let Some(flag) = view opts.policy.locked {
         return Error(dep_edit_core.invalid("hirsel update refuses \(flag)"))
     }
     if opts.plan && option.is_some(opts.decision) {
@@ -1943,10 +1959,17 @@ fn update(
                 pkg_resolve.Toolchain(..) | pkg_resolve.Path(..) | pkg_resolve.Open => continue,
             }
             let id = "\(package_name)@\(major)"
-            let dep_source = followed(d, bound.alias, id, bound_source, opts.offline, mut acquired)?
+            let dep_source = followed(
+                d,
+                bound.alias,
+                id,
+                bound_source,
+                option.is_some(opts.policy.offline),
+                mut acquired,
+            )?
             let next = match view dep_source {
                 pkg_resolve.RegistrySource(origin) => {
-                    if opts.offline {
+                    if option.is_some(opts.policy.offline) {
                         return Error(dep_edit_core.failed(
                             "network", "cannot update \(bound.alias) offline",
                         ))
@@ -1978,7 +2001,7 @@ fn update(
                         id,
                         dep_source,
                         store,
-                        opts.offline,
+                        option.is_some(opts.policy.offline),
                         mut acquired,
                     )? else {
                         if let Some(version) = view wanted {
@@ -2227,7 +2250,7 @@ pub fn serve_update(
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output {
-    let opts = edit_options(commands, request)
+    let opts = edit_options(d, commands, request)
     match update(d, t, network, tools, commands, request, opts) {
         Ok(take out) => take out,
         Error(why) => refused_edit("update", opts.plan, opts.json, why),
