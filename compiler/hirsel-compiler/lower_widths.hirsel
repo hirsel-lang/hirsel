@@ -682,6 +682,65 @@ fn width_in_place(src: LaneStream, dst: LaneStream) -> bool {
         && (src.step == 2 || src.offset == dst.offset)
 }
 
+fn unsigned_limit(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    v: u64,
+    width: u64,
+) -> Option[(u64, i64, ir.Int)] {
+    let k = def_in(u, v)
+    if k == PR_NONE || !machine.inline_select(b, k) {
+        return None
+    }
+    let (test, a, d, _) = select_picked(b, k)
+    let ir.Compare(
+        op: op,
+        ty: ty,
+        left: l,
+        right: r,
+        ..,
+    ) = lane_def(b, u, ir.value_name(test))? else {
+        return None
+    }
+    if op != ir.Eq && op != ir.Ne {
+        if rw_signed(ty) {
+            return None
+        }
+        let (x, next, true, limit, _) = width_limit(b, s, u, v, ty)? else {
+            return None
+        }
+        if x != next || limit < 0 || limit > 2147483647 {
+            return None
+        }
+        return Some((x, limit, ty))
+    }
+    let (raw, full) = if op == ir.Eq {
+        (a, d)
+    } else {
+        (d, a)
+    }
+    let mask = greatest(fold_kind(width, false))
+    if !word_is(words_of(s), ir.value_name(full), mask) || rw_width(ty) <= 8 * width {
+        return None
+    }
+    for (x, y) in [(l, r), (r, l)] {
+        if let Some(
+            ir.Binary(op: ir.BitAnd, ty: mask_ty, left: input, right: bits, fail: None, ..),
+        ) = lane_def(
+            b,
+            u,
+            ir.value_name(y),
+        ) && x == raw
+            && input == x
+            && greatest(mask_ty) >= mask
+            && word_is(words_of(s), ir.value_name(bits), mask) {
+            return Some((ir.value_name(x), rw_si(mask), ty))
+        }
+    }
+    None
+}
+
 fn width_plan(
     b: ir.Body,
     s: Sums,
@@ -698,6 +757,7 @@ fn width_plan(
     let mut output: Option[(LaneStream, WidthResult)] = None
     let mut second: Option[WidthResult] = None
     let mut precision = ir.I32
+    let mut unsigned: List[(u64, ir.Int)] = []
     let mut reread = false
     let mut nodes: List[WidthNode] = []
     let mut checks: List[u64] = []
@@ -758,7 +818,24 @@ fn width_plan(
                             out = wide
                         }
                     }
+                    let mut domain: Option[ir.Int] = None
+                    if let Some(
+                        (x, limit, ty),
+                    ) = unsigned_limit(
+                        b,
+                        s,
+                        u,
+                        out.root,
+                        stream.width,
+                    ) && stream.width < 4 && out.low == -2147483648 && out.high == 2147483647 {
+                        out.root = x
+                        out.high = limit
+                        domain = Some(ty)
+                    }
                     out.root = width_tree(b, s, u, c, g, aliases, out.root, depth, mut nodes)?
+                    if let Some(ty) = domain {
+                        ir.push(mut unsigned, (out.root, ty))
+                    }
                     if let Some((prior, _)) = output {
                         if prior.step != 2
                             || stream.step != 2
@@ -857,6 +934,13 @@ fn width_plan(
         return None
     }
     let (radius, take ranges) = width_proof(b, s, u, nodes, checks, precision)?
+    for (index, ty) in unsigned {
+        if list.is_empty(ranges)
+            || ranges[index].0 < 0
+            || int.truncate::[i64, u64](ranges[index].1) > greatest(ty) {
+            return None
+        }
+    }
     if radius == 0 && target.step == 1 && target.offset == 0 {
         if let Some(take work) = width_arithmetic(nodes, target, result, ranges) {
             return Some((target, take work))
@@ -902,12 +986,16 @@ fn width_arithmetic(
     }
     let mut inputs: List[LaneNode] = []
     for node in nodes {
+        let index = list.len(inputs)
+        if index != result.root && !width_fits(ranges[index], ty) {
+            return None
+        }
         let made = match node.op {
             WidthRead(
                 src,
                 sign,
             ) if sign == signed && map_simple(src, dst.width) && src.offset >= 0 => LoadedLane(src),
-            WidthInput if width_fits(ranges[list.len(inputs)], ty) => HeldLane,
+            WidthInput if width_fits(ranges[index], ty) => HeldLane,
             WidthBinary(op, l, r) => {
                 if op == ir.Min || op == ir.Max {
                     let math = IntegerMap(op: op, ty: ty)
