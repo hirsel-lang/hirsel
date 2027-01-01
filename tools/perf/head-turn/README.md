@@ -76,8 +76,10 @@ any coverage is refused.
 ## Receipts
 
 Each cell's directory holds its raw files beside `receipt.json` and `receipt.md`, format
-`hirsel-head-turn/v1`. The receipt lists every raw file with its SHA-256, and each reader checks
-them again. A profiled cell has `cell.hprof`, `perf.data`, `perf.stat`, `prof_top.json` (self and
+`hirsel-head-turn/v2`. Reports derive IPC from instructions and cycles per transaction. Place
+comparisons and reports derive p99 / mean from the two latencies in milliseconds. Readers reject
+receipts that supply either ratio. The receipt lists every raw file with its SHA-256. Readers verify
+each digest. A profiled cell has `cell.hprof`, `perf.data`, `perf.stat`, `prof_top.json` (self and
 inclusive), `prof_callgraph.json`, `prof_costs.json`, the stages, units and losses, and
 `annotations/`.
 
