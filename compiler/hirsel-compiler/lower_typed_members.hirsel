@@ -49,7 +49,7 @@ fn member_values(
         ) = c.tys[int.widen(first)] && check.compact_text(m, name) {
             [values[2]]
         } else {
-            [compact_word(mut l, values[0], values[1], check.span_width(m, c, first)?)]
+            [compact_word(mut l, values[0], values[1], values[2])]
         }
     } else if kind == check.INDEXED_GET {
         compact_get(
@@ -61,7 +61,6 @@ fn member_values(
             values[1],
             values[2],
             values[3],
-            check.span_width(m, c, first)?,
         )?
     } else if kind == check.COMPACT_DATA {
         [values[0]]
@@ -75,8 +74,8 @@ fn member_values(
         } else {
             compact_add(mut l, values[1], 1)
         }
-        let size = compact_word(mut l, values[0], start, 4)
-        let lo = compact_add(mut l, start, 4)
+        let size = compact_word(mut l, values[0], start, values[2])
+        let lo = binary_op(mut l, ir.Add, types.U64, start, values[2])
         let hi = binary_op(mut l, ir.Add, types.U64, lo, size)
         let (data, len) = slice_range(m, c, mut l, values[0], lo, hi, types.U8)
         // The bytes point inside the document. Only the view header travels
@@ -98,7 +97,8 @@ fn member_values(
         let lists = arena_lists(mut l, values[0])
         let slot = reserve(mut l, lists, ListLayout(stride: 8, logical: 0), count)
         store_word(mut l, slot, 0, values[1])
-        [values[1], constant(mut l, 0), values[0]]
+        let width = constant(mut l, check.stream_width(m, c, ty))
+        [values[1], constant(mut l, 0), width]
     } else if kind == check.CLONE_IN {
         clone_in_region(m, c, mut l, type_at(c, e), values)?
     } else if kind == check.LOCAL_TEXT {
@@ -1676,12 +1676,16 @@ fn typed_primitive(
             if c.target[i] == 1 {
                 trim_stream(mut l, values[0])
             }
-            if let types.Stream(item: item, ..) = c.tys[int.widen(first)] && item == types.STRING {
+            let types.Stream(item: item, ..) = c.tys[int.widen(first)] else {
+                return Error("missing stream builder")
+            }
+            if item == types.STRING {
                 let start = constant(mut l, 8)
                 let used = read_word(mut l, values[0], 1)
                 Some([values[0], start, wrap(mut l, ir.Sub, used, start)])
             } else {
-                Some([values[0], values[2], values[1]])
+                let width = constant(mut l, check.stream_width(m, c, item))
+                Some([values[0], values[2], width])
             }
         } else if kind == check.HANDLE_TAKE && spawn_member(m, e) {
             if !l.program.tasks {
@@ -4187,9 +4191,6 @@ fn typed_build_stream(
     let arena = values[0]
     let cap = values[1]
     let width = check.stream_width(m, c, item)
-    if check.stream_is_seq(c, item) && check.span_width(m, c, item)? != width {
-        return Error("a compact span element is held at two compact widths")
-    }
     let zero = constant(mut l, 0)
     let one_v = constant(mut l, 1)
     let maximum = constant(mut l, check.stream_max(width))
@@ -4244,8 +4245,9 @@ fn typed_build_stream(
             jump(mut l, join, [zero, buf, arena, rv[2]])
         }
     } else {
-        let root = spilled(mut l, [buf, cap, zero])
-        typed_child(m, c, mut l, root, item, width, cb, overflow, callee)?
+        let word = constant(mut l, width)
+        let root = spilled(mut l, [buf, cap, zero, word])
+        typed_child(m, c, mut l, root, item, cb, overflow, callee)?
         if l.cur != None {
             let used = read_word(mut l, root, 2)
             store_word(mut l, buf, 1, used)
@@ -4706,7 +4708,6 @@ fn typed_compact_field(
                 mut l,
                 sum.unit,
                 fields,
-                check.compact_width(m, sum.compact),
                 v,
                 pos,
                 int.widen(field),
@@ -4722,12 +4723,11 @@ fn typed_child(
     mut l: Lower,
     root: ir.ValueId,
     item: u32,
-    width: u64,
     cb_expr: source.syntax.ExprId,
     overflow: u32,
     callee: List[ir.ValueId],
 ) -> Result[(), String] {
-    let child = stream_open_frame(c, mut l, root, item, width, overflow)
+    let child = stream_open_frame(c, mut l, root, item, overflow)
     let ft = type_at(c, cb_expr)
     let Some((_, result)) = types.callable_parts(c.tys, ft) else {
         return Error("missing stream callback")
@@ -4978,27 +4978,19 @@ fn typed_writer(
         if item == types.STRING {
             stream_close_text(mut l, frame, root, overflow)
         } else {
-            let width = check.span_width(m, c, item)?
+            let width = read_word(mut l, root, 3)
             let fstart = read_word(mut l, frame, 1)
             let used = read_word(mut l, root, 2)
             let count = read_word(mut l, frame, 2)
-            let word = constant(mut l, width)
-            let head = constant(mut l, 2 * width)
+            let head = wrap(mut l, ir.Add, width, width)
             let head_end = wrap(mut l, ir.Add, fstart, head)
             let payload = wrap(mut l, ir.Sub, used, head_end)
-            if width < 8 {
-                let max = constant(mut l, check.stream_max(width))
-                let fits = compare(mut l, ir.Le, types.U64, payload, max)
-                let ok = block(mut l, 0)
-                branch(mut l, fits, ok, overflow)
-                l.cur = Some(ok)
-            }
             if let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(item)] {
                 stream_index(m, mut l, root, name, width, head_end, payload, count, overflow)?
             }
-            stream_store_le(mut l, root, fstart, count, width)
-            let p_at = wrap(mut l, ir.Add, fstart, word)
-            stream_store_le(mut l, root, p_at, payload, width)
+            stream_store_word(mut l, root, fstart, count, width, overflow)
+            let p_at = wrap(mut l, ir.Add, fstart, width)
+            stream_store_word(mut l, root, p_at, payload, width, overflow)
         }
         jump(mut l, join, ir.dup(ok_args))
     } else if check.spelled(m, name, "append") {
@@ -5006,9 +4998,8 @@ fn typed_writer(
         let Some(el_item) = check.stream_cb_item(c, cb) else {
             return refuse(m, cb, "expected a writer callback")
         }
-        let width = check.span_width(m, c, item)?
         let callee = slice(values, 1, list.len(values) - 1)
-        typed_child(m, c, mut l, root, el_item, width, cb, overflow, callee)?
+        typed_child(m, c, mut l, root, el_item, cb, overflow, callee)?
         if l.cur != None {
             let old_count = read_word(mut l, frame, 2)
             let next_count = wrap(mut l, ir.Add, old_count, one_v)
@@ -5023,7 +5014,6 @@ fn typed_writer(
                 let tag = constant(mut l, int.widen(c.target[int.widen(literal.index)]))
                 stream_store_byte(mut l, root, pos, tag)
             }
-            let width = check.stream_width(m, c, item)
             if let Call(args: fields, ..) = source.syntax.expr(m, literal) {
                 let mut offset = 1u64
                 for j in check.low(fields) .. check.high(fields) {
@@ -5039,9 +5029,9 @@ fn typed_writer(
                         }
                         let callee = slice(values, offset, words(m, c, type_at(c, cb)))
                         offset += list.len(callee)
-                        typed_child(m, c, mut l, root, child, width, cb, overflow, callee)?
+                        typed_child(m, c, mut l, root, child, cb, overflow, callee)?
                     } else if ty == types.STRING {
-                        stream_write_text(mut l, root, values[offset], width, overflow)
+                        stream_write_text(mut l, root, values[offset], overflow)
                         offset += 1
                     } else {
                         let w = check.compact_scalar_bytes(ty)

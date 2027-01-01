@@ -45,10 +45,10 @@ fn cl_free_data(mut vm: RnVm, header: u64) {
 // document holds exactly `want`.
 fn cl_blob(code: String, want: Bytes) -> bool {
     let (_, c, bodies) = wf_lower(code)
-    cl_has_blob(c, bodies, want)
+    list.contains(cl_blobs(c, bodies), want)
 }
 
-fn cl_has_blob(c: check.Checked, bodies: List[ir.Body], want: Bytes) -> bool {
+fn cl_blobs(c: check.Checked, bodies: List[ir.Body]) -> List[Bytes] {
     let Some(entry) = c.entry else {
         fail("no main")
     }
@@ -61,15 +61,10 @@ fn cl_has_blob(c: check.Checked, bodies: List[ir.Body], want: Bytes) -> bool {
         || map.len(vm.live) != 0 {
         fail("main did not give 42 with every block freed")
     }
-    let Some(freed) = replace(mut vm.freed, None) else {
+    let Some(take freed) = replace(mut vm.freed, None) else {
         fail("no freed lists")
     }
-    for b in freed {
-        if b == want {
-            return true
-        }
-    }
-    false
+    take freed
 }
 
 @test
@@ -162,18 +157,6 @@ fn recursive_seq_spans_skip_live_children_at_their_holder_width() -> Result[(), 
         #|
     assert(checked("\(count)\(escape)") == Error("returned view is not derived from its anchor"))
     assert(checked("\(count)\(swap(escape, "= y else", "= x else"))") == Ok(()))
-    let standalone =
-        #|fn bare(r: Region) -> Result[u64, BuildError] {
-        #|    let b = build_stream_in(r, bytes 16, fn(take w: Writer[SeqSpan[J], in r]) -> Result[Child[SeqSpan[J]], BuildError] {
-        #|        writer.close(take w)
-        #|    })?
-        #|    Ok(seq.len(finish(take b)))
-        #|}
-        #|
-    assert(twins(
-        "\(count)\(standalone)", "\(swap(count, "u32", "u64"))\(standalone)",
-        "a compact span element is held at two compact widths",
-    ))
     let hidden =
         #|@compact(u32) type Item = Stop | Jump(Link[Item])
         #|@compact(u32) type Boxed = Empty | Items(SeqSpan[Item])
@@ -267,6 +250,98 @@ fn recursive_seq_spans_skip_live_children_at_their_holder_width() -> Result[(), 
 }
 
 @test
+fn indexed_children_skip_nested_sequences_using_the_blob_width() -> Result[(), ()] {
+    let source =
+        #|@compact(HOLDER) type Batch = Rows(IndexedSpan[Node])
+        #|@compact(ELEMENT) type Node = Leaf(u8) | Branch(SeqSpan[Node], u8)
+        #|fn two[in r](take xs: Writer[SeqSpan[Node], in r]) -> Result[Child[SeqSpan[Node]], BuildError] {
+        #|    writer.append(mut xs, fn(take x: Writer[Node, in r]) -> Result[Child[Node], BuildError] {
+        #|        emit(take x, Leaf(2))
+        #|    })?
+        #|    writer.append(mut xs, fn(take x: Writer[Node, in r]) -> Result[Child[Node], BuildError] {
+        #|        emit(take x, Leaf(7))
+        #|    })?
+        #|    writer.close(take xs)
+        #|}
+        #|fn last(xs: SeqSpan[Node]) -> u8 {
+        #|    if seq.len(xs) != 2 { return 0 }
+        #|    let Some(y) = seq.nth(xs, 1) else { return 0 }
+        #|    let Leaf(n) = y else { return 0 }
+        #|    n
+        #|}
+        #|fn standalone(r: Region, cap: u64) -> Result[u8, BuildError] {
+        #|    let b = build_stream_in(r, bytes cap, fn(take xs: Writer[SeqSpan[Node], in r]) -> Result[Child[SeqSpan[Node]], BuildError] {
+        #|        two(take xs)
+        #|    })?
+        #|    Ok(last(finish(take b)))
+        #|}
+        #|fn build(r: Region, cap: u64) -> Result[Batch in r, BuildError] {
+        #|    let b = build_stream_in(r, bytes cap, fn(take w: Writer[Batch, in r]) -> Result[Child[Batch], BuildError] {
+        #|        emit(take w, Rows(emit(fn(take rows: Writer[IndexedSpan[Node], in r]) -> Result[Child[IndexedSpan[Node]], BuildError] {
+        #|            writer.append(mut rows, fn(take a: Writer[Node, in r]) -> Result[Child[Node], BuildError] {
+        #|                emit(take a, Branch(emit(fn(take xs: Writer[SeqSpan[Node], in r]) -> Result[Child[SeqSpan[Node]], BuildError] {
+        #|                    two(take xs)
+        #|                }), 9))
+        #|            })?
+        #|            writer.append(mut rows, fn(take b: Writer[Node, in r]) -> Result[Child[Node], BuildError] {
+        #|                emit(take b, Leaf(3))
+        #|            })?
+        #|            writer.close(take rows)
+        #|        })))
+        #|    })?
+        #|    Ok(finish(take b))
+        #|}
+        #|pub fn main() -> i64 {
+        #|    region r {
+        #|        let Error(Overflow()) = standalone(r, 19) else { return -1 }
+        #|        let Ok(7) = standalone(r, 20) else { return -2 }
+        #|        let kept: Node in r = region s {
+        #|            let Error(Overflow()) = build(s, LESS) else { return -3 }
+        #|            let Ok(b) = build(s, TOTAL) else { return -4 }
+        #|            let Rows(rows) = b else { return -5 }
+        #|            let Some(a) = indexed.get(rows, 0) else { return -6 }
+        #|            let Some(next) = indexed.get(rows, 1) else { return -7 }
+        #|            let Leaf(value) = next else { return -8 }
+        #|            if value != 3 { return -9 }
+        #|            let part: Node in r = clone_in(r, a)
+        #|            part
+        #|        }
+        #|        let Branch(xs, n) = kept else { return -10 }
+        #|        if n == 9 && last(xs) == 7 { 42 } else { -11 }
+        #|    }
+        #|}
+        #|
+    for (
+        holder,
+        child,
+        w,
+    ) in [("u16", "u16", 2u64), ("u16", "u32", 2u64), ("u32", "u64", 4u64), ("u64", "u16", 8u64)] {
+        let total = 9 + 6 * w
+        let sized = swap(swap(source, "LESS", "\(total - 1)"), "TOTAL", "\(total)")
+        let code = swap(swap(sized, "HOLDER", holder), "ELEMENT", child)
+        let want = cl_cat([
+            [0u8],
+            cl_le(2, w),
+            cl_le(8 + 2 * w, w),
+            [1u8],
+            cl_le(2, w),
+            cl_le(4, w),
+            [0u8, 2u8, 0u8, 7u8, 9u8],
+            [0u8, 3u8],
+            cl_le(0, w),
+            cl_le(6 + 2 * w, w),
+        ])
+        let (_, c, bodies) = wf_lower(code)
+        let blobs = cl_blobs(c, bodies)
+        let bare = cl_cat([cl_le(2, 8), cl_le(4, 8), [0u8, 2u8, 0u8, 7u8]])
+        assert(list.contains(blobs, bare), "standalone under \(holder)")
+        assert(list.contains(blobs, want), "\(holder) holds \(child)")
+        cl_verify_closed(code)
+    }
+    Ok(())
+}
+
+@test
 fn compact_indexed_spans_use_holder_width_words() -> Result[(), ()] {
     let read =
         #|fn score(xs: IndexedSpan[Row]) -> u64 {
@@ -324,7 +399,7 @@ fn compact_indexed_spans_use_holder_width_words() -> Result[(), ()] {
         let (m, c, bodies) = wf_lower(code)
         let rows = view bodies[function_named(m, "rows")]
         assert(!rn_has_runtime(rows, "list_reserve") && !rn_has_runtime(rows, "free_list"))
-        assert(cl_has_blob(c, bodies, want))
+        assert(list.contains(cl_blobs(c, bodies), want))
     }
     let standalone =
         #|@compact(u16) type Row { n: u8, k: u16 }
@@ -886,6 +961,7 @@ fn cl_forged_walk(
     bodies: List[ir.Body],
     c: check.Checked,
     fn_idx: u64,
+    width: u64,
     data: Bytes,
     pos: u64,
 ) -> (Option[List[u64]], u64) {
@@ -905,12 +981,12 @@ fn cl_forged_walk(
     rn_store(mut vm, hdr + 16, list.len(data))
     let nparams: u64 = int.widen(bodies[fn_idx].blocks[0].params.len)
     let args: List[u64] = if nparams == 3 {
-        [hdr, pos, 0u64]
+        [hdr, pos, width]
     } else if nparams == 1 {
         let slot = rn_alloc(mut vm, 24)
         rn_store(mut vm, slot, hdr)
         rn_store(mut vm, slot + 8, pos)
-        rn_store(mut vm, slot + 16, 0u64)
+        rn_store(mut vm, slot + 16, width)
         [slot]
     } else {
         fail("unexpected compact walk arity \(nparams)")
@@ -1148,23 +1224,25 @@ fn compact_walk_forged_bytes_trap_with_bounds() -> Result[(), ()] {
 
         // 0. Sanity: valid empty buffer returns 0; valid 2-element buffer returns 7 + 9 = 16.
         let empty_ok = cl_cat([cl_le(0, w), cl_le(0, w)])
-        assert(cl_forged_walk(bodies, c, walk_idx, empty_ok, 0) == (Some([0]), 0))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, empty_ok, 0) == (Some([0]), 0))
         let two_ok = cl_cat([cl_le(2, w), cl_le(2, w), [7u8, 9u8], cl_le(0, w), cl_le(1, w)])
-        assert(cl_forged_walk(bodies, c, walk_idx, two_ok, 0) == (Some([16]), 0))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, two_ok, 0) == (Some([16]), 0))
+        assert(cl_forged_walk(bodies, c, walk_idx, 0, two_ok, 0) == (None, bounds))
+        assert(cl_forged_walk(bodies, c, walk_idx, 3, two_ok, 0) == (None, bounds))
 
         // 1. Truncated header: empty buffer, 1 byte short of 2*w, and wrapping pos.
-        assert(cl_forged_walk(bodies, c, walk_idx, [], 0) == (None, bounds))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, [], 0) == (None, bounds))
         let mut short_hdr: Bytes = list.new()
         list.fill(mut short_hdr, 2 * w - 1, 0u8)
-        assert(cl_forged_walk(bodies, c, walk_idx, short_hdr, 0) == (None, bounds))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, short_hdr, 0) == (None, bounds))
         assert(
-            cl_forged_walk(bodies, c, walk_idx, clone(two_ok), int.U64_MAX - w + 1)
+            cl_forged_walk(bodies, c, walk_idx, w, clone(two_ok), int.U64_MAX - w + 1)
                 == (None, bounds),
         )
 
         // 2. body_bytes > avail (avail = 2, claim body_bytes = 3; and max word value).
         let big_body = cl_cat([cl_le(0, w), cl_le(3, w), [1u8, 2u8]])
-        assert(cl_forged_walk(bodies, c, walk_idx, big_body, 0) == (None, bounds))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, big_body, 0) == (None, bounds))
         let max_word = if w == 2 {
             65535u64
         } else if w == 4 {
@@ -1173,7 +1251,7 @@ fn compact_walk_forged_bytes_trap_with_bounds() -> Result[(), ()] {
             int.U64_MAX
         }
         let max_body = cl_cat([cl_le(0, w), cl_le(max_word, w), [1u8]])
-        assert(cl_forged_walk(bodies, c, walk_idx, max_body, 0) == (None, bounds))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, max_body, 0) == (None, bounds))
 
         // 3. count * width overflow / count exceeds remaining table bytes (never wraps!).
         let count_overflow = if w == 8 {
@@ -1183,19 +1261,19 @@ fn compact_walk_forged_bytes_trap_with_bounds() -> Result[(), ()] {
             max_word
         }
         let bad_count = cl_cat([cl_le(count_overflow, w), cl_le(1, w), [7u8], cl_le(0, w)])
-        assert(cl_forged_walk(bodies, c, walk_idx, bad_count, 0) == (None, bounds))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, bad_count, 0) == (None, bounds))
         // Also exact off-by-one table truncation: count=2 requires 2*w table bytes, provide 2*w - 1.
         let mut short_table = cl_cat([cl_le(2, w), cl_le(2, w), [7u8, 9u8], cl_le(0, w)])
         for _ in 0u64 .. (w - 1) {
             list.push(mut short_table, 0u8)
         }
-        assert(cl_forged_walk(bodies, c, walk_idx, short_table, 0) == (None, bounds))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, short_table, 0) == (None, bounds))
 
         // 4. Forged offset >= body_bytes traps with Bounds inside loop (both == and >).
         let eq_offset = cl_cat([cl_le(2, w), cl_le(2, w), [7u8, 9u8], cl_le(0, w), cl_le(2, w)])
-        assert(cl_forged_walk(bodies, c, walk_idx, eq_offset, 0) == (None, bounds))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, eq_offset, 0) == (None, bounds))
         let past_offset = cl_cat([cl_le(1, w), cl_le(2, w), [7u8, 9u8], cl_le(99, w)])
-        assert(cl_forged_walk(bodies, c, walk_idx, past_offset, 0) == (None, bounds))
+        assert(cl_forged_walk(bodies, c, walk_idx, w, past_offset, 0) == (None, bounds))
     }
     Ok(())
 }
