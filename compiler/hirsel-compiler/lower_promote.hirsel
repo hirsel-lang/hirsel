@@ -2616,12 +2616,17 @@ fn pr_promote_slots(
     true
 }
 
-fn pr_v(to: List[u64], v: ir.ValueId) -> ir.ValueId {
+fn pr_rename_value(mut v: ir.ValueId, to: List[u64]) {
     let i = ir.value_name(v)
-    if i >= list.len(to) {
-        return v
+    if i < list.len(to) && to[i] != i {
+        v.id = ir.narrow(pr_resolve(to, to[i]))
     }
-    ir.ValueId(id: ir.narrow(pr_resolve(to, i)))
+}
+
+fn pr_v(to: List[u64], v: ir.ValueId) -> ir.ValueId {
+    let mut renamed = v
+    pr_rename_value(mut renamed, to)
+    renamed
 }
 
 // A pass may have rebuilt blocks out of order. Only compact forward when no
@@ -2643,58 +2648,67 @@ fn pr_full_ranges(w: ir.Body) -> bool {
     next == list.len(w.insts) && next == list.len(w.origins)
 }
 
+fn pr_move_run(mut w: ir.Body, first: u64, past: u64, removed: u64) {
+    if removed != 0 && first != past {
+        let start = first - removed
+        let count = past - first
+        list.copy_within(mut w.insts, first, start, count)
+        list.copy_within(mut w.origins, first, start, count)
+    }
+}
+
 fn pr_compact_into(mut w: ir.Body, to: List[u64], gone: List[bool]) -> bool {
     let mut end = 0u64
-    for blk in w.blocks {
+    for blk in view w.blocks {
         if int.widen(blk.insts.start) < end {
             return false
         }
         end = ir.end(blk.insts)
     }
+    // A block boundary changes the range, but only a gap or deletion ends a run.
+    // The pending rows [first, past) move left by the number removed before first.
     let rename = !list.is_empty(to)
-    let mut kept = 0u64
+    let mut removed = 0u64
+    let mut first = 0u64
+    let mut past = 0u64
     for t in 0u64 .. list.len(w.blocks) {
         let r = w.blocks[t].insts
-        let start = kept
-        let mut run: u64 = int.widen(r.start)
-        for k in int.widen(r.start) .. ir.end(r) {
+        let begin: u64 = int.widen(r.start)
+        if begin != past {
+            pr_move_run(mut w, first, past, removed)
+            removed += begin - past
+            first = begin
+        }
+        let start = begin - removed
+        past = ir.end(r)
+        for k in begin .. past {
             if gone[k] {
-                if run != kept && k != run {
-                    list.copy_within(mut w.insts, run, kept, k - run)
-                    list.copy_within(mut w.origins, run, kept, k - run)
-                }
-                kept += k - run
-                run = k + 1
+                pr_move_run(mut w, first, k, removed)
+                removed += 1
+                first = k + 1
             } else if rename {
-                if let ir.Binary(..) | ir.Compare(..) | ir.Store(..) = view w.insts[k] {
-                    w.insts[k] = pr_rename_inst(w.insts[k], to)
-                }
+                pr_rename_uses(mut w.insts[k], to)
             }
         }
-        let tail = ir.end(r) - run
-        if run != kept && tail != 0 {
-            list.copy_within(mut w.insts, run, kept, tail)
-            list.copy_within(mut w.origins, run, kept, tail)
-        }
-        kept += tail
-        if start != int.widen(r.start) || kept != ir.end(r) {
-            w.blocks[t].insts = ir.Range(start: ir.narrow(start), len: ir.narrow(kept - start))
+        if removed != 0 {
+            w.blocks[t]
+                .insts = ir.Range(start: ir.narrow(start), len: ir.narrow(past - removed - start))
         }
     }
+    pr_move_run(mut w, first, past, removed)
+    let kept = past - removed
     ir.truncate(mut w.insts, kept)
     ir.truncate(mut w.origins, kept)
     true
 }
 
-fn pr_rename_inst(inst: ir.Inst, to: List[u64]) -> ir.Inst {
+fn pr_rename_uses(mut inst: ir.Inst, to: List[u64]) {
     match inst {
-        ir.Binary(op: op, ty: ty, result: x, left: l, right: y, fail: fl) => {
-            ir.Binary(op: op, ty: ty, result: x, left: pr_v(to, l), right: pr_v(to, y), fail: fl)
+        ir.Binary(left: mut l, right: mut r, ..) | ir.Compare(left: mut l, right: mut r, ..) => {
+            pr_rename_value(mut l, to)
+            pr_rename_value(mut r, to)
         }
-        ir.Compare(op: op, ty: ty, result: x, left: l, right: y) => {
-            ir.Compare(op: op, ty: ty, result: x, left: pr_v(to, l), right: pr_v(to, y))
-        }
-        ir.Store(address: a, value: v) => ir.Store(address: a, value: pr_v(to, v)),
+        ir.Store(value: mut v, ..) => pr_rename_value(mut v, to),
         ir.Const(..)
             | ir.Literal(..)
             | ir.Place(..)
@@ -2702,61 +2716,49 @@ fn pr_rename_inst(inst: ir.Inst, to: List[u64]) -> ir.Inst {
             | ir.Locate(..)
             | ir.Drop(..)
             | ir.Tick(..)
-            | ir.Call(..) => {
-            let other = inst;
-            other
-        },
+            | ir.Call(..) => {}
     }
+}
+
+fn pr_rename_inst(inst: ir.Inst, to: List[u64]) -> ir.Inst {
+    let mut renamed = inst
+    pr_rename_uses(mut renamed, to)
+    renamed
 }
 
 fn pr_rename_rows(mut w: ir.Body, to: List[u64]) {
     for i in 0u64 .. list.len(w.pool) {
-        w.pool[i] = pr_v(to, w.pool[i])
+        pr_rename_value(mut w.pool[i], to)
     }
     for i in 0u64 .. list.len(w.args) {
-        if let ir.ByValue(v) = w.args[i] {
-            w.args[i] = ir.ByValue(pr_v(to, v))
+        if let ir.ByValue(mut v) = w.args[i] {
+            pr_rename_value(mut v, to)
         }
     }
     for i in 0u64 .. list.len(w.steps) {
-        let cur_step = w.steps[i]
-        w.steps[i] = match cur_step {
-            ir.Index(v) => ir.Index(pr_v(to, v)),
-            ir.Element(v) => ir.Element(pr_v(to, v)),
-            ir.Byte(v) => ir.Byte(pr_v(to, v)),
-            ir.Field(..) | ir.Lane(..) | ir.Deref => cur_step,
+        match w.steps[i] {
+            ir.Index(mut v) | ir.Element(mut v) | ir.Byte(mut v) => pr_rename_value(mut v, to),
+            ir.Field(..) | ir.Lane(..) | ir.Deref => {}
         }
     }
     for i in 0u64 .. list.len(w.addresses) {
-        if let ir.ValueBase(v) = w.addresses[i].base {
-            w.addresses[i].base = ir.ValueBase(pr_v(to, v))
+        if let ir.ValueBase(mut v) = w.addresses[i].base {
+            pr_rename_value(mut v, to)
         }
     }
     for i in 0u64 .. list.len(w.calls) {
-        if let ir.Indirect(v) = w.calls[i].callee {
-            w.calls[i].callee = ir.Indirect(pr_v(to, v))
+        if let ir.Indirect(mut v) = w.calls[i].callee {
+            pr_rename_value(mut v, to)
         }
     }
     for t in 0u64 .. list.len(w.blocks) {
-        let cur_term = w.blocks[t].term
-        w.blocks[t].term = match cur_term {
-            ir.Branch(
-                condition: c,
-                yes: y,
-                no: n,
-            ) => ir.Branch(condition: pr_v(to, c), yes: y, no: n),
-            ir.Switch(
-                value: v,
-                arms: a,
-                otherwise: o,
-            ) => ir.Switch(value: pr_v(to, v), arms: a, otherwise: o),
-            ir.Raise(
-                cause: ir.Capacity(requested: q, available: a),
-                cleanup: cl,
-            ) => ir.Raise(
-                cause: ir.Capacity(requested: pr_v(to, q), available: pr_v(to, a)),
-                cleanup: cl,
-            ),
+        match w.blocks[t].term {
+            ir.Branch(condition: mut v, ..)
+                | ir.Switch(value: mut v, ..) => pr_rename_value(mut v, to),
+            ir.Raise(cause: ir.Capacity(requested: mut q, available: mut a), ..) => {
+                pr_rename_value(mut q, to)
+                pr_rename_value(mut a, to)
+            }
             ir.Raise(
                 cause: ir.Bounds
                     | ir.Unwrap(..)
@@ -2769,7 +2771,7 @@ fn pr_rename_rows(mut w: ir.Body, to: List[u64]) {
                 | ir.Jump(..)
                 | ir.Return(..)
                 | ir.Propagate
-                | ir.Unreachable => cur_term,
+                | ir.Unreachable => {}
         }
     }
 }
