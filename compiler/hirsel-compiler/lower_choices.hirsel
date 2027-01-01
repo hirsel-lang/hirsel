@@ -524,17 +524,13 @@ fn settled_edge(b: ir.Body, f: PrFlow, e: u64) -> u64 {
 // Where both ways out of a branch arrive at one block with the same words.
 fn same_way(b: ir.Body, f: PrFlow, yes: ir.EdgeId, no: ir.EdgeId) -> Option[ir.EdgeId] {
     let y = settled_edge(b, f, int.widen(yes.id))
-    let left = b.edges[y]
-    let right = b.edges[settled_edge(b, f, int.widen(no.id))]
-    if left.target != right.target || left.args.len != right.args.len {
-        return None
+    let n = settled_edge(b, f, int.widen(no.id))
+    let left = ir.EdgeId(id: ir.narrow(y))
+    if fuse_same_edge(b, left, ir.EdgeId(id: ir.narrow(n))) {
+        Some(left)
+    } else {
+        None
     }
-    for i in 0u64 .. int.widen(left.args.len) {
-        if b.pool[int.widen(left.args.start) + i] != b.pool[int.widen(right.args.start) + i] {
-            return None
-        }
-    }
-    Some(ir.EdgeId(id: ir.narrow(y)))
 }
 
 // A pure arm that hands constant `want` to a single-parameter join block.
@@ -859,7 +855,6 @@ type CompareBranch {
     ty: ir.Int,
     left: ir.ValueId,
     right: ir.ValueId,
-    inline_const: Option[(ir.ValueId, u64)],
     yes: ir.EdgeId,
     no: ir.EdgeId,
 }
@@ -886,16 +881,16 @@ fn compare_branch_block(b: ir.Body, t: u64, uses: List[u64]) -> Option[CompareBr
         return None
     }
     let start: u64 = int.widen(blk.insts.start)
-    let (inline_const, cmp_inst): (Option[(ir.ValueId, u64)], ir.Inst) = if blk.insts.len == 1 {
+    let (inline_const, cmp_inst): (Option[ir.ValueId], ir.Inst) = if blk.insts.len == 1 {
         (None, b.insts[start])
     } else {
-        let ir.Const(result: c, bits: cbits) = b.insts[start] else {
+        let ir.Const(result: c, ..) = b.insts[start] else {
             return None
         }
         if uses[ir.value_name(c)] != 1 {
             return None
         }
-        (Some((c, cbits)), b.insts[start + 1])
+        (Some(c), b.insts[start + 1])
     }
     let ir.Compare(op: op, ty: ty, result: v, left: l, right: x) = cmp_inst else {
         return None
@@ -903,7 +898,7 @@ fn compare_branch_block(b: ir.Body, t: u64, uses: List[u64]) -> Option[CompareBr
     if v != cond || uses[ir.value_name(v)] != 1 {
         return None
     }
-    if let Some((c, _)) = inline_const && l != c && x != c {
+    if let Some(c) = inline_const && l != c && x != c {
         return None
     }
     Some(CompareBranch(
@@ -911,7 +906,6 @@ fn compare_branch_block(b: ir.Body, t: u64, uses: List[u64]) -> Option[CompareBr
         ty: ty,
         left: l,
         right: x,
-        inline_const: inline_const,
         yes: y,
         no: n,
     ))
@@ -927,34 +921,115 @@ fn sub_block_param(b: ir.Body, t: u64, edge: ir.Edge, v: ir.ValueId) -> ir.Value
     v
 }
 
-fn resolve_const_word(
-    v: ir.ValueId,
-    inline_const: Option[(ir.ValueId, u64)],
-    constants: Map[u32, u64],
-) -> Option[u64] {
-    if let Some((c, bits)) = inline_const && c == v {
-        return Some(bits)
+fn guard_decides(
+    b: ir.Body,
+    defs: List[u64],
+    cond: ir.ValueId,
+    holds: bool,
+    test: CmpForm,
+) -> Option[bool] {
+    let ir.Compare(op: op, ty: ty, left: a, right: c, ..) = mask_inst(b, defs, cond)? else {
+        return None
     }
-    ir.map_get(constants, v.id)
+    if ty != test.ty {
+        return None
+    }
+    let guard = if holds { op } else { ir.opposite(op) }
+    let (other, wanted) = if a == test.left {
+        (test.right, test.op)
+    } else if a == test.right {
+        (test.left, mirrored(test.op))
+    } else {
+        return None
+    }
+    let mut possible = cmp_mask(guard)
+    if c != other {
+        let first = word_const(b, defs, c)?
+        let last = word_const(b, defs, other)?
+        if rw_extend(first, ty) != first || rw_extend(last, ty) != last {
+            return None
+        }
+        if first != last {
+            let order = if fuse_less(ty, first, last) { ir.Lt } else { ir.Gt }
+            if possible & cmp_mask(mirrored(order)) != 0 {
+                return None
+            }
+            possible = cmp_mask(order)
+        }
+    }
+    let pass = possible & cmp_mask(wanted)
+    if pass == 0 || pass == possible {
+        Some(pass != 0)
+    } else {
+        None
+    }
 }
 
 fn compare_edge_answer(
     b: ir.Body,
+    f: PrFlow,
     t: u64,
-    edge: ir.Edge,
+    e: u64,
     cb: CompareBranch,
-    constants: Map[u32, u64],
+    defs: List[u64],
 ) -> Option[bool] {
-    let l = sub_block_param(b, t, edge, cb.left)
-    let x = sub_block_param(b, t, edge, cb.right)
+    let l = sub_block_param(b, t, b.edges[e], cb.left)
+    let x = sub_block_param(b, t, b.edges[e], cb.right)
     if l == x {
         return Some(rw_order(cb.op, false, true))
     }
-    let cl = resolve_const_word(l, cb.inline_const, constants)?
-    let cx = resolve_const_word(x, cb.inline_const, constants)?
-    match rw_compare(cb.op, cb.ty, cl, cx) {
-        Ok(holds) => Some(holds),
-        Error(_) => None,
+    if let (Some(cl), Some(cx)) = (word_const(b, defs, l), word_const(b, defs, x)) {
+        return match rw_compare(cb.op, cb.ty, cl, cx) {
+            Ok(holds) => Some(holds),
+            Error(_) => None,
+        }
+    }
+    let test = CmpForm(op: cb.op, ty: cb.ty, left: l, right: x)
+    let mut p = f.src[e]
+    let mut next = t
+    for _ in 0u64 .. 4 {
+        if let ir.Branch(condition: v, yes: yes, ..) = b.blocks[p].term {
+            let holds = if next == t {
+                int.widen::[u32, u64](yes.id) == e
+            } else {
+                lane_target(b, yes) == next
+            }
+            return guard_decides(b, defs, v, holds, test)
+        }
+        if p == 0 || f.exc[p] || list.len(f.preds[p]) != 1 {
+            break
+        }
+        next = p
+        p = f.preds[p][0]
+    }
+    None
+}
+
+fn implied_select(
+    b: ir.Body,
+    defs: List[u64],
+    s: WordView,
+    cond: u64,
+    yes: u64,
+    no: u64,
+) -> Option[u64] {
+    let (lit, other) = if s.root[yes] == PR_NONE {
+        (yes, no)
+    } else {
+        (no, yes)
+    }
+    if s.root[lit] != PR_NONE || s.offset[lit] > 1 {
+        return None
+    }
+    let ir.Compare(op: op, ty: ty, left: left, right: right, ..) =
+        mask_inst(b, defs, value_of(other))? else {
+        return None
+    }
+    let test = CmpForm(op, ty, left, right)
+    if guard_decides(b, defs, value_of(cond), lit == yes, test)? == (s.offset[lit] == 1) {
+        Some(other)
+    } else {
+        None
     }
 }
 
@@ -1087,7 +1162,7 @@ fn mapped_compare_edge(
 
 fn thread_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     let mut uses: List[u64] = ir.empty_list()
-    let mut constants: Map[u32, u64] = map.new()
+    let mut defs: List[u64] = []
     let mut redirects: List[(u64, ir.EdgeId)] = ir.empty_list()
     let mut splits: List[(u64, ir.ValueId, ir.EdgeId, ir.EdgeId)] = ir.empty_list()
     let mut cmp_redirects: List[CompareRedirect] = ir.empty_list()
@@ -1105,16 +1180,12 @@ fn thread_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
             }
             if list.is_empty(uses) {
                 uses = pr_uses(b)
-                for inst in view b.insts {
-                    if let ir.Const(result: r, bits: bits) = inst {
-                        ir.map_insert(mut constants, r.id, bits)
-                    }
-                }
+                choice_defs(b, mut defs)
             }
             let Some(cb) = compare_branch_block(b, t, uses) else {
                 continue
             }
-            let Some(holds) = compare_edge_answer(b, t, edge, cb, constants) else {
+            let Some(holds) = compare_edge_answer(b, f, t, e, cb, defs) else {
                 continue
             }
             let out = if holds {
@@ -1176,17 +1247,13 @@ fn thread_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
             }
             if list.is_empty(uses) {
                 uses = pr_uses(b)
-                for inst in view b.insts {
-                    if let ir.Const(result: r, bits: bits) = inst {
-                        ir.map_insert(mut constants, r.id, bits)
-                    }
-                }
+                choice_defs(b, mut defs)
             }
             if uses[ir.value_name(v)] != 1 {
                 continue
             }
             let arg = b.pool[int.widen(edge.args.start)]
-            if let Some(bits) = ir.map_get(constants, arg.id) {
+            if let Some(bits) = word_const(b, defs, arg) {
                 Some(bits != 0)
             } else if let ir.Jump(..) = b.blocks[p].term {
                 ir.push(mut splits, (e, arg, y, n))
