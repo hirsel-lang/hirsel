@@ -82,6 +82,7 @@ type WidthPlan {
     target: LaneStream,
     stores: List[(LaneStream, WidthResult)],
     turns: u64,
+    flat: bool,
     radius: u64,
     limit: u64,
     ranges: List[(i64, i64)]
@@ -1434,16 +1435,75 @@ fn width_plan(
         target: target,
         stores: take stores,
         turns: turns,
+        flat: false,
         radius: radius,
         limit: limit,
         ranges: take ranges,
     )
-    if target.width == 1 && target.step == 1 && count == 1
+    plan.flat = width_flat(plan)
+    if plan.flat && target.step % 2 == 0 {
+        let group = order.max(turns, 32 / target.width)
+        plan.turns = order.max(16 / width_unit(plan), group / target.step)
+    } else if target.width == 1 && target.step == 1 && count == 1
         && (groups == PR_NONE || groups % 2 == 0)
         && list.len(plan.nodes) <= 16 && width_unit(plan) == 2 {
         plan.turns *= 2
     }
     Some((target, WidthLanes(take plan)))
+}
+
+fn width_adjacent(
+    nodes: List[WidthNode],
+    first: u64,
+    next: u64,
+    tap: u64,
+    mut budget: u64,
+) -> bool {
+    if budget == 0 {
+        return false
+    }
+    budget -= 1
+    let other = nodes[next].op
+    match nodes[first].op {
+        WidthRead(src, sign) => {
+            let WidthRead(dst, signed) = other else { return false }
+            sign == signed && src.offset == 0 && next_stream(src, dst, tap)
+        }
+        WidthInput => first == next,
+        WidthScale(op, ty, x, by) => {
+            let WidthScale(op2, ty2, y, d) = other else { return false }
+            op == op2 && ty == ty2 && by == d && width_adjacent(nodes, x, y, tap, mut budget)
+        }
+        WidthBinary(op, a, b) => {
+            let WidthBinary(op2, c, d) = other else { return false }
+            op == op2 && width_adjacent(nodes, a, c, tap, mut budget)
+                && width_adjacent(nodes, b, d, tap, mut budget)
+        }
+        WidthPrior(..) | WidthPower(..) | WidthShiftBy(..) | WidthIndex(..)
+            | WidthCompare(..) | WidthChoice(..) | WidthProduct(..) => false,
+    }
+}
+
+fn width_flat(plan: WidthPlan) -> bool {
+    let n = plan.target.step
+    if n < 2 {
+        return false
+    }
+    for node in plan.nodes {
+        if let WidthRead(src, _) = node.op && src.step != n {
+            return false
+        }
+    }
+    let first = plan.stores[0].1
+    for tap in 1u64 .. n {
+        let out = plan.stores[tap].1
+        let mut budget = 2 * list.len(plan.nodes)
+        if first.low != out.low || first.high != out.high
+            || !width_adjacent(plan.nodes, first.root, out.root, tap, mut budget) {
+            return false
+        }
+    }
+    true
 }
 
 fn width_fits(span: (i64, i64), ty: ir.Int) -> bool {
@@ -1765,7 +1825,12 @@ fn width_results(
                     let mut stream = src
                     stream.signed = signed
                     let tap = if src.step == 1 { 0u64 } else { int.truncate(src.offset) }
-                    map_load(mut w, mut g, base, 0, stream, unit, i, pairs, tap)
+                    if plan.flat {
+                        stream.step = 1
+                        map_load(mut w, mut g, base, 0, stream, unit, tap * pairs + i, pairs, 0)
+                    } else {
+                        map_load(mut w, mut g, base, 0, stream, unit, i, pairs, tap)
+                    }
                 }
                 WidthPrior(source, pos) => {
                     let x = data[source * pairs + i]
@@ -1933,7 +1998,7 @@ fn width_results(
         }
         list.append(mut results, group)
     }
-    if plan.target.step == 2 {
+    if !plan.flat && plan.target.step == 2 {
         let mut zipped: List[LanePair] = []
         if unit == 2 {
             let order = lane_table(mut w, mut g, 0x0b030a0209010800, 0x0f070e060d050c04)
@@ -1992,7 +2057,8 @@ fn width_pack(
 }
 
 fn width_unit(plan: WidthPlan) -> u64 {
-    if plan.limit != 0 || plan.target.width * plan.target.step > 2 || list.is_empty(plan.ranges) {
+    if plan.limit != 0 || plan.target.width > 2 || !plan.flat && plan.target.width * plan.target.step > 2
+        || list.is_empty(plan.ranges) {
         return 4
     }
     for (_, output) in plan.stores {
@@ -2006,7 +2072,8 @@ fn width_unit(plan: WidthPlan) -> u64 {
             return 4
         }
         match plan.nodes[i].op {
-            WidthRead(src, _) if src.step * src.width <= 2 || src.step > 2 && src.width <= 2 => {}
+            WidthRead(src, _) if src.step * src.width <= 2
+                || (plan.flat || src.step > 2) && src.width <= 2 => {}
             WidthBinary(ir.Min | ir.Max, l, r) | WidthCompare(_, l, r)
                 if !within(plan.ranges[l], ir.I16) || !within(plan.ranges[r], ir.I16) => return 4,
             WidthInput | WidthBinary(..) | WidthCompare(..) | WidthChoice(..)
@@ -2170,7 +2237,7 @@ fn width_prefix(
         width_results(mut w, mut g, plan, bases, inputs, madd, k, unit, mut state)
     }
     let channels = plan.target.step
-    if channels > 2 {
+    if !plan.flat && channels > 2 {
         let out = width_address(mut w, mut g, targets[0], k, plan.target)
         let pairs = list.len(results) / channels
         let mut taps: List[u64] = []
