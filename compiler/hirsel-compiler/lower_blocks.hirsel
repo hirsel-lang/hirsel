@@ -42,6 +42,7 @@ fn block_axis(b: ir.Body, f: PrFlow, s: Sums, q: Turning, u: Turned) -> Option[B
 }
 
 type BlockLine: plain {
+    bias: u64,
     first: u64,
     last: u64,
     step: u64,
@@ -51,6 +52,8 @@ type BlockLine: plain {
 }
 
 type BlockAccess: plain {
+    origin: u64,
+    bias: u64,
     value: u64,
     start: u64,
     end: u64,
@@ -69,8 +72,8 @@ type BlockRange {
     safe: u64
 }
 
-fn block_constant(x: u64) -> BlockLine {
-    BlockLine(first: x, last: x, step: 0, row: 0, by: PR_NONE, column: 0)
+fn block_constant(x: u64, bias: u64) -> BlockLine {
+    BlockLine(bias: bias, first: x, last: x, step: 0, row: 0, by: PR_NONE, column: 0)
 }
 
 fn block_index(
@@ -89,7 +92,7 @@ fn block_index(
         }
     }
     if !made_in(u, v) || g.moved[v] != PR_NONE {
-        return Some(block_constant(front_name(u, g, v)))
+        return Some(block_constant(front_name(u, g, v), if s.root[v] == PR_NONE { s.offset[v] } else { PR_NONE }))
     }
     if depth == 0 || list.len(p.lines) > SPLIT_INSTS {
         return None
@@ -105,7 +108,7 @@ fn block_index(
         ) = lane_def(b, u, v)? {
             let _ = known_word(words_of(s), op, ty, true, l, r)?
         }
-        block_constant(front_constant(mut w, mut g, s.offset[v]))
+        block_constant(front_constant(mut w, mut g, s.offset[v]), s.offset[v])
     } else {
         let ir.Binary(op: op, ty: ty, left: l, right: r, fail: fail, ..) = lane_def(b, u, v)? else {
             return None
@@ -123,6 +126,13 @@ fn block_index(
         let mut out = a
         out.first = front_word(mut w, mut g, op, a.first, d.first)
         out.last = front_word(mut w, mut g, op, a.last, d.last)
+        out.bias = if a.bias > LOOP_REACH || d.bias > LOOP_REACH {
+            PR_NONE
+        } else if op == ir.Add {
+            a.bias + d.bias
+        } else {
+            a.bias * d.bias
+        }
         if op == ir.Add {
             if a.by != PR_NONE && d.by != PR_NONE {
                 return None
@@ -231,7 +241,10 @@ fn block_access(
         let limit = front_word(mut w, mut g, ir.Add, last, width)
         let end = front_word(mut w, mut g, ir.Add, from, limit)
         front_less(mut w, mut g, from, end, mut p.safe)
+        let known = line.bias <= LOOP_REACH
         return Some(BlockAccess(
+            origin: if known { from } else { start },
+            bias: if known { line.bias * at.width } else { 0 },
             value: value,
             start: start,
             end: end,
@@ -568,37 +581,60 @@ fn block_float_lanes(
 ) {
     let pairs = columns / 2
     let mut bases: List[u64] = []
-    for x in p.reads {
-        list.push(mut bases, block_base(mut w, mut g, x, count))
+    let n = list.len(p.reads)
+    for i in 0u64 .. n {
+        let x = p.reads[i]
+        let mut base = PR_NONE
+        for j in 0u64 .. i {
+            if p.reads[j].origin == x.origin && p.reads[j].step == x.step {
+                base = bases[j]
+                break
+            }
+        }
+        if base == PR_NONE {
+            let step = front_constant(mut w, mut g, x.step)
+            let offset = front_word(mut w, mut g, ir.Mul, count, step)
+            base = front_word(mut w, mut g, ir.Add, x.origin, offset)
+        }
+        list.push(mut bases, base)
     }
     let dst = p.writes[0]
     let output = block_base(mut w, mut g, dst, count)
+    let mut results: List[LanePair] = []
     let mut shared: List[LanePair] = []
-    let n = list.len(p.reads)
+    list.fill(mut shared, n * pairs, LanePair(lo: value_of(0), hi: value_of(0)))
     for y in 0u64 .. rows {
-        let mut lanes: List[LanePair] = []
-        for i in 0u64 .. n {
-            let x = p.reads[i]
-            if y != 0 && x.row == 0 {
-                for j in 0u64 .. pairs {
-                    list.push(mut lanes, shared[i * pairs + j])
+        let mut lanes = clone(shared)
+        let mut seen: List[bool] = []
+        list.fill(mut seen, n, false)
+        for op in ops {
+            for i in [op.left, op.right] {
+                if i >= n || seen[i] || y != 0 && p.reads[i].row == 0 {
+                    continue
                 }
-            } else if x.column == 0 {
-                let v = fresh_read(mut w, bases[i], y * x.row, mut g.insts)
-                let copies = lane_splat(mut w, mut g, v)
-                list.fill(mut lanes, pairs, copies)
-            } else {
+                seen[i] = true
+                let x = p.reads[i]
+                let at = x.bias + y * x.row
+                let copies = if x.column == 0 {
+                    let v = fresh_read(mut w, bases[i], at, mut g.insts)
+                    lane_splat(mut w, mut g, v)
+                } else {
+                    LanePair(lo: value_of(0), hi: value_of(0))
+                }
                 for j in 0u64 .. pairs {
-                    let pair = lane_pair(mut w)
-                    lane_memory(mut w, mut g, bases[i], ir.narrow(y * x.row + 16 * j), pair, false)
-                    list.push(mut lanes, pair)
+                    let pair = if x.column == 0 {
+                        copies
+                    } else {
+                        let pair = lane_pair(mut w)
+                        lane_memory(mut w, mut g, bases[i], ir.narrow(at + 16 * j), pair, false)
+                        pair
+                    }
+                    lanes[i * pairs + j] = pair
+                    if x.row == 0 {
+                        shared[i * pairs + j] = pair
+                    }
                 }
             }
-        }
-        if y == 0 {
-            shared = clone(lanes)
-        }
-        for op in ops {
             for j in 0u64 .. pairs {
                 let a = lanes[op.left * pairs + j]
                 let d = lanes[op.right * pairs + j]
@@ -608,7 +644,15 @@ fn block_float_lanes(
         }
         for j in 0u64 .. pairs {
             let pair = lanes[list.len(lanes) - pairs + j]
-            lane_memory(mut w, mut g, output, ir.narrow(y * dst.row + 16 * j), pair, true)
+            list.push(mut results, pair)
+        }
+        if y + 1 == rows || list.len(results) + pairs > 8 {
+            let first = y + 1 - list.len(results) / pairs
+            for j in 0u64 .. list.len(results) {
+                let at = (first + j / pairs) * dst.row + 16 * (j % pairs)
+                lane_memory(mut w, mut g, output, ir.narrow(at), results[j], true)
+            }
+            list.clear(mut results)
         }
     }
 }
@@ -736,13 +780,13 @@ fn block_prefix(
     front_require(mut w, mut g, size, z.limit)
     let zero = front_constant(mut w, mut g, 0)
     let one = front_constant(mut w, mut g, 1)
-    let mut a = block_constant(zero)
+    let mut a = block_constant(zero, 0)
     a.step = 1
     a.last = front_word(mut w, mut g, ir.Sub, z.limit, one)
-    let mut d = block_constant(zero)
+    let mut d = block_constant(zero, 0)
     d.row = 1
     d.last = front_constant(mut w, mut g, y.trip - 1)
-    let mut h = block_constant(zero)
+    let mut h = block_constant(zero, 0)
     h.column = 1
     h.last = front_constant(mut w, mut g, x.trip - 1)
     let mut p = BlockRange(
