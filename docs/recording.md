@@ -892,6 +892,18 @@ At a moment it shows the last frame and, for each task of the unit, one state:
 It also shows each helper stream the unit spawned so far, and its outcome once the unit has taken it.
 A helper has its own stream and its own moments under its unit name.
 
+Use `hirsel debug find run.tape --failure --show --back` to see which tasks were waiting at each
+failure, starting at each unit's last failure. This replays once and walks the frames of each
+unit forward, reading the state as each match occurs. Drop `--back` for forward order. Use
+`--from root@40 --to root@80` to restrict the answers to an inclusive interval in one unit.
+For example, an operation issued before frame 40 can still be outstanding at frame 40.
+
+To follow a result across units, run `hirsel debug find run.tape --frame TAKE --show`.
+A line such as `producer helper end at root.1@2` means the verifier matched that take to the
+end of helper `root.1`. Run `hirsel debug show run.tape root.1@2` to see the helper there.
+A producer can lie outside the search interval. A task's local state alone supplies no
+link. See [debug commands](spec/cli-tools.md#debug-commands) for the recorded matches.
+
 It does not show source lines, stacks, bindings or the instructions between two frames. The rest of
 this section is the contract for the lanes that build those.
 

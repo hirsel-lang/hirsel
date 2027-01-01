@@ -11,6 +11,7 @@ pub type Debug: key =
     Show(Option[String])
     | Step(String, Motion, bool)
     | Find(Question, Option[String], Option[String])
+    | FindStates(Question, Option[String], Option[String], bool)
 
 type Doing: plain + key = Running | Ready | Parked
 
@@ -191,20 +192,50 @@ fn arrival_name(tag: u8) -> String {
     }
 }
 
-fn line(data: Bytes, index: Index, stream: u32, name: String) -> Result[Line, Fault] {
-    let mut refs: List[Bytes] = []
-    let frames = history_frames(data, index, stream, mut refs)?
+type Navigation {
+    id: String,
+    units: List[Named],
+    names: Map[u32, String],
+    blocks: Map[u32, List[Block]],
+    producers: Producers,
+}
+
+fn navigation(data: Bytes, ask: Debug) -> Result[Navigation, String] {
+    let index = read_index(data) ?=> fault_text
+    let mut retained = match ask {
+        Find(..) => Discard,
+        Show(..) | Step(..) | FindStates(..) => KeepProducers(map.new()),
+    }
+    let report = intact_index(data, index, mut retained)?
+    check_index(index) ?=> fault_text
+    let producers = match take retained {
+        KeepProducers(take rows) if verdict(report) == Consistent => take rows,
+        Discard | KeepFrames(..) | KeepRefs(..) | KeepProducers(..) => map.new(),
+    }
+    let units = named_units(index)
     let mut names: Map[u32, String] = map.new()
-    for row in named_units(index) {
+    for row in units {
         map.insert(mut names, row.unit.stream, clone(row.name))
     }
+    Ok(Navigation(
+        id: std.hex.encode(index.header.id),
+        units: take units,
+        names: take names,
+        blocks: block_groups(index),
+        producers: take producers,
+    ))
+}
+
+fn line(data: Bytes, nav: Navigation, stream: u32, name: String) -> Result[Line, Fault] {
+    let mut refs: List[Bytes] = []
+    let frames = grouped_frames(data, nav.blocks, stream, mut refs)?
     let mut children: List[String] = []
     let mut ordinals: List[u64] = []
     for f in frames {
         if f.tag == 3 && f.request[0] == 164 {
             let mut at = 1u64
             let child: u32 = int.narrow(varint(f.answer, mut at)?)
-            let Some(name) = map.get(names, child) else {
+            let Some(name) = map.get(nav.names, child) else {
                 return Error(Corrupt)
             }
             list.push(mut children, clone(name))
@@ -511,7 +542,7 @@ fn start() -> Walk {
 }
 
 // The state of a unit once it has consumed the frame at `at`.
-fn show(l: Line, id: String, at: u64, full: bool) -> Result[Shown, Fault] {
+fn show(l: Line, nav: Navigation, at: u64, full: bool) -> Result[Shown, Fault] {
     let mut w = start()
     let mut frame: Option[(String, String)] = None
     for i in 0u64 .. at + 1 - l.base {
@@ -520,16 +551,35 @@ fn show(l: Line, id: String, at: u64, full: bool) -> Result[Shown, Fault] {
             frame = Some(shown_frame(l, i, e, full))
         }
     }
+    Ok(state_at(l, nav, at, frame, w))
+}
+
+fn state_at(l: Line, nav: Navigation, at: u64, frame: Option[(String, String)], w: Walk) -> Shown {
     let here = place(l, at)
     let last = place(l, last_position(l))
     let mut text = "\(here) of \(last)\n"
-    let mut json = "{\"moment\":\"\(here)\",\"exact\":true,\"bound\":null,\"tape_id\":\"\(id)\",\"last\":\"\(last)\",\"frame\":"
+    let mut json = "{\"moment\":\"\(here)\",\"exact\":true,\"bound\":null,\"tape_id\":\"\(nav.id)\",\"last\":\"\(last)\",\"frame\":"
     if let Some((line, object)) = frame {
         string.push(mut text, "\(line)\n")
         string.push(mut json, object)
     } else {
         string.push(mut text, "ENTRY\n")
         string.push(mut json, "null")
+    }
+    let position = Position(stream: l.stream, frame: at)
+    if let Some((kind, source)) = map.get(nav.producers, position) {
+        let label = match kind {
+            FromSpawn => "spawn",
+            FromHelperEnd => "helper end",
+            FromSend => "send",
+            FromPublication => "publication",
+        }
+        let name = option.unwrap(map.get(nav.names, source.stream))
+        let target = "\(name)@\(source.frame)"
+        string.push(mut text, "producer \(label) at \(target)\n")
+        string.push(
+            mut json, ",\"producer\":{\"kind\":\(quoted(label)),\"moment\":\(quoted(target))}",
+        )
     }
     string.push(mut json, ",\"tasks\":[")
     let mut names: List[u64] = []
@@ -577,7 +627,7 @@ fn show(l: Line, id: String, at: u64, full: bool) -> Result[Shown, Fault] {
         string.push(mut text, "\n")
     }
     string.push(mut json, "]}")
-    Ok(Shown(text: take text, json: take json))
+    Shown(text: take text, json: take json)
 }
 
 // `UNIT@N`, `UNIT@N+0` or either after `TAPE-ID:`.
@@ -605,13 +655,13 @@ fn parse_moment(text: String, id: String) -> Result[(String, u64), String] {
     Ok((clone(unit), at))
 }
 
-fn unit_line(data: Bytes, index: Index, name: String) -> Result[Line, String] {
-    for row in named_units(index) {
+fn unit_line(data: Bytes, nav: Navigation, name: String) -> Result[Line, String] {
+    for row in nav.units {
         if row.name == name {
             if row.unit.flags != 2 {
                 return Error("unit \(name) is \(state_name(row.unit.flags))")
             }
-            let l = line(data, index, row.unit.stream, name) ?=> fault_text
+            let l = line(data, nav, row.unit.stream, name) ?=> fault_text
             return Ok(take l)
         }
     }
@@ -717,117 +767,158 @@ fn last_failure(l: Line) -> Result[u64, Fault] {
     Ok(at)
 }
 
-fn find(
-    data: Bytes,
-    index: Index,
-    question: Question,
-    lo: Option[(String, u64)],
-    hi: Option[(String, u64)],
-    full: bool,
-) -> Result[Option[Shown], String] {
-    let mut unit: Option[String] = None
-    for bound in [clone(lo), clone(hi)] {
-        if let Some((name, at)) = bound {
-            if unit != None && unit != Some(clone(name)) {
-                return Error("--from and --to name different units")
-            }
-            in_unit(unit_line(data, index, name)?, at)?
-            unit = Some(clone(name))
-        }
+type MatchView: plain + key = FrameOnly | WithState | BackWithState
+
+fn append_match(mut out: Shown, row: Shown) {
+    if out.text != "" {
+        string.push(mut out.json, ",")
     }
-    let mut text = ""
-    let mut json = "{\"exact\":true,\"bound\":null,\"matches\":["
-    let mut found = false
-    for row in named_units(index) {
-        if row.unit.flags != 2 || unit != None && unit != Some(clone(row.name)) {
+    string.push(mut out.text, row.text)
+    string.push(mut out.json, row.json)
+}
+
+fn find_in_unit(
+    l: Line,
+    nav: Navigation,
+    question: Question,
+    lo: u64,
+    hi: u64,
+    full: bool,
+    mode: MatchView,
+    mut out: Shown,
+) -> Result[(), String] {
+    let mut w = start()
+    let mut pending: List[Shown] = []
+    let mut used = string.byte_len(out.text) + string.byte_len(out.json)
+    for i in 0u64 .. hi + 1 - l.base {
+        let e = advance(l, i, mut w) ?=> fault_text
+        let at = l.base + i
+        if at < lo || !accepts(question, l, i, e) {
             continue
         }
-        let l = unit_line(data, index, row.name)?
-        let mut w = start()
-        for i in 0u64 .. list.len(l.frames) {
-            let e = advance(l, i, mut w) ?=> fault_text
-            let at = l.base + i
-            let mut within = true
-            if let Some((_, n)) = lo {
-                within = at >= n
+        let (line, object) = shown_frame(l, i, e, full)
+        let row = if mode == FrameOnly {
+            Shown(
+                text: "\(place(l, at)) \(line)\n",
+                json: "{\"moment\":\"\(place(l, at))\",\"frame\":\(object)}",
+            )
+        } else {
+            state_at(l, nav, at, Some((take line, take object)), w)
+        }
+        if out.text != "" || !list.is_empty(pending) {
+            used += 1
+        }
+        used += string.byte_len(row.text) + string.byte_len(row.json)
+        if used > MAX_DETAIL_BYTES {
+            return Error("the answers exceed 64 MiB; narrow them with --from and --to")
+        }
+        if mode == BackWithState {
+            list.push(mut pending, take row)
+        } else {
+            append_match(mut out, row)
+        }
+    }
+    while let Some(row) = list.pop(mut pending) {
+        append_match(mut out, row)
+    }
+    Ok(())
+}
+
+fn find(
+    data: Bytes,
+    nav: Navigation,
+    question: Question,
+    from: Option[String],
+    to: Option[String],
+    full: bool,
+    mode: MatchView,
+) -> Result[Option[Shown], String] {
+    if let Frames(what) = question {
+        if !known(what) {
+            return Error("unknown frame or operation \(what)")
+        }
+    }
+    let mut lo = 0u64
+    let mut hi: Option[u64] = None
+    let mut unit: Option[String] = None
+    if let Some(text) = from {
+        let (name, at) = parse_moment(text, nav.id)?
+        unit = Some(take name)
+        lo = at
+    }
+    if let Some(text) = to {
+        let (name, at) = parse_moment(text, nav.id)?
+        if let Some(first) = unit {
+            if first != name {
+                in_unit(unit_line(data, nav, first)?, lo)?
+                return Error("--from and --to name different units")
             }
-            if let Some((_, n)) = hi {
-                within = within && at <= n
-            }
-            if !within || !accepts(question, l, i, e) {
-                continue
-            }
-            if found {
-                string.push(mut json, ",")
-            }
-            found = true
-            let (line, object) = shown_frame(l, i, e, full)
-            string.push(mut text, "\(place(l, at)) \(line)\n")
-            string.push(mut json, "{\"moment\":\"\(place(l, at))\",\"frame\":\(object)}")
-            if string.byte_len(text) + string.byte_len(json) > MAX_DETAIL_BYTES {
-                return Error("the answers exceed 64 MiB; narrow them with --from and --to")
+        }
+        unit = Some(take name)
+        hi = Some(at)
+    }
+    let mut out = Shown(text: "", json: "{\"exact\":true,\"bound\":null,\"matches\":[")
+    if let Some(name) = unit {
+        let l = unit_line(data, nav, name)?
+        let end = option.unwrap_or(hi, last_position(l))
+        in_unit(l, lo)?
+        in_unit(l, end)?
+        find_in_unit(l, nav, question, lo, end, full, mode, mut out)?
+    } else {
+        for row in nav.units {
+            if row.unit.flags == 2 {
+                let l = line(data, nav, row.unit.stream, row.name) ?=> fault_text
+                find_in_unit(l, nav, question, 0, last_position(l), full, mode, mut out)?
             }
         }
     }
-    string.push(mut json, "]}")
-    Ok(
-        if found {
-            Some(Shown(text: take text, json: take json))
-        } else {
-            None
-        },
-    )
+    if out.text == "" {
+        return Ok(None)
+    }
+    string.push(mut out.json, "]}")
+    Ok(Some(take out))
 }
 
 // Answers one navigation of an undamaged tape. None means no moment answers it.
 pub fn offline_debug(data: Bytes, ask: Debug, full: bool) -> Result[Option[Shown], String] {
-    intact(data)?
-    let index = scan(data) ?=> fault_text
-    let id = std.hex.encode(header(index).id)
+    let nav = navigation(data, ask)?
     match ask {
         Show(moment) => {
             let mut unit = "root"
             let mut asked: Option[u64] = None
             if let Some(text) = moment {
-                let (name, at) = parse_moment(text, id)?
+                let (name, at) = parse_moment(text, nav.id)?
                 unit = take name
                 asked = Some(at)
             }
-            let l = unit_line(data, index, unit)?
+            let l = unit_line(data, nav, unit)?
             let at = match asked {
                 Some(n) => n,
                 None => last_failure(l) ?=> fault_text,
             }
             in_unit(l, at)?
-            let shown = show(l, id, at, full) ?=> fault_text
+            let shown = show(l, nav, at, full) ?=> fault_text
             Ok(Some(take shown))
         },
         Step(moment, motion, back) => {
-            let (unit, at) = parse_moment(moment, id)?
-            let l = unit_line(data, index, unit)?
+            let (unit, at) = parse_moment(moment, nav.id)?
+            let l = unit_line(data, nav, unit)?
             in_unit(l, at)?
             let next = destination(l, at, motion, back) ?=> fault_text
             let Some(to) = next else {
                 return Ok(None)
             }
-            let shown = show(l, id, to, full) ?=> fault_text
+            let shown = show(l, nav, to, full) ?=> fault_text
             Ok(Some(take shown))
         },
-        Find(question, from, to) => {
-            if let Frames(what) = question {
-                if !known(what) {
-                    return Error("unknown frame or operation \(what)")
-                }
+        Find(question, from, to) => find(data, nav, question, from, to, full, FrameOnly),
+        FindStates(question, from, to, back) => {
+            let mode = if back {
+                BackWithState
+            } else {
+                WithState
             }
-            let mut lo: Option[(String, u64)] = None
-            let mut hi: Option[(String, u64)] = None
-            if let Some(text) = from {
-                lo = Some(parse_moment(text, id)?)
-            }
-            if let Some(text) = to {
-                hi = Some(parse_moment(text, id)?)
-            }
-            find(data, index, question, lo, hi, full)
+            find(data, nav, question, from, to, full, mode)
         },
     }
 }

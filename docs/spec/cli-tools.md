@@ -428,7 +428,26 @@ they mean there. No form attaches to a process, assigns a value or issues a prov
 |---|---|
 | `hirsel debug show TAPE [MOMENT]` | Shows the frame at `MOMENT`, the state of each task of its unit after it and the unit's helpers so far. Without `MOMENT` it shows the last failure of `root`, or the end of `root` when nothing failed. |
 | `hirsel debug step TAPE MOMENT in\|over\|continue [--back]` | Moves from `MOMENT` and shows where it lands. `in` moves to the next frame of the unit, `over` to the next frame of the same task, `continue` to the next failure or the end of the unit. `--back` reverses each. |
-| `hirsel debug find TAPE (--failure \| --frame OP) [--from MOMENT] [--to MOMENT]` | Lists every moment that answers, in unit order. `OP` is a frame kind, an operation name or an operation code. `--from` and `--to` are inclusive, restrict the search to their unit and must name the same one. |
+| `hirsel debug find TAPE (--failure \| --frame OP) [--from MOMENT] [--to MOMENT] [--show [--back]]` | Lists every moment that answers, in unit order. `OP` is a frame kind, an operation name or an operation code. `--from` and `--to` are inclusive, restrict the search to their unit and must name the same one. |
+
+`find --show` gives the full `show` answer at each match in one replay. With `--json` each
+entry of `matches` is the corresponding `show` object. `--back` with `--show` lists those
+answers last to first within each unit. Unit order and the meaning of the bounds stay the same.
+
+`show`, `step` and `find --show` also name the producer of a frame when the verifier
+matched one in a consistent recording. In JSON, the optional `producer` object has
+`kind` and `moment`. That moment can belong to another unit of the same tape.
+
+| Frame shown | Producer kind | Target |
+|---|---|---|
+| Helper entry | `spawn` | Its parent's spawn operation |
+| Take of a helper result or failure | `helper end` | That helper's final frame |
+| Take of a connection item | `send` | The accepted send, matched by sender, receiver, connection and sequence |
+| Read of a posted version after version 1 | `publication` | The publication of that register and version |
+
+Other frames, including initial versions, have no `producer` field. An incomplete
+verification supplies no links. A link identifies a recorded operation. It does not give a
+total order across units or explain why a task chose a value.
 
 Each form also takes `[--state DIR] [--entry DEFINITION] [--include-credentials] [--json]`.
 
@@ -440,7 +459,8 @@ of the program.
 Recorded bytes are printed as their length and xxh3-64 digest. Error tags, failure kinds, exit
 statuses, operations and lengths are printed as they are. `--include-credentials` prints the
 recorded bytes in hexadecimal instead. With `--json`, `show` and `step` print one object with
-`moment`, `exact`, `bound`, `tape_id`, `last`, `frame`, `tasks` and `helpers`; `find` prints
+`moment`, `exact`, `bound`, `tape_id`, `last`, `frame`, `tasks`, `helpers` and the optional `producer`.
+`find` prints
 `exact`, `bound` and `matches`. `exact` is true and `bound` null, because the replay was sealed.
 
 | Exit status | Meaning |
