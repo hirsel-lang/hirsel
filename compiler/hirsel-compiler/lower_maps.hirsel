@@ -747,13 +747,17 @@ fn map_passed(
     join: u64,
 ) -> Option[u64] {
     let mut id: u64 = int.widen(edge.id)
+    let mut aliases: List[(u64, u64)] = []
     for t in path {
         let row = b.edges[id]
         if t == join {
             if row.args.len != 1 {
                 return None
             }
-            return Some(ir.value_name(b.pool[int.widen(row.args.start)]))
+            return Some(word_before(aliases, block_arg(b, id, 0)))
+        }
+        for i in 0u64 .. int.widen(row.args.len) {
+            ir.push(mut aliases, (ir.value_name(ir.param(b, t, i)), block_arg(b, id, i)))
         }
         id = sure_edge(b, u, settled, t)?
     }
@@ -784,6 +788,90 @@ fn map_join(
     None
 }
 
+fn map_pixel(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    width: u64,
+    arms: (u64, u64, u64),
+) -> Option[(ir.BinaryOp, u64, u64)] {
+    let (test, yes, no) = arms
+    let (cmp, ty, x, y, float) = lane_comparison(b, s, u, test)?
+    if float || width > 2 {
+        return None
+    }
+    let limit = PK_ONES >> (64 - width * 8)
+    let words = words_of(s)
+    if !rw_signed(ty) && rw_width(ty) == 8 * width && cmp == ir.Gt && word_is(words, yes, limit) {
+        let ir.Binary(
+            op: ir.Sub,
+            left: max,
+            right: a,
+            fail: None,
+            ty: sub,
+            ..,
+        ) = lane_def(b, u, y)? else {
+            return None
+        }
+        let ir.Binary(
+            op: ir.Add,
+            left: l,
+            right: r,
+            fail: None,
+            ty: add,
+            ..,
+        ) = lane_def(b, u, no)? else {
+            return None
+        }
+        if !word_is(words, ir.value_name(max), limit)
+            || rw_width(sub) < 8 * width
+            || rw_width(add) < 8 * width {
+            return None
+        }
+        if a == l && ir.value_name(r) == x || a == r && ir.value_name(l) == x {
+            return Some((ir.Add, x, ir.value_name(a)))
+        }
+    }
+    if !rw_signed(ty)
+        || rw_width(ty) <= 8 * width
+        || !word_is(words, y, 0)
+        || cmp == ir.Eq
+        || cmp == ir.Ne {
+        return None
+    }
+    let (neg, pos) = if cmp == ir.Lt || cmp == ir.Le {
+        (yes, no)
+    } else {
+        (no, yes)
+    }
+    if pos != x {
+        return None
+    }
+    let ir.Binary(op: ir.Sub, left: zero, right: val, ty: minus, ..) = lane_def(b, u, neg)? else {
+        return None
+    }
+    let ir.Binary(op: ir.Sub, left: l, right: r, ty: diff, ..) = lane_def(b, u, x)? else {
+        return None
+    }
+    if !word_is(words, ir.value_name(zero), 0)
+        || ir.value_name(val) != x
+        || rw_width(diff) <= width * 8
+        || !rw_signed(diff) && rw_width(diff) < rw_width(ty)
+        || rw_width(minus) < width * 8 {
+        return None
+    }
+    for v in [l, r] {
+        let ir.Read(address: address, ..) = lane_def(b, u, ir.value_name(v))? else {
+            return None
+        }
+        let at = held_at(b, s, address)?
+        if at.width != width || at.signed {
+            return None
+        }
+    }
+    Some((ir.Sub, ir.value_name(l), ir.value_name(r)))
+}
+
 fn map_choice(
     b: ir.Body,
     s: Sums,
@@ -797,6 +885,21 @@ fn map_choice(
     mut nodes: List[LaneNode],
 ) -> Option[LaneMade] {
     let (test, x, y) = arms
+    if !float {
+        if let Some((op, a, d)) = map_pixel(b, s, u, width, arms) {
+            let l = lane_tree(b, s, u, c, g, width, false, a, depth - 1, mut nodes)?
+            let r = lane_tree(b, s, u, c, g, width, false, d, depth - 1, mut nodes)?
+            if op == ir.Add {
+                return Some(SaturatedLane(op, l, r, false))
+            }
+            let at = list.len(nodes)
+            for (p, q) in [(l, r), (r, l)] {
+                ir.push(mut nodes, LaneNode(value: PR_NONE, made: SaturatedLane(op, p, q, false)))
+            }
+            let math = IntegerMap(op: ir.BitOr, ty: fold_kind(width, false))
+            return Some(LaneMath(math: math, left: at, right: at + 1, checked: false))
+        }
+    }
     let mask = map_predicate(b, s, u, c, g, width, test, depth, mut nodes)?
     let left = lane_tree(b, s, u, c, g, width, float, x, depth - 1, mut nodes)?
     let right = lane_tree(b, s, u, c, g, width, float, y, depth - 1, mut nodes)?
@@ -852,12 +955,27 @@ fn map_limit(b: ir.Body, s: Sums, u: Turned, v: u64, width: u64) -> Option[(Lane
     if width == 8 || !machine.inline_select(b, k) {
         return None
     }
-    let (test, _, _, _) = select_picked(b, k)
-    let ir.Compare(ty: ty, ..) = lane_def(b, u, ir.value_name(test))? else {
+    let (test, yes, no, _) = select_picked(b, k)
+    let ir.Compare(
+        op: cmp,
+        ty: ty,
+        left: l,
+        right: r,
+        ..,
+    ) = lane_def(b, u, ir.value_name(test))? else {
         return None
     }
     if rw_width(ty) != width * 8 {
         return None
+    }
+    if cmp != ir.Eq && cmp != ir.Ne && (yes == l && no == r || yes == r && no == l) {
+        let below = cmp == ir.Lt || cmp == ir.Le
+        let op = if below == (yes == l) {
+            ir.Min
+        } else {
+            ir.Max
+        }
+        return Some((IntegerMap(op: op, ty: ty), ir.value_name(l), ir.value_name(r)))
     }
     let (x, next, upper, limit, word) = width_limit(b, s, u, v, ty)?
     if x != next {
@@ -1027,14 +1145,21 @@ fn lane_saturate(
     mut g: Front,
     op: ir.BinaryOp,
     width: u64,
+    signed: bool,
     a: LanePair,
     d: LanePair,
 ) -> LanePair {
     if width < 4 {
         let prefix = if op == ir.Add {
-            "sadds"
-        } else {
+            if signed {
+                "sadds"
+            } else {
+                "uadds"
+            }
+        } else if signed {
             "ssubs"
+        } else {
+            "usubs"
         }
         let suffix = if width == 1 {
             "_i8"
