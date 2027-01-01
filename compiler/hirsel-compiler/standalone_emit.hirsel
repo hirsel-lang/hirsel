@@ -404,9 +404,6 @@ fn write_unwind(
     Ok((data_range, hdr_range))
 }
 
-// perf turns every sample in an image into an address through the gap between the address and the
-// file offset of the section named `.text`. The gap of the shell's code can differ from that of
-// `.text.hirsel`, so the shell's section has another name.
 const SHELL_TEXT: String = ".text.shell"
 
 fn add_string(mut table: Bytes, s: String) -> Result[u32, Fault] {
@@ -838,20 +835,38 @@ fn fill_shell(
     } else {
         page
     }
-    let Some(after_ph) = int.checked_add(start, table_len) else {
+    // perf applies a single file-to-PC translation to all executable mappings.
+    // Keep the pinned shell in place and use its translation for the PHDR and code.
+    let entry_sec = elf.sections[elf.entry_index]
+    let common = order.min(entry_sec.address, entry_sec.offset)
+    let Some(rx) = int.checked_add(start, entry_sec.address - common) else {
         return Error(GeometryOverflow)
     }
-    let Some(t) = page_ceil(after_ph, text_page_align) else {
+    let Some(phoff) = int.checked_add(start, entry_sec.offset - common) else {
+        return Error(GeometryOverflow)
+    }
+    let Some(after_ph) = int.checked_add(rx, table_len) else {
+        return Error(GeometryOverflow)
+    }
+    let Some(text_addr) = page_ceil(after_ph, text_page_align) else {
+        return Error(GeometryOverflow)
+    }
+    let Some(t) = int.checked_add(phoff, text_addr - rx) else {
         return Error(GeometryOverflow)
     }
     let Some(text_end) = int.checked_add(t, text_len) else {
         return Error(GeometryOverflow)
     }
-    if text_end >= reach {
+    let Some(rx_end) = int.checked_add(text_addr, text_len) else {
         return Error(GeometryOverflow)
     }
-    let entry_sec = elf.sections[elf.entry_index]
-    let Some(jump_delta) = signed_diff(t + entry_offset, entry_sec.address) else {
+    if rx_end >= reach {
+        return Error(GeometryOverflow)
+    }
+    if text_end > pin.output_limit {
+        return Error(OutputLimit)
+    }
+    let Some(jump_delta) = signed_diff(text_addr + entry_offset, entry_sec.address) else {
         return Error(EntryRange)
     }
     let jump = encode_entry_jump(arch, jump_delta)?
@@ -915,7 +930,7 @@ fn fill_shell(
         watch_pages(mut edits, old_image, entry_sec.offset, list.len(jump))
         watch_pages(mut edits, old_image, elf.rela_at, 8)
         watch_pages(mut edits, old_image, elf.rela_size_at, 8)
-        watch_pages(mut edits, old_image, start, table_len)
+        watch_pages(mut edits, old_image, phoff, table_len)
         watch_pages(mut edits, old_image, data_file, import_bytes)
         for fix in prog.code_fixups {
             match fix {
@@ -986,7 +1001,7 @@ fn fill_shell(
                 let Some(target_addr) = member.offset_by(d + off, addend) else {
                     return Error(FixupOutOfRange(index: i))
                 }
-                let Some(diff) = signed_diff(target_addr, t + site) else {
+                let Some(diff) = signed_diff(target_addr, text_addr + site) else {
                     return Error(FixupOutOfRange(index: i))
                 }
                 let Some(narrow): Option[i32] = int.try_narrow(diff) else {
@@ -998,10 +1013,10 @@ fn fill_shell(
                 if arch != X86_64Linux || site + 4 > text_len || off > text_len {
                     return Error(FixupOutOfRange(index: i))
                 }
-                let Some(target_addr) = member.offset_by(t + off, addend) else {
+                let Some(target_addr) = member.offset_by(text_addr + off, addend) else {
                     return Error(FixupOutOfRange(index: i))
                 }
-                let Some(diff) = signed_diff(target_addr, t + site) else {
+                let Some(diff) = signed_diff(target_addr, text_addr + site) else {
                     return Error(FixupOutOfRange(index: i))
                 }
                 let Some(narrow): Option[i32] = int.try_narrow(diff) else {
@@ -1051,10 +1066,12 @@ fn fill_shell(
                 }
                 let Ok(
                     page_word,
-                ) = aarch64.patch(aarch64.Page21, 0x90000010, t + site, d + off) else {
+                ) = aarch64.patch(aarch64.Page21, 0x90000010, text_addr + site, d + off) else {
                     return Error(FixupOutOfRange(index: i))
                 }
-                let Ok(lo_word) = aarch64.patch(aarch64.Low12, low, t + site + 4, d + off) else {
+                let Ok(
+                    lo_word,
+                ) = aarch64.patch(aarch64.Low12, low, text_addr + site + 4, d + off) else {
                     return Error(FixupOutOfRange(index: i))
                 }
                 set_u32_le(mut out, t + site, page_word)
@@ -1066,7 +1083,12 @@ fn fill_shell(
                 }
                 let Ok(
                     patched,
-                ) = aarch64.patch(aarch64.Page21, u32_le(out, t + site), t + site, d + off) else {
+                ) = aarch64.patch(
+                    aarch64.Page21,
+                    u32_le(out, t + site),
+                    text_addr + site,
+                    d + off,
+                ) else {
                     return Error(FixupOutOfRange(index: i))
                 }
                 set_u32_le(mut out, t + site, patched)
@@ -1077,14 +1099,19 @@ fn fill_shell(
                 }
                 let Ok(
                     patched,
-                ) = aarch64.patch(aarch64.Low12, u32_le(out, t + site), t + site, d + off) else {
+                ) = aarch64.patch(
+                    aarch64.Low12,
+                    u32_le(out, t + site),
+                    text_addr + site,
+                    d + off,
+                ) else {
                     return Error(FixupOutOfRange(index: i))
                 }
                 set_u32_le(mut out, t + site, patched)
             }
             Aarch64Field(site: site, target: target, addend: addend) => {
                 let (base, off, limit) = match target {
-                    AtText(off) => (t, off, text_len),
+                    AtText(off) => (text_addr, off, text_len),
                     AtData(off) => (d, off, data_len),
                 }
                 if arch != Aarch64Linux || site + 4 > text_len || off > limit {
@@ -1094,7 +1121,9 @@ fn fill_shell(
                     return Error(FixupOutOfRange(index: i))
                 }
                 let word = u32_le(out, t + site)
-                let Ok(patched) = aarch64.patch(aarch64.fix_of(word), word, t + site, to) else {
+                let Ok(
+                    patched,
+                ) = aarch64.patch(aarch64.fix_of(word), word, text_addr + site, to) else {
                     return Error(FixupOutOfRange(index: i))
                 }
                 set_u32_le(mut out, t + site, patched)
@@ -1125,7 +1154,7 @@ fn fill_shell(
                 if off >= text_len {
                     return Error(RelocInvalid(index: i))
                 }
-                (site, t + off)
+                (site, text_addr + off)
             }
             RelPc32(site: site, target: target, ..) => {
                 let addr = match target {
@@ -1133,7 +1162,7 @@ fn fill_shell(
                         if off > text_len {
                             return Error(RelocInvalid(index: i))
                         }
-                        t + off
+                        text_addr + off
                     }
                     AtData(off) => {
                         if off > data_len {
@@ -1204,7 +1233,9 @@ fn fill_shell(
     let mut debug_end = text_end
     let mut places: List[(u64, u64)] = []
     let debug_spans = match view debug {
-        Some(d) => put_dwarf(mut out, mut edits, mut debug_end, d, moved_units, t, mut places),
+        Some(
+            d,
+        ) => put_dwarf(mut out, mut edits, mut debug_end, d, moved_units, text_addr, mut places),
         None => [],
     }
     let mut tail: Bytes = []
@@ -1212,7 +1243,7 @@ fn fill_shell(
     let mut unwind_data: Option[ByteRange] = None
     let mut unwind_hdr: Option[ByteRange] = None
     let mut checked: Option[WrittenFrames] = None
-    let Some(ro_start) = page_ceil(debug_end, page) else {
+    let Some(ro_start) = page_ceil(order.max(debug_end, rx_end), page) else {
         return Error(GeometryOverflow)
     }
     let mut base = ro_start
@@ -1261,7 +1292,7 @@ fn fill_shell(
         ) = if let Some(
             kept,
         ) = prior && kept.exact
-            && kept.text == t
+            && kept.text == text_addr
             && kept.data.start == base + list.len(tail)
             && option.is_some(pages)
             && kept.header.start + kept.header.len <= list.len(out) {
@@ -1279,7 +1310,7 @@ fn fill_shell(
                 shell_bytes,
                 mut tail,
                 base,
-                t,
+                text_addr,
                 text_len,
                 prog.unwind,
                 prior,
@@ -1288,7 +1319,7 @@ fn fill_shell(
         }
         if option.is_some(prior) {
             checked = Some(WrittenFrames(
-                text: t,
+                text: text_addr,
                 text_len: text_len,
                 data: ud,
                 header: uh,
@@ -1320,9 +1351,9 @@ fn fill_shell(
     for i in 0u64 .. list.len(programs) {
         let mut p = programs[i]
         if p.kind == PT_PHDR {
-            p.offset = start
-            p.address = start
-            p.physical = start
+            p.offset = phoff
+            p.address = rx
+            p.physical = rx
             p.file_size = table_len
             p.memory_size = table_len
             programs[i] = p
@@ -1366,11 +1397,11 @@ fn fill_shell(
         ProgramHeader(
             kind: PT_LOAD,
             flags: PF_R | PF_X,
-            offset: start,
-            address: start,
-            physical: start,
-            file_size: text_end - start,
-            memory_size: text_end - start,
+            offset: phoff,
+            address: rx,
+            physical: rx,
+            file_size: text_end - phoff,
+            memory_size: text_end - phoff,
             align: page,
         ),
     )
@@ -1388,7 +1419,7 @@ fn fill_shell(
         ),
     )
     for i in 0u64 .. list.len(programs) {
-        ph_write(mut out, start + i * PHENT, programs[i])
+        ph_write(mut out, phoff + i * PHENT, programs[i])
     }
 
     let mut sections = ir.dup(elf.sections)
@@ -1472,7 +1503,7 @@ fn fill_shell(
             name: rx_name,
             kind: SHT_PROGBITS,
             flags: SHF_ALLOC | SHF_EXECINSTR,
-            address: t,
+            address: text_addr,
             offset: t,
             size: text_len,
             link: 0,
@@ -1561,12 +1592,12 @@ fn fill_shell(
             return Error(GeometryOverflow)
         }
         let symbols = if elf.strtab_index == elf.shstrndx {
-            function_symbols(elf, shell_bytes, functions, t, code, mut shstr)?
+            function_symbols(elf, shell_bytes, functions, text_addr, code, mut shstr)?
         } else {
             let mut strings = sections[elf.strtab_index]
             let mut names = ir
                 .dup(ir.slice_list(shell_bytes, strings.offset, strings.offset + strings.size))
-            let symbols = function_symbols(elf, shell_bytes, functions, t, code, mut names)?
+            let symbols = function_symbols(elf, shell_bytes, functions, text_addr, code, mut names)?
             strings.offset = base + list.len(tail)
             strings.size = list.len(names)
             sections[elf.strtab_index] = strings
@@ -1592,7 +1623,7 @@ fn fill_shell(
         h.size = list.len(frames)
         h.align = 8
         ir.push(mut sections, h)
-        ir.put_bytes(mut tail, placed_frames(frames, t)?)
+        ir.put_bytes(mut tail, placed_frames(frames, text_addr)?)
     }
 
     let shstr_at = base + list.len(tail)
@@ -1618,7 +1649,7 @@ fn fill_shell(
     let Some(shnum16): Option[u16] = int.try_narrow(list.len(sections)) else {
         return Error(GeometryOverflow)
     }
-    set_u64_le(mut out, 32, start)
+    set_u64_le(mut out, 32, phoff)
     set_u64_le(mut out, 40, shoff_new)
     set_u16_le(mut out, 56, phnum16)
     set_u16_le(mut out, 60, shnum16)
@@ -1652,7 +1683,7 @@ fn fill_shell(
     }
     let placed = PlacedSections(
         originals: take originals,
-        text: native.Region(off: t, len: text_len, vaddr: t),
+        text: native.Region(off: t, len: text_len, vaddr: text_addr),
         data: native.Region(off: data_file, len: prefix_data, vaddr: d),
         spans: take spans,
     )
@@ -1804,12 +1835,22 @@ fn verify_image(
     if added_ph > int.widen(APPENDED_LOADS) {
         return Error(VerifyProgramHeader(index: phnum))
     }
+    let entry = elf.sections[elf.entry_index]
+    let Some(bias) = signed_diff(entry.address, entry.offset) else {
+        return Error(GeometryOverflow)
+    }
     let mut programs: List[ProgramHeader] = list.with_capacity(phnum)
     for i in 0u64 .. phnum {
         let Some(at) = int.checked_add(phoff, i * PHENT) else {
             return Error(VerifyTruncated)
         }
-        ir.push(mut programs, ph_read(filled, at, VerifyTruncated)?)
+        let p = ph_read(filled, at, VerifyTruncated)?
+        if p.kind == PT_LOAD
+            && p.flags & PF_X != 0
+            && signed_diff(p.address, p.offset) != Some(bias) {
+            return Error(VerifyProgramHeader(index: i))
+        }
+        ir.push(mut programs, p)
     }
     let mut appended: List[ProgramHeader] = list.with_capacity(added_ph)
     let mut loads_end = list.len(shell_bytes)
@@ -2182,7 +2223,11 @@ fn verify_image(
             let Some(at) = int.checked_add(shoff, i * SHENT) else {
                 return Error(VerifyTruncated)
             }
-            ir.push(mut new_secs, sh_read(filled, at, VerifyTruncated)?)
+            let h = sh_read(filled, at, VerifyTruncated)?
+            if h.flags & SHF_EXECINSTR != 0 && signed_diff(h.address, h.offset) != Some(bias) {
+                return Error(VerifySection(index: i))
+            }
+            ir.push(mut new_secs, h)
         }
         ir.push(mut metadata, ByteRange(start: shoff, len: shnum * SHENT))
         let mut described = 0u64
