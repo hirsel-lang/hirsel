@@ -480,6 +480,83 @@ fn inline_scoped_record_reads_keep_their_checked_failures() {
     }
 }
 
+// The last turn can lend an empty string. Reading it still fails at the reader's index.
+@test
+fn scoped_string_readers_consume_each_borrow_at_the_call() {
+    let source =
+        #|scoped type Row { text: View[String], tag: u64 }
+        #|fn read(xs: Bytes) -> u64 { list.len(xs) + int.widen(xs[0]) }
+        #|fn score(row: Row) -> u64 { BACK row.tag + read(string.as_bytes(row.text)) }
+        #|fn probe(last: u64) -> u64 {
+        #|    let s = "ABC"
+        #|    let mut total = 0u64
+        #|    for i in 0u64 .. 3 {
+        #|        let end = if i == 2 { last } else { i + 1 }
+        #|        let row = Row(text: view string.slice(s, i, end), tag: i)
+        #|        total = total * 100 + score(row)
+        #|    }
+        #|    total
+        #|}
+        #|fn main() -> u64 { probe(3) }
+        #|
+    for back in ["", "return "] {
+        let (m, c, bodies) = wf_lower(swap(source, "BACK ", back))
+        let score = wf_fn_index(m, "score")
+        assert(check.inline_shape(m, c, score, true) == None)
+        assert((check.inlined(m, c, score) == Some(true)) == string.is_empty(back))
+        assert((choice_calls(m, bodies, "probe", "score") == 0) == string.is_empty(back))
+        let ran = rn_start(c, bodies)
+        assert(ran.result == Some([666870]) && ran.leaked == 0)
+        let mut vm = rn_vm()
+        rn_statics(mut vm, c)
+        assert(rn_body(mut vm, bodies, wf_fn_index(m, "probe"), [2]) == None)
+        assert(vm.status == int.widen(direct.cause_code(ir.Bounds)) && map.is_empty(vm.live))
+    }
+
+    // A named projection, mutable owner, extra argument or borrowed result still stays out of line.
+    for helper in [
+        "fn f(r: Row) -> u64 { let xs = string.as_bytes(r.text); read(xs) }",
+        "fn f(mut r: Row) -> u64 { r.tag += 1; read(string.as_bytes(r.text)) }",
+        "fn f(r: Row) -> u64 { pair(string.as_bytes(r.text), r.tag) }",
+        "fn f(r: Row) -> u64 { list.len(relay(string.as_bytes(r.text))) }",
+    ] {
+        let (
+            m,
+            c,
+        ) = wf_check(
+            "scoped type Row { text: View[String], tag: u64 }\nfn read(xs: Bytes) -> u64 { list.len(xs) }\nfn pair(xs: Bytes, i: u64) -> u64 { i + list.len(xs) }\nfn relay(xs: Bytes) -> View[Bytes] in xs { view xs }\n\(helper)\nfn main() -> u64 { 0 }\n",
+        )
+        assert(check.inlined(m, c, wf_fn_index(m, "f")) == None, helper)
+    }
+
+    // A wide reader with more than one caller still has to call its byte consumer.
+    // The top-level loop passes the same home to both calls.
+    let wide =
+        #|scoped type Entry { text: View[String], a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64 }
+        #|fn read(xs: Bytes) -> u64 { return list.len(xs) + int.widen(xs[0]) }
+        #|fn score(x: Entry) -> u64 {
+        #|    let sum = x.a + x.b + x.c + x.d + x.e + x.f + x.g
+        #|    let bits = x.a ^ x.b ^ x.c ^ x.d ^ x.e ^ x.f ^ x.g
+        #|    sum + bits + read(string.as_bytes(x.text)) + read(string.as_bytes(x.text))
+        #|}
+        #|fn other(x: Entry) -> u64 { return score(x) }
+        #|fn main() -> u64 {
+        #|    let s = "A"
+        #|    let mut total = 0u64
+        #|    for i in 0u64 .. 2 {
+        #|        let x = Entry(text: view s, a: i, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0)
+        #|        total += score(x) + other(x)
+        #|    }
+        #|    total
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(wide)
+    assert(check.inlined(m, c, wf_fn_index(m, "score")) != None)
+    assert(choice_calls(m, bodies, "main", "score") == 1)
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([532]) && ran.leaked == 0)
+}
+
 // The owner of a scoped record rewrites its view for the next record it holds there, so a body that
 // keeps the view, hands it on, overwrites the record or its view/owned fields, or forwards `mut c`
 // to a non-inlined or indirect call stays a call.
@@ -995,4 +1072,112 @@ fn inline_tagged_results_keep_only_the_selected_fields_at_each_use() {
     assert(choice_calls(m, bodies, "accepted", "pixel") == 0)
     let ran = rn_start(c, bodies)
     assert(ran.result == Some([19680u64]) && ran.leaked == 0)
+}
+
+@test
+fn inline_while_let_consumers_keep_the_cursor_exit_and_error_arms() {
+    let source =
+        #|fn next(xs: Bytes, mut at: u64) -> Result[Option[u64], u64] {
+        #|    if at == list.len(xs) { return Ok(None) }
+        #|    let v = xs[at]
+        #|    at += 1
+        #|    if v == 255 { return Error(at) }
+        #|    Ok(Some(int.widen(v)))
+        #|}
+        #|fn scan(xs: Bytes) -> Result[(u64, u64, u64, u64, u64), u64] {
+        #|    let mut at = 0u64
+        #|    let mut sum = 0u64
+        #|    let mut count = 0u64
+        #|    while let Some(v) = next(xs, mut at)? {
+        #|        if v == 0 { continue }
+        #|        if v == 254 { break }
+        #|        sum += v
+        #|        count += 1
+        #|    }
+        #|    Ok((at, count, sum, list.len(xs), 17))
+        #|}
+        #|fn probe(k: u64) -> u64 {
+        #|    let xs: Bytes = match k {
+        #|        0 => [],
+        #|        1 => [1, 0, 3],
+        #|        2 => [2, 254, 255],
+        #|        _ => [4, 255],
+        #|    }
+        #|    let mut n = 0u64
+        #|    for _ in 0u64 .. 2 {
+        #|        for _ in 0u64 .. 3 {
+        #|            n += match scan(xs) {
+        #|                Ok(v) => v.0 * 100 + v.1 * 10 + v.2,
+        #|                Error(at) => 1000 + at,
+        #|            }
+        #|        }
+        #|    }
+        #|    n
+        #|}
+        #|fn bounded(n: Option[u64]) {
+        #|    while let Some(_) = n limit 2 { break }
+        #|}
+        #|fn ordinary() { loop { break } }
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    let id = wf_fn_index(m, "scan")
+    let Some((_, _, looped)) = check.inline_shape(m, c, id, false) else {
+        fail("the while let walk was refused")
+    }
+    assert(looped && check.inline_shape(m, c, id, true) == None)
+    for name in ["bounded", "ordinary"] {
+        assert(check.inlined(m, c, wf_fn_index(m, name)) == None)
+    }
+    assert(choice_calls(m, bodies, "probe", "scan") == 0)
+    let probe = wf_fn_index(m, "probe")
+    for (arg, want) in [(0u64, 0u64), (1u64, 324u64), (2u64, 212u64), (3u64, 1002u64)] {
+        let (got, _, _, live, _) = left_behind(bodies, probe, [arg], RN_NONE)
+        assert(got == Some([6 * want]) && live == 0)
+    }
+}
+
+@test
+fn decimal_word_wrappers_inline_with_their_failure_edges_and_steps() {
+    let source =
+        #|fn split64(x: f64) -> (u64, i64) noalloc {
+        #|    BACK core_ryu.shortest64(float.to_bits64(x))
+        #|}
+        #|fn split32(x: f32) -> (u64, i64) noalloc {
+        #|    core_ryu.shortest32(float.to_bits32(x))
+        #|}
+        #|fn digit(n: u64, scale: u64, recip: u64) -> u64 noalloc {
+        #|    core_ryu.decimal_quotient(n, scale, recip)
+        #|}
+        #|fn shift(mut d: core_decimal.Decimal, k: u64) noalloc {
+        #|    core_decimal.shift_left(mut d, k)
+        #|}
+        #|fn fixed(mut s: String, x: f64) { core_decimal.push_fixed64(mut s, x, 2) }
+        #|fn probe(i: u64) -> u64 {
+        #|    let a = split64(float.from_bits64(i))
+        #|    let b = split32(float.from_bits32(int.truncate(i)))
+        #|    if a == (5u64, -324i64) && b == (1u64, -45i64) { 42 } else { 0 }
+        #|}
+        #|
+    stands_as_its_call_would(source, "split64", 42)
+    let (m, c, bodies) = wf_lower(swap(source, "BACK ", ""))
+    let body = view bodies[wf_fn_index(m, "probe")]
+    for name in ["split64", "split32", "digit"] {
+        let id = wf_fn_index(m, name)
+        assert(check.inlined(m, c, id) == Some(true), name)
+        assert(check.inline_shape(m, c, id, true) == None, name)
+    }
+    for name in ["shift", "fixed"] {
+        assert(check.inlined(m, c, wf_fn_index(m, name)) == None, name)
+    }
+    assert(direct_call_count(body) == 0)
+    for name in ["core_ryu_shortest32", "core_ryu_shortest64"] {
+        let mut found = 0u64
+        for row in body.calls {
+            if let ir.Runtime(op) = row.callee && ir.spelled(body, op, name) {
+                assert(row.args.len == 1 && row.results.len == 2 && row.fail != None)
+                found += 1
+            }
+        }
+        assert(found == 1, name)
+    }
 }

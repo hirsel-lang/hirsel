@@ -621,6 +621,9 @@ fn float_maps_match_scalar_bits_across_tails_aliases_and_faults() {
             ("x * b[i]", machine.PackMulF32, machine.PackMulF64, false),
             ("x * b", machine.PackMulF32, machine.PackMulF64, true),
             ("x * x", machine.PackMulF32, machine.PackMulF64, true),
+            ("x + x", machine.PackAddF32, machine.PackAddF64, true),
+            ("x - x", machine.PackSubF32, machine.PackSubF64, true),
+            ("x / x", machine.PackDivF32, machine.PackDivF64, true),
             ("b / x", machine.PackDivF32, machine.PackDivF64, true),
             ("if float.lt(x, k) { x } else { k }", machine.PackMinF32, machine.PackMinF64, true),
             ("if float.lt(k, x) { x } else { k }", machine.PackMaxF32, machine.PackMaxF64, true),
@@ -646,14 +649,21 @@ fn float_maps_match_scalar_bits_across_tails_aliases_and_faults() {
             } else {
                 single
             }
-            let canonical = if select {
-                0u64
+            let exact = expr == "x * x" || expr == "x + x"
+            let same = exact || expr == "x - x" || expr == "x / x"
+            let halves = if !scalar && !select {
+                10u64
             } else {
                 2u64
             }
-            if width == 8 && scalar {
+            let canonical = if select || exact {
+                0u64
+            } else {
+                halves
+            }
+            if width == 8 && scalar && !same {
                 assert(body.packed.len == 0, graph.print(body))
-            } else if packs(body, op) != 2 || packs(body, canon) != canonical {
+            } else if packs(body, op) != halves || packs(body, canon) != canonical {
                 fail("missing canonical packed \(ty) \(expr)\n\(graph.print(body))")
             }
             let slow = lane_image(raw[0])
@@ -794,7 +804,7 @@ fn f32_columns_offset_reads_keep_their_bounds_checks() {
         "fn update(xs: List[f32], mut y: List[f32], at: u64) {\nfor j in 0u64 .. list.len(y) { y[j] += xs[at + j] }\n}\n"
     let raw = cost_bodies(src)
     let b = auto_body(raw[0])
-    assert(packs(b, machine.PackAddF32) == 2, graph.print(b))
+    assert(packs(b, machine.PackAddF32) == 10, graph.print(b))
     let fast = lane_image(b)
     let slow = lane_image(raw[0])
     for at in [0u64, 7u64, 8u64, 32u64, ALL] {
@@ -1075,6 +1085,89 @@ fn disjoint_float_division_vectorizes_with_tail_and_alias_guards() {
 }
 
 @test
+fn wrapping_word_products_and_sums_keep_their_lane_width_and_tails() {
+    // Overflow, both operand orders, the largest shift and a general multiplier.
+    for (
+        ty,
+        expr,
+        op,
+    ) in [
+        ("u32", "xs[i], 3u32", machine.PackAddI32),
+        ("u32", "5u32, xs[i]", machine.PackAddI32),
+        ("u32", "xs[i], 7u32", machine.PackSubI32),
+        ("u32", "xs[i], 0x7fffffffu32", machine.PackSubI32),
+        ("u32", "xs[i], 0x80000001u32", machine.PackAddI32),
+        ("i32", "xs[i], 9i32", machine.PackAddI32),
+        ("i32", "-2147483647i32, xs[i]", machine.PackAddI32),
+        ("u32", "xs[i], 11u32", machine.PackMulI32),
+        ("u32", "xs[i], k", machine.PackMulI32),
+    ] {
+        let raw = cost_bodies(
+            "fn scale(mut xs: List[\(ty)], k: \(ty)) {\nfor i in 0u64 .. list.len(xs) { xs[i] = int.wrapping_mul(\(expr)) }\n}\n",
+        )
+        let b = auto_body(raw[0])
+        assert(packs(b, op) > 0, "\(expr)\n\(graph.print(b))")
+        if op != machine.PackMulI32 {
+            assert(packs(b, machine.PackMulI32) == 0, graph.print(b))
+            if expr == "xs[i], 3u32" {
+                let mut short = false
+                let mut long = false
+                for turn in vex_turns(encoded_v3(b)) {
+                    let stores = times(turn, 0x1017F)
+                    if stores != 0 {
+                        assert(
+                            times(turn, 0x101FE) == 2 * stores && times(turn, 0x10240) == 0,
+                            listed(turn),
+                        )
+                        short = short || stores == 1
+                        long = long || stores == 4
+                    }
+                }
+                assert(short && long, "missing packed group or cleanup")
+            } else {
+                assert(packs(b, machine.PackShlI32) > 0, graph.print(b))
+            }
+        }
+        let slow = lane_image(raw[0])
+        let fast = lane_image(b)
+        for n in 0u64 .. 68 {
+            let want = lane_map_memory(slow, 4, n, 0x80000003)
+            assert(
+                want.0 == 0 && lane_map_memory(fast, 4, n, 0x80000003) == want, "\(expr) at \(n)",
+            )
+        }
+    }
+    // Defer masking after the vectorizer has used it to infer the reduction width.
+    let raw = cost_bodies(AUTO_LANES)
+    let sum = auto_body(raw[0])
+    assert(packs(sum, machine.PackAddI32) > 0, graph.print(sum))
+    let slow = lane_image(raw[0])
+    let fast = lane_image(sum)
+    let values = lane_edges(32)
+    for n in 0u64 .. 68 {
+        let mut heap: List[u64] = [HEAP + 16, n]
+        for i in 0u64 .. n {
+            if i % 2 == 0 {
+                list.push(mut heap, 0)
+            }
+            heap[2 + i / 2] |= (values[i % list.len(values)] & LOW32) << (32 * (i % 2))
+        }
+        assert(lane_result(fast, heap, [HEAP]) == lane_result(slow, heap, [HEAP]))
+    }
+    // Sinking masks on scalar recurrences must still precede unrolling.
+    let recurrence = cost_bodies(
+        #|fn sequence(n: u64) -> u64 {
+        #|    let mut x = 7u64
+        #|    for _ in 0u64 .. n { x = (x * 37 + 17) % 2048 }
+        #|    x
+        #|}
+        #|
+        ,
+    )
+    assert(uw2_saw(uw2_notes(recurrence[0]), "applied", "affine_recurrence"))
+}
+
+@test
 fn integer_maps_pair_adjacent_halves_before_storing_and_keep_the_scalar_tail() {
     let raw = cost_bodies(AUTO_LANES)[2]
     let body = auto_body(raw)
@@ -1340,6 +1433,642 @@ fn map_run(
         return MapRun(status: 0, place: [], words: take stores)
     }
     MapRun(status: x[1] & 255, place: place_text(link.image, x[1] >> 8), words: take stores)
+}
+
+@test
+fn copying_before_reset_preserves_overlaps_faults_and_scalar_tails() {
+    let source =
+        #|fn f(mut t: List[TY], mut p: List[TY], q: List[TY], n: u64, k: TY) {
+        #|    let _ = list.len(q)
+        #|    for i in 0u64 .. n {
+        #|        p[i] = t[i]
+        #|        t[i] = k
+        #|    }
+        #|}
+        #|
+    for (ty, width) in [("u8", 1u64), ("u16", 2u64), ("i32", 4u64), ("i64", 8u64)] {
+        let mut text = clone(source)
+        for _ in 0u64 .. 4 {
+            text = swap(text, "TY", ty)
+        }
+        let raw = placed_loops(text)
+        let slow = lane_image(raw[0])
+        let fast = lane_image(lane_decision(raw[0], "computed_map", true))
+        for n in 0u64 .. 36 {
+            for (dst, src) in [(0u64, 80u64), (0u64, 1u64), (1u64, 0u64), (0u64, 0u64)] {
+                let starts = (src, dst, 160u64)
+                for lens in [(n, n), (n / 2, n), (n, n / 2)] {
+                    let want = map_run(slow, width, true, starts, lens, [n, 37])
+                    assert(map_run(fast, width, true, starts, lens, [n, 37]) == want)
+                }
+            }
+        }
+        for change in ["t[i] = q[i]", "t[i] = p[i]"] {
+            let changed = placed_loops(swap(text, "t[i] = k", change))
+            let scalar = lane_image(changed[0])
+            let optimized = lane_image(auto_body(changed[0]))
+            for starts in [(0u64, 80u64, 160u64), (0u64, 1u64, 0u64), (1u64, 0u64, 1u64)] {
+                let want = map_run(scalar, width, true, starts, (35, 35), [35, 37])
+                assert(map_run(optimized, width, true, starts, (35, 35), [35, 37]) == want)
+            }
+        }
+    }
+}
+
+fn signed_map_run(
+    link: layout.Link,
+    width: u64,
+    room: u64,
+    at: u64,
+    x: u64,
+    y: u64,
+) -> MapRun {
+    let base = STACK_TOP - 8192
+    let heap: List[u64] = [HEAP + 8, base, 25, base + 256, room]
+    let mut c = cpu(link.image, heap, [], link.starts[0], [HEAP, HEAP + 24], 1000, 2048)
+    for i in 0u64 .. 26 {
+        store_at(mut c, base + width * i, width, if at == i { x } else { i + 2 })
+        store_at(mut c, base + 256 + width * i, width, if at == i { y } else { 6 })
+    }
+    let status = returned(execute_cpu(mut c))[1]
+    let words = clone(list.slice(c.mem, 1024, 1088))
+    if status == 0 {
+        return MapRun(status: 0, place: [], words: take words)
+    }
+    MapRun(status: status & 255, place: place_text(link.image, status >> 8), words: take words)
+}
+
+fn masked_float_run(
+    link: layout.Link,
+    width: u64,
+    n: u64,
+    room: u64,
+    gap: u64,
+    from: u64,
+    pattern: u64,
+) -> MapRun {
+    let base = STACK_TOP - 8192
+    let flags = base + 8 - from % 8
+    let data = base + gap
+    let heap: List[u64] = [HEAP + 8, data, n, flags, room]
+    let mut c = cpu(link.image, heap, [], link.starts[0], [HEAP, HEAP + 24, from, 1], 1000, 2048)
+    let samples: List[u64] = if width == 4 {
+        [0x01010101, 0x7f800000, 0xff800000, 0x7fc00000, 0x80000000, 0, 1, 0x7f7fffff]
+    } else {
+        [0x0101010101010101, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000,
+         MIN, 0, 1, 0x7fefffffffffffff]
+    }
+    for i in 0u64 .. 96 {
+        store_at(mut c, flags + i, 1, (pattern >> (8 * (i % 8))) & 255)
+    }
+    for i in 0u64 .. 96 {
+        store_at(mut c, data + i * width, width, samples[i % list.len(samples)])
+    }
+    let status = returned(execute_cpu(mut c))[1]
+    let words = clone(list.slice(c.mem, 1023, 1138))
+    if status == 0 {
+        return MapRun(status: 0, place: [], words: take words)
+    }
+    MapRun(status: status & 255, place: place_text(link.image, status >> 8), words: take words)
+}
+
+@test
+fn masked_float_updates_preserve_hits_overlap_and_first_fault() {
+    for (ty, expr) in [("f32", "x[i] + 1.0"), ("f64", "1.5 - x[i]")] {
+        let width = if ty == "f32" { 4u64 } else { 8u64 }
+        let source = "fn update(mut x: List[\(ty)], flags: Bytes, from: u64, tag: u8) {\nfor i in from .. list.len(x) {\nif flags[i] == tag { x[i] = \(expr) }\n}\n}\n"
+        let raw = placed_loops(source)
+        let body = lane_decision(raw[0], "masked_update", true)
+        assert(packs(body, machine.PackEqI8) == 2 && packs(body, machine.PackMaskI8) == 2)
+        let ops = ymm_opcodes(encoded_v3(body))
+        assert(times(ops, 0x1D7) == 1 && times(ops, 0x174) == 1, listed(ops))
+        let slow = lane_image(raw[0])
+        let fast = lane_image(body)
+        for n in [0u64, 1u64, 8u64, 31u64, 32u64, 33u64, 47u64, 63u64, 64u64, 79u64] {
+            for from in [0u64, 3u64] {
+                for pattern in [0u64, 0x0101010101010101u64, 0x01000201ff000103u64, ALL] {
+                    for (room, gap) in [(n, 128u64), (n / 2, 128u64), (n, 8u64), (n, 0u64)] {
+                        let want = masked_float_run(slow, width, n, room, gap, from, pattern)
+                        let got = masked_float_run(fast, width, n, room, gap, from, pattern)
+                        assert((want.status != 0) == (room < n && from < n))
+                        assert(got == want, "\(ty) at \(from) of \(n), \(room) flags, gap \(gap), \(pattern)")
+                    }
+                }
+            }
+        }
+        for change in [
+            "if flags[i] == tag { x[i] = \(expr)\n return }",
+            "if flags[i] == tag { x[i] = \(expr) } else { x[i] = 0.0 }",
+            "if flags[i] == tag { x[i] = \(expr)\n x[0] = 2.0 }",
+            "if flags[i] == tag { x[i] = x[0] + 1.0 }",
+        ] {
+            let other = placed_loops(swap(source, "if flags[i] == tag { x[i] = \(expr) }", change))
+            // An early return may still use the existing vector prefix search.
+            let Ok((_, take notes)) = lower.noted_body(other[0]) else {
+                fail(change)
+            }
+            for d in notes.decisions {
+                assert(d.kind != "direct_vectorize" || d.reason != "masked_update", change)
+            }
+            let original = lane_image(other[0])
+            let optimized = lane_image(auto_body(other[0]))
+            for room in [18u64, 71u64] {
+                let pattern = 0x01000201ff000103u64
+                let want = masked_float_run(original, width, 71, room, 128, 0, pattern)
+                let got = masked_float_run(optimized, width, 71, room, 128, 0, pattern)
+                assert(got == want, change)
+            }
+        }
+    }
+}
+
+@test
+fn lifted_float_updates_follow_only_single_predecessor_joins() {
+    for (ty, width, add) in [("f32", 4u64, machine.PackAddF32), ("f64", 8u64, machine.PackAddF64)] {
+        let src = "fn f(mut x: List[\(ty)], twice: bool, frames: u64) {\nfor _ in 0u64 .. frames {\nfor i in 0u64 .. list.len(x) {\nx[i] = if twice { x[i] * 2.0 } else { x[i] + 1.0 }\n}\n}\n}\n"
+        for single in [true, false] {
+            let text = if single {
+                clone(src)
+            } else {
+                swap(src, "if twice", "if ((i & 1) == 0) == twice")
+            }
+            let raw = placed_loops(text)
+            let body = auto_body(raw[0])
+            if single {
+                assert(packs(body, add) >= 2, graph.print(body))
+            }
+            let slow = lane_image(raw[0])
+            let fast = lane_image(body)
+            for n in [0u64, 3u64, 8u64, 13u64, 20u64, 33u64] {
+                for twice in [0u64, 1u64] {
+                    for frames in [0u64, 1u64, 7u64] {
+                        let want = repeated_float_run(slow, width, n, twice, frames)
+                        assert(want.0 == 0 && repeated_float_run(fast, width, n, twice, frames) == want)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn repeated_float_run(link: layout.Link, width: u64, n: u64, twice: u64, frames: u64) -> (u64, List[u64]) {
+    let base = STACK_TOP - 8192
+    let args: List[u64] = [HEAP, twice, frames]
+    let mut c = cpu(link.image, [HEAP + 8, base, n], [], link.starts[0], args, 1000, 2048)
+    let bits = if width == 4 { 0x3f800000u64 } else { 0x3ff0000000000000u64 }
+    for i in 0u64 .. n {
+        store_at(mut c, base + width * i, width, bits + i)
+    }
+    let status = returned(execute_cpu(mut c))[1]
+    (status, clone(list.slice(c.mem, 1023, 1060)))
+}
+
+@test
+fn checked_vector_sums_restart_before_the_first_failing_store() {
+    for (ty, width) in [("i32", 4u64), ("i64", 8u64)] {
+        let min = 1u64 << (width * 8 - 1)
+        let max = min - 1
+        for (op, x, y) in [("+=", max, min), ("-=", min, max)] {
+            let text =
+                "fn f(mut t: List[\(ty)], p: List[\(ty)]) {\nfor i in 0u64 .. list.len(t) { t[i] \(op) p[i] + 1 }\n}\n"
+            let raw = placed_loops(text)
+            let slow = lane_image(raw[0])
+            let body = lane_decision(raw[0], "computed_map", true)
+            let wide = ymm_opcodes(encoded_v3(body))
+            assert(times(wide, 0x150) > 0, "\(ty) \(op): \(listed(wide))")
+            let Ok((take plan, _, take live)) = direct.native_selection(body) else {
+                fail("vector selection")
+            }
+            // Reading the mask on exit or testing a different flag must keep
+            // the original lane positions. A store of another register may widen.
+            let mut observed = clone(plan)
+            let mut control = clone(plan)
+            let mut sign = clone(plan)
+            let mut changed = false
+            for i in 0u64 .. list.len(plan.blocks) {
+                let ops = view plan.blocks[i].ops
+                for j in 0u64 .. list.len(ops) {
+                    let machine.Pack(
+                        op: machine.PackMaskI32 | machine.PackMaskI64,
+                        dst: d,
+                        ..,
+                    ) = ops[j] else {
+                        continue
+                    }
+                    for k in j + 1 .. list.len(ops) {
+                        if let machine.Branch(to: leave, ..) = ops[k] {
+                            sign.blocks[i].ops[
+                                k
+                            ] = machine.Branch(cond: machine.Negative, to: leave)
+                            list.insert(
+                                mut observed.blocks[leave].ops,
+                                0,
+                                machine.StoreAt(src: d, at: ymm_slot(-256), width: 8),
+                            )
+                            list.insert(
+                                mut control.blocks[leave].ops,
+                                0,
+                                machine.StoreAt(src: machine.RBP, at: ymm_slot(-256), width: 8),
+                            )
+                            changed = true
+                            break
+                        }
+                    }
+                }
+            }
+            assert(changed)
+            let reads = result.unwrap(x86_64.encode_target(body, live, take observed, 0, true))
+            let other = result.unwrap(x86_64.encode_target(body, live, take control, 0, true))
+            let flags = result.unwrap(x86_64.encode_target(body, live, take sign, 0, true))
+            assert(times(ymm_opcodes(other), 0x150) > 0)
+            assert(times(ymm_opcodes(reads), 0x150) == 0)
+            assert(times(ymm_opcodes(flags), 0x150) == 0)
+            let fast = lane_image(body)
+            for room in [25u64, 17u64] {
+                for at in 0u64 .. 26 {
+                    for (left, right) in [(0u64, max), (x, 0u64), (y, ALL - 1)] {
+                        let want = signed_map_run(slow, width, room, at, left, right)
+                        assert((want.status == OVER) == (at < room))
+                        assert(signed_map_run(fast, width, room, at, left, right) == want)
+                    }
+                }
+            }
+            for change in ["let _ = p[i] + 1\nt[i] = p[i] ^ 3", "t[i] = p[i] * 3"] {
+                let skipped = placed_loops(swap(text, "t[i] \(op) p[i] + 1", change))
+                let scalar = lane_image(skipped[0])
+                let optimized = lane_image(auto_body(skipped[0]))
+                for at in [0u64, 7u64, 20u64, 25u64] {
+                    let want = signed_map_run(scalar, width, 25, at, 0, max)
+                    assert((want.status == OVER) == (at < 25))
+                    assert(signed_map_run(optimized, width, 25, at, 0, max) == want)
+                }
+            }
+        }
+    }
+}
+
+@test
+fn nested_list_handles_survive_only_element_updates() {
+    let text =
+        #|fn f(mut t: List[List[f64]], by: List[f64]) {
+        #|    if list.is_empty(t) { return }
+        #|    for i in 0u64 .. list.len(by) { t[0][i] += by[i] }
+        #|}
+        #|
+    let raw = placed_loops(text)
+    let b = auto_body(raw[0])
+    assert(packs(b, machine.PackAddF64) > 0, graph.print(b))
+    let changed =
+        #|fn kernel(mut t: List[List[u64]], n: u64) -> u64 {
+        #|    for i in 0u64 .. n {
+        #|        t[0][i] += 1
+        #|        if i == 1 { t[0] = [20, 30, 40] }
+        #|    }
+        #|    t[0][0] + t[0][1] + t[0][2]
+        #|}
+        #|fn compute() -> u64 { let mut t: List[List[u64]] = [[1, 2, 3]]; kernel(mut t, 3) }
+        #|
+    header_case("replacement is visible on the next turn", changed, DoOk(91))
+    let short = swap(changed, "[20, 30, 40]", "[20, 30]")
+    header_case("replacement shrank the inner list", short, DoTrap(DoBounds))
+}
+
+// A list of eight independently sized columns. Short columns and aliases
+// exercise the scalar fallback, including all writes before a failing index.
+fn column_update_run(
+    link: layout.Link,
+    choice: u64,
+    n: u64,
+    columns: u64,
+    short: u64,
+    overlap: u64,
+    rounds: u64,
+) -> (u64, List[u64], Bytes) {
+    let base = STACK_TOP - 8192
+    let mut headers: List[u64] = [HEAP + 8, HEAP + 32, columns, 8]
+    for j in 0u64 .. 8 {
+        list.push(mut headers, HEAP + 96 + 24 * j)
+    }
+    for j in 0u64 .. 8 {
+        let start = if j == 7 && overlap == 1 {
+            base + 8
+        } else {
+            base + 256 * j
+        }
+        list.push(mut headers, start)
+        list.push(
+            mut headers,
+            if j == short {
+                5u64
+            } else {
+                32u64
+            },
+        )
+        list.push(mut headers, 32u64)
+    }
+    list.push(
+        mut headers,
+        if overlap == 2 {
+            base + 8
+        } else {
+            base + 2048
+        },
+    )
+    list.push(mut headers, n)
+    list.push(mut headers, 32u64)
+    let mut c = cpu(
+        link.image,
+        headers,
+        [],
+        link.starts[0],
+        [HEAP, HEAP + 288, choice, rounds],
+        1000,
+        2048,
+    )
+    let values: List[
+        u64,
+    ] = [
+        0x3ff0000000000000,
+        0xc008000000000000,
+        0,
+        MIN,
+        1,
+        0x7ff0000000000000,
+        0xfff0000000000000,
+        0x7ff8000000000000,
+        0x7fefffffffffffff,
+    ]
+    for i in 0u64 .. 288 {
+        store_at(mut c, base + i * 8, 8, values[i % list.len(values)])
+    }
+    let status = returned(execute_cpu(mut c))[1]
+    // The address of the source record depends on the selected code size.
+    let site: Bytes = if status == 0 {
+        []
+    } else {
+        place_text(link.image, status >> 8)
+    }
+    (status & 255, clone(list.slice(c.mem, 1023, 1313)), take site)
+}
+
+@test
+fn fixed_child_columns_preserve_dispatch_aliases_and_first_fault() {
+    let text =
+        #|fn move_all(mut a: List[List[f64]], by: List[f64], choice: u64, rounds: u64) {
+        #|    for _ in 0u64 .. rounds {
+        #|        for i in 0u64 .. list.len(by) {
+        #|            let x = by[i]
+        #|            a[0][i] += x
+        #|            a[1][i] += x
+        #|            if choice >= 4 {
+        #|                a[2][i] -= x
+        #|                a[3][i] += x
+        #|            }
+        #|            if choice == 8 {
+        #|                a[4][i] += x
+        #|                a[5][i] -= x
+        #|                a[6][i] += x
+        #|                a[7][i] -= x
+        #|            }
+        #|        }
+        #|    }
+        #|}
+        #|
+    let raw = placed_loops(text)
+    let body = auto_body(raw[0])
+    assert(packs(body, machine.PackAddF64) >= 40, graph.print(body))
+    let slow = lane_image(raw[0])
+    let fast = lane_image(body)
+    for choice in [0u64, 4u64, 8u64, 9u64] {
+        for count in [0u64, 1u64, 4u64, 5u64, 13u64, 15u64, 16u64, 17u64, 25u64, 31u64, 32u64] {
+            for overlap in [0u64, 1u64, 2u64] {
+                let want = column_update_run(slow, choice, count, 8, 8, overlap, 2)
+                assert(want.0 == 0)
+                assert(column_update_run(fast, choice, count, 8, 8, overlap, 2) == want)
+            }
+        }
+        for (
+            columns,
+            short,
+            rounds,
+        ) in [
+            (0u64, 8u64, 0u64),
+            (1u64, 8u64, 1u64),
+            (2u64, 8u64, 1u64),
+            (4u64, 8u64, 1u64),
+            (7u64, 8u64, 1u64),
+            (8u64, 0u64, 1u64),
+            (8u64, 3u64, 1u64),
+            (8u64, 7u64, 1u64),
+        ] {
+            let want = column_update_run(slow, choice, 19, columns, short, 0, rounds)
+            let used = if choice == 8 {
+                8u64
+            } else if choice >= 4 {
+                4u64
+            } else {
+                2u64
+            }
+            assert(
+                want.0
+                    == if rounds > 0 && (columns < used || short < used) {
+                        PAST_END
+                    } else {
+                        0u64
+                    },
+            )
+            assert(column_update_run(fast, choice, 19, columns, short, 0, rounds) == want)
+        }
+    }
+}
+
+@test
+fn independent_float_stores_keep_aliases_faults_and_scalar_tails() {
+    let columns =
+        #|type M {
+        #|    x: List[TY], y: List[TY], z: List[TY],
+        #|    a: List[TY], b: List[TY], c: List[TY]
+        #|}
+        #|fn f(mut m: M, frames: u64) {
+        #|    for _ in 0u64 .. frames {
+        #|        for i in 0u64 .. list.len(m.x) {
+        #|            m.x[i] += m.a[i]
+        #|            m.y[i] += m.b[i]
+        #|            m.z[i] += m.c[i]
+        #|        }
+        #|    }
+        #|}
+        #|
+    let text =
+        #|fn f(mut t: List[TY], mut p: List[TY], q: List[TY], n: u64) {
+        #|    for i in 0u64 .. n {
+        #|        t[i] += q[i]
+        #|        p[i] -= q[i]
+        #|    }
+        #|}
+        #|
+    for (ty, width, add) in [("f32", 4u64, machine.PackAddF32), ("f64", 8u64, machine.PackAddF64)] {
+        let mut shape = clone(columns)
+        for _ in 0u64 .. 6 {
+            shape = swap(shape, "TY", ty)
+        }
+        let triple = placed_loops(shape)
+        let body = auto_body(triple[0])
+        // Eight YMM results per stream, then the original shorter group.
+        let wide = 3 * (8 + 8 * width / 32)
+        assert(packs(body, add) == 2 * wide, graph.print(body))
+        // Pair adjacent halves of each stream. Pairing across streams duplicates math.
+        let ops = ymm_opcodes(encoded_v3(body))
+        assert(times(ops, 0x158) == wide, "\(ty) wide ops: \(listed(ops))")
+        let source = swap(swap(swap(text, "TY", ty), "TY", ty), "TY", ty)
+        let raw = placed_loops(source)
+        let slow = lane_image(raw[0])
+        let mapped = lane_decision(raw[0], "computed_map", true)
+        assert(packs(mapped, add) == 16 + 8 * width / 16, graph.print(mapped))
+        let fast = lane_image(mapped)
+        let mut lengths: List[u64] = []
+        for n in 0u64 .. 20 {
+            list.push(mut lengths, n)
+        }
+        let group = 256 / width
+        for n in [group - 1, group, group + 1, group + 8, 2 * group, 2 * group + 7] {
+            list.push(mut lengths, n)
+        }
+        for n in lengths {
+            for starts in [
+                (0u64, 80u64, 160u64),
+                (0u64, 1u64, 160u64),
+                (1u64, 0u64, 160u64),
+                (0u64, 0u64, 160u64),
+                (1u64, 80u64, 0u64),
+                (0u64, 80u64, 81u64),
+                (0u64, 81u64, 80u64),
+            ] {
+                for lens in [(n, n), (n / 2, n), (n, n / 2)] {
+                    let want = map_run(slow, width, true, starts, lens, [n])
+                    assert(map_run(fast, width, true, starts, lens, [n]) == want)
+                }
+            }
+        }
+        for change in ["p[i] -= t[i]", "t[i] -= p[i]"] {
+            let dependent = placed_loops(swap(source, "p[i] -= q[i]", change))
+            assert(auto_body(dependent[0]).packed.len == 0)
+        }
+    }
+}
+
+@test
+fn shared_float_maps_preserve_displacements_aliases_and_fault_order() {
+    let source =
+        #|fn f(mut t: List[TY], p: List[TY], q: List[TY], n: u64) {
+        #|    for i in 0u64 .. n {
+        #|        let x = p[i] * q[i] + p[i + 24] * q[i + 24]
+        #|        let y = p[i] * q[i + 24] - p[i + 24] * q[i];
+        #|        t[i] = p[i] - x;
+        #|        t[i + 24] = q[i] + y;
+        #|        t[i + 48] = q[i] - x;
+        #|        t[i + 72] = p[i] + y
+        #|    }
+        #|}
+        #|
+    for (ty, width) in [("f32", 4u64), ("f64", 8u64)] {
+        let text = swap(swap(swap(source, "TY", ty), "TY", ty), "TY", ty)
+        let raw = placed_loops(text)
+        let body = lane_decision(raw[0], "computed_map", true)
+        let ops = ymm_opcodes(encoded_v3(body))
+        assert(times(ops, 0x159) == 4, listed(ops))
+        let fast = lane_image(body)
+        let slow = lane_image(raw[0])
+        // The last case overlaps two output slices. Inputs can overlap
+        // either an early store or a shifted one, in either direction.
+        for n in [0u64, 3u64, 4u64, 8u64, 11u64, 17u64, 24u64, 25u64] {
+            for starts in [
+                (0u64, 120u64, 210u64),
+                (1u64, 0u64, 210u64),
+                (0u64, 1u64, 210u64),
+                (0u64, 120u64, 25u64),
+                (0u64, 120u64, 71u64),
+            ] {
+                for lens in [(n + 72, n + 24), (n + 71, n + 24), (n + 72, n + 23)] {
+                    let want = map_run(slow, width, false, starts, lens, [n])
+                    assert(map_run(fast, width, false, starts, lens, [n]) == want)
+                }
+            }
+        }
+        // The narrowest gap is last. Crossing it must preserve the order of stores.
+        // A displacement of 65 elements needs a separate pointer on at least one target.
+        for (off, expr) in [(64u64, "i + 64"), (65u64, "i + 65")] {
+            let uneven = placed_loops(swap(text, "i + 72", expr))
+            let wide = lane_image(lane_decision(uneven[0], "computed_map", true))
+            let original = lane_image(uneven[0])
+            for n in [16u64, 17u64, 18u64, 23u64] {
+                let starts = (0u64, 120u64, 210u64)
+                let lens = (n + off, n + 24)
+                let want = map_run(original, width, false, starts, lens, [n])
+                assert(map_run(wide, width, false, starts, lens, [n]) == want)
+            }
+        }
+        // A runtime input displacement must still follow its own guard.
+        let moved = placed_loops(swap(swap(text, "p[i + 24]", "p[i + n]"), "p[i + 24]", "p[i + n]"))
+        let checked = lane_image(lane_decision(moved[0], "computed_map", true))
+        let scalar = lane_image(moved[0])
+        for n in [7u64, 17u64, 25u64] {
+            let starts = (0u64, 120u64, 210u64)
+            let lens = (n + 72, n + 25)
+            let want = map_run(scalar, width, false, starts, lens, [n])
+            assert(map_run(checked, width, false, starts, lens, [n]) == want)
+        }
+        let dependent = placed_loops(swap(text, "p[i] + y", "t[i] + y"))
+        assert(auto_body(dependent[0]).packed.len == 0)
+    }
+}
+
+@test
+fn inline_lane_accumulators_preserve_order_faults_and_overlap() {
+    let source =
+        #|fn f(mut t: List[TY], p: List[TY], q: List[TY], n: u64) {
+        #|    let mut acc: Inline[TY, 8] = [0.0TY; 8]
+        #|    let mut i = 0u64
+        #|    while n - i >= 8 {
+        #|        for j in 0u64 .. 8 {
+        #|            let x = p[i + j]
+        #|            let y = q[i + j];
+        #|            acc[j] += EXPR
+        #|        }
+        #|        i += 8
+        #|    }
+        #|    for j in 0u64 .. 8 {
+        #|        t[j] = acc[j]
+        #|    }
+        #|}
+        #|
+    for (ty, width, mul, add) in [
+        ("f32", 4u64, machine.PackMulF32, machine.PackAddF32),
+        ("f64", 8u64, machine.PackMulF64, machine.PackAddF64),
+    ] {
+        let mut text = clone(source)
+        for _ in 0u64 .. 5 {
+            text = swap(text, "TY", ty)
+        }
+        for expr in ["x * y", "(x - y) * (x - y)"] {
+            let raw = placed_loops(swap(text, "EXPR", expr))
+            let b = auto_body(raw[0])
+            assert(packs(b, mul) >= 2 && packs(b, add) >= 2, graph.print(b))
+            let fast = lane_image(b)
+            let slow = lane_image(raw[0])
+            for n in [0u64, 7u64, 8u64, 15u64, 16u64, 24u64, 40u64] {
+                for starts in [(0u64, 80u64, 160u64), (1u64, 0u64, 1u64), (1u64, 1u64, 1u64)] {
+                    for lens in [(8u64, n), (8u64, n / 2), (5u64, n)] {
+                        let want = map_run(slow, width, false, starts, lens, [n])
+                        assert(map_run(fast, width, false, starts, lens, [n]) == want)
+                    }
+                }
+            }
+        }
+        let serial = swap(text, "acc[j] += EXPR", "acc[j] = acc[0] + x * y")
+        let raw = placed_loops(serial)
+        assert(packs(auto_body(raw[0]), mul) == 0)
+    }
 }
 
 @test
@@ -2406,6 +3135,130 @@ fn auto_vectorize_u8_and_i32_map_lanes_emit_packed_ops_and_match_scalar() {
     }
 }
 
+fn run_range_append(
+    b: ir.Body,
+    capacity: u64,
+    start: u64,
+    end: u64,
+    left: u64,
+    windows: u64,
+) -> TurnRun {
+    let mut vm = rn_vm()
+    rn_store(mut vm, RN_WINDOW, 37)
+    rn_store(mut vm, RN_STEPS, left)
+    rn_store(mut vm, RN_WINDOWS, windows)
+    let data = rn_alloc(mut vm, capacity * 8)
+    rn_store(mut vm, data, 811)
+    let header = loop_list(mut vm, data, 1)
+    rn_store(mut vm, header + 16, capacity)
+    let slot = rn_alloc_words(mut vm, [header])
+    let result = rn_exec(mut vm, [], b, [slot, start, end])
+    let list_at = rn_load(vm, slot)
+    let length = rn_load(vm, list_at + 8)
+    let cap = rn_load(vm, list_at + 16)
+    let mut words: List[u64] = [length, cap, vm.reserve_calls]
+    let base = rn_load(vm, list_at)
+    for i in 0u64 .. cap {
+        list.push(mut words, rn_load(vm, base + i * 8))
+    }
+    TurnRun(
+        result: take result,
+        status: vm.status,
+        left: rn_load(vm, RN_STEPS),
+        windows: rn_load(vm, RN_WINDOWS),
+        words: take words,
+    )
+}
+
+@test
+fn word_range_pushes_and_checked_folds_keep_tails_charges_and_faults() {
+    let append =
+        #|fn append(mut xs: List[u64], start: u64, end: u64) -> u64 {
+        #|    for i in start .. end {
+        #|        list.push(mut xs, i)
+        #|    }
+        #|    list.len(xs)
+        #|}
+        #|
+    for task in [false, true] {
+        let main = if task {
+            "fn main(tasks: Tasks) -> u64 { 0 }"
+        } else {
+            "fn main() -> u64 { 0 }"
+        }
+        let raw = cost_bodies("\(append)\n\(main)\n")
+        let done = if task {
+            lane_decision(raw[0], "append_range", true)
+        } else {
+            auto_body(raw[0])
+        }
+        assert(direct_check.arm_plan(done, arm_plan_of(done)) == Ok(()))
+        assert(!list.is_empty(x86_selections(done)))
+        for cap in [1u64, 8u64, 9u64, 17u64, 64u64] {
+            for n in [0u64, 7u64, 8u64, 15u64, 16u64, 17u64, 37u64, 51u64] {
+                for start in [3u64, ALL - n] {
+                    for (
+                        left,
+                        windows,
+                    ) in [(1u64, 0u64), (18u64, 0u64), (23u64, 1u64), (37u64, 4u64)] {
+                        let want = run_range_append(raw[0], cap, start, start + n, left, windows)
+                        let got = run_range_append(done, cap, start, start + n, left, windows)
+                        assert(got == want, "cap \(cap) n \(n) start \(start) left \(left)")
+                    }
+                }
+            }
+        }
+        for change in ["if i == 7 { return i }", "xs[0] = i", "list.push(mut xs, i)"] {
+            let other = swap(append, "list.push(mut xs, i)", "\(change)\nlist.push(mut xs, i)")
+            let more = cost_bodies("\(other)\n\(main)\n")
+            assert(packs(auto_body(more[0]), machine.PackAddI64) == 0)
+        }
+        let visit = "x = 0\nout = n\nfor v in xs {\nx += 1\nif v & 2 == 0 { out += v * 3 }\n}"
+        let rows = turn_bodies(visit, task)
+        let fast = led_loops(rows)
+        assert(packs(fast[0], machine.PackAddI64) != 0, graph.print(fast[0]))
+        for n in [7u64, 8u64, 15u64, 16u64, 17u64, 31u64, 72u64] {
+            for seed in [11u64, ALL - 100, ALL - 3000] {
+                for left in [1u64, 16u64, 17u64, 18u64, 29u64, 40u64] {
+                    for windows in [0u64, 1u64, 8u64] {
+                        let (want, _) = turn_run(rows, n, seed, 40, left, windows)
+                        let (got, _) = turn_run(fast, n, seed, 40, left, windows)
+                        assert(got == want)
+                    }
+                }
+            }
+        }
+    }
+    for step in ["n += x * x", "if x == 3 { break }\nn += x", "n += x + 7"] {
+        let text = "fn sum(xs: List[u64], seed: u64) -> u64 {\nlet mut n = seed\nfor x in xs { \(step) }\nn\n}\n"
+        let raw = placed_loops(text)
+        assert(packs(auto_body(raw[0]), machine.PackAddI64) == 0)
+    }
+    for step in ["n += x", "if x & 1 == 0 { n += x * 5 }", "if x & 3 != 0 { n += x }"] {
+        let text = "fn sum(xs: List[u64], seed: u64) -> u64 {\nlet mut n = seed\nfor x in xs { \(step) }\nn\n}\n"
+        let raw = placed_loops(text)
+        let scalar = lane_image(raw[0])
+        let fast = lane_image(lane_decision(raw[0], "checked_unsigned_reduction", true))
+        for n in [0u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 33u64] {
+            let mut heap: List[u64] = [HEAP + 16, n]
+            list.fill(mut heap, n + 1, 2)
+            for x in [0u64, 3u64, 0xffff_ffffu64, 1u64 << 32, 1u64 << 63, ALL - 1, ALL] {
+                heap[2 + n / 2] = x
+                if n >= 8 {
+                    heap[3] = x
+                }
+                for seed in [0u64, ALL - 64, ALL] {
+                    let args: List[u64] = [HEAP, seed]
+                    let want = pair_result(scalar, heap, args)
+                    assert(
+                        pair_result(fast, heap, args) == want, "\(step) n \(n) seed \(seed) x \(x)",
+                    )
+                }
+            }
+        }
+    }
+}
+
 const BYTE_PAIR: String =
     #|fn count(xs: Bytes, a: u8, b: u8, seed: u64) -> u64 {
     #|    let mut n = seed
@@ -3201,10 +4054,10 @@ fn nan_run(code: Bytes, regs: List[u64], xmm: List[(u64, u64)]) -> NanRun {
 }
 
 // Every argument register is read before the operation, and each subset of them again after
-// it, in the same block or past a jump. A register nobody reads again takes the NaN test, so
-// lanes without a NaN run no fix-up. With all six read again there is none to take.
+// it, in the same block or past a jump. The SSE2 test needs a dead word for movemask.
+// VTEST leaves every word live, including on the NaN path.
 @test
-fn x86_canonical_lanes_branch_exactly_when_a_register_is_dead() {
+fn x86_canonical_lanes_need_a_dead_word_only_for_sse2() {
     let six = [machine.RDI, machine.RSI, machine.RDX, machine.RCX, machine.R8, machine.R9]
     let b = with_whole_vectors(clone(
         cost_bodies("fn f(mut x: Simd[f32, 4]) noalloc { x = simd.add(x, x) }\n")[0],
@@ -3297,8 +4150,174 @@ fn x86_canonical_lanes_branch_exactly_when_a_register_is_dead() {
                         let at = "f64 \(op == machine.PackCanonicalF64) live \(held) past \(past) v3 \(v3)"
                         assert(c.xmm[d] == want, at)
                         assert(c.regs[int.widen(machine.RAX)] == sum, at)
-                        assert((c.fixes == 0) == (input == clean && held != 63), at)
+                        assert((c.fixes == 0) == (input == clean && (v3 || held != 63)), at)
                     }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn packed_doubles_preserve_dependencies_and_observed_lanes() {
+    let source =
+        #|fn one(a: f64, b: f64, c: f64, d: f64, n: u64) -> u64 {
+        #|    let mut v: Simd[f64, 4] = simd.from([a,b,c,d])
+        #|    let k: Simd[f64, 4] = simd.splat(1.0)
+        #|    for _ in 0u64 .. n {
+        #|        v = simd.div(k, simd.sqrt(v))
+        #|    }
+        #|    simd.extract(simd.to_bits(v), 3)
+        #|}
+        #|
+        #|fn both(a: f64, b: f64, c: f64, d: f64, n: u64) -> u64 {
+        #|    let mut v: Simd[f64, 4] = simd.from([a,b,c,d])
+        #|    let k: Simd[f64, 4] = simd.splat(1.0)
+        #|    for _ in 0u64 .. n {
+        #|        v = simd.div(k, simd.sqrt(v))
+        #|    }
+        #|    let bits = simd.to_bits(v)
+        #|    let a0 = int.rotate_left(simd.extract(bits, 0), 7) ^ simd.extract(bits, 1)
+        #|    let a1 = int.rotate_left(a0, 7) ^ simd.extract(bits, 2)
+        #|    int.rotate_left(a1, 7) ^ simd.extract(bits, 3)
+        #|}
+        #|
+    let raw = cost_bodies(source)
+    let one = 0x3FF0000000000000u64
+    for i in 0u64 .. 2 {
+        let b = auto_body(raw[i])
+        assert(packs(b, machine.PackSqrtF64) == i + 1, graph.print(b))
+        assert(packs(b, machine.PackDivF64) == i + 1, graph.print(b))
+        let image = lane_image(b)
+        for bits in doubles() {
+            let d = host_canonical64(float.from_bits64(bits))
+            for n in [0u64, 1u64, 5u64] {
+                let args: List[u64] = [one + 1, one - 1, 0, d, n]
+                let mut expected = 0u64
+                for j in 0u64 .. 4 {
+                    if i == 0 && j != 3 {
+                        continue
+                    }
+                    let mut x = args[j]
+                    for _ in 0u64 .. n {
+                        x = host_binary64(3, one, host_unary64(0, x))
+                    }
+                    expected = int.rotate_left(expected, 7) ^ x
+                }
+                assert(lane_result(image, [], args) == expected, "\(i) \(d) \(n)")
+            }
+        }
+    }
+
+    let chains =
+        #|fn f(a: f64, b: f64, c: f64, d: f64, s: f64) -> u64 {
+        #|    let x = a - b
+        #|    let u = x * x
+        #|    let p = x * (s / (u * float.sqrt(u)))
+        #|    let y = c - d
+        #|    let v = y * y
+        #|    let q = y * (s / (v * float.sqrt(v)))
+        #|    float.to_bits64(p) ^ float.to_bits64(q)
+        #|}
+        #|
+        #|fn dependent(a: f64, b: f64, _c: f64, d: f64, s: f64) -> u64 {
+        #|    let x = a - b
+        #|    let u = x * x
+        #|    let p = x * (s / (u * float.sqrt(u)))
+        #|    let y = p - d
+        #|    let v = y * y
+        #|    let q = y * (s / (v * float.sqrt(v)))
+        #|    float.to_bits64(p) ^ float.to_bits64(q)
+        #|}
+        #|
+    let bodies = cost_bodies(chains)
+    for i in 0u64 .. 2 {
+        let b = auto_body(bodies[i])
+        assert(packs(b, machine.PackSqrtF64) == 1 - i, graph.print(b))
+        assert(packs(b, machine.PackDivF64) == 1 - i, graph.print(b))
+        let image = lane_image(b)
+        let scalar = lane_image(bodies[i])
+        for bits in doubles() {
+            let x = host_canonical64(float.from_bits64(bits))
+            for scale in [0u64, one, one + 1, 0x7FF0000000000000u64] {
+                let args: List[u64] = [x, 0, one + 1, one - 1, scale]
+                assert(
+                    lane_result(image, [], args)
+                        == lane_result(scalar, [], args), "\(i) \(x) \(scale)",
+                )
+            }
+        }
+    }
+}
+
+@test
+fn retained_doubles_flush_the_updated_fields_at_the_first_fault() {
+    let source =
+        #|fn f(mut a: Inline[f64, 14], turns: u64, seed: u64, scale: f64) -> u64 {
+        #|    let mut count = seed
+        #|    for _ in 0u64 .. turns {
+        #|        a[0] = scale / float.sqrt(a[0])
+        #|        a[1] = scale / float.sqrt(a[1])
+        #|        a[2] = scale / float.sqrt(a[2])
+        #|        a[3] = scale / float.sqrt(a[3])
+        #|        a[4] = scale / float.sqrt(a[4])
+        #|        a[5] = scale / float.sqrt(a[5])
+        #|        a[6] = scale / float.sqrt(a[6])
+        #|        a[7] = scale / float.sqrt(a[7])
+        #|        a[8] = scale / float.sqrt(a[8])
+        #|        a[9] = scale / float.sqrt(a[9])
+        #|        a[10] = scale / float.sqrt(a[10])
+        #|        a[11] = scale / float.sqrt(a[11])
+        #|        count += 1
+        #|        a[12] = scale / float.sqrt(a[12])
+        #|        a[13] = scale / float.sqrt(a[13])
+        #|    }
+        #|    count
+        #|}
+        #|
+    let raw = cost_bodies(source)
+    let b = auto_body(raw[0])
+    assert(packs(b, machine.PackSqrtF64) >= 6, graph.print(b))
+    assert(packs(b, machine.PackDivF64) >= 6, graph.print(b))
+    let fast = lane_image(b)
+    let slow = lane_image(raw[0])
+    let addr = STACK_TOP - 4096
+    let bits = doubles()
+    for i in 0u64 .. list.len(bits) {
+        for (n, seed) in [(0u64, 9u64), (1u64, 9u64), (3u64, 9u64), (1u64, ~0u64), (3u64, ~1u64)] {
+            let args: List[u64] = [addr, n, seed, 0x3FF0000000000001u64]
+            let mut x = cpu(fast.image, [], [], fast.starts[0], args, 1000, 1024)
+            let mut y = cpu(slow.image, [], [], slow.starts[0], args, 1000, 1024)
+            for k in 0u64 .. 14 {
+                let raw_bits = bits[(i + k) % list.len(bits)]
+                // Stored f64 operands have SEM-2 bits. Also put arbitrary payloads
+                // in words that this execution never reaches.
+                let v = if n == 0 || seed == ~0u64 && k >= 12 {
+                    raw_bits
+                } else {
+                    host_canonical64(float.from_bits64(raw_bits))
+                }
+                store_at(mut x, addr + 8 * k, 8, v)
+                store_at(mut y, addr + 8 * k, 8, v)
+            }
+            let a = returned(execute_cpu(mut x))
+            let r = returned(execute_cpu(mut y))
+            if seed > ~n {
+                assert(a[1] & 255 == OVER && r[1] & 255 == OVER)
+                if a[1] == OVER || r[1] == OVER {
+                    assert(a[1] == r[1], "\(a[1]) \(r[1])")
+                } else {
+                    assert(place_text(fast.image, a[1] >> 8) == place_text(slow.image, r[1] >> 8))
+                }
+            } else {
+                assert(a[1] == 0 && r[1] == 0 && a[0] == seed + n && a[0] == r[0])
+            }
+            for k in 0u64 .. 14 {
+                let v = load_at(x, addr + 8 * k, 8)
+                let want = load_at(y, addr + 8 * k, 8)
+                assert(v == want, "\(i) \(n) \(seed) \(k) got \(v), raw \(want)")
+                if n == 0 || seed == ~0u64 && k >= 12 {
+                    assert(v == bits[(i + k) % list.len(bits)])
                 }
             }
         }

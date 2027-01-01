@@ -31,6 +31,95 @@ fn header_graphs(name: String, texts: List[String], f: u64, runs: List[(List[u64
     }
 }
 
+fn run_record_store(
+    bodies: List[ir.Body],
+    f: u64,
+    i: u64,
+    j: u64,
+    pop: Option[u64],
+) -> (Option[List[u64]], u64, List[u64]) {
+    let mut vm = rn_vm()
+    rn_store(mut vm, RN_WINDOW, 1000)
+    rn_store(mut vm, RN_STEPS, 1000)
+    let data = rn_alloc_words(mut vm, [7, 11])
+    let header = rn_alloc_words(mut vm, [data, 2, 2])
+    let state = rn_alloc_words(mut vm, [0, 0, 0, 0, header, 0, 0, 0, 0])
+    let mut args: List[u64] = [state, i, j]
+    if let Some(flag) = pop {
+        list.push(mut args, flag)
+    }
+    let result = rn_body(mut vm, bodies, f, args)
+    let mut heap: List[u64] = []
+    for (base, count) in [(data, 2u64), (header, 3u64), (state, 9u64)] {
+        for k in 0u64 .. count {
+            list.push(mut heap, rn_load(vm, base + k * 8))
+        }
+    }
+    (take result, vm.status, take heap)
+}
+
+@test
+fn record_array_stores_keep_only_disjoint_list_headers() {
+    let src =
+        #|type Table { cells: Inline[u64, 4], values: List[u64], tail: Inline[u64, 4] }
+        #|fn touch(mut t: Table, i: u64, j: u64) -> u64 {
+        #|    let v = t.values[i]
+        #|    t.cells[j] = v
+        #|    t.tail[j] = v
+        #|    t.values[i] = v + 1
+        #|    v
+        #|}
+        #|fn shrink(mut t: Table, i: u64, j: u64, drop: bool) -> u64 {
+        #|    let v = t.values[i]
+        #|    t.tail[j] = v
+        #|    if drop { let _ = list.pop(mut t.values) }
+        #|    t.values[i] = v + 1
+        #|    v
+        #|}
+        #|fn main() -> u64 { 0 }
+        #|
+    let (m, _, raw) = wf_lower(src)
+    let done = do_rewrite_bodies("indexed record stores", raw)
+    let touch = wf_fn_index(m, "touch")
+    let shrink = wf_fn_index(m, "shrink")
+    assert(bounds_tests(done[touch]) == 2, graph.print(done[touch]))
+    assert(bounds_tests(done[shrink]) == 3, graph.print(done[shrink]))
+    let mut anonymous = clone(raw[touch])
+    anonymous.source = 0
+    assert(bounds_tests(wf_compiled(anonymous)) == 3)
+    let runs: List[(u64, Option[u64])] = [(touch, None), (shrink, Some(0)), (shrink, Some(1))]
+    for i in [0u64, 1u64, 2u64, RN_NONE] {
+        for j in [0u64, 1u64, 3u64, 4u64, 1u64 << 61, RN_NONE] {
+            for (f, pop) in runs {
+                let before = run_record_store(raw, f, i, j, pop)
+                let after = run_record_store(done, f, i, j, pop)
+                assert(before == after, "body \(f), i \(i), j \(j)")
+                if i >= 2 || j >= 4 || pop == Some(1) && i == 1 {
+                    assert(after.0 == None)
+                    assert(after.1 == int.widen(direct.cause_code(ir.Bounds)))
+                } else {
+                    let values = [7u64, 11u64]
+                    assert(after.0 == Some([values[i]]))
+                    assert(after.1 == 0)
+                }
+            }
+        }
+    }
+    let overlap =
+        #|type Row { lists: Inline[List[u64], 2] }
+        #|fn change(mut r: Row, j: u64) -> u64 {
+        #|    let saved = r.lists[1][1]
+        #|    r.lists[j] = [9]
+        #|    saved + r.lists[1][1]
+        #|}
+        #|fn compute() -> u64 {
+        #|    let mut r = Row(lists: [[2], [3, 5]])
+        #|    change(mut r, 1)
+        #|}
+        #|
+    header_case("an indexed store replaces the list itself", overlap, DoTrap(DoBounds))
+}
+
 @test
 fn list_headers_are_read_again_once_the_list_may_have_changed() {
     let mut body =
@@ -676,4 +765,578 @@ fn growing_and_draining_a_fresh_list_beside_a_joined_handle() {
         #|  jump b5
         #|
     header_graphs("later handle", [later], 0, [([0], 6), ([1], 16)])
+}
+
+@test
+fn a_pop_leaves_room_only_on_the_unchanged_list() {
+    let source =
+        #|fn refill(mut xs: List[u64], i: u64) -> u64 {
+        #|    let Some(v) = list.pop(mut xs) else { return 0 }
+        #|    let other = xs[i]
+        #|    list.push(mut xs, other)
+        #|    v
+        #|}
+        #|fn main() -> u64 { 0 }
+        #|
+    let (m, _, raw) = wf_lower(source)
+    let done = do_rewrite_bodies("pop and refill", raw)
+    let f = wf_fn_index(m, "refill")
+    assert(calls_runtime(raw[f], "list_reserve"))
+    assert(!calls_runtime(done[f], "list_reserve"), graph.print(done[f]))
+    for bodies in [raw, done] {
+        for n in 0u64 .. 4 {
+            for i in 0u64 .. 4 {
+                let mut vm = rn_vm()
+                let base = rn_alloc_words(mut vm, [7, 11, 13])
+                let header = rn_alloc_words(mut vm, [base, n, 3])
+                let slot = rn_alloc_words(mut vm, [header])
+                let got = rn_body(mut vm, bodies, f, [slot, i])
+                assert(rn_load(vm, slot) == header && rn_load(vm, header) == base)
+                let want = if n == 0 {
+                    0u64
+                } else {
+                    [7u64, 11u64, 13u64][n - 1]
+                }
+                if n != 0 && i >= n - 1 {
+                    assert(got == None && vm.status == int.widen(direct.cause_code(ir.Bounds)))
+                    assert(rn_load(vm, header + 8) == n - 1)
+                } else {
+                    assert(got == Some([want]) && rn_load(vm, header + 8) == n)
+                    if n != 0 {
+                        assert(rn_load(vm, base + 8 * (n - 1)) == [7u64, 11u64, 13u64][i])
+                    }
+                }
+            }
+        }
+    }
+
+    let replace_list =
+        #|fn fill(mut xs: List[u64], change: bool) -> u64 {
+        #|    let Some(v) = list.pop(mut xs) else { return 0 }
+        #|    if change { xs = [9] }
+        #|    list.push(mut xs, v)
+        #|    list.push(mut xs, 17)
+        #|    xs[0] + xs[1] + xs[2]
+        #|}
+        #|fn compute() -> u64 {
+        #|    let mut xs: List[u64] = [3, 5]
+        #|    let mut ys: List[u64] = [3, 5]
+        #|    fill(mut xs, true) + fill(mut ys, false)
+        #|}
+        #|
+    header_case("replacement and growth after pop", replace_list, DoOk(56))
+    let distinct =
+        #|fn move_one(mut rows: List[List[u64]], i: u64) -> u64 {
+        #|    let Some(v) = list.pop(mut rows[0]) else { return 0 }
+        #|    list.push(mut rows[i], v)
+        #|    rows[i][1]
+        #|}
+        #|fn compute() -> u64 {
+        #|    let mut rows: List[List[u64]] = [[3, 5], [7]]
+        #|    move_one(mut rows, 0) + move_one(mut rows, 1)
+        #|}
+        #|
+    header_case("growth through a different index", distinct, DoOk(10))
+    let owned =
+        #|fn run(n: u64) -> String {
+        #|    let mut xs: List[List[u64]] = [[n], [n + 1]]
+        #|    for i in 0u64 .. n {
+        #|        let Some(take old) = list.pop(mut xs) else { return "empty" }
+        #|        list.push(mut xs, [old[0] + i])
+        #|    }
+        #|    if xs[1][0] == 46 { "ok" } else { "wrong" }
+        #|}
+        #|
+    rn_cut_everywhere(owned, 9, 2)
+}
+
+fn run_column_push(
+    b: ir.Body,
+    width: u64,
+    start: u64,
+    end: u64,
+    lengths: (u64, u64),
+    grow: u64,
+    budget: u64,
+) -> TurnRun {
+    let mut vm = rn_vm()
+    rn_store(mut vm, native.LIMIT, budget)
+    let columns = if end > 5 { 9u64 } else { 4u64 }
+    let cols = rn_alloc(mut vm, columns * 8)
+    let outer = loop_list(mut vm, cols, lengths.0)
+    let slot = rn_alloc_words(mut vm, [outer])
+    let data = rn_alloc_words(
+        mut vm, [0xffffffff123400a1, 0x8081828384858687, 63, 117, 0, 7, 23, 45, 99],
+    )
+    let values = loop_list(mut vm, data, lengths.1)
+    if columns == 4 && grow == 5 {
+        rn_store(mut vm, values + 16, 5)
+    }
+    for i in 0u64 .. columns {
+        let buf = rn_alloc_words(mut vm, [11 + i, 19, 21, 33, 47])
+        let h = rn_alloc_words(
+            mut vm,
+            [
+                buf,
+                1,
+                if grow == i {
+                    1
+                } else {
+                    5
+                },
+            ],
+        )
+        // The input can share live storage here only while it needs no reallocation.
+        let cell = if columns == 4 && grow == 4 && i == 2 {
+            native.EMPTY_LIST
+        } else if columns == 4 && grow == 5 && i == 1 && end <= lengths.1 {
+            values
+        } else {
+            h
+        }
+        rn_store(mut vm, cols + i * 8, cell)
+    }
+    let got = rn_exec(mut vm, [], b, [slot, values, start, end])
+    let mut words: List[u64] = [vm.reserve_calls, rn_load(vm, native.LIMIT), map.len(vm.live)]
+    for i in 0u64 .. columns {
+        let h = rn_load(vm, cols + i * 8)
+        let n = rn_load(vm, h + 8)
+        list.push(mut words, n)
+        list.push(mut words, rn_load(vm, h + 16))
+        for x in rn_bytes_from(vm, rn_load(vm, h), n * width) {
+            list.push(mut words, int.widen(x))
+        }
+    }
+    TurnRun(
+        result: take got,
+        status: vm.status,
+        left: rn_load(vm, RN_STEPS),
+        windows: rn_load(vm, RN_WINDOWS),
+        words: take words,
+    )
+}
+
+fn column_body(raw: ir.Body) -> ir.Body {
+    let body = auto_body(raw)
+    let Ok((_, take notes)) = lower.noted_body(raw) else {
+        fail("invalid loop")
+    }
+    let mut applied = false
+    for d in notes.decisions {
+        if d.reason == "append_columns" && d.outcome == "applied" {
+            applied = true
+        }
+    }
+    assert(applied, graph.print(body))
+    take body
+}
+
+@test
+fn appending_columns_restarts_at_the_first_short_or_full_list() {
+    for (ty, width) in [("u32", 4u64), ("u64", 8u64)] {
+        let src = "fn f(mut rows: List[List[\(ty)]], values: List[\(ty)], start: u64, n: u64) -> u64 {\nfor i in start .. n { list.push(mut rows[i], values[i]) }\nn\n}\n"
+        let raw = placed_loops(src)
+        let body = column_body(raw[0])
+        for (start, end) in [(0u64, 0u64), (4u64, 1u64), (0u64, 4u64), (1u64, 4u64), (1u64, 5u64)] {
+            for lengths in [(4u64, 4u64), (2u64, 4u64), (4u64, 2u64)] {
+                for grow in 0u64 .. 7 {
+                    for budget in [0u64, RN_NONE - 8] {
+                        let want = run_column_push(raw[0], width, start, end, lengths, grow, budget)
+                        let got = run_column_push(body, width, start, end, lengths, grow, budget)
+                        assert(
+                            got == want, "\(ty), \(start)..\(end), growth \(grow), used \(budget)",
+                        )
+                        if start == 0 && end == 4 && lengths == (4, 4) {
+                            if grow == 6 {
+                                assert(got.result == Some([4]) && got.words[0] == 0)
+                            }
+                            if grow < 5 && budget != 0 {
+                                assert(got.result == None && got.status == 7)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A wide row admits two groups and, from zero, a one-column tail.
+        // Force a growth or a refusal in every lane, including the tail.
+        for start in [0u64, 1u64] {
+            let fixed = swap(src, "start .. n", "\(start)u64 .. 9u64")
+            let code = placed_loops(fixed)
+            let fast = column_body(code[0])
+            let mut stores = 0u64
+            for inst in fast.insts {
+                if let ir.Store(..) = inst {
+                    stores += 1
+                }
+            }
+            // Each column in the fast group stores its new length and value.
+            assert(stores >= 8, graph.print(fast))
+            for lengths in [(9u64, 9u64), (7u64, 9u64), (9u64, 7u64)] {
+                for grow in start .. 10u64 {
+                    for budget in [0u64, RN_NONE - 8] {
+                        let want = run_column_push(code[0], width, start, 9, lengths, grow, budget)
+                        let got = run_column_push(fast, width, start, 9, lengths, grow, budget)
+                        assert(
+                            got == want, "\(ty), \(start)..9, growth \(grow), used \(budget)",
+                        )
+                        if lengths == (9, 9) && grow == 9 {
+                            assert(got.result == Some([9]) && got.words[0] == 0)
+                        }
+                        if lengths == (9, 9) && grow < 9 && budget != 0 {
+                            assert(got.result == None && got.status == 7)
+                        }
+                    }
+                }
+            }
+        }
+        for change in ["values[i] + 1", "values[i + 1]"] {
+            let other = placed_loops(swap(src, "values[i]", change))
+            let Ok((_, take notes)) = lower.noted_body(other[0]) else {
+                fail("invalid checked loop")
+            }
+            for d in notes.decisions {
+                assert(d.reason != "append_columns")
+            }
+        }
+    }
+}
+
+fn growth_trial(b: ir.Body, args: List[u64], room: u64) -> (Option[List[u64]], u64, u64) {
+    let mut vm = vm_with_room(room)
+    let got = rn_exec(mut vm, [], b, args)
+    assert(map.is_empty(vm.live) && map.is_empty(vm.charges))
+    assert(rn_load(vm, native.LIMIT) == RN_NONE - room)
+    (take got, vm.status, vm.reserve_calls)
+}
+
+@test
+fn list_push_runs_up_to_capacity_and_retries_growth_in_order() {
+    let src =
+        #|fn run(first: u64, end: u64, a: u64, b: u64) -> (u64, u64) {
+        #|    let mut out: List[u64] = list.with_capacity(4)
+        #|    for i in first .. end {
+        #|        list.push(mut out, int.wrapping_add(i * 29, a + b))
+        #|    }
+        #|    let mut sum = 0u64
+        #|    for x in out { sum = int.wrapping_add(int.wrapping_mul(sum, 11), x) }
+        #|    (list.len(out) * 1024 + list.capacity(out), sum)
+        #|}
+        #|
+    let raw = placed_loops(src)
+    let fast = auto_body(raw[0])
+    assert(
+        calls_runtime(fast, "select_word") && calls_runtime(fast, "list_reserve"),
+        graph.print(fast),
+    )
+    let last = int.U64_MAX / 29
+    let trials: List[
+        List[u64],
+    ] = [
+        [0u64, 0, 0, 0],
+        [91, 4, int.U64_MAX, 1],
+        [1, 2, 1, 5],
+        [2, 6, 1, 3],
+        [2, 7, 99, 123],
+        [0, 129, 9, 8],
+        [last - 4, last + 1, 2, 1],
+        [last - 2, last + 2, 0, 0],
+        [0, 13, int.U64_MAX, 1],
+        [last - 3, last + 2, 0, 0],
+    ]
+    let budgets: List[u64] = [0, 32, 95, 96, 191, RN_NONE]
+    for args in trials {
+        for room in budgets {
+            let want = growth_trial(raw[0], args, room)
+            let got = growth_trial(fast, args, room)
+            assert(
+                want
+                    == got, "\(args[0]) .. \(args[1]), room \(room), before status \(want.1), calls \(want.2), after status \(got.1), calls \(got.2)",
+            )
+            if room == RN_NONE && (args[1] == last + 2 || args[1] == 13) {
+                assert(got.0 == None && got.1 == OVER)
+            }
+            if args[1] == 129 {
+                if room == RN_NONE {
+                    let Some(result) = got.0 else {
+                        fail("missing list")
+                    }
+                    assert(result[0] == 129 * 1024 + 256)
+                } else {
+                    assert(got.0 == None && got.1 == 7)
+                }
+            }
+        }
+    }
+}
+
+@test
+fn appending_elements_keeps_growth_failures_and_the_original_copy() {
+    let src =
+        #|fn run(n: u64, width: u64) -> (u64, u64) {
+        #|    let mut from: Bytes = list.with_capacity(64)
+        #|    for i in 0u64 .. 64 { list.push(mut from, int.truncate(i)) }
+        #|    let mut out: Bytes = list.with_capacity(8)
+        #|    for i in 0u64 .. n {
+        #|        list.append(mut out, list.slice(from, 0, width))
+        #|        list.push(mut out, int.truncate(i))
+        #|    }
+        #|    let mut sum = 0u64
+        #|    for x in out { sum = int.wrapping_add(int.wrapping_mul(sum, 11), int.widen(x)) }
+        #|    (list.len(out) * 1024 + list.capacity(out), sum)
+        #|}
+        #|
+    let raw = placed_loops(src)
+    let fast = auto_body(raw[0])
+    // Only the source slice's bounds check and the reload after a successful
+    // reserve need a length. Neither append nor push reloads it on the hot path.
+    assert(calls_runtime(fast, "move_bytes") && loop_length_reads(fast) <= 2, graph.print(fast))
+    let widths: List[u64] = [0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 63, 64, 65]
+    let budgets: List[u64] = [0, 72, 96, 128, 192, RN_NONE]
+    for width in widths {
+        for room in budgets {
+            let want = growth_trial(raw[0], [9, width], room)
+            let got = growth_trial(fast, [9, width], room)
+            assert(want == got, "width \(width), room \(room)")
+            if room == RN_NONE {
+                assert((got.0 == None) == (width > 64))
+            }
+        }
+    }
+}
+
+@test
+fn a_byte_move_can_observe_a_length_through_a_join() {
+    // The source is either the first element (which stays 43), or the
+    // length word just decremented (3, 2, 1, 0). Its address escapes the
+    // element proof through the other incoming edge.
+    let src =
+        #|graph v1
+        #|values 17
+        #|addr a0 = v4 field 0
+        #|addr a1 = v5 field 0
+        #|addr a2 = v4 field 1
+        #|addr a3 = v4 field 1
+        #|addr a4 = v5 field 0
+        #|b0(v0):
+        #|  v1 = const 8
+        #|  v2 = const 4
+        #|  v3 = const 0
+        #|  v4 = call rt.list_one_block (v1, v2, v1, v1) fail b5
+        #|  address a0
+        #|  v5 = read a0
+        #|  v6 = add v4, v1
+        #|  v7 = const 43
+        #|  address a1
+        #|  store a1, v7
+        #|  branch v0, b1(v5), b1(v6)
+        #|b1(v8):
+        #|  v9 = const 1
+        #|  jump b2(v3, v3)
+        #|b2(v10, v11):
+        #|  v12 = lt u64 v10, v2
+        #|  branch v12, b3, b4
+        #|b3:
+        #|  address a2
+        #|  v13 = read a2
+        #|  v14 = sub v13, v9
+        #|  address a3
+        #|  store a3, v14
+        #|  call rt.move_bytes (v5, v8, v1)
+        #|  address a4
+        #|  v15 = read a4
+        #|  v16 = add v10, v9
+        #|  jump b2(v16, v15)
+        #|b4:
+        #|  call rt.free_list (v4)
+        #|  return v11
+        #|b5:
+        #|  propagate
+        #|
+    header_graphs("copy across a possible header", [src], 0, [([0], 0), ([1], 43)])
+}
+
+fn run_list_turns(
+    bodies: List[ir.Body],
+    f: u64,
+    replace: bool,
+    n: u64,
+    m: u64,
+    slot: u64,
+    start: u64,
+) -> (Option[List[u64]], u64, List[u64]) {
+    let mut vm = rn_vm()
+    let x = rn_alloc_words(mut vm, [7, 11, 13])
+    let y = rn_alloc_words(mut vm, [2, 3, 5])
+    let a = rn_alloc_words(mut vm, [x, n, 3])
+    let b = rn_alloc_words(mut vm, [y, m, 3])
+    let p = rn_alloc_words(mut vm, [a, b])
+    let args: List[u64] = if replace {
+        [p, 3u64, slot, start]
+    } else {
+        [p + 8, n, slot, start]
+    }
+    let got = rn_body(mut vm, bodies, f, args)
+    assert(vm.reserve_calls == 0 && map.len(vm.live) == 5 && map.is_empty(vm.charges))
+    let mut words: List[u64] = []
+    for base in [a, b, x, y] {
+        for j in 0u64 .. 3 {
+            list.push(mut words, rn_load(vm, base + 8 * j))
+        }
+    }
+    assert(rn_load(vm, p) == a && rn_load(vm, p + 8) == b)
+    (take got, vm.status, take words)
+}
+
+@test
+fn restoring_and_draining_lists_keep_the_first_fault_and_every_prior_store() {
+    let source =
+        #|type Pair { a: List[u64], b: List[u64] }
+        #|fn replace(mut p: Pair, turns: u64, slot: u64, start: u64) -> u64 {
+        #|    let mut total = start
+        #|    for _ in 0u64 .. turns {
+        #|        let Some(x) = list.pop(mut p.a) else { return total }
+        #|        let Some(y) = list.pop(mut p.b) else { return total }
+        #|        total += p.b[slot]
+        #|        list.push(mut p.a, y)
+        #|        total += x
+        #|        list.push(mut p.b, x)
+        #|    }
+        #|    total
+        #|}
+        #|fn drain(mut b: List[u64], n: u64, slot: u64, start: u64) -> u64 {
+        #|    let mut a: List[u64] = list.with_capacity(3)
+        #|    for k in 0u64 .. n { list.push(mut a, k) }
+        #|    let mut i = slot
+        #|    let mut total = start
+        #|    while let Some(x) = list.pop(mut a) {
+        #|        b[i] = b[i] ^ x
+        #|        i += 1
+        #|        total += 1
+        #|    }
+        #|    total
+        #|}
+        #|fn observed(mut b: List[u64], n: u64, slot: u64, start: u64) -> u64 {
+        #|    let mut a: List[u64] = list.with_capacity(3)
+        #|    for k in 0u64 .. n { list.push(mut a, k) }
+        #|    let mut i = slot
+        #|    let mut total = start
+        #|    while let Some(x) = list.pop(mut a) {
+        #|        b[i] = b[i] ^ x ^ total
+        #|        i += 1
+        #|        total += 1
+        #|    }
+        #|    total
+        #|}
+        #|fn main() -> u64 { 0 }
+        #|
+    let (m, _, raw) = wf_lower(source)
+    let done = led_loops(raw)
+    let replace = wf_fn_index(m, "replace")
+    let drain = wf_fn_index(m, "drain")
+    let observed = wf_fn_index(m, "observed")
+    // Only payload stores remain in the replacement turn. A drain whose
+    // count is read only after the loop gets a second copy of its store.
+    assert(count_inner_loop_mem_ops(done[replace]).1 == 2, graph.print(done[replace]))
+    let plain = count_inner_loop_mem_ops(done[observed]).1
+    assert(count_inner_loop_mem_ops(done[drain]).1 == plain + 1, graph.print(done[drain]))
+    for f in [replace, drain, observed] {
+        for n in 0u64 .. 4 {
+            for len in 0u64 .. 4 {
+                for slot in [0u64, 1u64, 3u64, RN_NONE] {
+                    for start in [0u64, RN_NONE, RN_NONE - 1, RN_NONE - 3] {
+                        let before = run_list_turns(raw, f, f == replace, n, len, slot, start)
+                        let after = run_list_turns(done, f, f == replace, n, len, slot, start)
+                        assert(
+                            before
+                                == after, "body \(f), n \(n), m \(len), slot \(slot), start \(start)",
+                        )
+                        if f != replace && n > 0 && slot >= len {
+                            assert(after.1 == int.widen(direct.cause_code(ir.Bounds)))
+                        }
+                        if f == replace && n > 0 && len > 1 && slot == 0 && start == RN_NONE - 3 {
+                            // Overflow after restoring only the first list.
+                            assert(after.0 == None && after.2[1] == n && after.2[4] == len - 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Exercise a destination grown to an unknown capacity, including
+    // empty drains, failed allocations and overflow after a prior store.
+    let grown = placed_loops(
+        #|fn run(n: u64, m: u64, offset: u64, seed: u64) -> (u64, u64) {
+        #|    let mut dst: List[u64] = list.with_capacity(1)
+        #|    for k in 0u64 .. m { list.push(mut dst, k) }
+        #|    let mut src: List[u64] = list.with_capacity(1)
+        #|    for k in 0u64 .. n { list.push(mut src, k ^ 73) }
+        #|    let mut i = offset
+        #|    let mut ticks = seed
+        #|    while let Some(x) = list.pop(mut src) {
+        #|        dst[i] = dst[i] ^ x
+        #|        i += 1
+        #|        ticks += 1
+        #|    }
+        #|    let mut sum = list.len(src)
+        #|    for x in dst { sum = int.wrapping_mul(sum, 11) ^ x }
+        #|    (ticks, sum)
+        #|}
+        #|
+        ,
+    )
+    let fast = auto_body(grown[0])
+    let trials: List[
+        List[u64],
+    ] = [
+        [0u64, 0, RN_NONE, RN_NONE],
+        [1, 0, 0, RN_NONE],
+        [4, 5, 1, 11],
+        [7, 7, 1, 27],
+        [9, 15, 2, RN_NONE - 4],
+        [19, 21, 0, 0],
+    ]
+    for args in trials {
+        for room in [0u64, 32u64, 88u64, 192u64, RN_NONE] {
+            let want = growth_trial(grown[0], args, room)
+            let got = growth_trial(fast, args, room)
+            assert(
+                want
+                    == got, "drain \(args[0]), slots \(args[1]), room \(room), before \(want.1) / \(want.2), after \(got.1) / \(got.2)",
+            )
+        }
+    }
+
+    // One incoming path seeded a value. Its fill cannot start at index zero.
+    let mixed = placed_loops(
+        #|fn run(n: u64, seed: bool, cap: u64) -> (u64, u64) {
+        #|    let mut xs: List[u64] = list.with_capacity(cap)
+        #|    if seed { list.push(mut xs, 17) }
+        #|    for k in 0u64 .. n { list.push(mut xs, k * 3) }
+        #|    let mut sum = list.capacity(xs)
+        #|    for x in xs { sum = int.wrapping_mul(sum, 11) ^ x }
+        #|    (list.len(xs), sum)
+        #|}
+        #|
+        ,
+    )
+    let joined = auto_body(mixed[0])
+    for n in [0u64, 1u64, 4u64, 7u64, 17u64] {
+        for initial in [0u64, 1u64] {
+            for cap in [1u64, 7u64] {
+                for budget in [0u64, 32u64, 56u64, 120u64, RN_NONE] {
+                    let args: List[u64] = [n, initial, cap]
+                    let expected = growth_trial(mixed[0], args, budget)
+                    assert(growth_trial(joined, args, budget) == expected)
+                    if budget == RN_NONE {
+                        let Some(returned) = expected.0 else {
+                            fail("missing fill")
+                        }
+                        assert(returned[0] == n + initial)
+                    }
+                }
+            }
+        }
+    }
 }

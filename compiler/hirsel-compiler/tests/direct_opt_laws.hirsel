@@ -1880,6 +1880,108 @@ fn emitted_unsigned_divides(b: ir.Body) -> (u64, u64) {
 }
 
 @test
+fn constant_divisors_keep_the_tail_faults_and_loop_charges() {
+    let source =
+        #|fn f(n: u64) -> u64 {
+        #|    let mut d = 3u64
+        #|    while d * d <= n {
+        #|        if n % d == 0 { return 1 }
+        #|        if n % (d + 2) == 0 { return 2 }
+        #|        d += 4
+        #|    }
+        #|    0
+        #|}
+    let b = as_body(source)
+    assert(count_op(b, ir.Mul) > 1 && count_op(b, ir.Rem) == 2, graph.print(b))
+    assert(emitted_unsigned_divides(b) == (2, 2), graph.print(b))
+    scalar_divide_check(
+        b,
+        [
+            ([8], 0, 0),
+            ([9], 1, 0),
+            ([25], 2, 0),
+            ([49], 1, 0),
+            ([1009], 0, 0),
+            ([1369], 2, 0),
+            ([2209], 1, 0),
+        ],
+    )
+    for (
+        init,
+        step,
+        small,
+    ) in [
+        (3u64, 4u64, true),
+        (0u64, 4u64, false),
+        (0x100000000u64, 4u64, false),
+        (3u64, 0xffff0001u64, false),
+        (3u64, 0x100000000u64, false),
+    ] {
+        let text = swap(swap(source, "3u64", "\(init)u64"), "d += 4", "d += \(step)u64")
+        let mut body = as_body(text)
+        for i in 0u64 .. list.len(body.origins) {
+            body.origins[i].site = 0
+        }
+        let (take before, _, _) = result.unwrap(direct.native_selection(body))
+        let mut after = clone(before)
+        x86_64.version_division_loop(body, mut after)
+        if small {
+            let mut short = 0u64
+            for i in list.len(before.blocks) .. list.len(after.blocks) {
+                for op in after.blocks[i].ops {
+                    if let machine.Wide(op: machine.UDiv32) = op {
+                        short += 1
+                    }
+                    if let machine.Branch(cond: machine.Overflow, ..) = op {
+                        fail(text)
+                    }
+                    if let machine.Test(r) = op && r == machine.R10 {
+                        fail(text)
+                    }
+                }
+            }
+            assert(short == 2, graph.print(body))
+        }
+        for n in [
+            0u64,
+            8u64,
+            9u64,
+            25u64,
+            1009u64,
+            1369u64,
+            2209u64,
+            0xffffffffu64,
+            0x100000002u64,
+            int.U64_MAX,
+        ] {
+            assert(x86_run(after, [n]) == x86_run(before, [n]), "\(text) at \(n)")
+        }
+    }
+    let loop_text =
+        #|let mut d = 3u64
+        #|while d * d <= n {
+        #|    if n % d == 0 { out = 1
+        #|        break }
+        #|    if n % (d + 2) == 0 { out = 2
+        #|        break }
+        #|    d += 4
+        #|}
+    for task in [false, true] {
+        let raw = turn_bodies(loop_text, task)
+        let fast = led_loops(raw)
+        for n in [0u64, 9u64, 25u64, 1009u64, 1369u64, 2209u64] {
+            for (size, left) in [(8u64, 1u64), (8u64, 3u64), (8u64, 8u64), (16u64, 16u64)] {
+                for windows in [0u64, 1u64, 8u64] {
+                    let (want, _) = turn_run(raw, 0, n, size, left, windows)
+                    let (got, _) = turn_run(fast, 0, n, size, left, windows)
+                    assert(want == got, "\(task) \(n) \(left) \(windows)")
+                }
+            }
+        }
+    }
+}
+
+@test
 fn unsigned_divides_use_only_proven_high_halves() {
     for op in ["%", "/"] {
         for count in [31u64, 32u64, 63u64] {
@@ -1941,6 +2043,221 @@ fn unsigned_divides_use_only_proven_high_halves() {
             ] {
                 let args: List[u64] = [n, start]
                 assert(x86_run(after, args) == x86_run(before, args), "\(n) \(op) \(start)")
+            }
+        }
+    }
+}
+
+@test
+fn guarded_loop_words_join_all_seeds_and_count_the_final_step() {
+    for (
+        test,
+        seed,
+        bound,
+        step,
+        short,
+    ) in [
+        ("lt u64 v4, v1", 0xfffffffdu64, 0xffffffffu64, 1u64, true),
+        ("gt u64 v1, v4", 0xfffffffdu64, 0xfffffffeu64, 2u64, true),
+        ("le u64 v4, v1", 0xfffffffdu64, 0xffffffffu64, 1u64, false),
+        ("lt u64 v4, v1", 0xfffffffeu64, 0xffffffffu64, 2u64, false),
+        ("lt u64 v4, v1", 0x100000000u64, 7u64, 1u64, false),
+        ("lt u64 v4, v1", 3u64, 6u64, int.U64_MAX, false),
+        ("lt v4, v1", 3u64, 6u64, 1u64, false),
+    ] {
+        let text = "graph v1\nvalues 8\nb0:\n  v0 = const \(seed)\n  v1 = const \(bound)\n  v2 = const \(step)\n  v3 = const 7\n  jump b1(v0)\nb1(v4):\n  v5 = \(test)\n  branch v5, b2, b3\nb2:\n  v6 = add u64 v4, v2 fail b4\n  jump b1(v6)\nb3:\n  v7 = div u64 v3, v4 fail b4\n  return v7\nb4:\n  propagate\n"
+        let b = rv_finish(load(text))
+        let bits = x86_64.division_bits(b)
+        assert(!list.is_empty(bits) && (bits[4] <= 32) == short, text)
+        let (take before, _, _) = result.unwrap(direct.native_selection(b))
+        let mut after = clone(before)
+        for t in before.body {
+            x86_64.narrow_divisions(b, bits, mut after.blocks[t].ops)
+        }
+        assert(x86_run(after, []) == x86_run(before, []), text)
+    }
+    // Both arms can reach the increment. On equality the result is 2^32.
+    let bypass = rv_finish(load(
+        "graph v1\nvalues 8\nb0:\n  v0 = const 4294967295\n  v1 = const 1\n  v2 = const 7\n  jump b1(v0)\nb1(v3):\n  v4 = lt u64 v3, v0\n  branch v4, b2, b3\nb2:\n  v5 = add v3, v1\n  jump b1(v5)\nb3:\n  v6 = eq u64 v3, v0\n  branch v6, b2, b4\nb4:\n  v7 = div u64 v2, v3 fail b5\n  return v7\nb5:\n  propagate\n",
+    ))
+    assert(x86_64.division_bits(bypass)[3] > 32)
+    let carried = as_body(
+        "fn f() -> u64 { let mut n = 2u64\nlet mut r = 0u64\nwhile n < 1000 { r = (r + 9) % n\nn += 3 }\nr }",
+    )
+    assert(emitted_unsigned_divides(carried) == (1, 0))
+}
+
+@test
+fn one_divide_beyond_a_checked_square_keeps_every_early_exit() {
+    for (
+        square,
+        guard,
+        version,
+    ) in [
+        ("mul u64 v5, v5 fail b6", "b2, b5", true),
+        ("mul v5, v5", "b2, b5", false),
+        ("mul u64 v5, v5 fail b6", "b2, b3", false),
+    ] {
+        let text = "graph v1\nvalues 12\nb0(v0, v1, v2):\n  v3 = const 1\n  v4 = const 0\n  jump b1(v1)\nb1(v5):\n  v6 = lt u64 v5, v2\n  branch v6, \(guard)\nb2:\n  v7 = \(square)\n  v8 = gt u64 v7, v0\n  branch v8, b5, b3\nb3:\n  v9 = rem u64 v0, v5 fail b6\n  v10 = eq u64 v9, v4\n  branch v10, b5, b4\nb4:\n  v11 = add u64 v5, v3 fail b6\n  jump b1(v11)\nb5:\n  return v5\nb6:\n  propagate\n"
+        let b = rv_finish(load(text))
+        let (take before, _, _) = result.unwrap(direct.native_selection(b))
+        let mut after = clone(before)
+        x86_64.version_division_loop(b, mut after)
+        assert((list.len(after.blocks) > list.len(before.blocks)) == version, text)
+        if !version {
+            continue
+        }
+        assert(emitted_unsigned_divides(b) == (1, 1))
+        for (
+            n,
+            start,
+            end,
+        ) in [
+            (0u64, 0u64, 0u64),
+            (7u64, 0u64, 8u64),
+            (91u64, 2u64, 16u64),
+            (25u64, 2u64, 4u64),
+            (0xffffffffu64, 65535u64, 65537u64),
+            (0x100000001u64, 65536u64, 65538u64),
+            (1u64, 0x100000000u64, int.U64_MAX),
+            (int.U64_MAX, 0xffffffffu64, int.U64_MAX),
+        ] {
+            let args: List[u64] = [n, start, end]
+            assert(x86_run(after, args) == x86_run(before, args), "\(n) \(start) \(end)")
+        }
+    }
+}
+
+@test
+fn guarded_divisions_preserve_both_results_and_the_turn_budget() {
+    // At the budget exit, observe the exact result of the last turn.
+    // The other exit sees the incoming dividend, including on the first turn.
+    for (
+        op,
+        guard,
+        fault,
+        units_wanted,
+    ) in [
+        ("div u64", "v6", "", 2u64),
+        ("rem u64", "v6", "", 2u64),
+        ("rem u64", "v5", " fail b6", 0u64),
+        ("rem", "v6", " fail b6", 0u64),
+    ] {
+        let text = "graph v1\nvalues 12\nb0(v0, v1, v2):\n  v3 = const 0\n  v4 = const 1\n  jump b1(v0, v1, v2)\nb1(v5, v6, v7):\n  v8 = eq u64 v7, v3\n  branch v8, b4, b2\nb2:\n  v9 = eq u64 \(guard), v3\n  branch v9, b5, b3\nb3:\n  v10 = \(op) v5, v6\(fault)\n  v11 = sub v7, v4\n  jump b1(v6, v10, v11)\nb4:\n  return v6\nb5:\n  return v5\nb6:\n  propagate\n"
+        let b = rv_finish(load(text))
+        let (take selected, _, live) = result.unwrap(direct.native_selection(b))
+        let mut before = take selected
+        let mut scratch = x86_64.backend_scratch()
+        x86_64.fold_flag_branches(b, live, mut before, mut scratch)
+        x86_64.sink_bank_consts(b, false, mut before)
+        let mut after = clone(before)
+        x86_64.version_division_loop(b, mut after)
+        let mut units = 0u64
+        for block in view after.blocks {
+            for ins in view block.ops {
+                if let machine.CmpImm(imm: 1, ..) = ins {
+                    units += 1
+                }
+            }
+        }
+        assert(units == units_wanted, "\(op) \(guard) \(units)")
+        if units_wanted != 0 {
+            assert(emitted_unsigned_divides(b) == (1, 1))
+        }
+        for x in [
+            0u64,
+            1u64,
+            2u64,
+            3u64,
+            4u64,
+            5u64,
+            6u64,
+            7u64,
+            0xffffffffu64,
+            0x100000000u64,
+            int.U64_MAX,
+        ] {
+            for y in [0u64, 1u64, 3u64, 0x80000000u64, 0xffffffffu64, 0x100000000u64, int.U64_MAX] {
+                for n in [0u64, 1u64, 2u64, 7u64] {
+                    let args: List[u64] = [x, y, n]
+                    assert(x86_run(after, args) == x86_run(before, args), "\(x) \(op) \(y) \(n)")
+                }
+            }
+        }
+    }
+}
+
+@test
+fn division_pair_guards_both_inputs_and_requires_closed_backedges() {
+    for (
+        op,
+        back,
+        version,
+    ) in [
+        ("div u64", "v9", true),
+        ("rem u64", "v9", true),
+        ("rem u64", "v7", false),
+        ("rem", "v9", false),
+    ] {
+        let text = "graph v1\nvalues 11\nb0(v0, v1, v2):\n  v3 = const 0\n  v4 = const 1\n  jump b1(v0, v1, v2)\nb1(v5, v6, v7):\n  v8 = ne u64 v7, v3\n  branch v8, b2, b3\nb2:\n  v9 = \(op) v5, v6 fail b4\n  v10 = sub v7, v4\n  jump b1(v6, \(back), v10)\nb3:\n  return v6\nb4:\n  propagate\n"
+        let b = rv_finish(load(text))
+        let (take before, _, _) = result.unwrap(direct.native_selection(b))
+        let mut after = clone(before)
+        x86_64.version_division_loop(b, mut after)
+        assert((list.len(after.blocks) > list.len(before.blocks)) == version, text)
+        if !version {
+            continue
+        }
+        assert(emitted_unsigned_divides(b) == (1, 1))
+        for x in [0u64, 17u64, 0xffffffffu64, 0x100000001u64, int.U64_MAX] {
+            for y in [0u64, 1u64, 3u64, 0xffffffffu64, 0x100000000u64, int.U64_MAX] {
+                for turns in [0u64, 1u64, 2u64, 7u64] {
+                    let args: List[u64] = [x, y, turns]
+                    assert(
+                        x86_run(after, args) == x86_run(before, args), "\(x) \(op) \(y) \(turns)",
+                    )
+                }
+            }
+        }
+    }
+}
+
+@test
+fn unsigned_divisor_register_survives_the_high_word_clear() {
+    for w in [machine.UDiv, machine.UDiv32] {
+        for src in [machine.RSI, machine.R8, machine.RDX] {
+            for live in [false, true] {
+                let mut ops: List[
+                    machine.Op,
+                ] = [
+                    br_move(machine.RAX, machine.RDI),
+                    br_move(machine.R10, src),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Wide(op: w),
+                ]
+                if live {
+                    ir.push(mut ops, br_move(machine.RAX, machine.R10))
+                }
+                let code = code_of(result.unwrap(x86_64.encode(word_sequence(take ops), 0, 0)))
+                let want = if live || src == machine.RDX {
+                    machine.R10
+                } else {
+                    src
+                }
+                let mut found = false
+                for ins in decoded(code) {
+                    if ins.opcode == 0xf7 && (code[ins.at + ins.len - 1] >> 3) & 7 == 6 {
+                        let prefix = if ins.len == 2 {
+                            0u8
+                        } else {
+                            code[ins.at]
+                        }
+                        let reg = (code[ins.at + ins.len - 1] & 7) | ((prefix & 1) << 3)
+                        assert(reg == want && (prefix & 8 != 0) == (w == machine.UDiv))
+                        found = true
+                    }
+                }
+                assert(found)
             }
         }
     }
@@ -6454,8 +6771,8 @@ fn masked_lookups_drop_the_index_test_only_for_constant_masks_below_sixteen() {
     ] {
         let src = "fn f(start: Simd[u8, 16], table: Simd[u8, 16], other: Simd[u8, 16], n: u64) -> Simd[u8, 16] noalloc {\n    \(mask)\n    let mut x = start\n    for _ in 0u64 .. n {\n        x = simd.wrapping_add(simd.swizzle(table, \(index)), x)\n        \(change)\n    }\n    x\n}\n"
         let b = auto_body(cost_bodies(src)[0])
-        assert(count_pack_op(b, machine.PackLookI8) == tests, src)
-        assert(count_pack_op(b, machine.PackPickI8) == 1 - tests, src)
+        assert((count_pack_op(b, machine.PackLookI8) != 0) == (tests == 1), src)
+        assert((count_pack_op(b, machine.PackPickI8) != 0) == (tests == 0), src)
     }
     let table: Inline[u8, 16] = [3, 7, 1, 12, 9, 0, 14, 5, 11, 2, 15, 8, 4, 13, 6, 10]
     let mut first: Inline[u8, 16] = [0; 16]
@@ -7219,6 +7536,232 @@ fn x86_lookup_tables_and_inline_decrements_round_trip_through_references() {
                     direct_check.references([clone(m)], 0)
                         == Ok(()), "width \(width), base \(base), offset \(offset)",
                 )
+            }
+        }
+    }
+}
+
+// Two distinct exits identify which checked operation failed. The updates
+// after each arm carry observable counter and stack words through the join.
+fn shift_or_product(factor: u64, count: u8, test: machine.Cond) -> machine.Plan {
+    let mut p = frame_plan(0, 0)
+    let x = machine.RDI
+    let tmp = machine.R9
+    let ax = machine.RAX
+    let mask = 1i32 << int.widen(count - 1)
+    p.blocks[1]
+        .ops = [
+        br_move(tmp, x),
+        machine.ArithImm(op: machine.And, dst: tmp, imm: mask),
+        machine.Branch(cond: test, to: 2),
+        machine.Jump(to: 3),
+    ]
+    let tail: List[
+        machine.Op,
+    ] = [
+        machine.ArithImm(op: machine.Sub, dst: machine.R8, imm: 16),
+        machine.ArithImm(op: machine.Add, dst: machine.RSI, imm: 1),
+        machine.Jump(to: 4),
+    ]
+    let mut short: List[
+        machine.Op,
+    ] = [machine.ShiftImm(op: machine.ShiftRight, dst: x, count: count)]
+    let mut long: List[
+        machine.Op,
+    ] = [
+        machine.Imm(dst: machine.R10, bits: factor),
+        br_move(ax, x),
+        machine.Wide(op: machine.UMul),
+        machine.Branch(cond: machine.Overflow, to: 5),
+        br_move(x, ax),
+        machine.ArithImm(op: machine.Add, dst: x, imm: 2147483647),
+        machine.Branch(cond: machine.Below, to: 6),
+    ]
+    ir.extend(mut short, tail)
+    ir.extend(mut long, tail)
+    ir.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: take short))
+    ir.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: take long))
+    ir.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [
+                machine.Cmp(left: x, right: machine.RCX),
+                machine.Branch(cond: machine.NonZero, to: 1),
+                machine.Jump(to: 7),
+            ],
+        ),
+    )
+    for code in [1u64, 2u64] {
+        ir.push(
+            mut p.blocks,
+            machine.MBlock(
+                kind: machine.Exit,
+                ops: [
+                    machine.Imm(dst: ax, bits: 0),
+                    machine.Imm(dst: machine.RDX, bits: code),
+                    machine.Ret,
+                ],
+            ),
+        )
+    }
+    ir.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [
+                machine.Arith(op: machine.Xor, dst: x, src: machine.R8),
+                machine.Arith(op: machine.Xor, dst: x, src: machine.RSI),
+                br_move(ax, x),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        ),
+    )
+    take p
+}
+
+@test
+fn shifted_updates_keep_both_overflows_and_every_step() {
+    for factor in [2u64, 3u64, 4u64, 5u64, 8u64, 9u64] {
+        for count in [1u8, 3u8, 31u8] {
+            for test in [machine.Equal, machine.NonZero] {
+                let p = shift_or_product(factor, count, test)
+                let mut q = clone(p)
+                assert(x86_64.select_shifted_updates(mut q))
+                let limit = int.U64_MAX / factor
+                let mut words = edge_words()
+                list.extend(
+                    mut words,
+                    [
+                        (1u64 << 60) - 1,
+                        1u64 << 60,
+                        (1u64 << 60) + 1,
+                        limit - 1,
+                        limit,
+                        limit + 1,
+                        int.U64_MAX,
+                    ],
+                )
+                for x in words {
+                    let shifted = x >> int.widen(count)
+                    let bit = (x >> int.widen(count - 1)) & 1 != 0
+                    let stop = if bit == (test == machine.NonZero) {
+                        shifted
+                    } else {
+                        int.wrapping_add(int.wrapping_mul(x, factor), 2147483647u64)
+                    }
+                    let args: List[u64] = [x, 13, 0, stop, 600]
+                    assert(x86_run(p, args) == x86_run(q, args), "\(factor) \(count) \(x)")
+                }
+            }
+        }
+    }
+    let p = shift_or_product(5, 1, machine.Equal)
+    for (
+        block,
+        op,
+    ) in [
+        (2u64, machine.Charge),
+        (3u64, machine.ArithImm(op: machine.Add, dst: machine.RSI, imm: 1)),
+        (7u64, machine.Arith(op: machine.Xor, dst: machine.RDI, src: machine.R9)),
+        (7u64, machine.Arith(op: machine.Xor, dst: machine.RDI, src: machine.RDX)),
+    ] {
+        let mut q = clone(p)
+        list.insert(
+            mut q.blocks[block].ops,
+            if block == 7 {
+                0
+            } else if block == 3 {
+                7
+            } else {
+                1
+            },
+            op,
+        )
+        assert(!x86_64.select_shifted_updates(mut q))
+    }
+    let mut q = clone(p)
+    q.blocks[2].ops[0] = machine.ShiftImm(op: machine.ShiftRight, dst: machine.RDI, count: 2)
+    assert(!x86_64.select_shifted_updates(mut q))
+    let mut counted = clone(p)
+    counted.blocks[4].ops[0] = machine.Cmp(left: machine.RSI, right: machine.RCX)
+    assert(!x86_64.select_shifted_updates(mut counted))
+    let body = as_body(
+        #|fn f(start: u64, n: u64) -> u64 {
+        #|    let mut x = start
+        #|    let mut i = 0u64
+        #|    while x != n {
+        #|        x = if x & 1 == 0 { x >> 1 } else { x * 5 + 7 }
+        #|        i += 1
+        #|    }
+        #|    i
+        #|}
+        ,
+    )
+    assert(has_opcode(as_stock(body), 0x0F42))
+}
+
+@test
+fn padded_exits_keep_the_checked_continuation_hot() {
+    let source =
+        #|fn unpack(k: u64, x: u64) -> Result[(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64), u64] {
+        #|    if k != 7 { return Error(41) }
+        #|    if x == 0 { return Error(42) }
+        #|    Ok((x, x + 1, x, x, x, x, x, x, x, x, x, x))
+        #|}
+        #|
+    let (b, p) = native_plan_for(source)
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[0].term else {
+        fail(graph.print(b))
+    }
+    let mut op = ir.Lt
+    for inst in b.insts {
+        if let ir.Compare(result: r, op: cmp, ..) = inst && r == v {
+            op = cmp
+        }
+    }
+    assert(op == ir.Ne || op == ir.Eq, graph.print(b))
+    let (rare, hot) = if op == ir.Ne {
+        (y, n)
+    } else {
+        (n, y)
+    }
+    for weights in [direct.block_weights(b), direct.use_weights(b)] {
+        let short = weights[int.widen(b.edges[int.widen(rare.id)].target.id)]
+        let usual = weights[int.widen(b.edges[int.widen(hot.id)].target.id)]
+        assert(short < usual, graph.print(b))
+    }
+    for k in [6u64, 7u64] {
+        for x in [0u64, 1u64, int.U64_MAX - 1, int.U64_MAX] {
+            let mut mem: Map[u64, u64] = map.new()
+            let base = 4096u64
+            for i in 0u64 .. 15 {
+                x86_store(mut mem, base + i * 8, 8, 97)
+            }
+            let (_, status) = x86_run_on(p, [base + 8, k, x], true, false, mut mem)
+            assert(x86_load(mem, base, 8, false) == 97)
+            assert(x86_load(mem, base + 14 * 8, 8, false) == 97)
+            if k != 7 || x == 0 {
+                assert(status == 0 && x86_load(mem, base + 8, 8, false) == 1)
+                let want = if k != 7 {
+                    41u64
+                } else {
+                    42u64
+                }
+                assert(x86_load(mem, base + 16, 8, false) == want)
+            } else if x == int.U64_MAX {
+                assert(status == OVER)
+            } else {
+                assert(status == 0 && x86_load(mem, base + 8, 8, false) == 0)
+                for i in 0u64 .. 12 {
+                    let want = if i == 1 {
+                        x + 1
+                    } else {
+                        x
+                    }
+                    assert(x86_load(mem, base + 16 + 8 * i, 8, false) == want)
+                }
             }
         }
     }

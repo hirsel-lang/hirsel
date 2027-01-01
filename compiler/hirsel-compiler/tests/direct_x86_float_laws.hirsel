@@ -3406,7 +3406,11 @@ fn xf_run_memory(
             } else if m >> 6 != 3 {
                 let (addr, next_pc) = xf_mem_addr(code, pc, m, xx, bx, gpr)
                 pc = next_pc
-                if op == 0x7E && pp == 2 {
+                if op == 0x7E && pp == 1 && (b == 0xC5 || fields & 0x80 == 0) {
+                    let bits = xmm[reg] & LOW32
+                    list.push(mut stores, (addr, bits))
+                    ir.map_insert(mut mem, addr, bits)
+                } else if op == 0x7E && pp == 2 {
                     xmm[reg] = slot_word(mem, addr)
                 } else if pp == 3 && (op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E) {
                     xmm[reg] = xf_arith(true, op, xmm[vvvv], slot_word(mem, addr))
@@ -3465,7 +3469,11 @@ fn xf_run_memory(
             } else if m >> 6 != 3 {
                 let (addr, next_pc) = xf_mem_addr(code, pc, m, xx, bx, gpr)
                 pc = next_pc
-                if op == 0x7E && legacy == 0xF3 {
+                if op == 0x7E && legacy == 0x66 && !w {
+                    let bits = xmm[reg] & LOW32
+                    list.push(mut stores, (addr, bits))
+                    ir.map_insert(mut mem, addr, bits)
+                } else if op == 0x7E && legacy == 0xF3 {
                     xmm[reg] = slot_word(mem, addr)
                 } else if legacy == 0xF2 && (op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E) {
                     xmm[reg] = xf_arith(true, op, xmm[reg], slot_word(mem, addr))
@@ -5132,6 +5140,131 @@ fn sse_memory_operand_folding_handles_f64_f32_and_blocks_across_stores() {
 }
 
 @test
+fn x86_field_dwords_keep_exact_bits_and_live_word_copies() {
+    let b = lowered_first_body("fn f(x: u64) -> u64 { x }\n")
+    let Ok((_, _, take live)) = direct.native_selection(b) else {
+        fail("base selection")
+    }
+    for src in [18u8, 24u8, 31u8] {
+        let transfer = machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(src))
+        let field = machine.Field(base: machine.RSI, offset: 24)
+        let store = machine.StoreNarrow(src: machine.RAX, width: 4)
+        let zero = machine.Imm(dst: machine.RAX, bits: 0)
+        let clear = machine.Imm(dst: machine.RDX, bits: 0)
+        let mut p = frame_plan(0, 0)
+        p.blocks[0].ops = []
+        p.blocks[1].ops = [field, transfer, store, zero, clear, machine.Ret]
+        let portable = code_of(encoded(p, 0, 0))
+        let wide = x86_v3_code(b, live, [field, transfer, store, zero, clear])
+        for code in [portable, wide] {
+            for bits in [0u64, 0x7ff00000ffc12345u64, ALL, 0x3ff0000080000000u64] {
+                let mut regs: List[u64] = []
+                list.fill(mut regs, 32, 0)
+                regs[int.widen(machine.RSI)] = 0x10000
+                regs[int.widen(src)] = bits
+                let (addr, got, xmm) = xf_run_store_seq(code, regs)
+                assert(addr == 0x10018 && got == (bits & LOW32) && xmm[int.widen(src) - 16] == bits)
+            }
+        }
+        let keep = machine.Field(base: machine.RAX, offset: 24)
+        let cases: List[List[machine.Op]] = [
+            [field, transfer, store],
+            [keep, transfer, store, zero],
+            [field, transfer, machine.StoreNarrow(src: machine.RAX, width: 2), zero],
+        ]
+        for ops in cases {
+            p.blocks[1].ops = clone(ops)
+            list.push(mut p.blocks[1].ops, clear)
+            list.push(mut p.blocks[1].ops, machine.Ret)
+            let code = code_of(encoded(p, 0, 0))
+            let mut copied = false
+            for insn in decoded(code) {
+                if insn.opcode == 0x0F7E {
+                    copied = code[insn.at + insn.len - 1] >> 6 == 3
+                }
+            }
+            assert(copied, audit_hex(code))
+        }
+    }
+}
+
+@test
+fn x86_low_bit_clear_reuses_only_the_zero_flag() {
+    let b = lowered_first_body("fn f(x: u64) -> u64 { x }\n")
+    let Ok((_, _, take live)) = direct.native_selection(b) else {
+        fail("base selection")
+    }
+    let less = machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: -1)
+    for cond in [machine.Equal, machine.NonZero, machine.Below, machine.Above] {
+        let ops: List[machine.Op] = [
+            machine.Address(dst: machine.R9, at: less),
+            machine.Arith(op: machine.And, dst: machine.RSI, src: machine.R9),
+            machine.Select(cond: cond, dst: machine.RAX, src: machine.RDI),
+            machine.Imm(dst: machine.RDX, bits: 0),
+        ]
+        let code = x86_v3_code(b, live, ops)
+        let mut low_bit = false
+        for ins in decoded(code) {
+            let i = ins.at
+            if code[i] == 0xC4 && (code[i + 1] & 31) == 2 && code[i + 3] == 0xF3 {
+                assert(((code[i + 4] >> 3) & 7) == 1)
+                low_bit = true
+            }
+        }
+        assert(low_bit == (cond == machine.Equal || cond == machine.NonZero), audit_hex(code))
+    }
+}
+
+@test
+fn indexed_single_updates_keep_the_store_width_and_address_inputs() {
+    let unscaled = machine.Sum(base: machine.RDI, index: machine.R8, shift: 0, offset: 0)
+    let scaled = machine.Sum(base: machine.RDI, index: machine.RSI, shift: 2, offset: 0)
+    // The transfer between the field and the store may overwrite the original base.
+    for tmp in [machine.RAX, machine.RDI] {
+        let p = word_sequence([
+            br_move(19, machine.RDX),
+            br_move(machine.R8, machine.RSI),
+            machine.ShiftImm(op: machine.ShiftLeft, dst: machine.R8, count: 2),
+            machine.Address(dst: machine.RSI, at: unscaled),
+            machine.LoadAt(dst: machine.RAX, at: unscaled, width: 4, signed: false),
+            br_move(18, machine.RAX),
+            machine.Float(op: machine.FAdd, wide: false, dst: 18, left: 19, right: 18),
+            machine.Field(base: machine.RSI, offset: 0),
+            br_move(tmp, 18),
+            machine.StoreNarrow(src: tmp, width: 4),
+            machine.Imm(dst: machine.RAX, bits: 0),
+        ])
+        let mut q = clone(p)
+        x86_64.tighten(mut q)
+        let mut folded = false
+        for op in view q.blocks[1].ops {
+            if let machine.StoreAt(at: addr, width: 4, ..) = op {
+                folded = addr == scaled
+            }
+        }
+        assert(folded == (tmp == machine.RAX))
+        if folded {
+            let code = code_of(encoded(q, 0, 0))
+            // movd [rdi + rsi*4], xmm2
+            assert(has_bytes(code, b"\x66\x0f\x7e\x14\xb7"), audit_hex(code))
+        }
+        let base = X86_RBP - 4096
+        for plan in [p, q] {
+            for i in [0u64, 1u64, 11u64] {
+                let addr = base + 4 * i
+                for v3 in [false, true] {
+                    let mut mem: Map[u64, u64] = map.new()
+                    x86_store(mut mem, addr & ~7, 8, 0xbfc00000bfc00000)
+                    assert(x86_run_on(plan, [base, i, 0x40100000], v3, false, mut mem) == (0, 0))
+                    assert(x86_load(mem, addr, 4, false) == 0x3f400000)
+                    assert(x86_load(mem, addr ^ 4, 4, false) == 0xbfc00000)
+                }
+            }
+        }
+    }
+}
+
+@test
 fn raw_xmm_stores_keep_every_bit_and_only_drop_dead_word_copies() {
     let indexed = machine.Sum(base: machine.RSI, index: machine.R11, shift: 3, offset: -8)
     for src in [18u8, 24u8, 31u8] {
@@ -5954,4 +6087,479 @@ fn e4_float_facts_loop_narrow_underflow_and_square_sum_sqrt_laws() {
                 && tag != direct.CANON_ONLY_F64, "hypot_signed kept CANON_F64:\n\(graph.print(hb))",
         )
     }
+}
+
+fn signed_range_plan(h: i32, flipped: bool) -> machine.Plan {
+    let mut p = frame_plan(0, 0)
+    let r = machine.RDI
+    let (upper, yes, no) = if flipped {
+        (machine.LessEq, 2u64, 5u64)
+    } else {
+        (machine.Greater, 5u64, 2u64)
+    }
+    let (zero, sign, a, b) = if flipped {
+        (machine.Test(r), machine.GreaterEq, 4u64, 3u64)
+    } else {
+        (machine.CmpImm(left: r, imm: 0), machine.Less, 3u64, 4u64)
+    }
+    p.blocks[1]
+        .ops = [
+        machine.CmpImm(left: r, imm: h),
+        machine.Branch(cond: upper, to: yes),
+        machine.Jump(to: no),
+    ]
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [zero, machine.Branch(cond: sign, to: a), machine.Jump(to: b)],
+        ),
+    )
+    for value in [1u64, 2u64, 3u64] {
+        list.push(
+            mut p.blocks,
+            machine.MBlock(
+                kind: machine.Exit,
+                ops: [
+                    machine.Imm(dst: machine.RAX, bits: value),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        )
+    }
+    take p
+}
+
+@test
+fn scalar_loop_exits_keep_signed_ranges_nan_words_and_frame_values() {
+    for flipped in [false, true] {
+        for h in [0i32, 1i32, 57i32, 2147483647i32] {
+            let p = signed_range_plan(h, flipped)
+            let mut q = clone(p)
+            x86_64.select_signed_ranges(mut q)
+            let machine.Branch(cond: machine.Above, to: 2) = q.blocks[1].ops[1] else {
+                fail("expected one unsigned range check")
+            }
+            let top: u64 = int.truncate::[i64, u64](int.widen::[i32, i64](h))
+            for x in [
+                0u64,
+                1u64,
+                top,
+                top + 1,
+                int.U64_MAX,
+                0x8000000000000000u64,
+                0x7FFFFFFFFFFFFFFFu64,
+            ] {
+                assert(x86_run(p, [x]) == x86_run(q, [x]))
+            }
+        }
+    }
+    // A negative upper bound, a visible effect, a different input or an
+    // additional predecessor all prevent the change.
+    for mode in 0u64 .. 4 {
+        let mut p = signed_range_plan(
+            if mode == 0 {
+                -1
+            } else {
+                23
+            },
+            false,
+        )
+        if mode == 1 {
+            list.insert(mut p.blocks[2].ops, 0, machine.Imm(dst: machine.R9, bits: 1))
+        } else if mode == 2 {
+            p.blocks[2].ops[0] = machine.Test(machine.RSI)
+        } else if mode == 3 {
+            list.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: [machine.Jump(to: 2)]))
+        }
+        x86_64.select_signed_ranges(mut p)
+        let machine.Branch(cond: machine.Greater, to: 5) = p.blocks[1].ops[1] else {
+            fail("unsafe range change")
+        }
+    }
+
+    let mut plan = frame_plan(0, 0)
+    plan.blocks[0].ops = []
+    plan.blocks[1]
+        .ops = [
+        machine.CanonFloat(wide: true, dst: 24, src: 24),
+        machine.CanonFloat(wide: true, dst: 25, src: 25),
+        machine.Float(op: machine.FSub, wide: true, dst: machine.R9, left: 18, right: 19),
+        machine.Lea(dst: machine.R10, slot: 200),
+        machine.Store(src: machine.R9),
+        machine.Imm(dst: machine.RAX, bits: 0),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ]
+    let code = code_of(encoded(plan, 0, 0))
+    let mut branches = 0u64
+    let mut direct = false
+    for op in decoded(code) {
+        if op.opcode == 0x0F8A {
+            branches += 1
+        }
+        if op.opcode == 0x0FD6 {
+            direct = true
+        }
+        assert(op.opcode != 0x0F7E)
+    }
+    assert(branches == 2 && direct)
+    let words = [
+        0u64,
+        0x8000000000000000u64,
+        0x7FF0000000000000u64,
+        0x7FF0000000000001u64,
+        0xFFF8000000001234u64,
+        float.to_bits64(3.25),
+    ]
+    for x in words {
+        for y in words {
+            let mut regs: List[u64] = []
+            list.fill(mut regs, 32, 0)
+            regs[int.widen(machine.RBP)] = 0x10000
+            regs[24] = x
+            regs[25] = y
+            regs[18] = x
+            regs[19] = y
+            let (addr, value, xmm) = xf_run_store_seq(code, regs)
+            assert(addr == 0x10000 - 208 && value == host_binary64(1, x, y))
+            assert(xmm[8] == host_unary64(6, x) && xmm[9] == host_unary64(6, y))
+        }
+    }
+    // A term separates normalization sites. A live word still has to be produced.
+    list.insert(mut plan.blocks[1].ops, 1, machine.Term)
+    plan.blocks[1].ops[6] = br_move(machine.RAX, machine.R9)
+    let mut separate = 0u64
+    for op in decoded(code_of(encoded(plan, 0, 0))) {
+        if op.opcode == 0x0F8A {
+            separate += 1
+        }
+        assert(op.opcode != 0x0FD6)
+    }
+    assert(separate == 3)
+}
+
+fn double_recurrences(immediate: bool) -> machine.Plan {
+    let mut p = frame_plan(16, 0)
+    p.blocks[1]
+        .ops = [
+        br_move(24, machine.RDI),
+        br_move(25, machine.RSI),
+        br_move(26, machine.RSI),
+        machine.Move(dst: machine.Slot(8), src: machine.Reg(machine.RDI)),
+        machine.Imm(dst: machine.RCX, bits: 0),
+        machine.Jump(to: 2),
+    ]
+    let test = if immediate {
+        machine.CmpImm(left: machine.RDX, imm: 0)
+    } else {
+        machine.Cmp(left: machine.RDX, right: machine.RCX)
+    }
+    let addend = machine.Sum(base: machine.RBP, index: machine.NO_REG, shift: 0, offset: -16)
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [test, machine.Branch(cond: machine.Above, to: 3), machine.Jump(to: 4)],
+        ),
+    )
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [
+                machine.Float(op: machine.FSub, wide: true, dst: 24, left: 24, right: 26),
+                machine.FloatAt(op: machine.FAdd, wide: true, dst: 25, left: 25, at: addend),
+                machine.ArithImm(op: machine.Sub, dst: machine.RDX, imm: 1),
+                machine.CanonFloat(wide: true, dst: 24, src: 24),
+                machine.CanonFloat(wide: true, dst: 25, src: 25),
+                machine.Jump(to: 2),
+            ],
+        ),
+    )
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [br_move(machine.RAX, 24), br_move(machine.RDX, 25), machine.Ret],
+        ),
+    )
+    take p
+}
+
+@test
+fn double_recurrences_normalize_only_on_observed_exits() {
+    let words = [
+        0u64,
+        0x8000000000000000u64,
+        1u64,
+        0x7FF0000000000000u64,
+        0xFFF0000000000000u64,
+        0x7FF0000000000001u64,
+        0xFFF8000000001234u64,
+        float.to_bits64(3.25),
+        float.to_bits64(0.1),
+    ]
+    for immediate in [false, true] {
+        let p = double_recurrences(immediate)
+        let mut q = clone(p)
+        assert(x86_64.normalize_on_exit(mut q))
+        let machine.Branch(cond: machine.Above, to: 3) = q.blocks[3].ops[4] else {
+            fail("the backedge must precede both normalizations")
+        }
+        let machine.Jump(to: 4) = q.blocks[3].ops[7] else {
+            fail("missing exit")
+        }
+        for x in words {
+            for y in words {
+                for n in [0u64, 1u64, 2u64, 7u64] {
+                    let mut a = x
+                    let mut b = y
+                    for _ in 0u64 .. n {
+                        a = host_binary64(1, a, y)
+                        b = host_binary64(0, b, x)
+                    }
+                    for v3 in [false, true] {
+                        assert(x86_run_as(p, [x, y, n], v3) == (a, b))
+                        assert(x86_run_as(q, [x, y, n], v3) == (a, b))
+                    }
+                }
+            }
+        }
+        for observer in [
+            br_move(machine.R9, 24),
+            br_move(25, 26),
+            machine.Move(dst: machine.Slot(8), src: machine.Reg(24)),
+            machine.Charge,
+            machine.Branch(cond: machine.Equal, to: 4),
+        ] {
+            let mut other = clone(p)
+            list.insert(mut other.blocks[3].ops, 0, observer)
+            assert(!x86_64.normalize_on_exit(mut other))
+        }
+        for op in [
+            machine.Float(op: machine.FLesser, wide: true, dst: 24, left: 24, right: 26),
+            machine.Float(op: machine.FAdd, wide: true, dst: 24, left: 25, right: 24),
+            machine.Float(op: machine.FSub, wide: false, dst: 24, left: 24, right: 26),
+        ] {
+            let mut other = clone(p)
+            other.blocks[3].ops[0] = op
+            assert(!x86_64.normalize_on_exit(mut other))
+        }
+        let mut paid = clone(p)
+        list.insert(mut paid.blocks[2].ops, 0, machine.Charge)
+        assert(!x86_64.normalize_on_exit(mut paid))
+        let mut flags = clone(p)
+        list.insert(
+            mut flags.blocks[4].ops,
+            1,
+            machine.SetBit(cond: machine.Equal, dst: machine.RAX),
+        )
+        assert(!x86_64.normalize_on_exit(mut flags))
+    }
+}
+
+fn adjacent_doubles(fixed: bool) -> machine.Plan {
+    let mut p = frame_plan(0, 0)
+    p.blocks[1].ops = [br_move(27, machine.RCX), br_move(24, machine.RSI), machine.Jump(to: 2)]
+    let input = machine.Sum(base: machine.RDI, index: machine.NO_REG, shift: 0, offset: 0)
+    let target = machine.Sum(base: machine.RDI, index: machine.NO_REG, shift: 0, offset: 8)
+    let acc = machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: 0)
+    let mut body: List[
+        machine.Op,
+    ] = [
+        machine.LoadAt(dst: 18, at: input, width: 8, signed: false),
+        machine.Float(op: machine.FSqrt, wide: true, dst: 19, left: 18, right: 18),
+        machine.Float(op: machine.FDiv, wide: true, dst: 20, left: 18, right: 19),
+        machine.Float(op: machine.FMul, wide: true, dst: 21, left: 27, right: 27),
+        machine.Float(op: machine.FSub, wide: true, dst: 20, left: 20, right: 21),
+    ]
+    if fixed {
+        list.push(mut body, machine.LoadAt(dst: 24, at: acc, width: 8, signed: false))
+        list.push(
+            mut body,
+            machine.Float(op: machine.FSub, wide: true, dst: machine.R8, left: 24, right: 20),
+        )
+        list.push(mut body, machine.StoreAt(src: machine.R8, at: acc, width: 8))
+    } else {
+        list.push(
+            mut body,
+            machine.Float(op: machine.FSub, wide: true, dst: 24, left: 24, right: 20),
+        )
+    }
+    list.push(
+        mut body,
+        machine.FloatAt(op: machine.FAdd, wide: true, dst: machine.R8, left: 20, at: target),
+    )
+    list.push(mut body, machine.StoreAt(src: machine.R8, at: target, width: 8))
+    list.push(mut body, machine.ArithImm(op: machine.Add, dst: machine.RDX, imm: 1))
+    list.push(mut body, machine.ArithImm(op: machine.Add, dst: machine.RDI, imm: 16))
+    if !fixed {
+        list.push(mut body, machine.CanonFloat(wide: true, dst: 24, src: 24))
+    }
+    list.push(mut body, machine.Jump(to: 2))
+    let result = if fixed {
+        machine.LoadAt(dst: machine.RAX, at: acc, width: 8, signed: false)
+    } else {
+        br_move(machine.RAX, 24)
+    }
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [
+                machine.CmpImm(left: machine.RDX, imm: 5),
+                machine.Branch(cond: machine.Below, to: 3),
+                machine.Jump(to: 4),
+            ],
+        ),
+    )
+    list.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: take body))
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [result, br_move(machine.RDX, machine.RDI), machine.Ret],
+        ),
+    )
+    take p
+}
+
+// Compute in source order, including aliases into the next input or its output.
+fn check_adjacent_doubles(
+    p: machine.Plan,
+    q: machine.Plan,
+    fixed: bool,
+    words: List[u64],
+    slot: u64,
+    n: u64,
+) {
+    let start = X86_RBP - 1024
+    let base = start + 16
+    let loc = start + slot * 8
+    let mut mem: Map[u64, u64] = map.new()
+    for i in 0u64 .. 14 {
+        x86_store(mut mem, start + i * 8, 8, words[i % list.len(words)])
+    }
+    let mut expected = clone(mem)
+    let mut a = x86_load(mem, loc, 8, false)
+    let args: List[u64] = [
+        base,
+        if fixed {
+            loc
+        } else {
+            a
+        },
+        n,
+        words[1],
+    ]
+    let square = host_binary64(2, words[1], words[1])
+    let mut ptr = base
+    for _ in n .. 5u64 {
+        let x = x86_load(expected, ptr, 8, false)
+        let delta = host_binary64(1, host_binary64(3, x, host_unary64(0, x)), square)
+        a = host_binary64(1, a, delta)
+        if fixed {
+            x86_store(mut expected, loc, 8, a)
+        }
+        let y = host_binary64(0, delta, x86_load(expected, ptr + 8, 8, false))
+        x86_store(mut expected, ptr + 8, 8, y)
+        if fixed {
+            a = x86_load(expected, loc, 8, false)
+        }
+        ptr += 16
+    }
+    for v3 in [false, true] {
+        let mut old = clone(mem)
+        let mut new = clone(mem)
+        assert(x86_run_on(p, args, v3, false, mut old) == (a, ptr))
+        assert(x86_run_on(q, args, v3, false, mut new) == (a, ptr))
+        for i in 0u64 .. 14 {
+            let at = start + i * 8
+            let want = x86_load(expected, at, 8, false)
+            assert(x86_load(old, at, 8, false) == want)
+            assert(x86_load(new, at, 8, false) == want)
+        }
+    }
+}
+
+@test
+fn paired_double_loops_keep_record_order_and_odd_tails() {
+    let one = float.to_bits64(1.0)
+    for fixed in [false, true] {
+        let p = adjacent_doubles(fixed)
+        let mut q = clone(p)
+        assert(x86_64.normalize_on_exit(mut q))
+        assert(list.len(q.blocks) == 7)
+        let mut packed = 0u64
+        for o in view q.blocks[5].ops {
+            if let machine.Pack(op: machine.PackSqrtF64 | machine.PackDivF64, ..) = o {
+                packed += 1
+            }
+        }
+        assert(packed == 2)
+        let samples: List[
+            List[u64],
+        ] = [
+            [0x4350000000000000u64, 0, one, one, one, one],
+            [one, float.to_bits64(0.1), float.to_bits64(9.0), 0x8000000000000000, one],
+            [0xFFF8000000001234u64, 1, 0, 0x7FF0000000000000, 0x8000000000000000, one],
+            [0x7FF0000000000001u64, one, 1, 0, 0xBFF0000000000000, 0xFFF0000000000000],
+        ]
+        for words in view samples {
+            for n in 0u64 .. 7 {
+                for slot in [0u64, 1u64, 2u64, 3u64, 4u64, 12u64] {
+                    if fixed || slot == 0 {
+                        check_adjacent_doubles(p, q, fixed, words, slot, n)
+                    }
+                }
+            }
+        }
+        for effect in [
+            machine.Charge,
+            br_move(machine.R9, 24),
+            machine.Branch(cond: machine.Below, to: 4),
+            machine.LoadAt(
+                dst: 23,
+                at: machine.Sum(base: machine.RDI, index: machine.NO_REG, shift: 0, offset: 9),
+                width: 8,
+                signed: false,
+            ),
+            machine.LoadAt(
+                dst: 23,
+                at: machine.Sum(base: machine.RDI, index: machine.NO_REG, shift: 0, offset: 0),
+                width: 4,
+                signed: false,
+            ),
+        ] {
+            let mut other = clone(p)
+            list.insert(mut other.blocks[3].ops, 0, effect)
+            let _ = x86_64.normalize_on_exit(mut other)
+            assert(list.len(other.blocks) == list.len(p.blocks))
+        }
+        let mut flags = clone(p)
+        list.insert(
+            mut flags.blocks[4].ops,
+            0,
+            machine.SetBit(cond: machine.Equal, dst: machine.RAX),
+        )
+        assert(!x86_64.normalize_on_exit(mut flags))
+        let mut observed = clone(p)
+        list.insert(mut observed.blocks[4].ops, 0, br_move(machine.R9, 20))
+        let _ = x86_64.normalize_on_exit(mut observed)
+        assert(list.len(observed.blocks) == list.len(p.blocks))
+    }
+    let p = adjacent_doubles(true)
+    for observer in [
+        p.blocks[3].ops[5],
+        machine.Float(op: machine.FAdd, wide: true, dst: 29, left: 24, right: 20),
+    ] {
+        let mut other = clone(p)
+        list.insert(mut other.blocks[3].ops, 6, observer)
+        assert(!x86_64.normalize_on_exit(mut other))
+    }
+    let mut reverse = clone(p)
+    reverse.blocks[3].ops[11] = machine.ArithImm(op: machine.Add, dst: machine.RDI, imm: -16)
+    assert(!x86_64.normalize_on_exit(mut reverse))
 }

@@ -1149,6 +1149,123 @@ fn verify_checked_tail_sums(m: source.syntax.Module, programs: List[ir.Body]) {
     }
 }
 
+// Keep a source control with both calls but no same-block pair. It executes
+// the right child exactly once and only omits the identity addition 0 + y.
+@test
+fn recursive_leaf_tests_preserve_checked_joins_and_the_stack_floor() {
+    let mut over = false
+    let mut refused = false
+    let mut divided = false
+    let mut successful = false
+    for (
+        ty,
+        guard,
+        left,
+        right,
+        expected,
+    ) in [
+        ("u64", "if b == 0 || a == b { return 1 }", "a - 1, b - 1", "a - 1, b", true),
+        (
+            "i64",
+            "if a == 0 { return 3 }; if a < 0 || b == 0 { return 0 }",
+            "a - 2, b",
+            "a, b - 1",
+            true,
+        ),
+        ("u64", "if a == 0 { return b }", "a - 1, b", "a - 1, b", true),
+        ("u64", "if a == 0 { return 1 }", "a - 1, b", "a - 1, b - 1", true),
+        ("u64", "if a == 0 { return 7 / b }", "a - 1, b", "a - 1, b - 1", false),
+    ] {
+        let start = "pub fn walk(a: \(ty), b: u64) -> u64 { \(guard)\n"
+        let end = "\n}\nfn main() -> u64 { 0 }\n"
+        let src = "\(start)walk(\(left)) + walk(\(right))\(end)"
+        let control = "\(start)let x = walk(\(left)); if x == 0 { return walk(\(right)) }; x + walk(\(right))\(end)"
+        let (m, _, raw) = wf_lower(src)
+        let f = wf_fn_index(m, "walk")
+        let (other, _, reference) = wf_lower(control)
+        let r = wf_fn_index(other, "walk")
+        let done = do_rewrite_bodies("recursive leaves", raw)
+        assert(list.is_empty(reference[r].inlined), graph.print(reference[r]))
+        assert(!list.is_empty(raw[f].inlined) == expected, graph.print(raw[f]))
+        assert(
+            lower.calls_self(done[f], ir.narrow(f)) && count_calls(done[f], "stack_pointer") == 1,
+        )
+        wf_verify_direct(done[f])
+        verify_body_native_selection("recursive leaves", done[f], ir.narrow(f))
+        for a in 0u64 .. 7 {
+            for b in [0u64, 1u64, 2u64, 4u64, int.U64_MAX] {
+                if ty == "i64" && b == int.U64_MAX {
+                    continue
+                }
+                for room in 0u64 .. 9 {
+                    let mut before = rn_vm()
+                    let mut after = rn_vm()
+                    let floor = before.sp - 16 * room
+                    rn_store(mut before, native.STACK_FLOOR, floor)
+                    rn_store(mut before, native.STACK_FLOOR + 8, floor - 4096)
+                    rn_store(mut after, native.STACK_FLOOR, floor)
+                    rn_store(mut after, native.STACK_FLOOR + 8, floor - 4096)
+                    let want = do_ir_exec(mut before, reference, r, [a, b])
+                    let got = do_ir_exec(mut after, done, f, [a, b])
+                    assert(
+                        got == want
+                            && before.status == after.status
+                            && before.sp == RN_STACK
+                            && after.sp == RN_STACK
+                            && rn_load(before, native.STACK_FLOOR)
+                                == rn_load(
+                                    after,
+                                    native.STACK_FLOOR,
+                                ), "\(src) at \(a) \(b) room \(room)",
+                    )
+                    over = over || b == int.U64_MAX && a == 1 && after.status == OVER
+                    refused = refused
+                        || after.status == int.widen::[u32, u64](direct.cause_code(ir.Stack))
+                    divided = divided || after.status == 8
+                    successful = successful || got == Some([6])
+                }
+            }
+        }
+    }
+    assert(over && refused && divided && successful)
+    let task = cost_bodies(
+        #|fn visit(x: u64, y: u64) -> u64 {
+        #|    if y == 0 || x == y { return 1 }
+        #|    visit(x - 1, y - 1) + visit(x - 1, y)
+        #|}
+        #|fn main(_: Tasks) -> u64 { visit(6, 3) }
+        #|
+        ,
+    )
+    assert(list.is_empty(task[0].inlined) && count_task_ticks(task[0]) > 0)
+    let led = led_loops(task)
+    for window in [1u64, 4u64, 17u64, 64u64] {
+        let mut a = rn_vm()
+        let mut b = rn_vm()
+        rn_store(mut a, RN_WINDOW, window)
+        rn_store(mut b, RN_WINDOW, window)
+        rn_store(mut a, RN_STEPS, window)
+        rn_store(mut b, RN_STEPS, window)
+        let want = rn_body(mut a, task, 0, [6, 3])
+        let got = rn_body(mut b, led, 0, [6, 3])
+        assert(got == want && a.status == b.status && rn_load(a, RN_STEPS) == rn_load(b, RN_STEPS))
+    }
+    let writes = cost_bodies(
+        #|fn count(mut p: u64, n: u64) -> u64 {
+        #|    p += 1
+        #|    if n == 0 { return 1 }
+        #|    count(mut p, n - 1) + count(mut p, n - 1)
+        #|}
+        #|
+        ,
+    )
+    assert(list.is_empty(writes[0].inlined))
+    let mut vm = rn_vm()
+    let pos = rn_alloc_words(mut vm, [0])
+    assert(rn_body(mut vm, led_loops(writes), 0, [pos, 4]) == Some([16]))
+    assert(rn_load(vm, pos) == 31)
+}
+
 @test
 fn combining_self_calls_give_what_each_level_would() {
     let src =
@@ -1372,6 +1489,27 @@ fn mutual_tail_loops_reuse_the_sibling_frame_and_keep_each_entry_failure() {
         assert(!lower.calls_self(raw[f], int.narrow(up)), graph.print(raw[f]))
         assert(!lower.calls_self(raw[f], int.narrow(down)), graph.print(raw[f]))
         assert(count_calls(raw[f], "stack_pointer") == 2, graph.print(raw[f]))
+        let b = done[f]
+        let succs = cfg_succs(b)
+        let mut loops = 0u64
+        for t in 0u64 .. list.len(b.blocks) {
+            for h in succs[t] {
+                if !dominates_block(succs, h, t) {
+                    continue
+                }
+                loops += 1
+                let inside = natural_loop_blocks_for(succs, h, t)
+                for k in 0u64 .. list.len(b.blocks) {
+                    if inside[k] {
+                        let span = b.blocks[k].insts
+                        for i in int.widen(span.start) .. ir.end(span) {
+                            assert(!machine.inline_stack_pointer(b, i), graph.print(b))
+                        }
+                    }
+                }
+            }
+        }
+        assert(loops > 0, graph.print(b))
         for steps in 0u64 .. 10 {
             let extra = if steps % 2 == 0 {
                 if f == up {
@@ -1477,6 +1615,221 @@ fn mutual_tail_loops_keep_calls_when_the_arguments_exceed_the_sibling_abi() {
     for (f, peer) in [(ping, pong), (pong, ping)] {
         assert(lower.calls_self(raw[f], int.narrow(peer)))
         assert(lower.calls_self(done[f], int.narrow(peer)))
-        assert(x86_64.sibling_frame(done[f], Some(int.narrow(peer))) == None)
+        assert(x86_64.sibling_frame(done[f], Some((int.narrow(peer), 1))) == None)
+    }
+}
+
+fn count_recursive_transfers(b: ir.Body, f: u64) -> u64 {
+    let mut total = 0u64
+    for inst in view b.insts {
+        if let ir.Call(
+            call: c,
+        ) = inst && b.calls[int.widen(c.id)].callee == ir.Direct(int.narrow(f)) {
+            total += 1
+        }
+    }
+    total
+}
+
+@test
+fn mixed_tail_nested_frames_and_faults() {
+    let source =
+        #|fn spread(m: u64, n: u64) -> u64 {
+        #|    if m == 0 { return n + 1 }
+        #|    if n == 0 { return spread(m - 1, 1) }
+        #|    spread(m - 1, spread(m, n - 1))
+        #|}
+        #|fn touch(m: u64, n: u64, mut value: u64) -> u64 {
+        #|    value += 1
+        #|    if m == 0 { return n + 1 }
+        #|    if n == 0 { return touch(m - 1, 1, mut value) }
+        #|    let seen = touch(m, n - 1, mut value)
+        #|    touch(m - 1, seen, mut value)
+        #|}
+        #|pub fn main() -> u64 {
+        #|    let mut value = 0u64
+        #|    spread(2, 4) + touch(2, 4, mut value) + value
+        #|}
+        #|
+    let (m, c, raw, done) = verify_full_native_selection(source)
+    let other = result.unwrap(native.bodies(m, c, member.Aarch64Linux))
+    let f = wf_fn_index(m, "spread")
+    let t = wf_fn_index(m, "touch")
+    assert(count_recursive_transfers(raw[f], f) == 1, graph.print(raw[f]))
+    assert(count_recursive_transfers(done[f], f) == 1, graph.print(done[f]))
+    assert(count_recursive_transfers(other[f], f) == 3, graph.print(other[f]))
+    assert(count_recursive_transfers(raw[t], t) == 3, graph.print(raw[t]))
+    let refused: u64 = int.widen(direct.cause_code(ir.Stack))
+    for k in 0u64 .. 3 {
+        for n in 0u64 .. 6 {
+            // A tail transfer keeps its frame. Only the inner descent gets
+            // another, and a refusal releases the cleanup margin exactly once.
+            let (depth, answer) = if k == 0 {
+                (1u64, n + 1)
+            } else if k == 1 {
+                (n + 1, n + 2)
+            } else {
+                (2 * n + 2, 2 * n + 3)
+            }
+            for room in [depth - 1, depth, depth + 1] {
+                let mut vm = rn_vm()
+                let floor = vm.sp - 16 * room
+                rn_store(mut vm, native.STACK_FLOOR, floor)
+                rn_store(mut vm, native.STACK_FLOOR + 8, floor - 4096)
+                let got = do_ir_exec(mut vm, done, f, [k, n])
+                if room < depth {
+                    assert(
+                        got == None
+                            && vm.status == refused
+                            && rn_load(vm, native.STACK_FLOOR) == floor - 4096,
+                    )
+                } else {
+                    assert(
+                        got == Some([answer])
+                            && vm.status == 0
+                            && rn_load(vm, native.STACK_FLOOR) == floor,
+                    )
+                }
+                assert(vm.sp == RN_STACK)
+            }
+        }
+    }
+    let mut bad = rn_vm()
+    assert(do_ir_exec(mut bad, done, f, [0, int.U64_MAX]) == None && bad.status == 1)
+}
+
+@test
+fn reciprocal_countdowns_keep_both_exits_faults_arguments_and_stack_checks() {
+    for (a, b) in [(1u64, 1u64), (1u64, 3u64), (5u64, 3u64), (2u64, 3u64)] {
+        let start = "fn left(x: u64, n: u64) -> u64 { if n == 0 { return x }; right(x, n - \(a)) }\n"
+        let peer = "fn right(x: u64, n: u64) -> u64 { if n == 0 { return x + 1 }; left(x, n - \(b)) }\n"
+        let source = "\(start)\(peer)fn main() -> u64 { left(6, 8) }\n"
+        let (m, _, raw, done) = verify_full_native_selection(source)
+        let left = wf_fn_index(m, "left")
+        let right = wf_fn_index(m, "right")
+        let period = a + b
+        let reduced = period & (period - 1) == 0
+        for f in [left, right] {
+            assert((count_op(raw[f], ir.BitAnd) == 1) == reduced, graph.print(raw[f]))
+            assert(count_calls(raw[f], "stack_pointer") == 2, graph.print(raw[f]))
+            let step = if f == left { a } else { b }
+            for n in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 127u64, 128u64, int.U64_MAX] {
+                if !reduced && n == int.U64_MAX {
+                    continue
+                }
+                for x in [9u64, int.U64_MAX] {
+                    let rem = n % period
+                    let other = if rem == 0 { f == right } else { f == left }
+                    let mut vm = rn_vm()
+                    let got = do_ir_exec(mut vm, done, f, [x, n])
+                    if rem != 0 && rem != step || other && x == int.U64_MAX {
+                        assert(got == None && vm.status == 1)
+                    } else {
+                        let expect = if other { x + 1 } else { x }
+                        assert(got == Some([expect]) && vm.status == 0)
+                    }
+                    assert(vm.sp == RN_STACK)
+                }
+                let mut short = rn_vm()
+                rn_store(mut short, native.STACK_FLOOR, RN_STACK)
+                rn_store(mut short, native.STACK_FLOOR + 8, RN_STACK - 4096)
+                assert(do_ir_exec(mut short, done, f, [5, n]) == None)
+                assert(short.status == int.widen(direct.cause_code(ir.Stack)))
+                assert(rn_load(short, native.STACK_FLOOR) == RN_STACK - 4096)
+            }
+        }
+        let changed = cost_bodies(swap(source, "right(x, n", "right(x + 1, n"))
+        assert(count_op(changed[left], ir.BitAnd) == 0)
+        let tasked = cost_bodies(swap(source, "main()", "main(_: Tasks)"))
+        assert(count_op(tasked[left], ir.BitAnd) == 0 && count_task_ticks(tasked[left]) > 0)
+    }
+}
+
+@test
+fn repeated_descent_reuses_only_an_independent_checked_increment() {
+    let source =
+        #|fn split(n: u64, total: u64) -> u64 {
+        #|    if n == 0 { return total }
+        #|    split(n - 1, split(n - 1, total) + 1)
+        #|}
+        #|fn sum(a: u64, n: u64, step: u64) -> u64 {
+        #|    if n == 0 { return a }
+        #|    let depth = n - 1
+        #|    sum(sum(a, depth, step) + step, depth, step)
+        #|}
+        #|pub fn main() -> u64 { split(7, 0) + sum(0, 7, 2) }
+        #|
+    let (m, c, raw, done) = verify_full_native_selection(source)
+    let other = result.unwrap(native.bodies(m, c, member.Aarch64Linux))
+    let f = wf_fn_index(m, "split")
+    let g = wf_fn_index(m, "sum")
+    let refused: u64 = int.widen(direct.cause_code(ir.Stack))
+    for k in [f, g] {
+        assert(count_recursive_transfers(raw[k], k) == 1, graph.print(raw[k]))
+        assert(count_recursive_transfers(other[k], k) == 2, graph.print(other[k]))
+        let mut adds = 0u64
+        let mut site: Option[ir.Origin] = None
+        for i in 0u64 .. list.len(raw[k].insts) {
+            if let ir.Binary(op: ir.Add, ty: ir.U64, fail: Some(_), ..) = raw[k].insts[i] {
+                if let Some(first) = site { assert(first == raw[k].origins[i]) }
+                site = Some(raw[k].origins[i])
+                adds += 1
+            }
+        }
+        assert(adds == 2, graph.print(raw[k]))
+        for n in 0u64 .. 8 {
+            for a in [0u64, 13u64, int.U64_MAX - 5, int.U64_MAX] {
+                for step in [0u64, 1u64, 3u64, int.U64_MAX / 2 + 1, int.U64_MAX] {
+                    if k == f && step != 1 { continue }
+                    let args: List[u64] = if k == f { [n, a] } else { [a, n, step] }
+                    let mut before = rn_vm()
+                    let want = do_ir_exec(mut before, other, k, args)
+                    for room in [n, n + 1, n + 2] {
+                        let mut vm = rn_vm()
+                        let floor = vm.sp - 16 * room
+                        rn_store(mut vm, native.STACK_FLOOR, floor)
+                        rn_store(mut vm, native.STACK_FLOOR + 8, floor - 4096)
+                        let got = do_ir_exec(mut vm, done, k, args)
+                        if room <= n {
+                            assert(got == None && vm.status == refused)
+                            assert(rn_load(vm, native.STACK_FLOOR) == floor - 4096)
+                        } else {
+                            assert(got == want && vm.status == before.status)
+                            assert(rn_load(vm, native.STACK_FLOOR) == floor)
+                        }
+                        assert(vm.sp == RN_STACK)
+                    }
+                }
+            }
+        }
+    }
+    let mut huge = rn_vm()
+    assert(do_ir_exec(mut huge, done, g, [0, 64, 1]) == Some([int.U64_MAX]))
+    assert(do_ir_exec(mut huge, done, g, [0, 65, 1]) == None && huge.status == OVER)
+    let tasks = cost_bodies(swap(source, "main()", "main(_: Tasks)"))
+    assert(count_recursive_transfers(tasks[g], g) == 2 && count_task_ticks(tasks[g]) > 0)
+
+    // Each variant invalidates a different part of the proof. Check the
+    // outcome with the independent target even if a tail loop still applies.
+    for (before, after) in [
+        ("+ step", "+ a"),
+        ("+ step", "+ sum(a, depth, step)"),
+        ("+ step", "* step"),
+        ("step, depth, step)", "step, depth, step + 1)"),
+        ("return a", "return 7"),
+        ("n == 0 { return a", "n == 0 || a == 5 { return a"),
+    ] {
+        let control = swap(source, before, after)
+        let (names, checked, programs, optimized) = verify_full_native_selection(control)
+        let reference = result.unwrap(native.bodies(names, checked, member.Aarch64Linux))
+        let index = wf_fn_index(names, "sum")
+        for a in [1u64, 3u64, 5u64, int.U64_MAX] {
+            let mut first = rn_vm()
+            let mut second = rn_vm()
+            let args: List[u64] = [a, 4, 2]
+            let want = do_ir_exec(mut first, reference, index, args)
+            let got = do_ir_exec(mut second, optimized, index, args)
+            assert(want == got && first.status == second.status, graph.print(programs[index]))
+        }
     }
 }

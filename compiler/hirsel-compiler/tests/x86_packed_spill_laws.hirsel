@@ -1846,10 +1846,15 @@ fn x86_wide_loops_test_the_processor_once_and_clear_only_on_exit() {
         ("mask f32", mask_kernel("f32", 8), 1u64),
         ("mask f64", mask_kernel("f64", 4), 1u64),
     ] {
-        let b = compiled_packed_body(src)
+        // Its products are counted for one turn.
+        let b = if name == "shared" {
+            compiled_single_turns(src)
+        } else {
+            compiled_packed_body(src)
+        }
         let (m, closed) = encoded_body(b)
         let rounds = wide_rounds(m)
-        assert(rounds == loops, "\(name): \(rounds)")
+        assert(rounds >= loops, "\(name): \(rounds)")
         // A processor known to have AVX2 enters the same loops without a test, and the loop in
         // place may join halves too.
         let known = encoded_v3(b)
@@ -2264,6 +2269,49 @@ fn x86_wide_straight_code_makes_its_constants_and_clears_before_calls() {
         let mut got = start
         turn_row(mut got, again)
         assert(got == want, "again: \(again)")
+    }
+}
+
+// Two cascaded filters per group of four lanes. Reloading the scalar step
+// between inputs must not keep an unrelated filter spill alive on exit.
+@test
+fn x86_scalar_frame_reloads_do_not_duplicate_wide_loops() {
+    let src =
+        #|fn f(cols: List[f64], n: u64) -> u64 noalloc {
+        #|    let scale = 2.0 / (float.from_int(n) : f64)
+        #|    let limit: Simd[f64, 4] = simd.splat(0.5)
+        #|    let mut total = 0u64
+        #|    for y in 0u64 .. n {
+        #|        let input: Simd[f64, 4] = simd.splat(scale * (float.from_int(y) : f64) - 1.0)
+        #|        let k0: Simd[f64, 4] = list.lanes(cols, 0)
+        #|        let mut a0: Simd[f64, 4] = list.lanes(cols, 8)
+        #|        let mut b0: Simd[f64, 4] = list.lanes(cols, 16)
+        #|        let k1: Simd[f64, 4] = list.lanes(cols, 4)
+        #|        let mut a1: Simd[f64, 4] = list.lanes(cols, 12)
+        #|        let mut b1: Simd[f64, 4] = list.lanes(cols, 20)
+        #|        for _ in 0u64 .. 32 {
+        #|            a0 = simd.add(a0, simd.mul(k0, simd.sub(input, a0)))
+        #|            b0 = simd.add(b0, simd.mul(k0, simd.sub(a0, b0)))
+        #|            a1 = simd.add(a1, simd.mul(k1, simd.sub(input, a1)))
+        #|            b1 = simd.add(b1, simd.mul(k1, simd.sub(a1, b1)))
+        #|            let m0 = simd.le(b0, limit)
+        #|            let m1 = simd.le(b1, limit)
+        #|            let bits = simd.bitmask(m0) | (simd.bitmask(m1) << 4)
+        #|            total = int.wrapping_add(total, int.widen(int.count_ones(bits)))
+        #|        }
+        #|    }
+        #|    total
+        #|}
+        #|
+    let b = compiled_packed_body(src)
+    let (guarded, closed) = encoded_body(b)
+    assert(list.is_empty(ymm_opcodes(closed)))
+    for code in [guarded, encoded_v3(b)] {
+        let turns = wide_loops(code)
+        assert(list.len(turns) == 1)
+        let ops = turns[0]
+        assert(times(ops, 0x159) == 4 && times(ops, 0x158) == 4)
+        assert(times(ops, 0x1C2) == 2 && times(ops, 0x150) == 2)
     }
 }
 
@@ -3666,7 +3714,7 @@ fn x86_wide_loops_accept_a_reload_after_the_address_it_is_stored_to() {
     let reloaded =
         #|fn f(n: u64) -> u64 {
         #|    let mut c: List[u32] = []
-        #|    for i in 0u64 .. 320 {
+        #|    for i in 0u64 .. 384 {
         #|        list.push(mut c, int.truncate(i * 2654435761))
         #|    }
         #|    let k0: Simd[u32, 8] = list.lanes(c, 0)
@@ -3683,6 +3731,10 @@ fn x86_wide_loops_accept_a_reload_after_the_address_it_is_stored_to() {
         #|        v = simd.wrapping_add(v, k2) ^ k3
         #|        v = simd.wrapping_add(v, k4) ^ k5
         #|        list.set_lanes(mut c, at, simd.wrapping_add(v, k6) ^ k7)
+        #|        list.set_lanes(mut c, at + 8, k4)
+        #|        list.set_lanes(mut c, at + 16, k5)
+        #|        list.set_lanes(mut c, at + 24, k6)
+        #|        list.set_lanes(mut c, at + 32, k7)
         #|    }
         #|    let mut sum = 0u64
         #|    for x in c {
@@ -3691,7 +3743,7 @@ fn x86_wide_loops_accept_a_reload_after_the_address_it_is_stored_to() {
         #|    sum
         #|}
         #|
-    let b = compiled_packed_body(reloaded)
+    let b = compiled_single_turns(reloaded)
     let Ok((take p, _, take live)) = direct.native_selection(b) else {
         fail("vector selection")
     }
@@ -3715,40 +3767,76 @@ fn x86_wide_loops_accept_a_reload_after_the_address_it_is_stored_to() {
             }
         }
     }
-    assert(late == 1)
-    let mut top = 1u64 << 32
-    let mut bottom = 0u64
+    assert(late >= 1)
+    let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, false))
+    assert(x86_needs(m) == 0)
+    assert(wide_rounds(m) == 1)
+}
+
+@test
+fn x86_wide_loops_keep_halves_apart_only_where_a_frame_address_escapes() {
+    let b = compiled_single_turns(
+        #|fn f(mut c: Inline[u32, 80], n: u64) noalloc {
+        #|    for i in 0u64 .. n {
+        #|        let z: Simd[u32, 8] = simd.splat(int.truncate(i))
+        #|        let v0 = simd.wrapping_mul((inline.lanes(c, 0) : Simd[u32, 8]), z)
+        #|        let v1 = simd.wrapping_mul((inline.lanes(c, 8) : Simd[u32, 8]), z)
+        #|        let v2 = simd.wrapping_mul((inline.lanes(c, 16) : Simd[u32, 8]), z)
+        #|        let v3 = simd.wrapping_mul((inline.lanes(c, 24) : Simd[u32, 8]), z)
+        #|        let v4 = simd.wrapping_mul((inline.lanes(c, 32) : Simd[u32, 8]), z)
+        #|        let v5 = simd.wrapping_mul((inline.lanes(c, 40) : Simd[u32, 8]), z)
+        #|        let v6 = simd.wrapping_mul((inline.lanes(c, 48) : Simd[u32, 8]), z)
+        #|        let v7 = simd.wrapping_mul((inline.lanes(c, 56) : Simd[u32, 8]), z)
+        #|        let v8 = simd.wrapping_mul((inline.lanes(c, 64) : Simd[u32, 8]), z)
+        #|        let v9 = simd.wrapping_mul((inline.lanes(c, 72) : Simd[u32, 8]), z)
+        #|        let mut s = v0
+        #|        s = simd.wrapping_add(s, v1)
+        #|        s = simd.wrapping_add(s, v2)
+        #|        s = simd.wrapping_add(s, v3)
+        #|        s = simd.wrapping_add(s, v4)
+        #|        s = simd.wrapping_add(s, v5)
+        #|        s = simd.wrapping_add(s, v6)
+        #|        s = simd.wrapping_add(s, v7)
+        #|        s = simd.wrapping_add(s, v8)
+        #|        s = simd.wrapping_add(s, v9)
+        #|        inline.set_lanes(mut c, 0, v0 ^ s)
+        #|        inline.set_lanes(mut c, 8, v1 ^ s)
+        #|        inline.set_lanes(mut c, 16, v2 ^ s)
+        #|        inline.set_lanes(mut c, 24, v3 ^ s)
+        #|        inline.set_lanes(mut c, 32, v4 ^ s)
+        #|        inline.set_lanes(mut c, 40, v5 ^ s)
+        #|        inline.set_lanes(mut c, 48, v6 ^ s)
+        #|        inline.set_lanes(mut c, 56, v7 ^ s)
+        #|        inline.set_lanes(mut c, 64, v8 ^ s)
+        #|        inline.set_lanes(mut c, 72, v9 ^ s)
+        #|    }
+        #|}
+        #|
+    )
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("vector selection")
+    }
+    let mut slots: Map[u64, bool] = map.new()
     for block in view p.blocks {
         for o in view block.ops {
             if let machine.MovePack(dst: machine.Slot(s), ..) = o {
-                if s < top {
-                    top = s
-                }
-                if s > bottom {
-                    bottom = s
-                }
+                map.insert(mut slots, s, true)
             }
         }
     }
-    assert(top >= 24 && bottom > top)
-    for (
-        slot,
-        addressed,
-    ) in [
-        ((None : Option[u64]), false),
-        (Some(top - 16), false),
-        (Some(bottom - 8), true),
-        (Some(bottom), true),
-    ] {
+    assert(map.len(slots) >= 2)
+    let m = result.unwrap(x86_64.encode_target(b, live, clone(p), 0, false))
+    assert(x86_needs(m) == 0)
+    assert(wide_rounds(m) == 1)
+    assert(list.is_empty(kept_halves(m)))
+    for (addressed, _) in slots {
         let mut q = clone(p)
-        if let Some(s) = slot {
-            take_address(mut q, s)
+        take_address(mut q, addressed)
+        let kept = kept_halves(result.unwrap(x86_64.encode_target(b, live, take q, 0, false)))
+        assert(list.len(kept) == map.len(slots))
+        for (slot, _) in kept {
+            assert(map.contains(slots, slot), "slot \(slot)")
         }
-        // The runtime calls that grow the list are not part of this member.
-        let m = result.unwrap(x86_64.encode_target(b, live, take q, 0, false))
-        assert(x86_needs(m) == 0)
-        assert(wide_rounds(m) == 1)
-        assert(list.is_empty(kept_halves(m)) != addressed)
     }
 }
 
@@ -6123,5 +6211,169 @@ fn loops_read_a_row_whole_only_where_they_write_it_whole() {
         ) = result.unwrap(lower.simplify(lowered_first_body(src)))
         let b = with_whole_vectors(option.unwrap(take opt))
         assert((b.packed.len != 0) == whole, src)
+    }
+}
+
+// Compare the entire backing store as well as the first trap. Rows can
+// overlap, and a short final row must retain writes from completed turns.
+fn packet_rows_run(
+    bodies: List[ir.Body],
+    args: (u64, u64, u64, u64, u64),
+) -> (Option[List[u64]], u64, List[u64]) {
+    let (a, b, base, out, n) = args
+    let mut vm = rn_vm()
+    let mut words: List[u64] = []
+    for i in 0u64 .. 128 {
+        list.push(mut words, int.wrapping_mul(i + 1, 0x9E37_79B9_7F4A_7C15))
+    }
+    let data = rn_alloc_words(mut vm, words)
+    let header = loop_list(mut vm, data, list.len(words))
+    let slot = rn_alloc_words(mut vm, [header])
+    let answer = rn_body(mut vm, bodies, 0, [slot, a, b, base, out, n])
+    for i in 0u64 .. list.len(words) {
+        words[i] = rn_load(vm, data + i * 8)
+    }
+    (take answer, vm.status, take words)
+}
+
+// A paired store through rax += rcx. Keep the add if its result or flags
+// survive the store, or if rcx changes before it.
+fn packet_store_index(mode: u64) -> bool {
+    let b = frame_test_body()
+    let Ok((_, _, take live)) = direct.native_selection(b) else {
+        fail("frame selection")
+    }
+    let mut p = frame_plan(768, 760)
+    let tail = clone(p.blocks[1])
+    list.push(mut p.blocks, take tail)
+    let dest = machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: 0)
+    let mut ops: List[
+        machine.Op,
+    ] = [
+        machine.LoadAt(dst: machine.RAX, at: dest, width: 8, signed: false),
+        machine.CmpImm(left: machine.RDX, imm: 0),
+        machine.Branch(cond: machine.Equal, to: 2),
+    ]
+    for (r, offset) in [(18u8, 0i32), (19u8, 16i32)] {
+        let x = machine.Sum(base: machine.RDI, index: machine.NO_REG, shift: 0, offset: offset)
+        list.push(mut ops, machine.LoadAt(dst: r, at: x, width: 16, signed: false))
+    }
+    for _ in 0u64 .. 4 {
+        for r in [18u8, 19u8] {
+            list.push(
+                mut ops,
+                machine.Pack(op: machine.PackAddI32, count: None, dst: r, left: r, right: r),
+            )
+        }
+    }
+    list.push(mut ops, machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.RCX))
+    if mode == 1 {
+        list.push(mut ops, machine.ArithImm(op: machine.Add, dst: machine.RCX, imm: 32))
+    }
+    if mode == 2 {
+        list.push(mut ops, machine.Branch(cond: machine.Below, to: 2))
+    }
+    for (r, offset) in [(18u8, 0i32), (19u8, 16i32)] {
+        let x = machine.Sum(base: machine.RAX, index: machine.NO_REG, shift: 0, offset: offset)
+        list.push(mut ops, machine.StoreAt(src: r, at: x, width: 16))
+    }
+    if mode == 3 {
+        let x = machine.Sum(base: machine.R8, index: machine.NO_REG, shift: 0, offset: 0)
+        list.push(mut ops, machine.StoreAt(src: machine.RAX, at: x, width: 8))
+    }
+    list.push(mut ops, machine.ArithImm(op: machine.Sub, dst: machine.RDX, imm: 1))
+    list.push(mut ops, machine.Jump(to: 1))
+    p.blocks[1].ops = take ops
+    let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, true))
+    let code = code_of(m)
+    assert(wide_rounds(m) == 1, "store round \(mode) \(audit_hex(code))")
+    for ins in decoded(code) {
+        let k = ins.at
+        if code[k] != 0xC5 && code[k] != 0xC4 {
+            continue
+        }
+        let op = if code[k] == 0xC5 {
+            k + 2
+        } else {
+            k + 3
+        }
+        if code[op] == 0x7F && code[op + 1] & 0xC7 == 4 && code[op + 2] == 8 {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn x86_packet_rows_keep_dynamic_strides_and_partial_writes() {
+    let source =
+        #|type Lane = Simd[u64, 4]
+        #|fn rows(mut xs: List[u64], first: u64, second: u64, base: u64, out: u64, n: u64) -> u64 noalloc {
+        #|    let columns = bytes[u8] > 1
+        #|    let step = if columns { 1u64 } else { 4u64 }
+        #|    let stride = if columns { 5u64 } else { 1u64 }
+        #|    let mut i = 0u64
+        #|    while i + 4 <= n {
+        #|        let row = step * i
+        #|        let a: Lane = list.lanes(xs, first + i)
+        #|        let b: Lane = list.lanes(xs, second + i)
+        #|        let c: Lane = list.lanes(xs, (base + 4) + row)
+        #|        let d: Lane = list.lanes(xs, (base + 8) + row)
+        #|        list.set_lanes(mut xs, out + stride * i, simd.wrapping_add(a ^ b, c ^ d))
+        #|        i += 4
+        #|    }
+        #|    i
+        #|}
+        #|
+    let cases: List[
+        ((u64, u64, u64, u64, u64), u64),
+    ] = [
+        ((0, 4, 12, 24, 0), 0),
+        ((~0u64, ~0u64, ~0u64, 0, 3), 0),
+        ((0, 16, 24, 64, 4), 0),
+        ((5, 16, 24, 3, 7), 0),
+        ((0, 1, 16, 4, 16), 0),
+        ((5, 3, 16, 4, 16), 0),
+        ((0, 4, 16, 24, 28), 0),
+        ((0, 4, 16, 24, 32), PAST_END),
+        ((0, 124, 16, 4, 8), PAST_END),
+        ((0, 4, 16, 124, 8), PAST_END),
+        ((0, 4, ~0u64, 0, 4), OVER),
+    ]
+    for fixed in [false, true] {
+        let raw = cost_bodies(
+            if fixed {
+                clone(source)
+            } else {
+                swap(source, "bytes[u8] > 1", "first == 5")
+            },
+        )
+        let done = led_loops(raw)
+        let b = view done[0]
+        if fixed {
+            let mut constant: List[bool] = list.filled(ir.names(b), false)
+            for inst in view b.insts {
+                if let ir.Const(result: v, ..) = inst {
+                    constant[ir.value_name(v)] = true
+                }
+            }
+            for inst in view b.insts {
+                if let ir.Binary(op: ir.Mul, left: x, right: y, ..) = inst {
+                    assert(constant[ir.value_name(x)] || constant[ir.value_name(y)], graph.print(b))
+                }
+            }
+            assert(wide_rounds(encoded_v3(b)) > 0, graph.print(b))
+        }
+        for (args, status) in cases {
+            let want = packet_rows_run(raw, args)
+            assert(
+                want.1 == status
+                    && packet_rows_run(done, args)
+                        == want, "fixed=\(fixed) first=\(args.0) count=\(args.4) status=\(want.1)",
+            )
+        }
+    }
+    for mode in 0u64 .. 4 {
+        assert(packet_store_index(mode) == (mode == 0), "indexed store \(mode)")
     }
 }

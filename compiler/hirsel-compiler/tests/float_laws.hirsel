@@ -1455,6 +1455,18 @@ fn compiled_packed_body(src: String) -> ir.Body {
     compiled_float_graph(clone(cost_bodies(src)[0]))
 }
 
+// Each loop keeps one turn to a pass, for a law about what one turn becomes.
+fn compiled_single_turns(src: String) -> ir.Body {
+    let b = clone(cost_bodies(src)[0])
+    let off = option.unwrap(lower.pass_set(["unroll", "loop_tests"]))
+    let mut work = lower.no_passes()
+    match lower.compiled_without(b, off, mut work, still_clock) {
+        Ok(Some(take w)) => w,
+        Ok(None) => b,
+        Error(take fault) => fail(ir.diagnostic(take fault)),
+    }
+}
+
 fn compiled_float_graph(take raw: ir.Body) -> ir.Body {
     let mut work = lower.no_passes()
     match lower.compiled_body(raw, mut work, still_clock) {
@@ -1649,6 +1661,68 @@ fn comparison_mask_selects_elide_redundant_sign_extensions() {
 }
 
 @test
+fn exponent_guards_exclude_nans_only_on_the_checked_word_and_edge() {
+    let source =
+        #|fn f(x: u64, y: u64) -> u64 noalloc {
+        #|    if GUARD {
+        #|        float.to_bits64(float.from_bits64(x))
+        #|    } else { y }
+        #|}
+        #|
+    for (
+        guard,
+        want,
+    ) in [
+        ("((x >> 52) & 0x7ff) != 0x7ff", 0u64),
+        ("0x7ff0000000000000u64 != (0x7ff0000000000000u64 & x)", 0u64),
+        ("(x & 0x30000000000000) != 0x30000000000000", 0u64),
+        ("((x >> 52) & 0x7ff) == 0x7ff", 1u64),
+        ("((x >> 52) & 0x7ff) != 0x7fe", 1u64),
+        ("((y >> 52) & 0x7ff) != 0x7ff", 1u64),
+        ("((x >> 51) & 0x7ff) != 0x7ff", 1u64),
+        ("((x >> 53) & 0x7ff) != 0x7ff", 1u64),
+        ("((x >> 52) & 0xfff) != 0xfff", 1u64),
+        ("(x & 0x7ff0000000000001) != 0x7ff0000000000001", 1u64),
+        ("((x >> 52) & 0x7ff) != 0x7ff || y == 1", 1u64),
+    ] {
+        let b = compiled_packed_body(swap(source, "GUARD", guard))
+        assert(count_canonical_calls(b, true) == want, "\(guard)\n\(graph.print(b))")
+    }
+    let narrow =
+        #|fn f(xs: List[u32]) -> u32 noalloc {
+        #|    let x = xs[0]
+        #|    if ((int.widen(x) >> 23) & 0xffu64) != 0xffu64 {
+        #|        float.to_bits32(float.from_bits32(x))
+        #|    } else { 0 }
+        #|}
+        #|
+    assert(count_canonical_calls(compiled_packed_body(narrow), false) == 0)
+    // Even a finite low word still needs the high bits cleared.
+    let unbounded =
+        #|graph v1
+        #|values 5
+        #|b0(v0):
+        #|  v1 = const 2139095040
+        #|  v2 = bitand u64 v0, v1
+        #|  v3 = ne u64 v2, v1
+        #|  branch v3, b1, b2
+        #|b1:
+        #|  v4 = call rt.f32_canonical (v0)
+        #|  return v4
+        #|b2:
+        #|  return v1
+        #|
+    assert(count_canonical_calls(with_whole_vectors(load(unbounded)), false) == 1)
+    let near = swap(narrow, ">> 23", ">> 22")
+    assert(count_canonical_calls(compiled_packed_body(near), false) == 1)
+    assert(rn_gave(
+        "\(swap(source, "GUARD", "((x >> 51) & 0x7ff) != 0x7ff"))fn main() -> u64 { f(0xfff0000000000001, 0) }\n",
+        0x7ff8000000000000,
+        "",
+    ))
+}
+
+@test
 fn proven_non_nan_from_bits_elides_canonicalization_and_preserves_nans() {
     // Box3D narrow-phase loop pattern: `i < 16` bounded `u32` + two `simd.select`s on `simd.lt`.
     let box3d_loop =
@@ -1831,7 +1905,17 @@ fn packed_float_loops_only_canonicalize_at_observable_exits() {
             1u64
         }
         // Only the false arm `y` of `select(lt(x, y), x, y)` can carry a raw NaN out; `lt(x, y)` drops `x` NaNs.
-        assert(count_pack_op(raw, canon) == halves, graph.print(raw))
+        // A loop that takes two turns at once still needs it only once around.
+        assert(count_pack_op(raw, canon) >= halves, graph.print(raw))
+        for block in view raw.blocks {
+            let mut held = 0u64
+            for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+                if machine.inline_pack(raw, k) == Some(canon) {
+                    held += 1
+                }
+            }
+            assert(held <= halves, graph.print(raw))
+        }
     }
 }
 
@@ -2114,12 +2198,16 @@ fn escaping_float_lanes_have_exact_sem2_bits_after_sign_changes() {
         ),
     ] {
         let v = "Simd[\(ty), \(n)]"
-        for op in ["abs", "neg"] {
-            let expr = "simd.\(op)(simd.add(x, x))"
+        // A sum of equal lanes makes no NaN that `x` did not hold, yet changing its sign does.
+        for expr in [
+            "simd.abs(simd.sub(x, x))",
+            "simd.neg(simd.sub(x, x))",
+            "simd.neg(simd.add(x, x))",
+        ] {
             for (
                 result,
                 value,
-            ) in [(clone(v), clone(expr)), ("Simd[\(word), \(n)]", "simd.to_bits(\(expr))")] {
+            ) in [(clone(v), "\(expr)"), ("Simd[\(word), \(n)]", "simd.to_bits(\(expr))")] {
                 let b = compiled_packed_body("fn f(x: \(v)) -> \(result) noalloc { \(value) }\n")
                 assert(count_pack_op(b, canon) == 1, graph.print(b))
                 let link = lane_image(b)
@@ -2539,7 +2627,8 @@ fn only_lanes_known_finite_escape_without_canonicalization() {
             ("w: \(ints), y: \(v)", "\(from)\n    simd.div(x, y)", true),
             ("w: \(ints)", "\(from)\n    simd.sqrt(x)", true),
             ("y: \(v)", "simd.mul(y, simd.splat(1.5))", false),
-            ("y: \(v)", "simd.mul(simd.mul(y, y), simd.splat(1.5))", true),
+            ("y: \(v)", "simd.mul(simd.mul(y, y), simd.splat(1.5))", false),
+            ("y: \(v), z: \(v)", "simd.mul(simd.mul(y, z), simd.splat(1.5))", true),
             // A value that grows on every turn has no bound, and one chosen again does.
             (
                 "w: \(ints), n: u64", "\(from)\n    let mut s = x\n    for _ in 0u64 .. n { s = simd.add(s, x) }\n    simd.sub(s, s)",

@@ -915,6 +915,136 @@ fn loop_mask_waits_for_exit_only_when_each_step_preserves_low_bits() {
 }
 
 @test
+fn affine_unroll_keeps_the_tail_counter_and_observable_steps() {
+    let src =
+        #|pub fn probe(n: u64, seed: u64) -> (u64, u64) {
+        #|    let mut x = seed
+        #|    let mut i = 0u64
+        #|    while i < n {
+        #|        x = int.wrapping_add(int.wrapping_mul(x, 37u64), 19u64)
+        #|        i += 1
+        #|    }
+        #|    (x, i)
+        #|}
+        #|fn main() -> u64 { 0 }
+        #|
+    let op = "int.wrapping_add(int.wrapping_mul(x, 37u64), 19u64)"
+    let inner = "int.wrapping_sub(int.wrapping_mul(37u64, int.wrapping_add(x, 5u64)), 42u64)"
+    let masked = swap(swap(src, "x = seed", "x = 7u64"), op, "(x * 37 + 17) % 2048")
+    let mut grouped = 1u64
+    for _ in 0u64 .. 16 {
+        grouped = int.wrapping_mul(grouped, 37)
+    }
+    let mut early = false
+    let mut late = false
+    for (
+        text,
+        batched,
+    ) in [
+        (clone(src), true),
+        (swap(src, op, inner), true),
+        (take masked, true),
+        (swap(src, "i < n", "i < 35u64"), true),
+        (swap(src, "i < n", "i < 32u64"), true),
+        (swap(src, "37u64", "seed"), false),
+        (swap(src, "19u64", "i"), false),
+        (swap(src, op, "x * 37 + 19"), false),
+        (swap(src, "0u64", "1u64"), false),
+        (swap(src, "i += 1", "i += 2"), false),
+        (swap(src, "i += 1", "if i == 17 { break }; i += 1"), false),
+    ] {
+        let (m, _, raw) = wf_lower(text)
+        let f = wf_fn_index(m, "probe")
+        let done = do_rewrite_bodies("affine", raw)
+        verify_body_native_selection("affine", done[f], ir.narrow(f))
+        assert(uw2_saw(uw2_notes(raw[f]), "applied", "affine_recurrence") == batched, text)
+        if batched {
+            wf_verify_direct(done[f])
+        } else {
+            let mut work = lower.no_passes()
+            let off = option.unwrap(lower.pass_set(["unroll"]))
+            let Ok(
+                take skipped,
+            ) = lower.compiled_without(raw[f], off, mut work, do_zero_clock) else {
+                fail("unroll control")
+            }
+            assert(done[f] == option.unwrap_or(take skipped, clone(raw[f])), text)
+        }
+        assert(rn_has_const(done[f], grouped) == batched, graph.print(done[f]))
+        for n in [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 67u64] {
+            for seed in [0u64, 7u64, 0x8000000000000000u64, ~0u64] {
+                let mut a = rn_vm()
+                let mut z = rn_vm()
+                let stack = a.sp
+                let want = do_ir_exec(mut a, raw, f, [n, seed])
+                let got = do_ir_exec(mut z, done, f, [n, seed])
+                assert(got == want && z.status == a.status && a.sp == stack && z.sp == stack, text)
+                early = early || n == 1 && seed == ~0u64 && z.status == OVER
+                late = late || n == 16 && seed == 0 && z.status == OVER
+            }
+        }
+    }
+    assert(early && late)
+    let task = cost_bodies(swap(src, "main()", "main(_: Tasks)"))
+    let led = led_loops(task)
+    assert(task[0].task_base != 0 && !rn_has_const(led[0], grouped))
+    for window in [1u64, 15u64, 16u64, 17u64, 64u64] {
+        let mut a = rn_vm()
+        let mut z = rn_vm()
+        rn_store(mut a, RN_WINDOW, window)
+        rn_store(mut a, RN_STEPS, window)
+        rn_store(mut z, RN_WINDOW, window)
+        rn_store(mut z, RN_STEPS, window)
+        let want = rn_body(mut a, task, 0, [33, 7])
+        let got = rn_body(mut z, led, 0, [33, 7])
+        assert(got == want && z.status == a.status && rn_load(a, RN_STEPS) == rn_load(z, RN_STEPS))
+    }
+    let stores = cost_bodies(
+        #|fn write(mut xs: List[u64], n: u64) -> u64 {
+        #|    let mut x = 7u64
+        #|    for i in 0u64 .. n {
+        #|        x = int.wrapping_add(int.wrapping_mul(x, 37u64), 19u64)
+        #|        xs[i] = x
+        #|    }
+        #|    x
+        #|}
+        #|
+        ,
+    )
+    let written = led_loops(stores)
+    assert(!rn_has_const(written[0], grouped))
+    for n in [0u64, 16u64, 17u64, 18u64] {
+        let mut vm = rn_vm()
+        let mut zeros: List[u64] = []
+        list.fill(mut zeros, 17, 0)
+        let data = rn_alloc_words(mut vm, zeros)
+        let handle = loop_list(mut vm, data, 17)
+        let slot = rn_alloc_words(mut vm, [handle])
+        let _ = rn_body(mut vm, written, 0, [slot, n])
+        assert(
+            vm.status
+                == if n > 17 {
+                    PAST_END
+                } else {
+                    0u64
+                },
+        )
+        let mut x = 7u64
+        for i in 0u64 .. 17 {
+            x = int.wrapping_add(int.wrapping_mul(x, 37), 19)
+            assert(
+                rn_load(vm, data + i * 8)
+                    == if i < n {
+                        x
+                    } else {
+                        0u64
+                    },
+            )
+        }
+    }
+}
+
+@test
 fn loop_hoist_reverse_strided_mul_strength_reduces_decrementing_step() {
     let src =
         #|fn scan(runs: Bytes, count: u64) -> u64 {
@@ -1359,4 +1489,98 @@ fn loop_hoist_holds_a_lent_count_beside_the_array_it_indexes() {
     let got = rn_start(c, compiled)
     assert(want.leaked == 0 && got.leaked == 0)
     assert(want.result == Some([123456459]) && got.result == want.result)
+}
+
+@test
+fn fixed_read_groups_preserve_offsets_faults_and_task_steps() {
+    let source =
+        #|fn checked(xs: Bytes, start: u64, seed: u64) -> u64 {
+        #|    let mut h = seed
+        #|    for i in start .. (start + 18) {
+        #|        h = int.wrapping_mul(h ^ int.widen(xs[i]), 37u64)
+        #|    }
+        #|    h
+        #|}
+        #|fn wrapping(xs: Bytes, start: u64, seed: u64) -> u64 {
+        #|    let mut h = seed
+        #|    for i in start .. int.wrapping_add(start, 25u64) {
+        #|        h = int.wrapping_add(int.wrapping_mul(h, 257u64), int.widen(xs[i]))
+        #|    }
+        #|    h
+        #|}
+        #|fn shifted(xs: Bytes, start: u64, base: u64) -> u64 {
+        #|    let mut h = 0u64
+        #|    for i in start .. (base + 12) {
+        #|        h = int.wrapping_mul(h ^ int.widen(xs[i]), 17u64)
+        #|    }
+        #|    h
+        #|}
+        #|fn checked_sum(xs: Bytes, start: u64, seed: u64) -> u64 {
+        #|    let mut h = seed
+        #|    for i in start .. (start + 15) {
+        #|        h += int.widen(xs[i])
+        #|    }
+        #|    h
+        #|}
+        #|
+    let task =
+        #|fn main(tasks: Tasks) -> u64 {
+        #|    let _ = tasks
+        #|    0
+        #|}
+    let words: List[
+        u64,
+    ] = [
+        0x8040201008040201u64,
+        0x0123456789abcdefu64,
+        0xfedcba9876543210u64,
+        0x55ff11cc00bb22aau64,
+        0x0104091024a9c4ffu64,
+    ]
+    let lengths: List[u64] = [0, 1, 12, 15, 17, 18, 19, 24, 25, 26, 40]
+    let starts: List[
+        (u64, u64),
+    ] = [(0, 0), (1, 2), (3, 1), (8, 4), (13, 0), (0, int.U64_MAX), (int.U64_MAX - 5, 1)]
+    let mut stopped = false
+    let mut past_end = false
+    let mut overflow = false
+    for counted in [false, true] {
+        let raw = cost_bodies(
+            if counted {
+                "\(source)\(task)"
+            } else {
+                clone(source)
+            },
+        )
+        let done = led_loops(raw)
+        assert((raw[0].task_base != 0) == counted)
+        if !counted {
+            assert(count_inner_loop_mem_ops(done[0]).0 >= 4, graph.print(done[0]))
+        }
+        let turns: List[(u64, u64, u64)] = if counted {
+            [(3, 1, 1), (7, 3, 8)]
+        } else {
+            [(1, 1, 0)]
+        }
+        for k in 0u64 .. 4 {
+            for turn in turns {
+                for len in lengths {
+                    for (start, seed) in starts {
+                        let want = list_turn_run(raw, k, words, len, false, [start, seed], turn)
+                        let got = list_turn_run(done, k, words, len, false, [start, seed], turn)
+                        assert(
+                            same_turns(
+                                want,
+                                got,
+                            ), "case \(k), \(len) bytes from \(start), seed \(seed)",
+                        )
+                        stopped = stopped || counted && got.status == RN_STEPS
+                        overflow = overflow || got.status == OVER
+                        past_end = past_end || got.status == PAST_END
+                    }
+                }
+            }
+        }
+    }
+    assert(stopped && overflow && past_end)
 }
