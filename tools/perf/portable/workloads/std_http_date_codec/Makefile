@@ -9,7 +9,7 @@ source_sha256 := 60dabcf256b51c43c817138ad277f4e7384a71127dad7d208c1041afa9ee753
 opt := -C opt-level=3 -C codegen-units=1 -C target-cpu=x86-64-v3
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 rows := parse-imf parse-mixed format-imf
-hirsel_bin ?= hirsel
+hirsel_bin ?= ./hirsel
 
 .PHONY: peer corpus check measure
 peer: $(root)peer.rs $(root)Makefile $(root)sources.sha256

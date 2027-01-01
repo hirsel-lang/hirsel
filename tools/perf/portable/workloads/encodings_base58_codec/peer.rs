@@ -590,11 +590,17 @@ fn check(dir: &Path) {
     let mut h_d_flk = Sha256::new();
     let mut f58_ebuf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
     let mut f58_dbuf = [0u8; 32];
+    let mut bs58_buf32 = [0u8; 44];
+    let mut bs58_dec32 = [0u8; 64];
     for (raw, pre) in s32.iter().zip(s32_b58.iter()) {
         let eb = bs58::encode(raw).into_string();
         assert_eq!(&eb, pre, "short32 pre-encoded mismatch");
+        let n = bs58::encode(raw).onto(&mut bs58_buf32[..]).unwrap();
+        assert_eq!(&bs58_buf32[..n], pre.as_bytes(), "bs58 onto short32 mismatch");
         let db = bs58::decode(&eb).into_vec().expect("short32 btc decode");
         assert_eq!(db.as_slice(), raw.as_slice());
+        let n = bs58::decode(pre).onto(&mut bs58_dec32[..]).unwrap();
+        assert_eq!(&bs58_dec32[..n], raw.as_slice(), "bs58 onto decode32 mismatch");
         let flen = five8::encode_32(raw, &mut f58_ebuf) as usize;
         assert_eq!(&f58_ebuf[..flen], eb.as_bytes(), "five8 encode_32 mismatch");
         five8::decode_32(eb.as_bytes(), &mut f58_dbuf).expect("five8 decode_32");
@@ -628,9 +634,12 @@ fn check(dir: &Path) {
     let mut h_d_flk = Sha256::new();
     let mut f58_ebuf64 = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
     let mut f58_dbuf64 = [0u8; 64];
+    let mut bs58_buf64 = [0u8; 88];
     for (raw, pre) in s64.iter().zip(s64_b58.iter()) {
         let eb = bs58::encode(raw).into_string();
         assert_eq!(&eb, pre, "short64 pre-encoded mismatch");
+        let n = bs58::encode(raw).onto(&mut bs58_buf64[..]).unwrap();
+        assert_eq!(&bs58_buf64[..n], pre.as_bytes(), "bs58 onto short64 mismatch");
         let db = bs58::decode(&eb).into_vec().expect("short64 btc decode");
         assert_eq!(db.as_slice(), raw.as_slice());
         let flen = five8::encode_64(raw, &mut f58_ebuf64) as usize;
@@ -738,6 +747,26 @@ fn check(dir: &Path) {
     fs::write(dir.join("peer.verdicts"), verdicts).expect("write peer.verdicts");
 }
 
+fn encode_onto<const N: usize, const CAP: usize>(
+    path: &Path,
+    perf_dir: Option<&str>,
+    mut acc: u64,
+) -> (u64, u64, u64) {
+    let items = read_fixed_bin::<N>(path);
+    let mut buf = [0u8; CAP];
+    let mut units = 0u64;
+    perf_ctl(perf_dir, "enable\n");
+    let t0 = Instant::now();
+    for item in &items {
+        let len = bs58::encode(black_box(item)).onto(&mut buf[..]).unwrap();
+        acc = fold_bytes(acc, &buf[..len]);
+        units += 1;
+    }
+    let ns = t0.elapsed().as_nanos() as u64;
+    perf_ctl(perf_dir, "disable\n");
+    (ns, units, acc)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -803,17 +832,10 @@ fn main() {
             perf_ctl(perf_dir, "disable\n");
         }
         ("bs58-onto", "encode-32-onto") => {
-            let items = read_fixed_bin::<32>(&dir.join("short32.bin"));
-            let mut buf = [0u8; 64];
-            perf_ctl(perf_dir, "enable\n");
-            let t0 = Instant::now();
-            for item in &items {
-                let len = bs58::encode(black_box(item)).onto(&mut buf[..]).unwrap();
-                acc = fold_bytes(acc, &buf[..len]);
-                units += 1;
-            }
-            ns = t0.elapsed().as_nanos() as u64;
-            perf_ctl(perf_dir, "disable\n");
+            (ns, units, acc) = encode_onto::<32, 44>(&dir.join("short32.bin"), perf_dir, acc);
+        }
+        ("bs58-onto", "encode-64-onto") => {
+            (ns, units, acc) = encode_onto::<64, 88>(&dir.join("short64.bin"), perf_dir, acc);
         }
         ("five8", "encode-32") | ("five8", "encode-32-onto") => {
             let items = read_fixed_bin::<32>(&dir.join("short32.bin"));
@@ -878,7 +900,7 @@ fn main() {
             ns = t0.elapsed().as_nanos() as u64;
             perf_ctl(perf_dir, "disable\n");
         }
-        ("five8", "encode-64") => {
+        ("five8", "encode-64") | ("five8", "encode-64-onto") => {
             let items = read_fixed_bin::<64>(&dir.join("short64.bin"));
             let mut buf = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
             perf_ctl(perf_dir, "enable\n");

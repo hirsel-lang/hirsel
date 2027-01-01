@@ -20,8 +20,12 @@ its stride. It retains the low 16 bits and reduces the state by the output
 modulus shifted left by 16. At a 64-bit wrap it restarts the sequence at the
 wrapped value within the same batch. The [C++ control](peer.cpp) evaluates
 the specified multiplication, shift and remainder for each transaction.
+The [safe Rust control](peer.rs) adapts both kernels from [upstream Rust](https://github.com/mazshakibaii/modern-systems-benchmark/blob/5edbfc33b3a870807c45bbb24de893d303fda365/tradebench/rust/src/main_safe.rs)
+under the [MIT license](LICENSE). It shares the batch posting loop and
+keeps the original layouts, with separate balance and pending arrays for
+`settle` and an array of account records for `settle2`.
 
-[Shared setup](../../tradebench.mk) checks both binaries against seven answers
+[Shared setup](../../tradebench.mk) checks all three binaries against seven answers
 from the MIT-licensed upstream [baseline](https://github.com/mazshakibaii/modern-systems-benchmark/blob/5edbfc33b3a870807c45bbb24de893d303fda365/tradebench/reference/expected_baseline.json)
 and [exchange](https://github.com/mazshakibaii/modern-systems-benchmark/blob/5edbfc33b3a870807c45bbb24de893d303fda365/tradebench/reference/expected_exchange.json)
 fixtures. Message 23 is a duplicate. The [laws](hirsel/laws.hirsel) also
@@ -29,4 +33,4 @@ force a duplicate on the last message of a full batch and check every balance.
 
 The portable runner measures each whole process, including startup, allocation,
 reconciliation and output. Every sample checks the counters, checksum and work
-against both the pinned answer and the other engine. `kernel_ns` is diagnostic.
+against both the pinned answer and the other engines. `kernel_ns` is diagnostic.

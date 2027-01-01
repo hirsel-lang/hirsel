@@ -8,10 +8,13 @@ of each accepted message into a 64-bit checksum.
 
 Unlike the HTTP and RESP rows, this exercises fixed-stride byte loads and stores
 and a 20-byte FNV-1a loop on both encode and decode. The Hirsel implementation
-uses checked `list.word_le` and `list.set_word_le`. The two drivers implement
-the same format independently. The C++ driver uses raw pointers into the buffer.
+uses checked `list.word_le` and `list.set_word_le`. The C++ driver uses
+raw pointers into the buffer. The [safe Rust control](peer.rs) uses
+24-byte chunks and checked slices. It adapts the parser and generator from
+[upstream Rust](https://github.com/mazshakibaii/modern-systems-benchmark/blob/5edbfc33b3a870807c45bbb24de893d303fda365/tradebench/rust/src/main_safe.rs)
+under the [MIT license](LICENSE).
 
-[Shared setup](../../tradebench.mk) checks both executables at 1, 1,000 and
+[Shared setup](../../tradebench.mk) checks all three executables at 1, 1,000 and
 1,000,000 messages. The first is a single valid cancel. The other answers
 come from the [upstream reference](https://github.com/mazshakibaii/modern-systems-benchmark/blob/5edbfc33b3a870807c45bbb24de893d303fda365/tradebench/reference/expected_exchange.json)
 at the MIT-licensed revision linked above. Every measured sample is checked

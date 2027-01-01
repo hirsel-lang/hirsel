@@ -89,7 +89,7 @@ measure: check
 	        cmp results/hirsel.check results/five8.check
 	    done
 	done
-	for op in encode-32-onto decode-32-onto; do
+	for op in encode-32-onto decode-32-onto encode-64-onto; do
 	    for pair in 1 2 3 4 5 6; do
 	        case $$(( pair % 3 )) in
 	            1) engines=(hirsel bs58-onto five8) ;;

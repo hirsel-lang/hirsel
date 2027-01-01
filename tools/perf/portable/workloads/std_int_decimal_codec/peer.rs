@@ -2,6 +2,7 @@ use lexical_core::{parse, parse_partial, write};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 const COUNT: usize = 1_048_576;
@@ -19,10 +20,16 @@ impl SplitMix64 {
     }
 }
 
-fn digest_hex(data: &[u8]) -> String {
-    let mut x = 0xcbf29ce484222325u64;
-    for &b in data { x = (x ^ b as u64).wrapping_mul(0x100000001b3); }
-    format!("{:016x}", x)
+fn sha256(data: &[u8]) -> String {
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(data).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()[..64].to_owned()
 }
 
 fn write_bytes(path: &Path, bytes: &[u8]) { fs::write(path, bytes).unwrap(); }
@@ -127,45 +134,48 @@ fn read_u64s(path: &Path) -> Vec<u64> {
     let b = fs::read(path).unwrap();
     b.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap())).collect()
 }
-fn read_pack(path: &Path) -> Vec<Vec<u8>> {
-    let b = fs::read(path).unwrap();
+fn read_pack(b: &[u8]) -> Vec<&[u8]> {
     let n = u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
     let mut off = 4 + 4 * n;
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let at = 4 + 4 * i;
-        let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-        out.push(b[off..off + len].to_vec());
+    for size in b[4..off].chunks_exact(4) {
+        let len = u32::from_le_bytes(size.try_into().unwrap()) as usize;
+        out.push(&b[off..off + len]);
         off += len;
     }
+    assert_eq!(off, b.len());
     out
-}
-fn write_values(path: &Path, values: &[u64]) {
-    let mut out = Vec::with_capacity(values.len() * 8);
-    for &v in values { append_u64(&mut out, v); }
-    write_bytes(path, &out);
 }
 
 fn check(root: &Path) {
     let values = read_u64s(&root.join("values.u64"));
     let signed_raw = read_u64s(&root.join("values.i64"));
     let signed: Vec<i64> = signed_raw.into_iter().map(|x| x as i64).collect();
-    let u_tokens = read_pack(&root.join("u64.pack"));
-    let i_tokens = read_pack(&root.join("i64.pack"));
-    let negatives = read_pack(&root.join("negative.pack"));
+    let u_tokens_raw = fs::read(root.join("u64.pack")).unwrap();
+    let u_tokens = read_pack(&u_tokens_raw);
+    let i_tokens_raw = fs::read(root.join("i64.pack")).unwrap();
+    let i_tokens = read_pack(&i_tokens_raw);
+    let negatives_raw = fs::read(root.join("negative.pack")).unwrap();
+    let negatives = read_pack(&negatives_raw);
     assert_eq!(values.len(), COUNT);
+    assert_eq!(signed.len(), COUNT);
+    assert_eq!(u_tokens.len(), COUNT);
+    assert_eq!(i_tokens.len(), COUNT);
+    assert_eq!(negatives.len(), NEGATIVE_COUNT);
     let mut pu = Vec::new();
     let mut pi = Vec::new();
     let mut fu = Vec::new();
     let mut fi = Vec::new();
     for (i, &v) in values.iter().enumerate() {
-        assert_eq!(parse::<u64>(&u_tokens[i]), Ok(v));
-        append_u64(&mut pu, parse::<u64>(&u_tokens[i]).unwrap());
+        let parsed = parse::<u64>(u_tokens[i]).unwrap();
+        assert_eq!(parsed, v);
+        append_u64(&mut pu, parsed);
         fu.extend_from_slice(write(v, &mut [0u8; 32]));
     }
     for (i, &v) in signed.iter().enumerate() {
-        assert_eq!(parse::<i64>(&i_tokens[i]), Ok(v));
-        append_u64(&mut pi, parse::<i64>(&i_tokens[i]).unwrap() as u64);
+        let parsed = parse::<i64>(i_tokens[i]).unwrap();
+        assert_eq!(parsed, v);
+        append_u64(&mut pi, parsed as u64);
         fi.extend_from_slice(write(v, &mut [0u8; 32]));
     }
     let mut su = Vec::new();
@@ -173,7 +183,6 @@ fn check(root: &Path) {
     let us = fs::read(root.join("u64.stream")).unwrap();
     let is = fs::read(root.join("i64.stream")).unwrap();
     let mut at = 0usize;
-    su.clear();
     for &v in &values {
         let got = parse_partial::<u64>(&us[at..]).unwrap();
         append_u64(&mut su, got.0); append_u64(&mut su, (at + got.1) as u64);
@@ -186,7 +195,7 @@ fn check(root: &Path) {
         assert_eq!(got.0, v); at += got.1 + 1;
     }
     let mut status = Vec::with_capacity(negatives.len());
-    for s in &negatives {
+    for s in negatives {
         let signed_case = s.first() == Some(&b'-');
         let code = if signed_case {
             match parse::<i64>(s) {
@@ -207,15 +216,13 @@ fn check(root: &Path) {
         };
         status.push(code);
     }
-    write_values(&root.join("peer.parse.u64"), &values);
-    write_values(&root.join("peer.parse.i64"), &signed.iter().map(|x| *x as u64).collect::<Vec<_>>());
+    write_bytes(&root.join("peer.parse.u64"), &pu);
+    write_bytes(&root.join("peer.parse.i64"), &pi);
     write_bytes(&root.join("peer.scan.u64"), &su);
     write_bytes(&root.join("peer.scan.i64"), &si);
     write_bytes(&root.join("peer.format.u64"), &fu);
     write_bytes(&root.join("peer.format.i64"), &fi);
     write_bytes(&root.join("peer.invalid.status"), &status);
-    let mut all = Vec::new(); all.extend_from_slice(&pu); all.extend_from_slice(&pi); all.extend_from_slice(&su); all.extend_from_slice(&si); all.extend_from_slice(&fu); all.extend_from_slice(&fi); all.extend_from_slice(&status);
-    fs::write(root.join("oracle.sha256"), format!("{}\n", digest_hex(&all))).unwrap();
 }
 
 fn perf_ctl(dir: Option<&Path>, cmd: &[u8]) {
@@ -224,39 +231,36 @@ fn perf_ctl(dir: Option<&Path>, cmd: &[u8]) {
     let mut a = [0u8; 5]; fs::File::open(dir.join("perf.ack")).unwrap().read_exact(&mut a).unwrap(); assert_eq!(&a, b"ack\n\0");
 }
 fn timed(dir: Option<&Path>, f: impl FnOnce()) -> u128 { perf_ctl(dir, b"enable\n"); let t = Instant::now(); f(); let n = t.elapsed().as_nanos(); perf_ctl(dir, b"disable\n"); n }
-fn digest(data: &[u8]) -> String { digest_hex(data) }
-fn sha_digest_for(name: &str, op: &str) -> &'static str {
-    match (name, op) {
-        ("parse-u64-uniform", "parse-u64") => "0af8ff01f80c326409cc27ab7829929e3c87ea5d24e9779f0e45768520a81f23",
-        ("parse-u64-zipf", "parse-u64") => "33ee4d85c1adabc2da72fcb8a90a006bae96efbdd70be94fa466df53ed014854",
-        ("parse-i64-uniform", "parse-i64") => "c6aa19574e712e6a989dab387f82da7cae5269dbda504807b1b52827bb731b73",
-        ("parse-i64-zipf", "parse-i64") => "fb457a5f06bf4341281ce95417b594bb3d111f67d632b46615d14960eb3d6143",
-        ("parse-u64", "parse-u64") | ("scan-u64-stream", "scan-u64") => "32449efcea362daf444550e6668e952eec8fcec20ab6e512f7b72de916aff8d5",
-        ("parse-i64", "parse-i64") | ("scan-i64-stream", "scan-i64") => "5e1fe84c539e31053a929a6c56f1b70f5903c43a02d57d571d7369ccf6a85e80",
-        ("format-u64", "format-u64") => "4b5e96002c160a9f539455ed5fc837dbd401c62a65b646ce5f455e5c22cffc0e",
-        ("format-i64", "format-i64") => "ef817ecc18f163b0e778136032484c919e37ddfefa953154ec4713395edee59b",
-        _ => "",
-    }
-}
 fn row(root: &Path, name: &str, dir: Option<&Path>) {
     let op = if name.starts_with("parse-u64") { "parse-u64" } else if name.starts_with("parse-i64") { "parse-i64" } else if name.starts_with("scan-u64") { "scan-u64" } else if name.starts_with("scan-i64") { "scan-i64" } else { name };
     let values = read_u64s(&root.join("values.u64"));
     let signed: Vec<i64> = read_u64s(&root.join("values.i64")).into_iter().map(|x| x as i64).collect();
-    let u = read_pack(&root.join("u64.pack")); let i = read_pack(&root.join("i64.pack"));
+    let u_raw = fs::read(root.join("u64.pack")).unwrap();
+    let u = read_pack(&u_raw);
+    let i_raw = fs::read(root.join("i64.pack")).unwrap();
+    let i = read_pack(&i_raw);
     let us = fs::read(root.join("u64.stream")).unwrap(); let is = fs::read(root.join("i64.stream")).unwrap();
     let half = COUNT / 2;
     let (lo, hi) = if op.starts_with("parse-") { if name.ends_with("zipf") { (half, COUNT) } else { (0, half) } } else { (0, COUNT) };
-    let mut out = Vec::with_capacity(1 << 20); let mut units = (hi - lo) as u64;
+    let mut out = Vec::with_capacity(COUNT * 24);
+    let units = (hi - lo) as u64;
     let ns = timed(dir, || match op {
-        "parse-u64" => for s in &u[lo..hi] { let v = parse::<u64>(s).unwrap(); append_u64(&mut out, v); },
-        "parse-i64" => for s in &i[lo..hi] { let v = parse::<i64>(s).unwrap(); append_u64(&mut out, v as u64); },
-        "scan-u64" => { let mut at = 0; for &v in &values { let got = parse_partial::<u64>(&us[at..]).unwrap(); append_u64(&mut out, got.0); at += got.1 + 1; assert_eq!(got.0, v); } },
-        "scan-i64" => { let mut at = 0; for &v in &signed { let got = parse_partial::<i64>(&is[at..]).unwrap(); append_u64(&mut out, got.0 as u64); at += got.1 + 1; assert_eq!(got.0, v); } },
+        "parse-u64" => for &s in &u[lo..hi] { let v = parse::<u64>(s).unwrap(); append_u64(&mut out, v); },
+        "parse-i64" => for &s in &i[lo..hi] { let v = parse::<i64>(s).unwrap(); append_u64(&mut out, v as u64); },
+        "scan-u64" => { let mut at = 0; while at < us.len() { let got = parse_partial::<u64>(&us[at..]).unwrap(); append_u64(&mut out, got.0); at += got.1 + 1; } },
+        "scan-i64" => { let mut at = 0; while at < is.len() { let got = parse_partial::<i64>(&is[at..]).unwrap(); append_u64(&mut out, got.0 as u64); at += got.1 + 1; } },
         "format-u64" => for &v in &values { out.extend_from_slice(write(v, &mut [0u8; 32])); },
         "format-i64" => for &v in &signed { out.extend_from_slice(write(v, &mut [0u8; 32])); },
         _ => panic!("unknown row"),
     });
-    println!("{{\"op\":\"{}\",\"units\":{},\"digest\":\"{}\",\"kernel_ns\":{}}}", name, units, sha_digest_for(name, op), ns);
+    if op.starts_with("scan-") {
+        assert_eq!(out.len(), COUNT * 8);
+        for (index, bytes) in out.chunks_exact(8).enumerate() {
+            let expected = if op == "scan-u64" { values[index] } else { signed[index] as u64 };
+            assert_eq!(u64::from_le_bytes(bytes.try_into().unwrap()), expected);
+        }
+    }
+    println!("{{\"op\":\"{}\",\"units\":{},\"digest\":\"{}\",\"kernel_ns\":{}}}", name, units, sha256(&out), ns);
 }
 fn main() {
     let mut a = std::env::args(); let _ = a.next(); let root = PathBuf::from(a.next().unwrap()); let op = a.next().unwrap();

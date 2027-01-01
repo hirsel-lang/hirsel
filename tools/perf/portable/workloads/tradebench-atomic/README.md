@@ -11,10 +11,12 @@ metadata, quantity, held funds, previous and next links, and activity. Each
 side keeps price-level bitsets and FIFO heads and tails. The [C++ peer](peer.cpp)
 adapts [upstream C++](https://github.com/mazshakibaii/modern-systems-benchmark/blob/5edbfc33b3a870807c45bbb24de893d303fda365/tradebench/cpp/tradebench_atomic.cpp)
 with local timing and JSON output under the [MIT license](LICENSE). Its array
-accesses use unchecked offsets. Both engines finish the ledger and book hashes
-before returning a result.
+accesses use unchecked offsets. The [safe Rust control](peer.rs) adapts
+[upstream Rust](https://github.com/mazshakibaii/modern-systems-benchmark/blob/5edbfc33b3a870807c45bbb24de893d303fda365/tradebench/rust/src/main_atomic.rs)
+with checked array access, local timing and JSON output. All three engines
+finish the ledger and book hashes before returning a result.
 
-[Shared setup](../../tradebench.mk) runs both executables at 1, 1,000 and
+[Shared setup](../../tradebench.mk) runs all three executables at 1, 1,000 and
 1,000,000 messages and compares every field except elapsed time with the
 [reference answers](https://github.com/mazshakibaii/modern-systems-benchmark/blob/5edbfc33b3a870807c45bbb24de893d303fda365/tradebench/reference/expected_atomic.json).
 Every timed sample must agree with the full reference, including fills, fees,

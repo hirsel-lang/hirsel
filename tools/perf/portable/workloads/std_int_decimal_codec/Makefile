@@ -48,16 +48,13 @@ peer: $(root)peer.rs $(root)Makefile $(root)sources.sha256
 
 corpus: peer
 	./peer . generate
-	sha256sum --quiet -c "$(root)corpus.sha256" 2>/dev/null || \
-	    sha256sum values.u64 values.i64 u64.pack i64.pack u64.stream i64.stream negative.pack > "$(root)corpus.sha256"
 	sha256sum --quiet -c "$(root)corpus.sha256"
 
 check: corpus hirsel
 	./peer . check
 	./hirsel check
 	for f in parse.u64 parse.i64 scan.u64 scan.i64 format.u64 format.i64 invalid.status; do cmp "peer.$$f" "hirsel.$$f"; done
-	sha256sum peer.* > answers.sha256
-	sha256sum --quiet -c answers.sha256
+	sha256sum --quiet -c "$(root)answers.sha256"
 
 measure: check
 	@export LC_ALL=C

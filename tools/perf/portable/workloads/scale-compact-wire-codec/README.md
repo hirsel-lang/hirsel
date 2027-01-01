@@ -6,12 +6,12 @@ compact integer pairs and reject malformed batches.
 
 ## Sources and reproduction
 
-[Hirsel SCALE 1.1.0](https://github.com/hirsel-lang/scale/blob/996300c810237fc71a490be8ee8eb08de904afe0/src/scale.hirsel)
+[Hirsel SCALE 1.1.2](https://github.com/hirsel-lang/scale/blob/16b6fefbee9cda646b777d5d64d8ec12fba8b33e/src/scale.hirsel)
 supplies the scoped reader, writer, compact codes, wide integers and vector
 codecs. At that revision run `hirsel pack . --frozen -o /tmp/scale.hpkg`
 in the upstream checkout to reproduce [the archive](package/scale.hpkg).
 The [lock](hirsel.lock) pins its package root and [package.sha256](package.sha256)
-pins the archive to `e578a8433330d65b3755efe566bd80aed4320a3ea45e60e606f6701690354779`.
+pins the archive to `fc4678b58a6668a4c8d25808f3dd8d4977926f1531f4dff816132f0406559036`.
 
 The [Rust driver](peer.rs) uses
 [parity-scale-codec 3.8.0](https://github.com/paritytech/parity-scale-codec/tree/0972cd7582288e38f6070ff4564f2d050f0dd1ad)
@@ -81,7 +81,7 @@ field dumps and hashes are outside the measured windows.
 * Decode retains all the results. Hirsel counts the outer read in its
   depth budget of 49. Parity counts 48 boxed descents.
 * Encode starts from decoded values. The pinned library's opaque
-  [Writer](https://github.com/hirsel-lang/scale/blob/996300c810237fc71a490be8ee8eb08de904afe0/src/scale.hirsel#L179)
+  [Writer](https://github.com/hirsel-lang/scale/blob/16b6fefbee9cda646b777d5d64d8ec12fba8b33e/src/scale.hirsel#L183)
   creates its own byte list. Both drivers therefore preallocate the final
   framed output and time the size pass, owned per-batch encoding, length
   check and copy into that output. Per-batch allocations are included.
@@ -90,7 +90,11 @@ field dumps and hashes are outside the measured windows.
 * Reject appends one outcome byte per input over 128 passes. Both drivers
   check all 32,768 outcomes after disabling counters.
 
-[Raw readings](measurements.tsv) were collected on test host 5 on 2026-12-29,
+### Earlier measurements with SCALE 1.1.0
+
+The [raw readings](measurements.tsv) and profile below used
+[SCALE 1.1.0](https://github.com/hirsel-lang/scale/blob/996300c810237fc71a490be8ee8eb08de904afe0/src/scale.hirsel)
+on test host 5 on 2026-12-29,
 Linux 7.0.0-22-generic, perf 7.0.14, Intel Core i9-13900, CPU 2. It and
 its sibling 3 were idle before measurement, and the sibling was 2% busy
 during it. The governor was `performance`. All four user events ran at 100%

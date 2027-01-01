@@ -4,14 +4,18 @@ Measures pure-Hirsel `core/std/int.hirsel` decimal parsing, delimiter scanning, 
 
 ## Corpus and oracle
 
-The peer freezes 1,048,576 u64 and i64 values with SplitMix64 seed `0x494e5431`, uniform 1..20 digit buckets, a heavy 1..8 digit telemetry tier, contiguous comma-delimited streams, and 8,192 negative cases. The check compares every parsed value, scan stop offset, formatted byte stream, and `Empty`/`Invalid`/`OutOfRange` classification. `corpus.sha256` records the input files and `oracle.sha256` records the combined oracle bytes.
+The peer freezes 1,048,576 u64 and i64 values with SplitMix64 seed `0x494e5431`, uniform 1..20 digit buckets, a heavy 1..8 digit telemetry tier, contiguous comma-delimited streams, and 8,192 negative cases. The check compares every parsed value, scan stop offset, formatted byte stream, and `Empty`/`Invalid`/`OutOfRange` classification. Setup verifies the inputs against `corpus.sha256` and the peer outputs against `answers.sha256`. It compares all seven output files byte for byte with Hirsel.
 
 The `parse-*` rows parse each token in place with `std.int.parse_decimal_span`, as the peer parses byte slices. Neither engine validates UTF-8. The check also compares `parse_uint` and `parse_int` on the same tokens, including the negative cases.
 
-Timed rows preload token slice tables and reusable output buffers. Corpus generation, oracle work, hashing, and startup are outside the timed window. Paired ABAB output records `cpu_atom=<not counted>` and `cpu_core=100%` for every counter sample.
+Both engines parse slices of the packed input and reserve the output buffer before timing. Each invocation hashes its actual output after the timed window. The runner checks each digest against the manifest and the other engine. Corpus generation, validation, hashing, and startup are outside the timed window. Paired ABAB output records `cpu_atom=<not counted>` and `cpu_core=100%` for every counter sample.
 
 
-## Paired P-core ABAB receipt
+Epoch 3 formats directly into the reserved sink with `std.int.push_u64` and `std.int.push_i64`. Parse and scan rows append each result once with `list.put_word_le`. The stream counters are per parsed integer, using the same 1,048,576-value denominator as before.
+
+## Historical P-core receipt (epoch 1)
+
+These earlier measurements predate the packed Rust input slices, equal output reservation, and verification of each timed Rust output. Use epoch 3 for current comparisons.
 
 Six paired ABAB runs per row were collected on one pinned native core. The counter rows reported `cpu_core` running at `100.00%` and `cpu_atom=<not counted>` on every sample. The host was shared, so compare cycles and nanoseconds only within a pair. Medians are shown as Hirsel versus lexical instructions, cycles, and kernel nanoseconds.
 
