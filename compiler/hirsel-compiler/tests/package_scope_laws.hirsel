@@ -2404,8 +2404,134 @@ fn assert_parent_frame(mut rs: main.ResidentSession, frame: (String, Bytes), ref
     }
 }
 
+// Read the single-member fixture from scratch. A first check must bind its facts to the
+// input even when the header pass moved the checkpoint and a repeat needs no tree.
+fn assert_package_facts(s: check.Session, raw: Bytes) {
+    let input = result.unwrap(check.member_check_input(raw, ".", []))
+    let mut reads = check.source_reads(false)
+    let mut m = result
+        .unwrap(check.read_member(input, 1048576, check.source_reads(false), mut reads))
+    let selected = Some(result.unwrap(check.member_entry(input, m, true)))
+    let keys = check.checkpoint_input(m, selected)
+    assert(keys.guard != [0; 8] && keys.context != [0; 8])
+    assert(s.opt_facts.outline_guard == keys.guard && s.opt_facts.outline_context == keys.context)
+    let mut cold = check.session()
+    let Ok(_) = check.check_session_entry(mut cold, mut m, selected) else {
+        fail("cold package check refused")
+    }
+    assert(check.session_opt_fact_count(s) > 0)
+    assert(check.session_opt_facts_digest(s) == check.session_opt_facts_digest(cold))
+}
+
+// Compare the framed protocol and the next request's inputs with a session which always asks
+// the semantic checker for a tree. The latter still owns all its normal body and run proofs.
+fn compare_package_reply(
+    mut live: main.ResidentSession,
+    mut full: main.ResidentSession,
+    frame: (String, Bytes),
+    status: u8,
+    repeat: bool,
+) {
+    full.summary = None
+    let expected = main.handle_request(mut full, frame.0, clone(frame.1))
+    let actual = main.handle_request(mut live, frame.0, clone(frame.1))
+    if actual.status != status || expected.status != status {
+        let got = result.unwrap(string.from_utf8(clone(actual.body)))
+        let wanted = result.unwrap(string.from_utf8(clone(expected.body)))
+        fail(
+            "request \(live.requests) returned \(actual.status) \(got), full \(expected.status) \(wanted)",
+        )
+    }
+    assert(actual.body == expected.body && actual.meta == expected.meta, frame.0)
+    assert(live.requests == full.requests && live.sem.revision == full.sem.revision)
+    assert(
+        live.parent == full.parent
+            && check.read_work(live.sources) == check.read_work(full.sources),
+    )
+    assert(check.retained(live.sem) == check.retained(full.sem))
+    assert(check.session_fact_stats(live.sem) == check.session_fact_stats(full.sem))
+    assert(check.session_total_fact_stats(live.sem) == check.session_total_fact_stats(full.sem))
+    assert(check.session_opt_facts_digest(live.sem) == check.session_opt_facts_digest(full.sem))
+    if status == 0 {
+        assert((main.summary_rounds(live) == Some(0)) == repeat, frame.0)
+        assert_package_facts(live.sem, frame.1)
+    }
+}
+
+fn exercise_package_summary() {
+    let source =
+        #|const WORD: u64 = answer()
+        #|const _: () = assert(WORD < 40)
+        #|fn identity[T](take x: T) -> T { x }
+        #|fn leaf() -> u64 { 20 }
+        #|fn answer() -> u64 { identity(leaf()) }
+        #|pub fn main() -> Result[(), Exit] { Ok(()) }
+        #|
+    let mut live = main.resident_session()
+    let mut full = main.resident_session()
+    let input = cbp_single_pkg_capture(source)
+    let first = parent_frame(".", input, [])
+    let edit = parent_frame(".", cbp_single_pkg_capture(swap(source, "{ 20 }", "{ 30 }")), [])
+    compare_package_reply(mut live, mut full, first, 0, false)
+    let outline = live.sem.opt_facts.outline_context
+    compare_package_reply(mut live, mut full, first, 0, true)
+    compare_package_reply(mut live, mut full, edit, 0, false)
+    compare_package_reply(mut live, mut full, edit, 0, true)
+    compare_package_reply(mut live, mut full, first, 0, false)
+    for n in 21u64 .. 26 {
+        let body = cbp_single_pkg_capture(swap(source, "{ 20 }", "{ \(n) }"))
+        compare_package_reply(mut live, mut full, parent_frame(".", body, []), 0, false)
+        assert(live.sem.opt_facts.outline_context == outline)
+    }
+    let contract = cbp_single_pkg_capture(swap(source, "{ 20 }", "noalloc { 20 }"))
+    compare_package_reply(mut live, mut full, parent_frame(".", contract, []), 0, false)
+    assert(live.sem.opt_facts.outline_context != outline)
+    compare_package_reply(mut live, mut full, first, 0, false)
+    assert(live.sem.opt_facts.outline_context == outline)
+    compare_package_reply(mut live, mut full, first, 0, true)
+    compare_package_reply(mut live, mut full, first, 0, true)
+    let mut corrupt = clone(first)
+    corrupt.1[0] = 0
+    compare_package_reply(mut live, mut full, corrupt, 65, false)
+    compare_package_reply(mut live, mut full, first, 0, true)
+    assert(check.withhold_body(mut live.sem, 0) && check.withhold_body(mut full.sem, 0))
+    compare_package_reply(mut live, mut full, first, 0, false)
+    compare_package_reply(mut live, mut full, first, 0, true)
+
+    let manifest = result
+        .unwrap(string.from_utf8(option.unwrap(check.captured_bytes(input, "hirsel.hdata"))))
+    let lock = result
+        .unwrap(string.from_utf8(option.unwrap(check.captured_bytes(input, "hirsel.lock"))))
+    for field in ["steps", "package_steps"] {
+        let mut limited: Bytes = []
+        let changed = swap(
+            manifest,
+            "charge: ChargeV1,", "charge: ChargeV1, comptime: Some(Comptime(\(field): 1)),",
+        )
+        capture_record(mut limited, "hirsel.hdata", changed)
+        capture_record(mut limited, "hirsel.lock", lock)
+        capture_record(mut limited, "main.hirsel", source)
+        compare_package_reply(mut live, mut full, parent_frame(".", limited, []), 65, false)
+        compare_package_reply(mut live, mut full, first, 0, false)
+        compare_package_reply(mut live, mut full, first, 0, true)
+    }
+    let bad = parent_frame(".", cbp_single_pkg_capture(swap(source, "{ 20 }", "{ 40 }")), [])
+    compare_package_reply(mut live, mut full, edit, 0, false)
+    compare_package_reply(mut live, mut full, edit, 0, true)
+    compare_package_reply(mut live, mut full, bad, 65, false)
+    compare_package_reply(mut live, mut full, edit, 0, false)
+    compare_package_reply(mut live, mut full, edit, 0, true)
+    let report = swap(edit.0, "--package", "--instances 1 main.hirsel.answer --package")
+    compare_package_reply(mut live, mut full, (report, clone(edit.1)), 0, false)
+    assert(option.is_none(view live.summary))
+    compare_package_reply(mut live, mut full, edit, 0, false)
+    compare_package_reply(mut live, mut full, first, 0, false)
+    compare_package_reply(mut live, mut full, first, 0, true)
+}
+
 @test
 fn resident_package_parent_follows_verified_inputs_and_survives_refusals() {
+    exercise_package_summary()
     let mut rs = main.resident_session()
     let files = min_hirsel_capture("0.6.0", "0.6.0", "ChargeV1")
     let helper = parent_frame("helper", files, [])
