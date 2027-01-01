@@ -720,7 +720,7 @@ fn fill_result(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64
     if f >= list.len(m.functions) || f >= list.len(c.signatures) {
         return false
     }
-    let sig = view c.signatures[f]
+    let sig = signature_of(c, mut p, f)
     if list.len(sig.params) != 2 || sig.params[0] != types.U64
         || !types.is_integer(sig.params[1]) || types.element(c.tys, sig.result) != Some(sig.params[1])
         || sig.modes[0] != source.syntax.PLAIN || sig.modes[1] != source.syntax.PLAIN
@@ -751,12 +751,87 @@ fn fill_result(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64
     empty_init(m, c, start)
 }
 
+fn list_word_sites(
+    b: ir.Body,
+    u: SmallListUses,
+    data: List[ir.ValueId],
+) -> Option[(List[ir.AddressId], List[(u64, u64)])] {
+    let mut reads: List[ir.AddressId] = []
+    let mut stores: List[(u64, u64)] = []
+    for base in data {
+        let i = small_only(b, u, ir.value_name(base))?
+        let ir.Binary(op: ir.Add, left: ptr, right: distance, result: address, ty: ir.I64, fail: None) =
+            b.insts[i] else { return None }
+        let ir.Binary(op: ir.Mul, right: scale, ty: ir.I64, fail: None, ..) =
+            small_definition(b, u, distance)? else { return None }
+        if ptr != base || word_const(b, u.def, scale) != Some(8) {
+            return None
+        }
+        let at = small_only(b, u, ir.value_name(address))?
+        let ir.Place(address: a, fail: None) = b.insts[at] else { return None }
+        if bare_word(b, ir.value_name(address), a) != Some(0) {
+            return None
+        }
+        let use_at = small_only(b, u, ir.address_name(b, a))?
+        if let ir.Read(result: r, ..) = b.insts[use_at] && !machine.is_wide(b, r) {
+            list.push(mut reads, a)
+        } else if let ir.Store(value: x, ..) = b.insts[use_at] && !machine.is_wide(b, x) {
+            list.push(mut stores, (ir.value_name(x), u.block[use_at]))
+        } else {
+            return None
+        }
+    }
+    if list.is_empty(reads) || list.is_empty(stores) {
+        return None
+    }
+    Some((take reads, take stores))
+}
+
+fn bounded_elements(
+    b: ir.Body,
+    u: SmallListUses,
+    f: PrFlow,
+    data: List[ir.ValueId],
+    seed: ir.ValueId,
+    signed: bool,
+) -> Option[List[ir.AddressId]] {
+    let guess = if signed { (-2147483648i64, 2147483647i64) } else { (0i64, 4294967295i64) }
+    let initial = rw_si(word_const(b, u.def, seed)?)
+    if initial < guess.0 || initial > guess.1 { return None }
+    let (take reads, take stores) = list_word_sites(b, u, data)?
+    let mut k = no_facts(b)
+    let idom = split_idoms(f, list.len(b.blocks))
+    let s = identity_word_sums(int.widen(b.values))
+    for v in 0u64 .. int.widen(b.values) {
+        let at = u.def[v]
+        list.push(mut k.cursor_at, at)
+        list.push(mut k.made_in, if at == PR_NONE { PR_NONE } else { u.block[at] })
+    }
+    for a in reads {
+        let i = small_only(b, u, ir.address_name(b, a))?
+        let ir.Read(result: r, ..) = b.insts[i] else { return None }
+        let v = ir.value_name(r)
+        record_span(mut k, v, guess.0, guess.1)
+        k.at[v] = i
+    }
+    let mut turn = Turn(head: 0, before: [], left: TURN_FOLLOWS)
+    for (x, t) in stores {
+        follow_step(b, f, idom, sum_view(s), s.root, mut k, mut turn, x)
+        let now = turn_span(b, f, idom, sum_view(s), s.root, mut k, mut turn, x, t, None)
+        if !span_covers(guess, now) || now.0 > now.1 {
+            return None
+        }
+    }
+    Some(take reads)
+}
+
 fn fixed_length_reads(
     m: source.syntax.Module,
     c: check.Checked,
     b: ir.Body,
     u: SmallListUses,
     root: ir.ValueId,
+    mut data: List[ir.ValueId],
 ) -> Option[List[u64]] {
     let handles = small_handles(b, u, root)?
     let mut reads: List[u64] = []
@@ -768,7 +843,8 @@ fn fixed_length_reads(
             if let ir.Place(address: a, fail: None) = b.insts[k] {
                 let field = bare_word(b, ir.value_name(ptr), a)?
                 let access = small_only(b, u, ir.address_name(b, a))?
-                let ir.Read(..) = b.insts[access] else { return None }
+                let ir.Read(result: x, ..) = b.insts[access] else { return None }
+                if field == 0 { list.push(mut data, x) }
                 if field == 1 {
                     list.push(mut reads, access)
                 }
@@ -796,27 +872,44 @@ fn fixed_length_reads(
 }
 
 fn returned_lengths(m: source.syntax.Module, c: check.Checked, mut p: Program, mut b: ir.Body) {
-    let mut made: List[(ir.ValueId, ir.ValueId)] = []
-    for row in view b.calls {
-        if row.args.len != 2 || row.results.len != 1 {
-            continue
-        }
+    let mut made: List[u64] = []
+    for i in 0u64 .. list.len(b.calls) {
+        let row = b.calls[i]
         let ir.Direct(id) = row.callee else { continue }
-        let ir.ByValue(count) = b.args[int.widen(row.args.start)] else { continue }
-        if fill_result(m, c, mut p, int.widen(id)) {
-            list.push(mut made, (b.pool[int.widen(row.results.start)], count))
+        if row.args.len == 2 && row.results.len == 1
+            && fill_result(m, c, mut p, int.widen(id)) {
+            list.push(mut made, i)
         }
     }
     if list.is_empty(made) { return }
     let Some(take f) = pr_flow(pr_exits(b)) else { return }
     let Some(take u) = small_users(b, f) else { return }
-    for (root, count) in made {
-        let Some(bits) = bits_made(b, u.def, ir.value_name(count)) else { continue }
-        if let Some(take reads) = fixed_length_reads(m, c, b, u, root) {
-            for i in reads {
-                if let ir.Read(result: r, ..) = b.insts[i] {
-                    b.insts[i] = ir.Const(result: r, bits)
+    for i in made {
+        let row = b.calls[i]
+        let ir.Direct(id) = row.callee else { continue }
+        let root = b.pool[int.widen(row.results.start)]
+        let Some(ir.Call(call: call)) = small_definition(b, u, root) else { continue }
+        if int.widen::[u32, u64](call.id) != i { continue }
+        let start: u64 = int.widen(row.args.start)
+        let ir.ByValue(count) = b.args[start] else { continue }
+        let ir.ByValue(seed) = b.args[start + 1] else { continue }
+        let Some(bits) = word_const(b, u.def, count) else { continue }
+        let mut data: List[ir.ValueId] = []
+        let Some(take reads) = fixed_length_reads(m, c, b, u, root, mut data) else { continue }
+        let ty = c.signatures[int.widen(id)].params[1]
+        if (ty == types.I64 || ty == types.U64) && !list.is_empty(f.headers) {
+            let signed = ty == types.I64
+            if let Some(take items) = bounded_elements(b, u, f, data, seed, signed) {
+                for a in items {
+                    let step = ir.Range(start: ir.narrow(list.len(b.steps)), len: 1)
+                    b.addresses[int.widen(a.id)].steps = step
+                    list.push(mut b.steps, ir.Lane(offset: 0, width: 4, signed))
                 }
+            }
+        }
+        for j in reads {
+            if let ir.Read(result: r, ..) = b.insts[j] {
+                b.insts[j] = ir.Const(result: r, bits)
             }
         }
     }
