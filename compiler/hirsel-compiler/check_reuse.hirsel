@@ -35,6 +35,8 @@ pub type Session {
     shapes: List[Option[Digest]],
     // Syntax digests from the latest accepted read, without any node or type IDs.
     written_keys: List[Option[WrittenKey]],
+    // A share of the last accepted package check, offered to the next read only.
+    node_lists: Option[PackageNodes],
     stats: compile_stats.CheckStats,
     // For the first of several programs, whether to leave the state in `held` for the others.
     shares: bool,
@@ -142,6 +144,7 @@ pub fn session() -> Session {
         stubs: ir.empty_list(),
         shapes: ir.empty_list(),
         written_keys: [],
+        node_lists: None,
         stats: compile_stats.no_check_stats(),
         shares: false,
         held: no_shared_check(),
@@ -429,6 +432,53 @@ fn matching_written_key(
     Some(old)
 }
 
+type PackageNodes {
+    context: Digest,
+    files: List[Digest],
+    starts: List[source.syntax.Bases],
+    bodies: Arc[List[Option[BodyNodes]]]
+}
+
+// Only the captured package reader supplies both trees. Its file key binds all bytes and
+// numbered body spans. Under the same outline, a file with the same syntax table bases
+// therefore has the same IDs, including format fields and repeated occurrences. Its byte
+// offset in the joined source may have moved. BodyNodes contains no such offsets.
+fn take_package_nodes(
+    m: source.syntax.Module,
+    context: Digest,
+    files: List[Digest],
+    texts: List[Digest],
+    take held: Option[PackageNodes],
+) -> List[Option[BodyNodes]] {
+    let Some(
+        PackageNodes(context: old, files: take keys, starts: take starts, bodies: take rows),
+    ) = take held else {
+        return []
+    }
+    let n = list.len(files)
+    if n == 0 || old != context || list.len(keys) != n || list.len(starts) != n {
+        return []
+    }
+    // A consumer still reading the previous result keeps its lists. Never copy them.
+    let Ok(take mut bodies) = arc.try_unwrap(take rows) else {
+        return []
+    }
+    if list.len(bodies) < list.len(texts) {
+        return []
+    }
+    list.truncate(mut bodies, list.len(texts))
+    let mut same: List[bool] = list.with_capacity(n)
+    for u in 0u64 .. n {
+        ir.push(mut same, keys[u] == files[u] && starts[u] == m.starts[u])
+    }
+    for i in 0u64 .. list.len(texts) {
+        if texts[i] == [0; 8] || !same[int.widen(source.syntax.function_file(m, i))] {
+            bodies[i] = None
+        }
+    }
+    take bodies
+}
+
 fn compute_body_key(
     m: source.syntax.Module,
     c: Ctx,
@@ -438,6 +488,7 @@ fn compute_body_key(
     same_bindings: bool,
     texts: List[Digest],
     written: List[Option[WrittenKey]],
+    mut previous: List[Option[BodyNodes]],
     mut prior: Option[BodyNodes],
 ) -> BodyKey {
     let f = m.functions[i]
@@ -499,6 +550,11 @@ fn compute_body_key(
         body_hash,
         lookup_hash,
     ) = if let Some(old) = saved && old.local_signature == self_sig_hash {
+        // The current round takes precedence. Resolution below still walks the tree
+        // whenever an environment or dependency changed.
+        if option.is_none(view prior) && i < list.len(previous) {
+            prior = replace(mut previous[i], None)
+        }
         (old.structure, old.lookup)
     } else {
         let body_hash = if let Some(old) = view work.keys[i] {
@@ -2877,6 +2933,7 @@ fn round_with_session(
     mut s: Session,
     outline: (Digest, Digest),
     texts: List[Digest],
+    mut previous: List[Option[BodyNodes]],
     mut bodies: List[Option[BodyNodes]],
     mut work: LookupWork,
     mut headers: HeaderPass,
@@ -3205,6 +3262,7 @@ fn round_with_session(
             same_bindings,
             texts,
             s.written_keys,
+            mut previous,
             mut prior,
         )
         compile_stats.spent(mut s.stats, compile_stats.BODY_KEYS, 1, 0)
@@ -4012,6 +4070,7 @@ fn check_session_product(
     mut query: Option[OwnershipTrace],
 ) -> Result[(SessionProduct, RevisionDiagnosis), Refusal] {
     rechecked = 0
+    let held = replace(mut s.node_lists, None)
     // Checking adds text to `m`.
     if purpose == FailFast || inspects_written(purpose) {
         let resident = resident_recording(m, selected, mut s)
@@ -4069,8 +4128,8 @@ fn check_session_product(
     let mut known_waits: List[bool] = []
     let mut pending_waits = new_discovery()
     let mut partial = records_proofs(s.recording)
-    // Instantiation only appends syntax. Node IDs survive these rounds,
-    // but never another read, even when every body replays.
+    // Instantiation only appends syntax. Once established for this read, node IDs
+    // survive these rounds.
     let mut bodies: List[Option[BodyNodes]] = ir.empty_list()
     // Sealing headers can move the input checkpoint before the first body. Keep its identity
     // across all rounds so even the first reconciliation binds its facts to this input.
@@ -4085,6 +4144,16 @@ fn check_session_product(
     } else {
         []
     }
+    let files = if s.captured.active
+        && s.recording.mode == Resident
+        && !s.shares
+        && !s.recipe
+        && list.len(s.recording.next.files) == list.len(m.starts) {
+        ir.dup(s.recording.next.files)
+    } else {
+        []
+    }
+    let mut previous = take_package_nodes(m, outline.1, files, texts, take held)
     let written = source.syntax.extent(m)
     let written_bytes = list.len(m.source)
     if purpose == InspectAside {
@@ -4156,6 +4225,7 @@ fn check_session_product(
             mut s,
             outline,
             texts,
+            mut previous,
             mut bodies,
             mut r.work,
             mut r.headers,
@@ -4372,6 +4442,15 @@ fn check_session_product(
             compile_stats.leave(mut s.stats.sections, "settle_member")
             if s.recording.mode == Resident {
                 s.written_keys = written_keys(m, texts, r.work.keys)
+                if !list.is_empty(files) {
+                    s
+                        .node_lists = Some(PackageNodes(
+                        context: outline.1,
+                        files: take files,
+                        starts: ir.dup(m.starts),
+                        bodies: arc.share(checked.body_nodes),
+                    ))
+                }
             }
             if s.shares {
                 keep_scan(m, mut s.held, mut checked, take lending, take near)
