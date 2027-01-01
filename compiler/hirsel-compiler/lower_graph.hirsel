@@ -1,7 +1,6 @@
 fn value(mut l: Lower) -> ir.ValueId {
     let v = ir.ValueId(id: l.values)
     l.values += 1
-    ir.push(mut l.consts, None)
     v
 }
 
@@ -48,6 +47,42 @@ fn params_of(l: Lower, b: u32) -> List[ir.ValueId] {
     out
 }
 
+fn append_instruction(mut draft: Draft, at: ir.Origin, take inst: ir.Inst) {
+    ir.push(mut draft.origins, at)
+    ir.push(mut draft.insts, take inst)
+}
+
+// Constants, places and reads have no value operand to realize and no failure site.
+fn emit_ready(mut l: Lower, take inst: ir.Inst) {
+    if let Some(b) = l.cur {
+        let at = ir.origin(0, l.cleaning, l.at)
+        append_instruction(mut l.drafts[int.widen(b)], at, take inst)
+    }
+}
+
+fn call_site(mut l: Lower, b: u32, id: ir.CallId) -> u32 {
+    let row = view l.calls[int.widen(id.id)]
+    if row.fail == None {
+        return 0
+    }
+    let guarded = row.fail != l.loose
+    let (locate, record) = match row.callee {
+        ir.Direct(f) => (guarded && int.widen(f) >= l.first_helper, guarded),
+        ir.Indirect(..) | ir.Closure(..) => (true, guarded),
+        ir.Runtime(..) | ir.TaskEntry(..) | ir.Import(..) => (true, false),
+    }
+    let site = if locate {
+        origin(mut l)
+    } else {
+        0u32
+    }
+    if record && !l.unplaced {
+        let index = list.len(l.drafts[int.widen(b)].insts)
+        ir.push(mut l.direct_calls, (b, ir.narrow(index), id.id))
+    }
+    site
+}
+
 fn emit(mut l: Lower, take inst: ir.Inst) {
     let Some(b) = l.cur else {
         return
@@ -57,51 +92,21 @@ fn emit(mut l: Lower, take inst: ir.Inst) {
     } else {
         real_inst(mut l, inst)
     }
-    let locate = match inst {
-        ir.Binary(fail: Some(_), ..) | ir.Tick(..) | ir.Drop(fail: Some(_), ..) => true,
-        ir.Call(call: id) => {
-            let row = l.calls[int.widen(id.id)]
-            if let ir.Direct(f) = row.callee {
-                row.fail != None && row.fail != l.loose && int.widen(f) >= l.first_helper
-            } else {
-                row.fail != None
-            }
-        }
+    let site = match inst {
+        ir.Binary(fail: Some(_), ..) | ir.Tick(..) | ir.Drop(fail: Some(_), ..) => origin(mut l),
+        ir.Call(call: id) => call_site(mut l, b, id),
         ir.Const(..)
             | ir.Literal(..)
-            | ir.Binary(op: _, ty: _, result: _, left: _, right: _, fail: None | Some(..))
+            | ir.Binary(..)
             | ir.Compare(..)
             | ir.Place(..)
             | ir.Read(..)
             | ir.Locate(..)
             | ir.Store(..)
-            | ir.Drop(address: _, fail: None | Some(..))
-            | ir.Tick(..)
-            | ir.Call(..) => false,
+            | ir.Drop(..) => 0u32,
     }
-    let site = if locate {
-        origin(mut l)
-    } else {
-        0u32
-    }
-    if !l.unplaced {
-        if let ir.Call(call: id) = inst {
-            let row = l.calls[int.widen(id.id)]
-            if row.fail != None && row.fail != l.loose {
-                match row.callee {
-                    ir.Direct(_) | ir.Indirect(..) | ir.Closure(..) => {
-                        ir.push(
-                            mut l.direct_calls,
-                            (b, ir.narrow(list.len(l.drafts[int.widen(b)].insts)), id.id),
-                        )
-                    }
-                    ir.Runtime(..) | ir.TaskEntry(..) | ir.Import(..) => {}
-                }
-            }
-        }
-    }
-    ir.push(mut l.drafts[int.widen(b)].origins, ir.origin(site, l.cleaning, l.at))
-    ir.push(mut l.drafts[int.widen(b)].insts, take inst)
+    let at = ir.origin(site, l.cleaning, l.at)
+    append_instruction(mut l.drafts[int.widen(b)], at, take inst)
 }
 
 fn close(mut l: Lower, take term: ir.Terminator) {
@@ -159,8 +164,13 @@ fn branch(mut l: Lower, condition: ir.ValueId, yes: u32, no: u32) {
 
 fn constant(mut l: Lower, bits: u64) -> ir.ValueId {
     let r = value(mut l)
-    l.consts[int.widen(r.id)] = Some(bits)
-    emit(mut l, ir.Const(result: r, bits: bits))
+    // The readers already treat an absent suffix as unknown.
+    let gap = ir.value_name(r) - list.len(l.consts)
+    if gap != 0 {
+        ir.fill(mut l.consts, gap, None)
+    }
+    ir.push(mut l.consts, Some(bits))
+    emit_ready(mut l, ir.Const(result: r, bits: bits))
     r
 }
 
@@ -363,29 +373,32 @@ fn compare(mut l: Lower, op: ir.CompareOp, ty: u32, a: ir.ValueId, b: ir.ValueId
     r
 }
 
-fn address(mut l: Lower, from: ir.AddressBase, take steps: List[ir.Step]) -> ir.AddressId {
+fn append_address(mut l: Lower, base: ir.AddressBase, steps: ir.Range) -> ir.AddressId {
+    let a = ir.AddressId(id: ir.narrow(list.len(l.addresses)))
+    ir.push(mut l.addresses, ir.AddressRow(base: base, steps: steps))
+    emit_ready(mut l, ir.Place(address: a, fail: None))
+    a
+}
+
+fn address(mut l: Lower, from: ir.AddressBase, path: Inline[ir.Step, 1]) -> ir.AddressId {
     let base = if let ir.ValueBase(v) = from {
         ir.ValueBase(real(mut l, v))
     } else {
         from
     }
-    let mut path = take steps
-    if !list.is_empty(l.runs) {
-        for i in 0u64 .. list.len(path) {
-            path[i] = real_step(mut l, path[i])
-        }
+    let step = if list.is_empty(l.runs) {
+        path[0]
+    } else {
+        real_step(mut l, path[0])
     }
-    let range = append_range(mut l.steps, path)
-    let id: u32 = ir.narrow(list.len(l.addresses))
-    ir.push(mut l.addresses, ir.AddressRow(base: base, steps: range))
-    let a = ir.AddressId(id: id)
-    emit(mut l, ir.Place(address: a, fail: None))
-    a
+    let start: u32 = ir.narrow(list.len(l.steps))
+    ir.push(mut l.steps, step)
+    append_address(mut l, base, ir.Range(start: start, len: 1))
 }
 
 fn load(mut l: Lower, a: ir.AddressId) -> ir.ValueId {
     let r = value(mut l)
-    emit(mut l, ir.Read(result: r, address: a))
+    emit_ready(mut l, ir.Read(result: r, address: a))
     r
 }
 
@@ -407,7 +420,8 @@ fn byte_at(mut l: Lower, ptr: ir.ValueId) -> ir.AddressId {
 }
 
 fn slot_address(mut l: Lower, s: u32) -> ir.AddressId {
-    address(mut l, ir.SlotBase(ir.SlotId(id: s)), ir.empty_list())
+    let steps = ir.Range(start: ir.narrow(list.len(l.steps)), len: 0)
+    append_address(mut l, ir.SlotBase(ir.SlotId(id: s)), steps)
 }
 
 fn runtime(
