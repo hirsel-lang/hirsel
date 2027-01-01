@@ -85,6 +85,7 @@ type WidthPlan {
     stores: List[(LaneStream, WidthResult)],
     turns: u64,
     radius: u64,
+    limit: u64,
     ranges: List[(i64, i64)]
 }
 
@@ -211,7 +212,7 @@ fn width_read(b: ir.Body, s: Sums, u: Turned, c: Counted, g: Front, v: u64) -> O
         return None
     }
     let at = held_at(b, s, a)?
-    if at.width > 4 || at.width == 4 && cast == 0 && !at.signed || cast != 0 && cast < at.width {
+    if at.width > 4 || cast != 0 && cast < at.width {
         return None
     }
     let Ok(stream) = map_access(b, s, u, c, g, at) else {
@@ -644,6 +645,7 @@ fn width_ranges(
     u: Turned,
     nodes: List[WidthNode],
     radius: u64,
+    limit: u64,
     precision: ir.Int,
 ) -> Option[List[(i64, i64)]] {
     let mut ranges: List[(i64, i64)] = []
@@ -655,7 +657,7 @@ fn width_ranges(
                 if signed {
                     (-top / 2, top / 2 - 1)
                 } else {
-                    (0i64, top - 1)
+                    (0i64, order.min(top, rw_si(limit)) - 1)
                 }
             }
             WidthInput => {
@@ -766,7 +768,8 @@ fn width_proof(
     nodes: List[WidthNode],
     checks: List[u64],
     precision: ir.Int,
-) -> Option[(u64, List[(i64, i64)])] {
+    replay: bool,
+) -> Option[(u64, u64, List[(i64, i64)])] {
     for value in checks {
         let mut proved = false
         for node in nodes {
@@ -787,7 +790,16 @@ fn width_proof(
         }
     }
     let mut prove = !list.is_empty(checks)
+    let mut bound = false
+    let mut product = false
     for node in nodes {
+        if let WidthBinary(ir.Mul, _, _) = node.op {
+            product = true
+        }
+        if let WidthRead(src, false) = node.op && src.width >= 2 {
+            bound = true
+            prove = prove || src.width == 4
+        }
         if let WidthChoice(..) | WidthCompare(..) | WidthIndex(..) = node.op {
             prove = true
         }
@@ -799,12 +811,19 @@ fn width_proof(
         }
     }
     for radius in [0u64, 65536u64, 32768u64, 16384u64, 8192u64, 128u64] {
-        if let Some(take ranges) = width_ranges(b, s, u, nodes, radius, precision) {
-            return Some((radius, take ranges))
+        if let Some(take ranges) = width_ranges(b, s, u, nodes, radius, 1u64 << 32, precision) {
+            return Some((radius, 0, take ranges))
         }
         if !prove {
             let unknown: List[(i64, i64)] = []
-            return Some((0, take unknown))
+            return Some((0, 0, take unknown))
+        }
+    }
+    if replay && bound && product && !list.is_empty(checks) && precision == ir.I32 {
+        for limit in [1u64 << 26, 1u64 << 20, 65536u64, 32768u64, 16384u64, 8192u64] {
+            if let Some(take ranges) = width_ranges(b, s, u, nodes, 0, limit, precision) {
+                return Some((0, limit, take ranges))
+            }
         }
     }
     None
@@ -1347,7 +1366,7 @@ fn width_plan(
     }
     let mut turns = 16 / target.width
     let mut loads = 0u64
-    let mut widening = false
+    let mut widening = target.width < 4
     let mut held = 0u64
     for node in nodes {
         if let WidthInput = node.op {
@@ -1389,7 +1408,8 @@ fn width_plan(
         ) {
         return None
     }
-    let (radius, mut ranges) = width_proof(b, s, u, nodes, checks, precision)?
+    let replay = !history && b.task_base == 0 && g.bound == PR_NONE
+    let (radius, limit, mut ranges) = width_proof(b, s, u, nodes, checks, precision, replay)?
     for (index, ty) in unsigned {
         if list.is_empty(ranges)
             || ranges[index].0 < 0
@@ -1403,7 +1423,7 @@ fn width_plan(
             stores[j] = (stream, width_final_choice(mut nodes, mut ranges, out))
         }
     }
-    if radius == 0 && count == 1 && target.offset == 0 {
+    if limit == 0 && radius == 0 && count == 1 && target.offset == 0 {
         if let Some(take work) = width_arithmetic(nodes, target, stores[0].1, ranges) {
             return Some((target, take work))
         }
@@ -1417,6 +1437,7 @@ fn width_plan(
         stores: take stores,
         turns: turns,
         radius: radius,
+        limit: limit,
         ranges: take ranges,
     )
     if target.width == 1 && target.step == 1 && count == 1
@@ -1734,6 +1755,7 @@ fn width_results(
     let mut data: List[LanePair] = []
     let pairs = plan.turns * unit / 16
     let kind = fold_kind(unit, true)
+    let mut bound: Inline[Option[LanePair], 2] = [None, None]
     for j in 0u64 .. list.len(plan.nodes) {
         let mut packed = inputs[j]
         for i in 0u64 .. pairs {
@@ -1911,8 +1933,29 @@ fn width_results(
                     }
                 }
             }
+            if let WidthRead(src, false) = plan.nodes[j].op && plan.limit != 0
+                && 1u64 << (src.width * 8) > plan.limit {
+                merge_lane_checks(mut w, mut g, mut bound, i, pair)
+            }
             ir.push(mut data, pair)
         }
+    }
+    if let Some(low) = bound[0] {
+        let any = if let Some(high) = bound[1] {
+            lane_binary(mut w, mut g, "or", low, high)
+        } else {
+            low
+        }
+        let bits = front_word(mut w, mut g, ir.BitOr, ir.value_name(any.lo), ir.value_name(any.hi))
+        let top = 4294967296u64 - plan.limit
+        let mask = front_constant(mut w, mut g, top | (top << 32))
+        let over = front_word(mut w, mut g, ir.BitAnd, bits, mask)
+        let zero = front_constant(mut w, mut g, 0)
+        let mut clear = PR_NONE
+        front_ordered(mut w, mut g, ir.Eq, over, zero, mut clear)
+        let scalar = fresh_edge(mut w, g.home, [value_of(k)])
+        let commit = fresh_edge(mut w, list.len(w.blocks) + 1, [])
+        close_block(mut w, mut g, ir.Branch(condition: value_of(clear), yes: commit, no: scalar))
     }
     let width = plan.target.width
     let ty = fold_kind(width, true)
@@ -1988,7 +2031,7 @@ fn width_pack(
 }
 
 fn width_unit(plan: WidthPlan) -> u64 {
-    if plan.target.width * plan.target.step > 2 || list.is_empty(plan.ranges) {
+    if plan.limit != 0 || plan.target.width * plan.target.step > 2 || list.is_empty(plan.ranges) {
         return 4
     }
     for (_, output) in plan.stores {
@@ -2029,7 +2072,11 @@ fn width_prefix(
     mut w: ir.Body,
 ) {
     let count = ir.value_name(g.params[c.at])
-    let product = if list.len(g.params) == 1 { width_high_product(plan) } else { None }
+    let product = if list.len(g.params) == 1 && plan.limit == 0 {
+        width_high_product(plan)
+    } else {
+        None
+    }
     let unit = width_unit(plan)
     let turns = if option.is_some(product) {
         16u64
