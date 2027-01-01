@@ -1,7 +1,7 @@
 //! Time fresh compiler processes. Compare complete emitted artifacts after each exit.
 
 const USAGE: String =
-    "usage: gpu-bench emit ROUNDS PROGRAM ARGS... | gpu-bench cpu ROUNDS HIRSEL BEFORE AFTER PACKAGE [FLAGS...]"
+    "usage: gpu-bench edit ROUNDS HIRSEL PRODUCT [--remote] | gpu-bench emit ROUNDS PROGRAM ARGS... | gpu-bench cpu ROUNDS HIRSEL BEFORE AFTER PACKAGE [FLAGS...]"
 
 type Host {
     root: Dir,
@@ -163,18 +163,7 @@ fn measure(
     ))
 }
 
-fn run(h: Host, argv: Args) -> Result[Receipt, String] {
-    let (
-        Some(mode),
-        Some(number),
-        Some(path),
-    ) = (args.get(argv, 0), args.get(argv, 1), args.get(argv, 2)) else {
-        return Error(USAGE)
-    }
-    let rounds: u64 = int.parse(number) ?=> |_| USAGE
-    if rounds < 3 || rounds % 2 == 0 || rounds > 10001 {
-        return Error("choose an odd sample count from 3 to 10001")
-    }
+fn run(h: Host, argv: Args, mode: String, rounds: u64, path: String) -> Result[Receipt, String] {
     let mut arguments: List[String] = []
     if mode == "emit" && args.len(argv) >= 4 {
         for i in 3u64 .. args.len(argv) {
@@ -212,7 +201,41 @@ pub fn main(
     exec: HostExec,
     out: Stdout,
 ) -> Result[(), String] {
-    let receipt = run(Host(root, clock, exec), argv)?
+    let (
+        Some(mode),
+        Some(number),
+        Some(path),
+    ) = (args.get(argv, 0), args.get(argv, 1), args.get(argv, 2)) else {
+        return Error(USAGE)
+    }
+    let rounds: u64 = int.parse(number) ?=> |_| USAGE
+    if rounds < 3 || rounds % 2 == 0 || rounds > 10001 {
+        return Error("choose an odd sample count from 3 to 10001")
+    }
+    let h = Host(root, clock, exec)
+    if mode == "edit" {
+        let Some(product) = args.get(argv, 3) else {
+            return Error(USAGE)
+        }
+        let remote = args.get(argv, 4) == Some("--remote")
+        if args.len(argv) != 4 && !(remote && args.len(argv) == 5) {
+            return Error(USAGE)
+        }
+        let mut scratch = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+        string.push(mut scratch, "edit-")
+        let _ = std.dir.create_temp(h.root, mut scratch) ?=> |_| "cannot create edit directory"
+        let measured = edits(h, path, product, remote, scratch, rounds)
+        std.dir.remove_all(h.root, scratch) ?=> |_| "cannot remove edit directory"
+        let receipt = measured?
+        let fmt: std.json.Format[
+            EditReceipt,
+        ] = std.json.interop(RejectUnknown) ?=> |_| "edit schema"
+        let mut raw = string.new()
+        std.json.push_typed(mut raw, fmt, receipt) ?=> |_| "cannot encode edits"
+        stdout.write_line(out, raw) ?=> |_| "cannot write edits"
+        return Ok(())
+    }
+    let receipt = run(h, argv, mode, rounds, path)?
     let format: std.json.Format[
         Receipt,
     ] = std.json.interop(RejectUnknown) ?=> |_| "cannot prepare receipt schema"
@@ -220,4 +243,147 @@ pub fn main(
     std.json.push_typed(mut raw, format, receipt) ?=> |_| "cannot encode receipt"
     stdout.write_line(out, raw) ?=> |_| "cannot write receipt"
     Ok(())
+}
+
+type GpuOrigin: codec + buildable {
+    origin: String,
+    product: String
+}
+
+type GpuResult: codec + buildable {
+    sha256: String,
+    bytes: u64,
+    gpu: GpuOrigin
+}
+
+type BuildAnswer: codec + buildable {
+    result: GpuResult
+}
+
+type EditReceipt: codec + readable {
+    program: String,
+    arguments: List[String],
+    nonce: u64,
+    changed: Series,
+    repeat: Series,
+    digests: List[String]
+}
+
+fn verify_build(
+    raw: String,
+    artifact: Bytes,
+    origin: String,
+    product: String,
+) -> Result[(), String] {
+    let fmt: std.json.Format[BuildAnswer] = std.json.interop(IgnoreUnknown) ?=> |_| "build schema"
+    let answer = std.json.from_string_in_scope(fmt, raw) ?=> |_| "invalid build JSON"
+    let built = view answer.result
+    if built.gpu.origin != origin || built.gpu.product != product {
+        return Error("expected \(origin) \(product), got \(built.gpu.origin) \(built.gpu.product)")
+    }
+    if list.is_empty(artifact)
+        || built.bytes != list.len(artifact)
+        || built.sha256 != std.sha256.hex(artifact) {
+        return Error("artifact differs from build report")
+    }
+    Ok(())
+}
+
+fn edit_sample(
+    h: Host,
+    path: String,
+    arguments: List[String],
+    cwd: String,
+    origin: String,
+    product: String,
+) -> Result[Run, String] {
+    let sample = invoke(h, path, arguments, cwd, "")?
+    let raw = string.from_utf8(clone(sample.output)) ?=> |_| "invalid build response"
+    let mut artifact: Bytes = []
+    let output = "\(cwd)/shader.bin"
+    std.file.read(h.root, mut artifact, output) ?=> |_| "missing shader"
+    std.file.remove(h.root, output) ?=> |_| "cannot remove shader"
+    verify_build(raw, artifact, origin, product)?
+    Ok(Run(ns: sample.ns, peak_bytes: sample.peak_bytes, output: take artifact))
+}
+
+fn record(mut series: Series, round: u64, sample: Run) {
+    if round == 0 {
+        series.warmup_ns = sample.ns
+    } else {
+        list.push(mut series.times_ns, sample.ns)
+        series.peak_rss_bytes = order.max(series.peak_rss_bytes, sample.peak_bytes)
+    }
+}
+
+fn edits(
+    h: Host,
+    path: String,
+    product: String,
+    remote: bool,
+    cwd: String,
+    rounds: u64,
+) -> Result[EditReceipt, String] {
+    if !list.contains(["spirv", "wgsl", "msl", "assets"], product) {
+        return Error("edit needs a code-bearing product: spirv, wgsl, msl or assets")
+    }
+    let nonce = core.host.mono_ns(h.clock)
+    let plan = "{\"product\":\"\(product)\",\"stage\":\"map\",\"entry\":\"transform\",\"workgroup\":[64,1,1],\"sources\":[\"helper.hirsel\",\"entry.hirsel\"]}"
+    std.file.write(h.root, "\(cwd)/plan.json", string.as_bytes(plan)) ?=> |_| "cannot write plan"
+    std.file.write(h.root, "\(cwd)/entry.hirsel", b"pub fn transform(i: u32) -> u32 { scale(i) }\n")
+        ?=> |_| "cannot write entry"
+    let mut arguments: List[
+        String,
+    ] = ["build", ".", "--gpu", "plan.json", "-o", "shader.bin", "--release", "--json"]
+    if remote {
+        list.push(mut arguments, "--remote")
+    }
+    let origin = if remote {
+        "remote"
+    } else {
+        "local"
+    }
+    let mut changed = Series(
+        cwd: clone(cwd),
+        warmup_ns: 0,
+        times_ns: [],
+        median_ns: 0,
+        p90_ns: 0,
+        peak_rss_bytes: 0,
+    )
+    let mut repeat = Series(
+        cwd: clone(cwd),
+        warmup_ns: 0,
+        times_ns: [],
+        median_ns: 0,
+        p90_ns: 0,
+        peak_rss_bytes: 0,
+    )
+    let mut digests: List[String] = []
+    for round in 0u64 .. (rounds + 1) {
+        let factor = round + 3
+        let code = "// run \(nonce)\nfn scale(i: u32) -> u32 { int.wrapping_mul(i, \(factor)u32) }\n"
+        std.file.write(h.root, "\(cwd)/helper.hirsel", string.as_bytes(code))
+            ?=> |_| "cannot edit helper"
+        let a = edit_sample(h, path, arguments, cwd, origin, product)?
+        let b = edit_sample(h, path, arguments, cwd, "cache", product)?
+        verify(a.output, b.output)?
+        let digest = std.sha256.hex(a.output)
+        if list.contains(digests, digest) {
+            return Error("unchanged product after edit \(round)")
+        }
+        list.push(mut digests, take digest)
+        record(mut changed, round, a)
+        record(mut repeat, round, b)
+    }
+    summarize(mut changed)
+    summarize(mut repeat)
+    Ok(EditReceipt(
+        program: clone(path),
+        arguments: take arguments,
+        nonce: nonce,
+        changed: take changed,
+        repeat: take repeat,
+        digests: take digests,
+    ))
 }

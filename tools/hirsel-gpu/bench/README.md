@@ -30,3 +30,31 @@ taskset -c "$CPU" ./gpu-bench cpu 31 "$HIRSEL" before after compiler/hirsel-size
 The runner supplies `build` and the same temporary output path on both sides. It reads and removes the executable after each timed process exits. Both warmups and every measured build must emit the same bytes. Each round measures both snapshots and reverses the order on alternate rounds. Normal caches remain enabled, so a warm build may reuse compiler work.
 
 Each command emits one JSON receipt with the exact arguments, artifact length and SHA-256. Each series includes the warmup time separately, chronological nanosecond samples, median, nearest-rank p90 and maximum child RSS in bytes over measured invocations. A zero RSS means the host did not report it. Record the input digests, compiler revision, kit, CPU and host load alongside the receipts.
+
+## Editing a shader through the public driver
+
+Use the absolute path of one resolved kit throughout. Run in a writable directory.
+The second command requires a configured remote client and matching workers.
+
+```sh
+taskset -c "$CPU" ./gpu-bench edit 31 "$HIRSEL" spirv
+taskset -c "$CPU" ./gpu-bench edit 11 "$HIRSEL" spirv --remote
+```
+
+Each round changes a multiplier in a helper called by a separate map entry.
+A per-run comment gives the fixture a new source identity without clearing
+any cache. The first pair warms the processes' filesystem and build inputs.
+Each pair must report a local or remote build as requested, then a local
+cache hit with identical bytes. Each distinct edit must change the artifact.
+A remote origin includes the client round trip and can include a remote cache
+hit. The benchmark cannot infer worker execution from that origin.
+
+Both series time the public release build from process launch through exit,
+including capture, lookup, compilation when needed, output publication and
+JSON delivery. Source writes, reading back and verifying the artifact against
+the reported product, size and digest, and removing it are outside the clock.
+The receipt includes every digest in order, starting with the warmup. The
+temporary directory is removed at the end. Use `spirv`, `msl`, `wgsl` or
+`assets`. A bindings-only output can legitimately survive a body edit.
+These are timings to a file on disk. Pipeline creation, submission and
+presentation must be measured by the consumer.

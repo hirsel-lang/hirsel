@@ -72,15 +72,107 @@ fn gpu_plans_refuse_ambiguous_stages_and_unsafe_paths() -> Result[(), String] {
     Ok(())
 }
 
+fn asset_payload(text: String, mut cursor: u64) -> Bytes {
+    let prefix = "std.base64.decode_to_bytes(\""
+    let start = option.unwrap(string.find(text, cursor, prefix)) + string.byte_len(prefix)
+    let end = option.unwrap(string.find(text, start, "\""))
+    cursor = end + 1
+    result.unwrap(std.base64.decode_to_bytes(string.slice(text, start, end)))
+}
+
 @test
 fn job_graphics_matches_the_positional_product() -> Result[(), String] {
     let raw =
         #|{"stage":"graphics","entry":"screen","fragment":"grade","product":"web","sources":["post.hirsel"]}
-    let plan = driver.gpu_plan(string.as_bytes(raw))?
-    let source_text = post_source()
-    let job = driver.gpu_job(plan, [clone(string.as_bytes(source_text))])?
-    let expected = graphics(source_text, "screen", "grade", "web")?
-    assert(expected == compile_job(job)?)
+    let mut plan = driver.gpu_plan(string.as_bytes(raw))?
+    let text = post_source()
+    for product in ["web", "web-immediate", "assets", "bindings", "msl"] {
+        plan.product = clone(product)
+        let job = driver.gpu_job(plan, [clone(string.as_bytes(text))])?
+        let pair = compile_job(job)?
+        assert(pair == graphics(text, "screen", "grade", product)?)
+        if product == "web" || product == "web-immediate" {
+            continue
+        }
+        let mut stages: Bytes = []
+        for (name, stage) in [("screen", shader.Vertex), ("grade", shader.Fragment)] {
+            let data = single(text, name, stage, product)?
+            list.append(mut stages, data)
+            if product == "assets" {
+                let source_text = option.unwrap(string.view_utf8(data))
+                let mut cursor = 0u64
+                assert(asset_payload(source_text, mut cursor) == single(text, name, stage, "spirv")?)
+                let metal = single(text, name, stage, "msl")?
+                assert(asset_payload(source_text, mut cursor) == list.slice(metal, 0, list.len(metal) - 1))
+            }
+        }
+        assert(pair == stages)
+    }
+    Ok(())
+}
+
+fn guarded_difference(width: u32) -> shader.Program {
+    let mut p = shader.strict(shader.program("difference", Compute(x: width, y: 1, z: 1), 5))
+    let grid = shader.input(GridId, shader.U3, mut p)
+    let i = shader.lane(grid, 0, mut p)
+    let rhs = shader.push(0, mut p)
+    let scale = shader.push(1, mut p)
+    let lhs = shader.push(2, mut p)
+    let dst = shader.push(3, mut p)
+    let count = shader.push(4, mut p)
+    shader.begin_if(shader.binary(Lt, i, count, mut p), mut p)
+    let a = shader.load(lhs, i, mut p)
+    let b = shader.load(rhs, i, mut p)
+    let diff = shader.binary(Sub, a, b, mut p)
+    shader.store(dst, i, shader.binary(Mul, diff, scale, mut p), mut p)
+    shader.end(mut p)
+    take p
+}
+
+@test
+fn captured_map_matches_guarded_kernel_across_workgroups() -> Result[(), String] {
+    let helper =
+        #|fn delta(i: u32, a: gpu.Read, b: gpu.Read) -> u32 {
+        #|    int.wrapping_sub(gpu.load(a, i), gpu.load(b, i))
+        #|}
+    let entry =
+        #|pub fn difference(i: u32, rhs: gpu.Read, scale: u32, lhs: gpu.Read) -> u32 {
+        #|    int.wrapping_mul(delta(i, lhs, rhs), scale)
+        #|}
+    let files: List[Bytes] = [clone(string.as_bytes(helper)), clone(string.as_bytes(entry))]
+    let scene = read_scene("\(helper)\n\(entry)")?
+    let mut plan = driver.gpu_plan(string.as_bytes(MAP_PLAN))?
+    plan.entry = "difference"
+    plan.sources[1] = "gpu/difference.hirsel"
+    for width in [1u32, 7u32, 64u32] {
+        plan.workgroup[0] = width
+        let e = lower_scene(scene, plan.entry, shader.Compute(x: width, y: 1, z: 1), true)?
+        assert(e.layout.local_size == [width, 1, 1] && e.layout.push_bytes == 20)
+        assert(e.bindings == [
+            Binding(name: "rhs", kind: Read),
+            Binding(name: "scale", kind: Word),
+            Binding(name: "lhs", kind: Read),
+            Binding(name: "map_output", kind: Write),
+            Binding(name: "map_count", kind: Word),
+        ])
+        let p = guarded_difference(width)
+        let expected = result.unwrap(shader.artifact(p))
+        assert(e.layout.uses == shader.layout(expected).uses)
+        for product in ["spirv", "msl", "wgsl", "wgsl-immediate"] {
+            plan.product = clone(product)
+            let data = compile_job(driver.gpu_job(plan, files)?)?
+            if product == "spirv" {
+                assert(data == shader.spirv_bytes(expected))
+            } else {
+                let source_text = if product == "msl" {
+                    shader.msl(expected)
+                } else {
+                    result.unwrap(shader.wgsl(p, product == "wgsl-immediate"))
+                }
+                assert(data == string.as_bytes("\(source_text)\n"))
+            }
+        }
+    }
     Ok(())
 }
 
