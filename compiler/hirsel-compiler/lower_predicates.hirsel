@@ -267,9 +267,12 @@ fn float_test(
     float_relation(b, at, v)
 }
 
+type NumberKind: plain + key = QuietNumber | FixedOrder | NumericOrder
+
 type FloatExit: plain =
     TestEdges(yes: ir.EdgeId, no: ir.EdgeId)
     | TestJoin(target: u64, param: ir.ValueId)
+    | NumberJoin(u64, NumberKind)
 
 fn float_exit(
     b: ir.Body,
@@ -365,6 +368,265 @@ fn float_exit(
     Some((result, exit))
 }
 
+type FloatPath: plain =
+    NumberBranch(ir.ValueId, ir.EdgeId, ir.EdgeId)
+    | NumberResult(u64, ir.ValueId)
+
+fn number_path(b: ir.Body, start: ir.EdgeId) -> Option[FloatPath] {
+    let mut e = start
+    for _ in 0u64 .. 6 {
+        let t = lane_target(b, e)
+        let block = b.blocks[t]
+        if block.params.len == 1 {
+            let v = value_of(block_arg(b, int.widen(e.id), 0))
+            let mut join = t
+            for _ in 0u64 .. 4 {
+                let ir.Jump(out) = b.blocks[join].term else {
+                    break
+                }
+                if b.blocks[join].insts.len != 0
+                    || b.edges[int.widen(out.id)].args.len != 1
+                    || block_arg(b, int.widen(out.id), 0) != ir.value_name(ir.param(b, join, 0)) {
+                    break
+                }
+                join = lane_target(b, out)
+            }
+            return Some(NumberResult(join, v))
+        }
+        if block.params.len != 0 {
+            return None
+        }
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if let ir.Const(..)
+                | ir.Binary(op: ir.BitAnd | ir.BitOr | ir.Add, fail: None, ..) = b.insts[k] {
+                continue
+            }
+            if machine.inline_float(b, k) == None {
+                return None
+            }
+        }
+        if let ir.Branch(condition: c, yes: y, no: n) = block.term {
+            return Some(NumberBranch(c, y, n))
+        }
+        let ir.Jump(out) = block.term else {
+            return None
+        }
+        e = out
+    }
+    None
+}
+
+fn nan_argument(b: ir.Body, at: List[u64], c: ir.ValueId) -> Option[(bool, u64)] {
+    let ir.Compare(op: ir.Gt, ty: ty, left: mag, right: inf, ..) = room_inst(b, at, c)? else {
+        return None
+    }
+    let wide = ty == ir.U64
+    if !wide && ty != ir.U32 {
+        return None
+    }
+    let ir.Binary(op: ir.BitAnd, left: x, right: mask, ty: k, ..) = low_made(b, at, mag)? else {
+        return None
+    }
+    if ty != k
+        || word_const(b, at, mask) != Some(extreme_sign(wide) - 1)
+        || word_const(b, at, inf)
+            != Some(
+                if wide {
+                    0x7ff0000000000000
+                } else {
+                    0x7f800000
+                },
+            ) {
+        return None
+    }
+    Some((wide, ir.value_name(x)))
+}
+
+fn zero_tie(b: ir.Body, at: List[u64], p: FloatTest, join: u64, edge: ir.EdgeId) -> bool {
+    let mut next = edge
+    for arg in [p.x, p.y] {
+        let Some(NumberBranch(c, y, n)) = number_path(b, next) else {
+            return false
+        }
+        let Some((machine.FEq, wide, x, zero)) = extreme_made(b, at, c) else {
+            return false
+        }
+        if wide != p.wide || !extreme_same(b, at, x, arg) || bits_made(b, at, zero) != Some(0) {
+            return false
+        }
+        let Some(NumberResult(t, other)) = number_path(b, n) else {
+            return false
+        }
+        if t != join || !extreme_same(b, at, ir.value_name(other), p.y) {
+            return false
+        }
+        next = y
+        if p.x == p.y {
+            break
+        }
+    }
+    let Some(NumberResult(t, result)) = number_path(b, next) else {
+        return false
+    }
+    let i = at[ir.value_name(result)]
+    if t != join
+        || i == PR_NONE
+        || machine.inline_float(b, i) != Some((machine.FCanonical, p.wide)) {
+        return false
+    }
+    let Some(bits) = float_input(b, at, ir.value_name(result), machine.FCanonical) else {
+        return false
+    }
+    if p.x == p.y && bits == p.x {
+        return true
+    }
+    let Some(
+        ir.Binary(op: op, left: x, right: y, ty: ty, ..),
+    ) = low_made(b, at, value_of(bits)) else {
+        return false
+    }
+    rw_width(ty)
+        >= (
+            if p.wide {
+                64u64
+            } else {
+                32u64
+            }
+        )
+        && op
+            == (
+                if p.mask == 1 {
+                    ir.BitOr
+                } else {
+                    ir.BitAnd
+                }
+            )
+        && ir.value_name(x) == p.x
+        && extreme_same(b, at, ir.value_name(y), p.y)
+}
+
+fn numeric_choice(
+    b: ir.Body,
+    at: List[u64],
+    c: ir.ValueId,
+    y: ir.EdgeId,
+    n: ir.EdgeId,
+) -> Option[(FloatTest, FloatExit)] {
+    let nan = nan_argument(b, at, c)
+    let (test, first, rest) = if let Some((wide, x)) = nan {
+        let NumberBranch(ordered, yes, no) = number_path(b, n)? else {
+            return None
+        }
+        let (op, size, l, r) = extreme_made(b, at, ordered)?
+        if size != wide {
+            return None
+        }
+        if (op == machine.FEq || op == machine.FLe) && l == x && r == x {
+            let NumberResult(t, bits) = number_path(b, y)? else {
+                return None
+            }
+            let NumberResult(join, v) = number_path(b, yes)? else {
+                return None
+            }
+            let quiet = if wide {
+                0x7ff8000000000000u64
+            } else {
+                0x7fc00000u64
+            }
+            if t != join || ir.value_name(v) != x || word_const(b, at, bits) != Some(quiet) {
+                return None
+            }
+            return Some((FloatTest(x, y: x, wide, mask: 7), NumberJoin(join, QuietNumber)))
+        }
+        (ordered, yes, no)
+    } else {
+        (c, y, n)
+    }
+    let (machine.FLt, wide, l, r) = extreme_made(b, at, test)? else {
+        return None
+    }
+    let NumberResult(join, a) = number_path(b, first)? else {
+        return None
+    }
+    let x = ir.value_name(a)
+    if x != l && x != r {
+        return None
+    }
+    let other = if x == l {
+        r
+    } else {
+        l
+    }
+    let p = FloatTest(
+        x,
+        y: other,
+        wide,
+        mask: if x == l {
+            1
+        } else {
+            4
+        },
+    )
+    let how = if let Some((_, arg)) = nan {
+        let NumberResult(t, v) = number_path(b, y)? else {
+            return None
+        }
+        if arg != other || t != join || v != a {
+            return None
+        }
+        NumericOrder
+    } else {
+        if !extreme_pinned(b, at, other, wide) {
+            return None
+        }
+        FixedOrder
+    }
+    if !zero_tie(b, at, p, join, rest) {
+        return None
+    }
+    Some((p, NumberJoin(join, how)))
+}
+
+fn emit_number(mut w: ir.Body, p: FloatTest, how: NumberKind) -> ir.ValueId {
+    let origin = ir.origin(0, false, 0)
+    let x = value_of(p.x)
+    let y = value_of(p.y)
+    if how == QuietNumber {
+        return emit_predicate_rule(mut w, Canonical(p.x, p.wide), x, origin)
+    }
+    if x == y {
+        return x
+    }
+    let order = Extreme(greater: p.mask == 4, wide: p.wide, first: x, second: y)
+    let mut names = ExtremeNames(lesser32: None, greater32: None, lesser64: None, greater64: None)
+    let selected = fresh_value(mut w)
+    let inst = extreme_call(mut w, mut names, order, selected)
+    predicate_push(mut w, inst, origin)
+    if how == FixedOrder {
+        return selected
+    }
+    let tie = predicate_binary(
+        mut w,
+        if p.mask == 1 {
+            ir.BitOr
+        } else {
+            ir.BitAnd
+        },
+        x,
+        y,
+        origin,
+    )
+    let equal = if p.wide {
+        "f64_eq"
+    } else {
+        "f32_eq"
+    }
+    let same = predicate_call(mut w, equal, [x, y], origin)
+    let number = predicate_call(mut w, machine.SELECT_WORD, [same, tie, selected], origin)
+    let ordered = predicate_call(mut w, equal, [y, y], origin)
+    predicate_call(mut w, machine.SELECT_WORD, [ordered, number, x], origin)
+}
+
 fn combined_float(
     b: ir.Body,
     f: PrFlow,
@@ -375,6 +637,9 @@ fn combined_float(
 ) -> Option[(FloatTest, FloatExit)] {
     let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
         return None
+    }
+    if let Some(number) = numeric_choice(b, at, c, y, n) {
+        return Some(number)
     }
     let left = float_test(b, at, joins, c, 5)?
     if let Some(pair) = float_exit(b, f, at, uses, joins, t, left, y, n, true) {
@@ -714,12 +979,80 @@ fn predicate_branch(mut w: ir.Body, p: FloatTest, y: ir.EdgeId, n: ir.EdgeId) ->
     ir.Branch(condition: c, yes, no)
 }
 
+type PredicatedArm: plain =
+    OffsetWhen(ir.ValueId, u64)
+    | ZeroOrFloat(ir.Callee, ir.ValueId, ir.ValueId)
+
+fn predicated_arm(b: ir.Body, at: List[u64], t: u64) -> Option[(u64, ir.ValueId, PredicatedArm)] {
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    let ir.Compare(..) = room_inst(b, at, c)? else {
+        return None
+    }
+    let NumberResult(join, x) = number_path(b, y)? else {
+        return None
+    }
+    let NumberResult(other, z) = number_path(b, n)? else {
+        return None
+    }
+    if join != other {
+        return None
+    }
+    if let Some(
+        ir.Binary(op: ir.Add, ty: ir.I64, left: base, right: delta, ..),
+    ) = low_made(b, at, x) && base == z {
+        let k = word_const(b, at, delta)?
+        if k & int.wrapping_sub(k, 1) == 0 {
+            return Some((join, c, OffsetWhen(z, k)))
+        }
+    }
+    if word_const(b, at, x) != Some(0) {
+        return None
+    }
+    let ir.Call(call: id) = room_inst(b, at, z)? else {
+        return None
+    }
+    let (
+        machine.FSub | machine.FAdd | machine.FMul,
+        _,
+    ) = machine.inline_float(b, at[ir.value_name(z)])? else {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    Some((
+        join,
+        c,
+        ZeroOrFloat(row.callee, value_of(pk_arg(b, row, 0)), value_of(pk_arg(b, row, 1))),
+    ))
+}
+
+fn emit_guarded(mut w: ir.Body, c: ir.ValueId, arm: PredicatedArm) -> ir.ValueId {
+    let origin = ir.origin(0, false, 0)
+    match arm {
+        OffsetWhen(x, k) => {
+            let by = predicate_const(mut w, k, origin)
+            let delta = predicate_binary(mut w, ir.Mul, c, by, origin)
+            predicate_binary(mut w, ir.Add, x, delta, origin)
+        }
+        ZeroOrFloat(callee, x, y) => {
+            let value = fresh_value(mut w)
+            let call = pk_call(mut w, callee, [x, y], value)
+            predicate_push(mut w, call, origin)
+            let zero = predicate_const(mut w, 0, origin)
+            predicate_call(mut w, machine.SELECT_WORD, [c, zero, value], origin)
+        }
+    }
+}
+
 fn scalar_relations(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.packed.len != 0 || list.is_empty(b.insts) {
         return None
     }
     let floats = string.contains(b.spelling, "f32_") || string.contains(b.spelling, "f64_")
-    let mut relevant = floats || string.contains(b.spelling, "u64_swap_bytes")
+    let mut relevant = floats
+        || string.contains(b.spelling, "u64_swap_bytes")
+        || list.len(b.blocks) > 3 && !list.is_empty(b.addresses)
     for inst in view b.insts {
         if let ir.Compare(op: ir.Eq | ir.Ne, ..)
             | ir.Binary(op: ir.Div | ir.Rem | ir.BitOr, fail: None, ..) = inst {
@@ -743,9 +1076,12 @@ fn scalar_relations(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     } else {
         ir.empty_list()
     }
+    let mut picked = false
     let mut joins: List[(u64, FloatTest)] = []
     let mut rules: List[(u64, ir.ValueId, ScalarRule)] = []
-    let mut blocks: List[(u64, u64, Option[(FloatTest, FloatExit)])] = []
+    let mut blocks: List[
+        (u64, u64, Option[(FloatTest, FloatExit)], Option[(u64, ir.ValueId, PredicatedArm)]),
+    ] = []
     for t in f.order {
         let start = list.len(rules)
         let r = b.blocks[t].insts
@@ -762,8 +1098,13 @@ fn scalar_relations(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         if let Some((p, TestJoin(param: v, ..))) = exit {
             ir.push(mut joins, (ir.value_name(v), p))
         }
-        if list.len(rules) != start || option.is_some(exit) {
-            ir.push(mut blocks, (t, list.len(rules), exit))
+        let guarded = if option.is_none(exit) && !list.is_empty(f.headers) {
+            predicated_arm(b, at, t)
+        } else {
+            None
+        }
+        if list.len(rules) != start || option.is_some(exit) || option.is_some(guarded) {
+            ir.push(mut blocks, (t, list.len(rules), exit, guarded))
         }
     }
     if list.is_empty(blocks) {
@@ -773,7 +1114,7 @@ fn scalar_relations(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut to: List[u64] = []
     pr_grow(mut to, int.widen(b.values))
     let mut j = 0u64
-    for (t, end, exit) in blocks {
+    for (t, end, exit, guarded) in blocks {
         let start = list.len(w.insts)
         let r = b.blocks[t].insts
         for i in int.widen(r.start) .. ir.end(r) {
@@ -805,9 +1146,19 @@ fn scalar_relations(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                     w.blocks[join].params.len = 0
                     ir.Jump(fresh_edge(mut w, join, []))
                 }
+                NumberJoin(join, how) => {
+                    picked = true
+                    let result = emit_number(mut w, p, how)
+                    ir.Jump(fresh_edge(mut w, join, [result]))
+                }
                 TestEdges(yes: y, no: n) => predicate_branch(mut w, p, y, n),
             }
             w.blocks[t].term = term
+        } else if let Some((join, cond, arm)) = guarded {
+            picked = true
+            let result = emit_guarded(mut w, cond, arm)
+            let go = fresh_edge(mut w, join, [result])
+            w.blocks[t].term = ir.Jump(go)
         }
         w.blocks[t].insts = pk_range(start, list.len(w.insts))
     }
@@ -818,6 +1169,10 @@ fn scalar_relations(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     w = keep_reached(w, reached_blocks(w))
     let flow = pr_flow(pr_exits(w))?
+    if picked {
+        let _ = pr_same_params(mut w, flow, PR_NONE)
+        let _ = bound_sites(w, flow)?
+    }
     let _ = drop_unused(mut w, flow)
     Some(take w)
 }
@@ -1668,4 +2023,89 @@ fn last_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let flow = pr_flow(pr_exits(w))?
     let _ = drop_unused(mut w, flow)
     Some(take w)
+}
+
+fn number_lane(b: ir.Body, s: Sums, u: Turned, v: u64) -> Option[(bool, bool, u64, u64)] {
+    let ir.Call(..) = lane_def(b, u, v)? else {
+        return None
+    }
+    let mut op = v
+    let mut choice: Option[(ir.BinaryOp, u64, u64, u64)] = None
+    if machine.inline_select(b, def_in(u, v)) {
+        let (ordered, normal, x, _) = select_picked(b, def_in(u, v))
+        let (
+            ir.Eq | ir.Le,
+            ty,
+            y,
+            other,
+            true,
+        ) = lane_comparison(b, u, ir.value_name(ordered))? else {
+            return None
+        }
+        if y != other {
+            return None
+        }
+        let k = def_in(u, ir.value_name(normal))
+        if k == PR_NONE || !machine.inline_select(b, k) {
+            return None
+        }
+        let (same, tie, selected, _) = select_picked(b, k)
+        let (ir.Eq, size, l, r, true) = lane_comparison(b, u, ir.value_name(same))? else {
+            return None
+        }
+        if ty != size || l != ir.value_name(x) || r != y {
+            return None
+        }
+        let ir.Binary(
+            op: bits,
+            ty: kind,
+            left: a,
+            right: d,
+            fail: None,
+            ..,
+        ) = lane_def(b, u, ir.value_name(tie))? else {
+            return None
+        }
+        if a != x || ir.value_name(d) != y || rw_width(kind) < rw_width(ty) {
+            return None
+        }
+        choice = Some((bits, rw_width(ty), l, y))
+        op = ir.value_name(selected)
+    }
+    let ir.Call(call: id) = lane_def(b, u, op)? else {
+        return None
+    }
+    let (kind, wide) = machine.inline_float(b, def_in(u, op))?
+    if kind != machine.FLesser && kind != machine.FGreater {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    let x = pk_arg(b, row, 0)
+    let y = pk_arg(b, row, 1)
+    let maximum = kind == machine.FGreater
+    if let Some((tie, bits, l, r)) = choice {
+        if bits
+            != (
+                if wide {
+                    64u64
+                } else {
+                    32u64
+                }
+            )
+            || l != x
+            || r != y
+            || tie
+                != (
+                    if maximum {
+                        ir.BitAnd
+                    } else {
+                        ir.BitOr
+                    }
+                ) {
+            return None
+        }
+    } else if !numeric_limit(s, y, wide) {
+        return None
+    }
+    Some((maximum, wide, x, y))
 }
