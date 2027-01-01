@@ -95,6 +95,10 @@ header and tables. Store's cold pages decode within
 `decode_frame` decodes `data` as exactly one frame into `out`'s spare
 capacity without allocating. A skippable frame is `BadMagic`, bytes after the frame are
 `TrailingData(offset)`, and content past `max_output` or the spare capacity is `TooLarge`.
+Existing bytes in `out` cannot supply a match. A match can use the current frame or
+its dictionary. When a sequence can repeat its own literals, the decoder can append
+them and expand the match by copying from the bytes it has already written.
+Any error, including a bad checksum after a complete block, restores the entry length.
 `reset_decoder` clears a fault and any partial frame and bounds the next frames by
 `max_output`, at most the bound the decoder was built for. A reset decoder decodes as a
 fresh one does. `frame_info` reads the frame at the start of `data` without decoding it:
