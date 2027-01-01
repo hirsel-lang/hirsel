@@ -14,8 +14,10 @@ pub type Decisions {
 
 pub type Stage {
     elapsed: Option[u64],
+    own: Option[u64],
     workers: Option[u64],
     instructions: Option[u64],
+    bytes: Option[u64],
     count: Option[u64],
 }
 
@@ -107,8 +109,10 @@ fn read_stages(doc: std.json.Json, metrics: bool) -> Result[Map[(String, String)
         }
         let item = Stage(
             elapsed: count(row, "/elapsed_ns")?,
+            own: count(row, "/self_ns")?,
             workers: count(row, "/worker_work_ns")?,
             instructions: count(row, "/instructions_u")?,
+            bytes: count(row, "/bytes")?,
             count: count(row, "/count")?,
         )
         if string.is_empty(key.0) && item.elapsed != None {
@@ -492,6 +496,74 @@ fn milliseconds(ns: u64) -> String {
     }
 }
 
+type Cost: key = Direct | Unsplit | Gap
+
+// Pick each report's own peaks so a long first build cannot hide the cost of an edit or hit.
+// The producer also reports a parent's remaining self time as its unaccounted child.
+fn highlights(mut out: String, stages: Map[(String, String), Stage]) {
+    let mut peaks: Map[Cost, (u64, (String, String))] = map.new()
+    for (key, s) in stages {
+        let (kind, time) = if key.1 == "unaccounted" {
+            if string.is_empty(key.0) {
+                continue
+            }
+            (Gap, s.elapsed)
+        } else if s.own == None {
+            (Unsplit, s.elapsed)
+        } else {
+            if let Some(
+                rest,
+            ) = map.get(stages, (clone(key.1), "unaccounted")) && rest.elapsed == s.own {
+                continue
+            }
+            (Direct, s.own)
+        }
+        let Some(ns) = time else {
+            continue
+        }
+        if let Some(prev) = map.get(peaks, kind) && prev.0 >= ns {
+            continue
+        }
+        map.insert(mut peaks, kind, (ns, clone(key)))
+    }
+    for (
+        kind,
+        label,
+    ) in [
+        (Direct, "largest self"),
+        (Unsplit, "largest elapsed (self unreported)"),
+        (Gap, "largest nested gap"),
+    ] {
+        let Some((ns, key)) = map.get(peaks, kind) else {
+            continue
+        }
+        let s = option.unwrap(map.get(stages, key))
+        string.push(mut out, "  \(label) \(milliseconds(ns)) ms")
+        if let Some(elapsed) = s.elapsed && kind == Direct && elapsed != ns {
+            string.push(mut out, " of \(milliseconds(elapsed)) ms elapsed")
+        }
+        if !string.is_empty(key.0) {
+            string.push(mut out, "  \(key.0)/\(key.1)")
+        } else {
+            string.push(mut out, "  \(key.1)")
+        }
+        if let Some(n) = s.bytes {
+            string.push(mut out, "  bytes \(n)")
+        }
+        if let Some(n) = s.count {
+            string.push(mut out, "  count \(n)")
+        }
+        string.push(mut out, "\n")
+    }
+    if let Some(s) = map.get(stages, ("", "unaccounted")) {
+        let time = match s.elapsed {
+            Some(ns) => "\(milliseconds(ns)) ms",
+            None => "unreported",
+        }
+        string.push(mut out, "  top-level unaccounted \(time)\n")
+    }
+}
+
 type Measure = Elapsed | WorkerSum | Instructions
 
 fn measurement(s: Stage, by: Measure) -> Option[u64] {
@@ -619,15 +691,29 @@ pub fn table(builds: List[Build]) -> String {
                 )
             },
         }
+        highlights(mut out, b.stages)
         if b.hit != Executable {
             layers(mut out, b)
         }
         for (kind, n) in b.losses {
             string.push(mut out, "  dropped \(n) \(kind)\n")
         }
+        // Keep the worker breakdown together, after the measured phase times.
+        let mut width = 0u64
         for row in b.phases {
             if b.metrics {
-                string.push(mut out, "  \(row.0) \(milliseconds(row.1)) ms\n")
+                let cell = "  \(row.0) \(milliseconds(row.1)) ms"
+                let work = string.starts_with(row.0, "work ")
+                if width > 0 && (!work || width + string.byte_len(cell) > 96) {
+                    string.push(mut out, "\n")
+                    width = 0
+                }
+                string.push(mut out, cell)
+                if work {
+                    width += string.byte_len(cell)
+                } else {
+                    string.push(mut out, "\n")
+                }
                 continue
             }
             let each = match b.reachable {
@@ -637,6 +723,9 @@ pub fn table(builds: List[Build]) -> String {
             string.push(
                 mut out, "  \(row.0) \(milliseconds(row.1)) ms, \(each) ns per reachable body\n",
             )
+        }
+        if width > 0 {
+            string.push(mut out, "\n")
         }
     }
     for by in [Elapsed, WorkerSum, Instructions] {
