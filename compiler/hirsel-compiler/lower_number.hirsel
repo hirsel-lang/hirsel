@@ -105,6 +105,101 @@ fn three_way(mut l: Lower, t: u32, a: ir.ValueId, b: ir.ValueId) -> ir.ValueId {
     wrap(mut l, ir.Sub, ge, lt)
 }
 
+fn scalar_order_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    fields: List[u32],
+    mut leaves: List[u32],
+) -> bool {
+    for field in fields {
+        let t = types.shown_type(c.tys, field)
+        if types.is_integer(t) || t == types.BOOL || t == types.CHAR {
+            ir.push(mut leaves, t)
+        } else if types.is_product(c.tys, t) && !check.desc_type(m, c.tys, t) {
+            let parts = types.payload(m, c.tys, c.field_ty, t, 0)
+            if !scalar_order_fields(m, c, parts, mut leaves) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Only reads at the end of the current block can be repeated after a tie.
+// In particular an intervening argument evaluation may have changed a slot.
+fn order_sources(l: Lower, span: u64) -> Map[u32, ir.AddressId] {
+    let mut reads: Map[u32, ir.AddressId] = map.new()
+    let Some(b) = l.cur else { return reads }
+    let insts = view l.drafts[int.widen(b)].insts
+    let mut i = list.len(insts)
+    let stop = int.saturating_sub(i, span * 8)
+    while i > stop {
+        i -= 1
+        if let ir.Read(result: r, address: a) = insts[i] {
+            ir.map_insert(mut reads, r.id, a)
+        } else if !pure_word(insts[i]) {
+            break
+        }
+    }
+    reads
+}
+
+fn ordered_operand(mut l: Lower, reads: Map[u32, ir.AddressId], v: ir.ValueId) -> ir.ValueId {
+    if let Some(a) = ir.map_get(reads, v.id) {
+        let row = l.addresses[int.widen(a.id)]
+        if row.steps.len == 1 {
+            let step = l.steps[int.widen(row.steps.start)]
+            if let ir.Field(_) | ir.Lane(..) = step {
+                let fresh = address(mut l, row.base, [step])
+                return load(mut l, fresh)
+            }
+        }
+    }
+    real(mut l, v)
+}
+
+fn scalar_product_order(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    fields: List[u32],
+    values: List[ir.ValueId],
+    at: u64,
+    span: u64,
+) -> Option[ir.ValueId] {
+    let mut leaves: List[u32] = []
+    if !scalar_order_fields(m, c, fields, mut leaves) || list.len(leaves) < 3 {
+        return None
+    }
+    let reads = order_sources(l, span)
+    let done = block(mut l, 1)
+    for i in 0u64 .. list.len(leaves) {
+        let t = leaves[i]
+        let a = ordered_operand(mut l, reads, values[at + i])
+        let b = ordered_operand(mut l, reads, values[at + span + i])
+        if i + 1 == list.len(leaves) {
+            let last = three_way(mut l, t, a, b)
+            jump1(mut l, done, last)
+        } else {
+            let tied = compare(mut l, ir.Eq, t, a, b)
+            let next = block(mut l, 0)
+            let differ = block(mut l, 0)
+            branch(mut l, tied, next, differ)
+            l.cur = Some(differ)
+            let lt = compare(mut l, ir.Lt, t, a, b)
+            let less = constant(mut l, 0)
+            let greater = constant(mut l, 2)
+            let order = select(mut l, lt, less, greater)
+            jump1(mut l, done, order)
+            l.cur = Some(next)
+        }
+    }
+    l.cur = Some(done)
+    Some(params_of(l, done)[0])
+}
+
 fn order_fields(
     m: source.syntax.Module,
     c: check.Checked,
@@ -114,6 +209,11 @@ fn order_fields(
     at: u64,
     span: u64,
 ) -> Option[ir.ValueId] {
+    if span >= 3 && !l.program.tasks {
+        if let Some(v) = scalar_product_order(m, c, mut l, fields, values, at, span) {
+            return Some(v)
+        }
+    }
     let equal = constant(mut l, 1)
     let mut order = equal
     let mut off = at
@@ -165,11 +265,13 @@ fn list_order_body(
     let lengths = three_way(mut l, types.U64, a, b)
     ret(m, c, mut l, [lengths])
     l.cur = Some(item)
-    let size = constant(mut l, element_size(m, c, el))
+    let stride = element_size(m, c, el)
     let mut pair: List[ir.ValueId] = ir.empty_list()
-    for arg in args {
-        let at = one(runtime3(mut l, "list_at", arg, i, size, 1, true))
-        ir.extend(mut pair, element(m, c, mut l, el, at))
+    if stride != 0 {
+        for arg in args {
+            let at = element_address(mut l, arg, i, stride)
+            ir.extend(mut pair, element(m, c, mut l, el, at))
+        }
     }
     let Some(order) = order_of(m, c, mut l, el, pair, 0, words(m, c, el)) else {
         return Error(ir.cat3(
