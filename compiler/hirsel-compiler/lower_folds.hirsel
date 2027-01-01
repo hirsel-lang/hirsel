@@ -2,6 +2,7 @@ type FoldAtom: plain + key =
     FoldLoad(LaneStream)
     | FoldWord(u64)
     | FoldBits(u64)
+    | FoldIndex
     | FoldOp(ir.BinaryOp, u64, u64)
     | FoldShift(u64, u64)
     | FoldSaturate(u64, u64)
@@ -170,10 +171,9 @@ fn fold_resize(mut tree: FoldTree, node: u64, ty: ir.Int) -> u64 {
     fold_node(mut tree, ty, FoldCast(node, rw_signed(from)))
 }
 
-fn fold_high_half(stream: LaneStream) -> bool {
+fn fold_interleaved(stream: LaneStream) -> bool {
     stream.step == 2
-        && stream.offset == 1
-        && stream.width <= 2
+        && (stream.offset == 0 && stream.width <= 4 || stream.offset == 1 && stream.width <= 2)
         && stream.shift == PR_NONE
         && stream.other == PR_NONE
 }
@@ -186,12 +186,13 @@ fn fold_access(
     g: Front,
     at: HeldWord,
 ) -> Option[LaneStream] {
-    if let Ok(stream) = lane_stream_at(b, s, u, c, g, at) {
+    if let Ok(stream) = map_access(b, s, u, c, g, at)
+        && stream.step == 1 && stream.by == PR_NONE && stream.offset == 0 && at.offset == 0 {
         return Some(stream)
     }
     if at.width == 8 { return fold_word_field(b, s, u, c, g, at) }
     let stream = width_access(b, s, u, c, g, at)?
-    if !fold_high_half(stream) {
+    if !fold_interleaved(stream) {
         return None
     }
     Some(stream)
@@ -201,12 +202,19 @@ fn fold_load(mut tree: FoldTree, src: LaneStream, signed: bool) -> Option[u64] {
     if src.step == 1 && src.offset == 0 || src.width == 8 && src.step > 1 {
         return Some(fold_node(mut tree, fold_kind(src.width, signed), FoldLoad(src)))
     }
-    if !fold_high_half(src) {
+    if !fold_interleaved(src) {
         return None
     }
     let ty = fold_kind(src.width * 2, signed)
     let pair = fold_node(mut tree, ty, FoldLoad(src))
-    Some(fold_node(mut tree, ty, FoldShift(pair, src.width * 8)))
+    if src.offset == 1 {
+        return Some(fold_node(mut tree, ty, FoldShift(pair, src.width * 8)))
+    }
+    if signed || src.width == 4 {
+        return Some(fold_resize(mut tree, pair, fold_kind(src.width, signed)))
+    }
+    let mask = fold_node(mut tree, ty, FoldBits(greatest(fold_kind(src.width, false))))
+    Some(fold_node(mut tree, ty, FoldOp(ir.BitAnd, pair, mask)))
 }
 
 fn fold_read(
@@ -536,6 +544,9 @@ fn fold_expr(
         }
     }
     let width = rw_width(ty) / 8
+    if v == c.count {
+        return Some(fold_node(mut tree, ty, FoldIndex))
+    }
     if steady(b, s, u, g, v, LOOP_DEPTH) {
         return Some(fold_node(mut tree, ty, FoldWord(v)))
     }
@@ -663,6 +674,7 @@ fn fold_expr(
             let at = match node.made {
                 LoadedLane(src) => fold_node(mut tree, ty, FoldLoad(src)),
                 HeldLane => fold_node(mut tree, ty, FoldWord(node.value)),
+                IndexLane => fold_node(mut tree, ty, FoldIndex),
                 BitLane(machine.SwapBytes, x, false) => fold_node(mut tree, ty, FoldSwap(ids[x])),
                 BitLane(machine.SwapBytes, x, true) => fold_node(mut tree, ty, FoldReverse(ids[x])),
                 BitLane(..) => return None,
@@ -677,7 +689,6 @@ fn fold_expr(
                     | InvariantLane(..)
                     | CheckedI32(..)
                     | LaneMath(..)
-                    | IndexLane
                     | SaturatedLane(..)
                     | UnaryLane(..)
                     | ShiftedLane(..)
@@ -847,6 +858,7 @@ fn fold_upper(nodes: List[FoldNode], bounds: SplitBounds, term: u64) -> u64 {
                 y,
             ) => option.unwrap_or(int.checked_add(upper[x], upper[y]), int.U64_MAX),
             FoldLoad(..)
+                | FoldIndex
                 | FoldCycle(..)
                 | FoldOp(..)
                 | FoldSaturate(..)
@@ -1993,7 +2005,7 @@ fn fold_body(
         if list.contains(reads, source) {
             continue
         }
-        if source.step != 1 || source.shift != PR_NONE || source.other != PR_NONE {
+        if source.step != 1 || source.reverse || source.shift != PR_NONE || source.other != PR_NONE {
             return None
         }
         let mut length = PR_NONE
@@ -2176,7 +2188,7 @@ fn fold_body(
             }
         }
         for src in reads {
-            if src.step != 1 {
+            if src.step != 1 || src.reverse {
                 return None
             }
         }
@@ -2222,13 +2234,18 @@ fn fold_body(
     for node in tree.nodes {
         width = order.min(width, rw_width(node.ty) / 8)
         if let FoldLoad(src) = node.atom {
-            if !list.contains(reads, src) {
+            if !list.contains(reads, src) || src.reverse && (first || store != None) {
                 return None
             }
             loaded = true
         }
     }
     if !loaded {
+        for node in tree.nodes {
+            if node.atom == FoldIndex {
+                return None
+            }
+        }
         if !list.is_empty(reads) {
             return None
         }
@@ -2292,6 +2309,13 @@ fn fold_body(
     }
     if searches != 0 && searches != list.len(totals) {
         return None
+    }
+    if first || searches != 0 {
+        for src in reads {
+            if fold_interleaved(src) && src.offset == 0 {
+                return None
+            }
+        }
     }
     let f = totals[0]
     let input = fold_input(tree.nodes, f)
@@ -2588,8 +2612,8 @@ fn fold_values(
         }
         let mut src = PR_NONE
         if let FoldLoad(stream) = node.atom {
-            if stream.width == 8 && stream.step > 1 {
-                src = map_pointer(mut w, mut g, inputs.bases[j], k, stream)
+            if stream.reverse || stream.width == 8 && stream.step > 1 {
+                src = map_chunk(mut w, mut g, inputs.bases[j], k, stream, plan.turns)
             } else {
                 let stride = front_constant(mut w, mut g, width)
                 let offset = front_word(mut w, mut g, ir.Mul, k, stride)
@@ -2603,6 +2627,10 @@ fn fold_values(
                     let word = search_word(mut w, mut g, src)
                     lane_splat(mut w, mut g, word)
                 }
+                FoldLoad(stream) if stream.reverse && (list.len(plan.nodes) != 1
+                    || plan.position != None || plan.totals[0].search != None) => {
+                    map_load(mut w, mut g, src, 0, stream, width, i, plan.turns * width / 16, 0)
+                }
                 FoldLoad(stream) if stream.width == 8 && stream.step > 1 => {
                     map_gather(mut w, mut g, src, stream, width, i)
                 }
@@ -2611,6 +2639,7 @@ fn fold_values(
                     lane_memory(mut w, mut g, src, ir.narrow(i * 16), x, false)
                     x
                 }
+                FoldIndex => map_ramp(mut w, mut g, width, k, i),
                 FoldWord(_) | FoldBits(_) => inputs.words[j],
                 FoldCycle(..) => fail("scalar recurrence"),
                 FoldLimit(
@@ -3297,7 +3326,7 @@ fn fold_uses(nodes: List[FoldNode], at: u64, mut used: List[bool]) {
             | FoldMagnitude(x)
             | FoldReverse(x)
             | FoldUnary(_, x) => fold_uses(nodes, x, mut used),
-        FoldLoad(..) | FoldBits(..) | FoldWord(..) | FoldCycle(..) => {}
+        FoldLoad(..) | FoldBits(..) | FoldWord(..) | FoldIndex | FoldCycle(..) => {}
     }
 }
 
@@ -3684,10 +3713,17 @@ fn fold_prefix(
         fold_resume(mut w, mut g, take left, count, next)
         return
     }
+    let mut required = plan.turns
+    for node in plan.nodes {
+        if let FoldLoad(src) = node.atom && fold_interleaved(src) && src.offset == 0 {
+            required += 1
+            break
+        }
+    }
     let size = front_constant(mut w, mut g, plan.turns)
-    let short = front_constant(mut w, mut g, plan.turns - 1)
+    let short = front_constant(mut w, mut g, required - 1)
     let distance = front_word(mut w, mut g, ir.Sub, last, count)
-    front_group(mut w, mut g, count, plan.turns)
+    front_group(mut w, mut g, count, required)
     let stop = front_word(mut w, mut g, ir.Sub, last, short)
     let one = front_constant(mut w, mut g, 1)
     let span = front_word(mut w, mut g, ir.Add, distance, one)
@@ -3837,6 +3873,10 @@ fn fold_prefix(
                             load.base = front_word(mut w, mut g, ir.Sub, start, delta)
                         }
                     }
+                }
+                if src.reverse {
+                    let top = carry(b, s, u, mut g, mut w, src.shift)
+                    front_require(mut w, mut g, last, top)
                 }
                 base = lane_base(b, s, u, load, stride, c.at, mut g, mut w)
             } else if let FoldWord(v) = node.atom {
