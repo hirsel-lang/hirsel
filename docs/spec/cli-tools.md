@@ -2025,13 +2025,14 @@ It reads the first of these that applies:
 | --- | --- | --- |
 | Installed | the signed sidecar in `<Installed.root>/share/hirsel/docs/` | `signed_release` |
 | In a kit from `tools/compiler-cycle kit`, with no release stamp | the unsigned sidecar in the kit's `share/hirsel/docs/` | `local_kit` |
-| Any other | the guides `index`, `primer`, `first-day`, `cookbook` and `skill`, and the rules of each specification, all built into the compiler | `embedded` |
+| Any other | the built-in guides listed below, commands, flags, individual rules and rule summaries by specification | `embedded` |
 
 An installation whose sidecar is missing is refused; it does not fall back. A compiler with a
 release stamp never reads an unsigned sidecar. A kit's sidecar must name the running
 compiler's SHA-256, and its blobs are checked as a release's are. If it names another
 compiler, the documents built in answer. `result.commit` is `null` when the documents come
-from an edited checkout or the compiler has no commit. `docs dump` needs a sidecar.
+from an edited checkout or the compiler has no commit. A standalone compiler can
+export its own skill. The full dump and runnable examples need the sidecar.
 
 The compiler resolves `<Installed.root>` from its physical executable path, so extracted
 release tarballs, managed toolchain generations, and Homebrew keg installations
@@ -2177,7 +2178,7 @@ top-level `diagnostics` with severity `warning`. Distinct offline failures use d
 
 | Condition | `error.code` | Exit |
 | --- | --- | --- |
-| Installation without `manifest.v1`, or `docs dump` without a sidecar | `missing_file` | `66` |
+| Installation without `manifest.v1`, or full or example dump without a sidecar | `missing_file` | `66` |
 | Validly signed sidecar for another release tag or compiler binary | `release_mismatch` | `1` |
 | Bad signature, untrusted signer, hash/size mismatch, symlink, or corrupt zstd | `integrity_failure` | `6` |
 | Unknown document ID or anchor | `invalid_input` | `1` |
@@ -2185,7 +2186,7 @@ top-level `diagnostics` with severity `warning`. Distinct offline failures use d
 | Local filesystem I/O failure | `filesystem` | `75` |
 
 Run `hirsel explain index` for the task map (`guide/index`). The compiler embeds
-`index`, `primer`, `first-day`, `cookbook` and `skill`. These guides work offline without the sidecar.
+`index`, `primer`, `first-day`, `cookbook`, `skill` and `traps`. These guides work offline without the sidecar.
 
 `hirsel explain` also takes the `guide/...` and `spec/...` IDs of `hirsel docs`, with an
 optional `.md` and `#anchor`. It prints a guide that the compiler embeds from there and any
