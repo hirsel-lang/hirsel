@@ -2553,6 +2553,7 @@ its kind there:
 
 | Stage | Work | `count` |
 | --- | --- | --- |
+| `publication_wait` | Looking for a queued save of the same executable and waiting for it to finish. | Pauses while waiting |
 | `history_open(…)` | Opening the file of saved compiles, and reading where its objects are. The name in brackets is the part of the command that opened it, as `request` or `test check`. | Files opened, or 0 when the command or its resident checker still had the file open |
 | `history_read` | Reading and decoding the index of saved compiles. | Compiles in the index |
 | `body_hash_read` | Choosing the saved compile to start from, by the bodies it shares. | Compiles compared |
@@ -2560,6 +2561,18 @@ its kind there:
 | `parse_read` | Reading the index of parsed files and the parses it needs. | Files read |
 | `code_read` | Reading and decoding the compiled functions of an earlier build. | Saved objects |
 | `image_read` | Reading a finished executable. | Executables |
+
+On an executable hit, `flight_wait` includes the check for an executable still in
+memory and, when needed, the attempt to acquire the build lock. The trace places
+`flight_attempt` inside that interval. Waiting for an earlier save begins after
+that interval. A miss can also have a `publication_wait` row.
+
+Within `publication_wait`, `publication_unclaimed` means the save slot appeared
+free before a pause. `publication_claimed` means its lock was held, possibly by
+the sender. A `_copying` suffix means the history copy was also locked at that
+point. Each detail includes the pause and the following recheck. The parent
+counts all pauses, including those in the details. These observations cannot
+identify the lock owner or tell how long it held the lock.
 
 When an open loads a new index, its `history_open(…)` row includes the steps below.
 Use the parent's `elapsed_ns` for the whole open and `self_ns` for time outside those steps.

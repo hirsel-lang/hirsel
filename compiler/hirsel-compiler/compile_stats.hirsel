@@ -1,6 +1,6 @@
 // What a compile spent on each stage of its work, and why it checked each body again.
-// Stages partition the wall clock: each is a list of laps between two counter samples of
-// the main thread. Work inside bodies is summed over the threads that did it, so it has no
+// Stages partition the wall clock. Only laps with sampled boundaries have counters.
+// Work inside bodies is summed over the threads that did it, so it has no
 // elapsed time of its own. `None` is a number the compile did not measure, never 0.
 
 /// The row for what a stage's parts leave of it, and for what the stages leave of a command.
@@ -206,7 +206,8 @@ pub type CheckStats: key {
 pub type ArtifactHitStages: plain + key {
     active: bool,
     grants_key_ns: u64,
-    flight_wait_ns: u64,
+    flight_wait: (u64, u64),
+    flight_attempt: (u64, u64),
     reported_head_ns: u64,
     reported_parts_read_ns: u64,
     reported_parts_read_count: u64,
@@ -220,15 +221,16 @@ pub type ArtifactHitStages: plain + key {
     reported_debug_sidecar_bytes: u64,
     reported_tables_decode_ns: u64,
     reported_tables_decode_bytes: u64,
-    remote_lookup_ns: u64,
-    artifact_verify_ns: u64,
+    remote_lookup: (u64, u64),
+    artifact_verify: (u64, u64),
 }
 
 pub fn no_artifact_hit_stages() -> ArtifactHitStages {
     ArtifactHitStages(
         active: false,
         grants_key_ns: 0,
-        flight_wait_ns: 0,
+        flight_wait: (0, 0),
+        flight_attempt: (0, 0),
         reported_head_ns: 0,
         reported_parts_read_ns: 0,
         reported_parts_read_count: 0,
@@ -242,8 +244,8 @@ pub fn no_artifact_hit_stages() -> ArtifactHitStages {
         reported_debug_sidecar_bytes: 0,
         reported_tables_decode_ns: 0,
         reported_tables_decode_bytes: 0,
-        remote_lookup_ns: 0,
-        artifact_verify_ns: 0,
+        remote_lookup: (0, 0),
+        artifact_verify: (0, 0),
     )
 }
 
@@ -1161,6 +1163,13 @@ fn part_remainder(out: List[StageRow], place: u64) -> Option[StageRow] {
     rest(out, place + 1, whole)
 }
 
+fn close_elapsed_parts(mut out: List[StageRow], place: u64) {
+    if let Some(take r) = part_remainder(out, place) {
+        out[place].self_ns = r.elapsed_ns
+        ir.push(mut out, take r)
+    }
+}
+
 // Ends the parts of the row at `place`, which are the rows after it. A row without any stays as
 // it is.
 fn close_parts(mut out: List[StageRow], place: u64) {
@@ -1390,10 +1399,7 @@ fn section_rows(
         if out[k].name == "source_parse" {
             close_parts(mut out, k)
         } else if out[k].within == within && map.contains(parents, out[k].name) {
-            if let Some(take r) = part_remainder(out, k) {
-                out[k].self_ns = r.elapsed_ns
-                ir.push(mut out, take r)
-            }
+            close_elapsed_parts(mut out, k)
         }
     }
     held
@@ -1799,6 +1805,36 @@ fn native_stage_rows(mut out: List[StageRow], stage_name: String, s: CheckStats)
     0
 }
 
+fn hit_lap(mut out: List[StageRow], parent: u64, name: String, lap: (u64, u64)) -> u64 {
+    let (from, to) = lap
+    if from == 0 || from >= to {
+        return 0
+    }
+    let mut inside = false
+    for (lo, hi) in out[parent].laps {
+        if lo <= from && to <= hi {
+            inside = true
+            break
+        }
+    }
+    if !inside {
+        return 0
+    }
+    for i in parent + 1 .. list.len(out) {
+        if let Some(owner) = view out[i].within && owner == out[parent].name {
+            for (lo, hi) in out[i].laps {
+                if lo < to && from < hi {
+                    return 0
+                }
+            }
+        }
+    }
+    let mut r = wall_stage_row(name, out[parent].name, to - from, None, None)
+    ir.push(mut r.laps, lap)
+    ir.push(mut out, take r)
+    to - from
+}
+
 fn push_artifact_hit_row(
     mut out: List[StageRow],
     name: String,
@@ -1816,8 +1852,8 @@ fn push_artifact_hit_row(
 
 /// Adds the `artifact_hit` sub-stages recorded onto `s`, and returns the wall-clock
 /// nanoseconds they account for directly under `artifact_hit`.
-fn artifact_hit_stage_rows(mut out: List[StageRow], stage_name: String, s: CheckStats) -> u64 {
-    if stage_name != "artifact_hit" {
+fn artifact_hit_stage_rows(mut out: List[StageRow], place: u64, s: CheckStats) -> u64 {
+    if out[place].name != "artifact_hit" {
         return 0
     }
     let Some(st) = s.artifact_hit_stages else {
@@ -1828,7 +1864,12 @@ fn artifact_hit_stage_rows(mut out: List[StageRow], stage_name: String, s: Check
     }
     let mut held = 0u64
     push_artifact_hit_row(mut out, "grants_key_setup", st.grants_key_ns, None, None, mut held)
-    push_artifact_hit_row(mut out, "flight_wait", st.flight_wait_ns, None, None, mut held)
+    let wait = list.len(out)
+    let elapsed = hit_lap(mut out, place, "flight_wait", st.flight_wait)
+    held += elapsed
+    if elapsed > 0 && hit_lap(mut out, wait, "flight_attempt", st.flight_attempt) > 0 {
+        close_elapsed_parts(mut out, wait)
+    }
     push_artifact_hit_row(mut out, "reported_head", st.reported_head_ns, None, None, mut held)
     push_artifact_hit_row(
         mut out,
@@ -1870,15 +1911,8 @@ fn artifact_hit_stage_rows(mut out: List[StageRow], stage_name: String, s: Check
         measured(st.reported_tables_decode_bytes),
         mut held,
     )
-    push_artifact_hit_row(
-        mut out,
-        "remote_artifact_lookup",
-        st.remote_lookup_ns,
-        None,
-        None,
-        mut held,
-    )
-    push_artifact_hit_row(mut out, "artifact_verify", st.artifact_verify_ns, None, None, mut held)
+    held += hit_lap(mut out, place, "remote_artifact_lookup", st.remote_lookup)
+    held += hit_lap(mut out, place, "artifact_verify", st.artifact_verify)
     held
 }
 
@@ -1923,7 +1957,7 @@ pub fn stage_rows(
         measure_laps(mut out[place], clocks)
         let held = check_rows(mut out, r.laps, Some(ir.dup(r.name)), s, clocks)
             + native_stage_rows(mut out, r.name, s)
-            + artifact_hit_stage_rows(mut out, r.name, s)
+            + artifact_hit_stage_rows(mut out, place, s)
         out[place].self_ns = Some(int.saturating_sub(option.unwrap_or(r.elapsed_ns, 0u64), held))
         close_parts(mut out, place)
     }

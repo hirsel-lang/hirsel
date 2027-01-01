@@ -2992,20 +2992,43 @@ fn is_held(store: self_host.BuildCache, number: u64) -> bool {
     !result.unwrap_or(host.try_lock_shared(mut file), true)
 }
 
-/// Waits until the publisher has saved what a build of this same executable handed to it. The
-/// builder's flight ends at the handoff, before the history can answer. A publisher that is not
-/// there, or is slow, only costs a build.
-pub fn await_publication(store: self_host.BuildCache, identity: Bytes, key: Bytes) {
+// These are the locks observed before a pause. A held slot can still belong to its sender.
+fn wait_stage(locks: (bool, bool)) -> String {
+    if locks.0 {
+        if locks.1 {
+            "publication_claimed_copying"
+        } else {
+            "publication_claimed"
+        }
+    } else if locks.1 {
+        "publication_unclaimed_copying"
+    } else {
+        "publication_unclaimed"
+    }
+}
+
+fn wait_for_publication(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    key: Bytes,
+    mut timed: compile_stats.Sections,
+    clock: scoped fn() -> u64,
+    pause: scoped fn(i64),
+) {
+    let span = compile_stats.enter_parts(mut timed)
+    let mut total = 0u64
     for number in 0u64 .. PUBLICATION_SLOTS {
         let mut waited = 0u64
+        let mut locks: Option[(bool, bool)] = None
         while let Some(record) = slot_record(store, number) {
             if record.3 != SaveQueued
-                || queue_expired(now_ns(), record.0)
+                || queue_expired(clock(), record.0)
                 || record.1 != identity
                 || record.2 != Some(clone(key)) {
                 break
             }
-            let limit = if is_held(store, number) {
+            let claimed = is_held(store, number)
+            let limit = if claimed {
                 CLAIMED_MS
             } else {
                 UNCLAIMED_MS
@@ -3013,10 +3036,43 @@ pub fn await_publication(store: self_host.BuildCache, identity: Bytes, key: Byte
             if waited >= limit {
                 break
             }
-            pause_ms(int.narrow(CLAIM_PAUSE_MS))
+            // Count each pause, but time a run of like observations with a single pair of samples.
+            if timed.enabled {
+                let next = (claimed, copying_history(store))
+                if locks != Some(next) {
+                    if let Some(last) = locks {
+                        compile_stats.advance(mut timed, wait_stage(last), 0)
+                    } else {
+                        compile_stats.enter(mut timed)
+                    }
+                    locks = Some(next)
+                }
+                compile_stats.handled(mut timed, 1, 0)
+                total += 1
+            }
+            pause(int.narrow(CLAIM_PAUSE_MS))
             waited += CLAIM_PAUSE_MS
         }
+        if let Some(last) = locks {
+            compile_stats.advance(mut timed, wait_stage(last), 0)
+        }
     }
+    if timed.enabled {
+        compile_stats.handled(mut timed, total, 0)
+    }
+    compile_stats.leave_parts(mut timed, span, "publication_wait")
+}
+
+/// Waits until the publisher has saved what a build of this same executable handed to it. The
+/// builder's flight ends at the handoff, before the history can answer. A publisher that is not
+/// there, or is slow, only costs a build.
+pub fn await_publication(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    key: Bytes,
+    mut timed: compile_stats.Sections,
+) {
+    wait_for_publication(store, identity, key, mut timed, now_ns, pause_ms)
 }
 
 // Two edits share the pages of their common code when no page is much larger than this.
