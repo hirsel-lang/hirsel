@@ -125,7 +125,7 @@ function schema(bytes, key = false) {
         if (depth > 512)
             malformed('schema nesting');
         const op = r.byte();
-        if (op <= 13 || op === 20)
+        if (op <= 13 || op === 20 || (op >= 22 && op <= 25))
             return [op];
         if (op === 14 || op === 16 || (key && op === 21))
             return [op, type(depth + 1)];

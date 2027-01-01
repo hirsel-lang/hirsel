@@ -145,6 +145,57 @@ extension Unicode.Scalar: WireValue {
     public func write(_ writer: inout WireWriter) { writer.word(value) }
 }
 
+public struct HirselBF16: WireValue {
+    public let bitPattern: UInt16
+
+    public init(bitPattern: UInt16) {
+        self.bitPattern = bitPattern & 0x7fff > 0x7f80 ? 0x7fc0 : bitPattern
+    }
+
+    public static func read(_ reader: inout WireReader) throws -> Self {
+        let bits = try reader.word(UInt16.self)
+        let value = Self(bitPattern: bits)
+        guard value.bitPattern == bits else { throw HirselCodecError.noncanonicalNaN }
+        return value
+    }
+
+    public func write(_ writer: inout WireWriter) { writer.word(bitPattern) }
+}
+
+public struct HirselF8E4M3: WireValue {
+    public let bitPattern: UInt8
+
+    public init(bitPattern: UInt8) {
+        self.bitPattern = bitPattern & 0x7f > 0x7e ? 0x7f : bitPattern
+    }
+
+    public static func read(_ reader: inout WireReader) throws -> Self {
+        let bits = try reader.word(UInt8.self)
+        let value = Self(bitPattern: bits)
+        guard value.bitPattern == bits else { throw HirselCodecError.noncanonicalNaN }
+        return value
+    }
+
+    public func write(_ writer: inout WireWriter) { writer.word(bitPattern) }
+}
+
+public struct HirselF8E5M2: WireValue {
+    public let bitPattern: UInt8
+
+    public init(bitPattern: UInt8) {
+        self.bitPattern = bitPattern & 0x7f > 0x7c ? 0x7e : bitPattern
+    }
+
+    public static func read(_ reader: inout WireReader) throws -> Self {
+        let bits = try reader.word(UInt8.self)
+        let value = Self(bitPattern: bits)
+        guard value.bitPattern == bits else { throw HirselCodecError.noncanonicalNaN }
+        return value
+    }
+
+    public func write(_ writer: inout WireWriter) { writer.word(bitPattern) }
+}
+
 extension Float16: WireValue {
     public static func read(_ reader: inout WireReader) throws -> Self {
         let bits = try reader.word(UInt16.self)

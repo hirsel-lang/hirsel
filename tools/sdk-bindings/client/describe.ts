@@ -65,7 +65,7 @@ function schema(bytes: Uint8Array, key = false): DescribeSchema {
   function type(depth = 0): unknown[] {
     if (depth > 512) malformed('schema nesting');
     const op = r.byte();
-    if (op <= 13 || op === 20) return [op];
+    if (op <= 13 || op === 20 || (op >= 22 && op <= 25)) return [op];
     if (op === 14 || op === 16 || (key && op === 21)) return [op, type(depth + 1)];
     if (op === 15 || op === 17) return [op, type(depth + 1), type(depth + 1)];
     if (op === 18) return [op, r.list(() => type(depth + 1))];

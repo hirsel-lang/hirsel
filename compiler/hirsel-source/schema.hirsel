@@ -11,6 +11,9 @@ pub type Scalar: send + key =
     | I32
     | I64
     | F16
+    | BF16
+    | F8E4M3
+    | F8E5M2
     | F32
     | F64
     | Str
@@ -154,10 +157,22 @@ pub fn check(s: Schema, functions: u64) -> Result[(), Refusal] {
     Ok(())
 }
 
+pub fn float_code(s: Scalar) -> u64 noalloc {
+    match s {
+        F16 => 16,
+        BF16 => number.BF16,
+        F8E4M3 => number.E4M3,
+        F8E5M2 => number.E5M2,
+        F32 => 32,
+        F64 => 64,
+        Bool | Char | U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64 | Str | Octets => 0,
+    }
+}
+
 pub fn width(s: Scalar) -> u64 noalloc {
     match s {
-        Bool | U8 | I8 => 1,
-        U16 | I16 | F16 => 2,
+        Bool | U8 | I8 | F8E4M3 | F8E5M2 => 1,
+        U16 | I16 | F16 | BF16 => 2,
         U32 | I32 | Char | F32 => 4,
         U64 | I64 | F64 | Str | Octets => 8,
     }
@@ -181,7 +196,7 @@ fn integer_type(s: Scalar) -> u8 noalloc {
         I16 => number.I16,
         I32 => number.I32,
         I64 => number.I64,
-        Bool | Char | F16 | F32 | F64 | Str | Octets => 0,
+        Bool | Char | F16 | BF16 | F8E4M3 | F8E5M2 | F32 | F64 | Str | Octets => 0,
     }
 }
 
@@ -261,7 +276,7 @@ pub fn literal(doc: hdata.Document, id: hdata.NodeId, s: Scalar) -> Option[Read]
     match s {
         Char => Some(Read(word: code_point(out), size: 4, bytes: None)),
         U8 => Some(Read(word: int.widen(out[0]), size: 1, bytes: None)),
-        Bool | U16 | U32 | U64 | I8 | I16 | I32 | I64 | F16 | F32 | F64 | Str | Octets => {
+        Bool | U16 | U32 | U64 | I8 | I16 | I32 | I64 | F16 | BF16 | F8E4M3 | F8E5M2 | F32 | F64 | Str | Octets => {
             let len = list.len(out)
             Some(Read(word: len, size: len, bytes: Some(take out)))
         },
@@ -314,4 +329,122 @@ pub fn narrow_word(code: u64, value: f64) -> u64 {
         }
     }
     sign | rounded
+}
+
+// A finite binary64 product occupies bits -2148 through 2047. Keep the
+// product and addend exact in this fixed window until the single rounding
+// step. This also covers binary32 without a double rounding through f64.
+fn deposit(mut words: Inline[u64, 66], shift: u64, bits: u64) {
+    let i = shift / 64
+    let r = shift % 64
+    words[i] = words[i] | (bits << r)
+    if r != 0 {
+        words[i + 1] = words[i + 1] | (bits >> (64 - r))
+    }
+}
+
+fn significand(bits: u64, unit: u64) -> u64 {
+    if bits < unit {
+        bits
+    } else {
+        unit | (bits & (unit - 1))
+    }
+}
+
+pub fn fused(s: u8, x: u64, y: u64, z: u64) -> u64 {
+    let fmt = number.float_format(number.lane_format(s))
+    let f = fmt.fraction
+    let unit = 1u64 << f
+    let max_exp = (1u64 << fmt.exponent) - 1
+    let base = fmt.bias - 1 + f
+    let inf = number.float_max(fmt) + 1
+    let nan = fmt.nan
+    let sign = 1u64 << (fmt.width - 1)
+    let a = x & (sign - 1)
+    let b = y & (sign - 1)
+    let c = z & (sign - 1)
+    let ps = (x ^ y) & sign
+    let cs = z & sign
+    if a > inf || b > inf || c > inf || !fmt.infinity && (a == inf || b == inf || c == inf) {
+        return nan
+    }
+    if a == inf || b == inf {
+        if a == 0 || b == 0 || (c == inf && ps != cs) {
+            return nan
+        }
+        return ps | inf
+    }
+    if c == inf {
+        return cs | inf
+    }
+    let mut product: Inline[u64, 66] = [0; 66]
+    let mut addend: Inline[u64, 66] = [0; 66]
+    let (hi, lo) = int.mul_wide(significand(a, unit), significand(b, unit))
+    let shift = order.max(1u64, a >> f) + order.max(1u64, b >> f) - 2
+    deposit(mut product, shift, lo)
+    deposit(mut product, shift + 64, hi)
+    deposit(mut addend, base + order.max(1u64, c >> f) - 1, significand(c, unit))
+    let mut larger = false
+    for i in 0u64 .. 66 {
+        if product[i] != addend[i] {
+            larger = addend[i] > product[i]
+        }
+    }
+    let mut carry = false
+    let mut top = 0u64
+    for i in 0u64 .. 66 {
+        let (word, next) = if ps == cs {
+            int.add_carry(product[i], addend[i], carry)
+        } else if larger {
+            int.sub_borrow(addend[i], product[i], carry)
+        } else {
+            int.sub_borrow(product[i], addend[i], carry)
+        }
+        carry = next
+        product[i] = word
+        if word != 0 {
+            top = 64 * i + 63 - int.widen::[u32, u64](int.leading_zeros(word))
+        }
+    }
+    if top == 0 && product[0] == 0 {
+        return ps & cs
+    }
+    let polarity = if larger {
+        cs
+    } else {
+        ps
+    }
+    let cut = order.max(base + f, top) - f
+    let i = cut / 64
+    let r = cut % 64
+    let mut rounded = product[i] >> r
+    if r != 0 {
+        rounded = rounded | (product[i + 1] << (64 - r))
+    }
+    let g = (cut - 1) / 64
+    let guard = 1u64 << ((cut - 1) % 64)
+    let mut sticky = product[g] & (guard - 1)
+    for k in 0u64 .. g {
+        sticky = sticky | product[k]
+    }
+    if (product[g] & guard) != 0 && (sticky != 0 || (rounded & 1) != 0) {
+        rounded += 1
+    }
+    // Carry out of the significand increments the encoded exponent directly.
+    if cut - base > max_exp {
+        return if fmt.infinity {
+            polarity | inf
+        } else {
+            nan
+        }
+    }
+    let result = (cut - base) * unit + rounded
+    if result >= inf {
+        return if fmt.infinity {
+            polarity | inf
+        } else {
+            nan
+        }
+    }
+    polarity | result
 }

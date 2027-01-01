@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {Bad, Caller, Done, Entry, Frame, Group, Row, Want, subprotocol} from '../protocol/frame.js';
-import {Malformed} from '../protocol/codec.js';
+import {Malformed, values} from '../protocol/codec.js';
 import * as protocol from '../protocol/frame.js';
 
 const schemaUrl = new URL('../../../../core/programs/runner/frame-schema.bin', import.meta.url);
@@ -72,4 +72,28 @@ test('Runner frame schema and wire mutations fail closed', () => {
 
   const hello = hexBytes(vectors.find(vector => vector.name === 'hello_empty').hex);
   assertMalformed(Frame, withTag(hello, 1));
+});
+
+test('narrow value codecs round trip every canonical encoding and reject the other NaNs', () => {
+  for (const [codec, sign, last, nan] of [
+    [values.f16, 0x8000, 0x7c00, 0x7e00],
+    [values.bf16, 0x8000, 0x7f80, 0x7fc0],
+    [values.f8e4m3, 0x80, 0x7e, 0x7f],
+    [values.f8e5m2, 0x80, 0x7c, 0x7e],
+  ]) {
+    for (let word = 0; word < 2 * sign; ++word) {
+      const bytes = sign === 128 ? Uint8Array.of(word) : Uint8Array.of(word, word >> 8);
+      if ((word & (sign - 1)) > last && word !== nan) {
+        assert.throws(() => codec.decode(bytes), Malformed);
+      } else {
+        const value = codec.decode(bytes);
+        assert.deepEqual(codec.encode(value), bytes);
+        if (word === sign) assert(Object.is(value, -0));
+      }
+    }
+  }
+  assert.equal(values.f8e4m3.encode(464)[0], 0x7e);
+  assert.equal(values.f8e4m3.encode(-Infinity)[0], 0x7f);
+  assert.equal(values.f8e5m2.encode(61440)[0], 0x7c);
+  assert.deepEqual(values.bf16.encode(1 + 2 ** -8 + 2 ** -52), Uint8Array.of(0x81, 0x3f));
 });
