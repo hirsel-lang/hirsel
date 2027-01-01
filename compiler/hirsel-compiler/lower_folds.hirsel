@@ -22,7 +22,13 @@ type FoldTree {
     aliases: List[(u64, u64)]
 }
 
-type FoldCheck: plain + key = FoldSafe | CheckTerms | CheckSpan(u64) | CheckCarry(u64) | CheckHigh
+type FoldCheck: plain + key =
+    FoldSafe
+    | CheckTerms
+    | CheckSpan(u64)
+    | CheckCarry(u64)
+    | CheckHigh
+    | CheckFactors
 
 type FoldTotal: plain {
     at: u64,
@@ -516,6 +522,19 @@ fn fold_check(nodes: List[FoldNode], f: FoldTotal, single: bool) -> FoldCheck {
             CheckSpan(bound)
         } else {
             CheckCarry(greatest(f.ty) / bound)
+        }
+    }
+    if single && f.scale == 1 && f.ty == ir.I32 {
+        let mut probe = f
+        probe.check = CheckFactors
+        if let PairProducts(
+            x,
+            y,
+        ) = fold_input(
+            nodes,
+            probe,
+        ) && y != PR_NONE && nodes[x].ty == ir.I16 && nodes[y].ty == ir.I16 {
+            return CheckFactors
         }
     }
     if single && f.ty == ir.U64 && f.scale <= 1u64 << 32 {
@@ -1339,6 +1358,20 @@ fn fold_scalar(mut w: ir.Body, mut g: Front, op: ir.BinaryOp, ty: ir.Int, x: u64
     ir.value_name(result)
 }
 
+fn fold_extreme(mut w: ir.Body, mut g: Front, op: ir.BinaryOp, ty: ir.Int, pair: LanePair) -> u64 {
+    let mut x = pair
+    let mut gap = 32u64
+    while gap >= rw_width(ty) {
+        let y = width_shifted(mut w, mut g, "shr_i64", x, gap)
+        x = fold_binary(mut w, mut g, op, ty, x, y)
+        gap /= 2
+    }
+    let zero = front_constant(mut w, mut g, 0)
+    let lo = fold_scalar(mut w, mut g, ir.Shl, ty, ir.value_name(x.lo), zero)
+    let hi = fold_scalar(mut w, mut g, ir.Shl, ty, ir.value_name(x.hi), zero)
+    fold_scalar(mut w, mut g, op, ty, lo, hi)
+}
+
 fn fold_finish(
     mut w: ir.Body,
     mut g: Front,
@@ -1363,26 +1396,27 @@ fn fold_finish(
         bits = 64
     }
     let zero = front_constant(mut w, mut g, 0)
-    let extreme = op == ir.Min || op == ir.Max
-    let mut total = if extreme {
-        seed
-    } else {
-        front_constant(mut w, mut g, rule.identity)
+    if op == ir.Min || op == ir.Max {
+        let lane = fold_extreme(mut w, mut g, op, ty, pair)
+        return fold_scalar(mut w, mut g, op, ty, seed, lane)
     }
-    for word in [ir.value_name(pair.lo), ir.value_name(pair.hi)] {
-        for i in 0u64 .. 64 / bits {
+    let mut total = front_word(mut w, mut g, op, ir.value_name(pair.lo), ir.value_name(pair.hi))
+    if op == ir.Add || op == ir.Mul {
+        for i in 1u64 .. 64 / bits {
             let shift = front_constant(mut w, mut g, i * bits)
-            let high = front_word(mut w, mut g, ir.Shr, word, shift)
-            if extreme {
-                let lane = fold_scalar(mut w, mut g, ir.Shl, ty, high, zero)
-                total = fold_scalar(mut w, mut g, op, ty, total, lane)
-            } else {
+            for word in [ir.value_name(pair.lo), ir.value_name(pair.hi)] {
+                let high = front_word(mut w, mut g, ir.Shr, word, shift)
                 total = front_word(mut w, mut g, op, total, high)
             }
         }
-    }
-    if extreme {
-        return total
+    } else {
+        let mut gap = 32u64
+        while gap >= bits {
+            let shift = front_constant(mut w, mut g, gap)
+            let high = front_word(mut w, mut g, ir.Shr, total, shift)
+            total = front_word(mut w, mut g, op, total, high)
+            gap /= 2
+        }
     }
     if f.scale != 1 {
         let scale = front_constant(mut w, mut g, f.scale)
@@ -1395,15 +1429,11 @@ fn fold_finish(
     fold_scalar(mut w, mut g, ir.Shl, f.ty, sum, zero)
 }
 
-fn fold_limit(mut w: ir.Body, mut g: Front, f: FoldTotal, span: u64) -> LanePair {
-    let width = rw_width(f.ty) / 8
-    if f.op == ir.Mul {
-        return fold_splat(mut w, mut g, 1, width)
-    }
+fn fold_room(mut w: ir.Body, mut g: Front, f: FoldTotal) -> u64 {
     let seed = ir.value_name(g.params[f.at])
     let max = front_constant(mut w, mut g, greatest(f.ty))
     let up = front_word(mut w, mut g, ir.Sub, max, seed)
-    let room = if rw_signed(f.ty) {
+    if rw_signed(f.ty) {
         let min = front_constant(mut w, mut g, fuse_min(f.ty))
         let down = front_word(mut w, mut g, ir.Sub, seed, min)
         fold_scalar(mut w, mut g, ir.Min, ir.U64, down, up)
@@ -1412,6 +1442,14 @@ fn fold_limit(mut w: ir.Body, mut g: Front, f: FoldTotal, span: u64) -> LanePair
     } else {
         up
     }
+}
+
+fn fold_limit(mut w: ir.Body, mut g: Front, f: FoldTotal, span: u64) -> LanePair {
+    let width = rw_width(f.ty) / 8
+    if f.op == ir.Mul {
+        return fold_splat(mut w, mut g, 1, width)
+    }
+    let room = fold_room(mut w, mut g, f)
     if let CheckSpan(n) = f.check {
         let max = front_constant(mut w, mut g, n)
         let trips = front_word(mut w, mut g, ir.Div, room, max)
@@ -1732,6 +1770,7 @@ fn fold_prefix(
     let mut used: List[bool] = []
     ir.fill(mut used, list.len(plan.nodes), false)
     let high = plan.totals[0].check == CheckHigh
+    let factors = plan.totals[0].check == CheckFactors
     let mut guards = 0u64
     let mut biases: List[u64] = []
     for f in plan.totals {
@@ -1766,6 +1805,8 @@ fn fold_prefix(
         if high {
             let max = front_constant(mut w, mut g, (1u64 << 32) / f.scale)
             front_require(mut w, mut g, span, max)
+            guards = 4
+        } else if factors {
             guards = 4
         } else if let CheckCarry(trips) = f.check {
             let max = front_constant(mut w, mut g, trips)
@@ -1851,6 +1892,17 @@ fn fold_prefix(
             if high {
                 let slot = i % guards
                 bad[slot] = lane_binary(mut w, mut g, "or", bad[slot], data[f.term][i])
+            } else if factors {
+                let PairProducts(l, r) = rules[j].input else {
+                    fail("expected factors")
+                }
+                let slot = i % guards
+                let low = lane_binary(mut w, mut g, "min_i16", data[l][i], data[r][i])
+                let high = lane_binary(mut w, mut g, "max_i16", data[l][i], data[r][i])
+                let ones = lane_op2(mut w, mut g, "ones", [])
+                let neg = lane_binary(mut w, mut g, "xor", ones, low)
+                let value = lane_binary(mut w, mut g, "max_i16", high, neg)
+                bad[slot] = lane_binary(mut w, mut g, "max_u16", bad[slot], value)
             } else if f.check == CheckTerms {
                 let raw = if f.scale == 1 {
                     part
@@ -1879,19 +1931,33 @@ fn fold_prefix(
     let again = fresh_edge(mut w, turn, args)
     let done = fresh_edge(mut w, turn + 1, [])
     close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: done))
-    if high {
-        let a = lane_binary(mut w, mut g, "or", bad[0], bad[2])
-        let d = lane_binary(mut w, mut g, "or", bad[1], bad[3])
-        let pair = lane_binary(mut w, mut g, "or", a, d)
-        let bits = front_word(
-            mut w,
-            mut g,
-            ir.BitOr,
-            ir.value_name(pair.lo),
-            ir.value_name(pair.hi),
-        )
-        let max = front_constant(mut w, mut g, 0xffffffff)
-        front_require(mut w, mut g, bits, max)
+    if high || factors {
+        let op = if high {
+            "or"
+        } else {
+            "max_u16"
+        }
+        let a = lane_binary(mut w, mut g, op, bad[0], bad[2])
+        let d = lane_binary(mut w, mut g, op, bad[1], bad[3])
+        let pair = lane_binary(mut w, mut g, op, a, d)
+        if high {
+            let bits = front_word(
+                mut w,
+                mut g,
+                ir.BitOr,
+                ir.value_name(pair.lo),
+                ir.value_name(pair.hi),
+            )
+            let max = front_constant(mut w, mut g, 0xffffffff)
+            front_require(mut w, mut g, bits, max)
+        } else {
+            let max = fold_extreme(mut w, mut g, ir.Max, ir.U16, pair)
+            let magnitude = front_word(mut w, mut g, ir.Add, max, one)
+            let square = front_word(mut w, mut g, ir.Mul, magnitude, magnitude)
+            let room = fold_room(mut w, mut g, plan.totals[0])
+            let limit = front_word(mut w, mut g, ir.Div, room, span)
+            front_require(mut w, mut g, square, limit)
+        }
     } else if guards != 0 {
         let failures = fold_mask_word(mut w, mut g, bad[0])
         let zero = front_constant(mut w, mut g, 0)
