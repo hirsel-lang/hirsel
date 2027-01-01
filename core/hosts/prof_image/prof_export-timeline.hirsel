@@ -239,6 +239,170 @@ fn wait_matches_edge(
     }
 }
 
+pub type WaitIndex {
+    tasks_disabled: bool,
+    trace_incomplete: bool,
+    wake_gaps: List[(u64, u64)],
+    ready: Map[(u64, u64), ()],
+    candidates: Map[u64, (u64, u64)],
+    endpoints: Map[u64, u64],
+}
+
+pub type ResolvedWait {
+    wake_id: Option[u64],
+    end_ns: Option[u64],
+    boundary: Option[String],
+    on_task_id: Option[u64],
+}
+
+pub fn index_waits(p: hprof_format.Hprof, meta: prof_query.Metadata) -> Result[WaitIndex, String] {
+    let incomplete = has_stream_or_footer_loss(p, meta)?
+    let tasks_disabled = prof_query.meta_u64(meta, "tasks_enabled")? == Some(0)
+    let trace_incomplete = option.is_none(prof_query.meta_get(meta, "runtime_workers_expected"))
+        || incomplete
+    let wake_gaps = prof_query_joins.gap_index(p, "wake")
+    let mut edges: List[(u64, u64, u64)] = []
+    for i in 0u64 .. list.len(p.causal_edges) {
+        let edge = view p.causal_edges[i]
+        list.push(mut edges, (edge.dst_task_id, edge.ts_ns, i))
+    }
+    std.list.sort_ordered(mut edges)
+    let mut ready: Map[(u64, u64), ()] = map.new()
+    let mut candidates: Map[u64, (u64, u64)] = map.new()
+    let mut endpoints: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(p.task_slices) {
+        let sl = view p.task_slices[i]
+        if sl.state == "ready" {
+            map.insert(mut ready, (sl.task_id, sl.start_ns), ())
+        }
+        if sl.state != "waiting" && sl.state != "provider" {
+            continue
+        }
+        let Some(end) = sl.end_ns else {
+            continue
+        }
+        let mut at = std.list.partition_point(
+            edges,
+            (sl.task_id, sl.start_ns),
+            fn(edge: (u64, u64, u64), start: (u64, u64)) -> bool noalloc {
+                edge.0 < start.0 || (edge.0 == start.0 && edge.1 < start.1)
+            },
+        )
+        let mut count = 0u64
+        while at < list.len(edges) {
+            let (task, ts, ei) = edges[at]
+            if task != sl.task_id || ts > end {
+                break
+            }
+            at += 1
+            if wait_matches_edge(sl, p.causal_edges[ei]) {
+                count += 1
+                map.insert(mut candidates, i, (count, ei))
+                let n = map.get_or(endpoints, ei, 0)
+                map.insert(mut endpoints, ei, n + 1)
+            }
+        }
+    }
+    Ok(WaitIndex(
+        tasks_disabled,
+        trace_incomplete,
+        wake_gaps: take wake_gaps,
+        ready: take ready,
+        candidates: take candidates,
+        endpoints: take endpoints,
+    ))
+}
+
+pub fn resolve_wait(p: hprof_format.Hprof, ix: WaitIndex, i: u64) -> ResolvedWait {
+    let sl = view p.task_slices[i]
+    let (cand_count, ei) = map.get_or(ix.candidates, i, (0, 0))
+    let unique_edge = if cand_count == 1 && map.get_or(ix.endpoints, ei, 0) == 1 {
+        Some(clone(p.causal_edges[ei]))
+    } else {
+        None
+    }
+    let wake_id = match unique_edge {
+        Some(ce) => Some(ce.id),
+        None => None,
+    }
+    let wake_ns = match unique_edge {
+        Some(ce) => Some(ce.ts_ns),
+        None => None,
+    }
+    let (has_wake_gap, has_ready) = match sl.end_ns {
+        Some(
+            en,
+        ) => (
+            prof_query_joins.gap_intersects(ix.wake_gaps, sl.start_ns, en),
+            map.contains(ix.ready, (sl.task_id, en)),
+        ),
+        None => (false, false),
+    }
+    let wait_boundary: Option[String] = match sl.end_ns {
+        None => Some("open_wait"),
+        Some(en) => if sl.start_ns >= en {
+            Some("timestamp_tie")
+        } else if ix.tasks_disabled {
+            Some("disabled")
+        } else if let Some(tg) = sl.boundary {
+            Some(clone(tg))
+        } else if has_wake_gap {
+            Some("event_loss")
+        } else if ix.trace_incomplete {
+            Some("incomplete_trace")
+        } else {
+            match unique_edge {
+                None => if cand_count > 0 {
+                    Some("ambiguous_wake")
+                } else {
+                    Some("missing_wake")
+                },
+                Some(
+                    ce,
+                ) => if ce.ts_ns != sl.start_ns
+                    && (ce.src_kind == "timer" || ce.src_kind == "cancel") {
+                    Some(clone(ce.src_kind))
+                } else if ce.ts_ns == sl.start_ns || (ce.ts_ns == en && !has_ready) {
+                    Some("timestamp_tie")
+                } else if !has_ready {
+                    Some("missing_ready")
+                } else if ce.src_kind != "task" {
+                    Some(clone(ce.src_kind))
+                } else if option.is_none(ce.src_id) {
+                    Some("missing_source")
+                } else {
+                    None
+                },
+            }
+        },
+    }
+    let wait_end: Option[u64] = match clone(wait_boundary) {
+        None => wake_ns,
+        Some(
+            wb,
+        ) => if wb == "timer"
+            || wb == "net"
+            || wb == "cancel"
+            || wb == "unknown"
+            || wb == "missing_source" {
+            wake_ns
+        } else if option.is_some(sl.boundary) {
+            None
+        } else {
+            sl.end_ns
+        },
+    }
+    let on_task_id: Option[u64] = if option.is_none(wait_boundary) {
+        match unique_edge {
+            Some(ce) => ce.src_id,
+            None => None,
+        }
+    } else {
+        None
+    }
+    ResolvedWait(wake_id, end_ns: wait_end, boundary: take wait_boundary, on_task_id)
+}
+
 // Writers and threads share one series of numbers, writers on the even ones.
 fn series_id(what: String, n: u64) -> Result[u64, String] {
     let Some(id) = int.checked_mul(n, 2) else {
@@ -583,55 +747,12 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
     std.json.end_array(mut doc)
 
     // Task slices & waits sorted by (start_ns ASC, id ASC)
-    let incomplete = has_stream_or_footer_loss(p, meta)?
-    let tasks_disabled = prof_query.meta_u64(meta, "tasks_enabled")? == Some(0)
-    let trace_incomplete = option.is_none(prof_query.meta_get(meta, "runtime_workers_expected"))
-        || incomplete
-    let wake_gaps = prof_query_joins.gap_index(p, "wake")
-    let mut edges: List[(u64, u64, u64)] = []
-    for i in 0u64 .. list.len(p.causal_edges) {
-        let edge = view p.causal_edges[i]
-        list.push(mut edges, (edge.dst_task_id, edge.ts_ns, i))
-    }
-    std.list.sort_ordered(mut edges)
-    let mut ready: Map[(u64, u64), ()] = map.new()
-    let mut candidates: Map[u64, (u64, u64)] = map.new()
-    let mut endpoints: Map[u64, u64] = map.new()
+    let waits = index_waits(p, meta)?
     let mut slices: List[(u64, u64, u64)] = []
     for i in 0u64 .. list.len(p.task_slices) {
         let sl = view p.task_slices[i]
         if overlaps(sl.start_ns, sl.end_ns, win_start, win_end) {
             list.push(mut slices, (sl.start_ns, sl.id, i))
-        }
-        if sl.state == "ready" {
-            map.insert(mut ready, (sl.task_id, sl.start_ns), ())
-        }
-        if sl.state != "waiting" && sl.state != "provider" {
-            continue
-        }
-        let Some(end) = sl.end_ns else {
-            continue
-        }
-        let mut at = std.list.partition_point(
-            edges,
-            (sl.task_id, sl.start_ns),
-            fn(edge: (u64, u64, u64), start: (u64, u64)) -> bool noalloc {
-                edge.0 < start.0 || (edge.0 == start.0 && edge.1 < start.1)
-            },
-        )
-        let mut count = 0u64
-        while at < list.len(edges) {
-            let (task, ts, ei) = edges[at]
-            if task != sl.task_id || ts > end {
-                break
-            }
-            at += 1
-            if wait_matches_edge(sl, p.causal_edges[ei]) {
-                count += 1
-                map.insert(mut candidates, i, (count, ei))
-                let n = map.get_or(endpoints, ei, 0)
-                map.insert(mut endpoints, ei, n + 1)
-            }
         }
     }
     std.list.sort_ordered(mut slices)
@@ -671,96 +792,14 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
                 if let Some(wr) = sl.wait_reason {
                     let _ = check_vocab(wr)?
                 }
-                // Pair a wait with the one wake that ended it
-                let (cand_count, ei) = map.get_or(candidates, i, (0, 0))
-                let unique_edge = if cand_count == 1 && map.get_or(endpoints, ei, 0) == 1 {
-                    Some(clone(p.causal_edges[ei]))
-                } else {
-                    None
-                }
-                let wake_id = match unique_edge {
-                    Some(ce) => Some(ce.id),
-                    None => None,
-                }
-                let wake_ns = match unique_edge {
-                    Some(ce) => Some(ce.ts_ns),
-                    None => None,
-                }
-                let (has_wake_gap, has_ready) = match sl.end_ns {
-                    Some(
-                        en,
-                    ) => (
-                        prof_query_joins.gap_intersects(wake_gaps, sl.start_ns, en),
-                        map.contains(ready, (sl.task_id, en)),
-                    ),
-                    None => (false, false),
-                }
-                let wait_boundary: Option[String] = match sl.end_ns {
-                    None => Some("open_wait"),
-                    Some(en) => if sl.start_ns >= en {
-                        Some("timestamp_tie")
-                    } else if tasks_disabled {
-                        Some("disabled")
-                    } else if let Some(tg) = sl.boundary {
-                        Some(clone(tg))
-                    } else if has_wake_gap {
-                        Some("event_loss")
-                    } else if trace_incomplete {
-                        Some("incomplete_trace")
-                    } else {
-                        match unique_edge {
-                            None => if cand_count > 0 {
-                                Some("ambiguous_wake")
-                            } else {
-                                Some("missing_wake")
-                            },
-                            Some(
-                                ce,
-                            ) => if ce.ts_ns != sl.start_ns
-                                && (ce.src_kind == "timer" || ce.src_kind == "cancel") {
-                                // The task records these itself as it runs again, so it
-                                // is never ready first.
-                                Some(clone(ce.src_kind))
-                            } else if ce.ts_ns == sl.start_ns || (ce.ts_ns == en && !has_ready) {
-                                Some("timestamp_tie")
-                            } else if !has_ready {
-                                Some("missing_ready")
-                            } else if ce.src_kind != "task" {
-                                Some(clone(ce.src_kind))
-                            } else if option.is_none(ce.src_id) {
-                                Some("missing_source")
-                            } else {
-                                None
-                            },
-                        }
-                    },
-                }
+                let ResolvedWait(
+                    wake_id,
+                    end_ns: wait_end,
+                    boundary: take wait_boundary,
+                    on_task_id,
+                ) = resolve_wait(p, waits, i)
                 if let Some(wb) = clone(wait_boundary) {
                     let _ = check_vocab(wb)?
-                }
-                let wait_end: Option[u64] = match clone(wait_boundary) {
-                    None => wake_ns,
-                    Some(
-                        wb,
-                    ) => if wb == "timer"
-                        || wb == "net"
-                        || wb == "cancel"
-                        || wb == "unknown"
-                        || wb == "missing_source" {
-                        wake_ns
-                    } else if option.is_some(sl.boundary) {
-                        None
-                    } else {
-                        sl.end_ns
-                    },
-                }
-                let on_task_id: Option[u64] = if option.is_none(wait_boundary) {
-                    match unique_edge {
-                        Some(ce) => ce.src_id,
-                        None => None,
-                    }
-                } else {
-                    None
                 }
                 std.json.begin_object(mut wait_rows)
                 std.json.builder_field_str(mut wait_rows, "id", "\(sl.id)")

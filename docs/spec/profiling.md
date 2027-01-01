@@ -2512,6 +2512,24 @@ tasks are missing, and `withheld` then says why.
 The result includes measured causal edges, the count of wakes whose source
 does not identify an observed task and any truncation from `--limit`.
 
+For the task with the latest observed completion, `critical_wait` explains its longest
+closed waiting or provider slice. Equal waits prefer the earlier start. A tie for last
+completion, missing tasks, conflicting slices on that task or no eligible wait gives
+`withheld`. This is one stall on the way to completion. The duration says nothing about
+how much faster a change would make the program.
+
+Each row in `links` names a wait and its measured wake. Follow `parent_slice_id` to see
+which outer wait it belongs to. The same evidence rules as the timeline apply. Only a
+unique task wake at the wait end lets the query examine the waker's activity in that
+window. A nested wait must end strictly before the outer wake. The query clips each
+nested wait to its parent and counts its time there alone. The `exclusive` figures
+across links sum to `wait_ns`. The top-level totals cover even links hidden by `--limit`.
+
+`running_ns` is elapsed time in a running slice and can include time off the CPU.
+`ready_ns` is time ready for dispatch. `external_ns` covers waits ended by a timer,
+cancellation or network event. Gaps, unresolved wakes and conflicting records contribute
+to `unknown_ns`. Use the slice and wake IDs to check the chain in `prof timeline`.
+
 `io_sites` groups `io_op` rows by runtime site and provider operation.
 Each row counts operations, open operations without an end, ended operations
 whose interval crosses a task gap (`incomplete`), errors, cancellations

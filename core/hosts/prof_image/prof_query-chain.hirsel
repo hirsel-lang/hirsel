@@ -361,3 +361,273 @@ fn request_paths_text(mut out: String, r: CausesResult) {
         }
     }
 }
+
+pub type WaitParts {
+    running_ns: u64,
+    ready_ns: u64,
+    external_ns: u64,
+    unknown_ns: u64,
+}
+
+pub type WaitLink {
+    parent_slice_id: Option[u64],
+    slice_id: u64,
+    task_id: u64,
+    reason: Option[String],
+    start_ns: u64,
+    end_ns: u64,
+    wake_id: Option[u64],
+    waker_id: Option[u64],
+    waker_started_at: Option[String],
+    boundary: Option[String],
+    exclusive: WaitParts,
+}
+
+pub type WaitChain {
+    finish_ns: u64,
+    wait_ns: u64,
+    totals: WaitParts,
+    links: prof_export.Table[WaitLink],
+}
+
+pub type CriticalWait = NoCriticalWait(String) | LongestWait(WaitChain)
+
+type WaitWindow {
+    slice: u64,
+    parent: Option[u64],
+    start: u64,
+    end: u64,
+}
+
+fn conflicting_slices(p: hprof_format.Hprof, rows: List[u64]) -> bool {
+    let mut through = 0u64
+    for i in rows {
+        let s = view p.task_slices[i]
+        let end = option.unwrap_or(s.end_ns, int.U64_MAX)
+        if end < s.start_ns || s.start_ns < through {
+            return true
+        }
+        through = end
+    }
+    false
+}
+
+fn wait_link(
+    p: hprof_format.Hprof,
+    waits: prof_export.WaitIndex,
+    slices: List[List[u64]],
+    conflicts: List[bool],
+    w: WaitWindow,
+    mut pending: List[WaitWindow],
+) -> WaitLink {
+    let s = view p.task_slices[w.slice]
+    let mut wake = prof_export.resolve_wait(p, waits, w.slice)
+    let mut parts = WaitParts(
+        running_ns: 0,
+        ready_ns: 0,
+        external_ns: 0,
+        unknown_ns: w.end - w.start,
+    )
+    if wake.end_ns != Some(w.end) && option.is_some(wake.wake_id) {
+        wake.boundary = Some("unmatched_end")
+        wake.on_task_id = None
+    }
+    if let Some(task) = wake.on_task_id {
+        if task == 0 || task >= list.len(slices) || task == s.task_id {
+            wake.boundary = Some("invalid_source")
+            wake.on_task_id = None
+        } else if conflicts[task] {
+            wake.boundary = Some("overlapping_slices")
+            wake.on_task_id = None
+        }
+    }
+    if let Some(task) = wake.on_task_id {
+        let rows = view slices[task]
+        let first = sorted_before(
+            list.len(rows),
+            scoped fn(i: u64) -> bool {
+                option.unwrap_or(p.task_slices[rows[i]].end_ns, int.U64_MAX) <= w.start
+            },
+        )
+        for j in first .. list.len(rows) {
+            let child = view p.task_slices[rows[j]]
+            if child.start_ns >= w.end {
+                break
+            }
+            let Some(end) = child.end_ns else {
+                continue
+            }
+            let lo = std.order.max(w.start, child.start_ns)
+            let hi = std.order.min(w.end, end)
+            if hi <= lo || option.is_some(child.boundary) {
+                continue
+            }
+            if child.state == "running" {
+                parts.running_ns += hi - lo
+            } else if child.state == "ready" {
+                parts.ready_ns += hi - lo
+            } else if (child.state == "waiting" || child.state == "provider") && end < w.end {
+                list.push(
+                    mut pending,
+                    WaitWindow(slice: rows[j], parent: Some(s.id), start: lo, end: end),
+                )
+            } else {
+                continue
+            }
+            parts.unknown_ns -= hi - lo
+        }
+    } else if let Some("timer") | Some("net") | Some("cancel") = wake.boundary {
+        parts.external_ns = parts.unknown_ns
+        parts.unknown_ns = 0
+    }
+    WaitLink(
+        parent_slice_id: w.parent,
+        slice_id: s.id,
+        task_id: s.task_id,
+        reason: clone(s.wait_reason),
+        start_ns: w.start,
+        end_ns: w.end,
+        wake_id: wake.wake_id,
+        waker_id: wake.on_task_id,
+        waker_started_at: match wake.on_task_id {
+            Some(task) => start_line(p, task),
+            None => None,
+        },
+        boundary: clone(wake.boundary),
+        exclusive: take parts,
+    )
+}
+
+fn critical_wait(
+    p: hprof_format.Hprof,
+    meta: Metadata,
+    limit: u64,
+) -> Result[CriticalWait, String] {
+    if meta_u64(meta, "tasks_enabled")? == Some(0) {
+        return Ok(NoCriticalWait("disabled"))
+    }
+    if hprof_format.later_tasks_missing(p) || hprof_format.earlier_tasks_missing(p) {
+        return Ok(NoCriticalWait("missing_tasks"))
+    }
+    let mut finish = 0u64
+    let mut last = 0u64
+    for t in p.tasks {
+        if let Some(end) = t.end_ns {
+            if end > finish {
+                finish = end
+                last = t.id
+            } else if end == finish {
+                last = 0
+            }
+        }
+    }
+    if finish == 0 {
+        return Ok(NoCriticalWait("no_finished_task"))
+    }
+    if last == 0 || last > list.len(p.tasks) {
+        return Ok(NoCriticalWait("ambiguous_finish"))
+    }
+    let mut root: Option[WaitWindow] = None
+    let mut longest = 0u64
+    for i in 0u64 .. list.len(p.task_slices) {
+        let s = view p.task_slices[i]
+        if s.task_id != last || (s.state != "waiting" && s.state != "provider") {
+            continue
+        }
+        let Some(end) = s.end_ns else {
+            continue
+        }
+        if option.is_some(s.boundary) || end > finish || end <= s.start_ns {
+            continue
+        }
+        let wins = match root {
+            None => true,
+            Some(
+                best,
+            ) => end - s.start_ns > longest
+                || (end - s.start_ns == longest && s.start_ns < best.start),
+        }
+        if wins {
+            longest = end - s.start_ns
+            root = Some(WaitWindow(slice: i, parent: None, start: s.start_ns, end))
+        }
+    }
+    let Some(take outer) = take root else {
+        return Ok(NoCriticalWait("no_closed_wait"))
+    }
+    let slices = slices_by_task(p)
+    let mut conflicts: List[bool] = []
+    for rows in slices {
+        list.push(mut conflicts, conflicting_slices(p, rows))
+    }
+    if conflicts[last] {
+        return Ok(NoCriticalWait("overlapping_slices"))
+    }
+    let waits = prof_export.index_waits(p, meta)?
+    let mut totals = WaitParts(running_ns: 0, ready_ns: 0, external_ns: 0, unknown_ns: 0)
+    let mut links: List[WaitLink] = []
+    let mut pending: List[WaitWindow] = [take outer]
+    let mut at = 0u64
+    while at < list.len(pending) {
+        let w = clone(pending[at])
+        let link = wait_link(p, waits, slices, conflicts, w, mut pending)
+        totals.running_ns += link.exclusive.running_ns
+        totals.ready_ns += link.exclusive.ready_ns
+        totals.external_ns += link.exclusive.external_ns
+        totals.unknown_ns += link.exclusive.unknown_ns
+        if at < limit {
+            list.push(mut links, take link)
+        }
+        at += 1
+    }
+    Ok(LongestWait(WaitChain(
+        finish_ns: finish,
+        wait_ns: longest,
+        totals: take totals,
+        links: prof_export.Table(rows: take links, limit, total: at),
+    )))
+}
+
+fn write_wait_parts(mut b: std.json.Builder, parts: WaitParts) {
+    write_count_field(mut b, "running_ns", parts.running_ns)
+    write_count_field(mut b, "ready_ns", parts.ready_ns)
+    write_count_field(mut b, "external_ns", parts.external_ns)
+    write_count_field(mut b, "unknown_ns", parts.unknown_ns)
+}
+
+fn write_critical_wait(mut b: std.json.Builder, result: CriticalWait) {
+    std.json.builder_field_object(mut b, "critical_wait")
+    match result {
+        NoCriticalWait(reason) => std.json.builder_field_str(mut b, "withheld", reason),
+        LongestWait(w) => {
+            write_count_field(mut b, "finish_ns", w.finish_ns)
+            write_count_field(mut b, "wait_ns", w.wait_ns)
+            write_wait_parts(mut b, w.totals)
+            std.json.builder_field_array(mut b, "links")
+            for link in w.links.rows {
+                std.json.begin_object(mut b)
+                std.json.builder_key(mut b, "parent_slice_id")
+                prof_export.write_optional_count(mut b, link.parent_slice_id)
+                write_count_field(mut b, "slice_id", link.slice_id)
+                write_count_field(mut b, "task_id", link.task_id)
+                std.json.builder_field_opt_str(mut b, "reason", link.reason)
+                write_count_field(mut b, "start_ns", link.start_ns)
+                write_count_field(mut b, "end_ns", link.end_ns)
+                std.json.builder_key(mut b, "wake_id")
+                prof_export.write_optional_count(mut b, link.wake_id)
+                std.json.builder_key(mut b, "waker_id")
+                prof_export.write_optional_count(mut b, link.waker_id)
+                std.json.builder_field_opt_str(mut b, "waker_started_at", link.waker_started_at)
+                std.json.builder_field_opt_str(mut b, "boundary", link.boundary)
+                std.json.builder_field_object(mut b, "exclusive")
+                write_wait_parts(mut b, link.exclusive)
+                std.json.end_object(mut b)
+                std.json.end_object(mut b)
+            }
+            std.json.end_array(mut b)
+            write_count_field(mut b, "links_total", w.links.total)
+            std.json.builder_field_bool(mut b, "truncated", prof_export.truncated(w.links))
+        },
+    }
+    std.json.end_object(mut b)
+}
