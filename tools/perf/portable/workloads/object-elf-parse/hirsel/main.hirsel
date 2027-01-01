@@ -9,20 +9,57 @@ type Answer {
     bytes: Bytes,
 }
 
-fn blob(mut out: Answer, data: Bytes, check: bool) {
-    out.guard = int.wrapping_add(out.guard, list.len(data))
-    if !list.is_empty(data) {
-        out.guard = int.wrapping_add(out.guard, int.widen(data[0]))
+fn blob_guard(data: Bytes) -> u64 {
+    let n = list.len(data)
+    if n == 0 {
+        return 0
     }
+    int.wrapping_add(n, int.widen(data[0]))
+}
+
+fn write_blob(mut buf: Bytes, data: Bytes) {
+    list.put_word_le(mut buf, list.len(data))
+    list.append(mut buf, data)
+}
+
+fn blob(mut out: Answer, data: Bytes, check: bool) {
+    out.guard = int.wrapping_add(out.guard, blob_guard(data))
     if check {
-        list.put_word_le(mut out.bytes, list.len(data))
-        list.append(mut out.bytes, data)
+        write_blob(mut out.bytes, data)
     }
 }
 
-fn parse(data: Bytes, mode: Mode, check: bool) -> Result[Answer, object.Error] {
+fn write_symbol(mut buf: Bytes, sym: object.elf.SymbolView) {
+    write_blob(mut buf, string.as_bytes(sym.name))
+    list.put_word_le(mut buf, sym.name_offset)
+    list.put_word_le(mut buf, sym.binding)
+    list.put_word_le(mut buf, sym.kind)
+    let other: u64 = int.widen(sym.other)
+    list.put_word_le(mut buf, other)
+    list.put_word_le(mut buf, sym.section_index)
+    list.put_word_le(mut buf, sym.value)
+    list.put_word_le(mut buf, sym.size)
+}
+
+fn add_symbol(mut out: Answer, sym: object.elf.SymbolView, check: bool) {
+    let other: u64 = int.widen(sym.other)
+    let fields = sym.name_offset
+        ^ sym.binding
+        ^ sym.kind
+        ^ other
+        ^ sym.section_index
+        ^ sym.value
+        ^ sym.size
+    let name = blob_guard(string.as_bytes(sym.name))
+    out.guard = int.wrapping_add(out.guard, int.wrapping_add(fields, name))
+    if check {
+        write_symbol(mut out.bytes, sym)
+    }
+}
+
+fn parse(data: Bytes, mode: Mode, check: bool, owned: bool) -> Result[Answer, object.Error] {
     let limits = object.default_limits()
-    let h = elf.parse_header(data, limits)?
+    let h = object.elf.parse_header(data, limits)?
     if !h.is_64 || h.endian != Little {
         return Error(UnsupportedClass)
     }
@@ -67,7 +104,7 @@ fn parse(data: Bytes, mode: Mode, check: bool) -> Result[Answer, object.Error] {
         return Ok(take out)
     }
     if mode == Full {
-        let segments = elf.parse_segments(data, limits)?
+        let segments = object.elf.parse_segments(data, limits)?
         for p in segments {
             out
                 .guard = int.wrapping_add(
@@ -86,7 +123,7 @@ fn parse(data: Bytes, mode: Mode, check: bool) -> Result[Answer, object.Error] {
             }
         }
     }
-    let sections = elf.parse_sections(data, limits)?
+    let sections = object.elf.parse_sections(data, limits)?
     for s in sections {
         out
             .guard = int.wrapping_add(
@@ -116,46 +153,38 @@ fn parse(data: Bytes, mode: Mode, check: bool) -> Result[Answer, object.Error] {
             list.put_word_le(mut out.bytes, s.addralign)
             list.put_word_le(mut out.bytes, s.entsize)
         }
-        let name = elf.section_name(data, s, limits)?
+        let name = object.elf.section_name(data, s, limits)?
         blob(mut out, string.as_bytes(name), check)
         if mode == WithSections {
             continue
         }
-        if s.kind == elf.SHT_SYMTAB {
+        if s.kind == object.elf.SHT_SYMTAB {
             if s.link >= list.len(sections) {
                 return Error(InvalidIndex)
             }
-            let symbols = elf.parse_symbols(data, s, sections[s.link], limits)?
-            for sym in symbols {
-                blob(mut out, string.as_bytes(sym.name), check)
-                let other: u64 = int.widen(sym.other)
-                out
-                    .guard = int.wrapping_add(
-                    out.guard,
-                    sym.name_offset
-                        ^ sym.binding
-                        ^ sym.kind
-                        ^ other
-                        ^ sym.section_index
-                        ^ sym.value
-                        ^ sym.size,
-                )
-                if check {
-                    list.put_word_le(mut out.bytes, sym.name_offset)
-                    list.put_word_le(mut out.bytes, sym.binding)
-                    list.put_word_le(mut out.bytes, sym.kind)
-                    list.put_word_le(mut out.bytes, other)
-                    list.put_word_le(mut out.bytes, sym.section_index)
-                    list.put_word_le(mut out.bytes, sym.value)
-                    list.put_word_le(mut out.bytes, sym.size)
+            if owned {
+                let symbols = object.elf.parse_symbols(data, s, sections[s.link], limits)?
+                for sym in symbols {
+                    add_symbol(mut out, object.elf.symbol_view(sym), check)
                 }
+            } else {
+                object.elf.visit_symbols(
+                    data,
+                    s,
+                    sections[s.link],
+                    limits,
+                    mut out,
+                    scoped fn(mut answer: Answer, sym: object.elf.SymbolView) {
+                        add_symbol(mut answer, sym, check)
+                    },
+                )?
             }
         }
         if mode != Full {
             continue
         }
-        if s.kind == elf.SHT_RELA {
-            let relocs = elf.parse_relocations(data, s, limits)?
+        if s.kind == object.elf.SHT_RELA {
+            let relocs = object.elf.parse_relocations(data, s, limits)?
             for r in relocs {
                 let Some(signed) = r.addend else {
                     return Error(CorruptHeader)
@@ -170,8 +199,8 @@ fn parse(data: Bytes, mode: Mode, check: bool) -> Result[Answer, object.Error] {
                 }
             }
         }
-        if s.kind == elf.SHT_DYNAMIC {
-            let entries = elf.parse_dynamic(data, s, limits)?
+        if s.kind == object.elf.SHT_DYNAMIC {
+            let entries = object.elf.parse_dynamic(data, s, limits)?
             for e in entries {
                 out.guard = int.wrapping_add(out.guard, e.tag ^ e.value)
                 if check {
@@ -185,7 +214,7 @@ fn parse(data: Bytes, mode: Mode, check: bool) -> Result[Answer, object.Error] {
         }
     }
     if mode == Full {
-        match elf.build_id(data, limits)? {
+        match object.elf.build_id(data, limits)? {
             Some(id) => blob(mut out, id, check),
             None => blob(mut out, b"", check),
         }
@@ -217,13 +246,25 @@ fn answers(d: Dir, out: Stdout) -> Result[(), Exit] {
         let mut file = string.from("elf-")
         string.push_radix(mut file, i, 10, 2, '0')
         if i >= VALID {
-            if result.is_ok(parse(data, Full, true)) {
+            let Error(refusal) = parse(data, Full, true, false) else {
+                return Error(Exit(status: 4))
+            }
+            let Error(other) = parse(data, Full, true, true) else {
+                return Error(Exit(status: 4))
+            }
+            if refusal != other {
                 return Error(Exit(status: 4))
             }
             string.push(mut lines, "\(file) rejected\n")
         } else {
             for (name, mode) in modes {
-                let answer = parse(data, mode, true) ?=> |_| Exit(status: 4)
+                let answer = parse(data, mode, true, false) ?=> |_| Exit(status: 4)
+                if mode == WithSymbols || mode == Full {
+                    let retained = parse(data, mode, true, true) ?=> |_| Exit(status: 4)
+                    if answer.guard != retained.guard || answer.bytes != retained.bytes {
+                        return Error(Exit(status: 4))
+                    }
+                }
                 let digest = std.sha256.hex(answer.bytes)
                 string.push(mut lines, "\(file) \(name) \(digest) \(answer.guard)\n")
             }
@@ -247,6 +288,7 @@ pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] {
     if iters == 0 {
         return Error(Exit(status: 2))
     }
+    let owned = word(argv, 3) == "owned"
     let dir = counted(d, argv, 2)
     let mut inputs: List[Bytes] = list.with_capacity(VALID)
     for i in 0u64 .. VALID {
@@ -257,7 +299,7 @@ pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] {
     let start = host.mono_ns(clock)
     for _ in 0u64 .. iters {
         for data in inputs {
-            let answer = parse(data, mode, false) ?=> |_| Exit(status: 4)
+            let answer = parse(data, mode, false, owned) ?=> |_| Exit(status: 4)
             guard = int.wrapping_add(guard, answer.guard)
         }
     }

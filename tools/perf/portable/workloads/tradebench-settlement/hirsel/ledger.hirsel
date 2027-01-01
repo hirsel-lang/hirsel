@@ -1,0 +1,206 @@
+const ACCOUNTS: u64 = 4096
+
+const FEE: u64 = 4095
+
+const BATCH: u64 = 65536
+
+const OFFSET: u64 = 14695981039346656037
+
+const PRIME: u64 = 1099511628211
+
+const BUY_STRIDE: u64 = 2654435761
+
+const SELL_STRIDE: u64 = 2246822519
+
+const AMOUNT_STRIDE: u64 = 1103515245
+
+const AMOUNT_PERIOD: u64 = 1000000 << 16
+
+const USER_PERIOD: u64 = FEE << 16
+
+type Ledger {
+    balances: Inline[i64, 4096],
+    pending: Inline[i64, 4096],
+    postings: u64,
+    netted: u64,
+    accepted: u64,
+    duplicates: u64,
+    insufficient: u64,
+    self_count: u64,
+}
+
+fn empty(with_fees: bool) -> Ledger {
+    let initial = if with_fees {
+        1000000i64
+    } else {
+        1000000000000i64
+    }
+    Ledger(
+        balances: [initial; 4096],
+        pending: [0; 4096],
+        postings: 0,
+        netted: 0,
+        accepted: 0,
+        duplicates: 0,
+        insufficient: 0,
+        self_count: 0,
+    )
+}
+
+fn rejected(l: Ledger) -> u64 {
+    l.duplicates + l.insufficient + l.self_count
+}
+
+fn checksum(l: Ledger) -> u64 {
+    let mut h = OFFSET
+    for a in 0u64 .. ACCOUNTS {
+        h = int.wrapping_mul(h ^ int.truncate::[i64, u64](l.balances[a]), PRIME)
+    }
+    h
+}
+
+fn flush(mut l: Ledger) {
+    let mut netted = 0u64
+    let mut postings = 0u64
+    for a in 0u64 .. ACCOUNTS {
+        let delta = l.pending[a]
+        if delta != 0 {
+            l.balances[a] += delta
+            let credit = if delta > 0 {
+                delta
+            } else {
+                0
+            }
+            netted += int.narrow::[i64, u64](credit)
+            postings += 1
+            l.pending[a] = 0
+        }
+    }
+    l.postings += postings
+    l.netted += netted
+}
+
+fn seed(i: u64, step: u64, add: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(i, step), add)
+}
+
+/// Keeping the low 16 bits lets the next stride carry into the output.
+fn step(mut state: u64, stride: u64, period: u64) -> u64 {
+    let value = state >> 16
+    let sum = int.wrapping_add(state, stride)
+    state = if sum >= period {
+        int.wrapping_sub(sum, period)
+    } else {
+        sum
+    }
+    value
+}
+
+fn next(mut state: u64, stride: u64) -> u64 {
+    let value = state >> 16
+    state = int.wrapping_add(state, stride)
+    value
+}
+
+fn settle(mut l: Ledger, first: u64, end: u64) {
+    let mut buy_state = seed(first, BUY_STRIDE % (ACCOUNTS << 16), 17)
+    let mut sell_state = seed(first, SELL_STRIDE % (ACCOUNTS << 16), 37)
+    let mut amount_state = seed(first, AMOUNT_STRIDE, 12345) % AMOUNT_PERIOD
+    for _ in first .. end {
+        let buy = next(mut buy_state, BUY_STRIDE % (ACCOUNTS << 16))
+        let sell = next(mut sell_state, SELL_STRIDE % (ACCOUNTS << 16))
+        let raw = step(mut amount_state, AMOUNT_STRIDE, AMOUNT_PERIOD)
+        let buyer = buy % ACCOUNTS
+        let mut seller = sell % ACCOUNTS
+        if buyer == seller {
+            seller = (seller + 1) % ACCOUNTS
+        }
+        let value = int.narrow::[u64, i64](1 + raw)
+        l.pending[buyer] -= value
+        l.pending[seller] += value
+    }
+}
+
+fn settle2(mut l: Ledger, mut seen: Bytes, first: u64, end: u64) {
+    let mut buy_state = seed(first, BUY_STRIDE, 17) % USER_PERIOD
+    let mut sell_state = seed(first, SELL_STRIDE, 37) % USER_PERIOD
+    let mut amount_state = seed(first, AMOUNT_STRIDE, 12345) % AMOUNT_PERIOD
+    let mut duplicate_at = int.wrapping_add(first, 22 - first % 23)
+    for i in first .. end {
+        let buyer = step(mut buy_state, BUY_STRIDE % USER_PERIOD, USER_PERIOD)
+        let seller = step(mut sell_state, SELL_STRIDE % USER_PERIOD, USER_PERIOD)
+        let raw = step(mut amount_state, AMOUNT_STRIDE, AMOUNT_PERIOD)
+        let id = if i == duplicate_at {
+            duplicate_at = int.wrapping_add(duplicate_at, 23)
+            i - 1
+        } else {
+            i
+        }
+        if seen[id] != 0 {
+            l.duplicates += 1
+            continue
+        }
+        seen[id] = 1
+        let value = int.narrow::[u64, i64](1 + raw)
+        if buyer == seller {
+            l.self_count += 1
+            continue
+        }
+        let fee = value / 1000
+        let total = value + fee
+        if l.balances[buyer] + l.pending[buyer] < total {
+            l.insufficient += 1
+            continue
+        }
+        l.pending[buyer] -= total
+        l.pending[seller] += value
+        l.pending[FEE] += fee
+        l.accepted += 1
+    }
+}
+
+/// Reduction by the output period commutes with addition until the original
+/// u64 generator wraps. Restart at that index without flushing the ledger.
+fn before_wrap(first: u64, end: u64, stride: u64, add: u64) -> u64 {
+    let count = (~seed(first, stride, add)) / stride + 1
+    if count < end - first {
+        first + count
+    } else {
+        end
+    }
+}
+
+fn batch(mut l: Ledger, mut seen: Bytes, start: u64, end: u64, with_fees: bool) {
+    let mut first = start
+    while first < end {
+        let until = before_wrap(first, end, AMOUNT_STRIDE, 12345)
+        if with_fees {
+            let buy = before_wrap(first, until, BUY_STRIDE, 17)
+            let sell = before_wrap(first, buy, SELL_STRIDE, 37)
+            settle2(mut l, mut seen, first, sell)
+            first = sell
+        } else {
+            settle(mut l, first, until)
+            first = until
+        }
+    }
+    flush(mut l)
+}
+
+fn run(mut l: Ledger, n: u64, with_fees: bool) {
+    let mut seen: Bytes = if with_fees {
+        list.filled(n, 0u8)
+    } else {
+        list.new()
+    }
+    let mut first = 0u64
+    while first < n {
+        let end = if n - first < BATCH {
+            n
+        } else {
+            first + BATCH
+        }
+        batch(mut l, mut seen, first, end, with_fees)
+        first = end
+    }
+}

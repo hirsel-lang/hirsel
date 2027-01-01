@@ -1,3 +1,5 @@
+// Adapted from mazshakibaii/modern-systems-benchmark, tradebench/cpp/tradebench_atomic.cpp.
+// Copyright (c) 2026 mazshakibaii. MIT license in LICENSE.
 #include <cinttypes>
 #include <cerrno>
 #include <cstdint>

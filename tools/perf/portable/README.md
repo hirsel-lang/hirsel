@@ -246,6 +246,9 @@ same logical visit count as a runtime-bound loop.
 | [`sqlite-engine-read`](workloads/sqlite-engine-read/README.md) | Read-only SQLite queries against SQLite 3.54.1 with separate timings for fresh and reused statements over 100,000 rows |
 | [`clickbench`](workloads/clickbench/README.md) | All 43 ClickBench queries over the same generated Parquet file with `hirsel.ai/hits_bench` and DuckDB on one thread |
 | [`orderbook`](workloads/orderbook/README.md) | Matching ten million orders by price and time, as a stream and one at a time, against C++ |
+| [`tradebench-atomic`](workloads/tradebench-atomic/README.md) | One million messages through the fixed-layout matching engine, settlement ledger and book hashes against upstream C++ |
+| [`tradebench-parse`](workloads/tradebench-parse/README.md) | Generate and validate one million 24-byte gateway messages including damaged fields and checksums against C++ |
+| [`tradebench-settlement`](workloads/tradebench-settlement/README.md) | Settle five million transfers in batches, with a second row for fees, duplicate IDs and rejected debits, against C++ |
 | [`fft-f64`](workloads/fft-f64/README.md) | Planned complex and real Fourier transforms with RustFFT and realfft |
 | [`dense-linalg-f64`](workloads/dense-linalg-f64/README.md) | Dense f64 products, factorizations and solves with faer |
 | [`http-router-match`](workloads/http-router-match/README.md) | Build HTTP route tables and dispatch method and path pairs with decoded captures against matchit 0.9.2. |
