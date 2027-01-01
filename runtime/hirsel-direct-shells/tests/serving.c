@@ -613,7 +613,19 @@ int main(void) {
     launch(kept, "4", IMAGE, plain, 0);
     assert(released == 1 && dropped == 1);
     outcome = 5;
-    launch(kept, "4", IMAGE, plain, 101);
+    {
+        int ends[2];
+        assert(!pipe(ends));
+        int read_end = fcntl(ends[0], F_DUPFD, 30), stream = fcntl(2, F_DUPFD, 30);
+        assert(read_end >= 0 && stream >= 0 && dup2(ends[1], 2) == 2);
+        close(ends[0]), close(ends[1]);
+        launch(kept, "4", IMAGE, plain, 101);
+        assert(dup2(stream, 2) == 2 && !close(stream));
+        char got[128] = {0};
+        const char *expect = "run failed: status 5 (no recorded cause)\n";
+        assert(read(read_end, got, sizeof got) == (ssize_t)strlen(expect) && !strcmp(got, expect));
+        close(read_end);
+    }
     assert(released == 1 && dropped == 1);
     outcome = 0;
     fail_transfer = true;
@@ -669,6 +681,25 @@ int main(void) {
     assert(recv(peer, sent, sizeof sent, MSG_WAITALL) == sizeof sent);
     assert(!memcmp(sent, want, sizeof want) && read(peer, sent, 1) == 0);
     close(peer);
+
+    // Denied or closed startup seed handshake must refuse start (103), never fault (101).
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, places));
+    kept = fcntl(places[0], F_DUPFD, 30);
+    peer = fcntl(places[1], F_DUPFD, 30);
+    close(places[0]), close(places[1]);
+    snprintf(text, sizeof text, "%d:7", kept);
+    assert(!setenv("HIRSEL_PLACES", text, 1));
+    unsigned char denied[18] = {10, [8]=130, [9]=1, [17]=4};
+    assert(write(peer, denied, sizeof denied) == sizeof denied);
+    launch(leaf, "4", IMAGE, plain, 103);
+    close(peer);
+
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, places));
+    kept = fcntl(places[0], F_DUPFD, 30);
+    close(places[0]), close(places[1]);
+    snprintf(text, sizeof text, "%d:7", kept);
+    assert(!setenv("HIRSEL_PLACES", text, 1));
+    launch(leaf, "4", IMAGE, plain, 103);
 
     launch(serve, "5", IMAGE, plain, 103);
     launch(serve, "4", NULL, plain, 103);

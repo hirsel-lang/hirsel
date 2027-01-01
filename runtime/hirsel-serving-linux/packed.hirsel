@@ -399,6 +399,131 @@ const quarantine_key: Inline[u64, 3] = [0x616c702e74736f68, 0x726175712e736563, 
 // "quarantine-" followed by the lowercase image digest, in the host state directory.
 const quarantine_prefix: Inline[u64, 2] = [0x69746e6172617571, 0x2d656e]
 
+// "host-run: quarantined image "
+const quarantined_image: Inline[
+    u64,
+    4,
+] = [0x6e75722d74736f68, 0x6e6172617571203a, 0x6d692064656e6974, 0x20656761]
+
+// "host-run: packed image "
+const packed_image_fail: Inline[u64, 3] = [0x6e75722d74736f68, 0x64656b636170203a, 0x206567616d6920]
+
+// "host-run: packed worker"
+const packed_worker_fail: Inline[u64, 3] = [0x6e75722d74736f68, 0x64656b636170203a, 0x72656b726f7720]
+
+// " after op "
+const after_op: Inline[u64, 2] = [0x6f20726574666120, 0x2070]
+
+// " op "
+const for_op: Inline[u64, 1] = [0x20706f20]
+
+// " after worker"
+const after_worker: Inline[u64, 2] = [0x7720726574666120, 0x72656b726f]
+
+// " worker"
+const for_worker: Inline[u64, 1] = [0x72656b726f7720]
+
+@private_kernel
+fn copy_text(dst: u64, src: u64) -> u64 noalloc {
+    let n = length(src)
+    rt.copy(dst, src, n)
+    dst + n
+}
+
+@private_kernel
+fn format_u64(dst: u64, value: u64) -> u64 noalloc {
+    let digits_buf = rt.stack_alloc(24, 8)
+    let mut x = value
+    let mut i = 0
+    while x != 0 || i == 0 {
+        let q = x / 10
+        rt.store8(digits_buf + i, 48 + (x - q * 10))
+        x = q
+        i = i + 1
+    }
+    let mut p = dst
+    while i != 0 {
+        i = i - 1
+        rt.store8(p, rt.load8(digits_buf + i))
+        p = p + 1
+    }
+    p
+}
+
+@private_kernel
+fn quarantine_enabled(s: u64) -> bool noalloc {
+    serving_number(s, rt.global(quarantine_key), 1) != 0
+}
+
+@private_kernel
+fn tell_packed_slot_fault(image: u64, op: u64, status: u64, quarantined: bool) noalloc {
+    let line = rt.stack_alloc(192, 8)
+    let mut end = copy_text(
+        line,
+        if quarantined {
+            rt.global(quarantined_image)
+        } else {
+            rt.global(packed_image_fail)
+        },
+    )
+    hex_text(end, image, 32)
+    end = end + 64
+    end = copy_text(
+        end,
+        if quarantined {
+            rt.global(after_op)
+        } else {
+            rt.global(for_op)
+        },
+    )
+    end = format_u64(end, op)
+    end = copy_text(end, rt.global(with_status))
+    end = format_u64(end, status)
+    rt.store8(end, 10)
+    end = end + 1
+    let written = os_write(2, line, end - line)
+}
+
+@private_kernel
+fn tell_packed_worker_fault(image: u64, reason: u64, status: u64, quarantined: bool) noalloc {
+    let line = rt.stack_alloc(192, 8)
+    let mut end = line
+    if image != 0 {
+        end = copy_text(
+            end,
+            if quarantined {
+                rt.global(quarantined_image)
+            } else {
+                rt.global(packed_image_fail)
+            },
+        )
+        hex_text(end, image, 32)
+        end = end + 64
+        end = copy_text(
+            end,
+            if quarantined {
+                rt.global(after_worker)
+            } else {
+                rt.global(for_worker)
+            },
+        )
+    } else {
+        end = copy_text(end, rt.global(packed_worker_fail))
+    }
+    end = copy_text(
+        end,
+        if reason == 0 {
+            rt.global(with_status)
+        } else {
+            rt.global(by_signal)
+        },
+    )
+    end = format_u64(end, status)
+    rt.store8(end, 10)
+    end = end + 1
+    let written = os_write(2, line, end - line)
+}
+
 @private_kernel
 fn quarantine_name(path: u64, image: u64) noalloc {
     let n = length(rt.global(quarantine_prefix))
@@ -458,7 +583,13 @@ fn quarantine_worker_fault(s: u64, first: u64, exit: u64) -> bool noalloc {
         while next != 0 && equal(next + rt.offset_of(PackedSlot, image), image, 32) {
             next = rt.borrow(PackedSlot, next).next
         }
-        ok = next != 0 || quarantine_image(s, image)
+        if next == 0 {
+            let quarantined = quarantine_enabled(s)
+            ok = quarantine_image(s, image)
+            tell_packed_worker_fault(image, reason, status, quarantined && ok)
+        } else {
+            tell_packed_worker_fault(0, reason, status, false)
+        }
     }
     ok
 }
@@ -532,7 +663,10 @@ fn pool_event(s: u64, node: u64) -> bool noalloc {
         let mut ok = slot != 0
         if ok {
             if rt.borrow(PackedExit, data).reason == 0 && (status == 101 || status == 102) {
-                ok = quarantine_image(s, slot + rt.offset_of(PackedSlot, image))
+                let image = slot + rt.offset_of(PackedSlot, image)
+                let quarantined = quarantine_enabled(s)
+                ok = quarantine_image(s, image)
+                tell_packed_slot_fault(image, op, status, quarantined && ok)
             }
             drop_slot(link)
             if rt.borrow(PackedPool, pool).slots == 0 {
