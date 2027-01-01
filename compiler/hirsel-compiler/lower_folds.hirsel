@@ -186,6 +186,7 @@ fn fold_access(
     if let Ok(stream) = lane_stream_at(b, s, u, c, g, at) {
         return Some(stream)
     }
+    if at.width == 8 { return fold_word_field(b, s, u, c, g, at) }
     let stream = width_access(b, s, u, c, g, at)?
     if !fold_high_half(stream) {
         return None
@@ -194,7 +195,7 @@ fn fold_access(
 }
 
 fn fold_load(mut tree: FoldTree, src: LaneStream, signed: bool) -> Option[u64] {
-    if src.step == 1 && src.offset == 0 {
+    if src.step == 1 && src.offset == 0 || src.width == 8 && src.step > 1 {
         return Some(fold_node(mut tree, fold_kind(src.width, signed), FoldLoad(src)))
     }
     if !fold_high_half(src) {
@@ -737,8 +738,15 @@ fn fold_condition(
     mut tree: FoldTree,
 ) -> Option[u64] {
     let (test, ty, l, r, float) = lane_comparison(b, s, u, v)?
-    let x = fold_expr(b, s, u, c, g, l, ty, depth, mut tree)?
-    let y = fold_expr(b, s, u, c, g, r, ty, depth, mut tree)?
+    let (x, y) = if float && ty == ir.I64 {
+        let x = folded_float_argument(b, s, u, c, g, l, depth, mut tree)?
+        let y = folded_float_argument(b, s, u, c, g, r, depth, mut tree)?
+        (x, y)
+    } else {
+        let x = fold_expr(b, s, u, c, g, l, ty, depth, mut tree)?
+        let y = fold_expr(b, s, u, c, g, r, ty, depth, mut tree)?
+        (x, y)
+    }
     let mask = fold_node(mut tree, ty, FoldCompare(test, float, x, y))
     if taken {
         return Some(mask)
@@ -2042,7 +2050,11 @@ fn fold_body(
     }
     for pos in 0u64 .. list.len(g.params) {
         let v = ir.value_name(ir.param(b, q.head, pos))
-        if pos == c.at || g.moved[v] != PR_NONE || rises_with(g, v) != None {
+        let mut rising = false
+        for word in g.rising {
+            if word.word == v { rising = true }
+        }
+        if pos == c.at || g.moved[v] != PR_NONE || rising {
             continue
         }
         let mut arm = branch
@@ -2524,10 +2536,14 @@ fn fold_values(
             continue
         }
         let mut src = PR_NONE
-        if let FoldLoad(_) = node.atom {
-            let stride = front_constant(mut w, mut g, width)
-            let offset = front_word(mut w, mut g, ir.Mul, k, stride)
-            src = front_word(mut w, mut g, ir.Add, bases[j], offset)
+        if let FoldLoad(stream) = node.atom {
+            if stream.width == 8 && stream.step > 1 {
+                src = map_pointer(mut w, mut g, bases[j], k, stream)
+            } else {
+                let stride = front_constant(mut w, mut g, width)
+                let offset = front_word(mut w, mut g, ir.Mul, k, stride)
+                src = front_word(mut w, mut g, ir.Add, bases[j], offset)
+            }
         }
         let mut values: List[LanePair] = []
         for i in 0u64 .. (plan.turns * width + 15) / 16 {
@@ -2535,6 +2551,9 @@ fn fold_values(
                 FoldLoad(_) if plan.turns * width == 8 => {
                     let word = search_word(mut w, mut g, src)
                     lane_splat(mut w, mut g, word)
+                }
+                FoldLoad(stream) if stream.width == 8 && stream.step > 1 => {
+                    map_gather(mut w, mut g, src, stream, width, i)
                 }
                 FoldLoad(_) => {
                     let x = lane_pair(mut w)
@@ -2549,6 +2568,7 @@ fn fold_values(
                     r,
                 ) => lane_apply(mut w, mut g, math, width, data[l][i], data[r][i]),
                 FoldReverse(l) => lane_reverse_bits(mut w, mut g, data[l][i], width),
+                FoldUnary(op, l) if op == machine.FFromU64 => unsigned_doubles(mut w, mut g, data[l][i]),
                 FoldUnary(op, l) => map_transform(mut w, mut g, op, width, data[l][i], false),
                 FoldShift(
                     l,
@@ -3725,10 +3745,20 @@ fn fold_prefix(
         if used[j] || output != PR_NONE {
             if let FoldLoad(src) = node.atom {
                 let stride = front_constant(mut w, mut g, width)
-                let load = if src.step == 2 {
+                let mut load = if src.step == 2 && src.width != 8 {
                     unit_stream(src.base, PR_NONE, width)
                 } else {
                     src
+                }
+                if src.width == 8 && src.step > 1 {
+                    for row in g.rising {
+                        if row.word == src.base {
+                            let span = front_constant(mut w, mut g, row.step)
+                            let delta = front_word(mut w, mut g, ir.Mul, count, span)
+                            let start = ir.value_name(g.params[row.at])
+                            load.base = front_word(mut w, mut g, ir.Sub, start, delta)
+                        }
+                    }
                 }
                 base = lane_base(b, s, u, load, stride, c.at, mut g, mut w)
             } else if let FoldWord(v) = node.atom {

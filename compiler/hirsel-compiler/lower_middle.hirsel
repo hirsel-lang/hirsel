@@ -1872,3 +1872,130 @@ fn count_remaining(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     take owned
 }
+
+fn invariant_conversion(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    k: u64,
+    word: ir.ValueId,
+    address: ir.AddressId,
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    if b.task_base != 0 || !list.is_empty(u.stores) || c.lead != 1 || c.wraps
+        || g.moved[ir.value_name(word)] != PR_NONE {
+        return
+    }
+    let ir.Call(call: id) = b.insts[k] else { return }
+    let call = b.calls[int.widen(id.id)]
+    if call.fail != None || call.args.len != 1 || call.results.len != 1
+        || pr_pure_call(b, k, call) == PR_NONE || machine.inline_float(b, k) == None
+        || pk_arg(b, call, 0) != ir.value_name(word) {
+        return
+    }
+    let Some(at) = held_at(b, s, address) else { return }
+    if at.root >= SLOT_ROOTS || at.index != PR_NONE || at.width != 8 || at.packed
+        || at.offset % 8 != 0 || at.offset > LOOP_REACH || !steady(b, s, u, g, at.root, LOOP_DEPTH) {
+        return
+    }
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if !still_inst(b, s, b.insts[i]) { return }
+            if let ir.Store(..) = b.insts[i] { return }
+        }
+    }
+    test_due(b, s, u, c, false, mut g, mut w)
+    let root = carry(b, s, u, mut g, mut w, at.root)
+    let read = fresh_read(mut w, root, at.offset, mut g.insts)
+    let result = fresh_value(mut w)
+    let inst = pk_call(mut w, call.callee, [value_of(read)], result)
+    ir.push(mut g.insts, inst)
+    g.moved[ir.value_name(word)] = read
+    g.moved[ir.value_name(b.pool[int.widen(call.results.start)])] = ir.value_name(result)
+}
+
+fn fold_word_field(b: ir.Body, s: Sums, u: Turned, c: Counted, g: Front, h: HeldWord)
+    -> Option[LaneStream] {
+    if h.index != PR_NONE || h.root >= SLOT_ROOTS || h.width != 8 || h.offset % 8 != 0
+        || h.packed || h.signed {
+        return None
+    }
+    for row in g.rising {
+        if row.word == h.root && row.step >= 16 && row.step <= 128
+            && row.step % 8 == 0 && h.offset < row.step {
+            let mut stream = unit_stream(h.root, PR_NONE, 8)
+            stream.step = row.step / 8
+            stream.offset = rw_si(h.offset / 8)
+            return Some(stream)
+        }
+    }
+    let ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: base, right: index, ..) =
+        lane_def(b, u, h.root)? else { return None }
+    let ir.Binary(op: ir.Mul, ty: ir.I64 | ir.U64, left: v, right: size, ..) =
+        lane_def(b, u, ir.value_name(index))? else { return None }
+    let scale = ir.value_name(size)
+    let by = s.offset[scale]
+    if ir.value_name(v) != c.count || s.root[scale] != PR_NONE || by < 16 || by > 128
+        || by % 8 != 0 || h.offset >= by || !steady(b, s, u, g, ir.value_name(base), LOOP_DEPTH) {
+        return None
+    }
+    let mut stream = unit_stream(ir.value_name(base), PR_NONE, 8)
+    stream.step = by / 8
+    stream.offset = rw_si(h.offset / 8)
+    Some(stream)
+}
+
+fn folded_float_argument(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    v: u64,
+    depth: u64,
+    mut tree: FoldTree,
+) -> Option[u64] {
+    if depth == 0 { return None }
+    if steady(b, s, u, g, v, LOOP_DEPTH) {
+        return Some(fold_node(mut tree, ir.U64, FoldWord(v)))
+    }
+    let ins = lane_def(b, u, v)?
+    if let ir.Binary(op: ir.BitAnd, left: x, right: y, ty: ir.I64 | ir.U64, fail: None, ..) =
+        ins && word_is(words_of(s), ir.value_name(y), 0x7fffffffffffffff) {
+        let a = folded_float_argument(b, s, u, c, g, ir.value_name(x), depth - 1, mut tree)?
+        let mask = fold_node(mut tree, ir.U64, FoldBits(0x7fffffffffffffff))
+        return Some(fold_node(mut tree, ir.U64, FoldOp(ir.BitAnd, a, mask)))
+    }
+    if let ir.Call(call: id) = ins {
+        let row = b.calls[int.widen(id.id)]
+        if let Some((op, true)) = machine.inline_float(b, def_in(u, v)) && row.fail == None {
+            if op == machine.FFromU64 {
+                let x = fold_expr(b, s, u, c, g, pk_arg(b, row, 0), ir.U64, depth - 1, mut tree)?
+                return Some(fold_node(mut tree, ir.U64, FoldUnary(op, x)))
+            }
+            if op == machine.FAdd || op == machine.FSub || op == machine.FMul || op == machine.FDiv {
+                let x = folded_float_argument(b, s, u, c, g, pk_arg(b, row, 0), depth - 1, mut tree)?
+                let y = folded_float_argument(b, s, u, c, g, pk_arg(b, row, 1), depth - 1, mut tree)?
+                let math = FloatMap(op: op, reverse: false)
+                return Some(fold_node(mut tree, ir.U64, FoldLimit(math, x, y)))
+            }
+        }
+    }
+    fold_expr(b, s, u, c, g, v, ir.I64, depth, mut tree)
+}
+
+fn unsigned_doubles(mut w: ir.Body, mut g: Front, x: LanePair) -> LanePair {
+    let mask = fold_splat(mut w, mut g, 0xffffffff, 8)
+    let low = lane_binary(mut w, mut g, "and", x, mask)
+    let high = width_shifted(mut w, mut g, "shr_i64", x, 32)
+    let low_exp = fold_splat(mut w, mut g, 0x4330000000000000, 8)
+    let high_exp = fold_splat(mut w, mut g, 0x4530000000000000, 8)
+    let offset = fold_splat(mut w, mut g, 0x4530000000100000, 8)
+    let a = lane_binary(mut w, mut g, "or", low, low_exp)
+    let d = lane_binary(mut w, mut g, "or", high, high_exp)
+    let y = lane_binary(mut w, mut g, "sub_f64", d, offset)
+    lane_binary(mut w, mut g, "add_f64", y, a)
+}
