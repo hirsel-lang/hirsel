@@ -2042,6 +2042,13 @@ padding or terminators.
 * A standalone Linux process (mask bit 58) sets the plan's `reusable` flag and
   may supply an idle stream and token. The loader clears the flag for a helper
   named by path. Hosts embedding a run and Darwin launches always use fresh sessions.
+  When supplying an idle session the shell can lend a request buffer immediately
+  after the plan. On input, `body` and `length` describe the whole buffer including
+  the 30-byte header. The buffer stays live through `finish`. The loader uses it
+  only if the checked policy and caller data bound the entire request, the helper
+  is embedded and neither a file pin nor installation needs separate scratch.
+  Otherwise it maps the ordinary request arena. Both paths verify the policy
+  and reopen the cwd on each launch.
 * The runtime calls `finish(plan)` after the handshake, including failure, to
   release the body and cwd. Each live Proc owns its session exclusively. Once
   the exit is observed and the release is fully sent, the run may retain the

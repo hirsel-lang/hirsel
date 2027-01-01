@@ -105,7 +105,12 @@ fn loader_start(
                     0
                 }
             )
-        spec.length = loader_encode(spec.body, selection, fields)
+        let size = loader_encode(spec.body, selection, fields)
+        if size == 0 && loader_inline(plan) {
+            // The encoder can reject an argument after writing a partial request.
+            rt.wipe(spec.body, spec.length)
+        }
+        spec.length = size
         if spec.length != 0 {
             code = 0
         }
@@ -201,6 +206,52 @@ fn loader_parse_binding_header(base: u64, len: u64, out: u64) -> bool noalloc {
     ok
 }
 
+// The compiler's embedded policy already contains the length-prefixed image,
+// interpreter, argv0 and fixed environment. A fixed pair shrinks from two
+// length prefixes to one and '='. Allow 32 pin bytes, both u64 counts,
+// and the full two-prefix representation of each caller environment pair.
+@private_kernel
+fn loader_fits(fields: u64, policy: u64, room: u64) -> bool noalloc {
+    let mut ok = room >= 48 && policy <= room - 48
+    let mut left = 0
+    if ok {
+        left = room - 48 - policy
+    }
+    // Field 1 holds one span per argument and field 2 two spans per pair.
+    // The outer counts passed loader_fields' u32 bound.
+    let mut field = 1
+    while ok && field <= 2 {
+        let span = rt.load64(fields + field * 8)
+        let count = rt.load64(span + 8) * field
+        ok = count <= left / 4
+        let mut i = 0
+        while ok && i < count {
+            let n = rt.load64(rt.load64(span) + i * 24 + 8)
+            ok = left >= 4 && n <= left - 4
+            if ok {
+                left = left - 4 - n
+            }
+            i = i + 1
+        }
+        field = field + 1
+    }
+    ok
+}
+
+@private_kernel
+fn loader_inline(plan: u64) -> bool noalloc {
+    plan != 0
+        && rt.borrow(LoaderPlan, plan).reusable
+        && rt.borrow(LoaderPlan, plan).token != 0
+        && rt.borrow(LoaderPlan, plan).body == plan + bytes[LoaderPlan] + loader_head()
+}
+
+// Internal result only. No file or descriptor has been opened on this path.
+@private_kernel
+fn loader_needs_mapping() -> u64 noalloc {
+    0 - 2
+}
+
 // request is FILE NAME[,NAME]. The base view contains the host or install
 // marker, source pin and helper path or bytes, then the exact policy_encoding
 // bytes emitted by the compiler, including the optional install suffix.
@@ -217,7 +268,14 @@ fn loader_binding(binding: u64, fields: u64, mask: u64, plan: u64, scratch: u64)
     s.terminal = mask & 8
     s.root = scratch + 16384
     s.image_path = scratch + 20480
-    let path = scratch + 24576
+    let mut path = scratch + 24576
+    let compact = loader_inline(plan)
+    if compact {
+        // Host image bytes are encoded before the cwd is opened, so all
+        // three paths can use the same buffer in succession.
+        s.image_path = scratch
+        path = scratch
+    }
     let mut helper = scratch + 28672
     let mut split = size
     while split != 0 && rt.load8(req + split - 1) != 32 {
@@ -233,7 +291,10 @@ fn loader_binding(binding: u64, fields: u64, mask: u64, plan: u64, scratch: u64)
         let hdr = rt.borrow(BindingHeader, header_buf)
         let limit = hdr.policy_data + hdr.policy_len
         let mut dir = 0
-        if hdr.installed || (!hdr.embedded && rt.load8(hdr.helper_ptr) != 47) {
+        if compact && (!hdr.embedded || hdr.installed) {
+            ok = false
+            code = loader_needs_mapping()
+        } else if hdr.installed || (!hdr.embedded && rt.load8(hdr.helper_ptr) != 47) {
             dir = loader_parent(s.root, loader_executable(s.root))
             ok = dir != 0 && rt.load8(s.root) == 47
         }
@@ -265,7 +326,15 @@ fn loader_binding(binding: u64, fields: u64, mask: u64, plan: u64, scratch: u64)
             && loader_policy_hash(hdr.policy_data, hdr.policy_len, binding + 32) {
             let r = rt.stack_alloc(bytes[LoaderReader], 8)
             loader_reader(r, hdr.policy_data + 21, hdr.policy_len - 21)
-            if loader_profiles(r, req + split, req + size, fields, selection)
+            let selected = loader_profiles(r, req + split, req + size, fields, selection)
+            if selected
+                && compact
+                && (
+                    s.pinned
+                        || !loader_fits(fields, hdr.policy_len, rt.borrow(LoaderPlan, plan).length)
+                ) {
+                code = loader_needs_mapping()
+            } else if selected
                 && (
                     !s.pinned
                         || loader_check_file(path, hdr.source_pin, 0, hdr.installed, scratch) == 0
@@ -320,14 +389,18 @@ fn loader_clean_plan(plan: u64) noalloc {
     let p = rt.borrow_mut(LoaderPlan, plan)
     loader_close(p.cwd)
     let base = p.body - loader_head()
-    let staged = base + 8388608 + loader_staged()
-    if rt.load8(staged + rt.offset_of(StagedHelper, path)) != 0 {
-        loader_unlink(staged)
+    if loader_inline(plan) {
+        rt.wipe(base, loader_head() + p.length)
+    } else {
+        let staged = base + 8388608 + loader_staged()
+        if rt.load8(staged + rt.offset_of(StagedHelper, path)) != 0 {
+            loader_unlink(staged)
+        }
+        if p.length != 0 {
+            rt.wipe(p.body, p.length)
+        }
+        let released = c.hirsel_core_host_munmap(base, loader_pages())
     }
-    if p.length != 0 {
-        rt.wipe(p.body, p.length)
-    }
-    let released = c.hirsel_core_host_munmap(base, loader_pages())
     p.body = 0
     p.length = 0
     p.cwd = 0 - 1
@@ -349,6 +422,19 @@ fn loader_fields(fields: u64) -> bool noalloc {
     ok
 }
 
+// Only this call needs a path buffer on the stack. A relative cwd can
+// contain caller data. The other paths come from the linked policy.
+@private_kernel
+fn loader_try_inline(binding: u64, fields: u64, mask: u64, plan: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    let code = loader_binding(binding, fields, mask, plan, path)
+    let n = rt.load64(rt.load64(fields + 32) + 8)
+    if n != 0 && n < 4096 {
+        rt.wipe(path, n)
+    }
+    code
+}
+
 // Without fields there is no launch. The call checks the images in the record that follows the
 // binding, as startup needs, and gives the result of `loader_approve`.
 @private_kernel
@@ -362,16 +448,29 @@ pub fn hirsel_core_loader_prepare(binding: u64, fields: u64, mask: u64, plan: u6
         && rt.load64(binding) != 0
         && rt.load64(binding + 16) != 0
         && loader_fields(fields) {
-        let base = c.hirsel_core_host_mmap(0, loader_pages(), 3, loader_anon(), 0 - 1, 0)
-        code = rt.sys_errno(base)
-        if code == 0 {
-            rt.store64(plan + 8, 0 - 1)
-            rt.store64(plan + 16, base + loader_head())
-            rt.store64(plan + 24, 0)
-            code = loader_binding(binding, fields, mask, plan, base + 8388608)
-            if code != 0 {
-                loader_clean_plan(plan)
+        let p = rt.borrow_mut(LoaderPlan, plan)
+        p.cwd = 0 - 1
+        code = loader_needs_mapping()
+        if p.reusable
+            && p.token != 0
+            && p.body == plan + bytes[LoaderPlan]
+            && p.length > loader_head() {
+            p.body = p.body + loader_head()
+            p.length = p.length - loader_head()
+            code = loader_try_inline(binding, fields, mask, plan)
+        }
+        if code == loader_needs_mapping() {
+            p.body = 0
+            p.length = 0
+            let base = c.hirsel_core_host_mmap(0, loader_pages(), 3, loader_anon(), 0 - 1, 0)
+            code = rt.sys_errno(base)
+            if code == 0 {
+                p.body = base + loader_head()
+                code = loader_binding(binding, fields, mask, plan, base + 8388608)
             }
+        }
+        if code != 0 && p.body != 0 {
+            loader_clean_plan(plan)
         }
     }
     code

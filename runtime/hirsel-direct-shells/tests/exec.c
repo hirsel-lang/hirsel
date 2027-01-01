@@ -591,6 +591,23 @@ static uint8_t sessions(Word ctx, Word cfg, Word out) {
     // A checked-out session still needs a fresh grant check. A refusal must
     // retire its private stream without affecting the next pair of launches.
     assert(launch(ctx,14,"denied",7).outcome.error == 1);
+    // Check an embedded NUL late in the caller's environment, both within
+    // the borrowed request frame and beyond it. Each attempt follows a
+    // complete launch so standalone runs have a session ready to reuse.
+    for (unsigned i = 0; i < 2; ++i) {
+        Word prior = ok(launch(ctx,14,"exit",0).outcome);
+        assert(ok(hirsel_core_exec_wait(ctx,prior,0,0,0,0)) == 37);
+        hirsel_core_media_drop(ctx,prior);
+        char data[2048];
+        size_t size = i ? sizeof data : 16;
+        memset(data, 'a', size);
+        data[size-1] = 0;
+        Buffer prog = text("worker"), value = text("exit"), args = {&value,1,1};
+        Buffer pair[] = {text("INPUT"),{data,size,size}}, env = {pair,1,1};
+        Buffer label = text("work"), sub = text("files");
+        Process bad = hirsel_core_exec_spawn(ctx,14,&prog,&args,&env,&label,&sub,0,0,0,0);
+        assert(bad.outcome.error == 1 && !bad.input && !bad.output && !bad.err);
+    }
     p = launch(ctx,14,"echo",3);
     Process other = launch(ctx,14,"echo",3);
     proc = ok(p.outcome);
