@@ -147,6 +147,8 @@ fn main() {
     if op == "oracle" {
         return oracle();
     }
+    // The sample runs below the setup folder containing the corpus and Unicode tables.
+    std::env::set_current_dir(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
     let passes: usize = args[2].parse().unwrap();
     assert!((1..=64).contains(&passes));
     let (rows, bad) = match op {
