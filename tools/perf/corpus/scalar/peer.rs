@@ -16523,6 +16523,136 @@ fn run_element_product(n: u64) -> (u128, u64) {
     (ns, h)
 }
 
+#[inline(never)]
+fn excluding_four(x: u8) -> bool {
+    (x == 0) != (x != 4)
+}
+
+#[inline(never)]
+fn repeat_condition(a: bool, b: bool) -> bool {
+    let v = if a { true } else { b };
+    v || a
+}
+
+#[inline(never)]
+fn self_quotient(x: u32, y: u32) -> u32 {
+    (x / x) ^ y.rotate_left(3)
+}
+
+#[inline(never)]
+fn count_exit(stop: u32) -> u32 {
+    let mut i = 0u32;
+    loop {
+        let next = i.wrapping_add(1);
+        if next == stop {
+            return i;
+        }
+        i = next;
+    }
+}
+
+#[inline(never)]
+fn last_even_index(words: &mut [u32], stop: u64) -> u64 {
+    let mut i = 0u64;
+    loop {
+        words[i as usize] = 0;
+        let next = i.wrapping_add(2);
+        if next >= stop {
+            return i;
+        }
+        i = next;
+    }
+}
+
+#[inline(never)]
+fn stride_clear(words: &mut [u64], stop: u64) {
+    let mut i = 0u64;
+    loop {
+        words[i as usize] = 0;
+        i = i.wrapping_add(2);
+        if i == stop {
+            return;
+        }
+    }
+}
+
+macro_rules! scalar_timing {
+    ($name:ident, $s:ident, $call:expr) => {
+        #[inline(never)]
+        fn $name(n: u64) -> (u128, u64) {
+            let mut $s = 0x9182736455463728u64;
+            let mut h = 0u64;
+            let start = Instant::now();
+            for _ in 0..n {
+                $s = next($s);
+                h = h.rotate_left(9) ^ u64::from($call);
+            }
+            (start.elapsed().as_nanos(), h)
+        }
+    };
+}
+
+scalar_timing!(run_excluding_four, s, excluding_four(((s >> 32) & 7) as u8));
+scalar_timing!(
+    run_repeat_condition,
+    s,
+    repeat_condition(s >> 63 != 0, (s >> 62) & 1 != 0)
+);
+scalar_timing!(
+    run_self_quotient,
+    s,
+    self_quotient((s >> 32) as u32 | 1, s as u32)
+);
+scalar_timing!(run_count_exit, s, count_exit((((s >> 32) & 31) + 1) as u32));
+
+#[inline(never)]
+fn run_last_even_index(n: u64) -> (u128, u64) {
+    let mut words = vec![1u32; 128];
+    let mut s = 0x9182736455463728u64;
+    let mut h = 0u64;
+    let start = Instant::now();
+    for _ in 0..n {
+        s = next(s);
+        h = h.rotate_left(9) ^ last_even_index(&mut words, (s >> 32) & 127);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    for v in words {
+        h = h.rotate_left(9).wrapping_add(u64::from(v));
+    }
+    (elapsed, h)
+}
+
+#[inline(never)]
+fn run_stride_clear(n: u64) -> (u128, u64) {
+    let mut words = vec![1u64; 128];
+    let mut s = 0x9182736455463728u64;
+    let mut h = 0u64;
+    let start = Instant::now();
+    for _ in 0..n {
+        s = next(s);
+        let stop = (((s >> 32) & 63) + 1) * 2;
+        words[stop as usize - 2] = s;
+        stride_clear(&mut words, stop);
+        h = h.rotate_left(9) ^ words[stop as usize - 2];
+    }
+    let elapsed = start.elapsed().as_nanos();
+    for v in words {
+        h = h.rotate_left(9).wrapping_add(v);
+    }
+    (elapsed, h)
+}
+
+#[inline(never)]
+fn paired_byte_ranges(x: u8) -> bool {
+    x.wrapping_sub(97) > 25 && x.wrapping_sub(65) > 25
+}
+
+scalar_timing!(
+    run_paired_byte_ranges,
+    s,
+    paired_byte_ranges((s >> 32) as u8)
+);
+
 const CASES: &[(&str, u64, fn(u64) -> (u128, u64))] = &[
     ("signed_divide_unit", 914000, run_signed_divide_unit),
     (
@@ -17252,6 +17382,13 @@ const CASES: &[(&str, u64, fn(u64) -> (u128, u64))] = &[
     ("positive_or_one", 112000, run_positive_or_one),
     ("increment_values", 146000, run_increment_values),
     ("element_product", 125000, run_element_product),
+    ("excluding_four", 2000000, run_excluding_four),
+    ("repeat_condition", 1200000, run_repeat_condition),
+    ("self_quotient", 1500000, run_self_quotient),
+    ("count_exit", 500000, run_count_exit),
+    ("last_even_index", 130000, run_last_even_index),
+    ("stride_clear", 150000, run_stride_clear),
+    ("paired-byte-ranges", 1400000, run_paired_byte_ranges),
 ];
 
 fn next(s: u64) -> u64 {
