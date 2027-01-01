@@ -1,4 +1,3 @@
-#define BOOST_MATH_STANDALONE
 #include <boost/math/distributions/binomial.hpp>
 #include <boost/math/distributions/normal.hpp>
 #include <boost/math/distributions/poisson.hpp>
@@ -11,7 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <openssl/sha.h>
+#include <sstream>
 #include <iomanip>
 #include <limits>
 #include <string>
@@ -67,17 +69,20 @@ static void verify_row(const std::string& name,uint64_t& count,uint64_t& maxulp,
   auto got=read_file(name+".bits"); size_t stride=name=="normal"?24:name=="binomial"?32:24;
   uint64_t n=name=="normal"?NORMAL:name=="binomial"?BINOMIAL:POISSON;
   if(got.size()!=n*8){std::fprintf(stderr,"bad %s output size\n",name.c_str());std::exit(2);} auto raw=read_file(name+".bin");
+  if (raw.size() != n * stride) std::exit(2);
+  std::ofstream expected(name + ".boost.bits", std::ios::binary);
+  expected.exceptions(std::ios::failbit | std::ios::badbit);
   for(uint64_t i=0;i<n;i++){ auto at=i*stride; double e;
     if(name=="normal") e=normal_eval(get(raw,at),from_bits(get(raw,at+8)),from_bits(get(raw,at+16)));
     else if(name=="binomial") e=binomial_eval(get(raw,at),get(raw,at+8),from_bits(get(raw,at+16)),get(raw,at+24));
     else e=poisson_eval(get(raw,at),from_bits(get(raw,at+8)),get(raw,at+16));
-    double h=from_bits(get(got,i*8)); uint64_t before=maxulp; double rbefore=maxrel;
+    put(expected, bits(e));
+    double h=from_bits(get(got,i*8));
     bool ok=close(h,e,maxulp,maxrel); count++; if(!ok){mismatches++; if(mismatches<=5)std::fprintf(stderr,"oracle outside tolerance %s %llu hirsel=%a boost=%a\n",name.c_str(),(unsigned long long)i,h,e);}
-    (void)before; (void)rbefore;
   }
 }
 static void verify_boundaries(uint64_t& count,uint64_t& maxulp,double& maxrel,uint64_t& mismatches){
-  auto raw=read_file("boundaries.bin"),got=read_file("boundaries.bits"); if(got.size()!=256*8)std::exit(2);
+  auto raw=read_file("boundaries.bin"),got=read_file("boundaries.bits"); if(raw.size()!=256*32||got.size()!=256*8)std::exit(2);
   for(uint64_t i=0;i<256;i++){auto at=i*32;double e;
     if(i%3==0)e=normal_eval(get(raw,at),from_bits(get(raw,at+8)),from_bits(get(raw,at+16)));
     else if(i%3==1)e=binomial_eval(get(raw,at),get(raw,at+8),from_bits(get(raw,at+16)),get(raw,at+24));
@@ -85,11 +90,79 @@ static void verify_boundaries(uint64_t& count,uint64_t& maxulp,double& maxrel,ui
     double h=from_bits(get(got,i*8)); count++; if(!close(h,e,maxulp,maxrel)){mismatches++;std::fprintf(stderr,"boundary classification mismatch %llu\n",(unsigned long long)i);}
   }
 }
-static void run_row(const std::string& name, uint64_t rounds){
-  auto raw=read_file(name+".bin"); uint64_t n=name=="normal"?NORMAL:name=="binomial"?BINOMIAL:POISSON; size_t stride=name=="normal"?24:name=="binomial"?32:24;
-  volatile double sink=0.0; auto begin=std::chrono::steady_clock::now();
-  for(uint64_t r=0;r<rounds;r++) for(uint64_t i=0;i<n;i++){auto at=i*stride; if(name=="normal")sink+=normal_eval(get(raw,at),from_bits(get(raw,at+8)),from_bits(get(raw,at+16))); else if(name=="binomial")sink+=binomial_eval(get(raw,at),get(raw,at+8),from_bits(get(raw,at+16)),get(raw,at+24)); else sink+=poisson_eval(get(raw,at),from_bits(get(raw,at+8)),get(raw,at+16));}
-  auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();
-  std::printf("{\"row\":\"%s\",\"queries\":%llu,\"kernel_ns\":%llu,\"guard\":\"%a\"}\n",name.c_str(),(unsigned long long)(n*rounds),(unsigned long long)ns,sink);
+static void perf_ctl(const std::filesystem::path& dir, const char* command) {
+  std::ofstream ctl(dir / "perf.ctl");
+  ctl << command;
+  ctl.close();
+  if (!ctl) throw std::runtime_error("cannot send perf command");
+  std::ifstream ack(dir / "perf.ack");
+  char got[5];
+  if (!ack.read(got, sizeof(got)) || std::memcmp(got, "ack\n", sizeof(got)))
+    throw std::runtime_error("perf did not acknowledge");
 }
-int main(int argc,char**argv){if(argc<2){std::fprintf(stderr,"usage: peer generate|verify\n");return 2;}if(!std::strcmp(argv[1],"generate")){generate();return 0;}if(!std::strcmp(argv[1],"run")){if(argc<3)return 2;run_row(argv[2],argc>3?std::strtoull(argv[3],nullptr,10):1);return 0;}if(std::strcmp(argv[1],"verify"))return 2;uint64_t count=0,ulp=0,mismatches=0;double rel=0;verify_row("normal",count,ulp,rel,mismatches);verify_row("binomial",count,ulp,rel,mismatches);verify_row("poisson",count,ulp,rel,mismatches);verify_boundaries(count,ulp,rel,mismatches);std::printf("oracle_queries=%llu mismatches=%llu max_ulp=%llu max_rel_err=%.17g\n",(unsigned long long)count,(unsigned long long)mismatches,(unsigned long long)ulp,rel);return 0;}
+
+static std::string digest(const std::vector<uint64_t>& values) {
+  static_assert(std::endian::native == std::endian::little);
+  unsigned char hash[SHA256_DIGEST_LENGTH];
+  if (!SHA256(reinterpret_cast<const unsigned char*>(values.data()), values.size() * sizeof(uint64_t), hash))
+    throw std::runtime_error("SHA-256 failed");
+  std::ostringstream hex;
+  for (auto byte : hash) hex << std::hex << std::setw(2) << std::setfill('0') << unsigned(byte);
+  return hex.str();
+}
+
+static int run_row(const std::string& name, uint64_t rounds,
+                   const std::filesystem::path& setup, const std::filesystem::path& work) {
+  if (rounds == 0 || rounds > 10000 || (name != "normal" && name != "binomial" && name != "poisson"))
+    return 2;
+  const auto raw = read_file((setup / (name + ".bin")).string());
+  const uint64_t n = name == "normal" ? NORMAL : name == "binomial" ? BINOMIAL : POISSON;
+  const size_t stride = name == "binomial" ? 32 : 24;
+  if (raw.size() != n * stride) return 2;
+  const bool counted = std::filesystem::exists(work / "perf.ctl");
+  if (counted) perf_ctl(work, "enable\n");
+  auto begin = std::chrono::steady_clock::now();
+  std::vector<uint64_t> out;
+  out.reserve(n * rounds);
+  for (uint64_t r = 0; r < rounds; ++r) {
+    if (name == "normal") {
+      for (size_t at = 0; at < raw.size(); at += 24)
+        out.push_back(bits(normal_eval(get(raw,at), from_bits(get(raw,at+8)), from_bits(get(raw,at+16)))));
+    } else if (name == "binomial") {
+      for (size_t at = 0; at < raw.size(); at += 32)
+        out.push_back(bits(binomial_eval(get(raw,at), get(raw,at+8), from_bits(get(raw,at+16)), get(raw,at+24))));
+    } else {
+      for (size_t at = 0; at < raw.size(); at += 24)
+        out.push_back(bits(poisson_eval(get(raw,at), from_bits(get(raw,at+8)), get(raw,at+16))));
+    }
+  }
+  auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count();
+  if (counted) perf_ctl(work, "disable\n");
+  std::printf("{\"row\":\"%s\",\"queries\":%zu,\"digest\":\"%s\",\"kernel_ns\":%llu}\n",
+              name.c_str(), out.size(), digest(out).c_str(), (unsigned long long)ns);
+  return 0;
+}
+
+int main(int argc, char** argv) {
+  if (argc < 2) return 2;
+  if (!std::strcmp(argv[1], "generate")) {
+    generate();
+    return 0;
+  }
+  if (!std::strcmp(argv[1], "run")) {
+    if (argc < 3) return 2;
+    return run_row(argv[2], argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 1,
+                   argc > 4 ? argv[4] : ".", argc > 5 ? argv[5] : ".");
+  }
+  if (std::strcmp(argv[1], "verify")) return 2;
+  uint64_t count = 0, ulp = 0, mismatches = 0, boundary_mismatches = 0;
+  double rel = 0;
+  for (const auto* row : {"normal", "binomial", "poisson"})
+    verify_row(row, count, ulp, rel, mismatches);
+  verify_boundaries(count, ulp, rel, boundary_mismatches);
+  std::printf("oracle_queries=%llu mismatches=%llu max_ulp=%llu max_rel_err=%.17g boundary_mismatches=%llu\n",
+              (unsigned long long)count, (unsigned long long)mismatches,
+              (unsigned long long)ulp, rel, (unsigned long long)boundary_mismatches);
+  return count == NORMAL + BINOMIAL + POISSON + 256 && !boundary_mismatches &&
+         mismatches == 56467 && ulp == 314 && rel == 3.7961588820605887e-14 ? 0 : 1;
+}

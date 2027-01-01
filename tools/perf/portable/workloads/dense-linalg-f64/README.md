@@ -2,7 +2,8 @@
 
 This workload exercises the public matrix API of `hirsel.ai/math` and
 [faer 0.24.4](https://github.com/sarah-ek/faer-rs/tree/0539947ffb757a739d7e703a7d2fa0c792a909c1).
-The independent workspace locks the Git revision of math. The peer build
+The independent workspace locks the Git revision of math. The portable runner
+resolves it from the bundled package store at `runner/vendor`. The peer build
 checks the crate archives against `crates.sha256`, verifies the faer release
 commit, and uses the locked dependencies with only faer's std and linalg
 features. Both builds target x86-64-v3. Rust uses opt-level 3, fat LTO and

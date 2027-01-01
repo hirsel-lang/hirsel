@@ -1,7 +1,8 @@
 extern crate unicode_bidi;
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::time::Instant;
 use std::convert::TryInto;
 use std::path::Path;
 use unicode_bidi::{BidiInfo, ParagraphBidiInfo};
@@ -225,8 +226,21 @@ fn write_oracle(dir: &Path) -> io::Result<()> {
     fs::write(dir.join("levels.bin"), levels_digest)
 }
 
+fn perf_ctl(command: &[u8]) -> io::Result<()> {
+    File::options().write(true).open("perf.ctl")?.write_all(command)?;
+    let mut ack = [0; 5];
+    File::open("perf.ack")?.read_exact(&mut ack)?;
+    if &ack != b"ack\n\0" {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "perf did not acknowledge"));
+    }
+    Ok(())
+}
+
 fn measure(dir: &Path, mode: &str, passes: usize) -> io::Result<()> {
     let paragraphs = read_frames(&dir.join("corpus.bin"))?;
+    let counted = Path::new("perf.ctl").try_exists()?;
+    if counted { perf_ctl(b"enable\n")?; }
+    let start = Instant::now();
     let mut digest = 1469598103934665603u64;
     let mut units = 0u64;
     for _ in 0..passes {
@@ -256,7 +270,9 @@ fn measure(dir: &Path, mode: &str, passes: usize) -> io::Result<()> {
             }
         }
     }
-    println!("{{\"op\":\"{}\",\"passes\":{},\"units\":{},\"digest\":\"{}\",\"kernel_ns\":0}}", mode, passes, units, digest);
+    let elapsed = start.elapsed().as_nanos();
+    if counted { perf_ctl(b"disable\n")?; }
+    println!("{{\"op\":\"{}\",\"passes\":{},\"units\":{},\"digest\":\"{}\",\"kernel_ns\":{}}}", mode, passes, units, digest, elapsed);
     Ok(())
 }
 
@@ -269,7 +285,11 @@ fn main() -> io::Result<()> {
         "oracle" => write_oracle(&dir),
         "needed" | "resolve" | "visual" => {
             let passes = args.next().unwrap_or_else(|| "1".to_string()).parse().unwrap();
-            measure(&dir, &mode, passes)
+            if !(1..=64).contains(&passes) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected 1 to 64 passes"));
+            }
+            let setup = args.next().map(std::path::PathBuf::from).unwrap_or(dir);
+            measure(&setup, &mode, passes)
         }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown mode")),
     }

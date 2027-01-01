@@ -1,7 +1,7 @@
 # Sparse rows
 
 Run `bash hirsel-perf/run --rows sparse` in the unpacked bundle. Each row runs
-one single-threaded kernel on the same little-endian fixture in Hirsel and C++.
+one single-threaded kernel on the same little-endian fixture in Hirsel, C++ and Rust.
 For example, `sparse/small-kron-bfs` selects direction-switching search.
 
 ## Fixtures
@@ -39,7 +39,7 @@ mark array for one-based positions in the output, adding repeated terms
 directly to their first slot. A position from an earlier row is at most the
 current row's starting offset. The numeric hash pass uses the same rule,
 storing that position in the high word of each key and the column in the
-low word. Table sizes and the order of probes are the same in both programs.
+low word. Table sizes and the order of probes are the same in all three programs.
 
 The input arc denominator is independent of early exits. Product timing
 includes workspace allocation. Other rows reuse allocated buffers. Parsing,
@@ -54,7 +54,7 @@ every output word in discovery order. Triangle counts accumulate across
 rounds. Hirsel checks indexing and uses unsigned modular arithmetic for the semiring.
 The generated inputs bound each SpMV sum by 2097152 × 7 × 251 and each
 product entry by 2097152 × 49, so both fit in 32 bits. C++ assumes the valid inputs
-and representable results of this generator. Both use the same summation order.
+and representable results of this generator. All three use the same summation order.
 
 ## Native sources
 
@@ -70,3 +70,17 @@ for reproducible floating-point operations. No OpenMP runtime is needed.
   The adaptation works by rows with unsigned arithmetic and one task. It
   omits masks, format selection and special cases for singleton or dense rows.
   The workload has no external GraphBLAS dependency.
+
+## Rust comparison
+
+`peer.rs` implements all seven operations using safe Rust and the standard
+library. Setup compiles it with rustc 1.99, optimization level 3 and one
+codegen unit. The same fixtures, complete output comparisons, timing markers,
+work counts and digest checks apply to all three engines. No third-party Rust
+dependencies or network access are required.
+
+Rust and Hirsel use a visited bitmap for pull traversal, iterating the unset bits
+and gathering the next queue from set bits. The C++ control visits every vertex
+during those passes. All three choose directions at the same thresholds.
+Rust uses one-based positions for numeric products, as Hirsel does. The
+symbolic pass in Rust also uses one-based positions as row marks.

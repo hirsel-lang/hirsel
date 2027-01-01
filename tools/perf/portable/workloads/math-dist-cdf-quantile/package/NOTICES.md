@@ -3,7 +3,7 @@
 ## Rust libm
 
 `dist/kernel.hirsel` adapts `erfc`. The source is from
-[rust-lang/libm at 8f7436d](https://github.com/rust-lang/libm/tree/8f7436d/libm/src/math),
+[rust-lang/libm at 8f7436d260f000f054042545bb6e4c0d99fe35b2](https://github.com/rust-lang/libm/tree/8f7436d260f000f054042545bb6e4c0d99fe35b2/libm/src/math),
 available under the MIT license.
 
 Copyright (c) 2018 Jorge Aparicio
@@ -37,7 +37,7 @@ The adapted functions carry this original notice:
 ## rand_distr
 
 The normal Ziggurat X/F tables and R constant come from
-[rand_distr at d65b9bb](https://github.com/rust-random/rand_distr/blob/d65b9bb/src/ziggurat_tables.rs).
+[rand_distr at d65b9bbf991e56d8a097a35d934e6f93d9194ac0](https://github.com/rust-random/rand_distr/blob/d65b9bbf991e56d8a097a35d934e6f93d9194ac0/src/ziggurat_tables.rs).
 The proposal structure in the binomial sampler also follows its BTPE implementation.
 These portions are used under the MIT option of the project's dual license.
 
@@ -70,7 +70,7 @@ DEALINGS IN THE SOFTWARE.
 ## Arm Optimized Routines
 
 `elementary_f32.hirsel` ports the scalar `expf` and `logf` algorithms and their
-tables from [Arm Optimized Routines at 6af9c3f](https://github.com/ARM-software/optimized-routines/tree/6af9c3f/math),
+tables from [Arm Optimized Routines at 6af9c3ffa027a5095cea10cc920a969bffd93ba2](https://github.com/ARM-software/optimized-routines/tree/6af9c3ffa027a5095cea10cc920a969bffd93ba2/math),
 used under the MIT option of the project's dual license.
 
 Copyright (c) 1999-2022, Arm Limited.
@@ -175,3 +175,5 @@ split of 3,823 training and 1,797 test records.
 | `optdigits.tra` | `e1b683cc211604fe8fd8c4417e6a69f31380e0c61d4af22e93cc21e9257ffedd` |
 | `optdigits.tes` | `6ebb3d2fee246a4e99363262ddf8a00a3c41bee6014c373ed9d9216ba7f651b8` |
 | `optdigits.bin` | `a88fcce34a8912ee99fb04893ce831c603fcf73799df3c49e93ec05a736beef2` |
+
+For `hirsel.ai/gpt2`, see [gpt2/NOTICES.md](gpt2/NOTICES.md).

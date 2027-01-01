@@ -15,7 +15,7 @@ ELF reader. The files are synthetic parser inputs. No command executes them.
 ## Implementations
 
 The [Hirsel driver](hirsel/main.hirsel) depends on the [MIT-licensed](hirsel/LICENSE)
-[object package](https://github.com/hirsel-lang/object/tree/a914d0fbafd39edd27c6ea3cdeeb0486bf1e70d4)
+[object package](https://github.com/hirsel-lang/object/tree/6e7601c28b9186523182d6780bbd9509ad71e2f1)
 pinned in [hirsel.hdata](hirsel/hirsel.hdata). The build uses
 `--release --target-cpu x86-64-v3`. In config epoch 2, `symbols` and `full` use
 `object.elf.visit_symbols`. Each symbol borrows a validated name for the

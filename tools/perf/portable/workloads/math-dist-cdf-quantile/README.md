@@ -1,36 +1,52 @@
 # math-dist-cdf-quantile
 
-This portable workload admits `hirsel-lang/math` at revision
-`bfe74f04103df94f3a355b42d775b14aa7c4b85f`, with the distribution kernels packed
-in `package/math.hpkg`. The archive contains the pinned `.hirsel` sources,
-`LICENSE`, `NOTICES.md`, and is addressed by the lock root and `sources.sha256`.
-The standalone package authority is `hirsel.ai/math_dist_cdf_quantile` so this
-consumer can coexist with the other portable workloads' independently pinned
-`hirsel.ai/math` package root while retaining the exact requested source
-revision.
+The distribution kernels from `hirsel-lang/math` are pinned under
+`hirsel.ai/math_dist_cdf_quantile` at package root
+`sha256:8a59f7237e5cec986d6df5a42c2e50777d58eaad7cf2e0fbe086d017395c38f3`. The
+archive in `package/math.hpkg` includes the five distribution sources,
+`LICENSE` and `NOTICES.md`. This authority lets independent math revisions
+coexist in the portable workspace. Both source manifests pin the archive
+and the adjacent license and notices.
 
 The corpus uses SplitMix64 seed `0x44495354` and 524,288 queries. Normal rows
 cover PDF, CDF, survival, and inverse-CDF regions. Binomial rows cover small,
 moderate, and 100,000-trial cases. Poisson rows span rates from 0.05 to 1e5.
 The 256-record boundary stream includes NaN, infinity, invalid probability, and
-invalid rate inputs. `corpus.sha256` records input and quantized output hashes.
+invalid rate inputs. `corpus.sha256` records input and exact little-endian
+result hashes for each engine.
 
 Boost.Math is pinned to commit `fc7881cffec58231af1d11b2b21938053380af75`
 (boost-1.93.0) and compiled with clang++ C++20, `-O3 -march=x86-64-v3 -flto
--fno-fast-math -DBOOST_MATH_STANDALONE`. The oracle check compares all output
-classes and records maximum observed error. This source revision has 118,522
-samples outside the requested 16-ULP and `1e-12` relative-error envelope. The
-maximum observed difference is 17,524 ULP and the maximum relative error is
-`2.1574807286129535e-12`. The discrepancy is retained in the receipt instead
-of being hidden by rounding or a relaxed comparison. Boundary classifications
-remain checked exactly.
+-fno-fast-math -DBOOST_MATH_STANDALONE`. The C++ peer links OpenSSL libcrypto
+for SHA-256 outside the window.
+Each numerical comparison requires both at most 16 ULP and relative error
+at most `1e-12`. All 256 boundary classifications agree. The two engines
+disagree on 56,467 of 524,288 numerical results, with a maximum difference
+of 314 ULP and maximum relative error of `3.7961588820605887e-14`.
+The previous math pin `bfe74f04103df94f3a355b42d775b14aa7c4b85f` disagreed
+on 118,522 results, up to 17,524 ULP and `2.1574807286129535e-12`.
 
-Run `make check` after building `hirsel`. `make measure` is the reproducible
-entry point for the three timed batches. Startup, corpus generation, and oracle
-verification remain outside the timed interval.
+An independent binary128 comparison on these same inputs used the normal
+density, complementary error function and quantile bisection, plus log-gamma
+masses and descending probability sums for both discrete distributions.
+Against that reference, the new Hirsel results had zero misses and a maximum
+error of 14 ULP. Boost had 56,172 misses. The peer comparison still reports
+all differences outside the original tolerance.
+Setup also checks the exact observed disagreement count and extrema. Each
+timed sample must match its own engine's SHA-256 over all result bits.
+
+Use the portable runner with `--rows math-dist-cdf-quantile` to run all three
+batches, or `make measure CPU=N` after building `hirsel`. Both engines read their
+inputs before enabling counters. They time the distribution calls and collection
+of one result per query. The monotonic clocks start after the enable acknowledgement
+and stop before the disable request. Hashing and validation follow the counter
+window.
 
 ## 29 December 2026 measurements
 
+These historical counts cover whole processes and the Boost peer used a running
+sum. They are not comparable with the current kernel windows and output buffers.
+The previous math pin was used for these historical measurements.
 The paired receipt in [measurements.tsv](measurements.tsv) contains seven
 interleaved pairs per row from test host 5, pinned to P-core 0 on an Intel
 i9-13900. `instructions:u` and `cycles:u` were counted on `cpu_core` for every

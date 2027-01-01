@@ -1,8 +1,9 @@
 # nav-field
 
 `nav-field` measures a real weighted directed navigation graph through
-`hirsel.ai/graph@1` at revision `6a4c45e3654aa81e63afef7e16f1dd33fa217146`.
-The incremental arm applies `graph.field.repair` edits. The rebuild arm calls
+`hirsel.ai/graph@1` at revision `2c4608b9c496d406ce1aa42564c79126d104a44e`.
+Both arms start with `graph.field.from_edges`.
+The incremental arm applies each edit with `graph.field.repair_one`. The rebuild arm calls
 `graph.field.build` on the independently edited graph after every batch.
 
 Each step records differences of the cumulative `graph.field.work` counters.
@@ -12,3 +13,12 @@ second graph or field. The rebuild arm and the C++ peer digest fields built
 fresh from the edited graph, so the `/oracle` check across engines compares
 every repair with a fresh build. The laws repeat that comparison, perturb the
 digest and require the oracle to reject it.
+
+`kernel_ns` includes the graph construction, every edit and the checksum of
+every field after every edit. The checksum reads every vertex twice per step
+and can dominate incremental runs. `updates_ns` sums separate monotonic
+intervals around just the application of each edit, including the new field
+construction for rebuilds. It excludes edit generation, the initial build,
+work reporting, answer checks and final queries. Clock precision and calls
+matter for rows with one cheap edit. Use larger batches to compare repairs.
+All engines still validate the complete field on every step.

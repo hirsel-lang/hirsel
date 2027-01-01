@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <numeric>
+#include <span>
 #include <queue>
 #include <string>
 #include <utility>
@@ -59,14 +61,30 @@ struct Field {
     u64 scanned = 0;
 };
 
+struct Rows {
+    using Arc = std::pair<u64, u64>;
+    std::vector<std::size_t> end;
+    std::vector<Arc> arcs;
+
+    Rows(u64 n, const std::vector<Edge>& edges, bool reverse)
+        : end(n + 1), arcs(edges.size()) {
+        for (const auto& e : edges) ++end[1 + (reverse ? e.to : e.from)];
+        std::exclusive_scan(end.begin() + 1, end.end(), end.begin() + 1, std::size_t{0});
+        for (const auto& e : edges) {
+            const auto v = reverse ? e.to : e.from;
+            arcs[end[v + 1]++] = {reverse ? e.from : e.to, e.cost};
+        }
+    }
+
+    std::span<const Arc> operator[](std::size_t v) const {
+        return std::span{arcs}.subspan(end[v], end[v + 1] - end[v]);
+    }
+};
+
 static Field build_field(u64 n, const std::vector<Edge>& edges, u64 target) {
     const u64 inf = std::numeric_limits<u64>::max();
-    std::vector<std::vector<std::pair<u64, u64>>> reverse(static_cast<std::size_t>(n));
-    std::vector<std::vector<std::pair<u64, u64>>> out(static_cast<std::size_t>(n));
-    for (const Edge e : edges) {
-        reverse[static_cast<std::size_t>(e.to)].push_back({e.from, e.cost});
-        out[static_cast<std::size_t>(e.from)].push_back({e.to, e.cost});
-    }
+    const Rows reverse(n, edges, true);
+    const Rows out(n, edges, false);
     Field f{std::vector<u64>(static_cast<std::size_t>(n), inf),
             std::vector<u64>(static_cast<std::size_t>(n), inf)};
     using Item = std::pair<u64, u64>;
@@ -131,12 +149,16 @@ int main(int argc, char** argv) {
     const auto started = std::chrono::steady_clock::now();
     auto edges = initial_edges(n);
     u64 settled = 0, scanned = 0, rebuilt = 0;
+    std::chrono::nanoseconds updates{};
     std::vector<u64> steps;
     steps.reserve(static_cast<std::size_t>(edits));
     u64 oracle = mix(mix(0, n), n - 1);
     for (u64 serial = 0; serial < edits; ++serial) {
-        apply_edit(edges, edit_for(n, serial));
+        const auto edit = edit_for(n, serial);
+        const auto start = std::chrono::steady_clock::now();
+        apply_edit(edges, edit);
         const Field field = build_field(n, edges, n - 1);
+        updates += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
         settled += field.settled;
         scanned += field.scanned;
         rebuilt += n;
@@ -151,7 +173,7 @@ int main(int argc, char** argv) {
               << ",\"edits\":" << edits << ",\"queries\":" << queries
               << ",\"settled\":" << settled << ",\"scanned\":" << scanned
               << ",\"rebuilt\":" << rebuilt << ",\"oracle\":" << oracle
-              << ",\"rejected\":1,\"kernel_ns\":" << elapsed << ",\"steps\":[";
+              << ",\"updates_ns\":" << updates.count() << ",\"rejected\":1,\"kernel_ns\":" << elapsed << ",\"steps\":[";
     for (std::size_t i = 0; i < steps.size(); ++i) {
         if (i) std::cout << ',';
         std::cout << steps[i];

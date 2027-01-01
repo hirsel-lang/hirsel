@@ -13,7 +13,7 @@ check: peer hirsel
 	done < $(root)answers.txt
 	sha256sum --quiet -c $(root)corpus.sha256
 	set -euo pipefail; while read -r digest file hint; do \
-		for engine in './peer ref' './peer log' './hirsel direct log' './hirsel library log'; do \
+		for engine in './peer ref' './peer log' './hirsel direct log' './hirsel library log' './hirsel hashed log'; do \
 			got=$$($$engine "$$file" "$$hint" | sha256sum); \
 			[[ $${got%% *} == "$$digest" ]] || \
 			{ echo "$$engine $$file produced $${got%% *}, expected $$digest" >&2; exit 1; }; \

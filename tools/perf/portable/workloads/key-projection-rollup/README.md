@@ -27,7 +27,14 @@ C++ uses a direct projection loop and `try_emplace` with a vector of
 first-seen groups for the two ordered operations. All implementations
 reserve one index slot per input for unique indexing and the known distinct
 pair count for ordered operations. They use the same integer keys by value.
-The library skips the lookup on adjacent equal pairs.
+Both library variants skip the lookup on adjacent equal pairs.
+
+The group and sum rows also run `hirsel-hashed`. It supplies a stable hash
+of the quarter/product pair. The library packs a tag and a group ordinal
+into each four-byte slot. It rounds twice the distinct count up to a power
+of two, compares complete keys on tag matches and uses a map after sixteen
+probes. Hashing, indexing, collision handling and cleanup are inside the
+same window. The `hirsel` arm keeps the ordinary ordered fold and group APIs.
 
 ## Input and oracle
 
@@ -53,7 +60,7 @@ dropping region.
 
 The independent reference uses ordered maps, sorts groups by first position
 and accumulates in 128 bits to find the earliest overflow. The setup checks
-its log and all three implementations against the pinned digest. Logs
+its log and every implementation against the pinned digest. Logs
 include every projected key and unit, the projection digest, every unique
 lookup or the first repeated key and both positions, every key and every
 member position in order, and all totals or the offending row. Per-group
@@ -62,7 +69,7 @@ order-sensitive digests use wrapping multiplication after each XOR.
 ## Measurement
 
 Every sample processes 1,048,576 sales, either 1,024 passes on the small
-input or one large pass. The runner rotates all three implementations
+input or one large pass. The runner rotates every implementation
 through one warmup and five samples. The clock surrounds the operation,
 including result construction and disposal. Performance counters use the
 runner's FIFO window. Generation, reading, decoding, full comparison and
@@ -81,9 +88,11 @@ hirsel prof memory library.mem
 ```
 
 Subtract `start` from `finish` for Hirsel allocation counts and requested
-bytes. Use `direct` for the direct loop. The C++ instrumented build counts
-calls and bytes requested through operator new. These counters include
-output and capacity overhead. They are separate from logical intermediate
-payload. Only grouping and summing use a temporary index, with two u64
-key fields and one u64 position per distinct pair. The index built by
-`unique` is the output.
+bytes. Use `direct` for the direct loop and `hashed` for the compact index.
+The C++ instrumented build counts calls and bytes requested through
+operator new. These counters include output and capacity overhead.
+
+Only grouping and summing use a temporary index. The ordinary maps store
+two u64 key fields and one u64 position per distinct pair. The compact
+index stores the keys with the groups, copying a key into the overflow
+map only when needed. The index built by `unique` is the output.

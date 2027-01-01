@@ -55,7 +55,7 @@ and runs empty and exact 299/300-second boundary cases.
 ## Reproduction
 
 The nested workspace pins `hirsel.ai/collections` 1.2.0 at
-`cb04a16d936caae9db034bbdc1e82bd9f0956cbb`. The portable bundle carries
+`922d5ae703197bd1f4d814d94385cdcbbe801b32`. The portable bundle carries
 the verified package from `core/vendor`. Setup uses the bundle's package
 store and the frozen lock.
 The two MIT headers in `third_party/ankerl` come unmodified from
