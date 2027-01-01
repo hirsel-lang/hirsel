@@ -143,6 +143,40 @@ packed-startup: serving-layout-guard
 	$(MAKE) -sf $(HERE)/Makefile packed-tree OUT=$(OUT) HIRSEL=$(HIRSEL)
 	$(MAKE) -sf $(HERE)/Makefile packed-startup-run OUT=$(OUT) HIRSEL=$(HIRSEL)
 
+.PHONY: managed-assembly
+managed-assembly:
+	@umask 077
+	cd "$(OUT)"
+	root=$$(mktemp -d "$$PWD/generation-XXXXXXXX")
+	trap 'rm -rf -- "$$root"' EXIT
+	state="$$root/.install"
+	mkdir "$$state" "$$root/objects"
+	archive=$$(printf 'a%.0s' {1..64})
+	for tag in v1.2.3-pre "v2.0.0-$$(printf 'b%.0s' {1..80})"; do
+	    kit="$$root/toolchains/$$tag/x86_64-unknown-linux-gnu/$$archive"
+	    mkdir -p "$$kit/toolchain" "$$kit/core-packages"
+	    history=$$(printf %s "$$tag" | sha256sum | cut -d' ' -f1)
+	    allowed=("$$kit/install-receipt.json" "$$state/owner.json" "$$state/generation-$$history.json" "$$state/lease-$$archive")
+	    blocked=("$$kit/other" "$$state/lease-$${archive/a/f}")
+	    touch "$$kit/hirsel" "$${allowed[@]}" "$${blocked[@]}"
+	    ./laws "$$root/objects" "$$kit" 1 "$${allowed[@]}" "$${blocked[@]}"
+	    for record in "$${allowed[@]}"; do
+	        chmod 620 "$$record"
+	        ./laws "$$root/objects" "$$kit" 0 "$${allowed[@]}" "$${blocked[@]}"
+	        chmod 600 "$$record"
+	        mv "$$record" "$$record.saved"
+	        ./laws "$$root/objects" "$$kit" 0 "$${allowed[@]}" "$${blocked[@]}"
+	        ln -s "$${blocked[0]}" "$$record"
+	        ./laws "$$root/objects" "$$kit" 0 "$${allowed[@]}" "$${blocked[@]}"
+	        unlink "$$record"
+	        mkdir "$$record"
+	        ./laws "$$root/objects" "$$kit" 0 "$${allowed[@]}" "$${blocked[@]}"
+	        rmdir "$$record"
+	        mv "$$record.saved" "$$record"
+	    done
+	done
+	echo 'Managed assembly granted four read-only records and refused missing, writable, linked and directory records'
+
 .PHONY: packed
 packed: serving-layout-guard
 	@trap 'rm -rf -- "$(OUT)"' EXIT
@@ -151,6 +185,7 @@ packed: serving-layout-guard
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) runtime/hirsel-rt-host/tests/filter.hirsel $(HERE)/laws.hirsel > $(OUT)/laws.o
 	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_serving_tests $(OUT)/laws.o > $(OUT)/laws
 	chmod 500 $(OUT)/laws
+	$(MAKE) -sf $(HERE)/Makefile managed-assembly OUT=$(OUT)
 	cc -std=c11 -O1 -Wall -Wextra -Werror $(HERE)/seat_rights.c $(OUT)/direct/runtime.o -pthread -Wl,-z,noexecstack -o $(OUT)/seat-rights
 	cat runtime/hirsel-direct-shells/context_prefix.inc $(HERE)/keys.hirsel > $(OUT)/keys.hirsel
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(OUT)/keys.hirsel > $(OUT)/keys.o
