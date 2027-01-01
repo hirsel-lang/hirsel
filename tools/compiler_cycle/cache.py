@@ -1503,19 +1503,29 @@ REQUIRED_STAGE_PROGRAMS = frozenset(("dev-control", "place-starter", "secret-too
 PROGRAM_LIST = "programs.json"
 
 
+def _program_cpus() -> int:
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    for setting in ("HIRSEL_JOBS", "HIRSEL_MAX_JOBS", "HIRSEL_CYCLE_JOBS"):
+        raw = os.environ.get(setting, "")
+        if re.fullmatch(r"[0-9]{1,6}", raw) and int(raw):
+            available = min(available, int(raw))
+    return available
+
+
 def _program_builder(cli: Path, top: Path, root: Path, scratch: Path) -> Path:
     """Build tools/toolchain-dist/programs with `cli`, allowed to read `root`, write `top` and start commands."""
     shutil.copytree(root / "tools/toolchain-dist/programs", scratch / "programs")
     manifest = scratch / "programs/hirsel.hdata"
     entry = 'Program(module: Some("main")'
-    grants = (f"[HostExec, Tasks, ReadOnlyDir({json.dumps(str(root))}), DirView(path: {json.dumps(str(top))}, "
+    grants = (f"[HostExec, Tasks, Cores({_program_cpus()}), ReadOnlyDir({json.dumps(str(root))}), "
+              f"DirView(path: {json.dumps(str(top))}, "
               "read_only: false, rights: [CreateExecutable]), Stdout, Stderr]")
     text = manifest.read_text()
     if text.count(entry) != 1:
         raise Refused(f"expected one {entry} in the programs manifest")
     manifest.write_text(text.replace(entry, f"{entry}, grants: Some({grants})"))
     argv = [cli, "build", "programs", "--frozen", "--grant", "Exec=host",
-            "--set", "build.root_limit=2147483648", "-o", "builder"]
+            "--set", "build.root_limit=2684354560", "-o", "builder"]
     proc = subprocess.run(argv, cwd=scratch, capture_output=True, text=True)
     # `cli` is the previous kit. One older than 953bb3881d8 builds only the grants it is told to approve.
     if proc.returncode and (asked := re.search(r"--approve (sha256:[0-9a-f]{64})", proc.stderr)):
@@ -1634,40 +1644,52 @@ def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = 
         (run / "scratch").mkdir()
         builder = _program_builder(cli, top, root, run / "scratch")
 
-        def ask(mode: str) -> dict:
+        def ask(mode: str, requested: list[str]) -> dict:
             proc = subprocess.run([builder, "kept", top, run.name, builds, target,
                                    os.environ.get("HIRSEL_EDGE_UDP_PEERS", ""),
-                                   os.environ.get("HIRSEL_FLEET_UDP_PEERS", ""), mode, *names],
+                                   os.environ.get("HIRSEL_FLEET_UDP_PEERS", ""), mode, *requested],
                                   cwd=run, capture_output=True, text=True)
             if proc.returncode:
-                raise Refused(f"cannot build the programs {', '.join(names)}: {proc.stderr.strip()}")
+                raise Refused(f"cannot build the programs {', '.join(requested)}: {proc.stderr.strip()}")
             rows = {}
-            for line in proc.stdout.splitlines():
+            lines = proc.stdout.splitlines()
+            for line in lines:
                 name, key, digest, compiler, how, shells = line.split(" ")
                 rows[name] = {"key": key, "sha256": digest, "compiler": compiler,
                               "shells": dict(pair.split("=") for pair in filter(None, shells.split(","))),
                               "source": how}
-            if list(rows) != list(names):
+            if list(rows) != requested or len(lines) != len(requested):
                 raise Refused(f"the program builder answered for {', '.join(rows)}")
             return rows
 
         missed = {}
-        if shared:
-            missed = {name: row for name, row in ask("keys").items() if row["source"] == "absent"}
+        if shared and _offline():
+            driver = _driver_digest_of_record(kit)
+            reuse = [held for held in reuse if _driver_digest_of_record(held) == driver]
+        if shared and (reuse or not _offline()):
+            rows = ask("keys", names)
+            missing = [name for name, row in rows.items() if row["source"] == "absent"]
+            missed = {name: rows[name] for name in missing}
             for name in _reuse_programs(top, reuse, missed):
                 del missed[name]
-            if not _offline():
+            if missed and not _offline():
                 with ThreadPoolExecutor(_cycle_jobs()) as pool:
                     for name, found in zip(missed, pool.map(lambda name: _fetch_program(
                             cli, top, name, missed[name], root), missed)):
                         missed[name]["source"] = "fetched" if found else "absent"
-        rows = ask("shared" if shared else "build")
+            if missing:
+                rows.update(ask("shared", missing))
+        else:
+            rows = ask("shared" if shared else "build", names)
         for name, row in rows.items():
-            image = _read_regular_nofollow(run / "images" / name)
+            if not re.fullmatch("[0-9a-f]{64}", row["sha256"]):
+                raise Refused(f"invalid program digest for {name}")
+            cached = top / "cache/images" / row["sha256"]
+            image = _read_regular_nofollow(cached, max_bytes=256 << 20)
             if sha256_bytes(image) != row["sha256"]:
                 raise Refused(f"the program builder's {name} does not match its digest")
             atomic_write_bytes(out / name, image, mode=0o500)
-            os.utime(top / "cache/images" / row["sha256"])
+            os.utime(cached, follow_symlinks=False)
             if row["source"] == "kept":
                 row["source"] = "built"
         unsent = [name for name, row in missed.items() if row["source"] == "absent"]
@@ -1780,9 +1802,13 @@ def add_programs(kit: Path, programs: Path, *, images: Path | None = None, fetch
         raise Refused(f"{', '.join(remote)} came from the remote cache; build it here with `tools/compiler-cycle programs`")
     # A CLI of any target holds the digest that its `--version` prints. A cross-built kit has no record.json.
     cli = _read_regular_nofollow(kit / "hirsel")
+    checked = set()
     for name, row in rows.items():
-        if bytes.fromhex(row["compiler"]) not in cli:
-            raise Refused(f"{name} was built by another compiler than the one in {kit}")
+        compiler = row["compiler"]
+        if compiler not in checked:
+            if bytes.fromhex(compiler) not in cli:
+                raise Refused(f"{name} was built by another compiler than the one in {kit}")
+            checked.add(compiler)
     held = kit / KIT_PROGRAMS
     held.mkdir(parents=True, exist_ok=True)
     words = ["stamp-programs"]

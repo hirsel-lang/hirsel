@@ -5,13 +5,10 @@
 //   cache/programs/KEY   names the SHA-256 of an image built here
 //   cache/fetched/KEY    names the SHA-256 of one that the caller fetched
 //   cache/images/SHA256  is that image
-// The caller makes one directory in it for each run, starts this program there and
-// reads the images from it:
+// The caller reads the named images from the cache. Each run has its own directory:
 //   kit/     the kit whose CLI builds, with its toolchain/ and record.json
 //   work/    one new directory for each build
-//   images/  the images asked for, by name
-// `keys` prints what `build` and `shared` would make and builds nothing. Only `shared`
-// takes a fetched image.
+// `keys` looks up the shared cache without building. `build` requires a local image.
 type Kept: cross {
     tasks: Tasks,
     host: HostExec,
@@ -21,6 +18,7 @@ type Kept: cross {
     // The absolute path of `here`, and of the build cache the CLI keeps its own results in.
     path: String,
     builds: String,
+    jobs: u64,
     // The compiler, the CLI before its programs' digests were written into it, and std.
     compiler: String,
     identity: String,
@@ -89,12 +87,7 @@ fn image_at(d: Dir, path: String) -> Result[Bytes, String] {
 }
 
 // Runs one command in `run` with nothing from this program's environment.
-fn command(
-    k: Kept,
-    run: String,
-    image: String,
-    words: List[String],
-) -> Result[Bytes, String] {
+fn command(k: Kept, run: String, image: String, words: List[String]) -> Result[Bytes, String] {
     let home = "\(k.path)/\(run)"
     let mut argv: List[Bytes] = []
     for word in words {
@@ -109,6 +102,7 @@ fn command(
             ("TMPDIR", clone(string.as_bytes(home))),
             ("LC_ALL", clone(string.as_bytes("C"))),
             ("SOURCE_DATE_EPOCH", clone(string.as_bytes("0"))),
+            ("HIRSEL_MAX_JOBS", string.into_bytes("\(k.jobs)")),
             ("HIRSEL_CACHE_DIR", clone(string.as_bytes(k.builds))),
         ],
         remove: [],
@@ -442,11 +436,7 @@ fn make(k: Kept, name: String, target: String) -> Result[Made, String] {
 }
 
 // The product's arguments for a serving program and the directory of its package.
-fn product_flags(
-    k: Kept,
-    name: String,
-    target: String,
-) -> Result[(String, List[String]), String] {
+fn product_flags(k: Kept, name: String, target: String) -> Result[(String, List[String]), String] {
     let raw = exported(k, "tools/toolchain-dist/product.hdata")?
     region r {
         let doc = std.json.parse(r, raw) ?=> |_| "invalid product.hdata"
@@ -519,6 +509,7 @@ fn opened(
     host: HostExec,
     repo: Dir,
     top: Dir,
+    cpus: u64,
 ) -> Result[Kept, String] {
     let mode = match args.get(a, 7) {
         Some(word) => clone(word),
@@ -534,11 +525,7 @@ fn opened(
     if !std.path.is_name(run) {
         return Error("invalid run \(run)")
     }
-    for part in [
-        "cache/programs",
-        "cache/fetched",
-        "cache/images", "\(run)/work", "\(run)/images",
-    ] {
+    for part in ["cache/programs", "cache/fetched", "cache/images", "\(run)/work"] {
         let _ = std.dir.create_dir_all(top, part) ?=> |_| "cannot create \(part)"
     }
     let here = std.dir.narrow(top, run) ?=> |_| "cannot open \(run)"
@@ -559,11 +546,12 @@ fn opened(
         here: here,
         path: "\(path)/\(run)",
         builds: clone(option.unwrap(args.get(a, 3))),
+        jobs: cpus,
         compiler: take compiler,
         identity: take identity,
         edge: clone(option.unwrap(args.get(a, 5))),
         fleet: clone(option.unwrap(args.get(a, 6))),
-        shared: mode == "shared",
+        shared: mode != "build",
     ))
 }
 
@@ -576,7 +564,7 @@ type Job: cross {
 
 const JOB_BUDGET: u64 = 402653184
 
-const JOBS: u64 = 4
+const JOBS: u64 = 6
 
 fn made(take job: Job) -> Result[Made, String] {
     make(job.k, job.name, job.target)
@@ -607,25 +595,38 @@ fn needed(
     Ok(())
 }
 
+fn build_width(cpus: u64, count: u64) -> (u64, u64) {
+    let width = std.order.min(cpus, std.order.min(JOBS, count))
+    (width, cpus / width)
+}
+
 fn side_by_side(
     k: Kept,
+    budget: Cores,
     names: List[String],
     target: String,
     build: bool,
 ) -> Result[List[Made], String] {
+    if list.is_empty(names) {
+        return Ok([])
+    }
+    let cpus = int.widen::[u32, u64](cores.available(budget))
+    let (width, per_build) = build_width(cpus, list.len(names))
+    let mut worker = clone(k)
+    worker.jobs = per_build
     let mut jobs: List[Job] = []
     for name in names {
-        let job = Job(k: clone(k), name: clone(name), target: clone(target))
+        let job = Job(k: clone(worker), name: clone(name), target: clone(target))
         list.push(mut jobs, take job)
     }
     let results = task.map(
-        JOBS,
+        width,
         take jobs,
         fn(take job) {
             if build {
-                task.spawn_unit(k.tasks, bytes JOB_BUDGET, take job, made)
+                task.spawn_unit_on(k.tasks, budget, bytes JOB_BUDGET, take job, made)
             } else {
-                task.spawn_unit(k.tasks, bytes JOB_BUDGET, take job, looked)
+                task.spawn_unit_on(k.tasks, budget, bytes JOB_BUDGET, take job, looked)
             }
         },
     )
@@ -645,7 +646,7 @@ fn side_by_side(
     Error(take why)
 }
 
-fn make_all(k: Kept, a: Args, out: Stdout) -> Result[(), String] {
+fn make_all(k: Kept, budget: Cores, a: Args, out: Stdout) -> Result[(), String] {
     let target = option.unwrap(args.get(a, 4))
     let mut names: List[String] = []
     for i in 8u64 .. args.len(a) {
@@ -655,7 +656,7 @@ fn make_all(k: Kept, a: Args, out: Stdout) -> Result[(), String] {
         }
         list.push(mut names, clone(name))
     }
-    let mut images = side_by_side(k, names, target, false)?
+    let mut images = side_by_side(k, budget, names, target, false)?
     if option.unwrap(args.get(a, 7)) == "keys" {
         for i in 0u64 .. list.len(names) {
             print_made(k, out, names[i], images[i])?
@@ -675,16 +676,13 @@ fn make_all(k: Kept, a: Args, out: Stdout) -> Result[(), String] {
         let _ = make(k, name, its)?
     }
     let mut next = 0u64
-    let built = side_by_side(k, absent, target, true)?
+    let built = side_by_side(k, budget, absent, target, true)?
     for i in 0u64 .. list.len(names) {
         if images[i].how == "absent" {
             images[i] = clone(built[next])
             next += 1
         }
-        let name = names[i]
-        let one = view images[i]
-        put_program(k.here, "images/\(name)", image_at(k.top, "cache/images/\(one.sha256)")?)?
-        print_made(k, out, name, one)?
+        print_made(k, out, names[i], images[i])?
     }
     Ok(())
 }
@@ -698,14 +696,16 @@ fn print_made(k: Kept, out: Stdout, name: String, one: Made) -> Result[(), Strin
 fn kept(
     a: Args,
     tasks: Tasks,
+    budget: Cores,
     host: HostExec,
     repo: Dir,
     top: Dir,
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] {
-    let done = match opened(a, tasks, host, repo, top) {
-        Ok(k) => make_all(k, a, out),
+    let cpus = int.widen::[u32, u64](cores.available(budget))
+    let done = match opened(a, tasks, host, repo, top, cpus) {
+        Ok(k) => make_all(k, budget, a, out),
         Error(why) => Error(clone(why)),
     }
     if let Error(why) = done {

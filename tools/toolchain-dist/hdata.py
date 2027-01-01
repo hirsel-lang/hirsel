@@ -424,7 +424,7 @@ def program_driver(host, scratch, work, arguments):
     manifest = scratch / 'programs/hirsel.hdata'
     # The checked-in package declares no grants, because its serving entry is built with others.
     entry = 'Program(module: Some("main")'
-    grants = f'[HostExec, Tasks, ReadOnlyDir({json.dumps(str(ROOT))}), Dir({json.dumps(str(work))}), Stdout, Stderr]'
+    grants = f'[HostExec, Tasks, Cores(1), ReadOnlyDir({json.dumps(str(ROOT))}), Dir({json.dumps(str(work))}), Stdout, Stderr]'
     text = manifest.read_text()
     if text.count(entry) != 1:
         raise ValueError(f'expected one {entry} in the programs manifest')
