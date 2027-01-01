@@ -1500,7 +1500,9 @@ The Wasm signature of any narrow float scalar uses `f32`, including for
 host imports. Conversion back rounds once to nearest with ties to even.
 A NaN becomes the canonical word of the receiving format under SEM-2.
 A loan uses the element's storage width in linear memory, two little-endian
-bytes for `f16` and `bf16` and one byte for either OFP8 format. Its length
+bytes for `f16` and `bf16` and one byte for either OFP8 format. Generated Wasm
+headers use `uint16_t` and `uint8_t` respectively for these raw loan elements
+so C guests can use them without narrow floating-point types. The length
 counts elements. Mutable loans canonicalize NaNs on copy-back. No Wasm
 half-precision extension is required.
 
