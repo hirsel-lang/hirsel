@@ -3,7 +3,7 @@
 The portable runner exercises the verifier in `core/std/x509_chain.hirsel`.
 The standard library publishes that file under `std.x509_key`. The standalone
 leaf parser and signature check come from the frozen `hirsel.ai/pki@2` package
-in `hirsel-lang/certs` at `0b04406d3bec8aa4762bb4d8c95862d9f7ea2d6d`.
+in `hirsel-lang/certs` at `1214c0095d80567e2ac2bc8712ba5f800dc00d90`.
 The peer is rustls/webpki 0.103.17 at
 `7d4f8d83cc13d3f4169ef774aebb6319a376e000` with ring 0.17.14.
 
