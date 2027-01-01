@@ -1869,6 +1869,8 @@ type YmmOp =
     | JoinReadHigh(machine.Sum, u8)
     // Two non-adjacent 16-byte memory reads paired into one wide register.
     | LoadApart(machine.Sum, machine.Sum)
+    // The halves of one wide register stored to two non-adjacent 16-byte places.
+    | StoreApart(machine.Sum, machine.Sum)
     | KeepWord(u8, machine.Sum)
     // Half of a pair, 0 the low one, stored to its frame slot.
     | KeepSlot(u64, u8)
@@ -4274,6 +4276,7 @@ fn ymm_scratch(steps: List[YmmStep]) -> u64 {
                 | x86_64.JoinReadLow(..)
                 | x86_64.JoinReadHigh(..)
                 | x86_64.LoadApart(..)
+                | x86_64.StoreApart(..)
                 | x86_64.KeepWord(..)
                 | x86_64.KeepSlot(..)
                 | x86_64.LoadPair(..)
@@ -4478,6 +4481,7 @@ fn step_reads_frame_off(op: YmmOp, off: i32) -> bool {
                 && start < int.widen::[i32, i64](z.offset) + 16
             fx || fz
         }
+        StoreApart(..) => false,
         x86_64.JoinHalves(..)
             | x86_64.KeepWord(..)
             | x86_64.KeepSlot(..)
@@ -4544,7 +4548,7 @@ fn color_ymm(mut y: YmmPlan, live: u64, info: FrameInfo, vex: bool) -> bool {
                         return false
                     }
                 }
-                LoadApart(x, z) => {
+                LoadApart(x, z) | StoreApart(x, z) => {
                     if frame_pair(x) || frame_pair(z) || !info.isolated {
                         return false
                     }
@@ -4614,13 +4618,20 @@ fn color_ymm(mut y: YmmPlan, live: u64, info: FrameInfo, vex: bool) -> bool {
             y.steps[i].reg = machine.NO_REG
             continue
         }
-        if let StorePair(_) | KeepSlot(..) = y.steps[i].op {
+        if let StorePair(_) | StoreApart(..) | KeepSlot(..) = y.steps[i].op {
             continue
         }
         if free == 0 {
             return false
         }
-        let reg = choose_ymm(free, cache, next)
+        let reg = if let ComputePair(op, _) = y.steps[i].op
+            && wide_nan(op)
+            && y.steps[l].last == i
+            && free & reg_bit(y.steps[l].reg) != 0 {
+            y.steps[l].reg
+        } else {
+            choose_ymm(free, cache, next)
+        }
         y.steps[i].reg = reg
         cache[int.widen(reg)] = NO_YMM
         if let LoadPair(x) = y.steps[i].op && coalesced && frame_pair(x) {
@@ -4790,13 +4801,15 @@ type YmmMend {
     pairs: List[u8],
 }
 
-// Whether pair `i` can be tested with the next pair cleared the same way: nothing before that
-// test reads it.
-fn ymm_later(y: YmmPlan, op: machine.PackOp, i: u64) -> bool {
+// Whether the pairs made by the steps `waits` can be tested with the next pair cleared the same
+// way: nothing before that test reads one of them.
+fn ymm_later(y: YmmPlan, op: machine.PackOp, waits: List[u64], i: u64) -> bool {
     for k in i + 1 .. list.len(y.steps) {
         let step = view y.steps[k]
-        if step.left == i || step.right == i {
-            return false
+        for w in waits {
+            if step.left == w || step.right == w {
+                return false
+            }
         }
         if let ComputePair(other, _) = step.op && wide_nan(other) {
             return other == op
@@ -4815,7 +4828,7 @@ fn ymm_body(
     clears: bool,
 ) -> Result[List[YmmMend], EncodeFault] {
     let mut mends: List[YmmMend] = []
-    let mut waits: Option[u8] = None
+    let mut waits: List[u64] = []
     for i in 0u64 .. list.len(y.steps) {
         let step = view y.steps[i]
         if !step.emit {
@@ -4868,6 +4881,10 @@ fn ymm_body(
             }
             LoadPair(x) => ymm_memory(mut a, 1, 0x6F, d, 0x7E, x)?,
             StorePair(x) => ymm_memory(mut a, 1, 0x7F, l, 0x7E, x)?,
+            StoreApart(x, z) => {
+                save_half(mut a, x, l, 0)?
+                save_half(mut a, z, l, 1)?
+            }
             ComputePair(op, n) if r == machine.NO_REG => {
                 let (
                     LoadPair(x),
@@ -4879,15 +4896,15 @@ fn ymm_body(
             }
             ComputePair(op, _) if test && wide_nan(op) => {
                 ymm_copy(mut a, 4, d, l)?
-                if let Some(x) = waits {
-                    let field = ymm_nan(mut a, op, 4, [x, d])?
-                    ir.push(mut mends, YmmMend(field: field, op: op, pairs: [x, d]))
-                    waits = None
-                } else if ymm_later(y, op, i) {
-                    waits = Some(d)
-                } else {
-                    let field = ymm_nan(mut a, op, 4, [d])?
-                    ir.push(mut mends, YmmMend(field: field, op: op, pairs: [d]))
+                ir.push(mut waits, i)
+                if !ymm_later(y, op, waits, i) {
+                    let mut pairs: List[u8] = []
+                    for w in waits {
+                        ir.push(mut pairs, y.steps[w].reg)
+                    }
+                    list.clear(mut waits)
+                    let field = ymm_nan(mut a, op, 4, pairs)?
+                    ir.push(mut mends, YmmMend(field: field, op: op, pairs: take pairs))
                 }
             }
             ComputePair(op, n) => pack_insns_v3(mut a, at, op, n, d + 16, l + 16, r + 16, 4)?,
@@ -4980,6 +4997,7 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                         | x86_64.JoinReadLow(..)
                         | x86_64.JoinReadHigh(..)
                         | x86_64.LoadApart(..)
+                        | x86_64.StoreApart(..)
                         | x86_64.KeepWord(..)
                         | x86_64.KeepSlot(..)
                         | x86_64.LoadPair(..)
@@ -4996,6 +5014,7 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                         | x86_64.JoinReadLow(..)
                         | x86_64.JoinReadHigh(..)
                         | x86_64.LoadApart(..)
+                        | x86_64.StoreApart(..)
                         | x86_64.KeepWord(..)
                         | x86_64.KeepSlot(..)
                         | x86_64.LoadPair(..)
@@ -5087,6 +5106,7 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
                     | x86_64.JoinReadLow(..)
                     | x86_64.JoinReadHigh(..)
                     | x86_64.LoadApart(..)
+                    | x86_64.StoreApart(..)
                     | x86_64.KeepWord(..)
                     | x86_64.KeepSlot(..)
                     | x86_64.SplatPair(..)
@@ -5362,6 +5382,7 @@ fn early_keeps(mut y: YmmPlan) {
                     | x86_64.SplatPair(..)
                     | x86_64.ConstPair(..)
                     | x86_64.StorePair(..)
+                    | x86_64.StoreApart(..)
                     | x86_64.ComputePair(..)
                     | x86_64.RotateBytes(..)
                     | x86_64.DotBytes => false,
@@ -5440,7 +5461,410 @@ fn lean_order(mut y: YmmPlan, live: u64) {
     order_steps(mut y, order, [])
 }
 
+// A place of 32 bytes for a pair that gives up its register, as the halves of two frame slots.
+type PairCell: plain {
+    low: machine.Sum,
+    high: machine.Sum,
+}
+
+// The frame slots a region writes that nothing outside it reads hold whole pairs inside it.
+fn pair_cells(spills: Map[u64, u64], keeps: List[u64]) -> List[PairCell] {
+    let mut free: List[u64] = []
+    for (s, _) in view spills {
+        let mut used = false
+        for t in keeps {
+            used = used || pack_slots_overlap(s, t)
+        }
+        if !used {
+            list.push(mut free, s)
+        }
+    }
+    list.sort_ordered(mut free)
+    let mut slots: List[u64] = []
+    for s in free {
+        if list.is_empty(slots) || !pack_slots_overlap(slots[list.len(slots) - 1], s) {
+            list.push(mut slots, s)
+        }
+    }
+    let mut cells: List[PairCell] = []
+    let mut alone: List[machine.Sum] = []
+    let mut i = 0u64
+    while i < list.len(slots) {
+        let Some(high) = pack_slot(slots[i]) else {
+            return []
+        }
+        if let Some(low) = pack_slot(slots[order.min(i + 1, list.len(slots) - 1)])
+            && adjacent_halves(low, high) {
+            list.push(mut cells, PairCell(low: low, high: high))
+            i += 2
+            continue
+        }
+        list.push(mut alone, high)
+        i += 1
+    }
+    for k in 0u64 .. list.len(alone) / 2 {
+        list.push(mut cells, PairCell(low: alone[2 * k], high: alone[2 * k + 1]))
+    }
+    for k in 0u64 .. list.len(cells) / 2 {
+        list.swap(mut cells, k, list.len(cells) - 1 - k)
+    }
+    take cells
+}
+
+fn pair_reads(op: YmmOp) -> bool {
+    match op {
+        LoadPair(x) => !frame_pair(x),
+        LoadApart(..) | JoinReadLow(..) | JoinReadHigh(..) | KeepWord(..) => true,
+        x86_64.JoinHalves(..)
+            | x86_64.JoinSlots(..)
+            | x86_64.JoinLow(..)
+            | x86_64.JoinHigh(..)
+            | x86_64.KeepSlot(..)
+            | x86_64.SplatPair(..)
+            | x86_64.ConstPair(..)
+            | x86_64.StorePair(..)
+            | x86_64.StoreApart(..)
+            | x86_64.ComputePair(..)
+            | x86_64.RotateBytes(..)
+            | x86_64.DotBytes => false,
+    }
+}
+
+// Store each result once it is made and no read of data is left, in the order of the stores.
+fn early_stores(mut y: YmmPlan) {
+    let n = list.len(y.steps)
+    let mut last = 0u64
+    let mut stores: List[u64] = []
+    for k in 0u64 .. n {
+        if pair_reads(y.steps[k].op) {
+            last = k
+        }
+        if let StorePair(_) | StoreApart(..) = y.steps[k].op {
+            list.push(mut stores, k)
+        }
+    }
+    let mut order: List[u64] = []
+    let mut ready: List[bool] = []
+    list.fill(mut ready, n, false)
+    let mut next = 0u64
+    for k in 0u64 .. n {
+        if let StorePair(_) | StoreApart(..) = y.steps[k].op {
+            continue
+        }
+        list.push(mut order, k)
+        ready[k] = true
+        while k >= last && next < list.len(stores) && ready[y.steps[stores[next]].left] {
+            list.push(mut order, stores[next])
+            next += 1
+        }
+    }
+    order_steps(mut y, order, [])
+}
+
+type PairState: plain + key = PairAbsent | PairHeld(u64)
+
+// Keep at most `room` pairs in registers. The pair whose next use is farthest away gives up its
+// register: it is made again where that is as cheap as a reload, and otherwise stored once.
+fn spill_pairs(mut y: YmmPlan, mut cells: List[PairCell], live: u64) -> bool {
+    if list.len(y.groups) != 1 || y.mask != None {
+        return false
+    }
+    early_stores(mut y)
+    let busy = (live >> 16) | y.pinned | ymm_scratch(y.steps)
+    let room: u64 = int.widen(int.count_ones(0xFFFFu64 & ~busy))
+    if room < 4 {
+        return false
+    }
+    let steps = ir.dup(y.steps)
+    let n = list.len(steps)
+    let mut last_read = 0u64
+    let mut uses: List[List[u64]] = []
+    for k in 0u64 .. n {
+        list.push(mut uses, [])
+        if pair_reads(steps[k].op) {
+            last_read = k
+        }
+        for x in [steps[k].left, steps[k].right] {
+            if x != NO_YMM {
+                list.push(mut uses[x], k)
+            }
+        }
+    }
+    for (_, x, _) in view y.exits {
+        list.push(mut uses[x], n)
+    }
+    let mut state: List[PairState] = []
+    list.fill(mut state, n, PairAbsent)
+    let mut seen: List[u64] = []
+    list.fill(mut seen, n, 0)
+    let mut held: List[u64] = []
+    let mut cell_of: List[Option[PairCell]] = []
+    list.fill(mut cell_of, n, None)
+    list.clear(mut y.steps)
+    for k in 0u64 .. n + 1 {
+        let mut wants: List[u64] = []
+        if k == n {
+            for (_, x, _) in view y.exits {
+                if !list.contains(wants, x) {
+                    list.push(mut wants, x)
+                }
+            }
+        } else {
+            for x in [steps[k].left, steps[k].right] {
+                if x != NO_YMM && !list.contains(wants, x) {
+                    list.push(mut wants, x)
+                }
+            }
+        }
+        let makes = if k == n {
+            false
+        } else if let StorePair(_) | StoreApart(..) | KeepSlot(..) | KeepWord(..) = steps[k].op {
+            false
+        } else {
+            true
+        }
+        for x in wants {
+            if let PairHeld(_) = state[x] {
+                continue
+            }
+            while list.len(held) >= room {
+                if !drop_pair(
+                    mut y, steps, uses, seen, wants, last_read, live, k, mut held, mut state, mut cells, mut cell_of,
+                ) {
+                    return false
+                }
+            }
+            let at = if let Some(c) = cell_of[x] {
+                if adjacent_halves(c.low, c.high) {
+                    ymm_step(mut y, LoadPair(c.low), NO_YMM, NO_YMM)
+                } else {
+                    ymm_step(mut y, LoadApart(c.low, c.high), NO_YMM, NO_YMM)
+                }
+            } else {
+                ymm_step(mut y, steps[x].op, NO_YMM, NO_YMM)
+            }
+            state[x] = PairHeld(at)
+            list.push(mut held, x)
+        }
+        if k == n {
+            break
+        }
+        let mut at = [NO_YMM, NO_YMM]
+        for (i, x) in [(0u64, steps[k].left), (1u64, steps[k].right)] {
+            if x != NO_YMM {
+                let PairHeld(now) = state[x] else {
+                    return false
+                }
+                at[i] = now
+                seen[x] += 1
+            }
+        }
+        for x in wants {
+            if seen[x] == list.len(uses[x]) {
+                for i in 0u64 .. list.len(held) {
+                    if held[i] == x {
+                        list.swap(mut held, i, list.len(held) - 1)
+                        let _ = list.pop(mut held)
+                        break
+                    }
+                }
+                if let Some(c) = cell_of[x] {
+                    list.push(mut cells, c)
+                }
+            }
+        }
+        while makes && list.len(held) >= room {
+            if !drop_pair(
+                mut y, steps, uses, seen, [], last_read, live, k, mut held, mut state, mut cells, mut cell_of,
+            ) {
+                return false
+            }
+        }
+        let now = ymm_step(mut y, steps[k].op, at[0], at[1])
+        if makes {
+            state[k] = PairHeld(now)
+            list.push(mut held, k)
+        }
+    }
+    for i in 0u64 .. list.len(y.exits) {
+        let PairHeld(now) = state[y.exits[i].1] else {
+            return false
+        }
+        y.exits[i].1 = now
+        y.steps[now].last = list.len(y.steps)
+    }
+    y.groups[0] = list.len(y.steps)
+    true
+}
+
+fn drop_pair(
+    mut y: YmmPlan,
+    steps: List[YmmStep],
+    uses: List[List[u64]],
+    seen: List[u64],
+    wants: List[u64],
+    last_read: u64,
+    live: u64,
+    k: u64,
+    mut held: List[u64],
+    mut state: List[PairState],
+    mut cells: List[PairCell],
+    mut cell_of: List[Option[PairCell]],
+) -> bool {
+    let mut best = NO_YMM
+    let mut far = 0u64
+    for i in 0u64 .. list.len(held) {
+        let x = held[i]
+        if list.contains(wants, x) {
+            continue
+        }
+        let next = uses[x][seen[x]]
+        if best == NO_YMM || next > far {
+            best = i
+            far = next
+        }
+    }
+    if best == NO_YMM {
+        return false
+    }
+    let x = held[best]
+    list.swap(mut held, best, list.len(held) - 1)
+    let _ = list.pop(mut held)
+    let PairHeld(now) = state[x] else {
+        return false
+    }
+    let again = match steps[x].op {
+        ConstPair(..) => true,
+        JoinHalves(l, h) => (live >> 16) & (reg_bit(l) | reg_bit(h)) == reg_bit(l) | reg_bit(h),
+        LoadPair(_) => uses[x][list.len(uses[x]) - 1] <= last_read,
+        x86_64.JoinSlots(..) => true,
+        x86_64.JoinLow(..)
+            | x86_64.JoinHigh(..)
+            | x86_64.JoinReadLow(..)
+            | x86_64.JoinReadHigh(..)
+            | x86_64.LoadApart(..)
+            | x86_64.StoreApart(..)
+            | x86_64.KeepWord(..)
+            | x86_64.KeepSlot(..)
+            | x86_64.SplatPair(..)
+            | x86_64.StorePair(..)
+            | x86_64.ComputePair(..)
+            | x86_64.RotateBytes(..)
+            | x86_64.DotBytes => false,
+    }
+    if !again && option.is_none(cell_of[x]) {
+        let Some(c) = list.pop(mut cells) else {
+            return false
+        }
+        cell_of[x] = Some(c)
+        let op = if adjacent_halves(c.low, c.high) {
+            StorePair(c.low)
+        } else {
+            StoreApart(c.low, c.high)
+        }
+        let _ = ymm_step(mut y, op, now, NO_YMM)
+    }
+    state[x] = PairAbsent
+    true
+}
+
+fn stores_checked(y: YmmPlan, k: u64) -> bool {
+    if let StorePair(x) = y.steps[k].op {
+        if frame_pair(x) {
+            return false
+        }
+    } else if let StoreApart(..) = y.steps[k].op {
+    } else {
+        return false
+    }
+    if let ComputePair(made, _) = y.steps[y.steps[k].left].op {
+        return wide_nan(made)
+    }
+    false
+}
+
+// Hold back the stores of cleared results while registers last and no data is read, so that one
+// test covers all the results that wait. Says whether any store moved.
+fn gather_checks(mut y: YmmPlan, live: u64) -> bool {
+    if list.len(y.groups) != 1 {
+        return false
+    }
+    let busy = (live >> 16) | y.pinned | ymm_scratch(y.steps)
+    let room: u64 = int.widen(int.count_ones(0xFFFFu64 & ~busy))
+    let n = list.len(y.steps)
+    let mut uses: List[u64] = []
+    list.fill(mut uses, n, 0)
+    for step in view y.steps {
+        for x in [step.left, step.right] {
+            if x != NO_YMM {
+                uses[x] += 1
+            }
+        }
+    }
+    for (_, x, _) in view y.exits {
+        uses[x] += 1
+    }
+    let mut order: List[u64] = []
+    let mut waits: List[u64] = []
+    let mut held = 0u64
+    let mut moved = false
+    for k in 0u64 .. n {
+        let op = y.steps[k].op
+        let l = y.steps[k].left
+        if stores_checked(y, k) {
+            list.push(mut waits, k)
+            continue
+        }
+        let mut ends = 0u64
+        for x in [l, y.steps[k].right] {
+            if x != NO_YMM {
+                uses[x] -= 1
+                if uses[x] == 0 {
+                    ends += 1
+                }
+            }
+        }
+        let makes = if let StorePair(_) | StoreApart(..) | KeepSlot(..) | KeepWord(..) = op {
+            0u64
+        } else {
+            1
+        }
+        if pair_reads(op) || makes == 0 || held + makes > room + ends {
+            for s in waits {
+                let x = y.steps[s].left
+                uses[x] -= 1
+                if uses[x] == 0 {
+                    held -= 1
+                }
+                list.push(mut order, s)
+            }
+            list.clear(mut waits)
+        }
+        moved = moved || !list.is_empty(waits)
+        held = held + makes - ends
+        list.push(mut order, k)
+    }
+    for s in waits {
+        list.push(mut order, s)
+    }
+    if moved {
+        order_steps(mut y, order, [])
+    }
+    moved
+}
+
 fn settle_ymm(mut y: YmmPlan, live: u64, info: FrameInfo) -> bool {
+    let mut gathered = ir.dup(y)
+    early_keeps(mut gathered)
+    if gather_checks(mut gathered, live) {
+        for (_, step, _) in view gathered.exits {
+            gathered.steps[step].last = list.len(gathered.steps)
+        }
+        if color_ymm(mut gathered, live, info, true) {
+            y = take gathered
+            return true
+        }
+    }
     early_keeps(mut y)
     for (_, step, _) in view y.exits {
         y.steps[step].last = list.len(y.steps)
@@ -5482,15 +5906,19 @@ fn finish_group(
     if list.is_empty(stores) || list.len(stores) % 2 != 0 {
         return None
     }
-    let mut outputs: List[(machine.Sum, u64)] = []
+    let mut outputs: List[(YmmOp, u64)] = []
     for i in 0u64 .. list.len(stores) / 2 {
         let (x, l) = stores[2 * i]
         let (z, h) = stores[2 * i + 1]
-        if !adjacent_halves(x, z) {
+        let op = if adjacent_halves(x, z) {
+            StorePair(x)
+        } else if frame_pair(x) || frame_pair(z) {
             return None
+        } else {
+            StoreApart(x, z)
         }
         let value = pair_halves(mut y, l, h, 0)?
-        ir.push(mut outputs, (x, value))
+        ir.push(mut outputs, (op, value))
     }
     let mut wants: List[(machine.Loc, u64)] = []
     for r in 16u8 .. 32 {
@@ -5524,8 +5952,8 @@ fn finish_group(
         }
         let _ = ymm_step(mut y, KeepWord(r, x), NO_YMM, NO_YMM)
     }
-    for (x, value) in outputs {
-        let _ = ymm_step(mut y, StorePair(x), value, NO_YMM)
+    for (op, value) in outputs {
+        let _ = ymm_step(mut y, op, value, NO_YMM)
     }
     ir.push(mut y.groups, list.len(y.steps))
     if more {
@@ -6364,11 +6792,19 @@ fn ymm_schedule(
     if list.len(lean.groups) != 1 {
         return None
     }
+    let mut tight = ir.dup(lean)
     lean_order(mut lean, live)
-    if !settle_ymm(mut lean, live, info) {
+    if settle_ymm(mut lean, live, info) {
+        return Some(take lean)
+    }
+    early_keeps(mut tight)
+    let mut cells = pair_cells(spills, keeps)
+    if words
+        || !spill_pairs(mut tight, mut cells, live)
+        || !color_ymm(mut tight, live, info, true) {
         return None
     }
-    Some(take lean)
+    Some(take tight)
 }
 
 // Slot facts count named word reads. A lowered frame address can also

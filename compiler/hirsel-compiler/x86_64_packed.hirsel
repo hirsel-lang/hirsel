@@ -3009,6 +3009,16 @@ fn branch_on_nans(
     mut scratch: BackendScratch,
     v3: bool,
 ) {
+    let mut written = 0u64
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            if let machine.Pack(dst: d, ..)
+                | machine.MovePack(dst: machine.Reg(d), ..)
+                | machine.LoadAt(dst: d, ..) = p.blocks[i].ops[j] {
+                written = written | reg_bit(d)
+            }
+        }
+    }
     for i in 0u64 .. list.len(p.blocks) {
         let mut tail = no_live_tail()
         for j in 0u64 .. list.len(p.blocks[i].ops) {
@@ -3037,12 +3047,238 @@ fn branch_on_nans(
                 p.blocks[i].ops[j] = machine.Pack(op: op, count: free, dst: d, left: l, right: r)
             }
         }
+        if v3 {
+            drop_result_copies(mut p, mut ins, mut scratch, i, written)
+        }
         group_nans(mut p, mut ins, mut scratch, i, v3)
+        if v3 {
+            drop_result_copies(mut p, mut ins, mut scratch, i, written)
+        }
     }
 }
 
+// Make a result in the register it is copied to or made canonical in, when its own register ends
+// there and nothing between the two uses the other one.
+fn drop_result_copies(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    written: u64,
+) {
+    let mut tail = no_live_tail()
+    for j in 1u64 .. list.len(p.blocks[i].ops) {
+        let machine.Pack(op: to, count: c, dst: d, left: s, right: r) = p.blocks[i].ops[j] else {
+            continue
+        }
+        let clears = c != None && (to == machine.PackCanonicalF32 || to == machine.PackCanonicalF64)
+        if d == s || !clears && (to != machine.PackOr || s != r) {
+            continue
+        }
+        if list.is_empty(ins) {
+            find_live_ins(p, mut ins, mut scratch)
+        }
+        if live_at(p, ins, mut tail, i, j + 1) & reg_bit(s) != 0 {
+            continue
+        }
+        let ops = view p.blocks[i].ops
+        let mut changes: List[(u64, machine.Op)] = [(
+            j,
+            if clears {
+                machine.Pack(op: to, count: c, dst: d, left: d, right: d)
+            } else {
+                machine.Term
+            },
+        )]
+        let mut made = false
+        let mut k = j
+        while k != 0 && j - k < 64 {
+            k -= 1
+            let o = ops[k]
+            if silent(o) {
+                continue
+            }
+            let (reads, writes) = reg_effect(p, ops, k)
+            if let machine.Pack(op: op, count: n, dst: x, left: l, right: z) = o {
+                let whole = !machine.pack_third(op)
+                if x == s && l != s && z != s && whole {
+                    list.push(
+                        mut changes,
+                        (k, machine.Pack(op: op, count: n, dst: d, left: l, right: z)),
+                    )
+                    made = true
+                    break
+                }
+                if (reads | writes) & reg_bit(d) != 0 || !whole {
+                    break
+                }
+                if (reads | writes) & reg_bit(s) != 0 {
+                    list.push(
+                        mut changes,
+                        (
+                            k,
+                            machine.Pack(
+                                op: op,
+                                count: n,
+                                dst: traded(x, s, d),
+                                left: traded(l, s, d),
+                                right: traded(z, s, d),
+                            ),
+                        ),
+                    )
+                }
+                continue
+            }
+            if !passes_result(o) || (reads | writes) & (reg_bit(d) | reg_bit(s)) != 0 {
+                break
+            }
+        }
+        if made {
+            for (at, o) in changes {
+                p.blocks[i].ops[at] = o
+            }
+            tail = no_live_tail()
+        } else if clears {
+            if let Some(moved) = result_elsewhere(p, ins, mut tail, i, j, d, s, written) {
+                for (at, o) in moved {
+                    p.blocks[i].ops[at] = o
+                }
+                tail = no_live_tail()
+            }
+        }
+    }
+}
+
+fn renamed_vector(o: machine.Op, from: u8, to: u8) -> Option[machine.Op] {
+    if let machine.Pack(op: op, count: n, dst: x, left: l, right: r) = o {
+        if machine.pack_third(op) {
+            return None
+        }
+        return Some(machine.Pack(
+            op: op,
+            count: n,
+            dst: if x == from { to } else { x },
+            left: if l == from { to } else { l },
+            right: if r == from { to } else { r },
+        ))
+    }
+    if let machine.StoreAt(src: x, at: at, width: w) = o {
+        if x == from {
+            return Some(machine.StoreAt(src: to, at: at, width: w))
+        }
+    }
+    None
+}
+
+// The changes that keep a result in one register from the operation that makes it in `s`, past
+// operation `j` that makes it canonical in `d`, to its last read: one the function writes anyway
+// and nothing in between holds.
+fn result_elsewhere(
+    p: machine.Plan,
+    ins: List[u64],
+    mut tail: LiveTail,
+    i: u64,
+    j: u64,
+    d: u8,
+    s: u8,
+    written: u64,
+) -> Option[List[(u64, machine.Op)]] {
+    let ops = view p.blocks[i].ops
+    let mut uses: List[u64] = []
+    let mut busy = reg_bit(machine.XMM0) | reg_bit(machine.XMM1)
+    let mut k = j
+    while true {
+        if k == 0 || j - k == 64 {
+            return None
+        }
+        k -= 1
+        if silent(ops[k]) {
+            continue
+        }
+        let (reads, writes) = reg_effect(p, ops, k)
+        if writes & reg_bit(s) != 0 && reads & reg_bit(s) == 0 {
+            break
+        }
+        if !passes_result(ops[k]) {
+            return None
+        }
+        busy = busy | reads | writes
+        if (reads | writes) & reg_bit(s) != 0 {
+            list.push(mut uses, k)
+        }
+    }
+    let mut end = j
+    while live_at(p, ins, mut tail, i, end + 1) & reg_bit(d) != 0 {
+        end += 1
+        if end == list.len(ops) || end - j == 64 {
+            return None
+        }
+        if silent(ops[end]) {
+            continue
+        }
+        let (reads, writes) = reg_effect(p, ops, end)
+        if !passes_result(ops[end]) {
+            return None
+        }
+        busy = busy | reads | writes
+        if writes & reg_bit(d) != 0 && reads & reg_bit(d) == 0 {
+            return None
+        }
+    }
+    let free = written
+        & ~(busy | live_at(p, ins, mut tail, i, k + 1))
+        & 0xFFFF0000
+    if free == 0 {
+        return None
+    }
+    let to: u8 = ir.narrow(int.trailing_zeros(free))
+    let machine.Pack(op: op, count: n, left: l, right: r, ..) = ops[k] else {
+        return None
+    }
+    if machine.pack_third(op) {
+        return None
+    }
+    let machine.Pack(op: clear, count: c, ..) = ops[j] else {
+        return None
+    }
+    let mut out: List[(u64, machine.Op)] = [
+        (k, machine.Pack(op: op, count: n, dst: to, left: l, right: r)),
+        (j, machine.Pack(op: clear, count: c, dst: to, left: to, right: to)),
+    ]
+    for at in uses {
+        list.push(mut out, (at, renamed_vector(ops[at], s, to)?))
+    }
+    for at in j + 1 .. end + 1 {
+        if silent(ops[at]) {
+            continue
+        }
+        let (reads, _) = reg_effect(p, ops, at)
+        if reads & reg_bit(d) != 0 {
+            list.push(mut out, (at, renamed_vector(ops[at], d, to)?))
+        }
+    }
+    Some(take out)
+}
+
+fn passes_result(o: machine.Op) -> bool {
+    if let machine.Pack(..)
+        | machine.LoadAt(..)
+        | machine.StoreAt(..)
+        | machine.Move(..)
+        | machine.Imm(..)
+        | machine.Lea(..)
+        | machine.Arith(..)
+        | machine.ArithImm(..)
+        | machine.ShiftImm(..)
+        | machine.Load(..)
+        | machine.Store(..) = o {
+        return true
+    }
+    false
+}
+
 // How many registers one branch tests for NaN lanes.
-const NAN_GROUP: u64 = 4
+const NAN_GROUP: u64 = 8
 
 // A float operation whose answer has a NaN wherever an input has one, canonical or not.
 fn reads_loose(o: machine.Op) -> bool {
