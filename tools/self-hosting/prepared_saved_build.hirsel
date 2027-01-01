@@ -911,14 +911,69 @@ fn clean_shard(dir: Dir, shard: u64, live: Map[String, bool]) {
     }
 }
 
+// Another kit can reserve a slot, save or compact without the store lock. Never create
+// a missing file here. A busy lock or a replaced or refreshed history defers the whole pass.
+fn retirement_locks(
+    root: Dir,
+    at: String,
+    names: List[String],
+    before: i64,
+) -> Option[List[(String, u64, HostFile)]] {
+    let mut held: List[(String, u64, HostFile)] = []
+    for name in names {
+        let mut file = match host.open(root, "\(at)/\(name)", WriteExisting) {
+            Ok(take file) => take file,
+            Error(NotFound) => continue,
+            Error(Denied | Exists | Closed | Other(..) | NoSpace) => return None,
+        }
+        let Ok(true) = host.try_lock(mut file) else {
+            return None
+        }
+        let here = result.ok(host.stat_file(mut file))?
+        if name == INDEX_NAME && here.modified_ns >= before {
+            return None
+        }
+        list.push(mut held, (clone(name), here.inode, take file))
+    }
+    Some(take held)
+}
+
+// Only unlink the names we locked. A slot absent at the probe may already have a writer.
+// The store lock covers the parse index and shards, and excludes another retirement.
+fn retire_history(
+    root: Dir,
+    at: String,
+    names: List[String],
+    take held: List[(String, u64, HostFile)],
+) {
+    for (name, inode, _) in held {
+        let Ok(named) = host.stat(root, "\(at)/\(name)") else {
+            return
+        }
+        if named.inode != inode {
+            return
+        }
+    }
+    let mut room = RETIRED_FILES
+    for (name, _, _) in held {
+        let _ = std.file.remove(root, "\(at)/\(name)")
+        if name != INDEX_NAME {
+            room -= 1
+        }
+    }
+    let _ = std.file.remove(root, "\(at)/\(PARSE_INDEX)")
+    let _ = empty_folder(root, at, room, names)
+    drop(take held)
+}
+
 // Empties the histories of kits with another format, a few files a save, once a day has passed
-// since their last save. A kit that still only read one checks afresh. They write their parse
-// indexes under the lock that the caller holds.
+// since their last save. A kit that still only read one checks afresh.
 fn clean_other_versions(store: self_host.BuildCache, dir: Dir) {
     let Some(now) = modified(dir, INDEX_NAME) else {
         return
     }
     let packs = "\(store.cache_rel)/packs"
+    let before = now - RETIRED_AGE_NS
     for entry in some_entries(store.workspace, Some(clone(packs)), 64) {
         if !entry.folder
             || entry.name == HISTORY
@@ -928,41 +983,53 @@ fn clean_other_versions(store: self_host.BuildCache, dir: Dir) {
         let at = "\(packs)/\(entry.name)"
         let mut used = false
         for index in [INDEX_NAME, PARSE_INDEX] {
-            if let Some(
-                then,
-            ) = modified(store.workspace, "\(at)/\(index)") && then >= now - RETIRED_AGE_NS {
-                used = true
+            match host.stat(store.workspace, "\(at)/\(index)") {
+                Ok(stat) => {
+                    used = used || stat.modified_ns >= before
+                },
+                Error(NotFound) => {},
+                Error(Denied | Exists | Closed | Other(..) | NoSpace) => {
+                    used = true
+                },
             }
         }
         if used {
             continue
         }
-        for index in [INDEX_NAME, PARSE_INDEX] {
-            let _ = std.file.remove(store.workspace, "\(at)/\(index)")
+        let mut names: List[String] = [INDEX_NAME, HBIN_COPY]
+        for number in 0u64 .. PUBLICATION_SLOTS {
+            list.push(mut names, "\(SLOT_NAME)\(number)")
         }
-        let _ = empty_folder(store.workspace, at, RETIRED_FILES)
+        let Some(take held) = retirement_locks(store.workspace, at, names, before) else {
+            continue
+        }
+        retire_history(store.workspace, at, names, take held)
         return
     }
 }
 
-// Removes up to `room` files below `at`, and `at` once it is empty. Returns the room left.
-fn empty_folder(root: Dir, at: String, room: u64) -> u64 {
+// Removes up to `room` files below `at`, and `at` once empty. A new lock can appear
+// even after the last entry, so never remove a directory recursively.
+fn empty_folder(root: Dir, at: String, room: u64, skipped: List[String]) -> u64 {
     let mut left = room
     let found = some_entries(root, Some(clone(at)), room)
     for entry in found {
         if left == 0 {
             return 0
         }
+        if list.contains(skipped, entry.name) {
+            continue
+        }
         let path = "\(at)/\(entry.name)"
         if entry.folder {
-            left = empty_folder(root, path, left)
+            left = empty_folder(root, path, left, [])
         } else {
             let _ = std.file.remove(root, path)
             left -= 1
         }
     }
     if left > 0 {
-        let _ = host.remove_tree(root, at)
+        let _ = host.remove_empty_dir(root, at)
     }
     left
 }
