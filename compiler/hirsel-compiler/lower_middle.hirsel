@@ -920,3 +920,155 @@ fn returned_lengths(m: source.syntax.Module, c: check.Checked, mut p: Program, m
         }
     }
 }
+
+fn table_callers(c: check.Checked, rows: check.BodyRows, mut p: Program) {
+    if p.tasks || p.component_headers != None || c.entry == None || c.observe_laws {
+        return
+    }
+    ir.fill(mut p.table_sources, list.len(p.single), PR_NONE)
+    for i in 0u64 .. list.len(p.single) {
+        if check.has_row(rows, i) {
+            let (calls, _) = check.named_calls(rows, i)
+            for f in calls {
+                if p.single[f] {
+                    p.table_sources[f] = i
+                }
+            }
+        }
+    }
+}
+
+fn indexed_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    nodes: check.BodyNodes,
+    local: u32,
+    argument: source.syntax.ExprId,
+) -> bool {
+    let mut uses = 0u64
+    let mut indexed = 0u64
+    for id in nodes.exprs {
+        let x = source.syntax.ExprId(index: id)
+        if init_local(c, x, local) {
+            if x != argument { uses += 1 }
+        } else if let Index(base: base, ..) = source.syntax.expr(m, x) && init_local(c, base, local) {
+            indexed += 1
+        }
+    }
+    uses == indexed
+}
+
+fn table_size(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    nodes: check.BodyNodes,
+    argument: source.syntax.ExprId,
+) -> Option[u64] {
+    let mut x = argument
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] == check.LOCAL {
+        let local = c.target[at]
+        for id in nodes.stmts {
+            let i: u64 = int.widen(id)
+            if let Let(name: name, value: v, mutable: changes, ..) = m.stmts[i]
+                && c.binds[i] == local && !check.spelled(m, name, "_") {
+                if changes && !indexed_local(m, c, nodes, local, argument) {
+                    return None
+                }
+                x = v
+                break
+            }
+        }
+    }
+    if let Elements(items: items, ..) = source.syntax.expr(m, x) {
+        return Some(int.widen(items.len))
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, x) else { return None }
+    let i: u64 = int.widen(x.index)
+    if c.kind[i] != check.FUNCTION || args.len != 2 {
+        return None
+    }
+    let count = check.arg(m, args, 0).value
+    let k: u64 = int.widen(count.index)
+    if let Literal(..) = source.syntax.expr(m, count) && c.constant[k] {
+        if fill_result(m, c, mut p, int.widen(c.target[i])) { return Some(c.bits[k]) }
+    }
+    None
+}
+
+fn table_lengths(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    f: u64,
+    mut b: ir.Body,
+) {
+    if f >= list.len(p.table_sources) || f >= list.len(m.functions)
+        || c.entry == Some(ir.narrow(f))
+        || m.functions[f].visibility == source.syntax.PUBLIC || m.functions[f].private_kernel
+        || m.functions[f].secret_fn || !ordinary_helper(m, f) || pinned(m, p, f) {
+        return
+    }
+    let sig = view c.signatures[f]
+    let n = list.len(sig.params)
+    if n > machine.ARGS || n != int.widen::[u32, u64](b.blocks[0].params.len) {
+        return
+    }
+    let mut fixed = 0u64
+    let mut tables: List[u64] = []
+    for i in 0u64 .. n {
+        if sig.modes[i] == source.syntax.MUT {
+            fixed += 1
+        } else if sig.modes[i] != source.syntax.PLAIN || words(m, c, sig.params[i]) != 1 {
+            return
+        } else if let Some(t) = types.element(c.tys, sig.params[i]) && types.is_integer(t) {
+            list.push(mut tables, i)
+        }
+    }
+    if list.is_empty(tables) || leaf_facts(m, c, mut p, f) & LEAF_SINGLE == 0
+        || named_as_value(c, mut p, f) {
+        return
+    }
+    let caller = p.table_sources[f]
+    if caller >= list.len(m.functions) || check.inline_unread(m, c, caller) { return }
+    let body = embedded_body(m, mut p, caller)
+    let _ = signature_of(c, mut p, caller)
+    if !ordinary_helper(m, caller) { return }
+    let nodes = check.written_nodes(m, body)
+    let mut sites: List[source.syntax.Range] = []
+    for id in nodes.exprs {
+        let i: u64 = int.widen(id)
+        if c.kind[i] == check.FUNCTION && c.target[i] == ir.narrow(f) {
+            let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: id)) else {
+                return
+            }
+            if int.widen::[u32, u64](args.len) != n { return }
+            list.push(mut sites, args)
+        }
+    }
+    if list.is_empty(sites) { return }
+    for i in tables {
+        let mut size: Option[u64] = None
+        for site in sites {
+            let v = check.arg(m, site, i).value
+            let count = table_size(m, c, mut p, nodes, v)
+            if count == None || size != None && count != size {
+                size = None
+                break
+            }
+            size = count
+        }
+        let Some(bits) = size else { continue }
+        let mut pos = fixed
+        for j in 0u64 .. i {
+            if sig.modes[j] == source.syntax.PLAIN { pos += 1 }
+        }
+        let root = ir.value_name(ir.param(b, 0, pos))
+        for k in 0u64 .. list.len(b.insts) {
+            if let ir.Read(address: a, result: r) = b.insts[k] && mask_field(b, a, 1) == Some(root) {
+                b.insts[k] = ir.Const(result: r, bits)
+            }
+        }
+    }
+}
