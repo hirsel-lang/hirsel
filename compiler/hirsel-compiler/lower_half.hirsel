@@ -194,7 +194,7 @@ fn narrow_scalar(mut l: Lower, ty: u32, op: String, args: List[ir.ValueId]) -> i
         return select(mut l, neg, signed, word)
     }
     let test = op == "eq" || op == "lt" || op == "le"
-    let wide = if op == "mul_add" || ty == types.BF16 && !test {
+    let wide = if op == "mul_add" || ty == types.BF16 && (op == "mul" || op == "div") {
         types.F64
     } else {
         types.F32
@@ -845,6 +845,115 @@ fn narrow_reduce(
 
 // One f32 per group. With bf16, a dword already holds the odd lane in
 // position. These shifts do not change signed zeros or flush subnormals.
+fn small_packet(op: String, from: u32, to: u32) -> bool {
+    if op == "widen" || op == "widen_low" || op == "widen_high" || op == "narrow" || op == "narrow_pair" {
+        return types.is_float(from) && types.is_float(to) && from != types.F64 && to != types.F64
+            && (from > types.F16 || to > types.F16)
+    }
+    if !types.is_float(from) || from <= types.F16 { return false }
+    match op {
+        "mul" | "div" => from != types.BF16,
+        "add" | "sub" | "min" | "max" | "sqrt" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" => true,
+        _ => false,
+    }
+}
+
+fn expand_words(mut l: Lower, lane: u32, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    if lane == types.F32 { return ir.dup(xs) }
+    if lane == types.F16 { return half_expand_words(mut l, xs) }
+    let count = list.len(xs) * 64 / types.width(lane)
+    let shape = types.vector_layout(lane, count)
+    let spread = spread_dwords(mut l, shape, xs)
+    if lane == types.BF16 {
+        let bits = constant(mut l, 16)
+        return vector_shift(mut l, "shl_i32", spread, bits)
+    }
+    expand_octets(mut l, lane, spread)
+}
+
+fn choose_words(mut l: Lower, mask: List[ir.ValueId], yes: List[ir.ValueId], no: List[ir.ValueId]) -> List[ir.ValueId] {
+    let a = vector2(mut l, "and", mask, yes)
+    let b = vector2(mut l, "andnot", mask, no)
+    vector2(mut l, "or", a, b)
+}
+
+fn round_words(mut l: Lower, to: u32, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    if to == types.F32 { return ir.dup(xs) }
+    if to == types.F16 { return half_round_words(mut l, xs) }
+    let shape = types.vector_layout(types.U32, list.len(xs) * 2)
+    let b = types.format(to)
+    let drop = 23 - b.fraction
+    let shift = constant(mut l, drop)
+    let top = vector_shift(mut l, "shr_i32", xs, shift)
+    let one = vector_each(mut l, shape, 1)
+    let odd = vector2(mut l, "and", top, one)
+    let bias = (127 - b.bias) << 23
+    let fix = vector_each(mut l, shape, (1u64 << (drop - 1)) - 1)
+    if to == types.BF16 {
+        let base = vector2(mut l, "add_i32", xs, fix)
+        let adjusted = vector2(mut l, "add_i32", base, odd)
+        let bits = vector_shift(mut l, "shr_i32", adjusted, shift)
+        return compact_lanes(mut l, "packus_i32", bits)
+    }
+    let mask = vector_each(mut l, shape, 0x7fffffff)
+    let mag = vector2(mut l, "and", xs, mask)
+    let gap = vector_each(mut l, shape, bias)
+    let rebased = vector2(mut l, "sub_i32", mag, gap)
+    let base = vector2(mut l, "add_i32", rebased, fix)
+    let adjusted = vector2(mut l, "add_i32", base, odd)
+    let normal = vector_shift(mut l, "shr_i32", adjusted, shift)
+    let magic = vector_each(mut l, shape, (128 - b.bias + drop) << 23)
+    let added = vector2(mut l, "add_f32", mag, magic)
+    let small = vector2(mut l, "sub_i32", added, magic)
+    let least = vector_each(mut l, shape, bias + (1u64 << 23))
+    let sub = vector2(mut l, "gt_i32", least, mag)
+    let size = choose_words(mut l, sub, small, normal)
+    let high = constant(mut l, 24)
+    let sign_byte = vector_shift(mut l, "shr_i32", xs, high)
+    let sign_bit = vector_each(mut l, shape, 128)
+    let sign = vector2(mut l, "and", sign_byte, sign_bit)
+    let max = vector_each(mut l, shape, source.number.float_max(b))
+    let large = vector2(mut l, "gt_i32", size, max)
+    let nan = vector_each(mut l, shape, b.nan)
+    let mut limit = ir.dup(nan)
+    if b.infinity {
+        let infinity = vector_each(mut l, shape, infinity_bits(to))
+        let finite = vector2(mut l, "eq_f32", xs, xs)
+        limit = choose_words(mut l, finite, infinity, nan)
+    }
+    let clamped = choose_words(mut l, large, limit, size)
+    let bits = vector2(mut l, "or", sign, clamped)
+    let fixed = if b.infinity { bits } else { choose_words(mut l, large, nan, bits) }
+    let compact = compact_lanes(mut l, "packus_i32", fixed)
+    compact_lanes(mut l, "packus_i16", compact)
+}
+
+fn small_operation(mut l: Lower, op: String, from: u32, to: u32, args: List[List[ir.ValueId]]) -> List[ir.ValueId] {
+    let mut expanded: List[List[ir.ValueId]] = []
+    for a in args { ir.push(mut expanded, expand_words(mut l, from, a)) }
+    let xs = view expanded[0]
+    if op == "widen" || op == "narrow" { return round_words(mut l, to, xs) }
+    if op == "widen_low" || op == "widen_high" {
+        let n = list.len(xs) / 2
+        let first = if op == "widen_low" { 0u64 } else { n }
+        return round_words(mut l, to, slice(xs, first, n))
+    }
+    if op == "narrow_pair" {
+        let mut both = ir.dup(xs)
+        ir.extend(mut both, expanded[1])
+        return round_words(mut l, to, both)
+    }
+    let shape = types.vector_layout(types.F32, list.len(xs) * 2)
+    let result = vector_operation(mut l, op, types.F32, shape, expanded)
+    if !types.is_float(to) {
+        let shorts = compact_lanes(mut l, "packss_i32", result)
+        if types.width(to) == 16 { return shorts }
+        return compact_lanes(mut l, "packss_i16", shorts)
+    }
+    let clean = vector1(mut l, "canonical_f32", result)
+    round_words(mut l, to, clean)
+}
+
 fn dot_column(mut l: Lower, lane: u32, words: List[ir.ValueId], column: u64) -> List[ir.ValueId] {
     let shape = types.vector_layout(types.U32, list.len(words) * 2)
     if lane == types.BF16 {

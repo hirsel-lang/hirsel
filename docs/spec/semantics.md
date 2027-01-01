@@ -100,6 +100,11 @@ is 53. In both cases the working exponent range includes every nonzero
 sum, difference, product, quotient and square root of finite operands as a
 normal number. For example, the least positive `bf16` product is 2⁻²⁶⁶.
 Using binary32 for that product could discard a bit needed for rounding.
+The implementation also uses binary32 directly for bf16 sums, differences
+and square roots. The subnormal sums and differences are exact on the
+binary32 grid. At the other end, binary32 overflow is already beyond the
+bf16 overflow midpoint. A nonzero finite square root is normal in binary32.
+The precision arguments below therefore apply to these operations too.
 
 - A product uses at most 2p significant bits. For a sum or difference, if
   the exponents of the leading bits differ by at most p + 2, alignment and
