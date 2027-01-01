@@ -1562,6 +1562,9 @@ fn next_loop_edit(
                     rounds.multiply -= 1
                     return Some(apply_mul_bound_loop(b, p))
                 }
+            } else if let Some(take w) = checked_row_step(b, f, defs, uses, q, row.rises) {
+                rounds.multiply -= 1
+                return Some(take w)
             }
         }
         rounds.multiply = 0
@@ -2102,6 +2105,155 @@ fn group_reads(b: ir.Body, q: Turning, plan: ReadGroup, uses: List[u64], mut w: 
 }
 
 const MUL_BOUND_ROUNDS: u64 = 4
+
+// Share the nested body. Only the original checked prefix can enter it when
+// the count exceeds the input length or a factor or base exceeds 32 bits.
+// The wrapping step then agrees with every successful checked prefix.
+fn checked_row_step(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    uses: List[u64],
+    q: Turning,
+    rises: List[Rising],
+) -> Option[ir.Body] {
+    let head = b.blocks[q.head]
+    let ir.Branch(condition: cond, yes: stay, no: leave) = head.term else {
+        return None
+    }
+    let t = lane_target(b, stay)
+    if head.insts.len != 1
+        || list.len(q.into) != 1
+        || !q.inside[t]
+        || q.inside[lane_target(b, leave)]
+        || list.len(f.preds[t]) != 1
+        || b.blocks[t].insts.len != 3
+        || b.blocks[t].params.len != 0
+        || list.len(b.origins) != list.len(b.insts)
+        || list.len(b.raises) != list.len(b.blocks) {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        result: test,
+        left: i,
+        right: n,
+    ) = b.insts[int.widen(head.insts.start)] else {
+        return None
+    }
+    let slot = unit_slot(rises, ir.value_name(i))?
+    let enter = q.into[0]
+    let back = q.back[0]
+    let tail = f.src[back]
+    let ir.Jump(edge) = b.blocks[tail].term else {
+        return None
+    }
+    if test != cond
+        || uses[ir.value_name(cond)] != 1
+        || int.widen(edge.id) != back
+        || f.exc[tail]
+        || f.exc[f.src[enter]]
+        || b.edges[enter].args.len != head.params.len
+        || !mul_bound_is_zero(b, defs, b.pool[int.widen(b.edges[enter].args.start) + slot]) {
+        return None
+    }
+    let start: u64 = int.widen(b.blocks[t].insts.start)
+    let ir.Binary(
+        op: ir.Mul,
+        ty: ir.U64,
+        result: product,
+        left: a,
+        right: d,
+        fail: Some(_),
+    ) = b.insts[start] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.U64,
+        result: row,
+        left: l,
+        right: r,
+        fail: Some(_),
+    ) = b.insts[start + 1] else {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        result: ok,
+        left: at,
+        right: len,
+    ) = b.insts[start + 2] else {
+        return None
+    }
+    let ir.Branch(condition: check, yes: pass, ..) = b.blocks[t].term else {
+        return None
+    }
+    if at != i
+        || check != ok
+        || uses[ir.value_name(ok)] != 1
+        || uses[ir.value_name(product)] != 1
+        || a != i && d != i
+        || l != product && r != product
+        || b.edges[int.widen(pass.id)].args.len != 0
+        || !q.inside[lane_target(b, pass)] {
+        return None
+    }
+    let width = if a == i {
+        d
+    } else {
+        a
+    }
+    let base = if l == product {
+        r
+    } else {
+        l
+    }
+    let u = turn_defs(b, q, None)
+    for v in [base, width, n, len] {
+        if made_in(u, ir.value_name(v)) {
+            return None
+        }
+    }
+    let mut w = ir.dup(b)
+    let mut g = fresh_front(b, q)
+    let pre = list.len(w.blocks)
+    let factors = front_word(mut w, mut g, ir.BitOr, ir.value_name(n), ir.value_name(width))
+    let words = front_word(mut w, mut g, ir.BitOr, factors, ir.value_name(base))
+    let half = front_constant(mut w, mut g, STRIDE_WORD)
+    let mut fits = PR_NONE
+    front_less(mut w, mut g, words, half, mut fits)
+    front_less(mut w, mut g, ir.value_name(n), ir.value_name(len), mut fits)
+    let limit = front_word(mut w, mut g, ir.Mul, fits, ir.value_name(n))
+    let into = fresh_edge(mut w, q.head, [])
+    let args = retain_append_pool(mut w, b.edges[enter].args, [ir.value_name(base)])
+    w.edges[int.widen(into.id)].args = args
+    w.edges[enter] = ir.Edge(target: ir.BlockId(id: ir.narrow(pre)), args: pk_range(0, 0))
+    close_block(mut w, mut g, ir.Jump(into))
+    let cold = fresh_edge(mut w, list.len(w.blocks), [])
+    ir.push(mut w.blocks, ir.Block(params: pk_range(0, 0), insts: head.insts, term: head.term))
+    ir.push(mut w.raises, 0)
+    let hot = fresh_edge(mut w, lane_target(b, pass), [])
+    let run = fresh_value(mut w)
+    let cmp = ir.Compare(op: ir.Lt, ty: ir.U64, result: run, left: i, right: value_of(limit))
+    set_block_insts(mut w, q.head, [cmp], [g.origin])
+    let params = retain_append_pool(mut w, head.params, [ir.value_name(row)])
+    w.blocks[q.head].params = params
+    w.blocks[q.head].term = ir.Branch(condition: run, yes: hot, no: cold)
+    let unused = fresh_value(mut w)
+    if let ir.Binary(result: mut result, ..) = w.insts[start + 1] {
+        result = unused
+    }
+    let next = fresh_value(mut w)
+    let jump = fresh_edge(mut w, list.len(w.blocks), [])
+    w.blocks[tail].term = ir.Jump(jump)
+    row_block(mut w, [word_op(ir.Add, next, row, width)], g.origin, ir.Jump(edge))
+    let back_args = retain_append_pool(mut w, b.edges[back].args, [ir.value_name(next)])
+    w.edges[back].args = back_args
+    Some(keep_reached(w, reached_blocks(w)))
+}
 
 // Rewrites a `while` loop whose header compares a scaled induction variable `x * stride` against a
 // loop-invariant checked product `bound = a * b` (both unsigned 64-bit, `x` starting at 0 and
