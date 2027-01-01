@@ -6,6 +6,11 @@ umask 077
 work=$(realpath "${1:?pass stage work directory}")
 install=$(realpath "${2:?pass stage installation}")
 inputs=$(realpath "${3:?pass the bootstrap_zero_rust.sh inputs}")
+case ${4:-} in
+    '') archives=1 ;;
+    --release-prefixes) archives=0 ;;
+    *) echo "unknown kit output mode: $4" >&2; exit 64 ;;
+esac
 cd "$(dirname "$0")/../.."
 tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
 trap 'rm -rf -- "$tests"' EXIT
@@ -144,9 +149,15 @@ for target in "${targets[@]}"; do
     if [[ $target == linux-* ]]; then
         for x in "$t"/runtime/*/*/hirsel-exec-helper; do test -x "$x"; done
     fi
-    HIRSEL_BIN=$work/hirsel python3 -B tools/toolchain-dist/pack-release kit "$target" "$(git rev-parse HEAD)" "$dest" "$out/hirsel-$target.tar.gz"
+    if ((archives)); then
+        HIRSEL_BIN=$work/hirsel python3 -B tools/toolchain-dist/pack-release kit "$target" "$(git rev-parse HEAD)" "$dest" "$out/hirsel-$target.tar.gz"
+    else
+        # A release consumes the checked prefix directly. Its final archive
+        # receives the notices and the executable and byte-limit checks.
+        HIRSEL_BIN=$work/hirsel python3 -B tools/toolchain-dist/pack-release check-kit "$target" "$dest"
+    fi
 done
 # The kit manifest covers the three published kits.
-if [[ ${#targets[@]} == 3 ]]; then
+if [[ $archives == 1 && ${#targets[@]} == 3 ]]; then
     (cd "$out" && "$work/manifest" write >manifest.json && "$work/manifest" verify)
 fi

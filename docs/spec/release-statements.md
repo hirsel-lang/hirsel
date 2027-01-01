@@ -357,17 +357,15 @@ string `Hirsel v2 public fixture ` followed by the label `root`, `record`, `next
 
 ## Promote tagged releases
 
-1. For each new `MAJOR.MINOR.PATCH`, create `release/<MAJOR.MINOR.PATCH>` at the selected commit on
-   main and push the branch to origin. Land release fixes on that branch, then forward-port
-   them to main. For a stable cut, run `tools/ci-dispatch release.yml "$tag" --push-tag`
-   from a clean checkout of the pushed branch head. A prerelease cut runs
-   `tools/toolchain-dist/cut pre "$tag" --commit "$head"` on the signing host instead, which
-   pushes the tag through the same dispatcher only after the candidate qualifies. Use the
-   same branch for prerelease and stable cuts with that version. Each pushed tag is final. If
-   a cut needs fixes, land them on the release branch and choose the next unused version; a
-   prerelease whose qualification fails pushed no tag, so its version stays unused. The
-   dispatcher, Release plan and release gates refuse tags below the source's toolchain
-   distribution floor: the highest of `docs/spec/package-minimum-base`, the first Hirsel that
+1. Choose a full commit SHA already on origin/main. For a prerelease, run
+   `tools/toolchain-dist/cut pre "$tag" --commit "$head" --key "$key"` on the signing host.
+   It pins the source throughout the build, qualifies both architectures, then pushes
+   the annotated tag through `tools/ci-dispatch`. For a stable cut, run
+   `tools/ci-dispatch release.yml "$tag" --push-tag` from a clean checkout of the
+   selected commit. Main can advance during either cut. Each pushed tag is final.
+   Land fixes directly on main. A failed qualification leaves the version unused.
+   The dispatcher, Release plan and release gates refuse tags below the source's
+   toolchain distribution floor, the highest of `docs/spec/package-minimum-base`, the first Hirsel that
    reads the package encoding the source writes, and every vendored package's `min_hirsel`
    (`hirsel run tools/toolchain-dist/images --frozen --grant Stdout --grant Stderr --grant ReadOnlyDir=. -- --terms`). A toolchain below it refuses its own
    vendored packages.

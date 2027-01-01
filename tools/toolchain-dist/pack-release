@@ -59,7 +59,29 @@ def compressed_block(chunk):
     return b"".join(deflate([chunk], 8))
 
 
-def pack(prefix, destination, cache, target, *, expanded_limit=MAX_HOST_EXPANDED_BYTES):
+def cached_fragment(raw, cache, target):
+    entry = query('archive-cache', directory=cache, target=target,
+                  version=zlib.ZLIB_RUNTIME_VERSION, digest=sha(raw))
+    if 'reuse' in entry:
+        return cache / entry['reuse'], 'reused_bytes'
+    member = raw.with_suffix('.compressed')
+    with raw.open('rb') as src, member.open('xb') as sink:
+        sink.writelines(deflate(iter(lambda: src.read(1 << 20), b''), 6))
+        sink.flush()
+        os.fsync(sink.fileno())
+    digest = sha(member)
+    path = cache / (digest + '.deflate')
+    try:
+        os.link(member, path)
+        sync_directory(cache)
+    except FileExistsError:
+        check(sha(path) == digest, f"cached archive fragment {digest} has changed")
+    write_json(cache / entry['receipt'], {'compressed_sha256': digest})
+    member.unlink()
+    return path, 'compressed_bytes'
+
+
+def pack(prefix, destination, cache, target, *, expanded_limit=MAX_HOST_EXPANDED_BYTES, prime=False):
     plan = query('archive-plan', directory=prefix)
     env = dict(os.environ, LC_ALL='C')
     env.pop('TAR_OPTIONS', None)
@@ -83,37 +105,34 @@ def pack(prefix, destination, cache, target, *, expanded_limit=MAX_HOST_EXPANDED
     with tempfile.TemporaryDirectory(dir=cache) as tmp, destination.open("wb") as out:
         work = Path(tmp).resolve()
         out.write(bytes.fromhex("1f8b08000000000000ff"))
-        for index, args in enumerate(plan['fragments']):
-            stream = chunks('gnu', args)
-            if not index or cache is None:
-                out.writelines(deflate(stream, 6))
-                continue
-            raw = work / 'member.tar'
-            with raw.open('wb') as sink:
-                sink.writelines(stream)
-            entry = query('archive-cache', directory=cache, target=target,
-                          version=zlib.ZLIB_RUNTIME_VERSION, digest=sha(raw))
-            if 'reuse' in entry:
-                path = cache / entry['reuse']
-                stats['reused_bytes'] += path.stat().st_size
-            else:
-                member = work / 'compressed'
-                with raw.open('rb') as src, member.open('xb') as sink:
-                    sink.writelines(deflate(iter(lambda: src.read(1 << 20), b''), 6))
-                    sink.flush()
-                    os.fsync(sink.fileno())
-                digest = sha(member)
-                path = cache / (digest + '.deflate')
-                try:
-                    os.link(member, path)
-                    sync_directory(cache)
-                except FileExistsError:
-                    check(sha(path) == digest, f"cached archive fragment {digest} has changed")
-                write_json(cache / entry['receipt'], {'compressed_sha256': digest})
-                stats['compressed_bytes'] += path.stat().st_size
-                member.unlink()
-            with path.open('rb') as src:
-                shutil.copyfileobj(src, out, length=1 << 20)
+        def emit(job):
+            raw, future = job
+            path, kind = future.result()
+            stats[kind] += path.stat().st_size
+            raw.unlink()
+            if not prime:
+                with path.open('rb') as src:
+                    shutil.copyfileobj(src, out, length=1 << 20)
+
+        # Tar and the gzip checksum stay in member order. Only independent
+        # deflate streams run concurrently, with bounded scratch and workers.
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for index, args in enumerate(plan['fragments']):
+                stream = chunks('gnu', args)
+                if not index or cache is None:
+                    out.writelines(deflate(stream, 6))
+                    continue
+                raw = work / f'{index}.tar'
+                with raw.open('wb') as sink:
+                    sink.writelines(stream)
+                pending.append((raw, pool.submit(cached_fragment, raw, cache, target)))
+                if len(pending) == 8:
+                    emit(pending.popleft())
+            while pending:
+                emit(pending.popleft())
+        if prime:
+            return stats
         formats = [fmt for fmt in ('gnu', 'ustar') if plan[fmt]]
         if not formats:
             size += len(END)
@@ -303,6 +322,12 @@ def verify_system_catalog(stage):
     ], check=True)
 
 
+def check_kit(target, stage, *, images=None):
+    verify_system_catalog(stage)
+    return verify_stage_programs(stage, KIT_HOST_TARGETS[target], images=images,
+                                 require_stage=REQUIRED_STAGE_PROGRAMS)
+
+
 def pack_bootstrap(kind, target, commit, stage, output, *, images=None):
     stage = stage.resolve()
     check(not output.resolve().is_relative_to(stage), 'output must be outside the stage')
@@ -321,9 +346,7 @@ def pack_bootstrap(kind, target, commit, stage, output, *, images=None):
     else:
         members = ['.']
         if (stage / 'hirsel').exists():
-            verify_system_catalog(stage)
-            required_executables = verify_stage_programs(stage, KIT_HOST_TARGETS[target], images=images,
-                                                         require_stage=REQUIRED_STAGE_PROGRAMS)
+            required_executables = check_kit(target, stage, images=images)
     env = dict(os.environ, LC_ALL='C')
     env.pop('TAR_OPTIONS', None)
     env.pop('GZIP', None)
@@ -350,8 +373,25 @@ def pack_bootstrap(kind, target, commit, stage, output, *, images=None):
 
 
 def main():
-    if sys.argv[1:2] in (['seed'], ['kit'], ['check-notices']):
+    if sys.argv[1:2] == ['prime-cache']:
+        parser = argparse.ArgumentParser(prog='pack-release prime-cache',
+                                         description='Precompress the immutable Linux kit fragments on the build host.')
+        parser.add_argument('inputs', type=Path)
+        parser.add_argument('archives', type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'):
+            prefix = args.inputs.resolve() / target / 'prefix'
+            stats = pack(prefix, Path(os.devnull), args.archives.resolve(), target, prime=True)
+            print(f'pack-release: {target}: {json.dumps(stats, sort_keys=True)}', flush=True)
+        return
+    if sys.argv[1:2] in (['seed'], ['kit'], ['check-kit'], ['check-notices']):
         parser = argparse.ArgumentParser(prog=f'pack-release {sys.argv[1]}')
+        if sys.argv[1] == 'check-kit':
+            parser.add_argument('target', choices=list(KIT_HOST_TARGETS))
+            parser.add_argument('stage', type=Path)
+            args = parser.parse_args(sys.argv[2:])
+            check_kit(args.target, args.stage.resolve())
+            return
         if sys.argv[1] == 'check-notices':
             parser.add_argument('commit')
             parser.add_argument('archive', type=Path)

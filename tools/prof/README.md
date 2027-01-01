@@ -125,9 +125,9 @@ capture `spin.hprof` from `tools/tests/prof-gate/spin` built with `--release`,
 and `memory.hprof` from `target/prof-workloads/linux-x86_64` with
 `--mem --set host.prof.mem_rate=1`, which records every allocation.
 
-The cross builds emit objects for the same checked reader and link them with the target
-runtime. The x86-64 profiler is a PIE that needs only libc, the ARM64 Linux one is static and
-the Mac one links libSystem.
+On Linux x86-64 and ARM64, the profiler is a libc PIE with an embedded reader.
+Each reader links its target's Tasks shell to support mapped profile data.
+The Mac profiler links the checked reader object with libSystem.
 The pinned release CLIs predate the `prof` subcommand. Invoke the installed
 executable directly, with `--cli /absolute/path/to/hirsel` before `run` for
 a package build. The staged x86 CLI above also supports `hirsel prof run`.

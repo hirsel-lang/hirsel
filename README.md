@@ -30,7 +30,7 @@ hirsel dev
 
 Open the printed address over HTTP. In another terminal in `notes`, run `hirsel dev token` and paste the result into the sign-in form.
 
-Create a library with `hirsel new example.com/mylib --lib`. Follow [First day with Hirsel](docs/FIRST-DAY.md) to add a library, develop a Place, and deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)). On `main` (upcoming `v0.6.0-pre`), multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hdata`, and package encoding 7 requires `min_hirsel: "0.6.0"`.
+Create a library with `hirsel new example.com/mylib --lib`. Follow [First day with Hirsel](docs/FIRST-DAY.md) to add a library, develop a Place, and deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)). On `main`, multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hdata`, and package encoding 7 requires `min_hirsel: "0.6.0"`.
 
 - **Native and deterministic.** The compiler emits native code for development and release and always applies its optimizations; compute kits can also target Wasm32. Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
 - **Explicit authority and budgets.** Capabilities enter through parameters and grants, byte and step budgets bound execution, and `hirsel audit` reports what each dependency can reach. [Capabilities](docs/spec/capabilities.md) · [Budgets](docs/spec/budgets.md) · [Audit](docs/spec/cli-tools.md#auditing-dependencies)

@@ -100,19 +100,6 @@ fn c_compiler(target: String) -> Result[String, String] {
     }
 }
 
-// Links one static Linux program from objects and the runtime archive. An ARM64 one
-// that holds compiled Hirsel starts its text above what the runtime maps for it.
-fn static_link(target: String, options: String, objects: List[String]) -> Result[Step, String] {
-    let mut words: List[String] = []
-    if target == "linux-arm64" && !list.is_empty(objects) {
-        list.push(mut words, "-Wl,-Ttext-segment=0x800000")
-    }
-    add(mut words, ["-static", "-pthread", "-no-pie", clone(options)])
-    add(mut words, objects)
-    add(mut words, ["tool/runtime-archive", "-o", "image"])
-    Ok(Step(tool: c_compiler(target)?, words: take words, out: ""))
-}
-
 // Links one Mac program from the system library's stub and objects.
 fn mac_link(entry: String, objects: List[String]) -> Step {
     let mut words: List[
@@ -792,8 +779,8 @@ fn place_client(target: String) -> Result[Recipe, String] {
 
 // The profiler is its own launcher followed by the program that launcher starts.
 fn prof(target: String) -> Result[Recipe, String] {
-    if target != "linux-x86_64" {
-        return linked_prof(target)
+    if target == "darwin-arm64" {
+        return darwin_prof()
     }
     // Built on its own, because the workspace around it does not list it.
     let image = "prof_image"
@@ -806,6 +793,12 @@ fn prof(target: String) -> Result[Recipe, String] {
         String,
     ] = ["--runtime-build", "--emit=obj", "--target=\(target)", "tools/prof/native/*.hirsel"]
     add(mut words, files)
+    let shell = tasks_shell(target)?
+    let mut reader: List[String] = ["build", clone(image), "--frozen"]
+    if target != host_target() {
+        add(mut reader, ["--target", triple(target)?, "--runtime", "kit/\(shell)"])
+    }
+    add(mut reader, ["-o", "program"])
     Ok(Recipe(
         mounts: [(clone(image), "core/hosts/prof_image")],
         texts: [],
@@ -814,7 +807,7 @@ fn prof(target: String) -> Result[Recipe, String] {
         trees: [],
         files: take files,
         // The reader maps debug sections, which needs the resource runtime.
-        kit: [tasks_shell(target)?],
+        kit: [take shell],
         lock: "",
         uses: hosted(["rt-build"]),
         linker: "",
@@ -830,48 +823,30 @@ fn prof(target: String) -> Result[Recipe, String] {
                 ],
                 out: "launcher",
             ),
-            Step(
-                tool: "hirsel",
-                words: ["build", clone(image), "--frozen", "-o", "program"],
-                out: "",
-            ),
+            Step(tool: "hirsel", words: take reader, out: ""),
             Step(tool: "join", words: ["launcher", "program"], out: "image"),
         ],
         image: "image",
     ))
 }
 
-// The profiler for the other targets is one program: its reader compiled to an object,
-// and the supervisor and launcher around it.
-fn linked_prof(target: String) -> Result[Recipe, String] {
-    let mac = target == "darwin-arm64"
+// Darwin links the reader object into its native supervisor.
+fn darwin_prof() -> Result[Recipe, String] {
+    let target = "darwin-arm64"
     let image = "prof_image"
     let launcher = "runtime/hirsel-launcher-shell"
-    let mut sources: List[String] = []
-    let mut units: List[String] = ["\(launcher)/native"]
-    let mut host_files: List[String] = ["\(launcher)/archive.hirsel"]
-    let mut objects: List[String] = ["supervisor.o", "reader.o", "host.o"]
+    let sources: List[String] = ["tools/prof/darwin.hirsel"]
+    let units: List[String] = ["\(launcher)/native", "\(launcher)/darwin"]
+    let host_files: List[
+        String,
+    ] = [
+        "\(launcher)/archive.hirsel",
+        "runtime/kit/prepared_arm64/host.hirsel",
+        "runtime/kit/prepared_arm64/darwin.hirsel",
+    ]
+    let objects: List[String] = ["supervisor.o", "reader.o", "host.o", "tool/runtime-archive"]
     let build: List[String] = ["--runtime-build", "--target=\(target)", "--emit=obj"]
     let mut supervisor = clone(build)
-    if mac {
-        list.push(mut units, "\(launcher)/darwin")
-        list.push(mut sources, "tools/prof/darwin.hirsel")
-        list.push(mut host_files, "runtime/kit/prepared_arm64/host.hirsel")
-        list.push(mut host_files, "runtime/kit/prepared_arm64/darwin.hirsel")
-    } else {
-        list.push(mut units, "\(launcher)/linux")
-        for name in ["pages", "perf", "records", "retain"] {
-            list.push(mut sources, "runtime/hirsel-prof-native/\(name).hirsel")
-        }
-        list.push(mut sources, "tools/prof/linked.hirsel")
-        list.push(mut host_files, "\(launcher)/arm64.hirsel")
-        for suffix in ["", "_linux", "_arm64", "_linux_arm64"] {
-            list.push(mut host_files, "tools/self-hosting/prepared_host\(suffix).hirsel")
-        }
-        list.push(mut host_files, "runtime/kit/prepared_arm64/host.hirsel")
-        list.push(mut host_files, "runtime/kit/prepared_arm64/linux.hirsel")
-        list.push(mut supervisor, "tools/prof/native/*.hirsel")
-    }
     add(mut supervisor, sources)
     let mut hosts = clone(build)
     for dir in units {
@@ -894,66 +869,7 @@ fn linked_prof(target: String) -> Result[Recipe, String] {
     ]
     let mut files = take sources
     add(mut files, host_files)
-    let mut kit: List[String] = ["toolchain/std@1.capture"]
-    let mut linker = ""
-    if mac {
-        list.push(mut kit, MAC_SYSTEM)
-        list.push(mut objects, "tool/runtime-archive")
-        list.push(mut steps, mac_link("_hirsel_core_prof_main", objects))
-    } else {
-        // This launcher starts compiler workers through the serving runtime.
-        let mut serving = clone(build)
-        for name in [
-            "abi",
-            "activation",
-            "common",
-            "child",
-            "platform/linux",
-            "delegation",
-            "compiler_layout",
-            "compiler_cache",
-            "compiler_calls",
-            "compiler_worker",
-            "compiler_stream",
-            "compiler_service",
-            "compiler_launch",
-        ] {
-            list.push(mut serving, "runtime/hirsel-serving-linux/\(name).hirsel")
-            list.push(mut files, "runtime/hirsel-serving-linux/\(name).hirsel")
-        }
-        list.push(mut serving, "runtime/hirsel-linux-custody/*.hirsel")
-        list.push(mut units, "runtime/hirsel-linux-custody")
-        let entry = "runtime/kit/prepared_entry_arm64_linux.s"
-        list.push(mut files, clone(entry))
-        list.push(mut units, "tools/prof/native")
-        add(mut objects, ["serving.o", "sys.o"])
-        linker = c_compiler(target)?
-        for step in [
-            Step(tool: "rt-build", words: take serving, out: "serving.o"),
-            // The assembly source's return from a signal, without its slots.
-            Step(
-                tool: "/usr/bin/sed",
-                words: [
-                    "-n",
-                    "/^\\.globl hirsel_sigreturn/,/^\\.macro slot/{/^\\.macro slot/!p}",
-                    take entry,
-                ],
-                out: "sys.s",
-            ),
-            Step(tool: "/usr/bin/aarch64-linux-gnu-as", words: ["-o", "sys.o", "sys.s"], out: ""),
-            Step(
-                tool: "/usr/bin/aarch64-linux-gnu-objcopy",
-                words: ["--keep-global-symbol=hirsel_core_prof_main", "supervisor.o"],
-                out: "",
-            ),
-        ] {
-            list.push(mut steps, clone(step))
-        }
-        list.push(
-            mut steps,
-            static_link(target, "-Wl,--defsym,main=hirsel_core_prof_main,-z,noexecstack", objects)?,
-        )
-    }
+    list.push(mut steps, mac_link("_hirsel_core_prof_main", objects))
     Ok(Recipe(
         mounts: [(clone(image), "core/hosts/prof_image")],
         texts: [],
@@ -961,14 +877,14 @@ fn linked_prof(target: String) -> Result[Recipe, String] {
         units: take units,
         trees: [],
         files: take files,
-        kit: take kit,
+        kit: ["toolchain/std@1.capture", MAC_SYSTEM],
         lock: "",
         uses: [
             ("rt-build", host_target()),
             ("prof-emitter", host_target()),
             ("runtime-archive", clone(target)),
         ],
-        linker: take linker,
+        linker: "",
         steps: take steps,
         image: "image",
     ))

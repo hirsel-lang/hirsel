@@ -212,8 +212,8 @@ release: a release build, a start of each shipped program, a start with
 `--hirsel-secret`, and a build with a stated place allowance.
 
 The signing host cuts a prerelease with
-`tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`. SHA must be the head
-of origin's `release/X.Y.Z` branch, and origin must not have TAG yet. Before any
+`tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`. Choose a full SHA on
+origin/main and an unused tag. New landings can advance main during the cut. Before any
 tag exists the cut takes the same fast path as a canary: it runs the release
 gates at SHA, builds both Linux hosts and smokes each through a clean
 install-and-run. It does not wait on tier M's
@@ -224,12 +224,34 @@ annotated tag, through `tools/ci-dispatch release.yml TAG --push-tag` from the
 builder checkout at SHA, so the tag records a passed gate and a red never burns
 a version. Without `--key` the cut stops after pushing the tag.
 A canary checks notices and both exact clean install-and-run results.
-Prerelease and canary builds produce both Linux hosts on the x86-64 signing host.
-It checks each host's glibc floor and smokes a clean install before it publishes.
-The ARM64 smoke runs in a `linux/arm64` container under the host's QEMU 9.2 or
-later, registered with binfmt under the open-binary flag (`O`). Assembly runs the
-ARM64 CLI under the `qemu-aarch64` on `PATH`, which must also be 9.2 or later: older
-ones do not report mount IDs, and the CLI then refuses its own toolchain files. Signing refuses a missing or extra Linux host. Stable promotion takes `--stable-run RUN` and checks
+A prerelease or canary builds one native compiler and uses it to assemble
+both Linux prefixes. To offload compilation, run
+`tools/toolchain-dist/build --prepare-linux /absolute/new-directory` in a
+clean checkout of the exact commit on a trusted Linux x86-64 builder. Copy
+the resulting directory with permissions intact. Set
+`HIRSEL_RELEASE_LINUX` to that directory on the signing host. The controller
+checks the commit, target, every file digest and mode before reuse. These
+unsigned inputs contain no signing keys. Without the variable the controller
+builds the same pair locally. Version stamping and signing happen on the
+signing host.
+
+To offload compression too, run
+`tools/toolchain-dist/pack-release prime-cache INPUTS ARCHIVES` on that
+builder. Copy the contents of `ARCHIVES` into the controller's private
+`archives/` directory, preserving permissions. Reuse requires the exact tar
+bytes, target, codec version and verified compressed digest. A different
+helper or version stamp invalidates only the affected fragments. With or
+without the cache, tar order and the compressed bytes are identical.
+
+Use `HIRSEL_RELEASE_NATIVE_ARM=github` to run a clean ARM64 install on a
+native GitHub runner. The controller sends only the install fixture, smoke
+script and installer inputs via a temporary draft, verifies the transfer
+digest and removes the draft. The default local ARM64 smoke needs QEMU 9.2
+or later registered with binfmt's open-binary flag. Cross assembly needs
+`qemu-aarch64` 9.2 or later on the builder to report mount IDs.
+
+Signing requires both exact Linux hosts. Stable promotion takes
+`--stable-run RUN` and checks
 the full green release and attested exact Linux inventory before it signs a
 pointer. Signing keys remain on that host.
 
@@ -237,7 +259,7 @@ The ready-candidate controller runs on the signing host. Start with a
 prepared controller checkout and state owned by the signing user. The
 `cut prepare COMMIT TAG` (canary) and `cut pre TAG --commit SHA` commands
 persist the exact request before building. Run the same command after an
-interruption. It keeps two builder worktrees, retains completed host stages,
+interruption. It reuses the builder checkout, rechecks completed host stages,
 and marks the candidate ready only after both exact installer smokes pass.
 Use `cut status TAG` for the stored result.
 

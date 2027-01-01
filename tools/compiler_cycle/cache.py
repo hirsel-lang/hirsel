@@ -1974,6 +1974,29 @@ def _pinned(path: Path, root: Path) -> list[str]:
     return [_within(path, root), sha256_bytes(_read_regular_nofollow(path, max_bytes=64 << 20))]
 
 
+def stage_release_kit(out: Path, *, root: Path = ROOT, seed: Path | None = None) -> None:
+    """Rebind an exact, verified full compiler and its shells with no private helpers.
+
+    Copying a publisher's full kit would ship its remote client. Only reuse
+    the fixpoint when every source and shell pin matches the current tree.
+    """
+    seed = _resolve_seed(seed, root)
+    held = seed.parent
+    shells = None
+    if _is_kit(held) and (held / KIT_INPUTS).is_file():
+        if _unlike(held, _kit_inputs(root)) is None:
+            shells = _held_shells(held)
+    if shells:
+        receipt = stage_hirsel(out, root=root, seed=seed, skip_fixpoint=True, **shells)
+        if _compiler_digest(out / "hirsel") != _compiler_digest(seed):
+            raise Refused("release compiler differs from the verified full kit")
+        print(f"release: reused verified compiler and shells, {_receipt_detail(receipt)}", flush=True)
+    else:
+        stage_shell_kit(out, root=root, seed=seed)
+    if (out / KIT_PROGRAMS / "remote-client").exists():
+        raise Refused("release stage contains a remote client")
+
+
 def stage_distribution(kit: Path, name: str, out: Path, *, arm64: bool, root: Path = ROOT) -> Path:
     """Build distribution program `name` with the x86-64 `kit` into the new directory `out`."""
     if not arm64:

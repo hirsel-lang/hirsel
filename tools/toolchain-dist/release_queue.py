@@ -104,18 +104,11 @@ class Queue:
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.repository, *args], text=True).strip()
 
-    def fetch(self, kind, tag=None):
-        refs = [f"+refs/heads/main:{MAIN}"]
-        heads = [MAIN]
-        if kind == "pre":
-            series = ".".join(map(str, version_core(tag)))
-            branch = f"refs/heads/release/{series}"
-            if self.git("ls-remote", "--heads", "origin", branch):
-                ref = f"refs/hirsel-release/release/{series}"
-                refs.append(f"+{branch}:{ref}")
-                heads.append(ref)
-        self.git("fetch", "--quiet", "--tags", "origin", *refs)
-        return tuple(self.git("rev-parse", ref) for ref in heads)
+    def fetch_main(self):
+        # Both channels qualify an immutable commit on main. New landings can
+        # advance main while the two Linux hosts are being built and checked.
+        self.git("fetch", "--quiet", "--tags", "origin", f"+refs/heads/main:{MAIN}")
+        return self.git("rev-parse", MAIN)
 
     def ancestor(self, older, newer):
         return subprocess.run(["git", "-C", self.repository, "merge-base", "--is-ancestor", older, newer],
@@ -128,10 +121,10 @@ class Queue:
         check(COMMIT.fullmatch(commit), "expected a full source commit")
         return query("canary-tag", commit=commit, now=int(now), floor=floor, source=self.floor(commit))
 
-    def validate(self, kind, commit, tag, heads):
+    def validate(self, kind, commit, tag, main):
         check(COMMIT.fullmatch(commit), "expected a full source commit")
-        check(self.git("cat-file", "-t", commit) == "commit" and any(self.ancestor(commit, head) for head in heads),
-              f"{commit} is outside the release's origin ancestry")
+        check(self.git("cat-file", "-t", commit) == "commit" and self.ancestor(commit, main),
+              f"{commit} is outside origin/main")
         check(version_core(tag) >= self.floor(commit) and tag_class(tag) == kind,
               f"{tag} does not match the candidate's class and distribution floor")
         if kind == "canary":
@@ -156,8 +149,8 @@ class Queue:
         check(request is not None and request["tag"] == tag, f"no exact request for {tag}")
         return directory, request
 
-    def request(self, kind, commit, tag, heads):
-        self.validate(kind, commit, tag, heads)
+    def request(self, kind, commit, tag, main):
+        self.validate(kind, commit, tag, main)
         directory = self.candidates / tag
         directory.mkdir(mode=0o700, exist_ok=True)
         sync_directory(self.candidates)

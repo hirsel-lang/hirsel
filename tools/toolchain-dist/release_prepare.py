@@ -12,7 +12,7 @@ import time
 import release_decision
 from hdata import query, verify
 from release_queue import read_json, remember, sync_directory, sync_files, write_bytes, write_json
-from release_record import check, decode, encode, git_material
+from release_record import check, decode, encode, git_material, sha
 
 DIST = Path("tools/toolchain-dist")
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
@@ -51,6 +51,8 @@ def gates(directory, request, checkout):
     """Run the release gates at the candidate's commit; canary and prerelease share this fast gate."""
     gate_path = directory / "gates.json"
     if result := read_json(gate_path):
+        check(result.get("commit") == request["commit"] and result.get("tag") == request["tag"]
+              and result.get("release_gates") == "passed", "release gate receipt belongs to another request")
         return result
     started = time.monotonic()
     failure = directory / "gate-failure.json"
@@ -68,11 +70,12 @@ def gates(directory, request, checkout):
 
 
 def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, archive_cache=None,
-               docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None):
+               docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None, pair=None):
     environment = dict(os.environ, RELEASE_TAG=tag)
     work.mkdir(mode=0o700, parents=True)
     prefix = work / 'prefix'
     plan = verify("linux-plan", target=target, tag=tag, work=str(work), release=str(release), rolling=rolling,
+                  pair=str(pair) if pair else None,
                   cache=str(archive_cache) if archive_cache else None,
                   key=str(docs_signing_key) if docs_signing_key else environment.get("HIRSEL_DOCS_SIGNING_KEY") or None,
                   root=str(docs_trust_root) if docs_trust_root else environment.get("HIRSEL_DOCS_TRUST_ROOT") or None,
@@ -93,6 +96,9 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
 def smoke(checkout, target, tag, digest, mount, invoke, *, public=False, rolling=False):
     plan = verify("linux-smoke", target=target, tag=tag, digest=digest, mount=str(mount),
                   smoke=str(checkout / DIST / "smoke"), public=public, rolling=rolling)
+    if target == TARGETS[1] and os.getenv("HIRSEL_RELEASE_NATIVE_ARM") == "github":
+        from release_publish import native_arm_install
+        return native_arm_install(checkout, mount, plan, public=public)
     invoke(*plan["build"], input=plan["recipe"].encode(), stdout=subprocess.DEVNULL)
     invoke(*plan["run"])
 
@@ -129,14 +135,29 @@ def qualify(checkout, tag, commit, work, release, *, rolling, invoke=None, build
     return candidate
 
 
-def build_one(directory, request, checkout, target, cache, *, docs_signing_key=None):
+def build_identity(request, target, docs_signing_key):
+    return dict(commit=request["commit"], tag=request["tag"], target=target,
+                signed_docs=bool(docs_signing_key or os.getenv("HIRSEL_DOCS_SIGNING_KEY")))
+
+
+def build_tools(directory):
+    return {path.name: sha(path) for path in (directory / "build").iterdir() if path.is_file()}
+
+
+def completed_build(directory, request, target, docs_signing_key):
     finished = directory / target
-    if finished.is_dir():
-        done = read_json(finished / "build.json")
-        if done and done.get("commit") == request["commit"] and done.get("target") == target:
-            return done
-        # A finished build of another revision is never reused for this one.
-        shutil.rmtree(finished)
+    done = read_json(finished / "build.json")
+    identity = build_identity(request, target, docs_signing_key)
+    if not done or any(done.get(key) != value for key, value in identity.items()):
+        return None
+    check(done.get("tools") == build_tools(finished)
+          and done.get("assets") == query("build-assets", directory=finished / "assets"),
+          f"{target}: cached release assets or tools changed")
+    return done
+
+
+def build_one(directory, request, checkout, target, cache, *, docs_signing_key=None, pair=None):
+    finished = directory / target
     start = time.monotonic()
     run = partial(run_in, checkout)
     with TemporaryDirectory(prefix=f".{target}-", dir=directory) as raw:
@@ -148,13 +169,16 @@ def build_one(directory, request, checkout, target, cache, *, docs_signing_key=N
         work = destination / "build"
         build_host(checkout, target, request["tag"], work, assets,
                    invoke=run, rolling=request["kind"] == "canary", archive_cache=cache,
-                   docs_signing_key=docs_signing_key)
-        result = dict(commit=request["commit"], target=target, seconds=round(time.monotonic() - start, 3),
+                   docs_signing_key=docs_signing_key, pair=pair)
+        result = dict(**build_identity(request, target, docs_signing_key),
+                      seconds=round(time.monotonic() - start, 3), tools=build_tools(destination),
                       assets=query("build-assets", directory=assets))
         write_json(destination / "build.json", result)
         sync_files(assets)
         sync_files(destination / "build")
         sync_directory(destination)
+        if finished.exists():
+            finished.rename(scratch / "previous")
         destination.replace(finished)
         sync_directory(directory)
         return result
@@ -224,9 +248,20 @@ def build_candidate(queue, directory, request, *, docs_signing_key=None):
     started = time.monotonic()
     proven = gates(directory, request, x86)
     cache = queue.directory / "archives"
-    # Both builds share the compiler's build cache, so the ARM64 one reuses the x86-64 stages.
-    builds = {target: build_one(directory, request, x86, target, cache, docs_signing_key=docs_signing_key)
-              for target in TARGETS}
+    builds = {t: completed_build(directory, request, t, docs_signing_key) for t in TARGETS}
+    missing = [target for target, result in builds.items() if not result]
+    if missing:
+        supplied = os.getenv("HIRSEL_RELEASE_LINUX")
+        pair = Path(supplied).resolve(strict=True) if supplied else directory / "linux-inputs"
+        if not supplied and not pair.exists():
+            env = dict(os.environ)
+            env.pop("HIRSEL_DOCS_SIGNING_KEY", None)
+            run_in(x86, DIST / "build", "--prepare-linux", pair, env=env)
+        for target in missing:
+            builds[target] = build_one(directory, request, x86, target, cache,
+                                       docs_signing_key=docs_signing_key, pair=pair)
+        if not supplied:
+            shutil.rmtree(pair)
     ready = seal(directory, request, x86, {"gates": proven, "builds": builds})
     ready["attempt_seconds"] = round(time.monotonic() - started, 3)
     return ready

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 import time
 from urllib.request import Request, urlopen
@@ -14,7 +15,7 @@ from urllib.request import Request, urlopen
 import release_prepare
 import release_decision
 from hdata import query, verify
-from release_queue import DAY, RETENTION, read_json, sync_directory, sync_files, write_bytes
+from release_queue import DAY, RETENTION, Queue, read_json, sync_directory, sync_files, write_bytes, write_json
 from release_record import check, encode, rolling_instant, sha
 
 TOOLS = Path(__file__).resolve().parent
@@ -31,6 +32,80 @@ def invoke(*args, **kwargs):
 
 def output(*args):
     return invoke(*args, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def install_payload(checkout, directory, mount, plan, *, public):
+    """Transport only the disposable candidate or public worker and the exact smoke plan."""
+    for name, body in (("Dockerfile", plan["recipe"]), ("install-command", plan["run"][-1])):
+        (directory / name).write_text(body)
+    keys = ("--env=SMOKE_TARGET=", "--env=SMOKE_ARCHIVE=", "--env=HIRSEL_VERSION=")
+    environment = [arg[6:] for arg in plan["run"] if arg.startswith(keys)]
+    check(len(environment) == len(keys) and all("\n" not in line for line in environment),
+          "invalid Linux install environment")
+    (directory / "host.env").write_text("\n".join(environment) + "\n")
+    archive = directory / "install.tar"
+    with tarfile.open(archive, "w", dereference=True) as tar:
+        tar.add(checkout / release_prepare.DIST / "smoke", "smoke")
+        for name in ("Dockerfile", "host.env", "install-command"):
+            tar.add(directory / name, name)
+        tar.add(mount, "worker" if public else "candidate")
+    return archive
+
+
+def dispatch_install(queue, asset, digest):
+    workflow = "release-install.yml"
+    job = "Install " + digest
+    dispatch = release_prepare.checkout_at(queue, "install-controller", queue.fetch_main())
+    release_prepare.run_in(dispatch, "tools/ci-dispatch", workflow, "main",
+                           "-f", f"asset={asset}", "-f", f"sha256={digest}")
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        runs = json.loads(output("gh", "run", "list", "--workflow", workflow, "--event", "workflow_dispatch",
+                                 "--limit", "3", "--json", "databaseId,url"))
+        for run in runs:
+            run_id = str(run["databaseId"])
+            jobs = json.loads(output("gh", "run", "view", run_id, "--json", "jobs"))["jobs"]
+            if any(row["name"] == job for row in jobs):
+                print(f"release: native ARM64 install {run['url']}", flush=True)
+                invoke("gh", "run", "watch", run_id, "--exit-status", "--interval", "10",
+                       stdout=subprocess.DEVNULL, timeout=1200)
+                result = json.loads(output("gh", "run", "view", run_id, "--json", "jobs,conclusion,url"))
+                check(result["conclusion"] == "success" and any(
+                    row["name"] == job and row["conclusion"] == "success" for row in result["jobs"]),
+                    f"{run['url']}: native ARM64 install did not run successfully")
+                return result
+        time.sleep(5)
+    raise ValueError(f"no hosted ARM64 install for payload {digest}")
+
+
+def native_arm_install(checkout, mount, plan, *, public):
+    """Run the same installer in a native ARM64 container, before or after publication."""
+    state = Path(os.environ["HIRSEL_RELEASE_STATE"])
+    queue = Queue(state, checkout)
+    with TemporaryDirectory(prefix="native-arm-", dir=state) as work:
+        archive = install_payload(checkout, Path(work), mount, plan, public=public)
+        digest = sha(archive)
+        name = f"install-test-{digest}"
+        # A draft provides authenticated, short-lived storage. Never create a tag.
+        draft = json.loads(output("gh", "api", "--method", "POST", RELEASES_API,
+                                  "-f", f"tag_name={name}", "-f", "target_commitish=main",
+                                  "-F", "draft=true", "-F", "prerelease=true", "-f", "make_latest=false"))
+        check(draft["draft"] and draft["tag_name"] == name, "unexpected install draft")
+        endpoint = f"{RELEASES_API}/{draft['id']}"
+        try:
+            item = json.loads(output("gh", "api", "--method", "POST",
+                                     f"https://uploads.github.com/{endpoint}/assets",
+                                     "--header", "Content-Type: application/octet-stream", "-f", "name=install.tar",
+                                     "--input", archive))
+            check(item["digest"] == "sha256:" + digest, "ARM64 install upload digest differs")
+            result = dispatch_install(queue, item["id"], digest)
+            receipts = state / "install-receipts"
+            receipts.mkdir(mode=0o700, exist_ok=True)
+            write_json(receipts / f"{digest}.json", dict(input_sha256=digest, public=public, run=result))
+        finally:
+            current = json.loads(output("gh", "api", endpoint))
+            check(current["draft"] and current["tag_name"] == name, "install draft changed")
+            invoke("gh", "api", "--method", "DELETE", endpoint)
 
 
 def origin_tag(queue, tag):

@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from threading import Lock
 
@@ -190,19 +191,26 @@ def check_release_tag(tag):
     return query('check-tag', directory=ROOT, tag=tag)
 
 
+@lru_cache(maxsize=32)
 def distribution_floor(repository, commit):
+    """Read the exact source once. Fetching one blob per vendor starts hundreds of Git processes."""
     git = ['git', '-C', repository]
-    names = subprocess.check_output([*git, 'ls-tree', '-r', '-z', '--name-only', commit, '--',
-                                     'docs/spec/package-minimum-base', 'compiler/hirsel-source/content.hirsel',
-                                     'core/vendor'])
-    with tempfile.TemporaryDirectory() as work:
-        for name in names.decode().split('\0')[:-1]:
-            if Path(name).is_absolute() or '..' in Path(name).parts:
-                raise ValueError(f'invalid release input path: {name}')
-            dest = Path(work) / name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with dest.open('xb') as stream:
-                subprocess.run([*git, 'show', f'{commit}:{name}'], stdout=stream, check=True)
+    paths = ['docs/spec/package-minimum-base', 'compiler/hirsel-source/content.hirsel']
+    if subprocess.check_output([*git, 'ls-tree', commit, '--', 'core/vendor']):
+        paths.append('core/vendor')
+    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile() as source:
+        subprocess.run([*git, 'archive', '--format=tar', commit, '--', *paths], stdout=source, check=True)
+        source.seek(0)
+        with tarfile.open(fileobj=source, mode='r:') as tree:
+            for entry in tree:
+                path = Path(entry.name)
+                if path.is_absolute() or '..' in path.parts or not (entry.isfile() or entry.isdir()):
+                    raise ValueError(f'invalid release input path: {entry.name}')
+                if entry.isfile():
+                    dest = Path(work) / path
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with tree.extractfile(entry) as src, dest.open('xb') as out:
+                        shutil.copyfileobj(src, out)
         return tuple(map(int, query('floor', directory=work).split('.')))
 
 
@@ -464,7 +472,7 @@ def programs(image, work, mode, *, output=None, node=None, tsc=None, target=None
             if path.is_file():
                 path.chmod(0o500)
                 shutil.move(path, output / path.name)
-        if mode in ('darwin', 'linux'):
+        if mode == 'darwin':
             (run / 'platform_main').chmod(0o500)
             shutil.move(run / 'platform_main', work / 'platform_main')
 

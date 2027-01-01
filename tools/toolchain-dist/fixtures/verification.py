@@ -641,7 +641,8 @@ def archive(op, args):
             return [[m.name, hashlib.sha256(stream.extractfile(m).read()).hexdigest() if m.isfile()
                      else m.linkname, m.mode] for m in stream]
     elif op == 'pack':
-        return pack['pack'](prefix, Path(args[0]), Path('cache') if len(args) > 1 else None, 'x86')
+        cache = Path(args[1]) if len(args) > 1 else None
+        return pack['pack'](prefix, Path(args[0]), cache, 'x86')
     elif op == 'limit':
         return pack['MAX_HOST_ARCHIVE_BYTES']
     elif op == 'size':
