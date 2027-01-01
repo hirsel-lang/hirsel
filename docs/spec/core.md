@@ -427,7 +427,7 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   `noalloc`. They check spare capacity once, store the whole word at the current end
   (at any alignment) and return `true`. If it does not fit they return `false` before
   writing any byte. Neither grows the buffer. For the bit pattern of a float, pass
-  `float.to_bits32(x)` or `float.to_bits64(x)` as the word.
+  `float.to_bits16(x)`, `float.to_bits32(x)` or `float.to_bits64(x)` as the word.
   `list.set_word_le(mut b, at, x)` and `list.set_word_be(mut b, at, x)` overwrite the two,
   four or eight bytes of `b` from the byte offset `at` with `x` in that order, at any
   alignment; the type of `x`, which must be `u16`, `u32` or `u64`, fixes the width. Unless `at` plus the width is at most `len`,
@@ -789,8 +789,12 @@ Outcome: success.
   give 1 at exponent zero. The loops square only when another exponent bit
   remains, with at most 32 product multiplications and 31 squarings.
   These generic operations allocate nothing.
-- **Floats.** `float.from_int` and `float.narrow` round to nearest, ties to even; `float.to_int` rounds
-  toward zero and returns `NaN` or `OutOfRange`. `float.from_bits32` and `from_bits64` return
+- **Floats.** `float.widen16` converts binary16 to binary32, `float.widen16_to64`
+  converts binary16 to binary64 and `float.widen` converts binary32 to binary64.
+  Widening is exact. The inverse operations `float.narrow16`, `float.narrow64_to16`
+  and `float.narrow` round once to nearest, ties to even, as does `float.from_int`.
+  `float.to_int` rounds
+  toward zero and returns `NaN` or `OutOfRange`. `float.from_bits16`, `from_bits32` and `from_bits64` return
   the canonical NaN of [SEM-2](semantics.md#sem-2-floats) for every NaN pattern and the
   exact value for every other pattern, so a round trip through the bits is exact except that
   every NaN becomes canonical. These, with `char.from_u32` and `char.to_u32`, are all the

@@ -677,7 +677,7 @@ native address or specify a dispatch slot. The C column below describes the arch
 | Hirsel | C (System V for the target) | rule |
 |---|---|---|
 | `u8` `u16` `u32` `u64` `i8` `i16` `i32` `i64` | `uint8_t` .. `int64_t` | by value |
-| `f32`, `f64` | `float`, `double` | by value; a NaN result becomes SEM-2's one NaN |
+| `f16`, `f32`, `f64` | `_Float16`, `float`, `double` | by value; a NaN result becomes SEM-2's one NaN |
 | result `()` or no result | `void` | |
 | `b: List[T]`, `T` a type of the first two rows | `const C *b_ptr, uint64_t b_len`, `C` the C type of `T` | an **immutable loan** |
 | `mut b: List[T]`, `T` a type of the first two rows | `C *b_ptr, uint64_t b_len` | an **exclusive loan** |
@@ -705,7 +705,7 @@ run can call it itself (FFI-6). A release that also has a handle result, a secon
 any other parameter is refused here, at the function, so no call both ends and makes an owner.
 Each kind `K` that a function of the module makes, by an `Option[foreign.Ptr[K]]` result, has
 exactly one release; a made kind with none, or a kind with two, is refused at the kind's first
-use in the module. Each `f32` or `f64` result that is a NaN is replaced by the one NaN bit pattern of
+use in the module. Each `f16`, `f32` or `f64` result that is a NaN is replaced by the one NaN bit pattern of
 [SEM-2](semantics.md#sem-2-floats) on both backends, and the run restores Hirsel's
 floating-point environment (round to nearest, no traps, no flush to zero) on the thread before
 Hirsel code runs on it again, after every foreign call on the host stack or on a helper.
@@ -727,7 +727,7 @@ element type, and the callee may neither read nor write through it. So `(ptr, 0)
 means an empty range, never an absent one. This keeps, for example, SQLite's empty blob
 apart from SQL `NULL`.
 
-**Float elements.** A callee may leave any bit pattern in an exclusive loan of `f32` or
+**Float elements.** A callee may leave any bit pattern in an exclusive loan of `f16`, `f32` or
 `f64`. At delivery, before the task resumes, the run replaces each NaN in such a loan with
 SEM-2's one NaN, as it does a NaN result. This is part of the call's one step. An immutable
 loan needs no pass, because the callee does not write it.
@@ -1300,6 +1300,10 @@ pointer is a 32-bit address in the instance's linear memory.
 | `p: foreign.Ptr[K]` | `i32` | `void *p` | a handle in use (FFI-6) |
 | `take p: foreign.Ptr[K]` | `i32` | `void *p` | a release (FFI-6) |
 | result `Option[foreign.Ptr[K]]` | `i32` | `void *` | 0 is `None` |
+
+WebAssembly has no binary16 value type. A Wasm foreign declaration with an `f16`
+parameter, result or list element is refused with FFI-12. Pass `u16` words using
+`float.to_bits16` and `float.from_bits16` to exchange binary16 data.
 
 `Dir` is refused in a Wasm module, at the parameter: `FFI-12: a Wasm function takes
 no Dir`. Each header may promise `nowait`. A waiting import requires

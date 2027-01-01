@@ -40,14 +40,15 @@ fn byte() -> u8 { int.narrow(300u64) }                   // refused: LANG-13, 30
 
 ### SEM-2: Floats
 
-`f32` and `f64` are IEEE 754 binary32 and binary64 with round-to-nearest-even and no mode
-state. Expressions are evaluated as written: no contraction, reassociation or wider
+`f16`, `f32` and `f64` are IEEE 754 binary16, binary32 and binary64 with round-to-nearest-even and no mode
+state. A binary16 value has size and alignment two bytes. A literal such as `1.5f16`
+rounds directly from its decimal value. Expressions are evaluated as written: no contraction, reassociation or wider
 intermediates; `float.mul_add` fuses explicitly. Subnormals are kept and zero is signed, as
-IEEE 754 says. Every NaN an operation produces, `float.from_bits32` and `from_bits64`
-included, has one bit pattern: `0x7fc00000` for `f32`,
+IEEE 754 says. Every NaN an operation produces, `float.from_bits16`, `from_bits32` and `from_bits64`
+included, has one bit pattern: `0x7e00` for `f16`, `0x7fc00000` for `f32`,
 `0x7ff8000000000000` for `f64`. `float.to_int` truncates toward zero and returns `NaN` or
-`OutOfRange` as its error; conversions from integers to floats and from `f64` to `f32`
-round to nearest even. [core](core.md) lists every numeric conversion. `%` is integer-only.
+`OutOfRange` as its error; integer-to-float conversions and narrowing float conversions
+round once to nearest even at the destination width. [core](core.md) lists every numeric conversion. `%` is integer-only.
 Floats are neither `key` nor `ordered`; `float.total_order` orders them by IEEE 754
 totalOrder. The predicates `float.eq`, `float.lt`, `float.le`, `float.gt` and `float.ge`
 perform the IEEE 754 quiet comparisons described in [core](core.md#contracts-the-signatures-do-not-state).
@@ -582,7 +583,7 @@ newer major declares.
 
 | family | inputs after the family and version |
 |---|---|
-| `unit`, `never`, `bool`, `char`, `u8` … `u64`, `i8` … `i64`, `f32`, `f64`, `string` | none |
+| `unit`, `never`, `bool`, `char`, `u8` … `u64`, `i8` … `i64`, `f16`, `f32`, `f64`, `string` | none |
 | `list` (`Bytes` is `list` over `u8`), `option`, `desc` | the element's reference |
 | `map` | the key's reference, then the value's |
 | `result` | the `Ok` type's reference, then the `Error` type's |
@@ -919,7 +920,7 @@ pub type Age: codec { age: u32, removed age_raw: String was age }   // refused: 
 
 ### SEM-11: Vectors
 
-`Simd[T, n]`, where `T` is an integer type, `f32` or `f64`, `n` is an integer literal and n × size(`T`) is
+`Simd[T, n]`, where `T` is an integer type, `f16`, `f32` or `f64`, `n` is an integer literal and n × size(`T`) is
 16 or 32, is a **vector** of `n` **lanes** of type `T`, numbered from 0. It is plain and
 copyable, and its size is n × size(`T`). It has the bounds every plain type that holds
 nothing has ([OWN-4](ownership.md#own-4-bounds)), `shareable`, `send`, `cross` and `inert`
@@ -1050,7 +1051,7 @@ The float operation table gives the comparison result types.
   A slice uses its own base and length. A named record column uses its row count,
   field visibility and borrow. Only the length-preserving overwrite may borrow the
   column mutably. `inline.lanes` and `inline.set_lanes` apply the same rules to an
-  `Inline[T, N]` of length N. For `Columns[f32]` and `Columns[f64]`, `columns.lanes`
+  `Inline[T, N]` of length N. For `Columns[f16]`, `Columns[f32]` and `Columns[f64]`, `columns.lanes`
   and `columns.set_lanes` apply them to the sole column.
   `list.put_lanes(mut xs, v, k)` appends the first k lanes in order. It checks
   `k ≤ n` before reserve or raises `Bounds`. Growth follows
@@ -1066,7 +1067,7 @@ AddRoundKey. `simd.clmul` multiplies one explicitly selected 64-bit lane from
 each operand as polynomials over GF(2). Result lane zero holds coefficients
 0 through 63 and lane one holds coefficients 64 through 127.
 
-The float shapes are `Simd[f32, 4]`, `Simd[f32, 8]`, `Simd[f64, 2]` and
+The float shapes are `Simd[f16, 8]`, `Simd[f16, 16]`, `Simd[f32, 4]`, `Simd[f32, 8]`, `Simd[f64, 2]` and
 `Simd[f64, 4]`. In the table, V is one shape, F is its lane type, n its lane
 count, and U its unsigned integer shape with the same lane count and width.
 Repeated letters require identical types. Each operation belongs to `simd`.
@@ -1087,9 +1088,9 @@ memory and returned values.
 | `sum`, `reduce_min`, `reduce_max` | V → F | Reduce adjacent pairs using add, min or max as defined below. |
 | `dot` | V, V → F | Round each product to F, then reduce the products with the sum tree. |
 | `to_bits`, `from_bits` | V → U, U → V | Read or construct each SEM-2 word. Every NaN word denotes the canonical NaN. |
-| `widen`, `narrow` | f32×4 → f64×4, f64×4 → f32×4 | Convert all four lanes in order. Widen numbers exactly. Narrow with one SEM-2 rounding. NaNs take the destination's canonical word. |
-| `widen_low`, `widen_high` | f32×n → f64×(n/2) | Widen the contiguous low or high half in order. |
-| `narrow_pair` | f64×m, f64×m → f32×(2m) | Narrow the lanes of the first packet followed by those of the second. |
+| `widen`, `narrow` | f16×8 ↔ f32×8, f32×4 ↔ f64×4 | Convert all lanes in order. Widen numbers exactly. Narrow with one SEM-2 rounding. NaNs take the destination's canonical word. |
+| `widen_low`, `widen_high` | f16×n → f32×(n/2), f32×n → f64×(n/2) | Widen the contiguous low or high half in order. |
+| `narrow_pair` | f32×m, f32×m → f16×(2m) or f64×m, f64×m → f32×(2m) | Narrow the lanes of the first packet followed by those of the second. |
 | `from_int` | `Simd[I, n]` or `Inline[I, n]` → V | Convert each integer directly to the expected float lane type with one nearest-even rounding. |
 | `to_int` | V → `Result[Inline[I, n], FloatError]` | The expected result supplies the integer type I. Return the whole array on success or the error from the lowest-index invalid lane. |
 

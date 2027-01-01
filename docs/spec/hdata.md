@@ -27,7 +27,7 @@ name, as in `ChargeV1`. [Data parser][data-parser] and [reader][data-reader].
 | Record | `Record(field: value, ...)`. Supply every field that has neither an option type nor a schema default. |
 
 The scalar types are `bool`, `char`, `String`, `Bytes`, `u8`, `u16`, `u32`,
-`u64`, `i8`, `i16`, `i32`, `i64`, `f32` and `f64`. An unsuffixed number
+`u64`, `i8`, `i16`, `i32`, `i64`, `f16`, `f32` and `f64`. An unsuffixed number
 takes the schema's numeric type of the same literal kind. A suffix must match
 that type. A byte literal such as `b'a'` supplies a `u8`. [Scalar reader][scalar-reader].
 
@@ -208,7 +208,7 @@ A map key, string or `Bytes` value has an eight-byte length followed by its
 bytes. A record, tuple or case payload stores its fields or slots in schema
 order with no padding. A sum or option has an eight-byte case index before its
 active payload. Unit takes no bytes. `bool`, `u8` and `i8` take one byte,
-16-bit integers two, 32-bit integers, `char` and `f32` four, and other scalars
+16-bit integers and `f16` two, 32-bit integers, `char` and `f32` four, and other scalars
 eight, in little-endian order, even on a 32-bit caller.
 The executor keeps suspended activations in this priced workspace and runs
 on its caller's thread. It reserves no host stack of its own, and its host
