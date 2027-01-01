@@ -14,3 +14,5 @@ Each shard has a Hirsel package, peer.rs and ledger.tsv. Both programs print tab
 The runner writes raw.tsv and ranked.tsv under each results/SHARD. It takes each side's minimum of three alternating pairs. Any digest disagreement leaves the ratio blank (a dash) and fails the run after writing the tables. Name the Hirsel function after the kernel so the runner can associate direct_vectorize decisions by source location even after inlining. A dash means no matching decision. Use remarks.json and the binaries to investigate and fill in the cause column.
 
 Start the note with held-out to exclude a kernel from mining. Both reason and cause then read held-out. The runner prints separate geometric means for held-out and mined kernels across the supplied shards, excluding digest failures.
+
+For a generic loop shared by two precisions, use the same suffix (_f32 or _f64) on the dispatch function and the listed kernel. The source name and enclosing symbol then identify the inlined loop.
