@@ -150,8 +150,24 @@ counts. The text report shows the same ones.
 | `deviations` | Deviations in the last search run started |
 | `pending` | Branches no run has taken. Each can contain many schedules, so this is not a schedule count |
 
-The trace and provider digests describe the last run. Exploration bypasses
-pass caching.
+The trace and provider digests describe the last search run. Exploration
+bypasses pass caching.
+
+After verifying a failure, the runner tries the default choice at its last
+deviation. It keeps all earlier choices and the exact clock skews. A
+passing neighbor must see the same ordered eligible tasks through that
+dispatch, then pass again with the same observations and provider and
+trace digests. The suffix follows the default policy in both runs. The
+original failure and its replay command stand even if this check fails.
+
+For a reproducible failure, `sim.exploration.passing_runs` counts these
+extra executions (at most two), separately from the search bound and
+failure replay. `sim.exploration.passing` is null if no neighbor could be
+verified. Otherwise it gives the zero-based dispatch `step`, the scheduler's
+ordered `eligible` task IDs, both selected indices and task IDs, and the
+verified pass's digests and token. Run the row's `sim_pass_replay` command
+to repeat the pass or `sim_replay` to repeat the failure. This isolates a
+decision in the simulation. It does not measure native timing.
 
 | Outcome | Meaning |
 | --- | --- |
