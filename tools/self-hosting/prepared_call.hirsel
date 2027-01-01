@@ -792,6 +792,11 @@ pub fn remotes(
     ))
 }
 
+type HeldExecutable {
+    verified: native.VerifiedImage,
+    reported: Option[Inline[u8, 32]],
+}
+
 pub opaque type ResidentCompiler {
     standard: Option[Bytes],
     shell: Option[Rc[HeldShell]],
@@ -799,7 +804,7 @@ pub opaque type ResidentCompiler {
     member: Option[ResidentMember[check.MemberInput]],
     program: ResidentClosure,
     tests: ResidentClosure,
-    images: ResidentImages[native.Lowering, native.Members, native.VerifiedImage, DeferredRevision],
+    images: ResidentImages[native.Lowering, native.Members, HeldExecutable, DeferredRevision],
     retired: List[(SourceRequest, check.Checked, native.Session)],
     edits: u64,
     unsaved: Option[UnsavedBuild],
@@ -913,26 +918,47 @@ fn resident_live(hot: Option[ResidentCompiler], needed: bool) -> Option[Rc[HeldS
     }
 }
 
-pub fn retain_image(mut hot: ResidentCompiler, take image: Bytes) {
-    retain_bytes(mut hot.images, take image)
-}
-
 pub type ResidentDelivery = OwnedImage(Bytes) | HeldImage(ResidentHit)
 
 fn retained_artifact(
     hot: Option[ResidentCompiler],
     identity: Bytes,
     key: Bytes,
-) -> Option[(View[ResidentArtifact], View[native.VerifiedImage])] in hot {
+) -> Option[(View[ResidentArtifact], View[HeldExecutable])] in hot {
     let Some(held) = view hot else {
         return None
     }
     emitted(held.images, identity, key)
 }
 
-pub fn resident_image(hot: ResidentCompiler, hit: ResidentHit) -> Option[View[Bytes]] in hot {
-    let verified = reopen_image(hot.images, hit)?
-    Some(native.verified_bytes(verified))
+fn resident_image(hot: ResidentCompiler, hit: ResidentHit) -> Option[CaptureRequest] in hot {
+    let held = reopen_image(hot.images, hit)?
+    Some(CaptureRequest(data: native.verified_bytes(held.verified), digest: held.reported))
+}
+
+pub fn deliver_image[I, R](
+    mut hot: ResidentCompiler,
+    take delivery: ResidentDelivery,
+    take input: I,
+    stage: scoped fn(mut CaptureRequest, take I) -> Option[R],
+) -> Option[R] {
+    let (take reply, reported) = {
+        let mut capture = match view delivery {
+            OwnedImage(data) => borrowed_capture(data),
+            HeldImage(hit) => resident_image(hot, hit)?,
+        }
+        let reply = stage(mut capture, take input)?
+        (take reply, capture.digest)
+    }
+    match take delivery {
+        OwnedImage(take image) => retain_bytes(mut hot.images, take image),
+        HeldImage(
+            _,
+        ) => if let Some(ResidentBuild(image: VerifiedImage(_, mut held), ..)) = hot.images.build {
+            held.reported = reported
+        },
+    }
+    Some(take reply)
 }
 
 // Only direct links have a reusable artifact key. Both paths validate the target
@@ -948,7 +974,8 @@ pub fn finish_resident(
         if !list.is_empty(image) || compiler_flags_core.native_linker(plan) != "direct" {
             return None
         }
-        let exe = resident_image(hot, hit)?
+        let held = resident_image(hot, hit)?
+        let exe = request_bytes(held)
         if list.is_empty(exe) {
             return None
         }
@@ -1092,7 +1119,10 @@ pub fn flush_resident(mut hot: ResidentCompiler, delivered: bool, mut notes: Str
     flush_images(
         mut hot.images,
         delivered,
-        native.verify_image,
+        scoped fn(lowering: native.Lowering, take image: Bytes) -> Option[HeldExecutable] {
+            let verified = native.verify_image(lowering, take image)?
+            Some(HeldExecutable(verified: take verified, reported: None))
+        },
         scoped fn(
             take pending: DeferredRevision,
             image: Bytes,
@@ -2443,7 +2473,7 @@ fn compile_input(
                 }
                 let found = retained || option.is_some(view cached)
                 let mut restored = if let Some(
-                    (info, verified),
+                    (info, retained),
                 ) = retained_artifact(hot, identity, want) {
                     if prepared_run.current_artifact_parts(
                         tools,
@@ -2451,7 +2481,7 @@ fn compile_input(
                         info.0,
                         info.1,
                         info.4,
-                        native.verified_bytes(verified),
+                        native.verified_bytes(retained.verified),
                         want,
                         shell_hex,
                         source_digest,
@@ -2787,9 +2817,7 @@ fn compile_input(
         build = resumed_inputs(front, input)
     }
     let mut last = check.no_checkpoint()
-    let mut prior: Option[
-        ResidentBuild[native.Lowering, native.Members, native.VerifiedImage],
-    ] = None
+    let mut prior: Option[ResidentBuild[native.Lowering, native.Members, HeldExecutable]] = None
     let mut took_hot = false
     if let Some(mut held) = hot && list.is_empty(m.faults) {
         took_hot = true
@@ -3498,7 +3526,10 @@ fn compile_input(
         if let Some(take held) = take prior {
             let ResidentBuild(image: take linked, ..) = take held
             match take linked {
-                VerifiedImage(_, take image) => native.Verified(take image),
+                VerifiedImage(
+                    _,
+                    HeldExecutable(verified: take image, ..),
+                ) => native.Verified(take image),
                 NoRetainedImage | AwaitingImage(..) | UnverifiedImage(..) => native.Unverified([]),
             }
         } else if let Some(store) = view storage {

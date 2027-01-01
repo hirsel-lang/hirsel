@@ -19,11 +19,11 @@ fn resident_exchange(
     let mut ended = false
     let answer = watch_cli.peer_reply(
         None,
-        scoped fn(wait: u64) -> (Option[Bytes], u64) {
+        scoped fn(wait: u64) -> (Option[Bytes], u64, u64) {
             let (expected, data, elapsed_ms) = view script[at]
             assert(wait == expected)
             at += 1
-            (clone(data), elapsed_ms * 1000000)
+            (clone(data), elapsed_ms * 1000000, 0)
         },
         scoped fn() -> Option[u64] {
             assert(!began)
@@ -87,14 +87,14 @@ fn compile_grant(dispatch: Option[u64], waited: u64, reply: Bytes) -> Bytes {
     let mut sent: Bytes = []
     let result = watch_cli.peer_reply(
         dispatch,
-        scoped fn(ms: u64) -> (Option[Bytes], u64) {
+        scoped fn(ms: u64) -> (Option[Bytes], u64, u64) {
             receives += 1
             if receives == 1 {
                 assert(ms == 30000)
-                return (Some(b"compile"), waited)
+                return (Some(b"compile"), waited, waited + 4)
             }
             assert(ms == 100)
-            (Some(clone(reply)), 4000000)
+            (Some(clone(reply)), 4000000, 8900000000)
         },
         fn() -> Option[u64] {
             Some(100)
@@ -114,12 +114,36 @@ fn compile_grant(dispatch: Option[u64], waited: u64, reply: Bytes) -> Bytes {
 
 @test
 fn resident_reports_the_first_receive_separately_from_compiler_work() {
+    let commands = table.table()
+    let cases: List[
+        (List[String], bool),
+    ] = [
+        (["build", "pkg", "--report-phases"], true),
+        (["build", "pkg", "--metrics", "m.json"], true),
+        (["build", "pkg", "--self-profile"], true),
+        (["build", "pkg", "--generate-trace", "trace"], true),
+        (["build", "pkg", "-o--generate-trace"], false),
+        (["build", "pkg", "-o--self-profile"], false),
+        (["test", "pkg", "--metrics", "m"], false),
+        (["test", "pkg", "--report-phases"], false),
+        (["build", "pkg", "--json", "-o--metrics"], false),
+        (["build", "pkg", "--release", "-o--report-phases"], false),
+    ]
+    for (words, expected) in cases {
+        let ask = request(commands, words)
+        let mode = watch_cli.simple_request(commands, ask)
+        assert(mode != watch_cli.Ineligible)
+        assert(watch_cli.measured(mode) == expected)
+    }
     let wait = 1211000123u64
     let untimed = compile_grant(None, wait, b"answer")
     assert(untimed == b"go" && watch_cli.peer_grant(untimed) == Some(None))
     assert(watch_cli.peer_grant(b"no") == None && watch_cli.peer_grant(b"go1") == None)
     let mut invalid = compile_grant(Some(0), 0, b"reply")
-    assert(watch_cli.peer_grant(invalid) == Some(Some((0, 0))))
+    assert(watch_cli.peer_grant(invalid) == Some(Some((0, 0, 4))))
+    assert(list.len(invalid) == 26)
+    assert(watch_cli.peer_grant(list.slice(invalid, 0, 18)) == None)
+    assert(watch_cli.peer_grant(list.slice(invalid, 0, 25)) == None)
     invalid[1] = b'x'
     assert(watch_cli.peer_grant(invalid) == None)
     let mut absent = ""
@@ -127,14 +151,22 @@ fn resident_reports_the_first_receive_separately_from_compiler_work() {
     assert(absent == "")
     for (hit, path, reply) in [(true, "restore", b"saved"), (false, "incremental", b"built")] {
         let frame = compile_grant(Some(27001), wait, reply)
-        let Some(Some((sent, waited))) = watch_cli.peer_grant(frame) else {
+        let Some(Some((sent, waited, received_at))) = watch_cli.peer_grant(frame) else {
             fail("missing measured grant")
         }
-        assert(sent == 27001 && waited == wait)
+        assert(sent == 27001 && waited == wait && received_at == wait + 4)
         let grant = Some(build_report.ResidentGrant(
             dispatch_ns: sent,
             wait_ns: waited,
+            overlap: None,
             granted_at: 20,
+            planning_at: 3,
+            offered_at: if hit {
+                3
+            } else {
+                14
+            },
+            reacquired: !hit,
         ))
         let disk = if hit {
             build_report.disk("executable", 1, 0, "")
@@ -178,6 +210,14 @@ fn resident_reports_the_first_receive_separately_from_compiler_work() {
                 assert(string.from(option.unwrap(std.json.as_text(name))) == expected[i].0)
                 assert(std.json.as_u64(ns) == Some(expected[i].1))
             }
+            let offer = option.unwrap(std.json.pointer(doc, "/resident_request/1"))
+            let ns = if hit {
+                0u64
+            } else {
+                11u64
+            }
+            assert(std.json.u64_field(offer, "resident_plan_ns") == Ok(ns))
+            assert(std.json.bool_field(offer, "inputs_reacquired") == Ok(!hit))
             assert(option.is_none(std.json.pointer(doc, "/resident_request/4")))
             assert(option.is_none(std.json.pointer(doc, "/phases/0")))
         }
@@ -189,10 +229,78 @@ fn resident_reports_the_first_receive_separately_from_compiler_work() {
                 && !string.contains(partial, "resident_call"),
         )
     }
+    for start in [0u64, 21u64] {
+        let grant = Some(build_report.ResidentGrant(
+            dispatch_ns: 7,
+            wait_ns: 8,
+            overlap: None,
+            granted_at: 30,
+            planning_at: start,
+            offered_at: 20,
+            reacquired: true,
+        ))
+        let mut details = ""
+        build_report.note_resident_request(mut details, grant, 40, 50)
+        assert(!string.contains(details, "resident_plan_ns"))
+        assert(!string.contains(details, "inputs_reacquired"))
+        assert(string.contains(details, "\"client_wait_for_compile\",\"ns\":8}"))
+    }
     // Neither a client-side timeout nor a declined budget can authorize a compile.
     assert(resident_exchange(None, true, [(30000, Some(b"compile"), 1)]) == None)
     assert(resident_exchange(Some(100), true, [(30000, None, 30000)]) == None)
     assert(resident_exchange(Some(100), true, [(30000, Some(b"declined"), 2)]) == Some(b"declined"))
+}
+
+@test
+fn resident_wait_overlap_requires_contiguous_measured_history() {
+    let (fresh, unknown) = watch_cli.observe_grant(None, 4, 17, 10, 15, 20)
+    assert(option.is_none(unknown))
+    let mut previous = option.unwrap(fresh)
+    previous.replied_at = 30
+    previous.flushed_at = 40
+    let step = option.unwrap(watch_cli.observed_step(previous, 48, 55))
+    let (_, overlap) = watch_cli.observe_grant(Some(step), 70, 90, 70, 80, 100)
+    let mut details = ""
+    build_report.note_resident_request(
+        mut details,
+        Some(build_report.ResidentGrant(
+            dispatch_ns: 5,
+            wait_ns: 70,
+            overlap,
+            granted_at: 100,
+            planning_at: 70,
+            offered_at: 80,
+            reacquired: false,
+        )),
+        101,
+        111,
+    )
+    assert(string.contains(details, "\"previous_service_overlap_ns\":10"))
+    assert(string.contains(details, "\"previous_flush_overlap_ns\":10"))
+    assert(string.contains(details, "\"previous_settle_overlap_ns\":7"))
+    let later = option.unwrap(watch_cli.observed_step(step, 57, 63))
+    for (start, expected) in [(55u64, 6u64), (58u64, 5u64), (65u64, 0u64)] {
+        let (_, found) = watch_cli.observe_grant(Some(later), 90 - start, 90, 70, 80, 100)
+        let o = option.unwrap(found)
+        assert(o.service_ns == 0 && o.flush_ns == 0 && o.settle_ns == expected)
+    }
+    let incomplete: List[Option[watch_cli.ResidentWindow]] = [fresh, None, Some(later)]
+    for old in incomplete {
+        let (_, absent) = watch_cli.observe_grant(old, 70, 90, 70, 80, 100)
+        assert(option.is_none(absent))
+    }
+    assert(option.is_none(watch_cli.observed_step(step, 54, 60)))
+    assert(option.is_none(watch_cli.observed_step(step, 60, 59)))
+    for end in [0u64, 79u64, 101u64] {
+        let (next, absent) = watch_cli.observe_grant(Some(step), 10, end, 70, 80, 100)
+        assert(option.is_none(next) && option.is_none(absent))
+    }
+    let (bad, absent) = watch_cli.observe_grant(Some(step), 91, 90, 70, 80, 100)
+    assert(option.is_none(bad) && option.is_none(absent))
+}
+
+fn resident_words(commands: List[table.Command], ask: parse.Request) -> watch_cli.ResidentWords {
+    watch_cli.request_words(commands, ask, watch_cli.simple_request(commands, ask))
 }
 
 fn resident_keys(
@@ -201,8 +309,8 @@ fn resident_keys(
     resolved: parse.Request,
     inputs: Bytes,
 ) -> (String, String) {
-    let before = watch_cli.request_words(commands, original)
-    let after = watch_cli.request_words(commands, resolved)
+    let before = resident_words(commands, original)
+    let after = resident_words(commands, resolved)
     let words = clone(before.words)
     let binding = option.unwrap(watch_cli.peer_settings(words, after.words, inputs))
     let cycle = option
@@ -225,7 +333,8 @@ fn observed_compiler_route_is_independent_of_save_mode_and_resident_eligibility(
         (["--self-profile", "--generate-trace", "t.json", "--json"], (true, true), false, false),
     ]
     for command in ["build", "check"] {
-        for (flags, recording, eligible, text) in cases {
+        for (flags, recording, check_eligible, text) in cases {
+            let eligible = command == "build" || check_eligible
             let mut words: List[String] = [clone(command), "pkg"]
             for flag in flags {
                 list.push(mut words, clone(flag))
@@ -247,6 +356,12 @@ fn observed_compiler_route_is_independent_of_save_mode_and_resident_eligibility(
                 fail("missing compile goal")
             }
             assert(driver.goal_observes(goal) && driver.recorded(goal) == Some(recording))
+            if eligible {
+                assert(
+                    watch_cli.measured(watch_cli.simple_request(commands, ask))
+                        == driver.goal_observes(goal),
+                )
+            }
             for (
                 route,
                 name,
@@ -284,6 +399,91 @@ fn observed_compiler_route_is_independent_of_save_mode_and_resident_eligibility(
 }
 
 @test
+fn resident_build_trace_is_bound_to_the_current_request(d: Dir) {
+    let commands = table.table()
+    let inputs = b"compiler and store"
+    let flags: List[
+        String,
+    ] = ["build", "pkg", "--generate-trace", "first.json", "--metrics", "metrics.json"]
+    let ask = request(commands, flags)
+    assert(watch_cli.simple(commands, ask))
+    assert(resident_words(commands, ask).words == flags)
+    let (binding, cycle) = resident_keys(commands, ask, ask, inputs)
+    let changed = request(
+        commands,
+        ["build", "pkg", "--generate-trace", "second.json", "--metrics", "metrics.json"],
+    )
+    let (other, second) = resident_keys(commands, changed, changed, inputs)
+    assert(binding != other && cycle != second)
+    let metrics = request(
+        commands,
+        ["build", "pkg", "--generate-trace", "first.json", "--metrics", "next.json"],
+    )
+    let (moved, same) = resident_keys(commands, metrics, metrics, inputs)
+    assert(moved != binding && same == cycle)
+    let raw = resident_words(commands, changed)
+    let words = clone(raw.words)
+    assert(
+        watch_cli.verified_cycle_settings(
+            words,
+            binding,
+            take raw,
+            resident_words(commands, changed),
+            inputs,
+        )
+            == None,
+    )
+    let profile = request(commands, ["build", "pkg", "--self-profile"])
+    let plain = request(commands, ["build", "pkg"])
+    assert(watch_cli.simple_request(commands, plain) == watch_cli.Ordinary)
+    assert(watch_cli.simple_request(commands, profile) == watch_cli.Detailed)
+    assert(watch_cli.simple_request(commands, ask) == watch_cli.Detailed)
+    assert(resident_keys(commands, profile, profile, inputs).1 != cycle)
+    assert(resident_keys(commands, plain, plain, inputs).1 != cycle)
+    for name in ["check", "test"] {
+        let trace = request(commands, [clone(name), "pkg", "--generate-trace", "trace.json"])
+        assert(!watch_cli.simple(commands, trace))
+        assert(
+            !watch_cli.simple(commands, request(commands, [clone(name), "pkg", "--self-profile"])),
+        )
+    }
+    let limited = request(commands, ["build", "pkg", "--self-profile", "--compile-timeout", "1s"])
+    assert(!watch_cli.simple(commands, limited))
+    let malformed: List[
+        List[String],
+    ] = [["build", "pkg", "--generate-trace"], ["build", "pkg", "--generate-trace=file"]]
+    for bad in malformed {
+        let parse.Refused(_) = parse.parse(commands, bad) else {
+            fail("expected malformed recording flags to be refused")
+        }
+    }
+    let dup = request(
+        commands,
+        ["build", "pkg", "--generate-trace", "old", "--generate-trace", "new"],
+    )
+    let opts = result
+        .unwrap(compiler_flags_core.package_build(commands, dup, 288, "x86_64-unknown-linux-gnu"))
+    assert(opts.trace == Some("new"))
+    for path in ["", ".", "..", "old/", "old/.", "old/sub/.."] {
+        let invalid = request(commands, ["build", "pkg", "--generate-trace", clone(path)])
+        let Some(
+            driver.InvalidGoal(_),
+        ) = driver.goal(
+            d,
+            commands,
+            invalid,
+            288,
+            "x86_64-unknown-linux-gnu",
+            scoped fn(_: String) -> bool {
+                false
+            },
+        ) else {
+            fail("a trace needs a file name")
+        }
+    }
+}
+
+@test
 fn resident_retargets_only_the_measured_cycles_metrics_destination() {
     let commands = table.table()
     let first = request(commands, ["build", "pkg", "--metrics", "old.json", "-o", "app"])
@@ -297,14 +497,14 @@ fn resident_retargets_only_the_measured_cycles_metrics_destination() {
     assert(opts.metrics == Some("new/--dir"))
     // Neither raw nor resolved words may change under a previous peer binding.
     for (before, after) in [(clone(first), clone(next)), (clone(next), clone(first))] {
-        let raw = watch_cli.request_words(commands, before)
+        let raw = resident_words(commands, before)
         let words = clone(raw.words)
         assert(
             watch_cli.verified_cycle_settings(
                 words,
                 a,
                 take raw,
-                watch_cli.request_words(commands, after),
+                resident_words(commands, after),
                 inputs,
             )
                 == None,
@@ -346,6 +546,144 @@ fn resident_retargets_only_the_measured_cycles_metrics_destination() {
     assert(resident_keys(commands, moved, moved, inputs).1 == key)
     moved.options[0].value = Some("another-dir")
     assert(resident_keys(commands, moved, moved, inputs).1 != key)
+}
+
+@test
+fn resident_reuses_a_measured_build_when_only_phase_printing_changes() {
+    let commands = table.table()
+    let inputs = b"native and store identity"
+    let quiet = request(commands, ["build", "pkg", "-o", "app", "--metrics", "m"])
+    let (binding, held) = resident_keys(commands, quiet, quiet, inputs)
+    let variants: List[
+        List[String],
+    ] = [
+        ["build", "pkg", "--report-phases", "-o", "app", "--metrics", "m"],
+        ["build", "pkg", "-o", "app", "--metrics", "m", "--report-phases"],
+    ]
+    for argv in variants {
+        let print = request(commands, argv)
+        let (wire, retained) = resident_keys(commands, print, print, inputs)
+        assert(binding != wire && retained == held)
+        let opts = result
+            .unwrap(compiler_flags_core.package_build(
+            commands,
+            print,
+            288,
+            "x86_64-unknown-linux-gnu",
+        ))
+        assert(opts.output == "app" && opts.metrics == Some("m") && opts.report.phases)
+        assert(resident_keys(commands, quiet, print, inputs).1 != held)
+        assert(resident_keys(commands, print, quiet, inputs).1 != held)
+        let raw = resident_words(commands, print)
+        let words = clone(raw.words)
+        assert(
+            watch_cli.verified_cycle_settings(
+                words,
+                binding,
+                resident_words(commands, print),
+                take raw,
+                inputs,
+            )
+                == None,
+        )
+    }
+    let file = request(commands, ["build", "pkg", "-o--report-phases", "--metrics", "m"])
+    let opts = result
+        .unwrap(compiler_flags_core.package_build(commands, file, 288, "x86_64-unknown-linux-gnu"))
+    assert(opts.output == "--report-phases" && !opts.report.phases)
+    assert(resident_keys(commands, file, file, inputs).1 != held)
+    let literal = parse.compose(
+        commands,
+        "build",
+        [("--dir", Some("--report-phases")), ("--metrics", Some("new")), ("--report-phases", None)],
+        "--report-phases",
+    )
+    let words: List[
+        String,
+    ] = ["build", "--report-phases", "--dir", "--report-phases", "--metrics", ""]
+    assert(
+        resident_keys(commands, literal, literal, inputs).1
+            == option.unwrap(watch_cli.peer_settings(words, words, inputs)),
+    )
+
+    let distinct: List[
+        List[String],
+    ] = [
+        ["build", "pkg"],
+        ["check", "pkg", "--metrics", "m"],
+        ["test", "pkg", "--metrics", "m"],
+        ["build", "pkg", "--metrics", "m", "--self-profile"],
+        ["build", "pkg", "--metrics", "m", "--generate-trace", "trace"],
+        ["build", "pkg", "--metrics", "m", "--compile-timeout", "1s"],
+        ["build", "pkg", "--self-profile"],
+        ["build", "pkg", "--generate-trace", "trace"],
+    ]
+    for argv in distinct {
+        let plain = request(commands, argv)
+        let mut flags = clone(argv)
+        list.push(mut flags, "--report-phases")
+        let print = request(commands, flags)
+        assert(
+            resident_keys(commands, plain, plain, inputs).1
+                != resident_keys(commands, print, print, inputs).1,
+        )
+    }
+    for bad in ["--metrics", "--report-phases=on"] {
+        let argv: List[String] = ["build", "pkg", clone(bad), "--report-phases"]
+        let parse.Refused(_) = parse.parse(commands, argv) else {
+            fail("expected malformed phase request to be refused")
+        }
+    }
+}
+
+@test
+fn resident_keeps_the_trace_path_and_profile_when_phase_printing_changes() {
+    let commands = table.table()
+    let inputs = b"native and store identity"
+    let flags: List[
+        String,
+    ] = ["build", "pkg", "--metrics", "m", "--self-profile", "--generate-trace", "a"]
+    let quiet = request(commands, flags)
+    let (binding, held) = resident_keys(commands, quiet, quiet, inputs)
+    let mut printed = clone(flags)
+    list.push(mut printed, "--report-phases")
+    let loud = request(commands, printed)
+    let (wire, retained) = resident_keys(commands, loud, loud, inputs)
+    assert(wire != binding && retained != held)
+    let mut moved = clone(printed)
+    moved[6] = "b"
+    let other = request(commands, moved)
+    assert(resident_keys(commands, other, other, inputs).1 != retained)
+    let _ = list.remove(mut printed, 4)
+    let unprofiled = request(commands, printed)
+    assert(resident_keys(commands, unprofiled, unprofiled, inputs).1 != retained)
+    let literal = parse.compose(
+        commands,
+        "build",
+        [
+            ("--generate-trace", Some("--report-phases")),
+            ("--metrics", Some("m")),
+            ("--self-profile", None),
+            ("--report-phases", None),
+        ],
+        "pkg",
+    )
+    let expected: List[
+        String,
+    ] = [
+        "build",
+        "pkg",
+        "--generate-trace",
+        "--report-phases",
+        "--metrics",
+        "",
+        "--self-profile",
+        "--report-phases",
+    ]
+    assert(
+        resident_keys(commands, literal, literal, inputs).1
+            == option.unwrap(watch_cli.peer_settings(expected, expected, inputs)),
+    )
 }
 
 @test

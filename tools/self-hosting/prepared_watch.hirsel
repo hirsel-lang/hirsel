@@ -639,6 +639,7 @@ fn same_selection(before: Cycle, after: Cycle) -> bool {
         && driver_call.resident_bytes(old.capture) == driver_call.resident_bytes(now.capture)
 }
 
+// The last result says whether this request recorded a fresh set of inputs.
 fn next_cycle(
     d: Dir,
     launcher: prepared_run.Launcher,
@@ -649,12 +650,12 @@ fn next_cycle(
     enabled: bool,
     now: u64,
     commit: bool,
-) -> (Cycle, Result[driver.Locked, render.Output]) {
+) -> (Cycle, Result[driver.Locked, render.Output], bool) {
     let mut before: Option[Cycle] = None
     if let Some(take previous) = replace(mut current, None) {
         let mut kept = take previous
         if enabled && replay(d, driver.requested_package(commands, inner), mut kept, now) {
-            return (take kept, Ok(driver.Locked(note: "", acquired_ns: 0)))
+            return (take kept, Ok(driver.Locked(note: "", acquired_ns: 0)), false)
         }
         before = Some(take kept)
     }
@@ -703,7 +704,7 @@ fn next_cycle(
     if let Some(previous) = view before && !same_selection(previous, cycle) {
         driver_call.invalidate(mut state)
     }
-    (take cycle, take committed)
+    (take cycle, take committed, true)
 }
 
 fn named_launcher(
@@ -744,6 +745,7 @@ type LocalAnswer =
         report: compiler_flags_core.Report,
         counts: Option[driver_call.Counts],
         metrics: Option[(Dir, String)],
+        trace: Option[(String, u64)],
     )
 
 fn compile_local(
@@ -752,6 +754,7 @@ fn compile_local(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
+    mode: ResidentMode,
     mut state: driver_call.ResidentCompiler,
     mut cycle: Cycle,
     refreshed: bool,
@@ -759,7 +762,7 @@ fn compile_local(
     grant: Option[build_report.ResidentGrant],
     mut why: String,
 ) -> Option[LocalAnswer] {
-    if cycle.replan || !simple(commands, request) {
+    if cycle.replan || mode == Ineligible {
         return None
     }
     let root = cycle.inputs.root
@@ -801,16 +804,7 @@ fn compile_item(
     let name = view item.member
     let capture = driver_call.resident_bytes(item.capture)
     let named = named_launcher(d, launcher, root, path, name)?
-    let goal = driver.goal(
-        d,
-        commands,
-        request,
-        check.ENTRY_CHARGE,
-        prepared_run.host_triple(),
-        scoped fn(spec: String) -> bool {
-            check.test_credential_flag(spec)
-        },
-    )?
+    let goal = driver.local_goal(d, commands, request)?
     // The plan outlives this request, and what it fetched belongs to this one alone.
     let planned_ns = replace(mut item.acquired_ns, 0)
     let goal = driver.acquired(take goal, acquired_ns + planned_ns)
@@ -936,7 +930,13 @@ fn compile_item(
         }
     }
     if let Build(_, _, opts) = view goal {
-        let measured = result.ok(driver_call.traced(d, opts, 0, take answer))?
+        // A trace includes the actual write of the accepted image. Keep the path on
+        // this request alone until both the snapshot and staging name are verified.
+        let measured = if opts.trace == None {
+            result.ok(driver_call.traced(d, opts, 0, take answer))?
+        } else {
+            take answer
+        }
         let driver_call.Accepted(take counts, take image) = take measured else {
             return None
         }
@@ -960,6 +960,10 @@ fn compile_item(
                 None
             },
             metrics: driver.metrics_file(d, opts),
+            trace: match view opts.trace {
+                Some(path) => Some((clone(path), opts.acquired_ns)),
+                None => None,
+            },
         ))
     }
     let Check(_, _, check_report) = view goal else {
@@ -1120,6 +1124,7 @@ fn cycle_request(
         launcher,
         commands,
         named,
+        simple_request(commands, named),
         mut state,
         mut cycle,
         !string.is_empty(locked.note),
@@ -1186,6 +1191,7 @@ pub fn serve(
         let (
             take mut cycle,
             take committed,
+            _,
         ) = next_cycle(
             d,
             launcher,
@@ -1386,11 +1392,12 @@ fn peer_plan(
     ask: PeerRequest,
     input: Stdin,
     err: Stderr,
-) -> Option[(parse.Request, String)] {
+) -> Option[(parse.Request, String, u64, ResidentMode)] {
     let parse.Invoke(take mut request) = parse.parse(commands, ask.words) else {
         return None
     }
-    if !simple(commands, request) || driver.member(request) != Some(clone(ask.path)) {
+    let mode = simple_request(commands, request)
+    if mode == Ineligible || driver.member(request) != Some(clone(ask.path)) {
         return None
     }
     let kind = match commands[request.command].name {
@@ -1406,7 +1413,14 @@ fn peer_plan(
     if kind != ask.kind {
         return None
     }
-    let original = request_words(commands, request)
+    // Start only once this request has been parsed and classified. Nothing before
+    // acceptance, including an earlier request's settlement, belongs to its plan.
+    let planning_at = if kind >= 3 && measured(mode) {
+        prepared_run.now_ns()
+    } else {
+        0u64
+    }
+    let original = request_words(commands, request, mode)
     request
         .native = Some(
         result.ok(driver_call.resolve_build(d, t, commands, request, prepared_run.host_triple()))?,
@@ -1437,14 +1451,15 @@ fn peer_plan(
         }
         request = take passed
     }
+    let resolved = simple_request(commands, request)
     let cycle_settings = verified_cycle_settings(
         ask.words,
         ask.settings,
         take original,
-        request_words(commands, request),
+        request_words(commands, request, resolved),
         settings_inputs(commands, request)?,
     )?
-    Some((take request, take cycle_settings))
+    Some((take request, take cycle_settings, planning_at, resolved))
 }
 
 fn with_note(take served: driver.Served, note: String) -> driver.Served {
@@ -1488,6 +1503,7 @@ const SETTLED: u8 = 0
 type PeerAnswer = Display(u8, String, String, Bytes) | Tests(Bytes)
 
 type Service {
+    previous: Option[ResidentWindow],
     operand: String,
     save_notes: String,
     parents: List[Parent],
@@ -1498,6 +1514,7 @@ type Service {
 
 fn service(path: String) -> Service {
     Service(
+        previous: None,
         operand: clone(path),
         save_notes: "",
         parents: if path == "" {
@@ -1509,6 +1526,46 @@ fn service(path: String) -> Service {
         cycles: [None, None, None],
         cycle_settings: ["", "", ""],
     )
+}
+
+// Stage a trace beside its destination. Both processes derive the same temporary
+// name from the verified executable nonce. Only the client publishes either file.
+type TraceFile {
+    dir: Dir,
+    part: String,
+    name: String,
+}
+
+fn trace_file(d: Dir, path: String, stage: String) -> Option[TraceFile] {
+    let (parent, take name) = compiler_flags_core.split_parent_leaf(path)?
+    let dir = if parent == "." {
+        d
+    } else if string.starts_with(parent, "/") {
+        result.ok(prepared_run.writable_dir(parent))?
+    } else {
+        result.ok(host.open_dir(d, parent))?
+    }
+    let part = "\(std.path.name(stage)).trace"
+    if name == part || !std.path.is_name(name) {
+        return None
+    }
+    match host.stat(dir, name) {
+        Ok(Stat(kind: File, ..)) | Error(NotFound) => Some(TraceFile(dir, take part, take name)),
+        Ok(Stat(kind: Directory | Symlink | Other, ..))
+            | Error(Denied | Exists | Closed | Other(..) | NoSpace) => None,
+    }
+}
+
+type Recording {
+    previous: Option[ResidentWindow],
+    measured: bool,
+    pending: Option[TraceFile],
+}
+
+fn discard_trace(pending: Option[TraceFile]) {
+    if let Some(file) = pending {
+        let _ = host.remove(file.dir, file.part)
+    }
 }
 
 // The status of a reply that leaves the request to the caller. Its notes say why.
@@ -1525,6 +1582,7 @@ fn peer_answer(
     err: Stderr,
     mut peer: Service,
     mut why: String,
+    mut recording: Recording,
 ) -> Option[PeerAnswer] {
     let path = view ask.path
     let kind = ask.kind
@@ -1535,7 +1593,12 @@ fn peer_answer(
         _ => return None,
     }
     why = "it cannot serve this request"
-    let (take request, take cycle_settings) = peer_plan(d, t, launcher, commands, ask, input, err)?
+    let (
+        take request,
+        take cycle_settings,
+        planning_at,
+        mode,
+    ) = peer_plan(d, t, launcher, commands, ask, input, err)?
     let now = host.wall_ms(clock)
     if peer.operand != path || moved_workspace(mut peer.parents, now) {
         peer = service(path)
@@ -1547,6 +1610,7 @@ fn peer_answer(
     let (
         take mut cycle,
         _,
+        reacquired,
     ) = next_cycle(
         d,
         launcher,
@@ -1566,23 +1630,45 @@ fn peer_answer(
     let served = if kind == 2 {
         None
     } else {
+        recording.measured = measured(mode)
         // Only a selected package has one compile budget. A queued caller may
         // have left already, so wait for it to confirm it has armed that timer.
         let mut grant: Option[build_report.ResidentGrant] = None
         if option.is_some(view cycle.inputs.selected) {
+            let offered_at = if planning_at != 0 {
+                prepared_run.now_ns()
+            } else {
+                0u64
+            }
             if !generation_platform.resident_send(b"compile") {
                 return None
             }
             let frame = generation_platform.resident_receive(MEASURED_GRANT, 2000)?
-            if let Some((dispatch, waited)) = peer_grant(frame)? {
-                if !parse.has_option(commands, request, "--metrics")
-                    && !parse.has_option(commands, request, "--report-phases") {
+            if let Some((dispatch, waited, received_at)) = peer_grant(frame)? {
+                if !recording.measured {
                     return None
                 }
+                let granted_at = prepared_run.now_ns()
+                let (
+                    current,
+                    overlap,
+                ) = observe_grant(
+                    recording.previous,
+                    waited,
+                    received_at,
+                    planning_at,
+                    offered_at,
+                    granted_at,
+                )
+                peer.previous = current
                 grant = Some(build_report.ResidentGrant(
                     dispatch_ns: dispatch,
                     wait_ns: waited,
-                    granted_at: prepared_run.now_ns(),
+                    overlap,
+                    granted_at,
+                    planning_at,
+                    offered_at,
+                    reacquired,
                 ))
             }
         }
@@ -1592,6 +1678,7 @@ fn peer_answer(
             launcher,
             commands,
             request,
+            mode,
             mut peer.state,
             mut cycle,
             ask.refreshed,
@@ -1645,6 +1732,7 @@ fn peer_answer(
                 json: json,
                 counts: take counts,
                 metrics: take metrics,
+                trace: take trace,
             ),
         ) => {
             let (take parent, take leaf) = compiler_flags_core.split_parent_leaf(ask.stage)?
@@ -1663,50 +1751,85 @@ fn peer_answer(
                     return None
                 }
             }
-            let image = match view delivery {
-                driver_call.OwnedImage(data) => view data,
-                driver_call.HeldImage(hit) => driver_call.resident_image(peer.state, hit)?,
+            if let Some((path, _)) = view trace {
+                why = "hirsel: cannot write --generate-trace \(path)"
+                let file = trace_file(d, path, ask.stage)?
+                let Error(NotFound) = host.stat(file.dir, file.part) else {
+                    return None
+                }
+                recording.pending = Some(take file)
+                why = "it could not stage the executable"
             }
-            let observe = match view counts {
-                Some(c) => !list.is_empty(c.stages),
-                None => false,
-            }
-            let mut timed = compile_stats.sections(observe)
-            compile_stats.enter(mut timed)
-            let target = output_directory(d, parent)?
-            let name = result.ok(host.component(string.into_bytes(take leaf)))?
-            if result.is_err(dir_view.write_executable(target, name, image)) {
-                return None
-            }
-            let measured = if observe {
-                driver_call.image_written(take counts, mut timed, list.len(image))
-            } else {
-                take counts
-            }
-            let debug = match view measured {
-                Some(found) => match view found.debug {
-                    Some((_, file)) => clone(file),
-                    None => [],
+            driver_call.deliver_image(
+                mut peer.state,
+                take delivery,
+                (take leaf, take notes, take counts),
+                scoped fn(
+                    mut capture: driver_call.CaptureRequest,
+                    take input: (String, String, Option[driver_call.Counts]),
+                ) -> Option[PeerAnswer] {
+                    let (take leaf, take notes, take counts) = take input
+                    let image = driver_call.request_bytes(capture)
+                    let observe = match view counts {
+                        Some(c) => !list.is_empty(c.stages),
+                        None => false,
+                    }
+                    let mut timed = compile_stats.sections(observe)
+                    compile_stats.enter(mut timed)
+                    let target = output_directory(d, parent)?
+                    let name = result.ok(host.component(string.into_bytes(take leaf)))?
+                    if result.is_err(dir_view.write_executable(target, name, image)) {
+                        return None
+                    }
+                    let measured = if let Some((_, acquired_ns)) = view trace {
+                        let Some(file) = view recording.pending else {
+                            return None
+                        }
+                        match driver_call.traced_image_written(
+                            file.dir,
+                            file.part,
+                            report.profile,
+                            acquired_ns,
+                            take counts,
+                            take timed,
+                            list.len(image),
+                        ) {
+                            Ok(take made) => Some(take made),
+                            Error(take message) => {
+                                why = take message
+                                let _ = host.remove(d, ask.stage)
+                                return None
+                            },
+                        }
+                    } else if observe {
+                        driver_call.image_written(take counts, mut timed, list.len(image))
+                    } else {
+                        take counts
+                    }
+                    let debug = match view measured {
+                        Some(found) => match view found.debug {
+                            Some((_, file)) => clone(file),
+                            None => [],
+                        },
+                        None => [],
+                    }
+                    let shown = driver.build_saved(
+                        output,
+                        mut capture,
+                        take notes,
+                        json,
+                        report,
+                        metrics,
+                        take measured,
+                    )
+                    if shown.status != 0 {
+                        why = "it could not finish the build report"
+                        let _ = host.remove(d, ask.stage)
+                        return None
+                    }
+                    Some(Display(shown.status, clone(shown.out), clone(shown.err), take debug))
                 },
-                None => [],
-            }
-            let shown = driver.build_saved(
-                output,
-                image,
-                take notes,
-                json,
-                report,
-                metrics,
-                take measured,
-            )
-            if shown.status != 0 {
-                let _ = host.remove(d, ask.stage)
-                return None
-            }
-            if let driver_call.OwnedImage(take data) = take delivery {
-                driver_call.retain_image(mut peer.state, take data)
-            }
-            Display(shown.status, clone(shown.out), clone(shown.err), take debug)
+            )?
         },
         None | Some(Answered(..) | Staging(..)) => return None,
     }
@@ -1735,6 +1858,9 @@ fn respond(
     err: Stderr,
     mut peer: Service,
 ) -> Option[bool] {
+    // Consume on every attempt, even before decoding. The operand and package
+    // state may change below, but these timestamps belong to the same daemon.
+    let previous = replace(mut peer.previous, None)
     let Some(take data) = generation_platform.resident_receive(16384, 1000) else {
         return Some(false)
     }
@@ -1770,14 +1896,32 @@ fn respond(
         return Some(false)
     }
     let mut why = ""
+    let mut recording = Recording(previous, measured: false, pending: None)
     let answered = if ask.kind == SETTLED {
         Some(Display(0, "", "", []))
     } else {
-        peer_answer(d, t, clock, launcher, commands, ask, input, err, mut peer, mut why)
+        peer_answer(
+            d,
+            t,
+            clock,
+            launcher,
+            commands,
+            ask,
+            input,
+            err,
+            mut peer,
+            mut why,
+            mut recording,
+        )
+    }
+    // Disarm after the last reader, including on a decline or staging failure.
+    if recording.measured {
+        generation_platform.end_trace()
     }
     let reply: std.codec.Codec[(u64, u8, String, String, Bytes)] = std.codec.of()
     let mut raw: Bytes = []
     let Some(take answer) = take answered else {
+        discard_trace(recording.pending)
         if result.is_ok(std.codec.encode(reply, mut raw, (pid, DECLINED, "", take why, []))) {
             let _ = generation_platform.resident_send(raw)
         }
@@ -1795,9 +1939,44 @@ fn respond(
     if ask.kind >= 3 && fields.1 == 0 {
         let ack = sent && generation_platform.resident_receive(1, 2000) == Some(b"1")
         let _ = host.remove(d, ask.stage)
+        if !ack {
+            discard_trace(recording.pending)
+        }
         return Some(ack)
     }
     Some(false)
+}
+
+fn flush_peer(mut peer: Service, delivered: bool) {
+    let replied = if option.is_some(peer.previous) {
+        prepared_run.now_ns()
+    } else {
+        0u64
+    }
+    driver_call.flush_resident(mut peer.state, delivered, mut peer.save_notes)
+    if let Some(initial) = peer.previous {
+        let mut window = initial
+        window.replied_at = replied
+        window.flushed_at = prepared_run.now_ns()
+        peer.previous = if replied < window.since || window.flushed_at < replied {
+            None
+        } else {
+            Some(window)
+        }
+    }
+}
+
+fn settle_peer_step(mut peer: Service) -> bool {
+    let started = if option.is_some(peer.previous) {
+        prepared_run.now_ns()
+    } else {
+        0u64
+    }
+    let more = driver_call.settle_resident_step(mut peer.state, mut peer.save_notes)
+    if let Some(window) = peer.previous {
+        peer.previous = observed_step(window, started, prepared_run.now_ns())
+    }
+    more
 }
 
 pub fn daemon(
@@ -1856,7 +2035,7 @@ pub fn daemon(
                 if quiet == None {
                     break
                 }
-                let _ = driver_call.settle_resident_step(mut peer.state, mut peer.save_notes)
+                let _ = settle_peer_step(mut peer)
                 continue
             }
             let Some(
@@ -1868,7 +2047,7 @@ pub fn daemon(
                 break
             }
             generation_platform.resident_disconnect()
-            driver_call.flush_resident(mut peer.state, delivered, mut peer.save_notes)
+            flush_peer(mut peer, delivered)
             generation_platform.resident_register(clone(key))
             let mut keep = clone(base)
             for parent in peer.parents {
@@ -1911,10 +2090,11 @@ fn traced(launcher: prepared_run.Launcher) -> bool {
     prepared_run.environment(launcher, "HIRSEL_RESIDENT_TRACE") == Some("1")
 }
 
-fn receive_peer(wait: u64) -> (Option[Bytes], u64) {
+fn receive_peer(wait: u64) -> (Option[Bytes], u64, u64) {
     let began = prepared_run.now_ns()
     let data = generation_platform.resident_receive(134217728, wait)
-    (take data, prepared_run.now_ns() - began)
+    let ended = prepared_run.now_ns()
+    (take data, ended - began, ended)
 }
 
 fn query_peer(
@@ -1982,6 +2162,10 @@ fn query_peer(
                 let held = result.ok(std.dir.create_dir_all(d, folder))?
                 result.ok(std.file.replace(held, leaf, capture))?
             }
+            if let Some(path) = view opts.trace {
+                let file = trace_file(d, path, ask.stage)?
+                result.ok(host.rename(file.dir, file.part, file.name))?
+            }
             let _ = generation_platform.resident_send(b"1")
         }
         driver.Shown(render.Output(status, out: take out, err: take err))
@@ -2033,23 +2217,17 @@ pub fn connected(
     random: Random,
     mut fixtures: List[prepared_run.HeldFixture],
 ) -> Option[driver.Served] {
-    if prepared_run.explicit_compile_limit(launcher)
-        || !simple(commands, request)
-        || !simple(commands, original) {
+    if prepared_run.explicit_compile_limit(launcher) {
+        return None
+    }
+    let mode = simple_request(commands, request)
+    let before = simple_request(commands, original)
+    if mode == Ineligible || before == Ineligible {
         return None
     }
     let path = driver.member(request)?
     let key = workspace_key(d, launcher, path)?
-    let goal = driver.goal(
-        d,
-        commands,
-        request,
-        check.ENTRY_CHARGE,
-        prepared_run.host_triple(),
-        scoped fn(spec: String) -> bool {
-            check.test_credential_flag(spec)
-        },
-    )?
+    let goal = driver.local_goal(d, commands, request)?
     let mut stage = ""
     let kind: u8 = match view goal {
         Check(_, _, _) => 1,
@@ -2071,8 +2249,8 @@ pub fn connected(
         },
         InvalidGoal(..) | Main(..) => return None,
     }
-    let ResidentWords(words: take words, ..) = request_words(commands, original)
-    let resolved = request_words(commands, request)
+    let ResidentWords(words: take words, ..) = request_words(commands, original, before)
+    let resolved = request_words(commands, request, mode)
     let binding = peer_settings(words, resolved.words, settings_inputs(commands, request)?)?
     let locked = match driver.commit_lock(d, launcher, commands, request) {
         Ok(take made) => take made,
@@ -2081,7 +2259,7 @@ pub fn connected(
     let mut reserved = false
     let mut why = "it could not start"
     // Measure endpoint selection, connection, encoding and send on the calling launcher.
-    let dispatch = if kind != 2 && driver.goal_observes(goal) {
+    let dispatch = if measured(mode) {
         prepared_run.now_ns()
     } else {
         0u64

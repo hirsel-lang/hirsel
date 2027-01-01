@@ -2336,6 +2336,31 @@ A comment changes no function's code, so a build after one has `compiled` 0. The
 is a comment that moves an `assert` or another check to a new line. The function that prints
 that line number is compiled again.
 
+For a resident build, look for `resident_request` in the metrics file, in the
+trace's `otherData` or in `result` with `--json` and phase or profile reporting.
+Its `client_wait_for_compile` row can include
+`resident_plan_ns` and `inputs_reacquired`. The resident times planning from
+classification of the parsed request until just before it offers to compile.
+A true flag means it recorded a fresh set of inputs, including on the first
+request. A false flag means it replayed the retained plan, which can include
+refreshing edited files. This interval overlaps the client's wait. The two
+clocks start at different points, so subtracting them cannot identify time
+spent in the queue or on a previous save.
+
+When the preceding request on that resident also had a measured compile grant,
+the wait row can report how much of the first client receive overlapped each
+of these intervals on the shared monotonic clock.
+
+- `previous_service_overlap_ns` covers the preceding request from classification
+  through reply and disconnect.
+- `previous_flush_overlap_ns` covers the flush following that disconnect.
+- `previous_settle_overlap_ns` covers settlement steps before this request.
+
+These intervals can include pauses or a flush with nothing to save. They do
+not establish why the client waited. Zero means no observed overlap. All three
+fields are omitted if observation was incomplete, including an intervening
+ordinary request or a wait that reaches back into a discarded settlement step.
+
 `hirsel build --self-profile` (and `hirsel check --self-profile`, `hirsel test --self-profile`)
 reports everything `--report-phases` does, and the cost of each phase as
 `profile NAME instructions_u=N heap_bytes=N` lines and `result.profile`, an array of
@@ -2360,16 +2385,26 @@ are:
 
 Repeated visits to a stage appear separately. Its row in `otherData.stages` combines them.
 Worker totals and stages with only a duration have no interval to put on the timeline.
-For a build, the trace ends before the executable is written. The final `--metrics`
-and `--json` reports include that write under `save/image_write`. When the compiler
-restores the executable, `artifact_hit` can be the only recorded phase.
+Give a build trace its own file, separate from the executable and the metrics file.
 
 For an observed package check or build, `compiler_route` identifies the entry
 point that handled the request. Look in the metrics file, `result` of the JSON
 phase report or `otherData` of the trace. A `resident` request can use state kept
 between commands. A `direct` request can still load results from disk. Compare
-times for the same route. Adding `--generate-trace` or `--self-profile` can move a
-request from the resident to the direct compiler.
+times for the same route.
+
+An ordinary package build can use the resident with `--generate-trace FILE`,
+`--self-profile` or both. Each request starts a new recording. A check or test
+with either flag uses the direct compiler, as does a build with an explicit
+compile timeout or one the resident cannot serve.
+
+A direct build writes the trace before writing the executable. A resident build
+includes the final write of the staged executable in the trace, under
+`save/image_write`. Its interval begins when the compiler starts that write.
+It excludes the client's later rename. The resident stages the trace beside
+its destination and the client publishes it after installing the executable.
+Both routes include the write in the final metrics and JSON phase reports. On a restored executable, `artifact_hit`
+can be the only phase in the phase report.
 
 On a `check` pass within the `bodies` stage, look for `args.reason`, `args.cause`
 and `args.path` to see why the compiler checked that body again. The trace adds
