@@ -13,6 +13,12 @@ struct Link {
     next: Option<Box<Link>>,
 }
 struct Sample {
+    fixed: Vec<u8>,
+    text: Vec<u8>,
+    numbers: Vec<u8>,
+    lines: Vec<String>,
+    args: Vec<String>,
+    wire: Vec<u8>,
     masked: Vec<u8>,
     busy: Vec<u8>,
     status: Vec<u8>,
@@ -73,6 +79,50 @@ fn sample(id: usize) -> Sample {
             },
         });
     }
+    let mut fixed = String::new();
+    let mut text = String::new();
+    let mut numbers = String::new();
+    let mut lines = Vec::new();
+    let mut args = Vec::new();
+    let mut wire = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let size = row.size;
+        let code = row.flags % 8;
+        let name = &row.name;
+        if i == stop {
+            text.push_str("</end>!");
+            fixed.push_str("x,");
+            numbers.push_str("x,");
+            lines.push("END".into());
+            args.push("--bad".into());
+            wire.push(255);
+        } else {
+            match code {
+                0 => text.push_str(" /*skip*/ "),
+                1 => text.push_str(" #note\n"),
+                2 => text.push_str("'a b' "),
+                3 => text.push_str("\"name\" "),
+                4 => text.push_str("([a-z]*) "),
+                _ => write!(text, "db/{name}={size}% ").unwrap(),
+            }
+            write!(fixed, "{size}.{code}0,").unwrap();
+            write!(numbers, "{code}{},", size % 8).unwrap();
+            lines.push(format!("{name}={size}\r\n"));
+            match code {
+                0 => args.push("--wide".into()),
+                1 => {
+                    args.push("--size".into());
+                    args.push(size.to_string());
+                }
+                _ => args.push(name.clone()),
+            }
+            wire.push(code as u8);
+            wire.push((1 + size % 5) as u8);
+            for j in 0..1 + size % 5 {
+                wire.push((size + j) as u8);
+            }
+        }
+    }
     let mut head = None;
     for r in rows.iter().rev() {
         head = Some(Box::new(Link {
@@ -84,6 +134,12 @@ fn sample(id: usize) -> Sample {
         }));
     }
     Sample {
+        fixed: fixed.into_bytes(),
+        text: text.into_bytes(),
+        numbers: numbers.into_bytes(),
+        lines,
+        args,
+        wire,
         masked: bytes
             .iter()
             .map(|&x| if x == 255 { 128 } else { x })
@@ -1432,11 +1488,1340 @@ fn run(
     (start.elapsed().as_nanos() as usize, units, h)
 }
 
+fn word(x: u8) -> usize {
+    usize::from(x)
+}
+fn at_bytes(data: &[u8], i: usize, text: &str) -> bool {
+    data[i..].starts_with(text.as_bytes())
+}
+#[inline(never)]
+fn copy_to_marker(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for line in &c.lines {
+        n += 1;
+        if line == "END" {
+            break;
+        };
+        out.push_str(line)
+    }
+    (n, hash_bytes(out.as_bytes()))
+}
+#[inline(never)]
+fn grow_read(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut cap = 8usize;
+    let size = 1 + c.target;
+    loop {
+        n += 1;
+        let mut path: Vec<u8> = vec![0; cap];
+        let copied = std::cmp::min(cap, size);
+        for j in 0usize..copied {
+            path[j] = c.text[j]
+        }
+        if copied < cap {
+            return (n, hash_bytes(&path[0..copied]));
+        };
+        cap *= 2;
+        if cap > 1024 {
+            break;
+        }
+    }
+    (n, 0)
+}
+#[inline(never)]
+fn clean_lines(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for line in &c.lines {
+        n += 1;
+        let mut end = line.len();
+        while end > 0 && (line.as_bytes()[end - 1] == 10 || line.as_bytes()[end - 1] == 13) {
+            end -= 1
+        }
+        h = mix(h, hash_bytes(&line.as_bytes()[0..end]))
+    }
+    (n, h)
+}
+#[inline(never)]
+fn reverse_line(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut pos = c.text.len();
+    while pos > 0 {
+        n += 1;
+        pos -= 1;
+        if c.text[pos] == 10 {
+            break;
+        }
+    }
+    (n, pos)
+}
+#[inline(never)]
+fn grow_line(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut at = 0usize;
+    let mut window = 4usize;
+    while at < c.text.len() {
+        n += 1;
+        let end = std::cmp::min(at + window, c.text.len());
+        while at < end {
+            let x = c.text[at];
+            at += 1;
+            buf.push(x);
+            if x == 10 {
+                return (n, hash_bytes(&buf));
+            }
+        }
+        window *= 2
+    }
+    (n, hash_bytes(&buf))
+}
+#[inline(never)]
+fn retry_format(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let out = String::new();
+    let mut cap = 4usize;
+    let row = &c.rows[c.target % c.rows.len()];
+    loop {
+        n += 1;
+        let mut message = String::with_capacity(cap);
+        write!(message, "{} at {}", row.name, row.key).unwrap();
+        if message.len() <= cap {
+            return (n, message);
+        }
+        cap *= 2;
+        if cap > 1024 {
+            break;
+        }
+    }
+    (n, out)
+}
+#[inline(never)]
+fn bounded_line(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    for &x in &c.text {
+        n += 1;
+        if x == 10 || n > 160 {
+            break;
+        };
+        if x != 13 {
+            buf.push(x)
+        }
+    }
+    (n, hash_bytes(&buf))
+}
+#[inline(never)]
+fn path_prefixes(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for i in 0usize..c.text.len() {
+        n += 1;
+        if c.text[i] == 33 {
+            break;
+        };
+        if c.text[i] == 47 && i > 0 {
+            let start = if i < 16 { 0usize } else { i - 16 };
+            h = mix(h, hash_bytes(&c.text[start..i]))
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn argument_bytes(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for arg in &c.args {
+        n += 1;
+        if arg == "--bad" {
+            break;
+        };
+        h += arg.len() + 1
+    }
+    (n, h)
+}
+#[inline(never)]
+fn chunk_digest(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut h = 0usize;
+    while let Some(part) = chunk(&c.bytes, &mut at) {
+        n += 1;
+        h = mix(h, hash_bytes(part))
+    }
+    (n, h)
+}
+#[inline(never)]
+fn duplicate_stream(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut log: Vec<u8> = Vec::new();
+    while let Some(part) = chunk(&c.bytes, &mut at) {
+        n += 1;
+        buf.extend_from_slice(part);
+        log.extend_from_slice("> ".as_bytes());
+        log.extend_from_slice(part)
+    }
+    (n, mix(hash_bytes(&buf), hash_bytes(&log)))
+}
+#[inline(never)]
+fn replay_pages(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for row in &c.rows {
+        n += 1;
+        if row.flags == 255 {
+            break;
+        };
+        if row.flags & 3 == 0 {
+            continue;
+        };
+        h += row.size * (1 + row.key / 64)
+    }
+    (n, h)
+}
+#[inline(never)]
+fn inflate_runs(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut at = 0usize;
+    while at + 1 < c.bytes.len() {
+        n += 1;
+        let run = c.bytes[at];
+        if run == 255 {
+            break;
+        };
+        let x = c.bytes[at + 1];
+        for _j in 0usize..word(run & 15) + 1 {
+            buf.push(x)
+        }
+        at += 2
+    }
+    (n, hash_bytes(&buf))
+}
+#[inline(never)]
+fn accept_headers(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut headers: Vec<String> = Vec::new();
+    for line in &c.lines {
+        n += 1;
+        if line == "END" || !line.ends_with("\n") {
+            break;
+        };
+        headers.push(line.to_owned())
+    }
+    (n, line_digest(headers))
+}
+fn line_digest(lines: Vec<String>) -> usize {
+    lines
+        .iter()
+        .fold(0, |h, s| mix(h, hash_bytes(s.as_bytes())))
+}
+#[inline(never)]
+fn aligned_blocks(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut h = 0usize;
+    while at + 2 <= c.bytes.len() {
+        n += 1;
+        let tag = c.bytes[at];
+        let size = word(c.bytes[at + 1] & 15);
+        at += 2;
+        if tag == 255 || at + size > c.bytes.len() {
+            break;
+        };
+        h = mix(h, word(tag) ^ hash_bytes(&c.bytes[at..at + size]));
+        at += size + size % 2
+    }
+    (n, h)
+}
+fn update_bytes(part: &[u8], dst: &mut Vec<u8>) -> usize {
+    let mut used = 0;
+    for &x in part {
+        if x == 255 {
+            break;
+        }
+        dst.push(x ^ 32);
+        used += 1;
+    }
+    used
+}
+#[inline(never)]
+fn block_update(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(part) = chunk(&c.bytes, &mut at) {
+        n += 1;
+        if update_bytes(part, &mut buf) != part.len() {
+            break;
+        }
+    }
+    (n, hash_bytes(&buf))
+}
+fn decimal(data: &[u8], at: &mut usize) -> Option<usize> {
+    let start = *at;
+    let mut value = 0;
+    while *at < data.len() {
+        let x = data[*at];
+        if !x.is_ascii_digit() {
+            break;
+        }
+        value = value * 10 + word(x - 48);
+        *at += 1;
+    }
+    (*at != start).then_some(value)
+}
+#[inline(never)]
+fn number_tokens(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut keys: Vec<usize> = Vec::new();
+    while at < c.numbers.len() {
+        n += 1;
+        let Some(value) = decimal(&c.numbers, &mut at) else {
+            break;
+        };
+        keys.push(value);
+        if at == c.numbers.len() || c.numbers[at] != 44 {
+            break;
+        };
+        at += 1
+    }
+    (n, sum_keys(keys))
+}
+#[inline(never)]
+fn escape_quotes(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    for &x in &c.text {
+        n += 1;
+        if buf.len() + 3 > 1024 {
+            break;
+        };
+        if x == 34 || x == 37 || x == 39 {
+            buf.push(37);
+            buf.push(48 + x / 16);
+            buf.push(48 + x % 16)
+        } else {
+            buf.push(x)
+        }
+    }
+    (n, hash_bytes(&buf))
+}
+#[inline(never)]
+fn quoted_fields(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut quote = 0u8;
+    let mut buf: Vec<u8> = Vec::new();
+    for &x in &c.text {
+        n += 1;
+        if x == 33 {
+            break;
+        };
+        if quote == x {
+            quote = 0
+        } else if quote == 0 && (x == 34 || x == 39) {
+            quote = x
+        } else if quote == 0 && x == 32 {
+            buf.push(0)
+        } else {
+            buf.push(x)
+        }
+    }
+    (n, hash_bytes(&buf))
+}
+#[inline(never)]
+fn unquoted_word(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    while at < c.text.len() {
+        n += 1;
+        let x = c.text[at];
+        if x == 34 || x == 39 {
+            at += 1;
+            while at < c.text.len() && c.text[at] != x {
+                at += 1
+            }
+        } else if x == 100 && at_bytes(&c.text, at, "db/") {
+            break;
+        };
+        at += 1
+    }
+    (n, at)
+}
+#[inline(never)]
+fn glob_syntax(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    let mut bracket = false;
+    let mut depth = 0usize;
+    for &x in &c.text {
+        n += 1;
+        if x == 33 {
+            break;
+        };
+        if x == 91 {
+            bracket = true
+        } else if x == 93 {
+            bracket = false
+        } else if x == 40 {
+            depth += 1
+        } else if x == 41 && depth > 0 {
+            depth -= 1
+        } else if !bracket && (x == 42 || x == 63) {
+            h += 1 + depth
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn octal_options(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut h = 0usize;
+    while at < c.numbers.len() {
+        n += 1;
+        let mut value = 0usize;
+        if c.numbers[at] == 44 {
+            at += 1;
+            continue;
+        };
+        while at < c.numbers.len() && c.numbers[at] != 44 {
+            let x = c.numbers[at];
+            if x < 48 || x > 55 {
+                return (n, h);
+            };
+            value = value * 8 + word(x - 48);
+            at += 1
+        }
+        h = mix(h, value);
+        at += 1
+    }
+    (n, h)
+}
+#[inline(never)]
+fn column_offset(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for &x in &c.bytes {
+        n += 1;
+        if x == 255 {
+            break;
+        };
+        if x & 3 == 0 {
+            h += 8
+        } else if x & 3 == 1 {
+            h += 4
+        } else {
+            h += word(x >> 2) + 1
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn split_pairs(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    for line in &c.lines {
+        n += 1;
+        let data = line.as_bytes();
+        let mut pos = 0usize;
+        while pos < data.len() && data[pos] != 61 {
+            pos += 1
+        }
+        if pos == data.len() || n > 192 {
+            break;
+        };
+        entries.push(data[0..pos].to_owned());
+        entries.push(data[pos + 1..data.len()].to_owned())
+    }
+    (n, entries_digest(entries))
+}
+fn entries_digest(entries: Vec<Vec<u8>>) -> usize {
+    entries.iter().fold(0, |h, v| mix(h, hash_bytes(v)))
+}
+#[inline(never)]
+fn tagged_spans(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut h = 0usize;
+    while at < c.text.len() {
+        n += 1;
+        let start = at;
+        while at < c.text.len() && c.text[at] != 47 {
+            at += 1
+        }
+        h += at - start;
+        if at == c.text.len() {
+            break;
+        };
+        if at_bytes(&c.text, at, "/end>") {
+            break;
+        };
+        at += 1
+    }
+    (n, h)
+}
+#[inline(never)]
+fn skip_comments(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut h = 0usize;
+    while at < c.text.len() {
+        n += 1;
+        if blank(c.text[at]) {
+            at += 1;
+            continue;
+        };
+        if c.text[at] == 35 {
+            while at < c.text.len() && c.text[at] != 10 {
+                at += 1
+            }
+        } else if at_bytes(&c.text, at, "/*") {
+            at += 2;
+            while at < c.text.len() && !at_bytes(&c.text, at, "*/") {
+                at += 1
+            }
+            at += 2
+        } else {
+            h += 1;
+            at += 1
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn replacement_offsets(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut keys: Vec<usize> = Vec::new();
+    let mut at = 0usize;
+    while at < c.text.len() {
+        n += 1;
+        if at_bytes(&c.text, at, "item-") {
+            keys.push(at);
+            at += 5
+        } else {
+            at += 1
+        }
+    }
+    (n, sum_keys(keys))
+}
+#[inline(never)]
+fn pattern_positions(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut keys: Vec<usize> = Vec::new();
+    let first = c.target < 50;
+    for i in 0usize..c.text.len() {
+        n += 1;
+        if c.text[i] != 100 || !at_bytes(&c.text, i, "db/") {
+            continue;
+        };
+        keys.push(i);
+        if first {
+            break;
+        }
+    }
+    (n, sum_keys(keys))
+}
+#[inline(never)]
+fn prefix_search(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let pattern = "db/db/".as_bytes();
+    let fallback = [0usize, 0usize, 0usize, 1usize, 2usize, 3usize];
+    let mut matched = 0usize;
+    for &x in &c.text {
+        n += 1;
+        while matched > 0 && pattern[matched] != x {
+            matched = fallback[matched - 1]
+        }
+        if pattern[matched] == x {
+            matched += 1
+        };
+        if matched == pattern.len() {
+            return (n, n - matched);
+        }
+    }
+    (n, n)
+}
+#[inline(never)]
+fn end_tag(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let limit = c.text.len() - 5;
+    for i in 0usize..limit {
+        n += 1;
+        if c.text[i] != 60 || c.text[i + 1] != 47 {
+            continue;
+        };
+        if c.text[i + 2] != 101 || c.text[i + 3] != 110 {
+            continue;
+        };
+        if c.text[i + 4] == 100 && c.text[i + 5] == 62 {
+            return (n, i);
+        }
+    }
+    (n, limit)
+}
+#[inline(never)]
+fn scan_quoted(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut classes = vec![0u8; 256];
+    classes[34] = 1;
+    classes[39] = 1;
+    classes[35] = 2;
+    while at < c.text.len() {
+        n += 1;
+        let x = c.text[at];
+        let class = classes[word(x)];
+        if class == 2 {
+            break;
+        };
+        at += 1;
+        if class == 1 {
+            while at < c.text.len() && c.text[at] != x {
+                at += 1
+            }
+            at += 1
+        }
+    }
+    (n, at)
+}
+#[inline(never)]
+fn decimal_scan(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut h = 0usize;
+    while at < c.fixed.len() {
+        n += 1;
+        let Some(value) = decimal(&c.fixed, &mut at) else {
+            break;
+        };
+        let mut scaled = value * 100;
+        if at < c.fixed.len() && c.fixed[at] == 46 {
+            at += 1;
+            let Some(frac) = decimal(&c.fixed, &mut at) else {
+                break;
+            };
+            scaled += frac
+        };
+        h += scaled;
+        if at == c.fixed.len() || c.fixed[at] != 44 {
+            break;
+        };
+        at += 1
+    }
+    (n, h)
+}
+#[inline(never)]
+fn first_number(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut value = 0usize;
+    for arg in &c.args {
+        n += 1;
+        if arg == "--bad" {
+            break;
+        };
+        let mut pos = 0usize;
+        if let Some(num) = decimal(arg.as_bytes(), &mut pos) {
+            value = num;
+            break;
+        }
+    }
+    (n, value)
+}
+#[inline(never)]
+fn parse_descriptor(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for row in &c.rows {
+        n += 1;
+        if !label_equal(&row.name, "item-4096") {
+            continue;
+        };
+        let kind = row.flags & 7;
+        if kind == 7 && row.size > 1 {
+            h = row.size * 8 + row.flags / 8
+        } else {
+            h = row.key
+        };
+        break;
+    }
+    (n, h)
+}
+#[inline(never)]
+fn encode_sections(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
+    for row in &c.rows {
+        n += 1;
+        if buf.len() + row.size + 2 > 4096 {
+            return (n, 0);
+        };
+        buf.push((row.flags) as u8);
+        if row.flags & 1 != 0 {
+            buf.push((row.size) as u8);
+            buf.extend_from_slice(&c.bytes[0..row.size])
+        }
+    }
+    (n, hash_bytes(&buf))
+}
+#[inline(never)]
+fn palette_values(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut keys: Vec<usize> = Vec::new();
+    while at < c.numbers.len() {
+        n += 1;
+        let mut pixel = 0usize;
+        for _channel in 0usize..3 {
+            let Some(value) = decimal(&c.numbers, &mut at) else {
+                return (n, sum_keys(keys));
+            };
+            if value > 255 || at == c.numbers.len() || c.numbers[at] != 44 {
+                return (n, sum_keys(keys));
+            };
+            pixel = pixel * 256 + value;
+            at += 1
+        }
+        keys.push(pixel)
+    }
+    (n, sum_keys(keys))
+}
+#[inline(never)]
+fn validate_switches(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut h = 0usize;
+    for arg in &c.args {
+        n += 1;
+        if !arg.starts_with("-") {
+            continue;
+        };
+        if arg != "--wide" && arg != "--size" {
+            return (n, n);
+        };
+        h += 1
+    }
+    (n, h)
+}
+#[inline(never)]
+fn option_values(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut h = 0usize;
+    while at < c.args.len() {
+        n += 1;
+        let arg = &c.args[at];
+        at += 1;
+        if arg == "--wide" {
+            h |= 256
+        } else if arg == "--size" {
+            if at == c.args.len() {
+                break;
+            };
+            let mut pos = 0usize;
+            let Some(size) = decimal(c.args[at].as_bytes(), &mut pos) else {
+                break;
+            };
+            h = (h & 256) | size;
+            at += 1
+        } else if arg.starts_with("-") {
+            break;
+        }
+    }
+    (n, h)
+}
+#[inline(never)]
+fn nullable_fields(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut pos = 16usize;
+    let mut h = 0usize;
+    for i in 0usize..128 {
+        n += 1;
+        let bit = i % 8;
+        if (word(c.bytes[i / 8]) >> bit) & 1 == 0 {
+            continue;
+        };
+        if pos >= c.bytes.len() {
+            break;
+        };
+        let len = word(c.bytes[pos] & 7);
+        pos += 1;
+        if pos + len > c.bytes.len() {
+            break;
+        };
+        h = mix(h, hash_bytes(&c.bytes[pos..pos + len]));
+        pos += len
+    }
+    (n, h)
+}
+fn consume_option(args: &[String], pos: usize) -> usize {
+    match args[pos].as_str() {
+        "--size" if pos + 1 < args.len() => 2,
+        "--bad" | "--size" => 0,
+        _ => 1,
+    }
+}
+#[inline(never)]
+fn delegated_options(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut h = 0usize;
+    while at < c.args.len() {
+        n += 1;
+        let used = consume_option(&c.args, at);
+        if used == 0 {
+            break;
+        };
+        at += used;
+        h = mix(h, hash_bytes(c.args[at - 1].as_bytes()))
+    }
+    (n, h)
+}
+#[inline(never)]
+fn read_metadata(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    for line in &c.lines {
+        n += 1;
+        if line == "END" {
+            break;
+        };
+        let data = line.as_bytes();
+        let mut pos = 0usize;
+        while pos < data.len() && data[pos] != 61 {
+            pos += 1
+        }
+        if pos == data.len() {
+            continue;
+        };
+        pos += 1;
+        let Some(v) = decimal(data, &mut pos) else {
+            break;
+        };
+        if line.starts_with("db/") {
+            width = v
+        } else if line.starts_with("item-") {
+            height = v
+        }
+    }
+    (n, mix(width, height))
+}
+#[inline(never)]
+fn read_records(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut h = 0usize;
+    while at + 2 <= c.wire.len() {
+        n += 1;
+        let tag = c.wire[at];
+        let len = word(c.wire[at + 1]);
+        at += 2;
+        if tag == 255 || at + len > c.wire.len() {
+            break;
+        };
+        if tag == 5 && len >= 2 {
+            h = word(c.wire[at]) * 256 + word(c.wire[at + 1]);
+            break;
+        };
+        at += len
+    }
+    (n, h)
+}
+#[inline(never)]
+fn attribute_pairs(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut keys: Vec<usize> = Vec::new();
+    for row in &c.rows {
+        n += 1;
+        if row.flags == 255 {
+            break;
+        };
+        if row.flags & 1 != 0 {
+            keys.push(row.key);
+            if row.flags & 2 != 0 {
+                keys.push(row.size)
+            }
+        }
+    }
+    (n, sum_keys(keys))
+}
+#[inline(never)]
+fn consume_pair(c: &Sample) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut args = c.args.to_owned();
+    let mut h = 0usize;
+    for i in 0usize..args.len() - 1 {
+        n += 1;
+        if args[i] != "--size" {
+            continue;
+        };
+        let mut pos = 0usize;
+        let Some(v) = decimal(args[i + 1].as_bytes(), &mut pos) else {
+            break;
+        };
+        h += v;
+        args[i] = String::new();
+        args[i + 1] = String::new()
+    }
+    (n, mix(h, line_digest(args)))
+}
+#[inline(never)]
+fn countdown(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    let mut left = c.target % 25 + 1;
+    while left > 0 {
+        n += 1;
+        write!(out, "waiting {:02}\r", left).unwrap();
+        left -= 1
+    }
+    (n, out)
+}
+#[inline(never)]
+fn hex_lines(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for &x in &c.bytes {
+        n += 1;
+        write!(out, "0x{:02x} ", x).unwrap();
+        if n % 16 == 0 {
+            out.push_str("\n")
+        }
+    }
+    (n, out)
+}
+#[inline(never)]
+fn mode_names(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    let mut wide = false;
+    for arg in &c.args {
+        n += 1;
+        if arg == "--bad" {
+            break;
+        };
+        if arg == "--wide" {
+            wide = true;
+            continue;
+        };
+        if arg == "--size" {
+            wide = false;
+            continue;
+        };
+        if wide {
+            out.push_str("long: ")
+        };
+        write!(out, "{}\n", arg).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn span_rows(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for row in &c.rows {
+        n += 1;
+        if row.flags == 255 {
+            break;
+        };
+        let end = row.key + row.size;
+        write!(out, "{}..{} {}\n", row.key, end, row.name).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn prefix_lines(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for line in &c.lines {
+        n += 1;
+        write!(out, "trace> {}", line).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn entry_types(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for row in &c.rows {
+        n += 1;
+        let kind = row.flags & 15;
+        write!(out, "{} type={}\n", row.name, kind).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn message_rows(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for row in &c.rows {
+        n += 1;
+        let subnet = row.key >> 8;
+        let host = row.key & 255;
+        let port = row.size + 8000;
+        write!(out, "10.0.{}.{}:{} {}\n", subnet, host, port, row.name).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn wrap_bytes(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for &x in &c.bytes {
+        n += 1;
+        out.push(char::from(x));
+        if n % 20 == 0 {
+            out.push_str(" | ")
+        }
+    }
+    (n, out)
+}
+#[inline(never)]
+fn sized_lines(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for line in &c.lines {
+        n += 1;
+        let size = line.len();
+        write!(out, "{}: {}", size, line).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn signal_rows(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    let count = 16 + c.target;
+    for i in 0usize..count {
+        n += 1;
+        write!(out, "pin{} = input{} & mask{}\n", i, i, i).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn constant_label(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    let label = &c.rows[0].name;
+    for i in 0usize..c.rows.len() {
+        n += 1;
+        write!(out, "{:04} {}\n", i, label).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn error_names(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for row in &c.rows {
+        n += 1;
+        if row.flags & 3 != 0 {
+            continue;
+        };
+        write!(out, "cannot read {} ({})\n", row.name, row.size).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn bracket_trace(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for &x in &c.text {
+        n += 1;
+        if x == 91 {
+            depth += 1
+        };
+        if depth > 0 {
+            out.push(char::from(x));
+            if x == 93 {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    (n, out)
+}
+#[inline(never)]
+fn nonzero_values(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for &x in &c.bytes {
+        n += 1;
+        if x == 0 {
+            continue;
+        };
+        let raw: f64 = (x) as f64;
+        let value = raw / 16.0;
+        write!(out, "{:.4}\n", value).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn suggest_rows(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for line in &c.lines {
+        n += 1;
+        if line == "END" {
+            break;
+        };
+        let prefix = if line.starts_with("db/") {
+            "local"
+        } else {
+            "shared"
+        };
+        write!(out, "try {}/{}", prefix, line).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn opcode_rows(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    let ops = ["load", "move", "push", "stop"];
+    for &x in &c.bytes {
+        n += 1;
+        let op = word(x >> 6);
+        let reg = x & 7;
+        let name = &ops[op];
+        if x & 32 == 0 {
+            write!(out, "{} r{}\n", name, reg).unwrap()
+        } else {
+            let src = (x >> 3) & 3;
+            write!(out, "{} r{},r{}\n", name, reg, src).unwrap()
+        }
+    }
+    (n, out)
+}
+#[inline(never)]
+fn coordinate_labels(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    let mut x: f64 = 0.0;
+    for row in &c.rows {
+        n += 1;
+        let width: f64 = (row.size) as f64;
+        let y = width / 4.0;
+        write!(out, "({:.2},{:.2}) {}\n", x, y, row.name).unwrap();
+        x += width / 2.0
+    }
+    (n, out)
+}
+#[inline(never)]
+fn geometry_rows(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for i in 0usize..c.bytes.len() / 6 {
+        n += 1;
+        let at = i * 6;
+        let mut value = 0usize;
+        for j in 0usize..4 {
+            value = value * 256 + word(c.bytes[at + j])
+        }
+        let width = 1usize << word(c.bytes[at + 4] & 15);
+        let height = 1usize << word(c.bytes[at + 5] & 15);
+        write!(out, "{} {}x{}\n", value, width, height).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn four_digits(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for i in 0usize..4 {
+        n += 1;
+        let digit = c.bytes[i] % 10;
+        write!(out, "{}", digit).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn report_files(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for row in &c.rows {
+        n += 1;
+        if row.flags & 7 == 0 {
+            write!(out, "failed {}\n", row.name).unwrap();
+            continue;
+        };
+        let mut count = 0usize;
+        for j in 0usize..row.size {
+            if c.bytes[j] == 10 {
+                count += 1
+            }
+        }
+        write!(out, "{}: {} lines\n", row.name, count).unwrap()
+    }
+    (n, out)
+}
+#[inline(never)]
+fn named_registers(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for row in &c.rows {
+        n += 1;
+        let value = c.bytes[row.size];
+        write!(out, "{} = {:02x}\n", row.name, value).unwrap();
+        if row.name == "item-4096" {
+            break;
+        }
+    }
+    (n, out)
+}
+#[inline(never)]
+fn print_ancestors(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        write!(out, "{}: {} ({})\n", node.key, node.name, node.size).unwrap();
+        cur = &node.next
+    }
+    (n, out)
+}
+#[inline(never)]
+fn numbered_messages(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for row in &c.rows {
+        n += 1;
+        write!(out, "{} {}\n", n, row.name).unwrap();
+        if row.flags == 255 {
+            break;
+        }
+    }
+    (n, out)
+}
+#[inline(never)]
+fn visible_columns(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    let mut first = true;
+    let mut cur = &c.head;
+    loop {
+        let here = cur;
+        let Some(node) = here else {
+            break;
+        };
+        n += 1;
+        if node.flags & 1 == 0 {
+            cur = &node.next;
+            continue;
+        };
+        if !first {
+            out.push_str(", ")
+        };
+        write!(out, "\"{}\"", node.name).unwrap();
+        first = false;
+        cur = &node.next
+    }
+    (n, out)
+}
+#[inline(never)]
+fn spaced_grid(c: &Sample) -> (usize, String) {
+    let mut n = 0usize;
+    let mut out = String::new();
+    for y in 0usize..15 {
+        for i in 0usize..17 {
+            n += 1;
+            let x = 65u8 + c.bytes[y * 17 + i] % 26;
+            out.push(char::from(x));
+            if i != 16 {
+                out.push_str(" ")
+            } else {
+                out.push_str("\n")
+            }
+        }
+    }
+    (n, out)
+}
 fn main() {
     let mut args = env::args().skip(1);
     let arg = args.next().unwrap();
     if arg == "list" {
         for row in [
+            "copy_to_marker\t928",
+            "grow_read\t6880",
+            "clean_lines\t704",
+            "reverse_line\t31424",
+            "grow_line\t10080",
+            "retry_format\t9600",
+            "bounded_line\t10336",
+            "path_prefixes\t768",
+            "argument_bytes\t8512",
+            "chunk_digest\t9696",
+            "duplicate_stream\t2944",
+            "replay_pages\t10272",
+            "inflate_runs\t1120",
+            "accept_headers\t832",
+            "aligned_blocks\t9056",
+            "block_update\t7168",
+            "number_tokens\t4544",
+            "escape_quotes\t1152",
+            "quoted_fields\t544",
+            "unquoted_word\t33248",
+            "glob_syntax\t736",
+            "octal_options\t7296",
+            "column_offset\t6496",
+            "split_pairs\t640",
+            "tagged_spans\t4064",
+            "skip_comments\t256",
+            "replacement_offsets\t416",
+            "pattern_positions\t1056",
+            "prefix_search\t416",
+            "end_tag\t4128",
+            "scan_quoted\t35712",
+            "decimal_scan\t2976",
+            "first_number\t93696",
+            "parse_descriptor\t1504",
+            "encode_sections\t1216",
+            "palette_values\t4416",
+            "validate_switches\t6720",
+            "option_values\t6880",
+            "nullable_fields\t3456",
+            "delegated_options\t2112",
+            "read_metadata\t1344",
+            "read_records\t61952",
+            "attribute_pairs\t4256",
+            "consume_pair\t416",
+            "countdown\t12128",
+            "hex_lines\t608",
+            "mode_names\t2016",
+            "span_rows\t608",
+            "prefix_lines\t1312",
+            "entry_types\t544",
+            "message_rows\t224",
+            "wrap_bytes\t3296",
+            "sized_lines\t512",
+            "signal_rows\t416",
+            "constant_label\t416",
+            "error_names\t1312",
+            "bracket_trace\t18848",
+            "nonzero_values\t288",
+            "suggest_rows\t1824",
+            "opcode_rows\t352",
+            "coordinate_labels\t128",
+            "geometry_rows\t1088",
+            "four_digits\t37856",
+            "report_files\t288",
+            "named_registers\t960",
+            "print_ancestors\t288",
+            "numbered_messages\t960",
+            "visible_columns\t1760",
+            "spaced_grid\t2240",
             "skip_blanks\t51168",
             "callback_find\t11840",
             "copy_ascii\t10080",
@@ -1527,6 +2912,75 @@ fn main() {
     let name = args.next().unwrap();
     let cases: Vec<_> = (0..32).map(sample).collect();
     let (ns, units, h) = match name.as_str() {
+        "copy_to_marker" => run(&cases, rounds, copy_to_marker),
+        "grow_read" => run(&cases, rounds, grow_read),
+        "clean_lines" => run(&cases, rounds, clean_lines),
+        "reverse_line" => run(&cases, rounds, reverse_line),
+        "grow_line" => run(&cases, rounds, grow_line),
+        "retry_format" => format_run(&cases, rounds, retry_format),
+        "bounded_line" => run(&cases, rounds, bounded_line),
+        "path_prefixes" => run(&cases, rounds, path_prefixes),
+        "argument_bytes" => run(&cases, rounds, argument_bytes),
+        "chunk_digest" => run(&cases, rounds, chunk_digest),
+        "duplicate_stream" => run(&cases, rounds, duplicate_stream),
+        "replay_pages" => run(&cases, rounds, replay_pages),
+        "inflate_runs" => run(&cases, rounds, inflate_runs),
+        "accept_headers" => run(&cases, rounds, accept_headers),
+        "aligned_blocks" => run(&cases, rounds, aligned_blocks),
+        "block_update" => run(&cases, rounds, block_update),
+        "number_tokens" => run(&cases, rounds, number_tokens),
+        "escape_quotes" => run(&cases, rounds, escape_quotes),
+        "quoted_fields" => run(&cases, rounds, quoted_fields),
+        "unquoted_word" => run(&cases, rounds, unquoted_word),
+        "glob_syntax" => run(&cases, rounds, glob_syntax),
+        "octal_options" => run(&cases, rounds, octal_options),
+        "column_offset" => run(&cases, rounds, column_offset),
+        "split_pairs" => run(&cases, rounds, split_pairs),
+        "tagged_spans" => run(&cases, rounds, tagged_spans),
+        "skip_comments" => run(&cases, rounds, skip_comments),
+        "replacement_offsets" => run(&cases, rounds, replacement_offsets),
+        "pattern_positions" => run(&cases, rounds, pattern_positions),
+        "prefix_search" => run(&cases, rounds, prefix_search),
+        "end_tag" => run(&cases, rounds, end_tag),
+        "scan_quoted" => run(&cases, rounds, scan_quoted),
+        "decimal_scan" => run(&cases, rounds, decimal_scan),
+        "first_number" => run(&cases, rounds, first_number),
+        "parse_descriptor" => run(&cases, rounds, parse_descriptor),
+        "encode_sections" => run(&cases, rounds, encode_sections),
+        "palette_values" => run(&cases, rounds, palette_values),
+        "validate_switches" => run(&cases, rounds, validate_switches),
+        "option_values" => run(&cases, rounds, option_values),
+        "nullable_fields" => run(&cases, rounds, nullable_fields),
+        "delegated_options" => run(&cases, rounds, delegated_options),
+        "read_metadata" => run(&cases, rounds, read_metadata),
+        "read_records" => run(&cases, rounds, read_records),
+        "attribute_pairs" => run(&cases, rounds, attribute_pairs),
+        "consume_pair" => run(&cases, rounds, consume_pair),
+        "countdown" => format_run(&cases, rounds, countdown),
+        "hex_lines" => format_run(&cases, rounds, hex_lines),
+        "mode_names" => format_run(&cases, rounds, mode_names),
+        "span_rows" => format_run(&cases, rounds, span_rows),
+        "prefix_lines" => format_run(&cases, rounds, prefix_lines),
+        "entry_types" => format_run(&cases, rounds, entry_types),
+        "message_rows" => format_run(&cases, rounds, message_rows),
+        "wrap_bytes" => format_run(&cases, rounds, wrap_bytes),
+        "sized_lines" => format_run(&cases, rounds, sized_lines),
+        "signal_rows" => format_run(&cases, rounds, signal_rows),
+        "constant_label" => format_run(&cases, rounds, constant_label),
+        "error_names" => format_run(&cases, rounds, error_names),
+        "bracket_trace" => format_run(&cases, rounds, bracket_trace),
+        "nonzero_values" => format_run(&cases, rounds, nonzero_values),
+        "suggest_rows" => format_run(&cases, rounds, suggest_rows),
+        "opcode_rows" => format_run(&cases, rounds, opcode_rows),
+        "coordinate_labels" => format_run(&cases, rounds, coordinate_labels),
+        "geometry_rows" => format_run(&cases, rounds, geometry_rows),
+        "four_digits" => format_run(&cases, rounds, four_digits),
+        "report_files" => format_run(&cases, rounds, report_files),
+        "named_registers" => format_run(&cases, rounds, named_registers),
+        "print_ancestors" => format_run(&cases, rounds, print_ancestors),
+        "numbered_messages" => format_run(&cases, rounds, numbered_messages),
+        "visible_columns" => format_run(&cases, rounds, visible_columns),
+        "spaced_grid" => format_run(&cases, rounds, spaced_grid),
         "skip_blanks" => run(&cases, rounds, skip_blanks),
         "callback_find" => run(&cases, rounds, callback_find),
         "copy_ascii" => run(&cases, rounds, copy_ascii),
