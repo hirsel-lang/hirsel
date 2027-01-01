@@ -987,6 +987,63 @@ fn select_emit(
     out
 }
 
+type StoreChoice: plain {
+    block: u64,
+    store: u64,
+    width: u8,
+    condition: ir.ValueId,
+    yes: ir.ValueId,
+    no: ir.ValueId,
+    resume: ir.EdgeId,
+}
+
+fn store_choice(b: ir.Body, f: PrFlow, t: u64) -> Option[StoreChoice] {
+    let block = b.blocks[t]
+    let ir.Branch(condition: c, yes: y, no: n) = block.term else {
+        return None
+    }
+    let mut i = ir.end(block.insts)
+    while i > int.widen(block.insts.start) && guard_pure_head_inst(b.insts[i - 1]) {
+        i -= 1
+    }
+    if i == int.widen(block.insts.start) || f.exc[t] {
+        return None
+    }
+    let ir.Store(address: dst, value: initial) = b.insts[i - 1] else {
+        return None
+    }
+    let target = addr_access_step(b, dst)?
+    if machine.is_wide(b, initial) || target.2 == 0 || target.2 > 8 || target.3 {
+        return None
+    }
+    for (arm, resume) in [(y, n), (n, y)] {
+        let work: u64 = int.widen(b.edges[settled_edge(b, f, int.widen(arm.id))].target.id)
+        let hit = b.blocks[work]
+        let ir.Jump(out) = hit.term else {
+            continue
+        }
+        if work == 0 || f.exc[work] || list.len(f.preds[work]) != 1
+            || hit.params.len != 0 || hit.insts.len != 2
+            || option.is_none(same_way(b, f, out, resume)) {
+            continue
+        }
+        let k: u64 = int.widen(hit.insts.start)
+        let ir.Place(address: a, fail: None) = b.insts[k] else {
+            continue
+        }
+        let ir.Store(address: to, value: v) = b.insts[k + 1] else {
+            continue
+        }
+        if a == to && addr_access_step(b, a) == Some(target) && !machine.is_wide(b, v) {
+            let (yes, no) = if arm == y { (v, initial) } else { (initial, v) }
+            return Some(StoreChoice(
+                block: t, store: i - 1, width: target.2, condition: c, yes, no, resume,
+            ))
+        }
+    }
+    None
+}
+
 // Branches whose ways only choose words, on what the program loaded. Both ways' words are worked
 // out first, and one jump hands on the chosen ones.
 fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
@@ -997,12 +1054,15 @@ fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut uses: List[u64] = ir.empty_list()
     let mut ways = SelectWays(home: [], into: [], idom: [], around: [], addressing: [])
     let mut plans: List[SelectPlan] = ir.empty_list()
+    let mut stores: List[StoreChoice] = []
     for t in f.order {
         if let Some(take x) = select_plan(b, f, t, mut def, mut uses, mut ways) {
             ir.push(mut plans, take x)
+        } else if let Some(store) = store_choice(b, f, t) {
+            ir.push(mut stores, store)
         }
     }
-    if list.is_empty(plans) || !pr_single(b, word_defs(b)) {
+    if list.is_empty(plans) && list.is_empty(stores) || !pr_single(b, word_defs(b)) {
         return None
     }
     if list.is_empty(uses) {
@@ -1026,6 +1086,32 @@ fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         w.blocks[x.block].insts = pk_range(start, list.len(w.insts))
         let exit = fresh_edge(mut w, x.join, out)
         w.blocks[x.block].term = ir.Jump(exit)
+    }
+    for x in stores {
+        let start = list.len(w.insts)
+        let range = b.blocks[x.block].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            if k != x.store {
+                predicate_push(mut w, b.insts[k], b.origins[k])
+            }
+        }
+        let ir.Store(address: dst, ..) = b.insts[x.store] else {
+            return None
+        }
+        let origin = b.origins[x.store]
+        let word = fresh_value(mut w)
+        let pick = pk_call(mut w, callee, [x.condition, x.yes, x.no], word)
+        predicate_push(mut w, pick, origin)
+        let value = if x.width < 8 {
+            let mask = predicate_const(mut w, sp_mask(int.widen(x.width)), origin)
+            predicate_binary(mut w, ir.BitAnd, word, mask, origin)
+        } else {
+            word
+        }
+        predicate_push(mut w, ir.Store(address: dst, value), origin)
+        w.blocks[x.block].insts = pk_range(start, list.len(w.insts))
+        w.blocks[x.block].term = ir.Jump(x.resume)
+        repeats = true
     }
     let clean = keep_reached(w, reached_blocks(w))
     if repeats {
