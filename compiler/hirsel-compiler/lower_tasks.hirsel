@@ -277,7 +277,7 @@ fn unit_plan(
     t: u32,
     input: bool,
 ) -> Result[ConnLayout, String] {
-    let mut plan = ConnLayout(size: words(m, c, t) + 1, rows: ir.empty_list())
+    let mut plan = conn_layout(words(m, c, t) + 1)
     if !connection_rows(
         m,
         c,
@@ -298,10 +298,11 @@ fn unit_plan(
     Ok(take plan)
 }
 
-fn unit_cross(mut l: Lower, entry: ir.ValueId, at: u64, plan: ConnLayout) {
-    let fields = connection_fields(mut l, plan)
+fn unit_cross(mut l: Lower, entry: ir.ValueId, at: u64, plan: ConnLayout) -> Result[(), String] {
+    let fields = connection_fields(mut l, plan)?
     let zero = constant(mut l, 0)
     store_words(mut l, entry, at, [fields[0], fields[1], fields[2], zero, fields[0]])
+    Ok(())
 }
 
 fn unpack_unit(mut l: Lower, plan: ConnLayout, buf: ir.ValueId, n: u64) {
@@ -338,7 +339,7 @@ fn task_body(
         for i in start .. list.len(sig.params) {
             count += words(m, c, sig.params[i])
         }
-        let mut plan = ConnLayout(size: count + 1, rows: ir.empty_list())
+        let mut plan = conn_layout(count + 1)
         let mut at = 1u64
         for i in start .. list.len(sig.params) {
             if !connection_rows(m, c, l.program.network_run, sig.params[i], at, mut plan) {
@@ -525,7 +526,7 @@ fn join_task(
     // Ordinary tasks may carry Send-only values and copy just n words.
     let plan = match unit_plan(m, c, l.program.network_run, t, false) {
         Ok(take layout) => take layout,
-        Error(_) => ConnLayout(size: n + 1, rows: ir.empty_list()),
+        Error(_) => conn_layout(n + 1),
     }
     let result = scratch_words(mut l, plan.size)
     if plan.size > n + 1 {
@@ -605,7 +606,13 @@ type ConnRow {
 
 type ConnLayout {
     size: u64,
-    rows: List[ConnRow]
+    rows: List[ConnRow],
+    elements: List[(u32, List[ConnRow])],
+    indirect: bool
+}
+
+fn conn_layout(size: u64) -> ConnLayout {
+    ConnLayout(size: size, rows: [], elements: [], indirect: false)
 }
 
 fn connection_rows(
@@ -625,23 +632,43 @@ fn connection_rows(
         return true
     }
     if let Some(el) = list_element(c, t) {
-        if !types.plain(m, c.tys, c.field_ty, el) {
-            return false
-        }
         let Ok(layout) = list_layout(m, c, el) else {
             return false
+        }
+        let mut kind = if plan.indirect { 7u64 } else { 0u64 }
+        if !types.plain(m, c.tys, c.field_ty, el) {
+            // Reserve the index before descending, including for List[Self].
+            let mut k = 0u64
+            while k < list.len(plan.elements) && plan.elements[k].0 != el {
+                k += 1
+            }
+            if k == list.len(plan.elements) {
+                let mut body = conn_layout(0)
+                body.indirect = true
+                ir.push(mut plan.elements, (el, []))
+                body.elements = replace(mut plan.elements, [])
+                if !connection_rows(m, c, network, el, 0, mut body) {
+                    return false
+                }
+                let ConnLayout(rows: rows, elements: elements, ..) = take body
+                plan.elements = take elements
+                plan.elements[k].1 = take rows
+            }
+            kind = (if plan.indirect { 7u64 } else { 2u64 }) | ((k + 1) << 32)
         }
         ir.push(
             mut plan.rows,
             ConnRow(
                 slot: at,
-                offset: plan.size,
-                kind: 0,
+                offset: if plan.indirect { at } else { plan.size },
+                kind: kind,
                 physical: layout.stride,
                 logical: layout.logical,
             ),
         )
-        plan.size += 3
+        if !plan.indirect {
+            plan.size += 3
+        }
         return true
     }
     // Without the scoped registry no program can make one, so it has nothing to move.
@@ -792,6 +819,7 @@ fn kernel_rows(
     end: u64,
     mut out: List[u64],
     mut edges: List[RowEdge],
+    mut lists: List[(u64, u64)],
 ) {
     let mut i = start
     while i < end {
@@ -799,10 +827,19 @@ fn kernel_rows(
         let at = list.len(out)
         let from = at / 4 + 1
         if (row.kind & 16) == 0 {
-            for word in [row.offset * 8, row.kind, row.physical, row.logical] {
+            let kind = row.kind & 0xffffffff
+            for word in [row.offset * 8, kind, row.physical, row.logical] {
                 ir.push(mut out, word)
             }
-            row_edge(mut edges, at * 2 + 3, from, Some(from))
+            if kind == 2 || kind == 7 {
+                ir.push(mut lists, (at, row.kind >> 32))
+                if kind == 7 {
+                    // The native element holds a header pointer. Its static range
+                    // travels with the row, including in retained descriptors.
+                    ir.extend(mut out, [0u64, 0u64, 0u64, 0u64])
+                }
+            }
+            row_edge(mut edges, at * 2 + 3, from, Some(list.len(out) / 4))
             i += 1
         } else {
             ir.push(mut out, row.offset * 8)
@@ -819,7 +856,7 @@ fn kernel_rows(
                 tag = live + 1
                 let inside = list.len(edges)
                 row_edge(mut edges, at * 2 + 4 + live, from, Some(list.len(out) / 4))
-                kernel_rows(rows, body, next, mut out, mut edges)
+                kernel_rows(rows, body, next, mut out, mut edges, mut lists)
                 // Leaving this arm also leaves the sum.
                 let left = Some(list.len(out) / 4)
                 for j in inside .. list.len(edges) {
@@ -841,10 +878,24 @@ fn kernel_rows(
     }
 }
 
-fn connection_fields(mut l: Lower, plan: ConnLayout) -> List[ir.ValueId] {
+fn connection_fields(mut l: Lower, plan: ConnLayout) -> Result[List[ir.ValueId], String] {
     let mut out: List[u64] = ir.empty_list()
     let mut edges: List[RowEdge] = ir.empty_list()
-    kernel_rows(plan.rows, 0, list.len(plan.rows), mut out, mut edges)
+    let mut lists: List[(u64, u64)] = []
+    kernel_rows(plan.rows, 0, list.len(plan.rows), mut out, mut edges, mut lists)
+    let mut starts: List[u64] = [0u64]
+    if !list.is_empty(plan.elements) {
+        ir.extend(mut out, [0u64, 9u64, 0u64, 0u64])
+        for (_, rows) in plan.elements {
+            ir.push(mut starts, list.len(out) / 4)
+            kernel_rows(rows, 0, list.len(rows), mut out, mut edges, mut lists)
+            ir.extend(mut out, [0u64, 9u64, 0u64, 0u64])
+        }
+    }
+    // The row index shares the low word with the eight-bit sequence kind.
+    if !list.is_empty(lists) && list.len(out) / 4 >= 16777216 {
+        return Error("crossing rows exceed descriptor")
+    }
     for edge in edges {
         if let Some(to) = edge.to {
             out[
@@ -855,22 +906,34 @@ fn connection_fields(mut l: Lower, plan: ConnLayout) -> List[ir.ValueId] {
     let size = constant(mut l, plan.size * 8)
     let n = constant(mut l, list.len(out) / 4)
     if list.is_empty(out) {
-        return [size, n, n]
+        return Ok([size, n, n])
     }
     let rows = scratch_words(mut l, list.len(out))
     let mut words: List[ir.ValueId] = ir.empty_list()
     for word in out {
         ir.push(mut words, constant(mut l, word))
     }
+    for (at, index) in lists {
+        if out[at + 1] & 255 == 7 {
+            let extent = option.unwrap_or(l.program.component_headers, check.STATIC_ROOM)
+            words[at + 4] = if fixed_room(l.program) || l.program.addressing == NamedRoom {
+                constant(mut l, 0)
+            } else {
+                static_addr(mut l, check.STATIC_ROOM - extent)
+            }
+            words[at + 5] = empty_header(mut l)
+        }
+        words[at + 1] = constant(mut l, out[at + 1] | (starts[index] << 8))
+    }
     store_words(mut l, rows, 0, words)
-    [size, rows, n]
+    Ok([size, rows, n])
 }
 
-fn connection_descriptor(mut l: Lower, plan: ConnLayout) -> ir.ValueId {
-    let fields = connection_fields(mut l, plan)
+fn connection_descriptor(mut l: Lower, plan: ConnLayout) -> Result[ir.ValueId, String] {
+    let fields = connection_fields(mut l, plan)?
     let desc = scratch_words(mut l, 3)
     store_words(mut l, desc, 0, fields)
-    desc
+    Ok(desc)
 }
 
 type ConnStep: key =
@@ -923,7 +986,7 @@ fn connection_headers(
                 i = next
             }
             l.cur = Some(done)
-        } else if row.kind == 0 {
+        } else if row.kind == 0 || (row.kind & 255) == 2 {
             let zero = constant(mut l, 0)
             let slot: u32 = ir.narrow(row.slot)
             if step == UnpackItem {
@@ -1183,7 +1246,7 @@ fn lower_completion(
     let n = words(m, c, t)
     let plan = match unit_plan(m, c, l.program.network_run, t, false) {
         Ok(take layout) => take layout,
-        Error(_) => ConnLayout(size: n + 1, rows: ir.empty_list()),
+        Error(_) => conn_layout(n + 1),
     }
     let result = scratch_words(mut l, plan.size)
     let zero = constant(mut l, 0)

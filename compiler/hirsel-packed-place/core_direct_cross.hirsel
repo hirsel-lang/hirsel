@@ -4,17 +4,23 @@
 // start at its third word, so the kernel visits only the live arm. The high half
 // of its kind is the number of tags.
 //
-// The kernel reads a tag as a whole word. A tag here can be narrower or sit in a
-// niche, so the crossing copy of a value ends with one word per sum row in `tags`.
+// A crossing copy ends with a word for each top-level sum in `tags`. List
+// elements retain their packed representation, including narrow and niche tags.
 type Crossing {
     words: List[u64],
     size: u64,
     tags: List[(u64, admission.publication.Tag)],
-    owned: bool
+    owned: bool,
+    lists: List[(u64, u64)],
+    inner: bool
+}
+
+fn cross_program(size: u64, inner: bool) -> Crossing {
+    Crossing(words: [], size: size, tags: [], owned: false, lists: [], inner: inner)
 }
 
 fn cross_row(mut to: Crossing, offset: u64, kind: u64, physical: u64, logical: u64) {
-    if kind != 64 && kind != 8 {
+    if kind != 64 && kind != 8 && (kind & 255) != 10 {
         to.owned = true
     }
     list.append(mut to.words, [offset, kind, physical, logical])
@@ -36,11 +42,7 @@ fn cross_field(
         3 => {
             let stride = element_size(raw, shapes, placements, i)?
             let logical = logical_field(raw, shapes, placements, i)?
-            let mut element = Crossing(words: [], size: 0, tags: [], owned: false)
-            cross_field(raw, shapes, placements, i, 0, mut element)?
-            if element.owned {
-                return Error("non-flat shared element")
-            }
+            list.push(mut to.lists, (list.len(to.words), i))
             cross_row(mut to, base, 0, stride, logical)
         },
         7 => {
@@ -96,13 +98,28 @@ fn cross_shape(
     let cases = list.len(row.cases)
     let at = list.len(to.words)
     let sums = list.len(to.tags)
+    let mut jumps = at + 2
     if let Some(tag) = place.tag {
-        cross_row(mut to, to.size + 8 * sums, 8, 0, 0)
-        to.words[at + 1] = 8 | (cases << 32)
+        if to.inner {
+            // An element has no appended tag slots. Describe the stored tag
+            // and its optional niche using the same decoding as cross_tags.
+            let code = 10u64 | (tag.width << 8)
+            cross_row(mut to, base + tag.offset, code, 0, 0)
+            if let Some(n) = tag.niche {
+                to.words[at + 1] = code | 65536
+                to.words[at + 2] = n.start
+                to.words[at + 3] = n.first
+                list.append(mut to.words, [n.last, n.dataful, 0, 0])
+                jumps += 4
+            }
+        } else {
+            cross_row(mut to, to.size + 8 * sums, 8, 0, 0)
+            list.push(mut to.tags, (base + tag.offset, tag))
+        }
+        to.words[at + 1] = to.words[at + 1] | (cases << 32)
         for _ in 0u64 .. (int.saturating_sub(cases, 4) + 7) / 8 {
             list.append(mut to.words, [0, 0, 0, 0])
         }
-        list.push(mut to.tags, (base + tag.offset, tag))
     }
     let mut arms: List[(u64, u64)] = []
     for k in 0u64 .. cases {
@@ -141,7 +158,7 @@ fn cross_shape(
             }
         }
         // Skips count from the end of the sum's first row.
-        let slot = at + 2 + k / 2
+        let slot = jumps + k / 2
         to.words[slot] = to.words[slot] | (((target - at - 4) * 8) << (32 * (k % 2)))
     }
     Ok(())
@@ -195,6 +212,52 @@ fn cross_case(
     Ok(())
 }
 
+// Build each element program once per field, including recursive shapes.
+// Plain elements keep the single sequence row. The low word reserves eight
+// bits for its kind and twenty-four for the index of the first element row.
+fn cross_elements(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    mut to: Crossing,
+) -> Result[(), String] {
+    let mut starts: Map[u64, u64] = map.new()
+    let mut next = 0u64
+    let mut terminated = false
+    while next < list.len(to.lists) {
+        let (at, ft) = to.lists[next]
+        next += 1
+        if !map.contains(starts, ft) {
+            let mut element = cross_program(0, true)
+            cross_field(raw, shapes, placements, ft, 0, mut element)?
+            let mut index = 0u64
+            if element.owned {
+                if !terminated {
+                    cross_row(mut to, 0, 9, 0, 0)
+                    terminated = true
+                }
+                let base = list.len(to.words)
+                index = base / 4
+                if index + list.len(element.words) / 4 >= 16777216 {
+                    return Error("crossing rows exceed descriptor")
+                }
+                for (offset, inner) in element.lists {
+                    list.push(mut to.lists, (base + offset, inner))
+                }
+                list.append(mut to.words, element.words)
+                cross_row(mut to, 0, 9, 0, 0)
+            }
+            map.insert(mut starts, ft, index)
+        }
+        let at_row = option.unwrap(map.get(starts, ft))
+        if at_row != 0 {
+            to.words[at + 1] = to.words[at + 1] | 2 | (at_row << 8)
+        }
+    }
+    list.clear(mut to.lists)
+    Ok(())
+}
+
 // The rows of shape `t` at `shift` in its crossing copy.
 fn crossing(
     raw: Bytes,
@@ -207,8 +270,9 @@ fn crossing(
         return Error("shared layout")
     }
     let size = checked_sum(place.size, shift)?
-    let mut to = Crossing(words: [], size: checked_sum(size, 7)? / 8 * 8, tags: [], owned: false)
+    let mut to = cross_program(checked_sum(size, 7)? / 8 * 8, false)
     cross_shape(raw, shapes, placements, t, shift, mut to)?
+    cross_elements(raw, shapes, placements, mut to)?
     to.size = if list.is_empty(to.tags) {
         size
     } else {

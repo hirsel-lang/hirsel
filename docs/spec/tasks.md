@@ -38,7 +38,7 @@ scoped values, builders and task handles. The check reads declarations and captu
 ([CONC-15](#conc-15-units)); declaring `cross` also declares `send`. These are `cross`: the
 plain types, except those that hold a raw foreign handle; a tuple or array whose element
 types are `cross`; `String`;
-`List[T]` when `T` is plain and `cross`; `Client[T]` ([CONC-17](#conc-17-connections));
+`List[T]` when `T` is `cross`; `Client[T]` ([CONC-17](#conc-17-connections));
 `Shared[T]`, `Publisher[T]` and `Reader[T]` ([CONC-15](#conc-15-units));
 `Socket`, `Listener` and `UdpSocket`; the capability types; `Args`, `RawArgs`, `Child`, `Unique`, `Site` and
 `StaticFn`; and plain `fn`s. An own or resource record is `cross` when it declares the bound
@@ -648,7 +648,12 @@ A client, `Publisher`, `Reader`, socket, listener, `Secret` or `Shared` holder m
 as a handle. A value of a variant type crosses as its case: the fields of the
 case it holds move as a record's fields do, and nothing of another case moves or is charged.
 The **content charge** of a value is the sum, over the lists and strings it holds, of
-length × element size rounded up to 8; a `Shared` holder's payload is not part of it.
+length × element size rounded up to 8. Count the list's own storage once, then apply
+the same rule recursively to each live element. Each sequence rounds separately and
+arrives with capacity equal to its length. A `Shared` holder moves without traversing
+or charging its payload. A refused input or send keeps its original capacities and owners.
+If a helper cannot admit its result's content after refunding the old storage, it
+drops the result and fails with `Capacity` for the requested and available bytes.
 
 `task.spawn_unit(tasks, bytes n, inputs…, f) -> Task[R]`, where
 each input and `R` are `cross` and `f` is a plain worker as in

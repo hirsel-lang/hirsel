@@ -1,0 +1,262 @@
+@private_kernel
+fn live_next(value: u64, row: u64) -> u64 noalloc {
+    let code = rt.load32(row + 8)
+    let skip = if code == 8 || (code & 255) == 10 {
+        let p = value + rt.load64(row)
+        let count = rt.load32(row + 12)
+        let mut table = row + 16
+        let tag = if code == 8 {
+            rt.load64(p)
+        } else {
+            // Packed list elements carry their own narrow or niche tag.
+            let width = (code >> 8) & 255
+            let raw = if width == 1 { rt.load8(p) } else if width == 2 {
+                rt.load16(p)
+            } else if width == 4 { rt.load32(p) } else { rt.load64(p) }
+            if code >= 65536 {
+                let mask = 0xffffffffffffffff >> (64 - 8 * width)
+                let delta = (raw - rt.load64(table)) & mask
+                let first = rt.load64(table + 8)
+                let last = rt.load64(table + 16)
+                let dataful = rt.load64(table + 24)
+                table = table + 32
+                if delta <= last - first { first + delta } else { dataful }
+            } else { raw }
+        }
+        if count != 0 && tag >= count { stop(102) }
+        rt.load32(table + 4 * tag)
+    } else {
+        rt.load32(row + 12)
+    }
+    row + 32 + skip
+}
+
+@private_kernel
+fn cross_charge(ctx: u64, kind: u64, slot: u64, row: u64, total: u64) -> u64 noalloc {
+    if kind == 0 || kind == 2 || kind == 7 {
+        let n = if slot == 0 { 0 } else { rt.load64(slot + 8) }
+        let logical = rt.load64(row + 24)
+        if product_overflows(n, logical, total + 7) { stop(102) }
+        total + aligned(n * logical, 8)
+    } else {
+        if kind == 4 {
+            check_cross_socket(ctx, rt.load64(slot))
+        } else if kind != 1 && kind != 3 && kind != 5 && kind != 6
+            && kind != 8 && kind != 10 && kind != 64 && kind != 129 && kind != 130 {
+            stop(102)
+        }
+        total
+    }
+}
+
+@private_kernel
+fn release_holder(ctx: u64, kind: u64, slot: u64, pending: u64) -> u64 noalloc {
+    let mut next = pending
+    if kind == 1 {
+        hirsel_core_client_drop(ctx, rt.load64(slot))
+    } else if kind == 3 {
+        let child = rt.load64(slot)
+        if hirsel_core_arc_decrement_for_replay(child) {
+            // After the last decrement the count word can link a pending node.
+            rt.store64(child, pending)
+            next = child
+        }
+    } else if kind == 4 || kind == 5 || kind == 6 {
+        drop_cross_handle(ctx, kind, rt.load64(slot))
+    } else if kind == 129 || kind == 130 {
+        hirsel_core_posted_reader_drop(ctx, rt.load64(slot))
+    }
+    next
+}
+
+@private_kernel
+fn fixed_sequence(row: u64, header: u64) -> bool noalloc {
+    header == 0 || (header >= rt.load64(row + 32) && header <= rt.load64(row + 40))
+}
+
+@private_kernel
+fn release_sequence(ctx: u64, row: u64, header: u64, indirect: bool) noalloc {
+    if !indirect || !fixed_sequence(row, header) {
+        let cap = rt.load64(header + 16)
+        let data = rt.load64(header)
+        let charge = if indirect { rt.load64(header + 24) } else { aligned(cap * rt.load64(row + 24), 8) }
+        if indirect && data == header + 32 {
+            hirsel_core_free_value(ctx, header, charge)
+        } else {
+            if cap != 0 {
+                hirsel_core_free_value(ctx, data, charge)
+            }
+            if indirect {
+                hirsel_core_free_value(ctx, header, 0)
+            }
+        }
+    }
+}
+
+@private_kernel
+fn pack_sequence(ctx: u64, row: u64, slot: u64, indirect: bool, route: u64) -> u64 noalloc {
+    let header = if indirect { rt.load64(slot) } else { slot }
+    let old = if header == 0 { 0 } else { rt.load64(header) }
+    let len = if header == 0 { 0 } else { rt.load64(header + 8) }
+    let cap = if indirect && fixed_sequence(row, header) { 0 } else { rt.load64(header + 16) }
+    let physical = len * rt.load64(row + 16)
+    let charge = aligned(len * rt.load64(row + 24), 8)
+    let fresh = transfer_sequence(ctx, route, row, header, indirect, old, len, cap, physical, charge)
+    let out = if indirect {
+        let h = block(ctx, 0, 32, 8, 0)
+        rt.store64(h + 8, len)
+        rt.store64(h + 24, charge)
+        rt.store64(slot, h)
+        h
+    } else { slot }
+    rt.store64(out, fresh)
+    rt.store64(out + 16, len)
+    out
+}
+
+// Kinds 2 (inline) and 7 (native pointer) have an element program at
+// code >> 8, in rows from the table's start. Kind 9 returns to the list.
+// Modes: 0 sums charges read-only, 1 packs only the consumed copy, 2 attaches
+// the admitted payer, 3 releases in postorder and threads last Shared holders.
+// The accumulator is respectively the running charge, unused, payer or chain.
+@private_kernel
+fn walk_list(
+    ctx: u64, rows: u64, value: u64, root: u64, mode: u64, arg: u64, route: u64
+) -> u64 noalloc {
+    // Bound the native stack regardless of recursive value depth. Common
+    // nesting stays in four local frames, including across sibling elements.
+    let first = rt.stack_alloc(128, 8)
+    let mut depth = 0
+    let mut stack = 0
+    let mut row = root
+    let mut base = value
+    let mut result = arg
+    let mut done = false
+    while !done {
+        let code = rt.load32(row + 8)
+        let kind = code & 255
+        let slot = base + rt.load64(row)
+        let mut advance = true
+        if kind == 9 {
+            let parent = rt.load64(stack + 8)
+            let left = rt.load64(stack + 24) - 1
+            if left != 0 {
+                rt.store64(stack + 24, left)
+                base = base - rt.load64(parent + 16)
+                row = rt.load64(rows) + 32 * (rt.load32(parent + 8) >> 8)
+                advance = false
+            } else {
+                base = rt.load64(stack + 16)
+                row = parent
+                let up = rt.load64(stack)
+                depth = depth - 1
+                if depth >= 4 { discard(stack) }
+                stack = up
+                if mode == 3 {
+                    let ptr = base + rt.load64(row)
+                    let indirect = (rt.load32(row + 8) & 255) == 7
+                    release_sequence(ctx, row, if indirect { rt.load64(ptr) } else { ptr }, indirect)
+                }
+            }
+        } else if kind == 0 || kind == 2 || kind == 7 {
+            let indirect = kind == 7
+            let h = if mode == 1 {
+                pack_sequence(ctx, row, slot, indirect, route)
+            } else if indirect { rt.load64(slot) } else { slot }
+            if mode == 0 {
+                result = cross_charge(ctx, kind, h, row, result)
+            } else if mode == 2 && h != 0 && rt.load64(h + 16) != 0 {
+                rt.store64(rt.load64(h) - 8, arg)
+            }
+            let n = if h == 0 { 0 } else { rt.load64(h + 8) }
+            if code >= 256 && n != 0 {
+                let frame = if depth < 4 { first + depth * 32 } else { block(ctx, 0, 32, 8, 0) }
+                depth = depth + 1
+                rt.store64(frame, stack)
+                rt.store64(frame + 8, row)
+                rt.store64(frame + 16, base)
+                rt.store64(frame + 24, n)
+                stack = frame
+                base = rt.load64(h) + (n - 1) * rt.load64(row + 16)
+                row = rt.load64(rows) + 32 * (code >> 8)
+                advance = false
+            } else if mode == 3 {
+                release_sequence(ctx, row, h, indirect)
+            }
+        } else if mode == 0 {
+            result = cross_charge(ctx, kind, slot, row, result)
+        } else if mode == 1 && kind == 64 {
+            rt.zero(slot, rt.load64(row + 16))
+        } else if mode == 3 {
+            result = release_holder(ctx, kind, slot, result)
+        }
+        if advance {
+            if stack == 0 {
+                done = true
+            } else {
+                row = live_next(base, row)
+            }
+        }
+    }
+    result
+}
+
+@private_kernel
+fn content_charge(ctx: u64, rows: u64, value: u64) -> u64 noalloc {
+    let mut row = rt.load64(rows)
+    let end = row + 32 * rt.load64(rows + 8)
+    let mut total = 0
+    while row < end && rt.load32(row + 8) != 9 {
+        let kind = rt.load32(row + 8)
+        total = if (kind & 255) == 2 {
+            walk_list(ctx, rows, value, row, 0, total, 0)
+        } else {
+            cross_charge(ctx, kind, value + rt.load64(row), row, total)
+        }
+        row = live_next(value, row)
+    }
+    total
+}
+
+@private_kernel
+fn pack_cross(ctx: u64, rows: u64, src: u64, dst: u64, n: u64, route: u64) noalloc {
+    rt.copy(dst, src, n)
+    let mut row = rt.load64(rows)
+    let end = row + 32 * rt.load64(rows + 8)
+    while row < end && rt.load32(row + 8) != 9 {
+        let kind = rt.load32(row + 8)
+        let slot = dst + rt.load64(row)
+        if kind == 0 {
+            let header = pack_sequence(ctx, row, slot, false, route)
+        } else if (kind & 255) == 2 {
+            let moved = walk_list(ctx, rows, dst, row, 1, 0, route)
+        } else if kind == 64 {
+            rt.zero(slot, rt.load64(row + 16))
+        }
+        row = live_next(src, row)
+    }
+}
+
+@private_kernel
+fn move_owners(ctx: u64, rows: u64, value: u64, payer: u64, release: bool) noalloc {
+    let pending = move_rows(ctx, rows, value, payer, release, 0)
+    if pending != 0 { release_shared_chain(ctx, pending) }
+}
+
+// A literal can have more content than the storage it just refunded.
+// The result is already packed but has no payer until this admission.
+@private_kernel
+fn admit_result(ctx: u64, payer: u64, rows: u64, fresh: u64, charge: u64) -> u8 noalloc {
+    hirsel_core_refunds_drain(ctx)
+    let available = rt.load64(payer)
+    if charge > available {
+        move_owners(ctx, rows, fresh, 0, true)
+        hirsel_core_raise_capacity(ctx, 0, charge, available)
+        1u8
+    } else {
+        rt.store64(payer, available - charge)
+        rt.store64(payer + 8, rt.load64(payer + 8) + charge)
+        move_owners(ctx, rows, fresh, payer, false)
+        0u8
+    }
+}
