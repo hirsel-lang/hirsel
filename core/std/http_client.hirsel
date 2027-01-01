@@ -2341,9 +2341,9 @@ pkg type RelayBlock: key {
     last: bool
 }
 
-/// Takes what was received of the body as one block, possibly empty. Each payload moves down to
-/// the one before it, over the chunk framing between them. A framing error after some payload
-/// waits for the next call.
+/// Takes what was received of the body as one block, possibly empty. Close each
+/// framing gap by moving the smaller side when the CRLF still fits. A framing
+/// error after payload waits for the next call.
 pkg fn relay_ready(mut c: Connection) -> Result[RelayBlock, Error] noalloc {
     let mut payload = http1.Span(start: c.wire.at, end: c.wire.at)
     loop {
@@ -2360,8 +2360,12 @@ pkg fn relay_ready(mut c: Connection) -> Result[RelayBlock, Error] noalloc {
             Data(span) => {
                 let start = from + span.start
                 let size = span.end - span.start
-                if payload.start == payload.end {
+                let held = payload.end - payload.start
+                if held == 0 {
                     payload = http1.Span(start, end: start + size)
+                } else if held < size && start + size + 2 <= list.capacity(c.wire.input) {
+                    list.copy_within(mut c.wire.input, payload.start, start - held, held)
+                    payload = http1.Span(start: start - held, end: start + size)
                 } else {
                     list.copy_within(mut c.wire.input, start, payload.end, size)
                     payload.end += size
@@ -2413,9 +2417,21 @@ pkg fn relay_frame(mut c: Connection, block: RelayBlock) -> http1.Span {
     http1.Span(start: payload.start, end)
 }
 
+/// Fill consumed space before the body, once the caller has checked that its prefix fits.
+pkg fn relay_prepend(mut c: Connection, body: http1.Span, prefix: Bytes) -> http1.Span noalloc {
+    let start = body.start - list.len(prefix)
+    list.copy_from_slice(mut c.wire.input, start, prefix)
+    http1.Span(start, end: body.end)
+}
+
 /// Waits for the next block of a relayed reply's body, each receive for at most `idle_ms` and
 /// until the relay lifetime `end`. Only the block that ends the body can be empty.
-pkg fn relay_next(mut c: Connection, idle_ms: u64, end: u64) -> Result[RelayBlock, Error] {
+pkg fn relay_next(
+    mut c: Connection,
+    idle_ms: u64,
+    end: u64,
+    reserve_prefix: bool,
+) -> Result[RelayBlock, Error] {
     loop {
         let block = relay_ready(mut c)?
         if block.last || block.payload.start != block.payload.end {
@@ -2427,8 +2443,19 @@ pkg fn relay_next(mut c: Connection, idle_ms: u64, end: u64) -> Result[RelayBloc
         compact_wire(mut c.wire)
         list.reserve(mut c.wire.input, 3)
         let room = order.min(http1.HEAD_MAX, list.capacity(c.wire.input))
+        // A HEAD_MAX receive takes at most four hex digits. Reserve space
+        // for its prefix inside the same window and skip it when decoding.
+        let pad = b"0000\r\n"
+        let skip = if reserve_prefix && room > list.len(pad) + 2 && list.is_empty(c.wire.input) {
+            let _ = list.append_within(mut c.wire.input, pad)
+            list.len(pad)
+        } else {
+            0u64
+        }
         c.deadline = order.min(end, clock.deadline_after_ms(host.mono_ns(c.clock), idle_ms))
-        receive_staged(mut c, room - 2)?
+        let received = receive_staged(mut c, room - 2 - skip)
+        c.wire.at = skip
+        received?
     }
 }
 
