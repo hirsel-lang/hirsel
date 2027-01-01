@@ -443,6 +443,19 @@ fn pk_whole(
     for t in clone(p.flow.order) {
         pk_block(b, mut w, mut p, t, any)
     }
+    if pk_has_fields(b) {
+        for t in 0u64 .. list.len(b.blocks) {
+            let r = b.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if let Some(group) = pk_field_group(b, p, t, k) {
+                    if list.is_empty(w.blocks) {
+                        w = ir.dup(b)
+                    }
+                    pk_field_batch(b, mut w, mut p, t, k, group)
+                }
+            }
+        }
+    }
     if !any && list.is_empty(p.wide_block) {
         if !any_canon {
             note_packed_refusal(
@@ -621,6 +634,175 @@ fn pk_fold_fields(mut w: ir.Body, p: Pk) {
     }
 }
 
+// Two f32 reads, a non-failing binary operation and a store back to the
+// left operand. Both the guarded two-stream path and in-place fields use it.
+fn pk_float_update(
+    b: ir.Body,
+    i: u64,
+    j: u64,
+    k: u64,
+    m: u64,
+) -> Option[(HeldWord, HeldWord, machine.FloatOp)] {
+    let ir.Read(address: a, result: x) = b.insts[i] else { return None }
+    let ir.Read(address: d, result: y) = b.insts[j] else { return None }
+    let ir.Call(call: c) = b.insts[k] else { return None }
+    let ir.Store(address: dst, value: z) = b.insts[m] else { return None }
+    let Some((op, false)) = machine.inline_float(b, k) else { return None }
+    if op != machine.FAdd && op != machine.FSub && op != machine.FMul && op != machine.FDiv {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    if pk_arg(b, row, 0) != ir.value_name(x) || pk_arg(b, row, 1) != ir.value_name(y)
+        || b.pool[int.widen(row.results.start)] != z {
+        return None
+    }
+    let l = address_word(b, None, a)?
+    let r = address_word(b, None, d)?
+    let target = address_word(b, None, dst)?
+    if l.width != 4 || r.width != 4 || target.width != 4
+        || target.root != l.root || target.offset != l.offset {
+        return None
+    }
+    Some((l, r, op))
+}
+
+// A place for each read and for the store, and the arithmetic itself.
+const PK_UPDATE_LEN: u64 = 7
+
+fn pk_has_fields(b: ir.Body) -> bool {
+    b.task_base == 0 && list.len(b.calls) >= 3 && list.len(b.addresses) >= 9
+}
+
+fn pk_field_candidate(b: ir.Body, start: u64) -> bool {
+    if start + 3 * PK_UPDATE_LEN > list.len(b.insts) {
+        return false
+    }
+    if let ir.Place(fail: None, ..) = b.insts[start] {
+        if let ir.Store(..) = b.insts[start + PK_UPDATE_LEN - 1] {
+            return machine.inline_float(b, start + 4) != None
+        }
+    }
+    false
+}
+
+type PkFields: plain {
+    base: u64,
+    left: u64,
+    right: u64,
+    count: u64,
+    op: machine.FloatOp
+}
+
+// Never move through a check, effect, side entry or live intermediate.
+// The same pointer with disjoint static byte ranges needs no alias guard.
+fn pk_field_group(b: ir.Body, p: Pk, t: u64, start: u64) -> Option[PkFields] {
+    if !p.flow.reach[t] || !pk_field_candidate(b, start) {
+        return None
+    }
+    let mut group = PkFields(base: 0, left: 0, right: 0, count: 3, op: machine.FAdd)
+    let mut last = t
+    let mut i = 0u64
+    while i < group.count {
+        let k = start + i * PK_UPDATE_LEN
+        while ir.end(b.blocks[last].insts) < k + PK_UPDATE_LEN {
+            let ir.Jump(e) = b.blocks[last].term else { return None }
+            let next = lane_target(b, e)
+            if next != last + 1 || p.flow.exc[next] || list.len(p.flow.preds[next]) != 1
+                || b.blocks[next].params.len != 0 || b.blocks[next].insts.len == 0
+                || int.widen::[u32, u64](b.blocks[next].insts.start) != ir.end(b.blocks[last].insts) {
+                return None
+            }
+            last = next
+        }
+        let (l, r, op) = pk_float_update(b, k + 1, k + 3, k + 4, k + 6)?
+        if i == 0 {
+            if l.root >= SLOT_ROOTS || l.offset > 32752 || r.offset > 32752
+                || l.offset % 8 != 0 || p.half[l.root] != PR_NONE {
+                return None
+            }
+            let count = if r.offset == l.offset + 12 {
+                3u64
+            } else if (r.offset >= l.offset + 16 || l.offset >= r.offset + 16) && r.offset % 8 == 0 {
+                4u64
+            } else {
+                return None
+            }
+            group = PkFields(base: l.root, left: l.offset, right: r.offset, count: count, op: op)
+        }
+        if l.root != group.base || r.root != group.base || l.signed || r.signed
+            || l.offset != group.left + 4 * i || r.offset != group.right + 4 * i || op != group.op {
+            return None
+        }
+        for j in [k + 1, k + 3, k + 6] {
+            let (ir.Read(address: a, result: v) | ir.Store(address: a, value: v)) = b.insts[j] else {
+                return None
+            }
+            if b.insts[j - 1] != ir.Place(address: a, fail: None)
+                || p.uses[ir.address_name(b, a)] != 1 || p.uses[ir.value_name(v)] != 1
+                || p.out[j] != Some(b.insts[j]) {
+                return None
+            }
+        }
+        i += 1
+    }
+    Some(group)
+}
+
+fn pk_field_batch(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64, start: u64, g: PkFields) {
+    let end = start + g.count * PK_UPDATE_LEN
+    let spot = (t, start)
+    let x = pk_value(pk_wide(mut p, t, start), true)
+    let mut y = pk_value(pk_wide(mut p, t, start), true)
+    let z = pk_value(pk_wide(mut p, t, start), true)
+    // Two triples occupy exactly 24 bytes. Overlap the reads by one word,
+    // shuffle away the duplicate lane and never read into the next object.
+    let right = if g.count == 3 { g.right - 4 } else { g.right }
+    for (v, offset) in [(x, g.left), (y, right)] {
+        let a = word_place(mut w, g.base, ir.narrow(offset))
+        pk_insert(mut p, spot, ir.Place(address: a, fail: None))
+        pk_insert(mut p, spot, ir.Read(result: v, address: a))
+    }
+    if g.count == 3 {
+        let mask = pk_bits(b, mut w, mut p, 0x0b0a090807060504, 0x808080800f0e0d0c, t)
+        let shifted = pk_value(pk_wide(mut p, t, start), true)
+        let pick = pk_name(mut w, machine.PackPickI8)
+        let move = pk_call(mut w, pick, [y, pk_value(mask, true)], shifted)
+        pk_insert(mut p, spot, move)
+        y = shifted
+    }
+    let name = if g.op == machine.FAdd {
+        "add_f32"
+    } else if g.op == machine.FSub {
+        "sub_f32"
+    } else if g.op == machine.FMul {
+        "mul_f32"
+    } else {
+        "div_f32"
+    }
+    let math = intrinsic_name(mut w, ir.cat2(machine.PACK_PREFIX, name))
+    let call = pk_call(mut w, math, [x, y], z)
+    pk_insert(mut p, spot, call)
+    let first = word_place(mut w, g.base, ir.narrow(g.left))
+    if g.count == 4 {
+        pk_insert(mut p, spot, ir.Place(address: first, fail: None))
+        pk_insert(mut p, spot, ir.Store(address: first, value: z))
+    } else {
+        // The last place is four bytes wide. The unused lane is never written.
+        let ir.Store(address: last, ..) = b.insts[end - 1] else { fail("missing field store") }
+        for (part, at) in [(machine.PackLow, first), (machine.PackHigh, last)] {
+            let get = pk_name(mut w, part)
+            let v = pk_value(pk_word(mut w), false)
+            let word = pk_call(mut w, get, [z], v)
+            pk_insert(mut p, spot, word)
+            pk_insert(mut p, spot, ir.Place(address: at, fail: None))
+            pk_insert(mut p, spot, ir.Store(address: at, value: v))
+        }
+    }
+    for k in start .. end {
+        p.out[k] = None
+    }
+}
+
 // A straight run of independent scalar stores can share the loop vectorizer's
 // arithmetic and normalization. Keep the original path for overlapping inputs.
 fn pk_adjacent_stores(b: ir.Body) -> Option[ir.Body] {
@@ -661,47 +843,12 @@ fn pk_adjacent_stores(b: ir.Body) -> Option[ir.Body] {
     let mut math: List[machine.FloatOp] = []
     for i in 0u64 .. list.len(ops) / 4 {
         let pos = i * 4
-        let ir.Read(address: a, result: x) = b.insts[ops[pos]] else {
-            return None
-        }
-        let ir.Read(address: d, result: y) = b.insts[ops[pos + 1]] else {
-            return None
-        }
-        let k = ops[pos + 2]
-        let Some((op, false)) = machine.inline_float(b, k) else {
-            return None
-        }
-        if op != machine.FAdd && op != machine.FSub && op != machine.FMul && op != machine.FDiv {
-            return None
-        }
-        let ir.Call(call: c) = b.insts[k] else {
-            return None
-        }
-        let row = b.calls[int.widen(c.id)]
-        let ir.Store(address: dst, value: z) = b.insts[ops[pos + 3]] else {
-            return None
-        }
-        if pk_arg(b, row, 0) != ir.value_name(x)
-            || pk_arg(b, row, 1) != ir.value_name(y)
-            || b.pool[int.widen(row.results.start)] != z {
-            return None
-        }
-        let l = address_word(b, None, a)?
-        let r = address_word(b, None, d)?
-        let target = address_word(b, None, dst)?
+        let (l, r, op) = pk_float_update(b, ops[pos], ops[pos + 1], ops[pos + 2], ops[pos + 3])?
         if i == 0 {
             left = l.root
             right = r.root
         }
-        if l.root != left
-            || r.root != right
-            || target.root != left
-            || l.width != 4
-            || r.width != 4
-            || target.width != 4
-            || l.offset != pos
-            || r.offset != pos
-            || target.offset != pos {
+        if l.root != left || r.root != right || l.offset != pos || r.offset != pos {
             return None
         }
         if i % 4 == 0 {
@@ -808,15 +955,19 @@ fn pk_copy_sources(b: ir.Body) -> List[u64] {
     take source
 }
 
-// Without a vector operation the first pair must store two constants or two loaded words.
+// With no explicit vectors, look for a group of fields or two adjacent copied words.
 fn pk_copy_candidate(b: ir.Body) -> bool {
     if list.len(b.addresses) < 2 {
         return false
     }
     let mut sources: Option[List[u64]] = None
+    let fields = pk_has_fields(b)
     for blk in view b.blocks {
         let mut last: Option[(ir.AddressId, ir.ValueId)] = None
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if fields && pk_field_candidate(b, k) {
+                return true
+            }
             match b.insts[k] {
                 ir.Store(address: a, value: v) => {
                     if let Some((prev, u)) = last && pk_may_pair(b, prev, a) {
