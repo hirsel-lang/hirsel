@@ -27,8 +27,8 @@ store_bench head-turn --host DIR --kit HIRSEL --source-rev REV
   `--runtime` builds the allocation-counting `hirsel-<profile>-allocations`.
 - `read` builds the `store/read/` rows with `read_bench.hirsel` appended to the store module
   and no test sources (entry `store@1/store/read_bench_main`). Its first argument names a
-  versioned workload (`fetch-many/v1`, `membership/v1`, `long-key/v1`, `checkpoint-cache/v1`,
-  `tier/v1`, `loaded-latency/v1`, `reopen/v1`); the rest are that workload's cell, as
+  versioned workload (`fetch-many/v1`, `membership/v1`, `long-key/v1`, `index-last/v1`,
+  `checkpoint-cache/v1`, `tier/v1`, `loaded-latency/v1`, `reopen/v1`); the rest are that workload's cell, as
   `suites.sr.read_argv` spells it. It keeps the default worker count, where `disk` pins one, so
   the separate-unit rows and the Log Unit get their own threads. Every fixture is seeded, and every timed pass checks its
   digest, read order and work counts against an oracle computed before `READY`. Tiered pager

@@ -200,15 +200,6 @@ fn resume_data(
     read.resume_data(data, low, high, final_item, reverse)
 }
 
-fn open_index_cursor(
-    tree: pages.PageTree,
-    id: u32,
-    low: Bytes,
-    high: Bytes,
-) -> Result[(Option[pages.CollectionCursor], bool), Error] {
-    read.open_index_cursor(tree, id, low, high)
-}
-
 fn next_collection_id(id: u32) -> Result[u32, Error] {
     if id == 4294967295u32 {
         return Error(Stale(id))
@@ -1366,10 +1357,32 @@ pub fn find[J, K, V, P](
     lo: Bound[J],
     hi: Bound[J],
 ) -> Result[Rows[K, V], Error] {
+    open_find(r, s, ix, lo, hi, false)
+}
+
+/// The rows `find` reads, last entry first.
+pub fn find_reverse[J, K, V, P](
+    r: Reader,
+    s: Snapshot,
+    ix: Index[J, K, V, P],
+    lo: Bound[J],
+    hi: Bound[J],
+) -> Result[Rows[K, V], Error] {
+    open_find(r, s, ix, lo, hi, true)
+}
+
+fn open_find[J, K, V, P](
+    r: Reader,
+    s: Snapshot,
+    ix: Index[J, K, V, P],
+    lo: Bound[J],
+    hi: Bound[J],
+    reverse: bool,
+) -> Result[Rows[K, V], Error] {
     check_snapshot_index_read(r, s, ix.store, ix.id, ix.catalog_key)?
     let low = index_bound(ix.id, ix.key, lo, false)?
     let high = index_bound(ix.id, ix.key, hi, true)?
-    open_snapshot_rows(r, s, r.app, ix.id, take low, take high, false, index_decoder(ix))
+    open_snapshot_rows(r, s, r.app, ix.id, take low, take high, reverse, index_decoder(ix))
 }
 
 fn snapshot_scan_step[K, V](
@@ -1857,8 +1870,11 @@ pub opaque scoped type IndexRows[K, V] {
     shared: Option[View[capture.SharedState]],
     reads: Option[View[read.ReadLog[Read]]],
     scan: read.ScanSpan,
-    low: Bytes,
-    high: Bytes,
+    // Where the next step starts, and the end it runs to: the low and high bounds, or the high
+    // and low ones of a reverse walk.
+    edge: Bytes,
+    rest: Bytes,
+    reverse: bool,
     tiered: Option[TxIndexTiered],
     tiered_index: Option[u32]
 }
@@ -1885,10 +1901,31 @@ pub fn lookup[J, K, V, P](
     lo: Bound[J],
     hi: Bound[J],
 ) -> Result[IndexRows[K, V], Error] in tx {
+    open_lookup_range(tx, ix, lo, hi, false)
+}
+
+/// The rows `lookup` reads, last entry first. A step records the index gap above the entry it
+/// returns, so a write below the last entry a body took does not hit it.
+pub fn lookup_reverse[J, K, V, P](
+    tx: Tx,
+    ix: Index[J, K, V, P],
+    lo: Bound[J],
+    hi: Bound[J],
+) -> Result[IndexRows[K, V], Error] in tx {
+    open_lookup_range(tx, ix, lo, hi, true)
+}
+
+fn open_lookup_range[J, K, V, P](
+    tx: Tx,
+    ix: Index[J, K, V, P],
+    lo: Bound[J],
+    hi: Bound[J],
+    reverse: bool,
+) -> Result[IndexRows[K, V], Error] in tx {
     check_index_read(tx, ix)?
     let low = index_bound(ix.id, ix.key, lo, false)?
     let high = index_bound(ix.id, ix.key, hi, true)?
-    open_lookup(tx, ix, take low, take high)
+    open_lookup(tx, ix, take low, take high, reverse)
 }
 
 pub fn lookup_prefix[J, K, V, P, Q](
@@ -1899,7 +1936,7 @@ pub fn lookup_prefix[J, K, V, P, Q](
 ) -> Result[IndexRows[K, V], Error] in tx {
     check_index_read(tx, ix)?
     let (take low, take high) = prefix_limits(ix.id, ix.key, key, q)?
-    open_lookup(tx, ix, take low, take high)
+    open_lookup(tx, ix, take low, take high, false)
 }
 
 fn open_lookup[J, K, V, P](
@@ -1907,6 +1944,7 @@ fn open_lookup[J, K, V, P](
     ix: Index[J, K, V, P],
     take low: Bytes,
     take high: Bytes,
+    reverse: bool,
 ) -> Result[IndexRows[K, V], Error] in tx {
     let txn.IndexRange(
         tree: take tree,
@@ -1914,7 +1952,7 @@ fn open_lookup[J, K, V, P](
         shared_cursor: take shared_cursor,
         tiered: take tiered,
         cold: cold,
-    ) = txn.open_lookup(tx.inner, ix.id, low, high)?
+    ) = txn.open_lookup(tx.inner, ix.id, low, high, reverse)?
     let rows = PageRows(
         cursor: page_row_cursor(take cursor, take shared_cursor),
         data: take tree,
@@ -1924,13 +1962,19 @@ fn open_lookup[J, K, V, P](
         Some(take state) => Some(TxIndexTiered(inner: take state)),
         None => None,
     }
+    let (take edge, take rest) = if reverse {
+        (take high, take low)
+    } else {
+        (take low, take high)
+    }
     Ok(IndexRows(
         rows: take rows,
         shared: txn.tx_shared(tx.inner),
         reads: txn.tx_reads(tx.inner),
         scan: read.scan_span(),
-        low: take low,
-        high: take high,
+        edge: take edge,
+        rest: take rest,
+        reverse,
         tiered: take context,
         tiered_index: if cold {
             Some(ix.id)
@@ -2218,6 +2262,7 @@ pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Erro
         Some(held) => Some(txn.index_tiered_view(held.inner)),
         None => None,
     }
+    let reverse = r.reverse
     match r.rows.cursor {
         SharedPageCursor(mut walk) => {
             if let Some(shared) = r.shared {
@@ -2230,7 +2275,8 @@ pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Erro
                     r.reads,
                     span_ops(),
                     mut r.scan,
-                    mut r.low,
+                    reverse,
+                    mut r.edge,
                     read_row_value,
                     point_event,
                 )
@@ -2249,7 +2295,8 @@ pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Erro
                 r.reads,
                 span_ops(),
                 mut r.scan,
-                mut r.low,
+                reverse,
+                mut r.edge,
                 read_row_value,
                 point_event,
             )
@@ -2264,13 +2311,20 @@ pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Erro
         if let Some(mut held) = r.tiered {
             if let Some(
                 (key, raw),
-            ) = txn.next_index_tiered_row(r.rows.data, mut held.inner, index_id, r.low, r.high)? {
+            ) = txn.next_index_tiered_row(
+                r.rows.data,
+                mut held.inner,
+                index_id,
+                r.edge,
+                r.rest,
+                reverse,
+            )? {
                 read.step_row(
                     r.reads,
                     span_ops(),
                     mut r.scan,
-                    false,
-                    mut r.low,
+                    reverse,
+                    mut r.edge,
                     index_id,
                     list.slice(key, 4, list.len(key)),
                 )
@@ -2300,7 +2354,8 @@ pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Erro
                         held.inner,
                         index_id,
                         key,
-                        r.high,
+                        r.rest,
+                        reverse,
                         r.rows.decoder.table,
                         r.rows.decoder.unique,
                         r.rows.decoder.skip,
@@ -2318,7 +2373,11 @@ pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Erro
         }
         r.tiered_index = None
     }
-    read.note_rest(r.reads, span_ops(), mut r.scan, false, r.low, r.high)
+    if reverse {
+        read.note_rest(r.reads, span_ops(), mut r.scan, true, r.rest, r.edge)
+    } else {
+        read.note_rest(r.reads, span_ops(), mut r.scan, false, r.edge, r.rest)
+    }
     Ok(None)
 }
 

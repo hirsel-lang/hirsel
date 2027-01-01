@@ -71,9 +71,10 @@ Declare every collection and index inside one `schema(mut d: store.Declare) -> R
 
 ### Indexes and expiry
 
-- Secondary and unique indexes use `store.index` (multi-key extractor `fn(K, V) -> Result[List[J], Capacity]`) or `store.index_one` (single-key) with kind `Many` or `Unique`. A `Unique` collision returns `Conflict(name)` and marks the `Tx` abort-only (returning `Ok` afterwards faults with `Failed(Conflict(name))`).
+- Secondary and unique indexes use `store.index` (multi-key extractor `fn(K, V) -> Result[List[J], Capacity]`) or `store.index_one` (single-key) with kind `Many` or `Unique`. `store.lookup` and `store.find` read entries in key order, `store.lookup_reverse` and `store.find_reverse` last entry first. A `Unique` collision returns `Conflict(name)` and marks the `Tx` abort-only (returning `Ok` afterwards faults with `Failed(Conflict(name))`).
 - Covering indexes (`store.covering` for a projected payload `P`, or `store.covering_row` for the full row) let `store.entries` answer `(J, K, P)` scans without joining the primary table.
-- Incremental aggregates (`store.aggregate`) maintain per-group counts and sums, and `store.expire_rows` registers per-row expiry timestamps (keyed-time ms) swept in bounded chunks by `store.sweep_expired`.
+- Incremental aggregates (`store.aggregate`) maintain per-group counts and sums.
+- `store.expire_rows` gives each row an expiry time (keyed-time ms), and `store.sweep_expired` deletes the due rows in bounded chunks. Expiry sets when a row may be deleted, not when it stops being read. Until a sweep deletes an expired row, every read returns it and its key in a `Unique` index stays taken. A Place sweeps only on idle turns, so a busy or sleeping Place can keep such a row with no upper bound on the delay. Where a deadline decides an answer, as for a session, lock or one-time code, compare the row's time in the body with `store.is_due(tx, at_ms)`, and overwrite or delete the expired row yourself before you reuse its unique key.
 - Application-defined spatial keys work directly with `std.codec.key_of`. Full-text BM25 and vector indexes are layered on Store tables and projectors by the separate [`hirsel-lang/search`](https://github.com/hirsel-lang/search) and [`hirsel-lang/vector`](https://github.com/hirsel-lang/vector) packages.
 
 ### Hard limits and thresholds

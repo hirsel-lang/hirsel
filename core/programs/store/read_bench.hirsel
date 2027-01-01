@@ -231,6 +231,16 @@ fn read_bench_body(
     if workload == "long-key/v1" {
         return read_bench_long_key(d, c, r, out, read_bench_arg(argv, 1))
     }
+    if workload == "index-last/v1" {
+        return read_bench_index_last(
+            d,
+            c,
+            r,
+            out,
+            read_bench_arg(argv, 1),
+            read_bench_number(argv, 2),
+        )
+    }
     if workload == "checkpoint-cache/v1" {
         return read_bench_checkpoint_cache(d, c, r, tasks, out, read_bench_arg(argv, 1))
     }
@@ -1254,6 +1264,144 @@ fn read_bench_string_look(
     ))
     let Seen(take seen) = take looked else {
         fail("read bench: the long-key look stopped")
+    }
+    let Seen(value: take value, ..) = take seen
+    result.unwrap(take value)
+}
+
+fn read_bench_group_at(_id: u64, row: (u64, u64)) -> Result[List[(u64, u64)], Capacity] {
+    Ok([row])
+}
+
+const READ_BENCH_INDEX_ROWS: u64 = 65536
+
+// The row with the highest `at` in one group of `each` rows, from an index on (group, at).
+// `reverse` takes the first step of `lookup_reverse`, `forward` walks the group with `lookup`
+// and keeps the last row. A row's id and `at` run in opposite orders, so a walk in primary
+// key order gives the wrong row.
+fn read_bench_index_last(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    out: Stdout,
+    arm: String,
+    each: u64,
+) -> Result[(), Exit] {
+    if arm != "reverse" && arm != "forward" {
+        fail("read bench: unknown index-last arm \(arm)")
+    }
+    let n = READ_BENCH_INDEX_ROWS
+    if each == 0 || n % each != 0 {
+        fail("read bench: index-last rows per group \(each)")
+    }
+    let groups = n / each
+    let mut db = result
+        .unwrap(memory(c, r, writer_opening(Memory, READ_BENCH_SHARE, default_settings())))
+    let mut decl = result.unwrap(declare(db, Migrate))
+    let row: std.codec.Codec[(u64, u64)] = std.codec.of()
+    let mut declared = result
+        .unwrap(declare_table_with(mut decl, "events", std.codec.key_u64(), take row))
+    let ix = result
+        .unwrap(index(
+        mut decl,
+        mut declared,
+        "latest",
+        Many,
+        read_bench_group_at,
+        std.codec.key_of(),
+    ))
+    let t = result.unwrap(finish(mut decl, take declared))
+    let _ = result.unwrap(seal(mut db, take decl))
+    let mut first = 0u64
+    while first < n forever {
+        let done = result
+            .unwrap(run(
+            mut db,
+            None,
+            (copy_env(t), first, groups),
+            fn(mut tx: Tx, env: (Table[u64, (u64, u64)], u64, u64)) -> Result[(), Error] {
+                for i in env.1 .. env.1 + 1024 {
+                    let id = READ_BENCH_INDEX_ROWS - 1 - i
+                    put(mut tx, env.0, id, (i % env.2, i / env.2))?
+                }
+                Ok(())
+            },
+        ))
+        let Committed(_) = done else {
+            fail("read bench: index-last fill")
+        }
+        first += 1024
+    }
+    let ops = if arm == "reverse" {
+        READ_BENCH_KEYS / 4
+    } else {
+        READ_BENCH_KEYS * 16 / each
+    }
+    let mut asked: List[u64] = list.with_capacity(ops)
+    let mut expected = 0u64
+    for op in 0 .. ops {
+        let group = splitmix64(op + 1) % groups
+        list.push(mut asked, group)
+        expected = read_bench_row(expected, Some(n - 1 - ((each - 1) * groups + group)))
+    }
+    let rd = result.unwrap(reader(db))
+    let snap = snapshot(db)
+    let mut gate = result.unwrap(host.open(d, "gate", Read))
+    read_bench_line(out, "READY")
+    read_bench_gate(mut gate)?
+    let started = host.mono_ns(c)
+    let mut digest = 0u64
+    for group in asked {
+        digest = read_bench_row(digest, read_bench_last_look(rd, snap, ix, arm == "reverse", group))
+    }
+    let elapsed = host.mono_ns(c) - started
+    read_bench_line(out, "DONE \(digest) \(elapsed)")
+    if digest != expected {
+        fail("read bench: index-last digest \(digest) != oracle \(expected)")
+    }
+    read_bench_line(out, "WORK ops \(ops) keys \(ops) rows \(n)")
+    let mut samples: List[u64] = list.with_capacity(ops)
+    for group in asked {
+        let at = host.mono_ns(c)
+        let _ = read_bench_last_look(rd, snap, ix, arm == "reverse", group)
+        list.push(mut samples, host.mono_ns(c) - at)
+    }
+    read_bench_line(out, read_bench_tails(take samples))
+    read_bench_gate(mut gate)
+}
+
+fn read_bench_last_look(
+    rd: Reader,
+    snap: Snapshot,
+    ix: Index[(u64, u64), u64, (u64, u64), ()],
+    reverse: bool,
+    group: u64,
+) -> Option[u64] {
+    let looked = result
+        .unwrap(look_scoped(
+        rd,
+        snap,
+        None,
+        scoped fn(tx: Tx) -> Result[Option[u64], Error] {
+            let lo = (group, 0u64)
+            let hi = (group + 1, 0u64)
+            if reverse {
+                let mut rows = lookup_reverse(tx, ix, Included(lo), Excluded(hi))?
+                return match next_indexed(mut rows)? {
+                    Some((id, _)) => Ok(Some(id)),
+                    None => Ok(None),
+                }
+            }
+            let mut rows = lookup(tx, ix, Included(lo), Excluded(hi))?
+            let mut last: Option[u64] = None
+            while let Some((id, _)) = next_indexed(mut rows)? forever {
+                last = Some(id)
+            }
+            Ok(last)
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("read bench: the index-last look stopped")
     }
     let Seen(value: take value, ..) = take seen
     result.unwrap(take value)

@@ -234,8 +234,8 @@ fn registers_places(h: Host, root: String, generation: u64) -> Result[bool, Refu
     )
 }
 
-/// Asks what a birth starts from, for each root here that may hold its namespace. An App that
-/// moved here learns its Fleet namespace with the same request.
+/// Asks what a birth starts from, for each root here that may hold its namespace, those known to
+/// hold it first. An App that moved here learns its Fleet namespace with the same request.
 fn ask_for_start(mut h: Host, at: operator.PlaceIdentity) -> Result[(), Refused] {
     for (_, held) in h.fleet_places.asks {
         if let TakeStart(birth) = held.work {
@@ -244,33 +244,31 @@ fn ask_for_start(mut h: Host, at: operator.PlaceIdentity) -> Result[(), Refused]
             }
         }
     }
-    let mut spaces: List[(PlaceNamespace, u64)] = list.new()
     let mut roots: List[(String, u64)] = list.new()
     {
         let reader = st(store.reader(h.db))?
         let snap = store.snapshot(h.db)
-        let mut rows = st(store.scan(reader, snap, h.t.places.namespaces, Unbounded, Unbounded))?
-        while let Some((generation, space)) = st(store.next(reader, mut rows))? {
-            let other = match view space.fleet {
-                Some(held) => held.generation != at.namespace_generation,
-                None => false,
+        let free = int.saturating_sub(FLEET_ASKS, map.len(h.fleet_places.asks))
+        for held in [at.namespace_generation, UNHELD] {
+            let mut rows = st(store.find(
+                reader,
+                snap,
+                h.t.places.held_namespaces,
+                Included(held),
+                Included(held),
+            ))?
+            while list.len(roots) < free {
+                let Some((generation, space)) = st(store.next(reader, mut rows))? else {
+                    break
+                }
+                if registers_places(h, space.root.name, generation)?
+                    && option.is_some(member_number(h, space.root)?) {
+                    list.push(mut roots, (clone(space.root.name), generation))
+                }
             }
-            if other {
-                continue
-            }
-            list.push(mut spaces, (clone(space), generation))
-        }
-    }
-    for (space, generation) in spaces {
-        if registers_places(h, space.root.name, generation)?
-            && option.is_some(member_number(h, space.root)?) {
-            list.push(mut roots, (clone(space.root.name), generation))
         }
     }
     for (root, generation) in roots {
-        if map.len(h.fleet_places.asks) >= FLEET_ASKS {
-            break
-        }
         let operation = fresh_operation(h)
         let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS)
         queue_fleet_ask(
@@ -303,6 +301,46 @@ fn moved_start(mut h: Host, a: Assignment) -> Result[Option[operator.PlaceCreate
     Error(Busy(0u64))
 }
 
+/// The configuration `param` in the controller's namespace `held`. Members of one App share that
+/// namespace, and so do the ones that it left behind: the birth goes to the registration.
+fn held_config(
+    tx: store.Tx,
+    t: Tables,
+    held: u64,
+    param: String,
+) -> Result[(PlacesId, PlacesRow, GroupRow), Refused] {
+    let mut found: Option[(PlacesId, PlacesRow, GroupRow)] = None
+    let mut elsewhere = false
+    let mut classless = false
+    let mut spaces = store.lookup(tx, t.places.held_namespaces, Included(held), Included(held))
+        ?=> |e| Store(take e)
+    while let Some((local, space)) = st(store.next_indexed(mut spaces))? {
+        let id = config_id(tx, t, space.root.name, local, param)?
+        if id.generation != local {
+            elsewhere = true
+            continue
+        }
+        let Some(take c) = st(store.fetch(tx, t.place_configs, id))? else {
+            classless = true
+            continue
+        }
+        let Some(take root) = hub_row(tx, t, id, c)? else {
+            continue
+        }
+        if option.is_some(found) {
+            return Error(Denied("two Apps on this host have the birth's namespace"))
+        }
+        found = Some((take id, take c, take root))
+    }
+    if let Some(take only) = take found {
+        return Ok(take only)
+    }
+    if classless && !elsewhere {
+        return Error(Denied("the App on this host has no Places class `\(param)`"))
+    }
+    Error(Busy(0u64))
+}
+
 /// Creates a birth that a move brings here, in the transaction that seats it. Its data stays
 /// where it is, and the App's Places configuration decides all that the start does not name.
 fn moved_birth_rows(
@@ -319,23 +357,8 @@ fn moved_birth_rows(
     }
     let param = string.from_utf8(clone(list.slice(create.key, 1u64, split)))
         ?=> |_| Invalid("the birth's key")
-    let mut generation = 0u64
-    {
-        let mut spaces = store.range(tx, t.places.namespaces, Unbounded, Unbounded)
-            ?=> |e| Store(take e)
-        while let Some((local, space)) = st(store.next_in(tx, mut spaces))? {
-            if let Some(held) = view space.fleet {
-                if held.generation == at.namespace_generation {
-                    generation = local
-                }
-            }
-        }
-    }
-    let space = st(store.fetch(tx, t.places.namespaces, generation))? ?=> |_| Busy(0u64)
-    let id = PlacesId(root: string.from(space.root.name), generation, param: string.from(param))
-    let mut c = st(store.fetch(tx, t.place_configs, id))?
-        ?=> |_| Denied("the App on this host has no Places class `\(param)`")
-    let root = hub_row(tx, t, id, c)? ?=> |_| Busy(0u64)
+    let (id, mut c, root) = held_config(tx, t, at.namespace_generation, param)?
+    let generation = id.generation
     let room = config_birth_room(tx, t, id, c, operator.birth_text(at.birth))?
     if asked_room(pooled(room)) != create.room {
         return Error(Denied("the Places configuration changed the birth's room"))

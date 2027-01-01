@@ -21,6 +21,10 @@ pub opaque type Tables {
     due: store.Index[u64, String, WakeRow, ()],
     deploys: store.Table[String, DeployRow],
     requests: store.Table[Bytes, RequestRow],
+    /// The requests that have not ended.
+    open_requests: store.Index[u8, Bytes, RequestRow, ()],
+    /// By group incarnation and assembly, the requests that installed a release, last first.
+    installed_requests: store.Index[InstalledKey, Bytes, RequestRow, ()],
     origin_receipts: store.Table[Bytes, operator.OriginReceipt],
     operator_keys: store.Table[Bytes, bool],
     operator_delegates: store.Table[Bytes, DelegateGrant],
@@ -164,6 +168,70 @@ fn emptied_class(_id: PlacesId, row: PlacesRow) -> Result[List[u8], Capacity] {
     }
 }
 
+type InstalledKey = (u64, Bytes, std.codec.Desc[u64])
+
+fn open_request(_id: Bytes, row: RequestRow) -> Result[List[u8], Capacity] {
+    if let Done(_) = row.status {
+        Ok(list.new())
+    } else {
+        Ok([0u8])
+    }
+}
+
+fn installed_request_key(_id: Bytes, row: RequestRow) -> Result[List[InstalledKey], Capacity] {
+    if let Done(InstalledPhase(at, assembly, _)) = view row.status {
+        Ok([(row.group.incarnation, clone(assembly), std.codec.Desc(value: at))])
+    } else {
+        Ok(list.new())
+    }
+}
+
+/// The release that a group had installed at `activation`. A Store that was moved by hand
+/// reports a later activation of the same assembly, so the last one at or before it counts.
+fn installed_span(
+    incarnation: u64,
+    activation: u64,
+    assembly: Bytes,
+) -> (store.Bound[InstalledKey], store.Bound[InstalledKey]) {
+    (
+        Included((incarnation, clone(assembly), std.codec.Desc(value: activation))),
+        Included((incarnation, clone(assembly), std.codec.Desc(value: 0u64))),
+    )
+}
+
+/// The request that installed the release of `installed_span`.
+fn installed_request(
+    reader: store.Reader,
+    snap: store.Snapshot,
+    t: Tables,
+    incarnation: u64,
+    activation: u64,
+    assembly: Bytes,
+) -> Result[Option[RequestRow], store.Error] {
+    let (lo, hi) = installed_span(incarnation, activation, assembly)
+    let mut rows = store.find(reader, snap, t.installed_requests, lo, hi)?
+    match store.next(reader, mut rows)? {
+        Some((_, take row)) => Ok(Some(take row)),
+        None => Ok(None),
+    }
+}
+
+/// The same, in a transaction.
+fn installed_request_in(
+    tx: store.Tx,
+    t: Tables,
+    incarnation: u64,
+    activation: u64,
+    assembly: Bytes,
+) -> Result[Option[RequestRow], store.Error] {
+    let (lo, hi) = installed_span(incarnation, activation, assembly)
+    let mut rows = store.lookup(tx, t.installed_requests, lo, hi)?
+    match store.next_indexed(mut rows)? {
+        Some((_, take row)) => Ok(Some(take row)),
+        None => Ok(None),
+    }
+}
+
 fn dirty_wake(_name: String, row: WakeRow) -> Result[List[u8], Capacity] {
     match row.wake {
         Dirty(_) => Ok([0u8]),
@@ -203,45 +271,33 @@ fn place_request_due_seq(_name: String, row: PlaceRequestRow) -> Result[List[u64
     }
 }
 
+/// The last number of a due index, whose rows `by` gives their numbers.
+fn last_due_seq[K, V](
+    tx: store.Tx,
+    due: store.Index[u64, K, V, ()],
+    by: fn(K, V) -> Result[List[u64], Capacity],
+) -> Result[u64, Refused] {
+    let mut rows = store.lookup_reverse(tx, due, Unbounded, Unbounded) ?=> |e| Store(take e)
+    let Some((key, row)) = st(store.next_indexed(mut rows))? else {
+        return Ok(0u64)
+    }
+    let due_at = by(key, row) ?=> |_| Invalid("a due number")
+    Ok(
+        match list.last(due_at) {
+            Some(seq) => seq,
+            None => 0u64,
+        },
+    )
+}
+
 fn max_due_seq(tx: store.Tx, t: Tables) -> Result[u64, Refused] {
-    let mut best = 0u64
-    let mut reg_rows = store.lookup(tx, t.assignment_register_due, Unbounded, Unbounded)
-        ?=> |e| Store(take e)
-    while let Some((_, row)) = st(store.next_indexed(mut reg_rows))? {
-        if let Some(seq) = row.register_due {
-            if seq > best {
-                best = seq
-            }
-        }
-    }
-    let mut stream_rows = store.lookup(tx, t.assignment_stream_due, Unbounded, Unbounded)
-        ?=> |e| Store(take e)
-    while let Some((_, row)) = st(store.next_indexed(mut stream_rows))? {
-        if let Some(seq) = row.stream_due {
-            if seq > best {
-                best = seq
-            }
-        }
-    }
-    let mut req_rows = store.lookup(tx, t.place_requests_due, Unbounded, Unbounded)
-        ?=> |e| Store(take e)
-    while let Some((_, row)) = st(store.next_indexed(mut req_rows))? {
-        if let WantAsking(seq) = row.state {
-            if seq > best {
-                best = seq
-            }
-        }
-    }
-    let mut retiring_rows = store.lookup(tx, t.places.retiring, Unbounded, Unbounded)
-        ?=> |e| Store(take e)
-    while let Some((_, record)) = st(store.next_indexed(mut retiring_rows))? {
-        if let PlaceRetiring(seq) = record.state {
-            if seq > best {
-                best = seq
-            }
-        }
-    }
-    Ok(best)
+    let mut best = last_due_seq(tx, t.assignment_register_due, assignment_register_due_seq)?
+    best = std.order.max(
+        best,
+        last_due_seq(tx, t.assignment_stream_due, assignment_stream_due_seq)?,
+    )
+    best = std.order.max(best, last_due_seq(tx, t.place_requests_due, place_request_due_seq)?)
+    Ok(std.order.max(best, last_due_seq(tx, t.places.retiring, place_retiring_seq)?))
 }
 
 pub fn open(
@@ -889,6 +945,30 @@ fn declare_tables(
     ] {
         store.former(mut d, name)?
     }
+    let request_value: std.codec.Codec[RequestRow] = std.codec.of()
+    let mut request_table = store.declare_table_with(
+        mut d,
+        "platform.requests",
+        std.codec.key_bytes(),
+        request_value,
+    )?
+    let open_requests = store.index(
+        mut d,
+        mut request_table,
+        "open",
+        Many,
+        open_request,
+        std.codec.key_u8(),
+    )?
+    let installed_requests = store.index(
+        mut d,
+        mut request_table,
+        "installed",
+        Many,
+        installed_request_key,
+        std.codec.key_of(),
+    )?
+    let requests = store.finish(mut d, take request_table)?
     Ok(Tables(
         name_generations: take name_generations,
         groups: take groups,
@@ -965,7 +1045,9 @@ fn declare_tables(
             std.codec.key_bytes(),
             std.codec.of(),
         )?,
-        requests: declared(mut d, "platform.requests", std.codec.key_bytes(), std.codec.of())?,
+        requests: take requests,
+        open_requests: take open_requests,
+        installed_requests: take installed_requests,
         operator_invitations: declared(
             mut d,
             "platform.operator_invitations",

@@ -161,6 +161,8 @@ of the id's range. `count(tx, t, lo, hi)` records one Span and costs O(log N).
 Each `next_indexed` records the index gap it scanned in full (J, K) order, ties
 included, and a primary-key Point for the row it returns. Exhaustion records the
 terminal gap. So a write past the last row a top-k query took does not invalidate it.
+`lookup_reverse` and the Reader's `find_reverse` read the same rows last entry first, so
+the row with the highest index key is the first step and not a walk over every entry.
 `entries(tx, ix, lo, hi)` returns the index's own `(J, K, P)` without the join and
 records only index gaps. The checker refuses an escaping IndexRows or a write through
 its Tx while it lives; bodies collect results before writing. Snapshot reads use a
