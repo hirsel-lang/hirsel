@@ -134,6 +134,331 @@ fn two_rows64(a: &mut [u64], n: usize) {
     a[n * 2 - 1] ^= 1;
 }
 
+fn uneven_sets(a: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        a[i] = (4 * i) as u16 + (a[i] & 1);
+    }
+    for i in 0usize..n / 64 {
+        a[n + i] = (4 * i) as u16 * 64 + 2 + (a[n + i] & 1);
+    }
+    a[n + n / 64 - 1] = a[n - 1];
+}
+
+fn uneven_matches(a: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        a[i] = (4 * i) as u16 + (a[i] & 1);
+    }
+    for i in 0usize..n / 64 {
+        a[n + i] = (4 * i) as u16 * 64 + (a[n + i] & 1);
+    }
+    a[n + n / 64 - 1] = a[n - 1];
+}
+
+fn polynomial(a: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        a[i] = a[i] & 255;
+    }
+    for i in 0usize..256 {
+        let mut value = as_word(i);
+        for _ in 0usize..8 {
+            let poly = if (value & 1) == 1 { 0xedb88320u32 } else { 0 };
+            value = (value >> 1) ^ poly;
+        }
+        a[n + i] = value;
+    }
+}
+
+fn fixed_codes(a: &mut [u8], n: usize) {
+    for i in 0usize..n / 5 {
+        let j = 5 * i;
+        let mut bits = 0u32;
+        for b in 0usize..8 {
+            bits = bits * 2 + ((u32::from(a[j] % 144) + 48) >> as_word(b) & 1);
+        }
+        for b in 0usize..7 {
+            bits = bits * 2 + (((u32::from(a[j + 1]) & 7) + 1) >> as_word(b) & 1);
+        }
+        let mut pair = 0u32;
+        for b in 0usize..8 {
+            pair = pair * 2 + ((u32::from(a[j + 2] % 144) + 48) >> as_word(b) & 1);
+        }
+        for b in 0usize..7 {
+            pair = pair * 2 + (((u32::from(a[j + 3]) & 7) + 1) >> as_word(b) & 1);
+        }
+        a[j] = as8(bits >> 7);
+        a[j + 1] = as8(bits & 127);
+        a[j + 2] = as8((pair >> 7) << 4);
+        a[j + 3] = as8((pair >> 11) | ((pair & 127) << 4));
+        a[j + 4] = as8((pair & 127) >> 4);
+    }
+    for i in 0usize..256 {
+        let mut value = as_word(i);
+        let mut reversed = 0u32;
+        for _ in 0usize..8 {
+            reversed = reversed * 2 + (value & 1);
+            value = value >> 1;
+        }
+        a[n + i] = as8(reversed);
+    }
+}
+
+fn chain(a: &mut [u32], n: usize) {
+    for i in 0usize..n + 258 {
+        a[i] = a[i] & 7;
+    }
+    for i in 0usize..4096 {
+        a[n * 2 + 258 + i] = 0;
+    }
+    for i in 0usize..n {
+        let slot = n * 2 + 258 + index32(((a[i] << 10) ^ (a[i + 1] << 5) ^ a[i + 2]) & 4095);
+        a[n + 258 + i] = a[slot];
+        a[slot] = as_word(i);
+    }
+}
+
+fn chain_slow_roll(a: &mut [u32], n: usize) {
+    for i in 0usize..n + 258 {
+        a[i] = a[i] & 7;
+    }
+    for i in 0usize..4096 {
+        a[n * 2 + 258 + i] = 0;
+    }
+    for i in 0usize..n {
+        let slot = n * 2 + 258 + index32(((a[i] << 10) ^ (a[i + 1] << 5) ^ a[i + 2]) & 4095);
+        a[n + 258 + i] = a[slot];
+        a[slot] = as_word(i);
+    }
+}
+
+fn chain_slow_knuth(a: &mut [u32], n: usize) {
+    for i in 0usize..n + 258 {
+        a[i] = a[i] & 7;
+    }
+    for i in 0usize..4096 {
+        a[n * 2 + 258 + i] = 0;
+    }
+    for i in 0usize..n {
+        let slot = n * 2
+            + 258
+            + index32(
+                u32::wrapping_mul(
+                    a[i] | (a[i + 1] << 8) | (a[i + 2] << 16) | (a[i + 3] << 24),
+                    2654435761,
+                ) >> 20,
+            );
+        a[n + 258 + i] = a[slot];
+        a[slot] = as_word(i);
+    }
+}
+
+fn documents(a: &mut [u8], n: usize) {
+    for i in 0usize..n / 42 {
+        let x = i * 42;
+        a[x] = 32;
+        a[x + 1] = 91;
+        a[x + 2] = 32;
+        a[x + 3] = 123;
+        a[x + 4] = 34;
+        a[x + 5] = 120;
+        a[x + 6] = 34;
+        a[x + 7] = 32;
+        a[x + 8] = 58;
+        a[x + 9] = 32;
+        a[x + 10] = 34;
+        a[x + 11] = 97;
+        a[x + 12] = 32;
+        a[x + 13] = 92;
+        a[x + 14] = 34;
+        a[x + 15] = 98;
+        a[x + 16] = 34;
+        a[x + 17] = 44;
+        a[x + 18] = 32;
+        a[x + 19] = 34;
+        a[x + 20] = 121;
+        a[x + 21] = 34;
+        a[x + 22] = 58;
+        a[x + 23] = 49;
+        a[x + 24] = 48 + (a[x + 24] % 10);
+        a[x + 25] = 48 + (a[x + 25] % 10);
+        a[x + 26] = 125;
+        a[x + 27] = 44;
+        a[x + 28] = 32;
+        a[x + 29] = 116;
+        a[x + 30] = 114;
+        a[x + 31] = 117;
+        a[x + 32] = 101;
+        a[x + 33] = 44;
+        a[x + 34] = 32;
+        a[x + 35] = 110;
+        a[x + 36] = 117;
+        a[x + 37] = 108;
+        a[x + 38] = 108;
+        a[x + 39] = 32;
+        a[x + 40] = 93;
+        a[x + 41] = 10;
+    }
+}
+
+fn comments(a: &mut [u8], n: usize) {
+    for i in 0usize..n / 32 {
+        let x = i * 32;
+        a[x] = 32;
+        a[x + 1] = 91;
+        a[x + 2] = 32;
+        a[x + 3] = 47;
+        a[x + 4] = 42;
+        a[x + 5] = 32;
+        a[x + 6] = 48 + (a[x + 6] % 10);
+        a[x + 7] = 32;
+        a[x + 8] = 42;
+        a[x + 9] = 47;
+        a[x + 10] = 32;
+        a[x + 11] = 34;
+        a[x + 12] = 97;
+        a[x + 13] = 47;
+        a[x + 14] = 47;
+        a[x + 15] = 98;
+        a[x + 16] = 34;
+        a[x + 17] = 44;
+        a[x + 18] = 32;
+        a[x + 19] = 47;
+        a[x + 20] = 47;
+        a[x + 21] = 32;
+        a[x + 22] = 48 + (a[x + 22] % 10);
+        a[x + 23] = 10;
+        a[x + 24] = 32;
+        a[x + 25] = 49;
+        a[x + 26] = 48 + (a[x + 26] % 10);
+        a[x + 27] = 48 + (a[x + 27] % 10);
+        a[x + 28] = 44;
+        a[x + 29] = 32;
+        a[x + 30] = 93;
+        a[x + 31] = 10;
+    }
+}
+
+fn multilingual(a: &mut [u8], n: usize) {
+    for i in 0usize..n / 12 {
+        let x = i * 12;
+        a[x] = 97;
+        a[x + 1] = 98;
+        a[x + 2] = 48 + (a[x + 2] % 10);
+        a[x + 3] = 206;
+        a[x + 4] = 169;
+        a[x + 5] = 226;
+        a[x + 6] = 130;
+        a[x + 7] = 172;
+        a[x + 8] = 240;
+        a[x + 9] = 159;
+        a[x + 10] = 166;
+        a[x + 11] = 138;
+    }
+}
+
+fn digits_four(a: &mut [u8], n: usize) {
+    for i in 0usize..n * 4 {
+        a[i] = 48 + a[i] % 10;
+    }
+}
+
+fn almost_four(a: &mut [u8], n: usize) {
+    for i in 0usize..n * 4 {
+        a[i] = 48 + a[i] % 11;
+    }
+}
+
+fn digits_eight(a: &mut [u8], n: usize) {
+    for i in 0usize..n * 8 {
+        a[i] = 48 + a[i] % 10;
+    }
+}
+
+fn almost_eight(a: &mut [u8], n: usize) {
+    for i in 0usize..n * 8 {
+        a[i] = 48 + a[i] % 11;
+    }
+}
+
+fn escaped_text(a: &mut [u8], n: usize) {
+    for i in 0usize..n / 24 {
+        let x = i * 24;
+        a[x] = 97;
+        a[x + 1] = 98;
+        a[x + 2] = 99;
+        a[x + 3] = 48 + (a[x + 3] % 10);
+        a[x + 4] = 92;
+        a[x + 5] = 110;
+        a[x + 6] = 48 + (a[x + 6] % 10);
+        a[x + 7] = 92;
+        a[x + 8] = 34;
+        a[x + 9] = 92;
+        a[x + 10] = 116;
+        a[x + 11] = 48 + (a[x + 11] % 10);
+        a[x + 12] = 92;
+        a[x + 13] = 92;
+        a[x + 14] = 92;
+        a[x + 15] = 47;
+        a[x + 16] = 92;
+        a[x + 17] = 98;
+        a[x + 18] = 92;
+        a[x + 19] = 114;
+        a[x + 20] = 92;
+        a[x + 21] = 102;
+        a[x + 22] = 48 + (a[x + 22] % 10);
+        a[x + 23] = 34;
+    }
+}
+
+fn encode_scalar_text(a: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 6;
+        a[x] = 92;
+        a[x + 1] = 117;
+        a[x + 2] = 50;
+        a[x + 3] = 65;
+        a[x + 4] = 48 + (a[x + 4] % 10);
+        a[x + 5] = 48 + (a[x + 5] % 10);
+    }
+}
+
+fn encode_surrogate_text(a: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 6;
+        a[x] = 92;
+        a[x + 1] = 117;
+        a[x + 2] = 68;
+        a[x + 3] = 56;
+        a[x + 4] = 48 + (a[x + 4] % 10);
+        a[x + 5] = 48 + (a[x + 5] % 10);
+    }
+}
+
+fn literal_array(a: &mut [u8], n: usize) {
+    a[0] = 91;
+    for i in 0usize..n {
+        let x = 1 + i * 5;
+        let truth = a[x] < 128;
+        a[x] = if truth { 116 } else { 110 };
+        a[x + 1] = if truth { 114 } else { 117 };
+        a[x + 2] = if truth { 117 } else { 108 };
+        a[x + 3] = if truth { 101 } else { 108 };
+        a[x + 4] = if i + 1 == n { 93 } else { 44 };
+    }
+}
+
+fn integral_inputs(a: &mut [u32], n: usize) {
+    let mut prior = 0u32;
+    let mut square = 0u32;
+    for i in 0usize..n {
+        a[i] = a[i] & 255;
+        let x = a[n + i] & 255;
+        prior += x;
+        square += x * x;
+        a[n + i] = prior;
+        a[2 * n + i] = square;
+    }
+}
+
 fn nearly_disjoint(a: &mut [u16], n: usize) {
     for i in 0usize..n {
         let x = (4 * i) as u16;
@@ -7861,6 +8186,1004 @@ fn stable_index_select(a: &[u32], d: &mut [u32], n: usize) {
     }
 }
 
+fn sparse_probe_values(a: &[u16], d: &mut [u16], n: usize) {
+    let mut used = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..n / 64 {
+        let candidate = a[n + i];
+        let mut end = n;
+        while start < end {
+            let mid = start + (end - start) / 2;
+            if a[mid] < candidate {
+                start = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        if start < n && a[start] == candidate {
+            d[used] = candidate;
+            used += 1;
+        }
+    }
+    d[n / 64] = used as u16;
+}
+
+fn sparse_probe_cardinality(a: &[u16], d: &mut [u16], n: usize) {
+    let mut used = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..n / 64 {
+        let candidate = a[n + i];
+        let mut end = n;
+        while start < end {
+            let mid = start + (end - start) / 2;
+            if a[mid] < candidate {
+                start = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        if start < n && a[start] == candidate {
+            used += 1;
+        }
+    }
+    d[0] = used as u16;
+}
+
+fn sparse_probe_nonempty(a: &[u16], d: &mut [u16], n: usize) {
+    let mut used = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..n / 64 {
+        let candidate = a[n + i];
+        let mut end = n;
+        while start < end {
+            let mid = start + (end - start) / 2;
+            if a[mid] < candidate {
+                start = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        if start < n && a[start] == candidate {
+            used += 1;
+            break;
+        }
+    }
+    d[0] = used as u16;
+}
+
+fn checksum(a: &[u32], d: &mut [u32], n: usize) {
+    let mut crc = 0xffffffffu32;
+    for i in 0usize..n {
+        let slot = index32((crc ^ a[i]) & 255);
+        crc = (crc >> 8) ^ a[n + slot];
+    }
+    d[0] = !crc;
+}
+
+fn checksum_copy(a: &[u32], d: &mut [u32], n: usize) {
+    let mut crc = 0xffffffffu32;
+    for i in 0usize..n {
+        d[i] = a[i];
+        let slot = index32((crc ^ a[i]) & 255);
+        crc = (crc >> 8) ^ a[n + slot];
+    }
+    d[n] = !crc;
+}
+
+fn repeat_previous(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..13 {
+        d[i] = a[i];
+    }
+    for i in 0usize..n {
+        d[i + 13] = d[i];
+    }
+}
+
+fn inflate_fixed(a: &[u8], d: &mut [u8], n: usize) {
+    let mut used = 0usize;
+    let mut bits = 0u32;
+    let mut available = 0u32;
+    let mut at = 0usize;
+    while at < n {
+        while available < 20 {
+            bits = bits | (u32::from(a[at]) << available);
+            available += 8;
+            at += 1;
+        }
+        let literal = a[n + index32(bits & 255)] - 48;
+        let length = index8(a[n + index32((bits >> 8) & 127)] >> 1) + 2;
+        d[used] = literal;
+        used += 1;
+        for _ in 0usize..length {
+            d[used] = d[used - 1];
+            used += 1;
+        }
+        bits = bits >> 20;
+        available -= 20;
+    }
+}
+
+fn hash_chain(a: &[u32], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let mut candidate = index32(a[n + 258 + i]);
+        let mut best = 2u32;
+        let mut distance = 0u32;
+        let mut tries = 0u32;
+        while candidate > 0 && tries < 4 {
+            if a[candidate + index32(best)] == a[i + index32(best)] {
+                let mut length = 0u32;
+                while length < 258 && a[candidate + index32(length)] == a[i + index32(length)] {
+                    length += 1;
+                }
+                if length > best {
+                    distance = as_word(i - candidate);
+                    best = length;
+                    if best >= 128 {
+                        break;
+                    }
+                }
+            }
+            candidate = index32(a[n + 258 + candidate]);
+            tries += 1;
+        }
+        d[i] = (distance << 16) | best;
+    }
+}
+
+fn hash_chain_slow_roll(a: &[u32], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let mut candidate = index32(a[n + 258 + i]);
+        let mut best = 2u32;
+        let mut distance = 0u32;
+        let mut tries = 0u32;
+        while candidate > 0 && tries < 32 {
+            if a[candidate + index32(best)] == a[i + index32(best)] {
+                let mut length = 0u32;
+                while length < 258 && a[candidate + index32(length)] == a[i + index32(length)] {
+                    length += 1;
+                }
+                if length > best {
+                    distance = as_word(i - candidate);
+                    best = length;
+                    if best >= 128 {
+                        break;
+                    }
+                }
+            }
+            candidate = index32(a[n + 258 + candidate]);
+            tries += 1;
+        }
+        d[i] = (distance << 16) | best;
+    }
+}
+
+fn hash_chain_slow_knuth(a: &[u32], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let mut candidate = index32(a[n + 258 + i]);
+        let mut best = 2u32;
+        let mut distance = 0u32;
+        let mut tries = 0u32;
+        while candidate > 0 && tries < 32 {
+            if a[candidate + index32(best)] == a[i + index32(best)] {
+                let mut length = 0u32;
+                while length < 258 && a[candidate + index32(length)] == a[i + index32(length)] {
+                    length += 1;
+                }
+                if length > best {
+                    distance = as_word(i - candidate);
+                    best = length;
+                    if best >= 128 {
+                        break;
+                    }
+                }
+            }
+            candidate = index32(a[n + 258 + candidate]);
+            tries += 1;
+        }
+        d[i] = (distance << 16) | best;
+    }
+}
+
+fn token_masks(a: &[u8], d: &mut [u64], n: usize) {
+    for i in 0usize..n {
+        let mut spaces = 0u64;
+        let mut syntax = 0u64;
+        for j in 0usize..64 {
+            let c = a[64 * i + j];
+            let bit = 1u64 << j;
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                spaces = spaces | bit;
+            }
+            if c == 44
+                || c == 58
+                || c == 91
+                || c == 93
+                || c == 123
+                || c == 125
+                || c == 12
+                || c == 26
+            {
+                syntax = syntax | bit;
+            }
+        }
+        d[2 * i] = spaces;
+        d[2 * i + 1] = syntax;
+    }
+}
+
+fn ascii_block(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut high = 0u8;
+        for j in 0usize..64 {
+            high = high | a[i * 64 + j];
+        }
+        d[i] = if high < 128 { 1 } else { 0 };
+    }
+}
+
+fn continuation(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = u8::saturating_sub(a[i + 1], 96) | u8::saturating_sub(a[i], 112);
+    }
+}
+
+fn parity_mask(a: &[u64], d: &mut [u64], n: usize) {
+    for i in 0usize..n {
+        let mut x = a[i];
+        x = x ^ left64(x, 1);
+        x = x ^ left64(x, 2);
+        x = x ^ left64(x, 4);
+        x = x ^ left64(x, 8);
+        x = x ^ left64(x, 16);
+        x = x ^ left64(x, 32);
+        d[i] = x;
+    }
+}
+
+fn compact_block(a: &[u8], d: &mut [u8], n: usize) {
+    let mut used = 0usize;
+    for i in 0usize..n {
+        for j in 0usize..64 {
+            let x = i * 64 + j;
+            if (a[n * 64 + i * 8 + j / 8] & (1u8 << (j % 8) as u8)) == 0 {
+                d[used] = a[x];
+                used += 1;
+            }
+        }
+    }
+}
+
+fn escape_pairs(a: &[u8], d: &mut [u8], n: usize) {
+    let mut escaped = false;
+    for i in 0usize..n {
+        let slash = !escaped && a[i] == 92;
+        d[i] = if escaped {
+            2
+        } else if slash {
+            1
+        } else {
+            0
+        };
+        escaped = slash;
+    }
+}
+
+fn string_spans(a: &[u8], d: &mut [u8], n: usize) {
+    let mut escaped = false;
+    let mut inside = false;
+    for i in 0usize..n {
+        let c = a[i];
+        let quote = c == 34 && !escaped;
+        escaped = c == 92 && !escaped;
+        if quote {
+            inside = !inside;
+        }
+        d[i] = if quote {
+            2
+        } else if inside {
+            1
+        } else {
+            0
+        };
+    }
+}
+
+fn token_starts(a: &[u8], d: &mut [u8], n: usize) {
+    let mut escaped = false;
+    let mut inside = false;
+    let mut continuing = false;
+    for i in 0usize..n {
+        let c = a[i];
+        let quote = c == 34 && !escaped;
+        escaped = c == 92 && !escaped;
+        let ordinary = !(c == 32
+            || c == 9
+            || c == 10
+            || c == 13
+            || c == 44
+            || c == 58
+            || c == 91
+            || c == 93
+            || c == 123
+            || c == 125);
+        d[i] = if !inside
+            && ((c == 44 || c == 58 || c == 91 || c == 93 || c == 123 || c == 125)
+                || (ordinary && !continuing))
+        {
+            1
+        } else {
+            0
+        };
+        continuing = ordinary && !quote;
+        if quote {
+            inside = !inside;
+        }
+    }
+}
+
+fn remove_spaces(a: &[u8], d: &mut [u8], n: usize) {
+    let mut escaped = false;
+    let mut inside = false;
+    let mut used = 0usize;
+    for i in 0usize..n {
+        let c = a[i];
+        let quote = c == 34 && !escaped;
+        escaped = c == 92 && !escaped;
+        if inside || !(c == 32 || c == 9 || c == 10 || c == 13) {
+            d[used] = c;
+            used += 1;
+        }
+        if quote {
+            inside = !inside;
+        }
+    }
+}
+
+fn structural_offsets(a: &[u8], d: &mut [u32], n: usize) {
+    let mut escaped = false;
+    let mut inside = false;
+    let mut continuing = false;
+    let mut used = 0usize;
+    for i in 0usize..n {
+        let c = a[i];
+        let quote = c == 34 && !escaped;
+        escaped = c == 92 && !escaped;
+        let ordinary = !(c == 32
+            || c == 9
+            || c == 10
+            || c == 13
+            || c == 44
+            || c == 58
+            || c == 91
+            || c == 93
+            || c == 123
+            || c == 125);
+        if !inside
+            && ((c == 44 || c == 58 || c == 91 || c == 93 || c == 123 || c == 125)
+                || (ordinary && !continuing))
+        {
+            d[used] = as_word(i);
+            used += 1;
+        }
+        continuing = ordinary && !quote;
+        if quote {
+            inside = !inside;
+        }
+    }
+    d[n] = as_word(used);
+}
+
+fn strip_annotations(a: &[u8], d: &mut [u8], n: usize) {
+    let mut escaped = false;
+    let mut inside = false;
+    let mut comma = n;
+    let mut i = 0usize;
+    while i < n {
+        let c = a[i];
+        if !inside && c == 47 && i + 1 < n && (a[i + 1] == 47 || a[i + 1] == 42) {
+            let block = a[i + 1] == 42;
+            d[i] = 32;
+            d[i + 1] = 32;
+            i += 2;
+            while i < n {
+                if block && a[i] == 42 && i + 1 < n && a[i + 1] == 47 {
+                    d[i] = 32;
+                    d[i + 1] = 32;
+                    i += 2;
+                    break;
+                }
+                if a[i] == 10 || a[i] == 13 {
+                    if !block {
+                        break;
+                    }
+                    d[i] = a[i];
+                } else {
+                    d[i] = 32;
+                }
+                i += 1;
+            }
+        } else {
+            d[i] = c;
+            if !inside && c > 32 {
+                if (c == 93 || c == 125) && comma < n {
+                    d[comma] = 32;
+                }
+                comma = if c == 44 { i } else { n };
+            }
+            if c == 34 && !escaped {
+                inside = !inside;
+            }
+            escaped = c == 92 && !escaped;
+            i += 1;
+        }
+    }
+}
+
+fn valid_encoding(a: &[u8], d: &mut [u8], n: usize) {
+    let mut needed = 0u8;
+    let mut lo = 128u8;
+    let mut hi = 191u8;
+    let mut ok = true;
+    for i in 0usize..n {
+        let c = a[i];
+        if needed != 0 {
+            if c < lo || c > hi {
+                ok = false;
+                break;
+            }
+            needed -= 1;
+            lo = 128;
+            hi = 191;
+        } else if c >= 128 {
+            if c < 194 || c > 244 {
+                ok = false;
+                break;
+            }
+            needed = if c < 224 {
+                1
+            } else if c < 240 {
+                2
+            } else {
+                3
+            };
+            lo = if c == 224 {
+                160
+            } else if c == 240 {
+                144
+            } else {
+                128
+            };
+            hi = if c == 237 {
+                159
+            } else if c == 244 {
+                143
+            } else {
+                191
+            };
+        }
+    }
+    d[0] = if ok && needed == 0 { 1 } else { 0 };
+}
+
+fn encoding_pairs(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let prev = a[i];
+        let c = a[i + 1];
+        let follow = c >= 128 && c < 192;
+        let mut flags = 0u8;
+        if prev >= 192 && !follow {
+            flags = 1;
+        } else if follow {
+            if prev < 128 {
+                flags = 2;
+            } else if prev < 192 {
+                flags = 128;
+            } else if prev < 194 {
+                flags = 32;
+            } else if prev == 224 && c < 160 {
+                flags = 4;
+            } else if prev == 237 && c >= 160 {
+                flags = 16;
+            } else if prev >= 244 && c >= 144 {
+                flags = 8;
+            } else if (prev == 240 || prev > 244) && c < 144 {
+                flags = 64;
+            }
+        }
+        d[i] = flags;
+    }
+}
+
+fn encoding_lengths(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let extra = a[i] >= 240 || a[i + 1] >= 224;
+        d[i] = if extra {
+            a[n + 2 + i] ^ 128
+        } else {
+            a[n + 2 + i]
+        };
+    }
+}
+
+fn unfinished_sequence(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = i * 64;
+        d[i] = if a[x + 61] >= 240 || a[x + 62] >= 224 || a[x + 63] >= 192 {
+            1
+        } else {
+            0
+        };
+    }
+}
+
+fn decimal_four(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let mut value = 0u32;
+        for j in 0usize..4 {
+            value = value * 10 + (u32::from(a[i * 4 + j]) - 48);
+        }
+        d[i] = value;
+    }
+}
+
+fn digits_only_four(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut ok = true;
+        for j in 0usize..4 {
+            let c = a[i * 4 + j];
+            ok = ok && c >= 48 && c <= 57;
+        }
+        d[i] = if ok { 1 } else { 0 };
+    }
+}
+
+fn decimal_eight(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let mut value = 0u32;
+        for j in 0usize..8 {
+            value = value * 10 + (u32::from(a[i * 8 + j]) - 48);
+        }
+        d[i] = value;
+    }
+}
+
+fn digits_only_eight(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut ok = true;
+        for j in 0usize..8 {
+            let c = a[i * 8 + j];
+            ok = ok && c >= 48 && c <= 57;
+        }
+        d[i] = if ok { 1 } else { 0 };
+    }
+}
+
+fn non_digit_bits(a: &[u8], d: &mut [u64], n: usize) {
+    for i in 0usize..n {
+        let mut mask = 0u64;
+        for j in 0usize..8 {
+            let c = a[8 * i + j];
+            if c < 48 || c > 57 {
+                mask = mask | (128u64 << (8 * j));
+            }
+        }
+        d[i] = mask;
+    }
+}
+
+fn copy_and_mark(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut quotes = 0u32;
+        let mut slashes = 0u32;
+        for j in 0usize..32 {
+            let c = a[i * 32 + j];
+            d[i * 32 + j] = c;
+            let bit = 1u32 << as_word(j);
+            if c == 34 {
+                quotes = quotes | bit;
+            } else if c == 92 {
+                slashes = slashes | bit;
+            }
+        }
+        for j in 0usize..4 {
+            d[n * 32 + i * 8 + j] = as8(quotes >> as_word(8 * j));
+            d[n * 32 + i * 8 + j + 4] = as8(slashes >> as_word(8 * j));
+        }
+    }
+}
+
+fn unescape_short(a: &[u8], d: &mut [u8], n: usize) {
+    let mut i = 0usize;
+    let mut used = 0usize;
+    while i < n {
+        let c = a[i];
+        i += 1;
+        if c == 92 {
+            let code = a[i];
+            i += 1;
+            d[used] = if code == 110 {
+                10
+            } else if code == 116 {
+                9
+            } else if code == 98 {
+                8
+            } else if code == 114 {
+                13
+            } else if code == 102 {
+                12
+            } else {
+                code
+            };
+        } else {
+            d[used] = if c == 34 { 0 } else { c };
+        }
+        used += 1;
+    }
+}
+
+fn encode_scalar(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut value = 0u32;
+        for j in 0usize..4 {
+            let c = u32::from(a[i * 6 + 2 + j]);
+            let digit = if c <= 57 { c - 48 } else { c - 55 };
+            value = value * 16 + digit;
+        }
+        d[i * 3] = as8(224 | (value >> 12));
+        d[i * 3 + 1] = as8(128 | ((value >> 6) & 63));
+        d[i * 3 + 2] = as8(128 | (value & 63));
+    }
+}
+
+fn encode_surrogate(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut value = 0u32;
+        for j in 0usize..4 {
+            let c = u32::from(a[i * 6 + 2 + j]);
+            let digit = if c <= 57 { c - 48 } else { c - 55 };
+            value = value * 16 + digit;
+        }
+        d[i * 3] = as8(224 | (value >> 12));
+        d[i * 3 + 1] = as8(128 | ((value >> 6) & 63));
+        d[i * 3 + 2] = as8(128 | (value & 63));
+    }
+}
+
+fn literal_tape(a: &[u8], d: &mut [u64], n: usize) {
+    let count = long32(as_word(n));
+    if a[0] != 91 {
+        return;
+    }
+    for i in 0usize..n {
+        let x = 1 + 5 * i;
+        if a[x] == 116 && a[x + 1] == 114 && a[x + 2] == 117 && a[x + 3] == 101 {
+            d[i + 2] = 116u64 << 56;
+        } else if a[x] == 110 && a[x + 1] == 117 && a[x + 2] == 108 && a[x + 3] == 108 {
+            d[i + 2] = 110u64 << 56;
+        } else {
+            return;
+        }
+        let end = if i + 1 == n { 93u8 } else { 44 };
+        if a[x + 4] != end {
+            return;
+        }
+    }
+    d[n + 2] = (93u64 << 56) | 1;
+    d[1] = (91u64 << 56) | (count << 32) | (count + 3);
+    d[n + 3] = 114u64 << 56;
+    d[0] = (114u64 << 56) | (count + 4);
+}
+
+fn erode_row(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut best = a[i];
+        let v0 = a[i + 1];
+        if v0 < best {
+            best = v0;
+        }
+        let v1 = a[i + 2];
+        if v1 < best {
+            best = v1;
+        }
+        let v2 = a[i + 3];
+        if v2 < best {
+            best = v2;
+        }
+        let v3 = a[i + 4];
+        if v3 < best {
+            best = v3;
+        }
+        d[i] = best;
+    }
+}
+
+fn erode_column(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut best = a[i];
+        let v0 = a[1 * (n + 4) + i];
+        if v0 < best {
+            best = v0;
+        }
+        let v1 = a[2 * (n + 4) + i];
+        if v1 < best {
+            best = v1;
+        }
+        let v2 = a[3 * (n + 4) + i];
+        if v2 < best {
+            best = v2;
+        }
+        let v3 = a[4 * (n + 4) + i];
+        if v3 < best {
+            best = v3;
+        }
+        d[i] = best;
+    }
+}
+
+fn erode_cross(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut best = a[i + 1];
+        let v0 = a[1 * (n + 4) + i];
+        if v0 < best {
+            best = v0;
+        }
+        let v1 = a[1 * (n + 4) + i + 1];
+        if v1 < best {
+            best = v1;
+        }
+        let v2 = a[1 * (n + 4) + i + 2];
+        if v2 < best {
+            best = v2;
+        }
+        let v3 = a[2 * (n + 4) + i + 1];
+        if v3 < best {
+            best = v3;
+        }
+        d[i] = best;
+    }
+}
+
+fn dilate_row(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut best = a[i];
+        let v0 = a[i + 1];
+        if v0 > best {
+            best = v0;
+        }
+        let v1 = a[i + 2];
+        if v1 > best {
+            best = v1;
+        }
+        let v2 = a[i + 3];
+        if v2 > best {
+            best = v2;
+        }
+        let v3 = a[i + 4];
+        if v3 > best {
+            best = v3;
+        }
+        d[i] = best;
+    }
+}
+
+fn dilate_column(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut best = a[i];
+        let v0 = a[1 * (n + 4) + i];
+        if v0 > best {
+            best = v0;
+        }
+        let v1 = a[2 * (n + 4) + i];
+        if v1 > best {
+            best = v1;
+        }
+        let v2 = a[3 * (n + 4) + i];
+        if v2 > best {
+            best = v2;
+        }
+        let v3 = a[4 * (n + 4) + i];
+        if v3 > best {
+            best = v3;
+        }
+        d[i] = best;
+    }
+}
+
+fn dilate_cross(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let mut best = a[i + 1];
+        let v0 = a[1 * (n + 4) + i];
+        if v0 > best {
+            best = v0;
+        }
+        let v1 = a[1 * (n + 4) + i + 1];
+        if v1 > best {
+            best = v1;
+        }
+        let v2 = a[1 * (n + 4) + i + 2];
+        if v2 > best {
+            best = v2;
+        }
+        let v3 = a[2 * (n + 4) + i + 1];
+        if v3 > best {
+            best = v3;
+        }
+        d[i] = best;
+    }
+}
+
+fn box_3(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let sum = u32::from(a[i])
+            + u32::from(a[i + 1])
+            + u32::from(a[i + 2])
+            + u32::from(a[1 * (n + 4) + i])
+            + u32::from(a[1 * (n + 4) + i + 1])
+            + u32::from(a[1 * (n + 4) + i + 2])
+            + u32::from(a[2 * (n + 4) + i])
+            + u32::from(a[2 * (n + 4) + i + 1])
+            + u32::from(a[2 * (n + 4) + i + 2]);
+        d[i] = as8((sum + 4) / 9);
+    }
+}
+
+fn row_sum_3(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        d[i] = u32::from(a[i]) + u32::from(a[i + 1]) + u32::from(a[i + 2]);
+    }
+}
+
+fn row_square_3(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        d[i] = u32::from(a[i]) * u32::from(a[i])
+            + u32::from(a[i + 1]) * u32::from(a[i + 1])
+            + u32::from(a[i + 2]) * u32::from(a[i + 2]);
+    }
+}
+
+fn column_sum_3(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        d[i] = u32::from(a[i]) + u32::from(a[1 * (n + 4) + i]) + u32::from(a[2 * (n + 4) + i]);
+    }
+}
+
+fn box_5(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let sum = u32::from(a[i])
+            + u32::from(a[i + 1])
+            + u32::from(a[i + 2])
+            + u32::from(a[i + 3])
+            + u32::from(a[i + 4])
+            + u32::from(a[1 * (n + 4) + i])
+            + u32::from(a[1 * (n + 4) + i + 1])
+            + u32::from(a[1 * (n + 4) + i + 2])
+            + u32::from(a[1 * (n + 4) + i + 3])
+            + u32::from(a[1 * (n + 4) + i + 4])
+            + u32::from(a[2 * (n + 4) + i])
+            + u32::from(a[2 * (n + 4) + i + 1])
+            + u32::from(a[2 * (n + 4) + i + 2])
+            + u32::from(a[2 * (n + 4) + i + 3])
+            + u32::from(a[2 * (n + 4) + i + 4])
+            + u32::from(a[3 * (n + 4) + i])
+            + u32::from(a[3 * (n + 4) + i + 1])
+            + u32::from(a[3 * (n + 4) + i + 2])
+            + u32::from(a[3 * (n + 4) + i + 3])
+            + u32::from(a[3 * (n + 4) + i + 4])
+            + u32::from(a[4 * (n + 4) + i])
+            + u32::from(a[4 * (n + 4) + i + 1])
+            + u32::from(a[4 * (n + 4) + i + 2])
+            + u32::from(a[4 * (n + 4) + i + 3])
+            + u32::from(a[4 * (n + 4) + i + 4]);
+        d[i] = as8((sum + 12) / 25);
+    }
+}
+
+fn row_sum_5(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        d[i] = u32::from(a[i])
+            + u32::from(a[i + 1])
+            + u32::from(a[i + 2])
+            + u32::from(a[i + 3])
+            + u32::from(a[i + 4]);
+    }
+}
+
+fn row_square_5(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        d[i] = u32::from(a[i]) * u32::from(a[i])
+            + u32::from(a[i + 1]) * u32::from(a[i + 1])
+            + u32::from(a[i + 2]) * u32::from(a[i + 2])
+            + u32::from(a[i + 3]) * u32::from(a[i + 3])
+            + u32::from(a[i + 4]) * u32::from(a[i + 4]);
+    }
+}
+
+fn column_sum_5(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        d[i] = u32::from(a[i])
+            + u32::from(a[1 * (n + 4) + i])
+            + u32::from(a[2 * (n + 4) + i])
+            + u32::from(a[3 * (n + 4) + i])
+            + u32::from(a[4 * (n + 4) + i]);
+    }
+}
+
+fn rolling_sum(a: &[u8], d: &mut [u32], n: usize) {
+    let mut sum = 0u32;
+    for i in 0usize..15 {
+        sum += u32::from(a[i]);
+    }
+    for i in 0usize..n {
+        d[i] = sum;
+        sum = sum - (u32::from(a[i])) + (u32::from(a[i + 15]));
+    }
+}
+
+fn rolling_squares(a: &[u8], d: &mut [u32], n: usize) {
+    let mut sum = 0u32;
+    for i in 0usize..15 {
+        sum += u32::from(a[i]) * u32::from(a[i]);
+    }
+    for i in 0usize..n {
+        d[i] = sum;
+        sum = sum - (u32::from(a[i]) * u32::from(a[i]))
+            + (u32::from(a[i + 15]) * u32::from(a[i + 15]));
+    }
+}
+
+fn integral_gray(a: &[u32], d: &mut [u32], n: usize) {
+    let mut sum = 0u32;
+    for i in 0usize..n {
+        let value = a[i];
+        sum += value;
+        d[i] = sum + a[n + i];
+    }
+}
+
+fn integral_moments(a: &[u32], d: &mut [u32], n: usize) {
+    let mut sum = 0u32;
+    let mut squares = 0u32;
+    for i in 0usize..n {
+        let value = a[i];
+        sum += value;
+        d[i] = sum + a[n + i];
+        squares += value * value;
+        d[n + i] = squares + a[n * 2 + i];
+    }
+}
+
+fn median_3(a: &[u8], d: &mut [u8], n: usize) {
+    let mut sorted = [0i32; 64];
+    for i in 0usize..n {
+        for j in 0usize..9 {
+            let v = signed(u32::from(a[(j / 3) * (n + 4) + i + j % 3]));
+            let mut at = j;
+            while at > 0 && sorted[at - 1] > v {
+                sorted[at] = sorted[at - 1];
+                at -= 1;
+            }
+            sorted[at] = v;
+        }
+        d[i] = byte(sorted[4]);
+    }
+}
+
+fn median_5(a: &[u8], d: &mut [u8], n: usize) {
+    let mut sorted = [0i32; 64];
+    for i in 0usize..n {
+        for j in 0usize..25 {
+            let v = signed(u32::from(a[(j / 5) * (n + 4) + i + j % 5]));
+            let mut at = j;
+            while at > 0 && sorted[at - 1] > v {
+                sorted[at] = sorted[at - 1];
+                at -= 1;
+            }
+            sorted[at] = v;
+        }
+        d[i] = byte(sorted[12]);
+    }
+}
+
 trait Digest {
     fn digest(self) -> u64;
     fn value(x: u64) -> Self;
@@ -7960,7 +9283,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let arg = args.next().unwrap();
     if arg == "list" {
-        print!("sample2_u8\t1903\nbox2_u8\t633\nsample4_u8\t2031\nbox4_u8\t95\ncenter_four_u8\t449\nthree_of_4_u8\t936\nthree_of_8_u8\t950\nquarter_three_of_four_u8\t175\nhalf_three_of_four_u8\t171\nbox_three_of_eight_h2_u8\t185\nbox_three_of_eight_h3_u8\t132\npair_u8\t935\nlinear2_u8\t709\nbilinear2_u8\t153\nrepeat2_u8\t1231\nnearest_u8\t1071\nlinear_cols_u8\t439\nsample2_uv_u8\t1122\nbox2_uv_u8\t339\nbox4_uv_u8\t75\nsample6_uv_u8\t1153\nbox6_uv_u8\t371\npair_uv_u8\t692\nlinear2_uv_u8\t298\nbilinear2_uv_u8\t83\nrepeat2_uv_u8\t713\nnearest_uv_u8\t576\nlinear_cols_uv_u8\t241\nsample2_argb_u8\t708\nbox2_argb_u8\t180\nbox4_argb_u8\t40\nsample6_argb_u8\t696\nbox6_argb_u8\t183\nrepeat2_argb_u8\t359\nnearest_argb_u8\t432\nlinear_cols_argb_u8\t157\nvertical_mean_u8\t1255\nvertical_mix_u8\t899\naccumulate_u8\t1411\nsample2_u16\t2141\nbox2_u16\t575\nsample4_u16\t2029\nbox4_u16\t157\ncenter_four_u16\t502\nthree_of_4_u16\t869\nthree_of_8_u16\t915\nquarter_three_of_four_u16\t186\nhalf_three_of_four_u16\t139\nbox_three_of_eight_h2_u16\t196\nbox_three_of_eight_h3_u16\t145\npair_u16\t1221\nlinear2_u16\t630\nbilinear2_u16\t156\nrepeat2_u16\t1375\nnearest_u16\t1075\nlinear_cols_u16\t411\nbox2_uv_u16\t379\nbox4_uv_u16\t76\nbox6_uv_u16\t412\npair_uv_u16\t706\nlinear2_uv_u16\t341\nbilinear2_uv_u16\t82\nvertical_mean_u16\t1108\nvertical_mix_u16\t893\naccumulate_u16\t2123\ncolumns_5_u8\t698\ncolumns_varying_u8\t138\ncolumns_3_u8\t879\ncolumns_4_u8\t861\ncolumns_wide_u8\t168\ncolumns_5_u16\t717\ncolumns_varying_u16\t134\ncolumns_wide_u16\t137\ncolumns_varying_uv_u8\t103\ncolumns_3_uv_u8\t395\ncolumns_varying_uv_u16\t104\nsum_tall_rows\t70\ntranspose_8_u8\t382\ntranspose_16_u8\t170\ntranspose_uv_8_u8\t328\ntranspose_uv_16_u8\t138\ntranspose_8_u16\t410\ntranspose_4_u32\t1629\ntranspose_7_u32\t1002\ntranspose_rgb_7_u8\t120\nmean_merge_uv_1\t500\nmean_merge_uv_2\t307\nreduce_depth_1\t839\nreduce_depth_2\t587\nexpand_bgr\t624\nexpand_rgb\t709\nalpha_first\t669\nswap_rgb\t939\ndrop_alpha\t965\nreverse_drop_alpha\t935\ngray_to_bgra\t657\nswap_uv\t1115\ncopy_alpha\t2026\nextract_alpha\t1938\nset_alpha\t1659\nextract_luma\t2026\neven_bytes\t1961\nodd_bytes\t1904\nshuffle_4\t439\nshuffle_8\t227\nunpack_565\t433\npack_565\t825\ndither_565\t316\nunpack_1555\t384\npack_1555\t646\nunpack_4444\t429\npack_4444\t672\nexpand_channels\t556\nreduce_channels\t696\nunpack_1010102\t714\npack_1010102\t418\nexpand_channels_swap\t556\nreduce_channels_swap\t696\nunpack_1010102_swap\t706\npack_1010102_swap\t454\nswap_10bit\t874\nsplit_uv\t670\nmerge_uv\t1116\nsplit_rgb\t441\nmerge_rgb\t272\nsplit_argb\t268\nmerge_argb\t165\nsplit_xrgb\t472\nmerge_xrgb\t223\nsplit_high10\t758\nmerge_high10\t756\nmerge_xr64\t387\nmerge_ar64\t322\nmerge_xrgb16to8\t391\nmerge_argb16to8\t288\nmerge_xr30\t424\ncopy_u8\t26556\ndetile_u8\t1437\ncopy_u16\t17328\ndetile_u16\t1370\nmirror_1_u8\t1433\nmirror_1_u16\t1495\nmirror_2_u8\t655\nmirror_4_u8\t452\nmirror_3_u8\t502\nreverse_split\t672\ndetile_split\t332\ndetile_interleave\t129\nunpack_tile\t55\nfill_u8\t25718\nfill_u32\t9695\nmultiply_low\t17085\nmultiply_high\t1420\nclamp_depth\t1142\nhigh_byte\t2029\nreplicate_10\t1249\nvideo_range\t976\nor_pixel\t9581\ninterleave_yuy2\t200\nchroma_yuy2\t685\nchroma_yuy2_mean\t507\nchroma_pairs\t497\ninterleave_uyvy\t219\nchroma_uyvy\t672\nchroma_uyvy_mean\t539\nchroma_box_uv\t354\nchroma_box_vu\t347\nexpand_chroma\t337\nargb_to_y\t679\nargb_to_uv\t173\nargb_to_uv444\t379\nrgb_to_y\t596\nrgb_to_uv\t84\nrgb_to_uv444\t360\nrgb565_to_y\t333\nrgb565_to_uv\t88\nargb1555_to_y\t323\nargb1555_to_uv\t87\nargb4444_to_y\t355\nargb4444_to_uv\t97\ni444_to_argb\t111\ni444_to_rgb24\t109\ni422_to_argb\t97\ni210_to_argb\t86\ni410_to_argb\t99\ni210_alpha_to_argb\t87\ni410_alpha_to_argb\t88\ni212_to_argb\t86\ni210_to_ar30\t88\ni210_to_ab4h\t73\ni212_to_ar30\t89\ni410_to_ar30\t91\np210_to_argb\t98\np410_to_argb\t108\np210_to_ar30\t102\np410_to_ar30\t98\ni422_to_ar30\t103\ni444_alpha_to_argb\t98\ni422_alpha_to_argb\t60\ni422_to_rgb24\t96\ni422_to_argb4444\t97\ni422_to_argb1555\t100\ni422_to_rgb565\t100\nnv12_to_argb\t97\nnv21_to_argb\t98\nnv12_to_rgb24\t96\nnv21_to_rgb24\t94\nnv12_to_rgb565\t105\nyuy2_to_argb\t95\nuyvy_to_argb\t108\ni422_to_rgba\t96\ni400_to_argb\t287\nadd_channels\t479\nsubtract_channels\t1355\nmultiply_channels\t1003\nedge_x\t266\nedge_y\t350\ngradient_gray\t378\ngradient_xy\t373\ngradient_plane\t437\nluminance\t513\nsepia\t230\nquantize_channels\t467\nshade\t330\ncolor_matrix\t145\nmap_3\t406\nmap_4\t341\nmap_luma\t328\npremultiply\t420\nunpremultiply\t169\nover_opaque\t175\nblend_plane\t545\nover_alpha\t106\nintegral_row\t501\nintegral_average\t246\ncubic_channels\t238\nscale_half\t1014\nscale_float\t1376\ngauss_vertical_float\t522\ngauss_vertical\t424\ngauss_horizontal_float\t703\ngauss_horizontal\t421\nhamming\t1161\nsquared_error\t1030\nhash_33\t938\nalpha_position\t1553\ntile_statistics\t81\nwindow_similarity\t109\nbitmap_or_count\t4315\nbitmap_or_size\t4722\nbitmap_or\t14489\nbitmap_and_count\t4115\nbitmap_and_size\t4637\nbitmap_and\t12766\nbitmap_xor_count\t4261\nbitmap_xor_size\t4653\nbitmap_xor\t14532\nbitmap_andnot_count\t4101\nbitmap_andnot_size\t4538\nbitmap_andnot\t14576\nbitmap_size\t5844\nbitmap_runs_until\t4766\nbitmap_runs\t3913\nbitmap_equal\t10215\nbytes_equal\t957\npositions_u16\t89\npositions_u32\t45\npositions_intersection\t148\nscatter_set\t1422\nscatter_set_count\t491\nscatter_clear_count\t514\nscatter_flip\t1339\nscatter_flip_count\t490\nsum_runs\t1210\nexpand_runs\t94\nadd_base\t2003\narray_runs_until\t886\narray_runs\t827\nsorted_and\t235\nsorted_or\t144\nsorted_xor\t128\nsorted_subtract\t174\nsorted_size\t222\nsorted_inplace\t230\nsorted_any\t464\nfirst\t7123\nlast\t1357\nfirst_if\t1904\nlast_if\t1369\nany_high\t1906\nall_low\t1791\nno_high\t1907\ndistinct_adjacent\t1378\nequal_ranges\t943\nfirst_difference\t6379\nunrolled_search\t2819\ncompact_neighbors\t445\nadler\t1034\nadler_copy\t911\nslide_window\t31\ncommon_prefix_256\t848\nalternating_mean_1\t961\nalternating_mean_2\t490\nreplicate_square\t523\ntriangle_horizontal\t497\ntriangle_vertical\t546\ntriangle_square\t125\nrgb_to_gray\t633\nrgb_to_ycc\t241\nycc_to_rgb\t108\nmerged_1_to_rgb\t54\nmerged_2_to_rgb\t30\nrgbx_to_gray\t797\nrgbx_to_ycc\t271\nycc_to_rgbx\t110\nmerged_1_to_rgbx\t53\nmerged_2_to_rgbx\t30\nbgr_to_gray\t607\nbgr_to_ycc\t242\nycc_to_bgr\t115\nmerged_1_to_bgr\t53\nmerged_2_to_bgr\t31\nbgrx_to_gray\t799\nbgrx_to_ycc\t272\nycc_to_bgrx\t108\nmerged_1_to_bgrx\t53\nmerged_2_to_bgrx\t30\nxbgr_to_gray\t780\nxbgr_to_ycc\t267\nycc_to_xbgr\t109\nmerged_1_to_xbgr\t53\nmerged_2_to_xbgr\t31\nxrgb_to_gray\t778\nxrgb_to_ycc\t269\nycc_to_xrgb\t115\nmerged_1_to_xrgb\t53\nmerged_2_to_xrgb\t30\ncenter_samples\t1983\ncenter_float\t1384\nquantize_signed\t182\nquantize_float\t256\nforward_q13\t49\nforward_scaled_q8\t115\nforward_scaled_float\t174\ninverse_q13\t55\ninverse_scaled_q8\t89\ninverse_scaled_float\t69\ninverse_four\t163\ninverse_two\t489\nbyte_and\t18233\nbyte_or\t18370\nbyte_xor\t13882\ncomplement\t23720\nsaturate_product\t970\nbyte_min\t1287\nbyte_max\t1205\nabsolute_difference\t837\nweighted_bytes\t227\ndivide_bytes\t220\nmask_eq\t1313\nmask_ne\t1387\nmask_gt\t1115\nmask_ge\t1334\nmask_lt\t1374\nmask_le\t1124\ninclusive_range\t420\nclamp_band\t559\nselect_mask\t421\nbyte_lookup\t1397\nword_lookup\t1517\nabsolute_scale\t249\nscale_add\t4946\nsquare_root\t579\ninverse_root\t287\nmagnitude\t577\npower_three\t5393\nreplace_nan_bits\t1210\nfinite_bits\t1291\ncount_nonzero\t1584\nany_nonzero\t1798\nsum_bytes\t1739\nmoments\t1058\nmasked_sum_bytes\t471\nmasked_moments\t434\ndistance_l1\t820\ndistance_inf\t741\nnorm_l1\t1741\nnorm_l2_squared\t1423\nnorm_inf\t841\nmin_max_indices\t413\ncolumns_sum\t179\ncolumns_sum_squares\t162\ncolumns_min\t166\ncolumns_max\t124\nrows_sum\t1533\nrows_sum_squares\t152\nrows_min\t131\nrows_max\t123\nrow_arg_min\t56\nrow_arg_max\t49\ntranspose_square\t361\nthreshold_binary\t1314\nthreshold_binary_inv\t1314\nthreshold_trunc\t1278\nthreshold_tozero\t1324\nthreshold_tozero_inv\t1331\naccumulate_float\t1247\naccumulate_float_masked\t409\naccumulate_square\t1043\naccumulate_square_masked\t388\naccumulate_product\t796\naccumulate_product_masked\t405\naccumulate_weighted\t908\naccumulate_weighted_masked\t382\nlinear_two_pass\t239\ngather_pixels\t1274\ngray_q15\t731\nblend_linear\t514\ncomposite_over\t139\ncomposite_dest_over\t143\ncomposite_in\t269\ncomposite_dest_in\t271\ncomposite_out\t258\ncomposite_dest_out\t266\ncomposite_atop\t90\ncomposite_dest_atop\t87\ncomposite_xor\t87\ncomposite_plus\t272\narea_round_even\t102\nclear_pixels\t25718\npack_1_in_8\t962\nunpack_1_from_8\t854\npack_2_in_8\t681\nunpack_2_from_8\t857\npack_3_in_8\t699\nunpack_3_from_8\t468\npack_4_in_8\t808\nunpack_4_from_8\t873\npack_5_in_8\t459\nunpack_5_from_8\t555\npack_6_in_8\t572\nunpack_6_from_8\t544\npack_7_in_8\t577\nunpack_7_from_8\t288\npack_8_in_8\t780\nunpack_8_from_8\t800\npack_1_in_16\t211\nunpack_1_from_16\t114\npack_2_in_16\t262\nunpack_2_from_16\t265\npack_3_in_16\t274\nunpack_3_from_16\t270\npack_4_in_16\t301\nunpack_4_from_16\t272\npack_5_in_16\t265\nunpack_5_from_16\t265\npack_6_in_16\t285\nunpack_6_from_16\t313\npack_7_in_16\t239\nunpack_7_from_16\t270\npack_8_in_16\t264\nunpack_8_from_16\t299\npack_9_in_16\t238\nunpack_9_from_16\t236\npack_10_in_16\t243\nunpack_10_from_16\t237\npack_11_in_16\t184\nunpack_11_from_16\t188\npack_12_in_16\t242\nunpack_12_from_16\t235\npack_13_in_16\t171\nunpack_13_from_16\t152\npack_14_in_16\t182\nunpack_14_from_16\t193\npack_15_in_16\t285\nunpack_15_from_16\t185\npack_16_in_16\t198\nunpack_16_from_16\t198\npack_stream_32\t340\nunpack_stream_32\t232\npack_stream_32_base\t305\nunpack_stream_32_base\t235\npack_stream_64\t152\nunpack_stream_64\t109\npack_stream_64_base\t141\nunpack_stream_64_base\t104\nmatvec_float\t297\nmatvec_float_bias\t290\nmatvec_mixed\t206\nmatvec_mixed_bias\t211\nmatvec_bfloat\t216\nmatvec_bfloat_bias\t220\nkey_sort\t36\nkey_partial\t83\nkey_select\t214\nindex_sort\t33\nindex_partial\t72\nindex_select\t192\nstable_index_sort\t23\nstable_index_partial\t56\nstable_index_select\t197\n");
+        print!("sample2_u8\t1901\nbox2_u8\t634\nsample4_u8\t2039\nbox4_u8\t96\ncenter_four_u8\t531\nthree_of_4_u8\t934\nthree_of_8_u8\t922\nquarter_three_of_four_u8\t174\nhalf_three_of_four_u8\t170\nbox_three_of_eight_h2_u8\t191\nbox_three_of_eight_h3_u8\t130\npair_u8\t1046\nlinear2_u8\t681\nbilinear2_u8\t153\nrepeat2_u8\t1217\nnearest_u8\t1037\nlinear_cols_u8\t413\nsample2_uv_u8\t1154\nbox2_uv_u8\t349\nbox4_uv_u8\t76\nsample6_uv_u8\t1105\nbox6_uv_u8\t371\npair_uv_u8\t667\nlinear2_uv_u8\t300\nbilinear2_uv_u8\t83\nrepeat2_uv_u8\t714\nnearest_uv_u8\t576\nlinear_cols_uv_u8\t239\nsample2_argb_u8\t708\nbox2_argb_u8\t180\nbox4_argb_u8\t40\nsample6_argb_u8\t695\nbox6_argb_u8\t183\nrepeat2_argb_u8\t358\nnearest_argb_u8\t431\nlinear_cols_argb_u8\t156\nvertical_mean_u8\t1209\nvertical_mix_u8\t905\naccumulate_u8\t1407\nsample2_u16\t2128\nbox2_u16\t575\nsample4_u16\t1928\nbox4_u16\t157\ncenter_four_u16\t507\nthree_of_4_u16\t921\nthree_of_8_u16\t910\nquarter_three_of_four_u16\t184\nhalf_three_of_four_u16\t139\nbox_three_of_eight_h2_u16\t191\nbox_three_of_eight_h3_u16\t143\npair_u16\t1185\nlinear2_u16\t597\nbilinear2_u16\t154\nrepeat2_u16\t1376\nnearest_u16\t1059\nlinear_cols_u16\t413\nbox2_uv_u16\t359\nbox4_uv_u16\t75\nbox6_uv_u16\t411\npair_uv_u16\t702\nlinear2_uv_u16\t338\nbilinear2_uv_u16\t83\nvertical_mean_u16\t1181\nvertical_mix_u16\t893\naccumulate_u16\t2145\ncolumns_5_u8\t699\ncolumns_varying_u8\t138\ncolumns_3_u8\t876\ncolumns_4_u8\t859\ncolumns_wide_u8\t170\ncolumns_5_u16\t699\ncolumns_varying_u16\t136\ncolumns_wide_u16\t138\ncolumns_varying_uv_u8\t103\ncolumns_3_uv_u8\t391\ncolumns_varying_uv_u16\t104\nsum_tall_rows\t69\ntranspose_8_u8\t376\ntranspose_16_u8\t170\ntranspose_uv_8_u8\t332\ntranspose_uv_16_u8\t138\ntranspose_8_u16\t409\ntranspose_4_u32\t1568\ntranspose_7_u32\t1036\ntranspose_rgb_7_u8\t118\nmean_merge_uv_1\t502\nmean_merge_uv_2\t303\nreduce_depth_1\t660\nreduce_depth_2\t624\nexpand_bgr\t711\nexpand_rgb\t713\nalpha_first\t712\nswap_rgb\t964\ndrop_alpha\t934\nreverse_drop_alpha\t940\ngray_to_bgra\t708\nswap_uv\t1120\ncopy_alpha\t2014\nextract_alpha\t2009\nset_alpha\t1947\nextract_luma\t2062\neven_bytes\t2092\nodd_bytes\t1901\nshuffle_4\t435\nshuffle_8\t228\nunpack_565\t436\npack_565\t847\ndither_565\t317\nunpack_1555\t389\npack_1555\t657\nunpack_4444\t436\npack_4444\t619\nexpand_channels\t558\nreduce_channels\t702\nunpack_1010102\t725\npack_1010102\t447\nexpand_channels_swap\t523\nreduce_channels_swap\t623\nunpack_1010102_swap\t716\npack_1010102_swap\t454\nswap_10bit\t852\nsplit_uv\t671\nmerge_uv\t1122\nsplit_rgb\t480\nmerge_rgb\t275\nsplit_argb\t300\nmerge_argb\t164\nsplit_xrgb\t473\nmerge_xrgb\t223\nsplit_high10\t694\nmerge_high10\t756\nmerge_xr64\t395\nmerge_ar64\t323\nmerge_xrgb16to8\t392\nmerge_argb16to8\t288\nmerge_xr30\t427\ncopy_u8\t27147\ndetile_u8\t1387\ncopy_u16\t14898\ndetile_u16\t1382\nmirror_1_u8\t1445\nmirror_1_u16\t1518\nmirror_2_u8\t655\nmirror_4_u8\t487\nmirror_3_u8\t545\nreverse_split\t674\ndetile_split\t337\ndetile_interleave\t130\nunpack_tile\t55\nfill_u8\t24190\nfill_u32\t10013\nmultiply_low\t16508\nmultiply_high\t1354\nclamp_depth\t1132\nhigh_byte\t2064\nreplicate_10\t1301\nvideo_range\t1144\nor_pixel\t8788\ninterleave_yuy2\t206\nchroma_yuy2\t673\nchroma_yuy2_mean\t508\nchroma_pairs\t497\ninterleave_uyvy\t222\nchroma_uyvy\t674\nchroma_uyvy_mean\t541\nchroma_box_uv\t358\nchroma_box_vu\t351\nexpand_chroma\t337\nargb_to_y\t621\nargb_to_uv\t173\nargb_to_uv444\t379\nrgb_to_y\t600\nrgb_to_uv\t166\nrgb_to_uv444\t360\nrgb565_to_y\t334\nrgb565_to_uv\t88\nargb1555_to_y\t325\nargb1555_to_uv\t88\nargb4444_to_y\t358\nargb4444_to_uv\t98\ni444_to_argb\t110\ni444_to_rgb24\t108\ni422_to_argb\t96\ni210_to_argb\t86\ni410_to_argb\t99\ni210_alpha_to_argb\t86\ni410_alpha_to_argb\t89\ni212_to_argb\t87\ni210_to_ar30\t89\ni210_to_ab4h\t73\ni212_to_ar30\t90\ni410_to_ar30\t90\np210_to_argb\t99\np410_to_argb\t108\np210_to_ar30\t102\np410_to_ar30\t99\ni422_to_ar30\t103\ni444_alpha_to_argb\t98\ni422_alpha_to_argb\t94\ni422_to_rgb24\t97\ni422_to_argb4444\t99\ni422_to_argb1555\t100\ni422_to_rgb565\t99\nnv12_to_argb\t97\nnv21_to_argb\t98\nnv12_to_rgb24\t98\nnv21_to_rgb24\t95\nnv12_to_rgb565\t106\nyuy2_to_argb\t95\nuyvy_to_argb\t107\ni422_to_rgba\t97\ni400_to_argb\t287\nadd_channels\t494\nsubtract_channels\t1283\nmultiply_channels\t1041\nedge_x\t265\nedge_y\t349\ngradient_gray\t393\ngradient_xy\t376\ngradient_plane\t432\nluminance\t547\nsepia\t223\nquantize_channels\t462\nshade\t333\ncolor_matrix\t143\nmap_3\t403\nmap_4\t354\nmap_luma\t328\npremultiply\t420\nunpremultiply\t166\nover_opaque\t195\nblend_plane\t547\nover_alpha\t103\nintegral_row\t507\nintegral_average\t245\ncubic_channels\t239\nscale_half\t1014\nscale_float\t1383\ngauss_vertical_float\t562\ngauss_vertical\t459\ngauss_horizontal_float\t704\ngauss_horizontal\t392\nhamming\t1130\nsquared_error\t1025\nhash_33\t947\nalpha_position\t1197\ntile_statistics\t80\nwindow_similarity\t110\nbitmap_or_count\t4248\nbitmap_or_size\t4659\nbitmap_or\t14511\nbitmap_and_count\t4279\nbitmap_and_size\t4007\nbitmap_and\t14511\nbitmap_xor_count\t4285\nbitmap_xor_size\t4641\nbitmap_xor\t14511\nbitmap_andnot_count\t3554\nbitmap_andnot_size\t4644\nbitmap_andnot\t14489\nbitmap_size\t6157\nbitmap_runs_until\t4718\nbitmap_runs\t3552\nbitmap_equal\t10478\nbytes_equal\t715\npositions_u16\t88\npositions_u32\t72\npositions_intersection\t145\nscatter_set\t1370\nscatter_set_count\t451\nscatter_clear_count\t518\nscatter_flip\t1420\nscatter_flip_count\t491\nsum_runs\t1252\nexpand_runs\t96\nadd_base\t2158\narray_runs_until\t872\narray_runs\t879\nsorted_and\t240\nsorted_or\t140\nsorted_xor\t143\nsorted_subtract\t136\nsorted_size\t253\nsorted_inplace\t232\nsorted_any\t480\nfirst\t7144\nlast\t1391\nfirst_if\t1904\nlast_if\t1404\nany_high\t1904\nall_low\t1906\nno_high\t1904\ndistinct_adjacent\t1388\nequal_ranges\t944\nfirst_difference\t6346\nunrolled_search\t2882\ncompact_neighbors\t445\nadler\t1067\nadler_copy\t939\nslide_window\t31\ncommon_prefix_256\t819\nalternating_mean_1\t957\nalternating_mean_2\t491\nreplicate_square\t519\ntriangle_horizontal\t500\ntriangle_vertical\t547\ntriangle_square\t125\nrgb_to_gray\t645\nrgb_to_ycc\t241\nycc_to_rgb\t110\nmerged_1_to_rgb\t54\nmerged_2_to_rgb\t30\nrgbx_to_gray\t770\nrgbx_to_ycc\t270\nycc_to_rgbx\t110\nmerged_1_to_rgbx\t54\nmerged_2_to_rgbx\t30\nbgr_to_gray\t628\nbgr_to_ycc\t242\nycc_to_bgr\t114\nmerged_1_to_bgr\t54\nmerged_2_to_bgr\t31\nbgrx_to_gray\t780\nbgrx_to_ycc\t270\nycc_to_bgrx\t107\nmerged_1_to_bgrx\t53\nmerged_2_to_bgrx\t30\nxbgr_to_gray\t797\nxbgr_to_ycc\t273\nycc_to_xbgr\t110\nmerged_1_to_xbgr\t53\nmerged_2_to_xbgr\t31\nxrgb_to_gray\t779\nxrgb_to_ycc\t270\nycc_to_xrgb\t114\nmerged_1_to_xrgb\t54\nmerged_2_to_xrgb\t30\ncenter_samples\t2018\ncenter_float\t1387\nquantize_signed\t182\nquantize_float\t247\nforward_q13\t49\nforward_scaled_q8\t115\nforward_scaled_float\t173\ninverse_q13\t55\ninverse_scaled_q8\t89\ninverse_scaled_float\t69\ninverse_four\t163\ninverse_two\t488\nbyte_and\t17965\nbyte_or\t12035\nbyte_xor\t17834\ncomplement\t14288\nsaturate_product\t978\nbyte_min\t1289\nbyte_max\t1253\nabsolute_difference\t840\nweighted_bytes\t227\ndivide_bytes\t225\nmask_eq\t1329\nmask_ne\t1334\nmask_gt\t1110\nmask_ge\t1054\nmask_lt\t1341\nmask_le\t1158\ninclusive_range\t403\nclamp_band\t567\nselect_mask\t423\nbyte_lookup\t1764\nword_lookup\t1458\nabsolute_scale\t251\nscale_add\t4926\nsquare_root\t575\ninverse_root\t289\nmagnitude\t527\npower_three\t5334\nreplace_nan_bits\t1209\nfinite_bits\t1289\ncount_nonzero\t1501\nany_nonzero\t1487\nsum_bytes\t1768\nmoments\t1032\nmasked_sum_bytes\t470\nmasked_moments\t431\ndistance_l1\t814\ndistance_inf\t738\nnorm_l1\t1840\nnorm_l2_squared\t1427\nnorm_inf\t937\nmin_max_indices\t414\ncolumns_sum\t179\ncolumns_sum_squares\t165\ncolumns_min\t169\ncolumns_max\t123\nrows_sum\t1511\nrows_sum_squares\t148\nrows_min\t134\nrows_max\t123\nrow_arg_min\t57\nrow_arg_max\t49\ntranspose_square\t364\nthreshold_binary\t1270\nthreshold_binary_inv\t1318\nthreshold_trunc\t1337\nthreshold_tozero\t1333\nthreshold_tozero_inv\t1335\naccumulate_float\t1291\naccumulate_float_masked\t440\naccumulate_square\t1045\naccumulate_square_masked\t387\naccumulate_product\t801\naccumulate_product_masked\t423\naccumulate_weighted\t934\naccumulate_weighted_masked\t382\nlinear_two_pass\t239\ngather_pixels\t1296\ngray_q15\t736\nblend_linear\t513\ncomposite_over\t137\ncomposite_dest_over\t49\ncomposite_in\t270\ncomposite_dest_in\t273\ncomposite_out\t267\ncomposite_dest_out\t266\ncomposite_atop\t92\ncomposite_dest_atop\t88\ncomposite_xor\t86\ncomposite_plus\t269\narea_round_even\t102\nclear_pixels\t15463\npack_1_in_8\t939\nunpack_1_from_8\t868\npack_2_in_8\t768\nunpack_2_from_8\t860\npack_3_in_8\t704\nunpack_3_from_8\t496\npack_4_in_8\t810\nunpack_4_from_8\t789\npack_5_in_8\t424\nunpack_5_from_8\t602\npack_6_in_8\t575\nunpack_6_from_8\t543\npack_7_in_8\t578\nunpack_7_from_8\t301\npack_8_in_8\t799\nunpack_8_from_8\t768\npack_1_in_16\t211\nunpack_1_from_16\t265\npack_2_in_16\t262\nunpack_2_from_16\t238\npack_3_in_16\t281\nunpack_3_from_16\t271\npack_4_in_16\t301\nunpack_4_from_16\t284\npack_5_in_16\t266\nunpack_5_from_16\t269\npack_6_in_16\t289\nunpack_6_from_16\t303\npack_7_in_16\t244\nunpack_7_from_16\t270\npack_8_in_16\t264\nunpack_8_from_16\t306\npack_9_in_16\t250\nunpack_9_from_16\t237\npack_10_in_16\t247\nunpack_10_from_16\t209\npack_11_in_16\t185\nunpack_11_from_16\t189\npack_12_in_16\t246\nunpack_12_from_16\t236\npack_13_in_16\t180\nunpack_13_from_16\t152\npack_14_in_16\t179\nunpack_14_from_16\t192\npack_15_in_16\t268\nunpack_15_from_16\t185\npack_16_in_16\t198\nunpack_16_from_16\t199\npack_stream_32\t325\nunpack_stream_32\t233\npack_stream_32_base\t285\nunpack_stream_32_base\t235\npack_stream_64\t151\nunpack_stream_64\t111\npack_stream_64_base\t145\nunpack_stream_64_base\t104\nmatvec_float\t298\nmatvec_float_bias\t291\nmatvec_mixed\t201\nmatvec_mixed_bias\t212\nmatvec_bfloat\t219\nmatvec_bfloat_bias\t223\nkey_sort\t36\nkey_partial\t82\nkey_select\t216\nindex_sort\t33\nindex_partial\t73\nindex_select\t189\nstable_index_sort\t23\nstable_index_partial\t55\nstable_index_select\t197\nsparse_probe_values\t703\nsparse_probe_cardinality\t1293\nsparse_probe_nonempty\t783\nchecksum\t323\nchecksum_copy\t319\nrepeat_previous\t1909\ninflate_fixed\t136\nhash_chain\t40\nhash_chain_slow_roll\t19\nhash_chain_slow_knuth\t102\ntoken_masks\t48\nascii_block\t2491\ncontinuation\t267\nparity_mask\t503\ncompact_block\t64\nescape_pairs\t443\nstring_spans\t261\ntoken_starts\t109\nremove_spaces\t278\nstructural_offsets\t146\nstrip_annotations\t327\nvalid_encoding\t1545\nencoding_pairs\t281\nencoding_lengths\t361\nunfinished_sequence\t8921\ndecimal_four\t1411\ndigits_only_four\t1205\ndecimal_eight\t761\ndigits_only_eight\t640\nnon_digit_bits\t457\ncopy_and_mark\t338\nunescape_short\t1002\nencode_scalar\t4163\nencode_surrogate\t4120\nliteral_tape\t365\nerode_row\t693\nerode_column\t311\nerode_cross\t420\ndilate_row\t546\ndilate_column\t277\ndilate_cross\t360\nbox_3\t385\nrow_sum_3\t1427\nrow_square_3\t884\ncolumn_sum_3\t841\nbox_5\t144\nrow_sum_5\t930\nrow_square_5\t569\ncolumn_sum_5\t363\nrolling_sum\t1161\nrolling_squares\t866\nintegral_gray\t773\nintegral_moments\t455\nmedian_3\t92\nmedian_5\t22\n");
         return;
     }
     let rounds: usize = arg.parse().unwrap();
@@ -13412,6 +14735,611 @@ fn main() {
             None,
             stable_index_select,
             |s| s as u32,
+        ),
+        "sparse_probe_values" => run(
+            rounds,
+            8192,
+            8320,
+            129,
+            4294967295,
+            false,
+            Some(uneven_matches),
+            sparse_probe_values,
+            |s| s as u16,
+        ),
+        "sparse_probe_cardinality" => run(
+            rounds,
+            8192,
+            8320,
+            1,
+            4294967295,
+            false,
+            Some(uneven_matches),
+            sparse_probe_cardinality,
+            |s| s as u16,
+        ),
+        "sparse_probe_nonempty" => run(
+            rounds,
+            8192,
+            8320,
+            1,
+            4294967295,
+            false,
+            Some(uneven_sets),
+            sparse_probe_nonempty,
+            |s| s as u16,
+        ),
+        "checksum" => run(
+            rounds,
+            4093,
+            4349,
+            1,
+            4294967295,
+            false,
+            Some(polynomial),
+            checksum,
+            |s| s as u32,
+        ),
+        "checksum_copy" => run(
+            rounds,
+            4093,
+            4349,
+            4094,
+            4294967295,
+            false,
+            Some(polynomial),
+            checksum_copy,
+            |s| s as u32,
+        ),
+        "repeat_previous" => run(
+            rounds,
+            4093,
+            13,
+            4106,
+            4294967295,
+            false,
+            None,
+            repeat_previous,
+            |s| s as u8,
+        ),
+        "inflate_fixed" => run(
+            rounds,
+            4095,
+            4351,
+            20475,
+            4294967295,
+            false,
+            Some(fixed_codes),
+            inflate_fixed,
+            |s| s as u8,
+        ),
+        "hash_chain" => run(
+            rounds,
+            4093,
+            12540,
+            4093,
+            4294967295,
+            false,
+            Some(chain),
+            hash_chain,
+            |s| s as u32,
+        ),
+        "hash_chain_slow_roll" => run(
+            rounds,
+            4093,
+            12540,
+            4093,
+            4294967295,
+            false,
+            Some(chain_slow_roll),
+            hash_chain_slow_roll,
+            |s| s as u32,
+        ),
+        "hash_chain_slow_knuth" => run(
+            rounds,
+            4093,
+            12540,
+            4093,
+            4294967295,
+            false,
+            Some(chain_slow_knuth),
+            hash_chain_slow_knuth,
+            |s| s as u32,
+        ),
+        "token_masks" => run(
+            rounds,
+            251,
+            16064,
+            502,
+            4294967295,
+            false,
+            None,
+            token_masks,
+            |s| s as u8,
+        ),
+        "ascii_block" => run(
+            rounds,
+            251,
+            16064,
+            251,
+            4294967295,
+            false,
+            None,
+            ascii_block,
+            |s| s as u8,
+        ),
+        "continuation" => run(
+            rounds,
+            4093,
+            4094,
+            4093,
+            4294967295,
+            false,
+            None,
+            continuation,
+            |s| s as u8,
+        ),
+        "parity_mask" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            None,
+            parity_mask,
+            |s| s as u64,
+        ),
+        "compact_block" => run(
+            rounds,
+            251,
+            18072,
+            16064,
+            4294967295,
+            false,
+            None,
+            compact_block,
+            |s| s as u8,
+        ),
+        "escape_pairs" => run(
+            rounds,
+            6720,
+            6720,
+            6720,
+            4294967295,
+            false,
+            Some(documents),
+            escape_pairs,
+            |s| s as u8,
+        ),
+        "string_spans" => run(
+            rounds,
+            6720,
+            6720,
+            6720,
+            4294967295,
+            false,
+            Some(documents),
+            string_spans,
+            |s| s as u8,
+        ),
+        "token_starts" => run(
+            rounds,
+            6720,
+            6720,
+            6720,
+            4294967295,
+            false,
+            Some(documents),
+            token_starts,
+            |s| s as u8,
+        ),
+        "remove_spaces" => run(
+            rounds,
+            6720,
+            6720,
+            6720,
+            4294967295,
+            false,
+            Some(documents),
+            remove_spaces,
+            |s| s as u8,
+        ),
+        "structural_offsets" => run(
+            rounds,
+            6720,
+            6720,
+            6721,
+            4294967295,
+            false,
+            Some(documents),
+            structural_offsets,
+            |s| s as u8,
+        ),
+        "strip_annotations" => run(
+            rounds,
+            5120,
+            5120,
+            5120,
+            4294967295,
+            false,
+            Some(comments),
+            strip_annotations,
+            |s| s as u8,
+        ),
+        "valid_encoding" => run(
+            rounds,
+            1920,
+            1920,
+            1,
+            4294967295,
+            false,
+            Some(multilingual),
+            valid_encoding,
+            |s| s as u8,
+        ),
+        "encoding_pairs" => run(
+            rounds,
+            4093,
+            4094,
+            4093,
+            4294967295,
+            false,
+            None,
+            encoding_pairs,
+            |s| s as u8,
+        ),
+        "encoding_lengths" => run(
+            rounds,
+            4093,
+            8188,
+            4093,
+            4294967295,
+            false,
+            None,
+            encoding_lengths,
+            |s| s as u8,
+        ),
+        "unfinished_sequence" => run(
+            rounds,
+            251,
+            16064,
+            251,
+            4294967295,
+            false,
+            None,
+            unfinished_sequence,
+            |s| s as u8,
+        ),
+        "decimal_four" => run(
+            rounds,
+            1023,
+            4092,
+            1023,
+            4294967295,
+            false,
+            Some(digits_four),
+            decimal_four,
+            |s| s as u8,
+        ),
+        "digits_only_four" => run(
+            rounds,
+            1023,
+            4092,
+            1023,
+            4294967295,
+            false,
+            Some(almost_four),
+            digits_only_four,
+            |s| s as u8,
+        ),
+        "decimal_eight" => run(
+            rounds,
+            1023,
+            8184,
+            1023,
+            4294967295,
+            false,
+            Some(digits_eight),
+            decimal_eight,
+            |s| s as u8,
+        ),
+        "digits_only_eight" => run(
+            rounds,
+            1023,
+            8184,
+            1023,
+            4294967295,
+            false,
+            Some(almost_eight),
+            digits_only_eight,
+            |s| s as u8,
+        ),
+        "non_digit_bits" => run(
+            rounds,
+            1023,
+            8184,
+            1023,
+            4294967295,
+            false,
+            Some(almost_eight),
+            non_digit_bits,
+            |s| s as u8,
+        ),
+        "copy_and_mark" => run(
+            rounds,
+            251,
+            8032,
+            10040,
+            4294967295,
+            false,
+            None,
+            copy_and_mark,
+            |s| s as u8,
+        ),
+        "unescape_short" => run(
+            rounds,
+            3840,
+            3840,
+            3840,
+            4294967295,
+            false,
+            Some(escaped_text),
+            unescape_short,
+            |s| s as u8,
+        ),
+        "encode_scalar" => run(
+            rounds,
+            160,
+            960,
+            480,
+            4294967295,
+            false,
+            Some(encode_scalar_text),
+            encode_scalar,
+            |s| s as u8,
+        ),
+        "encode_surrogate" => run(
+            rounds,
+            160,
+            960,
+            480,
+            4294967295,
+            false,
+            Some(encode_surrogate_text),
+            encode_surrogate,
+            |s| s as u8,
+        ),
+        "literal_tape" => run(
+            rounds,
+            4093,
+            20466,
+            4097,
+            4294967295,
+            false,
+            Some(literal_array),
+            literal_tape,
+            |s| s as u8,
+        ),
+        "erode_row" => run(
+            rounds,
+            4093,
+            4097,
+            4093,
+            4294967295,
+            false,
+            None,
+            erode_row,
+            |s| s as u8,
+        ),
+        "erode_column" => run(
+            rounds,
+            4093,
+            20485,
+            4093,
+            4294967295,
+            false,
+            None,
+            erode_column,
+            |s| s as u8,
+        ),
+        "erode_cross" => run(
+            rounds,
+            4093,
+            12291,
+            4093,
+            4294967295,
+            false,
+            None,
+            erode_cross,
+            |s| s as u8,
+        ),
+        "dilate_row" => run(
+            rounds,
+            4093,
+            4097,
+            4093,
+            4294967295,
+            false,
+            None,
+            dilate_row,
+            |s| s as u8,
+        ),
+        "dilate_column" => run(
+            rounds,
+            4093,
+            20485,
+            4093,
+            4294967295,
+            false,
+            None,
+            dilate_column,
+            |s| s as u8,
+        ),
+        "dilate_cross" => run(
+            rounds,
+            4093,
+            12291,
+            4093,
+            4294967295,
+            false,
+            None,
+            dilate_cross,
+            |s| s as u8,
+        ),
+        "box_3" => run(
+            rounds,
+            4093,
+            12291,
+            4093,
+            4294967295,
+            false,
+            None,
+            box_3,
+            |s| s as u8,
+        ),
+        "row_sum_3" => run(
+            rounds,
+            4093,
+            4097,
+            4093,
+            4294967295,
+            false,
+            None,
+            row_sum_3,
+            |s| s as u8,
+        ),
+        "row_square_3" => run(
+            rounds,
+            4093,
+            4097,
+            4093,
+            4294967295,
+            false,
+            None,
+            row_square_3,
+            |s| s as u8,
+        ),
+        "column_sum_3" => run(
+            rounds,
+            4093,
+            12291,
+            4093,
+            4294967295,
+            false,
+            None,
+            column_sum_3,
+            |s| s as u8,
+        ),
+        "box_5" => run(
+            rounds,
+            4093,
+            20485,
+            4093,
+            4294967295,
+            false,
+            None,
+            box_5,
+            |s| s as u8,
+        ),
+        "row_sum_5" => run(
+            rounds,
+            4093,
+            4097,
+            4093,
+            4294967295,
+            false,
+            None,
+            row_sum_5,
+            |s| s as u8,
+        ),
+        "row_square_5" => run(
+            rounds,
+            4093,
+            4097,
+            4093,
+            4294967295,
+            false,
+            None,
+            row_square_5,
+            |s| s as u8,
+        ),
+        "column_sum_5" => run(
+            rounds,
+            4093,
+            20485,
+            4093,
+            4294967295,
+            false,
+            None,
+            column_sum_5,
+            |s| s as u8,
+        ),
+        "rolling_sum" => run(
+            rounds,
+            4093,
+            4108,
+            4093,
+            4294967295,
+            false,
+            None,
+            rolling_sum,
+            |s| s as u8,
+        ),
+        "rolling_squares" => run(
+            rounds,
+            4093,
+            4108,
+            4093,
+            4294967295,
+            false,
+            None,
+            rolling_squares,
+            |s| s as u8,
+        ),
+        "integral_gray" => run(
+            rounds,
+            4093,
+            12279,
+            4093,
+            4294967295,
+            false,
+            Some(integral_inputs),
+            integral_gray,
+            |s| s as u32,
+        ),
+        "integral_moments" => run(
+            rounds,
+            4093,
+            12279,
+            8186,
+            4294967295,
+            false,
+            Some(integral_inputs),
+            integral_moments,
+            |s| s as u32,
+        ),
+        "median_3" => run(
+            rounds,
+            509,
+            1539,
+            509,
+            4294967295,
+            false,
+            None,
+            median_3,
+            |s| s as u8,
+        ),
+        "median_5" => run(
+            rounds,
+            509,
+            2565,
+            509,
+            4294967295,
+            false,
+            None,
+            median_5,
+            |s| s as u8,
         ),
         _ => std::process::exit(2),
     };
