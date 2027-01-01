@@ -2631,8 +2631,114 @@ fn save_pending(mut w: WideLoop, mut half: Option[(u64, machine.Sum, u64)]) {
     }
 }
 
+fn wide_column(
+    p: machine.Plan,
+    w: WideLoop,
+    columns: Map[u64, (u64, u64, u64)],
+    h: u64,
+) -> Option[(u64, u64, u64, u64)] {
+    let OpHalf(machine.PackPickI8, None, src, _) = w.halves[h] else {
+        return None
+    }
+    let (
+        at,
+        WideRun(machine.Pack(op: machine.PackPickI8, right: mask, ..)),
+    ) = w.events[w.born[h]] else {
+        return None
+    }
+    if at.op == 0 {
+        return None
+    }
+    let machine.Expect(loc: machine.Reg(r), name: name) = p.blocks[at.block].ops[at.op - 1] else {
+        return None
+    }
+    if r != mask {
+        return None
+    }
+    let (row, column, size) = ir.map_get(columns, name)?
+    Some((src, row, column, size))
+}
+
+fn wide_transpose(
+    p: machine.Plan,
+    mut w: WideLoop,
+    columns: Map[u64, (u64, u64, u64)],
+    op: machine.PackOp,
+    x: u64,
+    y: u64,
+    e: u64,
+) -> Option[u64] {
+    if op != machine.PackOr || y == NO_YMM || map.is_empty(columns) {
+        return None
+    }
+    let OpHalf(machine.PackOr, None, pair, c) = w.halves[x] else {
+        return None
+    }
+    let OpHalf(machine.PackOr, None, a, b) = w.halves[pair] else {
+        return None
+    }
+    let mut src: Inline[u64, 4] = [NO_YMM; 4]
+    let mut row = 4u64
+    let mut width = 0u64
+    for t in [a, b, c, y] {
+        let (v, r, col, size) = wide_column(p, w, columns, t)?
+        if width != 0 && (r != row || size != width) || src[col] != NO_YMM {
+            return None
+        }
+        src[col] = v
+        row = r
+        width = size
+    }
+    let half = if row < 2 {
+        machine.PackLowLow
+    } else {
+        machine.PackHighHigh
+    }
+    let join = if row & 1 == 0 {
+        machine.PackLowLow
+    } else {
+        machine.PackHighHigh
+    }
+    let pair_op = if width < 4 {
+        half
+    } else if row < 2 {
+        machine.PackLowI32
+    } else {
+        machine.PackHighI32
+    }
+    let count = if width < 4 {
+        Some(width * 8)
+    } else {
+        None
+    }
+    let left = wide_half(mut w, OpHalf(pair_op, count, src[0], src[1]), e)
+    let right = wide_half(mut w, OpHalf(pair_op, count, src[2], src[3]), e)
+    if width == 4 {
+        return Some(wide_half(mut w, OpHalf(join, None, left, right), e))
+    }
+    let l = wide_half(mut w, OpHalf(join, None, left, left), e)
+    let r = wide_half(mut w, OpHalf(join, None, right, right), e)
+    let last = if width == 2 {
+        machine.PackLowI32
+    } else {
+        machine.PackLowLow
+    }
+    let n: Option[u64] = if width == 2 {
+        None
+    } else {
+        Some(16)
+    }
+    Some(wide_half(mut w, OpHalf(last, n, l, r), e))
+}
+
 // Follow every half around the loop once. `private` holds the slots nothing else reads.
-fn wide_flow(mut w: WideLoop, private: Map[u64, bool], ones: u64) -> Option[()] {
+fn wide_flow(
+    p: machine.Plan,
+    mut w: WideLoop,
+    private: Map[u64, bool],
+    ones: u64,
+    columns: Map[u64, (u64, u64, u64)],
+) -> Option[()] {
     let mut regs: List[u64] = []
     for r in 0u8 .. 16 {
         list.push(mut regs, wide_half(mut w, HeadReg(r), 0))
@@ -2920,6 +3026,8 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool], ones: u64) -> Option[()] 
                 }
                 if op == machine.PackOr && x == y {
                     x
+                } else if let Some(h) = wide_transpose(p, mut w, columns, op, x, y, e) {
+                    h
                 } else if let Some(h) = wide_order(w, op, x) && n == None && x == y {
                     wide_half(mut w, h, e)
                 } else if let Some(h) = wide_choice(w, op, x, y, ones) {
@@ -7234,6 +7342,7 @@ fn wide_plan(
     take w: WideLoop,
     reach: u64,
     ins: List[u64],
+    columns: Map[u64, (u64, u64, u64)],
 ) -> Result[Option[WideLoop], EncodeFault] {
     let mut slots: List[u64] = []
     let ops = wide_ops(w)
@@ -7284,7 +7393,7 @@ fn wide_plan(
         let mut trial = clone(w)
         wide_hold(mut trial, rows, sink)
         trial.spilt = clone(spilt)
-        let crowded = if wide_flow(mut trial, private, ones) == None {
+        let crowded = if wide_flow(p, mut trial, private, ones, columns) == None {
             None
         } else {
             match wide_solve(take trial, lives) {
@@ -7486,7 +7595,7 @@ fn wide_loops(
                 wide_prune(p, mut w, ins)
                 wide_counter(mut w, ins)
                 wide_bottom(mut w)
-                if let Some(take done) = wide_plan(p, take w, reach, ins)? {
+                if let Some(take done) = wide_plan(p, take w, reach, ins, scratch.columns)? {
                     let mut apart: List[WideLoop] = []
                     for take inner in replace(mut out, []) {
                         if !list.contains(done.blocks, inner.entry) {
