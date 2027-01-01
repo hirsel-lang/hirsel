@@ -667,9 +667,21 @@ fn clear_after(p: machine.Plan, ops: List[machine.Op], k: u64, high: u64, clear:
     if silent(o) {
         return clear
     }
+    if let machine.SetBit(..) = o && high & 1 == 0 {
+        return clear
+    }
     let kept = clear & ~reg_effect(p, ops, k).1
     let (d, holds) = if let Some((d, s)) = word_move(ops, k) {
         (d, clear & reg_bit(s) != 0)
+    } else if let machine.Extend(dst: d, src: r, width: 1, signed: false) = o
+        && high == ~1u64 && d < 16 && r < 16 {
+        let mut bit = clear & reg_bit(r) != 0
+        if let Some(at) = preceding_op(ops, k) && !bit {
+            if let machine.SetBit(dst: to, ..) = ops[at] && to == r {
+                bit = true
+            }
+        }
+        (d, bit)
     } else if let machine.Arith(op: op, dst: d, src: s) = o && d < 16 && s < 16 {
         let (x, y) = (clear & reg_bit(d) != 0, clear & reg_bit(s) != 0)
         (
@@ -2413,7 +2425,13 @@ fn chain_question(ops: List[machine.Op], j: u64, limit: u64) -> Option[machine.C
         return None
     }
     if !copied && !opens_chain(ops[j]) {
-        return None
+        let machine.LoadAt(dst: r, ..) = ops[j] else {
+            return None
+        }
+        let next = past(ops, j + 1)
+        if r >= 16 || next >= limit || !opens_chain(ops[next]) && !asks_zero(ops[next]) {
+            return None
+        }
     }
     let mut at = j
     for _ in 0u64 .. 12 {
@@ -2583,6 +2601,32 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
     }
 }
 
+fn load_limb_input(mut steps: List[ChainStep], k: u64, need: u64) {
+    let Limb(sub: sub, from: from, dst: d, x: x, y: y) = steps[k] else {
+        return
+    }
+    if k == 0 || (operand_bit(x) | operand_bit(y)) & reg_bit(d) != 0 {
+        return
+    }
+    let mut at = k - 1
+    let mut keep = need
+    if let Raise(src: s, ..) = steps[at] {
+        if at == 0 || s == d {
+            return
+        }
+        keep = keep | reg_bit(s)
+        at -= 1
+    }
+    let Fetch(dst: r, at: sum, width: width, signed: signed) = steps[at] else {
+        return
+    }
+    if keep & reg_bit(r) != 0 || x != InRegister(r) && (sub || y != InRegister(r)) {
+        return
+    }
+    steps[at] = Fetch(dst: d, at: sum, width: width, signed: signed)
+    steps[k] = Limb(sub: sub, from: from, dst: d, x: renamed(x, r, d), y: renamed(y, r, d))
+}
+
 // Negate a word read again later in a copy, and save a subtraction's right operand when it
 // shares the limb's destination register.
 fn settle_raises(mut steps: List[ChainStep], live: u64) -> bool {
@@ -2591,6 +2635,7 @@ fn settle_raises(mut steps: List[ChainStep], live: u64) -> bool {
     let mut k = list.len(steps)
     while k > 0 {
         k -= 1
+        load_limb_input(mut steps, k, need)
         let orig = steps[k]
         if let Raise(src: s, ..) = orig {
             let mut step = orig
@@ -3097,13 +3142,28 @@ fn put_operand(mut a: Asm, at: At, dst: u8, src: Operand) -> Result[(), EncodeFa
     }
 }
 
+fn returns_flag(steps: List[ChainStep], i: u64, d: u8) -> bool {
+    if i + 2 < list.len(steps) {
+        if let Limb(dst: to, ..) = steps[i + 1] && to != d {
+            if let Flag(dst: r) = steps[i + 2] {
+                return r == d
+            }
+        }
+    }
+    false
+}
+
 fn emit_chain(
     mut a: Asm,
     p: machine.Plan,
     at: At,
     steps: List[ChainStep],
+    mut clear_bits: List[u64],
 ) -> Result[(), EncodeFault] {
-    for s in view steps {
+    let mut written = 0u64
+    let mut cleared: Option[u64] = None
+    for i in 0u64 .. list.len(steps) {
+        let s = steps[i]
         match s {
             Put(dst: d, src: x) => put_operand(mut a, at, d, x)?,
             Keep(slot: slot, src: r) => frame_op(mut a, at, 0x89, r, slot)?,
@@ -3114,7 +3174,9 @@ fn emit_chain(
             Alone(op: o, ..) => op(mut a, p, at, o)?,
             Flag(dst: d) => {
                 set_bit(mut a, machine.Below, d)?
-                low_op(mut a, [0x0F, 0xB6], d, d, false, true)?
+                if cleared != Some(i) {
+                    low_op(mut a, [0x0F, 0xB6], d, d, false, true)?
+                }
             }
             Ask(x: InRegister(l), y: y) => operand_op(mut a, at, 0x3B, 7, l, y)?,
             Ask(x: InFrame(slot), y: InRegister(r)) => frame_op(mut a, at, 0x39, r, slot)?,
@@ -3123,7 +3185,15 @@ fn emit_chain(
             }
             Raise(src: r, by: d) => {
                 put_operand(mut a, at, d, InRegister(r))?
-                low_op(mut a, [0xF7], 3, d, true, false)?
+                if written & reg_bit(r) == 0
+                    && returns_flag(steps, i, d)
+                    && clear_before(p, mut clear_bits, at.block, at.op, r, ~1u64) {
+                    low_op(mut a, [0xD1], 5, d, true, false)?
+                    cleared = Some(i + 2)
+                } else {
+                    low_op(mut a, [0xF7], 3, d, true, false)?
+                }
+                written = written | reg_bit(d)
             }
             Limb(sub: sub, from: from, dst: d, x: x, y: y) => {
                 let Some((l, r)) = limb_sides(sub, d, x, y) else {
@@ -3143,6 +3213,7 @@ fn emit_chain(
                 operand_op(mut a, at, opcode, group, d, r)?
             }
         }
+        written = written | step_effect(s).1
     }
     Ok(())
 }
