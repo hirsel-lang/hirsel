@@ -576,9 +576,6 @@ fn straight_fit(
         return None
     }
     p.count = count
-    if !straight_worthwhile(p) {
-        return None
-    }
     for src in p.tree.reads {
         if src.base == dst.base
             && src.width == dst.width
@@ -958,7 +955,10 @@ fn straight_round(
 
 fn straight_vectors(mut w: ir.Body, mut g: Front, p: StraightGroup) {
     let width = p.out.width
-    for i in 0u64 .. p.count * width / 16 {
+    let base = straight_base(mut w, mut g, p.out)
+    let mut pending = LanePair(lo: value_of(0), hi: value_of(0))
+    let packets = p.count * width / 16
+    for i in 0u64 .. packets {
         let mut data: List[LanePair] = []
         for op in p.tree.ops {
             let pair = match op {
@@ -1020,8 +1020,15 @@ fn straight_vectors(mut w: ir.Body, mut g: Front, p: StraightGroup) {
             }
             list.push(mut data, pair)
         }
-        let base = straight_base(mut w, mut g, p.out)
-        lane_memory(mut w, mut g, base, ir.narrow(16 * i), data[list.len(data) - 1], true)
+        let value = data[list.len(data) - 1]
+        if i % 2 == 0 && i + 1 < packets {
+            pending = value
+        } else {
+            if i % 2 != 0 {
+                lane_memory(mut w, mut g, base, ir.narrow(16 * (i - 1)), pending, true)
+            }
+            lane_memory(mut w, mut g, base, ir.narrow(16 * i), value, true)
+        }
     }
 }
 
@@ -1128,6 +1135,209 @@ fn straight_check(
         fixed_apart(mut w, mut g, dst, size, base, n, mut safe)
     }
     safe
+}
+
+fn straight_scaled(b: ir.Body, def: List[u64], x: u64, scale: u64) -> Option[u64] {
+    if scale == 1 {
+        return Some(x)
+    }
+    if scale == 2 {
+        if let Some(sum) = word_binary(b, def, value_of(x), ir.Add) && sum.left == sum.right {
+            return Some(ir.value_name(sum.left))
+        }
+    }
+    let product = word_binary(b, def, value_of(x), ir.Mul)?
+    if word_const(b, def, product.right) == Some(scale) {
+        return Some(ir.value_name(product.left))
+    }
+    if word_const(b, def, product.left) == Some(scale) {
+        return Some(ir.value_name(product.right))
+    }
+    None
+}
+
+fn straight_stream(
+    b: ir.Body,
+    def: List[u64],
+    u: Turned,
+    a: StraightAccess,
+    axis: BlockAxis,
+    count: u64,
+) -> Option[u64] {
+    let plus = word_binary(b, def, value_of(a.base), ir.Add)?
+    for (ptr, offset) in [(plus.left, plus.right), (plus.right, plus.left)] {
+        if made_in(u, ir.value_name(ptr)) {
+            continue
+        }
+        let v = ir.value_name(offset)
+        if let Some(i) = straight_scaled(b, def, v, a.width)
+            && straight_scaled(b, def, i, count) == Some(axis.count) {
+            return Some(ir.value_name(ptr))
+        }
+        if straight_scaled(b, def, v, count * a.width) == Some(axis.count) {
+            return Some(ir.value_name(ptr))
+        }
+    }
+    None
+}
+
+fn straight_limits(
+    b: ir.Body,
+    f: StraightFacts,
+    q: Turning,
+    u: Turned,
+    axis: BlockAxis,
+    p: StraightGroup,
+) -> Option[List[u64]] {
+    let mut limits: List[u64] = []
+    let mut stores = 0u64
+    for t in q.blocks {
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            if !straight_pure(b, k) {
+                return None
+            }
+            if let ir.Store(..) = b.insts[k] {
+                if t == q.head {
+                    return None
+                }
+                stores += 1
+            }
+        }
+        if t == q.head {
+            continue
+        }
+        match b.blocks[t].term {
+            ir.Jump(..) => {}
+            ir.Branch(yes: yes, ..) => {
+                let (x, y) = straight_test(b, f, t)?
+                if !q.inside[lane_target(b, yes)] || made_in(u, y) {
+                    return None
+                }
+                let mut index = x
+                if let Some(sum) = word_binary(b, f.def, value_of(x), ir.Add)
+                    && word_const(b, f.def, sum.right) != None {
+                    if word_const(b, f.def, sum.right)? >= p.count {
+                        return None
+                    }
+                    index = ir.value_name(sum.left)
+                }
+                if straight_scaled(b, f.def, index, p.count) != Some(axis.count) {
+                    return None
+                }
+                if !list.contains(limits, y) {
+                    list.push(mut limits, y)
+                }
+            }
+            ir.Return(..) | ir.Propagate | ir.Unreachable | ir.Raise(..) | ir.Switch(..) => {
+                return None
+            }
+        }
+    }
+    if stores != p.count {
+        return None
+    }
+    Some(take limits)
+}
+
+fn straight_batch(
+    b: ir.Body,
+    flow: PrFlow,
+    s: Sums,
+    f: StraightFacts,
+    q: Turning,
+    group: StraightGroup,
+    mut w: ir.Body,
+) -> Option[bool] {
+    if !q.inside[group.head]
+        || !q.inside[group.tail]
+        || b.blocks[q.head].params.len != 1
+        || !list.is_empty(group.headers)
+        || group.count & (group.count - 1) != 0 {
+        return None
+    }
+    let mut u = empty_turn()
+    scan_turn(b, q, None, mut u)
+    let axis = block_axis(b, flow, s, q, u)?
+    if made_in(u, axis.limit) {
+        return None
+    }
+    let limits = straight_limits(b, f, q, u, axis, group)?
+    let mut p = clone(group)
+    p.out.base = straight_stream(b, f.def, u, group.out, axis, group.count)?
+    for j in 0u64 .. list.len(group.tree.reads) {
+        let a = group.tree.reads[j]
+        p.tree.reads[j].base = straight_stream(b, f.def, u, a, axis, group.count)?
+    }
+    let width = p.out.width
+    let batch = order.max(1u64, 64 / (width * group.count))
+    p.count *= batch
+    let entry = list.len(w.blocks)
+    let mut g = fresh_front(b, q)
+    let start = fresh_value(mut w)
+    g.params = [start]
+    g.opening = pk_pool(mut w, g.params)
+    let size = front_constant(mut w, mut g, batch)
+    let stride = front_constant(mut w, mut g, group.count)
+    let length = front_word(mut w, mut g, ir.Mul, axis.limit, stride)
+    let most = front_constant(mut w, mut g, int.U64_MAX / (group.count * width))
+    let mut safe = PR_NONE
+    front_less(mut w, mut g, size, axis.limit, mut safe)
+    front_less(mut w, mut g, axis.limit, most, mut safe)
+    for limit in limits {
+        front_less(mut w, mut g, length, limit, mut safe)
+    }
+    let dst = straight_base(mut w, mut g, p.out)
+    let span = front_constant(mut w, mut g, width * p.count)
+    for src in p.tree.reads {
+        let base = straight_base(mut w, mut g, src)
+        if width == src.width {
+            if dst != base {
+                let delta = front_word(mut w, mut g, ir.Sub, dst, base)
+                front_less(mut w, mut g, span, delta, mut safe)
+            }
+        } else {
+            let a = front_constant(mut w, mut g, width)
+            let d = front_constant(mut w, mut g, src.width)
+            let written = front_word(mut w, mut g, ir.Mul, length, a)
+            let read = front_word(mut w, mut g, ir.Mul, length, d)
+            let forward = front_word(mut w, mut g, ir.Sub, dst, base)
+            let backward = front_word(mut w, mut g, ir.Sub, base, dst)
+            front_less(mut w, mut g, read, forward, mut safe)
+            front_less(mut w, mut g, written, backward, mut safe)
+        }
+    }
+    front_test(mut w, mut g, safe)
+    let stop = front_word(mut w, mut g, ir.Sub, axis.limit, size)
+    let body = list.len(w.blocks) + 1
+    let begin = fresh_edge(mut w, body, [start])
+    close_block(mut w, mut g, ir.Jump(begin))
+    let index = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [index])
+    let count = ir.value_name(index)
+    let at = front_word(mut w, mut g, ir.Mul, count, stride)
+    let element = front_constant(mut w, mut g, width)
+    let offset = front_word(mut w, mut g, ir.Mul, at, element)
+    p.out.base = front_word(mut w, mut g, ir.Add, p.out.base, offset)
+    for j in 0u64 .. list.len(p.tree.reads) {
+        let a = p.tree.reads[j]
+        let delta = if a.width == width {
+            offset
+        } else {
+            let k = front_constant(mut w, mut g, a.width)
+            front_word(mut w, mut g, ir.Mul, at, k)
+        }
+        p.tree.reads[j].base = front_word(mut w, mut g, ir.Add, a.base, delta)
+    }
+    straight_vectors(mut w, mut g, p)
+    let next = front_word(mut w, mut g, ir.Add, count, size)
+    let mut more = PR_NONE
+    front_less(mut w, mut g, next, stop, mut more)
+    let repeat = fresh_edge(mut w, body, [value_of(next)])
+    let tail = fresh_edge(mut w, q.head, [value_of(next)])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: repeat, no: tail))
+    w.edges[q.into[0]].target = ir.BlockId(id: ir.narrow(entry))
+    Some(true)
 }
 
 fn straight_emit(b: ir.Body, def: List[u64], mut w: ir.Body, p: StraightGroup) {
@@ -1367,8 +1577,24 @@ fn straight_groups(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         return None
     }
     let mut w = ir.dup(b)
-    for p in groups {
-        straight_emit(b, facts.def, mut w, p)
+    if let Some(flow) = view known.flow && !list.is_empty(groups) {
+        let s = unroll_sums(b, flow)
+        let loops = turning_loops(b, flow, s, true, false)
+        for p in groups {
+            let mut batched = false
+            for q in loops {
+                if straight_batch(b, flow, s, facts, q, p, mut w) != None {
+                    batched = true
+                    break
+                }
+            }
+            if !batched && straight_worthwhile(p) {
+                straight_emit(b, facts.def, mut w, p)
+            }
+        }
+        if list.len(b.blocks) == list.len(w.blocks) && list.is_empty(calls) {
+            return None
+        }
     }
     if !list.is_empty(calls) {
         let entry = Turning(head: 0, blocks: [], inside: [], into: [], back: [])
