@@ -63,6 +63,13 @@ fn once<'a>(enc: &'static Encoding, raw: &'a [u8]) -> Option<Cow<'a, str>> {
     actual.decode_without_bom_handling_and_without_replacement(&raw[skip..])
 }
 
+fn utf8_view(raw: &[u8]) -> Option<&str> {
+    match once(UTF_8, raw)? {
+        Cow::Borrowed(text) => Some(text),
+        Cow::Owned(_) => None,
+    }
+}
+
 fn stream(enc: &'static Encoding, raw: &[u8], cuts: &[usize], out: &mut String) -> bool {
     out.clear();
     let mut decoder = enc.new_decoder_with_bom_removal();
@@ -204,6 +211,9 @@ fn negatives(rng: &mut SplitMix64) {
             assert_eq!(decoded.unwrap(), out);
         } else {
             assert!(decoded.is_none() && !valid, "accepted negative {i}");
+            if enc == UTF_8 {
+                assert!(utf8_view(&raw).is_none());
+            }
         }
         all.extend(raw);
     }
@@ -224,6 +234,10 @@ fn oracle() {
                 let enc = encoding(name);
                 assert_eq!(Encoding::for_bom(&raw), (bom > 0).then_some((enc, bom)));
                 assert_eq!(once(enc, &raw).unwrap(), plain);
+                if enc == UTF_8 {
+                    assert_eq!(utf8_view(&raw).unwrap(), plain);
+                    assert_eq!(once(enc, &raw).unwrap().into_owned(), plain);
+                }
                 assert!(stream(enc, &raw, &cuts, &mut out));
                 assert_eq!(out, plain);
             }
@@ -283,8 +297,11 @@ fn main() {
     let streaming = match mode {
         "stream" => true,
         "once" => false,
+        "view" | "owned" if enc == UTF_8 => false,
         _ => panic!("unknown operation"),
     };
+    let borrowed = mode == "view";
+    let owned = mode == "owned";
     let dir = args.get(3).map(|sample| root.join(sample));
     perf_ctl(dir.as_deref(), b"enable\n");
     let start = Instant::now();
@@ -293,6 +310,11 @@ fn main() {
             if streaming {
                 assert!(stream(enc, doc, &cuts, &mut out));
                 guard += observe(&out);
+            } else if borrowed {
+                guard += observe(utf8_view(doc).unwrap());
+            } else if owned {
+                let text = std::hint::black_box(once(enc, doc).unwrap().into_owned());
+                guard += observe(&text);
             } else {
                 guard += observe(&once(enc, doc).unwrap());
             }

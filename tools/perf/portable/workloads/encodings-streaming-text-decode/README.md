@@ -64,6 +64,15 @@ The full comparison, SHA-256, file I/O, startup and profiling are outside the
 timed interval. The portable runner checks the operation, pass count, input
 bytes and accumulated guard across engines.
 
+The historical `utf8-once` row compares an owned Hirsel string with a
+borrowed Rust `Cow`. Two controls use the same documents and BOM detection.
+In `utf8-view`, Hirsel calls `string.view_utf8` and Rust requires a borrowed
+result. In `utf8-owned`, Hirsel calls the same one-shot decoder and Rust
+materializes the string with `into_owned`. The peer passes that result
+through `black_box` so the copy stays in the timed loop. Setup verifies all
+128 UTF-8 documents byte for byte and rejects 96 malformed UTF-8 inputs.
+Report these controls separately from the historical row.
+
 ## Admission run
 
 [Raw samples](measurements.tsv) were collected on an Intel Core i9-13900,
