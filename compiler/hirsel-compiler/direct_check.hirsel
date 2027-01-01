@@ -35,6 +35,7 @@ type Group {
     identity_product: bool,
     released: Option[u64],
     counted: bool,
+    operands_checked: bool,
     expects: List[u64],
     defines: List[u64],
     uses: List[u64],
@@ -51,6 +52,7 @@ fn new_group() -> Group {
         identity_product: false,
         released: None,
         counted: false,
+        operands_checked: false,
         expects: [],
         defines: [],
         uses: [],
@@ -67,6 +69,7 @@ fn reset_group(mut g: Group, next: u64) {
     g.identity_product = false
     g.released = None
     g.counted = false
+    g.operands_checked = false
     list.clear(mut g.expects)
     list.clear(mut g.defines)
     list.clear(mut g.uses)
@@ -105,6 +108,8 @@ type Scratch {
     out_live: List[u64],
     copies: Copies,
     named: List[bool],
+    // A block that has completed a full visit in this plan.
+    checked: List[bool],
     group: Group
 }
 
@@ -144,6 +149,7 @@ pkg fn plan_scratch() -> PlanScratch {
             out_live: [],
             copies: new_copies(),
             named: [],
+            checked: [],
             group: new_group(),
         ),
     )
@@ -824,26 +830,31 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
     if !g.open {
         return Ok(())
     }
-    list.clear(mut g.uses)
-    list.clear(mut g.defs)
-    if g.term {
-        match b.blocks[t].term {
-            ir.Branch(condition: x, ..) => if !tests_flags(b, t, g.expects) {
-                list.push(mut g.uses, ir.value_name(x))
-            },
-            ir.Switch(value: x, ..) => list.push(mut g.uses, ir.value_name(x)),
-            ir.Return(..) => ir.terminator_uses(b, t, mut g.uses),
-            ir.Raise(..) => ir.terminator_uses(b, t, mut g.uses),
-            ir.Jump(..) | ir.Propagate | ir.Unreachable => {}
+    // Origin, Expect, Define and Term in the immutable plan fix both
+    // multisets, including repeated operands and comparisons left in flags.
+    // The failure and release checks below also depend on register contents.
+    if !g.operands_checked {
+        list.clear(mut g.uses)
+        list.clear(mut g.defs)
+        if g.term {
+            match b.blocks[t].term {
+                ir.Branch(condition: x, ..) => if !tests_flags(b, t, g.expects) {
+                    list.push(mut g.uses, ir.value_name(x))
+                },
+                ir.Switch(value: x, ..) => list.push(mut g.uses, ir.value_name(x)),
+                ir.Return(..) => ir.terminator_uses(b, t, mut g.uses),
+                ir.Raise(..) => ir.terminator_uses(b, t, mut g.uses),
+                ir.Jump(..) | ir.Propagate | ir.Unreachable => {}
+            }
+        } else {
+            ir.operands(b, b.insts[g.inst], mut g.uses, mut g.defs)
+            if sets_flags(b, t, g) {
+                list.clear(mut g.defs)
+            }
         }
-    } else {
-        ir.operands(b, b.insts[g.inst], mut g.uses, mut g.defs)
-        if sets_flags(b, t, g) {
-            list.clear(mut g.defs)
-        }
-        if !g.failed && !g.identity_product && fallible(b, g.inst) {
-            return Error(FailEdge(inst: g.inst))
-        }
+    }
+    if !g.term && !g.failed && !g.identity_product && fallible(b, g.inst) {
+        return Error(FailEdge(inst: g.inst))
     }
     let call = if g.term {
         None
@@ -860,7 +871,10 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
     } else if g.released != None {
         return Error(Operands(inst: g.inst))
     }
-    if !same_multiset(mut g.expects, mut g.uses) || !same_multiset(mut g.defines, mut g.defs) {
+    if !g.operands_checked
+        && (
+            !same_multiset(mut g.expects, mut g.uses) || !same_multiset(mut g.defines, mut g.defs)
+        ) {
         return Error(Operands(
             inst: if g.term {
                 UNKNOWN
@@ -910,11 +924,37 @@ fn load_entry(c: Ctx, mut sc: Scratch, i: u64) {
     }
 }
 
+// These operations may read the bank scratch registers before clobbering
+// them. Expect and Define describe machine state without using scratch.
+fn preserve_scratch_on_entry(op: machine.Op) -> bool {
+    if let machine.Expect(..)
+        | machine.Define(..)
+        | machine.Float(..)
+        | machine.FloatFlags(..)
+        | machine.CanonFloat(..)
+        | machine.Pack(..)
+        | machine.MovePack(..)
+        | machine.LoadPack(..)
+        | machine.StorePack(..)
+        | machine.LoadAt(width: 32, ..)
+        | machine.StoreAt(width: 32, ..) = op {
+        return true
+    }
+    if let machine.Move(src: machine.Reg(r), ..) = op && r >= 16 {
+        return true
+    }
+    if let machine.Move(dst: machine.Reg(r), ..) = op && r >= 16 {
+        return true
+    }
+    false
+}
+
 // Run machine block `i` from its entry state, joining into its successors.
 fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Result[(), CheckFault] {
     if !c.reached[i] {
         return Ok(())
     }
+    let checked = sc.checked[i]
     load_entry(c, mut sc, i)
     let blk = view p.blocks[i]
     let body = if let machine.Body(block: t) = blk.kind {
@@ -929,6 +969,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
             None => 0,
         },
     )
+    sc.group.operands_checked = checked
     let n = list.len(blk.ops)
     let site = match blk.kind {
         machine.Fail(inst: k) if k < list.len(b.origins) => b.origins[k].site,
@@ -971,13 +1012,21 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
         None => 0u64,
     }
     let mut defines = 0u64
+    let runtime = mode_runtime(c.mode)
     for j in 0u64 .. n {
         let last = j + 1 == n
-        // Metadata participates in group, scratch and context checks, but
-        // never writes the drop status or names an instruction register bank.
-        let metadata = match view blk.ops[j] {
+        let op = view blk.ops[j]
+        // Bank legality and symbol references depend only on this block
+        // and mode. Scratch, contents and outgoing transfers are dynamic.
+        if !checked && !legal_banks(op, c.banked, c.mode) {
+            return Error(Shape(block: i, op: j))
+        }
+        if c.banked && sc.live[0] & (3 << 16) != 0 && !preserve_scratch_on_entry(op) {
+            forget_scratch(c, mut sc, i, j)?
+        }
+        let mut terminal = false
+        match op {
             machine.Origin(inst: k) => {
-                forget_scratch(c, mut sc, i, j)?
                 let Some(t) = body else {
                     return Error(Shape(block: i, op: j))
                 }
@@ -985,14 +1034,14 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 if sc.group.term || k != sc.group.next || k >= end {
                     return Error(Operands(inst: k))
                 }
-                check_symbol(b, k, c.mode, blk.ops, j + 1)?
+                if !checked {
+                    check_symbol(b, k, c.mode, blk.ops, j + 1)?
+                }
                 sc.group.inst = k
                 sc.group.next = k + 1
                 sc.group.open = true
-                true
             }
             machine.Term => {
-                forget_scratch(c, mut sc, i, j)?
                 let Some(t) = body else {
                     return Error(Shape(block: i, op: j))
                 }
@@ -1002,15 +1051,12 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 }
                 sc.group.term = true
                 sc.group.open = true
-                true
             }
             machine.Expect(loc: at, name: name) if direct.in_range(c.wides, name) => {
                 expect_wide(c, mut sc, at, name, i, j)?
-                true
             }
             machine.Define(loc: at, name: name) if direct.in_range(c.wides, name) => {
                 define_wide(c, mut sc, at, name, i, j)?
-                true
             }
             machine.Expect(loc: at, name: name) => {
                 let Some(loc) = index(c, at) else {
@@ -1026,7 +1072,6 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                     remember(mut sc.copies, loc, name)
                 }
                 list.push(mut sc.group.expects, name)
-                true
             }
             machine.Define(loc: at, name: name) => {
                 let Some(loc) = index(c, at) else {
@@ -1049,225 +1094,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 write_live(mut sc.state, mut sc.live, loc, name)
                 remember(mut sc.copies, loc, name)
                 list.push(mut sc.group.defines, name)
-                true
             }
-            machine.Enter(..)
-                | machine.Move(..)
-                | machine.Imm(..)
-                | machine.Literal(..)
-                | machine.Status(..)
-                | machine.KeepStatus
-                | machine.Site(..)
-                | machine.TaskSite(..)
-                | machine.Lea(..)
-                | machine.Field(..)
-                | machine.Arith(..)
-                | machine.ArithImm(..)
-                | machine.BitCount(..)
-                | machine.Prefetch(..)
-                | machine.Wide(..)
-                | machine.Shift(..)
-                | machine.ShiftImm(..)
-                | machine.Float(..)
-                | machine.CanonFloat(..)
-                | machine.FloatAt(..)
-                | machine.FloatFlags(..)
-                | machine.Pack(..)
-                | machine.MovePack(..)
-                | machine.LoadPack(..)
-                | machine.StorePack(..)
-                | machine.Cmp(..)
-                | machine.CmpImm(..)
-                | machine.CmpLiteral(..)
-                | machine.TestBit(..)
-                | machine.Select(..)
-                | machine.SetBit(..)
-                | machine.Address(..)
-                | machine.LoadAt(..)
-                | machine.StoreAt(..)
-                | machine.Extend(..)
-                | machine.ArithSlot(..)
-                | machine.CmpSlot(..)
-                | machine.CmpSlotImm(..)
-                | machine.Load(..)
-                | machine.Store(..)
-                | machine.LoadNarrow(..)
-                | machine.StoreNarrow(..)
-                | machine.Charge
-                | machine.StepOut(..)
-                | machine.TaskGuard(..)
-                | machine.Call(..)
-                | machine.Count(..)
-                | machine.Invoke
-                | machine.SymbolAddress(..)
-                | machine.FrameAddress(..)
-                | machine.TaskEntry(..)
-                | machine.Test(..)
-                | machine.Branch(..)
-                | machine.Jump(..)
-                | machine.Ret
-                | machine.Trap => {
-                let op = view blk.ops[j]
-                if !legal_banks(op, c.banked, c.mode) {
-                    return Error(Shape(block: i, op: j))
-                }
-                if c.banked && sc.live[0] & (3 << 16) != 0 {
-                    match op {
-                        machine.Float(..)
-                            | machine.FloatFlags(..)
-                            | machine.CanonFloat(..)
-                            | machine.Pack(..)
-                            | machine.MovePack(..)
-                            | machine.LoadPack(..)
-                            | machine.StorePack(..)
-                            | machine.LoadAt(width: 32, ..)
-                            | machine.StoreAt(width: 32, ..) => {}
-                        machine.Move(src: machine.Reg(r), ..) if r >= 16 => {}
-                        machine.Move(dst: machine.Reg(r), ..) if r >= 16 => {}
-                        machine.Enter(..)
-                            | machine.Move(
-                                dst: machine.Reg(..) | machine.Slot(..),
-                                src: machine.Reg(..) | machine.Slot(..),
-                            )
-                            | machine.Imm(..)
-                            | machine.Literal(..)
-                            | machine.Status(..)
-                            | machine.KeepStatus
-                            | machine.Site(..)
-                            | machine.TaskSite(..)
-                            | machine.Lea(..)
-                            | machine.Field(..)
-                            | machine.Arith(..)
-                            | machine.ArithImm(..)
-                            | machine.BitCount(..)
-                            | machine.Prefetch(..)
-                            | machine.Wide(..)
-                            | machine.Shift(..)
-                            | machine.ShiftImm(..)
-                            | machine.Float(..)
-                            | machine.CanonFloat(..)
-                            | machine.FloatAt(..)
-                            | machine.FloatFlags(..)
-                            | machine.Pack(..)
-                            | machine.MovePack(..)
-                            | machine.LoadPack(..)
-                            | machine.StorePack(..)
-                            | machine.Cmp(..)
-                            | machine.CmpImm(..)
-                            | machine.CmpLiteral(..)
-                            | machine.TestBit(..)
-                            | machine.Select(..)
-                            | machine.SetBit(..)
-                            | machine.Address(..)
-                            | machine.LoadAt(..)
-                            | machine.StoreAt(..)
-                            | machine.Extend(..)
-                            | machine.ArithSlot(..)
-                            | machine.CmpSlot(..)
-                            | machine.CmpSlotImm(..)
-                            | machine.Load(..)
-                            | machine.Store(..)
-                            | machine.LoadNarrow(..)
-                            | machine.StoreNarrow(..)
-                            | machine.Charge
-                            | machine.StepOut(..)
-                            | machine.TaskGuard(..)
-                            | machine.Call(..)
-                            | machine.Count(..)
-                            | machine.Invoke
-                            | machine.SymbolAddress(..)
-                            | machine.FrameAddress(..)
-                            | machine.TaskEntry(..)
-                            | machine.Test(..)
-                            | machine.Branch(..)
-                            | machine.Jump(..)
-                            | machine.Ret
-                            | machine.Trap
-                            | machine.Origin(..)
-                            | machine.Term
-                            | machine.Expect(..)
-                            | machine.Define(..) => forget_scratch(c, mut sc, i, j)?,
-                    }
-                }
-                false
-            }
-        }
-        if metadata {
-            if last || mode_runtime(c.mode) && sc.state[int.widen(machine.R15)] != CONTEXT {
-                return Error(Shape(block: i, op: j))
-            }
-            continue
-        }
-        if drop_stub {
-            let overwrites = match view blk.ops[j] {
-                machine.Move(dst: machine.Slot(o), ..) => o == c.status,
-                machine.Status(..) => true,
-                machine.Enter(..)
-                    | machine.Move(dst: machine.Reg(..) | machine.Slot(..), src: _)
-                    | machine.Imm(..)
-                    | machine.Literal(..)
-                    | machine.Status(..)
-                    | machine.KeepStatus
-                    | machine.Site(..)
-                    | machine.TaskSite(..)
-                    | machine.Lea(..)
-                    | machine.Field(..)
-                    | machine.Arith(..)
-                    | machine.ArithImm(..)
-                    | machine.BitCount(..)
-                    | machine.Prefetch(..)
-                    | machine.Wide(..)
-                    | machine.Shift(..)
-                    | machine.ShiftImm(..)
-                    | machine.Float(..)
-                    | machine.CanonFloat(..)
-                    | machine.FloatAt(..)
-                    | machine.FloatFlags(..)
-                    | machine.Pack(..)
-                    | machine.MovePack(..)
-                    | machine.LoadPack(..)
-                    | machine.StorePack(..)
-                    | machine.Cmp(..)
-                    | machine.CmpImm(..)
-                    | machine.CmpLiteral(..)
-                    | machine.TestBit(..)
-                    | machine.Select(..)
-                    | machine.SetBit(..)
-                    | machine.Address(..)
-                    | machine.LoadAt(..)
-                    | machine.StoreAt(..)
-                    | machine.Extend(..)
-                    | machine.ArithSlot(..)
-                    | machine.CmpSlot(..)
-                    | machine.CmpSlotImm(..)
-                    | machine.Load(..)
-                    | machine.Store(..)
-                    | machine.LoadNarrow(..)
-                    | machine.StoreNarrow(..)
-                    | machine.Charge
-                    | machine.StepOut(..)
-                    | machine.TaskGuard(..)
-                    | machine.Call(..)
-                    | machine.Count(..)
-                    | machine.Invoke
-                    | machine.SymbolAddress(..)
-                    | machine.FrameAddress(..)
-                    | machine.TaskEntry(..)
-                    | machine.Test(..)
-                    | machine.Branch(..)
-                    | machine.Jump(..)
-                    | machine.Ret
-                    | machine.Trap
-                    | machine.Origin(..)
-                    | machine.Term
-                    | machine.Expect(..)
-                    | machine.Define(..) => false,
-            }
-            if overwrites && (b.task_base == 0 || !records_both(blk.ops, c.status)) {
-                return Error(Status(block: i, op: j))
-            }
-        }
-        match view blk.ops[j] {
             machine.Enter(bytes: size) => {
                 if i != 0 || j != 0 || size != p.frame || size % 16 != 0 {
                     return Error(Shape(block: i, op: j))
@@ -1283,6 +1110,13 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 )?
             }
             machine.Move(dst: d, src: x) => {
+                if let machine.Slot(
+                    off,
+                ) = d && drop_stub
+                    && off == c.status
+                    && (b.task_base == 0 || !records_both(blk.ops, c.status)) {
+                    return Error(Status(block: i, op: j))
+                }
                 if let (machine.Slot(_), machine.Slot(_)) = (d, x) {
                     return Error(Shape(block: i, op: j))
                 }
@@ -1322,6 +1156,9 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), RESULT, i, j)?
             }
             machine.Status(code: code) => {
+                if drop_stub && (b.task_base == 0 || !records_both(blk.ops, c.status)) {
+                    return Error(Status(block: i, op: j))
+                }
                 let _ = set_live(
                     c,
                     mut sc.state,
@@ -1764,12 +1601,14 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 transfer(b, p, mut c, mut sc, i, to, j)?
             }
             machine.Jump(to: to) => {
+                terminal = true
                 if !last {
                     return Error(Shape(block: i, op: j))
                 }
                 transfer(b, p, mut c, mut sc, i, to, j)?
             }
             machine.Ret => {
+                terminal = true
                 for r in mode_preserved(c.mode) {
                     if sc.state[int.widen(r)] != incoming(r) {
                         return Error(Shape(block: i, op: j))
@@ -1794,80 +1633,11 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 }
             }
             machine.Trap => {
-                if !last {
-                    return Error(Shape(block: i, op: j))
-                }
-            }
-            machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => {
-                return Error(Shape(block: i, op: j))
+                terminal = true
             }
         }
-        if mode_runtime(c.mode) && sc.state[int.widen(machine.R15)] != CONTEXT {
+        if last != terminal || runtime && sc.state[int.widen(machine.R15)] != CONTEXT {
             return Error(Shape(block: i, op: j))
-        }
-        if last {
-            match view blk.ops[j] {
-                machine.Jump(..) => {}
-                machine.Ret => {}
-                machine.Trap => {}
-                machine.Enter(..)
-                    | machine.Move(..)
-                    | machine.Imm(..)
-                    | machine.Literal(..)
-                    | machine.Status(..)
-                    | machine.KeepStatus
-                    | machine.Site(..)
-                    | machine.TaskSite(..)
-                    | machine.Lea(..)
-                    | machine.Field(..)
-                    | machine.Arith(..)
-                    | machine.ArithImm(..)
-                    | machine.BitCount(..)
-                    | machine.Prefetch(..)
-                    | machine.Wide(..)
-                    | machine.Shift(..)
-                    | machine.ShiftImm(..)
-                    | machine.Float(..)
-                    | machine.CanonFloat(..)
-                    | machine.FloatAt(..)
-                    | machine.FloatFlags(..)
-                    | machine.Pack(..)
-                    | machine.MovePack(..)
-                    | machine.LoadPack(..)
-                    | machine.StorePack(..)
-                    | machine.Cmp(..)
-                    | machine.CmpImm(..)
-                    | machine.CmpLiteral(..)
-                    | machine.TestBit(..)
-                    | machine.Select(..)
-                    | machine.SetBit(..)
-                    | machine.Address(..)
-                    | machine.LoadAt(..)
-                    | machine.StoreAt(..)
-                    | machine.Extend(..)
-                    | machine.ArithSlot(..)
-                    | machine.CmpSlot(..)
-                    | machine.CmpSlotImm(..)
-                    | machine.Load(..)
-                    | machine.Store(..)
-                    | machine.LoadNarrow(..)
-                    | machine.StoreNarrow(..)
-                    | machine.Charge
-                    | machine.StepOut(..)
-                    | machine.TaskGuard(..)
-                    | machine.Call(..)
-                    | machine.Count(..)
-                    | machine.Invoke
-                    | machine.SymbolAddress(..)
-                    | machine.FrameAddress(..)
-                    | machine.TaskEntry(..)
-                    | machine.Test(..)
-                    | machine.Branch(..)
-                    | machine.Origin(..)
-                    | machine.Term
-                    | machine.Expect(..)
-                    | machine.Define(..) => return Error(Shape(block: i, op: j)),
-            }
         }
     }
     if n == 0 {
@@ -1883,6 +1653,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
         None => {}
     }
     reset_copies(mut sc.copies)
+    sc.checked[i] = true
     Ok(())
 }
 
