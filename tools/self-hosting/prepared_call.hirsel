@@ -508,18 +508,30 @@ fn build_shell(
     ))
 }
 
-/// The executable of a compiled image, and its debug file when the target keeps one beside it.
-pub fn finish_build(
-    tools: Dir,
-    plan: compiler_flags_core.NativePlan,
-    take image: Bytes,
-) -> Result[(Bytes, Option[Bytes]), String] {
+fn output_target(plan: compiler_flags_core.NativePlan, image: Bytes) -> Result[String, String] {
     let triple = standalone.shell_triple(image)
     if triple != compiler_flags_core.native_triple(plan) {
         return Error(
             "unexpected output target \(triple), expected \(compiler_flags_core.native_triple(plan))",
         )
     }
+    Ok(take triple)
+}
+
+fn output_header(triple: String, exe: Bytes) -> Result[(), String] {
+    if !compiler_flags_core.executable_header(triple, exe) {
+        return Error("invalid \(triple) executable header")
+    }
+    Ok(())
+}
+
+/// The executable of a compiled image, and its debug file when the target keeps one beside it.
+pub fn finish_build(
+    tools: Dir,
+    plan: compiler_flags_core.NativePlan,
+    take image: Bytes,
+) -> Result[(Bytes, Option[Bytes]), String] {
+    let triple = output_target(plan, image)?
     let (take exe, take debug) = if compiler_flags_core.native_linker(plan) == "direct-darwin" {
         let (
             take linked,
@@ -530,9 +542,7 @@ pub fn finish_build(
     } else {
         (take image, None)
     }
-    if !compiler_flags_core.executable_header(triple, exe) {
-        return Error("invalid \(triple) executable header")
-    }
+    output_header(triple, exe)?
     Ok((take exe, take debug))
 }
 
@@ -907,6 +917,52 @@ pub fn retain_image(mut hot: ResidentCompiler, take image: Bytes) {
     retain_bytes(mut hot.images, take image)
 }
 
+pub type ResidentDelivery = OwnedImage(Bytes) | HeldImage(ResidentHit)
+
+fn retained_artifact(
+    hot: Option[ResidentCompiler],
+    identity: Bytes,
+    key: Bytes,
+) -> Option[(View[ResidentArtifact], View[native.VerifiedImage])] in hot {
+    let Some(held) = view hot else {
+        return None
+    }
+    emitted(held.images, identity, key)
+}
+
+pub fn resident_image(hot: ResidentCompiler, hit: ResidentHit) -> Option[View[Bytes]] in hot {
+    let verified = reopen_image(hot.images, hit)?
+    Some(native.verified_bytes(verified))
+}
+
+// Only direct links have a reusable artifact key. Both paths validate the target
+// and final header before handing the executable to the caller for staging.
+pub fn finish_resident(
+    hot: ResidentCompiler,
+    tools: Dir,
+    plan: compiler_flags_core.NativePlan,
+    take retained: Option[ResidentHit],
+    take image: Bytes,
+) -> Option[(ResidentDelivery, Option[Bytes])] {
+    if let Some(take hit) = take retained {
+        if !list.is_empty(image) || compiler_flags_core.native_linker(plan) != "direct" {
+            return None
+        }
+        let exe = resident_image(hot, hit)?
+        if list.is_empty(exe) {
+            return None
+        }
+        let triple = result.ok(output_target(plan, exe))?
+        let _ = result.ok(output_header(triple, exe))?
+        return Some((HeldImage(take hit), None))
+    }
+    if list.is_empty(image) {
+        return None
+    }
+    let (take exe, take debug) = result.ok(finish_build(tools, plan, take image))?
+    Some((OwnedImage(take exe), take debug))
+}
+
 pub fn save_build(
     mut hot: Option[ResidentCompiler],
     take flight: Option[HostFile],
@@ -1257,6 +1313,8 @@ pub fn resident_target(
     ))
 }
 
+// A retained hit returns the keys to its verified bytes instead of an owned payload.
+// The keys are local to this request, and are set only for an accepted direct build.
 pub fn resident_request(
     mut hot: ResidentCompiler,
     tools: Dir,
@@ -1269,7 +1327,7 @@ pub fn resident_request(
     plan: Option[compiler_flags_core.NativePlan],
     take request_key: Option[Bytes],
     refreshed: bool,
-) -> PackageOutcome {
+) -> (PackageOutcome, Option[ResidentHit]) {
     rotate(mut hot)
     let mut library = if standard {
         installed_library()
@@ -1280,6 +1338,7 @@ pub fn resident_request(
     check.captured_hashes(mut reads, replace(mut hashes, map.new()))
     let mut state = Some(replace(mut hot, resident_compiler()))
     let mut role = false
+    let mut delivery: Option[ResidentHit] = None
     let answer = with_capture(
         mut capture,
         (take target, take request_key),
@@ -1291,6 +1350,7 @@ pub fn resident_request(
             compile_workspace(
                 None,
                 mut role,
+                mut delivery,
                 None,
                 tools,
                 mut store,
@@ -1312,7 +1372,7 @@ pub fn resident_request(
     }
     hashes = check.take_captured_hashes(mut reads)
     hot.program.parses = take reads
-    take answer
+    (take answer, take delivery)
 }
 
 fn request_standard(
@@ -1391,10 +1451,12 @@ pub fn compile_request(
     let mut reads = check.source_reads(false)
     let mut state: Option[ResidentCompiler] = None
     let mut role = false
+    let mut delivery: Option[ResidentHit] = None
     let mut request = borrowed_capture(capture)
     compile_workspace(
         None,
         mut role,
+        mut delivery,
         take corpus,
         tools,
         mut cache,
@@ -1427,6 +1489,7 @@ pub fn discover_entry(
     let plain = check_request_key(cache, standard, member, flags, None, None, [clone(named)])
     named.claim = compiler_flags_core.Unsaid
     let mut role = false
+    let mut delivery: Option[ResidentHit] = None
     let mut library = if standard {
         installed_library()
     } else {
@@ -1438,6 +1501,7 @@ pub fn discover_entry(
     let checked = compile_workspace(
         plain,
         mut role,
+        mut delivery,
         None,
         tools,
         mut cache,
@@ -1457,6 +1521,7 @@ pub fn discover_entry(
 fn compile_workspace(
     alternate_key: Option[Bytes],
     mut role: bool,
+    mut delivery: Option[ResidentHit],
     take corpus: Option[check.MemberInput],
     tools: Dir,
     mut cache: WatchCheckCache,
@@ -1629,6 +1694,7 @@ fn compile_workspace(
                 programs,
                 i,
                 mut role,
+                mut delivery,
                 tools,
                 None,
                 packed,
@@ -1755,6 +1821,7 @@ fn compile_workspace(
             list.len(programs) - 1
         },
         mut role,
+        mut delivery,
         tools,
         dirs,
         if tests {
@@ -1847,6 +1914,7 @@ fn compile_input(
     programs: List[compiler_flags_core.AppProgram],
     program_index: u64,
     mut role: bool,
+    mut delivery: Option[ResidentHit],
     tools: Dir,
     dirs: Option[(Dir, Dir)],
     packed: Option[Dir],
@@ -1882,6 +1950,7 @@ fn compile_input(
         programs,
         program_index,
         mut role,
+        mut delivery,
         tools,
         dirs,
         packed,
@@ -1922,19 +1991,18 @@ fn compile_input(
     take outcome
 }
 
-// Completes `counts` for a build that took its whole executable from the store, and returns that
-// executable.
+// Completes the account for a whole executable, whether read or already resident.
 fn restored_whole(
     mut counts: Counts,
     plan: compiler_flags_core.NativePlan,
-    take art: prepared_run.Artifact,
+    take info: (String, Option[(u64, u64)], (u64, u64)),
     take tiers: List[build_report.Tier],
     take sections: compile_stats.Sections,
     started: u64,
     waited: Option[u64],
     hit_stages: compile_stats.ArtifactHitStages,
-) -> Bytes {
-    let (_, take digest, reach, (files, source_bytes), _, take binary) = take art
+) {
+    let (take digest, reach, (files, source_bytes)) = take info
     counts.std_prelowered = true
     counts.files = files
     counts.source_bytes = source_bytes
@@ -1949,7 +2017,6 @@ fn restored_whole(
     }
     note_lookups(mut counts, take tiers, waited)
     finish_restored(mut counts, take sections, started, waited, hit_stages)
-    take binary
 }
 
 // `kept` is the history that an earlier request left open. `snapshot` is the one history that this
@@ -1958,6 +2025,7 @@ fn compile_with(
     programs: List[compiler_flags_core.AppProgram],
     program_index: u64,
     mut role: bool,
+    mut delivery: Option[ResidentHit],
     tools: Dir,
     dirs: Option[(Dir, Dir)],
     packed: Option[Dir],
@@ -2243,10 +2311,11 @@ fn compile_with(
                         if hit_stages.active {
                             native.lap(mut hit_at, mut hit_stages.artifact_verify_ns)
                         }
-                        let binary = restored_whole(
+                        let (_, take digest, reach, read, _, take binary) = take art
+                        restored_whole(
                             mut counts,
                             plan,
-                            take art,
+                            (take digest, reach, read),
                             take tiers,
                             take sections,
                             started,
@@ -2281,19 +2350,12 @@ fn compile_with(
             if hit_stages.active {
                 hit_at = native.clock_ns()
             }
-            let mut retained = if let (Some(held), Some(want)) = (view hot, view exact) {
-                emitted(
-                    held.images,
-                    identity,
-                    want,
-                    scoped fn(image: native.VerifiedImage) -> Bytes {
-                        clone(native.verified_bytes(image))
-                    },
-                )
+            let retained = if let Some(want) = view exact {
+                option.is_some(retained_artifact(hot, identity, want))
             } else {
-                None
+                false
             }
-            if let Some(want) = view exact && write_cache && option.is_none(view retained) {
+            if let Some(want) = view exact && write_cache && !retained {
                 let mut asked = native.clock_ns()
                 let mut ns = 0u64
                 flight = compiler_flags_core.native_flight(
@@ -2309,7 +2371,7 @@ fn compile_with(
                 }
             }
             if store.shared && write_cache {
-                if let Some(want) = view exact && option.is_none(view retained) {
+                if let Some(want) = view exact && !retained {
                     prepared_run.await_publication(store, identity, want)
                 }
                 if hit_stages.active {
@@ -2327,15 +2389,15 @@ fn compile_with(
             } else if hit_stages.active {
                 native.lap(mut hit_at, mut hit_stages.flight_wait_ns)
             }
-            if leaves && option.is_none(view retained) {
+            if leaves && !retained {
                 snapshot = prepared_run.reopen_history(store, mut kept, "request", mut sections)
                 query = prepared_run.history_query(store, snapshot, mut sections)
                 history = prepared_run.query_revisions(query, identity, 0, mut sections)
             }
             if let Some(want) = view exact {
                 let kept = list.len(history)
-                let cached = if option.is_some(view retained) {
-                    replace(mut retained, None)
+                let cached = if retained {
+                    None
                 } else {
                     prepared_run.exact_artifact(
                         store,
@@ -2348,26 +2410,42 @@ fn compile_with(
                 if hit_stages.active {
                     hit_at = native.clock_ns()
                 }
-                let found = option.is_some(view cached)
-                let mut local_hit = false
-                let mut restored = match take cached {
-                    Some(
-                        take art,
-                    ) => if prepared_run.current_artifact_verified(
+                let found = retained || option.is_some(view cached)
+                let mut restored = if let Some(
+                    (info, verified),
+                ) = retained_artifact(hot, identity, want) {
+                    if prepared_run.current_artifact_parts(
                         tools,
                         cache,
-                        art,
+                        info.0,
+                        info.1,
+                        info.4,
+                        native.verified_bytes(verified),
                         want,
                         shell_hex,
                         source_digest,
                     ) {
-                        local_hit = true
-                        Some(take art)
+                        let hit = ResidentHit(identity: clone(identity), key: clone(want))
+                        Some(((clone(info.1), info.2, info.3), HeldImage(take hit)))
                     } else {
                         None
-                    },
-                    None => None,
+                    }
+                } else if let Some(
+                    take art,
+                ) = take cached && prepared_run.current_artifact_verified(
+                    tools,
+                    cache,
+                    art,
+                    want,
+                    shell_hex,
+                    source_digest,
+                ) {
+                    let (_, take digest, reach, read, _, take binary) = take art
+                    Some(((take digest, reach, read), OwnedImage(take binary)))
+                } else {
+                    None
                 }
+                let local_hit = option.is_some(view restored)
                 list.push(mut tiers, executable_tier(found, list.len(history) < kept, local_hit))
                 if local_hit && write_cache {
                     prepared_run.tally(store.workspace, clone(store.cache_rel), b"h")
@@ -2432,12 +2510,8 @@ fn compile_with(
                         if let Some(take digest) = take from {
                             let read = unit_counts(input.units, root_hex)
                             restored = Some((
-                                clone(want),
-                                take digest,
-                                None,
-                                (read.files, read.source_bytes),
-                                None,
-                                take image,
+                                (take digest, None, (read.files, read.source_bytes)),
+                                OwnedImage(take image),
                             ))
                         }
                     }
@@ -2445,13 +2519,13 @@ fn compile_with(
                         native.lap(mut hit_at, mut hit_stages.remote_lookup_ns)
                     }
                 }
-                if let Some(take art) = take restored {
+                if let Some((take info, take payload)) = take restored {
                     let mut counts = unit_counts(input.units, root_hex)
                     counts.notes = take save_notes
-                    let binary = restored_whole(
+                    restored_whole(
                         mut counts,
                         plan,
-                        take art,
+                        take info,
                         take tiers,
                         take sections,
                         started,
@@ -2472,7 +2546,13 @@ fn compile_with(
                             "restore",
                         )
                     }
-                    return Accepted(take counts, take binary)
+                    return match take payload {
+                        OwnedImage(take image) => Accepted(take counts, take image),
+                        HeldImage(take hit) => {
+                            delivery = Some(take hit)
+                            Accepted(take counts, [])
+                        },
+                    }
                 }
                 if write_cache {
                     prepared_run.tally(store.workspace, clone(store.cache_rel), b"m")

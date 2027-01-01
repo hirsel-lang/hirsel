@@ -783,6 +783,20 @@ fn named_launcher(
     Some(prepared_run.within(launcher, up, member, selected))
 }
 
+// A peer stages a build only after checking its inputs again. Until then, a
+// retained executable is identified by its exact hit and stays in the compiler.
+type LocalAnswer =
+    Answered(driver.Served)
+    | Staging(
+        path: String,
+        delivery: driver_call.ResidentDelivery,
+        notes: String,
+        json: bool,
+        report: compiler_flags_core.Report,
+        counts: Option[driver_call.Counts],
+        metrics: Option[(Dir, String)],
+    )
+
 fn compile_local(
     d: Dir,
     t: Dir,
@@ -794,7 +808,7 @@ fn compile_local(
     refreshed: bool,
     acquired_ns: u64,
     mut why: String,
-) -> Option[driver.Served] {
+) -> Option[LocalAnswer] {
     if cycle.replan || !simple(commands, request) {
         return None
     }
@@ -829,7 +843,7 @@ fn compile_item(
     refreshed: bool,
     acquired_ns: u64,
     mut why: String,
-) -> Option[driver.Served] {
+) -> Option[LocalAnswer] {
     why = "the request needs a separate compile"
     let path = driver.member(request)?
     let name = view item.member
@@ -882,7 +896,9 @@ fn compile_item(
                 json,
             ))?
         },
-        Tested(asked) => return local_tests(d, launcher, root, path, name, capture, asked),
+        Tested(
+            asked,
+        ) => return Some(Answered(local_tests(d, launcher, root, path, name, capture, asked)?)),
         InvalidGoal(..) | Main(..) => return None,
     }
     let wanted = if let Build(_, _, opts) = view goal && !opts.native.write_cache {
@@ -916,7 +932,7 @@ fn compile_item(
     }
     if let Some(key) = view key && !refreshed {
         if let Some((status, take out, take err)) = prepared_run.check_answer(named, key) {
-            return Some(driver.Shown(render.Output(status, out: take out, err: take err)))
+            return Some(Answered(driver.Shown(render.Output(status, out: take out, err: take err))))
         }
     }
     if let Error(
@@ -926,7 +942,10 @@ fn compile_item(
         return None
     }
     why = "the compile did not finish"
-    let answer = driver_call.resident_request(
+    let (
+        take answer,
+        take retained,
+    ) = driver_call.resident_request(
         mut state,
         t,
         mut store,
@@ -949,21 +968,17 @@ fn compile_item(
         let driver_call.Accepted(take counts, take image) = take measured else {
             return None
         }
-        if list.is_empty(image) {
-            return None
-        }
         let mut counts = take counts
         let (
-            take exe,
+            take delivery,
             take debug,
-        ) = result.ok(driver_call.finish_build(t, opts.native, take image))?
+        ) = driver_call.finish_resident(state, t, opts.native, take retained, take image)?
         if let Some(take file) = take debug {
             counts.debug = Some((driver.debug_path(opts.output), take file))
         }
-        return Some(driver
-            .Emitted(driver.Emission(
+        return Some(Staging(
             path: clone(opts.output),
-            image: take exe,
+            delivery: take delivery,
             notes: clone(counts.notes),
             json: json,
             report: opts.report,
@@ -973,13 +988,12 @@ fn compile_item(
                 None
             },
             metrics: driver.metrics_file(d, opts),
-            release: compiler_flags_core.native_is_release(opts.native),
-        )))
+        ))
     }
     let Check(_, _, check_report) = view goal else {
         return None
     }
-    Some(driver.Shown(driver.captured_check(named, take answer, json, check_report, key)))
+    Some(Answered(driver.Shown(driver.captured_check(named, take answer, json, check_report, key))))
 }
 
 fn local_tests(
@@ -1115,7 +1129,7 @@ fn cycle_request(
     programs: scoped fn(
         parse.Request,
     ) -> Result[List[compiler_flags_core.AppProgram], render.Output],
-) -> driver.Served {
+) -> LocalAnswer {
     let mut named = clone(inner)
     let mut why = ""
     if commands[inner.command].name == "check" {
@@ -1123,7 +1137,7 @@ fn cycle_request(
             Ok(take made) => {
                 named.app_programs = take made
             },
-            Error(take refused) => return driver.Shown(take refused),
+            Error(take refused) => return Answered(driver.Shown(take refused)),
         }
     }
     if let Some(
@@ -1142,7 +1156,7 @@ fn cycle_request(
     ) {
         return take served
     }
-    driver.serve_after(d, t, launcher, commands, named, locked.acquired_ns, mut fixtures)
+    Answered(driver.serve_after(d, t, launcher, commands, named, locked.acquired_ns, mut fixtures))
 }
 
 pub fn serve(
@@ -1217,7 +1231,7 @@ pub fn serve(
         let mut fixtures: List[prepared_run.HeldFixture] = []
         let mut note = ""
         let action = match take committed {
-            Error(take refused) => driver.Shown(take refused),
+            Error(take refused) => Answered(driver.Shown(take refused)),
             Ok(locked) => {
                 note = clone(locked.note)
                 cycle_request(
@@ -1242,11 +1256,11 @@ pub fn serve(
             continue
         }
         let output = match take action {
-            driver.Shown(take mut output) => {
+            Answered(driver.Shown(take mut output)) => {
                 output.err = "\(note)\(output.err)"
                 take output
             },
-            driver.Handed(take mut handoff) => {
+            Answered(driver.Handed(take mut handoff)) => {
                 if let driver.Selected(mut spec) = handoff {
                     spec.note = "\(note)\(spec.note)"
                 }
@@ -1267,7 +1281,7 @@ pub fn serve(
                 }
                 take output
             },
-            driver.Emitted(_) => return Error(Exit(status: 70)),
+            Answered(driver.Emitted(_)) | Staging(..) => return Error(Exit(status: 70)),
         }
         let mut keep = clone(base)
         retain_inputs(mut keep, cycle)
@@ -1616,7 +1630,7 @@ fn peer_answer(
             ) else {
                 return None
             }
-            Some(driver.Shown(take shown))
+            Some(Answered(driver.Shown(take shown)))
         }
     }
     if changed(d, mut cycle, host.wall_ms(clock)) || !store_matches(cycle) {
@@ -1630,23 +1644,23 @@ fn peer_answer(
             }
             Tests(clone(driver_call.resident_bytes(item.capture)))
         },
-        Some(driver.Shown(take shown)) => {
+        Some(Answered(driver.Shown(take shown))) => {
             if kind >= 3 && shown.status == 0 {
                 return None
             }
             Display(shown.status, clone(shown.out), clone(shown.err), [])
         },
-        Some(driver.Emitted(take emission)) => {
-            let driver.Emission(
-                image: take image,
+        Some(
+            Staging(
+                delivery: take delivery,
                 notes: take notes,
                 report: report,
                 path: take output,
                 json: json,
                 counts: take counts,
                 metrics: take metrics,
-                ..,
-            ) = take emission
+            ),
+        ) => {
             let (take parent, take leaf) = compiler_flags_core.split_parent_leaf(ask.stage)?
             let normalized = compiler_flags_core.normalize_rel(
                 result.ok(self_host.workspace_relative(d, output))?,
@@ -1662,6 +1676,10 @@ fn peer_answer(
                 if !(c >= b'0' && c <= b'9' || c >= b'a' && c <= b'f') {
                     return None
                 }
+            }
+            let image = match view delivery {
+                driver_call.OwnedImage(data) => view data,
+                driver_call.HeldImage(hit) => driver_call.resident_image(peer.state, hit)?,
             }
             let observe = match view counts {
                 Some(c) => !list.is_empty(c.stages),
@@ -1699,10 +1717,12 @@ fn peer_answer(
                 let _ = host.remove(d, ask.stage)
                 return None
             }
-            driver_call.retain_image(mut peer.state, take image)
+            if let driver_call.OwnedImage(take data) = take delivery {
+                driver_call.retain_image(mut peer.state, take data)
+            }
             Display(shown.status, clone(shown.out), clone(shown.err), take debug)
         },
-        None | Some(driver.Shown(..) | driver.Handed(..) | driver.Emitted(..)) => return None,
+        None | Some(Answered(..) | Staging(..)) => return None,
     }
     peer.cycles[slot] = Some(take cycle)
     Some(take answer)
